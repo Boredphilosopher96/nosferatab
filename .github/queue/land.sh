@@ -18,6 +18,13 @@ drop() {
   drops=$(jq -c --argjson item "$(jq -c ".[$1]" <<< "$BATCH")" --arg why "$2" '. + [{n: $item.n, sha: $item.sha, why: $why}]' <<< "$drops")
 }
 
+first=$(goes_first)
+if [ -n "$first" ] && ! jq -e --argjson n "$first" 'any(.[]; .n == $n)' <<< "$BATCH" > /dev/null; then
+  echo "#$first goes first, so this batch stays in line"
+  retry=true
+  exit 0
+fi
+
 results=$(gh api --paginate "$api/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" -q '.jobs[] | [.name, .conclusion // "-"] | @tsv')
 result() { awk -F'\t' -v name="$1" '$1 == name { print $2 }' <<< "$results"; }
 count=$(jq length <<< "$BATCH")

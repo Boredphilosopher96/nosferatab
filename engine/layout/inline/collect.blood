@@ -49,6 +49,8 @@ pub fn Paragraphs.renumber(mut p: Paragraphs, new_ids: [BoxId], count: u64) {
         by_box[new_ids[old].at()] = row
         if row == DROPPED { continue }
         for item in mut p.rows[(row - 1).to_u64()].p.items { item.box = new_ids[item.box.at()] }
+        // They keep their order, which finding one needs.
+        for box in mut p.rows[(row - 1).to_u64()].p.boxed { box = new_ids[box.at()] }
     }
     p.by_box = move by_box
 }
@@ -102,12 +104,29 @@ priv struct Around {
     style: nt.base.StyleId
     /// The item that opened it, or [[NO_OPEN]].
     item: u32
+    /// See [[InlineItem.decorated]].
+    decorated: bool
 }
 priv const NO_OPEN: u32 = std.u32.MAX
 
 /// Whether an element needs a box for a child with this style. Ports ShouldCreateBoxFragmentForChild.
 priv fn needs_box(styles: nt.style.Styles, me: Look, child: Look, style: nt.base.StyleId) -> bool {
     child.align != .Baseline || me.ascent != child.ascent || me.descent != child.descent || has_margin(styles, style)
+}
+
+@inline priv fn has_decoration(styles: nt.style.Styles, id: nt.base.StyleId) -> bool { styles.paint_of(id).decoration.lines != 0 }
+
+/// Whether a block or one around it underlines its text. Blink hands decorations on in the style, except
+/// into boxes that float, are out of the flow or stand in a line (ComputedStyle::HasAppliedTextDecorations).
+priv fn is_decorated(input: Input, block: BoxId) -> bool {
+    let at = block
+    while !at.is_none() {
+        let row = input.boxes.get(at)
+        if has_decoration(input.styles, row.style) { return true }
+        if !row.in_flow() || row.kind == .Block && row.has(INLINE_LEVEL) { return false }
+        at = row.parent
+    }
+    false
 }
 
 /// Walks the container's content in tree order. Ports InlineNode::CollectInlines.
@@ -119,7 +138,7 @@ priv fn collect(mut w: Work, input: Input, container: BoxId) -> Prepared needs {
     let at = input.boxes.get(container).first
     let around = std.mem.take(mut w.inlines.paragraphs.around)
     around.clear()
-    around.push(Around { look: root, style: input.boxes.get(container).style, item: NO_OPEN })
+    around.push(Around { look: root, style: input.boxes.get(container).style, item: NO_OPEN, decorated: is_decorated(input, container) })
     // Of an anonymous block, the block around it decides, as Blink hands `unicode-bidi` on.
     let owner = container
     while input.boxes.get(owner).has(ANONYMOUS) && !input.boxes.get(owner).parent.is_none() { owner = input.boxes.get(owner).parent }
@@ -144,7 +163,10 @@ priv fn collect(mut w: Work, input: Input, container: BoxId) -> Prepared needs {
         match mark {
             .Text => {
                 b.start_at(input.boxes.text_start(row))
+                if w.inlines.looks.at(look).transform == .Capitalize { b.follow(character_before(input, at)) }
+                let first = b.count()
                 b.text(input.text(row), w.inlines.looks, at, look)
+                if around[around.len() - 1].decorated { b.mark_decorated(first) }
                 if row.kind == .Symbol { b.mark_symbol() }
             }
             // The marker beside a list item is not in its lines.
@@ -168,8 +190,10 @@ priv fn collect(mut w: Work, input: Input, container: BoxId) -> Prepared needs {
                     }
                     item = b.count()
                     b.open(at, look)
+                    // Blink gives these a box so that they can be hit. Ports CanBeHitTestTargetPseudoNodeStyle.
+                    if row.pseudo is .Before | .After | .FirstLetter { b.mark_boxed(item) }
                 } else { w.ledger.note(.Layout, .Visual, "layout.inline.depth", row.node) }
-                around.push(Around { look, style: row.style, item })
+                around.push(Around { look, style: row.style, item, decorated: around[around.len() - 1].decorated || has_decoration(input.styles, row.style) })
                 if !row.first.is_none() {
                     at = row.first
                     continue
@@ -188,14 +212,33 @@ priv fn collect(mut w: Work, input: Input, container: BoxId) -> Prepared needs {
         if !at.is_none() { at = input.boxes.get(at).next }
     }
     w.inlines.paragraphs.around = move around
+    // Boxes stand in the text too, but need no font.
     let done = prepare(b.finish(marks, container, root), move spare, w.inlines.looks, rtl, mut w.text, mut w.inlines.paragraphs.shaped)
-    // The marks of boxes between spaces need no font.
-    if done.runs.is_empty() && !done.p.text.replace("\u{FFFC}", "").trim().is_empty() { w.ledger.note(.Text, .Visual, "text.no-font", input.boxes.get(container).node) }
+    if done.runs.is_empty() && !done.p.text.trim().is_empty() && done.p.items.any({ i => i.kind == .Text }) { w.ledger.note(.Text, .Visual, "text.no-font", input.boxes.get(container).node) }
     done
 }
 
 /// What stands around an element in the bidi algorithm: up to two characters before it and as many
 /// after it, or 0. Ports EnterInline, which follows the table in CSS Writing Modes.
+/// The last character of the text that comes before the text `at` in the tree, or 0 when a box comes
+/// first (LayoutText::PreviousCharacter). Boxes are numbered in tree order.
+priv fn character_before(input: Input, at: BoxId) -> u32 {
+    let i = at.raw
+    while i > 1 {
+        i -= 1
+        let row = input.boxes.get(BoxId { raw: i })
+        if row.has(OUT_OF_FLOW) || row.kind == .Inline { continue }
+        if row.kind != .Text { return 0 }
+        let s = input.text(row)
+        let from = s.len()
+        if from == 0 { continue }
+        from -= 1
+        while from > 0 && s.byte(from) & 0xc0 == 0x80 { from -= 1 }
+        return std.text.decode_char(s, from).c
+    }
+    0
+}
+
 priv fn bidi_marks(styles: nt.style.Styles, id: nt.base.StyleId) -> [u32; 4] {
     let none: [u32; 4] = [0, 0, 0, 0]
     if styles.style(id).rare == 0 { return none }

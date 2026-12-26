@@ -1,4 +1,5 @@
-/// Selector matching, after Blink's `selector_checker.cc`. Nothing here allocates.
+/// Selector matching, after Blink's `selector_checker.cc`. A matcher allocates its two tables when a
+/// selector first needs them, so that making one for a single question is cheap.
 namespace nt.css
 
 /// Matches selectors against one unchanging document. It remembers sibling positions and `:has()`
@@ -19,8 +20,10 @@ pub struct Matcher {
     priv anchor: nt.base.NodeId
     priv depth: u32
     priv fuel: u32
-    priv nth: [NthEntry; 16]
-    priv memo: [Memo; 256]
+    /// 16 entries, or none yet.
+    priv nth: Vec<NthEntry>
+    /// 256 entries, or none yet.
+    priv memo: Vec<Memo>
 }
 
 /// How deep [[match_from]] may recurse, and how often it may run for one question. `&` lets a short
@@ -49,8 +52,7 @@ pub fn Matcher.new(doc: view nt.dom.Doc, names: view nt.base.Atoms, states: view
     let none = nt.base.NodeId.none()
     Matcher {
         doc, names, states, quirks, scope: none, owner: none, gave_up: false, anchor: none, depth: 0, fuel: 0
-        nth: [NthEntry { parent: none, node: none, scope: none, question: 0, index: 0 }; 16]
-        memo: [Memo { about: .Nothing, found: false, sheet: 0, id: 0, node: none, scope: none }; 256]
+        nth: [], memo: []
     }
 }
 
@@ -60,6 +62,7 @@ priv fn memo_slot(about: About, id: u32, n: nt.base.NodeId) -> u64 {
 }
 
 priv fn recall(m: Matcher, about: About, sheet: u32, id: u32, n: nt.base.NodeId, within: nt.base.NodeId) -> Option<bool> {
+    if m.memo.len() == 0 { return .None }
     let e = m.memo[memo_slot(about, id, n)]
     if e.about == about && e.id == id && e.node == n && e.sheet == sheet && e.scope == within { .Some(e.found) } else { .None }
 }
@@ -67,6 +70,8 @@ priv fn recall(m: Matcher, about: About, sheet: u32, id: u32, n: nt.base.NodeId,
 /// Keeps an answer, unless it may be wrong because the matcher gave up on the way.
 priv fn remember(mut m: Matcher, about: About, sheet: u32, id: u32, n: nt.base.NodeId, within: nt.base.NodeId, found: bool) {
     if m.fuel == 0 { return }
+    let none = nt.base.NodeId.none()
+    if m.memo.len() == 0 { m.memo = Vec.filled(256, Memo { about: .Nothing, found: false, sheet: 0, id: 0, node: none, scope: none }) }
     m.memo[memo_slot(about, id, n)] = Memo { about, found, sheet, id, node: n, scope: within }
 }
 
@@ -79,7 +84,12 @@ pub fn Matcher.matches(mut m: Matcher, set: SelectorSet, sheet: u32, i: u32, n: 
 }
 
 priv fn match_one(mut m: Matcher, set: SelectorSet, sheet: u32, i: u32, n: nt.base.NodeId) -> bool {
-    match_from(mut m, set, sheet, set.complexes[i.to_u64()].from.to_u64(), n) == .Matches
+    let from = set.complexes[i.to_u64()].from.to_u64()
+    if set.complexes[i.to_u64()].to.to_u64() == from + 1 {
+        if is_simple(m, set.simples[from], n) is .Some(known) { return known }
+        if set.simples[from].kind == .Attr { return match_attr(m, set, set.simples[from], n) }
+    }
+    match_from(mut m, set, sheet, from, n) == .Matches
 }
 
 /// Whether `n` matches any selector of a list, apart from those with a pseudo-element.
@@ -136,11 +146,13 @@ priv fn match_from(mut m: Matcher, set: SelectorSet, sheet: u32, i: u64, n: nt.b
 
 priv fn match_compounds(mut m: Matcher, set: SelectorSet, sheet: u32, i: u64, n: nt.base.NodeId) -> Outcome {
     let at = i
+    let here = n
     let on_part = false
+    // A step to the parent or to the sibling before needs no call, since it leaves nothing to try again.
     while true {
         let s = set.simples[at]
         // With a default namespace, a compound without a type ends with one for the element.
-        let ok = if on_part && s.kind != .Universal { match_part(set, s) } else { match_simple(mut m, set, sheet, s, n) }
+        let ok = if on_part && s.kind != .Universal { match_part(set, s) } else { is_simple(m, s, here) ?? match_simple(mut m, set, sheet, s, here) }
         if !ok { return .FailsHere }
         if s.kind == .PseudoElement { on_part = true }
         at += 1
@@ -148,7 +160,7 @@ priv fn match_compounds(mut m: Matcher, set: SelectorSet, sheet: u32, i: u64, n:
         match s.comb {
             .None => return .Matches
             .Descendant => {
-                let p = parent_element(m, n)
+                let p = parent_element(m, here)
                 while !p.is_none() {
                     let r = match_from(mut m, set, sheet, at, p)
                     if r == .Matches || r == .FailsEverywhere { return r }
@@ -157,17 +169,15 @@ priv fn match_compounds(mut m: Matcher, set: SelectorSet, sheet: u32, i: u64, n:
                 return .FailsEverywhere
             }
             .Child => {
-                let p = parent_element(m, n)
-                if p.is_none() { return .FailsEverywhere }
-                return match_from(mut m, set, sheet, at, p)
+                here = parent_element(m, here)
+                if here.is_none() { return .FailsEverywhere }
             }
             .NextSibling => {
-                let p = prev_element(m, n)
-                if p.is_none() { return .FailsSiblings }
-                return match_from(mut m, set, sheet, at, p)
+                here = prev_element(m, here)
+                if here.is_none() { return .FailsSiblings }
             }
             .LaterSibling => {
-                let p = prev_element(m, n)
+                let p = prev_element(m, here)
                 while !p.is_none() {
                     let r = match_from(mut m, set, sheet, at, p)
                     if r != .FailsHere { return r }
@@ -176,8 +186,21 @@ priv fn match_compounds(mut m: Matcher, set: SelectorSet, sheet: u32, i: u64, n:
                 return .FailsSiblings
             }
         }
+        on_part = false
     }
     .FailsHere
+}
+
+/// The answer for the simple selectors that make up most of any, without a call. `None` for others.
+@inline priv fn is_simple(m: Matcher, s: Simple, n: nt.base.NodeId) -> Option<bool> {
+    match s.kind {
+        .Class if !m.quirks => {
+            for c in m.doc.classes(n) { if c == s.name { return .Some(true) } }
+            .Some(false)
+        }
+        .Tag if s.b == NS_ANY && m.doc.node(n).ns == .Html => .Some(m.doc.node(n).name == s.name)
+        _ => .None
+    }
 }
 
 /// Matches what follows a pseudo-element, as in `::-webkit-scrollbar-thumb:hover`. It is about the
@@ -362,6 +385,8 @@ priv fn position_of(mut m: Matcher, set: SelectorSet, sheet: u32, n: nt.base.Nod
     if !of.is_empty() { question = question | of.from.to_u64() << 1 | 1 << 41 | (sheet.to_u64() & 0xfffff) << 42 }
     let mixed = (question ^ question >> 20 ^ question >> 40).to_u32() ^ me.parent.raw.wrapping_mul(31)
     let slot = (mixed & 15).to_u64()
+    let none = nt.base.NodeId.none()
+    if m.nth.len() == 0 { m.nth = Vec.filled(16, NthEntry { parent: none, node: none, scope: none, question: 0, index: 0 }) }
     let known = m.nth[slot]
     let hit = known.question == question && known.parent == me.parent && known.scope == m.scope && !known.node.is_none() && (!typed || m.doc.node(known.node).ns == me.ns)
     let count: u32 = 1
@@ -531,24 +556,6 @@ priv fn starts_scope(mut m: Matcher, s: Sheet, sheet: u32, r: Rule, root: nt.bas
     match_list(mut m, s.selectors, sheet, r.selectors, root)
 }
 
-// Queries
-
-/// The elements below `root` that match a list, in document order: `querySelectorAll()`, or with
-/// `first` only the first one.
-pub fn Matcher.query(mut m: Matcher, set: SelectorSet, l: List, root: nt.base.NodeId, first: bool) -> Vec<nt.base.NodeId> {
-    let out: Vec<nt.base.NodeId> = []
-    m.scope = root
-    let at = m.doc.next_in(root, root)
-    while !at.is_none() {
-        if m.doc.kind(at) == .Element && m.matches_any(set, 0, l, at) {
-            out.push(at)
-            if first { break }
-        }
-        at = m.doc.next_in(at, root)
-    }
-    out
-}
-
 // Ancestor filter
 
 /// Counts the names on the path from the root to the current element, so that most descendant
@@ -563,6 +570,14 @@ pub fn Ancestors.push(mut f: Ancestors, doc: nt.dom.Doc, names: nt.base.Atoms, n
 pub fn Ancestors.pop(mut f: Ancestors, doc: nt.dom.Doc, names: nt.base.Atoms, n: nt.base.NodeId) { f.count(doc, names, n, false) }
 
 priv fn Ancestors.count(mut f: Ancestors, doc: nt.dom.Doc, names: nt.base.Atoms, n: nt.base.NodeId, up: bool) {
+    f.bump(Key { kind: .Tag, name: tag_key(doc, names, n) }, up)
+    let id = doc.id_name(n)
+    if !id.is_none() { f.bump(Key { kind: .Id, name: id }, up) }
+    for c in doc.classes(n) { f.bump(Key { kind: .Class, name: c }, up) }
+}
+
+/// The name of an element as selectors hold it.
+pub fn tag_key(doc: nt.dom.Doc, names: nt.base.Atoms, n: nt.base.NodeId) -> nt.base.Atom {
     let node = doc.node(n)
     let tag = node.name
     if node.ns != .Html {
@@ -578,10 +593,7 @@ priv fn Ancestors.count(mut f: Ancestors, doc: nt.dom.Doc, names: nt.base.Atoms,
             if names.find(lower) is .Some(a) { tag = a }
         }
     }
-    f.bump(Key { kind: .Tag, name: tag }, up)
-    let id = doc.id_name(n)
-    if !id.is_none() { f.bump(Key { kind: .Id, name: id }, up) }
-    for c in doc.classes(n) { f.bump(Key { kind: .Class, name: c }, up) }
+    tag
 }
 
 priv fn Ancestors.bump(mut f: Ancestors, k: Key, up: bool) {
