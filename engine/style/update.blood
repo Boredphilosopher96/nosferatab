@@ -12,6 +12,8 @@ priv const PATH: u8 = 4
 priv const NEW: u8 = 8
 /// The time has changed for what moves on this element.
 priv const TICK: u8 = 16
+/// Its parent gives it something else. The same rules match as before.
+priv const HEIR: u8 = 32
 
 @derive(Copy)
 priv struct NodeState {
@@ -19,9 +21,11 @@ priv struct NodeState {
     hints: u32
     /// One more than a row in `Styles.container_sizes`, or 0.
     container: u32
+    /// See [[Styles.key_name]].
+    key: u32
     marks: u8
 }
-priv const CLEAN: NodeState = NodeState { inline: 0, hints: 0, container: 0, marks: 0 }
+priv const CLEAN: NodeState = NodeState { inline: 0, hints: 0, container: 0, key: 0, marks: 0 }
 
 /// The parts of `nt.css.States` that concern single elements.
 @derive(Copy, Eq)
@@ -224,6 +228,8 @@ priv fn Styles.read_tree(mut s: Styles, doc: nt.dom.Doc, mut names: nt.base.Atom
 /// After a change of the sheets: marks what a changed rule can match.
 priv fn Styles.mark_changed(mut s: Styles, doc: nt.dom.Doc) {
     if s.engine.changed.all || !s.engine.changed.some { return }
+    if s.engine.changed.is_newer(s.engine.known_names) { return }
+    s.engine.changed.index()
     let n = nt.dom.ROOT
     while !n.is_none() {
         if doc.kind(n) == .Element && s.engine.changed.has(doc, n) { s.tracking.mark(doc, n, SELF) }
@@ -331,9 +337,9 @@ pub fn Styles.update(
         s.engine.media.dppx = dpr.to_f64()
         s.engine.forget()
         let _redo = s.engine.refresh(doc, mut names)
-        s.engine.changed = Subjects.new()
+        s.engine.changed.clear()
         s.engine.uses_metrics = false
-        if s.text.set_faces(std.mem.take(mut s.engine.faces)) { damage = .Reshape }
+        if std.mem.replace(mut s.engine.faces, .None) is .Some(all) && s.text.set_faces(all) { damage = .Reshape }
         s.styled = true
     }
     let space = ""
@@ -347,7 +353,7 @@ pub fn Styles.update(
     let resheeted = !fresh && s.engine.resheeted
     if resheeted {
         let redo = s.engine.refresh(doc, mut names)
-        if s.text.set_faces(std.mem.take(mut s.engine.faces)) {
+        if std.mem.replace(mut s.engine.faces, .None) is .Some(all) && s.text.set_faces(all) {
             damage = .Reshape
             redo = redo || s.engine.uses_metrics
         }
@@ -431,7 +437,8 @@ pub fn Styles.update(
         }
     }
     if resheeted { s.mark_changed(doc) }
-    s.engine.changed = Subjects.new()
+    s.engine.changed.clear()
+    s.engine.known_names = names.len()
     let has_lost = s.engine.scheme_meta is .Some(m) && !(doc.resolve(m) is .Some(n) && doc.is_within(n, nt.dom.ROOT))
     if (s.engine.metas_changed || has_lost) && s.read_scheme(doc) {
         s.engine.forget()
@@ -605,17 +612,39 @@ priv fn Styles.mark_chains(mut s: Styles, doc: nt.dom.Doc, a: nt.base.NodeId, b:
 
 /// An open element of the walk.
 @derive(Copy)
-priv struct Open { node: nt.base.NodeId, style: nt.base.StyleId, after: nt.base.StyleId, blockify: bool, force: u8, way: Between, line: LineContext }
+priv struct Open { node: nt.base.NodeId, style: nt.base.StyleId, after: nt.base.StyleId, blockify: bool, force: u8, way: Between, line: LineContext, kind: u32 }
+
+/// What came of an element that only inherits something new. Rows of a list and cells of a table are
+/// mostly alike, so the next one often has the same answer.
+@derive(Copy)
+priv struct Again {
+    old: nt.base.StyleId
+    key: u32
+    parent: nt.base.StyleId
+    after: nt.base.StyleId
+    blockify: bool
+    new: nt.base.StyleId
+    new_key: u32
+    damage: Damage
+    force: u8
+}
+priv const KINDS: u64 = 16
+@inline priv fn Again.fits(k: Again, old: nt.base.StyleId, key: u32, above: Above) -> bool {
+    k.key == key && k.old == old && k.parent == above.parent && k.after == above.after && k.blockify == above.blockify
+}
+priv const NO_KIND: Again = Again { old: HIDDEN, key: 0, parent: HIDDEN, after: HIDDEN, blockify: false, new: HIDDEN, new_key: 0, damage: .None, force: 0 }
 
 /// Styles the marked elements. The stack is a list, since a page decides how deep it nests.
 priv fn Styles.walk(mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, states: nt.css.States, mut ledger: nt.base.Ledger) -> Damage needs { nt.text.Shaper } {
     let damage: Damage = .None
     let m = nt.css.Matcher.new(doc, names, states, s.engine.quirks)
     let ancestors = nt.css.Ancestors.new()
+    s.engine.kinds.start()
     let pseudos: Vec<PseudoStyle> = []
+    let known: [Again; 16] = [NO_KIND; 16]
     let top = s.tracking.nodes[nt.dom.ROOT.at()].marks
     s.tracking.nodes[nt.dom.ROOT.at()].marks = 0
-    let open: Vec<Open> = [Open { node: nt.dom.ROOT, style: INITIAL, after: INITIAL, blockify: false, force: top & TREE, way: .Nothing, line: NO_LINE }]
+    let open: Vec<Open> = [Open { node: nt.dom.ROOT, style: INITIAL, after: INITIAL, blockify: false, force: top & TREE, way: .Nothing, line: NO_LINE, kind: 0 }]
     let rules = LineRules { rules: [] }
     let at = if top == 0 { nt.base.NodeId.none() } else { doc.node(nt.dom.ROOT).first }
     while open.len() != 0 {
@@ -643,27 +672,63 @@ priv fn Styles.walk(mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, states
         let new = old
         let after = old
         let force = (marks | up.force) & TREE
-        if (marks | up.force) & (SELF | TREE | TICK) != 0 {
+        // Many of a kind are styled only when whole trees are.
+        let kind: u32 = 0
+        if force != 0 && up.kind == 0 {
+            up.kind = s.engine.kinds.alone()
+            open[open.len() - 1].kind = up.kind
+        }
+        if (marks | up.force) & (SELF | TREE | TICK | HEIR) != 0 {
             s.tracking.restyled += 1
             let is_root = up.node == nt.dom.ROOT
-            s.motion.only_time = (marks | up.force) & (SELF | TREE) == 0
-            let r = s.resolve_element(mut m, ancestors, doc, names, mut ledger, n, s.above_child(doc, up.way, Above { parent: up.style, after: up.after, blockify: up.blockify, is_root }, n))
-            new = r.id
-            after = r.after
-            s.nodes[n.at()] = new
-            let inline = s.inline_line(doc, names, mut ledger, n, new, up.line)
-            s.resolve_pseudos(doc, names, mut ledger, n, new, after, up.blockify, mut pseudos)
-            line = s.resolve_line(doc, names, mut ledger, n, new, up.line, inline, mut rules, mut pseudos)
-            s.motion.only_time = false
-            if line.style.is_some() { force |= TREE }
-            let made = s.replace_pseudos(n, mut pseudos)
-            damage = std.num.max(damage, made)
-            if made != .None || new != old { s.touched.nodes.push(n) }
-            if made == .Rebuild { s.touched.rebuild = true }
-            if new != old {
-                damage = std.num.max(damage, s.difference(old, new))
-                if s.children_differ(old, new) { force |= SELF }
-                if s.containers_differ(old, new) { force |= TREE }
+            let above = s.above_child(doc, up.way, Above { parent: up.style, after: up.after, blockify: up.blockify, is_root }, n)
+            let key = s.tracking.nodes[n.at()].key
+            let is_heir = key != 0 && !is_root && !s.has_lines && (marks | up.force) & (SELF | TREE | TICK) == 0
+            let slot = (key.to_u64() ^ old.raw.to_u64()) % KINDS
+            if is_heir && known[slot].fits(old, key, above) && s.motion.first(n) == 0 {
+                new = known[slot].new
+                after = new
+                s.nodes[n.at()] = new
+                s.tracking.nodes[n.at()].key = known[slot].new_key
+                if new != old { s.touched.nodes.push(n) }
+                damage = std.num.max(damage, known[slot].damage)
+                force |= known[slot].force
+            } else {
+                let cost: Damage = .None
+                new = if is_heir { s.resolve_again(doc, n, key, above) } else { HIDDEN }
+                let is_again = new != HIDDEN
+                if is_again {
+                    after = new
+                    s.nodes[n.at()] = new
+                    s.tracking.nodes[n.at()].key = s.key_name(Resolved { id: new, after })
+                } else {
+                    s.motion.only_time = (marks | up.force) & (SELF | TREE | HEIR) == 0
+                    let r = s.resolve_element(mut m, ancestors, doc, names, mut ledger, n, above, if force != 0 { up.kind } else { 0 })
+                    kind = s.engine.kind
+                    new = r.id
+                    after = r.after
+                    s.nodes[n.at()] = new
+                    let name = s.key_name(r)
+                    s.tracking.nodes[n.at()].key = if name != 0 && s.has_only_itself(new, doc.node(n).name) { name } else { 0 }
+                    let inline = s.inline_line(doc, names, mut ledger, n, new, up.line)
+                    s.resolve_pseudos(doc, names, mut ledger, n, new, after, up.blockify, mut pseudos)
+                    line = s.resolve_line(doc, names, mut ledger, n, new, up.line, inline, mut rules, mut pseudos)
+                    if line.style.is_some() { force |= TREE }
+                    s.motion.only_time = false
+                    cost = s.replace_pseudos(n, mut pseudos)
+                }
+                if cost != .None || new != old { s.touched.nodes.push(n) }
+                if cost == .Rebuild { s.touched.rebuild = true }
+                if new != old {
+                    cost = std.num.max(cost, s.difference(old, new))
+                    if s.children_differ(old, new) { force |= HEIR }
+                    if s.containers_differ(old, new) { force |= TREE }
+                }
+                damage = std.num.max(damage, cost)
+                // The units of containers count from what is around each element.
+                if is_again && !s.engine.uses_container_units {
+                    known[slot] = Again { old, key, parent: above.parent, after: above.after, blockify: above.blockify, new, new_key: s.tracking.nodes[n.at()].key, damage: cost, force }
+                }
             }
             if is_root && s.font_of(new).size != s.engine.env.root_font_size {
                 // `rem` now means something else everywhere.
@@ -682,7 +747,7 @@ priv fn Styles.walk(mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, states
         }
         if s.box_of(old).display == .None { force |= TREE }
         if force != 0 || marks & PATH != 0 {
-            open.push(Open { node: n, style: new, after, blockify: if display == .Contents { up.blockify } else { s.box_of(new).holds_items() }, force, way, line })
+            open.push(Open { node: n, style: new, after, blockify: if display == .Contents { up.blockify } else { s.box_of(new).holds_items() }, force, way, line, kind })
             ancestors.push(doc, names, n)
             at = doc.node(n).first
         }

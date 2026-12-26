@@ -1,0 +1,257 @@
+/// Which sheets apply, in which order, and the index of their rules. After a change only what is new is filed.
+namespace nt.style
+
+/// The sheets that apply, but for those that others import: first those of elements in the document, in tree
+/// order, then the adopted ones.
+priv fn Engine.find_order(e: Engine, doc: nt.dom.Doc) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let owners: std.Map<u32, u32> = std.Map.new()
+    for i in UA_SHEETS..e.sheets.len() {
+        let l = e.sheets[i]
+        if !l.owner.is_none() && !l.disabled { owners.insert(l.owner.raw, i.to_u32()) }
+    }
+    let n = nt.dom.ROOT
+    let left = owners.len()
+    while !n.is_none() && left > 0 {
+        let name = doc.node(n).name
+        if (name == nt.base.names.STYLE || name == nt.base.names.LINK) && owners.lookup(n.raw) is .Some(slot) {
+            out.push(slot)
+            left -= 1
+        }
+        n = doc.next_in(n, nt.dom.ROOT)
+    }
+    for slot in e.adopted { if !e.sheets[slot.to_u64()].is_free && !e.sheets[slot.to_u64()].disabled { out.push(slot) } }
+    out
+}
+
+/// Takes the new list of sheets that apply, and notes in `changed` which rules came and went.
+priv fn Engine.apply(mut e: Engine, move order: Vec<u32>) {
+    let is_new = Vec.filled(e.blocks.len(), false)
+    for i in order { is_new[e.sheets[i.to_u64()].block.to_u64()] = true }
+    let was = Vec.filled(e.blocks.len(), false)
+    for b in e.applied { was[b.to_u64()] = true }
+    // Sheets that are in both lists must stand in the same order.
+    let at: u64 = 0
+    let next: Vec<u32> = []
+    for i in order {
+        let b = e.sheets[i.to_u64()].block
+        next.push(b)
+        e.sheets[i.to_u64()].applies = true
+        if !was[b.to_u64()] {
+            e.changed.add(e.sheets[i.to_u64()].sheet)
+            continue
+        }
+        while at < e.applied.len() && !is_new[e.applied[at].to_u64()] { at += 1 }
+        if at >= e.applied.len() || e.applied[at] != b { e.changed.all = true }
+        at += 1
+    }
+    // One that is left out but still there, because its element is not in the document.
+    for l in mut e.sheets {
+        if !was[l.block.to_u64()] || is_new[l.block.to_u64()] { continue }
+        e.changed.add(l.sheet)
+        l.applies = false
+    }
+    e.applied = move next
+    e.order = move order
+}
+
+/// Collects the rules that apply under the current conditions. Answers whether values that were computed
+/// before may differ now, because of registered properties.
+pub fn Engine.refresh(mut e: Engine, doc: nt.dom.Doc, mut names: nt.base.Atoms) -> bool needs { nt.text.Shaper } {
+    e.start()
+    if e.stale || e.relisted {
+        let order = e.find_order(doc)
+        e.apply(move order)
+    }
+    let is_done = !e.stale && !e.refile && e.file_changes(mut names)
+    if !is_done { e.file_all(mut names) }
+    // Quirks mode compares names in lowercase.
+    if e.changed.some && e.quirks { e.changed.all = true }
+    let redo = false
+    if !is_done || e.others_changed { redo = e.read_others(mut names) }
+    for i in e.edited { e.sheets[i.to_u64()].is_edited = false }
+    e.edited.clear()
+    e.stale = false
+    e.resheeted = false
+    e.relisted = false
+    e.refile = false
+    e.others_changed = false
+    redo
+}
+
+priv fn Engine.file_all(mut e: Engine, mut names: nt.base.Atoms) {
+    let Own { rules, features } = own_of(e.quirks)
+    e.ua = move rules
+    e.features = move features
+    let author = Rules.new(e.quirks)
+    for i in e.order {
+        let media: view str = e.sheets[i.to_u64()].media
+        if nt.css.media_matches(media, whole(media), e.media) { add_sheet(mut author, mut e.features, e.sheets, i.to_u64(), 0, e.media, mut names, 0) }
+    }
+    author.finish()
+    e.author = move author
+    for l in mut e.sheets {
+        l.filed = l.sheet.rules.len().to_u32()
+        l.was.clear()
+        l.moved = false
+    }
+}
+
+/// Files what changed since the last time. False when that needs more than a few steps, and then what is
+/// filed means nothing.
+priv fn Engine.file_changes(mut e: Engine, mut names: nt.base.Atoms) -> bool {
+    if e.relisted {
+        let seen = Vec.filled(e.author.parts.len(), false)
+        // By block, one more than the row of its part.
+        let parts = Vec.filled(e.blocks.len(), 0u32)
+        for p in e.author.order { parts[e.author.parts[p.to_u64()].block.to_u64()] = p + 1 }
+        let order: Vec<u32> = []
+        let fresh: Vec<(u32, u32)> = []
+        for i in e.order {
+            let l = e.sheets[i.to_u64()]
+            if parts[l.block.to_u64()] != 0 {
+                let p = parts[l.block.to_u64()] - 1
+                // Adopted twice.
+                if p.to_u64() >= seen.len() || seen[p.to_u64()] { return false }
+                seen[p.to_u64()] = true
+                order.push(p)
+                continue
+            }
+            if !nt.css.media_matches(l.media, whole(l.media), e.media) { continue }
+            if l.has_others {
+                for r in l.sheet.rules { if r.kind is .Import | .LayerStatement | .LayerBlock { return false } }
+                e.others_changed = true
+            }
+            let p = (e.author.parts.len() + fresh.len()).to_u32()
+            parts[l.block.to_u64()] = p + 1
+            order.push(p)
+            fresh.push((p, i))
+        }
+        for p in e.author.order {
+            if seen[p.to_u64()] { continue }
+            // What a sheet asked for that went stays in `features`, which only makes some changes slower.
+            if e.features.is_costly() { return false }
+            e.others_changed = true
+        }
+        for (p, i) in fresh {
+            let l = e.sheets[i.to_u64()]
+            let _ = e.author.add_part(i, l.block, 0)
+            let media = e.media
+            e.author.file(p, l.sheet, 0, l.sheet.rules.len(), mut names, { r => holds(l.sheet, r, media) })
+            e.features.add(l.sheet)
+            e.sheets[i.to_u64()].filed = e.sheets[i.to_u64()].sheet.rules.len().to_u32()
+            e.sheets[i.to_u64()].was.clear()
+            e.sheets[i.to_u64()].moved = false
+        }
+        if !e.author.arrange(move order) { return false }
+    }
+    for i in e.edited {
+        let l = e.sheets[i.to_u64()]
+        let media = e.media
+        let rules = l.sheet.rules.len()
+        let now: Vec<u32> = []
+        if l.moved {
+            now = Vec.filled(l.filed.to_u64(), GONE)
+            for k in 0..l.was.len() { if l.was[k] != GONE { now[l.was[k].to_u64()] = k.to_u32() } }
+        }
+        for p in e.author.order.clone() {
+            if e.author.parts[p.to_u64()].sheet != i { continue }
+            if !l.moved {
+                e.author.file(p, l.sheet, l.filed.to_u64(), rules, mut names, { r => holds(l.sheet, r, media) })
+                continue
+            }
+            e.author.renumber(p, now)
+            let k: u64 = 0
+            while k < rules {
+                let end = l.sheet.rules[k].end.to_u64()
+                if l.was[k] == GONE { e.author.file(p, l.sheet, k, end, mut names, { r => holds(l.sheet, r, media) }) }
+                k = end
+            }
+            e.author.file(p, l.sheet, rules, rules, mut names, { r => holds(l.sheet, r, media) })
+        }
+        if !l.moved { e.features.add_rules(l.sheet, l.filed.to_u64(), rules) } else {
+            for k in 0..rules { if l.was[k] == GONE { e.features.add_rules(l.sheet, k, k + 1) } }
+        }
+        e.sheets[i.to_u64()].filed = rules.to_u32()
+        e.sheets[i.to_u64()].was.clear()
+        e.sheets[i.to_u64()].moved = false
+    }
+    if e.author.is_worn() { return false }
+    e.author.finish()
+    true
+}
+
+/// Collects the rules that apply but match no element. Answers as [[Engine.refresh]].
+priv fn Engine.read_others(mut e: Engine, mut names: nt.base.Atoms) -> bool needs { nt.text.Shaper } {
+    e.has_containers = false
+    for l in e.sheets { if l.has_others { for r in l.sheet.rules { if r.kind == .Container { e.has_containers = true } } } }
+    let frames: Vec<NamedFrames> = []
+    let faces: Vec<nt.text.FaceRule> = []
+    let known: Vec<Registered> = []
+    let media = e.media
+    // Cascade layers do not reorder these yet.
+    for p in e.author.parts_in_order() {
+        let l = e.sheets[p.sheet.to_u64()]
+        if !l.has_others { continue }
+        let sheet = l.sheet
+        collect_frames(mut frames, sheet, p.sheet, { i => holds(sheet, i, media) })
+        for i in 0..sheet.rules.len() {
+            let kind = sheet.rules[i].kind
+            if !(kind is .FontFace | .Property) { continue }
+            let applies = true
+            let up = sheet.rules[i].parent
+            while up != nt.css.NO_RULE && applies {
+                applies = holds(sheet, up, media)
+                up = sheet.rules[up.to_u64()].parent
+            }
+            if !applies { continue }
+            if kind == .Property { if read_property(sheet, i.to_u32(), mut names, e.env) is .Some(x) { known.push(move x) } }
+            else if font_face(sheet, i.to_u32(), l.url) is .Some(f) { faces.push(move f) }
+        }
+    }
+    e.keyframes = move frames
+    e.faces = .Some(move faces)
+    e.known.set(move known, mut e.texts)
+}
+
+pub fn whole(text: view str) -> nt.css.Span { nt.css.Span { start: 0, end: text.len().to_u32() } }
+
+/// Adds a sheet after the ones it imports.
+priv fn add_sheet(
+    mut b: Rules, mut f: Features, sheets: Vec<Loaded>, at: u64, within: u16, media: nt.css.Media, mut names: nt.base.Atoms, depth: u32
+) {
+    let l = sheets[at]
+    let sheet = l.sheet
+    for i in 0..sheet.rules.len() {
+        let r = sheet.rules[i]
+        // Layers can be put in order before the imports that fill them.
+        if r.kind == .LayerStatement { let _last = b.layer(within, sheet.slice(r.prelude)) }
+        if r.kind is .Import | .LayerStatement {
+            let .Some(x) = sheet.import_of(i.to_u32()) else { continue }
+            let layer = match x.layer {
+                .None => within
+                .Anonymous => b.layer(within, "")
+                .Named(name) => b.layer(within, name)
+            }
+            if depth >= MAX_IMPORTS || !nt.css.media_matches(sheet.text, x.media, media) { continue }
+            if !x.supports.is_empty() && !(nt.css.supports_condition(sheet.text, x.supports) ?? false) { continue }
+            if find_import(sheets, l.url, x.url) is .Some(k) { add_sheet(mut b, mut f, sheets, k, layer, media, mut names, depth + 1) }
+        } else { break }
+    }
+    f.add(sheet)
+    let part = b.add_part(at.to_u32(), l.block, within)
+    b.file(part, sheet, 0, sheet.rules.len(), mut names, { i => holds(sheet, i, media) })
+}
+
+/// Whether the condition of a rule holds, if it has one.
+priv fn holds(sheet: nt.css.Sheet, rule: u32, media: nt.css.Media) -> bool {
+    let r = sheet.rules[rule.to_u64()]
+    match r.kind {
+        .Media => nt.css.media_matches(sheet.text, r.prelude, media)
+        .Supports => nt.css.supports_condition(sheet.text, r.prelude) ?? false
+        // `@starting-style` matters to transitions only. The answer of `@container` differs from
+        // element to element.
+        .StartingStyle => false
+        _ => true
+    }
+}

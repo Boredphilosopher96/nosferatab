@@ -17,135 +17,252 @@ pub struct Entry {
     pub layer: u16
     /// The pseudo-element it styles, or `None`.
     pub pseudo: nt.css.Pseudo
+    /// See [[is_local]].
+    pub is_local: bool
+    /// A state that the element must be in, or `None`.
+    pub asks: nt.css.Pseudo
 }
 
 pub const UNLAYERED: u16 = 0xffff
 
-/// Entries of one kind of key, grouped by name. `starts[name]..starts[name + 1]` is the group.
-priv struct Bucket { entries: Vec<Entry>, starts: Vec<u32> }
-
-@inline priv fn Bucket.of(b: Bucket, name: nt.base.Atom) -> [Entry] {
-    let n = name.raw.to_u64()
-    if n + 1 >= b.starts.len() { return b.entries.view_of()[0..0] }
-    b.entries.view_of()[b.starts[n].to_u64()..b.starts[n + 1].to_u64()]
-}
-
-/// An entry that waits to be grouped, with the name it goes under.
+/// An [[Entry]] as it is kept. Its order and its layer follow from tables that a change elsewhere can
+/// renew without a look at each entry.
 @derive(Copy)
-priv struct Keyed { kind: nt.css.KeyKind, name: nt.base.Atom, entry: Entry }
-
-/// A counting sort, so entries of one name keep their order. `layers` turns a layer's number into
-/// its position.
-priv fn group(items: [Keyed], kind: nt.css.KeyKind, layers: [u16]) -> Bucket {
-    let count: u64 = 0
-    let top: u32 = 0
-    for k in items {
-        if k.kind == kind {
-            count += 1
-            top = std.num.max(top, k.name.raw)
-        }
-    }
-    if count == 0 { return Bucket { entries: [], starts: [] } }
-    let starts = Vec.filled(top.to_u64() + 2, 0u32)
-    for k in items {
-        if k.kind == kind { starts[k.name.raw.to_u64() + 1] += 1 }
-    }
-    for i in 1..starts.len() {
-        let before = starts[i - 1]
-        starts[i] += before
-    }
-    let next = starts.clone()
-    let entries = Vec.filled(count, items[0].entry)
-    for k in items {
-        if k.kind == kind {
-            let entry = k.entry
-            entry.layer = layers[entry.layer.to_u64()]
-            entries[next[k.name.raw.to_u64()].to_u64()] = entry
-            next[k.name.raw.to_u64()] += 1
-        }
-    }
-    Bucket { entries: move entries, starts: move starts }
+priv struct Filed {
+    /// The next entry under the same name. The last leads back to the first.
+    next: u32
+    specificity: u32
+    /// Row of `Rules.parts`.
+    part: u32
+    /// Index in the rules of its sheet, or [[DEAD]].
+    rule: u32
+    complex: u32
+    layer: u16
+    pseudo: nt.css.Pseudo
+    is_local: bool
+    asks: nt.css.Pseudo
 }
 
-/// The rules of one origin.
+/// The rule went. Its entry stays until the rules are filed again.
+priv const DEAD: u32 = 0xffff_ffff
+
+/// One place where a sheet applies. An imported sheet can have several.
+@derive(Copy)
+pub struct Placed {
+    pub sheet: u32
+    /// The block of the sheet, which no other sheet ever has.
+    pub block: u32
+    /// The layer that an `@import` puts the sheet in, or 0.
+    pub within: u16
+    /// How many rules the sheet has.
+    priv size: u32
+    /// How many rules stand in the parts before this one.
+    priv before: u32
+    priv has_layers: bool
+}
+
+/// The rules of an ordered list of sheets, which is what one tree of elements sees: one index for all of
+/// them, so that an element costs the same however many sheets there are. A sheet that comes, goes or
+/// gets another rule changes only its own entries.
 pub struct Rules {
-    priv ids: Bucket
-    priv classes: Bucket
-    priv attrs: Bucket
-    priv tags: Bucket
-    priv any: Bucket
+    priv filed: Vec<Filed>
+    /// By atom, one more than the row in `filed` of the last entry, or 0.
+    priv ids: Vec<u32>
+    priv classes: Vec<u32>
+    priv attrs: Vec<u32>
+    priv tags: Vec<u32>
+    priv any: u32
+    priv parts: Vec<Placed>
+    /// Rows of `parts` in the order they apply.
+    priv order: Vec<u32>
+    priv layers: Layers
+    /// By layer, its position.
+    priv places: Vec<u16>
+    /// How many entries are [[DEAD]].
+    priv dead: u32
     /// Ids and classes ignore ASCII case, and stand here in lowercase.
     priv quirks: bool
 }
 
-/// Collects rules, which [[RulesBuilder.finish]] then groups.
-pub struct RulesBuilder { priv items: Vec<Keyed>, priv order: u32, priv layers: Layers, priv quirks: bool, pub keyframes: Vec<NamedFrames> }
-
-pub fn RulesBuilder.new(quirks: bool) -> RulesBuilder {
-    RulesBuilder { items: [], order: 0, layers: Layers.new(), quirks, keyframes: [] }
+pub fn Rules.new(quirks: bool) -> Rules {
+    Rules { filed: [], ids: [], classes: [], attrs: [], tags: [], any: 0, parts: [], order: [], layers: Layers.new(), places: [UNLAYERED], dead: 0, quirks }
 }
 
-/// Adds a sheet's style rules, except those inside a conditional rule, such as `@media`, that
-/// `applies` refuses. It gets the index of the rule. `number` names the sheet in the entries.
-/// `within` is the layer that an `@import` puts the sheet in, or 0.
-pub fn RulesBuilder.add(
-    mut b: RulesBuilder, sheet: nt.css.Sheet, number: u32, within: u16, mut names: nt.base.Atoms, applies: u32 -> bool
-) {
-    let count = sheet.rules.len().to_u32()
-    let layer_of = Vec.filled(sheet.rules.len(), 0u16)
-    let i: u32 = 0
-    while i < count {
-        let r = sheet.rules[i.to_u64()]
-        let layer: u16 = if r.parent == nt.css.NO_RULE { within } else { layer_of[r.parent.to_u64()] }
+/// Appends the entries under one name to `out`, in the order they were filed.
+@inline priv fn Rules.push_all(r: Rules, last: u32, mut out: Vec<Entry>) {
+    if last == 0 { return }
+    let at = r.filed[last.to_u64() - 1].next
+    while true {
+        let f = r.filed[at.to_u64() - 1]
+        if f.rule != DEAD {
+            let p = r.parts[f.part.to_u64()]
+            out.push(Entry {
+                order: p.before + f.rule, specificity: f.specificity, steps: std.u32.MAX, sheet: p.sheet, rule: f.rule, complex: f.complex
+                layer: r.places[f.layer.to_u64()], pseudo: f.pseudo, is_local: f.is_local, asks: f.asks
+            })
+        }
+        if at == last { return }
+        at = f.next
+    }
+}
+
+@inline priv fn last_at(v: Vec<u32>, name: nt.base.Atom) -> u32 {
+    let i = name.raw.to_u64()
+    if i < v.len() { v[i] } else { 0 }
+}
+
+priv fn Rules.push(mut r: Rules, key: nt.css.Key, f: Filed) {
+    let id = r.filed.len().to_u32() + 1
+    let i = key.name.raw.to_u64()
+    let last = match key.kind {
+        .Id => swap_last(mut r.ids, i, id)
+        .Class => swap_last(mut r.classes, i, id)
+        .Attr => swap_last(mut r.attrs, i, id)
+        .Tag => swap_last(mut r.tags, i, id)
+        .Universal => std.mem.replace(mut r.any, id)
+    }
+    let next = id
+    if last != 0 {
+        next = r.filed[last.to_u64() - 1].next
+        r.filed[last.to_u64() - 1].next = id
+    }
+    r.filed.push(Filed { next, ..f })
+}
+
+priv fn swap_last(mut v: Vec<u32>, i: u64, id: u32) -> u32 {
+    while v.len() <= i { v.push(0) }
+    let last = v[i]
+    v[i] = id
+    last
+}
+
+/// Adds a part behind all others and answers its row.
+pub fn Rules.add_part(mut r: Rules, sheet: u32, block: u32, within: u16) -> u32 {
+    let id = r.parts.len().to_u32()
+    r.parts.push(Placed { sheet, block, within, size: 0, before: 0, has_layers: false })
+    r.order.push(id)
+    id
+}
+
+/// Files the style rules `from..to` of the sheet of `part`, except those inside a conditional rule, such as
+/// `@media`, that `applies` refuses. It gets the index of the rule. `from` and `to` split no rule.
+pub fn Rules.file(mut r: Rules, part: u32, sheet: nt.css.Sheet, from: u64, to: u64, mut names: nt.base.Atoms, applies: u32 -> bool) {
+    let within = r.parts[part.to_u64()].within
+    r.parts[part.to_u64()].size = sheet.rules.len().to_u32()
+    // Of the rules that have others inside, from the outermost in: where each ends, and its layer.
+    let around: Vec<(u32, u16)> = []
+    // Whether the rule is in a `@scope`, and where the outermost one ends.
+    let in_scope = false
+    let scope_end: u32 = 0
+    let i = from.to_u32()
+    while i.to_u64() < to {
+        let x = sheet.rules[i.to_u64()]
+        while !around.is_empty() && around[around.len() - 1].0 <= i { around.truncate(around.len() - 1) }
+        if i >= scope_end { in_scope = false }
+        let layer = if around.is_empty() { within } else { around[around.len() - 1].1 }
         let inside = true
-        match r.kind {
+        match x.kind {
             .Style | .NestedDecls => {
-                if !r.decls.is_empty() {
-                    for c in r.selectors.from..r.selectors.to {
-                        let x = sheet.selectors.complexes[c.to_u64()]
-                        let name = x.key.name
-                        if b.quirks && x.key.kind is .Id | .Class { name = fold(mut names, name) }
-                        b.items.push(Keyed {
-                            kind: x.key.kind, name: if x.key.kind == .Universal { nt.base.Atom.none() } else { name }
-                            entry: Entry {
-                                order: b.order, specificity: x.specificity, steps: std.u32.MAX, sheet: number, rule: i, complex: c
-                                layer, pseudo: x.pseudo
-                            }
-                        })
+                if !x.decls.is_empty() {
+                    for c in x.selectors.from..x.selectors.to {
+                        let s = sheet.selectors.complexes[c.to_u64()]
+                        let key = s.key
+                        if r.quirks && key.kind is .Id | .Class { key.name = fold(mut names, key.name) }
+                        r.push(key, Filed { next: 0, specificity: s.specificity, part, rule: i, complex: c, layer, pseudo: s.pseudo, is_local: !in_scope && is_local(sheet.selectors, c), asks: sheet.selectors.asks(c) })
                     }
-                    b.order += 1
                 }
             }
-            .LayerBlock | .LayerStatement => { layer = b.layers.declare(layer, sheet.slice(r.prelude)) }
-            .Media | .Supports | .Container | .Scope | .StartingStyle => { inside = applies(i) }
+            .LayerBlock | .LayerStatement => {
+                layer = r.layers.declare(layer, sheet.slice(x.prelude))
+                r.parts[part.to_u64()].has_layers = true
+            }
+            .Media | .Supports | .Container | .Scope | .StartingStyle => {
+                inside = applies(i)
+                if x.kind == .Scope && !in_scope {
+                    in_scope = true
+                    scope_end = x.end
+                }
+            }
             // Rules inside the others, such as keyframes, match no element.
             _ => { inside = false }
         }
-        layer_of[i.to_u64()] = layer
-        i = if inside { i + 1 } else { std.num.max(r.end, i + 1) }
+        if inside && x.end > i + 1 { around.push((x.end, layer)) }
+        i = if inside { i + 1 } else { std.num.max(x.end, i + 1) }
     }
 }
 
-/// Declares the layers of a `@layer` prelude and answers the last one, as [[Layers.declare]].
-pub fn RulesBuilder.layer(mut b: RulesBuilder, within: u16, prelude: view str) -> u16 { b.layers.declare(within, prelude) }
+/// Adds a whole sheet behind the others.
+pub fn Rules.add(mut r: Rules, sheet: nt.css.Sheet, number: u32, within: u16, mut names: nt.base.Atoms, applies: u32 -> bool) {
+    let part = r.add_part(number, number, within)
+    r.file(part, sheet, 0, sheet.rules.len(), mut names, applies)
+}
 
-pub fn RulesBuilder.finish(b: RulesBuilder) -> Rules {
-    let layers = b.layers.positions()
-    Rules {
-        ids: group(b.items, .Id, layers), classes: group(b.items, .Class, layers)
-        attrs: group(b.items, .Attr, layers), tags: group(b.items, .Tag, layers)
-        any: group(b.items, .Universal, layers), quirks: b.quirks
+/// Declares the layers of a `@layer` prelude and answers the last one, as [[Layers.declare]].
+pub fn Rules.layer(mut r: Rules, within: u16, prelude: view str) -> u16 { r.layers.declare(within, prelude) }
+
+/// Works out where each part and each layer stands. Every change ends with this.
+pub fn Rules.finish(mut r: Rules) {
+    r.places = r.layers.positions()
+    let before: u32 = 0
+    for p in r.order {
+        r.parts[p.to_u64()].before = before
+        before += r.parts[p.to_u64()].size
     }
+}
+
+/// The parts in the order they apply.
+pub fn Rules.parts_in_order(r: Rules) -> Vec<Placed> { [r.parts[p.to_u64()] for p in r.order] }
+
+/// The rules of a sheet moved: `now` has the new index of each rule that was there, or [[GONE]].
+pub fn Rules.renumber(mut r: Rules, part: u32, now: [u32]) {
+    for f in mut r.filed {
+        if f.part != part || f.rule == DEAD { continue }
+        f.rule = now[f.rule.to_u64()]
+        if f.rule == DEAD { r.dead += 1 }
+    }
+}
+pub const GONE: u32 = DEAD
+
+/// Makes `order` the parts that apply. The others go. False when so much is dead that everything should be
+/// filed anew, or when a part had layers, whose positions follow from who names them first.
+pub fn Rules.arrange(mut r: Rules, move order: Vec<u32>) -> bool {
+    let stays = Vec.filled(r.parts.len(), false)
+    for p in order { stays[p.to_u64()] = true }
+    let goes = false
+    for p in r.order {
+        if stays[p.to_u64()] { continue }
+        if r.parts[p.to_u64()].has_layers { return false }
+        goes = true
+    }
+    if goes {
+        for f in mut r.filed {
+            if f.rule == DEAD || stays[f.part.to_u64()] { continue }
+            f.rule = DEAD
+            r.dead += 1
+        }
+    }
+    r.order = move order
+    r.parts.len() < 2 * r.order.len() + 64
+}
+
+pub fn Rules.is_worn(r: Rules) -> bool { r.dead.to_u64() * 2 > r.filed.len() + 64 }
+
+priv fn has_upper(text: [u8]) -> bool {
+    for c in text { if c >= 'A' && c <= 'Z' { return true } }
+    false
 }
 
 /// The name in lowercase, for quirks mode.
 priv fn fold(mut names: nt.base.Atoms, name: nt.base.Atom) -> nt.base.Atom {
+    if !has_upper(names.text(name)) { return name }
     let text = names.text(name).to_owned()
     names.intern(std.text.ascii_lower_str(text))
 }
 
 /// The keys of the rules in sheets that came or went. Only an element with one of them can match differently.
 pub struct Subjects {
+    priv marked: Vec<Marked>
+    // By atom, what `marked` says, once [[Subjects.index]] has run.
     priv ids: Vec<u8>
     priv classes: Vec<u8>
     priv attrs: Vec<u8>
@@ -154,9 +271,33 @@ pub struct Subjects {
     pub all: bool
     /// There is something in here.
     pub some: bool
+    /// The oldest name in here.
+    priv oldest: u32
 }
 
-pub fn Subjects.new() -> Subjects { Subjects { ids: [], classes: [], attrs: [], tags: [], all: false, some: false } }
+@derive(Copy)
+priv struct Marked { name: nt.base.Atom, kind: nt.css.KeyKind, bits: u8 }
+
+pub fn Subjects.new() -> Subjects { Subjects { marked: [], ids: [], classes: [], attrs: [], tags: [], all: false, some: false, oldest: std.u32.MAX } }
+
+pub fn Subjects.clear(mut s: Subjects) {
+    s.marked.clear()
+    s.ids.clear()
+    s.classes.clear()
+    s.attrs.clear()
+    s.tags.clear()
+    s.all = false
+    s.some = false
+    s.oldest = std.u32.MAX
+}
+
+pub fn Subjects.note(mut s: Subjects, kind: nt.css.KeyKind, name: nt.base.Atom, bits: u8) {
+    s.oldest = std.num.min(s.oldest, name.raw)
+    s.marked.push(Marked { name, kind, bits })
+}
+
+/// Whether all names in here are at least as new as `name`. Then only elements that changed since can have them.
+pub fn Subjects.is_newer(s: Subjects, name: u64) -> bool { s.oldest.to_u64() >= name }
 
 pub fn Subjects.add(mut s: Subjects, sheet: nt.css.Sheet) { s.add_rules(sheet, 0, sheet.rules.len()) }
 
@@ -168,18 +309,28 @@ pub fn Subjects.add_rules(mut s: Subjects, sheet: nt.css.Sheet, from: u64, to: u
             .Style | .NestedDecls => {
                 for c in r.selectors.from..r.selectors.to {
                     let key = sheet.selectors.complexes[c.to_u64()].key
-                    match key.kind {
-                        .Id => { mark(mut s.ids, key.name, 1) }
-                        .Class => { mark(mut s.classes, key.name, 1) }
-                        .Attr => { mark(mut s.attrs, key.name, 1) }
-                        .Tag => { mark(mut s.tags, key.name, 1) }
-                        .Universal => { s.all = true }
-                    }
+                    if key.kind == .Universal { s.all = true } else { s.note(key.kind, key.name, HAS_KEY) }
                 }
             }
             .Media | .Supports | .StartingStyle | .FontFace | .Property => { }
             // Layers change the order of rules in other sheets, and the rest is read elsewhere.
             _ => { s.all = true }
+        }
+    }
+}
+
+/// [[Rules.candidates]] could give the element one of these rules.
+pub const HAS_KEY: u8 = 1
+
+/// Makes [[Subjects.has]] fast enough to ask it about every element.
+pub fn Subjects.index(mut s: Subjects) {
+    for m in s.marked {
+        match m.kind {
+            .Id => { mark(mut s.ids, m.name, m.bits) }
+            .Class => { mark(mut s.classes, m.name, m.bits) }
+            .Attr => { mark(mut s.attrs, m.name, m.bits) }
+            .Tag => { mark(mut s.tags, m.name, m.bits) }
+            .Universal => { }
         }
     }
 }
@@ -197,25 +348,16 @@ pub fn Subjects.has(s: Subjects, doc: nt.dom.Doc, node: nt.base.NodeId) -> bool 
 /// Appends the entries whose key the element has. The rest of each selector is still to be matched.
 pub fn Rules.candidates(r: Rules, doc: nt.dom.Doc, names: nt.base.Atoms, node: nt.base.NodeId, mut out: Vec<Entry>) {
     let id = doc.id_name(node)
-    if !id.is_none() {
-        let key = r.key(names, id)
-        for e in r.ids.of(key) { out.push(e) }
-    }
-    for c in doc.classes(node) {
-        let key = r.key(names, c)
-        for e in r.classes.of(key) { out.push(e) }
-    }
-    if r.attrs.entries.len() != 0 {
-        for a in doc.attrs(node) {
-            for e in r.attrs.of(a.name) { out.push(e) }
-        }
-    }
-    for e in r.tags.of(doc.node(node).name) { out.push(e) }
-    for e in r.any.of(nt.base.Atom.none()) { out.push(e) }
+    if !id.is_none() { r.push_all(last_at(r.ids, r.key(names, id)), mut out) }
+    for c in doc.classes(node) { r.push_all(last_at(r.classes, r.key(names, c)), mut out) }
+    if r.attrs.len() != 0 { for a in doc.attrs(node) { r.push_all(last_at(r.attrs, a.name), mut out) } }
+    r.push_all(last_at(r.tags, doc.node(node).name), mut out)
+    r.push_all(r.any, mut out)
 }
 
 @inline pub fn Rules.key(r: Rules, names: nt.base.Atoms, name: nt.base.Atom) -> nt.base.Atom {
     if !r.quirks { return name }
+    if !has_upper(names.text(name)) { return name }
     let lower = std.text.ascii_lower_str(names.text(name).to_owned())
     names.find(lower) ?? nt.base.Atom.none()
 }
