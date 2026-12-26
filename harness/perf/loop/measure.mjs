@@ -1,6 +1,6 @@
 // Times what people and agents do with Playwright, in Chromium and in ours. The README says what it means.
 //
-//   node harness/perf/loop/measure.mjs --browser out/nosferatab [--only regression,ci,memory,dev] [--runs 3] [--json FILE]
+//   node harness/perf/loop/measure.mjs --browser out/nosferatab [--only regression,ci,memory,dev,recordings,compare] [--runs 3] [--json FILE]
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -11,14 +11,20 @@ import { fetchLightpanda } from '../browsers.mjs'
 import { fetchChromium } from '../../runner/lib/chromium.mjs'
 
 const HERE = import.meta.dirname
-const { values: opt } = parseArgs({ options: { browser: { type: 'string' }, only: { type: 'string', default: 'regression,ci,memory,dev' }, runs: { type: 'string', default: '3' }, json: { type: 'string' }, names: { type: 'string', default: 'chromium,ours' } } })
+const { values: opt } = parseArgs({ options: { browser: { type: 'string' }, only: { type: 'string', default: 'regression,ci,memory,dev,recordings,compare' }, runs: { type: 'string', default: '3' }, json: { type: 'string' }, names: { type: 'string', default: 'chromium,ours' } } })
 const RUNS = Number(opt.runs), WORK = fs.mkdtempSync(path.join(os.tmpdir(), 'loop-'))
+// Our browser keeps its data here instead of in the home folder of whoever runs this.
+process.env.NOSFERATAB_HOME = fs.mkdtempSync(path.join(WORK, 'home-'))
 const only = new Set(opt.only.split(','))
 const browsers = Object.fromEntries(await Promise.all(opt.names.split(',').map(async (n) => [n, fs.realpathSync(n === 'ours' ? opt.browser : n === 'lightpanda' ? fetchLightpanda() : await fetchChromium('chrome-headless-shell'))])))
 
 function prepare() {
   const run = (cmd, args, env) => { const r = spawnSync(cmd, args, { cwd: HERE, encoding: 'utf8', env: { ...process.env, ...env } }); if (r.status !== 0) throw new Error(`${cmd} ${args.join(' ')}\n${r.stdout}${r.stderr}`) }
   if (!fs.existsSync(path.join(HERE, 'node_modules'))) run('npm', ['ci', '--no-audit', '--no-fund'])
+  if (!process.env.PLAYWRIGHT_BROWSERS_PATH) {
+    process.env.PLAYWRIGHT_BROWSERS_PATH = path.join(HERE, '../../.cache/playwright')
+    run('npx', ['playwright', 'install', 'ffmpeg'])
+  }
   for (const r of ['a', 'b']) run('npx', ['vite', 'build', 'app', '--outDir', `dist-${r}`], { VITE_RELEASE: r })
   run('cc', ['-O2', '-Wall', '-o', path.join(WORK, 'who'), 'who.c'])
 }
@@ -90,7 +96,9 @@ const table = (title, rows) => {
 }
 
 const results = {}
-const each = async (what) => { const rows = {}; for (const name of Object.keys(browsers)) rows[name] = await what(name); return rows }
+// Playwright can't start Lightpanda, only connect to it, so it has no suite.
+const suites = Object.keys(browsers).filter((n) => n !== 'lightpanda')
+const each = async (what, names = suites) => { const rows = {}; for (const name of names) rows[name] = await what(name); return rows }
 const PERIOD = 4
 
 prepare()
@@ -104,7 +112,7 @@ try {
       return { 'pictures that differ': r.failed.length, ms: r.ms, which: r.failed.map((f) => f.split(': ')[1]).join(' ') }
     })
     table('Release b against pictures of release a', results.changed)
-    for (const name of Object.keys(browsers)) await suite(name, after, { args: ['--update-snapshots'], env: { PICTURES: path.join(WORK, `${name}-b`) } })
+    for (const name of suites) await suite(name, after, { args: ['--update-snapshots'], env: { PICTURES: path.join(WORK, `${name}-b`) } })
     results.regression = await each(async (name) => {
       const rows = [], methods = {}
       for (let i = 0; i < RUNS; i++) {
@@ -158,7 +166,7 @@ try {
       const other = name === 'lightpanda' ? spawn(browsers[name], ['serve', '--host', '127.0.0.1', '--port', '4505'], { stdio: 'ignore', env: { ...process.env, LIGHTPANDA_DISABLE_TELEMETRY: 'true' } }) : null
       if (other) await new Promise((r) => { setTimeout(r, 500) })
       const from = performance.now()
-      const p = spawn('node', ['dev.mjs', 'http://127.0.0.1:4504', path.join(folder, 'src')], { cwd: HERE, stdio: ['ignore', 'pipe', 'inherit'], env: { ...process.env, BROWSER: browsers[name], LOOP_WATCH: notes, NODE_OPTIONS: `--require ${HERE}/watch.cjs`, ...(other && { CDP: 'http://127.0.0.1:4505' }) } })
+      const p = spawn('node', ['dev.mjs', 'http://127.0.0.1:4504', path.join(folder, 'src')], { cwd: HERE, stdio: ['ignore', 'pipe', 'inherit'], env: { ...process.env, BROWSER: browsers[name], LOOP_WATCH: notes, NODE_OPTIONS: `--require ${HERE}/watch.cjs`, WHO: path.join(WORK, 'who'), ...(other && { CDP: 'http://127.0.0.1:4505', ROOT: other.pid }) } })
       let said = ''
       p.stdout.on('data', (d) => { said += d })
       const eye = spawn(path.join(WORK, 'who'), [other?.pid ?? p.pid, browsers[name], '50', 'memory'], { stdio: ['pipe', 'pipe', 'inherit'] })
@@ -173,9 +181,42 @@ try {
       const { times, problems } = JSON.parse(said), e = JSON.parse(seen)
       if (Object.keys(problems).length) console.log(name, 'could not:', problems)
       return { ...times, 'all of it, ms': ms, 'CPU of the browser, ms': e.cpuMs.browser, 'peak memory of the browser, MB': e.peakMB.browser }
-    })
+    }, Object.keys(browsers))
     near.stop()
     table('Development with Vite, ms', results.dev)
+  }
+  if (only.has('recordings')) {
+    results.recordings = {}
+    const ways = suites.map((n) => [n, `${n}, by Playwright`, { VIDEO: 'on' }])
+    if (browsers.ours) ways.push(['ours', 'ours, by the browser', { VIDEO: 'off', PROOF: '1' }])
+    for (const [name, title, env] of ways) {
+      const rows = []
+      for (let i = 0; i < RUNS; i++) {
+        const r = await suite(name, after, { watch: 50, args: ['--ignore-snapshots'], env: { TRACE: 'off', ...env } })
+        const results = path.join(r.out, 'results'), files = fs.readdirSync(results, { recursive: true }).filter((f) => /(^|\/)(video\.webm|proof\.mp4)$/.test(f))
+        rows.push({ passed: r.passed, failed: r.failed.length, 'whole run, ms': r.ms, 'CPU of the browser, ms': r.eye.cpuMs.browser, 'CPU of Node, ms': r.eye.cpuMs.node, 'CPU of ffmpeg, ms': r.eye.cpuMs.ffmpeg, recordings: files.length, 'all recordings, KB': files.reduce((n, f) => n + fs.statSync(path.join(results, f)).size, 0) / 1000 })
+      }
+      results.recordings[title] = middle(rows)
+    }
+    table('A recording of every test, 1 worker', results.recordings)
+  }
+  if (only.has('compare') && browsers.ours) {
+    const states = []
+    for (const [i, site] of [before, after].entries()) {
+      const r = await suite('ours', site, { args: ['--project=sign in'] })
+      states.push(path.join(WORK, `state-${i}.json`))
+      fs.copyFileSync(path.join(r.out, 'session.json'), states[i])
+    }
+    const pages = ['/', '/orders', '/orders/new', '/customers', '/settings'], times = []
+    let r
+    for (let i = 0; i < RUNS; i++) {
+      const from = performance.now()
+      r = spawnSync(browsers.ours, ['compare', before.url, after.url, '--insecure', '--out', path.join(WORK, 'compared'), ...states.flatMap((s) => ['--state', s]), ...pages.flatMap((p) => ['--path', p])], { cwd: WORK, encoding: 'utf8', env: { ...process.env, PWD: WORK } })
+      times.push(performance.now() - from)
+    }
+    if (r.status !== 5) console.log('compare was meant to find changes:', r.status, r.stdout, r.stderr)
+    results.compare = { ours: { pages: pages.length, 'whole command, ms': median(times) } }
+    table('Two deployments in one command', results.compare)
   }
 } finally {
   before.stop()
