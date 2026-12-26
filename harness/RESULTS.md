@@ -5,7 +5,7 @@ match. "Unreported" counts the cases that are wrong although the browser named n
 each color channel to differ by 2 of 255, because Skia blends slightly differently from one CPU to another. macOS runs
 allow nothing.
 
-"Styles" compares only the properties that the browser reports. In every row up to 2026-12-25 23:31 that is 156 of Chromium's 480.
+"Styles" compares only the properties that the browser reports. In every row up to 2026-12-26 00:17 that is 156 of Chromium's 480, and after that all 480.
 
 | Date (UTC) | Commit | Platform | Cases | Layout | Picture | Styles | Full match | Unreported |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -15,3 +15,5 @@ allow nothing.
 | 2026-12-25 23:26 | f6a4978 | macos-27-arm64 | 104 | 49 (47%) | 32 (31%) | 49 (47%) | 25 (24%) | 33 |
 | 2026-12-25 23:31 | cee05b3 | linux-x64 | 104 | 56 (54%) | 39 (38%) | 73 (70%) | 37 (36%) | 25 |
 | 2026-12-25 23:44 | d0f81c2 | linux-x64 | 104 | 59 (57%) | 47 (45%) | 77 (74%) | 42 (40%) | 24 |
+| 2026-12-26 00:17 | 2f78f53 | linux-x64 | 104 | 62 (60%) | 49 (47%) | 80 (77%) | 44 (42%) | 22 |
+| 2026-12-26 00:55 | 9eebade | linux-x64 | 104 | 67 (64%) | 55 (53%) | 81 (78%) | 51 (49%) | 21 |
