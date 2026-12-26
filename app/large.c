@@ -30,9 +30,19 @@
 #define kMostRoom ((size_t)8 << 30)
 #define kPage ((size_t)16 << 10) /* a multiple of the page size of each system */
 #define kSlots (1u << 15)
-/* Blocks kept for reuse, because new pages have to be cleared by the system. */
+/* Blocks kept for reuse, because the system has to clear new pages. macOS takes the pages of a kept block back
+ * whenever it needs memory, and doesn't count them as ours, so that reserve can be large. Linux has nothing like it. */
+#ifdef __APPLE__
+#define kKept 64
+#define kKeptBytes ((size_t)256 << 20)
+static int lend(void *p, size_t n) { return madvise(p, n, MADV_FREE_REUSABLE) == 0; }
+static int take_back(void *p, size_t n) { return madvise(p, n, MADV_FREE_REUSE) == 0; }
+#else
 #define kKept 16
 #define kKeptBytes ((size_t)16 << 20)
+static int lend(void *p, size_t n) { (void)p; (void)n; return 1; }
+static int take_back(void *p, size_t n) { (void)p; (void)n; return 1; }
+#endif
 
 #ifdef __APPLE__
 static void *(*sys_malloc)(size_t), *(*sys_calloc)(size_t, size_t), *(*sys_realloc)(void *, size_t);
@@ -114,15 +124,19 @@ static void *take(size_t size, int clean) {
       kept[best] = (Block){0};
     }
   }
+  pthread_mutex_unlock(&lock);
+  if (b.at && !take_back((void *)b.at, b.used)) {
+    munmap((void *)b.at, b.room);
+    b.at = 0;
+  }
   if (!b.at) {
     size_t room = size <= kMostRoom / kRoom ? size * kRoom : size;
-    pthread_mutex_unlock(&lock);
     void *p = mmap(NULL, room, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
     if (p == MAP_FAILED && room > size) p = mmap(NULL, room = size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
     if (p == MAP_FAILED) return NULL;
-    pthread_mutex_lock(&lock);
     b = (Block){(uintptr_t)p, size, 0, room};
   }
+  pthread_mutex_lock(&lock);
   b.size = size;
   if (b.used < size) b.used = size;
   int ok = put(b);
@@ -141,6 +155,9 @@ static int give(void *p) {
   Block old[kKept];
   int n = 0;
   if (b.used <= kKeptBytes / 4) {
+    pthread_mutex_unlock(&lock);
+    if (!lend((void *)b.at, b.used)) { munmap((void *)b.at, b.room); return 1; }
+    pthread_mutex_lock(&lock);
     int at = -1;
     for (int i = 0; i < kKept; i++) if (!kept[i].at) at = i;
     /* The oldest go first. They stand in no order, so all go when there is no more place. */
