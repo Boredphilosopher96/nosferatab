@@ -210,6 +210,12 @@ class Driver:
         r = self.send("Runtime.evaluate", expression=source, awaitPromise=True, returnByValue=True)
         return r.get("result", {}).get("value")
 
+    def open(self, **where):
+        """Another page, which is the one to drive from now on."""
+        self.session = None
+        tab = self.send("Target.createTarget", url="about:blank", **where)["targetId"]
+        self.session = self.send("Target.attachToTarget", targetId=tab, flatten=True)["sessionId"]
+
     def go(self, url):
         self.send("Page.navigate", url=url)
         for _ in range(400):
@@ -242,8 +248,7 @@ def start(*flags):
     else:
         sys.exit("nosferatab serve did not start: " + words)
     d = Driver(words[words.index("ws://") :].split()[0])
-    tab = d.send("Target.createTarget", url="about:blank")["targetId"]
-    d.session = d.send("Target.attachToTarget", targetId=tab, flatten=True)["sessionId"]
+    d.open()
     return p, d
 
 
@@ -343,6 +348,14 @@ last, d = start("--profile", "acme")
 d.go(own["wiki"].url + "/")
 got = d.value("document.cookie") or ""
 check("and neither loses what it changed", "theme=dark" in got and "lang=en" in got, got)
+if "crash" in d.send("Page.navigate", url="chrome://crash").get("error", ""):
+    d.open()
+    d.go(own["wiki"].url + "/")
+    check("a page after a crash is still signed in", d.value("document.title") == "wiki", d.value("document.title"))
+d.session = None
+d.open(browserContextId=d.send("Target.createBrowserContext")["browserContextId"])
+d.go(own["wiki"].url + "/")
+check("a new context begins without the profile", d.value("document.title") == "Acme sign-in", d.value("document.title"))
 end(last, d)
 fresh, d = start()
 d.go(own["wiki"].url + "/")

@@ -24,6 +24,7 @@
 #include <stdatomic.h>
 #include <sys/event.h>
 #include <sys/ptrace.h>
+#include <sys/sysctl.h>
 #include <sys/types.h>
 #else
 #include <sys/epoll.h>
@@ -520,53 +521,54 @@ int32_t nt_guard_is_hardened(void) {
 }
 
 #ifdef __APPLE__
-/* Part of the system's library. The first is public but marked as outdated since 10.8, without anything
- * in its place for command-line tools. Chromium and Safari use it. The second is how both test theirs. */
-extern int sandbox_init(const char *profile, uint64_t flags, char **error);
-extern void sandbox_free_error(char *error);
+/* Parts of the system's library that no public header has, except for one that is marked as outdated. Apple
+ * offers nothing in their place to command-line tools. Chromium enters its sandbox in the same way, in
+ * sandbox/mac/seatbelt.cc. */
 extern int sandbox_check(pid_t pid, const char *operation, int type, ...);
-enum { FILTER_PATH = 1, FILTER_GLOBAL_NAME = 2 };
-#endif
+extern char *sandbox_extension_issue_file(const char *class, const char *path, uint32_t flags);
+extern int64_t sandbox_extension_consume(const char *token);
+enum { FILTER_NONE = 0, FILTER_PATH = 1, FILTER_GLOBAL_NAME = 2 };
 
-#ifdef __APPLE__
-/* What sandbox_init does in one step. Chromium uses these three as well. They are looked up when needed,
- * so that a system without them falls back to sandbox_init. */
-typedef void *(*compile_fn)(const char *policy, void *params, char **error);
-typedef int (*apply_fn)(void *profile);
-typedef void (*free_fn)(void *profile);
+struct profile {
+  char *builtin;
+  const uint8_t *data;
+  size_t size;
+};
+typedef struct profile *(*compile_fn)(const char *policy, void *params, char **error);
+typedef int (*apply_fn)(struct profile *profile);
+typedef void (*release_fn)(struct profile *profile);
+
+static void *sandbox_function(const char *name) {
+  static void *lib;
+  if (!lib) lib = dlopen("/usr/lib/libsandbox.1.dylib", RTLD_NOW | RTLD_LOCAL);
+  return lib ? dlsym(lib, name) : NULL;
+}
 
 static struct {
   pthread_t thread;
   char *policy, *error;
-  void *profile;
-  apply_fn apply;
-  free_fn release;
+  struct profile *profile;
   int begun;
-} closing;
+} translation;
 
 static void *translate(void *unused) {
   (void)unused;
-  void *lib = dlopen("/usr/lib/libsandbox.1.dylib", RTLD_NOW | RTLD_LOCAL);
-  if (!lib) return NULL;
-  compile_fn compile = (compile_fn)dlsym(lib, "sandbox_compile_string");
-  closing.apply = (apply_fn)dlsym(lib, "sandbox_apply");
-  closing.release = (free_fn)dlsym(lib, "sandbox_free_profile");
-  if (compile && closing.apply && closing.release) closing.profile = compile(closing.policy, NULL, &closing.error);
+  compile_fn compile = (compile_fn)sandbox_function("sandbox_compile_string");
+  if (compile) translation.profile = compile(translation.policy, NULL, &translation.error);
   return NULL;
 }
 #endif
 
-int32_t nt_guard_confine_begin(const uint8_t *policy, size_t policy_len) {
+int32_t nt_guard_translate(const uint8_t *policy, size_t policy_len) {
 #ifdef __APPLE__
-  if (closing.begun) return NT_GUARD_FAILED;
-  memset(&closing, 0, sizeof closing);
-  closing.policy = text(policy, policy_len);
-  if (!closing.policy) return NT_GUARD_FAILED;
-  if (pthread_create(&closing.thread, NULL, translate, NULL) != 0) {
-    free(closing.policy);
+  if (translation.begun) return NT_GUARD_FAILED;
+  memset(&translation, 0, sizeof translation);
+  translation.policy = text(policy, policy_len);
+  if (pthread_create(&translation.thread, NULL, translate, NULL) != 0) {
+    free(translation.policy);
     return NT_GUARD_FAILED;
   }
-  closing.begun = 1;
+  translation.begun = 1;
   return NT_GUARD_OK;
 #else
   (void)policy, (void)policy_len;
@@ -574,25 +576,87 @@ int32_t nt_guard_confine_begin(const uint8_t *policy, size_t policy_len) {
 #endif
 }
 
-int32_t nt_guard_confine_end(void) {
+int32_t nt_guard_translated(uint8_t *out, size_t out_len, uint64_t *len) {
+  *len = 0;
 #ifdef __APPLE__
-  if (!closing.begun) return NT_GUARD_FAILED;
-  closing.begun = 0;
-  pthread_join(closing.thread, NULL);
-  int done = 0;
-  if (closing.profile) {
-    done = closing.apply(closing.profile) == 0;
-    closing.release(closing.profile);
-  } else if (!closing.error) {
-    done = sandbox_init(closing.policy, 0, &closing.error) == 0;
+  if (!translation.begun) return NT_GUARD_FAILED;
+  translation.begun = 0;
+  pthread_join(translation.thread, NULL);
+  free(translation.policy);
+  if (translation.error) {
+    fprintf(stderr, "nosferatab: sandbox: %s\n", translation.error);
+    free(translation.error);
   }
-  if (closing.error) {
-    fprintf(stderr, "nosferatab: sandbox: %s\n", closing.error);
-    sandbox_free_error(closing.error);
+  struct profile *p = translation.profile;
+  if (!p) return NT_GUARD_FAILED;
+  int result = p->size <= out_len ? NT_GUARD_OK : NT_GUARD_FAILED;
+  if (result == NT_GUARD_OK) {
+    memcpy(out, p->data, p->size);
+    *len = p->size;
   }
-  free(closing.policy);
-  return done ? NT_GUARD_OK : NT_GUARD_FAILED;
+  release_fn release = (release_fn)sandbox_function("sandbox_free_profile");
+  if (release) release(p);
+  return result;
 #else
+  (void)out, (void)out_len;
+  return NT_GUARD_UNSUPPORTED;
+#endif
+}
+
+int32_t nt_guard_enter(const uint8_t *translated, size_t len) {
+#ifdef __APPLE__
+  apply_fn apply = (apply_fn)sandbox_function("sandbox_apply");
+  struct profile p = {NULL, translated, len};
+  return apply && len && apply(&p) == 0 ? NT_GUARD_OK : NT_GUARD_FAILED;
+#else
+  (void)translated, (void)len;
+  return NT_GUARD_UNSUPPORTED;
+#endif
+}
+
+int32_t nt_guard_grant(const uint8_t *class_text, size_t class_len, const uint8_t *path_text, size_t path_len, uint8_t *out, size_t out_len, uint64_t *len) {
+  *len = 0;
+#ifdef __APPLE__
+  char *class = text(class_text, class_len), *path = text(path_text, path_len);
+  char *token = sandbox_extension_issue_file(class, path, 0);
+  free(class);
+  free(path);
+  if (!token) return NT_GUARD_FAILED;
+  size_t n = strlen(token);
+  int result = n <= out_len ? NT_GUARD_OK : NT_GUARD_FAILED;
+  if (result == NT_GUARD_OK) {
+    memcpy(out, token, n);
+    *len = n;
+  }
+  free(token);
+  return result;
+#else
+  (void)class_text, (void)class_len, (void)path_text, (void)path_len, (void)out, (void)out_len;
+  return NT_GUARD_UNSUPPORTED;
+#endif
+}
+
+int32_t nt_guard_use_grant(const uint8_t *token_text, size_t token_len) {
+#ifdef __APPLE__
+  char *token = text(token_text, token_len);
+  int64_t handle = sandbox_extension_consume(token);
+  free(token);
+  return handle >= 0 ? NT_GUARD_OK : NT_GUARD_FAILED;
+#else
+  (void)token_text, (void)token_len;
+  return NT_GUARD_UNSUPPORTED;
+#endif
+}
+
+int32_t nt_guard_system_build(uint8_t *out, size_t out_len, uint64_t *len) {
+  *len = 0;
+#ifdef __APPLE__
+  size_t n = out_len;
+  if (sysctlbyname("kern.osversion", out, &n, NULL, 0) != 0 || n == 0) return NT_GUARD_FAILED;
+  *len = n - 1;
+  return NT_GUARD_OK;
+#else
+  (void)out, (void)out_len;
   return NT_GUARD_UNSUPPORTED;
 #endif
 }
@@ -603,7 +667,8 @@ int32_t nt_guard_is_denied(int32_t what, const uint8_t *name_text, size_t name_l
   int denied = what == 0   ? sandbox_check(getpid(), "mach-lookup", FILTER_GLOBAL_NAME, name)
                : what == 1 ? sandbox_check(getpid(), "file-read-data", FILTER_PATH, name)
                : what == 2 ? sandbox_check(getpid(), "file-write-data", FILTER_PATH, name)
-                           : sandbox_check(getpid(), "process-exec*", FILTER_PATH, "/bin/sh");
+               : what == 3 ? sandbox_check(getpid(), "process-exec*", FILTER_PATH, "/bin/sh")
+                           : sandbox_check(getpid(), NULL, FILTER_NONE);
   free(name);
   /* -1 means that it did not understand the question. */
   return denied == 1;
