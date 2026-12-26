@@ -37,8 +37,9 @@ namespace {
 // the ring of its tree, and kHeld the values kept on it: a map, or the value itself while a node has only
 // one. kNode has what the shortest answers need, see near. kOwn has the node's
 // `style`, once a script has asked for it.
-// The `style` of a node is of the shim alone: it has no identity, the node in kHeld, and a number in kOwn.
-// It keeps the node's `classList` in kNext.
+// The `style` and the `classList` of a node are of the shim alone: they have no identity, the node in kHeld, and their
+// Own in kOwn. The first keeps the second in kNext.
+enum Own { kOwnStyle = 1, kOwnClasses = 2 };
 enum { kSelf, kNext, kHeld, kNode, kOwn, kFields };
 // The id of the page's document among its nodes.
 constexpr uint32_t kDocument = 1;
@@ -177,11 +178,16 @@ Identity *identity(v8::Isolate *iso, Local<v8::Object> o) {
   if (!small_field(o, kSelf, &at)) return nullptr;
   return static_cast<nt_v8_rt *>(iso->GetData(0))->identities[at];
 }
-// Whether a wrapper is the `style` of a node, see style_got.
-inline bool is_own_style(Local<v8::Object> o) { uint32_t n; return small_field(o, kOwn, &n); }
+// Whether a wrapper is the `style` or the `classList` of a node, see own_object.
+inline bool is_own(Local<v8::Object> o) { uint32_t n; return small_field(o, kOwn, &n); }
 // The node of such an object, or NULL once its world is closed.
-const Identity *style_owner(v8::Isolate *iso, Local<v8::Object> o) {
+const Identity *own_owner(v8::Isolate *iso, Local<v8::Object> o) {
   return identity(iso, o->GetInternalField(kHeld).As<Value>().As<v8::Object>());
+}
+uint32_t own_iface(const nt_v8_rt *rt, Local<v8::Object> o) {
+  uint32_t what = kOwnStyle;
+  small_field(o, kOwn, &what);
+  return rt->own_iface[what - 1];
 }
 void identify(nt_v8_rt *rt, Local<v8::Object> o, Identity *who) {
   if (who && !who->at) {
@@ -604,8 +610,8 @@ bool call_host(World *w, const Method *m, uint32_t op, Local<Value> self, v8::Re
     f.self = self;
     f.serial = ++rt->serial & 0x7fffffff;
     call.self.handle = kTemp | uint64_t(f.serial) << 32 | kSelfTemp;
-    if (Local<v8::Object> o = self.As<v8::Object>(); call.self.kind == NT_V8_OBJECT && !call.self.len && self->IsObject() && is_wrapper(o) && is_own_style(o))
-      if (const Identity *who = style_owner(rt->iso, o)) { call.self.kind = NT_V8_NODE; call.self.at = who->id; call.self.len = who->extra; }
+    if (Local<v8::Object> o = self.As<v8::Object>(); call.self.kind == NT_V8_OBJECT && !call.self.len && self->IsObject() && is_wrapper(o) && is_own(o))
+      if (const Identity *who = own_owner(rt->iso, o)) { call.self.kind = NT_V8_NODE; call.self.at = who->id; call.self.len = who->extra; }
   }
   rt->loan = {};
   rt->frame = &f;
@@ -682,8 +688,8 @@ struct Args {
 // Sets a property of an inline style the short way, see NT_V8_STYLE_PUT. The tree that the host lent stays
 // lent, since a style changes nothing in it. Answers false when the operation itself has to run.
 bool style_set(nt_v8_rt *rt, uint32_t op, Local<v8::Object> self, Local<v8::String> name, Local<Value> v) {
-  if (!is_own_style(self)) return false;
-  const Identity *who = style_owner(rt->iso, self);
+  if (!is_own(self)) return false;
+  const Identity *who = own_owner(rt->iso, self);
   if (!who) return false;
   if (rt->waiting.count) nt_send_waiting(rt);
   World *w = static_cast<const Wrapper *>(who)->world;
@@ -872,28 +878,36 @@ template <char What>
 void near_called(const v8::FunctionCallbackInfo<Value> &info) {
   if (!near_answer<What>(info)) member_called(info);
 }
-// `style` of a node. The host needs no object of its own for it: the node says everything, so this makes the object
+// The host needs no objects of its own for `style` and `classList`: the node says everything, so this makes the object
 // alone, in the node's world. The two hold each other, and V8 drops them together. Empty for what is no node, or once
 // the world is closed.
-Local<v8::Object> style_of(v8::Isolate *iso, Local<v8::Object> self) {
-  Local<Value> own = self->GetInternalField(kOwn).As<Value>();
-  if (own->IsObject()) return own.As<v8::Object>();
-  const Identity *who = identity(iso, self);
+Local<v8::Object> own_object(v8::Isolate *iso, Local<v8::Object> node, Own what) {
+  const Identity *who = identity(iso, node);
   if (!who || !who->is_node) return {};
   World *w = static_cast<const Wrapper *>(who)->world;
-  nt_v8_rt *rt = w->rt;
-  for (uint32_t i = 0; rt->style_iface == UINT32_MAX; i++) if (rt->interfaces[i].name == "CSSStyleDeclaration") rt->style_iface = i;
-  if (w->own_style.IsEmpty()) {
-    Local<v8::Object> pattern = new_object(w, rt->style_iface);
+  v8::Global<v8::Object> &made = w->own[what - 1];
+  if (made.IsEmpty()) {
+    nt_v8_rt *rt = w->rt;
+    const char *name = what == kOwnStyle ? "CSSStyleDeclaration" : "DOMTokenList";
+    uint32_t &iface = rt->own_iface[what - 1];
+    for (uint32_t i = 0; iface == UINT32_MAX; i++) if (rt->interfaces[i].name == name) iface = i;
+    Local<v8::Object> pattern = new_object(w, iface);
     if (pattern.IsEmpty()) return {};
     identify(rt, pattern, nullptr);
-    pattern->SetInternalField(kOwn, v8::Integer::New(iso, 1));
-    if (w->ready[rt->style_iface]) w->own_style.Reset(iso, pattern);
+    pattern->SetInternalField(kOwn, v8::Integer::New(iso, what));
+    if (!w->ready[iface]) return {};
+    made.Reset(iso, pattern);
   }
-  if (w->own_style.IsEmpty()) return {};
-  Local<v8::Object> o = w->own_style.Get(iso)->Clone(iso);
-  o->SetInternalField(kHeld, self);
-  self->SetInternalField(kOwn, o);
+  Local<v8::Object> o = made.Get(iso)->Clone(iso);
+  o->SetInternalField(kHeld, node);
+  return o;
+}
+// `style` of a node, which is always the same object.
+Local<v8::Object> style_of(v8::Isolate *iso, Local<v8::Object> node) {
+  Local<Value> own = node->GetInternalField(kOwn).As<Value>();
+  if (own->IsObject()) return own.As<v8::Object>();
+  Local<v8::Object> o = own_object(iso, node, kOwnStyle);
+  if (!o.IsEmpty()) node->SetInternalField(kOwn, o);
   return o;
 }
 void style_got(const v8::FunctionCallbackInfo<Value> &info) {
@@ -901,16 +915,16 @@ void style_got(const v8::FunctionCallbackInfo<Value> &info) {
   if (o.IsEmpty()) return member_called(info);
   info.GetReturnValue().Set(o);
 }
-// `classList` of an element, which is always the same object too. The element has no field left for it, so its `style`
-// keeps it, in kNext.
+// `classList` of an element. The element has no field left for it, so its `style` keeps it.
 void classes_got(const v8::FunctionCallbackInfo<Value> &info) {
   Local<v8::Object> keeper = style_of(info.GetIsolate(), info.This());
   if (keeper.IsEmpty()) return member_called(info);
   Local<Value> own = keeper->GetInternalField(kNext).As<Value>();
   if (own->IsObject()) return info.GetReturnValue().Set(own);
-  member_called(info);
-  Local<Value> made = info.GetReturnValue().Get();
-  if (made->IsObject()) keeper->SetInternalField(kNext, made);
+  Local<v8::Object> o = own_object(info.GetIsolate(), info.This(), kOwnClasses);
+  if (o.IsEmpty()) return member_called(info);
+  keeper->SetInternalField(kNext, o);
+  info.GetReturnValue().Set(o);
 }
 // `onclick = f` and the like. Frameworks set the same function again on every render, which changes
 // nothing: a node keeps its handler for as long as it is set.
@@ -1002,7 +1016,7 @@ v8::Intercepted name_get(Local<v8::Name> name, const v8::PropertyCallbackInfo<Va
 }
 v8::Intercepted name_set(Local<v8::Name> name, Local<Value> v, const v8::PropertyCallbackInfo<v8::Boolean> &info) {
   auto *rt = static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0));
-  if (info.Data().As<v8::Uint32>()->Value() == rt->style_iface && style_set(rt, NT_V8_STYLE_PUT, info.Holder(), name.As<v8::String>(), v)) {
+  if (info.Data().As<v8::Uint32>()->Value() == rt->own_iface[kOwnStyle - 1] && style_set(rt, NT_V8_STYLE_PUT, info.Holder(), name.As<v8::String>(), v)) {
     info.GetReturnValue().Set(true);
     return v8::Intercepted::kYes;
   }
@@ -1372,7 +1386,7 @@ struct PacketWriter final : v8::ValueSerializer::Delegate {
       return v8::Just(true);
     }
     const Identity *who = is_wrapper(o) ? identity(iso, o) : nullptr;
-    std::string name = who ? rt->interfaces[who->iface].name : is_wrapper(o) && is_own_style(o) ? "CSSStyleDeclaration" : "Object";
+    std::string name = who ? rt->interfaces[who->iface].name : is_wrapper(o) && is_own(o) ? rt->interfaces[own_iface(rt, o)].name : "Object";
     throw_uncloneable(rt, w, name == "MessagePort" ? "A MessagePort could not be cloned because it was not transferred." : name + " object could not be cloned.");
     return v8::Nothing<bool>();
   }
@@ -2601,7 +2615,7 @@ nt_v8_val nt_v8_keep_on(nt_v8_rt *rt, nt_v8_val owner, nt_v8_val v) {
   rt->slots[at].root = false;
   rt->slots[at].value.SetWeak();
   Local<v8::Map> held;
-  if (is_wrapper(o) && !is_own_style(o)) {
+  if (is_wrapper(o) && !is_own(o)) {
     World *w = world_of(cx);
     if (w && o == cx->Global()) {
       held = w->held.Get(iso);

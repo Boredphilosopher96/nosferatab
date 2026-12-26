@@ -200,7 +200,7 @@ struct World {
   v8::Global<v8::Function> dom_exception;
   std::vector<bool> ready;  // interfaces that were set up here
   std::vector<v8::Global<v8::Object>> patterns;  // by interface: an object to copy, which no script sees
-  v8::Global<v8::Object> own_style;  // the same for the `style` of a node
+  v8::Global<v8::Object> own[2];  // the same for the `style` and the `classList` of a node
   std::vector<Wrapper *> nodes;  // by node id
   Keyed<Wrapper *> objects;
 };
@@ -321,7 +321,7 @@ struct nt_v8_rt {
   v8::Global<v8::Context> last_context;
   World *last_world = nullptr;
   StyleNames style_names;
-  uint32_t style_iface = UINT32_MAX;  // CSSStyleDeclaration, once a node has one
+  uint32_t own_iface[2] = {UINT32_MAX, UINT32_MAX};  // CSSStyleDeclaration and DOMTokenList, once a node has one
   std::deque<Identity> windows;    // global objects can outlive their world
   int32_t window = -1;
   bool has_global = false;     // the global object's template is complete
