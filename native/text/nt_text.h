@@ -32,9 +32,22 @@ typedef struct {
 NT_API int64_t nt_hb_shape(const nt_hb_run *run, const uint8_t *text, size_t len, const uint8_t *lang, size_t lang_len,
                            const nt_hb_feature *features, size_t nfeatures, nt_hb_glyph *out, size_t cap);
 
+/* The glyph by the font's own character map, 0 when absent. CoreText also answers for characters that the
+   map lacks, such as U+2010 with the glyph of "-", and shaping would then not find them. */
+NT_API uint32_t nt_hb_char_glyph(uint32_t font, uint32_t codepoint);
+
 /* Whether the font has this substitution for the script, both as tags, as in Blink's
  * OpenTypeCapsSupport. */
 NT_API int32_t nt_hb_has_feature(uint32_t font, uint32_t script, uint32_t feature);
+
+/* Whether the font shapes these characters one by one and pair by pair, so that the glyphs of any text
+ * of them follow from those of each character and of each two. Reads script, font and features as
+ * nt_hb_shape does. Sets alone[i] for a character for which that doesn't hold, and bit j of the n bits
+ * from i * n on in pairs for two that may become one glyph. The first character must be the space.
+ * 0 when it holds for none, and 2 when, besides, no glyph depends on characters beyond a space, except
+ * for what a pair adds. */
+NT_API int32_t nt_hb_pairwise(const nt_hb_run *run, const uint8_t *lang, size_t lang_len, const nt_hb_feature *features, size_t nfeatures,
+                              const uint32_t *chars, size_t n, uint8_t *alone, uint8_t *pairs, size_t pairs_len);
 
 enum nt_icu_break { NT_ICU_GRAPHEME, NT_ICU_WORD, NT_ICU_LINE };
 /* Boundaries, without 0 and with the end. The top bit marks a word that has letters or numbers

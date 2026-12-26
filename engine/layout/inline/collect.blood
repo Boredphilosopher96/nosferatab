@@ -1,43 +1,101 @@
-/// From the box tree to a prepared paragraph, which is kept for every width the block is laid out in.
+/// From the box tree to a prepared paragraph, which holds for every width the block is laid out in.
 namespace nt.layout
 
-/// Paragraphs by the box that contains them.
+/// Paragraphs by the box that contains them. Of a paragraph that waits for the next width only what can't
+/// be worked out is kept, in lists that all of them share. Its glyphs are in `Work.glyphs` as long as lines
+/// show them. [[take_paragraph]] unpacks it.
 pub struct Paragraphs {
-    priv rows: Vec<Prepared>
-    /// By box: a row plus one, [[DROPPED]], or 0.
+    priv rows: Vec<Packed>
+    /// By box: a row plus one, 0, a row of `shorts` with [[SHORT]], or [[DROPPED]] and the number of the
+    /// layout that dropped it.
     priv by_box: Vec<u32>
     /// Rows without a paragraph.
     priv free: Vec<u32>
+    priv text: str
+    priv items: Vec<InlineItem>
+    priv origins: Vec<Origin>
+    priv runs: Vec<ShapedRun>
+    priv clusters: Vec<u32>
+    priv breaks: Vec<nt.text.BreakAt>
+    /// Entries in these lists that belong to no row.
+    priv waste: u64
+    /// Whole paragraphs of blocks between whose lines another block is being laid out, innermost last.
+    priv open: Vec<(BoxId, Prepared)>
     /// Emptied paragraphs, whose memory the next ones use.
     priv spare: Vec<Prepared>
+    /// Texts whose glyphs are in the tree already.
+    priv shorts: Vec<Short>
     priv around: Vec<Around>
     priv shaped: nt.text.Shaped
 }
 
-/// The paragraph was laid out and then dropped. If a long one is needed again, it stays.
-priv const DROPPED: u32 = std.u32.MAX
+/// Rows of one of the lists.
+@derive(Copy)
+priv struct Stretch { first: u32, end: u32 }
+
+@derive(Copy)
+priv struct Packed {
+    text: Stretch
+    items: Stretch
+    origins: Stretch
+    runs: Stretch
+    clusters: Stretch
+    /// What ICU said, if it was asked, and the language in [[Looks]].
+    breaks: Stretch
+    asked: Option<(nt.text.Strictness, bool)>
+    locale: u32
+    bidi: bool
+    base: BaseDirection
+    has_boxed: bool
+}
+
+/// Set for a paragraph that was laid out and then dropped. If a later layout needs it again, it stays.
+priv const DROPPED: u32 = 1 << 31
+@inline priv fn has_row(row: u32) -> bool { row != 0 && row & (DROPPED | SHORT) == 0 }
 priv const MAX_SPARE: u64 = 16
-/// Paragraphs up to this many bytes are always dropped. Their words come from the text package's cache
-/// when they are prepared again, which costs no more than keeping them and takes no memory.
-priv const CHEAP_TEXT: u64 = 64
+priv const MAX_OPEN: u64 = 64
+/// Paragraphs up to this many bytes are dropped once they are laid out, since few are needed again.
+priv const SHORT_TEXT: u64 = 64
+/// No list gets longer, so that 32 bits always count its rows.
+priv const MAX_LIST: u64 = 1 << 31
 
 pub fn Paragraphs.new() -> Paragraphs {
-    Paragraphs { rows: [], by_box: [], free: [], spare: [], around: [], shaped: nt.text.Shaped.new() }
+    Paragraphs {
+        rows: [], by_box: [], free: [], text: "", items: [], origins: [], runs: [], clusters: [], breaks: []
+        waste: 0, open: [], spare: [], shorts: [], around: [], shaped: nt.text.Shaped.new()
+    }
+}
+
+priv fn Packed.size(r: Packed) -> u64 {
+    let sum: u64 = 0
+    for p in [r.text, r.items, r.origins, r.runs, r.clusters, r.breaks] { sum += (p.end - p.first).to_u64() }
+    sum
+}
+
+/// A box is in `open` once at most.
+priv fn Paragraphs.take_open(mut p: Paragraphs, container: BoxId) -> Option<Prepared> {
+    let i = p.open.len()
+    while i > 0 {
+        i -= 1
+        if p.open[i].0 == container { return .Some((try p.open.swap_remove(i)).ok()?.1) }
+    }
+    .None
 }
 
 /// Forgets the paragraph of a box whose content changed.
 pub fn Paragraphs.forget(mut p: Paragraphs, container: BoxId) {
+    let _ = p.take_open(container)
     if container.at() >= p.by_box.len() { return }
     let row = p.by_box[container.at()]
-    if row == 0 { return }
     p.by_box[container.at()] = 0
-    if row == DROPPED { return }
-    p.rows[(row - 1).to_u64()] = Prepared.empty()
+    if !has_row(row) { return }
+    p.waste += p.rows[(row - 1).to_u64()].size()
     p.free.push(row - 1)
 }
 
 /// Gives boxes their new ids. `new_ids` has 0 for those that are gone or changed.
 pub fn Paragraphs.renumber(mut p: Paragraphs, new_ids: [BoxId], count: u64) {
+    p.open.clear()
     let by_box: Vec<u32> = Vec.filled(count, 0)
     for old in 0..p.by_box.len() {
         let row = p.by_box[old]
@@ -47,54 +105,170 @@ pub fn Paragraphs.renumber(mut p: Paragraphs, new_ids: [BoxId], count: u64) {
             continue
         }
         by_box[new_ids[old].at()] = row
-        if row == DROPPED { continue }
-        for item in mut p.rows[(row - 1).to_u64()].p.items { item.box = new_ids[item.box.at()] }
-        // They keep their order, which finding one needs.
-        for box in mut p.rows[(row - 1).to_u64()].p.boxed { box = new_ids[box.at()] }
+        if !has_row(row) { continue }
+        let own = p.rows[(row - 1).to_u64()].items
+        for i in own.first..own.end { p.items[i.to_u64()].box = new_ids[p.items[i.to_u64()].box.at()] }
     }
     p.by_box = move by_box
 }
 
-/// Takes the paragraph out, since laying out its inline blocks may need the others. Give it back
-/// with [[give_paragraph]] or [[drop_paragraph]].
+priv fn copy_rows<T: std.Copy>(mut to: Vec<T>, from: [T], part: Stretch) {
+    let count = (part.end - part.first).to_u64()
+    let used = to.len()
+    if count == 0 { return }
+    to.items.reserve(count)
+    to.items.copy_from_slice(used, from, part.first.to_u64(), count)
+}
+priv fn stretch_of(first: u64, end: u64) -> Stretch { Stretch { first: first.to_u32(), end: end.to_u32() } }
+
+priv fn Paragraphs.is_full(p: Paragraphs) -> bool {
+    p.text.len() >= MAX_LIST || p.items.len() >= MAX_LIST || p.origins.len() >= MAX_LIST || p.runs.len() >= MAX_LIST || p.clusters.len() >= MAX_LIST || p.breaks.len() >= MAX_LIST
+}
+
+priv fn Paragraphs.pack(mut p: Paragraphs, s: Prepared, looks: Looks) -> Packed {
+    let text = p.text.len()
+    let items = p.items.len()
+    let origins = p.origins.len()
+    let runs = p.runs.len()
+    let clusters = p.clusters.len()
+    p.text.push(s.p.text)
+    p.items.append_copy(s.p.items)
+    p.origins.append_copy(s.p.origins)
+    p.runs.append_copy(s.runs)
+    p.clusters.append_copy(s.clusters)
+    let row = Packed {
+        text: stretch_of(text, p.text.len()), items: stretch_of(items, p.items.len()), origins: stretch_of(origins, p.origins.len()), runs: stretch_of(runs, p.runs.len())
+        clusters: stretch_of(clusters, p.clusters.len()), breaks: Stretch { first: 0, end: 0 }, asked: .None, locale: 0, bidi: s.p.bidi, base: s.base, has_boxed: !s.p.boxed.is_empty()
+    }
+    p.pack_breaks(s, looks, mut row)
+    row
+}
+
+priv fn Paragraphs.pack_breaks(mut p: Paragraphs, s: Prepared, looks: Looks, mut row: Packed) {
+    if !s.breaks.was_asked() { return }
+    let .Some(locale) = looks.locale_row(s.breaks.locale()) else { return }
+    let first = p.breaks.len()
+    row.asked = s.breaks.save(mut p.breaks)
+    row.breaks = stretch_of(first, p.breaks.len())
+    row.locale = locale
+}
+
+priv fn Paragraphs.unpack(p: Paragraphs, r: Packed, looks: Looks, glyphs: [nt.text.Glyph], mut s: Prepared) {
+    s.p.text = ""
+    s.p.text.push(p.text[r.text.first.to_u64()..r.text.end.to_u64()])
+    copy_rows(mut s.p.items, p.items, r.items)
+    copy_rows(mut s.p.origins, p.origins, r.origins)
+    copy_rows(mut s.runs, p.runs, r.runs)
+    copy_rows(mut s.clusters, p.clusters, r.clusters)
+    if r.has_boxed { s.p.boxed = boxed_of(s.p.items) }
+    s.p.bidi = r.bidi
+    s.base = r.base
+    s.is_written = true
+    s.segments.fill(s.p.text)
+    if r.asked is .Some(v) { s.breaks.restore(looks.locale_at(r.locale), v, p.breaks.view_of()[r.breaks.first.to_u64()..r.breaks.end.to_u64()]) }
+    s.find_places(looks, glyphs)
+}
+
+/// Moves the rows together once more than half of the lists is waste.
+priv fn Paragraphs.tidy(mut p: Paragraphs) {
+    let size = p.text.len() + p.items.len() + p.origins.len() + p.runs.len() + p.clusters.len() + p.breaks.len()
+    if p.waste < 65536 || p.waste * 2 < size { return }
+    let old = std.mem.replace(mut p, Paragraphs.new())
+    for box in 0..old.by_box.len() {
+        let row = old.by_box[box]
+        if !has_row(row) { continue }
+        let r = old.rows[(row - 1).to_u64()]
+        let to = r
+        to.text = Stretch { first: p.text.len().to_u32(), end: 0 }
+        p.text.push(old.text[r.text.first.to_u64()..r.text.end.to_u64()])
+        to.text.end = p.text.len().to_u32()
+        to.items = moved_rows(mut p.items, old.items, r.items)
+        to.origins = moved_rows(mut p.origins, old.origins, r.origins)
+        to.runs = moved_rows(mut p.runs, old.runs, r.runs)
+        to.clusters = moved_rows(mut p.clusters, old.clusters, r.clusters)
+        to.breaks = moved_rows(mut p.breaks, old.breaks, r.breaks)
+        p.rows.push(to)
+        old.by_box[box] = p.rows.len().to_u32()
+    }
+    p.by_box = std.mem.take(mut old.by_box)
+    p.open = std.mem.take(mut old.open)
+    p.spare = std.mem.take(mut old.spare)
+    p.shorts = std.mem.take(mut old.shorts)
+}
+
+priv fn moved_rows<T: std.Copy>(mut to: Vec<T>, from: [T], part: Stretch) -> Stretch {
+    let first = to.len()
+    copy_rows(mut to, from, part)
+    stretch_of(first, to.len())
+}
+
+/// The paragraph of a block, to be given back with [[give_paragraph]] or [[drop_paragraph]].
 pub fn take_paragraph(mut w: Work, input: Input, container: BoxId) -> Prepared needs { nt.text.Shaper } {
     let at = container.at()
+    if w.inlines.paragraphs.take_open(container) is .Some(s) { return s }
     while w.inlines.paragraphs.by_box.len() <= at { w.inlines.paragraphs.by_box.push(0) }
     let row = w.inlines.paragraphs.by_box[at]
-    if row != 0 && row != DROPPED { return std.mem.replace(mut w.inlines.paragraphs.rows[(row - 1).to_u64()], Prepared.empty()) }
-    collect(mut w, input, container)
+    if !has_row(row) { return collect(mut w, input, container) }
+    let s = w.inlines.paragraphs.spare.pop() ?? Prepared.empty()
+    w.inlines.paragraphs.unpack(w.inlines.paragraphs.rows[(row - 1).to_u64()], w.inlines.looks, w.glyphs, mut s)
+    s
 }
 
+/// Gives a paragraph back whose lines go on after a block between them.
 pub fn give_paragraph(mut w: Work, container: BoxId, move s: Prepared) {
-    let row = w.inlines.paragraphs.by_box[container.at()]
-    if row != 0 && row != DROPPED {
-        w.inlines.paragraphs.rows[(row - 1).to_u64()] = move s
-        return
+    if w.inlines.paragraphs.open.len() >= MAX_OPEN {
+        let box = w.inlines.paragraphs.open[0].0
+        if w.inlines.paragraphs.take_open(box) is .Some(old) { w.keep_paragraph(box, move old) }
     }
-    let at = w.inlines.paragraphs.free.pop() ?? DROPPED
-    if at != DROPPED {
-        w.inlines.paragraphs.rows[at.to_u64()] = move s
-        w.inlines.paragraphs.by_box[container.at()] = at + 1
-        return
-    }
-    w.inlines.paragraphs.rows.push(move s)
-    w.inlines.paragraphs.by_box[container.at()] = w.inlines.paragraphs.rows.len().to_u32()
+    w.inlines.paragraphs.open.push((container, move s))
 }
 
-/// Gives back a paragraph that is `done`: laid out to its end, not only measured. Few are needed again, so
-/// its memory goes to the next one unless that proved wrong before or it is long and was measured.
+/// Gives back a paragraph that is `done`: laid out to its end, not only measured.
 pub fn drop_paragraph(mut w: Work, container: BoxId, move s: Prepared, done: bool) {
     let row = w.inlines.paragraphs.by_box[container.at()]
-    if s.p.text.len() > CHEAP_TEXT && (!done || row != 0) {
-        give_paragraph(mut w, container, move s)
+    let now = DROPPED | w.round & (DROPPED - 1)
+    // Too wide for its line this time, and no longer than what is dropped below.
+    if is_short(row) {
+        w.drop_measured(s)
+        w.spare_paragraph(move s)
         return
     }
-    if row != 0 && row != DROPPED { w.inlines.paragraphs.free.push(row - 1) }
-    w.inlines.paragraphs.by_box[container.at()] = DROPPED
-    if w.inlines.paragraphs.spare.len() < MAX_SPARE {
-        s.clear()
-        w.inlines.paragraphs.spare.push(move s)
+    if s.p.text.len() > SHORT_TEXT || row != 0 && row != now {
+        w.keep_paragraph(container, move s)
+        return
     }
+    if done { w.inlines.paragraphs.by_box[container.at()] = now }
+    w.drop_measured(s)
+    w.spare_paragraph(move s)
+}
+
+/// Nothing shows glyphs that were only measured.
+fn Work.drop_measured(mut w: Work, s: Prepared) {
+    if !s.is_written && w.glyphs.len() == s.glyphs_end { w.glyphs.truncate(s.glyphs_start) }
+}
+
+priv fn Work.keep_paragraph(mut w: Work, container: BoxId, move s: Prepared) {
+    let row = w.inlines.paragraphs.by_box[container.at()]
+    if has_row(row) {
+        let r = w.inlines.paragraphs.rows[(row - 1).to_u64()]
+        if r.asked.is_none() && s.breaks.was_asked() && !w.inlines.paragraphs.is_full() {
+            w.inlines.paragraphs.pack_breaks(s, w.inlines.looks, mut r)
+            w.inlines.paragraphs.rows[(row - 1).to_u64()] = r
+        }
+    } else if !w.inlines.paragraphs.is_full() {
+        w.inlines.paragraphs.tidy()
+        let r = w.inlines.paragraphs.pack(s, w.inlines.looks)
+        let at = w.inlines.paragraphs.free.pop() ?? w.inlines.paragraphs.rows.len().to_u32()
+        if at.to_u64() == w.inlines.paragraphs.rows.len() { w.inlines.paragraphs.rows.push(r) } else { w.inlines.paragraphs.rows[at.to_u64()] = r }
+        w.inlines.paragraphs.by_box[container.at()] = at + 1
+    }
+    w.spare_paragraph(move s)
+}
+
+priv fn Work.spare_paragraph(mut w: Work, move s: Prepared) {
+    if w.inlines.paragraphs.spare.len() >= MAX_SPARE { return }
+    s.clear()
+    w.inlines.paragraphs.spare.push(move s)
 }
 
 /// An open inline element.
@@ -213,9 +387,9 @@ priv fn collect(mut w: Work, input: Input, container: BoxId) -> Prepared needs {
         if !at.is_none() { at = input.boxes.get(at).next }
     }
     w.inlines.paragraphs.around = move around
-    let done = prepare(b.finish(marks, container, root), move spare, w.inlines.looks, base, mut w.text, mut w.inlines.paragraphs.shaped)
-    // The marks of boxes between spaces need no font.
-    if done.runs.is_empty() && !done.p.text.replace("\u{FFFC}", "").trim().is_empty() { w.ledger.note(.Text, .Visual, "text.no-font", input.boxes.get(container).node) }
+    // Boxes stand in the text too, but need no font.
+    let done = prepare(b.finish(marks, container, root), move spare, w.inlines.looks, base, mut w.text, mut w.inlines.paragraphs.shaped, mut w.glyphs)
+    if done.runs.is_empty() && !done.p.text.trim().is_empty() && done.p.items.any({ i => i.kind == .Text }) { w.ledger.note(.Text, .Visual, "text.no-font", input.boxes.get(container).node) }
     done
 }
 

@@ -1,0 +1,170 @@
+/// Text that fits on one line: the content of a table cell, a button or a menu entry.
+///
+/// Its least and greatest width and its line all come from the same row of glyphs. So the text is
+/// shaped once, right into the glyphs of the tree, and one pass over them finds both widths. When the
+/// line is laid out, only its place is still missing. The rules are those of `breaker.blood` and
+/// `line.blood`, for the case that one stretch of ASCII letters in one font is all there is. Everything
+/// else takes the long way: another paragraph, or one that does not fit.
+namespace nt.layout
+
+/// The text of a block that holds nothing else.
+@derive(Copy)
+priv struct Short {
+    /// Its row in `Work.pieces`, or [[NO_PIECE_YET]] for text that has been too wide for its line so far.
+    piece: u32
+    min: nt.base.Lu
+    max: nt.base.Lu
+}
+
+priv const NO_PIECE_YET: u32 = std.u32.MAX
+
+/// In `Paragraphs.by_box`, without [[DROPPED]]: the rest is a row in `Paragraphs.shorts`.
+priv const SHORT: u32 = 1 << 30
+
+/// Wider text takes the long way, where sums may reach the limits of a length.
+priv const MAX_SHORT_WIDTH: i64 = 1 << 34
+
+@inline priv fn is_short(row: u32) -> bool { row & (SHORT | DROPPED) == SHORT }
+
+/// Whether text of this look, in a block of this look, can be [[Short]].
+priv fn is_plain_look(styles: nt.style.Styles, id: nt.base.StyleId) -> bool {
+    let t = styles.text_of(id)
+    if t.rtl || !(t.white_space is .Normal | .NoWrap) || t.transform != .None || t.letter_spacing != 0.0f32 || t.word_spacing != 0.0f32 { return false }
+    // `keep-all` and `normal` agree on ASCII.
+    if t.line_break == .Anywhere || !(t.word_break is .Normal | .KeepAll) || t.overflow_wrap == .Anywhere { return false }
+    // Hyphens make the least width smaller.
+    if t.hyphens == .Auto && !styles.font_of(id).locale.is_empty() { return false }
+    if t.indent != NO_LENGTH || align_of(t, true) == .Justify || styles.box_of(id).display == .ListItem { return false }
+    if block_marks(styles, id)[0] != 0 { return false }
+    styles.rare_inherited_of(id).get(nt.css.prop.TEXT_WRAP_STYLE).is_none()
+}
+
+/// The text of `container` if it can be measured this way.
+priv fn short_of(mut w: Work, input: Input, container: BoxId) -> Option<Short> needs { nt.text.Shaper } {
+    let at = container.at()
+    if at < w.inlines.paragraphs.by_box.len() {
+        let row = w.inlines.paragraphs.by_box[at]
+        if row != 0 {
+            return if is_short(row) { .Some(w.inlines.paragraphs.shorts[(row & ~SHORT).to_u64()]) } else { .None }
+        }
+    }
+    let short = shape_text_of(mut w, input, container)?
+    while w.inlines.paragraphs.by_box.len() <= at { w.inlines.paragraphs.by_box.push(0) }
+    w.inlines.paragraphs.by_box[at] = w.inlines.paragraphs.shorts.len().to_u32() | SHORT
+    w.inlines.paragraphs.shorts.push(short)
+    .Some(short)
+}
+
+/// Shapes the text of `container` if nothing in it asks for more.
+priv fn shape_text_of(mut w: Work, input: Input, container: BoxId) -> Option<Short> needs { nt.text.Shaper } {
+    let only = input.boxes.get(container).first
+    let c = input.boxes.get(only)
+    if c.kind != .Text || !c.next.is_none() || c.has(FLOATING | OUT_OF_FLOW | OUTSIDE_MARKER) { return .None }
+    let source = input.text(c)
+    // Spaces around the text go away. Between words there may be one.
+    let (from, to) = (0u64, source.len())
+    while from < to && is_space(source.byte(from)) { from += 1 }
+    while to > from && is_space(source.byte(to - 1)) { to -= 1 }
+    if from == to || to - from > SHORT_TEXT || block_first_line(input, container).is_some() { return .None }
+    let last: u8 = 0
+    for i in from..to {
+        let b = source.byte(i)
+        if b < ' ' || b >= 127 || b == ' ' && last == ' ' { return .None }
+        last = b
+    }
+    let root = w.inlines.looks.find(input.styles, mut w.text, input.boxes.get(container).style)
+    let own = w.inlines.looks.find(input.styles, mut w.text, c.style)
+    if !w.inlines.looks.is_plain(root) || !w.inlines.looks.is_plain(own) { return .None }
+    let owner = container
+    while input.boxes.get(owner).has(ANONYMOUS) && !input.boxes.get(owner).parent.is_none() { owner = input.boxes.get(owner).parent }
+    if owner != container && block_marks(input.styles, input.boxes.get(owner).style)[0] != 0 { return .None }
+    let start = from.to_u32() + input.boxes.text_start(c)
+    w.shape_short(root, own, source[from..to], start)
+}
+
+/// Adds the glyphs of `text`, which is at `start` in its node, and measures it.
+priv fn Work.shape_short(mut w: Work, root: u32, own: u32, text: view str, start: u32) -> Option<Short> needs { nt.text.Shaper } {
+    let first = w.glyphs.len()
+    std.mem.swap(mut w.glyphs, mut w.inlines.paragraphs.shaped.glyphs)
+    let shaped = w.text.shape_ascii(w.inlines.looks.at(own).set, text, mut w.inlines.paragraphs.shaped)
+    std.mem.swap(mut w.glyphs, mut w.inlines.paragraphs.shaped.glyphs)
+    let r = shaped?
+    let look = w.inlines.looks.at(root)
+    // Another font can make the line higher.
+    let is_sound = !look.normal_height || r.font == look.font
+    // Where the letters so far end, and the last of them begins.
+    let wide: i64 = 0
+    let before: i64 = 0
+    // Words are cut at rounded places.
+    let begin = zero()
+    let widest = zero()
+    let at: u64 = 0
+    for g in first..w.glyphs.len() {
+        let cluster = w.glyphs[g].cluster
+        while at < cluster.to_u64() {
+            at += 1
+            if nt.text.breaks_ascii(text, at) {
+                widest = widest.max(ceil_lu(if text.byte(at - 1) == ' ' { before } else { wide }).sub(begin))
+                begin = ceil_lu(wide)
+            }
+            before = wide
+        }
+        w.glyphs[g].cluster = cluster + start
+        let advance = to_fixed(w.glyphs[g].advance)
+        if advance < 0 { is_sound = false }
+        wide += advance
+    }
+    // A ligature at the end leaves bytes over, at which nothing breaks unless they are a word.
+    for k in at + 1..text.len() { if nt.text.breaks_ascii(text, k) { is_sound = false } }
+    let count = w.glyphs.len() - first
+    if !is_sound || count == 0 || wide > MAX_SHORT_WIDTH {
+        w.glyphs.truncate(first)
+        return .None
+    }
+    let max = ceil_lu(wide)
+    let piece = w.pieces.len().to_u32()
+    w.pieces.push(TextPiece {
+        run: r, first_glyph: first.to_u32(), glyph_count: count.to_u32(), baseline: look.ascent, start, end: start + text.len().to_u32()
+    })
+    .Some(Short { piece, min: if look.wraps() { widest.max(max.sub(begin)) } else { max }, max })
+}
+
+/// The line of `container` if it holds nothing but short text, that text fits, and no floats are around.
+priv fn short_line(mut w: Work, input: Input, container: BoxId, space: LineSpace) -> Option<LinesOut> needs { nt.text.Shaper } {
+    if space.needs_line || !w.floats.is_untouched() || space.width.raw < 0 { return .None }
+    let count = w.pieces.len()
+    let s = short_of(mut w, input, container)?
+    let row = (w.inlines.paragraphs.by_box[container.at()] & ~SHORT).to_u64()
+    // Blink lets a line be 1/64 px too wide.
+    if s.max.raw > space.width.add(nt.base.Lu { raw: 1 }).raw {
+        if w.pieces.len() > count {
+            // The glyphs just added are not needed.
+            w.glyphs.truncate(w.pieces[count].first_glyph.to_u64())
+            w.pieces.truncate(count)
+            w.inlines.paragraphs.shorts[row].piece = NO_PIECE_YET
+        }
+        return .None
+    }
+    if s.piece == NO_PIECE_YET {
+        s = shape_text_of(mut w, input, container)?
+        w.inlines.paragraphs.shorts[row] = s
+    }
+    let c = input.boxes.get(container)
+    let root = w.inlines.looks.known(c.style)?
+    let look = w.inlines.looks.at(root)
+    let whole = text_height(look)
+    let size = nt.base.Size { w: s.max, h: look.ascent.add(look.descent) }
+    let text = Item { text: s.piece, first_baseline: .Some(look.ascent), last_baseline: .Some(look.ascent), ..Item.new(.Text, input.boxes.get(container).first, size) }
+    let mark = w.begin()
+    let leaf = w.leaf(text)
+    w.put(leaf, nt.base.Point { x: zero(), y: whole.over.sub(look.ascent) })
+    let height = whole.sum()
+    let line = Item { first_baseline: .Some(whole.over), last_baseline: .Some(whole.over), ..Item.new(.Line, BoxId.none(), nt.base.Size { w: s.max, h: height }) }
+    let result = w.finish(mark, line)
+    let left = align_offset(align_of(input.styles.text_of(c.style), true), false, space.width.sub(s.max))
+    w.put(result, nt.base.Point { x: space.inside.x.add(left), y: space.inside.y })
+    .Some(LinesOut {
+        height, first_baseline: .Some(whole.over), last_baseline: .Some(whole.over), is_empty: false, clamped: .None
+        floats: 0, block: BoxId.none(), block_shift: zero(), cursor: LineCursor { item: 1, byte: 0, line: 1 }
+    })
+}

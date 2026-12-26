@@ -71,7 +71,6 @@ struct nt_net {
   int wake[2], has_wake;
   int started, closing, full;
   /* Of the thread that takes events. */
-  event *lent;
   char *ca_file;
 };
 
@@ -108,6 +107,8 @@ static void event_free(event *e) {
   free(e->body.data);
   free(e);
 }
+/* What nt_net_take gave this thread last. A lane and its workers share a transport. */
+static _Thread_local event *lent;
 
 /* With the lock held. */
 static void set_wake(nt_net *net, int on) {
@@ -634,7 +635,8 @@ void nt_net_close(nt_net *net) {
     event_free(net->first);
     net->first = next;
   }
-  event_free(net->lent);
+  event_free(lent);
+  lent = NULL;
   pthread_cond_destroy(&net->ready);
   pthread_mutex_destroy(&net->lock);
   if (net->has_wake) {
@@ -775,8 +777,8 @@ static event **first_for(nt_net *net, uint32_t client) {
 }
 
 int32_t nt_net_take(nt_net *net, uint32_t client, uint64_t wait_ns, nt_net_event *out) {
-  event_free(net->lent);
-  net->lent = NULL;
+  event_free(lent);
+  lent = NULL;
   pthread_mutex_lock(&net->lock);
   event **at = first_for(net, client);
   if (!at && wait_ns) {
@@ -812,7 +814,7 @@ int32_t nt_net_take(nt_net *net, uint32_t client, uint64_t wait_ns, nt_net_event
   pthread_mutex_unlock(&net->lock);
   if (resume) curl.multi_wakeup(net->multi);
   if (!e) return 0;
-  net->lent = e;
+  lent = e;
   *out = e->e;
   out->bytes = (nt_net_bytes){e->body.data, e->body.len};
   return 1;

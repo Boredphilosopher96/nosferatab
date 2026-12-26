@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <condition_variable>
+#include <cstring>
 #include <iterator>
 #include <list>
 #include <memory>
@@ -50,9 +51,11 @@ struct File {
   sk_sp<SkData> bytes;
   SkEncodedOrigin origin;
   SkISize size;  // after the origin is applied
+  uint64_t digest;
+  uint32_t number;  // names it in the cache of pixels, where pages share it
 };
 struct Key {
-  uint32_t id;
+  uint32_t id;  // an image, or the number of its file in the cache
   SkIRect part;
   int level;  // each one halves the size
   bool operator==(const Key &) const = default;
@@ -72,9 +75,14 @@ struct Entry {
 };
 
 struct Store {
+  std::unordered_map<uint32_t, uint32_t> pages_with;  // how many images have a file, by its number
   std::mutex lock;
   std::condition_variable decoded;
   std::unordered_map<uint32_t, std::shared_ptr<const File>> files;
+  // The same files by what is in them. Fifty pages of a shop show the same pictures, and each would
+  // hold them again.
+  std::unordered_multimap<uint64_t, std::weak_ptr<const File>> contents;
+  uint32_t last_number = 0;
   std::list<std::shared_ptr<Entry>> recent;  // the last one drawn is in front
   std::unordered_map<Key, std::list<std::shared_ptr<Entry>>::iterator, Hash> entries;
   size_t kept = 0;
@@ -254,6 +262,8 @@ sk_sp<SkImage> pixels_of(Key key, bool ahead) {
   std::unique_lock l(s.lock);
   auto file = s.files.find(key.id);
   if (file == s.files.end()) return nullptr;
+  Key asked = key;
+  key.id = file->second->number;
   if (auto known = s.entries.find(key); known != s.entries.end()) {
     if (ahead) return nullptr;
     s.recent.splice(s.recent.begin(), s.recent, known->second);
@@ -267,7 +277,7 @@ sk_sp<SkImage> pixels_of(Key key, bool ahead) {
   s.entries[key] = s.recent.begin();
   std::shared_ptr<const File> f = file->second;
   l.unlock();
-  sk_sp<SkImage> image = make(*f, key);
+  sk_sp<SkImage> image = make(*f, asked);
   l.lock();
   e->image = image;
   e->ready = true;
@@ -281,13 +291,49 @@ sk_sp<SkImage> pixels_of(Key key, bool ahead) {
   return image;
 }
 
+// How many files with the same digest are compared. Files that were made to collide are kept twice.
+constexpr int kLooks = 8;
+uint64_t digest_of(const uint8_t *p, size_t n) {
+  uint64_t h = n;
+  auto take = [&](size_t at) {
+    uint64_t v = 0;
+    memcpy(&v, p + at, std::min<size_t>(8, n - at));
+    h = (h ^ v) * 0x9e3779b97f4a7c15;
+    h ^= h >> 32;
+  };
+  // Enough of it to tell files of one site apart. Equal ones are compared whole.
+  size_t step = std::max<size_t>(8, n / 512);
+  for (size_t at = 0; at < n; at += step) take(at);
+  if (n > 8) take(n - 8);
+  return h;
+}
+std::shared_ptr<const File> same_file(Store &s, uint64_t digest, const uint8_t *p, size_t n, SkEncodedOrigin origin) {
+  auto [at, end] = s.contents.equal_range(digest);
+  for (int i = 0; at != end && i < kLooks; ++at, i++) {
+    std::shared_ptr<const File> f = at->second.lock();
+    if (f && f->origin == origin && f->bytes->size() == n && !memcmp(f->bytes->data(), p, n)) return f;
+  }
+  return nullptr;
+}
+
 void drop(Store &s, uint32_t id) {
+  auto file = s.files.find(id);
+  if (file == s.files.end()) return;
+  std::shared_ptr<const File> f = std::move(file->second);
+  s.files.erase(file);
+  // Threads that decode it hold it too, so ask the pages.
+  for (auto [at, end] = s.contents.equal_range(f->digest); at != end; ++at) {
+    if (at->second.lock() != f) continue;
+    if (--s.pages_with[f->number]) return;
+    s.pages_with.erase(f->number);
+    s.contents.erase(at);
+    break;
+  }
   for (auto e = s.recent.begin(); e != s.recent.end();) {
     auto next = std::next(e);
-    if ((*e)->key.id == id) s.forget(e);
+    if ((*e)->key.id == f->number) s.forget(e);
     e = next;
   }
-  s.files.erase(id);
 }
 
 bool find(uint32_t id, SkISize *size, SkEncodedOrigin *turn) {
@@ -367,13 +413,13 @@ sk_sp<SkImage> picture_of(uint32_t id) {
 void prepare_image(SkCanvas &canvas, uint32_t id, const SkRect &from, const SkRect &to, uint32_t sampling) {
   if (!canvas.quickReject(to)) ready_for(id, from, SkMatrix::Concat(canvas.getTotalMatrix(), SkMatrix::RectToRect(from, to)), sampling, false, true);
 }
-void prepare_image_tiles(SkCanvas &canvas, uint32_t id, uint32_t sampling, const SkRRect &target, SkPoint first, SkVector scale, SkVector room) {
+void prepare_image_tiles(SkCanvas &canvas, uint32_t id, uint32_t sampling, const SkRRect &target, SkPoint first, SkVector scale, SkVector room, const SkRect &part) {
   if (canvas.quickReject(target.rect()) || !(scale.x() > 0) || !(scale.y() > 0)) return;
   SkMatrix local = SkMatrix::Translate(first.x(), first.y());
   local.preScale(scale.x(), scale.y());
-  // Copies with room between them are drawn from all pixels.
+  // Copies of a part, or with room between them, are drawn from all pixels.
   constexpr float kAll = 1 << 30;
-  ready_for(id, {0, 0, kAll, kAll}, SkMatrix::Concat(canvas.getTotalMatrix(), local), room.isZero() ? sampling : 0, true, true);
+  ready_for(id, {0, 0, kAll, kAll}, SkMatrix::Concat(canvas.getTotalMatrix(), local), room.isZero() && part.isEmpty() ? sampling : 0, true, true);
 }
 
 // As cc's DrawImageRectOp::RasterWithFlags.
@@ -408,18 +454,20 @@ void draw_image(SkCanvas &canvas, uint32_t id, const SkRect &from, const SkRect 
 }
 
 // As Image::DrawPattern.
-void draw_image_tiles(SkCanvas &canvas, uint32_t id, uint32_t sampling, const SkRRect &target, SkPoint first, SkVector scale, SkVector room) {
+void draw_image_tiles(SkCanvas &canvas, uint32_t id, uint32_t sampling, const SkRRect &target, SkPoint first, SkVector scale, SkVector room, const SkRect &part) {
   if (!(scale.x() > 0) || !(scale.y() > 0) || !(room.x() >= 0) || !(room.y() >= 0)) return;
   SkISize size;
   SkEncodedOrigin turn;
   if (!find(id, &size, &turn)) return;
   SkRect whole = SkRect::Make(size), dest = target.rect();
+  if (!part.isEmpty() && !whole.intersect(SkRect::Make(part.roundOut()))) return;
+  bool is_whole = whole == SkRect::Make(size);
   SkMatrix local = SkMatrix::Translate(first.x(), first.y());
   local.preScale(scale.x(), scale.y());
   float right = first.x() + whole.width() * scale.x() + room.x(), bottom = first.y() + whole.height() * scale.y() + room.y();
   SkTileMode across = dest.left() >= first.x() && dest.right() <= right ? SkTileMode::kClamp : SkTileMode::kRepeat;
   SkTileMode down = dest.top() >= first.y() && dest.bottom() <= bottom ? SkTileMode::kClamp : SkTileMode::kRepeat;
-  if (room.isZero()) {
+  if (room.isZero() && is_whole) {
     auto r = ready_for(id, whole, SkMatrix::Concat(canvas.getTotalMatrix(), local), sampling, true);
     if (!r) return;
     local.preScale(1 / r->scale.x(), 1 / r->scale.y());
@@ -440,7 +488,7 @@ void draw_image_tiles(SkCanvas &canvas, uint32_t id, uint32_t sampling, const Sk
   }
   SkRect tile = SkRect::MakeWH(whole.width() + room.x() / scale.x(), whole.height() + room.y() / scale.y());
   SkPictureRecorder recorder;
-  recorder.beginRecording(tile)->drawImageRect(image.get(), whole, whole, how, &paint, SkCanvas::kFast_SrcRectConstraint);
+  recorder.beginRecording(tile)->drawImageRect(image.get(), whole, SkRect::MakeWH(whole.width(), whole.height()), how, &paint, is_whole ? SkCanvas::kFast_SrcRectConstraint : SkCanvas::kStrict_SrcRectConstraint);
   paint.setShader(recorder.finishRecordingAsPicture()->makeShader(across, down, SkFilterMode::kLinear, &local, &tile));
   if (paint.getShader()) canvas.drawRRect(target, paint);
 }
@@ -449,15 +497,31 @@ extern "C" {
 
 int32_t nt_sk_image_put(uint32_t id, const uint8_t *p, size_t n, uint32_t orientation) {
   if (orientation < 1 || orientation > 8) return 0;
-  sk_sp<SkData> bytes = SkData::MakeWithCopy(p, n);
-  std::unique_ptr<SkCodec> codec = codec_of(bytes);
-  if (!codec) return 0;
-  File f{std::move(bytes), SkEncodedOrigin(orientation), codec->dimensions()};
-  if (SkEncodedOriginSwapsWidthHeight(f.origin)) f.size = {f.size.height(), f.size.width()};
   Store &s = store();
-  std::lock_guard l(s.lock);
+  SkEncodedOrigin origin = SkEncodedOrigin(orientation);
+  uint64_t digest = digest_of(p, n);
+  std::unique_lock l(s.lock);
+  std::shared_ptr<const File> same = same_file(s, digest, p, n, origin);
+  if (!same) {
+    l.unlock();
+    sk_sp<SkData> bytes = SkData::MakeWithCopy(p, n);
+    std::unique_ptr<SkCodec> codec = codec_of(bytes);
+    if (!codec) return 0;
+    File f{std::move(bytes), origin, codec->dimensions(), digest, 0};
+    if (SkEncodedOriginSwapsWidthHeight(origin)) f.size = {f.size.height(), f.size.width()};
+    l.lock();
+    // Another thread may have been quicker.
+    same = same_file(s, digest, p, n, origin);
+    if (!same) {
+      // Numbers of canvases are not in the cache, so only those of other files matter.
+      do f.number = ++s.last_number; while (s.pages_with.count(f.number) || is_canvas(f.number));
+      same = std::make_shared<const File>(std::move(f));
+      s.contents.emplace(digest, same);
+    }
+  }
+  s.pages_with[same->number]++;
   drop(s, id);
-  s.files[id] = std::make_shared<const File>(std::move(f));
+  s.files[id] = std::move(same);
   return 1;
 }
 void nt_sk_image_drop(uint32_t id) {
