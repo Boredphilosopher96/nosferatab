@@ -208,6 +208,7 @@ struct World {
   uint32_t id;
   bool main;  // the first of its group
   bool worker = false;
+  bool bequeaths = false;  // see nt_v8_bequeath
   std::string name;
   World *friend_of = nullptr;  // whose objects its scripts may use, until both have globals
   v8::Global<v8::Context> context;

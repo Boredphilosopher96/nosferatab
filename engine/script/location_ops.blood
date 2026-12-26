@@ -40,8 +40,8 @@ priv const SHOWN_SCHEMES: [str; 6] = ["http", "https", "about", "blob", "data", 
 priv const HISTORY_MAX: u64 = 50
 
 /// One entry of the session history. `state` is a copy that belongs to the entry, made from `parcel` when a
-/// script first asks. `x` and `y` are how far the window was scrolled when the page left it.
-priv struct Entry { url: nt.net.Url, state: Value = Value { raw: 0 }, parcel: Vec<u8> = [], x: f64 = 0.0, y: f64 = 0.0, manual: bool = false }
+/// script first asks. `key`, `id` and `nav` are for the Navigation API. `x` and `y` are how far the window was scrolled when the page left it.
+priv struct Entry { url: nt.net.Url, key: str = "", id: str = "", nav: Vec<u8> = [], state: Value = Value { raw: 0 }, parcel: Vec<u8> = [], x: f64 = 0.0, y: f64 = 0.0, manual: bool = false }
 
 /// Another document that the page asked for.
 pub struct Navigation {
@@ -60,12 +60,20 @@ pub struct Navigation {
     pub asks: Parting = .Leaves
     /// Makes it a POST request.
     pub body: Option<FormBody> = .None
+    /// What `navigation.navigate()` gave for the entry, packed.
+    pub state: Vec<u8> = []
+    /// A reload that gives the entry another state.
+    pub gives: bool = false
+    /// It gets an entry of its own even if the address is the one that is there.
+    pub adds: bool = false
+    /// The [[Host]] of the page that asks.
+    pub by: u32 = 0
 }
 
 /// What `h` asks for in the simplest case.
 fn navigation(h: Host, url: view str) -> Navigation {
     let (from, policy) = h.page.with({ mut p => (p.asker(), p.policy) }) ?? (nt.net.Url.blank(), .NoReferrer)
-    Navigation { url: url.to_owned(), replaces: false, reloads: false, delta: 0, from, policy }
+    Navigation { url: url.to_owned(), replaces: false, reloads: false, delta: 0, from, policy, by: h.group }
 }
 
 pub struct History {
@@ -99,9 +107,10 @@ pub struct History {
     pub revealed: bool
     /// `pageshow` is over.
     pub shown: bool
+    nav: NavState
 }
 
-pub fn History.new() -> History { History { entries: [], at: 0, scroll: .None, has_restored: false, frames: [], back: .No, parsing: false, wanted: .None, asked: .None, before: 0, after: 0, steps: [], step: 0, heading: .None, leaving: .No, revealed: false, shown: false } }
+pub fn History.new() -> History { History { entries: [], at: 0, scroll: .None, has_restored: false, frames: [], back: .No, parsing: false, wanted: .None, asked: .None, before: 0, after: 0, steps: [], step: 0, heading: .None, leaving: .No, revealed: false, shown: false, nav: NavState.new() } }
 
 /// The document that the page wants to be replaced by, once.
 pub fn take_navigation(h: Host) -> Option<Navigation> {
@@ -346,8 +355,21 @@ priv fn throw_kept(to: nt.net.Url) needs { Js } {
 priv fn phase_of(h: Host) -> LoadPhase { h.realm({ mut r => r.loader.phase }) ?? .Idle }
 
 /// Records that the page asked for another document, once `beforeunload` had its say.
-priv fn want(h: Host, move n: Navigation) needs { Js } {
+priv fn want(h: Host, move n: Navigation) needs { Js, nt.text.Shaper } {
     if is_leaving(h) { return }
+    // A window hears nothing of where those of other origins send it.
+    if nav_hook(h).is_some() && (match family(topmost(h)).find({ x => x.group == n.by }) { .Some(x) => shares_origin(h, x), .None => origin_of(n.from) == own_origin(h) }) {
+        let to = nt.net.Url.parse(n.url, .None) ?? nt.net.Url.blank()
+        let kind: Kind = if n.reloads { .Reload } else if n.replaces { .Replace } else { .Push }
+        n.state = h.with_web({ mut w => std.mem.take(mut w.history.nav.next) }) ?? []
+        match ask_page(h, Asking { kind, url: to.clone(), same: false }) {
+            .Stop | .Later => { return }
+            .Own => { return change_address(h, to, [], kind) }
+            .Go => {}
+        }
+        if is_leaving(h) { return }
+        if n.reloads && n.gives { let _ = h.with_web({ mut w => if !w.history.entries.is_empty() { w.history.entries[w.history.at].nav = n.state.clone() } }) }
+    }
     n.asks = ask_to_leave(h)
     if is_leaving(h) { return }
     n.cuts = phase_of(h) != .Done
@@ -364,7 +386,10 @@ priv fn want(h: Host, move n: Navigation) needs { Js } {
 pub fn follow(h: Host, move to: nt.net.Url, replaces: bool) needs { Js, nt.text.Shaper } { follow_as(h, move to, replaces, .None) }
 
 /// The same for a link with its own referrer policy.
-fn follow_as(h: Host, move to: nt.net.Url, replaces: bool, policy: Option<nt.net.ReferrerPolicy>) needs { Js, nt.text.Shaper } {
+fn follow_as(h: Host, move to: nt.net.Url, replaces: bool, policy: Option<nt.net.ReferrerPolicy>) needs { Js, nt.text.Shaper } { follow_by(h, move to, replaces, policy, false) }
+
+/// The same where `is_said` means that `replaces` holds whatever the circumstances.
+fn follow_by(h: Host, move to: nt.net.Url, replaces: bool, policy: Option<nt.net.ReferrerPolicy>, is_said: bool) needs { Js, nt.text.Shaper } {
     let from = page_url(h)
     let whole = to.href()
     let directive = nt.page.take_directive(mut to)
@@ -375,16 +400,25 @@ fn follow_as(h: Host, move to: nt.net.Url, replaces: bool, policy: Option<nt.net
         // SecurityOrigin::CanDisplay and the block of top-level data URLs.
         if !is_in(SHOWN_SCHEMES, to.scheme) || to.scheme == "data" && around(h).is_none() || to.scheme == "file" && from.scheme != "file" { return note(h, "navigate.blocked", no_node()) }
         let made = navigation(h, whole)
-        return want(h, Navigation { replaces: replaces || is_first_document(h) || !is_link && is_early(h), policy: policy ?? made.policy, ..made })
+        return want(h, Navigation { replaces: replaces || is_first_document(h) || !is_said && (to == from || !is_link && is_early(h)), adds: is_said, policy: policy ?? made.policy, ..made })
     }
+    let same = to.fragment == from.fragment
+    let is_new = !(replaces || same && !is_said || is_first_document(h) || !is_link && !is_said && is_early(h))
+    let kind: Kind = if is_new { .Push } else { .Replace }
+    let said = ask_page(h, Asking { kind, url: to.clone(), same: true })
+    if said == .Stop || said == .Later { return }
     let slot = Option.Some(directive)
     let _ = h.page.with({ mut p => p.set_directive(std.mem.replace(mut slot, .None) ?? .None) })
-    let same = to.fragment == from.fragment
     let new_hash = to.href()
-    let old = record(h, move to, Value { raw: 0 }, [], replaces || same || is_first_document(h) || !is_link && is_early(h))
+    let kept = h.with_web({ mut w => if w.history.entries.is_empty() { [] } else { w.history.entries[w.history.at].nav.clone() } }) ?? []
+    let old = record(h, move to, Value { raw: 0 }, [], !is_new)
     drop_states(old)
-    fire_pop_state(h)
-    go_to_fragment(h, true)
+    let _ = h.with_web({ mut w => w.history.entries[w.history.at].nav = std.mem.take(mut kept) })
+    let by_method = h.with_web({ mut w => w.history.nav.by_method }) ?? false
+    tell_changed(h, kind)
+    if said != .Own || !by_method { fire_pop_state(h) }
+    if said == .Own { return }
+    let _ = go_to_fragment(h, true)
     if !same { queue(h, .Web { job: .HashChange { from: from.href(), to: new_hash } }) }
 }
 
@@ -436,6 +470,7 @@ priv fn record(h: Host, move to: nt.net.Url, state: Value, move parcel: Vec<u8>,
         let .Some(entry) = std.mem.replace(mut slot, .None) else { return gone }
         entry.manual = w.history.entries[w.history.at].manual
         if replaces {
+            entry.key = w.history.entries[w.history.at].key.clone()
             gone.push(w.history.entries[w.history.at].state)
             w.history.entries[w.history.at] = entry
             return gone
@@ -458,6 +493,7 @@ priv fn record(h: Host, move to: nt.net.Url, state: Value, move parcel: Vec<u8>,
 
 /// The states of a document that goes away, which its history still holds.
 fn drop_history(h: Host) needs { Js } {
+    if h.with_web({ mut w => std.mem.replace(mut w.history.nav.hook, .None) }) is .Some(.Some(hook)) { for f in [hook.begin, hook.advance] { Js.drop_value(f) } }
     let states = h.with_web({ mut w => [e.state for e in std.mem.take(mut w.history.entries)] })
     if states is .Some(all) { drop_states(all) }
 }
@@ -479,7 +515,7 @@ priv fn may_show(from: nt.net.Url, to: nt.net.Url) -> bool {
     is_web || from.path == to.path && from.query == to.query
 }
 
-priv fn change_state(c: Call, args: [Arg], text: view str) needs { nt.paint.Raster, Js } {
+priv fn change_state(c: Call, args: [Arg], text: view str) needs { nt.paint.Raster, Js, nt.text.Shaper } {
     let given = own_arg(arg(args, 0), text)
     let packed: Result<Packet, Exception> = try Js.pack(c.world, given, [])
     Js.drop_value(given)
@@ -508,11 +544,14 @@ priv fn change_state(c: Call, args: [Arg], text: view str) needs { nt.paint.Rast
             return Js.throw_dom("SecurityError", "A history state object with URL '$shown' cannot be created in a document with origin '${c.host.page.with({ mut p => origin_of(p.asker()) }) ?? "null"}' and URL '${from.href()}'.")
         }
     }
-    drop_states(record(c.host, move to, Value { raw: 0 }, move parcel, c.op == REPLACE_STATE || is_first_document(c.host)))
+    let kind: Kind = if c.op == REPLACE_STATE || is_first_document(c.host) { .Replace } else { .Push }
+    let said = ask_page(c.host, Asking { kind, url: to.clone(), same: true, parcel: parcel.clone() })
+    if said == .Stop || said == .Later { return }
+    change_address(c.host, to, parcel, kind)
 }
 
 /// Goes to another entry of the document itself. False when it has none there.
-priv fn traverse_own(h: Host, delta: i64) -> bool needs { Js, nt.text.Shaper } {
+priv fn traverse_own(h: Host, delta: i64, scrolls: bool) -> bool needs { Js, nt.text.Shaper } {
     let from = page_url(h)
     let window = h.page.with({ mut p => p.window() }) ?? nt.page.CssRect.zero()
     let to = h.with_web() { mut w =>
@@ -528,9 +567,12 @@ priv fn traverse_own(h: Host, delta: i64) -> bool needs { Js, nt.text.Shaper } {
     }
     let .Some(.Some((url, x, y, has_restored))) = to else { return false }
     show_url(h, url)
+    tell_changed(h, .Traverse)
     fire_pop_state(h)
+    // The page does the rest.
+    if !scrolls { return true }
     let restores = !scrolls_by_hand(h)
-    go_to_fragment(h, restores && !has_restored)
+    let _ = go_to_fragment(h, restores && !has_restored)
     if restores { let _ = h.page.with({ mut p => p.restore_window(x, y) }) }
     if from.fragment != url.fragment && from.without_fragment() == url.without_fragment() { fire_hash_change(h, from.href(), url.href()) }
     true
