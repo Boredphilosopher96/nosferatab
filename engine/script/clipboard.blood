@@ -1,7 +1,6 @@
-/// Copy, cut, paste, undo and redo, with `ClipboardEvent`, `DataTransfer`, `navigator.clipboard` and
-/// `document.execCommand`. After Blink's core/editing/commands/clipboard_commands.cc and
-/// core/clipboard/data_transfer.cc. The clipboard is the browser's own, never the system's, and pages
-/// can always use it, as with the permissions granted in Chromium.
+/// Copy, cut, paste, undo and redo, with `ClipboardEvent`, `DataTransfer` and `document.execCommand`.
+/// After Blink's core/editing/commands/clipboard_commands.cc and core/clipboard/data_transfer.cc. The
+/// clipboard is the browser context's own, never the system's. `navigator.clipboard` is in [[CLIP_SETUP]].
 namespace nt.script
 
 const NEW_TRANSFER: u32 = 0x5d00
@@ -11,23 +10,22 @@ const TRANSFER_GET: u32 = 0x5d03
 const TRANSFER_SET: u32 = 0x5d04
 const TRANSFER_CLEAR: u32 = 0x5d05
 const DROP_EFFECT: u32 = 0x5d06
-const NEW_CLIPBOARD: u32 = 0x5d07
-const CLIPBOARD_READ: u32 = 0x5d08
-const CLIPBOARD_WRITE: u32 = 0x5d09
 const EXEC_COMMAND: u32 = 0x5d0a
 const TRANSFER_ITEMS: u32 = 0x5d0b
 
-/// Text by its type, such as `text/plain`, in the order in which it was set.
-pub struct Clip { pub kind: str, pub text: str }
+/// Text by its type, such as `text/plain`, in the order in which it was set. Pictures and the formats
+/// that sites make up are `data` instead.
+pub struct Clip { pub kind: str, pub text: str, pub is_data: bool = false, pub data: Vec<u8> = [] }
 
 @derive(Copy, Eq)
 priv enum Access { Nothing, Read, All }
 
 priv struct Transfer { items: Vec<Clip>, access: Access, is_live: bool }
 
-pub struct Clipboard { pub items: Vec<Clip>, priv transfers: Vec<Transfer>, priv free: Vec<u32> }
+/// `items` are as of `version` of the shared `board`, see [[pull_clips]].
+pub struct Clipboard { pub items: Vec<Clip>, board: BoardRef, version: u64, priv transfers: Vec<Transfer>, priv free: Vec<u32> }
 
-pub fn Clipboard.new() -> Clipboard { Clipboard { items: [], transfers: [], free: [] } }
+pub fn Clipboard.new() -> Clipboard { Clipboard { items: [], board: BoardRef.none(), version: 0, transfers: [], free: [] } }
 
 fn Clipboard.open(mut s: Clipboard, move items: Vec<Clip>, access: Access) -> u32 {
     let t = Transfer { items: move items, access, is_live: true }
@@ -75,28 +73,13 @@ priv fn transfer_members() -> Vec<Member> {
     t
 }
 
-priv fn clipboard_members() -> Vec<Member> {
-    let t: Vec<Member> = []
-    m(mut t, "readText", "", CLIPBOARD_READ)
-    m(mut t, "writeText", "S", CLIPBOARD_WRITE)
-    t
-}
-
 priv fn clipboard_call(c: Call, args: [Arg], text: view str) needs { Js } {
+    if c.op >= CLIP_KINDS && c.op <= PERMIT_OF { return clips_call(c, args, text) }
     let first = text_of(arg(args, 0), text)
     match c.op {
         NEW_TRANSFER => {
             let id = c.host.with_web({ mut w => w.clipboard.open([], .All) }) ?? 0
             return ret_own(Js.object(c.world, ObjectRef { interface: DATA_TRANSFER, id }))
-        }
-        NEW_CLIPBOARD => {
-            if c.host.page.with({ mut p => is_secure(p.url) }) != .Some(true) { return Js.ret_undefined() }
-            return ret_single(c, CLIPBOARD, 0)
-        }
-        CLIPBOARD_READ => { return Js.ret_text(c.host.with_web({ mut w => text_in(w.clipboard.items, "text/plain") ?? "" }) ?? "") }
-        CLIPBOARD_WRITE => {
-            let _ = c.host.with_web({ mut w => w.clipboard.items = [Clip { kind: "text/plain", text: first.clone() }] })
-            return Js.ret_undefined()
         }
         DROP_EFFECT => { return Js.ret_text("none") }
         x if x == DROP_EFFECT | SETS => { return Js.ret_undefined() }
@@ -165,11 +148,15 @@ priv fn fire_clipboard(h: Host, node: nt.base.NodeRef, name: view str, move item
         }
     }
     let .Some(.Some(id)) = made else { return Heard { canceled: false, items: [] } }
+    let pictures = [i.data.clone() for i in items if i.is_data && i.kind == "image/png"]
+    // The formats that sites make up are only for `navigator.clipboard.read()`.
+    items.retain({ i => !i.is_data })
     let given = Option.Some(move items)
     let transfer = h.with_web({ mut w => w.clipboard.open(std.mem.replace(mut given, .None) ?? [], access) }) ?? 0
     let world = main_world(h)
     let e = NewEvent { id, wrapper: wrap_event(h, world, id) }
     let data = Js.object(world, ObjectRef { interface: DATA_TRANSFER, id: transfer })
+    for p in pictures { hold_picture(h, world, data, p) }
     hold_field(h, e, CLIPBOARD_EVENT, "clipboardData", data)
     let canceled = dispatch(h, id, as_target(node))
     let left = h.with_web() { mut w =>
@@ -182,10 +169,23 @@ priv fn fire_clipboard(h: Host, node: nt.base.NodeRef, name: view str, move item
     Heard { canceled, items: move left }
 }
 
-/// Copies or cuts what is selected. Answers whether the clipboard may have changed.
+/// Puts a copied picture among the files of a `DataTransfer`, under the name that Chromium gives it.
+priv fn hold_picture(h: Host, world: World, transfer: Value, picture: Vec<u8>) needs { Js } {
+    let get = net_getter(h, world)
+    if get.raw == 0 { return }
+    let (this, which, bytes) = (Js.undefined(), Js.text("holdPicture"), Js.bytes(world, picture))
+    if invoke(h, world, get, this, [which]) is .Some(f) {
+        if invoke(h, world, f, this, [transfer, bytes]) is .Some(v) { Js.drop_value(v) }
+        Js.drop_value(f)
+    }
+    for v in [this, which, bytes] { Js.drop_value(v) }
+}
+
+/// Copies or cuts what is selected. Answers whether pages were asked, as `execCommand()` does.
 fn copy(h: Host, cut: bool) -> bool needs { Js } {
     let name = if cut { "cut" } else { "copy" }
     let (node, place) = typing_place(h)
+    let picked = if place == .Field { "" } else { picked_text(h) }
     let found = h.page.with() { mut p =>
         // A password never leaves its field, and nobody is told.
         if p.doc.input_type(node.node) == .Some(.Password) { return Option.None }
@@ -196,8 +196,8 @@ fn copy(h: Host, cut: bool) -> bool needs { Js } {
                 let to = shown.floor_char_boundary(std.num.min(s.to.to_u64(), shown.len()))
                 shown[shown.floor_char_boundary(std.num.min(s.from.to_u64(), to))..to].clone()
             }
-            .Region => if p.input.region_selected { text_below(p, node.node) } else { "" }
-            .Nowhere => ""
+            .Region => if p.input.region_selected { text_below(p, node.node) } else { picked }
+            .Nowhere => picked
         }
         Option.Some((key_target(p), chosen))
     }
@@ -209,17 +209,22 @@ fn copy(h: Host, cut: bool) -> bool needs { Js } {
         if !heard.items.is_empty() {
             let items = Option.Some(heard.items)
             let _ = h.with_web({ mut w => w.clipboard.items = std.mem.replace(mut items, .None) ?? [] })
+            push_clips(h)
         }
         return true
     }
-    if chosen.is_empty() { return false }
+    if chosen.is_empty() { return true }
+    // Chromium copies the markup and its look too.
+    if place != .Field { note(h, "clipboard.copied-markup", target) }
     let _ = h.with_web({ mut w => w.clipboard.items = [Clip { kind: "text/plain", text: chosen.clone() }] })
+    push_clips(h)
     if cut { match place { .Field => edit_field(h, node, .Cut, ""), .Region => edit_region(h, node, .Cut, ""), .Nowhere => () } }
     true
 }
 
 fn paste(h: Host) needs { Js } {
-    paste_items(h, h.with_web({ mut w => [Clip { kind: i.kind.clone(), text: i.text.clone() } for i in w.clipboard.items] }) ?? [])
+    pull_clips(h)
+    paste_items(h, h.with_web({ mut w => copy_clips(w.clipboard.items) }) ?? [])
 }
 
 /// Pastes text that comes from outside. It doesn't stay on the clipboard, where pages could read it.
@@ -228,6 +233,8 @@ pub fn paste_text(h: Host, text: view str) needs { Js } { paste_items(h, [Clip {
 priv fn paste_items(h: Host, move items: Vec<Clip>) needs { Js } {
     let (node, place) = typing_place(h)
     let target = h.page.with({ mut p => key_target(p) }) ?? no_node()
+    // The order in which Chromium lists them.
+    items.sort_by_key({ i => match i.kind { "text/plain" => 0u32, "text/html" => 1u32, "text/uri-list" => 2u32, _ => 3u32 } })
     let text = text_in(items, "text/plain") ?? ""
     if fire_clipboard(h, target, "paste", items, .Read).canceled || text.is_empty() { return }
     match place { .Field => edit_field(h, node, .Paste, text), .Region => edit_region(h, node, .Paste, text), .Nowhere => () }
@@ -278,8 +285,8 @@ fn exec_command(c: Call, args: [Arg], text: view str) needs { Js, nt.text.Shaper
     let given = text_of(arg(args, 2), text)
     let (node, place) = typing_place(h)
     let done = match name {
-        "copy" => copy(h, false)
-        "cut" => copy(h, true)
+        // Only right after a press. ClipboardCommands::CanWriteClipboard.
+        "copy" | "cut" => is_activated(h) && copy(h, name == "cut")
         "undo" => undo(h, false)
         "redo" => undo(h, true)
         "inserttext" => {

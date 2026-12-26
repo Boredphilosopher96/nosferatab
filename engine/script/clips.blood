@@ -1,0 +1,444 @@
+/// `navigator.clipboard` and `navigator.permissions`. After Blink's modules/clipboard/clipboard_promise.cc
+/// and modules/permissions/permissions.cc. Copying and pasting itself is in [[copy]] and [[paste]].
+namespace nt.script
+
+const CLIP_KINDS: u32 = 0x5d20
+const CLIP_PART: u32 = 0x5d21
+const CLIP_VERSION: u32 = 0x5d22
+const CLIP_START: u32 = 0x5d23
+const CLIP_PUT: u32 = 0x5d24
+const CLIP_END: u32 = 0x5d25
+const CLIP_ACTIVE: u32 = 0x5d26
+const CLIP_HOOK: u32 = 0x5d27
+const PERMIT_OF: u32 = 0x5d28
+
+/// More than this one page can't put on the clipboard, in bytes of all items.
+priv const MOST_CLIPPED: u64 = 256 << 20
+
+priv struct Slot { items: Vec<Clip>, version: u64 }
+
+/// The clipboard of one browser context. Its pages share it, and it outlives them.
+@derive(Copy, Eq)
+pub struct BoardRef { pub raw: u64 }
+
+pub fn BoardRef.open() -> BoardRef { BoardRef { raw: std.hot.box_new(Slot { items: [], version: 0 }) } }
+pub fn BoardRef.none() -> BoardRef { BoardRef { raw: 0 } }
+pub fn BoardRef.close(b: BoardRef) { let _ = std.hot.try_box_drop<Slot>(b.raw) }
+
+priv fn BoardRef.with<R>(b: BoardRef, f: (mut Slot) -> R from { f }) -> Option<R> {
+    if b.raw == 0 { return .None }
+    match std.hot.try_box_ticket<Slot>(b.raw, std.hot.box_key<Slot>()) {
+        .Claimed(ticket) => {
+            let (lease, slot) = std.hot.box_open(move ticket)
+            let out = f(mut slot)
+            std.hot.box_restore(move lease, move slot)
+            .Some(out)
+        }
+        .Busy | .Invalid => .None
+    }
+}
+
+/// Lets a page use the clipboard of its browser context.
+pub fn Host.join_board(h: Host, board: BoardRef) {
+    let _ = h.with_web({ mut w => w.clipboard.board = board })
+    pull_clips(h)
+}
+
+/// Gets what other pages have copied since.
+fn pull_clips(h: Host) {
+    let (board, version) = h.with_web({ mut w => (w.clipboard.board, w.clipboard.version) }) ?? (BoardRef.none(), 0u64)
+    let news = board.with({ mut s => if s.version == version { Option.None } else { Option.Some((copy_clips(s.items), s.version)) } })
+    let .Some(.Some(n)) = move news else { return }
+    let (items, now) = move n
+    let given = Option.Some(move items)
+    let _ = h.with_web() { mut w =>
+        w.clipboard.items = std.mem.replace(mut given, .None) ?? []
+        w.clipboard.version = now
+    }
+}
+
+/// Shows other pages what this one has copied, and tells its listeners.
+fn push_clips(h: Host) {
+    let .Some(all) = h.with_web({ mut w => (w.clipboard.board, copy_clips(w.clipboard.items)) }) else { return }
+    let (board, items) = move all
+    let given = Option.Some(move items)
+    let shared = board.with() { mut s =>
+        s.items = std.mem.replace(mut given, .None) ?? []
+        s.version += 1
+        s.version
+    }
+    let _ = h.with_web({ mut w => w.clipboard.version = shared ?? w.clipboard.version + 1 })
+    call_hooks(h, CLIPS_CHANGED)
+}
+
+priv fn copy_clips(items: [Clip]) -> Vec<Clip> { [Clip { kind: i.kind.clone(), text: i.text.clone(), is_data: i.is_data, data: i.data.clone() } for i in items] }
+
+// Permissions
+
+/// What a driver decided for the pages of an origin, or of every one without a rule of its own when it
+/// is empty. `name` is Chromium's in the DevTools protocol, or `*` for the rest.
+pub struct Permit { pub origin: str, pub name: str, pub state: str }
+
+/// Sets what the driver decided. Pages hear of it.
+pub fn permit(h: Host, rules: [Permit]) {
+    let _ = h.with_web({ mut w => w.permits = [Permit { origin: r.origin.clone(), name: r.name.clone(), state: r.state.clone() } for r in rules] })
+    call_hooks(h, PERMITS_CHANGED)
+}
+
+/// The decision, or an empty text without one. PermissionOverrides::Get.
+priv fn permit_of(rules: [Permit], origin: view str, name: view str) -> str {
+    for own in [origin, ""] {
+        for wanted in [name, "*"] {
+            for r in rules { if r.origin == own && r.name == wanted { return r.state.clone() } }
+        }
+    }
+    ""
+}
+
+// Listeners
+
+priv const CLIPS_CHANGED: u32 = 0
+priv const PERMITS_CHANGED: u32 = 1
+
+@derive(Copy)
+priv struct ClipHook { world: World, hook: Value, which: u32 }
+
+/// Runs the part's function later, as a task.
+priv fn call_hooks(h: Host, which: u32) {
+    let hooks = h.with_web({ mut w => [x for x in w.clip_hooks if x.which == which] }) ?? []
+    if !hooks.is_empty() { queue(h, .Web { job: .ClipNews { which } }) }
+}
+
+fn run_clip_news(h: Host, which: u32) needs { Js } {
+    for x in h.with_web({ mut w => [x for x in w.clip_hooks if x.which == which] }) ?? [] { call_plain(h, x.world, x.hook, []) }
+}
+
+priv fn clip_members_inside(mut t: Vec<Member>) {
+    m(mut t, "__clipKinds", "", CLIP_KINDS)
+    m(mut t, "__clipPart", "S", CLIP_PART)
+    m(mut t, "__clipVersion", "", CLIP_VERSION)
+    m(mut t, "__clipStart", "", CLIP_START)
+    m(mut t, "__clipPut", "So", CLIP_PUT)
+    m(mut t, "__clipEnd", "", CLIP_END)
+    m(mut t, "__clipActive", "", CLIP_ACTIVE)
+    m(mut t, "__clipHook", "lf", CLIP_HOOK)
+    m(mut t, "__permit", "S", PERMIT_OF)
+}
+
+priv fn clips_call(c: Call, args: [Arg], text: view str) needs { Js } {
+    let h = c.host
+    match c.op {
+        CLIP_KINDS => {
+            pull_clips(h)
+            // Clipboard::ReadAvailableCustomAndStandardFormats: what sites made up comes first.
+            let kinds = h.with_web() { mut w =>
+                let out = [i.kind.clone() for i in w.clipboard.items if i.is_data && i.kind.starts_with("web ")]
+                for k in ["text/plain", "text/html", "image/svg+xml", "image/png"] {
+                    if w.clipboard.items.any({ i => i.kind == k }) { out.push(k.clone()) }
+                }
+                out
+            } ?? []
+            ret_texts(c, kinds)
+        }
+        CLIP_PART => {
+            let kind = arg_text(args, 0, text)
+            let found = h.with_web() { mut w =>
+                for i in w.clipboard.items { if i.kind == kind { return Option.Some((i.is_data, i.text.clone(), i.data.clone())) } }
+                Option.None
+            }
+            let .Some(.Some(x)) = move found else { return Js.ret_undefined() }
+            let (is_data, said, data) = move x
+            if is_data { ret_own(Js.bytes(c.world, data)) } else { Js.ret_text(said) }
+        }
+        CLIP_VERSION => {
+            pull_clips(h)
+            Js.ret_number((h.with_web({ mut w => w.clipboard.version }) ?? 0).to_f64())
+        }
+        CLIP_START => {
+            let _ = h.with_web({ mut w => w.clipboard.items.clear() })
+            Js.ret_undefined()
+        }
+        CLIP_PUT => {
+            let kind = arg_text(args, 0, text).to_owned()
+            let is_data = !is_a(arg(args, 1), .Text)
+            let clip = Clip { kind, text: if is_data { "" } else { arg_text(args, 1, text).to_owned() }, is_data, data: if is_data { bytes_of(args, 1) } else { [] } }
+            let given = Option.Some(move clip)
+            let _ = h.with_web() { mut w =>
+                let size: u64 = 0
+                for i in w.clipboard.items { size += i.text.len() + i.data.len() }
+                if std.mem.replace(mut given, .None) is .Some(x) && size + x.text.len() + x.data.len() <= MOST_CLIPPED { w.clipboard.items.push(x) }
+            }
+            Js.ret_undefined()
+        }
+        CLIP_END => {
+            push_clips(h)
+            Js.ret_undefined()
+        }
+        CLIP_ACTIVE => Js.ret_bool(is_activated(h))
+        CLIP_HOOK => {
+            let hook = Js.keep(Value { raw: arg(args, 1).handle })
+            let _ = h.with_web({ mut w => w.clip_hooks.push(ClipHook { world: c.world, hook, which: arg_u32(args, 0) }) })
+            Js.ret_undefined()
+        }
+        PERMIT_OF => {
+            let origin = h.page.with({ mut p => origin_of(p.url) }) ?? "null"
+            let name = arg_text(args, 0, text)
+            Js.ret_text(h.with_web({ mut w => permit_of(w.permits, origin, name) }) ?? "")
+        }
+        _ => Js.throw_type("Illegal invocation")
+    }
+}
+
+pub const CLIP_SETUP: str = r#"inside => {
+  const secret = {}, { defineProperty, getOwnPropertyDescriptor, freeze } = Object;
+  const [kinds, part, version, start, put, end, isActive, hook, permit, later, fire] =
+    ['__clipKinds', '__clipPart', '__clipVersion', '__clipStart', '__clipPut', '__clipEnd', '__clipActive', '__clipHook', '__permit', '__dbLater', '__dbFire'].map(name => inside[name].bind(inside));
+  const only = (given, name) => { if (given !== secret) throw new TypeError(`Failed to construct '${name}': Illegal constructor`); };
+  const need = (args, wanted, what) => {
+    if (args.length < wanted) throw new TypeError(`Failed to ${what}: ${wanted} argument${wanted > 1 ? 's' : ''} required, but only ${args.length} present.`);
+  };
+  const isObject = v => typeof v === 'object' && v !== null || typeof v === 'function';
+  const mine = (o, all, name, method) => { if (!isObject(o) || !all.has(o)) throw new TypeError(`Failed to execute '${method}' on '${name}': Illegal invocation`); };
+  const show = (C, order) => {
+    const { name, prototype } = C;
+    for (const key of order.split(' ')) {
+      let d = getOwnPropertyDescriptor(prototype, key);
+      if (!d) {
+        const event = key.slice(2), held = new WeakMap();
+        d = {
+          get() { return held.get(this)?.f ?? null; },
+          set(f) {
+            const old = held.get(this), next = isObject(f) ? f : null;
+            if (old) { old.f = next; return; }
+            if (!next) return;
+            const h = { f: next };
+            held.set(this, h);
+            this.addEventListener(event, e => { if (typeof h.f === 'function' && h.f.call(e.currentTarget, e) === false) e.preventDefault(); });
+          }, configurable: true,
+        };
+      }
+      delete prototype[key];
+      defineProperty(prototype, key, { ...d, enumerable: true });
+    }
+    defineProperty(prototype, Symbol.toStringTag, { value: name, configurable: true });
+    defineProperty(globalThis, name, { value: C, writable: true, configurable: true, enumerable: false });
+  };
+  const offer = (key, value) => defineProperty(Navigator.prototype, key, { get() { return value; }, enumerable: true, configurable: true });
+
+  // ---- Permissions
+
+  // Of each name: the name that a status shows, what it is without a decision, and Chromium's own name.
+  // The sensors and the storage of frames are granted at first, and nobody is there to be prompted.
+  const NAMES = {
+    'accelerometer': ['sensors', 'granted', 'sensors'], 'background-fetch': ['background_fetch', 'granted', 'backgroundFetch'], 'background-sync': ['background_sync', 'granted', 'backgroundSync'],
+    'camera': ['video_capture', 'prompt', 'videoCapture'], 'captured-surface-control': ['captured-surface-control', 'prompt', 'capturedSurfaceControl'],
+    'clipboard-read': ['clipboard_read', 'prompt', 'clipboardReadWrite'], 'clipboard-write': ['clipboard_write', 'granted', 'clipboardSanitizedWrite'],
+    'display-capture': ['display_capture', 'prompt', 'displayCapture'], 'fullscreen': ['fullscreen', 'denied', 'automaticFullscreen'], 'geolocation': ['geolocation', 'prompt', 'geolocation'],
+    'gyroscope': ['sensors', 'granted', 'sensors'], 'idle-detection': ['idle_detection', 'prompt', 'idleDetection'], 'keyboard-lock': ['keyboard-lock', 'granted', 'keyboardLock'],
+    'local-fonts': ['local_fonts', 'prompt', 'localFonts'], 'local-network': ['local-network', 'prompt', 'localNetwork'], 'local-network-access': ['local-network-access', 'prompt', 'localNetworkAccess'],
+    'loopback-network': ['loopback-network', 'prompt', 'loopbackNetwork'], 'magnetometer': ['sensors', 'granted', 'sensors'], 'microphone': ['audio_capture', 'prompt', 'audioCapture'],
+    'midi': ['midi', 'prompt', 'midi'], 'notifications': ['notifications', 'prompt', 'notifications'], 'payment-handler': ['payment_handler', 'granted', 'paymentHandler'],
+    'periodic-background-sync': ['periodic_background_sync', 'denied', 'periodicBackgroundSync'], 'persistent-storage': ['durable_storage', 'prompt', 'durableStorage'],
+    'pointer-lock': ['pointer-lock', 'granted', 'pointerLock'], 'push': ['notifications', 'prompt', 'notifications'], 'screen-wake-lock': ['screen_wake_lock', 'granted', 'wakeLockScreen'],
+    'storage-access': ['storage-access', 'granted', 'storageAccess'], 'web-app-installation': ['web-app-installation', 'prompt', 'webAppInstallation'], 'window-management': ['window-management', 'prompt', 'windowManagement'],
+  };
+  // Chromium knows these names, but they are behind flags.
+  const OFF = {
+    'ambient-light-sensor': 'GenericSensorExtraClasses flag is not enabled.', 'nfc': 'Web NFC is not enabled.', 'speaker-selection': 'The Speaker Selection API is not enabled.', 'system-wake-lock': 'System Wake Lock is not enabled.',
+  };
+  if (!isSecureContext) NAMES['clipboard-write'][1] = 'prompt';
+  /** What a page was refused when it asked, by Chromium's name. */
+  const refused = new Set();
+  const stateOf = ([, first, own]) => { const said = permit(own); return said || (refused.has(own) ? 'denied' : first); };
+  const statuses = new WeakMap(), alive = new Set();
+  class PermissionStatus extends EventTarget {
+    constructor(given, about) { only(given, 'PermissionStatus'); super(); statuses.set(this, { about, state: stateOf(about) }); }
+    get name() { return statuses.get(this).about[0]; }
+    get state() { return statuses.get(this).state; }
+  }
+  show(PermissionStatus, 'name state onchange');
+  const permissions = new WeakSet();
+  class Permissions {
+    constructor(given) { only(given, 'Permissions'); permissions.add(this); }
+    async query(descriptor) {
+      const fail = why => { throw new TypeError(`Failed to execute 'query' on 'Permissions': ${why}`); };
+      mine(this, permissions, 'Permissions', 'query');
+      need(arguments, 1, "execute 'query' on 'Permissions'");
+      if (!isObject(descriptor)) fail("parameter 1 is not of type 'object'.");
+      if (descriptor.name === undefined) fail("Failed to read the 'name' property from 'PermissionDescriptor': Required member is undefined.");
+      const name = `${descriptor.name}`;
+      if (OFF[name]) fail(OFF[name]);
+      if (!Object.hasOwn(NAMES, name)) fail(`Failed to read the 'name' property from 'PermissionDescriptor': The provided value '${name}' is not a valid enum value of type PermissionName.`);
+      if (name === 'push' && !descriptor.userVisibleOnly) throw new DOMException("Failed to execute 'query' on 'Permissions': Push Permission without userVisibleOnly:true isn't supported yet.", 'NotSupportedError');
+      if (name === 'fullscreen' && !descriptor.allowWithoutGesture) fail('Fullscreen Permission only supports allowWithoutGesture:true.');
+      let about = NAMES[name];
+      if (name === 'midi' && descriptor.sysex) about = [about[0], about[1], 'midiSysex'];
+      if (name === 'camera' && descriptor.panTiltZoom) about = [about[0], about[1], 'cameraPanTiltZoom'];
+      if (name === 'clipboard-write' && (descriptor.allowWithoutGesture || descriptor.allowWithoutSanitization)) about = NAMES['clipboard-read'];
+      const s = new PermissionStatus(secret, about);
+      alive.add(new WeakRef(s));
+      return s;
+    }
+  }
+  show(Permissions, 'query');
+  offer('permissions', new Permissions(secret));
+  const compare = () => {
+    for (const ref of alive) {
+      const s = ref.deref();
+      if (!s) { alive.delete(ref); continue; }
+      const own = statuses.get(s), now = stateOf(own.about);
+      if (now === own.state) continue;
+      own.state = now;
+      later(() => fire(new Event('change'), () => {}, s));
+    }
+  };
+  hook(1, () => { refused.clear(); compare(); });
+
+  // ---- The clipboard
+
+  for (const name of ['Clipboard', 'ClipboardItem', 'ClipboardChangeEvent']) delete globalThis[name];
+  if (!isSecureContext) { delete Navigator.prototype.clipboard; return; }
+  const net = inside.__net(), Blob = net('Blob'), PLAIN = 'text/plain', HTML = 'text/html', PNG = 'image/png', SVG = 'image/svg+xml';
+  const isCustom = type => /^web [^\s/;]+\/[^\s/;]+$/.test(type) && type === type.toLowerCase();
+  const isStandard = type => type === PLAIN || type === HTML || type === PNG || type === SVG;
+  const items = new WeakMap();
+  class ClipboardItem {
+    constructor(data) {
+      need(arguments, 1, "construct 'ClipboardItem'");
+      if (!isObject(data)) throw new TypeError("Failed to construct 'ClipboardItem': Only objects can be converted to record<K,V> types");
+      const parts = new Map();
+      for (const key of Reflect.ownKeys(data)) {
+        if (!getOwnPropertyDescriptor(data, key)?.enumerable) continue;
+        const v = Promise.resolve(data[key]);
+        // Somebody hears of it with `getType()` or a write.
+        v.catch(() => {});
+        parts.set(`${key}`, () => v);
+      }
+      if (!parts.size) throw new TypeError("Failed to construct 'ClipboardItem': Empty dictionary argument");
+      items.set(this, { parts, types: [...parts.keys()] });
+    }
+    get types() { return freeze([...items.get(this).types]); }
+    async getType(type) {
+      mine(this, items, 'ClipboardItem', 'getType');
+      need(arguments, 1, "execute 'getType' on 'ClipboardItem'");
+      const read = items.get(this).parts.get(`${type}`);
+      if (!read) throw new DOMException("Failed to execute 'getType' on 'ClipboardItem': The type was not found", 'NotFoundError');
+      const v = await read();
+      return v instanceof Blob ? v : new Blob([`${v}`], { type: `${type}` });
+    }
+    static supports(type) {
+      need(arguments, 1, "execute 'supports' on 'ClipboardItem'");
+      type = `${type}`;
+      return isStandard(type) || type.startsWith('web ') && isCustom(type.toLowerCase());
+    }
+  }
+  show(ClipboardItem, 'types getType');
+  defineProperty(ClipboardItem, 'supports', { enumerable: true });
+  const changes = new WeakMap();
+  class ClipboardChangeEvent extends Event {
+    constructor(type, init = undefined) {
+      need(arguments, 1, "construct 'ClipboardChangeEvent'");
+      super(type, init);
+      changes.set(this, { types: freeze([...init?.types ?? []]), changeId: BigInt(init?.changeId ?? 0) });
+    }
+    get types() { return changes.get(this).types; }
+    get changeId() { return changes.get(this).changeId; }
+  }
+  show(ClipboardChangeEvent, 'types changeId');
+
+  // Markup from the clipboard keeps what it looks like and loses what runs. CreateStrictlyProcessedMarkup.
+  const whole = html => new DOMParser().parseFromString(html, HTML).documentElement.outerHTML;
+  const GONE = 'script, style, meta, link, base, title, object, embed, applet, frame, frameset';
+  const cleaned = html => {
+    const { body } = new DOMParser().parseFromString(html, HTML);
+    const wash = root => {
+      for (const e of root.querySelectorAll(GONE)) e.remove();
+      for (const e of root.querySelectorAll('*')) {
+        for (const { name, value } of [...e.attributes]) {
+          const isAddress = /^(xlink:)?href$|^(src|action|formaction|data|poster|background)$/i.test(name);
+          if (/^on/i.test(name) || name === 'srcdoc' || isAddress && /^[\s\0-\x1f]*javascript:/i.test(value)) e.removeAttribute(name);
+          else if (name === 'src' || name === 'href' && e.localName === 'a') { const u = URL.parse(value, document.baseURI); if (u) e.setAttribute(name, u.href); }
+        }
+        if (e.localName === 'template') wash(e.content);
+      }
+    };
+    wash(body);
+    return body.innerHTML;
+  };
+
+  const boards = new WeakSet(), wrong = (method, why, name = 'NotAllowedError') => new DOMException(`Failed to execute '${method}' on 'Clipboard': ${why}`, name);
+  const mayRead = method => {
+    const said = permit('clipboardReadWrite');
+    if (said === 'granted') return;
+    // It would ask the person now, and headless Chromium answers with no.
+    if (!said && !refused.has('clipboardReadWrite')) { refused.add('clipboardReadWrite'); compare(); }
+    throw wrong(method, `${method.startsWith('read') ? 'Read' : 'Write'} permission denied.`);
+  };
+  /** What a page writes right after a press needs no permission, unless others would have to trust it. */
+  const mayWrite = (method, isPlain) => {
+    if (!isActive() || !isPlain) mayRead(method);
+    else if (permit('clipboardSanitizedWrite') === 'denied') throw wrong(method, 'Write permission denied.');
+  };
+  const isPng = b => b.length > 24 && [137, 80, 78, 71, 13, 10, 26, 10].every((x, i) => b[i] === x);
+  class Clipboard extends EventTarget {
+    constructor(given) { only(given, 'Clipboard'); super(); boards.add(this); }
+    async read(options = undefined) {
+      mine(this, boards, 'Clipboard', 'read');
+      const raw = options?.unsanitized === undefined ? [] : [...options.unsanitized].map(String);
+      for (const type of raw) if (type !== HTML) throw wrong('read', `The unsanitized type ${type} is not supported.`);
+      mayRead('read');
+      const at = version(), parts = new Map();
+      for (const type of kinds()) parts.set(type, async () => {
+        if (version() !== at) throw new DOMException("Failed to execute 'getType' on 'ClipboardItem': Clipboard data has changed", 'InvalidStateError');
+        const v = part(type);
+        return new Blob([type === SVG || type === HTML && !raw.includes(HTML) ? cleaned(v) : v], { type });
+      });
+      const item = Object.create(ClipboardItem.prototype);
+      items.set(item, { parts, types: [...parts.keys()] });
+      return [item];
+    }
+    async readText() {
+      mine(this, boards, 'Clipboard', 'readText');
+      mayRead('readText');
+      return kinds().includes(PLAIN) ? part(PLAIN) : '';
+    }
+    async write(data) {
+      mine(this, boards, 'Clipboard', 'write');
+      need(arguments, 1, "execute 'write' on 'Clipboard'");
+      if (!isObject(data) || typeof data[Symbol.iterator] !== 'function') throw new TypeError("Failed to execute 'write' on 'Clipboard': The provided value cannot be converted to a sequence.");
+      const all = [...data];
+      for (const x of all) if (!isObject(x) || !items.has(x)) throw new TypeError("Failed to execute 'write' on 'Clipboard': Failed to convert value to 'ClipboardItem'.");
+      if (all.length > 1) throw wrong('write', 'Support for multiple ClipboardItems is not implemented.');
+      if (!all.length) return;
+      const { parts, types } = items.get(all[0]);
+      mayWrite('write', !types.some(isCustom));
+      const made = [];
+      for (const type of types) {
+        if (!isStandard(type) && !isCustom(type)) throw wrong('write', `Type ${type} not supported on write.`);
+        const v = await parts.get(type)();
+        if (v instanceof Blob && type !== v.type && !(isCustom(type) && type === `web ${v.type}`)) throw wrong('write', `Type ${type} does not match the blob's type ${v.type}`);
+        const blob = v instanceof Blob ? v : new Blob([`${v}`]);
+        if (type !== PNG && !isCustom(type)) { const text = await blob.text(); made.push([type, type === HTML ? whole(text) : text]); continue; }
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        if (type === PNG && !isPng(bytes)) throw wrong('write', `Failed to read or decode ClipboardItemData for type ${type}.`, 'DataError');
+        made.push([type, bytes]);
+      }
+      start();
+      for (const [type, v] of made) put(type, v);
+      end();
+    }
+    async writeText(data) {
+      mine(this, boards, 'Clipboard', 'writeText');
+      need(arguments, 1, "execute 'writeText' on 'Clipboard'");
+      const text = `${data}`.toWellFormed();
+      mayWrite('writeText', true);
+      start();
+      if (text) put(PLAIN, text);
+      end();
+    }
+  }
+  show(Clipboard, 'onclipboardchange read readText write writeText');
+  const clipboard = new Clipboard(secret), run = BigInt(Math.floor(Math.random() * 2 ** 48)) << 16n;
+  offer('clipboard', clipboard);
+  hook(0, () => later(() => fire(new ClipboardChangeEvent('clipboardchange', { types: kinds().filter(isStandard), changeId: run + BigInt(version()) }), () => {}, clipboard)));
+}"#
