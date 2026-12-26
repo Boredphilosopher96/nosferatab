@@ -2869,7 +2869,7 @@ const intptr_t *references() {
     auto add = [&r](auto f) { r.push_back(reinterpret_cast<intptr_t>(f)); };
     add(member_called), add(interface_called), add(interface_wanted), add(function_called), add(add_clonable), add(blank_called), add(field_called);
     add(late_get), add(late_set), add(late_wanted), add(index_get), add(name_get), add(name_set), add(name_delete), add(name_list);
-    add(index_put), add(index_query), add(index_set), add(index_define), add(index_delete), add(index_list);
+    add(index_put), add(index_query), add(index_set), add(index_define), add(index_delete), add(index_keys), add(index_list);
     add(name_query), add(name_define), add(name_keep), add(name_set_over);
     add(replace_called), add(frame_set), add(frame_query), add(frame_delete), add(frame_list), add(frame_define);
     add(window_name_set), add(window_name_delete), add(window_name_define), add(window_name_describe);
@@ -2877,7 +2877,7 @@ const intptr_t *references() {
     add(may_reach), add(foreign_list), add(foreign_frames);
     add(foreign_get<Local<v8::Name>>), add(foreign_set<Local<v8::Name>>), add(foreign_query<Local<v8::Name>>), add(foreign_describe<Local<v8::Name>>);
     add(foreign_get<uint32_t>), add(foreign_set<uint32_t>), add(foreign_query<uint32_t>), add(foreign_describe<uint32_t>);
-    for (char c = 'A'; c <= 'z'; c++)
+    for (char c = '!'; c <= 'z'; c++)
       if (near_callback(c)) add(near_callback(c));
     for (const FastCall &f : fast_calls()) add(f.function.GetAddress()), add(f.function.GetTypeInfo());
     add(&type_call), add(type_call.GetAddress()), add(type_call.GetTypeInfo());
