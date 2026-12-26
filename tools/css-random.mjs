@@ -159,7 +159,8 @@ if (mode === 'single') {
 } else if (mode === 'random') {
   const known = Object.keys(lists);
   const some = (most) => Array.from({ length: Math.floor(random() * most) + 1 }, () => { const n = pick(known); return `${n}: ${pick(lists[n])}`; }).join('; ');
-  cut(Array.from({ length: Number(count) * 200 }, () => [some(3), some(6), some(3)]), 200);
+  const always = known.filter((n) => n === process.env.ALWAYS).map((n) => () => `${n}: ${pick(lists[n])}; `)[0] ?? (() => '');
+  cut(Array.from({ length: Number(count) * 200 }, () => [always() + some(3), always() + some(6), some(3)]), 200);
 }
 
 // Both browsers
