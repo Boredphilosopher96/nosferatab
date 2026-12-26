@@ -1,6 +1,6 @@
 // Writes the part of ICU's data that native/text needs to standard output: the rules and dictionaries
-// that break text into lines, words and characters, and the normalization tables, which host names and
-// Chinese and Japanese words need. The rest, 8 MB, is for dates, numbers and sorting, which scripts get
+// that break text into lines, words and characters, the normalization tables, which host names and Chinese
+// and Japanese words need, and which characters are emoji. The rest, 8 MB, is for dates, numbers and sorting, which scripts get
 // from V8's own copy. Linked with the archive that has the whole data, and used by build_text in
 // ../build.sh.
 //
@@ -33,7 +33,7 @@ int main() {
   for (uint32_t i = 0; i + 1 < n; i++) {
     const uint8_t *e = list + 4 + 8 * size_t(i);
     const char *name = reinterpret_cast<const char *>(list) + u32(e), *item = strchr(name, '/');
-    if (item && (strncmp(item, "/brkitr/", 8) == 0 || (strlen(item) > 4 && strcmp(item + strlen(item) - 4, ".nrm") == 0))) kept.push_back({name, list + u32(e + 4), u32(e + 12) - u32(e + 4)});
+    if (item && (strncmp(item, "/brkitr/", 8) == 0 || strcmp(item, "/uemoji.icu") == 0 || (strlen(item) > 4 && strcmp(item + strlen(item) - 4, ".nrm") == 0))) kept.push_back({name, list + u32(e + 4), u32(e + 12) - u32(e + 4)});
   }
   if (kept.size() < 30) {
     fputs("native/deps/icu: the data has no rules for breaking text\n", stderr);
