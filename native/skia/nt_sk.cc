@@ -1265,6 +1265,11 @@ void prepare(const uint8_t *list, size_t words, const nt_sk_tile &t) {
 
 }  // namespace
 
+// Skia chooses the code for this processor here. Whatever it makes before that, such as the numbers by which it
+// tells color spaces apart, doesn't fit what it makes later, and gradients then came out differently in a process
+// that had measured text or decoded an image before its first picture. So this runs before everything else.
+__attribute__((constructor)) static void start_skia() { SkGraphics::Init(); }
+
 bool nt_sk_glyph_font(uint32_t font, float size, SkFont *out) {
   auto f = fonts().get(font);
   if (f) *out = sized(*f, size);
@@ -1520,8 +1525,6 @@ void nt_sk_drawing_close(uint32_t drawing) { drawings().drop(drawing); }
 int32_t nt_sk_replay(const uint8_t *list, size_t len, const nt_sk_tile *t, uint32_t drawing, uint8_t *pixels, size_t pixels_len, uint32_t stride) {
   size_t words = len / 4;
   if (len % 4 || !(t->scale > 0) || !fits(pixels, pixels_len, t->w, t->h, stride)) return 0;
-  static std::once_flag once;
-  std::call_once(once, SkGraphics::Init);
   // Pixels outside the tile's own size exist only as padding of the rows.
   SkPixmap out(pixel_info(uint32_t(t->w), uint32_t(t->h)), pixels, stride);
   if (auto d = drawing ? drawings().get(drawing) : nullptr; d && d->is_of(list, words, *t)) return draw_part(*d, out, t->x, t->y);
