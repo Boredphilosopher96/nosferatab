@@ -242,6 +242,8 @@ NT_API nt_v8_val nt_v8_undefined(nt_v8_rt *);
 NT_API nt_v8_val nt_v8_null(nt_v8_rt *);
 NT_API nt_v8_val nt_v8_array(nt_v8_rt *, uint32_t world, const nt_v8_val *items, size_t len);
 NT_API int32_t nt_v8_same(nt_v8_rt *, nt_v8_val, nt_v8_val);
+// An object's own hash, which it keeps for life. 0 for other values.
+uint32_t nt_v8_hash(nt_v8_rt *, nt_v8_val);
 
 /* Wrappers. A world has one per node or object for as long as scripts can reach it. All wrappers
  * of a tree keep each other alive. `root` is the top of the node's tree, which gets a wrapper too,

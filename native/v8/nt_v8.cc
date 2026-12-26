@@ -3506,6 +3506,11 @@ nt_v8_val nt_v8_array(nt_v8_rt *rt, uint32_t world, const nt_v8_val *items, size
   return make(rt, v8::Array::New(iso, list.data(), len));
 }
 int32_t nt_v8_same(nt_v8_rt *rt, nt_v8_val a, nt_v8_val b) { Enter e(rt); return value(rt, a)->SameValue(value(rt, b)); }
+uint32_t nt_v8_hash(nt_v8_rt *rt, nt_v8_val v) {
+  Enter e(rt);
+  Local<Value> o = value(rt, v);
+  return o->IsObject() ? uint32_t(o.As<v8::Object>()->GetIdentityHash()) : 0;
+}
 
 // ---- wrappers
 
