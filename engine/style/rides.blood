@@ -1,0 +1,282 @@
+/// Scroll buttons and scroll markers: `::scroll-button()`, `::scroll-marker-group`, `::scroll-marker` and
+/// `::column::scroll-marker` of css-overflow-5. Follows Element::UpdatePseudoElement and
+/// StyleAdjuster::AdjustComputedStyle. The page tells which marker is current and which button has nowhere to go.
+namespace nt.style
+
+/// A button or a marker: the element that it belongs to, and which of the boxes of that element it is.
+@derive(Copy, Eq, Show)
+pub struct Ride { pub node: nt.base.NodeId, pub pseudo: Pseudo }
+
+/// A `::scroll-marker-group` with its markers, in the order in which they are drawn and reached by keys.
+pub struct RideGroup {
+    pub holder: nt.base.NodeId
+    pub marks: Vec<Ride>
+    /// A place in `marks`.
+    pub current: Option<u64>
+}
+
+pub struct Rides {
+    pub hover: Option<Ride>
+    pub active: Option<Ride>
+    pub focus: Option<Ride>
+    pub focus_visible: bool
+    pub groups: Vec<RideGroup>
+    /// Buttons that would not scroll any further.
+    pub off: Vec<Ride>
+    /// How many columns the elements with a `::column` have, as the last layout found them.
+    columns: Vec<(nt.base.NodeId, u32)>
+}
+
+pub fn Rides.new() -> Rides { Rides { hover: .None, active: .None, focus: .None, focus_visible: false, groups: [], off: [], columns: [] } }
+
+/// What the pointer and the keys are on, without the rest.
+pub fn Rides.without_groups(r: Rides) -> Rides { Rides { hover: r.hover, active: r.active, focus: r.focus, focus_visible: r.focus_visible, ..Rides.new() } }
+
+/// The ways of the four buttons, which are drawn in this order.
+pub const BLOCK_START: u8 = 0
+pub const INLINE_START: u8 = 1
+pub const INLINE_END: u8 = 2
+pub const BLOCK_END: u8 = 3
+
+pub fn way_name(way: u8) -> str { match way { BLOCK_START => "block-start", INLINE_START => "inline-start", INLINE_END => "inline-end", _ => "block-end" } }
+
+pub fn Pseudo.is_mark(p: Pseudo) -> bool { p is .ScrollMarker | .ColumnMarker { .. } }
+pub fn Pseudo.is_ride(p: Pseudo) -> bool { p is .ScrollMarker | .ColumnMarker { .. } | .ScrollButton { .. } }
+
+/// More columns than this get no markers.
+pub const MAX_COLUMN_MARKERS: u32 = 4096
+
+/// Whether some sheet has rules for buttons or markers, or groups links by `scroll-target-group`.
+pub fn Styles.can_ride(s: Styles) -> bool { s.engine.can_ride }
+pub fn Styles.groups_links(s: Styles) -> bool { s.engine.groups_links }
+fn tells_of_rides(text: view str) -> bool {
+    text.contains("scroll-button") || text.contains("scroll-marker") || text.contains("scroll-target-group") || text.contains("::column")
+}
+
+/// What `scroll-marker-group` says: whether there is a group, before or after the element, and whether it works
+/// as tabs.
+@derive(Copy, Eq, Show)
+pub struct GroupRule { pub before: bool, pub tabs: bool }
+pub fn Styles.group_rule(s: Styles, id: nt.base.StyleId) -> Option<GroupRule> {
+    if s.style(id).rare == 0 { return .None }
+    let v = s.rare_of(id).get(nt.css.prop.SCROLL_MARKER_GROUP)?
+    let before = has_word(v, nt.css.kw.BEFORE)
+    if before || has_word(v, nt.css.kw.AFTER) { .Some(GroupRule { before, tabs: has_word(v, nt.css.kw.TABS) }) } else { .None }
+}
+
+pub fn Styles.columns_of(s: Styles, n: nt.base.NodeId) -> u32 {
+    for c in s.rides.columns { if c.0 == n { return c.1 } }
+    0
+}
+
+/// Notes how many columns there are, and answers whether that is news.
+pub fn Styles.set_columns(mut s: Styles, doc: nt.dom.Doc, move columns: Vec<(nt.base.NodeId, u32)>) -> bool {
+    if columns == s.rides.columns { return false }
+    let old = std.mem.replace(mut s.rides.columns, move columns)
+    for c in old { if s.columns_of(c.0) != c.1 { s.mark_ride(doc, c.0) } }
+    for c in s.rides.columns.clone() { if !old.contains(c) { s.mark_ride(doc, c.0) } }
+    true
+}
+
+/// The state of a button, a marker or a group, as `nt.css.RIDE_` bits.
+pub fn Rides.state_of(r: Rides, x: Ride) -> u32 {
+    let out: u32 = 0
+    if x.pseudo == .ScrollMarkerGroup {
+        // A marker tells the group around it. ScrollMarkerPseudoElement::SetHovered.
+        for (who, bit) in [(r.hover, nt.css.RIDE_HOVER), (r.active, nt.css.RIDE_ACTIVE), (r.focus, nt.css.RIDE_FOCUS_WITHIN)] {
+            if who is .Some(w) && (w == x || r.group_with(w) is .Some(g) && r.groups[g].holder == x.node) { out |= bit }
+        }
+        return out
+    }
+    if r.hover == .Some(x) { out |= nt.css.RIDE_HOVER }
+    if r.active == .Some(x) { out |= nt.css.RIDE_ACTIVE }
+    if r.focus == .Some(x) { out |= nt.css.RIDE_FOCUS | nt.css.RIDE_FOCUS_WITHIN | (if r.focus_visible { nt.css.RIDE_FOCUS_VISIBLE } else { 0 }) }
+    if x.pseudo is .ScrollButton { .. } { return if r.off.contains(x) { out | nt.css.RIDE_DISABLED } else { out } }
+    if r.group_with(x) is .Some(g) && r.groups[g].current is .Some(now) && r.groups[g].marks.find_index({ m => m == x }) is .Some(at) {
+        out |= if at == now { nt.css.RIDE_CURRENT } else if at < now { nt.css.RIDE_BEFORE } else { nt.css.RIDE_AFTER }
+    }
+    out
+}
+
+/// The group that a marker is in.
+pub fn Rides.group_with(r: Rides, x: Ride) -> Option<u64> {
+    if !x.pseudo.is_mark() { return .None }
+    r.groups.find_index({ g => g.marks.contains(x) })
+}
+
+/// All that has a state.
+priv fn Rides.list(r: Rides, mut out: Vec<Ride>) {
+    for x in [r.hover, r.active, r.focus] { if x is .Some(w) { out.push(w) } }
+    for x in r.off { out.push(x) }
+    for g in r.groups {
+        out.push(Ride { node: g.holder, pseudo: .ScrollMarkerGroup })
+        for m in g.marks { out.push(m) }
+    }
+}
+
+/// Takes a new state of the buttons and markers, and answers whether some have to be styled again.
+pub fn Styles.set_rides(mut s: Styles, doc: nt.dom.Doc, move now: Rides) -> bool {
+    now.columns = s.rides.columns.clone()
+    let old = std.mem.replace(mut s.rides, move now)
+    let seen: Vec<Ride> = []
+    old.list(mut seen)
+    s.rides.list(mut seen)
+    let is_new = false
+    for x in seen {
+        if old.state_of(x) == s.rides.state_of(x) { continue }
+        s.mark_ride(doc, x.node)
+        is_new = true
+    }
+    is_new
+}
+
+priv fn Styles.mark_ride(mut s: Styles, doc: nt.dom.Doc, n: nt.base.NodeId) {
+    if n.at() < s.tracking.nodes.len() && doc.node(n).flags & nt.dom.CONNECTED != 0 { s.tracking.mark(doc, n, SELF) }
+}
+
+/// The logical way that `::scroll-button()` names, or `None` for all four. PseudoIdFromScrollButtonArgument.
+pub fn Styles.way_of(s: Styles, id: nt.base.StyleId, name: view str) -> Option<u8> {
+    let word = std.text.ascii_lower_str(name.to_owned())
+    match word {
+        "block-start" => return .Some(BLOCK_START)
+        "inline-start" => return .Some(INLINE_START)
+        "inline-end" => return .Some(INLINE_END)
+        "block-end" => return .Some(BLOCK_END)
+        _ => {}
+    }
+    let mode = s.writing_mode(id)
+    let is_x = word is "left" | "right"
+    if !is_x && !(word is "up" | "down") { return .None }
+    let is_end = word is "right" | "down"
+    let is_inline = is_x == (mode == .HorizontalTb)
+    if is_inline {
+        let flips = s.text_of(id).rtl != (mode == .SidewaysLr)
+        return .Some(if is_end != flips { INLINE_END } else { INLINE_START })
+    }
+    let flips = mode is .VerticalRl | .SidewaysRl
+    .Some(if is_end != flips { BLOCK_END } else { BLOCK_START })
+}
+
+/// The physical way that a button of an element scrolls: along x or y, and whether forward.
+pub fn Styles.way_on_page(s: Styles, id: nt.base.StyleId, way: u8) -> (bool, bool) {
+    for (word, on_x, forward) in [("up", false, false), ("down", false, true), ("left", true, false), ("right", true, true)] {
+        if s.way_of(id, word) == .Some(way) { return (on_x, forward) }
+    }
+    (false, true)
+}
+
+/// The cascade for a button or marker in its state.
+fn Styles.collect_ride(mut s: Styles, names: nt.base.Atoms, css: nt.css.Pseudo, id: nt.base.StyleId, x: Ride) {
+    let state = s.rides.state_of(x)
+    let all = s.engine.matched.clone()
+    let kept: u64 = 0
+    for m in all {
+        if m.pseudo != css { continue }
+        let c = s.engine.sheets[m.sheet.to_u64()].sheet.selectors.complexes[m.complex.to_u64()]
+        if x.pseudo is .ScrollButton { way } && s.way_of(id, names.text(c.pseudo_arg)) is .Some(w) && w != way { continue }
+        if !s.engine.sheets[m.sheet.to_u64()].sheet.selectors.fits_ride(c, state) { continue }
+        s.engine.matched[kept] = m
+        kept += 1
+    }
+    s.engine.matched.truncate(kept)
+    collect_sources(mut s.engine, css, 0, 0)
+    s.engine.matched = move all
+}
+
+/// Adds the group, the buttons and the markers of an element whose rules have just been matched. `turns` is what
+/// the element had to become itself, since the group and the buttons stand beside it.
+fn Styles.resolve_rides(
+    mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, mut ledger: nt.base.Ledger, node: nt.base.NodeId, id: nt.base.StyleId, turns: Turns, is_root: bool
+    mut out: Vec<PseudoStyle>
+) needs { nt.text.Shaper } {
+    let beside = Above { parent: id, after: id, turns, is_root: false }
+    let inside = Above { turns: .Keep, ..beside }
+    // The root element holds its own.
+    if is_root { beside.turns = s.turns_children(id, turns) }
+    if s.group_rule(id).is_some() && (is_root || is_scroller(s.box_of(id))) {
+        let style = s.resolve_ride(doc, names, mut ledger, .ScrollMarkerGroup, Ride { node, pseudo: .ScrollMarkerGroup }, beside)
+        if s.box_of(style).display != .None { out.push(PseudoStyle { node, kind: .ScrollMarkerGroup, style, content: "" }) }
+    }
+    if s.engine.has_match(.ScrollButton) {
+        for way in [BLOCK_START, INLINE_START, INLINE_END, BLOCK_END] {
+            let x = Ride { node, pseudo: .ScrollButton { way } }
+            let style = s.resolve_ride(doc, names, mut ledger, .ScrollButton, x, beside)
+            s.push_ride(names, mut ledger, x, style, mut out)
+        }
+    }
+    if s.engine.has_match(.ScrollMarker) {
+        let x = Ride { node, pseudo: .ScrollMarker }
+        let style = s.resolve_ride(doc, names, mut ledger, .ScrollMarker, x, inside)
+        s.push_ride(names, mut ledger, x, style, mut out)
+    }
+    if s.engine.has_match(.Column) || s.engine.has_match(.ColumnMarker) {
+        let column = s.resolve_ride(doc, names, mut ledger, .Column, Ride { node, pseudo: .Column }, inside)
+        out.push(PseudoStyle { node, kind: .Column, style: column, content: "" })
+        if !s.engine.has_match(.ColumnMarker) { return }
+        for index in 0..std.num.min(s.columns_of(node), MAX_COLUMN_MARKERS) {
+            let x = Ride { node, pseudo: .ColumnMarker { index } }
+            let style = s.resolve_ride(doc, names, mut ledger, .ColumnMarker, x, Above { parent: column, after: column, turns: .Keep, is_root: false })
+            s.push_ride(names, mut ledger, x, style, mut out)
+        }
+    }
+}
+
+fn Styles.resolve_ride(
+    mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, mut ledger: nt.base.Ledger, css: nt.css.Pseudo, x: Ride, above: Above
+) -> nt.base.StyleId needs { nt.text.Shaper } {
+    s.collect_ride(names, css, above.parent, x)
+    compute(mut s, doc, names, mut ledger, Who { node: x.node, tag: nt.base.Atom.none(), pseudo: css }, above).id
+}
+
+priv fn is_scroller(b: BoxGroup) -> bool { !(b.overflow_x is .Visible | .Clip && b.overflow_y is .Visible | .Clip) }
+
+/// PseudoElementLayoutObjectIsNeeded: `content` has to be something, even `none`.
+priv fn Styles.push_ride(s: Styles, names: nt.base.Atoms, mut ledger: nt.base.Ledger, x: Ride, style: nt.base.StyleId, mut out: Vec<PseudoStyle>) {
+    if s.box_of(style).display == .None { return }
+    let content = ""
+    if push_content(s, names, x.node, style, mut ledger, mut content) != .Normal { out.push(PseudoStyle { node: x.node, kind: x.pseudo, style, content: move content }) }
+}
+
+/// A group is sized and laid out by itself, since layout fills it when the element is done.
+fn adjust_group(mut c: Computed) {
+    c.box.display = c.box.display.blockified()
+    let words: Vec<nt.css.Value> = []
+    let had = c.rare.get(nt.css.prop.CONTAIN)
+    let is_loose = c.box.position is .Absolute | .Fixed
+    for k in [nt.css.kw.SIZE, nt.css.kw.LAYOUT, nt.css.kw.STYLE, nt.css.kw.PAINT] {
+        let is_there = had is .Some(v) && (has_word(v, k) || has_word(v, nt.css.kw.STRICT) || k != nt.css.kw.SIZE && has_word(v, nt.css.kw.CONTENT))
+        if is_there || k == nt.css.kw.LAYOUT || k == nt.css.kw.SIZE && !is_loose { words.push(nt.css.Value.Kw(nt.css.Kw { raw: k })) }
+    }
+    c.rare.set(nt.css.PropId { raw: nt.css.prop.CONTAIN }, .List { sep: .Space, items: move words })
+    c.touched |= group_bit(.Rare)
+}
+
+/// A marker as a child of its group, whose style decides whether it is an item. ScrollMarkerPseudoElement::AdjustedLayoutStyle.
+pub fn Styles.style_in_group(mut s: Styles, group: nt.base.StyleId, id: nt.base.StyleId) -> nt.base.StyleId {
+    let box = s.box_of(id).to_owned()
+    let display = if s.box_of(group).holds_items() { box.display.blockified() } else { box.display }
+    display = match display { .ListItem => .Block, .FlowRootListItem => .FlowRoot, .InlineListItem => .Inline, .InlineFlowRootListItem => .InlineBlock, d => d }
+    if display == box.display { return id }
+    box.display = display
+    let row = s.add_box(move box)
+    s.add(Style { box: row, ..s.style(id) })
+}
+
+/// Blink's scroll_button.css and scroll_marker.css, read when a page first has rules for one.
+const RIDE_CSS: str = r##"
+::scroll-marker, ::column::scroll-marker { color: -webkit-link; text-decoration: underline; cursor: pointer; }
+::scroll-marker:active, ::column::scroll-marker:active { color: -webkit-activelink; }
+::scroll-marker:focus-visible, ::column::scroll-marker:focus-visible { outline: auto 1px -webkit-focus-ring-color; outline-offset: 1px; }
+::scroll-button(*) {
+appearance: auto; align-content: center; margin: 0; font: 13.3333px Arial; text-rendering: auto; letter-spacing: normal; word-spacing: normal; line-height: normal;
+text-transform: none; text-indent: 0; text-shadow: none; display: inline-block; text-align: center; cursor: default; padding-block: 1px; padding-inline: 6px;
+border: 2px outset ButtonBorder; box-sizing: border-box; background-color: ButtonFace; color: ButtonText; align-items: flex-start;
+}
+::scroll-button(*):disabled {
+background-color: light-dark(rgba(239, 239, 239, 0.3), rgba(19, 1, 1, 0.3)); border-color: light-dark(rgba(118, 118, 118, 0.3), rgba(195, 195, 195, 0.3));
+color: light-dark(rgba(16, 16, 16, 0.3), rgba(255, 255, 255, 0.3));
+}
+::scroll-button(*):active { border-style: inset; }
+::scroll-button(*):active:disabled { border-style: outset; }
+::scroll-button(*):focus-visible { outline: auto 1px -webkit-focus-ring-color; }
+"##
