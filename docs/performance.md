@@ -213,8 +213,9 @@ built the program once without each of these and counted instructions for four c
 | Shaped words (`text/words.blood`) | 2,048 words | Never: the key has the fonts and the text | 0 to 1.4% more |
 | Shared styles (`style/resolve.blood`) | Emptied with the style tables, when they have grown | The viewport, the root's font size or a sheet changes | 0 to 2.5% more |
 | Selector answers (`css/matcher.blood`) | 256 | Lives for one pass over an unchanged document | Nothing. Only `:has()` may justify it |
-| Names lately met (`base/atoms.blood`) | 256 | Never: an entry only says where to look first | Nothing. To be removed |
-| Names of tags (`html/tokenizer.blood`) | Its slots | Never | Nothing for a page, but 10,000 table rows as `innerHTML` take 46 ms instead of 27. It hides a slow lookup, which a table made at compile time for HTML's own names would replace |
+
+Two more, for names of tags and for names lately met, hid a slow lookup: 10,000 table rows as `innerHTML` took 46 ms
+instead of 27 without one of them. A table made at compile time (`base/known.blood`) replaced both, and is quicker.
 
 Layout results, HTTP answers, images and glyphs are kept too, and are still to be measured this way.
 

@@ -19,22 +19,28 @@ struct Candidate {
     loaded: bool
     /// Row in `Text.adjusts`.
     adjust: u32
+    /// Row in `FontSet.with_face`.
+    features: u32
 }
 
 const NO_FACE: u32 = 0xffff_ffff
 
-fn Candidate.whole(font: nt.base.FontId) -> Candidate { Candidate { font, generic: false, face: NO_FACE, loaded: true, adjust: 0 } }
+fn Candidate.whole(font: nt.base.FontId) -> Candidate { Candidate { font, generic: false, face: NO_FACE, loaded: true, adjust: 0, features: 0 } }
 
 /// Some characters must not use this font even if it has them.
 @inline fn Candidate.is_partial(c: Candidate) -> bool { c.generic || c.face != NO_FACE }
+
+/// What to ask of the shaper, for text without letter spacing and with it.
+struct FeatureLists { plain: Vec<Feature>, spaced: Vec<Feature> }
 
 struct FontSet {
     families: Vec<str>
     style: FontStyle
     size: f32
-    /// Features without letter spacing, then with it.
-    features: Vec<Feature>
-    spaced: Vec<Feature>
+    /// `font-feature-settings`
+    own: Vec<Feature>
+    /// The first row is for fonts without features of their own. Web fonts can add rows.
+    with_face: Vec<FeatureLists>
     locale: str
     /// The last entry of an axis counts.
     variations: Vec<Variation>
@@ -47,6 +53,19 @@ struct FontSet {
     plain: [u32; 4]
     /// About how many letters were shaped before there was a table.
     letters: u32
+    /// `font-size-adjust`, with the same set without it.
+    fitted: Option<(FontSetId, SizeAdjust)>
+}
+
+/// What `font-size-adjust` keeps the same in all fonts, relative to the font size.
+@derive(Copy, Eq, Show)
+pub enum FitTo { XHeight, CapHeight, ZeroWidth }
+
+@derive(Copy, Eq, Show)
+pub struct SizeAdjust {
+    pub to: FitTo
+    /// Below 0 stands for that of the text's first font (`from-font`).
+    pub value: f32
 }
 
 /// What line layout needs of a font, rounded as in Blink's SimpleFontData.
@@ -67,6 +86,8 @@ pub struct LineMetrics {
     pub underline_offset: f32
     pub underline_thickness: f32
     pub em_ascent: f32 = 0.0
+    /// Not rounded.
+    pub exact_descent: f32 = 0.0
 }
 
 @derive(Copy)
@@ -84,6 +105,8 @@ impl std.SipHash for InfoKey {
 
 /// Fonts, shaped words and font metrics of one page.
 pub struct Text {
+    /// For other tables whose keys a page chooses.
+    pub key: std.crypto.SipKey
     /// How often fonts were forgotten. What was shaped before means nothing afterwards.
     pub resets: u32
     sets: Vec<FontSet>
@@ -115,7 +138,7 @@ priv const MAX_FAMILIES: u64 = 256
 
 pub fn Text.new(key: std.crypto.SipKey) -> Text {
     Text {
-        resets: 0, sets: [], set_ids: std.SecureMap.with_key(key), matches: std.SecureMap.with_key(key), infos: std.SecureMap.with_key(key), adjusts: [Adjust { }]
+        key, resets: 0, sets: [], set_ids: std.SecureMap.with_key(key), matches: std.SecureMap.with_key(key), infos: std.SecureMap.with_key(key), adjusts: [Adjust { }]
         words: Words.new(key), last_word: .None, plain: [], rules: [], faces: [], next_face: 1, wanted: [], scratch: Scratch.new(), prepared: false
     }
 }
@@ -184,12 +207,58 @@ pub fn Text.varied_set(mut t: Text, families: [str], style: FontStyle, size: f32
     let kept: Vec<str> = []
     for f in families { if kept.len() < MAX_FAMILIES { kept.push(f.clone()) } }
     t.sets.push(FontSet {
-        families: kept, style, size, features: shaping_features(features, v.features, false), spaced: shaping_features(features, v.features, true)
+        families: kept, style, size, own: features.to_vec()
+        with_face: [FeatureLists { plain: shaping_features(features, v.features, false), spaced: shaping_features(features, v.features, true) }]
         locale: if locale == "" { "en-US" } else { locale.to_owned() }, script: setting_script(locale)
-        fonts: [], next_family: 0, primary: .None, variations: variations.to_vec(), plain: [NO_PLACE; 4], letters: 0
+        fonts: [], next_family: 0, primary: .None, variations: variations.to_vec(), plain: [NO_PLACE; 4], letters: 0, fitted: .None
     })
     t.set_ids.insert(key, id)
     FontSetId { raw: id }
+}
+
+/// The same fonts as in `plain`, but each in the size that `font-size-adjust` gives it.
+pub fn Text.fitted_set(mut t: Text, plain: FontSetId, adjust: SizeAdjust) -> FontSetId {
+    let key: Vec<u8> = []
+    // No weight is that high, so this is no key of another set.
+    for x in [0xffff_ffffu32, plain.raw, adjust.value.to_bits(), match adjust.to { .XHeight => 0u32, .CapHeight => 1, .ZeroWidth => 2 }] { push_u32(mut key, x) }
+    if t.set_ids.index_of_slice_opt(key) is .Some(i) { return FontSetId { raw: t.set_ids.values_view()[i] } }
+    let id = t.sets.len().to_u32()
+    let s = t.sets[plain.raw.to_u64()]
+    let made = FontSet {
+        families: s.families.clone(), style: s.style, size: s.size, own: s.own.clone(), with_face: [s.with_face[0].clone()]
+        locale: s.locale.clone(), script: s.script, fonts: [], next_family: 0, primary: .None, variations: s.variations.clone()
+        plain: [NO_PLACE; 4], letters: 0, fitted: .Some((plain, adjust))
+    }
+    t.sets.push(move made)
+    t.set_ids.insert(key, id)
+    FontSetId { raw: id }
+}
+
+/// `AspectValue` of `font_size_functions.cc`, for the font of `c`.
+priv fn Text.aspect(mut t: Text, c: Candidate, size: f32, to: FitTo) -> f32 needs { Shaper } {
+    let drawn = t.adjusted(size, c.adjust)
+    let m = t.font_info(c.font, drawn, c.adjust).metrics
+    let x = match to { .XHeight => m.x_height, .CapHeight => m.cap_height, .ZeroWidth => m.zero_width }
+    if x > 0.0 && drawn > 0.0 { x / drawn } else { 1.0 }
+}
+
+/// What to multiply the size of a font with (`MetricsMultiplierAdjustedFontSize`). `own` is a web font,
+/// which is fitted by itself. Others follow the first font. 0 without `font-size-adjust`.
+fn Text.fit(mut t: Text, set: u64, own: Option<nt.base.FontId>) -> f32 needs { Shaper } {
+    let .Some((plain, adjust)) = t.sets[set].fitted else { return 0.0 }
+    let size = t.sets[set].size
+    let first = t.primary(plain)
+    let value = adjust.value
+    if value < 0.0 { value = if first is .Some(c) { t.aspect(c, size, adjust.to) } else { 1.0 } }
+    if own is .Some(font) { return value / t.aspect(Candidate.whole(font), size, adjust.to) }
+    if first is .Some(c) { value / t.aspect(c, size, adjust.to) } else { 1.0 }
+}
+
+/// Row in `adjusts` for the installed fonts of a set.
+fn Text.system_adjust(mut t: Text, set: u64) -> u32 needs { Shaper } {
+    if t.sets[set].fitted is .None { return 0 }
+    let size = t.fit(set, .None)
+    t.adjust_id(Adjust { size })
 }
 
 /// Scripts with their own font settings on macOS.
@@ -349,16 +418,22 @@ fn Text.candidate(mut t: Text, set: u64, i: u64) -> Option<Candidate> needs { Sh
         }
         if found is .Some(plain) {
             let font = t.tuned(set, plain, t.sets[set].variations)
-            t.sets[set].fonts.push(Candidate { font, generic, face: NO_FACE, loaded: true, adjust: 0 })
+            let adjust = t.system_adjust(set)
+            t.sets[set].fonts.push(Candidate { font, generic, face: NO_FACE, loaded: true, adjust, features: 0 })
         }
     }
     .Some(t.sets[set].fonts[i])
 }
 
+/// The features to shape with in a font of the set.
+@inline fn FontSet.features_for(s: FontSet, c: Candidate, spaced: bool) -> [Feature] {
+    if spaced { s.with_face[c.features.to_u64()].spaced.view_of() } else { s.with_face[c.features.to_u64()].plain.view_of() }
+}
+
 /// An installed font as this set draws it.
 fn Text.tuned(t: Text, set: u64, font: nt.base.FontId, settings: [Variation]) -> nt.base.FontId needs { Shaper } {
     let v = t.sets[set].style.variants
-    Shaper.tune_font(font, if v.optical { .Some(t.sets[set].size) } else { .None }, v.make_bold, v.make_slant, settings)
+    Shaper.tune_font(font, effective(t.sets[set].size), v.optical, v.make_bold, v.make_slant, settings)
 }
 
 priv fn Text.first_match(mut t: Text, names: str, style: FontStyle) -> Option<nt.base.FontId> needs { Shaper } {
@@ -396,8 +471,12 @@ pub fn Text.line_metrics(mut t: Text, set: FontSetId) -> LineMetrics needs { Sha
 /// Metrics of the font of a run, which may be one that the text fell back to.
 pub fn Text.run_metrics(mut t: Text, r: ShapedRun) -> LineMetrics needs { Shaper } { t.font_info(r.font, r.size, r.adjust).metrics }
 
-/// The size at which a font is drawn when the page asks for `size`.
-fn Text.adjusted(t: Text, size: f32, adjust: u32) -> f32 { if adjust == 0 { size } else { size * t.adjusts[adjust.to_u64()].size } }
+/// The size at which a font is drawn when the page asks for `size`: `size-adjust` counts, and the
+/// result is cut to hundredths of a pixel (`FontDescription::EffectiveFontSize`).
+fn Text.adjusted(t: Text, size: f32, adjust: u32) -> f32 { effective(if adjust == 0 { size } else { size * t.adjusts[adjust.to_u64()].size }) }
+
+/// In `f32` like Blink, since 100 times 16.38 is just below 1638 there.
+fn effective(size: f32) -> f32 { (size * 100.0).floor() / 100.0 }
 
 /// No run that was shaped before may be asked about after this.
 fn Text.forget_adjusts(mut t: Text) {
@@ -412,6 +491,8 @@ fn Text.font_info(mut t: Text, font: nt.base.FontId, size: f32, adjust: u32) -> 
     let space: Vec<Glyph> = []
     Shaper.shape(Run { font, size, rtl: false, script: nt.text.unicode.script_tag(nt.text.unicode.SCRIPT_LATIN) }, " ", Span { start: 0, end: 1 }, "en-US", [], mut space)
     let raw = Shaper.metrics(font, size)
+    // SimpleFontData::PlatformInit in Blink. Skia measures another size instead.
+    if size == 0.0 { raw = FontMetrics { ascent: 0.0, descent: 0.0, line_gap: 0.0, x_height: 0.0, cap_height: 0.0, zero_width: 0.0, underline_offset: 0.0, underline_thickness: 0.0 } }
     let a = t.adjusts[adjust.to_u64()]
     if a.ascent is .Some(x) { raw.ascent = x * size }
     if a.descent is .Some(x) { raw.descent = x * size }
@@ -444,6 +525,6 @@ priv fn round_metrics(m: FontMetrics) -> LineMetrics {
         line_spacing: whole(ascent) + whole(descent) + whole(m.line_gap.round())
         x_height: if m.x_height == 0.0 { ascent * 0.56 } else { m.x_height }
         cap_height: m.cap_height, zero_width: m.zero_width, space_width: 0.0, avg_width: m.avg_width, max_width: m.max_width
-        underline_offset: m.underline_offset, underline_thickness: m.underline_thickness, em_ascent: m.em_ascent
+        underline_offset: m.underline_offset, underline_thickness: m.underline_thickness, em_ascent: m.em_ascent, exact_descent: m.descent
     }
 }

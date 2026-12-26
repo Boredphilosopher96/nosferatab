@@ -1,6 +1,7 @@
 #include "nt_text.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -28,7 +29,7 @@ constexpr size_t kMaxText = size_t(1) << 30;  // both libraries count in int32_t
 
 constexpr hb_codepoint_t kMissingVariation = 0xffffffff;
 
-struct Sized { uint32_t font; float size; bool ignore_vs; };
+struct Sized { uint32_t font; float size; bool ignore_vs, tracked; };
 
 hb_position_t fixed(float v) { return hb_position_t(std::clamp(double(v) * 65536, double(INT32_MIN), double(INT32_MAX))); }
 float units(hb_position_t v) { return float(v) / 65536.f; }
@@ -55,7 +56,8 @@ void advances(hb_font_t *, void *data, unsigned n, const hb_codepoint_t *glyph, 
     }
     nt_sk_font_advances(s->font, s->size, ids, k, w);
     for (unsigned i = 0; i < k; i++) {
-      *advance = fixed(w[i]);
+      // HarfBuzz rounds what it scales itself, and Blink cuts what comes from Skia.
+      *advance = s->tracked ? hb_position_t(std::lround(double(w[i]) * 65536)) : fixed(w[i]);
       advance = reinterpret_cast<hb_position_t *>(reinterpret_cast<char *>(advance) + advance_stride);
     }
     n -= k;
@@ -78,17 +80,16 @@ hb_bool_t variation(hb_font_t *font, void *data, hb_codepoint_t c, hb_codepoint_
   *glyph = kMissingVariation;
   return true;
 }
-hb_font_funcs_t *funcs(bool own_advances) {
-  auto make = [](bool own) {
+hb_font_funcs_t *funcs() {
+  static hb_font_funcs_t *all = [] {
     hb_font_funcs_t *f = hb_font_funcs_create();
-    if (!own) hb_font_funcs_set_glyph_h_advances_func(f, advances, nullptr, nullptr);
+    hb_font_funcs_set_glyph_h_advances_func(f, advances, nullptr, nullptr);
     hb_font_funcs_set_glyph_extents_func(f, extents, nullptr, nullptr);
     hb_font_funcs_set_variation_glyph_func(f, variation, nullptr, nullptr);
     hb_font_funcs_make_immutable(f);
     return f;
-  };
-  static hb_font_funcs_t *skia = make(false), *font = make(true);
-  return own_advances ? font : skia;
+  }();
+  return all;
 }
 
 // One face per font, which also caches the shaping plans.
@@ -141,16 +142,16 @@ SizedFont &font_of(uint32_t font, float size) {
     hb_font_set_variations(base.get(), reinterpret_cast<const hb_variation_t *>(axes), unsigned(n));
   }
   auto made = std::make_unique<SizedFont>();
-  made->sized = {font, size, false};
-  made->font.reset(hb_font_create_sub_font(base.get()));
-#ifdef __APPLE__
-  // HarfBuzzSkiaFontFuncs::GetFunctions: CoreText's advances have the tracking of the `trak` table in
-  // them already, and HarfBuzz adds it itself.
-  bool tracked = nt_sk_font_table(font, HB_TAG('t', 'r', 'a', 'k'), nullptr, 0) && !nt_sk_font_table(font, HB_TAG('s', 'b', 'i', 'x'), nullptr, 0);
-#else
   bool tracked = false;
+#ifdef __APPLE__
+  // HarfBuzzSkiaFontFuncs::GetFunctions lets HarfBuzz read the advances of fonts with a `trak` table. Those
+  // are fractions of a font unit in Chromium's version, while ours rounds them to whole units. CoreText has
+  // the same fractions, and Skia asks it for advances without the tracking, which HarfBuzz adds.
+  tracked = nt_sk_font_table(font, HB_TAG('t', 'r', 'a', 'k'), nullptr, 0) && !nt_sk_font_table(font, HB_TAG('s', 'b', 'i', 'x'), nullptr, 0);
 #endif
-  hb_font_set_funcs(made->font.get(), funcs(tracked), &made->sized, nullptr);
+  made->sized = {font, size, false, tracked};
+  made->font.reset(hb_font_create_sub_font(base.get()));
+  hb_font_set_funcs(made->font.get(), funcs(), &made->sized, nullptr);
   return *(cache[key] = std::move(made));
 }
 
@@ -517,6 +518,12 @@ static bool has_aat_feature(hb_face_t *face, uint32_t feature) {
   }
   return feature == HB_TAG('c', '2', 's', 'c') &&
          has_aat_selector(face, HB_AAT_LAYOUT_FEATURE_TYPE_UPPER_CASE, HB_AAT_LAYOUT_FEATURE_SELECTOR_UPPER_CASE_SMALL_CAPS);
+}
+
+// SimpleFontData::GlyphForCharacter, by way of HarfBuzzFace::HbGlyphForCharacter.
+uint32_t nt_hb_char_glyph(uint32_t font, uint32_t codepoint) {
+  hb_codepoint_t glyph = 0;
+  return font && hb_font_get_nominal_glyph(font_of(font, 16).font.get(), codepoint, &glyph) ? glyph : 0;
 }
 
 int32_t nt_hb_has_feature(uint32_t font, uint32_t script, uint32_t feature) {

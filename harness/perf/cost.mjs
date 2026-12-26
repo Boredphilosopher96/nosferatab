@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { parseArgs } from 'node:util';
+import '../runner/lib/paths.mjs';
 
 const { values: o } = parseArgs({ options: { base: { type: 'string' }, head: { type: 'string' }, 'max-growth': { type: 'string' } } });
 if (!o.base || !o.head) { console.error('usage: cost.mjs --base OLD --head NEW [--max-growth PERCENT]'); process.exit(2); }

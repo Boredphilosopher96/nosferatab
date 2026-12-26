@@ -467,15 +467,8 @@ std::shared_ptr<Canvas> blank(uint32_t w, uint32_t h, bool opaque) {
 #endif
   auto c = std::make_shared<Canvas>();
   c->opaque = opaque;
-  // Chromium's canvases are in Skia's native order, which the older drawing code asks for. It rounds
-  // otherwise than the raster pipeline. The archive for Linux is built with SK_R32_SHIFT=16, the one
-  // for macOS is not, and the headers don't tell.
-#ifdef __APPLE__
-  constexpr SkColorType kNative = kRGBA_8888_SkColorType;
-#else
-  constexpr SkColorType kNative = kBGRA_8888_SkColorType;
-#endif
-  c->surface = SkSurfaces::Raster(SkImageInfo::Make(int(w), int(h), kNative, opaque ? kOpaque_SkAlphaType : kPremul_SkAlphaType, SkColorSpace::MakeSRGB()), &props);
+  // Skia's native order (native/deps/skia/config.h), as in Chromium, or it rounds by other code.
+  c->surface = SkSurfaces::Raster(SkImageInfo::Make(int(w), int(h), kN32_SkColorType, opaque ? kOpaque_SkAlphaType : kPremul_SkAlphaType, SkColorSpace::MakeSRGB()), &props);
   return c->surface ? c : nullptr;
 }
 void run(Canvas &c, uint32_t op, const uint8_t *p, size_t n) {
@@ -557,7 +550,6 @@ void run(Canvas &c, uint32_t op, const uint8_t *p, size_t n) {
       }
       if (ids.empty()) break;
       SkPaint q = line ? line_of(s) : paint_of(s, s.fill);
-      if (!line) nt_sk_glyph_ink(&q);
       shape(c, q, false, [&](SkCanvas &k, const SkPaint &q) { k.drawGlyphs({ids.data(), ids.size()}, {at.data(), at.size()}, {0, 0}, f, q); });
       break;
     }

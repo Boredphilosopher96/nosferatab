@@ -212,15 +212,17 @@ struct Watch {
   bool stopped = false;
 };
 
-// A long script, whose compiled code outlives a full collection. V8's own cache doesn't.
+// A long script or module that ran. Its compiled code, with every function that ran, stays when its
+// page goes: a program that is tested loads the same bundle over and over. V8's own cache loses it with
+// each full collection, and has none for modules.
 struct Known {
   v8::Global<v8::String> source;
-  // While its page is open:
-  uint32_t world;
+  std::string url;
+  uint32_t line;
+  // One of them.
   v8::Global<v8::UnboundScript> script;
   v8::Global<v8::UnboundModuleScript> module;
-  bool module_code;
-  // Afterwards:
+  // V8 binds a module to another page only by way of its serialized code.
   std::unique_ptr<v8::ScriptCompiler::CachedData> code;
 };
 

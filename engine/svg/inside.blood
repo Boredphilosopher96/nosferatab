@@ -1,0 +1,198 @@
+/// Whether a point is inside a path or on its line, for finding what is under the mouse. Curves are
+/// tested as short straight lines. Paths, pens and dashes mean what they mean to Skia.
+namespace nt.svg
+
+/// How a line is drawn. The numbers are those of `Pen` in `engine/paint/ops.blood`.
+pub struct Line {
+    pub width: f64
+    /// 0 butt, 1 round, 2 square.
+    pub cap: u32
+    /// 0 miter, 1 round, 2 bevel.
+    pub join: u32
+    pub miter: f64
+    pub offset: f64
+    /// An even number of lengths, or none.
+    pub dashes: Vec<f64>
+}
+
+/// More dashes than this in one path count as a solid line.
+priv const MAX_DASHES: f64 = 20_000.0
+
+priv struct Contour { points: Vec<(f64, f64)>, closed: bool }
+
+/// The contours of each shape of a union. `scale` says how many px a unit makes.
+priv fn straightened(p: Path, scale: f64) -> Vec<(bool, Vec<Contour>)> {
+    let plain = Path.new()
+    plain.add(p, IDENTITY)
+    let out: Vec<(bool, Vec<Contour>)> = []
+    let now: Vec<Contour> = []
+    let even_odd = false
+    let c = Contour { points: [], closed: false }
+    let at: u64 = 0
+    for verb in plain.verbs {
+        let v = plain.coords.view_of()[at..]
+        at += COORDS[verb.to_u64()].to_u64()
+        if verb == UNION || verb == MOVE || verb == CLOSE {
+            let start: (f64, f64) = if c.points.is_empty() { (0.0, 0.0) } else { c.points[0] }
+            c.closed = verb == CLOSE
+            if !c.points.is_empty() { now.push(std.mem.replace(mut c, Contour { points: [], closed: false })) }
+            if verb == MOVE { c.points.push((v[0].to_f64(), v[1].to_f64())) }
+            if verb == CLOSE { c.points.push(start) }
+            if verb == UNION {
+                out.push((even_odd, std.mem.take(mut now)))
+                even_odd = v[0] != 0.0
+            }
+            continue
+        }
+        if c.points.is_empty() { c.points.push((0.0, 0.0)) }
+        let from = c.points[c.points.len() - 1]
+        if verb == LINE {
+            c.points.push((v[0].to_f64(), v[1].to_f64()))
+            continue
+        }
+        let (a, b) = ((v[0].to_f64(), v[1].to_f64()), (v[2].to_f64(), v[3].to_f64()))
+        let end = if verb == CUBIC { (v[4].to_f64(), v[5].to_f64()) } else { b }
+        let long = (apart(from, a) + apart(a, b) + apart(b, end)) * scale
+        let steps = std.num.clamp(4.0 + std.f64.sqrt(std.num.max(long, 0.0)) * 2.0, 4.0, 200.0).to_u64()
+        for i in 1..steps + 1 {
+            let t = i.to_f64() / steps.to_f64()
+            let u = 1.0 - t
+            let k: [f64; 4] = if verb == CUBIC { [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t] } else {
+                let w = if verb == CONIC { v[4].to_f64() } else { 1.0 }
+                let all = u * u + 2.0 * u * t * w + t * t
+                [u * u / all, 2.0 * u * t * w / all, t * t / all, 0.0]
+            }
+            c.points.push((from.0 * k[0] + a.0 * k[1] + b.0 * k[2] + end.0 * k[3], from.1 * k[0] + a.1 * k[1] + b.1 * k[2] + end.1 * k[3]))
+        }
+    }
+    if !c.points.is_empty() { now.push(move c) }
+    out.push((even_odd, move now))
+    out
+}
+
+@inline priv fn apart(a: (f64, f64), b: (f64, f64)) -> f64 { std.f64.sqrt((a.0 - b.0) * (a.0 - b.0) + (a.1 - b.1) * (a.1 - b.1)) }
+
+/// Whether filling the path covers the point. The rule applies to the first shape of a union; the
+/// others name theirs.
+pub fn Path.covers(p: Path, x: f64, y: f64, even_odd: bool, scale: f64) -> bool {
+    let shapes = straightened(p, scale)
+    for i in 0..shapes.len() {
+        let turns: i64 = 0
+        for c in shapes[i].1 {
+            let n = c.points.len()
+            for k in 0..n {
+                let (a, b) = (c.points[k], c.points[(k + 1) % n])
+                if (a.1 <= y) == (b.1 <= y) { continue }
+                // Which side of the edge the point is on.
+                let side = (b.0 - a.0) * (y - a.1) - (x - a.0) * (b.1 - a.1)
+                if b.1 > a.1 { if side > 0.0 { turns += 1 } } else if side < 0.0 { turns -= 1 }
+            }
+        }
+        let odd = if i == 0 { even_odd } else { shapes[i].0 }
+        if if odd { turns % 2 != 0 } else { turns != 0 } { return true }
+    }
+    false
+}
+
+/// Whether drawing along the path covers the point.
+pub fn Path.line_covers(p: Path, x: f64, y: f64, line: Line, scale: f64) -> bool {
+    let at = (x, y)
+    for (_, contours) in straightened(p, scale) {
+        for c in contours {
+            if line.dashes.is_empty() {
+                if on_line(c, at, line) { return true }
+                continue
+            }
+            for d in dashed(c, line) { if on_line(d, at, line) { return true } }
+        }
+    }
+    false
+}
+
+priv fn dashed(c: Contour, line: Line) -> Vec<Contour> {
+    let total: f64 = 0.0
+    for d in line.dashes { total += d }
+    let long: f64 = 0.0
+    for i in 1..c.points.len() { long += apart(c.points[i - 1], c.points[i]) }
+    if !(total > 0.0) || !(long / total * line.dashes.len().to_f64() < MAX_DASHES) { return [Contour { points: c.points.clone(), closed: c.closed }] }
+    let left = line.offset - (line.offset / total).floor() * total
+    let which: u64 = 0
+    while left >= line.dashes[which] && which + 1 < line.dashes.len() {
+        left -= line.dashes[which]
+        which += 1
+    }
+    left = line.dashes[which] - left
+    let out: Vec<Contour> = []
+    let open: Vec<(f64, f64)> = if which % 2 == 0 && !c.points.is_empty() { [c.points[0]] } else { [] }
+    for i in 1..c.points.len() {
+        let (a, b) = (c.points[i - 1], c.points[i])
+        let len = apart(a, b)
+        let done: f64 = 0.0
+        while len - done > left {
+            done += left
+            let q = (a.0 + (b.0 - a.0) * done / len, a.1 + (b.1 - a.1) * done / len)
+            if which % 2 == 0 {
+                open.push(q)
+                out.push(Contour { points: std.mem.take(mut open), closed: false })
+            } else { open = [q] }
+            which = (which + 1) % line.dashes.len()
+            left = line.dashes[which]
+        }
+        left -= len - done
+        if which % 2 == 0 { open.push(b) }
+    }
+    if open.len() > 1 { out.push(Contour { points: move open, closed: false }) }
+    out
+}
+
+/// Whether the point is on a line along the contour, corners and ends included.
+priv fn on_line(c: Contour, at: (f64, f64), line: Line) -> bool {
+    let half = line.width / 2.0
+    // Points that repeat have no direction.
+    let q: Vec<(f64, f64)> = []
+    for p in c.points { if q.is_empty() || q[q.len() - 1] != p { q.push(p) } }
+    let n = q.len()
+    if n == 0 { return false }
+    if n == 1 {
+        // A dot: only the caps show.
+        return line.cap == 1 && apart(q[0], at) <= half || line.cap == 2 && (at.0 - q[0].0).abs() <= half && (at.1 - q[0].1).abs() <= half
+    }
+    for i in 1..n {
+        let (a, b) = (q[i - 1], q[i])
+        let len = apart(a, b)
+        let d = ((b.0 - a.0) / len, (b.1 - a.1) / len)
+        let along = (at.0 - a.0) * d.0 + (at.1 - a.1) * d.1
+        let beside = (at.0 - a.0) * d.1 - (at.1 - a.1) * d.0
+        let before = if line.cap == 2 && !c.closed && i == 1 { half } else { 0.0 }
+        let after = if line.cap == 2 && !c.closed && i + 1 == n { half } else { 0.0 }
+        if beside.abs() <= half && along >= -before && along <= len + after { return true }
+        let next = if i + 1 < n { q[i + 1] } else if c.closed { q[1] } else { continue }
+        if at_corner(at, b, d, next, line, half) { return true }
+    }
+    line.cap == 1 && !c.closed && (apart(q[0], at) <= half || apart(q[n - 1], at) <= half)
+}
+
+/// What the join adds at `v`, where a line in the direction `d` turns towards `next`.
+priv fn at_corner(at: (f64, f64), v: (f64, f64), d: (f64, f64), next: (f64, f64), line: Line, half: f64) -> bool {
+    let reach = apart(at, v)
+    if line.join == 1 { return reach <= half }
+    if reach > half * std.num.max(line.miter, 1.0) { return false }
+    let len = apart(v, next)
+    let e = ((next.0 - v.0) / len, (next.1 - v.1) / len)
+    // The outer side of the turn.
+    let way = if d.0 * e.1 - d.1 * e.0 > 0.0 { half } else { -half }
+    let a = (v.0 + d.1 * way, v.1 - d.0 * way)
+    let b = (v.0 + e.1 * way, v.1 - e.0 * way)
+    if in_triangle(at, v, a, b) { return true }
+    let turn = 1.0 + d.0 * e.0 + d.1 * e.1
+    if line.join != 0 || !(turn > 0.0) || 2.0 / turn > line.miter * line.miter { return false }
+    in_triangle(at, a, b, (v.0 + (a.0 + b.0 - 2.0 * v.0) / turn, v.1 + (a.1 + b.1 - 2.0 * v.1) / turn))
+}
+
+priv fn in_triangle(p: (f64, f64), a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> bool {
+    let (x, y, z) = (side_of(p, a, b), side_of(p, b, c), side_of(p, c, a))
+    x >= 0.0 && y >= 0.0 && z >= 0.0 || x <= 0.0 && y <= 0.0 && z <= 0.0
+}
+
+/// Which side of the line from `a` to `b` the point is on, by its sign.
+@inline priv fn side_of(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 { (b.0 - a.0) * (p.1 - a.1) - (b.1 - a.1) * (p.0 - a.0) }
