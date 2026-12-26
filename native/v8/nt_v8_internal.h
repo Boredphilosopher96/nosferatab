@@ -185,6 +185,7 @@ struct nt_v8_packet {
   size_t len = 0;
   std::vector<SharedStore> buffers;
   std::vector<v8::CompiledWasmModule *> modules;
+  std::vector<uint32_t> copied;  // ids of the `ImageBitmap`s in it that do not move
   bool has_errors = false;
   ~nt_v8_packet();
 };

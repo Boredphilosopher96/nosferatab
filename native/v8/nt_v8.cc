@@ -1224,7 +1224,7 @@ struct PacketWriter final : v8::ValueSerializer::Delegate {
     out->WriteRawBytes(s.data(), s.size());
   }
   // Wrappers and DOMExceptions have internal fields, so V8 asks here for them. The number written
-  // first is the place among those that move, from 1, or 0 for an exception.
+  // first is the place among those that move, from 1, or 0 for an exception. Copies come after what moves.
   v8::Maybe<bool> WriteHostObject(v8::Isolate *iso, Local<v8::Object> o) override {
     auto place = std::find(moving.begin(), moving.end(), o);
     if (place != moving.end()) {
@@ -1243,6 +1243,11 @@ struct PacketWriter final : v8::ValueSerializer::Delegate {
     }
     const Identity *who = is_wrapper(o) ? identity(iso, o) : nullptr;
     std::string name = who ? rt->interfaces[who->iface].name : "Object";
+    if (name == "ImageBitmap") {
+      to->copied.push_back(who->id);
+      out->WriteUint32(uint32_t(moving.size() + to->copied.size()));
+      return v8::Just(true);
+    }
     throw_uncloneable(rt, w, name == "MessagePort" || name == "OffscreenCanvas" ? (name == "MessagePort" ? "A " : "An ") + name + " could not be cloned because it was not transferred." : name + " object could not be cloned.");
     return v8::Nothing<bool>();
   }
@@ -2179,6 +2184,10 @@ nt_v8_packet::~nt_v8_packet() {
   for (v8::CompiledWasmModule *m : modules) v8__CompiledWasmModule__DELETE(m);
 }
 void nt_v8_packet_free(nt_v8_packet *p) { delete p; }
+size_t nt_v8_packet_copied(const nt_v8_packet *p, uint32_t *out, size_t cap) {
+  std::copy_n(p->copied.begin(), std::min(cap, p->copied.size()), out);
+  return p->copied.size();
+}
 int32_t nt_v8_buffer(nt_v8_rt *rt, nt_v8_val v, nt_v8_text *o) {
   Enter e(rt);
   uint8_t *at = nullptr;

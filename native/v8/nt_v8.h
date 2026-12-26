@@ -170,6 +170,9 @@ NT_API void nt_v8_fail_import(nt_v8_rt *, nt_v8_val request, nt_v8_val error);
  * Returns NULL and records an error, which names the running operation, when a value can't be cloned. */
 typedef struct nt_v8_packet nt_v8_packet;
 NT_API nt_v8_packet *nt_v8_pack(nt_v8_rt *, uint32_t world, nt_v8_val, const nt_v8_val *transfer, size_t len); /* (js) */
+/* The ids of the `ImageBitmap`s in it that were not in `transfer`, up to `cap` of them, and how many there
+ * are. Whoever unpacks it gives a wrapper for a copy of each, after those for what moved. */
+NT_API size_t nt_v8_packet_copied(const nt_v8_packet *, uint32_t *out, size_t cap);
 /* Frees the packet too, also when it fails. */
 NT_API nt_v8_val nt_v8_unpack(nt_v8_rt *, uint32_t world, nt_v8_packet *, const nt_v8_val *wrappers, size_t len); /* (js) */
 NT_API void nt_v8_packet_free(nt_v8_packet *);
