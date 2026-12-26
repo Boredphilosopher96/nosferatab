@@ -9,7 +9,9 @@ pub const MOTION_HOST: u32 = 0x6001
 fn set_up_motion(h: Host, world: World) needs { Js } {
     let .Some(setup) = run_own(h, world, MOTION_SETUP) else { return }
     let load = Js.host_function(world, MOTION_LOAD, 0.0)
-    if call_own(h, world, setup, [load]) is .Some(v) { Js.drop_value(v) }
+    let inside = Js.object(world, ObjectRef { interface: INSIDE, id: 0 })
+    if call_own(h, world, setup, [load, inside]) is .Some(v) { Js.drop_value(v) }
+    Js.drop_value(inside)
     Js.drop_value(load)
     Js.drop_value(setup)
 }
@@ -155,6 +157,8 @@ priv fn motion_op(mut p: nt.page.Page, c: Call, op: u32, args: [Arg], text: view
             if !is_a(target, .Node) { return Js.ret_null() }
             let who = nt.base.NodeRef { node: nt.base.NodeId { raw: target.at }, generation: target.len }
             if p.doc.resolve(who) is .None { return Js.ret_null() }
+            // Boxes that have no styles of their own here, as that of `::selection`, don't move.
+            if pseudo_from(text_of(arg(args, 5), text)) == .None && !text_of(arg(args, 5), text).is_empty() { return Js.ret_null() }
             let stacks = [nt.style.Stack.Replace, .Add, .Accumulate]
             let x = nt.style.Scripted {
                 who, pseudo: pseudo_from(text_of(arg(args, 5), text)), stack: stacks[count_of(arg(args, 7)).to_u64() % stacks.len()]
@@ -185,7 +189,7 @@ priv fn motion_op(mut p: nt.page.Page, c: Call, op: u32, args: [Arg], text: view
         }
         4 => {
             // Styles that have changed can start and end some.
-            p.settle_styles()
+            if !arg(args, 4).is_true() { p.settle_styles() }
             let root = arg(args, 2)
             if !is_a(root, .Node) { return Js.ret_text("[]") }
             let parts: Vec<str> = []
@@ -195,7 +199,8 @@ priv fn motion_op(mut p: nt.page.Page, c: Call, op: u32, args: [Arg], text: view
                     .Transition { prop, label, .. } => (1, nt.style.label_of(prop, label))
                     .Frames { name, .. } => (if r.scripted { 0 } else { 2 }, name.clone())
                 }
-                parts.push("[$at,${r.serial},$kind,${quoted(name)},\"${pseudo_text(r.pseudo)}\",0,${timing_text(r.timing)}]")
+                let stack: u32 = if r.frames() is .Some((_, _, x)) { match x { .Replace => 0, .Add => 1, .Accumulate => 2 } } else { 0 }
+                parts.push("[$at,${r.serial},$kind,${quoted(name)},\"${pseudo_text(r.pseudo)}\",$stack,${timing_text(r.timing)}]")
             }
             Js.ret_text("[${std.text.join(parts, ",")}]")
         }
@@ -222,7 +227,10 @@ priv fn motion_op(mut p: nt.page.Page, c: Call, op: u32, args: [Arg], text: view
             p.settle_styles()
             let .Some(i) = p.styles.motion.named(row, serial) else { return Js.ret_null() }
             let parts: Vec<str> = []
+            // Those that are missing at the ends aren't told of a keyframe effect that styles have nothing to do with.
+            let is_bare = arg(args, 4).is_true()
             for f in p.styles.frames_of(p.doc, p.names, p.states, i) {
+                if is_bare && f.is_implied { continue }
                 let stack = match f.stack { .None => "auto", .Some(.Replace) => "replace", .Some(.Add) => "add", .Some(.Accumulate) => "accumulate" }
                 let values: Vec<str> = ["${quoted(if v.0.starts_with("--") { v.0.clone() } else { camel(v.0) })}:${quoted(v.1)}" for v in f.values]
                 parts.push("{\"offset\":${f.offset},\"computed\":${f.offset},\"easing\":${quoted(f.easing)},\"composite\":\"$stack\",\"props\":{${std.text.join(values, ",")}}}")
@@ -236,6 +244,26 @@ priv fn motion_op(mut p: nt.page.Page, c: Call, op: u32, args: [Arg], text: view
             let .Some(all) = values else { return Js.ret_null() }
             let parts: Vec<str> = ["[${quoted(v.0)},${quoted(v.1)}]" for v in all]
             Js.ret_text("[${std.text.join(parts, ",")}]")
+        }
+        16 => {
+            // Of two properties in a keyframe that set the same thing the one with the higher number counts, 0 is none:
+            // longhands before shorthands, those that set less before others, physical ones before logical ones.
+            let name = text_of(arg(args, 2), text)
+            let .Some(prop) = nt.css.prop_find(name) else { return Js.ret_number(0.0) }
+            if prop == nt.css.PropId.custom() { return Js.ret_number(0.0) }
+            let is_logical = name.contains("inline") || name.contains("block")
+            if !prop.is_shorthand() { return Js.ret_number(if is_logical { 3000.0 } else { 4000.0 }) }
+            Js.ret_number((if is_logical { 1000.0 } else { 2000.0 }) + 999.0 - prop.longhand_count().to_f64())
+        }
+        15 => {
+            let stacks = [nt.style.Stack.Replace, .Add, .Accumulate]
+            let stack = stacks[count_of(arg(args, 6)).to_u64() % stacks.len()]
+            let frames = text_of(arg(args, 5), text)
+            p.styles.alter(p.doc, mut p.names, row, serial, count_of(arg(args, 4)), timing_from(args, 7, text), if is_a(arg(args, 5), .Text) { .Some(frames) } else { .None }, stack)
+            p.invalidate(.Style)
+            // Where a transition that turns back begins is only known from what showed.
+            if p.styles.motion.named(row, serial) is .Some(i) && p.styles.motion.rows[i].what is .Transition { .. } && p.styles.motion.rows[i].own_frames.is_some() { p.settle_styles() }
+            Js.ret_undefined()
         }
         13 => {
             let (name, value) = (text_of(arg(args, 2), text), text_of(arg(args, 3), text))
