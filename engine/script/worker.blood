@@ -440,23 +440,34 @@ priv enum Started { Here { host: Host }, Away { remote: Remote }, Nowhere }
 
 /// Opens a worker beside the page, or leaves a [[Seed]] for its thread. Its creator knows it by `id`.
 priv fn start_worker(h: Host, id: u32, move birth: Birth) -> Started needs { Js, std.sys.Clock } {
-    let given = h.page.with({ mut p => (p.options.viewport, p.options.virtual_time, p.network()) })
+    let given = h.page.with({ mut p => (p.options.viewport, p.options.virtual_time, p.network(), p.emulated.clone(), p.net_owner) })
     // With the page's own, a worker would draw the page's random numbers again, and its `blob:` addresses.
     let dice: [u8; 16] = [0; 16]
     let _ = h.with_web({ mut w => w.random.fill(mut dice) })
     let key = std.crypto.SipKey.from_bytes(dice)
     let (hosts, ears) = h.with_web({ mut w => (w.workers.hosts, w.ears) }) ?? (Hosts { raw: 0 }, Ears { })
-    let .Some((viewport, virtual_time, net)) = given else { return .Nowhere }
+    let .Some((viewport, virtual_time, net, emulated, owner)) = given else { return .Nowhere }
     if !virtual_time && hosts.has_threads() {
-        let owner = hosts.new_owners()
+        let own = hosts.new_owners()
+        copy_settings(net, owner, own)
         let remote = Remote.open(hosts.caller(), birth.creator, id, birth.top)
-        hosts.plant(Seed { birth, worker: id, key, viewport, net, owner, home: hosts.caller(), fetcher: hosts.fetcher(), remote, ears, air: hosts.air() })
+        hosts.plant(Seed { birth, worker: id, key, viewport, emulated, net, owner: own, home: hosts.caller(), fetcher: hosts.fetcher(), remote, ears, air: hosts.air() })
         return .Away { remote }
     }
     let page = nt.page.Page.new(key, nt.page.Options { viewport, virtual_time })
     let group = hosts.reserve()
     page.join(net, hosts.owner_of(group))
+    page.emulated = move emulated
+    copy_settings(net, owner, hosts.owner_of(group))
     .Here { host: open_worker_host(move page, hosts, group, id, birth, ears) }
+}
+
+/// Lets requests of a worker look like those of its page. No driver hears of them or can hold them up.
+priv fn copy_settings(net: nt.net.SessionRef, from: u32, to: u32) {
+    let _ = net.with() { mut s =>
+        let set: Option<nt.net.Settings> = match s.settings_of(from) { .Some(x) => .Some(x.to_owned()), .None => .None }
+        if set is .Some(x) { s.set(nt.net.Settings { owner: to, patterns: [], ..x }) }
+    }
 }
 
 /// Opens a worker on a page that belongs to a browser context already.
@@ -465,7 +476,7 @@ fn open_worker_host(move page: nt.page.Page, hosts: Hosts, group: u32, id: u32, 
     let (net, owner) = (page.network(), page.net_owner)
     if blob is .Some(b) {
         let slot = Option.Some(nt.net.Blob { owner, is_private: true, ..b })
-        let _ = net.with({ mut s => if std.mem.replace(mut slot, .None) is .Some(b) { s.keep_blob(b) } })
+        let _ = net.with({ mut s => if std.mem.replace(mut slot, .None) is .Some(b) { let _ = s.keep_blob(b) } })
     }
     page.base_url = url.clone()
     let href = url.href()
@@ -613,17 +624,21 @@ priv fn set_phase(h: Host, move phase: DutyPhase) {
 priv fn worker_loaded(h: Host, id: nt.net.RequestId, answer: Option<ScriptAnswer>) -> bool {
     let is_it = with_duty(h, { mut d => if d.phase is .Loading { request } { request == id } else { false } })
     if is_it != .Some(true) { return false }
-    if answer is .Some(a) && a.head is .Some(head) && nt.net.Url.parse(head.url, .None) is .Some(u) { live_at(h, u) }
-    set_phase(h, .Loaded { text: if answer is .Some(a) { .Some(script_text(a.bytes)) } else { .None } })
+    let refused = false
+    if answer is .Some(a) && a.head is .Some(head) && nt.net.Url.parse(head.url, .None) is .Some(u) { refused = !live_at(h, u) }
+    set_phase(h, .Loaded { text: if !refused && answer is .Some(a) { .Some(script_text(a.bytes)) } else { .None } })
     true
 }
 
-/// A worker lives where its script came from, after redirects.
-priv fn live_at(h: Host, to: nt.net.Url) {
-    let _ = h.page.with() { mut p =>
+/// A worker lives where its script came from, after redirects. Answers false when they lead to another
+/// origin: a page may not run a script there. https://html.spec.whatwg.org/#worker-processing-model
+priv fn live_at(h: Host, to: nt.net.Url) -> bool {
+    h.page.with() { mut p =>
+        if to.is_http() && p.url.is_http() && !nt.net.same_origin(to, p.url) { return false }
         p.url = nt.page.with_fragment(to, p.url)
         p.base_url = p.url.clone()
-    }
+        true
+    } ?? false
 }
 
 /// Runs the worker's script once it is here. Answers whether it did.
@@ -645,8 +660,8 @@ priv fn advance_worker(h: Host) -> bool needs { Js } {
                 set_phase(h, .Module { root })
                 return false
             }
-            if h.realm({ mut r => r.modules.base_of(root) }) is .Some(u) { live_at(h, u) }
-            !is_worker_broken(h, root) && run_module(h, root)
+            let is_ours = if h.realm({ mut r => r.modules.base_of(root) }) is .Some(u) { live_at(h, u) } else { true }
+            is_ours && !is_worker_broken(h, root) && run_module(h, root)
         }
         .Loading { .. } | .Running => true
     }
@@ -736,7 +751,7 @@ fn make_worker_world(h: Host, world: World) needs { Js } {
         for at in 0..table.len() {
             let i = table[at]
             if at == SHARED_SCOPE.to_u64() && !is_shared { continue }
-            if i.is_worker && at != INSIDE.to_u64() && at != FORM_DATA.to_u64() && at != CSS_FONT_FEATURE_VALUES_MAP.to_u64() { Js.expose(world, at.to_u32()) }
+            if i.is_worker && at != INSIDE.to_u64() && at != FORM_DATA.to_u64() && at != CSS_FONT_FEATURE_VALUES_MAP.to_u64() && at != OTHER_WINDOW.to_u64() && at != OTHER_PLACE.to_u64() { Js.expose(world, at.to_u32()) }
             if is_in(WORKER_INTERFACES, i.name) || at == SHARED_SCOPE.to_u64() { continue }
             names.push(" ${i.name}")
             if i.name != "Window" { continue }

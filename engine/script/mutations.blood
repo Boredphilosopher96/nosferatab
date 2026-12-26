@@ -33,6 +33,8 @@ priv struct Observer {
     records: Vec<u32>
     /// Observers are called in the order of their creation, and ids are used again.
     serial: u64
+    /// What stands in for it in other pages, see [[OBSERVE_AFAR]].
+    others: Option<Value>
 }
 
 priv struct Record {
@@ -73,6 +75,10 @@ pub struct Observers {
 pub fn Observers.new() -> Observers {
     Observers { rows: [], free: [], watched: Map.new(), transients: [], records: [], free_records: [], serial: 0, scheduled: false, sweep_at: 64 }
 }
+
+priv fn others_of(o: Observers, at: u64) -> Option<Value> { o.rows[at].others }
+priv fn set_others(mut o: Observers, at: u64, v: Value) { o.rows[at].others = .Some(v) }
+priv fn callback_of(o: Observers, at: u64) -> Value { o.rows[at].callback }
 
 /// Records that some script or queue still holds.
 pub fn Observers.live_records(o: Observers) -> u64 { o.records.len() - o.free_records.len() }
@@ -122,6 +128,8 @@ priv fn is_in_space(p: nt.page.Page, target: nt.base.NodeId, name: nt.base.Atom)
 /// Who wants a change at `target`, and whether with the old value.
 priv fn interested(p: nt.page.Page, o: Observers, target: nt.base.NodeId, kind: MutationKind, name: nt.base.Atom) -> Vec<(u32, bool)> {
     let out: Vec<(u32, bool)> = []
+    // Where each observer is in `out`, once there are many.
+    let rows: std.SecureMap<u32, u64> = std.SecureMap.with_key(p.names.key())
     // A filter means names in no namespace.
     let is_spaced = kind == .Attributes && is_in_space(p, target, name)
     let at = target
@@ -136,7 +144,12 @@ priv fn interested(p: nt.page.Page, o: Observers, target: nt.base.NodeId, kind: 
                 }
                 if !wants { continue }
                 let old = (kind == .Attributes && x.old_attribute) || (kind == .CharacterData && x.old_text)
-                match out.find_index({ y => y.0 == x.observer }) {
+                let known = if out.len() < 16 { out.find_index({ y => y.0 == x.observer }) } else {
+                    // Thousands of observers can watch one node, and each of its changes asks.
+                    for i in rows.len()..out.len() { rows.insert(out[i].0, i) }
+                    (try rows.get(x.observer)).ok()
+                }
+                match known {
                     .Some(i) => { if old { out[i].1 = true } }
                     .None => out.push((x.observer, old))
                 }
@@ -375,7 +388,7 @@ priv fn deliver(h: Host) needs { Js } {
         let list = Js.array(world, records)
         for v in records { Js.drop_value(v) }
         let this = Js.object(world, ObjectRef { interface: MUTATION_OBSERVER, id })
-        drop_some(invoke(h, world, callback, this, [list, this]))
+        if !is_silent(h, world) { drop_some(invoke(h, world, callback, this, [list, this])) }
         Js.drop_value(this)
         Js.drop_value(list)
         // The other observers keep their records until [[mend]] asks for them again.
@@ -430,6 +443,7 @@ pub fn free_mutation_object(mut o: Observers, mut objects: Objects, dead: Object
     if dead.id.to_u64() >= o.rows.len() || !o.rows[dead.id.to_u64()].live { return }
     let _ = unwatch(mut o, mut objects, dead.id)
     o.rows[dead.id.to_u64()].live = false
+    o.rows[dead.id.to_u64()].others = .None
     o.free.push(dead.id)
 }
 
@@ -493,7 +507,7 @@ pub fn mutation_call(c: Call, args: [Arg]) needs { Js, nt.text.Shaper } {
                 r.observers.serial += 1
                 let row = Observer {
                     live: true, callback: Value { raw: 0 }, world: c.world, held: [], nodes: [], records: []
-                    serial: r.observers.serial
+                    serial: r.observers.serial, others: .None
                 }
                 if (try r.observers.free.pop()).ok() is .Some(again) {
                     r.observers.rows[again.to_u64()] = move row
@@ -511,6 +525,7 @@ pub fn mutation_call(c: Call, args: [Arg]) needs { Js, nt.text.Shaper } {
         }
         OBSERVE => observe(c, args)
         DISCONNECT => {
+            drop_some(observe_afar(c, 1.0, []))
             let held = h.realm({ mut r => with_objects(h.objects, { mut objects => unwatch(mut r.observers, mut objects, id) }) })
             if held is .Some(.Some(all)) { for x in all { Js.drop_value(x.1) } }
             let idle = h.realm({ mut r => r.observers.watched.is_empty() })
@@ -521,6 +536,10 @@ pub fn mutation_call(c: Call, args: [Arg]) needs { Js, nt.text.Shaper } {
             let records = take_records(h, c.world, id)
             let list = Js.array(c.world, records)
             for v in records { Js.drop_value(v) }
+            if observe_afar(c, 2.0, [list]) is .Some(more) {
+                Js.drop_value(list)
+                list = more
+            }
             ret_owned(list)
         }
         FILL_MIRRORS => {
