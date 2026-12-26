@@ -274,14 +274,15 @@ Said plainly, so that nobody relies on it:
 | Keeper | `app/keeper.blood` | The process with the passwords, with its own `Fetcher` |
 | `WithKeeper` | `app/kept.blood` | A `Fetcher` for the pages' process. It hands a request with a live stand-in to the keeper, and all others to libcurl, so the session knows nothing of all this |
 | `vault` commands | `app/vault.blood`, `app/data.blood` | What a person types, and the files |
-| `SignIn`, `Fill` with a secret | `agent/proto`, `agent/driver` | The commands. MCP adds `sign_in` and `act`'s `secret` |
+| `SignIn`, `FillSecret` | `agent/proto`, `agent/driver/secrets.blood` | The commands. They ask the keeper with `Session.ask_keeper`. MCP adds `sign_in` and `act`'s `secret` |
 
 | Step | State |
 |---|---|
 | Vault format, stand-ins, one-time codes | Built (`engine/vault`) |
 | Keeper process and guarded requests | Built |
 | `vault` commands, Keychain | Built |
-| `fill` with a secret, `sign_in` | Next |
+| `fill` with a secret | Built in the driver, not yet a tool of `mcp` |
+| `sign_in` | Next |
 | Profiles | |
 | Sandbox | Written, not yet run on a Mac |
 | `login` with a live view | |
