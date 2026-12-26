@@ -41,6 +41,7 @@ bool crdtp__json__ConvertCBORToJSON(const uint8_t *cbor, size_t len, void *json)
 struct Session {
   void *channel = nullptr;
   vi::V8InspectorSession *session = nullptr;
+  uint32_t group = 0;
   std::deque<std::string> replies;
   std::string taken;
 };
@@ -121,6 +122,12 @@ void nt_inspector_world(nt_v8_rt *rt, World *w, bool open) {
   std::string aux = std::string("{\"isDefault\":") + (w->main ? "true" : "false") + ",\"type\":\"" + (w->main ? "default" : "isolated") + "\"}";
   v8_inspector__V8Inspector__contextCreated(i->inspector, c, number(w->group->id), view(w->name.data(), w->name.size()), view(aux.data(), aux.size()));
 }
+bool nt_inspected(const nt_v8_rt *rt, uint32_t group) {
+  if (!rt->inspector) return false;
+  for (auto &[id, s] : rt->inspector->sessions)
+    if (s->group == group) return true;
+  return false;
+}
 void nt_inspector_free(nt_v8_rt *rt) {
   Inspector *i = rt->inspector;
   if (!i) return;
@@ -143,12 +150,15 @@ void nt_v8_inspect(nt_v8_rt *rt, uint32_t group, uint32_t id, const uint8_t *jso
     v8_inspector__V8InspectorClient__BASE__CONSTRUCT(&i->client);
     i->inspector = v8_inspector__V8Inspector__create(iso, reinterpret_cast<vi::V8InspectorClient *>(&i->client));
     for (auto &w : rt->worlds)
-      if (w) nt_inspector_world(rt, w.get(), true);
+      if (w && !w->context.IsEmpty()) nt_inspector_world(rt, w.get(), true);
   }
   Inspector *i = rt->inspector;
   std::unique_ptr<Session> &s = i->sessions[id];
   if (!s) {
     s = std::make_unique<Session>();
+    s->group = group;
+    for (size_t k = 0; k < rt->worlds.size(); k++)
+      if (rt->worlds[k] && rt->worlds[k]->group->id == group) nt_world(rt, uint32_t(k));
     v8_inspector__V8Inspector__Channel__BASE__CONSTRUCT(&s->channel);
     s->session = v8_inspector__V8Inspector__connect(i->inspector, number(group), reinterpret_cast<vi::V8Inspector::Channel *>(&s->channel), {}, vi::V8Inspector::kFullyTrusted);
   }
@@ -251,7 +261,7 @@ void *v8_inspector__V8InspectorClient__BASE__descriptionForValueSubtype(void *se
 const void *v8_inspector__V8InspectorClient__BASE__ensureDefaultContextInGroup(void *self, int group) {
   nt_v8_rt *rt = static_cast<Inspector *>(self)->rt;
   for (auto &w : rt->worlds)
-    if (w && w->main && number(w->group->id) == group) return raw(w->context.Get(rt->iso));
+    if (w && w->main && number(w->group->id) == group) return raw(nt_world(rt, w->id)->context.Get(rt->iso));
   return nullptr;
 }
 void *v8_inspector__V8InspectorClient__BASE__resourceNameToUrl(void *, const vi::StringView &) { return nullptr; }
