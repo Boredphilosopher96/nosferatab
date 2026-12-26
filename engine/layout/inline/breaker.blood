@@ -29,6 +29,11 @@ pub enum Trail { Leading, None, Preserved, Collapsed, Collapsible, Unknown }
 pub struct Ends { pub head: u32, pub head_end: u32, pub tail: u32, pub tail_start: u32 }
 const NO_ENDS: Ends = Ends { head: 0, head_end: 0, tail: 0, tail_start: 0 }
 
+/// How text is shaped again at the edges of a line, after Blink's ShapeOptions.
+@derive(Copy)
+priv struct Edges { line_start: bool, trim_start: bool, trim_end: bool }
+priv const NO_EDGES: Edges = Edges { line_start: false, trim_start: false, trim_end: false }
+
 /// Text shaped again: rows in `LineBreaker.runs`, and the width.
 @derive(Copy, Eq, Show)
 pub struct Again { pub first: u32, pub end: u32, pub width: i64 }
@@ -956,18 +961,35 @@ priv fn LineBreaker.text_until(mut b: LineBreaker, s: Prepared, mut w: Work, at:
     if end < item.end { b.trailing_spaces(s, w.inlines.looks, item) } else { b.state = .Trailing }
 }
 
+/// Where text that starts at `start` can be taken as it was shaped: text at the start of a line has nothing
+/// before it to join or kern with. Also whether punctuation at the start loses its empty half. Ports
+/// FirstSafeOffset.
+priv fn LineBreaker.first_safe(b: LineBreaker, s: Prepared, glyphs: [nt.text.Glyph], looks: Looks, item: InlineItem, start: u32) -> (u32, bool) {
+    let text: view str = s.p.text
+    if start == 0 || start.to_u64() != b.breaks.start || text.byte(start.to_u64() - 1) == '\n' { return (start, false) }
+    if looks.at(item.look).trim is .SpaceFirst | .TrimStart {
+        let c = std.text.decode_char(text, start.to_u64())
+        if nt.text.may_open(c.c) {
+            let after = start + c.len.to_u32()
+            return (if after < item.end { s.next_safe(glyphs, after, item.end) } else { after }, true)
+        }
+    }
+    (s.next_safe(glyphs, start, item.end), false)
+}
+
 /// Shapes what has to be shaped again when a line has the text `start..end`. Ports ShapeLineAt.
 priv fn LineBreaker.ends_at(mut b: LineBreaker, s: Prepared, mut w: Work, item: InlineItem, start: u32, end: u32) -> Ends needs { nt.text.Shaper } {
     let ends = NO_ENDS
-    let safe = if start.to_u64() == b.breaks.start { s.next_safe(w.glyphs, start, item.end) } else { start }
+    let (safe, trims) = b.first_safe(s, w.glyphs, w.inlines.looks, item, start)
+    let edges = Edges { line_start: safe != start, trim_start: trims, trim_end: false }
     let last = if end < item.end { s.previous_safe(w.glyphs, end, item.start) } else { end }
     if safe != start && safe >= end || last < end && last <= safe {
-        ends.head = b.reshape(s, mut w, item, start, end)
+        ends.head = b.reshape_edge(s, mut w, item, start, end, edges)
         ends.head_end = end
         return ends
     }
     if safe != start {
-        ends.head = b.reshape(s, mut w, item, start, safe)
+        ends.head = b.reshape_edge(s, mut w, item, start, safe, edges)
         ends.head_end = safe
     }
     if last < end {
@@ -1013,8 +1035,14 @@ priv fn LineBreaker.note_end(mut b: LineBreaker) {
 
 /// Shapes `start..end` apart from the text around it.
 fn LineBreaker.reshape(mut b: LineBreaker, s: Prepared, mut w: Work, item: InlineItem, start: u32, end: u32) -> u32 needs { nt.text.Shaper } {
+    b.reshape_edge(s, mut w, item, start, end, NO_EDGES)
+}
+priv fn LineBreaker.reshape_edge(mut b: LineBreaker, s: Prepared, mut w: Work, item: InlineItem, start: u32, end: u32, edges: Edges) -> u32 needs { nt.text.Shaper } {
     let look = w.inlines.looks.at(item.look)
     let options = options_of(look, item)
+    options.line_start = edges.line_start
+    options.trim_start = edges.trim_start
+    options.trim_end = edges.trim_end
     if b.current == b.carried {
         let last = w.inlines.looks.at(b.carried)
         options.letter_spacing = last.letter_spacing
@@ -1103,6 +1131,35 @@ priv fn LineBreaker.shorter_ends(mut b: LineBreaker, s: Prepared, mut w: Work, p
     ends
 }
 
+/// Text as it was shaped, but without the space of `text-autospace` at its end. Ports UnapplyAutoSpacing.
+priv fn LineBreaker.without_gap(mut b: LineBreaker, s: Prepared, glyphs: [nt.text.Glyph], start: u32, end: u32, gap: i64) -> u32 {
+    let first = b.runs.len()
+    let width = s.fixed(start, end)
+    for i in run_at(s.runs, start)..s.runs.len() {
+        let run = s.runs[i]
+        if run.start >= end { break }
+        let (from, to) = glyph_range(s.clusters, run, std.num.max(run.start, start), std.num.min(run.end, end))
+        if from == to { continue }
+        let at = b.glyphs.len()
+        for g in from..to { b.glyphs.push(glyphs[g]) }
+        let first_cluster = DIRECT
+        if run.first_cluster != DIRECT {
+            first_cluster = b.clusters.len().to_u32()
+            for g in from..to { b.clusters.push(cluster_at(s.clusters, run, g)) }
+        }
+        b.runs.push(ShapedRun { first_cluster, start: std.num.max(run.start, start), end: std.num.min(run.end, end), first_glyph: at.to_u32(), glyph_count: (to - from).to_u32(), ..run })
+    }
+    if b.runs.len() > first {
+        let run = b.runs[b.runs.len() - 1]
+        if run.run.rtl { run = b.runs[first] }
+        let last = (run.first_glyph + run.glyph_count).to_u64() - 1
+        b.glyphs[last].advance -= (gap.to_f64() / 65536.0).to_f32()
+        width -= gap
+    }
+    b.again.push(Again { first: first.to_u32(), end: b.runs.len().to_u32(), width })
+    b.again.len().to_u32()
+}
+
 /// A place to break.
 @derive(Copy)
 priv struct Cut {
@@ -1131,16 +1188,44 @@ priv fn LineBreaker.shape_line(mut b: LineBreaker, s: Prepared, mut w: Work, ite
     let text: view str = s.p.text
     let space = nt.base.Lu.zero().max(room)
     let ends = NO_ENDS
-    // Text at the start of a line has nothing before it to join or kern with.
-    let safe = if start.to_u64() == b.breaks.start { s.next_safe(w.glyphs, start, item.end) } else { start }
+    let look = w.inlines.looks.at(item.look)
+    let (safe, trims) = b.first_safe(s, w.glyphs, w.inlines.looks, item, start)
+    let edges = Edges { line_start: safe != start, trim_start: trims, trim_end: false }
     if safe != start {
-        ends.head = b.reshape(s, mut w, item, start, safe)
+        ends.head = b.reshape_edge(s, mut w, item, start, safe, edges)
         ends.head_end = safe
         let was = s.place(item.start, safe).sub(s.place(item.start, start))
         space = nt.base.Lu.zero().max(space.add(was.sub(ceil_lu(b.again_width(ends.head)))))
     }
     let whole = Cut { end: item.end, ends, ..NO_CUT }
     let candidate = s.offset_at(item.start, start, item.end, space)
+    if candidate < item.end && s.gaps.len() > 0 {
+        // The next letter may fit without the space after it. Ports AdjustOffsetForAutoSpacing.
+        let next = candidate + std.text.decode_char(text, candidate.to_u64()).len.to_u32()
+        let gap = s.gap_before(next)
+        if gap != 0 && s.fixed(item.start, next) <= (s.place(item.start, start).add(space).raw.to_i64() << 10) + gap { candidate = next }
+    }
+    if candidate < item.end && look.trim != .SpaceAll && text.is_char_boundary(candidate.to_u64()) {
+        // Punctuation that doesn't fit may do so without its empty half.
+        let c = std.text.decode_char(text, candidate.to_u64())
+        let next = candidate + c.len.to_u32()
+        if nt.text.may_close(c.c) && next <= item.end && b.breakable(s, next) {
+            let last = s.previous_safe(w.glyphs, candidate, item.start)
+            let trimmed = Edges { trim_end: true, ..NO_EDGES }
+            if last < safe || last < start {
+                last = start
+                trimmed = Edges { trim_end: true, ..edges }
+            }
+            let row = b.reshape_edge(s, mut w, item, last, next, trimmed)
+            let before = s.place(item.start, last).sub(s.place(item.start, start))
+            if (before.raw.to_i64() << 10) + b.again_width(row) <= space.raw.to_i64() << 10 {
+                if trimmed.line_start { ends = NO_ENDS }
+                ends.tail = row
+                ends.tail_start = last
+                return Cut { end: next, ends, ..NO_CUT }
+            }
+        }
+    }
     if candidate >= item.end { return whole }
     let overflow = false
     let cut: u32 = 0
@@ -1187,7 +1272,7 @@ priv fn LineBreaker.shape_line(mut b: LineBreaker, s: Prepared, mut w: Work, ite
     if again && hanging_space_before(text, cut.to_u64()) > 0 && !b.exact_end && !item.decorated && !w.inlines.looks.at(item.look).shows_end { again = false }
     cut = b.word_end(text, start, cut, item.end)
     if safe >= cut && safe != start {
-        return Cut { end: cut, overflow, hyphen, ends: Ends { head: b.reshape(s, mut w, item, start, cut), head_end: cut, tail: 0, tail_start: 0 }, ..NO_CUT }
+        return Cut { end: cut, overflow, hyphen, ends: Ends { head: b.reshape_edge(s, mut w, item, start, cut, edges), head_end: cut, tail: 0, tail_start: 0 }, ..NO_CUT }
     }
     let end_at = s.place(item.start, start).add(space)
     while again {
@@ -1223,6 +1308,13 @@ priv fn LineBreaker.shape_line(mut b: LineBreaker, s: Prepared, mut w: Work, ite
             }
         }
         cut = b.word_end(text, start, cut, item.end)
+    }
+    if ends.tail == 0 && s.gaps.len() > 0 {
+        let gap = s.gap_before(cut)
+        if gap != 0 {
+            ends.tail_start = std.num.max(s.previous_safe(w.glyphs, cut - 1, item.start), safe)
+            ends.tail = b.without_gap(s, w.glyphs, ends.tail_start, cut, gap)
+        }
     }
     Cut { end: cut, overflow, hyphen, ends, ..NO_CUT }
 }

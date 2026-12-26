@@ -1,7 +1,7 @@
 /// Shaping with font fallback. Ported from Blink's HarfBuzzShaper, FontFallbackIterator, ShapeResult and
 /// ShapeResultSpacing (platform/fonts/).
 ///
-/// Not done yet: `font-variant-caps`, `text-spacing-trim` at the edges of lines.
+/// Not done yet: `text-spacing-trim` in vertical text.
 namespace nt.text
 
 @derive(Copy, Eq, Show)
@@ -17,6 +17,13 @@ pub struct ShapeOptions {
     pub word_by_word: bool = false
     /// See [[Run.upright]]. [[Text.shape]] sets it by the set's [[Orientation]].
     upright: bool = false
+    /// `text-spacing-trim: space-all`: fullwidth punctuation keeps its width.
+    pub space_all: bool = false
+    /// The range starts a line, so punctuation before it doesn't count.
+    pub line_start: bool = false
+    /// Narrow the first or the last character of the range if it is fullwidth punctuation, for a line's edge.
+    pub trim_start: bool = false
+    pub trim_end: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -140,9 +147,12 @@ struct Scratch {
     returned: Vec<nt.base.FontId>
     key: Vec<u8>
     word: Shaped
+    han: HanTypes
+    /// Places in the text where narrowed punctuation keeps a line from being cut.
+    unsafe: Vec<u32>
 }
 
-fn Scratch.new() -> Scratch { Scratch { glyphs: [], queue: [], asked: [], features: [], returned: [], key: [], word: Shaped.new() } }
+fn Scratch.new() -> Scratch { Scratch { glyphs: [], queue: [], asked: [], features: [], returned: [], key: [], word: Shaped.new(), han: HanTypes.new(), unsafe: [] } }
 
 /// `HarfBuzzShaper::FallbackFontStage`, as two flags.
 @derive(Copy, Eq)
@@ -186,7 +196,13 @@ pub fn Text.shape(mut t: Text, set: FontSetId, text: view str, segments: Segment
     while at < end && i < segments.len() {
         let segment = segments.get(i)
         let to = std.num.min(segment.end, end)
-        t.shape_cached(set.raw.to_u64(), text, at, to, segment, options, mut out)
+        let own = options
+        if options.line_start || options.trim_start || options.trim_end {
+            own.line_start = options.line_start && at == start
+            own.trim_start = options.trim_start && at == start
+            own.trim_end = options.trim_end && to == end
+        }
+        t.shape_cached(set.raw.to_u64(), text, at, to, segment, own, mut out)
         at = to
         i += 1
     }
@@ -244,6 +260,10 @@ fn Text.shape_segment(mut t: Text, set: u64, text: view str, start: u64, end: u6
     let font = Candidate.whole(nt.base.FontId { raw: 0 })
     let caps = t.sets[set].style.variants.caps
     let marked = false
+    let is_han = !latin1 && !options.upright && !options.space_all && may_kern(b[start..end])
+    if is_han { t.scratch.han.clear() }
+    // Most text shapes with the features of its font set as they are.
+    let is_plain = caps == .Normal && !is_han && !options.space_all
     while head < t.scratch.queue.len() {
         let item = t.scratch.queue[head]
         head += 1
@@ -276,14 +296,15 @@ fn Text.shape_segment(mut t: Text, set: u64, text: view str, start: u64, end: u6
             span.ascent = m.ascent.to_f32()
             span.descent = m.descent.to_f32()
         }
-        if caps == .Normal {
+        let how = CapsRun { }
+        if is_plain {
             Shaper.shape(
                 run, text, span, t.sets[set].language
                 t.sets[set].features_for(font, spaced), mut t.scratch.glyphs
             )
         } else {
             let plan = caps_plan(font.font, run.script, caps, t.sets[set].style.variants.make_caps)
-            let how = plan.other
+            how = plan.other
             if plan.split {
                 let (mid, rising) = case_run(b, item.start, item.end)
                 if rising { how = plan.rising }
@@ -297,8 +318,19 @@ fn Text.shape_segment(mut t: Text, set: u64, text: view str, start: u64, end: u6
             // `SmallCapsFontData`, which counts from the computed size.
             if how.small { size = (t.sets[set].size * 0.7).round() }
             run.size = size
-            t.shape_caps(set, font, run, text, Span { end: item.end, ..span }, how, spaced)
+            t.gather_features(set, font, how.use, spaced, options.space_all)
         }
+        let han: Option<HanFont> = .None
+        let piece = HanPiece {
+            start: item.start, end: item.end, line_start: options.line_start && item.start == start
+            trim_start: options.trim_start && item.start == start, trim_end: options.trim_end && item.end == end
+        }
+        if is_han && may_kern(b[item.start..item.end]) && !sets_width(t.scratch.features) {
+            han = t.han_font(set, font.font, size)
+            if han is .Some(f) { t.scratch.han.add_features(f, b, piece, mut t.scratch.features, mut t.scratch.unsafe) }
+        }
+        if !is_plain { t.shape_with(set, run, text, Span { end: item.end, ..span }, how) }
+        if t.scratch.unsafe.len() > 0 { t.scratch.mark_unsafe(options.rtl) }
         let space = if latin1 { MISSING } else { t.font_info(font.font, size, font.adjust).space_glyph }
         // `ExtractShapeResults`: keep what the font has, queue the rest.
         if vs == .Strict { for g in t.scratch.glyphs { if g.id == MISSING_VARIATION { vs = .Reported } } }
@@ -350,17 +382,53 @@ fn Text.shape_segment(mut t: Text, set: u64, text: view str, start: u64, end: u6
             }
             from = to
         }
+        if han is .Some(f) && head < t.scratch.queue.len() { t.scratch.han.remember(f, b, piece, start, end) }
     }
 }
 
-/// Shapes a run in one case into `scratch.glyphs`.
-priv fn Text.shape_caps(mut t: Text, set: u64, font: Candidate, run: Run, text: view str, span: Span, how: CapsRun, spaced: bool) needs { Shaper } {
-    add_caps(how.use, t.sets[set].features_for(font, spaced), mut t.scratch.features)
+/// Puts the features to shape a run with into `scratch.features`.
+priv fn Text.gather_features(mut t: Text, set: u64, font: Candidate, caps: Caps, spaced: bool, space_all: bool) {
+    add_caps(caps, t.sets[set].features_for(font, spaced), mut t.scratch.features)
+    if !space_all || t.sets[set].with_face[font.features.to_u64()].narrows { return }
+    t.scratch.features.retain({ f => f.tag != tag("chws") })
+}
+
+/// How a font of the set draws fullwidth punctuation. A set has few fonts that are asked.
+priv fn Text.han_font(mut t: Text, set: u64, font: nt.base.FontId, size: f32) -> Option<HanFont> needs { Shaper } {
+    for x in t.sets[set].han_fonts { if x.font == font && x.size == size { return x.how } }
+    let how = Shaper.han_font(font, size, t.sets[set].locale)
+    if t.sets[set].han_fonts.len() < MAX_HAN_FONTS { t.sets[set].han_fonts.push(KnownHan { font, size, how }) }
+    how
+}
+
+/// `AddUnsafeToBreak`. The places are in the order of the text.
+priv fn Scratch.mark_unsafe(mut s: Scratch, rtl: bool) {
+    let n = s.glyphs.len()
+    let next: u64 = 0
+    for k in 0..n {
+        let i = if rtl { n - 1 - k } else { k }
+        while next < s.unsafe.len() && s.unsafe[next] < s.glyphs[i].cluster { next += 1 }
+        if next == s.unsafe.len() { break }
+        if s.unsafe[next] == s.glyphs[i].cluster { s.glyphs[i].flags |= UNSAFE_TO_BREAK }
+    }
+    s.unsafe.clear()
+}
+
+/// Shapes a run in one case into `scratch.glyphs`, with `scratch.features`.
+priv fn Text.shape_with(mut t: Text, set: u64, run: Run, text: view str, span: Span, how: CapsRun) needs { Shaper } {
     if !how.upper && !how.lower {
         Shaper.shape(run, text, span, t.sets[set].language, t.scratch.features, mut t.scratch.glyphs)
         return
     }
     let other = recase(text, span.start, span.end, how.upper, t.sets[set].locale)
+    // Features of single characters go by where they are in the text that is shaped.
+    let i: u32 = 0
+    for f in mut t.scratch.features {
+        if f.end == std.u32.MAX { continue }
+        while i.to_u64() < other.from.len() && other.from[i.to_u64()] < f.start { i += 1 }
+        f.start = i
+        f.end = i + 1
+    }
     Shaper.shape(
         run, other.text, Span { start: 0, end: other.text.len(), ..span }, t.sets[set].language, t.scratch.features
         mut t.scratch.glyphs
