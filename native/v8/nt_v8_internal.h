@@ -118,6 +118,7 @@ struct World {
   v8::Global<v8::Context> context;
   v8::Global<v8::Map> held;  // what the global object holds
   v8::Global<v8::Function> dom_exception;
+  v8::Global<v8::Function> cloner;  // see nt_v8_cloner
   v8::Global<v8::Function> stand_in;  // asks the host for what a window of another origin shows here
   std::vector<bool> ready;  // interfaces that were set up here
   std::vector<v8::Global<v8::Object>> patterns;  // by interface: an object to copy, which no script sees
@@ -182,6 +183,7 @@ struct nt_v8_packet {
   std::vector<SharedStore> buffers;
   std::vector<v8::CompiledWasmModule *> modules;
   bool has_errors = false;
+  std::vector<std::unique_ptr<nt_v8_packet>> described;  // what nt_v8_cloner said of objects
   ~nt_v8_packet();
 };
 
@@ -214,6 +216,7 @@ struct nt_v8_rt {
   World *last_world = nullptr;
   std::deque<Identity> windows;    // global objects can outlive their world
   int32_t window = -1;
+  bool hosted = false;         // nt_v8_mark_hosted was called
   bool has_global = false;     // the global object's template is complete
   v8::Global<v8::Context> spare;  // for the next world
   std::vector<std::unique_ptr<World>> worlds;

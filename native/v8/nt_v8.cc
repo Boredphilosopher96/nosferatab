@@ -1137,6 +1137,13 @@ void throw_uncloneable(nt_v8_rt *rt, World *w, const std::string &what) {
   // When there is none, for example without stack left, that exception is already pending.
   if (!e.IsEmpty()) rt->iso->ThrowException(e);
 }
+// The world that made an object, whose cloner knows it.
+World *maker_of(v8::Isolate *iso, Local<v8::Object> o) {
+  Local<v8::Context> cx;
+  return o->GetCreationContext(iso).ToLocal(&cx) ? world_of(cx) : nullptr;
+}
+constexpr uint32_t kDescribed = UINT32_MAX;
+std::unique_ptr<nt_v8_packet> describe(nt_v8_rt *rt, World *w, Local<v8::Object> o);
 struct PacketWriter final : v8::ValueSerializer::Delegate {
   nt_v8_rt *rt;
   World *w;
@@ -1149,6 +1156,11 @@ struct PacketWriter final : v8::ValueSerializer::Delegate {
     std::string s = utf8(rt->iso, v.As<v8::String>());
     out->WriteUint32(uint32_t(s.size()));
     out->WriteRawBytes(s.data(), s.size());
+  }
+  bool HasCustomHostObject(v8::Isolate *) override { return rt->hosted; }
+  v8::Maybe<bool> IsHostObject(v8::Isolate *iso, Local<v8::Object> o) override {
+    Local<Value> up = o->GetPrototype();
+    return !up->IsObject() ? v8::Just(false) : up.As<v8::Object>()->HasPrivate(iso->GetCurrentContext(), constant_key(iso, "hosted"));
   }
   // Wrappers and DOMExceptions have internal fields, so V8 asks here for them. The number written
   // first is the place among those that move, from 1, or 0 for an exception.
@@ -1168,6 +1180,14 @@ struct PacketWriter final : v8::ValueSerializer::Delegate {
       write_text(stack->IsString() ? stack.As<v8::String>() : v8::String::Empty(iso));
       return v8::Just(true);
     }
+    if (!o->InternalFieldCount()) {
+      std::unique_ptr<nt_v8_packet> about = describe(rt, w, o);
+      if (!about) return v8::Nothing<bool>();
+      out->WriteUint32(kDescribed);
+      out->WriteUint32(uint32_t(to->described.size()));
+      to->described.push_back(std::move(about));
+      return v8::Just(true);
+    }
     const Identity *who = is_wrapper(o) ? identity(iso, o) : nullptr;
     std::string name = who ? rt->interfaces[who->iface].name : "Object";
     throw_uncloneable(rt, w, name == "MessagePort" ? "A MessagePort could not be cloned because it was not transferred." : name + " object could not be cloned.");
@@ -1183,6 +1203,25 @@ struct PacketWriter final : v8::ValueSerializer::Delegate {
     return v8::Just(uint32_t(to->modules.size() - 1));
   }
 };
+std::unique_ptr<nt_v8_packet> describe(nt_v8_rt *rt, World *w, Local<v8::Object> o) {
+  v8::Isolate *iso = rt->iso;
+  Local<v8::Context> cx = iso->GetCurrentContext();
+  World *maker = maker_of(iso, o);
+  Local<Value> given[] = {o}, about;
+  if (maker && !maker->cloner.IsEmpty() && !maker->cloner.Get(iso)->Call(cx, v8::Undefined(iso), 1, given).ToLocal(&about)) return nullptr;
+  if (about.IsEmpty() || !about->IsArray()) {
+    throw_uncloneable(rt, w, utf8(iso, o->GetConstructorName()) + " object could not be cloned.");
+    return nullptr;
+  }
+  auto packet = std::make_unique<nt_v8_packet>();
+  PacketWriter writer(rt, w, packet.get());
+  v8::ValueSerializer out(iso, &writer);
+  writer.out = &out;
+  out.WriteHeader();
+  if (!out.WriteValue(cx, about).FromMaybe(false)) return nullptr;
+  std::tie(packet->bytes, packet->len) = out.Release();
+  return packet;
+}
 // V8 allows no JavaScript while it reads.
 struct PacketReader final : v8::ValueDeserializer::Delegate {
   World *w;
@@ -1190,10 +1229,12 @@ struct PacketReader final : v8::ValueDeserializer::Delegate {
   v8::ValueDeserializer *in = nullptr;
   Local<Value> error_prototype = {};
   std::vector<Local<v8::Object>> moved = {};
+  std::vector<Local<v8::Object>> copies = {};  // of what the cloner described, made before V8 reads
   PacketReader(World *to, const nt_v8_packet *p) : w(to), from(p) {}
   v8::MaybeLocal<v8::Object> ReadHostObject(v8::Isolate *iso) override {
     uint32_t place;
     if (!in->ReadUint32(&place)) return {};
+    if (place == kDescribed) return in->ReadUint32(&place) && place < copies.size() ? copies[place] : v8::MaybeLocal<v8::Object>();
     if (place) return place <= moved.size() ? moved[place - 1] : v8::MaybeLocal<v8::Object>();
     Local<Value> part[3];
     for (Local<Value> &p : part) {
@@ -1415,6 +1456,14 @@ void interface_wanted(Local<v8::Name>, const v8::PropertyCallbackInfo<Value> &in
       if (child->GetPrototype() == above || !child->SetPrototype(cx, above).FromMaybe(false)) return;
     }
   }
+}
+void name_wanted(Local<v8::Name> name, const v8::PropertyCallbackInfo<Value> &info) {
+  v8::Isolate *iso = info.GetIsolate();
+  Local<v8::Function> make = info.Data().As<v8::Function>();
+  Local<v8::Context> cx;
+  if (!make->GetCreationContext(iso).ToLocal(&cx)) return;
+  Local<Value> given[] = {name}, made;
+  if (make->Call(cx, v8::Undefined(iso), 1, given).ToLocal(&made)) info.GetReturnValue().Set(made);
 }
 Local<v8::ObjectTemplate> global_template(nt_v8_rt *rt) {
   v8::Isolate *iso = rt->iso;
@@ -2108,6 +2157,15 @@ nt_v8_val nt_v8_unpack(nt_v8_rt *rt, uint32_t world, nt_v8_packet *taken, const 
     if (!v->IsObject()) { fail_with(rt, "TypeError: there is no wrapper for an object that moved"); return 0; }
     reader.moved.push_back(v.As<v8::Object>());
   }
+  for (auto &about : packet->described) {
+    PacketReader plain(w, about.get());
+    v8::ValueDeserializer in(iso, about->bytes, about->len, &plain);
+    plain.in = &in;
+    Local<Value> given[] = {v8::Undefined(iso), v8::Undefined(iso)}, copy;
+    if (!in.ReadHeader(cx).FromMaybe(false) || !in.ReadValue(cx).ToLocal(&given[1])) return caught(rt, cx, tc);
+    if (w->cloner.IsEmpty() || !w->cloner.Get(iso)->Call(cx, v8::Undefined(iso), 2, given).ToLocal(&copy) || !copy->IsObject()) return caught(rt, cx, tc);
+    reader.copies.push_back(copy.As<v8::Object>());
+  }
   v8::ValueDeserializer in(iso, packet->bytes, packet->len, &reader);
   reader.in = &in;
   for (size_t i = 0; i < packet->buffers.size(); i++)
@@ -2122,6 +2180,29 @@ nt_v8_packet::~nt_v8_packet() {
   for (v8::CompiledWasmModule *m : modules) v8__CompiledWasmModule__DELETE(m);
 }
 void nt_v8_packet_free(nt_v8_packet *p) { delete p; }
+void nt_v8_cloner(nt_v8_rt *rt, uint32_t world, nt_v8_val cloner) {
+  NT_TRY(rt, world);
+  Local<Value> f = value(rt, cloner);
+  if (f->IsFunction()) w->cloner.Reset(iso, f.As<v8::Function>());
+}
+void nt_v8_mark_hosted(nt_v8_rt *rt, uint32_t world, nt_v8_val prototypes) {
+  NT_TRY(rt, world);
+  Local<Value> list = value(rt, prototypes), one;
+  if (!list->IsArray()) return;
+  rt->hosted = true;
+  for (uint32_t i = 0; i < list.As<v8::Array>()->Length(); i++)
+    if (list.As<v8::Array>()->Get(cx, i).ToLocal(&one) && one->IsObject()) (void)one.As<v8::Object>()->SetPrivate(cx, constant_key(iso, "hosted"), v8::True(iso));
+}
+void nt_v8_announce(nt_v8_rt *rt, uint32_t world, const char *names, size_t len, nt_v8_val make, int32_t enumerable) {
+  NT_TRY(rt, world);
+  std::string_view all(names, len);
+  while (!all.empty()) {
+    size_t end = std::min(all.find('\n'), all.size());
+    Local<v8::String> name;
+    if (nt_str(iso, all.data(), end).ToLocal(&name)) (void)cx->Global()->SetLazyDataProperty(cx, name, name_wanted, value(rt, make), enumerable ? v8::None : v8::DontEnum);
+    all.remove_prefix(std::min(end + 1, all.size()));
+  }
+}
 int32_t nt_v8_buffer(nt_v8_rt *rt, nt_v8_val v, nt_v8_text *o) {
   Enter e(rt);
   uint8_t *at = nullptr;

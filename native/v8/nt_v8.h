@@ -175,6 +175,14 @@ NT_API nt_v8_packet *nt_v8_pack(nt_v8_rt *, uint32_t world, nt_v8_val, const nt_
 /* Frees the packet too, also when it fails. */
 NT_API nt_v8_val nt_v8_unpack(nt_v8_rt *, uint32_t world, nt_v8_packet *, const nt_v8_val *wrappers, size_t len); /* (js) */
 NT_API void nt_v8_packet_free(nt_v8_packet *);
+/* Objects that the host wrote in JavaScript are plain ones to V8, which would copy them as `{}`.
+ * `cloner(object)` answers with an array that describes one, or with undefined when it can't be
+ * cloned, and `cloner(undefined, description)` makes the copy. */
+NT_API void nt_v8_cloner(nt_v8_rt *, uint32_t world, nt_v8_val cloner);
+/* Names the prototypes of such objects, in an array. */
+NT_API void nt_v8_mark_hosted(nt_v8_rt *, uint32_t world, nt_v8_val prototypes);
+/* Lets global names, one in each line, ask `make(name)` for their value when they are first read. */
+NT_API void nt_v8_announce(nt_v8_rt *, uint32_t world, const char *names, size_t len, nt_v8_val make, int32_t enumerable);
 /* The bytes of an ArrayBuffer, a SharedArrayBuffer or a view, lent until JavaScript runs. Returns 0
  * for any other value. */
 NT_API int32_t nt_v8_buffer(nt_v8_rt *, nt_v8_val, nt_v8_text *out);
