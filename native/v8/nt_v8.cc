@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <mutex>
+#include <unistd.h>
 
 extern "C" {
 v8::Platform *v8__Platform__NewUnprotectedDefaultPlatform(int workers, bool idle_tasks);
@@ -623,6 +624,36 @@ void name_list(const v8::PropertyCallbackInfo<v8::Array> &info) {
 
 // ---- failures
 
+// Reads the first place in the text of a stack, "    at name (url:line:column)" or without a name. V8 has
+// a function for this, but only if it notes the lines of every stack, also of errors that nobody looks
+// at. For that it parses the functions around them again, which was 12% of the time a React app loads.
+void place_of(const std::string &stack, Failure &f) {
+  size_t from = stack.find("\n    at ");
+  if (from == std::string::npos) return;
+  from += 8;
+  size_t end = std::min(stack.find('\n', from), stack.size());
+  if (stack[end - 1] == ')') {
+    end--;
+    // In code of eval(), the place where that was called comes first.
+    size_t name = stack.find(" (", from), last = stack.rfind(", ", end);
+    if (name != std::string::npos && name < end) from = name + 2;
+    if (stack.compare(from, 8, "eval at ") == 0 && last != std::string::npos && last > from) from = last + 2;
+  }
+  uint32_t numbers[2];
+  for (uint32_t &n : numbers) {
+    size_t colon = stack.rfind(':', end - 1);
+    if (colon == std::string::npos || colon < from || colon + 1 == end) return;
+    char *rest;
+    n = uint32_t(strtoul(stack.c_str() + colon + 1, &rest, 10));
+    if (rest != stack.c_str() + end) return;
+    end = colon;
+  }
+  f.column = numbers[0];
+  f.line = numbers[1];
+  f.url = stack.substr(from, end - from);
+  if (f.url == "<anonymous>") f.url.clear();
+}
+
 void describe_failure(nt_v8_rt *rt, Local<v8::Context> cx, Local<Value> thrown, Local<v8::Message> m, Failure &f) {
   v8::Isolate *iso = rt->iso;
   v8::TryCatch quiet(iso);
@@ -635,16 +666,6 @@ void describe_failure(nt_v8_rt *rt, Local<v8::Context> cx, Local<Value> thrown, 
     f.column = uint32_t(m->GetStartColumn(cx).FromMaybe(-1) + 1);
     Local<Value> url = m->GetScriptResourceName();
     if (!url.IsEmpty() && url->IsString()) f.url = utf8(iso, url.As<v8::String>());
-    // An error object counts as thrown where it was made, as in Chromium.
-    Local<v8::StackTrace> made;
-    if (thrown->IsNativeError() && f.message.rfind("SyntaxError", 0) != 0) made = v8::Exception::GetStackTrace(thrown);
-    if (!made.IsEmpty() && made->GetFrameCount() > 0) {
-      Local<v8::StackFrame> top = made->GetFrame(iso, 0);
-      Local<v8::String> name = top->GetScriptName();
-      f.line = uint32_t(top->GetLineNumber());
-      f.column = uint32_t(top->GetColumn());
-      f.url = name.IsEmpty() ? "" : utf8(iso, name);
-    }
   }
   World *w = world_of(cx);
   bool ours;
@@ -657,6 +678,8 @@ void describe_failure(nt_v8_rt *rt, Local<v8::Context> cx, Local<Value> thrown, 
   }
   Local<Value> stack;
   if (v8::TryCatch::StackTrace(cx, thrown).ToLocal(&stack) && stack->IsString()) f.stack = utf8(iso, stack.As<v8::String>());
+  // An error object counts as thrown where it was made, as in Chromium.
+  if (!m.IsEmpty() && thrown->IsNativeError() && f.message.rfind("SyntaxError", 0) != 0) place_of(f.stack, f);
 }
 void fail_with(nt_v8_rt *rt, const char *text) {
   rt->failure = Failure();
@@ -1125,7 +1148,7 @@ Group *group_at(nt_v8_rt *rt, uint32_t id) {
   v8::Context::Scope in_context(cx);            \
   v8::TryCatch tc(iso)
 
-void nt_report_stop(nt_v8_rt *rt, uint32_t ms) {
+void nt_report_stop(nt_v8_rt *rt, uint32_t ms, const char *text) {
   v8::Isolate *iso = rt->iso;
   v8::HandleScope hs(iso);
   World *w = iso->InContext() ? world_of(iso->GetCurrentContext()) : nullptr;
@@ -1133,8 +1156,6 @@ void nt_report_stop(nt_v8_rt *rt, uint32_t ms) {
   Report r;
   r.kind = 3;
   r.world = ms;
-  char text[80];
-  snprintf(text, sizeof text, "script ran %g s without a pause and was stopped", ms / 1000.0);
   Failure &f = r.failure;
   f.message = text;
   Local<v8::StackTrace> trace = v8::StackTrace::CurrentStackTrace(iso, 1, v8::StackTrace::kDetailed);
@@ -1146,6 +1167,14 @@ void nt_report_stop(nt_v8_rt *rt, uint32_t ms) {
     f.column = uint32_t(top->GetColumn());
   }
   w->group->reports.push_back(std::move(r));
+}
+
+// Below this, V8's own collections are soon enough.
+static constexpr size_t kSmallHeap = 64 << 20;
+static size_t used_heap(nt_v8_rt *rt) {
+  v8::HeapStatistics h;
+  rt->iso->GetHeapStatistics(&h);
+  return h.used_heap_size();
 }
 
 extern "C" {
@@ -1166,7 +1195,12 @@ nt_v8_rt *nt_v8_rt_new(nt_v8_host host, uint64_t user, uint64_t heap_limit) {
   nt_v8_init(nullptr, 0, 0);
   v8::Isolate::CreateParams params;
   params.array_buffer_allocator = g_allocator;
+  // As in Chromium. V8's own defaults are for small machines: they end a page at 1.4 GB, and collect
+  // a heavy one twice as often.
+  params.constraints.ConfigureDefaults(uint64_t(sysconf(_SC_PHYS_PAGES)) * uint64_t(sysconf(_SC_PAGESIZE)), 0);
   if (heap_limit) params.constraints.ConfigureDefaultsFromHeapSize(0, size_t(heap_limit));
+  // Compressed pointers reach 4 GB. The rest is for a script that has to be stopped, see `near_limit`.
+  params.constraints.set_max_old_generation_size_in_bytes(std::min(params.constraints.max_old_generation_size_in_bytes(), size_t(3) << 30));
   auto *rt = new nt_v8_rt;
   rt->host = host;
   rt->user = user;
@@ -1175,7 +1209,6 @@ nt_v8_rt *nt_v8_rt_new(nt_v8_host host, uint64_t user, uint64_t heap_limit) {
   v8::HandleScope hs(rt->iso);
   rt->iso->SetData(0, rt);
   rt->iso->SetMicrotasksPolicy(v8::MicrotasksPolicy::kExplicit);
-  rt->iso->SetCaptureStackTraceForUncaughtExceptions(true, 32);
   rt->iso->SetPromiseRejectCallback(rejected);
   rt->iso->AddMessageListener(uncaught_error);
   // No page may block, and a worker shares the thread of its page.
@@ -1209,6 +1242,11 @@ void nt_v8_terminate(nt_v8_rt *rt) { rt->iso->TerminateExecution(); }
 void nt_v8_collect(nt_v8_rt *rt) {
   v8::Isolate::Scope is(rt->iso);
   rt->iso->LowMemoryNotification();
+  rt->kept = used_heap(rt);
+}
+void nt_v8_tidy(nt_v8_rt *rt) {
+  // A collection takes as long as marking what is alive, so there has to be enough to gain.
+  if (used_heap(rt) > kSmallHeap && used_heap(rt) > rt->kept + rt->kept / 2) nt_v8_collect(rt);
 }
 void nt_v8_heap_stats(nt_v8_rt *rt, nt_v8_heap *o) {
   v8::Isolate::Scope is(rt->iso);
@@ -1362,8 +1400,7 @@ static void drop_values(nt_v8_rt *rt, World *w) {
     if (dead) free_slot(rt, i);
   }
 }
-void nt_v8_world_close(nt_v8_rt *rt, uint32_t id) {
-  if (id >= rt->worlds.size() || !rt->worlds[id]) return;
+static void close_world(nt_v8_rt *rt, uint32_t id) {
   Enter e(rt);
   World *w = rt->worlds[id].get();
   for (Frame *f = rt->frame; f; f = f->outer)
@@ -1386,6 +1423,13 @@ void nt_v8_world_close(nt_v8_rt *rt, uint32_t id) {
   std::erase_if(w->group->imports, [&](const auto &m) { return m.world == id; });
   if (!--w->group->open) rt->groups.erase(w->group->id);
   rt->worlds[id].reset();
+}
+void nt_v8_world_close(nt_v8_rt *rt, uint32_t id) {
+  if (id >= rt->worlds.size() || !rt->worlds[id]) return;
+  bool main = rt->worlds[id]->main;
+  close_world(rt, id);
+  // V8 can't know that a whole page is garbage now. It would keep it until the next one is as large.
+  if (main) nt_v8_tidy(rt);
 }
 
 // ---- code

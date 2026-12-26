@@ -150,6 +150,7 @@ struct Watch {
 };
 
 struct nt_v8_rt {
+  size_t kept = 0;  // bytes of heap after the last full collection that we asked for
   Watch watch;
   v8::Isolate *iso;
   nt_v8_host host;
@@ -184,7 +185,7 @@ void nt_watch_wake();
 void nt_watch_add(nt_v8_rt *);
 void nt_watch_remove(nt_v8_rt *);
 // Tells the page whose script runs that it is about to be stopped.
-void nt_report_stop(nt_v8_rt *, uint32_t ms);
+void nt_report_stop(nt_v8_rt *, uint32_t ms, const char *text);
 
 // Entered around everything that is not already inside a host call of the right world.
 struct Enter {
