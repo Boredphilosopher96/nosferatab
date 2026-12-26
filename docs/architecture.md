@@ -292,26 +292,33 @@ place that knows that a worker's host can be called directly.
 
 **How does video cost no more than drawing?** A full RGBA frame is 3.7 MB at 1280x720, and a recorder
 would copy it at least twice. So there is no full frame. Raster threads draw a strip into a small
-buffer and lend it to a **sink**: `band(y, rows, pixels, stride)`, called from several threads at once
-with disjoint strips, whose `y` and height are multiples of 16.
+buffer and lend it to a **sink**, called from several threads at once with disjoint strips, whose `y` and
+height are multiples of 16. For video a strip is cut into cells of 256 by 64 px, and the sink gets one
+cell at a time.
 
 | Sink | What it does with a strip | What it keeps |
 |---|---|---|
 | PNG | Compresses it as its own block | Compressed strips |
-| Video | Converts it to NV12, straight into the memory of a `CVPixelBuffer`, which VideoToolbox reads | Two or three pixel buffers of 1.4 MB, only while recording |
+| Video | Converts its cells to NV12 in the recording's own copy | That copy and two or three pixel buffers, 1.4 MB each, only while recording |
 | JPEG, for CDP's screencast, which Playwright records from | Compresses it with its own restart interval | Compressed strips |
 | Compare | Compares it with the same rows of the baseline | The differences |
 
-- **Unchanged strips are found before drawing.** Each strip has a hash of the operations that touch it.
-  Equal hashes mean the sink reuses what it has. If all are equal, there is no new frame.
-- A video sink has several pixel buffers, and each holds an older frame. So it asks for the strips that
-  changed since *that buffer* was last written, not since the last frame.
+- **Unchanged cells are found before drawing** (`engine/paint/strips.blood`). Each cell has a hash of the
+  operations that touch it. Equal hashes mean the sink reuses what it has. If all are equal, there is no
+  new frame. For JPEG a cell is a whole strip, because it compresses whole strips.
+- **A cell's pixels depend only on the page's state,** not on what changed before, so recordings can be
+  compared by their pixels. Skia smooths a curve a little differently next to the edge of its canvas, so
+  each cell is drawn on a canvas of its own, from a list of just the operations in its hash. Strips that a
+  `backdrop-filter` looks at are drawn and compared whole.
+- The encoder gets a copy of the strips that changed. Its own thread makes the next picture from them and
+  from the picture before, which VideoToolbox may still be reading.
 - The driver asks for a frame after a turn that changed the page, at most `fps` times a second of the
   page's own clock, and once for the last state. Frames carry that clock's time, so a page that rests
   costs nothing and a video under virtual time plays at the right speed.
-- Encoding is asynchronous. If the encoder falls behind, the next frame is skipped and counted. The page
-  never waits for it.
-- In virtual time the page's clock stands still while a frame is encoded, so there no frame is skipped.
+- Encoding is asynchronous. Changed strips wait for it packed: a block that equals the row above is
+  only marked. Up to 3 MB may wait, or 12 MB while the encoder starts, which takes 0.1 to 0.3 s. If more would wait, the next frame is skipped and counted, and the
+  page never waits.
+- In virtual time no frame is skipped. The page's clock stands still until there is room for the frame.
 - A contact sheet is made from the video's own frames while recording, by averaging only the strips that
   changed. Up to nine small pictures are held, about 1.2 MB. Screencasts are drawn at their own scale
   from the display list.
@@ -421,7 +428,7 @@ flowchart LR
 
 - The bitmap keeps its state between lists, so `clip` and `save` cross from one list to the next.
 - A bitmap gets a new image id each time it changes. A display list that shows it then differs by
-  itself, and the strips that video compares by hash are drawn again.
+  itself, and the cells that video compares by hash are drawn again.
 - Bitmaps are in the native order of the Skia archive, R G B A on macOS and B G R A on Linux. Skia's
   older drawing code takes only that order and rounds otherwise than its raster pipeline, and
   Chromium's canvases go through the older code.

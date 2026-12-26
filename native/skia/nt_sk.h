@@ -47,6 +47,7 @@ NT_API uint32_t nt_sk_font_vary(uint32_t font, float weight, float stretch, floa
 /* An installed font at an optical size and with the page's settings. */
 NT_API uint32_t nt_sk_font_tune(uint32_t font, float optical, uint32_t flags, const nt_sk_setting *settings, size_t n);
 NT_API uint32_t nt_sk_font_glyph(uint32_t font, uint32_t codepoint); /* 0 when absent */
+NT_API float nt_sk_font_reach(uint32_t font); /* of any glyph from its origin, in font sizes, at least 3 */
 NT_API void nt_sk_font_metrics(uint32_t font, float size, nt_sk_metrics *out);
 /* Unrounded. `out` holds one entry per glyph. */
 NT_API void nt_sk_font_advances(uint32_t font, float size, const uint16_t *glyphs, size_t n, float *out);
