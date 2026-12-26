@@ -171,6 +171,8 @@ pub fn Page.imported_sheet(mut p: Page, rule: u32) -> Option<u32> {
     let rank: u64 = 0
     while rank < p.cssom.sheets[at].rules.len() && p.cssom.sheets[at].rules[rank] != rule { rank += 1 }
     if rank == p.cssom.sheets[at].rules.len() { return .None }
+    p.settle()
+    take_data_imports(mut p)
     let slot = p.styles.import_slot(p.cssom.sheets[at].slot, rank.to_u32())?
     let nobody = nt.base.NodeRef { node: nt.base.NodeId.none(), generation: 0 }
     .Some(p.cssom.add_sheet(SheetRow {
@@ -239,13 +241,38 @@ priv fn frame_of(o: Cssom, parent: u32) -> str {
         match o.rules[at.to_u64()].kind {
             .Keyframes => { return "@keyframes x{" }
             .Page => { return "@page{" }
-            .Style => { return "x{" }
+            .Style | .Function => { return "x{" }
             .Scope => { return "@scope{" }
             _ => {}
         }
         at = o.rules[at.to_u64()].parent
     }
     ""
+}
+
+/// The `@namespace` rules of a sheet, when a selector in `text` may need them, and how many these are.
+priv fn namespaces_for(p: Page, sheet: u32, text: view str) -> (str, u64) {
+    let slot = p.cssom.sheets[sheet.to_u64()].slot
+    if !text.contains("|") || text.starts_with("@") || slot == nt.style.NO_SHEET { return ("", 0) }
+    let (out, count) = ("", 0u64)
+    for i in 0..p.styles.rule_count(slot) {
+        let kind = p.styles.rule_kind(slot, i)
+        if kind == .Namespace {
+            out.push(p.styles.rule_source(slot, i))
+            count += 1
+        } else if !(kind is .Import | .LayerStatement) { break }
+    }
+    (out, count)
+}
+
+/// Whether a rule stands somewhere inside an `@function`.
+pub fn Cssom.is_in_function(o: Cssom, id: u32) -> bool {
+    let at = o.rules[id.to_u64()].parent
+    while at != NO_ROW {
+        if o.rules[at.to_u64()].kind == .Function { return true }
+        at = o.rules[at.to_u64()].parent
+    }
+    false
 }
 
 /// Reads the parts of a rule, for the first use of its object.
@@ -259,11 +286,14 @@ pub fn Page.open_rule(mut p: Page, id: u32) {
         return
     }
     let frame = frame_of(p.cssom, p.cssom.rules[at].parent)
-    let whole = if frame.is_empty() { text.clone() } else { "$frame$text}" }
+    let (names, count) = namespaces_for(p, p.cssom.rules[at].sheet, text)
+    // The body of a function holds what a style rule may hold.
+    let body: Option<u64> = if p.cssom.rules[at].kind == .Function { body_brace(text) } else { .None }
+    let whole = if body is .Some(from) { "x${text[from..]}" } else if frame.is_empty() { "$names$text" } else { "$names$frame$text}" }
     let sheet = nt.css.Sheet.parse(mut p.names, whole, nt.css.Options {})
-    let me: u64 = if frame.is_empty() { 0 } else { 1 }
+    let me = count + if frame.is_empty() || body.is_some() { 0u64 } else { 1 }
     // Where the head ends, which holds for a rule that the parser refuses as well.
-    let brace = first_brace(text) ?? text.len()
+    let brace = body ?? first_brace(text) ?? text.len()
     p.cssom.rules[at].has_block = brace < text.len()
     p.cssom.rules[at].head = std.text.trim(if brace < text.len() { text[0..brace] } else if text.ends_with(";") { text[0..text.len() - 1] } else { text }).clone()
     if me >= sheet.rules.len() || brace >= text.len() { return }
@@ -287,6 +317,17 @@ pub fn Page.open_rule(mut p: Page, id: u32) {
         }
         i = x.end.to_u64()
     }
+    if body.is_some() {
+        let own = decls_text(sheet, r.decls)
+        let all: Vec<u32> = []
+        if !own.is_empty() { all.push(p.cssom.add_rule(p.cssom.rules[at].sheet, id, .NestedDecls, own)) }
+        for k in kids {
+            let row = p.cssom.rules[k.to_u64()]
+            if row.kind != .NestedDecls || !nt.style.read_function(mut p.names, row.text).is_empty() { all.push(k) }
+        }
+        p.cssom.rules[at].rules = move all
+        return
+    }
     let late = std.mem.take(mut p.cssom.rules[at].decls)
     p.cssom.rules[at].decls = if r.kind == .FontFeatureValues { nt.css.feature_values_text(text[brace + 1..]) } else { "${decls_text(sheet, r.decls)}$late" }
     p.cssom.rules[at].rules = move kids
@@ -300,6 +341,13 @@ pub fn Page.set_feature_values(mut p: Page, id: u32, to: nt.css.FeatureValues) {
     to.write_blocks(mut body)
     p.cssom.rules[id.to_u64()].head = move head
     p.cssom.rules[id.to_u64()].decls = move body
+}
+
+/// The same behind the parameters of a function, whose defaults may be blocks.
+priv fn body_brace(text: view str) -> Option<u64> {
+    let c = nt.css.Cursor.over(text, nt.css.Span { start: 0, end: text.len().to_u32() })
+    while !(c.kind() is .LBrace | .Eof) { if c.kind() == .Function { c.skip_value() } else { c.step() } }
+    if c.kind() == .Eof { .None } else { .Some(c.k.start.to_u64()) }
 }
 
 priv fn first_brace(text: view str) -> Option<u64> {
@@ -487,12 +535,12 @@ priv fn insert_inside(mut p: Page, sheet: u32, parent: u32, text: view str, inde
     p.open_rule(parent)
     let count = p.cssom.rules[parent.to_u64()].rules.len().to_u32()
     if index > count { return .Some(.Index { most: count }) }
-    let (kind, whole) = match read_one(mut p, parent, text) {
+    let (kind, whole) = match read_one(mut p, sheet, parent, text) {
         .Some(found) => found
         .None => {
             // Only with a style rule or a scope around it can text be declarations.
             if frame_of(p.cssom, parent) is "x{" | "@scope{" && read_declarations(mut p, parent, text) is .Some(decls) { (nt.css.RuleKind.NestedDecls, decls) } else {
-                let is_rule = read_one(mut p, NO_ROW, text) is .Some((kind, _)) && kind != .Style
+                let is_rule = read_one(mut p, sheet, NO_ROW, text) is .Some((kind, _)) && kind != .Style
                 return .Some(if is_rule { .Order } else { .Syntax })
             }
         }
@@ -511,20 +559,21 @@ priv fn starts_with_word(text: view str, word: view str) -> bool {
 
 /// Whether a style rule can have the selector where it stands.
 pub fn Page.takes_selector(mut p: Page, id: u32, text: view str) -> bool {
-    let head = "$text{}"
-    if read_one(mut p, p.cssom.rules[id.to_u64()].parent, head) is .Some((kind, whole)) { return kind == .Style && whole.len() == head.len() }
+    let head = "${std.text.trim(text)}{}"
+    if read_one(mut p, p.cssom.rules[id.to_u64()].sheet, p.cssom.rules[id.to_u64()].parent, head) is .Some((kind, whole)) { return kind == .Style && whole.len() == head.len() }
     false
 }
 
 /// The one rule in `text`, for a place inside `parent`.
-priv fn read_one(mut p: Page, parent: u32, text: view str) -> Option<(nt.css.RuleKind, str)> {
+priv fn read_one(mut p: Page, sheet: u32, parent: u32, text: view str) -> Option<(nt.css.RuleKind, str)> {
     let start = text.len() - std.text.trim_start(text).len()
     let .Some(part) = nt.css.whole_rule(text[start..]) else { return .None }
     if !is_blank(text[start + part.len..]) { return .None }
     let frame = frame_of(p.cssom, parent)
-    let whole = if frame.is_empty() { part.text.clone() } else { "$frame${part.text}}" }
+    let (names, count) = namespaces_for(p, sheet, text)
+    let whole = if frame.is_empty() { "$names${part.text}" } else { "$names$frame${part.text}}" }
     let parsed = nt.css.Sheet.parse(mut p.names, move whole, nt.css.Options {})
-    let me: u64 = if frame.is_empty() { 0 } else { 1 }
+    let me = count + if frame.is_empty() { 0u64 } else { 1 }
     if parsed.rules.len() <= me || parsed.rules[me].end.to_u64() != parsed.rules.len() || !nt.style.stands(parsed, me) { return .None }
     .Some((parsed.rules[me].kind, move part.text))
 }
