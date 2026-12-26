@@ -75,3 +75,5 @@ Checked with Blood 0.0.23. Add what you learn, with how you checked it.
   a `priv fn px`.
 - **`blood test` skips most tests that passed before on the same code,** but only in the same directory:
   another checkout of the same commit runs them all again. `BLOOD_NO_VERDICT_CACHE=1` runs every test.
+- A `for` loop only lends its items, also those of a list that nobody else has. `Vec.drain_with { move x => … }`
+  gives them away, from first to last.
