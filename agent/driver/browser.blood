@@ -99,6 +99,8 @@ pub struct Browser {
     priv options: Options
     /// Connections, cookies and requests, which all pages share.
     pub net: nt.net.SessionRef
+    /// What the pages store. There from the first page on.
+    pub store: nt.store.StoreRef
     /// What the next document is called in `net`.
     priv next_owner: u32
     priv tabs: Vec<Tab>
@@ -135,7 +137,7 @@ pub enum Turn {
 }
 
 pub fn Browser.new(move options: Options) -> Browser {
-    Browser { options: move options, net: nt.net.SessionRef.open(nt.net.Session.new()), next_owner: 1, tabs: [], next: 0, encoder: nt.capture.Encoder.new(), queue: [], waiting: [], batches: [], last_batch: 0, replies: [], events: [], films: [], casts: [], unshown: .None }
+    Browser { options: move options, net: nt.net.SessionRef.open(nt.net.Session.new()), store: nt.store.StoreRef.none(), next_owner: 1, tabs: [], next: 0, encoder: nt.capture.Encoder.new(), queue: [], waiting: [], batches: [], last_batch: 0, replies: [], events: [], films: [], casts: [], unshown: .None }
 }
 
 pub fn Browser.submit(mut b: Browser, move e: nt.proto.Envelope) { b.queue.push(move e) }
@@ -154,6 +156,7 @@ pub fn Browser.close(mut b: Browser) needs { std.sys.Fs, std.sys.Clock, std.task
     b.show_last()
     while !b.tabs.is_empty() { b.close_tab(b.tabs.len() - 1) }
     b.net.close()
+    b.store.close()
 }
 
 /// Sleeps after [[Turn.Wait]] until something can happen. For a caller that waits for nothing else.
@@ -441,10 +444,21 @@ priv fn Browser.collect_inspected(mut b: Browser) -> bool needs { std.sys.Clock,
             let out: Vec<str> = []
             nt.script.Js.take_inspected(session, mut out)
             any = any || !out.is_empty()
-            for message in move out { b.tell(page, .Inspected { session, message }) }
+            for message in move out { b.tell(page, .Inspected { session, message: dated(message) }) }
         }
     }
     any
+}
+
+/// The inspector has no clock of its own, and says 0 ms for when something was logged or thrown. Quotes
+/// inside the page's text are escaped, so the pattern can't match there.
+priv fn dated(move message: str) -> str needs { std.sys.Clock } {
+    if !message.starts_with("{\"method\":\"Runtime.consoleAPICalled\"") && !message.starts_with("{\"method\":\"Runtime.exceptionThrown\"") { return message }
+    let mark = "\"timestamp\":0"
+    if !message.contains(mark) { return message }
+    let end = (message.find(mark) ?? 0) + mark.len()
+    let now = std.sys.Clock.wall().ns.to_f64() / 1_000_000.0
+    "${message[0..end - 1]}$now${message[end..]}"
 }
 
 // Commands
@@ -505,8 +519,20 @@ priv fn execute(mut b: Browser, page: u32, command: nt.proto.Command, mut blob: 
         .Screenshot { path, full_page, target } => screenshot(mut b, i, path, full_page, target, mut blob)?
         .Capture { clip, scale } => capture(mut b, i, clip, scale, mut blob)?
         .Compare { baseline, path } => compare(mut b, i, baseline, path)?
+        .Describe { target } => found(h.page.with({ mut p => try describe_node(mut p, sessionless(target)) }))?
+        .Boxes { target } => found(h.page.with({ mut p => try boxes(mut p, sessionless(target)) }))?
+        .Reveal { target } => found(h.page.with({ mut p => try reveal(mut p, sessionless(target)) }))?
+        .Wrap { target, session, world, group } => {
+            let into = b.world(i, world)
+            let node = found(h.page.with({ mut p => try handle_of(mut p, sessionless(target)) }))?
+            let v = nt.script.wrap_node(h.page, into, node)
+            let json = nt.script.Js.inspected_object(into, session, v, group)
+            nt.script.Js.drop_value(v)
+            let .Some(made) = json else { fail failure("no_session", "the inspector session is not open", "") }
+            .Object { json: made }
+        }
         .Styles { target, properties } => found(h.page.with({ mut p => try styles(mut p, target, properties) }))?
-        .Layout { target } => found(h.page.with({ mut p => try layout(mut p, target) }))?
+        .Layout { target } => found(h.page.with({ mut p => try layout(mut p, sessionless(target)) }))?
         .Logs { since } => b.logs(i, since)
         .Snapshot { target } => found(h.page.with({ mut p => try outline(mut p, target) }))?
         .Metrics => h.page.with({ mut p => metrics(mut p) }) ?? .Done
@@ -656,7 +682,7 @@ priv fn Browser.tab_or_new(mut b: Browser, id: u32) -> u64 needs { std.sys.Rando
     }
     if b.tabs.len() >= MAX_PAGES { fail failure("too_many_pages", "$MAX_PAGES pages are open", "close one, or open the URL in an existing page") }
     let owner = b.new_owner()
-    let page = b.new_page(viewport(1280, 720, 1.0)?, owner)?
+    let page = b.new_page(id, viewport(1280, 720, 1.0)?, owner)?
     let host = nt.script.Host.open(move page, b.options.hosts, b.options.hosts.reserve())
     nt.script.begin_load(host, nt.net.Url.blank(), [], "utf-8")
     b.tabs.push(Tab { id, host, document: 0, last_document: 0, followed: 0, reported: 0, worlds: [], scripts: [], sessions: [], loading: .None, error: "", online_since: 0, console: Console.new() })
@@ -678,6 +704,7 @@ priv fn Browser.close_tab(mut b: Browser, i: u64)
     let page = b.tabs[i].id
     host.close(b.options.hosts)
     b.options.hosts.release(host.group)
+    let _ = b.store.with({ mut s => s.close_tab(store_tab(page)) })
     b.tabs.retain({ t => t.id != page })
     b.casts.retain({ c => c.page != page })
     // A batch goes on after its step, so it has to hear that the step is over.
@@ -696,16 +723,21 @@ priv fn Browser.drop_loading(mut b: Browser, i: u64) {
     if old is .Some(l) { let _ = b.net.with({ mut s => s.close_owner(l.owner) }) }
 }
 
+/// A page's number in the store, where 0 is none.
+priv fn store_tab(page: u32) -> u32 { page.wrapping_add(1) }
+
 priv fn Browser.new_owner(mut b: Browser) -> u32 {
     b.next_owner += 1
     b.next_owner - 1
 }
 
-priv fn Browser.new_page(b: Browser, view: nt.layout.Viewport, owner: u32) -> nt.page.Page needs { std.sys.Random } fails { nt.proto.Failure } {
+priv fn Browser.new_page(mut b: Browser, tab: u32, view: nt.layout.Viewport, owner: u32) -> nt.page.Page needs { std.sys.Random } fails { nt.proto.Failure } {
     let key: Result<std.crypto.SipKey, std.os.Errno> = try std.crypto.SipKey.random()
     let .Ok(sip) = move key else { fail failure("internal", "the system gave no random numbers", "") }
     let p = nt.page.Page.new(sip, nt.page.Options { viewport: view, virtual_time: b.options.virtual_time })
     p.join(b.net, owner)
+    if b.store.raw == 0 { b.store = nt.store.StoreRef.open(nt.store.Store.new(sip)) }
+    p.keep_in(b.store, store_tab(tab))
     p
 }
 
@@ -780,7 +812,7 @@ priv fn Browser.advance_document(mut b: Browser, i: u64) -> bool
         .None => { return false }
         .Some(.Loaded { id: _, head, body }) => {
             let view = b.tabs[i].host.page.with({ mut p => p.options.viewport }) ?? viewport(1280, 720, 1.0)?
-            let next = b.new_page(view, owner)?
+            let next = b.new_page(b.tabs[i].id, view, owner)?
             let mime = head.mime()
             let shown: Result<nt.page.Fetched, nt.page.LoadFailed> = try next.show(head, move body)
             match move shown {
