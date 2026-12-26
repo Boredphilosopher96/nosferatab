@@ -35,8 +35,8 @@ namespace {
 enum { kSelf, kNext, kHeld, kNode, kOwn, kFields };
 // The id of the page's document among its nodes.
 constexpr uint32_t kDocument = 1;
-// Those of a DOMException.
-enum { kErrorName, kErrorMessage, kErrorFields };
+// Those of a DOMException. V8 gives two to every buffer and view of one, so a third, which is empty, tells them apart.
+enum { kErrorName, kErrorMessage, kErrorSpare, kErrorFields };
 constexpr v8::EmbedderDataTypeTag kTag = 1;
 constexpr int kWorldSlot = 1;
 constexpr nt_v8_val kTemp = 1ull << 63;
