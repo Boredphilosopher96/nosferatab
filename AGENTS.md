@@ -34,8 +34,14 @@ Work inside your package's directory. To change another package's public types, 
    and sizes. Use `@overflow(wrap)` or `Lu` for arithmetic on page data, since an overflow trap ends
    the context. `std.Unsafe` belongs in `native/` only.
 8. **Hot loops do not allocate.** Prove it with `@budget(max_heap_allocs: 0)` on a test wrapper. Add
-   assembly only with a benchmark that shows the gain, and keep a Blood version that tests compare
-   it against.
+   assembly only with a benchmark that shows the gain.
+9. **Don't tie the design to Macs.** Sam wants other chips and systems later (2026-12-26). Whatever
+   depends on one, such as assembly, Metal, VideoToolbox, the sandbox, the Keychain, system fonts or a
+   system folder, sits behind a small interface in one place in `native/`. A portable version stands
+   beside it, and a test shows that both give the same result. Choose when building, so that the M1
+   pays nothing. Don't assume the page size, the size of a cache line or unused address bits.
+   [The design](docs/architecture.md#what-if-the-next-machine-isnt-a-mac) has the list. This asks for
+   no port now: tune for the M1.
 
 ## Before you open a pull request
 
@@ -61,8 +67,6 @@ Blood is pre-alpha: `blood guide` is the authority on syntax, and
 
 ## CI and merging
 
-- **The merge queue is switched off for now,** because its workflow doesn't start. `tools/merge.sh`
-  tests your branch with the newest `main` here and merges directly, as before. Don't use `--queue`.
 - **Merge only with `tools/merge.sh`**, run on your branch with everything committed. It waits for your
   checks, puts the pull request in the merge queue and waits for the outcome, usually a few minutes,
   so run it in the background. You don't need to merge `main` into your branch first, unless they
@@ -72,17 +76,26 @@ Blood is pre-alpha: `blood guide` is the authority on syntax, and
   first pull request that breaks it, merges those before it, drops that one, and goes on with the rest.
   So `main` always holds exactly what was tested. Don't merge around it, and don't set its label
   `queue` by hand.
+- **`tools/merge.sh --first`** holds the queue for one pull request, so that nothing else lands before it,
+  also while its tests still run. It is for a large one that others keep getting in the way of, when the
+  coordinator says so. Your own `tools/merge.sh` then waits and says for whom.
 - **Changes to `.github/` or `tools/merge.sh`** don't go through the queue, because they decide what it
   does. The design thread reads them and merges them.
-- **`tools/merge.sh --direct`** merges without the queue. Use it only when the queue or `main` is broken
-  and the coordinator says so.
+- **`tools/merge.sh --direct`** merges without the queue. It is only for a broken queue or a broken
+  `main`, when the coordinator says so: every direct merge makes the queue start its round again.
+- **What Sam decided on 2026-12-25,** until Sam says otherwise: changes may merge without the queue, and
+  a pass on Sam's Mac counts in place of GitHub's macOS runner. Linux on GitHub must pass before every
+  merge. The known costs: two changes merged directly can clash and break `main` for a while, and
+  Sam's Mac runs macOS 27, so a problem only on macOS 15 shows after the merge.
 - **What must be green to merge:** Linux, always. macOS only when the pull request changes `native/`,
   `.github/`, `workspace.blood` or `tools/install-blood.sh`; nothing else waits for a macOS runner.
+  The queue's own files (`.github/queue/`, `queue.yml`) don't either, because they run only on Linux.
   A macOS job that failed stops the merge in every case, until macOS passes on a newer commit.
 - **A pass on Sam's Mac counts** in place of the runner: `tools/merge.sh --mac-tested <full commit>`.
   Use it only when the coordinator told you that this exact commit passed there. The pass stays valid
   when you merge `main` into your branch afterwards, or change other files. The tool refuses when your
-  own change to the files above is no longer the same. The merge message records both commits.
+  own change to the files above is no longer the same. If `main` changed lines right next to yours, it
+  also refuses when you committed to those files since. The merge message records both commits.
 - **Never push to a branch that is not your own.** `main` changes only through pull requests.
 - **When `main` is broken,** the queue drops everyone and says so. The thread whose merge broke it posts
   the only fix, at once. Everyone else waits, and does not send a fix of their own.

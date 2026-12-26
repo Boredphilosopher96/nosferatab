@@ -1,0 +1,157 @@
+namespace nt.net
+
+const DAY: str = "Fri, 01 Jan 2027 00:00:00 GMT"
+
+/// A page on `a.test` asks for its style sheet.
+fn sheet() -> Ask { load("http://a.test/s.css", .Style, "http://a.test/") }
+fn sheet_as(cache: CacheMode) -> Ask { Ask { cache, ..sheet() } }
+fn sheets(headers: Vec<(str, str)>) -> u64 { serve([route("GET http://a.test/s.css", 200, headers, "body")]) }
+/// Changes what the server answers from now on.
+fn change(srv: u64, status: u16, headers: Vec<(str, str)>, body: str) {
+    let slot = Option.Some(route("GET http://a.test/s.css", status, headers, body))
+    with_server(srv) { mut s => if std.mem.take(mut slot) is .Some(r) { s.routes = [move r] } }
+}
+fn count(srv: u64) -> u64 { with_server(srv, { mut s => s.asked.len() }) }
+
+test "an answer with a lifetime comes from the cache until it is over" {
+    let srv = sheets([("Cache-Control", "public, max-age=\"60\""), ("Set-Cookie", "a=1")])
+    provide { std.sys.Clock.Test, std.sys.MemFs, Fake(srv) } {
+        let s = Session.new()
+        let first = run(mut s, sheet())
+        assert first == "200 http://a.test/s.css Access.Basic body" && run(mut s, sheet()) == first && count(srv) == 1
+        // Also in pieces, and for another page of the context.
+        assert run(mut s, Ask { stream: true, ..sheet() }) == "began 200;body;ended"
+        assert count(srv) == 1 && [e.cached for e in s.log(0)] == [false, true, true] && s.log(0)[1].received == 0
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 61_000_000_000 })
+        change(srv, 200, [], "new")
+        assert run(mut s, sheet()) == "200 http://a.test/s.css Access.Basic new" && count(srv) == 2
+    }
+}
+
+test "without a lifetime the server is asked, and says that nothing changed" {
+    let srv = sheets([("ETag", "\"v1\""), ("Last-Modified", DAY), ("X-Count", "1"), ("Content-Type", "text/css")])
+    provide { std.sys.Clock.Test, std.sys.MemFs, Fake(srv) } {
+        let s = Session.new()
+        let first = run(mut s, sheet())
+        change(srv, 304, [("X-Count", "2"), ("Content-Type", "wrong/type"), ("Set-Cookie", "b=2")], "")
+        s.observe(true)
+        let _ = s.start(sheet())
+        settle_all(mut s)
+        let news = s.take_news(1)
+        assert news.len() == 1
+        for n in move news {
+            match move n {
+                .Loaded { id: _, head, body } => {
+                    assert head.status == 200 && head.cached && head.mime() == "text/css" && find_header(head.headers, "x-count") == .Some("2")
+                    assert find_header(head.headers, "set-cookie").is_none() && std.text.from_utf8_lossy(body) == "body"
+                }
+                _ => { assert false }
+            }
+        }
+        assert first == "200 http://a.test/s.css Access.Basic body"
+        assert sent(srv, 0, "if-none-match") == "-" && sent(srv, 1, "if-none-match") == "\"v1\"" && sent(srv, 1, "if-modified-since") == DAY
+        // The cookie of the 304 counts.
+        assert run(mut s, sheet()) == first && sent(srv, 2, "cookie") == "b=2"
+        change(srv, 200, [], "edited")
+        assert run(mut s, Ask { stream: true, ..sheet() }) == "began 200;edi;ted;ended"
+    }
+}
+
+test "answers that must not be kept" {
+    let cases: [(u16, str, str); 7] = [
+        (200, "Cache-Control", "max-age=60, no-store"), (200, "Vary", "*"), (200, "X", "y"), (500, "Cache-Control", "max-age=60")
+        (200, "Expires", "0"), (404, "ETag", "a"), (200, "Expires", "Thu, 01 Jan 1970 00:00:00 GMT")
+    ]
+    for c in cases {
+        let srv = serve([route("GET http://a.test/s.css", c.0, [(c.1, c.2)], "body")])
+        provide { std.sys.Clock.Test, std.sys.MemFs, Fake(srv) } {
+            let s = Session.new()
+            let _ = run(mut s, sheet())
+            assert s.with_context(0, { mut x => x.cache.size() }) == .Some(0)
+            let _ = run(mut s, sheet())
+            assert count(srv) == 2 && sent(srv, 1, "if-none-match") == "-"
+        }
+    }
+}
+
+test "requests choose how to use the cache" {
+    let srv = sheets([("Cache-Control", "max-age=60"), ("ETag", "e")])
+    provide { std.sys.Clock.Test, std.sys.MemFs, Fake(srv) } {
+        let s = Session.new()
+        assert run(mut s, sheet_as(.OnlyIfCached)) == "net::ERR_CACHE_MISS" && count(srv) == 0
+        let first = run(mut s, sheet())
+        assert run(mut s, sheet_as(.OnlyIfCached)) == first && count(srv) == 1
+        let _ = run(mut s, sheet_as(.NoCache))
+        assert sent(srv, 1, "if-none-match") == "e" && sent(srv, 1, "cache-control") == "max-age=0"
+        let _ = run(mut s, sheet_as(.Reload))
+        assert sent(srv, 2, "if-none-match") == "-" && sent(srv, 2, "cache-control") == "no-cache" && sent(srv, 2, "pragma") == "no-cache"
+        let _ = run(mut s, sheet_as(.NoStore))
+        assert count(srv) == 4
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 100_000_000_000 })
+        assert run(mut s, sheet_as(.ForceCache)) == first && count(srv) == 4
+        // A driver can turn it off.
+        s.set(Settings { no_cache: true, ..Settings.new(1) })
+        let _ = run(mut s, sheet())
+        assert count(srv) == 5 && sent(srv, 4, "cache-control") == "no-cache" && sent(srv, 4, "if-none-match") == "-"
+    }
+}
+
+fn with_a(v: str) -> Ask { Ask { headers: [Header { name: "x-a", value: v.clone() }], ..sheet() } }
+
+test "answers vary, and belong to a site and a context" {
+    let srv = sheets([("Cache-Control", "max-age=60"), ("Vary", "Accept-Language, X-A")])
+    provide { std.sys.Clock.Test, std.sys.MemFs, Fake(srv) } {
+        let s = Session.new()
+        let _ = run(mut s, with_a("1"))
+        let _ = run(mut s, with_a("1"))
+        assert count(srv) == 1
+        let _ = run(mut s, with_a("2"))
+        assert count(srv) == 2
+        let _ = run(mut s, with_a("2"))
+        assert count(srv) == 2
+        let _ = run(mut s, Ask { from: url("http://other.test/"), ..with_a("2") })
+        assert count(srv) == 3
+        s.set_context(1, 5)
+        let _ = run(mut s, with_a("2"))
+        assert count(srv) == 4
+        // A part of the answer is nothing for the cache.
+        let _ = run(mut s, Ask { headers: [Header { name: "Range", value: "bytes=0-1" }, Header { name: "x-a", value: "2" }], ..sheet() })
+        assert count(srv) == 5
+    }
+}
+
+test "a cached redirect is followed, and a change forgets the answer" {
+    let srv = serve([
+        route("GET http://a.test/old", 301, [("Location", "/new"), ("Cache-Control", "max-age=60")], ""), ok("GET http://a.test/new", "n")
+        ok("POST http://a.test/old", "done")
+    ])
+    provide { std.sys.Clock.Test, std.sys.MemFs, Fake(srv) } {
+        let s = Session.new()
+        let old = load("http://a.test/old", .Fetch, "http://a.test/")
+        let first = run(mut s, Ask { ..old.clone() })
+        assert first == "200 http://a.test/new Access.Basic n" && run(mut s, Ask { ..old.clone() }) == first
+        assert asked(srv) == "GET http://a.test/old\nGET http://a.test/new\nGET http://a.test/new"
+        let _ = run(mut s, Ask { method: "POST", ..old.clone() })
+        let _ = run(mut s, move old)
+        assert asked(srv) == "POST http://a.test/old\nGET http://a.test/old\nGET http://a.test/new"
+    }
+}
+
+fn entry(key: str, size: u64) -> Stored {
+    Stored { key: key.clone(), status: 200, reason: "", http: 11, remote: "", headers: [], body: Vec.filled<u8>(size, 0), vary: [], checked: 0.0, age: 0.0, used: 0 }
+}
+
+test "the cache has a limit and forgets what was used least" {
+    let c = Cache.new()
+    let keys: Vec<str> = ["k$i" for i in 0..12u64]
+    for i in 0..12u64 {
+        c.put(entry(keys[i], 3 << 20))
+        if c.take("k0") is .Some(e) { c.put(move e) }
+        assert c.size() <= MAX_CACHE
+    }
+    assert [k.clone() for k in keys if c.find(k).is_some()] == ["k0", "k3", "k4", "k5", "k6", "k7", "k8", "k9", "k10", "k11"]
+    c.put(entry("k0", MAX_ENTRY + 1))
+    assert c.find("k0").is_none()
+    c.clear()
+    assert c.size() == 0
+}

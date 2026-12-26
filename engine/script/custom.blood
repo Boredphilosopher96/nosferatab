@@ -1,0 +1,326 @@
+/// Custom elements. JavaScript holds the registry, the constructors and the callbacks, because
+/// `new.target` and prototypes live there. Blood decides which element needs which reaction, and runs
+/// them where the standard wants them: after the operation that caused them, before it returns.
+///
+/// After Blink's core/html/custom/. One difference: the parser creates its elements first and
+/// upgrades them after the piece of markup that it is working on, so `connectedCallback` can already
+/// see the children.
+namespace nt.script
+
+pub const CUSTOM_DEFINE: u32 = 0x840
+pub const CUSTOM_MAKE: u32 = 0x841
+pub const CUSTOM_MARK: u32 = 0x842
+pub const CUSTOM_UPGRADE: u32 = 0x843
+// These run JavaScript, so they don't hold the page.
+pub const CUSTOM_REGISTRY: u32 = 0x844
+pub const CUSTOM_REGISTRY_CLASS: u32 = 0x845
+pub const CUSTOM_CONSTRUCT: u32 = 0x846
+
+// What the script's `react` is asked to do.
+const REACT_CREATE: f64 = 0.0
+const REACT_UPGRADE: f64 = 1.0
+const REACT_CONNECTED: f64 = 2.0
+const REACT_DISCONNECTED: f64 = 3.0
+const REACT_ATTRIBUTE: f64 = 4.0
+const REACT_CONSTRUCT: f64 = 5.0
+const REACT_REGISTRY: f64 = 6.0
+const REACT_REGISTRY_CLASS: f64 = 7.0
+
+/// Runs in the page's own world when a script first asks for `customElements`, so that other pages
+/// don't pay for it. Answers with `react`.
+const CUSTOM_SETUP: str = r#"((define, make, mark, upgrade) => {
+  const { setPrototypeOf, defineProperty } = Object;
+  const from = Array.from;
+  // Maps that keep working when a page changes Map.prototype.
+  const own = (map, type) => {
+    for (const name of ['get', 'set', 'has', 'delete']) map[name] = type.prototype[name];
+    return map;
+  };
+  const byName = own(new Map, Map), byConstructor = own(new Map, Map), waiting = own(new Map, Map), seen = own(new WeakMap, WeakMap);
+  const defs = [], built = {};
+  let isDefining = false;
+
+  const native = HTMLElement;
+  const create = (target) => {
+    // Only a class extends it, so `HTMLElement` itself is never found.
+    const def = byConstructor.get(target);
+    if (!def) throw new TypeError("Failed to construct 'HTMLElement': Illegal constructor");
+    const proto = target.prototype, at = def.stack.length - 1;
+    if (at < 0) return setPrototypeOf(make(def.index), proto);
+    const element = def.stack[at];
+    if (element === built) throw new TypeError("Failed to construct 'HTMLElement': This instance is already constructed");
+    def.stack[at] = built;
+    return setPrototypeOf(element, proto);
+  };
+
+  const prefix = (method) => `Failed to execute '${method}' on 'CustomElementRegistry': `;
+  const reserved = ['annotation-xml', 'color-profile', 'font-face', 'font-face-src', 'font-face-uri', 'font-face-format', 'font-face-name', 'missing-glyph'];
+  const isName = (name) => /^[a-z][^A-Z\0\t\n\f\r \/>]*-[^A-Z\0\t\n\f\r \/>]*$/.test(name) && !reserved.includes(name);
+  const badName = (method, name) => new DOMException(`${prefix(method)}"${name}" is not a valid custom element name`, 'SyntaxError');
+
+  let isOpen = true;
+  class CustomElementRegistry {
+    constructor() { if (!isOpen) throw new TypeError("Failed to construct 'CustomElementRegistry': Illegal constructor"); }
+    define(name, constructor, options) {
+      if (arguments.length < 2) throw new TypeError(`${prefix('define')}2 arguments required, but only ${arguments.length} present.`);
+      if (typeof constructor !== 'function') throw new TypeError(`${prefix('define')}parameter 2 is not of type 'Function'.`);
+      name = `${name}`;
+      const fail = (kind, why) => { throw new DOMException(prefix('define') + why, kind); };
+      if (!isName(name)) throw badName('define', name);
+      if (byName.has(name)) fail('NotSupportedError', `the name "${name}" has already been used with this registry`);
+      if (byConstructor.has(constructor)) fail('NotSupportedError', 'this constructor has already been used with this registry');
+      if (options?.extends !== undefined) fail('NotSupportedError', 'extending built-in elements is not implemented');
+      if (isDefining) fail('NotSupportedError', 'an element definition is already being processed');
+      const def = { index: defs.length, name, constructor, stack: [] };
+      let observed = [];
+      isDefining = true;
+      try {
+        const proto = constructor.prototype;
+        if (proto === null || typeof proto !== 'object') throw new TypeError(`${prefix('define')}constructor prototype is not an object`);
+        for (const key of ['connectedCallback', 'disconnectedCallback', 'adoptedCallback', 'attributeChangedCallback']) {
+          const callback = proto[key];
+          if (callback !== undefined && typeof callback !== 'function') throw new TypeError(`${prefix('define')}"${key}" is not a callable object`);
+          def[key] = callback;
+        }
+        if (def.attributeChangedCallback) {
+          const list = constructor.observedAttributes;
+          if (list !== undefined) observed = from(list, String);
+        }
+      } finally {
+        isDefining = false;
+      }
+      defs.push(def);
+      byName.set(name, def);
+      byConstructor.set(constructor, def);
+      define(name, (def.connectedCallback ? 1 : 0) | (def.disconnectedCallback ? 2 : 0), ...observed);
+      const promise = waiting.get(name);
+      waiting.delete(name);
+      promise?.resolve(constructor);
+    }
+    get(name) { return byName.get(`${name}`)?.constructor; }
+    getName(constructor) { return byConstructor.get(constructor)?.name ?? null; }
+    whenDefined(name) {
+      name = `${name}`;
+      if (!isName(name)) return Promise.reject(badName('whenDefined', name));
+      const def = byName.get(name);
+      if (def) return Promise.resolve(def.constructor);
+      if (!waiting.has(name)) waiting.set(name, Promise.withResolvers());
+      return waiting.get(name).promise;
+    }
+    upgrade(root) {
+      if (!(root instanceof Node)) throw new TypeError(`${prefix('upgrade')}parameter 1 is not of type 'Node'.`);
+      upgrade(root);
+    }
+  }
+  defineProperty(CustomElementRegistry.prototype, Symbol.toStringTag, { value: 'CustomElementRegistry', configurable: true });
+  const registry = new CustomElementRegistry;
+  isOpen = false;
+
+  return (what, target, index, name, value) => {
+    const def = defs[index];
+    switch (what) {
+      case 0: {
+        const made = new def.constructor;
+        const why = !(made instanceof native) ? 'The result must implement HTMLElement interface'
+          : made.hasAttributes() ? 'The result must not have attributes'
+          : made.hasChildNodes() ? 'The result must not have children'
+          : made.parentNode ? 'The result must not have a parent'
+          : made.localName !== def.name ? 'The result must have the same localName' : '';
+        if (why) throw new DOMException(`Failed to execute 'createElement' on 'Document': ${why}`, 'NotSupportedError');
+        return made;
+      }
+      case 1:
+        def.stack.push(target);
+        try {
+          if (new def.constructor !== target) throw new TypeError('The custom element constructor did not produce the element being upgraded.');
+        } catch (e) {
+          mark(target, false);
+          throw e;
+        } finally {
+          def.stack.pop();
+        }
+        mark(target, true);
+        return;
+      case 2: def.connectedCallback.call(target); return;
+      case 3: def.disconnectedCallback.call(target); return;
+      case 4: {
+        let last = seen.get(target);
+        if (!last) seen.set(target, last = { __proto__: null });
+        const old = last[name] ?? null;
+        last[name] = value;
+        def.attributeChangedCallback.call(target, name, old, value, null);
+        return;
+      }
+      case 5: return create(target);
+      case 6: return registry;
+      case 7: return CustomElementRegistry;
+    }
+  };
+})"#
+
+priv fn open_custom(h: Host, world: World) needs { Js } {
+    let .Some(setup) = run_script(h, world, CUSTOM_SETUP, "", 1) else { return }
+    let none = Js.undefined()
+    let helpers = [Js.host_function(world, op, 0.0) for op in [CUSTOM_DEFINE, CUSTOM_MAKE, CUSTOM_MARK, CUSTOM_UPGRADE]]
+    if invoke(h, world, setup, none, helpers) is .Some(react) {
+        let _ = with_objects(h.objects) { mut o => o.react = .Some(React { world, function: react }) }
+    }
+    for v in helpers { Js.drop_value(v) }
+    Js.drop_value(setup)
+    Js.drop_value(none)
+}
+
+/// `customElements`, `CustomElementRegistry` and `new` of a class that extends `HTMLElement`.
+priv fn custom_script_call(c: Call, args: [Arg]) needs { Js } {
+    let own = c.host.realm({ mut r => r.worlds.len() > 0 && r.worlds[0].world.raw == c.world.raw })
+    let is_open = with_objects(c.host.objects, { mut o => o.react.is_some() }) == .Some(true)
+    if c.op == CUSTOM_CONSTRUCT {
+        if own != .Some(true) || !is_open { return Js.throw_type("Illegal constructor") }
+    } else {
+        // Other worlds have none, as in Chromium.
+        if own != .Some(true) { return Js.ret_null() }
+        if !is_open { open_custom(c.host, c.world) }
+    }
+    let .Some(.Some(react)) = with_objects(c.host.objects, { mut o => o.react }) else { return Js.ret_null() }
+    let what = match c.op { CUSTOM_CONSTRUCT => REACT_CONSTRUCT, CUSTOM_REGISTRY => REACT_REGISTRY, _ => REACT_REGISTRY_CLASS }
+    let none = Js.undefined()
+    let number = Js.number(what)
+    let target = if c.op == CUSTOM_CONSTRUCT { Value { raw: arg(args, 0).handle } } else { none }
+    match try Js.call(react.world, react.function, none, [number, target]) {
+        .Ok(v) => ret_own(v)
+        .Err(e) => {
+            Js.throw_value(e.value)
+            Js.drop_value(e.value)
+        }
+    }
+    Js.drop_value(number)
+    Js.drop_value(none)
+}
+
+/// Whether `createElement` must run a constructor of the page. Then it did, and answered.
+priv fn create_custom(c: Call, args: [Arg], text: view str) -> bool needs { Js } {
+    if !text.contains("-") { return false }
+    let is_html = c.op == CREATE_ELEMENT || arg_text(args, 0, text) == HTML_NS
+    let name = lowered(arg_text(args, if c.op == CREATE_ELEMENT { 0 } else { 1 }, text))
+    if !is_html || !name.contains("-") { return false }
+    // The class lives in the page's own world. Elsewhere the element is upgraded when it is inserted.
+    let is_ours = with_objects(c.host.objects, { mut o => o.react is .Some(r) && r.world.raw == c.world.raw })
+    if is_ours != .Some(true) { return false }
+    let found = c.host.page.with({ mut p => if p.names.find(name) is .Some(a) { p.custom_named(a) } else { Option.None<u32> } })
+    let .Some(.Some(index)) = found else { return false }
+    let none = Js.undefined()
+    if ask_react(c.host, REACT_CREATE, none, index, .None) is .Some(made) {
+        ret_own(made)
+        Js.drop_value(none)
+        return true
+    }
+    Js.drop_value(none)
+    // The error is reported, and the caller gets an element that will never be upgraded.
+    let _ = c.host.page.with() { mut p =>
+        let atom = p.names.intern(name)
+        let n = p.doc.create_element(atom, .Html) ?? nt.base.NodeId.none()
+        if n.is_none() { throw_full() } else {
+            p.doc.set_flag(n, nt.dom.FAILED, true)
+            ret_node(mut p, c, n)
+        }
+    }
+    true
+}
+
+/// Calls the script's `react`. `None` when it threw, which is reported.
+priv fn ask_react(h: Host, what: f64, target: Value, index: u32, attribute: Option<(str, Option<str>)>) -> Option<Value> needs { Js } {
+    let .Some(.Some(react)) = with_objects(h.objects, { mut o => o.react }) else { return .None }
+    let args: Vec<Value> = [Js.number(what), target, Js.number(index.to_f64())]
+    if attribute is .Some(a) {
+        args.push(Js.text(a.0))
+        args.push(match a.1 { .Some(v) => Js.text(v), .None => Js.null() })
+    }
+    let none = Js.undefined()
+    let result = invoke(h, react.world, react.function, none, args)
+    Js.drop_value(none)
+    for i in 0..args.len() { if i != 1 { Js.drop_value(args[i]) } }
+    result
+}
+
+/// Runs one reaction that the page queued.
+pub fn run_reaction(h: Host, node: nt.base.NodeRef, what: nt.page.Reaction) needs { Js } {
+    let world = match with_objects(h.objects, { mut o => o.react }) { .Some(.Some(r)) => r.world, _ => { return } }
+    let about = h.page.with() { mut p =>
+        let .Some(n) = p.doc.resolve(node) else { return Option.None }
+        let .Some(index) = p.custom_named(p.doc.node(n).name) else { return Option.None }
+        // An earlier reaction may have upgraded it.
+        let flags = p.doc.node(n).flags
+        if what is .Upgrade && flags & (nt.dom.CUSTOM | nt.dom.FAILED) != 0 { return Option.None }
+        // Until its constructor is through. What that defines must not upgrade it again.
+        if what is .Upgrade { p.doc.set_flag(n, nt.dom.FAILED, true) }
+        if what is .Attribute { name } {
+            let value = if p.doc.attr(n, name) is .Some(v) { Option.Some(v.to_owned()) } else { Option.None<str> }
+            return Option.Some((index, Option.Some((p.names.text(name).to_owned(), move value))))
+        }
+        Option.Some((index, Option.None<(str, Option<str>)>))
+    }
+    let .Some(.Some((index, attribute))) = about else { return }
+    let target = wrap_node(h.page, world, node)
+    let code = match what {
+        .Upgrade => REACT_UPGRADE
+        .Connected => REACT_CONNECTED
+        .Disconnected => REACT_DISCONNECTED
+        .Attribute { .. } => REACT_ATTRIBUTE
+    }
+    // What the constructor adds isn't told, so this looks first.
+    let next = if what is .Upgrade { after_upgrade(h, node, index) } else { [] }
+    if ask_react(h, code, target, index, attribute) is .Some(v) {
+        Js.drop_value(v)
+        for r in next { run_reaction(h, node, r) }
+    }
+    Js.drop_value(target)
+}
+
+/// A new custom element hears of the attributes it already has, and that it is connected.
+priv fn after_upgrade(h: Host, node: nt.base.NodeRef, index: u32) -> Vec<nt.page.Reaction> {
+    let todo = h.page.with() { mut p =>
+        let out: Vec<nt.page.Reaction> = []
+        let .Some(n) = p.doc.resolve(node) else { return out }
+        for a in p.doc.attrs(n) { if p.custom[index.to_u64()].observed.contains(a.name) { out.push(.Attribute { name: a.name }) } }
+        if p.doc.node(n).flags & nt.dom.CONNECTED != 0 && p.custom[index.to_u64()].connected { out.push(.Connected) }
+        out
+    }
+    todo ?? []
+}
+
+/// Upgrades a copy, unless it was made inside a template, whose document runs nothing.
+pub fn upgrade_copy(mut p: nt.page.Page, of: nt.base.NodeId, made: nt.base.NodeId) {
+    if p.custom.is_empty() { return }
+    let top = root_of(p, of)
+    if p.doc.kind(top) == .Fragment && !p.doc.host(top).is_none() { return }
+    p.upgrade_below(made)
+}
+
+/// The functions that only [[CUSTOM_SETUP]] has. The first argument is the number of the function.
+priv fn custom_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) needs { Js } {
+    match c.op {
+        CUSTOM_DEFINE => {
+            let bits = arg_u32(args, 2)
+            let observed: Vec<nt.base.Atom> = []
+            for i in 3..args.len() { observed.push(p.names.intern(arg_text(args, i, text))) }
+            let name = p.names.intern(arg_text(args, 1, text))
+            p.define_custom(nt.page.CustomName { name, observed: move observed, connected: bits & 1 != 0, disconnected: bits & 2 != 0 })
+        }
+        CUSTOM_MAKE => {
+            let i = arg_u32(args, 1).to_u64()
+            if i >= p.custom.len() { return Js.throw_type("Illegal constructor") }
+            let n = p.doc.create_element(p.custom[i].name, .Html) ?? nt.base.NodeId.none()
+            if n.is_none() { return throw_full() }
+            p.doc.set_flag(n, nt.dom.CUSTOM, true)
+            ret_node(mut p, c, n)
+        }
+        CUSTOM_MARK => {
+            let n = arg_node(p, arg(args, 1))
+            if n.is_none() { return }
+            p.doc.set_flag(n, nt.dom.CUSTOM, arg_bool(args, 2))
+            p.doc.set_flag(n, nt.dom.FAILED, !arg_bool(args, 2))
+        }
+        CUSTOM_UPGRADE => p.upgrade_below(arg_node(p, arg(args, 1)))
+        _ => Js.throw_type("Illegal invocation")
+    }
+}
