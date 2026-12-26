@@ -195,6 +195,7 @@ priv fn surround(mut b: Builder, mut styles: nt.style.Styles, id: BoxId) -> BoxI
     row.last = moved
     row.next = inner.next
     if inner.has(OUT_OF_FLOW | POSITIONED_BELOW) { row.flags = row.flags | POSITIONED_BELOW }
+    if inner.has(HIDES_HEIGHT) && !inner.has(OUT_OF_FLOW) { row.flags = row.flags | HIDES_HEIGHT }
     if inner.has(PERCENT_HEIGHT) { row.flags = row.flags | PERCENT_INSIDE }
     row.flags = row.flags | (inner.flags & ANCHOR_BELOW)
     b.boxes.is_shuffled = true
@@ -228,7 +229,7 @@ priv fn wrap_lines(mut b: Builder, mut styles: nt.style.Styles, parent: BoxId) {
     let row = anonymous_row(b, mut styles, parent)
     row.first = start
     row.last = p.last
-    row.flags = ANONYMOUS | INLINE_CHILDREN | (p.flags & (POSITIONED_BELOW | ANCHOR_BELOW))
+    row.flags = ANONYMOUS | INLINE_CHILDREN | (p.flags & (POSITIONED_BELOW | ANCHOR_BELOW | HIDES_HEIGHT))
     let id = BoxId { raw: b.boxes.rows.len().to_u32() }
     b.boxes.rows.push(row)
     let at = start
@@ -294,25 +295,30 @@ priv fn add_generated(
     for p in styles.pseudos_of(node) {
         if p.kind == which { content = p.content.clone() }
     }
+    b.lists.ends.clear()
     if b.lists.content(doc, styles, node, which, style) is .Some(t) { content = move t }
     if content.is_empty() { return }
-    add_content(mut b, mut styles, node, which, style, content, id)
+    add_content(mut b, mut styles, node, which, style, content, .Text, id)
     b.previous = id
 }
 
-/// The boxes for what `content` made: its text, and its images between that.
-priv fn add_content(mut b: Builder, mut styles: nt.style.Styles, node: nt.base.NodeId, which: nt.style.Pseudo, style: nt.base.StyleId, content: str, id: BoxId) {
+/// The boxes for what `content` made: its text, the symbols of counters, and its images between those.
+priv fn add_content(mut b: Builder, mut styles: nt.style.Styles, node: nt.base.NodeId, which: nt.style.Pseudo, style: nt.base.StyleId, content: str, kind: BoxKind, id: BoxId) {
     let image: u32 = 0
-    for part in content.split(nt.style.IMAGE_IN_CONTENT) {
-        if image != 0 {
-            let plain = styles.anonymous(style, .Inline)
-            attach(mut b, mut styles, BoxNode { node, pseudo: which, style: plain, text: image, kind: .Replaced, flags: INLINE_LEVEL | NEW_CONTEXT, ..empty_box() }, id)
+    for piece in b.lists.parts(content.clone()) {
+        let is_first = true
+        for part in piece.text.split(nt.style.IMAGE_IN_CONTENT) {
+            if !is_first {
+                image += 1
+                let plain = styles.anonymous(style, .Inline)
+                attach(mut b, mut styles, BoxNode { node, pseudo: which, style: plain, text: image, kind: .Replaced, flags: INLINE_LEVEL | NEW_CONTEXT, ..empty_box() }, id)
+            }
+            is_first = false
+            if part.is_empty() { continue }
+            b.boxes.generated.push(part.clone())
+            let text = b.boxes.generated.len().to_u32()
+            attach(mut b, mut styles, BoxNode { node, pseudo: which, style, text, kind: if piece.is_symbol { .Symbol } else { kind }, flags: INLINE_LEVEL, ..empty_box() }, id)
         }
-        image += 1
-        if part.is_empty() { continue }
-        b.boxes.generated.push(part.clone())
-        let text = b.boxes.generated.len().to_u32()
-        attach(mut b, mut styles, BoxNode { node, pseudo: which, style, text, kind: .Text, flags: INLINE_LEVEL, ..empty_box() }, id)
     }
 }
 
@@ -320,7 +326,7 @@ priv fn add_content(mut b: Builder, mut styles: nt.style.Styles, node: nt.base.N
 priv fn element_row(styles: nt.style.Styles, mut ledger: nt.base.Ledger, node: nt.base.NodeId, style: nt.base.StyleId) -> BoxNode {
     let s = styles.box_of(style)
     let row = BoxNode { node, style, ..empty_box() }
-    let flags: u16 = 0
+    let flags: u32 = 0
     match s.position {
         .Absolute | .Fixed => { flags = flags | OUT_OF_FLOW | NEW_CONTEXT }
         .Relative => { flags = flags | RELATIVE }
@@ -347,10 +353,12 @@ priv fn element_row(styles: nt.style.Styles, mut ledger: nt.base.Ledger, node: n
         _ => { if styles.container_axes(style) != 0 || contains_layout(styles, style) { flags = flags | NEW_CONTEXT } }
     }
     if is_loose { flags = flags & ~INLINE_LEVEL }
+    if s.display is .Grid | .InlineGrid && styles.grid_of(style).rows.auto_run().is_some() { flags = flags | HIDES_HEIGHT }
     flags = flags | holding_flags(styles, style, row.kind == .Inline, false)
     row.flags = flags
     let can_clip = match part_of(styles, row) { .Section | .Row | .Col | .Colgroup => false, _ => row.kind == .Block }
-    if can_clip && (clips(s) || s.display is .Block | .ListItem && styles.flex_of(style).align_content != .Normal) { flags = flags | NEW_CONTEXT }
+    let contained = if can_clip { styles.box_containment(style) } else { 0 }
+    if can_clip && (clips(s) || contained & (nt.style.CONTAINS_LAYOUT | nt.style.CONTAINS_PAINT) != 0 || s.display is .Block | .ListItem && styles.flex_of(style).align_content != .Normal) { flags = flags | NEW_CONTEXT }
     let inset = styles.surround_of(style).inset
     // The size of an out-of-flow box is settled when all in flow is done.
     if flags & OUT_OF_FLOW == 0 && (refers_to_container(s.height) || refers_to_container(s.min_height) || refers_to_container(s.max_height)
@@ -367,6 +375,15 @@ priv fn clips(s: nt.style.BoxGroup) -> bool {
     !(s.overflow_x == .Visible || s.overflow_x == .Clip) || !(s.overflow_y == .Visible || s.overflow_y == .Clip)
 }
 
+/// Whether the root element or `body` contains anything, which keeps `overflow` and the background of
+/// `body` from going to the page. ComputedStyle::ShouldApplyAnyContainment.
+pub fn is_contained_page(styles: nt.style.Styles, root: nt.base.StyleId, body: nt.base.StyleId) -> bool {
+    for id in [root, body] {
+        if (if styles.box_of(id).display == .Inline { styles.containment(id) & nt.style.CONTAINS_STYLE } else { styles.box_containment(id) }) != 0 { return true }
+    }
+    false
+}
+
 priv fn is_replaced(n: nt.dom.Node) -> bool {
     if n.ns == .Svg { return n.name == nt.base.names.SVG }
     let name = n.name
@@ -381,15 +398,20 @@ priv fn add_element(
     let style = styles.of(node)
     let display = styles.box_of(style).display
     if display == .None { return }
+    let n = doc.node(node)
+    // SVGElement::LayoutObjectIsNeeded in Blink: outside a drawing a shape has nothing to show, nor has what is in it.
+    if n.ns == .Svg && n.name != nt.base.names.SVG { return }
     if depth >= MAX_BUILD_DEPTH {
         ledger.note(.Layout, .Visual, "layout.depth", node)
         return
     }
     if display == .Contents {
+        let quotes = b.lists.quote_depth()
         add_children(mut b, doc, mut styles, mut ledger, node, style, parent, depth)
+        // Counters need a box to be contained, quotes don't.
+        b.lists.end_quotes(styles, style, quotes)
         return
     }
-    let n = doc.node(node)
     let row = element_row(styles, mut ledger, node, style)
     let home = parent
     let justify = styles.flex_of(style).justify_self
@@ -410,7 +432,7 @@ priv fn add_element(
         row.kind = .Replaced
         row.flags = row.flags | NEW_CONTEXT
         let id = attach(mut b, mut styles, row, parent)
-        if n.ns == .Svg && !id.is_none() { add_foreign(mut b, doc, mut styles, mut ledger, node, id, depth) }
+        if n.ns == .Svg && !id.is_none() && styles.has_foreign { add_foreign(mut b, doc, mut styles, mut ledger, node, id, depth) }
         return
     }
     if n.ns == .Html {
@@ -429,7 +451,7 @@ priv fn add_element(
         let s = styles.box_of(style)
         let root = styles.box_of(b.boxes.get(parent).style)
         let is_plain = s.display == .Block && row.in_flow()
-        if is_plain && !clips(root) && styles.flex_of(style).align_content == .Normal { row.flags = row.flags & ~NEW_CONTEXT }
+        if is_plain && !clips(root) && styles.flex_of(style).align_content == .Normal && !is_contained_page(styles, b.boxes.get(parent).style, style) { row.flags = row.flags & ~NEW_CONTEXT }
     }
     let before = b.previous
     let split: Option<(nt.base.StyleId, nt.base.StyleId)> = if n.ns == .Html && n.name == nt.base.names.FIELDSET && has_items(styles, style) && has_legend(doc, node) {
@@ -443,12 +465,14 @@ priv fn add_element(
     b.previous = BoxId.none()
     let is_item = display == .ListItem
     let number = if is_item { b.lists.number(doc, styles, node, style) } else { 0 }
+    let quotes = b.lists.quote_depth()
     b.lists.enter(doc, styles, node, style)
     if is_item { add_marker(mut b, doc, mut styles, node, style, number, id) }
     if row.widget.has_editor() { add_editor(mut b, doc, mut styles, node, style, id) }
     else if row.widget == .Button && n.name == nt.base.names.INPUT { add_control_text(mut b, node, .Value, style, id, button_label(doc, node)) }
     else { add_children(mut b, doc, mut styles, mut ledger, node, style, inside, depth) }
-    b.lists.leave_box(doc, styles, node)
+    b.lists.leave_box(doc, styles, node, style)
+    b.lists.end_quotes(styles, style, quotes)
     if styles.pseudo_of(node, .FirstLetter) is .Some(letter) {
         b.boxes.has_split = true
         add_first_letter(mut b, doc, styles, mut ledger, id, letter)

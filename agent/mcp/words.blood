@@ -16,6 +16,7 @@ priv fn word_job(job: Job, reply: nt.proto.Reply) -> mcp.Tool.Result {
     let from: u64 = 0
     // The outline before an action.
     let before = ""
+    let offered: Vec<str> = []
     let errors: u32 = 0
     let steps: u32 = if job.steps.is_empty() { 0 } else { job.steps[job.steps.len() - 1].number }
     // What an action or a page still waits for.
@@ -28,8 +29,9 @@ priv fn word_job(job: Job, reply: nt.proto.Reply) -> mcp.Tool.Result {
         let last = !step.quiet
         if step.quiet && !failed && !(parts[i].answer is .Opened { .. }) {
             if parts[i].answer is .Value { text } { pending = text.clone() }
-            if parts[i].answer is .Outline { text, errors: n } {
+            if parts[i].answer is .Outline { text, errors: n, sign_ins } {
                 before = text.clone()
+                offered = sign_ins.clone()
                 errors = n
             }
             continue
@@ -37,6 +39,8 @@ priv fn word_job(job: Job, reply: nt.proto.Reply) -> mcp.Tool.Result {
         let one = if parts[i].answer is .Outline { text, .. } { word_outline(step, before, text) } else { word(step.kind, parts[i].answer, blob) }
         if job.kind == .Run && !(step.kind == .Open && last) { content.push(.Text("${step.number} ${tool_name(step.kind)}:")) }
         for c in move one.content { content.push(c) }
+        // One that was there before the action has been told of.
+        if parts[i].answer is .Outline { sign_ins, .. } && !sign_ins.is_empty() && (step.kind == .Open || step.kind == .Act && sign_ins != offered) { content.push(.Text(offer(sign_ins))) }
         if !pending.is_empty() { content.push(.Text(std.mem.take(mut pending))) }
         // Before all of its actions the page may have been another one, which had its own errors.
         if step.kind == .Act && parts[i].answer is .Outline { errors: n, .. } && n > errors { content.push(.Text(if n - errors == 1 { "1 new error, see logs" } else { "${n - errors} new errors, see logs" })) }
@@ -60,7 +64,7 @@ priv fn word_outline(step: Step, before: view str, text: view str) -> mcp.Tool.R
 }
 
 priv fn tool_name(k: Kind) -> str {
-    match k { .Open => "open", .Snapshot => "snapshot", .Act => "act", .Screenshot => "screenshot", .Style => "style", .Layout => "layout", .Diff => "diff", .Evaluate => "evaluate", .Logs => "logs", .Requests => "requests", .Perf | .PerfDetail => "perf", .Video => "video", .Close => "close", .Run => "run" }
+    match k { .Open => "open", .Snapshot => "snapshot", .Act => "act", .SignIn => "sign_in", .Screenshot => "screenshot", .Style => "style", .Layout => "layout", .Diff => "diff", .Evaluate => "evaluate", .Logs => "logs", .Requests => "requests", .Perf | .PerfDetail => "perf", .Video => "video", .Close => "close", .Run => "run" }
 }
 
 /// Neighboring texts become one block, since each block costs an agent some tokens.
@@ -177,6 +181,19 @@ priv fn word(kind: Kind, answer: nt.proto.Answer, blob: [u8]) -> mcp.Tool.Result
             text.push(" s, by row")
             return mcp.Tool.Result { content: [.Image { data_base64: std.enc.base64_str(blob, .Standard), mime_type: "image/png" }, .Text(move text)] }
         }
+        .SignedIn { url, title, stays, shown } => {
+            text.push(if stays { "sent, and still at " } else { "signed in, now at " })
+            text.push(short_values(url))
+            if !title.is_empty() { text.push(" \"$title\"") }
+            if stays { text.push(". The page shows:\n${without_head(shown)}") }
+        }
+        .VideosCompared { before, after, first, same_end, excused, shift } => {
+            push_videos(mut text, before, after, first, same_end, excused, shift)
+            if first is .Some(d) && !blob.is_empty() {
+                text.push(if d.stacked { "\nabove before, below after" } else { "\nleft before, right after" })
+                return mcp.Tool.Result { content: [.Image { data_base64: std.enc.base64_str(blob, .Standard), mime_type: "image/png" }, .Text(move text)] }
+            }
+        }
         .Batch { .. } => { return mcp.Tool.Result.error("internal: a batch inside a batch") }
         .Navigating { document } => { text.push(if document == 0 { "moved within the document" } else { "loading document $document" }) }
         .History { at, entries } => { for k in 0..entries.len() { text.push("${if k == at.to_u64() { "> " } else { "  " }}${entries[k].url}\n") } }
@@ -190,15 +207,36 @@ priv fn word(kind: Kind, answer: nt.proto.Answer, blob: [u8]) -> mcp.Tool.Result
     mcp.Tool.Result.text(move text)
 }
 
+priv fn push_videos(mut out: str, before: u32, after: u32, first: Option<nt.proto.VideoDifference>, same_end: bool, excused: u32, shift: f64) {
+    let .Some(d) = first else {
+        // Less than a hundredth of a second would be told as 0.
+        let late = shift >= 0.005
+        out.push(if late || excused > 0 { "same but for timing: $after states" } else { "same: $after states" })
+        if before != after { out.push(", $before before") }
+        if late { out.push(", up to ${num(shift)} s apart") }
+        out.push(", last picture equal")
+        return
+    }
+    if d.missing { out.push("lacks what the baseline shows at ${num(d.seconds)} s (state ${d.state} of $before)") } else {
+        out.push("differs from ${num(d.seconds)} s (state ${d.state} of $after)")
+    }
+    out.push(": ${d.w}x${d.h} at ${d.x},${d.y}; last pictures ${if same_end { "are equal" } else { "differ too" }}")
+}
+
 priv fn push_element(mut out: str, e: nt.proto.ElementInfo) {
     out.push("${e.name} e${e.id}")
     if e.generation > 0 { out.push(".${e.generation}") }
 }
 
 /// What `diff` says, for other front ends.
-pub fn diff_text(reply: nt.proto.Reply) -> str {
-    let r = word(.Diff, reply.answer, reply.blob)
-    if r.content[0] is .Text(t) { t.clone() } else { "" }
+pub fn diff_text(reply: nt.proto.Reply) -> str { text_of(word(.Diff, reply.answer, reply.blob)) }
+/// What `video` says about two recordings, for other front ends.
+pub fn videos_text(reply: nt.proto.Reply) -> str { text_of(word(.Video, reply.answer, reply.blob)) }
+
+/// The text without the pictures.
+priv fn text_of(r: mcp.Tool.Result) -> str {
+    for c in r.content { if c is .Text(t) { return t.clone() } }
+    ""
 }
 
 /// The element on a line, then one line for each fact.

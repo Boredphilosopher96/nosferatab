@@ -102,18 +102,18 @@ pub struct Hasher {
     /// The strips that must be drawn in one piece.
     whole: Vec<bool>
     /// The operations, without those that draw in no cell.
-    steps: Vec<Step>
+    steps: Vec<Placed>
 }
 
 pub fn Hasher.new() -> Hasher { Hasher { stack: [], whole: [], steps: [] } }
 
 /// `Open` and `Close` are a save or layer and what ends it. `State` is a transform or a clip.
 @derive(Copy, Eq)
-priv enum StepKind { State, Open, Close, Draw }
+priv enum PlacedKind { State, Open, Close, Draw }
 
 /// One operation, by the bytes of the list that it takes, and the cells that it touches.
 @derive(Copy)
-priv struct Step { kind: StepKind, from: u64, end: u64, cells: Cells }
+priv struct Placed { kind: PlacedKind, from: u64, end: u64, cells: Cells }
 
 /// Columns `x0` up to `x1` of strips `y0` up to `y1`.
 @derive(Copy)
@@ -189,7 +189,7 @@ pub fn Hasher.hash(mut h: Hasher, list: List, area: Tile, rows: u32, across: u32
         let code = std.hash.xxh64(bytes[at..end], 0)
         let op = head & 255
         let w = Args { bytes, from: at + 4, count: (end - at - 4) / 4 }
-        let step = Step { kind: .State, from: at, end, cells: NO_CELLS }
+        let step = Placed { kind: .State, from: at, end, cells: NO_CELLS }
         at = end
         match op {
             OP_SAVE => {
@@ -253,7 +253,12 @@ pub fn Hasher.hash(mut h: Hasher, list: List, area: Tile, rows: u32, across: u32
                 step.cells = grid.touch(mut out, mut beyond, seen, code)
             }
             _ => {
-                if (op is OP_GLYPHS | OP_SHADOW_GLYPHS) && w.u(0) != font.font { font = Reach { font: w.u(0), by: Raster.glyph_reach(nt.base.FontId { raw: w.u(0) }) } }
+                let letters: Option<u32> = match op {
+                    OP_GLYPHS | OP_SHADOW_GLYPHS => .Some(w.u(0))
+                    OP_SHAPE if w.u(0) & SHAPE_TEXT != 0 => .Some(w.u(shape_at(w)))
+                    _ => .None
+                }
+                if letters is .Some(f) && f != font.font { font = Reach { font: f, by: Raster.glyph_reach(nt.base.FontId { raw: f }) } }
                 step.kind = .Draw
                 step.cells = grid.touch(mut out, mut beyond, s.reach(drawn(op, w, font.by), blur_of(op, w)), mix(s.hash, code))
             }
@@ -381,15 +386,20 @@ priv fn drawn(op: u32, w: Args, reach: f32) -> Bounds {
         // A miter reaches four half widths.
         OP_STROKE_PATH => path(w, 5).grown(w.f(0).abs() * 2.0, 0.0, 0.0)
         OP_SHAPE => {
-            let from: u64 = 11 + w.u(10).to_u64()
-            if w.u(0) & SHAPE_GRADIENT != 0 { from += 15 + 5 * w.u(from + 14).to_u64() } else if w.u(0) & SHAPE_PATTERN != 0 { from += 11 + w.u(from + 10).to_u64() }
-            let b = if w.u(0) & SHAPE_TEXT != 0 { glyphs(w, from + 2, w.f(from + 1)) } else { path(w, from) }
+            let from = shape_at(w)
+            let b = if w.u(0) & SHAPE_TEXT != 0 { glyphs(w, from + 2, w.f(from + 1) * reach) } else { path(w, from) }
             // Square ends reach further than half the width, and a miter as far as its limit.
             if w.u(0) & SHAPE_STROKE != 0 { b.grown(w.f(5).abs() * std.num.max(1.0, w.f(8)), 0.0, 0.0) } else { b }
         }
         OP_SHADOW_PATH => if w.u(4) == FILL_OUTSIDE { EVERYWHERE } else { path(w, 5).grown(0.0, w.f(0), w.f(1)) }
         _ => EVERYWHERE
     }
+}
+
+/// Where the path or the text of a shape starts, after its dashes and what it is filled with.
+priv fn shape_at(w: Args) -> u64 {
+    let at: u64 = 11 + w.u(10).to_u64()
+    if w.u(0) & SHAPE_GRADIENT != 0 { at + 15 + 5 * w.u(at + 14).to_u64() } else if w.u(0) & SHAPE_PATTERN != 0 { at + 11 + w.u(at + 10).to_u64() } else { at }
 }
 
 /// Skia's blur ends after three sigmas.
@@ -483,6 +493,10 @@ pub fn raster_changes<T: std.Portable, S: Sink<T> + std.Shareable>(
     let refused = std.sync.Atomic.new(false)
     let columns = parts(area.w, drawn.across)
     let (cells, changed, whole) = (drawn.cells.view_of(), drawn.changed.view_of(), drawn.hasher.whole.view_of())
+    let has_whole = false
+    for k in 0..changed.len() { if changed[k] && whole[k] { has_whole = true } }
+    // Whole strips are drawn from the whole list, which is read once for all of them.
+    let drawing = if has_whole { Raster.open_drawing(bytes, area) } else { 0 }
     std.tasks.par_for_chunks_mut(mut out, step, |k, mut part| {
         let y = k * rows.to_u64()
         if y < area.h.to_u64() && k < changed.len() && changed[k] {
@@ -497,9 +511,12 @@ pub fn raster_changes<T: std.Portable, S: Sink<T> + std.Shareable>(
                 let tile = Tile { x: area.x + x.to_i32(), y: area.y + y.to_i32(), w: width.to_i32(), h: h.to_i32(), ..area }
                 // Rows of its neighbors that a whole strip needs come from the whole list.
                 if !whole[k] { drawn.hasher.pick(bytes, i.to_u32(), k.to_u32(), mut near) }
-                if Raster.replay(if whole[k] { bytes } else { near.view_of() }, tile, mut pixels, width.to_u32() * 4) { sink.cell(k.to_u32(), x.to_u32(), pixels, width.to_u32(), mut part) } else { refused.store(true, .Relaxed) }
+                let line = width.to_u32() * 4
+                let is_drawn = if whole[k] { Raster.replay_part(drawing, bytes, tile, mut pixels, line) } else { Raster.replay(near, tile, mut pixels, line) }
+                if is_drawn { sink.cell(k.to_u32(), x.to_u32(), pixels, width.to_u32(), mut part) } else { refused.store(true, .Relaxed) }
             }
         }
     })
+    if drawing != 0 { Raster.close_drawing(drawing) }
     !refused.load(.Relaxed)
 }

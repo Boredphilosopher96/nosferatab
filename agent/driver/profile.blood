@@ -1,0 +1,250 @@
+/// A profile: cookies and storage that outlive the browser. The keeper holds the files and their key, and
+/// the browser asks it for one part after the other. docs/sign-ins.md has the whole way.
+namespace nt.driver
+
+priv const COOKIES: str = "cookies"
+/// Changes come in groups, and nobody loses much with a second.
+priv const SAVE_EVERY_NS: u64 = 1_000_000_000
+priv const PROFILE_PATIENCE_NS: u64 = 5_000_000_000
+/// A long part goes to the keeper in pieces, and the loops sleep only on what they can read.
+priv const PUSH_EVERY_NS: u64 = 10_000_000
+
+/// What is in one file: the cookies, or what one origin stored.
+priv struct Part {
+    /// Empty for the cookies.
+    origin: str
+    /// Names the content of the file that this browser began with or saved last.
+    stamp: str
+    /// The save on its way.
+    letter: Option<nt.net.RequestId>
+    /// The file couldn't be read or written, so this browser leaves it alone.
+    is_lost: bool
+}
+
+priv struct Profile {
+    /// The cookies come first, then each origin that a page went to.
+    parts: Vec<Part>
+    /// The cookies in the file, and those on their way there. The store keeps track of its changes itself.
+    base: Vec<nt.net.Cookie>
+    sent: Vec<nt.net.Cookie>
+    /// The versions of the jar and the store that were saved last, or are on their way.
+    cookies_version: u64
+    store_version: u64
+    /// When something was sent last, on the system clock.
+    sent_at: u64
+}
+
+priv fn Part.new(move origin: str) -> Part { Part { origin: move origin, stamp: "", letter: .None, is_lost: false } }
+
+/// What the keeper calls it.
+priv fn Part.name(p: Part) -> str { if p.origin.is_empty() { COOKIES } else { "store ${p.origin}" } }
+
+/// Takes the cookies of the profile that the keeper was started with, and keeps it up to date from now on.
+/// Call it before the first page.
+pub fn Browser.open_profile(mut b: Browser) needs { std.sys.Clock, nt.net.Fetcher } fails { nt.proto.Failure } {
+    let part = Part.new("")
+    let bytes = b.load_part(mut part)?
+    let base: Vec<nt.net.Cookie> = []
+    if !bytes.is_empty() {
+        let .Some(all) = nt.net.read_cookies(bytes) else { fail failure("bad_profile", "the profile's cookies can't be read", "") }
+        base = move all
+    }
+    b.replace_cookies(base)
+    b.profile = .Some(Profile { parts: [part], base, sent: [], cookies_version: b.cookies_version(), store_version: b.store_version(), sent_at: 0 })
+}
+
+/// Its bytes, which are empty if it was never saved.
+priv fn Browser.load_part(b: Browser, mut part: Part) -> Vec<u8> needs { std.sys.Clock, nt.net.Fetcher } fails { nt.proto.Failure } {
+    let (reply, bytes) = b.converse(.Load { part: part.name() })?
+    let .Part { stamp } = reply else { fail failure("internal", "the keeper answered another question", "") }
+    part.stamp = stamp.clone()
+    bytes
+}
+
+/// Puts what the profile has of an origin into the store when a page first goes there. It has to be there
+/// before the page's first script, and an origin that nobody visits costs nothing.
+fn Browser.bring_storage(mut b: Browser, host: nt.script.Host, move origin: str) needs { std.sys.Clock, nt.net.Fetcher } {
+    if origin == "null" || host.page.with({ mut p => p.store }) != .Some(b.profile_store()) { return }
+    let is_known = match b.profile { .Some(p) => p.parts.any({ x => x.origin == origin }), .None => true }
+    if is_known { return }
+    let part = Part.new(move origin)
+    let got: Result<Vec<u8>, nt.proto.Failure> = try b.load_part(mut part)
+    match move got {
+        .Ok(bytes) => {
+            let is_good = bytes.is_empty() || (b.profile_store().with({ mut s => s.unpack(part.origin, bytes) }) ?? false)
+            if !is_good { b.lose_part(mut part, "its file makes no sense") }
+        }
+        .Err(e) => b.lose_part(mut part, e.message)
+    }
+    let slot = Option.Some(move part)
+    if std.mem.replace(mut b.profile, .None) is .Some(p) {
+        if std.mem.replace(mut slot, .None) is .Some(x) { p.parts.push(move x) }
+        b.profile = .Some(move p)
+    }
+}
+
+/// Goes on without a part. Its file may be all that is left of someone's sign-ins, so nothing is written over it.
+priv fn Browser.lose_part(mut b: Browser, mut part: Part, why: view str) {
+    part.is_lost = true
+    let what = if part.origin.is_empty() { "cookies" } else { "what ${part.origin} stores" }
+    b.warnings.push("the profile no longer keeps $what in this browser: $why. The file stays as it is")
+}
+
+/// What a person at the terminal should hear, once.
+pub fn Browser.take_warnings(mut b: Browser) -> Vec<str> { std.mem.take(mut b.warnings) }
+
+/// Sends what changed to the keeper, without waiting for it to write. A part with a save on its way has to wait.
+pub fn Browser.save_profile(mut b: Browser) needs { std.sys.Clock, nt.net.Fetcher } {
+    b.hear_keeper()
+    if b.profile_due().is_none() { return }
+    let .Some(p) = std.mem.replace(mut b.profile, .None) else { return }
+    p.sent_at = std.sys.Clock.now()
+    if p.is_cookies_due(b) {
+        p.cookies_version = b.cookies_version()
+        p.sent = b.cookies()
+        b.send_part(mut p.parts[0], nt.net.write_cookies(p.sent))
+    }
+    let version = b.store_version()
+    if p.store_version != version {
+        let is_all = true
+        for origin in b.profile_store().with({ mut s => s.changed() }) ?? [] {
+            let .Some(i) = p.parts.find_index({ x => x.origin == origin }) else { continue }
+            if p.parts[i].is_lost { continue }
+            if p.parts[i].letter.is_some() {
+                is_all = false
+                continue
+            }
+            b.send_part(mut p.parts[i], b.profile_store().with({ mut s => s.pack(origin) }) ?? [])
+        }
+        if is_all { p.store_version = version }
+    }
+    b.profile = .Some(move p)
+}
+
+priv fn Browser.send_part(mut b: Browser, mut part: Part, bytes: [u8]) needs { nt.net.Fetcher } {
+    if part.is_lost { return }
+    if bytes.len() > nt.vault.PART_MAX {
+        b.lose_part(mut part, "it is larger than ${nt.vault.PART_MAX >> 20} MB")
+        return
+    }
+    let question = nt.vault.packed(nt.vault.Question.Save { part: part.name(), stamp: part.stamp.clone() }, bytes)
+    part.letter = b.net.with({ mut s => s.tell_keeper(question) })
+}
+
+priv fn Profile.is_cookies_due(p: Profile, b: Browser) -> bool { p.cookies_version != b.cookies_version() && p.parts[0].letter.is_none() }
+
+/// When changes that nobody saved yet are due, on the system clock.
+priv fn Browser.profile_due(b: Browser) -> Option<u64> {
+    let .Some(p) = b.profile else { return .None }
+    if !p.is_cookies_due(b) && p.store_version == b.store_version() { return .None }
+    .Some(p.sent_at + SAVE_EVERY_NS)
+}
+
+/// Saves what is due and hears what the keeper said. Answers when it wants to be called again.
+fn Browser.tend_profile(mut b: Browser) -> Option<u64> needs { std.sys.Clock, nt.net.Fetcher } {
+    let _ = b.net.with({ mut s => s.listen() })
+    b.hear_keeper()
+    let now = std.sys.Clock.now()
+    let due = b.profile_due()
+    if due is .Some(at) && now >= at {
+        b.save_profile()
+        due = .None
+    }
+    let is_busy = match b.profile { .Some(p) => p.parts.any({ x => x.letter.is_some() }), .None => false }
+    if is_busy { .Some(std.num.min(due ?? now + PUSH_EVERY_NS, now + PUSH_EVERY_NS)) } else { due }
+}
+
+/// The saves on their way, as places in `parts`.
+priv fn Browser.letters(b: Browser) -> Vec<(u64, nt.net.RequestId)> {
+    let out: Vec<(u64, nt.net.RequestId)> = []
+    if b.profile is .Some(p) { for i in 0..p.parts.len() { if p.parts[i].letter is .Some(id) { out.push((i, id)) } } }
+    out
+}
+
+/// Takes the keeper's answers to saves, if there are any.
+priv fn Browser.hear_keeper(mut b: Browser) needs { std.sys.Clock } {
+    for (i, id) in b.letters() {
+        if b.net.with({ mut s => s.keeper_said(id) }) is .Some(.Some(answer)) { b.take_saved(i, answer) }
+    }
+}
+
+priv fn Browser.take_saved(mut b: Browser, i: u64, answer: Option<Vec<u8>>) needs { std.sys.Clock } {
+    let .Some(p) = std.mem.replace(mut b.profile, .None) else { return }
+    p.parts[i].letter = .None
+    let said: Option<(nt.vault.Reply, Vec<u8>)> = match answer { .Some(bytes) => nt.vault.unpacked<nt.vault.Reply>(bytes), .None => .None }
+    let .Some((reply, theirs)) = said else {
+        // The browser goes on, and forgets at the end.
+        b.warnings.push("the profile is no longer kept up to date, because the process that writes it doesn't answer")
+        return
+    }
+    match reply {
+        .Part { stamp } => {
+            p.parts[i].stamp = stamp.clone()
+            if i == 0 { p.base = std.mem.take(mut p.sent) }
+        }
+        .Changed { stamp } => {
+            p.parts[i].stamp = stamp.clone()
+            // What we changed still has to go there.
+            let is_good = if i == 0 { b.join_cookies(mut p, theirs) } else { b.join_storage(p.parts[i].origin, theirs) }
+            if !is_good { b.lose_part(mut p.parts[i], "another browser wrote a file that makes no sense") }
+        }
+        .Refused { refusal } => b.lose_part(mut p.parts[i], refusal.message)
+        _ => b.lose_part(mut p.parts[i], "the keeper answered another question")
+    }
+    b.profile = .Some(move p)
+}
+
+priv fn Browser.join_cookies(mut b: Browser, mut p: Profile, bytes: [u8]) -> bool needs { std.sys.Clock } {
+    let theirs: Vec<nt.net.Cookie> = []
+    if !bytes.is_empty() {
+        let .Some(all) = nt.net.read_cookies(bytes) else { return false }
+        theirs = move all
+    }
+    b.replace_cookies(nt.net.merge_cookies(p.base, b.cookies(), theirs))
+    p.base = move theirs
+    p.cookies_version = 0
+    true
+}
+
+/// Without any bytes the file is gone, and ours takes its place.
+priv fn Browser.join_storage(b: Browser, origin: view str, bytes: [u8]) -> bool {
+    b.profile_store().with() { mut s =>
+        s.take_back(origin)
+        bytes.is_empty() || s.absorb(origin, bytes)
+    } ?? false
+}
+
+/// Saves what is left and waits until it is written. Another browser can come in between, but not for ever.
+fn Browser.finish_profile(mut b: Browser) needs { std.sys.Clock, nt.net.Fetcher } {
+    for _ in 0..10 {
+        b.save_profile()
+        let letters = b.letters()
+        if letters.is_empty() { return }
+        for (i, id) in letters {
+            if b.profile.is_none() { return }
+            let answer = b.net.with({ mut s => s.await_keeper(id, PROFILE_PATIENCE_NS) }) ?? .None
+            b.take_saved(i, answer)
+        }
+    }
+}
+
+// Pages of other contexts than the first are strangers to the profile.
+
+priv fn Browser.cookies(b: Browser) -> Vec<nt.net.Cookie> {
+    b.net.with({ mut s => s.with_context(0, { mut c => [x.clone() for x in c.cookies.all()] }) ?? [] }) ?? []
+}
+
+priv fn Browser.cookies_version(b: Browser) -> u64 { b.net.with({ mut s => s.with_context(0, { mut c => c.cookies.version }) ?? 0 }) ?? 0 }
+
+priv fn Browser.replace_cookies(b: Browser, all: [nt.net.Cookie]) needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns.to_f64() / 1_000_000.0
+    let _ = b.net.with({ mut s => s.with_context(0, { mut c => c.cookies.replace(all, now) }) })
+}
+
+/// There is none before the first page.
+priv fn Browser.profile_store(b: Browser) -> nt.store.StoreRef {
+    for x in b.stores { if x.0 == 0 { return x.1 } }
+    nt.store.StoreRef.none()
+}
+
+priv fn Browser.store_version(b: Browser) -> u64 { b.profile_store().with({ mut s => s.version }) ?? 0 }
