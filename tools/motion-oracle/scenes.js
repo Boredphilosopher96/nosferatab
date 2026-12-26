@@ -17,6 +17,16 @@ module.exports = [
   // Inherited values.
   { html: '<style>*{transition:color 1s linear}</style><div id=a style="color:rgb(0,0,0)">x<p id=b>y<i id=c>z</i></p></div>',
     watch: [['a', 'color'], ['b', 'color'], ['c', 'color']], steps: [['a', 'style', 'color:rgb(200,0,0)'], 100, 100, 700, 100, 100, 100] },
+  // One that inherits a color in transition starts with it only where the change is about both.
+  { html: '<style>.t{transition:color 1s linear}.on *{opacity:.9}.on .g{color:rgb(200,0,0)}</style><div id=r><div id=a class="t g"><p id=b><i id=c class=t>x</i></p></div></div>',
+    watch: [['a', 'color'], ['b', 'color'], ['c', 'color']], steps: [['r', 'class', 'on'], 200, 300, 100, 200, 200, 200, 200] },
+  { html: '<style>.t{transition:color 1s linear}.on .g{color:rgb(200,0,0)}</style><div id=r><div id=a class="t g"><p id=b><i id=c class=t>x</i></p></div></div>',
+    watch: [['a', 'color'], ['b', 'color'], ['c', 'color']], steps: [['r', 'class', 'on'], 200, 300, 100, 200, 200, 200, 200] },
+  // The inner one changes alone while the color moves.
+  { html: '<style>.t{transition:color 1s linear}</style><div id=a class=t style="color:rgb(0,0,0)"><p id=b><i id=c class=t>x</i></p></div>',
+    watch: [['a', 'color'], ['b', 'color'], ['c', 'color']], steps: [['a', 'style', 'color:rgb(200,0,0)'], ['c', 'style', 'opacity:.5'], 200, ['c', 'style', 'opacity:.4'], 300, 100, 200, 200, 200, 200] },
+  { html: '<style>.t{transition:color 1s linear}</style><div id=a class=t style="color:rgb(0,0,0)"><p id=b><i id=c class=t>x</i></p></div>',
+    watch: [['a', 'color'], ['b', 'color'], ['c', 'color']], steps: [['a', 'style', 'color:rgb(200,0,0)'], 200, ['c', 'style', 'opacity:.4'], 300, ['c', 'style', 'opacity:.3'], 100, 200] },
   { html: '<style>#a{font-size:10px;transition:font-size 1s linear}#b{width:2em;letter-spacing:.1em}</style><div id=a><p id=b>y</p></div>',
     watch: [['a', 'font-size'], ['b', 'font-size width letter-spacing margin-top']], steps: [['a', 'style', 'font-size:20px'], 300, 300, 400] },
   // currentcolor, and a border that follows the color.

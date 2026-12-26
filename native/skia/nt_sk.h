@@ -21,7 +21,9 @@ typedef struct { float ascent, descent, leading, x_height, cap_height, underline
 typedef struct { float left, top, right, bottom; } nt_sk_rect;
 typedef struct { uint32_t tag; float value; } nt_sk_axis;
 /* nt.paint.Tile */
-typedef struct { int32_t x, y, w, h; float scale; int32_t more_x, more_y; } nt_sk_tile;
+typedef struct { int32_t x, y, w, h; float scale; } nt_sk_tile;
+/* nt.paint.Grid */
+typedef struct { uint32_t across, down, w, h; nt_sk_tile shown; } nt_sk_grid;
 
 /* Fonts are never removed. Asking for the same font again gives the same number. 0 is no font.
  *
@@ -90,22 +92,26 @@ NT_API void nt_sk_rest_thread(void);
 NT_API void nt_sk_rest_end(void);
 
 /* Finds out what the parts of a display list, as described in engine/paint/ops.blood, have in common, so that
- * drawing many takes less time. All parts have to lie in `area`. 0 is no drawing: the list is malformed, or
- * has filters that look at what is around them. The list must stay as it is until the drawing is closed. */
-NT_API uint32_t nt_sk_drawing_open(const uint8_t *list, size_t len, const nt_sk_tile *area);
-NT_API void nt_sk_drawing_close(uint32_t drawing);
-/* Draws a part of a display list. `drawing` is 0 or the list's own. `stride` is in bytes. Returns 0, when the
- * list is malformed or the pixels are too few, and then leaves the pixels alone. */
-NT_API int32_t nt_sk_replay(const uint8_t *list, size_t len, const nt_sk_tile *tile, uint32_t drawing, uint8_t *pixels, size_t pixels_len, uint32_t stride);
+ * drawing many takes less time, and bounds what they take together. All parts have to lie in `area`. They come
+ * from tiles of about `across` by `down` px. After `limit_ms`, unless it is 0, they return 0 with nothing sure about
+ * their pixels, and the close answers 1. 0 is no drawing: the list is malformed. The list must stay as it is until
+ * the drawing is closed. */
+NT_API uint32_t nt_sk_drawing_open(const uint8_t *list, size_t len, const nt_sk_tile *area, int32_t across, int32_t down, uint32_t limit_ms);
+NT_API int32_t nt_sk_drawing_close(uint32_t drawing);
+/* Draws a part of a display list. `drawing` is 0, or that of the list or of one that shows the same in this part. `stride` is in bytes. Returns 0, when the
+ * list is malformed or the pixels are too few, and then leaves the pixels alone. Unless the grid is of zeros,
+ * it starts from nothing and takes each pixel from the tile that shows it. */
+NT_API int32_t nt_sk_replay(const uint8_t *list, size_t len, const nt_sk_tile *tile, uint32_t drawing, const nt_sk_grid *grid, uint8_t *pixels, size_t pixels_len, uint32_t stride);
 /* Decodes the images that `tile` shows and that no other thread has begun. */
 NT_API void nt_sk_decode(const uint8_t *list, size_t len, const nt_sk_tile *tile);
 
 /* The bitmap of a canvas element, under a number that a page's display list can draw as an image. It is
  * unlike those of images. Bit 0 of `format` starts it black instead of clear, bits 1 and 2 are the color
  * space (sRGB, Display P3, and the two without a curve), and bit 3 gives it half floats. Returns 0 when
- * Chromium does not allow the size. */
+ * Chromium does not allow the size, or when all canvases together would take more than 2 GB. */
 NT_API uint32_t nt_sk_canvas_open(uint32_t w, uint32_t h, uint32_t format);
-/* Another bitmap with the same pixels, which are shared until one of the two changes. */
+/* Another bitmap with the same pixels, which are shared until one of the two changes. 0 when canvases
+ * take too much already. */
 NT_API uint32_t nt_sk_canvas_copy(uint32_t canvas);
 NT_API void nt_sk_canvas_close(uint32_t canvas);
 /* Runs a command list of nt.canvas, and gives the bitmap a new number, which it returns: whoever
