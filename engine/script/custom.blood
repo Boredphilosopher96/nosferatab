@@ -37,7 +37,7 @@ const REACT_REGISTRY_ID: f64 = 14.0
 
 /// Runs in the page's own world when a script first asks for `customElements`, so that other pages
 /// don't pay for it. Answers with `react`. The numbers in `define` are those of [[nt.page.CustomName]].
-const CUSTOM_SETUP: str = r#"((define, make, mark, upgrade, kindOf, initialize) => {
+const CUSTOM_SETUP: str = r#"((define, make, mark, upgrade, kindOf, initialize, base) => {
   const { setPrototypeOf, defineProperty } = Object, { iterator } = Symbol;
   // Maps that keep working when a page changes Map.prototype.
   const own = (map, type) => {
@@ -87,13 +87,16 @@ const CUSTOM_SETUP: str = r#"((define, make, mark, upgrade, kindOf, initialize) 
   const ofForms = [['formAssociatedCallback', 32], ['formResetCallback', 128], ['formDisabledCallback', 64], ['formStateRestoreCallback', 256]];
 
   class CustomElementRegistry {
-    #id = registries.length; #byName = own(new Map, Map); #byConstructor = own(new Map, Map); #waiting = own(new Map, Map); #isDefining = false;
+    #id = registries.length && base + registries.length; #byName = own(new Map, Map); #byConstructor = own(new Map, Map); #waiting = own(new Map, Map); #isDefining = false;
     static {
       idOf = (o) => isObject(o) && #id in o ? o.#id : -1;
       registries.mend = () => { for (const r of registries) r.#isDefining = false; };
       registries.first = (r) => { byConstructor = r.#byConstructor; };
     }
-    constructor() { registries.push(this); }
+    constructor() {
+      if (registries.length >= 262142) throw new RangeError("Failed to construct 'CustomElementRegistry': too many registries");
+      registries.push(this);
+    }
     define(name, constructor, options) {
       if (arguments.length < 2) throw new TypeError(`${prefix('define')}2 arguments required, but only ${arguments.length} present.`);
       name = `${name}`;
@@ -168,12 +171,9 @@ const CUSTOM_SETUP: str = r#"((define, make, mark, upgrade, kindOf, initialize) 
       } catch (e) { return Promise.reject(e); }
     }
     upgrade(root) {
-      if (!(root instanceof Node)) throw new TypeError(`${prefix('upgrade')}parameter 1 is not of type 'Node'.`);
-      this.#id;
-      upgrade(root);
+      upgrade(root, this.#id);
     }
     initialize(root) {
-      if (!(root instanceof Node)) throw new TypeError(`${prefix('initialize')}parameter 1 is not of type 'Node'.`);
       initialize(root, this.#id);
     }
   }
@@ -218,7 +218,7 @@ const CUSTOM_SETUP: str = r#"((define, make, mark, upgrade, kindOf, initialize) 
         return;
       }
       case 5: return create(target, index);
-      case 6: return registries[index] ?? null;
+      case 6: return registries[index && index - base] ?? null;
       case 7: return CustomElementRegistry;
       case 8:
         mend();
@@ -234,10 +234,14 @@ const CUSTOM_SETUP: str = r#"((define, make, mark, upgrade, kindOf, initialize) 
   };
 })"#
 
+/// Registries of all pages around a frame have different numbers: what is above this one's.
+priv fn registry_base(h: Host) -> u32 { (h.group & 0x3fff) << 18 }
+
 priv fn open_custom(h: Host, world: World) needs { Js } {
     let .Some(setup) = run_script(h, world, CUSTOM_SETUP, "", 1) else { return }
     let none = Js.undefined()
     let helpers = [Js.host_function(world, op, 0.0) for op in [CUSTOM_DEFINE, CUSTOM_MAKE, CUSTOM_MARK, CUSTOM_UPGRADE, CUSTOM_KIND, CUSTOM_INITIALIZE]]
+    helpers.push(Js.number(registry_base(h).to_f64()))
     if invoke(h, world, setup, none, helpers) is .Some(react) {
         let _ = with_objects(h.objects) { mut o => o.react = .Some(React { world, function: react }) }
     }
@@ -252,20 +256,28 @@ priv fn custom_script_call(c: Call, args: [Arg]) needs { Js } {
     let own = c.host.realm({ mut r => r.worlds.len() > 0 && r.worlds[0].world.raw == c.world.raw })
     let is_open = with_objects(c.host.objects, { mut o => o.react.is_some() }) == .Some(true)
     let index: u32 = 0
+    let home = c.host
     if c.op == CUSTOM_CONSTRUCT {
         if own != .Some(true) || !is_open { return Js.throw_type("Illegal constructor") }
         index = c.this.len - std.num.min(c.this.len, 1)
     } else {
         if c.op == CUSTOM_REGISTRY_OF {
-            let found = c.host.page.with() { mut p => p.registry_of(arg_node(p, c.this)) } ?? nt.page.NO_REGISTRY
+            let found = c.host.page.with() { mut p =>
+                let _ = p.doc.template_document()
+                p.registry_of(arg_node(p, c.this))
+            } ?? nt.page.NO_REGISTRY
             if found == nt.page.NO_REGISTRY { return Js.ret_null() }
             index = found
+            // One that a script of another page made.
+            if index != nt.page.GLOBAL_REGISTRY && index & ~0x3ffff != registry_base(home) {
+                for x in family(topmost(home)) { if registry_base(x) == index & ~0x3ffff { home = x } }
+            }
         }
         // Other worlds have none, as in Chromium.
         if own != .Some(true) { return Js.ret_null() }
         if !is_open { open_custom(c.host, c.world) }
     }
-    let .Some(.Some(react)) = with_objects(c.host.objects, { mut o => o.react }) else { return Js.ret_null() }
+    let .Some(.Some(react)) = with_objects(home.objects, { mut o => o.react }) else { return Js.ret_null() }
     let what = match c.op { CUSTOM_CONSTRUCT => REACT_CONSTRUCT, CUSTOM_REGISTRY | CUSTOM_REGISTRY_OF => REACT_REGISTRY, _ => REACT_REGISTRY_CLASS }
     let none = Js.undefined()
     let number = Js.number(what)
@@ -283,24 +295,76 @@ priv fn custom_script_call(c: Call, args: [Arg]) needs { Js } {
     Js.drop_value(none)
 }
 
-/// The number of a registry that a script gave as an option: [[nt.page.NO_REGISTRY]] for null. `None` after
-/// throwing, if it is something else.
+/// What the JavaScript of one page calls a registry, or below 0.
+priv fn registry_number(h: Host, given: Value) -> f64 needs { Js } {
+    if with_objects(h.objects, { mut o => o.react.is_some() }) != .Some(true) { return -1.0 }
+    let .Some(v) = ask_react(h, REACT_REGISTRY_ID, given, 0, []) else { return -1.0 }
+    let bytes = std.bytes.Bytes.new()
+    let found = ((try Js.get(main_world(h), v, "id", mut bytes)).ok() ?? Arg.undefined()).number
+    Js.drop_value(v)
+    found
+}
+
+/// The number of a registry that a script gave as an option for something in the document of `this`:
+/// [[nt.page.NO_REGISTRY]] for null. `None` after throwing.
 priv fn registry_option(c: Call, given: Arg) -> Option<u32> needs { Js } {
     if given.kind == NULL { return .Some(nt.page.NO_REGISTRY) }
     let found = -1.0
-    let is_open = with_objects(c.host.objects, { mut o => o.react.is_some() }) == .Some(true)
-    if given.kind == OBJECT && is_open {
-        if ask_react(c.host, REACT_REGISTRY_ID, Value { raw: given.handle }, 0, []) is .Some(v) {
-            let bytes = std.bytes.Bytes.new()
-            found = ((try Js.get(c.world, v, "id", mut bytes)).ok() ?? Arg.undefined()).number
-            Js.drop_value(v)
+    let is_ours = true
+    if given.kind == OBJECT {
+        found = registry_number(c.host, Value { raw: given.handle })
+        if found < 0.0 {
+            is_ours = false
+            for x in family(topmost(c.host)) { if found < 0.0 && x.group != c.host.group { found = registry_number(x, Value { raw: given.handle }) } }
         }
     }
     if found < 0.0 {
         Js.throw_type("Failed to read the 'customElementRegistry' property: Failed to convert value to 'CustomElementRegistry'.")
         return .None
     }
+    // The one of a window is for its document only.
+    let is_shown = c.host.page.with({ mut p => p.doc.owner(arg_node(p, c.this)) == nt.dom.ROOT }) == .Some(true)
+    if found == 0.0 && !(is_ours && is_shown) {
+        Js.throw_dom("NotSupportedError", "The global CustomElementRegistry of another document cannot be used here.")
+        return .None
+    }
     .Some(found.to_u32())
+}
+
+/// The options of `importNode`: whether it copies all, and the registry. `None` after throwing.
+priv fn read_import_options(c: Call, args: [Arg]) -> Option<(bool, Option<u32>)> needs { Js } {
+    let bytes = std.bytes.Bytes.new()
+    let options = Value { raw: arg(args, 1).handle }
+    let registry: Option<u32> = .None
+    let deep = true
+    try {
+        let given = Js.get(c.world, options, "customElementRegistry", mut bytes)?
+        if given.kind == NULL {
+            Js.throw_type("Failed to read the 'customElementRegistry' property from 'ImportNodeOptions': Failed to convert value to 'CustomElementRegistry'.")
+            return .None
+        }
+        if given.kind != UNDEFINED { registry = .Some(registry_option(c, given) ?? { return .None }) }
+        deep = Js.get(c.world, options, "selfOnly", mut bytes)?.number == 0.0
+    } catch {
+        e => {
+            Js.throw_value(e.value)
+            return .None
+        }
+    }
+    .Some((deep, registry))
+}
+
+/// `importNode` with options.
+fn import_with_options(c: Call, args: [Arg]) needs { Js, nt.text.Shaper } {
+    let .Some((deep, registry)) = read_import_options(c, args) else { return }
+    let _ = c.host.page.with() { mut p =>
+        let n = arg_node(p, arg(args, 0))
+        let own = this_document(p, c)
+        if is_attr(arg(args, 0)) { return import_attr(mut p, c, arg(args, 0), own) }
+        if p.doc.kind(n) is .Document | .ShadowRoot | .Free { return refuse_import(p.doc.kind(n) == .ShadowRoot) }
+        import_here(mut p, c, n, own, deep, registry)
+    }
+    settle(c)
 }
 
 /// What `createElement` was given behind the name.
@@ -372,7 +436,7 @@ priv fn create_custom(c: Call, args: [Arg], text: view str) -> bool needs { Js }
                 let n = arg_node(p, element)
                 if n.is_none() { return }
                 if colon > 0 { p.doc.spell(n, p.names.intern(full[0..colon - 1]), p.names.intern(HTML_NS)) }
-                if options.registry is .Some(r) { p.doc.mark_registry(n, r) }
+                if options.registry is .Some(r) { p.set_registry(n, r) }
             }
             Js.ret_value(Value { raw: element.handle })
             return true
@@ -384,7 +448,7 @@ priv fn create_custom(c: Call, args: [Arg], text: view str) -> bool needs { Js }
         if n.is_none() { return Option.None }
         if own != nt.dom.ROOT { p.doc.set_owner(n, own) }
         if options.is is .Some(word) { p.doc.set_is_name(n, word) }
-        if options.registry is .Some(r) { p.doc.mark_registry(n, r) }
+        if options.registry is .Some(r) { p.set_registry(n, r) }
         // The error is reported, and the caller gets an element that will never be upgraded.
         if def is .Some((_, true)) {
             p.doc.set_flag(n, nt.dom.FAILED, true)
@@ -396,7 +460,7 @@ priv fn create_custom(c: Call, args: [Arg], text: view str) -> bool needs { Js }
     }
     let .Some(.Some(made)) = node else { return true }
     let wrapper = wrap_node(c.host.page, c.world, made)
-    if def is .Some((_, false)) { run_reaction(c.host, made, .Upgrade) }
+    if def is .Some((index, false)) { run_reaction(c.host, made, .Upgrade { index }) }
     ret_own(wrapper)
     true
 }
@@ -450,10 +514,11 @@ pub fn run_reaction(h: Host, node: nt.base.NodeRef, what: nt.page.Reaction) need
     let is_blocked = false
     let about = h.page.with() { mut p =>
         let .Some(n) = p.doc.resolve(node) else { return Option.None }
-        let .Some(index) = p.custom_of(n) else { return Option.None }
+        let known = match what { .Upgrade { index } => Option.Some(index), _ => p.custom_of(n) }
+        let .Some(index) = known else { return Option.None }
         // An earlier reaction may have upgraded it.
         let flags = p.doc.node(n).flags
-        if what is .Upgrade {
+        if what is .Upgrade { .. } {
             if flags & (nt.dom.CUSTOM | nt.dom.FAILED) != 0 { return Option.None }
             // Until its constructor is through. What that defines must not upgrade it again.
             p.doc.set_flag(n, nt.dom.FAILED, true)
@@ -475,7 +540,7 @@ pub fn run_reaction(h: Host, node: nt.base.NodeRef, what: nt.page.Reaction) need
     let target = wrap_node(h.page, world, node)
     let more: Vec<Value> = []
     let code = match what {
-        .Upgrade => { if is_blocked { more = [Js.number(1.0)] }; REACT_UPGRADE }
+        .Upgrade { .. } => { if is_blocked { more = [Js.number(1.0)] }; REACT_UPGRADE }
         .Connected => REACT_CONNECTED
         .Disconnected => REACT_DISCONNECTED
         .Moved => REACT_MOVED
@@ -499,7 +564,7 @@ pub fn run_reaction(h: Host, node: nt.base.NodeRef, what: nt.page.Reaction) need
         more = [Js.text(a.0.local), match a.1 { .Some(v) => Js.text(v), .None => Js.null() }, if a.0.uri.len() > 0 { Js.text(a.0.uri) } else { Js.null() }]
     }
     // What the constructor adds isn't told, so this looks first.
-    let next = if what is .Upgrade { after_upgrade(h, node, index) } else { [] }
+    let next = if what is .Upgrade { .. } { after_upgrade(h, node, index) } else { [] }
     if ask_react(home, code, target, place, more) is .Some(v) {
         Js.drop_value(v)
         for r in next { run_reaction(h, node, r) }
@@ -530,6 +595,29 @@ pub fn upgrade_copy(mut p: nt.page.Page, of: nt.base.NodeId, made: nt.base.NodeI
     p.upgrade_below(made)
 }
 
+/// `upgrade` and `initialize` of a registry, for a node of any page of the family.
+fn custom_tree_call(c: Call, args: [Arg]) needs { Js, nt.text.Shaper } {
+    let what = "Failed to execute '${if c.op == CUSTOM_UPGRADE { "upgrade" } else { "initialize" }}' on 'CustomElementRegistry': "
+    let home = if arg(args, 1).pad != 0 { Js.home(Value { raw: arg(args, 1).handle }) } else { Option.Some(Home { host: c.host, world: c.world, what: arg(args, 1) }) }
+    let .Some(at) = home else { return Js.throw_type("${what}parameter 1 is not of type 'Node'.") }
+    let registry = arg_u32(args, 2)
+    let _ = at.host.page.with() { mut p =>
+        let n = arg_node(p, at.what)
+        if n.is_none() || p.doc.kind(n) == .Free { return Js.throw_type("${what}parameter 1 is not of type 'Node'.") }
+        if registry == nt.page.GLOBAL_REGISTRY && at.host.group != c.host.group {
+            // The registry of this window has nothing to say there.
+            return if c.op == CUSTOM_INITIALIZE { Js.throw_dom("NotSupportedError", "${what}The node belongs to another document.") }
+        }
+        if c.op == CUSTOM_UPGRADE { return p.upgrade_in(n, .Some(registry)) }
+        if registry == nt.page.GLOBAL_REGISTRY && p.doc.owner(n) != nt.dom.ROOT || p.doc.kind(n) == .Document && p.registry_of(n) != nt.page.NO_REGISTRY {
+            return Js.throw_dom("NotSupportedError", "${what}The document has another registry.")
+        }
+        p.initialize_registry(n, registry)
+        if p.doc.kind(n) == .Document { return p.doc.mark_registry(n, registry) }
+    }
+    settle(Call { host: at.host, world: at.world, op: c.op, this: at.what })
+}
+
 /// The functions that only [[CUSTOM_SETUP]] has. The first argument is the number of the function.
 priv fn custom_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) needs { Js } {
     match c.op {
@@ -557,7 +645,6 @@ priv fn custom_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) n
             if arg_bool(args, 2) { p.doc.set_flag(n, nt.dom.FAILED, false) }
             p.set_custom(n, arg_u32(args, 3), arg_bool(args, 2))
         }
-        CUSTOM_UPGRADE => p.upgrade_below(arg_node(p, arg(args, 1)))
         CUSTOM_KIND => {
             let name = p.names.intern(arg_text(args, 1, text))
             let kind = interface_of_name(p, name)
