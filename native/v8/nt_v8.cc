@@ -1405,7 +1405,10 @@ static void fill_world(nt_v8_rt *rt, World *w);
 static std::atomic<size_t> g_isolates{0};
 
 void nt_wake(nt_v8_rt *rt) {
-  nt_v8_init(nullptr, 0, 0);
+  // V8 begins with half a megabyte for new objects, so a page's own were copied by some small
+  // collections before it closed. With 4 MB they are garbage by then. V8 takes the memory as it fills.
+  static const char flags[] = "--min-semi-space-size=4";
+  nt_v8_init(reinterpret_cast<const uint8_t *>(flags), sizeof flags - 1, 0);
   v8::Isolate::CreateParams params;
   params.array_buffer_allocator = g_allocator;
   if (rt->heap_limit) params.constraints.ConfigureDefaultsFromHeapSize(0, size_t(rt->heap_limit));
