@@ -21,7 +21,7 @@ fn run_all(mut b: nt.driver.Browser) -> Vec<str>
     out
 }
 fn send(mut b: nt.driver.Browser, page: u32, move command: nt.proto.Command) {
-    b.submit(nt.proto.Envelope { id: 1, page, command: move command })
+    b.submit(nt.proto.Envelope { id: 1, context: 1, page, command: move command })
 }
 priv fn has(lines: Vec<str>, part: view str) -> bool { lines.any({ l => l.contains(part) }) }
 
@@ -169,7 +169,10 @@ priv fn reply_of(mut b: nt.driver.Browser, move command: nt.proto.Command) -> nt
 {
     send(mut b, 1, move command)
     let got = b.take_replies()
-    while got.is_empty() && b.turn() == .Ran { got = b.take_replies() }
+    while got.is_empty() {
+        match b.turn() { .Ran => {}, .Wait { until, network: true } => b.wait(until), _ => { break } }
+        got = b.take_replies()
+    }
     if got.is_empty() { nt.proto.Answer.Done } else { got[0].answer.clone() }
 }
 priv fn value_of(mut b: nt.driver.Browser, source: view str) -> str
@@ -301,7 +304,7 @@ test "pages and keys share a clipboard that outlives the page" {
 priv fn outline_of(mut b: nt.driver.Browser) -> str
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder, nt.net.Fetcher }
 {
-    match reply_of(mut b, .Snapshot { target: .None }) { .Outline { text } => text, _ => "no outline" }
+    match reply_of(mut b, .Snapshot { target: .None }) { .Outline { text, .. } => text, _ => "no outline" }
 }
 
 test "page time passes only when asked" {
@@ -474,6 +477,79 @@ test "a script without an end costs an agent one answer, not the browser" {
             assert value_of(mut b, "function poll() { while (true); } poll()") == "script_stopped script ran 0.2 s without a pause and was stopped, at script:1:19, in poll"
             assert value_of(mut b, "await 1; for (;;);").starts_with("script_stopped script ran 0.2 s")
             assert value_of(mut b, "1 + 1") == "2"
+            b.close()
+            assert s.runtime.roots() == 0
+        }
+        s.close()
+    }
+}
+
+// The answers that the shim gives from the lent nodes, against what walking `childNodes` says. Reading
+// childNodes goes to the host, so each getter is read right after it lent its nodes, and once more after that.
+const NEAR_CHECK: str = r#"
+const wrong = [];
+const type = { DIV: 1, SPAN: 1, BODY: 1, HTML: 1, HEAD: 1, SCRIPT: 1, '#text': 3, '#comment': 8, '#document': 9, 'html': 10, '#document-fragment': 11 };
+function check(when, root) {
+  const all = [];
+  const walk = (node, parent) => { const list = [...node.childNodes]; all.push([node, parent, list]); for (const c of list) walk(c, node); };
+  walk(root, root.parentNode);
+  const top = root.getRootNode();
+  for (const [node, parent, list] of all) {
+    const beside = parent ? [...parent.childNodes] : [node], at = beside.indexOf(node);
+    const isElement = (n) => n instanceof Element, elements = list.filter(isElement);
+    const want = {
+      nodeType: type[node.nodeName] ?? node.nodeName, isConnected: top === document, ownerDocument: node === document ? null : document, parentNode: parent,
+      parentElement: isElement(parent) ? parent : null, firstChild: list[0] ?? null, lastChild: list.at(-1) ?? null,
+      previousSibling: beside[at - 1] ?? null, nextSibling: beside[at + 1] ?? null,
+    };
+    if (!(node instanceof CharacterData)) Object.assign(want, { firstElementChild: elements[0] ?? null, lastElementChild: elements.at(-1) ?? null });
+    if (isElement(node)) Object.assign(want, { previousElementSibling: beside.slice(0, at).filter(isElement).at(-1) ?? null, nextElementSibling: beside.slice(at + 1).find(isElement) ?? null });
+    for (const key in want) {
+      if (node.nodeName === 'html' && key.includes('Element') && key !== 'parentElement') continue;
+      node.hasChildNodes();  // lends
+      for (const turn of ['first', 'second']) if (node[key] !== want[key]) wrong.push(when + ' ' + node.nodeName + '.' + key + ' ' + turn);
+    }
+  }
+}
+function steps() {
+  const d = document.getElementById('d'), body = document.body;
+  check('loaded', document);
+  const detached = document.createElement('div'); detached.append('x', document.createElement('span'), document.createComment('y'));
+  check('detached', detached);
+  const fragment = document.createDocumentFragment(); fragment.append(document.createElement('span'), 'z');
+  check('fragment', fragment);
+  body.insertBefore(detached, d); check('inserted', document);
+  d.remove(); check('removed', document); check('taken out', d);
+  detached.innerHTML = '<span>new</span><div><span></span></div>'; check('parsed', document);
+  // Scripts that run inside of a call to the host change the tree under the script outside.
+  const seen = [];
+  body.addEventListener('ping', () => { detached.firstChild.remove(); for (let i = 0; i < 5000; i++) document.createElement('div'); seen.push(detached.firstChild.nodeName); });
+  const before = detached.firstChild;
+  body.dispatchEvent(new Event('ping'));
+  if (detached.firstChild === before || detached.firstChild.nodeName !== 'DIV' || before.parentNode !== null || seen[0] !== 'DIV') wrong.push('event');
+  check('after an event', document);
+  // One of these is optimized code after a while.
+  let types = 0; for (let i = 0; i < 100000; i++) types += (i & 1 ? before : document).nodeType;
+  if (types !== 500000) wrong.push('hot nodeType ' + types);
+  let threw = 0; for (const o of [{}, window, Node.prototype, null]) try { Object.getOwnPropertyDescriptor(Node.prototype, 'nextSibling').get.call(o) } catch (e) { threw += e instanceof TypeError }
+  if (threw !== 4) wrong.push('threw ' + threw);
+  return wrong.join() || 'all right';
+}
+"#
+
+test "properties of the tree are right without a host call" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nt.v8.Native, HostSymbol, nt.text.Shaper.Boxes, nt.paint.Raster.Plain, nt.net.Fetcher.None, nt.capture.VideoEncoder.Plain } {
+        let s = Scripting.open()
+        provide { nt.v8.V8(s.runtime) } {
+            let b = nt.driver.Browser.new(nt.driver.Options { cwd: "/", hosts: s.hosts, virtual_time: false, events: true, logs: false })
+            send(mut b, 1, .Create)
+            send(mut b, 1, .Inspect { session: 5, message: "{\"id\":1,\"method\":\"Runtime.enable\",\"params\":{}}" })
+            send(mut b, 1, .InitScript { id: 1, source: NEAR_CHECK, world: "", now: false })
+            send(mut b, 1, .Navigate { url: "data:text/html,<!doctype html><body>a<div id=d><span>b</span>c<!--d--><span></span></div>e<div></div></body>", referrer: "" })
+            let _ = run_all(mut b)
+            send(mut b, 1, .Inspect { session: 5, message: "{\"id\":2,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"steps()\"}}" })
+            let lines = run_all(mut b)
+            assert has(lines, "all right")
             b.close()
             assert s.runtime.roots() == 0
         }

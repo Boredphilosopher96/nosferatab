@@ -45,19 +45,22 @@ typedef struct {
 NT_API nt_net *nt_net_open(const uint8_t *ca_file, size_t ca_file_len);
 /* Stops every request and waits for the network thread to end. */
 NT_API void nt_net_close(nt_net *);
-/* `headers` is like the bytes of a response, but may hold only what HTTP allows. A bad request
+/* Several clients can share the connections. `key` has the client's number in its upper half and the
+ * request's, which its events carry, in the lower. `headers` is like the bytes of a response, but may hold only what HTTP allows. A bad request
  * is reported by a FAILED event, like any other failure. */
-NT_API void nt_net_start(nt_net *, uint32_t id, const uint8_t *method, size_t method_len, const uint8_t *url, size_t url_len,
+NT_API void nt_net_start(nt_net *, uint64_t key, const uint8_t *method, size_t method_len, const uint8_t *url, size_t url_len,
                          const uint8_t *headers, size_t headers_len, const uint8_t *body, size_t body_len, uint32_t flags);
 /* More bytes for a stream. They wait until it is connected. */
-NT_API void nt_net_send(nt_net *, uint32_t id, const uint8_t *bytes, size_t len);
-/* Ends a request or a stream. No event for `id` follows. */
-NT_API void nt_net_cancel(nt_net *, uint32_t id);
+NT_API void nt_net_send(nt_net *, uint64_t key, const uint8_t *bytes, size_t len);
+/* Ends a request or a stream. No event for `key` follows. */
+NT_API void nt_net_cancel(nt_net *, uint64_t key);
+/* The same for all requests of a client. */
+NT_API void nt_net_leave(nt_net *, uint32_t client);
 /* A descriptor that is readable while events wait, for those who sleep on several things at once.
  * Leave reading it to this library. -1 when the system has none left. */
 NT_API int32_t nt_net_wake_fd(nt_net *);
-/* Takes the next event, waiting at most `wait_ns` for one. Returns 0 when there is none. */
-NT_API int32_t nt_net_take(nt_net *, uint64_t wait_ns, nt_net_event *out);
+/* Takes the next event for a client, waiting at most `wait_ns` for one. Returns 0 when there is none. */
+NT_API int32_t nt_net_take(nt_net *, uint32_t client, uint64_t wait_ns, nt_net_event *out);
 NT_API void nt_net_copy(nt_net_bytes from, uint8_t *out, size_t cap);
 
 #endif

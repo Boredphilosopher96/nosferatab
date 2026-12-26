@@ -50,6 +50,8 @@ pub struct InlineItem {
     pub generated: bool
     /// A list item's symbol. The text is only there to break lines around.
     pub symbol: bool = false
+    /// Text that an element around it underlines or strikes through.
+    pub decorated: bool = false
     /// For `Open`: something in the element makes Blink give it a box, which a plain one does without.
     pub boxed: bool = false
     /// Bytes in the paragraph's text.
@@ -73,6 +75,19 @@ pub struct Paragraph {
     pub origins: Vec<Origin>
     /// Something in it may run right to left.
     pub bidi: bool
+    /// With blocks among the lines: the elements that have a box because of their content, in tree order.
+    pub boxed: Vec<BoxId>
+}
+
+/// The element has a box because of its content, in a paragraph with blocks among the lines.
+pub fn Paragraph.is_boxed(p: Paragraph, box: BoxId) -> bool {
+    let lo: u64 = 0
+    let hi = p.boxed.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if p.boxed[mid].raw < box.raw { lo = mid + 1 } else { hi = mid }
+    }
+    lo < p.boxed.len() && p.boxed[lo] == box
 }
 
 /// The origin that text byte `at` belongs to.
@@ -111,27 +126,37 @@ pub struct ItemsBuilder {
     priv fresh: bool
     /// Where the text that is given next starts in its text node.
     priv base: u32
+    /// The last character of the text before the next one, or 0.
+    priv previous: u32
+    priv has_blocks: bool
 }
 
 pub fn ItemsBuilder.new() -> ItemsBuilder {
-    ItemsBuilder { text: std.bytes.Bytes.new(), items: [], origins: [], last: 0, bidi: false, contexts: [], fresh: true, base: 0 }
+    ItemsBuilder { text: std.bytes.Bytes.new(), items: [], origins: [], last: 0, bidi: false, contexts: [], fresh: true, base: 0, previous: 0, has_blocks: false }
 }
 
 /// Starts over with empty lists that already have memory.
 pub fn ItemsBuilder.reusing(move items: Vec<InlineItem>, move origins: Vec<Origin>) -> ItemsBuilder {
-    ItemsBuilder { text: std.bytes.Bytes.new(), items: move items, origins: move origins, last: 0, bidi: false, contexts: [], fresh: true, base: 0 }
+    ItemsBuilder { text: std.bytes.Bytes.new(), items: move items, origins: move origins, last: 0, bidi: false, contexts: [], fresh: true, base: 0, previous: 0, has_blocks: false }
 }
 
 /// Spaces at the end of a block go away as if a line break followed.
 pub fn ItemsBuilder.finish(move b: ItemsBuilder, marks: [u32; 4], box: BoxId, look: u32) -> Paragraph {
     b.drop_trailing_space()
     b.exit_bidi(marks, box, look)
-    let ItemsBuilder { text, items, origins, bidi, .. } = b
-    Paragraph { text: text.into_str_lossy(), items: move items, origins: move origins, bidi }
+    let ItemsBuilder { text, items, origins, bidi, has_blocks, .. } = b
+    let boxed: Vec<BoxId> = []
+    if has_blocks {
+        for item in items { if item.boxed { boxed.push(item.box) } }
+    }
+    Paragraph { text: text.into_str_lossy(), items: move items, origins: move origins, bidi, boxed: move boxed }
 }
 
 /// The text that comes next is what is left of its text node from this byte on.
 pub fn ItemsBuilder.start_at(mut b: ItemsBuilder, start: u32) { b.base = start }
+
+/// The last character before the next text, whatever box holds it. Capitals depend on it.
+pub fn ItemsBuilder.follow(mut b: ItemsBuilder, c: u32) { b.previous = c }
 
 /// How many items there are. The next one gets this number, and items never go away.
 @inline pub fn ItemsBuilder.count(b: ItemsBuilder) -> u32 { b.items.len().to_u32() }
@@ -159,6 +184,11 @@ pub fn ItemsBuilder.mark_empty(mut b: ItemsBuilder, at: u32, looks: Looks) {
     b.mark_boxed(at)
 }
 
+/// An element around the items from `first` on underlines them or strikes them through.
+pub fn ItemsBuilder.mark_decorated(mut b: ItemsBuilder, first: u32) {
+    for i in first.to_u64()..b.items.len() { b.items[i].decorated = true }
+}
+
 /// The text just added is a symbol.
 pub fn ItemsBuilder.mark_symbol(mut b: ItemsBuilder) {
     if !b.items.is_empty() { b.items[b.items.len() - 1].symbol = true }
@@ -181,7 +211,7 @@ priv fn ItemsBuilder.add_mark(mut b: ItemsBuilder, kind: InlineKind, c: u32, end
 }
 
 /// Records that the next bytes of the text come from `source`, unless the last origin says so.
-priv fn ItemsBuilder.map(mut b: ItemsBuilder, inside: u64) {
+fn ItemsBuilder.map(mut b: ItemsBuilder, inside: u64) {
     let source = inside + b.base.to_u64()
     let count = b.origins.len()
     if count > 0 {
@@ -222,6 +252,7 @@ pub fn ItemsBuilder.word_break(mut b: ItemsBuilder, box: BoxId, look: u32) { b.a
 
 pub fn ItemsBuilder.block_inside(mut b: ItemsBuilder, box: BoxId, look: u32) {
     b.drop_trailing_space()
+    b.has_blocks = true
     b.add_mark(.BlockInside, OBJECT, .Space, box, look)
 }
 
@@ -447,20 +478,17 @@ priv fn ItemsBuilder.preserved(mut b: ItemsBuilder, source: view str, looks: Loo
     }
 }
 
-priv fn ItemsBuilder.push_text(mut b: ItemsBuilder, source: view str, from: u64, to: u64, transform: nt.style.TextTransform, dotted: bool) {
+fn ItemsBuilder.push_text(mut b: ItemsBuilder, source: view str, from: u64, to: u64, transform: nt.style.TextTransform, dotted: bool) {
     if transform == .None {
         b.text.push_str_range(source, from, to - from)
         return
     }
     let at = from
-    // Capitals go to the first letter of each word. Blink asks ICU for words. This rule agrees with
-    // it on letters, digits and apostrophes.
-    let inside = transform == .Capitalize && at > 0 && is_word_byte(source.byte(at - 1))
+    let words = if transform == .Capitalize { WordStart.before(source, at, b.previous) } else { WordStart.after(0) }
     while at < to {
         let c = std.text.decode_char(source, at)
         let before = b.text.len()
-        let (out, long) = recased(c.c, transform, inside, dotted)
-        inside = is_word_byte(source.byte(at))
+        let (out, long) = recased(c.c, transform, transform == .Capitalize && words.starts(c.c), dotted)
         if long.len() != 0 { b.text.push_str(long) } else { let _ = b.text.push_scalar(out) }
         at += c.len
         if b.text.len() - before != c.len { b.map(at) }
@@ -468,20 +496,111 @@ priv fn ItemsBuilder.push_text(mut b: ItemsBuilder, source: view str, from: u64,
 }
 
 /// A character after `text-transform`. The text is for one that becomes several, and otherwise empty.
-/// `inside` says that a word goes on here.
-@inline pub fn recased(c: u32, transform: nt.style.TextTransform, inside: bool, dotted: bool) -> (u32, str) {
-    let out: u32 = match transform {
-        .Uppercase => nt.text.upper_of(c, dotted)
-        .Lowercase => nt.text.lower_of(c, dotted)
-        .Capitalize => if inside { c } else { nt.text.upper_of(c, dotted) }
-        .None => c
+/// `begins` says that a word starts here.
+@inline pub fn recased(c: u32, transform: nt.style.TextTransform, begins: bool, dotted: bool) -> (u32, str) {
+    match transform {
+        .Uppercase => (nt.text.upper_of(c, dotted), nt.text.special(c))
+        .Lowercase => (nt.text.lower_of(c, dotted), if c == 0x130 && !dotted { "i\u{307}" } else { "" })
+        .Capitalize if begins => (nt.text.title_of(c, dotted), nt.text.special_title(c))
+        _ => (c, "")
     }
-    let long = if transform == .Uppercase { nt.text.special(c) } else if transform == .Lowercase && c == 0x130 && !dotted { "i\u{307}" } else { "" }
-    (out, long)
 }
 
-/// Whether the character that starts with this byte belongs to a word, for `capitalize`.
-@inline pub fn is_word_byte(c: u8) -> bool {
-    let lower = c | 32
-    lower >= 'a' && lower <= 'z' || c >= '0' && c <= '9' || c >= 128 || c == '_' || c == '\''
+/// Finds where words start, for `text-transform: capitalize` (CaseMapType::kTitle in case_map.cc, which
+/// asks ICU for the words). Only a letter can change, so these are the rules that keep a letter with what
+/// is before it.
+priv struct WordStart {
+    /// The last character is part of a word that a letter continues.
+    letter: bool
+    /// The last character is a letter itself.
+    alpha: bool
+    /// The last character continues a word only when a letter follows it, as in `it's`.
+    joined: bool
+    /// The word has only connectors such as `_` so far. Its first letter is still to come.
+    bare: bool
+}
+
+/// After the last character of the text before this one, or 0. Only a letter lets a word go on.
+priv fn WordStart.after(c: u32) -> WordStart {
+    let letter = nt.text.unicode.props(c).is_letter_or_number() && !is_number(c)
+    WordStart { letter, alpha: letter, joined: false, bare: false }
+}
+
+/// The state before byte `at` of `source`. A few characters tell, unless there are many marks.
+priv fn WordStart.before(source: view str, at: u64, previous: u32) -> WordStart {
+    let from = at
+    let steps: u32 = 0
+    while from > 0 && steps < 8 {
+        from -= 1
+        while from > 0 && source.byte(from) & 0xc0 == 0x80 { from -= 1 }
+        steps += 1
+    }
+    let w = WordStart.after(if from == 0 { previous } else { 0 })
+    while from < at {
+        let c = std.text.decode_char(source, from)
+        let _ = w.starts(c.c)
+        from += c.len
+    }
+    w
+}
+
+/// `c` is the first letter of a word. Then moves past it.
+priv fn WordStart.starts(mut w: WordStart, c: u32) -> bool {
+    let go_on = w.letter || w.joined
+    let first = !go_on || w.bare
+    if c < 128 {
+        let lower = c | 32
+        if lower >= 'a' && lower <= 'z' {
+            w = WordStart { letter: true, alpha: true, joined: false, bare: false }
+            return first
+        }
+        let connects = c == '_'
+        w = WordStart {
+            letter: c >= '0' && c <= '9' || connects
+            alpha: false
+            joined: w.alpha && (c == '\'' || c == '.')
+            bare: connects && first
+        }
+        return false
+    }
+    if joins(c) { return false }
+    let p = nt.text.unicode.props(c)
+    // ICU looks for the words of Chinese, Japanese and Korean by itself, so Latin letters start anew.
+    let script = nt.text.unicode.script_at(p.script_list(), 0)
+    let apart = script == nt.text.unicode.SCRIPT_HAN || script == nt.text.unicode.SCRIPT_HIRAGANA
+        || script == nt.text.unicode.SCRIPT_KATAKANA || c >= 0xac00 && c <= 0xd7a3
+    // The letters in circles are symbols.
+    let is_letter = !apart && (p.is_letter_or_number() && !is_number(c) || c >= 0x24b6 && c <= 0x24e9)
+    // MidLetter and MidNumLet of WordBreakProperty.txt.
+    let middle = match c {
+        0xb7 | 0x387 | 0x55f | 0x5f4 | 0x2018 | 0x2019 | 0x2024 | 0x2027 | 0xfe13 | 0xfe52 | 0xff07 | 0xff0e => true
+        _ => false
+    }
+    // ExtendNumLet.
+    let connects = match c {
+        0x202f | 0x203f | 0x2040 | 0x2054 | 0xfe33 | 0xfe34 | 0xfe4d | 0xfe4e | 0xfe4f | 0xff3f => true
+        _ => false
+    }
+    w = WordStart {
+        letter: is_letter || connects || p.line_break() == nt.text.unicode.LB_NUMERIC
+        alpha: is_letter
+        joined: w.alpha && middle
+        bare: connects && first
+    }
+    is_letter && first
+}
+
+/// Digits, and numbers such as `²` and `½`.
+priv fn is_number(c: u32) -> bool {
+    c >= '0' && c <= '9' || c == 0xb2 || c == 0xb3 || c == 0xb9 || c >= 0xbc && c <= 0xbe
+        || c >= 0x2070 && c <= 0x2089 && c != 0x2071 && c != 0x207f || c >= 0x2150 && c <= 0x2189
+        || c >= 0x2460 && c <= 0x249b || c >= 0x2776 && c <= 0x2793
+        || c >= 128 && nt.text.unicode.props(c).line_break() == nt.text.unicode.LB_NUMERIC
+}
+
+/// Marks and invisible characters belong to what is before them (rule WB4).
+priv fn joins(c: u32) -> bool {
+    if c < 0xad || c == 0x200b || c == 0xa0 { return false }
+    let p = nt.text.unicode.props(c)
+    p.is_mark() || p.is_default_ignorable()
 }
