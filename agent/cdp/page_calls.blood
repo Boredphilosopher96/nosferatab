@@ -31,6 +31,8 @@ priv fn milestone(t: Tab, m: Milestone) -> str {
     "{\"frameId\":\"${t.id}\",\"loaderId\":\"${loader_of(t, t.document)}\",\"name\":\"${name_text(m.name)}\",\"timestamp\":${m.at}}"
 }
 
+priv fn is_for_v8(method: view str) -> bool { ["Runtime.", "Debugger.", "Profiler.", "HeapProfiler.", "Console."].any({ d => method.starts_with(d) }) }
+
 fn Server.page_call(mut s: Server, link: u32, i: u64, r: Request, bytes: [u8]) -> Reply fails { Refusal } {
     let page = s.sessions[i].page
     let .Some(t) = s.tab_at(page) else { fail refuse_with("Target closed") }
@@ -38,7 +40,7 @@ fn Server.page_call(mut s: Server, link: u32, i: u64, r: Request, bytes: [u8]) -
     match r.method {
         // Pages never wait, because nothing runs in them before the driver navigates.
         "Runtime.runIfWaitingForDebugger" => ok()
-        m if m.starts_with("Runtime.") || m.starts_with("Debugger.") || m.starts_with("Profiler.") || m.starts_with("HeapProfiler.") || m.starts_with("Console.") => {
+        m if is_for_v8(m) => {
             // V8 answers these itself, under the driver's own id.
             let number = s.sessions[i].number
             s.ask(r, link, page, .Inspect { session: number, message: std.text.from_utf8_slice(bytes) ?? "" }, .Inspected)
@@ -178,7 +180,13 @@ fn Server.page_call(mut s: Server, link: u32, i: u64, r: Request, bytes: [u8]) -
         "Input.setInterceptDrags" => ok()
         // Pages always behave as if focused.
         "Emulation.setFocusEmulationEnabled" => ok()
-        "Emulation.setTouchEmulationEnabled" => if flag_or(p, "enabled", false)? { fail refuse_with("Touch input is not supported yet") } else { ok() }
+        // InspectorEmulationAgent::setTouchEmulationEnabled. Input.dispatchTouchEvent is still missing.
+        "Emulation.setTouchEmulationEnabled" => {
+            let points = number_or(p, "maxTouchPoints", 1.0)?
+            if points < 1.0 { fail refuse_with("Touch points must be greater than 0") }
+            s.ask(r, link, page, .Touch { points: if flag_or(p, "enabled", false)? { std.num.min(points, 16.0).to_u32() } else { 0 } }, .Empty)
+            .Later
+        }
         "Emulation.setScriptExecutionDisabled" => if flag_or(p, "value", false)? { fail refuse_with("Pages without JavaScript are not supported yet") } else { ok() }
 
         "DOM.enable" | "DOM.disable" => ok()
@@ -522,14 +530,19 @@ pub fn Server.event(mut s: Server, move e: nt.proto.Event) {
         .Inspected { session, message } => {
             for i in 0..s.sessions.len() {
                 if s.sessions[i].number != session { continue }
-                if message.starts_with("{\"method\":\"Runtime.executionContextCreated\"") { s.learn_world(e.page, message) }
+                let in_page = s.sessions[i].worker == 0
+                if in_page && message.starts_with("{\"method\":\"Runtime.executionContextCreated\"") { s.learn_world(e.page, message) }
                 let out = std.bytes.Bytes.new()
-                write_inspected(mut out, s.sessions[i].id, message, id)
+                write_inspected(mut out, s.sessions[i].id, message, if in_page { id } else { "" })
                 s.send(s.sessions[i].link, move out)
                 return
             }
         }
+        .WorkerOpened { worker, parent, url, waits } => s.worker_opened(t, worker, parent, url, waits)
+        .WorkerReady { worker } => { if s.worker_at(e.page, worker) is .Some(w) { s.worker_ready(w) } }
+        .WorkerClosed { worker } => { if s.worker_at(e.page, worker) is .Some(w) { s.drop_worker(w) } }
         .Crashed { .. } => {
+            s.drop_workers(e.page)
             for i in 0..s.sessions.len() { if s.sessions[i].page == e.page { s.emit(i, "Inspector.targetCrashed", "{}") } }
         }
     }

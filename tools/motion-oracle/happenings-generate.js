@@ -1,11 +1,11 @@
 // Asks real Chromium which events transitions and animations send, and writes them as Blood data.
-// Run from the repository root with Playwright's Chromium: node tools/motion-oracle/happenings-generate.js
-const { chromium } = require('playwright');
+// Run from the repository root with Playwright installed: node tools/motion-oracle/happenings-generate.js
+const { launch } = require('../pinned.js');
 const fs = require('fs');
 const scenes = require('./happenings.js');
 const q = s => '"' + s.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\$/g, '$$$$') + '"';
 (async () => {
-  const browser = await chromium.launch();
+  const browser = await launch();
   const rows = await Promise.all(scenes.map(async ({ html, steps }) => {
     const page = await (await browser.newContext()).newPage();
     await page.setContent('<!doctype html><body>' + html);
