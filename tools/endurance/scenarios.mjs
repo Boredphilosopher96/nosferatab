@@ -99,7 +99,7 @@ export const scenarios = {
   screenshot: stay('', async (p, i) => { await p.run(`document.body.style.paddingTop = '${i % 50}px'`); await shot(p); }),
   // V8 keeps what it told a client of until the client lets go, in Chromium too.
   console: stay('', async (p, i) => { await p.run(`for (let i = 0; i < 20; i++) console.log("message ${i}", i, { a: i }, document.body); 1`); await letGo(p, i); }),
-  exceptions: stay('', async (p, i) => { await letGo(p, i); await p.send('Runtime.evaluate', { expression: `setTimeout(() => { throw new Error('late ${i}') }); Promise.reject(new Error('r${i}')); null.x${i}` }); await p.run('new Promise(r => setTimeout(r))'); }),
+  exceptions: stay('', async (p, i) => { await letGo(p, i); await p.send('Runtime.evaluate', { objectGroup: 'console', expression: `setTimeout(() => { throw new Error('late ${i}') }); Promise.reject(new Error('r${i}')); null.x${i}` }); await p.run('new Promise(r => setTimeout(r))'); }),
   'object handles': stay('', async (p, i) => {
     const { result } = await p.send('Runtime.evaluate', { expression: 'document.querySelector("ul")', objectGroup: 'g' });
     await p.send('DOM.describeNode', { objectId: result.objectId });
