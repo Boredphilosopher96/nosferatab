@@ -53,17 +53,19 @@ struct File {
   SkISize size;  // after the origin is applied
   uint64_t digest;
   uint32_t number;  // names it in the cache of pixels, where pages share it
+  SkISize own_size() const { return SkEncodedOriginSwapsWidthHeight(origin) ? SkISize{size.height(), size.width()} : size; }
 };
 struct Key {
   uint32_t id;  // an image, or the number of its file in the cache
   SkIRect part;
   int level;  // each one halves the size
+  bool upright = false;  // turned as the file says, instead of as it is stored
   bool operator==(const Key &) const = default;
 };
 struct Hash {
   size_t operator()(const Key &k) const {
     uint64_t h = k.id;
-    for (int v : {k.part.fLeft, k.part.fTop, k.part.fRight, k.part.fBottom, k.level}) h = (h ^ uint32_t(v)) * 0x9e3779b97f4a7c15, h ^= h >> 32;
+    for (int v : {k.part.fLeft, k.part.fTop, k.part.fRight, k.part.fBottom, k.level * 2 + k.upright}) h = (h ^ uint32_t(v)) * 0x9e3779b97f4a7c15, h ^= h >> 32;
     return size_t(h);
   }
 };
@@ -162,7 +164,7 @@ SkSamplingOptions sampler(uint32_t sampling) {
 }
 
 // All pixels of a file, or `level` of them where the decoder itself can scale.
-std::optional<SkBitmap> decode(const File &file, int level) {
+std::optional<SkBitmap> decode(const File &file, int level, bool upright) {
   std::unique_ptr<SkCodec> codec = codec_of(file.bytes);
   if (!codec) return {};
   SkISize size = at_level(codec->dimensions(), level);
@@ -172,7 +174,7 @@ std::optional<SkBitmap> decode(const File &file, int level) {
   SkCodec::Result r = codec->getPixels(b.pixmap());
   // What a damaged file gave before the damage is shown.
   if (r != SkCodec::kSuccess && r != SkCodec::kIncompleteInput && r != SkCodec::kErrorInInput) return {};
-  if (file.origin == kTopLeft_SkEncodedOrigin) return b;
+  if (!upright || file.origin == kTopLeft_SkEncodedOrigin) return b;
   SkBitmap turned;
   if (!allocate(turned, SkEncodedOriginSwapsWidthHeight(file.origin) ? SkISize{size.height(), size.width()} : size, b.alphaType())) return {};
   if (!SkPixmapUtils::Orient(turned.pixmap(), b.pixmap(), file.origin)) return {};
@@ -181,12 +183,12 @@ std::optional<SkBitmap> decode(const File &file, int level) {
 
 // Decodes and scales in one go, a row at a time. Null where the format can't, such as WebP and
 // interlaced PNG.
-sk_sp<SkImage> shrink(const File &file, SkISize to) {
+sk_sp<SkImage> shrink(const File &file, SkISize to, bool upright) {
   std::unique_ptr<SkCodec> codec = codec_of(file.bytes);
   if (!codec) return nullptr;
   SkISize size = codec->dimensions();
   SkImageInfo info = pixel_info(size.width(), size.height()).makeAlphaType(codec->getInfo().alphaType() == kOpaque_SkAlphaType ? kOpaque_SkAlphaType : kPremul_SkAlphaType);
-  Halves halves(size, times_to_halve(file.size, to));
+  Halves halves(size, times_to_halve(upright ? file.size : size, to));
   // As for whole images, a small file must not make the page wait for pixels without end.
   if (halves.size == size || info.computeMinByteSize() > kLargest) return nullptr;
   if (codec->startScanlineDecode(info) != SkCodec::kSuccess || codec->getScanlineOrder() != SkCodec::kTopDown_SkScanlineOrder) return nullptr;
@@ -198,7 +200,7 @@ sk_sp<SkImage> shrink(const File &file, SkISize to) {
     codec->getScanlines(row.data(), 1, row.size() * 4);
     done += halves.take(row.data(), small.getAddr32(0, done));
   }
-  if (file.origin != kTopLeft_SkEncodedOrigin) {
+  if (upright && file.origin != kTopLeft_SkEncodedOrigin) {
     SkISize s = halves.size;
     if (!allocate(turned, SkEncodedOriginSwapsWidthHeight(file.origin) ? SkISize{s.height(), s.width()} : s, small.alphaType())) return nullptr;
     if (!SkPixmapUtils::Orient(turned.pixmap(), small.pixmap(), file.origin)) return nullptr;
@@ -212,15 +214,16 @@ sk_sp<SkImage> pixels_of(Key key, bool ahead = false);
 
 // SoftwareImageDecodeCache::DecodeImageIfNecessary.
 sk_sp<SkImage> make(const File &file, const Key &key) {
-  SkIRect all = SkIRect::MakeSize(file.size);
+  SkISize size = key.upright ? file.size : file.own_size();
+  SkIRect all = SkIRect::MakeSize(size);
   bool whole = key.part == all;
   if (key.level == 0 && whole) {
-    auto b = decode(file, 0);
+    auto b = decode(file, 0, key.upright);
     return b ? finished(*b) : nullptr;
   }
   if (whole) {
-    if (auto b = decode(file, key.level)) return finished(*b);
-    if (auto small = shrink(file, at_level(file.size, key.level))) return small;
+    if (auto b = decode(file, key.level, key.upright)) return finished(*b);
+    if (auto small = shrink(file, at_level(size, key.level), key.upright)) return small;
   }
   // Other parts of the same image probably follow, so then all of it is worth keeping.
   sk_sp<SkImage> kept;
@@ -230,13 +233,13 @@ sk_sp<SkImage> make(const File &file, const Key &key) {
   static std::mutex large;
   std::unique_lock<std::mutex> turn;
   if (whole) {
-    if (SkImageInfo::MakeN32Premul(file.size).computeMinByteSize() > 8 << 20) turn = std::unique_lock(large);
-    auto b = decode(file, 0);
+    if (SkImageInfo::MakeN32Premul(size).computeMinByteSize() > 8 << 20) turn = std::unique_lock(large);
+    auto b = decode(file, 0, key.upright);
     if (!b) return nullptr;
     alone = std::move(*b);
     from = alone.pixmap();
   } else {
-    kept = pixels_of({key.id, all, 0});
+    kept = pixels_of({key.id, all, 0, key.upright});
     if (!kept || !kept->peekPixels(&from)) return nullptr;
   }
   SkBitmap out;
@@ -356,12 +359,12 @@ struct Ready {
   sk_sp<SkImage> image;
   SkPoint corner;
   SkVector scale;
-  SkEncodedOrigin turn;
 };
-std::optional<Ready> ready_for(uint32_t id, const SkRect &from, const SkMatrix &to_device, uint32_t sampling, bool tiles, bool ahead = false) {
+std::optional<Ready> ready_for(uint32_t id, const SkRect &from, const SkMatrix &to_device, uint32_t sampling, bool upright, bool ahead = false) {
   SkISize size;
   SkEncodedOrigin turn;
   if (!find(id, &size, &turn)) return {};
+  if (!upright && SkEncodedOriginSwapsWidthHeight(turn)) size = {size.height(), size.width()};
   SkIRect all = SkIRect::MakeSize(size), part = from.roundOut();
   if (!part.intersect(all)) return {};
   SkSize scale;
@@ -371,47 +374,63 @@ std::optional<Ready> ready_for(uint32_t id, const SkRect &from, const SkMatrix &
   if (target.isEmpty()) return {};
   int level = sampling == 0 || !is_flat ? 0 : level_for(part.size(), target);
   // Tiles of a turned photo are made from a turned copy, which cc doesn't scale.
-  if (tiles && turn != kTopLeft_SkEncodedOrigin) level = 0;
+  if (upright && turn != kTopLeft_SkEncodedOrigin) level = 0;
   if (level == 0) {
-    sk_sp<SkImage> image = pixels_of({id, all, 0}, ahead);
+    sk_sp<SkImage> image = pixels_of({id, all, 0, upright}, ahead);
     if (!image) return {};
-    return Ready{std::move(image), {0, 0}, {1, 1}, turn};
+    return Ready{std::move(image), {0, 0}, {1, 1}};
   }
-  sk_sp<SkImage> image = pixels_of({id, part, level}, ahead);
+  sk_sp<SkImage> image = pixels_of({id, part, level, upright}, ahead);
   if (!image) return {};
   SkVector to_copy = {float(image->width()) / float(part.width()), float(image->height()) / float(part.height())};
-  return Ready{std::move(image), {float(part.x()), float(part.y())}, to_copy, turn};
+  return Ready{std::move(image), {float(part.x()), float(part.y())}, to_copy};
+}
+
+// Chromium draws some shaders with floats. A limit that changes nothing keeps Skia from its older code,
+// which blends with 4 bits. Measured on x86-64 Linux; Chromium on an ARM64 Mac uses the older code here
+// too (07-paint/border-image). Which of the two differences matters isn't known.
+[[maybe_unused]] sk_sp<SkShader> in_floats(sk_sp<SkShader> s) {
+  constexpr float kFar = 1 << 20;
+  return SkShaders::CoordClamp(std::move(s), SkRect::MakeLTRB(-kFar, -kFar, kFar, kFar));
 }
 
 // Fills `shape` with an image that `local` places.
-void fill_with(SkCanvas &canvas, const SkRRect &shape, const SkPixmap &from, const SkImage &image, const SkMatrix &local, SkTileMode across, SkTileMode down, SkEncodedOrigin turn, bool blends) {
+void fill_with(SkCanvas &canvas, const SkRRect &shape, const SkImage &image, const SkMatrix &local, SkTileMode across, SkTileMode down, bool blends) {
   SkPaint paint;
   paint.setAntiAlias(true);
-  SkMatrix ctm = canvas.getTotalMatrix(), back;
-  SkIRect area = ctm.mapRect(shape.rect()).roundOut();
-  if (!area.intersect(canvas.getDeviceClipBounds())) return;
-  sk_sp<SkImage> ready;
-  if (across == down && ctm.isScaleTranslate() && ctm.invert(&back)) ready = sampled(from, SkMatrix::Concat(ctm, local), area, drawing_corner, turn, blends, across == SkTileMode::kRepeat);
-  if (ready) {
-    back.preTranslate(float(area.left()), float(area.top()));
-    paint.setShader(ready->makeShader(SkSamplingOptions(SkFilterMode::kNearest), back));
-  } else {
-    paint.setShader(image.makeShader(across, down, sampler(blends), local));
-  }
+  paint.setShader(image.makeShader(across, down, sampler(blends), local));
   if (paint.getShader()) canvas.drawRRect(shape, paint);
+}
+
+// BitmapImage::Draw turns a photo while it draws. Gives the parts of the stored image and of the turned
+// canvas that belong to `from` and `to`.
+SkMatrix turned(SkEncodedOrigin turn, SkISize size, SkRect *from, SkRect *to) {
+  if (turn == kTopLeft_SkEncodedOrigin) return SkMatrix::I();
+  if (auto back = SkEncodedOriginToMatrix(turn, size.width(), size.height()).invert()) *from = back->mapRect(*from);
+  SkMatrix m = SkMatrix::Translate(to->left(), to->top());
+  // Of sizes that need not be whole, as ImageOrientation::TransformFromDefault.
+  SkMatrix unit = SkEncodedOriginToMatrix(turn, 0, 0);
+  SkRect r = unit.mapRect(SkEncodedOriginSwapsWidthHeight(turn) ? SkRect::MakeWH(to->height(), to->width()) : SkRect::MakeWH(to->width(), to->height()));
+  m.preTranslate(-r.left(), -r.top());
+  m.preConcat(unit);
+  *to = SkEncodedOriginSwapsWidthHeight(turn) ? SkRect::MakeWH(to->height(), to->width()) : SkRect::MakeWH(to->width(), to->height());
+  return m;
 }
 
 }  // namespace
 
-thread_local SkIPoint drawing_corner;
-
 sk_sp<SkImage> picture_of(uint32_t id) {
   SkISize size;
   SkEncodedOrigin turn;
-  return find(id, &size, &turn) ? pixels_of({id, SkIRect::MakeSize(size), 0}) : nullptr;
+  return find(id, &size, &turn) ? pixels_of({id, SkIRect::MakeSize(size), 0, true}) : nullptr;
 }
 void prepare_image(SkCanvas &canvas, uint32_t id, const SkRect &from, const SkRect &to, uint32_t sampling) {
-  if (!canvas.quickReject(to)) ready_for(id, from, SkMatrix::Concat(canvas.getTotalMatrix(), SkMatrix::RectToRect(from, to)), sampling, false, true);
+  SkISize size;
+  SkEncodedOrigin turn;
+  if (canvas.quickReject(to) || !find(id, &size, &turn)) return;
+  SkRect source = from, target = to;
+  SkMatrix m = SkMatrix::Concat(canvas.getTotalMatrix(), turned(turn, size, &source, &target));
+  ready_for(id, source, SkMatrix::Concat(m, SkMatrix::RectToRect(source, target)), sampling, false, true);
 }
 void prepare_image_tiles(SkCanvas &canvas, uint32_t id, uint32_t sampling, const SkRRect &target, SkPoint first, SkVector scale, SkVector room, const SkRect &part) {
   if (canvas.quickReject(target.rect()) || !(scale.x() > 0) || !(scale.y() > 0)) return;
@@ -423,34 +442,24 @@ void prepare_image_tiles(SkCanvas &canvas, uint32_t id, uint32_t sampling, const
 }
 
 // As cc's DrawImageRectOp::RasterWithFlags.
-void draw_image(SkCanvas &canvas, uint32_t id, const SkRect &from, const SkRect &to, uint32_t sampling) {
+void draw_image(SkCanvas &canvas, uint32_t id, const SkRect &from, const SkRect &to, uint32_t sampling, const SkPaint *paint) {
   if (is_canvas(id)) {
     // Chromium scales canvases without alpha with exact weights, and others as images.
     sk_sp<SkImage> image = nt_sk_canvas_image(id);
     if (image && image->isOpaque()) return canvas.drawImageRect(image, from, to, sampler(sampling != 0), nullptr, SkCanvas::kFast_SrcRectConstraint);
   }
-  auto r = ready_for(id, from, SkMatrix::Concat(canvas.getTotalMatrix(), SkMatrix::RectToRect(from, to)), sampling, false);
+  SkISize size;
+  SkEncodedOrigin turn;
+  if (!find(id, &size, &turn)) return;
+  SkRect part = from, target = to;
+  SkAutoCanvasRestore restore(&canvas, true);
+  canvas.concat(turned(turn, size, &part, &target));
+  auto r = ready_for(id, part, SkMatrix::Concat(canvas.getTotalMatrix(), SkMatrix::RectToRect(part, target)), sampling, false);
   if (!r) return;
-  SkRect source = SkRect::MakeXYWH((from.x() - r->corner.x()) * r->scale.x(), (from.y() - r->corner.y()) * r->scale.y(), from.width() * r->scale.x(), from.height() * r->scale.y());
-  // As SkBitmapDevice::drawImageRect: a part of an image must not blend with the pixels around it.
-  SkMatrix local = SkMatrix::RectToRect(source, to);
-  SkRect seen = source, target = to;
-  if (!r->image->bounds().contains(source.roundOut())) {
-    if (!seen.intersect(SkRect::Make(r->image->bounds()))) return;
-    target = local.mapRect(seen);
-  }
-  SkIRect part = seen.roundOut();
-  sk_sp<SkImage> image = r->image;
-  SkPixmap pixels;
-  if (!image->peekPixels(&pixels)) return;
-  if (part != image->bounds()) {
-    if (!pixels.extractSubset(&pixels, part)) return;
-    // The pixels belong to `r`, which outlives the drawing.
-    image = SkImages::RasterFromPixmap(pixels, nullptr, nullptr);
-    if (!image) return;
-    local.preTranslate(float(part.left()), float(part.top()));
-  }
-  fill_with(canvas, SkRRect::MakeRect(target), pixels, *image, local, SkTileMode::kClamp, SkTileMode::kClamp, r->turn, sampling != 0);
+  SkRect source = SkRect::MakeXYWH((part.x() - r->corner.x()) * r->scale.x(), (part.y() - r->corner.y()) * r->scale.y(), part.width() * r->scale.x(), part.height() * r->scale.y());
+  SkPaint plain;
+  plain.setAntiAlias(true);
+  canvas.drawImageRect(r->image, source, target, sampler(sampling != 0), paint ? paint : &plain, SkCanvas::kStrict_SrcRectConstraint);
 }
 
 // As Image::DrawPattern.
@@ -471,14 +480,13 @@ void draw_image_tiles(SkCanvas &canvas, uint32_t id, uint32_t sampling, const Sk
     auto r = ready_for(id, whole, SkMatrix::Concat(canvas.getTotalMatrix(), local), sampling, true);
     if (!r) return;
     local.preScale(1 / r->scale.x(), 1 / r->scale.y());
-    SkPixmap pixels;
-    if (r->image->peekPixels(&pixels)) fill_with(canvas, target, pixels, *r->image, local, across, down, kTopLeft_SkEncodedOrigin, sampling != 0);
+    fill_with(canvas, target, *r->image, local, across, down, sampling != 0);
     return;
   }
   SkPaint paint;
   paint.setAntiAlias(true);
   // One copy is recorded, with the room up to the next one.
-  sk_sp<SkImage> image = pixels_of({id, SkIRect::MakeSize(size), 0});
+  sk_sp<SkImage> image = pixels_of({id, SkIRect::MakeSize(size), 0, true});
   if (!image) return;
   // A recording keeps the image itself instead of a decoded copy, and then blends two smaller sizes.
   SkSamplingOptions how = sampler(sampling);
@@ -488,9 +496,23 @@ void draw_image_tiles(SkCanvas &canvas, uint32_t id, uint32_t sampling, const Sk
   }
   SkRect tile = SkRect::MakeWH(whole.width() + room.x() / scale.x(), whole.height() + room.y() / scale.y());
   SkPictureRecorder recorder;
-  recorder.beginRecording(tile)->drawImageRect(image.get(), whole, SkRect::MakeWH(whole.width(), whole.height()), how, &paint, is_whole ? SkCanvas::kFast_SrcRectConstraint : SkCanvas::kStrict_SrcRectConstraint);
+  SkCanvas *one = recorder.beginRecording(tile);
+  if (is_whole) {
+    one->drawImageRect(image.get(), whole, SkRect::MakeWH(whole.width(), whole.height()), how, &paint, SkCanvas::kFast_SrcRectConstraint);
+  } else {
+    // Without the pixels around the part. The bitmaps share those of the image.
+    SkBitmap all, alone;
+    if (!image->asLegacyBitmap(&all) || !all.extractSubset(&alone, whole.round())) return;
+    alone.setImmutable();
+    paint.setShader(alone.asImage()->makeShader(SkTileMode::kClamp, SkTileMode::kClamp, how));
+    one->drawRect(SkRect::MakeWH(whole.width(), whole.height()), paint);
+  }
   paint.setShader(recorder.finishRecordingAsPicture()->makeShader(across, down, SkFilterMode::kLinear, &local, &tile));
-  if (paint.getShader()) canvas.drawRRect(target, paint);
+  if (!paint.getShader()) return;
+#if !defined(__aarch64__)
+  paint.setShader(in_floats(paint.refShader()));
+#endif
+  canvas.drawRRect(target, paint);
 }
 
 extern "C" {
