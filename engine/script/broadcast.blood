@@ -1,0 +1,195 @@
+/// `BroadcastChannel`. Pages and workers of one origin hear each other through the [[Air]], also from
+/// thread to thread. After Blink's modules/broadcastchannel/broadcast_channel.cc.
+namespace nt.script
+
+const NEW_BROADCAST: u32 = 0x5e40
+const BROADCAST_NAME: u32 = 0x5e41
+const BROADCAST: u32 = 0x5e42
+const CLOSE_BROADCAST: u32 = 0x5e43
+
+/// Who listens to what. The pages of a thread and all of their workers share one.
+@derive(Copy, Eq, Show)
+pub struct Air { pub raw: u64 }
+
+/// Channels that hear each other, in the order in which they were made.
+priv struct Frequency { place: str, name: str, ears: Vec<(Inbox, u32)> }
+
+priv struct AirSlot { all: Vec<Frequency> }
+
+priv const AIR_KEY: std.hot.BoxKey<AirSlot> = std.hot.box_key<AirSlot>()
+
+fn Air.open() -> Air { Air { raw: std.hot.box_new_shared(AirSlot { all: [] }) } }
+fn Air.close(a: Air) { let _ = std.hot.try_box_drop<AirSlot>(a.raw) }
+
+priv fn Air.tune(a: Air, place: view str, name: view str, inbox: Inbox, id: u32) {
+    let _ = with_shared(a.raw, AIR_KEY) { mut s =>
+        match s.all.find_index({ f => f.place == place && f.name == name }) {
+            .Some(i) => s.all[i].ears.push((inbox, id))
+            .None => s.all.push(Frequency { place: place.to_owned(), name: name.to_owned(), ears: [(inbox, id)] })
+        }
+    }
+}
+
+/// `None` for all channels of an inbox.
+priv fn Air.leave(a: Air, inbox: Inbox, id: Option<u32>) {
+    let _ = with_shared(a.raw, AIR_KEY) { mut s =>
+        for f in mut s.all { f.ears.retain({ e => e.0 != inbox || id.is_some() && id != .Some(e.1) }) }
+        s.all.retain({ f => !f.ears.is_empty() })
+    }
+}
+
+/// How many hear this channel.
+priv fn Air.count(a: Air, place: view str, name: view str, inbox: Inbox, id: u32) -> u64 {
+    with_shared(a.raw, AIR_KEY) { mut s =>
+        let .Some(i) = s.all.find_index({ f => f.place == place && f.name == name }) else { return 0u64 }
+        s.all[i].ears.len() - (if s.all[i].ears.contains((inbox, id)) { 1u64 } else { 0u64 })
+    } ?? 0
+}
+
+/// Hands out one message to each, and gives back what is left with those for the sender's own host. The
+/// others get theirs while the air is held, so that none comes after [[Air.leave]].
+priv fn Air.send(a: Air, place: view str, name: view str, inbox: Inbox, id: u32, move messages: Vec<Message>, origin: view str) -> (Vec<(u32, Message)>, Vec<Message>) {
+    let left = move messages
+    let own: Vec<(u32, Message)> = []
+    let _ = with_shared(a.raw, AIR_KEY) { mut s =>
+        let .Some(i) = s.all.find_index({ f => f.place == place && f.name == name }) else { return }
+        for e in s.all[i].ears {
+            if e == (inbox, id) { continue }
+            let .Some(message) = (try left.pop()).ok() else { return }
+            if e.0 == inbox { own.push((e.1, message)) } else { e.0.put(.Heard { channel: e.1, message, origin: origin.to_owned() }) }
+        }
+    }
+    (own, left)
+}
+
+/// A `BroadcastChannel` object. Numbers never repeat, because a message can still be on its way to one
+/// that is gone.
+priv struct Broadcaster { id: u32, name: str, is_open: bool, held: Value }
+
+pub struct Broadcasters { priv rows: Vec<Broadcaster>, priv last: u32 }
+
+pub fn Broadcasters.new() -> Broadcasters { Broadcasters { rows: [], last: 0 } }
+priv fn Broadcasters.at(s: Broadcasters, id: u32) -> Option<u64> { s.rows.find_index({ r => r.id == id }) }
+
+/// `None` for a closed one, to which nothing comes any more.
+pub fn Broadcasters.held(s: Broadcasters, id: u32) -> Option<Value> {
+    let i = s.at(id)?
+    if s.rows[i].is_open { .Some(s.rows[i].held) } else { .None }
+}
+pub fn Broadcasters.hold(mut s: Broadcasters, id: u32, v: Value) { if s.at(id) is .Some(i) { s.rows[i].held = v } }
+
+priv fn broadcast_members() -> Vec<Member> {
+    let t: Vec<Member> = [row("", .Constructor, NEW_BROADCAST, "S")]
+    g(mut t, "name", BROADCAST_NAME)
+    m(mut t, "postMessage", "o", BROADCAST)
+    m(mut t, "close", "", CLOSE_BROADCAST)
+    handler_pair(mut t, "message")
+    handler_pair(mut t, "messageerror")
+    t
+}
+
+/// Whose objects this host can meet: those of its origin in its browser context. An origin without a
+/// name is one of its own.
+fn place_of_host(h: Host) -> str {
+    let (net, origin) = h.page.with({ mut p => (p.network().raw, origin_of(p.url)) }) ?? (0, "null")
+    if origin != "null" { return "$net $origin" }
+    "$net null ${(h.with_web({ mut w => w.inbox }) ?? Inbox { raw: 0 }).raw}"
+}
+
+priv fn air_of(h: Host) -> Air { (h.with_web({ mut w => w.workers.hosts }) ?? Hosts { raw: 0 }).air() }
+
+priv fn broadcast_call(c: Call, args: [Arg], text: view str) needs { nt.paint.Raster, Js } {
+    let id = c.this.at
+    match c.op {
+        NEW_BROADCAST => {
+            let name = arg_text(args, 0, text).to_owned()
+            let made = c.host.with_web() { mut w =>
+                w.broadcasters.last += 1
+                let id = w.broadcasters.last
+                w.broadcasters.rows.push(Broadcaster { id, name: name.clone(), is_open: true, held: Value { raw: 0 } })
+                (w.inbox, id)
+            }
+            let .Some((inbox, new)) = made else { return Js.throw_type("Illegal invocation") }
+            air_of(c.host).tune(place_of_host(c.host), name, inbox, new)
+            ret_own(Js.object(c.world, ObjectRef { interface: BROADCAST_CHANNEL, id: new }))
+        }
+        BROADCAST_NAME => {
+            let name = c.host.with_web({ mut w => if w.broadcasters.at(id) is .Some(i) { w.broadcasters.rows[i].name.clone() } else { "" } })
+            Js.ret_text(name ?? "")
+        }
+        BROADCAST => broadcast(c, id, args, text)
+        CLOSE_BROADCAST => close_broadcaster(c.host, id)
+        _ => Js.throw_type("Illegal invocation")
+    }
+}
+
+priv fn broadcast(c: Call, id: u32, args: [Arg], text: view str) needs { nt.paint.Raster, Js } {
+    let found = c.host.with_web() { mut w =>
+        let .Some(i) = w.broadcasters.at(id) else { return Option.None }
+        if !w.broadcasters.rows[i].is_open { return Option.None }
+        Option.Some((w.inbox, w.broadcasters.rows[i].name.clone()))
+    }
+    let .Some(.Some((inbox, name))) = found else { return Js.throw_dom("InvalidStateError", "Channel is closed") }
+    let given = own_arg(arg(args, 0), text)
+    let made = make_message(c, given, Arg.undefined(), .None)
+    Js.drop_value(given)
+    let .Some(message) = made else { return }
+    // After `close()`, nothing that a worker does reaches anyone.
+    if is_worker(c.host) && is_duty_over(c.host) { return drop_messages(c.host, [message]) }
+    let (air, place) = (air_of(c.host), place_of_host(c.host))
+    let origin = c.host.page.with({ mut p => shown_origin(p.url) }) ?? "null"
+    let all = copies_of(c.host, message, air.count(place, name, inbox, id))
+    let (own, left) = air.send(place, name, inbox, id, all, origin)
+    for (channel, m) in move own { queue(c.host, .Web { job: .Letter { letter: .Heard { channel, message: m, origin: origin.clone() } } }) }
+    drop_messages(c.host, left)
+}
+
+/// As many messages as asked for, all like this one, which has no ports. One with an
+/// `ImageBitmap` can't be copied yet, so only one channel gets it.
+priv fn copies_of(h: Host, move message: Message, count: u64) -> Vec<Message> needs { Js } {
+    let out: Vec<Message> = []
+    if count == 0 {
+        drop_messages(h, [message])
+        return out
+    }
+    if count > 1 {
+        let (bytes, blobs): (Vec<u8>, Vec<u8>) = ([], [])
+        let can_copy = Js.packet_bytes(message.packet, mut bytes) && match message.blobs { .Some(p) => Js.packet_bytes(p, mut blobs), .None => true }
+        if can_copy {
+            for _ in 1..count { out.push(Message { packet: Js.packet_of(bytes), moved: [], given: 0, blobs: if message.blobs.is_some() { .Some(Js.packet_of(blobs)) } else { .None } }) }
+        }
+    }
+    out.push(message)
+    out
+}
+
+priv fn hear_broadcast(h: Host, channel: u32, move message: Message, origin: view str) needs { Js } {
+    let is_open = h.with_web({ mut w => if w.broadcasters.at(channel) is .Some(i) { w.broadcasters.rows[i].is_open } else { false } })
+    if is_open != .Some(true) { return drop_messages(h, [message]) }
+    fire_message(h, .Object { object: ObjectRef { interface: BROADCAST_CHANNEL, id: channel } }, message, origin, false)
+}
+
+priv fn close_broadcaster(h: Host, id: u32) needs { Js } {
+    let found = h.with_web() { mut w =>
+        let .Some(i) = w.broadcasters.at(id) else { return Option.None }
+        if !std.mem.replace(mut w.broadcasters.rows[i].is_open, false) { return Option.None }
+        Option.Some((w.inbox, std.mem.replace(mut w.broadcasters.rows[i].held, Value { raw: 0 })))
+    }
+    let .Some(.Some((inbox, held))) = found else { return }
+    air_of(h).leave(inbox, .Some(id))
+    if held.raw != 0 { Js.drop_value(held) }
+}
+
+/// The wrapper is gone, and with it the channel.
+priv fn free_broadcaster(h: Host, id: u32) needs { Js } {
+    close_broadcaster(h, id)
+    let _ = h.with_web({ mut w => w.broadcasters.rows.retain({ r => r.id != id }) })
+}
+
+/// Before a host closes: from now on it hears nothing, and what it has not read is dropped.
+fn close_broadcasters(h: Host) needs { Js } {
+    let .Some((rows, inbox)) = h.with_web({ mut w => (std.mem.take(mut w.broadcasters.rows), w.inbox) }) else { return }
+    if rows.is_empty() { return }
+    if rows.any({ r => r.is_open }) { air_of(h).leave(inbox, .None) }
+    for r in rows { if r.held.raw != 0 { Js.drop_value(r.held) } }
+}

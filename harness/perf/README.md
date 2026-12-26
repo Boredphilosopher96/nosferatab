@@ -84,10 +84,15 @@ node harness/perf/video.mjs --browser out/nosferatab --only memory    # or laten
 
 ## Cost on shared machines
 
-Times on a CI runner mean nothing, but instruction counts repeat within 0.1%. `cost.mjs` counts them for
-`nosferatab capture` in two release builds and shows the change:
+**Did a change make us slower?** Times on a CI runner can't tell, but instruction counts repeat, mostly within
+0.5%. `cost.mjs` counts them and compares them with `expected-cost.json`. It needs Linux and valgrind, and takes
+about 2 minutes on 4 cores:
 
 ```sh
+tools/build.sh                                                        # the counts are for this build
+node harness/perf/cost.mjs --browser out/nosferatab                   # fails when something costs too much more
+node harness/perf/cost.mjs --browser out/nosferatab --update          # writes the file, in about 4 minutes
+node harness/perf/cost.mjs --browser out/nosferatab --only page --raw # one group, and every single count
 node harness/perf/cost.mjs --base old/nosferatab --head out/nosferatab
 ```
 
@@ -98,5 +103,30 @@ answers. With a limit it fails, so work that slips into every page can't stay un
 node harness/perf/load-cost.mjs out/nosferatab --limit 32
 ```
 
-`cost.mjs` only reports while the engine is still gaining features, because replacing a stand-in with real work
-costs instructions. `--max-growth 5` turns it into a gate.
+| Group | Cases | Limit |
+|---|---|---|
+| `capture` | `nosferatab capture` of four pages, from start to exit | 3% |
+| `page` | Over CDP: open a page, go to a shop, build 5,000 rows, read them, 50 selectors, `innerHTML` of 2,000 rows | 3% |
+| | 100 times `evaluate` | 6% |
+| `react` | Hover a chart and scroll a table of the [dashboard](dashboard), each with a screenshot | 6% |
+
+- **When it fails,** it names each case with both counts. Find what costs more. If it is worth it, run `--update`, commit
+  the file and say why in the pull request.
+- **When a case gets better** by more than its limit, it asks for `--update` too, but doesn't fail. Without that, a later
+  change could take the gain away unseen.
+- **`--update` leaves a case alone** when it moved by less than 1%, so that changes that cost nothing don't rewrite it.
+- **What counts:** all threads of the program, until it has been idle for 0.4 s after the step. So work that
+  is only put off isn't a gain. Before each step the page's garbage is collected, or one step would pay for another.
+- **Each program runs on one processor,** with as many programs at once as there are processors. Its threads then take
+  turns in the same way each time. Without that, reading 5,000 rows varied by 7%, and with it by 0.6%. It also makes the
+  counts the same on 2 cores and on 4. Work that only exists with several processors isn't counted.
+- **Each case counts as the median of 3 runs.** One that is over its limit runs 4 more times before it fails.
+- **Why 6% for some?** V8 collects garbage and compiles when it sees fit, and `serve` has no switch for V8's flags. In
+  every third run or so that adds 6% to hovering, so the React cases count as their lowest run. In `evaluate`, two
+  threads wake each other more or less often.
+- **The React page needs npm packages.** If they can't be installed, a line that starts with `SKIPPED` says so, and the
+  rest still counts.
+- **It counts work, not waiting.** A lock, a slow disk or a cache miss doesn't show. Only the times above show those.
+- **On very slow machines** the React page can fail to load, since the browser stops a script after 15 s. The check says so.
+
+With `--base` and `--head` it compares two programs instead, and only reports. `--max-growth 5` makes it fail.
