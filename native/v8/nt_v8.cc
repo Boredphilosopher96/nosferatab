@@ -3067,13 +3067,20 @@ static v8::ModifyCodeGenerationFromStringsResult code_of(Local<v8::Context> cx, 
 void nt_wake(nt_v8_rt *rt) {
   // V8 begins with half a megabyte for new objects, so a page's own were copied by some small
   // collections before it closed. With 4 MB they are garbage by then. V8 takes the memory as it fills.
-  static const char flags[] = "--min-semi-space-size=4";
+  // Nothing goes straight to the old generation because its like lived long before. An app's data does
+  // until the next update. Once old, dead rows keep the new ones that they point to, and those get old
+  // too. V8 has dropped this by 16.1, so the flag goes at that pin.
+  static const char flags[] = "--min-semi-space-size=4 --no-allocation-site-pretenuring";
   nt_v8_init(reinterpret_cast<const uint8_t *>(flags), sizeof flags - 1, 0);
   v8::Isolate::CreateParams params;
   params.array_buffer_allocator = g_allocator;
   // As in Chromium. V8's own defaults are for small machines: they end a page at 1.4 GB, and collect
   // a heavy one twice as often.
   params.constraints.ConfigureDefaults(uint64_t(sysconf(_SC_PHYS_PAGES)) * uint64_t(sysconf(_SC_PAGESIZE)), 0);
+  // Objects that two updates of a heavy dashboard make, 40 MB, fit in 64 MB for new ones but not in V8's
+  // 32, so they die before they are moved to the old. It grows from 4 MB only while much survives. The
+  // number counts both halves, and large objects as a third.
+  params.constraints.set_max_young_generation_size_in_bytes(size_t(3 * 64) << 20);
   if (rt->heap_limit) params.constraints.ConfigureDefaultsFromHeapSize(0, size_t(rt->heap_limit));
   // Compressed pointers reach 4 GB. The rest is for a script that has to be stopped, see `near_limit`.
   params.constraints.set_max_old_generation_size_in_bytes(std::min(params.constraints.max_old_generation_size_in_bytes(), size_t(3) << 30));
