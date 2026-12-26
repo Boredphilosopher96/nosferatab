@@ -232,6 +232,10 @@ pub struct Session {
     priv settings: Vec<Settings>
     /// Workers with who made them, whose settings are theirs too.
     priv helpers: Vec<(u32, u32)>
+    /// What documents may ask for, where a server said so.
+    priv policies: Vec<(u32, Vec<Policy>)>
+    /// What that kept out, for [[Session.take_breaches]].
+    priv breaches: Vec<(u32, Breach)>
     /// Canceled requests that the network has not been told about.
     priv doomed: Vec<RequestId>
     /// Requests whose bodies shall wait or go on, which the network has not been told either.
@@ -277,7 +281,7 @@ priv const MAX_BLOBS: u64 = 512 << 20
 
 pub fn Session.new() -> Session {
     Session {
-        contexts: [new_context(0)], homes: [], loads: [], sockets: [], mail: [], settings: [], helpers: [], doomed: [], holds: [], next_id: 1, observed: false, notes: []
+        contexts: [new_context(0)], homes: [], loads: [], sockets: [], mail: [], settings: [], helpers: [], policies: [], breaches: [], doomed: [], holds: [], next_id: 1, observed: false, notes: []
         kept: [], kept_bytes: 0, bodies: Bodies.new(), blobs: [], log: std.VecDeque.new(), logged: 0, scopes: [], guarded: [], has_handed: false, letters: [], now: 0.0, wall: 0.0, away: [], home: Caller.none()
     }
 }
@@ -383,6 +387,9 @@ pub fn Session.inherit(mut s: Session, owner: u32, from: u32) {
     s.set_context(owner, s.context_of(from))
 }
 
+/// Puts a line of the browser's own among the notes.
+pub fn Session.say(mut s: Session, owner: u32, move line: Said) { if s.observed { s.notes.push(.Said { owner, line }) } }
+
 /// `owner` is a worker of `of`: its requests count as that one's for drivers, and follow the same settings.
 pub fn Session.help(mut s: Session, owner: u32, of: u32) {
     s.helpers.retain({ h => h.0 != owner })
@@ -415,6 +422,8 @@ pub fn Session.close_owner(mut s: Session, owner: u32) {
     s.cancel_all(owner)
     s.settings.retain({ x => x.owner != owner })
     s.homes.retain({ h => h.0 != owner })
+    s.policies.retain({ x => x.0 != owner })
+    s.breaches.retain({ x => x.0 != owner })
     s.drop_blobs_of(owner)
     s.guard(owner, false)
 }
@@ -450,7 +459,7 @@ priv fn become_file(mut s: Session, i: u64) {
     note_response(mut s, i)
     if s.tells(i) {
         s.notes.push(.Failed {
-            id: s.loads[i].id, owner: s.loads[i].ask.owner, purpose: s.loads[i].ask.purpose, reason: "net::ERR_ABORTED", detail: "", canceled: true, at: s.now
+            id: s.loads[i].id, owner: s.loads[i].ask.owner, purpose: s.loads[i].ask.purpose, url: s.loads[i].url.shown(), by: s.loads[i].ask.by.clone(), reason: "net::ERR_ABORTED", detail: "", canceled: true, at: s.now
         })
     }
     s.loads[i].is_file = true
@@ -478,7 +487,7 @@ priv fn Session.stop(mut s: Session, i: u64) {
     s.loads[i].state = .Done
     if s.tells(i) {
         s.notes.push(.Failed {
-            id: s.loads[i].id, owner: s.loads[i].ask.owner, purpose: s.loads[i].ask.purpose, reason: "net::ERR_ABORTED", detail: "", canceled: true, at: s.now
+            id: s.loads[i].id, owner: s.loads[i].ask.owner, purpose: s.loads[i].ask.purpose, url: s.loads[i].url.shown(), by: s.loads[i].ask.by.clone(), reason: "net::ERR_ABORTED", detail: "", canceled: true, at: s.now
         })
     }
 }
@@ -626,6 +635,7 @@ priv fn answer_data(mut s: Session, i: u64) {
     s.loads[i].started = s.now
     note_sent(mut s, i, [])
     let refused = refusal(s.loads[i].ask, s.loads[i].url)
+    if refused.is_empty() && s.keeps_out(i) { refused = BY_POLICY.clone() }
     if refused.is_empty() { take_local(mut s, i, .Some(load_data(s.loads[i].url))) } else { give_up(mut s, i, move refused, "") }
 }
 
@@ -991,6 +1001,12 @@ priv fn send(mut s: Session, i: u64) needs { Fetcher, std.sys.Fs } {
     if !refused.is_empty() {
         note_sent(mut s, i, [])
         give_up(mut s, i, move refused, "")
+        return
+    }
+    if s.loads[i].state == .New && s.keeps_out(i) {
+        // Chromium asks for `fetch` before there is a request.
+        if s.loads[i].ask.purpose != .Fetch { note_sent(mut s, i, []) }
+        give_up(mut s, i, BY_POLICY.clone(), "")
         return
     }
     if s.loads[i].redirects == 0 && hides_login(s.loads[i].ask, s.loads[i].url) {
@@ -1536,7 +1552,7 @@ priv fn conclude(mut s: Session, i: u64) {
         seal(mut s, id)
         // The document stays.
         let is_empty = s.loads[i].ask.purpose == .Document && match s.loads[i].head { .Some(h) => h.status == 204 || h.status == 205, .None => false }
-        if is_empty { s.notes.push(.Failed { id, owner, purpose: .Document, reason: "net::ERR_ABORTED", detail: "", canceled: true, at: s.now }) } else { s.notes.push(.Finished { id, owner, received, timing, at: s.now }) }
+        if is_empty { s.notes.push(.Failed { id, owner, purpose: .Document, url: "", by: .None, reason: "net::ERR_ABORTED", detail: "", canceled: true, at: s.now }) } else { s.notes.push(.Finished { id, owner, received, timing, at: s.now }) }
     }
     if live {
         s.mail.push(Mail { owner, news: .Ended { id } })
@@ -1649,7 +1665,8 @@ priv fn give_up(mut s: Session, i: u64, move reason: str, detail: str) {
     let owner = s.loads[i].ask.owner
     s.write_log(i, reason, false)
     s.loads[i].state = .Done
-    if s.tells(i) { s.notes.push(.Failed { id, owner, purpose: s.loads[i].ask.purpose, reason: reason.clone(), detail: detail.clone(), canceled: false, at: s.now }) }
+    let is_unsent = reason == BY_POLICY && s.loads[i].ask.purpose == .Fetch
+    if s.tells(i) && !is_unsent { s.notes.push(.Failed { id, owner, purpose: s.loads[i].ask.purpose, url: s.loads[i].url.shown(), by: s.loads[i].ask.by.clone(), reason: reason.clone(), detail: detail.clone(), canceled: false, at: s.now }) }
     s.mail.push(Mail { owner, news: .Failed { id, reason: move reason, detail: detail.clone() } })
 }
 
