@@ -303,6 +303,12 @@ pages while their workers compute, load and start.
 
 Workers that a worker makes share its thread.
 
+**Who hears a worker?** Its uncaught errors always go to the page, for `logs`. What it writes to its console
+costs something only once somebody listens: the page then tells its workers so (`engine/script/ears.blood`),
+and each of them, however deep, sends its lines straight to the page's inbox. A CDP client that attaches to
+workers gets a target and a session of V8's inspector for each, as in Chromium. Protocol messages travel as
+letters, too, and a worker can be held before its first script until the client has set up its session.
+
 ### Frames: pictures, video and live view
 
 **How does video cost no more than drawing?** A full RGBA frame is 3.7 MB at 1280x720, and a recorder
