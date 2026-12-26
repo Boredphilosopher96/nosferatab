@@ -1413,6 +1413,20 @@ uint32_t nt_sk_font_fallback(uint32_t cp, uint32_t base, uint32_t weight, float 
   SkString name, tag = string(locale, locale_len);
   if (auto b = fonts().get(base)) b->face->getFamilyName(&name);
   const char *tags[] = {tag.c_str()};
+#ifndef __APPLE__
+  // font_cache_linux.cc: the regular face of the same family first, then whatever fontconfig has, which isn't
+  // told about the style, then the style that its family has.
+  auto has = [cp](const sk_sp<SkTypeface> &f) { return f && f->unicharToGlyph(SkUnichar(cp)); };
+  bool styled = weight >= 600 || slant != 0;
+  if (sk_sp<SkFontStyleSet> set = system_fonts()->matchFamily(name.c_str()); styled && set->count())
+    if (sk_sp<SkTypeface> f = set->matchStyle(SkFontStyle()); has(f)) return with_style(std::move(f), weight, slant);
+  if (sk_sp<SkTypeface> f = system_fonts()->matchFamilyStyleCharacter(nullptr, SkFontStyle(), tags, locale_len ? 1 : 0, SkUnichar(cp))) {
+    f->getFamilyName(&name);
+    if (sk_sp<SkFontStyleSet> set = system_fonts()->matchFamily(name.c_str()); styled && set->count())
+      if (sk_sp<SkTypeface> own = set->matchStyle(want); has(own)) f = std::move(own);
+    return with_style(std::move(f), weight, slant);
+  }
+#endif
   return with_style(system_fonts()->matchFamilyStyleCharacter(name.isEmpty() ? nullptr : name.c_str(), want, tags, locale_len ? 1 : 0, SkUnichar(cp)), weight, slant);
 }
 static uint64_t key_of(const uint8_t *p, size_t n) { return std::hash<std::string_view>()({reinterpret_cast<const char *>(p), n}); }
