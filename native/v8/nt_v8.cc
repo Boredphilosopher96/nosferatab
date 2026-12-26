@@ -1,6 +1,7 @@
 #include "nt_v8_internal.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <mutex>
@@ -1400,12 +1401,16 @@ nt_v8_rt *nt_v8_rt_new(nt_v8_host host, uint64_t user, uint64_t heap_limit) {
 }  // extern "C"
 
 static void fill_world(nt_v8_rt *rt, World *w);
+// Runtimes that have an isolate, on all threads.
+static std::atomic<size_t> g_isolates{0};
+
 void nt_wake(nt_v8_rt *rt) {
   nt_v8_init(nullptr, 0, 0);
   v8::Isolate::CreateParams params;
   params.array_buffer_allocator = g_allocator;
   if (rt->heap_limit) params.constraints.ConfigureDefaultsFromHeapSize(0, size_t(rt->heap_limit));
   rt->iso = v8::Isolate::New(params);
+  g_isolates++;
   v8::Isolate::Scope is(rt->iso);
   v8::HandleScope hs(rt->iso);
   rt->iso->SetData(0, rt);
@@ -1437,6 +1442,7 @@ void nt_v8_rt_free(nt_v8_rt *rt) {
   if (!iso) return;
   v8__Platform__NotifyIsolateShutdown(g_platform, iso);
   iso->Dispose();
+  g_isolates--;
 }
 void nt_v8_set_user(nt_v8_rt *rt, uint64_t user) { rt->user = user; }
 int32_t nt_v8_pump(nt_v8_rt *rt, int32_t max) {
@@ -1568,6 +1574,9 @@ static size_t heap_size(nt_v8_rt *rt) {
   rt->iso->GetHeapStatistics(&h);
   return h.used_heap_size() + h.external_memory();
 }
+// How much closed worlds may pile up while nobody waits. All isolates together keep to 8 MB, down to 1 MB
+// for each, so that a browser with many threads stays small. Less costs more time than it saves memory.
+static size_t litter_limit() { return std::clamp((size_t(8) << 20) / std::max<size_t>(g_isolates, 1), size_t(1) << 20, size_t(4) << 20); }
 // V8 lets closed worlds pile up to some 50 MB. This collects them once the heap has grown by `most` or
 // doubled, whichever is more, which takes 1 to 3 ms with a few pages open.
 static bool collect_worlds(nt_v8_rt *rt, size_t most) {
@@ -1580,7 +1589,7 @@ static bool collect_worlds(nt_v8_rt *rt, size_t most) {
 int32_t nt_v8_prepare(nt_v8_rt *rt) {
   if (!rt->spare.IsEmpty()) return 0;
   Enter e(rt);
-  if (collect_worlds(rt, 4 << 20)) return 1;
+  if (collect_worlds(rt, litter_limit())) return 1;
   rt->spare.Reset(rt->iso, new_context(rt));
   return 1;
 }
@@ -1676,7 +1685,7 @@ void nt_v8_world_close(nt_v8_rt *rt, uint32_t id) {
   rt->worlds[id].reset();
   // Usually nt_v8_prepare collects, when nobody waits. This is for a program that is never idle.
   rt->litter = true;
-  if (!rt->frame) collect_worlds(rt, 16 << 20);
+  if (!rt->frame) collect_worlds(rt, 4 * litter_limit());
 }
 
 // ---- code
