@@ -76,6 +76,9 @@ struct Method {
   uint32_t required;
   bool rest;
   double constant;
+  bool waits;      // see nt_v8_member
+  uint32_t radii;  // a bit for each argument that throws when it is negative
+  std::vector<v8::CFunction> fast;  // what optimized code calls, which V8 reads from here
   char near;  // which calls the shim answers alone, see near_callback
 };
 // The nodes of a page, which the host lent with its last answer. They stay as they are while the script
@@ -183,6 +186,16 @@ struct nt_v8_packet {
   ~nt_v8_packet();
 };
 
+// Calls that answer nothing, kept until the host has to run anyway: a head, then the arguments, for
+// each. The head is `this`, with the number of arguments in `pad` and the operation in `handle`.
+struct Waiting {
+  static constexpr size_t kArgs = 1024, kText = 16384;
+  World *world = nullptr;
+  size_t count = 0, text_len = 0;
+  std::unique_ptr<nt_v8_arg[]> args;
+  std::unique_ptr<char[]> text;
+};
+
 // What nt_v8_watch.cc knows of a runtime. Other threads read the atomic parts, the watcher's own
 // parts are under its lock.
 struct Watch {
@@ -239,7 +252,9 @@ struct nt_v8_rt {
   nt_v8_pause pause = nullptr;
   std::deque<nt_v8_collection> collections;  // not taken yet, with times of steady_ns
   nt_v8_collection collecting = {};
+  Waiting waiting;
 };
+void nt_send_waiting(nt_v8_rt *);
 
 extern std::atomic<bool> nt_watch_awake;
 void nt_watch_wake();
@@ -266,6 +281,8 @@ struct Enter {
     if (!nt_watch_awake.load(std::memory_order_relaxed)) nt_watch_wake();
   }
   ~Enter() {
+    // The host looks at what scripts did as soon as they are done.
+    if (rt->waiting.count) nt_send_waiting(rt);
     if (--rt->watch.depth) {
       // The scripts further out end as well, or they could call the next one that never does.
       if (rt->watch.stopped) rt->iso->TerminateExecution();

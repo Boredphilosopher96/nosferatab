@@ -387,6 +387,19 @@ class Text {
     size_ += a.len;
   }
 
+  void add_latin1(const char *s, size_t n, nt_v8_arg &a) {
+    if (n * 2 > cap_ - size_) grow(n * 2);
+    a.kind = NT_V8_TEXT;
+    a.at = uint32_t(size_);
+    for (size_t i = 0; i < n; i++) {
+      auto c = static_cast<unsigned char>(s[i]);
+      if (c < 0x80) { data_[size_++] = char(c); continue; }
+      data_[size_++] = char(0xc0 | c >> 6);
+      data_[size_++] = char(0x80 | (c & 0x3f));
+    }
+    a.len = uint32_t(size_) - a.at;
+  }
+
  private:
   void grow(size_t n) {
     size_t cap = std::max(cap_ * 2, size_ + n);
@@ -495,7 +508,7 @@ bool convert(const Method &m, Local<v8::Context> cx, uint32_t i, char letter, Lo
       a.kind = NT_V8_FUNCTION;
       a.handle = lend(rt, v);
       return true;
-    case 'd':
+    case 'd': case 'r':
       a.kind = NT_V8_NUMBER;
       return v->NumberValue(cx).To(&a.number);
     case 'l': {
@@ -520,8 +533,37 @@ struct Borrowed {
   explicit Borrowed(nt_v8_rt *r) : rt(r), base(r->temps.size()) {}
   ~Borrowed() { rt->temps.resize(base); }
 };
+// Keeps a call back unless something about it needs the host now. Says whether it did.
+bool wait(World *w, const Method &m, Local<v8::Object> self, const nt_v8_arg *args, size_t n, const char *text, size_t text_len) {
+  while (n && args[n - 1].kind == NT_V8_UNDEFINED) n--;
+  for (size_t i = 0; i < n; i++) {
+    if (args[i].handle || args[i].kind == NT_V8_NULL) return false;
+    if (m.radii >> i & 1 && args[i].number < 0) return false;
+  }
+  if (text_len > Waiting::kText || n >= Waiting::kArgs) return false;
+  const Identity *who = is_wrapper(self) ? identity(w->rt->iso, self) : nullptr;
+  if (!who) return false;
+  Waiting &q = w->rt->waiting;
+  if (q.count && (q.world != w || q.count + n + 1 > Waiting::kArgs || q.text_len + text_len > Waiting::kText)) nt_send_waiting(w->rt);
+  if (!q.args) {
+    q.args.reset(new nt_v8_arg[Waiting::kArgs]);
+    q.text.reset(new char[Waiting::kText]);
+  }
+  q.world = w;
+  nt_v8_arg *at = &q.args[q.count];
+  *at = {NT_V8_OBJECT, who->id, who->iface + 1, uint32_t(n), 0, m.op};
+  for (size_t i = 0; i < n; i++) {
+    at[i + 1] = args[i];
+    if (args[i].kind == NT_V8_TEXT) at[i + 1].at += uint32_t(q.text_len);
+  }
+  if (text_len) memcpy(&q.text[q.text_len], text, text_len);
+  q.count += n + 1;
+  q.text_len += text_len;
+  return true;
+}
 bool call_host(World *w, const Method *m, uint32_t op, Local<Value> self, v8::ReturnValue<Value> *rv, Local<v8::Object> fresh, uint32_t iface, const nt_v8_arg *args, size_t argc, const Text &text) {
   nt_v8_rt *rt = w->rt;
+  if (rt->waiting.count) nt_send_waiting(rt);
   Frame f{m, w, rv, fresh, iface, false, {}, {}, 0, rt->frame};
   nt_v8_call call{rt, rt->user, w->group->page, w->id, op, {}};
   // V8 has checked the receiver of a member against its interface.
@@ -630,6 +672,7 @@ void called(const Method &m, const v8::FunctionCallbackInfo<Value> &info) {
   Text text;
   for (uint32_t i = 0; i < argc; i++)
     if (char letter = m.args[std::min(i, declared - 1)]; !convert(m, cx, i, letter, letter == 't' ? info.NewTarget() : info[int(i)], text, args.at[i])) return;
+  if (m.waits && wait(w, m, info.This(), args.at, argc, reinterpret_cast<const char *>(text.data()), text.size())) return;
   v8::ReturnValue<Value> rv = info.GetReturnValue();
   if (construct) {
     Interface &k = m.rt->interfaces[m.iface];
@@ -641,6 +684,53 @@ void called(const Method &m, const v8::FunctionCallbackInfo<Value> &info) {
 void member_called(const v8::FunctionCallbackInfo<Value> &info) {
   auto *rt = static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0));
   called(rt->methods[info.Data().As<v8::Uint32>()->Value()], info);
+}
+
+// Optimized code calls these instead of member_called for a call that can wait.
+void put_fast(Text &, nt_v8_arg &a, double v) { a = {NT_V8_NUMBER, 0, 0, 0, v, 0}; }
+void put_fast(Text &, nt_v8_arg &a, bool v) { a = {NT_V8_BOOL, 0, 0, 0, double(v), 0}; }
+void put_fast(Text &text, nt_v8_arg &a, const v8::FastOneByteString &v) {
+  a = {NT_V8_UNDEFINED, 0, 0, 0, 0, 0};
+  text.add_latin1(v.data, v.length, a);
+}
+template <class... A>
+struct Fast {
+  static void call(Local<v8::Object> self, A... values, v8::FastApiCallbackOptions &options) {
+    v8::HandleScope hs(options.isolate);
+    auto *rt = static_cast<nt_v8_rt *>(options.isolate->GetData(0));
+    const Method &m = rt->methods[options.DataV2().template As<Value>().template As<v8::Uint32>()->Value()];
+    auto *w = static_cast<World *>(self->GetAlignedPointerFromEmbedderDataInCreationContext(options.isolate, kWorldSlot, kTag));
+    if (!w) return;
+    constexpr size_t n = sizeof...(A);
+    nt_v8_arg args[n + 1];
+    Text text;
+    size_t i = 0;
+    (put_fast(text, args[i++], values), ...);
+    if (wait(w, m, self, args, n, reinterpret_cast<const char *>(text.data()), text.size())) return;
+    call_host(w, &m, m.op, self, nullptr, {}, 0, args, n, text);  // it throws
+  }
+};
+// By the letters of the arguments, where `d` stands for `r` too.
+struct FastCall { const char *letters; v8::CFunction function; };
+const std::vector<FastCall> &fast_calls() {
+  using d = double;
+  using b = bool;
+  using s = const v8::FastOneByteString &;
+  static const std::vector<FastCall> all = {
+      {"", v8::CFunction::Make(Fast<>::call)}, {"d", v8::CFunction::Make(Fast<d>::call)}, {"dd", v8::CFunction::Make(Fast<d, d>::call)},
+      {"dddd", v8::CFunction::Make(Fast<d, d, d, d>::call)}, {"ddddd", v8::CFunction::Make(Fast<d, d, d, d, d>::call)},
+      {"dddddb", v8::CFunction::Make(Fast<d, d, d, d, d, b>::call)}, {"dddddd", v8::CFunction::Make(Fast<d, d, d, d, d, d>::call)},
+      {"b", v8::CFunction::Make(Fast<b>::call)}, {"S", v8::CFunction::Make(Fast<s>::call)}, {"Sdd", v8::CFunction::Make(Fast<s, d, d>::call)}};
+  return all;
+}
+std::vector<v8::CFunction> fast_forms(const Method &m) {
+  std::vector<v8::CFunction> out;
+  std::string letters = m.args;
+  for (char &c : letters) if (c == 'r') c = 'd'; else if (c == 'o') c = 'S';  // objects take the slow way
+  for (size_t n = m.required; n <= letters.size(); n++)
+    for (const FastCall &f : fast_calls())
+      if (letters.compare(0, n, f.letters) == 0) out.push_back(f.function);
+  return out;
 }
 
 // ---- answers without the host
@@ -1249,11 +1339,12 @@ Local<v8::FunctionTemplate> template_of(nt_v8_rt *rt, size_t iface) {
     }
     Local<v8::Signature> receiver;
     if (m->kind != NT_V8_STATIC) receiver = v8::Signature::New(iso, t);
+    if (m->waits) m->fast = fast_forms(*m);
     Local<v8::Integer> self = v8::Integer::NewFromUnsigned(iso, m->at);
     Local<v8::FunctionTemplate> f = is_window && m->kind == NT_V8_GETTER && is_constant(m->name)
         ? v8::FunctionTemplate::NewWithCache(iso, member_called, constant_key(iso, m->name), self, receiver)
         : local<v8::FunctionTemplate>(v8__FunctionTemplate__New(iso, m->near ? near_callback(m->near) : member_called, raw(self), raw(receiver), int(m->required),
-                                                                v8::ConstructorBehavior::kThrow, v8::SideEffectType::kHasSideEffect, &type_call, m->near == 'T'));
+                                                                v8::ConstructorBehavior::kThrow, v8::SideEffectType::kHasSideEffect, m->near == 'T' ? &type_call : m->fast.data(), m->near == 'T' ? 1 : m->fast.size()));
     if (m->kind == NT_V8_METHOD) { proto->Set(key, f); continue; }
     if (m->kind == NT_V8_STATIC) { t->Set(key, f); continue; }
     // A template keeps only the last definition of a name, so both halves always go together.
@@ -1346,6 +1437,21 @@ bool nt_node_of(const Value *v, nt_v8_node *out) {
 void nt_die(const char *text) {
   fprintf(stderr, "nosferatab: v8 shim misused: %s\n", text);
   abort();
+}
+void nt_send_waiting(nt_v8_rt *rt) {
+  Waiting &q = rt->waiting;
+  size_t n = q.count, text_len = q.text_len;
+  // The host runs no script now, so nothing is added while it reads.
+  q.count = q.text_len = 0;
+  nt_v8_call call{rt, rt->user, q.world->group->page, q.world->id, NT_V8_WAITING, {}};
+  Frame *outer = rt->frame;
+  rt->frame = nullptr;  // nobody waits for an answer
+  rt->loan = {};
+  if (!rt->host(&call, q.args.get(), n, reinterpret_cast<const uint8_t *>(q.text.get()), text_len)) {
+    rt->broken = int64_t(q.world->group->id);
+    rt->iso->TerminateExecution();  // scripts notice at their next loop or call
+  }
+  rt->frame = outer;
 }
 World *nt_world(nt_v8_rt *rt, uint32_t id) {
   if (id >= rt->worlds.size() || !rt->worlds[id]) nt_die("the world is not open");
@@ -1593,7 +1699,7 @@ void nt_v8_interface_setup(nt_v8_rt *rt, uint32_t iface, const uint8_t *source, 
 }
 int32_t nt_v8_member(nt_v8_rt *rt, uint32_t iface, uint32_t kind, uint32_t op, const uint8_t *name, size_t len, const uint8_t *args, size_t args_len, double constant) {
   if (!rt->worlds.empty() || iface >= rt->interfaces.size() || kind > NT_V8_NAMED_KEYS) return -1;
-  Method m{rt, uint32_t(rt->methods.size()), kind, op, iface, std::string(reinterpret_cast<const char *>(name), len), {}, 0, false, constant, 0};
+  Method m{rt, uint32_t(rt->methods.size()), kind, op, iface, std::string(reinterpret_cast<const char *>(name), len), {}, 0, false, constant, false, 0, {}, 0};
   if (kind == NT_V8_GETTER && args_len) {
     m.near = char(args[0]);
     if (args_len != 1 || m.near == 'H' || !near_callback(m.near)) return -1;
@@ -1605,13 +1711,15 @@ int32_t nt_v8_member(nt_v8_rt *rt, uint32_t iface, uint32_t kind, uint32_t op, c
   bool optional = false;
   for (size_t i = 0; i < args_len && kind != NT_V8_CONSTANT; i++) {
     char c = char(args[i]);
+    if (c == '~' && i == 0) { m.waits = true; continue; }
     if (c == '|' && !optional) { optional = true; continue; }
     if (c == '*' && !m.args.empty() && i + 1 == args_len) {
       m.rest = true;
       if (!optional) m.required--;
       continue;
     }
-    if (!c || !strchr("SsENnfgdlbot", c)) return -1;
+    if (!c || !strchr("SsENnfgdrlbot", c)) return -1;
+    if (c == 'r') m.radii |= 1u << m.args.size();
     m.args += c;
     if (!optional) m.required++;
   }
