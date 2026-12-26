@@ -80,6 +80,14 @@ priv struct Load {
     /// The current answer is a 401, and the request goes out again with a login.
     again: bool
     login_rounds: u32
+    /// The 401 and what came after it, while the driver looks for a password.
+    held: Vec<Event>
+    /// It has decided, and the answer goes on with the next step.
+    released: bool
+    /// What it gave for the current answer.
+    offered: Option<(str, str)>
+    /// It had nothing to give.
+    declined: bool
     /// The password in the address, or that of the driver, has had its chance.
     spent_address: bool
     spent_given: bool
@@ -261,7 +269,7 @@ pub fn Session.start_for(mut s: Session, move ask: Ask, reader: u32) -> RequestI
     s.loads.push(Load {
         id, ask: move ask, url: move url, wire_url: .None, wire_headers: .None, state: .New, after: .None, head: .None, body: [], redirects: 0
         strayed: false, next: .None, preflighted: false, timing: Timing.none(), head_size: 0, received: 0, started: -1.0, blob: move blob
-        sent: [], stale: .None, cached: false, keeps: false, checks: false, copy: [], login: .None, again: false, login_rounds: 0, spent_address: false, spent_given: false, is_file
+        sent: [], stale: .None, cached: false, keeps: false, checks: false, copy: [], login: .None, again: false, login_rounds: 0, held: [], released: false, offered: .None, declined: false, spent_address: false, spent_given: false, is_file
     })
     id
 }
@@ -438,7 +446,8 @@ pub fn Session.step(mut s: Session, wait_ns: u64) -> bool needs { Fetcher, std.s
     s.now = std.sys.Clock.now().to_f64() / 1_000_000.0
     s.wall = std.sys.Clock.wall().ns.to_f64() / 1_000_000.0
     s.call_off()
-    let moved = s.send_new()
+    let moved = release_held(mut s)
+    moved = s.send_new() || moved
     moved = step_sockets(mut s) || moved
     if s.is_waiting() {
         let events: Vec<Event> = []
@@ -519,6 +528,9 @@ pub fn Session.take_notes(mut s: Session) -> Vec<Note> { std.mem.take(mut s.note
 pub fn Session.set(mut s: Session, move settings: Settings) {
     let owner = settings.owner
     let is_over = settings.patterns.is_empty()
+    if !settings.asks_login {
+        for id in [l.id for l in s.loads if l.ask.owner == owner && !l.held.is_empty() && !l.released] { let _ = s.decide_login(id, .None) }
+    }
     s.settings.retain({ x => x.owner != owner })
     s.settings.push(move settings)
     if !is_over { return }
@@ -579,6 +591,45 @@ pub fn Session.decide(mut s: Session, id: RequestId, move d: Decision) -> bool {
             give_up(mut s, i, move reason, "")
         }
     }
+    true
+}
+
+/// Answers a [[Note.LoginAsked]] with a name and a password, or with nothing, and then the page gets to see
+/// the 401. False when nothing by that id waits for this.
+pub fn Session.decide_login(mut s: Session, id: RequestId, move login: Option<(str, str)>) -> bool {
+    let .Some(i) = s.find(id) else { return false }
+    if s.loads[i].held.is_empty() || s.loads[i].released { return false }
+    s.loads[i].released = true
+    s.loads[i].declined = login.is_none()
+    s.loads[i].offered = move login
+    true
+}
+
+/// Lets answers go on that waited for a password.
+priv fn release_held(mut s: Session) -> bool needs { Fetcher } {
+    let any = false
+    for id in [l.id for l in s.loads if l.released] {
+        let .Some(i) = s.find(id) else { continue }
+        s.loads[i].released = false
+        any = true
+        for e in move std.mem.take(mut s.loads[i].held) { take_event(mut s, move e) }
+    }
+    any
+}
+
+/// More of a 401 than this makes nobody wait for a password.
+priv const MAX_HELD: u64 = 10_000
+
+/// Whether a 401 waits for what the driver says.
+priv fn asks_driver(mut s: Session, i: u64, headers: [Header]) -> bool {
+    if s.loads[i].declined || !s.tells(i) || !may_log_in(s, i) { return false }
+    let is_wanted = match s.settings_of(s.loads[i].ask.owner) { .Some(x) => x.asks_login, .None => false }
+    if !is_wanted { return false }
+    let .Some(c) = best_challenge(headers) else { return false }
+    s.notes.push(.LoginAsked {
+        id: s.loads[i].id, owner: s.loads[i].ask.owner, url: shown_url(s, i), method: s.loads[i].ask.method.clone(), headers: s.loads[i].ask.headers.clone()
+        purpose: s.loads[i].ask.purpose, origin: address(s.loads[i]).origin(), scheme: if c.is_digest { "digest" } else { "basic" }, realm: c.realm.clone()
+    })
     true
 }
 
@@ -758,6 +809,11 @@ priv fn note_sent(mut s: Session, i: u64, headers: Vec<Header>) {
 priv fn take_event(mut s: Session, move e: Event) needs { Fetcher } {
     if !s.letters.is_empty() && s.letters.any({ l => l.id == event_id(e) }) { return take_letter(mut s, move e) }
     if s.find_socket(event_id(e)) is .Some(i) { return take_socket_event(mut s, i, move e) }
+    if s.find(event_id(e)) is .Some(i) && !s.loads[i].held.is_empty() {
+        s.loads[i].held.push(move e)
+        if s.loads[i].held.len() > MAX_HELD { let _ = s.decide_login(s.loads[i].id, .None) }
+        return
+    }
     match move e {
         .Response { id, status, reason, http, remote, headers, size, timing } => {
             let .Some(i) = s.find(id) else { return }
@@ -773,6 +829,10 @@ priv fn take_event(mut s: Session, move e: Event) needs { Fetcher } {
                 keep_cookies(mut s, i, headers)
                 s.loads[i].again = true
                 s.loads[i].stale = .None
+                return
+            }
+            if status == 401 && asks_driver(mut s, i, headers) {
+                s.loads[i].held.push(.Response { id, status, reason, http, remote, headers, size, timing })
                 return
             }
             s.loads[i].timing = timing
@@ -1220,6 +1280,7 @@ priv fn follow(mut s: Session, i: u64, next: Url) {
     s.loads[i].preflighted = false
     s.loads[i].login = .None
     s.loads[i].login_rounds = 0
+    s.loads[i].declined = false
     s.loads[i].spent_address = false
     s.loads[i].spent_given = false
     s.loads[i].url = next.clone()
