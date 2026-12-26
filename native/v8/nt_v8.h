@@ -174,6 +174,10 @@ NT_API void nt_v8_fail_import(nt_v8_rt *, nt_v8_val request, nt_v8_val error);
  * be in `transfer` too. nt_v8_unpack then takes the wrappers that stand for them, in the same order.
  * Returns NULL and records an error, which names the running operation, when a value can't be cloned. */
 typedef struct nt_v8_packet nt_v8_packet;
+/* The function that clones what JavaScript itself wrote for the web, as a Blob. With "describe" and an
+ * object it answers with an array of plain data, or undefined for an object like any other. With
+ * "revive" and such an array it makes the object again. */
+NT_API void nt_v8_set_cloner(nt_v8_rt *, uint32_t world, nt_v8_val function);
 NT_API nt_v8_packet *nt_v8_pack(nt_v8_rt *, uint32_t world, nt_v8_val, const nt_v8_val *transfer, size_t len); /* (js) */
 /* Frees the packet too, also when it fails. */
 NT_API nt_v8_val nt_v8_unpack(nt_v8_rt *, uint32_t world, nt_v8_packet *, const nt_v8_val *wrappers, size_t len); /* (js) */

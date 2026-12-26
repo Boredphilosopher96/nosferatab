@@ -120,6 +120,7 @@ struct World {
   v8::Global<v8::Context> context;
   v8::Global<v8::Map> held;  // what the global object holds
   v8::Global<v8::Function> dom_exception;
+  v8::Global<v8::Function> cloner;  // see nt_v8_set_cloner
   std::vector<bool> ready;  // interfaces that were set up here
   std::vector<v8::Global<v8::Object>> patterns;  // by interface: an object to copy, which no script sees
   std::vector<Wrapper *> nodes;  // by node id

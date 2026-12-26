@@ -1140,12 +1140,17 @@ void throw_uncloneable(nt_v8_rt *rt, World *w, const std::string &what) {
   // When there is none, for example without stack left, that exception is already pending.
   if (!e.IsEmpty()) rt->iso->ThrowException(e);
 }
+// Objects of the cloner stand in the order in which they were written.
+constexpr uint32_t kDescribed = UINT32_MAX;
 struct PacketWriter final : v8::ValueSerializer::Delegate {
   nt_v8_rt *rt;
   World *w;
   nt_v8_packet *to;
   v8::ValueSerializer *out = nullptr;
   std::vector<Local<v8::Object>> moving = {};  // wrappers, for each of which the reader has another
+  // Locals would end with the scopes that V8 opens for each object.
+  std::vector<v8::Global<Value>> described = {};  // what the cloner said of its objects
+  v8::Global<Value> plain = {};                   // a prototype whose objects are none of the cloner's
   PacketWriter(nt_v8_rt *r, World *in, nt_v8_packet *p) : rt(r), w(in), to(p) {}
   void ThrowDataCloneError(Local<v8::String> message) override { throw_uncloneable(rt, w, utf8(rt->iso, message)); }
   void write_text(Local<v8::Data> v) {
@@ -1153,9 +1158,33 @@ struct PacketWriter final : v8::ValueSerializer::Delegate {
     out->WriteUint32(uint32_t(s.size()));
     out->WriteRawBytes(s.data(), s.size());
   }
-  // Wrappers and DOMExceptions have internal fields, so V8 asks here for them. The number written
-  // first is the place among those that move, from 1, or 0 for an exception.
+  // Adds what the cloner says of the object to `described`, if it is one of its own.
+  bool describe(v8::Isolate *iso, Local<v8::Object> o) {
+    if (w->cloner.IsEmpty()) return false;
+    Local<v8::Context> cx = w->context.Get(iso);
+    Local<Value> prototype = o->GetPrototype(), args[] = {literal(iso, "describe"), o}, said;
+    if (prototype->IsNull() || (!plain.IsEmpty() && prototype == plain)) return false;
+    v8::TryCatch tc(iso);
+    if (!w->cloner.Get(iso)->Call(cx, v8::Undefined(iso), 2, args).ToLocal(&said) || !said->IsArray()) {
+      if (!is_wrapper(o)) plain.Reset(iso, prototype);
+      return false;
+    }
+    described.emplace_back(iso, said);
+    return true;
+  }
+  bool HasCustomHostObject(v8::Isolate *) override { return !w->cloner.IsEmpty(); }
+  // Right after a yes, V8 asks for the same object to be written.
+  v8::Maybe<bool> IsHostObject(v8::Isolate *iso, Local<v8::Object> o) override {
+    return v8::Just(o->InternalFieldCount() > 0 || describe(iso, o));
+  }
+  // Wrappers and DOMExceptions have internal fields, so V8 asks here for them, and for what the cloner
+  // knows. The number written first is the place among those that move, from 1, or 0 for an exception,
+  // or kDescribed.
   v8::Maybe<bool> WriteHostObject(v8::Isolate *iso, Local<v8::Object> o) override {
+    if (!o->InternalFieldCount()) {
+      out->WriteUint32(kDescribed);
+      return v8::Just(true);
+    }
     auto place = std::find(moving.begin(), moving.end(), o);
     if (place != moving.end()) {
       out->WriteUint32(uint32_t(place - moving.begin()) + 1);
@@ -1169,6 +1198,10 @@ struct PacketWriter final : v8::ValueSerializer::Delegate {
       write_text(o->GetInternalField(kErrorMessage));
       if (!o->Get(iso->GetCurrentContext(), literal(iso, "stack")).ToLocal(&stack)) return v8::Nothing<bool>();
       write_text(stack->IsString() ? stack.As<v8::String>() : v8::String::Empty(iso));
+      return v8::Just(true);
+    }
+    if (describe(iso, o)) {
+      out->WriteUint32(kDescribed);
       return v8::Just(true);
     }
     const Identity *who = is_wrapper(o) ? identity(iso, o) : nullptr;
@@ -1192,11 +1225,13 @@ struct PacketReader final : v8::ValueDeserializer::Delegate {
   const nt_v8_packet *from;
   v8::ValueDeserializer *in = nullptr;
   Local<Value> error_prototype = {};
-  std::vector<Local<v8::Object>> moved = {};
+  std::vector<Local<v8::Object>> moved = {}, revived = {};
+  size_t taken = 0;  // of `revived`
   PacketReader(World *to, const nt_v8_packet *p) : w(to), from(p) {}
   v8::MaybeLocal<v8::Object> ReadHostObject(v8::Isolate *iso) override {
     uint32_t place;
     if (!in->ReadUint32(&place)) return {};
+    if (place == kDescribed) return taken < revived.size() ? revived[taken++] : v8::MaybeLocal<v8::Object>();
     if (place) return place <= moved.size() ? moved[place - 1] : v8::MaybeLocal<v8::Object>();
     Local<Value> part[3];
     for (Local<Value> &p : part) {
@@ -2183,6 +2218,15 @@ void nt_v8_fail_import(nt_v8_rt *rt, nt_v8_val request, nt_v8_val error) {
 
 // ---- data
 
+void nt_v8_set_cloner(nt_v8_rt *rt, uint32_t world, nt_v8_val function) {
+  NT_TRY(rt, world);
+  Local<Value> f = value(rt, function);
+  if (f->IsFunction()) w->cloner.Reset(iso, f.As<v8::Function>());
+}
+// A packet with objects of the cloner begins with this byte, which V8's own format never does, 7 zeros,
+// and the length of the array with what the cloner said. V8's bytes follow it at a multiple of 8.
+constexpr uint8_t kFrontMark = 'N';
+constexpr size_t kFrontHead = 16;
 nt_v8_packet *nt_v8_pack(nt_v8_rt *rt, uint32_t world, nt_v8_val v, const nt_v8_val *transfer, size_t count) {
   NT_TRY(rt, world);
   auto packet = std::make_unique<nt_v8_packet>();
@@ -2212,6 +2256,14 @@ nt_v8_packet *nt_v8_pack(nt_v8_rt *rt, uint32_t world, nt_v8_val v, const nt_v8_
   }
   out.WriteHeader();
   bool ok = out.WriteValue(cx, value(rt, v)).FromMaybe(false);
+  // V8 runs no JavaScript while it reads, so what makes these objects again goes in front of the rest.
+  v8::ValueSerializer front(iso);
+  if (ok && !writer.described.empty()) {
+    std::vector<Local<Value>> all;
+    for (const v8::Global<Value> &said : writer.described) all.push_back(said.Get(iso));
+    front.WriteHeader();
+    ok = front.WriteValue(cx, v8::Array::New(iso, all.data(), all.size())).FromMaybe(false);
+  }
   // The memory itself moves, however large it is.
   for (size_t i = 0; ok && i < moved.size(); i++) {
     packet->buffers.push_back(v8__ArrayBuffer__GetBackingStore(raw(moved[i])));
@@ -2222,6 +2274,21 @@ nt_v8_packet *nt_v8_pack(nt_v8_rt *rt, uint32_t world, nt_v8_val v, const nt_v8_
     return nullptr;
   }
   std::tie(packet->bytes, packet->len) = out.Release();
+  if (!writer.described.empty()) {
+    auto [first, len] = front.Release();
+    size_t start = kFrontHead + ((len + 7) & ~size_t(7));
+    uint8_t *all = static_cast<uint8_t *>(calloc(1, start + packet->len));
+    if (!all) abort();
+    uint64_t size = len;
+    all[0] = kFrontMark;
+    memcpy(all + 8, &size, sizeof size);
+    memcpy(all + kFrontHead, first, len);
+    memcpy(all + start, packet->bytes, packet->len);
+    free(first);
+    free(packet->bytes);
+    packet->bytes = all;
+    packet->len += start;
+  }
   return packet.release();
 }
 nt_v8_val nt_v8_unpack(nt_v8_rt *rt, uint32_t world, nt_v8_packet *taken, const nt_v8_val *wrappers, size_t count) {
@@ -2237,7 +2304,25 @@ nt_v8_val nt_v8_unpack(nt_v8_rt *rt, uint32_t world, nt_v8_packet *taken, const 
     if (!v->IsObject()) { fail_with(rt, "TypeError: there is no wrapper for an object that moved"); return 0; }
     reader.moved.push_back(v.As<v8::Object>());
   }
-  v8::ValueDeserializer in(iso, packet->bytes, packet->len, &reader);
+  const uint8_t *bytes = packet->bytes;
+  size_t len = packet->len;
+  if (len > kFrontHead && bytes[0] == kFrontMark) {
+    uint64_t size;
+    memcpy(&size, bytes + 8, sizeof size);
+    if (size > len - kFrontHead || ((size + 7) & ~uint64_t(7)) > len - kFrontHead || w->cloner.IsEmpty()) { fail_with(rt, "Error: the data of a clone is damaged"); return 0; }
+    v8::ValueDeserializer front(iso, bytes + kFrontHead, size);
+    Local<Value> all;
+    if (!front.ReadHeader(cx).FromMaybe(false) || !front.ReadValue(cx).ToLocal(&all) || !all->IsArray()) return caught(rt, cx, tc);
+    for (uint32_t i = 0; i < all.As<v8::Array>()->Length(); i++) {
+      Local<Value> args[] = {literal(iso, "revive"), {}}, one;
+      if (!all.As<v8::Array>()->Get(cx, i).ToLocal(&args[1]) || !w->cloner.Get(iso)->Call(cx, v8::Undefined(iso), 2, args).ToLocal(&one) || !one->IsObject()) return caught(rt, cx, tc);
+      reader.revived.push_back(one.As<v8::Object>());
+    }
+    size_t start = kFrontHead + ((size + 7) & ~uint64_t(7));
+    bytes += start;
+    len -= start;
+  }
+  v8::ValueDeserializer in(iso, bytes, len, &reader);
   reader.in = &in;
   for (size_t i = 0; i < packet->buffers.size(); i++)
     in.TransferArrayBuffer(uint32_t(i), local<v8::ArrayBuffer>(v8__ArrayBuffer__New__with_backing_store(iso, packet->buffers[i])));
