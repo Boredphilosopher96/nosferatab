@@ -313,6 +313,33 @@ and each of them, however deep, sends its lines straight to the page's inbox. A 
 workers gets a target and a session of V8's inspector for each, as in Chromium. Protocol messages travel as
 letters, too, and a worker can be held before its first script until the client has set up its session.
 
+### Shared workers and channels
+
+**How do two pages find each other, when nothing is shared between them?** A `SharedWorker` serves every
+page of an origin that names it, and a `BroadcastChannel` reaches pages and workers alike. Both need one
+place to look, and the two places differ, because different threads look there:
+
+| | `SharedWorker` | `BroadcastChannel` |
+|---|---|---|
+| Who looks | Only pages, which are all on the lane of their browser context | Pages and workers, on any thread |
+| Where | A `Run` in the lane's `Hosts` (`engine/script/shared.blood`) | The `Air`, behind a lock (`engine/script/broadcast.blood`) |
+| By what | Context and origin, address, name | Context and origin, name |
+| What goes there | A connection: a message with a port | The message, copied for each listener as bytes |
+
+An origin without a name, such as that of a `data:` worker, has a place of its own that nobody else finds.
+
+**Who owns a shared worker?** All of its pages do, and it ends with the last one. It is the same kind of
+host as a dedicated worker, on a thread of its own or, with virtual time, in the lane. There any of its pages
+gives it turns, since the others may be asleep, and its clock only goes forward. Its letters go to a desk
+that no page owns. Whichever page has a turn next passes them on: a failure to load to all pages, and errors,
+console and gaps to the first of them, for agents. When that one closes, the next takes its place. CDP clients
+see a target of type `shared_worker` below the browser's session rather than a page's. It is that first
+page that tells of it, so it becomes a new target when the page closes. Chromium keeps the old one.
+
+**Can a message get lost while a page closes?** A sender hands out all copies while it holds the `Air`, and a
+host leaves the `Air` before it closes. So what arrives is read or freed, and never left behind. A page that
+uses neither pays for three more names on its window, and V8 makes those when a script asks.
+
 ### Frames: pictures, video and live view
 
 **How does video cost no more than drawing?** A full RGBA frame is 3.7 MB at 1280x720, and a recorder

@@ -30,6 +30,7 @@ priv struct Birth {
     creator: Inbox
     /// Of the page, also when a worker is the creator.
     top: Inbox
+    is_shared: bool = false
 }
 
 /// A `Worker` object, on the side of its creator.
@@ -52,13 +53,15 @@ pub struct Workers {
     priv free: Vec<u32>
     /// Whose turn it is: 0 for the host itself, then the rows.
     priv next: u64
+    /// Workers that the page shares with others.
+    pub shared: SharedLinks
     pub hosts: Hosts
 }
 
-pub fn Workers.new() -> Workers { Workers { rows: [], free: [], next: 0, hosts: Hosts { raw: 0 } } }
+pub fn Workers.new() -> Workers { Workers { rows: [], free: [], next: 0, shared: SharedLinks.new(), hosts: Hosts { raw: 0 } } }
 
 /// Whether the host never made a worker.
-pub fn Workers.is_empty(s: Workers) -> bool { s.rows.is_empty() }
+pub fn Workers.is_empty(s: Workers) -> bool { s.rows.is_empty() && s.shared.len() == 0 }
 
 priv enum DutyPhase {
     /// The script is on its way.
@@ -89,6 +92,10 @@ pub struct Duty {
     priv import_failure: Option<(str, Failure)>
     /// `close()` was called or the script is missing, so no task runs any more.
     priv is_over: bool
+    /// Of a `SharedWorker`: what comes through `end` are connections.
+    pub is_shared: bool = false
+    /// V8 could not read a script since the last look.
+    pub is_unreadable: bool = false
 }
 
 priv fn worker_members() -> Vec<Member> {
@@ -126,7 +133,14 @@ priv fn worker_call(c: Call, args: [Arg], text: view str) needs { Js, std.sys.Fs
             let end = with_duty(c.host, { mut d => d.end })
             post_through(c, end, arg(args, 1), arg(args, 2), text)
         }
-        CLOSE_WORKER => { let _ = with_duty(c.host, { mut d => d.is_over = true }) }
+        CLOSE_WORKER => {
+            let end = with_duty(c.host) { mut d =>
+                d.is_over = true
+                if d.is_shared { Option.Some(d.end) } else { Option.None }
+            }
+            // Who connects from now on gets a new one.
+            if end is .Some(.Some(e)) { close_ends(c.host, [e]) }
+        }
         IMPORT_SCRIPTS => {
             if with_duty(c.host, { mut d => d.is_module }) == .Some(true) {
                 return Js.throw_type("Failed to execute 'importScripts' on 'WorkerGlobalScope': Module scripts don't support importScripts().")
@@ -309,10 +323,12 @@ priv enum Chore { Nothing, Birth { birth: Birth }, Turn { host: Host, since: u64
 /// all of them wait.
 pub fn take_turns(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper } {
     let (count, first) = h.with_web({ mut w => (w.workers.rows.len() + 1, w.workers.next) }) ?? (1, 0)
+    let own = count
+    count += h.with_web({ mut w => w.workers.shared.len() }) ?? 0
     let until: Option<u64> = .None
     for i in 0..count {
         let who = (first + i) % count
-        match if who == 0 { turn_alone(h) } else { turn_worker(h, (who - 1).to_u32()) } {
+        match if who == 0 { turn_alone(h) } else if who >= own { turn_shared(h, who - own) } else { turn_worker(h, (who - 1).to_u32()) } {
             .Ran => {
                 let _ = h.with_web({ mut w => w.workers.next = who + 1 })
                 return .Ran
@@ -391,33 +407,46 @@ priv fn stop_remote(h: Host, r: Remote) {
 priv fn open_worker(h: Host, id: u32, move birth: Birth) needs { Js, std.sys.Clock } {
     let clock = std.sys.Clock.now()
     let since = h.realm({ mut r => r.time.read(clock) }) ?? 0
+    let started = start_worker(h, id, birth)
+    let _ = h.with_web() { mut w =>
+        match started {
+            .Here { host } => {
+                w.workers.rows[id.to_u64()].host = .Some(host)
+                w.workers.rows[id.to_u64()].since = since
+            }
+            .Away { remote } => { w.workers.rows[id.to_u64()].remote = .Some(remote) }
+            .Nowhere => {}
+        }
+    }
+}
+
+/// Where a new worker is.
+priv enum Started { Here { host: Host }, Away { remote: Remote }, Nowhere }
+
+/// Opens a worker beside the page, or leaves a [[Seed]] for its thread. Its creator knows it by `id`.
+priv fn start_worker(h: Host, id: u32, move birth: Birth) -> Started needs { Js, std.sys.Clock } {
     let given = h.page.with({ mut p => (p.options.viewport, p.options.virtual_time, p.network()) })
     // With the page's own, a worker would draw the page's random numbers again, and its `blob:` addresses.
     let dice: [u8; 16] = [0; 16]
     let _ = h.with_web({ mut w => w.random.fill(mut dice) })
     let key = std.crypto.SipKey.from_bytes(dice)
     let (hosts, ears) = h.with_web({ mut w => (w.workers.hosts, w.ears) }) ?? (Hosts { raw: 0 }, Ears { })
-    let .Some((viewport, virtual_time, net)) = given else { return }
+    let .Some((viewport, virtual_time, net)) = given else { return .Nowhere }
     if !virtual_time && hosts.has_threads() {
         let owner = hosts.new_owners()
         let remote = Remote.open(hosts.caller(), birth.creator, id, birth.top)
-        hosts.plant(Seed { birth, worker: id, key, viewport, net, owner, home: hosts.caller(), fetcher: hosts.fetcher(), remote, ears })
-        let _ = h.with_web({ mut w => w.workers.rows[id.to_u64()].remote = .Some(remote) })
-        return
+        hosts.plant(Seed { birth, worker: id, key, viewport, net, owner, home: hosts.caller(), fetcher: hosts.fetcher(), remote, ears, air: hosts.air() })
+        return .Away { remote }
     }
     let page = nt.page.Page.new(key, nt.page.Options { viewport, virtual_time })
     let group = hosts.reserve()
     page.join(net, hosts.owner_of(group))
-    let host = open_worker_host(move page, hosts, group, id, birth, ears)
-    let _ = h.with_web() { mut w =>
-        w.workers.rows[id.to_u64()].host = .Some(host)
-        w.workers.rows[id.to_u64()].since = since
-    }
+    .Here { host: open_worker_host(move page, hosts, group, id, birth, ears) }
 }
 
 /// Opens a worker on a page that belongs to a browser context already.
 fn open_worker_host(move page: nt.page.Page, hosts: Hosts, group: u32, id: u32, move birth: Birth, ears: Ears) -> Host needs { Js, std.sys.Clock } {
-    let Birth { url, name, is_module, credentials, store, home, maker, end, creator, top } = move birth
+    let Birth { url, name, is_module, credentials, store, home, maker, end, creator, top, is_shared } = move birth
     page.base_url = url.clone()
     let href = url.href()
     page.url = move url
@@ -428,7 +457,7 @@ fn open_worker_host(move page: nt.page.Page, hosts: Hosts, group: u32, id: u32, 
     page.keep_in(store, tab)
     let none = page.doc.handle(nt.dom.ROOT)
     if !is_module { request = page.request_worker() }
-    let duty = Duty { end, creator, top, sessions: [], is_held: ears.sessions && ears.holds, worker: id, name, is_module, phase: .Loading { request }, import_failure: .None, is_over: false }
+    let duty = Duty { end, creator, top, sessions: [], is_held: ears.sessions && ears.holds, worker: id, name, is_module, phase: .Loading { request }, import_failure: .None, is_over: false, is_shared }
     let host = open_host(move page, hosts, group, .Some(duty))
     if host.with_web({ mut w => w.inbox }) is .Some(inbox) { end.attach(inbox, .Scope) }
     let _ = host.with_web({ mut w => w.ears = ears })
@@ -463,6 +492,7 @@ pub fn close_workers(h: Host) needs { Js } {
         if r.host is .Some(w) { end_worker(h, w) }
         if r.remote is .Some(x) { stop_remote(h, x) }
     }
+    leave_shared(h)
     part(h)
     if h.with_web({ mut w => std.mem.replace(mut w.duty, .None) }) is .Some(.Some(d)) {
         close_ends(h, [d.end])
@@ -479,6 +509,7 @@ pub fn close_workers(h: Host) needs { Js } {
 pub fn workers_are_busy(h: Host) -> bool {
     for w in worker_hosts(h) { if is_busy_here(w) { return true } }
     for r in remote_workers(h) { if r.is_busy() { return true } }
+    if shared_is_new(h) { return true }
     h.with_web({ mut w => w.workers.rows.find_index({ r => r.birth.is_some() }).is_some() }) ?? false
 }
 
@@ -493,16 +524,16 @@ fn is_busy_here(w: Host) -> bool {
 fn is_duty_over(h: Host) -> bool { with_duty(h, { mut d => d.is_over }) ?? true }
 
 priv fn remote_workers(h: Host) -> Vec<Remote> {
-    h.with_web({ mut w => [r for x in w.workers.rows if x.remote is .Some(r)] }) ?? []
+    let out = h.with_web({ mut w => [r for x in w.workers.rows if x.remote is .Some(r)] }) ?? []
+    for r in shared_remotes(h) { out.push(r) }
+    out
 }
 
 /// The hosts of the workers that run on the thread of their page.
 pub fn worker_hosts(h: Host) -> Vec<Host> {
-    h.with_web() { mut w =>
-        let out: Vec<Host> = []
-        for r in w.workers.rows { if r.host is .Some(x) { out.push(x) } }
-        out
-    } ?? []
+    let out = h.with_web({ mut w => [x for r in w.workers.rows if r.host is .Some(x)] }) ?? []
+    for x in shared_hosts(h) { out.push(x) }
+    out
 }
 
 /// Whether a page, or a worker on its thread, however deep, has this group number.
@@ -587,6 +618,8 @@ priv fn advance_worker(h: Host) -> bool needs { Js } {
         .Loading { .. } | .Running => true
     }
     let own = with_duty(h) { mut d =>
+        // Blink gives up on a shared worker whose script it can't read.
+        if d.is_shared && d.is_unreadable { ran = false }
         if !ran { d.is_over = true }
         (d.end, d.creator, d.worker, d.top)
     }
@@ -661,10 +694,11 @@ priv fn fire_failure(h: Host, target: Target, f: Failure) -> bool needs { Js } {
 /// Gives the world of a worker the global object that workers have.
 fn make_worker_world(h: Host, world: World) needs { Js } {
     open_parts(h, world, false)
+    let is_shared = with_duty(h, { mut d => d.is_shared }) ?? false
     let gone = h.page.with() { mut p =>
         let names = ""
         for i in interface_table(p.names) {
-            if is_in(WORKER_INTERFACES, i.name) { continue }
+            if is_in(WORKER_INTERFACES, i.name) || is_shared && i.name == "SharedWorkerGlobalScope" { continue }
             if names.len() > 0 { names.push(" ") }
             names.push(i.name)
             if i.name != "Window" { continue }
@@ -685,6 +719,7 @@ fn make_worker_world(h: Host, world: World) needs { Js } {
     for a in args { Js.drop_value(a) }
     Js.drop_value(this)
     Js.drop_value(setup)
+    if is_shared { make_shared_world(h, world) }
 }
 
 /// Interfaces that a worker has, too. The rest belongs to documents.

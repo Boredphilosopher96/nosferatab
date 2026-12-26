@@ -1,0 +1,449 @@
+/// Shared workers. All pages that one can have are on one thread, so what they share of it is a [[Run]]
+/// in their [[Hosts]]. The worker itself is a [[Host]] as a dedicated one is, on a thread of its own or in
+/// turns with its pages. It hears of each new connection as a message with a port, on a channel that no
+/// page has. After Blink's core/workers/shared_worker.cc and Chromium's shared_worker_service_impl.cc.
+namespace nt.script
+
+const NEW_SHARED: u32 = 0x5e20
+const SHARED_PORT: u32 = 0x5e21
+
+/// A shared worker that runs, or is about to.
+priv struct Run {
+    number: u32
+    /// Who can connect: see [[place_of_host]]. With the address and name, this tells one from another.
+    place: str
+    url: str
+    name: str
+    how: Manner
+    /// Connections go in here.
+    door: ChannelEnd
+    /// Where the worker's letters arrive, until a turn of any page passes them on.
+    desk: Inbox
+    birth: Option<Birth>
+    host: Option<Host>
+    remote: Option<Remote>
+    /// The pages that connected. The first one speaks for the worker to agents and clients.
+    pages: Vec<Inbox>
+    /// What a page has to hear when it becomes the first.
+    known: Option<WorkerId>
+    has_begun: bool
+}
+
+/// The options that have to be the same for whoever connects.
+@derive(Copy, Eq, Show)
+priv struct Manner { is_module: bool, credentials: nt.net.Credentials, is_extended: bool }
+
+/// What a page hears of a shared worker.
+@derive(Copy, Eq, Show)
+pub enum RunNews {
+    /// Its script ran.
+    Began
+    /// Its script could not be loaded or read.
+    Failed
+    Over
+}
+
+/// A `SharedWorker` object.
+priv struct SharedObject {
+    id: u32
+    run: u32
+    port: u32
+    /// Keeps the wrapper while an `error` event can come.
+    held: Value
+}
+
+/// A page's connection to a run. `since` is the page's time when the worker's was 0.
+@derive(Copy)
+priv struct SharedLink { run: u32, since: Option<i64> }
+
+/// The page's side.
+pub struct SharedLinks { priv objects: Vec<SharedObject>, priv links: Vec<SharedLink>, priv last: u32 }
+
+pub fn SharedLinks.new() -> SharedLinks { SharedLinks { objects: [], links: [], last: 0 } }
+fn SharedLinks.len(s: SharedLinks) -> u64 { s.links.len() }
+
+/// The object's wrapper is gone. The connection stays as long as the page.
+pub fn SharedLinks.release(mut s: SharedLinks, id: u32) { s.objects.retain({ o => o.id != id }) }
+
+priv fn shared_members() -> Vec<Member> {
+    let t: Vec<Member> = [row("", .Constructor, NEW_SHARED, "S|o")]
+    g(mut t, "port", SHARED_PORT)
+    handler_pair(mut t, "error")
+    t
+}
+
+priv fn hosts_of(h: Host) -> Hosts { h.with_web({ mut w => w.workers.hosts }) ?? Hosts { raw: 0 } }
+
+priv fn shared_call(c: Call, args: [Arg], text: view str) needs { Js } {
+    match c.op {
+        NEW_SHARED => new_shared(c, args, text)
+        SHARED_PORT => {
+            let port = c.host.with_web({ mut w => match w.workers.shared.objects.find_index({ o => o.id == c.this.at }) { .Some(i) => w.workers.shared.objects[i].port, .None => 0u32 } })
+            ret_own(Js.object(c.world, ObjectRef { interface: MESSAGE_PORT, id: port ?? 0 }))
+        }
+        _ => Js.throw_type("Illegal invocation")
+    }
+}
+
+/// Reads the second argument, a name or a dictionary. `None` after throwing.
+priv fn shared_options(c: Call, args: [Arg], text: view str) -> Option<(str, Manner)> needs { Js } {
+    let plain = Manner { is_module: false, credentials: .SameOrigin, is_extended: false }
+    let options = arg(args, 1)
+    if options.kind == UNDEFINED || options.kind == NULL { return .Some(("", plain)) }
+    if options.handle == 0 { return .Some((arg_string(args, 1, text), plain)) }
+    let cookies = choice(c, options, "credentials", "RequestCredentials", ["same-origin", "include", "omit"])?
+    let bytes = std.bytes.Bytes.new()
+    let named = option(c, options, "name", mut bytes)?
+    let name = if named.kind == UNDEFINED { "" } else { arg_string([named], 0, property_text(bytes)) }
+    let kind = choice(c, options, "type", "WorkerType", ["classic", "module"])?
+    let extended = option(c, options, "extendedLifetime", mut bytes)?
+    let is_extended = match extended.kind { UNDEFINED | NULL => false, BOOL | NUMBER => extended.number != 0.0, TEXT => extended.len > 0, _ => true }
+    if is_extended {
+        // It would go on for a while after its last page.
+        let _ = c.host.page.with({ mut p => p.ledger.note(.Script, .Behavior, "js.shared-worker.extended-lifetime", nt.base.NodeId.none()) })
+    }
+    .Some((name, Manner { is_module: kind == "module", credentials: match cookies { "include" => .Include, "omit" => .Omit, _ => .SameOrigin }, is_extended }))
+}
+
+priv fn new_shared(c: Call, args: [Arg], text: view str) needs { Js } {
+    let .Some((name, how)) = shared_options(c, args, text) else { return }
+    let word = arg_text(args, 0, text)
+    let (base, own) = c.host.page.with({ mut p => (p.base_url.clone(), p.url.clone()) }) ?? (nt.net.Url.blank(), nt.net.Url.blank())
+    if origin_of(own) == "null" { return Js.throw_dom("SecurityError", "Access to shared workers is denied to origin 'null'.") }
+    let .Some(url) = nt.net.Url.parse(word, .Some(base)) else { return Js.throw_dom("SyntaxError", "'$word' is not a valid URL.") }
+    if url.scheme != "data" && origin_of(url) != origin_of(own) {
+        return Js.throw_dom("SecurityError", "Script at '${url.href()}' cannot be accessed from origin '${shown_origin(own)}'.")
+    }
+    let hosts = hosts_of(c.host)
+    let empty = Js.text("")
+    let packed: Result<Packet, Exception> = try Js.pack(c.world, empty, [])
+    Js.drop_value(empty)
+    let packet = match move packed {
+        .Ok(p) => p
+        .Err(e) => { return rethrow(move e) }
+    }
+    let (ours, theirs) = ChannelEnd.pair()
+    let made = c.host.with_web() { mut w =>
+        let port = w.ports.add(ours)
+        ours.attach(w.inbox, .Port { id: port })
+        w.workers.shared.last += 1
+        w.workers.shared.objects.push(SharedObject { id: w.workers.shared.last, run: 0, port, held: Value { raw: 0 } })
+        (w.inbox, w.workers.shared.last, port)
+    }
+    let .Some((inbox, id, port)) = made else { return Js.drop_packet(packet) }
+    let v = Js.object(c.world, ObjectRef { interface: SHARED_WORKER, id })
+    let wrapper = Js.object(c.world, ObjectRef { interface: MESSAGE_PORT, id: port })
+    let _ = Js.keep_on(v, wrapper)
+    Js.drop_value(wrapper)
+
+    let place = place_of_host(c.host)
+    let message = Message { packet, ports: [theirs], activation: 0, blobs: .None }
+    let number = 0u32
+    let has_begun = false
+    match knock(c.host, hosts, place, url.href(), name, how, message) {
+        .In { run, begun } => {
+            number = run
+            has_begun = begun
+        }
+        // The page learns of it as of a script that doesn't load.
+        .Refused { message: m } => {
+            drop_messages(c.host, [m])
+            queue(c.host, .Web { job: .Letter { letter: .Unshared { object: id } } })
+        }
+        .Nobody { message: m } => {
+            // The page may drop the address before the worker asks for it.
+            if url.scheme == "blob" { let _ = c.host.page.with({ mut p => p.network().with({ mut s => s.pin_blob(url) }) }) }
+            number = begin_run(c.host, hosts, inbox, place, url, name, how)
+            if hosts.with_runs({ mut all => match all.find_index({ r => r.number == number }) { .Some(i) => Option.Some(all[i].door), .None => Option.None } }) is .Some(.Some(door)) { send_message(c.host, door, m) } else { drop_messages(c.host, [m]) }
+        }
+    }
+    let held = if has_begun { Value { raw: 0 } } else { Js.keep(v) }
+    let _ = c.host.with_web() { mut w =>
+        let s = w.workers.shared.objects.len() - 1
+        w.workers.shared.objects[s].run = number
+        w.workers.shared.objects[s].held = held
+        if number != 0 && !w.workers.shared.links.any({ l => l.run == number }) { w.workers.shared.links.push(SharedLink { run: number, since: .None }) }
+    }
+    if number != 0 { hosts.with_runs({ mut all => for r in mut all { if r.number == number && !r.pages.contains(inbox) { r.pages.push(inbox) } } }) }
+    ret_own(v)
+}
+
+priv enum Knock { In { run: u32, begun: bool }, Refused { message: Message }, Nobody { message: Message } }
+
+/// Sends a connection to the worker with these names, if there is one.
+priv fn knock(h: Host, hosts: Hosts, place: str, url: str, name: str, how: Manner, move message: Message) -> Knock {
+    let found = hosts.with_runs() { mut all =>
+        // The newest, as an older one may be about to end.
+        let i = all.len()
+        while i > 0 {
+            i -= 1
+            if all[i].place == place && all[i].url == url && all[i].name == name { return Option.Some((all[i].number, all[i].how, all[i].door, all[i].has_begun)) }
+        }
+        .None
+    } ?? .None
+    let .Some((run, theirs, door, begun)) = found else { return .Nobody { message } }
+    if theirs != how { return .Refused { message } }
+    match door.post(message) {
+        .Waiting => {}
+        .Tell { inbox, to } => tell(h, inbox, .Message { to })
+        // It has called `close()`, so the next one can begin.
+        .Refused { message: m } => { return .Nobody { message: m } }
+    }
+    .In { run, begun }
+}
+
+/// Notes a new worker, which opens at the page's next turn.
+priv fn begin_run(h: Host, hosts: Hosts, inbox: Inbox, place: str, url: nt.net.Url, name: str, how: Manner) -> u32 {
+    let (door, end) = ChannelEnd.pair()
+    let desk = Inbox.open()
+    desk.set_caller(hosts.caller())
+    let href = url.href()
+    let store = h.page.with({ mut p => p.storage() }) ?? nt.store.StoreRef.none()
+    let maker = h.page.with({ mut p => p.url.clone() }) ?? nt.net.Url.blank()
+    // Another page may run it later, but pages of one context share a thread.
+    let birth = Birth { url: url.clone(), name: name.clone(), is_module: how.is_module, credentials: how.credentials, store, home: hosts.caller(), maker, end, creator: desk, top: desk, is_shared: true }
+    let slot = Option.Some(Run { number: 0, place: place.clone(), url: href, name: name.clone(), how, door, desk, birth: .Some(birth), host: .None, remote: .None, pages: [inbox], known: .None, has_begun: false })
+    hosts.with_runs() { mut all =>
+        let .Some(r) = std.mem.replace(mut slot, .None) else { return 0u32 }
+        // Old ones can still be there, so the last number is not free.
+        let number = 1u32
+        for x in all { number = std.num.max(number, x.number + 1) }
+        r.number = number
+        all.push(r)
+        number
+    } ?? 0
+}
+
+// Running them
+
+priv enum RunChore { Nothing, Birth { birth: Birth }, Turn { host: Host }, Over { remote: Remote } }
+
+/// Takes one step for the worker behind the page's link `k`. Every page that connected does so in its
+/// turns, since any of them can be the only one that is awake.
+fn turn_shared(h: Host, k: u64) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper } {
+    let found = h.with_web({ mut w => if k < w.workers.shared.links.len() { Option.Some((w.workers.hosts, w.workers.shared.links[k])) } else { Option.None } })
+    let .Some(.Some((hosts, link))) = found else { return .Wait { until: .None } }
+    // A thread says that it is over behind its last letter.
+    let due = hosts.with_runs() { mut all =>
+        let .Some(i) = all.find_index({ r => r.number == link.run }) else { return RunChore.Nothing }
+        if std.mem.replace(mut all[i].birth, .None) is .Some(birth) { return .Birth { birth } }
+        if all[i].remote is .Some(r) && r.is_over() { return .Over { remote: r } }
+        if all[i].host is .Some(host) { .Turn { host } } else { .Nothing }
+    } ?? .Nothing
+    if !(due is .Birth { .. }) && read_desk(h, hosts, link.run) { return .Ran }
+    match move due {
+        .Nothing => .Wait { until: .None }
+        .Birth { birth } => {
+            let started = start_worker(h, link.run, birth)
+            let _ = hosts.with_runs() { mut all =>
+                for r in mut all {
+                    if r.number != link.run { continue }
+                    match started {
+                        .Here { host } => { r.host = .Some(host) }
+                        .Away { remote } => { r.remote = .Some(remote) }
+                        .Nowhere => {}
+                    }
+                }
+            }
+            .Ran
+        }
+        .Over { remote } => {
+            remote.leave()
+            let _ = hosts.with_runs({ mut all => for r in mut all { if r.number == link.run { r.remote = .None } } })
+            end_run(h, hosts, link.run)
+            .Ran
+        }
+        .Turn { host } => {
+            let now = (h.realm({ mut r => r.time.now }) ?? 0).to_i64()
+            // Pages can have clocks of their own, and the worker's never goes back.
+            let since = link.since ?? now - (host.realm({ mut r => r.time.now }) ?? 0).to_i64()
+            let _ = h.with_web({ mut w => for l in mut w.workers.shared.links { if l.run == link.run { l.since = .Some(since) } } })
+            let _ = host.realm({ mut r => r.time.jump(std.num.max(now - since, 0).to_u64()) })
+            match turn(host) {
+                .Ran => {
+                    if is_duty_over(host) { end_run(h, hosts, link.run) }
+                    .Ran
+                }
+                .Wait { until } => .Wait { until: match until { .Some(t) => .Some(std.num.max(t.to_i64() + since, 0).to_u64()), .None => .None } }
+            }
+        }
+    }
+}
+
+/// Passes on what the worker had to say, and whether that was anything.
+priv fn read_desk(h: Host, hosts: Hosts, run: u32) -> bool {
+    let found = hosts.with_runs({ mut all => if all.find_index({ r => r.number == run }) is .Some(i) { Option.Some((all[i].desk, all[i].pages.clone())) } else { Option.None } })
+    let .Some(.Some((desk, pages))) = found else { return false }
+    let letters = desk.take()
+    if letters.is_empty() || pages.is_empty() { return false }
+    for l in move letters {
+        match move l {
+            .Missing { .. } => for p in pages { tell(h, p, .Shared { run, news: .Failed }) }
+            // Errors stay in the worker, as in Chromium. Only the end of its thread by a failed check has no
+            // address, and agents should know.
+            .Failed { failure, .. } => if failure.url.is_empty() && failure.line == 0 {
+                tell(h, pages[0], .Trouble { problem: Problem { message: failure.message.clone(), url: "", line: 0, column: 0, stack: "", at: 0.0 } })
+            }
+            .News { news } => {
+                match news {
+                    .Opened { worker, .. } => { let _ = hosts.with_runs({ mut all => for r in mut all { if r.number == run { r.known = .Some(worker) } } }) }
+                    .Began { .. } => {
+                        let _ = hosts.with_runs({ mut all => for r in mut all { if r.number == run { r.has_begun = true } } })
+                        for p in pages { tell(h, p, .Shared { run, news: .Began }) }
+                    }
+                    _ => {}
+                }
+                tell(h, pages[0], .News { news })
+            }
+            other => tell(h, pages[0], other)
+        }
+    }
+    true
+}
+
+/// The worker is over. Tells its pages.
+priv fn end_run(h: Host, hosts: Hosts, run: u32) needs { Js } {
+    let host = hosts.with_runs({ mut all => if all.find_index({ r => r.number == run }) is .Some(i) { std.mem.replace(mut all[i].host, .None) } else { Option.None } })
+    if host is .Some(.Some(w)) { end_worker(h, w) }
+    let _ = read_desk(h, hosts, run)
+    let .Some(r) = take_run(hosts, run) else { return }
+    for p in r.pages { tell(h, p, .Shared { run, news: .Over }) }
+    drop_run(h, r)
+}
+
+priv fn take_run(hosts: Hosts, run: u32) -> Option<Run> {
+    hosts.with_runs({ mut all => if all.find_index({ r => r.number == run }) is .Some(i) { all.try_remove(i) } else { Option.None } }) ?? .None
+}
+
+priv fn drop_run(h: Host, move r: Run) needs { Js } {
+    if r.birth is .Some(b) {
+        let _ = h.page.with({ mut p => p.network().with({ mut s => s.unpin_blob(b.url) }) })
+        close_ends(h, [b.end])
+    }
+    if r.host is .Some(w) { end_worker(h, w) }
+    if r.remote is .Some(x) { stop_remote(h, x) }
+    close_ends(h, [r.door])
+    r.desk.close()
+}
+
+/// A page closes. Workers whose last page it was end with it.
+priv fn leave_shared(h: Host) needs { Js } {
+    let .Some((hosts, inbox, shared)) = h.with_web({ mut w => (w.workers.hosts, w.inbox, std.mem.replace(mut w.workers.shared, SharedLinks.new())) }) else { return }
+    for o in shared.objects { if o.held.raw != 0 { Js.drop_value(o.held) } }
+    for l in shared.links {
+        let was = hosts.with_runs() { mut all =>
+            let .Some(i) = all.find_index({ r => r.number == l.run }) else { return Option.None }
+            let was_first = !all[i].pages.is_empty() && all[i].pages[0] == inbox
+            all[i].pages.retain({ p => p != inbox })
+            if all[i].pages.is_empty() { return Option.Some((Option.None<Inbox>, all[i].known, all[i].url.clone(), false)) }
+            if was_first { Option.Some((Option.Some(all[i].pages[0]), all[i].known, all[i].url.clone(), all[i].has_begun)) } else { Option.None }
+        } ?? .None
+        match was {
+            .None => {}
+            .Some((.None, _, _, _)) => { if take_run(hosts, l.run) is .Some(r) { drop_run(h, r) } }
+            // Another page speaks for the worker from now on.
+            .Some((.Some(next), .Some(worker), url, begun)) => {
+                next.put(.News { news: .Opened { worker, parent: .None, url, waits: false, is_shared: true } })
+                if begun { next.put(.News { news: .Began { worker } }) }
+            }
+            .Some(_) => {}
+        }
+    }
+}
+
+/// Reads what a page has to know of a shared worker.
+priv fn hear_shared(h: Host, run: u32, news: RunNews) needs { Js } {
+    if news == .Failed {
+        for id in h.with_web({ mut w => [o.id for o in w.workers.shared.objects if o.run == run] }) ?? [] { fail_shared(h, id) }
+        return
+    }
+    // No `error` can come any more, so the page alone decides how long it keeps the objects.
+    let held = h.with_web() { mut w =>
+        if news == .Over { w.workers.shared.links.retain({ l => l.run != run }) }
+        let out: Vec<Value> = []
+        for o in mut w.workers.shared.objects { if o.run == run { out.push(std.mem.replace(mut o.held, Value { raw: 0 })) } }
+        out
+    } ?? []
+    for v in held { if v.raw != 0 { Js.drop_value(v) } }
+}
+
+/// Fires `error` at one `SharedWorker`, which has no worker.
+priv fn fail_shared(h: Host, id: u32) needs { Js } {
+    let _ = fire(h, .Object { object: ObjectRef { interface: SHARED_WORKER, id } }, EVENT, nt.base.names.ERROR, Init { })
+    let held = h.with_web({ mut w => if w.workers.shared.objects.find_index({ o => o.id == id }) is .Some(i) { std.mem.replace(mut w.workers.shared.objects[i].held, Value { raw: 0 }) } else { Value { raw: 0 } } }) ?? Value { raw: 0 }
+    if held.raw != 0 { Js.drop_value(held) }
+}
+
+/// The hosts of the page's shared workers on this thread.
+priv fn shared_hosts(h: Host) -> Vec<Host> {
+    let runs = linked_runs(h)
+    if runs.is_empty() { return [] }
+    hosts_of(h).with_runs({ mut all => [x for r in all if runs.contains(r.number) && r.host is .Some(x)] }) ?? []
+}
+
+priv fn shared_remotes(h: Host) -> Vec<Remote> {
+    let runs = linked_runs(h)
+    if runs.is_empty() { return [] }
+    hosts_of(h).with_runs({ mut all => [x for r in all if runs.contains(r.number) && r.remote is .Some(x)] }) ?? []
+}
+
+priv fn linked_runs(h: Host) -> Vec<u32> { h.with_web({ mut w => [l.run for l in w.workers.shared.links] }) ?? [] }
+
+/// Whether one of them has yet to open, or has said something that its pages don't know yet.
+priv fn shared_is_new(h: Host) -> bool {
+    let runs = linked_runs(h)
+    if runs.is_empty() { return false }
+    hosts_of(h).with_runs({ mut all => all.any({ r => runs.contains(r.number) && (r.birth.is_some() || !r.desk.is_empty()) }) }) ?? false
+}
+
+// Inside the worker
+
+/// Fires `connect` for a message that came through [[Run.door]].
+priv fn fire_connect(h: Host, move message: Message) needs { Js } {
+    let world = main_world(h)
+    match try open_message(h, world, message) {
+        .Ok(o) => {
+            if prepare_event(h, MESSAGE_EVENT, "connect") is .Some(e) {
+                hold_field(h, e, MESSAGE_EVENT, "data", o.data)
+                let list = Js.array(world, o.ports)
+                hold_field(h, e, MESSAGE_EVENT, "ports", list)
+                Js.drop_value(list)
+                if o.ports.len() > 0 { hold_field(h, e, MESSAGE_EVENT, "source", o.ports[0]) }
+                send_event(h, e, .Window)
+            }
+            for p in o.ports { Js.drop_value(p) }
+            Js.drop_value(o.data)
+        }
+        .Err(e) => Js.drop_value(e.value)
+    }
+}
+
+/// Whether V8 could not read a script at all. Errors that a script throws have the place in their stack.
+priv fn is_unreadable(e: Exception) -> bool { e.message.contains("SyntaxError") && !e.stack.contains("\n    at ") }
+
+/// Makes a shared worker's global object from that of a dedicated one, after [[WORKER_SETUP]].
+priv const SHARED_SETUP: str = r#"(() => {
+  const own = SharedWorkerGlobalScope.prototype, { defineProperty } = Object;
+  for (const n of ['postMessage', 'onmessage', 'onmessageerror', 'cancelAnimationFrame', 'requestAnimationFrame', 'DedicatedWorkerGlobalScope', 'Worker']) delete globalThis[n];
+  Object.setPrototypeOf(globalThis, own);
+  let handler = null;
+  const hear = e => { if (typeof handler === 'function') handler.call(globalThis, e); };
+  const d = Object.getOwnPropertyDescriptor({
+    get onconnect() { return handler; },
+    set onconnect(f) {
+      f = typeof f === 'function' || typeof f === 'object' ? f : null;
+      if (f && !handler) addEventListener('connect', hear);
+      if (!f && handler) removeEventListener('connect', hear);
+      handler = f;
+    },
+  }, 'onconnect');
+  defineProperty(own, 'onconnect', d);
+})"#
+
+fn make_shared_world(h: Host, world: World) needs { Js } {
+    let .Some(setup) = run_script(h, world, SHARED_SETUP, "", 1) else { return }
+    let this = Js.undefined()
+    if invoke(h, world, setup, this, []) is .Some(v) { Js.drop_value(v) }
+    Js.drop_value(this)
+    Js.drop_value(setup)
+}
