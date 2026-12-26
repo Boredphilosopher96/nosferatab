@@ -46,6 +46,8 @@ pub struct Navigation {
     /// The page that asks, and what the server may learn about it.
     pub from: nt.net.Url
     pub policy: nt.net.ReferrerPolicy
+    /// The document that goes was not complete, so its `load` event never comes.
+    pub cuts: bool = false
 }
 
 /// What `h` asks for in the simplest case.
@@ -61,6 +63,8 @@ pub struct Trail {
     pub at: u64
     /// How many entries of later documents can still be reached.
     pub after: u64
+    /// The entries that a frame made. The page's own address is the one before.
+    pub framed: Vec<u64> = []
 }
 
 pub struct History {
@@ -72,43 +76,19 @@ pub struct History {
     /// Entries of other documents.
     priv before: u64
     priv after: u64
+    /// Of the outermost page: what the entries of the page and its frames came from, see [[travel]].
+    priv steps: Vec<u32>
+    /// How many of them lead to the current entry.
+    priv step: u64
 }
 
-pub fn History.new() -> History { History { entries: [], at: 0, manual_scroll: false, wanted: .None, before: 0, after: 0 } }
+pub fn History.new() -> History { History { entries: [], at: 0, manual_scroll: false, wanted: .None, before: 0, after: 0, steps: [], step: 0 } }
 
 /// The document that the page wants to be replaced by, once.
 pub fn take_navigation(h: Host) -> Option<Navigation> {
     let found = h.with_web({ mut w => std.mem.replace(mut w.history.wanted, .None) })
     if found is .Some(n) { n } else { .None }
 }
-
-/// The document's own entries. There is always one.
-pub fn trail(h: Host) -> Trail {
-    let now = page_url(h).href()
-    let t = h.with_web() { mut w =>
-        if w.history.entries.is_empty() { return Trail { urls: [now.clone()], at: 0, after: w.history.after } }
-        Trail { urls: [e.url.href() for e in w.history.entries], at: w.history.at, after: w.history.after }
-    }
-    t ?? Trail { urls: [now.clone()], at: 0, after: 0 }
-}
-
-/// Gives a new document its place in the session history. `trail` is from when it was left, and its
-/// states are lost.
-pub fn set_trail(h: Host, trail: Trail, before: u64, after: u64) {
-    let entries: Vec<Entry> = []
-    for url in trail.urls { entries.push(Entry { url: nt.net.Url.parse(url, .None) ?? nt.net.Url.blank(), state: Value { raw: 0 } }) }
-    let _ = h.with_web() { mut w =>
-        w.history.before = before
-        w.history.after = after
-        if entries.len() > 1 {
-            w.history.at = trail.at
-            w.history.entries = std.mem.take(mut entries)
-        }
-    }
-}
-
-/// Goes to another entry of the same document.
-pub fn go_within(h: Host, delta: i32) needs { Js, nt.text.Shaper } { traverse(h, delta) }
 
 priv fn location_members() -> Vec<Member> {
     let t: Vec<Member> = []
@@ -243,7 +223,7 @@ priv fn location_call(c: Call, args: [Arg], text: view str) needs { Js, nt.text.
             }
         }
         RELOAD => want(c.host, Navigation { replaces: true, reloads: true, ..navigation(c.host, page_url(c.host).href()) })
-        HISTORY_LENGTH => Js.ret_number((c.host.with_web({ mut w => std.num.max(w.history.entries.len(), 1) + w.history.before + w.history.after }) ?? 1).to_f64())
+        HISTORY_LENGTH => Js.ret_number((topmost(c.host).with_web({ mut w => w.history.steps.len() + 1 + w.history.before + w.history.after }) ?? 1).to_f64())
         HISTORY_STATE => {
             let v = c.host.with_web({ mut w => if w.history.entries.is_empty() { Value { raw: 0 } } else { w.history.entries[w.history.at].state } })
             if v is .Some(state) { if state.raw != 0 { return Js.ret_value(state) } }
@@ -279,8 +259,11 @@ priv fn throw_kept(to: nt.net.Url) needs { Js } {
     Js.throw_dom("SecurityError", "The current window does not have permission to navigate the target frame to '${to.href()}'.")
 }
 
+priv fn phase_of(h: Host) -> LoadPhase { h.realm({ mut r => r.loader.phase }) ?? .Idle }
+
 /// Records that the page asked for another document.
 priv fn want(h: Host, move n: Navigation) {
+    n.cuts = phase_of(h) != .Done
     let slot = Option.Some(move n)
     let _ = h.with_web() { mut w => w.history.wanted = std.mem.replace(mut slot, .None) }
 }
@@ -297,7 +280,9 @@ fn follow_as(h: Host, move to: nt.net.Url, replaces: bool, policy: Option<nt.net
         // SecurityOrigin::CanDisplay and the block of top-level data URLs.
         if to.scheme == "data" && around(h).is_none() || to.scheme == "file" && from.scheme != "file" { return note(h, "navigate.blocked", no_node()) }
         let made = navigation(h, to.href())
-        return want(h, Navigation { replaces, policy: policy ?? made.policy, ..made })
+        // A document that sends the user on before it is complete leaves no entry.
+        let is_early = phase_of(h) != .Idle && h.with_web({ mut w => w.reached.at[5] == 0.0 }) == .Some(true) && !is_active(h)
+        return want(h, Navigation { replaces: replaces || is_early, policy: policy ?? made.policy, ..made })
     }
     let same = to.fragment == from.fragment
     let new_hash = to.href()
@@ -315,7 +300,7 @@ priv fn record(h: Host, move to: nt.net.Url, state: Value, replaces: bool) -> Ve
     show_url(h, to)
     let slot = Option.Some(Entry { url: move to, state })
     let window = h.page.with({ mut p => p.window() }) ?? nt.page.CssRect.zero()
-    h.with_web() { mut w =>
+    let gone = h.with_web() { mut w =>
         let gone: Vec<Value> = []
         let .Some(entry) = std.mem.replace(mut slot, .None) else { return gone }
         let s = w.history.entries.len()
@@ -328,7 +313,6 @@ priv fn record(h: Host, move to: nt.net.Url, state: Value, replaces: bool) -> Ve
         w.history.entries[w.history.at].x = window.x
         w.history.entries[w.history.at].y = window.y
         // A new entry cuts off the ones ahead.
-        w.history.after = 0
         for i in w.history.at + 1..w.history.entries.len() { gone.push(w.history.entries[i].state) }
         w.history.entries.truncate(w.history.at + 1)
         w.history.entries.push(entry)
@@ -338,6 +322,8 @@ priv fn record(h: Host, move to: nt.net.Url, state: Value, replaces: bool) -> Ve
         w.history.at = w.history.entries.len() - 1
         gone
     } ?? []
+    if !replaces { add_step(h) }
+    gone
 }
 
 /// The states of a document that goes away, which its history still holds.
@@ -433,26 +419,20 @@ priv fn change_state(c: Call, args: [Arg], text: view str) needs { Js } {
     drop_states(record(c.host, move to, state, c.op == REPLACE_STATE))
 }
 
-/// Goes to another entry. One of another document is for the driver to load.
-priv fn traverse(h: Host, delta: i32) needs { Js, nt.text.Shaper } {
+/// Goes to another entry of the document itself. False when it has none there.
+priv fn traverse_own(h: Host, delta: i64) -> bool needs { Js, nt.text.Shaper } {
     let from = page_url(h)
     let window = h.page.with({ mut p => p.window() }) ?? nt.page.CssRect.zero()
     let to = h.with_web() { mut w =>
-        let at = w.history.at.to_i64() + delta.to_i64()
-        let last = std.num.max(w.history.entries.len(), 1).to_i64() - 1
-        if at < 0 || at > last {
-            let there = if at < 0 { -at <= w.history.before.to_i64() } else { at - last <= w.history.after.to_i64() }
-            if there { w.history.wanted = .Some(Navigation { url: "", replaces: false, reloads: false, delta, from: from.clone(), policy: .NoReferrer }) }
-            return Option.None
-        }
-        if w.history.entries.is_empty() { return Option.None }
+        let at = w.history.at.to_i64() + delta
+        if at < 0 || at >= w.history.entries.len().to_i64() { return Option.None }
         w.history.entries[w.history.at].x = window.x
         w.history.entries[w.history.at].y = window.y
         w.history.at = at.to_u64()
         let e = w.history.entries[w.history.at]
         Option.Some((e.url.clone(), e.x, e.y))
     }
-    let .Some(.Some((url, x, y))) = to else { return }
+    let .Some(.Some((url, x, y))) = to else { return false }
     show_url(h, url)
     fire_pop_state(h)
     let _ = set_target(h)
@@ -460,6 +440,7 @@ priv fn traverse(h: Host, delta: i32) needs { Js, nt.text.Shaper } {
         let _ = h.page.with({ mut p => p.scroll_to(nt.dom.ROOT, .Some(x), .Some(y)) })
     }
     if from.fragment != url.fragment && from.without_fragment() == url.without_fragment() { fire_hash_change(h, from.href(), url.href()) }
+    true
 }
 
 priv fn fire_pop_state(h: Host) needs { Js } {
