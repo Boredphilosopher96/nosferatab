@@ -40,6 +40,7 @@ while IFS=$'\t' read -r _ n actor; do
   git fetch -q origin "$sha"
   if git merge-base --is-ancestor "$sha" "$base"; then drop "$n" "$sha" "main already has all of it"; continue; fi
   if changes_queue "$sha"; then drop "$n" "$sha" "it changes .github or tools/merge.sh, which the design thread merges by hand"; continue; fi
+  if holds_packages "$sha"; then drop "$n" "$sha" "$packages_help"; continue; fi
   if [ "$(linux_state "$sha")" != green ]; then drop "$n" "$sha" "Linux is not green on its newest commit"; continue; fi
   mac=$(jq -r '.body // ""' <<< "$pr" | tr -d '\r' | { grep -oE "^macOS: passed on Sam's Mac at [0-9a-f]{40}" || true; } | tail -1 | grep -oE '[0-9a-f]{40}$' || true)
   if [ -n "$mac" ] && [ -n "$(mac_problem "$mac" "$sha")" ]; then mac=; fi
