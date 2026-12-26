@@ -1,0 +1,122 @@
+/// Changes to the tree that can be undone: an edit in an editable region is a list of them. Live ranges
+/// and mutation observers see them as they see what scripts do.
+namespace nt.page
+
+pub enum Step {
+    Put { node: nt.base.NodeRef, parent: nt.base.NodeRef, before: nt.base.NodeRef }
+    Take { node: nt.base.NodeRef, parent: nt.base.NodeRef, before: nt.base.NodeRef }
+    /// Bytes of a text node.
+    Splice { node: nt.base.NodeRef, at: u32, removed: str, added: str }
+    Attr { node: nt.base.NodeRef, name: nt.base.Atom, old: Option<str>, new: Option<str> }
+}
+
+/// A place that can outlive its node.
+@derive(Copy, Eq)
+pub struct Spot { pub node: nt.base.NodeRef, pub offset: u32 }
+
+/// What one or more edits did to a region.
+pub struct TreeChange {
+    pub steps: Vec<Step>
+    /// The ends of the selection before and after.
+    pub before: (Spot, Spot)
+    pub after: (Spot, Spot)
+}
+
+pub fn Page.spot(p: Page, at: nt.dom.Point) -> Spot { Spot { node: p.doc.handle(at.node), offset: at.offset } }
+
+/// The place as far as it still exists.
+pub fn Page.point_of(p: Page, s: Spot) -> Option<nt.dom.Point> {
+    let n = p.connected(s.node)?
+    .Some(nt.dom.Point { node: n, offset: std.num.min(s.offset, p.length_of(n)) })
+}
+
+/// The largest offset in a node.
+pub fn Page.length_of(p: Page, n: nt.base.NodeId) -> u32 {
+    if p.doc.kind(n) == .Element || p.doc.node(n).first.is_none() && p.doc.text(n).is_empty() {
+        let last = p.doc.node(n).last
+        return if last.is_none() { 0 } else { p.doc.child_index(last) + 1 }
+    }
+    units_before(p.doc.text(n), std.u32.MAX)
+}
+
+priv fn step_size(s: Step) -> u64 {
+    match s {
+        .Splice { removed, added, .. } => 32 + removed.len() + added.len()
+        .Attr { old, new, .. } => 32 + (if old is .Some(o) { o.len() } else { 0 }) + (if new is .Some(n) { n.len() } else { 0 })
+        _ => 32
+    }
+}
+
+priv fn ref_to(p: Page, n: nt.base.NodeId) -> nt.base.NodeRef { if n.is_none() { nothing() } else { p.doc.handle(n) } }
+
+/// Puts a node that is nowhere in front of `before`.
+pub fn Page.put(mut p: Page, mut log: Vec<Step>, parent: nt.base.NodeId, node: nt.base.NodeId, before: nt.base.NodeId) {
+    if node.is_none() || (try p.doc.insert(parent, node, before)).is_err() { return }
+    log.push(.Put { node: p.doc.handle(node), parent: p.doc.handle(parent), before: ref_to(p, before) })
+}
+
+pub fn Page.take(mut p: Page, mut log: Vec<Step>, node: nt.base.NodeId) {
+    let at = p.doc.node(node)
+    if at.parent.is_none() { return }
+    log.push(.Take { node: p.doc.handle(node), parent: p.doc.handle(at.parent), before: ref_to(p, at.next) })
+    p.doc.detach(node)
+}
+
+/// Moves a node with its place in the log.
+pub fn Page.shift(mut p: Page, mut log: Vec<Step>, node: nt.base.NodeId, parent: nt.base.NodeId, before: nt.base.NodeId) {
+    p.take(mut log, node)
+    p.put(mut log, parent, node, before)
+}
+
+/// Replaces bytes of a text node.
+pub fn Page.splice(mut p: Page, mut log: Vec<Step>, node: nt.base.NodeId, from: u32, to: u32, added: view str) {
+    let old = p.doc.text(node)[from.to_u64()..to.to_u64()].clone()
+    if old == added { return }
+    write_text(mut p, node, from, old, added)
+    log.push(.Splice { node: p.doc.handle(node), at: from, removed: move old, added: added.to_owned() })
+}
+
+priv fn write_text(mut p: Page, node: nt.base.NodeId, at: u32, removed: view str, added: view str) {
+    let text = p.doc.text(node)
+    let new = "${text[0..at.to_u64()]}$added${text[(at.to_u64() + removed.len())..]}"
+    let units = units_before(text, at)
+    p.doc.edit_text(node, move new, units, units_before(removed, std.u32.MAX), units_before(added, std.u32.MAX))
+}
+
+pub fn Page.put_attr(mut p: Page, mut log: Vec<Step>, node: nt.base.NodeId, name: nt.base.Atom, move new: Option<str>) {
+    let old: Option<str> = if p.doc.attr(node, name) is .Some(v) { .Some(v.to_owned()) } else { .None }
+    write_attr(mut p, node, name, new)
+    log.push(.Attr { node: p.doc.handle(node), name, old: move old, new: move new })
+}
+
+priv fn write_attr(mut p: Page, node: nt.base.NodeId, name: nt.base.Atom, value: Option<str>) {
+    if value is .Some(v) { p.doc.set_attr(mut p.names, node, name, v.clone()) } else { p.doc.remove_attr(node, name) }
+}
+
+/// Undoes the steps, or does them again. Leaves out what no longer fits, because a script changed it.
+priv fn replay(mut p: Page, steps: [Step], again: bool) {
+    for i in 0..steps.len() {
+        match steps[if again { i } else { steps.len() - 1 - i }] {
+            .Put { node, parent, before } => if again { put_back(mut p, node, parent, before) } else if p.doc.resolve(node) is .Some(n) { p.doc.detach(n) }
+            .Take { node, parent, before } => if !again { put_back(mut p, node, parent, before) } else if p.doc.resolve(node) is .Some(n) { p.doc.detach(n) }
+            .Splice { node, at, removed, added } => {
+                let .Some(n) = p.doc.resolve(node) else { continue }
+                let from = if again { removed } else { added }
+                let to = if again { added } else { removed }
+                let text = p.doc.text(n)
+                let end = at.to_u64() + from.len()
+                if end > text.len() || !text.is_char_boundary(at.to_u64()) || !text.is_char_boundary(end) || text[at.to_u64()..end] != from { continue }
+                write_text(mut p, n, at, from, to)
+            }
+            .Attr { node, name, old, new } => if p.doc.resolve(node) is .Some(n) { write_attr(mut p, n, name, if again { new.clone() } else { old.clone() }) }
+        }
+    }
+}
+
+priv fn put_back(mut p: Page, node: nt.base.NodeRef, parent: nt.base.NodeRef, before: nt.base.NodeRef) {
+    let .Some(n) = p.doc.resolve(node) else { return }
+    let .Some(up) = p.doc.resolve(parent) else { return }
+    let next = p.doc.resolve(before) ?? nt.base.NodeId.none()
+    if !next.is_none() && p.doc.node(next).parent != up { next = nt.base.NodeId.none() }
+    if !p.doc.is_within(up, n) { let _ = try p.doc.insert(up, n, next) }
+}

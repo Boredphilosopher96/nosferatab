@@ -19,22 +19,30 @@ pub struct Change {
     len: u64
     before: nt.dom.Selection
     run: Run
+    /// Set for an edit in an editable region, and then the rest is empty.
+    tree: Option<TreeChange>
 }
 
 pub struct Undo { priv done: Vec<Change>, priv undone: Vec<Change>, priv held: u64 }
 
 pub fn Undo.new() -> Undo { Undo { done: [], undone: [], held: 0 } }
 
-priv fn Change.size(c: Change) -> u64 { c.removed.len() + c.added.len() }
+priv fn Change.size(c: Change) -> u64 {
+    let n = c.removed.len() + c.added.len()
+    if c.tree is .Some(t) { for s in t.steps { n += step_size(s) } }
+    n
+}
 
-priv fn Undo.push(mut u: Undo, move c: Change) {
+priv fn Undo.push(mut u: Undo, move given: Change) {
+    let c = given
     for old in move std.mem.take(mut u.undone) { u.held -= old.size() }
-    u.held += c.size()
+    let size = c.size()
+    u.held += size
     if (try u.done.pop()).ok() is .Some(last) {
         let kept = last
         let was = kept.size()
-        if joined(mut kept, c) {
-            u.held = u.held - was - c.size() + kept.size()
+        if joined_tree(mut kept, mut c) || joined(mut kept, c) {
+            u.held = u.held - was - size + kept.size()
             u.done.push(move kept)
             return
         }
@@ -46,9 +54,25 @@ priv fn Undo.push(mut u: Undo, move c: Change) {
     }
 }
 
+/// The same for a region, where the selection tells whether it goes on in the same place.
+priv fn joined_tree(mut a: Change, mut b: Change) -> bool {
+    if a.run == .Whole || a.run != b.run || a.field != b.field { return false }
+    let .Some(x) = std.mem.replace(mut a.tree, .None) else { return false }
+    let all = x
+    let joins = b.tree is .Some(y) && all.after == y.before
+    if joins {
+        if std.mem.replace(mut b.tree, .None) is .Some(y) {
+            all.after = y.after
+            for s in move y.steps { all.steps.push(move s) }
+        }
+    }
+    a.tree = .Some(move all)
+    joins
+}
+
 /// Lets a step go on with the next edit, if that is more of the same at the same place.
 priv fn joined(mut a: Change, b: Change) -> bool {
-    if a.run == .Whole || a.run != b.run || a.field != b.field { return false }
+    if a.run == .Whole || a.run != b.run || a.field != b.field || a.tree.is_some() || b.tree.is_some() { return false }
     // Otherwise something else changed the text in between.
     if b.len + b.removed.len() != a.len + b.added.len() { return false }
     if a.run == .Typing {
@@ -77,12 +101,19 @@ pub fn Page.edit(mut p: Page, n: nt.base.NodeId, text: view str, run: Run, befor
     // A field may clean up what it gets. Then there is no telling what went where.
     if new.len() < kept || !new.is_char_boundary(end) || new[0..at] != old[0..at] || new[end..new.len()] != old[to..old.len()] { return true }
     let field = p.doc.handle(n)
-    let change = Change { field, at, removed: old[at..to].clone(), added: new[at..end].clone(), len: new.len(), before, run }
+    let change = Change { field, at, removed: old[at..to].clone(), added: new[at..end].clone(), len: new.len(), before, run, tree: .None }
     p.input.undo.push(move change)
     true
 }
 
-/// The field that undo, or redo with `again`, would change next. Drops the steps that no longer fit,
+/// Remembers an edit in an editable region.
+pub fn Page.keep_edit(mut p: Page, host: nt.base.NodeId, move change: TreeChange, run: Run) {
+    if change.steps.is_empty() { return }
+    let field = p.doc.handle(host)
+    p.input.undo.push(Change { field, at: 0, removed: "", added: "", len: 0, before: nt.dom.Selection.at(0), run, tree: .Some(move change) })
+}
+
+/// The field or region that undo, or redo with `again`, would change next. Drops the steps that no longer fit,
 /// because a script changed the text.
 pub fn Page.next_undo(mut p: Page, again: bool) -> Option<nt.base.NodeRef> {
     loop {
@@ -90,7 +121,10 @@ pub fn Page.next_undo(mut p: Page, again: bool) -> Option<nt.base.NodeRef> {
         if from.is_empty() { return .None }
         let c = from[from.len() - 1]
         let field = c.field
-        if p.connected(field) is .Some(n) && p.is_text_field(n) && fits(p.doc.shown_text(n), c, again) { return .Some(field) }
+        if p.connected(field) is .Some(n) {
+            if c.tree.is_some() { if p.is_editing_host(n) { return .Some(field) } }
+            else if p.is_text_field(n) && fits(p.doc.shown_text(n), c, again) { return .Some(field) }
+        }
         let size = c.size()
         p.input.undo.held -= size
         if again { let _ = try p.input.undo.undone.pop() } else { let _ = try p.input.undo.done.pop() }
@@ -106,12 +140,20 @@ priv fn holds(text: view str, at: u64, part: view str, len: u64) -> bool {
     text.len() == len && end <= len && text.is_char_boundary(at) && text.is_char_boundary(end) && text[at..end] == part
 }
 
-/// Undoes or redoes the step of [[Page.next_undo]]. Answers whether there was one.
-pub fn Page.step_undo(mut p: Page, again: bool) -> bool {
-    let .Some(field) = p.next_undo(again) else { return false }
+/// Undoes or redoes the step of [[Page.next_undo]]. Answers whether there was one, and in a region what
+/// is selected then.
+pub fn Page.step_undo(mut p: Page, again: bool) -> (bool, Option<(Spot, Spot)>) {
+    let .Some(field) = p.next_undo(again) else { return (false, .None) }
     let taken = if again { (try p.input.undo.undone.pop()).ok() } else { (try p.input.undo.done.pop()).ok() }
-    let .Some(c) = move taken else { return false }
+    let .Some(c) = move taken else { return (false, .None) }
     let n = field.node
+    if c.tree is .Some(t) {
+        replay(mut p, t.steps, again)
+        let to = if again { t.after } else { t.before }
+        if again { p.input.undo.done.push(move c) } else { p.input.undo.undone.push(move c) }
+        p.input.undo.end_run()
+        return (true, .Some(to))
+    }
     let there = if again { c.removed.len() } else { c.added.len() }
     p.select(n, nt.dom.Selection { from: c.at.to_u32(), to: (c.at + there).to_u32(), direction: .None })
     let _ = p.replace_selection(n, if again { c.added } else { c.removed })
@@ -119,7 +161,7 @@ pub fn Page.step_undo(mut p: Page, again: bool) -> bool {
     if again { p.input.undo.done.push(move c) } else { p.input.undo.undone.push(move c) }
     // Typing after this is a step of its own.
     p.input.undo.end_run()
-    true
+    (true, .None)
 }
 
 /// The next edit begins a new step.
