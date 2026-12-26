@@ -45,8 +45,10 @@ typedef struct { uint32_t iface, id; } nt_v8_object;
 /* One node as the engine keeps it. Links are node ids, and 0 is none. */
 typedef struct { uint32_t parent, first, last, prev, next, name, data; uint8_t kind, ns; uint16_t flags; } nt_v8_tree_node;
 
+/* What the host knows the page of a group by: nt.script.Host. Only `group` means something here. */
+typedef struct { uint64_t page, objects, events, web; uint32_t group; } nt_v8_page;
 /* One call from a script. `self` is `this`. */
-typedef struct { nt_v8_rt *rt; uint64_t user; uint32_t group, world, op, pad; nt_v8_arg self; } nt_v8_call;
+typedef struct { nt_v8_rt *rt; uint64_t user; nt_v8_page page; uint32_t world, op; nt_v8_arg self; } nt_v8_call;
 /* The operation of a call that carries others, which waited until the host was needed. `self` is empty,
  * and the arguments are those of all calls, each behind a head: `this`, with the number of arguments in
  * `pad` and the operation in `handle`. There is no answer, and scripts must not run. */
@@ -118,7 +120,7 @@ NT_API int32_t nt_v8_member(nt_v8_rt *, uint32_t iface, uint32_t kind, uint32_t 
 /* Makes a global object ahead of time, which is most of the work of opening a world. Returns 0 if
  * nothing was left to do. Also collects closed worlds. Call it while nobody waits. */
 NT_API int32_t nt_v8_prepare(nt_v8_rt *);
-NT_API uint32_t nt_v8_world_open(nt_v8_rt *, uint32_t group, const uint8_t *name, size_t len);
+NT_API uint32_t nt_v8_world_open(nt_v8_rt *, const nt_v8_page *page, const uint8_t *name, size_t len);
 /* Drops every object of the world that is still held. Other worlds may keep its functions, which then
  * no longer reach the host. */
 NT_API void nt_v8_world_close(nt_v8_rt *, uint32_t world);
