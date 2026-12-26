@@ -37,8 +37,6 @@ priv struct Tab {
     console: Console
     /// The numbers of its documents in the network session, oldest first.
     owners: Vec<u32>
-    /// The last profile that ended, so that asking again finds it.
-    profile: Option<nt.proto.Profile>
     /// The document that is on its way.
     loading: Option<Loading>
     /// Why the last navigation came to nothing, or empty.
@@ -49,6 +47,8 @@ priv struct Tab {
     extended: bool
     /// The system clock when the page began to wait for the network, or 0.
     online_since: u64
+    /// The last profile, and the document that it ended in.
+    profile: Option<(nt.proto.Profile, u32)>
 }
 
 /// A document whose answer has not arrived. The page keeps the old one until then.
@@ -72,8 +72,7 @@ priv struct Waiting {
     since: u64
     /// Page time.
     limit: u64
-    /// How far an action on an element got.
-    attempt: Option<nt.script.Attempt>
+    attempt: Option<Try>
     /// The batch that this is a step of.
     batch: Option<u64>
     /// What [[Step.Asked]] said.
@@ -85,6 +84,8 @@ enum Step {
     Done { answer: nt.proto.Answer }
     /// Try again after the page's next turn, until this much page time passed.
     Later { within_ms: u32 }
+    /// Like `Later`, with no more than this time from now on.
+    Soon { within_ms: u32 }
     /// Like `Later`, for the answer to this question to V8.
     Asked { question: u64, within_ms: u32 }
 }
@@ -167,6 +168,10 @@ pub fn Browser.submit(mut b: Browser, move e: nt.proto.Envelope) { b.queue.push(
 
 /// Whether a command still has no reply.
 pub fn Browser.is_busy(b: Browser) -> bool { !b.queue.is_empty() || !b.waiting.is_empty() }
+
+/// How many documents were opened, and how many pages there are. Another answer than before means that
+/// a page has left things behind.
+pub fn Browser.documents(b: Browser) -> (u32, u64) { (b.next_owner, b.tabs.len()) }
 
 /// A page itself, for what no command does.
 pub fn Browser.host(b: Browser, page: u32) -> Option<nt.script.Host> {
@@ -399,12 +404,19 @@ priv fn Browser.show_last(mut b: Browser)
 }
 
 /// Starts a command, or tries a waiting one again. `limit` is set for the latter.
-priv fn Browser.step(mut b: Browser, move e: nt.proto.Envelope, since: u64, move limit: Option<u64>, batch: Option<u64>, move attempt: Option<nt.script.Attempt>, question: u64)
+priv fn Browser.step(mut b: Browser, move e: nt.proto.Envelope, since: u64, move limit: Option<u64>, batch: Option<u64>, move attempt: Option<Try>, question: u64)
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder }
 {
     let blob: Vec<u8> = []
     let tried = attempt
-    if limit.is_none() { for i in 0..b.tabs.len() { if b.tabs[i].id == e.page { b.tabs[i].followed = 0 } } }
+    if limit.is_none() {
+        for i in 0..b.tabs.len() {
+            if b.tabs[i].id == e.page {
+                b.tabs[i].followed = 0
+                nt.script.expect_frames(b.tabs[i].host)
+            }
+        }
+    }
     let is_loading = limit.is_some() && tried.is_none()
     let done: Result<Step, nt.proto.Failure> = if e.command is .Seek { target, text } {
         let is_due = limit is .Some(l) && b.page_time(e.page) >= l
@@ -423,6 +435,10 @@ priv fn Browser.step(mut b: Browser, move e: nt.proto.Envelope, since: u64, move
             b.answer(e.id, batch, answer, move blob)
         }
         .Ok(.Later { within_ms }) => b.put_off(e, since, limit, within_ms, batch, tried, 0)
+        .Ok(.Soon { within_ms }) => {
+            let soon = b.page_time(e.page) + within_ms.to_u64() * 1_000_000
+            b.put_off(e, since, .Some(std.num.min(limit ?? soon, soon)), within_ms, batch, tried, 0)
+        }
         .Ok(.Asked { question: asked, within_ms }) => b.put_off(e, since, limit, within_ms, batch, .None, asked)
         .Err(f) => b.answer(e.id, batch, .Failed { failure: f }, [])
     }
@@ -431,7 +447,7 @@ priv fn Browser.step(mut b: Browser, move e: nt.proto.Envelope, since: u64, move
 /// A frame of a page, rounded up.
 priv const FRAME_MS: u32 = 17
 
-priv fn Browser.put_off(mut b: Browser, move e: nt.proto.Envelope, since: u64, limit: Option<u64>, within_ms: u32, batch: Option<u64>, move attempt: Option<nt.script.Attempt>, question: u64) needs { std.sys.Clock } {
+priv fn Browser.put_off(mut b: Browser, move e: nt.proto.Envelope, since: u64, limit: Option<u64>, within_ms: u32, batch: Option<u64>, move attempt: Option<Try>, question: u64) needs { std.sys.Clock } {
     let until = limit ?? b.page_time(e.page) + within_ms.to_u64() * 1_000_000
     b.waiting.push(Waiting { e: move e, since, limit: until, batch, attempt, question })
 }
@@ -459,10 +475,17 @@ priv fn Browser.retry(mut b: Browser, i: u64, now: u64)
             let last: Result<Waiting, std.NotFound> = try b.waiting.pop()
             if move last is .Ok(late) {
                 if ends_with_time(late.e.command) {
-                    b.answer(late.e.id, late.batch, .Done, [])
+                    let settles = late.e.command is .Wait { until, .. } && until == .Settled
+                    let running = if settles { b.tabs[i].host.page.with({ mut p => p.awaited() }) ?? 0 } else { 0 }
+                    b.answer(late.e.id, late.batch, if running > 0 { .Value { text: "still loading, $running requests run" } } else { .Done }, [])
                     continue
                 }
-                let why = match late.attempt { .Some(t) => b.obstacle(page, late.e.command, t.stuck()), .None => failure("timeout", "the page did not get there in time", "wait longer, or see its logs for what it is doing") }
+                if late.attempt is .Some(t) && t.unsure {
+                    // From here on it is like any other action, with all of its time.
+                    b.step(late.e, late.since, .None, late.batch, .Some(Try.new(true)), 0)
+                    continue
+                }
+                let why = match late.attempt { .Some(t) => b.obstacle(page, late.e.command, t.at.stuck()), .None => failure("timeout", "the page did not get there in time", "wait longer, or see its logs for what it is doing") }
                 b.answer(late.e.id, late.batch, .Failed { failure: why }, [])
             }
         }
@@ -505,6 +528,8 @@ priv fn Browser.turn_tab(mut b: Browser, i: u64) -> Turn
     let did = nt.script.turn(h)
     // How long a page's own work takes is not a server's delay, and must not use up its time.
     if did == .Ran && b.tabs[i].online_since > 0 { b.tabs[i].online_since = std.sys.Clock.now() }
+    // The raster layer keeps a file once for all pages, so it gets each as soon as it is there.
+    let _ = h.page.with({ mut p => if p.images.has_unsent() { p.send_images() } })
     if did == .Ran && b.tabs[i].console.open { b.hear(i) }
     b.report_phases(i)
     let time = h.realm({ mut r => r.time }) ?? nt.script.Timeline.new(true, 0)
@@ -654,9 +679,7 @@ priv fn execute(mut b: Browser, page: u32, command: nt.proto.Command, mut blob: 
         }
         .Evaluate { source } => {
             let i = b.tab(page)?
-            let question = b.start_evaluate(i, source)
-            // Most values are there at once.
-            return b.evaluated(i, question)?
+            return b.evaluate(i, source)?
         }
         .Navigate { url, .. } => {
             let i = b.tab(page)?
@@ -713,7 +736,7 @@ priv fn execute(mut b: Browser, page: u32, command: nt.proto.Command, mut blob: 
             match move made { .Outline { text, .. } => .Outline { text: move text, errors }, other => move other }
         }
         .Metrics => h.page.with({ mut p => metrics(mut p) }) ?? .Done
-        .Perf => perf(mut b, i)
+        .Perf => b.perf(i)
         .Reload => {
             b.reload(i)?
             .Done
@@ -730,6 +753,7 @@ priv fn execute(mut b: Browser, page: u32, command: nt.proto.Command, mut blob: 
         }
         .Inspect { session, message } => {
             if !b.tabs[i].sessions.contains(session) { b.tabs[i].sessions.push(session) }
+            if is_user_gesture(message) { nt.script.activate(h) }
             nt.script.inspect(h, session, std.bytes.of_str(message))
             .Done
         }
@@ -1091,7 +1115,7 @@ priv fn Browser.commit(mut b: Browser, i: u64, document: u32, how: Arrival, move
         if b.waiting[k].e.page != page { continue }
         b.waiting[k].limit = after + b.waiting[k].limit.saturating_sub(before)
         // What it saw was the old document.
-        if b.waiting[k].attempt.is_some() { b.waiting[k].attempt = .Some(nt.script.Attempt.new()) }
+        if b.waiting[k].attempt.is_some() { b.waiting[k].attempt = .Some(Try.new(false)) }
     }
     b.tabs[i].host = host
     b.tabs[i].document = document
@@ -1150,4 +1174,37 @@ priv fn gaps(p: nt.page.Page) -> Vec<nt.proto.Gap> {
         out.push(nt.proto.Gap { area, impact, what: g.what.clone(), count: g.count })
     }
     out
+}
+
+/// Whether a script counts as run by the user, V8InspectorClient::beginUserGesture.
+priv fn is_user_gesture(message: view str) -> bool {
+    // Few messages have it, and some are large.
+    if !message.contains("\"userGesture\"") { return false }
+    try {
+        let c = std.json.Cursor.new(std.bytes.of_str(message))
+        let runs = false
+        let is_set = false
+        while c.next_field()? is .Some(f) {
+            if std.json.key_eq(f.key_raw, "method") {
+                let method = f.value.as_str()?
+                runs = method == "Runtime.evaluate" || method == "Runtime.callFunctionOn"
+            } else if std.json.key_eq(f.key_raw, "params") {
+                let params = f.value
+                while params.next_field()? is .Some(g) {
+                    if std.json.key_eq(g.key_raw, "userGesture") { is_set = g.value.as_bool()? }
+                }
+            }
+        }
+        runs && is_set
+    } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+test "a script counts as run by the user only when its command says so" {
+    assert is_user_gesture("{\"id\":1,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"1\",\"userGesture\": true}}")
+    assert is_user_gesture("{\"id\":1,\"params\":{\"userGesture\":true},\"method\":\"Runtime.callFunctionOn\"}")
+    assert !is_user_gesture("{\"id\":1,\"method\":\"Runtime.evaluate\",\"params\":{\"userGesture\":false}}")
+    assert !is_user_gesture("{\"id\":1,\"method\":\"Runtime.getProperties\",\"params\":{\"userGesture\":true}}")
+    assert !is_user_gesture("{\"id\":1,\"method\":\"Runtime.evaluate\",\"params\":{\"arguments\":[{\"userGesture\":true}]}}")
 }

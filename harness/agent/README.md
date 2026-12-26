@@ -7,10 +7,14 @@ what an agent pays: context, calls, time, memory and CPU.
 npm ci --prefix harness/agent
 node harness/agent/cost.mjs --browser out/nosferatab             # add --chromium PATH for a browser of your own
 node harness/agent/cost.mjs --browser out/nosferatab --only todo --show   # every call and answer
+node harness/agent/cost.mjs --browser out/nosferatab --limits           # fails when a task costs more than its limits
 ```
 
 `tasks.mjs` has the steps, and `pages/` the pages. An agent that doesn't know the page takes the cheapest
 sensible path with the tools of each side, and each step checks that the answer shows what it needs.
+
+The task `dashboard` uses the heavy app of `harness/perf/dashboard` with 100,000 rows, and has limits for
+context, memory and CPU time. CI checks these on main, with a program from `tools/build.sh`.
 
 Read the numbers with care:
 
