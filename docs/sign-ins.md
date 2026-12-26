@@ -147,13 +147,17 @@ Touch ID or the Mac's password. This is built, and not yet tried with a person:
 | The secret is for | Asked by default | Why |
 |---|---|---|
 | Loopback origins only | Never | Test accounts on the person's own machine, and tests must run with nobody there |
-| Anything else | At the first password that a browser session sends to an origin | One question for one sign-in, at the moment that it says something: "Sign in to acme.okta.com with okta?" |
+| Anything else | At the first password that a browser session sends to a place, which is an origin and a path | One question for one sign-in, at the moment that it says something: "Sign in at https://acme.okta.com/idp/idx/identify with okta?" |
 | Anything, stored with `--ask always` | Each time it is sent | For accounts that can do harm |
 
 - The keeper asks when the password is about to leave, not when a field is filled, so the question names the real address.
+- A yes holds for that path alone. The same server may keep what is sent to `/profile` and show it on the next page, so
+  `/profile` is another question.
 - The rule is sealed in the vault. To change it, the secret has to be stored again, which needs the password itself.
 - If nobody answers within a minute, or the person says no, the agent gets `needs_person` and can go on with other work.
   What was filled is worthless from then on, so a page can't have the person asked again and again.
+- After a no, the secret rests for ten minutes in that browser. Native code that took over the pages could otherwise fill
+  it once more and ask until the person gives in.
 - Linux has no way to ask. A password for a real site is refused there, unless it was stored with `--ask never`.
 - Asking at every use by default would teach people to say yes without reading.
 - It doesn't limit what an agent does once it is signed in.
@@ -338,7 +342,10 @@ Said plainly, so that nobody relies on it:
   limits an agent that has only the tools.
 - **A page that the right server shows later.** Only the answer to the request with the password is searched for echoes. If a script
   on the provider's page, or an agent that a page talked into it, sends the stand-in as a display name or a comment, the server
-  stores the password, and the next page shows it. `--path` closes this, and without it any path of the origin will do.
+  stores the password, and the next page shows it. A person's yes is
+  for one path, which stops this for a password that asks, if they read the path. `--path` closes it for any password.
+- **A page that its own server puts in a sandbox** (`Content-Security-Policy: sandbox`). Browsers treat it as a site of its own, and we
+  still fill a password there by its address. The server that sent the page is the one that gets the password, so nothing leaks to another.
 - **Echoes in unusual clothes.** The keeper knows the password as it is, and as forms, JSON, JavaScript, HTML and Latin-1 write it, each character
   in its own way. A server that repeats it in Base64, UTF-16, escaped twice, in capitals or only in part gets past it.
 - **Guessing, where a server repeats what it is sent.** A script can send guesses beside the stand-in, and the right one is hidden in the answer.
