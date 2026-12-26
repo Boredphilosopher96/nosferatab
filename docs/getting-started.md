@@ -80,7 +80,7 @@ Put steps in a file, here `first.json`:
 }
 ```
 
-`nosferatab run first.json` does them. It stops with exit code 1 when a step fails, or when an answer doesn't
+`nosferatab run first.json` does them. `nosferatab help tools` lists the tools and their arguments. It stops with exit code 1 when a step fails, or when an answer doesn't
 contain the text in `expect`.
 
 For one picture of a page:

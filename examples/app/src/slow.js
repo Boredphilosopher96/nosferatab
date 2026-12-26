@@ -1,5 +1,5 @@
 // What `?slow=1` uses, with two common mistakes: it writes to the page and measures it again for every
-// tenth row, and it builds a regular expression for each row.
+// tenth row, and it builds a regular expression for each letter.
 export function slowFilter(rows, text) {
   const main = document.querySelector('main');
   const found = [];
@@ -8,9 +8,16 @@ export function slowFilter(rows, text) {
       main.style.paddingBottom = `${i % 20 ? 24 : 25}px`;
       row.width = main.offsetHeight;
     }
-    const words = `${row.path} ${row.source}`.split('');
-    if (words.some((_, at) => new RegExp(`^${text}`, 'i').test(words.slice(at).join('')))) found.push(row);
+    if (matches(row, text)) found.push(row);
   });
   main.style.paddingBottom = '';
   return found;
+}
+
+function matches(row, text) {
+  const words = `${row.path} ${row.source}`;
+  for (let at = 0; at < words.length; at++) {
+    if (new RegExp(`^${text}`, 'i').test(words.slice(at))) return true;
+  }
+  return false;
 }
