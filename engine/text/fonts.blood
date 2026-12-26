@@ -1,6 +1,5 @@
 /// From a CSS family list to installed fonts. Ported from Blink's FontFallbackList, FontSelector and
-/// FontCache (platform/fonts/), with the settings that Chromium ships for macOS
-/// (chrome/app/resources/locale_settings_mac.grd). The reference headless shell uses them too.
+/// FontCache (platform/fonts/).
 namespace nt.text
 
 /// A family list with its size, style and features, interned in a [[Text]].
@@ -42,6 +41,8 @@ struct FontSet {
     /// The first row is for fonts without features of their own. Web fonts can add rows.
     with_face: Vec<FeatureLists>
     locale: str
+    /// What shaping goes by: the same, unless `font-language-override` names another.
+    language: str
     /// The last entry of an axis counts.
     variations: Vec<Variation>
     script: SettingScript
@@ -55,17 +56,7 @@ struct FontSet {
     letters: u32
     /// `font-size-adjust`, with the same set without it.
     fitted: Option<(FontSetId, SizeAdjust)>
-}
-
-/// What `font-size-adjust` keeps the same in all fonts, relative to the font size.
-@derive(Copy, Eq, Show)
-pub enum FitTo { XHeight, CapHeight, ZeroWidth }
-
-@derive(Copy, Eq, Show)
-pub struct SizeAdjust {
-    pub to: FitTo
-    /// Below 0 stands for that of the text's first font (`from-font`).
-    pub value: f32
+    special: Option<Special>
 }
 
 /// What line layout needs of a font, rounded as in Blink's SimpleFontData.
@@ -108,7 +99,7 @@ pub struct Text {
     /// How often fonts were forgotten. What was shaped before means nothing afterwards.
     pub resets: u32
     sets: Vec<FontSet>
-    priv set_ids: std.SecureMap<Vec<u8>, u32>
+    set_ids: std.SecureMap<Vec<u8>, u32>
     priv matches: std.SecureMap<Vec<u8>, Option<nt.base.FontId>>
     priv infos: std.SecureMap<InfoKey, FontInfo>
     /// How web fonts are adjusted. Row 0 adjusts nothing.
@@ -121,7 +112,11 @@ pub struct Text {
     rules: Vec<PlainRules>
     /// The page's `@font-face` rules, in the order of the cascade.
     faces: Vec<Face>
+    names: Names
     next_face: u32
+    /// The web fonts that this page added, and whether some may belong to no face any more.
+    opened: Vec<nt.base.FontId>
+    lost: bool
     wanted: Vec<u32>
     priv scratch: Scratch
     /// Whether [[Text.prepare]] ran.
@@ -137,7 +132,7 @@ priv const MAX_FAMILIES: u64 = 256
 pub fn Text.new(key: std.crypto.SipKey) -> Text {
     Text {
         key, resets: 0, sets: [], set_ids: std.SecureMap.with_key(key), matches: std.SecureMap.with_key(key), infos: std.SecureMap.with_key(key), adjusts: [Adjust { }]
-        words: Words.new(key), last_word: .None, plain: [], rules: [], faces: [], next_face: 1, wanted: [], scratch: Scratch.new(), prepared: false
+        words: Words.new(key), last_word: .None, plain: [], rules: [], faces: [], names: Names.new(), next_face: 1, opened: [], lost: false, wanted: [], scratch: Scratch.new(), prepared: false
     }
 }
 
@@ -166,9 +161,10 @@ fn push_u32(mut out: Vec<u8>, v: u32) {
 }
 
 priv fn push_style(mut out: Vec<u8>, s: FontStyle) {
-    let slant: u32 = match s.slant { .Upright => 0, .Italic => 1, .Oblique => 2 }
+    let slant: u32 = match s.slant { .Upright => 0, .Italic => 1, .Oblique => 2, .Angled => 3 }
     push_u32(mut out, s.weight.to_u32() | (slant << 16))
     push_u32(mut out, s.stretch.to_bits())
+    if s.slant == .Angled { push_u32(mut out, s.angle.to_bits()) }
 }
 
 /// The id of a family list at a size in CSS px. `locale` is the text's language, or empty.
@@ -206,62 +202,20 @@ pub fn Text.varied_set(mut t: Text, families: [str], style: FontStyle, size: f32
     for f in families { if kept.len() < MAX_FAMILIES { kept.push(f.clone()) } }
     t.sets.push(FontSet {
         families: kept, style, size, own: features.to_vec()
-        with_face: [FeatureLists { plain: shaping_features(features, v.features, false), spaced: shaping_features(features, v.features, true) }]
-        locale: if locale == "" { "en-US" } else { locale.to_owned() }, script: setting_script(locale)
-        fonts: [], next_family: 0, primary: .None, variations: variations.to_vec(), plain: [NO_PLACE; 4], letters: 0, fitted: .None
+        with_face: [FeatureLists { plain: shaping_features([], features, v.features, false), spaced: shaping_features([], features, v.features, true) }]
+        locale: if locale == "" { "en-US" } else { locale.to_owned() }, language: if locale == "" { "en-US" } else { locale.to_owned() }, script: setting_script(locale)
+        fonts: [], next_family: 0, primary: .None, variations: variations.to_vec(), plain: [NO_PLACE; 4], letters: 0, fitted: .None, special: .None
     })
     t.set_ids.insert(key, id)
     FontSetId { raw: id }
 }
 
-/// The same fonts as in `plain`, but each in the size that `font-size-adjust` gives it.
-pub fn Text.fitted_set(mut t: Text, plain: FontSetId, adjust: SizeAdjust) -> FontSetId {
-    let key: Vec<u8> = []
-    // No weight is that high, so this is no key of another set.
-    for x in [0xffff_ffffu32, plain.raw, adjust.value.to_bits(), match adjust.to { .XHeight => 0u32, .CapHeight => 1, .ZeroWidth => 2 }] { push_u32(mut key, x) }
-    if t.set_ids.index_of_slice_opt(key) is .Some(i) { return FontSetId { raw: t.set_ids.values_view()[i] } }
-    let id = t.sets.len().to_u32()
-    let s = t.sets[plain.raw.to_u64()]
-    let made = FontSet {
-        families: s.families.clone(), style: s.style, size: s.size, own: s.own.clone(), with_face: [s.with_face[0].clone()]
-        locale: s.locale.clone(), script: s.script, fonts: [], next_family: 0, primary: .None, variations: s.variations.clone()
-        plain: [NO_PLACE; 4], letters: 0, fitted: .Some((plain, adjust))
-    }
-    t.sets.push(move made)
-    t.set_ids.insert(key, id)
-    FontSetId { raw: id }
-}
-
-/// `AspectValue` of `font_size_functions.cc`, for the font of `c`.
-priv fn Text.aspect(mut t: Text, c: Candidate, size: f32, to: FitTo) -> f32 needs { Shaper } {
-    let drawn = t.adjusted(size, c.adjust)
-    let m = t.font_info(c.font, drawn, c.adjust).metrics
-    let x = match to { .XHeight => m.x_height, .CapHeight => m.cap_height, .ZeroWidth => m.zero_width }
-    if x > 0.0 && drawn > 0.0 { x / drawn } else { 1.0 }
-}
-
-/// What to multiply the size of a font with (`MetricsMultiplierAdjustedFontSize`). `own` is a web font,
-/// which is fitted by itself. Others follow the first font. 0 without `font-size-adjust`.
-fn Text.fit(mut t: Text, set: u64, own: Option<nt.base.FontId>) -> f32 needs { Shaper } {
-    let .Some((plain, adjust)) = t.sets[set].fitted else { return 0.0 }
-    let size = t.sets[set].size
-    let first = t.primary(plain)
-    let value = adjust.value
-    if value < 0.0 { value = if first is .Some(c) { t.aspect(c, size, adjust.to) } else { 1.0 } }
-    if own is .Some(font) { return value / t.aspect(Candidate.whole(font), size, adjust.to) }
-    if first is .Some(c) { value / t.aspect(c, size, adjust.to) } else { 1.0 }
-}
-
 /// Row in `adjusts` for the installed fonts of a set.
-fn Text.system_adjust(mut t: Text, set: u64) -> u32 needs { Shaper } {
+fn Text.system_adjust(mut t: Text, set: u64, own: Option<nt.base.FontId>) -> u32 needs { Shaper } {
     if t.sets[set].fitted is .None { return 0 }
-    let size = t.fit(set, .None)
+    let size = t.fit(set, own)
     t.adjust_id(Adjust { size })
 }
-
-/// Scripts with their own font settings on macOS.
-@derive(Copy, Eq, Show)
-priv enum SettingScript { Common, Japanese, Korean, Hans, Hant, Devanagari, Nastaliq }
 
 /// `LocaleToScriptCodeForFontSelection`, for the scripts that matter here.
 priv fn setting_script(locale: view str) -> SettingScript {
@@ -298,50 +252,6 @@ priv fn setting_script(locale: view str) -> SettingScript {
     .Common
 }
 
-fn is_generic(family: view str) -> bool { family == "system-ui" || setting(family, .Common) != "" }
-
-/// The family that a generic one stands for, or "" when `family` isn't generic. Commas
-/// separate a list, of which the first installed one counts.
-priv fn setting(family: view str, script: SettingScript) -> str {
-    let own: str = match script {
-        .Japanese => match family {
-            "standard" | "sans-serif" => "Hiragino Kaku Gothic ProN"
-            "serif" => "Hiragino Mincho ProN"
-            "monospace" => "Osaka-Mono,BIZ UDGothic,Menlo"
-            _ => ""
-        }
-        .Korean => match family { "standard" | "sans-serif" => "Apple SD Gothic Neo", "serif" => "AppleMyungjo", _ => "" }
-        .Hans => match family { "standard" | "sans-serif" => "PingFang SC,STHeiti", "serif" => "Songti SC", "cursive" => "Kaiti SC", _ => "" }
-        .Hant => match family { "standard" | "sans-serif" => "PingFang TC,Heiti TC", "serif" => "Songti TC", "cursive" => "Kaiti TC", _ => "" }
-        .Devanagari => match family { "standard" | "serif" => "Devanagari MT", "sans-serif" => "Kohinoor Devanagari", _ => "" }
-        .Nastaliq => match family { "standard" | "serif" | "sans-serif" => "Noto Nastaliq Urdu", _ => "" }
-        .Common => ""
-    }
-    if own != "" { return own }
-    match family {
-        "standard" | "serif" => "Times"
-        "sans-serif" => "Helvetica"
-        "monospace" => "Menlo"
-        "cursive" => "Apple Chancery"
-        "fantasy" => "Papyrus"
-        "math" => "STIX Two Math"
-        _ => ""
-    }
-}
-
-/// `AlternateFamilyName`
-priv fn alias(family: view str) -> str {
-    match std.text.ascii_lower_str(family.to_owned()) {
-        "courier" => "Courier New"
-        "courier new" => "Courier"
-        "times" => "Times New Roman"
-        "times new roman" => "Times"
-        "arial" => "Helvetica"
-        "helvetica" => "Arial"
-        _ => ""
-    }
-}
-
 /// Asks for the font that a family list will most likely need, before layout does. Call it as soon as
 /// the page's first text and its families are known. `families` must not name web fonts, and a page
 /// that uses only those should not call this. Calls after the first do nothing.
@@ -357,10 +267,10 @@ priv fn system_names(families: [str], script: SettingScript) -> Vec<str> {
     for i in 0..std.num.min(families.len(), MAX_FAMILIES) {
         let family = families[i].clone()
         let names = setting(family, script)
-        if names == "" { push_name(mut out, family) } else { for n in names.split(",") { push_name(mut out, n) } }
+        if names == "" { push_name(mut out, plain_family(family).to_owned()) } else { for n in names.split(",") { push_name(mut out, n) } }
     }
     for n in setting("standard", script).split(",") { push_name(mut out, n) }
-    push_name(mut out, "Times")
+    for n in last_resorts().split(",") { push_name(mut out, n) }
     out
 }
 
@@ -402,22 +312,25 @@ fn Text.candidate(mut t: Text, set: u64, i: u64) -> Option<Candidate> needs { Sh
         t.sets[set].next_family = at + 1
         let found: Option<nt.base.FontId> = .None
         let generic = true
+        let features: u32 = 0
         if at < count {
             let family = t.sets[set].families[at].clone()
             let names = setting(family, script)
             generic = names != "" || family == "system-ui"
             // A web font wins over an installed one of the same name.
-            if !generic && t.add_faces(set, family) { continue }
-            if names != "" { found = t.first_match(names, style) } else { found = t.match_name(family, style) }
+            if !generic && t.add_faces(set, plain_family(family)) { continue }
+            if names != "" {
+                found = t.first_match(names, style)
+                if found is .Some(_) { features = t.named_features(set, family) }
+            } else { found = t.match_name(plain_family(family), style) }
         } else {
             found = t.first_match(setting("standard", script), style)
-            if found is .None { found = t.match_name("Times", style) }
-            if found is .None { found = t.match_name("Lucida Grande", style) }
+            if found is .None { found = t.first_match(last_resorts(), style) }
         }
         if found is .Some(plain) {
             let font = t.tuned(set, plain, t.sets[set].variations)
-            let adjust = t.system_adjust(set)
-            t.sets[set].fonts.push(Candidate { font, generic, face: NO_FACE, loaded: true, adjust, features: 0 })
+            let adjust = t.system_adjust(set, if generic { .Some(font) } else { .None })
+            t.sets[set].fonts.push(Candidate { font, generic, face: NO_FACE, loaded: true, adjust, features })
         }
     }
     .Some(t.sets[set].fonts[i])
@@ -434,36 +347,72 @@ fn Text.tuned(t: Text, set: u64, font: nt.base.FontId, settings: [Variation]) ->
     Shaper.tune_font(font, effective(t.sets[set].size), v.optical, v.make_bold, v.make_slant, settings)
 }
 
-priv fn Text.first_match(mut t: Text, names: str, style: FontStyle) -> Option<nt.base.FontId> needs { Shaper } {
+fn Text.first_match(mut t: Text, names: str, style: FontStyle) -> Option<nt.base.FontId> needs { Shaper } {
     for n in names.split(",") { if t.match_name(n, style) is .Some(f) { return .Some(f) } }
     .None
 }
 
-/// `PrimarySimpleFontDataWithSpace`: the first font with a space, which gives lines their metrics.
+/// `PrimarySimpleFontDataWithSpace`: the first font that may draw a space, which gives lines their metrics.
+/// Only `unicode-range` counts here, not whether the font has a glyph for it.
 /// `None` when the system has no fonts at all.
 pub fn Text.primary_font(mut t: Text, set: FontSetId) -> Option<nt.base.FontId> needs { Shaper } {
     if t.primary(set) is .Some(c) { .Some(c.font) } else { .None }
 }
 
-priv fn Text.primary(mut t: Text, set: FontSetId) -> Option<Candidate> needs { Shaper } {
+fn Text.primary(mut t: Text, set: FontSetId) -> Option<Candidate> needs { Shaper } {
     let s = set.raw.to_u64()
     if t.sets[s].primary is .Some(c) { return .Some(c) }
     let i: u64 = 0
+    let asked = false
     while t.candidate(s, i) is .Some(c) {
-        if c.loaded && (c.face == NO_FACE || t.faces[c.face.to_u64()].covers(0x20)) && Shaper.has_char(c.font, 0x20) {
+        i += 1
+        if c.face != NO_FACE && !t.faces[c.face.to_u64()].covers(0x20) { continue }
+        if !c.loaded {
+            // The first of them is needed, whether or not any text is.
+            if !asked { t.request_face(c.face.to_u64()) }
+            asked = true
+        } else {
             t.sets[s].primary = .Some(c)
             return .Some(c)
         }
-        i += 1
     }
     for c in t.sets[s].fonts { if c.loaded { return .Some(c) } }
     .None
 }
 
+/// [[Text.line_metrics]] for a length such as `1ex`, which loads a web font even if no text needs it.
+pub fn Text.unit_metrics(mut t: Text, set: FontSetId) -> LineMetrics needs { Shaper } {
+    let i: u64 = 0
+    while t.candidate(set.raw.to_u64(), i) is .Some(c) {
+        if c.loaded { break }
+        if c.face != NO_FACE && t.faces[c.face.to_u64()].covers(0x20) {
+            if t.faces[c.face.to_u64()].state == .Unused { t.request_face(c.face.to_u64()) }
+            break
+        }
+        i += 1
+    }
+    t.line_metrics(set)
+}
+
 pub fn Text.line_metrics(mut t: Text, set: FontSetId) -> LineMetrics needs { Shaper } {
     let size = t.sets[set.raw.to_u64()].size
-    if t.primary(set) is .Some(c) { return t.font_info(c.font, t.adjusted(size, c.adjust), c.adjust).metrics }
+    if t.primary(set) is .Some(c) {
+        let info = t.font_info(c.font, t.adjusted(size, c.adjust), c.adjust)
+        if info.space_glyph == MISSING { info.metrics.space_width = t.other_space(set) ?? info.metrics.space_width }
+        return info.metrics
+    }
     LineMetrics { ascent: 0, descent: 0, line_spacing: 0, x_height: 0.0, cap_height: 0.0, zero_width: 0.0, space_width: 0.0, avg_width: 0.0, max_width: 0.0, underline_offset: 0.0, underline_thickness: 0.0 }
+}
+
+/// How wide a space is when the first font has none, for tabs (`PrimarySimpleFontDataForTabSize`).
+priv fn Text.other_space(mut t: Text, set: FontSetId) -> Option<f32> needs { Shaper } {
+    let s = set.raw.to_u64()
+    let i: u64 = 0
+    while t.candidate(s, i) is .Some(c) {
+        i += 1
+        if c.loaded && Shaper.has_char(c.font, 0x20) { return .Some(t.font_info(c.font, t.adjusted(t.sets[s].size, c.adjust), c.adjust).metrics.space_width) }
+    }
+    .None
 }
 
 /// Metrics of the font of a run, which may be one that the text fell back to.

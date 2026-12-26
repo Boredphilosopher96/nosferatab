@@ -23,7 +23,8 @@ priv const LISTENER: u64 = 0
 /// Of the descriptors that say that an answer from the network waits, one for each thread. Their number
 /// is added.
 priv const NETWORK: u64 = 1 << 62
-priv const WAKE: u64 = std.u64.MAX
+/// What comes at a time. The rest waits for the next round.
+priv const ROUND: u64 = 16
 
 priv linear struct Peer {
     id: u64
@@ -35,7 +36,7 @@ priv linear struct Peer {
     number: u32
     /// How much of `link.output` is sent.
     sent: u64
-    /// Whether the poller also waits for room to write.
+    /// Whether the door also waits for room to write.
     is_watched: bool
     /// Whether it should.
     is_blocked: bool
@@ -66,32 +67,33 @@ pub linear struct Door {
     /// `None` with pipes.
     priv listener: Option<std.os.Fd>
     priv is_full: bool
-    priv poller: std.sys.Poller
-    priv ready: Vec<std.sys.PollEvent>
+    priv set: nt.poll.Set
+    /// What came, up to `count`.
+    priv ready: Vec<nt.poll.Event>
+    priv count: u64
     /// Those whose network answers end the waiting, by their number.
     priv networks: Vec<(u32, i32)>
 }
 
 /// Listens on 127.0.0.1. Port 0 takes a free one, which `port` then names.
 pub fn Front.open(port: u16, chromium: view str, v8: view str) -> (Front, Door)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError }
+    needs { std.sys.Net, nt.poll.Native, std.sys.Random } fails { std.sys.IoError }
 {
     let id = random_id()?
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { })?
     errdefer std.sys.Net.close_quiet(move listener)
     std.sys.Net.set_nonblocking(listener, true)?
     let bound = std.sys.Net.local_port(listener)?
-    let poller = std.sys.Poll.open()?
-    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    let set = open_set(listener, LISTENER)?
     let info = nt.cdp.Info { chromium: chromium.to_owned(), v8: v8.to_owned(), id, address: "127.0.0.1:$bound" }
     let front = Front { server: nt.cdp.Server.new(move info), port: bound, origins: [], peers: Vec.new_linear<Peer>(), last_id: 0, message: std.bytes.Bytes.new(), is_unsettled: false, is_over: false, headers: "" }
-    let door = Door { listener: Option.Some(move listener), is_full: false, poller: move poller, ready: [], networks: [] }
+    let door = Door { listener: Option.Some(move listener), is_full: false, set: move set, ready: round(), count: 0, networks: [] }
     (move front, move door)
 }
 
 /// Talks over descriptors that the driver opened before it started this program.
 pub fn Front.open_pipe(from: i32, to: i32, chromium: view str, v8: view str) -> (Front, Door)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError }
+    needs { std.sys.Net, nt.poll.Native, std.sys.Random } fails { std.sys.IoError }
 {
     let id = random_id()?
     let input = std.os.from_raw(from)
@@ -102,13 +104,24 @@ pub fn Front.open_pipe(from: i32, to: i32, chromium: view str, v8: view str) -> 
     std.sys.Net.set_nonblocking(output, true)?
     let server = nt.cdp.Server.new(nt.cdp.Info { chromium: chromium.to_owned(), v8: v8.to_owned(), id: id.clone(), address: "" })
     let number = server.connect("/devtools/browser/$id") ?? 0
-    let poller = std.sys.Poll.open()?
-    std.sys.Poll.register_fd(mut poller, input.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let set = open_set(input, 1)?
     let peers = Vec.new_linear<Peer>()
     peers.push_linear(Peer { id: 1, fd: move input, out: Option.Some(move output), link: nt.cdp.Link.pipe(), number, sent: 0, is_watched: false, is_blocked: false, is_gone: false })
     let front = Front { server: move server, port: 0, origins: [], peers: move peers, last_id: 1, message: std.bytes.Bytes.new(), is_unsettled: false, is_over: false, headers: "" }
-    let door = Door { listener: Option<std.os.Fd>.None, is_full: false, poller: move poller, ready: [], networks: [] }
+    let door = Door { listener: Option<std.os.Fd>.None, is_full: false, set: move set, ready: round(), count: 0, networks: [] }
     (move front, move door)
+}
+
+priv fn round() -> Vec<nt.poll.Event> { Vec.filled<nt.poll.Event>(ROUND, nt.poll.Event { token: 0, what: 0 }) }
+
+/// A set that waits for something to read from `first`.
+priv fn open_set(first: std.os.Fd, token: u64) -> nt.poll.Set needs { nt.poll.Native } fails { std.sys.IoError } {
+    let .Some(set) = nt.poll.Set.open() else { fail std.sys.io(.Invalid, "too many open files") }
+    if !set.watch(first.borrow().raw_fd(), token, 0, nt.poll.READ) {
+        set.close()
+        fail std.sys.io(.Invalid, "a descriptor that can't be waited for")
+    }
+    set
 }
 
 /// 32 hexadecimal digits, so that no other program can guess the address of the WebSocket.
@@ -133,27 +146,28 @@ pub fn Front.invite(mut f: Front, url: view str) -> str needs { std.sys.Random }
 }
 
 /// What ends [[Door.wait]] from any thread.
-pub fn Door.waker(mut d: Door) -> std.sys.Waker fails { std.sys.IoError } { d.poller.waker(std.sys.Token { raw: WAKE })? }
+pub fn Door.waker(d: Door) -> nt.poll.Waker { d.set.waker() }
 
 /// Lets an answer from the network end the waiting of thread `who`, unless `fd` is below 0. Answers for
 /// others no longer do once one of them came.
-pub fn Door.listen(mut d: Door, who: u32, fd: i32) needs { std.sys.Poll } fails { std.sys.IoError } {
+pub fn Door.listen(mut d: Door, who: u32, fd: i32) needs { nt.poll.Native } fails { std.sys.IoError } {
     if fd < 0 || d.networks.any({ n => n.0 == who }) { return }
-    std.sys.Poll.register(mut d.poller, fd, std.sys.Token { raw: NETWORK + who.to_u64() }, std.sys.Interest.of(.Readable))?
+    if !d.set.watch(fd, NETWORK + who.to_u64(), 0, nt.poll.READ) { fail std.sys.io(.Invalid, "the network can't be waited for") }
     d.networks.push((who, fd))
 }
 
 /// Waits until a driver sends something, the network has an answer for `who`, somebody wakes the door
 /// or `timeout_ns` is over. No timeout waits for as long as it takes, and 0 only looks. False if
 /// nothing came. [[Front.serve]] has to follow.
-pub fn Door.wait(mut d: Door, who: u32, timeout_ns: Option<u64>) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
-    d.ready.clear()
-    let n = std.sys.Poll.wait(mut d.poller, mut d.ready, timeout_ns)?
+pub fn Door.wait(mut d: Door, who: u32, timeout_ns: Option<u64>) -> bool needs { nt.poll.Native } fails { std.sys.IoError } {
+    d.count = 0
+    let n = d.set.wait(timeout_ns, mut d.ready)?
+    d.count = n
     for k in 0..n {
-        let token = d.ready[k].token.raw
-        if token < NETWORK || token == WAKE || token == NETWORK + who.to_u64() { continue }
+        let token = d.ready[k].token
+        if token < NETWORK || token == nt.poll.WAKE || token == NETWORK + who.to_u64() { continue }
         if d.networks.find_index({ x => NETWORK + x.0.to_u64() == token }) is .Some(i) {
-            std.sys.Poll.deregister(mut d.poller, d.networks[i].1)?
+            let _ = d.set.watch(d.networks[i].1, token, nt.poll.READ, 0)
             let _ = try d.networks.remove(i)
         }
     }
@@ -161,25 +175,25 @@ pub fn Door.wait(mut d: Door, who: u32, timeout_ns: Option<u64>) -> bool needs {
 }
 
 /// Hands the server what [[Door.wait]] found.
-pub fn Front.serve(mut f: Front, mut d: Door) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
-    for k in 0..d.ready.len() {
+pub fn Front.serve(mut f: Front, mut d: Door) needs { std.sys.Net, nt.poll.Native, std.os.Libc } {
+    for k in 0..d.count {
         let e = d.ready[k]
-        if e.token.raw >= NETWORK { continue }
-        if e.token.raw == LISTENER {
+        if e.token >= NETWORK { continue }
+        if e.token == LISTENER {
             f.accept(mut d)
             continue
         }
         // An earlier event of this round may have ended it.
-        let .Some(i) = f.peer(e.token.raw) else { continue }
-        let alive = if e.readable || e.hangup || e.error { f.read(i) } else { true }
+        let .Some(i) = f.peer(e.token) else { continue }
+        let alive = if e.what != nt.poll.WRITE.to_u64() { f.read(i) } else { true }
         if !alive || !f.write(i) { f.leave(i) }
     }
-    d.ready.clear()
+    d.count = 0
     f.settle(mut d)
 }
 
-/// Brings the poller up to date after [[Front.flush]], and closes what is over.
-pub fn Front.settle(mut f: Front, mut d: Door) needs { std.sys.Net, std.sys.Poll } {
+/// Brings the door up to date after [[Front.flush]], and closes what is over.
+pub fn Front.settle(mut f: Front, mut d: Door) needs { std.sys.Net, nt.poll.Native } {
     if !f.is_unsettled { return }
     f.is_unsettled = false
     let i: u64 = 0
@@ -199,16 +213,16 @@ pub fn Front.flush(mut f: Front) needs { std.sys.Net, std.os.Libc } {
     for i in 0..f.peers.len_linear() { if !f.peers[i].is_gone && !f.write(i) { f.leave(i) } }
 }
 
-pub fn Front.close(move f: Front, move d: Door) needs { std.sys.Net, std.sys.Poll } {
+pub fn Front.close(move f: Front, move d: Door) needs { std.sys.Net, nt.poll.Native } {
     while !f.peers.is_empty_linear() { f.drop(mut d, 0) }
     let Front { peers, .. } = move f
     d.close()
     Vec.drain_with(move peers) { move p => release(move p) }
 }
 
-fn Door.close(move d: Door) needs { std.sys.Net, std.sys.Poll } {
-    let Door { listener, poller, .. } = move d
-    let _ = try std.sys.Poll.close(mut poller)
+fn Door.close(move d: Door) needs { std.sys.Net, nt.poll.Native } {
+    let Door { listener, set, .. } = move d
+    set.close()
     if move listener is .Some(l) { std.sys.Net.close_quiet(move l) }
 }
 
@@ -229,7 +243,7 @@ fn Front.peer(f: Front, id: u64) -> Option<u64> {
     .None
 }
 
-fn Front.accept(mut f: Front, mut d: Door) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+fn Front.accept(mut f: Front, mut d: Door) needs { std.sys.Net, nt.poll.Native, std.os.Libc } {
     let .Some(listener) = d.listener else { return }
     while f.peers.len_linear() < PEERS_MAX {
         let got: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept_nonblocking(listener)
@@ -237,8 +251,7 @@ fn Front.accept(mut f: Front, mut d: Door) needs { std.sys.Net, std.sys.Poll, st
         // Answers are small and a driver waits for each, so none may wait to be joined by another.
         let _ = try std.os.Libc.setsockopt(fd.borrow().raw_fd(), std.os.IPPROTO_TCP, std.os.TCP_NODELAY, std.os.SockOpt { value: 1 }, 4)
         f.last_id += 1
-        let added: Result<(), std.sys.IoError> = try std.sys.Poll.register_fd(mut d.poller, fd.borrow(), std.sys.Token { raw: f.last_id }, std.sys.Interest.of(.Readable))
-        if added is .Err(_) {
+        if !d.set.watch(fd.borrow().raw_fd(), f.last_id, 0, nt.poll.READ) {
             std.sys.Net.close_quiet(move fd)
             return
         }
@@ -246,8 +259,7 @@ fn Front.accept(mut f: Front, mut d: Door) needs { std.sys.Net, std.sys.Poll, st
         f.peers.push_linear(Peer { id: f.last_id, fd: move fd, out: Option<std.os.Fd>.None, link, number: 0, sent: 0, is_watched: false, is_blocked: false, is_gone: false })
     }
     // The listening socket stays readable, so stop asking until someone leaves.
-    let done: Result<(), std.sys.IoError> = try std.sys.Poll.deregister_fd(mut d.poller, listener.borrow())
-    d.is_full = done is .Ok(_)
+    d.is_full = d.set.watch(listener.borrow().raw_fd(), LISTENER, nt.poll.READ, 0)
 }
 
 /// Reads what is there. False when the connection is over.
@@ -341,22 +353,15 @@ fn Front.want_room(mut f: Front, i: u64, on: bool) {
     f.is_unsettled = f.is_unsettled || f.peers[i].is_watched != on
 }
 
-/// Says to the poller whether a connection waits for room to write. False when it can't.
-fn Front.watch(mut f: Front, mut d: Door, i: u64) -> bool needs { std.sys.Poll } {
+/// Says to the door's set whether a connection waits for room to write. False when it can't.
+fn Front.watch(mut f: Front, mut d: Door, i: u64) -> bool needs { nt.poll.Native } {
     f.peers[i].is_watched = f.peers[i].is_blocked
+    let (id, blocked) = (f.peers[i].id, f.peers[i].is_blocked)
     if f.peers[i].out is .Some(out) {
-        let token = std.sys.Token { raw: f.peers[i].id }
-        let done: Result<(), std.sys.IoError> = if f.peers[i].is_blocked {
-            try std.sys.Poll.register_fd(mut d.poller, out.borrow(), token, std.sys.Interest.of(.Writable))
-        } else {
-            try std.sys.Poll.deregister_fd(mut d.poller, out.borrow())
-        }
-        return done is .Ok(_)
+        return d.set.watch(out.borrow().raw_fd(), id, if blocked { 0 } else { nt.poll.WRITE }, if blocked { nt.poll.WRITE } else { 0 })
     }
-    let both = std.sys.Interest.of(.Readable)
-    if f.peers[i].is_blocked { both = both.with(.Writable) }
-    let done: Result<(), std.sys.IoError> = try std.sys.Poll.modify_fd(mut d.poller, f.peers[i].fd.borrow(), std.sys.Token { raw: f.peers[i].id }, both)
-    done is .Ok(_)
+    let both = nt.poll.READ | nt.poll.WRITE
+    d.set.watch(f.peers[i].fd.borrow().raw_fd(), id, if blocked { nt.poll.READ } else { both }, if blocked { both } else { nt.poll.READ })
 }
 
 /// Ends a connection for the server. [[Front.settle]] closes it.
@@ -368,14 +373,13 @@ fn Front.leave(mut f: Front, i: u64) {
     if f.peers[i].number != 0 { f.server.disconnect(f.peers[i].number) }
 }
 
-fn Front.drop(mut f: Front, mut d: Door, i: u64) needs { std.sys.Net, std.sys.Poll } {
+fn Front.drop(mut f: Front, mut d: Door, i: u64) needs { std.sys.Net, nt.poll.Native } {
     f.leave(i)
-    let _ = try std.sys.Poll.deregister_fd(mut d.poller, f.peers[i].fd.borrow())
+    let was = nt.poll.READ
+    if f.peers[i].is_watched && f.peers[i].out.is_none() { was = was | nt.poll.WRITE }
+    let _ = d.set.watch(f.peers[i].fd.borrow().raw_fd(), f.peers[i].id, was, 0)
     let taken: Result<Peer, std.NotFound> = try f.peers.swap_remove(i)
     match move taken { .Ok(p) => release(move p), .Err(_) => {} }
     let .Some(listener) = d.listener else { return }
-    if d.is_full {
-        let done: Result<(), std.sys.IoError> = try std.sys.Poll.register_fd(mut d.poller, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))
-        d.is_full = done is .Err(_)
-    }
+    if d.is_full { d.is_full = !d.set.watch(listener.borrow().raw_fd(), LISTENER, 0, nt.poll.READ) }
 }

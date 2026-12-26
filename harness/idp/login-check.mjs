@@ -23,6 +23,8 @@ rmSync(root, { recursive: true, force: true });
 mkdirSync(root, { recursive: true });
 const env = { ...process.env, NOSFERATAB_HOME: path.join(root, 'vault'), PWD: root };
 let failed = 0;
+// Nothing here takes a minute, so whatever still waits then never ends.
+setTimeout(() => { console.log('FAIL  no end after 5 minutes, see the last line above'); for (const p of running) p.kill('SIGKILL'); process.exit(1) }, 300_000).unref();
 const check = (name, good, detail = '') => {
   console.log((good ? 'ok    ' : 'FAIL  ') + name + (good ? '' : `: ${typeof detail === 'string' ? detail : JSON.stringify(detail)}`));
   if (!good) failed++;

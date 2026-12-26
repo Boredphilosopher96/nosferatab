@@ -4,7 +4,6 @@
 /// services/device/geolocation. The interfaces are JavaScript, which only the first use of one compiles.
 namespace nt.script
 
-const DEVICE_LOAD: u32 = 0x7100
 const PERMISSION_STATE: u32 = 0x7101
 const POSITION: u32 = 0x7102
 const ON_DEVICE: u32 = 0x7103
@@ -14,27 +13,42 @@ const CLIENT_HINTS: u32 = 0x7105
 /// The first parameters of [[DEVICE_SOURCE]].
 priv const DEVICE_FUNCTIONS: [u32; 5] = [PERMISSION_STATE, POSITION, ON_DEVICE, HAS_ORIGIN_TRUST, CLIENT_HINTS]
 
-/// Compiles [[DEVICE_SOURCE]] and answers with what it makes.
-priv fn load_device(c: Call, args: [Arg]) needs { Js } {
-    let factory = match try Js.run(c.world, DEVICE_SOURCE, "", 1) {
-        .Ok(v) => v
-        .Err(e) => { return rethrow(move e) }
-    }
-    let given = [Js.host_function(c.world, op, 0.0) for op in DEVICE_FUNCTIONS]
-    for i in 1..args.len() { given.push(Js.keep(Value { raw: args[i].handle })) }
-    let this = Js.undefined()
-    match try Js.call(c.world, factory, this, given) {
-        .Ok(v) => ret_own(v)
-        .Err(e) => rethrow(move e)
-    }
-    Js.drop_value(this)
-    Js.drop_value(factory)
+/// Runs [[DEVICE_SOURCE]] in a world, as one group of late members. It keeps its own timers.
+priv fn load_device(h: Host, world: World) needs { Js } {
+    let .Some(setup) = run_own(h, world, DEVICE_SOURCE) else { return }
+    let given = [Js.host_function(world, op, 0.0) for op in DEVICE_FUNCTIONS]
+    for name in ["setTimeout", "clearTimeout"] { given.push(Js.original(world, name)) }
+    given.push(Js.boolean(!is_worker(h)))
+    if call_own(h, world, setup, given) is .Some(v) { Js.drop_value(v) }
+    Js.drop_value(setup)
     for v in given { Js.drop_value(v) }
 }
 
+/// Gives a new world what tells a phone, and takes from it what only trusted places have. Most pages come
+/// from one, and run nothing here.
+fn show_device(h: Host, world: World) needs { Js } {
+    let (is_phone, is_safe) = h.page.with({ mut p => (p.phone.is_some(), is_secure(p.url)) }) ?? (false, true)
+    if !is_safe && run_own(h, world, "delete Navigator.prototype.clipboard, delete Navigator.prototype.userAgentData") is .Some(v) { Js.drop_value(v) }
+    if is_phone && run_own(h, world, PHONE_SETUP) is .Some(v) { Js.drop_value(v) }
+}
+
+priv const PHONE_SETUP: str = r#"(() => {
+  const { orientation } = globalThis.screen, angle = Object.getOwnPropertyDescriptor(ScreenOrientation.prototype, 'angle').get, listen = globalThis.addEventListener.bind(globalThis);
+  let handler = null, isHeard = false;
+  const both = Object.getOwnPropertyDescriptors({
+    get orientation() { const a = Reflect.apply(angle, orientation, []); return a > 180 ? a - 360 : a; },
+    get onorientationchange() { return handler; },
+    set onorientationchange(f) {
+      handler = typeof f === 'function' || typeof f === 'object' ? f : null;
+      if (!isHeard) listen('orientationchange', e => { if (typeof handler === 'function' && Reflect.apply(handler, globalThis, [e]) === false) e.preventDefault(); });
+      isHeard = true;
+    },
+  });
+  Object.defineProperties(globalThis, both);
+})()"#
+
 priv fn device_call(c: Call, args: [Arg], text: view str) needs { Js } {
     match c.op {
-        DEVICE_LOAD => load_device(c, args)
         PERMISSION_STATE => {
             let state = c.host.page.with({ mut p => p.permission(arg_text(args, 1, text)) }) ?? .Prompt
             Js.ret_text(match state { .Granted => "granted", .Denied => "denied", .Prompt => "prompt" })
@@ -71,7 +85,7 @@ priv fn hints_json(h: nt.net.Hints) -> str {
 
 priv fn brands_json(all: Vec<nt.net.Brand>) -> str { std.text.join(["{\"brand\":${std.json.encode(b.name)},\"version\":${std.json.encode(b.version)}}" for b in all], ",") }
 
-priv fn is_trusted_place(h: Host) -> bool { h.page.with({ mut p => is_secure(p.url) }) ?? false }
+priv fn is_trusted_place(h: Host) -> bool { is_secure_host(h, page_url(h)) }
 
 /// Tells scripts that `what` changed: `permissions` or `position`.
 priv fn tell_device(h: Host, what: view str) needs { Js } {
@@ -98,9 +112,11 @@ pub fn set_permissions(h: Host, rules: Vec<nt.page.Permission>) needs { Js } {
     for w in worker_hosts(h) { set_permissions(w, rules) }
 }
 
-/// Called with the functions of [[DEVICE_FUNCTIONS]] and the page's timers.
-pub const DEVICE_SOURCE: str = r#"(stateOf, positionNow, listen, isSecure, hintsNow, setTimeout, clearTimeout, NativeTouch) => {
+/// Called with the functions of [[DEVICE_FUNCTIONS]], the timers of the engine, and whether this is a page.
+/// It builds on the `TouchEvent` of the engine, which is there by then.
+pub const DEVICE_SOURCE: str = r#"(stateOf, positionNow, listen, isSecure, hintsNow, setTimeout, clearTimeout, isPage) => {
 'use strict';
+const NativeTouch = isPage ? globalThis.TouchEvent : null;
 const key = {}, now = Date.now, { defineProperty, getOwnPropertyDescriptors, keys } = Object;
 const illegal = (k, name) => { if (k !== key) throw new TypeError(`Failed to construct '${name}': Illegal constructor`); };
 const later = f => setTimeout(f, 0);
@@ -434,5 +450,19 @@ if (TouchEvent) {
 const interfaces = { NavigatorUAData, Touch, TouchList, Geolocation, GeolocationCoordinates, GeolocationPosition, GeolocationPositionError, Permissions, PermissionStatus, Notification: Notice };
 for (const name of keys(interfaces)) expose(interfaces[name]);
 for (const [C, n] of [[NavigatorUAData, 0], [TouchList, 0], [Geolocation, 0], [GeolocationCoordinates, 0], [GeolocationPosition, 0], [GeolocationPositionError, 0], [Permissions, 0], [PermissionStatus, 0], [Permissions.prototype.query, 1], [Notice, 1]]) defineProperty(C, 'length', { value: n, configurable: true });
-return { __proto__: null, ...interfaces, TouchEvent, touchesOf, userAgentData: new NavigatorUAData(key), permissions: new Permissions(key), geolocation: new Geolocation(key) };
+const put = (to, name, value) => defineProperty(to, name, { value, writable: true, configurable: true, enumerable: false });
+const pageOnly = name => /^(Geolocation|Touch)/.test(name);
+for (const name of keys(interfaces)) if (isPage || !pageOnly(name)) put(globalThis, name, interfaces[name]);
+const navigator = (isPage ? Navigator : WorkerNavigator).prototype;
+const give = (name, value) => defineProperty(navigator, name, { get: getOwnPropertyDescriptors({ get [name]() { return value; } })[name].get, enumerable: true, configurable: true });
+give('permissions', new Permissions(key));
+if (isSecure()) give('userAgentData', new NavigatorUAData(key));
+if (isPage) {
+  give('geolocation', new Geolocation(key));
+  put(globalThis, 'TouchEvent', TouchEvent);
+  for (const name of ['touches', 'targetTouches', 'changedTouches']) {
+    const read = getOwnPropertyDescriptors(NativeTouch.prototype)[name].get;
+    defineProperty(NativeTouch.prototype, name, { get: getOwnPropertyDescriptors({ get [name]() { return touchesOf(this, name, Reflect.apply(read, this, [])); } })[name].get, enumerable: true, configurable: true });
+  }
+}
 }"#
