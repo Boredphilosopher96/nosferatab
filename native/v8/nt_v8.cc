@@ -177,11 +177,11 @@ void identify(nt_v8_rt *rt, Local<v8::Object> o, Identity *who) {
 
 // What a node's wrapper says about itself in one number: the id, a code for `nodeType`, and the world
 // unless it is a high one or closed.
-constexpr uint32_t kIdBits = 24, kTypeBits = 3, kNoWorld = 15;
-constexpr uint8_t kTypes[] = {0, 1, 3, 7, 8, 9, 10, 11};
+constexpr uint32_t kIdBits = 23, kTypeBits = 4, kNoWorld = 15;
+constexpr uint8_t kTypes[1 << kTypeBits] = {0, 1, 3, 7, 8, 9, 10, 11, 4, 2};
 uint32_t near_of(const Identity &who, uint32_t world) {
   uint32_t type = 0;
-  while (type + 1 < std::size(kTypes) && kTypes[type] != who.type) type++;
+  while (kTypes[type] != who.type) type++;
   if (who.id >> kIdBits) world = kNoWorld;
   return (who.id & ((1u << kIdBits) - 1)) | type << kIdBits | std::min(world, kNoWorld) << (kIdBits + kTypeBits);
 }
@@ -328,6 +328,7 @@ Wrapper *bind(World *w, Local<v8::Object> o, uint32_t iface, bool is_node, uint3
   auto *r = new (w->rt->wrappers.take()) Wrapper{{iface, id, extra, is_node, w->rt->interfaces[iface].type, 0}, v8::Global<v8::Object>(w->rt->iso, o), w};
   identify(w->rt, o, r);
   if (is_node) set_near(w->rt, o, near_of(*r, w->id));
+  else if (r->type) set_near(w->rt, o, near_of(*r, kNoWorld));  // an attribute, whose `nodeType` is known too
   r->handle.SetWeak(r, wrapper_died, v8::WeakCallbackType::kParameter);
   return r;
 }
@@ -454,19 +455,27 @@ void wrong_type(const Method &m, uint32_t i, const char *type) {
   fail_call(m, "parameter " + std::to_string(i + 1) + " is not of type '" + type + "'.");
 }
 
+// Whether an object of ours that is no node still counts as one for scripts, as an `Attr` does.
+bool is_like_node(nt_v8_rt *rt, const nt_v8_arg &a) {
+  if (a.kind != NT_V8_OBJECT || a.len == 0) return false;
+  for (int32_t i = int32_t(a.len) - 1; i >= 0; i = rt->interfaces[size_t(i)].parent)
+    if (rt->interfaces[size_t(i)].name == "Node") return true;
+  return false;
+}
 // Converts one argument by its letter. False means that an exception is pending.
 bool convert(const Method &m, Local<v8::Context> cx, uint32_t i, char letter, Local<Value> v, Text &text, nt_v8_arg &a) {
   nt_v8_rt *rt = m.rt;
   v8::Isolate *iso = rt->iso;
   a = {NT_V8_UNDEFINED, 0, 0, 0, 0, 0};
-  if (i >= m.required && v->IsUndefined()) return true;
+  // `add(undefined)` names a token, unlike an argument that was left out.
+  if (i >= m.required && v->IsUndefined() && !(m.rest && letter == 'S')) return true;
   bool nothing = v->IsNullOrUndefined();
   switch (letter) {
     case 's':
       if (nothing) { a.kind = NT_V8_NULL; return true; }
       break;
-    case 'E':
-      if (v->IsNull()) { a.kind = NT_V8_TEXT; a.at = uint32_t(text.size()); return true; }
+    case 'T': case 'E':
+      if (letter == 'T' ? nothing : v->IsNull()) { a.kind = NT_V8_TEXT; a.at = uint32_t(text.size()); return true; }
       break;
     case 'n': case 'g':
       if (nothing) { a.kind = NT_V8_NULL; return true; }
@@ -474,7 +483,7 @@ bool convert(const Method &m, Local<v8::Context> cx, uint32_t i, char letter, Lo
     default: break;
   }
   switch (letter) {
-    case 'S': case 's': case 'E': {
+    case 'S': case 's': case 'E': case 'T': {
       Local<v8::String> s;
       if (!v->ToString(cx).ToLocal(&s)) return false;
       text.add(iso, s, a);
@@ -482,7 +491,7 @@ bool convert(const Method &m, Local<v8::Context> cx, uint32_t i, char letter, Lo
     }
     case 'N': case 'n':
       if (v->IsObject()) describe_object(iso, v.As<v8::Object>(), a);
-      if (a.kind != NT_V8_NODE) { wrong_type(m, i, "Node"); return false; }
+      if (a.kind != NT_V8_NODE && !is_like_node(rt, a)) { wrong_type(m, i, "Node"); return false; }
       a.handle = lend(rt, v);
       return true;
     case 'f': case 'g':
@@ -659,7 +668,7 @@ bool near_answer(const v8::FunctionCallbackInfo<Value> &info) {
   uint32_t self;
   if (!near(info.This(), &self)) return false;
   if (What == 'T') {
-    info.GetReturnValue().Set(uint32_t(kTypes[self >> kIdBits & 7]));
+    info.GetReturnValue().Set(uint32_t(kTypes[self >> kIdBits & ((1u << kTypeBits) - 1)]));
     return true;
   }
   const Loan &t = static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0))->loan;
@@ -675,8 +684,9 @@ bool near_answer(const v8::FunctionCallbackInfo<Value> &info) {
   auto before = [](const nt_v8_tree_node &m) { return m.prev; };
   switch (What) {
     case 'T': break;  // answered above
-    case 'C': info.GetReturnValue().Set((n.flags & kConnected) != 0); return true;
-    case 'D': return answer_node(w, n.kind == kDocumentKind ? 0 : kDocument, info);
+    // Nodes outside of the page can belong to another document, which only the host knows.
+    case 'C': if (n.flags & kConnected) info.GetReturnValue().Set(true); return n.flags & kConnected;
+    case 'D': return n.flags & kConnected && answer_node(w, n.kind == kDocumentKind ? 0 : kDocument, info);
     case 'P': return answer_node(w, n.parent, info);
     case 'E': return answer_node(w, t.nodes[n.parent].kind == kElementKind ? n.parent : 0, info);
     case 'F': return answer_node(w, n.first, info);
@@ -716,7 +726,7 @@ void handler_called(const v8::FunctionCallbackInfo<Value> &info) {
 // What optimized code calls for nodeType, without entering V8's API at all.
 uint32_t fast_type(Local<v8::Object> self) {
   uint32_t n;
-  return near(self, &n) ? kTypes[n >> kIdBits & 7] : 0;
+  return near(self, &n) ? kTypes[n >> kIdBits & ((1u << kTypeBits) - 1)] : 0;
 }
 const v8::CFunction type_call = v8::CFunction::Make(fast_type);  // V8 keeps a pointer to it
 v8::FunctionCallback near_callback(char what) {
@@ -776,17 +786,6 @@ v8::Intercepted index_get(uint32_t i, const v8::PropertyCallbackInfo<Value> &inf
   nt_v8_arg a{NT_V8_NUMBER, 0, 0, 0, double(i), 0};
   return ask(w, *m, info, &a, 1, text) ? v8::Intercepted::kYes : v8::Intercepted::kNo;
 }
-// The indexes are own properties, so `for...in` and `Object.keys` of a list have them.
-void index_list(const v8::PropertyCallbackInfo<v8::Array> &info) {
-  v8::Isolate *iso = info.GetIsolate();
-  Local<v8::Context> cx = iso->GetCurrentContext();
-  Local<Value> length;
-  uint32_t n = 0;
-  if (info.Holder()->GetRealNamedProperty(cx, v8::String::NewFromUtf8Literal(iso, "length")).ToLocal(&length) && length->IsNumber()) n = length->Uint32Value(cx).FromMaybe(0);
-  std::vector<Local<Value>> all(n);
-  for (uint32_t i = 0; i < n; i++) all[i] = v8::Integer::NewFromUnsigned(iso, i);
-  info.GetReturnValue().Set(v8::Array::New(iso, all.data(), n));
-}
 v8::Intercepted name_get(Local<v8::Name> name, const v8::PropertyCallbackInfo<Value> &info) {
   World *w = world_of(info.GetIsolate()->GetCurrentContext());
   Method *m = trap_of(w, info.Data(), NT_V8_NAMED);
@@ -832,6 +831,93 @@ void name_list(const v8::PropertyCallbackInfo<v8::Array> &info) {
   Text text;
   v8::ReturnValue<v8::Array> rv = info.GetReturnValue();
   if (!ask(w, *m, info, nullptr, 0, text) || !rv.Get()->IsArray()) rv.Set(v8::Array::New(w->rt->iso));
+}
+
+// What a list says about its own properties: an index that has an item, or a name, can't be written,
+// defined or deleted, and names are not enumerable. For interfaces without setters of their own.
+template <class T>
+void refuse(const Method &m, const v8::PropertyCallbackInfo<T> &info, const std::string &what, const std::string &why) {
+  if (info.ShouldThrowOnError()) type_error(info.GetIsolate(), "Failed to " + what + " '" + m.rt->interfaces[m.iface].name + "': " + why);
+}
+template <class T>
+uint32_t list_length(World *w, const v8::PropertyCallbackInfo<T> &info) {
+  Method *length = nullptr;
+  for (int32_t i = info.Data().template As<v8::Int32>()->Value(); i >= 0 && !length; i = w->rt->interfaces[size_t(i)].parent)
+    for (Method *m : w->rt->interfaces[size_t(i)].members)
+      if (m->kind == NT_V8_GETTER && m->name == "length") length = m;
+  if (!length) return 0;
+  Text text;
+  double n = 0;
+  if (!ask(w, *length, info, nullptr, 0, text)) return 0;
+  v8::ReturnValue<T> rv = info.GetReturnValue();
+  Local<Value> v = rv.Get();
+  if (v->IsNumber()) n = v.As<v8::Number>()->Value();
+  return n > 0 ? uint32_t(std::min(n, 4294967295.0)) : 0;
+}
+v8::Intercepted index_query(uint32_t i, const v8::PropertyCallbackInfo<v8::Integer> &info) {
+  World *w = world_of(info.GetIsolate()->GetCurrentContext());
+  if (!w || i >= list_length(w, info)) return v8::Intercepted::kNo;
+  info.GetReturnValue().Set(int32_t(v8::ReadOnly));
+  return v8::Intercepted::kYes;
+}
+v8::Intercepted index_set(uint32_t, Local<Value>, const v8::PropertyCallbackInfo<v8::Boolean> &info) {
+  World *w = world_of(info.GetIsolate()->GetCurrentContext());
+  Method *m = trap_of(w, info.Data(), NT_V8_INDEX);
+  if (!m) return v8::Intercepted::kNo;
+  refuse(*m, info, "set an indexed property on", "Indexed property setter is not supported.");
+  return v8::Intercepted::kYes;
+}
+v8::Intercepted index_define(uint32_t, const v8::PropertyDescriptor &, const v8::PropertyCallbackInfo<v8::Boolean> &info) {
+  return index_set(0, {}, info);
+}
+v8::Intercepted index_delete(uint32_t i, const v8::PropertyCallbackInfo<v8::Boolean> &info) {
+  World *w = world_of(info.GetIsolate()->GetCurrentContext());
+  Method *m = trap_of(w, info.Data(), NT_V8_INDEX);
+  if (!m) return v8::Intercepted::kNo;
+  bool has = i < list_length(w, info);
+  if (has) refuse(*m, info, "delete an indexed property from", "Index property deleter is not supported.");
+  info.GetReturnValue().Set(!has);
+  return v8::Intercepted::kYes;
+}
+// The indexes are own properties, so `for...in` and `Object.keys` of a list have them.
+void index_list(const v8::PropertyCallbackInfo<v8::Array> &info) {
+  v8::Isolate *iso = info.GetIsolate();
+  World *w = world_of(iso->GetCurrentContext());
+  uint32_t n = w ? list_length(w, info) : 0;
+  std::vector<Local<Value>> all;
+  for (uint32_t i = 0; i < n; i++) all.push_back(v8::Integer::NewFromUnsigned(iso, i));
+  info.GetReturnValue().Set(v8::Array::New(iso, all.data(), all.size()));
+}
+template <class T>
+bool has_name(Local<v8::Name> name, Method *m, World *w, const v8::PropertyCallbackInfo<T> &info) {
+  if (!m) return false;
+  Borrowed borrowed(w->rt);
+  Text text;
+  nt_v8_arg a{};
+  text.add(w->rt->iso, name.As<v8::String>(), a);
+  return ask(w, *m, info, &a, 1, text);
+}
+v8::Intercepted name_query(Local<v8::Name> name, const v8::PropertyCallbackInfo<v8::Integer> &info) {
+  World *w = world_of(info.GetIsolate()->GetCurrentContext());
+  if (!has_name(name, trap_of(w, info.Data(), NT_V8_NAMED), w, info)) return v8::Intercepted::kNo;
+  info.GetReturnValue().Set(int32_t(v8::ReadOnly | v8::DontEnum));
+  return v8::Intercepted::kYes;
+}
+v8::Intercepted name_define(Local<v8::Name> name, const v8::PropertyDescriptor &, const v8::PropertyCallbackInfo<v8::Boolean> &info) {
+  World *w = world_of(info.GetIsolate()->GetCurrentContext());
+  Method *m = trap_of(w, info.Data(), NT_V8_NAMED);
+  if (!has_name(name, m, w, info)) return v8::Intercepted::kNo;
+  refuse(*m, info, "set a named property on", "Named property setter is not supported.");
+  info.GetReturnValue().Set(false);
+  return v8::Intercepted::kYes;
+}
+v8::Intercepted name_keep(Local<v8::Name> name, const v8::PropertyCallbackInfo<v8::Boolean> &info) {
+  World *w = world_of(info.GetIsolate()->GetCurrentContext());
+  Method *m = trap_of(w, info.Data(), NT_V8_NAMED);
+  if (!has_name(name, m, w, info)) return v8::Intercepted::kNo;
+  refuse(*m, info, "delete a named property from", "Named property deleter is not supported.");
+  info.GetReturnValue().Set(false);
+  return v8::Intercepted::kYes;
 }
 
 // ---- failures
@@ -1242,7 +1328,7 @@ Local<v8::FunctionTemplate> template_of(nt_v8_rt *rt, size_t iface) {
   Local<v8::String> title = literal(iso, k.name);
   t->SetClassName(title);
   if (k.parent >= 0) t->Inherit(template_of(rt, size_t(k.parent)));  // parents come first in the table
-  static const std::unordered_map<std::string, uint8_t> types = {{"Element", 1}, {"Text", 3}, {"ProcessingInstruction", 7}, {"Comment", 8},
+  static const std::unordered_map<std::string, uint8_t> types = {{"Element", 1}, {"Attr", 2}, {"Text", 3}, {"CDATASection", 4}, {"ProcessingInstruction", 7}, {"Comment", 8},
                                                                 {"Document", 9}, {"DocumentType", 10}, {"DocumentFragment", 11}};
   auto type = types.find(k.name);
   k.type = type != types.end() ? type->second : k.parent >= 0 ? rt->interfaces[size_t(k.parent)].type : 0;
@@ -1297,13 +1383,19 @@ Local<v8::FunctionTemplate> template_of(nt_v8_rt *rt, size_t iface) {
   if (!hidden.IsEmpty()) proto->Set(v8::Symbol::GetUnscopables(iso), hidden, static_cast<v8::PropertyAttribute>(v8::ReadOnly | v8::DontEnum));
   Local<Value> data = v8::Integer::NewFromUnsigned(iso, uint32_t(iface));
   if (k.traps[NT_V8_INDEX]) {
-    t->InstanceTemplate()->SetHandler(v8::IndexedPropertyHandlerConfiguration(index_get, nullptr, nullptr, nullptr, index_list, data));
+    // `options[0] = option` has a meaning.
+    bool can_set = k.name == "HTMLOptionsCollection" || k.name == "HTMLSelectElement";
+    if (can_set) t->InstanceTemplate()->SetHandler(v8::IndexedPropertyHandlerConfiguration(index_get, nullptr, index_query, nullptr, index_list, data));
+    else t->InstanceTemplate()->SetHandler(v8::IndexedPropertyHandlerConfiguration(index_get, index_set, index_query, index_delete, index_list, index_define, nullptr, data));
     proto->SetIntrinsicDataProperty(v8::Symbol::GetIterator(iso), v8::kArrayProto_values, v8::DontEnum);
   }
   if (k.traps[NT_V8_NAMED] || k.traps[NT_V8_NAMED_SET] || k.traps[NT_V8_NAMED_DELETE] || k.traps[NT_V8_NAMED_KEYS]) {
     // Ordinary properties (methods, attributes) win over named ones, and symbols never reach the host.
     auto flags = static_cast<v8::PropertyHandlerFlags>(int(v8::PropertyHandlerFlags::kOnlyInterceptStrings) | int(v8::PropertyHandlerFlags::kNonMasking));
-    t->InstanceTemplate()->SetHandler(v8::NamedPropertyHandlerConfiguration(
+    // A list whose names can only be read.
+    if (k.traps[NT_V8_INDEX] && k.traps[NT_V8_NAMED] && !k.traps[NT_V8_NAMED_SET])
+      t->InstanceTemplate()->SetHandler(v8::NamedPropertyHandlerConfiguration(name_get, nullptr, name_query, name_keep, k.traps[NT_V8_NAMED_KEYS] ? name_list : nullptr, name_define, nullptr, data, flags));
+    else t->InstanceTemplate()->SetHandler(v8::NamedPropertyHandlerConfiguration(
         k.traps[NT_V8_NAMED] ? name_get : nullptr, k.traps[NT_V8_NAMED_SET] ? name_set : nullptr, nullptr,
         k.traps[NT_V8_NAMED_DELETE] ? name_delete : nullptr, k.traps[NT_V8_NAMED_KEYS] ? name_list : nullptr, data, flags));
   }
@@ -1593,7 +1685,7 @@ int32_t nt_v8_member(nt_v8_rt *rt, uint32_t iface, uint32_t kind, uint32_t op, c
       if (!optional) m.required--;
       continue;
     }
-    if (!c || !strchr("SsENnfgdlbot", c)) return -1;
+    if (!c || !strchr("SsETNnfgdlbot", c)) return -1;
     m.args += c;
     if (!optional) m.required++;
   }
