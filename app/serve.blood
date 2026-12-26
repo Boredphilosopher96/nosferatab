@@ -1,71 +1,209 @@
 /// `nosferatab serve`: one process that keeps many pages open for drivers such as Playwright.
 namespace nosferatab
 
+/// How long drivers must be silent before memory is given back, which takes a few ms.
+priv const QUIET_NS: u64 = 100_000_000
+/// JavaScript that calls itself for ever must find V8's limit, not the end of the stack.
+priv const STACK_BYTES: u64 = 8_388_608
+/// Tokens of what wakes a lane that is not at the door.
+priv const BELL: u64 = 0
+priv const BELL_NETWORK: u64 = 1
+
 priv fn run_serve(port: u16, net: nt.tls.Transport) -> u8
     needs {
-        std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio
+        std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Threads
         nt.v8.Native, nt.tls.Native, HostSymbol, LaneSymbol
     }
 {
-    try {
-        let front = Front.open(port, net.wake_fd(), CHROMIUM, V8_VERSION)?
-        defer front.close()
-        // Launchers wait for Chromium's words on standard error. The system takes connections from
-        // here on, so V8 starts while the driver is still dialing.
-        std.sys.Stdio.eprintln("DevTools listening on ${front.address()}")
-        let s = Scripting.open()
-        defer s.close()
-        provide { nt.v8.V8(s.runtime) } {
-            let lane = Lane.open(s, net, std.sys.Env.var("PWD") ?? "/", false)
-            defer lane.close()
-            run_pages(s.runtime, mut front, mut lane)?
+    let opened: Result<(Front, Door), std.sys.IoError> = try Front.open(port, CHROMIUM, V8_VERSION)
+    match move opened {
+        .Ok((front, door)) => {
+            // Launchers wait for Chromium's words on standard error. The system takes connections from
+            // here on, so V8 starts while the driver is still dialing.
+            std.sys.Stdio.eprintln("DevTools listening on ${front.address()}")
+            run_lanes(move front, move door, net, std.sys.Env.var("PWD") ?? "/")
         }
-        0
-    } catch {
-        e => {
+        .Err(e) => {
             std.sys.Stdio.eprintln("nosferatab: can't serve on port $port: $e")
             1
         }
     }
 }
 
-/// How long drivers must be silent before memory is given back, which takes a few ms.
-priv const QUIET_NS: u64 = 100_000_000
-
-/// Alternates between one piece of page work and a look at the sockets, until a driver ends it.
-priv fn run_pages(runtime: nt.v8.Runtime, mut front: Front, mut lane: Lane)
+/// Runs lanes until a driver ends the browser. The first one runs here.
+priv fn run_lanes(move front: Front, move door: Door, net: nt.tls.Transport, move cwd: str) -> u8
     needs {
-        std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio
-        nt.v8.Native, nt.tls.Native, LaneSymbol
+        std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Threads
+        nt.v8.Native, nt.tls.Native, HostSymbol, LaneSymbol
+    }
+{
+    let got: Result<std.sys.Waker, std.sys.IoError> = try door.waker()
+    match move got {
+        .Ok(waker) => run_hub(Hub.new(move front, move door, move waker, lanes_max()), net, move cwd)
+        .Err(e) => {
+            front.close(move door)
+            std.sys.Stdio.eprintln("nosferatab: can't wait for drivers: $e")
+            1
+        }
+    }
+}
+
+priv fn run_hub(move start: Hub, net: nt.tls.Transport, move cwd: str) -> u8
+    needs {
+        std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Threads
+        nt.v8.Native, nt.tls.Native, HostSymbol, LaneSymbol
+    }
+{
+    let hub = std.sync.Shared.new_mutex<Hub>(move start)
+    let _ = hub.with_mutex({ mut h => h.add_seat() })
+    let code = lane_thread(hub.share(), 0, net, move cwd)
+    // Threads that a lane started while it ended are in the list by the time it has ended.
+    while hub.with_mutex({ mut h => try h.threads.pop_linear() }) is .Ok(t) { t.join() }
+    std.sync.Shared.release_mutex_with(move hub) { move h => h.close() }
+    code
+}
+
+/// One lane for each fast core. More would only take memory.
+priv fn lanes_max() -> u64 needs { std.os.Libc } {
+    let all = std.sys.telemetry_sample_host()
+    let fast = if all.perf_cpus == 0 { all.logical_cpus } else { all.perf_cpus }
+    std.num.clamp(fast.to_u64(), 1, 16)
+}
+
+/// Runs lane `me` from start to end.
+priv fn lane_thread(move hub: std.sync.Shared<std.sync.Mutex<Hub>>, me: u32, net: nt.tls.Transport, move cwd: str) -> u8
+    needs {
+        std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Threads
+        nt.v8.Native, nt.tls.Native, HostSymbol, LaneSymbol
+    }
+{
+    let s = Scripting.open()
+    let done: Result<(), std.sys.IoError> = provide { nt.v8.V8(s.runtime) } {
+        let lane = Lane.open(s, net, cwd.clone(), false)
+        let done: Result<(), std.sys.IoError> = try run_lane(hub, me, s.runtime, net.wake_fd(), cwd, mut lane)
+        lane.close()
+        done
+    }
+    s.close()
+    let code: u8 = match done {
+        .Ok(_) => 0
+        .Err(e) => {
+            std.sys.Stdio.eprintln("nosferatab: the drivers can't be reached any more: $e")
+            hub.with_mutex({ mut h => h.end() })
+            1
+        }
+    }
+    std.sync.Shared.release_mutex_with(move hub) { move h => h.close() }
+    code
+}
+
+/// What a new thread runs.
+priv fn start_lane(move from: (std.sync.Shared<std.sync.Mutex<Hub>>, u32, str))
+    needs {
+        std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Threads
+        nt.v8.Native, nt.tls.Native, HostSymbol, LaneSymbol
+    }
+{
+    let (hub, me, cwd) = move from
+    let net = nt.tls.Transport.open("")
+    let _ = lane_thread(move hub, me, net, move cwd)
+    net.close()
+}
+
+/// Starts the threads of new lanes. A lane that gets none leaves its work to the first.
+priv fn start_wanted(hub: std.sync.Shared<std.sync.Mutex<Hub>>, cwd: str) 
+    needs {
+        std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Threads
+        nt.v8.Native, nt.tls.Native, HostSymbol, LaneSymbol
+    }
+{
+    for i in hub.with_mutex({ mut h => std.mem.take(mut h.wanted) }) {
+        let options = std.sys.Thread.Options { name: .Some("lane"), stack_bytes: .Some(STACK_BYTES) }
+        match std.sys.Thread.spawn((hub.share(), i, cwd.clone()), options, { move a => start_lane(move a) }) {
+            .Ok(t) => {
+                let slot = Option.Some(move t)
+                hub.with_mutex() { mut h => if std.mem.replace(mut slot, .None) is .Some(t) { h.threads.push_linear(move t) } }
+                if move slot is .Some(t) { t.join() }
+            }
+            .Err(e) => {
+                let (left, _, _) = move e.arg
+                std.sync.Shared.release_mutex_with(move left) { move h => h.close() }
+                hub.with_mutex({ mut h => h.give_up(i) })
+            }
+        }
+    }
+}
+
+/// Alternates between one piece of page work and a look at the sockets.
+priv fn run_lane(hub: std.sync.Shared<std.sync.Mutex<Hub>>, me: u32, runtime: nt.v8.Runtime, network: i32, cwd: str, mut lane: Lane)
+    needs {
+        std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Threads
+        nt.v8.Native, nt.tls.Native, HostSymbol, LaneSymbol
     } fails { std.sys.IoError }
 {
+    let bell = std.sys.Poll.open()?
+    if network >= 0 { std.sys.Poll.register(mut bell, network, std.sys.Token { raw: BELL_NETWORK }, std.sys.Interest.of(.Readable))? }
+    let waker = Option.Some(bell.waker(std.sys.Token { raw: BELL })?)
+    hub.with_mutex() { mut h =>
+        let old = std.mem.replace(mut h.seats[me.to_u64()].waker, std.mem.replace(mut waker, .None))
+        if move old is .Some(w) { w.release() }
+    }
+    if move waker is .Some(w) { w.release() }
+    let rung: Vec<std.sys.PollEvent> = []
+    let work = Work { commands: [], ended: [], is_closing: false }
     let is_tidy = true
-    while !front.server.is_closing() {
-        take_commands(mut front.server, mut lane)
+    while !work.is_closing {
+        lane.take(mut work)
         let turn = lane.turn()
-        relay(mut front.server, mut lane)
-        front.flush()
-        let until: Option<u64> = match turn {
-            .Ran => {
-                is_tidy = false
-                let _ = front.wait(.Some(0))?
-                continue
-            }
-            .Wait { until, network: _ } => .Some(until)
-            .Idle => .None
-        }
+        let (replies, events) = (lane.take_replies(), lane.take_events())
+        let ran = turn == .Ran
         // Nobody waits now, so do what the next page would wait for.
-        if runtime.prepare() {
-            let _ = front.wait(.Some(0))?
-            continue
+        if !ran && replies.is_empty() && events.is_empty() && runtime.prepare() { continue }
+        let nap = false
+        let needs_threads = false
+        let door = hub.with_mutex() { mut h =>
+            h.meet(me, mut replies, mut events, mut work)
+            if ran || !work.is_empty() { h.look(me, mut work) }
+            needs_threads = !h.wanted.is_empty()
+            if ran || !work.is_empty() { Option<Door>.None } else {
+                nap = h.napper == me
+                h.rest(me)
+            }
         }
-        let left = until.map({ move t => std.num.min(t.saturating_sub(std.sys.Clock.now()), LONGEST_SLEEP) })
-        if is_tidy {
-            let _ = front.wait(left)?
-        } else if !front.wait(.Some(std.num.min(left ?? QUIET_NS, QUIET_NS)))? && (left ?? QUIET_NS) >= QUIET_NS {
+        if needs_threads { start_wanted(hub, cwd) }
+        is_tidy = is_tidy && !ran
+        let left: Option<u64> = match turn { .Wait { until, network: _ } => .Some(std.num.min(until.saturating_sub(std.sys.Clock.now()), LONGEST_SLEEP)), _ => .None }
+        let most: Option<u64> = if nap { .Some(NAP_NS) } else if is_tidy { .None } else { .Some(QUIET_NS) }
+        let limit: Option<u64> = match (left, most) { (.Some(a), .Some(b)) => Option.Some(std.num.min(a, b)), (.Some(a), .None) => Option.Some(a), (.None, b) => b }
+        let came = match move door {
+            .Some(d) => watch_door(hub, me, network, move d, limit, mut work)?
+            .None => {
+                if ran || !work.is_empty() { continue }
+                rung.clear()
+                let n = std.sys.Poll.wait(mut bell, mut rung, limit)?
+                hub.with_mutex({ mut h => h.rise(me, nap, mut work) })
+                n > 0
+            }
+        }
+        if !came && !nap && !is_tidy && (left ?? QUIET_NS) >= QUIET_NS {
             runtime.collect()
             is_tidy = true
         }
     }
-    front.flush()
+    let _ = try std.sys.Poll.close(mut bell)
+}
+
+/// Waits for the drivers, and gives the door back with what came.
+priv fn watch_door(hub: std.sync.Shared<std.sync.Mutex<Hub>>, me: u32, network: i32, move d: Door, limit: Option<u64>, mut work: Work) -> bool
+    needs { std.os.Libc, std.sys.Net, std.sys.Poll } fails { std.sys.IoError }
+{
+    let listening: Result<(), std.sys.IoError> = try d.listen(me, network)
+    let came: Result<bool, std.sys.IoError> = if listening is .Ok(_) { try d.wait(me, limit) } else { .Ok(false) }
+    let slot = Option.Some(move d)
+    hub.with_mutex() { mut h =>
+        if std.mem.replace(mut slot, .None) is .Some(back) { h.leave_door(me, move back, mut work) }
+    }
+    if move slot is .Some(d) { d.close() }
+    listening?
+    came?
 }

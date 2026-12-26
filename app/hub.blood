@@ -1,0 +1,215 @@
+/// Where the lanes meet, one thread each: the sockets, the protocol's state, and who runs which browser
+/// context. A context stays in its lane.
+///
+/// Every lane sends its own answers. One lane at a time also waits for the drivers, by holding the
+/// [[Door]], so a command for that lane needs no other thread. While a lane works, the door is parked
+/// here for whoever has time.
+namespace nosferatab
+
+/// How long a lane that was asked to watch the door leaves it to the one that went to work. Most
+/// commands take less, and then the next one for the same lane finds it waiting at the door again.
+priv const NAP_NS: u64 = 300_000
+
+priv const NOBODY: u32 = std.u32.MAX
+
+priv struct Seat {
+    contexts: Vec<u32>
+    commands: Vec<nt.proto.Envelope>
+    ended: Vec<u32>
+    is_asleep: bool
+    /// Ends the sleep of a lane that doesn't hold the door. `None` while its thread starts.
+    waker: Option<std.sys.Waker>
+}
+
+pub linear struct Hub {
+    front: Front
+    door: Option<Door>
+    /// Who sleeps at the door.
+    holder: u32
+    /// Who looks after the door soon.
+    napper: u32
+    door_waker: std.sys.Waker
+    seats: Vec<Seat>
+    /// How many lanes there may be.
+    most: u64
+    /// Lanes that need a thread.
+    wanted: Vec<u32>
+    is_closing: bool
+    threads: Vec<std.sys.Thread<()>>
+}
+
+/// What a lane takes with it from [[Hub.meet]].
+struct Work { commands: Vec<nt.proto.Envelope>, ended: Vec<u32>, is_closing: bool }
+
+fn Work.is_empty(w: Work) -> bool { w.commands.is_empty() && w.ended.is_empty() && !w.is_closing }
+
+fn Hub.new(move front: Front, move door: Door, move door_waker: std.sys.Waker, most: u64) -> Hub {
+    Hub { front: move front, door: Option.Some(move door), holder: NOBODY, napper: NOBODY, door_waker: move door_waker, seats: [], most, wanted: [], is_closing: false, threads: Vec.new_linear<std.sys.Thread<()>>() }
+}
+
+fn Hub.add_seat(mut h: Hub) -> u32 {
+    h.seats.push(Seat { contexts: [], commands: [], ended: [], is_asleep: false, waker: .None })
+    (h.seats.len() - 1).to_u32()
+}
+
+/// The lane of a context. A new one gets a lane of its own as long as there may be more.
+fn Hub.seat_of(mut h: Hub, context: u32) -> u64 {
+    let best: u64 = 0
+    for i in 0..h.seats.len() {
+        if h.seats[i].contexts.contains(context) { return i }
+        if h.seats[i].contexts.len() < h.seats[best].contexts.len() { best = i }
+    }
+    if !h.seats[best].contexts.is_empty() && h.seats.len() < h.most {
+        let new = h.add_seat()
+        h.wanted.push(new)
+        best = new.to_u64()
+    }
+    h.seats[best].contexts.push(context)
+    best
+}
+
+fn Hub.wake(h: Hub, i: u64) {
+    if h.holder.to_u64() == i { h.door_waker.wake() } else if h.seats[i].waker is .Some(w) { w.wake() }
+}
+
+/// Gives each lane its commands. Answers whether that woke another than `me`.
+fn Hub.route(mut h: Hub, me: u32) -> bool {
+    let woke = false
+    for e in move h.front.server.take_commands() {
+        let i = h.seat_of(e.context)
+        h.seats[i].commands.push(move e)
+    }
+    for context in h.front.server.take_ended() {
+        for i in 0..h.seats.len() {
+            if !h.seats[i].contexts.contains(context) { continue }
+            h.seats[i].contexts.retain({ c => c != context })
+            h.seats[i].ended.push(context)
+        }
+    }
+    for i in 0..h.seats.len() {
+        if i == me.to_u64() || !h.seats[i].is_asleep || h.seats[i].commands.is_empty() && h.seats[i].ended.is_empty() { continue }
+        h.seats[i].is_asleep = false
+        h.wake(i)
+        woke = true
+    }
+    if h.front.server.is_closing() && !h.is_closing { h.end() }
+    woke
+}
+
+/// Hands over what lane `me` has done, and takes what is there for it.
+fn Hub.meet(mut h: Hub, me: u32, mut replies: Vec<nt.proto.Reply>, mut events: Vec<nt.proto.Event>, mut work: Work) needs { std.sys.Net, std.sys.Stdio } {
+    // Replies come before the events of the same turn, as the server wants them.
+    for r in move std.mem.take(mut replies) { h.front.server.reply(r) }
+    for e in move std.mem.take(mut events) {
+        if e.kind is .Crashed { reason } { std.sys.Stdio.eprintln("nosferatab: page ${e.page} crashed: $reason") }
+        h.front.server.event(e)
+    }
+    let _ = h.route(me)
+    h.front.flush()
+    if h.front.is_unsettled && h.holder != NOBODY { h.door_waker.wake() }
+    h.collect(me, mut work)
+}
+
+fn Hub.collect(mut h: Hub, me: u32, mut work: Work) {
+    let i = me.to_u64()
+    for e in move std.mem.take(mut h.seats[i].commands) { work.commands.push(move e) }
+    for c in std.mem.take(mut h.seats[i].ended) { work.ended.push(c) }
+    work.is_closing = h.is_closing
+}
+
+/// Looks at the sockets between two pieces of work, unless somebody else watches them.
+fn Hub.look(mut h: Hub, me: u32, mut work: Work) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    match std.mem.replace(mut h.door, .None) {
+        .Some(d) => {
+            // A poller that fails says so again to whoever waits for it.
+            let _ = try d.wait(me, .Some(0))
+            h.front.serve(mut d)
+            h.put_door(move d)
+            let _ = h.route(me)
+            h.collect(me, mut work)
+        }
+        .None => {}
+    }
+}
+
+/// There is one door, so the place for it is empty here.
+fn Hub.put_door(mut h: Hub, move d: Door) needs { std.sys.Net, std.sys.Poll } {
+    match std.mem.replace(mut h.door, .Some(move d)) { .None => {}, .Some(old) => old.close() }
+}
+
+/// Puts a lane without work to sleep. It gets the door if nobody has it and nobody comes for it.
+fn Hub.rest(mut h: Hub, me: u32) -> Option<Door> needs { std.sys.Net, std.sys.Poll } {
+    h.seats[me.to_u64()].is_asleep = true
+    if h.napper == me { return .None }
+    match std.mem.replace(mut h.door, .None) {
+        .Some(d) => {
+            h.front.settle(mut d)
+            h.holder = me
+            .Some(move d)
+        }
+        .None => .None
+    }
+}
+
+/// Lane `me` wakes up away from the door. `napped`: it wanted to look after the door then.
+fn Hub.rise(mut h: Hub, me: u32, napped: bool, mut work: Work) {
+    h.seats[me.to_u64()].is_asleep = false
+    h.collect(me, mut work)
+    if napped {
+        h.napper = NOBODY
+        if !work.is_empty() { h.call_napper(me) }
+    }
+}
+
+/// Lane `me` wakes up at the door and puts it back.
+fn Hub.leave_door(mut h: Hub, me: u32, move d: Door, mut work: Work) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    h.seats[me.to_u64()].is_asleep = false
+    h.holder = NOBODY
+    h.front.serve(mut d)
+    h.put_door(move d)
+    let others = h.route(me)
+    h.collect(me, mut work)
+    // The lane that works next comes back to the door if that doesn't take long.
+    if !work.is_empty() { h.call_napper(me) } else if others && h.napper == NOBODY { h.napper = me }
+}
+
+/// Asks a sleeping lane to look after the door soon, since `me` goes to work.
+fn Hub.call_napper(mut h: Hub, me: u32) {
+    if h.napper != NOBODY || h.holder != NOBODY { return }
+    for i in 0..h.seats.len() {
+        if i == me.to_u64() || !h.seats[i].is_asleep || h.seats[i].waker.is_none() { continue }
+        h.napper = i.to_u32()
+        h.wake(i)
+        return
+    }
+}
+
+/// Lane `i` has no thread. Its work goes to the first lane, and there won't be more lanes.
+fn Hub.give_up(mut h: Hub, i: u32) {
+    h.most = 1
+    let s = i.to_u64()
+    for c in std.mem.take(mut h.seats[s].contexts) { h.seats[0].contexts.push(c) }
+    for e in move std.mem.take(mut h.seats[s].commands) { h.seats[0].commands.push(move e) }
+    for c in std.mem.take(mut h.seats[s].ended) { h.seats[0].ended.push(c) }
+    // So that no context goes there again.
+    h.seats[s].contexts.push(std.u32.MAX)
+    h.wake(0)
+}
+
+/// Ends all lanes, because the drivers can't be reached any more.
+fn Hub.end(mut h: Hub) {
+    h.is_closing = true
+    for i in 0..h.seats.len() { h.wake(i) }
+}
+
+fn Hub.close(move h: Hub) needs { std.sys.Net, std.sys.Poll } {
+    let Hub { front, door, threads, seats, door_waker, .. } = move h
+    match move door { .Some(d) => d.close(), .None => {} }
+    front.abandon()
+    Vec.drain_with(move threads) { move t => t.join() }
+    Vec.drain_with(move seats) { move s =>
+        let Seat { waker, .. } = move s
+        if move waker is .Some(w) { w.release() }
+    }
+    door_waker.release()
+}
