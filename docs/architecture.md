@@ -1,7 +1,7 @@
 # Architecture
 
-Companions: [agent surface](agent-surface.md), [sign-ins and the sandbox](sign-ins.md), [performance](performance.md),
-[work packages](work-packages.md). The interfaces themselves are code: each package's contract file is
+Companions: [agent surface](agent-surface.md), [sign-ins and the sandbox](sign-ins.md), [compiled scripts](compiled-scripts.md),
+[warm starts](warm-starts.md) (a design only), [performance](performance.md), [work packages](work-packages.md). The interfaces themselves are code: each package's contract file is
 named below, and the code wins where this text lags.
 
 ## 1. The problem
@@ -138,8 +138,38 @@ since V8 objects can't move between isolates.
 none, a new lane, up to one for each performance core, and then the one with the fewest contexts. So ten
 agents that mostly think share one lane, and ten that open pages at once get up to eight on an M1 Max.
 Under full load we use more memory to stay fast: a lane costs 2 to 4 MB. One without contexts ends after
-100 ms, except the first. A context can't change its lane, so pages that opened one by one and then all
+a second, except the first. A context can't change its lane, so pages that opened one by one and then all
 load at the same moment still take turns.
+
+### What happens when a page opens a page?
+
+`window.open`, a link with a `target` or a form makes a page in the same context, so in the same lane,
+the same `nt.driver.Browser` and the same isolate. Three things follow from that:
+
+- **Who numbers it?** Drivers number the pages that they make, and nobody can ask them in the middle of
+  a script. So each context has 16,384 numbers of its own above `0x8000_0000` (`own_pages` in
+  `app/lane.blood`), and the browser tells the front end about the new page with the event `Opened`.
+  Agents count their pages in the order in which they see them, so there it simply takes the next number.
+- **When may it run?** At once for an agent. For a CDP client the page is `held`: it loads nothing until
+  the command `Release` comes, which the server sends when every session that waits for the debugger has
+  let go. Routes and init scripts are in place by then.
+- **What do two windows see of each other?** They share one table, `nt.script.Windows`: names, openers,
+  origins and storage. A window of another page is an object with the interface `OtherWindow`, which looks
+  up each global in the other page's own context, or refuses if the origins differ. Nobody holds the table
+  while a script runs, and microtasks wait until no script of any page is on the stack.
+
+A context has at most 64 pages. After that `window.open` answers `null`, and the ledger says why.
+
+### Where do downloads go?
+
+An answer that Chromium would save (`nt.net.Head.is_file`) turns into a stream as soon as its headers are
+here, however large it is. It leaves its page and becomes a `Download` of the `Browser`, which writes the
+pieces as they come and goes on when the page closes. Links with `download` start such a request themselves.
+
+**A page chooses the name, the driver chooses the folder.** `nt.net.file_name` cuts everything out of the
+name that could lead elsewhere, by Chromium's rules, and the file is called by a random number until it is
+complete. Without `Browser.setDownloadBehavior` nothing is written: the driver hears of the download, and that
+it was canceled.
 
 ### Who waits for the drivers?
 
@@ -164,6 +194,19 @@ waking it would cost every command two changes of thread. With one lane it naps 
 could take a command earlier. `tools/lanes-test.mjs` runs twelve agents at once, some of whom
 crash their pages or close them half way, over a socket and over the pipes of Playwright.
 
+**What does `alert` do to a lane?** It has to stop the script in the middle, with V8 and the context's
+room taken. So the lane waits right there (`app/desk.blood`): it hands the hub all the page has told so
+far, with the dialog last, and sleeps without a lock. Another thread at the door brings the answer. If a
+driver closes the page or goes away, the protocol's state cancels the dialog, so the lane needs to know
+of only one way to wake up. The browser's own end is the other. What came for the lane meanwhile keeps its
+order and is done afterwards. The wait doesn't count for the script's time limit.
+
+While a dialog is open, **the other contexts of its lane wait too**. New ones go to other lanes. In
+Chromium they would go on. Once every lane waits at a dialog, new contexts wait as well. A driver's test that answers its dialogs doesn't notice, and one that opens a
+dialog in one context to work in an older one can hang, if they share a lane. `beforeunload` holds up only
+its page, since no script waits for that answer. Without a driver that has the `Page` domain on, and over
+MCP, dialogs close at once and the page's log has their text.
+
 **Why not one thread for the sockets?** It is simpler, and each command would wait for two wake-ups, 10 to
 50 µs each. An evaluation takes about 200 µs in all. **Why not a lock around everything?** A page's work
 holds no lock, so ten pages take as long as one while there are cores.
@@ -177,6 +220,7 @@ Sharing must not change a test's result. Each way to misbehave has its own answe
 | Trips a failed check in our Blood code | The command answers `crashed` with the trap. The context is closed | Go on |
 | Loops forever | A watchdog stops the script after 15 s of real time without a pause, or after `--script-limit`. The page goes on with its next task, and the agent reads which line it was | Wait. The wait does not count against their timeouts or their virtual time, and their replies report it as `stalled_ms` |
 | Fills the JavaScript heap | V8 warns near the limit. We raise the limit once, stop the running script and close its context | Go on, unless the memory isn't given back. Then the lane ends |
+| Opens a dialog | Its script waits for the driver, or not at all when none listens | Wait, as above |
 | Stops at a breakpoint | Its lane waits, as Chromium's does | Wait, as above |
 | Makes V8 or Skia crash, or overflows the native stack | The process ends, and with it every context | End too |
 
@@ -370,6 +414,11 @@ cell at a time.
 | JPEG, for CDP's screencast, which Playwright records from | Compresses it with its own restart interval | Compressed strips |
 | Compare | Compares it with the same rows of the baseline | The differences |
 
+- **Sticky and fixed boxes and what a box scrolls have tiles of their own.** Chromium draws them apart from the page,
+  and so does what lies over them. `engine/paint/sheets.blood` deals the list out like its compositor, for which
+  `nt.layout` tells when a box sticks (`Tree.sticking`). The raster starts new tiles at the corner of each `Sheet`.
+  A box with an animation of a transform, opacity or filter that runs, is paused or still fills is a plane of its own, and
+  an image in a sticky, fixed or scrolled box counts from that box's corner (`List.corner`).
 - **Unchanged cells are found before drawing** (`engine/paint/strips.blood`). Each cell has a hash of the
   operations that touch it. Equal hashes mean the sink reuses what it has. If all are equal, there is no
   new frame. For JPEG a cell is a whole strip, because it compresses whole strips.
@@ -776,6 +825,7 @@ instead of corrupting memory.
 | Pixels of images | Skia's side keeps the files, and decodes while it draws, at about the size drawn. Up to 32 MB of pixels stay for the next drawing |
 | Images with `loading=lazy` | They wait until they are less than 1250 px from what the window and the scroll containers show, as in the full Chrome. (`chrome-headless-shell`, which Playwright starts by default, takes 3000.) A frame looks for them only after a layout or a scroll (`engine/page/lazy.blood`). A picture of the full page does not load them, in either browser |
 | TLS and HTTP | macOS's own libcurl with the system's trust store, loaded by the first request so that a page from a file pays nothing. It follows no redirects and keeps no cookies: `nt.net` does, because interception and the request log need every step. Blood's TLS is unaudited, so page traffic never uses it |
+| `crypto.subtle` | BoringSSL at the commit that the pinned Chromium uses, behind `nt.script.Ciphers` (`native/crypto`): RSA, elliptic curves and AES. Keys cross as PKCS8 or SPKI bytes, so the C++ side keeps nothing. Digests, HMAC, HKDF and PBKDF2 are Blood's |
 | Memory | Whoever allocates frees. Buffers are lent for one call |
 | Unsafe | `std.Unsafe` only in `native/*`, C and C++ only there too |
 | Assembly | None now. Five routines were measured on the M1, and none made a whole step faster. One that does goes in `native/`, and the next section says what stands beside it |

@@ -25,7 +25,7 @@ pub fn Styles.container_axes(s: Styles, id: nt.base.StyleId) -> u8 {
 }
 
 
-fn Styles.can_contain_size(s: Styles, id: nt.base.StyleId) -> bool {
+pub fn Styles.can_contain_size(s: Styles, id: nt.base.StyleId) -> bool {
     !(s.box_of(id).display is .Inline | .Table | .InlineTable | .TableRowGroup | .TableHeaderGroup | .TableFooterGroup | .TableRow | .TableCell
         | .TableColumn | .TableColumnGroup)
 }
@@ -141,19 +141,75 @@ fn Styles.find_container(s: Styles, doc: nt.dom.Doc, start: nt.base.NodeId, name
     nt.base.NodeId.none()
 }
 
+/// What one update has found out about `@container` rules. Containers and all around them are styled
+/// before what is in them, so the answer for one child holds for its siblings. Thousands of rules and
+/// elements would otherwise read each condition, and climb to each container, once for every pair.
+pub struct Queries {
+    /// An update runs. Questions between updates get no memory, since styles and rules change in between.
+    priv is_on: bool
+    priv rules: Vec<ReadRule>
+    /// Rows of `rules`, by sheet and rule.
+    priv rows: std.SecureMap<u64, u32>
+    /// By row of the rule and where its containers start.
+    priv answers: std.SecureMap<u64, bool>
+    /// How many conditions were compared with a container, for tests.
+    pub judged: u64
+}
+
+priv const MAX_ANSWERS: u64 = 1 << 18
+
+/// A rule's prelude, whether [[asks_metrics]] of it, and its conditions with what they ask.
+priv struct ReadRule { text: str, has_font_units: bool, parts: Vec<(nt.css.ContainerCondition, nt.css.Asks)> }
+
+pub fn Queries.new(key: std.crypto.SipKey) -> Queries { Queries { is_on: false, rules: [], rows: std.SecureMap.with_key(key), answers: std.SecureMap.with_key(key), judged: 0 } }
+
+/// Called when a walk over the page begins and when it ends.
+fn Queries.remember(mut q: Queries, on: bool) {
+    q.is_on = on
+    if q.rules.is_empty() { return }
+    q.rules = []
+    q.rows.clear()
+    q.answers.clear()
+}
+
+priv fn read_rule(move text: str) -> ReadRule {
+    let parts: Vec<(nt.css.ContainerCondition, nt.css.Asks)> = []
+    for one in nt.css.container_conditions(text, whole(text)) ?? [] { parts.push((nt.css.ContainerCondition { name: one.name.clone(), query: one.query }, nt.css.container_asks(text, one.query))) }
+    let has_font_units = asks_metrics(text)
+    ReadRule { text: move text, has_font_units, parts }
+}
+
 /// Whether every `@container` around a rule holds for an element whose containers start at `start`.
 fn Styles.containers_hold(mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, sheet: u32, rule: u32, start: nt.base.NodeId) -> bool needs { nt.text.Shaper } {
     let up = s.engine.sheets[sheet.to_u64()].sheet.rules[rule.to_u64()].parent
     while up != nt.css.NO_RULE {
         let r = s.engine.sheets[sheet.to_u64()].sheet.rules[up.to_u64()]
+        let at = up
         up = r.parent
         if r.kind != .Container { continue }
-        // The part of the source that `style()` needs while styles change below it.
-        let text = s.engine.sheets[sheet.to_u64()].sheet.slice(r.prelude).to_owned()
-        let any = false
-        for one in nt.css.container_conditions(text, whole(text)) ?? [] {
-            if s.container_holds(doc, names, text, one, start) { any = true; break }
+        if !s.queries.is_on { s.queries.remember(false) }
+        let place = sheet.to_u64() << 32 | at.to_u64()
+        let row = (try s.queries.rows.get(place)).ok() ?? std.u32.MAX
+        if row == std.u32.MAX {
+            row = s.queries.rules.len().to_u32()
+            let read = read_rule(s.engine.sheets[sheet.to_u64()].sheet.slice(r.prelude).to_owned())
+            s.queries.rules.push(read)
+            s.queries.rows.insert(place, row)
         }
+        let asked = row.to_u64() << 32 | start.raw.to_u64()
+        let known: Option<bool> = (try s.queries.answers.get(asked)).ok()
+        if known is .Some(holds) {
+            if !holds { return false }
+            continue
+        }
+        // The rule steps out while styles change below it.
+        let rule = std.mem.replace(mut s.queries.rules[row.to_u64()], ReadRule { text: "", has_font_units: false, parts: [] })
+        let any = false
+        for one in rule.parts {
+            if s.container_holds(doc, names, rule, one.0, one.1, start) { any = true; break }
+        }
+        s.queries.rules[row.to_u64()] = move rule
+        if s.queries.answers.len() < MAX_ANSWERS { s.queries.answers.insert(asked, any) }
         if !any { return false }
     }
     true
@@ -161,16 +217,17 @@ fn Styles.containers_hold(mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, 
 
 /// Whether the nearest container that one condition can be asked of fits it.
 priv fn Styles.container_holds(
-    mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, text: view str, one: nt.css.ContainerCondition, start: nt.base.NodeId
+    mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, rule: ReadRule, one: nt.css.ContainerCondition, asks: nt.css.Asks, start: nt.base.NodeId
 ) -> bool needs { nt.text.Shaper } {
-    let asks = nt.css.container_asks(text, one.query)
+    s.queries.judged += 1
+    let text: view str = rule.text
     if asks.is_unknown { return false }
     let n = s.find_container(doc, start, one.name, asks.axes)
     if n.is_none() { return false }
     if one.query.is_empty() { return true }
     let font = s.font_of(s.known_of(n)).plain_size.to_f64()
     let box = nt.css.Container { width: .None, height: .None, vertical: s.is_vertical(s.known_of(n)), em: font, rem: s.engine.env.root_font_size.to_f64() }
-    if asks.axes != 0 && asks_metrics(text) {
+    if asks.axes != 0 && rule.has_font_units {
         let own = s.font_units(n)
         box.ex = own.ex
         box.ch = own.ch

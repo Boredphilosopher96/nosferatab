@@ -3,6 +3,7 @@
 // archive carries Chromium's libc++ under the inline namespace std::__Cr. A V8 function whose
 // signature names a std type therefore does not link here (it never links wrongly). For those, the
 // shim uses the C functions that rusty_v8 compiles into the archive (v8__*).
+#include <sys/mman.h>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -46,19 +47,24 @@ struct Wrapper : Identity {
   v8::Global<v8::Object> handle;  // empty for a window and for an object under construction
 };
 static_assert(sizeof(Wrapper) == 40);
-// Rows for wrappers, in blocks that stay where they are. A page can make and drop them by the hundred
-// thousand, so a block without any goes back, and one takes memory only as far as it was used. Place 0
-// stays free.
+// Rows for wrappers, all in one range of addresses, so that a getter comes from a node's number to its
+// wrapper with one step. The range takes memory only where rows were used. A page can make and drop them
+// by the hundred thousand, so a block of rows without any goes back. Place 0 stays free.
 class Wrappers {
  public:
-  Wrapper &operator[](uint32_t at) { return blocks_[at / kBlock].rows[at % kBlock].wrapper; }
+  Wrappers() : rows_(static_cast<Row *>(map(nullptr, size_t(kMost) * sizeof(Row)))) {}
+  ~Wrappers() { munmap(rows_, size_t(kMost) * sizeof(Row)); }
+  Wrappers(const Wrappers &) = delete;
+  Wrappers &operator=(const Wrappers &) = delete;
+  Wrapper &operator[](uint32_t at) { return rows_[at].wrapper; }
   Wrapper *take() {
     if (blocks_.empty() || is_full(blocks_[current_])) next_block();
     Block &b = blocks_[current_];
+    Row *rows = rows_ + size_t(current_) * kBlock;
     uint32_t i = b.free;
-    if (i) b.free = b.rows[i - 1].next; else i = ++b.used;
+    if (i) b.free = rows[i - 1].next; else i = ++b.used;
     b.live++;
-    auto *w = new (&b.rows[--i]) Wrapper;
+    auto *w = new (&rows[--i]) Wrapper;
     w->at = w->next = w->prev = current_ * kBlock + i;
     return w;
   }
@@ -68,27 +74,35 @@ class Wrappers {
     Block &b = blocks_[at / kBlock];
     // The current block is never in the list, and every other one with room is there once.
     if (is_full(b) && at / kBlock != current_) roomy_.push_back(at / kBlock);
-    b.rows[at % kBlock].next = b.free;
+    rows_[at].next = b.free;
     b.free = at % kBlock + 1;
-    if (!--b.live && at / kBlock != current_) b = {};
+    if (!--b.live && at / kBlock != current_) {
+      b = {};
+      // Fresh pages in place of the old ones, which go back at once on every system.
+      map(rows_ + at / kBlock * kBlock, kBlock * sizeof(Row));
+    }
   }
 
  private:
   static constexpr uint32_t kBlock = 2048;
+  static constexpr uint32_t kMost = uint32_t(1) << 26;  // 2.5 GB of addresses
   union Row {
     Row() {}
     ~Row() {}
     Wrapper wrapper;
     uint32_t next;  // of the free ones in this block, from 1
   };
-  struct Block {
-    std::unique_ptr<Row[]> rows;
-    uint32_t used = 0, live = 0, free = 0;
-  };
+  static_assert(kBlock * sizeof(Row) % 16384 == 0);  // whole pages, also on a Mac
+  struct Block { uint32_t used = 0, live = 0, free = 0; };
   static bool is_full(const Block &b) { return !b.free && b.used == kBlock; }
+  static void *map(void *at, size_t size) {
+    void *p = mmap(at, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE | (at ? MAP_FIXED : 0), -1, 0);
+    if (p == MAP_FAILED) abort();
+    return p;
+  }
   void next_block() {
     if (roomy_.empty()) {
-      if (blocks_.size() >= UINT32_MAX / kBlock) abort();
+      if (blocks_.size() >= kMost / kBlock) abort();
       current_ = uint32_t(blocks_.size());
       blocks_.emplace_back();
     } else {
@@ -96,12 +110,32 @@ class Wrappers {
       roomy_.pop_back();
     }
     Block &b = blocks_[current_];
-    if (!b.rows) b.rows.reset(new Row[kBlock]);
     if (!current_ && !b.used) b.used = b.live = 1;
   }
+  Row *rows_;
   std::vector<Block> blocks_;
   std::vector<uint32_t> roomy_;
   uint32_t current_ = 0;
+};
+// What names of style properties mean to the host, by the string itself: the name in `e.style.width = x` is the
+// same string each time. Only its number is kept, never a value.
+class StyleNames {
+ public:
+  struct Name { v8::Global<v8::String> string; uint32_t means[2] = {0, 0}; };
+  // One of the two places of a string, which another one may have. Strings that the collector moved are learned
+  // again.
+  Name &at(Local<v8::String> s) {
+    if (!all_) all_.reset(new Name[kCount]);
+    size_t i = size_t(uint64_t(v8::internal::ValueHelper::ValueAsAddress(*s)) * 0x9e3779b97f4a7c15u >> 56);
+    if (all_[i].string == s) return all_[i];
+    size_t other = i ^ 1;
+    return all_[other].string == s || all_[other].string.IsEmpty() || (++turn_ & 1) ? all_[other] : all_[i];
+  }
+
+ private:
+  static constexpr size_t kCount = 256;
+  std::unique_ptr<Name[]> all_;
+  uint32_t turn_ = 0;
 };
 // How many worlds hold something, and whether its death was already queued.
 struct Holders { uint32_t worlds; bool queued; };
@@ -120,6 +154,7 @@ struct Method {
   std::vector<v8::CFunction> fast;  // what optimized code calls, which V8 reads from here
   char near;  // which calls the shim answers alone, see near_callback
   bool enumerable;  // of a late member
+  uint32_t note;    // which NT_V8_NOTE it can wait as
   bool each;        // the group has a function that makes its members one by one
 };
 // What a call that waits needs of its method.
@@ -183,8 +218,11 @@ struct World {
   uint64_t loaded = 0;      // the groups of late members that are here, one bit each
   std::unordered_map<uint32_t, v8::Global<v8::Function>> makers;  // by group, see Method::each
   std::vector<v8::Global<v8::Object>> patterns;  // by interface: an object to copy, which no script sees
+  v8::Global<v8::Object> own[2];  // the same for the `style` and the `classList` of a node
   size_t ended = 0;  // wrappers of nodes that went since give_back made `nodes` smaller
-  std::vector<uint32_t> nodes;  // the places of their wrappers or 0, by node id
+  // By node id: the slot that V8 keeps for the wrapper's handle, or null. So a getter goes from a node to
+  // its object without the row, whose place the object knows.
+  std::vector<v8::internal::Address *> nodes;
   std::unordered_map<uint64_t, Wrapper *> objects;
 };
 struct Failure {
@@ -268,6 +306,34 @@ struct Waiting {
   size_t count = 0, text_len = 0;
   std::unique_ptr<nt_v8_arg[]> records;
   std::unique_ptr<char[]> text;
+  // All of them are changes to nodes of Fresh, which the next call in short form can take along.
+  bool notes = false;
+  void prepare() {
+    if (records) return;
+    records.reset(new nt_v8_arg[kRecords]);
+    text.reset(new char[kText]);
+  }
+};
+// Elements that a script made last, while nothing else could learn of them: no other call reached the host
+// since, so nothing observes them, and only the shim's own calls gave them a parent or children. What the
+// script does to them then can't fail or run a script, and waits until the host is needed.
+struct Fresh {
+  static constexpr uint32_t kMost = 4;
+  // Whether it has a parent, anything below it, and an element below it.
+  struct One { uint32_t id; bool placed, filled, parent; };
+  World *world = nullptr;
+  uint32_t count = 0;  // of all since the list was empty, and the last kMost are kept
+  One all[kMost];
+  void add(World *w, uint32_t id) {
+    if (world != w) count = 0;
+    world = w;
+    all[count++ % kMost] = {id, false, false, false};
+  }
+  One *find(const World *w, uint32_t id) {
+    if (w != world) return nullptr;
+    for (uint32_t i = 0; i < std::min(count, kMost); i++) if (all[i].id == id) return &all[i];
+    return nullptr;
+  }
 };
 
 // What nt_v8_watch.cc knows of a runtime. Other threads read the atomic parts, the watcher's own
@@ -321,6 +387,8 @@ struct nt_v8_rt {
   // The world that called last, since it nearly always calls again.
   v8::Global<v8::Context> last_context;
   World *last_world = nullptr;
+  StyleNames style_names;
+  uint32_t own_iface[2] = {UINT32_MAX, UINT32_MAX};  // CSSStyleDeclaration and DOMTokenList, once a node has one
   int32_t window = -1;
   bool hosted = false;         // nt_v8_mark_hosted was called
   int32_t location = -1;
@@ -351,6 +419,7 @@ struct nt_v8_rt {
   World *short_world = nullptr;
   uint32_t changed = 0, made_iface = 0;
   nt_v8_node made{};
+  Fresh fresh;
   std::vector<OwnScript> own_scripts;
   int64_t broken = -1;  // the group whose host call failed last
   bool shares = false;        // scripts of one page reach into another, as with frames
@@ -395,6 +464,11 @@ inline void nt_go_on(nt_v8_rt *rt) {
 }
 
 // Entered around everything that is not already inside a host call of the right world.
+// nt_v8_code.cc. The bytes are borrowed until V8 has compiled.
+bool nt_recording();
+v8::ScriptCompiler::CachedData *nt_saved_code(const uint8_t *code, size_t len);
+void nt_count_code(const v8::ScriptCompiler::CachedData *code);
+
 struct Enter {
   v8::Isolate::Scope isolate;
   v8::HandleScope handles;
@@ -408,6 +482,7 @@ struct Enter {
   ~Enter() {
     // The host looks at what scripts did as soon as they are done.
     if (rt->waiting.count) nt_send_waiting(rt);
+    rt->fresh.count = 0;
     if (--rt->watch.depth) {
       // The scripts further out end as well, or they could call the next one that never does.
       if (rt->watch.stopped) rt->iso->TerminateExecution();
