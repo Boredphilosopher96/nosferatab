@@ -3,10 +3,13 @@
 //   node tools/lanes-test.mjs out/nosferatab [ROUNDS]
 //
 // Runs once over a socket and once over the pipes that Playwright uses. In each round some contexts
-// load pages and count, others crash, and some are closed in the middle of their work.
+// load pages and count, others crash, and some are closed in the middle of their work. On Linux it then
+// checks that a page at rest gives back the pixels of its images.
 import { spawn } from 'node:child_process'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { setTimeout as sleep } from 'node:timers/promises'
+import { crc32, deflateSync } from 'node:zlib'
 import '../harness/runner/lib/paths.mjs'
 
 const [program, rounds = '30'] = process.argv.slice(2)
@@ -16,6 +19,7 @@ const start = async (piped) => {
   const args = piped ? ['--remote-debugging-pipe'] : ['serve', '--port', '0']
   const child = spawn(program, args, { stdio: ['ignore', 'inherit', 'pipe', 'pipe', 'pipe'] })
   const ended = new Promise((done) => child.on('exit', (code, signal) => done(signal ?? code)))
+  process.on('exit', () => child.kill())
   const waiting = new Map()
   const receive = (text) => {
     const m = JSON.parse(text)
@@ -108,6 +112,55 @@ const run = async (piped) => {
   console.log(`${piped ? 'pipe' : 'socket'}: ${work} pages beside crashes and early ends`)
 }
 
+// A photo of 1800 by 1200 px is 8.6 MB while it is drawn.
+const photo = () => {
+  const [w, h] = [1800, 1200]
+  const part = (type, data) => {
+    const body = Buffer.concat([Buffer.from(type), data]), out = Buffer.alloc(body.length + 8)
+    out.writeUInt32BE(data.length)
+    body.copy(out, 4)
+    out.writeUInt32BE(crc32(body), body.length + 4)
+    return out
+  }
+  const head = Buffer.alloc(13)
+  head.writeUInt32BE(w)
+  head.writeUInt32BE(h, 4)
+  head.set([8, 2, 0, 0, 0], 8)
+  const rows = Buffer.alloc((w * 3 + 1) * h, 90)
+  for (let y = 0; y < h; y++) rows[y * (w * 3 + 1)] = 0
+  const file = Buffer.concat([Buffer.from('\x89PNG\r\n\x1a\n', 'latin1'), part('IHDR', head), part('IDAT', deflateSync(rows)), part('IEND', Buffer.alloc(0))])
+  return `data:text/html,${encodeURIComponent(`<img src="data:image/png;base64,${file.toString('base64')}">`)}`
+}
+
+// The pixels stay while someone takes pictures, and go when nobody does.
+const rest = async () => {
+  const { child, ended, ask } = await start(false)
+  const used = () => Number(/^Pss_Anon:\s+(\d+)/m.exec(readFileSync(`/proc/${child.pid}/smaps_rollup`, 'utf8'))[1]) / 1024
+  const pause = (ms) => new Promise((done) => setTimeout(done, ms))
+  const { targetId } = (await ask('Target.createTarget', { url: 'about:blank' })).result
+  const { sessionId } = (await ask('Target.attachToTarget', { targetId, flatten: true })).result
+  await ask('Page.navigate', { url: photo() }, sessionId)
+  while (await ask('Runtime.evaluate', { expression: "document.querySelector('img').offsetWidth" }, sessionId).then((r) => r.result.result.value) !== 1800) await pause(5)
+  const shoot = async () => (await ask('Page.captureScreenshot', {}, sessionId)).result.data
+  const first = await shoot()
+  const once = used()
+  for (let i = 0; i < 15; i++) {
+    await pause(100)
+    assert.equal(await shoot(), first)
+  }
+  await pause(100)
+  const drawn = used()
+  assert(drawn > once - 2, `${drawn} MB while drawing, after ${once} MB`)
+  await pause(31000)
+  const rested = used()
+  assert(rested < drawn - 8, `${rested} MB at rest, after ${drawn} MB`)
+  assert.equal(await shoot(), first)
+  ask('Browser.close')
+  assert.equal(await ended, 0)
+  console.log(`rest: ${drawn.toFixed(1)} MB with pixels, ${rested.toFixed(1)} MB without`)
+}
+
 await run(false)
 await run(true)
+if (process.platform === 'linux') await rest()
 clearTimeout(limit)

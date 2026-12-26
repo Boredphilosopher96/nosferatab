@@ -15,3 +15,10 @@ inline bool is_canvas(uint32_t id) { return id >> 31; }
 sk_sp<SkImage> nt_sk_canvas_image(uint32_t canvas);
 // The same in the order of images.
 sk_sp<SkImage> nt_sk_canvas_pixels(uint32_t canvas);
+// Drops the copies that the one above made, if nobody asked for them since.
+void nt_sk_canvas_rest(uint64_t now, uint64_t quiet_ns);
+size_t nt_sk_canvas_kept();  // their bytes
+
+// From nt_sk_image.cc: nanoseconds on a clock that never goes back, and a note that something was drawn.
+uint64_t nt_sk_now();
+void nt_sk_drew();
