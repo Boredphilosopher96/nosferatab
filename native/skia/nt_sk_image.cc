@@ -45,6 +45,15 @@ namespace {
 constexpr size_t kKept = 32 << 20;
 // One decoded image. Nothing in a page is worth more, and a small file can claim any size.
 constexpr size_t kLargest = 1 << 30;
+// From this size on only one image at a time is in memory in full, or every thread that draws a strip
+// could hold another one.
+constexpr size_t kLarge = 64 << 20;
+bool is_large(SkISize s) { return SkImageInfo::MakeN32Premul(s).computeMinByteSize() > kLarge; }
+// Taken before the lock of the store, and held for as long as the pixels are drawn.
+std::unique_lock<std::mutex> large_turn(uint32_t id, SkISize size) {
+  static auto *turn = new std::mutex;
+  return !is_canvas(id) && is_large(size) ? std::unique_lock(*turn) : std::unique_lock<std::mutex>();
+}
 
 struct File {
   sk_sp<SkData> bytes;
@@ -86,8 +95,8 @@ struct Store {
     entries.erase((*e)->key);
     recent.erase(e);
   }
-  void trim() {
-    for (auto e = recent.end(); kept > kKept && e != recent.begin();) {
+  void trim(size_t most = kKept) {
+    for (auto e = recent.end(); kept > most && e != recent.begin();) {
       auto last = std::prev(e);
       // What just arrived stays, or parallel strips would decode a large image once each.
       if (last == recent.begin()) break;
@@ -261,10 +270,12 @@ sk_sp<SkImage> pixels_of(Key key, bool ahead) {
     s.decoded.wait(l, [&] { return e->ready; });
     return e->image;
   }
-  if (ahead && s.kept > kKept / 2) return nullptr;
+  bool large = is_large(file->second->size) && (key.level == 0 || key.part != SkIRect::MakeSize(file->second->size));
+  if (ahead && (large || s.kept > kKept / 2)) return nullptr;
   auto e = std::make_shared<Entry>(Entry{key, false, nullptr});
   s.recent.push_front(e);
   s.entries[key] = s.recent.begin();
+  if (large) s.trim(0);
   std::shared_ptr<const File> f = file->second;
   l.unlock();
   sk_sp<SkImage> image = make(*f, key);
@@ -307,10 +318,11 @@ bool find(uint32_t id, SkISize *size, SkEncodedOrigin *turn) {
 
 // The pixels to draw `from` with, and the size of one of them in pixels of the image.
 struct Ready {
+  std::unique_lock<std::mutex> turn;  // outlives the image
   sk_sp<SkImage> image;
   SkPoint corner;
   SkVector scale;
-  SkEncodedOrigin turn;
+  SkEncodedOrigin origin;
 };
 std::optional<Ready> ready_for(uint32_t id, const SkRect &from, const SkMatrix &to_device, uint32_t sampling, bool tiles, bool ahead = false) {
   SkISize size;
@@ -326,15 +338,17 @@ std::optional<Ready> ready_for(uint32_t id, const SkRect &from, const SkMatrix &
   int level = sampling == 0 || !is_flat ? 0 : level_for(part.size(), target);
   // Tiles of a turned photo are made from a turned copy, which cc doesn't scale.
   if (tiles && turn != kTopLeft_SkEncodedOrigin) level = 0;
+  std::unique_lock<std::mutex> lock;
+  if (!ahead && (level == 0 || part != all)) lock = large_turn(id, size);
   if (level == 0) {
     sk_sp<SkImage> image = pixels_of({id, all, 0}, ahead);
     if (!image) return {};
-    return Ready{std::move(image), {0, 0}, {1, 1}, turn};
+    return Ready{std::move(lock), std::move(image), {0, 0}, {1, 1}, turn};
   }
   sk_sp<SkImage> image = pixels_of({id, part, level}, ahead);
   if (!image) return {};
   SkVector to_copy = {float(image->width()) / float(part.width()), float(image->height()) / float(part.height())};
-  return Ready{std::move(image), {float(part.x()), float(part.y())}, to_copy, turn};
+  return Ready{std::move(lock), std::move(image), {float(part.x()), float(part.y())}, to_copy, turn};
 }
 
 // Fills `shape` with an image that `local` places.
@@ -404,7 +418,7 @@ void draw_image(SkCanvas &canvas, uint32_t id, const SkRect &from, const SkRect 
     if (!image) return;
     local.preTranslate(float(part.left()), float(part.top()));
   }
-  fill_with(canvas, SkRRect::MakeRect(target), pixels, *image, local, SkTileMode::kClamp, SkTileMode::kClamp, r->turn, sampling != 0);
+  fill_with(canvas, SkRRect::MakeRect(target), pixels, *image, local, SkTileMode::kClamp, SkTileMode::kClamp, r->origin, sampling != 0);
 }
 
 // As Image::DrawPattern.
@@ -430,6 +444,7 @@ void draw_image_tiles(SkCanvas &canvas, uint32_t id, uint32_t sampling, const Sk
   SkPaint paint;
   paint.setAntiAlias(true);
   // One copy is recorded, with the room up to the next one.
+  std::unique_lock<std::mutex> lock = large_turn(id, size);
   sk_sp<SkImage> image = pixels_of({id, SkIRect::MakeSize(size), 0});
   if (!image) return;
   // A recording keeps the image itself instead of a decoded copy, and then blends two smaller sizes.
