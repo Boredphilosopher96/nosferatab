@@ -426,7 +426,11 @@ priv fn fill_or_stroke_style(mut p: nt.page.Page, c: Call, i: u64, args: [Arg], 
     }
     let a = arg(args, 0)
     if arg_is(a, CANVAS_GRADIENT) || arg_is(a, CANVAS_PATTERN) {
-        if paint_row(c, a) is .Some(row) { let _ = p.canvases.with(i, { mut x => x.set_paint(which, row) }) }
+        if paint_row(c, a) is .Some(row) {
+            // Blink doesn't wait until something is drawn with it.
+            if p.canvases.taints(row) { p.canvases.all[i].is_tainted = true }
+            let _ = p.canvases.with(i, { mut x => x.set_paint(which, row) })
+        }
         return
     }
     if a.kind != TEXT { return }
@@ -468,17 +472,18 @@ priv struct Source {
     canvas: Option<u64>
     /// Whether a script can change or close it before anyone looks at what it was drawn on.
     can_change: bool
+    is_tainted: bool
 }
 
 /// `None` when there is nothing to draw, or after throwing.
 priv fn source_of(mut p: nt.page.Page, c: Call, a: Arg) -> Option<Source> needs { Js, nt.paint.Raster } {
     if arg_is(a, IMAGE_BITMAP) {
-        let (image, width, height) = bitmap_of(c, a)
-        if image == nt.canvas.NO_IMAGE {
+        let b = bitmap_of(c, a)
+        if b.image == nt.canvas.NO_IMAGE {
             Js.throw_dom("InvalidStateError", "The image source is detached")
             return .None
         }
-        return .Some(Source { image, width: width.to_f64(), height: height.to_f64(), canvas: .None, can_change: true })
+        return .Some(Source { image: b.image, width: b.width.to_f64(), height: b.height.to_f64(), canvas: .None, can_change: true, is_tainted: b.is_tainted })
     }
     let node = canvas_node(p, c, a)
     if node.is_none() && arg_is(a, OFFSCREEN_CANVAS) {
@@ -494,7 +499,7 @@ priv fn source_of(mut p: nt.page.Page, c: Call, a: Arg) -> Option<Source> needs 
         let .Some(i) = p.canvases.find(node) else { return .None }
         let image = p.draw_canvas(i)
         if image == nt.canvas.NO_IMAGE { return .None }
-        return .Some(Source { image, width: width.to_f64(), height: height.to_f64(), canvas: .Some(i), can_change: true })
+        return .Some(Source { image, width: width.to_f64(), height: height.to_f64(), canvas: .Some(i), can_change: true, is_tainted: p.canvases.all[i].is_tainted })
     }
     if !node.is_none() && p.doc.node(node).name == nt.base.names.IMG {
         let .Some(shown) = p.images.shown(p.doc.handle(node)) else { return .None }
@@ -505,8 +510,9 @@ priv fn source_of(mut p: nt.page.Page, c: Call, a: Arg) -> Option<Source> needs 
         }
         if image.state != .Ready { return .None }
         let (width, height) = image.info.natural()
+        let is_tainted = image.is_foreign
         p.send_images()
-        return .Some(Source { image: p.images.id(shown.row), width: width.to_f64(), height: height.to_f64(), canvas: .None, can_change: false })
+        return .Some(Source { image: p.images.id(shown.row), width: width.to_f64(), height: height.to_f64(), canvas: .None, can_change: false, is_tainted })
     }
     Js.throw_type("The provided value is not of type '(CSSImageValue or HTMLCanvasElement or HTMLImageElement or HTMLVideoElement or ImageBitmap or OffscreenCanvas or SVGImageElement or VideoFrame)'.")
     .None
@@ -525,7 +531,7 @@ priv fn new_pattern(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) n
     forget_paints(mut p, c)
     let image = nt.paint.Raster.copy_canvas(s.image)
     if image == nt.canvas.NO_IMAGE { return Js.ret_null() }
-    let row = p.canvases.add_paint(.Pattern { image, repeat, matrix: nt.canvas.IDENTITY })
+    let row = p.canvases.add_paint(.Pattern { image, is_tainted: s.is_tainted, repeat, matrix: nt.canvas.IDENTITY })
     ret_object(c, CANVAS_PATTERN, .CanvasPaint { row })
 }
 
@@ -540,6 +546,7 @@ priv fn draw_image(mut p: nt.page.Page, c: Call, i: u64, args: [Arg]) needs { Js
     } else if n >= 5 {
         (whole, [num(args, 1), num(args, 2), num(args, 3), num(args, 4)])
     } else { (whole, [num(args, 1), num(args, 2), s.width, s.height]) }
+    if s.is_tainted && from[2] != 0.0 && from[3] != 0.0 && to[2] != 0.0 && to[3] != 0.0 { p.canvases.all[i].is_tainted = true }
     let _ = p.canvases.with(i, { mut x => x.image(s.image, (s.width, s.height), from, to) })
     if p.canvases.keep_words && s.canvas != .Some(i) {
         // A picture hides what is below. Most canvases that are drawn on others are layers one can see through.
@@ -878,6 +885,7 @@ priv fn ink_of(mut p: nt.page.Page, used: u64, mut work: nt.canvas.TextWork) -> 
 
 priv fn read_pixels(mut p: nt.page.Page, c: Call, i: u64, args: [Arg]) needs { Js, nt.paint.Raster } {
     let area = nt.base.PxRect { x: num(args, 0).to_i32_sat(), y: num(args, 1).to_i32_sat(), w: num(args, 2).to_i32_sat(), h: num(args, 3).to_i32_sat() }
+    if p.canvases.all[i].is_tainted { return Js.throw_dom("SecurityError", "The canvas has been tainted by cross-origin data.") }
     if area.w <= 0 || area.h <= 0 || area.w.to_i64() * area.h.to_i64() > 1 << 29 { return Js.ret_null() }
     let image = p.draw_canvas(i)
     let pixels = Vec.filled<u8>(area.w.to_u64() * area.h.to_u64() * 4, 0)
@@ -916,8 +924,8 @@ priv fn canvas_node(p: nt.page.Page, c: Call, a: Arg) -> nt.base.NodeId {
     if owner is .Some(r) && !r.node.is_none() && p.doc.resolve(r) is .Some(node) { node } else { nt.base.NodeId.none() }
 }
 
-fn bitmap_of(c: Call, a: Arg) -> (nt.base.ImageId, u32, u32) {
-    with_row(Call { this: a, ..c }, { mut row => if row.what is .Bitmap { image, width, height } { (image, width, height) } else { (nt.canvas.NO_IMAGE, 0u32, 0u32) } }) ?? (nt.canvas.NO_IMAGE, 0, 0)
+fn bitmap_of(c: Call, a: Arg) -> nt.canvas.Picture {
+    with_row(Call { this: a, ..c }, { mut row => if row.what is .Bitmap { picture } { picture } else { nt.canvas.NO_PICTURE } }) ?? nt.canvas.NO_PICTURE
 }
 
 /// An `unsigned long` that must be in range, or `None` after throwing.
@@ -950,11 +958,11 @@ priv fn bitmap_call(mut p: nt.page.Page, c: Call, args: [Arg]) needs { Js, nt.pa
             if node.is_none() { return throw_full() }
             ret_object(c, OFFSCREEN_CANVAS, .Offscreen { owner: p.doc.handle(node) })
         }
-        BITMAP_WIDTH => Js.ret_number(bitmap_of(c, c.this).1.to_f64())
-        BITMAP_HEIGHT => Js.ret_number(bitmap_of(c, c.this).2.to_f64())
+        BITMAP_WIDTH => Js.ret_number(bitmap_of(c, c.this).width.to_f64())
+        BITMAP_HEIGHT => Js.ret_number(bitmap_of(c, c.this).height.to_f64())
         CLOSE_BITMAP => {
             let id = c.this.at
-            let (image, _, _) = with_objects(c.host.objects, { mut o => o.take_bitmap(id) }) ?? (nt.canvas.NO_IMAGE, 0, 0)
+            let image = (with_objects(c.host.objects, { mut o => o.take_bitmap(id) }) ?? nt.canvas.NO_PICTURE).image
             if image != nt.canvas.NO_IMAGE { nt.paint.Raster.close_canvas(image) }
         }
         SHOW_BITMAP | BITMAP_CANVAS => {
@@ -966,19 +974,18 @@ priv fn bitmap_call(mut p: nt.page.Page, c: Call, args: [Arg]) needs { Js, nt.pa
                 return if with_objects(c.host.objects, { mut o => o.has_offscreen(r) }) == .Some(true) { ret_object(c, OFFSCREEN_CANVAS, .Offscreen { owner: r }) } else { ret_node(mut p, c, node) }
             }
             let i = p.canvas_row(node)
-            let shown = nt.canvas.NO_IMAGE
             let (width, height) = p.canvas_size(node)
+            let shown = nt.canvas.Picture { width, height, ..nt.canvas.NO_PICTURE }
             let given = arg(args, 0)
             if given.kind != NULL {
                 if !arg_is(given, IMAGE_BITMAP) { return Js.throw_type("parameter 1 is not of type 'ImageBitmap'.") }
                 let id = given.at
-                let (image, w, h) = with_objects(c.host.objects, { mut o => o.take_bitmap(id) }) ?? (nt.canvas.NO_IMAGE, 0, 0)
-                shown = image
-                width = w
-                height = h
-                if shown == nt.canvas.NO_IMAGE { return Js.throw_dom("InvalidStateError", "The input ImageBitmap has been detached") }
+                shown = with_objects(c.host.objects, { mut o => o.take_bitmap(id) }) ?? nt.canvas.NO_PICTURE
+                if shown.image == nt.canvas.NO_IMAGE { return Js.throw_dom("InvalidStateError", "The input ImageBitmap has been detached") }
             }
-            p.canvases.old.push(p.show_bitmap(i, shown, width, height))
+            // A later bitmap doesn't make it readable again.
+            shown.is_tainted = shown.is_tainted || p.canvases.all[i].is_tainted
+            p.canvases.old.push(p.show_bitmap(i, shown))
             p.free_bitmaps()
         }
         _ => send_frames(mut p, c.host)
@@ -1053,7 +1060,7 @@ priv fn element_canvas_call(mut p: nt.page.Page, c: Call, args: [Arg], text: vie
             forget_paints(mut p, c)
             let image = p.take_bitmap(i)
             if image == nt.canvas.NO_IMAGE { return Js.throw_dom("UnknownError", "ImageBitmap construction failed") }
-            ret_object(c, IMAGE_BITMAP, .Bitmap { image, width, height })
+            ret_object(c, IMAGE_BITMAP, .Bitmap { picture: nt.canvas.Picture { image, width, height, is_tainted: p.canvases.all[i].is_tainted } })
             p.bound_recording(i)
         }
         GIVE_CONTROL => {
@@ -1066,6 +1073,9 @@ priv fn element_canvas_call(mut p: nt.page.Page, c: Call, args: [Arg], text: vie
         _ => {
             let as_url = c.op == TO_DATA_URL
             if width == 0 || height == 0 { return if as_url { Js.ret_text("data:,") } else { Js.ret_null() } }
+            if p.canvases.find(node) is .Some(i) && p.canvases.all[i].is_tainted {
+                return Js.throw_dom("SecurityError", if is_offscreen { "A tainted OffscreenCanvas may not be exported." } else { "Tainted canvases may not be exported." })
+            }
             let kind = arg_string(args, 0, text)
             let is_jpeg = kind.eq_ignore_ascii_case("image/jpeg")
             if kind.eq_ignore_ascii_case("image/webp") { p.ledger.note(.Script, .Visual, "canvas.webp", node) }
@@ -1127,7 +1137,8 @@ priv fn send_frames(mut p: nt.page.Page, h: Host) needs { nt.paint.Raster } {
             now.shown = p.draw_canvas(i)
             if now.shown != s.shown {
                 let image = if now.shown == nt.canvas.NO_IMAGE { now.shown } else { nt.paint.Raster.copy_canvas(now.shown) }
-                let frame = Frame { target: s.target, image, width: p.canvases.all[i].width, height: p.canvases.all[i].height }
+                let c = p.canvases.all[i]
+                let frame = Frame { target: s.target, picture: nt.canvas.Picture { image, width: c.width, height: c.height, is_tainted: c.is_tainted } }
                 for old in s.inbox.put_frame(frame) { if old != nt.canvas.NO_IMAGE { nt.paint.Raster.close_canvas(old) } }
             }
         }
@@ -1146,16 +1157,17 @@ pub fn show_frames(h: Host) {
         let spare: Vec<nt.base.ImageId> = []
         for f in frames {
             let .Some(node) = p.doc.resolve(f.target) else {
-                spare.push(f.image)
+                spare.push(f.picture.image)
                 continue
             }
             let i = p.canvas_row(node)
-            if p.canvas_size(node) != (f.width, f.height) { set_canvas_size(mut p, node, "${f.width}", "${f.height}") }
-            spare.push(p.show_bitmap(i, f.image, f.width, f.height))
+            let (width, height) = (f.picture.width, f.picture.height)
+            if p.canvas_size(node) != (width, height) { set_canvas_size(mut p, node, "$width", "$height") }
+            spare.push(p.show_bitmap(i, f.picture))
         }
         p.settle()
         spare
-    } ?? [f.image for f in frames]
+    } ?? [f.picture.image for f in frames]
     b.give_back(spare)
 }
 
