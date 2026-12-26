@@ -145,5 +145,7 @@ nosferatab capture URL --viewport 1280x720 --dpr 1 --out DIR [--full-page] [--wa
 ```
 
 It writes `screenshot.png`, `geometry.json`, `styles.json` and `report.json`. `harness/CONTRACT.md`
-defines the first three. `report.json` holds the ledger, console, requests and stage times. Exit codes:
+defines the first three, and when the picture is taken: also two frames after `load`, and not while
+`html` has the class `reftest-wait`. `report.json` holds the ledger, uncaught script errors, what
+the page wrote with `console`, and stage times. `exact` is false when a gap or an uncaught error can have changed the picture. Exit codes:
 0 done, 2 bad arguments, 3 load failed, 4 timed out.
