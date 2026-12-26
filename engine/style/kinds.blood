@@ -1,0 +1,179 @@
+/// Elements that selectors can't tell apart by names. Rows of a list and cells of a table have the same tags,
+/// classes and attributes all the way up, so what matches one of them matches the next: the walk
+/// matches each kind once. Only selectors that ask about siblings, places or states look at each element.
+/// Blink has no such thing. Servo's style sharing cache is close, but gives up on an element for such selectors.
+namespace nt.style
+
+/// An element of a kind, and what matching found for it.
+@derive(Copy)
+priv struct Kind {
+    /// The kind of the parent.
+    around: u32
+    /// The number of this one. No two walks share numbers.
+    id: u32
+    node: nt.base.NodeId
+    /// Where its entries start in `Kinds.entries`. First come the matches from the browser's own sheet, then its
+    /// entries that are not local, then the same of the author's sheets.
+    from: u32
+    ends: [u32; 4]
+}
+priv const EMPTY: Kind = Kind { around: 0, id: 0, node: nt.base.NodeId { raw: 0 }, from: 0, ends: [0; 4] }
+
+/// The kinds of one walk. A kind has one place, which the next one with the same hash takes.
+pub struct Kinds {
+    priv slots: Vec<Kind>
+    priv entries: Vec<Entry>
+    /// The last number given out, and the last one before this walk.
+    priv last: u32
+    priv before: u32
+    /// Off only in tests, which compare.
+    is_off: bool = false
+    /// How many elements this walk took from others of their kind.
+    shared: u64 = 0
+}
+
+priv const SLOTS: u64 = 256
+/// When there are more entries, the walk starts to collect them anew.
+priv const MAX_ENTRIES: u64 = 8192
+
+pub fn Kinds.new() -> Kinds { Kinds { slots: [], entries: [], last: 0, before: 0 } }
+
+/// Forgets all kinds, since elements or rules may have changed.
+fn Kinds.start(mut k: Kinds) {
+    if k.last > std.u32.MAX / 2 {
+        k.slots.clear()
+        k.last = 0
+    }
+    k.before = k.last
+    k.shared = 0
+    k.entries.clear()
+}
+
+/// The number of a kind with one element.
+fn Kinds.alone(mut k: Kinds) -> u32 {
+    if k.is_off { return 0 }
+    k.last += 1
+    k.last
+}
+
+@overflow(wrap) priv fn stir(h: u64, x: u32) -> u64 { (h ^ x.to_u64()) * 0x9e3779b97f4a7c15 ^ (h >> 31) }
+
+priv fn slot_of_kind(doc: nt.dom.Doc, node: nt.base.NodeId, around: u32) -> u64 {
+    let h = stir(stir(around.to_u64(), doc.node(node).name.raw), doc.id_name(node).raw)
+    for c in doc.classes(node) { h = stir(h, c.raw) }
+    (h >> 40) % SLOTS
+}
+
+/// Whether two elements with parents of the same kind look the same to every selector that is local.
+priv fn is_alike(doc: nt.dom.Doc, f: Features, a: nt.base.NodeId, b: nt.base.NodeId) -> bool {
+    let (x, y) = (doc.node(a), doc.node(b))
+    if x.name != y.name || x.ns != y.ns || doc.id_name(a) != doc.id_name(b) || doc.classes(a) != doc.classes(b) { return false }
+    let (p, q) = (doc.attrs(a), doc.attrs(b))
+    let i: u64 = 0
+    let k: u64 = 0
+    while true {
+        // Attributes that no selector names don't count.
+        while i < p.len() && f.of_attr(p[i].name) == 0 { i += 1 }
+        while k < q.len() && f.of_attr(q[k].name) == 0 { k += 1 }
+        if i == p.len() || k == q.len() { return i == p.len() && k == q.len() }
+        if p[i].name != q[k].name || p[i].value != q[k].value { return false }
+        i += 1
+        k += 1
+    }
+    false
+}
+
+/// Fills `matched` from an element of the same kind. Answers the kind, or 0 if none is known.
+fn Engine.match_as_before(
+    mut e: Engine, mut m: nt.css.Matcher, doc: nt.dom.Doc, node: nt.base.NodeId, around: u32
+) -> u32 {
+    if e.kinds.slots.is_empty() { return 0 }
+    let k = e.kinds.slots[slot_of_kind(doc, node, around)]
+    if k.id <= e.kinds.before || k.around != around || !is_alike(doc, e.features, k.node, node) { return 0 }
+    e.kinds.shared += 1
+    e.matched.clear()
+    let at = k.from
+    for i in 0..4 {
+        if i % 2 == 0 {
+            for x in at..k.ends[i] { e.matched.push(e.kinds.entries[x.to_u64()]) }
+        } else {
+            let first = if i == 1 { 0u64 } else { e.own }
+            let found = false
+            for x in at..k.ends[i] {
+                let c = e.kinds.entries[x.to_u64()]
+                if !e.holds_for(mut m, doc, mut c, node) { continue }
+                e.matched.push(c)
+                found = true
+            }
+            if found { sort_tail(mut e.matched, first) }
+            if i == 1 { e.own = e.matched.len() }
+        }
+        at = k.ends[i]
+    }
+    k.id
+}
+
+/// Sorts the entries from `first` on.
+priv fn sort_tail(mut list: Vec<Entry>, first: u64) {
+    if first == 0 {
+        sort_matches(mut list)
+        return
+    }
+    let tail = list.view_of()[first..].to_vec()
+    sort_matches(mut tail)
+    for i in 0..tail.len() { list[first + i] = tail[i] }
+}
+
+/// Whether the selector of an entry matches, which also finds the steps from its `@scope`.
+fn Engine.holds_for(e: Engine, mut m: nt.css.Matcher, doc: nt.dom.Doc, mut c: Entry, node: nt.base.NodeId) -> bool {
+    let l = e.sheets[c.sheet.to_u64()]
+    m.owner = if l.owner.is_none() { l.owner } else { doc.node(l.owner).parent }
+    let .Some(steps) = m.matches_rule(l.sheet, c.sheet, c.rule, c.complex, node) else { return false }
+    c.steps = steps
+    true
+}
+
+/// Starts to note what matches an element whose parent has a known kind.
+fn Kinds.begin(mut k: Kinds) -> u32 {
+    if k.entries.len() > MAX_ENTRIES {
+        k.entries.clear()
+        k.before = k.last
+    }
+    k.entries.len().to_u32()
+}
+
+/// Notes the kind of an element, with the entries since [[Kinds.begin]] answered `from`.
+fn Kinds.end(mut k: Kinds, doc: nt.dom.Doc, node: nt.base.NodeId, around: u32, from: u32, ends: [u32; 4]) -> u32 {
+    while k.slots.len() < SLOTS { k.slots.push(EMPTY) }
+    let id = k.alone()
+    k.slots[slot_of_kind(doc, node, around)] = Kind { around, id, node, from, ends }
+    id
+}
+
+/// Lists in arguments that nest deeper than this count as asking for more.
+priv const MAX_ARGUMENTS: u32 = 16
+
+/// Whether a selector asks only for tags, ids, classes and attributes, of the element and what is around it.
+pub fn is_local(set: nt.css.SelectorSet, complex: u32) -> bool { is_local_in(set, complex, 0) }
+
+priv fn is_local_in(set: nt.css.SelectorSet, complex: u32, depth: u32) -> bool {
+    if depth > MAX_ARGUMENTS { return false }
+    let c = set.complexes[complex.to_u64()]
+    for i in c.from..c.to {
+        let s = set.simples[i.to_u64()]
+        if s.comb is .NextSibling | .LaterSibling { return false }
+        let has_list = match s.kind {
+            .Tag | .Universal | .Id | .Class | .Attr | .PseudoElement => false
+            .Parent => {
+                if s.a == s.b { return false }
+                true
+            }
+            .PseudoClass => {
+                if s.pseudo == .Root { false } else if s.pseudo is .Is | .Where | .Not { true } else { return false }
+            }
+            .Anchor => { return false }
+        }
+        if has_list { for k in s.a..s.b { if !is_local_in(set, k, depth + 1) { return false } } }
+    }
+    true
+}
