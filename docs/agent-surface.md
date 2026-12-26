@@ -36,13 +36,13 @@ To give an agent the browser, register `nosferatab mcp` as a stdio server, for e
 |---|---|
 | `open` | Title, address, an outline of the page, and what went wrong: status, console errors, failed requests |
 | `act` | Clicks, hovers, fills, key presses, scrolls and waits, several in one call. Waits until each target can be used, as Playwright does, and then until the page has reacted. Answers what changed |
-| `snapshot` | The accessibility tree as an indented outline with references such as `e12`, of the page or one element, or only what `find` finds in it |
+| `snapshot` | The accessibility tree as an indented outline with references such as `e12`, of the page or one element, or only what `find` finds in it, for a heading with its section |
 | `screenshot` | A PNG of the viewport, page or one element, with the list of gaps if there are any |
 | `style` | Computed values, and for each the winning rule with file and line, and the rules it beat |
 | `layout` | Box model, position, the rules that moved it, what clips it, what covers it, and why it has this size |
 | `diff` | Compares with a baseline: changed regions, the elements in them, and the style values that changed |
 | `logs`, `requests` | Console, exceptions with stacks, network with timing. Filtered, and only what is new |
-| `perf` | The one or two causes that cost the most, each with its script line and what to do, in 25 to 100 tokens. With `profile`, functions that took time and memory count too. `detail` gives everything: time by stage, all forced layouts, long tasks, heap, profile (up to about 550 tokens) |
+| `perf` | The one or two causes that cost the most, each with its script line and what to do, in 25 to 100 tokens. With `profile`, functions that took time and memory count too, the first five by time are listed, and all times are since the profile began. Asking again tells the same profile. `detail` gives everything: time by stage, all forced layouts, long tasks, heap, profile (up to about 550 tokens) |
 | `video` | An MP4 file, plus one picture of up to nine key moments with their times, because an agent can read that and not a video |
 | `evaluate` | Runs JavaScript in the page, awaits it, and answers JSON |
 | `run` | Several of these in one call, in order, up to the first failure |
@@ -52,7 +52,8 @@ To give an agent the browser, register `nosferatab mcp` as a stdio server, for e
 An agent pays for every word it reads and waits for every call. So:
 
 - **Nothing is said twice.** `act` answers only lines that are new or say something else now, and the
-  references of those that are gone. Rendering gaps come with pictures, not with `open`.
+  references of those that are gone. When most of the page is new, such as another view of an app, it shows
+  what is new the way `open` does. Rendering gaps come with pictures, not with `open`.
 - **No call only to look or to wait.** `open` answers the outline too. `act` runs the page for up to half
   a second of page time, which takes no real time when nothing is due. Requests that run by then are
   waited for, for up to 3 s. One that never ends is waited for once.
