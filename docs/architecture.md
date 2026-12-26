@@ -473,6 +473,24 @@ transitions. Both kinds need the style of the element *without* them again and a
 two steps are apart. Every frame leaves a style behind that nobody needs. `Styles.sweep` collects them
 when 2048 have piled up, so a long recording takes no more memory than a short one.
 
+### What happens when a script writes style sheets?
+
+A parsed sheet can be edited: `insertRule` parses only the new rule and puts it into the sheet's
+tables. The text that scripts append to a `<style>` is read when somebody asks for a style or for the
+sheet, so 300 appended pieces cost one read, not 300.
+
+The rules of a list of sheets are filed once, in one index (`Rules`, in `engine/style/rules.blood`).
+Finding the rules for an element looks at that index, and its cost doesn't grow with the number of
+sheets. A new rule is added to the index. Only a change of what the others mean, such as the order of
+layers, files them again. Another tree with the same list of sheets can use the same index.
+
+Custom properties are layered. A row holds what an element changes, over a table that it shares with
+its parent. When a variable changes on the root, elements whose own rules stay the same compute again
+only if their style used the variable, without matching a selector.
+
+Many elements of a page are alike. When many are styled at once, one of each kind (`kinds.blood`) is
+matched, and the others only against selectors about places and states.
+
 Style and layout start single-threaded. JavaScript forces them to be synchronous anyway, pages in
 tests are small, and incremental work beats parallel work. If a profile shows a large first layout
 dominating, split it by independent subtrees.
