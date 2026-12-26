@@ -110,6 +110,9 @@ priv const MAX_STYLED: u64 = 64
 
 @inline fn Face.serves(f: Face, family: view str) -> bool { f.from != .Script && std.text.eq_ignore_ascii_case(f.rule.family, family) }
 
+/// Whether the source in use names an installed font. A script can bring a font without any source.
+priv fn Face.is_local(f: Face) -> bool { f.source < f.rule.sources.len() && f.rule.sources[f.source] is .Local { .. } }
+
 fn Face.covers(f: Face, c: u32) -> bool {
     if f.rule.ranges.is_empty() { return true }
     for r in f.rule.ranges { if c >= r.from && c <= r.to { return true } }
@@ -128,6 +131,7 @@ pub fn Text.set_faces(mut t: Text, move rules: Vec<FaceRule>) -> bool {
     let old = std.mem.take(mut t.faces)
     let made: Vec<Face> = []
     while old.len() > sheets { made.push(old.pop() ?? break) }
+    t.lost = true
     t.forget_adjusts()
     let used = Vec.filled(old.len(), false)
     let next: u64 = 0
@@ -163,8 +167,8 @@ fn Face.new(move rule: FaceRule, id: u32, from: FaceFrom) -> Face {
 /// A rule with every other descriptor at its initial value.
 pub fn FaceRule.new(family: view str, move sources: Vec<FaceSource>) -> FaceRule {
     FaceRule {
-        family: family.to_owned(), sources, weight: FaceRange { from: 400.0, to: 400.0 }, stretch: FaceRange { from: 100.0, to: 100.0 }
-        slope: FaceRange { from: 0.0, to: 0.0 }, ranges: [], adjust: Adjust { }, display: .Auto, features: [], variations: []
+        family: family.to_owned(), sources, weight: FaceRange { from: 400.0, to: 400.0, auto: true }, stretch: FaceRange { from: 100.0, to: 100.0, auto: true }
+        slope: FaceRange { from: 0.0, to: 0.0, auto: true }, ranges: [], adjust: Adjust { }, display: .Auto, features: [], variations: []
     }
 }
 
@@ -179,6 +183,19 @@ fn Text.forget_fonts(mut t: Text) {
     }
     t.words.clear()
     t.forget_plain()
+}
+
+/// Whether the text that has been laid out can need a web font that it has not asked for yet. Then the
+/// next layout may ask, for a character that the fonts from before don't have.
+pub fn Text.may_ask(t: Text) -> bool {
+    for s in t.sets {
+        let want = Wanted.of(s.style)
+        for family in s.families {
+            let .Some(chosen) = t.nearest_face(want, family) else { continue }
+            for f in t.faces { if f.state == .Unused && f.serves(family) && f.rule.is_like(t.faces[chosen].rule) { return true } }
+        }
+    }
+    false
 }
 
 /// The files that text laid out since the last call needs.
@@ -209,6 +226,7 @@ pub fn Text.face_loaded(mut t: Text, face: u32, bytes: [u8]) -> bool needs { Sha
         }
     }
     if font is .Some(x) {
+        t.opened.push(x)
         t.faces[i].font = x
         t.faces[i].state = .Loaded
         t.forget_fonts()
@@ -220,6 +238,30 @@ pub fn Text.face_loaded(mut t: Text, face: u32, bytes: [u8]) -> bool needs { Sha
     if t.faces[i].state != .Loaded { return false }
     t.forget_fonts()
     true
+}
+
+/// Gives back the web fonts whose rule or `FontFace` is gone. Nothing may draw with them any more.
+pub fn Text.drop_lost_fonts(mut t: Text) needs { Shaper } {
+    if !t.lost { return }
+    t.lost = false
+    let kept: Vec<nt.base.FontId> = []
+    for font in t.opened {
+        // Two faces with equal files have one font, which was added twice.
+        let faces: u64 = 0
+        for f in t.faces { if f.state == .Loaded && f.font == font { faces += 1 } }
+        let before: u64 = 0
+        for k in kept { if k == font { before += 1 } }
+        if before < faces { kept.push(font) } else { Shaper.drop_font(font) }
+    }
+    t.opened = kept
+}
+
+/// Gives back all web fonts, as the page is closed.
+pub fn Text.close(mut t: Text) needs { Shaper } {
+    t.faces.clear()
+    t.lost = true
+    t.drop_lost_fonts()
+    t.forget_fonts()
 }
 
 /// The file of a request could not be loaded. Answers as [[Text.face_loaded]] does.
@@ -246,12 +288,13 @@ pub fn Text.has_unused_faces(t: Text) -> bool {
 /// other text in the same style may need more.
 pub fn Text.expect_faces(mut t: Text, families: [str], style: FontStyle, text: view str) -> bool needs { Shaper } {
     if families.is_empty() || is_generic(families[0]) { return false }
-    let .Some(chosen) = t.nearest_face(Wanted.of(style), families[0]) else { return false }
+    let family = plain_family(families[0])
+    let .Some(chosen) = t.nearest_face(Wanted.of(style), family) else { return false }
     let serving: Vec<u64> = []
     let i = t.faces.len()
     while i > 0 {
         i -= 1
-        if t.faces[i].serves(families[0]) && t.faces[i].rule.is_like(t.faces[chosen].rule) { serving.push(i) }
+        if t.faces[i].serves(family) && t.faces[i].rule.is_like(t.faces[chosen].rule) { serving.push(i) }
     }
     let b: [u8] = text
     let at: u64 = 0
@@ -297,6 +340,7 @@ fn Text.add_faces(mut t: Text, set: u64, family: view str) -> bool needs { Shape
         skew: slope.to < ITALIC && want.slope >= ITALIC && style.variants.make_slant
     }
     let size = t.sets[set].size
+    let named = t.alternates(set, family)
     let any = false
     let i = t.faces.len()
     while i > 0 {
@@ -310,10 +354,12 @@ fn Text.add_faces(mut t: Text, set: u64, family: view str) -> bool needs { Shape
         let by = t.faces[i].rule.adjust
         let optical: Option<f32> = if style.variants.optical { .Some(effective(size * by.size)) } else { .None }
         let font = if loaded { t.styled_face(i, set, Instance { optical, ..how }) } else { nt.base.FontId { raw: 0 } }
+        // Installed fonts keep their colors.
+        if loaded && !t.faces[i].is_local() { font = t.colored(set, family, font) }
         // `font-size-adjust` takes the place of `size-adjust`.
         if t.sets[set].fitted is .Some(_) { by.size = if loaded { t.fit(set, .Some(font)) } else { 1.0 } }
         let adjust = t.adjust_id(by)
-        let features = t.face_features(set, i)
+        let features = t.face_features(set, i, named)
         t.sets[set].fonts.push(Candidate { font, generic: false, face: i.to_u32(), loaded, adjust, features })
     }
     any
@@ -376,27 +422,41 @@ priv fn Text.styled_face(mut t: Text, i: u64, set: u64, how: Instance) -> nt.bas
     font
 }
 
-/// `MergeFontFeatureSettingsWithDescriptor`: the row of the features for text in a face, see `FontSet.with_face`.
-priv fn Text.face_features(mut t: Text, set: u64, i: u64) -> u32 {
-    if t.faces[i].rule.features.is_empty() { return 0 }
-    let all = t.sets[set].own.clone()
-    for x in t.faces[i].rule.features { if !t.sets[set].own.any({ y => y.tag == x.tag }) { all.push(x) } }
+/// `MergeFontFeatureSettingsWithDescriptor` and `ResolveFontFeatures`: the row of the features for text in a
+/// face, see `FontSet.with_face`. What the rule asks for counts least.
+priv fn Text.face_features(mut t: Text, set: u64, i: u64, named: [Feature]) -> u32 {
+    if t.faces[i].rule.features.is_empty() && named.is_empty() { return 0 }
+    let first = named.to_vec()
+    for x in t.faces[i].rule.features { if !t.sets[set].own.any({ y => y.tag == x.tag }) && !named.any({ y => y.tag == x.tag }) { first.push(x) } }
+    t.add_features(set, first)
+}
+
+/// The same for the font of a generic family, which `@font-feature-values` can't name.
+fn Text.named_features(mut t: Text, set: u64, family: view str) -> u32 {
+    let named = t.alternates(set, family)
+    if named.is_empty() { return 0 }
+    t.add_features(set, named)
+}
+
+priv fn Text.add_features(mut t: Text, set: u64, first: [Feature]) -> u32 {
     let variants = t.sets[set].style.variants.features
-    t.sets[set].with_face.push(FeatureLists { plain: shaping_features(all, variants, false), spaced: shaping_features(all, variants, true) })
+    let own = t.sets[set].own.clone()
+    t.sets[set].with_face.push(FeatureLists { plain: shaping_features(first, own, variants, false), spaced: shaping_features(first, own, variants, true) })
     t.sets[set].with_face.len().to_u32() - 1
 }
 
 // `font_selection_types.h`
-priv const ITALIC: f32 = 14.0
 priv const BOLD: f32 = 600.0
 
 @derive(Copy)
 priv struct Wanted { weight: f32, stretch: f32, slope: f32 }
 priv fn Wanted.of(style: FontStyle) -> Wanted {
-    Wanted { weight: style.weight.to_f32(), stretch: style.stretch, slope: if style.slant == .Upright { 0.0 } else { ITALIC } }
+    Wanted { weight: style.weight.to_f32(), stretch: style.stretch, slope: style.slope() }
 }
 /// Both serve the same styles, so they share the text by their ranges.
-priv fn FaceRule.is_like(a: FaceRule, b: FaceRule) -> bool { a.weight == b.weight && a.stretch == b.stretch && a.slope == b.slope }
+priv fn FaceRule.is_like(a: FaceRule, b: FaceRule) -> bool { a.weight.same(b.weight) && a.stretch.same(b.stretch) && a.slope.same(b.slope) }
+/// `FontSelectionRange::operator==`: where the ends come from doesn't count.
+@inline priv fn FaceRange.same(a: FaceRange, b: FaceRange) -> bool { a.from == b.from && a.to == b.to }
 
 /// What all faces of a family cover together.
 @derive(Copy)
@@ -425,12 +485,18 @@ priv fn stretch_distance(want: f32, r: FaceRange, all: FaceRange) -> f32 {
     if r.to < want { want - r.to } else { above(want, r, all) }
 }
 
-/// `want` is 0 or [[ITALIC]], as styles know no other angles yet.
 priv fn slope_distance(want: f32, r: FaceRange, all: FaceRange) -> f32 {
     if want >= r.from && want <= r.to { return 0.0 }
     if want >= ITALIC { return if r.from > want { r.from - want } else { below(want, r, all) } }
-    if r.to >= 0.0 && r.to < want { return want - r.to }
-    if r.from > want { r.from } else { below(want, r, all) }
+    if want >= 0.0 {
+        if r.to >= 0.0 && r.to < want { return want - r.to }
+        return if r.from > want { r.from } else { below(want, r, all) }
+    }
+    if want > -ITALIC {
+        if r.from > want && r.from <= 0.0 { return r.from - want }
+        return if r.to < want { -r.to } else { above(want, r, all) }
+    }
+    if r.to < want { want - r.to } else { above(want, r, all) }
 }
 
 priv fn weight_distance(want: f32, r: FaceRange, all: FaceRange) -> f32 {
@@ -509,6 +575,7 @@ pub fn Text.drop_face(mut t: Text, id: u32) {
     let .Some(i) = t.find_face(id) else { return }
     if t.faces[i].from != .Script { return }
     let _ = t.faces.remove(i) ?? return
+    t.lost = true
     // Font sets hold rows of faces.
     t.forget_fonts()
 }
@@ -542,6 +609,7 @@ pub fn Text.faces_for(t: Text, families: [str], style: FontStyle, text: view str
     let out: Vec<u32> = []
     for family in families {
         if is_generic(family) { continue }
+        let family = plain_family(family)
         let .Some(chosen) = t.nearest_face(Wanted.of(style), family) else { continue }
         for f in t.faces {
             if f.serves(family) && f.rule.is_like(t.faces[chosen].rule) && f.covers_any(text) && !out.contains(f.id) { out.push(f.id) }
@@ -554,7 +622,9 @@ pub fn Text.faces_for(t: Text, families: [str], style: FontStyle, text: view str
 pub fn Text.has_faces_for(t: Text, families: [str], style: FontStyle, text: view str) -> bool needs { Shaper } {
     let b: [u8] = text
     for family in families {
-        if is_generic(family) || Shaper.match_family(family, style) is .Some(_) { continue }
+        if is_generic(family) { continue }
+        let family = plain_family(family)
+        if Shaper.match_family(family, style) is .Some(_) { continue }
         let .Some(chosen) = t.nearest_face(Wanted.of(style), family) else { continue }
         let at: u64 = 0
         while at < b.len() {
