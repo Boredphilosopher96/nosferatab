@@ -27,6 +27,13 @@ for p in native/*/package.blood; do
   frameworks+=($(grep -E '^ *macos: Link' "$p" | grep -oE 'frameworks: \[[^]]*\]' | grep -oE '"[^"]+"' | tr -d '"' || true))
   sed -i.bak -E '/^ *(common|macos|linux): Link \{.*(libs|frameworks): \[/d' "$work/$p"
 done
+# For tools/crash-test.mjs --in-call: a program in which one attribute's value fails a check, deep in the DOM.
+if [ -n "${NT_TEST_TRAP:-}" ]; then
+  doc=$work/engine/dom/doc.blood
+  awk '{ print } /^pub fn Doc\.set_attr\(.*\{$/ { print "    assert value != \"crash in this call\"" }' "$doc" > "$doc.new"
+  if cmp -s "$doc" "$doc.new"; then echo "tools/build.sh: found no place for the test's failing check" >&2; exit 1; fi
+  mv "$doc.new" "$doc"
+fi
 (
   cd "$work"
   blood pkg fetch
