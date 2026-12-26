@@ -3707,6 +3707,17 @@ void nt_v8_tidy(nt_v8_rt *rt, int32_t fully) {
   rt->iso->MemoryPressureNotification(v8::MemoryPressureLevel::kModerate);
   rt->live = now;
 }
+// V8 starts to mark for three reasons that an embedder can give. A test's needs a flag. Memory pressure also
+// makes V8 frugal, which sets the next limit so low that a second collection follows within the next step. So
+// this is the third, a lot of external memory: V8 begins above 64 MB of it, and stops everything only above 128.
+void nt_v8_start_marking(nt_v8_rt *rt) {
+  if (!rt->iso) return;
+  v8::Isolate::Scope is(rt->iso);
+  const int64_t enough = 80 << 20;
+  rt->iso->AdjustAmountOfExternalAllocatedMemory(enough);
+  rt->iso->AdjustAmountOfExternalAllocatedMemory(-enough);
+  rt->live = heap_size(rt);
+}
 void nt_v8_set_loading(nt_v8_rt *rt, int32_t on) {
   if (rt->iso) rt->iso->SetIsLoading(on != 0);
 }

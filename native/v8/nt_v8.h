@@ -150,6 +150,7 @@ NT_API void nt_v8_give_back(nt_v8_rt *);
 // thread. The next work takes new ones, about 0.2 ms for each MB, so call it when a page is idle.
 NT_API void nt_v8_empty_pool(nt_v8_rt *);
 // Whether pages are opening documents. V8 then puts off collections of the whole heap, for 7 s at most.
+NT_API void nt_v8_start_marking(nt_v8_rt *);
 NT_API void nt_v8_set_loading(nt_v8_rt *, int32_t on);
 NT_API void nt_v8_heap_stats(nt_v8_rt *, nt_v8_heap *out);
 /* Takes the oldest garbage collection that nobody took yet. Returns 0 if there is none. */
