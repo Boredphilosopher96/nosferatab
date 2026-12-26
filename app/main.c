@@ -21,6 +21,11 @@ extern const uint8_t snapshot[] __asm__("_nt_snapshot"), snapshot_end[] __asm__(
 #endif
 
 void nosferatab_trap_source(const char *(*f)(void));
+#ifdef NT_QUICK_ENTRY
+typedef int32_t host_call(const void *, const void *, size_t, const uint8_t *, size_t);
+host_call nosferatab_quick_host_call;
+void nosferatab_enter_by(host_call *f);
+#endif
 
 int main(int argc, char **argv) {
   size_t size = 0;
@@ -36,6 +41,9 @@ int main(int argc, char **argv) {
   nosferatab_trap_source(blood_last_trap_msg);
 #ifdef NOSFERATAB_SNAPSHOT
   nt_v8_use_snapshot(snapshot, (size_t)(snapshot_end - snapshot));
+#endif
+#ifdef NT_QUICK_ENTRY
+  nosferatab_enter_by(nosferatab_quick_host_call);
 #endif
   int32_t code = nosferatab_main(args, size);
   free(args);

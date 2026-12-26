@@ -8,7 +8,7 @@ It aims to render what Chromium renders. It is not built for scraping.
 
 **Status: early development.** Only `nosferatab --version` works today.
 
-- Target: Apple silicon Macs, macOS 15 or later. Linux x86-64 is used for development and tests only.
+- Target: Apple silicon Macs, macOS 15 or later. Linux x86-64 is used for development and tests only. Other chips and systems come later.
 - Design: [docs/architecture.md](docs/architecture.md)
 - Build order: [docs/work-packages.md](docs/work-packages.md)
 - Contributing, for people and agents: [AGENTS.md](AGENTS.md)

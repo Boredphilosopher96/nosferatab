@@ -14,3 +14,12 @@ size_t nosferatab_trap_text(uint8_t *out, size_t size) {
   if (n) memcpy(out, text, n);
   return n;
 }
+
+/* What V8 calls: Blood's own entry, or a quicker one that the program brings along. See entry_mac.c. */
+typedef int32_t host_call(const void *call, const void *args, size_t argc, const uint8_t *bytes, size_t len);
+host_call nosferatab_host_call;
+static host_call *enter = nosferatab_host_call;
+void nosferatab_enter_by(host_call *f) { enter = f; }
+int32_t nosferatab_host_entry(const void *call, const void *args, size_t argc, const uint8_t *bytes, size_t len) {
+  return enter(call, args, argc, bytes, len);
+}
