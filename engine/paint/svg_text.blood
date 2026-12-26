@@ -1,0 +1,347 @@
+/// Lays out and draws `text`, after Blink's `core/layout/svg/svg_text_layout_algorithm.cc` and
+/// `resolved_text_layout_attributes_iterator.h`. Everything stands on one line.
+namespace nt.paint
+
+/// Where one character goes, by the attributes of the elements around it. Inner ones win.
+@derive(Copy)
+priv struct TextSpot { at: u32, wide: bool, style: nt.base.StyleId, x: Option<f32>, y: Option<f32>, dx: Option<f32>, dy: Option<f32>, turn: Option<f32> }
+
+/// Text with one style that nothing moves apart.
+pub struct TextPiece {
+    pub style: nt.base.StyleId
+    /// Of its first letter's origin, in the coordinates of the `text`.
+    pub x: f32
+    pub y: f32
+    pub turn: f32
+    pub width: f32
+    /// Runs have sizes and advances that are `SvgText.scale` times as large.
+    pub shaped: nt.text.Shaped
+}
+
+/// A `text` element ready to draw.
+pub struct SvgText {
+    /// Letters are shaped at the size they have on the page.
+    pub scale: f32
+    pub pieces: Vec<TextPiece>
+    /// The cells of all letters.
+    pub bounds: Option<nt.svg.Bounds>
+}
+
+/// Collects letters and spots.
+priv struct TextWork { text: str, spots: Vec<TextSpot>, space: bool, spans: Vec<TextSpan> }
+
+/// The letters `from..to` of a text node, or of an element inside a `text`.
+@derive(Copy)
+priv struct TextSpan { node: nt.base.NodeId, from: u64, to: u64 }
+
+/// More letters in one `text` than this are left out and reported.
+priv const MAX_SVG_LETTERS: u64 = 100_000
+
+priv fn lay_text(
+    page: SvgPage, mut styles: nt.style.Styles, mut w: SvgWork, mut ledger: nt.base.Ledger, node: nt.base.NodeId, id: nt.base.StyleId, space: SvgSpace
+) -> SvgText needs { nt.text.Shaper } {
+    let m = space.to_box
+    let scale = std.f64.sqrt((m.a * m.a + m.b * m.b + m.c * m.c + m.d * m.d) / 2.0).to_f32()
+    if !(scale > 0.0) || !scale.is_finite() { scale = 1.0 }
+    let out = SvgText { scale, pieces: [], bounds: .None }
+    let t = TextWork { text: "", spots: [], space: true, spans: [] }
+    collect_text(page, styles, mut w, mut ledger, node, id, space, mut t, 0)
+    // The space at the end of the line goes.
+    if t.space && t.spots.len() != 0 && !keeps_spaces(styles, t.spots[t.spots.len() - 1].style) {
+        t.spots.truncate(t.spots.len() - 1)
+        t.text = t.text[0..t.text.len() - 1].clone()
+    }
+    if t.spots.len() == 0 { return out }
+    // Letters are shaped apart where a span starts or ends when its box is asked for.
+    let cuts: Vec<bool> = if w.keeps_boxes || w.seeks.is_some() { Vec.filled(t.spots.len() + 1, false) } else { [] }
+    if !cuts.is_empty() { for s in t.spans { for at in [s.from, s.to] { if at < cuts.len() { cuts[at] = true } } } }
+    let starts: Vec<u64> = []
+    let levels: Vec<u8> = []
+    nt.text.Shaper.bidi(t.text, styles.text_of(id).rtl, mut levels)
+    let segments = nt.text.Segments.new(t.text)
+    let (x, y) = (0.0f32, 0.0f32)
+    let chunk: u64 = 0
+    let i: u64 = 0
+    let mixed = false
+    while i < t.spots.len() {
+        let s = t.spots[i]
+        let from = s.at.to_u64()
+        let level = if from < levels.len() { levels[from] } else { 0 }
+        let j = i + 1
+        while j < t.spots.len() {
+            let n = t.spots[j]
+            if j < cuts.len() && cuts[j] || n.style != s.style || n.x.is_some() || n.y.is_some() || n.dx.is_some() || n.dy.is_some() || n.turn.is_some() { break }
+            if n.at.to_u64() < levels.len() && levels[n.at.to_u64()] != level {
+                mixed = true
+                break
+            }
+            j += 1
+        }
+        if s.x.is_some() || s.y.is_some() {
+            anchor(styles, mut out, chunk)
+            chunk = out.pieces.len()
+        }
+        x = (s.x ?? x) + (s.dx ?? 0.0)
+        y = (s.y ?? y) + (s.dy ?? 0.0)
+        let end = if j < t.spots.len() { t.spots[j].at.to_u64() } else { t.text.len() }
+        let f = styles.font_of(s.style)
+        let (letters, words) = (styles.text_of(s.style).letter_spacing * scale, styles.text_of(s.style).word_spacing * scale)
+        let (families, face, size, features) = (f.families.clone(), f.style, f.size * scale, f.features.clone())
+        let shaped = nt.text.Shaped.new()
+        if size > 0.0 {
+            let set = styles.text.font_set(families, face, size, features, "")
+            let options = nt.text.ShapeOptions { rtl: level & 1 == 1, letter_spacing: letters, word_spacing: words, preserve_spaces: false }
+            styles.text.shape(set, t.text, segments, from, end, options, mut shaped)
+            let metrics = styles.text.line_metrics(set)
+            let base = baseline_of(styles, s.style, metrics) / scale
+            let width: f32 = 0.0
+            for r in shaped.runs { width += r.width }
+            // `ShapeResult::SnappedWidth`
+            width = (width * 64.0).ceil() / 64.0 / scale
+            starts.push(i)
+            out.pieces.push(TextPiece { style: s.style, x, y: y + base, turn: s.turn ?? 0.0, width, shaped: move shaped })
+            x += width
+        }
+        i = j
+    }
+    if mixed { ledger.note(.Paint, .Visual, "svg.text.bidi", node) }
+    anchor(styles, mut out, chunk)
+    let cells: Vec<nt.svg.Bounds> = []
+    let boxes: Vec<nt.svg.Bounds> = []
+    for p in out.pieces {
+        // Ascent and descent of the first font stand for the cell.
+        let f = styles.font_of(p.style)
+        let (families, face, size, features) = (f.families.clone(), f.style, f.size * scale, f.features.clone())
+        let set = styles.text.font_set(families, face, size, features, "")
+        let v = styles.text.line_metrics(set)
+        let cell = nt.svg.Bounds { x0: p.x, y0: p.y - v.ascent.to_f32() / scale, x1: p.x + p.width, y1: p.y + v.descent.to_f32() / scale }
+        cells.push(cell)
+        if p.turn == 0.0 {
+            // The box that scripts see reaches down to a whole px of the size that letters are shaped at.
+            cell.y1 = std.num.max(cell.y1, p.y + ((v.exact_descent * 64.0).floor() / 64.0).ceil() / scale)
+        } else {
+            let turned = nt.svg.Path.new()
+            let plain = nt.svg.Path.new()
+            plain.rect(cell.x0, cell.y0, cell.x1 - cell.x0, cell.y1 - cell.y0)
+            turned.add(plain, turn_about(p))
+            cell = turned.bounds() ?? cell
+        }
+        out.bounds = .Some(match out.bounds { .Some(b) => b.join(cell), .None => cell })
+        boxes.push(cell)
+    }
+    if !w.asked.is_none() { w.keep_letters(node, t, out.pieces, starts, cells, scale) }
+    if w.keeps_boxes || w.seeks.is_some() {
+        for s in t.spans {
+            let b: Option<nt.svg.Bounds> = .None
+            for i in 0..cells.len() {
+                if starts[i] >= s.from && starts[i] < s.to { b = .Some(match b { .Some(o) => o.join(boxes[i]), .None => boxes[i] }) }
+            }
+            if b.is_some() || page.doc.kind(s.node) == .Element { w.keep_box(s.node, b, m) }
+        }
+        if w.sought(m) is .Some((x, y)) {
+            for i in 0..cells.len() {
+                let c = cells[i]
+                // The point goes back to where the letter stood before it was turned.
+                let (x, y) = if out.pieces[i].turn != 0.0 && turn_about(out.pieces[i]).inverse() is .Some(back) {
+                    let (u, v) = back.map(x.to_f32(), y.to_f32())
+                    (u.to_f64(), v.to_f64())
+                } else { (x, y) }
+                if x < c.x0.to_f64() || x > c.x1.to_f64() || y < c.y0.to_f64() || y > c.y1.to_f64() { continue }
+                let want = pointer_of(styles, out.pieces[i].style)
+                if !want.fill && !want.line && !want.box { continue }
+                // Spans end before those around them.
+                let inner = node
+                for s in t.spans {
+                    if inner == node && page.doc.kind(s.node) == .Element && starts[i] >= s.from && starts[i] < s.to { inner = s.node }
+                }
+                w.hits.push(inner)
+            }
+        }
+    }
+    out
+}
+
+/// Letters turn about their own origins.
+priv fn turn_about(p: TextPiece) -> nt.svg.Affine {
+    let (x, y) = (p.x.to_f64(), p.y.to_f64())
+    nt.svg.Affine.moving(x, y).then(nt.svg.Affine.turning(p.turn.to_f64())).then(nt.svg.Affine.moving(-x, -y))
+}
+
+/// SvgTextLayoutAlgorithm::ApplyAnchoring for the pieces from `from` on.
+priv fn anchor(styles: nt.style.Styles, mut t: SvgText, from: u64) {
+    if from >= t.pieces.len() { return }
+    let id = t.pieces[from].style
+    let kind = inherited_kw(styles, id, nt.css.prop.TEXT_ANCHOR)
+    let rtl = styles.text_of(id).rtl
+    if !rtl && kind != nt.css.kw.MIDDLE && kind != nt.css.kw.END { return }
+    if rtl && kind == nt.css.kw.END { return }
+    let (a, b) = (std.f32.INFINITY, std.f32.NEG_INFINITY)
+    for i in from..t.pieces.len() {
+        a = std.num.min(a, t.pieces[i].x)
+        b = std.num.max(b, t.pieces[i].x + t.pieces[i].width)
+    }
+    let start = t.pieces[from].x
+    let shift = start - if kind == nt.css.kw.MIDDLE { (a + b) / 2.0 } else { b }
+    for i in from..t.pieces.len() { t.pieces[i].x += shift }
+}
+
+/// How far below the given point the letters' baseline is, at the size of the metrics.
+priv fn baseline_of(styles: nt.style.Styles, id: nt.base.StyleId, m: nt.text.LineMetrics) -> f32 {
+    let which: u16 = nt.css.kw.AUTO
+    if rare_value(styles, id, nt.css.prop.ALIGNMENT_BASELINE) is .Some(.Kw(k)) { which = k.raw }
+    if which == nt.css.kw.AUTO || which == nt.css.kw.BASELINE { which = inherited_kw(styles, id, nt.css.prop.DOMINANT_BASELINE) }
+    let ascent = m.ascent.to_f32()
+    let descent = m.descent.to_f32()
+    if which == nt.css.kw.MIDDLE { return m.x_height / 2.0 }
+    if which == nt.css.kw.CENTRAL { return (ascent - descent) / 2.0 }
+    if which == nt.css.kw.HANGING { return ascent * 8.0 / 10.0 }
+    if which == nt.css.kw.MATHEMATICAL { return ascent / 2.0 }
+    if which == nt.css.kw.TEXT_BEFORE_EDGE || which == nt.css.kw.TEXT_TOP || which == nt.css.kw.BEFORE_EDGE { return ascent }
+    if which == nt.css.kw.TEXT_AFTER_EDGE || which == nt.css.kw.TEXT_BOTTOM || which == nt.css.kw.AFTER_EDGE || which == nt.css.kw.IDEOGRAPHIC { return -descent }
+    0.0
+}
+
+priv fn keeps_spaces(styles: nt.style.Styles, id: nt.base.StyleId) -> bool {
+    match styles.text_of(id).white_space {
+        .Normal | .NoWrap | .PreLine | .PreLineNoWrap => false
+        _ => true
+    }
+}
+
+priv fn collect_text(
+    page: SvgPage, styles: nt.style.Styles, mut w: SvgWork, mut ledger: nt.base.Ledger, node: nt.base.NodeId, id: nt.base.StyleId, space: SvgSpace
+    mut t: TextWork, depth: u32
+) {
+    let first = t.spots.len()
+    let n = page.doc.node(node).first
+    while !n.is_none() {
+        if page.doc.kind(n) == .Text {
+            let from = t.spots.len()
+            add_letters(styles, mut t, page.doc.text(n), id)
+            if w.keeps_boxes || w.seeks.is_some() { t.spans.push(TextSpan { node: n, from, to: t.spots.len() }) }
+        }
+        else if page.doc.kind(n) == .Element && page.doc.node(n).ns == .Svg && w.left != 0 {
+            let tag = page.doc.node(n).name
+            if tag == nt.base.names.TSPAN || tag == nt.base.names.TEXT_PATH || tag == nt.base.names.A {
+                w.left -= 1
+                let inner = w.style_of(styles, n)
+                if tag == nt.base.names.TEXT_PATH { ledger.note(.Paint, .Visual, "svg.textPath", n) }
+                if depth == MAX_SVG_DEPTH { ledger.note(.Paint, .Visual, "svg.depth", n) }
+                else if styles.box_of(inner).display != .None {
+                    let from = t.spots.len()
+                    collect_text(page, styles, mut w, mut ledger, n, inner, space, mut t, depth + 1)
+                    if w.keeps_boxes || w.seeks.is_some() { t.spans.push(TextSpan { node: n, from, to: t.spots.len() }) }
+                }
+            }
+        }
+        if t.spots.len() > MAX_SVG_LETTERS {
+            ledger.note(.Paint, .Visual, "svg.too-many", node)
+            return
+        }
+        n = page.doc.node(n).next
+    }
+    if page.doc.attr(node, nt.base.names.TEXT_LENGTH).is_some() { ledger.note(.Paint, .Visual, "svg.textLength", node) }
+    for (which, name) in [(0u8, nt.base.names.X), (1u8, nt.base.names.Y), (2u8, nt.base.names.DX), (3u8, nt.base.names.DY), (4u8, nt.base.names.ROTATE)] {
+        let .Some(list) = page.doc.attr(node, name) else { continue }
+        let base = if which == 1 || which == 3 { space.h } else { space.w }
+        let i = first
+        let half = false
+        let last: Option<f32> = .None
+        let from: u64 = 0
+        while from < list.len() {
+            let end = from
+            while end < list.len() && !splits(list.byte(end)) { end += 1 }
+            let word: view str = list[from..end]
+            from = end + 1
+            if word.is_empty() { continue }
+            let .Some(l) = nt.svg.parse_length(word) else { break }
+            let v = styles.svg_px(page.doc, id, l, base.to_f64(), page.view).to_f32()
+            last = .Some(v)
+            if i >= t.spots.len() { break }
+            // A letter outside the first 65,536 takes two values and goes by the first.
+            if !half { t.spots[i].put(which, v) }
+            half = t.spots[i].wide && !half
+            if !half { i += 1 }
+        }
+        if which == 4 && last is .Some(v) { while i < t.spots.len() { t.spots[i].put(4, v); i += 1 } }
+    }
+}
+
+@inline priv fn splits(c: u8) -> bool { c == ',' || c == ' ' || c >= 9 && c <= 13 }
+
+priv fn TextSpot.put(mut s: TextSpot, which: u8, v: f32) {
+    match which {
+        0 => if s.x.is_none() { s.x = .Some(v) }
+        1 => if s.y.is_none() { s.y = .Some(v) }
+        2 => if s.dx.is_none() { s.dx = .Some(v) }
+        3 => if s.dy.is_none() { s.dy = .Some(v) }
+        _ => if s.turn.is_none() { s.turn = .Some(v) }
+    }
+}
+
+/// Text of one node, with its case changed and its white space joined.
+priv fn add_letters(styles: nt.style.Styles, mut t: TextWork, source: view str, id: nt.base.StyleId) {
+    let keeps = keeps_spaces(styles, id)
+    let change = styles.text_of(id).transform
+    let at: u64 = 0
+    let inside = false
+    while at < source.len() && t.spots.len() <= MAX_SVG_LETTERS {
+        let c = std.text.decode_char(source, at)
+        at += c.len
+        let blank = c.c == ' ' || c.c == '\t' || c.c == '\n' || c.c == '\r'
+        if blank && !keeps && t.space { continue }
+        t.space = blank
+        t.spots.push(TextSpot { at: t.text.len().to_u32(), wide: c.c > 0xffff, style: id, x: .None, y: .None, dx: .None, dy: .None, turn: .None })
+        let shown = match change {
+            .Uppercase => std.text.upper_char(c.c)
+            .Lowercase => std.text.lower_char(c.c)
+            .Capitalize => if inside { c.c } else { std.text.upper_char(c.c) }
+            .None => c.c
+        }
+        inside = !blank
+        let _ = t.text.push_scalar(if blank { ' ' } else { shown })
+    }
+}
+
+/// How many operations drawing takes: with one, opacity needs no layer.
+pub fn SvgText.runs(t: SvgText) -> u64 {
+    let n: u64 = 0
+    for p in t.pieces { n += p.shaped.runs.len() }
+    n
+}
+
+priv fn draw_text(
+    page: SvgPage, mut styles: nt.style.Styles, mut w: SvgWork, mut ledger: nt.base.Ledger, node: nt.base.NodeId, space: SvgSpace, t: SvgText, shape: nt.svg.Path, alpha: f32
+) needs { nt.text.Shaper } {
+    let small = nt.svg.Affine.scaling(1.0 / t.scale.to_f64(), 1.0 / t.scale.to_f64())
+    let large = nt.svg.Affine.scaling(t.scale.to_f64(), t.scale.to_f64())
+    for p in t.pieces {
+        if styles.text_of(p.style).visibility != .Visible || p.shaped.glyphs.len() == 0 { continue }
+        if styles.paint_of(p.style).decoration.lines != 0 { ledger.note(.Paint, .Visual, "svg.text-decoration", node) }
+        let fill = fill_of_shape(page, mut styles, p.style, node, space, shape, mut w, mut ledger)
+        let line = line_of_shape(page, mut styles, p.style, node, space, shape, mut w, mut ledger)
+        if fill.is_none() && line.is_none() { continue }
+        w.list.save()
+        let step = small
+        if p.turn != 0.0 {
+            step = turn_about(p).then(small)
+        }
+        w.list.transform(matrix_from(step))
+        for part in paint_order(styles, p.style) {
+            let pen: f32 = 0.0
+            for r in p.shaped.runs {
+                let glyphs = p.shaped.glyphs.view_of()[r.glyph_start..r.glyph_end]
+                let x = p.x * t.scale + pen
+                let y = p.y * t.scale
+                pen += r.width
+                if part == nt.css.kw.FILL && fill is .Some(ink) { w.list.letters(r.font, r.size, glyphs, x, y, ink, Inking { alpha, matrix: large }, .None) }
+                if part == nt.css.kw.STROKE && line is .Some(k) {
+                    let wide = Pen { width: k.pen.width * t.scale, cap: k.pen.cap, join: k.pen.join, miter: k.pen.miter, offset: k.pen.offset * t.scale, dashes: k.pen.dashes.clone() }
+                    for i in 0..wide.dashes.len() { wide.dashes[i] *= t.scale }
+                    w.list.letters(r.font, r.size, glyphs, x, y, k.ink, Inking { alpha, matrix: large }, .Some(wide))
+                }
+            }
+        }
+        w.list.restore()
+    }
+}
