@@ -15,16 +15,15 @@ priv const PAUSE_NS: u64 = 2_000_000_000
 /// A minute.
 const LONGEST_SLEEP: u64 = 60_000_000_000
 
-/// `network` is readable while an answer waits.
-priv fn run_pipe(network: i32) -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, nt.v8.Native, HostSymbol, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder }
+priv fn run_pipe(net: nt.tls.Transport) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Stdio, nt.v8.Native, nt.tls.Native, HostSymbol, LaneSymbol }
 {
     let s = Scripting.open()
     defer s.close()
     provide { nt.v8.V8(s.runtime) } {
-        let browser = nt.driver.Browser.new(nt.driver.Options { cwd: std.sys.Env.var("PWD") ?? "/", hosts: s.hosts, virtual_time: false, events: true, logs: false })
-        let done: Result<(), std.sys.IoError> = try serve_pipe(mut browser, s.runtime, network)
-        browser.close()
+        let lane = Lane.open(s, net, std.sys.Env.var("PWD") ?? "/", false)
+        let done: Result<(), std.sys.IoError> = try serve_pipe(mut lane, net.wake_fd())
+        lane.close()
         match done {
             .Ok(_) => 0
             .Err(e) => {
@@ -35,8 +34,9 @@ priv fn run_pipe(network: i32) -> u8
     }
 }
 
-priv fn serve_pipe(mut browser: nt.driver.Browser, runtime: nt.v8.Runtime, network: i32)
-    needs { nt.v8.Native, std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, std.sys.Poll, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder } fails { std.sys.IoError }
+/// `network` is readable while an answer waits.
+priv fn serve_pipe(mut lane: Lane, network: i32)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Stdio, nt.v8.Native, nt.tls.Native, LaneSymbol } fails { std.sys.IoError }
 {
     let input = std.os.from_raw(FROM_DRIVER)
     defer std.sys.Fs.close_quiet(move input)
@@ -57,8 +57,8 @@ priv fn serve_pipe(mut browser: nt.driver.Browser, runtime: nt.v8.Runtime, netwo
     let ready: Vec<std.sys.PollEvent> = []
     let is_tidy = true
     while !server.is_closing() {
-        let turn = browser.turn()
-        relay(mut server, mut browser)
+        let turn = lane.turn()
+        relay(mut server, mut lane)
         for o in move server.take_outgoing() { pipe.send(o.bytes) }
         if pipe.output.len() > 0 {
             std.sys.Fs.write_all(output, pipe.output)?
@@ -74,7 +74,7 @@ priv fn serve_pipe(mut browser: nt.driver.Browser, runtime: nt.v8.Runtime, netwo
         ready.clear()
         let is_pause = !is_tidy && (wait ?? PAUSE_NS) >= PAUSE_NS
         if std.sys.Poll.wait(mut poller, mut ready, if is_pause { .Some(PAUSE_NS) } else { wait })? == 0 && is_pause {
-            runtime.tidy()
+            lane.scripting.runtime.tidy()
             is_tidy = true
         }
         if !ready.any({ e => e.token.raw == 0 }) { continue }
@@ -83,17 +83,25 @@ priv fn serve_pipe(mut browser: nt.driver.Browser, runtime: nt.v8.Runtime, netwo
         pipe.push(read)
         while pipe.next(mut message) is .Message { server.receive(link, message) }
         if pipe.is_closed() { return }
-        for e in move server.take_commands() { browser.submit(e) }
+        take_commands(mut server, mut lane)
     }
     for o in move server.take_outgoing() { pipe.send(o.bytes) }
     std.sys.Fs.write_all(output, pipe.output)?
 }
 
 /// Replies come before the events of the same turn, as the server wants them.
-priv fn relay(mut server: nt.cdp.Server, mut browser: nt.driver.Browser) {
-    for r in move browser.take_replies() { server.reply(r) }
-    for e in move browser.take_events() { server.event(e) }
-    for e in move server.take_commands() { browser.submit(e) }
+priv fn relay(mut server: nt.cdp.Server, mut lane: Lane) needs { nt.v8.Native, nt.tls.Native, LaneSymbol, std.sys.Stdio } {
+    for r in move lane.take_replies() { server.reply(r) }
+    for e in move lane.take_events() {
+        if e.kind is .Crashed { reason } { std.sys.Stdio.eprintln("nosferatab: page ${e.page} crashed: $reason") }
+        server.event(e)
+    }
+    take_commands(mut server, mut lane)
+}
+
+priv fn take_commands(mut server: nt.cdp.Server, mut lane: Lane) needs { nt.v8.Native, nt.tls.Native, LaneSymbol } {
+    for e in move server.take_commands() { lane.submit(e) }
+    for context in server.take_ended() { lane.end(context) }
 }
 
 priv fn hex_pair(b: u8) -> str {
