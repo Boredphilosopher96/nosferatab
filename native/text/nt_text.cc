@@ -5,6 +5,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -384,6 +385,33 @@ class Table {
     }
     return -1;
   }
+  /* Calls found(place in `glyphs`, row) for each of the glyphs that a coverage table has, until that answers true.
+     `glyphs` is sorted. Fonts have hundreds of small tables, so this walks both lists side by side. */
+  template <class F>
+  bool covered(size_t at, const std::vector<unsigned> &glyphs, F found) const {
+    unsigned format = u16(at), n = u16(at + 2);
+    if (format != 1 && format != 2) return false;
+    size_t width = format == 1 ? 2 : 6, k = 0;
+    bool is_sorted = n <= 4 * glyphs.size();
+    for (unsigned i = 0, before = 0; is_sorted && i < n; i++) {
+      size_t row = at + 4 + size_t(i) * width;
+      unsigned first = u16(row), last = format == 1 ? first : u16(row + 2);
+      is_sorted = first <= last && (i == 0 || first > before);
+      before = last;
+    }
+    if (!is_sorted) {
+      for (; k < glyphs.size(); k++) if (int row = coverage(at, glyphs[k]); row >= 0 && found(k, row)) return true;
+      return false;
+    }
+    for (unsigned i = 0; i < n; i++) {
+      size_t row = at + 4 + size_t(i) * width;
+      unsigned first = u16(row), last = format == 1 ? first : u16(row + 2);
+      while (k < glyphs.size() && glyphs[k] < first) k++;
+      if (k == glyphs.size()) return false;
+      for (; k < glyphs.size() && glyphs[k] <= last; k++) if (found(k, format == 1 ? int(i) : int(u16(row + 4) + glyphs[k] - first))) return true;
+    }
+    return false;
+  }
   unsigned class_of(size_t at, unsigned glyph) const {
     if (u16(at) == 1) {
       unsigned first = u16(at + 2);
@@ -427,12 +455,13 @@ bool kerns_in_pairs(hb_face_t *face) {
 class Context {
  public:
   /* The first of the glyphs is that of the space. */
-  Context(const Table &t, size_t at, bool chained, const std::vector<unsigned> &glyphs) : t_(t), at_(at), chained_(chained), glyphs_(glyphs) {}
+  Context(const Table &t, size_t at, bool chained, const std::vector<unsigned> &glyphs, const std::vector<unsigned> &sorted)
+      : t_(t), at_(at), chained_(chained), glyphs_(glyphs), sorted_(sorted) {}
 
   /* Whether a rule that starts() found can look across a space. */
   bool crosses_space() const { return crosses_; }
 
-  /* Calls found(i) for each glyph at which a rule can start to match when only these glyphs are around. */
+  /* Calls found(glyph) for each glyph at which a rule can start to match when only these glyphs are around. */
   template <class F>
   void starts(F found) {
     unsigned format = t_.u16(at_);
@@ -441,10 +470,10 @@ class Context {
       bool fits = true;
       size_t first = 0;
       if (chained_) {
-        fits = coverages(p);
+        coverages(p, fits);
         first = at_ + t_.u16(p + 2);
-        fits = coverages(p) && fits;
-        fits = coverages(p) && fits;
+        coverages(p, fits);
+        coverages(p, fits);
       } else {
         first = at_ + t_.u16(p + 4);
         unsigned n = t_.u16(p);
@@ -452,7 +481,7 @@ class Context {
       }
       if (!fits) return;
       crosses_ = crosses_ || space_;
-      for (size_t i = 0; i < glyphs_.size(); i++) if (t_.coverage(first, glyphs_[i]) >= 0) found(i);
+      t_.covered(first, sorted_, [&](size_t k, int) { return found(sorted_[k]), false; });
       return;
     }
     if (format != 1 && format != 2) return;
@@ -471,33 +500,29 @@ class Context {
       for (unsigned g : glyphs_) here[k][(format == 1 ? g : t_.class_of(classes[k], g)) & 0xffff] = true;
     }
     std::unordered_map<unsigned, bool> known;
-    for (size_t i = 0; i < glyphs_.size(); i++) {
-      int row = t_.coverage(at_ + t_.u16(at_ + 2), glyphs_[i]);
-      if (row < 0) continue;
-      unsigned set = format == 1 ? unsigned(row) : t_.class_of(classes[1], glyphs_[i]);
-      if (set >= t_.u16(sets)) continue;
+    t_.covered(at_ + t_.u16(at_ + 2), sorted_, [&](size_t k, int row) {
+      unsigned set = format == 1 ? unsigned(row) : t_.class_of(classes[1], sorted_[k]);
+      if (set >= t_.u16(sets)) return false;
       auto [it, is_new] = known.emplace(set, false);
       if (is_new) {
         size_t offset = t_.u16(sets + 2 + 2 * size_t(set));
         if (offset) it->second = any_rule(at_ + offset, here, space);
       }
-      if (it->second) found(i);
-    }
+      if (it->second) found(sorted_[k]);
+      return false;
+    });
   }
 
  private:
   bool any(size_t coverage) {
     if (t_.coverage(coverage, glyphs_[0]) >= 0) return space_ = true;
-    for (unsigned g : glyphs_) if (t_.coverage(coverage, g) >= 0) return true;
-    return false;
+    return t_.covered(coverage, sorted_, [](size_t, int) { return true; });
   }
-  /* Whether each of the coverage tables that are counted and listed at p has one of the glyphs. Moves p behind them. */
-  bool coverages(size_t &p) {
+  /* Clears `fits` unless each of the coverage tables that are counted and listed at p has one of the glyphs. Moves p behind them. */
+  void coverages(size_t &p, bool &fits) {
     unsigned n = t_.u16(p);
-    bool fits = true;
     for (unsigned i = 0; i < n && fits; i++) fits = any(at_ + t_.u16(p + 2 + 2 * size_t(i)));
     p += 2 + 2 * size_t(n);
-    return fits;
   }
   bool any_rule(size_t set, const std::vector<bool> (&here)[3], const unsigned (&space)[3]) {
     bool found = false;
@@ -530,7 +555,7 @@ class Context {
   const Table &t_;
   size_t at_;
   bool chained_, crosses_ = false, space_ = false;
-  const std::vector<unsigned> &glyphs_;
+  const std::vector<unsigned> &glyphs_, &sorted_;
 };
 
 struct Set {
@@ -610,6 +635,11 @@ int32_t nt_hb_pairwise(const nt_hb_run *run, const uint8_t *lang, size_t lang_le
     glyphs[i] = g;
     at.emplace(g, i);
   }
+  std::vector<size_t> order(n);
+  std::iota(order.begin(), order.end(), size_t(0));
+  std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return glyphs[a] < glyphs[b]; });
+  std::vector<unsigned> sorted;
+  for (size_t i : order) sorted.push_back(glyphs[i]);
   auto mark_all = [&](unsigned glyph) {
     auto [from, to] = at.equal_range(glyph);
     for (; from != to; ++from) alone[from->second] = 1;
@@ -654,8 +684,8 @@ int32_t nt_hb_pairwise(const nt_hb_run *run, const uint8_t *lang, size_t lang_le
       unsigned context = sub ? 5 : 7;
       if (!(flags & 6) && (type == context || type == context + 1)) {
         for (size_t s : tables) {
-          Context c(t, s, type != context, glyphs);
-          c.starts([&](size_t i) { alone[i] = 1; });
+          Context c(t, s, type != context, glyphs, sorted);
+          c.starts(mark_all);
           by_word = by_word && !c.crosses_space();
         }
         continue;
@@ -674,12 +704,12 @@ int32_t nt_hb_pairwise(const nt_hb_run *run, const uint8_t *lang, size_t lang_le
           /* With a value for the second glyph, that one doesn't start a pair of its own. */
           if (!t.u16(s + 6)) continue;
           by_word = false;
-          for (size_t i = 0; i < n; i++) if (t.coverage(s + t.u16(s + 2), glyphs[i]) >= 0) alone[i] = 1;
+          t.covered(s + t.u16(s + 2), sorted, [&](size_t k, int) { return mark_all(sorted[k]), false; });
           continue;
         }
-        for (size_t i = 0; i < n; i++) {
-          int row = t.coverage(s + t.u16(s + 2), glyphs[i]);
-          if (row < 0 || alone[i]) continue;
+        t.covered(s + t.u16(s + 2), sorted, [&](size_t k, int row) {
+          size_t i = order[k];
+          if (alone[i]) return false;
           size_t set = s + t.u16(s + 6 + 2 * size_t(row));
           for (unsigned j = 0, m = t.u16(set); j < m; j++) {
             size_t ligature = set + t.u16(set + 2 + 2 * size_t(j));
@@ -691,7 +721,8 @@ int32_t nt_hb_pairwise(const nt_hb_run *run, const uint8_t *lang, size_t lang_le
               pairs[bit / 8] |= uint8_t(1 << (bit % 8));
             }
           }
-        }
+          return false;
+        });
       }
     }
     known = known && !t.gave_up();
