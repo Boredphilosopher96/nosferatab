@@ -1,6 +1,7 @@
 // What nt_sk.cc and nt_sk_canvas.cc need of each other.
 #pragma once
 #include <cstdint>
+#include <functional>
 
 #include "include/core/SkCanvas.h"
 #include "include/core/SkFont.h"
@@ -20,6 +21,9 @@ void nt_sk_draw_stroke(SkCanvas &canvas, const SkPath &path, SkPaint paint);
 // A list of nt.paint, checked and drawn. Below 2^24 words.
 bool nt_sk_list_is_sound(const uint8_t *list, size_t words);
 void nt_sk_play(SkCanvas &canvas, const uint8_t *list, size_t words);
+// The same without what lies outside of the clip. `before` hears where on the page each piece of text starts,
+// with null before other things, and stops the drawing with false.
+bool nt_sk_play_seen(SkCanvas &canvas, const uint8_t *list, size_t words, const std::function<bool(const SkPoint *)> &before);
 
 // Canvases have the top bit, images don't.
 inline bool is_canvas(uint32_t id) { return id >> 31; }

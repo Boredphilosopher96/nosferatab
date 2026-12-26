@@ -202,10 +202,14 @@ fn ref_of(p: nt.page.Page, n: nt.base.NodeId) -> nt.base.NodeRef {
 // Mouse
 
 pub fn mouse(h: Host, m: Mouse) needs { Js, nt.text.Shaper } {
+    take_mouse(h, m)
+    begin_across(h, m)
+}
+
+priv fn take_mouse(h: Host, m: Mouse) needs { Js, nt.text.Shaper } {
     if m.kind == .Down { h.saw_input() }
     if locked_mouse(h, m) { return hurry_frame(h) }
-    if mouse_in_frame(h, m) { return }
-    if drag_takes(h, m) { return }
+    if drag_across(h, m) || mouse_in_frame(h, m) || drag_takes(h, m) { return }
     if m.kind == .Down {
         let open = open_menu_of(h)
         let _ = h.page.with({ mut p => p.input.picking.closed = open ?? no_node() })
@@ -527,6 +531,7 @@ priv fn press(h: Host, under: nt.base.NodeRef, m: Mouse, at: At) needs { Js, nt.
             at = p.doc.parent_or_host(at)
         }
         p.input.pressed_button = m.button
+        p.input.pressed_clicks = m.clicks
         p.input.pressed_x = m.x
         p.input.pressed_y = m.y
         if first { p.input.silenced = canceled }
@@ -545,11 +550,40 @@ priv fn press(h: Host, under: nt.base.NodeRef, m: Mouse, at: At) needs { Js, nt.
         // A slider moves before it gets focus.
         if m.button == 0 && !on_selected { grab(h, target, m) }
         let took = true
+        let was = kept_selection(h, target)
+        let calls = h.with_web({ mut w => w.picked.in_fields })
         if m.button != 0 || h.page.with({ mut p => keeps_focus(p, target) }) != .Some(true) { took = focus_by_mouse(h, target) }
-        if m.button == 0 && !on_selected && took && !starts_selection(h, target, m) { place_caret(h, target, m) }
+        let now = kept_selection(h, target)
+        // What a listener for `focus` selected stays.
+        if (now != was || h.with_web({ mut w => w.picked.in_fields }) != calls) && now is .Some(x) && x.0 != x.1 {
+            took = false
+            let _ = h.page.with({ mut p => if p.is_text_field(p.input.dragged.node) { p.input.dragged = no_node() } })
+        }
+        // The other buttons keep a selection that they hit, and select nothing by moving.
+        let places = if m.button == 0 { !on_selected } else { !disabled && h.page.with({ mut p => selected_at(mut p, h, m.x, m.y).node.is_none() }) == .Some(true) }
+        if places && took && !starts_selection(h, target, m) {
+            // On a Mac the right button selects the word. Editor::Behavior::ShouldSelectOnContextualMenuClick.
+            place_caret(h, target, if m.button == 2 && is_mac() { Mouse { clicks: 2, ..m } } else { m })
+            if m.button != 0 { let _ = h.page.with({ mut p => p.input.selecting.is_held = false }) }
+        }
         press_select(h, target, m)
     }
     if m.button == 2 && !disabled { let _ = fire_at(h, as_target(target), "contextmenu", .Click, at, 2, 0, .None, TRAVELS) }
+}
+
+/// What is selected where a press gives focus: in the field around `target`, or else on the page.
+priv fn kept_selection(h: Host, target: nt.base.NodeRef) -> Option<(nt.page.TreeSpot, nt.page.TreeSpot)> {
+    h.page.with() { mut p =>
+        let .Some(at) = p.connected(target) else { return Option.None }
+        let n = p.focusable_around(at)
+        if !n.is_none() && p.is_text_field(n) {
+            let s = p.selection_of(n)
+            let node = p.doc.handle(n)
+            return .Some((nt.page.TreeSpot { node, offset: s.from }, nt.page.TreeSpot { node, offset: s.to }))
+        }
+        let .Some(e) = picked_ends(p, h) else { return Option.None }
+        Option.Some((p.spot(e.anchor), p.spot(e.focus)))
+    } ?? .None
 }
 
 /// Starts to drag a slider, whose thumb jumps to the pointer, or a selection in a field.
@@ -739,7 +773,7 @@ priv fn lift_button(h: Host, under: nt.base.NodeRef, m: Mouse, at: At) needs { J
         let silenced = p.input.silenced
         if last { p.input.silenced = false }
         // The first button to go up makes the click, whichever went down first.
-        let clicks = if p.input.pressed_button >= 0 { m.clicks } else { 0 }
+        let clicks = if p.input.pressed_button >= 0 { p.input.pressed_clicks } else { 0 }
         p.input.pressed_button = -1
         let disabled = !p.connected(target).is_none() && p.is_in_disabled(target.node)
         (silenced, clicks, disabled)
@@ -878,6 +912,20 @@ priv fn click_by_key(h: Host, node: nt.base.NodeRef, modifiers: u32) needs { Js,
 
 /// Fires `click` and then does what the element does when clicked.
 priv fn click_on(h: Host, node: nt.base.NodeRef, class: Family, at: At, detail: u32) needs { Js, nt.text.Shaper } {
+    let is_made = class == .Synthetic
+    if is_made {
+        let is_new = h.page.with() { mut p =>
+            for r in p.input.clicking { if r == node { return false } }
+            p.input.clicking.push(node)
+            true
+        }
+        if is_new != .Some(true) { return }
+    }
+    run_click(h, node, class, at, detail)
+    if is_made { let _ = h.page.with({ mut p => p.input.clicking.retain({ r => r != node }) }) }
+}
+
+priv fn run_click(h: Host, node: nt.base.NodeRef, class: Family, at: At, detail: u32) needs { Js, nt.text.Shaper } {
     let .Some(c) = before_click(h, node, TRAVELS, if class == .Click { .Some(at) } else { .None }) else { return }
     let canceled = fire_at(h, as_target(node), "click", class, at, 0, detail, .None, TRAVELS)
     after_click(h, c, canceled, class, at, detail)
@@ -1001,7 +1049,7 @@ priv fn fire_change(h: Host, node: nt.base.NodeRef, input_too: bool) needs { Js 
 priv fn is_link(p: nt.page.Page, n: nt.base.NodeId) -> bool {
     if n.is_none() { return false }
     let name = p.doc.node(n).name
-    (name == nt.base.names.A || name == nt.base.names.AREA) && p.doc.attr(n, nt.base.names.HREF).is_some()
+    (name == nt.base.names.A || name == nt.base.names.AREA) && p.doc.link_text(n).is_some()
 }
 
 /// Whether a click follows the link. In a region that can be edited it only puts the caret. HTMLAnchorElement::IsLiveLink.
@@ -1166,7 +1214,7 @@ priv fn follow_link(h: Host, link: nt.base.NodeRef, button: i32, modifiers: u32,
     let read = h.page.with() { mut p =>
         // One that is in no document works too, as scripts use it.
         let .Some(n) = p.doc.resolve(link) else { return Option.None }
-        let own = p.doc.attr(n, nt.base.names.HREF) ?? ""
+        let own = p.doc.link_text(n) ?? ""
         let href = if place.is_empty() { own.to_owned() } else { "${own.trim()}$place" }
         let asked: Option<str> = match p.doc.attr(n, nt.base.names.DOWNLOAD) { .Some(d) => .Some(d.to_owned()), .None => .None }
         let rel = Rel.of(p.doc.attr(n, nt.base.names.REL) ?? "")
