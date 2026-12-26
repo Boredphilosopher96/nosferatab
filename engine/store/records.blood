@@ -1,0 +1,198 @@
+/// Reading and changing what a database holds, within a transaction that has started.
+namespace nt.store
+
+@derive(Eq, Show)
+pub enum Put {
+    Done
+    /// There is a record with this key.
+    Exists
+    /// Another record has this key in an index that allows it once.
+    Taken { index: str }
+    /// The object store or the transaction is no more.
+    Gone
+}
+
+/// An entry of a table. `value` stays empty unless asked for.
+@derive(Eq, Show)
+pub struct Found { pub key: str, pub primary: str, pub value: Vec<u8> }
+
+/// The database of a connection.
+pub fn Store.database_of(s: Store, link: u32) -> Option<view Database> {
+    let x = s.library.links.find_index({ x => x.id == link })?
+    let i = s.library.database(s.library.links[x].database)?
+    .Some(s.library.databases[i])
+}
+
+/// The places of a transaction and its database.
+priv fn Store.places(s: Store, deal: u32) -> Option<(u64, u64)> {
+    let i = s.library.deal(deal)?
+    .Some((i, s.library.database(s.library.deals[i].database)?))
+}
+
+// The schema, during an upgrade
+
+/// A new object store. 0 when the transaction is over.
+pub fn Store.add_shelf(mut s: Store, deal: u32, name: view str, spec: view str) -> u32 {
+    let .Some((_, d)) = s.places(deal) else { return 0 }
+    s.library.databases[d].last += 1
+    let id = s.library.databases[d].last
+    s.library.databases[d].shelves.push(Shelf { id, name: name.to_owned(), spec: spec.to_owned(), next: 1.0, rows: Rows.new(), indexes: [] })
+    id
+}
+
+pub fn Store.add_index(mut s: Store, deal: u32, shelf: u32, name: view str, spec: view str, unique: bool) -> u32 {
+    let .Some((_, d)) = s.places(deal) else { return 0 }
+    let .Some(i) = s.library.databases[d].shelf(shelf) else { return 0 }
+    s.library.databases[d].last += 1
+    let id = s.library.databases[d].last
+    s.library.databases[d].shelves[i].indexes.push(Index { id, name: name.to_owned(), spec: spec.to_owned(), unique, rows: Rows.new() })
+    id
+}
+
+/// Renames an object store or an index, or drops it when there is no name.
+pub fn Store.alter(mut s: Store, deal: u32, table: u32, name: Option<str>) {
+    let .Some((_, d)) = s.places(deal) else { return }
+    let .Some(t) = s.library.databases[d].table(table) else { return }
+    match (t.index, name) {
+        (.None, .Some(new)) => { s.library.databases[d].shelves[t.shelf].name = new.clone() }
+        (.None, .None) => { let _ = try s.library.databases[d].shelves.remove(t.shelf) }
+        (.Some(k), .Some(new)) => { s.library.databases[d].shelves[t.shelf].indexes[k].name = new.clone() }
+        (.Some(k), .None) => { let _ = try s.library.databases[d].shelves[t.shelf].indexes.remove(k) }
+    }
+}
+
+// Records
+
+priv fn Store.put_row(mut s: Store, deal: u64, database: u64, table: Table, id: u32, move row: Row) {
+    let key = row.key.clone()
+    let old = s.library.databases[database].put_row(table, move row)
+    if s.library.deals[deal].mode != .Upgrade { s.library.deals[deal].undo.push(.Row { table: id, key: move key, old: move old }) }
+}
+
+priv fn Store.take_row(mut s: Store, deal: u64, database: u64, table: Table, id: u32, key: view str) -> Option<Row> {
+    let old = s.library.databases[database].take_row(table, key)?
+    if s.library.deals[deal].mode != .Upgrade { s.library.deals[deal].undo.push(.Row { table: id, key: key.to_owned(), old: .Some(copy_row(old)) }) }
+    .Some(move old)
+}
+
+/// The name of an index that does not allow one of these entries for the record `key`.
+priv fn Database.conflict(d: Database, shelf: u64, key: view str, refs: [Ref]) -> Option<str> {
+    for x in refs {
+        for y in d.shelves[shelf].indexes {
+            if y.id != x.table || !y.unique { continue }
+            let s = y.rows.seek(x.key)
+            // An entry is the key in the index and then that of the record.
+            if !y.rows.is_end(s) && y.rows.at(s).key.starts_with(x.key) && y.rows.at(s).key != "${x.key}$key" { return .Some(y.name.clone()) }
+        }
+    }
+    .None
+}
+
+/// Writes a record with its entries in the indexes. The keys in `refs` are without the record's.
+pub fn Store.put(mut s: Store, deal: u32, shelf: u32, key: view str, move value: Vec<u8>, refs: [Ref], only_new: bool) -> Put {
+    let .Some((t, d)) = s.places(deal) else { return .Gone }
+    let .Some(i) = s.library.databases[d].shelf(shelf) else { return .Gone }
+    let is_there = s.library.databases[d].shelves[i].rows.find(key).is_some()
+    if only_new && is_there { return .Exists }
+    if s.library.databases[d].conflict(i, key, refs) is .Some(index) { return .Taken { index } }
+    if is_there { s.drop_record(t, d, i, shelf, key) }
+    let own = [Ref { table: x.table, key: "${x.key}$key" } for x in refs]
+    for x in own { s.enter_index(t, d, x, key) }
+    s.put_row(t, d, Table { shelf: i, index: .None }, shelf, Row { key: key.to_owned(), value: move value, refs: own })
+    .Done
+}
+
+priv fn Store.enter_index(mut s: Store, t: u64, d: u64, x: Ref, key: view str) {
+    if s.library.databases[d].table(x.table) is .Some(table) {
+        s.put_row(t, d, table, x.table, Row { key: x.key.clone(), value: bytes_of(key), refs: [] })
+    }
+}
+
+/// Gives a record that is there entries in a new index.
+pub fn Store.index_record(mut s: Store, deal: u32, shelf: u32, key: view str, refs: [Ref]) -> Put {
+    let .Some((t, d)) = s.places(deal) else { return .Gone }
+    let .Some(i) = s.library.databases[d].shelf(shelf) else { return .Gone }
+    if s.library.databases[d].conflict(i, key, refs) is .Some(index) { return .Taken { index } }
+    let .Some(row) = s.library.databases[d].shelves[i].rows.remove(key) else { return .Gone }
+    for r in refs {
+        let x = Ref { table: r.table, key: "${r.key}$key" }
+        s.enter_index(t, d, x, key)
+        row.refs.push(move x)
+    }
+    let _ = s.library.databases[d].shelves[i].rows.put(move row)
+    .Done
+}
+
+priv fn Store.drop_record(mut s: Store, t: u64, d: u64, i: u64, shelf: u32, key: view str) {
+    let .Some(row) = s.take_row(t, d, Table { shelf: i, index: .None }, shelf, key) else { return }
+    for x in row.refs {
+        if s.library.databases[d].table(x.table) is .Some(table) { let _ = s.take_row(t, d, table, x.table, x.key) }
+    }
+}
+
+/// Deletes the records from `from` up to but not including `to`.
+pub fn Store.drop_records(mut s: Store, deal: u32, shelf: u32, from: view str, to: view str) {
+    let .Some((t, d)) = s.places(deal) else { return }
+    let .Some(i) = s.library.databases[d].shelf(shelf) else { return }
+    while true {
+        let at = s.library.databases[d].shelves[i].rows.seek(from)
+        if s.library.databases[d].shelves[i].rows.is_end(at) { return }
+        let key = s.library.databases[d].shelves[i].rows.at(at).key.clone()
+        if key >= to { return }
+        s.drop_record(t, d, i, shelf, key)
+    }
+}
+
+/// The next number of the key generator. It moves on when `used` isn't below it.
+pub fn Store.next_number(mut s: Store, deal: u32, shelf: u32, used: f64) -> f64 {
+    let .Some((t, d)) = s.places(deal) else { return 0.0 }
+    let .Some(i) = s.library.databases[d].shelf(shelf) else { return 0.0 }
+    let old = s.library.databases[d].shelves[i].next
+    if used >= old {
+        // After 2^53 there are no more numbers, which the script sees by this.
+        s.library.databases[d].shelves[i].next = std.num.min(used.floor() + 1.0, 9007199254740994.0)
+        if s.library.deals[t].mode != .Upgrade { s.library.deals[t].undo.push(.Next { shelf, old }) }
+    }
+    old
+}
+
+/// Entries of an object store or an index from `from` up to but not including `to`, in this order or
+/// `backwards`. Leaves out `skip` of them first, and then takes up to `limit`.
+pub fn Store.find_records(s: Store, link: u32, table: u32, from: view str, to: view str, backwards: bool, skip: u64, limit: u64, values: bool) -> Vec<Found> {
+    let out: Vec<Found> = []
+    let .Some(d) = s.database_of(link) else { return out }
+    let .Some(t) = d.table(table) else { return out }
+    let rows = d.rows(t)
+    let at = rows.seek(if backwards { to } else { from })
+    let left = skip
+    while out.len() < limit {
+        if backwards { at = rows.before(at) ?? break }
+        if rows.is_end(at) { break }
+        let row = rows.at(at)
+        if if backwards { row.key < from } else { row.key >= to } { break }
+        if left > 0 { left -= 1 } else {
+            let primary = if t.index.is_none() { row.key.clone() } else { std.text.from_utf8_lossy(row.value) }
+            let value: Vec<u8> = []
+            if values {
+                let all = d.shelves[t.shelf].rows
+                if t.index.is_none() { value = row.value.clone() } else if all.find(primary) is .Some(k) { value = all.at(k).value.clone() }
+            }
+            out.push(Found { key: row.key.clone(), primary, value })
+        }
+        if !backwards { at = rows.next(at) }
+    }
+    out
+}
+
+pub fn Store.count_records(s: Store, link: u32, table: u32, from: view str, to: view str) -> u64 {
+    let .Some(d) = s.database_of(link) else { return 0 }
+    let .Some(t) = d.table(table) else { return 0 }
+    let rows = d.rows(t)
+    rows.rank(rows.seek(to)).saturating_sub(rows.rank(rows.seek(from)))
+}
+
+priv fn bytes_of(s: view str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(std.bytes.of_str(s))
+    out
+}

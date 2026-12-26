@@ -1,0 +1,333 @@
+/// The databases of IndexedDB: what they hold, transactions with their undo, and who waits for whom.
+/// The objects that scripts see are in `nt.script`, and so are keys and key paths, which are texts
+/// here. After https://w3c.github.io/IndexedDB/.
+namespace nt.store
+
+pub struct Index { pub id: u32, pub name: str, pub spec: str, pub unique: bool, pub rows: Rows }
+
+/// An object store. The value of a row in an index is the key of the record.
+pub struct Shelf { pub id: u32, pub name: str, pub spec: str, pub next: f64, pub rows: Rows, pub indexes: Vec<Index> }
+
+pub struct Database {
+    pub origin: str
+    pub name: str
+    pub version: f64
+    pub shelves: Vec<Shelf>
+    id: u32
+    /// The last id that a table got.
+    last: u32
+    /// Changed since the last pack.
+    dirty: bool
+}
+
+/// An open connection.
+struct Link {
+    id: u32
+    tab: u32
+    world: u64
+    database: u32
+    /// The version that somebody waits for, until a script takes it, and whether it has heard.
+    asked: Option<f64>
+    told: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum Mode { Read, Write, Upgrade }
+
+enum Undo {
+    Row { table: u32, key: str, old: Option<Row> }
+    Next { shelf: u32, old: f64 }
+}
+
+struct Deal {
+    id: u32
+    link: u32
+    database: u32
+    mode: Mode
+    scope: Vec<u32>
+    undo: Vec<Undo>
+    /// The database before an upgrade, or `None` when it is new.
+    before: Option<Database>
+}
+
+/// Somebody who wants to open or delete a database and must wait.
+struct Wish { id: u32, tab: u32, origin: str, name: str }
+
+/// All that a context has of IndexedDB.
+struct Library {
+    databases: Vec<Database>
+    links: Vec<Link>
+    /// In the order in which they began.
+    deals: Vec<Deal>
+    wishes: Vec<Wish>
+    last: u32
+    /// Databases deleted since the last pack, as origin and name.
+    gone: Vec<(str, str)>
+}
+
+fn Library.new() -> Library { Library { databases: [], links: [], deals: [], wishes: [], last: 0, gone: [] } }
+
+fn Library.next_id(mut l: Library) -> u32 {
+    l.last += 1
+    l.last
+}
+
+fn Library.database(l: Library, id: u32) -> Option<u64> { l.databases.find_index({ d => d.id == id }) }
+fn Library.named(l: Library, origin: view str, name: view str) -> Option<u64> { l.databases.find_index({ d => d.origin == origin && d.name == name }) }
+fn Library.deal(l: Library, id: u32) -> Option<u64> { l.deals.find_index({ d => d.id == id }) }
+fn Library.has_links(l: Library, database: u32) -> bool { l.links.any({ x => x.database == database }) }
+
+@derive(Eq, Show)
+pub enum Opened {
+    Open { link: u32, version: f64 }
+    /// The transaction for the upgrade has begun.
+    Upgrade { link: u32, deal: u32, old: f64, new: f64 }
+    /// Ask again with this number after [[Store.take_wake]].
+    /// `told` once every other connection has heard of it and is still open.
+    Wait { wish: u32, told: bool }
+    /// The database is newer.
+    Older { version: f64 }
+}
+
+@derive(Eq, Show)
+pub enum Dropped {
+    /// The version that it had, or 0 when there was none.
+    Dropped { version: f64 }
+    Wait { wish: u32, told: bool }
+}
+
+/// Opens a database. `version` is 0 for the one it has. `wish` is 0 or what `Wait` said.
+pub fn Store.open_database(mut s: Store, tab: u32, world: u64, origin: view str, name: view str, version: f64, wish: u32) -> Opened {
+    let found = s.library.named(origin, name)
+    let current = if found is .Some(i) { s.library.databases[i].version } else { 0.0 }
+    let wanted = if version == 0.0 { std.num.max(current, 1.0) } else { version }
+    let id = if found is .Some(i) { s.library.databases[i].id } else { 0u32 }
+    let is_first = s.is_first(origin, name, wish)
+    if !is_first || s.library.deals.any({ d => d.database == id && d.mode == .Upgrade }) || wanted > current && id != 0 && s.library.has_links(id) {
+        if is_first && wanted > current { s.ask_to_close(id, wanted) }
+        return .Wait { wish: s.wish(tab, origin, name, wish), told: is_first && s.all_told(id) }
+    }
+    s.end_wish(wish)
+    if wanted < current { return .Older { version: current } }
+    if wanted == current {
+        let link = s.library.next_id()
+        s.library.links.push(Link { id: link, tab, world, database: id, asked: .None, told: false })
+        return .Open { link, version: current }
+    }
+    let before: Option<Database> = .None
+    if found is .Some(i) { before = .Some(copy_database(s.library.databases[i])) } else {
+        id = s.library.next_id()
+        s.library.databases.push(Database { origin: origin.to_owned(), name: name.to_owned(), version: 0.0, shelves: [], id, last: 0, dirty: false })
+    }
+    let link = s.library.next_id()
+    s.library.links.push(Link { id: link, tab, world, database: id, asked: .None, told: false })
+    let deal = s.library.next_id()
+    s.library.deals.push(Deal { id: deal, link, database: id, mode: .Upgrade, scope: [], undo: [], before })
+    if s.library.database(id) is .Some(i) { s.library.databases[i].version = wanted }
+    .Upgrade { link, deal, old: current, new: wanted }
+}
+
+/// Deletes a database. `wish` is as for [[Store.open_database]].
+pub fn Store.delete_database(mut s: Store, tab: u32, origin: view str, name: view str, wish: u32) -> Dropped {
+    let found = s.library.named(origin, name)
+    let is_first = s.is_first(origin, name, wish)
+    let id = if found is .Some(i) { s.library.databases[i].id } else { 0u32 }
+    if !is_first || id != 0 && s.library.has_links(id) {
+        if is_first { s.ask_to_close(id, 0.0) }
+        return .Wait { wish: s.wish(tab, origin, name, wish), told: is_first && s.all_told(id) }
+    }
+    s.end_wish(wish)
+    let .Some(i) = found else { return .Dropped { version: 0.0 } }
+    let version = s.library.databases[i].version
+    let _ = try s.library.databases.remove(i)
+    s.library.gone.push((origin.to_owned(), name.to_owned()))
+    s.version += 1
+    .Dropped { version }
+}
+
+/// Names and versions of an origin's databases, by name. One that is being made isn't there yet.
+pub fn Store.databases(s: Store, origin: view str) -> Vec<(str, f64)> {
+    let all: Vec<(str, f64)> = []
+    for d in s.library.databases {
+        if d.origin == origin && !s.library.deals.any({ x => x.database == d.id && x.mode == .Upgrade && x.before.is_none() }) { all.push((d.name.clone(), d.version)) }
+    }
+    all.sort_by({ a, b => a.0.cmp(b.0) })
+    all
+}
+
+/// Closes a connection. Its transactions are over already.
+pub fn Store.close_link(mut s: Store, link: u32) {
+    s.library.links.retain({ x => x.id != link })
+    s.wake()
+}
+
+/// Connections of a world that should close, with the version that somebody waits for, 0 for deleting.
+/// Each comes once. [[Store.told]] says that it has heard.
+pub fn Store.take_asked(mut s: Store, tab: u32, world: u64) -> Vec<(u32, f64)> {
+    let out: Vec<(u32, f64)> = []
+    for i in 0..s.library.links.len() {
+        let x = s.library.links[i]
+        if x.tab != tab || x.world != world { continue }
+        if x.asked is .Some(version) && version >= 0.0 {
+            out.push((x.id, version))
+            s.library.links[i].asked = .Some(-1.0)
+        }
+    }
+    out
+}
+
+/// The connection has heard that it should close.
+pub fn Store.told(mut s: Store, link: u32) {
+    for i in 0..s.library.links.len() { if s.library.links[i].id == link { s.library.links[i].told = true } }
+    s.wake()
+}
+
+priv fn Store.all_told(s: Store, database: u32) -> bool {
+    !s.library.deals.any({ d => d.database == database && d.mode == .Upgrade }) && s.library.links.all({ x => x.database != database || x.told })
+}
+
+priv fn Store.ask_to_close(mut s: Store, database: u32, version: f64) {
+    let any = false
+    for i in 0..s.library.links.len() {
+        if s.library.links[i].database == database && s.library.links[i].asked.is_none() {
+            s.library.links[i].asked = .Some(version)
+            any = true
+        }
+    }
+    if any { s.wake() }
+}
+
+/// Whether nobody waits longer for this database.
+priv fn Store.is_first(s: Store, origin: view str, name: view str, wish: u32) -> bool {
+    for w in s.library.wishes { if w.origin == origin && w.name == name { return w.id == wish } }
+    true
+}
+
+priv fn Store.wish(mut s: Store, tab: u32, origin: view str, name: view str, wish: u32) -> u32 {
+    if wish != 0 { return wish }
+    let id = s.library.next_id()
+    s.library.wishes.push(Wish { id, tab, origin: origin.to_owned(), name: name.to_owned() })
+    id
+}
+
+priv fn Store.end_wish(mut s: Store, wish: u32) {
+    if wish == 0 { return }
+    s.library.wishes.retain({ w => w.id != wish })
+    s.wake()
+}
+
+// Transactions
+
+/// Begins one on some object stores. It may use them once [[Store.can_start]] says so.
+pub fn Store.begin(mut s: Store, link: u32, mode: Mode, move scope: Vec<u32>) -> u32 {
+    let id = s.library.next_id()
+    let .Some(i) = s.library.links.find_index({ x => x.id == link }) else { return 0 }
+    s.library.deals.push(Deal { id, link, database: s.library.links[i].database, mode, scope: move scope, undo: [], before: .None })
+    id
+}
+
+/// Whether no older transaction stands in the way.
+pub fn Store.can_start(s: Store, deal: u32) -> bool {
+    let .Some(i) = s.library.deal(deal) else { return false }
+    for k in 0..i {
+        if s.library.deals[k].database != s.library.deals[i].database { continue }
+        if s.library.deals[k].mode == .Read && s.library.deals[i].mode == .Read { continue }
+        if s.library.deals[k].scope.any({ x => s.library.deals[i].scope.contains(x) }) { return false }
+    }
+    true
+}
+
+/// Ends a transaction, and undoes everything unless it is to be kept.
+pub fn Store.end(mut s: Store, deal: u32, keep: bool) {
+    let .Some(i) = s.library.deal(deal) else { return }
+    let .Ok(d) = try s.library.deals.remove(i) else { return }
+    let Deal { database, mode, undo, before, .. } = move d
+    if s.library.database(database) is .Some(at) {
+        if keep {
+            if mode == .Upgrade || !undo.is_empty() {
+                s.library.databases[at].dirty = true
+                s.version += 1
+            }
+        } else if mode == .Upgrade {
+            match move before {
+                .Some(old) => { s.library.databases[at] = move old }
+                .None => { let _ = try s.library.databases.remove(at) }
+            }
+        } else {
+            while undo.try_pop() is .Some(u) { s.library.databases[at].undo(move u) }
+        }
+    }
+    s.wake()
+}
+
+fn Database.undo(mut d: Database, move u: Undo) {
+    match move u {
+        .Next { shelf, old } => { if d.shelf(shelf) is .Some(i) { d.shelves[i].next = old } }
+        .Row { table, key, old } => {
+            let .Some(t) = d.table(table) else { return }
+            match move old {
+                .Some(row) => { let _ = d.put_row(t, move row) }
+                .None => { let _ = d.take_row(t, key) }
+            }
+        }
+    }
+}
+
+/// The page or the document of the tab is gone.
+fn Store.drop_links(mut s: Store, tab: u32) {
+    let links = [x.id for x in s.library.links if x.tab == tab]
+    let wishes = s.library.wishes.len()
+    s.library.wishes.retain({ w => w.tab != tab })
+    if links.is_empty() && wishes == s.library.wishes.len() { return }
+    for id in [d.id for d in s.library.deals if links.contains(d.link)] { s.end(id, false) }
+    s.library.links.retain({ x => x.tab != tab })
+    s.wake()
+}
+
+// Tables
+
+/// An object store, or one of its indexes.
+@derive(Copy, Eq)
+struct Table { shelf: u64, index: Option<u64> }
+
+fn Database.table(d: Database, id: u32) -> Option<Table> {
+    for i in 0..d.shelves.len() {
+        if d.shelves[i].id == id { return .Some(Table { shelf: i, index: .None }) }
+        for k in 0..d.shelves[i].indexes.len() { if d.shelves[i].indexes[k].id == id { return .Some(Table { shelf: i, index: .Some(k) }) } }
+    }
+    .None
+}
+
+fn Database.shelf(d: Database, id: u32) -> Option<u64> { d.shelves.find_index({ x => x.id == id }) }
+
+fn Database.rows(d: Database, t: Table) -> view Rows from { d } {
+    match t.index { .Some(k) => d.shelves[t.shelf].indexes[k].rows, .None => d.shelves[t.shelf].rows }
+}
+
+fn Database.put_row(mut d: Database, t: Table, move row: Row) -> Option<Row> {
+    match t.index { .Some(k) => d.shelves[t.shelf].indexes[k].rows.put(move row), .None => d.shelves[t.shelf].rows.put(move row) }
+}
+
+fn Database.take_row(mut d: Database, t: Table, key: view str) -> Option<Row> {
+    match t.index { .Some(k) => d.shelves[t.shelf].indexes[k].rows.remove(key), .None => d.shelves[t.shelf].rows.remove(key) }
+}
+
+fn copy_rows(r: Rows) -> Rows {
+    let out = Rows.new()
+    let s = r.seek("")
+    while !r.is_end(s) {
+        let _ = out.put(copy_row(r.at(s)))
+        s = r.next(s)
+    }
+    out
+}
+
+fn copy_database(d: Database) -> Database {
+    let shelves: Vec<Shelf> = []
+    for x in d.shelves {
+        let indexes: Vec<Index> = []
+        for y in x.indexes { indexes.push(Index { id: y.id, name: y.name.clone(), spec: y.spec.clone(), unique: y.unique, rows: copy_rows(y.rows) }) }
+        shelves.push(Shelf { id: x.id, name: x.name.clone(), spec: x.spec.clone(), next: x.next, rows: copy_rows(x.rows), indexes })
+    }
+    Database { origin: d.origin.clone(), name: d.name.clone(), version: d.version, shelves, id: d.id, last: d.last, dirty: d.dirty }
+}
