@@ -10,10 +10,10 @@ needs_mac() { ! git diff --quiet "origin/main...$1" -- "${mac_paths[@]}"; }
 changes_queue() { ! git diff --quiet "origin/main...$1" -- .github tools/merge.sh; }
 # own_change COMMIT CONTEXT: what the branch itself changes in mac_paths up to a commit, with that many
 # unchanged lines around each change. It leaves out line numbers, which move when main changes the same
-# file, and keeps the name of the function that git prints next to them.
+# file. Without unchanged lines, it keeps the name of the function that git prints next to the numbers.
 own_change() {
   git diff --no-ext-diff --no-color --binary -U"$2" "origin/main...$1" -- "${mac_paths[@]}" \
-    | sed -E '/^index /d; s/^@@ [^@]* @@/@@/'
+    | if [ "$2" = 0 ]; then sed -E '/^index /d; s/^@@ [^@]* @@/@@/'; else sed '/^index /d; s/^@@ .*/@@/'; fi
 }
 # same_change MAC HEAD: whether the branch's own change to mac_paths is the same at both commits.
 same_change() {
