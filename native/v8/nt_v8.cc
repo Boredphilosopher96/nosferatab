@@ -372,15 +372,36 @@ class Text {
   const uint8_t *data() const { return reinterpret_cast<const uint8_t *>(data_); }
   size_t size() const { return size_; }
   void add(v8::Isolate *iso, Local<v8::String> s, nt_v8_arg &a) {
-    size_t n = s->Utf8Length(iso);
-    if (n > cap_ - size_) grow(n);
     a.kind = NT_V8_TEXT;
     a.at = uint32_t(size_);
+    if (s->IsOneByte() && add_ascii(iso, s)) {
+      a.len = uint32_t(size_) - a.at;
+      return;
+    }
+    size_t n = s->Utf8Length(iso);
+    if (n > cap_ - size_) grow(n);
     a.len = uint32_t(s->WriteUtf8(iso, data_ + size_, n, v8::String::WriteFlags::kReplaceInvalidUtf8));
     size_ += a.len;
   }
 
  private:
+  // Nearly all text is ASCII, which is its own UTF-8: one pass copies and checks it.
+  bool add_ascii(v8::Isolate *iso, Local<v8::String> s) {
+    v8::String::ValueView from(iso, s);
+    if (!from.is_one_byte()) return false;
+    size_t n = from.length();
+    if (n > cap_ - size_) grow(n);
+    const uint8_t *chars = from.data8();
+    char *to = data_ + size_;
+    uint8_t any = 0;
+    for (size_t i = 0; i < n; i++) {
+      to[i] = char(chars[i]);
+      any |= chars[i];
+    }
+    if (any & 0x80) return false;
+    size_ += n;
+    return true;
+  }
   void grow(size_t n) {
     size_t cap = std::max(cap_ * 2, size_ + n);
     if (cap > UINT32_MAX) nt_die("the text of one call is too long");
