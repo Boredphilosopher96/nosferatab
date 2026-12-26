@@ -79,6 +79,9 @@ pub struct History {
     priv back: Back
     /// The parser runs, and no script.
     priv parsing: bool
+    /// The document put the window back once. Until then Blink also scrolls to the fragment on the way
+    /// back, which can move the focus. `did_restore_from_history`.
+    priv has_restored: bool
     priv wanted: Option<Navigation>
     /// Entries of other documents.
     priv before: u64
@@ -96,7 +99,7 @@ pub struct History {
     pub shown: bool
 }
 
-pub fn History.new() -> History { History { entries: [], at: 0, scroll: .None, frames: [], back: .No, parsing: false, wanted: .None, before: 0, after: 0, steps: [], step: 0, heading: .None, leaving: .No, revealed: false, shown: false } }
+pub fn History.new() -> History { History { entries: [], at: 0, scroll: .None, has_restored: false, frames: [], back: .No, parsing: false, wanted: .None, before: 0, after: 0, steps: [], step: 0, heading: .None, leaving: .No, revealed: false, shown: false } }
 
 /// The document that the page wants to be replaced by, once.
 pub fn take_navigation(h: Host) -> Option<Navigation> {
@@ -152,7 +155,7 @@ priv fn ancestor_origins(h: Host) -> Vec<str> {
     let out: Vec<str> = []
     let at = h
     while !is_detached(h) && around(at) is .Some(a) {
-        out.push(a.host.page.with({ mut p => shown_origin(p) }) ?? "null")
+        out.push(a.host.page.with({ mut p => shown_origin(p.asker()) }) ?? "null")
         at = a.host
     }
     out
@@ -256,6 +259,14 @@ priv fn with_part(u: nt.net.Url, op: u32, value: view str) -> Option<nt.net.Url>
         _ => { return nt.net.Url.parse(value, .Some(u.clone())) }
     }
     u.with(part, value)
+}
+
+/// The same for `a`, `area` and `URL`, where an empty query or fragment leaves no lone mark behind.
+/// core/url/dom_url_utils.cc.
+priv fn with_link_part(u: nt.net.Url, op: u32, value: view str) -> Option<nt.net.Url> {
+    if op == HASH && value.is_empty() { return .Some(nt.net.Url { fragment: "", ..u.clone() }) }
+    if op == SEARCH && (value.is_empty() || value == "?") { return .Some(nt.net.Url { query: "", ..u.clone() }) }
+    with_part(u, op, value)
 }
 
 priv fn location_call(c: Call, args: [Arg], text: view str) needs { nt.paint.Raster, Js, nt.text.Shaper } {
@@ -387,7 +398,7 @@ fn follow_as(h: Host, move to: nt.net.Url, replaces: bool, policy: Option<nt.net
     let old = record(h, move to, Value { raw: 0 }, [], replaces || same || is_first_document(h) || !is_link && is_early(h))
     drop_states(old)
     fire_pop_state(h)
-    go_to_fragment(h)
+    go_to_fragment(h, true)
     if !same { queue(h, .Web { job: .HashChange { from: from.href(), to: new_hash } }) }
 }
 
@@ -475,53 +486,6 @@ priv fn show_url(h: Host, to: nt.net.Url) {
     }
 }
 
-/// Shows the element that the fragment names. After Blink's FragmentAnchor and
-/// ElementFragmentAnchor.
-fn go_to_fragment(h: Host) needs { nt.text.Shaper } {
-    let found = set_target(h)
-    let _ = h.page.with() { mut p =>
-        if p.connected(found) is .Some(n) {
-            p.input.start = found
-            p.bring_to(.Paint)
-            let (x, y) = p.rules_for(n, .Start, .Nearest)
-            let _ = p.reveal(n, x, y, false, false)
-        } else if p.url.fragment.len() <= 1 || p.url.fragment.eq_ignore_ascii_case("#top") {
-            let _ = p.scroll_to(nt.dom.ROOT, .None, .Some(0.0))
-        }
-    }
-}
-
-/// The first `a` element of that name, for documents from before ids.
-priv fn anchor_named(p: nt.page.Page, name: view str) -> nt.base.NodeId {
-    let at = nt.dom.ROOT
-    while !at.is_none() {
-        if p.doc.node(at).name == nt.base.names.A && p.doc.attr(at, nt.base.names.NAME) == .Some(name) { return at }
-        at = p.doc.next_in(at, nt.dom.ROOT)
-    }
-    nt.base.NodeId.none()
-}
-
-/// `:target` follows the fragment. Answers with the element.
-priv fn set_target(h: Host) -> nt.base.NodeRef {
-    h.page.with() { mut p =>
-        let n = nt.base.NodeId.none()
-        if p.url.fragment.len() > 1 {
-            let raw = p.url.fragment[1..].clone()
-            n = element_by_id(mut p, nt.dom.ROOT, raw)
-            if n.is_none() { n = anchor_named(p, raw) }
-            if n.is_none() {
-                let plain = ""
-                std.enc.push_percent_decode_lossy(mut plain, raw)
-                n = element_by_id(mut p, nt.dom.ROOT, plain)
-                if n.is_none() { n = anchor_named(p, plain) }
-            }
-        }
-        if n != p.states.target { p.set_states({ mut s => s.target = n }) }
-        p.expand_details(n)
-        if n.is_none() { no_node() } else { p.doc.handle(n) }
-    } ?? no_node()
-}
-
 /// CanChangeToUrlForHistoryApi of core/frame/history_util.cc.
 priv fn may_show(from: nt.net.Url, to: nt.net.Url) -> bool {
     if from.scheme != to.scheme || from.host != to.host || from.port != to.port || from.credentials != to.credentials { return false }
@@ -574,15 +538,14 @@ priv fn traverse_own(h: Host, delta: i64) -> bool needs { Js, nt.text.Shaper } {
         // Going back wins over a document that was asked for before.
         if w.history.wanted is .Some(n) { if n.delta == 0 { w.history.wanted = .None } }
         let e = w.history.entries[w.history.at]
-        Option.Some((e.url.clone(), e.x, e.y))
+        Option.Some((e.url.clone(), e.x, e.y, std.mem.replace(mut w.history.has_restored, true)))
     }
-    let .Some(.Some((url, x, y))) = to else { return false }
+    let .Some(.Some((url, x, y, has_restored))) = to else { return false }
     show_url(h, url)
     fire_pop_state(h)
-    let _ = set_target(h)
-    if !scrolls_by_hand(h) {
-        let _ = h.page.with({ mut p => p.scroll_to(nt.dom.ROOT, .Some(x), .Some(y)) })
-    }
+    let restores = !scrolls_by_hand(h)
+    go_to_fragment(h, restores && !has_restored)
+    if restores { let _ = h.page.with({ mut p => p.restore_window(x, y) }) }
     if from.fragment != url.fragment && from.without_fragment() == url.without_fragment() { fire_hash_change(h, from.href(), url.href()) }
     true
 }

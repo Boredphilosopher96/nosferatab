@@ -12,11 +12,16 @@
 | Live updates that change 40 rows and add a point | fetch |
 | Charts that follow their box, and charts that wait until they come near the window | ResizeObserver, IntersectionObserver |
 | Sums away from the page's thread | a web worker |
+| A range of dates in a calendar, a filter with a search, menus, a slider, a dialog with tabs | Radix, react-day-picker |
+| SVG charts with tooltips and a brush | Recharts |
+| Columns to drag wider and into another order, pinned and hidden ones | TanStack Table, dnd-kit |
+| A small window and a page for the printer | media queries |
 
 The data is made up, and the same on every run.
 
 ```sh
 node harness/perf/dashboard/drive.mjs --browser out/nosferatab            # all steps, about 2 minutes
+node harness/perf/dashboard/drive.mjs --browser out/nosferatab --steps analysis --rows 5000 # calendar, filters, dragging, print
 node harness/perf/dashboard/drive.mjs --browser out/nosferatab --rows 5000 --only 7
 node harness/perf/dashboard/drive.mjs --browser out/nosferatab --soak 100 # memory over 100 more rounds
 ```
@@ -28,10 +33,5 @@ memory of all processes. `harness/out/dashboard` holds the pictures, the pixels 
 
 - `--no-worker` does the sums on the page's thread.
 - `--motion` lets charts animate. Then a step can also differ because it was seen at another moment.
-
-**What does a recording cost on it?** `node harness/perf/dashboard/film.mjs --browser out/nosferatab` runs nine steps
-over MCP, with and without a recording, and prints time, CPU time and peak memory of both. Only macOS records in
-hardware, so only its figures count. `--dpr 2` records at twice the size, `--pause 30`
-waits 30 ms between two calls, as an agent that thinks does, and `--keep FILE` keeps the video.
 
 To look at it by hand: `npm ci && node build.mjs && node server.mjs 8123` in this folder.
