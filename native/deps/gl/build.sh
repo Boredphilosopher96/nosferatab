@@ -97,7 +97,7 @@ cat > made/angle_commit.h <<E2
 E2
 printf '#define ANGLE_PROGRAM_VERSION "%s"\n#define ANGLE_PROGRAM_VERSION_HASH_SIZE 12\n' "${angle:0:12}" > made/ANGLEShaderProgramVersion.h
 python3 "$here/files.py" "$dir/src/angle" "$dir/src" "$dir/made" $system "$cxx"
-ninja -f made/build.ninja "$dir/made/objects" > angle.log || { grep -A5 -E 'error|FAILED' angle.log | head -60; exit 1; }
+ninja -k 0 -f made/build.ninja "$dir/made/objects" > angle.log || { grep -A5 -E 'error|FAILED' angle.log | head -60; exit 1; }
 
 if [ $system = macos ]; then
   echo _nt_angle_find > shown
