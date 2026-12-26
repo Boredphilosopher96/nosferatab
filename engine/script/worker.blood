@@ -165,92 +165,86 @@ priv fn worker_call(c: Call, args: [Arg], text: view str) needs { nt.paint.Raste
             if with_duty(c.host, { mut d => d.is_module }) == .Some(true) {
                 return Js.throw_type("Failed to execute 'importScripts' on 'WorkerGlobalScope': Module scripts don't support importScripts().")
             }
-            for i in 1..args.len() { if !import_script(c, arg_text(args, i, text)) { return } }
+            import_script(c, arg_text(args, 1, text), arg(args, 2).number.to_u32())
         }
         _ => Js.throw_type("Illegal invocation")
     }
 }
 
-/// Loads one script while the worker waits, and runs it. False after throwing.
-priv fn import_script(c: Call, word: view str) -> bool needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper } {
+/// Loads one script while the worker waits, and runs it. While the answer isn't here, it returns the number of
+/// the request, and wants to be called again with that: a driver may have to decide in between, see
+/// [[held_request]].
+priv fn import_script(c: Call, word: view str, waits_for: u32) needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper } {
     let base = c.host.page.with({ mut p => p.base_url.clone() }) ?? nt.net.Url.blank()
     let .Some(url) = nt.net.Url.parse(word, .Some(base)) else {
-        Js.throw_dom("SyntaxError", "The URL '$word' is invalid.")
-        return false
+        return Js.throw_dom("SyntaxError", "The URL '$word' is invalid.")
     }
     let href = url.href()
     let crew = crew_of(c.host)
-    let kept: Option<str> = if crew != 0 { kept_script(c.host, crew, href) } else { Option.None }
-    if crew != 0 && kept.is_none() && !can_import(c.host, crew) {
-        Js.throw_dom("NetworkError", "The script at '$href' failed to load.")
-        return false
+    if waits_for == 0 {
+        let kept: Option<str> = if crew != 0 { kept_script(c.host, crew, href) } else { Option.None }
+        if crew != 0 && kept.is_none() && !can_import(c.host, crew) {
+            return Js.throw_dom("NetworkError", "The script at '$href' failed to load.")
+        }
+        if kept is .Some(code) { return run_import(c, code, url) }
+        let id = c.host.page.with({ mut p => p.request(href, .Script, p.doc.handle(nt.dom.ROOT)) }) ?? nt.net.RequestId { raw: 0 }
+        if id.raw != 0 { return Js.ret_number(id.raw.to_f64()) }
+        return Js.throw_dom("NetworkError", "The script at '$href' failed to load.")
     }
-    if kept is .Some(code) { return run_import(c, code, url) }
-    let id = c.host.page.with({ mut p => p.request(href, .Script, p.doc.handle(nt.dom.ROOT)) }) ?? nt.net.RequestId { raw: 0 }
+    let id = nt.net.RequestId { raw: waits_for }
     let source: Option<str> = .None
     let came_from: Option<nt.net.Head> = .None
     Js.hold(true)
     // Answers to other requests stay where they are, for the event loop.
-    while true {
-        let found = c.host.page.with() { mut p =>
-            let answer: Option<Option<str>> = .None
-            let kept: Vec<nt.page.Task> = []
-            for t in move std.mem.take(mut p.later) {
-                match move t {
-                    .Loaded { id: got, node, head, bytes, ok } => {
-                        if got == id {
-                            if head is .Some(x) { came_from = .Some(x) }
-                            answer = .Some(if ok { .Some(script_text(bytes)) } else { .None })
-                        } else { kept.push(.Loaded { id: got, node, head, bytes, ok }) }
-                    }
-                    other => kept.push(other)
+    let found = c.host.page.with() { mut p =>
+        let answer: Option<Option<str>> = .None
+        let kept: Vec<nt.page.Task> = []
+        for t in move std.mem.take(mut p.later) {
+            match move t {
+                .Loaded { id: got, node, head, bytes, ok } => {
+                    if got == id {
+                        if head is .Some(x) { came_from = .Some(x) }
+                        answer = .Some(if ok { .Some(script_text(bytes)) } else { .None })
+                    } else { kept.push(.Loaded { id: got, node, head, bytes, ok }) }
                 }
+                other => kept.push(other)
             }
-            p.later = move kept
-            if answer.is_none() {
-                // The page can close meanwhile, and no answer comes any more.
-                if p.network().with({ mut _ => true }).is_none() { return Option.Some(Option.None<str>) }
-                let _ = p.wait(IMPORT_STEP)
-            }
-            answer
         }
-        let .Some(answer) = found else { break }
-        if answer is .Some(text) {
-            source = text
-            break
+        p.later = move kept
+        if answer.is_none() {
+            // The page can close meanwhile, and no answer comes any more.
+            if p.network().with({ mut _ => true }).is_none() { return Option.Some(Option.None<str>) }
+            let _ = p.wait(IMPORT_STEP)
         }
+        answer
     }
     Js.hold(false)
+    if found is .Some(.None) { return Js.ret_number(id.raw.to_f64()) }
+    if found is .Some(.Some(answer)) { source = answer }
     // Blink's allowed_by_nosniff.cc is stricter here than with script elements.
     if came_from is .Some(head) && url.is_http() && !nt.page.is_script_type(head.mime()) { source = .None }
     let .Some(code) = source else {
-        Js.throw_dom("NetworkError", "The script at '$href' failed to load.")
-        return false
+        return Js.throw_dom("NetworkError", "The script at '$href' failed to load.")
     }
     if crew != 0 { keep_script(c.host, crew, href, code) }
     if came_from is .Some(head) { let _ = c.host.realm({ mut r => r.modules.note_base(href, head) }) }
     run_import(c, code, url)
 }
 
-priv fn run_import(c: Call, code: view str, url: nt.net.Url) -> bool needs { Js } {
+priv fn run_import(c: Call, code: view str, url: nt.net.Url) needs { Js } {
     let href = url.href()
     match try Js.run(c.world, code, url.shown(), 1) {
-        .Ok(v) => {
-            Js.drop_value(v)
-            true
-        }
+        .Ok(v) => Js.drop_value(v)
         .Err(e) => {
             if e.message != TERMINATED && c.host.realm({ mut r => r.modules.is_foreign(href) }) == .Some(true) {
                 // What it threw could tell the worker what a stranger knows.
                 Js.drop_value(e.value)
-                Js.throw_dom("NetworkError", "The script at '$href' failed to load.")
-                return false
+                return Js.throw_dom("NetworkError", "The script at '$href' failed to load.")
             }
             place_error(c.host, mut e)
             let slot = Option.Some(("Uncaught ${e.message}\n${e.stack}", Failure { message: "", url: e.url.clone(), line: e.line, column: e.column }))
             let _ = with_duty(c.host, { mut d => d.import_failure = std.mem.replace(mut slot, .None) })
             rethrow(move e)
-            false
         }
     }
 }
@@ -898,7 +892,9 @@ priv const WORKER_SETUP: str = r#"((poster, closer, importer, name, gone, inside
     named(what, () => poster(message, options));
   }, close() { closer(); }, importScripts() {
     const urls = [...arguments].map(String);
-    named("'importScripts' on 'WorkerGlobalScope'", () => importer(...urls));
+    named("'importScripts' on 'WorkerGlobalScope'", () => {
+      for (let i = 0; i < urls.length; i++) for (let id = 0; id = importer(urls[i], id););
+    });
   } };
   put(globalThis, 'postMessage', fresh.postMessage);
   put(globalThis, 'close', fresh.close);
