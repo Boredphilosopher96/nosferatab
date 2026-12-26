@@ -287,8 +287,8 @@ cell at a time.
 - The driver asks for a frame after a turn that changed the page, at most `fps` times a second of the
   page's own clock, and once for the last state. Frames carry that clock's time, so a page that rests
   costs nothing and a video under virtual time plays at the right speed.
-- Encoding is asynchronous. Changed strips may wait for it up to 3 MB, which also covers
-  the 0.1 s that the encoder takes to start. If more would wait, the next frame is skipped and counted, and the
+- Encoding is asynchronous. Changed strips wait for it packed: a block that equals the row above is
+  only marked. Up to 3 MB may wait, or 12 MB while the encoder starts, which takes 0.1 to 0.3 s. If more would wait, the next frame is skipped and counted, and the
   page never waits.
 - In virtual time no frame is skipped. The page's clock stands still until there is room for the frame.
 - A contact sheet is made from the video's own frames while recording, by averaging only the strips that

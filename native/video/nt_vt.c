@@ -10,9 +10,11 @@
 #include <stdlib.h>
 #include <string.h>
 
-// What changed may wait for the encoder up to this many bytes: two whole pictures at 1280x720, or some
-// thirty small changes. So starting a recording holds nothing up, though the encoder needs about 0.1 s.
+// What changed may wait for the encoder up to this many bytes, packed. That is a hundred changes or more of a
+// usual page, or two photos of 1280x720.
 #define MAX_HELD (3u << 20)
+// The same while the encoder starts, which takes 0.1 to 0.3 s. The page must not wait for that.
+#define MAX_HELD_AT_START (12u << 20)
 // Pictures the encoder may work on at once. It would take more and gain nothing from them.
 #define MAX_INSIDE 2
 #define TICKS 90000
@@ -198,14 +200,70 @@ static void copy_rows(uint8_t *to, size_t to_stride, const uint8_t *from, size_t
     for (size_t y = 0; y < rows; y++) memcpy(to + y * to_stride, from + y * from_stride, width);
 }
 
-// The changed strips of one picture, one after the other.
+// The changed strips of one picture, packed: most of a page looks like the row above, and those parts are only
+// marked. Per row of a strip there is a bit for each BLOCK bytes, set when they differ from the row above. The
+// first row of each plane in a strip differs always.
+#define BLOCK 16
 typedef struct {
+    // Everything after this struct.
     size_t size;
     uint64_t at;
     uint32_t strip_rows, strips;
-    // First a byte per strip that says whether it is here, then the strips.
+    // First a byte per strip that says whether it is here, then the marks of all rows, then the blocks they stand for.
     uint8_t bytes[];
 } patch;
+
+static size_t marks_of(size_t width) { return ((width + BLOCK - 1) / BLOCK + 7) / 8; }
+
+// Marks the blocks of one plane that differ from the row above, and answers their bytes. `marks` is zero before.
+static size_t mark_plane(const uint8_t *from, size_t width, size_t rows, uint8_t *marks) {
+    size_t line = marks_of(width), whole = width / BLOCK, rest = width % BLOCK, size = 0;
+    for (size_t y = 0; y < rows; y++, from += width, marks += line) {
+        for (size_t i = 0; i < whole; i++) {
+            const uint8_t *b = from + i * BLOCK;
+            if (y > 0 && memcmp(b, b - width, BLOCK) == 0) continue;
+            marks[i / 8] |= (uint8_t)(1u << i % 8);
+            size += BLOCK;
+        }
+        const uint8_t *b = from + whole * BLOCK;
+        if (rest && (y == 0 || memcmp(b, b - width, rest) != 0)) {
+            marks[whole / 8] |= (uint8_t)(1u << whole % 8);
+            size += rest;
+        }
+    }
+    return size;
+}
+
+// Copies the marked blocks of one plane one after the other, and answers where the next one goes.
+static uint8_t *pack_plane(const uint8_t *from, size_t width, size_t rows, const uint8_t *marks, uint8_t *to) {
+    size_t line = marks_of(width);
+    for (size_t y = 0; y < rows; y++, from += width, marks += line) {
+        for (size_t k = 0; k < line; k++) {
+            for (uint32_t bits = marks[k]; bits; bits &= bits - 1) {
+                size_t at = (k * 8 + (size_t)__builtin_ctz(bits)) * BLOCK, n = width - at < BLOCK ? width - at : BLOCK;
+                memcpy(to, from + at, n);
+                to += n;
+            }
+        }
+    }
+    return to;
+}
+
+// The reverse, into rows `stride` apart.
+static const uint8_t *unpack_plane(uint8_t *to, size_t stride, size_t width, size_t rows, const uint8_t *marks, const uint8_t *from) {
+    size_t line = marks_of(width);
+    for (size_t y = 0; y < rows; y++, to += stride, marks += line) {
+        if (y > 0) memcpy(to, to - stride, width);
+        for (size_t k = 0; k < line; k++) {
+            for (uint32_t bits = marks[k]; bits; bits &= bits - 1) {
+                size_t at = (k * 8 + (size_t)__builtin_ctz(bits)) * BLOCK, n = width - at < BLOCK ? width - at : BLOCK;
+                memcpy(to + at, from, n);
+                from += n;
+            }
+        }
+    }
+    return from;
+}
 
 static size_t rows_of(const encoder *e, uint32_t strip_rows, uint32_t k) {
     size_t left = e->height - (size_t)k * strip_rows;
@@ -232,7 +290,8 @@ static CVPixelBufferRef assemble(encoder *e, const patch *p) {
         CVPixelBufferRelease(next);
         return NULL;
     }
-    const uint8_t *strip = p->bytes + p->strips;
+    const uint8_t *marks = p->bytes + p->strips, *blocks = marks;
+    for (uint32_t k = 0; k < p->strips; k++) if (p->bytes[k]) blocks += marks_of(e->width) * rows_of(e, p->strip_rows, k) * 3 / 2;
     for (uint32_t k = 0; k < p->strips; k++) {
         size_t rows = rows_of(e, p->strip_rows, k);
         for (int plane = 0; plane < 2; plane++) {
@@ -240,8 +299,8 @@ static CVPixelBufferRef assemble(encoder *e, const patch *p) {
             size_t at = (size_t)k * p->strip_rows / (plane ? 2 : 1);
             uint8_t *to = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(next, plane) + at * stride;
             if (p->bytes[k]) {
-                copy_rows(to, stride, strip, e->width, e->width, n);
-                strip += e->width * n;
+                blocks = unpack_plane(to, stride, e->width, n, marks, blocks);
+                marks += marks_of(e->width) * n;
             } else if (last) {
                 size_t from = CVPixelBufferGetBytesPerRowOfPlane(last, plane);
                 copy_rows(to, stride, (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(last, plane) + at * from, from, e->width, n);
@@ -286,30 +345,46 @@ int32_t nt_vt_submit(uint64_t h, const uint8_t *planes, size_t len, const uint8_
     encoder *e = of(h);
     size_t w = e->width;
     if (len != w * e->height * 3 / 2 || strip_rows == 0 || (strip_rows & 1) || strips != (e->height + strip_rows - 1) / strip_rows) return 0;
-    size_t size = 0;
-    for (uint32_t k = 0; k < strips; k++) if (changed[k]) size += w * rows_of(e, strip_rows, k) * 3 / 2;
+    size_t line = marks_of(w), rows = 0;
+    for (uint32_t k = 0; k < strips; k++) if (changed[k]) rows += rows_of(e, strip_rows, k) * 3 / 2;
+    uint8_t *marks = calloc(rows ? rows : 1, line);
+    if (!marks) return 0;
+    size_t size = strips + rows * line;
+    uint8_t *m = marks;
+    for (uint32_t k = 0; k < strips; k++) {
+        if (!changed[k]) continue;
+        size_t n = rows_of(e, strip_rows, k);
+        const uint8_t *from = planes + (size_t)k * w * strip_rows * 3 / 2;
+        size += mark_plane(from, w, n, m) + mark_plane(from + w * n, w, n / 2, m + line * n);
+        m += line * (n * 3 / 2);
+    }
     pthread_mutex_lock(&e->lock);
     // One is always taken, however large it is.
-    int full = e->broken || (e->held > 0 && e->held + size > MAX_HELD);
+    int full = e->broken || (e->held > 0 && e->held + size > (e->started ? MAX_HELD : MAX_HELD_AT_START));
     if (!full) {
         e->waiting++;
         e->held += size;
     }
     pthread_mutex_unlock(&e->lock);
-    if (full) return 0;
-    patch *p = malloc(sizeof(patch) + strips + size);
+    patch *p = full ? NULL : malloc(sizeof(patch) + size);
     if (!p) {
-        settle(e, NULL, 1, 0);
+        free(marks);
+        if (!full) settle(e, NULL, 1, 0);
         return 0;
     }
     *p = (patch){ .size = size, .at = at, .strip_rows = strip_rows, .strips = (uint32_t)strips };
-    uint8_t *to = p->bytes + strips;
+    memcpy(p->bytes + strips, marks, rows * line);
+    free(marks);
+    m = p->bytes + strips;
+    uint8_t *to = m + rows * line;
     for (uint32_t k = 0; k < strips; k++) {
         p->bytes[k] = changed[k] != 0;
         if (!changed[k]) continue;
-        size_t n = w * rows_of(e, strip_rows, k) * 3 / 2;
-        memcpy(to, planes + (size_t)k * w * strip_rows * 3 / 2, n);
-        to += n;
+        size_t n = rows_of(e, strip_rows, k);
+        const uint8_t *from = planes + (size_t)k * w * strip_rows * 3 / 2;
+        to = pack_plane(from, w, n, m, to);
+        to = pack_plane(from + w * n, w, n / 2, m + line * n, to);
+        m += line * (n * 3 / 2);
     }
     dispatch_async(e->queue, ^{ encode(e, p); });
     return 1;
