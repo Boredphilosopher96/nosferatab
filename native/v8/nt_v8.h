@@ -298,6 +298,8 @@ NT_API nt_v8_val nt_v8_clone_maker(nt_v8_rt *, uint32_t world);
 NT_API int32_t nt_v8_buffer(nt_v8_rt *, nt_v8_val, nt_v8_text *out);
 /* Copies to the start of such a value. Returns 0 when it is none or is too small. */
 NT_API int32_t nt_v8_write_bytes(nt_v8_rt *, nt_v8_val, const uint8_t *bytes, size_t len);
+// 0 for what is no view, 1 for one of shared memory, then in the order of view_name in engine.blood.
+int32_t nt_v8_view_kind(nt_v8_rt *rt, nt_v8_val value);
 /* A new Uint8Array. */
 NT_API nt_v8_val nt_v8_from_bytes(nt_v8_rt *, uint32_t world, const uint8_t *bytes, size_t len);
 
