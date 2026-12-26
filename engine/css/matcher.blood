@@ -27,13 +27,18 @@ pub struct Matcher {
     priv part: nt.base.Atom
     priv depth: u32
     priv fuel: u32
-    /// What [[fuel]] was at the start of the question, and what costly questions may still use together.
+    /// What `fuel` was when the question began, and what is left for all questions beyond [[FREE_FUEL]] each.
     priv given: u32
     priv spare: u32
+    /// Siblings that [[position_of]] looked at, for tests.
+    pub looked: u64
     /// 16 entries, or none yet.
     priv nth: Vec<NthEntry>
-    /// 256 entries, or none yet.
+    /// The same for questions that took a long walk, which must not push each other out.
+    priv long: std.SecureMap<LongKey, NthEntry>
+    /// 256 entries, or none yet. Grows when answers push each other out.
     priv memo: Vec<Memo>
+    priv evicted: u64
     priv radios: RadioGroups
     /// The element that a scoped rule was last asked about, after its ancestors from the top.
     priv line: Vec<nt.base.NodeId>
@@ -57,19 +62,31 @@ priv struct Scope {
 @derive(Copy)
 priv struct ScopeLevel { node: nt.base.NodeId, from: u32, to: u32 }
 
-/// How deep [[match_from]] may recurse, and how often it may run for one question. `&` lets a short
-/// sheet name a selector of exponential size.
+/// How deep [[match_from]] may recurse, and how often it may run for one question.
 priv const MAX_MATCH_DEPTH: u32 = 1024
 priv const MAX_FUEL: u32 = 1 << 22
-/// What every question may use, and how much more the questions to one matcher may use together. So a
-/// page can't hang the browser with many elements that each ask for just less than too much.
-priv const FREE_FUEL: u32 = 1 << 12
-priv const SPARE_FUEL: u32 = 1 << 23
+/// What each question may use in any case, and what all questions to one matcher may use beyond that. A
+/// matcher lives for one pass over the page, so a page can't multiply the limit by its elements and rules.
+priv const FREE_FUEL: u32 = 1 << 14
+priv const SPARE_FUEL: u32 = 1 << 26
+
+/// Walks past more siblings than this are worth an entry in `Matcher.long`.
+priv const LONG_WALK: u32 = 16
+priv const MAX_LONG: u64 = 1 << 18
+priv const MAX_MEMO: u64 = 1 << 16
 
 /// The position of the last element asked about, by parent and question. The next question is
 /// mostly about its next sibling.
 @derive(Copy)
 priv struct NthEntry { tree: nt.base.NodeId, parent: nt.base.NodeId, node: nt.base.NodeId, scope: nt.base.NodeId, question: u64, index: u32 }
+
+/// The parent and the scope, then the question.
+@derive(Copy, Eq)
+priv struct LongKey { place: u64, question: u64 }
+
+impl std.SipHash for LongKey {
+    fn sip_hash(x: LongKey, key: std.crypto.SipKey) -> u64 { std.SipHash.sip_hash(x.question ^ std.SipHash.sip_hash(x.place, key), key) }
+}
 
 @derive(Copy, Eq)
 priv enum About { Nothing, Has, Parent }
@@ -87,7 +104,7 @@ pub fn Matcher.new(doc: view nt.dom.Doc, names: view nt.base.Atoms, states: view
     let none = nt.base.NodeId.none()
     Matcher {
         doc, names, states, quirks, scope: none, owner: none, gave_up: false, tree: none, host: none, crossed: none, anchor: none, part: nt.base.Atom.none(), depth: 0, fuel: 0, given: 0, spare: SPARE_FUEL
-        nth: [], memo: [], radios: RadioGroups.new(doc, names.key()), line: [], line_tree: none, scopes: [], scope_at: Map.new()
+        looked: 0, nth: [], long: std.SecureMap.with_key(names.key()), memo: [], evicted: 0, radios: RadioGroups.new(doc, names.key()), line: [], line_tree: none, scopes: [], scope_at: Map.new()
     }
 }
 
@@ -95,7 +112,7 @@ pub fn Matcher.new(doc: view nt.dom.Doc, names: view nt.base.Atoms, states: view
 @inline priv fn refuel(mut m: Matcher) {
     let used = m.given - m.fuel
     if used > FREE_FUEL { m.spare -= std.num.min(m.spare, used - FREE_FUEL) }
-    m.given = std.num.min(FREE_FUEL + m.spare, MAX_FUEL)
+    m.given = FREE_FUEL + std.num.min(m.spare, MAX_FUEL - FREE_FUEL)
     m.fuel = m.given
 }
 
@@ -112,14 +129,15 @@ pub fn Matcher.enter(mut m: Matcher, tree: nt.base.NodeId) {
 /// Whether the last [[Matcher.enter]] named a shadow root.
 @inline pub fn Matcher.is_inside(m: Matcher) -> bool { !m.tree.is_none() }
 
-priv fn memo_slot(about: About, id: u32, n: nt.base.NodeId) -> u64 {
-    let h = (id.wrapping_mul(0x9e3779b1) ^ n.raw).wrapping_mul(0x85ebca6b) ^ (if about == .Has { 1u32 } else { 0 })
-    (h >> 24).to_u64()
+/// The slot in a table of `size` entries, a power of two from 256 to [[MAX_MEMO]].
+priv fn memo_slot(about: About, id: u32, n: nt.base.NodeId, size: u64) -> u64 {
+    let h = (id.wrapping_mul(0x9e3779b1) ^ n.raw).wrapping_mul(0x85ebca6b) ^ (if about == .Has { 1u32 << 8 } else { 0 })
+    (h >> 8).to_u64() & (size - 1)
 }
 
 priv fn recall(m: Matcher, about: About, sheet: u32, id: u32, n: nt.base.NodeId, within: nt.base.NodeId) -> Option<bool> {
     if m.memo.len() == 0 { return .None }
-    let e = m.memo[memo_slot(about, id, n)]
+    let e = m.memo[memo_slot(about, id, n, m.memo.len())]
     if e.about == about && e.id == id && e.node == n && e.sheet == sheet && e.scope == within && e.tree == m.tree { .Some(e.found) } else { .None }
 }
 
@@ -128,7 +146,19 @@ priv fn remember(mut m: Matcher, about: About, sheet: u32, id: u32, n: nt.base.N
     if m.fuel == 0 { return }
     let none = nt.base.NodeId.none()
     if m.memo.len() == 0 { m.memo = Vec.filled(256, Memo { tree: none, about: .Nothing, found: false, sheet: 0, id: 0, node: none, scope: none }) }
-    m.memo[memo_slot(about, id, n)] = Memo { tree: m.tree, about, found, sheet, id, node: n, scope: within }
+    let slot = memo_slot(about, id, n, m.memo.len())
+    if m.memo[slot].about != .Nothing {
+        m.evicted += 1
+        if m.evicted > m.memo.len() && m.memo.len() < MAX_MEMO {
+            let size = m.memo.len() * 4
+            let more = Vec.filled(size, Memo { tree: none, about: .Nothing, found: false, sheet: 0, id: 0, node: none, scope: none })
+            for e in m.memo { if e.about != .Nothing { more[memo_slot(e.about, e.id, e.node, size)] = e } }
+            m.memo = move more
+            m.evicted = 0
+            slot = memo_slot(about, id, n, size)
+        }
+    }
+    m.memo[slot] = Memo { tree: m.tree, about, found, sheet, id, node: n, scope: within }
 }
 
 pub fn Matcher.has_focus(m: Matcher, n: nt.base.NodeId) -> bool { n == m.states.focus }
@@ -688,14 +718,21 @@ priv fn has_twin(m: Matcher, n: nt.base.NodeId, before: bool) -> bool {
 /// The position of `n`, from 1, among the siblings that count.
 priv fn position_of(mut m: Matcher, set: SelectorSet, sheet: u32, n: nt.base.NodeId, of: List, typed: bool, from_end: bool) -> u32 {
     let me = m.doc.node(n)
-    let question = (if from_end { 1u64 } else { 0 }) | (if typed { me.name.raw.to_u64() << 1 | 1 << 40 } else { 0 })
+    // HTML, SVG and MathML elements of one name count apart, and so must their answers.
+    let kind = if typed { me.name.raw.to_u64() << 1 | (match me.ns { .Html => 0u64, .Svg => 1, .MathMl => 2, .Other => 3 }) << 34 | 1 << 40 } else { 0 }
+    let question = (if from_end { 1u64 } else { 0 }) | kind
     if !of.is_empty() { question = question | of.from.to_u64() << 1 | 1 << 41 | (sheet.to_u64() & 0xfffff) << 42 }
     let mixed = (question ^ question >> 20 ^ question >> 40).to_u32() ^ me.parent.raw.wrapping_mul(31)
     let slot = (mixed & 15).to_u64()
     let none = nt.base.NodeId.none()
     if m.nth.len() == 0 { m.nth = Vec.filled(16, NthEntry { tree: none, parent: none, node: none, scope: none, question: 0, index: 0 }) }
     let known = m.nth[slot]
+    let key = LongKey { place: me.parent.raw.to_u64() << 32 | m.scope.raw.to_u64(), question }
+    if known.question != question || known.parent != me.parent || known.scope != m.scope || known.tree != m.tree || known.node.is_none() {
+        if m.long.len() != 0 && (try m.long.get(key)).ok() is .Some(e) { known = e }
+    }
     let hit = known.question == question && known.parent == me.parent && known.scope == m.scope && known.tree == m.tree && !known.node.is_none() && (!typed || same_kind(m.doc, known.node, n))
+    let walked: u32 = 0
     let count: u32 = 1
     let at = if from_end { me.next } else { me.prev }
     let found = false
@@ -703,7 +740,7 @@ priv fn position_of(mut m: Matcher, set: SelectorSet, sheet: u32, n: nt.base.Nod
         // Matching runs in document order, so the element asked about last is just before this one.
         let steps: u32 = 0
         let back = n
-        for _ in 0..8 {
+        while true {
             if back == known.node {
                 if known.index <= steps { break }
                 found = true
@@ -711,12 +748,14 @@ priv fn position_of(mut m: Matcher, set: SelectorSet, sheet: u32, n: nt.base.Nod
                 break
             }
             if back.is_none() { break }
+            walked += 1
             let o = m.doc.node(back)
             if o.kind == .Element && counts(mut m, set, sheet, back, n, of, typed) { steps += 1 }
             back = o.prev
         }
     }
     while !found && !at.is_none() {
+        walked += 1
         let o = m.doc.node(at)
         if o.kind == .Element && counts(mut m, set, sheet, at, n, of, typed) {
             if hit && !from_end && at == known.node {
@@ -727,7 +766,10 @@ priv fn position_of(mut m: Matcher, set: SelectorSet, sheet: u32, n: nt.base.Nod
         }
         at = if from_end { o.next } else { o.prev }
     }
-    m.nth[slot] = NthEntry { tree: m.tree, parent: me.parent, node: n, scope: m.scope, question, index: count }
+    m.looked += walked.to_u64()
+    let now = NthEntry { tree: m.tree, parent: me.parent, node: n, scope: m.scope, question, index: count }
+    m.nth[slot] = now
+    if walked > LONG_WALK && m.long.len() < MAX_LONG { m.long.insert(key, now) }
     count
 }
 
