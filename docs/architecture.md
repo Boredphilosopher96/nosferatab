@@ -373,7 +373,7 @@ cell at a time.
 - **Sticky and fixed boxes and what a box scrolls have tiles of their own.** Chromium draws them apart from the page,
   and so does what lies over them. `engine/paint/sheets.blood` deals the list out like its compositor, for which
   `nt.layout` tells when a box sticks (`Tree.sticking`). The raster starts new tiles at the corner of each `Sheet`.
-  A box with a running or paused animation of a transform, opacity or filter is drawn as a plane of its own, and
+  A box with an animation of a transform, opacity or filter that runs, is paused or still fills is a plane of its own, and
   an image in a sticky, fixed or scrolled box counts from that box's corner (`List.corner`).
 - **Unchanged cells are found before drawing** (`engine/paint/strips.blood`). Each cell has a hash of the
   operations that touch it. Equal hashes mean the sink reuses what it has. If all are equal, there is no
