@@ -133,12 +133,13 @@ pub struct LineMaker {
     /// Lines of a list item have at least the height of the item's own text even in quirks mode.
     priv is_list_item: bool
     priv shaped: nt.text.Shaped
-    /// For lines that may be cut: where each bit was written, which ones are cut off, and the text
-    /// that is left of one.
+    /// For lines that may be cut: where each bit was written, which ones are cut off, the texts that are
+    /// left of them, and how far the others move.
     priv notes_spots: bool
     priv spots: Vec<BitSpot>
     priv hidden: Vec<bool>
-    priv left: Option<Shown>
+    priv left: Vec<Shown>
+    priv moves: Vec<nt.base.Lu>
     /// The bit that the ellipsis follows.
     priv last_shown: u64
 }
@@ -148,7 +149,7 @@ pub fn LineMaker.new(root: Look) -> LineMaker {
     LineMaker {
         root, stack: [], saved: [], pending: [], boxes: [], bits: [], order: [], frames: []
         percent_block: .None, width: nt.base.Lu.zero(), gaps: NO_GAPS, spread: [], quirks: false, is_list_item: false, shaped: nt.text.Shaped.new()
-        notes_spots: false, spots: [], hidden: [], left: .None, last_shown: 0
+        notes_spots: false, spots: [], hidden: [], left: [], moves: [], last_shown: 0
     }
 }
 
@@ -161,7 +162,8 @@ pub fn LineMaker.reset(mut m: LineMaker, root: Look, space: LineSpace, quirks: b
     m.quirks = quirks
     m.is_list_item = is_list_item
     m.notes_spots = false
-    m.left = .None
+    m.left.clear()
+    m.moves.clear()
     m.stack.clear()
     m.saved.clear()
     m.pending.clear()
@@ -579,7 +581,7 @@ pub fn LineMaker.write(mut m: LineMaker, b: LineBreaker, s: Prepared, mut w: Wor
 /// of the spaces that hang at the line's end. Ports LineTruncator::TruncateLine.
 pub fn LineMaker.write_cut(
     mut m: LineMaker, b: LineBreaker, s: Prepared, mut w: Work, input: Input, start: nt.base.Lu, baseline: nt.base.Lu
-    container: BoxId, room: nt.base.Lu, hang: nt.base.Lu, is_clamped: bool
+    container: BoxId, room: nt.base.Lu, hang: nt.base.Lu, is_clamped: bool, in_middle: bool
 ) -> nt.base.Lu needs { nt.text.Shaper } {
     m.reorder(s.p.bidi, s.rtl)
     let (mark, piece, glyph) = (w.begin(), w.pieces.len(), w.glyphs.len())
@@ -593,7 +595,7 @@ pub fn LineMaker.write_cut(
     let dots = find_ellipsis(mut w, input, container, look, s.rtl, !is_clamped, mut m.shaped)
     m.hidden.clear()
     for _ in 0..m.bits.len() { m.hidden.push(false) }
-    let place = m.cut(w, s.rtl, width, room, dots.width)
+    let place = if in_middle { m.cut_middle(w, s.rtl, width, room, dots.width) } else { m.cut(w, s.rtl, width, room, dots.width) }
     if place.is_some() || m.hides_any() {
         // Once more, now that it is known what shows.
         w.open.truncate(mark)
@@ -603,7 +605,8 @@ pub fn LineMaker.write_cut(
         let _ = m.write_bits(b, s, mut w, input, start, baseline)
     }
     m.hidden.clear()
-    m.left = .None
+    m.left.clear()
+    m.moves.clear()
     let .Some(x) = place else { return end }
     let next_to = m.bits[m.last_shown]
     let after = if next_to.kind == .Text || next_to.kind == .Blank { s.p.items[next_to.item.to_u64()].box.raw } else { 0 }
@@ -660,12 +663,84 @@ priv fn LineMaker.cut(mut m: LineMaker, w: Work, rtl: bool, line: nt.base.Lu, ro
             let width = ceil_lu(wide)
             let x = if rtl { spot.x.add(spot.width).sub(width) } else { spot.x }
             m.hidden[at] = true
-            m.left = .Some(Shown { bit: at, first, end, x, width })
+            m.left.push(Shown { bit: at, first, end, x, width })
             return .Some(if rtl { x.sub(dots) } else { x.add(width) })
         }
         if !is_first { m.hidden[at] = true }
     }
     .None
+}
+
+/// Hides the middle of the line and answers where the ellipsis goes. Each end gets half of the room, and
+/// the end that the line ends with also what the other one leaves. The line has only texts and what stands
+/// before or after all of them. Ports TruncateLineInTheMiddle.
+priv fn LineMaker.cut_middle(mut m: LineMaker, w: Work, rtl: bool, line: nt.base.Lu, room: nt.base.Lu, dots: nt.base.Lu) -> Option<nt.base.Lu> {
+    let zero = nt.base.Lu.zero()
+    // Places in `order`.
+    let texts: Vec<u64> = []
+    let has_more = false
+    for k in 0..m.order.len() {
+        let bit = m.bits[m.order[k].to_u64()]
+        if bit.kind is .Text | .Blank {
+            texts.push(k)
+            has_more = false
+        } else if m.has_place(bit) { has_more = true }
+    }
+    let count = texts.len()
+    if count == 0 { return .None }
+    let spots = [m.spots[m.order[k].to_u64()] for k in texts]
+    let free = room.sub(spots[0].x).sub(dots)
+    if has_more {
+        let right = spots[count - 1].x.add(spots[count - 1].width)
+        if line <= right || right < zero { return .None }
+        free = free.sub(line.sub(right))
+    }
+    if free.raw <= 0 { return .None }
+    let half = nt.base.Lu { raw: free.raw / 2 }
+    let place = zero
+    // Where the next text on the far side of the ellipsis starts, or ends in a line from right to left.
+    let edge = zero
+    let far_room = half
+    // The first and the last text that don't show whole.
+    let ends = (0u64, count - 1)
+    for is_far in [false, true] {
+        // Whether this end is the left one.
+        let is_left = is_far == rtl
+        let left = if is_far { far_room } else { half }
+        let i = if is_left { 0 } else { count - 1 }
+        while left >= spots[i].width {
+            if i == (if is_left { count - 1 } else { 0 }) { break }
+            left = left.sub(spots[i].width)
+            i = if is_left { i + 1 } else { i - 1 }
+        }
+        let at = m.order[texts[i]].to_u64()
+        let spot = spots[i]
+        let is_first = !is_far && i == (if is_left { 0 } else { count - 1 })
+        let cut: Option<(u64, u64, i64)> = .None
+        let glyphs = w.glyphs[spot.first..spot.end]
+        // Counted from the right, the text has its rounded width.
+        let fits = if is_left { left.raw.to_i64() << 10 } else { advance_of(glyphs) - (spot.width.sub(left).raw.to_i64() << 10) }
+        if !is_far || left.raw > 0 { cut = fit_text(glyphs, fits, is_first, m.bits[at].level & 1 == 1, !is_left) }
+        let width = if cut is .Some(c) { ceil_lu(c.2) } else { zero }
+        if !is_far {
+            // Without a part of this text, the ellipsis follows the one before.
+            let shown = if cut.is_some() || i == 0 && is_left || i == count - 1 && !is_left { i } else if is_left { i - 1 } else { i + 1 }
+            m.last_shown = m.order[texts[shown]].to_u64()
+            place = if is_left { spot.x.add(width) } else { spot.x.add(spot.width).sub(width).sub(dots) }
+            edge = if is_left { place.add(dots) } else { place }
+            far_room = half.add(left).sub(width)
+            if cut is .Some((first, end, _)) { m.left.push(Shown { bit: at, first, end, x: if is_left { spot.x } else { spot.x.add(spot.width).sub(width) }, width }) }
+        } else {
+            let x = if is_left { edge.sub(width) } else { edge }
+            if cut is .Some((first, end, _)) { m.left.push(Shown { bit: at, first, end, x, width }) }
+            let by = if is_left { x.sub(spot.x) } else { x.add(width).sub(spot.x).sub(spot.width) }
+            for _ in 0..m.bits.len() { m.moves.push(zero) }
+            for k in 0..m.order.len() { if if is_left { k < texts[i] } else { k > texts[i] } { m.moves[m.order[k].to_u64()] = by } }
+        }
+        if is_left { ends.0 = i } else { ends.1 = i }
+    }
+    for i in ends.0..ends.1 + 1 { m.hidden[m.order[texts[i]].to_u64()] = true }
+    .Some(place)
 }
 
 /// Copies the glyphs that still show of the text whose pieces begin at `piece` and glyphs at `glyph`.
@@ -739,7 +814,8 @@ priv fn LineMaker.write_bits(mut m: LineMaker, b: LineBreaker, s: Prepared, mut 
         while !m.contains(m.frames[m.frames.len() - 1].row, bit.owner) { x = m.end_frame(mut w, input, x) }
         x = m.begin_frames(w, input, bit.owner, x)
         let frame = m.frames[m.frames.len() - 1]
-        let at = nt.base.Point { x: x.sub(frame.x).sub(frame.by.x), y: bit.y.sub(frame.y).sub(frame.by.y) }
+        let by = if which < m.moves.len() { m.moves[which] } else { zero }
+        let at = nt.base.Point { x: x.add(by).sub(frame.x).sub(frame.by.x), y: bit.y.sub(frame.y).sub(frame.by.y) }
         let (before, piece, glyph) = (x, w.pieces.len(), w.glyphs.len())
         let mark = w.begin()
         match bit.kind {
@@ -788,7 +864,8 @@ priv fn LineMaker.write_bits(mut m: LineMaker, b: LineBreaker, s: Prepared, mut 
         }
         if m.notes_spots { m.spots[which] = BitSpot { x: before, width: x.sub(before), first: glyph, end: w.glyphs.len() } }
         if m.is_hidden(which) { for k in mark..w.open.len() { w.open[k].is_hidden = true } }
-        if m.left is .Some(shown) {
+        for k in 0..m.left.len() {
+            let shown = m.left[k]
             if shown.bit == which { m.write_left(mut w, s, bit, nt.base.Point { x: shown.x.sub(frame.x).sub(frame.by.x), y: at.y }, piece, glyph, shown) }
         }
     }
