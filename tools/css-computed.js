@@ -9,7 +9,9 @@ const fs = require("fs");
 const linesOf = file => fs.readFileSync(file, "utf8").split("\n").filter(l => l && l[0] != "#");
 // `transform` prints a matrix, which needs a box.
 const later = /^transform\|/;
-const cases = [...linesOf("tools/css-golden.txt"), ...linesOf("tools/css-computed.txt")].filter(l => !later.test(l));
+// Chromium 161 itself crashes when it computes these.
+const crashes = /^position-try-fallbacks\|flip-start flip-inline flip-y|^background\|.*(border-area text|text border-area)/;
+const cases = [...linesOf("tools/css-golden.txt"), ...linesOf("tools/css-computed.txt")].filter(l => !later.test(l) && !crashes.test(l));
 
 // Shorthands where nothing is set.
 const names = linesOf("tools/css-grammar.txt").filter(l => /^-?[a-z]/.test(l)).flatMap(l => l.split(":")[0].split(/, */));
