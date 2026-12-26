@@ -2,7 +2,7 @@
 // Blood table, which engine/page/inner_text_tests.blood compares with ours. Run from the repository root:
 //
 //     NODE_PATH=$(npm root -g) node tools/inner-text-oracle/generate.js
-const { chromium } = require('playwright');
+const { launch } = require('../pinned.js');
 const fs = require('fs');
 
 const OUT = 'engine/page/inner_text_cases_tests.blood';
@@ -57,7 +57,7 @@ const quoted = s => '"' + s.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(
   .replace(/[\u0080-\uffff]/g, c => '\\u{' + c.charCodeAt(0).toString(16) + '}') + '"';
 
 (async () => {
-  const browser = await chromium.launch();
+  const browser = await launch();
   const page = await browser.newPage();
   const rows = [];
   for (const html of pages) {

@@ -127,5 +127,5 @@ Hosted CI machines are shared and noisy. Use their numbers to spot large changes
 
 ## Checking the harness
 
-`npm test` in `runner/` covers the library. `npm run self-check` runs the pinned Chromium against its own references, which must
+`npm test` in `runner/` covers the library, and that no script starts another Chromium than the pinned one (`tools/pinned.js` starts it). `npm run self-check` runs the pinned Chromium against its own references, which must
 match everywhere, and then against an altered stylesheet, which must match nowhere.
