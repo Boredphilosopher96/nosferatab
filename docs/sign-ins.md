@@ -319,6 +319,10 @@ them. So there are two parts now:
 2. **Folders as grants.** Before the door closes, the process gets a token for each folder of this run (`sandbox_extension_issue_file`).
    Inside, it hands them in, and the rules say what a grant of that kind opens.
 
+*When is it kept?* Only when this start uses a profile or a password, or `NOSFERATAB_HOME` names a folder. A plain start finds a file that
+is already there, but it never makes one, because a `capture` should leave nothing in a person's Library. It pays for that with
+the 6 to 8 ms of translating, some of them hidden behind the start of V8.
+
 Keeping a result always asks for two answers. *Who could change it?* Nobody from inside: the folder is closed to pages, also
 when they may read the folder around it. Another program of the same user could, but it could change our program as well.
 *What if it is wrong?* The file carries a hash of its content. If that doesn't fit, or macOS refuses it, the rules are translated again.
