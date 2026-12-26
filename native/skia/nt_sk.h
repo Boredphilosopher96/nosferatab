@@ -21,7 +21,7 @@ typedef struct { float ascent, descent, leading, x_height, cap_height, underline
 typedef struct { float left, top, right, bottom; } nt_sk_rect;
 typedef struct { uint32_t tag; float value; } nt_sk_axis;
 /* nt.paint.Tile */
-typedef struct { int32_t x, y, w, h; float scale; } nt_sk_tile;
+typedef struct { int32_t x, y, w, h; float scale; int32_t more_x, more_y; } nt_sk_tile;
 
 /* Fonts are never removed. Asking for the same font again gives the same number. 0 is no font.
  *
