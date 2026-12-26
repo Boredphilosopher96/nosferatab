@@ -81,6 +81,10 @@ NT_API void nt_v8_terminate(nt_v8_rt *);
 NT_API void nt_v8_limit(nt_v8_rt *, uint32_t ms);
 /* While a host call waits for something else, such as the network, its time doesn't count. */
 NT_API void nt_v8_hold(nt_v8_rt *, int32_t on);
+/* Gives the worlds of a group a locale such as "de-DE" and an IANA time zone. Empty is that of the
+ * process. Returns 0 if ICU doesn't know the zone, and then nothing changes. ICU has one default for
+ * the whole process, which follows the world that runs, so runtimes on other threads see it too. */
+NT_API int32_t nt_v8_place(nt_v8_rt *, uint32_t group, const uint8_t *locale, size_t locale_len, const uint8_t *zone, size_t zone_len);
 NT_API void nt_v8_collect(nt_v8_rt *);
 NT_API void nt_v8_heap_stats(nt_v8_rt *, nt_v8_heap *out);
 NT_API void nt_v8_error(nt_v8_rt *, nt_v8_failure *out);
