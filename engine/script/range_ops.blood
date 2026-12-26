@@ -51,6 +51,8 @@ const PICKED_ALL: u32 = 0x5732
 const PICKED_CONTAINS: u32 = 0x5733
 const PICKED_TEXT: u32 = 0x5734
 const PICKED_MODIFY: u32 = 0x5735
+/// For the setup: the places of the selection wherever they are, the start's node, its offset and the end's.
+const PICKED_PLACE: u32 = 0x5736
 
 const NO_RANGE: u32 = 0xffff_ffff
 
@@ -59,6 +61,9 @@ pub struct Picked {
     priv range: u32
     /// The end came first.
     priv backward: bool
+    /// The document's own `getSelection()` chose it, whose reader then sees it also in a shadow tree. What a
+    /// user or a shadow root chooses there is hidden from it, as in Chromium.
+    priv is_open: bool
     /// Ranges that have a wrapper, by id. The others belong to the selection alone.
     priv wrapped: Vec<bool>
     /// `selectionchange` is on its way.
@@ -68,7 +73,7 @@ pub struct Picked {
 /// Whether the next change is told with `selectionchange`. Answers what held before.
 fn Picked.tell(mut s: Picked, on: bool) -> bool { !std.mem.replace(mut s.is_told, !on) }
 
-pub fn Picked.new() -> Picked { Picked { range: NO_RANGE, backward: false, wrapped: [], is_told: false } }
+pub fn Picked.new() -> Picked { Picked { range: NO_RANGE, backward: false, is_open: false, wrapped: [], is_told: false } }
 
 priv fn abstract_range_members() -> Vec<Member> {
     let t: Vec<Member> = []
@@ -334,6 +339,7 @@ fn pick(mut p: nt.page.Page, h: Host, range: u32, backward: bool) {
         let old = w.picked.range
         w.picked.range = range
         w.picked.backward = backward
+        w.picked.is_open = false
         let is_first = !w.picked.is_told
         w.picked.is_told = true
         (old, is_first)
@@ -353,23 +359,53 @@ fn pick_between(mut p: nt.page.Page, h: Host, anchor: nt.dom.Point, focus: nt.do
     pick(mut p, h, id, is_backward)
 }
 
-/// Whether a place is in the document, not in a tree of its own.
-priv fn is_shown(p: nt.page.Page, at: nt.dom.Point) -> bool { root_of(p, at.node) == nt.dom.ROOT }
+/// Whether a place is in the document or in a shadow tree of it.
+priv fn is_shown(p: nt.page.Page, at: nt.dom.Point) -> bool { p.doc.node(at.node).flags & nt.dom.CONNECTED != 0 }
+
+/// A place as the tree of `root` sees it: one in a shadow tree below is before its host. None for another
+/// tree. DOMSelection::ShadowAdjustedNode.
+priv fn seen_from(p: nt.page.Page, root: nt.base.NodeId, at: nt.dom.Point) -> Option<nt.dom.Point> {
+    let place = at
+    while !place.node.is_none() {
+        let top = root_of(p, place.node)
+        if top == root { return .Some(place) }
+        if p.doc.kind(top) != .ShadowRoot { return .None }
+        let host = p.doc.host(top)
+        if host.is_none() || p.doc.node(host).parent.is_none() { return .None }
+        place = nt.dom.Point { node: p.doc.node(host).parent, offset: p.doc.child_index(host) }
+    }
+    .None
+}
+
+/// [[pick_between]] for scripts. Two trees can't share a selection, and the end decides.
+priv fn pick_for(mut p: nt.page.Page, c: Call, anchor: nt.dom.Point, focus: nt.dom.Point) {
+    pick_between(mut p, c.host, if root_of(p, anchor.node) == root_of(p, focus.node) { anchor } else { focus }, focus)
+    open_picked(c)
+}
+priv fn open_picked(c: Call) { if c.this.at == 0 { let _ = c.host.with_web({ mut w => w.picked.is_open = true }) } }
 
 priv fn picked_call(mut p: nt.page.Page, c: Call, args: [Arg]) needs { Js, nt.text.Shaper } {
-    let state = c.host.with_web({ mut w => (w.picked.range, w.picked.backward) }) ?? (NO_RANGE, false)
-    let (id, backward) = state
+    let state = c.host.with_web({ mut w => (w.picked.range, w.picked.backward, w.picked.is_open) }) ?? (NO_RANGE, false, false)
+    let (id, backward, is_open) = state
     let none = id == NO_RANGE
     let nowhere = nt.dom.Point { node: nt.base.NodeId.none(), offset: 0 }
     let (start, end) = if none { (nowhere, nowhere) } else { p.doc.range(id) }
+    // A shadow root has a selection of its own, which is the page's as far as that is below it.
+    let root = if c.this.at == 0 { nt.dom.ROOT } else { nt.base.NodeId { raw: c.this.at } }
     let (anchor, focus) = if backward { (end, start) } else { (start, end) }
+    if !none && !(is_open && c.this.at == 0) {
+        anchor = seen_from(p, root, anchor) ?? nowhere
+        focus = seen_from(p, root, focus) ?? nowhere
+    }
+    // Whether the tree sees the range that is there.
+    let is_own = !none && (is_open && c.this.at == 0 || root_of(p, start.node) == root)
     match c.op {
         PICKED_ANCHOR => ret_node(mut p, c, anchor.node)
         PICKED_ANCHOR_OFFSET => Js.ret_number(anchor.offset.to_f64())
         PICKED_FOCUS => ret_node(mut p, c, focus.node)
         PICKED_FOCUS_OFFSET => Js.ret_number(focus.offset.to_f64())
         PICKED_IS_COLLAPSED => Js.ret_bool(start == end)
-        PICKED_COUNT => Js.ret_number(if none { 0.0 } else { 1.0 })
+        PICKED_COUNT => Js.ret_number(if none || anchor.node.is_none() { 0.0 } else { 1.0 })
         // These two look into a field, whose text no range can reach.
         PICKED_TYPE => {
             let is_caret = start == end && !(picked_field(p, c.host) is .Some(f) && f.1.from != f.1.to)
@@ -381,8 +417,16 @@ priv fn picked_call(mut p: nt.page.Page, c: Call, args: [Arg]) needs { Js, nt.te
         }
         PICKED_GET => {
             let i = arg(args, 0).number
-            if none || i != 0.0 { return Js.throw_dom("IndexSizeError", "${arg_u32(args, 0)} is not a valid index.") }
-            ret_range(mut p, c, id)
+            if none || i != 0.0 || anchor.node.is_none() { return Js.throw_dom("IndexSizeError", "${arg_u32(args, 0)} is not a valid index.") }
+            if is_own { return ret_range(mut p, c, id) }
+            let made = p.doc.add_range()
+            if backward { p.doc.set_range(made, focus, anchor) } else { p.doc.set_range(made, anchor, focus) }
+            ret_range(mut p, c, made)
+        }
+        PICKED_PLACE => {
+            let part = arg(args, 0).number
+            if none { Js.ret_null() } else if part == 0.0 { ret_node(mut p, c, start.node) } else if part == 1.0 { Js.ret_number(start.offset.to_f64()) }
+            else if part == 2.0 { ret_node(mut p, c, end.node) } else { Js.ret_number(end.offset.to_f64()) }
         }
         PICKED_ADD | PICKED_REMOVE => {
             let a = arg(args, 0)
@@ -393,29 +437,32 @@ priv fn picked_call(mut p: nt.page.Page, c: Call, args: [Arg]) needs { Js, nt.te
             }
             let (from, _) = p.doc.range(a.at)
             // One range is all there can be, and the first one stays.
-            if none && is_shown(p, from) { pick(mut p, c.host, a.at, false) }
+            if none && is_shown(p, from) {
+                pick(mut p, c.host, a.at, false)
+                open_picked(c)
+            }
         }
         PICKED_CLEAR => if !none { pick(mut p, c.host, NO_RANGE, false) }
         PICKED_COLLAPSE => {
             if arg_node(p, arg(args, 0)).is_none() { return if none { Js.ret_undefined() } else { pick(mut p, c.host, NO_RANGE, false) } }
             let .Some(at) = point_from(p, args, 0) else { return }
-            if is_shown(p, at) { pick_between(mut p, c.host, at, at) }
+            if is_shown(p, at) { pick_for(mut p, c, at, at) }
         }
         PICKED_TO_START | PICKED_TO_END => {
             if none { return Js.throw_dom("InvalidStateError", "there is no selection.") }
             let at = if c.op == PICKED_TO_START { start } else { end }
-            pick_between(mut p, c.host, at, at)
+            pick_for(mut p, c, at, at)
         }
         PICKED_EXTEND => {
-            if none { return Js.throw_dom("InvalidStateError", "This Selection object doesn't have any Ranges.") }
+            if none || anchor.node.is_none() { return Js.throw_dom("InvalidStateError", "This Selection object doesn't have any Ranges.") }
             let .Some(at) = point_from(p, args, 0) else { return }
-            if is_shown(p, at) { pick_between(mut p, c.host, anchor, at) }
+            if is_shown(p, at) { pick_for(mut p, c, anchor, at) }
         }
         PICKED_SET => {
             if arg_node(p, arg(args, 0)).is_none() || arg_node(p, arg(args, 2)).is_none() { return pick(mut p, c.host, NO_RANGE, false) }
             let .Some(from) = point_from(p, args, 0) else { return }
             let .Some(to) = point_from(p, args, 2) else { return }
-            if is_shown(p, from) && is_shown(p, to) { pick_between(mut p, c.host, from, to) }
+            if is_shown(p, from) && is_shown(p, to) { pick_for(mut p, c, from, to) }
         }
         PICKED_ALL => {
             let n = arg_node(p, arg(args, 0))
@@ -423,12 +470,12 @@ priv fn picked_call(mut p: nt.page.Page, c: Call, args: [Arg]) needs { Js, nt.te
             let from = nt.dom.Point { node: n, offset: 0 }
             // Children, so none for text.
             let to = nt.dom.Point { node: n, offset: if has_data(p, n) { 0 } else { end_of(p, n) } }
-            if is_shown(p, from) { pick_between(mut p, c.host, from, to) }
+            if is_shown(p, from) { pick_for(mut p, c, from, to) }
         }
         PICKED_CONTAINS => {
             let n = arg_node(p, arg(args, 0))
             let up = p.doc.node(n).parent
-            if none || up.is_none() || start == end || root_of(p, n) != nt.dom.ROOT { return Js.ret_bool(false) }
+            if none || up.is_none() || start == end || p.doc.node(n).flags & nt.dom.CONNECTED == 0 { return Js.ret_bool(false) }
             let i = p.doc.child_index(n)
             let before = nt.dom.Point { node: up, offset: i }
             let after = nt.dom.Point { node: up, offset: i + 1 }
@@ -488,7 +535,10 @@ priv fn range_fragment(mut p: nt.page.Page, c: Call, text: view str) needs { Js 
 
 priv fn place_call(c: Call, args: [Arg], text: view str) needs { Js, nt.text.Shaper } {
     if c.op == PICKED_MODIFY { return modify_selection(c.host, text_of(arg(args, 0), text), text_of(arg(args, 1), text), text_of(arg(args, 2), text)) }
-    if c.op == GET_SELECTION { return ret_single(c, SELECTION, 0) }
+    if c.op == GET_SELECTION {
+        let root = if c.this.kind == OBJECT { 0u32 } else { c.host.page.with({ mut p => { let n = arg_node(p, c.this); if !n.is_none() && p.doc.kind(n) == .ShadowRoot { n.raw } else { 0 } } }) ?? 0 }
+        return ret_single(c, SELECTION, root)
+    }
     if c.op == RANGE_FRAGMENT {
         let _ = c.host.page.with({ mut p => range_fragment(mut p, c, arg_text(args, 0, text)) })
         return settle(c)
@@ -598,7 +648,24 @@ pub const RANGE_SETUP: str = r#"inside => {
       this.selectNode(parent);
     },
   });
-  put(Selection, { deleteFromDocument() { if (this.rangeCount) this.getRangeAt(0).deleteContents(); } });
+  const chosen = inside.__picked.bind(inside);
+  put(Selection, {
+    deleteFromDocument() { if (this.rangeCount) this.getRangeAt(0).deleteContents(); },
+    // https://w3c.github.io/selection-api/#dom-selection-getcomposedranges
+    getComposedRanges(options = {}) {
+      const known = options instanceof ShadowRoot ? [...arguments] : [...options?.shadowRoots ?? []];
+      for (const r of known) if (!(r instanceof ShadowRoot)) throw new TypeError("Failed to execute 'getComposedRanges' on 'Selection': Failed to convert value to 'ShadowRoot'.");
+      let startContainer = chosen(0);
+      if (!startContainer) return [];
+      let startOffset = chosen(1), endContainer = chosen(2), endOffset = chosen(3);
+      const isKnown = root => known.some(r => { for (; r instanceof ShadowRoot; r = r.host.getRootNode()) if (r === root) return true; return false; });
+      const hidden = n => { const r = n.getRootNode(); return r instanceof ShadowRoot && !isKnown(r) ? r.host : null; };
+      for (let host; host = hidden(startContainer);) { startContainer = host.parentNode; startOffset = indexOf(host); }
+      for (let host; host = hidden(endContainer);) { endContainer = host.parentNode; endOffset = indexOf(host) + 1; }
+      return [new StaticRange({ startContainer, startOffset, endContainer, endOffset })];
+    },
+  });
+  Object.defineProperty(Selection.prototype.getComposedRanges, 'length', { value: 0, configurable: true });
   class StaticRange {
     #init;
     constructor(init) {

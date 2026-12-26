@@ -82,3 +82,23 @@ test('time that the test sets', async ({ page }) => {
   await page.clock.fastForward('01:00:00')
   await expect(page).toHaveTitle('an hour later')
 })
+
+test('answers to requests of a worker', async ({ page }) => {
+  const kinds: string[] = []
+  await page.route('**/made-up/**', (route) => { kinds.push(route.request().resourceType()); return route.fulfill({ json: { from: 'the test' } }) })
+  const said = await page.evaluate(() => new Promise((done) => {
+    const code = `fetch('${location.origin}/made-up/a').then((r) => r.json()).then((v) => {
+      const x = new XMLHttpRequest(); x.open('GET', '${location.origin}/made-up/b'); x.onload = () => postMessage([v.from, x.responseText]); x.send() })`
+    new Worker(URL.createObjectURL(new Blob([code]))).onmessage = (e) => done(e.data)
+  }))
+  expect(said).toEqual(['the test', '{"from":"the test"}'])
+  expect(kinds).toEqual(['fetch', 'xhr'])
+})
+
+test('the address right after a script changed it, and elements without a box', async ({ page }) => {
+  await page.evaluate(() => { history.pushState(0, '', '/moved'); document.body.insertAdjacentHTML('beforeend', '<div role="cell" style="display:contents"><div>Open it</div></div>') })
+  expect(new URL(page.url()).pathname).toBe('/moved')
+  await page.evaluate(() => { document.querySelector('[role=cell]')!.addEventListener('click', () => { location.hash = 'open' }) })
+  await page.getByRole('cell').click()
+  expect(new URL(page.url()).hash).toBe('#open')
+})
