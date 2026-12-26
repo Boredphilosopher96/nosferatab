@@ -135,6 +135,7 @@ struct Method {
   char near;  // which calls the shim answers alone, see near_callback
   bool enumerable;  // of a late member
   bool each;        // the group has a function that makes its members one by one
+  bool follows;     // works on the page of its first argument, a node
 };
 // What a call that waits needs of its method.
 struct Quick { uint32_t op, radii; };
