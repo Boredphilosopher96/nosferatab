@@ -8,10 +8,21 @@ mac_paths=(native .github workspace.blood tools/install-blood.sh)
 needs_mac() { ! git diff --quiet "origin/main...$1" -- "${mac_paths[@]}"; }
 # These decide what gets merged, so a pull request that changes them doesn't go through the queue.
 changes_queue() { ! git diff --quiet "origin/main...$1" -- .github tools/merge.sh; }
-# own_change COMMIT: what the branch itself changes in mac_paths up to a commit, without line numbers,
-# which move when main changes the same file.
+# own_change COMMIT CONTEXT: what the branch itself changes in mac_paths up to a commit, with that many
+# unchanged lines around each change. It leaves out line numbers, which move when main changes the same
+# file, and keeps the name of the function that git prints next to them.
 own_change() {
-  git diff --no-ext-diff --no-color --binary "origin/main...$1" -- "${mac_paths[@]}" | sed '/^index /d; s/^@@ .*/@@/'
+  git diff --no-ext-diff --no-color --binary -U"$2" "origin/main...$1" -- "${mac_paths[@]}" \
+    | sed -E '/^index /d; s/^@@ [^@]* @@/@@/'
+}
+# same_change MAC HEAD: whether the branch's own change to mac_paths is the same at both commits.
+same_change() {
+  if git diff --quiet "$1" "$2" -- "${mac_paths[@]}"; then return 0; fi
+  if cmp -s <(own_change "$1" 3) <(own_change "$2" 3); then return 0; fi
+  # Main may have changed lines next to the branch's own. Then only the branch's lines have to match,
+  # and it must not have touched these files itself since, because moving a line would not show.
+  [ -z "$(git rev-list --no-merges "$2" "^$1" ^origin/main -- "${mac_paths[@]}")" ] \
+    && cmp -s <(own_change "$1" 0) <(own_change "$2" 0)
 }
 # mac_problem MAC HEAD: says why a pass on Sam's Mac at commit MAC doesn't count for HEAD, or nothing.
 mac_problem() {
@@ -20,10 +31,7 @@ mac_problem() {
     echo "the Mac tested $1, which is not a commit of this branch"
   elif git merge-base --is-ancestor "$1" origin/main; then
     echo "the Mac tested $1, which is main, not this branch"
-  elif git diff --quiet "$1" "$2" -- "${mac_paths[@]}"; then
-    # The same files, so the same change. With two merge bases, own_change could say otherwise.
-    return
-  elif ! cmp -s <(own_change "$1") <(own_change "$2"); then
+  elif ! same_change "$1" "$2"; then
     echo "the Mac tested $1, but since then the branch changed what it does in: ${mac_paths[*]}"
   fi
 }
