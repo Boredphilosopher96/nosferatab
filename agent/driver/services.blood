@@ -1,0 +1,101 @@
+/// Service workers for a front end that wants to know them. Each version has a page number of its own, and is
+/// its own page for the inspector and for requests. The rest of a page it doesn't have.
+namespace nt.driver
+
+priv struct Service { page: u32, fleet: nt.script.FleetRef, crew: u32, owner: u32 }
+
+pub struct Services {
+    all: Vec<Service>
+    /// See [[nt.proto.Command.WatchServices]].
+    on: bool
+    hold: bool
+}
+
+fn Services.new() -> Services { Services { all: [], on: false, hold: false } }
+
+fn Browser.service_at(b: Browser, page: u32) -> Option<u64> { b.services.all.find_index({ s => s.page == page }) }
+
+fn Browser.watch_services(mut b: Browser, on: bool, hold: bool) {
+    b.services.on = on
+    b.services.hold = hold
+    for x in b.fleets { x.1.watch(on, hold, b.options.hosts) }
+}
+
+fn Browser.watch_fleet(b: Browser, fleet: nt.script.FleetRef) {
+    if b.services.on { fleet.watch(true, b.services.hold, b.options.hosts) }
+}
+
+/// Takes what became of service workers, and whether that was anything. Comes before the news of their requests,
+/// which nobody would know what to do with.
+fn Browser.hear_services(mut b: Browser) -> bool needs { std.sys.Clock, nt.script.Js } {
+    if !b.services.on && b.services.all.is_empty() { return false }
+    let any = false
+    for i in 0..b.fleets.len() {
+        let fleet = b.fleets[i].1
+        for n in move fleet.take_service_news() {
+            any = true
+            match move n {
+                .Opened { crew, group, owner, url, waits } => {
+                    if b.tabs.is_empty() {
+                        fleet.release(crew)
+                        continue
+                    }
+                    let page = b.new_number()
+                    // Its number was another's before.
+                    let _ = b.outbox.watch({ mut w => w.owned.retain({ o => o.owner != owner }) })
+                    b.own(owner, page, 0, 0)
+                    b.options.hosts.set_owner(nt.script.Owner { group, outbox: b.outbox.raw, page })
+                    b.services.all.push(Service { page, fleet, crew, owner })
+                    b.tell(b.tabs[0].id, .ServiceOpened { page, url, waits })
+                }
+                .Began { crew } => { if b.find_service(fleet, crew) is .Some(k) { b.tell(b.services.all[k].page, .ServiceBegan) } }
+                .Closed { crew } => {
+                    let .Some(k) = b.find_service(fleet, crew) else { continue }
+                    let page = b.services.all[k].page
+                    // Its last words.
+                    let _ = b.outbox.collect_inspected()
+                    b.tell(page, .ServiceClosed)
+                    for s in b.outbox.take_sessions(page) { nt.script.Js.close_session(s) }
+                    let _ = b.services.all.try_remove(k)
+                }
+            }
+        }
+    }
+    any
+}
+
+priv fn Browser.find_service(b: Browser, fleet: nt.script.FleetRef, crew: u32) -> Option<u64> { b.services.all.find_index({ s => s.crew == crew && s.fleet == fleet }) }
+
+/// Gives V8's inspector a message about a service worker. Little of the stack is in use here, since scripts can
+/// run.
+fn Browser.inspect_service(mut b: Browser, k: u64, command: nt.proto.Command) -> Step needs { nt.script.Js } fails { nt.proto.Failure } {
+    let .Inspect { session, message } = command else { fail failure("no_page", "a service worker has no page", "") }
+    let s = b.services.all[k]
+    b.outbox.add_session(session, s.page)
+    s.fleet.inspect(s.crew, session, message)
+    .Done { answer: .Done }
+}
+
+/// Carries out a command for a service worker.
+fn Browser.serve(mut b: Browser, k: u64, command: nt.proto.Command, mut blob: Vec<u8>) -> nt.proto.Answer needs { nt.script.Js } fails { nt.proto.Failure } {
+    let (fleet, crew, owner) = (b.services.all[k].fleet, b.services.all[k].crew, b.services.all[k].owner)
+    match command {
+        .Release => fleet.release(crew)
+        .Detach { session } => {
+            b.outbox.drop_session(session)
+            nt.script.Js.close_session(session)
+        }
+        .NetSettings { .. } => b.set_requests([owner], command)
+        .Decide { request, decision } => { if !b.decide(request, decision) { fail no_such_request() } }
+        .DecideLogin { request, login } => { if !decide_login(b.net, request, login) { fail no_such_request() } }
+        .Body { request } => {
+            let found = b.net.with({ mut s => s.body(nt.net.RequestId { raw: request.to_u32() }) })
+            let .Some(.Some(bytes)) = move found else { fail failure("not_found", "No resource with given identifier found", "") }
+            blob = move bytes
+        }
+        // It ends when its registration does.
+        .Close => {}
+        _ => { fail failure("no_page", "a service worker has no page", "") }
+    }
+    .Done
+}

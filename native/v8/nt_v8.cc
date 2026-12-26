@@ -4053,6 +4053,7 @@ static void close_world(nt_v8_rt *rt, uint32_t id) {
   for (Frame *f = rt->frame; f; f = f->outer)
     if (f->world == w) nt_die("a world was closed inside one of its host calls");
   nt_inspector_world(rt, w, false);
+  uint32_t group = w->group->id;
   drop_values(rt, w);
   // Its functions can still run, for example when V8 finishes a promise of theirs.
   if (rt->last_world == w) {
@@ -4075,8 +4076,9 @@ static void close_world(nt_v8_rt *rt, uint32_t id) {
   std::erase_if(rt->modules, [&](const auto &m) { return m.second.world == id; });
   std::erase_if(w->group->imports, [&](const auto &m) { return m.world == id; });
   std::erase(w->group->worlds, w);
-  if (!--w->group->open) rt->groups.erase(w->group->id);
+  if (!--w->group->open) rt->groups.erase(group);
   rt->worlds[id].reset();
+  nt_inspector_forget(rt, group);
   rt->litter = true;
 }
 void nt_v8_world_close(nt_v8_rt *rt, uint32_t id) {
