@@ -32,6 +32,11 @@ function answer(q, s) {
     s.writeHead(200, { 'content-type': 'text/csv', 'content-disposition': 'attachment; filename="report.csv"' })
     return s.end('name,price\nRed mug,12.5\n')
   }
+  if (url.pathname.startsWith('/private/')) {
+    const ok = q.headers.authorization === `Basic ${Buffer.from('ann:made-up').toString('base64')}`
+    s.writeHead(ok ? 200 : 401, { 'content-type': 'text/html', ...ok ? {} : { 'www-authenticate': 'Basic realm="Private"' } })
+    return s.end(ok ? '<h1>Welcome Ann</h1><iframe name=inner src=/private/inner></iframe>' : '<h1>Not for you</h1>')
+  }
   const name = path.basename(url.pathname === '/' ? 'index.html' : url.pathname)
   const file = path.join(HERE, name)
   if (name === 'server.mjs' || !fs.existsSync(file)) { s.writeHead(404); return s.end('not found') }
