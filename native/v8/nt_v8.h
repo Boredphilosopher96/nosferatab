@@ -32,7 +32,8 @@ enum nt_v8_kind { NT_V8_UNDEFINED, NT_V8_NULL, NT_V8_BOOL, NT_V8_NUMBER, NT_V8_T
 /* The order of nt.script.MemberKind. */
 enum nt_v8_member_kind {
   NT_V8_METHOD, NT_V8_GETTER, NT_V8_SETTER, NT_V8_STATIC, NT_V8_CONSTANT, NT_V8_CONSTRUCTOR,
-  NT_V8_INDEX, NT_V8_NAMED, NT_V8_NAMED_SET, NT_V8_NAMED_DELETE, NT_V8_NAMED_KEYS, NT_V8_INDEX_SET
+  NT_V8_INDEX, NT_V8_NAMED, NT_V8_NAMED_SET, NT_V8_NAMED_DELETE, NT_V8_NAMED_KEYS, NT_V8_INDEX_SET,
+  NT_V8_LATE
 };
 
 /* nt.script.Arg: TEXT is `at`, `len` in the text of the call; BOOL and NUMBER are in `number`; NODE
@@ -132,15 +133,36 @@ NT_API size_t nt_v8_copy(const nt_v8_text *from, uint8_t *out, size_t cap);
 NT_API int32_t nt_v8_interface(nt_v8_rt *, const uint8_t *name, size_t len, int32_t parent);
 /* What nt.script.Interface.setup says. */
 NT_API void nt_v8_interface_setup(nt_v8_rt *, uint32_t iface, const uint8_t *source, size_t len);
+/* What nt.script.Interface.is_worker says. */
+NT_API void nt_v8_interface_worker(nt_v8_rt *, uint32_t iface);
 NT_API int32_t nt_v8_member(nt_v8_rt *, uint32_t iface, uint32_t kind, uint32_t op, const uint8_t *name, size_t len, const uint8_t *args, size_t args_len, double constant);
 
-/* Makes a global object ahead of time, which is most of the work of opening a world. Returns 0 if
- * nothing was left to do. Also collects closed worlds. Call it while nobody waits. */
-NT_API int32_t nt_v8_prepare(nt_v8_rt *);
+/* Makes a global object ahead of time, which is most of the work before a world's first script. Without
+ * `sure`, only when an open world still needs one. Returns 0 if nothing was left to do. Also collects
+ * closed worlds. Call it while nobody waits. */
+NT_API int32_t nt_v8_prepare(nt_v8_rt *, int32_t sure);
 NT_API uint32_t nt_v8_world_open(nt_v8_rt *, const nt_v8_page *page, const uint8_t *name, size_t len);
 /* Drops every object of the world that is still held. Other worlds may keep its functions, which then
  * no longer reach the host. */
 NT_API void nt_v8_world_close(nt_v8_rt *, uint32_t world);
+
+/* Shows an interface of workers in a world, which has the others from the start. */
+NT_API void nt_v8_expose(nt_v8_rt *, uint32_t world, uint32_t iface);
+/* A function as it was before any script could replace it: "setTimeout", "clearTimeout" or "error" of the console. */
+NT_API nt_v8_val nt_v8_original(nt_v8_rt *, uint32_t world, const uint8_t *name, size_t len);
+/* Defines the members named `ontouch...`, which a world has only for a touch screen. */
+NT_API void nt_v8_show_touch(nt_v8_rt *, uint32_t world);
+
+/* The snapshot is a world that no script has touched, written when the program is built. Every new world
+ * is a copy of it, which takes half as long as making one from the table.
+ *
+ * To write one, call nt_v8_record on a new runtime, open one world, and call nt_v8_snapshot. The text is
+ * good until the runtime is freed, which is all that can follow. */
+NT_API void nt_v8_record(nt_v8_rt *);
+NT_API void nt_v8_snapshot(nt_v8_rt *, uint32_t world, nt_v8_text *out);
+/* Before the first runtime starts. `data` stays where it is, at a multiple of 8. A runtime with another table of interfaces
+ * than the one it was made with does without. */
+NT_API void nt_v8_use_snapshot(const uint8_t *data, size_t len);
 
 NT_API nt_v8_val nt_v8_run(nt_v8_rt *, uint32_t world, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len, uint32_t line); /* (js) */
 /* The text of an `on...` attribute as a function. The last scope is the innermost. */
@@ -249,6 +271,14 @@ NT_API void nt_v8_ret_missing(nt_v8_rt *);
  * are until the script that called gives control back, by its next host call or its end. Until then the
  * getters that nt.script.Member describes as answers about the tree need no host call. */
 NT_API void nt_v8_lend_tree(nt_v8_rt *, const nt_v8_tree_node *nodes, size_t count);
+/* The answer to a call with NT_V8_QUICK in its operation, which the shim makes for members that
+ * nt_v8_quicken names. Its arguments are bare: a node has only its id, and a text was a string already.
+ * Without this answer the host must have changed nothing, and the shim makes the ordinary call. */
+enum { NT_V8_CHANGED = 1, NT_V8_CHANGED_FIRST, NT_V8_MADE, NT_V8_MORE };
+#define NT_V8_QUICK 0x20000000u
+NT_API void nt_v8_ret_changed(nt_v8_rt *, uint32_t answer, nt_v8_node node, uint32_t iface, const nt_v8_tree_node *nodes, size_t count);
+/* Of the member that was added last. */
+NT_API void nt_v8_quicken(nt_v8_rt *);
 /* These put Chromium's words in front, such as "Failed to execute 'appendChild' on 'Node': ". */
 NT_API void nt_v8_throw_dom(nt_v8_rt *, const uint8_t *name, size_t len, const uint8_t *message, size_t message_len);
 NT_API void nt_v8_throw_type(nt_v8_rt *, const uint8_t *message, size_t len);
