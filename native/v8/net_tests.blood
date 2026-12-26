@@ -17,10 +17,26 @@ priv fn with_inbox<R>(h: u64, f: (mut Vec<nt.net.Event>) -> R from { f }) -> Opt
     }
 }
 
+/// Agrees to a WebSocket and greets, unless its path is `/closed`.
+fn open_line(h: u64, id: nt.net.RequestId, hello: str) {
+    let at = (hello.find("Sec-WebSocket-Key: ") ?? 0) + 19
+    let sum = std.crypto.Sha1.new()
+    sum.update(std.bytes.of_str("${hello[at..at + 24]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+    let key = Vec.filled<u8>(std.enc.base64_encoded_len(20, .Standard), 0)
+    let n = std.enc.base64_encode_into(sum.finish(), .Standard, mut key)
+    let chat = if hello.contains("Sec-WebSocket-Protocol: ") { "Sec-WebSocket-Protocol: chat\r\n" } else { "" }
+    let yes = "HTTP/1.1 101 OK\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n${chat}Sec-WebSocket-Accept: ${std.text.from_utf8_lossy(key[0..n])}\r\n\r\n"
+    let refuses = hello.starts_with("GET /closed ")
+    let answer = std.bytes.of_str(if refuses { "HTTP/1.1 403 No\r\n\r\n" } else { yes })
+    if !refuses { answer.push_bytes([0x81, 2, 'h', 'i']) }
+    let _ = with_inbox(h, { mut q => q.push(.Data { id, bytes: answer.clone() }) })
+}
+
 /// Tells what it was asked, unless the path asks for something else.
 layer Echo(h: u64): nt.net.Fetcher {
     fn start(move request: nt.net.Request) {
         let id = request.id
+        if request.stream { return open_line(h, id, std.text.from_utf8_lossy(request.body)) }
         let path = request.url[(request.url.find(".test") ?? 0) + 5..].clone()
         if path == "/down" {
             let _ = with_inbox(h, { mut q => q.push(.Failed { id, reason: "net::ERR_CONNECTION_REFUSED", detail: "" }) })
@@ -35,6 +51,7 @@ layer Echo(h: u64): nt.net.Fetcher {
                 headers = [nt.net.Header { name: "Content-Type", value: "application/json" }, nt.net.Header { name: "Set-Cookie", value: "s=1; HttpOnly" }].to_vec()
                 body.push_bytes(std.bytes.of_str("{\"a\":[1,\"\u{e9}\"]}"))
             }
+            "/referer" => { body.push_bytes(std.bytes.of_str(nt.net.find_header(request.headers, "referer") ?? "none")) }
             "/gone" => {
                 status = 404
                 body.push_bytes(std.bytes.of_str("no"))
@@ -59,11 +76,30 @@ layer Echo(h: u64): nt.net.Fetcher {
             }
         }
         let _ = with_inbox(h) { mut q =>
-            q.push(.Response { id, status, reason: if status == 200 { "OK" } else { "" }, http: 11, remote: "127.0.0.1:80", headers: headers.clone() })
+            q.push(.Response { id, status, reason: if status == 200 { "OK" } else { "" }, http: 11, remote: "127.0.0.1:80", headers: headers.clone(), size: 0, timing: nt.net.Timing.none() })
             let half = body.len() / 2
             q.push(.Data { id, bytes: body[..half].to_vec() })
             q.push(.Data { id, bytes: body[half..].to_vec() })
             if path != "/events" { q.push(.Finished { id, timing: nt.net.Timing.none(), received: body.len() }) }
+        }
+    }
+    /// Turns the frames of a client into those of a server, and answers a goodbye by hanging up.
+    fn send(id: nt.net.RequestId, bytes: [u8]) {
+        let out: Vec<u8> = []
+        let at: u64 = 0
+        let ends = false
+        while at < bytes.len() {
+            let n = (bytes[at + 1] & 127).to_u64()
+            out.push(bytes[at])
+            out.push(n.to_u8())
+            for i in 0..n { out.push(bytes[at + 6 + i] ^ bytes[at + 2 + (i & 3)]) }
+            ends = bytes[at] == 0x88
+            at += 6 + n
+        }
+        let _ = with_inbox(h) { mut q =>
+            q.push(.Sent { id, total: 1 << 20 })
+            q.push(.Data { id, bytes: out.clone() })
+            if ends { q.push(.Finished { id, timing: nt.net.Timing.none(), received: 0 }) }
         }
     }
     fn cancel(id: nt.net.RequestId) { let _ = id }
@@ -117,6 +153,51 @@ test "text encoders and decoders" {
             ("const d = new TextDecoder(); [d.decode(new Uint8Array([0xe2, 0x82]), { stream: true }), d.decode(new Uint8Array([0xac])), new TextEncoder().encodeInto('a\u{20ac}', new Uint8Array(3))]", "[\"\",\"\u{20ac}\",{\"read\":1,\"written\":1}]")
             ("try { new TextDecoder('utf-8', { fatal: true }).decode(new Uint8Array([255])) } catch (e) { e.name }", "\"TypeError\"")
             ("try { new TextDecoder('nope') } catch (e) { [e.name, e.message] }", "[\"RangeError\",\"Failed to construct 'TextDecoder': The encoding label provided ('nope') is invalid.\"]")
+        ])
+    }
+}
+
+test "load does not wait for a script's requests" {
+    let inbox = std.hot.box_new(Inbox { events: Box.new([]) })
+    provide { Native, WebSym, Echo(inbox), std.sys.Clock.Test } {
+        std.sys.Clock.Test.set_step(std.time.Duration { ns: 1_000_000 })
+        assert run_steps("<script>onload = () => { globalThis.loaded = document.readyState }; fetch('/slow')</script>", [("loaded", "\"complete\"")]) == 0
+    }
+    let _ = std.hot.try_box_drop<Inbox>(inbox)
+}
+
+test "web sockets" {
+    let hear = "const hear = s => { const all = []; for (const n of ['open', 'message', 'error', 'close']) s.addEventListener(n, e => all.push(n === 'message' ? e.data : n === 'close' ? [n, e.code, e.reason, e.wasClean, s.readyState] : n)); return new Promise(done => s.addEventListener('close', () => done(all))); };"
+    provide { Native, WebSym } {
+        asks([
+            ("{ $hear const s = new WebSocket('/live', ['chat', 'x']); s.onmessage = e => { if (e.data === 'hi') { s.send('\u{e9}'); s.send('end'); } else if (e.data === 'end') s.close(3000, 'done'); }; const all = await hear(s); return [s.url, s.protocol, s.bufferedAmount, all]; }",
+                "[\"wss://app.test/live\",\"chat\",0,[\"open\",\"hi\",\"\u{e9}\",\"end\",[\"close\",3000,\"done\",true,3]]]")
+            ("{ const s = new WebSocket('wss://app.test/b'); s.binaryType = 'arraybuffer'; const got = []; s.onmessage = e => { got.push(e.data); if (got.length === 2) s.binaryType = 'blob'; if (got.length === 3) s.close(); }; s.onopen = () => { s.send(new Uint8Array([1, 2]).subarray(1)); s.send(new Blob(['ab'])); }; await new Promise(f => { s.onclose = f; }); return [got[0], [...new Uint8Array(got[1])], await got[2].text(), got[2] instanceof Blob]; }",
+                "[\"hi\",[2],\"ab\",true]")
+            ("{ $hear return hear(new WebSocket('wss://app.test/closed')); }", "[\"error\",[\"close\",1006,\"\",false,3]]")
+            ("{ $hear const s = new WebSocket('/live'); s.close(); return hear(s); }", "[\"error\",[\"close\",1006,\"\",false,3]]")
+            ("{ globalThis.why = f => { try { f(); return 'fine'; } catch (e) { return `$${e.name}: $${e.message}`; } }; return why(() => new WebSocket('ftp://x/')); }",
+                "\"SyntaxError: Failed to construct 'WebSocket': The URL's scheme must be either 'http', 'https', 'ws', or 'wss'. 'ftp' is not allowed.\"")
+            ("why(() => new WebSocket('wss://x/#a'))", "\"SyntaxError: Failed to construct 'WebSocket': The URL contains a fragment identifier ('a'). Fragment identifiers are not allowed in WebSocket URLs.\"")
+            ("why(() => new WebSocket('wss://x/', ['a', 'a']))", "\"SyntaxError: Failed to construct 'WebSocket': The subprotocol 'a' is duplicated.\"")
+            ("why(() => new WebSocket('ws://x.test/'))", "\"SecurityError: Failed to construct 'WebSocket': An insecure WebSocket connection may not be initiated from a page loaded over HTTPS.\"")
+            ("{ const s = new WebSocket('/live'); const got = [why(() => s.send('a')), why(() => s.close(1001)), s.readyState, WebSocket.OPEN]; s.close(); return got; }",
+                "[\"InvalidStateError: Failed to execute 'send' on 'WebSocket': Still in CONNECTING state.\",\"InvalidAccessError: Failed to execute 'close' on 'WebSocket': The close code must be either 1000, or between 3000 and 4999. 1001 is neither.\",0,1]")
+        ])
+    }
+}
+
+test "fetch says where it comes from as the page wants" {
+    provide { Native, WebSym } {
+        asks([
+            ("(await fetch('/referer')).text()", "\"https://app.test/one?q=1\"")
+            ("(await fetch('/referer', { referrer: '/x?y#z' })).text()", "\"https://app.test/x?y\"")
+            ("(await fetch('/referer', { referrer: 'https://other.test/x' })).text()", "\"https://app.test/one?q=1\"")
+            ("(await fetch('/referer', { referrer: '' })).text()", "\"none\"")
+            ("(await fetch('/referer', { referrerPolicy: 'no-referrer' })).text()", "\"none\"")
+            ("fetch('/referer', { referrerPolicy: 'x' })", "\"TypeError: Failed to execute 'fetch' on 'Window': Failed to read the 'referrerPolicy' property from 'RequestInit': The provided value 'x' is not a valid enum value of type ReferrerPolicy.\"")
+            ("{ const m = document.createElement('meta'); m.name = 'referrer'; m.content = 'never'; document.body.append(m); const a = await (await fetch('/referer')).text(); m.content = 'origin'; return [a, await (await fetch('/referer', { referrer: '/x' })).text(), document.referrer]; }",
+                "[\"none\",\"https://app.test/\",\"\"]")
         ])
     }
 }
