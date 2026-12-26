@@ -74,3 +74,8 @@ Checked with Blood 0.0.23. Add what you learn, with how you checked it.
 - **A file can't be embedded at compile time.** `tools/gen-licenses.py` writes a source file with raw strings instead. 200 KB of them compile without trouble.
 - **Fixed arrays have no `contains`** either, only `Vec` does.
 - **`if kind == .Other { code: X } {` doesn't parse,** since the first brace opens the body. Write `kind is .Other { code } && code == X`.
+- **`BLOOD_CC` can add flags for the linker,** which `package.blood` refuses: point it to a script that
+  passes everything on to `clang` and adds yours when an argument ends in `.rsp`. That is how to get a
+  link map for `tools/size.sh`. On Linux add `-fuse-ld=lld` too, which Blood otherwise does itself.
+- **`--opt s` made the program 1.8 MB smaller and captures of a long table 10% slower,** and `--lto`
+  made it larger (Linux, 0.0.23). So the program is built with the defaults.
