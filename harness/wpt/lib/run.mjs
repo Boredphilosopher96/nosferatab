@@ -96,7 +96,8 @@ export class Runner {
         });
       };
     });
-    page.bound ??= await Promise.all([page.call('Runtime.addBinding', { name: '__wptReport' }), page.call('Runtime.addBinding', { name: '__wptDriver' })]);
+    page.bound ??= await Promise.all([page.call('Runtime.addBinding', { name: '__wptReport' }), page.call('Runtime.addBinding', { name: '__wptDriver' }),
+      page.call('Page.addScriptToEvaluateOnNewDocument', { source: `window.__wptScale = ${this.scale}` })]);
     page.navigate(this.origin + test.url).catch(() => {});
     return unpack(await report);
   }

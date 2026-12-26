@@ -1,6 +1,8 @@
 // The checkout of web-platform-tests at the pinned commit, its list of tests, and its server.
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -70,15 +72,26 @@ export function listTests(dirs) {
 const readFuzzy = (list) => (list ?? []).map(([key, limits]) => ({ ref: key?.[1] ?? null, limits }));
 export const fuzzyFor = (test, ref) => (test.fuzzy.find((f) => f.ref === ref) ?? test.fuzzy.find((f) => !f.ref))?.limits ?? [[0, 0], [0, 0]];
 
+const freePort = () => new Promise((resolve) => {
+  const s = net.createServer().listen(0, () => { const { port } = s.address(); s.close(() => resolve(port)); });
+});
+
 export class Server {
-  // `scale` stretches the time limits that the tests set for themselves.
-  static async start({ scale = 1 } = {}) {
+  // On ports of its own, so that several runs can go on at once.
+  static async start() {
     checkHosts();
-    const read = (name) => fs.readFileSync(path.join(HERE, 'inject', name), 'utf8');
-    fs.writeFileSync(path.join(ROOT, 'resources/testharnessreport.js'), read('testharnessreport.js').replace('%TIMEOUT_SCALE%', String(scale)));
-    fs.writeFileSync(path.join(ROOT, 'resources/testdriver-vendor.js'), read('testdriver-vendor.js'));
+    for (const name of ['testharnessreport.js', 'testdriver-vendor.js']) {
+      const wanted = fs.readFileSync(path.join(HERE, 'inject', name)), at = path.join(ROOT, 'resources', name);
+      if (wanted.equals(fs.readFileSync(at))) continue;
+      fs.writeFileSync(`${at}.${process.pid}`, wanted);
+      fs.renameSync(`${at}.${process.pid}`, at);
+    }
     const self = new Server();
-    self.child = spawn('./wpt', ['serve', '--no-h2'], { cwd: ROOT, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const port = await freePort();
+    self.origin = `http://${HOST}:${port}`;
+    self.config = path.join(os.tmpdir(), `wpt-config-${process.pid}.json`);
+    fs.writeFileSync(self.config, JSON.stringify({ check_subdomains: false, ports: { http: [port, 'auto'], https: ['auto', 'auto'], ws: ['auto'], wss: ['auto'] } }));
+    self.child = spawn('./wpt', ['serve', '--no-h2', '--config', self.config], { cwd: ROOT, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
     let log = '';
     for (const s of [self.child.stdout, self.child.stderr]) s.on('data', (d) => { log = (log + d).slice(-4000); });
     self.child.on('exit', () => { self.gone = true; });
@@ -92,9 +105,8 @@ export class Server {
     return self;
   }
 
-  origin = `http://${HOST}:8000`;
-
   stop() {
+    fs.rmSync(this.config, { force: true });
     try { process.kill(-this.child.pid, 'SIGINT'); } catch { /* it has ended */ }
     const child = this.child;
     setTimeout(() => { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* it has ended */ } }, 1500);

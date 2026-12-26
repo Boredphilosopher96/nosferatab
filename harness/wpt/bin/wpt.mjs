@@ -44,12 +44,13 @@ async function run(tests, name) {
   if (!name.startsWith('chromium') && !opt.browser) throw new Error('--browser EXE is missing');
   const reference = name === 'chromium';
   const seconds = Number(opt.seconds ?? (reference ? 11 : 5));
-  // Tests give up shortly before the runner does, so that they still report what they know.
-  const server = await Server.start({ scale: reference ? 1 : Math.max(0.1, (seconds - 1) / 10) });
+  const server = await Server.start();
   const results = {}, start = Date.now();
   let count = 0, said = 0;
   try {
     const runner = new Runner({ exe: reference ? null : path.resolve(opt.browser), origin: server.origin, seconds,
+      // Tests give up shortly before the runner does, so that they still report what they know.
+      scale: reference ? 1 : Math.max(0.1, (seconds - 1) / 10),
       jobs: Number(opt.jobs ?? os.availableParallelism() * 2), memory: Number(opt.memory) });
     await runner.all(tests, (test, result) => {
       results[test.url] = result;
