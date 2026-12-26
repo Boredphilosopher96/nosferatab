@@ -2389,11 +2389,32 @@ v8::MaybeLocal<v8::Module> resolve(Local<v8::Context>, size_t index, Local<v8::M
   type_error(iso, "A module request was not linked");
   return {};
 }
+// `import.meta.resolve()`. `data` is the module's address.
+void meta_resolve(const v8::FunctionCallbackInfo<Value> &info) {
+  v8::Isolate *iso = info.GetIsolate();
+  Local<v8::Context> cx = iso->GetCurrentContext();
+  World *w = world_of(cx);
+  Local<v8::String> name;
+  if (!info[0]->ToString(cx).ToLocal(&name) || !w) return;
+  Borrowed borrowed(w->rt);
+  Asked asked(w);
+  Args args(2);
+  Text text;
+  if (!put_value(w->rt, info.Data(), text, args.at[0]) || !put_value(w->rt, name, text, args.at[1])) return;
+  v8::ReturnValue<Value> rv = info.GetReturnValue();
+  call_host(w, nullptr, NT_V8_RESOLVE, info.This(), &rv, {}, 0, args.at, 2, text);
+}
 void import_meta(Local<v8::Context> cx, Local<v8::Module> module, Local<v8::Object> meta) {
   v8::Isolate *iso = v8::Isolate::GetCurrent();
   Local<v8::String> url;
   Module *m = module_info(static_cast<nt_v8_rt *>(iso->GetData(0)), module);
-  if (m && nt_str(iso, m->url.data(), m->url.size()).ToLocal(&url)) (void)meta->CreateDataProperty(cx, literal(iso, "url"), url);
+  if (m && nt_str(iso, m->url.data(), m->url.size()).ToLocal(&url)) {
+    (void)meta->CreateDataProperty(cx, literal(iso, "url"), url);
+    Local<v8::Function> f;
+    if (!v8::Function::New(cx, meta_resolve, url, 1, v8::ConstructorBehavior::kThrow).ToLocal(&f)) return;
+    f->SetName(literal(iso, "resolve"));
+    (void)meta->CreateDataProperty(cx, literal(iso, "resolve"), f);
+  }
 }
 // `import x from 'y' with {type: 'json'}`. `width` is how many entries V8 lists for each attribute.
 Attributes attributes_of(v8::Isolate *iso, Local<v8::FixedArray> all, int width) {

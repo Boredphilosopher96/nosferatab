@@ -74,6 +74,8 @@ enum { NT_V8_VALUE_NONE, NT_V8_VALUE_BOOL, NT_V8_VALUE_NUMBER, NT_V8_VALUE_TEXT 
  * argument after the function's own is the group of that window. Without one the host throws what
  * strangers get. */
 #define NT_V8_STAND_IN 0x5f54u
+// Answers the address that a module specifier, the second argument, has for the module at the first.
+#define NT_V8_RESOLVE 0x5c05u
 // The name with which a worker's world opens. No page or driver can give it.
 #define NT_V8_WORKER "\x01worker"
 /* The short way for what scripts do most, setting one property of a node's inline style: by its JavaScript name, or by
