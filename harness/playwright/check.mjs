@@ -45,6 +45,10 @@ assert.deepEqual([picture.readUInt32BE(16), picture.readUInt32BE(20)], [1280, 72
 const video = file(first, 'video')
 assert.equal(video.readUInt32BE(0), 0x1a45dfa3, 'the video is a WebM file')
 assert(video.length > 2000, `the video has only ${video.length} bytes`)
+if (!/chrom/i.test(path.basename(browser))) {
+  const [recorded] = tests.find((t) => t.title === 'a recording as proof').results
+  assert.equal(file(recorded, 'proof').toString('latin1', 4, 8), 'ftyp', 'the recording is an MP4 file')
+}
 // The names in a zip archive are plain text.
 const trace = file(second, 'trace').toString('latin1')
 for (const part of ['.trace', '.network', 'resources/', '.jpeg']) assert(trace.includes(part), `the trace has no ${part}`)

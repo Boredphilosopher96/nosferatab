@@ -43,6 +43,33 @@ The files of `--state` are what Playwright's `context.storageState({ path })` wr
 to the sites they belong to, so two deployments mostly need one each. The report leaves out what follows a `?` in
 the two addresses, but paths, elements and texts that changed are in it.
 
+## Recordings for a pull request
+
+On a Mac the browser itself can write an MP4 file of each test, without Playwright's ffmpeg. Use this `test` in place
+of Playwright's:
+
+```js
+import { test as base } from '@playwright/test'
+
+export const test = base.extend({
+  page: async ({ page }, use, info) => {
+    const path = info.outputPath('proof.mp4')
+    const session = await page.context().newCDPSession(page)
+    await session.send('Nosferatab.startVideo', { path })
+    await use(page)
+    await session.send('Nosferatab.stopVideo')
+    await info.attach('proof', { path, contentType: 'video/mp4' })
+  },
+})
+```
+
+`gh pr comment NUMBER --body 'Orders can be sorted again' --attach test-results/…/proof.mp4` shows it in the pull
+request, and `nosferatab compare before.mp4 after.mp4` tells where two runs first differ. `path` has to be absolute, in
+the working folder or the one for temporary files. `fps` is 30 unless you name another.
+
+On Linux there is no H.264 encoder yet, only one that keeps every sample: 26 tests took 136 MB, the largest 14 MB.
+Use Playwright's `video: 'on'` there. Its WebM files took 1.5 MB for the same tests, and GitHub shows them too.
+
 ## Chrome's DevTools
 
 Start `nosferatab serve --port 9222 --allow-origin devtools://devtools`, take the `webSocketDebuggerUrl` of a
