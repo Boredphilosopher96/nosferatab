@@ -163,6 +163,10 @@ static int on_timer(CURLM *multi, long ms, void *user) {
 
 void nt_deliver(job *j, const uint8_t *data, size_t len, uint64_t more) {
   nt_net *net = j->net;
+  if (j->drain_until) {
+    j->drained += len;
+    return;
+  }
   event *last = net->last;
   if (last && last->e.kind == NT_NET_DATA && last->key == j->key && last->body.len + len <= JOIN_MAX) {
     nt_push(&last->body, data, len);
@@ -188,7 +192,7 @@ static size_t on_body(char *data, size_t size, size_t n, void *user) {
     return CURL_WRITEFUNC_PAUSE;
   }
   nt_deliver(j, (const uint8_t *)data, size * n, UINT64_MAX);
-  return size * n;
+  return j->drained > DRAIN_MAX ? CURL_WRITEFUNC_ERROR : size * n;
 }
 
 /* Header bytes are Latin-1 to a browser. */
@@ -338,6 +342,7 @@ static void drop(job *j) {
       *at = j->next;
       break;
     }
+  if (j->drain_until) net->drains--;
   if (j->is_open) nt_want(net, j->socket, 0);
   if (j->curl) curl.multi_remove_handle(crowd_of(j)->multi, j->curl);
   if (j->http) nt_http_drop(j);
@@ -345,6 +350,10 @@ static void drop(job *j) {
 }
 
 void nt_done(job *j, uint64_t received) {
+  if (j->drain_until) {
+    drop(j);
+    return;
+  }
   event *e = nt_emit(j->net, j->key, NT_NET_FINISHED, (buffer){0});
   read_timing(j, e->e.timing);
   e->e.timing[5] = j->http ? (double)(nt_now() - j->started) / 1e6 : phase(j->curl, CURLINFO_TOTAL_TIME_T);
@@ -353,7 +362,7 @@ void nt_done(job *j, uint64_t received) {
 }
 
 void nt_fail(job *j, const char *name, const char *detail) {
-  emit_failure(j->net, j->key, name, detail);
+  if (!j->drain_until) emit_failure(j->net, j->key, name, detail);
   drop(j);
 }
 
@@ -601,8 +610,16 @@ static void settle(nt_net *net) {
       if (j->is_open && (j->readable || (j->writable && j->out.len))) stream_step(j);
     }
   if (net->has_room || net->patience != NEVER) nt_http_settle(net);
+  int64_t now = net->drains ? nt_now() : 0, drained = NEVER;
+  if (net->drains)
+    for (job *j = net->running, *next; j; j = next) {
+      next = j->next;
+      if (!j->drain_until) continue;
+      if (j->drain_until <= now) drop(j);
+      else if (j->drain_until < drained) drained = j->drain_until;
+    }
   /* An alarm that comes too early does no harm, so setting it back would only cost. */
-  int64_t next = net->patience;
+  int64_t next = net->patience < drained ? net->patience : drained;
   for (int i = 0; i < 2; i++)
     if (net->crowds[i].due < next) next = net->crowds[i].due;
   if (next < net->alarm) {
@@ -818,6 +835,11 @@ void nt_net_send(nt_net *net, uint64_t key, const uint8_t *bytes, size_t len) {
   pthread_mutex_unlock(&net->lock);
 }
 
+/* The bodies of redirects and preflights are short, as a rule. */
+static int may_drain(const job *j) {
+  return j->answered && !j->paused && !j->held && !(j->flags & NT_NET_STREAM) && ((j->status >= 300 && j->status < 400) || !strcmp(j->method, "OPTIONS"));
+}
+
 /* Cancels every request whose key, without its lowest `shift` bits, is `key`. */
 static void cancel(nt_net *net, uint64_t key, int shift) {
   int some = 0;
@@ -825,7 +847,12 @@ static void cancel(nt_net *net, uint64_t key, int shift) {
   for (job *j = net->running, *next; j; j = next) {
     next = j->next;
     if (j->key >> shift != key) continue;
-    drop(j);
+    if (!shift && may_drain(j)) {
+      /* Its number may be somebody else's from now on. */
+      j->key = UINT64_MAX;
+      j->drain_until = nt_now() + DRAIN_NS;
+      net->drains++;
+    } else drop(j);
     some = 1;
   }
   net->last = NULL;

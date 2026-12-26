@@ -17,7 +17,6 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-#define HEAD_MAX (256u << 10)
 #define CONNECT_NS 60000000000
 /* Connections without a request that stay open, for all servers together. */
 #define IDLE_MAX 32
@@ -458,6 +457,10 @@ static int body(nt_conn *c, const uint8_t *data, size_t len) {
   if (h->coding == PLAIN) nt_deliver(c->job, data, len, h->state == LENGTH ? h->left - len : UINT64_MAX);
   else if (!inflate_body(c->job, data, len)) {
     fail(c, "net::ERR_CONTENT_DECODING_FAILED", "");
+    return 0;
+  }
+  if (c->job->drained > DRAIN_MAX) {
+    fail(c, "", "");
     return 0;
   }
   return 1;
