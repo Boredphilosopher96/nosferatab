@@ -1177,6 +1177,45 @@ static size_t used_heap(nt_v8_rt *rt) {
   return h.used_heap_size();
 }
 
+// Shorter scripts compile fast enough, and all sources together stay below the second number.
+static constexpr int kLongScript = 16 << 10, kKnownScripts = 16 << 20;
+
+// The code of a script that ran before. The caller gives it to V8, which deletes it.
+static v8::ScriptCompiler::CachedData *code_of(nt_v8_rt *rt, Local<v8::String> source, bool module) {
+  if (source->Length() < kLongScript) return nullptr;
+  for (auto i = rt->known.begin(); i != rt->known.end(); ++i) {
+    if (!i->code || i->module_code != module || !i->source.Get(rt->iso)->StringEquals(source)) continue;
+    Known k = std::move(*i);
+    rt->known.erase(i);
+    rt->known.push_back(std::move(k));
+    v8::ScriptCompiler::CachedData &code = *rt->known.back().code;
+    return new v8::ScriptCompiler::CachedData(code.data, code.length);
+  }
+  return nullptr;
+}
+static void know(nt_v8_rt *rt, uint32_t world, Local<v8::String> source, Local<v8::UnboundScript> script, Local<v8::UnboundModuleScript> module) {
+  if (source->Length() < kLongScript) return;
+  rt->known.push_back({v8::Global<v8::String>(rt->iso, source), world, v8::Global<v8::UnboundScript>(rt->iso, script),
+                       v8::Global<v8::UnboundModuleScript>(rt->iso, module), !module.IsEmpty(), nullptr});
+}
+// The code of a page's scripts as it is at the end, with every function that ran.
+static void keep_code(nt_v8_rt *rt, uint32_t world, bool keep) {
+  Enter e(rt);
+  for (Known &k : rt->known) {
+    if (k.code || k.world != world) continue;
+    if (keep) k.code.reset(k.module_code ? v8::ScriptCompiler::CreateCodeCache(k.module.Get(rt->iso)) : v8::ScriptCompiler::CreateCodeCache(k.script.Get(rt->iso)));
+    k.script.Reset();
+    k.module.Reset();
+  }
+  std::erase_if(rt->known, [&](const Known &k) { return !k.code && k.world == world; });
+  int all = 0;
+  for (size_t i = rt->known.size(); i-- > 0;) {
+    if (!rt->known[i].code) continue;
+    all += rt->known[i].source.Get(rt->iso)->Length();
+    if (all > kKnownScripts) rt->known.erase(rt->known.begin() + i);
+  }
+}
+
 extern "C" {
 
 void nt_v8_init(const uint8_t *flags, size_t flags_len, int32_t workers) {
@@ -1244,9 +1283,13 @@ void nt_v8_collect(nt_v8_rt *rt) {
   rt->iso->LowMemoryNotification();
   rt->kept = used_heap(rt);
 }
+// A collection takes as long as marking what is alive, so there has to be enough to gain.
+static bool is_untidy(nt_v8_rt *rt) {
+  size_t used = used_heap(rt);
+  return used > kSmallHeap && used > rt->kept + rt->kept / 2;
+}
 void nt_v8_tidy(nt_v8_rt *rt) {
-  // A collection takes as long as marking what is alive, so there has to be enough to gain.
-  if (used_heap(rt) > kSmallHeap && used_heap(rt) > rt->kept + rt->kept / 2) nt_v8_collect(rt);
+  if (is_untidy(rt)) nt_v8_collect(rt);
 }
 void nt_v8_heap_stats(nt_v8_rt *rt, nt_v8_heap *o) {
   v8::Isolate::Scope is(rt->iso);
@@ -1426,10 +1469,11 @@ static void close_world(nt_v8_rt *rt, uint32_t id) {
 }
 void nt_v8_world_close(nt_v8_rt *rt, uint32_t id) {
   if (id >= rt->worlds.size() || !rt->worlds[id]) return;
-  bool main = rt->worlds[id]->main;
-  close_world(rt, id);
   // V8 can't know that a whole page is garbage now. It would keep it until the next one is as large.
-  if (main) nt_v8_tidy(rt);
+  bool tidy = rt->worlds[id]->main && is_untidy(rt);
+  keep_code(rt, id, tidy);
+  close_world(rt, id);
+  if (tidy) nt_v8_collect(rt);
 }
 
 // ---- code
@@ -1441,7 +1485,11 @@ nt_v8_val nt_v8_run(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size_t 
   v8::ScriptOrigin origin(n, line ? int(line) - 1 : 0);
   Local<v8::Script> script;
   Local<Value> r;
-  if (!v8::Script::Compile(cx, s, &origin).ToLocal(&script) || !script->Run(cx).ToLocal(&r)) return caught(rt, cx, tc);
+  v8::ScriptCompiler::CachedData *code = code_of(rt, s, false);
+  v8::ScriptCompiler::Source src(s, origin, code);
+  if (!v8::ScriptCompiler::Compile(cx, &src, code ? v8::ScriptCompiler::kConsumeCodeCache : v8::ScriptCompiler::kNoCompileOptions).ToLocal(&script)) return caught(rt, cx, tc);
+  if (!code) know(rt, world, s, script->GetUnboundScript(), {});
+  if (!script->Run(cx).ToLocal(&r)) return caught(rt, cx, tc);
   return make(rt, r);
 }
 nt_v8_val nt_v8_invoke(nt_v8_rt *rt, uint32_t world, nt_v8_val function, nt_v8_val self, const nt_v8_val *args, size_t argc) {
@@ -1526,9 +1574,11 @@ nt_v8_val nt_v8_module(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size
   Local<v8::String> s, n;
   if (!nt_str(iso, source, len).ToLocal(&s) || !nt_str(iso, url, url_len).ToLocal(&n)) { fail_with(rt, "RangeError: the module is too large"); return 0; }
   v8::ScriptOrigin origin(n, 0, 0, false, -1, {}, false, false, true);
-  v8::ScriptCompiler::Source src(s, origin);
+  v8::ScriptCompiler::CachedData *code = code_of(rt, s, true);
+  v8::ScriptCompiler::Source src(s, origin, code);
   Local<v8::Module> m;
-  if (!v8::ScriptCompiler::CompileModule(iso, &src).ToLocal(&m)) return caught(rt, cx, tc);
+  if (!v8::ScriptCompiler::CompileModule(iso, &src, code ? v8::ScriptCompiler::kConsumeCodeCache : v8::ScriptCompiler::kNoCompileOptions).ToLocal(&m)) return caught(rt, cx, tc);
+  if (!code) know(rt, world, s, {}, m->GetUnboundModuleScript());
   rt->modules.emplace(m->GetIdentityHash(), Module{v8::Global<v8::Module>(iso, m), world, std::string(reinterpret_cast<const char *>(url), url_len), {}, {}});
   return make(rt, m);
 }

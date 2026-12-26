@@ -149,7 +149,20 @@ struct Watch {
   bool stopped = false;
 };
 
+// A long script, whose compiled code outlives a full collection. V8's own cache doesn't.
+struct Known {
+  v8::Global<v8::String> source;
+  // While its page is open:
+  uint32_t world;
+  v8::Global<v8::UnboundScript> script;
+  v8::Global<v8::UnboundModuleScript> module;
+  bool module_code;
+  // Afterwards:
+  std::unique_ptr<v8::ScriptCompiler::CachedData> code;
+};
+
 struct nt_v8_rt {
+  std::deque<Known> known;     // the most recent last
   size_t kept = 0;  // bytes of heap after the last full collection that we asked for
   Watch watch;
   v8::Isolate *iso;
