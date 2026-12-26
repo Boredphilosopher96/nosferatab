@@ -50,7 +50,7 @@ turns it off.
 | `video` | An MP4 file, plus one picture of up to nine key moments with their times, because an agent can read that and not a video |
 | `evaluate` | Runs JavaScript in the page, awaits it, and answers JSON |
 | `run` | Several of these in one call, in order, up to the first failure |
-| `advance` | Moves page time on, for timers and animations. Replies as `act` does |
+| `advance` | Moves page time on, for timers and animations, or jumps to the end of all animations. Replies as `act` does |
 
 `snapshot` is made to be short. Wrappers without a meaning are gone, a name isn't repeated as text, and
 only states that matter are told. Its roles, names and states are Chromium's, so what it calls
