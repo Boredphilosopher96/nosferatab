@@ -46,7 +46,7 @@ priv fn mark_image(mut p: Page, node: nt.base.NodeId, anew: bool) {
 priv fn image_changed(mut p: Page, node: nt.base.NodeId, parent: nt.base.NodeId, attribute: Option<nt.base.Atom>) {
     let n = p.doc.node(node)
     if n.kind != .Element { return }
-    if n.ns == .Svg && n.name == nt.base.names.IMAGE {
+    if n.ns == .Svg && (n.name == nt.base.names.IMAGE || n.name == nt.base.names.FE_IMAGE) {
         let is_address = if attribute is .Some(a) { a == nt.base.names.HREF || a == nt.base.names.XLINK_HREF } else { true }
         if is_address { mark_image(mut p, node, attribute.is_some()) }
         return
@@ -59,7 +59,10 @@ priv fn image_changed(mut p: Page, node: nt.base.NodeId, parent: nt.base.NodeId,
     }
     if p.doc.shows_image(node) {
         match attribute {
-            .Some(a) if n.name == nt.base.names.INPUT => if a == nt.base.names.SRC || a == nt.base.names.TYPE { mark_image(mut p, node, true) }
+            .Some(a) if n.name == nt.base.names.INPUT => {
+                if a == nt.base.names.SRC || a == nt.base.names.TYPE { mark_image(mut p, node, true) }
+                else if a == nt.base.names.ALT || a == nt.base.names.TITLE || a == nt.base.names.VALUE { p.invalidate(.Layout) }
+            }
             .Some(a) => {
                 if a == nt.base.names.SRC || a == nt.base.names.SRCSET || a == nt.base.names.SIZES || a == nt.base.names.CROSSORIGIN || a == nt.base.names.REFERRERPOLICY {
                     mark_image(mut p, node, a == nt.base.names.SRC)
@@ -73,6 +76,14 @@ priv fn image_changed(mut p: Page, node: nt.base.NodeId, parent: nt.base.NodeId,
             .None => mark_image(mut p, node, false)
         }
         return
+    }
+    if n.name == nt.base.names.VIDEO || n.name == nt.base.names.EMBED || n.name == nt.base.names.OBJECT {
+        let counts = match attribute {
+            .Some(a) => a == nt.base.names.POSTER || n.name != nt.base.names.VIDEO && (a == nt.base.names.SRC || a == nt.base.names.DATA || a == nt.base.names.TYPE)
+            .None => true
+        }
+        if counts && p.doc.picture_attr(node).is_some() { mark_image(mut p, node, attribute.is_some()) }
+        else if counts && p.images.shown(p.doc.handle(node)).is_some() { no_image(mut p, p.doc.handle(node)) }
     }
     media_changed(mut p, node, parent, attribute)
     if n.name != nt.base.names.SOURCE || parent.is_none() || p.doc.node(parent).name != nt.base.names.PICTURE { return }
@@ -156,7 +167,7 @@ priv fn has_image(p: Page, node: nt.base.NodeId, media: nt.css.Media) -> bool {
 /// Whether an attribute gives an image as a `data:` address.
 priv fn names_data(p: Page, node: nt.base.NodeId) -> bool {
     let d = p.doc.node(node)
-    let name = if d.ns == .Svg { nt.base.names.HREF } else { nt.base.names.SRC }
+    let name = if d.ns == .Svg { nt.base.names.HREF } else { p.doc.picture_attr(node) ?? nt.base.names.SRC }
     is_data(p.doc.attr(node, name) ?? "") || is_data(p.doc.attr(node, nt.base.names.SRCSET) ?? "")
 }
 priv fn is_data(url: view str) -> bool {
@@ -218,6 +229,15 @@ priv fn sweep(mut images: nt.image.Images, doc: nt.dom.Doc, styles: nt.style.Sty
                 used[row.to_u64()] = true
             }
         }
+        for prop in WITH_REFERENCES {
+            let .Some(v) = styles.rare_row(i).get(prop) else { continue }
+            for k in 0..nt.style.part_count(v) {
+                let .Some(address) = file_in(v, k) else { continue }
+                let .Some(row) = images.find(images.reference_key(address)) else { continue }
+                while used.len() <= row.to_u64() { used.push(false) }
+                used[row.to_u64()] = true
+            }
+        }
     }
     images.sweep({ n => doc.resolve(n).is_some() }, { row => row.to_u64() < used.len() && used[row.to_u64()] })
 }
@@ -229,7 +249,16 @@ priv const WITH_IMAGES: [u16; 5] = [
     nt.css.prop.BACKGROUND_IMAGE, nt.css.prop.MASK_IMAGE, nt.css.prop.BORDER_IMAGE_SOURCE, nt.css.prop.LIST_STYLE_IMAGE, nt.css.prop.CONTENT
 ]
 
+/// The properties that can name an element of an SVG file.
+priv const WITH_REFERENCES: [u16; 3] = [nt.css.prop.FILTER, nt.css.prop.BACKDROP_FILTER, nt.css.prop.CLIP_PATH]
+
+/// The address of the file that part `i` names an element of.
+priv fn file_in(v: nt.css.Value, i: u64) -> Option<view str> {
+    if nt.style.part(v, i) is .Url(a) && a.contains("#") && !a.starts_with("#") { .Some(a) } else { .None }
+}
+
 priv fn style_key(images: nt.image.Images, prop: u16, address: view str) -> u64 {
+    if WITH_REFERENCES.any({ p => p == prop }) { return images.reference_key(address) }
     if prop == nt.css.prop.MASK_IMAGE { images.mask_key(address) } else { images.key_of(address) }
 }
 
@@ -285,17 +314,23 @@ priv fn find_backgrounds(mut p: Page) -> bool {
     let shapes = false
     for (prop, address) in wanted {
         let key = style_key(p.images, prop, address)
+        take_part_of_known(mut p, key, address)
         if prop == nt.css.prop.LIST_STYLE_IMAGE || prop == nt.css.prop.CONTENT { shapes = true }
         let row = p.images.find(key) ?? 0
         if row != 0 && p.images.get(row).state != .Wanted { continue }
         let node = nt.base.NodeRef { node: nt.base.NodeId.none(), generation: 0 }
-        if prop == nt.css.prop.MASK_IMAGE {
-            row = p.images.add(key) ?? 0
-            if row == 0 { break }
-            let url = nt.net.Url.parse(address, .Some(p.base_url.clone())) ?? missing_url()
+        let is_reference = WITH_REFERENCES.any({ p => p == prop })
+        if prop == nt.css.prop.MASK_IMAGE || is_reference {
+            let (own, file) = begin_image(mut p, key, row, if is_reference { file_part(address) } else { address.clone() }, node)
+            row = file
+            if own == 0 { break }
+            asked = true
+            if file == 0 { continue }
+            let url = nt.net.Url.parse(nt.css.plain_address(address), .Some(p.base_url.clone())) ?? missing_url()
             let ask = nt.net.Ask.get(url, .Image, p.net_owner, p.asker())
-            ask.mode = .Cors
+            ask.mode = if is_reference { .SameOrigin } else { .Cors }
             ask.credentials = .SameOrigin
+            modify_ask(mut ask, address)
             let id = p.start(move ask)
             p.pending.push(Pending { id, node, purpose: .Image, goal: .Image { row } })
         } else if ask_image(mut p, key, row, address, node, true) == 0 { break }
@@ -312,18 +347,64 @@ priv fn images_of(row: nt.style.RareGroup, dpr: f32, mut to: Vec<(u16, str)>) {
             if address_in(v, k, dpr) is .Some(a) { to.push((prop, a.to_owned())) }
         }
     }
+    for prop in WITH_REFERENCES {
+        let .Some(v) = row.get(prop) else { continue }
+        for k in 0..nt.style.part_count(v) { if file_in(v, k) is .Some(a) { to.push((prop, a.to_owned())) } }
+    }
 }
 
 /// Starts loading an image that is not here. `had` is its row, or 0 if it has none. Answers its row, or
 /// 0 when there are too many. The `load` event waits for it if it `blocks`.
 priv fn ask_image(mut p: Page, key: u64, had: u32, url: view str, node: nt.base.NodeRef, blocks: bool) -> u32 {
-    let row = if had == 0 { add_image(mut p, key, node) } else { had }
-    if row == 0 { return 0 }
-    p.images.begin(row)
-    let _id = ask(mut p, url, .Image, node, .Image { row })
+    let (row, file) = begin_image(mut p, key, had, url, node)
+    if file == 0 { return row }
+    let _id = ask(mut p, url, .Image, node, .Image { row: file })
     p.pending[p.pending.len() - 1].is_late = !blocks
     row
 }
+
+/// Gives an image a row, unless it `had` one, and answers it with the row of the file to ask for. That is another
+/// one for a part of an SVG file, and 0 if the file is on its way already. Both are 0 when there are too many.
+priv fn begin_image(mut p: Page, key: u64, had: u32, url: view str, node: nt.base.NodeRef) -> (u32, u32) {
+    let row = if had == 0 { add_image(mut p, key, node) } else { had }
+    if row == 0 { return (0, 0) }
+    p.images.begin(row)
+    if !nt.image.names_part(url) { return (row, row) }
+    let whole = whole_of(p.images, key, url)
+    let file = p.images.find(whole) ?? 0
+    let is_coming = file != 0 && p.images.get(file).state == .Loading
+    if file == 0 { file = add_image(mut p, whole, node) }
+    if file == 0 { return (0, 0) }
+    p.images.be_part(row, file, url)
+    if is_coming { return (row, 0) }
+    p.images.begin(file)
+    (row, file)
+}
+
+/// The key of the file of which `key` stands for a part, asked for in the same way.
+priv fn whole_of(images: nt.image.Images, key: u64, url: view str) -> u64 { key ^ images.key_of(url) ^ images.whole_key(url) }
+
+/// If the page has the SVG file already, the part of it that `url` names is here too.
+priv fn take_part_of_known(mut p: Page, key: u64, url: view str) {
+    if !nt.image.names_part(url) { return }
+    let row = p.images.find(key) ?? 0
+    if row != 0 && p.images.get(row).state != .Wanted { return }
+    let file = p.images.find(whole_of(p.images, key, url)) ?? 0
+    if file == 0 || p.images.get(file).state is .Wanted | .Loading { return }
+    if row == 0 { row = p.images.add(key) ?? 0 }
+    if row == 0 { return }
+    p.images.be_part(row, file, url)
+    settle_part(mut p, row)
+}
+
+priv fn settle_part(mut p: Page, row: u32) {
+    let key = p.key
+    let waiting = p.images.settle_part(row, { file, fragment => nt.paint.svg_file_size(key, file, fragment) })
+    tell_waiting(mut p, row, waiting)
+}
+
+/// An address without the element that it names.
+priv fn file_part(address: view str) -> str { address[..address.find("#") ?? address.len()].clone() }
 
 priv fn add_image(mut p: Page, key: u64, node: nt.base.NodeRef) -> u32 {
     let row = p.images.add(key) ?? 0
@@ -340,7 +421,7 @@ priv fn choose_image(mut p: Page, node: nt.base.NodeId, m: Marked, media: nt.css
     let .Some(c) = move choice else {
         if had.is_some() { no_image(mut p, m.node) }
         // Its text may stand for it.
-        if p.doc.attr(node, nt.base.names.ALT).is_some() || p.doc.attr(node, nt.base.names.TITLE).is_some() { p.images.need_icon(p.options.viewport.dpr) }
+        if p.doc.attr(node, nt.base.names.ALT).is_some() || p.doc.attr(node, nt.base.names.TITLE).is_some() || p.doc.is_html(node, nt.base.names.INPUT) { p.images.need_icon(p.options.viewport.dpr) }
         return
     }
     if is_empty {
@@ -353,6 +434,7 @@ priv fn choose_image(mut p: Page, node: nt.base.NodeId, m: Marked, media: nt.css
     // A URL that doesn't parse fails like a file that isn't there.
     let full = p.link(c.url) ?? missing_url()
     let key = element_key(p, node, full)
+    take_part_of_known(mut p, key, full.href())
     let row = p.images.find(key) ?? 0
     if had is .Some(h) && row != 0 && h.row == row && !m.anew {
         if h.density != c.density {
@@ -380,7 +462,7 @@ priv fn choose_image(mut p: Page, node: nt.base.NodeId, m: Marked, media: nt.css
     }
     let lazy = if wants_lazy || was != .No { nt.image.Lazy.Started } else { nt.image.Lazy.No }
     if state == .Wanted {
-        row = ask_image(mut p, key, row, c.url, m.node, lazy == .No)
+        row = ask_image(mut p, key, row, full.href(), m.node, lazy == .No)
         if row == 0 {
             no_image(mut p, m.node)
             tell(mut p, m.node, false)
@@ -412,6 +494,8 @@ priv fn no_image(mut p: Page, node: nt.base.NodeRef) {
 
 /// Queues `load` or `error`.
 priv fn tell(mut p: Page, node: nt.base.NodeRef, ok: bool) {
+    // Nobody hears of a poster.
+    if p.doc.is_html(node.node, nt.base.names.VIDEO) { return }
     let name = if ok { nt.base.names.LOAD } else { nt.base.names.ERROR }
     p.later.push(.Dispatch { target: node, name, bubbles: false, cancelable: false })
 }
@@ -428,8 +512,12 @@ priv fn wants_own_width(p: Page, node: nt.base.NodeId) -> bool {
 priv fn candidate_of(p: Page, node: nt.base.NodeId, media: nt.css.Media) -> Option<nt.image.Candidate> {
     if p.doc.node(node).ns == .Svg {
         let name = if p.doc.shown(node, nt.base.names.HREF).is_some() { nt.base.names.HREF } else { nt.base.names.XLINK_HREF }
-        return .Some(nt.image.Candidate { url: p.doc.shown(node, name)?.to_owned(), density: 1.0 })
+        let url = p.doc.shown(node, name)?
+        // That one can show an element of the page too.
+        if p.doc.node(node).name == nt.base.names.FE_IMAGE && url.starts_with("#") { return .None }
+        return .Some(nt.image.Candidate { url: url.to_owned(), density: 1.0 })
     }
+    if !p.doc.shows_image(node) { return .Some(nt.image.Candidate { url: p.doc.attr(node, p.doc.picture_attr(node)?)?.to_owned(), density: 1.0 }) }
     let parent = p.doc.node(node).parent
     if !parent.is_none() && p.doc.node(parent).name == nt.base.names.PICTURE && p.doc.node(parent).ns == .Html {
         let at = p.doc.node(parent).first
@@ -469,17 +557,41 @@ priv fn pick(p: Page, src: Option<view str>, srcset: view str, sizes: view str, 
 /// The file of an image is here, or can't be had.
 priv fn image_arrived(mut p: Page, row: u32, move bytes: Vec<u8>, mime: view str, is_foreign: bool, ok: bool, node: nt.base.NodeId) {
     let key = p.key
-    let waiting = p.images.arrived(row, move bytes, mime == "image/svg+xml", is_foreign, ok, { file => nt.paint.svg_file_size(key, file) })
+    let waiting = p.images.arrived(row, move bytes, mime == "image/svg+xml", is_foreign, ok, { file => nt.paint.svg_file_size(key, file, "") })
     let state = p.images.get(row).state
+    if state == .Ready && p.images.get(row).vector.is_some() {
+        for address in nt.paint.svg_file_images(key, p.images.file(p.images.id(row))) { take_part(mut p, row, address, node) }
+    }
     if state == .Unsupported { p.ledger.note(.Media, .Visual, "image.format", node) }
     if state == .Broken && !waiting.is_empty() { p.images.need_icon(p.options.viewport.dpr) }
     // A background changes no sizes, but the marker of a list item and `content` are as large as theirs.
     p.invalidate(if p.images.shape_boxes { .Layout } else { .Paint })
+    tell_waiting(mut p, row, waiting)
+    for part in p.images.parts_of(row) { settle_part(mut p, part) }
+}
+
+/// The image in `row` is here, or can't be had.
+priv fn tell_waiting(mut p: Page, row: u32, waiting: [nt.base.NodeRef]) {
+    let state = p.images.get(row).state
     for n in waiting {
         p.content_changed(n.node)
         // One that shows something else by now waits for that, and a deferred one until it is near.
         if p.images.shown(n) is .Some(s) && s.row == row && !(s.lazy is .Waits { .. }) { tell(mut p, n, state != .Broken) }
     }
+}
+
+/// Takes in an image that the SVG file in `row` holds as a `data:` address.
+priv fn take_part(mut p: Page, row: u32, address: view str, node: nt.base.NodeId) {
+    let key = p.images.key_of(address)
+    let part = p.images.find(key) ?? 0
+    if part == 0 {
+        part = p.images.add(key) ?? 0
+        if part == 0 { return }
+        let (bytes, mime) = nt.net.data_file(address) ?? (Vec<u8>.new(), "")
+        let ok = !bytes.is_empty()
+        image_arrived(mut p, part, move bytes, mime, false, ok, node)
+    }
+    p.images.hold(row, part)
 }
 
 /// Gives the raster layer the image files that it lacks and takes back what the page no longer shows.
@@ -579,11 +691,16 @@ pub fn Page.image_of(p: Page, node: nt.base.NodeId) -> ImageView {
     let image = p.images.get(row)
     let chosen = if !is_marked && shown is .Some(s) { s.density } else { c.density }
     let density = if chosen > 0.0 { chosen } else { 1.0f32 }
-    let (width, height) = if image.state == .Ready { concrete(image.natural().at(density)) } else { (0.0f64, 0.0f64) }
+    let (width, height) = if image.state == .Ready { concrete(p.images.natural_of(shown_row(p, node, row)).at(density)) } else { (0.0f64, 0.0f64) }
     let waits = !is_marked && shown is .Some(s) && s.lazy is .Waits { .. }
     // HTMLImageElement::currentSrc is empty until the image is here or has failed.
     if image.state is .Loading | .Wanted { url = "" }
     ImageView { is_complete: !waits && !(image.state is .Loading | .Wanted), width, height, url: move url }
+}
+
+/// LayoutObject::GetImageOrientation: without a box, an image is turned as it asks for.
+pub fn shown_row(p: Page, node: nt.base.NodeId, row: u32) -> u32 {
+    if p.images.stored(row) == row || p.first_fragment(node).is_none() { row } else { nt.layout.row_shown(p.images, p.styles, p.styles.of(node), row) }
 }
 
 /// The size with the sides that an SVG file leaves out, as if it were shown in 300 x 150 px.

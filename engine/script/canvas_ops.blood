@@ -544,8 +544,9 @@ priv struct Source {
     is_sized: bool = true
 }
 
-/// `None` when there is nothing to draw, or after throwing. `room` stands in for the size that an SVG file lacks.
-priv fn source_of(mut p: nt.page.Page, c: Call, a: Arg, room: (f64, f64)) -> Option<Source> needs { Js, nt.paint.Raster } {
+/// `None` when there is nothing to draw, or after throwing. `room` stands in for the size that an SVG file lacks. The style of
+/// the canvas `on` decides whether images are turned as they ask for.
+priv fn source_of(mut p: nt.page.Page, c: Call, a: Arg, room: (f64, f64), on: nt.base.NodeId) -> Option<Source> needs { Js, nt.paint.Raster, nt.text.Shaper } {
     if arg_is(a, IMAGE_BITMAP) {
         let b = bitmap_of(c, a)
         if b.image == nt.canvas.NO_IMAGE {
@@ -572,7 +573,7 @@ priv fn source_of(mut p: nt.page.Page, c: Call, a: Arg, room: (f64, f64)) -> Opt
         let shown = p.canvases.all[i]
         return .Some(Source { image, width: shown.width.to_f64(), height: shown.height.to_f64(), canvas: .Some(i), can_change: true, is_tainted: shown.is_tainted, format: shown.attributes & nt.canvas.FORMAT })
     }
-    if !node.is_none() && p.doc.node(node).name == nt.base.names.IMG {
+    if !node.is_none() && (p.doc.is_html(node, nt.base.names.IMG) || p.doc.node(node).ns == .Svg && p.doc.node(node).name == nt.base.names.IMAGE) {
         // One whose source has changed has nothing to draw until it is there.
         p.take_ready_images()
         let seen = p.image_of(node)
@@ -592,14 +593,13 @@ priv fn source_of(mut p: nt.page.Page, c: Call, a: Arg, room: (f64, f64)) -> Opt
                 image: p.images.id(shown.row), width, height, canvas: .None, can_change: false, is_tainted, file: .Some(node), is_sized: v.width.is_some() && v.height.is_some()
             })
         }
-        let (width, height) = image.info.natural()
+        let row = if on.is_none() || p.images.stored(shown.row) == shown.row { shown.row } else {
+            p.bring_to(.Paint)
+            nt.page.shown_row(p, on, shown.row)
+        }
+        let (width, height) = p.images.info(row).natural()
         p.send_images()
-        return .Some(Source { image: p.images.id(shown.row), width: width.to_f64(), height: height.to_f64(), canvas: .None, can_change: false, is_tainted })
-    }
-    if !node.is_none() && p.doc.node(node).ns == .Svg && p.doc.node(node).name.raw == p.names.intern("image").raw {
-        // Like one that is still loading, as those are not fetched yet.
-        p.ledger.note(.Script, .Visual, "canvas.svg-image", node)
-        return .None
+        return .Some(Source { image: p.images.id(row), width: width.to_f64(), height: height.to_f64(), canvas: .None, can_change: false, is_tainted })
     }
     Js.throw_type("The provided value is not of type '(CSSImageValue or HTMLCanvasElement or HTMLImageElement or HTMLVideoElement or ImageBitmap or OffscreenCanvas or SVGImageElement or VideoFrame)'.")
     .None
@@ -635,7 +635,7 @@ priv fn new_pattern(mut p: nt.page.Page, c: Call, i: u64, args: [Arg], text: vie
         "no-repeat" => 0
         _ => { return Js.throw_dom("SyntaxError", "The provided type ('$word') is not one of 'repeat', 'no-repeat', 'repeat-x', or 'repeat-y'.") }
     }
-    let .Some(source) = source_of(mut p, c, arg(args, 0), room_of(p, i)) else { return Js.ret_null() }
+    let .Some(source) = source_of(mut p, c, arg(args, 0), room_of(p, i), canvas_at(p, i)) else { return Js.ret_null() }
     let .Some(s) = in_pixels(mut p, source, source.width, source.height) else { return Js.ret_null() }
     forget_paints(mut p, c)
     let image = if source.file.is_some() { s.image } else { nt.paint.Raster.copy_canvas(s.image) }
@@ -644,11 +644,14 @@ priv fn new_pattern(mut p: nt.page.Page, c: Call, i: u64, args: [Arg], text: vie
     ret_object(c, CANVAS_PATTERN, .CanvasPaint { row })
 }
 
+/// The element of a canvas, or none.
+priv fn canvas_at(p: nt.page.Page, i: u64) -> nt.base.NodeId { p.doc.resolve(p.canvases.all[i].node) ?? nt.base.NodeId.none() }
+
 /// The size of a canvas.
 priv fn room_of(p: nt.page.Page, i: u64) -> (f64, f64) { (p.canvases.all[i].width.to_f64(), p.canvases.all[i].height.to_f64()) }
 
 priv fn draw_image(mut p: nt.page.Page, c: Call, i: u64, args: [Arg]) needs { Js, nt.paint.Raster, nt.text.Shaper } {
-    let .Some(s) = source_of(mut p, c, arg(args, 0), room_of(p, i)) else { return }
+    let .Some(s) = source_of(mut p, c, arg(args, 0), room_of(p, i), canvas_at(p, i)) else { return }
     // Those left out are there as `undefined`.
     let n: u64 = 0
     for a in args { if a.kind != UNDEFINED { n += 1 } }
@@ -1241,18 +1244,17 @@ priv fn element_canvas_call(mut p: nt.page.Page, c: Call, args: [Arg], text: vie
                 return Js.throw_dom("SecurityError", if is_offscreen { "A tainted OffscreenCanvas may not be exported." } else { "Tainted canvases may not be exported." })
             }
             let kind = arg_string(args, 0, text)
-            let is_jpeg = kind.eq_ignore_ascii_case("image/jpeg")
-            if kind.eq_ignore_ascii_case("image/webp") { p.ledger.note(.Script, .Visual, "canvas.webp", node) }
+            let as_kind: nt.paint.FileKind = if kind.eq_ignore_ascii_case("image/jpeg") { .Jpeg } else if kind.eq_ignore_ascii_case("image/webp") { .Webp } else { .Png }
             let quality = if arg(args, 1).kind == NUMBER { num(args, 1).to_f32() } else { -1.0 }
             let image = match p.canvases.find(node) { .Some(i) => p.draw_canvas(i), .None => nt.canvas.NO_IMAGE }
             // One that nobody drew on is clear.
             let blank = image == nt.canvas.NO_IMAGE
             if blank { image = nt.paint.Raster.open_canvas(width, height, 0) }
-            let file = nt.paint.Raster.encode_canvas(image, is_jpeg, quality)
+            let file = nt.paint.Raster.encode_canvas(image, as_kind, quality)
             if blank { nt.paint.Raster.close_canvas(image) }
             if !as_url { return if file.is_empty() { Js.ret_null() } else { ret_own(Js.bytes(c.world, file)) } }
             if file.is_empty() { return Js.ret_text("data:,") }
-            Js.ret_text("data:image/${if is_jpeg { "jpeg" } else { "png" }};base64,${std.enc.base64_str(file, .Standard)}")
+            Js.ret_text("data:image/${match as_kind { .Jpeg => "jpeg", .Webp => "webp", .Png => "png" }};base64,${std.enc.base64_str(file, .Standard)}")
         }
     }
 }
