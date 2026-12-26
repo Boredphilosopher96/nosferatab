@@ -50,9 +50,16 @@ typedef struct { uint64_t page, objects, events, web; uint32_t group; } nt_v8_pa
 /* One call from a script. `self` is `this`. */
 typedef struct { nt_v8_rt *rt; uint64_t user; nt_v8_page page; uint32_t world, op; nt_v8_arg self; } nt_v8_call;
 /* The operation of a call that carries others, which waited until the host was needed. `self` is empty,
- * and the arguments are those of all calls, each behind a head: `this`, with the number of arguments in
- * `pad` and the operation in `handle`. There is no answer, and scripts must not run. */
+ * there is no answer, and scripts must not run. The arguments are records, of which a call takes one, and
+ * one more for every four values after its second:
+ *
+ *   kind: the operation, `at` and `len`: `this`, as for OBJECT
+ *   pad: how many values, up to 12, and from bit 8 on two bits for each: NT_V8_VALUE_*
+ *   number, handle, and all of the next records: the values, 8 bytes each
+ *
+ * TEXT is `at | len << 32`, and the others are doubles. What is left of the last record is 0. */
 #define NT_V8_WAITING 0xffffffffu
+enum { NT_V8_VALUE_NONE, NT_V8_VALUE_BOOL, NT_V8_VALUE_NUMBER, NT_V8_VALUE_TEXT };
 /* The operation with which V8 asks for the time of day of the page that runs, in ms since 1970. Without
  * an answer it is the system's. */
 #define NT_V8_CLOCK 0x4809u

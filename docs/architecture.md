@@ -432,7 +432,11 @@ flowchart LR
   `nt_v8.cc` checks its arguments and keeps the call. All that wait cross together, as one host call
   with the operation `WAITING_CALLS`, before any other host call and when a script returns. Order
   therefore stays as written, and anything that reads sees all that came before. V8 may call such
-  members straight from compiled code.
+  members straight from compiled code. A `lineTo` takes one record of 32 bytes, which `Waited` in
+  `host.blood` describes.
+- **Why does a shaped word keep its ink?** `measureText` answers with the rectangle around the glyphs, and
+  finding the font in Skia for it was a fourth of the call. The rectangle follows from the font and the text,
+  which are the key of the word in the cache of `nt.text`. So it is kept there, and goes when the word goes.
 - Charts set their font again before every label. `Styles.read_font` therefore reads the usual form,
   such as `bold 12px "Helvetica Neue", sans-serif`, in one pass, and leaves the rest to the CSS parser.
 - The JavaScript half, such as `ImageData`, is `Interface.setup` in `canvas_table.blood`. It runs when a

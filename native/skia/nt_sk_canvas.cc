@@ -37,7 +37,7 @@ enum Op : uint32_t {
   kClear, kFillRect, kStrokeRect, kFillPath, kStrokePath, kClip, kGlyphs, kImage, kPixels, kErase, kOps
 };
 // Words of each operation. Those with an open end have at least this many.
-constexpr uint32_t kWords[kOps] = {0, 0, 0, 0, 6, 5, 8, 9, 4, 1, 1, 1, 7, 1, 4, 4, 4, 1, 0, 1, 3, 9, 4, 0};
+constexpr uint32_t kWords[kOps] = {0, 0, 0, 0, 6, 2, 8, 9, 4, 1, 1, 1, 7, 1, 4, 4, 4, 1, 0, 1, 3, 9, 4, 0};
 constexpr bool open_ended(uint32_t op) {
   return op == kGradient || op == kDash || op == kFillPath || op == kStrokePath || op == kClip || op == kGlyphs || op == kPixels;
 }
@@ -56,6 +56,20 @@ uint32_t word(const uint8_t *p, size_t i) { uint32_t v; memcpy(&v, p + i * 4, 4)
 float number(const uint8_t *p, size_t i) { float v; memcpy(&v, p + i * 4, 4); return v; }
 SkRect rect_at(const uint8_t *p, size_t i) { return SkRect::MakeXYWH(number(p, i), number(p, i + 1), number(p, i + 2), number(p, i + 3)); }
 SkColor4f color_at(const uint8_t *p, size_t i) { return {number(p, i), number(p, i + 1), number(p, i + 2), number(p, i + 3)}; }
+// R G B A, red the highest. Alpha is a byte here, while Blink keeps the 0.3 that a page wrote. A byte
+// stands for at most one number of two decimals, and pages write those far more often than others.
+SkColor4f plain_color(uint32_t rgba) {
+  static const auto *alphas = [] {
+    auto *t = new float[256];
+    for (int i = 0; i < 256; i++) {
+      double two = std::floor(i / 2.55 + 0.5) / 100;
+      t[i] = float(std::floor(two * 255 + 0.5) == i ? two : i / 255.0);
+    }
+    return t;
+  }();
+  auto part = [&](int shift) { return float(rgba >> shift & 255) / 255.f; };
+  return {part(24), part(16), part(8), alphas[rgba & 255]};
+}
 SkMatrix matrix_at(const uint8_t *p, size_t i) {  // a b c d e f
   return SkMatrix::MakeAll(number(p, i), number(p, i + 2), number(p, i + 4), number(p, i + 1), number(p, i + 3), number(p, i + 5), 0, 0, 1);
 }
@@ -429,7 +443,7 @@ void run(Canvas &c, uint32_t op, const uint8_t *p, size_t n) {
     case kSave: if (c.states.size() < kMaxStates) { c.states.push_back(State(s)); k.save(); } break;
     case kRestore: if (c.states.size() > 1) { c.states.pop_back(); k.restore(); } break;
     case kMatrix: k.setMatrix(matrix_at(p, 0)); break;
-    case kColor: { Style &t = word(p, 0) ? s.stroke : s.fill; t = Style{}; t.color = color_at(p, 1); break; }
+    case kColor: { Style &t = word(p, 0) ? s.stroke : s.fill; t = Style{}; t.color = plain_color(word(p, 1)); break; }
     case kGradient: (word(p, 0) ? s.stroke : s.fill) = gradient_at(p, n); break;
     case kPattern: (word(p, 0) ? s.stroke : s.fill) = pattern_at(p, s.smoothing); break;
     case kLine:
