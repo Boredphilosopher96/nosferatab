@@ -159,7 +159,7 @@ the same `nt.driver.Browser` and the same isolate. Three things follow from that
   up each global in the other page's own context, or refuses if the origins differ. Nobody holds the table
   while a script runs, and microtasks wait until no script of any page is on the stack.
 
-A context has at most 64 pages. After that `window.open` answers `null`, and the ledger says why.
+A browser has at most 256 pages. After that `window.open` answers `null`, and the ledger says why.
 
 ### Where do downloads go?
 
@@ -235,7 +235,7 @@ opened (`exclusive`), which is right for measuring a page's performance.
 Blood catches it at the exported function, which returns zero to C and leaves the trap's code. We tested
 this on Linux and on the M1 Max: 200 of 200 traps were caught, also inside the thread pool and under a C
 callback, while other threads kept working. So `tools/build.sh` links a small C `main` with Blood built as
-a library, and every turn of a context is an exported function (`app/lane.blood`). `chrome://crash` trips a
+a library, and every turn of a context is an exported function (`program/calls.blood`). `chrome://crash` trips a
 check on purpose, and `tools/crash-test.mjs` uses it. A program from `blood build` ends at the first trap.
 
 - Under V8, a trap inside `host_call` returns to the C++ callback, which terminates the script. No
@@ -594,13 +594,15 @@ list dependencies.
 | 8 | `nt.script` | `engine/script/js.blood` | Bindings, event loop, web APIs. The document in an `iframe` is a `Host` of its own with its own page and realm, on the runtime of the page around it (`subframes.blood`). The outermost page runs the turns of all of them and hands input down (`frame_input.blood`). Windows of one origin share their objects, and another origin gets a stand-in (`windows.blood`). They all live in one process, so this keeps to Chromium's rules but is no process boundary |
 | 9 | `nt.inspect` | `engine/inspect/inspect.blood` | Answers for agents |
 | 10 | `nt.driver` | `agent/driver/browser.blood` | Holds the open pages of one context and runs commands on them |
-| 11 | `nosferatab` | `app/main.blood` | Front door, lanes, command line |
+| 11 | `nosferatab` | `app/run.blood` | Front door, lanes, command line |
+| 12 | `nosferatab.program` | `program/main.blood` | The executable: real layers, and what V8 and the lanes call through C |
+| 12 | `nosferatab.tests` | `tests/host_tests.blood` | Tests of the whole browser with stand-ins |
 
 The front ends `nt.cdp` and `nt.mcp` only translate: bytes in, commands out, replies in, bytes out.
 They can't name `nt.driver`; `app` connects the two. `Browser.submit` never
 waits, and `Browser.turn` does one piece of work, so a page that is loading holds up no other.
 
-`native/*` implements the services `Js`, `Raster`, `Shaper` and `Fetcher`, and only `app` connects
+`native/*` implements the services `Js`, `Raster`, `Shaper` and `Fetcher`, and only `app` and `program` connect
 the two. So every engine package builds and tests on Linux with pure Blood layers, such as
 `Shaper.Boxes`, whose characters are all squares. Expected layouts can then be worked out by hand.
 
@@ -738,6 +740,19 @@ flowchart LR
 - **Limits.** 16 contexts for a page, after which the oldest is lost, as in Chromium. 2 GB of memory for all contexts,
   which ANGLE and SwiftShader count themselves (`native/deps/gl/rest.cc`), 256 MB of waiting calls, 4 MB for a shader.
   A drawing that takes 10 s ends WebGL for the process, since nobody can stop compiled shader code halfway.
+
+### Documents that arrive slowly
+
+**A server renders a page in steps and sends each as it is ready. When do its scripts run?** As in Chromium,
+as soon as they are here. A navigation asks for its answer in pieces (`Ask.stream`), and the session gives them
+when it is certain that they are HTML and no driver may replace them.
+
+- `nt.page.arrived` sorts what came so far. When all of it is here, which is the usual case, nothing differs
+  from a document that came whole.
+- Otherwise the page begins with the parser left open (`Page.expect_rest`). It takes the rest from the network
+  by itself, between tasks, so timers and frames run in the gaps.
+- A script that writes in such a gap starts a new document, and one that calls `stop()` ends the old one.
+- If the connection breaks, the document stays "loading" for ever (`Progress.Cut`), as it does in Chromium.
 
 ### Markup from scripts
 

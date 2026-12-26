@@ -22,7 +22,7 @@ const PAGE = '<!doctype html><style>@keyframes k{from{height:10px}to{height:110p
   }));
   const version = browser.version();
   await browser.close();
-  fs.writeFileSync('native/v8/motion_data_tests.blood', [
+  fs.writeFileSync('native/v8_tests/motion_data_tests.blood', [
     `/// Chromium ${version}'s answers, written by tools/motion-oracle/scripts-generate.js. Do not edit.`,
     'namespace nt.v8', '',
     `priv const MOTION_PAGE: str = ${q(PAGE)}`,
