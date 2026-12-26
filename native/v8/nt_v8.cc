@@ -1656,7 +1656,7 @@ bool has_name(Local<v8::Name> name, Method *m, World *w, const v8::PropertyCallb
   Borrowed borrowed(w->rt);
   Text text;
   nt_v8_arg a{};
-  text.add(w->rt->iso, name.As<v8::String>(), a);
+  if (!text.add(w->rt->iso, name.As<v8::String>(), a)) return false;
   return ask(w, *m, info, &a, 1, text);
 }
 v8::Intercepted name_query(Local<v8::Name> name, const v8::PropertyCallbackInfo<v8::Integer> &info) {

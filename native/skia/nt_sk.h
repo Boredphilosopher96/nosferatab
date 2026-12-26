@@ -103,9 +103,10 @@ NT_API void nt_sk_decode(const uint8_t *list, size_t len, const nt_sk_tile *tile
 /* The bitmap of a canvas element, under a number that a page's display list can draw as an image. It is
  * unlike those of images. Bit 0 of `format` starts it black instead of clear, bits 1 and 2 are the color
  * space (sRGB, Display P3, and the two without a curve), and bit 3 gives it half floats. Returns 0 when
- * Chromium does not allow the size. */
+ * Chromium does not allow the size, or when all canvases together would take more than 2 GB. */
 NT_API uint32_t nt_sk_canvas_open(uint32_t w, uint32_t h, uint32_t format);
-/* Another bitmap with the same pixels, which are shared until one of the two changes. */
+/* Another bitmap with the same pixels, which are shared until one of the two changes. 0 when canvases
+ * take too much already. */
 NT_API uint32_t nt_sk_canvas_copy(uint32_t canvas);
 NT_API void nt_sk_canvas_close(uint32_t canvas);
 /* Runs a command list of nt.canvas, and gives the bitmap a new number, which it returns: whoever
