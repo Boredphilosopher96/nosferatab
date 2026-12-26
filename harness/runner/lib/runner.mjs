@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { compareGeometry, comparePixels, compareStyles, diffImage } from './compare.mjs';
-import { browserArgv, pool, run } from './exec.mjs';
+import { browserArgv, driverArgv, pool, run } from './exec.mjs';
 import { decodePng, encodePng } from './png.mjs';
 import { osVersion, readManifest, staleCases } from './refs.mjs';
 import { OWN_REFS, refsDir } from './paths.mjs';
@@ -53,12 +53,12 @@ export function honesty(results) {
   return { unreported, falseAlarms };
 }
 
-async function runCase(c, { command, platform, out, timeout, tolerance, require }) {
+async function runCase(c, { command, driver, platform, out, timeout, tolerance, require }) {
   const dir = path.join(out, 'cases', c.id);
   const refDir = path.join(refsDir(platform), c.id);
   fs.mkdirSync(dir, { recursive: true });
   const result = { id: c.id, group: c.group, status: 'error' };
-  const proc = await run(browserArgv(command, c, dir), { timeout });
+  const proc = await run(c.driven ? driverArgv(driver, command, c, dir) : browserArgv(command, c, dir), { timeout });
   result.ms = proc.ms;
   if (proc.timedOut || proc.error || proc.code !== 0) {
     result.status = proc.timedOut || proc.code === 4 ? 'timeout' : 'error';

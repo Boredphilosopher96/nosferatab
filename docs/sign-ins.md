@@ -209,6 +209,22 @@ flowchart LR
   name counts only if it is the only text field, since an address among others is more often a profile or an order.
 - **Push messages and questions that nobody foresaw need a person**, as the next part says.
 
+**The app shows its provider in a frame. Whose page is that?**
+
+The frame's. What counts for a field is the origin of the document that it is in, never that of the page around it:
+
+| The frame | What happens |
+|---|---|
+| Shows a page of the provider | `sign_in` looks at the page itself first, then at the frames from the outside in, and works in the first that asks for something |
+| Isn't seen: hidden, tiny, or out of the window | Nothing is filled by `sign_in`. Apps keep such frames to ask the provider whether someone is signed in |
+| Is in a sandbox without `allow-same-origin` | It has no origin, so no secret belongs to it, even if the address is the provider's |
+| Has a `srcdoc` | It has the origin of the page that wrote it |
+| Is a stranger's, in the provider's page | Gets nothing |
+| Is one that the provider doesn't allow there (`frame-ancestors`, `X-Frame-Options`) | It never loads |
+
+A stranger's page can hold a frame of a provider that allows it. Signing in there gives the password to the provider only,
+and the page around can't read the frame. It is the same as a link to the provider, which any page can have.
+
 ### What if only a person can sign in?
 
 ```text
@@ -239,8 +255,7 @@ start it in your own terminal.
 
 What doesn't work yet, because the engine lacks it:
 
-- **Forms that the browser itself has to send.** Only sign-ins whose scripts send the form work.
-- **Frames**, and with them most captchas.
+- **Most captchas.** Frames work, and so do forms without a script. We haven't tried any captcha.
 - **New windows**, such as "Sign in with …" in a popup, and links with `target=_blank`. Nothing happens.
 - The list of a `<select>`, files and dialogs. The picture shows no caret, and what is copied there stays there.
 - **Passkeys** never will, since they are bound to a device's own browser.
@@ -254,14 +269,14 @@ name everything is thrown away at the end, which is right for tests: a run must 
 
 | Question | Answer |
 |---|---|
-| What is kept? | Cookies, also those that end with the session, because sign-ins often live in them. `localStorage` and IndexedDB. Not `sessionStorage`, which belongs to a tab |
+| What is kept? | Cookies, also those that end with the session, because sign-ins often live in them. `localStorage`, IndexedDB, `caches` and the origin private file system. Not `sessionStorage`, which belongs to a tab |
 | How is it stored? | One sealed file for cookies, one for each origin's storage (`nt.store` packs it), named by a keyed hash. An origin's storage is read once, when a page first goes there and before its first script, so a large one costs others nothing |
 | When is it written? | One second after a change and at the end, only the files that changed, each replaced in one step. A crash leaves the old or the new file, never half of one |
 | Two agents with one profile? | Each works on its own copy. A save names the version of the file that it began with. If the file is another one by now, the keeper writes nothing and gives back what is there. The browser then keeps what it changed itself, takes the rest from the other, and tries again. That goes by cookie, by item of `localStorage`, and by whole database of IndexedDB: if both changed the same database, the one that saves last wins. Sites that rotate a token on each use can still sign one of them out |
 | Who opens the files? | The keeper. It derives the profile's key, forgets the root key, and answers only for this profile. The page process gets the cookies of its own profile and can't open another |
 | What if an origin stores more than 60 MB? | That is the most that a message to the keeper takes with its question. The browser says so on standard error and saves nothing more of this origin, so the file keeps what was saved last. Everything else goes on |
 | What if a file can't be read? | Damaged cookies stop the browser at its start. For an origin's storage, the browser says so once on standard error, gives the page an empty one, and never writes over the file. `profile remove` clears it away |
-| Who sees the storage? | Pages of the first context, as with the cookies. A new context and a browser without the profile begin empty. Workers have no `localStorage` or IndexedDB yet, and frames load no documents |
+| Who sees the storage? | Pages of the first context, as with the cookies. A new context and a browser without the profile begin empty. Workers have no `localStorage` or IndexedDB yet. A frame from another origin sees what is kept of that origin, and has its changes saved, only if a page of its own went there before in the same browser |
 | What does it cost? | The second process, one question at the start and one for each new origin, which a page waits for. For 5 MB that was about 15 ms on a Linux cloud machine. Saving never waits for the disk: the browser packs what changed, sends it and goes on. It packs an origin as a whole, though, so one that changes a large storage all the time pays for that each second. A browser without a profile does nothing of this |
 
 **A session cookie is nearly as good as a password.** So for a named profile, the values of `HttpOnly` cookies

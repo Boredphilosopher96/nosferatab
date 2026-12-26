@@ -22,4 +22,6 @@ program under the MIT license.
 | In that archive: FreeType, on Linux | Skia's `third_party` | FreeType License. Portions of this software are copyright The FreeType Project, all rights reserved |
 | HarfBuzz 13.1 | skia-builder archive | [Old MIT](https://github.com/harfbuzz/harfbuzz/blob/main/COPYING) |
 | ICU 78.2 and its data | skia-builder archive | Unicode License v3 |
+| BoringSSL at the commit of Chromium 161, without its TLS part | [google/boringssl](https://github.com/google/boringssl), compiled here | [Apache 2.0](https://github.com/google/boringssl/blob/main/LICENSE) |
+| In it: fiat-crypto | [mit-plv/fiat-crypto](https://github.com/mit-plv/fiat-crypto) | Apache 2.0, MIT or BSD 1-Clause |
 | libcurl | The operating system's own copy | [curl license](https://curl.se/docs/copyright.html) |

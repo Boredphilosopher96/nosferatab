@@ -19,6 +19,54 @@ pub fn preserves_depth(styles: nt.style.Styles, id: nt.base.StyleId) -> bool {
         && styles.paint_of(id).opacity >= 1.0 && !style_paints_alone(styles, id)
 }
 
+/// Whether a transform reaches into depth, so that Chromium's compositor carries it out:
+/// CompositingReasonFinder::PotentialCompositingReasonsFor3DTransform.
+priv fn is_deep(styles: nt.style.Styles, id: nt.base.StyleId) -> bool {
+    if rare_value(styles, id, nt.css.prop.TRANSFORM) is .Some(v) {
+        for i in 0..part_count(v) {
+            if part(v, i) is .Func { name, .. } && name.raw is nt.css.kw.ROTATEX | nt.css.kw.ROTATEY | nt.css.kw.ROTATE3D | nt.css.kw.TRANSLATEZ
+                | nt.css.kw.TRANSLATE3D | nt.css.kw.SCALEZ | nt.css.kw.SCALE3D | nt.css.kw.MATRIX3D { return true }
+        }
+    }
+    if rare_value(styles, id, nt.css.prop.TRANSLATE) is .Some(v) && part_count(v) > 2 && (length_in(part(v, 2), 0.0) ?? 0.0) != 0.0 { return true }
+    if rare_value(styles, id, nt.css.prop.SCALE) is .Some(v) && part_count(v) > 2 && (number_in(part(v, 2)) ?? 1.0) != 1.0 { return true }
+    if rare_value(styles, id, nt.css.prop.ROTATE) is .Some(v) {
+        let m = nt.style.rotate_property(v).m
+        return m[2] != 0.0 || m[6] != 0.0 || m[8] != 0.0 || m[9] != 0.0
+    }
+    false
+}
+
+/// The space with depth that a transform of the page is in.
+priv fn deepened(m: Matrix) -> nt.style.Matrix4 {
+    let a = m.m
+    nt.style.Matrix4 { m: [a[0], a[1], 0.0, a[2], a[3], a[4], 0.0, a[5], 0.0, 0.0, 1.0, 0.0, a[6], a[7], 0.0, a[8]] }
+}
+
+/// Whether the compositor can put a layer on the page by itself. What filters, masks and blending do to it
+/// is drawn in place instead. Neither does it need the compositor to move by whole px.
+priv fn is_plane(styles: nt.style.Styles, layer: Layer, id: nt.base.StyleId, m: nt.style.Matrix4) -> bool {
+    if only_moves(m) || layer.isolates { return false }
+    for p in [nt.css.prop.FILTER, nt.css.prop.BACKDROP_FILTER, nt.css.prop.CLIP_PATH, nt.css.prop.MASK_IMAGE, nt.css.prop.MIX_BLEND_MODE] {
+        if rare_value(styles, id, p) is .Some(v) && !v.is_kw(nt.css.kw.NORMAL) { return false }
+    }
+    true
+}
+
+priv fn only_moves(m: nt.style.Matrix4) -> bool {
+    flat(m).moves_whole_px()
+}
+
+pub fn Matrix.moves_whole_px(m: Matrix) -> bool {
+    m.moves() && m.m[2] == m.m[2].round() && m.m[5] == m.m[5].round()
+}
+
+/// PendingLayer::DecompositeTransforms keeps no layer for a box that is only moved.
+pub fn Matrix.moves(m: Matrix) -> bool {
+    let f = m.m
+    f[0] == 1.0 && f[1] == 0.0 && f[3] == 0.0 && f[4] == 1.0 && f[6] == 0.0 && f[7] == 0.0 && f[8] == 1.0
+}
+
 /// One plane of a scene, and what is drawn on it.
 @derive(Copy, Eq, Show)
 priv struct Plane { row: u32, part: PlanePart, solid: u32 }
@@ -94,15 +142,30 @@ priv fn paint_scene(
     switch_clip(mut l, mut open, p, p.layers[row].clip)
     let base = open.base
     let outside = open.outside
+    let turn = std.mem.replace(mut open.turn, .None)
+    // A box that would keep depth, but has none to keep, stays in the picture around it.
+    let has_depth = false
+    for q in planes { if is_deep(styles, tree.fragments[p.layers[q.row.to_u64()].fragment.to_u64()].style) { has_depth = true } }
     for f in facets {
         let plane = planes[f.plane.to_u64()]
-        l.save()
-        if f.is_cut { l.clip_polygon([PointF { x: a[0].to_f32(), y: a[1].to_f32() } for a in f.points], 0) }
-        let at = plane.row.to_u64()
-        if plane.part != .Whole {
-            l.transform(flat(p.solids[plane.solid.to_u64()]))
-            open.outside = p.clips[p.layers[at].clip.to_u64()].depth
+        let whole = plane.part is .Around | .Whole
+        let solid = p.solids[plane.solid.to_u64()]
+        let id = tree.fragments[p.layers[plane.row.to_u64()].fragment.to_u64()].style
+        let joined = !only_moves(solid) && (!whole && has_depth || whole && is_plane(styles, p.layers[plane.row.to_u64()], id, solid) && !p.layers[plane.row.to_u64()].keeps_depth)
+        let cut = f.points[0..if f.is_cut { f.points.len() } else { 0 }]
+        if joined && whole {
+            let opacity = styles.paint_of(id).opacity
+            if opacity < 0.0004 { continue }
+            // An element that ends a scene is flat with all that is in it, so it is one picture first.
+            l.plane(solid, opacity, p.dpr, PLANE_PASS, cut)
+            paint_flat(mut l, mut open, mut ledger, doc, styles, tree, p, plane.row.to_u64(), depth + 1)
+            continue
         }
+        if joined { l.plane(solid, 1.0, p.dpr, 0, cut) } else { l.save() }
+        if f.is_cut && !joined { l.clip_polygon([PointF { x: a[0].to_f32(), y: a[1].to_f32() } for a in f.points], 0) }
+        if plane.part != .Whole && !joined { l.transform(flat(solid)) }
+        let at = plane.row.to_u64()
+        if plane.part != .Whole { open.outside = p.clips[p.layers[at].clip.to_u64()].depth }
         open.base = open.rows.len()
         let i = p.layers[at].fragment.to_u64()
         match plane.part {
@@ -111,14 +174,12 @@ priv fn paint_scene(
             .Front => paint_own_part(mut l, mut open, mut ledger, doc, styles, tree, p, i, false, true, depth)
             .Around | .Whole => paint_layer(mut l, mut open, mut ledger, doc, styles, tree, p, at, depth + 1)
         }
-        while open.rows.len() > open.base {
-            let _ = open.rows.pop() ?? 0
-            l.restore()
-        }
+        end_clips(mut l, mut open, p)
         l.restore()
         open.base = base
         open.outside = outside
     }
+    open.turn = turn
 }
 
 /// A box without the layers in it: its background, then the rest.
@@ -132,7 +193,7 @@ priv fn paint_own_part(
         if phase == .Foreground { paint_replaced(mut l, mut open, mut ledger, doc, styles, tree, p, i, depth) }
         if is_needed(phase, p.places[i].below) { paint_below(mut l, mut open, mut ledger, doc, styles, tree, p, i, phase, depth + 1) }
     }
-    paint_own_outline(mut l, mut open, mut ledger, doc, styles, tree, p, i)
+    paint_own_outline(mut l, mut open, doc, styles, tree, p, i)
 }
 
 /// The image of `r`, short of what is behind the eye. `None` when nothing is left, or no more than a

@@ -95,6 +95,7 @@ property on every element.
 - `REQUIRED_STYLES` in [compare.mjs](runner/lib/compare.mjs) lists the properties that every element must have. Any other
   property is compared when it is reported, and otherwise lowers `coverage` in the report without failing the case.
 - `pseudo` holds `::before` and `::after` when their `content` generates a box, and `::marker` on list items.
+- `"cut": true` stands where the file had reached 128 MB before this element. Its `style` is empty then and says nothing.
 - The URL of the `fixtures/` folder is written as `{fixtures}/` inside values.
 
 ## Producing the JSON in the page

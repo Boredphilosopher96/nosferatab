@@ -1,0 +1,82 @@
+// Checks `nosferatab compile` and what later browsers make of its file, in folders of its own:
+//
+//   node tools/compiled-test.mjs out/nosferatab
+//
+// It prints how long a page with a large script takes with and without the file.
+import { spawnSync } from 'node:child_process'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import assert from 'node:assert/strict'
+
+const program = path.resolve(process.argv[2])
+const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'nt-compiled-')))
+const home = path.join(dir, 'home')
+const pack = path.join(home, 'compiled/scripts')
+process.on('exit', () => fs.rmSync(dir, { recursive: true, force: true }))
+
+const page = (last) => {
+  let s = ''
+  for (let i = 0; i < 20_000; i++) s += `function f${i}(a) { const o = { a, i: ${i}, list: [a, ${i}, 'text ${i}'] }; return o.list.map((x) => x + o.i).join() }\n`
+  fs.writeFileSync(path.join(dir, 'app.js'), `${s}let n = 0; for (let i = 0; i < 20000; i++) n += globalThis['f' + i](i).length; console.log('sum', n, '${last}')`)
+  fs.writeFileSync(path.join(dir, 'page.html'), '<!doctype html><script src="app.js"></script>')
+}
+const run = (env, args) => {
+  const start = performance.now()
+  const r = spawnSync(program, args, { cwd: dir, encoding: 'utf8', env: { ...process.env, PWD: dir, NOSFERATAB_HOME: home, TMPDIR: dir, ...env } })
+  return { ...r, ms: Math.round(performance.now() - start) }
+}
+const capture = ['capture', 'page.html', '--out', 'out']
+const said = () => JSON.stringify(JSON.parse(fs.readFileSync(path.join(dir, 'out/report.json'))))
+const opens = (env, last) => {
+  const r = run(env, capture)
+  assert.equal(r.status, 0, r.stderr)
+  assert.match(said(), new RegExp(`sum \\d+ ${last}`))
+  return r
+}
+const refusal = /there are no compiled scripts for this version/
+const use = { NOSFERATAB_COMPILED: '1' }
+
+page('one')
+const plain = opens({}, 'one')
+// The home folder itself can be there: on macOS each start keeps its sandbox rules in it.
+const place = path.dirname(pack)
+assert(!fs.existsSync(place), 'without being asked it keeps nothing')
+assert.match(opens(use, 'one').stderr, refusal)
+assert.equal(run({}, ['compile', '--clear']).status, 0)
+assert(!fs.existsSync(place), 'looking for the file makes no folder')
+
+// On macOS the command ends with 1 if it could still connect from its sandbox.
+const made = run({}, ['compile', '--', program, ...capture])
+assert.equal(made.status, 0, made.stderr)
+assert.match(made.stderr, /compiled 1 scripts to \d+ kB/)
+assert.equal(fs.statSync(pack).mode & 0o777, 0o600)
+assert.deepEqual(fs.readdirSync(path.dirname(pack)).sort(), ['key', 'scripts'])
+assert.deepEqual(fs.readdirSync(dir).filter((f) => f.startsWith('nosferatab-notes')), [], 'the notes are gone')
+const quick = opens(use, 'one')
+assert.equal(quick.stderr, '')
+console.log(`page with ${Math.round(fs.statSync(path.join(dir, 'app.js')).size / 1024)} kB of script: ${plain.ms} ms, compiled ${quick.ms} ms`)
+
+// The app changes.
+page('two')
+assert.equal(opens(use, 'two').stderr, '')
+page('one')
+
+// Damage in the code, in the table, and rights that are too wide.
+const good = fs.readFileSync(pack)
+const change = (at) => { const b = Buffer.from(good); b[at] ^= 1; fs.writeFileSync(pack, b) }
+change(good.length >> 1)
+assert.equal(opens(use, 'one').stderr, '')
+change(60)
+assert.match(opens(use, 'one').stderr, refusal)
+fs.writeFileSync(pack, good)
+fs.chmodSync(pack, 0o644)
+assert.match(opens(use, 'one').stderr, refusal)
+fs.chmodSync(pack, 0o600)
+assert.equal(opens(use, 'one').stderr, '')
+
+// The command's own end, and nothing to compile.
+assert.equal(run({}, ['compile', '--', 'sh', '-c', 'exit 7']).status, 7)
+assert.equal(run({}, ['compile', '--clear']).status, 0)
+assert(!fs.existsSync(path.dirname(pack)))
+console.log('ok')

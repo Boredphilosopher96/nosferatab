@@ -41,18 +41,21 @@ export async function fetchChromium(product = 'chrome') {
 }
 
 // Flags that remove machine-dependent rendering: software raster, sRGB, grayscale text, no scrollbars.
-export function chromiumFlags(profileDir) {
+export function chromiumFlags(profileDir, onLinux = process.platform === 'linux') {
   const flags = [
     '--headless', '--disable-gpu', '--force-color-profile=srgb', '--disable-lcd-text', '--hide-scrollbars',
     '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--disable-sync',
     '--disable-background-networking', '--disable-component-update', '--disable-breakpad', '--mute-audio',
     '--disable-default-apps', '--disable-search-engine-choice-screen', '--metrics-recording-only',
     '--no-proxy-server', '--host-resolver-rules=MAP * ~NOTFOUND', // nothing the harness loads needs a network
+    // After a small change Chromium draws only that part of a tile again, so what a curve or a letter looks
+    // like at the edge of the part depends on how the page got there. With this, a page looks as if drawn fresh.
+    '--disable-partial-raster',
     '--password-store=basic', '--use-mock-keychain', `--user-data-dir=${profileDir}`,
   ];
   // Hinting exists only on Linux, and hosted Linux runners and containers block Chromium's sandbox.
   // Only the harness's own local fixtures are ever loaded.
-  if (process.platform === 'linux') flags.push('--font-render-hinting=none', '--no-sandbox');
+  if (onLinux) flags.push('--font-render-hinting=none', '--no-sandbox');
   return flags;
 }
 

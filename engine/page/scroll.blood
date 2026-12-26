@@ -29,11 +29,18 @@ pub struct Scrolls {
     count: u64
     /// How often it was not only the window.
     inner: u64
-    /// The scroll containers that snap, as they were in the last frame.
-    priv ports: Vec<SnapPort>
+    /// The scroll containers that snap, as they were after the last layout.
+    ports: Vec<SnapPort>
+    /// The groups of scroll markers and what each of them shows.
+    guides: Vec<Guide>
+    /// Something moved since those and the scroll buttons were settled.
+    guides_due: bool
+    news: Vec<SnapNews>
     /// There was a layout since then.
-    priv unsettled: bool
-    priv targeted: nt.base.NodeId
+    unsettled: bool
+    targeted: nt.base.NodeId
+    /// The containers that no longer start at their `scroll-initial-target`.
+    touched: Vec<nt.base.NodeRef>
     /// Each `select` with a list and the option it was last scrolled to.
     priv choices: Vec<(nt.base.NodeRef, nt.base.NodeRef)>
     priv glides: Vec<Glide>
@@ -49,13 +56,13 @@ pub struct Scrolls {
 
 /// What moves a scroll container.
 @derive(Copy, Eq)
-priv enum Cause { Layout, Glide, Other }
+priv enum Cause { Layout, Start, Glide, Other }
 
-fn Scrolls.new() -> Scrolls { Scrolls { offsets: [], moved: [], last: .None, count: 0, inner: 0, ports: [], unsettled: false, targeted: nt.base.NodeId.none(), choices: [], glides: [], glide_time: 0.0, arrived: [], asks_state: false, ways: [] } }
+fn Scrolls.new() -> Scrolls { Scrolls { offsets: [], moved: [], last: .None, count: 0, inner: 0, ports: [], guides: [], guides_due: false, news: [], unsettled: false, targeted: nt.base.NodeId.none(), touched: [], choices: [], glides: [], glide_time: 0.0, arrived: [], asks_state: false, ways: [] } }
 
 /// Whether something moved that [[Page.take_scrolled]] has not reported.
 pub fn Scrolls.has_moved(s: Scrolls) -> bool {
-    if !s.moved.is_empty() || !s.arrived.is_empty() { return true }
+    if !s.moved.is_empty() || !s.arrived.is_empty() || !s.news.is_empty() { return true }
     for o in s.offsets { if o.waits { return true } }
     false
 }
@@ -71,7 +78,7 @@ fn Scrolls.places(s: Scrolls) -> Vec<(nt.base.NodeRef, i32)> { [(o.node, o.y) fo
 
 /// The same for layout, which sorts them by node as we do.
 fn Scrolls.moves(s: Scrolls) -> Vec<nt.layout.Move> {
-    [nt.layout.Move { node: o.node.node, x: nt.base.Lu.from_px(o.x), y: nt.base.Lu.from_px(o.y) } for o in s.offsets if o.x != 0 || o.y != 0]
+    [nt.layout.Move { node: o.node.node, x: nt.base.Lu.from_px(o.x), y: nt.base.Lu.from_px(o.y) } for o in s.offsets if (o.x != 0 || o.y != 0) && !is_group(o.node)]
 }
 
 /// The first row whose node is `node` or later.
@@ -94,7 +101,7 @@ fn Scrolls.keep(mut s: Scrolls, node: nt.base.NodeRef, x: i32, y: i32, by: Cause
     if by != .Glide { s.shift_glide(node, x - s.offsets[i].x, y - s.offsets[i].y) }
     s.offsets[i].x = x
     s.offsets[i].y = y
-    if by == .Layout { s.offsets[i].waits = true } else if s.tell(i) && by == .Other { s.arrive(node) }
+    if by == .Layout { s.offsets[i].waits = true } else if s.tell(i) && by != .Glide { s.arrive(node) }
 }
 
 /// PaintLayerScrollableArea::EnqueueScrollEventIfNeeded in Blink. Answers whether it is news.
@@ -121,7 +128,7 @@ pub fn Page.may_scroll(p: Page) -> bool { p.scrolls.asks_state || p.stale > .Pai
 /// ScrollStateQuerySnapshot::UpdateSnapshot, and ValidateScrollSnapshotClients of LocalFrameView in Blink.
 pub fn Page.settle_scroll_states(mut p: Page) needs { nt.text.Shaper } {
     // Only a sheet that was read can say whether it asks.
-    if p.stale > .Paint { read_sheets(mut p) }
+    if p.stale > .Paint { p.read_sheets() }
     if !p.styles.wants_scroll_states() || !p.scrolls.asks_state && p.stale <= .Paint { return }
     p.bring_to(.Paint)
     let changed = false
@@ -137,7 +144,7 @@ pub fn Page.settle_scroll_states(mut p: Page) needs { nt.text.Shaper } {
 }
 
 priv fn scroll_state(p: Page, n: nt.base.NodeId) -> nt.css.ScrollState {
-    let out = nt.css.ScrollState { }
+    let out = nt.css.ScrollState { snapped: p.scrolls.snapped_axes(n) }
     let .Some(f) = p.first_fragment(n) else { return out }
     let by = p.fragments.sticky_offset(p.styles, f.raw.to_u64()) ?? nt.base.Point { x: nt.base.Lu.zero(), y: nt.base.Lu.zero() }
     out.stuck = sides(by.x.raw > 0, by.x.raw < 0, by.y.raw > 0, by.y.raw < 0)
@@ -190,16 +197,24 @@ pub fn Page.settle_scrolls(mut p: Page) needs { nt.text.Shaper } {
 pub fn Page.take_scrolled(mut p: Page) -> Vec<nt.base.NodeRef> {
     for o in mut p.scrolls.offsets { o.is_moved = false }
     p.scrolls.offsets.retain({ o => o.x != 0 || o.y != 0 || o.waits })
-    std.mem.take(mut p.scrolls.moved)
+    elements_of(std.mem.take(mut p.scrolls.moved))
 }
 
 /// The scroll containers that got where they were sent since the last call.
-pub fn Page.take_arrived(mut p: Page) -> Vec<nt.base.NodeRef> { std.mem.take(mut p.scrolls.arrived) }
+pub fn Page.take_arrived(mut p: Page) -> Vec<nt.base.NodeRef> { elements_of(std.mem.take(mut p.scrolls.arrived)) }
+
+/// Those of a group go to its element.
+priv fn elements_of(all: Vec<nt.base.NodeRef>) -> Vec<nt.base.NodeRef> {
+    let out: Vec<nt.base.NodeRef> = []
+    for n in all { if !out.contains(element_of_scroller(n)) { out.push(element_of_scroller(n)) } }
+    out
+}
 
 /// An element that leaves the document starts at the top when it comes back.
 priv fn forget_offset(mut p: Page, node: nt.base.NodeId) {
     if !p.scrolls.ways.is_empty() { p.scrolls.ways.retain({ w => w.0.node != node }) }
     if p.scrolls.offsets.is_empty() { return }
+    if node.raw & OF_GROUP == 0 && p.styles.can_ride() { forget_offset(mut p, nt.base.NodeId { raw: node.raw | OF_GROUP }) }
     let i = p.scrolls.find(node)
     if i == p.scrolls.offsets.len() || p.scrolls.offsets[i].node.node != node { return }
     if p.scrolls.offsets[i].is_moved { p.scrolls.moved.retain({ n => n.node != node }) }
@@ -209,13 +224,14 @@ priv fn forget_offset(mut p: Page, node: nt.base.NodeId) {
 /// Scrolls a new layout to where the old one was, or as near as its ranges allow.
 priv fn restore_offsets(mut p: Page) {
     p.scrolls.unsettled = true
+    p.scrolls.guides_due = true
     if p.scrolls.offsets.is_empty() { return }
     for i in 0..p.scrolls.offsets.len() {
         let o = p.scrolls.offsets[i]
-        let .Some(n) = p.doc.resolve(o.node) else { continue }
-        let own = own_scroller(p, n)
+        let .Some(n) = p.doc.resolve(element_of_scroller(o.node)) else { continue }
+        let own = scroller_named(p, o.node)
         // An open picker's offsets are kept under its `select`, which doesn't scroll.
-        if own.is_none() && p.is_picker_open(n) && picker_box(p, n) is .Some(f) { own = p.fragments.scroller_at(f) }
+        if own.is_none() && !is_group(o.node) && p.is_picker_open(n) && picker_box(p, n) is .Some(f) { own = p.fragments.scroller_at(f) }
         let .Some(k) = own else { continue }
         let _ = p.fragments.scroll_to(k, o.x, o.y)
         let s = p.fragments.scrollers[k]
@@ -269,9 +285,13 @@ priv fn scroller_for(p: Page, node: nt.base.NodeId) -> Option<u64> { own_scrolle
 /// Moves one scroll container, without the sticky boxes.
 priv fn move_scroller(mut p: Page, k: u64, x: i32, y: i32, by: Cause) -> bool {
     if !p.fragments.scroll_to(k, x, y) { return false }
+    p.scrolls.guides_due = true
+    if by == .Other { note_touched(mut p, k) }
     let s = p.fragments.scrollers[k]
     let node = p.fragments.fragments[s.fragment.raw.to_u64()].node
-    p.scrolls.keep(p.doc.handle(node), s.x, s.y, by)
+    let own = node_of_scroller(p, k)
+    p.scrolls.keep(own, s.x, s.y, by)
+    if by == .Other { tell_snapped(mut p, own) }
     drop_anchors(mut p, node)
     true
 }
@@ -322,6 +342,8 @@ pub fn Page.send_by(mut p: Page, node: nt.base.NodeId, dx: f64, dy: f64, how: Ma
 }
 
 priv fn send_scroller(mut p: Page, k: u64, x: i32, y: i32, how: Manner) -> bool {
+    note_touched(mut p, k)
+    unpin(mut p, k)
     if is_smooth(p, k, how) { return glide_smoothly(mut p, k, x, y) }
     p.scrolls.stop_glide(node_of_scroller(p, k), true)
     let moved = move_scroller(mut p, k, x, y, .Other)
@@ -405,10 +427,19 @@ pub fn is_within(d: nt.dom.Doc, node: nt.base.NodeId, top: nt.base.NodeId) -> bo
 /// How far a page step goes, as a part of what a container shows. cc::kMinFractionToStepWhenPaging.
 const PAGE_STEP: f64 = 0.875
 
+/// The px that a page step goes over `length`. On macOS at most 40 px stay in view.
+/// cc::ScrollUtils::CalculatePageStep.
+fn page_step(length: f64) -> f64 {
+    let most = std.num.max((length * PAGE_STEP).floor(), 1.0)
+    if std.os.target() is .MacOs { std.num.max(most, length.floor() - 40.0) } else { most }
+}
+
 /// What a person scrolls with.
 @derive(Copy, Show)
 pub enum Hand {
     Wheel { dx: f64, dy: f64 }
+    /// The finger stays on the page.
+    Finger { dx: f64, dy: f64 }
     /// An arrow key, by px.
     Line { dx: f64, dy: f64 }
     /// Down when positive.
@@ -428,14 +459,14 @@ pub fn Page.scroll_by_hand(mut p: Page, under: nt.base.NodeId, dx: f64, dy: f64)
 /// scroll from those around it. InputHandler::FindNodeToLatch for the wheel, and
 /// ScrollManager::RecomputeScrollChain and LogicalScroll for keys.
 pub fn Page.scroll_outward(mut p: Page, under: nt.base.NodeId, hand: Hand) -> bool needs { nt.text.Shaper } {
-    p.settle_snaps()
     p.bring_to(.Paint)
     let at = first_box_from(p, under)
     while true {
         if p.fragments.scroller_at(at) is .Some(k) {
             if k == 0 && p.phone.is_some() { return push_window(mut p, hand) }
-            if hand is .Wheel { dx, dy } {
-                if turn(mut p, k, dx, dy) { return true }
+            if hand is .Wheel { dx, dy } | .Finger { dx, dy } {
+                let by = handles(p, k)
+                if if hand is .Finger { .. } { drag_scroller(mut p, k, if by.0 { dx } else { 0.0 }, if by.1 { dy } else { 0.0 }) } else { turn(mut p, k, dx, dy) } { return true }
                 let (x, y) = contains_scroll(p, at)
                 if k != 0 && (dx != 0.0 && x || dy != 0.0 && y) { return false }
             } else if press(mut p, k, hand) is .Some(moved) { return moved }
@@ -464,8 +495,8 @@ priv fn holds_in(g: nt.style.RareGroup, property: u16) -> bool { g.get(property)
 priv fn push_window(mut p: Page, hand: Hand) -> bool {
     let r = p.seen()
     let (dx, dy): (f64, f64) = match hand {
-        .Wheel { dx, dy } | .Line { dx, dy } => (dx, dy)
-        .Pages { count } => (0.0, count * std.num.max((r.h * PAGE_STEP).floor(), 1.0))
+        .Wheel { dx, dy } | .Finger { dx, dy } | .Line { dx, dy } => (dx, dy)
+        .Pages { count } => (0.0, count * page_step(r.h))
         // Further than any page is long.
         .End { way } => (0.0, way * 1.0e8)
     }
@@ -489,12 +520,55 @@ priv fn turn(mut p: Page, k: u64, dx: f64, dy: f64) -> bool {
     let snap_x = x != s.x || is_near && dx != 0.0
     let snap_y = y != s.y || is_near && dy != 0.0
     let (to_x, to_y) = snap(mut p, k, SnapAim.end(from_least(s, x, y), snap_x, snap_y)) ?? (x, y)
-    p.scrolls.stop_glide(node_of_scroller(p, k), false)
-    if move_scroller(mut p, k, to_x, to_y, .Other) {
+    let node = node_of_scroller(p, k)
+    unpin(mut p, k)
+    p.scrolls.stop_glide(node, false)
+    // It goes where the wheel says, and from there to where it snaps.
+    let snaps = to_x != x || to_y != y
+    if snaps { note_touched(mut p, k) }
+    if move_scroller(mut p, k, x, y, if snaps { .Glide } else { .Other }) {
         note_way(mut p, k, (s.x, s.y), (to_x, to_y))
         after_scroll(mut p, k == 0)
     }
+    if snaps { glide_after(mut p, k, to_x, to_y, WHEEL_REST) }
     true
+}
+
+/// Moves what a finger holds by CSS px. It snaps once the finger lets go, but tells already to what.
+/// Answers whether it moved.
+fn drag_scroller(mut p: Page, k: u64, dx: f64, dy: f64) -> bool {
+    let z = scroll_zoom(p, k).to_f64()
+    let s = p.fragments.scrollers[k]
+    let node = node_of_scroller(p, k)
+    p.scrolls.stop_glide(node, false)
+    note_touched(mut p, k)
+    unpin(mut p, k)
+    if !move_scroller(mut p, k, whole_offset(s.x.to_f64() + finite(dx) * z), whole_offset(s.y.to_f64() + finite(dy) * z), .Glide) { return false }
+    let new = p.fragments.scrollers[k]
+    note_way(mut p, k, (s.x, s.y), (new.x, new.y))
+    after_scroll(mut p, k == 0)
+    hint_held(mut p, k, dx != 0.0, dy != 0.0)
+    true
+}
+
+/// Tells to what container `k` would snap from here.
+fn hint_held(mut p: Page, k: u64, x: bool, y: bool) {
+    if p.scrolls.ports.is_empty() { return }
+    let _ = snap(mut p, k, SnapAim.end(position_of_scroller(p, k), x, y))
+    hint_snapped(mut p, node_of_scroller(p, k))
+}
+
+/// The finger is gone from container `k`, which it moved along these axes.
+fn release_scroller(mut p: Page, k: u64, x: bool, y: bool) {
+    let s = p.fragments.scrollers[k]
+    let node = node_of_scroller(p, k)
+    let to = snap(mut p, k, SnapAim.end(position_of_scroller(p, k), x, y)) ?? (s.x, s.y)
+    if to.0 != s.x || to.1 != s.y {
+        glide_after(mut p, k, to.0, to.1, 0.0)
+        return
+    }
+    tell_snapped(mut p, node)
+    p.scrolls.arrive(node)
 }
 
 /// Lets a key scroll container `k`, and answers whether that sends it somewhere. `None` when the key is for the
@@ -507,13 +581,10 @@ priv fn press(mut p: Page, k: u64, hand: Hand) -> Option<bool> {
     if !(if is_x { s.scrolls_x } else { s.scrolls_y }) { return .None }
     let (at_x, at_y) = aim_of_keys(p, k)
     let now = from_least(s, at_x, at_y)
-    // PageSize in Blink is of what `scroll-padding` leaves.
-    let pad = scroll_sides(p, style_of_scroller(p, k), nt.css.prop.SCROLL_PADDING_TOP, .Some(shown_by(p, k)))
-    let page = std.num.max(shown_by(p, k).h.sub(pad.top).sub(pad.bottom).snap_size(pad.top), 0)
-    let step = std.num.max((page.to_f64() * PAGE_STEP).floor(), 1.0)
+    let (page, step) = page_along(p, k, false)
     let (dx, dy, aim): (f64, f64, SnapAim) = match hand {
-        .Wheel { dx, dy } | .Line { dx, dy } => (dx, dy, SnapAim.next(now, [dx.to_f32(), dy.to_f32()]))
-        .Pages { count } => (0.0, count * step, SnapAim.page(now, count.to_f32(), page, step.to_i32()))
+        .Wheel { dx, dy } | .Finger { dx, dy } | .Line { dx, dy } => (dx, dy, SnapAim.next(now, [dx.to_f32(), dy.to_f32()]))
+        .Pages { count } => (0.0, count * step, SnapAim.page(now, 1, count.to_f32(), page, step.to_i32()))
         .End { way } => (0.0, way * (s.most_y - s.least_y).to_f64(), SnapAim.end([now[0], now[1] + way.to_f32() * (s.most_y - s.least_y).to_f32()], false, true))
     }
     let snapped = snap(mut p, k, aim)
@@ -524,6 +595,15 @@ priv fn press(mut p: Page, k: u64, hand: Hand) -> Option<bool> {
     if moved || snapped.is_some() { return .Some(moved) }
     let (holds_x, holds_y) = contains_scroll(p, s.fragment)
     if if is_x { holds_x } else { holds_y } { .Some(false) } else { .None }
+}
+
+/// How much of container `k` shows along an axis, and how far a page scrolls. PageSize in Blink is of what
+/// `scroll-padding` leaves.
+priv fn page_along(p: Page, k: u64, on_x: bool) -> (i32, f64) {
+    let port = shown_by(p, k)
+    let pad = scroll_sides(p, style_of_scroller(p, k), nt.css.prop.SCROLL_PADDING_TOP, .Some(port))
+    let page = std.num.max(if on_x { port.w.sub(pad.left).sub(pad.right).snap_size(pad.left) } else { port.h.sub(pad.top).sub(pad.bottom).snap_size(pad.top) }, 0)
+    (page, page_step(page.to_f64()))
 }
 
 priv fn within(v: i32, least: i32, most: i32) -> i32 { std.num.min(std.num.max(v, least), most) }
@@ -591,7 +671,10 @@ pub enum LogicalPosition { Start, Center, End, Nearest }
 
 /// The rules for the two options along x and y, by the way the element is written.
 pub fn Page.rules_for(p: Page, node: nt.base.NodeId, block: LogicalPosition, inline: LogicalPosition) -> (Rule, Rule) {
-    let id = p.styles.of(node)
+    rules_in(p, p.styles.of(node), block, inline)
+}
+
+priv fn rules_in(p: Page, id: nt.base.StyleId, block: LogicalPosition, inline: LogicalPosition) -> (Rule, Rule) {
     let rtl = p.styles.text_of(id).rtl
     match p.styles.writing_mode(id) {
         .HorizontalTb => (rule_for(inline, rtl), rule_for(block, false))
@@ -660,7 +743,7 @@ pub fn Page.reveal_focus_at(mut p: Page, node: nt.base.NodeId) -> bool needs { n
 }
 
 /// `bounds` is relative to the page, and moves with `first`.
-priv fn reveal_rect(mut p: Page, first: nt.base.FragmentId, bounds: CssRect, x: Rule, y: Rule, only_nearest: bool, from_itself: bool, how: Manner) -> bool {
+priv fn reveal_rect(mut p: Page, first: nt.base.FragmentId, bounds: CssRect, x: Rule, y: Rule, only_nearest: bool, from_itself: bool, how: Manner, until: Option<u64> = .None) -> bool {
     let r = nt.base.Rect {
         x: nt.base.Lu.from_f64(bounds.x), y: nt.base.Lu.from_f64(bounds.y), w: nt.base.Lu.from_f64(bounds.w), h: nt.base.Lu.from_f64(bounds.h)
     }
@@ -673,6 +756,7 @@ priv fn reveal_rect(mut p: Page, first: nt.base.FragmentId, bounds: CssRect, x: 
     let own: Option<u64> = if from_itself { p.fragments.scroller_at(first) } else { .None }
     while (if own.is_some() { own } else { p.fragments.scroller_around(p.styles, at) }) is .Some(k) {
         own = .None
+        pin_target(mut p, k, at)
         let s = p.fragments.scrollers[k]
         let one = nt.base.Lu.from_px(1)
         if r.w.raw <= 0 { r.w = one }
@@ -692,6 +776,7 @@ priv fn reveal_rect(mut p: Page, first: nt.base.FragmentId, bounds: CssRect, x: 
         to_x = within(to_x, s.least_x, s.most_x)
         to_y = within(to_y, s.least_y, s.most_y)
         let (snap_x, snap_y) = snap(mut p, k, SnapAim.end(from_least(s, to_x, to_y), true, true)) ?? (to_x, to_y)
+        note_touched(mut p, k)
         now_x = snap_x
         now_y = snap_y
         if is_smooth(p, k, how) {
@@ -706,7 +791,7 @@ priv fn reveal_rect(mut p: Page, first: nt.base.FragmentId, bounds: CssRect, x: 
             now_x = p.fragments.scrollers[k].x
             now_y = p.fragments.scrollers[k].y
         }
-        if k == 0 || only_nearest { break }
+        if k == 0 || only_nearest || until == .Some(k) { break }
         r.x = r.x.sub(nt.base.Lu.from_px(now_x - s.x))
         r.y = r.y.sub(nt.base.Lu.from_px(now_y - s.y))
         // The containers further out show what is left of it, unless nothing is.
@@ -782,7 +867,10 @@ priv fn Span.size(s: Span) -> i64 { s.to.raw.to_i64() - s.from.raw.to_i64() }
 
 /// Where a container at offset `now` that shows `port` has to scroll in one axis to show `bare`.
 /// GetScrollOffsetToExpose and CalculateScrollAlignment in Blink.
-priv fn expose(rule: Rule, now: i32, port: Span, bare: Span, before: nt.base.Lu, after: nt.base.Lu) -> i32 {
+priv fn expose(rule: Rule, now: i32, port: Span, bare: Span, before: nt.base.Lu, after: nt.base.Lu) -> i32 { whole_offset(expose_exactly(rule, now, port, bare, before, after)) }
+
+/// The same before it is rounded.
+priv fn expose_exactly(rule: Rule, now: i32, port: Span, bare: Span, before: nt.base.Lu, after: nt.base.Lu) -> f64 {
     let seen = port
     if seen.size() <= 0 { seen.to = seen.from.add(nt.base.Lu { raw: 1 }) }
     let box = Span { from: bare.from.sub(before), to: bare.to.add(after) }
@@ -794,7 +882,7 @@ priv fn expose(rule: Rule, now: i32, port: Span, bare: Span, before: nt.base.Lu,
         how = if is_last { .Last } else { .First }
     }
     let way = match how {
-        .Stay => { return now }
+        .Stay => { return now.to_f64() }
         .First | .Nearer => box.from.raw.to_i64() - seen.from.raw.to_i64()
         .Last => box.to.raw.to_i64() - seen.to.raw.to_i64()
         .Middle => {
@@ -803,5 +891,5 @@ priv fn expose(rule: Rule, now: i32, port: Span, bare: Span, before: nt.base.Lu,
             (twice + 128 * now.to_i64()) / 2 - 64 * now.to_i64()
         }
     }
-    whole_offset(now.to_f64() + way.to_f64() / 64.0)
+    now.to_f64() + way.to_f64() / 64.0
 }

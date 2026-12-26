@@ -2,7 +2,7 @@
 import { decodePng } from '../../runner/lib/png.mjs';
 import { Browser } from './browser.mjs';
 import { Input } from './input.mjs';
-import { fuzzyFor } from './wpt.mjs';
+import { fuzzyFor, originFor } from './wpt.mjs';
 
 const SUBTEST = ['PASS', 'FAIL', 'TIMEOUT', 'NOTRUN', 'PRECONDITION_FAILED'];
 const HARNESS = ['OK', 'ERROR', 'TIMEOUT', 'PRECONDITION_FAILED'];
@@ -102,7 +102,7 @@ export class Runner {
   async testharness(page, test) {
     const report = this.drive(page);
     await this.bind(page);
-    page.navigate(this.origin + test.url).catch(() => {});
+    page.navigate(originFor(test.url, this.origin) + test.url).catch(() => {});
     return unpack(await report);
   }
 
@@ -111,7 +111,7 @@ export class Runner {
   }
 
   async picture(page, url) {
-    await page.navigate(url.startsWith('about:') ? url : this.origin + url);
+    await page.navigate(url.startsWith('about:') ? url : originFor(url, this.origin) + url);
     await page.evaluate(SETTLE);
     return Buffer.from((await page.call('Page.captureScreenshot', { format: 'png' })).data, 'base64');
   }

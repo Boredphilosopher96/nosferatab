@@ -17,7 +17,6 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-#define HEAD_MAX (256u << 10)
 #define CONNECT_NS 60000000000
 /* Connections without a request that stay open, for all servers together. */
 #define IDLE_MAX 32
@@ -105,7 +104,7 @@ static int is_curls(const char *name) {
 }
 
 int nt_http_takes(job *j) {
-  if (j->flags & NT_NET_STREAM || !strcmp(j->method, "CONNECT") || strncmp(j->url, "http://", 7)) return 0;
+  if (*j->proxy || j->flags & NT_NET_STREAM || !strcmp(j->method, "CONNECT") || strncmp(j->url, "http://", 7)) return 0;
   const char *at = j->url + 7;
   size_t len = strcspn(at, "/?#");
   if (!len || len >= HOST_MAX) return 0;
@@ -248,7 +247,7 @@ static void write_request(nt_conn *c, job *j) {
   nt_push(b, j->method, strlen(j->method));
   nt_push(b, *path == '/' ? " " : " /", *path == '/' ? 1 : 2);
   nt_push(b, path, strlen(path));
-  static const char version[] = " HTTP/1.1\r\nHost: ", coding[] = "\r\nAccept-Encoding: deflate, gzip\r\n";
+  static const char version[] = " HTTP/1.1\r\nHost: ", coding[] = "\r\nAccept-Encoding: gzip, deflate\r\n";
   nt_push(b, version, sizeof version - 1);
   nt_push(b, h->origin, strlen(h->origin));
   nt_push(b, coding, sizeof coding - 1);
@@ -460,6 +459,10 @@ static int body(nt_conn *c, const uint8_t *data, size_t len) {
     fail(c, "net::ERR_CONTENT_DECODING_FAILED", "");
     return 0;
   }
+  if (c->job->drained > DRAIN_MAX) {
+    fail(c, "", "");
+    return 0;
+  }
   return 1;
 }
 
@@ -650,8 +653,10 @@ static void read_some(nt_conn *c) {
   job *j = c->job;
   if (!net->scratch) net->scratch = nt_need(malloc(SCRATCH));
   for (int i = 0; i < READS; i++) {
-    if (net->queued >= QUEUE_MAX) {
-      net->full = 1;
+    int is_held = j->held && j->answered;
+    if (net->queued >= QUEUE_MAX || is_held) {
+      /* A held one must not keep the others waiting. */
+      if (!is_held) net->full = 1;
       j->paused = 1;
       nt_want(net, c->fd, c->out_at < c->out.len ? NT_POLL_WRITE : 0);
       return;

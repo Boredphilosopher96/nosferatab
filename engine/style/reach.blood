@@ -51,23 +51,34 @@ pub struct Anchor {
     pub looks_ahead: bool
 }
 
-/// `:first-of-type` or `:last-of-type` for one tag.
-@derive(Copy)
-pub struct Typed { pub tag: nt.base.Atom, pub reach: u8 }
+/// For which elements around a child that comes or goes selectors may give another answer.
+@derive(Copy, Eq)
+pub enum Side {
+    /// The one after it: `+`, `:first-child`.
+    After
+    /// All after it: `~`, `:nth-child()`.
+    Later
+    /// The one before it: `:last-child`.
+    Before
+    /// All before it: `:nth-last-child()`.
+    Earlier
+    /// The next one with its tag: `p:first-of-type`.
+    NextTwin
+    /// The one with its tag before it: `p:last-of-type`.
+    LastTwin
+}
 
-/// Where an element stands among its siblings, as far as selectors ask. Each field says how far
-/// selectors reach from an element for which the answer may change.
-pub struct Places {
-    /// When the element before it comes or goes: `+`, `:first-child`.
-    pub after_change: u8
-    /// When any element before it does: `~`, `:nth-child()`.
-    pub later: u8
-    /// When the element after it does: `:last-child`.
-    pub before_change: u8
-    /// When any element after it does: `:nth-last-child()`.
-    pub earlier: u8
-    pub firsts: Vec<Typed>
-    pub lasts: Vec<Typed>
+/// A compound that asks where an element stands among its siblings.
+@derive(Copy)
+pub struct Spot {
+    pub side: Side
+    /// A name that an element needs for the compound, or `Universal`.
+    pub kind: nt.css.KeyKind
+    pub name: nt.base.Atom
+    /// Of the twins.
+    pub tag: nt.base.Atom
+    /// How far selectors reach from such an element.
+    pub reach: Reach
 }
 
 pub struct Features {
@@ -77,7 +88,7 @@ pub struct Features {
     /// The first is no key.
     priv below: Vec<Below>
     priv pseudos: Vec<PseudoReach>
-    pub places: Places
+    pub spots: Vec<Spot>
     pub anchors: Vec<Anchor>
     /// Some anchor does.
     pub looks_ahead: bool
@@ -87,7 +98,7 @@ pub fn Features.new() -> Features {
     Features {
         classes: Reaches { bits: [], below: [] }, ids: Reaches { bits: [], below: [] }, attrs: Reaches { bits: [], below: [] }
         below: [Below { key: nt.css.Key { kind: .Universal, name: nt.base.Atom.none() }, next: 0 }], pseudos: [], anchors: [], looks_ahead: false
-        places: Places { after_change: 0, later: 0, before_change: 0, earlier: 0, firsts: [], lasts: [] }
+        spots: []
     }
 }
 
@@ -140,15 +151,34 @@ pub fn Features.of_pseudo(f: Features, p: nt.css.Pseudo) -> Reach {
 pub fn Features.of_states(f: Features) -> Vec<Reach> { [x.reach for x in f.pseudos if nt.css.is_state(x.pseudo)] }
 
 /// Adds every selector of a sheet that styles something.
-pub fn Features.add(mut f: Features, sheet: nt.css.Sheet) {
-    for r in sheet.rules {
-        if r.kind is .Style | .NestedDecls { f.add_list(sheet.selectors, r.selectors, REACH_SELF, ANY, NO_SUBJECT, 0) }
+pub fn Features.add(mut f: Features, sheet: nt.css.Sheet, key: std.crypto.SipKey) { f.add_rules(sheet, 0, sheet.rules.len(), key) }
+
+/// Whether selectors ask about places or look into elements, which makes changes of the document slow.
+pub fn Features.is_costly(f: Features) -> bool {
+    !f.anchors.is_empty() || !f.spots.is_empty()
+}
+
+pub fn Features.add_rules(mut f: Features, sheet: nt.css.Sheet, from: u64, to: u64, key: std.crypto.SipKey) {
+    let seen: std.SecureMap<Visit, bool> = std.SecureMap.with_key(key)
+    for r in sheet.rules[from..to] {
+        if r.kind is .Style | .NestedDecls { f.add_list(mut seen, sheet.selectors, r.selectors, REACH_SELF, ANY, NO_SUBJECT, 0) }
         if r.kind == .Scope {
-            f.add_list(sheet.selectors, r.selectors, REACH_ALL, ANY, NO_SUBJECT, 0)
-            f.add_list(sheet.selectors, r.limits, REACH_ALL, ANY, NO_SUBJECT, 0)
+            f.add_list(mut seen, sheet.selectors, r.selectors, REACH_ALL, ANY, NO_SUBJECT, 0)
+            f.add_list(mut seen, sheet.selectors, r.limits, REACH_ALL, ANY, NO_SUBJECT, 0)
         }
     }
 }
+
+/// How `&` led to the list of the rule around. The same way again adds nothing new, and without this
+/// `& &` in twenty rules inside each other would lead there a million times.
+@derive(Copy, Eq)
+priv struct Visit { list: u64, name: u64, subject: u64 }
+
+impl std.SipHash for Visit {
+    fn sip_hash(x: Visit, key: std.crypto.SipKey) -> u64 { std.SipHash.sip_hash(x.subject ^ std.SipHash.sip_hash(x.name ^ std.SipHash.sip_hash(x.list, key), key), key) }
+}
+
+priv fn kind_number(k: nt.css.KeyKind) -> u64 { match k { .Universal => 0, .Tag => 1, .Id => 2, .Class => 3, .Attr => 4, .Host => 5, .Slotted => 6, .Part => 7 } }
 
 /// Stands for: the subject is that of the selector itself.
 priv const NO_SUBJECT: Option<nt.css.Key> = .None
@@ -191,10 +221,6 @@ priv fn name_of(set: nt.css.SelectorSet, i: u32, end: u32, around: Name) -> Name
     out
 }
 
-/// Any change among children leads to the elements with `:has()` around them, so places inside its
-/// argument need no record of their own.
-priv fn outside_has(reach: u8) -> u8 { if reach == REACH_HAS { 0 } else { reach } }
-
 /// A list like `:is(.a .b)` inside `:has()` can look at what is around the element with `:has()`.
 priv fn has_combinator(set: nt.css.SelectorSet, list: nt.css.List) -> bool {
     for c in list.from..list.to {
@@ -206,7 +232,7 @@ priv fn has_combinator(set: nt.css.SelectorSet, list: nt.css.List) -> bool {
 
 /// `reach` is the reach of the compound that the list stands in, `around` its name, and `within` the
 /// key of the subject of the whole selector.
-priv fn Features.add_list(mut f: Features, set: nt.css.SelectorSet, list: nt.css.List, reach: u8, around: Name, within: Option<nt.css.Key>, depth: u32) {
+priv fn Features.add_list(mut f: Features, mut seen: std.SecureMap<Visit, bool>, set: nt.css.SelectorSet, list: nt.css.List, reach: u8, around: Name, within: Option<nt.css.Key>, depth: u32) {
     if depth > MAX_LISTS { return }
     for c in list.from..list.to {
         let x = set.complexes[c.to_u64()]
@@ -218,14 +244,14 @@ priv fn Features.add_list(mut f: Features, set: nt.css.SelectorSet, list: nt.css
         let name = name_of(set, x.from, x.to, around)
         for i in x.from..x.to {
             let s = set.simples[i.to_u64()]
-            f.add_simple(set, s, here, name, subject, depth)
+            f.add_simple(mut seen, set, s, here, name, subject, depth)
             // What follows `::part(x)` or `::slotted(x)`, as in `::part(x):hover`, is about what is styled.
-            if x.key.kind is .Slotted | .Part && s.kind == .PseudoClass { f.add_simple(set, s, REACH_SELF, name, subject, depth) }
+            if x.key.kind is .Slotted | .Part && s.kind == .PseudoClass { f.add_simple(mut seen, set, s, REACH_SELF, name, subject, depth) }
             if s.flags & nt.css.LAST == 0 { continue }
             if s.comb == .None { continue }
             let is_far = here == REACH_ALL || here == REACH_HAS
-            if s.comb == .NextSibling { f.places.after_change |= outside_has(here) }
-            if s.comb == .LaterSibling { f.places.later |= outside_has(here) }
+            if s.comb == .NextSibling { f.add_spot(.After, name, here, subject) }
+            if s.comb == .LaterSibling { f.add_spot(.Later, name, here, subject) }
             if !is_far {
                 here = if s.comb is .Descendant | .Child { REACH_BELOW }
                     else if here == REACH_SELF || here == REACH_NEXT { REACH_NEXT }
@@ -236,14 +262,23 @@ priv fn Features.add_list(mut f: Features, set: nt.css.SelectorSet, list: nt.css
     }
 }
 
-priv fn add_typed(mut list: Vec<Typed>, tag: nt.base.Atom, reach: u8) {
-    for x in mut list {
-        if x.tag == tag {
-            x.reach |= reach
+/// More different places than this count as places that any element can have.
+priv const MAX_SPOTS: u64 = 64
+
+/// Any change among children leads to the elements with `:has()` around them, so places inside its
+/// argument need no record of their own.
+priv fn Features.add_spot(mut f: Features, side: Side, of: Name, reach: u8, subject: nt.css.Key) {
+    if reach == REACH_HAS { return }
+    let (kind, name) = if f.spots.len() < MAX_SPOTS { (of.kind, of.name) } else { (nt.css.KeyKind.Universal, nt.base.Atom.none()) }
+    let tag = if side is .NextTwin | .LastTwin { of.tag } else { nt.base.Atom.none() }
+    for p in mut f.spots {
+        if p.side == side && p.kind == kind && p.name == name && p.tag == tag {
+            p.reach = note(mut f.below, p.reach, reach, subject)
             return
         }
     }
-    list.push(Typed { tag, reach })
+    let first = note(mut f.below, NO_REACH, reach, subject)
+    f.spots.push(Spot { side, kind, name, tag, reach: first })
 }
 
 /// More different ones than this count as one that can be anywhere.
@@ -266,14 +301,22 @@ priv fn Features.add_anchor(mut f: Features, set: nt.css.SelectorSet, list: nt.c
     f.anchors.push(new)
 }
 
-priv fn Features.add_simple(mut f: Features, set: nt.css.SelectorSet, s: nt.css.Simple, reach: u8, name: Name, subject: nt.css.Key, depth: u32) {
+priv fn Features.add_simple(mut f: Features, mut seen: std.SecureMap<Visit, bool>, set: nt.css.SelectorSet, s: nt.css.Simple, reach: u8, name: Name, subject: nt.css.Key, depth: u32) {
     match s.kind {
         .Class => { note_name(mut f.below, mut f.classes, s.name, reach, subject) }
         .Id => { note_name(mut f.below, mut f.ids, s.name, reach, subject) }
         .Attr => { note_name(mut f.below, mut f.attrs, s.name, reach, subject) }
         .Parent => {
             let list = nt.css.List { from: s.a, to: s.b }
-            f.add_list(set, list, if reach == REACH_HAS && has_combinator(set, list) { REACH_ALL } else { reach }, name, .Some(subject), depth + 1)
+            let far = if reach == REACH_HAS && has_combinator(set, list) { REACH_ALL } else { reach }
+            let visit = Visit {
+                list: list.from.to_u64() << 8 | far.to_u64()
+                name: name.name.raw.to_u64() << 32 | name.tag.raw.to_u64()
+                subject: subject.name.raw.to_u64() << 16 | kind_number(subject.kind) << 8 | kind_number(name.kind)
+            }
+            if seen.contains(visit) { return }
+            seen.insert(visit, true)
+            f.add_list(mut seen, set, list, far, name, .Some(subject), depth + 1)
         }
         .PseudoClass => {
             let p = s.pseudo
@@ -283,29 +326,28 @@ priv fn Features.add_simple(mut f: Features, set: nt.css.SelectorSet, s: nt.css.
             let list = if p is .NthChild | .NthLastChild | .NthOfType | .NthLastOfType { set.nths[s.a.to_u64()].of }
                 else { nt.css.List { from: s.a, to: s.b } }
             let has_tag = !name.tag.is_none()
-            let place = outside_has(reach)
             match p {
                 .Has => {
                     f.add_anchor(set, list, reach, name)
                     inner = REACH_HAS
                 }
                 .HostContext if reach != REACH_ALL && reach != REACH_HAS => { inner = REACH_SELF | REACH_BELOW }
-                .FirstChild => { f.places.after_change |= place }
-                .LastChild => { f.places.before_change |= place }
+                .FirstChild => { f.add_spot(.After, name, reach, subject) }
+                .LastChild => { f.add_spot(.Before, name, reach, subject) }
                 .OnlyChild => {
-                    f.places.after_change |= place
-                    f.places.before_change |= place
+                    f.add_spot(.After, name, reach, subject)
+                    f.add_spot(.Before, name, reach, subject)
                 }
                 .FirstOfType | .LastOfType | .OnlyOfType => {
-                    if p != .LastOfType { if has_tag { add_typed(mut f.places.firsts, name.tag, place) } else { f.places.later |= place } }
-                    if p != .FirstOfType { if has_tag { add_typed(mut f.places.lasts, name.tag, place) } else { f.places.earlier |= place } }
+                    if p != .LastOfType { f.add_spot(if has_tag { .NextTwin } else { .Later }, name, reach, subject) }
+                    if p != .FirstOfType { f.add_spot(if has_tag { .LastTwin } else { .Earlier }, name, reach, subject) }
                 }
-                .NthChild | .NthOfType => { f.places.later |= place }
-                .NthLastChild | .NthLastOfType => { f.places.earlier |= place }
+                .NthChild | .NthOfType => { f.add_spot(.Later, name, reach, subject) }
+                .NthLastChild | .NthLastOfType => { f.add_spot(.Earlier, name, reach, subject) }
                 _ => { }
             }
             if p is .NthChild | .NthLastChild || p != .Has && reach == REACH_HAS && has_combinator(set, list) { inner = REACH_ALL }
-            if !list.is_empty() { f.add_list(set, list, inner, if p == .Has { ANY } else { name }, .Some(subject), depth + 1) }
+            if !list.is_empty() { f.add_list(mut seen, set, list, inner, if p == .Has { ANY } else { name }, .Some(subject), depth + 1) }
             for x in mut f.pseudos {
                 if x.pseudo == p {
                     x.reach = note(mut f.below, x.reach, reach, subject)
@@ -315,7 +357,7 @@ priv fn Features.add_simple(mut f: Features, set: nt.css.SelectorSet, s: nt.css.
             let first = note(mut f.below, NO_REACH, reach, subject)
             f.pseudos.push(PseudoReach { pseudo: p, reach: first })
         }
-        .PseudoElement if s.pseudo == .Slotted => { f.add_list(set, nt.css.List { from: s.a, to: s.b }, if reach == REACH_ALL { reach } else { REACH_SELF }, ANY, .Some(subject), depth + 1) }
+        .PseudoElement if s.pseudo == .Slotted => { f.add_list(mut seen, set, nt.css.List { from: s.a, to: s.b }, if reach == REACH_ALL { reach } else { REACH_SELF }, ANY, .Some(subject), depth + 1) }
         .Tag | .Universal | .PseudoElement | .Anchor => { }
     }
 }

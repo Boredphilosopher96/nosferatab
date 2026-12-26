@@ -58,20 +58,24 @@ pub fn make_ready(h: Host, world: World) needs { Js } {
     // last. Before this, scripts see no document.
     let document = h.page.with({ mut p => p.doc.handle(nt.dom.ROOT) })
     if document is .Some(node) { Js.drop_value(wrap_node(h.page, world, node)) }
+    let is_safe = h.page.with({ mut p => is_secure_host(h, p.maker()) }) == .Some(true)
+    if h.page.with({ mut p => p.is_isolated }) == .Some(true) { Js.share_memory(world) }
     if is_worker(h) {
         make_worker_world(h, world)
+        if !is_safe { hide_secure(world, h) }
+        if crew_of(h) != 0 { open_service_scope(h, world) }
         set_region_of(h, world)
         return
     }
     if touch_points(h) != 0 { show_touch(world, h) }
-    if h.page.with({ mut p => is_secure_host(h, p.maker()) }) != .Some(true) { hide_secure(world, h) }
+    if !is_safe { hide_secure(world, h) }
     show_device(h, world)
     wake_media(h)
     set_region_of(h, world)
 }
 
 /// Goes around everything that runs JavaScript, with [[leave]].
-fn enter(h: Host) {
+pub fn enter(h: Host) {
     let _ = h.realm() { mut r =>
         if r.depth == 0 { r.trace.enter() }
         r.depth += 1
@@ -79,7 +83,7 @@ fn enter(h: Host) {
 }
 /// Runs microtasks when this was the outermost call. If that took long, answers the milliseconds for
 /// [[name_run]].
-fn leave(h: Host) -> Option<f64> needs { Js } {
+pub fn leave(h: Host) -> Option<f64> needs { Js } {
     let outermost = h.realm() { mut r =>
         r.depth -= 1
         r.depth == 0
@@ -92,7 +96,7 @@ fn leave(h: Host) -> Option<f64> needs { Js } {
 /// Gives V8's inspector one message of a driver, which can run scripts. `Js.take_inspected` has the
 /// answers.
 pub fn inspect(h: Host, session: u32, message: [u8]) needs { Js } {
-    for w in h.realm({ mut r => r.worlds.clone() }) ?? [] { make_ready(h, w.world) }
+    for x in family(h) { for w in x.realm({ mut r => r.worlds.clone() }) ?? [] { make_ready(x, w.world) } }
     enter(h)
     Js.inspect(h.group, session, message)
     let _ = leave(h)
@@ -148,7 +152,10 @@ pub fn checkpoint(h: Host) needs { Js } {
         if start_imports(h) { again = true }
         if !again { break }
     }
-    let _ = h.realm() { mut r => r.depth = 0 }
+    let _ = h.realm() { mut r =>
+        r.depth = 0
+        r.turns += 1
+    }
 }
 
 /// After a script was stopped, here or in another page of the same V8. V8 then drops all microtasks, and what
@@ -199,6 +206,7 @@ fn keep_problem(h: Host, e: Exception) {
 fn add_problem(h: Host, move p: Problem) {
     if creator_of(h) is .Some(up) {
         if p.worker.is_empty() { p.worker = h.page.with({ mut q => q.url.href() }) ?? "" }
+        let _ = h.realm({ mut r => r.reports += 1 })
         return up.put(.Trouble { problem: p })
     }
     if around(h) is .Some(a) { return add_problem(a.host, move p) }
@@ -338,10 +346,12 @@ priv fn path_of(mut p: nt.page.Page, target: Target, name: nt.base.Atom, compose
         return out
     }
     let .Some(from) = p.doc.resolve(node) else { return out }
+    if p.doc.slots_are_stale() { note_slots(mut p) }
     let nodes: Vec<(nt.base.NodeId, nt.base.NodeId)> = []
     climb(from, composed, { n =>
         let at = p.doc.node(n)
         if at.kind == .ShadowRoot { .Host { node: p.doc.host(n) } }
+        else if p.doc.is_slotted(n) { .Slot { node: p.doc.assigned_slot(n) } }
         else if at.parent.is_none() { .Top }
         else { .Parent { node: at.parent } }
     }, mut nodes)
@@ -349,15 +359,28 @@ priv fn path_of(mut p: nt.page.Page, target: Target, name: nt.base.Atom, compose
     let is_form_event = name == nt.base.names.SUBMIT || p.names.text(name) == "reset"
     let was_shown = nt.base.NodeId.none()
     let seen = related
+    let before = nt.base.NodeId.none()
+    // Most paths have no shadow tree on them.
+    let hides = false
+    for pair in nodes { if p.doc.kind(pair.0) == .ShadowRoot { hides = true } }
     for pair in nodes {
         if !other.is_none() {
             let own = retarget(p, other, pair.0)
             // Seen from out here, the event moves from an element to itself.
-            if pair.1 != was_shown && own == pair.1 && other != from { break }
+            if pair.1 != was_shown && own == pair.1 && (other != from || pair.0 != from) { break }
             was_shown = pair.1
             seen = .Node { node: p.doc.handle(own) }
         }
-        out.push(Step { target: .Node { node: p.doc.handle(pair.0) }, shown: .Node { node: p.doc.handle(pair.1) }, related: seen })
+        let step = Step { target: .Node { node: p.doc.handle(pair.0) }, shown: .Node { node: p.doc.handle(pair.1) }, related: seen }
+        let root = if hides { root_of(p, pair.0) } else { nt.dom.ROOT }
+        if p.doc.kind(root) == .ShadowRoot {
+            let is_closed = p.doc.node(root).flags & nt.dom.SHADOW_CLOSED != 0
+            step.is_hidden = true
+            step.is_closed_root = is_closed && root == pair.0
+            step.is_closed_slot = is_closed && !before.is_none() && p.doc.kind(before) != .ShadowRoot && p.doc.node(before).parent != pair.0
+        }
+        before = pair.0
+        out.push(step)
         // HTMLFormElement::HandleLocalEvents: a form's own events don't reach forms around it.
         if is_form_event && pair.0 != from && is_html(p, pair.0, [nt.base.names.FORM]) { out[out.len() - 1].is_end = true }
     }
@@ -367,7 +390,7 @@ priv fn path_of(mut p: nt.page.Page, target: Target, name: nt.base.Atom, compose
         out[out.len() - 1].clears = true
         return out
     }
-    if p.doc.kind(nodes[nodes.len() - 1].0) == .ShadowRoot || !other.is_none() && p.doc.kind(root_of(p, retarget(p, other, nodes[nodes.len() - 1].0))) == .ShadowRoot { out[out.len() - 1].clears = true }
+    if hides && p.doc.kind(root_of(p, nodes[nodes.len() - 1].1)) == .ShadowRoot || !other.is_none() && p.doc.kind(root_of(p, retarget(p, other, nodes[nodes.len() - 1].0))) == .ShadowRoot { out[out.len() - 1].clears = true }
     let last = out[out.len() - 1]
     // `load` of a resource inside the document does not reach the window.
     if nodes[nodes.len() - 1].0 == nt.dom.ROOT && name != nt.base.names.LOAD {
@@ -488,7 +511,7 @@ priv fn call_listener(h: Host, id: u32, event: Value, this: Value, hit: Hit) nee
     let callback = l.callback
     let silent = is_silent(h, l.world)
     // Microtasks after the listener still see the event, by which React tells how urgent an update is.
-    let before = h.realm({ mut r => std.mem.replace(mut r.current, .Some(Current { world: l.world, event, target: hit.target })) }) ?? .None
+    let before = h.realm({ mut r => std.mem.replace(mut r.current, .Some(Current { world: l.world, event, is_hidden: hit.is_hidden })) }) ?? .None
     if l.kind == .Attribute && !silent { callback = compile_attribute(h, hit, this) ?? Value { raw: 0 } }
     if !silent && (callback.raw != 0 || !l.kind.is_handler()) {
         match l.kind {
@@ -515,6 +538,9 @@ priv fn call_object(h: Host, world: World, object: Value, event: Value) needs { 
             if found.kind == ArgKind.Function.code() {
                 let function = Value { raw: found.handle }
                 drop_some(invoke(h, world, function, object, [event]))
+            } else if run_script(h, world, "() => { throw new TypeError(\"Failed to execute 'handleEvent' on 'EventListener': The provided value is not callable.\") }", "", 1) is .Some(thrower) {
+                drop_some(invoke(h, world, thrower, object, []))
+                Js.drop_value(thrower)
             }
             if found.handle != 0 { Js.drop_value(Value { raw: found.handle }) }
         }

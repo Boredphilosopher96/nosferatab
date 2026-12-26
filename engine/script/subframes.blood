@@ -40,6 +40,10 @@ priv struct Subframe {
     /// first that isn't empty.
     stops: Vec<Stop>
     stop: u64
+    /// The only one came from a `javascript:` address in the empty document. The next takes its place.
+    is_start: bool = false
+    /// A script looked into the frame before its first document was here, which then gets the same window.
+    is_bare: bool = false
     /// The document that waits until the frame comes near the window.
     lazy: Option<Stop>
     /// What becomes of `stops` when the document that is on its way arrives.
@@ -71,12 +75,50 @@ pub struct Subframes {
     pub domain: Option<str>
     /// The function that makes stand-ins for windows of other origins, in each world that needed one.
     pub strangers: Vec<(World, Value)>
+    /// Of the outermost page: goes up when a frame comes, goes or gets another document.
+    pub changes: u32
+    /// Of the outermost page: what a driver runs in each new document of a frame before anything else does.
+    pub scripts: Vec<FrameScript>
+    /// The worlds of drivers in this document, by their names.
+    pub worlds: Vec<(str, World)>
 }
 
-pub fn Subframes.new() -> Subframes { Subframes { rows: [], left: [], around: .None, key: 0, last_key: 0, looked: 0, last_document: 0, name: "", status: "", domain: .None, strangers: [] } }
+/// `world` is empty for the page's own.
+pub struct FrameScript { pub source: str, pub world: str }
+
+/// A frame as drivers know it.
+pub struct FrameView {
+    /// Stays the same as long as the frame is there.
+    pub key: u32
+    /// The frame around it, 0 for the outermost page.
+    pub parent: u32
+    /// The name of its window, or else the `id` of the element, as Blink names frames.
+    pub name: str
+    /// The document. `None` for an empty one that no script has asked for.
+    pub host: Option<Host>
+    /// The number in the network session of the document that is on its way, or 0.
+    pub arriving: u32
+    /// Its address.
+    pub asked: str
+}
+
+pub fn Subframes.new() -> Subframes { Subframes { rows: [], left: [], around: .None, key: 0, last_key: 0, looked: 0, last_document: 0, name: "", status: "", domain: .None, strangers: [], changes: 0, scripts: [], worlds: [] } }
 pub fn Subframes.is_empty(s: Subframes) -> bool { s.rows.is_empty() && s.left.is_empty() }
 
 pub fn around(h: Host) -> Option<Around> { h.with_web({ mut w => w.subframes.around }) ?? .None }
+
+/// Whether the answer depends on how large the window is.
+priv fn asks_size(op: u32) -> bool {
+    op >= BOUNDING_RECT && op <= SCROLL_HEIGHT || op is INNER_WIDTH | INNER_HEIGHT | COMPUTED_STYLE | STYLE_GET | STYLE_NAMED | MATCH_MEDIA | MEDIA_MATCHES || op & SETS == 0 && is_scroll_op(op)
+}
+
+/// Lays out the pages around a frame, from the outside in, which gives the frame its size.
+/// Document::UpdateStyleAndLayout begins with the owner's document too.
+priv fn fit_to_around(h: Host) needs { nt.text.Shaper } {
+    let .Some(a) = around(h) else { return }
+    fit_to_around(a.host)
+    let _ = a.host.page.with({ mut p => if p.stale > .Paint { p.bring_to(.Paint) } })
+}
 
 /// The page that `h` is in, however deep.
 pub fn topmost(h: Host) -> Host {
@@ -124,6 +166,106 @@ pub fn subframe_hosts(h: Host) -> Vec<Host> {
     } ?? []
 }
 
+priv fn frame_changed(h: Host) { let _ = topmost(h).with_web({ mut w => w.subframes.changes = w.subframes.changes.wrapping_add(1) }) }
+
+/// How often frames came, went or changed their documents. See [[frame_views]].
+pub fn frame_changes(top: Host) -> u32 { top.with_web({ mut w => w.subframes.changes }) ?? 0 }
+
+/// All frames of a page, each after the one around it.
+pub fn frame_views(top: Host) -> Vec<FrameView> {
+    let out: Vec<FrameView> = []
+    add_views(top, 0, mut out)
+    out
+}
+
+priv fn add_views(h: Host, parent: u32, mut out: Vec<FrameView>) {
+    let own = h.with_web() { mut w =>
+        let list: Vec<(nt.base.NodeRef, FrameView)> = []
+        for r in w.subframes.rows {
+            let (arriving, asked) = if r.arriving is .Some(.Request { group, asked: url, .. }) { (FIRST_OWNER + group, url.href()) } else { (0u32, "") }
+            list.push((r.node, FrameView { key: r.key, parent, name: r.name.clone(), host: r.host, arriving, asked }))
+        }
+        list
+    } ?? []
+    for (node, view) in move own {
+        if view.name.is_empty() {
+            view.name = h.page.with({ mut p => match p.doc.resolve(node) { .Some(n) => (p.doc.attr(n, nt.base.names.ID) ?? "").to_owned(), .None => "" } }) ?? ""
+        }
+        let (key, inner) = (view.key, view.host)
+        out.push(move view)
+        if inner is .Some(x) { add_views(x, key, mut out) }
+    }
+}
+
+/// Gives the empty documents a place that no script has asked for yet, because a driver can.
+pub fn fill_frames(top: Host) needs { Js, std.sys.Clock, nt.text.Shaper } {
+    for h in family(top) {
+        let empty = h.with_web({ mut w => [r.node for r in w.subframes.rows if r.host.is_none() && r.arriving.is_none() && r.told && r.lazy.is_none()] }) ?? []
+        for node in empty { let _ = subframe_host(h, node) }
+    }
+}
+
+/// The frame that shows this document, or 0 for the outermost page.
+pub fn frame_key(h: Host) -> u32 { h.with_web({ mut w => w.subframes.key }) ?? 0 }
+
+/// The frame that an element of `h` is, or 0.
+pub fn frame_shown_by(h: Host, node: nt.base.NodeRef) -> u32 {
+    let key: u32 = 0
+    let _ = with_subframe(h, node, { mut f => key = f.key })
+    key
+}
+
+/// The document in the frame with this key.
+pub fn host_of_frame(top: Host, key: u32) -> Option<Host> {
+    for h in family(top) { if frame_key(h) == key { return .Some(h) } }
+    .None
+}
+
+/// The element that a frame is, with the document around it.
+pub fn frame_owner(top: Host, key: u32) -> Option<Around> {
+    for h in family(top) {
+        let node = h.with_web({ mut w => if w.subframes.rows.find_index({ r => r.key == key }) is .Some(k) { Option.Some(w.subframes.rows[k].node) } else { Option.None } }) ?? .None
+        if node is .Some(n) { return .Some(Around { host: h, node: n }) }
+    }
+    .None
+}
+
+/// Takes a frame to another document, as a driver asks. False when there is no such frame.
+pub fn go_in_frame(top: Host, key: u32, url: view str) -> bool needs { Js, std.sys.Clock, nt.text.Shaper } {
+    let .Some(owner) = frame_owner(top, key) else { return false }
+    let .Some(inner) = subframe_host(owner.host, owner.node) else { return false }
+    want(inner, Navigation { from: nt.net.Url.blank(), policy: .NoReferrer, ..navigation(inner, url) })
+    true
+}
+
+/// Whether another document for a frame is asked for or on its way.
+pub fn frame_is_going(top: Host, key: u32) -> bool {
+    let .Some(owner) = frame_owner(top, key) else { return false }
+    let going = false
+    let _ = with_subframe(owner.host, owner.node, { mut f => going = f.arriving.is_some() })
+    going || host_in(owner.host, owner.node) is .Some(inner) && wants_navigation(inner)
+}
+
+/// The world of a driver in the document of a frame, which opens on first use. The page's own has no name.
+pub fn frame_world(h: Host, name: view str) -> World needs { Js } {
+    if name.is_empty() { return main_world(h) }
+    let known = h.with_web({ mut w => if w.subframes.worlds.find_index({ x => x.0 == name }) is .Some(k) { Option.Some(w.subframes.worlds[k].1) } else { Option.None } }) ?? .None
+    if known is .Some(w) { return w }
+    let world = open_world(h, name)
+    let _ = h.with_web({ mut w => w.subframes.worlds.push((name.to_owned(), world)) })
+    world
+}
+
+/// Runs the scripts of drivers in a document that has nothing in it yet.
+priv fn greet_document(inner: Host) needs { Js } {
+    let all = topmost(inner).with_web({ mut w => [FrameScript { source: s.source.clone(), world: s.world.clone() } for s in w.subframes.scripts] }) ?? []
+    for s in all {
+        let world = frame_world(inner, s.world)
+        if s.source.is_empty() { continue }
+        if run_script(inner, world, s.source, "", 1) is .Some(v) { Js.drop_value(v) }
+    }
+}
+
 /// Whether `load` has to wait for a frame.
 fn subframes_are_loading(h: Host) -> bool {
     h.with_web({ mut w => w.subframes.rows.find_index({ r => !r.told }).is_some() }) ?? false
@@ -132,7 +274,7 @@ fn subframes_are_loading(h: Host) -> bool {
 // Changes of the element
 
 /// An `iframe` came, went, or got another address.
-priv fn subframe_changed(h: Host, node: nt.base.NodeRef) needs { Js } {
+priv fn subframe_changed(h: Host, node: nt.base.NodeRef) needs { Js, nt.text.Shaper } {
     let found = h.page.with() { mut p =>
         let .Some(n) = p.connected(node) else { return Option.None }
         let markup: Option<str> = match p.doc.attr(n, nt.base.names.SRCDOC) { .Some(t) => .Some(t.to_owned()), .None => .None }
@@ -151,6 +293,7 @@ priv fn subframe_changed(h: Host, node: nt.base.NodeRef) needs { Js } {
             } ?? 0
         }
         let _ = h.with_web({ mut w => w.subframes.rows.push(Subframe { node, name: name.clone(), place: place.clone(), key, host: .None, arriving: .None, denied: 0, since: 0, fresh: true, told: true, stops: [], stop: 0, lazy: .None, coming: .None }) })
+        frame_changed(h)
         if move slot is .Some(k) {
             let KeptFrame { stops, stop, .. } = move k
             let _ = with_subframe(h, node, { mut f =>
@@ -161,6 +304,9 @@ priv fn subframe_changed(h: Host, node: nt.base.NodeRef) needs { Js } {
             if h.with_web({ mut w => w.history.back }) == .Some(.Traversed) { return go_to_stop(h, node, stop) }
             is_new = true
         }
+    }
+    if markup.is_some() && host_in(h, node) is .Some(inner) && shares_origin(h, inner) {
+        if ask_page(inner, Asking { kind: if is_early(inner) { .Replace } else { .Push }, url: nt.net.Url.parse("about:srcdoc", .None) ?? nt.net.Url.blank(), same: false }) != .Go { return }
     }
     if markup.is_some() { return send_subframe(h, node, Stop.new(navigation(h, "about:srcdoc"), markup), if is_new { .Replace } else { .New }, false) }
     let url = if src.is_empty() { nt.net.Url.blank() } else { nt.net.Url.parse(src, .Some(base)) ?? nt.net.Url.blank() }
@@ -183,7 +329,14 @@ priv fn subframe_changed(h: Host, node: nt.base.NodeRef) needs { Js } {
         let _ = h.with_web({ mut w => w.subframes.looked = 0 })
         return
     }
-    if host_in(h, node) is .Some(inner) { if url.scheme != "javascript" { let _ = ask_to_leave(inner) } }
+    if host_in(h, node) is .Some(inner) { if url.scheme != "javascript" {
+        let kind: Kind = if to.replaces { .Replace } else { .Push }
+        match if shares_origin(h, inner) { ask_page(inner, Asking { kind, url: url.clone(), same: false }) } else { Say.Go } {
+            .Stop | .Later => { return }
+            .Own => { return change_address(inner, url, [], kind) }
+            .Go => { let _ = ask_to_leave(inner) }
+        }
+    } }
     go_subframe(h, node, to)
 }
 
@@ -215,7 +368,7 @@ priv fn go_subframe(h: Host, node: nt.base.NodeRef, n: Navigation) needs { Js } 
         let _ = with_subframe(h, node, { mut f => if f.stop < f.stops.len() { there = .Some(f.stops[f.stop].clone()) } })
         if there is .Some(stop) { return send_subframe(h, node, stop, .Reload, true) }
     }
-    send_subframe(h, node, Stop.new(n, .None), if n.replaces { .Replace } else { .New }, n.reloads)
+    send_subframe(h, node, Stop.new(n, .None), if n.replaces { .Replace } else if n.adds { .Add } else { .New }, n.reloads)
 }
 
 priv fn send_subframe(h: Host, node: nt.base.NodeRef, move to: Stop, placing: Placing, reloads: bool) needs { Js } {
@@ -235,6 +388,8 @@ priv fn send_subframe(h: Host, node: nt.base.NodeRef, move to: Stop, placing: Pl
         f.coming = std.mem.replace(mut slot, .None)
         f.lazy = .None
     })
+    let is_barred = markup.is_none() && url.scheme != "about" && h.page.with({ mut p => p.has_rules() && p.bars_url(nt.net.Wanted { directive: "frame-src", url: url.clone() }) }) == .Some(true)
+    if is_barred { return empty_subframe(h, node) }
     if markup is .Some(text) {
         let _ = with_subframe(h, node) { mut f =>
             f.arriving = .Some(.Markup { text: text.clone() })
@@ -256,10 +411,15 @@ priv fn send_subframe(h: Host, node: nt.base.NodeRef, move to: Stop, placing: Pl
     let hosts = h.with_web({ mut w => w.workers.hosts }) ?? Hosts { raw: 0 }
     let group = hosts.reserve()
     let owner = FIRST_OWNER + group
+    let within: Option<nt.net.Url> = if joins_sites(h) { .None } else {
+        let (top, is_one) = outermost(h)
+        .Some(if is_one { top } else { nt.net.Url.blank() })
+    }
     let id = h.page.with() { mut p =>
         let ask = nt.net.Ask.get(url, .Document, owner, from)
         ask.policy = policy
         ask.framed = true
+        ask.within = within.clone()
         if body is .Some(f) { ask.send_form(f.mime, f.bytes.view_of()) }
         if reloads { ask.cache = .NoCache }
         let _ = p.network().with({ mut s => s.inherit(owner, p.net_owner) })
@@ -269,6 +429,7 @@ priv fn send_subframe(h: Host, node: nt.base.NodeRef, move to: Stop, placing: Pl
         f.arriving = .Some(.Request { id, group, asked: url.clone() })
         f.told = false
     }
+    frame_changed(h)
 }
 
 /// Puts an empty document with an address of its own into a frame.
@@ -283,7 +444,7 @@ priv fn open_blank(h: Host, node: nt.base.NodeRef, url: nt.net.Url) needs { Js, 
 
 /// An empty document takes the place of what was there, at once.
 priv fn empty_subframe(h: Host, node: nt.base.NodeRef) needs { Js } {
-    let _ = enter_history(h, node)
+    let _ = enter_history(h, node, false)
     leave_subframe(h, node, true)
     let _ = with_subframe(h, node, { mut f => f.told = true })
     let _ = fire(h, .Node { node }, EVENT, nt.base.names.LOAD, Init {})
@@ -331,9 +492,11 @@ priv fn leave_subframe(h: Host, node: nt.base.NodeRef, swaps: bool) needs { Js }
 priv fn drop_subframe(h: Host, node: nt.base.NodeRef) needs { Js } {
     stop_arriving(h, node)
     let old = host_in(h, node)
+    if old is .Some(x) { for y in tree_of(x) { tell_stopped(y) } }
     leave_subframe(h, node, false)
     if old is .Some(x) { for y in tree_of(x) { let _ = y.with_web({ mut w => w.history.leaving = .Removed }) } }
     let _ = h.with_web({ mut w => w.subframes.rows.retain({ r => r.node != node }) })
+    frame_changed(h)
 }
 
 /// Closes the documents that frames have left. Never inside a call from one of their scripts.
@@ -357,7 +520,7 @@ fn close_subframes(h: Host) needs { Js } {
 // Running them
 
 /// What a frame's new document starts from.
-priv struct Start { url: nt.net.Url, bytes: Vec<u8>, charset: str, home: Option<nt.net.Url>, base: Option<nt.net.Url> }
+priv struct Start { url: nt.net.Url, bytes: Vec<u8>, charset: str, home: Option<nt.net.Url>, base: Option<nt.net.Url>, by_script: bool = false }
 
 /// Runs one task of a frame, or puts the document in it that has arrived.
 priv fn turn_subframe(h: Host, node: nt.base.NodeRef) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper } {
@@ -457,6 +620,12 @@ priv fn arrive_subframe(h: Host, node: nt.base.NodeRef) -> bool needs { Js, std.
             let shown: Result<nt.page.Fetched, nt.page.LoadFailed> = try page.show(head, move body)
             match move shown {
                 .Ok(file) => {
+                    let end = nt.page.with_fragment(file.url, asked).href()
+                    let _ = with_subframe(h, node, { mut f => if f.coming is .Some((s, p)) {
+                        let to = s.clone()
+                        to.entries[to.at].url = end.clone()
+                        f.coming = .Some((to, p))
+                    } })
                     open_subframe(h, node, move page, Start { url: nt.page.with_fragment(file.url, asked), bytes: file.bytes, charset: file.charset, home: .None, base: .None })
                     return true
                 }
@@ -515,6 +684,10 @@ priv fn may_embed(h: Host, head: nt.net.Head) -> bool {
         at = a.host
     }
     let others = outer.find_index({ o => o != own }).is_some()
+    let (wanted, from) = h.page.with({ mut p => (p.embedding, p.asker()) }) ?? (nt.net.Embedding.Anything, nt.net.Url.blank())
+    if wanted != .Anything && url.is_http() {
+        if nt.net.read_embedding(head.headers, url) == .Anything || !nt.net.may_enter(head.headers, from, url, .Allowed) { return false }
+    }
     // The policy, where there is one, counts instead of the older header.
     let policy = nt.net.joined_header(head.headers, "content-security-policy") ?? ""
     let decided = false
@@ -558,41 +731,96 @@ priv fn allows(word: str, origin: str, own: str) -> bool {
 }
 
 priv fn make_page(h: Host, node: nt.base.NodeRef, group: u32) -> Option<nt.page.Page> needs { nt.text.Shaper } {
+    // With the outer page's own, both would draw the same random numbers, and so the same keys in their histories.
+    let dice: [u8; 16] = [0; 16]
+    let _ = h.with_web({ mut w => w.random.fill(mut dice) })
     h.page.with() { mut p =>
         let viewport = nt.layout.Viewport { size: p.frame_size(node), dpr: p.options.viewport.dpr }
-        let page = nt.page.Page.new(p.key, nt.page.Options { viewport, virtual_time: p.options.virtual_time, media: p.options.media })
+        let page = nt.page.Page.new(std.crypto.SipKey.from_bytes(dice), nt.page.Options { viewport, virtual_time: p.options.virtual_time, media: p.options.media })
         page.emulated = p.emulated.clone()
         page.join(p.network(), FIRST_OWNER + group)
         page
     }
 }
 
+/// For a blob: address, that of the origin that made it.
+priv fn maker_of(u: nt.net.Url) -> nt.net.Url {
+    if u.scheme == "blob" { nt.net.Url.parse(origin_of(u), .None) ?? u.clone() } else { u.clone() }
+}
+
+/// The address of the outermost page around the frames of `h`, and whether all pages from there to `h` are
+/// from its site.
+priv fn outermost(h: Host) -> (nt.net.Url, bool) {
+    let at = h
+    let all: Vec<nt.net.Url> = []
+    while true {
+        all.push(maker_of(at.page.with({ mut p => p.asker() }) ?? nt.net.Url.blank()))
+        let .Some(a) = around(at) else { break }
+        at = a.host
+    }
+    let top = all.pop() ?? nt.net.Url.blank()
+    let is_one = !all.any({ u => !nt.net.is_near(u, top) })
+    (top, is_one)
+}
+
+/// What sets the storage of a document from `own` in a frame of `h` apart: the site of the outermost page,
+/// unless all pages around it are from its own site. After net::StorageKey.
+priv fn partition_of(h: Host, own: nt.net.Url) -> str {
+    let (top, is_one) = outermost(h)
+    if is_one && nt.net.is_near(maker_of(own), top) { "" } else { "${nt.store.PARTITION}${top.scheme}://${nt.net.site_of(top.host)}" }
+}
+
+/// Whether frames of other sites have the storage that they have as pages.
+priv fn joins_sites(h: Host) -> bool { h.page.with({ mut p => p.storage().with({ mut s => s.joins_sites }) ?? false }) ?? false }
+
 priv fn open_subframe(h: Host, node: nt.base.NodeRef, move page: nt.page.Page, move start: Start) needs { Js, std.sys.Clock } {
-    let Start { url, bytes, charset, home, base } = move start
+    let Start { url, bytes, charset, home, base, by_script } = move start
     let clock = std.sys.Clock.now()
     let since = h.realm({ mut r => r.time.read(clock) }) ?? 0
     let hosts = h.with_web({ mut w => w.workers.hosts }) ?? Hosts { raw: 0 }
     let group = page.net_owner - FIRST_OWNER
+    let has_home = home.is_some()
     page.home = move home
     page.home_base = move base
+    page.hint = h.page.with({ mut p => if origin_of(p.asker()) == origin_of(url) { Option.Some(p.charset) } else { Option.None } }) ?? .None
+    let (store, top) = topmost(h).page.with({ mut p => (p.storage(), p.tab) }) ?? (nt.store.StoreRef.none(), 0u32)
+    page.keep_in(store, store.with({ mut s => s.enter_frame(top) }) ?? 0)
+    if !joins_sites(h) { page.partition = partition_of(h, if page.home is .Some(u) { u.clone() } else { url.clone() }) }
+    let is_inner = !url.is_http() && url.scheme != "file"
+    if is_inner { let _ = h.page.with({ mut p => page.inherit_rules(p) }) }
+    let (around_it, is_isolated, from) = h.page.with({ mut p => (p.embedding, p.is_isolated, origin_of(p.asker())) }) ?? (nt.net.Embedding.Anything, false, "")
+    page.set_embedding(if is_inner { around_it } else { page.embedding }, is_isolated && origin_of(if is_inner { page.asker() } else { url }) == from)
     page.frame = topmost(h).with_web() { mut w =>
         w.subframes.last_document += 1
         w.subframes.last_document
     } ?? 0
-    let back = enter_history(h, node)
+    // Ids that a driver keeps must not name something in another document of the page, see [[nt.dom.Doc.number]].
+    if h.page.with({ mut p => p.doc.is_numbered() }) == .Some(true) {
+        let first = topmost(h).page.with({ mut p => p.net_owner }) ?? 0
+        page.set_number(first % 1022 + 511 + page.frame % 500)
+    }
+    let is_first = false
+    let _ = with_subframe(h, node, { mut f => is_first = std.mem.replace(mut f.is_bare, false) })
+    let (back, came) = enter_history(h, node, by_script)
+    let is_new_step = came is .Some(c) && c.kind == .Push
+    let slot = Option.Some(move came)
     // Without scripts so far, nobody can hold the old window.
     let heir: Option<World> = match host_in(h, node) {
         .Some(old) => old.realm({ mut r => if r.worlds.len() > 0 && r.worlds[0].ready { Option.Some(r.worlds[0].world) } else { Option.None } }) ?? .None
         .None => .None
     }
+    let own = page.asker()
+    let inherits: Option<Host> = if is_first && heir.is_some() && host_in(h, node) is .Some(old) && old.page.with({ mut p => origin_of(p.asker()) == origin_of(if has_home { own } else { url }) }) == .Some(true) { .Some(old) } else { .None }
+    if inherits.is_some() && heir is .Some(w) { Js.bequeath(w) }
     leave_subframe(h, node, true)
-    let inner = open_host(move page, hosts, group, .None, heir)
     let key: u32 = 0
     let denied: u32 = 0
     let _ = with_subframe(h, node) { mut f =>
         key = f.key
         denied = f.denied
     }
+    Js.inspect_frame(group, topmost(h).group, key)
+    let inner = open_host(move page, hosts, group, .None, heir, fleet_of(h))
     if denied != 0 { let _ = inner.page.with({ mut p => p.confine(denied, nobody(group)) }) }
     let _ = inner.with_web() { mut w =>
         w.subframes.around = .Some(Around { host: h, node })
@@ -600,7 +828,8 @@ priv fn open_subframe(h: Host, node: nt.base.NodeRef, move page: nt.page.Page, m
     }
     begin_load(inner, move url, bytes, charset)
     join_family(inner)
-    if back != .No { bring_entries(h, node, inner, back) }
+    bring_entries(h, node, inner, back)
+    let _ = inner.with_web({ mut w => w.history.nav.came = std.mem.replace(mut slot, .None) ?? .None })
     let is_there = with_subframe(h, node) { mut f =>
         f.host = .Some(inner)
         f.since = since
@@ -608,6 +837,51 @@ priv fn open_subframe(h: Host, node: nt.base.NodeRef, move page: nt.page.Page, m
     }
     if !is_there { return end_worker(h, inner) }
     let _ = h.page.with({ mut p => p.set_frame(node, .Some(inner.page)) })
+    frame_changed(h)
+    if inherits is .Some(old) { take_will(inner, leave_will(old)) }
+    greet_document(inner)
+    if is_new_step { tell_pruned(inner) }
+}
+
+/// What scripts did to the window of the first empty document of a frame or a new window. It stays for the next
+/// one, if it is of the same origin. After DocumentLoader::InitializeWindow, which then keeps the window.
+pub struct Will { listeners: Handover, navigation: Option<Value> }
+
+/// To be called before the old document closes. [[take_will]] has to follow.
+pub fn leave_will(from: Host) -> Will needs { Js } { Will { listeners: give_listeners(from, .Window), navigation: navigation_handlers(from) } }
+
+pub fn take_will(to: Host, will: Will) needs { Js } {
+    take_listeners(to, .Window, will.listeners)
+    if will.navigation is .Some(give) { hand_down(to, give) }
+}
+
+/// Whether the document at `url` gets the window of the empty one that a script has opened.
+pub fn keeps_window(old: Host, url: nt.net.Url) -> bool {
+    around(old).is_none() && is_first_document(old) && own_origin(old) == origin_of(url)
+}
+
+/// Whether the page around a frame still has messages to read that were sent before the frame's document was
+/// complete.
+fn waits_for_letters(h: Host) -> bool {
+    let .Some(a) = around(h) else { return false }
+    let is_new = false
+    let _ = with_subframe(a.host, a.node, { mut f => is_new = !f.told })
+    is_new && a.host.realm() { mut r =>
+        for i in 0..r.jobs.len() { if r.jobs.get(i) is .Some(.Web { job: .WindowMessage { .. } }) { return true } }
+        false
+    } == .Some(true)
+}
+
+/// The `load` event of the element comes between that of the window and `pageshow`.
+fn tell_frame_loaded(h: Host) needs { Js } {
+    let .Some(a) = around(h) else { return }
+    if h.with_web({ mut w => w.history.wanted is .Some(n) && n.cuts }) == .Some(true) { return }
+    let is_new = false
+    let _ = with_subframe(a.host, a.node) { mut f =>
+        is_new = !f.told && f.arriving.is_none() && f.host is .Some(x) && x.group == h.group
+        f.told = f.told || is_new
+    }
+    if is_new { let _ = fire(a.host, .Node { node: a.node }, EVENT, nt.base.names.LOAD, Init {}) }
 }
 
 /// The document in a frame, for scripts. An empty one is made now.
@@ -615,8 +889,10 @@ pub fn subframe_host(h: Host, node: nt.base.NodeRef) -> Option<Host> needs { Js,
     if host_in(h, node) is .Some(there) { return .Some(there) }
     let told = false
     let first: Option<nt.net.Url> = .None
+    let is_bare = false
     let there = with_subframe(h, node, { mut f =>
         told = f.told
+        is_bare = f.stops.is_empty() && f.arriving is .Some(.Request { .. } | .Markup { .. })
         if f.told && f.arriving is .Some(.Blank { url }) { first = .Some(url.clone()) }
     })
     if !there { return .None }
@@ -630,6 +906,7 @@ pub fn subframe_host(h: Host, node: nt.base.NodeRef) -> Option<Host> needs { Js,
     open_subframe(h, node, move page, Start { url: first ?? nt.net.Url.blank(), bytes: [], charset: "utf-8", home: .Some(home), base: .Some(base) })
     let _ = with_subframe(h, node, { mut f =>
         f.told = told
+        f.is_bare = is_bare
         f.coming = std.mem.replace(mut coming, .None)
     })
     let .Some(inner) = host_in(h, node) else { return .None }

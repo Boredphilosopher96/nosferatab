@@ -1,4 +1,8 @@
 import { spawn } from 'node:child_process';
+import path from 'node:path';
+import { HARNESS } from './paths.mjs';
+
+const DRIVER = path.join(HARNESS, 'runner', 'bin', 'drive.mjs');
 
 // Splits a command string into words, honouring quotes. No shell is involved.
 export function splitCommand(text) {
@@ -29,6 +33,12 @@ export function browserArgv(command, { url, width, height, dpr }, out) {
     return [...words, 'capture', url, '--viewport', `${width}x${height}`, '--dpr', String(dpr), '--out', out];
   }
   return words.map((w) => w.replace(/\{(\w+)\}/g, (all, k) => (k in values ? values[k] : all)));
+}
+
+// The command for a case that needs a driver. By default it drives the browser that `command` names.
+export function driverArgv(driver, command, c, out) {
+  const words = driver ? splitCommand(driver) : [process.execPath, DRIVER, splitCommand(command)[0]];
+  return [...words, c.id, '--out', out];
 }
 
 // Runs a command in its own process group, so that a timeout stops the browser's children as well.

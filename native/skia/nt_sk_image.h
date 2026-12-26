@@ -14,6 +14,9 @@ inline SkImageInfo pixel_info(int w, int h) {
   return SkImageInfo::Make(w, h, kN32_SkColorType, kPremul_SkAlphaType, sk_ref_sp(srgb));
 }
 
+/* All of the picture that this thread draws a part of, in px of its canvas, or empty when more may show. */
+extern thread_local SkRect drawing_picture;
+
 /* `sampling` is 0 nearest, 1 linear, 2 linear with smaller copies. `id` is an image or a canvas, here and
  * below. */
 /* Decodes what draw_image or draw_image_tiles will need, unless some thread already does. */

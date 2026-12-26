@@ -30,7 +30,25 @@ fn Candidate.whole(font: nt.base.FontId) -> Candidate { Candidate { font, generi
 @inline fn Candidate.is_partial(c: Candidate) -> bool { c.generic || c.face != NO_FACE }
 
 /// What to ask of the shaper, for text without letter spacing and with it.
-struct FeatureLists { plain: Vec<Feature>, spaced: Vec<Feature> }
+struct FeatureLists {
+    plain: Vec<Feature>
+    spaced: Vec<Feature>
+    /// The page sets `chws`, or `vchw`, itself, so it isn't there for `text-spacing-trim`.
+    narrows: bool
+}
+
+fn FeatureLists.of(first: [Feature], own: [Feature], variants: u32, down: bool) -> FeatureLists {
+    let pairs = tag(if down { "vchw" } else { "chws" })
+    let narrows = own.any({ f => f.tag == pairs }) || first.any({ f => f.tag == pairs })
+    FeatureLists { plain: shaping_features(first, own, variants, false, down), spaced: shaping_features(first, own, variants, true, down), narrows }
+}
+
+/// What [[Shaper.han_font]] said.
+@derive(Copy)
+struct KnownHan { font: nt.base.FontId, size: f32, upright: bool, how: Option<HanFont> }
+
+/// Fonts of one set to remember this of. More are asked again.
+const MAX_HAN_FONTS: u64 = 32
 
 struct FontSet {
     families: Vec<str>
@@ -54,6 +72,7 @@ struct FontSet {
     plain: [u32; 4]
     /// About how many letters were shaped before there was a table.
     letters: u32
+    han_fonts: Vec<KnownHan>
     /// `font-size-adjust`, with the same set without it.
     fitted: Option<(FontSetId, SizeAdjust)>
     special: Option<Special>
@@ -118,6 +137,8 @@ pub struct Text {
     lost: bool
     wanted: Vec<u32>
     priv scratch: Scratch
+    /// Whether a descent that was rounded down takes a px from the ascent. See [[Text.set_dpr]].
+    priv lends: bool
     /// Whether [[Text.prepare]] ran.
     priv prepared: bool
 }
@@ -130,7 +151,7 @@ priv const MAX_FAMILIES: u64 = 256
 pub fn Text.new(key: std.crypto.SipKey) -> Text {
     Text {
         key, resets: 0, sets: [], set_ids: std.SecureMap.with_key(key), infos: std.SecureMap.with_key(key), adjusts: [Adjust { }]
-        words: Words.new(key), last_word: .None, plain: [], rules: [], faces: [], names: Names.new(), next_face: 1, opened: [], lost: false, wanted: [], scratch: Scratch.new(), prepared: false
+        words: Words.new(key), last_word: .None, plain: [], rules: [], faces: [], names: Names.new(), next_face: 1, opened: [], lost: false, wanted: [], scratch: Scratch.new(), lends: false, prepared: false
     }
 }
 
@@ -141,6 +162,18 @@ pub fn Text.trim(mut t: Text) -> bool {
     t.reset()
     true
 }
+
+/// Chromium on Linux places letters between px from this scale on (`gfx::GetFontRenderParams`), and then
+/// rounds the ascent and descent of installed fonts in another way. Everything has to be laid out again after a change.
+pub fn Text.set_dpr(mut t: Text, dpr: f32) {
+    let lends = std.os.target() is .Linux && dpr >= 1.5
+    if t.lends == lends { return }
+    t.lends = lends
+    t.infos.clear()
+}
+
+/// Whether a font's ascent gives a px to a descent that was rounded down. See [[round_metrics]].
+pub fn Text.lends_to(t: Text, font: nt.base.FontId) -> bool { t.lends && !t.is_web(font) }
 
 /// Forgets everything but the page's web fonts.
 pub fn Text.reset(mut t: Text) {
@@ -199,9 +232,9 @@ pub fn Text.varied_set(mut t: Text, families: [str], style: FontStyle, size: f32
     for f in families { if kept.len() < MAX_FAMILIES { kept.push(f.clone()) } }
     t.sets.push(FontSet {
         families: kept, style, size, own: features.to_vec()
-        with_face: [FeatureLists { plain: shaping_features([], features, v.features, false), spaced: shaping_features([], features, v.features, true) }]
+        with_face: [FeatureLists.of([], features, v.features, false)]
         locale: if locale == "" { "en-US" } else { locale.to_owned() }, language: if locale == "" { "en-US" } else { locale.to_owned() }, script: setting_script(locale)
-        fonts: [], next_family: 0, primary: .None, variations: variations.to_vec(), plain: [NO_PLACE; 4], letters: 0, fitted: .None, special: .None
+        fonts: [], next_family: 0, primary: .None, variations: variations.to_vec(), plain: [NO_PLACE; 4], letters: 0, han_fonts: [], fitted: .None, special: .None
     })
     t.set_ids.insert(key, id)
     FontSetId { raw: id }
@@ -247,6 +280,19 @@ priv fn setting_script(locale: view str) -> SettingScript {
         end = cut - 1
     }
     .Common
+}
+
+/// Whether the language is Chinese (`ComputeIsMacrolanguageChinese`).
+pub fn is_chinese(locale: view str) -> bool {
+    let end: u64 = 0
+    while end < locale.len() && locale.byte(end) != '-' { end += 1 }
+    if end > 3 { return false }
+    let name = ""
+    for i in 0..end { let _ = name.push_scalar((locale.byte(i) | 32).to_u32()) }
+    match name {
+        "cdo" | "cjy" | "cmn" | "cnp" | "cpx" | "csp" | "czh" | "czo" | "gan" | "hak" | "hnm" | "hsn" | "luh" | "lzh" | "mnp" | "nan" | "sjc" | "wuu" | "yue" | "zh" => true
+        _ => false
+    }
 }
 
 /// Asks for the font that a family list will most likely need, before layout does. Call it as soon as
@@ -353,21 +399,29 @@ pub fn Text.primary_font(mut t: Text, set: FontSetId) -> Option<nt.base.FontId> 
 fn Text.primary(mut t: Text, set: FontSetId) -> Option<Candidate> needs { Shaper } {
     let s = set.raw.to_u64()
     if t.sets[s].primary is .Some(c) { return .Some(c) }
-    let i: u64 = 0
-    let asked = false
-    while t.candidate(s, i) is .Some(c) {
-        i += 1
-        if c.face != NO_FACE && !t.faces[c.face.to_u64()].covers(0x20) { continue }
-        if !c.loaded {
-            // The first of them is needed, whether or not any text is.
-            if !asked { t.request_face(c.face.to_u64()) }
-            asked = true
-        } else {
-            t.sets[s].primary = .Some(c)
-            return .Some(c)
-        }
+    let found = t.first_loaded(set, 0x20, true)
+    if found is .Some(_) {
+        t.sets[s].primary = found
+        return found
     }
     for c in t.sets[s].fonts { if c.loaded { return .Some(c) } }
+    .None
+}
+
+/// The first font that is there and may draw `c` by its `unicode-range`. With `asks` a web font before it is
+/// asked for.
+priv fn Text.first_loaded(mut t: Text, set: FontSetId, c: u32, asks: bool) -> Option<Candidate> needs { Shaper } {
+    let s = set.raw.to_u64()
+    let i: u64 = 0
+    let asked = false
+    while t.candidate(s, i) is .Some(x) {
+        i += 1
+        if x.face != NO_FACE && !t.faces[x.face.to_u64()].covers(c) { continue }
+        if x.loaded { return .Some(x) }
+        // The first of them is needed, whether or not any text is.
+        if asks && !asked { t.request_face(x.face.to_u64()) }
+        asked = true
+    }
     .None
 }
 
@@ -389,6 +443,10 @@ pub fn Text.line_metrics(mut t: Text, set: FontSetId) -> LineMetrics needs { Sha
     let size = t.sets[set.raw.to_u64()].size
     if t.primary(set) is .Some(c) {
         let info = t.font_info(c.font, t.adjusted(size, c.adjust), c.adjust)
+        // `PrimarySimpleFontDataWithDigitZero`: a web font can leave out digits.
+        if t.sets[set.raw.to_u64()].fonts.any({ f => f.face != NO_FACE }) && t.first_loaded(set, '0', false) is .Some(z) && z != c {
+            info.metrics.zero_width = t.font_info(z.font, t.adjusted(size, z.adjust), z.adjust).metrics.zero_width
+        }
         if info.space_glyph == MISSING { info.metrics.space_width = t.other_space(set) ?? info.metrics.space_width }
         if t.sets[set.raw.to_u64()].special is .Some(s) && s.orientation == .Upright {
             // `ZeroInlineSize`: letters above each other are as long as they are high.
@@ -448,7 +506,7 @@ fn Text.font_info(mut t: Text, font: nt.base.FontId, size: f32, adjust: u32) -> 
     if a.ascent is .Some(x) { raw.ascent = x * size }
     if a.descent is .Some(x) { raw.descent = x * size }
     if a.line_gap is .Some(x) { raw.line_gap = x * size }
-    let info = FontInfo { metrics: round_metrics(raw), space_glyph: MISSING }
+    let info = FontInfo { metrics: round_metrics(raw, t.lends_to(font)), space_glyph: MISSING }
     if space.len() > 0 {
         info.space_glyph = space[0].id
         info.metrics.space_width = space[0].advance
@@ -466,10 +524,15 @@ priv fn whole(x: f32) -> i32 {
     if x > 16777216.0 { 16777216 } else if x < -16777216.0 { -16777216 } else { x.to_i32() }
 }
 
-/// `FontMetrics::AscentDescentWithHacks` and `SimpleFontData::PlatformInit`
-priv fn round_metrics(m: FontMetrics) -> LineMetrics {
+/// `FontMetrics::AscentDescentWithHacks` and `SimpleFontData::PlatformInit`. With `lends`, the ascent gives
+/// a px to a descent that was rounded down.
+pub fn round_metrics(m: FontMetrics, lends: bool) -> LineMetrics {
     let ascent = round_half_up(m.ascent)
     let descent = round_half_up(m.descent)
+    if lends && descent < m.descent && ascent >= 1.0 {
+        ascent -= 1.0
+        descent += 1.0
+    }
     if m.tall_ascent { ascent += ((ascent + descent) * 0.15 + 0.5).floor() }
     LineMetrics {
         ascent: whole(ascent), descent: whole(descent)

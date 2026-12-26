@@ -85,7 +85,7 @@ int32_t nosferatab_quick_host_call(const void *call, const void *args, size_t ar
   V(struct frame *, at_frame) = &f;
   V(uint64_t, 0x110) = 1;
   DEPTH++;
-  nosferatab_on_host_call(call, args, argc, bytes, len);
+  int32_t done = nosferatab_on_host_call(call, args, argc, bytes, len);
   if (V(uint64_t, at_base)) {
     uint64_t *drops = V(uint64_t *, at_drops);
     if (drops && drops[1] >= wm) __blood_arena_restore(wm); else V(uint64_t, at_wm) = wm;
@@ -96,5 +96,5 @@ int32_t nosferatab_quick_host_call(const void *call, const void *args, size_t ar
   if (DEPTH) DEPTH--;
   if (V(uint32_t, at_trap)) __blood_trap_guard_reset();
   if (HELD) HELD = 0;
-  return 1;
+  return done;
 }

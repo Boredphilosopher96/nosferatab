@@ -113,6 +113,18 @@ finishes only the classes that a page gets to see. The shipped program also carr
 context, 0.5 MB, which `tools/build.sh` makes, so it can't differ from the program. Copying it takes 7 million
 instructions instead of 13 to build one, and V8's own bare context is 4 of these. A snapshot of a context with
 the setup scripts run costs more than the scripts it saves: 0.12 MB in each page.
+The snapshot holds the classes of the document, a `div`, a style and a click, used once each: V8 sorts the
+methods of a class at its first use, and that took a third of the first click's instructions in every page.
+
+**What an answer doesn't wait for.** After a click a driver asks what came of it. New styles, and a frame that
+only looks for what is under the pointer and whether the focused element can keep focus, wait for that question,
+up to 0.5 ms (`Realm.put_off_check`). Further input lets them go first, as before.
+
+**What a load doesn't wait for.** A document's bytes are parsed to the first script before its page has a world for
+scripts (`Page.begin_ahead`), so that the server works on the style sheets meanwhile. No command finds the page
+like that, and a driver with a script of its own for each new document gets the plain order. Once every web font
+that a style names is here, the `load` event doesn't wait for the layout, which follows after 0.5 ms or when
+something asks for it (`Page.lay_out_owed`). On the page with one card this took a quarter off the time to the `load` event.
 
 ## Budgets
 
@@ -199,6 +211,12 @@ frames as Playwright does, and takes a screenshot. Linux x64, median, ms:
 | Hover a chart | 34 | 10 | 150 | Two ticks of a 60 Hz display that nobody looks at |
 | Scroll the table | 33 | 15 | 134 | The same, and a full garbage collection after every pause: 22 to 45% of a step's instructions |
 
+An agent also thinks between its steps. After 2 s of that a page above 64 MB used to get V8's most thorough
+collection, which repeats itself until it finds nothing more, and forgets what V8 has learned about the code. With
+50,000 rows and pauses of 3 s, 14 steps took 28.5 s of processor time, 11.3 of it in the pauses. Chromium took 12. Now V8 only
+starts to mark on its other threads then, and the thorough one waits for 30 s of silence: 14.5 s. The price is memory
+during short pauses, 1,300 MB at most instead of 300 (Chromium 1,650).
+
 None of these was a slow loop. So look for work that nobody needs before you make work faster:
 
 - **Frames without a wait** (`Timeline.hurry`). For 8 frames after a command, the page's clock moves on to the
@@ -243,7 +261,9 @@ ordinary pages first, then the one for the page made for it.
 | Shaped words (`text/words.blood`) | 2,048 words | Never: the key has the fonts and the text | 1.4% more; 8% for labels on a canvas |
 | Shared styles (`style/resolve.blood`) | Emptied with the style tables, when they have grown | The viewport, the root's font size or a sheet changes | 2.5% more; 73% for 2,000 cards that use `var()` |
 | Values after `var()` (`style/sheets.blood`) | 128 | Never: the key is the text | Nothing; 6% for the same cards |
-| Selector answers (`css/matcher.blood`) | 256 | Lives for one pass over an unchanged document | Nothing; 9 times as much for `main:has(.last) .t` with 2,000 cards, since each card would search all of `main`. Plain `:has()` and `:nth-child()` gain nothing |
+| Selector answers (`css/matcher.blood`) | 256, and up to 65,536 when they push each other out | Lives for one pass over an unchanged document | Nothing; 9 times as much for `main:has(.last) .t` with 2,000 cards, since each card would search all of `main`. Plain `:has()` and `:nth-child()` gain nothing |
+| Positions among siblings (`css/matcher.blood`) | 262,144, only for walks past more than 16 siblings | As above | Not measured for the four. 60 `:nth-child(of)` rules over 2,000 siblings: from 0.5 s to over 12 s |
+| Container queries (`style/containers.blood`) | 262,144 answers | An update's walk ends | Not measured for the four. 500 rules over 200 siblings, repeated: from 0.4 s to over 8 s |
 | Parsed selectors of `querySelector`, `matches` and `closest` (`css/finder.blood`) | 64 | Never: the key is the text | 83% more for 45,000 calls with three selectors |
 | Names that scripts looked up (`dom/index.blood`) | 128 | Each change of the document updates it | 12% more for a page full of queries |
 | Live lists such as `children` (`script/lists.blood`) | One list for each collection | The document's version changes | 9% more for the same page |
