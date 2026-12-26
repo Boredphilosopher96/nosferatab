@@ -1,0 +1,141 @@
+namespace nt.vault
+
+priv const ROOT: [u8; 32] = [7; 32]
+
+priv fn sample(move name: str, move origin: str) -> Secret {
+    Secret { name, origins: [origin], user: "sam@acme.test", password: "p&ss \"w=rd\"", code_key: "", path: "", made: 0.0 }
+}
+
+test "a sealed file opens only under its name, its key, and unchanged" {
+    provide { std.sys.Random.Live } {
+        let plain = std.bytes.of_str("the plain text")
+        let a = seal(ROOT, "vault", plain)?
+        assert open(ROOT, "vault", a)? == plain
+        // Each write differs, also of the same text.
+        assert seal(ROOT, "vault", plain)? != a
+        assert find(a, std.bytes.of_str("plain"), 0) == a.len()
+        let moved: Result<Vec<u8>, SealError> = try open(ROOT, "profile", a)
+        assert moved == .Err(.Unreadable)
+        let other: Result<Vec<u8>, SealError> = try open([8u8; 32], "vault", a)
+        assert other == .Err(.Unreadable)
+        for i in 0..a.len() {
+            let b = a.clone()
+            b[i] ^= 1
+            let r: Result<Vec<u8>, SealError> = try open(ROOT, "vault", b)
+            assert r == .Err(.Unreadable)
+        }
+        for n in 0..a.len() {
+            let r: Result<Vec<u8>, SealError> = try open(ROOT, "vault", a[0..n])
+            assert r == .Err(.Unreadable)
+        }
+        assert open(ROOT, "empty", seal(ROOT, "empty", [])?)?.is_empty()
+    }
+}
+
+/// Made with Python's cryptography package, so that the format can't drift together with its reader.
+test "opens a file that another program sealed" {
+    let sealed = std.enc.hex_decode_vec("4e545345414c310a000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f8522faed2b74315d2bc1b0038649b3960467a30c8afc4f82aba6c8de8d55")?
+    assert open(ROOT, "vault", sealed)? == std.bytes.of_str("from elsewhere")
+}
+
+test "a vault survives the way to disk" {
+    provide { std.sys.Random.Live } {
+        let v = Vault.new()
+        v.add(sample("okta", "https://acme.okta.com/login?x=1"))?
+        let bytes = v.to_file(ROOT)?
+        let back = Vault.from_file(bytes, ROOT)?
+        assert back == v
+        let s = back.secrets[0]
+        assert back.find("okta").is_some() && s.origins == ["https://acme.okta.com"].to_vec() && s.password == "p&ss \"w=rd\""
+        assert back.find("Okta").is_none()
+        assert back.remove("okta") && !back.remove("okta")
+    }
+}
+
+test "a vault refuses secrets that could go astray" {
+    let v = Vault.new()
+    assert tried(mut v, sample("a b", "https://a.test")) == .Some(.Name)
+    assert tried(mut v, sample("../a", "https://a.test")) == .Some(.Name)
+    assert tried(mut v, sample("a", "http://a.test")) == .Some(.Unsafe("http://a.test"))
+    assert tried(mut v, sample("a", "a.test")) == .Some(.Origin("a.test"))
+    assert tried(mut v, sample("a", "file:///etc")) == .Some(.Origin("file:///etc"))
+    assert tried(mut v, Secret { password: "", ..sample("a", "https://a.test") }) == .Some(.Password)
+    assert tried(mut v, Secret { password: "a\r\nb", ..sample("a", "https://a.test") }) == .Some(.Password)
+    assert tried(mut v, Secret { code_key: "0189", ..sample("a", "https://a.test") }) == .Some(.CodeKey)
+    assert tried(mut v, Secret { path: "login", ..sample("a", "https://a.test") }) == .Some(.Path)
+    assert tried(mut v, sample("a", "http://localhost:3000/x")).is_none()
+    assert tried(mut v, sample("a", "https://a.test")) == .Some(.Exists)
+}
+
+priv fn tried(mut v: Vault, move s: Secret) -> Option<BadSecret> {
+    let r: Result<(), BadSecret> = try v.add(move s)
+    r.err()
+}
+
+priv const TOKEN: str = "Nt1-abcdefghijklmnopqrst"
+
+priv fn swapped(body: view str, kind: view str) -> (Swap, str) {
+    let b = std.bytes.of_str(body)
+    let did = swap(mut b, kind, TOKEN, "p&s \"w=\\é")
+    (did, std.text.from_utf8_lossy(b))
+}
+
+priv const FORM: str = "application/x-www-form-urlencoded;charset=UTF-8"
+
+test "swaps the whole value of a form field" {
+    assert swapped("user=sam&password=$TOKEN&go=1", FORM) == (.Done, "user=sam&password=p%26s+%22w%3D%5C%C3%A9&go=1")
+    assert swapped("password=$TOKEN", FORM) == (.Done, "password=p%26s+%22w%3D%5C%C3%A9")
+    assert swapped("user=sam", FORM) == (.Absent, "user=sam")
+    for bad in ["text=it+is+$TOKEN", "text=$TOKEN.", "$TOKEN=x", "a=b=$TOKEN", "$TOKEN", "=x&$TOKEN&"] { assert swapped(bad, FORM) == (.Hidden, bad.clone()) }
+    let twice = "password=$TOKEN&text=$TOKEN"
+    assert swapped(twice, FORM) == (.Twice, twice)
+}
+
+test "swaps a part of a multipart body" {
+    let kind = "multipart/form-data; boundary=b"
+    let head = "--b\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\n"
+    assert swapped("$head$TOKEN\r\n--b--\r\n", kind) == (.Done, "${head}p&s \"w=\\é\r\n--b--\r\n")
+    assert swapped("${head}x$TOKEN\r\n--b--\r\n", kind).0 == .Hidden
+    assert swapped("$head$TOKEN and more\r\n--b--\r\n", kind).0 == .Hidden
+}
+
+test "swaps a string of a JSON body, but no name and no part" {
+    for kind in ["application/json", "text/plain;charset=UTF-8", ""] {
+        assert swapped("{\"a\\\"\": 1, \"credentials\": {\"passcode\": \"$TOKEN\"}}", kind) == (.Done, "{\"a\\\"\": 1, \"credentials\": {\"passcode\": \"p&s \\\"w=\\\\é\"}}")
+    }
+    assert swapped("[\"$TOKEN\" , 2]", "application/json").0 == .Done
+    for bad in ["{\"$TOKEN\" : 1}", "{\"a\": \"x$TOKEN\"}", "{\"a\": \"$TOKEN \"}", "{\"a\": \"{\\\"b\\\":\\\"$TOKEN\\\"}\"}", "{\"a\": \"\\\"$TOKEN\"}", "{\"a\": $TOKEN}", "[\"$TOKEN"] {
+        assert swapped(bad, "application/json") == (.Hidden, bad.clone())
+    }
+    assert swapped("just $TOKEN", "text/plain").0 == .Hidden
+}
+
+test "hides a password that the server repeats" {
+    let real = "a<b> & \"c\"/é"
+    let page = std.bytes.of_str("<input value=\"a&lt;b&gt; &amp; &quot;c&quot;/é\">{\"p\":\"a<b> & \\\"c\\\"/é\"} a%3Cb%3E+%26+%22c%22%2F%C3%A9 a<b> & \"c\"/é!")
+    assert hide_echo(mut page, real, TOKEN) == 4
+    assert std.text.from_utf8_lossy(page) == "<input value=\"$TOKEN\">{\"p\":\"$TOKEN\"} $TOKEN $TOKEN!"
+    let clean = std.bytes.of_str("nothing here")
+    assert hide_echo(mut clean, real, TOKEN) == 0 && clean == std.bytes.of_str("nothing here")
+}
+
+test "makes the codes of RFC 6238" {
+    let times: [u64; 6] = [59, 1111111109, 1111111111, 1234567890, 2000000000, 20000000000]
+    let sha1 = ["94287082", "07081804", "14050471", "89005924", "69279037", "65353130"]
+    let sha256 = ["46119246", "68084774", "67062674", "91819424", "90698825", "77737706"]
+    let sha512 = ["90693936", "25091201", "99943326", "93441116", "38618901", "47863826"]
+    let seed = "1234567890123456789012345678901234567890123456789012345678901234"
+    for i in 0..6 {
+        assert CodeKey { key: std.bytes.of_str(seed[0..20]), hash: .Sha1, digits: 8, period_s: 30 }.at(times[i]) == sha1[i]
+        assert CodeKey { key: std.bytes.of_str(seed[0..32]), hash: .Sha256, digits: 8, period_s: 30 }.at(times[i]) == sha256[i]
+        assert CodeKey { key: std.bytes.of_str(seed), hash: .Sha512, digits: 8, period_s: 30 }.at(times[i]) == sha512[i]
+    }
+}
+
+test "reads keys for codes as sites show them" {
+    let plain = CodeKey.parse(" gezd gnbv gy3t qojq gezd gnbv gy3t qojq ")
+    assert match plain { .Some(k) => k.at(59) == "287082" && k.left_ms(59_000) == 1000, .None => false }
+    let link = CodeKey.parse("otpauth://totp/Acme:sam%40acme.test?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=Acme&digits=8&algorithm=SHA1&period=30")
+    assert match link { .Some(k) => k.at(59) == "94287082", .None => false }
+    for bad in ["", "GEZD", "not base32 !", "otpauth://hotp/x?secret=GEZDGNBVGY3TQOJQ&counter=1", "otpauth://totp/x?secret=GEZDGNBVGY3TQOJQ&digits=40", "otpauth://totp/x"] { assert CodeKey.parse(bad).is_none() }
+}
