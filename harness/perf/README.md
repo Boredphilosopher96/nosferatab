@@ -89,7 +89,7 @@ node harness/perf/cost.mjs --base old/nosferatab --head out/nosferatab
 answers. With a limit it fails, so work that slips into every page can't stay unseen:
 
 ```sh
-node harness/perf/load-cost.mjs out/nosferatab --limit 40
+node harness/perf/load-cost.mjs out/nosferatab --limit 32
 ```
 
 `cost.mjs` only reports while the engine is still gaining features, because replacing a stand-in with real work

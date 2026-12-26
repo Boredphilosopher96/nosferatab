@@ -18,6 +18,8 @@ if (!bin) { console.error('usage: load-cost.mjs BIN [--limit MILLIONS]'); proces
 const css = Array.from({ length: 60 }, (_, i) => `.c${i}, .box .c${i}:hover { color: rgb(${i}, 0, 0); padding: ${i % 7}px; margin: 0 auto; border: 1px solid #ccc }`).join('\n')
   + '\n.card { display: flex; gap: 8px } @media (max-width: 600px) { .card { display: block } }';
 const js = `const money = n => new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(n);
+let left = 2, say;
+const built = new Promise((done) => { say = () => { if (!--left) done('built'); }; });
 const add = (to, tag, text, name) => { const e = document.createElement(tag); if (name) e.className = name; e.textContent = text; to.appendChild(e); return e; };
 document.addEventListener('DOMContentLoaded', () => {
   document.querySelector('#menu').addEventListener('click', e => e.target.classList.toggle('open'));
@@ -26,10 +28,11 @@ document.addEventListener('DOMContentLoaded', () => {
     document.querySelector('#price').textContent = money(p.price);
     const list = document.querySelector('#facts');
     for (const f of p.facts) add(list, 'li', f, 'c' + f.length);
+    say();
   });
   const x = new XMLHttpRequest();
   x.open('GET', 'reviews.json');
-  x.onload = () => { for (const r of JSON.parse(x.responseText)) { const card = add(document.querySelector('#reviews'), 'div', '', 'card'); add(card, 'h4', r.who); add(card, 'p', r.text); } };
+  x.onload = () => { for (const r of JSON.parse(x.responseText)) { const card = add(document.querySelector('#reviews'), 'div', '', 'card'); add(card, 'h4', r.who); add(card, 'p', r.text); } say(); };
   x.send();
 });`;
 const gif = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64');
@@ -52,7 +55,7 @@ await new Promise((done) => server.listen(0, '127.0.0.1', done));
 const url = `http://127.0.0.1:${server.address().port}/`;
 
 async function count(loads) {
-  const child = spawn('valgrind', ['--tool=cachegrind', '--cache-sim=no', '--smc-check=all-non-file', '--cachegrind-out-file=/dev/null', path.resolve(bin), 'serve', '--port', '0'],
+  const child = spawn('valgrind', ['--tool=cachegrind', '--cache-sim=no', '--fair-sched=yes', '--smc-check=all-non-file', '--cachegrind-out-file=/dev/null', path.resolve(bin), 'serve', '--port', '0'],
     { stdio: ['ignore', 'inherit', 'pipe'] });
   let log = '';
   const ended = new Promise((done) => child.on('exit', done));
@@ -64,7 +67,9 @@ async function count(loads) {
   for (let i = 0; i < loads; i++) {
     await page.create();
     await page.goto(url);
-    await page.until("document.querySelector('#price')?.textContent === '$24.50' && document.querySelectorAll('#reviews h4').length === 10");
+    // Asking again and again would count the questions, and how many there are depends on the machine.
+    await page.until("typeof built === 'object'");
+    if (await page.eval('built', true) !== 'built') throw new Error('the page was not built');
     await page.destroy();
   }
   page.send('Browser.close', {}, null).catch(() => {});
