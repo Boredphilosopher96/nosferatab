@@ -16,25 +16,43 @@ pub const STYLE_REMOVE: u32 = 0x509
 pub const STYLE_NAMED: u32 = 0x50a
 pub const STYLE_NAMED_SET: u32 = 0x50b
 pub const STYLE_KEYS: u32 = 0x50c
+/// The short way of [[quick_style]] for `style.name = value` and for `style.setProperty(name, value)`: the
+/// numbers `NT_V8_STYLE_PUT` and `NT_V8_STYLE_SET` in nt_v8.h.
+pub const STYLE_QUICK_NAMED: u32 = 0x50d
+pub const STYLE_QUICK_SET: u32 = 0x50e
+
+/// Answers of [[quick_style]], in the lowest two bits: the operation itself has to run, or it is done.
+priv const NOT_DONE: i32 = 1
+priv const DONE: i32 = 2
 
 /// The CSS name of a property of the JavaScript object: `backgroundColor`, `background-color`,
 /// `cssFloat` or `webkitTransform`. `None` when there is no such property.
 pub fn style_property(name: view str) -> Option<nt.css.PropId> {
     if name == "cssFloat" { return nt.css.prop_find("float") }
     if name.len() == 0 || name.byte(0) == '-' && name.len() > 1 && name.byte(1) == '-' { return .None }
-    let dashed = ""
-    let has_dash = name.contains("-")
-    if name.starts_with("webkit") && name.len() > 6 && std.text.is_ascii_upper(name.byte(6)) { dashed.push("-") }
+    let dashed: [u8; 64] = [0; 64]
+    let n: u64 = 0
+    let has_dash = false
+    let has_upper = false
+    if name.starts_with("webkit") && name.len() > 6 && std.text.is_ascii_upper(name.byte(6)) {
+        dashed[0] = '-'
+        n = 1
+    }
     for i in 0..name.len() {
         let b = name.byte(i)
+        // No property has a name this long.
+        if b >= 0x80 || n + 2 > 64 { return .None }
+        if b == '-' { has_dash = true }
         if std.text.is_ascii_upper(b) {
-            if has_dash { return .None }
-            dashed.push("-")
+            has_upper = true
+            dashed[n] = '-'
+            n += 1
         }
-        if b >= 0x80 { return .None }
-        std.text.push_byte(mut dashed, std.text.ascii_lower(b) & 0x7f)
+        dashed[n] = std.text.ascii_lower(b)
+        n += 1
     }
-    let .Some(prop) = nt.css.prop_find(dashed) else { return .None }
+    if has_dash && has_upper { return .None }
+    let .Some(prop) = nt.css.prop_find(dashed[0..n]) else { return .None }
     if prop == nt.css.PropId.custom() || prop == nt.css.PropId.unknown() || prop.is_internal() { .None } else { .Some(prop) }
 }
 
@@ -62,6 +80,21 @@ priv fn asked_name(name: view str) -> str {
     if prop.is_internal() { "" } else { prop.name() }
 }
 
+/// The same for declarations. `None` for an unknown property.
+priv fn asked_property(mut names: nt.base.Atoms, name: view str) -> Option<nt.style.PropertyName> {
+    let prop = nt.css.prop_find(name)?
+    if prop.is_internal() { return .None }
+    .Some(nt.style.PropertyName { prop, own: if prop == nt.css.PropId.custom() { names.intern(name) } else { nt.base.Atom.none() } })
+}
+
+/// The same for a question, which leaves no name behind: `None` also for a custom property that nothing
+/// uses yet.
+priv fn known_property(names: nt.base.Atoms, name: view str) -> Option<nt.style.PropertyName> {
+    let prop = nt.css.prop_find(name)?
+    if prop.is_internal() { return .None }
+    .Some(nt.style.PropertyName { prop, own: if prop == nt.css.PropId.custom() { names.find(name)? } else { nt.base.Atom.none() } })
+}
+
 /// The declarations of a rule. Only a style rule leaves out what is no property.
 priv fn rule_properties(mut p: nt.page.Page, rule: u32) -> Vec<nt.style.Property> {
     p.open_rule(rule)
@@ -75,21 +108,58 @@ pub fn keeps_all(p: nt.page.Page, rule: u32) -> bool { !(p.cssom.rules[rule.to_u
 
 /// The cascade reads the rule again as text, so that has all digits.
 pub fn put_rule_properties(mut p: nt.page.Page, rule: u32, move all: Vec<nt.style.Property>) {
-    p.cssom.rules[rule.to_u64()].decls = nt.style.exact_text(all)
+    p.cssom.rules[rule.to_u64()].decls = nt.style.exact_text(p.names, all)
     p.cssom.rules[rule.to_u64()].set = .Some(move all)
     p.touch_rule(rule)
 }
 
 /// Sets one property from script and answers whether anything changed. A value that is not one valid
 /// declaration changes nothing. After `AbstractPropertySetCSSStyleDeclaration::SetPropertyInternal`.
-priv fn set_property(mut p: nt.page.Page, mut all: Vec<nt.style.Property>, name: view str, value: view str, important: bool, is_rule: bool, keeps_all: bool) -> bool {
+priv fn set_property(mut p: nt.page.Page, mut all: Vec<nt.style.Property>, a: nt.style.PropertyName, value: view str, important: bool, is_rule: bool, keeps_all: bool) -> bool {
+    if !important {
+        match nt.style.quick_set(mut all, a, value, true) {
+            .Same => { return false }
+            .New => { return true }
+            .No => { }
+        }
+    }
     let words = std.text.trim(value)
-    if words.len() == 0 && !name.starts_with("--") || value.len() == 0 { return nt.style.drop_property(mut all, name) }
+    if words.len() == 0 && a.prop != nt.css.PropId.custom() || value.len() == 0 { return nt.style.drop_property(mut all, a) }
     let quirks = !is_rule && p.doc.mode() == .Quirks
     let changed = false
-    let quick: Option<str> = if nt.css.prop_find(name) is .Some(prop) { quick_value(prop, value) } else { .None }
-    for d in move nt.style.read_one(mut p.names, name, if quick is .Some(v) { v } else { words }, important, quirks, keeps_all) { if nt.style.put_property(mut all, move d) { changed = true } }
+    let quick = quick_value(a.prop, value)
+    let read = nt.style.read_one(mut p.names, a, if quick is .Some(v) { v } else { words }, important, quirks, keeps_all)
+    if read.len() > 1 { all.reserve(read.len()) }
+    for d in move read { if nt.style.put_property(mut all, move d) { changed = true } }
     changed
+}
+
+@inline pub fn is_quick_op(op: u32) -> bool { op == STYLE_QUICK_NAMED || op == STYLE_QUICK_SET }
+
+/// Sets a property of an element's style with nothing around it: no frame for an answer, no list of what to settle.
+/// Scripts do little as often as this. `c.this` is the element. The first argument is the name, with what
+/// this told of it before in `pad`, or 0. Never runs JavaScript or uses [[Js]]. Answers whether that is done, and above
+/// two bits what the name means: one more than the number of the property, or 0 for no property.
+pub fn quick_style(c: Call, args: [Arg], text: view str) -> i32 {
+    let name = arg_text(args, 0, text)
+    let known = arg(args, 0).pad
+    let prop = if known != 0 { nt.css.PropId { raw: ((known - 1) & 0xffff).to_u16() } } else {
+        let found = if c.op == STYLE_QUICK_NAMED { style_property(name) } else { nt.css.prop_find(name) }
+        let .Some(p) = found else { return NOT_DONE }
+        if p.is_internal() || p == nt.css.PropId.unknown() { return NOT_DONE }
+        p
+    }
+    let value = arg(args, 1)
+    let number: Option<f64> = if value.kind == NUMBER { .Some(value.number) } else { .None }
+    let done = c.host.page.with() { mut p =>
+        let n = arg_node(p, c.this)
+        if n.is_none() { return nt.css.Quick.No }
+        // The first change after an update may be one that the trace names, and only the long way can say who made it.
+        let may_change = p.stale == .Style || c.host.realm({ mut r => r.trace.skip != 0 }) == .Some(true)
+        let own = if prop == nt.css.PropId.custom() { p.names.intern(name) } else { nt.base.Atom.none() }
+        p.quick_style(n, nt.style.PropertyName { prop, own }, arg_text(args, 1, text), number, may_change)
+    } ?? .No
+    (if done == .No { NOT_DONE } else { DONE }) + (prop.raw.to_i32() + 1) * 4
 }
 
 /// The pseudo-element that `getComputedStyle` was asked for. `None` for one that doesn't exist, whose
@@ -164,6 +234,8 @@ priv fn style_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) ne
         for k in keys { Js.drop_value(k) }
         return
     }
+    // The shim knows the `style` of a node as the node itself.
+    if c.this.kind == NODE { return own_style_call(mut p, c, arg_node(p, c.this), args, text) }
     let found = with_row(c) { mut row =>
         match row.what {
             .Style { owner, computed, pseudo } => Option.Some((owner, computed, pseudo.clone(), nt.page.NO_ROW))
@@ -179,11 +251,31 @@ priv fn style_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) ne
         if use_style(mut p, c, args, text, mut all, .Some(rule)) { put_rule_properties(mut p, rule, move all) }
         return
     }
+    own_style_call(mut p, c, node, args, text)
+}
+
+/// `style` of an element.
+priv fn own_style_call(mut p: nt.page.Page, c: Call, node: nt.base.NodeId, args: [Arg], text: view str) needs { Js } {
     if node.is_none() { return }
     if c.op is STYLE_SET | STYLE_REMOVE | STYLE_NAMED_SET || c.op == STYLE_TEXT | SETS { p.before_style(node) }
     let all = p.take_style(node)
     let changed = use_style(mut p, c, args, text, mut all, .None)
-    p.put_style(node, move all, changed)
+    p.put_style(node, move all, changed || p.hears_same_style(node) && is_told_anyway(p.names, c, args, text))
+}
+
+/// A custom element hears of each call that could have changed its style, also of one that didn't, as in
+/// Blink's StyleAttributeMutationScope.
+priv fn is_told_anyway(names: nt.base.Atoms, c: Call, args: [Arg], text: view str) -> bool {
+    let name = arg_text(args, 0, text)
+    match c.op & ~SETS {
+        STYLE_NAMED_SET => style_property(name).is_some()
+        STYLE_REMOVE => known_property(names, name).is_some()
+        STYLE_SET => {
+            let priority = arg_text(args, 2, text)
+            (priority.len() == 0 || std.text.eq_ignore_ascii_case(priority, "important")) && known_property(names, name).is_some()
+        }
+        _ => false
+    }
 }
 
 /// Answers whether the declarations were changed.
@@ -191,7 +283,7 @@ priv fn use_style(mut p: nt.page.Page, c: Call, args: [Arg], text: view str, mut
     let word = arg_text(args, 0, text)
     let keeps_all = if rule is .Some(id) { keeps_all(p, id) } else { false }
     match c.op & ~SETS {
-        STYLE_TEXT if c.op & SETS == 0 => Js.ret_text(nt.style.properties_text(all))
+        STYLE_TEXT if c.op & SETS == 0 => Js.ret_text(nt.style.properties_text(p.names, all))
         STYLE_TEXT => {
             all = nt.style.read_properties(mut p.names, word, p.doc.mode() == .Quirks && rule.is_none(), keeps_all)
             return true
@@ -199,31 +291,36 @@ priv fn use_style(mut p: nt.page.Page, c: Call, args: [Arg], text: view str, mut
         STYLE_LENGTH => Js.ret_number(all.len().to_f64())
         STYLE_ITEM | STYLE_INDEX => {
             let i = arg_u32(args, 0).to_u64()
-            if i < all.len() { Js.ret_text(all[i].name()) } else if c.op == STYLE_INDEX { Js.ret_missing() } else { Js.ret_text("") }
+            if i < all.len() { Js.ret_text(all[i].name(p.names)) } else if c.op == STYLE_INDEX { Js.ret_missing() } else { Js.ret_text("") }
         }
         STYLE_GET => {
-            let name = asked_name(word)
-            Js.ret_text(if name.len() == 0 { "" } else { nt.style.property_value(all, name) })
+            let a = known_property(p.names, word)
+            Js.ret_text(if a is .Some(x) { nt.style.property_value(all, x) } else { "" })
         }
-        STYLE_PRIORITY => Js.ret_text(if nt.style.is_important(all, asked_name(word)) { "important" } else { "" })
+        STYLE_PRIORITY => {
+            let a = known_property(p.names, word)
+            Js.ret_text(if a is .Some(x) && nt.style.is_important(all, x) { "important" } else { "" })
+        }
         STYLE_SET => {
             let priority = arg_text(args, 2, text)
             let is_important = std.text.eq_ignore_ascii_case(priority, "important")
-            let name = asked_name(word)
-            if name.len() == 0 || priority.len() > 0 && !is_important { return false }
-            return set_property(mut p, mut all, name, arg_text(args, 1, text), is_important, rule.is_some(), keeps_all)
+            if priority.len() > 0 && !is_important { return false }
+            let .Some(a) = asked_property(mut p.names, word) else { return false }
+            return set_property(mut p, mut all, a, arg_text(args, 1, text), is_important, rule.is_some(), keeps_all)
         }
         STYLE_REMOVE => {
-            let name = asked_name(word)
+            let .Some(a) = known_property(p.names, word) else {
+                Js.ret_text("")
+                return false
+            }
             // Blink answers nothing for a shorthand, as `RemoveShorthandProperty` looks up no text.
-            let is_whole = nt.css.prop_find(name) is .Some(prop) && prop.is_shorthand()
-            let old = if is_whole { "" } else { nt.style.property_value(all, name) }
-            let is_gone = nt.style.drop_property(mut all, name)
+            let old = if a.prop.is_shorthand() { "" } else { nt.style.property_value(all, a) }
+            let is_gone = nt.style.drop_property(mut all, a)
             Js.ret_text(if is_gone { old } else { "" })
             return is_gone
         }
         STYLE_NAMED => match style_property(word) {
-            .Some(prop) => Js.ret_text(nt.style.property_value(all, prop.name()))
+            .Some(prop) => Js.ret_text(nt.style.property_value(all, nt.style.PropertyName.of(prop)))
             .None => Js.ret_missing()
         }
         STYLE_NAMED_SET => match style_property(word) {
@@ -231,7 +328,7 @@ priv fn use_style(mut p: nt.page.Page, c: Call, args: [Arg], text: view str, mut
                 // Without an answer the object would also keep the value as its own, which then hides
                 // every later change.
                 Js.ret_undefined()
-                return set_property(mut p, mut all, prop.name(), arg_text(args, 1, text), false, rule.is_some(), keeps_all)
+                return set_property(mut p, mut all, nt.style.PropertyName.of(prop), arg_text(args, 1, text), false, rule.is_some(), keeps_all)
             }
             // The object takes it as an ordinary property.
             .None => Js.ret_missing()

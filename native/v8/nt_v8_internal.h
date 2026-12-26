@@ -64,8 +64,82 @@ class WrapperPool {
   Cell *free_ = nullptr;
   std::vector<std::unique_ptr<Cell[]>> blocks_;
 };
+// What names of style properties mean to the host, by the string itself: the name in `e.style.width = x` is the
+// same string each time. Only its number is kept, never a value.
+class StyleNames {
+ public:
+  struct Name { v8::Global<v8::String> string; uint32_t means[2] = {0, 0}; };
+  // The place of a string, which another one may have. Strings that the collector moved are learned again.
+  Name &at(Local<v8::String> s) {
+    if (!all_) all_.reset(new Name[kCount]);
+    auto where = v8::internal::ValueHelper::ValueAsAddress(*s);
+    return all_[(where >> 3 ^ where >> 11) & (kCount - 1)];
+  }
+
+ private:
+  static constexpr size_t kCount = 256;
+  std::unique_ptr<Name[]> all_;
+};
 // How many worlds hold something, and whether its death was already queued.
 struct Holders { uint32_t worlds; bool queued; };
+// A table by key without memory for each entry: a page can make a style object or a rectangle for every
+// element. Entries move when others come and go. The key ~0 is taken.
+template <class V>
+class Keyed {
+ public:
+  V *find(uint64_t key) {
+    if (!count_) return nullptr;
+    for (size_t i = home(key);; i = (i + 1) & mask()) {
+      if (all_[i].key == key) return &all_[i].value;
+      if (all_[i].key == kNone) return nullptr;
+    }
+  }
+  // Makes the entry if there is none.
+  V &at(uint64_t key) {
+    if (V *old = find(key)) return *old;
+    if ((count_ + 1) * 4 > all_.size() * 3) grow();
+    count_++;
+    size_t i = home(key);
+    while (all_[i].key != kNone) i = (i + 1) & mask();
+    all_[i].key = key;
+    return all_[i].value;
+  }
+  void erase(uint64_t key) {
+    V *old = find(key);
+    if (!old) return;
+    if (!--count_) { all_ = {}; return; }
+    size_t hole = size_t(reinterpret_cast<Entry *>(reinterpret_cast<char *>(old) - offsetof(Entry, value)) - all_.data());
+    // Those behind it move up, unless they are at home already.
+    for (size_t i = (hole + 1) & mask(); all_[i].key != kNone; i = (i + 1) & mask())
+      if (((i - home(all_[i].key)) & mask()) >= ((i - hole) & mask())) { all_[hole] = all_[i]; hole = i; }
+    all_[hole] = {};
+  }
+  bool empty() const { return !count_; }
+  // Any one of them, of which there must be some.
+  V any() const {
+    size_t i = 0;
+    while (all_[i].key == kNone) i++;
+    return all_[i].value;
+  }
+
+ private:
+  static constexpr uint64_t kNone = ~0ull;
+  struct Entry { uint64_t key = kNone; V value{}; };
+  size_t mask() const { return all_.size() - 1; }
+  size_t home(uint64_t key) const { return size_t((key ^ key >> 32) * 0x9e3779b97f4a7c15u >> 32) & mask(); }
+  void grow() {
+    std::vector<Entry> old(all_.empty() ? 16 : all_.size() * 2);
+    old.swap(all_);
+    for (Entry &e : old) {
+      if (e.key == kNone) continue;
+      size_t i = home(e.key);
+      while (all_[i].key != kNone) i = (i + 1) & mask();
+      all_[i] = e;
+    }
+  }
+  std::vector<Entry> all_;
+  size_t count_ = 0;
+};
 
 struct Method {
   nt_v8_rt *rt;
@@ -123,7 +197,7 @@ struct World {
   std::vector<bool> ready;  // interfaces that were set up here
   std::vector<v8::Global<v8::Object>> patterns;  // by interface: an object to copy, which no script sees
   std::vector<Wrapper *> nodes;  // by node id
-  std::unordered_map<uint64_t, Wrapper *> objects;
+  Keyed<Wrapper *> objects;
 };
 struct Failure {
   v8::Global<Value> value;
@@ -147,7 +221,7 @@ struct Group {
   uint32_t id, open = 0;
   nt_v8_page page;  // goes with every call from its scripts
   std::vector<World *> worlds;
-  std::unordered_map<uint64_t, Holders> object_holders;
+  Keyed<Holders> object_holders;
   std::vector<uint64_t> dead_objects;
   std::vector<nt_v8_node> dead_nodes;
   std::deque<Report> reports;
@@ -241,6 +315,8 @@ struct nt_v8_rt {
   // The world that called last, since it nearly always calls again.
   v8::Global<v8::Context> last_context;
   World *last_world = nullptr;
+  StyleNames style_names;
+  int32_t style_iface = -1;  // CSSStyleDeclaration, once it is known
   std::deque<Identity> windows;    // global objects can outlive their world
   int32_t window = -1;
   bool has_global = false;     // the global object's template is complete
