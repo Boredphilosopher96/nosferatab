@@ -3,6 +3,7 @@
 // archive carries Chromium's libc++ under the inline namespace std::__Cr. A V8 function whose
 // signature names a std type therefore does not link here (it never links wrongly). For those, the
 // shim uses the C functions that rusty_v8 compiles into the archive (v8__*).
+#include <sys/mman.h>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -46,19 +47,24 @@ struct Wrapper : Identity {
   v8::Global<v8::Object> handle;  // empty for a window and for an object under construction
 };
 static_assert(sizeof(Wrapper) == 40);
-// Rows for wrappers, in blocks that stay where they are. A page can make and drop them by the hundred
-// thousand, so a block without any goes back, and one takes memory only as far as it was used. Place 0
-// stays free.
+// Rows for wrappers, all in one range of addresses, so that a getter comes from a node's number to its
+// wrapper with one step. The range takes memory only where rows were used. A page can make and drop them
+// by the hundred thousand, so a block of rows without any goes back. Place 0 stays free.
 class Wrappers {
  public:
-  Wrapper &operator[](uint32_t at) { return blocks_[at / kBlock].rows[at % kBlock].wrapper; }
+  Wrappers() : rows_(static_cast<Row *>(map(nullptr, size_t(kMost) * sizeof(Row)))) {}
+  ~Wrappers() { munmap(rows_, size_t(kMost) * sizeof(Row)); }
+  Wrappers(const Wrappers &) = delete;
+  Wrappers &operator=(const Wrappers &) = delete;
+  Wrapper &operator[](uint32_t at) { return rows_[at].wrapper; }
   Wrapper *take() {
     if (blocks_.empty() || is_full(blocks_[current_])) next_block();
     Block &b = blocks_[current_];
+    Row *rows = rows_ + size_t(current_) * kBlock;
     uint32_t i = b.free;
-    if (i) b.free = b.rows[i - 1].next; else i = ++b.used;
+    if (i) b.free = rows[i - 1].next; else i = ++b.used;
     b.live++;
-    auto *w = new (&b.rows[--i]) Wrapper;
+    auto *w = new (&rows[--i]) Wrapper;
     w->at = w->next = w->prev = current_ * kBlock + i;
     return w;
   }
@@ -68,27 +74,35 @@ class Wrappers {
     Block &b = blocks_[at / kBlock];
     // The current block is never in the list, and every other one with room is there once.
     if (is_full(b) && at / kBlock != current_) roomy_.push_back(at / kBlock);
-    b.rows[at % kBlock].next = b.free;
+    rows_[at].next = b.free;
     b.free = at % kBlock + 1;
-    if (!--b.live && at / kBlock != current_) b = {};
+    if (!--b.live && at / kBlock != current_) {
+      b = {};
+      // Fresh pages in place of the old ones, which go back at once on every system.
+      map(rows_ + at / kBlock * kBlock, kBlock * sizeof(Row));
+    }
   }
 
  private:
   static constexpr uint32_t kBlock = 2048;
+  static constexpr uint32_t kMost = uint32_t(1) << 26;  // 2.5 GB of addresses
   union Row {
     Row() {}
     ~Row() {}
     Wrapper wrapper;
     uint32_t next;  // of the free ones in this block, from 1
   };
-  struct Block {
-    std::unique_ptr<Row[]> rows;
-    uint32_t used = 0, live = 0, free = 0;
-  };
+  static_assert(kBlock * sizeof(Row) % 16384 == 0);  // whole pages, also on a Mac
+  struct Block { uint32_t used = 0, live = 0, free = 0; };
   static bool is_full(const Block &b) { return !b.free && b.used == kBlock; }
+  static void *map(void *at, size_t size) {
+    void *p = mmap(at, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE | (at ? MAP_FIXED : 0), -1, 0);
+    if (p == MAP_FAILED) abort();
+    return p;
+  }
   void next_block() {
     if (roomy_.empty()) {
-      if (blocks_.size() >= UINT32_MAX / kBlock) abort();
+      if (blocks_.size() >= kMost / kBlock) abort();
       current_ = uint32_t(blocks_.size());
       blocks_.emplace_back();
     } else {
@@ -96,9 +110,9 @@ class Wrappers {
       roomy_.pop_back();
     }
     Block &b = blocks_[current_];
-    if (!b.rows) b.rows.reset(new Row[kBlock]);
     if (!current_ && !b.used) b.used = b.live = 1;
   }
+  Row *rows_;
   std::vector<Block> blocks_;
   std::vector<uint32_t> roomy_;
   uint32_t current_ = 0;

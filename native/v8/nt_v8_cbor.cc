@@ -9,7 +9,7 @@
 
 namespace {
 // Further in than any message goes, and less than V8's 300.
-constexpr int kDeepest = 200;
+constexpr int kDeepest = 1010;
 constexpr uint64_t kOnes = 0x0101010101010101, kHighs = 0x8080808080808080;
 constexpr uint64_t kOnes16 = 0x0001000100010001, kHighs16 = 0x8000800080008000;
 
