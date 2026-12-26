@@ -71,3 +71,5 @@ Checked with Blood 0.0.23. Add what you learn, with how you checked it.
 - **`.clone()` on a `view` gives another view.** `.to_owned()` gives a value to keep or change.
 - **Free `priv fn`s share one name space with the rest of the namespace,** so two files can't both have
   a `priv fn px`.
+- **A `bench_` function can't provide an `extern service`,** only `main` and tests can. To time native code,
+  build a small executable with `--release`. `dbg` prints nothing there, so use `std.sys.Stdio.write_out`.
