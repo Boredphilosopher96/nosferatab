@@ -1,0 +1,180 @@
+/// A tree on its way to the document of another page. Names, handles and rows of tables mean something only
+/// within one page, so everything travels as text and as places in the list.
+namespace nt.page
+
+/// What a node is to the one that it hangs from.
+@derive(Copy, Eq, Show)
+priv enum Hang { Child, Shadow, Contents }
+
+priv struct Packed {
+    was: nt.base.NodeRef
+    kind: nt.dom.Kind
+    ns: nt.dom.Ns
+    flags: u16
+    /// The place in the list of what it hangs from. That comes before it.
+    from: u64
+    hang: Hang
+    name: str
+    prefix: str
+    uri: str
+    /// Of a doctype, its two ids.
+    text: str
+    more: str
+    attrs: Vec<(str, str)>
+    states: u32
+    /// The value and whether the user typed it.
+    value: Option<(str, bool)>
+    selection: nt.dom.Selection
+    problem: str
+    files: Vec<nt.dom.HeldFile>
+    /// Of a `select`, the option that it shows, or none when nothing is on.
+    chosen: Option<nt.base.NodeRef>
+    /// What the element said through `ElementInternals`: a name, whether it is a state, and the value.
+    said: Vec<(str, bool, str)>
+}
+
+pub struct Parcel { priv nodes: Vec<Packed>, priv is_spaced: bool }
+
+/// What a control or an option keeps of its state in another document. The rest follows from where it is.
+priv const KEPT: u32 = nt.css.CHECKED | nt.css.CHECKED_DIRTY | nt.css.OPTION_SET | nt.css.INDETERMINATE | nt.css.USER_EDITED | nt.css.USER_INTERACTED
+/// Flags of a node that go with it.
+priv const CARRIED: u16 = nt.dom.STARTED | nt.dom.CUSTOM | nt.dom.FAILED
+priv const SHADOW_CARRIED: u16 = nt.dom.SHADOW_CLOSED | nt.dom.SHADOW_DELEGATES_FOCUS | nt.dom.SHADOW_SERIALIZABLE | nt.dom.SHADOW_CLONABLE | nt.dom.SHADOW_MANUAL_SLOTS | nt.dom.SHADOW_DECLARATIVE
+
+/// Whether a tree moves as it is, or stays and gives a copy, as `cloneNode` makes one.
+@derive(Copy, Eq, Show)
+pub enum Packing { Whole, Copy, ShallowCopy }
+
+/// Describes the tree below `top` with its shadow trees and what its templates hold.
+pub fn Page.pack(mut p: Page, top: nt.base.NodeId, how: Packing) -> Parcel {
+    p.sync_styles_in(top)
+    let places: std.Map<u32, u64> = std.Map.new()
+    let out: Vec<Packed> = []
+    let at = top
+    while !at.is_none() {
+        let up = if at == top { nt.base.NodeId.none() } else { p.doc.parent_or_host(at) }
+        let shadow = p.doc.kind(at) == .ShadowRoot
+        // What hangs from a node that stays behind has no place either.
+        let goes = at == top || how == .Whole || places.contains(up.raw) && (!shadow || p.doc.node(at).flags & nt.dom.SHADOW_CLONABLE != 0) && (shadow || how != .ShallowCopy || up != top)
+        if goes {
+            places.insert(at.raw, out.len())
+            let one = pack_one(p, at, places.get(up.raw) ?? 0)
+            if how != .Whole { one.become_copy() }
+            out.push(move one)
+        }
+        at = p.doc.next_linked(at, top, true)
+    }
+    Parcel { nodes: move out, is_spaced: p.doc.has_spaced() }
+}
+
+/// Leaves what a copy doesn't get, see [[Page.copy_control]].
+priv fn Packed.become_copy(mut x: Packed) {
+    x.flags &= ~(nt.dom.CUSTOM | nt.dom.FAILED)
+    let is_input = x.ns == .Html && x.name == "input"
+    if !is_input { x.states &= nt.css.USER_EDITED | nt.css.USER_INTERACTED }
+    if !is_input && !(x.ns == .Html && x.name == "textarea") {
+        x.states = 0
+        x.value = .None
+    }
+    x.selection = nt.dom.Selection.at(0)
+    x.problem = ""
+    x.files = []
+    x.chosen = .None
+    x.said = []
+}
+
+priv fn pack_one(p: Page, n: nt.base.NodeId, from: u64) -> Packed {
+    let node = p.doc.node(n)
+    let spelling = p.doc.spelling(n)
+    let out = Packed {
+        was: p.doc.handle(n), kind: node.kind, ns: node.ns, flags: node.flags, from
+        hang: if node.kind == .ShadowRoot { .Shadow } else if node.kind == .Fragment { .Contents } else { .Child }
+        name: p.names.text(node.name).to_owned(), prefix: p.names.text(spelling.prefix).to_owned(), uri: p.names.text(spelling.uri).to_owned()
+        text: "", more: "", attrs: [], states: 0, value: .None, selection: nt.dom.Selection.at(0), problem: "", files: [], chosen: .None, said: []
+    }
+    match node.kind {
+        .Text | .Comment | .Instruction => { out.text = p.doc.text(n).to_owned() }
+        .Doctype => {
+            out.text = p.doc.public_id(n).to_owned()
+            out.more = p.doc.system_id(n).to_owned()
+        }
+        .Element => {
+            for a in p.doc.attrs(n) { out.attrs.push((p.names.text(a.name).to_owned(), p.doc.value(a).to_owned())) }
+            out.states = p.states.get(n) & KEPT
+            if p.doc.control(n) is .Some(c) {
+                if c.dirty { out.value = .Some((c.value.clone(), c.typed)) }
+                out.selection = c.selection
+                out.problem = c.problem.clone()
+                out.chosen = c.chosen
+                if c.files != 0 { out.files = [nt.dom.HeldFile { name: f.name.clone(), mime: f.mime.clone(), bytes: f.bytes.clone() } for f in p.doc.file_list(c.files).view_of()] }
+            }
+            out.said = [(p.names.text(s.0).to_owned(), s.1, s.2.clone()) for s in p.doc.all_said(n)]
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Builds the tree here, for the document `owner`. Answers which node became which, the top first, or nothing
+/// when the page is full. Nobody has seen the new nodes yet.
+pub fn Page.unpack(mut p: Page, parcel: Parcel, owner: nt.base.NodeId) -> Vec<(nt.base.NodeRef, nt.base.NodeId)> {
+    let out: Vec<(nt.base.NodeRef, nt.base.NodeId)> = []
+    if parcel.is_spaced { p.doc.note_spaced() }
+    for i in 0..parcel.nodes.len() {
+        let made = unpack_one(mut p, parcel.nodes[i], if i == 0 { nt.base.NodeId.none() } else { out[parcel.nodes[i].from].1 }) ?? nt.base.NodeId.none()
+        if made.is_none() { return [] }
+        if i == 0 { p.doc.set_owner(made, owner) }
+        out.push((parcel.nodes[i].was, made))
+    }
+    p.settle()
+    for i in 0..parcel.nodes.len() { restore(mut p, parcel.nodes[i], out[i].1) }
+    for i in 0..parcel.nodes.len() {
+        let .Some(old) = parcel.nodes[i].chosen else { continue }
+        let now = if old.node.is_none() { NOTHING_ON } else if out.find_index({ x => x.0 == old }) is .Some(at) { p.doc.handle(out[at].1) } else { continue }
+        p.doc.set_chosen(out[i].1, .Some(now))
+    }
+    p.settle()
+    out
+}
+
+priv fn unpack_one(mut p: Page, x: Packed, parent: nt.base.NodeId) -> nt.base.NodeId fails { nt.dom.Error } {
+    if x.hang == .Shadow && !parent.is_none() { return p.doc.attach_shadow(parent, x.flags & SHADOW_CARRIED)? }
+    // A template came with a place for them.
+    if x.hang == .Contents && !parent.is_none() { return p.doc.contents(parent) }
+    let made = match x.kind {
+        .Element => {
+            let attrs: Vec<nt.dom.Attr> = [nt.dom.Attr { name: p.names.intern(a.0), value: a.1.clone() } for a in x.attrs]
+            let name = p.names.intern(x.name)
+            let n = p.doc.create_element_with(mut p.names, name, x.ns, mut attrs)?
+            let prefix = if x.prefix.is_empty() { nt.base.Atom.none() } else { p.names.intern(x.prefix) }
+            let uri = if x.uri.is_empty() { nt.base.Atom.none() } else { p.names.intern(x.uri) }
+            p.doc.spell(n, prefix, uri)
+            n
+        }
+        .Text => if x.flags & nt.dom.CDATA != 0 { p.doc.create_cdata(x.text.clone())? } else { p.doc.create_text(.Text, x.text.clone())? }
+        .Comment => p.doc.create_text(.Comment, x.text.clone())?
+        .Instruction => p.doc.create_instruction(p.names.intern(x.name), x.text.clone())?
+        .Doctype => p.doc.create_doctype(p.names.intern(x.name), x.text.clone(), x.more.clone())?
+        _ => p.doc.create_plain(.Fragment, nt.base.Atom.none())?
+    }
+    if x.kind == .Element && x.flags & CARRIED != 0 { p.doc.set_flag(made, x.flags & CARRIED, true) }
+    if !parent.is_none() { p.doc.append(parent, made)? }
+    made
+}
+
+/// What only controls and custom elements have, once the tree stands.
+priv fn restore(mut p: Page, x: Packed, n: nt.base.NodeId) {
+    if x.kind != .Element { return }
+    if x.value is .Some((v, typed)) { store(mut p, n, v.clone(), typed) }
+    if x.value.is_some() || x.selection != nt.dom.Selection.at(0) { 
+        let shown = p.value_of(n)
+        p.doc.set_control_selection(n, shown, x.selection)
+     }
+    if !x.problem.is_empty() { p.doc.set_problem(n, x.problem.clone()) }
+    if !x.files.is_empty() {
+        let id = p.doc.add_files([nt.dom.HeldFile { name: f.name.clone(), mime: f.mime.clone(), bytes: f.bytes.clone() } for f in x.files])
+        p.doc.set_files(n, id)
+    }
+    for s in x.said { p.doc.say(n, p.names.intern(s.0), s.1, .Some(s.2.clone())) }
+    if p.states.get(n) & KEPT != x.states { p.set_states({ mut s => s.set(n, s.get(n) & ~KEPT | x.states) }) }
+}
