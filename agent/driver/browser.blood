@@ -752,7 +752,80 @@ priv fn Browser.collect_inspected(mut b: Browser) -> bool needs { std.sys.Clock,
 // Commands
 
 /// `Open`, `Create` and `SetViewport` make the page if it doesn't exist.
+/// Input and what drivers evaluate go another way than the rest, which needs more of the stack than is
+/// good for the scripts that they run: V8 counts all of it.
 priv fn execute(mut b: Browser, page: u32, command: nt.proto.Command, mut blob: Vec<u8>) -> Step
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder } fails { nt.proto.Failure }
+{
+    if command is .Inspect { .. } | .Mouse { .. } | .Touch { .. } | .DragInput { .. } | .Key { .. } | .InsertText { .. } | .Paste { .. } | .Press { .. } { hand_in(mut b, page, command)? } else { carry_out(mut b, page, command, mut blob)? }
+}
+
+@inline(never)
+priv fn hand_in(mut b: Browser, page: u32, command: nt.proto.Command) -> Step
+    needs { std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.script.Js, nt.text.Shaper } fails { nt.proto.Failure }
+{
+    let i = b.tab(page)?
+    let h = b.tabs[i].host
+    if command is .Mouse { .. } | .Touch { .. } | .DragInput { .. } { nt.script.catch_up_drag(h) }
+    // What a driver does to a page can keep it as busy as its own tasks.
+    let task: Option<nt.script.Task> = if command is .Press { .. } { .None } else { .Some(nt.script.begin_task(h)) }
+    match command {
+        .Inspect { session, message } => {
+            b.outbox.add_session(session, page)
+            if is_user_gesture(message) { nt.script.activate(h) }
+            nt.script.inspect(h, session, std.bytes.of_str(message))
+        }
+        .Touch { kind, points, modifiers } => {
+            // From the screen to the window.
+            let pan = h.page.with({ mut p => p.pan() }) ?? (0.0, 0.0)
+            let how: nt.script.TouchKind = match kind { .Start => .Start, .Move => .Move, .End => .End, .Cancel => .Cancel }
+            let fingers = [nt.script.TouchPoint { id: t.id, x: t.x + pan.0, y: t.y + pan.1, radius_x: t.radius_x, radius_y: t.radius_y, force: t.force, angle: t.angle } for t in points]
+            if !nt.script.touch(h, how, fingers, modifiers) { fail failure("no_touch", "Must send a TouchStart first to start a new touch.", "") }
+        }
+        .Mouse { kind, x: on_x, y: on_y, button, count, modifiers, dx, dy, is_pen } => {
+            let pan = h.page.with({ mut p => p.pan() }) ?? (0.0, 0.0)
+            let (x, y) = (on_x + pan.0, on_y + pan.1)
+            let session = b.tabs[i].drags_to
+            nt.script.hand_over_drags(h, session != 0)
+            match kind {
+                .Move => nt.script.mouse(h, nt.script.Mouse { kind: .Move, x, y, button: button_number(button), clicks: count, modifiers, is_pen })
+                .Down => nt.script.mouse(h, nt.script.Mouse { kind: .Down, x, y, button: button_number(button), clicks: count, modifiers, is_pen })
+                .Up => nt.script.mouse(h, nt.script.Mouse { kind: .Up, x, y, button: button_number(button), clicks: count, modifiers, is_pen })
+                .Wheel => nt.script.wheel(h, nt.script.Wheel { x, y, dx, dy, modifiers })
+            }
+            if nt.script.take_handed(h) is .Some(d) {
+                let items = [nt.proto.DragItem { kind: k.kind.clone(), text: k.text.clone(), title: k.title.clone(), base: k.base.clone() } for k in d.items]
+                b.tell(page, .DragStarted { session, items: move items, allowed: d.allowed })
+            }
+        }
+        .Key { kind, key, code, text, key_code, location, modifiers, repeats } => {
+            let how: nt.script.KeyKind = match kind { .Down => .Down, .RawDown => .RawDown, .Up => .Up, .Char => .Char }
+            nt.script.key(h, nt.script.Key { kind: how, key: key.clone(), code: code.clone(), key_code, location, text: text.clone(), modifiers, repeats })
+        }
+        .DragInput { kind, x: on_x, y: on_y, items, allowed, modifiers } => {
+            let pan = h.page.with({ mut p => p.pan() }) ?? (0.0, 0.0)
+            let (x, y) = (on_x + pan.0, on_y + pan.1)
+            let how: nt.script.LedDrag = match kind { .Enter => .Enter, .Over => .Over, .Drop => .Drop, .Cancel => .Cancel }
+            let clips = [nt.script.Clip { kind: k.kind.clone(), text: k.text.clone() } for k in items]
+            nt.script.lead_drag(h, how, x, y, modifiers, move clips, allowed)
+        }
+        .InsertText { text } => {
+            nt.script.insert_text(h, text)
+        }
+        .Paste { text } => {
+            nt.script.paste_text(h, text)
+        }
+        .Press { key } => {
+            if !nt.script.press_keys(h, key) { fail failure("bad_argument", "there is no key $key", "name it as in KeyboardEvent.key, with modifiers in front: Enter, a, Control+Shift+K") }
+        }
+        _ => {}
+    }
+    if task is .Some(t) { nt.script.end_task(h, t, if command is .Inspect { .. } { "command of a driver" } else { "input" }) }
+    .Done { answer: .Done }
+}
+
+@inline(never)
+priv fn carry_out(mut b: Browser, page: u32, command: nt.proto.Command, mut blob: Vec<u8>) -> Step
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder } fails { nt.proto.Failure }
 {
     match command {
@@ -868,10 +941,7 @@ priv fn execute(mut b: Browser, page: u32, command: nt.proto.Command, mut blob: 
         nt.script.finish_motion(h)
         return .Later { within_ms: FRAME_MS }
     }
-    if command is .Mouse { .. } | .Touch { .. } | .DragInput { .. } { nt.script.catch_up_drag(h) }
-    // What a driver does to a page can keep it as busy as its own tasks.
-    let is_action = command is .Inspect { .. } | .Mouse { .. } | .Touch { .. } | .Key { .. } | .InsertText { .. } | .DragInput { .. } | .Emulate { .. } | .Paste { .. }
-    let task: Option<nt.script.Task> = if is_action { .Some(nt.script.begin_task(h)) } else { .None }
+    let task: Option<nt.script.Task> = if command is .Emulate { .. } { .Some(nt.script.begin_task(h)) } else { .None }
     let answer: nt.proto.Answer = match command {
         .Screenshot { path, full_page, target, max_pixels } => screenshot(mut b, i, path, full_page, target, max_pixels, mut blob)?
         .Capture { clip, scale, format, quality } => capture(mut b, i, clip, scale, if format == .Jpeg { .Some(quality) } else { .None }, mut blob)?
@@ -954,12 +1024,6 @@ priv fn execute(mut b: Browser, page: u32, command: nt.proto.Command, mut blob: 
             start_profile(h)
             .Done
         }
-        .Inspect { session, message } => {
-            b.outbox.add_session(session, page)
-            if is_user_gesture(message) { nt.script.activate(h) }
-            nt.script.inspect(h, session, std.bytes.of_str(message))
-            .Done
-        }
         .Detach { session } => {
             b.outbox.drop_session(session)
             if b.tabs[i].drags_to == session { b.tabs[i].drags_to = 0 }
@@ -1008,62 +1072,12 @@ priv fn execute(mut b: Browser, page: u32, command: nt.proto.Command, mut blob: 
             emulate(h, what)?
             .Done
         }
-        .Touch { kind, points, modifiers } => {
-            // From the screen to the window.
-            let pan = h.page.with({ mut p => p.pan() }) ?? (0.0, 0.0)
-            let how: nt.script.TouchKind = match kind { .Start => .Start, .Move => .Move, .End => .End, .Cancel => .Cancel }
-            let fingers = [nt.script.TouchPoint { id: t.id, x: t.x + pan.0, y: t.y + pan.1, radius_x: t.radius_x, radius_y: t.radius_y, force: t.force, angle: t.angle } for t in points]
-            if !nt.script.touch(h, how, fingers, modifiers) { fail failure("no_touch", "Must send a TouchStart first to start a new touch.", "") }
-            .Done
-        }
         .TouchScreen { points } => {
             let _ = h.page.with({ mut p => p.set_touches(points) })
             .Done
         }
-        .Mouse { kind, x: on_x, y: on_y, button, count, modifiers, dx, dy, is_pen } => {
-            let pan = h.page.with({ mut p => p.pan() }) ?? (0.0, 0.0)
-            let (x, y) = (on_x + pan.0, on_y + pan.1)
-            let session = b.tabs[i].drags_to
-            nt.script.hand_over_drags(h, session != 0)
-            match kind {
-                .Move => nt.script.mouse(h, nt.script.Mouse { kind: .Move, x, y, button: button_number(button), clicks: count, modifiers, is_pen })
-                .Down => nt.script.mouse(h, nt.script.Mouse { kind: .Down, x, y, button: button_number(button), clicks: count, modifiers, is_pen })
-                .Up => nt.script.mouse(h, nt.script.Mouse { kind: .Up, x, y, button: button_number(button), clicks: count, modifiers, is_pen })
-                .Wheel => nt.script.wheel(h, nt.script.Wheel { x, y, dx, dy, modifiers })
-            }
-            if nt.script.take_handed(h) is .Some(d) {
-                let items = [nt.proto.DragItem { kind: k.kind.clone(), text: k.text.clone(), title: k.title.clone(), base: k.base.clone() } for k in d.items]
-                b.tell(page, .DragStarted { session, items: move items, allowed: d.allowed })
-            }
-            .Done
-        }
-        .Key { kind, key, code, text, key_code, location, modifiers, repeats } => {
-            let how: nt.script.KeyKind = match kind { .Down => .Down, .RawDown => .RawDown, .Up => .Up, .Char => .Char }
-            nt.script.key(h, nt.script.Key { kind: how, key: key.clone(), code: code.clone(), key_code, location, text: text.clone(), modifiers, repeats })
-            .Done
-        }
         .InterceptDrags { session, on } => {
             b.tabs[i].drags_to = if on { session } else if b.tabs[i].drags_to == session { 0 } else { b.tabs[i].drags_to }
-            .Done
-        }
-        .DragInput { kind, x: on_x, y: on_y, items, allowed, modifiers } => {
-            let pan = h.page.with({ mut p => p.pan() }) ?? (0.0, 0.0)
-            let (x, y) = (on_x + pan.0, on_y + pan.1)
-            let how: nt.script.LedDrag = match kind { .Enter => .Enter, .Over => .Over, .Drop => .Drop, .Cancel => .Cancel }
-            let clips = [nt.script.Clip { kind: k.kind.clone(), text: k.text.clone() } for k in items]
-            nt.script.lead_drag(h, how, x, y, modifiers, move clips, allowed)
-            .Done
-        }
-        .InsertText { text } => {
-            nt.script.insert_text(h, text)
-            .Done
-        }
-        .Paste { text } => {
-            nt.script.paste_text(h, text)
-            .Done
-        }
-        .Press { key } => {
-            if !nt.script.press_keys(h, key) { fail failure("bad_argument", "there is no key $key", "name it as in KeyboardEvent.key, with modifiers in front: Enter, a, Control+Shift+K") }
             .Done
         }
         .StartTrace => {
@@ -1100,7 +1114,7 @@ priv fn execute(mut b: Browser, page: u32, command: nt.proto.Command, mut blob: 
         }
         _ => { fail failure("unsupported", "this command is not built yet", "") }
     }
-    if task is .Some(t) { nt.script.end_task(h, t, if command is .Inspect { .. } { "command of a driver" } else { "input" }) }
+    if task is .Some(t) { nt.script.end_task(h, t, "input") }
     .Done { answer }
 }
 
