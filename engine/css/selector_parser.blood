@@ -370,7 +370,17 @@ priv fn parse_compound(mut b: SelectorBuilder, mut names: nt.base.Atoms, mut c: 
         let _ = b.simples.remove(start) ?? simple(.Universal)
     } else if !typed && m.after == .None && (m.depth == 0 || m.in_host) { add_default(mut b, start) }
     if end.element == m.after { end.element = .None }
+    if b.quirks && (m.depth == 0 || m.relative) { limit_to_links(mut b, start) }
     .Some(end)
+}
+
+/// Marks a compound of nothing but `:hover` and `:active`.
+priv fn limit_to_links(mut b: SelectorBuilder, start: u64) {
+    for i in start..b.simples.len() {
+        let s = b.simples[i]
+        if s.kind != .Universal && !(s.kind == .PseudoClass && s.pseudo is .Hover | .Active) { return }
+    }
+    for i in start..b.simples.len() { if b.simples[i].kind == .PseudoClass { b.simples[i].flags = ONLY_LINKS } }
 }
 
 /// Whether one of them can match the host of a shadow tree, which `*` keeps the compound from doing.
@@ -498,18 +508,35 @@ priv fn attribute(mut b: SelectorBuilder, mut names: nt.base.Atoms, mut c: Curso
     true
 }
 
-priv fn find_pseudo(name: view str, function: bool) -> Option<(Pseudo, Shape)> {
-    let lo: u64 = 0
-    let hi = PSEUDOS.len()
-    while lo < hi {
-        let mid = (lo + hi) / 2
-        if PSEUDOS[mid].text < name { lo = mid + 1 } else { hi = mid }
+/// By the hash of a name, one more than its first row in `PSEUDOS`, or 0.
+priv const PSEUDO_SLOTS: [u8; 512] = pseudo_slots()
+
+priv fn pseudo_slots() -> [u8; 512] {
+    let out: [u8; 512] = [0; 512]
+    for i in 0..PSEUDOS.len() {
+        if i != 0 && PSEUDOS[i].text == PSEUDOS[i - 1].text { continue }
+        let at = (name_hash(PSEUDOS[i].text) & 511).to_u64()
+        while out[at] != 0 { at = (at + 1) & 511 }
+        out[at] = (i + 1).to_u8()
     }
-    // `:host` and `::cue` exist with and without an argument.
-    for i in lo..std.num.min(lo + 2, PSEUDOS.len()) {
-        if PSEUDOS[i].text != name { break }
-        let s = PSEUDOS[i].shape
-        if (s == .ClassFn || s == .ElementFn) == function { return .Some((PSEUDOS[i].pseudo, s)) }
+    out
+}
+
+/// Finds a name in any case.
+priv fn find_pseudo(name: [u8], function: bool) -> Option<(Pseudo, Shape)> {
+    if name.len() > NAME_MAX { return .None }
+    let at = (name_hash(name) & 511).to_u64()
+    while PSEUDO_SLOTS[at] != 0 {
+        let first = PSEUDO_SLOTS[at].to_u64() - 1
+        at = (at + 1) & 511
+        if !same_name(PSEUDOS[first].text, name) { continue }
+        // `:host` and `::cue` exist with and without an argument.
+        for i in first..std.num.min(first + 2, PSEUDOS.len()) {
+            if !same_name(PSEUDOS[i].text, name) { break }
+            let s = PSEUDOS[i].shape
+            if (s == .ClassFn || s == .ElementFn) == function { return .Some((PSEUDOS[i].pseudo, s)) }
+        }
+        return .None
     }
     .None
 }
@@ -548,8 +575,17 @@ priv fn pseudo(mut b: SelectorBuilder, mut names: nt.base.Atoms, mut c: Cursor, 
     if double { c.step() }
     let function = c.k.kind == .Function
     if c.k.kind != .Ident && !function { return false }
-    let text = std.text.ascii_lower_str(c.value())
-    let found = find_pseudo(text, function)
+    let plain: view str = c.text[c.k.text.to_u64()..c.k.text_end.to_u64()]
+    let coded = if c.k.flags & ESCAPED != 0 { c.value() } else { "" }
+    let raw: view str = if coded.is_empty() { plain } else { coded }
+    let found = find_pseudo(raw, function)
+    // Few names matter after this.
+    let text = ""
+    let name = nt.base.Atom.none()
+    if found is .None || found is .Some((.Vendor | .Internal, _)) || raw.len() > 7 && double {
+        text = std.text.ascii_lower_str(raw.to_owned())
+        name = names.intern(text)
+    }
     let p: Pseudo = .None
     let element = double
     if found is .Some(f) {
@@ -561,7 +597,6 @@ priv fn pseudo(mut b: SelectorBuilder, mut names: nt.base.Atoms, mut c: Cursor, 
         }
         if !is_element && double { return false }
     } else if !function && double && (text.starts_with("-webkit-") && (!b.strict || is_known_vendor(text)) || b.internal) { p = .Vendor } else if !function && !double && b.internal { p = .Internal } else { return false }
-    let name = names.intern(text)
     c.step()
     if !element {
         if end.element != .None && !b.internal && !class_after(end.rules, p) { return false }
@@ -582,7 +617,6 @@ priv fn pseudo(mut b: SelectorBuilder, mut names: nt.base.Atoms, mut c: Cursor, 
 
 /// Reads the argument of a functional pseudo-element, with its `)`.
 priv fn element_argument(mut b: SelectorBuilder, mut names: nt.base.Atoms, mut c: Cursor, m: Mode, p: Pseudo, mut s: Simple, mut arg: nt.base.Atom) -> bool {
-    let internal = b.internal
     c.skip_space()
     if p == .Slotted || p == .Cue {
         let sub = Mode { implicit: false, forgiving: false, relative: false, compound_only: true, no_element: true, after: .None, depth: m.depth + 1, ..m }
@@ -601,12 +635,14 @@ priv fn element_argument(mut b: SelectorBuilder, mut names: nt.base.Atoms, mut c
                 c.skip_space()
             }
         } else {
-            let star = c.is_delim('*') && (p != .Highlight || internal) && p != .Picker
+            let star = c.is_delim('*') && p != .Picker
             let class = c.is_delim('.') && is_transition(p)
             if !star && !class && c.k.kind != .Ident { return false }
             if p == .Picker && !text_is(c.t.src, c.k, "select") { return false }
             if p == .ScrollButton && !star && !is_direction(c) { return false }
             if is_transition(p) && !star && !class && is_keyword(c, WIDE_NAMES) { return false }
+            // Any name counts less than one. See `specificity`.
+            if star && p == .Highlight { s.a = ANY_NAME }
             if !class { c.step() }
             // `::view-transition-group(name.class)`
             while is_transition(p) && c.is_delim('.') {
@@ -852,6 +888,7 @@ priv fn holds_has(set: SelectorSet, l: List, depth: u32) -> bool {
     }
     false
 }
+priv const ANY_NAME: u32 = 1
 
 priv fn specificity(set: SelectorSet, x: Complex) -> u32 {
     let sum: u32 = 0
@@ -864,7 +901,7 @@ priv fn specificity(set: SelectorSet, x: Complex) -> u32 {
             .Id => 0x10000
             .Class | .Attr => 0x100
             .Parent => set.parent_specificity(l)
-            .PseudoElement => if s.pseudo == .Slotted || s.pseudo == .Cue { add_specificity(1, set.max_specificity(l)) } else { 1 }
+            .PseudoElement => if s.pseudo == .Highlight && s.a == ANY_NAME { 0 } else if s.pseudo == .Slotted || s.pseudo == .Cue { add_specificity(1, set.max_specificity(l)) } else { 1 }
             .PseudoClass => match s.pseudo {
                 .Where => 0
                 .Is | .Not | .Has | .WebkitAny => set.max_specificity(l)

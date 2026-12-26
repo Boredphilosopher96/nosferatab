@@ -1,0 +1,167 @@
+/// Bytecode from one process for the next. Here they are runtimes.
+namespace nt.v8
+
+/// Long enough to count, with functions that run and functions that don't.
+priv fn long_source(last: view str) -> str {
+    let out = "function used(a) { return (() => a + 1)() }\nfunction never() { return 'never' }\n"
+    for i in 0..400 { out.push("function f$i(x) { return x * $i + 'some text to be long' }\n") }
+    out.push(last)
+    out
+}
+
+/// The number of an entry in 8 bytes, the lowest first.
+priv fn wide(mut to: Vec<u8>, n: u64) { for i in 0..8u64 { to.push((n >> (i * 8) & 255).to_u8()) } }
+
+/// A new runtime, a page in it, and how often V8 took saved code and refused it while the page ran this.
+priv fn next_run(source: view str) -> (str, u32, u32) needs { Native, TestSym } {
+    let rt = open()
+    let (used, refused) = code_counts()
+    let got = provide { V8(rt) } { eval(nt.script.Js.open_world(host_of(PAGE), "page"), source) }
+    rt.close()
+    let (now, then) = code_counts()
+    (got, now - used, then - refused)
+}
+
+/// Puts one entry with this code into a file and hands that over.
+priv fn serve(path: view str, code: [u8], sum: [u8], key: [u8], tag: u32) needs { Native, std.sys.Fs } {
+    let entry: Vec<u8> = []
+    entry.push_bytes(key)
+    entry.push_bytes(sum)
+    wide(mut entry, 0)
+    wide(mut entry, code.len())
+    let _ = try std.sys.Fs.write(path.to_owned(), code.to_vec())
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(path.to_owned(), .Read)
+    if move opened is .Ok(fd) { use_code(std.os.into_raw(move fd), tag, entry) }
+}
+
+test "a new runtime runs a long script from bytecode that a clean one made" {
+    provide { Native, TestSym, std.sys.SystemFs } {
+        let source = long_source("used(1) + f7(1)")
+        let module = long_source("globalThis.got = used(2); export {}")
+        record_code("/tmp")
+        let rt = open()
+        let seen: Vec<Recorded> = []
+        provide { V8(rt) } {
+            let w = nt.script.Js.open_world(host_of(PAGE), "page")
+            assert eval(w, source) == "\"27some text to be long\""
+            let m = nt.script.Js.compile_module(w, module, "https://example.test/m.js")?
+            let _ = nt.script.Js.link_module(m, [])
+            let _ = nt.script.Js.evaluate_module(w, m)?
+            assert eval(w, "got") == "3"
+            seen = rt.recorded()
+        }
+        rt.close()
+        record_code("")
+        assert [(s.is_module, s.source == if s.is_module { module } else { source }) for s in seen] == [(false, true), (true, true)]
+        // `used`, and in the script `f7`. V8 compiles the arrow function together with `used`.
+        assert [s.functions.trim().split(" ").len() for s in seen] == [2, 1]
+
+        let clean = open()
+        let whole = clean.make_code(seen[0]) ?? []
+        let other = clean.make_code(seen[1]) ?? []
+        assert clean.make_code(Recorded { source: long_source("var = 1"), functions: "1 2 x 99999999999", is_module: false }) == .None
+        clean.close()
+        // Another runtime, because V8 keeps what it compiled by its source.
+        let plain = open()
+        let bare = plain.make_code(Recorded { source: source.clone(), functions: "", is_module: false }) ?? []
+        plain.close()
+        // The functions that ran are in it.
+        assert bare.len() > 0 && whole.len() > bare.len() && other.len() > 0
+
+        let path = "/tmp/nt-code-${std.perf.now_ns()}"
+        let key = code_key(source, false)
+        serve(path, whole, code_sum(whole), key, code_tag())
+        assert next_run(source) == ("\"27some text to be long\"", 1, 0)
+        // Another text, another version, damaged code, and code that V8 itself refuses.
+        assert next_run(long_source("used(1) + f8(1)")) == ("\"28some text to be long\"", 0, 0)
+        serve(path, whole, code_sum(whole), key, code_tag() + 1)
+        assert next_run(source) == ("\"27some text to be long\"", 0, 0)
+        serve(path, whole, code_sum(bare), key, code_tag())
+        assert next_run(source) == ("\"27some text to be long\"", 0, 0)
+        let short = whole[0..whole.len() / 2]
+        serve(path, short, code_sum(short), key, code_tag())
+        assert next_run(source) == ("\"27some text to be long\"", 0, 1)
+        use_code(-1, 0, [])
+        let _ = try std.sys.Fs.remove(path)
+    }
+}
+
+/// Runs a script that another thread was asked to compile first. Answers whether it had, too.
+/// `url` is where the page got it, by which a runtime knows what it has compiled.
+priv fn after_others(rt: Runtime, w: nt.script.World, source: view str, url: str = "https://example.test/new.js") -> (str, bool) needs { Native, TestSym, nt.script.Js } {
+    nt.script.Js.compile_ahead(1, source, url, false)
+    let state = Native.is_ahead(rt, 1, 0)
+    while state == 1 || state == 2 {
+        let _ = rt.pump(16)
+        state = Native.is_ahead(rt, 1, 0)
+    }
+    let said = eval(w, source)
+    assert Native.is_ahead(rt, 1, 0) == 0
+    (said, state == 3)
+}
+
+test "another thread compiles a long script ahead, and it runs like any other" {
+    provide { Native, TestSym } {
+        let rt = open()
+        provide { V8(rt) } {
+            let w = nt.script.Js.open_world(host_of(PAGE), "page")
+            let plain = long_source("used(1) + f7(1)")
+            assert after_others(rt, w, plain) == ("\"27some text to be long\"", true)
+            // V8 keeps it from now on, and short ones aren't worth it.
+            assert after_others(rt, w, plain, "https://example.test/a.js") == ("\"27some text to be long\"", false)
+            assert after_others(rt, w, "1 + 1") == ("2", false)
+            // Characters of one to four bytes, also where the text is taken from a function.
+            assert after_others(rt, w, long_source("`$${used(1)}é€𝒳` + (() => 'ü𝒳').toString() + '\\u{1d4b3}'.length")) == ("\"2é€𝒳() => 'ü𝒳'2\"", true)
+            let same = eval(w, long_source("null.x"))
+            let (said, was) = after_others(rt, w, long_source("null.x "))
+            assert was && said == same && said.starts_with("TypeError: ")
+            let wrong = eval(w, long_source("let 1"))
+            let (told, had) = after_others(rt, w, long_source("let 1 "))
+            assert had && told == wrong && told.starts_with("SyntaxError: ")
+
+            let module = long_source("globalThis.got = import.meta.url + used(2); export const é = 1")
+            nt.script.Js.compile_ahead(2, module, "https://example.test/m.js", true)
+            while Native.is_ahead(rt, 2, 0) == 1 || nt.script.Js.is_compiling(2, 100) { let _ = rt.pump(16) }
+            let m = nt.script.Js.compile_module(w, module, "https://example.test/m.js")?
+            nt.script.Js.link_module(m, [])
+            let done = nt.script.Js.evaluate_module(w, m)?
+            assert eval(w, "got") == "\"https://example.test/m.js3\""
+            for v in [m, done] { nt.script.Js.drop_value(v) }
+            assert rt.roots() == 0
+            // Nobody comes for these, or before they are ready.
+            for i in 0u64..40 { nt.script.Js.compile_ahead(10 + i, long_source("$i"), "https://example.test/$i.js", i % 2 == 0) }
+            assert eval(w, long_source("39")) == "39"
+        }
+        rt.close()
+    }
+}
+
+test "a module is compiled once for all pages" {
+    provide { Native, TestSym } {
+        let rt = open()
+        provide { V8(rt) } {
+            let module = long_source("import { step } from './step.js'; export let n = 0; n += step; globalThis.got = [import.meta.url, n, used(n)]; export function later() { return n }")
+            let step = long_source("export const step = globalThis.by")
+            for by in 1u32..5 {
+                let w = nt.script.Js.open_world(host_of(PAGE), "page$by")
+                assert eval(w, "globalThis.by = $by") == "$by"
+                let a = nt.script.Js.compile_module(w, module, "https://example.test/m.js")?
+                let b = nt.script.Js.compile_module(w, step, "https://example.test/step.js")?
+                let asked: Vec<nt.script.ModuleRequest> = []
+                nt.script.Js.module_requests(a, mut asked)
+                assert [r.specifier.clone() for r in asked] == ["./step.js"]
+                nt.script.Js.link_module(a, [b])
+                nt.script.Js.link_module(b, [])
+                let done = nt.script.Js.evaluate_module(w, a)?
+                nt.script.Js.checkpoint()
+                // Each page has its own values, whatever the ones before did with the module.
+                assert eval(w, "got") == "[\"https://example.test/m.js\",$by,${by + 1}]"
+                for v in [a, b, done] { nt.script.Js.drop_value(v) }
+                nt.script.Js.close_world(w)
+                rt.collect()
+            }
+            assert rt.roots() == 0
+        }
+        rt.close()
+    }
+}
