@@ -41,6 +41,7 @@ struct Wrapper : Identity {
   World *world;
   // Its neighbors in the ring of its tree. The wrapper's own field holds `next` too, for V8 to follow.
   Wrapper *next = this, *prev = this;
+  bool leaves = false;  // while a tree splits, see split
 };
 // Memory for wrappers. A page can make and drop them by the hundred thousand.
 class WrapperPool {
@@ -269,6 +270,10 @@ struct nt_v8_rt {
   uint32_t serial = 0;
   Loan loan;
   Frame *frame = nullptr;
+  // The call in short form that the host is in, see quick_called, and its answer.
+  World *quick = nullptr;
+  uint32_t changed = 0, made_iface = 0;
+  nt_v8_node made{};
   std::vector<OwnScript> own_scripts;
   int64_t broken = -1;  // the group whose host call failed last
   std::unordered_map<uint32_t, std::unique_ptr<Group>> groups;  // those with an open world

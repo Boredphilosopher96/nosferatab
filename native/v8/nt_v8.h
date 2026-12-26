@@ -233,6 +233,14 @@ NT_API void nt_v8_ret_missing(nt_v8_rt *);
  * are until the script that called gives control back, by its next host call or its end. Until then the
  * getters that nt.script.Member describes as answers about the tree need no host call. */
 NT_API void nt_v8_lend_tree(nt_v8_rt *, const nt_v8_tree_node *nodes, size_t count);
+/* The answer to a call with NT_V8_QUICK in its operation, which the shim makes for members that
+ * nt_v8_quicken names. Its arguments are bare: a node has only its id, and a text was a string already.
+ * Without this answer the host must have changed nothing, and the shim makes the ordinary call. */
+enum { NT_V8_CHANGED = 1, NT_V8_CHANGED_FIRST, NT_V8_MADE, NT_V8_MORE };
+#define NT_V8_QUICK 0x20000000u
+NT_API void nt_v8_ret_changed(nt_v8_rt *, uint32_t answer, nt_v8_node node, uint32_t iface, const nt_v8_tree_node *nodes, size_t count);
+/* Of the member that was added last. */
+NT_API void nt_v8_quicken(nt_v8_rt *);
 /* These put Chromium's words in front, such as "Failed to execute 'appendChild' on 'Node': ". */
 NT_API void nt_v8_throw_dom(nt_v8_rt *, const uint8_t *name, size_t len, const uint8_t *message, size_t message_len);
 NT_API void nt_v8_throw_type(nt_v8_rt *, const uint8_t *message, size_t len);
