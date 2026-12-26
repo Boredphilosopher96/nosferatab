@@ -90,11 +90,13 @@ NT_API void nt_sk_rest_thread(void);
 NT_API void nt_sk_rest_end(void);
 
 /* Finds out what the parts of a display list, as described in engine/paint/ops.blood, have in common, so that
- * drawing many takes less time. All parts have to lie in `area`. 0 is no drawing: the list is malformed, or
- * has filters that look at what is around them. The list must stay as it is until the drawing is closed. */
-NT_API uint32_t nt_sk_drawing_open(const uint8_t *list, size_t len, const nt_sk_tile *area);
-NT_API void nt_sk_drawing_close(uint32_t drawing);
-/* Draws a part of a display list. `drawing` is 0 or the list's own. `stride` is in bytes. Returns 0, when the
+ * drawing many takes less time, and bounds what they take together. All parts have to lie in `area`. They will
+ * be about `across` by `down` px. After `limit_ms`, unless it is 0, they return 0 with nothing sure about their
+ * pixels, and the close answers 1. 0 is no drawing: the list is malformed. The list must stay as it is until the
+ * drawing is closed. */
+NT_API uint32_t nt_sk_drawing_open(const uint8_t *list, size_t len, const nt_sk_tile *area, int32_t across, int32_t down, uint32_t limit_ms);
+NT_API int32_t nt_sk_drawing_close(uint32_t drawing);
+/* Draws a part of a display list. `drawing` is 0, or that of the list or of one that shows the same in this part. `stride` is in bytes. Returns 0, when the
  * list is malformed or the pixels are too few, and then leaves the pixels alone. */
 NT_API int32_t nt_sk_replay(const uint8_t *list, size_t len, const nt_sk_tile *tile, uint32_t drawing, uint8_t *pixels, size_t pixels_len, uint32_t stride);
 /* Decodes the images that `tile` shows and that no other thread has begun. */
