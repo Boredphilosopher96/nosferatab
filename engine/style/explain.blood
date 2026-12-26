@@ -29,6 +29,9 @@ pub struct Declared {
     /// Line and column in the sheet or the attribute, from 1.
     pub line: u32
     pub column: u32
+    /// As written, with its semicolon if it has one or the white space behind it, and where that ends.
+    pub text: str
+    pub end: (u32, u32)
 }
 
 /// A rule that matched, a style attribute, or what attributes such as `width` stand for.
@@ -39,6 +42,8 @@ pub struct MatchedRule {
     pub within: Vec<str>
     /// The `style` or `link` element. None for imports, script's sheets and Blink's own.
     pub owner: nt.base.NodeId
+    /// [[Loaded.serial]], for a rule.
+    pub sheet: Option<u32>
     pub url: str
     pub line: u32
     pub column: u32
@@ -46,6 +51,10 @@ pub struct MatchedRule {
     pub specificity: u32
     /// Position of the cascade layer. Later layers win, and [[UNLAYERED]] wins over all.
     pub layer: u16
+    /// What stands between the braces, or the whole attribute, and where that starts and ends.
+    pub body: str
+    pub body_from: (u32, u32)
+    pub body_to: (u32, u32)
     pub declared: Vec<Declared>
 }
 
@@ -317,17 +326,18 @@ pub fn Styles.matched_rules(
         if source.entry is .Some(e) { out.push(explain_rule(s.engine, names, source, si.to_u32(), e, mode, rtl)) } else {
             let text = ""
             if !source.inline { push_hints(doc, node, true, mut text) } else if doc.attr(node, nt.base.names.STYLE) is .Some(t) { text.push(t) }
-            let parsed = nt.css.Block.parse(mut names, text)
+            let parsed = nt.css.Block.parse(mut names, text.clone())
             out.push(MatchedRule {
-                origin: if source.inline { .StyleAttribute } else { .Attributes }, selector: "", within: [], owner: node, url: "", line: 1, column: 1
-                specificity: 0, layer: UNLAYERED, declared: explain_decls(s.engine, names, parsed.text, parsed.decls.view_of(), 0, source, si.to_u32(), mode, rtl)
+                origin: if source.inline { .StyleAttribute } else { .Attributes }, selector: "", within: [], owner: node, sheet: .None, url: "", line: 1, column: 1
+                specificity: 0, layer: UNLAYERED, body_from: (1, 1), body_to: nt.css.position(text, text.len().to_u32()), body: text.clone()
+                declared: explain_decls(s.engine, names, parsed.text, parsed.decls.view_of(), 0, source, si.to_u32(), mode, rtl)
             })
         }
     }
     out
 }
 
-priv fn explain_rule(
+fn explain_rule(
     e: Engine, names: nt.base.Atoms, source: Source, si: u32, entry: Entry, mode: nt.css.WritingMode, rtl: bool
 ) -> MatchedRule {
     let l = e.sheets[entry.sheet.to_u64()]
@@ -340,17 +350,18 @@ priv fn explain_rule(
     while up != nt.css.NO_RULE {
         let r = sheet.rules[up.to_u64()]
         if rule.kind == .NestedDecls && selector.is_empty() && r.kind == .Style { selector = r.prelude }
-        let stop = r.prelude.end
-        if stop < r.start { stop = r.start }
+        let stop = stop_of(r)
         within.push(sheet.text[r.start.to_u64()..stop.to_u64()].trim().clone())
         up = r.parent
     }
     within.reverse()
     let (line, column) = nt.css.position(sheet.text, rule.start)
     let decls = sheet.decls.view_of()[rule.decls.start.to_u64()..rule.decls.end.to_u64()]
+    let body = braces_of(sheet.text, stop_of(rule))
     MatchedRule {
         origin: if l.origin == UA { .UserAgent } else { .Author }, selector: sheet.slice(selector).to_owned(), within: move within
-        owner: l.owner, url: l.url.clone(), line, column, specificity: entry.specificity, layer: source.layer
+        owner: l.owner, sheet: .Some(l.serial), url: l.url.clone(), line, column, specificity: entry.specificity, layer: source.layer
+        body: sheet.text[body.start.to_u64()..body.end.to_u64()].clone(), body_from: nt.css.position(sheet.text, body.start), body_to: nt.css.position(sheet.text, body.end)
         declared: explain_decls(e, names, sheet.text, decls, rule.decls.start, source, si, mode, rtl)
     }
 }
@@ -364,6 +375,7 @@ priv fn explain_decls(
     let items = e.blocks[source.block.to_u64()].items.view_of()[source.from.to_u64()..source.to.to_u64()]
     let is_set = e.blocks[source.block.to_u64()].is_set
     let at: u64 = 0
+    let places = nt.css.Places.new((1, 1))
     for i in 0..decls.len() {
         let d = decls[i]
         let won: Vec<nt.css.PropId> = []
@@ -383,11 +395,84 @@ priv fn explain_decls(
             at += 1
         }
         let outcome: Outcome = if won.is_empty() && lost.is_empty() { .Invalid } else if won.is_empty() { .Loses } else if lost.is_empty() { .Wins } else { .WinsInPart }
-        let (line, column) = nt.css.position(text, d.start)
+        let (line, column) = places.find(text, d.start)
+        let end = declaration_end(text, d.value.end)
         out.push(Declared {
             name: if d.is_custom() { names.text(d.name).to_owned() } else { nt.css.decl_name(text, d) }
             value: text[d.value.start.to_u64()..d.value.end.to_u64()].clone(), important: d.is_important(), outcome, won: move won, lost: move lost, line, column
+            text: text[d.start.to_u64()..end.to_u64()].clone(), end: places.find(text, end)
         })
     }
     out
+}
+
+/// An author's sheet. `serial` is [[MatchedRule.sheet]].
+pub struct SheetPlace { pub serial: u32, pub version: u32, pub by_tools: bool, pub owner: nt.base.NodeId, pub url: str, pub bytes: u64, pub lines: u32 }
+
+/// Whether an inspector shows the sheet: not one that only a script holds.
+priv fn Styles.is_used(s: Styles, slot: u32) -> bool {
+    let l = s.engine.sheets[slot.to_u64()]
+    if !l.owner.is_none() || l.by_tools || !l.import_url.is_empty() { return true }
+    s.engine.adoptions.any({ a => a.sheets.contains(slot) })
+}
+
+pub fn Styles.author_sheets(s: Styles) -> Vec<SheetPlace> {
+    let out: Vec<SheetPlace> = []
+    for i in 0..s.engine.sheets.len() {
+        let l = s.engine.sheets[i]
+        if l.origin == UA || l.is_free || !s.is_used(i.to_u32()) { continue }
+        let (lines, _) = nt.css.position(l.sheet.text, l.sheet.text.len().to_u32())
+        out.push(SheetPlace { serial: l.serial, version: l.version, by_tools: l.by_tools, owner: l.owner, url: l.url.clone(), bytes: l.sheet.text.len(), lines })
+    }
+    out
+}
+
+pub fn Styles.sheet_text(s: Styles, serial: u32) -> Option<str> {
+    match s.numbered(serial) { .Some(i) => .Some(s.engine.sheets[i].sheet.text.clone()), .None => .None }
+}
+
+/// Where the prelude of a rule ends. A rule without one starts with its at-keyword.
+fn stop_of(r: nt.css.Rule) -> u32 { std.num.max(r.prelude.end, r.start) }
+
+/// What is between the braces of the block that comes next. Declarations that stand between nested
+/// rules have no braces of their own, and get an empty span.
+fn braces_of(text: view str, from: u32) -> nt.css.Span {
+    let all = text.len().to_u32()
+    let t = nt.css.Tokenizer.over(std.bytes.of_str(text), nt.css.Span { start: from, end: all })
+    let start = from
+    let depth: u32 = 0
+    while true {
+        let k = t.next()
+        match k.kind {
+            .Eof => { return nt.css.Span { start, end: if depth == 0 { start } else { all } } }
+            .LBrace => {
+                if depth == 0 { start = k.end }
+                depth += 1
+            }
+            .RBrace => {
+                if depth <= 1 { return nt.css.Span { start, end: if depth == 0 { start } else { k.start } } }
+                depth -= 1
+            }
+            .Semicolon if depth == 0 => { return nt.css.Span { start, end: start } }
+            _ => {}
+        }
+    }
+    nt.css.Span { start, end: start }
+}
+
+/// After the value come `!important` and the semicolon. Without one, the declaration takes all of what
+/// is left of its block, as in Chromium.
+priv fn declaration_end(text: view str, from: u32) -> u32 {
+    let all = text.len().to_u32()
+    let t = nt.css.Tokenizer.over(std.bytes.of_str(text), nt.css.Span { start: from, end: all })
+    while true {
+        let k = t.next()
+        match k.kind {
+            .Eof => { return all }
+            .RBrace => { return k.start }
+            .Semicolon => { return k.end }
+            _ => {}
+        }
+    }
+    all
 }
