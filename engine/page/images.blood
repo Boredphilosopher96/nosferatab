@@ -19,6 +19,7 @@ priv fn mark_image(mut p: Page, node: nt.base.NodeId, anew: bool) {
     // Attributes of one element are mostly set in a row.
     if last > 0 && p.marked[last - 1].node == r {
         p.marked[last - 1].anew = p.marked[last - 1].anew || anew
+        p.looked = std.num.min(p.looked, last - 1)
         return
     }
     p.marked.push(Marked { node: r, anew })
@@ -27,12 +28,22 @@ priv fn mark_image(mut p: Page, node: nt.base.NodeId, anew: bool) {
 /// Follows an inserted or removed node, or one whose attribute changed.
 priv fn image_changed(mut p: Page, node: nt.base.NodeId, parent: nt.base.NodeId, attribute: Option<nt.base.Atom>) {
     let n = p.doc.node(node)
-    if n.kind != .Element || n.ns != .Html { return }
+    if n.kind != .Element { return }
+    if n.ns == .Svg && n.name == nt.base.names.IMAGE {
+        let is_address = if attribute is .Some(a) { a == nt.base.names.HREF || a == nt.base.names.XLINK_HREF } else { true }
+        if is_address { mark_image(mut p, node, attribute.is_some()) }
+        return
+    }
+    if n.ns != .Html { return }
     if n.name == nt.base.names.IMG {
         match attribute {
             .Some(a) => {
                 if a == nt.base.names.SRC || a == nt.base.names.SRCSET || a == nt.base.names.SIZES || a == nt.base.names.CROSSORIGIN || a == nt.base.names.REFERRERPOLICY {
                     mark_image(mut p, node, a == nt.base.names.SRC)
+                } else if a == nt.base.names.ALT || a == nt.base.names.TITLE {
+                    // Text may stand for the image.
+                    p.images.need_icon(p.options.viewport.dpr)
+                    p.invalidate(.Layout)
                 }
             }
             .None => mark_image(mut p, node, false)
@@ -66,6 +77,7 @@ priv fn mark_responsive(mut p: Page) {
 /// element was marked.
 priv fn choose_images(mut p: Page) -> bool {
     let marked = std.mem.take(mut p.marked)
+    p.looked = 0
     if marked.is_empty() { return false }
     let media = p.media()
     for m in marked {
@@ -78,12 +90,33 @@ priv fn choose_images(mut p: Page) -> bool {
     true
 }
 
-/// Nothing loads inside a `template`.
+/// An image that is here already shows at once, so that a script that measures it right after setting
+/// `src` sees its size. ImageLoader::ShouldLoadImmediately in Blink.
+priv fn take_known(mut p: Page) {
+    let media = p.media()
+    let kept: Vec<Marked> = []
+    for i in p.looked..p.marked.len() {
+        let m = p.marked[i]
+        let node = p.doc.resolve(m.node) ?? continue
+        if !is_in_template(p.doc, node) && has_image(p, node, media) { choose_image(mut p, node, m, media) } else { kept.push(m) }
+    }
+    p.marked.truncate(p.looked)
+    for m in kept { p.marked.push(m) }
+    p.looked = p.marked.len()
+}
+
+priv fn has_image(p: Page, node: nt.base.NodeId, media: nt.css.Media) -> bool {
+    let .Some(c) = candidate_of(p, node, media) else { return false }
+    let .Some(full) = nt.net.Url.parse(c.url, .Some(p.base_url.clone())) else { return false }
+    p.images.find(p.images.key_of(full.href())) is .Some(row) && p.images.get(row).state == .Ready
+}
+
+/// Nothing loads inside a `template`, or in a document that a script made.
 priv fn is_in_template(doc: nt.dom.Doc, node: nt.base.NodeId) -> bool {
     let at = node
     while true {
         let up = doc.parent_or_host(at)
-        if up.is_none() { return false }
+        if up.is_none() { return doc.kind(at) == .Document && at != nt.dom.ROOT }
         if doc.kind(at) == .Fragment { return true }
         at = up
     }
@@ -93,12 +126,14 @@ priv fn is_in_template(doc: nt.dom.Doc, node: nt.base.NodeId) -> bool {
 priv fn sweep(mut images: nt.image.Images, doc: nt.dom.Doc, styles: nt.style.Styles) {
     let used: Vec<bool> = []
     for i in 1..styles.rare_count() {
-        let .Some(v) = styles.rare_row(i).get(nt.css.prop.BACKGROUND_IMAGE) else { continue }
-        for k in 0..layer_count(v) {
-            let .Some(address) = address_in(v, k) else { continue }
-            let .Some(row) = images.find(images.key_of(address)) else { continue }
-            while used.len() <= row.to_u64() { used.push(false) }
-            used[row.to_u64()] = true
+        for prop in WITH_IMAGES {
+            let .Some(v) = styles.rare_row(i).get(prop) else { continue }
+            for k in 0..layer_count(v) {
+                let .Some(address) = address_in(v, k, images.dpr) else { continue }
+                let .Some(row) = images.find(style_key(images, prop, address)) else { continue }
+                while used.len() <= row.to_u64() { used.push(false) }
+                used[row.to_u64()] = true
+            }
         }
     }
     images.sweep({ n => doc.resolve(n).is_some() }, { row => row.to_u64() < used.len() && used[row.to_u64()] })
@@ -106,10 +141,21 @@ priv fn sweep(mut images: nt.image.Images, doc: nt.dom.Doc, styles: nt.style.Sty
 
 priv fn layer_count(v: nt.css.Value) -> u64 { if v is .List { items, .. } { items.len() } else { 1 } }
 
+/// The properties of rare styles whose images are drawn.
+priv const WITH_IMAGES: [u16; 5] = [
+    nt.css.prop.BACKGROUND_IMAGE, nt.css.prop.MASK_IMAGE, nt.css.prop.BORDER_IMAGE_SOURCE, nt.css.prop.LIST_STYLE_IMAGE, nt.css.prop.CONTENT
+]
+
+priv fn style_key(images: nt.image.Images, prop: u16, address: view str) -> u64 {
+    if prop == nt.css.prop.MASK_IMAGE { images.mask_key(address) } else { images.key_of(address) }
+}
+
+priv fn layer(v: nt.css.Value, i: u64) -> view nt.css.Value { if v is .List { items, .. } { items[i] } else { v } }
+
 /// The URL of layer `i`, if it is one that loads something.
-priv fn address_in(v: nt.css.Value, i: u64) -> Option<view str> {
-    if v is .List { items, .. } { return if items[i] is .Url(a) && !a.is_empty() && !a.starts_with("#") { .Some(a) } else { .None } }
-    if v is .Url(a) && !a.is_empty() && !a.starts_with("#") { .Some(a) } else { .None }
+priv fn address_in(v: nt.css.Value, i: u64, dpr: f32) -> Option<view str> {
+    let c = nt.layout.chosen(layer(v, i), dpr)?
+    if c.image is .Url(a) && !a.is_empty() && !a.starts_with("#") { .Some(a) } else { .None }
 }
 
 /// Asks for the images that elements and styles turned out to need, and answers whether there were any.
@@ -122,6 +168,10 @@ pub fn Page.find_images(mut p: Page) -> bool needs { nt.text.Shaper } {
     if p.stale == .Style {
         // A frame will compute them. Before it, transitions would start between styles that never show.
         if p.ready == .Complete && p.moves() { return chose }
+        // Scripts may have changed sheets since.
+        flush_sheets(mut p)
+        // Nobody has asked for a picture or a size yet, and no style can name an image.
+        if !p.styles.can_show_images() { return chose }
         restyle(mut p)
     }
     find_backgrounds(mut p) || chose
@@ -136,29 +186,44 @@ priv fn find_backgrounds(mut p: Page) -> bool {
         p.seen_rare = 1
         p.seen_reused = 0
     }
-    let wanted: Vec<str> = []
+    let wanted: Vec<(u16, str)> = []
     let reuses = p.styles.rare_reuses()
     for i in p.seen_reused..reuses {
         let row = p.styles.rare_reuse(i)
-        if row < p.seen_rare { backgrounds_of(p.styles.rare_row(row), mut wanted) }
+        if row < p.seen_rare { images_of(p.styles.rare_row(row), p.images.dpr, mut wanted) }
     }
     p.seen_reused = reuses
-    for i in p.seen_rare..count { backgrounds_of(p.styles.rare_row(i), mut wanted) }
+    for i in p.seen_rare..count { images_of(p.styles.rare_row(i), p.images.dpr, mut wanted) }
     p.seen_rare = std.num.max(count, 1)
     let asked = false
-    for address in wanted {
-        let key = p.images.key_of(address)
+    let shapes = false
+    for (prop, address) in wanted {
+        let key = style_key(p.images, prop, address)
+        if prop == nt.css.prop.LIST_STYLE_IMAGE || prop == nt.css.prop.CONTENT { shapes = true }
         if p.images.find(key).is_some() { continue }
-        if ask_image(mut p, key, address, nt.base.NodeRef { node: nt.base.NodeId.none(), generation: 0 }) == 0 { break }
+        let node = nt.base.NodeRef { node: nt.base.NodeId.none(), generation: 0 }
+        if prop == nt.css.prop.MASK_IMAGE {
+            let row = p.images.add(key) ?? 0
+            if row == 0 { break }
+            let url = nt.net.Url.parse(address, .Some(p.base_url.clone())) ?? missing_url()
+            let ask = nt.net.Ask.get(url, .Image, p.net_owner, p.url)
+            ask.mode = .Cors
+            ask.credentials = .SameOrigin
+            let id = p.start(move ask)
+            p.pending.push(Pending { id, node, purpose: .Image, goal: .Image { row } })
+        } else if ask_image(mut p, key, address, node) == 0 { break }
         asked = true
     }
+    if shapes { p.images.shape_boxes = true }
     asked
 }
 
-priv fn backgrounds_of(row: nt.style.RareGroup, mut to: Vec<str>) {
-    let .Some(v) = row.get(nt.css.prop.BACKGROUND_IMAGE) else { return }
-    for k in 0..layer_count(v) {
-        if address_in(v, k) is .Some(a) { to.push(a.to_owned()) }
+priv fn images_of(row: nt.style.RareGroup, dpr: f32, mut to: Vec<(u16, str)>) {
+    for prop in WITH_IMAGES {
+        let .Some(v) = row.get(prop) else { continue }
+        for k in 0..layer_count(v) {
+            if address_in(v, k, dpr) is .Some(a) { to.push((prop, a.to_owned())) }
+        }
     }
 }
 
@@ -180,6 +245,8 @@ priv fn choose_image(mut p: Page, node: nt.base.NodeId, m: Marked, media: nt.css
     if choice is .Some(c) { is_empty = c.url.trim().is_empty() }
     let .Some(c) = move choice else {
         if had.is_some() { no_image(mut p, m.node) }
+        // Its text may stand for it.
+        if p.doc.attr(node, nt.base.names.ALT).is_some() || p.doc.attr(node, nt.base.names.TITLE).is_some() { p.images.need_icon(p.options.viewport.dpr) }
         return
     }
     if is_empty {
@@ -227,6 +294,10 @@ priv fn tell(mut p: Page, node: nt.base.NodeRef, ok: bool) {
 
 /// HTMLImageElement::SelectSourceURL.
 priv fn candidate_of(p: Page, node: nt.base.NodeId, media: nt.css.Media) -> Option<nt.image.Candidate> {
+    if p.doc.node(node).ns == .Svg {
+        let name = if p.doc.attr(node, nt.base.names.HREF).is_some() { nt.base.names.HREF } else { nt.base.names.XLINK_HREF }
+        return .Some(nt.image.Candidate { url: p.doc.attr(node, name)?.to_owned(), density: 1.0 })
+    }
     let parent = p.doc.node(node).parent
     if !parent.is_none() && p.doc.node(parent).name == nt.base.names.PICTURE && p.doc.node(parent).ns == .Html {
         let at = p.doc.node(parent).first
@@ -248,7 +319,7 @@ priv fn candidate_of(p: Page, node: nt.base.NodeId, media: nt.css.Media) -> Opti
 
 priv fn candidate_of_source(p: Page, node: nt.base.NodeId, media: nt.css.Media) -> Option<nt.image.Candidate> {
     let .Some(srcset) = p.doc.attr(node, nt.base.names.SRCSET) else { return .None }
-    if p.doc.attr(node, nt.base.names.TYPE) is .Some(kind) && !kind.is_empty() && !is_image_type(kind) { return .None }
+    if p.doc.attr(node, nt.base.names.TYPE) is .Some(kind) && !kind.is_empty() && !nt.image.is_image_type(kind) { return .None }
     if p.doc.attr(node, nt.base.names.MEDIA) is .Some(query) {
         if !nt.css.media_matches(query, nt.css.Span { start: 0, end: query.len().to_u32() }, media) { return .None }
     }
@@ -262,27 +333,15 @@ priv fn pick(p: Page, src: Option<view str>, srcset: view str, sizes: view str, 
     }
 }
 
-/// The types that Chromium decodes, whether or not this engine does, so that `picture` chooses alike.
-priv fn is_image_type(kind: view str) -> bool {
-    let essence = kind[0..kind.find(";") ?? kind.len()].trim()
-    for t in [
-        "image/png", "image/apng", "image/jpeg", "image/jpg", "image/pjpeg", "image/gif", "image/webp", "image/avif", "image/svg+xml"
-        "image/bmp", "image/x-ms-bmp", "image/x-xbitmap", "image/x-xbm", "image/x-icon", "image/vnd.microsoft.icon", "image/x-png"
-    ] {
-        if essence.eq_ignore_ascii_case(t) { return true }
-    }
-    false
-}
-
 /// The file of an image is here, or can't be had.
 priv fn image_arrived(mut p: Page, row: u32, move bytes: Vec<u8>, mime: view str, ok: bool, node: nt.base.NodeId) {
-    let waiting = p.images.arrived(row, move bytes, mime == "image/svg+xml", ok)
+    let key = p.key
+    let waiting = p.images.arrived(row, move bytes, mime == "image/svg+xml", ok, { file => nt.paint.svg_file_size(key, file) })
     let state = p.images.get(row).state
     if state == .Unsupported { p.ledger.note(.Media, .Visual, "image.format", node) }
-    // Chromium shows the `alt` text and an icon.
-    if state == .Broken && !waiting.is_empty() { p.ledger.note(.Layout, .Visual, "layout.image-fallback", node) }
-    // A background changes no sizes.
-    p.invalidate(.Paint)
+    if state == .Broken && !waiting.is_empty() { p.images.need_icon(p.options.viewport.dpr) }
+    // A background changes no sizes, but the marker of a list item and `content` are as large as theirs.
+    p.invalidate(if p.images.shape_boxes { .Layout } else { .Paint })
     for n in waiting {
         p.content_changed(n.node)
         // One that shows something else by now waits for that.
@@ -297,7 +356,7 @@ pub fn Page.send_images(mut p: Page) needs { nt.paint.Raster } {
     // Ids are used again, so what is gone goes first. Drawing that scripts recorded can still show them.
     if !gone.is_empty() { p.draw_canvases() }
     for id in gone { nt.paint.Raster.drop_image(id) }
-    for f in p.images.take_unsent() {
+    while p.images.take_unsent() is .Some(f) {
         // The header was sound, so a refusal means damage further on. Chromium draws nothing then either.
         let _ = nt.paint.Raster.put_image(f.id, f.bytes, f.orientation)
     }
@@ -307,4 +366,54 @@ pub fn Page.send_images(mut p: Page) needs { nt.paint.Raster } {
 pub fn Page.close_images(mut p: Page) needs { nt.paint.Raster } {
     p.drop_canvases()
     nt.paint.Raster.close_page(p.images.page)
+}
+
+/// What scripts can ask about the image of an element.
+pub struct ImageView {
+    /// Nothing more is about to load.
+    pub is_complete: bool
+    /// Natural size in CSS px, 0 without a usable image.
+    pub width: f64
+    pub height: f64
+    /// The URL that was chosen, `currentSrc`.
+    pub url: str
+}
+
+/// Looks at the choice that is due when the element has changed since the last one, because an image
+/// that the page already has is there at once.
+pub fn Page.image_of(p: Page, node: nt.base.NodeId) -> ImageView {
+    let r = p.doc.handle(node)
+    let shown = p.images.shown(r)
+    let is_marked = p.marked.any({ m => m.node == r })
+    let none = ImageView { is_complete: true, width: 0.0, height: 0.0, url: "" }
+    if is_in_template(p.doc, node) {
+        none.is_complete = candidate_of(p, node, p.media()).is_none()
+        return none
+    }
+    if shown.is_none() && !is_marked { return none }
+    let .Some(c) = candidate_of(p, node, p.media()) else { return none }
+    if c.url.trim().is_empty() { return none }
+    let full = nt.net.Url.parse(c.url, .Some(p.base_url.clone())) ?? missing_url()
+    let row = if is_marked { p.images.find(p.images.key_of(full.href())) ?? 0 } else if shown is .Some(s) { s.row } else { 0 }
+    let url = full.href()
+    if is_marked && (row == 0 || p.images.get(row).state == .Loading) {
+        // Until the new choice is made, the old image stays.
+        let (width, height) = if p.images.natural(r) is .Some(v) { concrete(v) } else { (0.0f64, 0.0f64) }
+        return ImageView { is_complete: false, width, height, url: "" }
+    }
+    let image = p.images.get(row)
+    let chosen = if !is_marked && shown is .Some(s) { s.density } else { c.density }
+    let density = if chosen > 0.0 { chosen } else { 1.0f32 }
+    let (width, height) = if image.state == .Ready { concrete(image.natural().at(density)) } else { (0.0f64, 0.0f64) }
+    ImageView { is_complete: image.state != .Loading, width, height, url: move url }
+}
+
+/// The size with the sides that an SVG file leaves out, as if it were shown in 300 x 150 px.
+/// SVGImage::ConcreteObjectSize.
+priv fn concrete(v: nt.image.Vector) -> (f64, f64) {
+    if v.width is .Some(w) && v.height is .Some(h) { return (w, h) }
+    if v.ratio <= 0.0 { return (v.width ?? 300.0, v.height ?? 150.0) }
+    if v.width is .Some(w) { return (w, w / v.ratio) }
+    if v.height is .Some(h) { return (h * v.ratio, h) }
+    if v.ratio > 2.0 { (300.0, 300.0 / v.ratio) } else { (150.0 * v.ratio, 150.0) }
 }

@@ -11,10 +11,6 @@ pub enum FragmentKind { Box, Inline, Line, Text, Image, Marker }
 pub struct Fragment {
     /// Relative to the parent fragment's border box.
     pub rect: nt.base.Rect
-    /// Union of everything below that paints, in this fragment's coordinates.
-    pub ink: nt.base.Rect
-    /// The padding box and everything below that can be scrolled to, as if nothing was scrolled.
-    pub scrollable: nt.base.Rect
     /// None for anonymous boxes and lines.
     pub node: nt.base.NodeId
     /// Which generated box of `node` this is, or `None` for the element's own.
@@ -28,12 +24,14 @@ pub struct Fragment {
     /// block, after its other children, so the order of fragments alone does not tell. 0 for lines.
     pub order: u32
     /// Row in the tree's text pieces, for `Text`. For a table, row in `Tree.tables` plus one, or 0
-    /// when it has none.
+    /// when it has none. For an image that `content` made, which of its images, from 1.
     pub text: u32
+    /// Row in `Tree.extents`, or 0 for a fragment that everything below stays within. See [[Tree.ink]].
+    pub extent: u32 = 0
     pub kind: FragmentKind
     /// Which borders and paddings this piece has: 1 top, 2 right, 4 bottom, 8 left. An inline box
     /// broken over lines has its left edge on the first piece only. Whole boxes have [[ALL_EDGES]].
-    /// May also have [[CUT_OFF]], [[ELLIPSIS]], [[CONTINUES]] or [[HIDDEN]].
+    /// May also have [[CUT_OFF]], [[ELLIPSIS]], [[CONTINUES]], [[CULLED]] or [[HIDDEN]].
     pub edges: u8
 }
 
@@ -44,6 +42,8 @@ pub const CUT_OFF: u8 = 16
 pub const ELLIPSIS: u8 = 32
 /// The text goes on where the fragment before it ended, in another font. Scripts see one rectangle.
 pub const CONTINUES: u8 = 64
+/// On an inline box: Blink makes no box for the element, and its content stands for it.
+pub const CULLED: u8 = 64
 /// Neither the box nor anything in it is painted or can be hit.
 /// Set on what `visibility: collapse` takes out of a table.
 pub const HIDDEN: u8 = 128
@@ -60,10 +60,14 @@ pub struct TextPiece {
     /// [[Fragment.order]] of the text that it follows, or 0 when that is not text.
     pub start: u32
     pub end: u32
+    /// Takes its room, but is not drawn while its web font loads.
+    pub waits: bool = false
 }
 
 pub struct Tree {
     pub fragments: Vec<Fragment>
+    /// Row 0 stands for none.
+    priv extents: Vec<Extent>
     pub pieces: Vec<TextPiece>
     pub glyphs: Vec<nt.text.Glyph>
     pub tables: Vec<TableFrame>
@@ -72,6 +76,8 @@ pub struct Tree {
     pub by_node: Vec<nt.base.FragmentId>
     /// The texts of `::first-letter` boxes, by text node. `by_node` has the rest of such a text.
     pub letters: Vec<LetterText>
+    /// The lines that `::first-line` gives a style of their own, in the order of the fragments.
+    pub first_lines: Vec<FirstLineBox>
     /// Margins of flex and grid items whose styles don't tell them, for `getComputedStyle`.
     pub margins: Vec<ItemMargins>
     /// Every scroll container in fragment order. The first is the page itself.
@@ -80,14 +86,93 @@ pub struct Tree {
     priv fixed: Vec<u32>
     /// Outermost first.
     priv stuck: Vec<Stuck>
+    /// By [[Fragment.order]], what comes first in the document. Empty when that tells it by itself.
+    pub ranks: Vec<u32>
+    /// Boxes that CSS anchors have a say about, in fragment order. See anchored.blood.
+    priv anchored: Vec<AnchoredBox>
+    /// Scrolling can change where these are, or whether they show.
+    pub follows_anchors: bool
+    /// Every `foreignObject`, in fragment order.
+    pub foreign: Vec<Foreign>
     /// Grid containers in fragment order, and what they point to. See grid/used.blood.
     pub grids: Vec<UsedGrid>
     pub track_ranges: Vec<UsedRange>
     pub track_sizes: Vec<nt.base.Lu>
+    /// Since the last painting. See changes.blood.
+    pub changes: Changes
+}
+
+/// How far a fragment reaches, where that isn't just its own box.
+@derive(Copy)
+struct Extent { ink: nt.base.Rect, scrollable: nt.base.Rect }
+
+/// The box of a fragment in its own coordinates.
+@inline priv fn own_box(f: Fragment) -> nt.base.Rect { nt.base.Rect { x: nt.base.Lu { raw: 0 }, y: nt.base.Lu { raw: 0 }, w: f.rect.w, h: f.rect.h } }
+
+@inline priv fn Tree.extent(t: Tree, i: u64) -> Extent {
+    let f = t.fragments[i]
+    if f.extent == 0 { Extent { ink: own_box(f), scrollable: own_box(f) } } else { t.extents[f.extent.to_u64()] }
+}
+
+/// Union of fragment `i` and everything below that paints, in the fragment's coordinates.
+@inline pub fn Tree.ink(t: Tree, i: u64) -> nt.base.Rect { t.extent(i).ink }
+/// The padding box of fragment `i` and everything below that can be scrolled to, as if nothing was
+/// scrolled. Of the first fragment it is the size of the whole page.
+@inline pub fn Tree.scrollable(t: Tree, i: u64) -> nt.base.Rect { t.extent(i).scrollable }
+pub fn Tree.set_ink(mut t: Tree, i: u64, ink: nt.base.Rect) { t.set_extent(i, Extent { ink, ..t.extent(i) }) }
+pub fn Tree.set_scrollable(mut t: Tree, i: u64, scrollable: nt.base.Rect) { t.set_extent(i, Extent { scrollable, ..t.extent(i) }) }
+
+fn Tree.set_extent(mut t: Tree, i: u64, e: Extent) {
+    let f = t.fragments[i]
+    if f.extent != 0 {
+        t.extents[f.extent.to_u64()] = e
+        return
+    }
+    let own = own_box(f)
+    if e.ink == own && e.scrollable == own { return }
+    if t.extents.is_empty() { t.extents.push(Extent { ink: own, scrollable: own }) }
+    t.fragments[i].extent = t.extents.len().to_u32()
+    t.extents.push(e)
+}
+
+/// A `foreignObject`: a child of the fragment of the outermost `svg` around it. Its corner is that of the
+/// `svg`, because only the drawing says where it is.
+@derive(Copy, Eq, Show)
+pub struct Foreign {
+    pub fragment: u32
+    /// What percentages in its attributes refer to.
+    pub view: nt.base.Size
+    /// From the coordinates that its attributes count in to the border box of the `svg`. The page fills it in when it looks at the drawing.
+    pub to_root: nt.svg.Affine
+}
+
+/// The entry of fragment `i` in [[Tree.foreign]].
+pub fn Tree.foreign_at(t: Tree, i: u64) -> Option<Foreign> {
+    let (lo, hi) = (0u64, t.foreign.len())
+    while lo < hi {
+        let middle = (lo + hi) / 2
+        if t.foreign[middle].fragment.to_u64() < i { lo = middle + 1 } else { hi = middle }
+    }
+    if lo < t.foreign.len() && t.foreign[lo].fragment.to_u64() == i { .Some(t.foreign[lo]) } else { .None }
 }
 
 @derive(Copy, Eq, Show)
 pub struct LetterText { pub node: nt.base.NodeId, pub fragment: u32 }
+
+/// What paints the background of a first line, in the line's coordinates.
+@derive(Copy, Eq, Show)
+pub struct FirstLineBox { pub fragment: u32, pub style: nt.base.StyleId, pub rect: nt.base.Rect }
+
+/// The box behind fragment `i`, if it is a first line with a style of its own.
+pub fn Tree.first_line_of(t: Tree, i: u64) -> Option<FirstLineBox> {
+    let lo: u64 = 0
+    let hi = t.first_lines.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if t.first_lines[mid].fragment.to_u64() < i { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < t.first_lines.len() && t.first_lines[lo].fragment.to_u64() == i { .Some(t.first_lines[lo]) } else { .None }
+}
 
 /// The margins of the element's own box, as layout used them.
 @derive(Copy, Eq, Show)

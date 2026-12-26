@@ -10,6 +10,7 @@ node harness/perf/perf.mjs --only campfire,many --runs 9      # some suites
 harness/perf/floor/run.sh                                     # what V8 and system fonts cost by themselves
 harness/perf/run-mac.sh                                       # all of it, for the numbers we quote
 harness/perf/race.sh out/nosferatab                           # in rounds, on a Mac that is busy or on battery
+node harness/perf/react.mjs chrome lightpanda ours=out/nosferatab   # a React table of 10,000 rows, with --memory: what it takes
 ```
 
 Only Apple silicon numbers count. Linux is for working on the suites.
@@ -29,6 +30,11 @@ Only Apple silicon numbers count. Linux is for working on the suites.
 | `steps` | Connect, open, navigate, evaluate, click, look up a style and close, each timed alone, median and 95th percentile | both, and the floor |
 | `video` | Change the page and wait until the screencast frame that shows it has arrived | Chromium |
 | `dom` | Building, walking, selecting and parsing 20,000 rows, and a loop without DOM, timed in the page | both |
+
+`react.mjs` stands apart from the suites. It adds, rerenders, changes, selects, reverses, filters and clears
+10,000 rows with production React, and gives React's time and the layout after it apart. In "add all rows",
+React's own search for the next sibling takes about 150 ms on an M1 Max in Chromium and in ours alike.
+Lightpanda has no layout.
 
 ## The floor
 
@@ -59,16 +65,22 @@ many pages share an isolate.
 ## Video
 
 ```sh
-node harness/perf/video.mjs --browser out/nosferatab                  # both parts, about 30 seconds
-node harness/perf/video.mjs --browser out/nosferatab --only memory    # or --only latency
+node harness/perf/video.mjs --browser out/nosferatab                  # all parts, about 40 seconds
+node harness/perf/video.mjs --browser out/nosferatab --only memory    # or latency, start
 ```
 
 - **Latency:** the time from sending a script that changes a color until the screencast frame that shows
   it has arrived, over `--remote-debugging-pipe`, as JPEG and as PNG. Chromium does the same unless
   `--no-chrome` is given. The `video` suite measures the same as PNG over a socket.
+- **Start:** what the first 20 actions of a recording take when they come right after each other, while the
+  encoder still starts, and the same without a recording.
 - **Memory:** the peak of one process while 5 seconds of page time pass with a change every 40 ms: with
   nothing drawn, after one screenshot, and while recording an MP4 file. Page time is virtual, so `Real ms`
   is what those 5 seconds took. Only macOS records in hardware, so only its figures count.
+
+## SVG charts
+
+[charts](charts/README.md) draws dashboards with Recharts, D3, visx and Highcharts and compares pictures, boxes, time and memory with Chromium.
 
 ## Cost on shared machines
 

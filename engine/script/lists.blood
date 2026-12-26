@@ -12,10 +12,16 @@ pub enum Filter {
     /// `getElementsByTagName`. HTML elements match `lower`, others `exact`.
     Tag { lower: nt.base.Atom, exact: nt.base.Atom }
     AllTags
+    /// `getElementsByTagNameNS`. `None` for `*`.
+    TagIn { uri: Option<str>, name: Option<nt.base.Atom> }
     /// Elements with all of these classes.
     Classes(Vec<nt.base.Atom>)
     /// `getElementsByName`.
     Named(str)
+    /// Elements that are this property of the document.
+    Exposed { name: str, atom: nt.base.Atom }
+    /// `a` with a `name`, for `document.anchors`.
+    Anchors
     /// HTML elements with one of these tags, for `document.forms` and its relatives.
     AnyOf(Vec<nt.base.Atom>)
     /// `a` and `area` with an `href`.
@@ -42,6 +48,12 @@ pub enum What {
     Tokens { owner: nt.base.NodeRef, attr: nt.base.Atom }
     Attrs { owner: nt.base.NodeRef }
     Attr { owner: nt.base.NodeRef, name: nt.base.Atom }
+    /// An attribute that no element has. Its name is spelled as on an HTML element.
+    LooseAttr { name: nt.base.Atom, value: str, document: nt.base.NodeRef }
+    /// `document.implementation`.
+    Implementation { owner: nt.base.NodeRef }
+    /// An object without state, such as a `DOMParser`.
+    Tool
     Data { owner: nt.base.NodeRef }
     /// `computed` is what `getComputedStyle` returned, otherwise the `style` attribute.
     Style { owner: nt.base.NodeRef, computed: bool, pseudo: str }
@@ -75,8 +87,10 @@ pub struct Objects {
     priv free: Vec<u32>
     /// Objects that must stay the same on every read, such as `el.classList`, by owner and kind.
     priv known: std.Map<u64, u32>
-    /// How many static lists hold a node. Such a node must not be freed.
-    priv pins: std.Map<u32, u32>
+    /// By node, how many static lists hold it. Such a node must not be freed.
+    priv pins: Vec<u32>
+    /// The sum of `pins`.
+    priv pinned: u64
     /// Detached trees without wrappers, to be freed between tasks.
     pub loose: Vec<nt.base.NodeRef>
     pub react: Option<React>
@@ -90,7 +104,7 @@ pub struct ObjectsSlot { priv inner: Box<Objects> }
 priv const OBJECTS_KEY: std.hot.BoxKey<ObjectsSlot> = std.hot.box_key<ObjectsSlot>()
 
 pub fn Objects.open() -> u64 {
-    let empty = Objects { rows: [row_of(.Free)], free: [], known: std.Map.new(), pins: std.Map.new(), loose: [], react: .None, dropped_paints: [] }
+    let empty = Objects { rows: [row_of(.Free)], free: [], known: std.Map.new(), pins: [], pinned: 0, loose: [], react: .None, dropped_paints: [] }
     std.hot.box_new_shared(ObjectsSlot { inner: Box.new(move empty) })
 }
 pub fn Objects.close(raw: u64) { let _ = std.hot.try_box_drop<ObjectsSlot>(raw) }
@@ -130,7 +144,11 @@ pub fn with_row<R>(c: Call, f: (mut Row) -> R from { f }) -> Option<R> {
 
 pub fn Objects.add(mut o: Objects, move what: What) -> u32 {
     if what is .Static { nodes } {
-        for r in nodes { o.pins.insert(r.node.raw, (o.pins.get(r.node.raw) ?? 0) + 1) }
+        for r in nodes {
+            while o.pins.len() <= r.node.at() { o.pins.push(0) }
+            o.pins[r.node.at()] += 1
+        }
+        o.pinned += nodes.len()
     }
     if (try o.free.pop()).ok() is .Some(id) {
         o.rows[id.to_u64()] = row_of(move what)
@@ -148,16 +166,58 @@ pub fn Objects.release(mut o: Objects, id: u32) {
     if old is .CanvasPaint { row } { o.dropped_paints.push(row) }
     if old is .Static { nodes } {
         for r in nodes {
-            let left = (o.pins.get(r.node.raw) ?? 1) - 1
-            if left == 0 { let _ = o.pins.remove(r.node.raw) } else { o.pins.insert(r.node.raw, left) }
+            o.pins[r.node.at()] -= 1
             o.loose.push(r)
         }
+        o.pinned -= nodes.len()
+        if o.pinned == 0 { o.pins = [] }
     }
     o.free.push(id)
+    if o.free.len() > 1024 && o.free.len() > o.rows.len() / 4 * 3 { cut_off(mut o) }
 }
 
-pub fn Objects.has_pins(o: Objects) -> bool { o.pins.len() > 0 }
-pub fn Objects.pins_node(o: Objects, n: nt.base.NodeId) -> bool { o.pins.contains(n.raw) }
+/// Gives back the room of objects at the end that are gone. Ids of the others stay.
+priv fn cut_off(mut o: Objects) {
+    let last = o.rows.len()
+    while last > 1 && o.rows[last - 1].what is .Free { last -= 1 }
+    // With an object at the very end this would look again at each release, and gain nothing.
+    if last > o.rows.len() / 2 { return }
+    o.rows.truncate(last)
+    nt.base.settle(mut o.rows)
+    o.free.retain({ id => id.to_u64() < last })
+    nt.base.settle(mut o.free)
+}
+
+/// How many objects JavaScript still holds, as far as V8 has told.
+pub fn Objects.count(o: Objects) -> u64 { o.rows.len() - 1 - o.free.len() }
+
+pub fn Objects.has_pins(o: Objects) -> bool { o.pinned > 0 }
+pub fn Objects.pins_node(o: Objects, n: nt.base.NodeId) -> bool { n.at() < o.pins.len() && o.pins[n.at()] > 0 }
+
+/// How far apart the keys of lists with a name in them are. Atoms are below it.
+priv const KEYS: u64 = 0x2000_0000
+
+/// Where [[known_key]] keeps an `Attr`.
+priv fn attr_key(name: nt.base.Atom) -> u64 { 7 * KEYS + name.raw.to_u64() }
+
+/// The object of an attribute that is about to go, if there is one, becomes `loose`.
+pub fn Objects.loosen_attr(mut o: Objects, owner: nt.base.NodeRef, name: nt.base.Atom, move loose: What) {
+    let key = owner.node.raw.to_u64() * 0x1_0000_0000 + attr_key(name)
+    let id = (o.known.get(key) ?? 0).to_u64()
+    if id == 0 || owner_of(o.rows[id].what) != owner { return }
+    let _ = o.known.remove(key)
+    o.rows[id].what = move loose
+}
+
+/// An `Attr` without an element is now `owner`'s.
+pub fn Objects.fasten_attr(mut o: Objects, id: u32, owner: nt.base.NodeRef, name: nt.base.Atom) {
+    o.rows[id.to_u64()].what = .Attr { owner, name }
+    o.known.insert(owner.node.raw.to_u64() * 0x1_0000_0000 + attr_key(name), id)
+}
+
+pub fn Row.set_attr_value(mut r: Row, move value: str) {
+    if r.what is .LooseAttr { name, document, .. } { r.what = .LooseAttr { name, value: move value, document } }
+}
 
 /// The key under which an object is found again, if it is one that must stay the same.
 priv fn known_key(row: What) -> Option<u64> {
@@ -170,11 +230,22 @@ priv fn known_key(row: What) -> Option<u64> {
             .SelectedOptions => (root, 8)
             .Controls => (root, 9)
             .Labels => (root, 10)
+            .Links => (root, 12)
+            .Anchors => (root, 13)
+            .AnyOf(tags) => (root, if tags.is_empty() { 14 } else { 5 * KEYS + tags[0].raw.to_u64() })
+            .ChildrenOf(tags) => (root, if tags.is_empty() { 15 } else { 4 * KEYS + tags[0].raw.to_u64() })
+            .AllTags => (root, 6 * KEYS)
+            // The exact name decides the lowercase one.
+            .Tag { exact, .. } => (root, 3 * KEYS + exact.raw.to_u64())
+            .Exposed { atom, .. } => (root, 2 * KEYS + atom.raw.to_u64())
+            .Classes(wanted) => if wanted.len() == 1 { (root, KEYS + wanted[0].raw.to_u64()) } else { return .None }
             _ => { return .None }
         }
         .Tokens { owner, attr } => (owner, 16 + attr.raw.to_u64())
         .Attrs { owner } => (owner, 4)
         .Data { owner } => (owner, 5)
+        .Implementation { owner } => (owner, 12)
+        .Attr { owner, name } => (owner, attr_key(name))
         .Validity { owner } => (owner, 11)
         .Style { owner, computed, .. } => if computed { return .None } else { (owner, 6) }
         .Context2d { owner } => (owner, 8)
@@ -195,6 +266,7 @@ priv fn owner_of(row: What) -> nt.base.NodeRef {
         .RuleStyle { rule } => nt.base.NodeRef { node: nt.base.NodeId { raw: rule }, generation: 0 }
         .Style { owner, .. } => owner
         .Attr { owner, .. } => owner
+        .Implementation { owner } => owner
         .Context2d { owner } => owner
         _ => nt.base.NodeRef { node: nt.base.NodeId.none(), generation: 0 }
     }
@@ -261,7 +333,11 @@ priv fn selects(p: nt.page.Page, filter: Filter, n: nt.base.NodeId) -> bool {
     if node.kind != .Element { return filter is .ChildNodes }
     match filter {
         .ChildNodes | .Children | .AllTags => true
-        .Tag { lower, exact } => node.name == (if node.ns == .Html { lower } else { exact })
+        .Tag { lower, exact } => {
+            let wanted = if node.ns == .Html { lower } else { exact }
+            if p.doc.spelling(n).prefix.is_none() { node.name == wanted } else { p.doc.qualified(p.names, n) == p.names.text(wanted) }
+        }
+        .TagIn { uri, name } => (name is .None || name == .Some(node.name)) && (uri is .None || p.doc.uri(p.names, n) == (uri ?? ""))
         .Classes(wanted) => {
             let have = p.doc.classes(n)
             for w in wanted { if !has_atom(have, w) { return false } }
@@ -269,6 +345,8 @@ priv fn selects(p: nt.page.Page, filter: Filter, n: nt.base.NodeId) -> bool {
         }
         .Named(name) => node.ns == .Html && p.doc.attr(n, nt.base.names.NAME) is .Some(v) && v == name
         .AnyOf(tags) | .ChildrenOf(tags) => is_html(p, n, tags)
+        .Exposed { name, .. } => is_document_name(p, n, name)
+        .Anchors => is_html(p, n, [nt.base.names.A]) && p.doc.attr(n, nt.base.names.NAME).is_some()
         .Links => is_html(p, n, [nt.base.names.A, nt.base.names.AREA]) && p.doc.attr(n, nt.base.names.HREF).is_some()
         .Options => is_html(p, n, [nt.base.names.OPTION])
         .TableRows | .SelectedOptions | .Controls | .Labels => false
@@ -294,9 +372,28 @@ priv fn add_table_rows(p: nt.page.Page, table: nt.base.NodeId, mut out: Vec<nt.b
     }
 }
 
+/// A name that every element in the collection has, and whether that is all it takes.
+priv fn shared_name(filter: Filter) -> Option<(nt.dom.NameKind, nt.base.Atom, bool)> {
+    match filter {
+        .Tag { lower, exact } if lower == exact => .Some((.Tag, exact, true))
+        .Classes(wanted) if wanted.len() > 0 => .Some((.Class, wanted[0], wanted.len() == 1))
+        .AnyOf(tags) if tags.len() == 1 => .Some((.Tag, tags[0], false))
+        _ => .None
+    }
+}
+
+/// What the document's version must still be for the collection to be right. Attributes have no say
+/// about children and tags.
+priv fn version_for(p: nt.page.Page, filter: Filter) -> u64 {
+    match filter {
+        .ChildNodes | .Children | .ChildrenOf(_) | .Tag { .. } | .AllTags | .AnyOf(_) | .TableRows | .Options => p.doc.shape_version()
+        _ => p.doc.version()
+    }
+}
+
 /// Brings a live collection's nodes up to date. Costs nothing while the document stays the same.
-priv fn refresh(p: nt.page.Page, mut row: Row) {
-    let now = p.doc.version()
+priv fn refresh(mut p: nt.page.Page, mut row: Row) {
+    let now = if row.what is .Live { root: _, filter } { version_for(p, filter) } else { return }
     if row.version == now { return }
     if row.what is .Live { root, filter } {
         row.version = now
@@ -309,6 +406,13 @@ priv fn refresh(p: nt.page.Page, mut row: Row) {
             if filter is .SelectedOptions { row.version = std.u64.MAX }
             return
         }
+        if shared_name(filter) is .Some((kind, name, is_all)) {
+            if p.doc.below(kind, name, top) is .Some(all) {
+                for n in all { row.nodes.push(n) }
+                if !is_all { row.nodes.retain({ n => selects(p, filter, n) }) }
+                return
+            }
+        }
         let only_children = filter is .ChildNodes | .Children | .ChildrenOf(_)
         let at = p.doc.node(top).first
         while !at.is_none() {
@@ -319,8 +423,8 @@ priv fn refresh(p: nt.page.Page, mut row: Row) {
 }
 
 /// How many nodes a list has.
-priv fn list_len(p: nt.page.Page, mut row: Row) -> u64 {
-    refresh(p, mut row)
+priv fn list_len(mut p: nt.page.Page, mut row: Row) -> u64 {
+    refresh(mut p, mut row)
     match row.what {
         .Live { .. } => row.nodes.len()
         .Static { nodes } => nodes.len()
@@ -328,16 +432,16 @@ priv fn list_len(p: nt.page.Page, mut row: Row) -> u64 {
     }
 }
 
-priv fn list_at(p: nt.page.Page, mut row: Row, i: u64) -> nt.base.NodeId {
+priv fn list_at(mut p: nt.page.Page, mut row: Row, i: u64) -> nt.base.NodeId {
     let none = nt.base.NodeId.none()
     // `childNodes[0]` in a loop that empties the parent must not list all children each time.
     if row.what is .Live { root, filter } {
-        if i == 0 && row.version != p.doc.version() && filter is .ChildNodes | .Children {
+        if i == 0 && row.version != p.doc.shape_version() && filter is .ChildNodes | .Children {
             let .Some(top) = p.doc.resolve(root) else { return none }
             return if filter is .ChildNodes { p.doc.node(top).first } else { element_child(p, top, true) }
         }
     }
-    refresh(p, mut row)
+    refresh(mut p, mut row)
     match row.what {
         .Live { .. } => if i < row.nodes.len() { row.nodes[i] } else { none }
         .Static { nodes } => if i < nodes.len() { p.doc.resolve(nodes[i]) ?? none } else { none }

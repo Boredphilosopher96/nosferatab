@@ -8,10 +8,8 @@ priv extern service LoopSym {
 
 @c_fn("nt_v8_loop_host")
 pub fn loop_host(call: Call, args: [nt.script.Arg], bytes: [u8]) -> i32 needs { Native } {
-    let hosts = nt.script.Hosts { raw: call.user }
-    let .Some(host) = hosts.find(call.group) else { return 1 }
     provide { V8(call.runtime), std.sys.MemFs, std.sys.Clock.Test, nt.net.Fetcher.None, nt.text.Shaper.Boxes, nt.paint.Raster.Plain } {
-        let c = nt.script.Call { host, world: nt.script.World { raw: call.world }, op: call.op, this: call.this }
+        let c = nt.script.Call { host: call.host, world: nt.script.World { raw: call.world }, op: call.op, this: call.this }
         nt.script.host_call(c, args, std.text.from_utf8_slice(bytes) ?? "")
     }
     1
@@ -42,7 +40,7 @@ priv fn run_page(files: [(str, str)]) -> (str, Vec<str>) needs { Native, LoopSym
             let _ = nt.script.run_until(h, limit, { _ => false })
             got = eval(nt.script.World { raw: 0 }, "log")
             for p in h.realm({ mut r => [p.message.clone() for p in r.problems] }) ?? [] { problems.push(p.clone()) }
-            h.close(hosts)
+            h.close()
             assert rt.roots() == 0
             rt.close()
         }
@@ -124,6 +122,16 @@ test "errors and rejections reach the window once" {
     }
 }
 
+test "what V8 compiles on other threads arrives" {
+    provide { Native, LoopSym } {
+        let (log, problems) = run_page([
+            ("page.html", "<script>log = []; const code = new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,2,1,0,7,5,1,1,97,0,0,10,6,1,4,0,65,42,11]); Promise.all([WebAssembly.compile(code).then(m => new WebAssembly.Instance(m).exports.a()), WebAssembly.instantiate(code).then(r => r.instance.exports.a()), WebAssembly.compile(new Uint8Array([1])).catch(e => e.name)]).then(all => log.push(...all))</script>")
+        ])
+        assert log == "[42,42,\"CompileError\"]"
+        assert problems == []
+    }
+}
+
 test "document.open, write and close make a new document after load" {
     provide { Native, LoopSym } {
         let (log, problems) = run_page([
@@ -136,7 +144,8 @@ test "document.open, write and close make a new document after load" {
 }
 
 /// Runs each script on one page in virtual time, with a limit in ms, and answers what each gave.
-priv fn limited(limit: u32, scripts: [str]) -> (Vec<str>, Vec<str>) needs { Native, LoopSym } {
+/// `heap` is in bytes, and 0 is what a page usually has.
+priv fn limited(limit: u32, scripts: [str], heap: u64 = 0) -> (Vec<str>, Vec<str>) needs { Native, LoopSym } {
     let out: Vec<str> = []
     let problems: Vec<str> = []
     provide { std.sys.MemFs, std.sys.Clock.Test, nt.text.Shaper.Boxes, nt.net.Fetcher.None } {
@@ -145,7 +154,7 @@ priv fn limited(limit: u32, scripts: [str]) -> (Vec<str>, Vec<str>) needs { Nati
         let page = nt.page.Page.new(std.crypto.SipKey.from_bytes([5; 16]), nt.page.Options { viewport: nt.layout.Viewport { size, dpr: 1.0 }, virtual_time: true })
         let table = nt.script.interface_table(page.names)
         let hosts = nt.script.Hosts.open()
-        let rt = Runtime.open(LoopSym.host(), hosts.raw, 0)
+        let rt = Runtime.open(LoopSym.host(), hosts.raw, heap)
         provide { V8(rt) } {
             nt.script.Js.install(table)
             nt.script.Js.limit(limit)
@@ -161,7 +170,7 @@ priv fn limited(limit: u32, scripts: [str]) -> (Vec<str>, Vec<str>) needs { Nati
                 let _ = nt.script.run_until(h, until, { _ => false })
             }
             for p in h.realm({ mut r => [p.message.clone() for p in r.problems] }) ?? [] { problems.push(p.clone()) }
-            h.close(hosts)
+            h.close()
             assert rt.roots() == 0
         }
         rt.close()
@@ -188,6 +197,34 @@ test "a script that waits for time to pass ends, at the same time on every run" 
         assert once == again
         assert once == ["70", "70", "70", "0", "0", "[500,500]", "0"]
         assert problems.is_empty()
+    }
+}
+
+test "the engine's own tasks run between those of the page" {
+    provide { Native, LoopSym } {
+        // V8 calls the registry from such a task, some collections later.
+        let (got, _) = limited(15_000, [
+            "gone = 0; registry = new FinalizationRegistry(() => gone++); (() => registry.register({}, 1))(); 1"
+            "for (let i = 0; i < 40; i++) keep = Array.from({ length: 1e5 }, (_, i) => ({ i })); 2"
+            "gone"
+        ], 64 << 20)
+        assert got == ["1", "2", "1"]
+    }
+}
+
+test "a script that fills the memory is stopped, and the page goes on" {
+    provide { Native, LoopSym } {
+        let fill = "for (;;) all.push([all.length, { a: 1.5 }])"
+        let (got, problems) = limited(15_000, [
+            "all = []; $fill"
+            "all.length > 5000"
+            "all = 0; 2"
+            "all = []; $fill"
+            "all = 0; 'x'.repeat(10).length"
+        ], 64 << 20)
+        assert got == ["nothing", "true", "2", "nothing", "10"]
+        assert problems.len() == 2
+        for p in problems { assert p.starts_with("script needed more memory than a page can have and was stopped, at app.js:1:") }
     }
 }
 

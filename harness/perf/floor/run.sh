@@ -13,9 +13,9 @@ sha256() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum 
 lib=$cache/$(locked v8-lib 3)
 out=${HARNESS_CACHE:-$root/harness/.cache}/floor/$(locked v8-lib 3 | cut -c1-12)
 mkdir -p "$cache" "$out"
-# rusty_v8 has a build with compressed pointers, and the headers must be told.
-layout=()
-case $(locked v8-lib 4) in *ptrcomp*) layout=(-DV8_COMPRESS_POINTERS -DV8_31BIT_SMIS_ON_64BIT_ARCH); echo "V8 with compressed pointers" ;; esac
+# The headers must be told how the library was built, as in native/deps/build.sh.
+layout=(-DV8_COMPRESS_POINTERS -DV8_COMPRESS_POINTERS_IN_SHARED_CAGE -DV8_31BIT_SMIS_ON_64BIT_ARCH -DV8_ENABLE_SANDBOX
+  -DV8_ARRAY_BUFFER_INTERNAL_FIELD_COUNT=0 -DV8_ARRAY_BUFFER_VIEW_INTERNAL_FIELD_COUNT=0 -DV8_PROMISE_INTERNAL_FIELD_COUNT=0)
 if [ ! -f "$lib" ]; then
   curl -fsSL --retry 4 -o "$lib.part" "$(locked v8-lib 4)"
   [ "$(sha256 "$lib.part")" = "$(locked v8-lib 3)" ] || { echo "checksum mismatch for V8" >&2; exit 1; }
@@ -35,7 +35,7 @@ if [ ! -x "$out/v8" ] || [ -n "$(find "$here" -name '*.cc' -newer "$out/v8" -o -
   if [ $os = macos ]; then loose=(-Wl,-dead_strip -Wl,-undefined,dynamic_lookup -framework CoreFoundation)
   else loose=(-no-pie -Wl,--gc-sections -Wl,--unresolved-symbols=ignore-all -lpthread -ldl); fi
   for program in pages v8; do
-    clang++ -std=c++20 -O2 -fno-rtti -fno-exceptions ${layout[@]+"${layout[@]}"} -isystem "$headers/include" "$here/$program.cc" "$out/libv8.a" "${loose[@]}" -o "$out/$program"
+    clang++ -std=c++20 -O2 -fno-rtti -fno-exceptions "${layout[@]}" -isystem "$headers/include" "$here/$program.cc" "$out/libv8.a" "${loose[@]}" -o "$out/$program"
   done
   rm "$out/libv8.a"
 fi

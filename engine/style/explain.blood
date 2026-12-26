@@ -67,6 +67,16 @@ pub fn Styles.style_of(
     let above = Above { parent: INITIAL, after: INITIAL, blockify: false, is_root: true }
     s.motion.quiet = true
     defer { s.motion.quiet = false }
+    if pseudo is .Other { kind, arg } {
+        s.engine.asked = kind
+        s.engine.asked_arg = arg
+    }
+    defer { s.engine.asked = .None }
+    let is_light = is_highlight(s.engine.asked)
+    // The highlight of the ancestors, which a highlight inherits from rather than from its element.
+    let light: Option<nt.base.StyleId> = .None
+    // Whether that has a color of its own, and not that of its element.
+    let colored = false
     let way: Between = .Nothing
     let i = path.len()
     while i > 0 {
@@ -74,19 +84,44 @@ pub fn Styles.style_of(
         let n = path[i]
         let id = s.of(n)
         // What the page has already is right, apart from what is not displayed.
-        if i == 0 || id == HIDDEN { id = s.resolve_element(mut m, ancestors, doc, names, mut ledger, n, s.above_child(doc, way, above, n)).id }
+        if i == 0 || id == HIDDEN || is_light { id = s.resolve_element(mut m, ancestors, doc, names, mut ledger, n, s.above_child(doc, way, above, n)).id }
         let display = s.box_of(id).display
+        if is_light && (i == 0 || s.engine.has_match(s.engine.asked)) {
+            s.drop_unmet(doc, names, n, true)
+            collect_sources(mut s.engine, s.engine.asked, 0, 0)
+            let who = Who { node: n, tag: nt.base.Atom.none(), pseudo: s.engine.asked }
+            let up = light
+            loop {
+                let parent = s.highlight_parent(id, up, colored)
+                light = .Some(compute_new(mut s, doc, names, mut ledger, who, Above { parent, after: parent, blockify: false, is_root: false }, .None, .None))
+                let sets = s.engine.color_set(colored)
+                // `currentcolor` is the color of the element, whatever the highlight above has.
+                let again = colored && !sets
+                colored = sets
+                if !again { break }
+            }
+            if i == 0 { return light ?? HIDDEN }
+        }
         if i == 0 {
             if pseudo == .None { return id }
-            let blockify = if display == .Contents { above.blockify } else { s.box_of(id).holds_items() }
+            let blockify = if pseudo == .FirstLetter { false } else if display == .Contents { above.blockify } else { s.box_of(id).holds_items() }
             let css = match pseudo {
                 .Before => nt.css.Pseudo.Before
                 .After => nt.css.Pseudo.After
                 .Marker => nt.css.Pseudo.Marker
                 .FirstLetter => nt.css.Pseudo.FirstLetter
+                .FirstLine => nt.css.Pseudo.FirstLine
+                .Backdrop => nt.css.Pseudo.Backdrop
+                .DetailsContent => nt.css.Pseudo.DetailsContent
+                .Other { kind, .. } => kind
                 _ => nt.css.Pseudo.Placeholder
             }
-            s.drop_unmet(doc, node, true)
+            s.drop_unmet(doc, names, node, true)
+            if stands_alone(doc, node, css) { s.engine.matched.clear() }
+            let inner = Above { parent: id, after: id, blockify, is_root: false }
+            if pseudo == .DetailsContent && doc.is_html(node, nt.base.names.DETAILS) {
+                return s.resolve_details(doc, names, mut ledger, node, pseudo, inner)
+            }
             collect_sources(mut s.engine, css, 0, 0)
             return compute(mut s, doc, names, mut ledger, Who { node, tag: nt.base.Atom.none(), pseudo: css }, Above { parent: id, after: id, blockify, is_root: false }).id
         }
@@ -97,11 +132,36 @@ pub fn Styles.style_of(
     HIDDEN
 }
 
+/// Whether the pseudo-element is one inside a control, and `node` is no such control. No rule matches it then.
+priv fn stands_alone(doc: nt.dom.Doc, node: nt.base.NodeId, p: nt.css.Pseudo) -> bool {
+    let tag = doc.node(node).name
+    match p {
+        .FileSelectorButton => tag != nt.base.names.INPUT || !std.text.eq_ignore_ascii_case(doc.attr(node, nt.base.names.TYPE) ?? "", "file")
+        .DetailsContent => tag != nt.base.names.DETAILS
+        .Picker => tag != nt.base.names.SELECT
+        .Placeholder => !has_hint(doc, node)
+        .PermissionIcon => true
+        _ => false
+    }
+}
+
+/// Whether the element shows a box of its own, in which nothing of the page has its place.
+pub fn is_control(doc: nt.dom.Doc, node: nt.base.NodeId) -> bool {
+    let tag = doc.node(node).name
+    tag == nt.base.names.INPUT || tag == nt.base.names.TEXTAREA || tag == nt.base.names.SELECT || tag == nt.base.names.OPTION
+}
+
+priv fn has_hint(doc: nt.dom.Doc, node: nt.base.NodeId) -> bool {
+    let tag = doc.node(node).name
+    (tag == nt.base.names.INPUT || tag == nt.base.names.TEXTAREA) && (doc.attr(node, nt.base.names.PLACEHOLDER) ?? "").len() != 0
+}
+
 /// An answer of [[Styles.style_of]]. Whoever reads one property of an element reads more of them.
 @derive(Copy)
 priv struct Asked { node: nt.base.NodeId, pseudo: Pseudo, style: nt.base.StyleId }
 
-fn Styles.ask(
+/// The style that [[Styles.value]] reads.
+pub fn Styles.ask(
     mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, states: view nt.css.States, node: nt.base.NodeId, pseudo: Pseudo
 ) -> nt.base.StyleId needs { nt.text.Shaper } {
     if s.asked is .Some(a) && a.node == node && a.pseudo == pseudo { return a.style }
@@ -138,14 +198,26 @@ pub fn Styles.value(
 ) -> str needs { nt.text.Shaper } {
     let id = s.of(node)
     if id == HIDDEN && (!doc.is_within_host(node, nt.dom.ROOT) || s.is_unseen(doc, node)) { return "" }
-    if pseudo != .None || id == HIDDEN { id = s.ask(doc, names, states, node, pseudo) }
+    // A block that comes first in another shows the first line of that one.
+    let shown = pseudo == .FirstLetter && !is_control(doc, node) || pseudo == .FirstLine && has_first_letter(s.box_of(id).display)
+    if shown && id != HIDDEN && s.pseudo_of(node, pseudo) is .Some(own) { id = own }
+    else if pseudo != .None || id == HIDDEN { id = s.ask(doc, names, states, node, pseudo) }
     if property.starts_with("--") {
         let .Some(name) = names.find(property) else { return "" }
         let .Some(row) = s.engine.vars.row(s.style(id).vars).get(name) else { return "" }
         return s.engine.texts.row(row).trim().clone()
     }
     let out = ""
-    if nt.css.prop_find(property) is .Some(p) { s.write_computed(id, p, mut out) }
+    if nt.css.prop_find(property) is .Some(p) {
+        if pseudo == .None { s.write_computed_for(doc, node, id, p, mut out) } else { s.write_computed(id, p, mut out) }
+    }
+    // The element in the field has these from its own style attribute.
+    if pseudo == .Placeholder && has_hint(doc, node) {
+        if property == "display" { return "block" }
+        if property == "unicode-bidi" { return "isolate" }
+    }
+    // These are only there with some content. ComputedStyleUtils::ValueForContentData.
+    if property == "content" && out == "normal" && pseudo is .Before | .After | .Other { kind: .Checkmark | .PickerIcon | .InterestButton, .. } { return "none" }
     out
 }
 
@@ -155,6 +227,15 @@ pub fn Styles.matched_rules(
     mut s: Styles, doc: nt.dom.Doc, mut names: nt.base.Atoms, states: view nt.css.States, node: nt.base.NodeId, pseudo: Pseudo
 ) -> Vec<MatchedRule> needs { nt.text.Shaper } {
     let out: Vec<MatchedRule> = []
+    // A shape says all of its attributes here.
+    let before = if node.at() < s.tracking.nodes.len() { s.tracking.nodes[node.at()] } else { CLEAN }
+    if !before.is_whole {
+        let text = ""
+        push_hints(doc, node, true, mut text)
+        s.tracking.nodes[node.at()].hints = s.engine.add_block(text, mut names, true)
+        s.tracking.nodes[node.at()].is_whole = true
+    }
+    defer { if !before.is_whole { s.tracking.nodes[node.at()] = before } }
     let id = s.style_of(doc, names, states, node, pseudo)
     let mode = mode_of(s.computed(id))
     let rtl = s.text_of(id).rtl
@@ -165,7 +246,7 @@ pub fn Styles.matched_rules(
         let source = s.engine.cascade.sources[si]
         if source.entry is .Some(e) { out.push(explain_rule(s.engine, names, source, si.to_u32(), e, mode, rtl)) } else {
             let text = ""
-            if !source.inline { push_hints(doc, node, mut text) } else if doc.attr(node, nt.base.names.STYLE) is .Some(t) { text.push(t) }
+            if !source.inline { push_hints(doc, node, true, mut text) } else if doc.attr(node, nt.base.names.STYLE) is .Some(t) { text.push(t) }
             let parsed = nt.css.Block.parse(mut names, text)
             out.push(MatchedRule {
                 origin: if source.inline { .StyleAttribute } else { .Attributes }, selector: "", within: [], owner: node, url: "", line: 1, column: 1
@@ -211,12 +292,22 @@ priv fn explain_decls(
 ) -> Vec<Declared> {
     let out: Vec<Declared> = []
     let items = e.blocks[source.block.to_u64()].items.view_of()[source.from.to_u64()..source.to.to_u64()]
+    let is_set = e.blocks[source.block.to_u64()].is_set
     let at: u64 = 0
     for i in 0..decls.len() {
         let d = decls[i]
         let won: Vec<nt.css.PropId> = []
         let lost: Vec<nt.css.PropId> = []
-        while at < items.len() && items[at].decl == first + i.to_u32() {
+        // What a script holds is not in the order of the text, which can also have shorthands for it.
+        if is_set {
+            for k in 0..items.len() {
+                if d.is_custom() { if !(items[k].set is .Custom { name, .. } && name == d.name) { continue } }
+                else if items[k].prop != d.prop && !covers(d.prop, items[k].prop) { continue }
+                let prop = items[k].prop.to_physical(mode, rtl)
+                if e.cascade.is_winner(items[k], si, source.from + k.to_u32(), mode, rtl) { won.push(prop) } else { lost.push(prop) }
+            }
+        }
+        while !is_set && at < items.len() && items[at].decl == first + i.to_u32() {
             let prop = items[at].prop.to_physical(mode, rtl)
             if e.cascade.is_winner(items[at], si, source.from + at.to_u32(), mode, rtl) { won.push(prop) } else { lost.push(prop) }
             at += 1

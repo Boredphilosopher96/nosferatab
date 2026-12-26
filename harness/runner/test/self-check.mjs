@@ -9,12 +9,9 @@ import { HARNESS, OUT } from '../lib/paths.mjs';
 import { detail } from '../lib/report.mjs';
 
 const adapter = path.join(HARNESS, 'runner', 'bin', 'chromium-capture.mjs');
-const driver = path.join(HARNESS, 'runner', 'bin', 'drive.mjs');
-const suite = (name, options = '') => {
-  const command = `"${process.execPath}" "${adapter}"${options}`;
+const suite = (name, command) => {
   const out = path.join(OUT, name);
-  const { status } = spawnSync(process.execPath, [path.join(HARNESS, 'runner', 'bin', 'harness.mjs'), 'run', '--browser', command,
-    '--driver', `"${process.execPath}" "${driver}" chromium${options}`, '--out', out],
+  const { status } = spawnSync(process.execPath, [path.join(HARNESS, 'runner', 'bin', 'harness.mjs'), 'run', '--browser', command, '--out', out],
     { stdio: ['ignore', 'ignore', 'inherit'] });
   const report = JSON.parse(fs.readFileSync(path.join(out, 'report.json'), 'utf8'));
   console.log(`${name}: ${report.summary.passed}/${report.summary.total} match, exit code ${status}`);
@@ -22,11 +19,11 @@ const suite = (name, options = '') => {
 };
 const failed = (report) => report.cases.filter((r) => r.status !== 'pass').map((r) => `${r.id}: ${detail(r)}`).join('\n');
 
-const same = suite('self');
+const same = suite('self', `"${process.execPath}" "${adapter}"`);
 assert.equal(failed(same.report), '', 'Chromium does not match its own references');
 assert.equal(same.status, 0);
 
-const altered = suite('altered', ` --inject-css "${path.join(HARNESS, 'runner', 'test', 'altered.css')}"`);
+const altered = suite('altered', `"${process.execPath}" "${adapter}" --inject-css "${path.join(HARNESS, 'runner', 'test', 'altered.css')}"`);
 assert.equal(altered.status, 1);
 assert.equal(altered.report.summary.errors, 0);
 assert.equal(altered.report.summary.passed, 0, 'an altered page passed');

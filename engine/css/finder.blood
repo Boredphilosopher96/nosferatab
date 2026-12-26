@@ -1,0 +1,331 @@
+/// `querySelector()` and its relatives, after Blink's selector_query.cc. Like that, it keeps parsed
+/// selectors, which no change can make wrong. It never keeps what it found. A query walks the document,
+/// or once its names were asked for before, starts from the lists of [[nt.dom.Index]].
+namespace nt.css
+
+@derive(Copy, Eq)
+priv struct Need { kind: nt.dom.NameKind, name: nt.base.Atom }
+
+/// A name that some ancestor of the subject must have.
+priv struct Above { selector: u32, need: Need }
+
+priv struct Question {
+    text: str
+    quirks: bool
+    keeps_case: bool
+    query: Query
+    /// The names whose lists can help, once each: those of the subjects and of their ancestors.
+    needs: Vec<Need>
+    above: Vec<Above>
+    /// How many foreign names of the document were compared with `needs`.
+    seen_tags: u64
+    seen_attrs: u64
+    /// Some foreign name differs from one of `needs` only in case, so that lists miss elements.
+    has_twin: bool
+    /// In quirks mode the classes and ids of the selectors, and how many of all names were compared
+    /// with them.
+    folded: Vec<nt.base.Atom>
+    seen_names: u64
+    /// Some name differs from one of `folded` only in case. Until then quirks mode makes no difference.
+    is_folding: bool
+}
+
+priv const SLOTS: u64 = 64
+/// The first match is often near, so look at this many nodes before anything clever.
+priv const NEAR: u64 = 64
+/// More names than this in one query are not worth watching.
+priv const MAX_NEEDS: u64 = 12
+
+pub struct Finder {
+    /// By the hash of a text, one more than its row in `asked`, or 0. Empty until the first query.
+    priv rows: Vec<u8>
+    priv asked: Vec<Question>
+    /// What the last question found.
+    pub found: Vec<nt.base.NodeId>
+    /// Whether the last question was too costly to answer. See [[Matcher.gave_up]].
+    pub gave_up: bool
+}
+
+pub fn Finder.new() -> Finder { Finder { rows: [], asked: [], found: [], gave_up: false } }
+
+@overflow(wrap) priv fn slot_of(text: view str) -> u64 {
+    let h: u32 = 0x811c9dc5
+    for i in 0..text.len() { h = (h ^ text.byte(i).to_u32()) * 0x01000193 }
+    ((h ^ h >> 15) & 63).to_u64()
+}
+
+/// The place where the parsed selectors are, for the calls below. `None` for text that is no
+/// selector list.
+pub fn Finder.parse(mut f: Finder, mut names: nt.base.Atoms, text: view str, quirks: bool) -> Option<u64> {
+    f.parse_for(mut names, text, Options { quirks })
+}
+
+pub fn Finder.parse_for(mut f: Finder, mut names: nt.base.Atoms, text: view str, options: Options) -> Option<u64> {
+    let slot = slot_of(text)
+    if f.rows.len() == 0 { f.rows = Vec.filled(SLOTS, 0u8) }
+    let row = f.rows[slot].to_u64()
+    if row != 0 && f.asked[row - 1].quirks == options.quirks && f.asked[row - 1].keeps_case == options.keeps_case && f.asked[row - 1].text == text { return .Some(row - 1) }
+    let .Some(q) = Query.parse_for(mut names, text, options) else { return .None }
+    let new = question_of(move q, text, options)
+    if row == 0 {
+        f.asked.push(move new)
+        f.rows[slot] = f.asked.len().to_u8()
+        return .Some(f.asked.len() - 1)
+    }
+    f.asked[row - 1] = move new
+    .Some(row - 1)
+}
+
+priv fn question_of(move query: Query, text: view str, options: Options) -> Question {
+    let needs: Vec<Need> = []
+    let above: Vec<Above> = []
+    for i in query.list.from..query.list.to {
+        let x = query.set.complexes[i.to_u64()]
+        if need_of(x.key) is .Some(need) { if !needs.contains(need) { needs.push(need) } }
+        for at in x.from.to_u64()..x.to.to_u64() {
+            let s = query.set.simples[at]
+            if s.flags & LAST == 0 || s.comb != .Descendant && s.comb != .Child { continue }
+            if need_of(compound_key(query.set, at + 1)) is .Some(need) {
+                above.push(Above { selector: i, need })
+                if !needs.contains(need) { needs.push(need) }
+            }
+        }
+    }
+    let class_names = [s.name for s in query.set.simples if s.kind == .Class || s.kind == .Id]
+    Question {
+        text: text.to_owned(), quirks: options.quirks, keeps_case: options.keeps_case, query: move query, needs: move needs, above: move above, seen_tags: 0, seen_attrs: 0
+        has_twin: false, folded: if options.quirks { class_names } else { [] }, seen_names: 0, is_folding: false
+    }
+}
+
+priv fn need_of(k: Key) -> Option<Need> {
+    match k.kind {
+        .Universal => .None
+        .Tag => .Some(Need { kind: .Tag, name: k.name })
+        .Id => .Some(Need { kind: .Id, name: k.name })
+        .Class => .Some(Need { kind: .Class, name: k.name })
+        .Attr => .Some(Need { kind: .Attr, name: k.name })
+    }
+}
+
+/// Looks for names of foreign elements that lists keep apart from those in the query, while selectors
+/// don't.
+priv fn Question.compare(mut a: Question, doc: nt.dom.Doc, names: nt.base.Atoms) {
+    let tags = doc.foreign_tags()
+    let attrs = doc.foreign_attrs()
+    if tags.len() > nt.dom.MAX_FOREIGN || attrs.len() > nt.dom.MAX_FOREIGN { a.has_twin = true }
+    for n in a.needs {
+        if n.kind == .Tag { for i in a.seen_tags..tags.len() { if is_twin(names, n.name, tags[i]) { a.has_twin = true } } }
+        if n.kind == .Attr { for i in a.seen_attrs..attrs.len() { if is_twin(names, n.name, attrs[i]) { a.has_twin = true } } }
+    }
+    a.seen_tags = tags.len()
+    a.seen_attrs = attrs.len()
+}
+
+/// Whether classes and ids have to be compared as text, because quirks mode ignores their case and there
+/// are names that this makes the same.
+priv fn Question.folds(mut a: Question, names: nt.base.Atoms) -> bool {
+    if !a.quirks || a.is_folding { return a.quirks }
+    for i in a.seen_names..names.len() {
+        let other = nt.base.Atom { raw: i.to_u32() }
+        for n in a.folded { if is_twin(names, n, other) { a.is_folding = true } }
+    }
+    a.seen_names = names.len()
+    a.is_folding
+}
+
+priv fn is_twin(names: nt.base.Atoms, a: nt.base.Atom, b: nt.base.Atom) -> bool {
+    a != b && std.text.eq_ignore_ascii_case(names.text(a), names.text(b))
+}
+
+/// Fills `found` with the elements below `root` that match, in document order: `querySelectorAll()`, or
+/// with `first` only the first one. `at` is from [[Finder.parse]].
+pub fn Finder.find(mut f: Finder, at: u64, mut doc: nt.dom.Doc, names: nt.base.Atoms, states: States, root: nt.base.NodeId, first: bool) {
+    // One long answer is no reason to keep its memory.
+    if f.found.len() > 4096 { f.found = [] } else { f.found.clear() }
+    let from = doc.next_in(root, root)
+    if first {
+        let q: view Question = f.asked[at]
+        let m = Matcher.new(doc, names, states, q.quirks)
+        m.scope = root
+        from = walk(mut m, doc, q.query, q.quirks, root, from, true, NEAR, mut f.found)
+        f.gave_up = m.gave_up
+        if f.found.len() > 0 || from.is_none() { return }
+    }
+    let folds = f.asked[at].folds(names)
+    let is_watched = !folds && f.asked[at].watch(mut doc, names, root)
+    let q: view Question = f.asked[at]
+    let m = Matcher.new(doc, names, states, folds)
+    m.scope = root
+    if is_watched {
+        for i in q.query.list.from..q.query.list.to { pick(mut m, doc, q.query, i, q.above, root, first, mut f.found) }
+        if q.query.list.to - q.query.list.from > 1 { in_order(doc, mut f.found, first) }
+    } else {
+        let _ = walk(mut m, doc, q.query, folds, root, from, first, std.u64.MAX, mut f.found)
+    }
+    f.gave_up = m.gave_up
+}
+
+/// The first of what was found, or none.
+pub fn Finder.first(f: Finder) -> nt.base.NodeId { if f.found.len() > 0 { f.found[0] } else { nt.base.NodeId.none() } }
+
+/// Has the document watch the names of the query, and brings their lists up to date for [[pick]].
+/// Answers false when a walk is better or the only way.
+priv fn Question.watch(mut a: Question, mut doc: nt.dom.Doc, names: nt.base.Atoms, root: nt.base.NodeId) -> bool {
+    if a.needs.len() > MAX_NEEDS || a.has_twin { return false }
+    if doc.node(root).flags & nt.dom.CONNECTED == 0 { return false }
+    let again = true
+    for i in a.query.list.from..a.query.list.to {
+        match need_of(a.query.set.complexes[i.to_u64()].key) {
+            .Some(n) => { if !doc.asks_again(n.kind, n.name) { again = false } }
+            .None => { return false }
+        }
+    }
+    if !again { return false }
+    for n in a.needs { let _ = doc.watch(n.kind, n.name) }
+    a.compare(doc, names)
+    if a.has_twin || !doc.has_place(root) { return false }
+    for n in a.needs { if !sort_list(mut doc, n) { return false } }
+    true
+}
+
+priv fn sort_list(mut doc: nt.dom.Doc, n: Need) -> bool {
+    let .Some(row) = doc.watched(n.kind, n.name) else { return false }
+    doc.tidy(row)
+    true
+}
+
+/// Elements that match one selector, by the lists of the document.
+priv fn pick(mut m: Matcher, doc: nt.dom.Doc, q: Query, i: u32, above: [Above], root: nt.base.NodeId, first: bool, mut out: Vec<nt.base.NodeId>) {
+    let x = q.set.complexes[i.to_u64()]
+    let .Some(need) = need_of(x.key) else { return }
+    let .Some(row) = doc.watched(need.kind, need.name) else { return }
+    if x.pseudo != .None { return }
+    let all = doc.listed_below(row, root)
+    if is_name(q.set, x) {
+        // The list is the answer.
+        for n in all[0..if first { std.num.min(all.len(), 1) } else { all.len() }] { out.push(n) }
+        return
+    }
+    // Start from an ancestor instead when far fewer have its name.
+    let best: Option<u64> = .None
+    let fewest = all.len() / 4
+    for u in above {
+        if u.selector != i { continue }
+        let .Some(r) = doc.watched(u.need.kind, u.need.name) else { continue }
+        let count = doc.listed(r).len()
+        if count < fewest {
+            fewest = count
+            best = .Some(r)
+        }
+    }
+    let .Some(r) = best else {
+        for n in all {
+            if !m.matches(q.set, 0, i, n) { continue }
+            out.push(n)
+            if first { return }
+        }
+        return
+    }
+    let at: u64 = 0
+    let covered: u32 = 0
+    for u in doc.listed(r) {
+        // One inside of another adds nothing.
+        if doc.place(u) < covered { continue }
+        covered = doc.last_place(u)
+        at = doc.first_after(all, at, doc.place(u))
+        while at < all.len() && doc.place(all[at]) <= covered {
+            let n = all[at]
+            at += 1
+            if !m.matches(q.set, 0, i, n) { continue }
+            out.push(n)
+            if first { return }
+        }
+        if at >= all.len() { return }
+    }
+}
+
+/// Joins what several selectors found.
+priv fn in_order(doc: nt.dom.Doc, mut nodes: Vec<nt.base.NodeId>, first: bool) {
+    nodes.sort_by({ (a: nt.base.NodeId, b: nt.base.NodeId) -> Ordering => doc.place(a).cmp(doc.place(b)) })
+    let to: u64 = 0
+    for i in 0..nodes.len() {
+        let n = nodes[i]
+        if to > 0 && nodes[to - 1] == n { continue }
+        nodes[to] = n
+        to += 1
+    }
+    nodes.truncate(if first { std.num.min(to, 1) } else { to })
+}
+
+/// Tries up to `most` nodes from `from` on. Answers the one after those.
+priv fn walk(mut m: Matcher, doc: nt.dom.Doc, q: Query, quirks: bool, root: nt.base.NodeId, from: nt.base.NodeId, first: bool, most: u64, mut out: Vec<nt.base.NodeId>) -> nt.base.NodeId {
+    // With one selector, most elements are told apart by the name it needs.
+    let is_one = q.list.to == q.list.from + 1
+    let key = Key { kind: .Universal, name: nt.base.Atom.none() }
+    let is_all = false
+    // No element is a pseudo-element.
+    if is_one && q.set.complexes[q.list.from.to_u64()].pseudo != .None { return nt.base.NodeId.none() }
+    if is_one && !quirks {
+        let x = q.set.complexes[q.list.from.to_u64()]
+        let s = q.set.simples[x.from.to_u64()]
+        is_all = is_name(q.set, x) || x.to == x.from + 1 && s.kind == .Universal && s.b == NS_ANY
+        // Looking for an attribute twice costs more than it saves.
+        if is_all || x.key.kind != .Attr { key = x.key }
+    }
+    let at = from
+    let left = most
+    while !at.is_none() && left > 0 {
+        left -= 1
+        let node = doc.node(at)
+        if node.kind == .Element {
+            // Lists and selectors disagree about the case of foreign names, so those go the long way.
+            let may = match key.kind {
+                .Universal => true
+                .Tag => node.name == key.name || node.ns != .Html
+                .Id => doc.id_name(at) == key.name
+                .Class => has_class(doc, at, key.name)
+                .Attr => node.ns != .Html || doc.attr(at, key.name).is_some()
+            }
+            if may && (is_all && node.ns == .Html || (if is_one { m.matches(q.set, 0, q.list.from, at) } else { m.matches_any(q.set, 0, q.list, at) })) {
+                out.push(at)
+                if first { return at }
+            }
+        }
+        if !node.first.is_none() { at = node.first } else if !node.next.is_none() && at != root { at = node.next } else { at = doc.next_after(at, root) }
+    }
+    at
+}
+
+@inline priv fn has_class(doc: nt.dom.Doc, n: nt.base.NodeId, name: nt.base.Atom) -> bool {
+    for c in doc.classes(n) { if c == name { return true } }
+    false
+}
+
+/// Whether having the name that [[Complex.key]] tells is all that the selector asks for.
+priv fn is_name(set: SelectorSet, x: Complex) -> bool {
+    let s = set.simples[x.from.to_u64()]
+    x.pseudo == .None && x.to == x.from + 1 && (s.kind == .Id || s.kind == .Class || s.kind == .Attr && s.flags & OP_MASK == OP_EXISTS || s.kind == .Tag && s.b == NS_ANY)
+}
+
+/// The node itself, or its nearest ancestor, that matches: `closest()`. None when there is no such
+/// element.
+pub fn Finder.closest(f: Finder, at: u64, doc: nt.dom.Doc, names: nt.base.Atoms, states: States, n: nt.base.NodeId) -> nt.base.NodeId {
+    let a: view Question = f.asked[at]
+    let m = Matcher.new(doc, names, states, a.quirks)
+    m.scope = n
+    let up = n
+    while !up.is_none() && doc.kind(up) == .Element {
+        if m.matches_any(a.query.set, 0, a.query.list, up) { return up }
+        up = doc.node(up).parent
+    }
+    nt.base.NodeId.none()
+}
+
+/// `matches()`.
+pub fn Finder.matches(f: Finder, at: u64, doc: nt.dom.Doc, names: nt.base.Atoms, states: States, n: nt.base.NodeId) -> bool {
+    let a: view Question = f.asked[at]
+    let m = Matcher.new(doc, names, states, a.quirks)
+    m.scope = n
+    m.matches_any(a.query.set, 0, a.query.list, n)
+}

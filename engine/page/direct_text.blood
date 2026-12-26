@@ -1,0 +1,681 @@
+/// `innerText` from the styles alone. Most elements hold only blocks, lines and plain tables, and for
+/// those the text can be collapsed on the way through the document, without making boxes. Whatever
+/// else turns up ends the walk, and [[boxed_text]] answers instead. Both must always agree.
+namespace nt.page
+
+/// Where an element's box goes.
+@derive(Copy, Eq)
+priv enum Level {
+    /// No box, and none below it.
+    Nothing
+    /// `display: contents`: only its children have boxes.
+    Contents
+    Inline
+    /// One piece in a line, such as an inline block.
+    Atomic
+    /// In the flow, in lines of its own.
+    Block
+    /// Floating or out of the flow.
+    Loose
+    /// Not for this walk.
+    Odd
+}
+
+/// What an element is besides its style.
+@derive(Copy, Eq)
+priv enum Sort { Plain, Paragraph, Button, Break, WordBreak, Select, Option, Drawing, Leaf, Nothing, Odd }
+
+priv struct Walk {
+    r: Reader
+    /// White space that comes next vanishes, at the start of a line or after a space.
+    after_space: bool
+    /// A space is due if the line goes on.
+    space: bool
+    /// The text at hand is visible. Other text collapses with it but isn't in the output.
+    is_seen: bool
+    /// The line may end in a zero width space that no text shows. A newline after one vanishes.
+    after_hint: bool
+    /// A loose `::before` or `::after` came last. White space alone after one can lack a box.
+    after_loose: bool
+    is_odd: bool
+}
+
+@inline priv fn collapses(w: nt.style.WhiteSpace) -> bool { w is .Normal | .NoWrap | .PreLine | .PreLineNoWrap }
+@inline priv fn is_white(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' }
+/// U+200B, next to which a newline vanishes.
+@inline priv fn is_zero_width(b: [u8], at: u64) -> bool { b[at] == 0xE2 && at + 2 < b.len() && b[at + 1] == 0x80 && b[at + 2] == 0x8B }
+
+/// Box generation counts form feeds too.
+priv fn is_all_white(b: [u8]) -> bool {
+    for c in b { if !is_white(c) && c != 12 { return false } }
+    true
+}
+
+@inline priv fn holds_items(d: nt.style.Display) -> bool { d is .Flex | .InlineFlex | .Grid | .InlineGrid }
+
+/// Its content is laid out as any element's.
+@inline priv fn is_open(s: Sort) -> bool { s is .Plain | .Paragraph | .Button }
+
+priv fn sort_of(doc: nt.dom.Doc, n: nt.base.NodeId) -> Sort {
+    let e = doc.node(n)
+    if e.ns == .Svg { return if e.name == nt.base.names.SVG { .Drawing } else { .Odd } }
+    if e.ns != .Html { return .Plain }
+    let name = e.name
+    if name == nt.base.names.DIV || name == nt.base.names.SPAN || name == nt.base.names.A || name == nt.base.names.TD { return .Plain }
+    if name == nt.base.names.P { return .Paragraph }
+    if name == nt.base.names.BR { return .Break }
+    if name == nt.base.names.BUTTON { return .Button }
+    if name == nt.base.names.INPUT { return if e.first.is_none() { .Leaf } else { .Odd } }
+    if name == nt.base.names.IMG || name == nt.base.names.CANVAS || name == nt.base.names.VIDEO || name == nt.base.names.IFRAME
+        || name == nt.base.names.EMBED || name == nt.base.names.TEXTAREA { return .Leaf }
+    if name == nt.base.names.SELECT { return .Select }
+    if name == nt.base.names.OPTION { return .Option }
+    if name == nt.base.names.WBR { return .WordBreak }
+    if name == nt.base.names.NOSCRIPT { return .Nothing }
+    if name == nt.base.names.DETAILS { return .Odd }
+    .Plain
+}
+
+priv fn level_of(styles: nt.style.Styles, n: nt.base.NodeId, sort: Sort) -> Level {
+    let style = styles.of(n)
+    let b = styles.box_of(style)
+    if b.display == .None || sort == .Nothing { return .Nothing }
+    if !styles.top_layer().is_empty() && styles.is_on_top(n) { return .Nothing }
+    if sort == .Odd || styles.hides_content(style) { return .Odd }
+    if b.display == .Contents { return if sort == .Plain || sort == .Paragraph { .Contents } else { .Odd } }
+    if sort == .Break { return .Inline }
+    if sort == .WordBreak { return if b.display == .Inline { .Inline } else { .Odd } }
+    if b.position is .Absolute | .Fixed || b.float != .None { return .Loose }
+    match b.display {
+        .Inline => match sort {
+            .Plain | .Paragraph => .Inline
+            .Button | .Select | .Drawing => .Atomic
+            // A check box without its looks is an inline element, and any other control one piece.
+            .Leaf => if b.appearance == .None { .Odd } else { .Atomic }
+            _ => .Odd
+        }
+        .InlineBlock | .InlineFlex | .InlineGrid | .InlineTable => .Atomic
+        .Block | .FlowRoot | .ListItem | .Flex | .Grid | .Table => .Block
+        _ => .Odd
+    }
+}
+
+/// The element of the box that holds this node's.
+priv fn holder_of_node(p: Page, n: nt.base.NodeId) -> nt.base.NodeId {
+    let up = p.doc.node(n).parent
+    while !up.is_none() && p.doc.kind(up) == .Element && p.styles.box_of(p.styles.of(up)).display == .Contents { up = p.doc.node(up).parent }
+    up
+}
+
+/// White space may collapse in the element and not around it, or the other way round. With
+/// `display: contents`, white space next to such text can lack a box.
+priv fn mixes_space(p: Page, n: nt.base.NodeId) -> bool {
+    let up = p.styles.of(p.doc.node(n).parent)
+    collapses(p.styles.text_of(p.styles.of(n)).white_space) != collapses(p.styles.text_of(up).white_space)
+}
+
+/// `level_of` for elements beside the one asked for, in the box they are in.
+priv fn level_beside(p: Page, n: nt.base.NodeId, sort: Sort) -> Level {
+    let level = level_of(p.styles, n, sort)
+    if level == .Contents && mixes_space(p, n) { return .Odd }
+    if sort == .Break || level is .Nothing | .Contents | .Odd | .Block { return level }
+    let up = holder_of_node(p, n)
+    if up.is_none() || p.doc.kind(up) != .Element || !holds_items(p.styles.box_of(p.styles.of(up)).display) { return level }
+    if level == .Loose { .Block } else { .Odd }
+}
+
+/// The text of a connected element that isn't hidden, or `None` if it takes boxes to tell.
+priv fn direct_text(p: Page, n: nt.base.NodeId) -> Option<str> {
+    let sort = sort_of(p.doc, n)
+    let display = p.styles.box_of(p.styles.of(n)).display
+    if !is_open(sort) || sort == .Button && display is .Inline | .Contents { return .None }
+    let w = Walk { r: Reader { out: "", breaks: 0 }, after_space: true, space: false, is_seen: true, after_hint: false, after_loose: false, is_odd: false }
+    let is_part = display is .Inline | .Contents
+    if display == .Contents && mixes_space(p, n) { return .None }
+    let depth: u32 = 0
+    if is_part {
+        depth = depth_in_block(p, n)
+        if depth == MAX_TEXT_DEPTH || !w.look_back(p, n) { return .None }
+    }
+    match display {
+        .TableRow => {
+            if has_generated(p, n) { return .None }
+            w.cells(p, n, depth)
+        }
+        .TableRowGroup | .TableHeaderGroup | .TableFooterGroup | .TableColumn | .TableColumnGroup => return .None
+        _ => w.inside(p, n, depth)
+    }
+    if w.is_odd { return .None }
+    if !is_part { w.end_line() } else if !w.settle(p, n) { return .None }
+    let Walk { r, .. } = w
+    let Reader { out, .. } = r
+    .Some(move out)
+}
+
+/// How deep a part of a line is in its block, or [[MAX_TEXT_DEPTH]] if something between them might
+/// give it no box.
+priv fn depth_in_block(p: Page, n: nt.base.NodeId) -> u32 {
+    if !p.styles.top_layer().is_empty() { return MAX_TEXT_DEPTH }
+    let at = p.doc.node(n).parent
+    for depth in 1..MAX_TEXT_DEPTH {
+        if at.is_none() || p.doc.kind(at) != .Element || !is_open(sort_of(p.doc, at)) { return MAX_TEXT_DEPTH }
+        match p.styles.box_of(p.styles.of(at)).display {
+            .Inline => if sort_of(p.doc, at) == .Button { return MAX_TEXT_DEPTH }
+            .Contents => if sort_of(p.doc, at) == .Button || mixes_space(p, at) { return MAX_TEXT_DEPTH }
+            .None | .Table | .InlineTable | .TableRow | .TableRowGroup | .TableHeaderGroup | .TableFooterGroup | .TableColumn | .TableColumnGroup => return MAX_TEXT_DEPTH
+            _ => {
+                // The letter is cut from a text that may be in the element.
+                return if p.styles.pseudo_of(at, .FirstLetter).is_some() { MAX_TEXT_DEPTH } else { depth }
+            }
+        }
+        at = p.doc.node(at).parent
+    }
+    MAX_TEXT_DEPTH
+}
+
+/// Has `::before`, `::after` or `::first-letter`, or a marker in its lines.
+priv fn has_generated(p: Page, n: nt.base.NodeId) -> bool {
+    for q in p.styles.pseudos_of(n) {
+        if !(q.kind is .Marker | .Backdrop) || is_marker_inside(p, n) { return true }
+    }
+    false
+}
+
+priv fn is_marker_inside(p: Page, n: nt.base.NodeId) -> bool {
+    p.styles.rare_inherited_of(p.styles.of(n)).get(nt.css.prop.LIST_STYLE_POSITION) is .Some(v) && v.is_kw(nt.css.kw.INSIDE)
+}
+
+// Text
+
+/// The line ends, and the space at its end is gone.
+priv fn Walk.end_line(mut w: Walk) {
+    w.space = false
+    w.after_space = true
+    w.after_hint = false
+    w.after_loose = false
+}
+
+/// Something that isn't white space comes.
+priv fn Walk.go_on(mut w: Walk) {
+    if w.space { w.r.push(" ") }
+    w.space = false
+    w.after_space = false
+    w.after_hint = false
+    w.after_loose = false
+}
+
+/// Adds the text of a node as [[nt.layout.ItemsBuilder.text]] collapses it.
+priv fn Walk.text(mut w: Walk, p: Page, source: view str, style: nt.base.StyleId) {
+    let text = p.styles.text_of(style)
+    let b = std.bytes.of_str(source)
+    if b.len() == 0 { return }
+    if w.after_loose && is_all_white(b) { w.is_odd = true }
+    if !collapses(text.white_space) { return w.preserved(p, source, style) }
+    let keeps_lines = !(text.white_space is .Normal | .NoWrap)
+    let at: u64 = 0
+    while at < b.len() {
+        let from = at
+        if is_white(b[at]) {
+            let has_newline = false
+            while at < b.len() && is_white(b[at]) {
+                if b[at] == '\n' {
+                    if keeps_lines { break }
+                    has_newline = true
+                }
+                at += 1
+            }
+            if has_newline && w.after_hint {
+                w.is_odd = true
+                return
+            }
+            if at > from && !w.after_space {
+                w.space = w.is_seen
+                w.after_space = true
+            }
+            if at < b.len() && b[at] == '\n' {
+                w.end_line()
+                if w.is_seen { w.r.push("\n") }
+                at += 1
+            }
+            continue
+        }
+        // Single spaces between words go along.
+        while at < b.len() {
+            let c = b[at]
+            if c > ' ' && c != 0xE2 || c == ' ' && at + 1 < b.len() && b[at + 1] > ' ' {
+                at += 1
+                continue
+            }
+            if is_white(c) { break }
+            // Box generation takes a form feed for white space, and collapsing doesn't.
+            if c == 12 || is_zero_width(b, at) {
+                w.is_odd = true
+                return
+            }
+            at += 1
+        }
+        w.go_on()
+        w.put(p, source, from, at, style)
+    }
+}
+
+/// White space stays. Carriage returns and form feeds have no width and don't show.
+priv fn Walk.preserved(mut w: Walk, p: Page, source: view str, style: nt.base.StyleId) {
+    let b = std.bytes.of_str(source)
+    w.go_on()
+    let from: u64 = 0
+    for at in 0..b.len() {
+        if b[at] == '\r' || b[at] == 12 {
+            w.put(p, source, from, at, style)
+            from = at + 1
+        }
+        if is_zero_width(b, at) { w.is_odd = true }
+    }
+    w.put(p, source, from, b.len(), style)
+    w.after_space = b[b.len() - 1] == '\n'
+    // There can be a place to break after the spaces that start a line.
+    w.after_hint = b[b.len() - 1] == ' '
+}
+
+/// Adds a piece of text after `text-transform`.
+priv fn Walk.put(mut w: Walk, p: Page, source: view str, from: u64, to: u64, style: nt.base.StyleId) {
+    if !w.is_seen { return }
+    let transform = p.styles.text_of(style).transform
+    if transform == .None { return w.r.push(source[from..to]) }
+    // Where words start can depend on the text before this one.
+    if transform == .Capitalize {
+        w.is_odd = true
+        return
+    }
+    let dotted = nt.text.is_dotted(p.styles.font_of(style).locale)
+    let out = ""
+    let at = from
+    while at < to {
+        let c = std.text.decode_char(source, at)
+        let (one, long) = nt.layout.recased(c.c, transform, false, dotted)
+        if long.is_empty() { out.push(std.text.from_scalar(one)) } else { out.push(long) }
+        at += c.len
+    }
+    w.r.push(out)
+}
+
+// Elements
+
+/// The content of an element with a box, or with `display: contents`.
+priv fn Walk.inside(mut w: Walk, p: Page, n: nt.base.NodeId, depth: u32) {
+    let style = p.styles.of(n)
+    let display = p.styles.box_of(style).display
+    let made = p.styles.pseudos_of(n)
+    let is_apart = holds_items(display)
+    if display == .Contents { is_apart = holds_items(p.styles.box_of(p.styles.of(holder_of_node(p, n))).display) }
+    for q in made {
+        match q.kind {
+            .Before | .After | .Backdrop => {}
+            .Marker => if is_marker_inside(p, n) { w.is_odd = true }
+            _ => w.is_odd = true
+        }
+        if q.kind == .Before { w.generated(p, q, is_apart) }
+    }
+    if display is .Table | .InlineTable {
+        if !made.is_empty() { w.is_odd = true }
+        w.rows(p, n, depth)
+        return
+    }
+    w.children(p, n, style, is_apart, depth)
+    for q in made { if q.kind == .After { w.generated(p, q, is_apart) } }
+}
+
+/// `::before` and `::after` aren't in the output, but white space collapses against them.
+priv fn Walk.generated(mut w: Walk, p: Page, q: nt.style.PseudoStyle, is_apart: bool) {
+    let b = p.styles.box_of(q.style)
+    if b.display == .None { return }
+    if nt.layout.counts_boxes(p.styles, q.style) {
+        w.is_odd = true
+        return
+    }
+    if is_apart && b.display != .Inline { return w.end_line() }
+    if b.position is .Absolute | .Fixed || b.float != .None {
+        w.after_loose = w.after_loose || q.kind == .Before || p.styles.box_of(p.styles.of(q.node)).display == .Contents
+        return
+    }
+    match b.display {
+        .Inline => {
+            if is_apart { w.is_odd = true }
+            w.is_seen = false
+            w.text(p, q.content, q.style)
+        }
+        .InlineBlock | .InlineFlex | .InlineGrid | .InlineTable => w.go_on()
+        .Block | .FlowRoot | .ListItem | .Flex | .Grid | .Table => w.end_line()
+        _ => w.is_odd = true
+    }
+}
+
+priv fn Walk.children(mut w: Walk, p: Page, n: nt.base.NodeId, style: nt.base.StyleId, is_apart: bool, depth: u32) {
+    if depth + 2 >= MAX_TEXT_DEPTH { w.is_odd = true }
+    let is_seen = p.styles.text_of(style).visibility == .Visible
+    let at = p.doc.node(n).first
+    while !at.is_none() && !w.is_odd {
+        let e = p.doc.node(at)
+        match e.kind {
+            .Text => {
+                let text = p.doc.text(at)
+                // Between items, white space of its own has no box.
+                if is_apart && !(p.styles.text_of(style).white_space is .Normal | .NoWrap) && is_all_white(std.bytes.of_str(text)) { w.is_odd = true }
+                else {
+                    w.is_seen = is_seen
+                    w.text(p, text, style)
+                }
+            }
+            .Element => w.element(p, at, is_apart, depth + 1)
+            _ => {}
+        }
+        at = e.next
+    }
+}
+
+priv fn Walk.element(mut w: Walk, p: Page, n: nt.base.NodeId, is_apart: bool, depth: u32) {
+    let sort = sort_of(p.doc, n)
+    let style = p.styles.of(n)
+    let level = level_of(p.styles, n, sort)
+    let is_seen = p.styles.text_of(style).visibility == .Visible
+    if sort == .Break && level == .Inline {
+        w.end_line()
+        if is_seen { w.r.push("\n") }
+        return
+    }
+    if is_apart && level is .Inline | .Atomic {
+        w.is_odd = true
+        return
+    }
+    if sort == .WordBreak && level == .Inline {
+        w.after_hint = true
+        return
+    }
+    if level == .Contents && mixes_space(p, n) { level = .Odd }
+    let lines: u32 = if !is_seen { 0 } else if sort == .Paragraph { 2 } else if level is .Block | .Loose { 1 } else { 0 }
+    match level {
+        .Nothing => {}
+        .Odd => w.is_odd = true
+        .Contents => w.inside(p, n, depth)
+        .Inline => {
+            // The breaks around it would come between a space and the end of its line.
+            if lines != 0 && w.space { w.is_odd = true }
+            w.r.need_breaks(lines)
+            w.inside(p, n, depth)
+            if lines != 0 && w.space { w.is_odd = true }
+            w.r.need_breaks(lines)
+        }
+        .Atomic => {
+            w.go_on()
+            w.after_space = true
+            w.apart(p, n, sort, lines, is_seen, depth)
+            w.go_on()
+        }
+        .Loose if !is_apart => {
+            // What it holds comes out before it is known how its line goes on.
+            let after_space = w.after_space
+            if !w.settle(p, n) { w.is_odd = true }
+            let after_hint = w.after_hint
+            w.end_line()
+            w.apart(p, n, sort, lines, is_seen, depth)
+            w.after_space = after_space
+            w.after_hint = after_hint
+        }
+        .Block | .Loose => {
+            w.end_line()
+            w.apart(p, n, sort, lines, is_seen, depth)
+        }
+    }
+}
+
+/// An element with lines of its own.
+priv fn Walk.apart(mut w: Walk, p: Page, n: nt.base.NodeId, sort: Sort, lines: u32, is_seen: bool, depth: u32) {
+    match sort {
+        .Select => if is_seen { read_options(p, n, mut w.r) } else { w.is_odd = true }
+        .Option => if is_seen { read_option(p, n, mut w.r) } else { w.is_odd = true }
+        .Drawing => if is_seen { read_drawing(p, n, mut w.r, depth) }
+        _ => {
+            w.r.need_breaks(lines)
+            if sort != .Leaf { w.inside(p, n, depth) }
+            w.end_line()
+            w.r.need_breaks(lines)
+        }
+    }
+    w.end_line()
+}
+
+// Tables
+
+/// The captions and rows of a table.
+priv fn Walk.rows(mut w: Walk, p: Page, table: nt.base.NodeId, depth: u32) {
+    // A row before this place whose newline waits for another row.
+    let has_row = false
+    let section = nt.base.NodeId.none()
+    let at = p.doc.node(table).first
+    while !w.is_odd {
+        if at.is_none() {
+            if section.is_none() { return }
+            at = p.doc.node(section).next
+            section = nt.base.NodeId.none()
+            continue
+        }
+        let e = p.doc.node(at)
+        match w.table_part(p, at) {
+            .None => {}
+            .TableRowGroup | .TableHeaderGroup | .TableFooterGroup if section.is_none() => {
+                section = at
+                at = e.first
+                continue
+            }
+            .TableRow => {
+                if has_row { w.r.push("\n") }
+                w.cells(p, at, depth + 2)
+                has_row = p.styles.text_of(p.styles.of(at)).visibility == .Visible
+            }
+            .TableCaption if section.is_none() && !has_row => {
+                let is_seen = p.styles.text_of(p.styles.of(at)).visibility == .Visible
+                let lines: u32 = if is_seen { 1 } else { 0 }
+                w.end_line()
+                w.r.need_breaks(lines)
+                w.inside(p, at, depth + 1)
+                w.end_line()
+                w.r.need_breaks(lines)
+            }
+            _ => w.is_odd = true
+        }
+        at = e.next
+    }
+}
+
+priv fn Walk.cells(mut w: Walk, p: Page, row: nt.base.NodeId, depth: u32) {
+    let has_cell = false
+    let at = p.doc.node(row).first
+    while !at.is_none() && !w.is_odd {
+        match w.table_part(p, at) {
+            .None => {}
+            .TableCell => {
+                if has_cell { w.r.push("\t") }
+                w.end_line()
+                w.inside(p, at, depth + 1)
+                w.end_line()
+                has_cell = p.styles.text_of(p.styles.of(at)).visibility == .Visible
+            }
+            _ => w.is_odd = true
+        }
+        at = p.doc.node(at).next
+    }
+}
+
+/// What a child of a table or of a part of one is there, or `None` if it has no box.
+priv fn Walk.table_part(mut w: Walk, p: Page, n: nt.base.NodeId) -> nt.style.Display {
+    match p.doc.kind(n) {
+        .Text => {
+            if !is_all_white(std.bytes.of_str(p.doc.text(n))) { w.is_odd = true }
+            return .None
+        }
+        .Element => {}
+        _ => return .None
+    }
+    let sort = sort_of(p.doc, n)
+    let style = p.styles.of(n)
+    let b = p.styles.box_of(style)
+    if b.display == .None || sort == .Nothing || !p.styles.top_layer().is_empty() && p.styles.is_on_top(n) { return .None }
+    let is_loose = b.position is .Absolute | .Fixed || b.float != .None
+    if !is_open(sort) || is_loose || p.styles.hides_content(style) { w.is_odd = true }
+    // Only cells and captions hold lines, which their content goes into.
+    if !(b.display is .TableCell | .TableCaption) && has_generated(p, n) { w.is_odd = true }
+    if sort == .Paragraph { w.is_odd = true }
+    b.display
+}
+
+// The rest of the line
+
+/// Sets how the line stands before a part of it. False if that takes boxes to tell.
+priv fn Walk.look_back(mut w: Walk, p: Page, n: nt.base.NodeId) -> bool {
+    let at = n
+    // White space in between, which counts for one space whatever comes before it. Only a newline next
+    // to a zero width space would not.
+    let has_space = false
+    let has_newline = false
+    while true {
+        let e = p.doc.node(at)
+        if e.prev.is_none() {
+            let up = e.parent
+            if up.is_none() || p.doc.kind(up) != .Element || has_generated(p, up) { return false }
+            match p.styles.box_of(p.styles.of(up)).display {
+                .Inline | .Contents => {
+                    at = up
+                    continue
+                }
+                _ => return true
+            }
+        }
+        at = e.prev
+        // Into the last child of what is before.
+        while true {
+            let kind = p.doc.kind(at)
+            if kind == .Text {
+                let space = p.styles.text_of(p.styles.of(p.doc.node(at).parent)).white_space
+                let b = std.bytes.of_str(p.doc.text(at))
+                if b.is_empty() { break }
+                if !collapses(space) {
+                    let last = b[b.len() - 1]
+                    w.after_space = has_space || last == '\n'
+                    w.after_hint = last == ' ' || b.len() >= 3 && is_zero_width(b, b.len() - 3)
+                    return !(has_newline && w.after_hint) && !is_all_white(b)
+                }
+                if !(space is .Normal | .NoWrap) && has_byte(b, '\n') { return false }
+                let end = b.len()
+                while end > 0 && is_white(b[end - 1]) {
+                    if b[end - 1] == '\n' { has_newline = true }
+                    end -= 1
+                }
+                if end < b.len() { has_space = true }
+                if end == 0 { break }
+                if b[end - 1] == 12 { return false }
+                w.after_space = has_space
+                if end >= 3 && is_zero_width(b, end - 3) {
+                    if has_newline { return false }
+                    w.after_hint = true
+                }
+                return true
+            }
+            if kind != .Element { break }
+            let sort = sort_of(p.doc, at)
+            match level_beside(p, at, sort) {
+                .Nothing | .Loose => break
+                .Odd => return false
+                .Block => return true
+                .Atomic => {
+                    w.after_space = has_space
+                    return true
+                }
+                .Contents | .Inline => {
+                    if sort == .Break { return true }
+                    if sort == .WordBreak || has_generated(p, at) { return false }
+                    let last = p.doc.node(at).last
+                    if last.is_none() { break }
+                    at = last
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn has_byte(b: [u8], c: u8) -> bool {
+    for x in b { if x == c { return true } }
+    false
+}
+
+/// Decides about a space that is due, from what follows `n` in its line.
+/// False if that takes boxes to tell.
+priv fn Walk.settle(mut w: Walk, p: Page, n: nt.base.NodeId) -> bool {
+    if !w.space { return true }
+    let at = n
+    while true {
+        let e = p.doc.node(at)
+        if e.next.is_none() {
+            let up = e.parent
+            if up.is_none() || p.doc.kind(up) != .Element || has_generated(p, up) { return false }
+            match p.styles.box_of(p.styles.of(up)).display {
+                .Inline | .Contents => {
+                    at = up
+                    continue
+                }
+                _ => {
+                    w.end_line()
+                    return true
+                }
+            }
+        }
+        at = e.next
+        while true {
+            let kind = p.doc.kind(at)
+            if kind == .Text {
+                let space = p.styles.text_of(p.styles.of(p.doc.node(at).parent)).white_space
+                let b = std.bytes.of_str(p.doc.text(at))
+                if b.is_empty() { break }
+                if !collapses(space) {
+                    w.go_on()
+                    return !is_all_white(b)
+                }
+                if !(space is .Normal | .NoWrap) && has_byte(b, '\n') { return false }
+                let from: u64 = 0
+                while from < b.len() && is_white(b[from]) {
+                    if b[from] == '\n' && w.after_hint { return false }
+                    from += 1
+                }
+                if from == b.len() { break }
+                if b[from] == 12 || is_zero_width(b, from) { return false }
+                w.go_on()
+                return true
+            }
+            if kind != .Element { break }
+            let sort = sort_of(p.doc, at)
+            match level_beside(p, at, sort) {
+                .Nothing | .Loose => break
+                .Odd => return false
+                .Block => {
+                    w.end_line()
+                    return true
+                }
+                .Atomic => {
+                    w.go_on()
+                    return true
+                }
+                .Contents | .Inline => {
+                    if sort == .Break {
+                        w.end_line()
+                        return true
+                    }
+                    if has_generated(p, at) { return false }
+                    let first = p.doc.node(at).first
+                    if sort == .WordBreak || first.is_none() { break }
+                    at = first
+                }
+            }
+        }
+    }
+    false
+}

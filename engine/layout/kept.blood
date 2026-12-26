@@ -13,6 +13,11 @@
 /// the answers so far are worked out again, only so that the boxes inside hear what they would have
 /// heard, and from there on layout is real. Boxes inside have scripts of their own, so waking costs
 /// one level. A box that changed has no script, and nor have the boxes around it.
+///
+/// Questions about content widths are not in the script, because their answers mostly depend on
+/// nothing but the question. Where they depend on the ones before, as in a grid with
+/// `grid-template-rows: repeat(auto-fill)` whose first answer Blink gives for every height, the box and
+/// all that measure it have no script either. See [[HIDES_HEIGHT]] and [[Work.wake_measured]].
 namespace nt.layout
 
 /// Makes sure that the boxes inside `box` have been asked what its answers so far needed, and drops
@@ -37,7 +42,7 @@ fn Work.wake(mut w: Work, input: Input, box: BoxId) needs { nt.text.Shaper } {
         let c = old[i]
         let outer = w.floats.enter()
         let a = w.flows[c.flow.to_u64()]
-        let _ = layout_box(mut w, input, box, c.space, if c.flow == 0 { Flow.fresh() } else { Flow { strut: a.strut, forced: a.forced, ..Flow.fresh() } })
+        let _ = layout_box(mut w, input, box, c.space.open(), if c.flow == 0 { Flow.fresh() } else { Flow { strut: a.strut, forced: a.forced, ..Flow.fresh() } })
         w.floats.leave(outer)
     }
 }
@@ -64,17 +69,23 @@ pub struct Kept {
     priv font_resets: u32
     /// The font size of the root element, which lengths in attributes can refer to.
     priv root_size: f64
-    /// Rows in the arena after the last layout from nothing.
-    priv first_size: u64
+    /// Rows in the lists of results when they last had little waste, and boxes at that time.
+    priv size: u64
+    priv box_count: u64
+    priv is_frugal: bool
+    /// How many layouts had to make all boxes again since the last from nothing.
+    priv rebuilds: u32
 }
-
-/// Results nobody uses any more pile up until there are this many times those of a whole layout.
-priv const WASTE: u64 = 3
 
 pub fn Kept.new() -> Kept {
     let text = nt.text.Text.new(std.crypto.SipKey.from_bytes([0; 16]))
-    Kept { boxes: Boxes.new(), work: Work.new(1, move text, nt.base.Ledger.new()), viewport: .None, font_resets: 0, root_size: 0.0, first_size: 0 }
+    Kept { boxes: Boxes.new(), work: Work.new(1, move text, nt.base.Ledger.new()), viewport: .None, font_resets: 0, root_size: 0.0, size: 0, box_count: 0, is_frugal: false, rebuilds: 0 }
 }
+
+/// Moves the results together after every layout, for tests.
+pub fn Kept.waste_nothing(mut k: Kept) { k.is_frugal = true }
+
+pub fn Kept.rebuilds(k: Kept) -> u32 { k.rebuilds }
 
 /// Makes the next layout start from nothing, for changes that styles don't know of, such as a font
 /// that arrived.
@@ -92,11 +103,27 @@ pub fn Kept.styles_in(k: Kept, tree: Tree) -> Vec<nt.base.StyleId> {
     out
 }
 
-fn Kept.finished(mut k: Kept, is_new: bool) {
-    let size = k.work.items.len() + k.work.placed.len()
-    if is_new { k.first_size = size }
+/// About how many rows a box takes that has little text.
+priv const ROWS_PER_BOX: u64 = 12
+
+/// Ends a layout. Results that nobody uses any more pile up until they are half as many as the others.
+fn Kept.finished(mut k: Kept, is_new: bool, mut tree: Tree) {
     // Work that was cut short depends on how much work there was.
-    if size > WASTE * k.first_size + 8192 || k.work.spent >= k.work.allowance() { k.forget() }
+    if k.work.spent >= k.work.allowance() { k.forget() }
+    let size = k.work.weight()
+    let boxes = k.boxes.rows.len()
+    // A page that grew has more to keep, and one that shrank less.
+    let expected = std.num.max(k.size / std.num.max(k.box_count, 1), ROWS_PER_BOX) * boxes
+    if !is_new && (k.is_frugal || size > expected + expected / 2 + 8192) {
+        k.work.compact(mut tree)
+        k.size = k.work.weight()
+        k.box_count = boxes
+    } else if is_new {
+        k.size = size
+        k.box_count = boxes
+    }
+    k.work.settle()
+    tree.settle()
 }
 
 /// Brings the boxes up to date, and drops the results that no longer hold. `false` when nothing is
@@ -105,21 +132,25 @@ fn Kept.catch_up(mut k: Kept, doc: nt.dom.Doc, mut styles: nt.style.Styles, imag
     let _ = styles.text.trim()
     let touched = std.mem.replace(mut styles.touched, nt.style.Touched.new())
     let root_size = styles.root_font_size(doc)
-    let is_kept = k.viewport == .Some(viewport) && !touched.is_renewed && k.font_resets == styles.text.resets && k.root_size == root_size
+    k.forget_anchored()
+    k.follow_anchored(touched)
+    let is_kept = k.viewport == .Some(viewport) && !touched.is_renewed && k.font_resets == styles.text.resets && k.root_size == root_size && !styles.has_first_lines()
     if is_kept {
         k.work.next_round()
         if touched.rebuild || !k.restyle_boxes(doc, mut styles, touched, mut ledger) {
-            let boxes = build_boxes(doc, mut styles, mut ledger)
+            let boxes = build_boxes(doc, mut styles, images, mut ledger)
             read_tables(doc, mut styles, images, mut boxes, viewport, mut ledger)
-            k.adopt(move boxes, touched)
+            k.adopt(doc, move boxes, touched)
+            k.rebuilds += 1
         }
     } else {
-        k.boxes = build_boxes(doc, mut styles, mut ledger)
+        k.boxes = build_boxes(doc, mut styles, images, mut ledger)
         read_tables(doc, mut styles, images, mut k.boxes, viewport, mut ledger)
         k.work.start_over(k.boxes.rows.len())
         k.viewport = .Some(viewport)
         k.font_resets = styles.text.resets
         k.root_size = root_size
+        k.rebuilds = 0
     }
     touched.clear()
     styles.touched = move touched
@@ -130,6 +161,7 @@ fn Kept.catch_up(mut k: Kept, doc: nt.dom.Doc, mut styles: nt.style.Styles, imag
 /// which case some may have been done already.
 priv fn Kept.restyle_boxes(mut k: Kept, doc: nt.dom.Doc, mut styles: nt.style.Styles, touched: nt.style.Touched, mut ledger: nt.base.Ledger) -> bool {
     if k.boxes.has_split { return false }
+    for n in touched.alone { if doc.is_within(n, nt.dom.ROOT) && !k.replace_text(doc, n) { return false } }
     for n in touched.nodes {
         if doc.kind(n) != .Element || !doc.is_within(n, nt.dom.ROOT) { continue }
         if !k.restyle(doc, mut styles, mut ledger, n) { return false }
@@ -146,6 +178,24 @@ priv fn Kept.restyle_boxes(mut k: Kept, doc: nt.dom.Doc, mut styles: nt.style.St
     true
 }
 
+/// Gives the box of the only text in an element to `n`, which took the place of that text. `false` when
+/// the element had other boxes. Scripts that measure text do this for each text.
+priv fn Kept.replace_text(mut k: Kept, doc: nt.dom.Doc, n: nt.base.NodeId) -> bool {
+    let up = doc.node(n).parent
+    let row = k.boxes.get(k.boxes.of(up))
+    let c = k.boxes.get(row.first)
+    // What a shadow tree shows isn't what is in the element.
+    if row.kind != .Block || row.first.is_none() || !doc.shadow(up).is_none() || doc.node(up).name == nt.base.names.SLOT { return false }
+    if c.kind != .Text || !c.next.is_none() || c.pseudo != .None || c.text != 0 || c.style != row.style || has_only_spaces(doc.text(n)) { return false }
+    if c.node != n && !doc.node(c.node).parent.is_none() { return false }
+    while k.boxes.by_node.len() < doc.bound() { k.boxes.by_node.push(BoxId.none()) }
+    k.boxes.by_node[c.node.at()] = BoxId.none()
+    k.boxes.by_node[n.at()] = row.first
+    k.boxes.rows[row.first.at()].node = n
+    k.work.drop_around(k.boxes, row.first)
+    true
+}
+
 priv fn Kept.restyle(mut k: Kept, doc: nt.dom.Doc, mut styles: nt.style.Styles, mut ledger: nt.base.Ledger, n: nt.base.NodeId) -> bool {
     let style = styles.of(n)
     let id = k.boxes.of(n)
@@ -154,6 +204,8 @@ priv fn Kept.restyle(mut k: Kept, doc: nt.dom.Doc, mut styles: nt.style.Styles, 
     // The viewport takes some of the root element's styles, and its direction is that of `body`.
     if row.parent == VIEWPORT_BOX { return false }
     if is_table_part(styles, row.style) || is_table_part(styles, style) { return false }
+    // Text in place of an image has styles made from that of the image.
+    if row.kind == .Block && doc.is_html(n, nt.base.names.IMG) { return false }
     if !makes_same_box(styles, mut ledger, n, row.style, style) { return false }
     k.boxes.rows[id.at()].style = style
     k.work.drop_around(k.boxes, id)
@@ -177,7 +229,7 @@ priv fn Kept.restyle_inside(mut k: Kept, doc: nt.dom.Doc, mut styles: nt.style.S
     while !at.is_none() {
         let c = k.boxes.get(at)
         let is_own = c.pseudo != .None && c.node == n
-        if is_own && c.pseudo == .Marker { return false }
+        if is_own && (c.pseudo is .Marker | .DetailsMarker || c.kind == .Replaced) { return false }
         if c.has(ANONYMOUS) || is_own && c.kind != .Text {
             if is_table_part(styles, c.style) { return false }
             let now = if c.has(ANONYMOUS) { anonymous_again(mut styles, k.boxes.get(id).style, c.style) } else {
@@ -205,7 +257,8 @@ priv fn makes_same_box(styles: nt.style.Styles, mut ledger: nt.base.Ledger, n: n
     // The direction decides on that of anonymous boxes in inline elements too, see anonymous_row.
     if styles.text_of(a).rtl != styles.text_of(b).rtl { return false }
     if clips(p) != clips(q) || styles.text_of(a).white_space != styles.text_of(b).white_space { return false }
-    if !counts_the_same(styles, a, b) { return false }
+    if styles.hides_content(a) != styles.hides_content(b) || !counts_the_same(styles, a, b) { return false }
+    if styles.is_anchored(a) != styles.is_anchored(b) { return false }
     if holding_flags(styles, a, false, true) != holding_flags(styles, b, false, true) { return false }
     element_row(styles, mut ledger, n, a).flags == element_row(styles, mut ledger, n, b).flags
 }
@@ -223,17 +276,32 @@ priv fn counts_the_same(styles: nt.style.Styles, a: nt.base.StyleId, b: nt.base.
         for x in [nt.css.prop.COUNTER_RESET, nt.css.prop.COUNTER_INCREMENT, nt.css.prop.COUNTER_SET] {
             if styles.rare_of(a).get(x) != styles.rare_of(b).get(x) { return false }
         }
+        if contains_style(styles, a) != contains_style(styles, b) { return false }
     }
+    // The language decides about the quotes of `quotes: auto`.
+    if p.font != q.font && styles.font_of(a).locale != styles.font_of(b).locale { return false }
     if p.rare_inherited == q.rare_inherited { return true }
     if styles.box_of(b).display == .ListItem { return false }
     styles.rare_inherited_of(a).get(nt.css.prop.QUOTES) == styles.rare_inherited_of(b).get(nt.css.prop.QUOTES)
 }
 
+/// The outermost `svg` for something in a drawing, whose shapes have no boxes, or else `n`. The size of a
+/// `foreignObject` depends on what is around it there.
+priv fn drawing_around(doc: nt.dom.Doc, n: nt.base.NodeId) -> nt.base.NodeId {
+    let at = n
+    while !at.is_none() && doc.kind(at) == .Element && doc.node(at).ns == .Svg {
+        let up = doc.node(at).parent
+        if up.is_none() || doc.kind(up) != .Element || doc.node(up).ns != .Svg { return at }
+        at = up
+    }
+    n
+}
+
 /// Takes `boxes` in place of those there are, and keeps the results of every box that is the same
 /// in both along with all in it.
-priv fn Kept.adopt(mut k: Kept, move boxes: Boxes, touched: nt.style.Touched) {
+priv fn Kept.adopt(mut k: Kept, doc: nt.dom.Doc, move boxes: Boxes, touched: nt.style.Touched) {
     let changed: Vec<bool> = Vec.filled(boxes.by_node.len(), false)
-    for n in touched.nodes { if n.at() < changed.len() { changed[n.at()] = true } }
+    for n in touched.nodes { if n.at() < changed.len() { changed[drawing_around(doc, n).at()] = true } }
     for n in touched.texts { if n.at() < changed.len() { changed[n.at()] = true } }
     // Ids are used again, so a node that joined may look like one that left.
     let joined: Vec<bool> = Vec.filled(boxes.by_node.len(), false)
@@ -253,7 +321,7 @@ priv fn Kept.adopt(mut k: Kept, move boxes: Boxes, touched: nt.style.Touched) {
         let other = k.boxes.get(old)
         let same = !old.is_none() && row.kind == other.kind && row.widget == other.widget && row.flags == other.flags && row.style == other.style
             && row.pseudo == other.pseudo && (row.node.is_none() || row.node == nt.dom.ROOT || !changed[row.node.at()] && !joined[row.node.at()])
-            && (row.text == 0) == (other.text == 0) && (row.text == 0 || if row.kind == .Block {
+            && (row.text == 0) == (other.text == 0) && (row.text == 0 || if row.kind == .Replaced { row.text == other.text } else if row.kind == .Block {
                 boxes.tables[(row.text - 1).to_u64()].counts_percent == k.boxes.tables[(other.text - 1).to_u64()].counts_percent
             } else { boxes.generated[(row.text - 1).to_u64()] == k.boxes.generated[(other.text - 1).to_u64()] })
             && boxes.text_start(row) == k.boxes.text_start(other)
@@ -336,7 +404,7 @@ priv fn Work.start_over(mut w: Work, boxes: u64) {
 }
 
 /// Drops what is known about one box.
-priv fn Work.drop(mut w: Work, box: BoxId) {
+fn Work.drop(mut w: Work, box: BoxId) {
     w.memos[box.at()] = Memo { cleared: w.round, ..NO_MEMO }
     w.first_widths[box.at()] = 0
     w.inlines.paragraphs.forget(box)

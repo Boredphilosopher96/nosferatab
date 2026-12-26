@@ -58,10 +58,12 @@ priv struct Doctype {
     force_quirks: bool
 }
 
-/// Remembers atoms of short names, so that most tags and attributes skip the keyed hash.
+/// Remembers atoms of short names that a page made up, such as `data-id`, so that most of them skip the
+/// keyed hash. Names that every page knows are in `COMMON`.
 @derive(Copy)
 priv struct Known { lo: u64, hi: u64, atom: nt.base.Atom }
 priv const KNOWN_SLOTS: u64 = 256
+priv const KNOWN_AFTER: u32 = 8
 
 priv struct Tokenizer {
     /// Input from `at` on is still to be read. Line ends are already `\n`.
@@ -86,7 +88,9 @@ priv struct Tokenizer {
     to: u64
     is_cooked: bool
     cooked: str
+    /// Empty until the input has had [[KNOWN_AFTER]] such names, because most fragments are small.
     known: Vec<Known>
+    unknown: u32
 }
 
 priv fn new_tokenizer() -> Tokenizer {
@@ -96,11 +100,11 @@ priv fn new_tokenizer() -> Tokenizer {
         tag: Tag { name: none, attrs: [], self_closing: false }
         doctype: Doctype { name: "", public_id: "", system_id: "", has_public: false, has_system: false, force_quirks: false }
         from: 0, to: 0, is_cooked: false, cooked: ""
-        known: Vec.filled(KNOWN_SLOTS, Known { lo: 0, hi: 0, atom: none })
+        known: [], unknown: 0
     }
 }
 
-priv fn token_text(t: Tokenizer) -> view str { if t.is_cooked { t.cooked } else { t.buf[t.from..t.to] } }
+@inline priv fn token_text(t: Tokenizer) -> view str { if t.is_cooked { t.cooked } else { t.buf[t.from..t.to] } }
 
 /// Adds input at the end. `text` has no carriage returns.
 priv fn feed(mut t: Tokenizer, text: view str) {
@@ -130,12 +134,13 @@ priv fn count_lines(mut t: Tokenizer) -> u32 {
     t.lines + 1
 }
 
-priv fn slice(mut t: Tokenizer, from: u64, to: u64) {
+@inline priv fn slice(mut t: Tokenizer, from: u64, to: u64) {
     t.from = from
     t.to = to
     t.is_cooked = false
 }
 
+@inline
 priv fn next_token(mut t: Tokenizer, mut names: nt.base.Atoms) -> Token {
     match t.state {
         .Data => next_data(mut t, mut names)
@@ -181,12 +186,21 @@ priv fn push_reference(mut out: str, first: u32, second: u32) {
     if second != 0 { std.text.push_scalar(mut out, second) }
 }
 
+@inline @overflow(wrap)
 priv fn next_data(mut t: Tokenizer, mut names: nt.base.Atoms) -> Token {
-    let n = t.buf.len()
-    if t.at >= n { return if t.closed { .Eof } else { .More } }
+    let b: [u8] = t.buf
+    let n = b.len()
     let from = t.at
-    let c = t.buf.byte(from)
+    if from >= n { return if t.closed { .Eof } else { .More } }
+    let c = b[from]
     if c == '<' {
+        let next: u8 = if from + 1 < n { b[from + 1] } else { 0 }
+        let is_end = next == '/' && from + 2 < n
+        if is_alpha(if is_end { b[from + 2] } else { next }) {
+            if !may_end(mut t) { return .More }
+            if !read_tag(mut t, mut names, from + (if is_end { 2 } else { 1 }), !is_end) { return cut_off(mut t) }
+            return if is_end { .End } else { .Start }
+        }
         let token = read_markup(mut t, mut names)
         if token is .Some(k) { return k }
         // Not markup, so the `<` is text. U+0000 is dropped from text by the tree builder, but Blink has
@@ -196,20 +210,26 @@ priv fn next_data(mut t: Tokenizer, mut names: nt.base.Atoms) -> Token {
             set_text(mut t, from, t.at)
             return .Text
         }
-        return text_run(mut t, from, from + 1, true)
+        return text_run(mut t, from, find_text_end(b, from + 1))
     }
     if c == 0 {
         t.at += 1
         return .Nul
     }
-    text_run(mut t, from, from, true)
+    let end = find_text_end(b, from)
+    if end < n && b[end] != '&' {
+        t.at = end
+        slice(mut t, from, end)
+        return .Text
+    }
+    text_run(mut t, from, end)
 }
 
-/// Text from `from` up to markup or U+0000. The bytes before `scan` are known to be text.
-priv fn text_run(mut t: Tokenizer, from: u64, scan: u64, references: bool) -> Token {
+/// Text from `from` up to markup or U+0000. `stop` is where [[find_text_end]] stopped.
+priv fn text_run(mut t: Tokenizer, from: u64, stop: u64) -> Token {
+    let end = stop
     let n = t.buf.len()
-    let end = find_text_end(t.buf, scan)
-    if end == n || t.buf.byte(end) != '&' || !references {
+    if end == n || t.buf.byte(end) != '&' {
         t.at = end
         slice(mut t, from, end)
         return .Text
@@ -237,23 +257,16 @@ priv fn text_run(mut t: Tokenizer, from: u64, scan: u64, references: bool) -> To
 
 // Tags
 
-/// Reads what starts with the `<` at `at`. `None` means that it is just text.
+/// Reads what starts with the `<` at `at` and is not a tag. `None` means that it is just text.
 priv fn read_markup(mut t: Tokenizer, mut names: nt.base.Atoms) -> Option<Token> {
     let at = t.at
     let n = t.buf.len()
     if at + 1 == n { return if t.closed { .None } else { .Some(.More) } }
     let c = t.buf.byte(at + 1)
-    if is_alpha(c) {
-        if !has_end(mut t) { return .Some(.More) }
-        return .Some(if read_tag(mut t, mut names, at + 1, true) { .Start } else { cut_off(mut t) })
-    }
     if c == '/' {
         if at + 2 == n { return if t.closed { .None } else { .Some(.More) } }
         let d = t.buf.byte(at + 2)
         if !has_end(mut t) { return .Some(.More) }
-        if is_alpha(d) {
-            return .Some(if read_tag(mut t, mut names, at + 2, false) { .End } else { cut_off(mut t) })
-        }
         if d == '>' {
             t.at = at + 3
             return .Some(next_data(mut t, mut names))
@@ -279,6 +292,9 @@ priv fn has_end(mut t: Tokenizer) -> bool {
     false
 }
 
+/// [[has_end]] for a tag, where reading it finds out as well. So the first try needs no search.
+@inline(always) priv fn may_end(mut t: Tokenizer) -> bool { t.no_end_before <= t.at || has_end(mut t) }
+
 /// The input ends inside a tag. At the end of the document the unfinished tag is dropped.
 priv fn cut_off(mut t: Tokenizer) -> Token {
     t.no_end_before = t.buf.len()
@@ -288,22 +304,44 @@ priv fn cut_off(mut t: Tokenizer) -> Token {
 }
 
 /// Reads a tag whose name starts at `from`. False if the buffer ends first.
-@overflow(wrap)
+@inline(always) @overflow(wrap)
 priv fn read_tag(mut t: Tokenizer, mut names: nt.base.Atoms, from: u64, is_start: bool) -> bool {
+    let b: [u8] = t.buf
+    let at = from
+    let name = read_name(t.buf, b, mut t.known, mut t.unknown, mut names, mut at, false)
+    if at >= b.len() { return false }
+    t.tag.self_closing = false
+    if b[at] == '>' {
+        // The builder may have ignored the last start tag.
+        if t.tag.attrs.len() > 0 { t.tag.attrs.clear() }
+        t.at = at + 1
+    } else {
+        if !read_attrs(mut t, mut names, at) { return false }
+        if !is_start { t.tag.attrs.clear() }
+    }
+    t.tag.name = name
+    if is_start { t.last_start = name }
+    true
+}
+
+/// The rest of a tag, from `from` behind its name.
+@inline(never) @overflow(wrap)
+priv fn read_attrs(mut t: Tokenizer, mut names: nt.base.Atoms, from: u64) -> bool {
     let b: [u8] = t.buf
     let n = b.len()
     let at = from
-    let name = read_name(b, mut t.known, mut names, mut at, false)
-    let attrs: Vec<nt.dom.Attr> = []
     let self_closing = false
+    // The memory of the last tag's.
+    let attrs = std.mem.take(mut t.tag.attrs)
+    attrs.clear()
     while true {
-        while at < n && (is_space(b[at]) || b[at] == '/') {
+        while is_space(b[at]) || b[at] == '/' {
             at += 1
-            if b[at - 1] == '/' && at < n && b[at] == '>' { self_closing = true }
+            if at >= n { return false }
+            if b[at] == '>' && b[at - 1] == '/' { self_closing = true }
         }
-        if at >= n { return false }
         if b[at] == '>' { break }
-        let attr = read_name(b, mut t.known, mut names, mut at, true)
+        let attr = read_name(t.buf, b, mut t.known, mut t.unknown, mut names, mut at, true)
         while at < n && is_space(b[at]) { at += 1 }
         if at >= n { return false }
         let value = ""
@@ -313,26 +351,31 @@ priv fn read_tag(mut t: Tokenizer, mut names: nt.base.Atoms, from: u64, is_start
             if at >= n { return false }
             let quote = b[at]
             if quote == '"' || quote == '\'' {
-                let close = find(b, at + 1, quote)
-                if close >= n { return false }
-                value = attr_value(t.buf, at + 1, close, is_start)
-                at = close + 1
+                let start = at + 1
+                at = if quote == '"' { find_value_end(b, start, '"') } else { find_value_end(b, start, '\'') }
+                if at < n && b[at] == quote {
+                    let raw: view str = t.buf[start..at]
+                    value = raw.to_owned()
+                } else {
+                    at = find(b, at, quote)
+                    if at >= n { return false }
+                    value = attr_value(t.buf, start, at)
+                }
+                at += 1
+                if at >= n { return false }
             } else if quote != '>' {
-                let end = at
-                while end < n && !is_space(b[end]) && b[end] != '>' { end += 1 }
-                if end >= n { return false }
-                value = attr_value(t.buf, at, end, is_start)
-                at = end
+                let start = at
+                while at < n && !is_space(b[at]) && b[at] != '>' { at += 1 }
+                if at >= n { return false }
+                value = attr_value(t.buf, start, at)
             }
         }
         // The first of two attributes with one name wins.
-        if is_start && !has_attr(attrs, attr) { attrs.push(nt.dom.Attr { name: attr, value: move value }) }
+        if !has_attr(attrs, attr) { attrs.push(nt.dom.Attr { name: attr, value: move value }) }
     }
-    t.at = at + 1
-    t.tag.name = name
     t.tag.attrs = move attrs
     t.tag.self_closing = self_closing
-    if is_start { t.last_start = name }
+    t.at = at + 1
     true
 }
 
@@ -343,13 +386,12 @@ priv fn has_attr(attrs: [nt.dom.Attr], name: nt.base.Atom) -> bool {
     false
 }
 
-priv fn attr_value(buf: str, from: u64, to: u64, wanted: bool) -> str {
-    if !wanted { return "" }
-    let raw = buf[from..to]
+priv fn attr_value(buf: str, from: u64, to: u64) -> str {
+    let raw: view str = buf[from..to]
     let b: [u8] = raw
     let n = b.len()
     let special = find_either(b, 0, '&', 0)
-    if special == n { return raw.clone() }
+    if special == n { return raw.to_owned() }
     let out = std.text.with_capacity(n)
     let at: u64 = 0
     while true {
@@ -374,34 +416,99 @@ priv fn attr_value(buf: str, from: u64, to: u64, wanted: bool) -> str {
     out
 }
 
-/// Reads a tag or attribute name in lowercase, and leaves `at` behind it.
-@overflow(wrap)
-priv fn read_name(b: [u8], mut known: Vec<Known>, mut names: nt.base.Atoms, mut at: u64, is_attr: bool) -> nt.base.Atom {
-    let n = b.len()
+/// Reads a tag or attribute name in lowercase, and leaves `at` behind it. A name that the buffer cuts
+/// off gives no atom.
+@inline(always) @overflow(wrap)
+priv fn read_name(buf: str, b: [u8], mut known: Vec<Known>, mut unknown: u32, mut names: nt.base.Atoms, mut at: u64, is_attr: bool) -> nt.base.Atom {
     let from = at
-    let lo: u64 = 0
-    let hi: u64 = 0
-    let shift: u64 = 0
-    let plain = true
-    while at < n {
-        let c = b[at]
-        if c <= '>' {
-            // An attribute may start with `=`.
-            if is_space(c) || c == '/' || c == '>' || (c == '=' && is_attr && at > from) { break }
-            if c == 0 { plain = false }
-        }
-        let byte = lower(c).to_u64()
-        if shift < 64 { lo = lo | (byte << shift) } else if shift < 128 { hi = hi | (byte << (shift - 64)) }
-        shift += 8
-        at += 1
+    let v = std.simd.u8x16.splat(0)
+    if at + 16 <= b.len() { v = std.simd.u8x16.load(b, at) }
+    let len = short_name(v, is_attr)
+    if len == 0 {
+        // A copy, so that `at` can stay in a register.
+        let end = from
+        let atom = odd_name(buf, mut known, mut unknown, mut names, mut end, is_attr)
+        at = end
+        return atom
     }
-    if !plain || shift > 128 { return slow_name(b[from..at], mut names) }
-    let slot = (((lo ^ (hi * 31)) * 0x9E3779B97F4A7C15) >> 56) & (KNOWN_SLOTS - 1)
+    at += len
+    let words = first_bytes(v, len)
+    let lo = std.bytes.load_u64_le(words, 0)
+    let hi = std.bytes.load_u64_le(words, 8)
+    let atom = common_name(lo, hi)
+    if atom.is_none() { made_up_name(buf[from..at], lo, hi, mut known, mut unknown, mut names) } else { atom }
+}
+
+/// How many of the 16 bytes are a name, or 0 for one that takes more care: a long one, one with U+0000,
+/// or one with `=` in an odd place.
+@inline(always) @overflow(wrap)
+priv fn short_name(v: simd<u8, 16>, is_attr: bool) -> u64 {
+    // Looks up what ends a name by its low four bits, which differ between all of these.
+    let ends = std.simd.u8x16.swizzle(std.simd.u8x16.load(NAME_ENDS, 0), v & std.simd.u8x16.splat(15))
+    let zero = v == std.simd.u8x16.splat(0)
+    let len = ((v == ends) | zero).bitmask().trailing_zeros().to_u64()
+    if len > 15 { return 0 }
+    let c = std.simd.u8x16.lane(v, len)
+    if c == 0 || (c == '=' && !is_attr) { 0 } else { len }
+}
+
+/// Without `\r`, because the input has none.
+priv const NAME_ENDS: [u8; 16] = [' ', 0, 0, 0, 0, 0, 0, 0, 0, '\t', '\n', 0, 12, '=', '>', '/']
+
+@inline(always) @overflow(wrap)
+priv fn first_bytes(v: simd<u8, 16>, len: u64) -> [u8; 16] { (v & std.simd.u8x16.load(MASKS, 16 - len)).to_array() }
+
+/// A name of up to 15 bytes, in `lo` and `hi`, that is in no list or has capitals.
+@inline(never) @overflow(wrap)
+priv fn made_up_name(raw: view str, lo: u64, hi: u64, mut known: Vec<Known>, mut unknown: u32, mut names: nt.base.Atoms) -> nt.base.Atom {
+    if known.len() == 0 {
+        unknown += 1
+        if unknown < KNOWN_AFTER { return lower_name(raw, mut names) }
+        known = Vec.filled(KNOWN_SLOTS, Known { lo: 0, hi: 0, atom: nt.base.Atom.none() })
+    }
+    let slot = name_slot(lo, hi) & (KNOWN_SLOTS - 1)
     let entry = known[slot]
-    if entry.lo == lo && entry.hi == hi && lo != 0 { return entry.atom }
-    let atom = slow_name(b[from..at], mut names)
+    if entry.lo == lo && entry.hi == hi { return entry.atom }
+    let atom = lower_name(raw, mut names)
     known[slot] = Known { lo, hi, atom }
     atom
+}
+
+/// Reads any name, for [[read_name]].
+@inline(never) @overflow(wrap)
+priv fn odd_name(buf: str, mut known: Vec<Known>, mut unknown: u32, mut names: nt.base.Atoms, mut at: u64, is_attr: bool) -> nt.base.Atom {
+    let b: [u8] = buf
+    let n = b.len()
+    let from = at
+    if n >= 16 && at < n && at > n - 16 {
+        // Near the end of the buffer, load the last 16 bytes and move the name to the front. What comes
+        // in behind is zero.
+        let v = std.simd.u8x16.swizzle(std.simd.u8x16.load(b, n - 16), std.simd.u8x16.load(SHIFTS, at - (n - 16)))
+        let len = short_name(v, is_attr)
+        if len > 0 {
+            at += len
+            let words = first_bytes(v, len)
+            let lo = std.bytes.load_u64_le(words, 0)
+            let hi = std.bytes.load_u64_le(words, 8)
+            let atom = common_name(lo, hi)
+            return if atom.is_none() { made_up_name(buf[from..at], lo, hi, mut known, mut unknown, mut names) } else { atom }
+        }
+    }
+    while at < n {
+        let c = b[at]
+        // An attribute may start with `=`.
+        if is_space(c) || c == '/' || c == '>' || (c == '=' && is_attr && at > from) { return lower_name(buf[from..at], mut names) }
+        at += 1
+    }
+    nt.base.Atom.none()
+}
+
+priv fn lower_name(raw: view str, mut names: nt.base.Atoms) -> nt.base.Atom {
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if c == 0 || lower(c) != c { return slow_name(raw, mut names) }
+    }
+    names.intern(raw)
 }
 
 @cold
@@ -411,6 +518,55 @@ priv fn slow_name(raw: [u8], mut names: nt.base.Atoms) -> nt.base.Atom {
         if raw[i] == 0 { out.push_str("\u{FFFD}") } else { out.push_byte(lower(raw[i])) }
     }
     names.intern(out.into_str_lossy())
+}
+
+/// Indexes that move bytes to the front. Loaded from `k`, they drop the first `k` bytes.
+priv const SHIFTS: [u8; 32] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255]
+/// Loaded from `16 - k`, they keep the first `k` bytes.
+priv const MASKS: [u8; 32] = [255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+/// A hash table, made at compile time, of the names of up to 15 bytes that every page knows. A slot whose
+/// `lo` is 0 is free, and a taken one sends a name to the next. The factor in [[name_slot]] is one of many
+/// tried: with it, almost all common tags and attributes have their first slot.
+priv const COMMON: [Known; 2048] = common_names()
+priv const COMMON_SLOTS: u64 = 2048
+
+@inline @overflow(wrap)
+priv fn name_slot(lo: u64, hi: u64) -> u64 { ((lo ^ hi) * 0xEF32F536EA770039) >> 53 }
+
+@inline @overflow(wrap)
+priv fn common_name(lo: u64, hi: u64) -> nt.base.Atom {
+    let slot = name_slot(lo, hi)
+    while true {
+        let k = COMMON[slot]
+        if k.lo == lo {
+            if k.hi == hi { return k.atom }
+        } else if k.lo == 0 { return k.atom }
+        slot = (slot + 1) & (COMMON_SLOTS - 1)
+    }
+    nt.base.Atom.none()
+}
+
+priv fn common_names() -> [Known; 2048] {
+    let out: [Known; 2048] = [Known { lo: 0, hi: 0, atom: nt.base.Atom { raw: 0 } }; 2048]
+    for i in 1..NAMES {
+        let name: [u8] = nt.base.names.ALL_NAMES[i]
+        if name.len() > 15 { continue }
+        let lo: u64 = 0
+        let hi: u64 = 0
+        for k in 0..name.len() {
+            let c = name[k].to_u64()
+            if k < 8 { lo = lo | (c << (k * 8)) } else { hi = hi | (c << (k * 8 - 64)) }
+        }
+        // The parser reads `viewBox` as `viewbox`.
+        let has_capital = false
+        for c in name { if lower(c) != c { has_capital = true } }
+        if has_capital { continue }
+        let slot = name_slot(lo, hi)
+        while out[slot].lo != 0 { slot = (slot + 1) % COMMON_SLOTS }
+        out[slot] = Known { lo, hi, atom: nt.base.Atom { raw: i.to_u32() } }
+    }
+    out
 }
 
 // Comments, doctypes, processing instructions

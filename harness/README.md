@@ -24,12 +24,6 @@ A fixture can ask for several captures with a tag such as
 `<meta name="harness" content="viewport=1280x800,390x844; dpr=1,2">`. The default is one capture at 800x600 and a device
 pixel ratio of 1. `bench-only` leaves a fixture out of comparisons.
 
-`scheme=light,dark` and `media=screen,print` add captures with a dark color scheme or as printed. For input, such as a click
-or typing, a fixture lists its steps as JSON in `<script type="application/json" id="harness-steps">`;
-[lib/drive.mjs](runner/lib/drive.mjs) says which there are. These cases go through the Chrome DevTools Protocol, in Chromium
-and in the browser under test alike, so they also test that way of driving it. Give `caret-color: transparent` to fields
-that keep the focus, because a caret blinks.
-
 A fixture must render the same way every time: no network, no clock, no random numbers. Text uses the bundled fonts, except
 in `11-fonts/system`, `11-fonts/fallback-scripts` and the default controls in `10-forms`. Two things to avoid, because Chromium
 itself renders them in one of two ways depending on timing:
@@ -37,6 +31,11 @@ itself renders them in one of two ways depending on timing:
 - A script that reads or scrolls laid-out text before its font has loaded. Wait for `document.fonts.load()` first.
 - A background color behind a rounded, opaque image. Chromium skips the background only if the image was already decoded
   when it painted, which changes the pixels along the edge.
+
+`14-frameworks` has pages built with real libraries: Bootstrap 5.3.9, Tailwind 4.3.5, MUI 9.6.0 and Ant Design 6.7.5 with
+React 19.3.1, and Svelte 5.63.0. Their code is committed as built, so nothing is fetched. All of it may be redistributed;
+[LICENSES.txt](fixtures/14-frameworks/LICENSES.txt) names each package with its version and license. The pages use the
+bundled fonts, and those drawn by a script keep `reftest-wait` until they are drawn.
 
 ## Results
 
