@@ -119,21 +119,32 @@ priv fn idle_members() -> Vec<Member> {
 }
 
 /// What a `transfer` list names: the values themselves, and the rows of the ports among them.
-priv struct Moving { values: Vec<Value>, ports: Vec<u32> }
+/// `activation` is the `UserActivation` to send along, or 0.
+priv struct Moving { values: Vec<Value>, ports: Vec<u32>, activation: u32 = 0 }
 
-/// `transfer` is the array of what to move instead of copying, or an object with a property of that
-/// name. `None` after throwing.
-priv fn transfer_list(c: Call, given: Arg) -> Option<Moving> needs { Js } {
+/// `transfer` is the array of what to move instead of copying, or, unless `is_list`, an object with a
+/// property of that name. `None` after throwing.
+priv fn transfer_list(c: Call, given: Arg, is_list: bool) -> Option<Moving> needs { Js } {
     let out = Moving { values: [], ports: [] }
-    if given.handle == 0 { return .Some(out) }
+    if given.kind == UNDEFINED || !is_list && given.kind == NULL { return .Some(out) }
     let bytes = std.bytes.Bytes.new()
-    let list = given
-    let length = option(c, list, "length", mut bytes)?
-    if length.kind != NUMBER {
-        list = option(c, given, "transfer", mut bytes)?
-        if list.handle == 0 { return .Some(out) }
-        length = option(c, list, "length", mut bytes)?
+    let list = items_given(c, given)?
+    if list.kind == UNDEFINED && !is_list {
+        if given.handle == 0 {
+            Js.throw_type("The provided value is not of type 'StructuredSerializeOptions'.")
+            return .None
+        }
+        let tells = option(c, given, "includeUserActivation", mut bytes)?
+        if tells.kind == BOOL && tells.number != 0.0 { out.activation = activation_now(c.host) }
+        let named = option(c, given, "transfer", mut bytes)?
+        if named.kind == UNDEFINED { return .Some(out) }
+        list = items_given(c, named)?
     }
+    if list.kind == UNDEFINED {
+        Js.throw_type("The provided value cannot be converted to a sequence.")
+        return .None
+    }
+    let length = option(c, list, "length", mut bytes)?
     let i: u64 = 0
     while i < TRANSFER_MAX && i.to_f64() < length.number {
         let v = option(c, list, "$i", mut bytes)?
@@ -159,10 +170,32 @@ priv fn transfer_list(c: Call, given: Arg) -> Option<Moving> needs { Js } {
     .Some(out)
 }
 
+/// Anything that can be walked through, as an array of the page, and `undefined` for all else. `None` after throwing.
+priv fn items_given(c: Call, list: Arg) -> Option<Arg> needs { Js } {
+    if list.handle != 0 {
+        let made = try {
+            let walk = Js.run(c.world, "list => typeof list[Symbol.iterator] === 'function' ? { list: [...list] } : {}", "", 1)?
+            defer Js.drop_value(walk)
+            let this = Js.undefined()
+            defer Js.drop_value(this)
+            Js.call(c.world, walk, this, [Value { raw: list.handle }])?
+        } catch {
+            e => {
+                rethrow(move e)
+                return .None
+            }
+        }
+        defer Js.drop_value(made)
+        let bytes = std.bytes.Bytes.new()
+        if (try Js.get(c.world, made, "list", mut bytes)).ok() is .Some(items) && items.handle != 0 { return .Some(items) }
+    }
+    .Some(Arg.undefined())
+}
+
 /// Clones `v` and takes along what `transfer` names. `source` is the port that will send it.
 /// `None` after throwing. Runs JavaScript.
-priv fn make_message(c: Call, v: Value, transfer: Arg, source: Option<u32>) -> Option<Message> needs { Js } {
-    let moving = transfer_list(c, transfer)?
+priv fn make_message(c: Call, v: Value, transfer: Arg, source: Option<u32>, is_list: bool = false) -> Option<Message> needs { Js } {
+    let moving = transfer_list(c, transfer, is_list)?
     let blobs: Option<Packet> = .None
     let packet = match try Js.pack(c.world, v, moving.values) {
         .Ok(p) => p
@@ -180,7 +213,11 @@ priv fn make_message(c: Call, v: Value, transfer: Arg, source: Option<u32>) -> O
                 }
                 .Err(second) => {
                     Js.drop_value(e.value)
-                    rethrow(move second)
+                    if second.message.starts_with("DataCloneError: ") && !second.message.contains("Failed to execute") {
+                        // From `findBlobs`, which doesn't know what the page called.
+                        Js.throw_dom("DataCloneError", second.message[16..second.message.len()])
+                        Js.drop_value(second.value)
+                    } else { rethrow(move second) }
                     return .None
                 }
             }
@@ -204,11 +241,14 @@ priv fn make_message(c: Call, v: Value, transfer: Arg, source: Option<u32>) -> O
             ports.push(e)
         } else { ports.push(closed_end()) }
     }
-    .Some(Message { packet, ports, blobs })
+    .Some(Message { packet, ports, blobs, activation: moving.activation })
 }
 
-/// Whether a value could not be cloned because of a blob in it, which V8 knows nothing about.
-priv fn is_about_blob(e: Exception) -> bool { e.message.ends_with("Blob object could not be cloned.") || e.message.ends_with("File object could not be cloned.") }
+/// Whether a value could not be cloned because of an object in it of [[NET_SOURCE]], or an `ImageData`. V8
+/// knows nothing about them.
+priv fn is_about_blob(e: Exception) -> bool {
+    e.message.ends_with("Blob object could not be cloned.") || e.message.ends_with("File object could not be cloned.") || e.message.ends_with("ImageData object could not be cloned.")
+}
 
 /// Clones `v` with stand-ins for the blobs in it, which come second. Runs JavaScript.
 priv fn pack_with_blobs(c: Call, v: Value, moving: [Value]) -> (Packet, Packet) needs { Js } fails { Exception } {
@@ -433,6 +473,7 @@ pub fn run_letter(h: Host, move letter: Letter) needs { Js } {
             if held.raw != 0 { Js.drop_value(held) }
         }
         .Failed { worker, failure } => worker_failed(h, worker, failure)
+        .Missing { worker } if !is_wanted(h, worker) => {}
         .Missing { worker } => { let _ = fire(h, .Object { object: ObjectRef { interface: WORKER, id: worker } }, EVENT, nt.base.names.ERROR, Init { cancelable: true }) }
         .Trouble { problem } => add_problem(h, problem)
         .News { news } => hear_news(h, news)
@@ -464,6 +505,7 @@ priv fn receiver_of(h: Host, to: Receiver) -> Option<(ChannelEnd, Target)> {
 priv fn fire_message(h: Host, target: Target, move message: Message, origin: view str) needs { Js } {
     let world = main_world(h)
     let opened: Option<Opened> = .None
+    let activation = message.activation
     match try open_message(h, world, message) {
         .Ok(o) => { opened = .Some(o) }
         .Err(e) => Js.drop_value(e.value)
@@ -475,6 +517,11 @@ priv fn fire_message(h: Host, target: Target, move message: Message, origin: vie
                 let list = Js.array(world, o.ports)
                 hold_field(h, e, MESSAGE_EVENT, "ports", list)
                 Js.drop_value(list)
+            }
+            if activation != 0 {
+                let sent = Js.object(world, ObjectRef { interface: USER_ACTIVATION, id: activation })
+                hold_field(h, e, MESSAGE_EVENT, "userActivation", sent)
+                Js.drop_value(sent)
             }
         }
         if origin.len() > 0 {
@@ -507,7 +554,7 @@ priv fn post_to_window(c: Call, args: [Arg], text: view str) needs { Js } {
         if origin_of(u) != own || own == "null" { return }
     }
     let given = own_arg(arg(args, 0), text)
-    let made = make_message(c, given, if second.kind == OBJECT { second } else { arg(args, 2) }, .None)
+    let made = make_message(c, given, if second.kind == OBJECT { second } else { arg(args, 2) }, .None, second.kind != OBJECT)
     Js.drop_value(given)
     // A document without an origin says "null", and so does a local file.
     let origin = if own == "file://" { "null" } else { own }
