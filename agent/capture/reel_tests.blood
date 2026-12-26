@@ -1,0 +1,201 @@
+namespace nt.capture
+
+/// White, with the cells in `marks` filled in the shade beside each.
+priv fn page(w: u32, h: u32, marks: [(u32, u8)]) -> Planes {
+    let p = Planes.new(w, h)
+    for y in 0..p.height { for x in 0..p.width.to_u64() { p.bytes[p.luma_row(y) + x] = 235 } }
+    let across = columns(p.width).to_u32()
+    for (cell, shade) in marks {
+        let (left, top) = (cell % across * 64, cell / across * 64)
+        for y in top + 4..std.num.min(top + 60, p.height) {
+            let row = p.luma_row(y)
+            for x in left + 4..std.num.min(left + 60, p.width) { p.bytes[row + x.to_u64()] = shade }
+        }
+    }
+    p
+}
+
+/// A recording whose pictures show at `times`.
+priv fn film(w: u32, h: u32, shots: [Vec<(u32, u8)>], times: [u64]) -> Vec<u8> needs { VideoEncoder } {
+    let out: Vec<u8> = []
+    let first = page(w, h, shots[0])
+    let all = Vec.filled(first.strips().to_u64(), true)
+    let .Some(m) = Movie.start(first, 25) else { return out }
+    for i in 0..shots.len() {
+        assert m.frame(page(w, h, shots[i]), all, times[i])
+        m.collect(false, mut out)
+    }
+    let .Some(start) = Movie.finish(move m, times[times.len() - 1] + 3600, mut out) else { return out }
+    for i in 0..start.len() { out[i] = start[i] }
+    out
+}
+
+/// Compares two recordings of 300 by 200 px, five cells by four, with a picture every 0.1 s.
+priv fn compared(before: [Vec<(u32, u8)>], after: [Vec<(u32, u8)>]) -> ReelDiff needs { VideoEncoder } {
+    let a = Reel.read(film(300, 200, before, [i * 9000 for i in 0..before.len()])) ?? no_reel()
+    let b = Reel.read(film(300, 200, after, [i * 9000 for i in 0..after.len()])) ?? no_reel()
+    compare_reels(a, b)
+}
+priv fn no_reel() -> Reel { Reel { width: 0, height: 0, states: [], changes: [], config: (0, 0), units: [] } }
+
+test "equal recordings are the same" {
+    provide { VideoEncoder.Plain } {
+        let d = compared([[], [(3, 20)], [(3, 20), (9, 90)]], [[], [(3, 20)], [(3, 20), (9, 90)]])
+        assert d.first.is_none() && d.same_end && d.before == 3 && d.after == 3 && d.shift == 0 && d.excused == 0
+    }
+}
+
+test "the same states at other times differ only in time" {
+    provide { VideoEncoder.Plain } {
+        let shots: Vec<Vec<(u32, u8)>> = [[], [(3, 20)], [(3, 20), (9, 90)]]
+        let .Some(a) = Reel.read(film(300, 200, shots, [0u64, 9000, 18_000])) else { assert false; return }
+        // A frame that shows nothing new is no state.
+        let more: Vec<Vec<(u32, u8)>> = [[], [], [(3, 20)], [(3, 20), (9, 90)]]
+        let .Some(b) = Reel.read(film(300, 200, more, [0u64, 9000, 13_000, 45_000])) else { assert false; return }
+        let d = compare_reels(a, b)
+        assert d.first.is_none() && d.same_end && d.after == 3 && d.shift == 27_000 && d.excused == 0
+    }
+}
+
+test "a step in between and another blink are excused, on either side" {
+    provide { VideoEncoder.Plain } {
+        let few: Vec<Vec<(u32, u8)>> = [[], [(3, 20), (9, 90)], [(7, 5)]]
+        let more: Vec<Vec<(u32, u8)>> = [[], [(3, 20)], [(3, 20), (9, 90)], [(7, 5)]]
+        for (a, b) in [(few.clone(), more.clone()), (more.clone(), few.clone())] {
+            let d = compared(a, b)
+            assert d.first.is_none() && d.excused == 1 && d.same_end
+        }
+        let once: Vec<Vec<(u32, u8)>> = [[], [(0, 50)], [], [(4, 9)]]
+        let twice: Vec<Vec<(u32, u8)>> = [[], [(0, 50)], [], [(0, 50)], [], [(4, 9)]]
+        for (a, b) in [(once.clone(), twice.clone()), (twice.clone(), once.clone())] {
+            let d = compared(a, b)
+            assert d.first.is_none() && d.excused == 2 && d.same_end
+        }
+        // Stopped at different phases of a blink, all that is left to tell is the end.
+        let d = compared([[], [(0, 50)], []], [[], [(0, 50)], [], [(0, 50)]])
+        assert d.first is .Some(f) && f.after == 3 && f.before == 2 && !d.same_end
+    }
+}
+
+test "an extra state is a difference when it shows something new" {
+    provide { VideoEncoder.Plain } {
+        let d = compared([[], [(3, 20)], [(3, 20), (9, 90)]], [[], [(3, 20)], [(3, 20), (16, 70)], [(3, 20), (9, 90)]])
+        let .Some(f) = d.first else { assert false; return }
+        assert !f.missing && f.after == 2 && f.before == 1 && f.after_at == 18_000 && d.same_end
+        assert f.area == nt.base.PxRect { x: 64, y: 192, w: 64, h: 8 }
+    }
+}
+
+test "what the second recording lacks is a difference" {
+    provide { VideoEncoder.Plain } {
+        let d = compared([[], [(3, 20)], [(12, 70)], [(3, 20), (9, 90)]], [[], [(3, 20)], [(3, 20), (9, 90)]])
+        let .Some(f) = d.first else { assert false; return }
+        assert f.missing && f.before == 2 && f.before_at == 18_000 && f.after == 1 && d.same_end
+        // What came up for a while together with something that stayed is told from the latter.
+        let up = compared([[], [(3, 20), (12, 70)], [(3, 20)]], [[], [(3, 20)]])
+        assert up.first is .Some(t) && t.missing && t.after == 1 && t.area == nt.base.PxRect { x: 128, y: 128, w: 64, h: 64 }
+        // It ends early.
+        let e = compared([[], [(3, 20)], [(12, 70)]], [[], [(3, 20)]])
+        assert e.first is .Some(g) && g.missing && g.before == 2 && g.after == 1 && !e.same_end
+        // It goes on.
+        let h = compared([[], [(3, 20)]], [[], [(3, 20)], [(3, 20), (4, 70)]])
+        let .Some(more) = h.first else { assert false; return }
+        // The last column is narrower than a cell.
+        assert !more.missing && more.after == 2 && more.before == 1 && more.area == nt.base.PxRect { x: 256, y: 0, w: 44, h: 64 }
+    }
+}
+
+test "a region that changed is compared with the state it belongs to" {
+    provide { VideoEncoder.Plain } {
+        // From the second state on, cells 6 and 12 are another shade.
+        let before: Vec<Vec<(u32, u8)>> = [[], [(6, 20), (12, 20), (1, 1)], [(6, 20), (12, 20), (2, 2)]]
+        let after: Vec<Vec<(u32, u8)>> = [[], [(6, 21), (12, 20), (1, 1)], [(6, 21), (12, 21), (2, 2)]]
+        let d = compared(before, after)
+        let .Some(f) = d.first else { assert false; return }
+        assert !f.missing && f.before == 1 && f.after == 1 && !d.same_end
+        assert f.area == nt.base.PxRect { x: 64, y: 64, w: 64, h: 64 }
+        after = [[], [(6, 21), (12, 21), (1, 1)]]
+        assert compared(before, after).first is .Some(g) && g.area == nt.base.PxRect { x: 64, y: 64, w: 128, h: 128 }
+    }
+}
+
+test "every picture can be read back from the plain encoder's file" {
+    provide { VideoEncoder.Plain } {
+        let shots: Vec<Vec<(u32, u8)>> = [[], [(3, 0)], [(3, 1), (9, 2)], [(19, 3)]]
+        // Odd sizes are rounded down, and blocks reach over the edge.
+        let file = film(301, 203, shots, [0u64, 9000, 300_000, 400_000])
+        let .Some(r) = Reel.read(file) else { assert false; return }
+        assert r.width == 300 && r.height == 202 && r.units.len() == 4
+        for (at, k) in [(0u64, 0u64), (8999, 0), (9000, 1), (300_000, 2), (999_999, 3)] {
+            let .Some(p) = r.picture_at(file, at) else { assert false; return }
+            assert p.bytes == page(301, 203, shots[k]).bytes
+        }
+        // A recording that broke off is read up to there, and other files not at all.
+        assert Reel.read(file[0..file.len() - 100]).is_none()
+        assert Reel.read(b"\x89PNG\r\n\x1a\n0000000000").is_none()
+        for n in 0..200u64 { let _ = Reel.read(file[0..n * 7]) }
+    }
+}
+
+test "long recordings write their notes as they go" {
+    provide { VideoEncoder.Plain } {
+        let p = Planes.new(1280, 640)
+        let t = Trace.new(p)
+        let out: Vec<u8> = []
+        let all = Vec.filled(10, true)
+        for i in 0..200u64 {
+            for k in 0..200u32 { p.bytes[p.luma_row(k / 20 * 64) + (k % 20 * 64).to_u64()] = i.to_u8() }
+            t.add(p, all, i * 3600)
+            t.write(false, mut out)
+            assert t.notes.len() < BOX_BYTES
+        }
+        t.write(true, mut out)
+        let r = no_reel()
+        let cells: Vec<u32> = []
+        let at: u64 = 0
+        let boxes: u32 = 0
+        while next_box(out, at, out.len()) is .Some(b) {
+            r.read_notes(out[b.from..b.to], mut cells)
+            at = b.to
+            boxes += 1
+        }
+        assert boxes == 4 && at == out.len() && r.states.len() == 200 && cells == t.cells && r.cells_at(199) == t.cells
+        assert r.states[199].at == 199 * 3600
+        // Five bytes a cell, three for the time, one for the end.
+        assert out.len() / 200 < 1010
+    }
+}
+
+test "notes of a frame need no memory of their own" {
+    let p = Planes.new(640, 640)
+    let t = Trace.new(p)
+    t.notes = Vec.with_capacity<u8>(8192)
+    note_frame(mut t, p)
+    assert t.notes.len() == 502
+}
+
+@budget(max_heap_allocs: 0)
+priv fn note_frame(mut t: Trace, p: Planes) { t.add(p, [true; 10], 0) }
+
+test "the picture of a difference is small and shows both" {
+    provide { VideoEncoder.Plain } {
+        let old = film(1280, 720, [[(25, 20)]], [0u64])
+        let new = film(1280, 720, [[(25, 200)]], [0u64])
+        let (.Some(a), .Some(b)) = (Reel.read(old), Reel.read(new)) else { assert false; return }
+        let .Some(d) = compare_reels(a, b).first else { assert false; return }
+        assert !d.is_stacked(a)
+        let .Some(p) = show_difference(d, a, old, b, new) else { assert false; return }
+        // The cell with 32 px around it, twice.
+        assert p.width == 128 * 2 + 8 && p.height == 128
+        let row: u64 = 50 * 264 * 4
+        assert p.pixels[row + 50 * 4] < 10 && p.pixels[row + (136 + 50) * 4] > 200 && p.pixels[row + 131 * 4] == 128
+        // The whole width goes one above the other.
+        let wide = Difference { area: nt.base.PxRect { x: 0, y: 0, w: 1280, h: 64 }, ..d }
+        assert wide.is_stacked(a)
+        let .Some(q) = show_difference(wide, a, old, b, new) else { assert false; return }
+        assert q.width == 600 && q.height == 96
+        let full = Difference { area: nt.base.PxRect { x: 0, y: 0, w: 1280, h: 720 }, ..d }
+        let .Some(f) = show_difference(full, a, old, b, new) else { assert false; return }
+        assert f.width <= 600 && f.height <= 300
+    }
+}

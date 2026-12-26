@@ -77,6 +77,9 @@ struct Method {
   uint32_t required;
   bool rest;
   double constant;
+  bool waits;      // see nt_v8_member
+  uint32_t radii;  // a bit for each argument that throws when it is negative
+  std::vector<v8::CFunction> fast;  // what optimized code calls, which V8 reads from here
   char near;  // which calls the shim answers alone, see near_callback
   bool enumerable;  // of a late member
   bool each;        // the group has a function that makes its members one by one
@@ -189,6 +192,16 @@ struct nt_v8_packet {
   ~nt_v8_packet();
 };
 
+// Calls that answer nothing, kept until the host has to run anyway: a head, then the arguments, for
+// each. The head is `this`, with the number of arguments in `pad` and the operation in `handle`.
+struct Waiting {
+  static constexpr size_t kArgs = 1024, kText = 16384;
+  World *world = nullptr;
+  size_t count = 0, text_len = 0;
+  std::unique_ptr<nt_v8_arg[]> args;
+  std::unique_ptr<char[]> text;
+};
+
 // What nt_v8_watch.cc knows of a runtime. Other threads read the atomic parts, the watcher's own
 // parts are under its lock.
 struct Watch {
@@ -209,8 +222,22 @@ struct Snapshot {
 };
 // `tmpl` and `dom_exception` are places in the blob plus one, or 0.
 struct Kept { uint32_t tmpl, ready; };
+// A long script or module that ran. Its compiled code, with every function that ran, stays when its
+// page goes: a program that is tested loads the same bundle over and over. V8's own cache loses it with
+// each full collection, and has none for modules.
+struct Known {
+  v8::Global<v8::String> source;
+  std::string url;
+  uint32_t line;
+  // One of them.
+  v8::Global<v8::UnboundScript> script;
+  v8::Global<v8::UnboundModuleScript> module;
+  // V8 binds a module to another page only by way of its serialized code.
+  std::unique_ptr<v8::ScriptCompiler::CachedData> code;
+};
 
 struct nt_v8_rt {
+  std::deque<Known> known;     // the most recent last
   Watch watch;
   v8::Isolate *iso = nullptr;  // starts with the first operation that needs it
   uint64_t heap_limit = 0;
@@ -228,8 +255,6 @@ struct nt_v8_rt {
   int32_t window = -1;
   bool has_global = false;     // the global object's template is complete
   std::vector<std::vector<Method *>> late;  // by group
-  std::vector<Method *> hidden;
-  int loading = 0;               // groups of late members on their way
   const Method *late_now = nullptr;  // the late member that scripts are being given
   bool probe = false;            // is_stand_in asks
   const Method *probed = nullptr;
@@ -260,14 +285,18 @@ struct nt_v8_rt {
   Place places[2];  // what nt_v8_caller and nt_v8_site_of lent
   Inspector *inspector = nullptr;
   nt_v8_pause pause = nullptr;
+  std::deque<nt_v8_collection> collections;  // not taken yet, with times of steady_ns
+  nt_v8_collection collecting = {};
+  Waiting waiting;
 };
+void nt_send_waiting(nt_v8_rt *);
 
 extern std::atomic<bool> nt_watch_awake;
 void nt_watch_wake();
 void nt_watch_add(nt_v8_rt *);
 void nt_watch_remove(nt_v8_rt *);
 // Tells the page whose script runs that it is about to be stopped.
-void nt_report_stop(nt_v8_rt *, uint32_t ms);
+void nt_report_stop(nt_v8_rt *, uint32_t ms, const char *text);
 // Starts V8 for a runtime that has only noted its worlds so far.
 void nt_wake(nt_v8_rt *);
 inline v8::Isolate *nt_awake(nt_v8_rt *rt) {
@@ -287,6 +316,8 @@ struct Enter {
     if (!nt_watch_awake.load(std::memory_order_relaxed)) nt_watch_wake();
   }
   ~Enter() {
+    // The host looks at what scripts did as soon as they are done.
+    if (rt->waiting.count) nt_send_waiting(rt);
     if (--rt->watch.depth) {
       // The scripts further out end as well, or they could call the next one that never does.
       if (rt->watch.stopped) rt->iso->TerminateExecution();

@@ -43,16 +43,20 @@ Work inside your package's directory. To change another package's public types, 
    [The design](docs/architecture.md#what-if-the-next-machine-isnt-a-mac) has the list. This asks for
    no port now: tune for the M1.
 
+9. **A cache is the last resort.** It often hides a slow design. First remove the work, then lay the data out
+   better, then use SIMD or assembly. A cache stays only with a measurement of what it saves, a size limit,
+   and a rule for when an entry is stale. `docs/performance.md` lists each one with all three.
+
 ## Before you open a pull request
 
-`blood check && blood lint && blood test`, and run the harness fixtures for your area. While you
+`blood check && blood lint`, the tests near your change, and run the harness fixtures for your area. While you
 work, re-run only the tests that failed. Keep pull requests small and self-contained.
 
 **CI holds every match with Chromium.** The Linux job runs all fixtures and fails, with a line that
 starts with `regressions:`, when a check in `harness/expected/linux-x64.json` stops matching. To see why:
 
 ```sh
-blood build nosferatab.main -o out/nosferatab
+tools/build.sh   # the program we ship, in out/nosferatab
 node harness/runner/bin/harness.mjs refs   # once, and after fixtures change
 node harness/runner/bin/harness.mjs run --browser "$PWD/out/nosferatab" --tolerance-channel 2 \
   --expectations harness/expected/linux-x64.json
@@ -67,6 +71,17 @@ Blood is pre-alpha: `blood guide` is the authority on syntax, and
 
 ## CI and merging
 
+- **Trains, since 2026-12-26.** Finished pull requests are joined on one branch, `train-N`, by the design
+  thread, which solves their conflicts once, runs everything once on Linux and once on a Mac, and merges
+  them together. So when your change is done:
+  - Run `blood check` and **only the tests near your change**. The whole run happens once per train.
+  - Push, and send the design thread the full commit, with what others should know when they join it.
+    Don't merge `main` into your branch, ask for a Mac pass or start `tools/merge.sh` for it.
+  - If it conflicts with the train, you get the train's branch. Merge that into yours, solve what you
+    know best, and send the new commit.
+  - A failure in the train's run comes back to the thread whose change caused it. If the fix takes
+    longer than a few minutes, the train leaves without that change.
+  - A small fix that touches nothing others work on can still go alone, as below.
 - **Merge only with `tools/merge.sh`**, run on your branch with everything committed. It waits for your
   checks, puts the pull request in the merge queue and waits for the outcome, usually a few minutes,
   so run it in the background. You don't need to merge `main` into your branch first, unless they

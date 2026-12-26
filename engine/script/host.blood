@@ -26,12 +26,27 @@ pub struct Host {
 @derive(Copy, Eq, Show)
 pub struct Hosts { pub raw: u64 }
 
-/// `taken` says which group numbers are in use.
-priv struct HostsSlot { taken: Vec<bool>, fetcher: (u64, u32) }
+priv struct HostsSlot {
+    /// Which group numbers are in use.
+    taken: Vec<bool>
+    fetcher: (u64, u32)
+    /// Wakes the thread that all these pages run on.
+    caller: nt.net.Caller
+    has_threads: bool
+    /// What the numbers of workers in the network session begin from.
+    owners: u32
+    /// The last block of them that a worker's thread got.
+    last_block: u32
+    births: Vec<Seed>
+    stops: Vec<Remote>
+}
+
+/// Requests of workers go out under this number and up, away from those of pages.
+priv const FIRST_OWNER: u32 = 0x8000_0000
 
 priv const HOSTS_KEY: std.hot.BoxKey<HostsSlot> = std.hot.box_key<HostsSlot>()
 
-pub fn Hosts.open() -> Hosts { Hosts { raw: std.hot.box_new_shared(HostsSlot { taken: [], fetcher: (0, 0) }) } }
+pub fn Hosts.open() -> Hosts { Hosts { raw: std.hot.box_new_shared(HostsSlot { taken: [], fetcher: (0, 0), caller: nt.net.Caller.none(), has_threads: false, owners: FIRST_OWNER, last_block: 0, births: [], stops: [] }) } }
 pub fn Hosts.close(s: Hosts) { let _ = std.hot.try_box_drop<HostsSlot>(s.raw) }
 
 /// The lowest free group number, which a page keeps through all its documents.
@@ -47,6 +62,37 @@ pub fn Hosts.reserve(s: Hosts) -> u32 {
 /// Keeps what [[nt.net.Fetcher.token]] says, for calls from JavaScript that wait for the network.
 pub fn Hosts.set_fetcher(s: Hosts, token: (u64, u32)) { let _ = with_slot(s, { mut all => all.fetcher = token }) }
 pub fn Hosts.fetcher(s: Hosts) -> (u64, u32) { with_slot(s, { mut all => all.fetcher }) ?? (0, 0) }
+
+/// Lets the workers of these pages run on threads of their own. Whoever calls this has to look at
+/// [[Hosts.take_births]] and [[Hosts.take_stops]] after each turn.
+pub fn Hosts.allow_threads(s: Hosts, caller: nt.net.Caller) {
+    s.set_caller(caller)
+    let _ = with_slot(s, { mut all => all.has_threads = true })
+}
+/// Enough for a worker's thread, whose own workers take turns with it.
+pub fn Hosts.set_caller(s: Hosts, caller: nt.net.Caller) { let _ = with_slot(s, { mut all => all.caller = caller }) }
+/// Under what number a worker's page sends its requests.
+fn Hosts.owner_of(s: Hosts, group: u32) -> u32 { (with_slot(s, { mut all => all.owners }) ?? FIRST_OWNER) + group }
+fn Hosts.set_owners(s: Hosts, from: u32) { let _ = with_slot(s, { mut all => all.owners = from }) }
+/// Numbers for a thread of its own. The first is for the worker itself.
+fn Hosts.new_owners(s: Hosts) -> u32 {
+    with_slot(s) { mut all =>
+        all.last_block += 1
+        FIRST_OWNER + all.last_block * nt.net.OWNER_BLOCK
+    } ?? FIRST_OWNER
+}
+fn Hosts.has_threads(s: Hosts) -> bool { with_slot(s, { mut all => all.has_threads }) ?? false }
+pub fn Hosts.caller(s: Hosts) -> nt.net.Caller { with_slot(s, { mut all => all.caller }) ?? nt.net.Caller.none() }
+/// Workers that wait for a thread.
+pub fn Hosts.take_births(s: Hosts) -> Vec<Seed> { with_slot(s, { mut all => std.mem.take(mut all.births) }) ?? [] }
+/// Workers whose scripts have to stop now.
+pub fn Hosts.take_stops(s: Hosts) -> Vec<Remote> { with_slot(s, { mut all => std.mem.take(mut all.stops) }) ?? [] }
+fn Hosts.plant(s: Hosts, move seed: Seed) {
+    let slot = Option.Some(move seed)
+    let _ = with_slot(s, { mut all => if std.mem.replace(mut slot, .None) is .Some(x) { all.births.push(x) } })
+}
+fn Hosts.stop(s: Hosts, r: Remote) { let _ = with_slot(s, { mut all => all.stops.push(r) }) }
+
 /// Close the page's host first.
 pub fn Hosts.release(s: Hosts, group: u32) {
     let at = group.to_u64()
@@ -80,6 +126,10 @@ pub const FUNCTION: u32 = 7
 
 pub fn Arg.undefined() -> Arg { Arg { kind: UNDEFINED, at: 0, len: 0, pad: 0, number: 0.0, handle: 0 } }
 
+/// The operation that carries calls which waited: for each a head, then its arguments. The head is
+/// `this`, with the number of arguments in `pad` and the operation in `handle`.
+pub const WAITING_CALLS: u32 = 0xffff_ffff
+
 /// Whether an operation waits for the network, so that its call needs the page's real fetcher.
 pub fn needs_fetcher(op: u32) -> bool { op == IMPORT_SCRIPTS }
 
@@ -91,6 +141,7 @@ pub fn host_call(c: Call, args: [Arg], text: view str) needs { Js, nt.text.Shape
 
 /// Answers a call from V8. The operations that [[needs_fetcher]] names wait for the network.
 pub fn connected_call(c: Call, args: [Arg], text: view str) needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper, nt.paint.Raster } {
+    if c.op == WAITING_CALLS { return waiting_calls(c, args, text) }
     let is_direct = c.op & REFLECTED != 0 || c.op & ~SETS < EVENT_OPS && !is_scroll_op(c.op) && !is_input_action(c.op)
     if !is_direct { let _ = c.host.page.with({ mut p => if p.owes_frame { p.end_frame() } }) }
     if c.op == MOTION_LOAD || c.op == MOTION_HOST { return motion_call(c, args, text) }
@@ -145,15 +196,31 @@ priv fn only_reads(op: u32) -> bool {
         || op >= WINDOW_SELF && op <= PIXEL_RATIO || op >= QUERY && op <= CLOSEST || op is INNER_HTML | OUTER_HTML
 }
 
+/// Only members of canvas wait. They change nothing in the document.
+priv fn waiting_calls(c: Call, args: [Arg], text: view str) needs { Js, nt.text.Shaper, nt.paint.Raster } {
+    let _ = c.host.page.with() { mut p =>
+        let at: u64 = 0
+        while at < args.len() {
+            at = recorded_calls(mut p, c, args, at, text)
+            if at >= args.len() { break }
+            let end = at + 1 + args[at].pad.to_u64()
+            canvas_call(mut p, Call { op: args[at].handle.to_u32(), this: args[at], ..c }, args[at + 1..end], text)
+            at = end
+        }
+    }
+}
+
 /// Runs one DOM operation and says whether it left something to do once the page is back.
 priv fn dom_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) -> bool needs { Js, nt.text.Shaper, nt.paint.Raster } {
     let queued = p.now.len()
     if c.op & REFLECTED != 0 { reflect_call(mut p, c, args, text) }
     else if c.op & ~SETS >= CANVAS_OPS && c.op & ~SETS < CANVAS_OPS_END { canvas_call(mut p, c, args, text) }
+    else if c.op >= SVG_OPS && c.op < SVG_OPS_END { svg_call(mut p, c, args, text) }
     else {
         match (c.op & ~SETS) >> 8 {
             0 => node_call(mut p, c, args, text)
             1 => text_call(mut p, c, args, text)
+            2 if is_image_op(c.op) => image_call(mut p, c, args, text)
             2 => element_call(mut p, c, args, text)
             3 => document_call(mut p, c, args, text)
             4 => list_call(mut p, c, args, text)

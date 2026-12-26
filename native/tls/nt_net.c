@@ -48,6 +48,8 @@ static void event_free(event *e) {
   free(e->body.data);
   free(e);
 }
+/* What nt_net_take gave this thread last. A lane and its workers share a transport. */
+static _Thread_local event *lent;
 
 event *nt_emit(nt_net *net, uint64_t key, uint32_t kind, buffer body) {
   event *e = nt_need(calloc(1, sizeof *e));
@@ -717,7 +719,8 @@ void nt_net_close(nt_net *net) {
     event_free(net->first);
     net->first = next;
   }
-  event_free(net->lent);
+  event_free(lent);
+  lent = NULL;
   pthread_cond_destroy(&net->end);
   pthread_mutex_destroy(&net->lock);
   if (net->set) nt_poll_close(net->set);
@@ -852,8 +855,8 @@ static void resume(nt_net *net) {
 }
 
 int32_t nt_net_take(nt_net *net, uint32_t client, uint64_t wait_ns, nt_net_event *out) {
-  event_free(net->lent);
-  net->lent = NULL;
+  event_free(lent);
+  lent = NULL;
   pthread_mutex_lock(&net->lock);
   net->visits++;
   event **at = first_for(net, client);
@@ -887,7 +890,7 @@ int32_t nt_net_take(nt_net *net, uint32_t client, uint64_t wait_ns, nt_net_event
   } else tell(net);
   pthread_mutex_unlock(&net->lock);
   if (!e) return 0;
-  net->lent = e;
+  lent = e;
   *out = e->e;
   out->bytes = (nt_net_bytes){e->body.data, e->body.len};
   return 1;

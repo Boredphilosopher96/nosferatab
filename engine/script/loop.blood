@@ -39,6 +39,11 @@ pub fn turn(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetch
 priv fn turn_alone(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper } {
     let task = begin_task(h)
     let result = step(h)
+    // After every task, because a busy page would otherwise never let garbage collections finish.
+    if Js.run_engine_task() {
+        checkpoint(h)
+        result = .Ran
+    }
     if h.realm({ mut r => !r.missing.is_empty() }) == .Some(true) { note_missing(h) }
     if result == .Ran { end_task(h, task, "load") }
     // The parser keeps ids of open elements, also of those that a script removed.
@@ -81,7 +86,7 @@ priv fn step(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetc
         run_job(h, j)
         return .Ran
     }
-    if settle_fonts(h) || advance_load(h) { return .Ran }
+    if hear_storage(h) || hear_databases(h) || settle_fonts(h) || advance_load(h) { return .Ran }
     // Chromium shows what is there while it waits.
     h.look()
     if h.page.with({ mut p => p.pump() }) == .Some(true) { return .Ran }
@@ -91,12 +96,34 @@ priv fn step(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetc
     }
     if run_idle(h, false) { return .Ran }
     motion = motion_due(h)
+    let (awaited, online) = network_state(h)
     let until = h.realm() { mut r =>
         let at = r.timers.next_due()
-        if next_frame(mut r, wanted, motion) is .Some(f) { at = .Some(std.num.min(at ?? f, f)) }
-        at
+        if next_frame(mut r, wanted, motion) is .Some(f) {
+            at = .Some(std.num.min(at ?? f, f))
+            // A server doesn't hurry along, so a script's time limit for an answer must not either.
+            let hurries = r.quick > 0 && !r.watched && !awaited && (wanted || r.frames.is_wanted())
+            if hurries && r.time.hurry(at ?? f) { return Option.None }
+        }
+        r.time.idle = at.is_none() && !online
+        .Some(at)
     }
-    .Wait { until: until ?? .None }
+    match until { .Some(.Some(at)) => .Wait { until: at }, .Some(.None) => .Ran, .None => .Wait { until: .None } }
+}
+
+/// Whether an answer from the network is here that the page has not seen yet.
+pub fn has_news(h: Host) -> bool {
+    let queued = h.realm() { mut r =>
+        for i in 0..r.jobs.len() {
+            match r.jobs.get(i) {
+                .Some(j) => if j is .Page { task: .Answer { .. } } { return true }
+                .None => {}
+            }
+        }
+        false
+    }
+    if queued == .Some(true) { return true }
+    h.page.with({ mut p => p.later.any({ t => t is .Answer { .. } }) || p.has_news() }) ?? false
 }
 
 /// When the next frame runs, if one is wanted: for a script, or for what moves. The first question
@@ -318,6 +345,11 @@ pub fn finish_motion(h: Host) needs { std.sys.Clock, nt.text.Shaper } {
     let _ = h.page.with({ mut p => p.finish_motion() })
 }
 
+/// A driver sent a command, and is likely to wait for the frames that show what it did.
+pub fn expect_frames(h: Host) {
+    let _ = h.realm({ mut r => r.quick = QUICK_FRAMES })
+}
+
 /// A video needs a frame whenever something looks different.
 pub fn watch_frames(h: Host, on: bool) { let _ = h.realm({ mut r => r.watched = on }) }
 
@@ -338,6 +370,7 @@ priv fn run_frame(h: Host) needs { Js, nt.text.Shaper } {
     let _ = h.realm() { mut r =>
         r.last_frame = r.time.now / FRAME * FRAME
         r.frame_at = .None
+        r.quick = r.quick.saturating_sub(1)
     }
     follow_pointer(h)
     fire_scrolls(h)
@@ -491,7 +524,7 @@ pub fn loop_call(c: Call, args: [Arg], text: view str) needs { Js, std.sys.Clock
                 if r.time.stepped {
                     let _ = r.time.tell(0)
                     r.started_ms + r.now_ms()
-                } else { 0.0 }
+                } else if r.time.ahead > 0 { std.sys.Clock.wall().ns.to_f64() / 1_000_000.0 + r.time.ahead.to_f64() / 1_000_000.0 } else { 0.0 }
             }
             Js.ret_number(now ?? 0.0)
         }

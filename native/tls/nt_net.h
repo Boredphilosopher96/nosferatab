@@ -9,7 +9,7 @@
  * Certificates are checked against the system's trust store unless a request says otherwise. Redirects are not followed and
  * cookies are not kept: engine/net does both.
  *
- * One transport may be used from several threads, but only one of them may take events. */
+ * One transport may be used from several threads. An event is lent to the thread that took it. */
 #ifndef NT_NET_H
 #define NT_NET_H
 #include <stddef.h>

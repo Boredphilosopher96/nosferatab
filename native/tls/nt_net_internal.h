@@ -96,7 +96,6 @@ struct nt_net {
   /* `set` says that events wait. */
   int held;
   /* Of the thread that takes events. */
-  event *lent;
   char *ca_file;
 };
 

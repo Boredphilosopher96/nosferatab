@@ -12,12 +12,13 @@ priv struct Builder {
     /// after it matters.
     previous: BoxId
     lists: Lists
+    images: view nt.image.Images
 }
 
 /// The boxes of the whole document. Row 1 is the initial containing block. Writes `styles` only to
 /// intern the styles of anonymous boxes.
-pub fn build_boxes(doc: nt.dom.Doc, mut styles: nt.style.Styles, mut ledger: nt.base.Ledger) -> Boxes {
-    let b = Builder { boxes: Boxes.new(), previous: BoxId.none(), lists: Lists.new(styles) }
+pub fn build_boxes(doc: nt.dom.Doc, mut styles: nt.style.Styles, images: nt.image.Images, mut ledger: nt.base.Ledger) -> Boxes {
+    let b = Builder { boxes: Boxes.new(), previous: BoxId.none(), images, lists: Lists.new(styles) }
     b.boxes.by_node = Vec.filled(doc.bound(), BoxId.none())
     let root = doc.node(nt.dom.ROOT).first
     while !root.is_none() && doc.kind(root) != .Element { root = doc.node(root).next }
@@ -195,6 +196,8 @@ priv fn surround(mut b: Builder, mut styles: nt.style.Styles, id: BoxId) -> BoxI
     row.next = inner.next
     if inner.has(OUT_OF_FLOW | POSITIONED_BELOW) { row.flags = row.flags | POSITIONED_BELOW }
     if inner.has(PERCENT_HEIGHT) { row.flags = row.flags | PERCENT_INSIDE }
+    row.flags = row.flags | (inner.flags & ANCHOR_BELOW)
+    b.boxes.is_shuffled = true
     b.boxes.rows[id.at()] = row
     b.boxes.rows.push(BoxNode { parent: id, next: BoxId.none(), ..inner })
     if !inner.node.is_none() && inner.pseudo == .None { b.boxes.by_node[inner.node.at()] = moved }
@@ -207,26 +210,25 @@ priv fn surround(mut b: Builder, mut styles: nt.style.Styles, id: BoxId) -> BoxI
 }
 
 /// Moves the inline-level children of a block into an anonymous block, because a block-level
-/// sibling is about to join them. Floats and out-of-flow boxes before the first of them stay.
+/// sibling is about to join them. Floats and out-of-flow boxes among them come along, also those
+/// before the first. LayoutBlockFlow::MakeChildrenNonInline in Blink.
 priv fn wrap_lines(mut b: Builder, mut styles: nt.style.Styles, parent: BoxId) {
-    let p = b.boxes.get(parent)
     let before = BoxId.none()
-    let earlier = BoxId.none()
-    let start = p.first
-    while !start.is_none() && !b.boxes.get(start).in_flow() {
-        earlier = before
-        before = start
-        start = b.boxes.get(start).next
+    let start = b.boxes.get(parent).first
+    if !start.is_none() && b.boxes.get(start).has(OUTSIDE_MARKER) {
+        // After a marker, Blink had the anonymous block from the start, and it took one of them in.
+        while !start.is_none() && !b.boxes.get(start).in_flow() {
+            let next = b.boxes.get(start).next
+            if start != b.boxes.get(parent).first && !next.is_none() && b.boxes.get(next).in_flow() { break }
+            before = start
+            start = next
+        }
     }
-    // After a marker, Blink had the anonymous block from the start, and it took one of them in.
-    if !earlier.is_none() && b.boxes.get(p.first).has(OUTSIDE_MARKER) {
-        start = before
-        before = earlier
-    }
+    let p = b.boxes.get(parent)
     let row = anonymous_row(b, mut styles, parent)
     row.first = start
     row.last = p.last
-    row.flags = ANONYMOUS | INLINE_CHILDREN | (p.flags & POSITIONED_BELOW)
+    row.flags = ANONYMOUS | INLINE_CHILDREN | (p.flags & (POSITIONED_BELOW | ANCHOR_BELOW))
     let id = BoxId { raw: b.boxes.rows.len().to_u32() }
     b.boxes.rows.push(row)
     let at = start
@@ -283,16 +285,35 @@ priv fn add_generated(
     if styles.box_of(style).display == .None { return }
     let id = attach(mut b, mut styles, row, parent)
     if id.is_none() { return }
+    if styles.is_anchored(style) {
+        // Its implicit anchor is the box of its element.
+        let up = b.boxes.of(node)
+        if !up.is_none() { b.boxes.mark_anchor(up) }
+    }
     let content = ""
     for p in styles.pseudos_of(node) {
         if p.kind == which { content = p.content.clone() }
     }
     if b.lists.content(doc, styles, node, which, style) is .Some(t) { content = move t }
     if content.is_empty() { return }
-    b.boxes.generated.push(move content)
-    let text = b.boxes.generated.len().to_u32()
-    attach(mut b, mut styles, BoxNode { node, pseudo: which, style, text, kind: .Text, flags: INLINE_LEVEL, ..empty_box() }, id)
+    add_content(mut b, mut styles, node, which, style, content, id)
     b.previous = id
+}
+
+/// The boxes for what `content` made: its text, and its images between that.
+priv fn add_content(mut b: Builder, mut styles: nt.style.Styles, node: nt.base.NodeId, which: nt.style.Pseudo, style: nt.base.StyleId, content: str, id: BoxId) {
+    let image: u32 = 0
+    for part in content.split(nt.style.IMAGE_IN_CONTENT) {
+        if image != 0 {
+            let plain = styles.anonymous(style, .Inline)
+            attach(mut b, mut styles, BoxNode { node, pseudo: which, style: plain, text: image, kind: .Replaced, flags: INLINE_LEVEL | NEW_CONTEXT, ..empty_box() }, id)
+        }
+        image += 1
+        if part.is_empty() { continue }
+        b.boxes.generated.push(part.clone())
+        let text = b.boxes.generated.len().to_u32()
+        attach(mut b, mut styles, BoxNode { node, pseudo: which, style, text, kind: .Text, flags: INLINE_LEVEL, ..empty_box() }, id)
+    }
 }
 
 /// Kind and flags of an element's box, from its style alone.
@@ -323,7 +344,7 @@ priv fn element_row(styles: nt.style.Styles, mut ledger: nt.base.Ledger, node: n
         }
         .Table | .TableCell | .TableCaption => { flags = flags | NEW_CONTEXT }
         .InlineTable => { flags = flags | NEW_CONTEXT | INLINE_LEVEL }
-        _ => { if styles.container_axes(style) != 0 { flags = flags | NEW_CONTEXT } }
+        _ => { if styles.container_axes(style) != 0 || contains_layout(styles, style) { flags = flags | NEW_CONTEXT } }
     }
     if is_loose { flags = flags & ~INLINE_LEVEL }
     flags = flags | holding_flags(styles, style, row.kind == .Inline, false)
@@ -336,6 +357,7 @@ priv fn element_row(styles: nt.style.Styles, mut ledger: nt.base.Ledger, node: n
         || s.position == .Relative && (refers_to_container(inset.top) || refers_to_container(inset.bottom))) {
         flags = flags | PERCENT_HEIGHT
     }
+    if styles.anchor_use.names && nt.style.rare_value(styles, style, nt.css.prop.ANCHOR_NAME) is .Some(_) { flags = flags | IS_ANCHOR }
     row.flags = flags
     row
 }
@@ -359,6 +381,9 @@ priv fn add_element(
     let style = styles.of(node)
     let display = styles.box_of(style).display
     if display == .None { return }
+    let n = doc.node(node)
+    // SVGElement::LayoutObjectIsNeeded in Blink: outside a drawing a shape has nothing to show, nor has what is in it.
+    if n.ns == .Svg && n.name != nt.base.names.SVG { return }
     if depth >= MAX_BUILD_DEPTH {
         ledger.note(.Layout, .Visual, "layout.depth", node)
         return
@@ -367,8 +392,8 @@ priv fn add_element(
         add_children(mut b, doc, mut styles, mut ledger, node, style, parent, depth)
         return
     }
-    let n = doc.node(node)
     let row = element_row(styles, mut ledger, node, style)
+    let home = parent
     let justify = styles.flex_of(style).justify_self
     if justify != .Auto && justify != .Normal && !row.has(INLINE_LEVEL) && styles.box_of(b.boxes.get(parent).style).display == .Block {
         ledger.note(.Layout, .Visual, "css.justify-self.block", node)
@@ -379,21 +404,22 @@ priv fn add_element(
         attach(mut b, mut styles, row, parent)
         return
     }
+    if n.ns == .Html && n.name == nt.base.names.IMG && shows_alt(b.images, doc, node) {
+        add_alt(mut b, doc, mut styles, row, parent)
+        return
+    }
     if is_replaced(n) {
         row.kind = .Replaced
         row.flags = row.flags | NEW_CONTEXT
-        attach(mut b, mut styles, row, parent)
+        let id = attach(mut b, mut styles, row, parent)
+        if n.ns == .Svg && !id.is_none() && styles.has_foreign { add_foreign(mut b, doc, mut styles, mut ledger, node, id, depth) }
         return
     }
     if n.ns == .Html {
         let widget = widget_of(doc, styles, mut ledger, node, style)
         if widget != .None { seal(mut row, widget) }
         if n.name == nt.base.names.FIELDSET && row.kind == .Block { row.flags = row.flags | NEW_CONTEXT }
-        let around = b.boxes.get(parent)
-        let has_items = styles.box_of(around.style).display is .Flex | .InlineFlex | .Grid | .InlineGrid
-        if n.name == nt.base.names.LEGEND && has_items && !around.node.is_none() && doc.node(around.node).name == nt.base.names.FIELDSET {
-            ledger.note(.Layout, .Visual, "layout.fieldset.items", node)
-        }
+        if n.name == nt.base.names.LEGEND && row.in_flow() { home = legend_home(b, doc, parent) }
     }
     // `overflow` on the root element, or else on `body`, scrolls the page instead of the element.
     if parent == VIEWPORT_BOX {
@@ -408,8 +434,14 @@ priv fn add_element(
         if is_plain && !clips(root) && styles.flex_of(style).align_content == .Normal { row.flags = row.flags & ~NEW_CONTEXT }
     }
     let before = b.previous
-    let id = attach(mut b, mut styles, row, parent)
+    let split: Option<(nt.base.StyleId, nt.base.StyleId)> = if n.ns == .Html && n.name == nt.base.names.FIELDSET && has_items(styles, style) && has_legend(doc, node) {
+        .Some(styles.split_container(style))
+    } else { .None }
+    if split is .Some(s) { row.style = s.0 }
+    let id = attach(mut b, mut styles, row, home)
     if id.is_none() { return }
+    let inside = id
+    if split is .Some(s) { inside = attach(mut b, mut styles, BoxNode { style: s.1, flags: ANONYMOUS | NEW_CONTEXT | PERCENT_HEIGHT, ..empty_box() }, id) }
     b.previous = BoxId.none()
     let is_item = display == .ListItem
     let number = if is_item { b.lists.number(doc, styles, node, style) } else { 0 }
@@ -417,7 +449,7 @@ priv fn add_element(
     if is_item { add_marker(mut b, doc, mut styles, node, style, number, id) }
     if row.widget.has_editor() { add_editor(mut b, doc, mut styles, node, style, id) }
     else if row.widget == .Button && n.name == nt.base.names.INPUT { add_control_text(mut b, node, .Value, style, id, button_label(doc, node)) }
-    else { add_children(mut b, doc, mut styles, mut ledger, node, style, id, depth) }
+    else { add_children(mut b, doc, mut styles, mut ledger, node, style, inside, depth) }
     b.lists.leave_box(doc, styles, node)
     if styles.pseudo_of(node, .FirstLetter) is .Some(letter) {
         b.boxes.has_split = true

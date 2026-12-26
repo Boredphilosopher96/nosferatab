@@ -8,9 +8,10 @@ start, a few loads, and many small updates with a look after each. So the number
 
 ## The goal
 
-**Twice as fast as Lightpanda in half its memory, and ten times faster than headless Chromium in a tenth
-of its memory.** Where both apply, the stricter one is the gate. Speed means latency: every moment an agent
-waits, not only screenshots. Video is part of it. A benchmark that misses is a bug or is explained in this file.
+**In everything an agent does, twice as fast as the faster of Lightpanda and Chromium, in no more memory than
+now, and with the same picture.** At least as fast as the faster one is the minimum. Speed means latency:
+every moment an agent waits, not only screenshots. Video is part of it. A benchmark that misses is a bug or
+is explained in this file. The older goal of ten times Chromium stands where it is stricter.
 
 ### Where can twice Lightpanda come from?
 
@@ -186,6 +187,45 @@ display list 40, everything else 20. Each package tests its own share.
   `Browser.start_record` and `Browser.take_record`, and goes on over navigations. It doesn't know
   garbage collection, raster or network times.
 
+## What one step costs on a heavy app
+
+**Why did a step take 33 ms when the engine worked for 8?** We took a React dashboard with 5,000 rows, a
+virtual table and canvas charts (`harness/perf/dashboard`), and an agent that acts, waits for two animation
+frames as Playwright does, and takes a screenshot. Linux x64, median, ms:
+
+| Step | Before | Now | Chromium | What it was |
+|---|---|---|---|---|
+| Load until ready | 390 | 250 | 280 | V8 left line numbers out while compiling, and compiled the 2.7 MB bundle again for each `Error` that a framework made |
+| Hover a chart | 34 | 10 | 150 | Two ticks of a 60 Hz display that nobody looks at |
+| Scroll the table | 33 | 15 | 134 | The same, and a full garbage collection after every pause: 22 to 45% of a step's instructions |
+
+None of these was a slow loop. So look for work that nobody needs before you make work faster:
+
+- **Frames without a wait** (`Timeline.hurry`). For 8 frames after a command, the page's clock moves on to the
+  next frame when the page waits for nothing else. The page still sees frames 16.7 ms apart, and its timers,
+  `Date` and `performance.now()` move along. It doesn't happen while a request is open, since servers don't
+  hurry, nor while somebody records.
+- **The compiler sees the whole program.** Blood inlines nothing from one source file into another without
+  `--lto thin`. With it a page takes 14 to 23% fewer instructions. Profiles for the compiler (`--pgo`) add nothing.
+
+## Caches
+
+**A cache is the last resort,** because it often hides a slow design: first remove the work, then lay out the
+data better, then use SIMD. A cache needs a size limit, a rule for when an entry is stale, and a measurement. We
+built the program once without each of these and counted instructions for four captures (two fixtures of
+`13-pages`, an article, and 1,000 rows that repeat 100 styles):
+
+| Cache | Limit | Stale when | Without it |
+|---|---|---|---|
+| Shaped words (`text/words.blood`) | 2,048 words | Never: the key has the fonts and the text | 0 to 1.4% more |
+| Shared styles (`style/resolve.blood`) | Emptied with the style tables, when they have grown | The viewport, the root's font size or a sheet changes | 0 to 2.5% more |
+| Selector answers (`css/matcher.blood`) | 256 | Lives for one pass over an unchanged document | Nothing. Only `:has()` may justify it |
+
+Two more, for names of tags and for names lately met, hid a slow lookup: 10,000 table rows as `innerHTML` took 46 ms
+instead of 27 without one of them. A table made at compile time (`base/known.blood`) replaced both, and is quicker.
+
+Layout results, HTTP answers, images and glyphs are kept too, and are still to be measured this way.
+
 ## Where the time should go, and what we do about it
 
 | Cost | Approach |
@@ -206,6 +246,6 @@ display list 40, everything else 20. Each package tests its own share.
 
 1. Measure before optimizing, on arm64, in a release build.
 2. Every optimization keeps the slow version in tests as its reference.
-3. A cache needs a named key, a named event that empties it, and a size limit.
+3. A cache needs a named key, a named event that empties it, a size limit, and a line in the table above with what it saves.
 4. Memory that only a command needs is freed when the command ends. An idle page holds its document,
    its results and its script heap, nothing else.
