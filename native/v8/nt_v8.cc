@@ -380,7 +380,8 @@ bool convert(const Method &m, Local<v8::Context> cx, uint32_t i, char letter, Lo
   nt_v8_rt *rt = m.rt;
   v8::Isolate *iso = rt->iso;
   a = {NT_V8_UNDEFINED, 0, 0, 0, 0, 0};
-  if (i >= m.required && v->IsUndefined()) return true;
+  // `add(undefined)` names a token, unlike an argument that was left out.
+  if (i >= m.required && v->IsUndefined() && !(m.rest && letter == 'S')) return true;
   bool nothing = v->IsNullOrUndefined();
   switch (letter) {
     case 's':

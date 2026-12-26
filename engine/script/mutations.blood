@@ -16,6 +16,8 @@ priv struct Watch {
     filter: Option<Vec<nt.base.Atom>>
     /// Follows a removed subtree until the records are delivered.
     transient: bool
+    /// The node that a script observed, also for a transient one.
+    from: u32
 }
 
 priv struct Watched { generation: u32, list: Vec<Watch> }
@@ -84,6 +86,8 @@ priv struct Group {
     removed: Vec<nt.base.NodeId>
     /// What followed the last removed node.
     next: nt.base.NodeId
+    /// See [[nt.page.Mutation]]. Then `next` was right at that time too.
+    prev: Option<nt.base.NodeId>
 }
 
 /// Every node from `n` up to `end` arrived in this batch.
@@ -103,9 +107,9 @@ priv fn takes_added(d: nt.dom.Doc, g: Group, batch: [nt.page.Mutation], n: nt.ba
     is_new_run(d, batch, n, g.next)
 }
 
-priv fn takes_removed(g: Group, n: nt.base.NodeId, next: nt.base.NodeId) -> bool {
-    // `replaceWith` adds first.
-    if g.added.len() > 0 { return g.removed.is_empty() && next == g.added[0] }
+priv fn takes_removed(d: nt.dom.Doc, g: Group, n: nt.base.NodeId, next: nt.base.NodeId) -> bool {
+    // `replaceWith` adds first, and `outerHTML` does so in front of the old node.
+    if g.added.len() > 0 { return g.removed.is_empty() && (next == g.added[0] || next == d.node(g.added[g.added.len() - 1]).next) }
     g.next == n
 }
 
@@ -166,8 +170,8 @@ priv fn add_records(p: nt.page.Page, mut o: Observers, mut objects: Objects, tar
             r.added = objects.add(.Static { nodes: [p.doc.handle(n) for n in x.added] })
             r.removed = objects.add(.Static { nodes: [p.doc.handle(n) for n in x.removed] })
             let next = if x.added.is_empty() { x.next } else { p.doc.node(x.added[x.added.len() - 1]).next }
-            if !next.is_none() && p.doc.node(next).parent != x.parent { next = nt.base.NodeId.none() }
-            let prev = if x.added.len() > 0 { p.doc.node(x.added[0]).prev } else if next.is_none() { p.doc.node(x.parent).last } else { p.doc.node(next).prev }
+            if !next.is_none() && x.prev.is_none() && p.doc.node(next).parent != x.parent { next = nt.base.NodeId.none() }
+            let prev = if x.prev is .Some(known) { known } else if x.added.len() > 0 { p.doc.node(x.added[0]).prev } else if next.is_none() { p.doc.node(x.parent).last } else { p.doc.node(next).prev }
             if !prev.is_none() {
                 r.prev = .Some(p.doc.handle(prev))
                 pinned.push(p.doc.handle(prev))
@@ -220,7 +224,7 @@ priv fn flush(p: nt.page.Page, mut o: Observers, mut objects: Objects, mut open:
 /// Writes the record of one group, which goes on empty.
 priv fn flush_one(p: nt.page.Page, mut o: Observers, mut objects: Objects, mut g: Group) {
     let parent = g.parent
-    let full = std.mem.replace(mut g, Group { parent, added: [], removed: [], next: nt.base.NodeId.none() })
+    let full = std.mem.replace(mut g, Group { parent, added: [], removed: [], next: nt.base.NodeId.none(), prev: .None })
     add_records(p, mut o, mut objects, parent, .ChildList, nt.base.Atom.none(), .None, .Some(move full))
 }
 
@@ -268,9 +272,10 @@ priv fn record_changes(p: nt.page.Page, mut o: Observers, mut objects: Objects, 
             }
             .Removed { parent, node, next } => {
                 let i = open_group(p.doc, mut open, parent)
-                if !is_fresh(open[i]) && !takes_removed(open[i], node, next) { flush_one(p, mut o, mut objects, mut open[i]) }
+                if !is_fresh(open[i]) && !takes_removed(p.doc, open[i], node, next) { flush_one(p, mut o, mut objects, mut open[i]) }
                 open[i].removed.push(node)
                 open[i].next = next
+                open[i].prev = m.prev
                 follow_removed(p.doc, mut o, parent, node)
             }
             // From [[nt.page.Page.end_records]].
@@ -286,7 +291,7 @@ priv fn is_fresh(g: Group) -> bool { g.added.is_empty() && g.removed.is_empty() 
 priv fn open_group(d: nt.dom.Doc, mut open: Vec<Group>, parent: nt.base.NodeId) -> u64 {
     if open.find_index({ g => g.parent == parent }) is .Some(i) { return i }
     let _ = d
-    open.push(Group { parent, added: [], removed: [], next: nt.base.NodeId.none() })
+    open.push(Group { parent, added: [], removed: [], next: nt.base.NodeId.none(), prev: .None })
     open.len() - 1
 }
 
@@ -298,8 +303,10 @@ pub fn queue_mutations(h: Host) needs { Js } {
         let made = h.realm() { mut r =>
             let _ = with_objects(h.objects) { mut objects => record_changes(p, mut r.observers, mut objects, batch) }
             if r.observers.scheduled { return Option.None }
+            // Following a removed subtree ends then too, even if nobody wants a record.
+            let follows = !r.observers.transients.is_empty()
             for row in r.observers.rows {
-                if row.records.len() > 0 {
+                if row.records.len() > 0 || follows && row.held.is_some() {
                     r.observers.scheduled = true
                     return Option.Some(row.world)
                 }
@@ -564,7 +571,7 @@ priv fn observe(c: Call, args: [Arg]) needs { Js } {
     let dict = arg(args, 1)
     let x = Watch {
         observer: c.this.at, kinds: [false, false, false], subtree: false, old_attribute: false, old_text: false
-        filter: .None, transient: false
+        filter: .None, transient: false, from: arg(args, 0).at
     }
     let attributes: Option<bool> = .None
     let text: Option<bool> = .None
@@ -621,6 +628,11 @@ priv fn observe(c: Call, args: [Arg]) needs { Js } {
             if r.observers.watched.remove(target.node.raw) is .Some(before) {
                 before.list.retain({ y => y.observer != id || y.transient })
                 r.observers.watched.insert(target.node.raw, before)
+                for raw in r.observers.transients.clone() {
+                    let .Some(there) = r.observers.watched.remove(raw) else { continue }
+                    there.list.retain({ y => y.observer != id || !y.transient || y.from != target.node.raw })
+                    r.observers.watched.insert(raw, there)
+                }
             }
             watch(mut r.observers, target, w)
             for v in sweep_dead(p.doc, mut r.observers) { out.push(v) }
