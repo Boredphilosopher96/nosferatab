@@ -11,7 +11,8 @@
 #include <string.h>
 
 // More waiting frames than this would only hold memory: the next frame shows everything anyway.
-#define MAX_WAITING 3
+static uint32_t knob(const char *name, uint32_t usual) { const char *v = getenv(name); return v ? (uint32_t)atoi(v) : usual; }
+#define MAX_WAITING knob("NT_VT_WAITING", 3)
 #define TICKS 90000
 
 typedef struct unit {
@@ -109,7 +110,8 @@ static int start(encoder *e) {
     VTSessionSetProperty(s, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_High_AutoLevel);
     // The file format relies on frames coming out in the order they went in.
     if (VTSessionSetProperty(s, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse) != noErr) return 0;
-    VTSessionSetProperty(s, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
+    VTSessionSetProperty(s, kVTCompressionPropertyKey_RealTime, knob("NT_VT_REALTIME", 1) ? kCFBooleanTrue : kCFBooleanFalse);
+    if (knob("NT_VT_SPEED", 0)) VTSessionSetProperty(s, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue);
     set_number(s, kVTCompressionPropertyKey_MaxFrameDelayCount, 1);
     set_number(s, kVTCompressionPropertyKey_ExpectedFrameRate, e->fps);
     set_number(s, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, 10);
@@ -166,7 +168,7 @@ uint64_t nt_vt_open(uint32_t width, uint32_t height, uint32_t fps) {
     pthread_mutex_init(&e->lock, NULL);
     pthread_cond_init(&e->done, NULL);
     // The page has the fast cores. This work can wait for the others.
-    e->queue = dispatch_queue_create("nosferatab.video", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+    e->queue = dispatch_queue_create("nosferatab.video", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, knob("NT_VT_FAST", 0) ? QOS_CLASS_USER_INITIATED : QOS_CLASS_UTILITY, 0));
     dispatch_async(e->queue, ^{
         if (start(e)) return;
         pthread_mutex_lock(&e->lock);

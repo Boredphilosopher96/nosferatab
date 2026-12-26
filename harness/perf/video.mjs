@@ -145,4 +145,17 @@ try {
     console.log('\n| 5 s of page time | Peak MB | Private MB | Real ms | Video |\n| --- | ---: | ---: | ---: | --- |');
     for (let i = 0; i < Number(o.runs); i++) for (const what of ['nothing drawn', 'screenshot', 'recording']) await memory(what);
   }
+  if (wanted.includes('encoder')) {
+    console.log('\n| Settings | Peak MB | Private MB | Real ms | Video |\n| --- | ---: | ---: | ---: | --- |');
+    const sets = [{}, { WAITING: 2 }, { WAITING: 6 }, { FAST: 1 }, { REALTIME: 0 }, { SPEED: 1 }, { FAST: 1, REALTIME: 0 }, { FAST: 1, REALTIME: 0, WAITING: 2 }, { FAST: 1, REALTIME: 0, SPEED: 1 }];
+    const jobs = [];
+    for (let i = 0; i < Number(o.runs); i++) jobs.push(...sets);
+    for (let i = jobs.length - 1; i > 0; i--) { const k = Math.floor(Math.random() * (i + 1)); [jobs[i], jobs[k]] = [jobs[k], jobs[i]]; }
+    for (const s of jobs) {
+      for (const k of ['WAITING', 'FAST', 'REALTIME', 'SPEED']) if (k in s) process.env[`NT_VT_${k}`] = String(s[k]); else delete process.env[`NT_VT_${k}`];
+      process.stdout.write(`${JSON.stringify(s)}\n`);
+      await memory('recording');
+      console.log(`file ${fs.statSync(path.join(dir, 'a.mp4')).size} bytes`);
+    }
+  }
 } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); }
