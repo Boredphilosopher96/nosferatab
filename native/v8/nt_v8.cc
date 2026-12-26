@@ -2306,6 +2306,17 @@ void describe_failure(nt_v8_rt *rt, Local<v8::Context> cx, Local<Value> thrown, 
     Local<Value> url = m->GetScriptResourceName();
     if (!url.IsEmpty() && url->IsString()) f.url = utf8(iso, url.As<v8::String>());
   }
+  rt->thrown_at.Reset();
+  if (!m.IsEmpty() && !thrown->IsNativeError()) rt->thrown_at.Reset(iso, m->GetStackTrace());
+  // What isn't an error is reported as `String()` writes it. That runs code of the page only if it has a `toString` of
+  // its own, and then V8's own words stay.
+  if (f.message.rfind("#<", 0) == 0 && thrown->IsObject() && !thrown->IsProxy()) {
+    Local<Value> own, usual;
+    Local<v8::String> text;
+    if (thrown.As<v8::Object>()->Get(cx, literal(iso, "toString")).ToLocal(&own) && v8::Object::New(iso)->Get(cx, literal(iso, "toString")).ToLocal(&usual) &&
+        own->StrictEquals(usual) && thrown.As<v8::Object>()->ObjectProtoToString(cx).ToLocal(&text))
+      f.message = utf8(iso, text);
+  }
   World *w = world_of(cx);
   bool ours;
   if (w && !w->dom_exception.IsEmpty() && thrown->IsObject() && thrown->InstanceOf(cx, w->dom_exception.Get(iso)).To(&ours) && ours) {
@@ -4157,6 +4168,7 @@ void nt_v8_snapshot(nt_v8_rt *rt, uint32_t id, nt_v8_text *o) {
   rt->own_scripts.clear();
   rt->error_object.Reset();
   rt->trusted.Reset();
+  rt->thrown_at.Reset();
   rt->last_context.Reset();
   rt->failure = {};
   rt->taken = {};

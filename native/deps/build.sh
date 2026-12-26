@@ -209,10 +209,11 @@ skia_file() {
     -ffunction-sections -fdata-sections "${more[@]}" -include "$here/skia/config.h" -I. $inc -c "$from" -o "$dir/$(basename "${1%.*}").o"
 }
 build_skia() {
-  local tmp=$1 src lib
+  local tmp=$1 src lib webp
   src=$(headers skia-source /include/ /src/ /modules/skcms/ /LICENSE)
   lib=$(skia_archive "$src" "$(skia_libs "$(unpacked_skia)")/libskia.a")
-  for file in "$native"/skia/*.cc; do compile "$tmp" "$file" -include "$here/skia/config.h" -isystem "$src"; done
+  webp=$(headers webp-headers /src/webp/ /COPYING)/src
+  for file in "$native"/skia/*.cc; do compile "$tmp" "$file" -include "$here/skia/config.h" -isystem "$src" -isystem "$webp"; done
   seal "$native/skia/lib/libnt_sk.a" "$native/skia/nt_sk.h" nt_sk_ "$tmp"/nt_sk*.o "$lib"
 }
 build_text() {
@@ -264,7 +265,7 @@ crypto_file() {
   "$cxx" -O2 -DNDEBUG -DBORINGSSL_IMPLEMENTATION -w -fvisibility=hidden -ffunction-sections -fdata-sections "${more[@]}" -Iinclude -c "$1" -o "$dir/${1//\//_}.o"
 }
 build_crypto() {
-  local tmp=$1 src lib
+  local tmp=$1 src lib webp
   src=$(headers boringssl /include/ /crypto/ /gen/ /third_party/fiat/ /LICENSE)
   lib=$(crypto_archive "$src")
   compile "$tmp" "$native/crypto/nt_crypto.cc" -isystem "$src/include"

@@ -77,6 +77,8 @@ pub struct Subframes {
     pub strangers: Vec<(World, Value)>
     /// Of the outermost page: goes up when a frame comes, goes or gets another document.
     pub changes: u32
+    /// Of the outermost page: loads of frames that ended before a driver looked, whose numbers rest until it did.
+    priv brief: Vec<BriefLoad>
     /// Of the outermost page: what a driver runs in each new document of a frame before anything else does.
     pub scripts: Vec<FrameScript>
     /// The worlds of drivers in this document, by their names.
@@ -102,7 +104,17 @@ pub struct FrameView {
     pub asked: str
 }
 
-pub fn Subframes.new() -> Subframes { Subframes { rows: [], left: [], around: .None, key: 0, last_key: 0, looked: 0, last_document: 0, name: "", status: "", domain: .None, strangers: [], changes: 0, scripts: [], worlds: [] } }
+/// A document that a frame gave up on.
+pub struct BriefLoad {
+    /// [[FrameView.key]] of the frame.
+    pub frame: u32
+    /// The number in the network session.
+    pub owner: u32
+    pub url: str
+}
+priv const MAX_BRIEF: u64 = 64
+
+pub fn Subframes.new() -> Subframes { Subframes { rows: [], left: [], around: .None, key: 0, last_key: 0, looked: 0, last_document: 0, name: "", status: "", domain: .None, strangers: [], changes: 0, brief: [], scripts: [], worlds: [] } }
 pub fn Subframes.is_empty(s: Subframes) -> bool { s.rows.is_empty() && s.left.is_empty() }
 
 pub fn around(h: Host) -> Option<Around> { h.with_web({ mut w => w.subframes.around }) ?? .None }
@@ -411,6 +423,7 @@ priv fn send_subframe(h: Host, node: nt.base.NodeRef, move to: Stop, placing: Pl
     let hosts = h.with_web({ mut w => w.workers.hosts }) ?? Hosts { raw: 0 }
     let group = hosts.reserve()
     let owner = FIRST_OWNER + group
+    let outer = origins_around(h)
     let within: Option<nt.net.Url> = if joins_sites(h) { .None } else {
         let (top, is_one) = outermost(h)
         .Some(if is_one { top } else { nt.net.Url.blank() })
@@ -419,8 +432,9 @@ priv fn send_subframe(h: Host, node: nt.base.NodeRef, move to: Stop, placing: Pl
         let ask = nt.net.Ask.get(url, .Document, owner, from)
         ask.policy = policy
         ask.framed = true
+        ask.outer = outer.clone()
         ask.within = within.clone()
-        if body is .Some(f) { ask.send_form(f.mime, f.bytes.view_of()) }
+        if body is .Some(f) { ask.send_form(f.mime, f.bytes.view_of(), f.files) }
         if reloads { ask.cache = .NoCache }
         let _ = p.network().with({ mut s => s.inherit(owner, p.net_owner) })
         p.start(ask)
@@ -468,7 +482,26 @@ priv fn is_too_deep(h: Host, url: nt.net.Url) -> bool {
 
 /// Gives up on the document that a frame waits for.
 priv fn stop_arriving(h: Host, node: nt.base.NodeRef) {
-    if take_arriving(h, node) is .Some(.Request { id: _, group, asked: _ }) { drop_request(h, group) }
+    let .Some(.Request { id: _, group, asked }) = take_arriving(h, node) else { return }
+    let key = h.with_web({ mut w => { let at = w.subframes.find(node); if at < w.subframes.rows.len() { w.subframes.rows[at].key } else { 0 } } }) ?? 0
+    let is_seen = h.page.with({ mut p => p.net.with({ mut s => s.is_observed() }) }) == .Some(.Some(true))
+    let rests = is_seen && topmost(h).with_web() { mut w =>
+        if w.subframes.brief.len() >= MAX_BRIEF { return false }
+        w.subframes.brief.push(BriefLoad { frame: key, owner: FIRST_OWNER + group, url: asked.href() })
+        true
+    } == .Some(true)
+    if rests {
+        frame_changed(h)
+        let _ = h.page.with({ mut p => p.net.with({ mut s => s.close_owner(FIRST_OWNER + group) }) })
+    } else { drop_request(h, group) }
+}
+
+/// The loads that frames gave up on since the last call. Other frames can use their numbers from here on.
+pub fn take_brief_loads(top: Host) -> Vec<BriefLoad> {
+    top.with_web() { mut w =>
+        for x in w.subframes.brief { w.workers.hosts.release(x.owner - FIRST_OWNER) }
+        std.mem.take(mut w.subframes.brief)
+    } ?? []
 }
 
 priv fn drop_request(h: Host, group: u32) {
@@ -609,14 +642,8 @@ priv fn arrive_subframe(h: Host, node: nt.base.NodeRef) -> bool needs { Js, std.
     let .Some(page) = make_page(h, node, group) else { return false }
     let reason = ""
     match move got {
+        .Loaded { id: _, head, body: _ } if !may_embed(h, head) => { reason = "net::ERR_BLOCKED_BY_RESPONSE" }
         .Loaded { id: _, head, body } => {
-            if !may_embed(h, head) {
-                // Nobody gets to see that document, but the frame did load something.
-                let start = Start { url: asked, bytes: [], charset: "utf-8", home: .Some(nobody(group)), base: .None }
-                open_subframe(h, node, move page, move start)
-                note(h, "net.frame-refused", no_node())
-                return true
-            }
             let shown: Result<nt.page.Fetched, nt.page.LoadFailed> = try page.show(head, move body)
             match move shown {
                 .Ok(file) => {
@@ -660,8 +687,21 @@ priv fn arrive_subframe(h: Host, node: nt.base.NodeRef) -> bool needs { Js, std.
         return true
     }
     note(h, "net.frame-failed", no_node())
-    open_subframe(h, node, move page, Start { url: asked, bytes: [], charset: "utf-8", home: .Some(nobody(group)), base: .None })
+    let page_of_error = nt.net.Url.parse("chrome-error://chromewebdata/", .None) ?? asked
+    open_subframe(h, node, move page, Start { url: page_of_error, bytes: [], charset: "utf-8", home: .Some(nobody(group)), base: .None })
     true
+}
+
+/// The origins of a document and of all that are around it, which a server may want to know of a frame.
+priv fn origins_around(h: Host) -> Vec<str> {
+    let out: Vec<str> = []
+    let at = h
+    while true {
+        out.push(origin_of(at.page.with({ mut p => p.asker() }) ?? nt.net.Url.blank()))
+        let .Some(a) = around(at) else { break }
+        at = a.host
+    }
+    out
 }
 
 /// An origin that no other document has.
@@ -672,62 +712,13 @@ priv fn inherited(h: Host) -> (nt.net.Url, nt.net.Url) {
     h.page.with({ mut p => (p.maker(), p.base_url.clone()) }) ?? (nt.net.Url.blank(), nt.net.Url.blank())
 }
 
-/// Whether the server lets its document appear inside the page and those around it.
+/// Whether the policy of the page about what it embeds lets this document in.
+/// Cross-Origin-Embedder-Policy, in "check a navigation response's adherence" of the HTML standard.
 priv fn may_embed(h: Host, head: nt.net.Head) -> bool {
-    let url = nt.net.Url.parse(head.url, .None) ?? nt.net.Url.blank()
-    let own = origin_of(url)
-    let outer: Vec<str> = []
-    let at = h
-    while true {
-        outer.push(origin_of(at.page.with({ mut p => p.asker() }) ?? nt.net.Url.blank()))
-        let .Some(a) = around(at) else { break }
-        at = a.host
-    }
-    let others = outer.find_index({ o => o != own }).is_some()
     let (wanted, from) = h.page.with({ mut p => (p.embedding, p.asker()) }) ?? (nt.net.Embedding.Anything, nt.net.Url.blank())
-    if wanted != .Anything && url.is_http() {
-        if nt.net.read_embedding(head.headers, url) == .Anything || !nt.net.may_enter(head.headers, from, url, .Allowed) { return false }
-    }
-    // The policy, where there is one, counts instead of the older header.
-    let policy = nt.net.joined_header(head.headers, "content-security-policy") ?? ""
-    let decided = false
-    for one in std.text.split(policy, ",") {
-        for directive in std.text.split(one, ";") {
-            let words = [w.clone() for w in std.text.split_whitespace(directive)]
-            if words.is_empty() || !words[0].eq_ignore_ascii_case("frame-ancestors") { continue }
-            decided = true
-            for o in outer { if words[1..].find_index({ w => allows(w, o, own) }).is_none() { return false } }
-        }
-    }
-    if decided { return true }
-    let options = std.text.ascii_lower_str(nt.net.joined_header(head.headers, "x-frame-options") ?? "")
-    for word in std.text.split(options, ",") {
-        let w = word.trim()
-        if w == "deny" || w == "sameorigin" && others { return false }
-    }
-    true
-}
-
-/// Whether one word of `frame-ancestors` allows a page from `origin`. `own` is the server's own origin.
-priv fn allows(word: str, origin: str, own: str) -> bool {
-    if word.eq_ignore_ascii_case("'self'") { return origin == own }
-    if word == "*" { return origin.starts_with("http://") || origin.starts_with("https://") }
-    if word.ends_with(":") { return origin.starts_with(word) }
-    let at = origin.find("://") ?? origin.len()
-    if at == origin.len() { return false }
-    let (scheme, place) = (origin[0..at].clone(), origin[at + 3..].clone())
-    let wanted = word.clone()
-    if (try word.find("://")).ok() is .Some(k) {
-        if word[0..k] != scheme && !(word[0..k] == "http" && scheme == "https") { return false }
-        wanted = word[k + 3..].clone()
-    }
-    if (try wanted.find("/")).ok() is .Some(k) { wanted = wanted[0..k].clone() }
-    if wanted.ends_with(":*") {
-        wanted = wanted[0..wanted.len() - 2].clone()
-        if (try place.find(":")).ok() is .Some(k) { place = place[0..k].clone() }
-    }
-    if wanted.starts_with("*.") { return place.ends_with(wanted[1..]) }
-    place == wanted
+    if wanted == .Anything { return true }
+    let url = nt.net.Url.parse(head.url, .None) ?? nt.net.Url.blank()
+    !url.is_http() || nt.net.read_embedding(head.headers, url) != .Anything && nt.net.may_enter(head.headers, from, url, .Allowed)
 }
 
 priv fn make_page(h: Host, node: nt.base.NodeRef, group: u32) -> Option<nt.page.Page> needs { nt.text.Shaper } {
