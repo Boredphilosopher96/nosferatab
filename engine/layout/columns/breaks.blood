@@ -1,0 +1,401 @@
+/// Deciding for each child of a block whether it stays in its column, after BreakBeforeChildIfNeeded,
+/// MovePastBreakpoint and FinishFragmentation in Blink's fragmentation_utils.cc.
+namespace nt.layout
+
+/// What a block has to know while it is cut into columns.
+@derive(Copy, Eq, Show)
+struct Cutting {
+    /// Something in the column comes before the next child, so a break between them is a proper one.
+    is_separated: bool
+    /// What the children so far ask for at their end.
+    after: Between
+    /// Lines in the column, and whether others came before in another one.
+    lines: u32
+    has_lines_above: bool
+    /// The child placed last. `top` is from the top of this box, or none where no edge is known yet.
+    result: ResultId
+    top: Option<nt.base.Lu>
+    is_pushed: bool
+    /// A spanner ends the box here for now, and it goes on with `next` after it.
+    is_stopped: bool
+    next: BoxId
+    /// It went on after a spanner, with this much of its height behind it.
+    is_resumed: bool
+    consumed: nt.base.Lu
+    /// Where the content starts in the strip when the padding above hangs out of the column.
+    edge: Option<nt.base.Lu>
+    /// From here on, `Strip.spills` and `Strip.hollows` are those of this box.
+    spills: u64
+    hollows: u64
+    /// This is the box of the columns itself.
+    is_root: bool
+}
+
+priv fn uncut() -> Cutting {
+    Cutting {
+        is_separated: false, after: .Auto, lines: 0, has_lines_above: false, result: ResultId.none(), top: .None, is_pushed: false
+        is_stopped: false, next: BoxId.none(), is_resumed: false, consumed: zero(), edge: .None, spills: 0, hollows: 0, is_root: false
+    }
+}
+
+/// The same block at the start of the next column. Margins that touch the end of a column are lost,
+/// unless the page asked for the break.
+priv fn go_on_at(mut w: Work, mut f: Block, y: nt.base.Lu, keeps_margins: bool) {
+    f.y = y.sub(w.strip.base).sub(f.origin())
+    f.strut = if keeps_margins { MarginStrut.new() } else { MarginStrut { is_lost: true, ..MarginStrut.new() } }
+    f.collapsed_after_clear = false
+    f.adjoining = 0
+    f.cutting.is_separated = false
+    f.cutting.after = .Auto
+    f.cutting.has_lines_above = f.cutting.has_lines_above || f.cutting.lines > 0
+    f.cutting.lines = 0
+    w.strip.fresh = y
+    w.strip.candidate = .None
+}
+
+/// Goes to the next column because the page says so.
+priv fn force_break(mut w: Work, mut f: Block) {
+    let at = w.strip.base.add(f.origin()).add(f.y)
+    if w.strip.height.is_some() {
+        let column = w.strip.column_at(at)
+        w.strip.set_cut(column, w.strip.cut_at(column).join(ColumnEnd { is_used: true, is_forced: true, ..NO_END }))
+        go_on_at(mut w, mut f, w.strip.end_of(column), true)
+        return
+    }
+    // The last margin makes the column higher only where it doesn't leave this box.
+    let end = at.max(w.strip.lowest)
+    if f.cutting.is_root || f.edges.bottom.raw != 0 || f.space.new_context { end = end.max(at.add(f.strut.sum())) }
+    if f.cutting.is_root || f.space.new_context { end = end.max(w.strip.base.add(at_least_zero(w.floats.clearance(.Both)))) }
+    w.strip.runs.push(end.sub(w.strip.run_start))
+    w.strip.run_start = end
+    go_on_at(mut w, mut f, end, true)
+}
+
+/// Lays out a child in flow, in the column it belongs to. `false` when this attempt was given up.
+priv fn place_child(mut w: Work, input: Input, mut f: Block, id: BoxId, c: BoxNode) -> bool needs { nt.text.Shaper } {
+    if !w.strip.is_on { return place_uncut(mut w, input, mut f, id, c) }
+    if w.strip.is_column && is_spanner(input, c) {
+        w.strip.spanner = id
+        f.cutting.is_stopped = true
+        // Spanners in a row are laid out together.
+        let next = c.next
+        while !next.is_none() && is_spanner(input, input.boxes.get(next)) { next = input.boxes.get(next).next }
+        f.cutting.next = next
+        return f.top.is_some() || f.fix_top_here()
+    }
+    let between = f.cutting.after.join(between_before(input, id))
+    let mark = w.begin()
+    let floats = w.floats.save()
+    let start = f
+    let is_kept_whole = avoids_inside(input.styles, c.style)
+    let whole = is_whole(input, c)
+    while true {
+        let column = w.strip.column_at(w.strip.base.add(start.origin()).add(start.y))
+        let outer = w.strip.cut_at(column)
+        let earlier = w.strip.candidate_in(column)
+        let deepest = w.strip.deepest
+        let farthest = w.strip.farthest
+        let before = w.strip.save()
+        w.strip.set_cut(column, NO_END)
+        w.strip.candidate = .None
+        w.strip.deepest = NEVER
+        w.strip.farthest = column
+        f = start
+        f.cutting.top = .None
+        f.cutting.is_pushed = false
+        let was_kept = w.strip.is_kept_whole
+        w.strip.is_kept_whole = was_kept || is_kept_whole
+        let is_fine = place_uncut(mut w, input, mut f, id, c)
+        w.strip.is_kept_whole = was_kept
+        if !is_fine { return false }
+        if w.strip.again { return true }
+        let inner = w.strip.cut_at(column)
+        // The forced break is why content goes on elsewhere. PropagateBreakInfo in Blink's box_fragment_builder.cc.
+        if inner.is_forced { inner.shortage = .None }
+        let is_separated = start.cutting.is_separated || f.cutting.is_pushed
+        let size = w.item(f.cutting.result).size.h
+        let hangs: Option<nt.base.Lu> = .None
+        for i in before.spills..w.strip.spills.len() { if w.strip.spills[i].column == column { hangs = .Some(w.strip.spills[i].bottom.max(hangs ?? NEVER)) } }
+        let is_known = f.top.is_some() && f.cutting.top.is_some()
+        let top = w.strip.base.add(f.origin()).add(f.cutting.top ?? zero())
+        let bottom = if whole { top.add(size) } else { top.add(size).max(w.strip.deepest) }
+        let decided = w.strip.decided_at(column, id, 0, if is_known { .Some(top) } else { .None })
+        let has_forced = is_separated && between == .Force
+        if !is_known && decided.is_none() || w.strip.height.is_none() && !has_forced {
+            // Nothing here has a height yet, or no column has an end yet.
+            if is_known && (whole || is_kept_whole) { w.strip.need(bottom.sub(top.max(w.strip.run_start))) }
+            w.strip.set_cut(column, outer.join(inner))
+            w.strip.deepest = deepest.max(w.strip.deepest)
+            if is_known { w.strip.reach_to(bottom) }
+            w.strip.farthest = std.num.max(farthest, w.strip.farthest)
+            if w.strip.candidate.is_none() { w.strip.candidate = earlier }
+            finish_child(mut w, input, mut f, id)
+            return true
+        }
+        let end = w.strip.end_of(column)
+        let left = end.sub(top)
+        let is_cut = inner.is_used
+        if is_cut && is_kept_whole && !w.strip.is_kept_whole {
+            // Only a column that holds all of it helps, whatever its parts report. Blink measures it anew too.
+            let whole_height = height_uncut(mut w, input, start, id, c)
+            inner.shortage = least_shortage(.None, .Some(top.add(whole_height).sub(end)))
+            for d in w.strip.decided { if d.column == column && !d.is_kept_whole { inner.shortage = least_shortage(inner.shortage, d.shortage) } }
+        }
+        let ends_here = bottom.raw <= end.raw || top.add(size).raw <= end.raw
+        let missing = if left.raw < 0 { shortage_past(w, input, f.cutting.result, top, end) } else { inner.shortage ?? (hangs ?? bottom).sub(end) }
+        let appeal = if !is_separated { Appeal.LastResort } else if between == .Avoid { Appeal.AgainstAvoid } else { Appeal.Perfect }
+        let stays = if has_forced || decided.is_some() { false } else {
+            let inside = if is_cut && !inner.is_forced && is_kept_whole { inner.appeal.at_most(.AgainstAvoid) } else { inner.appeal }
+            inner.appeal = inside
+            let is_first = top.raw <= w.strip.start_of(column).raw
+            if left.raw < 0 || left.raw == 0 && is_cut && !ends_here { false }
+                else if is_first { true }
+                else if hangs.is_some() { false }
+                else if !is_cut { bottom.raw <= end.raw }
+                else { inside.rank() >= appeal.rank() && (earlier.is_none() || inside.rank() >= (if earlier is .Some(e) { e.appeal.rank() } else { 0 })) }
+        }
+        if stays {
+            w.strip.set_cut(column, outer.join(inner))
+            if hangs is .Some(b) { w.strip.lacks(column, b.sub(end)) }
+            if !is_cut && bottom.raw > end.raw { w.strip.lacks(column, bottom.sub(end)) }
+            offer_child(mut w, id, column, top, appeal, earlier, is_kept_whole, is_cut && !ends_here)
+            w.strip.deepest = deepest
+            w.strip.reach_to(bottom)
+            w.strip.farthest = std.num.max(farthest, w.strip.farthest)
+            w.strip.note_home(f.cutting.result, top, column)
+            if !is_cut && top.add(size).raw > end.raw {
+                // What can't be cut hangs out of the column. The next one starts at its top all the same.
+                f.y = end.sub(w.strip.base).sub(f.origin())
+                f.strut = MarginStrut.new()
+                w.strip.spills.push(Spill { column, bottom: top.add(size) })
+            }
+            finish_child(mut w, input, mut f, id)
+            return true
+        }
+        // This box keeps the top edge that the child gave it, though the child goes elsewhere.
+        let edge = f.top
+        let is_moved = f.pushed_by_floats
+        w.reset(mark)
+        w.floats.restore(floats)
+        w.strip.restore(before)
+        start.top = edge
+        start.pushed_by_floats = is_moved
+        if has_forced {
+            force_break(mut w, mut start)
+            between = .Auto
+            continue
+        }
+        if decided is .Some(d) {
+            w.strip.cut(column, .Perfect, d.shortage)
+        } else {
+            if earlier is .Some(e) && e.appeal.rank() > appeal.rank() && w.strip.go_back_to(e, missing) { return true }
+            w.strip.cut(column, appeal, .Some(missing))
+        }
+        go_on_at(mut w, mut start, end, false)
+        between = .Auto
+    }
+    false
+}
+
+/// How tall a child is without columns. What it leaves behind goes away again.
+priv fn height_uncut(mut w: Work, input: Input, start: Block, id: BoxId, c: BoxNode) -> nt.base.Lu needs { nt.text.Shaper } {
+    let mark = w.begin()
+    let floats = w.floats.save()
+    w.strip.is_on = false
+    let f = start
+    let _ = place_uncut(mut w, input, mut f, id, c)
+    w.strip.is_on = true
+    let height = w.item(f.cutting.result).size.h
+    w.reset(mark)
+    w.floats.restore(floats)
+    height
+}
+
+@inline priv fn place_uncut(mut w: Work, input: Input, mut f: Block, id: BoxId, c: BoxNode) -> bool needs { nt.text.Shaper } {
+    if c.has(NEW_CONTEXT) { add_context(mut w, input, mut f, id) } else { add_child(mut w, input, mut f, id) }
+}
+
+priv fn finish_child(mut w: Work, input: Input, mut f: Block, id: BoxId) {
+    f.cutting.is_separated = true
+    f.cutting.after = between_after(input, id)
+    if w.strip.spanner.is_none() { return }
+    f.cutting.is_stopped = true
+    f.cutting.next = id
+    // The child isn't over, so its margins below don't come here.
+    f.strut = MarginStrut.new()
+}
+
+/// The best place to break at so far, now that the child stays. `has_ended` says that the column is
+/// over with it. UpdateEarlyBreakAtBlockChild in Blink.
+priv fn offer_child(mut w: Work, id: BoxId, column: u32, top: nt.base.Lu, appeal: Appeal, earlier: Option<Candidate>, is_kept_whole: bool, has_ended: bool) {
+    let found = w.strip.candidate_in(column)
+    if has_ended {
+        w.strip.candidate = .None
+        return
+    }
+    let best = earlier
+    let inside = Appeal.LastResort
+    if found is .Some(c) {
+        inside = if is_kept_whole { c.appeal.at_most(.AgainstAvoid) } else { c.appeal }
+        if best.is_none() || best is .Some(b) && b.appeal.rank() <= c.appeal.rank() { best = .Some(Candidate { appeal: inside, ..c }) }
+    }
+    if appeal.rank() > inside.rank() && !(best is .Some(b) && b.appeal.rank() > appeal.rank()) {
+        best = .Some(Candidate { column, box: id, line: 0, at: top, appeal, shortage: .None, is_kept_whole: false })
+    }
+    w.strip.candidate = best
+}
+
+/// Cuts the box itself where it is taller than its column, and returns its height with the room that
+/// breaks take. `content` is the height that its children need. FinishFragmentation in Blink.
+priv fn cut_end(mut w: Work, mut f: Block, height: nt.base.Lu, content: nt.base.Lu, is_definite: bool) -> nt.base.Lu {
+    let .Some(edge) = f.top else { return height }
+    let top = w.strip.base.add(edge)
+    let .Some(size) = w.strip.height else { return height }
+    let column = w.strip.column_at(top.add(f.y))
+    // Floats inside may go on further down than the content.
+    let farthest = w.strip.farthest
+    w.strip.farthest = std.num.max(farthest, column)
+    let padding = if f.cutting.is_stopped { zero() } else { f.edges.bottom }
+    let out = height
+    while true {
+        let end = w.strip.end_of(column)
+        let missing = top.add(out).sub(end)
+        if missing.raw <= 0 || column >= MAX_CUTS {
+            // No break further down can help what comes after a box whose height is settled.
+            if is_definite { w.strip.candidate = .None }
+            return out
+        }
+        // Padding alone stays in one piece even in a column that is too low for it.
+        let start = w.strip.start_of(column).max(top)
+        if padding.raw > 0 && top.add(out).sub(start).raw <= padding.raw {
+            w.strip.spills.push(Spill { column, bottom: top.add(out) })
+            return take_spills(mut w, f, out, w.strip.spills.len() - 1)
+        }
+        let goes_on = farthest > column
+        let is_tight = height.raw <= content.raw && !goes_on
+        if is_tight && w.strip.candidate_in(column) is .Some(c) && w.strip.go_back_to(c, missing) { return out }
+        let is_low = end.sub(top).raw < f.edges.top.raw
+        w.strip.cut(column, if is_tight || is_low && !goes_on { .LastResort } else { .Perfect }, if goes_on { .None } else { .Some(missing) })
+        w.strip.candidate = .None
+        // Padding and border at the end are not cut but go to the next column as a whole.
+        if missing.raw < padding.raw && out.raw > padding.raw {
+            let gap = padding.sub(missing)
+            w.strip.gaps.push(Gap { result: ResultId.none(), column, height: gap })
+            w.strip.hollows.push(Gap { result: ResultId.none(), column, height: gap })
+            out = out.add(gap)
+        }
+        column += 1
+        w.strip.farthest = std.num.max(w.strip.farthest, column)
+    }
+    out
+}
+
+/// What is left of the column for the last margin in a box.
+priv fn room_for_margin(w: Work, f: Block) -> nt.base.Lu {
+    if w.strip.height.is_none() { return FAR }
+    let at = w.strip.base.add(f.origin()).add(f.y)
+    at_least_zero(w.strip.end_of(w.strip.column_at(at)).sub(at))
+}
+
+/// Notes what cutting the strip has to know about a finished box.
+priv fn note_cuts(mut w: Work, f: Block, result: ResultId, height: nt.base.Lu) {
+    let .Some(size) = w.strip.height else { return }
+    let .Some(edge) = f.top else {
+        // Floats in a box without a height may go on without it.
+        if w.strip.farthest > 0 { w.strip.reaches.push(Overhang { result, to: 0, end: w.strip.farthest }) }
+        return
+    }
+    let bottom = w.strip.base.add(edge).add(height)
+    let to = w.strip.column_at(bottom)
+    let last = last_column(bottom, size)
+    if to != last || w.strip.farthest > to { w.strip.reaches.push(Overhang { result, to, end: std.num.max(to, w.strip.farthest) }) }
+    let i = w.strip.gaps.len()
+    while i > 0 && w.strip.gaps[i - 1].result.is_none() {
+        i -= 1
+        w.strip.gaps[i].result = result
+    }
+}
+
+/// The column that something with this bottom edge ends in.
+fn last_column(bottom: nt.base.Lu, size: nt.base.Lu) -> u32 { if bottom.raw <= 0 { 0 } else { ((bottom.raw - 1) / size.raw).to_u32() } }
+
+priv fn begin_lines(mut w: Work, f: Block) {
+    let column = w.strip.column_at(w.strip.base.add(f.origin()).add(f.y))
+    w.strip.farthest = std.num.max(w.strip.farthest, column)
+    w.strip.lines.begin(column, f.cutting.lines, f.cutting.has_lines_above, f.cutting.is_separated)
+}
+
+priv fn end_lines(mut w: Work, mut f: Block, out: LinesOut) {
+    f.cutting.lines += w.strip.lines.starts.len().to_u32()
+    if out.height.raw != 0 { f.cutting.is_separated = true }
+    let bottom = w.strip.base.add(f.origin()).add(f.y)
+    w.strip.reach_to(bottom)
+    if w.strip.height.is_some() {
+        // A line taller than its column hangs out of it.
+        let end = w.strip.end_of(w.strip.lines.column)
+        if bottom.raw > end.raw {
+            f.y = end.sub(w.strip.base).sub(f.origin())
+            w.strip.spills.push(Spill { column: w.strip.lines.column, bottom })
+        }
+    }
+}
+
+/// How much was missing for a box that would start below the end of its column. Blink lays it out
+/// there all the same, with no room left, so that its first line or its first box without children tells.
+priv fn shortage_past(w: Work, input: Input, result: ResultId, top: nt.base.Lu, end: nt.base.Lu) -> nt.base.Lu {
+    let item = w.item(result)
+    if item.kind != .Box || is_whole(input, input.boxes.get(item.box)) { return top.add(item.size.h).sub(end) }
+    for k in item.first_child..item.first_child + item.child_count {
+        let p = w.placed[k.to_u64()]
+        let c = w.item(p.result)
+        if c.waiting.is_some() || !c.box.is_none() && !input.boxes.get(c.box).in_flow() { continue }
+        return shortage_past(w, input, p.result, top.add(p.at.y).sub(w.strip.move_of(p.result).y), end)
+    }
+    if item.size.h.raw == 0 { top.sub(end) } else { item.size.h }
+}
+
+/// Takes the height that hangs out of columns off the height in the strip, where nothing hangs out,
+/// and notes it for the pieces. What is in the box has made it higher by that much.
+priv fn take_spills(mut w: Work, f: Block, height: nt.base.Lu, from: u64) -> nt.base.Lu {
+    let .Some(edge) = f.top else { return height }
+    let top = w.strip.base.add(edge)
+    let out = height
+    let kept = from
+    for i in from..w.strip.spills.len() {
+        let s = w.strip.spills[i]
+        let end = w.strip.end_of(s.column)
+        let more = s.bottom.min(top.add(out)).sub(end)
+        if more.raw <= 0 { continue }
+        out = out.sub(more)
+        w.strip.gaps.push(Gap { result: ResultId.none(), column: s.column, height: zero().sub(more) })
+        // What sticks out of this box as well doesn't make those around it higher.
+        w.strip.spills[kept] = Spill { column: s.column, bottom: end.add(more) }
+        kept += 1
+    }
+    w.strip.spills.truncate(kept)
+    out
+}
+
+/// How much higher the content of a box is than in the strip.
+priv fn spilled(w: Work, f: Block) -> nt.base.Lu {
+    let sum = zero()
+    for i in f.cutting.spills..w.strip.spills.len() { sum = sum.add(w.strip.spills[i].bottom.sub(w.strip.end_of(w.strip.spills[i].column))) }
+    sum
+}
+
+/// Padding at the top that is higher than the column hangs out of it.
+priv fn cut_top(mut w: Work, mut f: Block) {
+    let top = w.strip.base.add(f.origin())
+    let column = w.strip.column_at(top)
+    let end = w.strip.end_of(column)
+    let bottom = top.add(f.y)
+    if bottom.raw <= end.raw || w.strip.height.is_none() { return }
+    w.strip.spills.push(Spill { column, bottom })
+    f.y = end.sub(top)
+    f.cutting.edge = .Some(f.y)
+}
+
+/// A box that is as high as its content ends where the piece of its last child does.
+priv fn take_hollows(mut w: Work, f: Block, is_open: bool) {
+    if is_open { for i in f.cutting.hollows..w.strip.hollows.len() { w.strip.gaps.push(w.strip.hollows[i]) } } else { w.strip.hollows.truncate(f.cutting.hollows) }
+}

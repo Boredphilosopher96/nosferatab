@@ -1,0 +1,589 @@
+/// Where content is cut into columns, after Blink's fragmentation_utils.cc.
+///
+/// Blink lays out one column at a time and resumes the next from break tokens. Here a row of columns
+/// is laid out in one go as a tall strip: a column ends every `height`, and what may not be cut there
+/// moves down to the start of the next. All columns are equally wide, so floats, margins and clearance
+/// come out as in Blink. Afterwards [[slice_strip]] cuts the finished strip into columns.
+namespace nt.layout
+
+/// How good a place is to break at. A break that breaks a rule makes balanced columns grow.
+/// BreakAppeal in Blink.
+@derive(Copy, Eq, Show)
+enum Appeal { LastResort, AgainstAvoid, AgainstOrphans, Perfect }
+
+@inline fn Appeal.rank(a: Appeal) -> u8 { match a { .LastResort => 0, .AgainstAvoid => 1, .AgainstOrphans => 2, .Perfect => 3 } }
+@inline fn Appeal.at_most(a: Appeal, b: Appeal) -> Appeal { if a.rank() <= b.rank() { a } else { b } }
+
+/// What `break-before` and `break-after` ask for between two boxes.
+@derive(Copy, Eq, Show)
+enum Between { Auto, Avoid, Force }
+
+/// The stronger one wins, as in JoinFragmentainerBreakValues.
+@inline fn Between.join(a: Between, b: Between) -> Between { if a == .Force || b == .Force { .Force } else if a == .Avoid || b == .Avoid { .Avoid } else { .Auto } }
+
+/// The end of a column.
+@derive(Copy, Eq, Show)
+struct ColumnEnd {
+    /// Content goes on after it. If not, only `shortage` counts.
+    is_used: bool
+    is_forced: bool
+    appeal: Appeal
+    /// How much taller the column would have to be for what comes next to fit.
+    shortage: Option<nt.base.Lu>
+}
+
+const NO_END: ColumnEnd = ColumnEnd { is_used: false, is_forced: false, appeal: .Perfect, shortage: .None }
+
+/// Both breaks happened at the end of the same column.
+fn ColumnEnd.join(a: ColumnEnd, b: ColumnEnd) -> ColumnEnd {
+    ColumnEnd {
+        is_used: a.is_used || b.is_used, is_forced: a.is_forced || b.is_forced
+        appeal: a.appeal.at_most(b.appeal), shortage: least_shortage(a.shortage, b.shortage)
+    }
+}
+
+/// UpdateMinimalSpaceShortage in Blink.
+priv fn least_shortage(a: Option<nt.base.Lu>, b: Option<nt.base.Lu>) -> Option<nt.base.Lu> {
+    let .Some(v) = b else { return a }
+    if v.raw <= 0 { return a }
+    .Some(match a { .Some(old) => old.min(v), .None => v })
+}
+
+/// A place to break at that is better than the end of the column, if that turns out to be a bad one.
+/// EarlyBreak in Blink.
+@derive(Copy, Eq, Show)
+struct Candidate {
+    column: u32
+    /// The break comes before this box, or in it before its line number `line - 1` if `line` isn't 0.
+    box: BoxId
+    line: u32
+    /// Its place in the strip. The same box may have been tried further up and moved since.
+    at: nt.base.Lu
+    appeal: Appeal
+    /// What was missing at the end of the column.
+    shortage: Option<nt.base.Lu>
+    /// It was chosen inside of a box with `break-inside: avoid`.
+    is_kept_whole: bool
+}
+
+/// A box in which layout goes on after a spanner.
+@derive(Copy, Eq, Show)
+struct Resumed {
+    box: BoxId
+    /// The child to go on with, or none when only the rest of the box's own height is left.
+    next: BoxId
+    /// The height it has used up before.
+    consumed: nt.base.Lu
+}
+
+/// A box that ends in the column `to`, and whose content ends in `end`, where its edges don't tell so.
+@derive(Copy, Eq, Show)
+struct Overhang { result: ResultId, to: u32, end: u32 }
+
+/// A box that is in another column than its top edge says.
+@derive(Copy, Eq, Show)
+struct Home { result: ResultId, column: u32 }
+
+/// How far the piece of a box ends above the end of `column`, because its padding moved on. Less than
+/// zero where something hangs out of the column and makes the box higher there. Until its box is
+/// finished a gap has no `result`.
+@derive(Copy, Eq, Show)
+struct Gap { result: ResultId, column: u32, height: nt.base.Lu }
+
+/// Something that can't be cut hangs out of the end of its column down to `bottom`.
+@derive(Copy, Eq, Show)
+struct Spill { column: u32, bottom: nt.base.Lu }
+
+pub struct Strip {
+    /// Off outside of columns, and inside boxes that stay in one piece.
+    is_on: bool
+    /// Of a column. `None` while the strip is only measured. Then nothing but a forced break ends a column.
+    height: Option<nt.base.Lu>
+    /// From the top of the strip to the root of the current formatting context.
+    base: nt.base.Lu
+    /// Where the next box that starts a formatting context goes.
+    next: Option<nt.base.Lu>
+    /// Whether the current formatting context is that of the columns.
+    is_column: bool
+    /// Inside a box with `break-inside: avoid`.
+    is_kept_whole: bool
+    /// The start of a column that was entered by a break, and not by filling the one before.
+    fresh: nt.base.Lu
+    /// By column. Change it through [[Strip.set_cut]].
+    cuts: Vec<ColumnEnd>
+    /// Old rows of `cuts`, to undo an attempt.
+    log: Vec<(u32, ColumnEnd)>
+    /// Best earlier break in the box that is being laid out.
+    candidate: Option<Candidate>
+    /// Breaks that an earlier attempt found to be better.
+    decided: Vec<Candidate>
+    /// This attempt is over: `decided` has a new row.
+    again: bool
+    /// The tallest thing that may not be cut, while measuring.
+    tallest: nt.base.Lu
+    /// Bottom edge of the lowest thing in the box that is being laid out.
+    deepest: nt.base.Lu
+    /// The last column that the box being laid out is in.
+    farthest: u32
+    /// As `deepest`, for the whole strip.
+    lowest: nt.base.Lu
+    /// Heights between forced breaks, while measuring.
+    runs: Vec<nt.base.Lu>
+    run_start: nt.base.Lu
+    /// `column-span: all`, where the strip ends.
+    spanner: BoxId
+    /// The boxes around the spanner, innermost first, and those around the last one.
+    stops: Vec<Resumed>
+    resumed: Vec<Resumed>
+    /// How far `position: relative` moved a result, which has no say in where it is cut.
+    moves: std.Map<u32, nt.base.Point>
+    /// All sorted by result, since results are numbered as they are finished.
+    reaches: Vec<Overhang>
+    homes: Vec<Home>
+    gaps: Vec<Gap>
+    spills: Vec<Spill>
+    /// Gaps of the boxes in the one being laid out.
+    hollows: Vec<Gap>
+    lines: LineRun
+}
+
+fn Strip.new() -> Strip {
+    let zero = nt.base.Lu.zero()
+    Strip {
+        is_on: false, height: .None, base: zero, next: .None, is_column: false, is_kept_whole: false, fresh: zero, cuts: [], log: [], candidate: .None, decided: []
+        again: false, tallest: zero, deepest: NEVER, farthest: 0, lowest: zero, runs: [], run_start: zero, spanner: BoxId.none(), stops: [], resumed: []
+        moves: std.Map.new(), reaches: [], homes: [], gaps: [], spills: [], hollows: [], lines: LineRun.new()
+    }
+}
+
+/// Starts an attempt with columns this high.
+fn Strip.begin(mut s: Strip, height: Option<nt.base.Lu>) {
+    let zero = nt.base.Lu.zero()
+    s.is_on = true
+    s.height = height
+    s.base = zero
+    s.next = .None
+    s.is_column = true
+    s.is_kept_whole = false
+    s.fresh = zero
+    s.cuts.clear()
+    s.log.clear()
+    s.candidate = .None
+    s.again = false
+    s.tallest = zero
+    s.deepest = NEVER
+    s.farthest = 0
+    s.lowest = zero
+    s.runs.clear()
+    s.run_start = zero
+    s.spanner = BoxId.none()
+    s.stops.clear()
+    s.moves = std.Map.new()
+    s.reaches.clear()
+    s.homes.clear()
+    s.gaps.clear()
+    s.spills.clear()
+    s.hollows.clear()
+}
+
+/// The state of a strip, to go back to.
+@derive(Copy)
+struct StripMark {
+    fresh: nt.base.Lu
+    candidate: Option<Candidate>
+    tallest: nt.base.Lu
+    deepest: nt.base.Lu
+    farthest: u32
+    lowest: nt.base.Lu
+    run_start: nt.base.Lu
+    runs: u64
+    log: u64
+    stops: u64
+    reaches: u64
+    homes: u64
+    gaps: u64
+    spills: u64
+    hollows: u64
+}
+
+@inline fn Strip.save(s: Strip) -> StripMark {
+    StripMark {
+        fresh: s.fresh, candidate: s.candidate, tallest: s.tallest, deepest: s.deepest, farthest: s.farthest, lowest: s.lowest, run_start: s.run_start, runs: s.runs.len()
+        log: s.log.len(), stops: s.stops.len(), reaches: s.reaches.len(), homes: s.homes.len(), gaps: s.gaps.len(), spills: s.spills.len(), hollows: s.hollows.len()
+    }
+}
+
+fn Strip.restore(mut s: Strip, m: StripMark) {
+    s.fresh = m.fresh
+    s.candidate = m.candidate
+    s.tallest = m.tallest
+    s.deepest = m.deepest
+    s.farthest = m.farthest
+    s.lowest = m.lowest
+    s.run_start = m.run_start
+    s.runs.truncate(m.runs)
+    s.stops.truncate(m.stops)
+    s.reaches.truncate(m.reaches)
+    s.homes.truncate(m.homes)
+    s.gaps.truncate(m.gaps)
+    s.spills.truncate(m.spills)
+    s.hollows.truncate(m.hollows)
+    s.spanner = BoxId.none()
+    while s.log.len() > m.log {
+        let old = s.log[s.log.len() - 1]
+        s.cuts[old.0.to_u64()] = old.1
+        s.log.truncate(s.log.len() - 1)
+    }
+}
+
+/// The column that content ending at `y` is in. A column that is full is not over until something breaks.
+fn Strip.column_at(s: Strip, y: nt.base.Lu) -> u32 {
+    let .Some(h) = s.height else { return 0 }
+    if y.raw <= 0 { return 0 }
+    if y == s.fresh || y.raw % h.raw != 0 { return (y.raw / h.raw).to_u32() }
+    (y.raw / h.raw - 1).to_u32()
+}
+
+@inline fn Strip.start_of(s: Strip, column: u32) -> nt.base.Lu { match s.height { .Some(h) => multiple(h, column), .None => NEVER } }
+@inline fn Strip.end_of(s: Strip, column: u32) -> nt.base.Lu { match s.height { .Some(h) => multiple(h, column + 1), .None => FAR } }
+
+/// `v * n`, or the largest length.
+fn multiple(v: nt.base.Lu, n: u32) -> nt.base.Lu {
+    let all = v.raw.to_i64() * n.to_i64()
+    if all > FAR.raw.to_i64() { FAR } else { nt.base.Lu { raw: all.to_i32() } }
+}
+
+/// No page fits in more columns than this, since lengths end before.
+priv const MAX_CUTS: u32 = 1000000
+
+fn Strip.cut_at(s: Strip, column: u32) -> ColumnEnd { if column.to_u64() < s.cuts.len() { s.cuts[column.to_u64()] } else { NO_END } }
+
+fn Strip.set_cut(mut s: Strip, column: u32, cut: ColumnEnd) {
+    if s.height.is_none() || column >= MAX_CUTS || s.cut_at(column) == cut { return }
+    while s.cuts.len() <= column.to_u64() { s.cuts.push(NO_END) }
+    s.log.push((column, s.cuts[column.to_u64()]))
+    s.cuts[column.to_u64()] = cut
+}
+
+/// Content goes on after `column`.
+fn Strip.cut(mut s: Strip, column: u32, appeal: Appeal, shortage: Option<nt.base.Lu>) {
+    s.set_cut(column, s.cut_at(column).join(ColumnEnd { is_used: true, is_forced: false, appeal, shortage: least_shortage(.None, shortage) }))
+}
+
+/// Something sticks out of `column`, though nothing was cut, as with a line taller than the column.
+fn Strip.lacks(mut s: Strip, column: u32, shortage: nt.base.Lu) {
+    s.set_cut(column, s.cut_at(column).join(ColumnEnd { shortage: least_shortage(.None, .Some(shortage)), ..NO_END }))
+}
+
+@inline fn Strip.reach_to(mut s: Strip, bottom: nt.base.Lu) {
+    s.deepest = s.deepest.max(bottom)
+    s.lowest = s.lowest.max(bottom)
+}
+/// While measuring: something this tall can't be cut.
+@inline fn Strip.need(mut s: Strip, height: nt.base.Lu) { s.tallest = s.tallest.max(height) }
+
+fn Strip.candidate_in(s: Strip, column: u32) -> Option<Candidate> {
+    if s.candidate is .Some(c) && c.column == column { .Some(c) } else { .None }
+}
+
+/// The break that an earlier attempt settled on, if it is at this very place.
+fn Strip.decided_at(s: Strip, column: u32, box: BoxId, line: u32, at: Option<nt.base.Lu>) -> Option<Candidate> {
+    for d in s.decided { if d.column == column && d.box == box && d.line == line && (at.is_none() || at == .Some(d.at)) { return .Some(d) } }
+    .None
+}
+
+/// Attempts after which breaks stay where they are.
+priv const MAX_DECIDED: u64 = 64
+
+/// Ends this attempt, to break at `c` in the next one. `false` when that was tried too often.
+fn Strip.go_back_to(mut s: Strip, c: Candidate, shortage: nt.base.Lu) -> bool {
+    if s.decided.len() >= MAX_DECIDED { return false }
+    s.decided.push(Candidate { shortage: .Some(shortage), is_kept_whole: s.is_kept_whole, ..c })
+    s.again = true
+    true
+}
+
+fn Strip.resumed_at(s: Strip, box: BoxId) -> Option<Resumed> {
+    if !s.is_on || !s.is_column { return .None }
+    for r in s.resumed { if r.box == box { return .Some(r) } }
+    .None
+}
+
+/// Notes the column of a finished box when its place in the strip tells another one.
+fn Strip.note_home(mut s: Strip, result: ResultId, top: nt.base.Lu, column: u32) {
+    let .Some(h) = s.height else { return }
+    if (if top.raw < 0 { 0 } else { (top.raw / h.raw).to_u32() }) != column { s.homes.push(Home { result, column }) }
+}
+
+fn Strip.home_of(s: Strip, result: ResultId) -> Option<u32> {
+    let low: u64 = 0
+    let high = s.homes.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if s.homes[middle].result.raw < result.raw { low = middle + 1 } else { high = middle }
+    }
+    if low < s.homes.len() && s.homes[low].result == result { .Some(s.homes[low].column) } else { .None }
+}
+
+fn Strip.overhang_of(s: Strip, result: ResultId) -> Option<Overhang> {
+    let low: u64 = 0
+    let high = s.reaches.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if s.reaches[middle].result.raw < result.raw { low = middle + 1 } else { high = middle }
+    }
+    if low < s.reaches.len() && s.reaches[low].result == result { .Some(s.reaches[low]) } else { .None }
+}
+
+fn Strip.gap_of(s: Strip, result: ResultId, column: u32) -> nt.base.Lu {
+    let low: u64 = 0
+    let high = s.gaps.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if s.gaps[middle].result.raw < result.raw || s.gaps[middle].result == result && s.gaps[middle].column < column { low = middle + 1 } else { high = middle }
+    }
+    let sum = nt.base.Lu.zero()
+    while low < s.gaps.len() && s.gaps[low].result == result && s.gaps[low].column == column {
+        sum = sum.add(s.gaps[low].height)
+        low += 1
+    }
+    sum
+}
+
+/// Adds to how far `result` is moved from its place in the flow.
+fn Strip.note_move(mut s: Strip, result: ResultId, by: nt.base.Point) {
+    if !s.is_on || by.x.raw == 0 && by.y.raw == 0 { return }
+    let old = s.move_of(result)
+    s.moves.insert(result.raw, nt.base.Point { x: old.x.add(by.x), y: old.y.add(by.y) })
+}
+fn Strip.move_of(s: Strip, result: ResultId) -> nt.base.Point {
+    s.moves.get(result.raw) ?? nt.base.Point { x: nt.base.Lu.zero(), y: nt.base.Lu.zero() }
+}
+
+/// Lines that are being laid out in a strip.
+struct LineRun {
+    /// Where they start, before margins.
+    column: u32
+    /// Lines of the same block in the column before them.
+    before: u32
+    /// The block came here from the column before.
+    is_resumed: bool
+    /// Something comes before the first of them in the block.
+    is_separated: bool
+    /// Floats push the first line down, which separates it from the block's top edge too.
+    is_pushed: bool
+    /// The state before each line that shows, and before the one that `is_over` speaks of.
+    starts: Vec<LineStart>
+    /// How many lines came before the first one that doesn't fit.
+    fitting: Option<u32>
+    /// The line begun last goes to the next column.
+    is_over: bool
+    appeal: Appeal
+    shortage: Option<nt.base.Lu>
+    /// What was missing for a float in the line begun last. It counts in place of what the line lacks.
+    float_shortage: Option<nt.base.Lu>
+    /// Set for a break that is settled.
+    is_decided: bool
+}
+
+fn LineRun.new() -> LineRun {
+    LineRun { column: 0, before: 0, is_resumed: false, is_separated: false, is_pushed: false, starts: [], fitting: .None, is_over: false, appeal: .Perfect, shortage: .None, float_shortage: .None, is_decided: false }
+}
+
+/// Why and where lines stop.
+@derive(Copy, Eq, Show)
+pub struct LineCut { column: u32, appeal: Appeal, shortage: Option<nt.base.Lu> }
+
+/// All it takes to go on at a line later.
+@derive(Copy)
+struct LineStart {
+    cursor: LineCursor
+    top: nt.base.Lu
+    open: u64
+    floats: ContextMark
+    first: Option<nt.base.Lu>
+    last: Option<nt.base.Lu>
+}
+
+fn LineRun.begin(mut r: LineRun, column: u32, before: u32, is_resumed: bool, is_separated: bool) {
+    r.column = column
+    r.before = before
+    r.is_resumed = is_resumed
+    r.is_separated = is_separated
+    r.is_pushed = false
+    r.starts.clear()
+    r.fitting = .None
+    r.is_over = false
+    r.appeal = .Perfect
+    r.shortage = .None
+    r.is_decided = false
+}
+
+/// Whether to stop before the line `start`, because an earlier attempt chose so.
+fn Strip.stops_before(mut s: Strip, box: BoxId, start: LineStart) -> bool {
+    s.lines.float_shortage = .None
+    let .Some(d) = s.decided_at(s.lines.column, box, start.cursor.line + 1, .Some(s.base.add(start.top))) else { return false }
+    s.lines.is_over = true
+    s.lines.starts.push(start)
+    s.lines.is_decided = true
+    s.lines.shortage = d.shortage
+    true
+}
+
+/// Takes in the line `start`, which came out at `top` of the formatting context. `true` when it goes
+/// to the next column and nothing after it is needed. BreakBeforeChildIfNeeded in Blink's
+/// BlockLayoutAlgorithm, which also explains `orphans` and `widows`.
+fn Strip.ends_with(mut s: Strip, input: Input, box: BoxId, start: LineStart, top: nt.base.Lu, height: nt.base.Lu) -> bool {
+    if s.height.is_none() {
+        s.need(height)
+        s.lines.starts.push(start)
+        return false
+    }
+    if s.lines.starts.is_empty() && s.lines.before == 0 { s.lines.is_pushed = top.raw > start.top.raw }
+    let at = s.base.add(top)
+    let left = s.end_of(s.lines.column).sub(at)
+    let count = s.lines.before + s.lines.starts.len().to_u32()
+    let is_over = left.raw < 0 || height.raw > left.raw && at.raw > s.start_of(s.lines.column).raw
+    if !is_over {
+        if height.raw > left.raw { s.lacks(s.lines.column, height.sub(left)) }
+        s.lines.starts.push(start)
+        return false
+    }
+    if s.lines.fitting.is_none() { s.lines.shortage = or_else(s.lines.float_shortage, .Some(height.sub(left))) }
+    s.lines.appeal = if count > 0 || s.lines.is_separated || s.lines.is_pushed { .Perfect } else { .LastResort }
+    if count > 0 {
+        if s.lines.fitting.is_none() { s.lines.fitting = .Some(count) }
+        let style = input.boxes.get(box).style
+        let widows = line_rule(input.styles, style, nt.css.prop.WIDOWS)
+        let orphans = line_rule(input.styles, style, nt.css.prop.ORPHANS)
+        if count < (if s.lines.is_resumed { std.num.max(orphans, widows) } else { orphans }) { s.lines.appeal = .AgainstOrphans } else {
+            // Look on until there are enough lines for the next column.
+            if count - (s.lines.fitting ?? 0) + 1 < widows {
+                s.lines.starts.push(start)
+                return false
+            }
+            s.lines.appeal = .Perfect
+        }
+    }
+    s.lines.is_over = true
+    s.lines.starts.push(start)
+    true
+}
+
+/// Where the lines have to stop after all, as a row of `starts` to go back to. `None` when all of
+/// them stay. FinalizeForFragmentation in Blink.
+fn Strip.line_to_cut(mut s: Strip, input: Input, box: BoxId) -> Option<u64> {
+    let kept = s.lines.starts.len() - (if s.lines.is_over { 1u64 } else { 0u64 })
+    if s.height.is_none() { return .None }
+    if s.lines.is_decided { return .Some(kept) }
+    let count = s.lines.before + kept.to_u32()
+    let style = input.boxes.get(box).style
+    if s.lines.fitting is .Some(fitting) && fitting < count {
+        let line = fitting
+        if !s.lines.is_over {
+            let widows = line_rule(input.styles, style, nt.css.prop.WIDOWS)
+            let orphans = line_rule(input.styles, style, nt.css.prop.ORPHANS)
+            line = std.num.max(if count > widows { count - widows } else { 0 }, std.num.min(count, orphans))
+        }
+        s.lines.appeal = .Perfect
+        return .Some(if line > s.lines.before { (line - s.lines.before).to_u64() } else { 0 })
+    }
+    if s.lines.is_over { return .Some(kept) }
+    if count >= 2 { s.offer_line(input, box, count) }
+    .None
+}
+
+/// The break before that line.
+fn Strip.lines_cut(s: Strip, row: u64) -> LineCut {
+    let is_first = row == 0 && s.lines.before == 0 && !s.lines.is_separated && !s.lines.is_pushed
+    LineCut { column: s.lines.column, appeal: if is_first && !s.lines.is_decided { .LastResort } else { s.lines.appeal }, shortage: s.lines.shortage }
+}
+
+/// All lines fit, but a break between them may be the best one in the column.
+/// UpdateEarlyBreakBetweenLines in Blink.
+priv fn Strip.offer_line(mut s: Strip, input: Input, box: BoxId, count: u32) {
+    let style = input.boxes.get(box).style
+    let widows = line_rule(input.styles, style, nt.css.prop.WIDOWS)
+    let orphans = line_rule(input.styles, style, nt.css.prop.ORPHANS)
+    let line = std.num.max(if count > widows { count - widows } else { 0 }, std.num.min(count - 1, orphans))
+    let appeal = Appeal.Perfect
+    if line < orphans || count - line < widows {
+        line = count - 1
+        appeal = .AgainstOrphans
+    }
+    if s.candidate_in(s.lines.column) is .Some(c) && c.appeal.rank() > appeal.rank() || line < s.lines.before { return }
+    let start = s.lines.starts[(line - s.lines.before).to_u64()]
+    s.candidate = .Some(Candidate { column: s.lines.column, box, line: start.cursor.line + 1, at: s.base.add(start.top), appeal, shortage: .None, is_kept_whole: false })
+}
+
+/// A break that a property asks for between columns.
+priv fn between_of(styles: nt.style.Styles, style: nt.base.StyleId, prop: u16) -> Between {
+    let .Some(.Kw(k)) = styles.rare_of(style).get(prop) else { return .Auto }
+    match k.raw {
+        nt.css.kw.COLUMN => .Force
+        nt.css.kw.AVOID | nt.css.kw.AVOID_COLUMN => .Avoid
+        _ => .Auto
+    }
+}
+
+priv fn avoids_inside(styles: nt.style.Styles, style: nt.base.StyleId) -> bool {
+    styles.rare_of(style).get(nt.css.prop.BREAK_INSIDE) is .Some(.Kw(k)) && (k.raw == nt.css.kw.AVOID || k.raw == nt.css.kw.AVOID_COLUMN)
+}
+
+/// The break before a box, joined with those of the first boxes in it. InitialBreakBefore in Blink.
+priv fn between_before(input: Input, box: BoxId) -> Between {
+    let out = Between.Auto
+    let at = box
+    while !at.is_none() {
+        let row = input.boxes.get(at)
+        out = out.join(between_of(input.styles, row.style, nt.css.prop.BREAK_BEFORE))
+        if row.has(INLINE_CHILDREN) || is_whole(input, row) { return out }
+        at = row.first
+        while !at.is_none() && !input.boxes.get(at).in_flow() { at = input.boxes.get(at).next }
+    }
+    out
+}
+
+/// The break after a box, joined with those of the last boxes in it. FinalBreakAfter in Blink.
+priv fn between_after(input: Input, box: BoxId) -> Between {
+    let out = Between.Auto
+    let at = box
+    while !at.is_none() {
+        let row = input.boxes.get(at)
+        out = out.join(between_of(input.styles, row.style, nt.css.prop.BREAK_AFTER))
+        if row.has(INLINE_CHILDREN) || is_whole(input, row) { return out }
+        at = row.last
+        if !at.is_none() && !input.boxes.get(at).in_flow() {
+            let last = BoxId.none()
+            at = row.first
+            while !at.is_none() {
+                if input.boxes.get(at).in_flow() { last = at }
+                at = input.boxes.get(at).next
+            }
+            at = last
+        }
+    }
+    out
+}
+
+/// Boxes that are never cut. LayoutBox::IsMonolithic in Blink.
+priv fn is_whole(input: Input, row: BoxNode) -> bool {
+    if row.kind != .Block || row.widget != .None { return true }
+    let s = input.styles.box_of(row.style)
+    if row.has(NEW_CONTEXT) && clips(s) || s.is_webkit_box || input.styles.ignores_content_height(row.style) { return true }
+    // Blink cuts these between their lines, rows and items. Here they stay whole for now.
+    s.display is .Flex | .InlineFlex | .Grid | .InlineGrid | .Table | .InlineTable || has_columns(input.styles, row)
+}
+
+/// `orphans` and `widows`, at least 1.
+priv fn line_rule(styles: nt.style.Styles, style: nt.base.StyleId, prop: u16) -> u32 {
+    if styles.rare_inherited_of(style).get(prop) is .Some(.Num { value, .. }) && value >= 1.0 { std.num.min(value, 1000000.0).to_u32() } else { 2 }
+}
+
+/// `column-span: all` makes a formatting context even outside of columns.
+fn is_spanning(styles: nt.style.Styles, row: BoxNode) -> bool {
+    row.kind != .Inline && row.in_flow() && !row.has(ANONYMOUS | INLINE_LEVEL) && styles.rare_of(row.style).get(nt.css.prop.COLUMN_SPAN) is .Some(v) && v.is_kw(nt.css.kw.ALL)
+}
+
+/// A box that spans all columns, if it is in flow and in no formatting context but that of the columns.
+@inline priv fn is_spanner(input: Input, row: BoxNode) -> bool { is_spanning(input.styles, row) }

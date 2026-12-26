@@ -1,0 +1,360 @@
+/// Columns, after Blink's ColumnLayoutAlgorithm: rows of columns with boxes between them that span all.
+namespace nt.layout
+
+/// The box is a block container that `column-count`, `column-width` or both make a multi-column one.
+fn has_columns(styles: nt.style.Styles, row: BoxNode) -> bool {
+    if row.kind != .Block || row.widget != .None || row.has(ANONYMOUS | VIEWPORT) { return false }
+    let s = styles.box_of(row.style)
+    if s.is_webkit_box || !(s.display is .Block | .InlineBlock | .ListItem | .FlowRoot | .TableCell | .TableCaption) { return false }
+    column_count(styles, row.style).is_some() || column_width(styles, row.style).is_some()
+}
+
+/// Balancing takes a step for each of so many columns, and a page can ask for any number.
+priv const MOST_COLUMNS: f64 = 10000.0
+
+priv fn column_count(styles: nt.style.Styles, style: nt.base.StyleId) -> Option<u32> {
+    match styles.rare_of(style).get(nt.css.prop.COLUMN_COUNT) {
+        .Some(.Num { value, .. }) if value >= 1.0 => .Some(std.num.min(value, MOST_COLUMNS).to_u32())
+        _ => .None
+    }
+}
+
+priv fn column_width(styles: nt.style.Styles, style: nt.base.StyleId) -> Option<nt.base.Lu> {
+    match styles.rare_of(style).get(nt.css.prop.COLUMN_WIDTH) {
+        .Some(.Num { value, .. }) => .Some(nt.base.Lu.from_f64(value))
+        _ => .None
+    }
+}
+
+priv fn column_gap(styles: nt.style.Styles, style: nt.base.StyleId, width: nt.base.Lu) -> nt.base.Lu {
+    match styles.flex_of(style).column_gap {
+        .Px(_) | .Percent(_) | .Calc(_) => at_least_zero(styles.resolve(styles.flex_of(style).column_gap, width) ?? zero())
+        _ => nt.base.Lu.from_f64(styles.font_of(style).size.to_f64())
+    }
+}
+
+/// `count` gaps together. Percentages are added up before they are rounded. CombinedColumnGapSize in Blink.
+priv fn column_gaps(styles: nt.style.Styles, style: nt.base.StyleId, width: nt.base.Lu, count: u32) -> nt.base.Lu {
+    if styles.flex_of(style).column_gap is .Percent(v) {
+        let all = nt.css.Length.Percent(v * count.to_f32())
+        return at_least_zero(styles.resolve(all, width) ?? zero())
+    }
+    multiple(column_gap(styles, style, width), count)
+}
+
+/// How the content box is shared out.
+@derive(Copy)
+struct Shares {
+    count: u32
+    width: nt.base.Lu
+    gap: nt.base.Lu
+    /// From the first column to where the one after the last would start.
+    stride: nt.base.Lu
+}
+
+/// ResolveUsedColumnCount and ResolveUsedColumnInlineSize in Blink.
+priv fn shares_of(styles: nt.style.Styles, style: nt.base.StyleId, room: nt.base.Lu) -> Shares {
+    let gap = column_gap(styles, style, room)
+    let count = column_count(styles, style) ?? 0
+    if column_width(styles, style) is .Some(v) {
+        let width = v.max(nt.base.Lu.from_px(1))
+        let fitting = std.num.max((room.add(gap).raw / width.add(gap).raw), 1).to_u32()
+        count = if count == 0 { fitting } else { std.num.min(count, fitting) }
+    }
+    count = std.num.max(count, 1)
+    let all = at_least_zero(room.sub(column_gaps(styles, style, room, count - 1)))
+    Shares { count, width: nt.base.Lu { raw: all.raw / count.to_i32() }, gap, stride: all.add(column_gaps(styles, style, room, count)) }
+}
+
+/// Where column `k` starts. What doesn't divide evenly goes to some of the columns, one unit each.
+/// LayoutUnitDiffuser in Blink.
+fn Shares.start(s: Shares, k: u32) -> nt.base.Lu {
+    let count = s.count.to_i64()
+    let turn = k.to_i64() / count
+    let rest = k.to_i64() % count
+    let total = s.stride.raw.to_i64()
+    let extra = total % count
+    // The k-th of them gets a unit when 2 * extra * k reaches the next odd multiple of count.
+    let units = if extra == 0 { 0i64 } else { (2 * extra * rest + count) / (2 * count) }
+    let at = turn * total + rest * (total / count) + units
+    nt.base.Lu { raw: std.num.min(at, FAR.raw.to_i64()).to_i32() }
+}
+
+/// What a row of columns came to.
+priv struct Row {
+    result: ResultId
+    height: nt.base.Lu
+    columns: u32
+}
+
+/// The box around the columns, with what all rows share.
+priv struct Rows {
+    box: BoxId
+    shares: Shares
+    /// Height of the content box, where it is known.
+    inner_height: Option<nt.base.Lu>
+    percent_block: Option<nt.base.Lu>
+    /// No row may reach below this, measured in the content box.
+    limit: Option<nt.base.Lu>
+    is_balanced: bool
+    is_marked: bool
+}
+
+priv fn layout_columns(mut w: Work, input: Input, box: BoxId, space: Space) -> ResultId needs { nt.text.Shaper } {
+    let row = input.boxes.get(box)
+    let edges = edges_of(input, row.style, space.percent_inline ?? zero())
+    let width = width_of(mut w, input, box, space, edges)
+    let known = height_of(input, row.style, space, edges, .None, .Some(width))
+    let inner: Option<nt.base.Lu> = if known is .Some(h) && !space.indefinite_block { .Some(at_least_zero(h.sub(down(edges)))) } else { .None }
+    let inner_width = at_least_zero(width.sub(across(edges)))
+    let limit: Option<nt.base.Lu> = if space.cell != .None { .None } else { or_else(known, tallest_allowed(input, row.style, space, edges)) }
+    let rows = Rows {
+        box, shares: shares_of(input.styles, row.style, inner_width), inner_height: inner
+        percent_block: if inner.is_none() && passes_percentages(input, row) { space.percent_block } else { inner }
+        limit: if limit is .Some(v) { .Some(at_least_zero(v.sub(down(edges)))) } else { .None }
+        is_balanced: !(input.styles.rare_of(row.style).get(nt.css.prop.COLUMN_FILL) is .Some(v) && v.is_kw(nt.css.kw.AUTO)), is_marked: false
+    }
+    // Columns within columns: what is outside waits.
+    let outer = std.mem.replace(mut w.strip, Strip.new())
+    let mark = w.begin()
+    let y = zero()
+    let strut = MarginStrut.new()
+    let first: Option<nt.base.Lu> = .None
+    let last: Option<nt.base.Lu> = .None
+    let rtl = input.styles.text_of(row.style).rtl
+    let lines: Vec<nt.base.Rect> = []
+    while true {
+        let at = y.add(strut.sum())
+        let r = layout_row(mut w, input, rows, at)
+        let is_empty = r.height.raw == 0 && r.columns == 1 && w.item(r.result).child_count == 0
+        if !is_empty {
+            strut = MarginStrut.new()
+            y = at.add(r.height)
+        }
+        let (a, b) = put_columns(mut w, input, r.result, rows.shares, nt.base.Point { x: edges.left, y: edges.top.add(at) }, inner_width, rtl)
+        first = higher(first, a)
+        last = lower(last, b)
+        let next = w.strip.spanner
+        if next.is_none() { break }
+        while !next.is_none() && is_spanner(input, input.boxes.get(next)) {
+            let c = input.boxes.get(next)
+            let margins = margins_of(input, c.style, inner_width)
+            strut = strut.with(margins.top, false)
+            let top = y.add(strut.sum())
+            let is_filling = !(c.kind == .Replaced || c.widget != .None || input.styles.box_of(c.style).display is .Table)
+            let result = layout_box(mut w, input, next, Space {
+                available_inline: inner_width, available_block: inner, percent_inline: .Some(inner_width), percent_block: rows.percent_block
+                auto_inline: if is_filling { .Fill } else { .Fit }, inline_block: space.inline_block, ..Space.new()
+            }, Flow.fresh()).result
+            let item = w.item(result)
+            let raw = input.styles.surround_of(c.style).margin
+            if is_auto(raw.left) || is_auto(raw.right) { margins = auto_margins(input, row.style, c.style, margins, inner_width, item.size.w) }
+            let x = if rtl { inner_width.sub(margins.right).sub(item.size.w) } else { margins.left }
+            let moved = relative_offset(input, c.style, inner_width, rows.percent_block, rtl)
+            w.put(result, nt.base.Point { x: edges.left.add(x).add(moved.x), y: edges.top.add(top).add(moved.y) })
+            if item_baseline(input, item, false) is .Some(v) { first = higher(first, .Some(edges.top.add(top).add(v))) }
+            if item_baseline(input, item, true) is .Some(v) { last = lower(last, .Some(edges.top.add(top).add(v))) }
+            y = top.add(item.size.h)
+            strut = MarginStrut.new().with(margins.bottom, false)
+            next = c.next
+        }
+        w.strip.resumed = std.mem.replace(mut w.strip.stops, [])
+        let stopped = w.strip.resumed.len()
+        // The last one is the box itself.
+        if stopped <= 1 && (stopped == 0 || w.strip.resumed[0].next.is_none()) { break }
+        rows.is_marked = true
+    }
+    w.strip = move outer
+    let content = y.add(strut.sum()).add(down(edges))
+    let height = height_of(input, row.style, space, edges, .Some(content), .Some(width)) ?? content
+    let item = Item.new(.Box, box, nt.base.Size { w: width, h: height })
+    item.natural_height = content
+    let hides = hides_baseline(input, row)
+    item.first_baseline = first
+    if !(space.inline_block && hides) { item.last_baseline = last }
+    if hides && space.cell == .None { item.keep_baselines_inside() }
+    w.finish(mark, item)
+}
+
+priv fn higher(a: Option<nt.base.Lu>, b: Option<nt.base.Lu>) -> Option<nt.base.Lu> { if a is .Some(x) && b is .Some(y) { .Some(x.min(y)) } else { or_else(a, b) } }
+priv fn lower(a: Option<nt.base.Lu>, b: Option<nt.base.Lu>) -> Option<nt.base.Lu> { if a is .Some(x) && b is .Some(y) { .Some(x.max(y)) } else { or_else(a, b) } }
+
+/// `max-height` where the height itself is open, but at least `min-height`.
+priv fn tallest_allowed(input: Input, style: nt.base.StyleId, space: Space, edges: nt.style.Sides<nt.base.Lu>) -> Option<nt.base.Lu> {
+    let s = input.styles.box_of(style)
+    let f = Frame { edges: down(edges), border_box: s.box_sizing == .BorderBox }
+    let .Some(most) = fixed_size(input, s.max_height, space.percent_block, .Max, f) else { return .None }
+    .Some(most.max(fixed_size(input, s.min_height, space.percent_block, .Min, f) ?? f.edges))
+}
+
+/// Attempts to find a height before the columns stay as they are.
+priv const MAX_STRETCHES: u32 = 1000
+
+/// One row of columns, up to the next spanner, with its top `at` in the content box. The strip is left
+/// as it was for the final height. LayoutLine in Blink.
+priv fn layout_row(mut w: Work, input: Input, rows: Rows, at: nt.base.Lu) -> Row needs { nt.text.Shaper } {
+    let count = rows.shares.count
+    let is_balanced = rows.is_balanced
+    let room: Option<nt.base.Lu> = if rows.inner_height is .Some(h) { .Some(at_least_zero(h.sub(at))) } else { .None }
+    let (height, least) = if !is_balanced && room is .Some(h) { (h, zero()) } else { balanced_height(mut w, input, rows, at, is_balanced) }
+    let turns: u32 = 0
+    while true {
+        let result = layout_strip(mut w, input, rows, .Some(height))
+        turns += 1
+        let used: u32 = 0
+        let forced: u32 = 0
+        let is_bad = false
+        let missing: Option<nt.base.Lu> = .None
+        for k in 0..w.strip.cuts.len() {
+            let c = w.strip.cuts[k]
+            missing = least_shortage(missing, c.shortage)
+            if !c.is_used { continue }
+            used = k.to_u32() + 1
+            if c.is_forced { forced += 1 }
+            if c.appeal != .Perfect { is_bad = true }
+        }
+        let done = Row { result, height, columns: used + 1 }
+        if !is_balanced {
+            if w.strip.spanner.is_none() { return done }
+            // What comes before a spanner is always balanced.
+            is_balanced = true
+            let (h, l) = balanced_height(mut w, input, rows, at, true)
+            height = h
+            least = l
+            continue
+        }
+        if !is_bad && used < count || count <= forced + 1 { return done }
+        let taller = rows.limited(height.add(missing ?? zero()), at, least)
+        if taller.raw <= height.raw || turns >= MAX_STRETCHES || !w.may_repeat(input.boxes.get(rows.box).node) { return done }
+        height = taller
+    }
+    Row { result: ResultId.none(), height, columns: 1 }
+}
+
+/// ConstrainColumnBlockSize in Blink.
+priv fn Rows.limited(r: Rows, height: nt.base.Lu, at: nt.base.Lu, least: nt.base.Lu) -> nt.base.Lu {
+    let h = height.max(least)
+    if r.limit is .Some(v) { at_least_zero(h.min(v.sub(at))) } else { h }
+}
+
+/// The height that columns need if content can be cut anywhere, and the height of the tallest thing
+/// that can't be cut. ResolveColumnAutoBlockSize in Blink.
+priv fn balanced_height(mut w: Work, input: Input, rows: Rows, at: nt.base.Lu, is_balanced: bool) -> (nt.base.Lu, nt.base.Lu) needs { nt.text.Shaper } {
+    let result = layout_strip(mut w, input, rows, .None)
+    let end = w.item(result).size.h.max(w.strip.lowest)
+    w.strip.runs.push(end.sub(w.strip.run_start))
+    let least = w.strip.tallest
+    let tallest = zero()
+    for r in w.strip.runs { tallest = tallest.max(r) }
+    if least.raw >= tallest.raw { return (rows.limited(least, at, least), least) }
+    if is_balanced && w.strip.runs.len() < rows.shares.count.to_u64() { tallest = spread(w.strip.runs, rows.shares.count) }
+    (rows.limited(tallest, at, least), least)
+}
+
+/// The tallest column when the runs between forced breaks are cut into `count` columns, always the
+/// one next that has the tallest pieces.
+priv fn spread(runs: Vec<nt.base.Lu>, count: u32) -> nt.base.Lu {
+    let all: Vec<u32> = [1 for _ in runs]
+    let tallest: u64 = 0
+    for _ in runs.len()..count.to_u64() {
+        tallest = tallest_run(runs, all)
+        all[tallest] += 1
+    }
+    tallest = tallest_run(runs, all)
+    piece_of(runs[tallest], all[tallest])
+}
+
+priv fn tallest_run(runs: Vec<nt.base.Lu>, parts: Vec<u32>) -> u64 {
+    let best: u64 = 0
+    for i in 1..runs.len() { if piece_of(runs[i], parts[i]).raw > piece_of(runs[best], parts[best]).raw { best = i } }
+    best
+}
+
+/// Rounded up, but from a division in `f32`, as in Blink.
+priv fn piece_of(height: nt.base.Lu, parts: u32) -> nt.base.Lu {
+    let v = (height.raw.to_f32() / 64.0) / parts.to_f32() * 64.0
+    nt.base.Lu { raw: std.num.min(v.to_f64().ceil(), FAR.raw.to_f64()).to_i32() }
+}
+
+/// Lays out what the columns hold from the last spanner on as one strip that is one column wide.
+priv fn layout_strip(mut w: Work, input: Input, rows: Rows, height: Option<nt.base.Lu>) -> ResultId needs { nt.text.Shaper } {
+    w.strip.decided.clear()
+    let row = input.boxes.get(rows.box)
+    let size: Option<nt.base.Lu> = if height is .Some(h) { .Some(h.max(nt.base.Lu.from_px(1))) } else { .None }
+    while true {
+        w.strip.begin(size)
+        let outer = w.floats.enter()
+        let mark = w.begin()
+        let cutting = Cutting { is_root: true, is_resumed: rows.is_marked, ..uncut() }
+        let f = Block {
+            box: rows.box, mark, style: row.style
+            space: Space { available_inline: rows.shares.width, percent_inline: .Some(rows.shares.width), percent_block: rows.percent_block, fixed_inline: true, ..Space.new() }
+            flow: Flow.fresh(), edges: no_sides(), width: rows.shares.width, inner_width: rows.shares.width, inner_height: .None, percent_block: rows.percent_block
+            top: .None, pushed_by_floats: false, adjoining: 0, is_committed: false, y: zero(), strut: MarginStrut.new(), collapsed_after_clear: false
+            natural_height: zero(), first_baseline: .None, last_baseline: .None, clamped: .None, fills: false, is_quirky: false, marker: no_marker(), own_floats: w.floats.mark(), cutting
+        }
+        if !row.first.is_none() && !rows.is_marked { f.marker = marker_of(mut w, input, row.first, f.inner_width, f.percent_block) }
+        // Nothing around it can move the top edge of a formatting context, so this never fails.
+        let _ = layout_children(mut w, input, mut f, row)
+        if w.strip.again {
+            w.reset(mark)
+            w.floats.leave(outer)
+            continue
+        }
+        let bottom = f.y.add(f.strut.sum().min(room_for_margin(w, f)))
+        bottom = bottom.max(at_least_zero(w.floats.clearance(.Both)))
+        if !f.marker.result.is_none() {
+            bottom = bottom.max(w.item(f.marker.result).size.h)
+            put_marker(mut w, input, mut f, zero(), false)
+        }
+        if f.cutting.is_stopped { w.strip.stops.push(Resumed { box: rows.box, next: f.cutting.next, consumed: zero() }) }
+        w.floats.leave(outer)
+        return w.finish(mark, Item.new(.Box, rows.box, nt.base.Size { w: rows.shares.width, h: at_least_zero(bottom) }))
+    }
+    ResultId.none()
+}
+
+/// Content widths, with `inner` those of one column. ColumnLayoutAlgorithm::ComputeMinMaxSizes in Blink.
+priv fn columns_widths(mut w: Work, input: Input, box: BoxId, inner: MinMax, inner_height: Option<nt.base.Lu>) -> MinMax needs { nt.text.Shaper } {
+    let style = input.boxes.get(box).style
+    let count = column_count(input.styles, style) ?? 1
+    let gaps = multiple(column_gap(input.styles, style, zero()), count - 1)
+    let out = inner
+    if column_width(input.styles, style) is .Some(v) {
+        out.min = out.min.min(v)
+        out.max = out.max.max(v).max(out.min)
+    } else { out.min = multiple(out.min, count).add(gaps) }
+    out.max = multiple(out.max, count).add(gaps)
+    spanner_widths(mut w, input, box, inner_height, mut out)
+    out
+}
+
+priv fn spanner_widths(mut w: Work, input: Input, box: BoxId, inner_height: Option<nt.base.Lu>, mut out: MinMax) needs { nt.text.Shaper } {
+    let at = input.boxes.get(box).first
+    while !at.is_none() {
+        let c = input.boxes.get(at)
+        if is_spanner(input, c) {
+            let m = contribution(mut w, input, at, measuring_in(input, at, inner_height), (zero(), zero()))
+            let margins = across(margins_of(input, c.style, zero()))
+            out.min = out.min.max(m.min.add(margins))
+            out.max = out.max.max(m.max.add(margins))
+            if m.by_height { out.by_height = true }
+        } else if c.kind == .Block && c.in_flow() && !c.has(NEW_CONTEXT | INLINE_CHILDREN) && w.go_deeper(c.node) {
+            spanner_widths(mut w, input, at, inner_height, mut out)
+            w.come_back()
+        }
+        at = c.next
+    }
+}
+
+/// Whether the formatting context around the content of `box` is that of columns.
+priv fn is_in_columns(input: Input, box: BoxId) -> bool {
+    let at = box
+    while !at.is_none() {
+        let row = input.boxes.get(at)
+        if has_columns(input.styles, row) { return true }
+        if row.kind != .Block || row.has(NEW_CONTEXT) { return false }
+        at = row.parent
+    }
+    false
+}
