@@ -66,6 +66,8 @@ typedef struct { nt_v8_rt *rt; uint64_t user; nt_v8_page page; uint32_t world, o
 /* The operation that the second stands for, and the one that reads `style` of a node. On that object, which the shim
  * makes, `self` is the node. */
 #define NT_V8_STYLE 0x500u
+/* `classList` of an element. The shim asks for it once. */
+#define NT_V8_CLASS_LIST 0x204u
 #define NT_V8_SET_PROPERTY 0x508u
 /* The one entry into the host. Answer with one nt_v8_ret_* or nt_v8_throw_*. No answer means
  * undefined, or for a property handler that there is no such property. Returns 0 when it could not

@@ -35,9 +35,10 @@ namespace {
 // The internal fields of a wrapper. kSelf has the place of its Identity in a table of ours, since V8
 // looks up a pointer in a table of its own, by a call that is not inlined. kNext is the next wrapper in
 // the ring of its tree, and kHeld the values kept on it: a map, or the value itself while a node has only
-// one. kNode has what the shortest answers need, see near. kOwn has the object that the node always
-// answers with for the getter with the letter O, once a script has asked for it.
+// one. kNode has what the shortest answers need, see near. kOwn has the node's
+// `style`, once a script has asked for it.
 // The `style` of a node is of the shim alone: it has no identity, the node in kHeld, and a number in kOwn.
+// It keeps the node's `classList` in kNext.
 enum { kSelf, kNext, kHeld, kNode, kOwn, kFields };
 // The id of the page's document among its nodes.
 constexpr uint32_t kDocument = 1;
@@ -871,40 +872,45 @@ template <char What>
 void near_called(const v8::FunctionCallbackInfo<Value> &info) {
   if (!near_answer<What>(info)) member_called(info);
 }
-// A getter that always answers with the same object, as `style` does. The node's wrapper keeps the object,
-// so the host is asked once.
-void own_called(const v8::FunctionCallbackInfo<Value> &info) {
-  Local<v8::Object> self = info.This();
-  Local<v8::Data> own = self->GetInternalField(kOwn);
-  if (own->IsValue() && own.As<Value>()->IsObject()) return info.GetReturnValue().Set(own.As<Value>());
-  member_called(info);
-  Local<Value> made = info.GetReturnValue().Get();
-  if (made->IsObject()) self->SetInternalField(kOwn, made);
-}
 // `style` of a node. The host needs no object of its own for it: the node says everything, so this makes the object
-// alone, in the node's world. The two hold each other, and V8 drops them together.
-void style_got(const v8::FunctionCallbackInfo<Value> &info) {
-  v8::Isolate *iso = info.GetIsolate();
-  Local<v8::Object> self = info.This();
+// alone, in the node's world. The two hold each other, and V8 drops them together. Empty for what is no node, or once
+// the world is closed.
+Local<v8::Object> style_of(v8::Isolate *iso, Local<v8::Object> self) {
   Local<Value> own = self->GetInternalField(kOwn).As<Value>();
-  if (!own->IsUndefined()) return info.GetReturnValue().Set(own);
+  if (own->IsObject()) return own.As<v8::Object>();
   const Identity *who = identity(iso, self);
-  if (!who || !who->is_node) return member_called(info);
+  if (!who || !who->is_node) return {};
   World *w = static_cast<const Wrapper *>(who)->world;
   nt_v8_rt *rt = w->rt;
   for (uint32_t i = 0; rt->style_iface == UINT32_MAX; i++) if (rt->interfaces[i].name == "CSSStyleDeclaration") rt->style_iface = i;
   if (w->own_style.IsEmpty()) {
     Local<v8::Object> pattern = new_object(w, rt->style_iface);
-    if (pattern.IsEmpty()) return;
+    if (pattern.IsEmpty()) return {};
     identify(rt, pattern, nullptr);
     pattern->SetInternalField(kOwn, v8::Integer::New(iso, 1));
     if (w->ready[rt->style_iface]) w->own_style.Reset(iso, pattern);
   }
-  if (w->own_style.IsEmpty()) return;
+  if (w->own_style.IsEmpty()) return {};
   Local<v8::Object> o = w->own_style.Get(iso)->Clone(iso);
   o->SetInternalField(kHeld, self);
   self->SetInternalField(kOwn, o);
+  return o;
+}
+void style_got(const v8::FunctionCallbackInfo<Value> &info) {
+  Local<v8::Object> o = style_of(info.GetIsolate(), info.This());
+  if (o.IsEmpty()) return member_called(info);
   info.GetReturnValue().Set(o);
+}
+// `classList` of an element, which is always the same object too. The element has no field left for it, so its `style`
+// keeps it, in kNext.
+void classes_got(const v8::FunctionCallbackInfo<Value> &info) {
+  Local<v8::Object> keeper = style_of(info.GetIsolate(), info.This());
+  if (keeper.IsEmpty()) return member_called(info);
+  Local<Value> own = keeper->GetInternalField(kNext).As<Value>();
+  if (own->IsObject()) return info.GetReturnValue().Set(own);
+  member_called(info);
+  Local<Value> made = info.GetReturnValue().Get();
+  if (made->IsObject()) keeper->SetInternalField(kNext, made);
 }
 // `onclick = f` and the like. Frameworks set the same function again on every render, which changes
 // nothing: a node keeps its handler for as long as it is set.
@@ -927,7 +933,6 @@ v8::FunctionCallback near_callback(char what) {
     NT_NEAR('T'); NT_NEAR('C'); NT_NEAR('D'); NT_NEAR('P'); NT_NEAR('E'); NT_NEAR('F'); NT_NEAR('L'); NT_NEAR('B'); NT_NEAR('A');
     NT_NEAR('f'); NT_NEAR('l'); NT_NEAR('b'); NT_NEAR('a');
 #undef NT_NEAR
-    case 'O': return own_called;
     case 'H': return handler_called;
   }
   return nullptr;
@@ -935,6 +940,7 @@ v8::FunctionCallback near_callback(char what) {
 
 v8::FunctionCallback callback_of(const Method &m) {
   if (m.op == NT_V8_STYLE && m.kind == NT_V8_GETTER) return style_got;
+  if (m.op == NT_V8_CLASS_LIST && m.kind == NT_V8_GETTER) return classes_got;
   if (m.op == NT_V8_SET_PROPERTY && m.kind == NT_V8_METHOD) return style_called;
   return m.near ? near_callback(m.near) : member_called;
 }
