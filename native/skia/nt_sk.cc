@@ -2350,6 +2350,79 @@ void nt_sk_draw_stroke(SkCanvas &canvas, const SkPath &path, SkPaint p) {
   canvas.drawPath(outline.detach(), p);
 }
 
+namespace {
+#ifdef __APPLE__
+template <typename T> struct Release { void operator()(T p) const { CFRelease(p); } };
+template <typename T> using Own = std::unique_ptr<std::remove_pointer_t<T>, Release<T>>;
+
+float weight_of(CTFontRef font) {
+  float weight = 0;
+  Own<CFDictionaryRef> traits(CTFontCopyTraits(font));
+  auto n = traits ? static_cast<CFNumberRef>(CFDictionaryGetValue(traits.get(), kCTFontWeightTrait)) : nullptr;
+  if (n) CFNumberGetValue(n, kCFNumberFloatType, &weight);
+  return weight;
+}
+bool is_named(CFStringRef name, CFStringRef other, CFStringCompareFlags how) { return name && CFStringCompare(name, other, how) == kCFCompareEqualTo; }
+
+// GetSubstituteFont in font_cache_mac.mm: what the system draws a character with that `from` hasn't.
+Own<CTFontRef> substitute(CTFontRef from, uint32_t cp, float size) {
+  Own<CFStringRef> text(CFStringCreateWithBytes(nullptr, reinterpret_cast<const UInt8 *>(&cp), sizeof cp, kCFStringEncodingUTF32LE, false));
+  if (!text) return nullptr;
+  CFRange all = CFRangeMake(0, CFStringGetLength(text.get()));
+  Own<CTFontRef> found(CTFontCreateForString(from, text.get(), all));
+  if (!found) return nullptr;
+  Own<CFStringRef> name(CTFontCopyPostScriptName(found.get())), family(CTFontCopyFamilyName(found.get()));
+  if (is_named(name.get(), CFSTR("LastResort"), 0)) return nullptr;
+  if (!is_named(family.get(), CFSTR("Apple Color Emoji"), kCFCompareCaseInsensitive) && !is_named(family.get(), CFSTR(".Apple Color Emoji UI"), kCFCompareCaseInsensitive)) return found;
+  // An emoji that is asked for as text.
+  const void *english = CFSTR("en");
+  Own<CFArrayRef> languages(CFArrayCreate(nullptr, &english, 1, &kCFTypeArrayCallBacks));
+  Own<CFArrayRef> next(CTFontCopyDefaultCascadeListForLanguages(found.get(), languages.get()));
+  if (!next) return found;
+  const void *keys[] = {kCTFontNameAttribute, kCTFontCascadeListAttribute}, *values[] = {CFSTR("Apple Symbols"), next.get()};
+  Own<CFDictionaryRef> about(CFDictionaryCreate(nullptr, keys, values, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks));
+  Own<CTFontDescriptorRef> symbols(CTFontDescriptorCreateWithAttributes(about.get()));
+  Own<CTFontRef> plain(CTFontCreateWithFontDescriptor(symbols.get(), size, nullptr));
+  if (!plain) return found;
+  return Own<CTFontRef>(CTFontCreateForString(plain.get(), text.get(), all));
+}
+
+// GetAlternateFontPlatformData in font_cache_mac.mm. The system looks for something like the font that lacks
+// the character: a web font of one width gets Menlo.
+uint32_t fallback_like(const Font &base, uint32_t cp, uint32_t weight, float size) {
+  CTFontRef own = SkTypeface_GetCTFontRef(base.face.get());
+  if (!own) return 0;
+  Own<CTFontRef> from(CTFontCreateCopyWithAttributes(own, size, nullptr, nullptr));
+  Own<CTFontRef> found = from ? substitute(from.get(), cp, size) : nullptr;
+  if (!found) return 0;
+  // ToCTFontWeight.
+  static constexpr float kWeights[] = {-0.8f, -0.6f, -0.4f, 0, 0.23f, 0.3f, 0.4f, 0.56f, 0.62f};
+  float heavy = weight <= 50 || weight >= 950 ? 0 : kWeights[(weight - 50) / 100];
+  constexpr CTFontSymbolicTraits kStyle = kCTFontItalicTrait | kCTFontBoldTrait | kCTFontCondensedTrait | kCTFontExpandedTrait;
+  CTFontSymbolicTraits traits = CTFontGetSymbolicTraits(from.get()) | (base.bold ? kCTFontBoldTrait : 0) | (base.slanted ? kCTFontItalicTrait : 0);
+  CTFontSymbolicTraits has = CTFontGetSymbolicTraits(found.get());
+  float is_heavy = weight_of(found.get());
+  Own<CFStringRef> family(CTFontCopyFamilyName(found.get()));
+  if (((traits ^ has) & kStyle || heavy != is_heavy) && family) {
+    Own<CFNumberRef> bits(CFNumberCreate(nullptr, kCFNumberSInt32Type, &traits)), number(CFNumberCreate(nullptr, kCFNumberFloatType, &heavy));
+    const void *looks[] = {kCTFontSymbolicTrait, kCTFontWeightTrait}, *wanted[] = {bits.get(), number.get()};
+    Own<CFDictionaryRef> style(CFDictionaryCreate(nullptr, looks, wanted, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks));
+    const void *keys[] = {kCTFontFamilyNameAttribute, kCTFontTraitsAttribute}, *values[] = {family.get(), style.get()};
+    Own<CFDictionaryRef> about(CFDictionaryCreate(nullptr, keys, values, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks));
+    Own<CTFontDescriptorRef> sibling(CTFontDescriptorCreateWithAttributes(about.get()));
+    Own<CTFontRef> best(CTFontCreateWithFontDescriptor(sibling.get(), size, nullptr));
+    CTFontSymbolicTraits best_has = best ? CTFontGetSymbolicTraits(best.get()) : has;
+    if (best && (best_has != has || weight_of(best.get()) != is_heavy)) {
+      Own<CFCharacterSetRef> covers(CTFontCopyCharacterSet(best.get()));
+      if (covers && CFCharacterSetIsLongCharacterMember(covers.get(), cp)) found = std::move(best), has = best_has;
+    }
+  }
+  return number_of(SkMakeTypefaceFromCTFont(found.get()), traits & kCTFontBoldTrait && !(has & kCTFontBoldTrait), traits & kCTFontItalicTrait && !(has & kCTFontItalicTrait));
+}
+#endif
+
+}  // namespace
+
 extern "C" {
 
 uint32_t nt_sk_font_match(const uint8_t *family, size_t len, uint32_t weight, float stretch, uint32_t slant) {
@@ -2381,7 +2454,7 @@ void nt_sk_font_prepare(const uint8_t *families, size_t len, uint32_t weight, fl
     early().done.notify_all();
   }).detach();
 }
-uint32_t nt_sk_font_fallback(uint32_t cp, uint32_t base, uint32_t weight, float stretch, uint32_t slant, float, int32_t emoji, const uint8_t *locale, size_t locale_len) {
+uint32_t nt_sk_font_fallback(uint32_t cp, uint32_t base, uint32_t weight, float stretch, uint32_t slant, float size, int32_t emoji, const uint8_t *locale, size_t locale_len) {
   SkFontStyle want = font_style(weight, stretch, slant);
 #ifdef __APPLE__
   constexpr const char *kEmoji = "Apple Color Emoji";
@@ -2392,6 +2465,9 @@ uint32_t nt_sk_font_fallback(uint32_t cp, uint32_t base, uint32_t weight, float 
     sk_sp<SkTypeface> f = system_fonts()->matchFamilyStyle(kEmoji, SkFontStyle());
     if (f && f->unicharToGlyph(SkUnichar(cp))) return number_of(std::move(f), false, false);
   }
+#ifdef __APPLE__
+  if (auto b = fonts().get(base)) return fallback_like(*b, cp, weight, size);
+#endif
   SkString name, tag = string(locale, locale_len);
   if (auto b = fonts().get(base)) b->face->getFamilyName(&name);
   const char *tags[] = {tag.c_str()};
