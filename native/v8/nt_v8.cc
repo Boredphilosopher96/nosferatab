@@ -935,6 +935,18 @@ Local<v8::External> external(Method &m) { return v8::External::New(m.rt->iso, &m
 
 }  // namespace
 
+Local<Value> nt_value(nt_v8_rt *rt, nt_v8_val v) { return value(rt, v); }
+bool nt_node_of(const Value *v, nt_v8_node *out) {
+  if (!v) return false;
+  Local<Value> l;
+  memcpy(static_cast<void *>(&l), &v, sizeof v);
+  if (!l->IsObject() || !is_wrapper(l.As<v8::Object>())) return false;
+  Local<v8::Object> o = l.As<v8::Object>();
+  if (!(field(o, kClass) & 1)) return false;
+  *out = {field(o, kId), field(o, kExtra)};
+  return true;
+}
+
 void nt_die(const char *text) {
   fprintf(stderr, "nosferatab: v8 shim misused: %s\n", text);
   abort();

@@ -187,5 +187,8 @@ inline v8::MaybeLocal<v8::String> nt_str(v8::Isolate *iso, const void *s, size_t
   if (n > size_t(v8::String::kMaxLength)) return {};
   return v8::String::NewFromUtf8(iso, n ? static_cast<const char *>(s) : "", t, int(n));
 }
+// Whether a value is the wrapper of a node, and which. `v` points to where its handle does.
+bool nt_node_of(const Value *v, nt_v8_node *);
+Local<Value> nt_value(nt_v8_rt *, nt_v8_val);
 void nt_inspector_world(nt_v8_rt *, World *, bool open);
 void nt_inspector_free(nt_v8_rt *);
