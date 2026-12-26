@@ -140,7 +140,8 @@ NT_API nt_v8_val nt_v8_compile_handler(nt_v8_rt *, uint32_t world, const uint8_t
 NT_API nt_v8_val nt_v8_invoke(nt_v8_rt *, uint32_t world, nt_v8_val function, nt_v8_val self, const nt_v8_val *args, size_t argc); /* (js) */
 NT_API void nt_v8_checkpoint(nt_v8_rt *); /* (js) */
 NT_API void nt_v8_enqueue(nt_v8_rt *, uint32_t world, nt_v8_val function);
-/* Takes the group's oldest report. Returns 0 when there is none. */
+/* Takes the group's oldest report and returns 1. When there is none, returns 0 or less: minus how many scripts
+ * were stopped in this runtime so far, after each of which V8 may have dropped the microtasks of all groups. */
 NT_API int32_t nt_v8_take_uncaught(nt_v8_rt *, uint32_t group, nt_v8_uncaught *out);
 NT_API nt_v8_val nt_v8_host_function(nt_v8_rt *, uint32_t world, uint32_t op, double data);
 NT_API int32_t nt_v8_to_json(nt_v8_rt *, uint32_t world, nt_v8_val, nt_v8_text *out); /* (js) */
