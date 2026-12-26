@@ -109,10 +109,15 @@ if "--online" in sys.argv:
     check("a public server's certificate is accepted", good, said)
 
 if is_mac:
-    # The loader prints this for a program that accepts orders from its environment. Those could also name
-    # a library to load.
-    r = subprocess.run([program, "--version"], env={**os.environ, "DYLD_PRINT_LIBRARIES": "1"}, capture_output=True, text=True)
-    check("the loader takes no orders from outside", r.returncode == 0 and "dyld" not in r.stderr, r.stderr[:200])
+    # Only tools/sign-mac.sh closes the loader. GitHub's job runs that first, and it fails if signing does.
+    signature = subprocess.run(["codesign", "--display", "--verbose=4", program], capture_output=True, text=True).stderr
+    if re.search(r"flags=\S*\bruntime\b", signature):
+        # The loader prints this for a program that accepts orders from its environment. Those could also
+        # name a library to load.
+        r = subprocess.run([program, "--version"], env={**os.environ, "DYLD_PRINT_LIBRARIES": "1"}, capture_output=True, text=True)
+        check("the loader takes no orders from outside", r.returncode == 0 and "dyld" not in r.stderr, r.stderr[:200])
+    else:
+        print("--    not signed with tools/sign-mac.sh, so the loader takes orders from outside, and the Keychain is refused")
     said, good = a.tool("open", url=str(outside / "private.html"))
     check("a file elsewhere stays closed", not good, said)
     said, good = a.tool("open", url="/private/etc/zshrc")
