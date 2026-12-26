@@ -21,12 +21,12 @@ extern thread_local SkIPoint drawing_corner;
  * below. */
 /* Decodes what draw_image or draw_image_tiles will need, unless some thread already does. */
 void prepare_image(SkCanvas &canvas, uint32_t id, const SkRect &from, const SkRect &to, uint32_t sampling);
-void prepare_image_tiles(SkCanvas &canvas, uint32_t id, uint32_t sampling, const SkRRect &target, SkPoint first, SkVector scale, SkVector room);
+void prepare_image_tiles(SkCanvas &canvas, uint32_t id, uint32_t sampling, const SkRRect &target, SkPoint first, SkVector scale, SkVector room, const SkRect &part);
 void draw_image(SkCanvas &canvas, uint32_t id, const SkRect &from, const SkRect &to, uint32_t sampling);
 /* All pixels, or null. */
 sk_sp<SkImage> picture_of(uint32_t id);
 /* `first` is the corner of a copy, `scale` px per pixel of the image, `room` px between copies. */
-void draw_image_tiles(SkCanvas &canvas, uint32_t id, uint32_t sampling, const SkRRect &target, SkPoint first, SkVector scale, SkVector room);
+void draw_image_tiles(SkCanvas &canvas, uint32_t id, uint32_t sampling, const SkRRect &target, SkPoint first, SkVector scale, SkVector room, const SkRect &part);
 
 /* The pixels of `area` of the device when `from` is drawn with `to_device`, blended or by the nearest
  * pixel, as Chromium's Skia works them out. `corner` is where the device lies on the page, and `turn` what
