@@ -277,7 +277,7 @@ pub fn Styles.computed(s: Styles, id: nt.base.StyleId) -> Computed {
 }
 
 /// One element's computation under way.
-priv struct Work {
+struct Work {
     c: Computed
     parent: Computed
     vars: Substitution
@@ -387,8 +387,7 @@ priv fn compute_new(
         if raw == nt.css.prop.FONT_SIZE {
             finish_font(mut w.c, w.parent.font, w.env)
             if w.vars.waits {
-                w.env.metrics = .Some(metrics_of(mut s.text, w.c.font))
-                s.engine.uses_metrics = true
+                s.measure(mut w, nt.css.Value.num(1.0, .Rex))
                 let plain = w.c.font.clone()
                 plain.zoom = 1.0
                 w.vars.set_font(move plain, w.c.text.line_height, w.env)
@@ -557,16 +556,18 @@ priv fn apply_from(
                     .Wide(k) => .Some(k)
                     .Kw(k) if prop.raw == nt.css.prop.COLOR && k.raw == nt.css.kw.CURRENTCOLOR => .Some(.Inherit)
                     _ => {
-                        if needs_metrics(v) {
-                            w.env.metrics = .Some(metrics_of(mut s.text, w.c.font))
-                            s.engine.uses_metrics = true
+                        if prop.raw == nt.css.prop.FONT_SIZE && v.is_kw(nt.css.kw.MATH) {
+                            apply_winner(mut s, names, mut ledger, who, mut w, nt.css.PropId { raw: nt.css.prop.MATH_DEPTH })
+                            scale_math(mut w)
+                            return
                         }
+                        if needs_metrics(v) || prop.raw == nt.css.prop.FONT_SIZE_ADJUST { s.measure(mut w, v) }
                         if is_moved(w, v) {
                             let own = v.clone()
                             apply_moved(mut s, mut w, prop, from, own)
                             return
                         }
-                        let fits = apply(mut w.c, prop, v, w.env, mut s.calcs)
+                        let fits = if prop.raw == nt.css.prop.MATH_DEPTH { set_depth(mut w, v) } else { apply(mut w.c, prop, v, w.env, mut s.calcs) }
                         if source.origin == AUTHOR && (!fits || !prop.is_typed()) { note_gap(mut ledger, prop, v, who.node) }
                         .None
                     }
@@ -603,6 +604,40 @@ priv fn apply_from(
     }
 }
 
+/// How deep math nests, in a style that has it already.
+priv fn depth_of(c: Computed) -> f64 { if c.rare_inherited.get(nt.css.prop.MATH_DEPTH) is .Some(.Num { value, .. }) { value } else { 0.0 } }
+
+/// `math-depth` as a number. After `StyleBuilderConverter::ConvertMathDepth`. It counts from the parent, so
+/// that `font-size` can ask before its turn.
+priv fn depth_in(v: nt.css.Value, w: Work) -> f64 needs { nt.text.Shaper } {
+    let old = depth_of(w.parent)
+    if v is .Kw(_) {
+        let compact = w.parent.rare_inherited.get(nt.css.prop.MATH_STYLE) is .Some(style) && style.is_kw(nt.css.kw.COMPACT)
+        return if compact { deep(old + 1.0) } else { old }
+    }
+    let done = absolute(if v is .Func { name, args } && name.raw == nt.css.kw.ADD && args.len() == 1 { args[0] } else { v }, w.c.font, w.c.text.line_height, w.env)
+    let n = if done is .Num { value, .. } { std.f64.floor(value + 0.5) } else { 0.0 }
+    deep(if v is .Func { name, .. } && name.raw == nt.css.kw.ADD { old + n } else { n })
+}
+
+priv fn set_depth(mut w: Work, v: nt.css.Value) -> bool needs { nt.text.Shaper } {
+    keep(mut w.c, nt.css.PropId { raw: nt.css.prop.MATH_DEPTH }, nt.css.Value.num(depth_in(v, w), .Integer))
+    true
+}
+
+/// Blink keeps depths in 16 bits.
+priv fn deep(n: f64) -> f64 { std.num.min(std.num.max(n, -32768.0), 32767.0) }
+
+/// `font-size: math` is the parent's size times 0.71 for each step of `math-depth` (`MathScriptScaleFactor`
+/// in `style_builder_converter.cc`). The scales that a font for math may state are missing.
+priv fn scale_math(mut w: Work) {
+    let steps = depth_of(w.c) - depth_of(w.parent)
+    w.c.font.size = std.num.min(w.parent.font.size.to_f64() * std.f64.pow(0.71, steps), LARGEST.to_f64()).to_f32()
+    w.c.font.asked = 0.0
+    w.c.font.keyword = 0
+    w.c.touched |= group_bit(.Font)
+}
+
 /// Parses a value that had `var()` in it as `property`, and applies the part for `prop`. A value that
 /// is invalid only now counts as `unset`.
 priv fn apply_text(
@@ -616,15 +651,12 @@ priv fn apply_text(
         if v.value is .Wide(k) { return .Some(k) }
         if prop.raw == nt.css.prop.COLOR && v.value.is_kw(nt.css.kw.CURRENTCOLOR) { return .Some(.Inherit) }
         let value = with_base(v.value, s.engine.blocks[block.to_u64()].base)
-        if needs_metrics(value) {
-            w.env.metrics = .Some(metrics_of(mut s.text, w.c.font))
-            s.engine.uses_metrics = true
-        }
+        if needs_metrics(value) || prop.raw == nt.css.prop.FONT_SIZE_ADJUST { s.measure(mut w, value) }
         if is_moved(w, value) {
             apply_moved(mut s, mut w, prop, from, value)
             return .None
         }
-        let fits = apply(mut w.c, prop, value, w.env, mut s.calcs)
+        let fits = if prop.raw == nt.css.prop.MATH_DEPTH { set_depth(mut w, value) } else { apply(mut w.c, prop, value, w.env, mut s.calcs) }
         if !fits || !prop.is_typed() { note_gap(mut ledger, prop, v.value, who.node) }
         return .None
     }
@@ -663,7 +695,12 @@ priv fn note_gap(mut ledger: nt.base.Ledger, prop: nt.css.PropId, value: nt.css.
         // Lines of text read these.
         nt.css.prop.TEXT_WRAP_STYLE | nt.css.prop.TEXT_OVERFLOW | nt.css.prop.LIST_STYLE_TYPE | nt.css.prop.LIST_STYLE_POSITION
         | nt.css.prop.HYPHENATE_CHARACTER | nt.css.prop.HYPHENATE_LIMIT_CHARS | nt.css.prop.TEXT_JUSTIFY
-        | nt.css.prop.QUOTES | nt.css.prop.UNICODE_BIDI | nt.css.prop.FIELD_SIZING | nt.css.prop.FONT_SIZE_ADJUST => { }
+        | nt.css.prop.QUOTES | nt.css.prop.UNICODE_BIDI | nt.css.prop.FIELD_SIZING | nt.css.prop.FONT_SIZE_ADJUST
+        | nt.css.prop.FONT_VARIANT_EMOJI | nt.css.prop.FONT_LANGUAGE_OVERRIDE | nt.css.prop.FONT_VARIANT_ALTERNATES => { }
+        // A mix that the grammar left as text is not drawn.
+        nt.css.prop.FONT_PALETTE => {
+            if value is .Func { args, .. } && args.len() < 2 { ledger.note(.Css, .Visual, "css.value.palette-mix", node) }
+        }
         // Layout and painting read these.
         nt.css.prop.CONTAIN | nt.css.prop.CONTAINER_TYPE | nt.css.prop.CONTAIN_INTRINSIC_WIDTH | nt.css.prop.CONTAIN_INTRINSIC_HEIGHT
         | nt.css.prop.FLEX_LINE_COUNT => { }

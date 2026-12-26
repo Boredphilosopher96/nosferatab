@@ -43,15 +43,107 @@ priv fn set_families(mut f: FontGroup, v: nt.css.Value) {
 priv fn push_family(mut out: Vec<str>, v: nt.css.Value) {
     match v {
         .Kw(k) => {
-            if k.raw == nt.css.kw.WEBKIT_BODY { out.push("Times") } else { out.push(if is_system_font(k.raw) { "Arial" } else { k.name() }) }
+            if k.raw == nt.css.kw.WEBKIT_BODY { out.push(nt.text.standard_family()) } else { out.push(if is_system_font(k.raw) { nt.text.system_family() } else { k.name() }) }
         }
-        .Str(name) | .Ident(name) => { out.push(name.clone()) }
+        .Str(name) => { out.push(if is_generic(name) { nt.text.quoted_family(name) } else { name.clone() }) }
+        .Ident(name) => { out.push(name.clone()) }
         _ => { }
     }
 }
 
 /// The size that was asked for, before limits. `em` and percentages follow this one.
 @inline pub fn FontGroup.em(f: FontGroup) -> f32 { if f.asked != 0.0 { f.asked } else { f.size } }
+
+/// What a computed value holds instead of math, words and system fonts, so that it mixes with others
+/// of its kind: numbers for `font-weight`, `font-stretch` and `font-size`, a clamped angle for
+/// `font-style`, each axis once for `font-variation-settings`. `parent` is what relative values count
+/// from. After the conversions of `style_builder_converter.cc`, which Blink's `css_font_*` interpolation
+/// types share. Other properties stay as they are.
+fn font_point(prop: nt.css.PropId, v: nt.css.Value, c: Computed, parent: FontGroup, env: Env) -> nt.css.Value needs { nt.text.Shaper } {
+    // `menu` and `caption` are colors too, but not in the longhands that `font` sets.
+    let system = v is .Kw(k) && is_system_font(k.raw) && (prop.name().starts_with("font-") || prop.raw == nt.css.prop.LINE_HEIGHT)
+    let done = if system { v.clone() } else { absolute(v, c.font, c.text.line_height, env) }
+    match prop.raw {
+        nt.css.prop.FONT_SIZE => {
+            if v is .Kw(k) { return if word_size(k.raw, parent.em(), is_fixed(c.font), env) is .Some(px) { nt.css.Value.px(px.to_f64()) } else { done } }
+            // The zoom comes in at the end, for all sizes alike.
+            let plain = parent.clone()
+            plain.zoom = 1.0
+            nt.css.fold_math(with_percent(absolute(v, plain, .Normal, env), parent.em().to_f64()))
+        }
+        nt.css.prop.FONT_WEIGHT => nt.css.Value.num(weight_in(parent.style.weight, done), .Number)
+        nt.css.prop.FONT_STRETCH => nt.css.Value.num(stretch_percent(done).to_f64(), .Percent)
+        nt.css.prop.FONT_STYLE => match done {
+            .List { items, .. } if items.len() == 2 => slope_value(if nt.css.fold_math(items[1]) is .Num { value, .. } { value } else { 0.0 }, true)
+            _ => if done.is_kw(nt.css.kw.ITALIC) || done.is_kw(nt.css.kw.OBLIQUE) { move done } else { nt.css.Value.kw(nt.css.kw.NORMAL) }
+        }
+        nt.css.prop.FONT_VARIATION_SETTINGS => match done {
+            .List { sep, items } if sep == .Comma => tagged(items.clone())
+            _ => if system { nt.css.Value.kw(nt.css.kw.NORMAL) } else { move done }
+        }
+        nt.css.prop.FONT_SIZE_ADJUST => if system { nt.css.Value.kw(nt.css.kw.NONE) } else { aspect_in(done, c.font.size, env.metrics) }
+        nt.css.prop.FONT_PALETTE => if system { nt.css.Value.kw(nt.css.kw.NORMAL) } else { nt.css.computed_palette(done) }
+        _ => move done
+    }
+}
+
+/// `oblique` with an angle, which `normal` stands for when it is 0. Without `said`, 14 degrees are only `oblique`.
+fn slope_value(angle: f64, said: bool) -> nt.css.Value {
+    let x = quarters(std.num.min(std.num.max(angle, -90.0), 90.0))
+    if x == 0.0 { return nt.css.Value.kw(nt.css.kw.NORMAL) }
+    if !said && x == nt.text.ITALIC.to_f64() { return nt.css.Value.kw(nt.css.kw.OBLIQUE) }
+    pair(nt.css.Value.kw(nt.css.kw.OBLIQUE), nt.css.Value.num(x, .Deg))
+}
+
+/// `font-size-adjust` with a number, not below 0. `from-font` asks the first font for its own share of
+/// the size (`FontBuilder::UpdateFontSizeAdjust`). No font says how wide its ideographs are here, and
+/// most are as wide as the font is large.
+priv fn aspect_in(v: nt.css.Value, size: f32, metrics: Option<nt.text.LineMetrics>) -> nt.css.Value {
+    match v {
+        .List { sep, items } if sep == .Space && items.len() == 2 => {
+            let of = if items[0] is .Kw(k) { k.raw } else { 0 }
+            pair(items[0].clone(), nt.css.Value.num(aspect(items[1], of, size, metrics) ?? return nt.css.Value.kw(nt.css.kw.NONE), .Number))
+        }
+        .Kw(k) if k.raw == nt.css.kw.NONE => v.clone()
+        _ => nt.css.Value.num(aspect(v, nt.css.kw.EX_HEIGHT, size, metrics) ?? return nt.css.Value.kw(nt.css.kw.NONE), .Number)
+    }
+}
+
+priv fn aspect(v: nt.css.Value, of: u16, size: f32, metrics: Option<nt.text.LineMetrics>) -> Option<f64> {
+    if v is .Num { value, .. } { return .Some(std.num.max(value, 0.0)) }
+    if !v.is_kw(nt.css.kw.FROM_FONT) || size <= 0.0 { return .None }
+    let m = metrics?
+    let height = match of {
+        nt.css.kw.CAP_HEIGHT => m.cap_height
+        nt.css.kw.CH_WIDTH => m.zero_width
+        nt.css.kw.IC_WIDTH | nt.css.kw.IC_HEIGHT => size
+        _ => m.x_height
+    }
+    if height > 0.0 { .Some((height / size).to_f64()) } else { .None }
+}
+
+priv fn keyword_of(raw: u16) -> u8 {
+    match raw {
+        nt.css.kw.XX_SMALL => 1
+        nt.css.kw.X_SMALL => 2
+        nt.css.kw.SMALL => 3
+        nt.css.kw.MEDIUM => 4
+        nt.css.kw.LARGE => 5
+        nt.css.kw.X_LARGE => 6
+        nt.css.kw.XX_LARGE => 7
+        nt.css.kw.XXX_LARGE | nt.css.kw.WEBKIT_XXX_LARGE => 8
+        _ => 0
+    }
+}
+
+/// The size that a word stands for, or `None` for `math`.
+priv fn word_size(raw: u16, parent: f32, fixed: bool, env: Env) -> Option<f32> {
+    let keyword = keyword_of(raw)
+    if keyword != 0 { return .Some(keyword_size(keyword, fixed, env)) }
+    if raw == nt.css.kw.SMALLER { return .Some((parent.to_f64() / 1.2).to_f32()) }
+    if raw == nt.css.kw.LARGER { return .Some((parent.to_f64() * 1.2).to_f32()) }
+    system_size(raw)
+}
 
 /// `font-size`. `c.font.size` is still the parent's.
 priv fn set_font_size(mut c: Computed, v: nt.css.Value, env: Env) needs { nt.text.Shaper } {
@@ -62,27 +154,10 @@ priv fn set_font_size(mut c: Computed, v: nt.css.Value, env: Env) needs { nt.tex
     c.font.asked = 0.0
     match v {
         .Kw(k) => {
-            let keyword: u8 = match k.raw {
-                nt.css.kw.XX_SMALL => 1
-                nt.css.kw.X_SMALL => 2
-                nt.css.kw.SMALL => 3
-                nt.css.kw.MEDIUM => 4
-                nt.css.kw.LARGE => 5
-                nt.css.kw.X_LARGE => 6
-                nt.css.kw.XX_LARGE => 7
-                nt.css.kw.XXX_LARGE | nt.css.kw.WEBKIT_XXX_LARGE => 8
-                _ => 0
-            }
-            if keyword != 0 {
-                c.font.keyword = keyword
-                c.font.absolute = false
-                c.font.size = keyword_size(keyword, is_fixed(c.font), env)
-            } else if k.raw == nt.css.kw.SMALLER { c.font.size = (parent.to_f64() / 1.2).to_f32() }
-            else if k.raw == nt.css.kw.LARGER { c.font.size = (parent.to_f64() * 1.2).to_f32() }
-            else if system_size(k.raw) is .Some(px) {
-                c.font.size = px
-                c.font.absolute = true
-            }
+            c.font.keyword = keyword_of(k.raw)
+            if c.font.keyword != 0 { c.font.absolute = false }
+            else if is_system_font(k.raw) { c.font.absolute = true }
+            c.font.size = word_size(k.raw, parent, is_fixed(c.font), env) ?? parent
         }
         _ => {
             // On the root itself, `rem` in `font-size` means the initial size, which is the parent's here.
@@ -114,26 +189,29 @@ pub fn finish_font(mut c: Computed, parent: FontGroup, env: Env) {
     c.font.asked = if asked == c.font.size { 0.0 } else { asked }
 }
 
-/// `font-weight`. The old value is still the parent's.
-priv fn set_weight(mut f: FontGroup, v: nt.css.Value) {
-    let old = f.style.weight
-    f.style.weight = match v {
-        .Num { value, .. } => value.to_u16()
+/// Blink keeps weights, widths and angles as whole quarters (`FontSelectionValue`), and makes them from
+/// 32 bits, so that a mix which misses a whole number by the last digits of 64 is not a quarter less.
+fn quarters(x: f64) -> f64 { std.f64.trunc(x.to_f32().to_f64() * 4.0) / 4.0 }
+
+/// `font-weight` as a number, where `old` is the parent's. Math can leave the range from 1 to 1000.
+priv fn weight_in(old: u16, v: nt.css.Value) -> f64 {
+    match nt.css.fold_math(v) {
+        .Num { value, .. } => quarters(std.num.min(std.num.max(value, 1.0), 1000.0))
         .Kw(k) => match k.raw {
-            nt.css.kw.BOLD => 700
-            nt.css.kw.BOLDER => if old < 350 { 400 } else if old < 550 { 700 } else if old < 900 { 900 } else { old }
-            nt.css.kw.LIGHTER => if old < 100 { old } else if old < 550 { 100 } else if old < 750 { 400 } else { 700 }
-            _ => 400
+            nt.css.kw.BOLD => 700.0
+            nt.css.kw.BOLDER => if old < 350 { 400.0 } else if old < 550 { 700.0 } else if old < 900 { 900.0 } else { old.to_f64() }
+            nt.css.kw.LIGHTER => if old < 100 { old.to_f64() } else if old < 550 { 100.0 } else if old < 750 { 400.0 } else { 700.0 }
+            _ => 400.0
         }
-        _ => old
+        _ => old.to_f64()
     }
 }
 
 priv fn set_stretch(mut f: FontGroup, v: nt.css.Value) { f.style.stretch = stretch_percent(v) }
 
 fn stretch_percent(v: nt.css.Value) -> f32 {
-    match v {
-        .Num { value, .. } => value.to_f32()
+    match nt.css.fold_math(v) {
+        .Num { value, .. } => quarters(std.num.max(value, 0.0)).to_f32()
         .Kw(k) => match k.raw {
             nt.css.kw.ULTRA_CONDENSED => 50.0
             nt.css.kw.EXTRA_CONDENSED => 62.5
@@ -149,12 +227,14 @@ fn stretch_percent(v: nt.css.Value) -> f32 {
     }
 }
 
+/// `ConvertFontStyle`
 priv fn set_slant(mut f: FontGroup, v: nt.css.Value) {
-    f.style.slant = if v.is_kw(nt.css.kw.ITALIC) { .Italic } else if v.is_kw(nt.css.kw.OBLIQUE) { .Oblique } else {
-        match v {
-            .List { items, .. } if items.len() == 2 => if items[1] is .Num { value, .. } && value == 0.0 { .Upright } else { .Oblique }
-            _ => .Upright
-        }
+    f.style.slant = if v.is_kw(nt.css.kw.ITALIC) { .Italic } else if v.is_kw(nt.css.kw.OBLIQUE) { .Oblique } else { .Upright }
+    f.style.angle = 0.0
+    if v is .List { items, .. } && items.len() == 2 && nt.css.fold_math(items[1]) is .Num { value, unit } && value != 0.0 {
+        f.style.slant = .Angled
+        // Math can come to more than a plain angle may.
+        f.style.angle = std.num.min(std.num.max(value * unit.scale(), -90.0), 90.0).to_f32()
     }
 }
 
@@ -264,9 +344,12 @@ priv fn set_variations(mut f: FontGroup, v: nt.css.Value) {
     }
 }
 
+/// The largest finite f32.
+priv const FLOAT_MAX: f64 = 3.4028234663852886e38
+
 priv fn push_variation(mut out: Vec<nt.text.Variation>, v: nt.css.Value) {
     if v is .List { items, .. } && items.len() == 2 && items[0] is .Str(tag) && items[1] is .Num { value, .. } {
-        out.push(nt.text.Variation { tag: tag_number(tag), value: value.to_f32() })
+        out.push(nt.text.Variation { tag: tag_number(tag), value: std.num.min(std.num.max(value, -FLOAT_MAX), FLOAT_MAX).to_f32() })
     }
 }
 
@@ -276,7 +359,7 @@ priv fn push_feature(mut out: Vec<nt.text.Feature>, v: nt.css.Value) {
         .List { items, .. } if items.len() == 2 => {
             if items[0] is .Str(tag) {
                 let value: u32 = match items[1] {
-                    .Num { value, .. } => value.to_u32()
+                    .Num { value, .. } => std.f64.round(std.num.min(std.num.max(value, 0.0), 4294967295.0)).to_u32()
                     .Kw(k) => if k.raw == nt.css.kw.OFF { 0 } else { 1 }
                     _ => 1
                 }

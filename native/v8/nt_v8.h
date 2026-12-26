@@ -32,7 +32,8 @@ enum nt_v8_kind { NT_V8_UNDEFINED, NT_V8_NULL, NT_V8_BOOL, NT_V8_NUMBER, NT_V8_T
 /* The order of nt.script.MemberKind. */
 enum nt_v8_member_kind {
   NT_V8_METHOD, NT_V8_GETTER, NT_V8_SETTER, NT_V8_STATIC, NT_V8_CONSTANT, NT_V8_CONSTRUCTOR,
-  NT_V8_INDEX, NT_V8_NAMED, NT_V8_NAMED_SET, NT_V8_NAMED_DELETE, NT_V8_NAMED_KEYS, NT_V8_INDEX_SET
+  NT_V8_INDEX, NT_V8_NAMED, NT_V8_NAMED_SET, NT_V8_NAMED_DELETE, NT_V8_NAMED_KEYS, NT_V8_INDEX_SET,
+  NT_V8_LATE
 };
 
 /* nt.script.Arg: TEXT is `at`, `len` in the text of the call; BOOL and NUMBER are in `number`; NODE
@@ -132,15 +133,36 @@ NT_API size_t nt_v8_copy(const nt_v8_text *from, uint8_t *out, size_t cap);
 NT_API int32_t nt_v8_interface(nt_v8_rt *, const uint8_t *name, size_t len, int32_t parent);
 /* What nt.script.Interface.setup says. */
 NT_API void nt_v8_interface_setup(nt_v8_rt *, uint32_t iface, const uint8_t *source, size_t len);
+/* What nt.script.Interface.is_worker says. */
+NT_API void nt_v8_interface_worker(nt_v8_rt *, uint32_t iface);
 NT_API int32_t nt_v8_member(nt_v8_rt *, uint32_t iface, uint32_t kind, uint32_t op, const uint8_t *name, size_t len, const uint8_t *args, size_t args_len, double constant);
 
-/* Makes a global object ahead of time, which is most of the work of opening a world. Returns 0 if
- * nothing was left to do. Also collects closed worlds. Call it while nobody waits. */
-NT_API int32_t nt_v8_prepare(nt_v8_rt *);
+/* Makes a global object ahead of time, which is most of the work before a world's first script. Without
+ * `sure`, only when an open world still needs one. Returns 0 if nothing was left to do. Also collects
+ * closed worlds. Call it while nobody waits. */
+NT_API int32_t nt_v8_prepare(nt_v8_rt *, int32_t sure);
 NT_API uint32_t nt_v8_world_open(nt_v8_rt *, const nt_v8_page *page, const uint8_t *name, size_t len);
 /* Drops every object of the world that is still held. Other worlds may keep its functions, which then
  * no longer reach the host. */
 NT_API void nt_v8_world_close(nt_v8_rt *, uint32_t world);
+
+/* Shows an interface of workers in a world, which has the others from the start. */
+NT_API void nt_v8_expose(nt_v8_rt *, uint32_t world, uint32_t iface);
+/* A function as it was before any script could replace it: "setTimeout", "clearTimeout" or "error" of the console. */
+NT_API nt_v8_val nt_v8_original(nt_v8_rt *, uint32_t world, const uint8_t *name, size_t len);
+/* Defines the members named `ontouch...`, which a world has only for a touch screen. */
+NT_API void nt_v8_show_touch(nt_v8_rt *, uint32_t world);
+
+/* The snapshot is a world that no script has touched, written when the program is built. Every new world
+ * is a copy of it, which takes half as long as making one from the table.
+ *
+ * To write one, call nt_v8_record on a new runtime, open one world, and call nt_v8_snapshot. The text is
+ * good until the runtime is freed, which is all that can follow. */
+NT_API void nt_v8_record(nt_v8_rt *);
+NT_API void nt_v8_snapshot(nt_v8_rt *, uint32_t world, nt_v8_text *out);
+/* Before the first runtime starts. `data` stays where it is, at a multiple of 8. A runtime with another table of interfaces
+ * than the one it was made with does without. */
+NT_API void nt_v8_use_snapshot(const uint8_t *data, size_t len);
 
 NT_API nt_v8_val nt_v8_run(nt_v8_rt *, uint32_t world, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len, uint32_t line); /* (js) */
 /* The text of an `on...` attribute as a function. The last scope is the innermost. */
@@ -202,6 +224,8 @@ NT_API nt_v8_val nt_v8_from_bytes(nt_v8_rt *, uint32_t world, const uint8_t *byt
 
 /* Text longer than V8 allows (about 512 MB) becomes `undefined`. */
 NT_API nt_v8_val nt_v8_from_text(nt_v8_rt *, const uint8_t *text, size_t len);
+/* An object without properties for which `eval` runs `text`, as it does for a TrustedScript. */
+NT_API nt_v8_val nt_v8_code(nt_v8_rt *, uint32_t world, const uint8_t *text, size_t len);
 NT_API nt_v8_val nt_v8_from_number(nt_v8_rt *, double);
 NT_API nt_v8_val nt_v8_from_bool(nt_v8_rt *, int32_t);
 NT_API nt_v8_val nt_v8_undefined(nt_v8_rt *);
@@ -215,9 +239,9 @@ NT_API int32_t nt_v8_same(nt_v8_rt *, nt_v8_val, nt_v8_val);
  * calls gives the object under construction its identity, so subclasses work. */
 NT_API nt_v8_val nt_v8_wrap_node(nt_v8_rt *, uint32_t world, nt_v8_node node, uint32_t iface, nt_v8_node root, uint32_t root_iface);
 NT_API nt_v8_val nt_v8_wrap_object(nt_v8_rt *, uint32_t world, nt_v8_object object);
-/* Only inside a host call, and for the nodes of its group: the whole tree that
- * had `top` as its root is now part of the tree of `root`, another one. */
-NT_API void nt_v8_tree_joined(nt_v8_rt *, nt_v8_node top, nt_v8_node root, uint32_t root_iface);
+/* The whole tree that had `top` as its root is now part of the tree of `root`, another one.
+ * `group` is -1 for that of the current host call. */
+NT_API void nt_v8_tree_joined(nt_v8_rt *, int64_t group, nt_v8_node top, nt_v8_node root, uint32_t root_iface);
 /* `nodes` are now a tree of their own with `top` as its root. It can be among them.
  * `group` is -1 for that of the current host call. */
 NT_API void nt_v8_tree_left(nt_v8_rt *, int64_t group, const nt_v8_node *nodes, size_t len, nt_v8_node top, uint32_t top_iface);

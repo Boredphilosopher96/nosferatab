@@ -156,10 +156,12 @@ threads. When a lane goes to work it leaves the door behind, and three things ca
 |---|---|
 | The work takes less than 0.3 ms, as most does | The same lane, when it is back |
 | Another lane has nothing to do | That lane, when it falls asleep |
-| The work goes on | The **porter**, a thread without pages, after 0.3 ms |
+| The work goes on | The **porter**, a thread without pages, when nobody has looked at the sockets for 0.3 ms |
 
 So the browser answers and opens pages while every lane runs a long script, and it ends within 0.3 s of
-being told to. The porter costs a stack. `tools/lanes-test.mjs` runs twelve agents at once, some of whom
+being told to. The porter costs a stack. While commands come it wakes up by itself after each nap, because
+waking it would cost every command two changes of thread. With one lane it naps for 2 ms, since nobody else
+could take a command earlier. `tools/lanes-test.mjs` runs twelve agents at once, some of whom
 crash their pages or close them half way, over a socket and over the pipes of Playwright.
 
 **Why not one thread for the sockets?** It is simpler, and each command would wait for two wake-ups, 10 to
@@ -220,7 +222,20 @@ script by its lane.
 | Porter | The sockets while lanes work | The hub, behind a lock |
 | Lane, up to 64 contexts | Their pages, V8, style, layout, building display lists | Calls |
 | Raster, one per performance core, shared by all lanes | One strip of pixels. Each reads the finished display list, draws a strip and hands it to a sink | `PoolTasks`, disjoint slices |
-| Network, one per context that uses it | libcurl's handles. Written in C (`native/tls`) | A queue of `nt.net.Event`, bounded so that a fast download waits for the page |
+| Network, one per lane that uses it | Nothing. It goes on with requests (`native/tls`) when the lane hasn't looked at its answers for 4 ms, as while a script runs. Otherwise the lane does that itself | A lock, and a queue of `nt.net.Event`, bounded so that a fast download waits for the page |
+
+**Why does the lane read the answers itself?** An answer that another thread takes costs two changes of thread
+before the page sees it, 10 to 50 µs each, and a shop page has seven. The lane sleeps on `nt.poll`, a small
+layer over epoll and kqueue. The sockets of requests are a set of their own in there, so the lane wakes up when
+one has something and reads it with its next turn.
+
+**And why not libcurl for everything?** Most pages under test come from the same machine without TLS. For
+such requests `native/tls/nt_http.c` speaks plain HTTP/1.1 itself. That saves about 130,000 instructions for
+each, since libcurl does much that they don't need and asks the system several times whether there is news.
+Everything else goes to libcurl: other machines, TLS, WebSocket,
+proxies, and requests whose headers change how they are sent. A page that needs none of it doesn't even load
+libcurl. Both send the same request and give the same events, except that only libcurl offers Brotli and
+Zstandard, where the system's has them.
 
 ### Scripts without an end
 
@@ -512,6 +527,24 @@ in a canvas through its SVG effects, which round otherwise. So both read the sam
 Not there yet, and in the ledger when a page uses them: `url()` in `filter`, WebGL, WebP output, and font
 properties other than spacing and `fontVariantCaps`.
 
+### Markup from scripts
+
+**What stands between a script's string and the tree?** `setHTML` must drop scripts and handlers,
+`setHTMLUnsafe` must not, and a stream gets its markup in pieces. All three are one parser with a
+`nt.html.Treatment`: which sanitizer applies, if any, and whether scripts may run.
+
+- The sanitizer works while the tree is built, or on the finished fragment, never on text. What it drops
+  is therefore never in the page, so no picture loads and no custom element is upgraded.
+- `Page.open_stream` keeps such a parser between two writes. Each step hands back a `StreamStep`, because
+  a script in the markup runs between two steps, when nobody holds the page.
+- The JavaScript half is a part that a page gets when it first uses it (`engine/script/parts.blood`).
+- **Trusted types** are asked for by `Page.requires_trust`, from the header or a `<meta>`. A member's letters
+  `m` and `M` in the tables mean what `S` and `E` do, and also hand over the object itself, so that Blood can
+  tell a `TrustedHTML` from a string that reads the same. `Js.code` tells V8 what a `TrustedScript` holds.
+
+Not there yet: the other sinks (`document.write`, `DOMParser`, `srcdoc`, `script.src`, `eval` of strings), the
+`trusted-types` directive, report-only policies and violation events.
+
 ### Device pixels
 
 **At a device pixel ratio of 2, where does a 0.5 px border go?** Two answers are possible. Style can
@@ -703,7 +736,8 @@ Linux test everything above it, and it is the first version on the next machine.
 | SIMD | `std.simd`, up to 32 bytes wide | NEON, by the compiler | A loop over single values | Every byte |
 | Raster | `nt.paint.Raster` | Skia on the CPU | The same. `Raster.Plain` only fills rectangles, for tests | Every pixel, also from a GPU that joins later |
 | Video | `nt.capture.VideoEncoder` | VideoToolbox | `VideoEncoder.Plain`, which doesn't compress | Size, times and number of frames. Lossy pictures differ |
-| HTTP and TLS | `nt.net.Fetcher` | The system's libcurl | The system's libcurl | What the page gets |
+| Waiting | `native/poll/nt_poll.h` | kqueue | epoll | Which events come |
+| HTTP and TLS | `nt.net.Fetcher` | The system's libcurl, and `nt_http.c` for loopback | The same | What the page gets |
 | Installed fonts | The font calls in `nt_sk.h` | CoreText | fontconfig and FreeType | Only the rules. The fonts are others |
 | Sandbox, key store, folders | `native/guard` | Seatbelt, Keychain | None, and a key in a file | Nothing. It must say what is missing |
 

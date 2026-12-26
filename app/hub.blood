@@ -10,6 +10,11 @@ namespace nosferatab
 /// How long the porter leaves the door to a lane that went to work. Most commands take less, and then
 /// the next one for the same lane finds it waiting at the door again.
 const NAP_NS: u64 = 300_000
+/// The same while there is one lane. Then a command can only be for that lane, for a new page or about the
+/// browser itself, and each nap costs two changes of thread.
+priv const LONE_NAP_NS: u64 = 2_000_000
+/// How many naps after the last command the porter stops coming by. Waking it costs more than a few naps.
+priv const NAPS: u64 = 8
 
 /// A lane that has worked for this long without a pause takes no new context if another can.
 priv const BUSY_NS: u64 = 10_000_000
@@ -35,7 +40,7 @@ priv struct Seat {
     /// It has a thread for pages, or gets one.
     is_running: bool
     /// Ends the sleep of a lane that doesn't hold the door. `None` while its thread starts.
-    waker: Option<std.sys.Waker>
+    waker: Option<nt.poll.Waker>
 }
 
 pub linear struct Hub {
@@ -45,7 +50,9 @@ pub linear struct Hub {
     holder: u32
     /// Who looks after the door soon.
     napper: u32
-    door_waker: std.sys.Waker
+    door_waker: nt.poll.Waker
+    /// When somebody looked at the sockets last, or left the door.
+    looked: u64
     seats: Vec<Seat>
     /// How many lanes there may be.
     most: u64
@@ -60,10 +67,10 @@ struct Work { commands: Vec<nt.proto.Envelope>, ended: Vec<u32>, is_closing: boo
 
 fn Work.is_empty(w: Work) -> bool { w.commands.is_empty() && w.ended.is_empty() && !w.is_closing }
 
-fn Hub.new(move front: Front, move door: Door, move door_waker: std.sys.Waker, most: u64) -> Hub {
+fn Hub.new(move front: Front, move door: Door, door_waker: nt.poll.Waker, most: u64) -> Hub {
     let seats: Vec<Seat> = [empty_seat(), empty_seat()]
     seats[PORTER.to_u64()].is_running = false
-    Hub { front: move front, door: Option.Some(move door), holder: NOBODY, napper: NOBODY, door_waker: move door_waker, seats: move seats, most, wanted: [], is_closing: false, threads: Vec.new_linear<std.sys.Thread<()>>() }
+    Hub { front: move front, door: Option.Some(move door), holder: NOBODY, napper: NOBODY, door_waker, looked: 0, seats: move seats, most, wanted: [], is_closing: false, threads: Vec.new_linear<std.sys.Thread<()>>() }
 }
 
 priv fn empty_seat() -> Seat {
@@ -113,12 +120,12 @@ fn Hub.is_free(h: Hub, i: u64, now: u64) -> bool {
     h.seats[i].is_asleep || now < h.seats[i].since.saturating_add(BUSY_NS)
 }
 
-fn Hub.wake(h: Hub, i: u64) {
+fn Hub.wake(h: Hub, i: u64) needs { nt.poll.Native } {
     if h.holder.to_u64() == i { h.door_waker.wake() } else if h.seats[i].waker is .Some(w) { w.wake() }
 }
 
 /// Gives each lane its commands. Answers whether that woke another than `me`.
-fn Hub.route(mut h: Hub, me: u32, now: u64) -> bool needs { std.sys.Net, std.os.Libc } {
+fn Hub.route(mut h: Hub, me: u32, now: u64) -> bool needs { std.sys.Net, std.os.Libc, nt.poll.Native } {
     let woke = false
     for e in move h.front.server.take_commands() {
         let i = h.seat_of(e.context, now)
@@ -146,7 +153,7 @@ fn Hub.route(mut h: Hub, me: u32, now: u64) -> bool needs { std.sys.Net, std.os.
 }
 
 /// Hands over what lane `me` has done, and takes what is there for it.
-fn Hub.meet(mut h: Hub, me: u32, mut replies: Vec<nt.proto.Reply>, mut events: Vec<nt.proto.Event>, owes: bool, now: u64, mut work: Work) needs { std.sys.Net, std.sys.Stdio, std.os.Libc } {
+fn Hub.meet(mut h: Hub, me: u32, mut replies: Vec<nt.proto.Reply>, mut events: Vec<nt.proto.Event>, owes: bool, now: u64, mut work: Work) needs { std.sys.Net, nt.poll.Native, std.sys.Stdio, std.os.Libc } {
     h.seats[me.to_u64()].owes = owes
     // Replies come before the events of the same turn, as the server wants them.
     for r in move std.mem.take(mut replies) { h.front.server.reply(r) }
@@ -171,13 +178,14 @@ fn Hub.collect(mut h: Hub, me: u32, mut work: Work) {
 }
 
 /// Looks at the sockets between two pieces of work, unless somebody else watches them.
-fn Hub.look(mut h: Hub, me: u32, now: u64, mut work: Work) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+fn Hub.look(mut h: Hub, me: u32, now: u64, mut work: Work) needs { std.sys.Net, nt.poll.Native, std.os.Libc } {
     match std.mem.replace(mut h.door, .None) {
         .Some(d) => {
             // A poller that fails says so again to whoever waits for it.
             let _ = try d.wait(me, .Some(0))
             h.front.serve(mut d)
             h.put_door(move d)
+            h.looked = now
             let _ = h.route(me, now)
             h.collect(me, mut work)
         }
@@ -186,12 +194,12 @@ fn Hub.look(mut h: Hub, me: u32, now: u64, mut work: Work) needs { std.sys.Net, 
 }
 
 /// There is one door, so the place for it is empty here.
-fn Hub.put_door(mut h: Hub, move d: Door) needs { std.sys.Net, std.sys.Poll } {
+fn Hub.put_door(mut h: Hub, move d: Door) needs { std.sys.Net, nt.poll.Native } {
     match std.mem.replace(mut h.door, .Some(move d)) { .None => {}, .Some(old) => old.close() }
 }
 
 /// Puts a lane without work to sleep. It gets the door if nobody has it and nobody comes for it.
-fn Hub.rest(mut h: Hub, me: u32) -> Option<Door> needs { std.sys.Net, std.sys.Poll } {
+fn Hub.rest(mut h: Hub, me: u32) -> Option<Door> needs { std.sys.Net, nt.poll.Native } {
     h.seats[me.to_u64()].is_asleep = true
     if h.napper == me { return .None }
     match std.mem.replace(mut h.door, .None) {
@@ -218,19 +226,32 @@ fn Hub.retire(mut h: Hub, me: u32) -> bool {
     true
 }
 
+/// How long lane `me` naps.
+fn Hub.nap(h: Hub, me: u32) -> u64 {
+    if me != PORTER { return NAP_NS }
+    let lanes: u64 = 0
+    for s in h.seats { if s.is_running { lanes += 1 } }
+    if lanes > 1 { NAP_NS } else { LONE_NAP_NS }
+}
+
 /// Lane `me` wakes up away from the door. `napped`: it wanted to look after the door then.
-fn Hub.rise(mut h: Hub, me: u32, napped: bool, now: u64, mut work: Work) {
+fn Hub.rise(mut h: Hub, me: u32, napped: bool, now: u64, mut work: Work) needs { nt.poll.Native } {
     h.wake_up(me, now)
     h.collect(me, mut work)
     if napped {
+        // The porter comes for a door that nobody has looked after for a whole nap. Otherwise it naps on for
+        // a while, so that a lane that goes to work next doesn't have to wake it.
+        let naps = if h.door.is_some() { 1 } else { NAPS }
+        if me == PORTER && !h.is_closing && now.saturating_sub(h.looked) < naps * h.nap(me) { return }
         h.napper = NOBODY
         if !work.is_empty() { h.call_porter() }
     }
 }
 
 /// Lane `me` wakes up at the door and puts it back.
-fn Hub.leave_door(mut h: Hub, me: u32, move d: Door, now: u64, mut work: Work) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+fn Hub.leave_door(mut h: Hub, me: u32, move d: Door, now: u64, mut work: Work) needs { std.sys.Net, nt.poll.Native, std.os.Libc } {
     h.wake_up(me, now)
+    h.looked = now
     h.holder = NOBODY
     h.front.serve(mut d)
     h.put_door(move d)
@@ -241,14 +262,14 @@ fn Hub.leave_door(mut h: Hub, me: u32, move d: Door, now: u64, mut work: Work) n
 }
 
 /// Asks the porter to look after the door soon, since a lane goes to work.
-fn Hub.call_porter(mut h: Hub) {
+fn Hub.call_porter(mut h: Hub) needs { nt.poll.Native } {
     if h.napper != NOBODY || h.holder != NOBODY || !h.seats[PORTER.to_u64()].is_asleep { return }
     h.napper = PORTER
     h.wake(PORTER.to_u64())
 }
 
 /// Lane `me` has given back all it had.
-fn Hub.finish(mut h: Hub, me: u32) {
+fn Hub.finish(mut h: Hub, me: u32) needs { nt.poll.Native } {
     // Otherwise another thread may have the seat by now.
     if !h.is_closing { return }
     h.seats[me.to_u64()].is_running = false
@@ -256,7 +277,7 @@ fn Hub.finish(mut h: Hub, me: u32) {
 }
 
 /// Lane `i` has no thread. Its work goes to the first lane, and there won't be more lanes.
-fn Hub.give_up(mut h: Hub, i: u32) {
+fn Hub.give_up(mut h: Hub, i: u32) needs { nt.poll.Native } {
     h.most = 1
     let s = i.to_u64()
     h.seats[s].is_running = false
@@ -267,19 +288,13 @@ fn Hub.give_up(mut h: Hub, i: u32) {
 }
 
 /// Ends all lanes, because the drivers can't be reached any more.
-fn Hub.end(mut h: Hub) {
+fn Hub.end(mut h: Hub) needs { nt.poll.Native } {
     h.is_closing = true
     for i in 0..h.seats.len() { h.wake(i) }
 }
 
-fn Hub.close(move h: Hub) needs { std.sys.Net, std.sys.Poll } {
-    let Hub { front, door, threads, seats, door_waker, .. } = move h
-    match move door { .Some(d) => d.close(), .None => {} }
-    front.abandon()
+fn Hub.close(move h: Hub) needs { std.sys.Net, nt.poll.Native } {
+    let Hub { front, door, threads, .. } = move h
+    match move door { .Some(d) => front.close(move d), .None => front.abandon() }
     Vec.drain_with(move threads) { move t => t.join() }
-    Vec.drain_with(move seats) { move s =>
-        let Seat { waker, .. } = move s
-        if move waker is .Some(w) { w.release() }
-    }
-    door_waker.release()
 }
