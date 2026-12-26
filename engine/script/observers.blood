@@ -1,50 +1,329 @@
-/// `ResizeObserver` and `IntersectionObserver`. The objects are written in JavaScript on two
-/// measurements that the page answers. The target of an observer keeps it alive, and the observer
-/// does not keep its targets. A frame without a new layout costs one call. After Blink's
-/// core/resize_observer and core/intersection_observer.
+/// `ResizeObserver` and `IntersectionObserver`. What each observes stands in the tables here, which one call
+/// per frame goes through, so that thousands of targets that did not change cost no JavaScript. The objects are
+/// written in JavaScript. The target of an observer keeps it alive, and the observer does not keep its targets.
+/// A frame in which nothing moved costs nothing. After Blink's core/resize_observer and core/intersection_observer.
 namespace nt.script
 
 const OBSERVER_HOOK: u32 = 0x5600
 const OBSERVER_WAKE: u32 = 0x5601
-const OBSERVER_CHANGED: u32 = 0x5602
-const MEASURE: u32 = 0x5603
-const MEET: u32 = 0x5604
+const SIZES_ADD: u32 = 0x5602
+const SIZES_LOOK: u32 = 0x5603
+const CROSS_NEW: u32 = 0x5604
 const TELL: u32 = 0x5605
+const CROSS_ADD: u32 = 0x5606
+const CROSS_LOOK: u32 = 0x5607
+const OBSERVER_DROP: u32 = 0x5608
+
+/// Never the version of anything, so what has it is looked at next.
+priv const UNSEEN: u64 = std.u64.MAX
+
+/// A target of a `ResizeObserver`. `slot` is its number in the observer, and grows from row to row.
+@derive(Copy)
+priv struct Sized {
+    slot: u32
+    node: nt.base.NodeRef
+    is_live: bool
+    /// 0 the content box, 1 the border box, 2 the content box in device px.
+    box: u8
+    /// What it was told last, along the text's direction and across. -1 before.
+    inline: f64
+    block: f64
+}
+
+priv struct Sizer { world: World, id: u32, rows: Vec<Sized>, gone: u64 }
+
+/// A target of an `IntersectionObserver`.
+@derive(Copy)
+priv struct Crossed {
+    slot: u32
+    node: nt.base.NodeRef
+    is_live: bool
+    is_visible: bool
+    /// How many thresholds it reached at the last look. -1 before.
+    index: i32
+    /// The version of the page at the last look, and when that was, in ms.
+    seen: u64
+    at: f64
+}
+
+priv struct Crosser {
+    world: World
+    id: u32
+    /// `None` for the viewport.
+    root: Option<nt.base.NodeRef>
+    margins: [nt.page.Margin; 4]
+    scroll_margins: [nt.page.Margin; 4]
+    delay: f64
+    /// Asks for `isVisible`.
+    tracks: bool
+    thresholds: Vec<f64>
+    rows: Vec<Crossed>
+    gone: u64
+}
 
 pub struct WatchState {
     /// What each world runs at the end of a frame.
     priv hooks: Vec<(World, Value)>
-    /// Something is or was observed.
-    priv is_on: bool
-    /// Something new is observed, or a callback ran, so the next frame must look.
+    /// Sorted by id.
+    priv sizers: Vec<Sizer>
+    priv crossers: Vec<Crosser>
+    /// Targets of all observers together.
+    priv live: u64
+    /// Something new is observed, or something is left to do, so the next frame must look.
     priv is_new: bool
-    /// `places_version` at the last look.
-    priv seen: u64
+    /// `places_version` and `looks_version` at the last look.
+    priv places: u64
+    priv looks: u64
+    /// `sizes_version` when all sizes were what the observers know.
+    priv settled: u64
 }
 
-pub fn WatchState.new() -> WatchState { WatchState { hooks: [], is_on: false, is_new: false, seen: 0 } }
+pub fn WatchState.new() -> WatchState {
+    WatchState { hooks: [], sizers: [], crossers: [], live: 0, is_new: false, places: UNSEEN, looks: UNSEEN, settled: UNSEEN }
+}
+
+/// Whether anything is observed.
+fn WatchState.is_used(w: WatchState) -> bool { w.live != 0 }
 
 priv fn observing_wants_frame(h: Host) -> bool {
-    let state = h.with_web({ mut w => (w.watch.is_on, w.watch.is_new, w.watch.seen) }) ?? (false, false, 0u64)
-    if !state.0 { return false }
-    state.1 || (h.page.with({ mut p => p.stale > .Paint || p.places_version() != state.2 }) ?? false)
+    let state = h.with_web({ mut w => (w.watch.live != 0, w.watch.is_new) }) ?? (false, false)
+    state.0 && (state.1 || (h.page.with({ mut p => p.stale }) ?? .Nothing) > .Paint || has_moved(h, false))
 }
 
-priv fn run_observers(h: Host) needs { Js } {
+/// Whether anything moved since the last look, or looks different if an observer asks for that. `keep` makes
+/// this the last look.
+priv fn has_moved(h: Host, keep: bool) -> bool {
+    let now = h.page.with({ mut p => (p.places_version(), p.looks_version()) }) ?? (0u64, 0u64)
+    let out = h.with_web() { mut w =>
+        let moved = w.watch.places != now.0
+        if !moved && w.watch.looks != now.1 { for c in w.watch.crossers { if c.tracks && !c.rows.is_empty() { moved = true } } }
+        if keep {
+            w.watch.places = now.0
+            w.watch.looks = now.1
+        }
+        moved
+    }
+    out ?? false
+}
+
+priv fn run_observers(h: Host) needs { Js, nt.text.Shaper } {
     if !observing_wants_frame(h) { return }
+    let _ = h.page.with({ mut p => p.bring_to(.Paint) })
+    let is_new = h.with_web({ mut w => std.mem.replace(mut w.watch.is_new, false) }) ?? false
+    if !has_moved(h, true) && !is_new { return }
     let hooks = h.with_web({ mut w => w.watch.hooks.clone() }) ?? []
-    for i in 0..hooks.len() {
-        let (world, hook) = hooks[i]
-        // The first world's look must not hide the news from the others.
-        if i > 0 { let _ = h.with_web({ mut w => w.watch.is_new = true }) }
+    for (world, hook) in hooks {
         let this = Js.undefined()
         if invoke(h, world, hook, this, []) is .Some(v) { Js.drop_value(v) }
         Js.drop_value(this)
     }
 }
 
+priv fn put_number(mut out: Vec<u8>, v: f64) {
+    let bits = v.to_bits()
+    for i in 0u32..8 { out.push(((bits >> (8 * i)) & 255).to_u8()) }
+}
+
+priv fn put_rect(mut out: Vec<u8>, r: nt.page.CssRect) { for v in [r.x, r.y, r.w, r.h] { put_number(mut out, v) } }
+
+/// Width and height of one of the three boxes, along the text's direction and across.
+priv fn size_of(m: nt.page.Measured, box: u8, dpr: f64) -> (f64, f64) {
+    let (w, h) = match box { 0 => (m.content.w, m.content.h), 1 => m.border, _ => ((m.content.w * dpr).round(), (m.content.h * dpr).round()) }
+    if m.vertical { (h, w) } else { (w, h) }
+}
+
+/// Appends the targets whose size changed and that lie deeper than `depth`: observer, slot, depth and what was
+/// measured. The first number says whether others were left out.
+priv fn look_at_sizes(h: Host, world: World, depth: u32) -> Vec<u8> needs { nt.text.Shaper } {
+    let out: Vec<u8> = []
+    put_number(mut out, 0.0)
+    let left_out = false
+    let sizers = h.with_web({ mut w => std.mem.take(mut w.watch.sizers) }) ?? []
+    let version = h.page.with() { mut p =>
+        p.bring_to(.Paint)
+        p.sizes_version()
+    } ?? 0
+    let settled = h.with_web({ mut w => if w.watch.hooks.len() == 1 { w.watch.settled } else { UNSEEN } }) ?? UNSEEN
+    if version != settled {
+        let nothing = nt.page.Measured { content: nt.page.CssRect.zero(), border: (0.0, 0.0), vertical: false }
+        let _ = h.page.with() { mut p =>
+            let dpr = p.options.viewport.dpr.to_f64()
+            for s in mut sizers {
+                if s.world != world { continue }
+                for r in mut s.rows {
+                    if !r.is_live { continue }
+                    let node = p.doc.resolve(r.node)
+                    let m = if node is .Some(n) { p.measure(n) ?? nothing } else { nothing }
+                    let (inline, block) = size_of(m, r.box, dpr)
+                    if inline == r.inline && block == r.block { continue }
+                    let own: u32 = 0
+                    let at = node ?? nt.base.NodeId.none()
+                    while !at.is_none() {
+                        own += 1
+                        at = p.doc.parent_or_host(at)
+                    }
+                    if own <= depth {
+                        left_out = true
+                        continue
+                    }
+                    r.inline = inline
+                    r.block = block
+                    for v in [s.id.to_f64(), r.slot.to_f64(), own.to_f64()] { put_number(mut out, v) }
+                    put_rect(mut out, m.content)
+                    for v in [m.border.0, m.border.1, if m.vertical { 1.0 } else { 0.0 }] { put_number(mut out, v) }
+                }
+            }
+        }
+    }
+    let is_settled = out.len() == 8 && !left_out
+    if left_out { out[6] = 240 }
+    if left_out { out[7] = 63 }
+    let slot = Option.Some(move sizers)
+    let _ = h.with_web() { mut w =>
+        w.watch.settled = if is_settled { version } else { UNSEEN }
+        if std.mem.replace(mut slot, .None) is .Some(s) { w.watch.sizers = s }
+    }
+    out
+}
+
+/// Appends the targets that crossed a threshold since the last look, or came to light: observer, slot, the
+/// number of thresholds reached, the ratio, whether they are visible, and the rectangles of the target, the
+/// root and what they share. The first number is the time in ms until the delay of a target is over that has to
+/// wait for its turn, or -1.
+priv fn look_at_crossings(h: Host, world: World, now: f64) -> Vec<u8> needs { nt.text.Shaper } {
+    let out: Vec<u8> = []
+    put_number(mut out, -1.0)
+    let wait: f64 = -1.0
+    let crossers = h.with_web({ mut w => std.mem.take(mut w.watch.crossers) }) ?? []
+    let _ = h.page.with() { mut p =>
+        p.bring_to(.Paint)
+        let (places, looks) = (p.places_version(), p.looks_version())
+        // Blink goes through the observers with a root of their own first.
+        for has_root in [true, false] {
+            for c in mut crossers {
+                if c.world != world || c.root.is_some() != has_root { continue }
+                let version = if c.tracks { looks } else { places }
+                let root = nt.base.NodeId.none()
+                let is_lost = false
+                if c.root is .Some(r) {
+                    match p.doc.resolve(r) {
+                        .Some(n) => { root = n }
+                        .None => { is_lost = true }
+                    }
+                }
+                let outlook = nt.page.Outlook.new(root, c.margins, c.scroll_margins)
+                for r in mut c.rows {
+                    if !r.is_live || r.seen == version { continue }
+                    if r.seen != UNSEEN && now < r.at + c.delay {
+                        let left = r.at + c.delay - now
+                        if wait < 0.0 || left < wait { wait = left }
+                        continue
+                    }
+                    r.seen = version
+                    r.at = now
+                    let node = p.doc.resolve(r.node)
+                    let m: Option<nt.page.Meeting> = .None
+                    if node is .Some(n) && !is_lost { m = p.meet(n, mut outlook) }
+                    let ratio: f64 = 0.0
+                    let index: i32 = 0
+                    let is_visible = false
+                    if m is .Some(x) && x.meets {
+                        let area = x.target.w * x.target.h
+                        ratio = if area != 0.0 { std.num.min(1.0, (x.common.w * x.common.h / area).to_f32().to_f64()) } else { 1.0 }
+                        for t in c.thresholds { if t <= ratio { index += 1 } }
+                        if c.tracks && index > 0 && node is .Some(n) { is_visible = p.is_uncovered(n, x.target) }
+                    }
+                    if index == r.index && is_visible == r.is_visible { continue }
+                    r.index = index
+                    r.is_visible = is_visible
+                    for v in [c.id.to_f64(), r.slot.to_f64(), index.to_f64(), ratio, if is_visible { 1.0 } else { 0.0 }] { put_number(mut out, v) }
+                    let nowhere = nt.page.CssRect.zero()
+                    let all = m ?? nt.page.Meeting { target: nowhere, root: nowhere, common: nowhere, meets: false }
+                    for x in [all.target, all.root, all.common] { put_rect(mut out, x) }
+                }
+            }
+        }
+    }
+    let first: Vec<u8> = []
+    put_number(mut first, wait)
+    for i in 0..8 { out[i] = first[i] }
+    let slot = Option.Some(move crossers)
+    let _ = h.with_web() { mut w => if std.mem.replace(mut slot, .None) is .Some(c) { w.watch.crossers = c } }
+    out
+}
+
+/// The first of `count` rows for which `is_past` holds, as it does for all that follow.
+priv fn first_from(count: u64, is_past: u64 -> bool) -> u64 {
+    let low: u64 = 0
+    let high = count
+    while low < high {
+        let middle = (low + high) / 2
+        if is_past(middle) { high = middle } else { low = middle + 1 }
+    }
+    low
+}
+
+/// Where the observer `id` of a world is, or would be.
+priv fn find_sizer(w: WatchState, world: World, id: u32) -> (u64, bool) {
+    let i = first_from(w.sizers.len(), { i => w.sizers[i].id > id || w.sizers[i].id == id && w.sizers[i].world.raw >= world.raw })
+    (i, i < w.sizers.len() && w.sizers[i].id == id && w.sizers[i].world == world)
+}
+
+priv fn find_crosser(w: WatchState, world: World, id: u32) -> (u64, bool) {
+    let i = first_from(w.crossers.len(), { i => w.crossers[i].id > id || w.crossers[i].id == id && w.crossers[i].world.raw >= world.raw })
+    (i, i < w.crossers.len() && w.crossers[i].id == id && w.crossers[i].world == world)
+}
+
+/// Takes one target from an observer, or all with `slot` -1. The rows go when half of them are gone, so that
+/// emptying a long list from its start takes no time.
+priv fn WatchState.drop_target(mut w: WatchState, world: World, id: u32, slot: f64, sizes: bool) {
+    let (i, is_known) = if sizes { find_sizer(w, world, id) } else { find_crosser(w, world, id) }
+    if !is_known { return }
+    if slot < 0.0 {
+        if sizes {
+            w.live -= w.sizers[i].rows.len() - w.sizers[i].gone
+            let _ = try w.sizers.remove(i)
+        } else {
+            w.live -= w.crossers[i].rows.len() - w.crossers[i].gone
+            let _ = try w.crossers.remove(i)
+        }
+        return
+    }
+    let slot_ = slot.to_u32()
+    if sizes {
+        let k = first_from(w.sizers[i].rows.len(), { k => w.sizers[i].rows[k].slot >= slot_ })
+        if k == w.sizers[i].rows.len() || w.sizers[i].rows[k].slot != slot_ || !w.sizers[i].rows[k].is_live { return }
+        w.sizers[i].rows[k].is_live = false
+        w.sizers[i].gone += 1
+        if w.sizers[i].gone * 2 > w.sizers[i].rows.len() {
+            w.sizers[i].rows.retain({ r => r.is_live })
+            w.sizers[i].gone = 0
+        }
+    } else {
+        let k = first_from(w.crossers[i].rows.len(), { k => w.crossers[i].rows[k].slot >= slot_ })
+        if k == w.crossers[i].rows.len() || w.crossers[i].rows[k].slot != slot_ || !w.crossers[i].rows[k].is_live { return }
+        w.crossers[i].rows[k].is_live = false
+        w.crossers[i].gone += 1
+        if w.crossers[i].gone * 2 > w.crossers[i].rows.len() {
+            w.crossers[i].rows.retain({ r => r.is_live })
+            w.crossers[i].gone = 0
+        }
+    }
+    w.live -= 1
+}
+
+priv fn node_ref(h: Host, a: Arg) -> Option<nt.base.NodeRef> {
+    h.page.with() { mut p =>
+        let n = arg_node(p, a)
+        if n.is_none() { Option.None } else { Option.Some(p.doc.handle(n)) }
+    } ?? .None
+}
+
+priv fn margin_at(args: [Arg], i: u64) -> nt.page.Margin { nt.page.Margin { px: arg(args, i).number, percent: arg(args, i + 1).number } }
+
 priv fn observe_call(c: Call, args: [Arg]) needs { Js, nt.text.Shaper } {
     let h = c.host
+    let id = arg(args, 0).number.to_u32()
     match c.op {
         OBSERVER_HOOK => {
             // The window keeps the function as long as the world lives.
@@ -52,53 +331,59 @@ priv fn observe_call(c: Call, args: [Arg]) needs { Js, nt.text.Shaper } {
             let held = Js.keep_on(window, Value { raw: arg(args, 0).handle })
             Js.drop_value(window)
             let _ = h.with_web({ mut w => w.watch.hooks.push((c.world, held)) })
-            Js.ret_undefined()
         }
-        OBSERVER_WAKE => {
+        OBSERVER_WAKE => { let _ = h.with_web({ mut w => w.watch.is_new = true }) }
+        SIZES_ADD => {
+            if node_ref(h, arg(args, 2)) is .Some(node) {
+                let row = Sized { slot: arg(args, 1).number.to_u32(), node, is_live: true, box: arg(args, 3).number.to_u8(), inline: -1.0, block: -1.0 }
+                let _ = h.with_web() { mut w =>
+                    let (i, is_known) = find_sizer(w.watch, c.world, id)
+                    if !is_known { let _ = try w.watch.sizers.insert(i, Sizer { world: c.world, id, rows: [], gone: 0 }) }
+                    w.watch.sizers[i].rows.push(row)
+                    w.watch.live += 1
+                    w.watch.is_new = true
+                    w.watch.settled = UNSEEN
+                }
+            }
+        }
+        CROSS_NEW => {
+            let margins = [margin_at(args, 2), margin_at(args, 4), margin_at(args, 6), margin_at(args, 8)]
+            let scroll_margins = [margin_at(args, 10), margin_at(args, 12), margin_at(args, 14), margin_at(args, 16)]
+            let thresholds = [arg(args, i).number for i in 20u64..args.len()]
+            let slot = Option.Some(Crosser {
+                world: c.world, id, root: node_ref(h, arg(args, 1)), margins, scroll_margins, delay: arg(args, 18).number, tracks: arg(args, 19).number != 0.0
+                thresholds: move thresholds, rows: [], gone: 0
+            })
             let _ = h.with_web() { mut w =>
-                w.watch.is_on = true
-                w.watch.is_new = true
+                let (i, is_known) = find_crosser(w.watch, c.world, id)
+                if std.mem.replace(mut slot, .None) is .Some(x) && !is_known { let _ = try w.watch.crossers.insert(i, x) }
             }
-            Js.ret_undefined()
         }
-        OBSERVER_CHANGED => {
-            let places = h.page.with() { mut p =>
-                p.bring_to(.Paint)
-                p.places_version()
-            } ?? 0
-            let changed = h.with_web() { mut w =>
-                let is_changed = w.watch.is_new || w.watch.seen != places
-                w.watch.is_new = false
-                w.watch.seen = places
-                is_changed
+        CROSS_ADD => {
+            if node_ref(h, arg(args, 2)) is .Some(node) {
+                let row = Crossed { slot: arg(args, 1).number.to_u32(), node, is_live: true, is_visible: false, index: -1, seen: UNSEEN, at: 0.0 }
+                let _ = h.with_web() { mut w =>
+                    let (i, is_known) = find_crosser(w.watch, c.world, id)
+                    if is_known {
+                        w.watch.crossers[i].rows.push(row)
+                        w.watch.live += 1
+                        w.watch.is_new = true
+                    }
+                }
             }
-            Js.ret_bool(changed ?? false)
         }
-        MEASURE => {
-            let found = h.page.with({ mut p => p.measure(arg_node(p, arg(args, 0))) }) ?? .None
-            let .Some(m) = found else { return Js.ret_undefined() }
-            ret_numbers(c, [m.content.x, m.content.y, m.content.w, m.content.h, m.border.0, m.border.1, if m.vertical { 1.0 } else { 0.0 }])
-        }
-        MEET => {
-            let margins = [nt.page.Margin { px: arg(args, i * 2 + 2).number, percent: arg(args, i * 2 + 3).number } for i in 0u64..4]
-            let found = h.page.with() { mut p =>
-                p.meet(arg_node(p, arg(args, 0)), arg_node(p, arg(args, 1)), [margins[0], margins[1], margins[2], margins[3]])
-            } ?? .None
-            let .Some(m) = found else { return Js.ret_undefined() }
-            let all: Vec<f64> = []
-            for r in [m.target, m.root, m.common] { for v in [r.x, r.y, r.w, r.h] { all.push(v) } }
-            all.push(if m.meets { 1.0 } else { 0.0 })
-            ret_numbers(c, all)
-        }
+        OBSERVER_DROP => { let _ = h.with_web({ mut w => w.watch.drop_target(c.world, id, arg(args, 1).number, arg(args, 2).number != 0.0) }) }
+        SIZES_LOOK => { return ret_own(Js.bytes(c.world, look_at_sizes(h, c.world, id))) }
+        CROSS_LOOK => { return ret_own(Js.bytes(c.world, look_at_crossings(h, c.world, arg(args, 0).number))) }
         TELL => {
             // `invoke` reports what the callback throws.
             let this = Value { raw: arg(args, 1).handle }
             let entries = Value { raw: arg(args, 2).handle }
             if invoke(h, c.world, Value { raw: arg(args, 0).handle }, this, [entries, this]) is .Some(v) { Js.drop_value(v) }
-            Js.ret_undefined()
         }
-        _ => Js.throw_type("Illegal invocation")
+        _ => { return Js.throw_type("Illegal invocation") }
     }
+    Js.ret_undefined()
 }
 
 priv fn ret_numbers(c: Call, all: [f64]) needs { Js } {
@@ -110,16 +395,19 @@ priv fn ret_numbers(c: Call, all: [f64]) needs { Js } {
 priv fn observer_members_inside(mut t: Vec<Member>) {
     m(mut t, "__hook", "f", OBSERVER_HOOK)
     m(mut t, "__wake", "", OBSERVER_WAKE)
-    m(mut t, "__changed", "", OBSERVER_CHANGED)
-    m(mut t, "__measure", "N", MEASURE)
+    m(mut t, "__sizesAdd", "ddNd", SIZES_ADD)
+    m(mut t, "__sizesLook", "d", SIZES_LOOK)
+    m(mut t, "__crossNew", "dnddddddddddddddddddd*", CROSS_NEW)
+    m(mut t, "__crossAdd", "ddN", CROSS_ADD)
+    m(mut t, "__crossLook", "d", CROSS_LOOK)
+    m(mut t, "__drop", "ddd", OBSERVER_DROP)
     m(mut t, "__tell", "foo", TELL)
-    m(mut t, "__meet", "No|dddddddd", MEET)
 }
 
 pub const OBSERVER_SETUP: str = r#"inside => {
   const key = {};
   const native = name => inside[name].bind(inside);
-  const [hook, wake, changed, measure, meet, tell] = ['__hook', '__wake', '__changed', '__measure', '__meet', '__tell'].map(native);
+  const [hook, wake, sizesAdd, sizesLook, crossNew, crossAdd, crossLook, drop, tell] = '__hook __wake __sizesAdd __sizesLook __crossNew __crossAdd __crossLook __drop __tell'.split(' ').map(native);
   const { setTimeout } = globalThis;
   const define = (type, name) => {
     for (const [member, d] of Object.entries(Object.getOwnPropertyDescriptors(type.prototype))) {
@@ -149,27 +437,67 @@ pub const OBSERVER_SETUP: str = r#"inside => {
     all.add(observer);
     if (!isHooked) hook(frame);
     isHooked = true;
-    wake();
   };
-  // The live ones of a list of weak references, whose dead ones are dropped.
-  const alive = list => {
-    const out = [];
-    let kept = 0;
-    for (const ref of list) {
-      const x = ref.deref();
-      if (x) { list[kept++] = ref; out.push(x); }
+  // The observers of one kind that have a target, by the number that they have in the native tables.
+  class Register {
+    #all = new Map(); #limit = 64; #isSize;
+    constructor(isSize) { this.#isSize = isSize; }
+    get size() { return this.#all.size; }
+    add(id, observer) {
+      this.#all.set(id, new WeakRef(observer));
+      if (this.#all.size < this.#limit) return;
+      for (const id of this.#all.keys()) this.get(id);
+      this.#limit = Math.max(64, this.#all.size * 2);
     }
-    list.length = kept;
-    return out;
-  };
+    get(id) {
+      const o = this.#all.get(id)?.deref();
+      if (!o) this.end(id);
+      return o;
+    }
+    end(id) { if (this.#all.delete(id)) drop(id, -1, this.#isSize); }
+  }
+  // The targets of one observer. Each has a slot, a number that is never used again.
+  class Targets {
+    #slots = new WeakMap(); #refs = new Map(); #next = 0; #limit = 64;
+    get size() { return this.#refs.size; }
+    slot(target) { return this.#slots.get(target); }
+    target(slot) { return this.#refs.get(slot)?.deref(); }
+    add(target) {
+      const slot = this.#next++;
+      this.#slots.set(target, slot);
+      this.#refs.set(slot, new WeakRef(target));
+      return slot;
+    }
+    delete(target) {
+      const slot = this.#slots.get(target);
+      this.#slots.delete(target);
+      this.#refs.delete(slot);
+      return slot;
+    }
+    // Slots of targets that are no more. Asks seldom enough to be worth nothing per target.
+    lost() {
+      if (this.#refs.size < this.#limit) return [];
+      const out = [];
+      for (const [slot, ref] of this.#refs) if (!ref.deref()) { out.push(slot); this.#refs.delete(slot); }
+      this.#limit = Math.max(64, this.#refs.size * 2);
+      return out;
+    }
+    clear(each) {
+      for (const ref of this.#refs.values()) {
+        const target = ref.deref();
+        if (target) { this.#slots.delete(target); each(target); }
+      }
+      this.#refs.clear();
+    }
+  }
+  const numbers = bytes => new Float64Array(bytes.buffer, bytes.byteOffset, bytes.length / 8);
 
   class ResizeObserverSize {
     #inline; #block;
-    constructor(secret, inline, block) { only(secret, 'ResizeObserverSize'); this.#inline = inline; this.#block = block; }
+    constructor() { const [secret, inline, block] = arguments; only(secret, 'ResizeObserverSize'); this.#inline = inline; this.#block = block; }
     get inlineSize() { return this.#inline; }
     get blockSize() { return this.#block; }
   }
-  const NOTHING = [0, 0, 0, 0, 0, 0, 0];
   const BOXES = ['content-box', 'border-box', 'device-pixel-content-box'];
   // Width and height of one of the three boxes.
   const size = (m, box) => {
@@ -180,7 +508,7 @@ pub const OBSERVER_SETUP: str = r#"inside => {
   };
   class ResizeObserverEntry {
     #target; #size; #rect; #lists = [];
-    constructor(secret, target, m) { only(secret, 'ResizeObserverEntry'); this.#target = target; this.#size = m; }
+    constructor() { const [secret, target, m] = arguments; only(secret, 'ResizeObserverEntry'); this.#target = target; this.#size = m; }
     #list(box) {
       const [w, h] = size(this.#size, box);
       return this.#lists[box] ??= Object.freeze([this.#size[6] ? new ResizeObserverSize(key, h, w) : new ResizeObserverSize(key, w, h)]);
@@ -191,92 +519,88 @@ pub const OBSERVER_SETUP: str = r#"inside => {
     get borderBoxSize() { return this.#list(1); }
     get devicePixelContentBoxSize() { return this.#list(2); }
   }
-  const resizing = [];
+  const resizing = new Register(1);
+  let made = 0;
   class ResizeObserver {
-    #callback; #seen = new WeakMap(); #targets = []; #ref = null;
+    #callback; #targets = new Targets(); #boxes = new WeakMap(); #id = ++made;
     constructor(callback_) { this.#callback = callback(callback_, arguments.length, 'ResizeObserver'); }
     observe(target, options = undefined) {
       element(target, arguments.length, 'observe', 'ResizeObserver');
       const asked = options?.box;
       const box = asked === undefined ? 0 : BOXES.indexOf(String(asked));
       if (box < 0) throw new TypeError(`Failed to execute 'observe' on 'ResizeObserver': Failed to read the 'box' property from 'ResizeObserverOptions': The provided value '${asked}' is not a valid enum value of type ResizeObserverBoxOptions.`);
-      if (this.#seen.get(target)?.box === box) return;
+      if (this.#boxes.get(target) === box) return;
       this.#drop(target);
-      this.#seen.set(target, { box, w: -1, h: -1 });
-      this.#targets.push(new WeakRef(target));
-      if (!this.#ref) resizing.push(this.#ref = new WeakRef(this));
+      if (!this.#targets.size) resizing.add(this.#id, this);
+      for (const slot of this.#targets.lost()) drop(this.#id, slot, 1);
+      this.#boxes.set(target, box);
+      sizesAdd(this.#id, this.#targets.add(target), target, box);
       watch(target, this);
     }
     #drop(target) {
-      if (!this.#seen.delete(target)) return;
-      this.#targets = this.#targets.filter(ref => ref.deref() !== target);
+      if (!this.#boxes.delete(target)) return;
+      drop(this.#id, this.#targets.delete(target), 1);
       watchers.get(target)?.delete(this);
+      if (!this.#targets.size) resizing.end(this.#id);
     }
     unobserve(target) { this.#drop(element(target, arguments.length, 'unobserve', 'ResizeObserver')); }
-    disconnect() { for (const target of alive(this.#targets)) this.#drop(target); }
-    // The entries of targets that changed and lie deeper than `depth`.
-    static gather(o, depth, state) {
-      const found = [];
-      for (const target of alive(o.#targets)) {
-        const m = measure(target) ?? NOTHING, last = o.#seen.get(target);
-        const [w, h] = size(m, last.box);
-        if (w === last.w && h === last.h) continue;
-        let own = 0;
-        for (let n = target; n; n = n.parentNode ?? n.host) own++;
-        if (own <= depth) { state.skipped = true; continue; }
-        state.shallowest = Math.min(state.shallowest, own);
-        found.push([target, m, last, w, h]);
-      }
-      return found;
+    disconnect() {
+      this.#targets.clear(target => { this.#boxes.delete(target); watchers.get(target)?.delete(this); });
+      resizing.end(this.#id);
     }
     static deliver(o, found) {
-      const entries = found.map(([target, m, last, w, h]) => {
-        last.w = w;
-        last.h = h;
-        return new ResizeObserverEntry(key, target, m);
-      });
-      tell(o.#callback, o, entries);
+      const entries = [];
+      for (const [slot, m] of found) {
+        // Another callback can have ended the observation.
+        const target = o.#targets.target(slot);
+        if (target) entries.push(new ResizeObserverEntry(key, target, m));
+      }
+      if (entries.length) tell(o.#callback, o, entries);
     }
   }
-  const { gather, deliver } = ResizeObserver;
-  delete ResizeObserver.gather;
+  const { deliver } = ResizeObserver;
   delete ResizeObserver.deliver;
   const resize = () => {
     for (let depth = 0; ;) {
-      const state = { shallowest: Infinity, skipped: false };
-      const all = [];
-      for (const o of alive(resizing)) {
-        const found = gather(o, depth, state);
-        if (found.length) all.push([o, found]);
-      }
-      if (!all.length) {
-        if (state.skipped) {
+      const all = numbers(sizesLook(depth));
+      if (all.length === 1) {
+        if (all[0]) {
           // The next frame goes on with them.
           wake();
           dispatchEvent(new ErrorEvent('error', { message: 'ResizeObserver loop completed with undelivered notifications.', cancelable: true }));
         }
         return;
       }
-      for (const [o, found] of all) deliver(o, found);
-      if (!changed()) return;
-      depth = state.shallowest;
+      depth = Infinity;
+      const found = new Map();
+      for (let i = 1; i < all.length; i += 10) {
+        const id = all[i];
+        if (!found.has(id)) found.set(id, []);
+        found.get(id).push([all[i + 1], all.subarray(i + 3, i + 10)]);
+        depth = Math.min(depth, all[i + 2]);
+      }
+      for (const [id, list] of found) {
+        const o = resizing.get(id);
+        if (o) deliver(o, list);
+      }
     }
   };
 
   class IntersectionObserverEntry {
-    #target; #m; #ratio; #hit; #time; #rects = [];
-    constructor(secret, target, m, ratio, hit, time) {
+    #target; #m; #time; #rects = [];
+    constructor() {
+      const [secret, target, m, time] = arguments;
       only(secret, 'IntersectionObserverEntry');
-      this.#target = target; this.#m = m; this.#ratio = ratio; this.#hit = hit; this.#time = time;
+      this.#target = target; this.#m = m; this.#time = time;
     }
-    #rect(i) { const m = this.#m, k = i * 4; return this.#rects[i] ??= new DOMRectReadOnly(m[k], m[k + 1], m[k + 2], m[k + 3]); }
+    #rect(i) { const m = this.#m, k = i * 4 + 3; return this.#rects[i] ??= new DOMRectReadOnly(m[k], m[k + 1], m[k + 2], m[k + 3]); }
     get time() { return this.#time; }
     get rootBounds() { return this.#rect(1); }
     get boundingClientRect() { return this.#rect(0); }
     get intersectionRect() { return this.#rect(2); }
-    get isIntersecting() { return this.#hit; }
-    get isVisible() { return false; }
-    get intersectionRatio() { return this.#ratio; }
+    get isIntersecting() { return this.#m[0] > 0; }
+    get isVisible() { return this.#m[2] > 0; }
+    get intersectionRatio() { return this.#m[1]; }
     get target() { return this.#target; }
   }
   const INIT = "Failed to construct 'IntersectionObserver': ";
@@ -296,11 +620,12 @@ pub const OBSERVER_SETUP: str = r#"inside => {
     const all = [top, right, bottom, left];
     return [all.flat(), all.map(([px, percent]) => percent ? `${+percent.toPrecision(6)}%` : `${px}px`).join(' ')];
   };
-  const AWAY = new Array(12).fill(0);
-  const crossing = [];
-  let waiting = false;
+  const crossing = new Register(0);
+  // The observers with records that they have not reported.
+  const pending = new Set();
+  let begun = 0, alarm = 0;
   class IntersectionObserver {
-    #callback; #root = null; #margin; #scrollMargin; #thresholds; #delay; #tracks; #seen = new WeakMap(); #targets = []; #records = []; #ref = null;
+    #callback; #root = null; #margin; #scrollMargin; #thresholds; #delay; #tracks; #targets = new Targets(); #records = []; #id = 0;
     constructor(callback_, options = undefined) {
       this.#callback = callback(callback_, arguments.length, 'IntersectionObserver');
       const root = options?.root ?? null;
@@ -325,63 +650,63 @@ pub const OBSERVER_SETUP: str = r#"inside => {
     get trackVisibility() { return this.#tracks; }
     observe(target) {
       element(target, arguments.length, 'observe', 'IntersectionObserver');
-      if (this.#seen.has(target)) return;
-      this.#seen.set(target, { index: -1 });
-      this.#targets.push(new WeakRef(target));
-      if (!this.#ref) crossing.push(this.#ref = new WeakRef(this));
+      if (this.#targets.slot(target) !== undefined) return;
+      if (!this.#targets.size) {
+        this.#id = ++begun;
+        crossNew(this.#id, this.#root instanceof Element ? this.#root : null, ...this.#margin[0], ...this.#scrollMargin[0], this.#delay, this.#tracks ? 1 : 0, ...this.#thresholds);
+        crossing.add(this.#id, this);
+      }
+      for (const slot of this.#targets.lost()) drop(this.#id, slot, 0);
+      crossAdd(this.#id, this.#targets.add(target), target);
       watch(target, this);
     }
-    #drop(target) {
-      if (!this.#seen.delete(target)) return;
-      this.#targets = this.#targets.filter(ref => ref.deref() !== target);
+    unobserve(target) {
+      element(target, arguments.length, 'unobserve', 'IntersectionObserver');
+      if (this.#targets.slot(target) === undefined) return;
+      drop(this.#id, this.#targets.delete(target), 0);
       watchers.get(target)?.delete(this);
+      if (!this.#targets.size) crossing.end(this.#id);
+      if (this.#records.length) this.#records = this.#records.filter(e => e.target !== target);
     }
-    unobserve(target) { this.#drop(element(target, arguments.length, 'unobserve', 'IntersectionObserver')); }
     disconnect() {
-      for (const target of alive(this.#targets)) this.#drop(target);
+      this.#targets.clear(target => { watchers.get(target)?.delete(this); });
+      crossing.end(this.#id);
       this.#records = [];
     }
     takeRecords() { const all = this.#records; this.#records = []; return all; }
-    static compute(o, time) {
-      const root = o.#root instanceof Element ? o.#root : null;
-      for (const target of alive(o.#targets)) {
-        const m = meet(target, root, ...o.#margin[0]);
-        const last = o.#seen.get(target);
-        let ratio = 0, index = 0;
-        if (m?.[12]) {
-          const area = m[2] * m[3];
-          ratio = area ? Math.min(1, Math.fround(m[10] * m[11] / area)) : 1;
-          const next = o.#thresholds.findIndex(t => t > ratio);
-          index = next < 0 ? o.#thresholds.length : next;
-        }
-        if (index === last.index) continue;
-        last.index = index;
-        o.#records.push(new IntersectionObserverEntry(key, target, m ?? AWAY, ratio, index > 0, time));
-      }
-      return o.#records.length > 0;
+    static record(o, slot, m, time) {
+      const target = o.#targets.target(slot);
+      if (target) o.#records.push(new IntersectionObserverEntry(key, target, m, time));
     }
     static report(o) {
       const records = o.takeRecords();
       if (records.length) tell(o.#callback, o, records);
     }
   }
-  const { compute, report } = IntersectionObserver;
-  delete IntersectionObserver.compute;
+  const { record, report } = IntersectionObserver;
+  delete IntersectionObserver.record;
   delete IntersectionObserver.report;
   const cross = () => {
     const time = performance.now();
-    const due = alive(crossing).filter(o => compute(o, time));
-    if (!due.length || waiting) return;
-    waiting = true;
+    const all = numbers(crossLook(time));
+    if (all[0] >= 0 && !alarm) alarm = setTimeout(() => { alarm = 0; wake(); }, Math.ceil(all[0]));
+    const isWaiting = pending.size > 0;
+    for (let i = 1; i < all.length; i += 17) {
+      const o = crossing.get(all[i]);
+      if (!o) continue;
+      record(o, all[i + 1], all.subarray(i + 2, i + 17), time);
+      pending.add(o);
+    }
+    if (!pending.size || isWaiting) return;
     setTimeout(() => {
-      waiting = false;
-      for (const o of alive(crossing)) report(o);
+      const list = [...pending];
+      pending.clear();
+      for (const o of list) report(o);
     }, 0);
   };
   for (const [name, type] of Object.entries({ ResizeObserver, ResizeObserverEntry, ResizeObserverSize, IntersectionObserver, IntersectionObserverEntry })) define(type, name);
   const frame = () => {
-    if (!changed()) return;
-    if (resizing.length) resize();
-    if (crossing.length) cross();
+    if (resizing.size) resize();
+    if (crossing.size) cross();
   };
 }"#

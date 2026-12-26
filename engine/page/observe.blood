@@ -1,8 +1,14 @@
 /// What `ResizeObserver` and `IntersectionObserver` measure. Both expect the layout to be up to date.
 namespace nt.page
 
-/// Changes whenever a box may have moved, by layout or by scrolling.
-pub fn Page.places_version(p: Page) -> u64 { p.times.layout.runs.to_u64() + p.scrolls.count }
+/// Changes whenever the size of something may have changed.
+pub fn Page.sizes_version(p: Page) -> u64 { p.times.layout.runs.to_u64() + p.styles.shifts }
+
+/// Changes whenever something may have moved, by layout, by a transform or by scrolling.
+pub fn Page.places_version(p: Page) -> u64 { p.sizes_version() + p.scrolls.count }
+
+/// Changes whenever something may look different.
+pub fn Page.looks_version(p: Page) -> u64 { p.places_version() + p.times.style.runs.to_u64() }
 
 @derive(Copy, Eq, Show)
 pub struct Measured {
@@ -27,6 +33,7 @@ pub fn Page.measure(p: Page, node: nt.base.NodeId) -> Option<Measured> {
     })
 }
 
+/// A margin around a root or a scroll container.
 @derive(Copy, Eq, Show)
 pub struct Margin { pub px: f64, pub percent: f64 }
 
@@ -39,26 +46,65 @@ pub struct Meeting {
     pub meets: bool
 }
 
+/// A rectangle on its way out through the transforms around it. The corners move alone, so that a
+/// turn and the turn back give the rectangle again.
+@derive(Copy)
+priv struct Carried { corners: [(f64, f64); 4], is_moved: bool }
+
+priv fn carry(r: CssRect) -> Carried {
+    Carried { corners: [(r.x, r.y), (r.x + r.w, r.y), (r.x + r.w, r.y + r.h), (r.x, r.y + r.h)], is_moved: false }
+}
+
+priv fn Carried.through(mut c: Carried, m: nt.paint.Matrix) {
+    c.is_moved = true
+    for k in 0..4 { c.corners[k] = m.map(c.corners[k].0, c.corners[k].1) }
+}
+
+/// The rectangle around it. Blink keeps what a transform moved as floats, which scripts can see in the last digits.
+priv fn Carried.bounds(c: Carried) -> CssRect {
+    let q = c.corners
+    if !c.is_moved { return CssRect { x: q[0].0, y: q[0].1, w: q[2].0 - q[0].0, h: q[2].1 - q[0].1 } }
+    for k in 0..4 { q[k] = (q[k].0.to_f32().to_f64(), q[k].1.to_f32().to_f64()) }
+    let (x0, y0) = q[0]
+    let (x1, y1) = q[0]
+    for k in 1..4 {
+        x0 = std.num.min(x0, q[k].0)
+        y0 = std.num.min(y0, q[k].1)
+        x1 = std.num.max(x1, q[k].0)
+        y1 = std.num.max(y1, q[k].1)
+    }
+    CssRect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+
 priv fn right(r: CssRect) -> f64 { r.x + r.w }
 priv fn bottom(r: CssRect) -> f64 { r.y + r.h }
 
-/// The common part on the clipped axes, and whether there is one, be it empty.
-priv fn clipped(r: CssRect, by: CssRect, on_x: bool, on_y: bool) -> (CssRect, bool) {
-    let x0 = if on_x { std.num.max(r.x, by.x) } else { r.x }
-    let x1 = if on_x { std.num.min(right(r), right(by)) } else { right(r) }
-    let y0 = if on_y { std.num.max(r.y, by.y) } else { r.y }
-    let y1 = if on_y { std.num.min(bottom(r), bottom(by)) } else { bottom(r) }
+/// The common part, and whether there is one, be it empty.
+priv fn clipped(r: CssRect, by: CssRect) -> (CssRect, bool) {
+    let x0 = std.num.max(r.x, by.x)
+    let x1 = std.num.min(right(r), right(by))
+    let y0 = std.num.max(r.y, by.y)
+    let y1 = std.num.min(bottom(r), bottom(by))
     if x1 < x0 || y1 < y0 { return (CssRect.zero(), false) }
     (CssRect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }, true)
 }
 
-/// The padding box where scripts see it.
-priv fn inner_box(p: Page, node: nt.base.NodeId, style: nt.base.StyleId) -> CssRect {
-    let r = p.border_box(node) ?? CssRect.zero()
-    let b = p.styles.border_of(style)
-    let left = edge(b.left).to_f64()
-    let top = edge(b.top).to_f64()
-    CssRect { x: r.x + left, y: r.y + top, w: r.w - left - edge(b.right).to_f64(), h: r.h - top - edge(b.bottom).to_f64() }
+/// The padding box of a fragment whose border box starts at `here`.
+priv fn inner_box(p: Page, f: nt.layout.Fragment, here: nt.base.Point) -> CssRect {
+    let b = p.styles.border_of(f.style)
+    p.css_rect(inset(nt.base.Rect { x: here.x, y: here.y, ..f.rect }, edge(b.top), edge(b.right), edge(b.bottom), edge(b.left)))
+}
+
+/// Whole px, as in Blink.
+priv fn grown(r: CssRect, by: [Margin; 4]) -> CssRect {
+    let out = r
+    let more = [0.0f64; 4]
+    for i in 0..4 { more[i] = by[i].px + (by[i].percent / 100.0 * (if i % 2 == 0 { r.h } else { r.w })).trunc() }
+    out.x -= more[3]
+    out.y -= more[0]
+    out.w += more[1] + more[3]
+    out.h += more[0] + more[2]
+    out
 }
 
 /// What the viewport does with the overflow of the root element, or of the body in its place, no
@@ -71,45 +117,276 @@ priv fn gives_overflow_away(p: Page, node: nt.base.NodeId) -> bool {
     top.overflow_x == .Visible && top.overflow_y == .Visible
 }
 
-/// How `target` meets `root`, or the viewport when `root` is none. `None` when it has no box or
-/// `root` doesn't contain it. After Blink's core/intersection_observer/intersection_geometry.cc.
-pub fn Page.meet(p: Page, target: nt.base.NodeId, root: nt.base.NodeId, margins: [Margin; 4]) -> Option<Meeting> {
-    let first = p.first_fragment(target)?
-    let bounds = p.border_box(target)?
-    let common = bounds
-    let meets = true
-    let all = p.fragments.fragments.view_of()
-    let at = first
-    let is_inside = root.is_none()
-    while all[at.raw.to_u64()].parent != at {
-        at = all[at.raw.to_u64()].parent
-        let f = all[at.raw.to_u64()]
-        if f.kind != .Box || f.node.is_none() || f.pseudo != .None || p.doc.kind(f.node) != .Element { continue }
-        if f.node == root {
-            is_inside = true
-            break
-        }
-        let s = p.styles.box_of(f.style)
-        if s.overflow_x == .Visible && s.overflow_y == .Visible || gives_overflow_away(p, f.node) { continue }
-        let (r, still) = clipped(common, inner_box(p, f.node, f.style), s.overflow_x != .Visible, s.overflow_y != .Visible)
-        common = r
-        meets = meets && still
-    }
-    if !is_inside || root == target { return .None }
-    let area = p.window()
-    if !root.is_none() && !(p.doc.node(root).parent == nt.dom.ROOT) {
-        let style = all[at.raw.to_u64()].style
-        let s = p.styles.box_of(style)
-        area = if s.overflow_x == .Visible && s.overflow_y == .Visible { p.border_box(root) ?? area } else { inner_box(p, root, style) }
-    }
-    // Whole px, as in Blink.
-    let grow = [margins[i].px + (margins[i].percent / 100.0 * (if i % 2 == 0 { area.h } else { area.w })).trunc() for i in 0u64..4]
-    area = CssRect { x: area.x - grow[3], y: area.y - grow[0], w: area.w + grow[1] + grow[3], h: area.h + grow[0] + grow[2] }
-    if meets {
-        let (r, still) = clipped(common, area, true, true)
-        common = r
-        meets = still
-    }
-    // One that they don't have stays at 0, 0.
-    .Some(Meeting { target: p.in_window(bounds), root: p.in_window(area), common: if meets { p.in_window(common) } else { common }, meets })
+/// What one observer looks from, and what stands between its root and a target: the fragments from the target's
+/// parent out to the page, and what they leave to see. Targets next to each other share that, so a long list
+/// is asked about once.
+pub struct Outlook {
+    /// None for the viewport.
+    priv root: nt.base.NodeId
+    priv margins: [Margin; 4]
+    priv scroll_margins: [Margin; 4]
+    priv steps: Vec<Step>
+    /// The step that is the root. One past the last for the viewport, and for a root that is not around them.
+    priv end: u64
+    priv is_inside: bool
+    /// How the parent's inside maps to that of the root, and that to the page.
+    priv to_root: nt.paint.Matrix
+    priv to_page: nt.paint.Matrix
+    priv is_turned: bool
+    priv is_root_turned: bool
+    /// Each box on the way clips in its own space, instead of all in the root's.
+    priv is_stepwise: bool
+    /// Leaves out `clip-path`.
+    priv is_plain_root: bool
+    /// What the boxes between leave to see, and the root, both inside the root.
+    priv open: Open
+    priv area: CssRect
+    /// The root as it clips. Its scroll margin does not show in `rootBounds`.
+    priv clip: CssRect
 }
+
+@derive(Copy)
+priv struct Step { at: u32, is_moved: bool, here: nt.base.Point }
+
+/// A clip on the way. Far away on an axis that nothing clips.
+@derive(Copy)
+priv struct Open { rect: CssRect, meets: bool }
+
+priv const FAR: f64 = 1.0e9
+
+/// `root` none stands for the viewport. `scroll_margins` grow the scroll containers in between, and the root if
+/// it is one.
+pub fn Outlook.new(root: nt.base.NodeId, margins: [Margin; 4], scroll_margins: [Margin; 4]) -> Outlook {
+    let one = nt.paint.Matrix.identity()
+    let is_stepwise = false
+    for m in scroll_margins { if m.px != 0.0 || m.percent != 0.0 { is_stepwise = true } }
+    Outlook {
+        root, margins, scroll_margins, steps: [], end: 0, is_inside: false, to_root: one, to_page: one, is_turned: false, is_root_turned: false, is_stepwise, is_plain_root: false
+        open: Open { rect: CssRect.zero(), meets: true }, area: CssRect.zero(), clip: CssRect.zero()
+    }
+}
+
+priv fn Page.is_element(p: Page, f: nt.layout.Fragment) -> bool {
+    f.kind != .Line && f.kind != .Text && !f.node.is_none() && f.pseudo == .None && p.doc.kind(f.node) == .Element
+}
+
+/// The transform of a step, whose parent starts at `above`.
+priv fn Page.matrix_at(p: Page, s: Step, above: nt.base.Point) -> Option<nt.paint.Matrix> {
+    if s.is_moved { nt.paint.transform_of(p.styles, p.fragments, s.at.to_u64(), s.here, above) } else { .None }
+}
+
+/// Keeps what is inside `r`, a rectangle inside the step whose way to the root is `m`.
+priv fn Open.keep(mut o: Open, r: CssRect, m: nt.paint.Matrix, is_turned: bool) {
+    if !o.meets { return }
+    let c = carry(r)
+    if is_turned { c.through(m) }
+    let (rect, still) = clipped(o.rect, c.bounds())
+    o.rect = rect
+    o.meets = still
+}
+
+/// Makes the outlook that on what is in fragment `from`.
+priv fn Page.look_into(p: Page, mut o: Outlook, from: u64) {
+    if !o.steps.is_empty() && o.steps[0].at.to_u64() == from { return }
+    let all = p.fragments.fragments.view_of()
+    let zero = nt.base.Lu.zero()
+    o.steps.clear()
+    let is_page = o.root.is_none() || p.doc.node(o.root).parent == nt.dom.ROOT
+    let is_inside = o.root.is_none()
+    let end: u64 = 0
+    let i = from
+    while true {
+        if !is_inside && all[i].node == o.root && p.is_element(all[i]) {
+            is_inside = true
+            end = o.steps.len()
+            // Without a PaintLayer, Blink goes from box to box: MapToVisualRectInAncestorSpaceInternalFastPath.
+            if !is_page && !nt.paint.has_layer(p.styles, all[i].style) {
+                o.is_plain_root = true
+                o.is_stepwise = true
+            }
+        }
+        o.steps.push(Step { at: i.to_u32(), is_moved: false, here: nt.base.Point { x: zero, y: zero } })
+        let up = all[i].parent.raw.to_u64()
+        if up == i { break }
+        i = up
+    }
+    o.is_inside = is_inside
+    if !is_inside { return }
+    if is_page { end = o.steps.len() }
+    let one = nt.paint.Matrix.identity()
+    let here = nt.base.Point { x: zero, y: zero }
+    o.open = Open { rect: CssRect { x: -FAR, y: -FAR, w: 2.0 * FAR, h: 2.0 * FAR }, meets: true }
+    o.to_root = one
+    o.to_page = one
+    o.is_turned = false
+    o.is_root_turned = false
+    if is_page {
+        o.area = grown(p.window(), o.margins)
+        o.clip = grown(o.area, o.scroll_margins)
+    }
+    // From the page inwards, since where a transform puts a box depends on what is around it.
+    for back in 1..o.steps.len() + 1 {
+        let k = o.steps.len() - back
+        let f = all[o.steps[k].at.to_u64()]
+        let above = here
+        here = nt.base.Point { x: here.x.add(f.rect.x), y: here.y.add(f.rect.y) }
+        if nt.paint.place_transformed(p.styles, p.fragments, o.steps[k].at.to_u64(), here) is .Some(moved) {
+            here = moved
+            o.steps[k].is_moved = true
+        }
+        o.steps[k].here = here
+        let step = o.steps[k]
+        if p.matrix_at(step, above) is .Some(m) {
+            if k >= end {
+                o.to_page = o.to_page.then(m)
+                o.is_root_turned = true
+            } else {
+                o.to_root = o.to_root.then(m)
+                o.is_turned = true
+            }
+        }
+        if !p.is_element(f) || f.kind != .Box { continue }
+        let s = p.styles.box_of(f.style)
+        let clips = (s.overflow_x != .Visible || s.overflow_y != .Visible) && !gives_overflow_away(p, f.node)
+        if k == end {
+            // `overflow: clip` on one axis leaves the border box.
+            let is_half = !is_scrolled(s) && (s.overflow_x == .Visible || s.overflow_y == .Visible)
+            o.area = grown(if clips && !is_half { inner_box(p, f, here) } else { p.css_rect(nt.base.Rect { x: here.x, y: here.y, ..f.rect }) }, o.margins)
+            o.clip = if clips && is_scrolled(s) { grown(o.area, o.scroll_margins) } else { o.area }
+        }
+        if k >= end || o.is_stepwise { continue }
+        if nt.paint.clip_path_bounds(p.styles, p.fragments, step.at.to_u64(), here) is .Some(by) { o.open.keep(css_of(by), o.to_root, o.is_turned) }
+        if clips { o.open.keep(clip_of(s, inner_box(p, f, here)), o.to_root, o.is_turned) }
+    }
+    o.end = end
+    // An inline root has no box of the kind above.
+    if end < o.steps.len() && all[o.steps[end].at.to_u64()].kind != .Box {
+        o.area = grown(p.plain_box(o.root) ?? CssRect.zero(), o.margins)
+        o.clip = o.area
+    }
+}
+
+/// How `target` meets the root of `o`. `None` when it has no box or the root doesn't contain it. After Blink's
+/// core/intersection_observer/intersection_geometry.cc. Like GeometryMapper::LocalToAncestorVisualRect, it takes
+/// the target and all that clips it to the root first, each as the rectangle around it.
+/// Not yet: the `clip-path` of an ancestor that is not among the containing blocks, as above a fixed box.
+pub fn Page.meet(p: Page, target: nt.base.NodeId, mut o: Outlook) -> Option<Meeting> {
+    if o.root == target { return .None }
+    let first = p.first_fragment(target)?
+    let from = first.raw.to_u64()
+    let f = p.fragments.fragments[from]
+    // The page itself has nothing around it.
+    if f.parent == first { return .None }
+    p.look_into(mut o, f.parent.raw.to_u64())
+    if !o.is_inside { return .None }
+    let around = o.steps[0].here
+    let own = Step { at: first.raw, is_moved: false, here: nt.base.Point { x: around.x.add(f.rect.x), y: around.y.add(f.rect.y) } }
+    if nt.paint.place_transformed(p.styles, p.fragments, from, own.here) is .Some(moved) { own = Step { at: first.raw, is_moved: true, here: moved } }
+    let plain = p.css_rect(nt.base.Rect { x: own.here.x, y: own.here.y, ..f.rect })
+    if f.kind != .Box && f.kind != .Image {
+        let r = p.plain_box(target)?
+        let start = p.document_rect(first)
+        plain = CssRect { x: r.x + own.here.x.sub(start.x).to_f64(), y: r.y + own.here.y.sub(start.y).to_f64(), ..r }
+    }
+    let whole = carry(plain)
+    let to_root = o.to_root
+    let is_turned = o.is_turned
+    if p.matrix_at(own, around) is .Some(m) {
+        to_root = to_root.then(m)
+        is_turned = true
+    }
+    if is_turned { whole.through(to_root) }
+    let common = CssRect.zero()
+    let meets = false
+    if o.is_stepwise {
+        match p.meet_stepwise(o, f, own, plain) {
+            .Some(r) => {
+                common = r
+                meets = true
+            }
+            .None => {}
+        }
+    } else {
+        let open = o.open
+        if nt.paint.clip_path_bounds(p.styles, p.fragments, from, own.here) is .Some(by) { open.keep(css_of(by), to_root, is_turned) }
+        let (seen, is_in_open) = clipped(whole.bounds(), open.rect)
+        let (rest, is_in_root) = clipped(seen, o.clip)
+        common = rest
+        meets = open.meets && is_in_open && is_in_root
+    }
+    if !meets { common = CssRect.zero() }
+    let area = o.area
+    if o.is_root_turned {
+        whole.through(o.to_page)
+        area = o.shown(area)
+        if meets { common = o.shown(common) }
+    }
+    .Some(Meeting { target: p.in_window(whole.bounds()), root: p.in_window(area), common: if meets { p.in_window(common) } else { common }, meets })
+}
+
+/// What of `plain`, a rectangle inside fragment `f` at `own`, is left in the root when each scroll container on the
+/// way clips in its own space what is left of it there. Other clips count at the next one.
+priv fn Page.meet_stepwise(p: Page, o: Outlook, f: nt.layout.Fragment, own: Step, plain: CssRect) -> Option<CssRect> {
+    let c = carry(plain)
+    let clips: Vec<Carried> = []
+    let k: u64 = 0
+    let step = own
+    let at = f
+    while true {
+        let path: Option<nt.paint.RectF> = if o.is_plain_root { .None } else { nt.paint.clip_path_bounds(p.styles, p.fragments, step.at.to_u64(), step.here) }
+        let s = p.styles.box_of(at.style)
+        if k > 0 && at.kind == .Box && p.is_element(at) && (s.overflow_x != .Visible || s.overflow_y != .Visible) && !gives_overflow_away(p, at.node) {
+            let r = clip_of(s, inner_box(p, at, step.here))
+            if is_scrolled(s) || o.is_plain_root {
+                if is_scrolled(s) { r = grown(r, o.scroll_margins) }
+                c = carry(join_clips(c, mut clips, r)?)
+                if path is .Some(by) { c = carry(join_clips(c, mut clips, grown(css_of(by), o.scroll_margins))?) }
+                path = .None
+            } else { clips.push(carry(r)) }
+        }
+        if path is .Some(by) { clips.push(carry(css_of(by))) }
+        if k == o.steps.len() { break }
+        if p.matrix_at(step, o.steps[k].here) is .Some(m) {
+            c.through(m)
+            for x in mut clips { x.through(m) }
+        }
+        if k == o.end { break }
+        step = o.steps[k]
+        at = p.fragments.fragments[step.at.to_u64()]
+        k += 1
+    }
+    join_clips(c, mut clips, o.clip)
+}
+
+/// What `last` and all of `clips` leave of `c`, each as the rectangle around it. Empties the list.
+priv fn join_clips(c: Carried, mut clips: Vec<Carried>, last: CssRect) -> Option<CssRect> {
+    let out = c.bounds()
+    clips.push(carry(last))
+    for x in clips {
+        let (rest, still) = clipped(out, x.bounds())
+        if !still { return .None }
+        out = rest
+    }
+    clips.clear()
+    .Some(out)
+}
+
+/// The part of a padding box that clips, which `clip` can do on one axis alone.
+priv fn clip_of(s: nt.style.BoxGroup, r: CssRect) -> CssRect {
+    let out = r
+    if s.overflow_x == .Visible { out = CssRect { x: -FAR, w: 2.0 * FAR, ..out } }
+    if s.overflow_y == .Visible { out = CssRect { y: -FAR, h: 2.0 * FAR, ..out } }
+    out
+}
+
+/// Takes a rectangle from the root to the page.
+priv fn Outlook.shown(o: Outlook, r: CssRect) -> CssRect {
+    let c = carry(r)
+    c.through(o.to_page)
+    c.bounds()
+}
+
+priv fn css_of(r: nt.paint.RectF) -> CssRect { CssRect { x: r.x.to_f64(), y: r.y.to_f64(), w: r.w.to_f64(), h: r.h.to_f64() } }
+
+/// Whether what overflows a box can be scrolled to, by scripts at least.
+priv fn is_scrolled(s: nt.style.BoxGroup) -> bool { s.overflow_x is .Hidden | .Scroll | .Auto || s.overflow_y is .Hidden | .Scroll | .Auto }
