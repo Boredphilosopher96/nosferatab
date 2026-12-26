@@ -47,6 +47,8 @@ priv struct Layer {
     stacks: bool
     /// The innermost clip around everything in it. Descendants can escape the clip of the fragment.
     clip: u32
+    /// The row of the element's own `clip`, or 0. Lies inside `matrix` and outside of its filters.
+    cut: u32
     /// Row in `Plan.matrices` that applies to the box and all that is in it, or 0. `clip` lies
     /// outside of it; clips below `clip` are inside.
     matrix: u32
@@ -73,6 +75,8 @@ priv struct Decor {
 }
 
 priv struct Plan {
+    /// Some box has a `clip`.
+    cuts: bool
     places: Vec<Place>
     clips: Vec<Clip>
     layers: Vec<Layer>
@@ -180,8 +184,9 @@ priv fn plan(doc: nt.dom.Doc, styles: nt.style.Styles, tree: nt.layout.Tree, mut
     let nowhere = Place { x: zero, y: zero, clip: 0, inner: 0, layer: 0, decor: 0, baseline: .None, start: zero, below: 0 }
     let open = RRect.sharp(RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
     let p = Plan {
+        cuts: false
         places: Vec.filled<Place>(tree.fragments.len(), nowhere), clips: [Clip { parent: 0, depth: 0, shape: open }]
-        layers: [Layer { fragment: 0, context: 0, z: 0, stacks: true, clip: 0, matrix: 0, solid: 0, in_scene: false, keeps_depth: false, isolates: false }]
+        layers: [Layer { fragment: 0, context: 0, z: 0, stacks: true, clip: 0, cut: 0, matrix: 0, solid: 0, in_scene: false, keeps_depth: false, isolates: false }]
         decors: [Decor { outer: 0, style: nt.style.INITIAL, top: .None, start: .None }], order: [], lists: [], matrices: [Matrix.identity()], solids: [IDENTITY], inks: [], svgs: [], view: nt.base.Rect { x: zero, y: zero, w: zero, h: zero }, page: nt.base.Rect { x: zero, y: zero, w: zero, h: zero }, dpr: 1.0, canvas: nt.base.NodeId.none(), root: nt.base.NodeId.none()
     }
     let root = nt.base.NodeId.none()
@@ -438,7 +443,7 @@ priv fn Plan.place(
     if is_foreign {
         here.layer = p.layers.len().to_u32()
         within = here.layer
-        p.layers.push(Layer { fragment: i.to_u32(), context: IN_DRAWING, z: 0, stacks: true, clip: here.clip, matrix: 0, solid: 0, in_scene: false, keeps_depth: false, isolates: false })
+        p.layers.push(Layer { fragment: i.to_u32(), context: IN_DRAWING, z: 0, stacks: true, clip: here.clip, cut: 0, matrix: 0, solid: 0, in_scene: false, keeps_depth: false, isolates: false })
     } else if positioned || stacks {
         let row = p.layers.len().to_u32()
         if box.position == .Absolute || box.position == .Fixed {
@@ -464,9 +469,15 @@ priv fn Plan.place(
                 p.matrices.push(shown)
             }
         }
-        p.layers.push(Layer { fragment: i.to_u32(), context: within, z, stacks, clip: here.clip, matrix, solid, in_scene, keeps_depth, isolates: false })
+        p.layers.push(Layer { fragment: i.to_u32(), context: within, z, stacks, clip: here.clip, cut: 0, matrix, solid, in_scene, keeps_depth, isolates: false })
         p.widen_clips(within, here.clip)
         here.layer = row
+        if p.cuts && box.position == .Fixed { p.cut_like_ancestors(doc, tree, i, mut here) }
+        if (box.position == .Absolute || box.position == .Fixed) && kind != .Inline && cut_of(styles, id, rect_at(here, rect)) is .Some(r) {
+            p.cut(mut here, RRect.sharp(RectF.from_px(r.pixel_snapped())))
+            p.layers[row.to_u64()].cut = here.clip
+            p.cuts = true
+        }
         if stacks { within = row }
     }
     // StopPropagateTextDecorations.
@@ -507,6 +518,51 @@ priv fn Plan.place(
     if look.outline.width.raw != 0 { here.below |= OUTLINES }
     p.places[i] = here
     within
+}
+
+priv fn Plan.cut(mut p: Plan, mut here: Place, shape: RRect) {
+    p.clips.push(Clip { parent: here.clip, depth: p.clips[here.clip.to_u64()].depth + 1, shape })
+    here.clip = (p.clips.len() - 1).to_u32()
+    here.inner = here.clip
+}
+
+/// `clip` applies to all in the element, also to a fixed box that hangs elsewhere:
+/// FragmentPaintPropertyTreeBuilder::UpdateOutOfFlowContext.
+priv fn Plan.cut_like_ancestors(mut p: Plan, doc: nt.dom.Doc, tree: nt.layout.Tree, i: u64, mut here: Place) {
+    let node = tree.fragments[i].node
+    if node.is_none() { return }
+    let holder = tree.fragments[box_around(tree, i)].node
+    let at = if tree.fragments[i].pseudo == .None { doc.parent_or_host(node) } else { node }
+    // One clip for all of them: nothing between the two has a matrix.
+    let left: Option<RectF> = .None
+    while !at.is_none() && at != holder {
+        if at.at() < tree.by_node.len() {
+            let f = tree.by_node[at.at()].raw.to_u64()
+            if f != 0 && f < p.places.len() {
+                let cut = p.layers[p.places[f].layer.to_u64()].cut.to_u64()
+                if cut != 0 && p.places[f].layer != 0 {
+                    let r = p.clips[cut].shape.rect
+                    left = .Some(if left is .Some(l) { l.overlap(r) } else { r })
+                }
+            }
+        }
+        at = doc.parent_or_host(at)
+    }
+    if left is .Some(r) { p.cut(mut here, RRect.sharp(r)) }
+}
+
+/// LayoutBox::CSSClipRect: the part of the border box `r` that `clip: rect()` leaves.
+priv fn cut_of(styles: nt.style.Styles, id: nt.base.StyleId, r: nt.base.Rect) -> Option<nt.base.Rect> {
+    let .Func { name, args } = rare_value(styles, id, nt.css.prop.CLIP)? else { return .None }
+    if name.raw != nt.css.kw.RECT || args.len() == 0 { return .None }
+    let zero = nt.base.Lu.zero()
+    let sides = [zero, r.w, r.h, zero]
+    for k in 0..4u64 {
+        let given = if args.len() == 4 { length_in(args[k], 0.0) } else if part_count(args[0]) == 4 { length_in(part(args[0], k), 0.0) } else { return .None }
+        if given is .Some(x) { sides[k] = nt.base.Lu.from_f64(x.to_f64()) }
+    }
+    let (top, right, bottom, left) = (sides[0], sides[1], sides[2], sides[3])
+    .Some(nt.base.Rect { x: r.x.add(left), y: r.y.add(top), w: right.sub(left).max(zero), h: bottom.sub(top).max(zero) })
 }
 
 /// `overflow-clip-margin: content-box`.
@@ -631,7 +687,6 @@ priv fn has_url(v: nt.css.Value) -> bool {
 
 priv fn is_gap(property: u16) -> bool {
     for p in [
-        nt.css.prop.CLIP
         nt.css.prop.CORNER_TOP_LEFT_SHAPE, nt.css.prop.CORNER_TOP_RIGHT_SHAPE, nt.css.prop.CORNER_BOTTOM_LEFT_SHAPE
         nt.css.prop.CORNER_BOTTOM_RIGHT_SHAPE
         nt.css.prop.OVERFLOW_CLIP_MARGIN, nt.css.prop.OFFSET_PATH
