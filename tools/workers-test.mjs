@@ -43,7 +43,7 @@ const files = {
   '/timer.js': 'let n = 0; const i = setInterval(() => { if (++n === 5) { clearInterval(i); postMessage("five") } }, 5)',
 }
 const server = http.createServer((request, response) => {
-  const url = request.url
+  const url = request.url.split('?')[0]
   if (url === '/data') {
     // A worker sends its page's cookies.
     setTimeout(() => response.end(/a=1/.test(request.headers.cookie ?? '') ? 'data' : 'no cookie'), 20)
