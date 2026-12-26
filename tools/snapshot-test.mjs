@@ -35,6 +35,30 @@ const REACHABLE = `(() => {
   return lines.sort().join('\\n');
 })()`
 
+// Spoils everything that can be reached.
+const SPOIL = `(() => {
+  const { ownKeys, getOwnPropertyDescriptor, getPrototypeOf, defineProperty, deleteProperty } = Reflect;
+  const seen = new Set(), queue = [globalThis], has = Set.prototype.has.bind(seen), add = Set.prototype.add.bind(seen);
+  const objects = [];
+  for (let i = 0; i < queue.length; i++) {
+    const o = queue[i];
+    if (o === null || (typeof o !== 'object' && typeof o !== 'function') || has(o)) continue;
+    add(o);
+    objects[objects.length] = o;
+    queue[queue.length] = getPrototypeOf(o);
+    for (const key of ownKeys(o)) {
+      const d = getOwnPropertyDescriptor(o, key);
+      if (d) { queue[queue.length] = d.value; queue[queue.length] = d.get; queue[queue.length] = d.set }
+    }
+  }
+  const random = '' + Math.random();
+  for (let i = 0; i < objects.length; i++) {
+    try { defineProperty(objects[i], 'spoiled', { value: { at: i }, enumerable: true }) } catch {}
+    if (i % 3 === 0 && objects[i] !== globalThis) try { for (const key of ownKeys(objects[i])) if (key !== 'spoiled') deleteProperty(objects[i], key) } catch {}
+  }
+  return random;
+})()`
+
 const BEHAVIOR = `(async () => {
   const out = {};
   const check = (name, f) => { try { out[name] = String(f()) } catch (e) { out[name] = e.name + ': ' + e.message } };
@@ -84,6 +108,17 @@ async function ask(program) {
     socket.send(JSON.stringify({ id: last, method, params, sessionId }))
   })
   const answers = {}
+  // V8 copies its contexts from the third on. What scripts did to other pages must not show in them,
+  // and some copies are gone by then.
+  const randoms = new Set(), pages = 12
+  for (let i = 0; i < pages; i++) {
+    const { targetId } = await call('Target.createTarget', { url: 'data:text/html,<body>hi' })
+    const { sessionId } = await call('Target.attachToTarget', { targetId, flatten: true })
+    const { result } = await call('Runtime.evaluate', { expression: SPOIL, returnByValue: true }, sessionId)
+    randoms.add(result.value)
+    if (i % 2) await call('Target.closeTarget', { targetId })
+  }
+  assert.equal(randoms.size, pages, 'Math.random is the same in two pages')
   const { targetId } = await call('Target.createTarget', { url: 'data:text/html,<body>hi' })
   const { sessionId } = await call('Target.attachToTarget', { targetId, flatten: true })
   const evaluate = async (expression, contextId) => {
