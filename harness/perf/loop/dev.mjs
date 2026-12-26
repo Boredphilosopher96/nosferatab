@@ -1,8 +1,9 @@
 // What an agent does while it develops: changes a file and looks at the page, many times. Started by measure.mjs.
 //
-//   node dev.mjs URL SOURCE_FOLDER     with $BROWSER, or $CDP for a browser that only takes connections
+//   node dev.mjs URL SOURCE_FOLDER     with $BROWSER, or $CDP and $ROOT, the process, for a browser that only takes connections
 import fs from 'node:fs'
 import path from 'node:path'
+import { spawnSync } from 'node:child_process'
 import { chromium, expect } from '@playwright/test'
 
 const [url, source] = process.argv.slice(2)
@@ -68,13 +69,8 @@ if (page) {
 }
 // At rest: a page is open and nobody asks anything.
 await new Promise((r) => { setTimeout(r, 3000) })
-if (fs.existsSync('/proc/self/smaps_rollup')) {
-  let kb = 0
-  for (const p of fs.readdirSync('/proc').filter(Number)) try {
-    if (fs.readlinkSync(`/proc/${p}/exe`) === process.env.BROWSER) kb += Number(/\nPss:\s+(\d+)/.exec(fs.readFileSync(`/proc/${p}/smaps_rollup`, 'utf8'))[1])
-  } catch {}
-  times['memory of the browser at rest, MB'] = [kb / 1024]
-}
+const { WHO, ROOT = process.pid, BROWSER } = process.env
+times['memory of the browser at rest, MB'] = [JSON.parse(spawnSync(WHO, [ROOT, BROWSER, '0', 'memory'], { encoding: 'utf8' }).stdout).peakMB.browser]
 const state = page && await page.context().storageState().catch(() => undefined)
 await b.close().catch(() => {})
 // Agents mostly start a script of their own for each look.
