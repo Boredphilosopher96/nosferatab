@@ -13,7 +13,7 @@ import { env, fetchDemo, freePort, Page, Server, subjects } from './browsers.mjs
 const { values: o } = parseArgs({
   options: {
     browsers: { type: 'string', default: 'chrome,lightpanda,none' }, browser: { type: 'string' },
-    only: { type: 'string' }, runs: { type: 'string', default: '15' }, out: { type: 'string', default: path.join(OUT, 'perf.json') },
+    only: { type: 'string' }, runs: { type: 'string', default: '15' }, sheets: { type: 'string', default: '' }, match: { type: 'string', default: '' }, out: { type: 'string', default: path.join(OUT, 'perf.json') },
   },
 });
 const runs = Number(o.runs);
@@ -91,6 +91,8 @@ const DOM_WORK = `(() => {
   out.script = time(() => { let s = 0; for (let j = 0; j < 100; j++) for (let i = 0; i < 100000; i++) s = (s + i * 7) % 1000003; n += s; });
   out.n = n; root.remove(); return JSON.stringify(out);
 })()`;
+
+const STYLE_WORK = fs.readFileSync(new URL('styles.js', import.meta.url), 'utf8').replace(/^(\/\/.*\n)+/, '').trim();
 
 const PAGE_1000 = `(() => { document.head.appendChild(document.createElement('style')).textContent = '.i{display:flex;padding:4px;border:1px solid #ccc}.i.on{padding:12px;background:#fc0}';
   for (let i = 0; i < 500; i++) { const d = document.createElement('div'); d.className = 'i'; d.appendChild(document.createElement('b')).textContent = 'Row ' + i; document.body.appendChild(d); } return document.querySelectorAll('.i').length; })()`;
@@ -266,6 +268,17 @@ const suites = {
     return Object.fromEntries(['build', 'getters', 'select', 'parse', 'script'].map((k) => [`${k}Ms`, round(Math.min(...all.map((a) => a[k])))]));
   }),
 };
+
+suites.styles = (s, base) => withServer(s, async (server) => {
+  const page = await Page.open(server);
+  await page.create();
+  await page.goto(`${base}/fixtures/00-bench/blank.html`);
+  const sheets = Object.fromEntries(o.sheets.split(',').filter(Boolean).map((f) => [path.basename(f), fs.readFileSync(f, 'utf8')]));
+  const all = JSON.parse(await page.eval(`(${STYLE_WORK})(${JSON.stringify(sheets)}, ${JSON.stringify(o.match)})`));
+  page.close();
+  delete all.sink;
+  return Object.fromEntries(Object.entries(all).map(([k, v]) => [k, Number(v.toPrecision(3))]));
+});
 
 const wanted = o.only?.split(',') ?? Object.keys(suites);
 const web = await serve({ demo: fetchDemo(), fixtures: FIXTURES });
