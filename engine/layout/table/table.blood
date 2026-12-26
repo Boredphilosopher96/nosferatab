@@ -302,8 +302,8 @@ priv fn layout_table(mut w: Work, input: Input, box: BoxId, space: Space) -> Res
         captions_total = captions_total.add(w.item(c.result).size.h).add(down(c.margins))
         captions.push(c)
     }
-    let (id, is_same, before) = w.enter_room(g, room)
-    let sizes = measure_rows(mut w, input, g, room, Visit { room: id, is_same, before: move before })
+    let visit = w.enter_room(g, room)
+    let sizes = measure_rows(mut w, input, g, room, visit)
     let least_height = stretch_rows(input, g, space, edges, room.measured.percent_inline, captions_total, mut sizes)
     place_table(mut w, input, g, space, edges, width, room, mut sizes, captions, least_height)
 }
@@ -475,13 +475,19 @@ priv fn settle_row(mut w: Work, input: Input, g: TableGrid, room: TableRoom, mut
     let own = sizes.rows[r.to_u64()]
     let slot = w.row_at[row.box.at()].to_u64()
     let known = w.known_rows[slot]
-    if own.cells_at == ASLEEP {
+    if own.cells_at == ASLEEP || own.is_resized {
         if known.height == own.height && known.is_collapsed == own.is_collapsed {
-            return (w.cached[w.memos[row.box.at()].first.to_u64()].result, known.is_relative)
+            let result = w.cached[w.memos[row.box.at()].first.to_u64()].result
+            if own.is_resized {
+                result = place_resized(mut w, input, g, room, mut sizes, r, own, result)
+                w.keep_part(row.box, result)
+                w.memos[row.box.at()].is_awake = false
+            }
+            return (result, known.is_relative)
         }
         // Now its cells have to hear what they were asked first.
         let tall: Vec<TallCell> = []
-        own.cells_at = measure_row(mut w, input, g, room.measured, r, mut sizes, mut tall).cells_at
+        own.cells_at = measure_row(mut w, input, g, room, r, mut sizes, mut tall).cells_at
     }
     w.known_rows[slot].height = own.height
     w.known_rows[slot].is_collapsed = own.is_collapsed
@@ -490,56 +496,91 @@ priv fn settle_row(mut w: Work, input: Input, g: TableGrid, room: TableRoom, mut
     (result, known.is_relative)
 }
 
+/// [[place_row]] after [[resize_row]], when the row stays as high as it was in `before`.
+priv fn place_resized(mut w: Work, input: Input, g: TableGrid, room: TableRoom, mut sizes: RowSizes, r: u32, own: RowSize, before: ResultId) -> ResultId {
+    let row = g.rows[r.to_u64()]
+    let was = w.item(before)
+    let mark = w.begin()
+    for i in 0..was.child_count {
+        let c = g.cells[(row.first_cell + i).to_u64()]
+        let b = input.boxes.get(c.box)
+        let result = w.placed[(was.first_child + i).to_u64()].result
+        let measured = sizes.cells[(own.cells_at + i).to_u64()].result
+        let width = room.placed.width_of(c)
+        if !measured.is_none() {
+            let look = sizes.looks.of(input, room, c.column, b.style)
+            let height = if own.is_collapsed { zero() } else { own.height }
+            result = finish_cell(mut w, look, result, measured, nt.base.Size { w: width, h: height }, own.baseline, false)
+        }
+        let x = room.placed.places[c.column.to_u64()].at.sub(room.spacing.w)
+        let at = nt.base.Point { x: if g.rtl { room.width.sub(x).sub(width) } else { x }, y: zero() }
+        if b.has(RELATIVE) {
+            let own_height = height_of(input, input.style_of(row.box), Space.new(), no_sides(), .None, .None)
+            w.put_moved(input, result, c.box, at, room.width, own_height, g.rtl)
+        } else { w.put(result, at) }
+    }
+    w.finish(mark, Item { size: nt.base.Size { w: room.width, h: own.height }, ..was })
+}
+
 /// TableRowLayoutAlgorithm in Blink. `own` is the row as settled, with its cells in `sizes`.
 priv fn place_row(
     mut w: Work, input: Input, g: TableGrid, room: TableRoom, mut sizes: RowSizes, r: u32, own: RowSize
 ) -> ResultId needs { nt.text.Shaper } {
     let row = g.rows[r.to_u64()]
-    let measured_percent = room.measured.percent_inline
     let spacing = room.spacing
     let baseline = own.baseline
+    let cells = own.cells_at.to_u64()
+    let count = (row.end_cell - row.first_cell).to_u64()
     // Cells whose content depends on what has been settled since they were measured are laid out again.
     // The baseline of such cells only counts now, unlike the row height that came out of it.
     let is_late = false
-    for k in row.first_cell..row.end_cell {
-        let c = g.cells[k.to_u64()]
-        let old = sizes.cells[(own.cells_at + k - row.first_cell).to_u64()]
-        let height = sizes.cell_height(own, c, r, spacing.h)
-        let has_height = old.is_fixed || height.raw > old.height.raw && room.placed.is_height_given
-        let align = cell_align(input, input.style_of(c.box))
-        is_late = is_late || align == .Baseline && w.item(old.result).child_count > 0 && input.boxes.get(c.box).has(PERCENT_INSIDE)
-        let has_percent = has_height && input.boxes.get(c.box).has(PERCENT_INSIDE)
-        let space = room.placed.space(input, c, if has_percent { .Some(height) } else { .None })
-        let style = input.style_of(c.box)
-        if !has_percent && space.available_inline == w.item(old.result).size.w
-            && (measured_percent == room.placed.percent_inline || !pads_by_container(input.styles.surround_of(style).padding)
-                || edges_of(input, style, measured_percent) == edges_of(input, style, room.placed.percent_inline)) { continue }
-        sizes.cells[(own.cells_at + k - row.first_cell).to_u64()].result = layout_box(mut w, input, c.box, space, Flow.fresh()).result
+    for i in 0..count {
+        let c = g.cells[row.first_cell.to_u64() + i]
+        let old = sizes.cells[cells + i]
+        let b = input.boxes.get(c.box)
+        let look = sizes.looks.of(input, room, c.column, b.style)
+        let has_percent = false
+        let height = zero()
+        if b.has(PERCENT_INSIDE) {
+            height = sizes.cell_height(own, c, r, spacing.h)
+            has_percent = old.is_fixed || height.raw > old.height.raw && room.placed.is_height_given
+            is_late = is_late || look.align == .Baseline && w.item(old.result).child_count > 0
+        }
+        if !has_percent && look.keeps_edges && room.placed.width_of(c) == w.item(old.result).size.w { continue }
+        let space = room.placed.space(look, c, if has_percent { .Some(height) } else { .None })
+        sizes.cells[cells + i].result = layout_box(mut w, input, c.box, space, Flow.fresh()).result
     }
     if is_late {
         let settled = RowBaseline.new()
-        for k in row.first_cell..row.end_cell {
-            let c = g.cells[k.to_u64()]
-            settled.add(input, w.item(sizes.cells[(own.cells_at + k - row.first_cell).to_u64()].result), c, room.placed.percent_inline, sizes.cell_height(own, c, r, spacing.h))
+        for i in 0..count {
+            let c = g.cells[row.first_cell.to_u64() + i]
+            let look = sizes.looks.of(input, room, c.column, input.style_of(c.box))
+            settled.add(look, w.item(sizes.cells[cells + i].result), c.rows > 1, look.placed_bottom, sizes.cell_height(own, c, r, spacing.h))
         }
         baseline = settled.at(own.height)
     }
     let final_ = RowBaseline.new()
-    let own_height = height_of(input, input.style_of(row.box), Space.new(), no_sides(), .None, .None)
     // Cells as they were when the row was placed the last time, if it has the same cells still.
-    let first_known = w.memos[row.box.at()].first
-    let before: u32 = if first_known == 0 { 0 } else { w.item(w.cached[first_known.to_u64()].result).first_child }
+    let known = w.memos[row.box.at()].first
+    let before: u64 = if known == 0 { 0 } else { w.item(w.cached[known.to_u64()].result).first_child.to_u64() }
     let mark = w.begin()
-    for k in row.first_cell..row.end_cell {
-        let c = g.cells[k.to_u64()]
+    for i in 0..count {
+        let c = g.cells[row.first_cell.to_u64() + i]
         let height = sizes.cell_height(own, c, r, spacing.h)
-        let style = input.style_of(c.box)
+        let b = input.boxes.get(c.box)
+        let look = sizes.looks.of(input, room, c.column, b.style)
         let is_hidden = true
-        for i in c.column.to_u64()..room.placed.last_column(c) + 1 { is_hidden = is_hidden && room.placed.places[i].is_collapsed }
-        let old = if first_known == 0 { ResultId.none() } else { w.placed[(before + k - row.first_cell).to_u64()].result }
-        let result = finish_cell(mut w, input, c, old, sizes.cells[(own.cells_at + k - row.first_cell).to_u64()].result, height, baseline, room.placed, input.styles.text_of(style).rtl != g.rtl && g.borders.is_none() && !clips(input.styles.box_of(style)), is_hidden)
-        final_.add(input, w.item(result), c, room.placed.percent_inline, height)
-        w.put_part(input, result, c.box, nt.base.Point { x: room.placed.places[c.column.to_u64()].at.sub(spacing.w), y: zero() }, room.width, own_height, g.rtl)
+        for k in c.column.to_u64()..room.placed.last_column(c) + 1 { is_hidden = is_hidden && room.placed.places[k].is_collapsed }
+        let old = if known == 0 { ResultId.none() } else { w.placed[before + i].result }
+        let width = room.placed.width_of(c)
+        let result = finish_cell(mut w, look, old, sizes.cells[cells + i].result, nt.base.Size { w: width, h: height }, baseline, is_hidden)
+        final_.add(look, w.item(result), c.rows > 1, look.placed_bottom, height)
+        let x = room.placed.places[c.column.to_u64()].at.sub(spacing.w)
+        if g.rtl { x = room.width.sub(x).sub(w.item(result).size.w) }
+        if b.has(RELATIVE) {
+            let own_height = height_of(input, input.style_of(row.box), Space.new(), no_sides(), .None, .None)
+            w.put_moved(input, result, c.box, nt.base.Point { x, y: zero() }, room.width, own_height, g.rtl)
+        } else { w.put(result, nt.base.Point { x, y: zero() }) }
     }
     let at = final_.at(own.height)
     let item = Item.new(.Box, row.box, nt.base.Size { w: room.width, h: own.height })
@@ -557,22 +598,19 @@ fn RowSizes.cell_height(s: RowSizes, own: RowSize, c: TableCell, row: u32, spaci
     height
 }
 
-/// Gives a cell its height and moves its content. The cell is the same result as `old` if that came out
-/// the same. FinalizeTableCellLayout in Blink.
-priv fn finish_cell(
-    mut w: Work, input: Input, c: TableCell, old: ResultId, result: ResultId, height: nt.base.Lu, row_baseline: nt.base.Lu, room: CellRoom, is_mirrored: bool, is_hidden: bool
-) -> ResultId {
-    let style = input.style_of(c.box)
+/// Gives a cell its final size and moves its content. The cell is the same result as `old` if that came
+/// out the same. FinalizeTableCellLayout in Blink.
+priv fn finish_cell(mut w: Work, look: CellLook, old: ResultId, result: ResultId, size: nt.base.Size, row_baseline: nt.base.Lu, is_hidden: bool) -> ResultId {
     let item = w.item(result)
-    let free = height.sub(item.size.h)
+    let free = size.h.sub(item.size.h)
     let shift = zero()
-    match cell_align(input, style) {
+    match look.align {
         .Start => {}
         .Center => { shift = half(at_least_zero(free)) }
         .End => { shift = at_least_zero(free) }
         .Baseline => {
             let own = item.first_baseline ?? {
-                let v = item.size.h.sub(bottom_edge(input, style, room.percent_inline))
+                let v = item.size.h.sub(look.placed_bottom)
                 item.last_baseline = .Some(v)
                 v
             }
@@ -580,16 +618,11 @@ priv fn finish_cell(
             if w.has_child_in_flow(result) { shift = row_baseline.sub(own) }
         }
     }
-    // Where a cell's text runs against the table's, Blink takes its side borders for each other, unless
-    // they are collapsed or the cell scrolls.
-    let b = input.styles.border_of(style)
-    let aside = if is_mirrored { b.right.width.sub(b.left.width) } else { zero() }
-    let width = room.places[room.last_column(c)].at.add(room.places[room.last_column(c)].width).sub(room.places[c.column.to_u64()].at)
-    if shift.raw == 0 && aside.raw == 0 && free.raw == 0 && !is_hidden && width == item.size.w { return result }
+    if shift.raw == 0 && look.aside.raw == 0 && size == item.size && !is_hidden { return result }
     if item.first_baseline is .Some(b) { item.first_baseline = .Some(b.add(shift)) }
     if item.last_baseline is .Some(b) { item.last_baseline = .Some(b.add(shift)) }
-    item.size = nt.base.Size { w: width, h: height }
+    item.size = size
     if is_hidden { item.edges = item.edges | HIDDEN }
-    let by = nt.base.Point { x: aside, y: shift }
+    let by = nt.base.Point { x: look.aside, y: shift }
     if !old.is_none() && w.is_shifted(old, item, by) { old } else { w.with_shift(item, by) }
 }
