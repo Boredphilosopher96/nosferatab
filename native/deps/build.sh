@@ -157,7 +157,7 @@ skia_libs() { echo "$1"/*-gpu/lib/Release/*; }
 # result is kept in the cache under a name that has everything it is made from.
 skia_archive() {
   local src=$1 want out dir png jpeg webp wuffs inc jobs
-  want=$( (cat "$here"/skia/*.* "$here"/skia/third_party/*; grep -E '^(skia|png|jpeg|webp|wuffs|freetype)' "$here/lock.txt"
+  want=$( (cat "$here"/skia/*.* "$here"/skia/third_party/*; grep -E '^(skia|png|jpeg|webp|wuffs|freetype|harfbuzz)' "$here/lock.txt"
     declare -f skia_archive skia_file; "$cxx" --version) | sha256 | cut -c1-16)
   out=$cache/libskia-$want.a
   if [ -f "$out" ]; then echo "$out"; return; fi
@@ -166,6 +166,7 @@ skia_archive() {
   webp=$(headers webp-headers /src/webp/ /COPYING)
   wuffs=$(headers wuffs /release/c/wuffs-v0.3.c /LICENSE)
   inc="-I$here/skia/third_party -I$png -I$jpeg/src -I$webp/src -I$wuffs/release/c"
+  inc="$inc -I$(headers harfbuzz-headers '/src/hb*.h' /COPYING)/src"
   if [ $os = linux ]; then inc="$inc -I$(headers freetype-headers /include/ /LICENSE.TXT /docs/FTL.TXT)/include"; fi
   echo "compile Skia" >&2
   dir=$(mktemp -d)
@@ -209,14 +210,16 @@ skia_file() {
     -ffunction-sections -fdata-sections "${more[@]}" -include "$here/skia/config.h" -I. $inc -c "$from" -o "$dir/$(basename "${1%.*}").o"
 }
 build_skia() {
-  local tmp=$1 src lib angle webp
+  local tmp=$1 src lib angle webp sk
   src=$(headers skia-source /include/ /src/ /modules/skcms/ /LICENSE)
-  lib=$(skia_archive "$src" "$(skia_libs "$(unpacked_skia)")/libskia.a")
+  sk=$(skia_libs "$(unpacked_skia)")
+  lib=$(skia_archive "$src" "$sk/libskia.a")
   angle=$(headers angle-headers /include/ /LICENSE)/include
   webp=$(headers webp-headers /src/webp/ /COPYING)/src
   gunzip -c "$(file gl)" > "$tmp/angle.o"  # what draws WebGL, by native/deps/gl/build.sh
   for file in "$native"/skia/*.cc; do compile "$tmp" "$file" -include "$here/skia/config.h" -isystem "$src" -isystem "$angle" -isystem "$webp"; done
-  seal "$native/skia/lib/libnt_sk.a" "$native/skia/nt_sk.h" nt_sk_ "$tmp"/nt_sk*.o "$tmp/angle.o" "$lib"
+  # Its HarfBuzz leaves out of the fonts in a PDF file what the text doesn't use.
+  seal "$native/skia/lib/libnt_sk.a" "$native/skia/nt_sk.h" nt_sk_ "$tmp"/nt_sk*.o "$tmp/angle.o" "$lib" "$sk/libskshaper.a"
 }
 build_text() {
   local tmp=$1 sk hb icu symbol section
@@ -267,7 +270,7 @@ crypto_file() {
   "$cxx" -O2 -DNDEBUG -DBORINGSSL_IMPLEMENTATION -w -fvisibility=hidden -ffunction-sections -fdata-sections "${more[@]}" -Iinclude -c "$1" -o "$dir/${1//\//_}.o"
 }
 build_crypto() {
-  local tmp=$1 src lib webp
+  local tmp=$1 src lib webp sk
   src=$(headers boringssl /include/ /crypto/ /gen/ /third_party/fiat/ /LICENSE)
   lib=$(crypto_archive "$src")
   compile "$tmp" "$native/crypto/nt_crypto.cc" -isystem "$src/include"

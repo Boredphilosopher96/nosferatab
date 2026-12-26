@@ -69,7 +69,7 @@ which is the worst property a testing tool can have. C keeps B's design and make
 | Wave 2 done | Typical app pages: flex, grid, positioning, web fonts, images, forms, gradients, shadows, transforms |
 | Wave 3 done | Most of what component libraries use: tables, SVG icons, transitions, shadow DOM, canvas 2D |
 | After that | WebGL 1 and 2, equal to Chromium's software drawing in every pixel of the map and chart libraries we tried |
-| Not planned | WebGPU, video playback, PDF, printing. The ledger reports them |
+| Not planned | WebGPU, video playback. PDF files (`page.pdf`) work, `window.print` does nothing. The ledger reports them |
 
 We give no dates, since we haven't measured our own pace yet. The share of harness fixtures that pass is the
 progress figure to trust. Two risks stand out:
@@ -686,6 +686,7 @@ flowchart LR
   script first meets the interface, because running it for every page added 0.6 ms to each.
 - An `OffscreenCanvas` is a row of `Objects` that owns a canvas element which no script sees, so both
   kinds of canvas share all code. After `transferControlToOffscreen` it owns the element on the page.
+  Its clips have hard edges, though (`Context.hard_clips`), as in Blink.
 - An `ImageBitmap` owns a bitmap number. Bitmaps are Skia's and belong to no thread, so a message to a
   worker carries the number. V8 is told how many bytes hang on wrappers (`Js.weigh`), or a script that
   drops big bitmaps would never make it collect.

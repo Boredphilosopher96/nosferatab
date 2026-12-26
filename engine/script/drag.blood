@@ -56,6 +56,8 @@ pub struct Drag {
     /// What targets get to see.
     items: Vec<Clip>
     allowed: u32
+    /// The source said that everything is allowed.
+    says_all: bool
     /// The element that the drag is over.
     over: nt.base.NodeRef
     is_over_page: bool
@@ -64,6 +66,10 @@ pub struct Drag {
     /// What a drop would do now, and whether a listener said so.
     effect: u32
     by_page: bool
+    /// Where the drag is in this document, while it is over another one.
+    from_afar: (f64, f64)
+    /// It began in a page with frames, and nobody has said yet what it is over.
+    is_new: bool
     /// A driver says where it goes.
     is_led: bool
     /// What an edit is inserting right now.
@@ -82,8 +88,8 @@ pub struct HandedItem { pub kind: str, pub text: str, pub title: str, pub base: 
 
 pub fn Drag.new() -> Drag {
     Drag {
-        source: no_node(), home: no_node(), transfer: .None, items: [], allowed: 0, over: no_node(), is_over_page: false, has_told: false
-        effect: 0, by_page: false, is_led: false, dropping: [], is_wanted: false, handed: .None
+        source: no_node(), home: no_node(), transfer: .None, items: [], allowed: 0, says_all: false, over: no_node(), is_over_page: false, has_told: false
+        effect: 0, by_page: false, from_afar: (0.0, 0.0), is_new: false, is_led: false, dropping: [], is_wanted: false, handed: .None
     }
 }
 
@@ -159,6 +165,13 @@ priv fn draggable_at(mut p: nt.page.Page, h: Host, x: f64, y: f64) -> Option<(nt
     let on_text = if text.node.is_none() { Option<(nt.base.NodeRef, Dragged)>.None } else { Option.Some((text, Dragged.Text)) }
     // Text that can be edited is there to be selected.
     if on_text.is_none() && !p.host_around(hit).is_none() && p.is_text_at(x, y) { return .None }
+    let control = hit
+    while !control.is_none() && !(p.is_html(control, nt.base.names.TEXTAREA) || p.is_html(control, nt.base.names.SELECT)) { control = p.doc.parent_or_host(control) }
+    // The press selects in a text area and in a list, and opens a menu.
+    if on_text.is_none() && !control.is_none() {
+        if p.is_html(control, nt.base.names.TEXTAREA) { if p.is_on_field_text(control, x, y) { return .None } }
+        else if hit != control || !p.is_disabled(control) && !p.doc.is_list_box(control) { return .None }
+    }
     let at = hit
     while !at.is_none() {
         if p.doc.kind(at) == .Element {
@@ -247,6 +260,7 @@ priv fn start_drag(h: Host, m: Mouse) -> bool needs { Js, nt.text.Shaper } {
         w.clipboard.drag.transfer = .Some(transfer)
         w.clipboard.drag.items = move items
         w.clipboard.drag.allowed = allowed & EVERY
+        w.clipboard.drag.says_all = allowed == EVERY
         w.clipboard.drag.over = no_node()
         w.clipboard.drag.is_over_page = !led
         w.clipboard.drag.has_told = false
@@ -256,7 +270,7 @@ priv fn start_drag(h: Host, m: Mouse) -> bool needs { Js, nt.text.Shaper } {
         led
     } ?? false
     lose_pointer(h)
-    if !led { for _ in 0..2 { drag_to(h, At { x: m.x, y: m.y, dx: 0.0, dy: 0.0, buttons: 1, modifiers: m.modifiers }) } }
+    if !led && has_frames(topmost(h)) { let _ = h.with_web({ mut w => w.clipboard.drag.is_new = true }) } else if !led { for _ in 0..2 { drag_to(h, At { x: m.x, y: m.y, dx: 0.0, dy: 0.0, buttons: 1, modifiers: m.modifiers }) } }
     true
 }
 
@@ -491,6 +505,39 @@ priv fn tell_source(h: Host, name: view str, at: At) needs { Js } {
     if !to.node.is_none() { let _ = fire_drag(h, to, name, at, no_node(), transfer, name != "dragend") }
 }
 
+/// The same for `drag`, also when what is dragged came from another frame.
+priv fn tell_drag(h: Host, at: At) needs { Js } {
+    let top = topmost(h)
+    if !has_frames(top) { return tell_source(h, "drag", at) }
+    for x in family(top) {
+        let far = x.with_web({ mut w => if w.clipboard.drag.transfer.is_some() { Option.Some(w.clipboard.drag.from_afar) } else { Option.None } })
+        if far is .Some(.Some(p)) { tell_source(x, "drag", if x == h { at } else { At { x: p.0, y: p.1, ..at } }) }
+    }
+}
+
+priv fn is_frame(h: Host, node: nt.base.NodeRef) -> bool { h.page.with({ mut p => p.is_html(node.node, nt.base.names.IFRAME) }) ?? false }
+
+/// The drag goes on somewhere else, in the frame `to` of this page or outside of it.
+priv fn leave_drag(h: Host, to: nt.base.NodeRef, at: At) needs { Js } {
+    let found = h.with_web() { mut w =>
+        let was = (w.clipboard.drag.over, w.clipboard.drag.allowed)
+        w.clipboard.drag.over = to
+        w.clipboard.drag.has_told = false
+        w.clipboard.drag.effect = 0
+        w.clipboard.drag.is_over_page = false
+        was
+    }
+    let .Some((old, allowed)) = found else { return }
+    if old != to && !old.node.is_none() && !is_frame(h, old) { let _ = tell_target(h, old, "dragleave", at, to, allowed, 0) }
+}
+
+/// A point of the outermost window as this document counts.
+priv fn place_from(h: Host, x: f64, y: f64) -> (f64, f64) {
+    let .Some(a) = around(h) else { return (x, y) }
+    let out = place_from(a.host, x, y)
+    if a.host.page.with({ mut p => p.point_in_frame(a.node, out.0, out.1) }) is .Some(.Some(p)) { p } else { out }
+}
+
 // On the way
 
 /// Takes a mouse event while something is dragged, or says that nothing is.
@@ -522,12 +569,13 @@ priv fn drag_to(h: Host, at: At) needs { Js, nt.text.Shaper } {
     let said: Option<u32> = .None
     if new != old {
         if !new.node.is_none() {
-            tell_source(h, "drag", at)
+            tell_drag(h, at)
             said = tell_target(h, new, "dragenter", at, old, allowed, effect)
         }
-        if !old.node.is_none() { let _ = tell_target(h, old, "dragleave", at, new, allowed, 0) }
+        // The frame that the drag was in has told its own page.
+        if !old.node.is_none() && !is_frame(h, old) { let _ = tell_target(h, old, "dragleave", at, new, allowed, 0) }
     } else if !new.node.is_none() {
-        if !has_told { tell_source(h, "drag", at) }
+        if !has_told { tell_drag(h, at) }
         said = tell_target(h, new, "dragover", at, no_node(), allowed, effect)
     }
     let by_page = said.is_some()
@@ -575,12 +623,12 @@ priv fn edit_effect(h: Host, target: nt.base.NodeRef, at: At) -> u32 needs { nt.
 /// Drops what is dragged, or gives up when nothing takes it here. `last` is the state after the button went
 /// up. `shown` is what `effectAllowed` tells the last target when everything is allowed.
 priv fn let_fall(h: Host, at: At, last: At, shown: u32) needs { Js, nt.text.Shaper } {
-    let found = h.with_web({ mut w => (w.clipboard.drag.over, w.clipboard.drag.allowed, w.clipboard.drag.effect, w.clipboard.drag.by_page) })
-    let .Some((over, allowed, effect, by_page)) = found else { return }
-    let word = if allowed == EVERY { shown } else { allowed }
+    let found = h.with_web({ mut w => (w.clipboard.drag.over, w.clipboard.drag.allowed, w.clipboard.drag.effect, w.clipboard.drag.by_page, w.clipboard.drag.says_all) })
+    let .Some((over, allowed, effect, by_page, says_all)) = found else { return }
+    let word = if allowed == EVERY && !says_all { shown } else { allowed }
     if effect == 0 || over.node.is_none() {
         if !over.node.is_none() {
-            tell_source(h, "drag", last)
+            tell_drag(h, last)
             let _ = tell_target(h, over, "dragleave", last, no_node(), word, 0)
         }
         return end_drag(h, last, 0)
@@ -752,6 +800,88 @@ priv fn space_nodes(mut p: nt.page.Page, root: nt.base.NodeId, needs: (bool, boo
 @derive(Copy, Eq, Show)
 pub enum LedDrag { Enter, Over, Drop, Cancel }
 
+/// The page or the frame under a drag, the point in it, and the frames that lead there, from the outside in.
+priv struct Under { at: Host, x: f64, y: f64, outer: Vec<Host>, inside: Vec<nt.base.NodeRef> }
+
+priv fn what_is_under(all: [Host], x: f64, y: f64) -> Under needs { nt.text.Shaper } {
+    for h in all {
+        let place = place_from(h, x, y)
+        let _ = h.with_web({ mut w => w.clipboard.drag.from_afar = place })
+        // The button that went down in a frame no longer keeps the pointer there.
+        let _ = h.page.with({ mut p => p.input.holding = no_node() })
+    }
+    let u = Under { at: all[0], x, y, outer: [], inside: [] }
+    while frame_at(u.at, u.x, u.y) is .Some(inner) {
+        u.outer.push(u.at)
+        u.inside.push(inner.node)
+        u.at = inner.host
+        u.x = inner.x
+        u.y = inner.y
+    }
+    u
+}
+
+/// The other documents hear that the drag left them.
+priv fn leave_others(all: [Host], u: Under) needs { Js } {
+    for h in all {
+        let to = no_node()
+        for i in 0..u.outer.len() { if u.outer[i] == h { to = u.inside[i] } }
+        if h == u.at || to.node.is_none() && !is_dragged_over(h) { continue }
+        let place = h.with_web({ mut w => w.clipboard.drag.from_afar }) ?? (0.0, 0.0)
+        leave_drag(h, to, At { x: place.0, y: place.1, dx: 0.0, dy: 0.0, buttons: 0, modifiers: 0 })
+    }
+}
+
+/// Where a drag that this move began has got to, which can be another frame than the one it began in.
+priv fn begin_across(top: Host, m: Mouse) needs { Js, nt.text.Shaper } {
+    if m.kind != .Move || !has_frames(top) || topmost(top) != top { return }
+    let began = false
+    for h in family(top) { if h.with_web({ mut w => std.mem.replace(mut w.clipboard.drag.is_new, false) }) == .Some(true) { began = true } }
+    if began { for _ in 0..2 { let _ = drag_across(top, m) } }
+}
+
+/// Takes a mouse event while the mouse drags something in a page with frames, or says that it doesn't.
+/// Every document has its own idea of the drag, and the one that it came from hears how it goes on.
+priv fn drag_across(top: Host, m: Mouse) -> bool needs { Js, nt.text.Shaper } {
+    if !has_frames(top) { return false }
+    let all = family(top)
+    let from: Option<Host> = .None
+    for h in all {
+        if h.page.with({ mut p => p.input.is_dragging }) == .Some(true) && h.with_web({ mut w => w.clipboard.drag.is_led }) == .Some(false) { from = .Some(h) }
+    }
+    let .Some(source) = from else { return false }
+    if !(m.kind == .Move || m.kind == .Up && m.button == 0) { return true }
+    let u = what_is_under(all, m.x, m.y)
+    let at = u.at
+    if at == source {
+        let _ = at.with_web({ mut w => w.clipboard.drag.is_over_page = true })
+        let _ = drag_takes(at, Mouse { x: u.x, y: u.y, ..m })
+        leave_others(all, u)
+        return true
+    }
+    if m.kind == .Move {
+        let given = source.with_web({ mut w => (copy_clips(w.clipboard.drag.items), w.clipboard.drag.allowed) })
+        let .Some((items, allowed)) = given else { return true }
+        let ready = Option.Some(move items)
+        let _ = at.with_web() { mut w =>
+            w.clipboard.drag.items = std.mem.replace(mut ready, .None) ?? []
+            w.clipboard.drag.allowed = allowed
+            w.clipboard.drag.is_over_page = true
+        }
+        drag_to(at, At { x: u.x, y: u.y, dx: 0.0, dy: 0.0, buttons: 1, modifiers: m.modifiers })
+        leave_others(all, u)
+        return true
+    }
+    let effect = at.with_web({ mut w => if w.clipboard.drag.is_over_page { w.clipboard.drag.effect } else { 0u32 } }) ?? 0
+    if is_dragged_over(at) {
+        let here = At { x: u.x, y: u.y, dx: 0.0, dy: 0.0, buttons: 1, modifiers: m.modifiers }
+        let_fall(at, here, At { buttons: 0, ..here }, UNSET)
+    }
+    let place = place_from(source, m.x, m.y)
+    end_drag(source, At { x: place.0, y: place.1, dx: 0.0, dy: 0.0, buttons: 0, modifiers: m.modifiers }, effect)
+    true
+}
+
 /// Moves, drops or cancels a drag as `Input.dispatchDragEvent` does, in the page or the frame at that
 /// point. `items` is what is dragged, also from outside of the page.
 pub fn lead_drag(top: Host, kind: LedDrag, x: f64, y: f64, modifiers: u32, move items: Vec<Clip>, allowed: u32) needs { Js, nt.text.Shaper } {
@@ -765,26 +895,19 @@ pub fn lead_drag(top: Host, kind: LedDrag, x: f64, y: f64, modifiers: u32, move 
         for h in all { let _ = lead_here(h, .Cancel, -1.0, -1.0, modifiers, [], allowed) }
         return
     }
-    // The button that went down in a frame no longer keeps the pointer there.
-    for h in all { let _ = h.page.with({ mut p => p.input.holding = no_node() }) }
-    let (at, on_x, on_y) = (top, x, y)
-    while frame_at(at, on_x, on_y) is .Some(inner) {
-        at = inner.host
-        on_x = inner.x
-        on_y = inner.y
-    }
-    for h in all {
-        if h.group == at.group || !is_dragged_over(h) { continue }
-        drag_to(h, nowhere)
-        let _ = h.with_web({ mut w => w.clipboard.drag.is_over_page = false })
-    }
+    let u = what_is_under(all, x, y)
+    let at = u.at
     let how = if kind == .Over && !is_dragged_over(at) { LedDrag.Enter } else { kind }
-    if how == .Drop && !is_dragged_over(at) { let _ = lead_here(at, .Enter, on_x, on_y, modifiers, copy_clips(items), allowed) }
-    let effect = lead_here(at, how, on_x, on_y, modifiers, move items, allowed)
+    if how == .Drop && !is_dragged_over(at) { let _ = lead_here(at, .Enter, u.x, u.y, modifiers, copy_clips(items), allowed) }
+    let effect = lead_here(at, how, u.x, u.y, modifiers, move items, allowed)
+    leave_others(all, u)
     if how != .Drop { return }
     // The document that it came from hears how it ended.
     for h in all {
-        if h.group != at.group && h.with_web({ mut w => w.clipboard.drag.transfer.is_some() && w.clipboard.drag.is_led }) == .Some(true) { end_drag(h, nowhere, effect) }
+        if h != at && h.with_web({ mut w => w.clipboard.drag.transfer.is_some() && w.clipboard.drag.is_led }) == .Some(true) {
+            let p = place_from(h, x, y)
+            end_drag(h, At { x: p.0, y: p.1, ..nowhere }, effect)
+        }
     }
 }
 

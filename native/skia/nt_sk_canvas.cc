@@ -222,7 +222,7 @@ bool list_is_sound(const uint8_t *list, size_t words) {
       case kLine: if (word(p, 1) > 2 || word(p, 2) > 2) return false; break;
       case kBlend: if (word(p, 0) >= std::size(kBlends)) return false; break;
       case kSmoothing: if (word(p, 0) > 3) return false; break;
-      case kFillPath: case kClip: if (word(p, 0) > 1 || !path_is_sound(p, 1, n)) return false; break;
+      case kFillPath: case kClip: if (word(p, 0) > (op == kClip ? 3 : 1) || !path_is_sound(p, 1, n)) return false; break;
       case kStrokePath: if (!path_is_sound(p, 0, n)) return false; break;
       case kGlyphs: if ((n - kWords[op]) % 3) return false; break;
       case kFilter: if (!filter_is_sound(p, n)) return false; break;
@@ -461,7 +461,8 @@ void shape(Canvas &c, SkPaint paint, bool is_image, F draw) {
     if (s.shadows()) filtered(SkImageFilters::Compose(shadow_filter(true), s.filter), s.blend);
     return filtered(s.filter, s.blend);
   }
-  if (whole(s.blend)) {
+  // An image and its shadow are one drawing only in the usual mode.
+  if (whole(s.blend) || (s.shadows() && is_image && s.blend != SkBlendMode::kSrcOver && s.blend != SkBlendMode::kSrc)) {
     if (s.shadows()) filtered(shadow_filter(true), s.blend);
     SkPaint layer;
     layer.setBlendMode(s.blend);
@@ -595,7 +596,9 @@ void run(Canvas &c, uint32_t op, const uint8_t *p, size_t n) {
       });
       break;
     }
-    case kClip: k.clipPath(path_at(p, 1, n, word(p, 0) ? SkPathFillType::kEvenOdd : SkPathFillType::kWinding), SkClipOp::kIntersect, true); break;
+    case kClip:  // 1 for even-odd, 2 for hard edges
+      k.clipPath(path_at(p, 1, n, word(p, 0) & 1 ? SkPathFillType::kEvenOdd : SkPathFillType::kWinding), SkClipOp::kIntersect, !(word(p, 0) & 2));
+      break;
     case kGlyphs: {  // 1 for an outline, font, size, then id x y of every glyph
       SkFont f;
       bool line = word(p, 0) != 0;

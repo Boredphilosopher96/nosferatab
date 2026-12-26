@@ -85,7 +85,7 @@ class Buffers final : public v8::ArrayBuffer::Allocator {
   }
 
  private:
-  // The most that V8's allocator gives at once, which is Chromium's limit as well, and the most for all pages.
+  // The most that V8's allocator gives at once, and the most for all pages. Chromium gives 8 GB and more.
   static constexpr size_t kMostAtOnce = (size_t(1) << 31) - (size_t(1) << 21), kMost = size_t(4) << 30;
   // V8 can't go on without these, such as the bytes of a small array that move out of its heap.
   static constexpr size_t kSmall = 64 << 10;
@@ -3697,6 +3697,17 @@ void nt_v8_tidy(nt_v8_rt *rt, int32_t fully) {
   rt->iso->MemoryPressureNotification(v8::MemoryPressureLevel::kModerate);
   rt->live = now;
 }
+// V8 starts to mark for three reasons that an embedder can give. A test's needs a flag. Memory pressure also
+// makes V8 frugal, which sets the next limit so low that a second collection follows within the next step. So
+// this is the third, a lot of external memory: V8 begins above 64 MB of it, and stops everything only above 128.
+void nt_v8_start_marking(nt_v8_rt *rt) {
+  if (!rt->iso) return;
+  v8::Isolate::Scope is(rt->iso);
+  const int64_t enough = 80 << 20;
+  rt->iso->AdjustAmountOfExternalAllocatedMemory(enough);
+  rt->iso->AdjustAmountOfExternalAllocatedMemory(-enough);
+  rt->live = heap_size(rt);
+}
 void nt_v8_set_loading(nt_v8_rt *rt, int32_t on) {
   if (rt->iso) rt->iso->SetIsLoading(on != 0);
 }
@@ -4078,6 +4089,7 @@ static void close_world(nt_v8_rt *rt, uint32_t id) {
   for (Frame *f = rt->frame; f; f = f->outer)
     if (f->world == w) nt_die("a world was closed inside one of its host calls");
   nt_inspector_world(rt, w, false);
+  uint32_t group = w->group->id;
   drop_values(rt, w);
   // Its functions can still run, for example when V8 finishes a promise of theirs.
   if (rt->last_world == w) {
@@ -4100,8 +4112,9 @@ static void close_world(nt_v8_rt *rt, uint32_t id) {
   std::erase_if(rt->modules, [&](const auto &m) { return m.second.world == id; });
   std::erase_if(w->group->imports, [&](const auto &m) { return m.world == id; });
   std::erase(w->group->worlds, w);
-  if (!--w->group->open) rt->groups.erase(w->group->id);
+  if (!--w->group->open) rt->groups.erase(group);
   rt->worlds[id].reset();
+  nt_inspector_forget(rt, group);
   rt->litter = true;
 }
 void nt_v8_world_close(nt_v8_rt *rt, uint32_t id) {

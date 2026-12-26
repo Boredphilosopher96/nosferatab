@@ -590,6 +590,7 @@ bool nt_node_of(const Value *v, nt_v8_node *);
 bool nt_is_dom_exception(Local<Value>);
 Local<Value> nt_value(nt_v8_rt *, nt_v8_val);
 void nt_inspector_world(nt_v8_rt *, World *, bool open);
+void nt_inspector_forget(nt_v8_rt *, uint32_t group);  // if it has no worlds and no sessions
 // Whether a session looks at the page.
 bool nt_inspected(const nt_v8_rt *, uint32_t group);
 void nt_inspector_free(nt_v8_rt *);
