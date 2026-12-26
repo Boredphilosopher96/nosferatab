@@ -1,0 +1,99 @@
+/// The texts of long scripts, which V8 reads outside its heap.
+namespace nt.v8
+
+const SECOND: u64 = 1_000_000_000
+
+/// A script longer than what is shared, with functions that V8 compiles only when they are called.
+fn long_script(odd: str) -> str {
+    let out = "globalThis.f = function later() { return '$odd'.length + ':' + '$odd' }\n"
+    for i in 0..1200 { out.push("function unused$i(a) { return a + $i } // $odd\n") }
+    out.push("globalThis.g = function last() {\n  throw new Error('$odd') }\n1")
+    out
+}
+
+test "a long script is the same in every encoding, also after V8's own copy has gone" {
+    provide { Native, TestSym } {
+        let (rt, other) = (open(), open())
+        // ASCII, Latin-1, two bytes, and four in UTF-8.
+        let cases: Vec<(str, u64)> = [("plain", 5), ("h\u{e9}t\u{ff}", 4), ("\u{4e2d}\u{20ac}", 2), ("\u{1F600}a", 3)]
+        for (odd, units) in cases {
+            let text = long_script(odd)
+            for r in [rt, other] {
+                provide { V8(r) } {
+                    let now = SECOND
+                    let w = nt.script.Js.open_world(host_of(PAGE), "page")
+                    // The second run finds the script compiled.
+                    for _ in 0..2 {
+                        assert eval(w, text) == "1"
+                        r.park(now)
+                        now += 2 * SECOND
+                        r.park(now)
+                        assert eval(w, "f()") == "\"$units:$odd\""
+                        assert eval(w, "String(f)") == "\"function later() { return '$odd'.length + ':' + '$odd' }\""
+                        now += 2 * SECOND
+                        r.park(now)
+                        r.park(now + 2 * SECOND)
+                        r.collect()
+                        assert eval(w, "try { g() } catch (e) { e.message + e.stack.split('\\n')[1].match(/:\\d+:\\d+/)[0] }") == "\"$odd:1212:9\""
+                    }
+                    nt.script.Js.close_world(w)
+                }
+            }
+        }
+        // One runtime goes while the other still has the same texts.
+        rt.close()
+        provide { V8(other) } {
+            let w = nt.script.Js.open_world(host_of(PAGE), "page")
+            let text = long_script("\u{4e2d}\u{20ac}")
+            assert eval(w, text) == "1" && eval(w, "f()") == "\"2:\u{4e2d}\u{20ac}\""
+            try {
+                let m = nt.script.Js.compile_module(w, "$text\nexport const got = globalThis.fromModule = f()", "https://example.test/m.js")?
+                other.park(9 * SECOND)
+                other.park(12 * SECOND)
+                let done = nt.script.Js.evaluate_module(w, m)?
+                nt.script.Js.checkpoint()
+                assert eval(w, "fromModule") == "\"2:\u{4e2d}\u{20ac}\""
+                for v in [m, done] { nt.script.Js.drop_value(v) }
+            } catch { nt.script.Exception { message, .. } => assert message == "" }
+        }
+        other.close()
+    }
+}
+
+test "V8 hears of a source map without reading it, and gets scripts whole for a driver that asks for them" {
+    provide { Native, TestSym } {
+        let map = "data:application/json;base64,${"QUJD".repeat(5000)}"
+        let text = "globalThis.h = function shown() {\n  throw new Error('\u{4e2d}') }\nh.name\n//# sourceMappingURL=$map\n"
+        for asks_first in [false, true] {
+            let rt = open()
+            provide { V8(rt) } {
+                let w = nt.script.Js.open_world(host_of(PAGE), "page")
+                let _ = ask("Runtime.enable", "")
+                if asks_first { let _ = ask("Debugger.enable", "") }
+                assert eval(w, text) == "\"shown\""
+                assert eval(w, "try { h() } catch (e) { e.message + e.stack.split('\\n')[1].match(/:\\d+:\\d+/)[0] }") == "\"\u{4e2d}:11:9\""
+                let heard = ask("Debugger.enable", "")
+                assert asks_first || heard.contains("\"sourceMapURL\":\"$map\"")
+                // A page that comes later has the whole text.
+                assert eval(w, "$text\nh.length") == "0"
+                let _ = ask("Debugger.disable", "")
+                let again = ask("Debugger.enable", "")
+                assert again.contains("\"sourceMapURL\":\"$map\"")
+                // What only looks like a source map stays what it is.
+                for (odd, value) in [("`\n//# sourceMappingURL=${"A".repeat(3000)}`.length", "3022"), ("1 //\n//# sourceMappingURL=${"A".repeat(3000)}*/ + 1", "1")] {
+                    assert eval(w, odd) == value
+                }
+            }
+            rt.close()
+        }
+    }
+}
+
+priv fn ask(method: view str, params: view str) -> str needs { nt.script.Js } {
+    nt.script.Js.inspect(PAGE, 1, std.bytes.of_str("{\"id\":7,\"method\":\"$method\",\"params\":{$params}}"))
+    let out: Vec<str> = []
+    nt.script.Js.take_inspected(1, mut out)
+    let all = ""
+    for m in out { all.push(m) }
+    all
+}
