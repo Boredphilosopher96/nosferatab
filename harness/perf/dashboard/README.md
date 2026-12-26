@@ -29,4 +29,8 @@ memory of all processes. `harness/out/dashboard` holds the pictures, the pixels 
 - `--no-worker` does the sums on the page's thread.
 - `--motion` lets charts animate. Then a step can also differ because it was seen at another moment.
 
+**What does a recording cost on it?** `node harness/perf/dashboard/film.mjs --browser out/nosferatab` runs nine steps
+over MCP, with and without a recording, and prints time, CPU time and peak memory of both. Only macOS records in
+hardware, so only its figures count. `--dpr 2` records at twice the size, and `--keep FILE` keeps the video.
+
 To look at it by hand: `npm ci && node build.mjs && node server.mjs 8123` in this folder.

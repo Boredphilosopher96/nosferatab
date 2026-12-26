@@ -1,0 +1,201 @@
+/// The threads of a lane's web workers. A worker that computes holds up neither its page nor the page's
+/// neighbors. See [[nt.script.Remote]] for what the two sides share.
+namespace nosferatab
+
+/// A page that asks for more gets an `error` event.
+priv const CREW_MAX: u64 = 64
+priv const WORKER_STACK_BYTES: u64 = 4_194_304
+/// How long a worker leaves the network to others after it was called for something that wasn't its own.
+priv const SHY_NS: u64 = 5_000_000
+priv const WORKER_BELL: u64 = 0
+priv const WORKER_NETWORK: u64 = 1
+
+linear struct Crew {
+    threads: Vec<std.sys.Thread<()>>
+    /// Workers that were told to end and have not done so yet.
+    stopping: Vec<nt.script.Remote>
+}
+
+fn Crew.new() -> Crew { Crew { threads: Vec.new_linear<std.sys.Thread<()>>(), stopping: [] } }
+
+/// Starts and stops what the last turn of the pages asked for.
+fn Crew.attend(mut c: Crew, hosts: nt.script.Hosts, net: nt.tls.Transport)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Threads, nt.v8.Native, nt.tls.Native, HostSymbol, LaneSymbol }
+{
+    for r in hosts.take_stops() { c.stopping.push(r) }
+    c.stop()
+    for seed in move hosts.take_births() {
+        c.reap()
+        if c.threads.len_linear() >= CREW_MAX {
+            nt.script.refuse_worker(move seed)
+            continue
+        }
+        let options = std.sys.Thread.Options { name: .Some("worker"), stack_bytes: .Some(WORKER_STACK_BYTES) }
+        match std.sys.Thread.spawn((move seed, net), options, { move a => worker_thread(move a) }) {
+            .Ok(t) => c.threads.push_linear(move t)
+            .Err(e) => {
+                let (seed, _) = move e.arg
+                nt.script.refuse_worker(move seed)
+            }
+        }
+    }
+}
+
+/// A script without an end would never see that it is over. One that begins just now can miss the word,
+/// so say it until the worker has ended.
+priv fn Crew.stop(mut c: Crew) needs { nt.v8.Native } {
+    if c.stopping.is_empty() { return }
+    let left: Vec<nt.script.Remote> = []
+    for r in c.stopping {
+        if r.is_over() { r.leave() } else {
+            r.reach({ token => nt.v8.Runtime.terminate_by(token) })
+            left.push(r)
+        }
+    }
+    c.stopping = move left
+}
+
+/// Lets go of threads that have ended.
+priv fn Crew.reap(mut c: Crew) {
+    let k: u64 = 0
+    while k < c.threads.len_linear() {
+        if c.threads[k].is_finished() {
+            match try c.threads.swap_remove(k) { .Ok(t) => t.join(), .Err(_) => {} }
+        } else { k += 1 }
+    }
+}
+
+/// Close all pages and attend to them first. Waits for the threads, which use the lane's connections.
+fn Crew.close(move c: Crew) needs { std.sys.Clock, nt.v8.Native } {
+    while !c.stopping.is_empty() {
+        c.stop()
+        std.sys.Clock.sleep(std.time.Duration { ns: 200_000 })
+    }
+    let Crew { threads, .. } = move c
+    Vec.drain_with(move threads) { move t => t.join() }
+}
+
+/// What a worker's thread keeps where the exported function finds it.
+priv struct Bench { hosts: nt.script.Hosts, remote: nt.script.Remote, seed: Option<nt.script.Seed>, host: Option<nt.script.Host> }
+
+priv const BENCH_KEY: std.hot.BoxKey<Bench> = std.hot.box_key<Bench>()
+
+priv fn with_bench<R>(raw: u64, f: (mut Bench) -> R from { f }) -> Option<R> {
+    match std.hot.try_box_ticket<Bench>(raw, BENCH_KEY) {
+        .Claimed(ticket) => {
+            let (lease, b) = std.hot.box_open(move ticket)
+            let r = f(mut b)
+            std.hot.box_restore(move lease, move b)
+            .Some(r)
+        }
+        .Busy => .None
+        .Invalid => .None
+    }
+}
+
+/// One turn of a worker, or its end when it is the `last` one. A failed check ends the call, as in
+/// [[context_turn]]. Answers with one of its numbers, and [[OVER]].
+@c_fn("nosferatab_worker_turn")
+pub fn worker_turn(runtime: nt.v8.Runtime, net: nt.tls.Transport, client: u32, bench: u64, last: u32) -> u64 {
+    provide { std.sys.Host, nt.skia.Native, nt.skia.Skia, nt.shape.Native, nt.shape.System, nt.v8.Native, nt.tls.Native } {
+        provide { nt.v8.V8(runtime), nt.tls.Curl(net, client) } { turn_bench(bench, last != 0) }
+    }
+}
+
+/// The worker has ended.
+priv const OVER: u64 = 3
+priv const WORKER_FAILED: u64 = 0
+priv const WORKER_RAN: u64 = 1
+priv const WORKER_IDLE: u64 = 2
+
+priv fn turn_bench(raw: u64, last: bool) -> u64 needs { std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.script.Js, nt.text.Shaper, nt.paint.Raster } {
+    let got = with_bench(raw) { mut b =>
+        if last {
+            if b.host is .Some(h) {
+                h.close_pictures()
+                h.close()
+            }
+            b.host = .None
+            return OVER
+        }
+        if std.mem.replace(mut b.seed, .None) is .Some(seed) {
+            // Chromium lets workers compute for as long as they like.
+            nt.script.Js.limit(0)
+            b.host = .Some(nt.script.open_remote(move seed, b.hosts))
+        }
+        let .Some(h) = b.host else { return OVER }
+        match nt.script.turn_remote(h, b.remote) {
+            .Ran => WORKER_RAN
+            .Wait { left } => match left { .Some(ns) => std.num.max(ns, OVER + 1), .None => WORKER_IDLE }
+            .Over => OVER
+        }
+    }
+    got ?? WORKER_FAILED
+}
+
+priv fn worker_thread(move from: (nt.script.Seed, nt.tls.Transport))
+    needs { std.os.Libc, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Threads, nt.v8.Native, nt.tls.Native, HostSymbol, LaneSymbol }
+{
+    let (seed, net) = move from
+    let remote = seed.remote
+    let client = seed.fetcher.1
+    let s = Scripting.open()
+    s.hosts.set_fetcher(seed.fetcher)
+    let bench = std.hot.box_new(Bench { hosts: s.hosts, remote, seed: .Some(move seed), host: .None })
+    let done: Result<(), std.sys.IoError> = try run_worker(s, net, client, bench, remote)
+    if done is .Err(e) { std.sys.Stdio.eprintln("nosferatab: a web worker ended early: $e") }
+    let _ = LaneSymbol.worker_turn(s.runtime, net, client, bench, 1)
+    let _ = std.hot.try_box_drop<Bench>(bench)
+    remote.finish()
+    s.close()
+}
+
+priv fn run_worker(s: Scripting, net: nt.tls.Transport, client: u32, bench: u64, remote: nt.script.Remote)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Poll, std.sys.Stdio, nt.v8.Native, nt.tls.Native, LaneSymbol } fails { std.sys.IoError }
+{
+    let bell = std.sys.Poll.open()?
+    let first = bell.waker(std.sys.Token { raw: WORKER_BELL })?
+    let second = first.share()
+    let caller = nt.net.Caller.open(move first, move second)
+    defer caller.close()
+    s.hosts.set_caller(caller)
+    let network = net.wake_fd()
+    let hears_network = false
+    let is_shy = false
+    let is_tidy = false
+    let ready: Vec<std.sys.PollEvent> = []
+    if remote.begin(caller, s.runtime.token()) {
+        while true {
+            let did = LaneSymbol.worker_turn(s.runtime, net, client, bench, 0)
+            if did == WORKER_RAN {
+                is_shy = false
+                is_tidy = false
+                continue
+            }
+            if did == OVER { break }
+            if did == WORKER_FAILED {
+                remote.crash(why())
+                break
+            }
+            // The lane takes answers from the network for its workers, unless it is at work itself. The
+            // descriptor also speaks for other pages, whose answers would call again and again.
+            let wants_network = remote.is_online() && !is_shy
+            if wants_network != hears_network && network >= 0 {
+                if wants_network { std.sys.Poll.register(mut bell, network, std.sys.Token { raw: WORKER_NETWORK }, std.sys.Interest.of(.Readable))? } else { std.sys.Poll.deregister(mut bell, network)? }
+                hears_network = wants_network
+            }
+            let left: Option<u64> = if did == WORKER_IDLE { .None } else { .Some(did) }
+            if is_shy { left = .Some(std.num.min(left ?? SHY_NS, SHY_NS)) }
+            let sleeps_long = !is_tidy && (left ?? QUIET_NS) >= QUIET_NS
+            if sleeps_long { left = .Some(QUIET_NS) }
+            ready.clear()
+            let n = std.sys.Poll.wait(mut bell, mut ready, left)?
+            if sleeps_long && n == 0 {
+                s.runtime.collect()
+                is_tidy = true
+            }
+            is_shy = ready.any({ e => e.token.raw == WORKER_NETWORK })
+        }
+    }
+    let _ = try std.sys.Poll.close(mut bell)
+}

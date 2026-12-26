@@ -69,6 +69,8 @@ enum { NT_V8_VALUE_NONE, NT_V8_VALUE_BOOL, NT_V8_VALUE_NUMBER, NT_V8_VALUE_TEXT 
 typedef int32_t (*nt_v8_host)(const nt_v8_call *call, const nt_v8_arg *args, size_t argc, const uint8_t *text, size_t text_len);
 
 typedef struct { uint64_t used, committed, external; } nt_v8_heap;
+/* A garbage collection that stopped the script. Began and ended so many ns ago; used bytes before and after. */
+typedef struct { uint64_t began, ended, before, after; uint32_t major, pad; } nt_v8_collection;
 /* `value` is what was thrown; the reader drops it. */
 typedef struct {
   nt_v8_val value;
@@ -93,6 +95,8 @@ NT_API void nt_v8_rt_free(nt_v8_rt *);
 NT_API void nt_v8_set_user(nt_v8_rt *, uint64_t user);
 /* Runs up to `max` of V8's own foreground tasks and returns how many ran. */
 NT_API int32_t nt_v8_pump(nt_v8_rt *, int32_t max);
+// The same for one task, but never waits for threads that still work.
+NT_API int32_t nt_v8_run_task(nt_v8_rt *);
 /* Stops the running script from any thread. It fails with "execution was terminated". */
 NT_API void nt_v8_terminate(nt_v8_rt *);
 /* A script that runs for longer than this without a pause is stopped, and the page reads of it from
@@ -105,7 +109,13 @@ NT_API int64_t nt_v8_take_broken(nt_v8_rt *);
 NT_API void nt_v8_collect(nt_v8_rt *);
 /* Bytes outside of V8 that go when wrappers do, more or fewer than before. V8 collects sooner. */
 NT_API void nt_v8_weigh(nt_v8_rt *, int64_t bytes);
+// Collects if the heap is large and has grown by half since the last full collection.
+NT_API void nt_v8_tidy(nt_v8_rt *);
 NT_API void nt_v8_heap_stats(nt_v8_rt *, nt_v8_heap *out);
+/* Takes the oldest garbage collection that nobody took yet. Returns 0 if there is none. */
+NT_API int32_t nt_v8_take_collection(nt_v8_rt *, nt_v8_collection *out);
+/* The bytes that the whole process has from malloc now, V8's heap not included. Slow: for tests. */
+NT_API uint64_t nt_v8_malloced(void);
 NT_API void nt_v8_error(nt_v8_rt *, nt_v8_failure *out);
 /* Who made the current host call: the name of the member, the innermost place in a script, and the
  * nearest caller in another file, if any. Walks the stack, so ask only when it matters. Returns 0 outside of a call. */

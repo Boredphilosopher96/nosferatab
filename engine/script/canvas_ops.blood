@@ -460,7 +460,15 @@ priv fn new_gradient(mut p: nt.page.Page, c: Call, args: [Arg]) needs { Js } {
 
 /// What `drawImage` and `createPattern` can take.
 @derive(Copy)
-priv struct Source { image: nt.base.ImageId, width: f64, height: f64, is_canvas: bool }
+priv struct Source {
+    image: nt.base.ImageId
+    width: f64
+    height: f64
+    /// Its row, if it is a canvas.
+    canvas: Option<u64>
+    /// Whether a script can change or close it before anyone looks at what it was drawn on.
+    can_change: bool
+}
 
 /// `None` when there is nothing to draw, or after throwing.
 priv fn source_of(mut p: nt.page.Page, c: Call, a: Arg) -> Option<Source> needs { Js, nt.paint.Raster } {
@@ -470,8 +478,7 @@ priv fn source_of(mut p: nt.page.Page, c: Call, a: Arg) -> Option<Source> needs 
             Js.throw_dom("InvalidStateError", "The image source is detached")
             return .None
         }
-        // A script can close it before anyone looks at the canvas.
-        return .Some(Source { image, width: width.to_f64(), height: height.to_f64(), is_canvas: true })
+        return .Some(Source { image, width: width.to_f64(), height: height.to_f64(), canvas: .None, can_change: true })
     }
     let node = canvas_node(p, c, a)
     if node.is_none() && arg_is(a, OFFSCREEN_CANVAS) {
@@ -487,7 +494,7 @@ priv fn source_of(mut p: nt.page.Page, c: Call, a: Arg) -> Option<Source> needs 
         let .Some(i) = p.canvases.find(node) else { return .None }
         let image = p.draw_canvas(i)
         if image == nt.canvas.NO_IMAGE { return .None }
-        return .Some(Source { image, width: width.to_f64(), height: height.to_f64(), is_canvas: true })
+        return .Some(Source { image, width: width.to_f64(), height: height.to_f64(), canvas: .Some(i), can_change: true })
     }
     if !node.is_none() && p.doc.node(node).name == nt.base.names.IMG {
         let .Some(shown) = p.images.shown(p.doc.handle(node)) else { return .None }
@@ -499,7 +506,7 @@ priv fn source_of(mut p: nt.page.Page, c: Call, a: Arg) -> Option<Source> needs 
         if image.state != .Ready { return .None }
         let (width, height) = image.info.natural()
         p.send_images()
-        return .Some(Source { image: p.images.id(shown.row), width: width.to_f64(), height: height.to_f64(), is_canvas: false })
+        return .Some(Source { image: p.images.id(shown.row), width: width.to_f64(), height: height.to_f64(), canvas: .None, can_change: false })
     }
     Js.throw_type("The provided value is not of type '(CSSImageValue or HTMLCanvasElement or HTMLImageElement or HTMLVideoElement or ImageBitmap or OffscreenCanvas or SVGImageElement or VideoFrame)'.")
     .None
@@ -534,8 +541,15 @@ priv fn draw_image(mut p: nt.page.Page, c: Call, i: u64, args: [Arg]) needs { Js
         (whole, [num(args, 1), num(args, 2), num(args, 3), num(args, 4)])
     } else { (whole, [num(args, 1), num(args, 2), s.width, s.height]) }
     let _ = p.canvases.with(i, { mut x => x.image(s.image, (s.width, s.height), from, to) })
-    // The other canvas can change before this one is looked at.
-    if s.is_canvas { let _ = p.draw_canvas(i) }
+    if p.canvases.keep_words && s.canvas != .Some(i) {
+        // A picture hides what is below. Most canvases that are drawn on others are layers one can see through.
+        let words: Vec<nt.canvas.Words> = match s.canvas { .Some(k) => p.canvases.with(k, { mut x => x.words.clone() }) ?? [], .None => [] }
+        let _ = p.canvases.with(i) { mut x =>
+            if s.canvas.is_none() && x.hides(nt.canvas.FILL) { x.forget_rect(to[0], to[1], to[2], to[3]) }
+            x.copy_words(words, from, to)
+        }
+    }
+    if s.can_change { let _ = p.draw_canvas(i) }
 }
 
 // Paths
@@ -587,7 +601,12 @@ priv fn paint_path(mut p: nt.page.Page, c: Call, i: u64, args: [Arg], text: view
         CTX_FILL | CTX_CLIP => {
             let even_odd = arg_text(args, next, text) == "evenodd"
             if c.op == CTX_FILL { p.canvases.send_paint(i, nt.canvas.FILL) }
-            let _ = p.canvases.with(i, { mut x => if c.op == CTX_FILL { x.fill(path, even_odd) } else { x.clip(path, even_odd) } })
+            let _ = p.canvases.with(i, { mut x => if c.op == CTX_FILL { x.fill(path, even_odd)
+                if !x.words.is_empty() && x.hides(nt.canvas.FILL) {
+                    let words = x.path_or(path)
+                    x.forget_words({ u, v => nt.paint.Raster.is_inside(words, even_odd, u.to_f32(), v.to_f32()) })
+                }
+            } else { x.clip(path, even_odd) } })
             return
         }
         _ => { }
@@ -836,6 +855,8 @@ priv fn text_line_2d(mut p: nt.page.Page, i: u64, op: u32, args: [Arg], line: vi
             for r in work.runs[at].runs { ox += r.width.to_f64() }
         }
         if squeeze { k.list.matrix(before) }
+        // Half the height of small letters above the baseline.
+        k.note_words(line, which, x - left, y + shift - size * 0.3, if squeeze { most } else { width })
     }
 }
 
@@ -1143,8 +1164,7 @@ pub fn Host.close_pictures(h: Host) needs { Js, nt.paint.Raster } {
     close_workers(h)
     let images = with_objects(h.objects, { mut o => o.take_images() }) ?? []
     if h.with_web({ mut w => w.inbox }) is .Some(b) {
-        for f in b.take_frames() { images.push(f.image) }
-        for image in b.take_spare() { images.push(image) }
+        for image in b.end_frames() { images.push(image) }
     }
     for image in images { if image != nt.canvas.NO_IMAGE { nt.paint.Raster.close_canvas(image) } }
     let _ = h.page.with({ mut p => p.close_images() })
@@ -1154,8 +1174,7 @@ pub fn Host.close_pictures(h: Host) needs { Js, nt.paint.Raster } {
 priv fn inherit_bitmaps(h: Host, worker: Host) {
     let images = with_objects(worker.objects, { mut o => o.take_images() }) ?? []
     if worker.with_web({ mut w => w.inbox }) is .Some(b) {
-        for f in b.take_frames() { images.push(f.image) }
-        for image in b.take_spare() { images.push(image) }
+        for image in b.end_frames() { images.push(image) }
     }
     let own = worker.page.with({ mut p =>
         p.canvases.drop_all()

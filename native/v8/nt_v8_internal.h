@@ -212,7 +212,20 @@ struct Watch {
   bool stopped = false;
 };
 
+// A long script, whose compiled code outlives a full collection. V8's own cache doesn't.
+struct Known {
+  v8::Global<v8::String> source;
+  // While its page is open:
+  uint32_t world;
+  v8::Global<v8::UnboundScript> script;
+  v8::Global<v8::UnboundModuleScript> module;
+  bool module_code;
+  // Afterwards:
+  std::unique_ptr<v8::ScriptCompiler::CachedData> code;
+};
+
 struct nt_v8_rt {
+  std::deque<Known> known;     // the most recent last
   Watch watch;
   v8::Isolate *iso = nullptr;  // starts with the first operation that needs it
   uint64_t heap_limit = 0;
@@ -255,6 +268,8 @@ struct nt_v8_rt {
   Place places[2];  // what nt_v8_caller and nt_v8_site_of lent
   Inspector *inspector = nullptr;
   nt_v8_pause pause = nullptr;
+  std::deque<nt_v8_collection> collections;  // not taken yet, with times of steady_ns
+  nt_v8_collection collecting = {};
   Waiting waiting;
 };
 void nt_send_waiting(nt_v8_rt *);
@@ -264,7 +279,7 @@ void nt_watch_wake();
 void nt_watch_add(nt_v8_rt *);
 void nt_watch_remove(nt_v8_rt *);
 // Tells the page whose script runs that it is about to be stopped.
-void nt_report_stop(nt_v8_rt *, uint32_t ms);
+void nt_report_stop(nt_v8_rt *, uint32_t ms, const char *text);
 // Starts V8 for a runtime that has only noted its worlds so far.
 void nt_wake(nt_v8_rt *);
 inline v8::Isolate *nt_awake(nt_v8_rt *rt) {
