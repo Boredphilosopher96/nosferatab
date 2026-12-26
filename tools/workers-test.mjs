@@ -30,6 +30,8 @@ const files = {
   '/outer.js': 'const w = new Worker("/fetch.js", { name: "inner" }); w.onmessage = (e) => postMessage("outer " + e.data)',
   '/throw.js': 'setTimeout(() => { throw new Error("oops") }, 5)',
   '/close.js': 'postMessage("bye"); close()',
+  '/log.js': 'console.log("up", self.name); postMessage("up"); onmessage = (e) => { console.warn("got", e.data); throw new Error("no") }',
+  '/logs.js': 'const w = new Worker("/log.js", { name: "in" }); w.onerror = (e) => e.preventDefault(); w.postMessage(1); console.log("out")',
   '/timer.js': 'let n = 0; const i = setInterval(() => { if (++n === 5) { clearInterval(i); postMessage("five") } }, 5)',
 }
 const server = http.createServer((request, response) => {
@@ -58,12 +60,18 @@ const ended = new Promise((done) => child.on('exit', (code, signal) => {
 let last = 0
 let rest = ''
 const waiting = new Map()
+/** By session: what came for it. Workers have sessions of their own, below that of their maker. */
+const heard = new Map()
 child.stdio[4].on('data', (d) => {
   const parts = (rest + d).split('\0')
   rest = parts.pop()
   for (const text of parts) {
     const m = JSON.parse(text)
-    if (!m.id) continue
+    if (!m.id) {
+      if (!heard.has(m.sessionId)) heard.set(m.sessionId, [])
+      heard.get(m.sessionId).push(m)
+      continue
+    }
     waiting.get(m.id)(m)
     waiting.delete(m.id)
   }
@@ -110,6 +118,56 @@ assert.equal(await run(`(async () => {
   w.postMessage(bytes.buffer, [bytes.buffer])
   return [sum, await back, bytes.length].join()
 })()`), '19900,7,0')
+// Blobs cross as copies, and an address made on one side works on the other.
+assert.equal(await run(`(async () => {
+  const w = new Worker(URL.createObjectURL(new Blob([\`onmessage = async ({ data: { file, url } }) => {
+    const text = await file.text() + await (await fetch(url)).text()
+    postMessage({ blob: new Blob([text, file.name]), url: URL.createObjectURL(new Blob(['theirs'])) })
+  }\`])))
+  const back = new Promise((done) => w.onmessage = (e) => done(e.data))
+  w.postMessage({ file: new File(['x'.repeat(2e6)], 'a.txt'), url: URL.createObjectURL(new Blob(['ours'])) })
+  const { blob, url } = await back
+  return [blob instanceof Blob, blob.size, await blob.slice(-9).text(), await (await fetch(url)).text()].join()
+})()`), 'true,2000009,oursa.txt,theirs')
+
+// A driver gets a session for each worker before the worker's script runs, as Playwright asks for it.
+{
+  const auto = { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }
+  const until = async (test) => { while (!test()) await new Promise((done) => setTimeout(done, 5)); return test() }
+  const page = await open()
+  const all = (name, id) => (heard.get(id) ?? []).filter((m) => m.method === name).map((m) => m.params)
+  /** Waits for a worker with this address below a session, and begins to listen. */
+  const attach = async (parent, url, nth = 0) => {
+    const { sessionId, targetInfo, waitingForDebugger } = await until(() => all('Target.attachedToTarget', parent).filter((p) => p.targetInfo.url === base + url)[nth])
+    assert(targetInfo.type === 'worker' && waitingForDebugger)
+    await ask('Runtime.enable', {}, sessionId)
+    await ask('Target.setAutoAttach', auto, sessionId)
+    assert.equal(all('Runtime.consoleAPICalled', sessionId).length, 0)
+    await ask('Runtime.runIfWaitingForDebugger', {}, sessionId)
+    return sessionId
+  }
+  const logged = (id) => all('Runtime.consoleAPICalled', id).map((p) => `${p.type} ${p.args.map((a) => a.value).join(' ')} ${p.stackTrace.callFrames[0].url.slice(base.length)}`)
+  await ask('Target.setAutoAttach', auto, page.session)
+  await evaluate(page.session, 'go("/logs.js"); 0')
+  const outer = await attach(page.session, '/logs.js')
+  const inner = await attach(outer, '/log.js')
+  const [thrown] = await until(() => all('Runtime.exceptionThrown', inner).length && all('Runtime.exceptionThrown', inner))
+  assert.match(thrown.exceptionDetails.text, /Error: no/)
+  assert.ok(thrown.exceptionDetails.url.endsWith('/log.js'))
+  assert.deepEqual([logged(outer), logged(inner), logged(page.session)], [['log out /logs.js'], ['log up in /log.js', 'warning got 1 /log.js'], []])
+  assert.equal(await evaluate(inner, 'new Promise((done) => setTimeout(() => done(name), 5))'), 'in')
+  await until(() => all('Inspector.workerScriptLoaded', inner).length)
+  // The end of a worker ends the sessions of those that it made.
+  await evaluate(page.session, 'w.terminate()')
+  await until(() => all('Target.detachedFromTarget', page.session).some((p) => p.sessionId === outer))
+  await until(() => all('Target.detachedFromTarget', outer).some((p) => p.sessionId === inner))
+  // One that waits for its driver goes on when the driver no longer cares, and one can end while it waits.
+  await evaluate(page.session, 'window.first = go("/log.js"); go("/log.js"); w.terminate(); 0')
+  await until(() => all('Target.attachedToTarget', page.session).length >= 2)
+  await ask('Target.setAutoAttach', { ...auto, autoAttach: false }, page.session)
+  assert.equal(await evaluate(page.session, 'first'), 'up')
+  await page.close()
+}
 
 const kinds = ['go("/loop.js")', 'go("/fetch.js"); 0', 'go("/busy.js").then(() => { w.postMessage(20); return 0 })', 'go("/outer.js"); 0', 'go("/imports.js")', 'new Worker("/echo.js"); 0', 'go("/module.js", { type: "module" }); 0']
 let pages = 0

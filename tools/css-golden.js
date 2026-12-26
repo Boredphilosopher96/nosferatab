@@ -2,14 +2,14 @@
 // the shorthands there and in tools/css-joined.txt. Writes the answers to
 // engine/css/golden_table.blood, which the tests compare with. Needs Playwright with Chromium.
 //   node tools/css-golden.js
-const { chromium } = require("playwright");
+const { launch } = require('./pinned.js');
 const fs = require("fs");
 
 const linesOf = file => fs.readFileSync(file, "utf8").split("\n").filter(l => l && l[0] != "#");
 const cases = linesOf("tools/css-golden.txt"), joined = linesOf("tools/css-joined.txt");
 
 (async () => {
-  const browser = await chromium.launch();
+  const browser = await launch();
   const page = await browser.newPage();
   await page.setContent("<!doctype html><div id=a>");
   const lines = await page.evaluate(cases => cases.map(c => {

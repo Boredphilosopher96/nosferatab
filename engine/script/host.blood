@@ -126,8 +126,7 @@ pub const FUNCTION: u32 = 7
 
 pub fn Arg.undefined() -> Arg { Arg { kind: UNDEFINED, at: 0, len: 0, pad: 0, number: 0.0, handle: 0 } }
 
-/// The operation that carries calls which waited: for each a head, then its arguments. The head is
-/// `this`, with the number of arguments in `pad` and the operation in `handle`.
+/// The operation that carries calls which waited, in the form of [[Waited]].
 pub const WAITING_CALLS: u32 = 0xffff_ffff
 
 /// Whether an operation waits for the network, so that its call needs the page's real fetcher.
@@ -165,16 +164,20 @@ pub fn connected_call(c: Call, args: [Arg], text: view str) needs { Js, std.sys.
     let old: Option<(nt.base.NodeRef, nt.dom.Selection)> = if selecting { script_selection(c) } else { .None }
     let impact = Impact.Nothing
     let pieces: u64 = 0
+    let loads = false
     let has_more = c.host.page.with() { mut p =>
         let was = before(p)
+        let marks = p.marked_images()
         pieces = p.pieces()
         let has_more = if c.op == ATTACH_SHADOW { attach_shadow(mut p, c, flags) } else { dom_call(mut p, c, args, text) }
         impact = was.impact(p)
+        loads = p.marked_images() != marks && c.this.kind == NODE && is_image_alone(p, c)
         // What is left can run scripts that change the tree.
         if !has_more { Js.lend_tree(p.doc) }
         has_more
     }
     blame(c.host, impact, pieces, arg_text(args, 0, text))
+    if loads { hold_image(c) }
     if selecting { script_moved_selection(c, old) }
     if c.op == SELECT_TEXT { focus_selected(c) }
     match has_more {
@@ -191,11 +194,65 @@ priv fn waiting_calls(c: Call, args: [Arg], text: view str) needs { Js, nt.text.
         while at < args.len() {
             at = recorded_calls(mut p, c, args, at, text)
             if at >= args.len() { break }
-            let end = at + 1 + args[at].pad.to_u64()
-            canvas_call(mut p, Call { op: args[at].handle.to_u32(), this: args[at], ..c }, args[at + 1..end], text)
-            at = end
+            let w = Waited.at(args, at)
+            let all = w.args(args)
+            canvas_call(mut p, Call { op: w.op, this: w.this, ..c }, all[0..w.count], text)
+            at = w.next
         }
     }
+}
+
+/// One of the calls that waited. It takes one record, and one more for every four values after its
+/// second. The first holds the operation in `kind`, `this` in `at` and `len`, and in `pad` how many values
+/// there are and from bit 8 on the kind of each. The values are 8 bytes each, from `number` of the first
+/// record on. A text is `at | len << 32`, and the others are numbers.
+@derive(Copy)
+struct Waited { op: u32, this: Arg, count: u64, kinds: u32, from: u64, next: u64 }
+
+/// The most values of a call that waits.
+const WAITED: u64 = 12
+
+fn Waited.at(records: [Arg], at: u64) -> Waited {
+    let r = records[at]
+    let count = (r.pad & 255).to_u64()
+    let more = if count > 2 { (count + 1) / 4 } else { 0u64 }
+    Waited { op: r.kind, this: Arg { kind: OBJECT, at: r.at, len: r.len, ..Arg.undefined() }, count, kinds: r.pad >> 8, from: at, next: at + 1 + more }
+}
+
+/// The values, with 0 for those that are not there.
+fn Waited.numbers(w: Waited, records: [Arg]) -> [f64; 12] {
+    let v: [f64; 12] = [0.0; 12]
+    v[0] = records[w.from].number
+    v[1] = std.f64.from_bits(records[w.from].handle)
+    let k: u64 = 2
+    for at in w.from + 1..w.next {
+        if k + 3 >= WAITED + 2 { break }
+        let r = records[at]
+        v[k] = std.f64.from_bits(r.kind.to_u64() | r.at.to_u64() << 32)
+        v[k + 1] = std.f64.from_bits(r.len.to_u64() | r.pad.to_u64() << 32)
+        if k + 3 < WAITED {
+            v[k + 2] = r.number
+            v[k + 3] = std.f64.from_bits(r.handle)
+        }
+        k += 4
+    }
+    v
+}
+
+/// The same as the arguments of a call that did not wait.
+fn Waited.args(w: Waited, records: [Arg]) -> [Arg; 12] {
+    let v = w.numbers(records)
+    let all: [Arg; 12] = [Arg.undefined(); 12]
+    for i in 0..std.num.min(w.count, WAITED) {
+        let bits = v[i].to_bits()
+        all[i] = match w.kinds >> (2 * i).to_u32() & 3 {
+            0 => Arg.undefined()
+            1 => Arg { kind: BOOL, number: v[i], ..Arg.undefined() }
+            2 => Arg { kind: NUMBER, number: v[i], ..Arg.undefined() }
+            _ => Arg { kind: TEXT, at: (bits & 0xffff_ffff).to_u32(), len: (bits >> 32).to_u32(), ..Arg.undefined() }
+        }
+    }
+    all
 }
 
 /// Runs one DOM operation and says whether it left something to do once the page is back.
