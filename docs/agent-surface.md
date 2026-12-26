@@ -47,7 +47,7 @@ turns it off.
 | Tool | Answer |
 |---|---|
 | `open` | Title, address, an outline of the page, and what went wrong: status, console errors, failed requests |
-| `act` | Clicks, hovers, fills, key presses, scrolls and waits, several in one call. Waits until each target can be used, as Playwright does, and then until the page has reacted. Answers what changed |
+| `act` | Clicks, hovers, drags, fills, key presses, scrolls and waits, several in one call. Waits until each target can be used, as Playwright does, and then until the page has reacted. Answers what changed |
 | `snapshot` | The accessibility tree as an indented outline with references such as `e12`, of the page or one element, or only what `find` finds in it, for a heading with its section |
 | `screenshot` | A PNG of the viewport, page or one element, with the list of gaps if there are any |
 | `style` | Computed values, and for each the winning rule with file and line, and the rules it beat |

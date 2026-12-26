@@ -2693,7 +2693,7 @@ void nt_v8_snapshot(nt_v8_rt *rt, uint32_t id, nt_v8_text *o) {
   World *w = nt_world(rt, id);
   v8::SnapshotCreator *recorder = rt->recorder;
   if (!recorder || !rt->iso) nt_die("nothing was recorded");
-  for (Wrapper *n : w->nodes)
+  for (uint32_t n : w->nodes)
     if (n) nt_die("a node can't go into a snapshot");
   if (!w->objects.empty()) nt_die("an object can't go into a snapshot");
   nt_inspector_free(rt);
@@ -3139,9 +3139,12 @@ static Group *calling_group(nt_v8_rt *rt) {
   if (!rt->frame) nt_die("a tree moved outside of a host call");
   return rt->frame->world->group;
 }
-void nt_v8_tree_joined(nt_v8_rt *rt, nt_v8_node top, nt_v8_node root, uint32_t root_iface) {
-  v8::HandleScope hs(rt->iso);
-  for (World *w : calling_group(rt)->worlds) {
+void nt_v8_tree_joined(nt_v8_rt *rt, int64_t group, nt_v8_node top, nt_v8_node root, uint32_t root_iface) {
+  Group *g = group < 0 ? calling_group(rt) : group_at(rt, uint32_t(group));
+  if (!g) return;
+  Enter e(rt);
+  for (World *w : g->worlds) {
+    v8::HandleScope hs(rt->iso);
     Wrapper *moved = wrapper_at(w, top);
     if (!moved) continue;
     Wrapper *to = wrapper_at(w, root);

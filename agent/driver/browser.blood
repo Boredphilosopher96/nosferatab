@@ -34,6 +34,8 @@ priv struct Tab {
     url: nt.net.Url
     /// The [[nt.dom.Doc.version]] that a driver has seen and wants to hear of changes to.
     watched: Option<u64>
+    /// The session that gets what the mouse drags, or 0.
+    drags_to: u32
     console: Console
     workers: TabWorkers
     /// The numbers of its documents in the network session, oldest first.
@@ -65,7 +67,7 @@ priv struct Tab {
 fn Tab.new(id: u32, host: nt.script.Host, window: u32, owner: u32) -> Tab {
     Tab {
         id, host, document: 0, last_document: 0, followed: 0, reported: 0, openings: 0, worlds: [], scripts: [], past: Past.new(), workers: TabWorkers.new(), url: nt.net.Url.blank(), loading: .None, asking: .None, error: "", saved: false
-        given_up: 0, extended: false, online_since: 0, watched: .None, console: Console.new(), owners: [owner], profile: .None, window, held: false, parcel: .None
+        given_up: 0, extended: false, online_since: 0, watched: .None, drags_to: 0, console: Console.new(), owners: [owner], profile: .None, window, held: false, parcel: .None
     }
 }
 
@@ -866,8 +868,9 @@ priv fn execute(mut b: Browser, page: u32, command: nt.proto.Command, mut blob: 
         nt.script.finish_motion(h)
         return .Later { within_ms: FRAME_MS }
     }
+    if command is .Mouse { .. } | .Touch { .. } | .DragInput { .. } { nt.script.catch_up_drag(h) }
     // What a driver does to a page can keep it as busy as its own tasks.
-    let is_action = command is .Inspect { .. } | .Mouse { .. } | .Touch { .. } | .Key { .. } | .InsertText { .. } | .Paste { .. } | .Emulate { .. }
+    let is_action = command is .Inspect { .. } | .Mouse { .. } | .Touch { .. } | .Key { .. } | .InsertText { .. } | .DragInput { .. } | .Emulate { .. } | .Paste { .. }
     let task: Option<nt.script.Task> = if is_action { .Some(nt.script.begin_task(h)) } else { .None }
     let answer: nt.proto.Answer = match command {
         .Screenshot { path, full_page, target, max_pixels } => screenshot(mut b, i, path, full_page, target, max_pixels, mut blob)?
@@ -959,6 +962,7 @@ priv fn execute(mut b: Browser, page: u32, command: nt.proto.Command, mut blob: 
         }
         .Detach { session } => {
             b.outbox.drop_session(session)
+            if b.tabs[i].drags_to == session { b.tabs[i].drags_to = 0 }
             nt.script.Js.close_session(session)
             .Done
         }
@@ -1005,24 +1009,49 @@ priv fn execute(mut b: Browser, page: u32, command: nt.proto.Command, mut blob: 
             .Done
         }
         .Touch { kind, points, modifiers } => {
-            touch(h, kind, points, modifiers)?
-            .Done
-        }
-        .Mouse { kind, x: on_x, y: on_y, button, count, modifiers, dx, dy } => {
             // From the screen to the window.
             let pan = h.page.with({ mut p => p.pan() }) ?? (0.0, 0.0)
+            let how: nt.script.TouchKind = match kind { .Start => .Start, .Move => .Move, .End => .End, .Cancel => .Cancel }
+            let fingers = [nt.script.TouchPoint { id: t.id, x: t.x + pan.0, y: t.y + pan.1, radius_x: t.radius_x, radius_y: t.radius_y, force: t.force, angle: t.angle } for t in points]
+            if !nt.script.touch(h, how, fingers, modifiers) { fail failure("no_touch", "Must send a TouchStart first to start a new touch.", "") }
+            .Done
+        }
+        .TouchScreen { points } => {
+            let _ = h.page.with({ mut p => p.set_touches(points) })
+            .Done
+        }
+        .Mouse { kind, x: on_x, y: on_y, button, count, modifiers, dx, dy, is_pen } => {
+            let pan = h.page.with({ mut p => p.pan() }) ?? (0.0, 0.0)
             let (x, y) = (on_x + pan.0, on_y + pan.1)
+            let session = b.tabs[i].drags_to
+            nt.script.hand_over_drags(h, session != 0)
             match kind {
-                .Move => nt.script.mouse(h, nt.script.Mouse { kind: .Move, x, y, button: button_number(button), clicks: count, modifiers })
-                .Down => nt.script.mouse(h, nt.script.Mouse { kind: .Down, x, y, button: button_number(button), clicks: count, modifiers })
-                .Up => nt.script.mouse(h, nt.script.Mouse { kind: .Up, x, y, button: button_number(button), clicks: count, modifiers })
+                .Move => nt.script.mouse(h, nt.script.Mouse { kind: .Move, x, y, button: button_number(button), clicks: count, modifiers, is_pen })
+                .Down => nt.script.mouse(h, nt.script.Mouse { kind: .Down, x, y, button: button_number(button), clicks: count, modifiers, is_pen })
+                .Up => nt.script.mouse(h, nt.script.Mouse { kind: .Up, x, y, button: button_number(button), clicks: count, modifiers, is_pen })
                 .Wheel => nt.script.wheel(h, nt.script.Wheel { x, y, dx, dy, modifiers })
+            }
+            if nt.script.take_handed(h) is .Some(d) {
+                let items = [nt.proto.DragItem { kind: k.kind.clone(), text: k.text.clone(), title: k.title.clone(), base: k.base.clone() } for k in d.items]
+                b.tell(page, .DragStarted { session, items: move items, allowed: d.allowed })
             }
             .Done
         }
         .Key { kind, key, code, text, key_code, location, modifiers, repeats } => {
             let how: nt.script.KeyKind = match kind { .Down => .Down, .RawDown => .RawDown, .Up => .Up, .Char => .Char }
             nt.script.key(h, nt.script.Key { kind: how, key: key.clone(), code: code.clone(), key_code, location, text: text.clone(), modifiers, repeats })
+            .Done
+        }
+        .InterceptDrags { session, on } => {
+            b.tabs[i].drags_to = if on { session } else if b.tabs[i].drags_to == session { 0 } else { b.tabs[i].drags_to }
+            .Done
+        }
+        .DragInput { kind, x: on_x, y: on_y, items, allowed, modifiers } => {
+            let pan = h.page.with({ mut p => p.pan() }) ?? (0.0, 0.0)
+            let (x, y) = (on_x + pan.0, on_y + pan.1)
+            let how: nt.script.LedDrag = match kind { .Enter => .Enter, .Over => .Over, .Drop => .Drop, .Cancel => .Cancel }
+            let clips = [nt.script.Clip { kind: k.kind.clone(), text: k.text.clone() } for k in items]
+            nt.script.lead_drag(h, how, x, y, modifiers, move clips, allowed)
             .Done
         }
         .InsertText { text } => {

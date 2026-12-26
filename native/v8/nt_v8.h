@@ -237,9 +237,9 @@ NT_API int32_t nt_v8_same(nt_v8_rt *, nt_v8_val, nt_v8_val);
  * calls gives the object under construction its identity, so subclasses work. */
 NT_API nt_v8_val nt_v8_wrap_node(nt_v8_rt *, uint32_t world, nt_v8_node node, uint32_t iface, nt_v8_node root, uint32_t root_iface);
 NT_API nt_v8_val nt_v8_wrap_object(nt_v8_rt *, uint32_t world, nt_v8_object object);
-/* Only inside a host call, and for the nodes of its group: the whole tree that
- * had `top` as its root is now part of the tree of `root`, another one. */
-NT_API void nt_v8_tree_joined(nt_v8_rt *, nt_v8_node top, nt_v8_node root, uint32_t root_iface);
+/* The whole tree that had `top` as its root is now part of the tree of `root`, another one.
+ * `group` is -1 for that of the current host call. */
+NT_API void nt_v8_tree_joined(nt_v8_rt *, int64_t group, nt_v8_node top, nt_v8_node root, uint32_t root_iface);
 /* `nodes` are now a tree of their own with `top` as its root. It can be among them.
  * `group` is -1 for that of the current host call. */
 NT_API void nt_v8_tree_left(nt_v8_rt *, int64_t group, const nt_v8_node *nodes, size_t len, nt_v8_node top, uint32_t top_iface);
