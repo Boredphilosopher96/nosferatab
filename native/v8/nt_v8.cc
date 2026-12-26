@@ -792,6 +792,73 @@ void name_list(const v8::PropertyCallbackInfo<v8::Array> &info) {
   if (!ask(w, *m, info, nullptr, 0, text) || !rv.Get()->IsArray()) rv.Set(v8::Array::New(w->rt->iso));
 }
 
+template <class T>
+std::string interface_name(const v8::PropertyCallbackInfo<T> &info) {
+  return static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0))->interfaces[info.Data().template As<v8::Uint32>()->Value()].name;
+}
+// What V8 asks besides the value itself. An index or name that the host doesn't know is an ordinary property.
+template <class T>
+bool has_index(uint32_t i, const v8::PropertyCallbackInfo<T> &info) {
+  World *w = world_of(info.GetIsolate()->GetCurrentContext());
+  Method *m = trap_of(w, info.Data(), NT_V8_INDEX);
+  if (!m) return false;
+  Borrowed borrowed(w->rt);
+  v8::HandleScope hs(w->rt->iso);
+  Text text;
+  nt_v8_arg a{NT_V8_NUMBER, 0, 0, 0, double(i), 0};
+  return ask(w, *m, info, &a, 1, text);
+}
+v8::Intercepted index_query(uint32_t i, const v8::PropertyCallbackInfo<v8::Integer> &info) {
+  if (!has_index(i, info)) return v8::Intercepted::kNo;
+  info.GetReturnValue().Set(int32_t(v8::ReadOnly));
+  return v8::Intercepted::kYes;
+}
+v8::Intercepted index_delete(uint32_t i, const v8::PropertyCallbackInfo<v8::Boolean> &info) {
+  if (!has_index(i, info)) return v8::Intercepted::kNo;
+  if (info.ShouldThrowOnError()) type_error(info.GetIsolate(), "Failed to delete an indexed property [" + std::to_string(i) + "] from '" + interface_name(info) + "': Index property deleter is not supported.");
+  info.GetReturnValue().Set(false);
+  return v8::Intercepted::kYes;
+}
+void index_list(const v8::PropertyCallbackInfo<v8::Array> &info) {
+  v8::Isolate *iso = info.GetIsolate();
+  std::vector<Local<Value>> all;
+  for (uint32_t i = 0; has_index(i, info); i++) all.push_back(v8::Integer::NewFromUnsigned(iso, i));
+  info.GetReturnValue().Set(v8::Array::New(iso, all.data(), all.size()));
+}
+// The names of an interface with LegacyOverrideBuiltIns, which hide its own members.
+template <class T>
+bool has_name(Local<v8::Name> name, const v8::PropertyCallbackInfo<T> &info) {
+  World *w = world_of(info.GetIsolate()->GetCurrentContext());
+  Method *m = trap_of(w, info.Data(), NT_V8_NAMED);
+  if (!m) return false;
+  Borrowed borrowed(w->rt);
+  v8::HandleScope hs(w->rt->iso);
+  Text text;
+  nt_v8_arg a{};
+  text.add(w->rt->iso, name.As<v8::String>(), a);
+  return ask(w, *m, info, &a, 1, text);
+}
+v8::Intercepted name_query(Local<v8::Name> name, const v8::PropertyCallbackInfo<v8::Integer> &info) {
+  if (!has_name(name, info)) return v8::Intercepted::kNo;
+  info.GetReturnValue().Set(int32_t(v8::ReadOnly | v8::DontEnum));
+  return v8::Intercepted::kYes;
+}
+v8::Intercepted name_refused(Local<v8::Name> name, const v8::PropertyCallbackInfo<v8::Boolean> &info) {
+  v8::Isolate *iso = info.GetIsolate();
+  if (info.ShouldThrowOnError()) type_error(iso, "Failed to set a named property '" + utf8(iso, name.As<v8::String>()) + "' on '" + interface_name(info) + "': Named property setter is not supported.");
+  info.GetReturnValue().Set(false);
+  return v8::Intercepted::kYes;
+}
+v8::Intercepted name_keep(Local<v8::Name> name, Local<Value>, const v8::PropertyCallbackInfo<v8::Boolean> &info) {
+  // `form.action = x` sets the attribute also when a control is called `action`.
+  Local<v8::Context> cx = info.GetIsolate()->GetCurrentContext();
+  if (info.Holder()->GetRealNamedPropertyAttributesInPrototypeChain(cx, name).IsJust() || !has_name(name, info)) return v8::Intercepted::kNo;
+  return name_refused(name, info);
+}
+v8::Intercepted name_define(Local<v8::Name> name, const v8::PropertyDescriptor &, const v8::PropertyCallbackInfo<v8::Boolean> &info) {
+  return has_name(name, info) ? name_refused(name, info) : v8::Intercepted::kNo;
+}
+
 // ---- failures
 
 void describe_failure(nt_v8_rt *rt, Local<v8::Context> cx, Local<Value> thrown, Local<v8::Message> m, Failure &f) {
@@ -1221,10 +1288,13 @@ Local<v8::FunctionTemplate> template_of(nt_v8_rt *rt, size_t iface) {
   }
   Local<Value> data = v8::Integer::NewFromUnsigned(iso, uint32_t(iface));
   if (k.traps[NT_V8_INDEX]) {
-    t->InstanceTemplate()->SetHandler(v8::IndexedPropertyHandlerConfiguration(index_get, nullptr, nullptr, nullptr, nullptr, data));
+    t->InstanceTemplate()->SetHandler(v8::IndexedPropertyHandlerConfiguration(index_get, nullptr, index_query, index_delete, index_list, data));
     proto->SetIntrinsicDataProperty(v8::Symbol::GetIterator(iso), v8::kArrayProto_values, v8::DontEnum);
   }
-  if (k.traps[NT_V8_NAMED] || k.traps[NT_V8_NAMED_SET] || k.traps[NT_V8_NAMED_DELETE] || k.traps[NT_V8_NAMED_KEYS]) {
+  if (k.traps[NT_V8_NAMED] && k.traps[NT_V8_NAMED]->name == "override") {
+    t->InstanceTemplate()->SetHandler(v8::NamedPropertyHandlerConfiguration(
+        name_get, name_keep, name_query, nullptr, nullptr, name_define, nullptr, data, v8::PropertyHandlerFlags::kOnlyInterceptStrings));
+  } else if (k.traps[NT_V8_NAMED] || k.traps[NT_V8_NAMED_SET] || k.traps[NT_V8_NAMED_DELETE] || k.traps[NT_V8_NAMED_KEYS]) {
     // Ordinary properties (methods, attributes) win over named ones, and symbols never reach the host.
     auto flags = static_cast<v8::PropertyHandlerFlags>(int(v8::PropertyHandlerFlags::kOnlyInterceptStrings) | int(v8::PropertyHandlerFlags::kNonMasking));
     t->InstanceTemplate()->SetHandler(v8::NamedPropertyHandlerConfiguration(
