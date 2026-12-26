@@ -28,6 +28,8 @@ typedef struct {
     CVPixelBufferPoolRef pool;
     // Everything below is guarded by the lock.
     pthread_mutex_t lock;
+    // Signaled when a frame is done.
+    pthread_cond_t done;
     unit *first, *last;
     uint8_t *header;
     size_t header_len;
@@ -45,6 +47,7 @@ static void settle(encoder *e, unit *u, int failed) {
         if (e->last) e->last->next = u; else e->first = u;
         e->last = u;
     }
+    pthread_cond_signal(&e->done);
     pthread_mutex_unlock(&e->lock);
 }
 
@@ -161,6 +164,7 @@ uint64_t nt_vt_open(uint32_t width, uint32_t height, uint32_t fps) {
         return 0;
     }
     pthread_mutex_init(&e->lock, NULL);
+    pthread_cond_init(&e->done, NULL);
     // The page has the fast cores. This work can wait for the others.
     e->queue = dispatch_queue_create("nosferatab.video", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
     dispatch_async(e->queue, ^{
@@ -222,9 +226,16 @@ int32_t nt_vt_submit(uint64_t h, const uint8_t *planes, size_t len, uint32_t str
 int32_t nt_vt_next(uint64_t h, int32_t wait, nt_vt_frame *out) {
     encoder *e = of(h);
     pthread_mutex_lock(&e->lock);
+    // The others go on being compressed meanwhile. An encoder may keep a frame back until the next one
+    // comes, which shows as nothing being done for a while.
+    int late = 0;
+    while (wait && !late && !e->first && e->waiting > 0) {
+        struct timespec patience = { 0, 40 * 1000 * 1000 };
+        late = pthread_cond_timedwait_relative_np(&e->done, &e->lock, &patience) != 0;
+    }
     if (wait && !e->first && e->waiting > 0) {
         pthread_mutex_unlock(&e->lock);
-        // Returns after every callback has.
+        // Makes it hand over everything, and returns after every callback has.
         dispatch_sync(e->queue, ^{
             if (e->session) VTCompressionSessionCompleteFrames(e->session, kCMTimeInvalid);
         });
@@ -293,6 +304,7 @@ void nt_vt_close(uint64_t h) {
         free(u);
     }
     free(e->header);
+    pthread_cond_destroy(&e->done);
     pthread_mutex_destroy(&e->lock);
     free(e);
 }
