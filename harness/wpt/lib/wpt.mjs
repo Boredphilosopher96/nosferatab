@@ -64,8 +64,8 @@ export function listTests(dirs) {
     }
   };
   for (const type of ['testharness', 'reftest', 'crashtest']) visit(type, items[type] ?? {}, '');
-  // Other servers than plain HTTP need certificates or protocols that page tests don't.
-  return tests.filter((t) => !/\.(https|h2|serviceworker)\b/.test(t.url)).sort((a, b) => (a.url < b.url ? -1 : 1));
+  // HTTPS and HTTP/2 need certificates, and shared and service workers are not planned.
+  return tests.filter((t) => !/\.(https|h2|serviceworker|sharedworker)\b/.test(t.url)).sort((a, b) => (a.url < b.url ? -1 : 1));
 }
 
 // [[[url, ref, relation] or null, [[least, most] channel, [least, most] pixels]], ...]
