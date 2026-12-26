@@ -47,6 +47,25 @@ struct FleetCrew {
     skipping: Vec<u32>
     /// What it hears once it runs.
     queue: Vec<FleetNews>
+    /// Its group number, which it has before its host when a driver looks on: its script is requested in
+    /// its own name then.
+    group: Option<u32>
+    /// Waits for [[FleetRef.release]].
+    is_held: bool
+    /// The driver knows it.
+    is_shown: bool
+    /// Messages for the inspector, each with its session, until the host is there.
+    orders: Vec<(u32, str)>
+}
+
+/// What a driver hears of service workers after [[FleetRef.watch]]. `crew` is the number of a version.
+pub enum ServiceNews {
+    /// Its script has not run yet, unless it did before. `waits` for [[FleetRef.release]], which comes before
+    /// the request for the script if this is the first version. Its requests go out as `owner`.
+    Opened { crew: u32, group: u32, owner: u32, url: str, waits: bool }
+    /// Its script ran.
+    Began { crew: u32 }
+    Closed { crew: u32 }
 }
 
 /// The numbers of versions are 0 where there is none.
@@ -98,6 +117,8 @@ enum ErrandKind { Register, Update, Unregister }
 @derive(Copy, Eq, Show)
 enum Stage {
     New
+    /// The driver doesn't let the new version go on yet.
+    Held
     /// Waits for script number `at`, where 0 is the worker's own.
     Loading { at: u64, request: nt.net.RequestId }
     /// The new version's script is about to run.
@@ -142,6 +163,11 @@ pub struct Fleet {
     next: u64
     /// Scopes or pages changed, so [[Fleet.settle]] has to look.
     is_stale: bool
+    /// See [[FleetRef.watch]].
+    is_watched: bool
+    holds: bool
+    hosts: Hosts
+    news: Vec<ServiceNews>
 }
 
 /// Names the fleet of a browser context. Every page and worker of the context keeps a copy.
@@ -159,6 +185,7 @@ pub fn FleetRef.open(context: u32, net: nt.net.SessionRef, key: std.crypto.SipKe
     let _ = net.with({ mut s => s.set_context(loader, context) })
     let fleet = Fleet {
         context, net, dice: Dice.new(key), now: 0, last_id: 0, told: 0, registrations: [], crews: [], clients: [], errands: [], visits: [], fetches: [], next: 0, is_stale: false
+        is_watched: false, holds: false, hosts: Hosts { raw: 0 }, news: []
     }
     FleetRef { raw: std.hot.box_new(FleetSlot { inner: Box.new(move fleet) }) }
 }
@@ -166,18 +193,71 @@ pub fn FleetRef.open(context: u32, net: nt.net.SessionRef, key: std.crypto.SipKe
 /// Ends all service workers. No page may be left.
 pub fn FleetRef.close(r: FleetRef, hosts: Hosts) needs { Js } {
     let crews = r.with({ mut f => std.mem.take(mut f.crews) }) ?? []
-    for c in move crews { drop_crew(hosts, c) }
+    let net = r.with({ mut f => f.net }) ?? nt.net.SessionRef.none()
+    for c in move crews { drop_crew(hosts, net, c) }
     let _ = r.with({ mut f => f.net.with({ mut s => s.close_owner(LOADER_OWNER + f.context) }) })
     let _ = std.hot.try_box_drop<FleetSlot>(r.raw)
 }
 
-priv fn drop_crew(hosts: Hosts, move c: FleetCrew) needs { Js } {
+/// Has new service workers told of, and those that run, for [[FleetRef.take_service_news]]. With `holds`, each
+/// new version waits for [[FleetRef.release]] before anything of it happens. While somebody looks on, none
+/// rests.
+pub fn FleetRef.watch(r: FleetRef, on: bool, holds: bool, hosts: Hosts) {
+    let _ = r.with() { mut f =>
+        let was = f.is_watched
+        f.hosts = hosts
+        f.is_watched = on
+        f.holds = on && holds
+        if !f.holds { for c in mut f.crews { c.is_held = false } }
+        if !on || was { return }
+        for k in 0..f.crews.len() {
+            if f.crews[k].host.is_none() || f.crews[k].state == .Redundant { continue }
+            f.show_crew(k)
+            if f.crews[k].is_running { f.news.push(.Began { crew: f.crews[k].id }) }
+        }
+    }
+}
+
+pub fn FleetRef.take_service_news(r: FleetRef) -> Vec<ServiceNews> { r.with({ mut f => std.mem.take(mut f.news) }) ?? [] }
+
+/// Lets a version go on.
+pub fn FleetRef.release(r: FleetRef, crew: u32) { let _ = r.with({ mut f => if f.find_crew(crew) is .Some(k) { f.crews[k].is_held = false } }) }
+
+/// Gives V8's inspector a message about a version. One without a global scope gets it before its script runs.
+pub fn FleetRef.inspect(r: FleetRef, crew: u32, session: u32, message: str) needs { Js } {
+    let host = r.with() { mut f =>
+        let .Some(k) = f.find_crew(crew) else { return Option.None }
+        if f.crews[k].host.is_none() { f.crews[k].orders.push((session, message.clone())) }
+        f.crews[k].host
+    } ?? .None
+    if host is .Some(h) { inspect(h, session, std.bytes.of_str(message)) }
+}
+
+/// Tells the driver of a version, and gives it the number under which its requests go out.
+priv fn Fleet.show_crew(mut f: Fleet, k: u64) {
+    if !f.is_watched || f.crews[k].is_shown { return }
+    f.crews[k].is_shown = true
+    let group = f.crews[k].group ?? f.hosts.reserve()
+    let owner = FIRST_OWNER + group
+    if f.crews[k].group.is_none() {
+        f.crews[k].group = .Some(group)
+        let _ = f.net.with({ mut s => s.set_context(owner, f.context) })
+    }
+    let c = f.crews[k]
+    f.news.push(.Opened { crew: c.id, group, owner, url: c.url.href(), waits: c.is_held })
+}
+
+priv fn drop_crew(hosts: Hosts, net: nt.net.SessionRef, move c: FleetCrew) needs { Js } {
     if c.host is .Some(w) {
         for n in move c.queue { if n.message is .Some(m) { drop_messages(w, [m]) } }
         w.close()
         hosts.release(w.group)
     } else {
         for n in move c.queue { if n.message is .Some(m) { Js.drop_packet(m.packet) } }
+        if c.group is .Some(g) {
+            let _ = net.with({ mut s => s.close_owner(FIRST_OWNER + g) })
+            hosts.release(g)
+        }
     }
 }
 
@@ -398,10 +478,16 @@ fn Fleet.update_of(f: Fleet, i: u64, inbox: Inbox, ticket: u32, due: u64) -> Err
 /// registration brings it back.
 priv fn Fleet.registered(f: Fleet, scope: view str) -> Option<u64> { f.registrations.find_index({ r => r.scope == scope }) }
 
+/// Under what number an errand asks for its scripts: that of its new version, if it has one already.
+priv fn Fleet.loader_of(f: Fleet, i: u64) -> u32 {
+    if f.find_crew(f.errands[i].crew) is .Some(k) && f.crews[k].group is .Some(g) { FIRST_OWNER + g } else { LOADER_OWNER + f.context }
+}
+
 /// Asks for a script of an errand: its own, or number `at` of what the last version imported.
 priv fn Fleet.load(mut f: Fleet, i: u64, at: u64, url: nt.net.Url) {
+    let owner = f.loader_of(i)
     let e = f.errands[i]
-    let ask = nt.net.Ask.get(url, .Script, LOADER_OWNER + f.context, e.url)
+    let ask = nt.net.Ask.get(url, .Script, owner, e.url)
     ask.mode = if at == 0 { .SameOrigin } else { .NoCors }
     ask.credentials = .SameOrigin
     let is_checked = e.via == "none" || at == 0 && e.via != "all"
@@ -426,6 +512,7 @@ priv fn Fleet.end_errand(mut f: Fleet, i: u64) {
 priv fn Fleet.refuse(mut f: Fleet, i: u64, kind: view str, why: view str) {
     let e = f.errands[i]
     let what = if e.kind == .Update { "update" } else { "register" }
+    if f.find_crew(e.crew) is .Some(k) { f.crews[k].state = .Redundant }
     fail_ticket(e.inbox, e.ticket, kind, "Failed to $what a ServiceWorker for scope ('${e.scope}') with script ('${e.url.href()}'): $why")
     f.end_errand(i)
 }
@@ -448,6 +535,17 @@ priv fn Fleet.advance(mut f: Fleet) -> bool {
                 f.begin_errand(i)
                 return true
             }
+            .Held => {
+                let .Some(k) = f.find_crew(e.crew) else {
+                    f.end_errand(i)
+                    return true
+                }
+                if !f.crews[k].is_held {
+                    let url = e.url.clone()
+                    f.load(i, 0, url)
+                    return true
+                }
+            }
             .Loading { .. } => {}
             .Starting => {
                 let .Some(k) = f.find_crew(e.crew) else {
@@ -455,7 +553,6 @@ priv fn Fleet.advance(mut f: Fleet) -> bool {
                     return true
                 }
                 if f.crews[k].is_broken {
-                    f.crews[k].state = .Redundant
                     f.refuse(i, "TypeError", "ServiceWorker script evaluation failed")
                     return true
                 }
@@ -499,14 +596,38 @@ priv fn Fleet.begin_errand(mut f: Fleet, i: u64) {
         }
     }
     let url = e.url.clone()
+    // For a driver, a first version is there before its script is.
+    if e.kind == .Register && f.is_watched {
+        let k = f.new_crew(i)
+        f.errands[i].stage = .Held
+        return f.show_crew(k)
+    }
     f.load(i, 0, url)
+}
+
+/// Adds a version for an errand. It does nothing yet.
+priv fn Fleet.new_crew(mut f: Fleet, i: u64) -> u64 {
+    let id = f.new_id()
+    let e = f.errands[i]
+    let registration = if f.registered(e.scope) is .Some(k) { f.registrations[k].id } else { 0 }
+    f.crews.push(FleetCrew {
+        id, registration, url: e.url.clone(), is_module: e.is_module, state: .Parsed, scripts: [], host: .None, is_new: false, is_running: false
+        is_broken: false, installed: .None, since: 0, handles_fetch: false, skips: false, skipping: [], queue: [], group: .None, is_held: f.holds, is_shown: false, orders: []
+    })
+    f.errands[i].crew = id
+    f.crews.len() - 1
 }
 
 /// What the network said about scripts. Answers whether that was anything.
 priv fn Fleet.hear(mut f: Fleet) -> bool {
     if f.errands.is_empty() { return false }
-    let loader = LOADER_OWNER + f.context
-    let news = f.net.with({ mut s => s.take_news(loader) }) ?? []
+    let owners: Vec<u32> = [LOADER_OWNER + f.context]
+    for i in 0..f.errands.len() {
+        let owner = f.loader_of(i)
+        if f.errands[i].stage is .Loading { .. } && !owners.contains(owner) { owners.push(owner) }
+    }
+    let news: Vec<nt.net.News> = []
+    for o in owners { news.append_move(f.net.with({ mut s => s.take_news(o) }) ?? []) }
     let any = !news.is_empty()
     for n in move news {
         let id = nt.net.news_id(n)
@@ -577,21 +698,19 @@ priv fn Fleet.compare(mut f: Fleet, i: u64, at: u64) {
     if f.registered(f.errands[i].scope) is .Some(k) && f.find_crew(f.newest(k)) is .Some(c) && f.crews[c].is_module != f.errands[i].is_module { return f.run_new(i) }
     if f.registered(f.errands[i].scope) is .Some(k) { f.registrations[k].via = f.errands[i].via.clone() }
     f.succeed(i)
+    if f.find_crew(f.errands[i].crew) is .Some(k) { f.crews[k].state = .Redundant }
     f.end_errand(i)
 }
 
 /// Makes a new version, which runs its script next.
 priv fn Fleet.run_new(mut f: Fleet, i: u64) {
-    let id = f.new_id()
+    let k = f.find_crew(f.errands[i].crew) ?? f.new_crew(i)
     let e = f.errands[i]
     let scripts = if e.loaded.is_empty() { [(e.url.href(), "")].to_vec() } else { [e.loaded[0].clone()].to_vec() }
-    let registration = if f.registered(e.scope) is .Some(k) { f.registrations[k].id } else { 0 }
-    f.crews.push(FleetCrew {
-        id, registration, url: e.url.clone(), is_module: e.is_module, state: .Parsed, scripts, host: .None, is_new: true, is_running: false
-        is_broken: false, installed: .None, since: 0, handles_fetch: false, skips: false, skipping: [], queue: []
-    })
-    f.errands[i].crew = id
+    f.crews[k].scripts = scripts
+    f.crews[k].is_new = true
     f.errands[i].stage = .Starting
+    f.show_crew(k)
 }
 
 /// https://w3c.github.io/ServiceWorker/#install
@@ -875,7 +994,7 @@ fn turn_fleet(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fet
                 return .Ran
             }
             .Close { crew } => {
-                drop_crew(h.with_web({ mut w => w.workers.hosts }) ?? Hosts { raw: 0 }, crew)
+                drop_crew(h.with_web({ mut w => w.workers.hosts }) ?? Hosts { raw: 0 }, fleet.with({ mut f => f.net }) ?? nt.net.SessionRef.none(), crew)
                 return .Ran
             }
             .Run { id: _, host, time, since } => {
@@ -913,18 +1032,25 @@ priv fn Fleet.next_turn(mut f: Fleet, n: u64) -> CrewTurn {
         // Pages keep talking to an old version until they hear of the new one.
         if c.host.is_some() && f.has_clients(c.id) { return .Nothing }
         f.give_back(c.id)
-        if (try f.crews.remove(i)).ok() is .Some(gone) { return .Close { crew: gone } }
+        if (try f.crews.remove(i)).ok() is .Some(gone) {
+            if gone.is_shown { f.news.push(.Closed { crew: gone.id }) }
+            return .Close { crew: gone }
+        }
         return .Nothing
     }
+    if c.is_held { return .Nothing }
     let .Some(host) = c.host else {
         return if c.is_new || !c.queue.is_empty() { .Open { id: c.id } } else { .Nothing }
     }
-    let rests = c.is_running && c.queue.is_empty() && c.state != .Installing && c.state != .Activating && !f.fetches.any({ x => x.1 == c.id })
+    let rests = !f.is_watched && c.is_running && c.queue.is_empty() && c.state != .Installing && c.state != .Activating && !f.fetches.any({ x => x.1 == c.id })
     if rests && !f.clients.any({ x => x.url.origin() == origin }) && !f.errands.any({ e => e.url.origin() == origin && e.stage != .New }) {
         // Its last page is gone. The next event starts it again.
         f.crews[i].host = .None
         f.crews[i].is_running = false
-        return .Close { crew: FleetCrew { host: .Some(host), queue: [], scripts: [], skipping: [], url: nt.net.Url.blank(), ..f.crews[i] } }
+        f.crews[i].group = .None
+        if f.crews[i].is_shown { f.news.push(.Closed { crew: f.crews[i].id }) }
+        f.crews[i].is_shown = false
+        return .Close { crew: FleetCrew { host: .Some(host), queue: [], scripts: [], skipping: [], orders: [], url: nt.net.Url.blank(), ..f.crews[i] } }
     }
     let id = c.id
     if c.is_running && !c.queue.is_empty() {
@@ -949,14 +1075,16 @@ priv fn open_crew(h: Host, fleet: FleetRef, id: u32) needs { Js, std.sys.Clock }
         let .Some(i) = f.find_crew(id) else { return Option.None }
         f.crews[i].is_new = false
         f.crews[i].since = f.now
-        Option.Some((f.crews[i].url.clone(), f.crews[i].is_module, f.crews[i].scripts[0].1.clone()))
+        f.show_crew(i)
+        Option.Some((f.crews[i].url.clone(), f.crews[i].is_module, f.crews[i].scripts[0].1.clone(), f.crews[i].group))
     }
-    let .Some(.Some((url, is_module, text))) = about else { return }
+    let .Some(.Some((url, is_module, text, reserved))) = about else { return }
     let page = nt.page.Page.new(key, nt.page.Options { viewport, virtual_time })
-    let group = hosts.reserve()
+    let group = reserved ?? hosts.reserve()
     let owner = FIRST_OWNER + group
     page.join(net, owner)
-    let _ = net.with({ mut s => s.adopt(owner, from) })
+    // A driver says itself what holds for its requests.
+    if reserved.is_none() { let _ = net.with({ mut s => s.adopt(owner, from) }) }
     page.keep_in(store, 0)
     page.base_url = url.clone()
     let href = url.href()
@@ -964,7 +1092,13 @@ priv fn open_crew(h: Host, fleet: FleetRef, id: u32) needs { Js, std.sys.Clock }
     let none = page.doc.handle(nt.dom.ROOT)
     let phase = if is_module { DutyPhase.Loading { request: nt.net.RequestId { raw: 0 } } } else { DutyPhase.Loaded { text: .Some(text.clone()) } }
     let host = open_host(move page, hosts, group, .Some(Duty { end: closed_end(), creator, top: creator, sessions: [], is_held: false, worker: 0, crew: id, name: "", is_module, is_secure: true, phase, import_failure: .None, is_over: false }), .None, fleet)
-    let _ = fleet.with({ mut f => if f.find_crew(id) is .Some(i) { f.crews[i].host = .Some(host) } })
+    let orders = fleet.with() { mut f =>
+        let .Some(i) = f.find_crew(id) else { return [] }
+        f.crews[i].host = .Some(host)
+        f.crews[i].group = .Some(group)
+        std.mem.take(mut f.crews[i].orders)
+    } ?? []
+    for o in orders { inspect(host, o.0, std.bytes.of_str(o.1)) }
     if is_module { set_phase(host, .Module { root: start_module(host, none, ModuleStart { source: .Some(text), url: href, line: 1, fetch: plain_fetch(host), integrity: .None }) }) }
 }
 
@@ -977,6 +1111,7 @@ fn crew_ran(h: Host, crew: u32, ok: bool) {
         if f.crews[i].state == .Parsed { f.crews[i].handles_fetch = hears }
         // One that worked before gets its events, whatever its script does now.
         if ok || f.crews[i].state != .Parsed { f.crews[i].is_running = true } else { f.crews[i].is_broken = true }
+        if f.crews[i].is_shown { f.news.push(.Began { crew }) }
     }
 }
 
