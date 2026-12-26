@@ -1018,6 +1018,7 @@ float node_reach(const uint8_t *p, size_t i) {
     case kShadowNode: return std::max(v(0), v(1)) + 3 * std::max(v(2), v(3));
     case kMorphNode: return std::max(v(1), v(2));
     case kDisplaceNode: return v(0) / 2;
+    case kConvolveNode: return std::max(v(0), v(1));
     default: return 0;
   }
 }
@@ -2194,7 +2195,7 @@ struct Work {
           uint32_t f = word(p, i++);
           if (f == kGraph) {
             size_t end = i + 1 + word(p, i);
-            for (i++; i < end; i += 7 + kNodeWords[word(p, i)]) {
+            for (i++; i < end; i += 7 + node_words(p, i, end)) {
               float looks_by = std::min(node_reach(p, i) * scale, 3 * kWidestSigma);
               reach += std::min(looks_by, left);
               left = std::max(left - looks_by, 0.f);
