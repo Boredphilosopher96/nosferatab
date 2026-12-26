@@ -3,15 +3,23 @@
 /// its own without a change here. After Blink's core/messaging/message_port.cc.
 namespace nt.script
 
-/// A structured clone with the ports that move along with it, and copies of the blobs in it. Those are a
-/// clone of their own, of what `packBlobs` in [[NET_SOURCE]] gives.
-pub struct Message {
-    pub packet: Packet
-    pub ports: Vec<ChannelEnd>
-    pub blobs: Option<Packet>
-    /// What the user had done at the sender, see [[activation_now]], or 0 if it doesn't tell.
-    pub activation: u32
+/// Something that moves with a message instead of being copied.
+pub enum Moved {
+    Port { end: ChannelEnd }
+    Bitmap { image: nt.base.ImageId, width: u32, height: u32 }
+    /// An `OffscreenCanvas` without a context. `shown_on` is the canvas that it draws for.
+    Canvas { width: u32, height: u32, shown_on: Option<(Inbox, nt.base.NodeRef)> }
 }
+
+/// A structured clone with what moves along with it. The first `given` are those of the transfer list, in
+/// its order, and the others copies of pictures. `blobs` are copies of the blobs in it, as a clone of
+/// their own, of what `packBlobs` in [[NET_SOURCE]] gives. `activation` is what the user had done at the
+/// sender, see [[activation_now]], or 0 if it doesn't tell.
+pub struct Message { pub packet: Packet, pub moved: Vec<Moved>, pub given: u64, pub blobs: Option<Packet>, pub activation: u32 = 0 }
+
+/// A picture that a worker drew for a canvas on the page of the receiver, which owns the bitmap.
+@derive(Copy)
+pub struct Frame { pub target: nt.base.NodeRef, pub image: nt.base.ImageId, pub width: u32, pub height: u32 }
 
 /// Which object of a host a letter is for.
 @derive(Copy, Eq, Show)
@@ -51,11 +59,19 @@ pub enum Letter {
 @derive(Copy, Eq, Show)
 pub struct Inbox { pub raw: u64 }
 
-priv struct InboxSlot { letters: Vec<Letter>, caller: nt.net.Caller }
+priv struct InboxSlot {
+    letters: Vec<Letter>
+    caller: nt.net.Caller
+    /// At most one for each canvas: the newest.
+    frames: Vec<Frame>
+    /// Bitmaps that the receiver no longer shows. The next frame's sender frees them.
+    spare: Vec<nt.base.ImageId>
+    takes_frames: bool
+}
 
 priv const INBOX_KEY: std.hot.BoxKey<InboxSlot> = std.hot.box_key<InboxSlot>()
 
-pub fn Inbox.open() -> Inbox { Inbox { raw: std.hot.box_new_shared(InboxSlot { letters: [], caller: nt.net.Caller.none() }) } }
+pub fn Inbox.open() -> Inbox { Inbox { raw: std.hot.box_new_shared(InboxSlot { letters: [], frames: [], spare: [], takes_frames: true, caller: nt.net.Caller.none() }) } }
 /// Whom to wake when a letter comes.
 pub fn Inbox.set_caller(b: Inbox, caller: nt.net.Caller) { let _ = with_shared(b.raw, INBOX_KEY, { mut s => s.caller = caller }) }
 /// Letters that come later are lost.
@@ -68,8 +84,39 @@ pub fn Inbox.put(b: Inbox, move letter: Letter) {
     }
     if caller is .Some(c) { c.call() }
 }
-pub fn Inbox.is_empty(b: Inbox) -> bool { with_shared(b.raw, INBOX_KEY, { mut s => s.letters.is_empty() }) ?? true }
+pub fn Inbox.is_empty(b: Inbox) -> bool { with_shared(b.raw, INBOX_KEY, { mut s => s.letters.is_empty() && s.frames.is_empty() }) ?? true }
 pub fn Inbox.take(b: Inbox) -> Vec<Letter> { with_shared(b.raw, INBOX_KEY, { mut s => std.mem.take(mut s.letters) }) ?? [] }
+
+/// Leaves a new picture, and answers with bitmaps that the caller frees: the picture that nobody saw
+/// before this one came, and those that the receiver gave back.
+pub fn Inbox.put_frame(b: Inbox, frame: Frame) -> Vec<nt.base.ImageId> {
+    let caller: nt.net.Caller = nt.net.Caller.none()
+    let old = with_shared(b.raw, INBOX_KEY) { mut s =>
+        if !s.takes_frames { return [frame.image].to_vec() }
+        caller = s.caller
+        let out = std.mem.take(mut s.spare)
+        for f in s.frames { if f.target == frame.target { out.push(f.image) } }
+        s.frames.retain({ f => f.target != frame.target })
+        s.frames.push(frame)
+        out
+    } ?? [frame.image]
+    caller.call()
+    old
+}
+pub fn Inbox.take_frames(b: Inbox) -> Vec<Frame> { with_shared(b.raw, INBOX_KEY, { mut s => std.mem.take(mut s.frames) }) ?? [] }
+/// Takes every bitmap that is here, for a host that closes. Later ones stay with their senders.
+pub fn Inbox.end_frames(b: Inbox) -> Vec<nt.base.ImageId> {
+    with_shared(b.raw, INBOX_KEY) { mut s =>
+        s.takes_frames = false
+        let out = std.mem.take(mut s.spare)
+        for f in s.frames { out.push(f.image) }
+        s.frames.clear()
+        out
+    } ?? []
+}
+pub fn Inbox.give_back(b: Inbox, images: [nt.base.ImageId]) {
+    let _ = with_shared(b.raw, INBOX_KEY, { mut s => for i in images { s.spare.push(i) } })
+}
 
 /// One of the two ends of a channel. Whoever has it can post to the other end. It ends with
 /// [[ChannelEnd.close]].
@@ -187,13 +234,19 @@ pub fn ChannelEnd.close(e: ChannelEnd, mut unread: Vec<Message>) -> Option<(Inbo
     owner
 }
 
-/// Drops messages that no one will read, and closes the ports in them.
+/// Drops messages that no one will read, with the ports and bitmaps in them.
 pub fn drop_messages(h: Host, move messages: Vec<Message>) needs { Js } {
     let all = move messages
     while (try all.pop()).ok() is .Some(m) {
         Js.drop_packet(m.packet)
         if m.blobs is .Some(p) { Js.drop_packet(p) }
-        for e in m.ports { if e.close(mut all) is .Some((inbox, to)) { tell(h, inbox, .Closed { to }) } }
+        for x in m.moved {
+            match x {
+                .Port { end } => { if end.close(mut all) is .Some((inbox, to)) { tell(h, inbox, .Closed { to }) } }
+                .Bitmap { image, .. } => { let _ = h.page.with({ mut p => p.canvases.old.push(image) }) }
+                .Canvas { .. } => {}
+            }
+        }
     }
 }
 
