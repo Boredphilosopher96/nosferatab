@@ -41,6 +41,7 @@ export function markdown(report, expectations) {
     `Reference: Chromium ${report.chromium} on ${report.platform}.`, '',
     '| Check | Passed | Rate |', '| --- | ---: | ---: |'];
   for (const a of ASPECTS) out.push(`| ${a} | ${s[a].passed}/${s[a].total} | ${pct(s[a])} |`);
+  out.push('', `The browser reports ${Math.round(s.coverage * 100)}% of the computed properties that Chromium has, and only those count for styles.`);
   out.push('', '| Group | Passed | Rate |', '| --- | ---: | ---: |');
   for (const [g, t] of Object.entries(s.groups)) out.push(`| ${g} | ${t.passed}/${t.total} | ${pct(t)} |`);
   if (expectations?.regressions.length) out.push('', '**Regressions**', '', ...expectations.regressions.map((id) => `- ${id}`));
