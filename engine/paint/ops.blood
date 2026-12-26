@@ -33,6 +33,7 @@ pub const OP_FILL_DRRECT: u32 = 8
 /// 2 not at all, 3 `text-rendering: geometricPrecision`. Only macOS makes a difference.
 pub const OP_GLYPHS: u32 = 9
 /// 10 words: image, source x y w h, target x y w h, sampling (0 nearest, 1 linear, 2 mipmap).
+/// Two more words can follow, here and in `ImageTiles`: [[List.corner]].
 /// The source counts the pixels of the file, after EXIF has turned them.
 pub const OP_IMAGE: u32 = 10
 /// 6 words: opacity, one of the `BLEND_` numbers, then bounds x y w h. Ends at the matching `Restore`.
@@ -148,7 +149,7 @@ pub const OP_WAVE: u32 = 27
 /// stands in no layer.
 pub const OP_SHEET: u32 = 41
 
-/// 20 words: image, sampling as in `Image`, target x y w h and radii, corner x y of the first copy,
+/// 20 words: image, sampling as in `Image`, target x y w h and radii, corner x y of the first copy counted from [[List.corner]],
 /// px per pixel of the file across and down, room between copies across and down. An axis repeats
 /// only if one copy with its room doesn't reach over the target, as Blink's ComputeTileMode decides.
 pub const OP_IMAGE_TILES: u32 = 40
@@ -283,10 +284,19 @@ pub struct List {
     pub has_controls: bool = false
     /// Something drawn stays in place when the window scrolls, as `background-attachment: fixed` does.
     pub follows_window: bool = false
+    /// The documents of frames, for [[paint_page]] to put in their places. They stay until replaced.
+    pub insets: Vec<Inset> = []
+    /// For the document of a frame, which shows what is behind it where nothing is painted.
+    pub is_inset: bool = false
     /// How far the page goes that it shows, in px of CSS. 0 when that isn't known.
     pub page_w: f32 = 0.0
     pub page_h: f32 = 0.0
+    /// The place in whole px that images count from now, which goes with them when it isn't the page's corner.
+    corner: PointF = PointF { x: 0.0, y: 0.0 }
 }
+
+/// What the document of a frame draws. `node` is the `iframe`, and `from` how far its window is scrolled.
+pub struct Inset { pub node: nt.base.NodeId, pub list: Box<List>, pub from: nt.base.Point }
 
 pub fn List.new() -> List { List { bytes: std.bytes.Bytes.new() } }
 pub fn List.clear(mut l: List) {
@@ -462,6 +472,16 @@ pub fn List.sheet(mut l: List, bounds: RectF) {
     put_rect(mut l, RectF { x, y, w: minf(maxf(bounds.w, 0.0), MOST_SHEET), h: minf(maxf(bounds.h, 0.0), MOST_SHEET) })
 }
 
+/// Says afterwards what the layer that starts at byte `at` holds.
+fn List.bound_layer(mut l: List, at: u64, bounds: RectF) {
+    let i: u64 = 0
+    for v in [bounds.x, bounds.y, bounds.w, bounds.h] {
+        let bits = v.to_bits()
+        for k in 0..4 { l.bytes.set(at + 12 + i * 4 + k, (bits >> (k * 8).to_u32() & 0xff).to_u8()) }
+        i += 1
+    }
+}
+
 /// Starts a layer that keeps what is drawn so far only where it is opaque itself, or light. Close it with
 /// [[List.restore]].
 pub fn List.mask_layer(mut l: List, by_lightness: bool) {
@@ -473,19 +493,20 @@ pub fn List.mask_layer(mut l: List, by_lightness: bool) {
 }
 
 pub fn List.image(mut l: List, id: nt.base.ImageId, source: RectF, target: RectF, sampling: u32) {
-    head(mut l, OP_IMAGE, 10)
+    head(mut l, OP_IMAGE, if l.has_corner() { 12 } else { 10 })
     put_word(mut l, id.raw)
     put_rect(mut l, source)
     put_rect(mut l, target)
     put_word(mut l, sampling)
+    put_corner(mut l)
 }
 
 /// All of an image, for [[List.image_tiles]].
 priv const WHOLE: RectF = RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
 
-/// Copies of `part` of an image, with the corner of one at `first`. An empty `part` is all of it.
+/// Copies of `part` of an image, with the corner of one at `first`, which counts from [[List.corner]]. An empty `part` is all of it.
 pub fn List.image_tiles(mut l: List, id: nt.base.ImageId, sampling: u32, target: RRect, first: PointF, scale: PointF, room: PointF, part: RectF) {
-    head(mut l, OP_IMAGE_TILES, 24)
+    head(mut l, OP_IMAGE_TILES, if l.has_corner() { 26 } else { 24 })
     put_word(mut l, id.raw)
     put_word(mut l, sampling)
     put_rrect(mut l, target)
@@ -494,6 +515,14 @@ pub fn List.image_tiles(mut l: List, id: nt.base.ImageId, sampling: u32, target:
         put(mut l, p.y)
     }
     put_rect(mut l, part)
+    put_corner(mut l)
+}
+
+priv fn List.has_corner(l: List) -> bool { l.corner.x != 0.0 || l.corner.y != 0.0 }
+priv fn put_corner(mut l: List) {
+    if !l.has_corner() { return }
+    put(mut l, l.corner.x)
+    put(mut l, l.corner.y)
 }
 
 pub fn List.box_shadow(mut l: List, r: RRect, offset: PointF, sigma: f32, color: nt.base.Color) {
@@ -955,16 +984,17 @@ pub shareable service Raster {
     // The bitmaps of canvas elements, which display lists draw as images. 0 is no canvas. None of
     // these may run while a list that shows the canvas is replayed.
 
-    /// A clear bitmap, or a black one. 0 when Chromium does not allow the size.
-    fn open_canvas(width: u32, height: u32, opaque: bool) -> nt.base.ImageId
+    /// A clear bitmap, or a black one, by the bits of `nt.canvas.OPAQUE` and its neighbors. 0 when Chromium
+    /// does not allow the size.
+    fn open_canvas(width: u32, height: u32, format: u32) -> nt.base.ImageId
     /// The pixels as they are now, for a pattern.
     fn copy_canvas(canvas: nt.base.ImageId) -> nt.base.ImageId
     fn close_canvas(canvas: nt.base.ImageId)
     /// Runs a list of `nt.canvas`. The bitmap has the number that this returns from then on, so that a
     /// display list differs when its pixels do. 0 for a malformed list, which changes nothing.
     fn draw_canvas(canvas: nt.base.ImageId, list: [u8]) -> nt.base.ImageId
-    /// R G B A, not premultiplied, and clear outside of the canvas.
-    fn read_canvas(canvas: nt.base.ImageId, area: nt.base.PxRect, mut pixels: [u8]) -> bool
+    /// R G B A in that format, not premultiplied, and clear outside of the canvas.
+    fn read_canvas(canvas: nt.base.ImageId, area: nt.base.PxRect, format: u32, mut pixels: [u8]) -> bool
     /// A PNG or JPEG file. A quality outside of 0 to 1 is the default. Empty when it fails.
     fn encode_canvas(canvas: nt.base.ImageId, jpeg: bool, quality: f32) -> Vec<u8>
     /// Whether a path of `nt.canvas` holds a point.

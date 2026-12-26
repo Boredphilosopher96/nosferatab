@@ -42,6 +42,9 @@ pub struct Stuck {
     pub node: nt.base.NodeRef
     /// What covers it, or none.
     pub by: nt.base.NodeRef
+    /// The documents of both, as [[frame_number]] counts them.
+    pub frame: u32 = 0
+    pub by_frame: u32 = 0
 }
 
 /// An element that can be used, and the point to use it at, in CSS px of the viewport.
@@ -49,11 +52,12 @@ pub struct Stuck {
 pub struct Spot { pub node: nt.base.NodeRef, pub x: f64, pub y: f64 }
 
 @derive(Copy)
-priv struct Look { trouble: Option<Trouble>, by: nt.base.NodeRef, x: f64, y: f64, box: nt.page.CssRect }
+priv struct Look { trouble: Option<Trouble>, by: nt.base.NodeRef, by_frame: u32, x: f64, y: f64, box: nt.page.CssRect }
 
-/// One look at the element. Brings layout up to date, and scrolls to an element that could be used.
-priv fn examine(mut p: nt.page.Page, node: nt.base.NodeRef, need: Need) -> Look needs { nt.text.Shaper } {
-    let look = Look { trouble: .Some(.Missing), by: no_node(), x: 0.0, y: 0.0, box: nt.page.CssRect.zero() }
+/// One look at the element. Brings layout up to date, and scrolls to an element that could be used. Only
+/// the part of the window inside `limit` counts.
+priv fn examine(mut p: nt.page.Page, node: nt.base.NodeRef, need: Need, limit: nt.page.CssRect) -> Look needs { nt.text.Shaper } {
+    let look = Look { trouble: .Some(.Missing), by: no_node(), by_frame: 0, x: 0.0, y: 0.0, box: nt.page.CssRect.zero() }
     // Also when the element is missing, or [[has_changed]] would find the page changed for ever.
     let found = p.connected(node)
     if found is .Some(n) { p.find_boxes(n) } else { p.bring_to(.Paint) }
@@ -72,14 +76,13 @@ priv fn examine(mut p: nt.page.Page, node: nt.base.NodeRef, need: Need) -> Look 
     if p.reveal(n, nt.page.CENTER_IF_HIDDEN, nt.page.CENTER_IF_HIDDEN, false, true) { look.box = p.border_box(n) ?? box }
     let boxes: Vec<nt.page.CssRect> = []
     p.boxes(n, mut boxes)
-    let view = p.options.viewport.size
     let found = false
     for on_page in boxes {
         let b = p.in_window(on_page)
-        let left = std.num.max(b.x, 0.0)
-        let top = std.num.max(b.y, 0.0)
-        let right = std.num.min(b.x + b.w, view.w.to_f64())
-        let bottom = std.num.min(b.y + b.h, view.h.to_f64())
+        let left = std.num.max(b.x, limit.x)
+        let top = std.num.max(b.y, limit.y)
+        let right = std.num.min(b.x + b.w, limit.x + limit.w)
+        let bottom = std.num.min(b.y + b.h, limit.y + limit.h)
         // Playwright leaves out parts smaller than this.
         if right <= left || bottom <= top || (right - left) * (bottom - top) <= 0.99 { continue }
         look.x = (left + right) / 2.0
@@ -163,19 +166,30 @@ priv fn is_reached(p: nt.page.Page, n: nt.base.NodeId, hit: nt.base.NodeId) -> b
     false
 }
 
-/// What the page was like at the last look, to tell whether another look is worth it.
+/// What the page and its frames were like at the last look, to tell whether another look is worth it.
+/// `version` and `frame` are sums over all documents, and `documents` tells when there is a new one.
 @derive(Copy, Eq)
-priv struct Mark { version: u64, frame: u64, moving: bool }
+priv struct Mark { version: u64, documents: u32, frame: u64, moving: bool }
 
 priv fn mark_of(h: Host, moving: bool) -> Mark {
-    let version = h.page.with({ mut p => p.doc.version() }) ?? 0
-    let frame = h.realm({ mut r => r.last_frame }) ?? 0
-    Mark { version, frame, moving }
+    let m = Mark { version: 0, documents: topmost(h).with_web({ mut w => w.subframes.last_document }) ?? 0, frame: 0, moving }
+    for x in family(topmost(h)) {
+        m.version += x.page.with({ mut p => p.doc.version() }) ?? 0
+        m.frame += x.realm({ mut r => r.last_frame }) ?? 0
+    }
+    m
 }
 
 priv fn has_changed(h: Host, m: Mark) -> bool {
-    if m.moving && h.realm({ mut r => r.last_frame != m.frame }) == .Some(true) { return true }
-    h.page.with({ mut p => p.stale > .Paint || p.doc.version() != m.version }) ?? true
+    let now = mark_of(h, m.moving)
+    if m.moving && now.frame != m.frame || now.version != m.version || now.documents != m.documents { return true }
+    for x in family(topmost(h)) { if x.page.with({ mut p => p.stale > .Paint }) != .Some(false) { return true } }
+    false
+}
+
+/// Frames don't lay out with the page around them.
+priv fn lay_out_all(h: Host) needs { nt.text.Shaper } {
+    for x in family(topmost(h)) { let _ = x.page.with({ mut p => p.bring_to(.Paint) }) }
 }
 
 /// What an agent asks for.
@@ -208,43 +222,55 @@ pub fn Attempt.is_due(t: Attempt, h: Host) -> bool {
 
 /// Acts if the element can be used now, and answers where. `None` means not yet. Look the element up
 /// again for each step, because pages replace elements. The pointer goes to the element first, and the
-/// element must still be in front afterwards, except to fill it.
+/// element must still be in front afterwards, except to fill it. `h` is the element's own document, which can
+/// be in a frame.
 pub fn Attempt.step(mut t: Attempt, h: Host, action: Gesture, modifiers: u32, target: nt.base.NodeRef) -> Option<Result<Spot, Stuck>>
     needs { Js, nt.text.Shaper }
 {
     let need = match action { .Click { .. } => Need.Click, .Fill { .. } => Need.Fill, _ => Need.Hover }
+    let top = topmost(h)
+    let frame = frame_number(h)
     // Hovering can move the element, so its new place is worth another look at once.
     let node = if need == .Fill { field_behind(h, target) } else { target }
     for _ in 0..3 {
-        let l = h.page.with({ mut p => examine(mut p, node, need) })?
+        let l = look_through(h, node, need)?
         // Only animation frames move a box from one frame to the next.
-        let animated = h.realm({ mut r => r.frames.is_wanted() }) == .Some(true)
+        let animated = is_animated(h)
         let still = need == .Fill || !animated || t.last == .Some(l.box)
         t.last = if l.trouble.is_none() || l.trouble == .Some(.Covered) { .Some(l.box) } else { .None }
-        t.stuck = Stuck { why: l.trouble ?? .Moving, node, by: l.by }
+        t.stuck = Stuck { why: l.trouble ?? .Moving, node, by: l.by, frame, by_frame: l.by_frame }
         if l.trouble.is_some() || !still { break }
         let spot = Spot { node, x: l.x, y: l.y }
-        if action is .Fill { text } { return .Some(if fill_now(h, node, text) { .Ok(spot) } else { .Err(Stuck { why: .BadValue, node, by: no_node() }) }) }
-        mouse(h, Mouse { kind: .Move, x: l.x, y: l.y, modifiers })
-        let again = h.page.with({ mut p => examine(mut p, node, need) })?
+        if action is .Fill { text } { return .Some(if fill_now(h, node, text) { .Ok(spot) } else { .Err(Stuck { why: .BadValue, node, by: no_node(), frame }) }) }
+        mouse(top, Mouse { kind: .Move, x: l.x, y: l.y, modifiers })
+        let again = look_through(h, node, need)?
         if again.trouble.is_none() && again.x == l.x && again.y == l.y {
-            do_at(h, l.x, l.y, action, modifiers)
+            do_at(top, l.x, l.y, action, modifiers)
             return .Some(.Ok(spot))
         }
-        t.stuck = Stuck { why: again.trouble ?? .Moving, node, by: again.by }
+        t.stuck = Stuck { why: again.trouble ?? .Moving, node, by: again.by, frame, by_frame: again.by_frame }
         if again.trouble.is_some() || t.last == .Some(again.box) { break }
     }
+    lay_out_all(h)
     t.mark = .Some(mark_of(h, t.stuck.why == .Moving))
     .None
+}
+
+/// Whether the document or a page around it draws animation frames.
+priv fn is_animated(h: Host) -> bool {
+    if h.realm({ mut r => r.frames.is_wanted() }) == .Some(true) { return true }
+    for a in frames_around(h) { if a.host.realm({ mut r => r.frames.is_wanted() }) == .Some(true) { return true } }
+    false
 }
 
 /// The field that filling `target` would fill, once it can take text. Otherwise it counts as a step that
 /// came to nothing.
 pub fn Attempt.field(mut t: Attempt, h: Host, target: nt.base.NodeRef) -> Option<nt.base.NodeRef> needs { nt.text.Shaper } {
     let node = field_behind(h, target)
-    let l = h.page.with({ mut p => examine(mut p, node, .Fill) })?
+    let l = look_through(h, node, .Fill)?
     let .Some(why) = l.trouble else { return .Some(node) }
-    t.stuck = Stuck { why, node, by: l.by }
+    t.stuck = Stuck { why, node, by: l.by, frame: frame_number(h), by_frame: l.by_frame }
+    lay_out_all(h)
     t.mark = .Some(mark_of(h, false))
     .None
 }
@@ -273,8 +299,9 @@ priv const DRAG_TASKS: u32 = 200
 
 /// Drags from where [[Attempt.step]] put the pointer to the element that `find` gives, or to the point
 /// `to`. The page can react between the steps, since libraries change it once a drag has begun. If there
-/// is no way to the element, lets go where the drag began.
-pub fn drag_from(h: Host, x: f64, y: f64, to: Option<(f64, f64)>, find: Host -> nt.base.NodeRef) -> Result<Spot, Stuck>
+/// is no way to the element, lets go where the drag began. `h` is the outermost document. `find` also tells
+/// in which one the element is.
+pub fn drag_from(h: Host, x: f64, y: f64, to: Option<(f64, f64)>, find: Host -> (Host, nt.base.NodeRef)) -> Result<Spot, Stuck>
     needs { Js, nt.text.Shaper, std.sys.Fs, std.sys.Clock, nt.net.Fetcher }
 {
     hand_over_drags(h, false)
@@ -291,14 +318,14 @@ pub fn drag_from(h: Host, x: f64, y: f64, to: Option<(f64, f64)>, find: Host -> 
             spot.x = point.0
             spot.y = point.1
         } else {
-            let node = find(h)
-            let l = h.page.with({ mut p => examine(mut p, node, .Hover) }) ?? Look { trouble: .Some(.Missing), by: no_node(), x: 0.0, y: 0.0, box: nt.page.CssRect.zero() }
+            let (own, node) = find(h)
+            let l = look_through(own, node, .Hover) ?? Look { trouble: .Some(.Missing), by: no_node(), by_frame: 0, x: 0.0, y: 0.0, box: nt.page.CssRect.zero() }
             // Later, what is dragged can be in front of it, as in a list that sorts itself.
             if i > 0 && l.trouble.is_some() { break }
             if l.trouble is .Some(why) {
                 mouse(h, at)
                 mouse(h, Mouse { kind: .Up, ..at })
-                return .Err(Stuck { why, node, by: l.by })
+                return .Err(Stuck { why, node, by: l.by, frame: frame_number(own), by_frame: l.by_frame })
             }
             spot = Spot { node, x: l.x, y: l.y }
         }

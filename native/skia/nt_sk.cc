@@ -70,7 +70,6 @@ struct Font {
 };
 
 SkFontMgr *system_fonts() {
-  start_skia();
   static SkFontMgr *mgr = [] {
 #ifdef __APPLE__
     // Skia's manager begins by listing the families of its collection, only to number them. For all
@@ -113,7 +112,7 @@ struct Table {
   }
 };
 // Never destroyed, because threads may still draw while the process exits.
-Table<Font> &fonts() { start_skia(); static auto *t = new Table<Font>; return *t; }
+Table<Font> &fonts() { static auto *t = new Table<Font>; return *t; }
 
 // As GLYPH_REACH in engine/paint/strips.blood, or further when the font says that it has wider glyphs,
 // such as a word drawn as one. Skia's own bold and slant add to that.
@@ -453,7 +452,8 @@ bool list_is_sound(const uint8_t *list, size_t words, bool &looks, int level = 0
     const uint8_t *p = list + at * 4;
     bool open = op == kGlyphs || op == kClipInk || op == kClipPath || op == kFillPath || op == kStrokePath || op == kShadowPath || op == kShadowGlyphs ||
                 op == kGradient || op == kFilterLayer || op == kShape || op == kBackdrop || op == kPlane;
-    if (open ? n < kWords[op] : n != kWords[op]) return false;
+    bool has_corner = (op == kImage || op == kImageTiles) && n == kWords[op] + 2;
+    if (open ? n < kWords[op] : n != kWords[op] && !has_corner) return false;
     switch (op) {
       case kSheet:
         // !(a <= b), so that NaN is refused as well.
@@ -1001,6 +1001,16 @@ void add_seen_rows(const uint8_t *list, size_t words, const nt_sk_tile &t, int64
   }
 }
 
+// An image can end in the corner that its places count from in Chromium. As floats, places far down a page have
+// fewer bits left for the parts of a px, which decide between two pixels of an image. Moves the canvas there and
+// answers by how much.
+SkVector count_from_corner(SkCanvas &canvas, uint32_t op, const uint8_t *p, size_t n) {
+  if (n == kWords[op]) return {0, 0};
+  SkVector by = {number(p, n - 2), number(p, n - 1)};
+  canvas.translate(by.x(), by.y());
+  return by;
+}
+
 void draw(SkCanvas &canvas, uint32_t op, const uint8_t *p, size_t n) {
   switch (op) {
     // Only the compositor puts a sheet on tiles. See `draw_sheet`.
@@ -1035,10 +1045,18 @@ void draw(SkCanvas &canvas, uint32_t op, const uint8_t *p, size_t n) {
     case kLine: canvas.drawLine(number(p, 0), number(p, 1), number(p, 2), number(p, 3), stroke_at(p, 4)); break;
     case kGlyphs: draw_glyphs(canvas, p, n); break;
     case kClipInk: clip_ink(canvas, p, n); break;
-    case kImage: draw_image(canvas, word(p, 0), rect_at(p, 1), rect_at(p, 5), word(p, 9)); break;
-    case kImageTiles:
-      draw_image_tiles(canvas, word(p, 0), word(p, 1), rrect_at(p, 2), {number(p, 14), number(p, 15)}, {number(p, 16), number(p, 17)}, {number(p, 18), number(p, 19)}, rect_at(p, 20));
+    case kImage: {
+      SkAutoCanvasRestore restore(&canvas, true);
+      SkVector by = count_from_corner(canvas, op, p, n);
+      draw_image(canvas, word(p, 0), rect_at(p, 1), rect_at(p, 5).makeOffset(-by), word(p, 9));
       break;
+    }
+    case kImageTiles: {
+      SkAutoCanvasRestore restore(&canvas, true);
+      SkVector by = count_from_corner(canvas, op, p, n);
+      draw_image_tiles(canvas, word(p, 0), word(p, 1), rrect_at(p, 2).makeOffset(-by.x(), -by.y()), {number(p, 14), number(p, 15)}, {number(p, 16), number(p, 17)}, {number(p, 18), number(p, 19)}, rect_at(p, 20));
+      break;
+    }
     case kTransform3d: canvas.concat(matrix3_at(p)); break;
     // How a plane is drawn that lies in too many others.
     case kPlane:
@@ -1865,13 +1883,15 @@ void prepare(const uint8_t *list, size_t words, const nt_sk_tile &t) {
   SkNoDrawCanvas canvas(t.w, t.h);
   canvas.translate(SkIntToScalar(-t.x), SkIntToScalar(-t.y));
   canvas.scale(t.scale, t.scale);
+  SkVector by;
   for (size_t at = 0; at < words;) {
     uint32_t head = word(list, at++);
     const uint8_t *p = list + at * 4;
     switch (head & 0xff) {
       case kImage: prepare_image(canvas, word(p, 0), rect_at(p, 1), rect_at(p, 5), word(p, 9)); break;
       case kImageTiles:
-        prepare_image_tiles(canvas, word(p, 0), word(p, 1), rrect_at(p, 2), {number(p, 14), number(p, 15)}, {number(p, 16), number(p, 17)}, {number(p, 18), number(p, 19)}, rect_at(p, 20));
+        by = (head >> 8) > kWords[kImageTiles] ? SkVector{number(p, 24), number(p, 25)} : SkVector{0, 0};
+        prepare_image_tiles(canvas, word(p, 0), word(p, 1), rrect_at(p, 2), {number(p, 14) + by.x(), number(p, 15) + by.y()}, {number(p, 16), number(p, 17)}, {number(p, 18), number(p, 19)}, rect_at(p, 20));
         break;
       case kSave: case kRestore: case kTransform: case kClipRect: case kClipRRect: case kTransform3d: draw(canvas, head & 0xff, p, head >> 8); break;
       case kPlane: {
@@ -1890,6 +1910,11 @@ void prepare(const uint8_t *list, size_t words, const nt_sk_tile &t) {
 }
 
 }  // namespace
+
+// Skia chooses the code for this processor here. Whatever it makes before that, such as the numbers by which it
+// tells color spaces apart, doesn't fit what it makes later, and gradients then came out differently in a process
+// that had measured text or decoded an image before its first picture. So this runs before everything else.
+__attribute__((constructor)) static void start_skia() { SkGraphics::Init(); }
 
 bool nt_sk_glyph_font(uint32_t font, float size, SkFont *out) {
   auto f = fonts().get(font);
@@ -2219,7 +2244,6 @@ int32_t nt_sk_replay(const uint8_t *list, size_t len, const nt_sk_tile *t, uint3
   if (open && !open->is_of(list, words)) open = nullptr;
   if (!open && !list_is_sound(list, words, looks)) return 0;
   struct Note { ~Note() { drawing_now = nullptr, nt_sk_drew(); } } at_the_end;
-  start_skia();
   drawing_now = open.get();
   // Threads that need the same outlines share the work.
   if (open) for (auto &path : open->paths) path.second->begin();
