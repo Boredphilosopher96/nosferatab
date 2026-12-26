@@ -776,6 +776,17 @@ v8::Intercepted index_get(uint32_t i, const v8::PropertyCallbackInfo<Value> &inf
   nt_v8_arg a{NT_V8_NUMBER, 0, 0, 0, double(i), 0};
   return ask(w, *m, info, &a, 1, text) ? v8::Intercepted::kYes : v8::Intercepted::kNo;
 }
+// The indexes are own properties, so `for...in` and `Object.keys` of a list have them.
+void index_list(const v8::PropertyCallbackInfo<v8::Array> &info) {
+  v8::Isolate *iso = info.GetIsolate();
+  Local<v8::Context> cx = iso->GetCurrentContext();
+  Local<Value> length;
+  uint32_t n = 0;
+  if (info.Holder()->GetRealNamedProperty(cx, v8::String::NewFromUtf8Literal(iso, "length")).ToLocal(&length) && length->IsNumber()) n = length->Uint32Value(cx).FromMaybe(0);
+  std::vector<Local<Value>> all(n);
+  for (uint32_t i = 0; i < n; i++) all[i] = v8::Integer::NewFromUnsigned(iso, i);
+  info.GetReturnValue().Set(v8::Array::New(iso, all.data(), n));
+}
 v8::Intercepted name_get(Local<v8::Name> name, const v8::PropertyCallbackInfo<Value> &info) {
   World *w = world_of(info.GetIsolate()->GetCurrentContext());
   Method *m = trap_of(w, info.Data(), NT_V8_NAMED);
@@ -837,6 +848,20 @@ void describe_failure(nt_v8_rt *rt, Local<v8::Context> cx, Local<Value> thrown, 
     f.column = uint32_t(m->GetStartColumn(cx).FromMaybe(-1) + 1);
     Local<Value> url = m->GetScriptResourceName();
     if (!url.IsEmpty() && url->IsString()) f.url = utf8(iso, url.As<v8::String>());
+    // What the page's own parts report counts for the script that called them, if any did.
+    if (f.url.empty()) {
+      Local<v8::StackTrace> now = v8::StackTrace::CurrentStackTrace(iso, 16);
+      if (now->GetFrameCount() > 0) f.line = f.column = 0;
+      for (int i = 0; i < now->GetFrameCount(); i++) {
+        Local<v8::StackFrame> frame = now->GetFrame(iso, uint32_t(i));
+        Local<v8::String> name = frame->GetScriptName();
+        if (name.IsEmpty() || name->Length() == 0) continue;
+        f.url = utf8(iso, name);
+        f.line = uint32_t(frame->GetLineNumber());
+        f.column = uint32_t(frame->GetColumn());
+        break;
+      }
+    }
     // An error object counts as thrown where it was made, as in Chromium.
     Local<v8::StackTrace> made;
     if (thrown->IsNativeError() && f.message.rfind("SyntaxError", 0) != 0) made = v8::Exception::GetStackTrace(thrown);
@@ -1212,6 +1237,8 @@ Local<v8::FunctionTemplate> template_of(nt_v8_rt *rt, size_t iface) {
   v8::EscapableHandleScope hs(iso);
   Local<v8::FunctionTemplate> t = v8::FunctionTemplate::New(iso, interface_called, v8::Integer::NewFromUnsigned(iso, uint32_t(iface)));
   Local<v8::ObjectTemplate> proto = t->PrototypeTemplate();
+  // The members of a global object are its own properties, by Web IDL's [Global].
+  Local<v8::ObjectTemplate> holder = rt->window >= 0 && iface == size_t(rt->window) ? t->InstanceTemplate() : proto;
   Local<v8::String> title = literal(iso, k.name);
   t->SetClassName(title);
   if (k.parent >= 0) t->Inherit(template_of(rt, size_t(k.parent)));  // parents come first in the table
@@ -1232,7 +1259,7 @@ Local<v8::FunctionTemplate> template_of(nt_v8_rt *rt, size_t iface) {
     if (m->kind == NT_V8_CONSTANT) {
       auto attrs = static_cast<v8::PropertyAttribute>(v8::ReadOnly | v8::DontDelete);
       t->Set(key, v8::Number::New(iso, m->constant), attrs);
-      proto->Set(key, v8::Number::New(iso, m->constant), attrs);
+      holder->Set(key, v8::Number::New(iso, m->constant), attrs);
       continue;
     }
     Local<v8::Signature> receiver;
@@ -1242,17 +1269,35 @@ Local<v8::FunctionTemplate> template_of(nt_v8_rt *rt, size_t iface) {
         ? v8::FunctionTemplate::NewWithCache(iso, member_called, constant_key(iso, m->name), self, receiver)
         : local<v8::FunctionTemplate>(v8__FunctionTemplate__New(iso, m->near ? near_callback(m->near) : member_called, raw(self), raw(receiver), int(m->required),
                                                                 v8::ConstructorBehavior::kThrow, v8::SideEffectType::kHasSideEffect, &type_call, m->near == 'T'));
-    if (m->kind == NT_V8_METHOD) { proto->Set(key, f); continue; }
+    if (m->kind == NT_V8_METHOD) { holder->Set(key, f); continue; }
     if (m->kind == NT_V8_STATIC) { t->Set(key, f); continue; }
     // A template keeps only the last definition of a name, so both halves always go together.
     auto &[get, set] = accessors[m->name];
     f->SetClassName(literal(iso, (m->kind == NT_V8_GETTER ? "get " : "set ") + m->name));
     (m->kind == NT_V8_GETTER ? get : set) = f;
-    (is_window ? t->InstanceTemplate() : proto)->SetAccessorProperty(key, get, set);
+    // `isTrusted` can't be forged: each event has it as its own, by Web IDL's [LegacyUnforgeable].
+    if (m->name == "isTrusted") { rt->trusted.Reset(iso, get); rt->trusted_owner = int(iface); continue; }
+    holder->SetAccessorProperty(key, get, set);
   }
+  for (int at = int(iface); at >= 0 && !rt->trusted.IsEmpty(); at = rt->interfaces[size_t(at)].parent)
+    if (at == rt->trusted_owner) t->InstanceTemplate()->SetAccessorProperty(literal(iso, "isTrusted"), rt->trusted.Get(iso), {}, v8::DontDelete);
+  // Names that handler attributes don't find on elements, by Web IDL's [Unscopable].
+  Local<v8::ObjectTemplate> hidden;
+  for (Method *m : k.members) {
+    if (m->kind == NT_V8_SETTER) continue;  // its getter counts
+    static const char *const names[] = {"after", "append", "before", "fullscreen", "prepend", "remove", "replaceChildren", "replaceWith", "slot"};
+    if (k.name != "Element" && k.name != "Document" && k.name != "DocumentFragment" && k.name != "CharacterData" && k.name != "DocumentType") break;
+    if (std::none_of(std::begin(names), std::end(names), [&](const char *n) { return m->name == n; })) continue;
+    if (hidden.IsEmpty()) hidden = v8::ObjectTemplate::New(iso);
+    hidden->Set(literal(iso, m->name), v8::True(iso));
+  }
+  // Blink's has no prototype. This one must not find anything on it either.
+  for (const char *n : {"constructor", "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable", "toLocaleString", "toString", "valueOf"})
+    if (!hidden.IsEmpty()) hidden->Set(literal(iso, n), v8::Undefined(iso), v8::DontEnum);
+  if (!hidden.IsEmpty()) proto->Set(v8::Symbol::GetUnscopables(iso), hidden, static_cast<v8::PropertyAttribute>(v8::ReadOnly | v8::DontEnum));
   Local<Value> data = v8::Integer::NewFromUnsigned(iso, uint32_t(iface));
   if (k.traps[NT_V8_INDEX]) {
-    t->InstanceTemplate()->SetHandler(v8::IndexedPropertyHandlerConfiguration(index_get, nullptr, nullptr, nullptr, nullptr, data));
+    t->InstanceTemplate()->SetHandler(v8::IndexedPropertyHandlerConfiguration(index_get, nullptr, nullptr, nullptr, index_list, data));
     proto->SetIntrinsicDataProperty(v8::Symbol::GetIterator(iso), v8::kArrayProto_values, v8::DontEnum);
   }
   if (k.traps[NT_V8_NAMED] || k.traps[NT_V8_NAMED_SET] || k.traps[NT_V8_NAMED_DELETE] || k.traps[NT_V8_NAMED_KEYS]) {
@@ -1697,6 +1742,21 @@ nt_v8_val nt_v8_run(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size_t 
   if (own && rt->own_scripts.size() < 16) rt->own_scripts.push_back({std::string(text), v8::Global<v8::UnboundScript>(iso, script->GetUnboundScript())});
   return make(rt, r);
 }
+nt_v8_val nt_v8_compile_handler(nt_v8_rt *rt, uint32_t world, const uint8_t *name, size_t name_len, int32_t on_error, const uint8_t *body, size_t len, const uint8_t *url, size_t url_len, const nt_v8_val *scopes, size_t scope_count) {
+  NT_TRY(rt, world);
+  Local<v8::String> s, n, title;
+  if (!nt_str(iso, body, len).ToLocal(&s) || !nt_str(iso, url, url_len).ToLocal(&n) || !nt_str(iso, name, name_len).ToLocal(&title)) { fail_with(rt, "RangeError: the script is too large"); return 0; }
+  Local<v8::String> params[] = {literal(iso, "event"), literal(iso, "source"), literal(iso, "lineno"), literal(iso, "colno"), literal(iso, "error")};
+  Local<v8::Object> around[4];
+  size_t count = 0;
+  for (size_t i = 0; i < scope_count && count < 4; i++)
+    if (Local<Value> v = value(rt, scopes[i]); v->IsObject()) around[count++] = v.As<v8::Object>();
+  v8::ScriptCompiler::Source source(s, v8::ScriptOrigin(n));
+  Local<v8::Function> f;
+  if (!v8::ScriptCompiler::CompileFunction(cx, &source, on_error ? 5 : 1, params, count, around).ToLocal(&f)) return caught(rt, cx, tc);
+  f->SetName(title);
+  return make(rt, f);
+}
 nt_v8_val nt_v8_invoke(nt_v8_rt *rt, uint32_t world, nt_v8_val function, nt_v8_val self, const nt_v8_val *args, size_t argc) {
   NT_TRY(rt, world);
   if (find(rt, function).IsEmpty()) return nt_v8_undefined(rt);
@@ -2125,6 +2185,17 @@ int32_t nt_v8_is_alive(nt_v8_rt *rt, nt_v8_val v) {
   if (!rt->iso) return 0;
   Enter e(rt);
   return !find(rt, v).IsEmpty();
+}
+int32_t nt_v8_promise_state(nt_v8_rt *rt, nt_v8_val v, int32_t tell) {
+  Enter e(rt);
+  Local<Value> value = find(rt, v).As<Value>();
+  if (value.IsEmpty() || !value->IsPromise()) return 0;
+  Local<v8::Promise> p = value.As<v8::Promise>();
+  Local<v8::Context> cx;
+  if (!p->GetCreationContext(rt->iso).ToLocal(&cx)) return 0;
+  Local<v8::Private> told = v8::Private::ForApi(rt->iso, literal(rt->iso, "nt.told"));
+  if (tell && !p->HasHandler()) (void)p->SetPrivate(cx, told, v8::True(rt->iso));
+  return (p->HasHandler() ? 0 : 1) | (p->HasPrivate(cx, told).FromMaybe(false) ? 2 : 0);
 }
 void nt_v8_drop(nt_v8_rt *rt, nt_v8_val v) { drop(rt, v); }
 uint64_t nt_v8_roots(nt_v8_rt *rt) { return rt->roots; }
