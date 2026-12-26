@@ -54,7 +54,10 @@ NT_API void nt_net_start(nt_net *, uint64_t key, const uint8_t *method, size_t m
 NT_API void nt_net_send(nt_net *, uint64_t key, const uint8_t *bytes, size_t len);
 /* Ends a request or a stream. No event for `key` follows. */
 NT_API void nt_net_cancel(nt_net *, uint64_t key);
-/* The same for all requests of a client. */
+/* Reads no more of an answer's body from its connection until told to go on, so the server has to wait.
+ * Events that are there already still come. */
+NT_API void nt_net_hold(nt_net *, uint64_t key, uint32_t on);
+/* The same as nt_net_cancel for all requests of a client. */
 NT_API void nt_net_leave(nt_net *, uint32_t client);
 /* A descriptor that is readable while events wait, for those who sleep on several things at once.
  * Leave reading it to this library. -1 when the system has none left. */

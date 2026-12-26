@@ -62,8 +62,8 @@ typedef struct job {
   int is_open, readable, writable;
   uint64_t key;
   uint32_t status, flags;
-  int cancelled; /* under the lock */
-  int answered, paused;
+  int cancelled, held; /* under the lock */
+  int answered, paused, goes_on;
   char detail[CURL_ERROR_SIZE];
 } job;
 
@@ -81,6 +81,7 @@ struct nt_net {
   /* A pipe that holds a byte while events wait. Made when somebody asks for it. */
   int wake[2], has_wake;
   int started, closing, full;
+  int released; /* a held job may go on */
   /* Of the thread that takes events. */
   event *lent;
   char *ca_file;
@@ -202,8 +203,9 @@ static size_t on_body(char *data, size_t size, size_t n, void *user) {
     j->drained += len;
     return may_drain(j) && j->drained <= DRAIN_MAX ? len : CURL_WRITEFUNC_ERROR;
   }
-  if (net->queued >= QUEUE_MAX) {
-    net->full = 1;
+  if (net->queued >= QUEUE_MAX || j->held) {
+    /* A held one must not keep the others waiting. */
+    if (!j->held) net->full = 1;
     j->paused = 1;
     pthread_mutex_unlock(&net->lock);
     return CURL_WRITEFUNC_PAUSE;
@@ -571,6 +573,8 @@ static void *run(void *user) {
     int closing = net->closing;
     int resume = net->full && net->queued <= QUEUE_MAX / 2;
     if (resume) net->full = 0;
+    resume |= net->released;
+    net->released = 0;
     job **end = &net->incoming;
     while (*end) end = &(*end)->next;
     *end = net->running;
@@ -584,7 +588,10 @@ static void *run(void *user) {
         *at = j->next;
         j->next = gone;
         gone = j;
-      } else at = &j->next;
+      } else {
+        j->goes_on = resume && j->paused && !j->held;
+        at = &j->next;
+      }
     }
     pthread_mutex_unlock(&net->lock);
     while (gone) {
@@ -606,7 +613,7 @@ static void *run(void *user) {
     }
     if (resume)
       for (job *j = net->running; j; j = j->next)
-        if (j->paused) {
+        if (j->goes_on) {
           j->paused = 0;
           curl.easy_pause(j->curl, CURLPAUSE_CONT);
         }
@@ -819,6 +826,17 @@ static void cancel(nt_net *net, uint64_t key, int shift) {
 }
 
 void nt_net_cancel(nt_net *net, uint64_t key) { cancel(net, key, 0); }
+void nt_net_hold(nt_net *net, uint64_t key, uint32_t on) {
+  pthread_mutex_lock(&net->lock);
+  job *lists[] = {net->incoming, net->running};
+  for (int i = 0; i < 2; i++)
+    for (job *j = lists[i]; j; j = j->next)
+      if (j->key == key) j->held = on != 0;
+  if (!on) net->released = 1;
+  int started = net->started;
+  pthread_mutex_unlock(&net->lock);
+  if (started && !on) curl.multi_wakeup(net->multi);
+}
 void nt_net_leave(nt_net *net, uint32_t client) { cancel(net, client, 32); }
 
 int32_t nt_net_wake_fd(nt_net *net) {

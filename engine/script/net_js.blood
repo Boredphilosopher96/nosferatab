@@ -32,7 +32,7 @@ pub const NET_SETUP: str = r#"load => {
 }"#
 
 /// Called with the functions of [[net_call]], in the order of [[NET_FUNCTIONS]].
-pub const NET_SOURCE: str = r#"(parseUrl, changeUrl, unescape, encode, decode, encodingOf, start, cancel, keepBlob, dropBlob, documentUrl, random, openSocket, sendSocket, closeSocket, setTimeout, clearTimeout, complain) => {
+pub const NET_SOURCE: str = r#"(parseUrl, changeUrl, unescape, encode, decode, encodingOf, start, cancel, keepBlob, dropBlob, documentUrl, random, openSocket, sendSocket, closeSocket, holdRequest, setTimeout, clearTimeout, complain) => {
 'use strict';
 const text = v => `${v}`.toWellFormed();
 const later = f => setTimeout(f, 0);
@@ -1004,28 +1004,92 @@ expose(Headers);
 
 // ---- bodies
 
+/** The longest string of V8, and what a body may have in all. Chromium fails longer texts too. */
+const MAX_TEXT = 2 ** 29 - 24, MAX_BODY = 2 ** 30;
+/** Unread bodies wait at their servers once they hold this much together, and that much each. */
+const MAX_UNREAD = 32 << 20, MAX_UNREAD_EACH = 1 << 20;
+const DECODE_AT = 16 << 20;
+let unread = 0, forgotten = null;
+const tooLong = () => new TypeError('Failed to fetch');
 /** Bytes that are still arriving. */
 class Feed {
-  chunks = []; done = false; failed = false; error = undefined; wake = null; stop = null;
-  push(bytes) { this.chunks.push(bytes); this.#tell(); }
-  end() { this.done = true; this.#tell(); }
-  fail(e) { if (this.done) return; this.done = this.failed = true; this.error = e; this.chunks = []; this.#tell(); }
+  chunks = []; size = 0; done = false; failed = false; error = undefined; wake = null; stop = null;
+  /** `most` is set once a script wants the whole body. `hold` lets the server wait or go on. */
+  most = 0; hold = null; held = false; owner = null;
+  push(bytes) {
+    if (this.done) return;
+    this.chunks.push(bytes);
+    this.size += bytes.length;
+    if (this.most) {
+      if (this.size > this.most) { this.stop?.(); this.fail(tooLong()); return; }
+    } else {
+      unread += bytes.length;
+      if (!this.held && unread > MAX_UNREAD && this.size > MAX_UNREAD_EACH && this.hold) this.#wait();
+    }
+    this.#tell();
+  }
+  #wait() {
+    this.held = true;
+    this.hold(true);
+    // Nobody can read the body of a collected Response, and it would keep its connection for good.
+    const r = this.owner?.deref();
+    if (r) (forgotten ??= new FinalizationRegistry(f => { if (f.held) f.stop?.(); })).register(r, this);
+  }
+  /** The bytes so far are read, or never will be. */
+  #seen() {
+    if (!this.most && !this.done) unread -= this.size;
+    if (!this.held) return;
+    this.held = false;
+    if (!this.done) this.hold(false);
+  }
+  end() { this.#seen(); this.done = true; this.#tell(); }
+  fail(e) { if (this.done) return; this.#seen(); this.done = this.failed = true; this.error = e; this.chunks = []; this.#tell(); }
   #tell() { const w = this.wake; this.wake = null; w?.(); }
   change() { return new Promise(r => this.wake = r); }
+  #want(most) {
+    this.#seen();
+    this.most = most;
+    if (this.size > most) { this.stop?.(); this.fail(tooLong()); }
+  }
+  take() {
+    const c = this.chunks;
+    this.#seen();
+    this.chunks = [];
+    this.size = 0;
+    return c;
+  }
   async all() {
+    this.#want(MAX_BODY);
     while (!this.done) await this.change();
     if (this.failed) throw this.error;
     const c = this.chunks;
     this.chunks = [];
     return join(c);
   }
+  /** Long texts are decoded on the way, which saves holding them twice. */
+  async text() {
+    this.#want(MAX_TEXT);
+    let out = '', known = 0, decoder = null;
+    while (!this.done) {
+      await this.change();
+      if (this.size - known < DECODE_AT || this.done) continue;
+      known = this.size;
+      out += (decoder ??= new TextDecoder()).decode(join(this.chunks.splice(0)), { stream: true });
+    }
+    if (this.failed) throw this.error;
+    const c = this.chunks;
+    this.chunks = [];
+    return decoder ? out + decoder.decode(join(c)) : utf8(join(c));
+  }
   stream() {
     const feed = this;
+    // The stream may outlive the Response.
+    feed.owner = null;
     return new ReadableStream({
       async pull(c) {
         while (!feed.chunks.length && !feed.done) await feed.change();
         if (feed.failed) throw feed.error;
-        for (const b of feed.chunks.splice(0)) c.enqueue(b);
+        for (const b of feed.take()) c.enqueue(b);
         if (feed.done) c.close();
       },
       cancel() { feed.stop?.(); },
@@ -1047,32 +1111,35 @@ const bodyOf = init => {
 };
 const collect = async stream => {
   const reader = stream.getReader(), chunks = [];
+  let size = 0;
   while (true) {
     const { value, done } = await reader.read();
     if (done) return join(chunks);
     if (!(value instanceof Uint8Array)) throw new TypeError('Received non-Uint8Array chunk');
     chunks.push(value);
+    if ((size += value.length) > MAX_BODY) { reader.cancel().catch(() => {}); throw tooLong(); }
   }
 };
 const states = new WeakMap();
 /** Reads the body once, whole. */
-const consume = async (owner, name) => {
+const consume = async (owner, name, asText = false) => {
   const s = states.get(owner);
   if (!s) throw new TypeError('Illegal invocation');
   if (owner.bodyUsed) throw new TypeError(`Failed to execute '${name}' on '${s.kind}': body stream already read`);
   const b = s.body;
   if (b?.stream?.locked) throw new TypeError(`Failed to execute '${name}' on '${s.kind}': body stream is locked`);
   s.used = b !== null;
-  if (!b) return new Uint8Array(0);
-  if (b.stream) return collect(b.stream);
-  if (b.feed) return b.feed.all();
-  return b.bytes;
+  if (b?.feed && !b.stream) return asText ? b.feed.text() : b.feed.all();
+  const all = !b ? new Uint8Array(0) : b.stream ? await collect(b.stream) : b.bytes;
+  return asText ? utf8(all) : all;
 };
+/** Bytes that the script may change. Those that came from the network belong to nobody else. */
+const own = (s, bytes) => s.body?.feed && bytes.byteLength === bytes.buffer.byteLength ? bytes : bytes.slice();
 const withBody = C => {
   const methods = {
-    async arrayBuffer() { return (await consume(this, 'arrayBuffer')).slice().buffer; },
+    async arrayBuffer() { return own(states.get(this), await consume(this, 'arrayBuffer')).buffer; },
     async blob() { const b = await consume(this, 'blob'); return makeBlob(b, (this.headers.get('content-type') ?? '').toLowerCase()); },
-    async bytes() { return (await consume(this, 'bytes')).slice(); },
+    async bytes() { return own(states.get(this), await consume(this, 'bytes')); },
     async formData() {
       const type = this.headers.get('content-type') ?? '', bytes = await consume(this, 'formData');
       let form = null;
@@ -1081,8 +1148,8 @@ const withBody = C => {
       if (!form) throw new TypeError(`Failed to fetch`);
       return form;
     },
-    async json() { return JSON.parse(utf8(await consume(this, 'json'))); },
-    async text() { return utf8(await consume(this, 'text')); },
+    async json() { return JSON.parse(await consume(this, 'json', true)); },
+    async text() { return consume(this, 'text', true); },
     get body() {
       const s = states.get(this), b = s.body;
       if (!b) return null;
@@ -1290,7 +1357,9 @@ const send = (r, on) => {
         on.failed();
       }
     }, r.referrer ?? 'about:client', r.referrerPolicy ?? '');
-  return () => cancel(id);
+  const stop = () => cancel(id);
+  stop.hold = on => holdRequest(id, on ? 1 : 0);
+  return stop;
 };
 function fetch(input, init = undefined) {
   return new Promise((resolve, reject) => {
@@ -1317,9 +1386,12 @@ function fetch(input, init = undefined) {
         began(type, status, statusText, url, headers, redirected) {
           feed = new Feed();
           feed.stop = () => { finish(); stop(); };
+          feed.hold = on => stop.hold(on);
           const hidden = type === 'opaque' || type === 'opaqueredirect';
           const none = hidden || status === 204 || status === 205 || status === 304 || s.method === 'HEAD';
-          resolve(answer(type, type === 'opaque' ? '' : url, hidden ? 0 : status, hidden ? '' : statusText, guard(headers, 'immutable'), none ? null : feed, redirected && !hidden));
+          const made = answer(type, type === 'opaque' ? '' : url, hidden ? 0 : status, hidden ? '' : statusText, guard(headers, 'immutable'), none ? null : feed, redirected && !hidden);
+          feed.owner = new WeakRef(made);
+          resolve(made);
         },
         piece(bytes) { feed.push(bytes); },
         ended() { finish(); feed.end(); },
@@ -1457,6 +1529,7 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
         if (turn !== this.#turn) return;
         this.#chunks.push(b);
         this.#size += b.length;
+        if (this.#size > (['', 'text', 'json', 'document'].includes(this.#type) ? MAX_TEXT : MAX_BODY)) return this.#lose('error');
         const now = performance.now();
         const quiet = this.#state === 3 && now - this.#told < PROGRESS_EVERY;
         // Blink tells of each piece this way, but limits how often `progress` fires.
