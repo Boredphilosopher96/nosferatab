@@ -121,7 +121,7 @@ most pages can't have their own isolate either.
 |---|---|---|---|---|---|
 | `process` | Process, thread, isolate | 83 MB | 415 MB | Itself | Nobody |
 | `thread` | Thread, isolate | 27 MB | 113 MB | Itself | Nobody |
-| **`shared`, the default** | Its page and its JavaScript globals | **16 MB** | **56 MB** | Itself | Up to three neighbors |
+| **`shared`, the default** | Its page and its JavaScript globals | **16 MB** | **56 MB** | Itself | The other pages of its lane |
 | *Lightpanda, measured* | *Process* | *35 MB* | *136 MB* | | |
 | *Chromium, measured* | *Process, partly shared* | *432 MB* | *1,974 MB* | | |
 
@@ -130,12 +130,40 @@ own part of `shared` was then measured on the M1 Max, with a collection when a p
 compressed pointers: 5.2 MB for 1 context, 10.1 for 10 and 32 for 50. That leaves us about 6 MB at 10 and
 24 MB at 50 for everything else. The totals become a promise only when `lanes` measures them.
 
-A **lane** is one thread with one V8 isolate and at most four contexts. A context stays in its lane,
+A **lane** is one thread with one V8 isolate and up to 64 contexts. A context stays in its lane,
 since V8 objects can't move between isolates.
 
-**Which lane does a new context get?** One that is idle, has room, and has not run a task longer than
-50 ms lately. If there is none, a new lane. So ten agents that mostly think share three lanes, and
-ten that load pages at once get ten. Under full load we use more memory to stay fast.
+**Which lane does a new context get?** One that has nothing to do and holds fewer than 64. If there is
+none, a new lane, up to one for each performance core, and then the one with the fewest contexts. So ten
+agents that mostly think share one lane, and ten that open pages at once get up to eight on an M1 Max.
+Under full load we use more memory to stay fast: a lane costs 2 to 4 MB. One without contexts ends after
+100 ms, except the first. A context can't change its lane, so pages that opened one by one and then all
+load at the same moment still take turns.
+
+### Who waits for the drivers?
+
+**Ten lanes and one port: how does a command reach its lane, without a thread in between that costs every
+command two changes of thread?** The answer in `app/hub.blood` is that there is no thread in between. What
+lanes share is behind one lock: the sockets, the protocol's state and which lane has which context. A lane
+takes its commands there and sends its own answers.
+
+One thread at a time also waits for the sockets, by holding the `Door`. A lane without work takes it, so
+an agent that sends one command after the other always finds its own lane at the door, and nothing changes
+threads. When a lane goes to work it leaves the door behind, and three things can happen:
+
+| Meanwhile | Who takes the door |
+|---|---|
+| The work takes less than 0.3 ms, as most does | The same lane, when it is back |
+| Another lane has nothing to do | That lane, when it falls asleep |
+| The work goes on | The **porter**, a thread without pages, after 0.3 ms |
+
+So the browser answers and opens pages while every lane runs a long script, and it ends within 0.3 s of
+being told to. The porter costs a stack. `tools/lanes-test.mjs` runs twelve agents at once, some of whom
+crash their pages or close them half way, over a socket and over the pipes of Playwright.
+
+**Why not one thread for the sockets?** It is simpler, and each command would wait for two wake-ups, 10 to
+50 µs each. An evaluation takes about 200 µs in all. **Why not a lock around everything?** A page's work
+holds no lock, so ten pages take as long as one while there are cores.
 
 ### What if one page misbehaves?
 
@@ -188,8 +216,8 @@ script by its lane.
 
 | Thread | Owns | Talks by |
 |---|---|---|
-| Front door | Sockets, sessions, the list of lanes, the watchdog | Commands and replies |
-| Lane, up to four contexts | Their pages, V8, style, layout, building display lists | Calls |
+| Porter | The sockets while lanes work | The hub, behind a lock |
+| Lane, up to 64 contexts | Their pages, V8, style, layout, building display lists | Calls |
 | Raster, one per performance core, shared by all lanes | One strip of pixels. Each reads the finished display list, draws a strip and hands it to a sink | `PoolTasks`, disjoint slices |
 | Network, one per context that uses it | libcurl's handles. Written in C (`native/tls`) | A queue of `nt.net.Event`, bounded so that a fast download waits for the page |
 
