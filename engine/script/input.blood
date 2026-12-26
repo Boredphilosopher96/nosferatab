@@ -358,7 +358,10 @@ priv fn path_below(p: nt.page.Page, n: nt.base.NodeId, top: nt.base.NodeId) -> V
 }
 
 priv fn press(h: Host, under: nt.base.NodeRef, m: Mouse, at: At) needs { Js, nt.text.Shaper } {
-    let _ = h.page.with({ mut p => p.input.pressed = under })
+    let _ = h.page.with() { mut p =>
+        p.input.pressed = under
+        p.input.selecting.is_held = false
+    }
     let first = at.buttons == button_bit(m.button)
     // A second button while one is down is a move of the pointer that is already active.
     let canceled = fire_at(h, as_target(under), if first { "pointerdown" } else { "pointermove" }, .Pointer, at, m.button, 0, .None, TRAVELS)
@@ -402,8 +405,8 @@ priv fn drag(h: Host, m: Mouse) needs { Js, nt.text.Shaper } {
         let .Some(n) = p.connected(p.input.dragged) else { return Option.None }
         Option.Some((p.input.dragged, p.doc.input_type(n) == .Some(.Range)))
     }
-    let .Some(.Some(d)) = held else { return }
-    if d.1 { slide_to(h, d.0, m, false) } else { place_caret(h, d.0, Mouse { clicks: 1, modifiers: m.modifiers | SHIFT, ..m }) }
+    let .Some(.Some(d)) = held else { return drag_selection(h, m) }
+    if d.1 { slide_to(h, d.0, m, false) } else { place_in_field(h, d.0, m, true) }
 }
 
 priv fn slide_to(h: Host, slider: nt.base.NodeRef, m: Mouse, press: bool) needs { Js, nt.text.Shaper } {
@@ -435,7 +438,7 @@ priv fn starts_selection(h: Host, target: nt.base.NodeRef, m: Mouse) -> bool nee
     if h.realm({ mut r => r.events.is_heard(atom) }) != .Some(true) { return false }
     let at = h.page.with() { mut p =>
         let .Some(n) = p.connected(target) else { return no_node() }
-        if keeps_selection(mut p, n) { return no_node() }
+        if !can_select(mut p, n) { return no_node() }
         let under = p.node_at(m.x, m.y)
         if !under.is_none() && p.doc.is_within_host(under, n) { p.doc.handle(under) } else { target }
     } ?? no_node()
@@ -447,26 +450,63 @@ priv fn starts_selection(h: Host, target: nt.base.NodeRef, m: Mouse) -> bool nee
 priv fn place_caret(h: Host, target: nt.base.NodeRef, m: Mouse) needs { nt.text.Shaper } {
     let (node, place) = typing_place(h)
     let in_field = place == .Field && h.page.with({ mut p => p.connected(target) is .Some(n) && p.doc.is_within_host(n, node.node) }) == .Some(true)
-    if !in_field { return place_in_text(h, target, m) }
+    if in_field { place_in_field(h, node, m, false) } else { place_in_text(h, target, m) }
+}
+
+/// The same in a field. While the mouse drags, the selection grows from what the press selected.
+priv fn place_in_field(h: Host, node: nt.base.NodeRef, m: Mouse, drags: bool) needs { nt.text.Shaper } {
     let moved = h.page.with() { mut p =>
-        let .Some(hit) = p.connected(target) else { return false }
         let .Some(n) = p.connected(node) else { return false }
-        if !p.doc.is_within_host(hit, n) { return false }
         let old = p.selection_of(n)
+        let grows = drags || m.modifiers & SHIFT != 0 && m.clicks < 2
+        if !grows { p.input.selecting = nt.page.Selecting { unit: unit_of(m.clicks), ..p.input.selecting } }
         let at = p.text_offset_at(n, m.x, m.y).to_u64()
         let shown = p.doc.shown_text(n)
-        let to = if m.clicks == 2 { word_around(shown, at) } else if m.clicks >= 3 { paragraph_around(shown, at) } else if m.modifiers & SHIFT != 0 {
-            let fixed = (if old.direction == .Backward { old.to } else { old.from }).to_u64()
-            (std.num.min(fixed, at), std.num.max(fixed, at))
-        } else { (at, at) }
+        if drags {
+            // Outside of the field, what comes before it in the page means its start and what comes after its end.
+            let hit = p.element_at(m.x, m.y)
+            if !hit.is_none() && !p.doc.is_within_host(hit, n) && !p.doc.is_within_host(n, hit) {
+                let is_before = p.doc.compare_points(nt.dom.Point { node: hit, offset: 0 }, nt.dom.Point { node: n, offset: 0 }) == .Some(-1)
+                at = if is_before { 0 } else { shown.len() }
+            }
+        }
+        let is_whole = p.doc.input_type(n) == .Some(.Password)
+        let to = match p.input.selecting.unit { .Character => (at, at), .Word if is_whole => (0u64, shown.len()), .Word => word_around(shown, at), .Paragraph => paragraph_around(shown, at) }
+        if !grows { p.input.selecting = nt.page.Selecting { from: nt.page.TreeSpot { node, offset: to.0.to_u32() }, to: nt.page.TreeSpot { node, offset: to.1.to_u32() }, ..p.input.selecting } }
         p.input.column = .None
-        let turned = m.modifiers & SHIFT != 0 && m.clicks < 2 && to.0 == at && to.1 != at
-        let new = nt.dom.Selection { from: to.0.to_u32(), to: to.1.to_u32(), direction: if turned { .Backward } else { .None } }
+        let turned = false
+        if grows {
+            let fixed = (if old.direction == .Backward { old.to } else { old.from }).to_u64()
+            let base = (fixed, fixed)
+            let kept = p.input.selecting
+            if kept.unit != .Character && kept.from.node == node && (fixed == kept.from.offset.to_u64() || fixed == kept.to.offset.to_u64()) { base = (kept.from.offset.to_u64(), kept.to.offset.to_u64()) }
+            else { to = (at, at) }
+            turned = to.0 < base.0
+            to = if turned { (to.0, base.1) } else { (base.0, std.num.max(to.1, base.1)) }
+        }
+        let new = nt.dom.Selection { from: to.0.to_u32(), to: to.1.to_u32(), direction: if turned { .Backward } else if to.0 == to.1 { .None } else { .Forward } }
         if new.from == old.from && new.to == old.to { return false }
         p.select(n, new)
         true
     }
-    if moved == .Some(true) { selection_changed(h, node) }
+    if moved == .Some(true) {
+        pick_field(h, node)
+        // `select` waits until the button is up.
+        queue_event(h, node, "selectionchange")
+    }
+}
+
+/// The button went up, and a field with selected text hears of it now.
+/// FrameSelection::NotifyTextControlOfSelectionChange.
+priv fn end_selecting(h: Host) {
+    let field = h.page.with() { mut p =>
+        p.input.selecting.is_held = false
+        let n = p.states.focus
+        if n.is_none() || !p.is_text_field(n) { return Option.None }
+        let s = p.selection_of(n)
+        if s.from == s.to { Option.None } else { Option.Some(p.doc.handle(n)) }
+    }
+    if field is .Some(.Some(n)) { queue_event(h, n, "select") }
 }
 
 /// A press moves focus to the nearest element that takes it, and away from the old one if there is
@@ -518,6 +558,7 @@ priv fn lift_button(h: Host, under: nt.base.NodeRef, m: Mouse, at: At) needs { J
     if m.button == 0 {
         let_go(h)
         end_press(h, target, m)
+        end_selecting(h)
         release_list(h)
     }
     if last {
@@ -675,7 +716,7 @@ priv fn actor_of(p: nt.page.Page, n: nt.base.NodeId) -> nt.base.NodeId {
 }
 
 @derive(Copy)
-priv enum Effect { None, Control { node: nt.base.NodeRef }, Follow, Submit { form: nt.base.NodeRef }, Reset { form: nt.base.NodeRef }, Toggle }
+priv enum Effect { None, Control { node: nt.base.NodeRef, focuses: bool }, Follow, Submit { form: nt.base.NodeRef }, Reset { form: nt.base.NodeRef }, Toggle }
 
 /// The element's own answer to a click that nobody canceled.
 priv fn act(h: Host, clicked: nt.base.NodeRef, actor: nt.base.NodeRef, class: Family, at: At, detail: u32) needs { Js, nt.text.Shaper } {
@@ -684,10 +725,13 @@ priv fn act(h: Host, clicked: nt.base.NodeRef, actor: nt.base.NodeRef, class: Fa
         let name = p.doc.node(n).name
         if name == nt.base.names.A || name == nt.base.names.AREA { return Effect.Follow }
         if name == nt.base.names.LABEL {
+            // A press that selected text of the label was not for its control. HTMLLabelElement::DefaultEventHandler.
+            let selected = class == .Click && picked_ends(p, h) is .Some(e) && e.anchor != e.focus && p.doc.is_within_host(e.focus.node, n)
+            if selected && detail < 2 { return Effect.None }
             let c = p.labeled_control(n)
             // A click inside the control has reached it already.
             let inside = !c.is_none() && (p.doc.resolve(clicked) is .Some(k) && p.doc.is_within_host(k, c))
-            return if c.is_none() || inside || p.is_disabled(c) { Effect.None } else { Effect.Control { node: p.doc.handle(c) } }
+            return if c.is_none() || inside || p.is_disabled(c) { Effect.None } else { Effect.Control { node: p.doc.handle(c), focuses: !selected } }
         }
         if p.is_main_summary(n) {
             let details = p.doc.node(n).parent
@@ -704,10 +748,10 @@ priv fn act(h: Host, clicked: nt.base.NodeRef, actor: nt.base.NodeRef, class: Fa
     }
     match effect ?? .None {
         .None => {}
-        .Control { node } => {
+        .Control { node, focuses } => {
             let can = h.page.with() { mut p =>
                 p.bring_to(.Paint)
-                p.connected(node) is .Some(n) && p.is_focusable(n)
+                focuses && p.connected(node) is .Some(n) && p.is_focusable(n)
             }
             if can == .Some(true) { move_focus(h, node, if class == .Synthetic { .Script } else { .Mouse }) }
             click_on(h, node, class, at, detail)
@@ -822,6 +866,7 @@ priv fn move_focus_shown(h: Host, to: nt.base.NodeRef, by: FocusBy, wanted: Opti
     fire_focus(h, to, from, "focus", false)
     if h.page.with({ mut p => p.states.focus == to.node }) == .Some(true) { fire_focus(h, to, from, "focusin", true) }
     let field = h.page.with({ mut p => p.states.focus == to.node && p.is_text_field(to.node) })
+    if field == .Some(true) { pick_field(h, to) }
     if field != .Some(true) || by == .Mouse { return }
     // Tab selects what is in an `input`.
     let whole = h.page.with({ mut p => by == .Keyboard && p.is_html(to.node, nt.base.names.INPUT) })
