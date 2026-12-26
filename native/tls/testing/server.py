@@ -5,6 +5,11 @@ import gzip, http.server, json, os, shutil, socket, ssl, subprocess, tempfile, t
 
 BIG = 20 << 20
 
+class Server(http.server.ThreadingHTTPServer):
+    # Tests open many connections at once. macOS refuses those that don't fit in here, and the default is 5.
+    request_queue_size = 128
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     # Headers and body are separate writes, and waiting for an acknowledgment between them costs 40 ms.
@@ -19,7 +24,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         if self.command != "HEAD": self.wfile.write(body)
 
+    def raw(self):
+        """Gives back what the connection carries in upper case, after a greeting, until it reads `end`."""
+        self.close_connection = True
+        self.connection.sendall(b"ready:")
+        while True:
+            got = self.connection.recv(1 << 16)
+            if not got or got == b"end": return
+            self.connection.sendall(got.upper())
+
     def handle_any(self):
+        if self.path == "/raw": return self.raw()
         body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
         path = self.path.split("?")[0]
         if path == "/echo":
@@ -53,7 +68,7 @@ def certificate(folder, name, alt):
     return pem
 
 def serve(pem=None):
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = Server(("127.0.0.1", 0), Handler)
     server.daemon_threads = True
     if pem:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
