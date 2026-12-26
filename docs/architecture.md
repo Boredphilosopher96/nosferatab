@@ -73,8 +73,9 @@ which is the worst property a testing tool can have. C keeps B's design and make
 We give no dates, since we haven't measured our own pace yet. The share of harness fixtures that pass is the
 progress figure to trust. Two risks stand out:
 
-- **Skia versions.** The prebuilt Skia is release 158, and the reference is Chromium 161. If text or
-  curves differ because of that, we build Skia at Chromium's own revision.
+- **Skia versions.** Skia is compiled from the commit and with the settings of the reference Chromium
+  (`native/deps/skia`). Both decide the last bits of curves, blurs and blending. When the reference moves,
+  `lock.txt` and `config.h` have to move with it.
 - **Font selection.** Chromium asks CoreText and then applies its own rules. Our text layer must
   apply the same rules, not just call the same API.
 
@@ -121,7 +122,7 @@ most pages can't have their own isolate either.
 |---|---|---|---|---|---|
 | `process` | Process, thread, isolate | 83 MB | 415 MB | Itself | Nobody |
 | `thread` | Thread, isolate | 27 MB | 113 MB | Itself | Nobody |
-| **`shared`, the default** | Its page and its JavaScript globals | **16 MB** | **56 MB** | Itself | Up to three neighbors |
+| **`shared`, the default** | Its page and its JavaScript globals | **16 MB** | **56 MB** | Itself | The other pages of its lane |
 | *Lightpanda, measured* | *Process* | *35 MB* | *136 MB* | | |
 | *Chromium, measured* | *Process, partly shared* | *432 MB* | *1,974 MB* | | |
 
@@ -130,12 +131,40 @@ own part of `shared` was then measured on the M1 Max, with a collection when a p
 compressed pointers: 5.2 MB for 1 context, 10.1 for 10 and 32 for 50. That leaves us about 6 MB at 10 and
 24 MB at 50 for everything else. The totals become a promise only when `lanes` measures them.
 
-A **lane** is one thread with one V8 isolate and at most four contexts. A context stays in its lane,
+A **lane** is one thread with one V8 isolate and up to 64 contexts. A context stays in its lane,
 since V8 objects can't move between isolates.
 
-**Which lane does a new context get?** One that is idle, has room, and has not run a task longer than
-50 ms lately. If there is none, a new lane. So ten agents that mostly think share three lanes, and
-ten that load pages at once get ten. Under full load we use more memory to stay fast.
+**Which lane does a new context get?** One that has nothing to do and holds fewer than 64. If there is
+none, a new lane, up to one for each performance core, and then the one with the fewest contexts. So ten
+agents that mostly think share one lane, and ten that open pages at once get up to eight on an M1 Max.
+Under full load we use more memory to stay fast: a lane costs 2 to 4 MB. One without contexts ends after
+100 ms, except the first. A context can't change its lane, so pages that opened one by one and then all
+load at the same moment still take turns.
+
+### Who waits for the drivers?
+
+**Ten lanes and one port: how does a command reach its lane, without a thread in between that costs every
+command two changes of thread?** The answer in `app/hub.blood` is that there is no thread in between. What
+lanes share is behind one lock: the sockets, the protocol's state and which lane has which context. A lane
+takes its commands there and sends its own answers.
+
+One thread at a time also waits for the sockets, by holding the `Door`. A lane without work takes it, so
+an agent that sends one command after the other always finds its own lane at the door, and nothing changes
+threads. When a lane goes to work it leaves the door behind, and three things can happen:
+
+| Meanwhile | Who takes the door |
+|---|---|
+| The work takes less than 0.3 ms, as most does | The same lane, when it is back |
+| Another lane has nothing to do | That lane, when it falls asleep |
+| The work goes on | The **porter**, a thread without pages, after 0.3 ms |
+
+So the browser answers and opens pages while every lane runs a long script, and it ends within 0.3 s of
+being told to. The porter costs a stack. `tools/lanes-test.mjs` runs twelve agents at once, some of whom
+crash their pages or close them half way, over a socket and over the pipes of Playwright.
+
+**Why not one thread for the sockets?** It is simpler, and each command would wait for two wake-ups, 10 to
+50 µs each. An evaluation takes about 200 µs in all. **Why not a lock around everything?** A page's work
+holds no lock, so ten pages take as long as one while there are cores.
 
 ### What if one page misbehaves?
 
@@ -188,8 +217,8 @@ script by its lane.
 
 | Thread | Owns | Talks by |
 |---|---|---|
-| Front door | Sockets, sessions, the list of lanes, the watchdog | Commands and replies |
-| Lane, up to four contexts | Their pages, V8, style, layout, building display lists | Calls |
+| Porter | The sockets while lanes work | The hub, behind a lock |
+| Lane, up to 64 contexts | Their pages, V8, style, layout, building display lists | Calls |
 | Raster, one per performance core, shared by all lanes | One strip of pixels. Each reads the finished display list, draws a strip and hands it to a sink | `PoolTasks`, disjoint slices |
 | Network, one per context that uses it | libcurl's handles. Written in C (`native/tls`) | A queue of `nt.net.Event`, bounded so that a fast download waits for the page |
 
@@ -425,7 +454,18 @@ differently.
 the finished size of its containing block. So layout of the flow only leaves a placeholder at its
 static position (`Work.put_positioned`), and one walk afterwards sizes and places each box
 (`engine/layout/positioned.blood`). Its fragment is a child of its containing block, after the other
-children. `Fragment.order` keeps the document order that painting needs.
+children. `Fragment.order` keeps the document order that painting needs, with `Tree.ranks` where an
+anonymous block has changed it.
+
+**CSS anchors are found on the same walk** (`engine/layout/anchored.blood`; `engine/page/anchor.blood` is
+about scroll anchoring, which is something else). By the time that a box is placed, the walk has passed
+all that Blink lets it be anchored to, so it notes where anchors are and which scroll containers, sticky
+boxes and transforms are around them. The style of an anchored box holds its anchor functions
+unevaluated, and one more style for each `position-try-fallbacks`; layout evaluates them and tries the
+styles one after the other. The box goes to where its anchor shows now, so scrolling an anchor needs a new layout
+(`Tree.follows_anchors`), in which only anchored boxes are laid out again. Blink moves the box by a
+translation instead and lays it out later. A page without `position-anchor`, `position-area` or an anchor
+function skips all of it after one check of `Styles.anchor_use`.
 
 **What a table says beside its fragments.** The fragment of a table covers its captions too. When it has
 captions, columns or collapsed borders, `Fragment.text` points into `Tree.tables`: where the grid is,
@@ -433,7 +473,8 @@ which columns have a background and where, and one entry per edge of the grid wi
 won. That is why a cell, row or section in a table with collapsed borders has a style of its own in the
 tree: its borders have the widths that layout used and no color, so painting draws only the edges.
 `HIDDEN` in `Fragment.edges` marks rows and cells that `visibility: collapse` took out. They keep their
-place in the tree, because scripts can still ask for their rectangle.
+place in the tree, because scripts can still ask for their rectangle. `position-visibility` hides boxes
+the same way.
 
 **Scrolling needs no layout.** Layout ends with a list of scroll containers and how far each can move
 (`engine/layout/scroll.blood`). Scrolling one moves the fragments right below it, so painting, hit
@@ -441,6 +482,10 @@ testing and geometry read final positions and know nothing of offsets. The viewp
 its content stays at its place in the document and the window moves over it, because a full page
 picture and a scrolled one are then the same drawing. Fixed boxes move along with the window. Sticky
 boxes are placed again after each scroll.
+
+A layout can move what a scrolled container shows. Just before it, the page picks an anchor in the old
+boxes, and after it scrolls by as much as the anchor moved (`engine/page/anchor.blood`). Pages that are
+not scrolled down pay nothing for this.
 
 Each arrow is a function from one immutable input to one output, plus a cache. The change log is what
 makes the second frame cheap: a changed class gives a set of elements whose style may differ, their
