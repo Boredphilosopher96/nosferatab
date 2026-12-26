@@ -1,14 +1,16 @@
 /// The domains Browser and Target.
 namespace nt.cdp
 
+fn kind_of(t: Tab) -> view str { if t.is_service { "service_worker" } else { "page" } }
+
 priv fn target_info(t: Tab, attached: bool) -> str {
     let opener = if t.opener.is_empty() { "" } else { "\"openerId\":\"${t.opener}\",\"openerFrameId\":\"${t.opener}\"," }
-    "{\"targetId\":\"${t.id}\",\"type\":\"page\",\"title\":${quoted(t.title)},\"url\":${quoted(t.url)},\"attached\":$attached,$opener\"canAccessOpener\":${t.can_access_opener},\"browserContextId\":\"${t.context}\"}"
+    "{\"targetId\":\"${t.id}\",\"type\":\"${kind_of(t)}\",\"title\":${quoted(t.title)},\"url\":${quoted(t.url)},\"attached\":$attached,$opener\"canAccessOpener\":${t.can_access_opener},\"browserContextId\":\"${t.context}\"}"
 }
 
 fn Server.browser_call(mut s: Server, link: u32, i: u64, r: Request, p: std.json.Cursor) -> Reply fails { Refusal } {
     match r.method {
-        "Browser.getVersion" => .Now { result: "{\"protocolVersion\":\"1.3\",\"product\":\"HeadlessChrome/${s.info.chromium}\",\"revision\":\"\",\"userAgent\":${quoted(user_agent(s.info))},\"jsVersion\":\"${s.info.v8}\"}" }
+        "Browser.getVersion" => .Now { result: "{\"protocolVersion\":\"1.3\",\"product\":\"HeadlessChrome/${s.info.chromium}\",\"revision\":\"\",\"userAgent\":${quoted(s.user_agent())},\"jsVersion\":\"${s.info.v8}\"}" }
         "Browser.close" => {
             s.closing = true
             ok()
@@ -65,6 +67,7 @@ fn Server.browser_call(mut s: Server, link: u32, i: u64, r: Request, p: std.json
                 }
                 s.attach_workers(i)
             }
+            s.watch_services()
             ok()
         }
         "Target.setDiscoverTargets" => {
@@ -81,6 +84,7 @@ fn Server.browser_call(mut s: Server, link: u32, i: u64, r: Request, p: std.json
                     s.emit(i, "Target.targetCreated", "{\"targetInfo\":$about}")
                 }
             }
+            s.watch_services()
             ok()
         }
         "Target.getTargets" => {
@@ -112,7 +116,7 @@ fn Server.browser_call(mut s: Server, link: u32, i: u64, r: Request, p: std.json
             let bypass = text_or_empty(p, "proxyBypassList")?
             s.last_number += 1
             let id = s.make_id('C', s.last_number)
-            s.contexts.push(Context { number: s.last_number, id: id.clone(), link, dispose_on_detach: flag_or(p, "disposeOnDetach", false)?, is_observed: false })
+            s.contexts.push(Context { number: s.last_number, id: id.clone(), link, dispose_on_detach: flag_or(p, "disposeOnDetach", false)?, is_observed: false, services: (false, false) })
             if server.is_empty() {
                 server = s.proxy.0.clone()
                 bypass = s.proxy.1.clone()
@@ -137,7 +141,7 @@ fn Server.browser_call(mut s: Server, link: u32, i: u64, r: Request, p: std.json
             if !s.has_context(context) { fail refuse_with("Failed to find browser context with id $context") }
             let url = text_param(p, "url")?
             let open: u64 = 0
-            for t in s.tabs { if t.context == context { open += 1 } }
+            for t in s.tabs { if t.context == context && !t.is_service { open += 1 } }
             if open >= nt.proto.MAX_PAGES { fail refuse_with("${nt.proto.MAX_PAGES} pages are open already") }
             let width = count_or(p, "width", 0)?
             let height = count_or(p, "height", 0)?
@@ -220,7 +224,7 @@ fn Server.attach(mut s: Server, link: u32, tab: u64, parent: u64, waiting: bool)
 fn Tab.new(page: u32, id: str, context: str, context_number: u32, width: u32, height: u32) -> Tab {
     Tab {
         page, id: id.clone(), context: context.clone(), context_number, url: "about:blank", title: "", mime: "text/html", document: 0, loading: 0
-        reached: [], frames: [], width, height, dpr: 1.0, scripts: 0, watched: (false, false), network: NetworkState.new(), dialog: .None, opener: "", can_access_opener: false, held: false
+        reached: [], frames: [], width, height, dpr: 1.0, scripts: 0, watched: (false, false), network: NetworkState.new(), dialog: .None, opener: "", can_access_opener: false, held: false, is_service: false, ready: false
     }
 }
 
@@ -236,7 +240,7 @@ fn Server.announce(mut s: Server, t: u64) {
         // Nothing runs in an empty page that a driver made, so waiting for the driver costs nothing.
         if s.sessions[i].auto_attach {
             let waits = held && s.sessions[i].auto_wait
-            let _ = s.attach(s.sessions[i].link, t, i, waits || !held)
+            let _ = s.attach(s.sessions[i].link, t, i, waits || !held && !s.tabs[t].is_service)
             s.sessions[s.sessions.len() - 1].waits = waits
         }
     }
@@ -263,6 +267,7 @@ fn Server.open_tab(mut s: Server, t: u64, move o: nt.proto.EventKind) {
         tab.can_access_opener = has_opener
     }
     s.tabs.push(move tab)
+    if !s.agent.is_empty() { s.command(page, s.settings(s.tabs.len() - 1)) }
     s.announce(s.tabs.len() - 1)
     s.let_go(page)
 }
@@ -283,6 +288,7 @@ fn Server.create_tab(mut s: Server, context: str, url: str, width: u32, height: 
     s.observe_contexts()
     s.command(page, .Create)
     s.command(page, .SetViewport { width, height, dpr: 1.0 })
+    if !s.agent.is_empty() { s.command(page, s.settings(s.tabs.len() - 1)) }
     s.announce(s.tabs.len() - 1)
     if url != "about:blank" && !url.is_empty() {
         s.command(page, .Navigate { url: url.clone(), referrer: "" })
@@ -303,6 +309,9 @@ pub fn Server.use_proxy(mut s: Server, server: str, bypass: str) {
     s.proxy = (server.clone(), bypass.clone())
 }
 
+/// Pages say this in requests and scripts unless they were told something else.
+pub fn Server.use_agent(mut s: Server, agent: str) { s.agent = agent.clone() }
+
 fn Server.tell_detached(mut s: Server, k: u64) {
     let id = s.sessions[k].id.clone()
     let parent = s.sessions[k].parent
@@ -319,13 +328,13 @@ fn Server.tell_detached(mut s: Server, k: u64) {
 fn Server.close_tab(mut s: Server, t: u64) {
     let page = s.tabs[t].page
     s.tabs[t].held = false
-    // Whoever still waits for this page must not wait for ever.
+    // Whoever still waits for this page must not wait for ever. Input that made the page close did what it should.
     let left: Vec<Waiting> = []
     let refused: Vec<Waiting> = []
     for w in move std.mem.take(mut s.waiting) {
         if s.page_of(w.link, w.session) == page {
             // Playwright takes this for a script whose document went away, unless the session ends first.
-            if w.wanted is .Inspected { refused.push(move w) } else { s.refuse(w.link, w.id, w.session, Refusal { code: SERVER_ERROR, message: "Target closed" }) }
+            if w.wanted is .Inspected { refused.push(move w) } else if w.wanted is .Acted { s.answer_with(w.link, w.id, w.session, "{}") } else { s.refuse(w.link, w.id, w.session, Refusal { code: SERVER_ERROR, message: "Target closed" }) }
         } else { left.push(move w) }
     }
     s.waiting = move left

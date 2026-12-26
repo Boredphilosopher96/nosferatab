@@ -85,7 +85,7 @@ class Buffers final : public v8::ArrayBuffer::Allocator {
   }
 
  private:
-  // The most that V8's allocator gives at once, which is Chromium's limit as well, and the most for all pages.
+  // The most that V8's allocator gives at once, and the most for all pages. Chromium gives 8 GB and more.
   static constexpr size_t kMostAtOnce = (size_t(1) << 31) - (size_t(1) << 21), kMost = size_t(4) << 30;
   // V8 can't go on without these, such as the bytes of a small array that move out of its heap.
   static constexpr size_t kSmall = 64 << 10;
@@ -835,7 +835,16 @@ bool call_host(World *w, const Method *m, uint32_t op, Local<Value> self, v8::Re
   rt->frame = f.outer;
   rt->asked = asked;
   for (nt_v8_val v : f.read) drop(rt, v);
-  if (!f.thrown.IsEmpty() && !rt->iso->IsExecutionTerminating()) rt->iso->ThrowException(f.thrown);
+  if (!f.thrown.IsEmpty() && !rt->iso->IsExecutionTerminating()) {
+    Local<v8::Context> cx = w->context.Get(rt->iso);
+    Local<v8::Promise::Resolver> d;
+    if (f.promises && v8::Promise::Resolver::New(cx).ToLocal(&d)) {
+      (void)d->Reject(cx, f.thrown);
+      rv->Set(d->GetPromise());
+    } else {
+      rt->iso->ThrowException(f.thrown);
+    }
+  }
   return f.answered;
 }
 
@@ -3674,6 +3683,17 @@ void nt_v8_tidy(nt_v8_rt *rt, int32_t fully) {
   rt->iso->MemoryPressureNotification(v8::MemoryPressureLevel::kModerate);
   rt->live = now;
 }
+// V8 starts to mark for three reasons that an embedder can give. A test's needs a flag. Memory pressure also
+// makes V8 frugal, which sets the next limit so low that a second collection follows within the next step. So
+// this is the third, a lot of external memory: V8 begins above 64 MB of it, and stops everything only above 128.
+void nt_v8_start_marking(nt_v8_rt *rt) {
+  if (!rt->iso) return;
+  v8::Isolate::Scope is(rt->iso);
+  const int64_t enough = 80 << 20;
+  rt->iso->AdjustAmountOfExternalAllocatedMemory(enough);
+  rt->iso->AdjustAmountOfExternalAllocatedMemory(-enough);
+  rt->live = heap_size(rt);
+}
 void nt_v8_set_loading(nt_v8_rt *rt, int32_t on) {
   if (rt->iso) rt->iso->SetIsLoading(on != 0);
 }
@@ -3906,8 +3926,21 @@ static bool is_word(v8::Isolate *iso, Local<v8::String> s) {
 }
 static void make_friends(nt_v8_rt *rt, World *w) {
   Enter e(rt);
-  w->context.Get(rt->iso)->SetSecurityToken(nt_world(rt, w->friend_of->id)->context.Get(rt->iso)->GetSecurityToken());
+  Local<Value> token = w->friend_of ? nt_world(rt, w->friend_of->id)->context.Get(rt->iso)->GetSecurityToken() : w->friend_token.Get(rt->iso);
+  w->context.Get(rt->iso)->SetSecurityToken(token);
   w->friend_of = nullptr;
+  w->friend_token.Reset();
+}
+// Those who wait for the globals of a world that closes still belong together.
+static void leave_friends(nt_v8_rt *rt, World *w) {
+  for (auto &o : rt->worlds) {
+    if (!o || o.get() == w || o->friend_of != w) continue;
+    o->friend_of = w->friend_of == w ? nullptr : w->friend_of;
+    if (w->context.IsEmpty() && w->friend_token.IsEmpty()) continue;
+    Enter e(rt);
+    o->friend_of = nullptr;
+    o->friend_token.Reset(rt->iso, w->context.IsEmpty() ? w->friend_token.Get(rt->iso) : w->context.Get(rt->iso)->GetSecurityToken());
+  }
 }
 // Gives a world its globals, when something needs them for the first time.
 static void fill_world(nt_v8_rt *rt, World *w, World *heir) {
@@ -3976,13 +4009,14 @@ static void fill_world(nt_v8_rt *rt, World *w, World *heir) {
     }
     (void)cx->Global()->CreateDataProperty(cx, key, value);
   }
-  if (w->friend_of) make_friends(rt, w);
+  if (w->friend_of || !w->friend_token.IsEmpty()) make_friends(rt, w);
   nt_inspector_world(rt, w, true);
 }
 void nt_v8_share(nt_v8_rt *rt, uint32_t from, uint32_t to) {
   rt->shares = true;
   World *w = rt->worlds[to].get();
   w->friend_of = rt->worlds[from].get();
+  w->friend_token.Reset();
   if (!w->context.IsEmpty()) make_friends(rt, w);
 }
 void nt_v8_share_memory(nt_v8_rt *rt, uint32_t world) {
@@ -4004,10 +4038,10 @@ void nt_v8_set_token(nt_v8_rt *rt, uint32_t world, const uint8_t *token, size_t 
   Enter e(rt);
   nt_world(rt, world)->context.Get(rt->iso)->SetSecurityToken(literal(rt->iso, std::string(reinterpret_cast<const char *>(token), len)));
 }
-int32_t nt_v8_incumbent(nt_v8_rt *rt, nt_v8_page *o) {
+int32_t nt_v8_incumbent(nt_v8_rt *rt, int32_t first, nt_v8_page *o) {
   if (!rt->shares || !rt->frame) return 0;
   Enter e(rt);
-  Local<v8::Context> cx = rt->iso->GetIncumbentContext();
+  Local<v8::Context> cx = first ? rt->iso->GetEnteredOrMicrotaskContext() : rt->iso->GetIncumbentContext();
   World *w = cx.IsEmpty() ? nullptr : world_of(cx);
   if (w) *o = w->group->page;
   return w != nullptr;
@@ -4033,9 +4067,8 @@ static void drop_values(nt_v8_rt *rt, World *w) {
 }
 static void close_world(nt_v8_rt *rt, uint32_t id) {
   World *w = rt->worlds[id].get();
+  leave_friends(rt, w);
   if (w->context.IsEmpty()) {
-    for (auto &o : rt->worlds)
-      if (o && o->friend_of == w) o->friend_of = nullptr;
     std::erase(w->group->worlds, w);
     if (!--w->group->open) rt->groups.erase(w->group->id);
     rt->worlds[id].reset();
@@ -4045,6 +4078,7 @@ static void close_world(nt_v8_rt *rt, uint32_t id) {
   for (Frame *f = rt->frame; f; f = f->outer)
     if (f->world == w) nt_die("a world was closed inside one of its host calls");
   nt_inspector_world(rt, w, false);
+  uint32_t group = w->group->id;
   drop_values(rt, w);
   // Its functions can still run, for example when V8 finishes a promise of theirs.
   if (rt->last_world == w) {
@@ -4067,8 +4101,9 @@ static void close_world(nt_v8_rt *rt, uint32_t id) {
   std::erase_if(rt->modules, [&](const auto &m) { return m.second.world == id; });
   std::erase_if(w->group->imports, [&](const auto &m) { return m.world == id; });
   std::erase(w->group->worlds, w);
-  if (!--w->group->open) rt->groups.erase(w->group->id);
+  if (!--w->group->open) rt->groups.erase(group);
   rt->worlds[id].reset();
+  nt_inspector_forget(rt, group);
   rt->litter = true;
 }
 void nt_v8_world_close(nt_v8_rt *rt, uint32_t id) {
@@ -4955,6 +4990,34 @@ uint64_t nt_v8_roots(nt_v8_rt *rt) { return rt->roots; }
   Frame *f = (rt)->frame;    \
   if (!f || f->number) return; \
   f->answered = true
+void nt_v8_promise(nt_v8_rt *rt) { if (rt->frame) rt->frame->promises = true; }
+static void nt_keep_scroll(v8::Isolate *iso, Local<v8::Context> cx, Local<v8::Promise::Resolver> d, bool was_interrupted) {
+  Local<v8::Object> result = v8::Object::New(iso);
+  (void)result->CreateDataProperty(cx, literal(iso, "interrupted"), v8::Boolean::New(iso, was_interrupted));
+  (void)d->Resolve(cx, result);
+}
+nt_v8_val nt_v8_ret_scroll(nt_v8_rt *rt, int32_t is_there) {
+  Frame *f = rt->frame;
+  if (!f || f->number) return 0;
+  f->answered = true;
+  v8::HandleScope hs(rt->iso);
+  Local<v8::Context> cx = f->world->context.Get(rt->iso);
+  Local<v8::Promise::Resolver> d;
+  if (!v8::Promise::Resolver::New(cx).ToLocal(&d)) return 0;
+  f->rv->Set(d->GetPromise());
+  if (!is_there) return make(rt, d);
+  nt_keep_scroll(rt->iso, cx, d, false);
+  return 0;
+}
+void nt_v8_end_scroll(nt_v8_rt *rt, nt_v8_val promise, int32_t was_interrupted) {
+  Enter e(rt);
+  Local<v8::Promise::Resolver> d = request_of(rt, promise);
+  Local<v8::Context> cx;
+  if (!d.IsEmpty() && d.As<v8::Object>()->GetCreationContext(rt->iso).ToLocal(&cx)) {
+    v8::Context::Scope cs(cx);
+    nt_keep_scroll(rt->iso, cx, d, was_interrupted != 0);
+  }
+}
 void nt_v8_ret_undefined(nt_v8_rt *rt) { NT_ANSWER(rt); f->rv->SetUndefined(); }
 void nt_v8_ret_null(nt_v8_rt *rt) { NT_ANSWER(rt); f->rv->SetNull(); }
 void nt_v8_ret_bool(nt_v8_rt *rt, int32_t b) { NT_ANSWER(rt); f->rv->Set(b != 0); }

@@ -221,6 +221,7 @@ struct World {
   bool shares_memory = false;  // see nt_v8_share_memory
   std::string name;
   World *friend_of = nullptr;  // whose objects its scripts may use, until both have globals
+  v8::Global<v8::Value> friend_token;  // that of a friend who closed before
   v8::Global<v8::Context> context;
   v8::Global<v8::Map> held;  // what the global object holds
   v8::Global<v8::Function> dom_exception;
@@ -297,6 +298,7 @@ struct Frame {
   std::vector<nt_v8_val> read = {};  // what nt_v8_get handed out, dropped with the frame
   // What the host throws. V8 hears of it when the host is done, since asking it for anything before loses it.
   Local<Value> thrown = {};
+  bool promises = false;  // what is thrown rejects a promise
 };
 struct Key {
   std::string text;
@@ -603,6 +605,7 @@ bool nt_node_of(const Value *v, nt_v8_node *);
 bool nt_is_dom_exception(Local<Value>);
 Local<Value> nt_value(nt_v8_rt *, nt_v8_val);
 void nt_inspector_world(nt_v8_rt *, World *, bool open);
+void nt_inspector_forget(nt_v8_rt *, uint32_t group);  // if it has no worlds and no sessions
 // Whether a session looks at the page.
 bool nt_inspected(const nt_v8_rt *, uint32_t group);
 void nt_inspector_free(nt_v8_rt *);

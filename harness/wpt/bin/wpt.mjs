@@ -49,7 +49,7 @@ async function run(tests, name) {
   const results = {}, start = Date.now();
   let count = 0, said = 0;
   try {
-    const runner = new Runner({ exe: reference ? null : path.resolve(opt.browser), origin: server.origin, seconds,
+    const runner = new Runner({ exe: reference ? null : path.resolve(opt.browser), origin: server.origin, seconds, long: reference ? 3 : 12,
       jobs: Number(opt.jobs ?? os.availableParallelism() * 2), memory: Number(opt.memory) });
     await runner.all(tests, (test, result) => {
       results[test.url] = result;

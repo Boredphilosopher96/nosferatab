@@ -60,11 +60,32 @@ pub fn Styles.put_scripted(
     (at, s.motion.rows[at.to_u64() - 1].serial)
 }
 
+/// Gives an animation that styles started parts of `timing`, those with a bit in `own`, and with `frames` the inside of
+/// another `@keyframes` rule. Styles leave them alone from then on.
+pub fn Styles.alter(mut s: Styles, doc: nt.dom.Doc, mut names: nt.base.Atoms, at: u32, serial: u32, own: u32, timing: Timing, frames: Option<view str>, stack: Stack) {
+    let .Some(i) = s.motion.named(at, serial) else { return }
+    let mine = s.motion.rows[i].timing.with_own(timing, own)
+    s.motion.rows[i].timing = move mine
+    s.motion.rows[i].own |= own
+    if frames is .Some(text) {
+        if s.motion.rows[i].own_frames is .Some((last, _)) {
+            s.motion.sets[last.to_u64()].tracks = []
+            s.motion.spare_sets.push(last)
+        }
+        let node = s.motion.rows[i].node
+        let set = s.scripted_set(mut names, text, node)
+        s.motion.rows[i].own_frames = .Some((set, stack))
+    }
+    s.motion.unshown = true
+    let node = s.motion.rows[i].node
+    s.mark_moved(doc, node)
+}
+
 priv fn Styles.steer_done(mut s: Styles, doc: nt.dom.Doc, at: u32) {
     s.motion.unshown = true
     let i = at.to_u64() - 1
     // What waits for a frame has nothing to say before it.
-    if !s.motion.rows[i].pending { s.motion.tell(i, s.motion.rows[i].moment(s.motion.now)) }
+    if !s.motion.rows[i].pending && (s.motion.rows[i].scripted || s.motion.rows[i].off) { s.motion.tell(i, s.motion.rows[i].moment(s.motion.now)) }
     let node = s.motion.rows[i].node
     s.mark_moved(doc, node)
 }
@@ -79,6 +100,10 @@ priv fn Styles.mark_moved(mut s: Styles, doc: nt.dom.Doc, node: nt.base.NodeId) 
 pub fn Styles.steer(mut s: Styles, doc: nt.dom.Doc, at: u32, serial: u32, start: Option<f64>, hold: f64, rate: f64, pending: bool, off: bool, own: bool) -> bool {
     if s.motion.named(at, serial) is .None { return false }
     let i = at.to_u64() - 1
+    if off && !s.motion.rows[i].off {
+        // Its cancel event says how far it was.
+        s.motion.tell(i, IDLE)
+    }
     s.motion.rows[i].start = start
     s.motion.rows[i].hold = hold
     s.motion.rows[i].rate = rate
@@ -136,6 +161,11 @@ pub fn Styles.list_motion(mut s: Styles, doc: nt.dom.Doc, root: nt.base.NodeId, 
 /// Compiles keyframes. The writing direction is that of `node` now.
 priv fn Styles.scripted_set(mut s: Styles, mut names: nt.base.Atoms, frames: view str, node: nt.base.NodeId) -> u32 {
     let (l, b) = s.engine.read_frames(mut names, "@keyframes x{$frames}")
+    // Such an element is styled again when its parent changes, also for what children take anyway: the quick
+    // way of those knows nothing of keyframes.
+    if b.inherits || frames.contains("inherit") || frames.contains(";color:currentcolor") { s.engine.inherits = true }
+    let is_logical = frames.contains("inline") || frames.contains("block")
+    if is_logical { s.motion.turned = true }
     let id = s.of(node)
     let mode = s.writing_mode(id)
     let rtl = s.text_of(id).rtl
@@ -144,16 +174,39 @@ priv fn Styles.scripted_set(mut s: Styles, mut names: nt.base.Atoms, frames: vie
         let k = at.to_u64()
         let block = s.motion.sets[k].block
         l.block = block
-        s.motion.sets[k] = FrameSet.build(l, b, 0, mode, rtl)
+        s.motion.sets[k] = FrameSet.build(l, b, 0, mode, rtl, true)
+        if is_logical { s.motion.sets[k].logical = .Some(move l) }
+        if b.uses_accent { s.engine.env.accents = true }
         s.engine.blocks[block.to_u64()] = move b
         return at
     }
     // No sheet has this block, so no other animation finds this set.
     l.block = s.engine.blocks.len().to_u32()
-    let set = FrameSet.build(l, b, 0, mode, rtl)
+    let set = FrameSet.build(l, b, 0, mode, rtl, true)
+    if is_logical { set.logical = .Some(move l) }
+    if b.uses_accent { s.engine.env.accents = true }
     s.engine.blocks.push(move b)
     s.motion.sets.push(move set)
     (s.motion.sets.len() - 1).to_u32()
+}
+
+/// Brings the logical properties in a script's keyframes to the sides that they mean in the style `id`.
+pub fn Styles.turn_frames(mut s: Styles, node: nt.base.NodeId, pseudo: Pseudo, id: nt.base.StyleId) {
+    let at = s.motion.first(node)
+    while at != 0 {
+        let i = at.to_u64() - 1
+        at = s.motion.rows[i].next
+        if s.motion.rows[i].pseudo != pseudo { continue }
+        let .Some((set, _, _)) = s.motion.rows[i].frames() else { continue }
+        let k = set.to_u64()
+        if s.motion.sets[k].logical.is_none() { continue }
+        let (mode, rtl) = (s.writing_mode(id), s.text_of(id).rtl)
+        if s.motion.sets[k].mode == mode && s.motion.sets[k].rtl == rtl { continue }
+        let .Some(l) = std.mem.take(mut s.motion.sets[k].logical) else { continue }
+        let block = s.motion.sets[k].block
+        s.motion.sets[k] = FrameSet.build(l, s.engine.blocks[block.to_u64()], 0, mode, rtl, true)
+        s.motion.sets[k].logical = .Some(move l)
+    }
 }
 
 /// A keyframe of an animation that styles started, as scripts see it.
@@ -164,19 +217,23 @@ pub struct ShownFrame {
     pub stack: Option<Stack>
     /// Names as in style sheets, and computed values.
     pub values: Vec<(str, str)>
+    /// The rule has none there, so it has what the element shows.
+    pub is_implied: bool = false
 }
 
 /// The keyframes of row `i`. Those of a transition are its two ends. After `CssKeyframeEffectModel::GetComputedKeyframes`.
 pub fn Styles.frames_of(mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, states: view nt.css.States, i: u64) -> Vec<ShownFrame> needs { nt.text.Shaper } {
     let out: Vec<ShownFrame> = []
-    let (set, usual): (u32, str) = match s.motion.rows[i].what {
-        .Transition { prop, label, from, to, .. } => {
+    let shown = s.motion.rows[i].frames()
+    let (set, usual): (u32, str) = match shown {
+        .None => {
+            let .Transition { prop, label, from, to, .. } = s.motion.rows[i].what else { return out }
             let name = label_of(prop, label)
             out.push(ShownFrame { offset: 0.0, easing: "linear", stack: .None, values: [(name.clone(), "$from")] })
             out.push(ShownFrame { offset: 1.0, easing: "linear", stack: .None, values: [(move name, "$to")] })
             return out
         }
-        .Frames { set, easing, .. } => (set, easing.text())
+        .Some((set, easing, _)) => (set, easing.text())
     }
     let (node, pseudo) = (s.motion.rows[i].node, s.motion.rows[i].pseudo)
     // Keys that the rule has, in its order, and then those it lacks at both ends.
@@ -203,8 +260,11 @@ pub fn Styles.frames_of(mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, st
         let place: Option<u64> = .None
         let is_missing = item == std.u32.MAX
         for n in first..out.len() { if out[n].easing == easing && (out[n].stack == stack || is_missing && out[n].stack == .Some(.Replace)) && place is .None { place = .Some(n) } }
-        if place is .Some(n) { out[n].values.push(move one) } else {
-            out.push(ShownFrame { offset, easing: move easing, stack: if is_missing { .Some(.Replace) } else { stack }, values: [move one] })
+        if place is .Some(n) {
+            out[n].values.push(move one)
+            out[n].is_implied = out[n].is_implied && is_missing
+        } else {
+            out.push(ShownFrame { offset, easing: move easing, stack: if is_missing { .Some(.Replace) } else { stack }, values: [move one], is_implied: is_missing })
         }
     }
     out
@@ -221,9 +281,10 @@ pub fn Styles.committed(
     let id = s.style_of(doc, names, states, node, pseudo)
     s.motion.asked_below = .None
     let out: Vec<(str, str)> = []
-    match s.motion.rows[i].what {
-        .Transition { prop, name, label, .. } => if s.shown_text(id, prop, name) is .Some(v) { out.push((label_of(prop, label), v)) }
-        .Frames { set, .. } => for t in s.motion.sets[set.to_u64()].tracks {
+    let shown = s.motion.rows[i].frames()
+    match shown {
+        .None => if s.motion.rows[i].what is .Transition { prop, name, label, .. } { if s.shown_text(id, prop, name) is .Some(v) { out.push((label_of(prop, label), v)) } }
+        .Some((set, _, _)) => for t in s.motion.sets[set.to_u64()].tracks {
             if s.shown_text(id, t.prop, t.name) is .Some(v) { out.push((if t.name.is_none() { t.prop.name() } else { names.text(t.name).to_owned() }, v)) }
         }
     }
@@ -233,6 +294,8 @@ pub fn Styles.committed(
 /// The computed value of a property, or of the custom one with this name.
 priv fn Styles.shown_text(s: Styles, id: nt.base.StyleId, prop: nt.css.PropId, name: nt.base.Atom) -> Option<str> {
     if name.is_none() {
+        // It stays a number, so that it follows the font.
+        if prop.raw == nt.css.prop.LINE_HEIGHT && s.text_of(id).line_height is .Number(k) { return .Some("${nt.css.Value.num(k.to_f64(), .Number)}") }
         let v = s.computed_value(id, prop, false)
         return .Some("$v")
     }

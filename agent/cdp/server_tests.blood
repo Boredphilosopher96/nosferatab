@@ -9,7 +9,9 @@ fn say(mut s: Server, link: u32, message: str) -> Vec<str> {
 }
 fn heard(mut s: Server) -> Vec<str> { [std.text.from_utf8_lossy(o.bytes) for o in s.take_outgoing()] }
 
-fn commands(mut s: Server) -> Vec<nt.proto.Envelope> { s.take_commands() }
+/// What the driver is asked to do, without the watch over service workers that a session's end or a first
+/// page brings along.
+fn commands(mut s: Server) -> Vec<nt.proto.Envelope> { [c.clone() for c in s.take_commands() if !(c.command is .WatchServices { .. })] }
 
 const TAB: str = "0123456789ABCDEF01234554" // The first 22 digits of the browser's id, and `T`.
 
@@ -45,7 +47,7 @@ test "a driver connects, makes a page and navigates" {
     let loader = "0123456789ABCD4C0000000100000001"
     assert answer == ["{\"id\":5,\"result\":{\"frameId\":\"$tab\",\"loaderId\":\"$loader\",\"isDownload\":false},\"sessionId\":\"$session\"}"]
 
-    s.event(nt.proto.Event { page: 1, at: 1.5, kind: .Committed { document: 1, url: "http://a.test/x#y", mime: "text/html" }, blob: [] })
+    s.event(nt.proto.Event { page: 1, at: 1.5, kind: .Committed { document: 1, url: "http://a.test/x#y", mime: "text/html", stays: false }, blob: [] })
     let news = heard(mut s)
     assert news.len() == 3
     assert news[0].contains("\"name\":\"init\"") && news[2].contains("\"name\":\"commit\"")
@@ -65,7 +67,7 @@ test "a load that fails answers with Chromium's error text" {
     let _ = say(mut s, link, "{\"id\":5,\"method\":\"Page.navigate\",\"params\":{\"url\":\"file:///nope\"},\"sessionId\":\"$session\"}")
     let id = commands(mut s)[0].id
     s.reply(nt.proto.Reply { id, answer: .Failed { failure: nt.proto.Failure { code: "load_failed", message: "net::ERR_FILE_NOT_FOUND", hint: "" } }, blob: [] })
-    assert heard(mut s) == ["{\"id\":5,\"result\":{\"frameId\":\"$tab\",\"errorText\":\"net::ERR_FILE_NOT_FOUND\"},\"sessionId\":\"$session\"}"]
+    assert heard(mut s) == ["{\"id\":5,\"result\":{\"frameId\":\"$tab\",\"errorText\":\"net::ERR_FILE_NOT_FOUND\",\"isDownload\":false},\"sessionId\":\"$session\"}"]
 }
 
 test "V8 answers its own domains, and contexts learn their frame" {
@@ -204,7 +206,7 @@ test "a lost connection takes its contexts along" {
 test "what is not supported says so by name" {
     let s = server()
     let link = s.connect("/devtools/browser") ?? 0
-    assert say(mut s, link, "{\"id\":1,\"method\":\"Page.printToPDF\"}") == ["{\"id\":1,\"error\":{\"code\":-32601,\"message\":\"'Page.printToPDF' wasn't found\"}}"]
+    assert say(mut s, link, "{\"id\":1,\"method\":\"Page.unheardOf\"}") == ["{\"id\":1,\"error\":{\"code\":-32601,\"message\":\"'Page.unheardOf' wasn't found\"}}"]
     assert say(mut s, link, "{\"id\":1")[0].contains("-32700")
     assert say(mut s, link, "{\"method\":\"X\"}")[0].contains("-32600")
     assert s.connect("/devtools/page/none").is_none()
@@ -517,6 +519,31 @@ test "a shared worker is a target of the browser's session" {
     assert gone.len() == 1 && gone[0].starts_with("{\"method\":\"Target.detachedFromTarget\"")
 }
 
+test "a service worker is a target that holds until its session lets it go" {
+    let s = server()
+    let (link, _, _) = with_page(mut s)
+    assert s.take_commands().any({ e => e.command == .WatchServices { on: true, hold: true } })
+    let made = tell(mut s, .ServiceOpened { page: 0x4000_0001, url: "http://a.test/s.js", waits: true })
+    let hello = made.find({ x => x.contains("Target.attachedToTarget") }) ?? ""
+    assert hello.contains("\"type\":\"service_worker\"") && hello.contains("\"url\":\"http://a.test/s.js\"") && hello.ends_with("\"waitingForDebugger\":true}}")
+    assert commands(mut s).is_empty()
+    let from = "{\"method\":\"Target.attachedToTarget\",\"params\":{\"sessionId\":\"".len()
+    let session = hello[from..from + 32].clone()
+    // It takes what a page's session does about requests, and nothing about pages.
+    assert say(mut s, link, "{\"id\":3,\"method\":\"Page.navigate\",\"params\":{\"url\":\"http://a.test/\"},\"sessionId\":\"$session\"}")[0].contains("\"code\":-32601")
+    let _ = say(mut s, link, "{\"id\":4,\"method\":\"Fetch.enable\",\"sessionId\":\"$session\"}")
+    let _ = commands(mut s)
+    let _ = say(mut s, link, "{\"id\":5,\"method\":\"Runtime.runIfWaitingForDebugger\",\"sessionId\":\"$session\"}")
+    assert commands(mut s).any({ e => e.page == 0x4000_0001 })
+    s.event(nt.proto.Event { page: 0x4000_0001, at: 0.0, kind: .ServiceClosed, blob: [] })
+    let gone = heard(mut s)
+    assert gone.any({ x => x.starts_with("{\"method\":\"Target.detachedFromTarget\"") })
+    // Without a session that wants to hear of them, nobody watches.
+    let _ = s.take_commands()
+    s.disconnect(link)
+    assert s.take_commands().any({ e => e.command == .WatchServices { on: false, hold: false } })
+}
+
 test "a session's end is told to the session that opened it" {
     let s = server()
     let (link, _, tab) = with_page(mut s)
@@ -540,9 +567,9 @@ test "a driver takes over the file dialog and chooses" {
     assert c[0].command == .CatchFiles { on: true }
     s.reply(nt.proto.Reply { id: c[0].id, answer: .Done, blob: [] })
     assert heard(mut s) == ["{\"id\":6,\"result\":{},\"sessionId\":\"$session\"}"]
-    s.event(nt.proto.Event { page: 1, at: 1.0, kind: .Committed { document: 1, url: "http://a.test/", mime: "text/html" }, blob: [] })
+    s.event(nt.proto.Event { page: 1, at: 1.0, kind: .Committed { document: 1, url: "http://a.test/", mime: "text/html", stays: false }, blob: [] })
     let _ = say(mut s, link, "{\"id\":7,\"method\":\"Page.enable\",\"sessionId\":\"$session\"}")
-    s.event(nt.proto.Event { page: 1, at: 2.0, kind: .AsksFiles { node: 5, generation: 0, many: true }, blob: [] })
+    s.event(nt.proto.Event { page: 1, at: 2.0, kind: .AsksFiles { frame: 0, node: 5, generation: 0, many: true }, blob: [] })
     let told = heard(mut s)
     assert told.len() == 1 && told[0].contains("\"method\":\"Page.fileChooserOpened\"") && told[0].contains("\"mode\":\"selectMultiple\",\"backendNodeId\":5}")
     let _ = say(mut s, link, "{\"id\":8,\"method\":\"DOM.setFileInputFiles\",\"params\":{\"files\":[\"/a\",\"/b\"],\"backendNodeId\":5},\"sessionId\":\"$session\"}")

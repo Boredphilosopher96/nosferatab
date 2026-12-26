@@ -144,7 +144,7 @@ NT_API void nt_v8_tidy(nt_v8_rt *, int32_t fully);
  * heap much smaller since the last call. Call it when what the collection let go of is freed, and nobody
  * waits: it takes some ms. */
 NT_API void nt_v8_give_back(nt_v8_rt *);
-// The program's own allocator for large blocks (app/large.c) empties its reserve then, too.
+// The program's own allocator for large blocks (program/large.c) empties its reserve then, too.
 NT_API void nt_v8_use_reserve(void (*give_back)(void));
 // Lets go of what V8 needs of long scripts only while it reads them, if it has not for a second. `now` is in ns,
 // from any start. Call it often, but never from inside a call of a script.
@@ -153,6 +153,7 @@ NT_API void nt_v8_park(nt_v8_rt *, uint64_t now);
 // thread. The next work takes new ones, about 0.2 ms for each MB, so call it when a page is idle.
 NT_API void nt_v8_empty_pool(nt_v8_rt *);
 // Whether pages are opening documents. V8 then puts off collections of the whole heap, for 7 s at most.
+NT_API void nt_v8_start_marking(nt_v8_rt *);
 NT_API void nt_v8_set_loading(nt_v8_rt *, int32_t on);
 NT_API void nt_v8_heap_stats(nt_v8_rt *, nt_v8_heap *out);
 /* Takes the oldest garbage collection that nobody took yet. Returns 0 if there is none. */
@@ -203,7 +204,7 @@ NT_API void nt_v8_bequeath(nt_v8_rt *, uint32_t world);  // what scripts add to 
 NT_API void nt_v8_set_token(nt_v8_rt *, uint32_t world, const uint8_t *token, size_t len);  // of a page that has an own `document.domain`
 /* The page of the script that made the current host call, which is not always that of the function it
  * called. Returns 0 when there is none or no worlds share. */
-NT_API int32_t nt_v8_incumbent(nt_v8_rt *, nt_v8_page *);
+NT_API int32_t nt_v8_incumbent(nt_v8_rt *, int32_t first, nt_v8_page *);
 // The page and world whose ids name this object of ours, and what it is there. 0 for anything else, and
 // while no pages share their objects.
 NT_API int32_t nt_v8_home(nt_v8_rt *, nt_v8_val, nt_v8_page *page, uint32_t *world, nt_v8_arg *);
@@ -380,6 +381,11 @@ NT_API void nt_v8_drop(nt_v8_rt *, nt_v8_val);
 NT_API uint64_t nt_v8_roots(nt_v8_rt *);
 
 /* Answers to the innermost host call. They do nothing outside of one. */
+/* The current call answers with a promise from here on, also for what it throws. */
+NT_API void nt_v8_promise(nt_v8_rt *);
+/* A promise of `{interrupted: false}`, kept already or by nt_v8_end_scroll, which drops the handle. 0 for a kept one. */
+NT_API nt_v8_val nt_v8_ret_scroll(nt_v8_rt *, int32_t is_there);
+NT_API void nt_v8_end_scroll(nt_v8_rt *, nt_v8_val promise, int32_t was_interrupted); /* (js) */
 NT_API void nt_v8_ret_undefined(nt_v8_rt *);
 NT_API void nt_v8_ret_null(nt_v8_rt *);
 NT_API void nt_v8_ret_bool(nt_v8_rt *, int32_t);

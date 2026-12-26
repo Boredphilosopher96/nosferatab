@@ -121,6 +121,8 @@ pub struct VarDecl {
     pub backs: u32 = 0
     /// Where it is declared, whose addresses start from the base of that block.
     pub block: u32 = 0
+    /// The tree of its rule, as [[OWN_TREE]] says.
+    pub level: u8 = OWN_TREE
 }
 
 @derive(Copy, Eq)
@@ -175,6 +177,10 @@ pub struct Joined {
 }
 pub fn Joined.new() -> Joined { Joined { text: "", last: .None } }
 
+/// A place in one of `Substitution.chains`.
+@derive(Copy)
+struct At { chain: u64, from: u64 }
+
 /// Resolves the custom properties of one element, and then `var()` in its other declarations.
 pub struct Substitution {
     /// What the element starts from, as [[Registry.passed_on]] gives it.
@@ -196,12 +202,17 @@ pub struct Substitution {
     /// The color, once it is known, and whether an animation has asked for it before.
     pub ink: Option<nt.base.Color> = .None
     pub waits_ink: bool = false
+    /// The element's accent color, once it is known, and whether a property with a type has asked for it.
+    pub accent: Option<nt.css.Value> = .None
+    pub waits_accent: bool = false
     /// The property that is being applied is part of a cycle, so it is invalid whatever its fallback.
     is_broken: bool = false
     /// What moves, in the order of [[Motion.layers]].
     moves: Vec<VarMove> = []
     /// The base addresses of blocks whose values have some.
     pub bases: Vec<(u32, Option<nt.net.Url>)> = []
+    /// The block of the declaration that is filled.
+    pub block: u32 = 0
     /// Sorted by name.
     priv own: Vec<OwnVar>
     /// How many own properties have begun to be resolved, which gives each a position of its own.
@@ -224,23 +235,42 @@ pub struct Substitution {
     /// The position of the innermost property that is being resolved.
     innermost: u32 = 0
     pub randoms: u32 = 0
+    /// Calls of the page's functions under way, and one more than the one whose variables can be seen, or 0.
+    frames: Vec<Frame> = []
+    frame: u32 = 0
+    /// Functions being called, and their positions among the properties.
+    open_calls: Vec<(u64, u32)> = []
+    /// How many calls the element has made.
+    calls: u32 = 0
+    /// A value with a type that comes from an attribute, since the call began.
+    saw_taint: bool = false
+    /// The answers to `Functions.guarded` for this element.
+    pub holds: Vec<bool> = []
+    /// For rules at each level, the trees in which their functions are looked for. Empty when only the document has some.
+    pub chains: Vec<(u8, Vec<u32>)> = []
+    /// Which of these it is, and from where on.
+    tree: At = At { chain: 0, from: 0 }
 }
 
 /// A property that a declaration sets.
-@derive(Copy)
-pub enum Asker { Nobody, Own(nt.base.Atom), Known(nt.css.PropId) }
+pub enum Asker {
+    Nobody, Own(nt.base.Atom), Known(nt.css.PropId)
+    /// Something in a function, by [[nt.css.asker_in]].
+    Local(str)
+}
 
 fn Asker.name(a: Asker, names: nt.base.Atoms) -> str {
     match a {
         .Nobody => ""
         .Own(atom) => names.text(atom).to_owned()
         .Known(prop) => prop.name()
+        .Local(word) => word.clone()
     }
 }
 
 /// What is to be filled from now on belongs to `who`.
-pub fn Substitution.fill_for(mut s: Substitution, who: Asker) {
-    s.asker = who
+pub fn Substitution.fill_for(mut s: Substitution, move who: Asker) {
+    s.asker = move who
     s.randoms = 0
 }
 const NO_CYCLE: u32 = 0xffff_ffff
@@ -349,6 +379,8 @@ priv fn resolve_own(mut s: Substitution, names: nt.base.Atoms, known: Registry, 
     let around = s.cycle
     s.cycle = NO_CYCLE
     let outer = std.mem.replace(mut s.innermost, position)
+    // The variables of a call that led here mean nothing to it.
+    let frame = std.mem.replace(mut s.frame, 0)
     let moved = s.own[i].moved
     let waiting = false
     let row: Option<u32> = .None
@@ -358,6 +390,7 @@ priv fn resolve_own(mut s: Substitution, names: nt.base.Atoms, known: Registry, 
         waiting = waits
     } else { row = s.filled_row(names, known, vars, mut texts, mut decl, depth) }
     s.innermost = outer
+    s.frame = frame
     // Every property that leads back to itself is invalid.
     if s.in_cycle() {
         row = .None
@@ -413,11 +446,17 @@ fn Substitution.filled_row(
     while decl.substitutes {
         let raw = texts.row(decl.text).to_owned()
         let joined = Joined.new()
-        let (asker, randoms) = (s.asker, s.randoms)
-        s.fill_for(.Own(decl.name))
+        let randoms = s.randoms
+        let asker = std.mem.replace(mut s.asker, Asker.Own(decl.name))
+        s.randoms = 0
+        let tree = s.tree
+        let block = std.mem.replace(mut s.block, decl.block)
+        if s.chains.len() != 0 { s.set_level(decl.level) }
         let ok = s.substitute(names, known, vars, mut texts, raw, mut joined, depth + 1)
-        s.asker = asker
+        s.asker = move asker
         s.randoms = randoms
+        s.tree = tree
+        s.block = block
         if !ok { return .None }
         row = texts.put(if joined.is_tainted { nt.css.tainted(joined.text) } else { std.mem.take(mut joined.text) })
         if decl.backs == 0 || at_most > MAX_DEPTH { break }
@@ -454,12 +493,22 @@ priv fn Substitution.typed(mut s: Substitution, names: nt.base.Atoms, known: Reg
     .Some(texts.put(if is_tainted { nt.css.tainted(out) } else { move out }))
 }
 
+/// A value from a declaration in `block` with whole addresses.
+fn Substitution.based(s: Substitution, value: nt.css.Value, block: u32) -> nt.css.Value {
+    for (b, url) in s.bases { if b == block { return with_base(value, url) } }
+    value.clone()
+}
+
 /// `value` for the property `own`. `None` while it has none.
 fn Substitution.computed(mut s: Substitution, syntax: nt.css.Syntax, value: nt.css.Value, own: u64, block: u32) -> Option<nt.css.Value> needs { nt.text.Shaper } {
     if s.stage != .Done && needs_font(value, s.env.is_root) && s.holds_back(value, own) { return .None }
     let .Some(font) = s.font else { return .None }
     let based = value.clone()
-    if syntax.has_address() { for (b, url) in s.bases { if b == block { based = with_base(value, url) } } }
+    if syntax.has_address() { based = s.based(value, block) }
+    if s.env.accents && nt.css.has_accent(based) {
+        s.waits_accent = true
+        if s.accent is .Some(x) { based = nt.css.with_accent(based, x) }
+    }
     .Some(computed_registered(syntax, based, font, s.line, s.env))
 }
 
@@ -499,6 +548,7 @@ fn Substitution.in_cycle(s: Substitution) -> bool { s.cycle != NO_CYCLE }
 
 /// The value `var(name)` stands for.
 fn lookup(mut s: Substitution, names: nt.base.Atoms, known: Registry, vars: Table<Vars>, mut texts: Table<str>, name: nt.base.Atom, depth: u32) -> Option<u32> needs { nt.text.Shaper } {
+    if s.frame != 0 && s.local_value(names, known, vars, mut texts, name, depth) is .Some(row) { return row }
     let .Some(i) = find_own(s, name) else { return var_of(vars, s.parent, name) }
     if s.own[i].progress == .Running {
         s.cycle = std.num.min(s.cycle, s.own[i].position)
@@ -541,6 +591,7 @@ priv fn Substitution.replace(
 ) -> bool needs { nt.text.Shaper } {
     let src: [u8] = source
     let is_var = nt.css.text_is(src, k, "var")
+    if nt.css.is_custom_function(src, k) { return s.replace_call(names, known, vars, mut texts, source, k, span, mut out, depth) }
     if nt.css.text_is(src, k, "attr") { return s.replace_attr(names, known, vars, mut texts, source, span, mut out, depth) }
     if nt.css.text_is(src, k, "if") { return s.replace_if(names, known, vars, mut texts, source, span, mut out, depth) }
     if !is_var && !nt.css.text_is(src, k, "env") { return false }
@@ -608,7 +659,7 @@ pub fn has_substitution(text: view str) -> bool {
 
 priv fn is_substitution(src: [u8], k: nt.css.Token) -> bool {
     nt.css.text_is(src, k, "var") || nt.css.text_is(src, k, "env") || nt.css.text_is(src, k, "attr")
-        || nt.css.text_is(src, k, "if")
+        || nt.css.text_is(src, k, "if") || nt.css.is_custom_function(src, k)
 }
 
 fn next_solid(mut t: nt.css.Tokenizer) -> nt.css.Token {

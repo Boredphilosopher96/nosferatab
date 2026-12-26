@@ -1,0 +1,165 @@
+/// PDF files of a page.
+namespace nt.driver
+
+/// `beforeprint` and `afterprint` let a page change itself around it. Blink's LocalFrame::StartPrinting.
+@inline(never)
+priv fn print(mut b: Browser, page: u32, how: nt.proto.Printing, mut blob: Vec<u8>) -> Step
+    needs { std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.script.Js, nt.text.Shaper, nt.paint.Raster } fails { nt.proto.Failure }
+{
+    let i = b.tab(page)?
+    let h = b.tabs[i].host
+    let on_screen = b.tabs[i].is_screen
+    nt.script.tell_printing(h, true)
+    let file = h.page.with({ mut p => try file_of_sheets(mut p, how, on_screen) })
+    nt.script.tell_printing(h, false)
+    blob = found(move file)?
+    .Done { answer: .Done }
+}
+
+/// Printing knows paper in dots of 1/300 inch.
+priv const DOTS_PER_POINT: f64 = 300.0 / 72.0
+priv const PX_PER_DOT: f64 = 96.0 / 300.0
+priv const POINTS: f64 = 0.75
+
+/// Where things go on a sheet, in CSS px.
+@derive(Copy)
+priv struct SheetPlan {
+    /// The paper.
+    w: f64
+    h: f64
+    /// Where the content starts, how much larger than itself it is drawn, and how much of the page a sheet holds.
+    x: f64
+    y: f64
+    scale: f64
+    inner_w: f64
+    inner_h: f64
+}
+
+/// Inches in whole points and then in dots, in px. The paper is rounded up and margins down.
+priv fn paper_px(inches: f64) -> f64 { ((inches * 72.0 - 0.000001).ceil() * DOTS_PER_POINT).floor() * PX_PER_DOT }
+priv fn margin_px(inches: f64) -> f64 { ((inches * 72.0 + 0.000001).floor() * DOTS_PER_POINT).floor() * PX_PER_DOT }
+
+/// What fits into this many px, in whole dots when it is drawn larger or smaller.
+priv fn room_px(px: f64, scale: f64) -> f64 {
+    let room = if scale == 1.0 { px } else { (px / PX_PER_DOT / scale + 0.000001).floor() * PX_PER_DOT }
+    std.num.max((room - 0.000001).ceil(), 1.0)
+}
+
+/// What `@page` says about the size wins over the paper, which is only as large when the caller wants it so. Otherwise the
+/// page lies in the middle of the paper, which is turned to fit, and gets smaller where the paper is.
+priv fn plan_sheet(how: nt.proto.Printing, rule: nt.style.PageRule) -> SheetPlan {
+    let (w, h) = (paper_px(how.width), paper_px(how.height))
+    let page = rule.size ?? (if rule.is_landscape is .Some(across) && across != w > h { (h, w) } else { (w, h) })
+    let fit = 1.0
+    if how.css_size {
+        w = ((page.0 * POINTS).round() * DOTS_PER_POINT).round() * PX_PER_DOT
+        h = ((page.1 * POINTS).round() * DOTS_PER_POINT).round() * PX_PER_DOT
+    } else {
+        if (page.0 > page.1) != (w > h) { std.mem.swap(mut w, mut h) }
+        fit = std.num.min(1.0, std.num.min(w / page.0, h / page.1))
+    }
+    let m = rule.margins
+    let left = m.left ?? margin_px(how.left)
+    let top = m.top ?? margin_px(how.top)
+    let across = page.0 - left - (m.right ?? margin_px(how.right))
+    let down = page.1 - top - (m.bottom ?? margin_px(how.bottom))
+    let x = left.round() * fit
+    let y = top.round() * fit
+    if !how.css_size {
+        x = (x + (w - page.0 * fit) / 2.0).floor()
+        y = (y + (h - page.1 * fit) / 2.0).floor()
+    }
+    SheetPlan { w, h, x, y, scale: how.scale * fit, inner_w: room_px(across, how.scale), inner_h: room_px(down, how.scale) }
+}
+
+priv fn file_of_sheets(mut p: nt.page.Page, how: nt.proto.Printing, on_screen: bool) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper, nt.paint.Raster } fails { nt.proto.Failure }
+{
+    p.load_fonts()
+    p.draw_canvases()
+    p.update()
+    let sheet = plan_sheet(how, p.styles.page_rule())
+    let old = p.begin_print(sheet.inner_w, sheet.inner_h, !how.backgrounds, on_screen)
+    // Rules for print can ask for other fonts.
+    p.load_fonts()
+    let done: Result<Vec<u8>, nt.proto.Failure> = try draw_sheets(mut p, how, sheet)
+    p.end_print(move old)
+    done?
+}
+
+priv fn draw_sheets(mut p: nt.page.Page, how: nt.proto.Printing, sheet: SheetPlan) -> Vec<u8>
+    needs { std.sys.Clock, nt.text.Shaper, nt.paint.Raster } fails { nt.proto.Failure }
+{
+    let count = p.sheet_count()
+    let wanted = wanted_sheets(how.ranges, count)?
+    let title = nt.inspect.title(p)
+    let parts: Vec<(nt.paint.RectF, u32)> = []
+    if how.tagged || how.outline { for (r, kind) in p.parts() { parts.push((nt.paint.RectF { x: r.x.to_f32(), y: r.y.to_f32(), w: r.w.to_f32(), h: r.h.to_f32() }, kind)) } }
+    let pdf = nt.paint.Raster.open_pdf(title, parts, how.outline, p.options.draw_limit_ms)
+    if pdf == 0 { fail failure("internal", "the PDF file could not be started", "") }
+    p.send_images()
+    let fine = true
+    for k in wanted {
+        let from = p.show_sheet(k)
+        let scale = (sheet.scale * sheet.inner_w / from.w.to_f64() * POINTS).to_f32()
+        fine = fine && nt.paint.Raster.add_sheet(pdf, (sheet.w * POINTS).to_f32(), (sheet.h * POINTS).to_f32())
+            && nt.paint.Raster.draw_on_sheet(pdf, p.display.view_of(), from, (sheet.x * POINTS).to_f32(), (sheet.y * POINTS).to_f32(), scale)
+        if !fine { break }
+        if how.header.is_empty() && how.footer.is_empty() { continue }
+        let words = nt.page.SheetWords { list: [("date", today()), ("title", title.clone()), ("url", p.url.shown()), ("pageNumber", "${k + 1}"), ("totalPages", "$count")] }
+        let c = p.draw_margins(how.header, how.footer, words, sheet.w, sheet.h)
+        c.send_images()
+        let whole = nt.paint.RectF { x: 0.0, y: 0.0, w: sheet.w.to_f32(), h: sheet.h.to_f32() }
+        fine = nt.paint.Raster.draw_on_sheet(pdf, c.display.view_of(), whole, 0.0, 0.0, POINTS.to_f32())
+        p.close_margins(mut c)
+        if !fine { break }
+    }
+    let file = nt.paint.Raster.close_pdf(pdf)
+    if !fine || file.is_empty() { fail failure("print_failed", "Printing failed", "drawing may have taken longer than ${p.options.draw_limit_ms} ms") }
+    file
+}
+
+priv fn wanted_sheets(ranges: [nt.proto.Sheets], count: u32) -> Vec<u32> fails { nt.proto.Failure } {
+    if ranges.is_empty() { return [k for k in 0..count] }
+    let out: Vec<u32> = []
+    for r in ranges {
+        for k in std.num.max(r.first, 1)..std.num.min(r.last, count) + 1 { if out.is_empty() || out[out.len() - 1] < k - 1 { out.push(k - 1) } }
+    }
+    if out.is_empty() { fail failure("bad_argument", "Page range exceeds page count", "") }
+    out
+}
+
+/// As Chromium writes it in English, in UTC.
+priv fn today() -> str needs { std.sys.Clock } {
+    let seconds = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+    let minutes = seconds / 60 % 1440
+    // The calendar from days, by Howard Hinnant's algorithm.
+    let z = seconds / 86_400 + 719_468
+    let era = z / 146_097
+    let of_era = z - era * 146_097
+    let year = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365
+    let of_year = of_era - (365 * year + year / 4 - year / 100)
+    let part = (5 * of_year + 2) / 153
+    let day = of_year - (153 * part + 2) / 5 + 1
+    let month = if part < 10 { part + 3 } else { part - 9 }
+    let short = (year + era * 400 + (if month <= 2 { 1 } else { 0 })) % 100
+    let hour = minutes / 60
+    let minute = minutes % 60
+    let zero = if minute < 10 { "0" } else { "" }
+    let half = if hour < 12 { "AM" } else { "PM" }
+    let zero_year = if short < 10 { "0" } else { "" }
+    "$month/$day/$zero_year$short, ${if hour % 12 == 0 { 12 } else { hour % 12 }}:$zero$minute $half"
+}
+
+test "sheets are as large as Chromium makes them" {
+    let how = nt.proto.Printing {
+        width: 8.27, height: 11.7, top: 1.0 / 2.54, right: 1.0 / 2.54, bottom: 1.0 / 2.54, left: 1.0 / 2.54, scale: 1.0
+        backgrounds: true, css_size: false, tagged: false, outline: false
+    }
+    let a4 = plan_sheet(how, nt.style.PageRule.none())
+    assert (a4.w * 100.0).round() == 79456.0 && (a4.h * 100.0).round() == 112384.0
+    assert a4.x.round() == 37.0 && a4.inner_w == 721.0 && a4.inner_h == 1050.0
+    how.scale = 0.7
+    let small = plan_sheet(how, nt.style.PageRule.none())
+    assert small.inner_w == 1029.0 && small.inner_h == 1500.0
+}

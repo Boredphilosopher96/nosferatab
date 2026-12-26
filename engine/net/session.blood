@@ -103,6 +103,8 @@ priv struct Load {
     asked_worker: bool = false
     served: bool = false
     passed: bool = false
+    /// It asks for a new copy of an answer that has just been used, and nobody waits for it.
+    renews: bool = false
     /// What drivers know the preflight by, and whether they let it go to the server.
     preflight: RequestId
     asks_preflight: bool
@@ -125,6 +127,12 @@ priv struct Past {
     decoded: u64
     /// Another origin didn't agree that the page sees how the request went.
     hidden: bool
+    /// The same for the page around the frame, [[Ask.holder]].
+    veiled: bool
+    /// The answer is another origin's.
+    foreign: bool
+    /// When the head came.
+    answered: f64
 }
 
 /// What `URL.createObjectURL` made an address for.
@@ -164,7 +172,8 @@ pub struct Entry {
     pub by_worker: bool = false
     /// The server said that the cached answer is still good.
     pub checked: bool
-    /// What the page asked for, before redirects and with the fragment. Empty when it is no server or file.
+    /// What the page asked for, before redirects and with the fragment. Empty when it is no server or file, and
+    /// for a request that `performance` doesn't show.
     pub asked: str
     pub cause: Initiator
     pub blocks: bool
@@ -236,8 +245,12 @@ pub struct Session {
     priv settings: Vec<Settings>
     /// Workers with who made them, whose settings are theirs too.
     priv helpers: Vec<(u32, u32)>
+    /// Pages that are gone while their `keepalive` requests still run.
+    priv gone: Vec<u32>
     /// What documents may ask for, where a server said so.
     priv policies: Vec<(u32, Vec<Policy>)>
+    /// The outermost page around the documents in frames, and whether all that are around them are from its site.
+    priv tops: Vec<(u32, Url, bool)>
     /// Documents that want something of what others put into them.
     priv embeddings: Vec<(u32, Embedding)>
     /// What that kept out, for [[Session.take_breaches]].
@@ -257,6 +270,9 @@ pub struct Session {
     priv blobs: Vec<Blob>
     priv log: std.VecDeque<Entry>
     priv logged: u64
+    /// Entries for the pages around frames, numbered along with the others, and those that wait for the frame.
+    priv echoes: std.VecDeque<Entry>
+    priv owed: Vec<(u32, Entry)>
     /// Where service workers want to see visits, by context, and the pages and workers whose requests
     /// they get.
     priv scopes: Vec<(u32, str)>
@@ -290,8 +306,8 @@ priv const MAX_BLOBS: u64 = 512 << 20
 
 pub fn Session.new() -> Session {
     Session {
-        contexts: [new_context(0)], homes: [], loads: [], sockets: [], mail: [], settings: [], helpers: [], policies: [], embeddings: [], breaches: [], doomed: [], holds: [], next_id: 1, observed: false, notes: []
-        kept: [], kept_bytes: 0, bodies: Bodies.new(), blobs: [], log: std.VecDeque.new(), logged: 0, scopes: [], guarded: [], has_handed: false, letters: [], now: 0.0, wall: 0.0, away: [], home: Caller.none()
+        contexts: [new_context(0)], homes: [], loads: [], sockets: [], mail: [], settings: [], helpers: [], gone: [], policies: [], tops: [], embeddings: [], breaches: [], doomed: [], holds: [], next_id: 1, observed: false, notes: []
+        kept: [], kept_bytes: 0, bodies: Bodies.new(), blobs: [], log: std.VecDeque.new(), logged: 0, echoes: std.VecDeque.new(), owed: [], scopes: [], guarded: [], has_handed: false, letters: [], now: 0.0, wall: 0.0, away: [], home: Caller.none()
     }
 }
 
@@ -362,7 +378,7 @@ pub fn Session.start_for(mut s: Session, move ask: Ask, reader: u32) -> RequestI
         id, ask: move ask, url: move url, wire_url: .None, wire_headers: .None, state: .New, after: .None, head: .None, body: [], redirects: 0
         strayed: false, next: .None, preflighted: false, timing: Timing.none(), head_size: 0, received: 0, started: -1.0, blob: move blob
         sent: [], stale: .None, cached: false, arrived: 0.0, keeps: false, checks: false, copy: [], login: .None, again: false, login_rounds: 0, held: [], released: false, offered: .None, declined: false, spent_address: false, spent_given: false, preflight: RequestId { raw: 0 }, asks_preflight: false, proxy: "", is_file
-        past: Past { begun: -1.0, turned: 0.0, went: 0.0, encoded: 0, decoded: 0, hidden: false }, reader: .None
+        past: Past { begun: -1.0, turned: 0.0, went: 0.0, encoded: 0, decoded: 0, hidden: false, veiled: false, foreign: false, answered: 0.0 }, reader: .None
     })
     id
 }
@@ -398,12 +414,43 @@ pub fn Session.break_off(mut s: Session, owner: u32) {
     }
 }
 
+/// Gives the requests of a page to another one, with all that came for them, and answers with that.
+pub fn Session.hand_over(mut s: Session, from: u32, to: u32) -> Vec<News> {
+    for l in mut s.loads { if l.ask.owner == from { l.ask.owner = to } }
+    s.take_news(from)
+}
+
 /// Gives a new document the context and settings of the one before it.
 pub fn Session.inherit(mut s: Session, owner: u32, from: u32) {
     let copy: Option<Settings> = .None
     if s.settings_of(from) is .Some(x) { copy = .Some(Settings { owner, ..x.to_owned() }) }
     if copy is .Some(x) { s.set(move x) }
     s.set_context(owner, s.context_of(from))
+}
+
+/// Says what is around the document in a frame: the outermost page, and whether all are from its site.
+pub fn Session.enclose(mut s: Session, owner: u32, top: Url, is_one: bool) {
+    s.tops.retain({ x => x.0 != owner })
+    s.tops.push((owner, top.clone(), is_one))
+}
+
+/// How a document or worker at `from` stands to the cookies of `url`. Those of another site than the outermost
+/// page, or behind one, are as good as strangers. After net::SiteForCookies and CookiePartitionKey.
+pub fn Session.standing(s: Session, owner: u32, from: Url, url: Url) -> (Origin, Option<Partition>) {
+    let top = from.clone()
+    let is_one = true
+    let who = s.speaker(owner)
+    for x in s.tops {
+        if x.0 != who { continue }
+        top = x.1.clone()
+        is_one = x.2 && is_near(from, top)
+    }
+    let is_crossed = !(is_one && same_site(url, top))
+    (if is_crossed { .CrossSite } else { .SameSite }, partition_in(top, is_crossed))
+}
+
+priv fn partition_in(top: Url, is_crossed: bool) -> Option<Partition> {
+    if top.is_http() { .Some(Partition { site: "${top.scheme}://${site_of(top.host)}", is_crossed }) } else { .None }
 }
 
 /// Whether somebody reads the notes.
@@ -431,6 +478,16 @@ pub fn Session.speaker(s: Session, owner: u32) -> u32 {
 
 /// Forgets a page and its settings.
 pub fn Session.close_owner(mut s: Session, owner: u32) {
+    if s.loads.any({ l => l.ask.owner == owner && s.outlives(l) }) {
+        s.drop_sockets(owner)
+        for i in 0..s.loads.len() { if s.loads[i].ask.owner == owner && !s.outlives(s.loads[i]) { s.stop(i) } }
+        s.mail.retain({ m => m.owner != owner })
+        s.drop_blobs_of(owner)
+        s.guard(owner, false)
+        if !s.gone.contains(owner) { s.gone.push(owner) }
+        return
+    }
+    s.gone.retain({ x => x != owner })
     // A shared worker can live longer than who made it.
     for h in s.helpers.clone() {
         if h.1 != owner { continue }
@@ -445,10 +502,20 @@ pub fn Session.close_owner(mut s: Session, owner: u32) {
     s.settings.retain({ x => x.owner != owner })
     s.homes.retain({ h => h.0 != owner })
     s.policies.retain({ x => x.0 != owner })
+    s.tops.retain({ x => x.0 != owner })
     s.breaches.retain({ x => x.0 != owner })
+    s.owed.retain({ x => x.0 != owner })
     s.embeddings.retain({ x => x.0 != owner })
     s.drop_blobs_of(owner)
     s.guard(owner, false)
+}
+
+/// Whether a request goes on without its page, as `sendBeacon()` promises. One that a driver may want to
+/// answer first doesn't, because nobody would hear its answer.
+priv fn Session.outlives(s: Session, l: Load) -> bool {
+    if !l.ask.keepalive { return false }
+    let is_watched = match s.settings_of(l.ask.owner) { .Some(x) => !x.patterns.is_empty(), .None => false }
+    l.state == .Sent || !is_watched && l.state is .New | .Ready | .Preflight
 }
 
 /// Lets requests find `b` at its address until [[Session.drop_blob]] or the end of its page. False when
@@ -514,7 +581,9 @@ priv fn Session.stop(mut s: Session, i: u64) {
     if s.loads[i].state == .Sent || s.loads[i].state == .Preflight { s.doomed.push(s.loads[i].id) }
     s.write_log(i, "net::ERR_ABORTED", false)
     s.loads[i].state = .Done
-    if s.tells(i) {
+    // Chromium says nothing of a document that is given up while its text comes.
+    let has_begun = s.loads[i].ask.purpose == .Document && s.loads[i].ask.stream && s.loads[i].next.is_none() && !s.loads[i].is_file && grows(s.loads[i])
+    if s.tells(i) && !has_begun {
         s.notes.push(.Failed {
             id: s.loads[i].id, owner: s.loads[i].ask.owner, purpose: s.loads[i].ask.purpose, url: s.loads[i].url.shown(), by: s.loads[i].ask.by.clone(), reason: "net::ERR_ABORTED", detail: "", canceled: true, at: s.now
         })
@@ -638,6 +707,7 @@ pub fn Session.step(mut s: Session, wait_ns: u64) -> bool needs { Fetcher, std.s
         let _ = s.send_new()
         let _ = step_sockets(mut s)
     }
+    for owner in s.gone.clone() { if s.busy(owner) == 0 { s.close_owner(owner) } }
     s.call_off()
     s.sockets.retain({ x => x.phase != .Done })
     s.loads.retain({ l => l.state != .Done })
@@ -713,6 +783,50 @@ pub fn Session.log(s: Session, after: u64, owner: Option<u32> = .None) -> Vec<En
 pub fn Session.logged(s: Session) -> u64 { s.logged }
 
 priv fn Session.write_log(mut s: Session, i: u64, error: view str, redirected: bool) {
+    let e = entry_of(s, i, error, redirected)
+    if !redirected && s.loads[i].ask.holder is .Some((holder, by)) && !e.asked.is_empty() {
+        let echo = Entry { owner: holder, purpose: .Other, cause: by, hidden: false, opaque: s.loads[i].past.foreign, ..e.clone() }
+        // What that page may not see, it hears of when the frame has loaded, as for a frame that failed.
+        if error.is_empty() && !s.loads[i].past.veiled { s.add_echo(move echo) } else { s.owed.push((e.owner, Entry { hidden: true, opaque: true, error: "", ..echo })) }
+    }
+    s.add_entry(move e)
+}
+
+priv fn Session.add_echo(mut s: Session, move e: Entry) {
+    s.logged += 1
+    if s.echoes.len() == MAX_LOG { let _ = s.echoes.pop_front() }
+    e.number = s.logged
+    s.echoes.push_back(move e)
+}
+
+/// The frame with the document of `owner` has loaded, and the page around it hears how long that took, unless it
+/// knows already.
+pub fn Session.frame_loaded(mut s: Session, owner: u32) {
+    let .Some(at) = s.owed.find_index({ x => x.0 == owner }) else { return }
+    let e = s.owed[at].1.clone()
+    s.owed.retain({ x => x.0 != owner })
+    e.ended = s.now
+    s.add_echo(move e)
+}
+
+/// What the page `owner` sees in `performance` of its requests and those of its frames, after entry `after`.
+pub fn Session.timeline(s: Session, after: u64, owner: u32) -> Vec<Entry> {
+    let out = s.log(after, .Some(owner))
+    let own = out.len()
+    for i in 0..s.echoes.len() { if s.echoes.get(i) is .Some(e) && e.number > after && e.owner == owner { out.push(e.to_owned()) } }
+    if out.len() > own { out.sort_by_key({ e => e.number }) }
+    out
+}
+
+/// How the request for the document of `owner` went so far, while its text still comes.
+pub fn Session.log_so_far(s: Session, owner: u32) -> Option<Entry> {
+    let i = s.loads.find_index({ l => l.ask.owner == owner && l.ask.purpose == .Document && l.head.is_some() && l.next.is_none() && l.state != .Done }) ?? return .None
+    let e = entry_of(s, i, "", false)
+    if e.timing.first_byte < 0.0 { e.timing.first_byte = s.loads[i].past.answered - std.num.max(e.went, e.begun) }
+    .Some(e)
+}
+
+priv fn entry_of(s: Session, i: u64, error: view str, redirected: bool) -> Entry {
     let url = shown_url(s, i)
     if url.starts_with("data:") && url.len() > 200 { url = "${url[0..std.text.floor_char_boundary(url, 200)]}…" }
     let (status, mime) = match s.loads[i].head { .Some(h) => (h.status, h.mime()), .None => (0u16, "") }
@@ -721,15 +835,15 @@ priv fn Session.write_log(mut s: Session, i: u64, error: view str, redirected: b
         .None => (0u8, true, "", "")
     }
     let past = s.loads[i].past
-    let asked = if s.loads[i].ask.url.is_http() || s.loads[i].ask.url.scheme == "file" { s.loads[i].ask.url.href() } else { "" }
-    s.add_entry(Entry {
+    let asked = if s.loads[i].renews && s.loads[i].ask.cause is .Fetch | .Xhr { "" } else if s.loads[i].ask.url.is_http() || s.loads[i].ask.url.scheme == "file" { s.loads[i].ask.url.href() } else { "" }
+    Entry {
         number: 0, owner: s.loads[i].reader ?? s.loads[i].ask.owner, url: move url, method: s.loads[i].ask.method.clone(), purpose: s.loads[i].ask.purpose
         status, error: error.to_owned(), mime: move mime, received: s.loads[i].received, started: if s.loads[i].started < 0.0 { s.now } else { s.loads[i].started }
         ended: s.now, redirected, cached: s.loads[i].cached, by_worker: s.loads[i].served, checked: past.went >= 0.0 && s.loads[i].cached, asked: move asked, cause: s.loads[i].ask.cause, by: s.loads[i].ask.by.clone(), blocks: s.loads[i].ask.blocks
         at: s.loads[i].ask.at, begun: if past.begun < 0.0 { s.now } else { past.begun }, turned: past.turned, redirects: s.loads[i].redirects
         went: past.went, timing: s.loads[i].timing, http, encoded: past.encoded, decoded: past.decoded, encoding: move encoding
         server_timing: move server_timing, hidden: past.hidden, opaque
-    })
+    }
 }
 
 fn Session.add_entry(mut s: Session, move e: Entry) {
@@ -983,7 +1097,8 @@ priv fn address(l: Load) -> Url { match l.wire_url { .Some(u) => u.clone(), .Non
 priv fn cookies_for(s: Session, i: u64) -> str {
     let url = address(s.loads[i])
     if !takes_cookies(s, i) { return "" }
-    s.contexts[s.place(s.loads[i].ask.owner)].cookies.header(url, cause(s, i), is_safe_method(s.loads[i].ask.method), s.wall)
+    let (from, partition) = cause(s, i)
+    s.contexts[s.place(s.loads[i].ask.owner)].cookies.header(url, from, is_safe_method(s.loads[i].ask.method), s.wall, partition)
 }
 
 priv fn takes_cookies(s: Session, i: u64) -> bool {
@@ -997,9 +1112,15 @@ priv fn takes_cookies(s: Session, i: u64) -> bool {
     }
 }
 
-priv fn cause(s: Session, i: u64) -> Origin {
-    if !s.loads[i].ask.from.is_http() && s.loads[i].ask.mode == .Navigate || same_site(s.loads[i].ask.from, address(s.loads[i])) { .SameSite }
-    else if s.loads[i].ask.mode == .Navigate && !s.loads[i].ask.framed { .CrossSiteVisit } else { .CrossSite }
+priv fn cause(s: Session, i: u64) -> (Origin, Option<Partition>) {
+    let ask = s.loads[i].ask
+    let url = address(s.loads[i])
+    let is_visit = ask.mode == .Navigate && !ask.framed
+    let from: Origin = if !ask.from.is_http() && ask.mode == .Navigate || same_site(ask.from, url) { .SameSite } else if is_visit { .CrossSiteVisit } else { .CrossSite }
+    if is_visit { return (from, partition_in(url, false)) }
+    // What a frame goes to doesn't depend on who sent it there, except for `SameSite`.
+    let (standing, partition) = s.standing(ask.owner, if ask.framed { url } else { ask.from }, url)
+    (if standing == .CrossSite && (ask.framed || ask.from.is_http()) { .CrossSite } else { from }, partition)
 }
 
 /// Answers a request from this machine. `None` stands for a scheme that nobody knows.
@@ -1270,7 +1391,7 @@ priv fn take_event(mut s: Session, move e: Event) needs { Fetcher } {
                     s.loads[i].copy = []
                 }
                 if s.tells(i) { keep_body(mut s, i, bytes) }
-                s.mail.push(Mail { owner: s.loads[i].ask.owner, news: .Piece { id, bytes: move bytes } })
+                deliver(mut s, i, .Piece { id, bytes: move bytes })
             } else if s.loads[i].body.is_empty() {
                 let all = announced(s.loads[i].head)
                 if all > bytes.len() {
@@ -1356,10 +1477,10 @@ priv fn is_permitted(s: Session, i: u64) -> bool {
 priv fn keep_cookies(mut s: Session, i: u64, headers: [Header]) {
     if !takes_cookies(s, i) { return }
     let url = address(s.loads[i])
-    let from = cause(s, i)
+    let (from, partition) = cause(s, i)
     let k = s.place(s.loads[i].ask.owner)
     for h in headers {
-        if h.name.eq_ignore_ascii_case("set-cookie") { let _ = s.contexts[k].cookies.set_from_header(url, from_bytes(h.value), from, s.wall) }
+        if h.name.eq_ignore_ascii_case("set-cookie") { let _ = s.contexts[k].cookies.set_from_header(url, from_bytes(h.value), from, s.wall, partition) }
     }
 }
 
@@ -1404,13 +1525,40 @@ priv fn look_up(mut s: Session, i: u64) -> bool {
             if s.loads[i].state != .Done { conclude(mut s, i) }
             return true
         }
-        if find_header(e.headers, "etag").is_some() || find_header(e.headers, "last-modified").is_some() { s.loads[i].stale = .Some(move e) }
+        if !ask && !s.loads[i].renews && s.loads[i].ask.mode != .Navigate && is_nearly_fresh(e, s.wall) {
+            serve_stored(mut s, i, e)
+            s.contexts[k].cache.put(move e)
+            renew(mut s, i)
+            if s.loads[i].state != .Done { conclude(mut s, i) }
+            return true
+        }
+        if find_header(e.headers, "etag").is_some() || find_header(e.headers, "last-modified").is_some() {
+            // The old one stays in use until the new one is here.
+            if s.loads[i].renews { s.contexts[k].cache.put(e.clone()) }
+            s.loads[i].stale = .Some(move e)
+        } else if s.loads[i].renews { s.contexts[k].cache.put(move e) }
     }
     if mode == .OnlyIfCached {
         give_up(mut s, i, "net::ERR_CACHE_MISS", "")
         return true
     }
     false
+}
+
+/// Asks for the answer to request `i` once more, for the next one. Drivers see it as Chromium's.
+priv fn renew(mut s: Session, i: u64) {
+    let of = s.loads[i].ask.clone()
+    let reader = of.owner
+    let cause: Initiator = if of.cause is .Fetch | .Xhr { of.cause } else { .Other }
+    let id = s.start_for(Ask { url: s.loads[i].url.clone(), purpose: .Other, cause, stream: false, keepalive: false, integrity: "", ..of }, reader)
+    let .Some(n) = s.find(id) else { return }
+    s.loads[n].renews = true
+    s.loads[n].asked_worker = true
+}
+
+/// Tells the page about its request.
+priv fn deliver(mut s: Session, i: u64, move news: News) {
+    if !s.loads[i].renews { s.mail.push(Mail { owner: s.loads[i].ask.owner, news: move news }) }
 }
 
 priv fn serve_stored(mut s: Session, i: u64, e: Stored) {
@@ -1448,7 +1596,25 @@ priv fn refuse_cors(mut s: Session, i: u64, problem: str) {
 }
 
 /// Whether pieces go to the page as they come. Not while a driver may still replace the answer.
-priv fn streams(s: Session, i: u64) -> bool { s.loads[i].ask.stream && !s.loads[i].checks && !pauses(s, i, .Response) }
+priv fn streams(s: Session, i: u64) -> bool { s.loads[i].ask.stream && !s.loads[i].checks && grows(s.loads[i]) && !pauses(s, i, .Response) }
+
+/// Whether a document can begin before all of it is here: only one that is certainly HTML. An error without a
+/// text gets a page of Chromium's own, so errors come whole.
+priv fn grows(l: Load) -> bool {
+    if l.ask.purpose != .Document || l.is_file { return true }
+    match l.head { .Some(h) => h.mime() == "text/html" && h.status < 400 && h.status != 204 && h.status != 205, .None => false }
+}
+
+/// Whether the server lets the page around a frame show this answer. It gives up otherwise.
+priv fn passes_frame(mut s: Session, i: u64) -> bool {
+    if !s.loads[i].ask.framed { return true }
+    let owner = s.loads[i].ask.owner
+    let lines: Vec<Said> = []
+    let fits = match s.loads[i].head { .Some(h) => may_frame(s.loads[i].url, h.headers, s.loads[i].ask.outer, mut lines), .None => true }
+    if !fits { give_up(mut s, i, "net::ERR_BLOCKED_BY_RESPONSE", "") }
+    for line in move lines { s.say(owner, move line) }
+    fits
+}
 
 priv fn is_redirect(status: u16) -> bool { status == 301 || status == 302 || status == 303 || status == 307 || status == 308 }
 
@@ -1462,8 +1628,11 @@ priv fn take_head(mut s: Session, i: u64, status: u16, move reason: str, http: u
     }
     keep_cookies(mut s, i, headers)
     let foreign = is_foreign(s.loads[i].ask, url, s.loads[i].strayed)
-    if foreign && !allows_timing(s.loads[i].ask, headers) { s.loads[i].past.hidden = true }
+    s.loads[i].past.answered = s.now
+    s.loads[i].past.foreign = foreign
     let mode = s.loads[i].ask.mode
+    // A document knows how its own request went, whoever led to it.
+    if foreign && !allows_timing(s.loads[i].ask, headers) { if mode == .Navigate { s.loads[i].past.veiled = true } else { s.loads[i].past.hidden = true } }
     if foreign && mode == .Cors {
         let problem = cors_problem(s.loads[i].ask, headers)
         if !problem.is_empty() {
@@ -1482,7 +1651,7 @@ priv fn take_head(mut s: Session, i: u64, status: u16, move reason: str, http: u
     let access = if !foreign { Access.Basic } else if mode == .Cors { Access.Cors } else if mode == .NoCors { Access.Opaque } else { Access.Basic }
     let head = Head {
         url: url.without_fragment(), status, reason: move reason, headers: move headers, http, remote: move remote, access, redirected: s.loads[i].redirects > 0
-        referrer: referrer_of(s.loads[i].ask, url), size: s.loads[i].head_size, timing: s.loads[i].timing, cached: s.loads[i].cached
+        referrer: referrer_of(s.loads[i].ask, url), size: s.loads[i].head_size, timing: s.loads[i].timing, cached: s.loads[i].cached, fragment: url.fragment.clone()
         arrived: if s.loads[i].cached { s.loads[i].arrived } else { s.wall }
     }
     s.loads[i].next = .None
@@ -1517,12 +1686,13 @@ priv fn take_head(mut s: Session, i: u64, status: u16, move reason: str, http: u
     s.loads[i].head = .Some(move head)
     if brings_file(s.loads[i]) && !pauses(s, i, .Response) { become_file(mut s, i) }
     if s.loads[i].next.is_none() && streams(s, i) {
+        if !passes_frame(mut s, i) { return }
         note_response(mut s, i)
-        if s.loads[i].head is .Some(h) { s.mail.push(Mail { owner: s.loads[i].ask.owner, news: .Began { id: s.loads[i].id, head: h.clone() } }) }
+        if s.loads[i].head is .Some(h) { deliver(mut s, i, .Began { id: s.loads[i].id, head: h.clone() }) }
         // What a file or a driver gave is here already.
         let first = std.mem.take(mut s.loads[i].body)
         if !first.is_empty() && s.tells(i) { keep_body(mut s, i, first) }
-        if !first.is_empty() { s.mail.push(Mail { owner: s.loads[i].ask.owner, news: .Piece { id: s.loads[i].id, bytes: move first } }) }
+        if !first.is_empty() { deliver(mut s, i, .Piece { id: s.loads[i].id, bytes: move first }) }
     }
 }
 
@@ -1561,7 +1731,7 @@ priv fn escaped_location(v: view str) -> str {
 priv fn note_response(mut s: Session, i: u64) {
     if !s.tells(i) { return }
     if s.loads[i].head is .Some(h) {
-        s.notes.push(.Responded { id: s.loads[i].id, owner: s.loads[i].ask.owner, purpose: s.loads[i].ask.purpose, head: public_head(h), at: s.now })
+        s.notes.push(.Responded { id: s.loads[i].id, owner: s.loads[i].ask.owner, purpose: s.loads[i].ask.purpose, head: Head { cached: s.loads[i].cached && s.loads[i].past.went < 0.0, ..public_head(h) }, at: s.now })
     }
 }
 
@@ -1586,13 +1756,7 @@ priv fn conclude(mut s: Session, i: u64) {
         return
     }
     // Only now is it certain what the driver answers.
-    if s.loads[i].ask.framed && s.loads[i].head is .Some(h) {
-        let lines: Vec<Said> = []
-        let fits = may_frame(s.loads[i].url, h.headers, s.loads[i].ask.outer, mut lines)
-        if !fits { give_up(mut s, i, "net::ERR_BLOCKED_BY_RESPONSE", "") }
-        for line in move lines { s.say(owner, move line) }
-        if !fits { return }
-    }
+    if !streams(s, i) && !passes_frame(mut s, i) { return }
     if brings_file(s.loads[i]) { become_file(mut s, i) }
     if s.loads[i].checks {
         let problem = digest_problem(s.loads[i])
@@ -1600,6 +1764,10 @@ priv fn conclude(mut s: Session, i: u64) {
             give_up(mut s, i, "net::ERR_FAILED", problem)
             return
         }
+    }
+    if is_barred(s.loads[i]) {
+        give_up(mut s, i, "net::ERR_BLOCKED_BY_ORB", "")
+        return
     }
     let timing = s.loads[i].timing
     let received = s.loads[i].received
@@ -1610,22 +1778,23 @@ priv fn conclude(mut s: Session, i: u64) {
     s.loads[i].state = .Done
     let body = std.mem.take(mut s.loads[i].body)
     if s.tells(i) {
-        if !live { keep_body(mut s, i, body) }
+        // An answer without a text has one too, an empty one.
+        if live { keep_body(mut s, i, []) } else { keep_body(mut s, i, body) }
         seal(mut s, id)
         // The document stays.
         let is_empty = s.loads[i].ask.purpose == .Document && match s.loads[i].head { .Some(h) => h.status == 204 || h.status == 205, .None => false }
         if is_empty { s.notes.push(.Failed { id, owner, purpose: .Document, url: "", by: .None, reason: "net::ERR_ABORTED", detail: "", canceled: true, at: s.now }) } else { s.notes.push(.Finished { id, owner, received, timing, at: s.now }) }
     }
     if live {
-        s.mail.push(Mail { owner, news: .Ended { id } })
+        deliver(mut s, i, .Ended { id })
         return
     }
     let .Some(head) = std.mem.take(mut s.loads[i].head) else { return }
-    if s.loads[i].ask.stream {
-        s.mail.push(Mail { owner, news: .Began { id, head: move head } })
-        s.mail.push(Mail { owner, news: .Piece { id, bytes: move body } })
-        s.mail.push(Mail { owner, news: .Ended { id } })
-    } else { s.mail.push(Mail { owner, news: .Loaded { id, head: move head, body: move body } }) }
+    if s.loads[i].ask.stream && (s.loads[i].ask.purpose != .Document || s.loads[i].is_file) {
+        deliver(mut s, i, .Began { id, head: move head })
+        deliver(mut s, i, .Piece { id, bytes: move body })
+        deliver(mut s, i, .Ended { id })
+    } else { deliver(mut s, i, .Loaded { id, head: move head, body: move body }) }
 }
 
 /// What a body takes at once, so that a file that comes in pieces doesn't end in a buffer of twice its
@@ -1727,14 +1896,22 @@ priv fn follow(mut s: Session, i: u64, next: Url) {
     s.loads[i].state = .New
 }
 
+/// Whether the connection broke in the middle of the body. The page has the beginning, and `performance` tells of it.
+pub fn is_short(error: view str) -> bool { error is "net::ERR_CONTENT_LENGTH_MISMATCH" | "net::ERR_INCOMPLETE_CHUNKED_ENCODING" }
+
 priv fn give_up(mut s: Session, i: u64, move reason: str, detail: str) {
     let id = s.loads[i].id
     let owner = s.loads[i].ask.owner
+    // How much came over the wire is known only at the end, so what it became counts.
+    if is_short(reason) {
+        s.loads[i].past.encoded = s.loads[i].past.decoded
+        s.loads[i].received = s.loads[i].past.decoded
+    }
     s.write_log(i, reason, false)
     s.loads[i].state = .Done
     let is_unsent = reason == BY_POLICY && s.loads[i].ask.purpose == .Fetch
     if s.tells(i) && !is_unsent { s.notes.push(.Failed { id, owner, purpose: s.loads[i].ask.purpose, url: s.loads[i].url.shown(), by: s.loads[i].ask.by.clone(), reason: reason.clone(), detail: detail.clone(), canceled: false, at: s.now }) }
-    s.mail.push(Mail { owner, news: .Failed { id, reason: move reason, detail: detail.clone() } })
+    deliver(mut s, i, .Failed { id, reason: move reason, detail: detail.clone() })
 }
 
 /// Adds to the body that [[Session.body]] answers with, and forgets old ones when there are too many.

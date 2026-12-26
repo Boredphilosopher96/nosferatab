@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Checks app/large.c, which answers malloc for large blocks: threads take, grow, shrink and free blocks of all
+# Checks program/large.c, which answers malloc for large blocks: threads take, grow, shrink and free blocks of all
 # sizes, also each other's, and every block must keep what was written to it. Takes some seconds.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
@@ -81,5 +81,5 @@ int main(void) {
   puts("large blocks: 48,000 kept what was written to them");
 }
 C
-clang -O2 -Wall -Wextra -Werror "$work/test.c" app/large.c -pthread -o "$work/test"
+clang -O2 -Wall -Wextra -Werror "$work/test.c" program/large.c -pthread -o "$work/test"
 "$work/test"

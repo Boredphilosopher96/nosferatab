@@ -46,7 +46,7 @@ GROUP_OF = {n: g for g, ns in GROUPS.items() for n in ns.split()}
 
 # Longhands applied first, in this order: later ones depend on them.
 FIRST = """color-scheme zoom writing-mode direction text-orientation -webkit-locale font-family font-weight
-font-stretch font-style font-size-adjust text-size-adjust font-size line-height color""".split()
+font-stretch font-style font-size-adjust text-size-adjust font-size line-height accent-color color""".split()
 
 RESOLVERS = ["none", "block-start", "block-end", "inline-start", "inline-end", "block", "inline",
              "start-start", "start-end", "end-start", "end-end"]

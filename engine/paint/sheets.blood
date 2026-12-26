@@ -268,7 +268,8 @@ priv fn take_in(p: Plan, styles: nt.style.Styles, tree: nt.layout.Tree, mut a: P
     old = limited_to(p, old, a.space, clip)
     new = limited_to(p, new, a.space, clip)
     let all = joined_rect(old, new)
-    if area(all) - area(old) - area(new) > 10000.0 * p.dpr * p.dpr { return false }
+    // Chromium's limit grows with the square of dpr because its areas are in device pixels. These are in CSS pixels.
+    if area(all) - area(old) - area(new) > 10000.0 { return false }
     a.clip = clip
     a.bounds = all
     a.drawn = limited_to(p, drawn, a.space, clip)
@@ -298,41 +299,87 @@ priv fn deal_out(p: Plan, styles: nt.style.Styles, tree: nt.layout.Tree, chunks:
     panes
 }
 
-/// The list again, in the order of the compositor's layers.
-priv fn into_sheets(l: List, p: Plan, styles: nt.style.Styles, tree: nt.layout.Tree, chunks: Vec<Chunk>) -> List {
+/// What the layers of a list lie in.
+@derive(Copy, Eq, Show)
+priv enum Host {
+    /// The first layer is what they are in, the page or a group without layers.
+    Page
+    Group
+    /// The same as `Page` for a box that is moved by a part of a px, turned or scaled, which the others show at their edges.
+    Moved
+}
+
+/// The list again, in the order of the compositor's layers. They lie in `host`, and
+/// `around` is the clip that is open all the while.
+priv fn into_sheets(l: List, p: Plan, chunks: Vec<Chunk>, panes: Vec<Pane>, around: u32, host: Host) -> List {
     let out = List.new()
-    let rows: Vec<u32> = []
-    let panes = deal_out(p, styles, tree, chunks)
+    let rows: Vec<u32> = if around != 0 { [around] } else { [] }
+    let outermost = rows.len()
     for k in 0..panes.len() {
+        let is_page = k == 0 && host != .Group
         let pane = panes[k]
         let first = chunks[pane.chunks[0].to_u64()]
         if pane.chunks.len() == 1 && first.from == first.to { continue }
-        let has_sheet = k > 0 && pane.way != .Bare
+        let has_sheet = !is_page && pane.way != .Bare
         // PendingLayer::DecompositeTransforms: alone on its layer, a box is drawn straight, and the compositor turns it.
-        if k > 0 && pane.chunks.len() == 1 && first.matrix != 0 && inside_turn(l.view_of(), first.from) is .Some(from) {
-            move_clip(mut out, mut rows, 0, p, pane.clip, false)
+        if !is_page && pane.chunks.len() == 1 && first.matrix != 0 && inside_turn(l.view_of(), first.from) is .Some(from) {
+            move_clip(mut out, mut rows, outermost, p, pane.clip, false)
             out.plane(solid_of(p.matrices[first.matrix.to_u64()]), 1.0, p.dpr, 0, [])
             out.append_part(l, from, first.to)
             continue
         }
-        if k > 0 { move_clip(mut out, mut rows, 0, p, pane.clip, false) }
-        let base = if k > 0 { rows.len() } else { 0 }
+        if !is_page { move_clip(mut out, mut rows, outermost, p, pane.clip, false) }
+        let base = if !is_page { rows.len() } else { outermost }
         // Tiles cover the contents of a scroller as a whole, but not a layer among them.
         let is_scrolled = pane.space != PAGE_SPACE && p.spaces[pane.space.to_u64()].motion == .Contents && (pane.apart == 0 || p.places[p.layers[pane.apart.to_u64()].fragment.to_u64()].space != pane.space)
-        if has_sheet { out.sheet(whole_px(pane.bounds), whole_px(if is_scrolled { pane.bounds } else { pane.drawn })) }
+        if has_sheet && host == .Moved { out.plane(nt.style.IDENTITY, 1.0, p.dpr, 0, []) } else if has_sheet { out.sheet(whole_px(pane.bounds), whole_px(if is_scrolled { pane.bounds } else { pane.drawn })) }
         for i in pane.chunks {
             let c = chunks[i.to_u64()]
             move_clip(mut out, mut rows, base, p, c.clip, false)
             out.append_part(l, c.from, c.to)
         }
-        if k > 0 { move_clip(mut out, mut rows, base, p, pane.clip, false) }
+        if !is_page { move_clip(mut out, mut rows, base, p, pane.clip, false) }
         if has_sheet { out.restore() }
-        if k == 0 { move_clip(mut out, mut rows, 0, p, 0, false) }
+        if is_page { move_clip(mut out, mut rows, outermost, p, around, false) }
     }
-    move_clip(mut out, mut rows, 0, p, 0, false)
+    move_clip(mut out, mut rows, outermost, p, around, false)
     out.has_controls = l.has_controls
     out.follows_window = l.follows_window
     out
+}
+
+/// PaintArtifactCompositor::LayerizeGroup: a group that starts at `from` with contents on more than one layer stays
+/// apart from what is around it, and has the layers in it. Answers what they can cover if that is so. The operation
+/// of the group is at `at`, and the first of `all` says where the group is.
+priv fn split_group(mut l: List, p: Plan, styles: nt.style.Styles, tree: nt.layout.Tree, at: u64, from: u64, opacity: f32, all: Vec<Chunk>) -> Option<RectF> {
+    // A caret has its layer also while it is transparent.
+    let chunks: Vec<Chunk> = [c for c in all if c.way == .Apart || has_drawing(l.view_of(), c.from, c.to)]
+    let panes = deal_out(p, styles, tree, chunks)
+    // What moves apart from the group needs a layer even if there is nothing else.
+    let is_split = panes.len() > 1 || panes.len() == 1 && (panes[0].way != .Shared || panes[0].space != all[0].space || panes[0].apart != all[0].apart)
+    let part = into_sheets(l, p, chunks, panes, all[0].clip, if opacity == 1.0 { .Moved } else if is_split { .Group } else { .Page })
+    let opening = [word_at(l.view_of(), k) for k in at / 4..from / 4]
+    // SoftwareRenderer::DoDrawQuad cuts the opacity to a byte.
+    if is_split && opacity < 1.0 { opening[1] = ((opacity * 255.0).floor() / 255.0).to_bits() }
+    l.bytes.truncate(at)
+    l.foreign = [f for f in l.foreign if f.from < at]
+    for v in opening { put_word(mut l, v) }
+    l.append(part)
+    if !is_split || opacity == 1.0 { return .None }
+    let reach = NO_RECT
+    for a in panes { reach = joined_rect(reach, where_seen(p, a.bounds, a.space, a.clip, all[0].space, all[0].clip)) }
+    .Some(reach)
+}
+
+/// Whether anything between two places in a list does more than to set up a clip or a transform.
+priv fn has_drawing(list: [u8], from: u64, to: u64) -> bool {
+    let at = from / 4
+    while at < to / 4 {
+        let head = word_at(list, at)
+        if !(head & 0xff is OP_SAVE | OP_RESTORE | OP_TRANSFORM | OP_TRANSFORM_3D | OP_CLIP_RECT | OP_CLIP_RRECT | OP_CLIP_PATH) { return true }
+        at += 1 + (head >> 8).to_u64()
+    }
+    false
 }
 
 /// Behind the operations that turn a box at `at`, a save and a transform.

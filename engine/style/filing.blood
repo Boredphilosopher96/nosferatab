@@ -327,6 +327,7 @@ priv fn Engine.read_others(mut e: Engine, mut names: nt.base.Atoms) -> bool need
             let text = std.text.ascii_lower_str(l.sheet.slice(r.prelude).to_owned())
             if text.contains("scroll-state(") { e.has_scroll_queries = true }
             if names_root_unit(text) { e.uses_root_units = true }
+            if names_accent(text) { e.env.accents = true }
             if text.contains("sibling-") { e.queries_siblings = true }
             if !text.contains("style(") { continue }
             e.has_style_queries = true
@@ -339,13 +340,20 @@ priv fn Engine.read_others(mut e: Engine, mut names: nt.base.Atoms) -> bool need
     // Names of keyframes aren't kept apart by tree yet, so the document's own come last and win.
     e.keyframes = []
     e.faces = []
+    e.paper = PageRule.none()
     // The styles that `@position-try` rules made are part of the answers.
     let had_tries = !e.tries.is_empty()
     e.tries = []
     // Chromium ignores `@font-face` and `@property` inside shadow trees.
     let had_scope_tries = std.mem.replace(mut e.has_scope_tries, false)
+    let functions = Functions.new()
+    let media = e.media
     for i in 0..e.scopes.len() {
         for x in e.scopes[i].others() {
+            if x.kind == .Function {
+                let sheet = e.sheets[x.sheet.to_u64()].sheet
+                functions.add(sheet, x.sheet, x.rule, .Some(i), mut names, { k => holds(sheet, k, media) })
+            }
             if x.kind == .Keyframes { e.keyframes.push(named_frames(e.sheets[x.sheet.to_u64()].sheet, x.sheet, x.rule)) }
             if x.kind == .PositionTry {
                 e.tries.push(try_rule(e.sheets[x.sheet.to_u64()].sheet, x.sheet, x.rule, .Some(i)))
@@ -366,6 +374,10 @@ priv fn Engine.read_others(mut e: Engine, mut names: nt.base.Atoms) -> bool need
         match x.kind {
             .Keyframes => e.keyframes.push(named_frames(l.sheet, x.sheet, x.rule))
             .PositionTry => e.tries.push(try_rule(l.sheet, x.sheet, x.rule, .None))
+            .Function => {
+                let sheet = l.sheet
+                functions.add(sheet, x.sheet, x.rule, .None, mut names, { k => holds(sheet, k, media) })
+            }
             .CounterStyle => {
                 let r = l.sheet.rules[x.rule.to_u64()]
                 let rule = nt.css.CounterRule.read(l.sheet.text, l.sheet.decls.view_of()[r.decls.start.to_u64()..r.decls.end.to_u64()])
@@ -373,6 +385,7 @@ priv fn Engine.read_others(mut e: Engine, mut names: nt.base.Atoms) -> bool need
             }
             .FontFeatureValues => { if feature_rule(l.sheet, x.rule) is .Some(r) { e.names.features.push(move r) } }
             .FontPaletteValues => { if palette_rule(l.sheet, x.rule) is .Some(r) { palettes.push((x.order, r)) } }
+            .Page => e.paper.add(l.sheet, x.rule)
             .FontFace => { if font_face(l.sheet, x.rule, nt.net.Url.parse(l.url, .None)) is .Some(face) { e.faces.push(move face) } }
             _ => { if read_property(l.sheet, x.rule, mut names, e.env, nt.net.Url.parse(l.url, .None)) is .Some(k) { known.push(move k) } }
         }
@@ -382,7 +395,15 @@ priv fn Engine.read_others(mut e: Engine, mut names: nt.base.Atoms) -> bool need
     e.names.palettes = [p.1.clone() for p in palettes]
     e.has_new_fonts = true
     e.recounts = e.counters.set(move named)
-    e.known.set(move known, mut e.texts, e.env) || e.recounts || had_tries || !e.tries.is_empty()
+    functions.finish()
+    if functions.uses_attr { e.uses_attr = true }
+    if functions.uses_siblings { e.uses_siblings = true }
+    if functions.uses_container_units { e.uses_container_units = true }
+    if functions.uses_root_units { e.uses_root_units = true }
+    if functions.uses_accent { e.env.accents = true }
+    let recalls = functions != e.known.functions
+    e.known.functions = move functions
+    e.known.set(move known, mut e.texts, e.env) || recalls || e.recounts || had_tries || !e.tries.is_empty()
 }
 
 pub fn whole(text: view str) -> nt.css.Span { nt.css.Span { start: 0, end: text.len().to_u32() } }
@@ -399,13 +420,14 @@ priv fn add_sheet(
         if r.kind == .LayerStatement { let _last = b.layer(within, sheet.slice(r.prelude)) }
         if r.kind is .Import | .LayerStatement {
             let .Some(x) = sheet.import_of(i.to_u32()) else { continue }
+            if depth >= MAX_IMPORTS || !nt.css.media_matches(sheet.text, x.media, media) { continue }
+            if !x.supports.is_empty() && !(nt.css.import_supports(sheet.text, x.supports, media.quirks) ?? false) { continue }
+            // One that doesn't apply declares no layer either.
             let layer = match x.layer {
                 .None => within
                 .Anonymous => b.layer(within, "")
                 .Named(name) => b.layer(within, name)
             }
-            if depth >= MAX_IMPORTS || !nt.css.media_matches(sheet.text, x.media, media) { continue }
-            if !x.supports.is_empty() && !(nt.css.import_supports(sheet.text, x.supports) ?? false) { continue }
             if find_import(sheets, l.url, x.url) is .Some(k) { add_sheet(mut b, mut f, sheets, k, layer, media, mut names, depth + 1) }
         } else { break }
     }
@@ -419,7 +441,7 @@ priv fn holds(sheet: nt.css.Sheet, rule: u32, media: nt.css.Media) -> bool {
     let r = sheet.rules[rule.to_u64()]
     match r.kind {
         .Media => nt.css.media_matches(sheet.text, r.prelude, media)
-        .Supports => nt.css.supports_condition(sheet.text, r.prelude) ?? false
+        .Supports => nt.css.supports_condition(sheet.text, r.prelude, media.quirks) ?? false
         // The answer of `@container` differs from element to element, and what is in `@starting-style`
         // counts only for the style that transitions of a new box start from.
         _ => true
