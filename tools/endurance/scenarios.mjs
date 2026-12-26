@@ -151,7 +151,7 @@ export const mcpScenarios = {
       await b.tool('snapshot');
       await b.tool('style', { target: 'li', properties: ['color'] });
       await b.tool('logs', { since: i });
-      await b.tool('wait', { ms: 20 });
+      await b.tool('act', { steps: [{ do: 'wait', ms: 20 }] });
       await b.tool('perf');
     };
   },
