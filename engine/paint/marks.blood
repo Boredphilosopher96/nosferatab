@@ -140,9 +140,9 @@ priv fn Ruler.part(r: Ruler, from: u32, to: u32) -> Part {
     Part { from, to, left: (minf(a, b) * 64.0).floor() / 64.0, right: (maxf(a, b) * 64.0).ceil() / 64.0 }
 }
 
-/// The glyphs of a part with their stroke, or only their shadow. Those of a ligature that goes beyond it are cut.
-priv fn put_marked_part(mut l: List, tree: nt.layout.Tree, w: Words, r: Ruler, part: Part, look: TextLook, color: nt.base.Color, shadow: Option<Shadow>) {
-    if w.waits || part.from >= part.to || r.all.is_empty() || shadow is .None && look.stroke is .None && alpha(color) == 0 { return }
+/// The glyphs of a part, or their shadow. Those of a ligature that goes beyond it are cut.
+priv fn put_marked_part(mut l: List, tree: nt.layout.Tree, w: Words, r: Ruler, part: Part, pass: Pass) {
+    if w.waits || part.from >= part.to || r.all.is_empty() || pass is .Fill(c) && alpha(c) == 0 { return }
     let a = cluster_at(r.all, part.from)
     let b = cluster_at(r.all, part.to - 1)
     let cuts = r.all[a].at < part.from && part.from > r.from || b + 1 < r.all.len() && r.all[b + 1].at > part.to
@@ -151,24 +151,63 @@ priv fn put_marked_part(mut l: List, tree: nt.layout.Tree, w: Words, r: Ruler, p
         l.save()
         l.clip_rect(RectF { x: part.left, y: -FAR, w: part.right - part.left, h: 2.0 * FAR }, 0)
     }
-    let some = Words { x: first.left, first: first.first, count: last.end - first.first, ..w }
-    if shadow is .None && look.stroke_first && look.stroke is .Some(c) { put_stroked(mut l, tree, some, c, look.pen) }
-    put_run(mut l, tree, some, color, shadow)
-    if shadow is .None && !look.stroke_first && look.stroke is .Some(c) { put_stroked(mut l, tree, some, c, look.pen) }
+    put_run(mut l, tree, Words { x: first.left, first: first.first, count: last.end - first.first, ..w }, pass)
     if cuts { l.restore() }
 }
 
-/// The background of a selected stretch: as high as the line, and beyond its end if the selection goes on in
+/// The frame that [[turn_text]] makes for a vertical fragment at `at` of the page.
+@derive(Copy)
+priv struct Turn { back: bool, at: nt.base.Rect }
+
+priv fn light_turn(styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, i: u64, top: nt.base.Lu) -> Option<Turn> {
+    let mode = styles.writing_mode(tree.fragments[i].style)
+    if !nt.style.is_vertical(mode) { return .None }
+    let size = tree.fragments[i].rect
+    .Some(Turn { back: mode == .SidewaysLr, at: nt.base.Rect { x: p.places[i].x, y: top, w: size.w, h: size.h } })
+}
+
+/// A rectangle of the page in the frame.
+priv fn Turn.inward(t: Turn, r: nt.base.Rect) -> nt.base.Rect {
+    let a = t.at
+    if t.back { return nt.base.Rect { x: a.x.add(a.y).add(a.h).sub(r.y).sub(r.h), y: r.x.sub(a.x).add(a.y), w: r.h, h: r.w } }
+    nt.base.Rect { x: r.y.sub(a.y).add(a.x), y: a.x.add(a.y).add(a.w).sub(r.x).sub(r.w), w: r.h, h: r.w }
+}
+
+/// A rectangle of the frame on the page.
+priv fn Turn.outward(t: Turn, r: nt.base.Rect) -> nt.base.Rect {
+    let a = t.at
+    if t.back { return nt.base.Rect { x: r.y.add(a.x).sub(a.y), y: a.x.add(a.y).add(a.h).sub(r.x).sub(r.w), w: r.h, h: r.w } }
+    nt.base.Rect { x: a.x.add(a.y).add(a.w).sub(r.y).sub(r.h), y: r.x.add(a.y).sub(a.x), w: r.h, h: r.w }
+}
+
+priv fn into_frame(turn: Option<Turn>, r: nt.base.Rect) -> nt.base.Rect { match turn { .Some(t) => t.inward(r), .None => r } }
+priv fn onto_page(turn: Option<Turn>, r: nt.base.Rect) -> nt.base.Rect { match turn { .Some(t) => t.outward(r), .None => r } }
+
+priv fn rect_f(r: nt.base.Rect) -> RectF { RectF { x: r.x.to_f64().to_f32(), y: r.y.to_f64().to_f32(), w: r.w.to_f64().to_f32(), h: r.h.to_f64().to_f32() } }
+
+priv fn to_pixels(r: nt.base.Rect) -> nt.base.Rect {
+    let at = r.pixel_snapped()
+    nt.base.Rect { x: nt.base.Lu.from_px(at.x), y: nt.base.Lu.from_px(at.y), w: nt.base.Lu.from_px(at.w), h: nt.base.Lu.from_px(at.h) }
+}
+
+/// The place of a fragment, in the frame.
+priv fn spot_of(tree: nt.layout.Tree, p: Plan, i: u64, turn: Option<Turn>) -> nt.base.Rect {
+    let size = tree.fragments[i].rect
+    into_frame(turn, nt.base.Rect { x: p.places[i].x, y: p.places[i].y, w: size.w, h: size.h })
+}
+
+/// The background of a selected stretch, in the frame: as high as the line, and beyond its end if the selection goes on in
 /// the next. InlineCursor::CurrentLocalSelectionRectForText.
-priv fn selected_rect(styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, i: u64, part: Part, mark: Mark, end: u32, rtl: bool) -> nt.base.Rect {
-    let at = p.places[i]
-    let (top, bottom) = (at.y, at.y.add(tree.fragments[i].rect.h))
+priv fn selected_rect(styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, i: u64, part: Part, mark: Mark, end: u32, rtl: bool, turn: Option<Turn>) -> nt.base.Rect {
+    let own = spot_of(tree, p, i, turn)
+    let (top, bottom) = (own.y, own.y.add(own.h))
     let (left, right) = (part.left, part.right)
     let k = i
     while k != 0 && tree.fragments[k].kind is .Text | .Inline | .Image { k = tree.fragments[k].parent.raw.to_u64() }
     if tree.fragments[k].kind == .Line {
-        top = top.min(p.places[k].y)
-        bottom = bottom.max(p.places[k].y.add(tree.fragments[k].rect.h))
+        let line = spot_of(tree, p, k, turn)
+        top = top.min(line.y)
+        bottom = bottom.max(line.y.add(line.h))
         let block = tree.fragments[tree.fragments[k].parent.raw.to_u64()].style
         let cuts_text = styles.rare_of(block).get(nt.css.prop.TEXT_OVERFLOW) is .Some(v) && !v.is_kw(nt.css.kw.CLIP) && styles.box_of(block).overflow_x != .Visible
         if part.to == end && (mark.goes_on || mark.to > end) && !cuts_text && styles.text_of(block).rtl == rtl && ends_line(tree, k, i, rtl) {
@@ -200,14 +239,15 @@ priv fn fill_mark(mut l: List, r: nt.base.Rect, color: nt.base.Color) -> RectF {
 priv fn paint_marked_break(mut l: List, styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, i: u64, marks: [Mark]) -> RectF {
     let reach = NO_RECT
     let id = tree.fragments[i].style
-    let x = p.places[i].x.to_f64().to_f32()
+    let turn = light_turn(styles, tree, p, i, p.places[i].y)
+    let x = spot_of(tree, p, i, turn).x.to_f64().to_f32()
     for m in marks {
         if p.lights.kinds[m.layer.to_u64()] != .Selection || !m.goes_on { continue }
         let part = Part { from: 0, to: 0, left: x, right: x }
-        let r = selected_rect(styles, tree, p, i, part, Mark { goes_on: false, to: 0, ..m }, 0, styles.text_of(id).rtl)
+        let r = selected_rect(styles, tree, p, i, part, Mark { goes_on: false, to: 0, ..m }, 0, styles.text_of(id).rtl, turn)
         r.w = nt.base.Lu.from_f64(m.space.to_f64())
         if styles.text_of(id).rtl { r.x = r.x.sub(r.w) }
-        reach = joined_rect(reach, fill_mark(mut l, r, tint_of(styles, id, .Selection, m.light, styles.text_of(id).color).ground))
+        reach = joined_rect(reach, fill_mark(mut l, onto_page(turn, r), tint_of(styles, id, .Selection, m.light, styles.text_of(id).color).ground))
     }
     reach
 }
@@ -219,9 +259,10 @@ priv fn paint_marked_box(mut l: List, styles: nt.style.Styles, tree: nt.layout.T
     let below = styles.text_of(id).color
     for m in p.lights.on(tree.fragments[i]) {
         let kind = p.lights.kinds[m.layer.to_u64()]
-        let x = p.places[i].x
-        let part = Part { from: 0, to: 0, left: x.to_f64().to_f32(), right: x.add(tree.fragments[i].rect.w).to_f64().to_f32() }
-        let r = if kind == .Selection { selected_rect(styles, tree, p, i, part, Mark { goes_on: false, to: 0, ..m }, 0, false) } else { content_of(ground_of(p, styles, tree, i)) }
+        let turn = light_turn(styles, tree, p, i, p.places[i].y)
+        let own = spot_of(tree, p, i, turn)
+        let part = Part { from: 0, to: 0, left: own.x.to_f64().to_f32(), right: own.x.add(own.w).to_f64().to_f32() }
+        let r = if kind == .Selection { onto_page(turn, selected_rect(styles, tree, p, i, part, Mark { goes_on: false, to: 0, ..m }, 0, false, turn)) } else { content_of(ground_of(p, styles, tree, i)) }
         let c = tint_of(styles, id, kind, m.light, below)
         reach = joined_rect(reach, fill_mark(mut l, r, if kind == .Selection { with_white(c.ground) } else { c.ground }))
         below = c.text
@@ -250,11 +291,10 @@ priv fn with_white(c: nt.base.Color) -> nt.base.Color {
 /// More layers than this on one text are left out.
 priv const MAX_LIGHTS: u64 = 64
 
-/// A piece of text of which some is highlighted. `chain` has its decorations, the innermost first. The answer
-/// is where backgrounds and lines are.
+/// A piece of text of which some is highlighted. `chain` has its decorations, `text` is what the glyphs stand for.
+/// The answer is where backgrounds and lines are.
 priv fn paint_marked(
-    mut l: List, styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, i: u64, w: Words, chain: [u32], marks: [Mark]
-    look: TextLook, accents: Option<view Accents>
+    mut l: List, styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, i: u64, w: Words, chain: Chain, marks: [Mark], text: str
 ) -> RectF needs { nt.text.Shaper } {
     let reach = NO_RECT
     let id = tree.fragments[i].style
@@ -273,10 +313,18 @@ priv fn paint_marked(
         edges.push(std.num.max(m.from, r.from))
         edges.push(std.num.min(m.to, r.to))
     }
-    let height = tree.fragments[i].rect.h
+    let turn = light_turn(styles, tree, p, i, w.top)
+    let height = spot_of(tree, p, i, turn).h
     // PaintOriginatingShadow.
-    if look.shadows.len() > 0 { put_text(mut l, tree, w, look, accents, true, false) }
+    if text_shadow_of(styles, id) is .Some(all) {
+        for k in 0..entry_count(all) {
+            if shadow_in(styles, id, entry(all, entry_count(all) - 1 - k)) is .Some(s) && alpha(s.color) != 0 { put_run(mut l, tree, w, .Shadow(s)) }
+        }
+    }
     let own = styles.text_of(id).color
+    let stroke = stroke_of(styles, id, .None)
+    let skips = skips_ink(styles, id) != .None
+    let stroke_first = stroke is .Some(_) && !fills_first(styles, id)
     let parts: Vec<Part> = []
     edges.sort()
     for k in 1..edges.len() { if edges[k - 1] < edges[k] { parts.push(r.part(edges[k - 1], edges[k])) } }
@@ -305,10 +353,10 @@ priv fn paint_marked(
         }
     }
     // A selection alone, without lines: the letters change color exactly at its edge.
-    let is_plain = n == 1 && p.lights.kinds[layers[0].to_u64()] == .Selection && chain.is_empty()
+    let is_plain = n == 1 && p.lights.kinds[layers[0].to_u64()] == .Selection && chain.count == 0
         && !(here[0].light.style is .Some(s) && styles.paint_of(s).decoration.lines != 0)
     if is_plain {
-        for q in 0..parts.len() { if rows[q] == NO_MARK { put_marked_part(mut l, tree, w, r, parts[q], look, text_color(styles, id), .None) } }
+        for q in 0..parts.len() { if rows[q] == NO_MARK { put_lit(mut l, tree, w, r, parts[q], text_color(styles, id), stroke, stroke_first) } }
     }
     for t in 0..n {
         let kind = p.lights.kinds[layers[t].to_u64()]
@@ -326,14 +374,19 @@ priv fn paint_marked(
             let ground = tints[from * n + t].ground
             if alpha(ground) != 0 {
                 let x = nt.base.Lu.from_f64(run.left.to_f64())
-                let box = if kind == .Selection { selected_rect(styles, tree, p, i, run, mark, r.to, r.rtl) }
+                let box = if kind == .Selection { selected_rect(styles, tree, p, i, run, mark, r.to, r.rtl, turn) }
                     else { nt.base.Rect { x, y: w.top, w: nt.base.Lu.from_f64(run.right.to_f64()).sub(x), h: height } }
-                reach = joined_rect(reach, fill_mark(mut l, box, ground))
+                // Backgrounds are cut to the pixels of the page.
+                if turn is .Some(t) {
+                    let r = rect_f(t.inward(to_pixels(onto_page(turn, box))))
+                    l.fill_rect(r, ground)
+                    reach = joined_rect(reach, r)
+                } else { reach = joined_rect(reach, fill_mark(mut l, box, ground)) }
             }
             if mark.light.style is .Some(s) && text_shadow_of(styles, s) is .Some(all) {
                 for k in 0..entry_count(all) {
                     if shadow_on(styles, s, entry(all, entry_count(all) - 1 - k), tints[from * n + t].text) is .Some(x) && alpha(x.color) != 0 {
-                        put_marked_part(mut l, tree, w, r, run, look, x.color, .Some(x))
+                        put_marked_part(mut l, tree, w, r, run, .Shadow(x))
                     }
                 }
             }
@@ -347,15 +400,14 @@ priv fn paint_marked(
             if !is_whole {
                 l.save()
                 l.clip_rect(clip, CLIP_OUT)
-                put_marked_part(mut l, tree, w, r, parts[q], look, text_color(styles, id), .None)
+                put_lit(mut l, tree, w, r, parts[q], text_color(styles, id), stroke, stroke_first)
                 l.restore()
                 l.save()
                 l.clip_rect(clip, 0)
             }
-            put_marked_part(mut l, tree, w, r, parts[q], look, tints[q].text, .None)
+            put_lit(mut l, tree, w, r, parts[q], tints[q].text, stroke, stroke_first)
             if !is_whole { l.restore() }
         }
-        if accents is .Some(m) { put_accents(mut l, w, look, m, false, true) }
         return reach
     }
     for q in 0..parts.len() {
@@ -368,14 +420,28 @@ priv fn paint_marked(
             }
         }
         for wanted in [nt.style.UNDERLINE, nt.style.OVERLINE, nt.style.LINE_THROUGH] {
-            if wanted == nt.style.LINE_THROUGH { put_marked_part(mut l, tree, w, r, parts[q], look, color, .None) }
+            if wanted == nt.style.LINE_THROUGH { put_lit(mut l, tree, w, r, parts[q], color, stroke, stroke_first) }
             let is_open = false
-            for k in 0..chain.len() {
-                let d = p.decors[chain[chain.len() - 1 - k].to_u64()]
-                if styles.paint_of(d.style).decoration.lines & wanted == 0 { continue }
+            for k in 0..chain.count {
+                if styles.paint_of(p.decors[chain.rows[k].to_u64()].style).decoration.lines & wanted == 0 { continue }
                 if !is_open { open_part(mut l, parts[q]) }
                 is_open = true
-                paint_lit_lines(mut l, styles, tree, d, w, id, wanted, if is_lit { .Some(color) } else { .None }, id, styles.text_of(id).color, height, mut reach)
+                let paint: Option<nt.base.Color> = if is_lit { .Some(color) } else { .None }
+                let drawn = NO_RECT
+                if text_shadow_of(styles, id) is .Some(all) {
+                    for b in 0..entry_count(all) {
+                        let .Some(s) = shadow_in(styles, id, entry(all, entry_count(all) - 1 - b)) else { continue }
+                        if alpha(s.color) == 0 { continue }
+                        l.shadow_layer(s, room_of(w, w.run.size))
+                        paint_lines(mut l, styles, tree, p, chain, k, w, id, text, wanted, .Some(nt.base.BLACK), mut drawn)
+                        l.restore()
+                    }
+                }
+                if skips && wanted != nt.style.LINE_THROUGH { l.save() }
+                paint_lines(mut l, styles, tree, p, chain, k, w, id, text, wanted, paint, mut drawn)
+                if skips && wanted != nt.style.LINE_THROUGH { l.restore() }
+                if text_shadow_of(styles, id) is .Some(all) && !drawn.is_empty() { drawn = with_shadows(styles, id, all, drawn) }
+                reach = joined_rect(reach, drawn)
             }
             for t in 0..n {
                 if rows[q * n + t] == NO_MARK { continue }
@@ -385,14 +451,28 @@ priv fn paint_marked(
                 if !is_open { open_part(mut l, parts[q]) }
                 is_open = true
                 let along = r.part(std.num.max(m.from, r.from), std.num.min(m.to, r.to))
-                let place = Words { line_x: along.left, line_width: along.right - along.left, ..w }
-                let start = nt.base.Lu.from_f64(along.left.to_f64())
-                paint_lit_lines(mut l, styles, tree, Decor { outer: 0, style: s, top: .Some(w.top), start: .Some(start) }, place, id, wanted, .Some(tints[q * n + t].lines), s, tints[q * n + t].text, height, mut reach)
+                let start = nt.base.Point { x: nt.base.Lu.from_f64(along.left.to_f64()), y: w.top }
+                let face = face_for(p, styles, s, w)
+                let line = RectF { x: along.left, y: 0.0, w: along.right - along.left, h: thickness_of(styles, styles.paint_of(s).decoration.thickness, face.size, face.underline_thickness) }
+                let drawn = NO_RECT
+                if text_shadow_of(styles, s) is .Some(all) {
+                    for b in 0..entry_count(all) {
+                        let .Some(x) = shadow_on(styles, s, entry(all, entry_count(all) - 1 - b), tints[q * n + t].text) else { continue }
+                        if alpha(x.color) == 0 { continue }
+                        l.shadow_layer(x, room_of(w, w.run.size))
+                        put_lines(mut l, styles, tree, p, s, face, start, line, w, id, text, wanted, nt.base.BLACK, mut drawn)
+                        l.restore()
+                    }
+                }
+                if skips && wanted != nt.style.LINE_THROUGH { l.save() }
+                put_lines(mut l, styles, tree, p, s, face, start, line, w, id, text, wanted, tints[q * n + t].lines, mut drawn)
+                if skips && wanted != nt.style.LINE_THROUGH { l.restore() }
+                if text_shadow_of(styles, s) is .Some(all) && !drawn.is_empty() { drawn = with_shadows(styles, s, all, drawn) }
+                reach = joined_rect(reach, drawn)
             }
             if is_open { l.restore() }
         }
     }
-    if accents is .Some(m) { put_accents(mut l, w, look, m, false, true) }
     reach
 }
 
@@ -404,23 +484,9 @@ priv fn open_part(mut l: List, part: Part) {
     l.clip_rect(RectF { x: part.left, y: -FAR, w: part.right - part.left, h: 2.0 * FAR }, 0)
 }
 
-/// Lines with their shadows, which `shady` has, with `current` for `currentcolor`.
-priv fn paint_lit_lines(
-    mut l: List, styles: nt.style.Styles, tree: nt.layout.Tree, d: Decor, w: Words, id: nt.base.StyleId, wanted: u8
-    paint: Option<nt.base.Color>, shady: nt.base.StyleId, current: nt.base.Color, height: nt.base.Lu
-    mut reach: RectF
-) needs { nt.text.Shaper } {
-    let own = NO_RECT
-    if text_shadow_of(styles, shady) is .Some(all) {
-        for k in 0..entry_count(all) {
-            let .Some(s) = shadow_on(styles, shady, entry(all, entry_count(all) - 1 - k), current) else { continue }
-            if alpha(s.color) == 0 { continue }
-            l.shadow_layer(s, room_of(w, height))
-            paint_lines(mut l, styles, tree, d, w, id, wanted, .Some(nt.base.BLACK), mut own)
-            l.restore()
-        }
-    }
-    paint_lines(mut l, styles, tree, d, w, id, wanted, paint, mut own)
-    if text_shadow_of(styles, shady) is .Some(all) && !own.is_empty() { own = with_shadows(styles, shady, all, own) }
-    reach = joined_rect(reach, own)
+/// A part in its color, with the stroke of the text.
+priv fn put_lit(mut l: List, tree: nt.layout.Tree, w: Words, r: Ruler, part: Part, color: nt.base.Color, stroke: Option<Pass>, stroke_first: bool) {
+    if stroke is .Some(s) && stroke_first { put_marked_part(mut l, tree, w, r, part, s) }
+    put_marked_part(mut l, tree, w, r, part, .Fill(color))
+    if stroke is .Some(s) && !stroke_first { put_marked_part(mut l, tree, w, r, part, s) }
 }

@@ -379,8 +379,7 @@ enum Filter : uint32_t { kMatrix, kBlur, kDropShadow, kShadowOnly, kLightness, k
 constexpr uint32_t kFilterWords[kFilters] = {20, 1, 4, 4, 0, 1};
 enum Verb : uint32_t { kMove, kLineTo, kQuad, kCubic, kClose, kRect, kRRect, kArc, kConic, kUnion, kOval, kVerbs };
 constexpr uint32_t kVerbWords[kVerbs] = {2, 2, 4, 6, 0, 4, 12, 4, 5, 1, 4};
-constexpr uint32_t kShapeSharp = 1, kShapeEvenOdd = 2, kShapeStroke = 4, kShapeGradient = 8, kShapeText = 16, kShapePattern = 32,
-                   kShapeMarks = 64, kShapeUnder = 128, kShapeShadow = 256;
+constexpr uint32_t kShapeSharp = 1, kShapeEvenOdd = 2, kShapeStroke = 4, kShapeGradient = 8, kShapeText = 16, kShapePattern = 32;
 constexpr SkBlendMode kBlends[] = {
     SkBlendMode::kSrcOver, SkBlendMode::kMultiply, SkBlendMode::kScreen, SkBlendMode::kOverlay, SkBlendMode::kDarken, SkBlendMode::kLighten,
     SkBlendMode::kColorDodge, SkBlendMode::kColorBurn, SkBlendMode::kHardLight, SkBlendMode::kSoftLight, SkBlendMode::kDifference,
@@ -486,7 +485,7 @@ bool list_is_sound(const uint8_t *list, size_t words, bool &looks, int level = 0
             if (n - at < 11 || word(p, at + 10) > n - at - 11 || !list_is_sound(p + (at + 11) * 4, word(p, at + 10), looks, level + 1)) return false;
             at += 11 + word(p, at + 10);
           }
-          if (word(p, 0) & kShapeText ? n - at < (word(p, 0) & kShapeMarks ? 5 : 2) || (n - at) % 3 != 2 : !path_is_sound(p, at, n)) return false;
+          if (word(p, 0) & kShapeText ? n - at < 2 || (n - at) % 3 != 2 : !path_is_sound(p, at, n)) return false;
         } else if (!path_is_sound(p, at, n)) return false;
         break;
       case kImage: if (word(p, 9) > 2) return false; break;
@@ -640,37 +639,6 @@ void set_pen(SkPaint &paint, const uint8_t *p) {
   paint.setStrokeJoin(static_cast<SkPaint::Join>(word(p, 7)));
   paint.setStrokeMiter(number(p, 8));
 }
-// How far above and below its baseline a font's em box reaches, on Blink's 1/64 px grid.
-// SimpleFontData::ComputeNormalizedTypoAscentAndDescent.
-std::pair<float, float> em_box(const SkFont &font) {
-  auto grid = [](float v) { return std::round(v * 64) / 64; };
-  float up = 0, down = 0;
-  uint8_t b[4];
-  if (font.getTypeface()->getTableData(SkSetFourByteTag('O', 'S', '/', '2'), 68, 4, b) == 4) {
-    up = static_cast<int16_t>(b[0] << 8 | b[1]);
-    down = -static_cast<float>(static_cast<int16_t>(b[2] << 8 | b[3]));
-  }
-  if (up <= 0 || up + down <= 0 || down < 0) {
-    SkFontMetrics m;
-    font.getMetrics(&m);
-    up = std::round(-m.fAscent), down = std::round(m.fDescent);
-  }
-  if (up + down <= 0) return {0, 0};
-  float above = grid(up * font.getSize() / (up + down));
-  return {above, grid(font.getSize()) - above};
-}
-// TextPainter::SetEmphasisMark, AdjustTextOverUnderOffsetsForEmHeight and ShapeResultBloberizer::AddEmphasisMark:
-// moves marks to where they stand on the text's em box, by their middle and their own em box.
-void place_marks(const SkFont &font, const uint8_t *text, bool under, const std::vector<SkGlyphID> &ids, std::vector<SkPoint> &at) {
-  auto [up, down] = em_box(font);
-  if (auto f = font_at(text, 0)) {
-    auto [above, below] = em_box(sized(*f, number(text, 1), word(text, 0)));
-    float in = std::floor(std::max(0.f, number(text, 2) - (under ? below : above)));
-    under ? up -= in : down -= in;
-  }
-  SkRect box = font.getBounds(ids[0], nullptr);
-  for (SkPoint &p : at) p = {p.x() - box.centerX(), under ? std::ceil(p.y() + up) : std::floor(p.y() - down)};
-}
 // What there is to fill may be known already, from `LongPath`.
 void draw_shape(SkCanvas &canvas, const uint8_t *p, size_t n, const SkPath *known = nullptr) {
   uint32_t flags = word(p, 0), dashes = word(p, 10);
@@ -699,18 +667,10 @@ void draw_shape(SkCanvas &canvas, const uint8_t *p, size_t n, const SkPath *know
   }
   if (flags & kShapeText) {
     auto f = font_at(p, at);
-    const Glyphs &g = glyphs_at(p, at + (flags & kShapeMarks ? 5 : 2), n);
+    const Glyphs &g = glyphs_at(p, at + 2, n);
     if (!f || g.ids.empty()) return;
     SkFont font = sized(*f, number(p, at + 1), word(p, at));
-    std::vector<SkPoint> moved;
-    if (flags & kShapeMarks) place_marks(font, p + (at + 2) * 4, flags & kShapeUnder, g.ids, moved = {g.at.begin(), g.at.end()});
-    const auto &spots = flags & kShapeMarks ? moved : g.at;
-    SkPoint by = {0, 0};
-    if (flags & kShapeShadow) {
-      by = {number(p, 5), number(p, 8)};
-      if (number(p, 9) > 0) paint.setMaskFilter(SkMaskFilter::MakeBlur(kNormal_SkBlurStyle, number(p, 9)));
-    }
-    canvas.drawGlyphs({g.ids.data(), g.ids.size()}, {spots.data(), spots.size()}, by, font, paint);
+    canvas.drawGlyphs({g.ids.data(), g.ids.size()}, {g.at.data(), g.at.size()}, {0, 0}, font, paint);
     return;
   }
   SkPath path = path_at(p, at, n, flags & kShapeEvenOdd ? 1 : 0);
@@ -1304,7 +1264,6 @@ class Reach {
       // A miter reaches four half widths.
       case kStrokePath: r.path(p, 5, n), r.grow(number(p, 0) * 2); break;
       case kShape:
-        if (word(p, 0) & (kShapeMarks | kShapeShadow)) return false;
         if (size_t at = shape_start(p); word(p, 0) & kShapeText) r.glyphs(p, at + 2, n, word(p, at), number(p, at + 1));
         else r.path(p, at, n);
         // Square ends reach further than half the width, and a miter as far as its limit.
@@ -1560,9 +1519,7 @@ SkRect ink_of(uint32_t op, const uint8_t *p, size_t n) {
     case kShape: {
       uint32_t flags = word(p, 0);
       size_t at = shape_start(p);
-      SkRect r = flags & kShapeText ? letters(at, at + (flags & kShapeMarks ? 5 : 2)) : path(at);
-      if (flags & kShapeMarks) r.outset(number(p, at + 1), number(p, at + 1));
-      if (flags & kShapeShadow) return grown(r, 3 * number(p, 9)).makeOffset(number(p, 5), number(p, 8));
+      SkRect r = flags & kShapeText ? letters(at, at + 2) : path(at);
       return flags & kShapeStroke ? grown(r, number(p, 5) * std::max(1.f, number(p, 8)) / 2) : r;
     }
     default: return SkRect::MakeEmpty();

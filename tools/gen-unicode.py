@@ -19,9 +19,11 @@ err = ctypes.c_int(0)
 # UProperty and UScriptCode values from unicode/uchar.h and unicode/uscript.h.
 GCB, LB, EAW, BRACKET, INCB = 0x1012, 0x1008, 0x1004, 0x1015, 0x101A
 DEFAULT_IGNORABLE, IDEOGRAPHIC, EXT_PICT = 5, 17, 64
+SOFT_DOTTED, CASED, CASE_IGNORABLE = 27, 49, 50
 COMMON, INHERITED, BOPOMOFO, HAN, HIRAGANA, KATAKANA, LATIN, KANA_HIRA, UNKNOWN = 0, 1, 5, 17, 20, 22, 25, 54, 103
 fn("uscript_getShortName").restype = ctypes.c_char_p
-for name in ("u_charType", "u_hasBinaryProperty", "ubrk_isBoundary"): fn(name).restype = ctypes.c_int8
+for name in ("u_charType", "u_hasBinaryProperty", "uscript_hasScript", "ubrk_isBoundary"): fn(name).restype = ctypes.c_int8
+fn("u_getCombiningClass").restype = ctypes.c_uint8
 
 def prop(c, p): return fn("u_getIntPropertyValue")(c, p)
 def binary(c, p): return bool(fn("u_hasBinaryProperty")(c, p))
@@ -98,6 +100,32 @@ def emoji_category(c):
     if binary(c, EXT_PICT) and fn("u_charType")(c) == 0: return 0  # reserved for future emoji
     return 16
 
+START, END, OTHER_PUNCTUATION = 20, 21, 23
+def has_script(c, wanted): return any(fn("uscript_hasScript")(c, s) for s in wanted)
+
+def han_kerning(c):
+    """HanKerningCharType, from SetHanKerning in character_property_data_generator.cc."""
+    single = {0x2018: 9, 0x201C: 9, 0x2019: 10, 0x201D: 10, 0x3000: 3, 0x3001: 6, 0x3002: 6, 0xFF0C: 6, 0xFF0E: 6,
+              0xFF1A: 7, 0xFF1B: 8, 0xB7: 3, 0x2027: 3, 0x30FB: 3}
+    if c in single: return single[c]
+    gc = fn("u_charType")(c)
+    if gc not in (START, END): return 0
+    wide = 0x3000 <= c <= 0x303F or prop(c, EAW) == 3
+    return (1 if wide else 4) + (gc == END)
+
+# Bopomofo, Han, Hangul, Hiragana, Katakana, Khitan small script, Nushu, Tangut and Yi.
+CJK_SCRIPTS = (5, 17, 18, 20, 22, 191, 150, 154, 41)
+def east_asian_spacing(c):
+    """EastAsianSpacingType, from SetEastAsianSpacing in the same file: 0 other, 1 narrow, 2 conditional, 3 wide."""
+    gc, width = fn("u_charType")(c), prop(c, EAW)
+    if gc == 0: return 0
+    if c == 0x3013: return 3
+    cjk = script_of(c) in CJK_SCRIPTS or width not in (0, 4) and has_script(c, CJK_SCRIPTS)
+    if cjk and width != 2 and gc not in (11, 19, 20, 21, 22, 23, 24, 25, 27, 28, 29): return 3
+    if gc == OTHER_PUNCTUATION and width not in (2, 3, 5):
+        return 0 if c in (0x22, 0x27, 0x2A, 0x2F, 0xB7, 0x2020, 0x2021, 0x2026) else 2
+    return 1 if 1 <= gc <= 9 and width not in (2, 3, 5) else 0
+
 sets, records = {}, {}
 def record(c):
     s = sets.setdefault(scripts(c), len(sets))
@@ -118,6 +146,13 @@ def record(c):
     r |= likely_script(c) << 36
     r |= (0xD800 <= c <= 0xDFFF) << 37
     r |= (script_of(c) in (COMMON, INHERITED)) << 38
+    r |= binary(c, CASED) << 39
+    r |= binary(c, CASE_IGNORABLE) << 40
+    r |= binary(c, SOFT_DOTTED) << 41
+    ccc = fn("u_getCombiningClass")(c)
+    r |= (2 if ccc == 230 else 1 if ccc else 0) << 42 # combining class: 1 not above, 2 above
+    r |= han_kerning(c) << 44                  # 44-47
+    r |= east_asian_spacing(c) << 48           # 48-49
     return records.setdefault(r, len(records))
 
 starts, values, pages = [], [], []

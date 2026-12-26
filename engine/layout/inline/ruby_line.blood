@@ -1,0 +1,745 @@
+/// Annotations on a finished line: how high they stand, how they align with their bases, and the room they need
+/// above and below the line. Ports PlaceRubyColumn of Blink's logical_line_builder.cc, and RubyBlockPositionCalculator,
+/// ApplyRubyAlign and ComputeAnnotationOverflow of ruby_utils.cc (core/layout/inline).
+namespace nt.layout
+
+/// A base with its annotation on the line, after Blink's LogicalRubyColumn.
+priv struct NoteColumn {
+    /// Row in `LineBreaker.columns`.
+    row: u64
+    /// Row plus one of the column in `LineMaker.columns` whose base this one is in, or 0.
+    parent: u32
+    /// The bits of the base, and the place of the first from the left.
+    first: u64
+    count: u64
+    place: u64
+    /// Of the bits' boxes, the one that the column is in.
+    owner: u32
+    /// How far `position: relative` moves the start of a base that goes on from the line before.
+    by: nt.base.Point
+    width: nt.base.Lu
+    /// Room that justification put before it, and after the last letter of its base.
+    before: nt.base.Lu
+    last: nt.base.Lu
+    base: nt.base.Lu
+    /// What the base and the annotation get on their left and right.
+    base_sides: (nt.base.Lu, nt.base.Lu)
+    note_sides: (nt.base.Lu, nt.base.Lu)
+    is_under: bool
+    /// Its line, always one.
+    note: Vec<LineMaker>
+    /// Its line in [[NoteLine]]s.
+    line: u64
+}
+
+/// Where the base of `column` starts among the bits in visual order, and how many it has.
+@derive(Copy)
+priv struct BasePlace { place: u64, count: u64, column: u64 }
+
+/// An annotation whose base was met while writing. It is written when frame `depth` ends.
+@derive(Copy)
+priv struct Due { column: u64, depth: u64, x: nt.base.Lu }
+
+/// Annotations at the same height, after Blink's RubyLine.
+priv struct NoteLine {
+    parent: u64
+    /// How many lines away from the parent. Those below have negative numbers.
+    level: i32
+    em: Height
+    /// The em boxes and underlines of the bases, next to the line itself.
+    base: Height
+    lines: Height
+    /// How far below the parent's baseline, then below that of the text.
+    y: nt.base.Lu
+}
+priv fn NoteLine.new(parent: u64, level: i32) -> NoteLine { NoteLine { parent, level, em: FLAT, base: FLAT, lines: FLAT, y: nt.base.Lu.zero() } }
+
+/// What a line leaves free above and below its content, or where annotations leave it.
+@derive(Copy)
+pub struct NoteRoom { pub over: nt.base.Lu, pub under: nt.base.Lu, pub space_over: nt.base.Lu, pub space_under: nt.base.Lu }
+
+/// How far the line moves down below what is above it, given the room there. Ports SetAnnotationOverflow.
+pub fn NoteRoom.shift(r: NoteRoom, above: nt.base.Lu) -> nt.base.Lu {
+    let zero = nt.base.Lu.zero()
+    if r.over.raw != 0 { return if above.raw > 0 { zero.max(r.over.sub(above)) } else { r.over } }
+    // Annotations of the line above reach into the room that this one has.
+    if above.raw < 0 && r.space_over.raw != 0 { zero.sub(r.space_over.min(zero.sub(above))) } else { zero }
+}
+/// The same for the line that comes next.
+pub fn NoteRoom.below(r: NoteRoom) -> nt.base.Lu { if r.under.raw != 0 { nt.base.Lu.zero().sub(r.under) } else { r.space_under } }
+pub fn zero_height() -> Height { FLAT }
+
+@inline pub fn LineMaker.has_notes(m: LineMaker) -> bool { !m.columns.is_empty() }
+
+/// Takes in the base as part of the line and builds the annotation as a line of its own.
+fn LineMaker.column(mut m: LineMaker, b: LineBreaker, s: Prepared, w: Work, input: Input, empty: bool, piece: LinePiece) {
+    let zero = nt.base.Lu.zero()
+    let looks: view Looks = w.inlines.looks
+    let row = (piece.column - 1).to_u64()
+    let at = m.columns.len()
+    let first = m.bits.len()
+    let owner = m.owner()
+    if b.columns[row].from.is_some() {
+        // The elements that are open within the base on the line before are not around the column.
+        let inner: u32 = 0
+        for i in b.columns[row].at.open + 1..b.first_item(b.columns[row].base.pieces) {
+            if s.p.items[i.to_u64()].kind == .Open { inner += 1 } else if s.p.items[i.to_u64()].kind == .Close && inner > 0 { inner -= 1 }
+        }
+        while inner > 0 && owner != 0 {
+            owner = m.boxes[(owner - 1).to_u64()].parent
+            inner -= 1
+        }
+    }
+    let outer = m.in_column
+    let is_under = b.columns[row].is_under
+    m.columns.push(NoteColumn {
+        row, parent: outer, first, count: 0, place: 0, owner, by: nt.base.Point { x: zero, y: zero }, width: piece.width, before: zero, last: zero, base: b.columns[row].base.width
+        base_sides: (zero, zero), note_sides: (zero, zero), is_under, note: [LineMaker.new(looks.at(b.columns[row].note_look))], line: 0
+    })
+    m.in_column = at.to_u32() + 1
+    m.take(b, s, w, input, empty, b.columns[row].base.pieces, b.columns[row].base.hyphen)
+    m.in_column = outer
+    let item = s.p.items[piece.item.to_u64()]
+    if m.bits.len() == first { let _ = m.add_bit(.Gap, piece.item, item.level) }
+    m.columns[at].count = m.bits.len() - first
+    if b.columns[row].from.is_some() {
+        let start = first
+        while start + 1 < m.bits.len() && m.bits[start].kind == .Mark { start += 1 }
+        let around = m.bits[start].owner
+        while around > owner {
+            m.columns[at].by = m.shifted(input, m.boxes[(around - 1).to_u64()].box, m.columns[at].by)
+            around = m.boxes[(around - 1).to_u64()].parent
+        }
+    }
+    let (width, block, quirks) = (m.width, m.percent_block, m.quirks)
+    let note = m.columns[at].note.view_of_mut()
+    note[0].width = width
+    note[0].percent_block = block
+    note[0].quirks = quirks
+    note[0].is_first = m.is_first
+    let c = b.columns[row]
+    if c.from.is_some() { note[0].open_items(input, looks, s.p, c.at.note, if c.note.pieces.is_empty() { c.at.note } else { c.note.pieces[0].item }) }
+    let _ = note[0].build_pieces(b, s, w, input, !c.note.makes_line, c.note.pieces, c.note.hyphen)
+}
+
+/// The item that a line of these pieces starts in.
+priv fn LineBreaker.first_item(b: LineBreaker, pieces: [LinePiece]) -> u32 {
+    if pieces.is_empty() { return 0 }
+    if pieces[0].column == 0 { return pieces[0].item }
+    std.num.max(pieces[0].item, b.first_item(b.columns[(pieces[0].column - 1).to_u64()].base.pieces))
+}
+
+/// Opens the elements that are open before item `end`, of those from `start` on. Ports RebuildBoxStates.
+priv fn LineMaker.open_items(mut m: LineMaker, input: Input, looks: Looks, p: Paragraph, start: u32, end: u32) {
+    m.stack.clear()
+    m.push_root()
+    for i in start..end {
+        let item = p.items[i.to_u64()]
+        if item.kind == .Close && m.stack.len() > 1 { m.stack.truncate(m.stack.len() - 1) }
+        if item.kind != .Open { continue }
+        let look = looks.at(item.look)
+        m.stack.push(OpenBox {
+            look, box: item.box, row: item.look, first: 0, metrics: NOTHING, margin: margins_of(input, look.style, m.width)
+            border: borders_of(input, look.style), padding: padding_of(input, look.style, m.width), boxed: item.boxed
+        })
+    }
+}
+
+// Heights
+
+/// The em boxes of the fonts in a bit of text, above and below its baseline. `whole` is for the text around a gap in Blink's
+/// rounding: there each font leaves whole pixels between its em box and the text's edge.
+priv fn text_em(b: LineBreaker, s: Prepared, look: Look, bit: Bit, whole: bool, scale: f32) -> Height {
+    let over = nt.base.Lu.zero()
+    let under = nt.base.Lu.zero()
+    let deep = look.ascent.add(look.descent).sub(look.stand)
+    let gap = (std.i32.MAX, std.i32.MAX)
+    let (from, to) = whole_part(bit)
+    for i in 0..3 {
+        let row = if i == 0 { bit.ends.head } else if i == 2 { bit.ends.tail } else { 0 }
+        if i != 1 && row == 0 || i == 1 && from >= to { continue }
+        let runs: [ShapedRun] = if i == 1 { s.runs } else { b.runs[b.again[(row - 1).to_u64()].first.to_u64()..b.again[(row - 1).to_u64()].end.to_u64()] }
+        let k = run_at(runs, if i == 0 { bit.start } else if i == 1 { from } else { to })
+        let end = if i == 0 { from } else if i == 1 { to } else { bit.end }
+        while k < runs.len() && runs[k].start < end {
+            let em = runs[k].em
+            if scale != 1.0 { em = Height { over: stretched(em.over, scale), under: stretched(em.under, scale) } }
+            over = over.max(em.over)
+            under = under.max(em.under)
+            gap = (std.num.min(gap.0, look.stand.sub(em.over).floor()), std.num.min(gap.1, deep.sub(em.under).floor()))
+            k += 1
+        }
+    }
+    if whole {
+        if gap.0 == std.i32.MAX { return Height { over: look.stand, under: deep } }
+        return Height { over: look.stand.sub(nt.base.Lu.from_px(std.num.max(gap.0, 0))), under: deep.sub(nt.base.Lu.from_px(std.num.max(gap.1, 0))) }
+    }
+    Height { over: whole_px(over).min(look.stand), under: whole_px(under).min(deep) }
+}
+
+@inline priv fn whole_px(x: nt.base.Lu) -> nt.base.Lu { nt.base.Lu { raw: (std.num.min(x.raw, std.i32.MAX - 63) + 63) & -64 } }
+
+/// How much of what is in a box counts for the height of an annotation on it. More is seldom there, and costs time.
+priv const MOST_NESTED_RUBY: u32 = 1000
+
+/// How far what is in a box reaches, from its top edge. Ports ScrollableOverflow as far as it goes up and down.
+priv fn Work.reach_of(w: Work, input: Input, r: ResultId, mut left: u32) -> (nt.base.Lu, nt.base.Lu) {
+    let item = w.item(r)
+    let top = nt.base.Lu.zero()
+    let bottom = item.size.h
+    if item.kind != .Line && !item.box.is_none() && clips(input.styles.box_of(input.boxes.get(item.box).style)) { return (top, bottom) }
+    for k in item.first_child..item.first_child + item.child_count {
+        if left == 0 { break }
+        left -= 1
+        let placed = w.child(k)
+        if w.item(placed.result).waiting.is_some() { continue }
+        let (over, under) = w.reach_of(input, placed.result, mut left)
+        top = top.min(placed.at.y.add(over))
+        bottom = bottom.max(placed.at.y.add(under))
+    }
+    (top, bottom)
+}
+
+/// Ports ComputeEmHeight.
+priv fn LineMaker.bit_em(m: LineMaker, b: LineBreaker, s: Prepared, looks: Looks, w: Work, input: Input, bit: Bit) -> Height {
+    match bit.kind {
+        .Text | .Hyphen => {
+            let look = looks.at(s.p.items[bit.item.to_u64()].look)
+            text_em(b, s, look, if bit.kind == .Hyphen { Bit { start: bit.end - 1, ends: NO_ENDS, ..bit } } else { bit }, false, 1.0).moved(bit.y.add(look.stand))
+        }
+        .Blank => {
+            let item = s.p.items[bit.item.to_u64()]
+            let look = looks.at(item.look)
+            if item.kind == .Tab { text_em(b, s, look, bit, false, 1.0).moved(bit.y.add(look.stand)) } else { FLAT }
+        }
+        .Result => if w.item(bit.result).size.w.raw == 0 { FLAT } else {
+            let left = MOST_NESTED_RUBY
+            let (top, bottom) = w.reach_of(input, bit.result, mut left)
+            Height { over: nt.base.Lu.zero().sub(bit.y).sub(top), under: bottom.add(bit.y) }
+        }
+        _ => FLAT
+    }
+}
+
+/// The em height of a whole annotation, or its box if that is seen. Ports RubyLine::UpdateMetrics.
+priv fn LineMaker.note_em(m: LineMaker, b: LineBreaker, s: Prepared, looks: Looks, w: Work, input: Input) -> Height {
+    let zero = nt.base.Lu.zero()
+    if m.boxes.len() > 0 && m.boxes[0].mark == 0 && !m.boxes[0].plain {
+        let box = m.boxes[0]
+        let alone = true
+        for i in 1..m.boxes.len() { alone = alone && m.boxes[i].plain }
+        let is_seen = box.padding.top.add(box.padding.bottom).raw != 0 || box.border.top.add(box.border.bottom).raw != 0 || box.margin.top.raw != 0 || box.margin.bottom.raw != 0
+        if alone && is_seen { return FLAT.with(Height { over: zero.sub(m.bits[0].y).add(box.margin.top), under: m.bits[0].y.add(box.height).add(box.margin.bottom) }) }
+    }
+    let em = FLAT
+    for bit in m.bits { em = em.with(m.bit_em(b, s, looks, w, input, bit)) }
+    em
+}
+
+/// Finds the lines that the annotations stand on and where those are, with the baseline of the text at 0. Answers how
+/// far they reach above and below it. `line` is the height of the line. Ports RubyBlockPositionCalculator.
+pub fn LineMaker.place_notes(mut m: LineMaker, b: LineBreaker, s: Prepared, w: Work, input: Input, line: Height) -> Height {
+    let looks: view Looks = w.inlines.looks
+    let lines: Vec<NoteLine> = [NoteLine.new(0, 0)]
+    m.group(b, s, looks, w, input, mut lines, 0)
+    let total = relative_heights(mut lines, 0, line)
+    // A line comes after the one it stands on.
+    for i in 1..lines.len() { lines[i].y = lines[i].y.add(lines[lines[i].parent].y) }
+    m.lower(lines)
+    let out = FLAT
+    for l in lines {
+        if l.level == 1 && l.parent == 0 { out.over = total.over }
+        if l.level == -1 && l.parent == 0 { out.under = total.under }
+    }
+    out
+}
+
+/// Tells the annotations where they stand.
+priv fn LineMaker.lower(mut m: LineMaker, lines: [NoteLine]) {
+    for i in 0..m.columns.len() {
+        let note = m.columns[i].note.view_of_mut()
+        note[0].down = lines[m.columns[i].line].y
+        note[0].lower(lines)
+    }
+}
+
+priv fn find_line(mut lines: Vec<NoteLine>, parent: u64, level: i32) -> u64 {
+    for i in 1..lines.len() { if lines[i].parent == parent && lines[i].level == level { return i } }
+    lines.push(NoteLine.new(parent, level))
+    lines.len() - 1
+}
+
+/// Ports HandleRubyLine: an annotation whose base has annotations itself goes above those.
+priv fn LineMaker.group(mut m: LineMaker, b: LineBreaker, s: Prepared, looks: Looks, w: Work, input: Input, mut lines: Vec<NoteLine>, on: u64) {
+    if m.columns.is_empty() { return }
+    m.order_bits(s.p.bidi, b.line_rtl)
+    let order: Vec<u64> = []
+    for p in m.places { order.push(p.column) }
+    let open: Vec<(u64, i32, i32)> = []
+    for i in 0..order.len() {
+        open.push((order[i], 0, 0))
+        // As in Blink, the end of an inner base also ends those around it, even if more comes in them.
+        if i + 1 < order.len() && m.columns[order[i]].place + m.columns[order[i]].count > m.columns[order[i + 1]].place { continue }
+        while open.len() > 0 {
+            let (at, over, under) = open[open.len() - 1]
+            let level: i32 = if m.columns[at].is_under { under - 1 } else { over + 1 }
+            if m.columns[at].is_under { under = level } else { over = level }
+            let row = find_line(mut lines, on, level)
+            m.columns[at].line = row
+            let em = m.columns[at].note[0].note_em(b, s, looks, w, input)
+            lines[row].em = lines[row].em.with(em)
+            m.columns[at].note[0].group(b, s, looks, w, input, mut lines, row)
+            if on == 0 && (level == 1 || level == -1) {
+                let base = lines[row].base
+                let drawn = lines[row].lines
+                // As many as the base has, from its first on. An element's start among them can push out others.
+                for k in m.columns[at].place..std.num.min(m.columns[at].place + m.columns[at].count, m.order.len()) {
+                    let bit = m.bits[m.order[k].to_u64()]
+                    base = base.with(m.bit_em(b, s, looks, w, input, bit))
+                    drawn = drawn.with(bit_lines(s, looks, input, bit))
+                }
+                lines[row].base = base
+                lines[row].lines = drawn
+            }
+            open.truncate(open.len() - 1)
+            if open.len() > 0 {
+                let k = open.len() - 1
+                open[k] = (open[k].0, std.num.max(open[k].1, over), std.num.min(open[k].2, under))
+            }
+        }
+    }
+}
+
+/// Puts the lines on line `on` next to it, the nearest first, and answers how high all are together. Ports
+/// ComputeRelativeOffsets.
+priv fn relative_heights(mut lines: Vec<NoteLine>, on: u64, line: Height) -> Height {
+    let zero = nt.base.Lu.zero()
+    let mine = lines[on].em
+    let drawn = FLAT
+    if on == 0 {
+        let above = first_line_of(lines, 1)
+        let next = if above != 0 { above } else { first_line_of(lines, -1) }
+        mine = lines[next].base
+        drawn = lines[next].lines
+        if mine.sum().raw == 0 { mine = line }
+    }
+    let out = mine
+    for side in 0..2 {
+        let at = if side == 0 { zero.sub(mine.over.max(drawn.over)) } else { mine.under.max(drawn.under) }
+        let level: i32 = if side == 0 { 1 } else { -1 }
+        while true {
+            let row: u64 = 0
+            for i in 1..lines.len() { if lines[i].parent == on && lines[i].level == level { row = i } }
+            if row == 0 { break }
+            let whole = relative_heights(mut lines, row, line)
+            if side == 0 {
+                lines[row].y = at.sub(whole.under)
+                at = lines[row].y.sub(whole.over)
+                out.over = out.over.max(zero.sub(at))
+            } else {
+                lines[row].y = at.add(whole.over)
+                at = lines[row].y.add(whole.under)
+                out.under = out.under.max(at)
+            }
+            level += if side == 0 { 1 } else { -1 }
+        }
+    }
+    out
+}
+
+priv fn first_line_of(lines: [NoteLine], level: i32) -> u64 {
+    for i in 1..lines.len() { if lines[i].parent == 0 && lines[i].level == level { return i } }
+    0
+}
+
+/// How many elements around a text may draw lines for it here. More are seldom there, and each costs time.
+priv const MOST_AROUND: u32 = 100
+
+/// How far the lines drawn over and under a bit of text reach from its baseline. Ports ComputeBaseDecorationExtent and
+/// ComputeUnderOverDecorationBounds of text_decoration_info.cc.
+priv fn bit_lines(s: Prepared, looks: Looks, input: Input, bit: Bit) -> Height {
+    let out = FLAT
+    if !(bit.kind is .Text | .Hyphen | .Result) { return out }
+    let item = s.p.items[bit.item.to_u64()]
+    let own = looks.at(item.look)
+    let id = item.box
+    for _ in 0..MOST_AROUND {
+        if id.is_none() { break }
+        let box = input.boxes.get(id)
+        let look = input.styles.paint_of(box.style).decoration
+        if box.kind != .Text && look.lines & (nt.style.UNDERLINE | nt.style.OVERLINE) != 0 {
+            let size = own.size
+            let thick = size / 10.0
+            if look.thickness is .Length(len) { if input.styles.resolve(len, nt.base.Lu.from_f64(size.to_f64())) is .Some(px) { thick = px.to_f64().to_f32().round() } }
+            if thick < 1.0 { thick = 1.0 }
+            if look.lines & nt.style.UNDERLINE != 0 {
+                let gap = std.num.max(1, (thick / 2.0).ceil().to_i32()).to_f32()
+                if input.styles.resolve(input.styles.text_of(box.style).underline_offset, nt.base.Lu.from_f64(size.to_f64())) is .Some(px) { gap = px.to_f64().to_f32().round() }
+                out = out.with(line_reach(look.style, gap, thick, thick + 1.0))
+            }
+            if look.lines & nt.style.OVERLINE != 0 { out = out.with(line_reach(look.style, nt.base.Lu.zero().sub(own.ascent).to_f64().to_f32() - thick.floor(), thick, 0.0 - thick - 1.0)) }
+        }
+        let shown = input.styles.box_of(box.style)
+        if shown.float != .None || shown.position is .Absolute | .Fixed || shown.display is .InlineBlock | .InlineFlex | .InlineGrid | .InlineTable { break }
+        id = box.parent
+    }
+    out
+}
+
+/// A line at `y` below the baseline, with its second one or its waves at `second` from there. Ports
+/// DecorationLinePainter::Bounds.
+priv fn line_reach(style: nt.style.DecorationStyle, y: f32, thick: f32, second: f32) -> Height {
+    let top = y
+    let end = y + thick
+    match style {
+        .Double => if second < 0.0 { top += second } else { end += second }
+        .Wavy => {
+            let far = (0.5 + (3.0 * thick + 0.5).round()) * 0.28867513 + thick / 2.0
+            top = y + second + (0.5 - far).floor()
+            end = y + second + (0.5 + far).ceil()
+        }
+        _ => ()
+    }
+    let zero = nt.base.Lu.zero()
+    Height { over: zero.max(nt.base.Lu.from_f64(((0.0 - top).to_f64() * 64.0).ceil() / 64.0)), under: zero.max(nt.base.Lu.from_f64((end.to_f64() * 64.0).ceil() / 64.0)) }
+}
+
+/// Ports ComputeAnnotationOverflow. `notes` is what [[LineMaker.place_notes]] answered. With `flips` the upper side
+/// of a line comes last, as in `vertical-lr`.
+pub fn LineMaker.note_room(m: LineMaker, b: LineBreaker, s: Prepared, w: Work, input: Input, line: Height, notes: Height, flips: bool) -> NoteRoom {
+    let zero = nt.base.Lu.zero()
+    let looks: view Looks = w.inlines.looks
+    let bottom = line.sum()
+    let over = line.over
+    let under = line.over
+    // Marks of `text-emphasis` stand out like annotations.
+    let (marks_over, marks_under) = (false, false)
+    for which in 0..m.bits.len() {
+        let bit = m.bits[which]
+        match bit.kind {
+            .Text | .Hyphen => {
+                let look = looks.at(s.p.items[bit.item.to_u64()].look).scaled(input.styles, m.scale)
+                let em = text_em(b, s, look, if bit.kind == .Hyphen { Bit { start: bit.end - 1, ends: NO_ENDS, ..bit } } else { bit }, true, m.scale)
+                let base = line.over.add(bit.y).add(look.stand)
+                let (from, to) = (base.sub(em.over), base.add(em.under))
+                if look.mark is .Some(e) {
+                    if e.under { to = to.add(e.ascent).add(e.descent) } else { from = from.sub(e.ascent).sub(e.descent) }
+                    marks_under = marks_under || e.under
+                    marks_over = marks_over || !e.under
+                }
+                over = over.min(from)
+                under = under.max(to)
+            }
+            // Notes on the next line may come as close as if the letter were not there.
+            .Result if m.letter != 0 && m.letter.to_u64() == which + 1 => ()
+            .Result => {
+                let (from, to) = (line.over.add(bit.y), m.bit_em(b, s, looks, w, input, bit).sum())
+                if looks.at(s.p.items[bit.item.to_u64()].look).mark is .Some(e) {
+                    // For Blink a box has no height here when marks go below it.
+                    if e.under { to = from.add(e.ascent).add(e.descent) } else { from = from.sub(e.ascent).sub(e.descent) }
+                    marks_under = marks_under || e.under
+                    marks_over = marks_over || !e.under
+                }
+                over = over.min(from)
+                under = under.max(to)
+            }
+            _ => ()
+        }
+    }
+    if notes.over.raw != 0 { over = over.min(line.over.sub(notes.over)) }
+    if notes.under.raw != 0 { under = under.max(line.over.add(notes.under)) }
+    let size = nt.base.Lu.from_f64((m.root.size * m.scale).to_f64())
+    if under.sub(over).raw < size.raw {
+        let half = nt.base.Lu { raw: std.num.max(bottom.sub(size).raw, 0) / 2 }
+        over = half
+        under = bottom.sub(half)
+    }
+    if over.raw < 0 && notes.over.raw == 0 && !marks_over { over = zero }
+    if under.raw > bottom.raw && notes.under.raw == 0 && !marks_under { under = bottom }
+    let r = NoteRoom { over: zero.max(zero.sub(over)), under: zero.max(under.sub(bottom)), space_over: zero.max(over), space_under: zero.max(bottom.sub(under)) }
+    if flips { NoteRoom { over: r.under, under: r.over, space_over: r.space_under, space_under: r.space_over } } else { r }
+}
+
+// Alignment
+
+/// Which text gets the room: that of a line, a base, or an annotation. The last two keep some at their ends.
+@derive(Copy, Eq)
+pub enum Spreads { Line, Base, Note }
+
+/// Spreads `space` over the gaps in `pieces`, whose bits start at `first`. Answers what is left at each end, or None
+/// when there is no place for it. Ports ApplyJustificationInternal.
+fn LineMaker.spread_out(
+    mut m: LineMaker, b: LineBreaker, s: Prepared, looks: Looks, pieces: [LinePiece], hyphen: u64, limit: u32, bits: (u64, u64), scope: u32
+    space: nt.base.Lu, way: Spreads, size: f32
+) -> Option<nt.base.Lu> {
+    let has_text = false
+    for p in pieces { if p.end > p.start && p.start < limit { has_text = true } }
+    if space.raw <= 0 || !has_text || !b.has_text(s, pieces) || !pieces[pieces.len() - 1].makes_line { return .None }
+    let count = b.count_gaps(s, looks, pieces, hyphen, limit)
+    if count == 0 { return if way == .Line { .None } else { .Some(nt.base.Lu { raw: space.raw / 2 }) } }
+    let inset = nt.base.Lu.zero()
+    if way != .Line {
+        inset = nt.base.Lu { raw: (space.raw.to_i64() / (count + 1).to_i64()).to_i32() }
+        if way == .Note { inset = inset.min(nt.base.Lu.from_px(whole_size(size) * 2)) }
+    }
+    while m.spread.len() < m.bits.len() { m.spread.push(NO_GAPS) }
+    let end = limit
+    for p in pieces { if p.end > p.start && p.start < limit { end = std.num.min(p.end, limit) } }
+    let g = Gaps.new(count, space.sub(inset), end)
+    let _ = m.give(b, s, looks, mut g, bits, scope)
+    .Some(nt.base.Lu { raw: inset.raw / 2 })
+}
+
+/// Gives the bits of a line or a base their share. Answers how much wider they get and the room after the last letter.
+/// Ports JustifyResults.
+priv fn LineMaker.give(mut m: LineMaker, b: LineBreaker, s: Prepared, looks: Looks, mut g: Gaps, bits: (u64, u64), scope: u32) -> (nt.base.Lu, nt.base.Lu) {
+    let zero = nt.base.Lu.zero()
+    let more = zero
+    let last = zero
+    let next = scope.to_u64()
+    let i = bits.0
+    while i < bits.1 {
+        while next < m.columns.len() && (m.columns[next].parent != scope || m.columns[next].first < i) { next += 1 }
+        if next < m.columns.len() && m.columns[next].first == i {
+            let c = m.columns[next]
+            let (width, base, count, row) = (c.width, c.base, c.count, c.row)
+            let item = s.p.items[b.columns[row].at.open.to_u64()]
+            if width == base {
+                let (wider, end) = m.give(b, s, looks, mut g, (i, i + count), next.to_u32() + 1)
+                let now = base.add(wider)
+                more = more.add(width.max(now).sub(width))
+                m.columns[next].base = now
+                m.columns[next].width = width.max(now)
+                m.columns[next].last = end
+                last = end
+            } else {
+                g.way = if item.box.is_none() { .None } else { looks.at(item.look).justify }
+                let room = if item.start < g.end { nt.base.Lu { raw: (g.take_box() >> 10).to_i32() } } else { zero }
+                m.columns[next].before = room
+                m.columns[next].width = width.add(room)
+                more = more.add(room)
+                last = zero
+            }
+            i += count
+            next += 1
+            continue
+        }
+        let bit = m.bits[i]
+        if bit.kind is .Text | .Result | .Blank {
+            let item = s.p.items[bit.item.to_u64()]
+            let was = bit.width
+            g.way = looks.at(item.look).justify
+            m.spread[i] = g
+            last = nt.base.Lu { raw: (m.give_bit(b, s, mut g, i) >> 10).to_i32() }
+            more = more.add(m.bits[i].width.sub(was))
+        }
+        i += 1
+    }
+    (more, last)
+}
+
+/// Aligns all bases and annotations on the line. `edges` has the room of the line when the text goes from edge to edge,
+/// or would if it weren't the last line. Ports ApplyRubyAlign.
+pub fn LineMaker.align_notes(mut m: LineMaker, b: LineBreaker, s: Prepared, looks: Looks, input: Input, edges: Option<(nt.base.Lu, bool)>) {
+    for i in 0..m.columns.len() {
+        let c = b.columns[m.columns[i].row]
+        let at_start = false
+        let at_end = false
+        let room: Option<nt.base.Lu> = .None
+        if edges is .Some((width, is_justified)) && m.columns[i].parent == 0 && !s.p.bidi {
+            at_start = b.text_start(s, c.base.pieces) == b.text_start(s, b.pieces)
+            at_end = is_justified && b.text_end(s, b.pieces) == .Some(c.base.end)
+            if at_start && at_end && m.columns[i].width.raw > m.columns[i].base.raw { room = .Some(width) }
+        }
+        let bits = (m.columns[i].first, m.columns[i].first + m.columns[i].count)
+        let before = m.columns[i].before
+        let look = looks.at(c.look)
+        let space = (room ?? m.columns[i].width.sub(before)).sub(m.columns[i].base.sub(c.base.hang.width))
+        let sides = m.align_sub(b, s, looks, c.base, bits, i.to_u32() + 1, space, look, .Base, .Justify, at_start, at_end)
+        m.columns[i].base_sides = (sides.0.add(before), sides.1)
+        let look = looks.at(c.note_look)
+        let own = input.styles.text_of(look.style)
+        let align = if look.ruby_way.align == .SpaceBetween || look.ruby_way.align == .SpaceAround && own.align is .Start | .Justify { nt.style.TextAlign.Justify } else { align_of(own, !c.note.is_broken) }
+        let space = (room ?? m.columns[i].width.sub(m.columns[i].last).sub(before)).sub(c.note.width.sub(c.note.hang.width))
+        let note = m.columns[i].note.view_of_mut()
+        let all = (0u64, note[0].bits.len())
+        let sides = note[0].align_sub(b, s, looks, c.note, all, 0, space, look, .Note, align, false, false)
+        note[0].align_notes(b, s, looks, input, .None)
+        m.columns[i].note_sides = sides
+    }
+}
+
+priv fn LineMaker.align_sub(
+    mut m: LineMaker, b: LineBreaker, s: Prepared, looks: Looks, line: SubLine, bits: (u64, u64), scope: u32, space: nt.base.Lu, look: Look, way: Spreads
+    align: nt.style.TextAlign, at_start: bool, at_end: bool
+) -> (nt.base.Lu, nt.base.Lu) {
+    let zero = nt.base.Lu.zero()
+    if space.raw <= 0 { return (zero, zero) }
+    let half = nt.base.Lu { raw: space.raw / 2 }
+    let (start, end) = (at_start, at_end)
+    match look.ruby_way.align {
+        .SpaceAround => ()
+        .SpaceBetween => {
+            start = true
+            end = true
+        }
+        .Start => return if b.line_rtl { (space, zero) } else { (zero, space) }
+        .Center => return (half, half)
+    }
+    if align == .Justify {
+        let found = m.spread_out(b, s, looks, line.pieces, line.hyphen, line.hang.end, bits, scope, space, if start && end { .Line } else { way }, look.size)
+        let inset = found ?? half
+        if start && !end { return (zero, if found.is_some() { inset.add(inset) } else { space }) }
+        if !start && end { return (if found.is_some() { inset.add(inset) } else { space }, zero) }
+        return (inset, inset)
+    }
+    match align {
+        .Center | .WebkitCenter => (half, half)
+        .Left | .WebkitLeft => (zero, space)
+        .Right | .WebkitRight => (space, zero)
+        _ => if (align == .End) != b.line_rtl { (space, zero) } else { (zero, space) }
+    }
+}
+
+/// Where the first text or box in `pieces` starts. Ports InflowStartOffset.
+priv fn LineBreaker.text_start(b: LineBreaker, s: Prepared, pieces: [LinePiece]) -> Option<u32> {
+    for p in pieces {
+        if p.column != 0 {
+            let base = b.columns[(p.column - 1).to_u64()].base
+            let found = b.text_start(s, base.pieces)
+            if found.is_some() && found != .Some(base.end) { return found }
+        } else if s.p.items[p.item.to_u64()].len() > 0 && s.p.items[p.item.to_u64()].kind is .Text | .Tab | .NewLine | .BreakHint | .Ignored | .Atomic { return .Some(p.start) }
+    }
+    .None
+}
+
+/// Whether the last text or box in `pieces` ends after they start. One that only had a space may not.
+fn LineBreaker.has_text(b: LineBreaker, s: Prepared, pieces: [LinePiece]) -> bool {
+    if b.text_end(s, pieces) is .Some(end) { end != pieces[0].start } else { false }
+}
+
+/// Where the last one ends, without forced breaks. Ports InflowEndOffsetWithoutForcedBreak.
+fn LineBreaker.text_end(b: LineBreaker, s: Prepared, pieces: [LinePiece]) -> Option<u32> {
+    let i = pieces.len()
+    while i > 0 {
+        i -= 1
+        let p = pieces[i]
+        if p.column != 0 {
+            let base = b.columns[(p.column - 1).to_u64()].base
+            let found = b.text_end(s, base.pieces)
+            if found.is_some() && found != .Some(base.start) { return found }
+        } else if s.p.items[p.item.to_u64()].len() > 0 && s.p.items[p.item.to_u64()].kind is .Text | .Tab | .BreakHint | .Ignored | .Atomic { return .Some(p.end) }
+    }
+    .None
+}
+
+/// Finds where the bases stand once the bits are in visual order. Those of one base stay together.
+fn LineMaker.find_places(mut m: LineMaker) {
+    m.places.clear()
+    if m.columns.is_empty() { return }
+    let place: Vec<u64> = []
+    for i in 0..m.order.len() { place.push(i) }
+    for i in 0..m.order.len() { place[m.order[i].to_u64()] = i }
+    for i in 0..m.columns.len() {
+        let least = m.order.len()
+        for k in m.columns[i].first..m.columns[i].first + m.columns[i].count { least = std.num.min(least, place[k]) }
+        m.columns[i].place = least
+        m.places.push(BasePlace { place: least, count: m.columns[i].count, column: i })
+    }
+    // From left to right, and the outer one first.
+    m.places.sort_by(|a, b| if a.place != b.place { a.place.cmp(b.place) } else if a.count != b.count { b.count.cmp(a.count) } else { a.column.cmp(b.column) })
+}
+
+/// Adds the room at the ends of bases and annotations to what is first and last there. Ports ApplyLeftAndRightExpansion.
+fn LineMaker.widen_ends(mut m: LineMaker) {
+    for i in 0..m.columns.len() {
+        let place = m.columns[i].place
+        let (left, right) = m.columns[i].base_sides
+        m.widen(place, place + m.columns[i].count, left, right)
+        let (left, right) = m.columns[i].note_sides
+        let note = m.columns[i].note.view_of_mut()
+        note[0].widen(0, note[0].order.len(), left, right)
+    }
+}
+
+priv fn LineMaker.widen(mut m: LineMaker, from: u64, to: u64, left: nt.base.Lu, right: nt.base.Lu) {
+    if left.raw == 0 && right.raw == 0 { return }
+    let ends: [u64; 2] = [m.bits.len(); 2]
+    let gaps: [u64; 2] = [m.bits.len(); 2]
+    for i in from..to {
+        let at = m.order[i].to_u64()
+        match m.bits[at].kind {
+            .Text | .Hyphen | .Blank | .Result => {
+                if ends[0] == m.bits.len() { ends[0] = at }
+                ends[1] = at
+            }
+            .Gap => {
+                if gaps[0] == m.bits.len() { gaps[0] = at }
+                gaps[1] = at
+            }
+            // An element with nothing in it is a box of its own.
+            .Mark => if m.boxes[(m.bits[at].owner - 1).to_u64()].is_bare {
+                if ends[0] == m.bits.len() { ends[0] = at }
+                ends[1] = at
+            }
+            _ => ()
+        }
+    }
+    if ends[0] == m.bits.len() { ends = gaps }
+    if ends[0] == m.bits.len() { return }
+    m.bits[ends[0]].before = m.bits[ends[0]].before.add(left)
+    m.bits[ends[1]].after = m.bits[ends[1]].after.add(right)
+}
+
+// Writing
+
+/// Bit `which` comes next, at `x` on the line. If a base starts with it, its annotation stands from there on.
+fn LineMaker.meet_columns(mut m: LineMaker, place: u64, x: nt.base.Lu) {
+    // A base may start with an element that has no box, which isn't written.
+    while m.met < m.places.len() && m.places[m.met].place <= place {
+        let i = m.places[m.met].column
+        m.met += 1
+        // The innermost frame that is around the whole column.
+        let depth = m.frames.len() - 1
+        while depth > 0 && !m.contains(m.frames[depth].row, m.columns[i].owner) { depth -= 1 }
+        m.due.push(Due { column: i, depth, x })
+    }
+}
+
+/// Writes the annotations that go into the innermost open frame.
+fn LineMaker.write_notes(mut m: LineMaker, b: LineBreaker, s: Prepared, mut w: Work, input: Input) needs { nt.text.Shaper } {
+    let depth = m.frames.len() - 1
+    let frame = m.frames[depth]
+    // The others stay, for frames around this one.
+    let left = frame.due
+    for i in frame.due..m.due.len() {
+        let due = m.due[i]
+        if due.depth != depth {
+            m.due[left] = due
+            left += 1
+            continue
+        }
+        let before = m.columns[due.column].before
+        let by = m.columns[due.column].by
+        let note = m.columns[due.column].note.view_of_mut()
+        note[0].start_frames(frame.x.add(frame.by.x).sub(by.x), frame.y.add(frame.by.y).sub(by.y))
+        for k in 0..note[0].boxes.len() { note[0].boxes[k].done = 0 }
+        let _ = note[0].write_bits(b, s, mut w, input, due.x.add(before))
+    }
+    m.due.truncate(left)
+}
+
+/// Leaves the placeholders of the out-of-flow boxes in annotations.
+fn LineMaker.place_absent_notes(mut m: LineMaker, mut w: Work, input: Input, rtl: bool, line: nt.base.Point, block: nt.base.Lu, height: nt.base.Lu) -> bool {
+    let depends = false
+    for i in 0..m.columns.len() { if m.columns[i].note[0].place_absent(mut w, input, rtl, line, block, height) { depends = true } }
+    depends
+}
+
+/// The floats in bases and annotations, in the order of the text.
+pub fn LineMaker.note_floats(m: LineMaker, mut out: Vec<u32>) {
+    for c in m.columns {
+        for bit in c.note[0].bits { if bit.kind == .Float { out.push(bit.item) } }
+        c.note[0].note_floats(mut out)
+    }
+}

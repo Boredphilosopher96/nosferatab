@@ -1,0 +1,588 @@
+/// Ruby in line breaking: bases with an annotation, each like a small line within the line. Ports HandleRuby of
+/// Blink's line_breaker.cc and GetOverhang of ruby_utils.cc (core/layout/inline).
+namespace nt.layout
+
+/// The base of a ruby, or its annotation, after the LineInfo in Blink's InlineItemResultRubyColumn.
+pub struct SubLine {
+    pub pieces: Vec<LinePiece>
+    pub width: nt.base.Lu
+    pub hang: Hang
+    pub hyphen: u64
+    /// Where it starts and ends in the paragraph.
+    pub start: u32
+    pub end_item: u32
+    pub end: u32
+    /// The rest of it is on the next line.
+    pub is_broken: bool
+    pub makes_line: bool
+}
+
+/// A base with its annotation, or as much of them as the line has.
+pub struct RubyColumn {
+    pub base: SubLine
+    pub note: SubLine
+    pub at: RubyBreak
+    /// Looks of the text around, which is that of the `<ruby>`, and of the annotation.
+    pub look: u32
+    pub note_look: u32
+    pub is_under: bool
+    /// Where this column began when a line before has a part of it.
+    pub from: Option<RubyBreak>
+    /// Set when the rest is on the next line.
+    pub to: Option<RubyBreak>
+    /// Row plus one of the column whose base this one is in, or 0.
+    pub parent: u32
+    /// How far the annotation may still hang over what follows, and how far it does over spaces.
+    pending: nt.base.Lu
+    after: nt.base.Lu
+}
+
+@inline pub fn RubyColumn.width(c: RubyColumn) -> nt.base.Lu { c.base.width.max(c.note.width) }
+
+/// Where in a ruby a line ends, after Blink's RubyBreakTokenData. The place in the base is that of the line.
+@derive(Copy, Eq, Show)
+pub struct RubyBreak {
+    /// The items that open the column, end its base, open the annotation and close the column.
+    pub open: u32
+    pub base_end: u32
+    pub note: u32
+    pub close: u32
+    /// Where the annotation goes on.
+    pub item: u32
+    pub byte: u32
+}
+
+/// The line that a base or an annotation is in, while that one is broken.
+priv struct Outer {
+    mode: BreakMode, item: u32, byte: u32, position: nt.base.Lu, indent: nt.base.Lu, trail: Trail, state: BreakState, available: nt.base.Lu, current: u32
+    override_anywhere: bool, splits_phrases: bool, start_item: u32, start_byte: u32, line_start: u64, hyphen: u64, last_line: bool, has_overflow: bool, exact_end: bool
+    forced_break: bool, multi_pass: bool, began_spaces: bool, has_clones: bool, clone_end: nt.base.Lu, planned: Option<BreakAt>, is_sub: bool, is_whole: bool
+    end_item: u32, first_trail: Trail, tab_from: nt.base.Lu, may_hang: bool
+}
+
+/// `a * b / c` as LayoutUnit does it.
+priv fn share(a: nt.base.Lu, b: nt.base.Lu, c: nt.base.Lu) -> nt.base.Lu {
+    if c.raw == 0 { return nt.base.Lu.zero() }
+    let product = std.num.clamp(a.raw.to_i64() * b.raw.to_i64() / 64, std.i32.MIN.to_i64(), std.i32.MAX.to_i64())
+    nt.base.Lu { raw: std.num.clamp(product * 64 / c.raw.to_i64(), std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32() }
+}
+
+/// What is in the column that opens at `open`, if it has an annotation. Ports ParseRubyInInlineItems.
+priv fn parse_ruby(p: Paragraph, open: u32) -> Option<RubyBreak> {
+    let depth: u32 = 0
+    let note = NO_ITEM
+    for i in open + 1..p.items.len().to_u32() {
+        let item = p.items[i.to_u64()]
+        match item.kind {
+            .OpenRuby => depth += 1
+            .CloseRuby => {
+                if depth > 0 {
+                    depth -= 1
+                    continue
+                }
+                if note == NO_ITEM { return .None }
+                return .Some(RubyBreak { open, base_end: note, note, close: i, item: note, byte: p.items[note.to_u64()].start })
+            }
+            .Open => if depth == 0 && item.is_note && note == NO_ITEM { note = i }
+            _ => ()
+        }
+    }
+    .None
+}
+
+/// The column that opens at `open` closes again with nothing in it.
+fn holds_nothing(p: Paragraph, open: u32) -> bool {
+    let i = open.to_u64() + 1
+    while i < p.items.len() && p.items[i].kind == .Gap { i += 1 }
+    i < p.items.len() && p.items[i].kind == .CloseRuby
+}
+
+/// Breaks the items from `item` and `byte` to `end_item` as a line of their own. Without a `limit` it takes all of
+/// them in. Ports CreateSubLineInfo.
+priv fn LineBreaker.sub_line(
+    mut b: LineBreaker, s: Prepared, mut w: Work, input: Input, item: u32, byte: u32, end_item: u32, look: u32
+    mode: BreakMode, limit: Option<nt.base.Lu>, trail: Trail, keeps_spaces: bool
+) -> SubLine needs { nt.text.Shaper } {
+    let zero = nt.base.Lu.zero()
+    let pieces: Vec<LinePiece> = []
+    std.mem.swap(mut b.pieces, mut pieces)
+    let outer = Outer {
+        mode: b.mode, item: b.item, byte: b.byte, position: b.position, indent: b.indent, trail: b.trail, state: b.state
+        available: b.available, current: b.current, override_anywhere: b.override_anywhere, splits_phrases: b.splits_phrases, start_item: b.start_item
+        start_byte: b.start_byte, line_start: b.breaks.start, hyphen: b.hyphen, last_line: b.last_line, has_overflow: b.has_overflow, exact_end: b.exact_end, forced_break: b.forced_break, multi_pass: b.multi_pass
+        began_spaces: b.began_spaces, has_clones: b.has_clones, clone_end: b.clone_end, planned: b.planned, is_sub: b.is_sub, is_whole: b.is_whole, end_item: b.end_item
+        first_trail: b.first_trail, tab_from: b.tab_from, may_hang: b.may_hang
+    }
+    b.mode = mode
+    b.item = item
+    b.byte = byte
+    b.start_item = item
+    b.start_byte = byte
+    b.breaks.start = byte.to_u64()
+    b.tab_from = b.tab_from.add(b.position)
+    b.position = zero
+    b.indent = zero
+    b.available = limit ?? nt.base.Lu { raw: FAR.raw - 1 }
+    b.is_sub = true
+    b.is_whole = limit.is_none()
+    b.end_item = end_item
+    b.first_trail = trail
+    b.may_hang = false
+    b.hyphen = NO_PIECE
+    b.last_line = false
+    b.has_overflow = false
+    // `ruby-align` spreads the text, so its end shows.
+    b.exact_end = true
+    b.forced_break = false
+    b.splits_phrases = false
+    b.has_clones = false
+    b.clone_end = zero
+    b.planned = .None
+    b.set_look(w.inlines.looks, look)
+    b.break_line(s, mut w, input)
+    let hang = Hang { width: zero, end: s.p.text.len().to_u32() }
+    if !keeps_spaces {
+        b.remove_trailing_space(s, mut w, input)
+        b.split_trailing_spaces(s)
+        hang = b.hang(s, w.inlines.looks)
+    }
+    let is_broken = mode == .Content && !b.at_end(s)
+    let out = SubLine {
+        pieces: std.mem.replace(mut b.pieces, []), width: b.position, hang, hyphen: b.hyphen, start: byte, end_item: b.item
+        end: if is_broken { b.byte } else if b.item.to_u64() < s.p.items.len() { s.p.items[b.item.to_u64()].start } else { s.p.text.len().to_u32() }, is_broken, makes_line: false
+    }
+    out.makes_line = out.pieces.len() > 0 && out.pieces[out.pieces.len() - 1].makes_line
+    b.pieces = move pieces
+    b.mode = outer.mode
+    b.item = outer.item
+    b.byte = outer.byte
+    b.position = outer.position
+    b.indent = outer.indent
+    b.trail = outer.trail
+    b.state = outer.state
+    b.available = outer.available
+    b.start_item = outer.start_item
+    b.start_byte = outer.start_byte
+    b.breaks.start = outer.line_start
+    b.hyphen = outer.hyphen
+    b.last_line = outer.last_line
+    b.has_overflow = outer.has_overflow
+    b.exact_end = outer.exact_end
+    b.forced_break = outer.forced_break
+    b.has_clones = outer.has_clones
+    b.clone_end = outer.clone_end
+    b.planned = outer.planned
+    b.is_sub = outer.is_sub
+    b.is_whole = outer.is_whole
+    b.end_item = outer.end_item
+    b.first_trail = outer.first_trail
+    b.tab_from = outer.tab_from
+    b.may_hang = outer.may_hang
+    b.override_anywhere = outer.override_anywhere
+    b.splits_phrases = outer.splits_phrases
+    b.set_look(w.inlines.looks, outer.current)
+    b.multi_pass = outer.multi_pass
+    b.began_spaces = outer.began_spaces
+    out
+}
+
+/// Takes in the column that opens here, or the rest of the one that the last line has the start of. With `retry` it
+/// has to get narrower than that. Answers false when it has no annotation. Ports HandleRuby.
+fn LineBreaker.ruby_column(mut b: LineBreaker, s: Prepared, mut w: Work, input: Input, retry: Option<nt.base.Lu>) -> bool needs { nt.text.Shaper } {
+    let zero = nt.base.Lu.zero()
+    let from = std.mem.replace(mut b.ruby, .None)
+    let (item, byte) = (b.item, b.byte)
+    let at = if from is .Some(v) { v } else {
+        let .Some(v) = parse_ruby(s.p, b.item) else { return false }
+        item += 1
+        byte = s.p.items[v.open.to_u64()].end
+        v
+    }
+    let look = s.p.items[at.open.to_u64()].look
+    let note_look = s.p.items[at.note.to_u64()].look
+    let trail = b.trail
+    let base = b.sub_line(s, mut w, input, item, byte, at.base_end, look, .Max, .None, trail, true)
+    let note = b.sub_line(s, mut w, input, at.item, at.byte, at.close, note_look, .Max, .None, .Leading, false)
+    let size = base.width.max(note.width)
+    let available = zero.max(b.remaining())
+    let is_whole = b.is_sub || !b.wraps || base.width.raw <= 0 || b.keeps_ruby || !b.has_more_glyphs(s, base.pieces, 4) && !b.has_more_glyphs(s, note.pieces, 8)
+    let fits = is_whole
+    if retry.is_none() && !is_whole {
+        let start = b.overhang(s, w.inlines.looks, size, base, note, look, note_look).0
+        fits = size.raw <= available.add(b.start_overhang(s, w.inlines.looks, look, start) ?? zero).raw
+    }
+    let column = RubyColumn { base: move base, note: move note, at, look, note_look, is_under: is_under(w.inlines.looks.at(look), input, s.p.items[at.note.to_u64()].box), from, to: .None, parent: 0, pending: zero, after: zero }
+    if fits {
+        if b.mode == .Content {
+            // What was only measured has nothing to show yet.
+            column.base = b.sub_line(s, mut w, input, item, byte, at.base_end, look, .Content, .None, trail, true)
+            column.note = b.sub_line(s, mut w, input, at.item, at.byte, at.close, note_look, .Content, .None, .Leading, false)
+        }
+        let i = b.add_column(s, w.inlines.looks, move column, size)
+        b.pieces[i].may_break_inside = !is_whole
+        b.position = b.position.add(size)
+        b.go_past(s, at)
+        return true
+    }
+    let whole_base = column.base.width
+    let whole_note = column.note.width
+    let target = if retry is .Some(v) { v.sub(nt.base.Lu { raw: 64 }) } else { share(available, whole_base, size) }
+    // For one pixel less than nothing, Blink doesn't break the base at all.
+    let is_free = retry is .Some(v) && v.raw == 0
+    let mode = b.mode
+    column.base = b.sub_line(s, mut w, input, item, byte, at.base_end, look, mode, if is_free { .None } else { .Some(target) }, trail, false)
+    if column.base.is_broken {
+        let limit = if retry.is_some() { share(whole_note, column.base.width, whole_base) } else { share(available, whole_note, size) }
+        column.note = b.sub_line(s, mut w, input, at.item, at.byte, at.close, note_look, mode, .Some(limit), .Leading, false)
+    } else {
+        // With the whole base goes the whole annotation.
+        column.note = b.sub_line(s, mut w, input, at.item, at.byte, at.close, note_look, if mode == .Min { .Max } else { mode }, .None, .Leading, false)
+    }
+    let anywhere = false
+    for p in column.base.pieces { anywhere = anywhere || p.anywhere }
+    for p in column.note.pieces { anywhere = anywhere || p.anywhere }
+    let is_broken = column.base.is_broken
+    let (next_item, next_byte) = (column.base.end_item, column.base.end)
+    if is_broken { column.to = .Some(RubyBreak { item: column.note.end_item, byte: column.note.end, ..at }) }
+    let width = column.width()
+    let i = b.add_column(s, w.inlines.looks, move column, width)
+    b.pieces[i].may_break_inside = true
+    b.pieces[i].anywhere = b.pieces[i].anywhere || anywhere
+    b.position = b.position.add(width)
+    if !is_broken {
+        b.go_past(s, at)
+        return true
+    }
+    b.item = next_item
+    b.byte = next_byte
+    if retry.is_none() {
+        if b.state == .Continue && !b.fits() { b.overflow(s, mut w, input) }
+        if b.pieces.len() > 0 { b.state = .Done }
+    }
+    true
+}
+
+/// `ruby-position` of the `<ruby>` that an annotation stands in, which has the look `around`. Others go above.
+priv fn is_under(around: Look, input: Input, note: BoxId) -> bool {
+    let parent = input.boxes.get(note).parent
+    if parent.is_none() { return false }
+    nt.style.ruby_part(input.styles, input.boxes.get(parent).style) == .Ruby && around.ruby_way.is_under
+}
+
+/// Continues with the item that closes a column.
+fn LineBreaker.go_past(mut b: LineBreaker, s: Prepared, at: RubyBreak) {
+    b.item = at.close
+    b.byte = s.p.items[at.close.to_u64()].start
+}
+
+/// The next line starts within a column when this one ends in it.
+fn LineBreaker.note_ruby_end(mut b: LineBreaker) {
+    b.ruby = if b.pieces.len() > 0 && b.pieces[b.pieces.len() - 1].column != 0 { b.columns[(b.pieces[b.pieces.len() - 1].column - 1).to_u64()].to } else { .None }
+}
+fn LineBreaker.ends_in_ruby(b: LineBreaker) -> bool {
+    let n = b.pieces.len()
+    n > 0 && b.pieces[n - 1].column != 0 && b.columns[(b.pieces[n - 1].column - 1).to_u64()].to.is_some()
+}
+
+/// Whether `pieces` show more than `limit` glyphs. Ports GlyphCountIsGreaterThan.
+priv fn LineBreaker.has_more_glyphs(b: LineBreaker, s: Prepared, pieces: [LinePiece], limit: u64) -> bool { b.count_glyphs(s, pieces, limit) > limit }
+
+/// Some annotation is wider than its base.
+fn LineBreaker.has_wide_note(b: LineBreaker) -> bool {
+    for c in b.columns { if c.base.width.raw < c.width().raw { return true } }
+    false
+}
+
+/// Stops counting past `limit`.
+priv fn LineBreaker.count_glyphs(b: LineBreaker, s: Prepared, pieces: [LinePiece], limit: u64) -> u64 {
+    let count: u64 = 0
+    for p in pieces {
+        if count > limit { return count }
+        if p.column != 0 {
+            count += b.count_glyphs(s, b.columns[(p.column - 1).to_u64()].base.pieces, limit)
+            continue
+        }
+        match s.p.items[p.item.to_u64()].kind {
+            .Text => {
+                let r = run_at(s.runs, p.start)
+                while r < s.runs.len() && s.runs[r].start < p.end && count <= limit {
+                    let run = s.runs[r]
+                    let (lo, hi) = glyph_range(s.clusters, run, std.num.max(run.start, p.start), std.num.min(run.end, p.end))
+                    count += hi - lo
+                    r += 1
+                }
+            }
+            .Tab => count += p.len().to_u64()
+            .Atomic => if b.root_mode == .Content { count += 1 }
+            _ => ()
+        }
+    }
+    count
+}
+
+/// Adds the piece for a column. Ports AddRubyColumnResult.
+priv fn LineBreaker.add_column(mut b: LineBreaker, s: Prepared, looks: Looks, move c: RubyColumn, size: nt.base.Lu) -> u64 needs { nt.text.Shaper } {
+    let zero = nt.base.Lu.zero()
+    let row = b.columns.len().to_u32() + 1
+    let look = c.look
+    let (over, end) = b.overhang(s, looks, size, c.base, c.note, look, c.note_look)
+    let start = if c.base.width.raw < size.raw { b.start_overhang(s, looks, look, over) } else { Option<nt.base.Lu>.None }
+    let can_break = b.wraps && (c.base.is_broken || b.break_after_ruby(s, c))
+    let waits = c.base.pieces.len() > 0 && c.base.pieces[c.base.pieces.len() - 1].waits || c.note.pieces.len() > 0 && c.note.pieces[c.note.pieces.len() - 1].waits
+    let from = b.item
+    b.item = c.at.open
+    let i = b.add(c.note.end)
+    b.item = from
+    b.pieces[i].column = row
+    b.pieces[i].width = size
+    b.pieces[i].makes_line = true
+    b.pieces[i].waits = b.pieces[i].waits || waits
+    b.pieces[i].can_break_after = can_break
+    if c.base.width.raw < size.raw {
+        if end.raw > 0 {
+            c.pending = end
+            b.may_hang = true
+        }
+        if start is .Some(v) && c.base.pieces.len() > 0 {
+            c.base.pieces[0].margin.left = zero.sub(v)
+            b.position = b.position.sub(v)
+        }
+    }
+    for p in c.base.pieces { if p.column != 0 { b.columns[(p.column - 1).to_u64()].parent = row } }
+    b.columns.push(move c)
+    b.trail = .Unknown
+    i
+}
+
+/// Puts a shorter `piece` in the base of `column` and tells the bases around it.
+fn LineBreaker.shorten_base(mut b: LineBreaker, column: u32, at: u64, piece: LinePiece) {
+    let row = column
+    let i = at
+    let new = piece
+    while row != 0 {
+        let c = (row - 1).to_u64()
+        b.columns[c].base.pieces[i] = new
+        let sum = nt.base.Lu.zero()
+        for p in b.columns[c].base.pieces { sum = sum.add(p.width) }
+        b.columns[c].base.width = sum
+        let width = b.columns[c].width()
+        let parent = b.columns[c].parent
+        // It is the last one with something in it, so it is found from the end.
+        let pieces = if parent == 0 { b.pieces.view_of() } else { b.columns[(parent - 1).to_u64()].base.pieces.view_of() }
+        i = pieces.len() - 1
+        while i > 0 && pieces[i].column != row { i -= 1 }
+        new = pieces[i]
+        new.width = width
+        row = parent
+    }
+    b.pieces[i] = new
+    b.position = b.width_sum()
+}
+
+// Overhang
+
+/// How far an annotation that is wider than its base may hang over the text before and after. Ports GetOverhang.
+priv fn LineBreaker.overhang(
+    b: LineBreaker, s: Prepared, looks: Looks, size: nt.base.Lu, base: SubLine, note: SubLine, look: u32, note_look: u32
+) -> (nt.base.Lu, nt.base.Lu) {
+    let zero = nt.base.Lu.zero()
+    let way = looks.at(look).ruby_way
+    if way.align == .SpaceBetween || note.width != size { return (zero, zero) }
+    // Blink divides whole pixels.
+    let half = nt.base.Lu.from_px(whole_size(looks.at(note_look).size) / 2)
+    let space = size.sub(base.width)
+    if half.raw == 0 || space.raw <= 0 { return (zero, zero) }
+    let inset = b.base_inset(s, looks, base, space)
+    if !way.spaces {
+        if way.align == .Start { return (zero, space.min(half)) }
+        let .Some(v) = inset else { return (zero, zero) }
+        return (v.min(half), v.min(half))
+    }
+    let .Some(v) = inset else { return (zero, zero) }
+    if b.pieces.is_empty() { return (zero, if way.align == .Start { space.min(half) } else { v }) }
+    if way.align == .Start { return (zero, space.min(v.add(v))) }
+    let (room, sum) = b.spaces_before(s, looks)
+    (v.min(room).min(sum.sub(b.taken_before(s))), v)
+}
+
+@inline fn whole_size(size: f32) -> i32 { (size.to_f64() + 0.5).floor().to_i32() }
+
+/// Half the room that a shorter base gets at each of its ends. Ports ComputeRubyBaseInset.
+priv fn LineBreaker.base_inset(b: LineBreaker, s: Prepared, looks: Looks, base: SubLine, space: nt.base.Lu) -> Option<nt.base.Lu> {
+    if !base.makes_line || space.raw <= 0 || !b.has_text(s, base.pieces) { return .None }
+    let count = b.count_gaps(s, looks, base.pieces, base.hyphen, base.hang.end)
+    if count == 0 { return .Some(nt.base.Lu { raw: space.raw / 2 }) }
+    .Some(nt.base.Lu { raw: (space.raw.to_i64() / (count + 1).to_i64()).to_i32() / 2 })
+}
+
+/// The last piece that isn't the start or end of an element.
+priv fn LineBreaker.piece_before(b: LineBreaker, s: Prepared) -> u64 {
+    let i = b.pieces.len() - 1
+    while i > 0 && s.p.items[b.pieces[i].item.to_u64()].kind is .Open | .Close { i -= 1 }
+    i
+}
+
+/// The width of the spaces at the end of the line so far, and of the pieces they are in.
+priv fn LineBreaker.spaces_before(b: LineBreaker, s: Prepared, looks: Looks) -> (nt.base.Lu, nt.base.Lu) {
+    let text: view str = s.p.text
+    let spaces = nt.base.Lu.zero()
+    let sum = nt.base.Lu.zero()
+    let i = b.piece_before(s) + 1
+    while i > 0 {
+        i -= 1
+        let piece = b.pieces[i]
+        sum = sum.add(piece.width)
+        match s.p.items[piece.item.to_u64()].kind {
+            .Tab | .BreakHint | .Ignored => spaces = spaces.add(piece.width)
+            .Text => {
+                let start = piece.end
+                while start > piece.start {
+                    let at = start - 1
+                    while at > piece.start && !text.is_char_boundary(at.to_u64()) { at -= 1 }
+                    if !is_space_separator(std.text.decode_char(text, at.to_u64()).c) { break }
+                    start = at
+                }
+                if start == piece.end { break }
+                if start > piece.start {
+                    spaces = spaces.add(nt.base.Lu { raw: (s.fixed(start, piece.end) >> 10).to_i32() })
+                    break
+                }
+                spaces = spaces.add(piece.width)
+            }
+            _ => break
+        }
+    }
+    (spaces, sum)
+}
+
+/// How far the annotation before hangs over the same spaces.
+priv fn LineBreaker.taken_before(b: LineBreaker, s: Prepared) -> nt.base.Lu {
+    if b.last_column(s) is .Some((i, _)) { b.columns[(b.pieces[i].column - 1).to_u64()].after } else { nt.base.Lu.zero() }
+}
+
+/// The last column of the line with only text after it, and whether there is any. Ports FindPreviousRubyIndex.
+priv fn LineBreaker.last_column(b: LineBreaker, s: Prepared) -> Option<(u64, bool)> {
+    let has_text = false
+    let i = b.pieces.len()
+    while i > 0 {
+        i -= 1
+        if b.pieces[i].column != 0 { return .Some((i, has_text)) }
+        match s.p.items[b.pieces[i].item.to_u64()].kind {
+            .Open | .Close | .OpenRuby | .CloseRuby | .Gap => ()
+            .Text | .Tab | .NewLine | .BreakHint | .Ignored => has_text = true
+            _ => return .None
+        }
+    }
+    .None
+}
+
+/// The characters of the category Zs.
+priv fn is_space_separator(c: u32) -> bool {
+    c == 0x20 || c == 0xa0 || c == 0x1680 || c >= 0x2000 && c <= 0x200a || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+/// How far an annotation really hangs over what is before it, or None. Ports CanApplyStartOverhang.
+priv fn LineBreaker.start_overhang(b: LineBreaker, s: Prepared, looks: Looks, look: u32, by: nt.base.Lu) -> Option<nt.base.Lu> {
+    if by.raw <= 0 || b.pieces.is_empty() { return .None }
+    let piece = b.pieces[b.piece_before(s)]
+    let item = s.p.items[piece.item.to_u64()]
+    let own = looks.at(look)
+    if own.ruby_way.spaces && item.kind is .Tab | .NewLine | .BreakHint | .Ignored { return .Some(by) }
+    if item.kind != .Text || looks.at(item.look).size > own.size { return .None }
+    if own.ruby_way.spaces {
+        let text: view str = s.p.text
+        let at = piece.end
+        while at > piece.start {
+            at -= 1
+            if text.is_char_boundary(at.to_u64()) { break }
+        }
+        return if at < piece.end && is_space_separator(std.text.decode_char(text, at.to_u64()).c) { .Some(by) } else { .None }
+    }
+    .Some(by.min(nt.base.Lu { raw: piece.width.raw / 2 }))
+}
+
+/// Lets the annotation before `item` hang over it. Returns by how much the line gets shorter. Ports
+/// CommitPendingEndOverhang.
+fn LineBreaker.end_overhang(mut b: LineBreaker, s: Prepared, looks: Looks, item: InlineItem) -> nt.base.Lu {
+    let zero = nt.base.Lu.zero()
+    let .Some((at, has_text)) = b.last_column(s) else { return zero }
+    let row = (b.pieces[at].column - 1).to_u64()
+    let pending = b.columns[row].pending
+    if pending.raw <= 0 { return zero }
+    let own = looks.at(b.columns[row].look)
+    if !own.ruby_way.spaces && (has_text || item.kind == .Tab) || own.size < looks.at(item.look).size { return zero }
+    let width = if item.kind == .Tab { b.tabs_width(looks, item, item.start, item.end) } else { nt.base.Lu { raw: (s.fixed(item.start, item.end) >> 10).to_i32() } }
+    let by = zero
+    let left = zero
+    if !own.ruby_way.spaces {
+        by = pending.min(nt.base.Lu { raw: width.raw / 2 })
+    } else {
+        let end = item.start
+        while item.kind == .Text && end < item.end {
+            let c = std.text.decode_char(s.p.text, end.to_u64())
+            if !is_space_separator(c.c) { break }
+            end += c.len.to_u32()
+        }
+        if item.kind == .Tab || end == item.end {
+            by = pending.min(width)
+            left = pending.sub(by)
+        } else { by = pending.min(nt.base.Lu { raw: (s.fixed(item.start, end) >> 10).to_i32() }) }
+        b.columns[row].after = b.columns[row].after.add(by)
+    }
+    b.columns[row].pending = left
+    let last = b.columns[row].base.pieces.len()
+    if last > 0 { b.columns[row].base.pieces[last - 1].margin.right = b.columns[row].base.pieces[last - 1].margin.right.sub(by) }
+    by
+}
+
+// Break opportunities. The marks that isolate a column are not there for them.
+
+/// How much of the text around a place decides whether a line may end there.
+priv const NEAR: u64 = 256
+
+/// Where the text goes on after items that are empty or isolate columns, from item `first` on. Ports
+/// IgnorableBidiControlLength.
+priv fn LineBreaker.after_marks(b: LineBreaker, s: Prepared, first: u64) -> u32 {
+    let i = first
+    while i < s.p.items.len() && i < b.end_item.to_u64() {
+        let item = s.p.items[i]
+        if item.len() > 0 && item.kind != .OpenRuby && item.kind != .CloseRuby { return item.start }
+        i += 1
+    }
+    if i < s.p.items.len() { s.p.items[i].start } else { s.p.text.len().to_u32() }
+}
+
+/// Whether a line may end between `start..end` and what comes from `next` on, as if they met.
+priv fn LineBreaker.breaks_between(b: LineBreaker, text: view str, start: u32, end: u32, next: u32) -> bool needs { nt.text.Shaper } {
+    // A line may always end where the text does.
+    if next.to_u64() >= text.len() { return true }
+    if end <= start { return false }
+    let from = if (end - start).to_u64() > NEAR { end.to_u64() - NEAR } else { start.to_u64() }
+    while !text.is_char_boundary(from) { from += 1 }
+    let to = std.num.min(text.len(), next.to_u64() + NEAR)
+    while !text.is_char_boundary(to) { to += 1 }
+    let joined = "${text[from..end.to_u64()]}${text[next.to_u64()..to]}"
+    let breaks = nt.text.LineBreaks.new(b.breaks.locale())
+    breaks.can_break(joined, end.to_u64() - from, b.rule)
+}
+
+/// Whether a line may end after text that a column follows, or None when none does.
+fn LineBreaker.break_before_ruby(mut b: LineBreaker, s: Prepared, item: InlineItem) -> Option<bool> needs { nt.text.Shaper } {
+    let lo: u64 = 0
+    let hi = s.p.items.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if s.p.items[mid].start < item.end { lo = mid + 1 } else { hi = mid }
+    }
+    let next = b.after_marks(s, lo)
+    if next == item.end { return .None }
+    let text: view str = s.p.text
+    let e = item.end.to_u64()
+    if text.byte(e) == 0xE2 && text.byte(e + 1) == 0x81 && text.byte(e + 2) == 0xA9 { return .Some(b.breakable(s, next)) }
+    .Some(b.breaks_between(text, std.num.min(b.breaks.start.to_u32(), item.end), item.end, next))
+}
+
+/// Ports CanBreakAfterRubyColumn.
+priv fn LineBreaker.break_after_ruby(b: LineBreaker, s: Prepared, c: RubyColumn) -> bool needs { nt.text.Shaper } {
+    b.breaks_between(s.p.text, c.base.start, c.base.end, b.after_marks(s, c.at.close.to_u64() + 1))
+}
