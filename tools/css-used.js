@@ -1,8 +1,7 @@
 // Asks Chromium for used values, which need layout, and writes engine/page/used_table.blood.
 // Needs Playwright with Chromium.
-// CHROMIUM is the path of the pinned one, which harness.mjs fetch downloads.
 //   node tools/css-used.js
-const { chromium } = require("playwright");
+const { launch } = require('./pinned.js');
 const fs = require("fs");
 
 const sides = ["width", "height", "inline-size", "block-size", "margin", "margin-inline", "margin-block", "margin-inline-start",
@@ -73,7 +72,7 @@ const cases = [
 ].map(([box, more]) => [box, "width: 10px; height: 5px", more, tracks]));
 
 (async () => {
-  const browser = await chromium.launch(process.env.CHROMIUM ? { executablePath: process.env.CHROMIUM } : {});
+  const browser = await launch();
   const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
   let out = "", count = 0;
   for (const [box, own, more, names] of cases) {
