@@ -105,7 +105,7 @@ static int is_curls(const char *name) {
 }
 
 int nt_http_takes(job *j) {
-  if (j->flags & NT_NET_STREAM || !strcmp(j->method, "CONNECT") || strncmp(j->url, "http://", 7)) return 0;
+  if (*j->proxy || j->flags & NT_NET_STREAM || !strcmp(j->method, "CONNECT") || strncmp(j->url, "http://", 7)) return 0;
   const char *at = j->url + 7;
   size_t len = strcspn(at, "/?#");
   if (!len || len >= HOST_MAX) return 0;

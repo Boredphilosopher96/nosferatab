@@ -43,6 +43,11 @@ typedef struct job {
   struct curl_slist *list; /* The headers, for curl. */
   buffer headers; /* Name, 0, value, 0, and so on. Checked. */
   char *url, *method;
+  char *proxy; /* May be empty. */
+  /* Of a tunnel through it: how far it is, the status of the proxy's last answer, and its challenge. */
+  enum { UNKNOWN_WAY, IN_TUNNEL, NO_TUNNEL } way;
+  uint32_t proxy_status;
+  char *challenge;
   uint8_t *body;
   size_t body_len;
   buffer head, reason;

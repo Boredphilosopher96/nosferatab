@@ -82,6 +82,8 @@ static void job_free(job *j) {
   free(j->headers.data);
   free(j->url);
   free(j->method);
+  free(j->proxy);
+  free(j->challenge);
   free(j->body);
   free(j->head.data);
   free(j->reason.data);
@@ -280,8 +282,32 @@ void nt_header_line(job *j, const char *line, size_t len) {
   e->e.http = (uint32_t)http;
 }
 
+/* Whether the line is part of what a proxy says about a tunnel, and not of the server's answer. */
+static int is_from_proxy(job *j, const char *line, size_t len) {
+  if (!*j->proxy || j->way == NO_TUNNEL) return 0;
+  if (j->way == UNKNOWN_WAY) {
+    /* An old connection has its tunnel already. */
+    long fresh = 0;
+    curl.easy_getinfo(j->curl, CURLINFO_NUM_CONNECTS, &fresh);
+    int has_tunnel = !strncasecmp(j->proxy, "http", 4) && (!strncasecmp(j->url, "https:", 6) || j->flags & NT_NET_STREAM);
+    j->way = has_tunnel && fresh ? IN_TUNNEL : NO_TUNNEL;
+    if (j->way == NO_TUNNEL) return 0;
+  }
+  const char *name = "Proxy-Authenticate:";
+  size_t own = strlen(name);
+  if (len > 12 && !strncasecmp(line, "HTTP/", 5)) {
+    const char *space = memchr(line, ' ', len);
+    j->proxy_status = 0;
+    for (size_t i = 1; space && i < 4 && space + i < line + len && space[i] >= '0' && space[i] <= '9'; i++) j->proxy_status = j->proxy_status * 10 + (uint32_t)(space[i] - '0');
+  } else if (len > own && !strncasecmp(line, name, own) && !j->challenge) {
+    for (line += own, len -= own; len && (line[len - 1] == '\r' || line[len - 1] == '\n'); len--) {}
+    j->challenge = text((const uint8_t *)line, len);
+  } else if (len <= 2 && j->proxy_status / 100 == 2) j->way = NO_TUNNEL;
+  return 1;
+}
+
 static size_t on_header(char *line, size_t size, size_t n, void *user) {
-  nt_header_line(user, line, size * n);
+  if (!is_from_proxy(user, line, size * n)) nt_header_line(user, line, size * n);
   return size * n;
 }
 
@@ -290,6 +316,11 @@ static size_t on_header(char *line, size_t size, size_t n, void *user) {
 /* The names that Chromium reports, which tests and agents know. */
 static const char *failure_name(job *j, CURLcode code) {
   long os = 0;
+  if (*j->proxy) {
+    if (j->proxy_status == 407) return j->challenge ? "net::ERR_PROXY_AUTH_REQUESTED" : "net::ERR_PROXY_AUTH_UNSUPPORTED";
+    if (j->proxy_status && j->proxy_status / 100 != 2) return "net::ERR_TUNNEL_CONNECTION_FAILED";
+    if (code == CURLE_COULDNT_CONNECT) return "net::ERR_PROXY_CONNECTION_FAILED";
+  }
   switch (code) {
     case CURLE_COULDNT_RESOLVE_HOST: return "net::ERR_NAME_NOT_RESOLVED";
     case CURLE_COULDNT_RESOLVE_PROXY:
@@ -352,7 +383,11 @@ void nt_fail(job *j, const char *name, const char *detail) {
 static void finish(job *j, CURLcode code) {
   curl_off_t received = 0;
   curl.easy_getinfo(j->curl, CURLINFO_SIZE_DOWNLOAD_T, &received);
-  if (code != CURLE_OK) nt_fail(j, failure_name(j, code), j->detail[0] ? j->detail : curl.easy_strerror(code));
+  if (code != CURLE_OK) {
+    const char *name = failure_name(j, code), *detail = j->detail[0] ? j->detail : curl.easy_strerror(code);
+    if (!strcmp(name, "net::ERR_PROXY_AUTH_REQUESTED")) detail = j->challenge;
+    nt_fail(j, name, detail);
+  }
   else if (j->answered || j->is_open) nt_done(j, (uint64_t)received);
   else nt_fail(j, "net::ERR_EMPTY_RESPONSE", "");
 }
@@ -516,7 +551,11 @@ void nt_begin_curl(job *j) {
   SET(CURLOPT_SSL_VERIFYPEER, trusting ? 0L : 1L);
   SET(CURLOPT_SSL_VERIFYHOST, trusting ? 0L : 2L);
   if (net->ca_file) SET(CURLOPT_CAINFO, net->ca_file);
-  if (is_loopback(j->url)) SET(CURLOPT_PROXY, "");
+  if (*j->proxy) {
+    SET(CURLOPT_PROXY, j->proxy);
+    /* The engine has decided already, and the environment has no say. */
+    SET(CURLOPT_NOPROXY, "");
+  } else if (is_loopback(j->url)) SET(CURLOPT_PROXY, "");
   SET(CURLOPT_SSLVERSION, (long)CURL_SSLVERSION_TLSv1_2);
   SET(CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_2TLS);
   /* One HTTP/2 connection carries all requests to a server, so wait to see whether it does. The
@@ -524,7 +563,7 @@ void nt_begin_curl(job *j) {
    * is no HTTP/2, and waiting would only put a slow answer in the way of all others. */
   SET(CURLOPT_PIPEWAIT, net->streams || !strncasecmp(j->url, "http:", 5) ? 0L : 1L);
   SET(CURLOPT_ACCEPT_ENCODING, "");
-  SET(CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L);
+  SET(CURLOPT_SUPPRESS_CONNECT_HEADERS, *j->proxy ? 0L : 1L);
   SET(CURLOPT_CONNECTTIMEOUT, 60L);
   SET(CURLOPT_BUFFERSIZE, (long)SCRATCH);
   SET(CURLOPT_WRITEFUNCTION, on_body);
@@ -766,7 +805,8 @@ static int are_headers(const uint8_t *at, size_t len) {
 }
 
 void nt_net_start(nt_net *net, uint64_t key, const uint8_t *method, size_t method_len, const uint8_t *url, size_t url_len,
-                  const uint8_t *headers, size_t headers_len, const uint8_t *body, size_t body_len, uint32_t flags) {
+                  const uint8_t *headers, size_t headers_len, const uint8_t *body, size_t body_len,
+                  const uint8_t *proxy, size_t proxy_len, uint32_t flags) {
   job *j = nt_need(calloc(1, sizeof *j));
   const char *wrong = NULL, *name = "net::ERR_INVALID_ARGUMENT";
   j->net = net;
@@ -774,6 +814,7 @@ void nt_net_start(nt_net *net, uint64_t key, const uint8_t *method, size_t metho
   j->flags = flags;
   j->method = text(method, method_len);
   j->url = text(url, url_len);
+  j->proxy = text(proxy, proxy_len);
   j->body = (uint8_t *)text(body, body_len);
   j->body_len = body_len;
   j->started = nt_now();
@@ -782,6 +823,7 @@ void nt_net_start(nt_net *net, uint64_t key, const uint8_t *method, size_t metho
     name = "net::ERR_INSUFFICIENT_RESOURCES";
   } else if (!is_token(method, method_len)) wrong = "bad method";
   else if (url_len && memchr(url, 0, url_len)) wrong = "bad URL";
+  else if (proxy_len && memchr(proxy, 0, proxy_len)) wrong = "bad proxy";
   else if (!are_headers(headers, headers_len)) wrong = "bad header";
   else nt_push(&j->headers, headers, headers_len);
   pthread_mutex_lock(&net->lock);

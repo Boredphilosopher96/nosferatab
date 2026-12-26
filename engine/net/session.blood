@@ -91,6 +91,8 @@ priv struct Load {
     /// The password in the address, or that of the driver, has had its chance.
     spent_address: bool
     spent_given: bool
+    /// What the current request went through.
+    proxy: str
 }
 
 /// What `URL.createObjectURL` made an address for.
@@ -149,6 +151,7 @@ pub struct Context {
     priv permits: Vec<Permit>
     /// `ignoreHTTPSErrors`.
     pub any_certificate: bool
+    pub proxy: Proxy
 }
 
 /// What a preflight allowed, for as long as its server said.
@@ -204,7 +207,7 @@ pub fn Session.new() -> Session {
     }
 }
 
-priv fn new_context(id: u32) -> Context { Context { id, cookies: Jar.new(), cache: Cache.new(), logins: Logins.new(), permits: [], any_certificate: false } }
+priv fn new_context(id: u32) -> Context { Context { id, cookies: Jar.new(), cache: Cache.new(), logins: Logins.new(), permits: [], any_certificate: false, proxy: Proxy.none() } }
 
 /// Makes a browser context if there is none with this number, for example to give it cookies before it
 /// has pages.
@@ -269,7 +272,7 @@ pub fn Session.start_for(mut s: Session, move ask: Ask, reader: u32) -> RequestI
     s.loads.push(Load {
         id, ask: move ask, url: move url, wire_url: .None, wire_headers: .None, state: .New, after: .None, head: .None, body: [], redirects: 0
         strayed: false, next: .None, preflighted: false, timing: Timing.none(), head_size: 0, received: 0, started: -1.0, blob: move blob
-        sent: [], stale: .None, cached: false, keeps: false, checks: false, copy: [], login: .None, again: false, login_rounds: 0, held: [], released: false, offered: .None, declined: false, spent_address: false, spent_given: false, is_file
+        sent: [], stale: .None, cached: false, keeps: false, checks: false, copy: [], login: .None, again: false, login_rounds: 0, held: [], released: false, offered: .None, declined: false, spent_address: false, spent_given: false, proxy: "", is_file
     })
     id
 }
@@ -622,15 +625,53 @@ priv const MAX_HELD: u64 = 10_000
 
 /// Whether a 401 waits for what the driver says.
 priv fn asks_driver(mut s: Session, i: u64, headers: [Header]) -> bool {
-    if s.loads[i].declined || !s.tells(i) || !may_log_in(s, i) { return false }
-    let is_wanted = match s.settings_of(s.loads[i].ask.owner) { .Some(x) => x.asks_login, .None => false }
-    if !is_wanted { return false }
-    let .Some(c) = best_challenge(headers) else { return false }
+    if !hears_of_logins(s, i) || !may_log_in(s, i) { return false }
+    let .Some(c) = best_challenge(headers, "www-authenticate") else { return false }
     s.notes.push(.LoginAsked {
         id: s.loads[i].id, owner: s.loads[i].ask.owner, url: shown_url(s, i), method: s.loads[i].ask.method.clone(), headers: s.loads[i].ask.headers.clone()
-        purpose: s.loads[i].ask.purpose, origin: address(s.loads[i]).origin(), scheme: if c.is_digest { "digest" } else { "basic" }, realm: c.realm.clone()
+        purpose: s.loads[i].ask.purpose, origin: address(s.loads[i]).origin(), scheme: if c.is_digest { "digest" } else { "basic" }, realm: c.realm.clone(), by_proxy: false
     })
     true
+}
+
+priv fn hears_of_logins(s: Session, i: u64) -> bool {
+    !s.loads[i].declined && s.tells(i) && match s.settings_of(s.loads[i].ask.owner) { .Some(x) => x.asks_login, .None => false }
+}
+
+/// What the network calls a proxy that has said 407 before it was told of a request. The detail is its
+/// challenge.
+priv const PROXY_WANTS_LOGIN: str = "net::ERR_PROXY_AUTH_REQUESTED"
+
+priv enum Passage { Again, Asked, Refused }
+
+/// Finds an answer to a 407 of the proxy.
+priv fn pass_proxy(mut s: Session, i: u64, headers: [Header]) -> Passage {
+    let k = s.place(s.loads[i].ask.owner)
+    s.loads[i].login_rounds += 1
+    if s.loads[i].login_rounds > MAX_LOGIN_ROUNDS { return .Refused }
+    if std.mem.take(mut s.loads[i].offered) is .Some(login) {
+        s.contexts[k].proxy.login = .Some(login)
+        return .Again
+    }
+    // Another request has found the password meanwhile.
+    if s.contexts[k].proxy.address(address(s.loads[i])) != s.loads[i].proxy { return .Again }
+    if !hears_of_logins(s, i) { return .Refused }
+    let .Some(c) = best_challenge(headers, "proxy-authenticate") else { return .Refused }
+    // Curl is only told of a name and a password, which go as Basic.
+    if c.is_digest { return .Refused }
+    let origin = s.contexts[k].proxy.toward(address(s.loads[i]))
+    s.notes.push(.LoginAsked {
+        id: s.loads[i].id, owner: s.loads[i].ask.owner, url: shown_url(s, i), method: s.loads[i].ask.method.clone(), headers: s.loads[i].ask.headers.clone()
+        purpose: s.loads[i].ask.purpose, origin, scheme: "basic", realm: c.realm.clone(), by_proxy: true
+    })
+    .Asked
+}
+
+/// Where the context of a load is, for a request that goes out now.
+priv fn choose_proxy(mut s: Session, i: u64) -> u64 {
+    let k = s.place(s.loads[i].ask.owner)
+    s.loads[i].proxy = s.contexts[k].proxy.address(address(s.loads[i]))
+    k
 }
 
 // The way of a request
@@ -766,7 +807,8 @@ priv fn send(mut s: Session, i: u64) needs { Fetcher, std.sys.Fs } {
         let names = unsafe_headers(s.loads[i].ask)
         if !names.is_empty() { ask.push(Header { name: "Access-Control-Request-Headers", value: std.text.join(names, ",") }) }
         let goal = without_password(address(s.loads[i]))
-        Fetcher.start(Request { id, url: goal, method: "OPTIONS", headers: move ask, body: [], any_certificate: s.contexts[s.place(s.loads[i].ask.owner)].any_certificate, stream: false })
+        let k = choose_proxy(mut s, i)
+        Fetcher.start(Request { id, url: goal, method: "OPTIONS", headers: move ask, body: [], any_certificate: s.contexts[k].any_certificate, stream: false, proxy: s.loads[i].proxy.clone() })
         return
     }
     let cookies = cookies_for(s, i)
@@ -790,7 +832,8 @@ priv fn send(mut s: Session, i: u64) needs { Fetcher, std.sys.Fs } {
     }
     s.loads[i].state = .Sent
     let to = without_password(address(s.loads[i]))
-    Fetcher.start(Request { id, url: move to, method: s.loads[i].ask.method.clone(), headers: move headers, body: s.loads[i].ask.body.clone(), any_certificate: s.contexts[s.place(s.loads[i].ask.owner)].any_certificate, stream: false })
+    let k = choose_proxy(mut s, i)
+    Fetcher.start(Request { id, url: move to, method: s.loads[i].ask.method.clone(), headers: move headers, body: s.loads[i].ask.body.clone(), any_certificate: s.contexts[k].any_certificate, stream: false, proxy: s.loads[i].proxy.clone() })
 }
 
 /// Where a request goes, without what must stay secret.
@@ -825,6 +868,19 @@ priv fn take_event(mut s: Session, move e: Event) needs { Fetcher } {
                     refuse_cors(mut s, i, problem)
                 } else { permit(mut s, i, headers) }
                 return
+            }
+            if status == 407 && s.loads[i].state == .Sent && !s.loads[i].proxy.is_empty() {
+                match pass_proxy(mut s, i, headers) {
+                    .Again => {
+                        s.loads[i].again = true
+                        return
+                    }
+                    .Asked => {
+                        s.loads[i].held.push(.Response { id, status, reason, http, remote, headers, size, timing })
+                        return
+                    }
+                    .Refused => {}
+                }
             }
             if status == 401 && log_in(mut s, i, headers) {
                 keep_cookies(mut s, i, headers)
@@ -913,6 +969,15 @@ priv fn take_event(mut s: Session, move e: Event) needs { Fetcher } {
         .Failed { id, reason, detail } => {
             let .Some(i) = s.find(id) else { return }
             if s.loads[i].state == .Ready { return }
+            // The way to a server behind TLS begins with a word to the proxy alone, whose no is no answer.
+            if reason == PROXY_WANTS_LOGIN {
+                match if s.loads[i].state == .Sent { pass_proxy(mut s, i, [Header { name: "Proxy-Authenticate", value: detail.clone() }]) } else { Passage.Refused } {
+                    .Again => { s.loads[i].state = .Ready }
+                    .Asked => { s.loads[i].held.push(.Failed { id, reason, detail }) }
+                    .Refused => { give_up(mut s, i, "net::ERR_TUNNEL_CONNECTION_FAILED", "the proxy wants a password") }
+                }
+                return
+            }
             give_up(mut s, i, move reason, detail)
         }
     }

@@ -1,3 +1,5 @@
+import http from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { test, expect } from '@playwright/test'
 
 test.describe('signed out', () => {
@@ -76,4 +78,25 @@ test('going back brings the state of the page', async ({ page }) => {
   expect(await page.evaluate(() => history.state)).toEqual({ step: 2 })
   await page.goForward()
   await expect(page).toHaveURL('/account.html')
+})
+
+test('goes through a proxy that wants a password, but not for the hosts it names', async ({ browser, baseURL }) => {
+  const asked: string[] = []
+  const proxy = http.createServer((req, res) => {
+    asked.push(`${req.url} ${req.headers['proxy-authorization'] ?? '-'}`)
+    if (!req.headers['proxy-authorization']) res.writeHead(407, { 'Proxy-Authenticate': 'Basic realm="door"' }).end()
+    else res.setHeader('Content-Type', 'text/html').end('<h1>By proxy</h1>')
+  })
+  await new Promise<void>((done) => proxy.listen(0, '127.0.0.1', done))
+  const server = `127.0.0.1:${(proxy.address() as AddressInfo).port}`
+  const context = await browser.newContext({ proxy: { server, bypass: new URL(baseURL!).hostname, username: 'ann', password: 'p' } })
+  const page = await context.newPage()
+  await page.goto('http://nowhere.test/a')
+  await expect(page.locator('h1')).toHaveText('By proxy')
+  expect(asked).toEqual(['http://nowhere.test/a -', 'http://nowhere.test/a Basic YW5uOnA='])
+  await page.goto(`${baseURL}/login.html`)
+  await expect(page.getByLabel('Name')).toBeVisible()
+  expect(asked.filter((a) => a.includes('login'))).toEqual([])
+  await context.close()
+  proxy.close()
 })
