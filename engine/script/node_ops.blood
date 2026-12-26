@@ -60,12 +60,12 @@ pub fn node_type(kind: nt.dom.Kind) -> u32 {
 pub fn node_name(p: nt.page.Page, n: nt.base.NodeId) -> str {
     let node = p.doc.node(n)
     match node.kind {
-        .Element => if node.ns == .Html {
-            let own = p.names.text(node.name).to_owned()
-            std.text.ascii_upper_str(own)
-        } else { p.names.text(node.name).to_owned() }
+        .Element => {
+            let own = p.doc.qualified(p.names, n)
+            if node.ns == .Html && !p.doc.is_xml(n) { std.text.ascii_upper_str(own) } else { own }
+        }
         .Doctype | .Instruction => p.names.text(node.name).to_owned()
-        .Text => "#text"
+        .Text => if node.flags & nt.dom.CDATA != 0 { "#cdata-section" } else { "#text" }
         .Comment => "#comment"
         .Document => "#document"
         .Fragment | .ShadowRoot => "#document-fragment"
@@ -122,10 +122,17 @@ priv fn is_equal_one(p: nt.page.Page, a: nt.base.NodeId, b: nt.base.NodeId) -> b
     let x = p.doc.node(a)
     let y = p.doc.node(b)
     if x.kind != y.kind || x.name != y.name || x.ns != y.ns || p.doc.text(a) != p.doc.text(b) { return false }
+    if (x.flags ^ y.flags) & nt.dom.CDATA != 0 || p.doc.spelling(a) != p.doc.spelling(b) { return false }
+    if x.kind == .Doctype && (p.doc.public_id(a) != p.doc.public_id(b) || p.doc.system_id(a) != p.doc.system_id(b)) { return false }
     if p.doc.attrs(a).len() != p.doc.attrs(b).len() { return false }
     for i in 0..p.doc.attrs(a).len() {
         let same = false
-        if p.doc.attr(b, p.doc.attrs(a)[i].name) is .Some(v) { same = v == p.doc.attrs(a)[i].value }
+        let name = p.doc.attrs(a)[i].name
+        if p.doc.has_spaced() {
+            let parts = nt.dom.attr_name(x.ns, p.names.text(name))
+            name = p.doc.attr_in(p.names, b, parts.uri, parts.local)
+        }
+        if p.doc.attr(b, name) is .Some(v) { same = v == p.doc.attrs(a)[i].value }
         if !same { return false }
     }
     true
@@ -199,7 +206,7 @@ priv fn arg_value(args: [Arg], i: u64) -> Value { Value { raw: arg(args, i).hand
 priv fn replace_child(mut p: nt.page.Page, c: Call, n: nt.base.NodeId, args: [Arg]) needs { Js } {
     let child = arg_node(p, arg(args, 0))
     let old = arg_node(p, arg(args, 1))
-    if !can_insert(p, n, child, nt.base.NodeId.none(), old) { return }
+    if !can_insert(p, n, child, old, old) { return }
     if old.is_none() || p.doc.node(old).parent != n {
         Js.throw_dom("NotFoundError", "The node to be replaced is not a child of this node.")
         return
@@ -215,13 +222,10 @@ priv fn replace_child(mut p: nt.page.Page, c: Call, n: nt.base.NodeId, args: [Ar
 
 priv fn node_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) needs { Js } {
     let n = arg_node(p, c.this)
-    if n.is_none() {
-        Js.throw_type("Illegal invocation")
-        return
-    }
+    if n.is_none() { return attr_as_node(mut p, c, args, text) }
     let node = p.doc.node(n)
     match c.op & ~SETS {
-        NODE_TYPE => Js.ret_number(node_type(node.kind).to_f64())
+        NODE_TYPE => Js.ret_number(if node.flags & nt.dom.CDATA != 0 && node.kind == .Text { 4.0 } else { node_type(node.kind).to_f64() })
         NODE_NAME => Js.ret_text(node_name(p, n))
         NODE_VALUE => {
             let is_text = node.kind is .Text | .Comment | .Instruction
@@ -249,9 +253,9 @@ priv fn node_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) nee
         PREVIOUS_SIBLING => ret_node(mut p, c, node.prev)
         NEXT_SIBLING => ret_node(mut p, c, node.next)
         CHILD_NODES => ret_live(p, c, n, .ChildNodes)
-        OWNER_DOCUMENT => ret_node(mut p, c, if node.kind == .Document { nt.base.NodeId.none() } else { nt.dom.ROOT })
-        IS_CONNECTED => Js.ret_bool(node.flags & nt.dom.CONNECTED != 0)
-        BASE_URI => Js.ret_text(p.base_url.href())
+        OWNER_DOCUMENT => ret_node(mut p, c, if node.kind == .Document { nt.base.NodeId.none() } else { p.doc.owner(n) })
+        IS_CONNECTED => Js.ret_bool(node.flags & nt.dom.CONNECTED != 0 || p.doc.has_documents() && p.doc.kind(p.doc.group_root(n)) == .Document)
+        BASE_URI => Js.ret_text(base_of(p, p.doc.owner(n)))
         APPEND_CHILD | INSERT_BEFORE => insert_child(mut p, c, n, args)
         REMOVE_CHILD => {
             let child = arg_node(p, arg(args, 0))
@@ -269,17 +273,16 @@ priv fn node_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) nee
         }
         HAS_CHILD_NODES => Js.ret_bool(!node.first.is_none())
         CLONE_NODE => {
-            if node.kind == .Document || node.kind == .ShadowRoot {
-                Js.throw_dom("NotSupportedError", "This node can't be cloned.")
-                return
-            }
+            if node.kind == .ShadowRoot { return Js.throw_dom("NotSupportedError", "ShadowRoot nodes are not clonable.") }
+            if node.kind == .Document { return ret_new(mut p, c, clone_document(mut p, n, arg_bool(args, 0))) }
             let made = clone_tree(mut p, n, arg_bool(args, 0))
             if made.is_none() { return throw_full() }
-            upgrade_copy(mut p, n, made)
+            p.doc.set_owner(made, p.doc.owner(n))
+            if !p.doc.is_inert(n) { upgrade_copy(mut p, n, made) }
             ret_node(mut p, c, made)
         }
         GET_ROOT_NODE => ret_node(mut p, c, root_of(p, n))
-        COMPARE_POSITION => Js.ret_number(position(p, n, arg_node(p, arg(args, 0))).to_f64())
+        COMPARE_POSITION => if arg(args, 0).kind == OBJECT { Js.ret_number(attr_position(p, c, c.this, arg(args, 0)).to_f64()) } else { Js.ret_number(position(p, n, arg_node(p, arg(args, 0))).to_f64()) }
         IS_EQUAL_NODE => {
             let other = arg_node(p, arg(args, 0))
             Js.ret_bool(!other.is_none() && is_equal(p, n, other))
@@ -306,7 +309,7 @@ priv fn node_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) nee
         REPLACE_CHILDREN => {
             let .Some(nodes) = nodes_from(mut p, args, text) else { return }
             for i in 0..nodes.len() {
-                if !can_insert(p, n, nodes[i], nt.base.NodeId.none(), element_child(p, n, true)) { return }
+                if !can_insert_all(p, n, nodes[i]) { return }
             }
             remove_children(mut p, c, n)
             let _ = place_all(mut p, n, nodes, nt.base.NodeId.none(), nt.base.NodeId.none())
