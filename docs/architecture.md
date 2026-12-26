@@ -653,9 +653,12 @@ at its styles, and the lists below stay empty.
 - **Paint reads the page's own styles.** Layout sees `BoxNode.style`, which is turned. The fragments get
   the style from `Boxes.upright`. `Boxes.on_first` holds turned styles for `::first-line`.
 - **Lines have a central baseline** in `vertical-rl` and `vertical-lr`, unless `text-orientation` is
-  `sideways` (`centered` and `centered_font` in `inline/line.blood`). Shapes are those of horizontal text,
-  and paint turns them. Letters that should stand upright, as in Japanese, lie on their side for now, and
-  the ledger notes `layout.text.upright`.
+  `sideways` (`centered` and `centered_font` in `inline/line.blood`). Paint turns
+  the text with the page.
+- **Upright letters** are a matter of the font set (`nt.text.Orientation`), as in Blink, so shaped words
+  are kept apart by it. Text is split where the letters begin to stand (`orientation_run`), and such a run
+  (`Run.upright`) is shaped from top to bottom with the font's vertical metrics, or its height if it has
+  none. Paint turns these letters back.
 
 When something changes on such a page, results are reused as always, but the tree is written anew
 instead of patched.
