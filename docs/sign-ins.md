@@ -46,7 +46,7 @@ sequenceDiagram
 The password exists in one small process, for one request. The process that runs page scripts, V8 and the
 image decoders never receives it, so **even a page that takes over that process can't read it.** Nothing has
 to be redacted, because `evaluate`, `input.value`, screenshots, the request record, CDP events and a crash
-report of the page's process have nothing to leak.
+report of the page's process have nothing to leak. Outlines and pictures show dots, and `evaluate` reads the stand-in.
 
 This also decides what a stolen stand-in is worth. Sent to another site, it is twenty-four meaningless
 characters.
@@ -131,7 +131,7 @@ this protects from other users only.
 ### Who may use what?
 
 `nosferatab mcp --secrets okta,github`. Without the flag there is no keeper and no secret. The person who
-registers the server decides, in one place, and it costs the agent no context.
+registers the server decides, in one place. Without the flag it costs the agent no context, and with it about 510 bytes of the tool list.
 
 ### When is the person asked?
 
@@ -192,7 +192,9 @@ flowchart LR
 - Fields are found as password managers do: `autocomplete` first, then type, then names.
 - A question it doesn't know, such as "Stay signed in?", ends the walk with what is on the page, and the
   agent goes on by itself.
-- When `open` lands on a sign-in page that a granted secret fits, its answer says so in one line.
+- When `open` lands on a sign-in page that a granted secret fits, its answer says so in one line. So does an `act` that
+  leads there. The driver asks the keeper once for the names and origins, on the first web page, and keeps them. A field for a user
+  name counts only if it is the only text field, since an address among others is more often a profile or an order.
 - **Push messages, captchas and passkeys need a person.** `nosferatab login URL --profile acme` shows the
   page in the person's own browser, as a live picture from `127.0.0.1`, and passes on their clicks and
   keys. What they type never passes through the agent. Passkeys don't work, since they are bound to a device's own browser.
@@ -305,7 +307,8 @@ Said plainly, so that nobody relies on it:
 | Keeper | `app/keeper.blood`, `app/profile.blood` | The process with the passwords and the profile's files, with its own `Fetcher` |
 | `WithKeeper` | `app/kept.blood` | A `Fetcher` for the pages' process. It hands a request with a live stand-in to the keeper, and all others to libcurl, so the session knows nothing of all this |
 | `vault` commands | `app/vault.blood`, `app/data.blood` | What a person types, and the files |
-| `SignIn`, `FillSecret` | `agent/proto`, `agent/driver/sign_in.blood` and `secrets.blood` | The commands. They ask the keeper with `Session.ask_keeper`. MCP adds `sign_in` and `act`'s `secret` |
+| `SignIn`, `FillSecret` | `agent/proto`, `agent/driver/sign_in.blood` and `secrets.blood` | The commands. They ask the keeper with `Session.ask_keeper` |
+| `sign_in` and `act`'s `secret` | `agent/mcp/sign_in.blood` | The tools for agents. They know the names of the granted secrets from the command line, and nothing of the keeper |
 | `Nosferatab.signIn`, `Nosferatab.fillSecret` | `agent/cdp/sign_ins.blood` | The same for drivers that speak Chrome's protocol, such as Playwright with a `CDPSession` |
 
 | Step | State |
@@ -313,8 +316,8 @@ Said plainly, so that nobody relies on it:
 | Vault format, stand-ins, one-time codes | Built (`engine/vault`) |
 | Keeper process and guarded requests | Built |
 | `vault` commands, Keychain | Built |
-| `fill` with a secret | Built in the driver, not yet a tool of `mcp` |
-| `sign_in` | Built in the driver and for Chrome's protocol, not yet a tool of `mcp` |
+| `fill` with a secret | Built, for agents as `secret` and `part` in a step of `act` |
+| `sign_in` | Built, as a tool of `mcp` and for Chrome's protocol |
 | Profiles | Cookies are built (`app/profile.blood`, `agent/driver/profile.blood`). Storage comes with `nt.store` |
 | Sandbox | Built (`native/guard/sandbox.blood`, `app/sandbox.blood`) |
 | `login` with a live view | |
@@ -325,6 +328,7 @@ Said plainly, so that nobody relies on it:
 **How it is tested:** `harness/idp/check.py out/nosferatab` starts a local identity provider with a made-up account, which asks for
 a user, a password and a code, two apps behind it, and pages that attack: a look-alike origin, a script that sends the
 field elsewhere, puts it in an address, in another text or twice in one request, a `307` to a stranger, and an echo in the answer.
+The same goes through `nosferatab mcp`, with `sign_in` and with steps of `act`, and it prints the calls and bytes that an agent needed.
 Then it searches everything that the browser put out and wrote, and on Linux the memory of the pages' process, for the password. The
 same search must find it in the keeper's memory, or it would prove nothing.
 

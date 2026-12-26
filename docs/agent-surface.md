@@ -49,6 +49,7 @@ turns it off.
 | `video` | An MP4 file, plus one picture of up to nine key moments with their times, because an agent can read that and not a video |
 | `evaluate` | Runs JavaScript in the page, awaits it, and answers JSON |
 | `run` | Several of these in one call, in order, up to the first failure |
+| `sign_in` | Only with `--secrets`. Signs in with a stored secret and answers where that led, and an outline if the page still asks something. [Sign-ins](sign-ins.md) has the design |
 
 ### What it costs an agent
 
@@ -70,7 +71,11 @@ An agent pays for every word it reads and waits for every call. So:
   the outline lists them with their places: `drawn at y=516: 01-01 x=308 | 01-09 x=359`. An agent hovers
   the point `359,420` and reads the tooltip. `nt.canvas` forgets a text once something covers or clears
   it, and keeps none unless a front end asks for them.
-- **Tool descriptions are short.** They are paid for in every conversation, used or not.
+- **Tool descriptions are short.** They are paid for in every conversation, used or not. `sign_in`, and `secret` and
+  `part` in the steps of `act`, are listed only when a person granted secrets. They add about 510 bytes then.
+- **A sign-in is one call.** When `open`, or an `act` that leads there, ends on a sign-in form that a granted secret
+  fits, the last line says `sign_in fits this page, secret: okta`. `open` and `sign_in` took 288 bytes in
+  `harness/idp/check.py`. Filling the same three forms with `act` took 4 calls and 802 bytes.
 
 `app/agent_cost_tests.blood` holds whole tasks to a limit in bytes. `harness/agent/cost.mjs` does the same
 tasks with Playwright's MCP server on Chromium, and compares tokens, calls, time, memory and CPU.
