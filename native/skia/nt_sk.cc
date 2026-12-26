@@ -358,11 +358,11 @@ bool fits(const uint8_t *p, size_t len, int64_t w, int64_t h, uint32_t stride) {
 enum Op : uint32_t {
   kSave = 1, kRestore, kTransform, kClipRect, kClipRRect, kFillRect, kFillRRect, kFillDRRect, kGlyphs, kImage, kLayer, kLine,
   kBoxShadow, kClipPath, kFillPath, kStrokePath, kStrokeRect, kStrokeRRect, kClipInk,
-  kShadowPath, kShadowGlyphs, kGradient, kTransform3d, kFilterLayer, kShape, kBackdrop,
+  kShadowPath, kShadowGlyphs, kGradient, kTransform3d, kFilterLayer, kShape, kBackdrop, kWave,
   kImageTiles = 40, kOps
 };
 // Words of each operation. The ones that end in a path or in glyphs have at least this many.
-constexpr uint32_t kWords[kOps] = {0, 0, 0, 6, 5, 13, 5, 13, 25, 3, 10, 6, 9, 17, 1, 2, 5, 6, 14, 5, 5, 6, 28, 9, 6, 11, 17, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 24};
+constexpr uint32_t kWords[kOps] = {0, 0, 0, 6, 5, 13, 5, 13, 25, 3, 10, 6, 9, 17, 1, 2, 5, 6, 14, 5, 5, 6, 28, 9, 6, 11, 17, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 24};
 enum Filter : uint32_t { kMatrix, kBlur, kDropShadow, kShadowOnly, kLightness, kGraph, kFilters };
 constexpr uint32_t kFilterWords[kFilters] = {20, 1, 4, 4, 0, 1};
 enum Verb : uint32_t { kMove, kLineTo, kQuad, kCubic, kClose, kRect, kRRect, kArc, kConic, kUnion, kOval, kVerbs };
@@ -441,7 +441,7 @@ bool list_is_sound(const uint8_t *list, size_t words, bool &looks, int level = 0
   for (size_t at = 0; at < words;) {
     uint32_t head = word(list, at++), op = head & 0xff;
     size_t n = head >> 8;
-    if (op == 0 || op >= kOps || (op > kBackdrop && op < kImageTiles) || n > words - at) return false;
+    if (op == 0 || op >= kOps || (op > kWave && op < kImageTiles) || n > words - at) return false;
     const uint8_t *p = list + at * 4;
     bool open = op == kGlyphs || op == kClipInk || op == kClipPath || op == kFillPath || op == kStrokePath || op == kShadowPath || op == kShadowGlyphs ||
                 op == kGradient || op == kFilterLayer || op == kShape || op == kBackdrop;
@@ -781,6 +781,25 @@ void draw_gradient(SkCanvas &canvas, const uint8_t *p, size_t n) {
   // Without a shader, such as for a gradient of no length, there is nothing to draw.
   if (paint.getShader()) canvas.drawRRect(rrect_at(p, 0), paint);
 }
+// As DecorationLinePainter::PaintWavyTextDecoration in Blink: one wave is a tile, black to take the color
+// later, and repeats without smoothing. The curve lies half a px below the line that `top` counts from.
+void draw_wave(SkCanvas &canvas, const SkRect &r, float shift, float length, float height, float width, float top, uint32_t color) {
+  if (!(length > 0) || !(r.height() > 0)) return;
+  SkPathBuilder path;
+  path.moveTo(-length, 0.5f);
+  for (float x = -length; x < 2 * length; x += length) path.cubicTo(x + length * 0.5f, 0.5f + height, x + length * 0.5f, 0.5f - height, x + length, 0.5f);
+  SkPictureRecorder recorder;
+  SkRect tile = SkRect::MakeWH(length, r.height());
+  SkCanvas *to = recorder.beginRecording(tile);
+  to->translate(0, -top);
+  to->drawPath(path.detach(), stroke(width, 0xff));
+  SkPaint paint = fill(0xff);
+  paint.setShader(recorder.finishRecordingAsPicture()->makeShader(SkTileMode::kRepeat, SkTileMode::kDecal, SkFilterMode::kNearest, nullptr, &tile));
+  paint.setColorFilter(SkColorFilters::Blend(fill(color).getColor4f(), nullptr, SkBlendMode::kSrcIn));
+  SkAutoCanvasRestore restore(&canvas, true);
+  canvas.translate(r.x() - shift, r.y());
+  canvas.drawRect(SkRect::MakeXYWH(shift, 0, r.width(), r.height()), paint);
+}
 // As cc's render_surface_filters.cc.
 // As Blink's fe_*.cc build cc's paint filters, which are these.
 sk_sp<SkImageFilter> graph_at(const uint8_t *p, size_t i, size_t end, const sk_sp<SkImageFilter> &source) {
@@ -958,6 +977,7 @@ void draw(SkCanvas &canvas, uint32_t op, const uint8_t *p, size_t n) {
     case kShadowGlyphs: draw_glyph_shadow(canvas, p, n); break;
     case kShape: draw_shape(canvas, p, n); break;
     case kGradient: draw_gradient(canvas, p, n); break;
+    case kWave: draw_wave(canvas, rect_at(p, 0), number(p, 4), number(p, 5), number(p, 6), number(p, 7), number(p, 8), word(p, 9)); break;
     case kBackdrop: {
       // As SoftwareRenderer::GetBackdropFilterShader in Chromium's viz has it. Under a transform or at a
       // scale of 2, that one takes the mirror's place in the wrong px, so that the blur fades out before
@@ -1007,6 +1027,7 @@ class Reach {
       case kStrokeRRect: r.add(rect_at(p, 0)), r.grow(number(p, 12)); break;
       case kImage: r.add(rect_at(p, 5)); break;
       case kImageTiles: r.add(rect_at(p, 2)); break;
+      case kWave: r.add(rect_at(p, 0)); break;
       case kLine: r.add(number(p, 0), number(p, 1)), r.add(number(p, 2), number(p, 3)), r.grow(number(p, 4)); break;
       case kGlyphs: r.glyphs(p, 3, n, word(p, 0), number(p, 1)); break;
       case kFillPath: if ((word(p, 1) & 3) == 2) return false; r.path(p, 2, n); break;
@@ -1203,7 +1224,7 @@ class Fainter final : public SkPaintFilterCanvas {
  private:
   float alpha_;
 };
-// As PaintFlags::SupportsFoldingAlpha in cc/paint. Shadows and text always get a layer.
+// As PaintFlags::SupportsFoldingAlpha in cc/paint. Shadows, text and whatever has a color filter always get a layer.
 bool takes_alpha(uint32_t op) {
   switch (op) {
     case kFillRect: case kFillRRect: case kFillDRRect: case kFillPath: case kStrokePath: case kStrokeRect: case kStrokeRRect: case kLine:
