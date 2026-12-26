@@ -365,6 +365,7 @@ struct Fresh {
 struct Watch {
   std::atomic<uint64_t> turn{0};  // odd while V8 is entered, and never the same twice
   std::atomic<uint32_t> limit_ms{15000};
+  size_t most = 0;  // the heap's own limit, once it was near
   std::atomic<bool> held{false};
   std::atomic<uint64_t> late{0};  // the turn to stop
   uint64_t seen = 0, asked = 0;   // the watcher's
