@@ -176,15 +176,13 @@ fn Server.page_call(mut s: Server, link: u32, i: u64, r: Request, bytes: [u8]) -
             s.ask(r, link, page, .Media { kind: text_or_empty(p, "media")?, features: move features }, .Empty)
             .Later
         }
-        // The drag and drop of elements is not built, so there is never one to intercept.
-        "Input.setInterceptDrags" => ok()
         // Pages always behave as if focused.
         "Emulation.setFocusEmulationEnabled" => ok()
-        // InspectorEmulationAgent::setTouchEmulationEnabled. Input.dispatchTouchEvent is still missing.
+        // InspectorEmulationAgent::setTouchEmulationEnabled.
         "Emulation.setTouchEmulationEnabled" => {
             let points = number_or(p, "maxTouchPoints", 1.0)?
             if points < 1.0 { fail refuse_with("Touch points must be greater than 0") }
-            s.ask(r, link, page, .Touch { points: if flag_or(p, "enabled", false)? { std.num.min(points, 16.0).to_u32() } else { 0 } }, .Empty)
+            s.ask(r, link, page, .TouchScreen { points: if flag_or(p, "enabled", false)? { std.num.min(points, 16.0).to_u32() } else { 0 } }, .Empty)
             .Later
         }
         "Emulation.setScriptExecutionDisabled" => if flag_or(p, "value", false)? { fail refuse_with("Pages without JavaScript are not supported yet") } else { ok() }
@@ -223,12 +221,25 @@ fn Server.page_call(mut s: Server, link: u32, i: u64, r: Request, bytes: [u8]) -
             s.ask(r, link, page, mouse(p)?, .Empty)
             .Later
         }
+        "Input.dispatchTouchEvent" => {
+            s.ask(r, link, page, touch(p)?, .Empty)
+            .Later
+        }
         "Input.dispatchKeyEvent" => {
             s.ask(r, link, page, key(p)?, .Empty)
             .Later
         }
         "Input.insertText" => {
             s.ask(r, link, page, .InsertText { text: text_param(p, "text")? }, .Empty)
+            .Later
+        }
+
+        "Input.setInterceptDrags" => {
+            s.ask(r, link, page, .InterceptDrags { session: s.sessions[i].number, on: flag_or(p, "enabled", false)? }, .Empty)
+            .Later
+        }
+        "Input.dispatchDragEvent" => {
+            s.ask(r, link, page, drag_input(p)?, .Empty)
             .Later
         }
 
@@ -274,7 +285,73 @@ priv fn mouse(p: std.json.Cursor) -> nt.proto.Command fails { Refusal } {
     .Mouse {
         kind, x: number_or(p, "x", 0.0)?, y: number_or(p, "y", 0.0)?, button, count: count_or(p, "clickCount", 0)?
         modifiers: count_or(p, "modifiers", 0)?, dx: number_or(p, "deltaX", 0.0)?, dy: number_or(p, "deltaY", 0.0)?
+        is_pen: text_or_empty(p, "pointerType")? == "pen"
     }
+}
+
+/// More fingers than this at once are a mistake.
+priv const MOST_FINGERS: u64 = 16
+
+/// InputHandler::DispatchTouchEvent in Chromium.
+priv fn touch(p: std.json.Cursor) -> nt.proto.Command fails { Refusal } {
+    let kind: nt.proto.TouchKind = match text_param(p, "type")? {
+        "touchStart" => .Start
+        "touchMove" => .Move
+        "touchEnd" => .End
+        "touchCancel" => .Cancel
+        _ => { fail bad("type") }
+    }
+    let points: Vec<nt.proto.TouchPoint> = []
+    let named: u64 = 0
+    try {
+        let list = p.field("touchPoints")?
+        while list.next_elem()? is .Some(t) {
+            if points.len() == MOST_FINGERS { break }
+            let id: u32 = points.len().to_u32()
+            if t.opt_field("id")? is .Some(given) {
+                named += 1
+                let x = given.as_f64()?
+                id = if x >= 0.0 && x <= 4_294_967_295.0 { x.to_u32() } else { 0 }
+            }
+            points.push(nt.proto.TouchPoint {
+                id, x: t.field("x")?.as_f64()?, y: t.field("y")?.as_f64()?, radius_x: t.f64_or("radiusX", 1.0)?, radius_y: t.f64_or("radiusY", 1.0)?
+                force: t.f64_or("force", 1.0)?, angle: t.f64_or("rotationAngle", 0.0)?
+            })
+        }
+    } catch { _ => { fail bad("touchPoints") } }
+    if named != 0 && named != points.len() { fail refuse_with("All or none of the provided TouchPoints must supply ids.") }
+    if points.is_empty() && kind is .Start | .Move { fail refuse_with("TouchStart and TouchMove must have at least one touch point.") }
+    .Touch { kind, points: move points, modifiers: count_or(p, "modifiers", 0)? }
+}
+
+priv fn drag_input(p: std.json.Cursor) -> nt.proto.Command fails { Refusal } {
+    let name = text_param(p, "type")?
+    let kind: nt.proto.DragKind = match name {
+        "dragEnter" => .Enter
+        "dragOver" => .Over
+        "drop" => .Drop
+        "dragCancel" => .Cancel
+        _ => { fail refuse_with("Unexpected event type '$name'") }
+    }
+    let items: Vec<nt.proto.DragItem> = []
+    let mask = 0.0
+    let has_files = false
+    try {
+        let data = p.field("data")?
+        mask = data.field("dragOperationsMask")?.as_f64()?
+        if data.opt_field("files")? is .Some(f) {
+            let files = f
+            has_files = files.next_elem()?.is_some()
+        }
+        let list = data.field("items")?
+        while list.next_elem()? is .Some(k) {
+            items.push(nt.proto.DragItem { kind: k.field("mimeType")?.as_str()?, text: k.field("data")?.as_str()?, title: k.str_or("title", "")?, base: k.str_or("baseURL", "")? })
+        }
+    } catch { _ => { fail bad("data") } }
+    if has_files { fail refuse_with("Files can't be dragged into a page yet") }
+    // -1 allows everything.
+    let allowed: u32 = if mask < 0.0 { 0xffff_ffff } else { mask.to_u32() }
+    .DragInput { kind, x: number_or(p, "x", 0.0)?, y: number_or(p, "y", 0.0)?, items: move items, allowed, modifiers: count_or(p, "modifiers", 0)? }
 }
 
 priv fn key(p: std.json.Cursor) -> nt.proto.Command fails { Refusal } {
@@ -494,6 +571,20 @@ pub fn Server.event(mut s: Server, move e: nt.proto.Event) {
                 let out = std.bytes.Bytes.new()
                 write_blob_event(mut out, s.sessions[i].id, "Page.screencastFrame", about, e.blob)
                 s.send(s.sessions[i].link, move out)
+            }
+        }
+        .DragStarted { session, items, allowed } => {
+            let list = ""
+            for k in items {
+                if !list.is_empty() { list.push(",") }
+                list.push("{\"mimeType\":${quoted(k.kind)},\"data\":${quoted(k.text)}")
+                if !k.title.is_empty() { list.push(",\"title\":${quoted(k.title)}") }
+                if !k.base.is_empty() { list.push(",\"baseURL\":${quoted(k.base)}") }
+                list.push("}")
+            }
+            let mask = if allowed == 0xffff_ffff { "-1" } else { "$allowed" }
+            for i in 0..s.sessions.len() {
+                if s.sessions[i].number == session { s.emit(i, "Input.dragIntercepted", "{\"data\":{\"items\":[$list],\"dragOperationsMask\":$mask}}") }
             }
         }
         .Inspected { session, message } => {
