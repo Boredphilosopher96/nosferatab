@@ -319,13 +319,17 @@ them. So there are two parts now:
 2. **Folders as grants.** Before the door closes, the process gets a token for each folder of this run (`sandbox_extension_issue_file`).
    Inside, it hands them in, and the rules say what a grant of that kind opens.
 
-*When is it kept?* Only when this start uses a profile or a password, or `NOSFERATAB_HOME` names a folder. A plain start finds a file that
-is already there, but it never makes one, because a `capture` should leave nothing in a person's Library. It pays for that with
-the 6 to 8 ms of translating, some of them hidden behind the start of V8.
+*Where is it?* In the folder that macOS gives each user for what can be made again: `nosferatab-rules` in the folder that
+`getconf DARWIN_USER_CACHE_DIR` prints, about 2 KB. Not in the Library, so a `capture` leaves nothing among a person's own files.
+Deleting it is safe at any time, and the system does so too. The next start then takes 6 ms longer and makes it again. With
+`NOSFERATAB_HOME` it is in `rules` below that folder instead.
 
 Keeping a result always asks for two answers. *Who could change it?* Nobody from inside: the folder is closed to pages, also
-when they may read the folder around it. Another program of the same user could, but it could change our program as well.
-*What if it is wrong?* The file carries a hash of its content. If that doesn't fit, or macOS refuses it, the rules are translated again.
+when they may read the folder around it. No other user either: the file counts only if it is ours, a plain file with one name and
+mode 0600, in a folder of ours with mode 0700, and it is opened without following a link. Another program of the same user could
+change it, but that one could change our program as well.
+*What if it is wrong?* The file carries a hash of its content. If that doesn't fit, or macOS refuses it, or any of the above
+isn't so, the rules are translated again.
 There is no way around the sandbox: when that fails too, nothing is loaded.
 
 **So the keeper alone is not enough.** It keeps passwords from scripts, from the agent and out of the page's

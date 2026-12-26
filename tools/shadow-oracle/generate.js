@@ -1,6 +1,6 @@
 // Asks real Chromium how styles cross the borders of shadow trees, and writes a script whose answer
 // the V8 tests compare. Run from the repository root: node tools/shadow-oracle/generate.js
-const { chromium } = require('playwright');
+const { launch } = require('../pinned.js');
 const fs = require('fs');
 const { PAGE, TREE, INNER, CASES, STEPS } = require('./cases.js');
 const q = s => '"' + s.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n').replace(/\$/g, '$$$$') + '"';
@@ -16,7 +16,7 @@ for (const e of [h, s, t, lost, out, p, j, q, root.querySelector('section')]) e.
 show = () => [h, s, t, lost, out, p, root.querySelector('section'), j, q, n].map(e => e.offsetWidth).join();
 set = (a, b) => { doc.textContent = a; own.textContent = b; return show() };`;
 (async () => {
-  const browser = await chromium.launch();
+  const browser = await launch();
   const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
   const fresh = async () => { await page.setContent(PAGE); await page.evaluate(SETUP); };
   const rows = [];

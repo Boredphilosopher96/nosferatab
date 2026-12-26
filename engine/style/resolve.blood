@@ -15,6 +15,9 @@ pub struct Above {
     pub tree: nt.base.NodeId = nt.base.NodeId { raw: 0 }
     /// It is inside of an outer `svg`, which draws all that is in it by its own zoom.
     pub in_svg: bool = false
+    /// What inherited properties start from when that is not `parent`, for a control inside another one.
+    /// None is `HIDDEN`.
+    pub base: nt.base.StyleId = HIDDEN
 }
 
 /// Whether children become block-level. Those of the old flexbox do not.
@@ -28,6 +31,7 @@ pub fn Styles.resolve_element(
     match_rules(mut s.engine, mut m, ancestors, doc, names, node, above.tree)
     s.drop_unmet(doc, names, node, false)
     let who = Who { node, tag: place_tag(doc, node), pseudo: .None }
+    s.engine.takes_base = false
     collect_sources(mut s.engine, .None, s.hint_of(node), s.inline_of(node))
     if !s.tracking.nodes[node.at()].is_whole && s.holds_shape(node) {
         let hints = s.hold_shape(doc, node)
@@ -35,11 +39,16 @@ pub fn Styles.resolve_element(
     }
     let n = doc.node(node)
     let in_svg = n.ns == .Svg && doc.node(n.parent).ns == .Svg
-    compute(mut s, doc, names, mut ledger, who, Above { in_svg, ..above })
+    if s.engine.has_base && n.ns == .Html && s.wants_base(doc, names, mut ledger, who, above) {
+        s.engine.takes_base = true
+        collect_sources(mut s.engine, .None, s.hint_of(node), s.inline_of(node))
+    }
+    let made = compute(mut s, doc, names, mut ledger, who, Above { in_svg, ..above })
+    Resolved { id: s.with_lock(doc, node, made.id), after: made.after }
 }
 
 @derive(Copy)
-priv struct Who {
+struct Who {
     node: nt.base.NodeId
     /// The element's name, or that of the part of a control.
     tag: nt.base.Atom
@@ -114,11 +123,15 @@ priv fn keep_matches(
 ) {
     if e.candidates.is_empty() { return }
     if m.tree_of_sheets() != tree { m.enter(tree) }
-    let may_have_parts = has_parts(doc.node(node).name)
+    let tag = doc.node(node).name
+    let is_select = e.has_base && tag == nt.base.names.SELECT
+    let is_option = e.has_base && tag == nt.base.names.OPTION
+    let may_have_parts = has_parts(tag)
     let kept: u64 = 0
     for i in 0..e.candidates.len() {
         let c = e.candidates[i]
         if is_drawn(c.pseudo) {
+            if (c.pseudo is .Picker | .PickerIcon && !is_select || c.pseudo == .Checkmark && !is_option) && c.pseudo != e.asked { continue }
             if c.pseudo is .Vendor | .FileSelectorButton && !may_have_parts && c.pseudo != e.asked { continue }
         } else if c.pseudo != e.asked || e.sheets[c.sheet.to_u64()].sheet.selectors.complexes[c.complex.to_u64()].pseudo_arg != e.asked_arg { continue }
         c.level = level
@@ -190,7 +203,8 @@ priv fn collect_sources(mut e: Engine, pseudo: nt.css.Pseudo, hints: u32, inline
     if !styled { e.cascade.sources.push(e.whole(inline, AUTHOR, true)) }
 }
 
-fn Engine.add_source(mut e: Engine, m: Entry) {
+fn Engine.add_source(mut e: Engine, found: Entry) {
+    let m = if e.takes_base { e.with_twin(found) } else { found }
     let items = e.items_of(m.sheet, m.rule)
     if items.is_empty() { return }
     let l = e.sheets[m.sheet.to_u64()]
@@ -199,7 +213,7 @@ fn Engine.add_source(mut e: Engine, m: Entry) {
 
 /// The style that `s.engine.cascade` gives on top of the parent, from the cache when it is there.
 /// Transitions and animations come after this, in [[compute]].
-priv fn compute_base(
+fn compute_base(
     mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, mut ledger: nt.base.Ledger, who: Who, above: Above
 ) -> nt.base.StyleId needs { nt.text.Shaper } {
     let parent = s.style(above.parent)
@@ -210,6 +224,7 @@ priv fn compute_base(
         s.engine.key.push(base.w.raw.to_u32())
         s.engine.key.push(base.h.raw.to_u32())
     }
+    if above.base != HIDDEN { s.engine.key.push(above.base.raw) }
     // Without an explicit `inherit`, all that a parent gives is in its inherited groups.
     if s.engine.inherits { s.engine.key.push(above.parent.raw) } else {
         for part in [parent.font, parent.text, parent.rare_inherited, parent.vars] { s.engine.key.push(part) }
@@ -290,10 +305,17 @@ priv fn compute_new(
     let initial = Computed.initial(env)
     parent.font.size = if above.is_root { initial.font.size } else { parent.font.plain_size }
     let c = Computed.initial(env)
-    c.font = parent.font.clone()
+    let given = above.parent
+    if above.base != HIDDEN {
+        given = above.base
+        c.touched |= group_bit(.Font) | group_bit(.Text)
+    }
+    c.font = s.font_of(given).to_owned()
+    c.font.size = c.font.plain_size
+    if above.is_root { c.font.size = initial.font.size }
     // In Blink parts are `div` and `input` elements.
     if is_part(who.tag) { c.box.display = if who.tag == nt.base.names.WEBKIT_FILE_UPLOAD_BUTTON { .InlineBlock } else { .Block } }
-    c.text = parent.text
+    c.text = s.text_of(given).to_owned()
     c.rare_inherited = parent.rare_inherited.clone()
     if who.pseudo != .None {
         if is_highlight(who.pseudo) {
@@ -312,6 +334,7 @@ priv fn compute_new(
     let start = s.engine.known.passed_on(mut s.engine.vars, from.vars)
     let vars = Substitution.new(s.engine.vars.row(start).to_owned(), s.engine.var_decls, s.engine.known, env)
     if s.engine.cascade.backs.len() != 0 { vars.backs = s.engine.cascade.backs.clone() }
+    vars.media = s.engine.media
     if start != from.vars { vars.whole = .Some(s.engine.vars.row(from.vars).to_owned()) }
     if vars.is_typed() {
         // Custom properties have their lengths without the zoom.
@@ -406,6 +429,7 @@ priv fn compute_new(
     }
     finish_origins(mut w.c, s.engine.cascade)
     let (mode, rtl, place) = (w.mode, w.rtl, w.env)
+    if w.vars.is_partial { ledger.note(.Css, .Visual, "css.if.style", who.node) }
     let Work { c: done, parent: item, anchored, .. } = move w
     done.font.plain_size = done.font.size
     done.font.size *= done.font.zoom
@@ -416,11 +440,12 @@ priv fn compute_new(
     if who.pseudo == .Marker { adjust_marker(mut done, item, mode, marker_shape(s.engine.counters, item)) }
     if who.pseudo == .Backdrop { adjust_backdrop(mut done.box) }
     finish_colors(mut done, place)
-    let auto = part_appearance(who.tag) ?? auto_appearance(doc, who.node, who.tag)
+    let auto = if s.engine.takes_base && who.tag == nt.base.names.SELECT { Appearance.None } else { part_appearance(who.tag) ?? auto_appearance(doc, who.node, who.tag) }
     // A thumb looks as its slider does, whatever its own `appearance` says. SliderThumbElement::AdjustStyle.
     if auto == .SliderThumb && who.look is .Slider | .VerticalSlider { done.rare.set(nt.css.PropId { raw: nt.css.prop.APPEARANCE }, nt.css.Value.Kw(nt.css.Kw { raw: nt.css.kw.AUTO })) }
     if auto != .None { adjust_control(mut done, auto, s.engine.author_look(mode, rtl)) }
     adjust_overlay(mut done, who.pseudo == .None && s.layers.contains(who.node))
+    remember_always(mut done)
     let on_top = who.pseudo == .Backdrop || done.rare.get(nt.css.prop.OVERLAY) is .Some(v) && v.is_kw(nt.css.kw.AUTO)
     let is_block = adjust_box(mut done.box, Place { tag: who.tag, is_root: above.is_root, parent_display: if above.blockify { .Flex } else { .Block }, on_top })
     if item.rare.get(nt.css.prop.DISPLAY) is .Some(v) && holds_ruby(v) { inlinify(mut done) }
@@ -436,7 +461,7 @@ priv fn compute_new(
         let uses = anchor_uses(done, mut s.anchor_use)
         if (uses != 0 || !anchored.is_empty()) && done.box.position is .Absolute | .Fixed {
             s.anchor_use.boxes = true
-            anchors = s.add_anchored(AnchoredGroup { values: move anchored, tries: [], mirrored: [], uses })
+            anchors = s.add_anchored(AnchoredGroup { values: move anchored, tries: [], mirrored: [], places: [], uses })
         }
     }
     let touched = done.touched
@@ -612,31 +637,25 @@ priv fn apply_text(
 /// Applies a value that a flip changes, or that holds an anchor function.
 priv fn apply_moved(mut s: Styles, mut w: Work, prop: nt.css.PropId, from: nt.css.PropId, v: nt.css.Value) needs { nt.text.Shaper } {
     let value = if w.trying is .Some(t) && t.flip != 0 { flip_value(from.raw, v, t.flip, t.rtl) } else { v.clone() }
-    if has_anchor_function(value) {
-        let whole = absolute(value, w.c.font, w.c.text.line_height, w.env)
-        w.anchored.push(nt.css.PropValue { prop, value: whole.clone() })
-        // Without any anchor the fallbacks count, and without those nothing does.
-        let .Some(plain) = with_anchors(whole, { _n, _a, _s => .None }) else {
-            copy_prop(mut w.c, prop, w.initial)
-            return
-        }
-        value = move plain
-    }
-    let _ = apply(mut w.c, prop, value, w.env, mut s.calcs)
+    if has_anchor_function(value) { apply_anchored(mut s, mut w, prop, value) } else { let _ = apply(mut w.c, prop, value, w.env, mut s.calcs) }
+}
+
+/// Applies a value that holds an anchor function.
+priv fn apply_anchored(mut s: Styles, mut w: Work, prop: nt.css.PropId, v: nt.css.Value) needs { nt.text.Shaper } {
+    let whole = absolute(v, w.c.font, w.c.text.line_height, w.env)
+    w.anchored.push(nt.css.PropValue { prop, value: whole.clone() })
+    // Without any anchor the fallbacks count, and without those nothing does.
+    if with_anchors(whole, { _n, _a, _s => .None }) is .Some(plain) { let _ = apply(mut w.c, prop, plain, w.env, mut s.calcs) } else { copy_prop(mut w.c, prop, w.initial) }
 }
 
 /// Says that a page uses a property without a field, unless something reads it from the rare groups
 /// or it changes nothing that a frame shows. Whoever starts to read one adds it here.
 priv fn note_gap(mut ledger: nt.base.Ledger, prop: nt.css.PropId, value: nt.css.Value, node: nt.base.NodeId) {
-    if prop.raw == nt.css.prop.CONTENT_VISIBILITY {
-        // `hidden` works. With `auto`, content far from the viewport takes room here and none in Chromium.
-        if value.is_kw(nt.css.kw.AUTO) { ledger.note(.Css, .Visual, "css.content-visibility.auto", node) }
-        return
-    }
+    if prop.raw == nt.css.prop.CONTENT_VISIBILITY { return }
     if value.is_kw(nt.css.kw.NONE) || value.is_kw(nt.css.kw.AUTO) || value.is_kw(nt.css.kw.NORMAL) { return }
     match prop.raw {
         nt.css.prop.CONTENT | nt.css.prop.CURSOR | nt.css.prop.POINTER_EVENTS | nt.css.prop.INTERACTIVITY | nt.css.prop.USER_SELECT
-        | nt.css.prop.WILL_CHANGE | nt.css.prop.TOUCH_ACTION | nt.css.prop.TEXT_RENDERING | nt.css.prop.RESIZE
+        | nt.css.prop.WILL_CHANGE | nt.css.prop.TOUCH_ACTION | nt.css.prop.TEXT_RENDERING | nt.css.prop.WEBKIT_FONT_SMOOTHING | nt.css.prop.RESIZE
         | nt.css.prop.APPEARANCE | nt.css.prop.ZOOM => { }
         // Layout of positioned boxes reads these: see nt.layout's anchored.blood.
         nt.css.prop.ANCHOR_NAME | nt.css.prop.ANCHOR_SCOPE | nt.css.prop.POSITION_ANCHOR | nt.css.prop.POSITION_AREA
@@ -715,8 +734,10 @@ pub fn Styles.resolve_pseudos(
         // An empty content stands for the marker that `list-style-type` gives.
         if has is .Text | .Normal { out.push(PseudoStyle { node, kind: .Marker, style, content: move content }) }
     }
-    for (kind, css) in [(Pseudo.Before, nt.css.Pseudo.Before), (Pseudo.After, nt.css.Pseudo.After)] {
-        if !s.engine.has_match(css) { continue }
+    for (kind, css) in [
+        (Pseudo.Checkmark, nt.css.Pseudo.Checkmark), (Pseudo.Before, nt.css.Pseudo.Before), (Pseudo.After, nt.css.Pseudo.After), (Pseudo.PickerIcon, nt.css.Pseudo.PickerIcon)
+    ] {
+        if !s.engine.has_match(css) || kind is .Checkmark | .PickerIcon && !s.engine.takes_base { continue }
         collect_sources(mut s.engine, css, 0, 0)
         let style = compute(mut s, doc, names, mut ledger, Who { node, tag: nt.base.Atom.none(), pseudo: css }, above).id
         if tag == nt.base.names.Q || tag == nt.base.names.BLOCKQUOTE { style = s.with_language_around(doc, node, style) }
@@ -744,6 +765,7 @@ pub fn Styles.resolve_pseudos(
         let style = compute(mut s, doc, names, mut ledger, Who { node, tag: nt.base.Atom.none(), pseudo: .FirstLetter, look: .None }, above).id
         out.push(PseudoStyle { node, kind: .FirstLetter, style, content: "" })
     }
+    if s.engine.takes_base && tag == nt.base.names.SELECT { s.resolve_picker(doc, names, mut ledger, node, id, mut out) }
     if has_parts(tag) { s.resolve_parts(doc, names, mut ledger, node, id, blockify, mut out) }
     if s.layers.contains(node) && has_overlay(s, id) {
         collect_sources(mut s.engine, .Backdrop, 0, 0)
@@ -759,7 +781,7 @@ pub fn Styles.resolve_pseudos(
         }
     }
     if s.motion.first(node) != 0 {
-        for kind in [Pseudo.Marker, Pseudo.Before, Pseudo.After, Pseudo.Placeholder, Pseudo.Backdrop] {
+        for kind in [Pseudo.Marker, Pseudo.Checkmark, Pseudo.Before, Pseudo.After, Pseudo.PickerIcon, Pseudo.Placeholder, Pseudo.Backdrop] {
             let there = false
             for p in out { if p.kind == kind { there = true } }
             if !there { s.motion.cancel(node, .Some(kind)) }

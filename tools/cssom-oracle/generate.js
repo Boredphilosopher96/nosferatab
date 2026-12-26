@@ -1,11 +1,11 @@
 // Asks real Chromium what scripts see of styles and sheets, for the V8 tests to compare.
 // Run from the repository root: node tools/cssom-oracle/generate.js
-const { chromium } = require('playwright');
+const { launch } = require('../pinned.js');
 const fs = require('fs');
 const { PAGE, STYLE, SHEETS } = require('./cases.js');
 const q = s => '"' + s.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n').replace(/\0/g, '\\0').replace(/\$/g, '$$$$') + '"';
 (async () => {
-  const browser = await chromium.launch();
+  const browser = await launch();
   const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
   const ask = async (list) => {
     await page.setContent(PAGE);

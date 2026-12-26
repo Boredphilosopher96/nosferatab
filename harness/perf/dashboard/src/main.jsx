@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
+import { Analysis } from './analysis.jsx';
 import { Bars, Heat, Live, Spark, Traffic } from './charts.jsx';
 import { Explorer } from './grid.jsx';
 import { COUNTRIES, DEVICES, RANGES, SOURCES, useStore } from './store.js';
@@ -8,7 +9,7 @@ import './app.css';
 
 const ICONS = {
   overview: 'M3 11l9-8 9 8v10h-6v-6H9v6H3z', realtime: 'M12 2a10 10 0 100 20 10 10 0 000-20zm1 5v5l4 2-1 2-5-3V7z',
-  explorer: 'M3 3h18v4H3zM3 10h8v11H3zM14 10h7v11h-7z', segments: 'M12 3l9 16H3z',
+  explorer: 'M3 3h18v4H3zM3 10h8v11H3zM14 10h7v11h-7z', segments: 'M12 3l9 16H3z', analysis: 'M4 20V10h4v10zM10 20V4h4v16zM16 20v-7h4v7z',
 };
 const Icon = ({ name }) => <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d={ICONS[name]} fill="currentColor" /></svg>;
 const compact = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 });
@@ -136,7 +137,7 @@ function Segment({ country, device, rows, visible }) {
   );
 }
 
-const VIEWS = { overview: Overview, realtime: Realtime, explorer: Explorer, segments: Segments };
+const VIEWS = { overview: Overview, realtime: Realtime, explorer: Explorer, segments: Segments, analysis: Analysis };
 function App() {
   const view = useStore((s) => s.view), dark = useStore((s) => s.dark), load = useStore((s) => s.load);
   useEffect(() => { load(); }, []);
