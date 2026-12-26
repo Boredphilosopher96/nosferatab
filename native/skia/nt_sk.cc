@@ -249,7 +249,9 @@ sk_sp<SkTypeface> at_size(uint32_t font, const Font &f, float size) {
   return face;
 }
 #endif
-// The system takes milliseconds to answer, so every answer is kept, also the ones that say no.
+// The system takes milliseconds to answer, so answers are kept, also the ones that say no. Pages choose the
+// names, so after this many it starts over. Equal faces get their old numbers again.
+constexpr size_t kMatches = 4096;
 uint32_t match(const std::string &family, uint32_t weight, float stretch, uint32_t slant) {
   static std::shared_mutex lock;
   static auto *known = new std::unordered_map<std::string, uint32_t>;
@@ -269,6 +271,7 @@ uint32_t match(const std::string &family, uint32_t weight, float stretch, uint32
     id = with_style(set->matchStyle(want), weight, slant);
   }
   std::unique_lock l(lock);
+  if (known->size() >= kMatches) known->clear();
   known->emplace(std::move(key), id);
   return id;
 }
