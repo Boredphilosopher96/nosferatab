@@ -62,18 +62,12 @@ priv fn mark_responsive(mut p: Page) {
     }
 }
 
-/// What media queries see.
-priv fn media_of(p: Page) -> nt.css.Media {
-    let v = p.options.viewport
-    nt.css.Media { width: v.size.w.to_f64(), height: v.size.h.to_f64(), dppx: v.dpr.to_f64() }
-}
-
 /// Chooses images for the marked elements and asks for those that are not here. Answers whether any
 /// element was marked.
 priv fn choose_images(mut p: Page) -> bool {
     let marked = std.mem.take(mut p.marked)
     if marked.is_empty() { return false }
-    let media = media_of(p)
+    let media = p.media()
     for m in marked {
         if p.doc.resolve(m.node) is .Some(node) && !is_in_template(p.doc, node) { choose_image(mut p, node, m, media) }
     }
@@ -125,7 +119,15 @@ pub fn Page.find_images(mut p: Page) -> bool needs { nt.text.Shaper } {
     // Before the document is whole, styles would only be computed twice.
     if p.ready == .Loading || p.sheets_pending() { return chose }
     p.settle()
-    if p.stale == .Style { restyle(mut p) }
+    if p.stale == .Style {
+        // A frame will compute them. Before it, transitions would start between styles that never show.
+        if p.ready == .Complete && p.moves() { return chose }
+        // Scripts may have changed sheets since.
+        flush_sheets(mut p)
+        // Nobody has asked for a picture or a size yet, and no style can name an image.
+        if !p.styles.can_show_images() { return chose }
+        restyle(mut p)
+    }
     find_backgrounds(mut p) || chose
 }
 
@@ -133,15 +135,19 @@ pub fn Page.find_images(mut p: Page) -> bool needs { nt.text.Shaper } {
 /// were any.
 priv fn find_backgrounds(mut p: Page) -> bool {
     let count = p.styles.rare_count()
-    // The style tables were made again.
-    if count < p.seen_rare { p.seen_rare = 1 }
-    let wanted: Vec<str> = []
-    for i in p.seen_rare..count {
-        let .Some(v) = p.styles.rare_row(i).get(nt.css.prop.BACKGROUND_IMAGE) else { continue }
-        for k in 0..layer_count(v) {
-            if address_in(v, k) is .Some(a) { wanted.push(a.to_owned()) }
-        }
+    if p.styles.sweeps() != p.seen_sweeps {
+        p.seen_sweeps = p.styles.sweeps()
+        p.seen_rare = 1
+        p.seen_reused = 0
     }
+    let wanted: Vec<str> = []
+    let reuses = p.styles.rare_reuses()
+    for i in p.seen_reused..reuses {
+        let row = p.styles.rare_reuse(i)
+        if row < p.seen_rare { backgrounds_of(p.styles.rare_row(row), mut wanted) }
+    }
+    p.seen_reused = reuses
+    for i in p.seen_rare..count { backgrounds_of(p.styles.rare_row(i), mut wanted) }
     p.seen_rare = std.num.max(count, 1)
     let asked = false
     for address in wanted {
@@ -151,6 +157,13 @@ priv fn find_backgrounds(mut p: Page) -> bool {
         asked = true
     }
     asked
+}
+
+priv fn backgrounds_of(row: nt.style.RareGroup, mut to: Vec<str>) {
+    let .Some(v) = row.get(nt.css.prop.BACKGROUND_IMAGE) else { return }
+    for k in 0..layer_count(v) {
+        if address_in(v, k) is .Some(a) { to.push(a.to_owned()) }
+    }
 }
 
 /// Starts loading an image that is not here. Answers its row, or 0 when there are too many.
@@ -187,7 +200,7 @@ priv fn choose_image(mut p: Page, node: nt.base.NodeId, m: Marked, media: nt.css
     if had is .Some(h) && row != 0 && h.row == row && !m.anew {
         if h.density != c.density {
             p.images.show(m.node, nt.image.Shown { row, density: c.density })
-            p.invalidate(.Layout)
+            p.content_changed(node)
         }
         return
     }
@@ -200,14 +213,14 @@ priv fn choose_image(mut p: Page, node: nt.base.NodeId, m: Marked, media: nt.css
         }
     }
     p.images.show(m.node, nt.image.Shown { row, density: c.density })
-    p.invalidate(.Layout)
+    p.content_changed(node)
     let state = p.images.get(row).state
     if state == .Loading { p.images.wait(row, m.node) } else { tell(mut p, m.node, state != .Broken) }
 }
 
 priv fn no_image(mut p: Page, node: nt.base.NodeRef) {
     p.images.hide(node)
-    p.invalidate(.Layout)
+    p.content_changed(node.node)
 }
 
 /// Queues `load` or `error`.
@@ -273,8 +286,9 @@ priv fn image_arrived(mut p: Page, row: u32, move bytes: Vec<u8>, mime: view str
     // Chromium shows the `alt` text and an icon.
     if state == .Broken && !waiting.is_empty() { p.ledger.note(.Layout, .Visual, "layout.image-fallback", node) }
     // A background changes no sizes.
-    p.invalidate(if waiting.is_empty() { .Paint } else { .Layout })
+    p.invalidate(.Paint)
     for n in waiting {
+        p.content_changed(n.node)
         // One that shows something else by now waits for that.
         if p.images.shown(n) is .Some(s) && s.row == row { tell(mut p, n, state != .Broken) }
     }

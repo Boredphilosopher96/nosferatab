@@ -27,22 +27,28 @@ priv fn stage(name: view str, t: nt.page.StageTime) -> nt.proto.Stage {
 
 priv fn start_profile(h: nt.script.Host) needs { nt.script.Js } {
     let _ = h.realm({ mut r => r.trace = nt.script.Trace.new() })
+    let _ = h.page.with({ mut p => p.start_watch() })
     nt.inspect.start_profile(h)
 }
 
-priv fn perf(h: nt.script.Host) -> nt.proto.Answer needs { nt.script.Js } {
+priv fn perf(mut b: Browser, i: u64) -> nt.proto.Answer needs { nt.script.Js, nt.text.Shaper } {
+    let h = b.tabs[i].host
+    // What the last command changed was not on the screen yet.
+    h.look()
+    let _ = h.page.with({ mut p => p.stop_watch() })
     // Both ask V8, so they come before the page is taken.
     let profile = nt.inspect.stop_profile(h)
     let heap = nt.script.Js.heap()
     let trace = h.realm({ mut r => std.mem.replace(mut r.trace, nt.script.Trace.new()) }) ?? nt.script.Trace.new()
-    let answer = h.page.with({ mut p => tell(p, trace, profile, heap) }) ?? .Done
+    if profile is .Some(x) { b.tabs[i].profile = h.page.with({ mut p => summary(p, x) }) }
+    let answer = h.page.with({ mut p => tell(p, trace, b.tabs[i].profile, heap) }) ?? .Done
     // Asking twice gives the same answer.
     let slot = Option.Some(move trace)
     let _ = h.realm({ mut r => if std.mem.take(mut slot) is .Some(t) { r.trace = t } })
     answer
 }
 
-priv fn tell(p: nt.page.Page, trace: nt.script.Trace, profile: Option<nt.inspect.Profile>, heap: nt.script.HeapStats) -> nt.proto.Answer {
+priv fn tell(p: nt.page.Page, trace: nt.script.Trace, profile: Option<nt.proto.Profile>, heap: nt.script.HeapStats) -> nt.proto.Answer {
     let t = p.times
     let (elements, detached) = count_elements(p.doc)
     let stages: Vec<nt.proto.Stage> = [stage("load", t.load), stage("parse", t.parse), stage("style", t.style), stage("layout", t.layout), stage("paint", t.paint)]
@@ -67,10 +73,43 @@ priv fn tell(p: nt.page.Page, trace: nt.script.Trace, profile: Option<nt.inspect
         stages, elements, boxes: p.fragments.fragments.len().to_u32()
         slow: nt.proto.Slow {
             script_ms: trace.script_ms, forced, forced_count: trace.forced_count, forced_ms: trace.forced_ms, sampled: trace.forced_count > nt.script.ALL_TRACED, long, long_count: trace.long.len().to_u32() + trace.more_long
-            heap: nt.proto.Heap { used: heap.used, committed: heap.committed, external: heap.external }, detached
-            profile: match profile { .Some(x) => .Some(summary(p, x)), .None => .None }
+            heap: nt.proto.Heap { used: heap.used, committed: heap.committed, external: heap.external }, detached, profile: profile.clone(), sights: sights(p)
         }
     }
+}
+
+priv fn sights(p: nt.page.Page) -> Option<nt.proto.Sights> {
+    let .Some(seen) = p.sights() else { return .None }
+    seen.shifts.sort_by({ a, b => micros(b.score).cmp(micros(a.score)) })
+    let shifts: Vec<nt.proto.LayoutShift> = []
+    for s in seen.shifts {
+        if shifts.len() == MAX_SHOWN { break }
+        let (why, by): (nt.proto.ShiftCause, Option<nt.proto.ElementInfo>) = match s.push {
+            .Appeared { node } => (nt.proto.ShiftCause.Appeared, element_at(p, node))
+            .Resized { node, by } => {
+                // An image that leaves its size open is the usual reason, and has a remedy of its own.
+                let is_image = p.images.natural(node).is_some()
+                (if is_image { nt.proto.ShiftCause.ImageLoaded } else { nt.proto.ShiftCause.Resized { by } }, element_at(p, node))
+            }
+            .Font => (nt.proto.ShiftCause.Font, .None)
+            .Removed => (nt.proto.ShiftCause.Removed, .None)
+            .Itself => (nt.proto.ShiftCause.Itself, .None)
+        }
+        shifts.push(nt.proto.LayoutShift { score: s.score, ms: s.ms, element: element_at(p, s.node), dx: s.dx, dy: s.dy, others: s.others, why, by })
+    }
+    let largest: Option<nt.proto.LargestPaint> = .None
+    if seen.largest is .Some(l) {
+        largest = .Some(nt.proto.LargestPaint { element: element_at(p, l.node), is_image: l.is_image, w: l.w, h: l.h, ms: l.ms, work_ms: (l.at - seen.start).to_f64() / 1_000_000.0 })
+    }
+    .Some(nt.proto.Sights { score: seen.score, shifts, shift_count: seen.shift_count, largest })
+}
+
+/// The element, or the one that holds the text. None if it's gone.
+priv fn element_at(p: nt.page.Page, r: nt.base.NodeRef) -> Option<nt.proto.ElementInfo> {
+    let .Some(n) = p.doc.resolve(r) else { return .None }
+    if p.doc.kind(n) != .Element { n = p.doc.node(n).parent }
+    if n.is_none() || p.doc.kind(n) != .Element { return .None }
+    .Some(describe(p, n))
 }
 
 priv fn micros(ms: f64) -> u64 { (ms * 1000.0).max(0.0).to_u64() }
