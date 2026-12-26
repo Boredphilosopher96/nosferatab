@@ -2700,9 +2700,14 @@ void nt_v8_rt_free(nt_v8_rt *rt) {
 void nt_v8_set_user(nt_v8_rt *rt, uint64_t user) { rt->user = user; }
 int32_t nt_v8_pump(nt_v8_rt *rt, int32_t max) {
   if (!rt->iso) return 0;
-  Enter e(rt);
   int32_t n = 0;
-  while (n < max && v8__Platform__PumpMessageLoop(g_platform, rt->iso, false)) n++;
+  // Each task is a turn of its own for the watcher, since it can run scripts: those of a FinalizationRegistry.
+  for (bool more = true; more && n < max;) {
+    Enter e(rt);
+    more = v8__Platform__PumpMessageLoop(g_platform, rt->iso, false);
+    n += more;
+    if (rt->watch.stopped) return n;
+  }
   // WebAssembly compiles on other threads, and nothing says when they are done.
   if (!n && rt->iso->HasPendingBackgroundTasks()) {
     std::this_thread::sleep_for(std::chrono::microseconds(200));
