@@ -242,7 +242,8 @@ door, then load anything of a page.
   and `tools/check-sandbox.py` checks them from outside.
 - `compare --reference chromium` starts a program, so it runs without the sandbox and says so.
 - **Two ways it could fail to hold**, which tests must cover: a system service that does work on our behalf, and a descriptor that was open before the door closed.
-- If it costs more than 1 ms of the 17.5 ms start, we look for a cheaper way before we ship it, such as entering it beside V8's start.
+- macOS first translates the rules, which takes milliseconds: a first version added 13 ms to a blank page on GitHub's virtual
+  Mac. So a thread translates them while V8 starts, and the process enters the sandbox just before its first page.
 
 **So the keeper alone is not enough.** It keeps passwords from scripts, from the agent and out of the page's
 memory. Against machine code in the page's process it only holds together with the sandbox, which has to close

@@ -6,7 +6,7 @@ what it costs. It writes only below ./out and uses made-up files, no Keychain an
 
 --online also opens https://example.com, for the certificate check inside the sandbox.
 """
-import json, os, pathlib, shutil, statistics, subprocess, sys, threading, time
+import ctypes, json, os, pathlib, shutil, statistics, subprocess, sys, threading, time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 program = os.path.abspath(sys.argv[1])
@@ -133,5 +133,19 @@ for _ in range(25):
 on, off = (statistics.median(times[k]) for k in ("with", "without"))
 print(f"blank page, median of 25: {on:.2f} ms with the sandbox, {off:.2f} ms without, so it costs {on - off:.2f} ms")
 print("fastest: %.2f and %.2f ms" % (min(times["with"]), min(times["without"])))
+if is_mac:
+    # How much of it is the translation of the rules, which runs beside V8's start.
+    source = (pathlib.Path(__file__).parent.parent / "native/guard/sandbox.blood").read_text()
+    rules = "".join(source.split(f'priv const {name}: str = r#"')[1].split('"#\n')[0] for name in ("COMMON", "PAGES"))
+    start = time.perf_counter()
+    lib = ctypes.CDLL("/usr/lib/libsandbox.1.dylib")
+    lib.sandbox_compile_string.restype = ctypes.c_void_p
+    loaded = time.perf_counter()
+    spent = []
+    for _ in range(5):
+        begin = time.perf_counter()
+        good = lib.sandbox_compile_string(rules.encode(), None, ctypes.byref(ctypes.c_char_p()))
+        spent.append(f"{(time.perf_counter() - begin) * 1000:.2f}" if good else "refused")
+    print(f"loading the translator: {(loaded - start) * 1000:.2f} ms; translating: {', '.join(spent)} ms")
 shutil.rmtree(root)
 sys.exit(1 if failed else 0)
