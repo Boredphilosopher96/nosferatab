@@ -307,7 +307,7 @@ NT_API int32_t nt_v8_buffer(nt_v8_rt *, nt_v8_val, nt_v8_text *out);
 /* Copies to the start of such a value. Returns 0 when it is none or is too small. */
 NT_API int32_t nt_v8_write_bytes(nt_v8_rt *, nt_v8_val, const uint8_t *bytes, size_t len);
 // 0 for what is no view, 1 for one of shared memory, then in the order of view_name in engine.blood.
-int32_t nt_v8_view_kind(nt_v8_rt *rt, nt_v8_val value);
+NT_API int32_t nt_v8_view_kind(nt_v8_rt *rt, nt_v8_val value);
 /* A new Uint8Array. */
 NT_API nt_v8_val nt_v8_from_bytes(nt_v8_rt *, uint32_t world, const uint8_t *bytes, size_t len);
 
@@ -322,7 +322,7 @@ NT_API nt_v8_val nt_v8_null(nt_v8_rt *);
 NT_API nt_v8_val nt_v8_array(nt_v8_rt *, uint32_t world, const nt_v8_val *items, size_t len);
 NT_API int32_t nt_v8_same(nt_v8_rt *, nt_v8_val, nt_v8_val);
 // An object's own hash, which it keeps for life. 0 for other values.
-uint32_t nt_v8_hash(nt_v8_rt *, nt_v8_val);
+NT_API uint32_t nt_v8_hash(nt_v8_rt *, nt_v8_val);
 
 /* Wrappers. A world has one per node or object for as long as scripts can reach it. All wrappers
  * of a tree keep each other alive. `root` is the top of the node's tree, which gets a wrapper too,

@@ -106,6 +106,11 @@ seal() {
   shift 3
   tmp=$(dirname "$1")
   grep -oE "\b(${prefix})[a-z0-9_]+\(" "$header" | tr -d '(' | sort -u > "$tmp/names"
+  # Only the linker on macOS refuses to show a hidden function, so this finds it anywhere.
+  if grep -q '^#define NT_API' "$header" && grep -nE "^[a-z].*\b(${prefix})[a-z0-9_]+\(" "$header"; then
+    echo "$header: these functions need NT_API" >&2
+    return 1
+  fi
   if [ $os = macos ]; then
     sed 's/^/_/' "$tmp/names" > "$tmp/exports"
     "$cxx" -arch arm64 -r -nostdlib -Wl,-exported_symbols_list,"$tmp/exports" -o "$tmp/sealed.o" "$@"
