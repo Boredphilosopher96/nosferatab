@@ -1,0 +1,625 @@
+/// The windows of a browser context and how they reach each other: `window.open`, `opener`, `close()`
+/// and named targets. After Blink's core/page/create_window.cc and core/frame/dom_window.cc. Those of
+/// frames are in windows.blood.
+///
+/// Each page has a runtime group of its own, so a script gets an object of ours for the window of another
+/// page. It forwards to the real one, whose objects it hands out as they are.
+namespace nt.script
+
+const WINDOW_OPEN: u32 = 0x7200
+const WINDOW_CLOSE: u32 = 0x7201
+const POPUP_CLOSED: u32 = 0x7202
+const WINDOW_OPENER: u32 = 0x7203
+/// `focus()` and `blur()` of another window, which change nothing here.
+const OTHER_FOCUS: u32 = 0x7204
+const OTHER_SELF: u32 = 0x7210
+const OTHER_CLOSED: u32 = 0x7211
+const OTHER_CLOSE: u32 = 0x7212
+const OTHER_POST: u32 = 0x7213
+const OTHER_OPENER: u32 = 0x7214
+const OTHER_LENGTH: u32 = 0x7215
+const OTHER_LOCATION: u32 = 0x7216
+const OTHER_NAMED: u32 = 0x7217
+const OTHER_NAMED_SET: u32 = 0x7218
+const OTHER_HREF: u32 = 0x7220
+const OTHER_REPLACE: u32 = 0x7221
+const OTHER_PART: u32 = 0x7222
+const OTHER_PART_SET: u32 = 0x7223
+priv const OTHER_EVAL: u32 = 0x7224
+
+/// The windows of one browser context, which its pages and its driver share.
+@derive(Copy, Eq, Show)
+pub struct Windows { pub raw: u64 }
+
+/// One window. It keeps its number through all its documents.
+priv struct Pane {
+    id: u32
+    host: Host
+    /// The window that `opener` gives, or 0.
+    opener: u32
+    /// Windows find each other by name only if one led to the other.
+    family: u32
+    /// Scripts may close it.
+    by_script: bool
+    is_closing: bool
+}
+
+/// What the driver has to do for the pages, in this order.
+pub enum WindowAsk {
+    /// A new window for a link or a form. [[make_window]] makes it.
+    Make { opening: Opening }
+    /// A script has made this one, and it needs a tab.
+    Made { window: u32, opening: Opening }
+    Close { window: u32 }
+    /// A link leads to a file. The network session has a request for it under `owner`. `from` is the page.
+    Save { window: u32, owner: u32, url: str, name: str, from: str }
+}
+
+/// A wish for a new window.
+pub struct Opening {
+    /// The window that asks.
+    pub from: u32
+    /// Empty for an empty page.
+    pub url: str
+    /// `_blank` for one without a name.
+    pub name: str
+    /// Whether `opener` shows it the window that asks.
+    pub has_opener: bool
+    /// Whether it counts as opened by that page at all. Those of a middle click don't.
+    pub is_related: bool
+    /// How it gets there.
+    pub way: Navigation
+    pub width: Option<u32>
+    pub height: Option<u32>
+    /// What CDP calls `windowFeatures`.
+    pub features: Vec<str>
+}
+
+/// How new windows are made.
+pub struct WindowOptions {
+    pub hosts: Hosts
+    pub net: nt.net.SessionRef
+    pub virtual_time: bool
+    /// Numbers of nodes must differ between documents, because a driver may keep them.
+    pub numbers_nodes: bool
+    pub canvas_words: bool
+    /// The most windows at a time.
+    pub limit: u64
+}
+
+priv struct Table {
+    rows: Vec<Pane>
+    asks: Vec<WindowAsk>
+    options: WindowOptions
+    last_window: u32
+    last_owner: u32
+}
+
+priv const WINDOWS_KEY: std.hot.BoxKey<Table> = std.hot.box_key<Table>()
+
+pub fn Windows.none() -> Windows { Windows { raw: 0 } }
+pub fn Windows.open(move options: WindowOptions) -> Windows {
+    Windows { raw: std.hot.box_new_shared(Table { rows: [], asks: [], options, last_window: 0, last_owner: 0 }) }
+}
+/// Close the pages first.
+pub fn Windows.close(w: Windows) { let _ = std.hot.try_box_drop<Table>(w.raw) }
+
+/// Like the page, the table must not be held while JavaScript runs.
+fn Windows.with<R>(w: Windows, f: (mut Table) -> R from { f }) -> Option<R> {
+    if w.raw == 0 { return .None }
+    match std.hot.try_box_ticket<Table>(w.raw, WINDOWS_KEY) {
+        .Claimed(ticket) => {
+            let (lease, table) = std.hot.box_open(move ticket)
+            let r = f(mut table)
+            std.hot.box_restore(move lease, move table)
+            .Some(r)
+        }
+        .Busy => .None
+        .Invalid => .None
+    }
+}
+
+priv fn Table.at(t: Table, id: u32) -> Option<u64> {
+    for i in 0..t.rows.len() { if t.rows[i].id == id { return .Some(i) } }
+    .None
+}
+/// How many numbers [[Windows.new_owner]] and new windows took so far.
+pub fn Windows.owners(w: Windows) -> u32 { w.with({ mut t => t.last_owner }) ?? 0 }
+
+/// The next number for a document in the network session.
+pub fn Windows.new_owner(w: Windows) -> u32 {
+    w.with() { mut t =>
+        t.last_owner += 1
+        t.last_owner
+    } ?? 0
+}
+
+/// Adds the window of a page that the driver opened.
+pub fn Windows.add(w: Windows, h: Host) -> u32 {
+    let id = w.with() { mut t =>
+        t.last_window += 1
+        t.rows.push(Pane { id: t.last_window, host: h, opener: 0, family: t.last_window, by_script: false, is_closing: false })
+        t.last_window
+    } ?? 0
+    h.join_windows(w, id)
+    id
+}
+
+/// Gives a window its next document. The old one's host is closed already.
+pub fn Windows.show(w: Windows, id: u32, h: Host) {
+    let _ = w.with({ mut t => if t.at(id) is .Some(i) { t.rows[i].host = h } })
+    h.join_windows(w, id)
+}
+
+/// Whether another page opened the window, which keeps its name wherever it goes.
+pub fn Windows.has_opener(w: Windows, id: u32) -> bool { w.with({ mut t => match t.at(id) { .Some(i) => t.rows[i].opener != 0, .None => false } }) ?? false }
+
+pub fn Windows.remove(w: Windows, id: u32) {
+    let _ = w.with({ mut t => t.rows.retain({ r => r.id != id }) })
+}
+
+pub fn Windows.take_asks(w: Windows) -> Vec<WindowAsk> { w.with({ mut t => std.mem.take(mut t.asks) }) ?? [] }
+
+pub fn Windows.host(w: Windows, id: u32) -> Option<Host> { w.with({ mut t => match t.at(id) { .Some(i) => Option.Some(t.rows[i].host), .None => Option.None } }) ?? .None }
+
+priv fn Host.join_windows(h: Host, w: Windows, id: u32) {
+    let _ = h.with_web() { mut s =>
+        s.windows = w
+        s.window = id
+    }
+    // Which `sessionStorage` it has.
+    let _ = h.page.with({ mut p => p.tab = id })
+}
+
+/// The windows of the context, and the one that a document is in, however deep.
+fn Host.windows(h: Host) -> (Windows, u32) { topmost(h).with_web({ mut s => (s.windows, s.window) }) ?? (Windows.none(), 0) }
+
+/// The origin of a page's scripts.
+priv fn own_origin(h: Host) -> str { h.page.with({ mut p => origin_of(p.asker()) }) ?? "null" }
+
+/// Whether a script of another page is running, which called into this one.
+priv fn is_called_from_another(h: Host) -> bool {
+    let (ws, id) = h.windows()
+    ws.with({ mut t => t.rows.any({ r => r.id != id && r.host.realm({ mut m => m.depth > 0 }) == .Some(true) }) }) ?? false
+}
+
+// New windows
+
+/// Makes the window that `o` asks for, with an empty page, and starts it on its way to the URL. `None`
+/// when there are too many.
+pub fn make_window(ws: Windows, o: Opening) -> Option<u32> needs { Js, std.sys.Clock, nt.text.Shaper, nt.paint.Raster } {
+    let known = ws.with() { mut t =>
+        if t.rows.len() >= t.options.limit { return Option.None }
+        let .Some(i) = t.at(o.from) else { return Option.None }
+        t.last_owner += 1
+        Option.Some((t.rows[i].host, t.last_owner, t.options.hosts, t.options.net, (t.options.virtual_time, t.options.numbers_nodes, t.options.canvas_words)))
+    } ?? .None
+    let (from, owner, hosts, net, (virtual_time, numbers, words)) = known?
+    let key: [u8; 16] = [0; 16]
+    let _ = from.with_web({ mut w => w.random.fill(mut key) })
+    let (seen, home, base, store) = from.page.with({ mut p => (p.options, p.maker(), p.base_url.clone(), p.store) })?
+    let size = nt.base.Size { w: side_of(o.width, seen.viewport.size.w), h: side_of(o.height, seen.viewport.size.h) }
+    let page = nt.page.Page.new(std.crypto.SipKey.from_bytes(key), nt.page.Options { viewport: nt.layout.Viewport { size, dpr: seen.viewport.dpr }, virtual_time, media: seen.media })
+    page.join(net, owner)
+    page.keep_in(store, 0)
+    if numbers { page.set_number(owner) }
+    page.images.page = nt.paint.Raster.open_page()
+    page.canvases.keep_words = words
+    if o.has_opener { page.home = .Some(home.clone()) }
+    page.home_base = .Some(base.clone())
+    let h = Host.open(move page, hosts, hosts.reserve())
+    let id = ws.with() { mut t =>
+        t.last_window += 1
+        let id = t.last_window
+        let family = match t.at(o.from) { .Some(i) if o.has_opener => t.rows[i].family, _ => id }
+        t.rows.push(Pane {
+            id, host: h, opener: if o.has_opener { o.from } else { 0 }, family, by_script: o.is_related, is_closing: false
+        })
+        id
+    } ?? 0
+    h.join_windows(ws, id)
+    if o.name != "_blank" { let _ = h.with_web({ mut w => w.subframes.name = o.name.clone() }) }
+    if o.has_opener { let _ = store.with({ mut s => s.copy_session(o.from, id) }) }
+    // The empty page is complete before the script that opened it goes on.
+    begin_load(h, nt.net.Url.blank(), [], "utf-8")
+    let steps: u32 = 0
+    while steps < 16 && !has_reached(h, .Load) && advance_load(h) { steps += 1 }
+    if !o.url.is_empty() {
+want(h, Navigation { replaces: true, ..o.way.clone() })
+    }
+    .Some(id)
+}
+
+priv fn side_of(asked: Option<u32>, given: nt.base.Lu) -> nt.base.Lu { match asked { .Some(n) => nt.base.Lu.from_px(std.num.clamp(n, 100, 16_384).to_i32()), .None => given } }
+
+/// Whether the page asked to be replaced, and [[take_navigation]] would say by what.
+pub fn wants_navigation(h: Host) -> bool { h.with_web({ mut w => w.history.wanted.is_some() }) ?? false }
+
+/// Where a link or a form wants something shown.
+priv struct Lead {
+    target: str
+    has_opener: bool
+    /// Asked for with the middle button or a key, so in a tab of its own.
+    is_apart: bool
+}
+
+/// Blink's SecurityOrigin::CanDisplay, and its block of top-level data URLs: a page can't show local
+/// files or a page of its own making under the user's eyes.
+fn may_lead(h: Host, to: nt.net.Url) -> bool {
+    let is_local = page_url(h).scheme == "file" || own_origin(h) == "file://"
+    if to.scheme != "data" && to.scheme != "javascript" && (to.scheme != "file" || is_local) { return true }
+    note(h, if to.scheme == "javascript" { "navigate.javascript" } else { "navigate.blocked" }, no_node())
+    false
+}
+
+/// The window of the same family with this name.
+priv fn named_window(h: Host, name: view str) -> Option<u32> {
+    let (ws, own) = h.windows()
+    let kin = ws.with() { mut t =>
+        let .Some(i) = t.at(own) else { return [] }
+        [(r.id, r.host) for r in t.rows if r.family == t.rows[i].family && !r.is_closing]
+    } ?? []
+    for (id, host) in kin { if window_name(host) == name { return .Some(id) } }
+    .None
+}
+
+/// Takes the window that `a` names to a document, for a link or a form.
+@inline(never)
+priv fn show_in(h: Host, n: Navigation, a: Lead) needs { Js, nt.text.Shaper } {
+    if go_to_window(h, if a.is_apart { "_blank" } else { a.target }, n) { return }
+    let to = nt.net.Url.parse(n.url, .None) ?? nt.net.Url.blank()
+    if !may_lead(h, to) { return }
+    let (ws, own) = h.windows()
+    if !a.is_apart && named_window(h, a.target) is .Some(id) && ws.host(id) is .Some(there) { return move_other(there, n) }
+    if ws.raw == 0 { return note(h, "input.link-to-new-window", no_node()) }
+    let opening = Opening {
+        from: own, url: to.href(), name: if a.is_apart { "_blank" } else { a.target.clone() }, has_opener: a.has_opener && !a.is_apart, is_related: !a.is_apart, way: n.clone()
+        width: .None, height: .None, features: plain_features(a.has_opener)
+    }
+    let slot = Option.Some(move opening)
+    let _ = ws.with() { mut t =>
+        // A page that clicks its own links in a loop gets no more than fit.
+        if t.asks.len() < t.options.limit && std.mem.replace(mut slot, .None) is .Some(o) { t.asks.push(.Make { opening: o }) }
+    }
+}
+
+/// How much of a `download` attribute counts. No file system takes more, whatever is cut out of it.
+priv const MAX_ASKED: u64 = 4096
+
+/// Whether a link's `download` attribute counts, after SecurityOrigin::CanReadContent. A link to another
+/// site is an ordinary one.
+fn may_save(h: Host, to: nt.net.Url) -> bool {
+    match to.scheme {
+        "data" => true
+        "http" | "https" => origin_of(to) == own_origin(h)
+        // Those of pages without an origin don't say whose they are.
+        "blob" => origin_of(to) is "null" || origin_of(to) == own_origin(h)
+        _ => false
+    }
+}
+
+/// Saves what a link leads to, under the name that it asks for. The request starts at once, because
+/// scripts drop a `blob:` address right after the click.
+@inline(never)
+fn save_link(h: Host, link: nt.base.NodeRef, to: nt.net.Url, asked: view str, policy: nt.net.ReferrerPolicy) {
+    let (ws, own) = h.windows()
+    let is_full = ws.with({ mut t => t.asks.len() >= t.options.limit }) ?? true
+    if is_full { return note(h, "input.download", link) }
+    let owner = ws.new_owner()
+    let from = page_url(h)
+    let _ = h.page.with() { mut p =>
+        let ask = nt.net.Ask.get(to, .Other, owner, p.base_url)
+        ask.from = from.clone()
+        ask.mode = .Navigate
+        ask.policy = policy
+        ask.stream = true
+        ask.saves = true
+        let (old, slot) = (p.net_owner, Option.Some(move ask))
+        p.net.with() { mut s =>
+            s.inherit(owner, old)
+            if std.mem.replace(mut slot, .None) is .Some(a) { let _ = s.start_for(a, old) }
+        }
+    }
+    let end = asked.floor_char_boundary(MAX_ASKED)
+    let ask = Option.Some(WindowAsk.Save { window: own, owner, url: to.without_fragment(), name: asked[0..end].clone(), from: from.href() })
+    let _ = ws.with({ mut t => if std.mem.replace(mut ask, .None) is .Some(a) { t.asks.push(a) } })
+}
+
+priv fn plain_features(has_opener: bool) -> Vec<str> {
+    let all: Vec<str> = ["menubar", "toolbar", "status", "scrollbars", "resizable"]
+    if !has_opener { all.push("noopener") }
+    all
+}
+
+/// The words and sizes of `window.open`'s third argument. After Blink's
+/// core/page/create_window.cc, GetWindowFeaturesFromString.
+priv struct Features { all: Vec<str>, noopener: bool, noreferrer: bool, width: Option<u32>, height: Option<u32> }
+
+priv fn is_gap(b: u8) -> bool { b <= ' ' || b == ',' || b == '=' }
+
+priv fn features_of(given: view str) -> Features {
+    let f = Features { all: [], noopener: false, noreferrer: false, width: .None, height: .None }
+    let i: u64 = 0
+    while i < given.len() {
+        while i < given.len() && is_gap(given.byte(i)) { i += 1 }
+        let from = i
+        while i < given.len() && !is_gap(given.byte(i)) { i += 1 }
+        let word = given[from..i].lower()
+        while i < given.len() && given.byte(i) != ',' && given.byte(i) != '=' && is_gap(given.byte(i)) { i += 1 }
+        let value = ""
+        if i < given.len() && given.byte(i) == '=' {
+            while i < given.len() && given.byte(i) != ',' && is_gap(given.byte(i)) { i += 1 }
+            let start = i
+            while i < given.len() && !is_gap(given.byte(i)) { i += 1 }
+            value = given[start..i].lower()
+        }
+        let number = std.num.parse_f64(value) ?? 0.0
+        let is_on = value.is_empty() || value is "yes" | "true" || number != 0.0
+        let size: Option<u32> = if number >= 1.0 { .Some(std.num.min(number, 16_384.0).to_u32()) } else { .None }
+        match word {
+            "noopener" => { f.noopener = is_on }
+            "noreferrer" => { f.noreferrer = is_on }
+            "width" | "innerwidth" => { f.width = size }
+            "height" | "innerheight" => { f.height = size }
+            _ => {}
+        }
+    }
+    f.all = plain_features(!(f.noopener || f.noreferrer))
+    if f.width is .Some(n) { f.all.push("width=$n") }
+    if f.height is .Some(n) { f.all.push("height=$n") }
+    f
+}
+
+/// `window.open()`, also as `document.open()` with three arguments.
+priv fn open_window(c: Call, args: [Arg], text: view str) needs { Js, std.sys.Clock, nt.text.Shaper, nt.paint.Raster } {
+    let h = c.host
+    let word = if arg(args, 0).kind == UNDEFINED { "" } else { arg_string(args, 0, text) }
+    let name = if arg(args, 1).kind == UNDEFINED { "_blank" } else { arg_string(args, 1, text) }
+    if name.is_empty() { name = "_blank" }
+    let f = features_of(arg_text(args, 2, text))
+    let to: Option<nt.net.Url> = .None
+    if !word.is_empty() {
+        let base = h.page.with({ mut p => p.base_url.clone() }) ?? nt.net.Url.blank()
+        to = nt.net.Url.parse(word, .Some(base))
+        if to.is_none() { return Js.throw_dom("SyntaxError", "Unable to open a window with invalid URL '$word'.\n") }
+    }
+    if to is .Some(u) && u.scheme != "javascript" && !may_lead(h, u) { return Js.ret_null() }
+    let apart = f.noopener || f.noreferrer
+    let way = navigation(h, match to { .Some(u) => u.href(), .None => "" })
+    if f.noreferrer { way.policy = .NoReferrer }
+    let there: Option<Host> = if apart && !name.starts_with("_") { .None } else { frame_named(h, name) }
+    if there is .Some(x) {
+        if to is .Some(u) { if may_send(h, x, u) { move_other(x, way) } else { note(h, "navigate.blocked", no_node()) } }
+        return if apart { Js.ret_null() } else { ret_window(c, there) }
+    }
+    if to is .Some(u) && !may_lead(h, u) || h.page.with({ mut p => p.is_denied(nt.page.NO_POPUPS) }) == .Some(true) { return Js.ret_null() }
+    let (ws, own) = h.windows()
+    if ws.raw == 0 {
+        note(h, "js.window.open", no_node())
+        return Js.ret_null()
+    }
+    if !apart && !name.eq_ignore_ascii_case("_blank") && named_window(h, name) is .Some(id) {
+        if to.is_some() && ws.host(id) is .Some(x) { move_other(x, way) }
+        return ret_popup(c, id)
+    }
+    let is_empty = match to { .Some(u) => u.href() == "about:blank", .None => true }
+    let opening = Opening {
+        from: own, url: if is_empty { "" } else { match to { .Some(u) => u.href(), .None => "" } }, name, has_opener: !apart, is_related: true, way
+        width: f.width, height: f.height, features: f.all.clone()
+    }
+    let .Some(id) = make_window(ws, opening) else {
+        note(h, "js.window.open.too-many", no_node())
+        return Js.ret_null()
+    }
+    let slot = Option.Some(move opening)
+    let _ = ws.with({ mut t => if std.mem.replace(mut slot, .None) is .Some(o) { t.asks.push(.Made { window: id, opening: o }) } })
+    if apart { Js.ret_null() } else { ret_popup(c, id) }
+}
+
+/// The window that a name means within the page: itself, one around it or a frame.
+priv fn frame_named(h: Host, name: view str) -> Option<Host> needs { Js, std.sys.Clock, nt.text.Shaper } {
+    if name.eq_ignore_ascii_case("_blank") { return .None }
+    if name.eq_ignore_ascii_case("_self") || window_name(h) == name { return .Some(h) }
+    if name.eq_ignore_ascii_case("_top") { return .Some(topmost(h)) }
+    if name.eq_ignore_ascii_case("_parent") { return .Some(match around(h) { .Some(a) => a.host, .None => h }) }
+    for top in [h, topmost(h)] {
+        for x in family(top) {
+            if window_name(x) == name { return .Some(x) }
+            for node in frame_nodes(x) { if frame_name(x, node) == name { return subframe_host(x, node) } }
+        }
+    }
+    .None
+}
+
+/// Answers with a window as a script of this page sees it.
+priv fn ret_popup(c: Call, id: u32) needs { Js } {
+    if id == c.host.windows().1 { return ret_window(c, .Some(topmost(c.host))) }
+    ret_own(Js.object(c.world, ObjectRef { interface: OTHER_WINDOW, id }))
+}
+
+/// `close()`. Scripts can close only what scripts have opened, or what has no history to lose.
+priv fn close_window(c: Call, id: u32) needs { Js } {
+    let (ws, _) = c.host.windows()
+    let .Some(host) = ws.host(id) else { return }
+    let entries = host.with_web({ mut w => std.num.max(w.history.entries.len(), 1) + w.history.before + w.history.after }) ?? 1
+    let _ = ws.with() { mut t =>
+        let .Some(i) = t.at(id) else { return }
+        if t.rows[i].is_closing || !t.rows[i].by_script && entries > 1 { return }
+        t.rows[i].is_closing = true
+        t.asks.push(.Close { window: id })
+    }
+}
+
+// The interface
+
+/// Members that `Window` has for this.
+priv fn popup_ties() -> Vec<Member> {
+    let t: Vec<Member> = []
+    m(mut t, "open", "|SSE", WINDOW_OPEN)
+    m(mut t, "close", "", WINDOW_CLOSE)
+    g(mut t, "closed", POPUP_CLOSED)
+    gs(mut t, "opener", "o", WINDOW_OPENER)
+    t
+}
+
+/// What a page of another origin may use, and the way to everything else.
+priv fn other_window_members() -> Vec<Member> {
+    let t: Vec<Member> = []
+    for name in ["window", "self", "frames", "parent", "top"] { g(mut t, name, OTHER_SELF) }
+    g(mut t, "closed", OTHER_CLOSED)
+    g(mut t, "length", OTHER_LENGTH)
+    gs(mut t, "opener", "o", OTHER_OPENER)
+    gs(mut t, "location", "S", OTHER_LOCATION)
+    m(mut t, "close", "", OTHER_CLOSE)
+    m(mut t, "focus", "", OTHER_FOCUS)
+    m(mut t, "blur", "", OTHER_FOCUS)
+    m(mut t, "postMessage", "o|oo", OTHER_POST)
+    m(mut t, "eval", "S", OTHER_EVAL)
+    t.push(row("", .Named, OTHER_NAMED, "S"))
+    t.push(row("", .NamedSet, OTHER_NAMED_SET, "So"))
+    t
+}
+
+/// The `location` of a window of another origin. One of the same origin gives its own.
+priv fn other_location_members() -> Vec<Member> {
+    let t: Vec<Member> = []
+    gs(mut t, "href", "S", OTHER_HREF)
+    m(mut t, "replace", "S", OTHER_REPLACE)
+    t.push(row("", .Named, OTHER_PART, "S"))
+    t.push(row("", .NamedSet, OTHER_PART_SET, "So"))
+    t
+}
+
+priv fn other_setup(name: view str) -> str {
+    "C => { Object.defineProperty(C.prototype, Symbol.toStringTag, { value: '$name', configurable: true }); delete C.prototype.constructor; }"
+}
+
+priv fn window_op(c: Call, args: [Arg], text: view str) needs { Js, std.sys.Clock, nt.text.Shaper, nt.paint.Raster } {
+    let (ws, own) = c.host.windows()
+    let sets = c.op & SETS != 0
+    let id = c.this.at
+    match c.op & ~SETS {
+        WINDOW_OPEN => open_window(c, args, text)
+        // Nobody closes a frame, and it has no opener.
+        WINDOW_CLOSE if around(c.host).is_some() => {}
+        WINDOW_CLOSE => close_window(c, own)
+        POPUP_CLOSED if around(c.host).is_some() => Js.ret_bool(is_detached(c.host))
+        WINDOW_OPENER if around(c.host).is_some() && !sets => Js.ret_null()
+        POPUP_CLOSED => Js.ret_bool(ws.with({ mut t => match t.at(own) { .Some(i) => t.rows[i].is_closing, .None => false } }) ?? false)
+        WINDOW_OPENER => if sets { set_opener(c, own, arg(args, 0), text) } else { ret_opener(c, own) }
+        OTHER_FOCUS => {}
+        OTHER_SELF => ret_popup(c, id)
+        OTHER_CLOSED => Js.ret_bool(ws.with({ mut t => match t.at(id) { .Some(i) => t.rows[i].is_closing, .None => true } }) ?? true)
+        OTHER_CLOSE => close_window(c, id)
+        OTHER_LENGTH => Js.ret_number(match ws.host(id) { .Some(x) => frame_nodes(x).len().to_f64(), .None => 0.0 })
+        OTHER_OPENER => if !sets { ret_opener(c, id) } else { set_other(c, id, "opener", arg(args, 0), text) }
+        OTHER_POST => {
+            let .Some(to) = ws.host(id) else { return }
+            post_between(caller_of(c), to, args, text)
+        }
+        OTHER_EVAL => {
+            // V8 lets no code of one context make code in another, so its own `eval` would do nothing.
+            if !is_same_origin(c, id) { return throw_blocked(c, "eval", "Window", false) }
+            let .Some(h) = ws.host(id) else { return }
+            let world = main_world(h)
+            make_ready(h, world)
+            match try Js.run(world, arg_text(args, 0, text), "", 1) { .Ok(v) => ret_own(v), .Err(e) => rethrow(move e) }
+        }
+        OTHER_LOCATION if sets => lead_other(c, id, arg_text(args, 0, text), false)
+        OTHER_LOCATION => if is_same_origin(c, id) { peek(c, id, "location") } else { ret_own(Js.object(c.world, ObjectRef { interface: OTHER_PLACE, id })) }
+        OTHER_NAMED => {
+            let name = arg_text(args, 0, text)
+            if is_same_origin(c, id) { peek(c, id, name) } else if name == "then" || ws.host(id).is_none() { Js.ret_missing() } else { throw_blocked(c, name, "Window", false) }
+        }
+        OTHER_NAMED_SET => {
+            let name = arg_text(args, 0, text)
+            if is_same_origin(c, id) { set_other(c, id, name, arg(args, 1), text) } else if ws.host(id).is_some() { throw_blocked(c, name, "Window", true) }
+        }
+        OTHER_HREF if sets => lead_other(c, id, arg_text(args, 0, text), false)
+        OTHER_HREF => throw_blocked(c, "href", "Location", false)
+        OTHER_REPLACE => lead_other(c, id, arg_text(args, 0, text), true)
+        OTHER_PART => if arg_text(args, 0, text) == "then" { Js.ret_missing() } else { throw_blocked(c, arg_text(args, 0, text), "Location", false) }
+        OTHER_PART_SET => throw_blocked(c, arg_text(args, 0, text), "Location", true)
+        _ => Js.throw_type("Illegal invocation")
+    }
+}
+
+priv fn is_same_origin(c: Call, id: u32) -> bool { c.host.windows().0.host(id) is .Some(x) && shares_origin(c.host, x) }
+
+priv fn ret_opener(c: Call, id: u32) needs { Js } {
+    let (ws, _) = c.host.windows()
+    let opener = ws.with() { mut t =>
+        let .Some(i) = t.at(id) else { return 0u32 }
+        // One that is gone is no opener any more.
+        if t.at(t.rows[i].opener).is_none() { 0u32 } else { t.rows[i].opener }
+    } ?? 0
+    if opener == 0 { Js.ret_null() } else { ret_popup(c, opener) }
+}
+
+/// `null` cuts the tie. Any other value stands in for it, as an ordinary property.
+priv fn set_opener(c: Call, id: u32, v: Arg, text: view str) needs { Js } {
+    let (ws, _) = c.host.windows()
+    if v.kind == NULL {
+        let _ = ws.with({ mut t => if t.at(id) is .Some(i) { t.rows[i].opener = 0 } })
+        return
+    }
+    let given = own_arg(v, text)
+    call_in(c, c.world, "v => { Object.defineProperty(globalThis, 'opener', { value: v, writable: true, configurable: true, enumerable: true }); }", [given])
+    Js.drop_value(given)
+}
+
+/// Calls a function of ours in a world and answers with what it gives.
+priv fn call_in(c: Call, world: World, source: view str, args: [Value]) needs { Js } {
+    let function = match try Js.run(world, source, "", 1) {
+        .Ok(f) => f
+        .Err(e) => { return rethrow(move e) }
+    }
+    let this = Js.undefined()
+    match try Js.call(world, function, this, args) {
+        .Ok(v) => ret_own(v)
+        .Err(e) => rethrow(move e)
+    }
+    Js.drop_value(this)
+    Js.drop_value(function)
+}
+
+/// Reads a global of another window. The window's own functions want it as `this`.
+priv const PEEK: str = "name => { const v = globalThis[name]; return typeof v === 'function' && Window.prototype[name] === v ? v.bind(globalThis) : v; }"
+
+priv fn peek(c: Call, id: u32, name: view str) needs { Js } {
+    let .Some(h) = c.host.windows().0.host(id) else { return Js.ret_missing() }
+    let world = main_world(h)
+    make_ready(h, world)
+    let word = Js.text(name)
+    call_in(c, world, PEEK, [word])
+    Js.drop_value(word)
+}
+
+priv fn set_other(c: Call, id: u32, name: view str, v: Arg, text: view str) needs { Js } {
+    if !is_same_origin(c, id) { return throw_blocked(c, name, "Window", true) }
+    let .Some(h) = c.host.windows().0.host(id) else { return }
+    let world = main_world(h)
+    make_ready(h, world)
+    let word = Js.text(name)
+    let given = own_arg(v, text)
+    call_in(c, world, "(name, v) => { globalThis[name] = v; }", [word, given])
+    Js.drop_value(given)
+    Js.drop_value(word)
+}
+
+/// Sends another window to a URL, which counts from the page that says so.
+priv fn lead_other(c: Call, id: u32, word: view str, replaces: bool) needs { Js, nt.text.Shaper } {
+    let .Some(there) = c.host.windows().0.host(id) else { return }
+    let base = c.host.page.with({ mut p => p.base_url.clone() }) ?? nt.net.Url.blank()
+    let .Some(to) = nt.net.Url.parse(word, .Some(base)) else { return Js.throw_dom("SyntaxError", "'$word' is not a valid URL.") }
+    if may_lead(c.host, to) { move_other(there, Navigation { replaces, ..navigation(c.host, to.href()) }) }
+}
+
+priv fn throw_blocked(c: Call, name: view str, interface: view str, sets: bool) needs { Js } {
+    let origin = own_origin(c.host)
+    if origin == "file://" { origin = "null" }
+    let what = if sets { "Failed to set a named property '$name' on '$interface'" } else { "Failed to read a named property '$name' from '$interface'" }
+    let message = Js.text("$what: Blocked a frame with origin \"$origin\" from accessing a cross-origin frame.")
+    call_in(c, c.world, "message => { throw new DOMException(message, 'SecurityError'); }", [message])
+    Js.drop_value(message)
+}
