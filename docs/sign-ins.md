@@ -165,7 +165,9 @@ Touch ID or the Mac's password. This is built, and not yet tried with a person:
 **This only holds if nobody can go around our program.** Another program that wants the key gets the Keychain's prompt.
 But a shell could load a library into ours (`DYLD_INSERT_LIBRARIES`) and read the key as if it were us. The hardened
 runtime of macOS stops that. `tools/sign-mac.sh` signs a build with it, and gives up only what V8's compiler needs.
-A build without it refuses to use the Keychain and says why.
+A build without it, or one whose signature gives up anything more, refuses to use the Keychain and says why.
+The Keychain knows a process by its signature, whatever sandbox it is in. So code that isn't ours may never run
+under the signature that opens the vault.
 On a Mac whose System Integrity Protection was switched off, macOS takes such orders for every program, so there the
 signature doesn't help, and we don't notice it. Don't keep real passwords in the vault of such a Mac.
 
