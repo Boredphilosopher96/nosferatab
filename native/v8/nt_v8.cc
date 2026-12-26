@@ -939,13 +939,16 @@ void lend_failure(nt_v8_rt *rt, Failure &f, nt_v8_failure *o) {
   f.value.Reset();
 }
 
+// A script can fail without a pause, and nobody takes its reports before it ends. Those beyond this are lost.
+constexpr size_t kReports = 100000, kImports = 100000;
+
 // Without a TryCatch around it, only a microtask can end here.
 void uncaught_error(Local<v8::Message> m, Local<Value> thrown) {
   v8::Isolate *iso = v8::Isolate::GetCurrent();
   auto *rt = static_cast<nt_v8_rt *>(iso->GetData(0));
   Local<v8::Context> cx = iso->GetCurrentContext();
   World *w = cx.IsEmpty() ? nullptr : world_of(cx);
-  if (!w) return;
+  if (!w || w->group->reports.size() >= kReports) return;
   Report r;
   r.world = w->id;
   describe_failure(rt, cx, thrown, m, r.failure);
@@ -976,7 +979,7 @@ void rejected(v8::PromiseRejectMessage m) {
     Local<Value> reason = m.GetValue();
     r.failure.value.Reset(iso, reason.IsEmpty() ? Local<Value>(v8::Undefined(iso)) : reason);
   }
-  w->group->reports.push_back(std::move(r));
+  if (w->group->reports.size() < kReports) w->group->reports.push_back(std::move(r));
 }
 
 // ---- modules
@@ -1023,7 +1026,10 @@ v8::MaybeLocal<v8::Promise> import_dynamic(Local<v8::Context> cx, Local<v8::Data
   v8::Isolate *iso = v8::Isolate::GetCurrent();
   Local<v8::Promise::Resolver> d;
   if (!v8::Promise::Resolver::New(cx).ToLocal(&d)) return {};
-  if (World *w = world_of(cx))
+  World *w = world_of(cx);
+  if (w && w->group->imports.size() >= kImports)
+    (void)d->Reject(cx, v8::Exception::TypeError(literal(iso, "Failed to fetch dynamically imported module: too many requests")));
+  else if (w)
     w->group->imports.push_back({w->id, utf8(iso, specifier), referrer->IsString() ? utf8(iso, referrer.As<v8::String>()) : "", attributes_of(iso, attributes, 2), v8::Global<v8::Promise::Resolver>(iso, d)});
   else
     (void)d->Reject(cx, v8::Exception::TypeError(literal(iso, "The page of this script is gone")));
