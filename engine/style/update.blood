@@ -14,6 +14,10 @@ priv const NEW: u8 = 8
 priv const TICK: u8 = 16
 /// Its parent gives it something else. The same rules match as before.
 priv const HEIR: u8 = 32
+/// Its `style` attribute changed, and nothing else. The same rules match as before.
+priv const INLINE: u8 = 64
+/// It is in `Tracking.marked`.
+priv const LISTED: u8 = 128
 
 @derive(Copy)
 priv struct NodeState {
@@ -86,8 +90,15 @@ pub struct Tracking {
     priv has_auto_dir: bool
     /// Elements that the last update styled.
     priv restyled: u64
+    /// Every node with marks, or [[FEW]] of them if there are more.
+    priv marked: Vec<nt.base.NodeId>
+    /// Of the walk, which leaves it empty.
+    priv ancestors: nt.css.Ancestors
 }
-pub fn Tracking.new() -> Tracking { Tracking { nodes: [], has_auto_dir: false, restyled: 0 } }
+pub fn Tracking.new() -> Tracking { Tracking { nodes: [], has_auto_dir: false, restyled: 0, marked: [], ancestors: nt.css.Ancestors.new() } }
+
+/// Up to this many marked nodes are found faster in a list than among their siblings.
+priv const FEW: u64 = 32
 
 /// How many elements the last update worked out again. A slow page often has a selector that makes this
 /// far more than what changed.
@@ -99,12 +110,22 @@ pub fn Styles.hint_of(s: Styles, n: nt.base.NodeId) -> u32 { if n.at() < s.track
 /// Nodes that joined since the last update have no row yet. All of them get a style in the next one.
 pub fn Tracking.mark(mut t: Tracking, doc: nt.dom.Doc, n: nt.base.NodeId, marks: u8) {
     if n.is_none() || n.at() >= t.nodes.len() { return }
-    t.nodes[n.at()].marks |= marks
+    t.set(n, marks)
     let up = doc.node(n).parent
-    while !up.is_none() && up.at() < t.nodes.len() && t.nodes[up.at()].marks & PATH == 0 {
-        t.nodes[up.at()].marks |= PATH
+    // A node that left can come back with old marks, but not with a place in the list.
+    while !up.is_none() && up.at() < t.nodes.len() && (t.nodes[up.at()].marks & PATH == 0 || t.nodes[up.at()].marks & LISTED == 0 && t.marked.len() < FEW) {
+        t.set(up, PATH)
         up = doc.node(up).parent
     }
+}
+
+@inline priv fn Tracking.set(mut t: Tracking, n: nt.base.NodeId, marks: u8) {
+    let m = t.nodes[n.at()].marks | marks
+    if m & LISTED == 0 && t.marked.len() < FEW {
+        t.marked.push(n)
+        m |= LISTED
+    }
+    t.nodes[n.at()].marks = m
 }
 
 /// Marks what a name of this reach can change when it comes or goes on `n`.
@@ -553,9 +574,8 @@ priv fn Styles.attr_changed(
     s.read_attrs(doc, mut names, n, mut space)
     let now = s.tracking.nodes[n.at()]
     s.tracking.mark_reach(doc, s.engine.features, n, s.engine.features.of_attr(name))
-    if before.inline != now.inline || before.hints != now.hints || s.engine.uses_attr || name == nt.base.names.PLACEHOLDER {
-        s.tracking.mark(doc, n, SELF)
-    }
+    if before.hints != now.hints || s.engine.uses_attr || name == nt.base.names.PLACEHOLDER { s.tracking.mark(doc, n, SELF) }
+    else if before.inline != now.inline { s.tracking.mark(doc, n, INLINE) }
     // `:lang()` and `:dir()` look at ancestors, and cells take hints from their table.
     if name == nt.base.names.LANG || name == nt.base.names.DIR { s.tracking.mark(doc, n, TREE) }
     if doc.node(n).name == nt.base.names.TABLE {
@@ -616,7 +636,7 @@ priv fn Styles.mark_chains(mut s: Styles, doc: nt.dom.Doc, a: nt.base.NodeId, b:
 
 /// An open element of the walk.
 @derive(Copy)
-priv struct Open { node: nt.base.NodeId, style: nt.base.StyleId, after: nt.base.StyleId, blockify: bool, force: u8, way: Between, line: LineContext, kind: u32 }
+priv struct Open { node: nt.base.NodeId, style: nt.base.StyleId, after: nt.base.StyleId, blockify: bool, force: u8, way: Between, line: LineContext, kind: u32, listed: bool, next: u32 }
 
 /// What came of an element that only inherits something new. Rows of a list and cells of a table are
 /// mostly alike, so the next one often has the same answer.
@@ -642,25 +662,43 @@ priv const NO_KIND: Again = Again { old: HIDDEN, key: 0, parent: HIDDEN, after: 
 priv fn Styles.walk(mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, states: nt.css.States, mut ledger: nt.base.Ledger) -> Damage needs { nt.text.Shaper } {
     let damage: Damage = .None
     let m = nt.css.Matcher.new(doc, names, states, s.engine.quirks)
-    let ancestors = nt.css.Ancestors.new()
+    let ancestors = std.mem.replace(mut s.tracking.ancestors, nt.css.Ancestors.absent())
+    // How many of `open` are in `ancestors`, which only matching asks. The first one is no element.
+    let known_up: u64 = 1
+    let marked = std.mem.take(mut s.tracking.marked)
+    let is_few = marked.len() < FEW
+    for n in marked { s.tracking.nodes[n.at()].marks &= ~LISTED }
     s.engine.kinds.start()
     let pseudos: Vec<PseudoStyle> = []
     let known: [Again; 16] = [NO_KIND; 16]
     let top = s.tracking.nodes[nt.dom.ROOT.at()].marks
     s.tracking.nodes[nt.dom.ROOT.at()].marks = 0
-    let open: Vec<Open> = [Open { node: nt.dom.ROOT, style: INITIAL, after: INITIAL, blockify: false, force: top & TREE, way: .Nothing, line: NO_LINE, kind: 0 }]
+    let open: Vec<Open> = [Open { node: nt.dom.ROOT, style: INITIAL, after: INITIAL, blockify: false, force: top & TREE, way: .Nothing, line: NO_LINE, kind: 0, listed: is_few && top & TREE == 0, next: 0 }]
     let rules = LineRules { rules: [] }
     let at = if top == 0 { nt.base.NodeId.none() } else { doc.node(nt.dom.ROOT).first }
     while open.len() != 0 {
         let up = open[open.len() - 1]
-        if at.is_none() {
+        let n = at
+        if up.listed {
+            n = nt.base.NodeId.none()
+            let i = up.next.to_u64()
+            while n.is_none() && i < marked.len() {
+                let c = marked[i]
+                i += 1
+                if doc.node(c).parent == up.node && s.tracking.nodes[c.at()].marks != 0 { n = c }
+            }
+            open[open.len() - 1].next = i.to_u32()
+        }
+        if n.is_none() {
             open.truncate(open.len() - 1)
             if up.node == nt.dom.ROOT { break }
-            ancestors.pop(doc, names, up.node)
+            if known_up > open.len() {
+                ancestors.pop(doc, names, up.node)
+                known_up = open.len()
+            }
             at = doc.node(up.node).next
             continue
         }
-        let n = at
         at = doc.node(n).next
         if doc.kind(n) != .Element {
             if up.line.is_first && doc.kind(n) == .Text && !doc.text(n).trim().is_empty() { open[open.len() - 1].line.is_first = false }
@@ -682,12 +720,13 @@ priv fn Styles.walk(mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, states
             up.kind = s.engine.kinds.alone()
             open[open.len() - 1].kind = up.kind
         }
-        if (marks | up.force) & (SELF | TREE | TICK | HEIR) != 0 {
+        if (marks | up.force) & (SELF | TREE | TICK | HEIR | INLINE) != 0 {
             s.tracking.restyled += 1
             let is_root = up.node == nt.dom.ROOT
             let above = s.above_child(doc, up.way, Above { parent: up.style, after: up.after, blockify: up.blockify, is_root }, n)
             let key = s.tracking.nodes[n.at()].key
-            let is_heir = key != 0 && !is_root && !s.has_lines && (marks | up.force) & (SELF | TREE | TICK) == 0
+            let is_matched = key != 0 && !s.has_lines && (marks | up.force) & (SELF | TREE | TICK) == 0
+            let is_heir = is_matched && !is_root && marks & INLINE == 0
             let slot = (key.to_u64() ^ old.raw.to_u64()) % KINDS
             if is_heir && known[slot].fits(old, key, above) && s.motion.first(n) == 0 {
                 new = known[slot].new
@@ -706,20 +745,35 @@ priv fn Styles.walk(mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, states
                     s.nodes[n.at()] = new
                     s.tracking.nodes[n.at()].key = s.key_name(Resolved { id: new, after })
                 } else {
-                    s.motion.only_time = (marks | up.force) & (SELF | TREE | HEIR) == 0
-                    let r = s.resolve_element(mut m, ancestors, doc, names, mut ledger, n, above, if force != 0 { up.kind } else { 0 })
-                    kind = s.engine.kind
+                    s.motion.only_time = (marks | up.force) & (SELF | TREE | HEIR | INLINE) == 0
+                    let r = Resolved { id: HIDDEN, after: HIDDEN }
+                    let is_done = false
+                    if is_matched && marks & INLINE != 0 && s.resolve_attribute(doc, names, mut ledger, n, key, above) is .Some(x) {
+                        r = x
+                        // Its key says that it had no generated boxes. Now it can have a marker.
+                        is_done = s.box_of(x.id).display != .ListItem
+                    }
+                    if !is_done {
+                        while known_up < open.len() {
+                            ancestors.push(doc, names, open[known_up].node)
+                            known_up += 1
+                        }
+                        r = s.resolve_element(mut m, ancestors, doc, names, mut ledger, n, above, if force != 0 { up.kind } else { 0 })
+                        kind = s.engine.kind
+                    }
                     new = r.id
                     after = r.after
                     s.nodes[n.at()] = new
                     let name = s.key_name(r)
-                    s.tracking.nodes[n.at()].key = if name != 0 && s.has_only_itself(new, doc.node(n).name) { name } else { 0 }
-                    let inline = s.inline_line(doc, names, mut ledger, n, new, up.line)
-                    s.resolve_pseudos(doc, names, mut ledger, n, new, after, up.blockify, mut pseudos)
-                    line = s.resolve_line(doc, names, mut ledger, n, new, up.line, inline, mut rules, mut pseudos)
-                    if line.style.is_some() { force |= TREE }
+                    s.tracking.nodes[n.at()].key = if name != 0 && (is_done || s.has_only_itself(new, doc.node(n).name)) { name } else { 0 }
+                    if !is_done {
+                        let inline = s.inline_line(doc, names, mut ledger, n, new, up.line)
+                        s.resolve_pseudos(doc, names, mut ledger, n, new, after, up.blockify, mut pseudos)
+                        line = s.resolve_line(doc, names, mut ledger, n, new, up.line, inline, mut rules, mut pseudos)
+                        if line.style.is_some() { force |= TREE }
+                        cost = s.replace_pseudos(n, mut pseudos)
+                    }
                     s.motion.only_time = false
-                    cost = s.replace_pseudos(n, mut pseudos)
                 }
                 if cost != .None || new != old { s.touched.nodes.push(n) }
                 if cost == .Rebuild { s.touched.rebuild = true }
@@ -751,12 +805,15 @@ priv fn Styles.walk(mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, states
         }
         if s.box_of(old).display == .None { force |= TREE }
         if force != 0 || marks & PATH != 0 {
-            open.push(Open { node: n, style: new, after, blockify: if display == .Contents { up.blockify } else { s.box_of(new).holds_items() }, force, way, line, kind })
-            ancestors.push(doc, names, n)
+            open.push(Open { node: n, style: new, after, blockify: if display == .Contents { up.blockify } else { s.box_of(new).holds_items() }, force, way, line, kind, listed: is_few && force == 0 && !line.is_first, next: 0 })
             at = doc.node(n).first
         }
     }
     if m.gave_up { ledger.note(.Css, .Visual, "css.selector.too-costly", nt.dom.ROOT) }
+    s.tracking.ancestors = move ancestors
+    // Its memory serves the next walk, unless this one has marked something.
+    marked.clear()
+    if s.tracking.marked.is_empty() { s.tracking.marked = move marked }
     std.num.max(damage, s.place_letters(doc, names, mut ledger))
 }
 
