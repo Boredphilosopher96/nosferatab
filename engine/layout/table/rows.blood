@@ -11,6 +11,10 @@ struct RowSize {
     starts_span: bool
     is_collapsed: bool
     baseline: nt.base.Lu
+    /// Where its cells start in `RowSizes.cells`, or [[ASLEEP]].
+    cells_at: u32
+    /// Only the cells whose width changed are there. See [[resize_row]].
+    is_resized: bool
 }
 
 @derive(Copy)
@@ -27,12 +31,15 @@ struct TallCell { row: u32, rows: u32, height: nt.base.Lu }
 struct RowSizes {
     rows: Vec<RowSize>
     sections: Vec<SectionSize>
+    /// Those of rows that did not answer for them, row by row.
     cells: Vec<CellSize>
+    looks: CellLooks
     /// How each row takes part in [[distribute_to_rows]], which reuses the list.
     parts: Vec<u8>
 }
 
 /// What cells are laid out with, beside their own place.
+@derive(Eq)
 struct CellRoom {
     places: Vec<ColumnPlace>
     /// Width of the grid, which percentages in cells refer to.
@@ -43,15 +50,21 @@ struct CellRoom {
 
 /// SetupTableCellConstraintSpaceBuilder in Blink. `height` is given once it is final and may be
 /// referred to.
-fn CellRoom.space(r: CellRoom, input: Input, c: TableCell, height: Option<nt.base.Lu>) -> Space {
-    let first = r.places[c.column.to_u64()]
-    let last = r.places[r.last_column(c)]
-    let has_height = input.styles.box_of(input.style_of(c.box)).height is .Px(_)
+fn CellRoom.space(r: CellRoom, look: CellLook, c: TableCell, height: Option<nt.base.Lu>) -> Space {
+    let has_height = look.height is .Px(_)
+    // Percentages in the cell's content refer to the cell. If its own edges have none, the width of the
+    // table is left out, so that the cell stays as it is while the table grows.
     Space {
-        available_inline: last.at.add(last.width).sub(first.at), available_block: height, percent_inline: .Some(r.percent_inline)
+        available_inline: r.width_of(c), available_block: height, percent_inline: if look.refers { .Some(r.percent_inline) } else { .None }
         fixed_inline: true, indefinite_block: height.is_none()
         cell: if r.is_height_given || has_height { .RestrictedCell } else { .Cell }, ..Space.new()
     }
+}
+
+/// Width of all columns that a cell covers.
+@inline fn CellRoom.width_of(r: CellRoom, c: TableCell) -> nt.base.Lu {
+    let last = r.places[r.last_column(c)]
+    last.at.add(last.width).sub(r.places[c.column.to_u64()].at)
 }
 
 @inline fn CellRoom.last_column(r: CellRoom, c: TableCell) -> u64 {
@@ -78,20 +91,68 @@ priv fn cell_align(input: Input, style: nt.base.StyleId) -> CellAlign {
     }
 }
 
+/// What the rows need from the style of a cell. The cells of a column mostly share one, so it is worked
+/// out once for all that follow each other.
+@derive(Copy)
+struct CellLook {
+    style: nt.base.StyleId
+    height: nt.css.Length
+    align: CellAlign
+    clips: bool
+    /// It contains its layout, so what is in it has no baseline for the row.
+    is_contained: bool
+    /// Its padding or its margins refer to the width of the table.
+    refers: bool
+    /// Its border and padding are the same in [[TableRoom.measured]] and in [[TableRoom.placed]].
+    keeps_edges: bool
+    /// The lower border and padding in each of them.
+    measured_bottom: nt.base.Lu
+    placed_bottom: nt.base.Lu
+    /// How far its content moves to the right, because Blink takes the side borders of a cell whose text
+    /// runs against the table's for each other, unless they are collapsed or the cell scrolls.
+    aside: nt.base.Lu
+}
+
+/// The looks last seen in each column.
+struct CellLooks { rows: Vec<CellLook> }
+
+fn CellLooks.new() -> CellLooks { CellLooks { rows: [] } }
+
+fn CellLooks.of(mut l: CellLooks, input: Input, room: TableRoom, column: u32, style: nt.base.StyleId) -> CellLook {
+    let at = column.to_u64()
+    if at < l.rows.len() && l.rows[at].style == style { return l.rows[at] }
+    let look = cell_look(input, room, style)
+    while l.rows.len() <= at { l.rows.push(look) }
+    l.rows[at] = look
+    look
+}
+
+priv fn cell_look(input: Input, room: TableRoom, style: nt.base.StyleId) -> CellLook {
+    let s = input.styles.box_of(style)
+    let raw = input.styles.surround_of(style)
+    let b = input.styles.border_of(style)
+    let (before, after) = (room.measured.percent_inline, room.placed.percent_inline)
+    let is_mirrored = input.styles.text_of(style).rtl != room.rtl && !room.has_borders && !clips(s)
+    CellLook {
+        style, height: s.height, align: cell_align(input, style), clips: clips(s), is_contained: input.styles.box_containment(style) & nt.style.CONTAINS_LAYOUT != 0
+        refers: pads_by_container(raw.padding) || pads_by_container(raw.margin)
+        keeps_edges: before == after || !pads_by_container(raw.padding) || edges_of(input, style, before) == edges_of(input, style, after)
+        measured_bottom: bottom_edge(input, style, before), placed_bottom: bottom_edge(input, style, after)
+        aside: if is_mirrored { b.right.width.sub(b.left.width) } else { zero() }
+    }
+}
+
 /// The common baseline of a row. RowBaselineTabulator in Blink.
 @derive(Copy)
 struct RowBaseline { ascent: Option<nt.base.Lu>, descent: nt.base.Lu, fallback: Option<nt.base.Lu> }
 
 fn RowBaseline.new() -> RowBaseline { RowBaseline { ascent: .None, descent: zero(), fallback: .None } }
 
-/// `height` is that of the whole cell. ProcessCell in Blink.
-fn RowBaseline.add(mut b: RowBaseline, input: Input, item: Item, c: TableCell, percent_inline: nt.base.Lu, height: nt.base.Lu) {
-    let style = input.style_of(c.box)
-    let edges = bottom_edge(input, style, percent_inline)
-    let is_tall = c.rows > 1
-    if cell_align(input, style) == .Baseline && item.child_count > 0 {
-        let own = cell_baseline(input, item, style, edges)
-        if clips(input.styles.box_of(style)) { own = at_least_zero(own.min(height)) }
+/// `edges` are the lower border and padding, and `height` is that of the whole cell. ProcessCell in Blink.
+fn RowBaseline.add(mut b: RowBaseline, look: CellLook, item: Item, is_tall: bool, edges: nt.base.Lu, height: nt.base.Lu) {
+    if look.align == .Baseline && item.child_count > 0 {
+        let own = cell_baseline(look, item, edges)
+        if look.clips { own = at_least_zero(own.min(height)) }
         let below = height.sub(own)
         b.descent = if is_tall { if b.ascent.is_some() { b.descent } else { zero() } }
             else if b.ascent.is_some() { b.descent.max(below) } else { below }
@@ -102,9 +163,9 @@ fn RowBaseline.add(mut b: RowBaseline, input: Input, item: Item, c: TableCell, p
 
 /// The baseline a cell is aligned by: that of its content, or else the content's end. Layout containment
 /// hides the content's. FinalizeTableCellLayout in Blink.
-priv fn cell_baseline(input: Input, item: Item, style: nt.base.StyleId, edge_below: nt.base.Lu) -> nt.base.Lu {
+fn cell_baseline(look: CellLook, item: Item, edge_below: nt.base.Lu) -> nt.base.Lu {
     let end = item.natural_height.sub(edge_below)
-    if input.styles.box_containment(style) & nt.style.CONTAINS_LAYOUT != 0 { end } else { item.first_baseline ?? end }
+    if look.is_contained { end } else { item.first_baseline ?? end }
 }
 
 fn RowBaseline.at(b: RowBaseline, height: nt.base.Lu) -> nt.base.Lu {
@@ -113,8 +174,8 @@ fn RowBaseline.at(b: RowBaseline, height: nt.base.Lu) -> nt.base.Lu {
 }
 
 /// Lays out every cell and finds the height each row needs. ComputeSectionMinimumRowBlockSizes in Blink.
-priv fn measure_rows(mut w: Work, input: Input, g: TableGrid, room: CellRoom) -> RowSizes needs { nt.text.Shaper } {
-    let out = RowSizes { rows: Vec.with_capacity(g.rows.len()), sections: Vec.with_capacity(g.sections.len()), cells: Vec.with_capacity(g.cells.len()), parts: [] }
+priv fn measure_rows(mut w: Work, input: Input, g: TableGrid, room: TableRoom, visit: RoomVisit) -> RowSizes needs { nt.text.Shaper } {
+    let out = RowSizes { rows: Vec.with_capacity(g.rows.len()), sections: Vec.with_capacity(g.sections.len()), cells: [], looks: CellLooks.new(), parts: [] }
     let tall: Vec<TallCell> = []
     for s in g.sections {
         let style = input.style_of(s.box)
@@ -123,7 +184,7 @@ priv fn measure_rows(mut w: Work, input: Input, g: TableGrid, room: CellRoom) ->
         let percent: f32 = 0.0
         tall.clear()
         for r in s.first_row..s.end_row {
-            let row = measure_row(mut w, input, g, room, r, mut out, mut tall)
+            let row = ask_row(mut w, input, g, room, visit, r, mut out, mut tall)
             row.is_collapsed = row.is_collapsed || is_collapsed
             if row.percent is .Some(p) {
                 let left = std.num.min(100.0f32 - percent, p)
@@ -149,6 +210,82 @@ priv fn measure_rows(mut w: Work, input: Input, g: TableGrid, room: CellRoom) ->
     out
 }
 
+/// How the rows of a table are asked in this layout of it. See [[Work.enter_room]].
+struct RoomVisit {
+    room: u32
+    /// Whether that is the room that the rows remember. If not, `before` is.
+    is_same: bool
+    before: Option<TableRoom>
+    /// Whether nothing but the width of columns differs between the two.
+    is_resized: bool
+}
+
+/// [[measure_row]] for a row that may know the answer.
+priv fn ask_row(
+    mut w: Work, input: Input, g: TableGrid, room: TableRoom, visit: RoomVisit, r: u32, mut out: RowSizes, mut tall: Vec<TallCell>
+) -> RowSize needs { nt.text.Shaper } {
+    let row = g.rows[r.to_u64()]
+    let m = w.touch(row.box)
+    let slot = w.row_slot(input, row.box)
+    if m.valid != 0 {
+        // Asked before in this same layout of the page, which the cells may not have heard.
+        if !m.is_awake {
+            if visit.before is .Some(old) { ask_again(mut w, input, g, old, r) } else { ask_again(mut w, input, g, room, r) }
+        }
+        w.memos[row.box.at()].is_awake = true
+        w.memos[row.box.at()].is_lost = true
+    } else if visit.is_same && m.first != 0 && row.is_plain && w.known_rows[slot].room == visit.room {
+        w.memos[row.box.at()].valid = 1
+        return w.known_rows[slot].size
+    }
+    if visit.is_resized && m.valid == 0 && m.first != 0 && row.is_plain && w.known_rows[slot].room == visit.room && visit.before is .Some(old) {
+        if resize_row(mut w, input, g, room, old, r, mut out) is .Some(cells_at) {
+            return RowSize { cells_at, is_resized: true, ..w.known_rows[slot].size }
+        }
+    }
+    let size = measure_row(mut w, input, g, room, r, mut out, mut tall)
+    w.known_rows[slot].size = RowSize { cells_at: ASLEEP, ..size }
+    w.known_rows[slot].room = if row.is_plain { visit.room } else { 0 }
+    size
+}
+
+/// When only columns got other widths, only the cells in them are asked. If they are as high as before,
+/// with the same baseline, so is the row. Otherwise the answer is `None`, and nothing is lost: the row
+/// is then measured like any other. Returns where the cells are, the others with no result.
+priv fn resize_row(mut w: Work, input: Input, g: TableGrid, room: TableRoom, old: TableRoom, r: u32, mut out: RowSizes) -> Option<u32> needs { nt.text.Shaper } {
+    let row = g.rows[r.to_u64()]
+    for k in row.first_cell..row.end_cell {
+        let c = g.cells[k.to_u64()]
+        let b = input.boxes.get(c.box)
+        let m = w.memos[c.box.at()]
+        if b.has(PERCENT_INSIDE) || m.count != 1 || m.is_lost || m.round == w.round || out.looks.of(input, room, c.column, b.style).refers { return .None }
+    }
+    let cells_at = out.cells.len().to_u32()
+    for k in row.first_cell..row.end_cell {
+        let c = g.cells[k.to_u64()]
+        if room.measured.width_of(c) == old.measured.width_of(c) {
+            out.cells.push(CellSize { result: ResultId.none(), height: zero(), is_fixed: false })
+            continue
+        }
+        let before = w.item(w.cached[w.first_answer(c.box).to_u64()].result)
+        let look = out.looks.of(input, room, c.column, input.style_of(c.box))
+        let result = layout_box(mut w, input, c.box, room.measured.space(look, c, .None), Flow.fresh()).result
+        let now = w.item(result)
+        if now.size.h != before.size.h || now.first_baseline != before.first_baseline || (now.child_count == 0) != (before.child_count == 0) { return .None }
+        out.cells.push(CellSize { result, height: now.size.h, is_fixed: look.height is .Px(_) })
+    }
+    .Some(cells_at)
+}
+
+/// Has the cells of a row hear what the row remembers.
+priv fn ask_again(mut w: Work, input: Input, g: TableGrid, room: TableRoom, r: u32) needs { nt.text.Shaper } {
+    let known = w.known_rows[w.row_slot(input, g.rows[r.to_u64()].box)]
+    let sizes = RowSizes { rows: [], sections: [], cells: [], looks: CellLooks.new(), parts: [] }
+    let tall: Vec<TallCell> = []
+    let size = measure_row(mut w, input, g, room, r, mut sizes, mut tall)
+    let _ = place_row(mut w, input, g, room, mut sizes, r, RowSize { height: known.height, is_collapsed: known.is_collapsed, ..size })
+}
+
 /// Inner cells first, and of cells over the same rows the highest first. RowspanCell in Blink.
 fn TallCell.compare(a: TallCell, b: TallCell) -> Ordering {
     if a.row == b.row && a.rows == b.rows { return b.height.raw.cmp(a.height.raw) }
@@ -159,7 +296,7 @@ fn TallCell.compare(a: TallCell, b: TallCell) -> Ordering {
 
 /// ComputeMinimumRowBlockSize in Blink.
 priv fn measure_row(
-    mut w: Work, input: Input, g: TableGrid, room: CellRoom, r: u32, mut out: RowSizes, mut tall: Vec<TallCell>
+    mut w: Work, input: Input, g: TableGrid, room: TableRoom, r: u32, mut out: RowSizes, mut tall: Vec<TallCell>
 ) -> RowSize needs { nt.text.Shaper } {
     let row = g.rows[r.to_u64()]
     let most = zero()
@@ -167,19 +304,18 @@ priv fn measure_row(
     let is_fixed = false
     let starts_span = false
     let baseline = RowBaseline.new()
+    let cells_at = out.cells.len().to_u32()
     for k in row.first_cell..row.end_cell {
         let c = g.cells[k.to_u64()]
-        let style = input.style_of(c.box)
-        let result = layout_box(mut w, input, c.box, room.space(input, c, .None), Flow.fresh()).result
+        let look = out.looks.of(input, room, c.column, input.style_of(c.box))
+        let result = layout_box(mut w, input, c.box, room.measured.space(look, c, .None), Flow.fresh()).result
         let item = w.item(result)
-        let s = input.styles.box_of(style)
-        out.cells.push(CellSize { result, height: item.size.h, is_fixed: s.height is .Px(_) })
-        baseline.add(input, item, c, room.percent_inline, item.size.h)
+        out.cells.push(CellSize { result, height: item.size.h, is_fixed: look.height is .Px(_) })
+        baseline.add(look, item, c.rows > 1, look.measured_bottom, item.size.h)
         let need = item.size.h
         // https://quirks.spec.whatwg.org/#the-table-cell-height-box-sizing-quirk
-        if s.height is .Px(v) {
-            let edges = edges_of(input, style, room.percent_inline)
-            let f = frame_down(input, style, edges)
+        if look.height is .Px(v) {
+            let f = frame_down(input, look.style, edges_of(input, look.style, room.measured.percent_inline))
             if input.doc.mode() == .Quirks { f.border_box = true }
             need = need.max(f.outer(at_least_zero(v)))
         }
@@ -188,8 +324,8 @@ priv fn measure_row(
             tall.push(TallCell { row: r, rows: c.rows, height: need })
             continue
         }
-        if s.height is .Px(_) | .Percent(_) { is_fixed = true }
-        if s.height is .Percent(p) { percent = .Some(std.num.max(percent ?? 0.0f32, p)) }
+        if look.height is .Px(_) | .Percent(_) { is_fixed = true }
+        if look.height is .Percent(p) { percent = .Some(std.num.max(percent ?? 0.0f32, p)) }
         most = most.max(need)
     }
     let style = input.style_of(row.box)
@@ -207,7 +343,7 @@ priv fn measure_row(
     if baseline.ascent is .Some(a) { most = most.max(a.add(baseline.descent)) }
     RowSize {
         height: most, percent, is_fixed, starts_span
-        is_collapsed: input.styles.text_of(style).visibility == .Collapse, baseline: baseline.at(most)
+        is_collapsed: input.styles.text_of(style).visibility == .Collapse, baseline: baseline.at(most), cells_at, is_resized: false
     }
 }
 
