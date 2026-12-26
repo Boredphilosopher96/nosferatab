@@ -7,6 +7,7 @@
 import { spawn } from 'node:child_process'
 import http from 'node:http'
 import assert from 'node:assert/strict'
+import '../harness/runner/lib/paths.mjs'
 
 const [program, rounds = '15'] = process.argv.slice(2)
 setTimeout(() => { console.error('no end after 120 s'); process.exit(1) }, 120_000).unref()
