@@ -10,11 +10,11 @@
 #include <stdlib.h>
 #include <string.h>
 
-// What changed may wait for the encoder up to this many bytes. A small change takes a strip or two, 60 KB
-// each at 1280 px, a new page at that size 1.4 MB. An encoder needs about 0.1 s to start, and until then more
-// may wait, so that starting a recording holds nothing up.
-#define MAX_HELD (4u << 20)
-#define MAX_HELD_AT_START (16u << 20)
+// What changed may wait for the encoder up to this many bytes: two whole pictures at 1280x720, or some
+// thirty small changes. So starting a recording holds nothing up, though the encoder needs about 0.1 s.
+#define MAX_HELD (3u << 20)
+// Pictures the encoder may work on at once. It would take more and gain nothing from them.
+#define MAX_INSIDE 2
 #define TICKS 90000
 
 typedef struct unit {
@@ -33,7 +33,7 @@ typedef struct {
     CVPixelBufferRef shown;
     // Everything below is guarded by the lock.
     pthread_mutex_t lock;
-    // Signaled when a frame is done.
+    // Announces every frame that is done.
     pthread_cond_t done;
     unit *first, *last;
     uint8_t *header;
@@ -41,23 +41,25 @@ typedef struct {
     // Frames not finished yet, and the bytes of those the session has not got.
     uint32_t waiting;
     size_t held;
-    // The session has started, and it has finished a frame.
-    int32_t started, running;
+    // Pictures the session is working on.
+    uint32_t inside;
+    int32_t started;
     int32_t broken, hardware;
 } encoder;
 
 static encoder *of(uint64_t h) { return (encoder *)(uintptr_t)h; }
 
-static void settle(encoder *e, unit *u, int failed) {
+// Ends a frame that the session had, or that never got there.
+static void settle(encoder *e, unit *u, int failed, uint32_t inside) {
     pthread_mutex_lock(&e->lock);
     if (e->waiting > 0) e->waiting--;
+    e->inside -= inside;
     if (failed) e->broken = 1;
     if (u) {
         if (e->last) e->last->next = u; else e->first = u;
         e->last = u;
-        e->running = 1;
     }
-    pthread_cond_signal(&e->done);
+    pthread_cond_broadcast(&e->done);
     pthread_mutex_unlock(&e->lock);
 }
 
@@ -81,15 +83,15 @@ static void keep_header(encoder *e, CMSampleBufferRef sample) {
 static void on_frame(void *user, void *frame, OSStatus status, VTEncodeInfoFlags flags, CMSampleBufferRef sample) {
     encoder *e = user;
     (void)frame;
-    if (status != noErr) return settle(e, NULL, 1);
-    if (!sample || (flags & kVTEncodeInfo_FrameDropped)) return settle(e, NULL, 0);
+    if (status != noErr) return settle(e, NULL, 1, 1);
+    if (!sample || (flags & kVTEncodeInfo_FrameDropped)) return settle(e, NULL, 0, 1);
     if (!e->header) keep_header(e, sample);
     CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sample);
     size_t size = block ? CMBlockBufferGetDataLength(block) : 0;
     unit *u = size ? malloc(sizeof(unit) + size) : NULL;
     if (!u || CMBlockBufferCopyDataBytes(block, 0, size, u->bytes) != noErr) {
         free(u);
-        return settle(e, NULL, 1);
+        return settle(e, NULL, 1, 1);
     }
     u->next = NULL;
     u->info = (nt_vt_frame){ .at = (uint64_t)CMSampleBufferGetPresentationTimeStamp(sample).value, .size = size, .key = 1 };
@@ -98,7 +100,7 @@ static void on_frame(void *user, void *frame, OSStatus status, VTEncodeInfoFlags
         CFBooleanRef dependent = CFDictionaryGetValue(CFArrayGetValueAtIndex(notes, 0), kCMSampleAttachmentKey_NotSync);
         if (dependent && CFBooleanGetValue(dependent)) u->info.key = 0;
     }
-    settle(e, u, 0);
+    settle(e, u, 0, 1);
 }
 
 static void set_number(VTCompressionSessionRef s, CFStringRef key, double v) {
@@ -119,7 +121,9 @@ static int start(encoder *e) {
     VTSessionSetProperty(s, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_High_AutoLevel);
     // The file format relies on frames coming out in the order they went in.
     if (VTSessionSetProperty(s, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse) != noErr) return 0;
-    VTSessionSetProperty(s, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
+    // In real time it compresses each frame when that one is due, and the page may be far ahead of that. This takes
+    // under a third of the time, for files about a third larger.
+    VTSessionSetProperty(s, kVTCompressionPropertyKey_RealTime, kCFBooleanFalse);
     set_number(s, kVTCompressionPropertyKey_MaxFrameDelayCount, 1);
     set_number(s, kVTCompressionPropertyKey_ExpectedFrameRate, e->fps);
     set_number(s, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, 10);
@@ -254,18 +258,28 @@ static CVPixelBufferRef assemble(encoder *e, const patch *p) {
     return next;
 }
 
+// Waits for the next finished frame, with the lock held. An encoder may keep a frame back until the next one
+// comes, which shows as nothing being done for a while. Then it answers 0.
+static int next_done(encoder *e) {
+    struct timespec patience = { 0, 40 * 1000 * 1000 };
+    return pthread_cond_timedwait_relative_np(&e->done, &e->lock, &patience) == 0;
+}
+
 // Compresses one picture. Runs on the queue.
 static void encode(encoder *e, patch *p) {
     pthread_mutex_lock(&e->lock);
+    while (!e->broken && e->inside >= MAX_INSIDE && next_done(e)) {}
     int broken = e->broken;
     pthread_mutex_unlock(&e->lock);
     CVPixelBufferRef picture = broken ? NULL : assemble(e, p);
     CMTime at = CMTimeMake((int64_t)p->at, TICKS);
     pthread_mutex_lock(&e->lock);
     e->held -= p->size;
+    if (picture) e->inside++;
     pthread_mutex_unlock(&e->lock);
     free(p);
-    if (!picture || VTCompressionSessionEncodeFrame(e->session, picture, at, kCMTimeInvalid, NULL, NULL, NULL) != noErr) settle(e, NULL, 1);
+    if (!picture) settle(e, NULL, 1, 0);
+    else if (VTCompressionSessionEncodeFrame(e->session, picture, at, kCMTimeInvalid, NULL, NULL, NULL) != noErr) settle(e, NULL, 1, 1);
 }
 
 int32_t nt_vt_submit(uint64_t h, const uint8_t *planes, size_t len, const uint8_t *changed, size_t strips, uint32_t strip_rows, uint64_t at) {
@@ -276,7 +290,7 @@ int32_t nt_vt_submit(uint64_t h, const uint8_t *planes, size_t len, const uint8_
     for (uint32_t k = 0; k < strips; k++) if (changed[k]) size += w * rows_of(e, strip_rows, k) * 3 / 2;
     pthread_mutex_lock(&e->lock);
     // One is always taken, however large it is.
-    int full = e->broken || (e->held > 0 && e->held + size > (e->running ? MAX_HELD : MAX_HELD_AT_START));
+    int full = e->broken || (e->held > 0 && e->held + size > MAX_HELD);
     if (!full) {
         e->waiting++;
         e->held += size;
@@ -285,7 +299,7 @@ int32_t nt_vt_submit(uint64_t h, const uint8_t *planes, size_t len, const uint8_
     if (full) return 0;
     patch *p = malloc(sizeof(patch) + strips + size);
     if (!p) {
-        settle(e, NULL, 1);
+        settle(e, NULL, 1, 0);
         return 0;
     }
     *p = (patch){ .size = size, .at = at, .strip_rows = strip_rows, .strips = (uint32_t)strips };
@@ -304,12 +318,9 @@ int32_t nt_vt_submit(uint64_t h, const uint8_t *planes, size_t len, const uint8_
 int32_t nt_vt_next(uint64_t h, int32_t wait, nt_vt_frame *out) {
     encoder *e = of(h);
     pthread_mutex_lock(&e->lock);
-    // The others go on being compressed meanwhile. An encoder may keep a frame back until the next one
-    // comes, which shows as nothing being done for a while.
-    int late = 0;
-    while (wait && !late && !e->first && e->waiting > 0) {
-        struct timespec patience = { 0, 40 * 1000 * 1000 };
-        late = pthread_cond_timedwait_relative_np(&e->done, &e->lock, &patience) != 0 && e->started;
+    // The others go on being compressed meanwhile.
+    while (wait && !e->first && e->waiting > 0) {
+        if (!next_done(e) && e->started) break;
     }
     if (wait && !e->first && e->waiting > 0) {
         pthread_mutex_unlock(&e->lock);
