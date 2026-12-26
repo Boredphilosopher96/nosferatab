@@ -69,10 +69,19 @@ pub struct Customs {
     /// What each element still has to hear, in order. An operation inside of a callback also delivers
     /// what is left for the elements that it concerns.
     priv owed: std.Map<u32, Vec<(nt.base.NodeRef, Reaction)>>
+    /// Those that stand in for form controls, by node.
+    priv fields: Vec<CustomField>
+    /// Of these, the ones whose form or disabled state a change of the tree may have changed, or all of them.
+    priv unsure: Vec<nt.base.NodeId>
+    priv all_unsure: bool
 }
 
+/// What a custom element last heard about its form and about being disabled.
+@derive(Copy)
+struct CustomField { priv node: nt.base.NodeRef, priv form: Option<nt.base.NodeRef>, priv is_disabled: bool }
+
 pub fn Customs.new() -> Customs {
-    Customs { defs: [], at: std.Map.new(), locals: std.Set.new(), brought: [], bound: std.Map.new(), adopting: [], owed: std.Map.new() }
+    Customs { defs: [], at: std.Map.new(), locals: std.Set.new(), brought: [], bound: std.Map.new(), adopting: [], owed: std.Map.new(), fields: [], unsure: [], all_unsure: false }
 }
 
 priv fn custom_key(registry: u32, name: nt.base.Atom) -> u64 { registry.to_u64() << 32 | name.raw.to_u64() }
@@ -130,7 +139,9 @@ pub fn Page.import_registries(mut p: Page, top: nt.base.NodeId, was_usual: u32, 
     while !at.is_none() {
         if p.doc.kind(at) is .Element | .ShadowRoot {
             let had = p.doc.registry_mark(at) ?? was_usual
-            let now = if had == NO_REGISTRY { next } else if had == GLOBAL_REGISTRY { usual } else { had }
+            let parent = p.doc.node(at).parent
+            let stays = at != top && !parent.is_none() && p.registry_of(parent) == NO_REGISTRY
+            let now = if had == NO_REGISTRY { if stays { NO_REGISTRY } else { next } } else if had == GLOBAL_REGISTRY { usual } else { had }
             if now == usual { p.doc.unmark_registry(at) } else { p.doc.mark_registry(at, now) }
         }
         at = p.doc.next_linked(at, top, false)
@@ -182,9 +193,78 @@ pub fn Page.set_custom(mut p: Page, n: nt.base.NodeId, index: u32, worked: bool)
         let is_plain = index < BROUGHT && def.registry == GLOBAL_REGISTRY && def.name == def.local
         let has_form = def.has & HAS_FORM != 0
         if !is_plain { p.customs.bound.insert(n.raw, (p.doc.handle(n).generation, index)) }
-        if has_form { p.doc.set_form_custom(n) }
-    }
+        if has_form {
+            p.doc.set_form_custom(n, true)
+            add_field(mut p, n)
+        }
+    } else { p.doc.set_form_custom(n, false) }
     p.doc.set_custom(n, worked)
+}
+
+priv fn add_field(mut p: Page, n: nt.base.NodeId) {
+    let node = p.doc.handle(n)
+    // Those that are gone go when the list has doubled.
+    let count = p.customs.fields.len()
+    if count >= 64 && count & (count - 1) == 0 { p.customs.fields = [f for f in p.customs.fields if p.doc.resolve(f.node).is_some()] }
+    let i = p.customs.fields.len()
+    while i > 0 && p.customs.fields[i - 1].node.node > n { i -= 1 }
+    if i > 0 && p.customs.fields[i - 1].node.node == n { p.customs.fields[i - 1] = CustomField { node, form: .None, is_disabled: false } }
+    else { let _ = try p.customs.fields.insert(i, CustomField { node, form: .None, is_disabled: false }) }
+}
+
+/// What a custom element that stands in for a control has to hear about its form and about being disabled,
+/// which it has heard after this. ListedElement::ResetFormOwner and DisabledStateMightBeChanged.
+pub fn Page.field_reactions(mut p: Page, n: nt.base.NodeId) -> Vec<Reaction> {
+    let out: Vec<Reaction> = []
+    let .Some(i) = field_row(p, n) else { return out }
+    let old = p.customs.fields[i]
+    let owner = p.doc.form_owner(n)
+    let form: Option<nt.base.NodeRef> = if owner.is_none() { .None } else { .Some(p.doc.handle(owner)) }
+    let is_disabled = p.is_disabled(n)
+    let has = p.custom_has(n)
+    if form != old.form && has & HEARS_FORM != 0 { out.push(.Form { form }) }
+    if is_disabled != old.is_disabled && has & HEARS_DISABLED != 0 { out.push(.Disabled { is_on: is_disabled }) }
+    p.customs.fields[i] = CustomField { node: old.node, form, is_disabled }
+    out
+}
+
+priv fn field_row(p: Page, n: nt.base.NodeId) -> Option<u64> {
+    let (lo, hi) = (0u64, p.customs.fields.len())
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if p.customs.fields[mid].node.node < n { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < p.customs.fields.len() && p.customs.fields[lo].node == p.doc.handle(n) { .Some(lo) } else { .None }
+}
+
+/// Notes which custom controls a change may give another form or disable.
+priv fn doubt_fields(mut p: Page, c: nt.dom.Change, deep: bool) {
+    match c {
+        .Inserted { node } | .Removed { node, .. } => {
+            let at = node
+            while !at.is_none() {
+                let name = p.doc.node(at).name
+                if p.doc.kind(at) == .Element {
+                    if name == nt.base.names.FORM || name == nt.base.names.LEGEND { p.customs.all_unsure = true }
+                    if p.doc.is_form_custom(at) { p.customs.unsure.push(at) }
+                }
+                if !deep && c is .Inserted { .. } { return }
+                at = p.doc.next_in(at, node)
+            }
+        }
+        .AttrSet { node, name, .. } => {
+            if p.doc.is_form_custom(node) { if name == nt.base.names.FORM || name == nt.base.names.DISABLED { p.customs.unsure.push(node) } }
+            else if name == nt.base.names.ID || name == nt.base.names.DISABLED && p.doc.is_html(node, nt.base.names.FIELDSET) { p.customs.all_unsure = true }
+        }
+        _ => {}
+    }
+}
+
+/// Queues what [[doubt_fields]] found, once all changes are in.
+priv fn settle_fields(mut p: Page) {
+    let all = std.mem.take(mut p.customs.unsure)
+    if std.mem.replace(mut p.customs.all_unsure, false) { all = [f.node.node for f in p.customs.fields if p.doc.resolve(f.node).is_some()] }
+    for n in all { for r in p.field_reactions(n) { react(mut p, n, r) } }
 }
 
 /// Keeps the definition of an element that came from another page.
@@ -265,6 +345,7 @@ pub fn Page.upgrade_in(mut p: Page, top: nt.base.NodeId, registry: Option<u32>) 
 
 /// Queues what one change means for custom elements. `deep` as for `apply`.
 priv fn react_to(mut p: Page, c: nt.dom.Change, deep: bool) {
+    if !p.customs.fields.is_empty() { doubt_fields(mut p, c, deep) }
     match c {
         .Inserted { node } | .Removed { node, .. } => {
             let is_in = c is .Inserted { .. }
