@@ -323,10 +323,10 @@ enum Op : uint32_t {
   kSave = 1, kRestore, kTransform, kClipRect, kClipRRect, kFillRect, kFillRRect, kFillDRRect, kGlyphs, kImage, kLayer, kLine,
   kBoxShadow, kClipPath, kFillPath, kStrokePath, kStrokeRect, kStrokeRRect, kClipInk,
   kShadowPath, kShadowGlyphs, kGradient, kTransform3d, kFilterLayer, kShape, kBackdrop,
-  kImageTiles = 40, kOps
+  kImageTiles = 40, kWaves, kOps
 };
 // Words of each operation. The ones that end in a path or in glyphs have at least this many.
-constexpr uint32_t kWords[kOps] = {0, 0, 0, 6, 5, 13, 5, 13, 25, 3, 10, 6, 9, 17, 1, 2, 5, 6, 14, 5, 5, 6, 28, 9, 6, 11, 17, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 24};
+constexpr uint32_t kWords[kOps] = {0, 0, 0, 6, 5, 13, 5, 13, 25, 3, 10, 6, 9, 17, 1, 2, 5, 6, 14, 5, 5, 6, 28, 9, 6, 11, 17, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 24, 10};
 enum Filter : uint32_t { kMatrix, kBlur, kDropShadow, kShadowOnly, kLightness, kGraph, kFilters };
 constexpr uint32_t kFilterWords[kFilters] = {20, 1, 4, 4, 0, 1};
 enum Verb : uint32_t { kMove, kLineTo, kQuad, kCubic, kClose, kRect, kRRect, kArc, kConic, kUnion, kOval, kVerbs };
@@ -724,6 +724,27 @@ sk_sp<SkShader> gradient_at(const uint8_t *p, size_t n, SkMatrix to) {
       return SkShaders::SweepGradient({v[0], v[1]}, v[3], v[4], g, &to);
   }
 }
+// As DecorationLinePainter::PaintWavyTextDecoration: one wave is recorded in black, with its neighbors
+// so that it meets the next copy, and repeats along the line.
+void draw_waves(SkCanvas &canvas, const uint8_t *p) {
+  SkRect at = rect_at(p, 0);
+  float shift = number(p, 4), length = number(p, 5), height = number(p, 6), thickness = number(p, 7), top = number(p, 8);
+  SkRect tile = SkRect::MakeWH(length, at.height());
+  if (!at.isFinite() || !tile.isFinite() || tile.isEmpty()) return;
+  SkPathBuilder b;
+  b.moveTo(-length, 0.5f);
+  for (float x = -length; x < 2 * length; x += length) b.cubicTo(x + length * 0.5f, 0.5f + height, x + length * 0.5f, 0.5f - height, x + length, 0.5f);
+  SkPictureRecorder recorder;
+  SkCanvas *one = recorder.beginRecording(tile);
+  one->translate(0, -top);
+  one->drawPath(b.detach(), stroke(thickness, 0xff));
+  SkPaint paint = fill(0xff);
+  paint.setShader(recorder.finishRecordingAsPicture()->makeShader(SkTileMode::kRepeat, SkTileMode::kDecal, SkFilterMode::kNearest, nullptr, &tile));
+  paint.setColorFilter(SkColorFilters::Blend(color_of(word(p, 9)), nullptr, SkBlendMode::kSrcIn));
+  SkAutoCanvasRestore back(&canvas, true);
+  canvas.translate(at.x() - shift, at.y());
+  canvas.drawRect(SkRect::MakeXYWH(shift, 0, at.width(), at.height()), paint);
+}
 void draw_gradient(SkCanvas &canvas, const uint8_t *p, size_t n) {
   SkRect tile = rect_at(p, 12);
   float step_x = number(p, 16), step_y = number(p, 17);
@@ -907,6 +928,7 @@ void draw(SkCanvas &canvas, uint32_t op, const uint8_t *p, size_t n) {
     case kImageTiles:
       draw_image_tiles(canvas, word(p, 0), word(p, 1), rrect_at(p, 2), {number(p, 14), number(p, 15)}, {number(p, 16), number(p, 17)}, {number(p, 18), number(p, 19)}, rect_at(p, 20));
       break;
+    case kWaves: draw_waves(canvas, p); break;
     case kTransform3d: {
       float m[9];
       memcpy(m, p, sizeof m);
@@ -971,6 +993,7 @@ class Reach {
       case kStrokeRRect: r.add(rect_at(p, 0)), r.grow(number(p, 12)); break;
       case kImage: r.add(rect_at(p, 5)); break;
       case kImageTiles: r.add(rect_at(p, 2)); break;
+      case kWaves: r.add(rect_at(p, 0)); break;
       case kLine: r.add(number(p, 0), number(p, 1)), r.add(number(p, 2), number(p, 3)), r.grow(number(p, 4)); break;
       case kGlyphs: r.glyphs(p, 3, n, word(p, 0), number(p, 1)); break;
       case kFillPath: if ((word(p, 1) & 3) == 2) return false; r.path(p, 2, n); break;
