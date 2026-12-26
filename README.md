@@ -42,7 +42,6 @@ nosferatab run examples/table.json                                   # many step
   looks wrong
 - [Examples](examples/README.md): a virtual table, a canvas chart, two versions compared, a video, a slow page
 - [What each tool answers](docs/agent-surface.md)
-- [Passwords and sign-ins](docs/sign-ins.md)
 - To work on it: [AGENTS.md](AGENTS.md) and [the architecture](docs/architecture.md)
 
 MIT licensed. `nosferatab licenses` prints the licenses of what is inside.
