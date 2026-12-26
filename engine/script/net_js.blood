@@ -10,7 +10,7 @@ namespace nt.script
 pub const NET_SETUP: str = r#"(load, tell) => {
   const { setTimeout, clearTimeout, console } = globalThis, complain = console.error.bind(console);
   const names = `URL URLSearchParams Headers Request Response Blob File FileReader FormData TextEncoderStream TextDecoderStream
-    XMLHttpRequest XMLHttpRequestEventTarget XMLHttpRequestUpload EventSource WebSocket CloseEvent`;
+    XMLHttpRequest XMLHttpRequestEventTarget XMLHttpRequestUpload EventSource WebSocket WebSocketStream WebSocketError CloseEvent`;
   const streams = `ReadableStream ReadableStreamDefaultReader ReadableStreamDefaultController ReadableStreamBYOBReader
     ReadableStreamBYOBRequest ReadableByteStreamController WritableStream WritableStreamDefaultWriter
     WritableStreamDefaultController TransformStream TransformStreamDefaultController ByteLengthQueuingStrategy CountQueuingStrategy`;
@@ -492,22 +492,23 @@ const multipart = form => {
   return [join(parts), `multipart/form-data; boundary=${boundary}`];
 };
 const parseMultipart = (bytes, type) => {
-  const boundary = /boundary=(?:"([^"]+)"|([^;\s]+))/i.exec(type);
-  if (!boundary) return null;
+  const given = /;\s*boundary=(?:"((?:[^"\\]|\\.)+)"|([^;\s]+))/i.exec(type);
+  if (!given) return null;
   // One character per byte keeps offsets the same.
-  const all = decode(bytes, 'x-bytes', 0), mark = `--${boundary[1] ?? boundary[2]}`, form = new FormData();
+  const all = decode(bytes, 'x-bytes', 0), mark = `--${given[1]?.replace(/\\(.)/g, '$1') ?? given[2]}`, form = new FormData();
   let at = all.indexOf(mark);
   if (at < 0) return null;
   while (true) {
     at += mark.length;
-    if (all.startsWith('--', at)) return form;
+    if (all.startsWith('--', at)) return /^--[\t ]*(\r\n|$)/.test(all.slice(at, at + 200)) ? form : null;
+    if (!/^[\t ]*\r\n/.test(all.slice(at, at + 200))) return null;
     const head = all.indexOf('\r\n\r\n', at), next = all.indexOf(`\r\n${mark}`, head + 2);
     if (head < 0 || next < 0) return null;
     const headers = utf8(bytes.subarray(at + 2, head)), body = bytes.subarray(head + 4, next);
-    const part = k => { const m = new RegExp(`[;\\s]${k}="([^"]*)"`, 'i').exec(headers); return m && m[1].replace(/%0D%0A/g, '\r\n').replace(/%22/g, '"'); };
+    const part = k => { const m = new RegExp(`[;\\s]${k}=(?:"([^"]*)"|([^;\\s]+))`, 'i').exec(headers); return m && (m[1] ?? m[2]).replace(/%0D%0A/g, '\r\n').replace(/%22/g, '"'); };
     const name = part('name'), file = part('filename');
     if (name === null) return null;
-    form.append(name, file === null ? utf8(body) : new File([body], file, { type: /content-type:\s*([^\r\n]+)/i.exec(headers)?.[1] ?? 'text/plain' }));
+    form.append(name, file === null ? decode(body, 'utf-8', KEEP_BOM) : new File([body], file, { type: /content-type:\s*([^\r\n]+)/i.exec(headers)?.[1] ?? 'text/plain' }));
     at = next + 2;
   }
 };
@@ -665,10 +666,10 @@ expose(Headers);
 
 /** Bytes that are still arriving. */
 class Feed {
-  chunks = []; done = false; failed = false; error = undefined; wake = null; stop = null;
+  chunks = []; done = false; failed = false; error = undefined; wake = null; stop = null; broken = null;
   push(bytes) { this.chunks.push(bytes); this.#tell(); }
   end() { this.done = true; this.#tell(); }
-  fail(e) { if (this.done) return; this.done = this.failed = true; this.error = e; this.chunks = []; this.#tell(); }
+  fail(e) { if (this.done) return; this.done = this.failed = true; this.error = e; this.chunks = []; this.broken?.(e); this.#tell(); }
   #tell() { const w = this.wake; this.wake = null; w?.(); }
   change() { return new Promise(r => this.wake = r); }
   async all() {
@@ -685,7 +686,7 @@ class Feed {
       if (feed.failed) throw feed.error;
       for (const b of feed.chunks.splice(0)) if (b.length) push(b);
       if (feed.done) close();
-    }, () => { feed.stop?.(); });
+    }, () => { feed.stop?.(); }, fail => { feed.broken = fail; });
   }
 }
 /** Turns what a page gives as a body into `{ bytes }`, `{ feed }` or `{ stream }`, with its type. */
@@ -700,13 +701,13 @@ const bodyOf = init => {
   if (init instanceof URLSearchParams) return { bytes: encode(init.toString()), type: 'application/x-www-form-urlencoded;charset=UTF-8' };
   return { bytes: encode(text(init)), type: 'text/plain;charset=UTF-8' };
 };
-const collect = async stream => {
+/** Never settles with the bytes themselves, whose `then` a page could make up. */
+const collect = (stream, convert) => {
   const chunks = [];
-  await streams().drain(stream, chunk => {
+  return streams().drain(stream, chunk => {
     if (!(chunk instanceof Uint8Array)) throw new TypeError('Received non-Uint8Array chunk');
     chunks.push(chunk);
-  });
-  return join(chunks);
+  }).then(() => convert(join(chunks)));
 };
 const states = new WeakMap();
 const isUsed = s => s.used || !!s.body?.stream && streams().isDisturbed(s.body.stream);
@@ -725,7 +726,7 @@ const consume = (owner, name, convert) => {
     if (b?.feed?.failed) throw b.feed.error;
     checkUnread(s, name);
     s.used = b !== null;
-    if (b?.stream) return collect(b.stream).then(convert);
+    if (b?.stream) return collect(b.stream, convert);
     if (b?.feed) return b.feed.all().then(convert);
     return Promise.resolve(convert(b ? b.bytes : new Uint8Array(0)));
   } catch (e) { return Promise.reject(e); }
@@ -898,7 +899,10 @@ class Request {
       if (bare) throw new TypeError(`Failed to construct 'Request': Request with GET/HEAD method cannot have body.`);
       s.body = from.body;
       from.used = true;
-      from.body = { bytes: new Uint8Array(0), type: null };
+      // Who holds the old stream keeps it, and the new request reads through it.
+      const old = from.body.stream;
+      from.body = old ? { stream: old, type: null } : { bytes: new Uint8Array(0), type: null };
+      if (old) s.body = { ...s.body, bytes: undefined, stream: streams().through(old, streams().transform((v, push) => push(v), () => {})) };
     }
     states.set(this, s);
   }
@@ -1008,7 +1012,7 @@ function fetch(input, init = undefined) {
     s.used = s.body !== null;
     if (!s.body) go(null);
     else if (s.body.bytes) go(s.body.bytes);
-    else (s.body.stream ? collect(s.body.stream) : s.body.feed.all()).then(go, e => { finish(); reject(e); });
+    else (s.body.stream ? collect(s.body.stream, b => b) : s.body.feed.all()).then(go, e => { finish(); reject(e); });
   });
 }
 const beacon = (self, args) => {
@@ -1148,7 +1152,7 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
       if (typeof Document !== 'undefined' && body instanceof Document) given = { bytes: encode(body.documentElement?.outerHTML ?? ''), type: 'text/html;charset=UTF-8' };
       else {
         if (isShared(body)) throw new TypeError("Failed to convert value to 'ArrayBuffer'.");
-        if (isShared(body.buffer)) throw new TypeError('The provided ArrayBufferView value must not be shared.');
+        if (isShared(body.buffer)) throw bad('The provided ArrayBufferView value must not be shared.');
         given = bodyOf(body);
       }
       const named = this.#headers.get('content-type');
@@ -1388,23 +1392,38 @@ class CloseEvent extends Event {
 }
 expose(CloseEvent);
 
+/** The address of a socket and the names of its protocols, or what is wrong with them. */
+const socketParts = (what, url, names) => {
+  const fail = (why, name = 'SyntaxError') => { throw new DOMException(`Failed to construct '${what}': ${why}`, name); };
+  let p = parsed(text(url), documentUrl());
+  if (!p) fail(`The URL '${url}' is invalid.`);
+  if (p[PROTOCOL] === 'http:' || p[PROTOCOL] === 'https:') p = parsed(p[HREF].replace(/^http/, 'ws'));
+  if (p[PROTOCOL] !== 'ws:' && p[PROTOCOL] !== 'wss:') fail(`The URL's scheme must be either 'http', 'https', 'ws', or 'wss'. '${p[PROTOCOL].slice(0, -1)}' is not allowed.`);
+  if (p[HREF].includes('#')) fail(`The URL contains a fragment identifier ('${p[HASH].slice(1)}'). Fragment identifiers are not allowed in WebSocket URLs.`);
+  if (p[PROTOCOL] === 'ws:' && /^https:/.test(documentUrl()) && !/^(.+\.)?localhost$|^127\.|^\[::1\]$/.test(p[HOSTNAME])) {
+    fail('An insecure WebSocket connection may not be initiated from a page loaded over HTTPS.', 'SecurityError');
+  }
+  for (const n of names) if (!TOKEN.test(n)) fail(`The subprotocol '${n}' is invalid.`);
+  const low = names.map(n => n.toLowerCase()), twice = names.find((n, i) => low.indexOf(low[i]) < i);
+  if (twice !== undefined) fail(`The subprotocol '${twice}' is duplicated.`);
+  return p;
+};
+const clamped = v => Math.min(Math.max(Math.trunc(+v) || 0, 0), 65535);
+/** Checks what a script wants to say when it closes a socket. */
+const checkGoodbye = (what, code, reason) => {
+  if (code !== undefined && code !== 1000 && (code < 3000 || code > 4999)) {
+    throw new DOMException(`Failed to ${what}: The close code must be either 1000, or between 3000 and 4999. ${code} is neither.`, 'InvalidAccessError');
+  }
+  if (encode(reason).byteLength > 123) throw new DOMException(`Failed to ${what}: The close reason must not be greater than 123 UTF-8 bytes.`, 'SyntaxError');
+};
+
 class WebSocket extends EventTarget {
   #url; #state = 0; #protocol = ''; #extensions = ''; #waiting = 0; #kind = 'blob'; #id;
   constructor(url, protocols = []) {
     need(arguments, 1, "construct 'WebSocket'");
     super();
-    const fail = (why, name = 'SyntaxError') => { throw new DOMException(`Failed to construct 'WebSocket': ${why}`, name); };
-    let p = parsed(text(url), documentUrl());
-    if (!p) fail(`The URL '${url}' is invalid.`);
-    if (p[PROTOCOL] === 'http:' || p[PROTOCOL] === 'https:') p = parsed(p[HREF].replace(/^http/, 'ws'));
-    if (p[PROTOCOL] !== 'ws:' && p[PROTOCOL] !== 'wss:') fail(`The URL's scheme must be either 'http', 'https', 'ws', or 'wss'. '${p[PROTOCOL].slice(0, -1)}' is not allowed.`);
-    if (p[HREF].includes('#')) fail(`The URL contains a fragment identifier ('${p[HASH].slice(1)}'). Fragment identifiers are not allowed in WebSocket URLs.`);
-    if (p[PROTOCOL] === 'ws:' && /^https:/.test(documentUrl()) && !/^(.+\.)?localhost$|^127\.|^\[::1\]$/.test(p[HOSTNAME])) {
-      fail('An insecure WebSocket connection may not be initiated from a page loaded over HTTPS.', 'SecurityError');
-    }
     const names = typeof protocols === 'object' && protocols !== null && protocols[Symbol.iterator] ? Array.from(protocols, text) : [text(protocols)];
-    for (const n of names) if (!TOKEN.test(n)) fail(`The subprotocol '${n}' is invalid.`);
-    if (new Set(names.map(n => n.toLowerCase())).size < names.length) fail(`The subprotocol '${names.find((n, i) => names.findIndex(m => m.toLowerCase() === n.toLowerCase()) < i)}' is duplicated.`);
+    const p = socketParts('WebSocket', url, names);
     this.#url = p[HREF];
     const origin = p[ORIGIN];
     this.#id = openSocket(p[HREF], names.join(','), (what, a, b, c, d) => {
@@ -1415,7 +1434,7 @@ class WebSocket extends EventTarget {
         this.#extensions = b;
         tell(this, 'open');
       } else if (what === 1) {
-        const data = typeof a === 'string' ? a : this.#kind === 'blob' ? makeBlob(new Uint8Array(a), '') : a;
+        const data = typeof a === 'string' ? a : this.#kind === 'blob' ? makeBlob(a, '') : a.buffer;
         fire(this, new MessageEvent('message', { data, origin }));
       } else if (what === 2) this.#waiting -= a;
       else {
@@ -1432,7 +1451,7 @@ class WebSocket extends EventTarget {
   get extensions() { return this.#extensions; }
   get bufferedAmount() { return this.#waiting; }
   get binaryType() { return this.#kind; }
-  set binaryType(v) { if (`${v}` === 'blob' || `${v}` === 'arraybuffer') this.#kind = `${v}`; }
+  set binaryType(v) { this.#kind; if (`${v}` === 'blob' || `${v}` === 'arraybuffer') this.#kind = `${v}`; }
   send(data) {
     need(arguments, 1, "execute 'send' on 'WebSocket'");
     if (this.#state === 0) throw new DOMException("Failed to execute 'send' on 'WebSocket': Still in CONNECTING state.", 'InvalidStateError');
@@ -1442,14 +1461,10 @@ class WebSocket extends EventTarget {
     sendSocket(this.#id, all);
   }
   close(code = undefined, reason = '') {
-    if (code !== undefined) {
-      code = Math.min(Math.max(Math.round(+code) || 0, 0), 65535);
-      if (code !== 1000 && (code < 3000 || code > 4999)) {
-        throw new DOMException(`Failed to execute 'close' on 'WebSocket': The close code must be either 1000, or between 3000 and 4999. ${code} is neither.`, 'InvalidAccessError');
-      }
-    }
+    this.#state;
+    if (code !== undefined) code = clamped(code);
     reason = text(reason);
-    if (encode(reason).byteLength > 123) throw new DOMException("Failed to execute 'close' on 'WebSocket': The close reason must not be greater than 123 UTF-8 bytes.", 'SyntaxError');
+    checkGoodbye("execute 'close' on 'WebSocket'", code, reason);
     if (this.#state >= 2) return;
     this.#state = 2;
     closeSocket(this.#id, code ?? (reason ? 1000 : 0), reason);
@@ -1462,6 +1477,150 @@ for (const [k, v] of [['CONNECTING', 0], ['OPEN', 1], ['CLOSING', 2], ['CLOSED',
 handlers(WebSocket, ['open', 'message', 'error', 'close']);
 expose(WebSocket);
 
+// https://websockets.spec.whatwg.org/#the-websocketstream-interface
+const goodbyeOf = (what, info) => {
+  if (info !== undefined && info !== null && typeof info !== 'object' && typeof info !== 'function') throw new TypeError(`Failed to ${what}: The provided value is not of type 'WebSocketCloseInfo'.`);
+  let code = info?.closeCode, reason = info?.reason;
+  if (code !== undefined) code = clamped(code);
+  reason = reason === undefined ? '' : text(reason);
+  checkGoodbye(what, code, reason);
+  return { code: code ?? (reason ? 1000 : undefined), reason };
+};
+let socketError;
+class WebSocketError extends DOMException {
+  #code; #reason;
+  constructor(message = '', init = {}) {
+    super(text(message), 'WebSocketError');
+    const { code, reason } = goodbyeOf("construct 'WebSocketError'", init);
+    this.#code = code ?? null;
+    this.#reason = reason;
+  }
+  get closeCode() { return this.#code; }
+  get reason() { return this.#reason; }
+  static {
+    socketError = (message, code, reason) => {
+      const e = new WebSocketError(message);
+      e.#code = code;
+      e.#reason = reason;
+      return e;
+    };
+  }
+}
+expose(WebSocketError);
+
+class WebSocketStream {
+  #url = ''; #opened = Promise.withResolvers(); #closed = Promise.withResolvers(); #id; #open = false; #over = false; #leaving = false;
+  #input; #failOutput; #writes = []; #farewell = null;
+  constructor(url, options = {}) {
+    need(arguments, 1, "construct 'WebSocketStream'");
+    const wrong = why => new TypeError(`Failed to construct 'WebSocketStream': ${why}`);
+    if (options !== null && typeof options !== 'object' && typeof options !== 'function') throw wrong("The provided value is not of type 'WebSocketStreamOptions'.");
+    const { protocols, signal } = options ?? {};
+    if (protocols !== undefined && (protocols === null || typeof protocols !== 'object' || !protocols[Symbol.iterator])) {
+      throw wrong("Failed to read the 'protocols' property from 'WebSocketStreamOptions': The provided value cannot be converted to a sequence.");
+    }
+    if (signal !== undefined && !(signal instanceof AbortSignal)) throw wrong("Failed to read the 'signal' property from 'WebSocketStreamOptions': Failed to convert value to 'AbortSignal'.");
+    const names = protocols ? Array.from(protocols, text) : [], p = socketParts('WebSocketStream', url, names);
+    for (const d of [this.#opened, this.#closed]) d.promise.catch(() => {});
+    const abort = () => {
+      if (this.#open || this.#over) return;
+      this.#over = true;
+      const e = new DOMException('WebSocket handshake was aborted', 'AbortError');
+      this.#opened.reject(e);
+      this.#closed.reject(e);
+      if (this.#id) closeSocket(this.#id, 0, '');
+    };
+    if (signal?.aborted) { abort(); return; }
+    this.#url = p[HREF];
+    signal?.addEventListener('abort', abort, { once: true });
+    this.#id = openSocket(p[HREF], names.join(','), (what, a, b, c, d) => {
+      if (this.#over) return;
+      if (what === 0) {
+        signal?.removeEventListener('abort', abort);
+        this.#open = true;
+        this.#opened.resolve(this.#streams(a, b));
+      } else if (what === 1) this.#input?.push(typeof a === 'string' ? a : a.buffer);
+      else if (what === 2) this.#sent(a);
+      else {
+        signal?.removeEventListener('abort', abort);
+        if (d) complain(`WebSocket connection to '${withoutLogin(this.#url)}' failed: ${d}`);
+        this.#end(a, b, c);
+      }
+    }, true);
+  }
+  #streams(protocol, extensions) {
+    const leave = why => {
+      if (why instanceof WebSocketError) this.#leave(why.closeCode ?? undefined, why.reason); else this.#leave();
+    };
+    const readable = streams().readable(c => { this.#input = c; }, () => {}, why => { this.#input = null; leave(why); });
+    const writable = streams().writable(fail => { this.#failOutput = fail; }, v => this.#write(v), () => {
+      this.#farewell = Promise.withResolvers();
+      this.#leave();
+      return this.#farewell.promise;
+    }, leave);
+    return { extensions, protocol, readable, writable };
+  }
+  #write(v) {
+    const bad = why => new TypeError(`Failed to execute 'write' on 'WritableStreamDefaultWriter': ${why}`);
+    let all, size;
+    if (isBytes(v)) {
+      const buffer = isBuffer(v) ? v : v.buffer;
+      if (!(buffer instanceof ArrayBuffer)) throw new TypeError('The provided ArrayBufferView value must not be shared.');
+      if (buffer.resizable) throw bad('The provided ArrayBuffer value must not be resizable.');
+      all = viewOf(v);
+      size = all.byteLength;
+    } else {
+      all = text(v);
+      size = encode(all).byteLength;
+    }
+    sendSocket(this.#id, all);
+    if (!size) return;
+    const d = Promise.withResolvers();
+    this.#writes.push([size, d]);
+    return d.promise;
+  }
+  #sent(bytes) {
+    while (this.#writes.length && bytes >= this.#writes[0][0]) {
+      const [size, d] = this.#writes.shift();
+      bytes -= size;
+      d.resolve();
+    }
+    if (this.#writes.length) this.#writes[0][0] -= bytes;
+  }
+  #leave(code, reason = '') {
+    if (this.#leaving || this.#over) return;
+    this.#leaving = true;
+    closeSocket(this.#id, code ?? 0, reason);
+  }
+  #end(code, reason, clean) {
+    this.#over = true;
+    const writes = this.#writes;
+    // What the server never took makes the end unclean.
+    if (writes.length) clean = false;
+    const error = clean ? null : socketError('WebSocket was not cleanly closed.', code, reason);
+    if (!this.#open) {
+      this.#opened.reject(socketError('WebSocket closed before handshake complete.', null, ''));
+      this.#closed.reject(error);
+      return;
+    }
+    if (clean) { this.#input?.close(); this.#closed.resolve({ closeCode: code, reason }); }
+    else { this.#input?.fail(error); this.#closed.reject(error); }
+    if (clean && this.#farewell) { this.#farewell.resolve(); return; }
+    const why = clean || writes.length ? new DOMException('Cannot write to a closed WebSocketStream.', 'InvalidStateError') : error;
+    if (this.#farewell) this.#farewell.reject(why);
+    this.#failOutput(why);
+    for (const [, d] of writes) d.reject(why);
+  }
+  get url() { return this.#url; }
+  get opened() { return this.#opened.promise; }
+  get closed() { return this.#closed.promise; }
+  close(info = {}) {
+    const { code, reason } = goodbyeOf("execute 'close' on 'WebSocketStream'", info);
+    this.#leave(code, reason);
+  }
+}
+expose(WebSocketStream);
+
 /** Tells what a copy of an object needs, or makes the copy. Only blobs and files have one. */
 const clone = (object, about) => {
   if (about) return about[0] === 'File' ? new File([makeBlob(about[1], about[2])], about[3], { type: about[2], lastModified: about[4] }) : makeBlob(about[1], about[2]);
@@ -1472,7 +1631,7 @@ tellHost('hosted', [URL, URLSearchParams, Headers, Request, Response, Blob, File
 
 return {
   clone, URL, URLSearchParams, Headers, Request, Response, Blob, File, FileReader, FormData, TextEncoderStream, TextDecoderStream,
-  XMLHttpRequest, XMLHttpRequestEventTarget, XMLHttpRequestUpload, EventSource, WebSocket, CloseEvent, fetch, beacon,
+  XMLHttpRequest, XMLHttpRequestEventTarget, XMLHttpRequestUpload, EventSource, WebSocket, WebSocketStream, WebSocketError, CloseEvent, fetch, beacon,
   get streams() { return streams(); },
 };
 }"#
