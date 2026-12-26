@@ -1,0 +1,127 @@
+/// Dialogs from a real script to a driver on a real socket, with the browser's own threads between.
+namespace nosferatab
+
+/// What the browser's first thread runs.
+priv fn browse(move from: (Front, Door)) -> ()
+    needs {
+        std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, nt.poll.Native, std.sys.Random, std.sys.Stdio, std.sys.Threads
+        nt.v8.Native, nt.skia.Native, nt.tls.Native, nt.guard.Native, HostSymbol, LaneSymbol
+    }
+{
+    let (front, door) = move from
+    let net = nt.tls.Transport.open("")
+    provide { std.tasks.PoolTasks } { let _ = run_lanes(move front, move door, 0, net, Start { doors: no_doors(), kept: KeptRef.none(), profile: false, secrets: [], network: net.wake_fd() }, "/") }
+    net.close()
+}
+
+priv fn send_text(fd: std.os.Fd, text: str) needs { std.sys.Net } fails { std.sys.IoError } { std.sys.Net.send(fd, frame(text))? }
+
+/// Adds what the driver receives to `got` until it holds `mark`.
+priv fn until(fd: std.os.Fd, mut got: std.bytes.Bytes, mark: str) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    for _ in 0..10_000 {
+        let _ = try std.sys.Net.recv_upto(fd, mut got, 65_536)
+        if std.text.from_utf8_lossy(got).contains(mark) { return }
+        std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+    }
+    fail std.sys.io(.TimedOut, "$mark in ${std.text.from_utf8_lossy(got)}")
+}
+
+/// Opens a page in a context of its own, and answers its session.
+priv fn a_session(fd: std.os.Fd, mut got: std.bytes.Bytes, id: u32) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    got.clear()
+    send_text(fd, "{\"id\":$id,\"method\":\"Target.createBrowserContext\"}")?
+    until(fd, mut got, "\"id\":$id,")?
+    until(fd, mut got, "\"browserContextId\":\"")?
+    let context = word_after(got, "\"browserContextId\":\"")
+    got.clear()
+    send_text(fd, "{\"id\":${id + 1},\"method\":\"Target.createTarget\",\"params\":{\"url\":\"about:blank\",\"browserContextId\":\"$context\"}}")?
+    until(fd, mut got, "\"targetId\":\"")?
+    let target = word_after(got, "\"targetId\":\"")
+    got.clear()
+    send_text(fd, "{\"id\":${id + 2},\"method\":\"Target.attachToTarget\",\"params\":{\"flatten\":true,\"targetId\":\"$target\"}}")?
+    until(fd, mut got, "\"id\":${id + 2},")?
+    let session = word_after(got, "\"sessionId\":\"")
+    send_text(fd, "{\"id\":${id + 3},\"method\":\"Page.enable\",\"sessionId\":\"$session\"}")?
+    until(fd, mut got, "\"id\":${id + 3},")?
+    got.clear()
+    session
+}
+
+priv fn word_after(got: std.bytes.Bytes, mark: str) -> str {
+    let text = std.text.from_utf8_lossy(got)
+    let from = (text.find(mark) ?? 0) + mark.len()
+    text[from..from + 32].clone()
+}
+
+priv fn run_in(fd: std.os.Fd, session: str, id: u32, source: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    send_text(fd, "{\"id\":$id,\"method\":\"Runtime.evaluate\",\"params\":{\"returnByValue\":true,\"expression\":\"$source\"},\"sessionId\":\"$session\"}")?
+}
+
+priv fn drive(port: u16, path: str) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = dial(port)?
+    defer std.sys.Net.close_quiet(move fd)
+    let got = std.bytes.Bytes.new()
+    std.sys.Net.send(fd, std.bytes.of_str("GET $path HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"))?
+    until(fd, mut got, "\r\n\r\n")?
+    let one = a_session(fd, mut got, 1)?
+
+    send_text(fd, "{\"id\":10,\"method\":\"Runtime.enable\",\"sessionId\":\"$one\"}")?
+    until(fd, mut got, "\"id\":10,")?
+    got.clear()
+    run_in(fd, one, 11, "console.log('before'); [confirm('sure?'), prompt('name', 'x')].join()")?
+    until(fd, mut got, "javascriptDialogOpening")?
+    // What was logged before goes out before.
+    let news = std.text.from_utf8_lossy(got)
+    assert (news.find("\"value\":\"before\"") ?? 9999) < (news.find("javascriptDialogOpening") ?? 0)
+    // This one waits for the script, and a page of another context doesn't.
+    run_in(fd, one, 12, "'later'")?
+    let two = a_session(fd, mut got, 20)?
+    run_in(fd, two, 30, "6 * 7")?
+    until(fd, mut got, "\"value\":42")?
+    assert !std.text.from_utf8_lossy(got).contains("later")
+    got.clear()
+    send_text(fd, "{\"id\":13,\"method\":\"Page.handleJavaScriptDialog\",\"params\":{\"accept\":true},\"sessionId\":\"$one\"}")?
+    until(fd, mut got, "\"defaultPrompt\":\"x\"")?
+    send_text(fd, "{\"id\":14,\"method\":\"Page.handleJavaScriptDialog\",\"params\":{\"accept\":true,\"promptText\":\"Ann\"},\"sessionId\":\"$one\"}")?
+    until(fd, mut got, "\"value\":\"later\"")?
+    let rest = std.text.from_utf8_lossy(got)
+    assert (rest.find("\"value\":\"true,Ann\"") ?? 9999) < (rest.find("\"value\":\"later\"") ?? 0)
+
+    // A page whose script asks for ever closes all the same, and its lane goes on.
+    got.clear()
+    run_in(fd, two, 31, "for (let i = 0; i < 1000; i++) confirm('again')")?
+    until(fd, mut got, "javascriptDialogOpening")?
+    send_text(fd, "{\"id\":32,\"method\":\"Page.close\",\"sessionId\":\"$two\"}")?
+    send_text(fd, "{\"id\":33,\"method\":\"Page.disable\",\"sessionId\":\"$two\"}")?
+    until(fd, mut got, "Target.detachedFromTarget")?
+
+    // The browser ends although a dialog is open.
+    run_in(fd, one, 15, "alert('bye')")?
+    until(fd, mut got, "\"message\":\"bye\"")?
+    send_text(fd, "{\"id\":40,\"method\":\"Browser.close\"}")?
+    until(fd, mut got, "\"id\":40,")?
+}
+
+test "a script waits for the driver's answer while other contexts go on" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, nt.poll.Native, nt.v8.Native, nt.skia.Native, nt.tls.Native, nt.guard.Native, HostSymbol, LaneSymbol } {
+        let (front, door) = Front.open(0, CHROMIUM, V8_VERSION)?
+        let (port, path) = (front.port, front.address().replace("ws://127.0.0.1:${front.port}", ""))
+        let options = std.sys.Thread.Options { name: .Some("browser"), stack_bytes: .Some(STACK_BYTES) }
+        match std.sys.Thread.spawn((move front, move door), options, { move a => browse(move a) }) {
+            .Ok(t) => {
+                let done: Result<(), std.sys.IoError> = try drive(port, path)
+                // A driver that stopped halfway would leave the browser running, and the test with it.
+                if done is .Err(e) {
+                    std.sys.Stdio.eprintln("$e")
+                    std.os.exit(1)
+                }
+                t.join()
+            }
+            .Err(e) => {
+                let (front, door) = move e.arg
+                front.close(move door)
+                assert false
+            }
+        }
+    }
+}

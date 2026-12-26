@@ -143,7 +143,8 @@ priv fn fire_at(
     h: Host, target: Target, name: view str, class: Family, at: At, button: i32, detail: u32, related: Target, init: Init
 ) -> bool needs { Js } {
     if target == .None || at.is_tap && class == .Pointer { return false }
-    let atom = find_name(h, name)
+    let known = h.page.with({ mut p => (p.names.intern(name), p.pan(), p.zoom()) })
+    let .Some((atom, pan, zoom)) = known else { return false }
     let made = h.realm() { mut r =>
         if !r.events.is_heard(atom) { Option.None } else {
             let interface = if class == .Mouse { MOUSE_EVENT } else { POINTER_EVENT }
@@ -153,7 +154,7 @@ priv fn fire_at(
             let x = at.x.to_f32().to_f64()
             let y = at.y.to_f32().to_f64()
             for pair in [
-                (CLIENT_X, x), (CLIENT_Y, y), (SCREEN_X, x), (SCREEN_Y, y), (BUTTON, button.to_f64())
+                (CLIENT_X, x), (CLIENT_Y, y), (SCREEN_X, (x - pan.0) * zoom), (SCREEN_Y, (y - pan.1) * zoom), (BUTTON, button.to_f64())
                 (BUTTONS, (at.buttons & ~SCRIPTED).to_f64()), (DETAIL, detail.to_f64()), (MOVEMENT_X, at.dx), (MOVEMENT_Y, at.dy)
             ] {
                 if pair.1 != 0.0 { r.events.set_field(id, pair.0, .Number { number: pair.1 }) }
@@ -750,6 +751,7 @@ priv fn turn_wheel(h: Host, w: Wheel) -> bool needs { Js, nt.text.Shaper } {
     }
     let .Some(f) = found else { return false }
     let (under, target, x, y, buttons) = f
+    let (pan, zoom) = h.page.with({ mut p => (p.pan(), p.zoom()) }) ?? ((0.0, 0.0), 1.0)
     let atom = nt.base.names.WHEEL
     let cancelable = can_cancel(h, target, ["wheel", "mousewheel"])
     let made = h.realm() { mut r =>
@@ -757,7 +759,7 @@ priv fn turn_wheel(h: Host, w: Wheel) -> bool needs { Js, nt.text.Shaper } {
             let id = r.events.create(WHEEL_EVENT, atom, Init { cancelable, ..TRAVELS }, r.now_ms())
             r.events.set_trusted(id, true)
             for pair in [
-                (CLIENT_X, x), (CLIENT_Y, y), (SCREEN_X, x), (SCREEN_Y, y)
+                (CLIENT_X, x), (CLIENT_Y, y), (SCREEN_X, (x - pan.0) * zoom), (SCREEN_Y, (y - pan.1) * zoom)
                 (BUTTONS, buttons.to_f64()), (DELTA_X, w.dx), (DELTA_Y, w.dy)
             ] { r.events.set_field(id, pair.0, .Number { number: pair.1 }) }
             for pair in [(MOUSE_ALT, ALT), (MOUSE_CTRL, CTRL), (MOUSE_META, META), (MOUSE_SHIFT, SHIFT)] {
@@ -1031,6 +1033,7 @@ priv fn effect_of(h: Host, mut p: nt.page.Page, path: [nt.base.NodeRef], own_sum
 }
 
 /// The elements' own answer to a click that nobody canceled.
+@inline(never)
 priv fn act(h: Host, path: [nt.base.NodeRef], own_summary: bool, class: Family, at: At, detail: u32) needs { Js, nt.text.Shaper } {
     if path.is_empty() { return }
     let option = h.page.with({ mut p => p.base_option(p.connected(path[0]) ?? nt.base.NodeId.none()) })
@@ -1067,28 +1070,52 @@ priv fn act(h: Host, path: [nt.base.NodeRef], own_summary: bool, class: Family, 
     }
 }
 
-/// HTMLAnchorElement::HandleClick. The middle button and the modifier keys ask for another tab, another
+/// The key that opens a link in a tab of its own, by NavigationPolicyFromEvent. On a Mac, Control and a
+/// click ask for a menu.
+fn tab_key() -> u32 { if std.os.target() is .MacOs { META } else { CTRL } }
+
+/// HTMLAnchorElement::HandleClick. Scripts also click links that they never put in the document.
+/// The middle button and the modifier keys ask for another tab, another
 /// window or a file, as in NavigationPolicyFromEvent. `place` goes to the end of the address.
+@inline(never)
 priv fn follow_link(h: Host, link: nt.base.NodeRef, button: i32, modifiers: u32, place: view str) needs { Js, nt.text.Shaper } {
     let read = h.page.with() { mut p =>
         // One that is in no document works too, as scripts use it.
         let .Some(n) = p.doc.resolve(link) else { return Option.None }
         let own = p.doc.attr(n, nt.base.names.HREF) ?? ""
         let href = if place.is_empty() { own.to_owned() } else { "${own.trim()}$place" }
-        let is_file = p.doc.attr(n, nt.base.names.DOWNLOAD).is_some()
-        Option.Some((nt.net.Url.parse(href, .Some(p.base_url.clone())), is_file || button == 1 || modifiers != 0, p.policy_of(n), p.target_of(n)))
+        let asked: Option<str> = match p.doc.attr(n, nt.base.names.DOWNLOAD) { .Some(d) => .Some(d.to_owned()), .None => .None }
+        let rel = Rel.of(p.doc.attr(n, nt.base.names.REL) ?? "")
+        Option.Some((nt.net.Url.parse(href, .Some(p.base_url.clone())), asked, p.target_of(n), rel, p.policy_of(n)))
     }
-    let .Some(.Some(found)) = move read else { return }
-    let .Some(to) = found.0 else { return }
-    if found.1 { return note(h, "input.link-to-new-window-or-file", link) }
-    let is_here = found.3.is_empty() || found.3.eq_ignore_ascii_case("_self")
+    let .Some(.Some((parsed, asked, target, rel, policy))) = move read else { return }
+    let .Some(to) = parsed else { return }
+    let is_apart = button == 1 || modifiers & (tab_key() | SHIFT) != 0
+    if asked is .Some(name) && may_save(h, to) { return save_link(h, link, to, name, policy) }
+    if !is_apart && modifiers & ALT != 0 && to.scheme is "http" | "https" | "data" | "blob" { return save_link(h, link, to, "", policy) }
+    let is_here = !is_apart && (target.is_empty() || target.eq_ignore_ascii_case("_self"))
     match to.scheme {
         "mailto" | "tel" | "sms" => {}
-        _ if is_here => follow_as(h, to, false, .Some(found.2))
-        _ => {
-            if !go_to_window(h, found.3, Navigation { policy: found.2, ..navigation(h, to.href()) }) { note(h, "input.link-to-new-window-or-file", link) }
+        _ if is_here => follow_as(h, to, false, .Some(policy))
+        _ => show_in(h, Navigation { policy, ..navigation(h, to.href()) }, Lead { has_opener: rel.gives_opener(target), target, is_apart })
+    }
+}
+
+/// The words of `rel` that say what a new window learns of this one.
+@derive(Copy)
+struct Rel { opener: bool, noopener: bool, noreferrer: bool }
+
+fn Rel.of(words: view str) -> Rel {
+    let r = Rel { opener: false, noopener: false, noreferrer: false }
+    for w in words.lower().split_whitespace() {
+        match w {
+            "opener" => { r.opener = true }
+            "noopener" => { r.noopener = true }
+            "noreferrer" => { r.noreferrer = true }
+            _ => {}
         }
     }
+    r
 }
 
 /// Where in the element a click went, in whole pixels, which image buttons send.
@@ -1105,6 +1132,8 @@ priv fn spot_in(h: Host, node: nt.base.NodeRef, at: At) -> (i32, i32) needs { nt
         (spot.0.floor().to_i32(), spot.1.floor().to_i32())
     } ?? corner
 }
+/// `_blank` alone tells it nothing.
+fn Rel.gives_opener(r: Rel, target: view str) -> bool { !r.noopener && !r.noreferrer && (r.opener || !target.eq_ignore_ascii_case("_blank")) }
 
 // Focus
 
