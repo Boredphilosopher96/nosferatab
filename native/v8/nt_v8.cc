@@ -634,6 +634,8 @@ struct Args {
   }
 };
 
+bool may_reach(Local<v8::Context> cx, Local<v8::Object> window, Local<Value>);
+Local<v8::Object> ask_for_window(v8::Isolate *iso, uint32_t group);
 void called(const Method &m, const v8::FunctionCallbackInfo<Value> &info) {
   bool construct = m.kind == NT_V8_CONSTRUCTOR;
   if (construct && !info.IsConstructCall())
@@ -648,6 +650,10 @@ void called(const Method &m, const v8::FunctionCallbackInfo<Value> &info) {
     w = owner_of(w, info.This());
     if (w && given && declared && m.args[0] == 'N' && int32_t(m.iface) == w->rt->window) w = owner_of(w, info[0]);
     if (!w) return;
+    // V8 checks members that are read from a window of another origin, not those that are lent to it.
+    Local<v8::Context> to = w->context.Get(iso);
+    if (w != world_of(cx) && to->GetSecurityToken() != cx->GetSecurityToken() && !may_reach(cx, to->Global(), {}))
+      return (void)ask_for_window(iso, UINT32_MAX);
   }
   Asked asked(w);
   if (given < m.required) {
@@ -864,6 +870,76 @@ void name_list(const v8::PropertyCallbackInfo<v8::Array> &info) {
   Text text;
   v8::ReturnValue<v8::Array> rv = info.GetReturnValue();
   if (!ask(w, *m, info, nullptr, 0, text) || !rv.Get()->IsArray()) rv.Set(v8::Array::New(w->rt->iso));
+}
+
+// ---- windows of other origins
+
+// V8 asks when the pages have different origins. A driver's world may do what the page there may.
+bool may_reach(Local<v8::Context> cx, Local<v8::Object> window, Local<Value>) {
+  World *w = world_of(cx);
+  Local<v8::Context> to;
+  if (!w || w->main || !window->GetCreationContext(w->rt->iso).ToLocal(&to)) return false;
+  for (auto &o : w->rt->worlds)
+    if (o && o->main && o->group == w->group) return o->context.Get(w->rt->iso)->GetSecurityToken() == to->GetSecurityToken();
+  return false;
+}
+// Asks the host for the object that answers for a window of another origin, or, without a group, to
+// throw what Chromium throws at strangers. Empty with an exception pending.
+Local<v8::Object> ask_for_window(v8::Isolate *iso, uint32_t group) {
+  Local<v8::Context> cx = iso->GetCurrentContext();
+  World *w = world_of(cx);
+  if (!w) return type_error(iso, "no access"), Local<v8::Object>();
+  Local<v8::Function> f;
+  if (!w->stand_in.IsEmpty()) {
+    f = w->stand_in.Get(iso);
+  } else {
+    Local<Value> parts[] = {v8::Integer::NewFromUnsigned(iso, NT_V8_STAND_IN), v8::Integer::New(iso, 0)};
+    if (!v8::Function::New(cx, function_called, v8::Array::New(iso, parts, 2)).ToLocal(&f)) return {};
+    w->stand_in.Reset(iso, f);
+  }
+  Local<Value> which = v8::Integer::NewFromUnsigned(iso, group), r;
+  if (!f->Call(cx, v8::Undefined(iso), group == UINT32_MAX ? 0 : 1, &which).ToLocal(&r)) return {};
+  if (!r->IsObject()) return type_error(iso, "The page of this window is gone"), Local<v8::Object>();
+  return r.As<v8::Object>();
+}
+void refuse_access(Local<v8::Object>, v8::AccessType, Local<Value>) { (void)ask_for_window(v8::Isolate::GetCurrent(), UINT32_MAX); }
+template <class T>
+Local<v8::Object> stand_in(const v8::PropertyCallbackInfo<T> &info) {
+  Local<v8::Context> cx;
+  World *to = info.Holder()->GetCreationContext(info.GetIsolate()).ToLocal(&cx) ? world_of(cx) : nullptr;
+  return ask_for_window(info.GetIsolate(), to ? to->group->id : UINT32_MAX);
+}
+Local<v8::Name> name_of(v8::Isolate *, Local<v8::Name> name) { return name; }
+Local<v8::Name> name_of(v8::Isolate *iso, uint32_t i) { return literal(iso, std::to_string(i)); }
+
+template <class K>
+v8::Intercepted foreign_get(K key, const v8::PropertyCallbackInfo<Value> &info) {
+  v8::Isolate *iso = info.GetIsolate();
+  Local<v8::Object> o = stand_in(info);
+  Local<Value> v;
+  if (!o.IsEmpty() && o->Get(iso->GetCurrentContext(), name_of(iso, key)).ToLocal(&v)) info.GetReturnValue().Set(v);
+  return v8::Intercepted::kYes;
+}
+template <class K>
+v8::Intercepted foreign_set(K key, Local<Value> v, const v8::PropertyCallbackInfo<v8::Boolean> &info) {
+  v8::Isolate *iso = info.GetIsolate();
+  Local<v8::Object> o = stand_in(info);
+  if (!o.IsEmpty() && o->Set(iso->GetCurrentContext(), name_of(iso, key), v).FromMaybe(false)) info.GetReturnValue().Set(true);
+  return v8::Intercepted::kYes;
+}
+// `in` throws for what strangers don't see. The rest can't be listed.
+template <class K>
+v8::Intercepted foreign_query(K key, const v8::PropertyCallbackInfo<v8::Integer> &info) {
+  v8::Isolate *iso = info.GetIsolate();
+  Local<v8::Object> o = stand_in(info);
+  if (!o.IsEmpty() && o->Has(iso->GetCurrentContext(), name_of(iso, key)).IsJust()) info.GetReturnValue().Set(int32_t(v8::ReadOnly | v8::DontEnum));
+  return v8::Intercepted::kYes;
+}
+void foreign_list(const v8::PropertyCallbackInfo<v8::Array> &info) {
+  Local<v8::Object> o = stand_in(info);
+  Local<v8::Array> all;
+  if (!o.IsEmpty() && o->GetPropertyNames(info.GetIsolate()->GetCurrentContext(), v8::KeyCollectionMode::kOwnOnly, v8::ALL_PROPERTIES, v8::IndexFilter::kIncludeIndices).ToLocal(&all))
+    info.GetReturnValue().Set(all);
 }
 
 // ---- failures
@@ -1339,6 +1415,11 @@ Local<v8::ObjectTemplate> global_template(nt_v8_rt *rt) {
   Local<v8::ObjectTemplate> t = rt->window < 0 ? v8::ObjectTemplate::New(iso) : template_of(rt, size_t(rt->window))->InstanceTemplate();
   if (rt->has_global && rt->window >= 0) return t;
   rt->has_global = true;
+  if (rt->window >= 0) {
+    t->SetAccessCheckCallbackAndHandler(
+        may_reach, v8::NamedPropertyHandlerConfiguration(foreign_get, foreign_set, foreign_query, nullptr, foreign_list),
+        v8::IndexedPropertyHandlerConfiguration(foreign_get, foreign_set, foreign_query));
+  }
   bool has_dom_exception = false;
   for (size_t i = 0; i < rt->interfaces.size(); i++) {
     has_dom_exception |= rt->interfaces[i].name == "DOMException";
@@ -1347,8 +1428,8 @@ Local<v8::ObjectTemplate> global_template(nt_v8_rt *rt) {
   if (!has_dom_exception) t->SetLazyDataProperty(literal(iso, "DOMException"), interface_wanted, v8::Integer::New(iso, -1), v8::DontEnum);
   return t;
 }
-Local<v8::Context> new_context(nt_v8_rt *rt) {
-  Local<v8::Context> cx = v8::Context::New(rt->iso, nullptr, global_template(rt));
+Local<v8::Context> new_context(nt_v8_rt *rt, v8::MaybeLocal<Value> window = {}) {
+  Local<v8::Context> cx = v8::Context::New(rt->iso, nullptr, global_template(rt), window);
   if (cx.IsEmpty()) nt_die("no memory for another world");
   if (rt->window >= 0) {
     // The document's comes with its wrapper.
@@ -1444,7 +1525,7 @@ nt_v8_rt *nt_v8_rt_new(nt_v8_host host, uint64_t user, uint64_t heap_limit) {
 }
 }  // extern "C"
 
-static void fill_world(nt_v8_rt *rt, World *w);
+static void fill_world(nt_v8_rt *rt, World *w, World *heir = nullptr);
 void nt_wake(nt_v8_rt *rt) {
   nt_v8_init(nullptr, 0, 0);
   v8::Isolate::CreateParams params;
@@ -1457,6 +1538,7 @@ void nt_wake(nt_v8_rt *rt) {
   rt->iso->SetMicrotasksPolicy(v8::MicrotasksPolicy::kExplicit);
   rt->iso->SetCaptureStackTraceForUncaughtExceptions(true, 32);
   rt->iso->SetPromiseRejectCallback(rejected);
+  rt->iso->SetFailedAccessCheckCallbackFunction(refuse_access);
   rt->iso->AddMessageListener(uncaught_error);
   // No page may block, and a worker shares the thread of its page.
   rt->iso->SetAllowAtomicsWait(false);
@@ -1629,7 +1711,7 @@ int32_t nt_v8_prepare(nt_v8_rt *rt) {
   rt->spare.Reset(rt->iso, new_context(rt));
   return 1;
 }
-uint32_t nt_v8_world_open(nt_v8_rt *rt, const nt_v8_page *page, const uint8_t *name, size_t len) {
+uint32_t nt_v8_world_open(nt_v8_rt *rt, const nt_v8_page *page, const uint8_t *name, size_t len, uint32_t heir) {
   uint32_t id = uint32_t(rt->worlds.size());
   rt->worlds.push_back(std::make_unique<World>());
   World *w = rt->worlds.back().get();
@@ -1645,7 +1727,8 @@ uint32_t nt_v8_world_open(nt_v8_rt *rt, const nt_v8_page *page, const uint8_t *n
   w->main = !g->open++;
   g->worlds.push_back(w);
   w->name.assign(reinterpret_cast<const char *>(name), len);
-  if (rt->iso) fill_world(rt, w);
+  // Before V8 runs, no script holds a window.
+  if (rt->iso) fill_world(rt, w, heir == UINT32_MAX ? nullptr : nt_world(rt, heir));
   return id;
 }
 static void make_friends(nt_v8_rt *rt, World *w) {
@@ -1654,12 +1737,22 @@ static void make_friends(nt_v8_rt *rt, World *w) {
   w->friend_of = nullptr;
 }
 // Gives a world its globals.
-static void fill_world(nt_v8_rt *rt, World *w) {
+static void fill_world(nt_v8_rt *rt, World *w, World *heir) {
   Enter e(rt);
   v8::Isolate *iso = rt->iso;
   uint32_t id = w->id;
-  Local<v8::Context> cx = rt->spare.IsEmpty() ? new_context(rt) : rt->spare.Get(iso);
-  rt->spare.Reset();
+  Local<v8::Context> cx;
+  if (heir) {
+    Local<v8::Context> old = heir->context.Get(iso);
+    Local<v8::Object> window = old->Global();
+    old->DetachGlobal();
+    cx = new_context(rt, window);
+    // Unless told otherwise the token is the window itself, which pages of the old origin may have.
+    cx->SetSecurityToken(v8::Symbol::New(iso));
+  } else {
+    cx = rt->spare.IsEmpty() ? new_context(rt) : rt->spare.Get(iso);
+    rt->spare.Reset();
+  }
   w->context.Reset(iso, cx);
   cx->SetAlignedPointerInEmbedderData(kWorldSlot, w, kTag);
   v8::Context::Scope cs(cx);

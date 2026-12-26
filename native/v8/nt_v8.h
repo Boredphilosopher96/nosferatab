@@ -52,6 +52,10 @@ typedef struct { nt_v8_rt *rt; uint64_t user; nt_v8_page page; uint32_t world, o
 /* The operation with which V8 asks for the time of day of the page that runs, in ms since 1970. Without
  * an answer it is the system's. */
 #define NT_V8_CLOCK 0x4809u
+/* The operation with which it asks for the object that answers for a window of another origin. The
+ * argument after the function's own is the group of that window. Without one the host throws what
+ * strangers get. */
+#define NT_V8_STAND_IN 0x5f54u
 /* The one entry into the host. Answer with one nt_v8_ret_* or nt_v8_throw_*. No answer means
  * undefined, or for a property handler that there is no such property. Returns 0 when it could not
  * finish. The scripts that run are then stopped, up to the outermost call into V8. */
@@ -114,7 +118,9 @@ NT_API int32_t nt_v8_member(nt_v8_rt *, uint32_t iface, uint32_t kind, uint32_t 
 /* Makes a global object ahead of time, which is most of the work of opening a world. Returns 0 if
  * nothing was left to do. Also collects closed worlds. Call it while nobody waits. */
 NT_API int32_t nt_v8_prepare(nt_v8_rt *);
-NT_API uint32_t nt_v8_world_open(nt_v8_rt *, const nt_v8_page *page, const uint8_t *name, size_t len);
+/* `heir` is a world whose window goes on as that of the new one, as when a frame gets another document,
+ * or UINT32_MAX. */
+NT_API uint32_t nt_v8_world_open(nt_v8_rt *, const nt_v8_page *page, const uint8_t *name, size_t len, uint32_t heir);
 /* Drops every object of the world that is still held. Other worlds may keep its functions, which then
  * no longer reach the host. */
 NT_API void nt_v8_world_close(nt_v8_rt *, uint32_t world);

@@ -1,6 +1,6 @@
 /// How the windows of a page and its frames reach each other. A document of the same origin gives its
-/// real window, whose scripts and objects are all there to use. Any other gives a stand-in with the few
-/// members that Chromium leaves to strangers. After Blink's core/frame/dom_window.cc and
+/// real window, whose scripts and objects are all there to use. In any other, V8 sends scripts to a stand-in
+/// with the few members that Chromium leaves to strangers. After Blink's core/frame/dom_window.cc and
 /// bindings/core/v8/binding_security.cc.
 namespace nt.script
 
@@ -17,6 +17,8 @@ const ASK_STRANGER: u32 = 0x5f50
 const POST_TO_STRANGER: u32 = 0x5f51
 const MOVE_STRANGER: u32 = 0x5f52
 const OWN_ORIGIN: u32 = 0x5f53
+/// What V8 calls by itself, `NT_V8_STAND_IN` there.
+const STAND_IN: u32 = 0x5f54
 
 /// `null`, so that a page can test for `parent === null`.
 priv fn ret_window(c: Call, to: Option<Host>) needs { Js } {
@@ -37,13 +39,13 @@ priv fn windows_call(c: Call, args: [Arg], text: view str) needs { Js, std.sys.C
         FRAME_ELEMENT => {
             let .Some(a) = around(c.host) else { return Js.ret_null() }
             if !shares_origin(c.host, a.host) { return Js.ret_null() }
-            ret_own(wrap_node(a.host.page, main_world(a.host), a.node))
+            ret_own(wrap_node(a.host.page, open_main(a.host), a.node))
         }
         CONTENT_WINDOW => ret_window(c, subframe_host(c.host, node_ref_of(c.this)))
         CONTENT_DOCUMENT => {
             let .Some(h) = subframe_host(c.host, node_ref_of(c.this)) else { return Js.ret_null() }
             if !shares_origin(c.host, h) { return Js.ret_null() }
-            ret_own(wrap_target(h, main_world(h), .Node { node: h.page.with({ mut p => p.doc.handle(nt.dom.ROOT) }) ?? node_ref_of(c.this) }))
+            ret_own(wrap_target(h, open_main(h), .Node { node: h.page.with({ mut p => p.doc.handle(nt.dom.ROOT) }) ?? node_ref_of(c.this) }))
         }
         WINDOW_NAME if c.op & SETS != 0 => {
             let name = arg_text(args, 0, text).to_owned()
@@ -51,10 +53,16 @@ priv fn windows_call(c: Call, args: [Arg], text: view str) needs { Js, std.sys.C
         }
         WINDOW_NAME => Js.ret_text(window_name(c.host))
         // The first argument of each of these is the function's own number, which nothing here uses.
-        OWN_ORIGIN => {
-            let own = c.host.page.with({ mut p => origin_of(p.asker()) }) ?? "null"
-            Js.ret_text(if own == "file://" { "null" } else { own })
+        STAND_IN if args.len() < 2 => {
+            let own = c.host.page.with({ mut p => shown_origin(p) }) ?? "null"
+            Js.throw_dom("SecurityError", "Blocked a frame with origin \"$own\" from accessing a cross-origin frame.")
         }
+        STAND_IN => {
+            let group = arg(args, 1).number.to_u32()
+            for to in family(topmost(c.host)) { if to.group == group { return ret_own(stand_in(c.host, c.world, to)) } }
+            Js.ret_null()
+        }
+        OWN_ORIGIN => Js.ret_text(c.host.page.with({ mut p => shown_origin(p) }) ?? "null")
         ASK_STRANGER => {
             let .Some(to) = host_of_key(c.host, arg(args, 1).number.to_u32()) else { return Js.ret_null() }
             let what = arg(args, 2)
@@ -67,6 +75,7 @@ priv fn windows_call(c: Call, args: [Arg], text: view str) needs { Js, std.sys.C
                 TEXT => match arg_text(args, 2, text) {
                     "parent" => ret_window(c, .Some(match around(to) { .Some(a) => a.host, .None => to }))
                     "top" => ret_window(c, .Some(topmost(to)))
+                    "window" => ret_window(c, .Some(to))
                     _ => Js.ret_number(frame_nodes(to).len().to_f64())
                 }
                 _ => Js.ret_null()
@@ -94,6 +103,12 @@ priv fn windows_call(c: Call, args: [Arg], text: view str) needs { Js, std.sys.C
 }
 
 priv fn node_ref_of(a: Arg) -> nt.base.NodeRef { nt.base.NodeRef { node: nt.base.NodeId { raw: a.at }, generation: a.len } }
+
+/// What scripts get to see of the origin. That of a local file is no more than of nothing.
+priv fn shown_origin(p: nt.page.Page) -> str {
+    let own = origin_of(p.asker())
+    if own == "file://" { "null" } else { own }
+}
 
 /// The frames of a page in the order in which they came, as `window[0]` counts them.
 priv fn frame_nodes(h: Host) -> Vec<nt.base.NodeRef> { h.with_web({ mut w => [r.node for r in w.subframes.rows] }) ?? [] }
@@ -149,10 +164,13 @@ fn join_family(h: Host) needs { Js } {
     if around(h).is_some() { Js.share(main_world(h), main_world(h)) }
 }
 
-/// The window of `to` as scripts of `h` see it in `world`.
+/// The window of `to` as scripts of `h` see it in `world`. V8 sends strangers to [[stand_in]].
 fn window_for(h: Host, world: World, to: Host) -> Value needs { Js } {
-    if to.group == h.group { return wrap_target(h, world, .Window) }
-    if shares_origin(h, to) { return wrap_target(to, main_world(to), .Window) }
+    if to.group == h.group { wrap_target(h, world, .Window) } else { wrap_target(to, main_world(to), .Window) }
+}
+
+/// The object that answers for the window of `to` when scripts of another origin use it.
+priv fn stand_in(h: Host, world: World, to: Host) -> Value needs { Js } {
     let key = to.with_web({ mut w => w.subframes.key }) ?? 0
     let known = h.with_web() { mut w =>
         let i = w.subframes.strangers.find_index({ s => s.0 == world })
@@ -307,8 +325,8 @@ const guard = (of, read, write, names) => new Proxy({}, {
   },
   set(_, name, v) { return write(name, v) || refuse(`set a named property '${String(name)}' on`, of); },
   has(_, name) {
-    if (typeof name === 'string' && read(name) !== undefined) return true;
-    return quiet.has(name) ? false : refuse(`read a named property '${String(name)}' from`, of);
+    if (typeof name === 'string' && read(name) !== undefined || quiet.has(name)) return true;
+    return refuse(`read a named property '${String(name)}' from`, of);
   },
   getOwnPropertyDescriptor(_, name) {
     const value = typeof name === 'string' ? read(name) : undefined;
@@ -334,10 +352,10 @@ const make = key => {
     } }.postMessage,
     focus: { focus() {} }.focus, blur: { blur() {} }.blur, close: { close() {} }.close,
   };
-  const window = guard('Window', name => {
+  return guard('Window', name => {
     if (Object.hasOwn(own, name)) return own[name];
     switch (name) {
-      case 'window': case 'self': case 'frames': return window;
+      case 'window': case 'self': case 'frames': return ask(key, 'window');
       case 'location': return location;
       case 'parent': case 'top': return ask(key, name);
       case 'opener': return null;
@@ -346,7 +364,6 @@ const make = key => {
     }
     if (/^(0|[1-9][0-9]*)$/.test(name)) return ask(key, Number(name)) ?? undefined;
   }, (name, v) => name === 'location' && go(v), ['window', 'self', 'location', 'closed', 'frames', 'length', 'top', 'opener', 'parent', 'postMessage', 'focus', 'blur', 'close']);
-  return window;
 };
 return key => all.get(key) ?? (all.set(key, make(key)), all.get(key));
 }"#
