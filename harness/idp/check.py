@@ -3,7 +3,10 @@
 steal it. Then it looks for the password everywhere it must not be, the memory of the pages' process
 included. All accounts are made up. The vault is a folder below ./out with a key file, so no Keychain.
 
-    harness/idp/check.py out/nosferatab
+    harness/idp/check.py out/nosferatab [--ask]
+
+--ask also uses a password that a person has to allow. On macOS that opens a question on the screen, so it is
+for machines with nobody there. Other systems can't ask, and check it always.
 """
 import base64, binascii, hashlib, hmac, json, os, pathlib, pty, select, shutil, socket, struct, subprocess, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -327,6 +330,7 @@ check("the program ends well, and its keeper with it", end(serving, d))
 
 # Tomorrow: the same profile, and no password granted.
 posts = sum(x.startswith("POST") for x in idp.seen)
+passes = sum("pass=" in x for x in idp.seen)
 later, d = start("--profile", "acme")
 d.go(own["wiki"].url + "/")
 check("the next browser with the profile is still signed in", d.value("document.title") == "wiki", d.value("document.title"))
@@ -345,11 +349,21 @@ d.go(own["wiki"].url + "/")
 check("without the profile nobody is signed in", d.value("document.title") == "Acme sign-in", d.value("document.title"))
 end(fresh, d)
 check("none of this needed a password", sum(x.startswith("POST") for x in idp.seen) == posts)
+if sys.platform != "darwin" or "--ask" in sys.argv:
+    code, said = in_terminal(["vault", "add", "careful", "--origin", idp.url, "--user", USER, "--ask", "always"], [PASSWORD, CODE_KEY])
+    check("a password can be stored so that it always asks", code == 0 and "asked each time" in said, said)
+    asking, d = start("--secrets", "careful")
+    d.go(own["wiki"].url + "/")
+    r = d.sign_in("careful")
+    check("it doesn't leave while nobody allows it", "person" in r.get("error", ""), r)
+    print(f"--    the agent hears: {r.get('error')}")
+    check("the provider never got it", not any("pass=" in x for x in idp.seen[-3:]) and sum("pass=" in x for x in idp.seen) == passes, idp.seen[-3:])
+    check("a browser that waits for a person ends well", end(asking, d))
 kept = [f for f in (root / "vault" / "profiles").rglob("*") if f.is_file()]
 check("the profile's files say nothing", kept and not any(w in f.read_bytes() for f in kept for w in (b"provider", b"wiki", b"theme")))
 errors.close()
 code, log = in_terminal(["vault", "log"], [])
-check("the log names each use and place", log.count("password filled") == 3 and log.count("  sent") >= 3, log)
+check("the log names each use and place", log.count("okta  password filled") == 3 and log.count("  sent") >= 3, log)
 check("nothing that was put out holds it", not holds(b"".join(outputs)) and not holds((root / "errors").read_bytes()))
 check("no file holds it", not any(holds(f.read_bytes()) for f in root.rglob("*") if f.is_file()))
 shutil.rmtree(root)

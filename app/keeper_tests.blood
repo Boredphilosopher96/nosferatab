@@ -2,7 +2,8 @@
 namespace nosferatab
 
 /// The bodies that the server was sent, and what it will say.
-struct Wire { sent: Vec<str>, events: Vec<nt.net.Event> }
+/// `asked` and `said` are the person's part.
+struct Wire { sent: Vec<str>, events: Vec<nt.net.Event>, asked: Vec<str>, said: nt.guard.PersonSaid }
 struct WireSlot { wire: Box<Wire> }
 
 fn on_wire<R>(w: u64, f: (mut Wire) -> R from { f }) -> R {
@@ -20,7 +21,7 @@ fn on_wire<R>(w: u64, f: (mut Wire) -> R from { f }) -> R {
     }
 }
 
-fn wire() -> u64 { std.hot.box_new(WireSlot { wire: Box.new(Wire { sent: [], events: [] }) }) }
+fn wire() -> u64 { std.hot.box_new(WireSlot { wire: Box.new(Wire { sent: [], events: [], asked: [], said: .Nothing }) }) }
 
 /// Repeats what it is sent, in a header and in the body.
 layer Echo(w: u64): nt.net.Fetcher {
@@ -43,11 +44,20 @@ layer Echo(w: u64): nt.net.Fetcher {
     }
 }
 
+layer Someone(w: u64): nt.guard.Person {
+    fn ask(what: view str) -> bool {
+        on_wire(w, { mut s => s.asked.push(what.to_owned()) })
+        true
+    }
+    fn answer() -> nt.guard.PersonSaid { on_wire(w, { mut s => s.said }) }
+    fn stop() { on_wire(w, { mut s => s.said = .Nothing }) }
+}
+
 const PASSWORD: str = "correct horse battery"
 
 fn vault_of_tests() -> nt.vault.Vault fails { nt.vault.BadSecret } {
     let v = nt.vault.Vault.new()
-    v.add(nt.vault.Secret { name: "okta", origins: ["https://login.example"], user: "sam@example.com", password: PASSWORD, code_key: "", path: "", made: 0.0 })?
+    v.add(nt.vault.Secret { name: "okta", origins: ["https://login.example"], user: "sam@example.com", password: PASSWORD, code_key: "", path: "", made: 0.0, ask: .Some(.Never) })?
     v
 }
 
@@ -82,7 +92,7 @@ fn from_page(k: KeptRef, w: u64, move r: nt.net.Request) needs { nt.guard.Native
 
 fn at_keeper(mut k: Keeping, w: u64) needs { std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Clock, nt.guard.Native } fails { nt.guard.HungUp } {
     // The first turn sends, and the second takes the answer that is here at once.
-    provide { Echo(w) } {
+    provide { Echo(w), Someone(w) } {
         k.turn()?
         k.turn()?
     }
@@ -164,4 +174,59 @@ test "a keeper that ends is noticed while nothing waits" {
         provide { Echo(pages) } { provide { WithKeeper(page, -1) } { session.listen() } }
         assert page.with({ mut k => k.gone.is_some() }) == .Some(true)
     }
+}
+
+test "a person allows a password for one site, or nothing leaves" {
+    provide { std.sys.Host, std.os.Libc, nt.guard.Native } {
+        let dir = std.r#test.TempDir.with_prefix("nt-asking")?
+        defer dir.close_quiet()
+        let (near, far) = nt.guard.Line.pair()?
+        defer far.close()
+        let (pages, outside) = (wire(), wire())
+        let page = KeptRef.open(near)
+        defer page.close()
+        let v = vault_of_tests()?
+        v.secrets[0].ask = .None
+        let keeping = Keeping.new(far, nt.vault.Keeper.new(v, ["okta"])?, .None, dir.path())
+
+        // No answer yet: the password waits, and the pages can learn why.
+        let first = fill_one(page, mut keeping, pages, outside, 1)?
+        from_page(page, pages, post(2, "https://login.example/in", "p=$first"))
+        at_keeper(mut keeping, outside)?
+        assert on_wire(outside, { mut s => s.asked.clone() }) == ["sign in to https://login.example with the stored password “okta”"]
+        assert on_wire(outside, { mut s => s.sent.len() }) == 0
+        from_page(page, pages, question(3, .List))
+        at_keeper(mut keeping, outside)?
+        assert polled(page, pages, 3).contains("has not answered yet")
+
+        // No: it is refused, and what was filled is worthless.
+        on_wire(outside, { mut s => s.said = .No })
+        at_keeper(mut keeping, outside)?
+        assert polled(page, pages, 2).contains("said no")
+        from_page(page, pages, post(4, "https://login.example/in", "p=$first"))
+        at_keeper(mut keeping, outside)?
+        assert polled(page, pages, 4).contains("has no password")
+        assert on_wire(outside, { mut s => s.asked.len() }) == 1 && on_wire(outside, { mut s => s.sent.len() }) == 0
+
+        // Yes: this one goes, and the next ones to the same site.
+        let second = fill_one(page, mut keeping, pages, outside, 5)?
+        from_page(page, pages, post(6, "https://login.example/in", "p=$second"))
+        at_keeper(mut keeping, outside)?
+        on_wire(outside, { mut s => s.said = .Yes })
+        at_keeper(mut keeping, outside)?
+        assert polled(page, pages, 6).starts_with("200")
+        from_page(page, pages, post(7, "https://login.example/in", "p=$second"))
+        at_keeper(mut keeping, outside)?
+        assert on_wire(outside, { mut s => s.sent.clone() }) == ["p=correct+horse+battery", "p=correct+horse+battery"]
+        assert on_wire(outside, { mut s => s.asked.len() }) == 2
+        assert read_uses(dir.path()).map({ u => u.what.clone() }) == ["password filled", "not allowed", "password filled", "sent", "sent"]
+    }
+}
+
+fn fill_one(page: KeptRef, mut keeping: Keeping, pages: u64, outside: u64, id: u32) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Clock, nt.guard.Native } fails { std.json.Bad, nt.guard.HungUp, std.NotFound } {
+    from_page(page, pages, question(id, .Issue { secret: "okta", part: .Password, origin: "https://login.example", room: 100 }))
+    at_keeper(mut keeping, outside)?
+    let reply: nt.vault.Reply = std.json.decode<nt.vault.Reply>(polled(page, pages, id)[4..])?
+    let .Issued { text, .. } = reply else { fail std.NotFound { } }
+    text
 }

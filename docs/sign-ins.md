@@ -132,7 +132,7 @@ registers the server decides, in one place, and it costs the agent no context.
 ### When is the person asked?
 
 `--secrets` says yes in advance, and an agent with a shell can write that flag itself. So the keeper asks too, with
-Touch ID or the Mac's password. This is a plan, not built yet:
+Touch ID or the Mac's password. This is built, and not yet tried with a person:
 
 | The secret is for | Asked by default | Why |
 |---|---|---|
@@ -141,8 +141,10 @@ Touch ID or the Mac's password. This is a plan, not built yet:
 | Anything, stored with `--ask always` | Each time it is sent | For accounts that can do harm |
 
 - The keeper asks when the password is about to leave, not when a field is filled, so the question names the real address.
-- The rule is sealed in the vault. Making it weaker asks as well.
-- If nobody answers within a minute, the agent gets `needs_person` and can go on with other work.
+- The rule is sealed in the vault. To change it, the secret has to be stored again, which needs the password itself.
+- If nobody answers within a minute, or the person says no, the agent gets `needs_person` and can go on with other work.
+  What was filled is worthless from then on, so a page can't have the person asked again and again.
+- Linux has no way to ask. A password for a real site is refused there, unless it was stored with `--ask never`.
 - Asking at every use by default would teach people to say yes without reading.
 - It doesn't limit what an agent does once it is signed in.
 
@@ -292,7 +294,7 @@ Said plainly, so that nobody relies on it:
 | Sandbox | Written, not yet run on a Mac |
 | `login` with a live view | |
 | Hardened runtime | Written (`tools/sign-mac.sh`), not yet run on a Mac |
-| Asking the person | Before anyone stores a real password |
+| Asking the person | Built (`app/keeper.blood`, `nt_guard_ask`), not yet tried with a person on a Mac |
 | `--in-page` | |
 
 **How it is tested:** `harness/idp/check.py out/nosferatab` starts a local identity provider with a made-up account, which asks for

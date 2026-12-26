@@ -66,5 +66,12 @@ int32_t nt_guard_confine_end(void);
 int32_t nt_guard_is_denied(int32_t what, const uint8_t *name, size_t name_len);
 /* Where a file really is, without links. */
 int32_t nt_guard_real_path(const uint8_t *path, size_t path_len, uint8_t *out, size_t out_len, uint64_t *len);
+/* Asks the person at this machine for a fingerprint or their password, beside the text "nosferatab is trying
+ * to REASON". Returns at once, and nt_guard_ask_answer has the answer. One question at a time. */
+int32_t nt_guard_ask(const uint8_t *reason, size_t reason_len);
+/* 0 while the person thinks, 1 for yes, 2 for no, 3 if nobody could be asked. */
+int32_t nt_guard_ask_answer(void);
+/* Takes the question away. */
+void nt_guard_ask_stop(void);
 /* Overwrites memory in a way that a compiler can't leave out. */
 void nt_guard_wipe(uint8_t *data, size_t len);

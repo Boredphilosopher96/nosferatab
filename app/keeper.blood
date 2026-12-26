@@ -6,9 +6,16 @@ namespace nosferatab
 priv const ANSWER_MAX: u64 = 8 << 20
 priv const READ_ROOM: u64 = 65_536
 
+/// How long a question to the person stays open.
+priv const ASK_NS: u64 = 60_000_000_000
+/// The answer comes from a thread of the system, so the keeper looks for it this often while one is open.
+priv const ASK_LOOK_MS: u64 = 100
+
 /// A request with a password that is on its way.
 priv struct Errand {
     id: u32
+    /// What is still to be sent, while a person has to allow it.
+    held: Option<nt.net.Request>
     admitted: nt.vault.Admitted
     head: Option<nt.net.Event>
     body: Vec<u8>
@@ -29,7 +36,7 @@ priv fn Post.flush(mut p: Post) needs { nt.guard.Native } fails { nt.guard.HungU
 /// `granted` are the names of the secrets that this browser may use, and `network` is readable while an
 /// answer waits.
 priv fn run_keeper(granted: [str], profile: view str, network: i32) -> u8
-    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, nt.net.Fetcher, nt.guard.Native }
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, nt.net.Fetcher, nt.guard.Native, nt.guard.Person }
 {
     nt.guard.Native.harden()
     let line = nt.guard.Line.of(nt.guard.PARENT_FD)
@@ -80,17 +87,19 @@ struct Keeping {
     priv dir: str
     priv frames: nt.vault.Frames
     priv errands: Vec<Errand>
+    /// The errand that the person is asked about, and until when.
+    priv asking: Option<(u32, u64)>
     priv room: Vec<u8>
 }
 
 fn Keeping.new(line: nt.guard.Line, move keeper: nt.vault.Keeper, move profile: Option<ProfileFiles>, dir: str) -> Keeping {
-    Keeping { post: Post { line, out: std.bytes.Bytes.new(), sent: 0 }, keeper: move keeper, profile: move profile, dir: dir.clone(), frames: nt.vault.Frames.new(), errands: [], room: Vec.filled<u8>(READ_ROOM, 0) }
+    Keeping { post: Post { line, out: std.bytes.Bytes.new(), sent: 0 }, keeper: move keeper, profile: move profile, dir: dir.clone(), frames: nt.vault.Frames.new(), errands: [], asking: .None, room: Vec.filled<u8>(READ_ROOM, 0) }
 }
 
-fn Keeping.wait(k: Keeping, network: i32) needs { nt.guard.Native } { k.post.line.wait(network, k.post.out.len() > 0, .None) }
+fn Keeping.wait(k: Keeping, network: i32) needs { nt.guard.Native } { k.post.line.wait(network, k.post.out.len() > 0, if k.asking.is_some() { .Some(ASK_LOOK_MS) } else { .None }) }
 
 /// Does everything that can be done without waiting. Fails when the other side is gone, or talks nonsense.
-fn Keeping.turn(mut k: Keeping) needs { std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, nt.guard.Native } fails { nt.guard.HungUp } {
+fn Keeping.turn(mut k: Keeping) needs { std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, nt.guard.Native, nt.guard.Person } fails { nt.guard.HungUp } {
     // What it said last still counts, such as the cookies at its end.
     let is_gone = false
     while !is_gone {
@@ -108,7 +117,11 @@ fn Keeping.turn(mut k: Keeping) needs { std.os.Libc, std.sys.Fs, std.sys.Random,
             .Err(_) => { fail nt.guard.HungUp { } }
         }
     }
-    if is_gone || k.frames.is_broken() { fail nt.guard.HungUp { } }
+    if is_gone || k.frames.is_broken() {
+        if k.asking.is_some() { nt.guard.Person.stop() }
+        fail nt.guard.HungUp { }
+    }
+    k.ask_person()
     if !k.errands.is_empty() {
         let events: Vec<nt.net.Event> = []
         nt.net.Fetcher.poll(0, mut events)
@@ -155,21 +168,84 @@ priv fn take_ask(mut post: Post, mut keeper: nt.vault.Keeper, profile: Option<Pr
             let r: Result<nt.vault.Admitted, nt.vault.Refusal> = try keeper.admit(url, method, kind, raw, any_certificate, wall_ms())
             match move r {
                 .Ok(a) => {
-                    for u in a.used { note_use(dir, u) }
-                    nt.net.Fetcher.start(nt.net.Request { id: nt.net.RequestId { raw: id }, url: url.clone(), method: method.clone(), headers: move list, body: std.mem.take(mut a.body), any_certificate: false, stream: false })
-                    errands.push(Errand { id, admitted: a, head: .None, body: [] })
+                    let request = nt.net.Request { id: nt.net.RequestId { raw: id }, url: url.clone(), method: method.clone(), headers: move list, body: std.mem.take(mut a.body), any_certificate: false, stream: false }
+                    errands.push(Errand { id, held: .Some(move request), admitted: a, head: .None, body: [] })
                 }
                 .Err(x) => {
-                    post.say(.Failed { id, reason: "net::ERR_BLOCKED_BY_CLIENT", detail: if x.hint.is_empty() { x.message.clone() } else { "${x.message}; ${x.hint}" } }, [])
-                    keeper.blocked = .Some(x)
+                    refuse(mut post, id, x)
+                    // What the person said stays, when the page tries again with what is worthless by now.
+                    let is_said = match keeper.blocked { .Some(b) => b.code == "needs_person", .None => false }
+                    if !is_said { keeper.blocked = .Some(x) }
                 }
             }
         }
         .Cancel { id } => {
-            if errands.any({ e => e.id == id }) { nt.net.Fetcher.cancel(nt.net.RequestId { raw: id }) }
+            if errands.any({ e => e.id == id && e.held.is_none() }) { nt.net.Fetcher.cancel(nt.net.RequestId { raw: id }) }
             errands.retain({ e => e.id != id })
         }
     }
+}
+
+priv fn refuse(mut post: Post, id: u32, x: nt.vault.Refusal) {
+    post.say(.Failed { id, reason: "net::ERR_BLOCKED_BY_CLIENT", detail: if x.hint.is_empty() { x.message.clone() } else { "${x.message}; ${x.hint}" } }, [])
+}
+
+priv fn needs_person(move message: str, move hint: str) -> nt.vault.Refusal { nt.vault.Refusal { code: "needs_person", message: move message, hint: move hint } }
+
+/// Sends what may go out, and asks the person about the first errand that may not yet.
+priv fn Keeping.ask_person(mut k: Keeping) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, nt.guard.Person } {
+    if k.asking is .Some((id, until)) {
+        let said = nt.guard.Person.answer()
+        let is_wanted = k.errands.any({ e => e.id == id })
+        if is_wanted && said == .Nothing && std.sys.Clock.now() < until { return }
+        nt.guard.Person.stop()
+        k.asking = .None
+        if is_wanted && said == .Yes { k.keeper.blocked = .None }
+        for i in 0..k.errands.len() {
+            if k.errands[i].id != id { continue }
+            if said == .Yes {
+                k.keeper.allow(k.errands[i].admitted)
+                k.send(i)
+            } else {
+                k.turn_down(match said {
+                    .No => needs_person("the person at the computer said no", "don't try again; ask them in your answer")
+                    .Nothing => needs_person("nobody at the computer allowed the password in time", "tell the person that they will be asked for their fingerprint or the computer's password, and sign in again when they are there")
+                    _ => needs_person("the computer could not ask its person", "somebody has to be logged in at its screen")
+                })
+            }
+            break
+        }
+    }
+    for i in 0..k.errands.len() {
+        if k.errands[i].held.is_none() { continue }
+        let .Some((name, origin)) = k.keeper.to_allow(k.errands[i].admitted) else {
+            k.send(i)
+            continue
+        }
+        if nt.guard.Person.ask("sign in to $origin with the stored password “$name”") {
+            k.asking = .Some((k.errands[i].id, std.sys.Clock.now() + ASK_NS))
+            k.keeper.blocked = .Some(needs_person("the person at the computer is being asked to allow the password, and has not answered yet", "tell them, and sign in again when they are there"))
+        } else { k.turn_down(needs_person("$name needs a person's yes for $origin, and this system has no way to ask", "for an account made for tests the person can store it with: nosferatab vault add $name --ask never")) }
+        return
+    }
+}
+
+priv fn Keeping.send(mut k: Keeping, i: u64) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher } {
+    let .Some(request) = std.mem.replace(mut k.errands[i].held, .None) else { return }
+    for u in k.errands[i].admitted.used { note_use(k.dir, u) }
+    nt.net.Fetcher.start(move request)
+}
+
+/// Refuses all that waits for the person. Each is a password that somebody did not want to leave.
+priv fn Keeping.turn_down(mut k: Keeping, why: nt.vault.Refusal) needs { std.sys.Fs, std.sys.Random } {
+    for i in 0..k.errands.len() {
+        if k.errands[i].held.is_none() { continue }
+        k.keeper.deny(k.errands[i].admitted)
+        for u in k.errands[i].admitted.used { note_use(k.dir, nt.vault.Use { what: "not allowed", ..u.clone() }) }
+        refuse(mut k.post, k.errands[i].id, why)
+    }
+    k.errands.retain({ e => e.held.is_none() })
+    k.keeper.blocked = .Some(why.clone())
 }
 
 priv fn no_profile(move message: str) -> nt.vault.Reply { .Refused { refusal: nt.vault.Refusal { code: "no_profile", message: move message, hint: "" } } }
