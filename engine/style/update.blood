@@ -133,6 +133,7 @@ priv fn Styles.read_attrs(mut s: Styles, doc: nt.dom.Doc, mut names: nt.base.Ato
     state.hints = 0
     state.reach = s.reach_of(doc, names, n)
     if doc.node(n).name == nt.base.names.META { s.engine.metas_changed = true }
+    if doc.node(n).name == nt.base.names.USE { s.has_use = true }
     if doc.attrs(n).len() != 0 || takes_hints(doc.node(n).name) {
         push_hints(doc, n, mut space)
         if nt.css.dir_of(doc, n) == .Auto { s.tracking.has_auto_dir = true }
@@ -184,10 +185,44 @@ priv fn Styles.read_tree(mut s: Styles, doc: nt.dom.Doc, mut names: nt.base.Atom
     while !n.is_none() {
         if doc.kind(n) == .Element {
             s.read_attrs(doc, mut names, n, mut space)
-            if s.engine.changed.some && !s.engine.changed.all && s.engine.changed.has(doc, n) { s.tracking.mark(doc, n, SELF) }
         }
         n = doc.next_in(n, top)
     }
+}
+
+/// After a change of the sheets: marks what a changed rule can match, and reads again how far names reach.
+priv fn Styles.read_changed(mut s: Styles, doc: nt.dom.Doc, mut names: nt.base.Atoms, mut space: str) {
+    // Quirks mode compares names in lowercase, which the lists of changed names don't know.
+    if s.engine.quirks {
+        s.read_tree(doc, mut names, nt.dom.ROOT, mut space)
+        return
+    }
+    let n = nt.dom.ROOT
+    while !n.is_none() {
+        if doc.kind(n) == .Element {
+            let bits = s.engine.changed.of(doc, n)
+            if bits & HAS_REACH != 0 { s.tracking.nodes[n.at()].reach = s.reach_of(doc, names, n) }
+            if bits & HAS_KEY != 0 && !s.engine.changed.all { s.tracking.mark(doc, n, SELF) }
+        }
+        n = doc.next_in(n, nt.dom.ROOT)
+    }
+}
+
+/// Whether something that comes or goes in `parent` can change boxes, going by the last styles.
+/// Libraries put new style elements into the `head`, which must not lay the page out again. SVG is
+/// drawn from places without boxes too, and so is the text of a `select`.
+priv fn Styles.can_show(s: Styles, doc: nt.dom.Doc, parent: nt.base.NodeId) -> bool {
+    let at = parent
+    // What is in a new element comes with it, so ask about where that is.
+    while doc.kind(at) == .Element && s.tracking.nodes[at.at()].marks & NEW != 0 { at = doc.node(at).parent }
+    let hidden = false
+    while doc.kind(at) == .Element && s.of(at) == HIDDEN {
+        if doc.node(at).ns != .Html { return true }
+        hidden = true
+        at = doc.node(at).parent
+    }
+    if doc.kind(at) != .Element || doc.node(at).ns != .Html || between(doc, at) != .Nothing { return true }
+    !hidden && s.box_of(s.of(at)).display != .None
 }
 
 priv fn body_of(doc: nt.dom.Doc) -> nt.base.NodeId {
@@ -306,7 +341,7 @@ pub fn Styles.update(
             .Inserted { node } => {
                 if doc.kind(node) == .Free || !doc.is_within(node, nt.dom.ROOT) { continue }
                 let parent = doc.node(node).parent
-                if doc.kind(node) == .Element || doc.kind(node) == .Text { damage = .Rebuild }
+                if (doc.kind(node) == .Element || doc.kind(node) == .Text) && s.can_show(doc, parent) { damage = .Rebuild }
                 if fresh { continue }
                 s.read_tree(doc, mut names, node, mut space)
                 if doc.kind(node) == .Element { s.mark_children(doc, parent, doc.node(node).prev, doc.node(node).next, true, doc.node(node).name) }
@@ -314,7 +349,7 @@ pub fn Styles.update(
                 s.text_changed(doc, mut names, parent, mut space)
             }
             .Removed { parent, node, next } => {
-                damage = .Rebuild
+                if s.can_show(doc, parent) { damage = .Rebuild }
                 if fresh || doc.kind(parent) == .Free || !doc.is_within(parent, nt.dom.ROOT) { continue }
                 // Where it was is known only while its next sibling is still in place.
                 let tag = if doc.kind(node) == .Element { doc.node(node).name } else { nt.base.Atom.none() }
@@ -329,7 +364,7 @@ pub fn Styles.update(
             .TextSet { node } => {
                 if doc.kind(node) != .Text || !doc.is_within(node, nt.dom.ROOT) { continue }
                 // Text that becomes blank, or stops being blank, can lose or gain its box.
-                damage = .Rebuild
+                if s.can_show(doc, doc.node(node).parent) { damage = .Rebuild }
                 if fresh { continue }
                 s.mark_empty(doc, doc.node(node).parent)
                 s.text_changed(doc, mut names, doc.node(node).parent, mut space)
@@ -337,12 +372,13 @@ pub fn Styles.update(
             .AttrSet { node, name } => {
                 if fresh || doc.kind(node) != .Element || !doc.is_within(node, nt.dom.ROOT) { continue }
                 s.attr_changed(doc, mut names, node, name, mut space)
+                if doc.node(node).ns == .Svg { damage = std.num.max(damage, svg_cost(doc.node(node).name, name)) }
             }
             .HandlerSet { .. } => { }
         }
     }
     // Only now, since what a changed attribute reaches counts the names that were there before.
-    if resheeted { s.read_tree(doc, mut names, nt.dom.ROOT, mut space) }
+    if resheeted { s.read_changed(doc, mut names, mut space) }
     s.engine.changed = Subjects.new()
     let has_lost = s.engine.scheme_meta is .Some(m) && !(doc.resolve(m) is .Some(n) && doc.is_within(n, nt.dom.ROOT))
     if (s.engine.metas_changed || has_lost) && s.read_scheme(doc) {
@@ -350,6 +386,8 @@ pub fn Styles.update(
         s.tracking.mark(doc, nt.dom.ROOT, TREE)
     }
     s.mark_states(doc, states, !fresh)
+    // What a `use` copies may have no style of its own to compare.
+    if s.has_use && damage == .None && s.tracking.nodes[nt.dom.ROOT.at()].marks != 0 { damage = .Paint }
     damage = std.num.max(damage, s.walk(doc, names, states, mut ledger))
     if s.limit == 0 { s.set_limit() }
     if s.row_count() <= s.limit { return damage }
@@ -360,6 +398,14 @@ pub fn Styles.update(
     let _all = s.walk(doc, names, states, mut ledger)
     s.set_limit()
     .Rebuild
+}
+
+/// What a changed attribute of an SVG element costs beyond its style. Outlines, `points` and the like
+/// are read while painting, but the size of an `svg` is also the size of its box.
+priv fn svg_cost(tag: nt.base.Atom, name: nt.base.Atom) -> Damage {
+    let sizes = name == nt.base.names.WIDTH || name == nt.base.names.HEIGHT || name == nt.base.names.VIEW_BOX
+    if tag == nt.base.names.SVG && sizes { return .Layout }
+    if name == nt.base.names.CLASS || name == nt.base.names.STYLE { .None } else { .Paint }
 }
 
 /// Marks what depends on the list of children of `parent`: places among siblings, `:empty` and
@@ -596,10 +642,10 @@ pub fn Styles.difference(s: Styles, a: nt.base.StyleId, b: nt.base.StyleId) -> D
     let x = s.style(a)
     let y = s.style(b)
     let out: Damage = .None
+    if s.box_of(a).display == .None && s.box_of(b).display == .None { return .None }
     if x.box != y.box {
         let p = s.box_of(a)
         let q = s.box_of(b)
-        if p.display == .None && q.display == .None { return .None }
         out = if p.display != q.display || p.position != q.position || p.float != q.float { .Rebuild } else { .Layout }
     }
     if x.surround != y.surround || x.flex != y.flex || x.grid != y.grid || x.place != y.place { out = std.num.max(out, .Layout) }
@@ -652,8 +698,19 @@ priv fn cost(prop: u16) -> Damage {
         | nt.css.prop.BACKGROUND_SIZE | nt.css.prop.BACKGROUND_REPEAT | nt.css.prop.BACKGROUND_CLIP
         | nt.css.prop.BACKGROUND_ORIGIN | nt.css.prop.BACKGROUND_ATTACHMENT | nt.css.prop.BOX_SHADOW
         | nt.css.prop.TEXT_SHADOW | nt.css.prop.CLIP_PATH | nt.css.prop.MASK_IMAGE | nt.css.prop.ACCENT_COLOR
-        | nt.css.prop.CARET_COLOR | nt.css.prop.FILL | nt.css.prop.STROKE | nt.css.prop.MIX_BLEND_MODE
-        | nt.css.prop.OBJECT_POSITION | nt.css.prop.OBJECT_FIT => .Paint
+        | nt.css.prop.CARET_COLOR | nt.css.prop.MIX_BLEND_MODE
+        // What is inside an `svg` has no box, so its outlines are a matter of painting too.
+        | nt.css.prop.FILL | nt.css.prop.FILL_OPACITY | nt.css.prop.FILL_RULE | nt.css.prop.STROKE
+        | nt.css.prop.STROKE_OPACITY | nt.css.prop.STROKE_WIDTH | nt.css.prop.STROKE_LINECAP | nt.css.prop.STROKE_LINEJOIN
+        | nt.css.prop.STROKE_MITERLIMIT | nt.css.prop.STROKE_DASHARRAY | nt.css.prop.STROKE_DASHOFFSET
+        | nt.css.prop.PAINT_ORDER | nt.css.prop.VECTOR_EFFECT | nt.css.prop.CLIP_RULE | nt.css.prop.MASK_TYPE
+        | nt.css.prop.STOP_COLOR | nt.css.prop.STOP_OPACITY | nt.css.prop.FLOOD_COLOR | nt.css.prop.FLOOD_OPACITY
+        | nt.css.prop.LIGHTING_COLOR | nt.css.prop.MARKER_START | nt.css.prop.MARKER_MID | nt.css.prop.MARKER_END
+        | nt.css.prop.COLOR_INTERPOLATION | nt.css.prop.COLOR_INTERPOLATION_FILTERS | nt.css.prop.COLOR_RENDERING
+        | nt.css.prop.SHAPE_RENDERING | nt.css.prop.TEXT_ANCHOR | nt.css.prop.DOMINANT_BASELINE
+        | nt.css.prop.X | nt.css.prop.Y | nt.css.prop.CX | nt.css.prop.CY | nt.css.prop.R | nt.css.prop.RX | nt.css.prop.RY
+        | nt.css.prop.D
+        | nt.css.prop.OBJECT_POSITION | nt.css.prop.OBJECT_FIT | nt.css.prop.IMAGE_RENDERING => .Paint
         nt.css.prop.TRANSFORM | nt.css.prop.TRANSLATE | nt.css.prop.ROTATE | nt.css.prop.SCALE
         | nt.css.prop.GRID_TEMPLATE_COLUMNS | nt.css.prop.GRID_TEMPLATE_ROWS | nt.css.prop.GRID_TEMPLATE_AREAS
         | nt.css.prop.GRID_AUTO_COLUMNS | nt.css.prop.GRID_AUTO_ROWS
