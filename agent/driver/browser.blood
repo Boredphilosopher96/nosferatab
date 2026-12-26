@@ -62,6 +62,7 @@ priv struct Loading {
     document: u32
     url: str
     how: Arrival
+    sender: Sender
 }
 
 priv struct NamedWorld { name: str, world: nt.script.World }
@@ -457,7 +458,7 @@ priv fn Browser.step(mut b: Browser, move e: nt.proto.Envelope, since: u64, move
     match move done {
         .Ok(.Done { answer }) => {
             // An action that leads to another page is over when that has loaded.
-            if !is_loading && (e.command is .Click { .. } | .Press { .. }) && b.follow_page(e.page) {
+            if !is_loading && (e.command is .Click { .. } | .Press { .. }) && (b.follow_page(e.page) || b.frames_leave(e.page)) {
                 b.put_off(e, since, .None, LOAD_MS.to_u32(), batch, .None, 0)
                 return
             }
@@ -701,7 +702,8 @@ priv fn execute(mut b: Browser, page: u32, command: nt.proto.Command, mut blob: 
         .Open { url, until, timeout_ms } => {
             let i = b.tab_or_new(page)?
             let full = url_of(url, b.options.cwd)
-            b.navigate(i, full, .New, .None)?
+            nt.script.ask_to_leave(b.tabs[i].host)
+            b.navigate(i, full, .New, Sender.nobody(""), .None)?
             // What needs no network is here already.
             let clock = std.sys.Clock.now()
             return resume(mut b, page, .Open { url: full, until, timeout_ms }, clock, 0)?
@@ -724,10 +726,11 @@ priv fn execute(mut b: Browser, page: u32, command: nt.proto.Command, mut blob: 
             let key = b.start_walk(b.tab(page)?, secret)?
             return b.walk(b.tab(page)?, key, timeout_ms)?
         }
-        .Navigate { url, .. } => {
+        .Navigate { url, referrer } => {
             let i = b.tab(page)?
             if b.goes_within(i, url) { return .Done { answer: .Navigating { document: 0 } } }
-            b.navigate(i, url, .New, .None)?
+            nt.script.ask_to_leave(b.tabs[i].host)
+            b.navigate(i, url, .New, Sender.nobody(referrer), .None)?
             let clock = std.sys.Clock.now()
             return resume(mut b, page, command, clock, 0)?
         }
@@ -771,12 +774,12 @@ priv fn execute(mut b: Browser, page: u32, command: nt.proto.Command, mut blob: 
             let .Some(made) = json else { fail failure("no_session", "the inspector session is not open", "") }
             .Object { json: made }
         }
-        .Styles { target, properties } => found(h.page.with({ mut p => try styles(mut p, target, properties) }))?
-        .Layout { target } => found(h.page.with({ mut p => try layout(mut p, sessionless(target)) }))?
+        .Styles { target, properties } => found(document_with(h, target)?.page.with({ mut p => try styles(mut p, target, properties) }))?
+        .Layout { target } => layout_in(document_with(h, target)?, sessionless(target))?
         .Logs { since } => b.logs(i, since)
         .Requests { since } => b.requests(i, since)
         .Snapshot { target } => {
-            let made = found(h.page.with({ mut p => try outline(mut p, target) }))?
+            let made = found((match target { .Some(t) => document_with(h, t)?, .None => h }).page.with({ mut p => try outline(mut p, target) }))?
             if b.tabs[i].console.open { b.hear(i) }
             let errors = b.tabs[i].console.errors.to_u32()
             let sign_ins: Vec<str> = if target.is_none() { b.sign_ins(i) } else { [] }
@@ -785,6 +788,7 @@ priv fn execute(mut b: Browser, page: u32, command: nt.proto.Command, mut blob: 
         .Metrics => h.page.with({ mut p => metrics(mut p) }) ?? .Done
         .Perf => b.perf(i)
         .Reload => {
+            nt.script.ask_to_leave(h)
             b.reload(i)?
             .Done
         }
@@ -846,6 +850,18 @@ priv fn execute(mut b: Browser, page: u32, command: nt.proto.Command, mut blob: 
                 p.emulate(nt.css.Media { touch: p.options.media.touch, ..media })
                 if !known { p.ledger.note(.Css, .Visual, "emulated-media", nt.dom.ROOT) }
             }
+            .Done
+        }
+        .Cookies { urls } => {
+            let asked = [nt.net.Url.parse(u, .None) ?? nt.net.Url.blank() for u in urls]
+            let list = h.page.with() { mut p =>
+                if asked.is_empty() { asked.push(p.url.clone()) }
+                p.network().with({ mut s => s.cookies_of(p.net_owner, asked) }) ?? []
+            } ?? []
+            .Cookies { list: [cookie_info(c) for c in list] }
+        }
+        .ClearCookies => {
+            let _ = h.page.with({ mut p => p.network().with({ mut s => s.clear_cookies(p.net_owner) }) })
             .Done
         }
         .Touch { kind, points, modifiers } => {
@@ -959,7 +975,7 @@ priv fn resume(mut b: Browser, page: u32, command: nt.proto.Command, since: u64,
         }
         .Open { url, until, timeout_ms } => {
             if b.tabs[i].loading.is_some() { return .Later { within_ms: timeout_ms } }
-            if !b.tabs[i].error.is_empty() { fail failure("load_failed", "can't load $url: ${b.tabs[i].error}", "") }
+            if !b.tabs[i].error.is_empty() { fail failure("load_failed", "can't load ${nt.net.hide_login(url)}: ${b.tabs[i].error}", "") }
             if !nt.script.has_reached(h, if until == .Load { .Load } else { .Idle }) { return .Later { within_ms: timeout_ms } }
             b.hear(i)
             let errors = b.tabs[i].console.errors.to_u32()
@@ -968,11 +984,11 @@ priv fn resume(mut b: Browser, page: u32, command: nt.proto.Command, since: u64,
             nt.script.show(h)
             let opened = h.page.with() { mut p =>
                 p.update()
-                nt.proto.Answer.Opened { url: p.url.href(), title: nt.inspect.title(p), ms, status, failed, errors, gaps: gaps(p) }
+                nt.proto.Answer.Opened { url: p.url.shown(), title: nt.inspect.title(p), ms, status, failed, errors, gaps: gaps(p) }
             }
             .Done { answer: opened ?? .Done }
         }
-        .Click { .. } | .Press { .. } => if b.tabs[i].loading.is_none() && nt.script.has_reached(h, .Load) { .Done { answer: .Done } } else { .Later { within_ms: 0 } }
+        .Click { .. } | .Press { .. } => if b.tabs[i].loading.is_none() && nt.script.has_reached(h, .Load) && !nt.script.frames_load(h) { .Done { answer: .Done } } else { .Later { within_ms: 0 } }
         .Advance { .. } | .Finish => .Later { within_ms: 0 }
         _ => .Done { answer: .Done }
     }
@@ -1025,8 +1041,10 @@ priv fn Browser.close_tab(mut b: Browser, i: u64)
     b.drop_loading(i)
     let host = b.tabs[i].host
     if b.tabs[i].console.open { nt.script.Js.close_session(OWN_SESSIONS + host.group) }
+    b.forget_frames(i)
     nt.inspect.drop_profile(host)
     let page = b.tabs[i].id
+    nt.script.say_goodbye(host, false)
     host.close_pictures()
     host.close()
     b.options.hosts.release(host.group)
@@ -1077,6 +1095,14 @@ priv fn Browser.new_owner(mut b: Browser) -> u32 {
 }
 
 /// What media queries see with the emulation that a driver asks for, and whether that is all of it.
+priv fn cookie_info(c: nt.net.Cookie) -> nt.proto.CookieInfo {
+    nt.proto.CookieInfo {
+        name: c.name.clone(), value: c.value.clone(), domain: if c.host_only { c.domain.clone() } else { ".${c.domain}" }, path: c.path.clone()
+        expires: if c.expires is .Some(ms) { .Some(ms / 1000.0) } else { .None }, http_only: c.http_only, secure: c.secure
+        same_site: match c.same_site { .Unset => "", .Lax => "Lax", .Strict => "Strict", .None => "None" }
+    }
+}
+
 priv fn emulated(kind: str, features: [nt.proto.MediaFeature]) -> (nt.css.Media, bool) {
     let m = nt.css.Media { width: 0.0, height: 0.0, print: kind == "print" }
     let known = kind is "" | "print" | "screen"
@@ -1122,7 +1148,7 @@ priv const DOCUMENT_MS: u32 = 300_000
 
 /// Asks for a new document, whose place in the session history is `how`. The page keeps the old one until the answer is here.
 /// `sends` is what a form of the old one says, which makes it a POST request.
-fn Browser.navigate(mut b: Browser, i: u64, url: view str, how: Arrival, sends: Option<nt.script.FormBody>)
+fn Browser.navigate(mut b: Browser, i: u64, url: view str, how: Arrival, sender: Sender, sends: Option<nt.script.FormBody>)
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, nt.script.Js, nt.paint.Raster, nt.text.Shaper } fails { nt.proto.Failure }
 {
     // Chromium's way to test what happens after a crash.
@@ -1151,24 +1177,21 @@ fn Browser.navigate(mut b: Browser, i: u64, url: view str, how: Arrival, sends: 
         return
     }
     let owner = b.new_owner()
-    let ask = nt.net.Ask.get(full, .Document, owner, nt.net.Url.blank())
-    let old = b.tabs[i].host.page.with() { mut p =>
-        if sends is .Some(f) {
-            ask.method = "POST"
-            ask.headers.push(nt.net.Header { name: "Content-Type", value: f.mime.clone() })
-            ask.headers.push(nt.net.Header { name: "Cache-Control", value: "max-age=0" })
-            ask.body.push_bytes(f.bytes.view_of())
-            ask.from = p.url.clone()
-            ask.policy = p.policy
-        }
-        p.net_owner
-    } ?? 0
+    let old = b.tabs[i].host.page.with({ mut p => p.net_owner }) ?? 0
     b.tabs[i].owners.push(owner)
     let request = b.net.with() { mut s =>
         s.inherit(owner, old)
-        s.start(ask.clone())
+        let ask = nt.net.Ask.get(full, .Document, owner, sender.from)
+        ask.referrer = sender.referrer.clone()
+        ask.policy = sender.policy
+        // What the document needs may still come from the cache.
+        if how is .Reload { ask.cache = .NoCache }
+        if sends is .Some(f) {
+            ask.send_form(f.mime, f.bytes.view_of())
+        }
+        s.start(move ask)
     }
-    b.tabs[i].loading = .Some(Loading { request: request ?? nt.net.RequestId { raw: 0 }, owner, document, url: href, how })
+    b.tabs[i].loading = .Some(Loading { request: request ?? nt.net.RequestId { raw: 0 }, owner, document, url: href, how, sender: sender.clone() })
     let _ = b.advance_document(i)?
 }
 
@@ -1178,7 +1201,7 @@ priv fn Browser.advance_document(mut b: Browser, i: u64) -> bool
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, nt.script.Js, nt.paint.Raster, nt.text.Shaper } fails { nt.proto.Failure }
 {
     let .Some(l) = b.tabs[i].loading else { return false }
-    let (request, owner, document, url, how) = (l.request, l.owner, l.document, l.url.clone(), l.how)
+    let (request, owner, document, url, how, sender) = (l.request, l.owner, l.document, l.url.clone(), l.how, l.sender.clone())
     let news = b.net.with() { mut s =>
         let _ = s.step(0)
         s.take_news(owner)
@@ -1196,7 +1219,7 @@ priv fn Browser.advance_document(mut b: Browser, i: u64) -> bool
             let shown: Result<nt.page.Fetched, nt.page.LoadFailed> = try next.show(head, move body)
             match move shown {
                 .Ok(file) => {
-                    b.commit(i, document, how, move next, file, nt.net.Url.parse(url, .None) ?? nt.net.Url.blank(), move mime)
+                    b.commit(i, document, how, sender, move next, file, nt.net.Url.parse(url, .None) ?? nt.net.Url.blank(), move mime)
                     return true
                 }
                 .Err(e) => {
@@ -1215,12 +1238,17 @@ priv fn Browser.advance_document(mut b: Browser, i: u64) -> bool
     true
 }
 
-priv fn Browser.commit(mut b: Browser, i: u64, document: u32, how: Arrival, move next: nt.page.Page, file: nt.page.Fetched, asked: nt.net.Url, move mime: str)
+priv fn Browser.commit(mut b: Browser, i: u64, document: u32, how: Arrival, sender: Sender, move next: nt.page.Page, file: nt.page.Fetched, asked: nt.net.Url, move mime: str)
     needs { std.sys.Clock, nt.net.Fetcher, nt.script.Js, nt.paint.Raster, nt.text.Shaper }
 {
     let page = b.tabs[i].id
     let old = b.tabs[i].host
+    nt.script.say_goodbye(old, true)
     old.close_pictures()
+    // `window.name` stays when the origin does.
+    let is_kin = nt.script.origin_of(old.page.with({ mut p => p.asker() }) ?? nt.net.Url.blank()) == nt.script.origin_of(file.url)
+    let name = if is_kin { old.with_web({ mut w => w.subframes.name.clone() }) ?? "" } else { "" }
+    let last_document = old.with_web({ mut w => w.subframes.last_document }) ?? 0
     let clip = old.with_web({ mut w => std.mem.take(mut w.clipboard.items) }) ?? []
     let before = old.realm({ mut r => r.time.now }) ?? 0
     let left = nt.script.trail(old)
@@ -1228,13 +1256,18 @@ priv fn Browser.commit(mut b: Browser, i: u64, document: u32, how: Arrival, move
     if old.page.with({ mut p => p.move_record() }) is .Some(.Some(r)) { next.continue_record(r) }
     b.hear(i)
     b.tabs[i].console.problems = 0
+    b.forget_frames(i)
     b.tabs[i].console.errors = 0
     b.forget_workers(i)
     old.close()
     let url = nt.page.with_fragment(file.url, asked)
     b.tell(page, .Committed { document, url: url.href(), mime })
     let host = nt.script.Host.open(move next, b.options.hosts, old.group)
-    let _ = host.with_web({ mut w => w.clipboard.items = std.mem.take(mut clip) })
+    let _ = host.with_web() { mut w =>
+        w.clipboard.items = std.mem.take(mut clip)
+        w.subframes.last_document = last_document
+        w.subframes.name = name.clone()
+    }
     // The new document's time starts over, and who waits has what was left.
     let after = host.realm({ mut r => r.time.now }) ?? 0
     for k in 0..b.waiting.len() {
@@ -1254,7 +1287,7 @@ priv fn Browser.commit(mut b: Browser, i: u64, document: u32, how: Arrival, move
     b.tabs[i].url = url.clone()
     if b.profile.is_some() { b.bring_storage(host, nt.script.origin_of(url)) }
     nt.script.begin_load(host, move url, file.bytes, file.charset)
-    b.arrive(i, how, move left)
+    b.arrive(i, how, sender, move left)
     for s in b.tabs[i].scripts.clone() { b.run_init(i, s) }
 }
 

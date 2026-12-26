@@ -200,6 +200,7 @@ fn ref_of(p: nt.page.Page, n: nt.base.NodeId) -> nt.base.NodeRef {
 pub fn mouse(h: Host, m: Mouse) needs { Js, nt.text.Shaper } {
     if m.kind == .Down { h.saw_input() }
     if locked_mouse(h, m) { return hurry_frame(h) }
+    if mouse_in_frame(h, m) { return }
     if drag_takes(h, m) { return }
     if m.kind == .Down {
         let open = open_menu_of(h)
@@ -731,7 +732,15 @@ priv fn follow_middle_click(h: Host, hit: nt.base.NodeRef, at: At) needs { Js, n
     if h.page.with({ mut p => is_link(p, link.node) }) == .Some(true) { follow_link(h, link, 1, at.modifiers, "") }
 }
 
-pub fn wheel(h: Host, w: Wheel) needs { Js, nt.text.Shaper } {
+pub fn wheel(h: Host, w: Wheel) needs { Js, nt.text.Shaper } { let _ = turn_wheel(h, w) }
+
+/// Answers whether the page around must leave the wheel alone, because something here scrolled or a
+/// script said no.
+priv fn turn_wheel(h: Host, w: Wheel) -> bool needs { Js, nt.text.Shaper } {
+    if wheel_in_frame(h, w) is .Some((node, used)) {
+        if used { return true }
+        return h.page.with({ mut p => if p.connected(node) is .Some(n) { p.scroll_by_hand(n, w.dx, w.dy) } else { false } }) ?? false
+    }
     let found = h.page.with() { mut p =>
         let under = ref_of(p, p.element_at(w.x, w.y))
         // The event goes to the element that has the pointer locked, but what is under it scrolls.
@@ -739,7 +748,7 @@ pub fn wheel(h: Host, w: Wheel) needs { Js, nt.text.Shaper } {
         if locked.is_none() { return (under, under, w.x, w.y, p.input.buttons) }
         (under, p.doc.handle(locked), p.input.lock.x, p.input.lock.y, p.input.buttons)
     }
-    let .Some(f) = found else { return }
+    let .Some(f) = found else { return false }
     let (under, target, x, y, buttons) = f
     let atom = nt.base.names.WHEEL
     let cancelable = can_cancel(h, target, ["wheel", "mousewheel"])
@@ -761,18 +770,17 @@ pub fn wheel(h: Host, w: Wheel) needs { Js, nt.text.Shaper } {
     if made is .Some(.Some(id)) {
         let canceled = dispatch(h, id, as_target(target))
         let _ = h.realm({ mut r => r.events.done(id) })
-        if canceled { return }
+        if canceled { return true }
     }
-    if wheel_steps(h, under, w.dy) { return }
-    let _ = h.page.with() { mut p =>
+    if wheel_steps(h, under, w.dy) { return true }
+    h.page.with() { mut p =>
         // Outside the window there is nothing but the page to scroll.
         let n = if under.node.is_none() { nt.dom.ROOT } else { p.connected(under) ?? nt.base.NodeId.none() }
-        if !n.is_none() {
-            // An area has no box, but its image does.
-            let box = if p.is_html(n, nt.base.names.AREA) { p.box_at(w.x, w.y) } else { n }
-            let _ = p.scroll_by_hand(box, w.dx, w.dy)
-        }
-    }
+        if n.is_none() { return false }
+        // An area has no box, but its image does.
+        let box = if p.is_html(n, nt.base.names.AREA) { p.box_at(w.x, w.y) } else { n }
+        p.scroll_by_hand(box, w.dx, w.dy)
+    } ?? false
 }
 
 /// Whether a listener on the way of a scrolling input could cancel it. When all are passive, the browser
@@ -1063,21 +1071,23 @@ priv fn act(h: Host, path: [nt.base.NodeRef], own_summary: bool, class: Family, 
 /// window or a file, as in NavigationPolicyFromEvent. `place` goes to the end of the address.
 priv fn follow_link(h: Host, link: nt.base.NodeRef, button: i32, modifiers: u32, place: view str) needs { Js, nt.text.Shaper } {
     let read = h.page.with() { mut p =>
-        let .Some(n) = p.connected(link) else { return Option.None }
+        // One that is in no document works too, as scripts use it.
+        let .Some(n) = p.doc.resolve(link) else { return Option.None }
         let own = p.doc.attr(n, nt.base.names.HREF) ?? ""
         let href = if place.is_empty() { own.to_owned() } else { "${own.trim()}$place" }
-        let other = p.doc.attr(n, nt.base.names.DOWNLOAD).is_some()
-        let target = p.doc.attr(n, p.names.find("target") ?? nt.base.Atom.none()) ?? ""
-        // There is one window without frames, so these mean the page itself.
-        let here = target.is_empty() || ["_self", "_top", "_parent"].any({ t => t.eq_ignore_ascii_case(target) })
-        Option.Some((nt.net.Url.parse(href, .Some(p.base_url.clone())), other || !here || button == 1 || modifiers != 0))
+        let is_file = p.doc.attr(n, nt.base.names.DOWNLOAD).is_some()
+        Option.Some((nt.net.Url.parse(href, .Some(p.base_url.clone())), is_file || button == 1 || modifiers != 0, p.policy_of(n), p.target_of(n)))
     }
     let .Some(.Some(found)) = move read else { return }
     let .Some(to) = found.0 else { return }
     if found.1 { return note(h, "input.link-to-new-window-or-file", link) }
+    let is_here = found.3.is_empty() || found.3.eq_ignore_ascii_case("_self")
     match to.scheme {
         "mailto" | "tel" | "sms" => {}
-        _ => follow(h, to, false)
+        _ if is_here => follow_as(h, to, false, .Some(found.2))
+        _ => {
+            if !go_to_window(h, found.3, Navigation { policy: found.2, ..navigation(h, to.href()) }) { note(h, "input.link-to-new-window-or-file", link) }
+        }
     }
 }
 
@@ -1152,6 +1162,8 @@ pub fn move_focus(h: Host, to: nt.base.NodeRef, by: FocusBy) needs { Js, nt.text
 
 /// The same, where `wanted` says whether `:focus-visible` holds, if a script asked for either.
 priv fn move_focus_shown(h: Host, to: nt.base.NodeRef, by: FocusBy, wanted: Option<bool>) needs { Js, nt.text.Shaper } {
+    if host_in(h, to).is_some() { return focus_frame(h, to) }
+    claim_focus(h, to)
     if open_menu_of(h) is .Some(menu) && menu != to { close_menu(h) }
     let .Some(from) = drop_focus(h, to) else { return }
     if to.node.is_none() { return }
@@ -1242,6 +1254,7 @@ priv fn key_target(p: nt.page.Page) -> nt.base.NodeRef {
 }
 
 pub fn key(h: Host, k: Key) needs { Js, nt.text.Shaper } {
+    if focused_frame(h) is .Some(inner) { return key(inner, k) }
     // While something is dragged, the page hears no keys.
     if h.page.with({ mut p => p.input.is_dragging }) == .Some(true) { return }
     if menu_key(h, k) { return }

@@ -101,14 +101,14 @@ test "a socket opens, talks and says goodbye" {
         assert with_line(h, { mut l => l.url.view_of()[0].clone() }) == .Some("http://localhost:3000/live?a=1")
         let hello = std.text.from_utf8_lossy(wire(h))
         assert hello.starts_with("GET /live?a=1 HTTP/1.1\r\nHost: localhost:3000\r\n") && hello.ends_with("\r\n\r\n")
-        for line in ["Origin: http://localhost:3000", "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==", "Sec-WebSocket-Protocol: chat, other", "Cookie: who=me"] {
+        for line in ["Origin: http://localhost:3000", "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==", "Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits", "Sec-WebSocket-Protocol: chat, other", "Cookie: who=me"] {
             assert hello.contains("\r\n$line\r\n")
         }
         // The answer comes in two pieces, the second with a message behind it.
         assert hears(mut s, h, std.bytes.of_str(YES)) == ""
         let rest = std.bytes.of_str("Sec-WebSocket-Protocol: chat\r\n\r\n")
         rest.push_bytes([0x81, 5, 'H', 'e', 'l', 'l', 'o'])
-        assert hears(mut s, h, rest) == "SocketNews.Opened { protocol: chat };SocketNews.Message { is_text: true, bytes: [72, 101, 108, 108, 111] };"
+        assert hears(mut s, h, rest) == "SocketNews.Opened { protocol: chat, extensions:  };SocketNews.Message { is_text: true, bytes: [72, 101, 108, 108, 111] };"
         assert s.awaited(1) == 0 && s.busy(1) == 1
         assert s.contexts[0].cookies.header(url("http://localhost:3000/"), .SameSite, true, 0.0) == "who=me; seen=1"
         assert s.log(0).len() == 1 && s.log(0)[0].status == 101 && s.log(0)[0].purpose == .WebSocket
@@ -170,6 +170,25 @@ test "what a server may not do ends the connection" {
     assert after_opening([0x88, 2, 3, 237]).contains("reserved status code")
 }
 
+test "sockets shake hands with one server one after the other" {
+    let h = new_line()
+    provide { std.sys.Clock.Test, std.sys.MemFs, Wire(h) } {
+        let s = Session.new()
+        let _ = connect(mut s, [])
+        let _ = connect(mut s, [])
+        let hello = "GET /live?a=1 HTTP/1.1"
+        let _ = s.step(0)
+        assert std.text.from_utf8_lossy(wire(h)).contains(hello) && !s.is_ready()
+        let _ = s.step(0)
+        assert wire(h).is_empty()
+        arrive(h, .Failed { id: ID, reason: "net::ERR_CONNECTION_REFUSED", detail: "" })
+        let _ = s.step(0)
+        assert told(mut s).contains("net::ERR_CONNECTION_REFUSED")
+        let _ = s.step(0)
+        assert std.text.from_utf8_lossy(wire(h)).contains(hello)
+    }
+}
+
 test "a socket ends without a goodbye" {
     let h = new_line()
     provide { std.sys.Clock.Test, std.sys.MemFs, Wire(h) } {
@@ -199,14 +218,146 @@ test "a driver sees the handshake and every frame" {
         let _ = hears(mut s, h, std.bytes.of_str("$YES\r\n"))
         s.send_message(ID, true, std.bytes.of_str("hi"))
         let _ = hears(mut s, h, [0x81, 1, 'x', 0x89, 1, '!', 0x88, 0])
-        assert noted(mut s) == "opening ws://localhost:3000/live?a=1\nrequest 11\nopened 101 Switching Protocols 4\n>1 hi\n<1 x\n<9 !\n>10 !\n<8 \n>8 \nclosed\n"
+        assert noted(mut s) == "opening ws://localhost:3000/live?a=1\nrequest 12\nopened 101 Switching Protocols 4\n>1 hi\n<1 x\n<9 !\n>10 !\n<8 \n>8 \nclosed\n"
         let two = connect(mut s, [])
         let _ = s.step(0)
         arrive(h, .Failed { id: two, reason: "net::ERR_CONNECTION_REFUSED", detail: "" })
         let _ = s.step(0)
-        assert noted(mut s).ends_with("request 12\nfailed Error in connection establishment: net::ERR_CONNECTION_REFUSED\nclosed\n")
+        assert noted(mut s).ends_with("request 13\nfailed Error in connection establishment: net::ERR_CONNECTION_REFUSED\nclosed\n")
         s.close_owner(1)
         assert noted(mut s) == ""
+    }
+}
+
+/// The same with a server that says how it compresses.
+fn after_agreeing(extensions: str, bytes: [u8]) -> str {
+    let all = std.bytes.of_str("${YES}Sec-WebSocket-Extensions: $extensions\r\n\r\n")
+    all.push_bytes(bytes)
+    let h = new_line()
+    provide { std.sys.Clock.Test, std.sys.MemFs, Wire(h) } {
+        let s = Session.new()
+        let _ = connect(mut s, [])
+        let _ = s.step(0)
+        hears(mut s, h, all)
+    }
+}
+
+test "answers about compression are judged as in Chromium" {
+    let p = "permessage-deflate"
+    let good = [
+        p.clone(), "$p; server_no_context_takeover", "$p; client_no_context_takeover; server_max_window_bits=10; client_max_window_bits=9", "$p; server_max_window_bits=\"10\""
+        "$p ;server_no_context_takeover", "$p   ;   server_max_window_bits = 12"
+    ]
+    for e in good { assert after_agreeing(e, [0x88, 0]) == "SocketNews.Opened { protocol: , extensions: $e };SocketNews.Closed { code: 1005, reason: , clean: true, detail:  };" }
+    let bad = [
+        ("$p; client_max_window_bits", "Error in permessage-deflate: client_max_window_bits must have value")
+        ("$p; server_max_window_bits", "Error in permessage-deflate: Received invalid server_max_window_bits parameter")
+        ("$p; server_max_window_bits=7", "Error in permessage-deflate: Received invalid server_max_window_bits parameter")
+        ("$p; server_max_window_bits=16", "Error in permessage-deflate: Received invalid server_max_window_bits parameter")
+        ("$p; server_max_window_bits=010", "Error in permessage-deflate: Received invalid server_max_window_bits parameter")
+        ("$p; server_no_context_takeover=1", "Error in permessage-deflate: Received invalid server_no_context_takeover parameter")
+        ("$p; foo=1", "Error in permessage-deflate: Received an unexpected permessage-deflate extension parameter")
+        ("$p; server_no_context_takeover; server_no_context_takeover", "Error in permessage-deflate: Received duplicate permessage-deflate extension parameter server_no_context_takeover")
+        ("$p, $p", "Received duplicate permessage-deflate response"), ("$p\r\nSec-WebSocket-Extensions: $p", "Received duplicate permessage-deflate response")
+        ("x-foo; a=1, $p", "Found an unsupported extension 'x-foo' in 'Sec-WebSocket-Extensions' header")
+        ("PERMESSAGE-DEFLATE", "Found an unsupported extension 'PERMESSAGE-DEFLATE' in 'Sec-WebSocket-Extensions' header")
+        ("$p;", "'Sec-WebSocket-Extensions' header value is rejected by the parser: $p;"), ("; a", "'Sec-WebSocket-Extensions' header value is rejected by the parser: ; a")
+    ]
+    for (e, why) in bad { assert after_agreeing(e, []) == "SocketNews.Closed { code: 1006, reason: , clean: false, detail: Error during WebSocket handshake: $why };" }
+}
+
+/// The text of the messages in `said`, and what ended the connection.
+fn texts(said: str) -> str {
+    let out = ""
+    for part in std.text.split(said, "bytes: [") {
+        let end = part.find("] }") ?? 0
+        for n in std.text.split(part[..end].clone(), ", ") { if !n.is_empty() { out.push_byte((std.text.parse_u64(n) ?? 0).to_u8() & 127) } }
+        if part.contains("] }") { out.push("|") }
+    }
+    let at = said.find("detail: ") ?? said.len()
+    if at < said.len() { out.push(said[at + 8..said.len() - 3]) }
+    out
+}
+
+/// Frames one after another, and a goodbye.
+fn in_row(parts: [Vec<u8>]) -> Vec<u8> {
+    let all: Vec<u8> = []
+    for x in parts { all.push_bytes(x) }
+    all.push_bytes([0x88, 0])
+    all
+}
+
+test "compressed messages read as in Chromium" {
+    let p = "permessage-deflate"
+    let hello = [0xc1u8, 7, 0xf2, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00].to_vec()
+    let again = [0xc1u8, 5, 0xf2, 0, 0x11, 0, 0].to_vec()
+    let last = [0xc1u8, 8, 0xf3, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00, 0x00].to_vec()
+    let self_ = [0xc1u8, 6, 0x2a, 0x4e, 0xcd, 0x49, 0x03, 0x00].to_vec()
+    assert texts(after_agreeing(p, in_row([hello.clone(), again.clone()]))) == "Hello|Hello|"
+    // Without context the second one refers to nothing.
+    assert texts(after_agreeing("$p; server_no_context_takeover", in_row([hello.clone(), again.clone()]))) == "Hello|Invalid frame header"
+    // A last block starts everything anew.
+    assert texts(after_agreeing(p, in_row([hello.clone(), last.clone(), again.clone()]))) == "Hello|Hello|Invalid frame header"
+    assert texts(after_agreeing(p, in_row([last.clone(), self_.clone(), again.clone()]))) == "Hello|self|Hself|"
+    assert texts(after_agreeing(p, in_row([[0xc1u8, 14, 0xf3, 0x48, 0xcd, 0xc9, 0xc9, 7, 0, 0xf3, 0x48, 0xcd, 0xc9, 0xc9, 7, 0].to_vec()]))) == "HelloHello|"
+    // In fragments with a ping between them, then one that isn't compressed.
+    assert texts(after_agreeing(p, in_row([[0x41u8, 2, 0xf2, 0x48, 0x89, 0, 0x80, 5, 0xcd, 0xc9, 0xc9, 7, 0, 0x81, 2, 'h', 'i'].to_vec()]))) == "Hello|hi|"
+    assert texts(after_agreeing(p, in_row([[0xc1u8, 0].to_vec(), [0xc1u8, 1, 0].to_vec()]))) == "||"
+    for bad in [[0xc1u8, 3, 0xff, 0xff, 0xff].to_vec(), [0x41u8, 2, 0xf2, 0x48, 0xc0, 5, 0xcd, 0xc9, 0xc9, 7, 0].to_vec(), [0xc1u8, 1, 4].to_vec()] {
+        assert texts(after_agreeing(p, bad)) == "Invalid frame header"
+    }
+    assert texts(after_agreeing(p, [0xc1, 4, 0xfa, 0xff, 0x0f, 0])) == "Could not decode a text frame as UTF-8."
+    assert after_agreeing(p, [0xc9, 1, 1]).contains("reserved1 = 1, reserved2 = 0")
+    assert after_agreeing(p, [0xe1, 0]).contains("reserved1 = 0, reserved2 = 1")
+}
+
+/// Compressed so that it may follow and be followed by others.
+fn packed(text: [u8]) -> Vec<u8> {
+    // The last block of the library is made the empty one that senders cut off.
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let n = std.num.min(text.len() - at, 65535)
+        out.push_bytes([0, (n & 255).to_u8(), (n >> 8).to_u8(), ((65535 - n) & 255).to_u8(), ((65535 - n) >> 8).to_u8()])
+        out.push_bytes(text[at..at + n])
+        at += n
+    }
+    out.push(0)
+    out
+}
+
+test "matches reach back over a whole window and no further" {
+    let p = Packing { keeps: true, past: [] }
+    let text = [(i * 7 + i / 251 & 255).to_u8() for i in 0..40000u64]
+    assert unpack(mut p, packed(text), 40000) == .Whole(text.clone())
+    assert p.past == text[40000 - 32768..].to_vec()
+    // Length 3 at distance 32768, in fixed codes: 0000001, then 11101 with 13 more bits.
+    assert unpack(mut p, [0x02, 0xde, 0xff, 0x0f, 0], 3) == .Whole(text[40000 - 32768..40000 - 32765].to_vec())
+    p.past = p.past[1..].to_vec()
+    assert unpack(mut p, [0x02, 0xde, 0xff, 0x0f, 0], 3) == .Malformed
+}
+
+test "a small message can't become a huge one" {
+    let bomb = std.compress.deflate.deflate(Vec.filled<u8>(1_000_000, 'a'))
+    assert bomb.len() < 10_000
+    let p = Packing { keeps: true, past: [] }
+    assert unpack(mut p, bomb, 999_999) == .TooLarge
+    let .Whole(all) = unpack(mut p, bomb, 1_000_000) else { assert false; return }
+    assert all.len() == 1_000_000
+}
+
+test "hostile compressed messages end quietly" (seed: u64) {
+    let d = Dice { state: seed }
+    let good = std.compress.deflate.deflate(std.bytes.of_str("one two one two three one two three four one two three four five"))
+    for _ in 0..200 {
+        let p = Packing { keeps: d.roll(2) == 0, past: Vec.filled<u8>(d.roll(3) * 16384, 'x') }
+        for _ in 0..3 {
+            let body = good.clone()
+            for _ in 0..d.roll(4) { body[d.roll(body.len())] = d.roll(256).to_u8() }
+            for _ in 0..d.roll(12) { body.push(d.roll(256).to_u8()) }
+            if unpack(mut p, body[d.roll(2)..], 5000) is .Whole(all) { assert all.len() <= 5000 }
+            assert p.past.len() <= 32768
+        }
     }
 }
 
