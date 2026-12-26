@@ -410,8 +410,9 @@ std::optional<Ready> ready_for(uint32_t id, const SkRect &from, const SkMatrix &
 }
 
 // Chromium draws some shaders with floats. A limit that changes nothing keeps Skia from its older code,
-// which blends with 4 bits.
-sk_sp<SkShader> in_floats(sk_sp<SkShader> s) {
+// which blends with 4 bits. Measured on x86-64 Linux; Chromium on an ARM64 Mac uses the older code here
+// too (07-paint/border-image). Which of the two differences matters isn't known.
+[[maybe_unused]] sk_sp<SkShader> in_floats(sk_sp<SkShader> s) {
   constexpr float kFar = 1 << 20;
   return SkShaders::CoordClamp(std::move(s), SkRect::MakeLTRB(-kFar, -kFar, kFar, kFar));
 }
@@ -534,7 +535,9 @@ void draw_image_tiles(SkCanvas &canvas, uint32_t id, uint32_t sampling, const Sk
   }
   paint.setShader(recorder.finishRecordingAsPicture()->makeShader(across, down, SkFilterMode::kLinear, &local, &tile));
   if (!paint.getShader()) return;
+#if !defined(__aarch64__)
   paint.setShader(in_floats(paint.refShader()));
+#endif
   canvas.drawRRect(target, paint);
 }
 
