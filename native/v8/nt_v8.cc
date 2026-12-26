@@ -2156,6 +2156,16 @@ void rejected(v8::PromiseRejectMessage m) {
     r.kind = 1;
     Local<Value> reason = m.GetValue();
     r.failure.value.Reset(iso, reason.IsEmpty() ? Local<Value>(v8::Undefined(iso)) : reason);
+    // Only errors know where they are from, and by the time of the report the script has ended.
+    if (reason.IsEmpty() || !reason->IsNativeError()) {
+      Local<v8::StackTrace> at = v8::StackTrace::CurrentStackTrace(iso, 1);
+      if (!at.IsEmpty() && at->GetFrameCount()) {
+        Local<v8::StackFrame> f = at->GetFrame(iso, 0);
+        if (!f->GetScriptName().IsEmpty()) r.failure.url = utf8(iso, f->GetScriptName());
+        r.failure.line = uint32_t(f->GetLineNumber());
+        r.failure.column = uint32_t(f->GetColumn());
+      }
+    }
   }
   if (w->group->reports.size() < kReports) w->group->reports.push_back(std::move(r));
 }
@@ -3753,7 +3763,14 @@ int32_t nt_v8_take_uncaught(nt_v8_rt *rt, uint32_t group, nt_v8_uncaught *o) {
     Local<v8::Context> cx = rt->worlds[r.world]->context.Get(rt->iso);
     v8::Context::Scope cs(cx);
     Local<Value> reason = r.failure.value.Get(rt->iso);
+    std::string url = std::move(r.failure.url);
+    uint32_t line = r.failure.line, column = r.failure.column;
     describe_failure(rt, cx, reason, v8::Exception::CreateMessage(rt->iso, reason), r.failure);
+    if (r.failure.url.empty() && !url.empty()) {
+      r.failure.url = std::move(url);
+      r.failure.line = line;
+      r.failure.column = column;
+    }
   }
   o->kind = r.kind;
   o->world = r.world;
