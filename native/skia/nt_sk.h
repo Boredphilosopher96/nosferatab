@@ -121,9 +121,12 @@ NT_API uint32_t nt_sk_canvas_draw(uint32_t canvas, const uint8_t *list, size_t l
 /* R G B A, not premultiplied. What lies outside the canvas is transparent black. `len` is w * h * 4,
  * or twice that for a `format` of half floats. */
 NT_API int32_t nt_sk_canvas_read(uint32_t canvas, int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t format, uint8_t *out, size_t len);
-/* `kind` 0 PNG, 1 JPEG. This Skia has no WebP encoder. A quality outside of 0..1 asks for the default. Returns the size, and
+/* `kind` 0 PNG, 1 JPEG, 2 WebP. A quality outside of 0..1 asks for the default. Returns the size, and
  * writes what fits. */
 NT_API size_t nt_sk_canvas_encode(uint32_t canvas, uint32_t kind, float quality, uint8_t *out, size_t cap);
+/* A WebP file of `w` by `h` pixels without gaps between rows. `quality` is from 0 to 100, which keeps every pixel. Returns the
+ * size, and writes what fits. 0 when it fails, as with more than 16383 pixels on a side. */
+NT_API size_t nt_sk_webp(const uint8_t *pixels, size_t len, uint32_t w, uint32_t h, uint32_t quality, uint8_t *out, size_t cap);
 /* Whether a point is inside a path of nt.canvas, or on its line: width, cap, join, miter, dash offset. */
 NT_API int32_t nt_sk_canvas_hit(const uint8_t *path, size_t len, uint32_t rule, float x, float y);
 NT_API int32_t nt_sk_canvas_hit_line(const uint8_t *path, size_t len, const float *line, size_t numbers, const float *dash, size_t dashes, float x, float y);
@@ -133,6 +136,13 @@ NT_API void nt_sk_canvas_ink(const uint8_t *list, size_t len, float *out, size_t
 /* Encodes pixels as PNG, with zlib level 0..9. Returns the size of the file. When that is more than
  * `cap`, only the start was written. 0 is a failure. */
 NT_API size_t nt_sk_png(const uint8_t *pixels, size_t len, uint32_t width, uint32_t height, uint32_t stride, int32_t level, uint8_t *out, size_t cap);
+
+/* zlib. `format` is 0 gzip, 1 zlib or 2 neither. All state is in `room`, which may not move, and which nobody
+ * has to close. 256 kB and some are needed to compress, and 64 kB to decompress. 0 is a failure. */
+NT_API int32_t nt_sk_zip_open(uint8_t *room, size_t len, uint32_t format, uint32_t opens);
+/* Takes some of `data` and writes some of the answer: `told` gets how much of each. Answers 1 at the end
+ * of what was compressed, 0 before it, and -1 for bad data, with the reason in `out`. */
+NT_API int32_t nt_sk_zip_feed(uint8_t *room, size_t len, const uint8_t *data, size_t size, uint32_t ends, uint8_t *out, size_t cap, uint64_t *told, size_t numbers);
 
 #ifdef __cplusplus
 }

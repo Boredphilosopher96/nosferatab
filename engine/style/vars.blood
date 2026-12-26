@@ -167,7 +167,12 @@ priv const MAX_BYTES: u64 = 2_097_152
 priv const MAX_DEPTH: u32 = 128
 
 /// Tokens put together from several places.
-pub struct Joined { pub text: str, priv last: Option<nt.css.Token> }
+pub struct Joined {
+    pub text: str
+    priv last: Option<nt.css.Token>
+    /// Some of it comes from an attribute, and stands between [[nt.css.TAINT_START]] and the end of that.
+    is_tainted: bool = false
+}
 pub fn Joined.new() -> Joined { Joined { text: "", last: .None } }
 
 /// Resolves the custom properties of one element, and then `var()` in its other declarations.
@@ -200,7 +205,7 @@ pub struct Substitution {
     /// Sorted by name.
     priv own: Vec<OwnVar>
     /// How many own properties have begun to be resolved, which gives each a position of its own.
-    priv running: u32
+    running: u32
     /// How many are being resolved.
     priv open: u32
     /// The attributes of the element, for `attr()`. Empty when nothing on the element uses it.
@@ -209,9 +214,36 @@ pub struct Substitution {
     pub backs: Vec<Backs>
     /// The lowest position that the property being resolved leads back to, or `NO_CYCLE`. The low link
     /// of Tarjan's algorithm.
-    priv cycle: u32
+    cycle: u32
+    /// The attributes that are being resolved, and their positions among the properties.
+    open_attrs: Vec<(nt.base.Atom, u32)> = []
+    /// Some `style()` that was asked about depends on an attribute, so what `if()` chooses does too.
+    asked_attr: bool = false
+    /// Whose declaration is being filled, and how many `random()` the conditions of its `if()` had so far.
+    pub asker: Asker = .Nobody
+    /// The position of the innermost property that is being resolved.
+    innermost: u32 = 0
+    pub randoms: u32 = 0
 }
-priv const NO_CYCLE: u32 = 0xffff_ffff
+
+/// A property that a declaration sets.
+@derive(Copy)
+pub enum Asker { Nobody, Own(nt.base.Atom), Known(nt.css.PropId) }
+
+fn Asker.name(a: Asker, names: nt.base.Atoms) -> str {
+    match a {
+        .Nobody => ""
+        .Own(atom) => names.text(atom).to_owned()
+        .Known(prop) => prop.name()
+    }
+}
+
+/// What is to be filled from now on belongs to `who`.
+pub fn Substitution.fill_for(mut s: Substitution, who: Asker) {
+    s.asker = who
+    s.randoms = 0
+}
+const NO_CYCLE: u32 = 0xffff_ffff
 
 /// `decls` has at most one entry per name.
 pub fn Substitution.new(
@@ -316,6 +348,7 @@ priv fn resolve_own(mut s: Substitution, names: nt.base.Atoms, known: Registry, 
     s.open += 1
     let around = s.cycle
     s.cycle = NO_CYCLE
+    let outer = std.mem.replace(mut s.innermost, position)
     let moved = s.own[i].moved
     let waiting = false
     let row: Option<u32> = .None
@@ -324,6 +357,7 @@ priv fn resolve_own(mut s: Substitution, names: nt.base.Atoms, known: Registry, 
         row = now
         waiting = waits
     } else { row = s.filled_row(names, known, vars, mut texts, mut decl, depth) }
+    s.innermost = outer
     // Every property that leads back to itself is invalid.
     if s.in_cycle() {
         row = .None
@@ -341,7 +375,7 @@ priv fn resolve_own(mut s: Substitution, names: nt.base.Atoms, known: Registry, 
                 if at is .Some(k) && is_typed {
                     let before = s.waits
                     s.waits = false
-                    row = s.typed(known, k, mut texts, r, i, decl.block)
+                    row = s.typed(names, known, k, mut texts, r, i, decl.block)
                     waiting = s.waits
                     s.waits = before || waiting
                 }
@@ -379,8 +413,13 @@ fn Substitution.filled_row(
     while decl.substitutes {
         let raw = texts.row(decl.text).to_owned()
         let joined = Joined.new()
-        if !s.substitute(names, known, vars, mut texts, raw, mut joined, depth + 1) { return .None }
-        row = texts.put(std.mem.take(mut joined.text))
+        let (asker, randoms) = (s.asker, s.randoms)
+        s.fill_for(.Own(decl.name))
+        let ok = s.substitute(names, known, vars, mut texts, raw, mut joined, depth + 1)
+        s.asker = asker
+        s.randoms = randoms
+        if !ok { return .None }
+        row = texts.put(if joined.is_tainted { nt.css.tainted(joined.text) } else { std.mem.take(mut joined.text) })
         if decl.backs == 0 || at_most > MAX_DEPTH { break }
         let to = s.backs[decl.backs.to_u64() - 1]
         let next = match wide_keyword(texts.row(row)) { .Some(.Revert) => to.revert, .Some(.RevertLayer) => to.layer, .Some(.RevertRule) => to.rule, _ => { break } }
@@ -404,13 +443,15 @@ fn Substitution.wide_row(s: Substitution, known: Registry, vars: Table<Vars>, at
 }
 
 /// The computed value of a property with a type. `None` when the value doesn't fit.
-priv fn Substitution.typed(mut s: Substitution, known: Registry, at: u64, mut texts: Table<str>, row: u32, own: u64, block: u32) -> Option<u32> needs { nt.text.Shaper } {
+priv fn Substitution.typed(mut s: Substitution, names: nt.base.Atoms, known: Registry, at: u64, mut texts: Table<str>, row: u32, own: u64, block: u32) -> Option<u32> needs { nt.text.Shaper } {
     let .Some(syntax) = known.all[at].syntax else { return .Some(row) }
-    let value = syntax.read(texts.row(row))?
+    let is_tainted = nt.css.is_tainted(texts.row(row))
+    if is_tainted && syntax.has_address() && nt.css.leaks_attribute(texts.row(row)) { return .None }
+    let value = syntax.read_for(texts.row(row), names.text(known.all[at].name))?
     let done = s.computed(syntax, value, own, block)?
     let out = ""
     nt.css.write_value(done, mut out)
-    .Some(texts.put(move out))
+    .Some(texts.put(if is_tainted { nt.css.tainted(out) } else { move out }))
 }
 
 /// `value` for the property `own`. `None` while it has none.
@@ -454,10 +495,10 @@ priv fn Substitution.close_cycle(mut s: Substitution, own: u64) -> bool {
 }
 
 /// Whether the property being resolved is part of a cycle.
-priv fn Substitution.in_cycle(s: Substitution) -> bool { s.cycle != NO_CYCLE }
+fn Substitution.in_cycle(s: Substitution) -> bool { s.cycle != NO_CYCLE }
 
 /// The value `var(name)` stands for.
-priv fn lookup(mut s: Substitution, names: nt.base.Atoms, known: Registry, vars: Table<Vars>, mut texts: Table<str>, name: nt.base.Atom, depth: u32) -> Option<u32> needs { nt.text.Shaper } {
+fn lookup(mut s: Substitution, names: nt.base.Atoms, known: Registry, vars: Table<Vars>, mut texts: Table<str>, name: nt.base.Atom, depth: u32) -> Option<u32> needs { nt.text.Shaper } {
     let .Some(i) = find_own(s, name) else { return var_of(vars, s.parent, name) }
     if s.own[i].progress == .Running {
         s.cycle = std.num.min(s.cycle, s.own[i].position)
@@ -526,72 +567,11 @@ priv fn Substitution.replace(
     if comma.kind != .Comma { return false }
     let fallback = Joined.new()
     if !s.substitute(names, known, vars, mut texts, trim(source, comma.end, span.end), mut fallback, depth + 1) { return false }
-    append_all(mut out, fallback.text)
-}
-
-/// `if(condition: value; …)`: the value of the first branch whose condition holds. ResolveIfInto in Blink.
-priv fn Substitution.replace_if(
-    mut s: Substitution, names: nt.base.Atoms, known: Registry, vars: Table<Vars>, mut texts: Table<str>, source: view str, span: nt.css.Span
-    mut out: Joined, depth: u32
-) -> bool needs { nt.text.Shaper } {
-    let at = span.start
-    while at < span.end {
-        let colon = find_outside(source, nt.css.Span { start: at, end: span.end }, .Colon)
-        if colon == span.end { return false }
-        let end = find_outside(source, nt.css.Span { start: colon + 1, end: span.end }, .Semicolon)
-        let asked = nt.css.Span { start: at, end: colon }
-        let styles = s.style_tests(names, known, vars, mut texts, source, asked, depth)
-        if s.cycle != NO_CYCLE { return false }
-        let .Some(holds) = nt.css.if_matches(source, asked, s.media, styles) else { return false }
-        if holds {
-            let value = Joined.new()
-            return s.substitute(names, known, vars, mut texts, trim(source, colon + 1, end), mut value, depth + 1) && append_all(mut out, value.text)
-        }
-        at = end + 1
-    }
-    false
-}
-
-/// The answers of the `style()` functions in a condition, for [[nt.css.if_matches]].
-priv fn Substitution.style_tests(
-    mut s: Substitution, names: nt.base.Atoms, known: Registry, vars: Table<Vars>, mut texts: Table<str>, source: view str, span: nt.css.Span, depth: u32
-) -> u64 needs { nt.text.Shaper } {
-    let src: [u8] = source
-    let t = nt.css.Tokenizer.over(src, span)
-    let answers: u64 = 0
-    for bit in 0..64u32 {
-        let k = t.next()
-        while k.kind != .Eof && !(k.kind == .Function && nt.css.text_is(src, k, "style")) { k = t.next() }
-        if k.kind == .Eof { break }
-        let args = nt.css.Span { start: k.end, end: skip_block(mut t) }
-        if s.style_holds(names, known, vars, mut texts, source, args, depth) { answers |= 1u64 << bit }
-    }
-    answers
-}
-
-/// `style(--name)` and `style(--name: value)`. EvalIfStyleFeature in Blink.
-priv fn Substitution.style_holds(
-    mut s: Substitution, names: nt.base.Atoms, known: Registry, vars: Table<Vars>, mut texts: Table<str>, source: view str, span: nt.css.Span, depth: u32
-) -> bool needs { nt.text.Shaper } {
-    let src: [u8] = source
-    let args = nt.css.Tokenizer.over(src, span)
-    let first = next_solid(mut args)
-    let then = next_solid(mut args)
-    let name = if first.kind == .Ident { nt.css.text_of(src, first) } else { "" }
-    if !name.starts_with("--") || !(then.kind is .Colon | .Eof) {
-        s.is_partial = true
-        return false
-    }
-    let .Some(atom) = names.find(name) else { return false }
-    let .Some(row) = lookup(mut s, names, known, vars, mut texts, atom, depth + 1) else { return false }
-    if then.kind == .Eof { return true }
-    let have = texts.row(row).trim()
-    let want = Joined.new()
-    s.substitute(names, known, vars, mut texts, trim(source, then.end, span.end), mut want, depth + 1) && want.text.trim() == have
+    fallback.go_into(mut out)
 }
 
 /// Where the first token of a kind stands that is in no block, or the end of the span.
-priv fn find_outside(source: view str, span: nt.css.Span, kind: nt.css.Tok) -> u32 {
+fn find_outside(source: view str, span: nt.css.Span, kind: nt.css.Tok) -> u32 {
     let t = nt.css.Tokenizer.over(source, span)
     while true {
         let k = t.next()
@@ -615,57 +595,6 @@ priv fn env_text(name: str) -> Option<str> {
     }
 }
 
-/// `attr(name type?, fallback?)`. A value for `type()` goes in as it is, without a check of its syntax.
-priv fn Substitution.replace_attr(
-    mut s: Substitution, names: nt.base.Atoms, known: Registry, vars: Table<Vars>, mut texts: Table<str>, source: view str, span: nt.css.Span
-    mut out: Joined, depth: u32
-) -> bool needs { nt.text.Shaper } {
-    let src: [u8] = source
-    let args = nt.css.Tokenizer.over(src, span)
-    let first = next_solid(mut args)
-    if first.kind != .Ident { return false }
-    let value: Option<str> = .None
-    // An attribute of an SVG element can have capitals, which no attribute of an HTML element has.
-    for word in [std.text.ascii_lower_str(nt.css.text_of(src, first)), nt.css.text_of(src, first).clone()] {
-        if names.find(word) is .Some(name) {
-            for a in s.attrs { if a.name == name { value = .Some(a.value.clone()) } }
-        }
-    }
-    let kind = next_solid(mut args)
-    let as_text = kind.kind is .Comma | .Eof || kind.kind == .Ident && nt.css.text_is(src, kind, "raw-string")
-    let comma = kind
-    if !(kind.kind is .Comma | .Eof) {
-        if kind.kind == .Function { let _end = skip_block(mut args) }
-        comma = next_solid(mut args)
-    }
-    if !(comma.kind is .Comma | .Eof) { return false }
-    if value is .Some(v) {
-        if as_text { return append_all(mut out, quoted(v)) }
-        if kind.kind == .Function { return append_all(mut out, v) }
-        let t = nt.css.Tokenizer.new(v)
-        let number = next_solid(mut t)
-        if number.kind == .Number && next_solid(mut t).kind == .Eof {
-            let unit = if kind.kind == .Ident { nt.css.text_of(src, kind) } else { "%" }
-            return append_all(mut out, "${v[number.start.to_u64()..number.end.to_u64()]}$unit")
-        }
-    }
-    if comma.kind == .Eof { return as_text && append_all(mut out, "\"\"") }
-    let fallback = Joined.new()
-    if !s.substitute(names, known, vars, mut texts, trim(source, comma.end, span.end), mut fallback, depth + 1) { return false }
-    append_all(mut out, fallback.text)
-}
-
-/// `text` as a CSS string.
-priv fn quoted(text: view str) -> str {
-    let out = "\""
-    for c in text.chars() {
-        if c == '"' || c == '\\' { out.push("\\") }
-        if c == '\n' { out.push("\\a ") } else { out.push_char(c) }
-    }
-    out.push("\"")
-    out
-}
-
 /// Whether some part of `text` is still to be replaced.
 pub fn has_substitution(text: view str) -> bool {
     let t = nt.css.Tokenizer.new(text)
@@ -682,14 +611,14 @@ priv fn is_substitution(src: [u8], k: nt.css.Token) -> bool {
         || nt.css.text_is(src, k, "if")
 }
 
-priv fn next_solid(mut t: nt.css.Tokenizer) -> nt.css.Token {
+fn next_solid(mut t: nt.css.Tokenizer) -> nt.css.Token {
     let k = t.next()
     while k.kind == .Whitespace { k = t.next() }
     k
 }
 
 /// Steps over the rest of a block that has just been opened. Answers where its content ends.
-priv fn skip_block(mut t: nt.css.Tokenizer) -> u32 {
+fn skip_block(mut t: nt.css.Tokenizer) -> u32 {
     let level: u32 = 0
     while true {
         let k = t.next()
@@ -706,7 +635,7 @@ priv fn skip_block(mut t: nt.css.Tokenizer) -> u32 {
     0
 }
 
-priv fn trim(text: view str, from: u32, to: u32) -> view str {
+fn trim(text: view str, from: u32, to: u32) -> view str {
     let b: [u8] = text
     let a = from.to_u64()
     let z = to.to_u64()
@@ -726,8 +655,28 @@ priv fn append(mut out: Joined, source: view str, k: nt.css.Token) -> bool {
     true
 }
 
-/// Only the seam between two texts can join tokens by accident.
-priv fn append_all(mut out: Joined, text: view str) -> bool {
+/// Only the seam between two texts can join tokens by accident. A text from an attribute stays marked.
+fn append_all(mut out: Joined, text: view str) -> bool {
+    if nt.css.is_tainted(text) { return append_tainted(mut out, nt.css.untainted(text)) }
+    append_piece(mut out, text)
+}
+
+/// The same for a text from an attribute, which is without marks.
+fn append_tainted(mut out: Joined, text: view str) -> bool {
+    let at = out.text.len()
+    if !append_piece(mut out, text) { return false }
+    let start = if out.text[at..out.text.len()].starts_with("/**/") { at + 4 } else { at }
+    out.text = "${out.text[0..start]}${nt.css.TAINT_START}${out.text[start..out.text.len()]}${nt.css.TAINT_END}"
+    out.is_tainted = true
+    true
+}
+
+/// Puts all of it at the end of another.
+fn Joined.go_into(j: Joined, mut out: Joined) -> bool {
+    if j.is_tainted { append_tainted(mut out, nt.css.untainted(j.text)) } else { append_piece(mut out, j.text) }
+}
+
+priv fn append_piece(mut out: Joined, text: view str) -> bool {
     let t = nt.css.Tokenizer.new(text)
     let first = t.next()
     if first.kind == .Eof { return true }

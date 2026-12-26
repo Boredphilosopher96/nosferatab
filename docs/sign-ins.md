@@ -269,7 +269,7 @@ name everything is thrown away at the end, which is right for tests: a run must 
 
 | Question | Answer |
 |---|---|
-| What is kept? | Cookies, also those that end with the session, because sign-ins often live in them. `localStorage` and IndexedDB. Not `sessionStorage`, which belongs to a tab |
+| What is kept? | Cookies, also those that end with the session, because sign-ins often live in them. `localStorage`, IndexedDB, `caches` and the origin private file system. Not `sessionStorage`, which belongs to a tab |
 | How is it stored? | One sealed file for cookies, one for each origin's storage (`nt.store` packs it), named by a keyed hash. An origin's storage is read once, when a page first goes there and before its first script, so a large one costs others nothing |
 | When is it written? | One second after a change and at the end, only the files that changed, each replaced in one step. A crash leaves the old or the new file, never half of one |
 | Two agents with one profile? | Each works on its own copy. A save names the version of the file that it began with. If the file is another one by now, the keeper writes nothing and gives back what is there. The browser then keeps what it changed itself, takes the rest from the other, and tries again. That goes by cookie, by item of `localStorage`, and by whole database of IndexedDB: if both changed the same database, the one that saves last wins. Sites that rotate a token on each use can still sign one of them out |

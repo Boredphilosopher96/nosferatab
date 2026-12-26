@@ -219,6 +219,35 @@ test "scripts return values and report where they failed" {
     }
 }
 
+test "a heavy heap is collected fully once it has grown by half, and a short pause doesn't stop for that" {
+    provide { Native, TestSym } {
+        let rt = open()
+        provide { V8(rt) } {
+            nt.script.Js.install(table())
+            let w = nt.script.Js.open_world(host_of(PAGE), "page")
+            let fill = "globalThis.big = Array.from({length: 2500000}, (_, i) => ({i, s: 'x' + i})); big.length"
+            let mb: u64 = 1 << 20
+            assert eval(w, fill) == "2500000"
+            rt.collect()
+            let kept = rt.heap().used
+            assert kept > 64 * mb
+            // All garbage, but no more than there was.
+            assert eval(w, "big = 0") == "0"
+            rt.tidy(true)
+            assert rt.heap().used >= kept
+            assert eval(w, fill) == "2500000" && eval(w, fill) == "2500000" && eval(w, "big = 0") == "0"
+            let full = rt.heap().used
+            assert full > kept + kept / 2
+            // V8 marks beside us and has freed nothing yet.
+            rt.tidy(false)
+            assert rt.heap().used + 8 * mb > full
+            rt.tidy(true)
+            assert rt.heap().used < 16 * mb
+        }
+        rt.close()
+    }
+}
+
 test "members convert their arguments, and speak like Chromium when they can't" {
     provide { Native, TestSym } {
         let rt = open()
@@ -768,9 +797,9 @@ test "the inspector's messages keep every value" {
                 let text = std.text.repeat("x", size)
                 assert evaluated("'$text'") == "\"value\":\"$text\"}}}"
             }
-            // V8's own writer ends the process beyond 300.
-            let deep = evaluated("(() => { let o = 1.5; for (let i = 0; i < 900; i++) o = [o]; return o })()")
-            assert deep == "\"value\":${std.text.repeat("[", 900)}1.5${std.text.repeat("]", 900)}}}}"
+            // As deep as Chromium answers.
+            let deep = evaluated("(() => { let o = 1.5; for (let i = 0; i < 297; i++) o = [o]; return o })()")
+            assert deep == "\"value\":${std.text.repeat("[", 297)}1.5${std.text.repeat("]", 297)}}}}"
         }
         rt.close()
     }
@@ -812,9 +841,10 @@ test "the shim converts messages of the inspector as V8 does" {
             let call = "\"method\":\"Runtime.callFunctionOn\",\"params\":{\"functionDeclaration\":\"(...a) => JSON.stringify(a)\",\"executionContextId\":1,\"arguments\":[{\"value\":-7},{\"value\":0.25},{\"value\":1700000000000},{\"value\":\"\\u00e9é\\n\"},{\"value\":{\"a\":[ ]}}],\"returnByValue\":true"
             assert inspected(1, "{\"id\":1,$call}}") == inspected(2, "{\"id\":1,$call,\"none\":1e1}}")
             assert inspected(1, "{\"id\":1,$call}}").contains("[-7,0.25,1700000000000,")
-            // V8 itself would leave the first of these without an answer.
-            let deep = [inspected(1, deep_value(900)), inspected(1, deep_value(5000))]
-            assert deep[0].contains("[".repeat(900)) && deep[1].contains("Object reference chain is too long")
+            // As many levels as Chromium answers with.
+            let deep = [inspected(1, deep_value(297)), inspected(1, deep_value(298)), inspected(1, deep_value(5000))]
+            assert deep[0].contains("[".repeat(298)) && deep[1].starts_with("{\"id\":2,\"error\":{") && deep[1].contains("CBOR: stack limit exceeded at position ")
+            assert deep[2].contains("Object reference chain is too long")
         }
         rt.close()
     }
@@ -841,6 +871,60 @@ test "values are cloned with what they hold, and wrappers are refused as Chromiu
             assert rt.roots() == 0
         }
         rt.close()
+    }
+}
+
+/// Bytes come back from profiles, which may be damaged.
+test "damaged bytes of a value are an error or another value" {
+    provide { Native, TestSym } {
+        let rt = open()
+        provide { V8(rt) } {
+            nt.script.Js.install(table())
+            let w = nt.script.Js.open_world(host_of(PAGE), "page")
+            let v = nt.script.Js.run(w, "({ a: [1, 2.5, 'text', new Date(5), /x/g, 5n], m: new Map([[1, new Set([2])]]), b: new Uint8Array([1, 2, 3]), e: new Error('no') })", "", 1)?
+            let packet = nt.script.Js.pack(w, v, [])?
+            let bytes: Vec<u8> = []
+            assert nt.script.Js.packet_bytes(packet, mut bytes)
+            nt.script.Js.drop_packet(packet)
+            assert read_back(w, bytes)
+            assert !read_back(w, [])
+            let wrong: [Vec<u8>; 6] = [[0], [0xfe], [0xff], [0xff, 0xff, 0x7f], bytes[1..].to_vec(), bytes[2..].to_vec()]
+            for bad in wrong { assert !read_back(w, bad) }
+            for n in 0..bytes.len() { let _ = read_back(w, bytes[..n]) }
+            for i in 0..bytes.len() {
+                for change in [1u8, 0x80, 0xff] {
+                    let other = bytes.clone()
+                    other[i] = other[i] ^ change
+                    let _ = read_back(w, other)
+                }
+            }
+            // With described objects before it: their number, then the size of each.
+            for count in [0u64, 1, 2, 0xffff_ffff_ffff_ffff, 0x2000_0000_0000_0000] {
+                for size in [0u64, 1, bytes.len(), bytes.len() * 2, 0xffff_ffff_ffff_fff0] {
+                    let all: Vec<u8> = [0]
+                    put_size(mut all, count)
+                    put_size(mut all, size)
+                    all.push_bytes(bytes)
+                    all.push_bytes(bytes)
+                    assert !read_back(w, all)
+                }
+            }
+        }
+    }
+}
+
+priv fn put_size(mut out: Vec<u8>, n: u64) { for k in 0..8 { out.push((n >> (8 * k) & 0xff).to_u8()) } }
+
+priv fn read_back(w: nt.script.World, bytes: [u8]) -> bool needs { nt.script.Js } {
+    match try nt.script.Js.unpack(w, nt.script.Js.packet_of(bytes), []) {
+        .Ok(v) => {
+            nt.script.Js.drop_value(v)
+            true
+        }
+        .Err(e) => {
+            nt.script.Js.drop_value(e.value)
+            false
+        }
     }
 }
 

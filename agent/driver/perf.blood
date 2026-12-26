@@ -29,14 +29,27 @@ priv fn after(t: nt.page.StageTime, s: nt.page.StageTime) -> nt.page.StageTime {
     nt.page.StageTime { total_ms: (t.total_ms - s.total_ms).max(0.0), last_ms: t.last_ms, runs: t.runs - std.num.min(s.runs, t.runs) }
 }
 
+priv fn both(a: nt.proto.Stage, b: nt.proto.Stage) -> nt.proto.Stage {
+    nt.proto.Stage { name: a.name.clone(), total_ms: a.total_ms + b.total_ms, last_ms: a.last_ms.max(b.last_ms), runs: a.runs + b.runs }
+}
+
+/// What the page's stages took since the trace began.
+priv fn stages(p: nt.page.Page, trace: nt.script.Trace) -> Vec<nt.proto.Stage> {
+    let t = p.times
+    if trace.since is .Some(s) { t = nt.page.Times { load: after(t.load, s.load), parse: after(t.parse, s.parse), style: after(t.style, s.style), layout: after(t.layout, s.layout), paint: after(t.paint, s.paint) } }
+    [stage("load", t.load), stage("parse", t.parse), stage("style", t.style), stage("layout", t.layout), stage("paint", t.paint)]
+}
+
 priv fn start_profile(h: nt.script.Host) needs { nt.script.Js } {
     // On a large heap this takes half a second, which is no work of the page.
     nt.inspect.start_profile(h)
-    let t = nt.script.Trace.new()
-    t.began = std.perf.now_ns()
-    t.since = h.page.with({ p => p.times })
-    let slot = Option.Some(move t)
-    let _ = h.realm({ mut r => if std.mem.take(mut slot) is .Some(t) { r.trace = t } })
+    for x in nt.script.family(h) {
+        let t = nt.script.Trace.new()
+        t.began = std.perf.now_ns()
+        t.since = x.page.with({ p => p.times })
+        let slot = Option.Some(move t)
+        let _ = x.realm({ mut r => if std.mem.take(mut slot) is .Some(t) { r.trace = t } })
+    }
     let _ = h.page.with({ mut p => p.start_watch() })
 }
 
@@ -49,7 +62,21 @@ fn Browser.perf(mut b: Browser, i: u64) -> nt.proto.Answer needs { nt.script.Js,
     let ended = std.perf.now_ns()
     let profile = nt.inspect.stop_profile(h)
     let heap = nt.script.Js.heap()
-    let trace = h.realm({ mut r => std.mem.replace(mut r.trace, nt.script.Trace.new()) }) ?? nt.script.Trace.new()
+    let trace = h.realm({ mut r => r.trace.clone() }) ?? nt.script.Trace.new()
+    // The documents in frames count as parts of the page.
+    let inside: Vec<nt.proto.Stage> = []
+    let (elements, detached, boxes) = (0u32, 0u32, 0u32)
+    for x in nt.script.family(h) {
+        if x == h { continue }
+        let own = x.realm({ mut r => r.trace.clone() }) ?? nt.script.Trace.new()
+        if x.page.with({ mut p => (stages(p, own), count_elements(p.doc), p.fragments.fragments.len().to_u32()) }) is .Some(found) {
+            if inside.is_empty() { inside = found.0 } else { for k in 0..inside.len() { inside[k] = both(inside[k], found.0[k]) } }
+            elements += found.1.0
+            detached += found.1.1
+            boxes += found.2
+        }
+        trace.add(move own)
+    }
     let document = b.tabs[i].document
     if profile is .Some(x) {
         // V8 counts from when it began to start.
@@ -60,17 +87,17 @@ fn Browser.perf(mut b: Browser, i: u64) -> nt.proto.Answer needs { nt.script.Js,
     }
     let kept: Option<nt.proto.Profile> = match b.tabs[i].profile { .Some(k) => .Some(nt.proto.Profile { earlier: k.1 != document, ..k.0.clone() }), .None => .None }
     let answer = h.page.with({ mut p => tell(p, trace, kept, heap) }) ?? .Done
-    // Asking twice gives the same answer.
-    let slot = Option.Some(move trace)
-    let _ = h.realm({ mut r => if std.mem.take(mut slot) is .Some(t) { r.trace = t } })
+    if answer is .Perf { stages, elements: own, boxes: shown, slow } {
+        let all: Vec<nt.proto.Stage> = []
+        for k in 0..stages.len() { all.push(if inside.is_empty() { stages[k].clone() } else { both(stages[k], inside[k]) }) }
+        return .Perf { stages: all, elements: own + elements, boxes: shown + boxes, slow: nt.proto.Slow { heap: nt.proto.Heap { ..slow.heap }, detached: slow.detached + detached, ..slow.clone() } }
+    }
     answer
 }
 
 priv fn tell(p: nt.page.Page, trace: nt.script.Trace, profile: Option<nt.proto.Profile>, heap: nt.script.HeapStats) -> nt.proto.Answer {
-    let t = p.times
-    if trace.since is .Some(s) { t = nt.page.Times { load: after(t.load, s.load), parse: after(t.parse, s.parse), style: after(t.style, s.style), layout: after(t.layout, s.layout), paint: after(t.paint, s.paint) } }
     let (elements, detached) = count_elements(p.doc)
-    let stages: Vec<nt.proto.Stage> = [stage("load", t.load), stage("parse", t.parse), stage("style", t.style), stage("layout", t.layout), stage("paint", t.paint)]
+    let stages = stages(p, trace)
     let forced: Vec<nt.proto.ForcedLayout> = []
     for f in trace.forced {
         forced.push(nt.proto.ForcedLayout {
@@ -96,6 +123,30 @@ priv fn tell(p: nt.page.Page, trace: nt.script.Trace, profile: Option<nt.proto.P
             heap: nt.proto.Heap { used: heap.used, committed: heap.committed, external: heap.external }, collect_ms: trace.collect_ms, collect_count: trace.collect_count, longest_collect_ms: trace.longest_collect_ms, detached, profile: profile.clone(), sights: sights(p)
         }
     }
+}
+
+/// Those of Chromium's names that mean something here.
+fn measures(h: nt.script.Host) -> nt.proto.Answer needs { nt.script.Js, std.sys.Clock } {
+    let now = std.sys.Clock.now().to_f64() / 1_000_000_000.0
+    let heap = nt.script.Js.heap()
+    let since = h.realm({ mut r => (r.now_ms(), r.trace.script_ms) }) ?? (0.0, 0.0)
+    let parsed = nt.script.when_parsed(h)
+    let began = now - since.0 / 1000.0
+    let (times, nodes, boxes) = h.page.with({ mut p => (Option.Some(p.times), count_elements(p.doc).0, p.fragments.fragments.len()) }) ?? (Option.None<nt.page.Times>, 0u32, 0u64)
+    let values: Vec<(str, f64)> = [("Timestamp", now), ("Documents", nt.script.family(h).len().to_f64()), ("Frames", nt.script.family(h).len().to_f64()), ("Nodes", nodes.to_f64()), ("LayoutObjects", boxes.to_f64())]
+    if times is .Some(t) {
+        values.push(("LayoutCount", t.layout.runs.to_f64()))
+        values.push(("RecalcStyleCount", t.style.runs.to_f64()))
+        values.push(("LayoutDuration", t.layout.total_ms / 1000.0))
+        values.push(("RecalcStyleDuration", t.style.total_ms / 1000.0))
+        values.push(("ScriptDuration", since.1 / 1000.0))
+        values.push(("TaskDuration", (t.parse.total_ms + t.load.total_ms + t.style.total_ms + t.layout.total_ms + t.paint.total_ms + since.1) / 1000.0))
+    }
+    values.push(("JSHeapUsedSize", heap.used.to_f64()))
+    values.push(("JSHeapTotalSize", heap.committed.to_f64()))
+    values.push(("DomContentLoaded", if parsed > 0.0 { began + parsed / 1000.0 } else { 0.0 }))
+    values.push(("NavigationStart", began))
+    .Measures { values: [nt.proto.Measure { name: v.0.clone(), value: v.1 } for v in values] }
 }
 
 priv fn sights(p: nt.page.Page) -> Option<nt.proto.Sights> {

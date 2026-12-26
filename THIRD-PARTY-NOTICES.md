@@ -9,7 +9,7 @@
   `third_party/html5lib-tests/LICENSE`.
 - `third_party/frameworks/`: production builds of React and Vue for tests, MIT, see
   `third_party/frameworks/LICENSE.react` and `LICENSE.vue`.
-- `engine/text/unicode_data.blood` is generated from ICU 78 and the Unicode Character Database
+- `engine/text/unicode_data.blood` and `engine/text/case_data.blood` are generated from ICU 78 and the Unicode Character Database
   (Unicode License v3, https://www.unicode.org/license.txt) and from Chromium's emoji list (BSD
   3-Clause, see `third_party/blink/LICENSE`). The break tables in `engine/text/breaks.blood` and the
   cases in `engine/text/segment_cases.blood` come from Chromium's `text_break_iterator.cc`,
