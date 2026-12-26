@@ -1,6 +1,7 @@
 #include "nt_v8_internal.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <mutex>
 
@@ -159,17 +160,18 @@ Identity *identity(v8::Isolate *iso, Local<v8::Object> o) {
   auto *rt = static_cast<nt_v8_rt *>(iso->GetData(0));
   return rt->identities[size_t(v8::internal::Internals::SmiValue(at))];
 }
-void identify(nt_v8_rt *rt, Local<v8::Object> o, Identity *who) {
-  if (who && !who->at) {
-    if (rt->free_identities.empty()) {
-      who->at = uint32_t(rt->identities.size());
-      rt->identities.push_back(who);
-    } else {
-      who->at = rt->free_identities.back();
-      rt->free_identities.pop_back();
-      rt->identities[who->at] = who;
-    }
+void give_place(nt_v8_rt *rt, Identity *who) {
+  if (rt->free_identities.empty()) {
+    who->at = uint32_t(rt->identities.size());
+    rt->identities.push_back(who);
+  } else {
+    who->at = rt->free_identities.back();
+    rt->free_identities.pop_back();
+    rt->identities[who->at] = who;
   }
+}
+void identify(nt_v8_rt *rt, Local<v8::Object> o, Identity *who) {
+  if (who && !who->at) give_place(rt, who);
   o->SetInternalField(kSelf, v8::Integer::NewFromUnsigned(rt->iso, who ? who->at : 0));
 }
 
@@ -190,6 +192,13 @@ inline bool near(Local<v8::Object> o, uint32_t *out) {
   uint32_t v = I::ReadRawField<uint32_t>(v8::internal::ValueHelper::ValueAsAddress(*o), I::kJSAPIObjectWithEmbedderSlotsHeaderSize + I::kEmbedderDataSlotSize * kNode);
   *out = v >> 1;
   return !I::HasHeapObjectTag(v);  // a constructor has not given it an identity yet
+}
+// The same for a wrapper that has only just been made, as plain writes: a small integer in place of
+// V8's `undefined` is nothing that its collector has to hear of, also while it marks on another thread.
+void set_new(Local<v8::Object> o, int field, uint32_t n) {
+  using I = v8::internal::Internals;
+  auto at = v8::internal::ValueHelper::ValueAsAddress(*o) - v8::internal::kHeapObjectTag + I::kJSAPIObjectWithEmbedderSlotsHeaderSize + I::kEmbedderDataSlotSize * field;
+  __atomic_store_n(reinterpret_cast<uint32_t *>(at), n << 1, __ATOMIC_RELAXED);
 }
 void end(nt_v8_rt *rt, Wrapper *w) {
   rt->identities[w->at] = nullptr;
@@ -243,11 +252,28 @@ void join(v8::Isolate *iso, Wrapper *a, Wrapper *b) {
   link(a, x, after_b, after_b == b ? y : after_b->handle.Get(iso));
   link(b, y, after_a, after_a == a ? x : after_a->handle.Get(iso));
 }
-void leave(v8::Isolate *iso, Wrapper *a) {
-  if (a->next == a) return;
-  Local<v8::Object> x = a->handle.Get(iso);
-  link(a->prev, a->prev->handle.Get(iso), a->next, a->next->handle.Get(iso));
-  link(a, x, a, x);
+// Takes the wrappers that are marked to leave, all of one ring, out of it and makes them a ring of their own.
+// What is made together stands together, so mostly this is one piece and costs two links. Touches no wrapper
+// that stays, since a ring can be long.
+template <class F>
+void split(v8::Isolate *iso, size_t len, F at) {
+  Wrapper *first = nullptr, *last = nullptr;
+  for (size_t i = 0; i < len; i++) {
+    Wrapper *one = at(i);
+    if (!one || !one->leaves) continue;
+    Wrapper *from = one, *to = one;
+    while (from->prev->leaves && from->prev != one) from = from->prev;
+    // Else the whole ring leaves, or this is alone in it.
+    bool some_stay = !from->prev->leaves;
+    if (!some_stay) from = one;
+    while (to->next->leaves && to->next != from) to = to->next;
+    for (Wrapper *w = from; w->leaves = false, w != to;) w = w->next;
+    if (some_stay) link(from->prev, from->prev->handle.Get(iso), to->next, to->next->handle.Get(iso));
+    if (last) link(last, last->handle.Get(iso), from, from->handle.Get(iso));
+    else first = from;
+    last = to;
+  }
+  if (last && last->next != first) link(last, last->handle.Get(iso), first, first->handle.Get(iso));
 }
 Wrapper *wrapper_at(World *w, nt_v8_node n) {
   Wrapper *found = n.id < w->nodes.size() ? w->nodes[n.id] : nullptr;
@@ -324,8 +350,9 @@ Local<v8::Object> new_object(World *w, uint32_t iface) {
 }
 Wrapper *bind(World *w, Local<v8::Object> o, uint32_t iface, bool is_node, uint32_t id, uint32_t extra) {
   auto *r = new (w->rt->wrappers.take()) Wrapper{{iface, id, extra, is_node, w->rt->interfaces[iface].type, 0}, v8::Global<v8::Object>(w->rt->iso, o), w};
-  identify(w->rt, o, r);
-  if (is_node) set_near(w->rt, o, near_of(*r, w->id));
+  give_place(w->rt, r);
+  set_new(o, kSelf, r->at);
+  if (is_node) set_new(o, kNode, near_of(*r, w->id));
   r->handle.SetWeak(r, wrapper_died, v8::WeakCallbackType::kParameter);
   return r;
 }
@@ -643,28 +670,77 @@ void member_called(const v8::FunctionCallbackInfo<Value> &info) {
 
 // What scripts do most while they build a page. The host gets bare ids and texts, and no value of V8 has to
 // be kept for it, since it can't run a script here. When anything is unusual, the ordinary call follows.
-bool quick_node(World *w, Local<Value> v, uint32_t *id) {
+inline bool quick_id(const World *w, Local<v8::Object> o, uint32_t *id) {
   uint32_t n;
-  if (!v->IsObject() || !is_wrapper(v.As<v8::Object>()) || !near(v.As<v8::Object>(), &n) || n >> (kIdBits + kTypeBits) != w->id) return false;
+  if (!near(o, &n) || n >> (kIdBits + kTypeBits) != w->id) return false;
   *id = n & ((1u << kIdBits) - 1);
   return true;
 }
+inline bool quick_node(const World *w, Local<Value> v, uint32_t *id) {
+  return v->IsObject() && is_wrapper(v.As<v8::Object>()) && quick_id(w, v.As<v8::Object>(), id);
+}
+// The texts of such a call. What doesn't fit goes the ordinary way.
+struct QuickText {
+  uint32_t size = 0;
+  char at[1024];
+  bool add(v8::Isolate *iso, Local<Value> v, nt_v8_arg &a) {
+    a.kind = NT_V8_TEXT;
+    a.at = size;
+    if (v->IsInt32()) {
+      auto done = std::to_chars(at + size, at + sizeof at, v.As<v8::Int32>()->Value());
+      if (done.ec != std::errc()) return false;
+      a.len = uint32_t(done.ptr - at) - size;
+      size += a.len;
+      return true;
+    }
+    if (!v->IsString()) return false;
+    Local<v8::String> s = v.As<v8::String>();
+    size_t n = size_t(s->Length()), room = sizeof at - size;
+    if (n + 8 > room) return false;
+    if (s->IsOneByte() && add_ascii(iso, s, n)) a.len = uint32_t(n);
+    else if (n * 3 > room) return false;
+    else a.len = uint32_t(s->WriteUtf8(iso, at + size, room, v8::String::WriteFlags::kReplaceInvalidUtf8));
+    size += a.len;
+    return true;
+  }
+
+ private:
+  // Eight at a time: nearly all names and texts are short and plain.
+  bool add_ascii(v8::Isolate *iso, Local<v8::String> s, size_t n) {
+    v8::String::ValueView view(iso, s);
+    if (!view.is_one_byte()) return false;
+    const uint8_t *from = view.data8();
+    char *to = at + size;
+    uint64_t all = 0, eight;
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+      memcpy(&eight, from + i, 8);
+      memcpy(to + i, &eight, 8);
+      all |= eight;
+    }
+    for (; i < n; i++) {
+      to[i] = char(from[i]);
+      all |= from[i];
+    }
+    return !(all & 0x8080808080808080);
+  }
+};
 bool quick_answer(const Method &m, const v8::FunctionCallbackInfo<Value> &info) {
   nt_v8_rt *rt = m.rt;
   World *w = calling_world(rt);
   if (!w || w->id >= kNoWorld || uint32_t(info.Length()) < m.required) return false;
   nt_v8_call call{rt, rt->user, w->group->page, w->id, m.op | NT_V8_QUICK, {}};
-  if (!quick_node(w, info.This(), &call.self.at)) return false;
+  // V8 has checked that the receiver is an object of ours.
+  if (!quick_id(w, info.This(), &call.self.at)) return false;
   nt_v8_arg args[2] = {};
-  Text text;
+  QuickText text;
   size_t argc = m.args.size();
   if (argc > 2) return false;
   for (size_t i = 0; i < argc; i++) {
     Local<Value> v = info[int(i)];
     switch (m.args[i]) {
       case 'S': case 'E':
-        if (!v->IsString()) return false;
-        text.add(rt->iso, v.As<v8::String>(), args[i]);
+        if (!text.add(rt->iso, v, args[i])) return false;
         break;
       case 'N':
         if (!quick_node(w, v, &args[i].at)) return false;
@@ -679,7 +755,7 @@ bool quick_answer(const Method &m, const v8::FunctionCallbackInfo<Value> &info) 
   rt->quick = w;
   rt->changed = 0;
   rt->loan = {};
-  bool whole = rt->host(&call, args, argc, text.data(), text.size());
+  bool whole = rt->host(&call, args, argc, reinterpret_cast<const uint8_t *>(text.at), text.size);
   rt->quick = nullptr;
   if (!whole) { stop_broken(w); return true; }
   switch (rt->changed & ~uint32_t(NT_V8_MORE)) {
@@ -700,7 +776,7 @@ bool quick_answer(const Method &m, const v8::FunctionCallbackInfo<Value> &info) 
     // It can run scripts, whose own answers don't concern this call.
     v8::HandleScope hs(rt->iso);
     v8::ReturnValue<Value> rv = info.GetReturnValue();
-    call_host(w, nullptr, NT_V8_QUICK, v8::Undefined(rt->iso), &rv, {}, 0, nullptr, 0, text);
+    call_host(w, nullptr, NT_V8_QUICK, v8::Undefined(rt->iso), &rv, {}, 0, nullptr, 0, Text());
   }
   return true;
 }
@@ -2106,16 +2182,14 @@ void nt_v8_tree_left(nt_v8_rt *rt, int64_t group, const nt_v8_node *nodes, size_
   if (!g) return;
   Enter e(rt);
   for (World *w : g->worlds) {
-    Wrapper *to = wrapper_at(w, top);
-    if (to) { v8::HandleScope hs(rt->iso); leave(rt->iso, to); }
-    for (size_t i = 0; i < len; i++) {
-      Wrapper *n = wrapper_at(w, nodes[i]);
-      if (!n || n == to) continue;
-      v8::HandleScope hs(rt->iso);
-      leave(rt->iso, n);
-      if (!to) to = wrap_alone(w, top, top_iface);
-      if (to) join(rt->iso, to, n);
-    }
+    Wrapper *of = nullptr;
+    for (size_t i = 0; i < len; i++)
+      if (Wrapper *n = wrapper_at(w, nodes[i])) (of = n)->leaves = true;
+    if (!of) continue;
+    v8::HandleScope hs(rt->iso);
+    split(rt->iso, len, [&](size_t i) { return wrapper_at(w, nodes[i]); });
+    if (wrapper_at(w, top)) continue;
+    if (Wrapper *to = wrap_alone(w, top, top_iface)) join(rt->iso, to, of);
   }
 }
 size_t nt_v8_take_dead_nodes(nt_v8_rt *rt, uint32_t group, nt_v8_node *o, size_t cap) {

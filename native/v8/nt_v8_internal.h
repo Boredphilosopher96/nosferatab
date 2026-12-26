@@ -41,6 +41,7 @@ struct Wrapper : Identity {
   World *world;
   // Its neighbors in the ring of its tree. The wrapper's own field holds `next` too, for V8 to follow.
   Wrapper *next = this, *prev = this;
+  bool leaves = false;  // while a tree splits, see split
 };
 // Memory for wrappers, in blocks that are used again but not returned before the runtime ends. A page
 // can make and drop them by the hundred thousand.
