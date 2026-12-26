@@ -217,7 +217,14 @@ pub fn selection_changed(h: Host, node: nt.base.NodeRef) {
 priv fn queue_event(h: Host, node: nt.base.NodeRef, name: view str) {
     let atom = find_name(h, name)
     let heard = h.realm({ mut r => r.events.is_heard(atom) })
-    if heard == .Some(true) { queue(h, .Page { task: .Dispatch { target: node, name: atom, bubbles: true, cancelable: false } }) }
+    if heard != .Some(true) { return }
+    // A `selectionchange` that waits tells of this change, too.
+    let waits = h.page.with() { mut p =>
+        for t in p.later { if t is .Dispatch { target, name: other, .. } && target == node && other == atom { return true } }
+        false
+    }
+    let is_last = h.realm({ mut r => r.jobs.back() is .Some(.Page { task: .Dispatch { target, name: other, .. } }) && target == node && other == atom })
+    if waits != .Some(true) && is_last != .Some(true) { queue(h, .Page { task: .Dispatch { target: node, name: atom, bubbles: true, cancelable: false } }) }
 }
 
 /// Fires `change` if the user changed the field since it got focus or since the last `change`.
@@ -271,13 +278,13 @@ priv fn edit_field(h: Host, node: nt.base.NodeRef, e: Edit, text: view str) need
     let data = if e is .Insert | .Paste { Option.Some(text) } else { Option<view str>.None }
     if fire_input(h, node, "beforeinput", kind, data, true) { return }
     let done = h.page.with() { mut p =>
-        let .Some(n) = p.connected(node) else { return (false, false) }
-        if is_read_only(p, n) || !p.is_text_field(n) { return (false, false) }
+        let .Some(n) = p.connected(node) else { return (false, false, "", false) }
+        if is_read_only(p, n) || !p.is_text_field(n) { return (false, false, "", false) }
         let value = p.value_of(n)
         let before = p.selection_of(n)
         let new = match e {
             .Cut => ""
-            .Insert | .Paste => if p.doc.input_type(n) == .Some(.Number) { number_part(text) } else { text.to_owned() }
+            .Insert | .Paste => if p.doc.input_type(n) == .Some(.Number) { number_part(p.doc.shown_text(n), before, text) } else { text.to_owned() }
             .Break | .Line => if p.is_html(n, nt.base.names.TEXTAREA) { "\n" } else { "" }
             .Delete { way, reach } => {
                 if before.from == before.to {
@@ -297,25 +304,91 @@ priv fn edit_field(h: Host, node: nt.base.NodeRef, e: Edit, text: view str) need
             p.input.edited_from = value
         }
         p.input.column = .None
-        (changed, p.selection_of(n) != before)
+        // The event tells what the field really took.
+        let after = p.selection_of(n)
+        let shown = p.doc.shown_text(n)
+        let end = shown.floor_char_boundary(std.num.min(after.to.to_u64(), shown.len()))
+        let start = shown.floor_char_boundary(std.num.min(before.from.to_u64(), end))
+        (changed, after != before, if data.is_some() { shown[start..end].clone() } else { "" }, p.is_html(n, nt.base.names.TEXTAREA))
     }
-    let (changed, moved) = done ?? (false, false)
-    // The event tells what a line really took.
-    let one_line = e is .Paste && text.contains("\n") && h.page.with({ mut p => p.is_html(node.node, nt.base.names.INPUT) }) == .Some(true)
-    if changed && one_line { let _ = fire_input(h, node, "input", kind, .Some(nt.dom.one_kind_of_newline(text).replace("\n", " ")), false) }
-    else if changed { let _ = fire_input(h, node, "input", kind, data, false) }
+    let (changed, moved, taken, is_area) = done ?? (false, false, "", false)
+    if changed && e is .Insert && is_area && taken.contains("\n") { tell_lines(h, node, taken) }
+    else if changed { let _ = fire_input(h, node, "input", kind, if data.is_some() { Option.Some(taken) } else { Option<view str>.None }, false) }
     if moved { selection_changed(h, node) }
+}
+
+/// Lines that went into a `textarea` in one go come with an `input` event for each piece, once all of
+/// them are in.
+priv fn tell_lines(h: Host, node: nt.base.NodeRef, text: view str) needs { Js } {
+    if text == "\n" {
+        let _ = fire_input(h, node, "input", "insertLineBreak", .None, false)
+        return
+    }
+    let first = true
+    let all: str = text.to_owned()
+    let lines: Vec<str> = [x.clone() for x in all.split("\n")]
+    for line in lines {
+        if !first { let _ = fire_input(h, node, "input", "insertText", .None, false) }
+        first = false
+        if !line.is_empty() { let _ = fire_input(h, node, "input", "insertText", .Some(line), false) }
+    }
 }
 
 priv fn is_read_only(p: nt.page.Page, n: nt.base.NodeId) -> bool { p.doc.attr(n, nt.base.names.READONLY).is_some() }
 
-/// The characters that a number can have. The others can't be typed into a number field.
-priv fn number_part(text: view str) -> str {
+/// What a number field takes of a text that goes in place of the selection. After Blink's
+/// NumberInputType::HandleBeforeTextInsertedEvent, whose rules these are for each character in turn.
+priv fn number_part(shown: view str, over: nt.dom.Selection, text: view str) -> str {
+    let end = shown.floor_char_boundary(std.num.min(over.to.to_u64(), shown.len()))
+    let start = shown.floor_char_boundary(std.num.min(over.from.to_u64(), end))
+    let after = NumberMarks.of(shown[end..])
+    let before = NumberMarks.of(shown[..start])
     let out = ""
     for c in text.chars() {
-        if c >= '0' && c <= '9' || c == '+' || c == '-' || c == '.' || c == 'e' || c == 'E' { out.push_char(c) }
+        let exponent = before.exponent || after.exponent
+        let fits = match c {
+            x if x >= '0' && x <= '9' => !after.begins_signed
+            '.' => !before.point && !after.point && !before.exponent && !after.begins_signed
+            'e' | 'E' => !exponent && !after.point
+            '+' | '-' => !after.begins_signed && before.signs + after.signs < 2
+                && (!exponent || before.last == 'e' || before.last == 'E' || before.last == ' ' && c == '-')
+            _ => false
+        }
+        if !fits { continue }
+        out.push_char(c)
+        add_mark(mut before, c)
     }
     out
+}
+
+/// What decides whether a number can go on: the text on one side of the caret.
+@derive(Copy)
+priv struct NumberMarks {
+    point: bool
+    exponent: bool
+    signs: u64
+    begins_signed: bool
+    /// A space if there is nothing.
+    last: u32
+}
+
+priv fn NumberMarks.of(text: view str) -> NumberMarks {
+    let out = NumberMarks { point: false, exponent: false, signs: 0, begins_signed: false, last: ' ' }
+    for c in text.chars() { add_mark(mut out, c) }
+    out
+}
+
+priv fn add_mark(mut m: NumberMarks, c: u32) {
+    match c {
+        '.' => m.point = true
+        'e' | 'E' => m.exponent = true
+        '+' | '-' => {
+            if m.last == ' ' { m.begins_signed = true }
+            m.signs += 1
+        }
+        _ => {}
+    }
+    m.last = c
 }
 
 /// Moves the caret of a field, or with `extend` the loose end of its selection.
@@ -371,14 +444,25 @@ pub fn select_all(h: Host, node: nt.base.NodeRef) -> bool {
     changed == .Some(true)
 }
 
+/// Selects all of the page.
+priv fn select_page(h: Host) -> bool needs { Js, nt.text.Shaper } {
+    let body = h.page.with({ mut p => if body_of(p.doc) is .Some(b) && !p.doc.node(b).first.is_none() { p.doc.handle(b) } else { no_node() } }) ?? no_node()
+    if body.node.is_none() || fire(h, as_target(body), EVENT, find_name(h, "selectstart"), TRAVELS) { return true }
+    let _ = h.page.with({ mut p => if p.connected(body) is .Some(b) { select_all_in(mut p, h, b) } })
+    true
+}
+
 /// What a key does to the text it is pressed in. Answers whether that uses the key up.
 priv fn editing_key(h: Host, k: Key) -> bool needs { Js, nt.text.Shaper } {
     if k.modifiers & (CTRL | META) != 0 && k.key.len() == 1 && k.key != "a" && k.key != "A" { return shortcut(h, k) }
     let (node, place) = typing_place(h)
-    if place == .Nowhere { return slide(h, k) }
+    if place == .Nowhere { return slide(h, k) || k.modifiers & (CTRL | META) != 0 && (k.key == "a" || k.key == "A") && select_page(h) }
+    if k.key == "Escape" { return place == .Field && clear_search(h, node) }
     let shift = k.modifiers & SHIFT != 0
     let reach = if k.modifiers & META != 0 { Reach.Line } else if k.modifiers & (ALT | CTRL) != 0 { Reach.Word } else { Reach.Character }
     if k.modifiers & (CTRL | META) != 0 && (k.key == "a" || k.key == "A") {
+        let is_empty = place == .Field && h.page.with({ mut p => p.connected(node) is .Some(n) && p.doc.shown_text(n).is_empty() }) == .Some(true)
+        if is_empty || fire(h, as_target(node), EVENT, find_name(h, "selectstart"), TRAVELS) { return true }
         if place == .Field { let _ = select_all(h, node) } else { let _ = h.page.with({ mut p => select_all_in(mut p, h, node.node) }) }
         return true
     }
@@ -415,7 +499,7 @@ priv fn editing_key(h: Host, k: Key) -> bool needs { Js, nt.text.Shaper } {
         // The arrows change a number instead.
         let spins = h.page.with({ mut p => p.doc.input_type(node.node) == .Some(.Number) })
         if spins == .Some(true) {
-            if !shift && k.modifiers & (CTRL | ALT | META) == 0 { step_number(h, node, if s.0 == .Up { 1 } else { -1 }) }
+            step_number(h, node, if s.0 == .Up { 1 } else { -1 })
             return true
         }
     }
@@ -429,16 +513,40 @@ priv fn step_number(h: Host, node: nt.base.NodeRef, count: i64) needs { Js } {
         let .Some(n) = p.connected(node) else { return Option.None }
         if is_read_only(p, n) || p.is_disabled(n) { return Option.None }
         let r = p.doc.number_range(n)
-        let from = nt.dom.parse_number(p.value_of(n)) ?? 0.0
-        // An empty field outside of its limits first goes to the nearer one.
-        let to = if count > 0 && from < r.min { Option.Some(r.min) } else if count < 0 && from > r.max { Option.Some(r.max) } else { r.stepped(from, count, 1.0) }
-        match to { .Some(x) => .Some(nt.dom.decimal(x)), .None => .None }
+        let value = p.value_of(n)
+        if p.input.edited != node {
+            p.input.edited = node
+            p.input.edited_from = value.clone()
+        }
+        let from = nt.dom.parse_number(value) ?? 0.0
+        // Outside of its limits it first goes to the nearer one, without asking. So does an empty field,
+        // which counts as 0 already when a listener looks at it.
+        let limit: Option<f64> = if count > 0 && from < r.min { Option.Some(r.min) } else if count < 0 && from > r.max { Option.Some(r.max) } else { Option.None }
+        if value.is_empty() && limit.is_none() { p.set_value(n, "0") }
+        let .Some(to) = (if limit.is_some() { limit } else { r.stepped(from, count, 1.0) }) else { return Option.None }
+        Option.Some((nt.dom.decimal(to), limit.is_some()))
     }
-    let .Some(.Some(text)) = next else { return }
-    if fire_input(h, node, "beforeinput", "insertText", .Some(text), true) { return }
+    let .Some(.Some(found)) = next else { return }
+    let (text, silent) = found
+    if !silent && fire_input(h, node, "beforeinput", "insertText", .Some(text), true) { return }
     let _ = h.page.with({ mut p => if p.connected(node) is .Some(n) { p.set_value(n, text) } })
-    fire_change(h, node, true)
+    let _ = fire(h, as_target(node), EVENT, nt.base.names.INPUT, Init { bubbles: true, composed: true })
+    commit_edit(h, node)
     queue_event(h, node, "selectionchange")
+}
+
+/// Escape empties a search field. SearchInputType::HandleKeydownEvent.
+priv fn clear_search(h: Host, node: nt.base.NodeRef) -> bool needs { Js } {
+    let cleared = h.page.with() { mut p =>
+        let .Some(n) = p.connected(node) else { return false }
+        if p.doc.input_type(n) != .Some(.Search) || p.is_disabled(n) || is_read_only(p, n) || p.doc.shown_text(n).is_empty() { return false }
+        p.set_value(n, "")
+        true
+    }
+    if cleared != .Some(true) { return false }
+    let _ = fire(h, as_target(node), EVENT, nt.base.names.INPUT, Init { bubbles: true, composed: true })
+    let _ = fire(h, as_target(node), EVENT, find_name(h, "search"), Init { bubbles: true })
+    true
 }
 
 /// Keys on a slider. RangeInputType::HandleKeydownEvent.
