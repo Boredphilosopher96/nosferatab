@@ -1,0 +1,421 @@
+/// The text of a part of the page as the caret goes through it, and the way between places in it and
+/// places in the tree. An editable region then works like a text area: a newline stands between two
+/// paragraphs and for each `br`, and U+FFFC for each picture, control and part that can't be edited.
+///
+/// Blink walks the tree for each question, in core/editing/visible_units.cc and visible_position.cc.
+/// One pass that answers all of them is simpler, and as fast for the size of real paragraphs.
+namespace nt.page
+
+@derive(Copy, Eq, Show)
+pub enum StretchKind {
+    /// Characters of a text node.
+    Text
+    Break
+    /// One thing that the caret goes past in one step. The second can't be edited.
+    Thing
+    Island
+    /// Where a paragraph ends because a block begins or ends. Belongs to no node.
+    Edge
+    /// Something that takes up a line but no place in the text: the `br` that keeps an empty paragraph
+    /// open, or an empty block.
+    Filler
+}
+
+/// `from..from + len` of a text node's bytes are at `at` in the visible text.
+@derive(Copy, Eq, Show)
+pub struct Stretch { pub kind: StretchKind, pub node: nt.base.NodeId, pub at: u32, pub from: u32, pub len: u32 }
+
+pub struct VisibleText {
+    pub text: str
+    pub parts: Vec<Stretch>
+    pub root: nt.base.NodeId
+}
+
+/// U+FFFC in UTF-8.
+const THING_LEN: u32 = 3
+
+priv enum Flow { Inline, Block, Thing, Skip }
+
+priv fn flow_of(p: Page, n: nt.base.NodeId, root: nt.base.NodeId) -> Flow {
+    if n == root { return .Block }
+    let id = p.styles.of(n)
+    let node = p.doc.node(n)
+    if node.ns == .Html && is_one_of(node.name, [nt.base.names.IMG, nt.base.names.INPUT, nt.base.names.BUTTON, nt.base.names.SELECT, nt.base.names.TEXTAREA, nt.base.names.VIDEO, nt.base.names.CANVAS, nt.base.names.IFRAME, nt.base.names.AUDIO, nt.base.names.OBJECT, nt.base.names.HR]) {
+        return if p.styles.box_of(id).display == .None { .Skip } else { .Thing }
+    }
+    if node.ns != .Html { return .Thing }
+    match p.styles.box_of(id).display {
+        .None => .Skip
+        .Inline | .Contents | .InlineBlock | .InlineFlex | .InlineGrid | .InlineTable => .Inline
+        _ => .Block
+    }
+}
+
+/// Whether an element starts a paragraph of its own.
+pub fn Page.is_block(p: Page, n: nt.base.NodeId) -> bool {
+    p.doc.kind(n) == .Element && !(p.styles.box_of(p.styles.of(n)).display is .None | .Inline | .Contents | .InlineBlock | .InlineFlex | .InlineGrid | .InlineTable)
+}
+
+/// The editing host around a node, or none where nothing can be edited.
+pub fn Page.host_around(p: Page, n: nt.base.NodeId) -> nt.base.NodeId {
+    let found = nt.base.NodeId.none()
+    let at = n
+    while !at.is_none() {
+        if p.doc.attr(at, nt.base.names.CONTENTEDITABLE) is .Some(v) {
+            if v.eq_ignore_ascii_case("false") { return found }
+            if v.is_empty() || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("plaintext-only") { found = at }
+        }
+        at = p.doc.node(at).parent
+    }
+    found
+}
+
+pub fn Page.is_plain_host(p: Page, host: nt.base.NodeId) -> bool {
+    p.doc.attr(host, nt.base.names.CONTENTEDITABLE) is .Some(v) && v.eq_ignore_ascii_case("plaintext-only")
+}
+
+/// The nearest block at or around a node, inside `root` or `root` itself.
+pub fn Page.block_around(p: Page, n: nt.base.NodeId, root: nt.base.NodeId) -> nt.base.NodeId {
+    let at = n
+    while at != root && !p.doc.node(at).parent.is_none() && !p.is_block(at) { at = p.doc.node(at).parent }
+    at
+}
+
+@derive(Copy, Eq)
+pub enum Spaces { Collapse, KeepBreaks, Keep }
+
+pub fn Page.spaces_in(p: Page, n: nt.base.NodeId) -> Spaces {
+    let at = if p.doc.kind(n) == .Text { p.doc.node(n).parent } else { n }
+    match p.styles.text_of(p.styles.of(at)).white_space {
+        .Normal | .NoWrap => .Collapse
+        .PreLine | .PreLineNoWrap => .KeepBreaks
+        _ => .Keep
+    }
+}
+
+priv struct Walk {
+    out: VisibleText
+    /// Something of the paragraph is there, so that the next block starts another one.
+    open: bool
+    /// A space that shows once something follows it in the line, by its text node and byte. It swallows
+    /// the next ones.
+    space: Option<(nt.base.NodeId, u32)>
+    edge: bool
+}
+
+priv fn Walk.at(w: Walk) -> u32 { w.out.text.len().to_u32() }
+
+priv fn Walk.add(mut w: Walk, kind: StretchKind, node: nt.base.NodeId, from: u32, len: u32) { w.out.parts.push(Stretch { kind, node, at: w.at(), from, len }) }
+
+/// Appends bytes `from..` of a text node.
+priv fn Walk.put(mut w: Walk, n: nt.base.NodeId, from: u32, text: view str) {
+    let last = w.out.parts.len()
+    if last > 0 && w.out.parts[last - 1].kind == .Text && w.out.parts[last - 1].node == n && w.out.parts[last - 1].from + w.out.parts[last - 1].len == from { w.out.parts[last - 1].len += text.len().to_u32() }
+    else { w.add(.Text, n, from, text.len().to_u32()) }
+    w.out.text.push(text)
+}
+
+/// Before anything visible.
+priv fn Walk.start(mut w: Walk) {
+    if w.edge {
+        w.add(.Edge, nt.base.NodeId.none(), 0, 1)
+        w.out.text.push("\n")
+    }
+    if w.space is .Some(s) { w.put(s.0, s.1, " ") }
+    w.space = .None
+    w.edge = false
+    w.open = true
+}
+
+/// A block begins or ends here.
+priv fn Walk.turn(mut w: Walk) {
+    w.space = .None
+    if w.open {
+        w.edge = true
+        w.open = false
+    }
+}
+
+priv fn is_all_space(text: view str) -> bool {
+    for i in 0..text.len() { if !is_space(text.byte(i)) { return false } }
+    true
+}
+
+priv fn is_space(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' || b == '\r' || b == 0x0c }
+
+priv fn Walk.read(mut w: Walk, n: nt.base.NodeId, text: view str, spaces: Spaces) {
+    let i: u64 = 0
+    while i < text.len() {
+        let from = i
+        if spaces == .Keep { i = text.len() }
+        else if spaces == .KeepBreaks && text.byte(i) == '\n' {
+            w.space = .None
+            i += 1
+        } else if is_space(text.byte(i)) {
+            i += 1
+            // Not at the start of a line.
+            if w.open && w.space.is_none() && !w.out.text.ends_with("\n") { w.space = Option.Some((n, from.to_u32())) }
+            continue
+        } else { while i < text.len() && !is_space(text.byte(i)) { i += 1 } }
+        w.start()
+        w.put(n, from.to_u32(), text[from..i])
+    }
+}
+
+priv fn beside(d: nt.dom.Doc, n: nt.base.NodeId, on: bool) -> nt.base.NodeId { if on { d.node(n).next } else { d.node(n).prev } }
+
+/// Whether nothing visible follows a node in its paragraph, or with `on` false comes before it. A `br`
+/// that nothing follows makes no line of its own. `at_break` is the answer when a `br` comes next.
+priv fn ends_line(p: Page, node: nt.base.NodeId, root: nt.base.NodeId, on: bool, at_break: bool) -> bool {
+    let at = node
+    loop {
+        while beside(p.doc, at, on).is_none() {
+            at = p.doc.node(at).parent
+            if at.is_none() || at == root || p.is_block(at) { return true }
+        }
+        at = beside(p.doc, at, on)
+        loop {
+            if p.doc.kind(at) == .Text {
+                let keeps = p.spaces_in(at) != .Collapse
+                let text = p.doc.text(at)
+                if !text.is_empty() && (keeps || !is_all_space(text)) { return false }
+                break
+            }
+            if p.doc.kind(at) != .Element { break }
+            match flow_of(p, at, root) {
+                .Skip => { break }
+                .Block => { return true }
+                .Thing => { return false }
+                .Inline => if p.is_html(at, nt.base.names.BR) { return at_break }
+            }
+            if p.doc.node(at).first.is_none() { break }
+            at = if on { p.doc.node(at).first } else { p.doc.node(at).last }
+        }
+    }
+}
+
+/// Reads what is visible in `root`. Styles must be up to date.
+pub fn Page.visible_text(p: Page, root: nt.base.NodeId) -> VisibleText {
+    let w = Walk { out: VisibleText { text: "", parts: [], root }, open: false, space: .None, edge: false }
+    if root.is_none() { return w.out }
+    let editable = !p.host_around(root).is_none()
+    let at = p.doc.node(root).first
+    while !at.is_none() {
+        let down = false
+        match p.doc.kind(at) {
+            .Text => w.read(at, p.doc.text(at), p.spaces_in(at))
+            .Element => match flow_of(p, at, root) {
+                .Skip => {}
+                .Thing => {
+                    let is_block = p.is_block(at)
+                    if is_block { w.turn() }
+                    w.start()
+                    w.add(.Thing, at, 0, THING_LEN)
+                    w.out.text.push("\u{fffc}")
+                    if is_block { w.turn() }
+                }
+                _ if editable && p.doc.attr(at, nt.base.names.CONTENTEDITABLE) is .Some(v) && v.eq_ignore_ascii_case("false") => {
+                    let is_block = p.is_block(at)
+                    if is_block { w.turn() }
+                    w.start()
+                    w.add(.Island, at, 0, THING_LEN)
+                    w.out.text.push("\u{fffc}")
+                    if is_block { w.turn() }
+                }
+                .Block => {
+                    w.turn()
+                    down = !p.doc.node(at).first.is_none()
+                    // An empty block with a height has a line for the caret.
+                    if !down && editable && p.first_fragment(at) is .Some(f) && p.fragments.fragments[f.raw.to_u64()].rect.h.to_f64() > 0.0 {
+                        w.start()
+                        w.add(.Filler, at, 0, 0)
+                        w.turn()
+                    }
+                }
+                .Inline => {
+                    if p.is_html(at, nt.base.names.BR) {
+                        w.space = .None
+                        let was_open = w.open
+                        let last = ends_line(p, at, root, true, false)
+                        w.start()
+                        let fills = last && (!was_open || w.out.text.ends_with("\n"))
+                        if last { if fills { w.add(.Filler, at, 0, 0) } }
+                        else {
+                            w.add(.Break, at, 0, 1)
+                            w.out.text.push("\n")
+                        }
+                    } else { down = !p.doc.node(at).first.is_none() }
+                }
+            }
+            _ => {}
+        }
+        if down {
+            at = p.doc.node(at).first
+            continue
+        }
+        while !at.is_none() && at != root && p.doc.node(at).next.is_none() {
+            at = p.doc.node(at).parent
+            if at != root && p.is_block(at) { w.turn() }
+        }
+        at = if at.is_none() || at == root { nt.base.NodeId.none() } else { p.doc.node(at).next }
+    }
+    w.out
+}
+
+/// Which side a place between two parts belongs to.
+@derive(Copy, Eq)
+pub enum Lean { Before, After }
+
+/// The row of the part that holds the character at `at`, or the one that ends there.
+priv fn VisibleText.part_at(v: VisibleText, at: u32, side: Lean) -> Option<u64> {
+    // The first part that starts past it.
+    let low: u64 = 0
+    let high = v.parts.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if v.parts[middle].at <= at { low = middle + 1 } else { high = middle }
+    }
+    if low == 0 { return if v.parts.is_empty() { .None } else { .Some(0u64) } }
+    let i = low - 1
+    // Fillers have no length, so several parts can start here. The last is the one that goes on.
+    if side == .Before { while i > 0 && v.parts[i].at == at && v.parts[i].kind != .Filler { i -= 1 } }
+    .Some(i)
+}
+
+priv fn beside_part(d: nt.dom.Doc, n: nt.base.NodeId, after: u32) -> nt.dom.Point { nt.dom.Point { node: d.node(n).parent, offset: d.child_index(n) + after } }
+
+/// The place in the tree. On the side `Before` it stays with what comes before it in the same line,
+/// which is where Blink puts a caret, and `After` with what follows.
+pub fn Page.text_point(p: Page, v: VisibleText, at: u32, side: Lean) -> nt.dom.Point {
+    let end = std.num.min(at, v.text.len().to_u32())
+    let .Some(i) = v.part_at(end, side) else { return nt.dom.Point { node: v.root, offset: 0 } }
+    let part = v.parts[i]
+    // At the start of a line there is nothing to stay with.
+    let starts = part.kind is .Edge | .Break && part.at + part.len == end || part.kind == .Island && part.at + part.len == end
+    if starts && i + 1 < v.parts.len() {
+        part = v.parts[i + 1]
+        if part.kind == .Edge { part = v.parts[i] }
+    }
+    // Two texts meet here, and the later one was asked for.
+    if side == .After && part.at + part.len == end && i + 1 < v.parts.len() && v.parts[i + 1].at == end && v.parts[i + 1].kind != .Edge { part = v.parts[i + 1] }
+    match part.kind {
+        .Text => {
+            let byte = part.from + std.num.min(end.saturating_sub(part.at), part.len)
+            nt.dom.Point { node: part.node, offset: units_before(p.doc.text(part.node), byte) }
+        }
+        .Filler => if p.is_html(part.node, nt.base.names.BR) { beside_part(p.doc, part.node, 0) } else { nt.dom.Point { node: part.node, offset: 0 } }
+        .Edge => {
+            // Between two things that are blocks.
+            if i > 0 { let q = v.parts[i - 1]; if !q.node.is_none() { return beside_part(p.doc, q.node, 1) } }
+            nt.dom.Point { node: v.root, offset: 0 }
+        }
+        _ => beside_part(p.doc, part.node, if part.at + part.len <= end { 1 } else { 0 })
+    }
+}
+
+/// UTF-16 units before a byte.
+priv fn units_before(text: view str, byte: u32) -> u32 {
+    if std.text.is_ascii(text) { return std.num.min(byte, text.len().to_u32()) }
+    let n: u32 = 0
+    for i in 0..std.num.min(byte.to_u64(), text.len()) {
+        let b = text.byte(i)
+        if b & 0xc0 != 0x80 { n += if b >= 0xf0 { 2 } else { 1 } }
+    }
+    n
+}
+
+/// Where a place of the tree is in the visible text. One that isn't visible goes to the next visible
+/// one of its paragraph, or else to the last.
+pub fn Page.offset_in(p: Page, v: VisibleText, point: nt.dom.Point) -> u32 {
+    let d = p.doc
+    let in_text = d.kind(point.node) == .Text
+    let byte = if in_text { byte_at(d.text(point.node), point.offset) } else { 0 }
+    // The first part that is not wholly before the point.
+    let low: u64 = 0
+    let high = v.parts.len()
+    // Edges have no node. They go with the part behind them.
+    while low < high {
+        let middle = (low + high) / 2
+        let k = middle
+        while k < high && v.parts[k].kind == .Edge { k += 1 }
+        let is_before = k < high && {
+            let q = v.parts[k]
+            if in_text && q.node == point.node && q.kind == .Text { q.from + q.len < byte }
+            else if q.kind == .Text { d.compare_points(nt.dom.Point { node: q.node, offset: 0 }, point) == .Some(-1) }
+            else if q.kind == .Filler && !p.is_html(q.node, nt.base.names.BR) { d.compare_points(nt.dom.Point { node: q.node, offset: 0 }, point) == .Some(-1) }
+            else { d.compare_points(beside_part(d, q.node, 0), point) == .Some(-1) }
+        }
+        if is_before { low = k + 1 } else { high = middle }
+    }
+    while low < v.parts.len() && v.parts[low].kind == .Edge { low += 1 }
+    let before = low
+    while before > 0 && v.parts[before - 1].kind == .Edge { before -= 1 }
+    if low < v.parts.len() {
+        let q = v.parts[low]
+        if q.kind == .Text && q.node == point.node && in_text && byte >= q.from { return q.at + byte - q.from }
+        if before == low || before == 0 { return q.at }
+        // Between two paragraphs it belongs to the second, unless it is inside of the first.
+        let block = p.block_around(point.node, v.root)
+        if d.is_within(q.node, block) || !d.is_within(v.parts[before - 1].node, block) { return q.at }
+    }
+    if before == 0 { 0 } else { v.parts[before - 1].at + v.parts[before - 1].len }
+}
+
+/// Whether a node begins its line, or ends it. Spaces there don't show.
+pub fn Page.starts_line(p: Page, n: nt.base.NodeId, root: nt.base.NodeId) -> bool { ends_line(p, n, root, false, true) }
+pub fn Page.ends_line_at(p: Page, n: nt.base.NodeId, root: nt.base.NodeId) -> bool { ends_line(p, n, root, true, !p.is_html(n, nt.base.names.BR)) }
+
+/// The same for a place.
+pub fn Page.starts_line_at(p: Page, at: nt.dom.Point, root: nt.base.NodeId) -> bool {
+    if p.doc.kind(at.node) == .Text {
+        let text = p.doc.text(at.node)
+        let before = text[0..byte_at(text, at.offset).to_u64()]
+        return if p.spaces_in(at.node) == .Collapse && is_all_space(before) || before.is_empty() { p.starts_line(at.node, root) } else { p.spaces_in(at.node) != .Collapse && before.ends_with("\n") }
+    }
+    let child = p.doc.child_at(at.node, at.offset)
+    if !child.is_none() { return p.starts_line(child, root) }
+    let last = p.doc.node(at.node).last
+    if last.is_none() { at.node == root || p.is_block(at.node) || p.starts_line(at.node, root) } else { p.is_html(last, nt.base.names.BR) || shows_nothing(p, last) && p.starts_line(last, root) }
+}
+
+priv fn shows_nothing(p: Page, n: nt.base.NodeId) -> bool { p.visible_text(n).parts.is_empty() }
+
+/// Whether an element counts as one thing: a picture, a control or a line.
+pub fn Page.is_thing(p: Page, n: nt.base.NodeId) -> bool { p.doc.kind(n) == .Element && (flow_of(p, n, nt.base.NodeId.none()) is .Thing || p.is_html(n, nt.base.names.BR)) }
+
+/// The part from `from` to `to` if that is a `br`, a picture or something that can't be edited.
+pub fn Page.thing_between(p: Page, v: VisibleText, from: u32, to: u32) -> Option<Stretch> {
+    let _ = p
+    for q in v.parts { if q.at == from && q.at + q.len == to && q.kind is .Break | .Thing | .Island { return .Some(q) } }
+    .None
+}
+
+/// A part of the text as it goes to the clipboard. There is an empty line around a `p`.
+pub fn Page.plain_text(p: Page, v: VisibleText, from: u32, to: u32) -> str {
+    let out = ""
+    for i in 0..v.parts.len() {
+        let q = v.parts[i]
+        let a = std.num.max(q.at, from)
+        let b = std.num.min(q.at + q.len, to)
+        if a >= b { continue }
+        match q.kind {
+            .Text | .Break => {
+                let part = v.text[a.to_u64()..b.to_u64()].clone()
+                let plain = part.replace("\u{a0}", " ")
+                out.push(plain)
+            }
+            .Edge => {
+                out.push("\n")
+                let wide = i > 0 && is_wide(p, v.parts[i - 1].node, v.root) || i + 1 < v.parts.len() && is_wide(p, v.parts[i + 1].node, v.root)
+                if wide { out.push("\n") }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn is_wide(p: Page, n: nt.base.NodeId, root: nt.base.NodeId) -> bool {
+    let block = p.block_around(n, root)
+    is_one_of(p.doc.node(block).name, [nt.base.names.P, nt.base.names.H1, nt.base.names.H2, nt.base.names.H3, nt.base.names.H4, nt.base.names.H5, nt.base.names.H6])
+}

@@ -21,7 +21,10 @@ priv enum Edit {
     /// Puts it there in one go.
     Paste
     Cut
+    /// Enter.
     Break
+    /// Shift and Enter.
+    Line
     Delete { way: Way, reach: Reach }
 }
 
@@ -238,8 +241,11 @@ priv fn typing_place(h: Host) -> (nt.base.NodeRef, Place) {
     h.page.with() { mut p =>
         let n = p.states.focus
         if n.is_none() { return (no_node(), Place.Nowhere) }
-        let place = if p.is_text_field(n) { Place.Field } else if p.is_editing_host(n) { Place.Region } else { Place.Nowhere }
-        (p.doc.handle(n), place)
+        if p.is_text_field(n) { return (p.doc.handle(n), Place.Field) }
+        // The caret says where, and it can be in a region inside of the one with the focus.
+        let picked = picked_region(p, h)
+        let host = if picked.is_none() { p.host_around(n) } else { picked }
+        if host.is_none() { (p.doc.handle(n), Place.Nowhere) } else { (p.doc.handle(host), Place.Region) }
     } ?? (no_node(), Place.Nowhere)
 }
 
@@ -248,7 +254,7 @@ priv fn edit_kind(e: Edit) -> str {
         .Insert => "insertText"
         .Paste => "insertFromPaste"
         .Cut => "deleteByCut"
-        .Break => "insertLineBreak"
+        .Break | .Line => "insertLineBreak"
         .Delete { way, reach } => {
             let what = match reach { .Character => "Content", .Word => "Word", .Line | .Page | .All => "SoftLine" }
             "delete$what${if way == .Back { "Backward" } else { "Forward" }}"
@@ -272,7 +278,7 @@ priv fn edit_field(h: Host, node: nt.base.NodeRef, e: Edit, text: view str) need
         let new = match e {
             .Cut => ""
             .Insert | .Paste => if p.doc.input_type(n) == .Some(.Number) { number_part(text) } else { text.to_owned() }
-            .Break => if p.is_html(n, nt.base.names.TEXTAREA) { "\n" } else { "" }
+            .Break | .Line => if p.is_html(n, nt.base.names.TEXTAREA) { "\n" } else { "" }
             .Delete { way, reach } => {
                 if before.from == before.to {
                     let shown = p.doc.shown_text(n)
@@ -284,7 +290,7 @@ priv fn edit_field(h: Host, node: nt.base.NodeRef, e: Edit, text: view str) need
             }
         }
         let changes = !new.is_empty() || deletes
-        let run = match e { .Insert | .Break => nt.page.Run.Typing, .Delete { .. } => nt.page.Run.Deleting, .Paste | .Cut => nt.page.Run.Whole }
+        let run = match e { .Insert | .Break | .Line => nt.page.Run.Typing, .Delete { .. } => nt.page.Run.Deleting, .Paste | .Cut => nt.page.Run.Whole }
         let changed = changes && p.edit(n, new, run, before)
         if changed && p.input.edited != node {
             p.input.edited = node
@@ -373,7 +379,7 @@ priv fn editing_key(h: Host, k: Key) -> bool needs { Js, nt.text.Shaper } {
     let shift = k.modifiers & SHIFT != 0
     let reach = if k.modifiers & META != 0 { Reach.Line } else if k.modifiers & (ALT | CTRL) != 0 { Reach.Word } else { Reach.Character }
     if k.modifiers & (CTRL | META) != 0 && (k.key == "a" || k.key == "A") {
-        if place == .Field { let _ = select_all(h, node) } else { let _ = h.page.with({ mut p => p.input.region_selected = true }) }
+        if place == .Field { let _ = select_all(h, node) } else { let _ = h.page.with({ mut p => select_all_in(mut p, h, node.node) }) }
         return true
     }
     let deletion: Option<Way> = match k.key {
@@ -401,7 +407,8 @@ priv fn editing_key(h: Host, k: Key) -> bool needs { Js, nt.text.Shaper } {
     }
     let .Some(s) = step else { return false }
     if place == .Region {
-        note(h, "input.rich-text-caret", node)
+        let _ = h.page.with({ mut p => enter_region(mut p, h, node.node) })
+        move_in_region(h, node.node, s.0, s.1, shift)
         return true
     }
     if s.0 == .Up || s.0 == .Down {
@@ -462,7 +469,7 @@ priv fn slide(h: Host, k: Key) -> bool needs { Js } {
 }
 
 /// Types text into the focused element, as an input method does: without key events.
-pub fn insert_text(h: Host, text: view str) needs { Js } {
+pub fn insert_text(h: Host, text: view str) needs { Js, nt.text.Shaper } {
     if text.is_empty() { return }
     let (node, place) = typing_place(h)
     match place {
@@ -473,68 +480,5 @@ pub fn insert_text(h: Host, text: view str) needs { Js } {
             let known = h.page.with({ mut p => p.is_html(node.node, nt.base.names.INPUT) && !is_button(p, node.node) }) ?? false
             if known { note(h, "input.typing", node) }
         }
-    }
-}
-
-/// Edits a `contenteditable` element. There is no selection in documents yet, so the caret counts as
-/// being at the end, or everything as selected after a select-all.
-priv fn edit_region(h: Host, node: nt.base.NodeRef, e: Edit, text: view str) needs { Js } {
-    note(h, "input.rich-text-caret", node)
-    let kind = if e is .Break { "insertParagraph" } else { edit_kind(e) }
-    let data = if e is .Insert { Option.Some(text) } else { Option<view str>.None }
-    if fire_input(h, node, "beforeinput", kind, data, true) { return }
-    let changed = h.page.with() { mut p =>
-        let .Some(n) = p.connected(node) else { return false }
-        let before = p.doc.version()
-        let all = p.input.region_selected
-        p.input.region_selected = false
-        if all {
-            while !p.doc.node(n).first.is_none() { take_out_for_user(mut p, h, p.doc.node(n).first) }
-        }
-        // The last text below the element, which the caret is behind.
-        let last = nt.base.NodeId.none()
-        let home = n
-        let at = p.doc.node(n).last
-        while !at.is_none() {
-            if p.doc.kind(at) == .Text { last = at }
-            if p.doc.kind(at) == .Element { home = at }
-            at = p.doc.node(at).last
-        }
-        match e {
-            .Insert | .Paste => {
-                if !last.is_none() { p.doc.set_text(last, "${p.doc.text(last)}$text") }
-                else if (try p.doc.create_text(.Text, text.to_owned())).ok() is .Some(t) {
-                    // Text goes beside an element like `img` that ends the region. A line that holds
-                    // nothing but its `br` gets the text instead.
-                    if home != n {
-                        let line = p.doc.node(home).parent
-                        if p.is_html(home, nt.base.names.BR) { take_out_for_user(mut p, h, home) }
-                        home = line
-                    }
-                    let _ = try p.doc.append(home, t)
-                }
-            }
-            .Break => {
-                let line = p.doc.create_element(nt.base.names.DIV, .Html) ?? nt.base.NodeId.none()
-                let br = p.doc.create_element(nt.base.names.BR, .Html) ?? nt.base.NodeId.none()
-                if !line.is_none() && !br.is_none() {
-                    let _ = try p.doc.append(line, br)
-                    let _ = try p.doc.append(n, line)
-                }
-            }
-            .Cut => {}
-            .Delete { way, .. } => {
-                if way == .Back && !last.is_none() {
-                    let old = p.doc.text(last).to_owned()
-                    let to = backspace_from(old, old.len())
-                    if to == 0 { take_out_for_user(mut p, h, last) } else { p.doc.set_text(last, old[0..to].clone()) }
-                }
-            }
-        }
-        p.doc.version() != before
-    }
-    if changed == .Some(true) {
-        settle_page(h)
-        let _ = fire_input(h, node, "input", kind, data, false)
     }
 }

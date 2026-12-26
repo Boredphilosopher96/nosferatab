@@ -2015,10 +2015,13 @@ nt_v8_val nt_v8_wrap_object(nt_v8_rt *rt, uint32_t world, nt_v8_object object) {
   Local<v8::Object> o = wrap(w, object);
   return o.IsEmpty() ? nt_v8_undefined(rt) : make(rt, o);
 }
-void nt_v8_tree_joined(nt_v8_rt *rt, nt_v8_node top, nt_v8_node root, uint32_t root_iface) {
-  if (!rt->frame) nt_die("a tree moved outside of a host call");
-  v8::HandleScope hs(rt->iso);
-  for (World *w : rt->frame->world->group->worlds) {
+void nt_v8_tree_joined(nt_v8_rt *rt, int64_t group, nt_v8_node top, nt_v8_node root, uint32_t root_iface) {
+  if (group < 0 && !rt->frame) nt_die("a tree moved outside of a host call");
+  Group *g = group < 0 ? rt->frame->world->group : group_at(rt, uint32_t(group));
+  if (!g) return;
+  Enter e(rt);
+  for (World *w : g->worlds) {
+    v8::HandleScope hs(rt->iso);
     Wrapper *moved = wrapper_at(w, top);
     if (!moved) continue;
     Wrapper *to = wrapper_at(w, root);
