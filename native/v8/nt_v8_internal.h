@@ -150,6 +150,9 @@ struct Watch {
 };
 
 struct nt_v8_rt {
+  // The getter of `Event.isTrusted`, which every kind of event has as its own.
+  v8::Global<v8::FunctionTemplate> trusted;
+  int trusted_owner = -1;
   Watch watch;
   v8::Isolate *iso;
   nt_v8_host host;

@@ -183,6 +183,8 @@ NT_API size_t nt_v8_take_dead_objects(nt_v8_rt *, uint32_t group, nt_v8_object *
 NT_API nt_v8_val nt_v8_keep(nt_v8_rt *, nt_v8_val);
 NT_API nt_v8_val nt_v8_keep_on(nt_v8_rt *, nt_v8_val owner, nt_v8_val);
 NT_API int32_t nt_v8_is_alive(nt_v8_rt *, nt_v8_val);
+// Bit 0: nothing handles the promise. Bit 1: marked by `tell`, which marks it if nothing handles it.
+NT_API int32_t nt_v8_promise_state(nt_v8_rt *, nt_v8_val, int32_t tell);
 NT_API void nt_v8_drop(nt_v8_rt *, nt_v8_val);
 /* Values that are roots right now, for leak checks. */
 NT_API uint64_t nt_v8_roots(nt_v8_rt *);

@@ -646,6 +646,20 @@ void describe_failure(nt_v8_rt *rt, Local<v8::Context> cx, Local<Value> thrown, 
     f.column = uint32_t(m->GetStartColumn(cx).FromMaybe(-1) + 1);
     Local<Value> url = m->GetScriptResourceName();
     if (!url.IsEmpty() && url->IsString()) f.url = utf8(iso, url.As<v8::String>());
+    // What the page's own parts report counts for the script that called them, if any did.
+    if (f.url.empty()) {
+      Local<v8::StackTrace> now = v8::StackTrace::CurrentStackTrace(iso, 16);
+      if (now->GetFrameCount() > 0) f.line = f.column = 0;
+      for (int i = 0; i < now->GetFrameCount(); i++) {
+        Local<v8::StackFrame> frame = now->GetFrame(iso, uint32_t(i));
+        Local<v8::String> name = frame->GetScriptName();
+        if (name.IsEmpty() || name->Length() == 0) continue;
+        f.url = utf8(iso, name);
+        f.line = uint32_t(frame->GetLineNumber());
+        f.column = uint32_t(frame->GetColumn());
+        break;
+      }
+    }
     // An error object counts as thrown where it was made, as in Chromium.
     Local<v8::StackTrace> made;
     if (thrown->IsNativeError() && f.message.rfind("SyntaxError", 0) != 0) made = v8::Exception::GetStackTrace(thrown);
@@ -1042,8 +1056,26 @@ Local<v8::FunctionTemplate> template_of(nt_v8_rt *rt, size_t iface) {
     auto &[get, set] = accessors[m->name];
     f->SetClassName(literal(iso, (m->kind == NT_V8_GETTER ? "get " : "set ") + m->name));
     (m->kind == NT_V8_GETTER ? get : set) = f;
+    // `isTrusted` can't be forged: each event has it as its own, by Web IDL's [LegacyUnforgeable].
+    if (m->name == "isTrusted") { rt->trusted.Reset(iso, get); rt->trusted_owner = int(iface); continue; }
     holder->SetAccessorProperty(key, get, set);
   }
+  for (int at = int(iface); at >= 0 && !rt->trusted.IsEmpty(); at = rt->interfaces[size_t(at)].parent)
+    if (at == rt->trusted_owner) t->InstanceTemplate()->SetAccessorProperty(literal(iso, "isTrusted"), rt->trusted.Get(iso), {}, v8::DontDelete);
+  // Names that handler attributes don't find on elements, by Web IDL's [Unscopable].
+  Local<v8::ObjectTemplate> hidden;
+  for (Method *m : k.members) {
+    if (m->kind == NT_V8_SETTER) continue;  // its getter counts
+    static const char *const names[] = {"after", "append", "before", "fullscreen", "prepend", "remove", "replaceChildren", "replaceWith", "slot"};
+    if (k.name != "Element" && k.name != "Document" && k.name != "DocumentFragment" && k.name != "CharacterData" && k.name != "DocumentType") break;
+    if (std::none_of(std::begin(names), std::end(names), [&](const char *n) { return m->name == n; })) continue;
+    if (hidden.IsEmpty()) hidden = v8::ObjectTemplate::New(iso);
+    hidden->Set(literal(iso, m->name), v8::True(iso));
+  }
+  // Blink's has no prototype. This one must not find anything on it either.
+  for (const char *n : {"constructor", "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable", "toLocaleString", "toString", "valueOf"})
+    if (!hidden.IsEmpty()) hidden->Set(literal(iso, n), v8::Undefined(iso), v8::DontEnum);
+  if (!hidden.IsEmpty()) proto->Set(v8::Symbol::GetUnscopables(iso), hidden, static_cast<v8::PropertyAttribute>(v8::ReadOnly | v8::DontEnum));
   Local<Value> data = v8::Integer::NewFromUnsigned(iso, uint32_t(iface));
   if (k.traps[NT_V8_INDEX]) {
     t->InstanceTemplate()->SetHandler(v8::IndexedPropertyHandlerConfiguration(index_get, nullptr, nullptr, nullptr, index_list, data));
@@ -1805,6 +1837,17 @@ nt_v8_val nt_v8_keep_on(nt_v8_rt *rt, nt_v8_val owner, nt_v8_val v) {
   s.owner.SetWeak(&s, owner_died, v8::WeakCallbackType::kParameter);
   s.value.SetWeak();
   return r;
+}
+int32_t nt_v8_promise_state(nt_v8_rt *rt, nt_v8_val v, int32_t tell) {
+  Enter e(rt);
+  Local<Value> value = find(rt, v).As<Value>();
+  if (value.IsEmpty() || !value->IsPromise()) return 0;
+  Local<v8::Promise> p = value.As<v8::Promise>();
+  Local<v8::Context> cx;
+  if (!p->GetCreationContext(rt->iso).ToLocal(&cx)) return 0;
+  Local<v8::Private> told = v8::Private::ForApi(rt->iso, literal(rt->iso, "nt.told"));
+  if (tell && !p->HasHandler()) (void)p->SetPrivate(cx, told, v8::True(rt->iso));
+  return (p->HasHandler() ? 0 : 1) | (p->HasPrivate(cx, told).FromMaybe(false) ? 2 : 0);
 }
 int32_t nt_v8_is_alive(nt_v8_rt *rt, nt_v8_val v) { Enter e(rt); return !find(rt, v).IsEmpty(); }
 void nt_v8_drop(nt_v8_rt *rt, nt_v8_val v) { drop(rt, v); }
