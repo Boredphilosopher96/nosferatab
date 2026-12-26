@@ -8,7 +8,7 @@
 #          All that is written goes there, Rust's own files included. Delete it afterwards.
 #   plain  without Chrome's profile of its C++ code; lto  with link-time optimization (Linux only)
 #   checks stops at the first broken assumption inside V8, and knows --verify-heap. Slow, for tests of
-#          our patches. The shim needs -DV8_ENABLE_CHECKS with it.
+#          our patches. The shim needs -DV8_ENABLE_MEMORY_ACCOUNTING_CHECKS with it.
 # JOBS says how many cores to use, and is all of them by default.
 # Needs git, curl, python3 and rustup, and Xcode on a Mac.
 #
