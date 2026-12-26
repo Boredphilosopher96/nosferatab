@@ -138,7 +138,7 @@ since V8 objects can't move between isolates.
 none, a new lane, up to one for each performance core, and then the one with the fewest contexts. So ten
 agents that mostly think share one lane, and ten that open pages at once get up to eight on an M1 Max.
 Under full load we use more memory to stay fast: a lane costs 2 to 4 MB. One without contexts ends after
-100 ms, except the first. A context can't change its lane, so pages that opened one by one and then all
+a second, except the first. A context can't change its lane, so pages that opened one by one and then all
 load at the same moment still take turns.
 
 ### Who waits for the drivers?
