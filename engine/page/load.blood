@@ -175,6 +175,7 @@ priv fn step(mut p: Page) -> Progress {
     p.names = move names
     p.ledger = move ledger
     settle(mut p, true)
+    if !p.streams.is_empty() { hold_all(mut p) }
     count(mut p.times.parse, start)
     if p.is_recording() { p.did(.Parse { url: recorded_url(p.url.href()) }, start) }
     match got {
@@ -219,7 +220,8 @@ priv fn settle(mut p: Page, from_parser: bool) {
     // it moved something, as misnested tags make it do, can a node arrive with others below it.
     let deep = !from_parser
     if from_parser {
-        for i in 0..count { if p.doc.change(i) is .Removed { .. } { deep = true } }
+        // What `<template for>` took out has no parent now.
+        for i in 0..count { if p.doc.change(i) is .Removed { node, .. } && !p.doc.node(node).parent.is_none() { deep = true } }
     }
     let shows = false
     // One `details` that opens closes another, which adds to the log.
@@ -234,7 +236,7 @@ priv fn settle(mut p: Page, from_parser: bool) {
             shows = true
         }
     }
-    if p.observed { observe_log(mut p, i) }
+    if p.observed { observe_log(mut p, i, from_parser) }
     p.doc.drop_log(i)
     settle_radios(mut p)
     if shows { p.invalidate(.Style) }
@@ -252,9 +254,10 @@ priv fn is_shown(d: nt.dom.Doc, c: nt.dom.Change) -> bool {
     d.node(place).flags & nt.dom.CONNECTED != 0
 }
 
-/// Keeps the logged changes for observers.
-priv fn observe_log(mut p: Page, count: u64) {
+/// Keeps the logged changes for observers. Each node that the parser inserts or removes gets a record of its own.
+priv fn observe_log(mut p: Page, count: u64, from_parser: bool) {
     let old = p.doc.take_old()
+    let beside = if from_parser { siblings_then(p.doc, count) } else { [] }
     let k: u64 = 0
     for i in 0..count {
         let before: Option<str> = .None
@@ -263,8 +266,52 @@ priv fn observe_log(mut p: Page, count: u64) {
             k += 1
         }
         let change = p.doc.change(i)
-        if !(change is .HandlerSet { .. } | .Renamed { .. } | .Shown { .. }) { p.mutations.push(Mutation { change, old: move before, prev: .None }) }
+        if !(change is .HandlerSet { .. } | .Renamed { .. } | .Shown { .. }) { p.mutations.push(Mutation { change, old: move before, prev: .None, next: .None }) }
+        if from_parser && change is .Inserted { .. } | .Removed { .. } {
+            let last = p.mutations.len() - 1
+            p.mutations[last].prev = .Some(beside[i].0)
+            p.mutations[last].next = .Some(beside[i].1)
+            p.mutations.push(end_of_record())
+        }
     }
+}
+
+/// The siblings of each logged node at the time when it was inserted or removed, found by undoing the log from
+/// its end. The nodes themselves don't change.
+priv fn siblings_then(d: nt.dom.Doc, count: u64) -> Vec<(nt.base.NodeId, nt.base.NodeId)> {
+    let none = nt.base.NodeId.none()
+    let out = Vec.filled(count, (none, none))
+    let links: Map<u32, (nt.base.NodeId, nt.base.NodeId)> = Map.new()
+    let lasts: Map<u32, nt.base.NodeId> = Map.new()
+    // The parents of nodes that were removed again.
+    let parents: Map<u32, nt.base.NodeId> = Map.new()
+    for k in 0..count {
+        let i = count - 1 - k
+        match d.change(i) {
+            .Inserted { node } => {
+                let (prev, next) = links_of(d, links, node)
+                out[i] = (prev, next)
+                let parent = parents.lookup(node.raw) ?? d.node(node).parent
+                if !prev.is_none() { links.insert(prev.raw, (links_of(d, links, prev).0, next)) }
+                if next.is_none() { lasts.insert(parent.raw, prev) } else { links.insert(next.raw, (prev, links_of(d, links, next).1)) }
+                links.insert(node.raw, (none, none))
+            }
+            .Removed { parent, node, next } => {
+                let prev = if next.is_none() { lasts.lookup(parent.raw) ?? d.node(parent).last } else { links_of(d, links, next).0 }
+                out[i] = (prev, next)
+                if !prev.is_none() { links.insert(prev.raw, (links_of(d, links, prev).0, node)) }
+                if next.is_none() { lasts.insert(parent.raw, node) } else { links.insert(next.raw, (node, links_of(d, links, next).1)) }
+                links.insert(node.raw, (prev, next))
+                parents.insert(node.raw, parent)
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn links_of(d: nt.dom.Doc, links: Map<u32, (nt.base.NodeId, nt.base.NodeId)>, n: nt.base.NodeId) -> (nt.base.NodeId, nt.base.NodeId) {
+    links.lookup(n.raw) ?? (d.node(n).prev, d.node(n).next)
 }
 
 priv fn apply(mut p: Page, c: nt.dom.Change, from_parser: bool, deep: bool) {
@@ -330,6 +377,7 @@ priv fn apply(mut p: Page, c: nt.dom.Change, from_parser: bool, deep: bool) {
             if n.name == nt.base.names.SCRIPT && !from_parser && p.doc.attr(node, name).is_some() && (name == nt.base.names.SRC || n.ns == .Svg && (name == nt.base.names.HREF || name == nt.base.names.XLINK_HREF)) { queue_script(mut p, node) }
             if n.name == nt.base.names.BASE { find_base(mut p) }
             if n.name == nt.base.names.META && (name == nt.base.names.NAME || name == nt.base.names.CONTENT) { read_named_meta(mut p, node) }
+            if n.name == nt.base.names.META && (name == nt.base.names.HTTP_EQUIV || name == nt.base.names.CONTENT) { read_trust(mut p, node) }
         }
         .Shown { node, name } => image_changed(mut p, node, p.doc.node(node).parent, .Some(name))
         .HandlerSet { node, name } => { p.now.push(.Handler { node: p.doc.handle(node), name }) }
@@ -403,7 +451,10 @@ priv fn connected(mut p: Page, node: nt.base.NodeId, from_parser: bool) {
     if n.name == nt.base.names.STYLE { refresh_style(mut p, node) }
     else if n.name == nt.base.names.LINK { refresh_link(mut p, node) }
     else if n.name == nt.base.names.BASE { find_base(mut p) }
-    else if n.name == nt.base.names.META { read_named_meta(mut p, node) }
+    else if n.name == nt.base.names.META {
+        read_named_meta(mut p, node)
+        read_trust(mut p, node)
+    }
     else if n.name == nt.base.names.HTML { read_doctype(mut p) }
     else if n.name == nt.base.names.SCRIPT {
         // The parser hands its own scripts out through `Progress.Script`.
@@ -513,7 +564,7 @@ priv fn must_read_now(text: view str) -> bool {
 }
 
 /// Parses the sheets that nobody has needed so far.
-fn read_sheets(mut p: Page) {
+pub fn Page.read_sheets(mut p: Page) {
     if p.unread.is_empty() { return }
     for x in std.mem.take(mut p.unread) { p.styles.put_sheet(mut p.names, mut p.ledger, x.owner, x.text, x.url, x.media) }
     note_wanted(mut p)
@@ -628,6 +679,17 @@ fn ask(mut p: Page, url: view str, purpose: nt.net.Purpose, node: nt.base.NodeRe
     id
 }
 
+/// Asks for the script of the worker whose page this is, at the page's own address. Unlike other scripts, it
+/// must not come from another origin, not even on the way. Blink's dedicated_worker.cc.
+pub fn Page.request_worker(mut p: Page) -> nt.net.RequestId {
+    let ask = nt.net.Ask.get(p.url, .Script, p.net_owner, p.url)
+    ask.policy = p.policy
+    if p.url.is_http() { ask.mode = .SameOrigin }
+    let id = p.start(move ask)
+    p.pending.push(Pending { id, node: p.doc.handle(nt.dom.ROOT), purpose: .Script, goal: .Caller })
+    id
+}
+
 /// What a module script asks for, or another module that imports it.
 pub struct ModuleAsk {
     pub url: nt.net.Url
@@ -639,13 +701,18 @@ pub struct ModuleAsk {
     pub policy: nt.net.ReferrerPolicy
     /// `import()` doesn't hold up the page's `load` event.
     pub is_late: bool
+    /// The first module of a worker, see [[Page.request_worker]].
+    pub is_worker: bool = false
+    /// Whether the page that made this worker asks for it, see [[Page.maker]].
+    pub is_first: bool = false
 }
 
 /// Asks for a module. The answer arrives like that of [[Page.request]], whatever its type is.
 pub fn Page.request_module(mut p: Page, a: ModuleAsk, node: nt.base.NodeRef) -> nt.net.RequestId {
-    let ask = nt.net.Ask.get(a.url, .Module, p.net_owner, p.url)
+    let ask = nt.net.Ask.get(a.url, .Module, p.net_owner, if a.is_first { p.maker } else { p.url })
     ask.policy = a.policy
     ask.credentials = a.credentials
+    if a.is_worker && a.url.is_http() { ask.mode = .SameOrigin }
     // Handlers and data have no address that a server could be told. The page's stands in.
     if a.referrer.is_http() { ask.referrer = .Some(a.referrer.clone()) }
     match a.kind {
@@ -730,6 +797,11 @@ pub fn Page.leave(mut p: Page) {
         p.store = nt.store.StoreRef.none()
         p.owns_store = false
     }
+}
+
+/// Wakes the threads that wait for something in a store. Call it after whatever may have been that.
+pub fn call_waiting(store: nt.store.StoreRef) {
+    for raw in store.with({ mut s => s.take_calls() }) ?? [] { nt.net.Caller { raw }.call() }
 }
 
 /// Makes the page part of a browser context's storage. `tab` is not 0. Call it before anything loads.
