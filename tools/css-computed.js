@@ -2,9 +2,8 @@
 // tools/gen-css.py reads, and those of the declarations in tools/css-golden.txt and
 // tools/css-computed.txt to engine/style/computed_table.blood, which the tests compare with.
 // Needs Playwright with Chromium.
-// CHROMIUM is the path of the pinned one, which harness.mjs fetch downloads.
 //   node tools/css-computed.js && python3 tools/gen-css.py
-const { chromium } = require("playwright");
+const { launch } = require('./pinned.js');
 const fs = require("fs");
 
 const linesOf = file => fs.readFileSync(file, "utf8").split("\n").filter(l => l && l[0] != "#");
@@ -16,7 +15,7 @@ const cases = [...linesOf("tools/css-golden.txt"), ...linesOf("tools/css-compute
 const names = linesOf("tools/css-grammar.txt").filter(l => /^-?[a-z]/.test(l)).flatMap(l => l.split(":")[0].split(/, */));
 
 (async () => {
-  const browser = await chromium.launch(process.env.CHROMIUM ? { executablePath: process.env.CHROMIUM } : {});
+  const browser = await launch();
   const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
   // Without a box, nothing answers with a used value.
   await page.setContent("<!doctype html><div style='display:none'><span></span><div id=a>");

@@ -268,6 +268,8 @@ flowchart LR
 ```
 
 - A message is what V8's serializer wrote, plus the buffers that moved. It belongs to no isolate.
+- V8 can't clone a `Blob` or `File`. When it stops at one, the message is written again with a stand-in for
+  each, and their bytes go along as a second clone. Messages without blobs pay nothing for this.
 - A channel has two ends. Each has a queue, and knows the inbox of whoever holds it. `MessagePort` and
   `Worker` are both such an end. Moving a port only changes the inbox. Its queue stays, so no message
   gets lost on the way.
@@ -301,6 +303,12 @@ waits for its workers before it closes its connections, which they use. `tools/w
 pages while their workers compute, load and start.
 
 Workers that a worker makes share its thread.
+
+**Who hears a worker?** Its uncaught errors always go to the page, for `logs`. What it writes to its console
+costs something only once somebody listens: the page then tells its workers so (`engine/script/ears.blood`),
+and each of them, however deep, sends its lines straight to the page's inbox. A CDP client that attaches to
+workers gets a target and a session of V8's inspector for each, as in Chromium. Protocol messages travel as
+letters, too, and a worker can be held before its first script until the client has set up its session.
 
 ### Frames: pictures, video and live view
 
@@ -461,13 +469,34 @@ flowchart LR
   `nt_v8.cc` checks its arguments and keeps the call. All that wait cross together, as one host call
   with the operation `WAITING_CALLS`, before any other host call and when a script returns. Order
   therefore stays as written, and anything that reads sees all that came before. V8 may call such
-  members straight from compiled code.
+  members straight from compiled code. A `lineTo` takes one record of 32 bytes, which `Waited` in
+  `host.blood` describes.
+- **Why does a shaped word keep its ink?** `measureText` answers with the rectangle around the glyphs, and
+  finding the font in Skia for it was a fourth of the call. The rectangle follows from the font and the text,
+  which are the key of the word in the cache of `nt.text`. So it is kept there, and goes when the word goes.
 - Charts set their font again before every label. `Styles.read_font` therefore reads the usual form,
   such as `bold 12px "Helvetica Neue", sans-serif`, in one pass, and leaves the rest to the CSS parser.
 - The JavaScript half, such as `ImageData`, is `Interface.setup` in `canvas_table.blood`. It runs when a
   script first meets the interface, because running it for every page added 0.6 ms to each.
+- An `OffscreenCanvas` is a row of `Objects` that owns a canvas element which no script sees, so both
+  kinds of canvas share all code. After `transferControlToOffscreen` it owns the element on the page.
+- An `ImageBitmap` owns a bitmap number. Bitmaps are Skia's and belong to no thread, so a message to a
+  worker carries the number. V8 is told how many bytes hang on wrappers (`Js.weigh`), or a script that
+  drops big bitmaps would never make it collect.
 
-Not there yet, and in the ledger when a page uses them: `filter`, WebGL, WebP output, and font properties other than spacing.
+**How does a worker's drawing get onto the page, when neither may touch the other?** The worker draws on
+a hidden canvas of its own empty page. After each task that drew, `show_drawings` copies the bitmap, which
+shares its memory until the next drawing, and puts it into the page's `Inbox`. Letters queue up there,
+but pictures don't: a new one replaces one that the page has not taken, and what the page no longer shows
+goes back the same way for the worker to free. So a worker that draws faster than the page looks costs
+three bitmaps and not hundreds.
+
+`filter` takes the functions of CSS. Page painting draws those as the compositor does, but Blink draws them
+in a canvas through its SVG effects, which round otherwise. So both read the same parsed value, and
+`nt.paint.canvas_filter` writes words of its own for the canvas.
+
+Not there yet, and in the ledger when a page uses them: `url()` in `filter`, WebGL, WebP output, and font
+properties other than spacing and `fontVariantCaps`.
 
 ### Device pixels
 
