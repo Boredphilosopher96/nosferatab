@@ -8,9 +8,9 @@ priv extern service WebSym {
 }
 
 @c_fn("nt_v8_web_host")
-pub fn web_host(call: Call, args: [nt.script.Arg], bytes: [u8]) -> i32 needs { Native } {
+pub fn web_host(call: Call, args: [nt.script.Arg], bytes: [u8]) -> i32 needs { Native, nt.crypto.Native } {
     let (net, _) = nt.script.Hosts { raw: call.user }.fetcher()
-    provide { V8(call.runtime), std.sys.MemFs, std.sys.Clock.Test, nt.text.Shaper.Boxes, nt.paint.Raster.Plain } {
+    provide { V8(call.runtime), nt.crypto.Boring, std.sys.MemFs, std.sys.Clock.Test, nt.text.Shaper.Boxes, nt.paint.Raster.Plain } {
         let c = nt.script.Call { host: call.host, world: nt.script.World { raw: call.world }, op: call.op, this: call.this }
         let text = std.text.from_utf8_slice(bytes) ?? ""
         if nt.script.needs_fetcher(call.op) && net != 0 {
@@ -23,7 +23,7 @@ pub fn web_host(call: Call, args: [nt.script.Arg], bytes: [u8]) -> i32 needs { N
 }
 
 /// Runs each script on one page and compares the JSON of what it returns. The event loop runs dry
-/// after each, for at most a second of page time.
+/// after each, for at most a second of page time. The script `collect` is a garbage collection.
 priv fn steps(html: str, scripts: [(str, str)]) needs { Native, WebSym } {
     provide { nt.net.Fetcher.None, std.sys.Clock.Test } { assert run_steps(html, scripts) == 0 }
 }
@@ -51,8 +51,14 @@ priv fn run_steps(html: str, scripts: [(str, str)], limit: u32 = 15_000, touch: 
         nt.script.make_ready(host, w)
         if active { nt.script.activate(host) }
         for (source, wanted) in scripts {
+            if source == "collect" {
+                rt.collect()
+                nt.script.free_unreachable(host)
+                continue
+            }
+            nt.script.enter(host)
             let got = eval(w, source)
-            nt.script.Js.checkpoint()
+            let _ = nt.script.leave(host)
             if got != wanted {
                 bad += 1
                 let _ = dbg("$source\n  gave   $got\n  wanted $wanted")
@@ -77,6 +83,8 @@ test "storage is an object of texts" {
             ("localStorage.a = 1; localStorage['b c'] = {}; [localStorage.a, localStorage['b c'], localStorage.length, localStorage.none === undefined, localStorage.getItem('none')]", "[\"1\",\"[object Object]\",2,true,null]")
             ("[Object.keys(localStorage), 'a' in localStorage, 'x' in localStorage, JSON.stringify(localStorage)]", "[[\"a\",\"b c\"],true,false,\"{\\\"a\\\":\\\"1\\\",\\\"b c\\\":\\\"[object Object]\\\"}\"]")
             ("delete localStorage.a; [localStorage.length, localStorage === window.localStorage, localStorage instanceof Storage, sessionStorage.length]", "[1,true,true,0]")
+            ("sessionStorage[5] = 1; sessionStorage.setItem('7', 'x'); [sessionStorage.getItem('5'), sessionStorage[7], sessionStorage.length, 5 in sessionStorage, 6 in sessionStorage]", "[\"1\",\"x\",2,true,false]")
+            ("sessionStorage.removeItem('5'); delete sessionStorage[7]; [sessionStorage[5] === undefined, sessionStorage.length]", "[true,0]")
             ("try { localStorage.setItem('big', 'x'.repeat(6e6)) } catch (e) { [e.name, e.message, e.code] }", "[\"QuotaExceededError\",\"Failed to execute 'setItem' on 'Storage': Setting the value of 'big' exceeded the quota.\",22]")
             ("document.cookie = 'a=1; path=/'; document.cookie = 'b=2; domain=other.test'; document.cookie", "\"a=1\"")
         ])
@@ -90,6 +98,19 @@ test "APIs written in JavaScript load at their first use, not before" {
             (loaded.clone(), "[]")
             ("new TextEncoder().encode('ab').length", "2")
             (loaded, "[\"TextEncoder\"]")
+        ])
+    }
+}
+
+test "a page that asks for too much memory in buffers gets an error" {
+    provide { Native, WebSym } {
+        steps("<body></body>", [
+            ("try { new ArrayBuffer(3e10) } catch (e) { String(e) }", "\"RangeError: Array buffer allocation failed\"")
+            ("try { new Uint8Array(3e9) } catch (e) { String(e) }", "\"RangeError: Array buffer allocation failed\"")
+            ("globalThis.all = []; try { for (;;) all.push(new ArrayBuffer(1e9)) } catch (e) { all.length + String(e) }", "\"4RangeError: Array buffer allocation failed\"")
+            // Small ones still work, and the rest do again once the others are gone.
+            ("[new Uint8Array([1, 2, 3]).buffer.byteLength, new TextEncoder().encode('abc').buffer.byteLength]", "[3,3]")
+            ("all = null; new ArrayBuffer(1e9).byteLength", "1000000000")
         ])
     }
 }
@@ -108,6 +129,16 @@ test "routers work on location and history" {
             ("[log.splice(0), location.href]", "[[\"popstate\",null],\"https://app.test/one?q=1\"]")
             ("try { history.pushState(null, '', 'https://b.test/') } catch (e) { [e.name, e.message] }", "[\"SecurityError\",\"Failed to execute 'pushState' on 'History': A history state object with URL 'https://b.test/' cannot be created in a document with origin 'https://app.test' and URL 'https://app.test/one?q=1'.\"]")
             ("try { history.pushState(() => 1, '') } catch (e) { [e.name, e.message] }", "[\"DataCloneError\",\"Failed to execute 'pushState' on 'History': () => 1 could not be cloned.\"]")
+        ])
+    }
+}
+
+test "many listeners on one target keep their order, and none is there twice" {
+    provide { Native, WebSym } {
+        steps("<body></body>", [
+            ("log = []; fs = Array.from({ length: 40 }, (_, i) => () => log.push(i)); for (let k = 0; k < 2; k++) for (const f of fs) addEventListener('x', f); o = { handleEvent() { log.push('o') } }; addEventListener('x', o); addEventListener('x', o, true); addEventListener('x', o); addEventListener('y', fs[0]); 1", "1")
+            ("for (const f of [fs[3], fs[39], fs[0]]) { removeEventListener('x', f); removeEventListener('x', f) } removeEventListener('x', () => 1); addEventListener('x', fs[3]); dispatchEvent(new Event('x')); [log.length, log[0], log[1], log.at(-1), log.at(-2), new Set(log).size]", "[40,\"o\",1,3,\"o\",39]")
+            ("log = []; dispatchEvent(new Event('y')); log", "[0]")
         ])
     }
 }
@@ -393,6 +424,28 @@ test "resize observers report at the end of a frame" {
 }
 
 // Reading a weak reference while V8 marks makes its target live on, so frames must not do it.
+/// The answers are Chromium's.
+test "style and classList stay with their element" {
+    provide { Native, WebSym } {
+        steps("<!doctype html><p id=a></p><div id=b></div>", [
+            ("[document.body.style === document.body.style, a.classList === a.classList, a.style instanceof CSSStyleDeclaration, a.classList instanceof DOMTokenList, a.style !== b.style, a.classList !== b.classList]", "[true,true,true,true,true,true]")
+            ("a.style.note = 5; a.classList.note = 6; b.classList.note = 7; b.style.note = 8; 1", "1")
+            ("held = (() => { const d = document.createElement('div'); d.id = 'kept'; return d.style })(); words = (() => { const d = document.createElement('div'); d.className = 'x y'; return d.classList })(); 1", "1")
+            ("collect", "")
+            ("held.width = '5px'; words.add('z'); [held.cssText, words.value, words.length, a.style.note, a.classList.note, b.classList.note, b.style.note]", "[\"width: 5px;\",\"x y z\",3,5,6,7,8]")
+            ("s = document.createElementNS('http://www.w3.org/2000/svg', 'g'); m = document.createElementNS('urn:x', 'g'); m.classList.add('q'); s.classList.add('r'); s.style.color = 'red'; [m.style === undefined, m.className === undefined, m.getAttribute('class'), m.classList === m.classList, s.outerHTML]", "[true,false,\"q\",true,\"<g class=\\\"r\\\" style=\\\"color: red;\\\"></g>\"]")
+            ("[Object.getOwnPropertyDescriptor(Element.prototype, 'classList').get.call(a) === a.classList, (() => { try { Object.getOwnPropertyDescriptor(Element.prototype, 'classList').get.call(a.style) } catch (e) { return e.name } })(), (() => { try { document.body.append(a.style); return a.nextSibling !== null } catch (e) { return e.name } })()]", "[true,\"TypeError\",true]")
+            ("(() => { try { structuredClone(a.style) } catch (e) { return [e.name, e.message] } })()", "[\"DataCloneError\",\"Failed to execute 'structuredClone' on 'Window': CSSStyleDeclaration object could not be cloned.\"]")
+            ("(() => { try { a.style.setProperty.call(a, 'width', '1px') } catch (e) { return [e.name, e.message] } })()", "[\"TypeError\",\"Illegal invocation\"]")
+            ("a.className = ' p  q p '; r = [a.classList.contains('q'), a.classList.contains(''), a.classList.contains('p q')]; a.classList.toggle('q'); r.push(a.className); r.push(a.classList.toggle('q'), a.className, a.classList.toggle('q', true), a.className, a.classList.toggle('n', false), a.className); r", "[true,false,false,\"p\",true,\"p q\",true,\"p q\",false,\"p q\"]")
+            ("a.className = ' p  q p '; r = []; a.classList.toggle('q', true); r.push(a.className); a.classList.toggle('n', false); r.push(a.className); a.classList.add('p'); r.push(a.className); a.className = ' p  q p '; a.classList.add(); r.push(a.className); a.className = ' p\\t p '; a.classList.remove(); r.push(a.className); a.classList.add('x', 'y', 'x'); r.push(a.className); a.classList.remove('x', 'p', 'none'); r.push(a.className); a.classList.remove('y'); r.push(a.outerHTML); r", "[\" p  q p \",\" p  q p \",\"p q\",\"p q\",\"p\",\"p x y\",\"y\",\"<p id=\\\"a\\\" class=\\\"\\\"></p>\"]")
+            ("b.classList.remove('x'); r = [b.outerHTML]; b.classList.add(); r.push(b.outerHTML); for (const f of [() => b.classList.add('k', ''), () => b.classList.add('k', 'a b'), () => b.classList.toggle(''), () => b.classList.toggle('\\n'), () => b.classList.remove('')]) try { f() } catch (e) { r.push(e.name) } r.push(b.outerHTML); r", "[\"<div id=\\\"b\\\"></div>\",\"<div id=\\\"b\\\" class=\\\"\\\"></div>\",\"SyntaxError\",\"InvalidCharacterError\",\"SyntaxError\",\"InvalidCharacterError\",\"SyntaxError\",\"<div id=\\\"b\\\" class=\\\"\\\"></div>\"]")
+            ("o = new MutationObserver(() => 0); o.observe(a, {attributes: true, attributeOldValue: true}); a.className = 'u'; a.classList.add('u'); a.classList.add('v'); a.classList.toggle('v', true); a.classList.remove('w'); a.classList.toggle('u'); r = o.takeRecords().map(x => x.oldValue); o.disconnect(); r", "[\"\",\"u\",\"u\",\"u v\",\"u v\"]")
+            ("l = document.createElement('link'); l.relList.add('preload', 'icon'); l.relList.toggle('icon'); [l.rel, l.relList.contains('preload'), l.outerHTML]", "[\"preload\",true,\"<link rel=\\\"preload\\\">\"]")
+        ])
+    }
+}
+
 test "observers do not keep alive what a page has left" {
     provide { Native, WebSym } {
         steps("<!doctype html><div id=a style='width:100px;height:50px'></div>", [
@@ -565,6 +618,21 @@ test "columns of a table have places and sizes" {
     provide { Native, WebSym } {
         steps("<!doctype html><body style='margin:0'><table style='table-layout:fixed;width:300px;border-spacing:0'><colgroup id=g><col id=c style='width:100px'><col></colgroup><tr><td style='height:20px;padding:0'></table>", [
             ("[g, c].map(e => { const b = e.getBoundingClientRect(), s = getComputedStyle(e); return [b.x, b.y, b.width, b.height, s.width, s.height].join() })", "[\"0,0,300,20,300px,20px\",\"0,0,100,20,100px,20px\"]")
+        ])
+    }
+}
+
+test "scripts write into documents without a window" {
+    provide { Native, WebSym } {
+        steps("<body></body>", [
+            ("l = []; d = document.implementation.createHTMLDocument('T'); S = () => [d.documentElement?.outerHTML, d.readyState, d.compatMode].join('|'); d.body.addEventListener('q', () => l.push('body heard')); d.addEventListener('q', () => l.push('heard')); old = d.body; [d.open() === d, d.dispatchEvent(new Event('q')), old.dispatchEvent(new Event('q')), l.length, S()]", "[true,true,true,0,\"|loading|CSS1Compat\"]")
+            ("d.write('<table><t'); a = S(); d.write('r><td>'); cell = d.querySelector('td'); cell.remove(); d.write('hello<script>globalThis.ran = 1</', 'script>'); [a, S(), cell.textContent, typeof ran]", "[\"<html><head></head><body><table></table></body></html>|loading|BackCompat\",\"<html><head></head><body><table><tbody><tr></tr></tbody></table></body></html>|loading|BackCompat\",\"helloglobalThis.ran = 1\",\"undefined\"]")
+            ("for (const t of ['readystatechange', 'DOMContentLoaded', 'load']) d.addEventListener(t, () => l.push(t + ' ' + d.readyState)); d.close(); d.close(); l", "[\"readystatechange interactive\",\"DOMContentLoaded interactive\",\"readystatechange complete\"]")
+            // Writing opens it again.
+            ("d.write('<!doctype html><title>N</title><b>1'); d.writeln('2'); d.close(); [S(), d.title, l.length]", "[\"<html><head><title>N</title></head><body><b>12\\n</b></body></html>|complete|CSS1Compat\",\"N\",3]")
+            ("x = new DOMParser().parseFromString('<a/>', 'text/xml'); ['write', 'writeln', 'open', 'close'].map(m => { try { x[m]() } catch (e) { return e.message } })", "[\"Failed to execute 'write' on 'Document': Only HTML documents support write().\",\"Failed to execute 'writeln' on 'Document': Only HTML documents support write().\",\"Failed to execute 'open' on 'Document': Only HTML documents support open().\",\"Failed to execute 'close' on 'Document': Only HTML documents support close().\"]")
+            // Many that nobody closes, and the page goes on.
+            ("for (let i = 0; i < 600; i++) document.implementation.createHTMLDocument('').write('<p>' + i); d.write('<i>'); S()", "\"<html><head></head><body><i></i></body></html>|loading|BackCompat\"")
         ])
     }
 }
