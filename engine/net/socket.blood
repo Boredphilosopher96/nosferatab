@@ -89,7 +89,7 @@ pub fn Session.connect(mut s: Session, move ask: Connect) -> RequestId {
 pub fn Session.send_message(mut s: Session, id: RequestId, is_text: bool, bytes: [u8]) {
     let .Some(i) = s.find_socket(id) else { return }
     if s.sockets[i].phase != .Open { return }
-    put_frame(mut s.sockets[i], if is_text { TEXT } else { BINARY }, bytes)
+    send_frame(mut s, i, if is_text { TEXT } else { BINARY }, bytes)
     s.sockets[i].ends.push((s.sockets[i].given, bytes.len()))
 }
 
@@ -99,7 +99,7 @@ pub fn Session.end_socket(mut s: Session, id: RequestId, code: u16, reason: view
     match s.sockets[i].phase {
         .New | .Handshake => { fail_socket(mut s, i, "WebSocket is closed before the connection is established.") }
         .Open => {
-            put_goodbye(mut s.sockets[i], code, std.bytes.of_str(reason))
+            put_goodbye(mut s, i, code, std.bytes.of_str(reason))
             s.sockets[i].phase = .Leaving
             s.sockets[i].deadline = s.now + GOODBYE_MS
         }
@@ -121,6 +121,7 @@ priv fn stop_socket(mut s: Session, i: u64) {
     if s.sockets[i].phase == .Done { return }
     if s.sockets[i].phase != .New { s.doomed.push(s.sockets[i].id) }
     if s.sockets[i].phase == .New || s.sockets[i].phase == .Handshake { log_socket(mut s, i, 0, "net::ERR_ABORTED") }
+    if s.sockets[i].started >= 0.0 && s.sockets[i].phase != .Over { note_socket(mut s, i, .Closed) }
     s.sockets[i].phase = .Done
 }
 
@@ -163,6 +164,7 @@ priv fn http_of(u: Url) -> Url { Url { scheme: if u.scheme == "wss" { "https" } 
 priv fn open_socket(mut s: Session, i: u64) needs { Fetcher } {
     let (id, owner) = (s.sockets[i].id, s.sockets[i].ask.owner)
     s.sockets[i].started = s.now
+    note_socket(mut s, i, .Opening { url: s.sockets[i].ask.url.href() })
     let (url, from) = (http_of(s.sockets[i].ask.url), s.sockets[i].ask.from.clone())
     if url.port is .Some(p) { if is_bad_port(p) { return fail_socket(mut s, i, "Error in connection establishment: net::ERR_UNSAFE_PORT") } }
     let agent = USER_AGENT
@@ -186,11 +188,11 @@ priv fn open_socket(mut s: Session, i: u64) needs { Fetcher } {
     if !cookies.is_empty() { put_header(mut headers, "Cookie", cookies) }
     put_header(mut headers, "Sec-WebSocket-Key", s.sockets[i].key)
     if !s.sockets[i].ask.protocols.is_empty() { put_header(mut headers, "Sec-WebSocket-Protocol", std.text.join(s.sockets[i].ask.protocols, ", ")) }
+    // A line break would let a value pass for another header.
+    headers.retain({ h => is_one_line(h.name) && is_one_line(h.value) })
     let hello = std.bytes.Bytes.new()
     hello.push_str("GET ${url.path}${url.query} HTTP/1.1\r\n")
     for h in headers {
-        // A line break would let a value pass for another header.
-        if !is_one_line(h.name) || !is_one_line(h.value) { continue }
         hello.push_str(h.name)
         hello.push_str(": ")
         hello.push_str(h.value)
@@ -199,6 +201,7 @@ priv fn open_socket(mut s: Session, i: u64) needs { Fetcher } {
     hello.push_str("\r\n")
     s.sockets[i].phase = .Handshake
     s.sockets[i].given = hello.len()
+    note_socket(mut s, i, .Request { headers: move headers })
     let to = Url { credentials: "", ..url }.href()
     Fetcher.start(Request { id, url: move to, method: "GET", headers: [], body: hello.into_vec(), any_certificate: s.contexts[s.place(owner)].any_certificate, stream: true })
 }
@@ -244,6 +247,10 @@ priv fn tell_socket(mut s: Session, i: u64, move what: SocketNews) {
     s.mail.push(Mail { owner: s.sockets[i].ask.owner, news: .Socket { id: s.sockets[i].id, what: move what } })
 }
 
+priv fn note_socket(mut s: Session, i: u64, move what: SocketNote) {
+    if s.observed { s.notes.push(.Socket { id: s.sockets[i].id, owner: s.sockets[i].ask.owner, what: move what, at: s.now, wall: s.wall }) }
+}
+
 /// The end without a goodbye, which scripts see as code 1006.
 priv fn fail_socket(mut s: Session, i: u64, detail: view str) {
     let phase = s.sockets[i].phase
@@ -256,13 +263,15 @@ priv fn fail_socket(mut s: Session, i: u64, detail: view str) {
     }
     if phase != .New { s.doomed.push(s.sockets[i].id) }
     s.sockets[i].phase = .Done
+    if !detail.is_empty() { note_socket(mut s, i, .Failed { message: detail.to_owned() }) }
+    note_socket(mut s, i, .Closed)
     tell_socket(mut s, i, .Closed { code: 1006, reason: "", clean: false, detail: detail.to_owned() })
 }
 
 priv fn log_socket(mut s: Session, i: u64, status: u16, error: view str) {
     s.add_entry(Entry {
         number: 0, owner: s.sockets[i].ask.owner, url: s.sockets[i].ask.url.without_fragment(), method: "GET", purpose: .WebSocket, status, error: error.to_owned()
-        mime: "", received: 0, started: if s.sockets[i].started < 0.0 { s.now } else { s.sockets[i].started }, ended: s.now, redirected: false
+        mime: "", received: 0, started: if s.sockets[i].started < 0.0 { s.now } else { s.sockets[i].started }, ended: s.now, redirected: false, cached: false
     })
 }
 
@@ -324,6 +333,7 @@ priv fn read_handshake(mut s: Session, i: u64) -> str {
     }
     if asked && protocol.is_empty() { return "Error during WebSocket handshake: Sent non-empty 'Sec-WebSocket-Protocol' header but no response was received" }
     s.sockets[i].phase = .Open
+    note_socket(mut s, i, .Opened { status: 101, reason: std.text.join(words[2..].to_vec(), " "), headers: move headers })
     log_socket(mut s, i, 101, "")
     tell_socket(mut s, i, .Opened { protocol: move protocol })
     ""
@@ -362,14 +372,19 @@ priv fn put_frame(mut x: Socket, opcode: u8, body: [u8]) {
     x.given += x.out.len() - before
 }
 
-priv fn put_goodbye(mut x: Socket, code: u16, reason: [u8]) {
+priv fn send_frame(mut s: Session, i: u64, opcode: u8, body: [u8]) {
+    put_frame(mut s.sockets[i], opcode, body)
+    if s.observed { note_socket(mut s, i, .Frame { sent: true, is_last: true, opcode, masked: true, body: body.to_vec() }) }
+}
+
+priv fn put_goodbye(mut s: Session, i: u64, code: u16, reason: [u8]) {
     let body: Vec<u8> = []
     if code != 0 {
         body.push((code >> 8).to_u8())
         body.push((code & 255).to_u8())
         body.push_bytes(reason)
     }
-    put_frame(mut x, GOODBYE, body)
+    send_frame(mut s, i, GOODBYE, body)
 }
 
 /// Whether a server may send this code.
@@ -405,8 +420,9 @@ priv fn read_frames(mut s: Session, i: u64) -> str {
         if left - head < size { break }
         let body = data[at + head..at + head + size]
         at += head + size
+        if s.observed { note_socket(mut s, i, .Frame { sent: false, is_last, opcode, masked: false, body: body.to_vec() }) }
         match opcode {
-            PING => { put_frame(mut s.sockets[i], PONG, body) }
+            PING => { send_frame(mut s, i, PONG, body) }
             PONG => {}
             GOODBYE => {
                 let problem = take_goodbye(mut s, i, body)
@@ -441,9 +457,10 @@ priv fn take_goodbye(mut s: Session, i: u64, body: [u8]) -> str {
         if !std.bytes.is_valid_utf8(body[2..]) { return "Received a broken close frame containing invalid UTF-8." }
         reason = std.text.from_utf8_lossy(body[2..])
     }
-    if s.sockets[i].phase == .Open { put_goodbye(mut s.sockets[i], if code == 1005 { 0 } else { code }, []) }
+    if s.sockets[i].phase == .Open { put_goodbye(mut s, i, if code == 1005 { 0 } else { code }, []) }
     s.sockets[i].phase = .Over
     s.sockets[i].deadline = s.now + GOODBYE_MS
+    note_socket(mut s, i, .Closed)
     tell_socket(mut s, i, .Closed { code, reason: move reason, clean: true, detail: "" })
     ""
 }

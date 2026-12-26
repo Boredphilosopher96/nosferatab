@@ -1,0 +1,155 @@
+/// The whole DOM surface of `nt.script`, driven by real scripts on a real page.
+namespace nt.v8
+
+priv extern service DomSym {
+    @c_symbol("nt_v8_dom_host")
+    fn host() -> std.ffi.CFn<fn(Call, [nt.script.Arg], [u8])>
+}
+
+/// `Call.user` is the [[nt.script.Hosts]] of the runtime.
+@c_fn("nt_v8_dom_host")
+pub fn dom_host(call: Call, args: [nt.script.Arg], bytes: [u8]) needs { Native } {
+    let .Some(host) = nt.script.Hosts { raw: call.user }.find(call.group) else { return }
+    provide { V8(call.runtime), nt.text.Shaper.Boxes, nt.paint.Raster.Plain } {
+        let c = nt.script.Call { host, world: nt.script.World { raw: call.world }, op: call.op, this: call.this }
+        nt.script.host_call(c, args, std.text.from_utf8_slice(bytes) ?? "")
+    }
+}
+
+/// Loads `html` and compares the JSON of what each script returns.
+priv fn check(html: str, scripts: [(str, str)]) needs { Native, DomSym, std.sys.Clock } {
+    start("", 1)
+    let size = nt.base.Size { w: nt.base.Lu.from_px(800), h: nt.base.Lu.from_px(600) }
+    let page = nt.page.Page.new(std.crypto.SipKey.from_bytes([5; 16]), nt.page.Options { viewport: nt.layout.Viewport { size, dpr: 1.0 }, virtual_time: true })
+    page.begin(nt.net.Url.blank(), std.bytes.of_str(html), "utf-8")
+    while !(page.advance() is .Parsed) {}
+    let table = nt.script.interface_table(page.names)
+    let hosts = nt.script.Hosts.open()
+    let rt = Runtime.open(DomSym.host(), hosts.raw, 0)
+    provide { V8(rt) } {
+        nt.script.Js.install(table)
+        let host = nt.script.Host.open(move page, hosts, hosts.reserve())
+        let w = host.realm({ mut r => r.worlds[0].world }) ?? nt.script.World { raw: 0 }
+        let before = rt.roots()
+        let bad: u32 = 0
+        for (source, wanted) in scripts {
+            let got = eval(w, source)
+            if got != wanted {
+                bad += 1
+                let _ = dbg("$source\n  gave   $got\n  wanted $wanted")
+            }
+        }
+        assert bad == 0
+        // The function that runs custom elements stays once a page has them.
+        let is_custom = nt.script.with_objects(host.objects, { mut o => o.react.is_some() }) == .Some(true)
+        assert rt.roots() == before + if is_custom { 1 } else { 0 }
+        rt.collect()
+        nt.script.free_unreachable(host)
+        host.close(hosts)
+        assert rt.roots() == 0
+    }
+    rt.close()
+    hosts.close()
+}
+
+test "scripts read and change the document" {
+    provide { Native, DomSym, std.sys.Host } {
+        check("<!doctype html><title> A  page </title><body><ul id=list><li class='on a'>1<li>2</ul>", [
+            ("document.title", "\"A page\"")
+            ("[document.body.tagName, document.documentElement === document.body.parentNode, document.compatMode, document.nodeType]", "[\"BODY\",true,\"CSS1Compat\",9]")
+            ("list = document.getElementById('list'); [list.children.length, list instanceof HTMLUListElement, list instanceof EventTarget, Object.prototype.toString.call(list)]", "[2,true,true,\"[object HTMLUListElement]\"]")
+            ("items = list.children; li = document.createElement('LI'); li.append('3', document.createElement('b')); list.appendChild(li); [items.length, items[2] === li, items[9], items.item(9)]", "[3,true,null,null]")
+            ("[...document.querySelectorAll('li')].map(x => x.textContent)", "[\"1\",\"2\",\"3\"]")
+            ("[...list.childNodes].length + ' ' + Array.from(list.querySelectorAll('li:nth-child(odd)'), x => x.textContent)", "\"3 1,3\"")
+            ("li.expando = 5; li.remove(); [li.isConnected, li.parentNode, li.expando, items.length]", "[false,null,5,2]")
+            ("list.firstChild.closest('ul').matches('#list, .x')", "true")
+            ("try { list.appendChild(document.documentElement) } catch (e) { [e.name, e.message] }", "[\"HierarchyRequestError\",\"Failed to execute 'appendChild' on 'Node': The new child element contains the parent.\"]")
+            ("try { document.querySelector('a[') } catch (e) { `$${e}` }", "\"SyntaxError: Failed to execute 'querySelector' on 'Document': 'a[' is not a valid selector.\"")
+        ])
+    }
+}
+
+test "attributes, classes and data" {
+    provide { Native, DomSym, std.sys.Host } {
+        check("<div id=d class='a b' data-user-id=7></div><input type=TEXT maxlength=5>", [
+            ("d = document.getElementById('d'); [d.className, d.classList.length, d.classList.contains('b'), [...d.classList]]", "[\"a b\",2,true,[\"a\",\"b\"]]")
+            ("d.classList.add('c', 'a'); d.classList.toggle('b'); [d.className, d.classList === d.classList, `$${d.classList}`]", "[\"a c\",true,\"a c\"]")
+            ("[d.dataset.userId, 'userId' in d.dataset, d.dataset.none === undefined, Object.keys(d.dataset)]", "[\"7\",true,true,[\"userId\"]]")
+            ("d.dataset.fooBar = 1; delete d.dataset.userId; d.getAttributeNames()", "[\"id\",\"class\",\"data-foo-bar\"]")
+            ("d.toggleAttribute('hidden'); [d.hidden, d.outerHTML]", "[true,\"<div id=\\\"d\\\" class=\\\"a c\\\" data-foo-bar=\\\"1\\\" hidden=\\\"\\\"></div>\"]")
+            ("[d.attributes.length, d.attributes[0].name, d.attributes.id.value, d.getAttribute('nope')]", "[4,\"id\",\"d\",null]")
+            ("i = document.querySelector('input'); i.disabled = true; [i.type, i.maxLength, i.disabled, i.hasAttribute('DISABLED')]", "[\"text\",5,true,true]")
+            ("try { d.classList.add('x y') } catch (e) { e.name }", "\"InvalidCharacterError\"")
+        ])
+    }
+}
+
+test "markup and styles" {
+    provide { Native, DomSym, std.sys.Host } {
+        check("<div id=d></div>", [
+            ("d = document.getElementById('d'); d.innerHTML = '<p>a<b>b</b></p><script>globalThis.ran = 1</script>'; [d.children.length, d.firstChild.innerHTML, typeof ran]", "[2,\"a<b>b</b>\",\"undefined\"]")
+            ("d.insertAdjacentHTML('afterbegin', '<i></i>'); d.firstChild.outerHTML = 'text'; d.firstChild.nodeName", "\"#text\"")
+            ("d.innerHTML = ''; d.style.backgroundColor = 'red'; d.style.setProperty('--x', '1px'); d.outerHTML", "\"<div id=\\\"d\\\" style=\\\"background-color: red; --x: 1px;\\\"></div>\"")
+            ("[d.style.backgroundColor, d.style['background-color'], d.style.color, d.style.nope === undefined, 'color' in d.style, 'nope' in d.style, d.style.length, [...d.style]]", "[\"red\",\"red\",\"\",true,true,false,2,[\"background-color\",\"--x\"]]")
+            ("d.style.mine = 4; d.style.cssText = 'color: blue'; [d.style.mine, d.style.cssText, d.getAttribute('style')]", "[4,\"color: blue;\",\"color: blue;\"]")
+            ("d.style = 'width: 1px'; d.style.width = null; d.getAttribute('style')", "\"\"")
+            ("s = getComputedStyle(d); try { s.color = 'red' } catch (e) { e.name }", "\"NoModificationAllowedError\"")
+            ("[typeof s.color, s.length > 300, s instanceof CSSStyleDeclaration]", "[\"string\",true,true]")
+            ("r = d.getBoundingClientRect(); [r instanceof DOMRect, Object.keys(r.toJSON()).length]", "[true,8]")
+            ("root = d.attachShadow({mode: 'open'}); root.innerHTML = '<slot></slot>'; [d.shadowRoot === root, root.host === d, root.mode, root.querySelector('slot').getRootNode() === root]", "[true,true,\"open\",true]")
+            ("try { d.attachShadow({get mode() { throw 7 }}) } catch (e) { e }", "7")
+        ])
+    }
+}
+
+test "events reach listeners through the tree" {
+    provide { Native, DomSym, std.sys.Host } {
+        check("<div id=d><b></b></div>", [
+            ("log = []; d = document.getElementById('d'); d.addEventListener('x', e => log.push(e.type, e.target.tagName, e.currentTarget === d)); d.firstChild.dispatchEvent(new Event('x', {bubbles: true})); log", "[\"x\",\"B\",true]")
+        ])
+    }
+}
+
+test "names on window and document" {
+    provide { Native, DomSym, std.sys.Host } {
+        check("<div id=menu></div>", [
+            ("[menu === document.getElementById('menu'), typeof nothing, 'XSLTProcessor' in window, typeof EditContext, window.menu === menu]", "[true,\"undefined\",false,\"undefined\",true]")
+            ("var menu = 5; [menu, window.menu]", "[5,5]")
+            ("try { nothing } catch (e) { `$${e}` }", "\"ReferenceError: nothing is not defined\"")
+        ])
+    }
+}
+
+test "geometry follows the layout" {
+    provide { Native, DomSym, std.sys.Host } {
+        check("<!doctype html><body style='margin: 8px'><div id=a style='width: 100px; height: 50px; padding: 5px; border: 1px solid'></div><div id=b style='height: 20px'></div>", [
+            ("a = document.getElementById('a'); r = a.getBoundingClientRect(); [r.x, r.y, r.width, r.height]", "[8,8,112,62]")
+            ("[a.offsetWidth, a.clientWidth, a.clientHeight, a.clientLeft, a.offsetTop, document.getElementById('b').offsetTop]", "[112,110,60,1,8,70]")
+            ("a.style.height = '80px'; document.getElementById('b').getBoundingClientRect().top", "100")
+            ("[document.documentElement.clientWidth, document.documentElement.clientHeight, a.getClientRects().length]", "[800,600,1]")
+        ])
+    }
+}
+
+test "custom elements" {
+    provide { Native, DomSym, std.sys.Host } {
+        check("<!doctype html><my-a x=1 y=2><b></b></my-a><my-late></my-late>", [
+            ("log = []; class A extends HTMLElement { static observedAttributes = ['x']; field = 3; constructor() { super(); log.push('new') } connectedCallback() { log.push('in', this.isConnected) } disconnectedCallback() { log.push('out') } attributeChangedCallback(...a) { log.push(a.join()) } }; a = document.querySelector('my-a'); a instanceof A", "false")
+            ("customElements.define('my-a', A); [a instanceof A, a.field, a.children.length, ...log]", "[true,3,1,\"new\",\"x,,1,\",\"in\",true]")
+            ("log = []; a.setAttribute('x', '1'); a.setAttribute('y', 5); a.x = 1; a.removeAttribute('x'); log", "[\"x,1,1,\",\"x,1,,\"]")
+            ("log = []; p = a.parentNode; a.remove(); p.append(a); log", "[\"out\",\"in\",true]")
+            ("log = []; b = document.createElement('my-a'); log.push(b instanceof A, b.localName); b.setAttribute('x', 7); p.append(b); log", "[\"new\",true,\"my-a\",\"x,,7,\",\"in\",true]")
+            ("log = []; c = new A; [c.outerHTML, c instanceof HTMLElement, c.constructor === A, Object.prototype.toString.call(c), log.length]", "[\"<my-a></my-a>\",true,true,\"[object HTMLElement]\",1]")
+            ("log = []; p.innerHTML = '<div><my-a x=2></my-a></div>'; log", "[\"out\",\"out\",\"new\",\"x,,2,\",\"in\",true]")
+            ("log = []; t = document.createElement('template'); t.innerHTML = '<my-a></my-a>'; k = t.content.cloneNode(true); n = log.length; m = document.importNode(t.content, true); [n, log.length, m.firstChild instanceof A, k.firstChild instanceof A]", "[0,1,true,false]")
+            ("log = []; p.append(k); log", "[\"new\",\"in\",true]")
+            ("[p.lastChild.matches(':defined'), document.createElement('no-such').matches(':defined'), p.matches(':defined'), p.querySelectorAll(':not(:defined)').length]", "[true,false,true,0]")
+            ("names = []; for (const f of [() => new HTMLElement, () => HTMLElement(), () => new HTMLDivElement, () => customElements.define('bad', class {}), () => customElements.define('my-a', class {}), () => customElements.define('my-b', A), () => new CustomElementRegistry]) try { f(); names.push('ok') } catch (e) { names.push(e.name) } names", "[\"TypeError\",\"TypeError\",\"TypeError\",\"SyntaxError\",\"NotSupportedError\",\"NotSupportedError\",\"TypeError\"]")
+            ("[customElements.get('my-a') === A, customElements.get('q-q') === undefined, customElements.getName(A), customElements.whenDefined('my-a') instanceof Promise, document.body instanceof HTMLElement, Object.getPrototypeOf(HTMLDivElement) === HTMLElement, HTMLElement.name]", "[true,true,\"my-a\",true,true,true,\"HTMLElement\"]")
+            ("customElements.define('my-bad', class extends HTMLElement { constructor() { super(); throw 1 } }); e = document.createElement('my-bad'); [e instanceof HTMLElement, e.localName, e.matches(':defined')]", "[true,\"my-bad\",false]")
+            ("log = []; customElements.define('my-out', class extends HTMLElement { connectedCallback() { log.push('out'); this.innerHTML = '<my-in></my-in>'; log.push('end') } }); customElements.define('my-in', class extends HTMLElement { connectedCallback() { log.push('in') } }); p.innerHTML = '<my-out></my-out><my-in></my-in>'; log", "[\"out\",\"out\",\"out\",\"in\",\"end\",\"in\"]")
+            ("class S extends HTMLElement { constructor() { super(); this.attachShadow({mode: 'open'}).innerHTML = '<my-in></my-in>' } }; customElements.define('my-s', S); log = []; s = new S; n = log.length; p.append(s); [n, ...log]", "[0,\"in\"]")
+            ("customElements.define('my-div', class extends HTMLDivElement {}, {}); try { new (customElements.get('my-div')) } catch (e) { e.name }", "\"TypeError\"")
+        ])
+    }
+}
