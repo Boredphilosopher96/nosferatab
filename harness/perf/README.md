@@ -80,7 +80,7 @@ node harness/perf/cost.mjs --base old/nosferatab --head out/nosferatab
 ```
 
 `load-cost.mjs` counts one load of a small shop page over CDP: its style sheet, script, images and two JSON
-answers. CI runs it with a limit, so work that slips into every page can't stay unseen:
+answers. With a limit it fails, so work that slips into every page can't stay unseen:
 
 ```sh
 node harness/perf/load-cost.mjs out/nosferatab --limit 40

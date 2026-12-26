@@ -81,5 +81,5 @@ const limit = o.limit === undefined ? Infinity : Number(o.limit);
 const text = `One load of the shop page takes ${each.toFixed(1)} million instructions${o.limit === undefined ? '' : `, and may take ${limit}`}.`;
 console.log(text);
 if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${text}\n`);
-if (!(each <= limit)) console.error('Something new runs on every page. Find it with callgrind, or raise the limit in ci.yml if the page got better for it.');
+if (!(each <= limit)) console.error('Something new runs on every page. Find it with callgrind, or raise the limit if the page got better for it.');
 process.exit(each <= limit ? 0 : 1);
