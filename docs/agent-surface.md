@@ -42,6 +42,9 @@ To give an agent the browser, register `nosferatab mcp` as a stdio server, for e
 `claude mcp add nosferatab -- /path/to/nosferatab mcp`. `requests` follows
 as the engine learns it.
 
+A script that runs for 15 s without a pause is stopped (`script_stopped`). `--script-limit MS` changes that, and 0
+turns it off.
+
 | Tool | Answer |
 |---|---|
 | `open` | Status, title, console errors, failed requests, time to load, ledger |
@@ -56,7 +59,7 @@ as the engine learns it.
 | `video` | An MP4 file, plus one picture of up to nine key moments with their times, because an agent can read that and not a video |
 | `evaluate` | Runs JavaScript in the page, awaits it, and answers JSON |
 | `run` | Several of these in one call, in order, up to the first failure |
-| `advance` | Moves page time on, for timers and animations. Replies as `act` does |
+| `advance` | Moves page time on, for timers and animations, or jumps to the end of all animations. Replies as `act` does |
 
 `snapshot` is made to be short. Wrappers without a meaning are gone, a name isn't repeated as text, and
 only states that matter are told. Its roles, names and states are Chromium's, so what it calls
