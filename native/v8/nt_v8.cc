@@ -1350,6 +1350,9 @@ extern "C" {
 void nt_v8_init(const uint8_t *flags, size_t flags_len, int32_t workers) {
   static std::once_flag once;
   std::call_once(once, [&] {
+    // V8 leaves line numbers out when it compiles, and compiles again to find them for the stack of an error.
+    // For a function that spans a whole bundle that is the bundle, and frameworks make errors that nobody reads.
+    v8::V8::SetFlagsFromString("--no-enable-lazy-source-positions");
     if (flags_len) v8::V8::SetFlagsFromString(reinterpret_cast<const char *>(flags), flags_len);
     g_platform = v8__Platform__NewUnprotectedDefaultPlatform(workers, false);
     take_over_clock(g_platform);
