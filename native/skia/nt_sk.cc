@@ -2085,7 +2085,28 @@ SkRect with_letters(const uint8_t *list, size_t words, SkRect bounds) {
 
 // Puts a sheet on a canvas that has the page's px `x`, `y` in its corner, within `area` of the page. Its tiles start
 // at its own corner and are clear at first. Their size is that of `raster_tile` in engine/paint/page.blood.
+// Whether all that a sheet shows is one canvas. The compositor draws those without tiles.
+bool is_only_canvas(const uint8_t *list, size_t words) {
+  size_t shown = 0;
+  for (size_t at = 0; at < words; at += 1 + (word(list, at) >> 8)) {
+    uint32_t op = word(list, at) & 0xff;
+    if (is_state(op)) continue;
+    if (op != kImage || !is_canvas(word(list, at + 1))) return false;
+    shown++;
+  }
+  return shown == 1;
+}
+
 bool draw_sheet(SkCanvas &canvas, const uint8_t *list, size_t words, SkRect bounds, int64_t x, int64_t y, float scale, SkIRect area) {
+  if (is_only_canvas(list, words)) {
+    SkAutoCanvasRestore restore(&canvas, true);
+    SkMatrix m = canvas.getTotalMatrix();
+    canvas.resetMatrix();
+    canvas.clipIRect(area.makeOffset(int32_t(-x), int32_t(-y)));
+    canvas.setMatrix(m);
+    for (size_t at = 0; at < words; at += 1 + (word(list, at) >> 8)) draw(canvas, word(list, at) & 0xff, list + (at + 1) * 4, word(list, at) >> 8);
+    return true;
+  }
   auto px = [](double v) { return int64_t(std::clamp(v, -double(1 << 30), double(1 << 30))); };
   bounds = with_letters(list, words, bounds);
   int64_t left = px(std::floor(double(bounds.fLeft) * scale)), top = px(std::floor(double(bounds.fTop) * scale));
