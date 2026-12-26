@@ -801,6 +801,10 @@ void put_back(Local<v8::Context> cx, Local<v8::Object> holder, Local<v8::String>
   if (d->HasOwnProperty(cx, literal(iso, "get")).FromMaybe(false)) define(v8::PropertyDescriptor(part("get"), part("set")));
   else define(v8::PropertyDescriptor(part("value"), part("writable")->IsTrue()));
 }
+Local<v8::FunctionTemplate> member_function(nt_v8_rt *rt, const Method &m) {
+  return v8::FunctionTemplate::New(rt->iso, m.near ? near_callback(m.near) : member_called, v8::Integer::NewFromUnsigned(rt->iso, m.at),
+                                   v8::Signature::New(rt->iso, template_of(rt, m.iface)), int(m.required), v8::ConstructorBehavior::kThrow);
+}
 // Defines what the table says about a name of an interface, apart from late members.
 void define_members(World *w, Local<v8::Object> holder, uint32_t iface, const std::string &name) {
   nt_v8_rt *rt = w->rt;
@@ -810,23 +814,33 @@ void define_members(World *w, Local<v8::Object> holder, uint32_t iface, const st
   for (const Method *m : rt->interfaces[iface].members) {
     if (m->kind == NT_V8_LATE || m->name != name) continue;
     Local<v8::Function> f;
-    if (!v8::FunctionTemplate::New(iso, m->near ? near_callback(m->near) : member_called, v8::Integer::NewFromUnsigned(iso, m->at),
-                                   v8::Signature::New(iso, template_of(rt, iface)), int(m->required), v8::ConstructorBehavior::kThrow)->GetFunction(cx).ToLocal(&f)) return;
+    if (!member_function(rt, *m)->GetFunction(cx).ToLocal(&f)) return;
     if (m->kind == NT_V8_GETTER) get = f;
     else if (m->kind == NT_V8_SETTER) set = f;
     else (void)holder->DefineOwnProperty(cx, literal(iso, name), f);
   }
   if (!get.IsEmpty()) holder->SetAccessorProperty(literal(iso, name), get, set);
 }
-void show_hidden(World *w, bool on) {
-  nt_v8_rt *rt = w->rt;
-  Local<v8::Context> cx = w->context.Get(rt->iso);
+// __native(name): a hidden member, for the engine's own scripts.
+void native_called(const v8::FunctionCallbackInfo<Value> &info) {
+  v8::Isolate *iso = info.GetIsolate();
+  auto *rt = static_cast<nt_v8_rt *>(iso->GetData(0));
+  if (!info[0]->IsString()) return;
+  std::string name = utf8(iso, info[0].As<v8::String>());
   for (const Method *m : rt->hidden) {
-    Local<v8::Object> holder = holder_of(w, *m);
-    if (holder.IsEmpty()) continue;
-    if (on) define_members(w, holder, m->iface, m->name);
-    else (void)holder->Delete(cx, literal(rt->iso, m->name));
+    Local<v8::Function> f;
+    if (m->name != name) continue;
+    if (member_function(rt, *m)->GetFunction(iso->GetCurrentContext()).ToLocal(&f)) info.GetReturnValue().Set(f);
+    return;
   }
+}
+// The global object is the place, since it alone takes and loses a property without much work.
+void show_hidden(World *w, bool on) {
+  v8::Isolate *iso = w->rt->iso;
+  Local<v8::Context> cx = w->context.Get(iso);
+  Local<v8::Function> f;
+  if (!on) (void)cx->Global()->Delete(cx, literal(iso, "__native"));
+  else if (v8::Function::New(cx, native_called, {}, 1, v8::ConstructorBehavior::kThrow).ToLocal(&f)) (void)cx->Global()->DefineOwnProperty(cx, literal(iso, "__native"), f);
 }
 // Has the host make a group. What the page has put in place of a member meanwhile stays.
 void load_late(World *w, uint32_t group) {
@@ -854,13 +868,14 @@ void load_late(World *w, uint32_t group) {
     for (size_t i = 0; i < rt->interfaces.size(); i++)
       if (rt->interfaces[i].name == m->name) (void)holder->SetLazyDataProperty(cx, key, interface_wanted, v8::Integer::New(iso, int32_t(i)), v8::DontEnum);
   }
-  if (!rt->loading++) show_hidden(w, true);
+  // A group with a maker gets what it needs from the host as arguments.
+  if (!each && !rt->loading++) show_hidden(w, true);
   Local<Value> data[] = {v8::Integer::NewFromUnsigned(iso, rt->late[group][0]->op), v8::Number::New(iso, group)};
   Local<v8::Function> f;
   Local<Value> maker;
   if (v8::Function::New(cx, function_called, v8::Array::New(iso, data, 2), 0, v8::ConstructorBehavior::kThrow).ToLocal(&f) && f->Call(cx, v8::Undefined(iso), 0, nullptr).ToLocal(&maker) && maker->IsFunction())
     w->makers[group].Reset(iso, maker.As<v8::Function>());
-  if (!--rt->loading) show_hidden(w, false);
+  if (!each && !--rt->loading) show_hidden(w, false);
   for (const Theirs &t : theirs) put_back(cx, t.holder, t.key, t.desc);
 }
 void late_get(const v8::FunctionCallbackInfo<Value> &info) {
@@ -1496,7 +1511,7 @@ const intptr_t *references() {
     std::vector<intptr_t> r;
     auto add = [&r](auto f) { r.push_back(reinterpret_cast<intptr_t>(f)); };
     add(member_called), add(interface_called), add(interface_wanted), add(function_called), add(blank_called), add(field_called);
-    add(late_get), add(late_set), add(index_get), add(name_get), add(name_set), add(name_delete), add(name_list);
+    add(late_get), add(late_set), add(native_called), add(index_get), add(name_get), add(name_set), add(name_delete), add(name_list);
     for (char c = 'A'; c <= 'z'; c++)
       if (near_callback(c)) add(near_callback(c));
     add(&type_call), add(type_call.GetAddress()), add(type_call.GetTypeInfo());
