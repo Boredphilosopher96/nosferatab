@@ -3810,9 +3810,22 @@ static void fill_world(nt_v8_rt *rt, World *w, World *heir) {
   v8::Isolate *iso = rt->iso;
   uint32_t id = w->id;
   Local<v8::Context> cx;
+  // What the window of the page before has of its own, and the object that holds it.
+  std::vector<Local<v8::String>> left;
+  Local<Value> behind;
   if (heir) {
     Local<v8::Context> old = heir->context.Get(iso);
     Local<v8::Object> window = old->Global();
+    if (heir->bequeaths) {
+      v8::Context::Scope cs(old);
+      Local<v8::Array> names;
+      if (window->GetOwnPropertyNames(old, v8::ALL_PROPERTIES, v8::KeyConversionMode::kConvertToString).ToLocal(&names))
+        for (uint32_t i = 0; i < names->Length(); i++) {
+          Local<Value> key;
+          if (names->Get(old, i).ToLocal(&key) && key->IsString()) left.push_back(key.As<v8::String>());
+        }
+    }
+    behind = window->GetPrototype();
     old->DetachGlobal();
     cx = new_context(rt, window);
     // Unless told otherwise the token is the window itself, which pages of the old origin may have.
@@ -3843,6 +3856,16 @@ static void fill_world(nt_v8_rt *rt, World *w, World *heir) {
     Local<Value> inner = g->GetPrototype();
     if (inner->IsObject() && is_wrapper(inner.As<v8::Object>())) identify(rt, inner.As<v8::Object>(), own);
   }
+  for (Local<v8::String> key : left) {
+    if (cx->Global()->HasOwnProperty(cx, key).FromMaybe(true)) continue;
+    Local<v8::Context> old = heir->context.Get(iso);
+    Local<Value> desc;
+    {
+      v8::Context::Scope os(old);
+      if (!behind.As<v8::Object>()->GetOwnPropertyDescriptor(old, key).ToLocal(&desc)) continue;
+    }
+    put_back(cx, cx->Global(), key, desc);
+  }
   if (w->friend_of) make_friends(rt, w);
   nt_inspector_world(rt, w, true);
 }
@@ -3852,6 +3875,7 @@ void nt_v8_share(nt_v8_rt *rt, uint32_t from, uint32_t to) {
   w->friend_of = rt->worlds[from].get();
   if (!w->context.IsEmpty()) make_friends(rt, w);
 }
+void nt_v8_bequeath(nt_v8_rt *rt, uint32_t world) { rt->worlds[world]->bequeaths = true; }
 void nt_v8_set_token(nt_v8_rt *rt, uint32_t world, const uint8_t *token, size_t len) {
   rt->shares = true;
   Enter e(rt);

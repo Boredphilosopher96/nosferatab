@@ -122,7 +122,6 @@ pub const NAVIGATION_SETUP: str = r#"inside => {
 
   // Events
 
-  let running = null;
   class NavigateEvent extends Event {
     #v; #nav = null;
     constructor(type, init) {
@@ -152,6 +151,7 @@ pub const NAVIGATION_SETUP: str = r#"inside => {
     get info() { return this.#v.info; }
     get hasUAVisualTransition() { return this.#v.hasUAVisualTransition; }
     get sourceElement() { return this.#v.sourceElement; }
+    static { setInfo = (e, info) => { e.#v.info = info; }; }
     #check(method) {
       const start = `Failed to execute '${method}' on 'NavigateEvent': `;
       if (!isActive()) throw new DOMException(`${start}${method}() may not be called in a detached window.`, 'InvalidStateError');
@@ -185,6 +185,7 @@ pub const NAVIGATION_SETUP: str = r#"inside => {
       scrollFor(nav);
     }
   }
+  var setInfo;
   class NavigationCurrentEntryChangeEvent extends Event {
     #type; #from;
     constructor(type, init) {
@@ -218,12 +219,13 @@ pub const NAVIGATION_SETUP: str = r#"inside => {
       const to = resolve(given);
       if (to === null) throw new DOMException(`${start}Invalid URL '${given}'.`, 'SyntaxError');
       if ((facts(to) & 8) === 0) throw new DOMException(`${start}Cannot redirect to URL '${to}' in a window with origin '${origin}' and URL '${location.href}'.`, 'SecurityError');
-      const state = o.hasState ? clone(o.state) : undefined;
+      // Only navigations of this API have a state of their own.
+      const hasState = o.hasState && nav.tracker !== null, state = hasState ? clone(o.state) : undefined;
       if (o.history !== 'auto') nav.type = o.history;
       nav.url = to;
-      if (o.hasState) nav.state = { state };
-      setUrl(nav.event.destination, to, state, o.hasState);
-      if (o.hasInfo) nav.info = o.info;
+      if (hasState) nav.state = { state };
+      setUrl(nav.event.destination, to, state, hasState);
+      if (o.hasInfo) setInfo(nav.event, o.info);
     }
     addHandler(handler) {
       if (typeof handler !== 'function') throw new TypeError("Failed to execute 'addHandler' on 'NavigationPrecommitController': parameter 1 is not of type 'Function'.");
@@ -261,13 +263,37 @@ pub const NAVIGATION_SETUP: str = r#"inside => {
     const t = nav.transition;
     nav.controller.abort(error);
     if (ongoing === nav) ongoing = null;
-    yield [navigation, new ErrorEvent('navigateerror', { error, message: messageOf(error), filename: location.href })];
+    yield [navigation, new ErrorEvent('navigateerror', { error, message: messageOf(error), ...placeOf(error) })];
     nav.tracker?.refuse(error);
     if (!t) return;
     t.committed.reject(error), t.finished.reject(error);
     if (transition === t.object) transition = null;
   }
   const messageOf = e => { try { return isObject(e) && 'message' in e ? (e instanceof DOMException ? `Uncaught ${e.name}: ${e.message}` : `Uncaught ${e}`) : `Uncaught ${e}`; } catch { return ''; } };
+
+  // Where an error comes from, or the script that runs now.
+  const placeOf = error => {
+    for (const e of [error, new Error()]) {
+      let lines;
+      try { lines = `${e.stack}`.split('\n'); } catch { continue; }
+      for (const line of lines) {
+        const found = /((?:https?|file|blob|data|about):.*):(\d+):(\d+)\)?$/.exec(line);
+        if (found) return { filename: found[1], lineno: +found[2], colno: +found[3] };
+      }
+    }
+    return { filename: location.href };
+  };
+  // Entries are gone, and whatever was to lead there has to stop.
+  function* dispose(before) {
+    const gone = before.filter(e => !all.includes(e)), keys = gone.map(e => raw(e).key);
+    for (const k of keys) {
+      const tracker = heading.get(k);
+      heading.delete(k);
+      tracker?.refuse(stopped());
+    }
+    if (ongoing && !ongoing.committed && gone.includes(ongoing.entry)) yield* abort(ongoing, stopped());
+    for (const e of gone) yield [e, new Event('dispose')];
+  }
 
   const steps = {
     // Fires `navigate`. Answers 0 to stop, 1 to go on, 2 to change only the address and 3 to do nothing
@@ -280,12 +306,13 @@ pub const NAVIGATION_SETUP: str = r#"inside => {
         tracker = entry ? heading.get(entry.key) ?? null : null;
         if (tracker) heading.delete(entry.key);
       } else coming = null;
-      if (ongoing) yield* abort(ongoing, stopped());
+      // Those who hear of one that ends can begin another.
+      while (ongoing) yield* abort(ongoing, stopped());
       if (!isActive()) return 0;
       const state = tracker?.hasState ? tracker.state : type === 'reload' || same && hashChange ? current()?.getState() : undefined;
       const destination = new NavigationDestination(key, { url, entry, same, state });
       const controller = new AbortController();
-      const nav = { type, url, same, tracker, controller, dispatching: true, intercepted: false, committed: false, over: false, handlers: [], before: [], reset: undefined, scroll: undefined, scrolled: false, moved: false, from: current(), transition: null, state: null };
+      const nav = { type, url, same, entry, tracker, controller, dispatching: true, intercepted: false, committed: false, over: false, handlers: [], before: [], reset: undefined, scroll: undefined, scrolled: false, moved: false, from: current(), transition: null, state: null };
       const event = nav.event = new NavigateEvent('navigate', { cancelable, navigationType: type, destination, canIntercept, userInitiated, hashChange, signal: controller.signal, info: tracker?.info,
         downloadRequest: download, formData, sourceElement, [key]: nav });
       ongoing = nav;
@@ -307,7 +334,8 @@ pub const NAVIGATION_SETUP: str = r#"inside => {
       }, e => { if (!nav.over && isActive()) drive(abort(nav, e)); });
       return 3;
     },
-    // The entry is another one now, or has another address.
+    // The entry is another one now, or has another address. The handlers begin in the same breath, before any
+    // promise settles.
     *changed(type) {
       const from = current(), before = all;
       const nav = ongoing && (ongoing.same || ongoing.intercepted) && !ongoing.committed ? ongoing : null;
@@ -321,15 +349,11 @@ pub const NAVIGATION_SETUP: str = r#"inside => {
         nav.tracker?.committed.resolve(now);
         nav.transition?.committed.resolve();
       }
-      if (from) yield [navigation, new NavigationCurrentEntryChangeEvent('currententrychange', { navigationType: type, from })];
-      for (const e of before) if (!all.includes(e)) yield [e, new Event('dispose')];
-    },
-    // The browser is done with its part.
-    *settle() {
-      const nav = ongoing;
-      if (!nav || !nav.committed || nav.settling || nav.over) return;
-      nav.settling = true;
-      const promises = nav.handlers.map(f => call(f));
+      if (from) once(new NavigationCurrentEntryChangeEvent('currententrychange', { navigationType: type, from }));
+      drive(dispose(before));
+      if (!nav || nav.over || !isActive()) return;
+      nav.spot = [scrollX, scrollY];
+      const promises = nav.handlers.map(f => isActive() ? call(f) : Promise.reject(stopped()));
       if (!promises.length) promises.push(Promise.resolve());
       waitForAll(promises, () => {
         if (nav.over || !isActive()) return;
@@ -357,14 +381,16 @@ pub const NAVIGATION_SETUP: str = r#"inside => {
     *lost(k) {
       const tracker = heading.get(k);
       heading.delete(k);
-      tracker?.refuse(new DOMException('Invalid key', 'InvalidStateError'));
+      tracker?.refuse(stopped());
     },
     // Other frames can take entries away.
     *pruned() {
       const before = all;
       refresh();
-      for (const e of before) if (!all.includes(e)) yield [e, new Event('dispose')];
+      yield* dispose(before);
     },
+    // For the window's next document: gives its `navigation` the handlers that this one has.
+    give: () => to => { for (const name of EVENTS) if (navigation[`on${name}`]) to[`on${name}`] = navigation[`on${name}`]; },
   };
 
   let isWatching = false;
@@ -373,7 +399,11 @@ pub const NAVIGATION_SETUP: str = r#"inside => {
     isWatching = true;
     document.addEventListener('focusin', () => { if (ongoing && !ongoing.dispatching) ongoing.moved = true; }, true);
   };
-  const scrollFor = nav => { nav.scrolled = true; scrollNow(nav.type === 'traverse' || nav.type === 'reload'); };
+  const scrollFor = nav => {
+    nav.scrolled = true;
+    // Going back doesn't take the window from where a script has put it meanwhile.
+    if (nav.type !== 'traverse' || nav.spot[0] === scrollX && nav.spot[1] === scrollY) scrollNow(nav.type === 'traverse');
+  };
   const finish = (nav, isGood) => {
     if (!nav.intercepted) return;
     if (nav.reset !== 'manual' && !nav.moved) resetFocus();
@@ -407,12 +437,15 @@ pub const NAVIGATION_SETUP: str = r#"inside => {
     const k = entry.key, before = heading.get(k);
     if (before) return before.result;
     const tracker = new Tracker(pendingInfo, undefined, false);
-    if (!traverse(entry.id)) return wrong('Invalid key');
+    const answer = traverse(entry.id);
+    if (answer === 2) return wrong('The sandbox of this window does not allow it to take others along.', 'SecurityError');
+    if (!answer) return wrong('Invalid key');
     heading.set(k, tracker);
     return tracker.result;
   };
   let pendingInfo;
 
+  const EVENTS = ['navigate', 'navigatesuccess', 'navigateerror', 'currententrychange'];
   class Navigation extends EventTarget {
     constructor(k) { illegal(k, 'Navigation'); super(); }
     entries() { if (!isActive()) return []; refresh(); return [...all]; }
@@ -437,8 +470,8 @@ pub const NAVIGATION_SETUP: str = r#"inside => {
       const given = `${url}`, o = options_(options, start, true);
       const to = resolve(given);
       if (to === null) return wrong(`Invalid URL '${given}'.`, 'SyntaxError');
-      if (o.history === 'push' && ((facts() & 16) !== 0 || to.startsWith('javascript:'))) return wrong("A \"push\" navigation was explicitly requested, but only a \"replace\" navigation is possible " +
-        (to.startsWith('javascript:') ? 'when navigating to a javascript: URL.' : 'while on the initial about:blank document.'), 'NotSupportedError');
+      if (to.startsWith('javascript:')) return wrong('A navigation to a javascript: URL is not possible.', 'NotSupportedError');
+      if (o.history === 'push' && (facts() & 16) !== 0) return wrong('A "push" navigation was explicitly requested, but only a "replace" navigation is possible while on the initial about:blank document.', 'NotSupportedError');
       let state;
       try { state = clone(o.state); } catch (e) { return refused(e); }
       const no = inactive();
@@ -481,7 +514,7 @@ pub const NAVIGATION_SETUP: str = r#"inside => {
       return this.canGoForward ? this.#move(all[at + 1], info) : wrong('Cannot go forward');
     }
   }
-  for (const [C, names] of [[Navigation, ['navigate', 'navigatesuccess', 'navigateerror', 'currententrychange']], [NavigationHistoryEntry, ['dispose']], [NavigationDestination], [NavigationTransition],
+  for (const [C, names] of [[Navigation, EVENTS], [NavigationHistoryEntry, ['dispose']], [NavigationDestination], [NavigationTransition],
     [NavigationActivation], [NavigateEvent], [NavigationCurrentEntryChangeEvent], [NavigationPrecommitController]]) expose(C, names);
 
   const navigation = new Navigation(key);

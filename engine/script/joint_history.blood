@@ -67,6 +67,8 @@ pub fn Trail.go(mut t: Trail, to: u64) {
 @derive(Copy)
 priv enum Placing {
     New
+    /// The same, whatever its address is.
+    Add
     Replace
     Reload
     /// One that was there before.
@@ -117,6 +119,8 @@ priv fn ask_traversed(top: Host, delta: i32, crossed: [(u32, i64)]) -> Option<Ve
     // To another document of the page itself.
     let all = crossed.to_vec()
     if all.is_empty() { all.push((OWN_STEP, 0)) }
+    // The outermost window hears of it first, and can stop it for all.
+    if all.find_index({ x => x.0 == OWN_STEP }) is .Some(k) { all.swap(0, k) }
     for (key, way) in all {
         let x = if key == OWN_STEP { top } else {
             let .Some(f) = frame_of_key(top, key) else { continue }
@@ -133,7 +137,16 @@ priv fn ask_traversed(top: Host, delta: i32, crossed: [(u32, i64)]) -> Option<Ve
         if index < 0 || index >= l.entries.len().to_i64() { continue }
         let i = index.to_u64()
         match ask_page(x, Asking { kind: .Traverse, url: nt.net.Url.parse(l.entries[i].url, .None) ?? nt.net.Url.blank(), same: l.same[i], delta, id: l.entries[i].id.clone() }) {
-            .Stop | .Later => { return .None }
+            .Later => { return .None }
+            .Stop => {
+                for (key, way) in all {
+                    if frame_of_key(top, key) is .Some(f) && host_in(f.0, f.1) is .Some(y) && y.group != x.group && listed(y) is .Some(l) {
+                        let k = l.at.to_i64() + way
+                        if k >= 0 && k < l.entries.len().to_i64() { tell_lost(y, l.entries[k.to_u64()].key) }
+                    }
+                }
+                return .None
+            }
             .Own => own.push(key)
             .Go => {}
         }
@@ -327,15 +340,26 @@ fn is_first_document(h: Host) -> bool {
 
 /// The document that a frame waited for takes its place in the history, just before it replaces the one
 /// that is there. Answers whether it was there before.
-priv fn enter_history(h: Host, node: nt.base.NodeRef) -> (Back, Came) {
+priv fn enter_history(h: Host, node: nt.base.NodeRef, by_script: bool) -> (Back, Option<Came>) {
     keep_entries(h, node)
     let new_step: Option<u32> = .None
     let back = Back.No
-    let came = Came { kind: .Push, from: .None }
+    let came: Option<Came> = .None
+    let first = if by_script { Option.Some(Stop.new(navigation(h, "about:blank"), .None)) } else { Option.None<Stop> }
     let _ = with_subframe(h, node) { mut f =>
-        let .Some((stop, placing)) = std.mem.replace(mut f.coming, .None) else { return }
         let s = f.stops.len()
+        if by_script {
+            // The document keeps its place, and its entry gets a new name.
+            f.coming = .None
+            if s == 0 { if std.mem.replace(mut first, .None) is .Some(stop) { f.stops.push(stop) } }
+            let at = f.stops[f.stop].at
+            came = .Some(Came { kind: .Replace, from: if s == 0 { .None } else { .Some(f.stops[f.stop].entries[at].clone()) } })
+            f.stops[f.stop].entries[at].id = ""
+            return
+        }
+        let .Some((stop, placing)) = std.mem.replace(mut f.coming, .None) else { return }
         if s == 0 {
+            came = .Some(Came { kind: .Replace, from: .None })
             // The first document takes the place of the empty one that every frame begins with.
             if stop.markup.is_some() || !stop.entries[0].url.starts_with("about:blank") { f.stops.push(stop) }
             return
@@ -343,15 +367,19 @@ priv fn enter_history(h: Host, node: nt.base.NodeRef) -> (Back, Came) {
         let (i, at) = (f.stop, f.stops[f.stop].at)
         let old = f.stops[i].entries[at].clone()
         let is_there = f.stops[i].entries[at].url == stop.entries[0].url
-        came = Came { kind: match placing { .Stop { .. } => .Traverse, .Reload => .Reload, .Replace => .Replace, .New => if is_there { .Replace } else { .Push } }, from: .Some(old) }
+        came = .Some(Came { kind: match placing { .Stop { .. } => .Traverse, .Reload => .Reload, .Replace => .Replace, .Add => .Push, .New => if is_there { .Replace } else { .Push } }, from: .Some(old) })
         match placing {
             .Stop { at: to } => {
                 f.stop = to
                 back = .Traversed
             }
-            .Reload => { back = .Reloaded }
+            .Reload => {
+                back = .Reloaded
+                // It can end somewhere else.
+                f.stops[i].entries[at] = arrived(f.stops[i].entries[at], f.stops[i].from, stop.entries[at].url)
+            }
             // Loading the address that is there adds no entry.
-            _ if placing is .Replace || f.stops[i].entries[at].url == stop.entries[0].url => {
+            _ if placing is .Replace || placing is .New && is_there => {
                 // The others that the old document had are still there, and load it again.
                 let rest = f.stops[i].clone()
                 let (was, now) = (origin_at(rest.entries[at].url, rest.from), origin_at(stop.entries[0].url, stop.from))
@@ -375,6 +403,11 @@ priv fn enter_history(h: Host, node: nt.base.NodeRef) -> (Back, Came) {
     }
     if new_step is .Some(key) { add_step_of(topmost(h), key) }
     (back, came)
+}
+
+/// An entry whose document came from `url`. Nothing of it is for another origin.
+priv fn arrived(e: KeptEntry, from: nt.net.Url, url: str) -> KeptEntry {
+    if origin_at(e.url, from) == origin_at(url, from) { KeptEntry { url: url.clone(), ..e.clone() } } else { KeptEntry { url: url.clone() } }
 }
 
 /// Gives a document that came back to a frame what it had there.
@@ -417,7 +450,7 @@ priv fn go_back_to_place(h: Host, loaded: bool) -> bool needs { nt.text.Shaper, 
             w.history.has_restored = true
         }) }
     }
-    if loaded { go_to_fragment(h, false) }
+    if loaded { let _ = go_to_fragment(h, false) }
     true
 }
 
@@ -447,7 +480,7 @@ pub fn set_trail(h: Host, trail: Trail, before: u64, after: u64, back: Back) {
     for k in trail.at..steps.len() { if steps[k] == OWN_STEP { ahead += 1 } }
     own.truncate(trail.own_at + 1 + ahead)
     // A reload can end somewhere else.
-    own[trail.own_at].url = trail.urls[trail.at].clone()
+    own[trail.own_at] = arrived(own[trail.own_at], nt.net.Url.blank(), trail.urls[trail.at])
     if own.len() > 1 || back != .No || !own[0].key.is_empty() || !own[0].nav.is_empty() { bring(h, own, trail.own_at, trail.frames, back) }
     let _ = h.with_web() { mut w =>
         w.history.before = before

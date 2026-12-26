@@ -186,6 +186,7 @@ NT_API void nt_v8_world_close(nt_v8_rt *, uint32_t world);
  * then always works on the page of its `this`, and a wrapper of another page is no wrapper as an
  * argument. */
 NT_API void nt_v8_share(nt_v8_rt *, uint32_t from, uint32_t to);
+NT_API void nt_v8_bequeath(nt_v8_rt *, uint32_t world);  // what scripts add to its window goes to the world that takes it
 NT_API void nt_v8_set_token(nt_v8_rt *, uint32_t world, const uint8_t *token, size_t len);  // of a page that has an own `document.domain`
 /* The page of the script that made the current host call, which is not always that of the function it
  * called. Returns 0 when there is none or no worlds share. */
