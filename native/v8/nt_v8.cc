@@ -522,7 +522,7 @@ void called(const Method &m, const v8::FunctionCallbackInfo<Value> &info) {
   Args args(argc);
   Text text;
   for (uint32_t i = 0; i < argc; i++)
-    if (!convert(m, cx, i, m.args[std::min(i, declared - 1)], info[int(i)], text, args.at[i])) return;
+    if (char letter = m.args[std::min(i, declared - 1)]; !convert(m, cx, i, letter, letter == 't' ? info.NewTarget() : info[int(i)], text, args.at[i])) return;
   v8::ReturnValue<Value> rv = info.GetReturnValue();
   if (construct) identify(info.This(), m.iface, false, 0, 0);
   call_host(w, &m, m.op, info.This(), &rv, construct ? info.This() : Local<v8::Object>(), m.iface, args.at, argc, text);
@@ -1062,6 +1062,12 @@ void interface_wanted(Local<v8::Name>, const v8::PropertyCallbackInfo<Value> &in
     if (w && dom_exception(w).ToLocal(&f)) info.GetReturnValue().Set(f);
   } else if (template_of(rt, size_t(i))->GetFunction(cx).ToLocal(&f)) {
     info.GetReturnValue().Set(f);
+    // V8 links only the prototypes of templates. The constructors inherit from each other too.
+    Local<v8::Function> child = f, above;
+    for (i = rt->interfaces[size_t(i)].parent; i >= 0; i = rt->interfaces[size_t(i)].parent, child = above) {
+      if (!rt->interfaces[size_t(i)].tmpl.Get(iso)->GetFunction(cx).ToLocal(&above)) return;
+      if (child->GetPrototype() == above || !child->SetPrototype(cx, above).FromMaybe(false)) return;
+    }
   }
 }
 Local<v8::ObjectTemplate> global_template(nt_v8_rt *rt) {
@@ -1284,7 +1290,7 @@ int32_t nt_v8_member(nt_v8_rt *rt, uint32_t iface, uint32_t kind, uint32_t op, c
       if (!optional) m.required--;
       continue;
     }
-    if (!c || !strchr("SsENnfgdlbo", c)) return -1;
+    if (!c || !strchr("SsENnfgdlbot", c)) return -1;
     m.args += c;
     if (!optional) m.required++;
   }
