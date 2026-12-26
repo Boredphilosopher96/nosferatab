@@ -1,6 +1,7 @@
 #include "nt_v8_internal.h"
 
 #include <algorithm>
+#include <cmath>
 #include <mutex>
 
 extern "C" {
@@ -482,6 +483,60 @@ bool call_host(World *w, const Method *m, uint32_t op, Local<Value> self, v8::Re
   return f.answered;
 }
 
+// `Date` shows the page's own time, which the host tells. V8 asks its platform for the time, without
+// saying for whom.
+double (*g_real_time)(v8::Platform *);
+double page_time(v8::Platform *platform) {
+  v8::Isolate *iso = v8::Isolate::TryGetCurrent();
+  auto *rt = iso ? static_cast<nt_v8_rt *>(iso->GetData(0)) : nullptr;
+  if (rt && iso->InContext()) {
+    v8::HandleScope hs(iso);
+    World *w = world_of(iso->GetCurrentContext());
+    if (w) {
+      double now = 0;
+      Frame f{nullptr, w, nullptr};
+      f.outer = rt->frame;
+      f.number = &now;
+      nt_v8_call call{rt, rt->user, w->group->id, w->id, NT_V8_CLOCK, 0, {}};
+      rt->frame = &f;
+      rt->host(&call, nullptr, 0, reinterpret_cast<const uint8_t *>(""), 0);
+      rt->frame = f.outer;
+      if (now > 0) return now;
+    }
+  }
+  return g_real_time(platform);
+}
+int64_t page_time_ms(v8::Platform *p) { return int64_t(std::floor(page_time(p))); }
+double page_time_whole(v8::Platform *p) { return std::floor(page_time(p)); }
+
+// Where a virtual function is in its class's table, by the C++ ABI of both systems.
+template <class F>
+size_t slot_of(F f) {
+  struct { uintptr_t at; ptrdiff_t adjust; } m;
+  static_assert(sizeof m == sizeof f);
+  memcpy(&m, &f, sizeof m);
+  return (m.adjust & 1 ? m.at : m.at - 1) / sizeof(void *);
+}
+// The platform belongs to the archive, and most of its functions take types of the archive's C++
+// library, so no class of ours can stand in for it. It gets a copy of its own table instead, with
+// other functions for the time of day.
+void take_over_clock(v8::Platform *p) {
+  size_t whole = slot_of(&v8::Platform::CurrentClockTimeMilliseconds), plain = slot_of(&v8::Platform::CurrentClockTimeMillis),
+         fine = slot_of(&v8::Platform::CurrentClockTimeMillisecondsHighResolution);
+  // Two words stand before the table: an offset and the type. Seven more functions come after the clock's.
+  const size_t before = 2, count = std::max({whole, plain, fine}) + 1 + 7;
+  static void *table[64];
+  if (before + count > 64) nt_die("the platform's table is longer than expected");
+  void ***object = reinterpret_cast<void ***>(p);
+  memcpy(table, *object - before, (before + count) * sizeof(void *));
+  void **functions = table + before;
+  memcpy(&g_real_time, &functions[plain], sizeof g_real_time);
+  functions[whole] = reinterpret_cast<void *>(page_time_ms);
+  functions[plain] = reinterpret_cast<void *>(page_time_whole);
+  functions[fine] = reinterpret_cast<void *>(page_time);
+  *object = functions;
+}
+
 struct Args {
   nt_v8_arg few[6];
   std::unique_ptr<nt_v8_arg[]> many;
@@ -509,7 +564,7 @@ void called(const Method &m, const v8::FunctionCallbackInfo<Value> &info) {
   Args args(argc);
   Text text;
   for (uint32_t i = 0; i < argc; i++)
-    if (!convert(m, cx, i, m.args[std::min(i, declared - 1)], info[int(i)], text, args.at[i])) return;
+    if (char letter = m.args[std::min(i, declared - 1)]; !convert(m, cx, i, letter, letter == 't' ? info.NewTarget() : info[int(i)], text, args.at[i])) return;
   if (m.waits) {
     Local<v8::Object> self = info.This();
     if (is_wrapper(self) && wait(w, m, field(self, kId), field(self, kClass) >> 1, args.at, argc, reinterpret_cast<const char *>(text.data()), text.size())) return;
@@ -570,7 +625,7 @@ std::vector<v8::CFunction> fast_forms(const Method &m) {
 void interface_called(const v8::FunctionCallbackInfo<Value> &info) {
   auto &k = *static_cast<Interface *>(info.Data().As<v8::External>()->Value(kMethodTag));
   if (k.construct) called(*k.construct, info);
-  else type_error(info.GetIsolate(), "Illegal constructor");
+  else type_error(info.GetIsolate(), (info.IsConstructCall() ? "Failed to construct '" + k.name + "': " : "") + "Illegal constructor");
 }
 
 // A function of nt_v8_host_function: its data is [op, data].
@@ -672,6 +727,16 @@ void describe_failure(nt_v8_rt *rt, Local<v8::Context> cx, Local<Value> thrown, 
     f.column = uint32_t(m->GetStartColumn(cx).FromMaybe(-1) + 1);
     Local<Value> url = m->GetScriptResourceName();
     if (!url.IsEmpty() && url->IsString()) f.url = utf8(iso, url.As<v8::String>());
+    // An error object counts as thrown where it was made, as in Chromium.
+    Local<v8::StackTrace> made;
+    if (thrown->IsNativeError() && f.message.rfind("SyntaxError", 0) != 0) made = v8::Exception::GetStackTrace(thrown);
+    if (!made.IsEmpty() && made->GetFrameCount() > 0) {
+      Local<v8::StackFrame> top = made->GetFrame(iso, 0);
+      Local<v8::String> name = top->GetScriptName();
+      f.line = uint32_t(top->GetLineNumber());
+      f.column = uint32_t(top->GetColumn());
+      f.url = name.IsEmpty() ? "" : utf8(iso, name);
+    }
   }
   World *w = world_of(cx);
   bool ours;
@@ -1092,6 +1157,12 @@ void interface_wanted(Local<v8::Name>, const v8::PropertyCallbackInfo<Value> &in
     if (w && dom_exception(w).ToLocal(&f)) info.GetReturnValue().Set(f);
   } else if (template_of(rt, size_t(i))->GetFunction(cx).ToLocal(&f)) {
     info.GetReturnValue().Set(f);
+    // V8 links only the prototypes of templates. The constructors inherit from each other too.
+    Local<v8::Function> child = f, above;
+    for (i = rt->interfaces[size_t(i)].parent; i >= 0; i = rt->interfaces[size_t(i)].parent, child = above) {
+      if (!rt->interfaces[size_t(i)].tmpl.Get(iso)->GetFunction(cx).ToLocal(&above)) return;
+      if (child->GetPrototype() == above || !child->SetPrototype(cx, above).FromMaybe(false)) return;
+    }
   }
 }
 Local<v8::ObjectTemplate> global_template(nt_v8_rt *rt) {
@@ -1160,6 +1231,29 @@ Group *group_at(nt_v8_rt *rt, uint32_t id) {
   v8::Context::Scope in_context(cx);            \
   v8::TryCatch tc(iso)
 
+void nt_report_stop(nt_v8_rt *rt, uint32_t ms) {
+  v8::Isolate *iso = rt->iso;
+  v8::HandleScope hs(iso);
+  World *w = iso->InContext() ? world_of(iso->GetCurrentContext()) : nullptr;
+  if (!w) return;
+  Report r;
+  r.kind = 3;
+  r.world = ms;
+  char text[80];
+  snprintf(text, sizeof text, "script ran %g s without a pause and was stopped", ms / 1000.0);
+  Failure &f = r.failure;
+  f.message = text;
+  Local<v8::StackTrace> trace = v8::StackTrace::CurrentStackTrace(iso, 1, v8::StackTrace::kDetailed);
+  if (trace->GetFrameCount()) {
+    Local<v8::StackFrame> top = trace->GetFrame(iso, 0);
+    if (Local<v8::String> s = top->GetScriptNameOrSourceURL(); !s.IsEmpty()) f.url = utf8(iso, s);
+    if (Local<v8::String> s = top->GetFunctionName(); !s.IsEmpty()) f.stack = utf8(iso, s);
+    f.line = uint32_t(top->GetLineNumber());
+    f.column = uint32_t(top->GetColumn());
+  }
+  w->group->reports.push_back(std::move(r));
+}
+
 extern "C" {
 
 void nt_v8_init(const uint8_t *flags, size_t flags_len, int32_t workers) {
@@ -1167,6 +1261,7 @@ void nt_v8_init(const uint8_t *flags, size_t flags_len, int32_t workers) {
   std::call_once(once, [&] {
     if (flags_len) v8::V8::SetFlagsFromString(reinterpret_cast<const char *>(flags), flags_len);
     g_platform = v8__Platform__NewUnprotectedDefaultPlatform(workers, false);
+    take_over_clock(g_platform);
     v8::V8::InitializePlatform(g_platform);
     v8::V8::Initialize();
     g_allocator = v8__ArrayBuffer__Allocator__NewDefaultAllocator();
@@ -1194,11 +1289,13 @@ nt_v8_rt *nt_v8_rt_new(nt_v8_host host, uint64_t user, uint64_t heap_limit) {
   rt->iso->SetHostImportModuleDynamicallyCallback(import_dynamic);
   rt->iso->SetHostInitializeImportMetaObjectCallback(import_meta);
   rt->iso->SetIsJSApiWrapperNativeErrorCallback(is_error_object);
+  nt_watch_add(rt);
   return rt;
 }
 void nt_v8_rt_free(nt_v8_rt *rt) {
   if (!rt) return;
   if (rt->frame) nt_die("a runtime was freed inside a host call");
+  nt_watch_remove(rt);
   for (size_t i = 0; i < rt->worlds.size(); i++) nt_v8_world_close(rt, uint32_t(i));
   nt_inspector_free(rt);
   // Every handle goes before the isolate.
@@ -1300,7 +1397,7 @@ int32_t nt_v8_member(nt_v8_rt *rt, uint32_t iface, uint32_t kind, uint32_t op, c
       if (!optional) m.required--;
       continue;
     }
-    if (!c || !strchr("SsENnfgdrlbo", c)) return -1;
+    if (!c || !strchr("SsENnfgdrlbot", c)) return -1;
     if (c == 'r') m.radii |= 1u << m.args.size();
     m.args += c;
     if (!optional) m.required++;
@@ -1439,7 +1536,7 @@ int32_t nt_v8_take_uncaught(nt_v8_rt *rt, uint32_t group, nt_v8_uncaught *o) {
   rt->taken = std::move(g->reports.front());
   g->reports.pop_front();
   Report &r = rt->taken;
-  if (r.kind && r.world < rt->worlds.size() && rt->worlds[r.world]) {
+  if (r.kind && r.kind != 3 && r.world < rt->worlds.size() && rt->worlds[r.world]) {
     Local<v8::Context> cx = rt->worlds[r.world]->context.Get(rt->iso);
     v8::Context::Scope cs(cx);
     Local<Value> reason = r.failure.value.Get(rt->iso);
@@ -1797,12 +1894,16 @@ uint64_t nt_v8_roots(nt_v8_rt *rt) { return rt->roots; }
 
 #define NT_ANSWER(rt)        \
   Frame *f = (rt)->frame;    \
-  if (!f) return;            \
+  if (!f || f->number) return; \
   f->answered = true
 void nt_v8_ret_undefined(nt_v8_rt *rt) { NT_ANSWER(rt); f->rv->SetUndefined(); }
 void nt_v8_ret_null(nt_v8_rt *rt) { NT_ANSWER(rt); f->rv->SetNull(); }
 void nt_v8_ret_bool(nt_v8_rt *rt, int32_t b) { NT_ANSWER(rt); f->rv->Set(b != 0); }
-void nt_v8_ret_number(nt_v8_rt *rt, double d) { NT_ANSWER(rt); f->rv->Set(d); }
+void nt_v8_ret_number(nt_v8_rt *rt, double d) {
+  if (rt->frame && rt->frame->number) { *rt->frame->number = d; return; }
+  NT_ANSWER(rt);
+  f->rv->Set(d);
+}
 void nt_v8_ret_text(nt_v8_rt *rt, const uint8_t *text, size_t len) {
   NT_ANSWER(rt);
   if (!len) return f->rv->SetEmptyString();
