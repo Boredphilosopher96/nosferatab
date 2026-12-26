@@ -45,6 +45,8 @@ priv struct Tab {
     loading: Option<Loading>
     /// Why the last navigation came to nothing, or empty.
     error: str
+    /// It came to a file, which is a download now.
+    saved: bool
     /// How many of its requests were not worth waiting for. See [[Browser.extend]].
     given_up: u64
     /// A command got more time because of requests, whose last answer the page may not have used yet.
@@ -61,7 +63,7 @@ priv struct Tab {
 
 fn Tab.new(id: u32, host: nt.script.Host, window: u32, owner: u32) -> Tab {
     Tab {
-        id, host, document: 0, last_document: 0, followed: 0, reported: 0, openings: 0, worlds: [], scripts: [], sessions: [], past: Past.new(), url: nt.net.Url.blank(), loading: .None, error: ""
+        id, host, document: 0, last_document: 0, followed: 0, reported: 0, openings: 0, worlds: [], scripts: [], sessions: [], past: Past.new(), url: nt.net.Url.blank(), loading: .None, error: "", saved: false
         given_up: 0, extended: false, online_since: 0, watched: .None, console: Console.new(), owners: [owner], profile: .None, window, held: false, parcel: .None
     }
 }
@@ -140,6 +142,11 @@ pub struct Browser {
     /// Connections, cookies and requests, which all pages share.
     pub net: nt.net.SessionRef
     priv windows: nt.script.Windows
+    /// Where files go.
+    folder: Folder
+    downloads: Vec<Download>
+    /// For [[Browser.take_offered]].
+    offered: Vec<str>
     /// Pages for [[Browser.take_opened]].
     priv opened: Vec<u32>
     priv tabs: Vec<Tab>
@@ -189,7 +196,7 @@ pub fn Browser.new(move options: Options) -> Browser {
     let net = nt.net.SessionRef.open(nt.net.Session.new())
     let windows = nt.script.Windows.open(nt.script.WindowOptions { hosts: options.hosts, net, virtual_time: options.virtual_time, numbers_nodes: options.events, canvas_words: options.canvas_words, limit: MAX_PAGES })
     Browser {
-        options: move options, net, windows, opened: [], tabs: [], next: 0, queue: [], waiting: [], batches: [], last_batch: 0
+        options: move options, net, windows, folder: Folder { path: "", by_guid: false }, downloads: [], offered: [], opened: [], tabs: [], next: 0, queue: [], waiting: [], batches: [], last_batch: 0
         replies: [], events: [], seeks: [], films: [], casts: [], unshown: .None, owes_pages: false, observes: false, heads: [], parts: [], owned: []
     }
 }
@@ -225,6 +232,7 @@ pub fn Browser.close(mut b: Browser) needs { std.sys.Fs, std.sys.Clock, std.task
         }
     }
     while !b.tabs.is_empty() { b.close_tab(b.tabs.len() - 1) }
+    b.drop_downloads()
     b.windows.close()
     b.net.close()
 }
@@ -321,6 +329,7 @@ pub fn Browser.turn(mut b: Browser) -> Turn
     b.options.hosts.set_fetcher(nt.net.Fetcher.token())
     b.show_last()
     if b.tend_windows() { return .Ran }
+    let saved = b.tend_downloads()
     // A client that asks again as soon as it has an answer must not keep the pages from their own work.
     if b.owes_pages {
         b.owes_pages = false
@@ -353,7 +362,10 @@ pub fn Browser.turn(mut b: Browser) -> Turn
     // A page of another context can have settled a promise that a session here awaits.
     if left is .Ran || b.collect_inspected() { return .Ran }
     // The front end can have a question about these at once, as it does when a document changed.
-    if b.events.len() > told { return .Ran }
+    if saved || b.events.len() > told { return .Ran }
+    // Files come in while the pages rest.
+    if left is .Idle && !b.downloads.is_empty() { return .Wait { until: std.sys.Clock.now() + 1_000_000_000, network: true } }
+    if left is .Wait { until, network: false } && !b.downloads.is_empty() { return .Wait { until, network: true } }
     left
 }
 
@@ -745,6 +757,11 @@ priv fn execute(mut b: Browser, page: u32, command: nt.proto.Command, mut blob: 
             }
             return .Done { answer: .Done }
         }
+        .Downloads { folder, by_guid } => {
+            b.folder = Folder { path: if folder.is_empty() { "" } else { file_of(folder, b.options.cwd) }, by_guid }
+            return .Done { answer: .Done }
+        }
+        .CancelDownload { guid } => { return .Done { answer: b.cancel_download(guid)? } }
         .Cookies => { return .Done { answer: b.cookies() } }
         .SetCookies { cookies } => {
             b.set_cookies(cookies)?
@@ -958,11 +975,12 @@ priv fn resume(mut b: Browser, page: u32, command: nt.proto.Command, since: u64,
         .Navigate { .. } => {
             if b.tabs[i].loading.is_some() { return .Later { within_ms: DOCUMENT_MS } }
             // A failed load leaves the page that was there.
-            if !b.tabs[i].error.is_empty() { fail failure("load_failed", b.tabs[i].error.clone(), "") }
+            if !b.tabs[i].error.is_empty() { fail failure(if b.tabs[i].saved { "download" } else { "load_failed" }, b.tabs[i].error.clone(), "") }
             .Done { answer: .Navigating { document: b.tabs[i].document } }
         }
         .Open { url, until, timeout_ms } => {
             if b.tabs[i].loading.is_some() { return .Later { within_ms: timeout_ms } }
+            if b.tabs[i].saved { fail failure("download", "$url is a file to download, not a page", "the page stays where it was") }
             if !b.tabs[i].error.is_empty() { fail failure("load_failed", "can't load $url: ${b.tabs[i].error}", "") }
             if !nt.script.has_reached(h, if until == .Load { .Load } else { .Idle }) { return .Later { within_ms: timeout_ms } }
             b.hear(i)
@@ -1123,6 +1141,7 @@ fn Browser.navigate(mut b: Browser, i: u64, url: view str, how: Arrival)
     }
     b.tabs[i].last_document += 1
     b.tabs[i].error = ""
+    b.tabs[i].saved = false
     let document = b.tabs[i].last_document
     let parsed = nt.net.Url.parse(url, .None)
     let href = match parsed { .Some(u) => u.href(), .None => url.to_owned() }
@@ -1166,11 +1185,27 @@ priv fn Browser.advance_document(mut b: Browser, i: u64) -> bool
         s.take_news(owner)
     } ?? []
     let answer: Option<nt.net.News> = .None
-    for n in move news { if n is .Loaded { .. } || n is .Failed { .. } { answer = .Some(move n) } }
+    let pieces: Vec<nt.net.News> = []
+    for n in move news {
+        if n is .Loaded { .. } || n is .Failed { .. } && pieces.is_empty() { answer = .Some(move n) } else if n is .Began { .. } || !pieces.is_empty() { pieces.push(move n) }
+    }
+    if !pieces.is_empty() {
+        b.turn_to_file(i, move pieces)
+        return true
+    }
     let reason = ""
     match move answer {
         .None => { return false }
-        .Some(.Loaded { id: _, head, body }) => {
+        .Some(.Loaded { id, head, body }) => {
+            if nt.page.file_type(head, body) is .Some(real) {
+                nt.net.put_header(mut head.headers, "content-type", real)
+                let whole: Vec<nt.net.News> = []
+                whole.push(.Began { id, head: move head })
+                whole.push(.Piece { id, bytes: move body })
+                whole.push(.Ended { id })
+                b.turn_to_file(i, move whole)
+                return true
+            }
             let view = b.tabs[i].host.page.with({ mut p => p.options.viewport }) ?? viewport(1280, 720, 1.0)?
             let media = b.tabs[i].host.page.with({ mut p => p.options.media }) ?? nt.css.Media { width: 0.0, height: 0.0 }
             let next = b.new_page(view, media, owner)?
@@ -1192,6 +1227,17 @@ priv fn Browser.advance_document(mut b: Browser, i: u64) -> bool
     b.tabs[i].error = reason.clone()
     b.tell(b.tabs[i].id, .Failed { document, url, error: reason })
     true
+}
+
+/// What a navigation led to is a file. The page stays, and the file goes on without it.
+priv fn Browser.turn_to_file(mut b: Browser, i: u64, move news: Vec<nt.net.News>) needs { std.sys.Clock } {
+    let old = std.mem.replace(mut b.tabs[i].loading, .None)
+    let .Some(l) = move old else { return }
+    let page = b.tabs[i].id
+    b.tabs[i].error = "net::ERR_ABORTED"
+    b.tabs[i].saved = true
+    b.tell(page, .Failed { document: l.document, url: l.url.clone(), error: "net::ERR_ABORTED" })
+    b.save(page, l.owner, l.url, "", "", move news)
 }
 
 priv fn Browser.commit(mut b: Browser, i: u64, document: u32, how: Arrival, move next: nt.page.Page, file: nt.page.Fetched, asked: nt.net.Url, move mime: str)

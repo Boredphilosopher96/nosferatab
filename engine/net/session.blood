@@ -71,6 +71,8 @@ priv struct Load {
     keeps: bool
     /// What has gone to the page in pieces, if the cache wants it.
     copy: Vec<u8>
+    /// The answer is for the disk. Drivers hear no more of it, and neither they nor the cache keep it.
+    is_file: bool
 }
 
 /// What `URL.createObjectURL` made an address for.
@@ -200,10 +202,11 @@ pub fn Session.start(mut s: Session, move ask: Ask) -> RequestId {
     s.next_id += 1
     let url = ask.url.clone()
     let blob = s.find_blob(url)
+    let is_file = ask.saves
     s.loads.push(Load {
         id, ask: move ask, url: move url, wire_url: .None, wire_headers: .None, state: .New, after: .None, head: .None, body: [], redirects: 0
         strayed: false, next: .None, preflighted: false, timing: Timing.none(), head_size: 0, received: 0, started: -1.0, blob: move blob
-        sent: [], stale: .None, cached: false, keeps: false, copy: []
+        sent: [], stale: .None, cached: false, keeps: false, copy: [], is_file
     })
     id
 }
@@ -250,12 +253,32 @@ priv fn Session.find_blob(s: Session, url: Url) -> Option<Local> {
     .None
 }
 
+/// Whether drivers hear of this request.
+priv fn Session.tells(s: Session, i: u64) -> bool { s.observed && !s.loads[i].is_file }
+
+/// Turns the answer into a file. For a driver the request ends here, as in Chromium.
+priv fn become_file(mut s: Session, i: u64) {
+    note_response(mut s, i)
+    if s.tells(i) {
+        s.notes.push(.Failed {
+            id: s.loads[i].id, owner: s.loads[i].ask.owner, purpose: s.loads[i].ask.purpose, reason: "net::ERR_ABORTED", detail: "", canceled: true, at: s.now
+        })
+    }
+    s.loads[i].is_file = true
+    s.loads[i].keeps = false
+    // It can be larger than memory.
+    s.loads[i].ask.stream = true
+}
+
+/// Whether an answer to a navigation is something that Chromium saves.
+priv fn brings_file(l: Load) -> bool { l.ask.purpose == .Document && !l.is_file && l.next.is_none() && match l.head { .Some(h) => h.is_file(), .None => false } }
+
 priv fn Session.stop(mut s: Session, i: u64) {
     if s.loads[i].state == .Done { return }
     if s.loads[i].state == .Sent || s.loads[i].state == .Preflight { s.doomed.push(s.loads[i].id) }
     s.write_log(i, "net::ERR_ABORTED", false)
     s.loads[i].state = .Done
-    if s.observed {
+    if s.tells(i) {
         s.notes.push(.Failed {
             id: s.loads[i].id, owner: s.loads[i].ask.owner, purpose: s.loads[i].ask.purpose, reason: "net::ERR_ABORTED", detail: "", canceled: true, at: s.now
         })
@@ -462,7 +485,7 @@ priv fn Session.find(s: Session, id: RequestId) -> Option<u64> {
 priv fn pauses(s: Session, i: u64, stage: Stage) -> bool {
     let .Some(x) = s.settings_of(s.loads[i].ask.owner) else { return false }
     // Chromium asks nobody about these, so drivers don't expect the question.
-    if x.patterns.is_empty() || s.loads[i].url.scheme is "data" | "blob" | "about" { return false }
+    if x.patterns.is_empty() || s.loads[i].ask.saves || s.loads[i].url.scheme is "data" | "blob" | "about" { return false }
     let url = s.loads[i].url.without_fragment()
     for p in x.patterns {
         if p.stage == stage && (p.purpose ?? s.loads[i].ask.purpose) == s.loads[i].ask.purpose && glob(p.url, url) { return true }
@@ -575,7 +598,7 @@ priv fn send(mut s: Session, i: u64) needs { Fetcher, std.sys.Fs } {
             if find_header(e.headers, "last-modified") is .Some(date) { headers.push(Header { name: "If-Modified-Since", value: date.to_owned() }) }
         }
     }
-    if s.observed {
+    if s.tells(i) {
         // The library adds this one.
         let wire = [Header { name: "Host", value: s.loads[i].url.host_port() }].to_vec()
         for h in headers { wire.push(h.clone()) }
@@ -589,7 +612,7 @@ priv fn send(mut s: Session, i: u64) needs { Fetcher, std.sys.Fs } {
 
 priv fn note_sent(mut s: Session, i: u64, headers: Vec<Header>) {
     let after = std.mem.take(mut s.loads[i].after)
-    if !s.observed { return }
+    if !s.tells(i) { return }
     s.notes.push(.Sent {
         id: s.loads[i].id, owner: s.loads[i].ask.owner, url: s.loads[i].url.href(), method: s.loads[i].ask.method.clone(), headers: headers.clone()
         body: s.loads[i].ask.body.clone(), purpose: s.loads[i].ask.purpose, after: move after, at: s.now, wall: s.wall
@@ -639,10 +662,10 @@ priv fn take_event(mut s: Session, move e: Event) needs { Fetcher } {
                 give_up(mut s, i, "net::ERR_INSUFFICIENT_RESOURCES", "the answer is larger than 1 GB")
                 return
             }
-            if s.observed { s.notes.push(.Received { id, owner: s.loads[i].ask.owner, bytes: bytes.len(), at: s.now }) }
+            if s.tells(i) { s.notes.push(.Received { id, owner: s.loads[i].ask.owner, bytes: bytes.len(), at: s.now }) }
             if streams(s, i) {
                 if s.loads[i].keeps { s.loads[i].copy.push_bytes(bytes) }
-                if s.observed { keep_body(mut s, id, bytes) }
+                if s.tells(i) { keep_body(mut s, id, bytes) }
                 s.mail.push(Mail { owner: s.loads[i].ask.owner, news: .Piece { id, bytes: move bytes } })
             } else if s.loads[i].body.is_empty() {
                 let all = announced(s.loads[i].head)
@@ -816,18 +839,19 @@ priv fn take_head(mut s: Session, i: u64, status: u16, move reason: str, http: u
         }
     }
     s.loads[i].head = .Some(move head)
+    if brings_file(s.loads[i]) && !pauses(s, i, .Response) { become_file(mut s, i) }
     if s.loads[i].next.is_none() && streams(s, i) {
         note_response(mut s, i)
         if s.loads[i].head is .Some(h) { s.mail.push(Mail { owner: s.loads[i].ask.owner, news: .Began { id: s.loads[i].id, head: h.clone() } }) }
         // What a file or a driver gave is here already.
         let first = std.mem.take(mut s.loads[i].body)
-        if !first.is_empty() && s.observed { keep_body(mut s, s.loads[i].id, first) }
+        if !first.is_empty() && s.tells(i) { keep_body(mut s, s.loads[i].id, first) }
         if !first.is_empty() { s.mail.push(Mail { owner: s.loads[i].ask.owner, news: .Piece { id: s.loads[i].id, bytes: move first } }) }
     }
 }
 
 priv fn note_response(mut s: Session, i: u64) {
-    if !s.observed { return }
+    if !s.tells(i) { return }
     if s.loads[i].head is .Some(h) {
         s.notes.push(.Responded { id: s.loads[i].id, owner: s.loads[i].ask.owner, purpose: s.loads[i].ask.purpose, head: h.clone(), at: s.now })
     }
@@ -853,6 +877,8 @@ priv fn conclude(mut s: Session, i: u64) {
         follow(mut s, i, next)
         return
     }
+    // Only now is it certain what the driver answers.
+    if brings_file(s.loads[i]) { become_file(mut s, i) }
     let timing = s.loads[i].timing
     let received = s.loads[i].received
     // The driver may have answered in place of the server after pieces were held back.
@@ -861,7 +887,7 @@ priv fn conclude(mut s: Session, i: u64) {
     if !live { note_response(mut s, i) }
     s.loads[i].state = .Done
     let body = std.mem.take(mut s.loads[i].body)
-    if s.observed {
+    if s.tells(i) {
         if !live { keep_body(mut s, id, body) }
         s.notes.push(.Finished { id, owner, received, timing, at: s.now })
     }
@@ -930,7 +956,7 @@ priv fn give_up(mut s: Session, i: u64, move reason: str, detail: str) {
     let owner = s.loads[i].ask.owner
     s.write_log(i, reason, false)
     s.loads[i].state = .Done
-    if s.observed { s.notes.push(.Failed { id, owner, purpose: s.loads[i].ask.purpose, reason: reason.clone(), detail: detail.clone(), canceled: false, at: s.now }) }
+    if s.tells(i) { s.notes.push(.Failed { id, owner, purpose: s.loads[i].ask.purpose, reason: reason.clone(), detail: detail.clone(), canceled: false, at: s.now }) }
     s.mail.push(Mail { owner, news: .Failed { id, reason: move reason, detail: detail.clone() } })
 }
 

@@ -159,6 +159,17 @@ the same `nt.driver.Browser` and the same isolate. Three things follow from that
 
 A context has at most 64 pages. After that `window.open` answers `null`, and the ledger says why.
 
+### Where do downloads go?
+
+An answer that Chromium would save (`nt.net.Head.is_file`) turns into a stream as soon as its headers are
+here, however large it is. It leaves its page and becomes a `Download` of the `Browser`, which writes the
+pieces as they come and goes on when the page closes. Links with `download` start such a request themselves.
+
+**A page chooses the name, the driver chooses the folder.** `nt.net.file_name` cuts everything out of the
+name that could lead elsewhere, by Chromium's rules, and the file is called by a random number until it is
+complete. Without `Browser.setDownloadBehavior` nothing is written: the driver hears of the download, and that
+it was canceled.
+
 ### Who waits for the drivers?
 
 **Ten lanes and one port: how does a command reach its lane, without a thread in between that costs every
