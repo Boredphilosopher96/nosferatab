@@ -113,6 +113,7 @@ struct World {
   Group *group;
   uint32_t id;
   bool main;  // the first of its group
+  bool worker = false;
   std::string name;
   World *friend_of = nullptr;  // whose objects its scripts may use, until both have globals
   v8::Global<v8::Context> context;
@@ -214,6 +215,7 @@ struct nt_v8_rt {
   World *last_world = nullptr;
   std::deque<Identity> windows;    // global objects can outlive their world
   int32_t window = -1;
+  int32_t location = -1;
   bool has_global = false;     // the global object's template is complete
   v8::Global<v8::Context> spare;  // for the next world
   std::vector<std::unique_ptr<World>> worlds;
@@ -237,6 +239,7 @@ struct nt_v8_rt {
   Report taken;
   std::string lent;
   Attributes lent_attributes;
+  v8::Global<v8::FunctionTemplate> worker_scope;  // of a worker's global object, whose prototype is not the window's
   v8::Global<v8::ObjectTemplate> error_object;  // of DOMExceptions
   Place places[2];  // what nt_v8_caller and nt_v8_site_of lent
   Inspector *inspector = nullptr;

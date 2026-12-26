@@ -57,6 +57,8 @@ typedef struct { nt_v8_rt *rt; uint64_t user; nt_v8_page page; uint32_t world, o
  * argument after the function's own is the group of that window. Without one the host throws what
  * strangers get. */
 #define NT_V8_STAND_IN 0x5f54u
+// The name with which a worker's world opens. No page or driver can give it.
+#define NT_V8_WORKER "\x01worker"
 /* The one entry into the host. Answer with one nt_v8_ret_* or nt_v8_throw_*. No answer means
  * undefined, or for a property handler that there is no such property. Returns 0 when it could not
  * finish. The scripts that run are then stopped, up to the outermost call into V8. */
@@ -130,6 +132,7 @@ NT_API void nt_v8_world_close(nt_v8_rt *, uint32_t world);
  * then always works on the page of its `this`, and a wrapper of another page is no wrapper as an
  * argument. */
 NT_API void nt_v8_share(nt_v8_rt *, uint32_t from, uint32_t to);
+NT_API void nt_v8_set_token(nt_v8_rt *, uint32_t world, const uint8_t *token, size_t len);  // of a page that has an own `document.domain`
 /* The page of the script that made the current host call, which is not always that of the function it
  * called. Returns 0 when there is none or no worlds share. */
 NT_API int32_t nt_v8_incumbent(nt_v8_rt *, nt_v8_page *);

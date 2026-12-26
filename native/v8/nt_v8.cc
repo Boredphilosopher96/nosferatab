@@ -5,6 +5,7 @@
 #include <cmath>
 #include <mutex>
 #include <thread>
+#include <unordered_set>
 
 extern "C" {
 v8::Platform *v8__Platform__NewUnprotectedDefaultPlatform(int workers, bool idle_tasks);
@@ -312,13 +313,14 @@ Local<v8::Object> new_object(World *w, uint32_t iface) {
     return o;
   }
   v8::Isolate *iso = w->rt->iso;
-  if (iface < w->patterns.size() && !w->patterns[iface].IsEmpty()) return w->patterns[iface].Get(iso)->Clone(iso);
+  bool alone = int32_t(iface) == w->rt->location;  // each world has one
+  if (!alone && iface < w->patterns.size() && !w->patterns[iface].IsEmpty()) return w->patterns[iface].Get(iso)->Clone(iso);
   Local<v8::Object> o;
   if (iface >= w->rt->interfaces.size()) nt_die("no such interface");
   prepare(w, iface);
   Local<v8::ObjectTemplate> t = template_of(w->rt, iface)->InstanceTemplate();
   Local<v8::Context> cx = w->context.Get(iso);
-  if (!t->NewInstance(cx).ToLocal(&o) || !w->ready[iface]) return o;
+  if (!t->NewInstance(cx).ToLocal(&o) || !w->ready[iface] || alone) return o;
   Local<v8::Object> pattern;
   if (w->patterns.size() <= iface) w->patterns.resize(w->rt->interfaces.size());
   if (t->NewInstance(cx).ToLocal(&pattern)) w->patterns[iface].Reset(iso, pattern);
@@ -641,7 +643,48 @@ struct Args {
 };
 
 bool may_reach(Local<v8::Context> cx, Local<v8::Object> window, Local<Value>);
-Local<v8::Object> ask_for_window(v8::Isolate *iso, uint32_t group);
+// Whether strangers may not use the object: a window or its `location`.
+bool is_guarded(nt_v8_rt *rt, Local<v8::Object> o) {
+  const Identity *who = is_wrapper(o) ? identity(rt->iso, o) : nullptr;
+  return who && !who->is_node && (int32_t(who->iface) == rt->window || int32_t(who->iface) == rt->location);
+}
+Local<v8::Object> ask_for_window(v8::Isolate *iso, uint32_t group, bool location = false);
+// What members of a window and its `location` answer whose page is gone. The rest gives nothing.
+void answer_orphan(const Method &m, const v8::FunctionCallbackInfo<Value> &info) {
+  v8::Isolate *iso = info.GetIsolate();
+  if (m.kind == NT_V8_SETTER) return;
+  if (int32_t(m.iface) == m.rt->window) {
+    if (m.name == "closed") info.GetReturnValue().Set(true);
+    if (m.name == "length") info.GetReturnValue().Set(0);
+    if (m.name == "parent" || m.name == "top" || m.name == "opener" || m.name == "frameElement") info.GetReturnValue().SetNull();
+  } else if (int32_t(m.iface) == m.rt->location) {
+    if (m.name == "ancestorOrigins") return info.GetReturnValue().Set(v8::Array::New(iso));
+    bool whole = m.name == "href" || m.name == "toString";
+    info.GetReturnValue().Set(literal(iso, whole ? "about:blank" : m.name == "origin" ? "null" : m.name == "protocol" ? "about:" : m.name == "pathname" ? "blank" : ""));
+  }
+}
+// Members that strangers may use work on a window or `location` of theirs, too: `focus.call(other)`.
+void call_foreign(const Method &m, World *of, const v8::FunctionCallbackInfo<Value> &info) {
+  static const std::unordered_set<std::string> window = {"window", "self", "location", "closed", "frames", "length", "top", "opener", "parent", "postMessage", "focus", "blur", "close"};
+  v8::Isolate *iso = info.GetIsolate();
+  Local<v8::Context> cx = iso->GetCurrentContext();
+  const Identity *who = identity(iso, info.This());
+  bool place = int32_t(who->iface) == m.rt->location;
+  if (!(place ? m.name == "replace" || (m.name == "href" && m.kind == NT_V8_SETTER) : window.contains(m.name) && int32_t(m.iface) == m.rt->window))
+    return (void)ask_for_window(iso, UINT32_MAX);
+  Local<v8::Object> o;
+  if (uint32_t(info.Length()) < m.required) return fail_call(m, std::to_string(m.required) + " argument required, but only 0 present.");
+  Local<v8::String> name = literal(iso, m.name), text;
+  Local<Value> f, r;
+  std::vector<Local<Value>> args;
+  for (int i = 0; i < info.Length(); i++) args.push_back(info[i]);
+  if ((place || m.kind == NT_V8_SETTER) && !args[0]->ToString(cx).ToLocal(&text)) return;
+  if (!(o = ask_for_window(iso, of->group->id, place)).IsEmpty()) {
+    if (m.kind == NT_V8_SETTER) (void)o->Set(cx, name, text);
+    else if (m.kind == NT_V8_GETTER && o->Get(cx, name).ToLocal(&r)) info.GetReturnValue().Set(r);
+    else if (m.kind == NT_V8_METHOD && o->Get(cx, name).ToLocal(&f) && f->IsFunction() && f.As<v8::Function>()->Call(cx, o, int(args.size()), args.data()).ToLocal(&r)) info.GetReturnValue().Set(r);
+  }
+}
 void called(const Method &m, const v8::FunctionCallbackInfo<Value> &info) {
   bool construct = m.kind == NT_V8_CONSTRUCTOR;
   if (construct && !info.IsConstructCall())
@@ -655,11 +698,12 @@ void called(const Method &m, const v8::FunctionCallbackInfo<Value> &info) {
     // A member borrowed from another page works on the object's own. So does `getComputedStyle`.
     w = owner_of(w, info.This());
     if (w && given && declared && m.args[0] == 'N' && int32_t(m.iface) == w->rt->window) w = owner_of(w, info[0]);
-    if (!w) return;
+    if (!w) return answer_orphan(m, info);
     // V8 checks members that are read from a window of another origin, not those that are lent to it.
     Local<v8::Context> to = w->context.Get(iso);
-    if (w != world_of(cx) && to->GetSecurityToken() != cx->GetSecurityToken() && !may_reach(cx, to->Global(), {}))
-      return (void)ask_for_window(iso, UINT32_MAX);
+    // Everything else stays usable for whoever got it when that was allowed.
+    if (w != world_of(cx) && to->GetSecurityToken() != cx->GetSecurityToken() && is_guarded(m.rt, info.This()) && !may_reach(cx, to->Global(), {}))
+      return call_foreign(m, w, info);
   }
   Asked asked(w);
   if (given < m.required) {
@@ -810,7 +854,12 @@ void function_called(const v8::FunctionCallbackInfo<Value> &info) {
 template <class T>
 World *world_of(const v8::PropertyCallbackInfo<T> &info) {
   World *w = world_of(info.GetIsolate()->GetCurrentContext());
-  return w ? owner_of(w, info.Holder()) : w;
+  if (!w || !w->rt->shares) return w;
+  Local<v8::Context> cx;
+  if (is_wrapper(info.Holder()) || !info.Holder()->GetCreationContext(w->rt->iso).ToLocal(&cx)) return owner_of(w, info.Holder());
+  // The names of a window are no wrapper, but belong to its page.
+  World *o = world_of(cx);
+  return o && o->group == w->group ? w : o;
 }
 Method *trap_of(World *w, Local<Value> data, uint32_t kind) {
   return w ? w->rt->interfaces[data.As<v8::Uint32>()->Value()].traps[kind] : nullptr;
@@ -878,20 +927,95 @@ void name_list(const v8::PropertyCallbackInfo<v8::Array> &info) {
   if (!ask(w, *m, info, nullptr, 0, text) || !rv.Get()->IsArray()) rv.Set(v8::Array::New(w->rt->iso));
 }
 
+// ---- names and frames of a window
+
+// What `window.preview` finds sits on an object between Window.prototype and EventTarget.prototype.
+v8::Intercepted window_name_describe(Local<v8::Name> name, const v8::PropertyCallbackInfo<Value> &info) {
+  v8::Isolate *iso = info.GetIsolate();
+  if (name_get(name, info) == v8::Intercepted::kNo) return v8::Intercepted::kNo;
+  Local<v8::Object> d = v8::Object::New(iso);
+  Local<v8::Context> cx = iso->GetCurrentContext();
+  (void)d->Set(cx, literal(iso, "value"), info.GetReturnValue().Get());
+  (void)d->Set(cx, literal(iso, "writable"), v8::True(iso));
+  (void)d->Set(cx, literal(iso, "enumerable"), v8::False(iso));
+  (void)d->Set(cx, literal(iso, "configurable"), v8::True(iso));
+  info.GetReturnValue().Set(d);
+  return v8::Intercepted::kYes;
+}
+// Says no to a script, which only strict code and `Object.defineProperty` hear about.
+v8::Intercepted refuse_change(const v8::PropertyCallbackInfo<v8::Boolean> &info, const std::string &what) {
+  info.GetReturnValue().Set(false);
+  if (info.ShouldThrowOnError()) type_error(info.GetIsolate(), what);
+  return v8::Intercepted::kYes;
+}
+v8::Intercepted window_name_define(Local<v8::Name> name, const v8::PropertyDescriptor &, const v8::PropertyCallbackInfo<v8::Boolean> &info) {
+  return refuse_change(info, "Failed to set a named property '" + utf8(info.GetIsolate(), name.As<v8::String>()) + "' on 'Window': Named property setter is not supported.");
+}
+v8::Intercepted window_name_delete(Local<v8::Name> name, const v8::PropertyCallbackInfo<v8::Boolean> &info) {
+  return refuse_change(info, "Failed to delete a named property '" + utf8(info.GetIsolate(), name.As<v8::String>()) + "' from 'Window': Named property deleter is not supported.");
+}
+// How many frames a window has.
+uint32_t frames_in(World *w) {
+  if (!w) return 0;
+  nt_v8_rt *rt = w->rt;
+  for (const Method *m : rt->interfaces[size_t(rt->window)].members) {
+    if (m->name != "length" || m->kind != NT_V8_GETTER) continue;
+    double n = 0;
+    Frame f{nullptr, w, nullptr};
+    f.outer = rt->frame;
+    f.number = &n;
+    nt_v8_call call{rt, rt->user, w->group->page, w->id, m->op, {}};
+    rt->frame = &f;
+    rt->host(&call, nullptr, 0, reinterpret_cast<const uint8_t *>(""), 0);
+    rt->frame = f.outer;
+    return uint32_t(n);
+  }
+  return 0;
+}
+v8::Intercepted frame_query(uint32_t i, const v8::PropertyCallbackInfo<v8::Integer> &info) {
+  if (i >= frames_in(world_of(info))) return v8::Intercepted::kNo;
+  info.GetReturnValue().Set(int32_t(v8::ReadOnly));
+  return v8::Intercepted::kYes;
+}
+v8::Intercepted frame_set(uint32_t i, Local<Value>, const v8::PropertyCallbackInfo<v8::Boolean> &info) {
+  // As in Chromium, `Reflect.set` says that it worked.
+  if (info.ShouldThrowOnError()) type_error(info.GetIsolate(), "Failed to set an indexed property [" + std::to_string(i) + "] on 'Window': Indexed property setter is not supported.");
+  return v8::Intercepted::kYes;
+}
+v8::Intercepted frame_define(uint32_t i, const v8::PropertyDescriptor &, const v8::PropertyCallbackInfo<v8::Boolean> &info) {
+  return refuse_change(info, "Failed to set an indexed property [" + std::to_string(i) + "] on 'Window': Indexed property setter is not supported.");
+}
+v8::Intercepted frame_delete(uint32_t i, const v8::PropertyCallbackInfo<v8::Boolean> &info) {
+  if (i < frames_in(world_of(info)))
+    return refuse_change(info, "Failed to delete an indexed property [" + std::to_string(i) + "] from 'Window': Indexed property deleter is not supported.");
+  info.GetReturnValue().Set(true);
+  return v8::Intercepted::kYes;
+}
+void frame_list(const v8::PropertyCallbackInfo<v8::Array> &info) {
+  v8::Isolate *iso = info.GetIsolate();
+  uint32_t n = frames_in(world_of(info));
+  Local<v8::Array> all = v8::Array::New(iso, int(n));
+  for (uint32_t i = 0; i < n; i++) (void)all->Set(iso->GetCurrentContext(), i, v8::Integer::NewFromUnsigned(iso, i));
+  info.GetReturnValue().Set(all);
+}
+
 // ---- windows of other origins
 
 // V8 asks when the pages have different origins. A driver's world may do what the page there may.
 bool may_reach(Local<v8::Context> cx, Local<v8::Object> window, Local<Value>) {
   World *w = world_of(cx);
   Local<v8::Context> to;
-  if (!w || w->main || !window->GetCreationContext(w->rt->iso).ToLocal(&to)) return false;
+  if (!w || !window->GetCreationContext(w->rt->iso).ToLocal(&to)) return false;
+  // V8 compares these itself for a window, but not for its `location`.
+  if (cx->GetSecurityToken() == to->GetSecurityToken()) return true;
+  if (w->main) return false;
   for (auto &o : w->rt->worlds)
     if (o && o->main && o->group == w->group) return o->context.Get(w->rt->iso)->GetSecurityToken() == to->GetSecurityToken();
   return false;
 }
 // Asks the host for the object that answers for a window of another origin, or, without a group, to
 // throw what Chromium throws at strangers. Empty with an exception pending.
-Local<v8::Object> ask_for_window(v8::Isolate *iso, uint32_t group) {
+Local<v8::Object> ask_for_window(v8::Isolate *iso, uint32_t group, bool location) {
   Local<v8::Context> cx = iso->GetCurrentContext();
   World *w = world_of(cx);
   if (!w) return type_error(iso, "no access"), Local<v8::Object>();
@@ -903,17 +1027,23 @@ Local<v8::Object> ask_for_window(v8::Isolate *iso, uint32_t group) {
     if (!v8::Function::New(cx, function_called, v8::Array::New(iso, parts, 2)).ToLocal(&f)) return {};
     w->stand_in.Reset(iso, f);
   }
-  Local<Value> which = v8::Integer::NewFromUnsigned(iso, group), r;
-  if (!f->Call(cx, v8::Undefined(iso), group == UINT32_MAX ? 0 : 1, &which).ToLocal(&r)) return {};
+  Local<Value> which[] = {v8::Integer::NewFromUnsigned(iso, group), v8::Boolean::New(iso, location)}, r;
+  if (!f->Call(cx, v8::Undefined(iso), group == UINT32_MAX ? 0 : 2, which).ToLocal(&r)) return {};
   if (!r->IsObject()) return type_error(iso, "The page of this window is gone"), Local<v8::Object>();
   return r.As<v8::Object>();
 }
 void refuse_access(Local<v8::Object>, v8::AccessType, Local<Value>) { (void)ask_for_window(v8::Isolate::GetCurrent(), UINT32_MAX); }
+bool is_location(nt_v8_rt *rt, Local<v8::Object> o) {
+  const Identity *who = is_wrapper(o) ? identity(rt->iso, o) : nullptr;
+  return who && !who->is_node && int32_t(who->iface) == rt->location;
+}
 template <class T>
 Local<v8::Object> stand_in(const v8::PropertyCallbackInfo<T> &info) {
+  auto *rt = static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0));
   Local<v8::Context> cx;
   World *to = info.Holder()->GetCreationContext(info.GetIsolate()).ToLocal(&cx) ? world_of(cx) : nullptr;
-  return ask_for_window(info.GetIsolate(), to ? to->group->id : UINT32_MAX);
+  // Of a page that is gone the host knows no group.
+  return ask_for_window(info.GetIsolate(), to ? to->group->id : UINT32_MAX - 1, is_location(rt, info.Holder()));
 }
 Local<v8::Name> name_of(v8::Isolate *, Local<v8::Name> name) { return name; }
 Local<v8::Name> name_of(v8::Isolate *iso, uint32_t i) { return literal(iso, std::to_string(i)); }
@@ -938,14 +1068,37 @@ template <class K>
 v8::Intercepted foreign_query(K key, const v8::PropertyCallbackInfo<v8::Integer> &info) {
   v8::Isolate *iso = info.GetIsolate();
   Local<v8::Object> o = stand_in(info);
-  if (!o.IsEmpty() && o->Has(iso->GetCurrentContext(), name_of(iso, key)).IsJust()) info.GetReturnValue().Set(int32_t(v8::ReadOnly | v8::DontEnum));
+  if (!o.IsEmpty() && o->Has(iso->GetCurrentContext(), name_of(iso, key)).IsJust()) info.GetReturnValue().Set(int32_t(std::is_same_v<K, uint32_t> ? v8::ReadOnly : v8::ReadOnly | v8::DontEnum));
+  return v8::Intercepted::kYes;
+}
+template <class K>
+v8::Intercepted foreign_describe(K key, const v8::PropertyCallbackInfo<Value> &info) {
+  v8::Isolate *iso = info.GetIsolate();
+  Local<v8::Object> o = stand_in(info);
+  Local<Value> d;
+  if (!o.IsEmpty() && o->GetOwnPropertyDescriptor(iso->GetCurrentContext(), name_of(iso, key)).ToLocal(&d)) info.GetReturnValue().Set(d);
   return v8::Intercepted::kYes;
 }
 void foreign_list(const v8::PropertyCallbackInfo<v8::Array> &info) {
   Local<v8::Object> o = stand_in(info);
+  Local<v8::Context> cx = info.GetIsolate()->GetCurrentContext();
   Local<v8::Array> all;
-  if (!o.IsEmpty() && o->GetPropertyNames(info.GetIsolate()->GetCurrentContext(), v8::KeyCollectionMode::kOwnOnly, v8::ALL_PROPERTIES, v8::IndexFilter::kIncludeIndices).ToLocal(&all))
-    info.GetReturnValue().Set(all);
+  if (o.IsEmpty() || !o->GetPropertyNames(cx, v8::KeyCollectionMode::kOwnOnly, v8::ALL_PROPERTIES, v8::IndexFilter::kIncludeIndices).ToLocal(&all)) return;
+  // V8 asks for the frames on their own.
+  std::vector<Local<Value>> names;
+  for (uint32_t i = 0; i < all->Length(); i++)
+    if (Local<Value> name; all->Get(cx, i).ToLocal(&name) && name->IsName()) names.push_back(name);
+  info.GetReturnValue().Set(v8::Array::New(info.GetIsolate(), names.data(), names.size()));
+}
+void foreign_frames(const v8::PropertyCallbackInfo<v8::Array> &info) {
+  v8::Isolate *iso = info.GetIsolate();
+  Local<v8::Context> cx = iso->GetCurrentContext();
+  Local<v8::Object> o = stand_in(info);
+  Local<Value> n;
+  if (o.IsEmpty() || is_location(static_cast<nt_v8_rt *>(iso->GetData(0)), info.Holder()) || !o->Get(cx, literal(iso, "length")).ToLocal(&n) || !n->IsUint32()) return;
+  Local<v8::Array> all = v8::Array::New(iso);
+  for (uint32_t i = 0; i < n.As<v8::Uint32>()->Value(); i++) (void)all->Set(cx, i, v8::Integer::NewFromUnsigned(iso, i));
+  info.GetReturnValue().Set(all);
 }
 
 // ---- failures
@@ -1327,6 +1480,75 @@ v8::MaybeLocal<v8::Function> dom_exception(World *w) {
 bool is_constant(const std::string &name) { return name == "document" || name == "window" || name == "self" || name == "frames"; }
 Local<v8::Private> constant_key(v8::Isolate *iso, const std::string &name) { return v8::Private::ForApi(iso, literal(iso, "nt.constant." + name)); }
 
+// Symbols never reach the host, and whatever has the name already wins.
+constexpr auto kNamesOnly = static_cast<v8::PropertyHandlerFlags>(int(v8::PropertyHandlerFlags::kOnlyInterceptStrings) | int(v8::PropertyHandlerFlags::kNonMasking));
+
+// Sends strangers to the stand-in.
+void guard(Local<v8::ObjectTemplate> t) {
+  t->SetAccessCheckCallbackAndHandler(
+      may_reach, v8::NamedPropertyHandlerConfiguration(foreign_get, foreign_set, foreign_query, nullptr, foreign_list, nullptr, foreign_describe),
+      v8::IndexedPropertyHandlerConfiguration(foreign_get, foreign_set, foreign_query, nullptr, foreign_frames, nullptr, foreign_describe));
+}
+
+// What Window.prototype inherits from: the object with the names of frames and elements.
+Local<v8::FunctionTemplate> names_of_window(nt_v8_rt *rt, uint32_t iface) {
+  v8::Isolate *iso = rt->iso;
+  const Interface &k = rt->interfaces[iface];
+  Local<v8::FunctionTemplate> t = v8::FunctionTemplate::New(iso);
+  t->SetClassName(literal(iso, "WindowProperties"));
+  if (k.parent >= 0) t->Inherit(template_of(rt, size_t(k.parent)));
+  Local<v8::ObjectTemplate> names = t->PrototypeTemplate();
+  names->Set(v8::Symbol::GetToStringTag(iso), literal(iso, "WindowProperties"), static_cast<v8::PropertyAttribute>(v8::ReadOnly | v8::DontEnum));
+  names->SetImmutableProto();
+  if (k.traps[NT_V8_NAMED])
+    names->SetHandler(v8::NamedPropertyHandlerConfiguration(name_get, nullptr, nullptr, window_name_delete, nullptr, window_name_define, window_name_describe,
+                                                            v8::Integer::NewFromUnsigned(iso, iface), kNamesOnly));
+  return t;
+}
+
+// Attributes that become ordinary properties when a page sets them, such as its own `parent`.
+bool is_replaceable(const std::string &name) {
+  static const std::unordered_set<std::string> names = {"self", "frames", "length", "parent", "opener", "origin", "screen", "event", "external", "performance", "visualViewport",
+    "clientInformation", "locationbar", "menubar", "personalbar", "scrollbars", "statusbar", "toolbar", "innerWidth", "innerHeight", "outerWidth", "outerHeight",
+    "scrollX", "scrollY", "pageXOffset", "pageYOffset", "screenX", "screenY", "screenLeft", "screenTop", "devicePixelRatio"};
+  return names.contains(name);
+}
+void replace_called(const v8::FunctionCallbackInfo<Value> &info) {
+  (void)info.This()->CreateDataProperty(info.GetIsolate()->GetCurrentContext(), info.Data().As<v8::Name>(), info[0]);
+}
+Local<v8::FunctionTemplate> replacing(v8::Isolate *iso, const std::string &name, Local<v8::FunctionTemplate> owner) {
+  Local<v8::FunctionTemplate> f = v8::FunctionTemplate::New(iso, replace_called, literal(iso, name), v8::Signature::New(iso, owner), 1, v8::ConstructorBehavior::kThrow);
+  f->SetClassName(literal(iso, "set " + name));
+  return f;
+}
+Local<v8::FunctionTemplate> member_template(nt_v8_rt *rt, const Method &m, Local<v8::FunctionTemplate> owner, bool is_window) {
+  v8::Isolate *iso = rt->iso;
+  Local<v8::Signature> receiver;
+  if (m.kind != NT_V8_STATIC) receiver = v8::Signature::New(iso, owner);
+  Local<v8::Integer> self = v8::Integer::NewFromUnsigned(iso, m.at);
+  if (is_window && m.kind == NT_V8_GETTER && is_constant(m.name)) return v8::FunctionTemplate::NewWithCache(iso, member_called, constant_key(iso, m.name), self, receiver);
+  return local<v8::FunctionTemplate>(v8__FunctionTemplate__New(iso, m.near ? near_callback(m.near) : member_called, raw(self), raw(receiver), int(m.required),
+                                                               v8::ConstructorBehavior::kThrow, v8::SideEffectType::kHasSideEffect, &type_call, m.near == 'T'));
+}
+// Puts attributes of an interface on the objects themselves, for templates that don't get them from it.
+template <class F>
+void own_attributes(nt_v8_rt *rt, size_t iface, Local<v8::ObjectTemplate> to, v8::PropertyAttribute how, F wanted) {
+  v8::Isolate *iso = rt->iso;
+  bool is_window = int32_t(iface) == rt->window;
+  Local<v8::FunctionTemplate> owner = template_of(rt, iface);
+  std::unordered_map<std::string, std::pair<Local<v8::FunctionTemplate>, Local<v8::FunctionTemplate>>> all;
+  for (const Method *m : rt->interfaces[iface].members) {
+    if ((m->kind != NT_V8_GETTER && m->kind != NT_V8_SETTER) || !wanted(*m)) continue;
+    // A template keeps only the last definition of a name, so both halves always go together.
+    auto &[get, set] = all[m->name];
+    Local<v8::FunctionTemplate> f = member_template(rt, *m, owner, is_window);
+    f->SetClassName(literal(iso, (m->kind == NT_V8_GETTER ? "get " : "set ") + m->name));
+    (m->kind == NT_V8_GETTER ? get : set) = f;
+    to->SetAccessorProperty(literal(iso, m->name), get, set, how);
+  }
+}
+bool tells_place(const Method &m) { return m.name == "location"; }
+
 // The template of an interface, made when a script or a node first needs it. A page touches a few of
 // the hundreds of interfaces, and making them all takes longer than starting V8.
 Local<v8::FunctionTemplate> template_of(nt_v8_rt *rt, size_t iface) {
@@ -1339,7 +1561,9 @@ Local<v8::FunctionTemplate> template_of(nt_v8_rt *rt, size_t iface) {
   Local<v8::ObjectTemplate> proto = t->PrototypeTemplate();
   Local<v8::String> title = literal(iso, k.name);
   t->SetClassName(title);
-  if (k.parent >= 0) t->Inherit(template_of(rt, size_t(k.parent)));  // parents come first in the table
+  bool is_window = rt->window >= 0 && iface == size_t(rt->window), is_location = int32_t(iface) == rt->location;
+  if (is_window) t->Inherit(names_of_window(rt, uint32_t(iface)));
+  else if (k.parent >= 0) t->Inherit(template_of(rt, size_t(k.parent)));  // parents come first in the table
   static const std::unordered_map<std::string, uint8_t> types = {{"Element", 1}, {"Text", 3}, {"ProcessingInstruction", 7}, {"Comment", 8},
                                                                 {"Document", 9}, {"DocumentType", 10}, {"DocumentFragment", 11}};
   auto type = types.find(k.name);
@@ -1350,7 +1574,6 @@ Local<v8::FunctionTemplate> template_of(nt_v8_rt *rt, size_t iface) {
   if (k.construct) t->SetLength(int(k.construct->required));
   // As in Chromium, the window has its attributes itself. V8 can't remember where it found one on the
   // prototype of a global object, so each read there would start over.
-  bool is_window = rt->window >= 0 && iface == size_t(rt->window);
   std::unordered_map<std::string, std::pair<Local<v8::FunctionTemplate>, Local<v8::FunctionTemplate>>> accessors;
   for (Method *m : k.members) {
     Local<v8::String> key = literal(iso, m->name);
@@ -1360,32 +1583,46 @@ Local<v8::FunctionTemplate> template_of(nt_v8_rt *rt, size_t iface) {
       proto->Set(key, v8::Number::New(iso, m->constant), attrs);
       continue;
     }
-    Local<v8::Signature> receiver;
-    if (m->kind != NT_V8_STATIC) receiver = v8::Signature::New(iso, t);
-    Local<v8::Integer> self = v8::Integer::NewFromUnsigned(iso, m->at);
-    Local<v8::FunctionTemplate> f = is_window && m->kind == NT_V8_GETTER && is_constant(m->name)
-        ? v8::FunctionTemplate::NewWithCache(iso, member_called, constant_key(iso, m->name), self, receiver)
-        : local<v8::FunctionTemplate>(v8__FunctionTemplate__New(iso, m->near ? near_callback(m->near) : member_called, raw(self), raw(receiver), int(m->required),
-                                                                v8::ConstructorBehavior::kThrow, v8::SideEffectType::kHasSideEffect, &type_call, m->near == 'T'));
-    if (m->kind == NT_V8_METHOD) { proto->Set(key, f); continue; }
+    Local<v8::FunctionTemplate> f = member_template(rt, *m, t, is_window);
+    // Scripts can't replace what tells where a page is.
+    bool is_fixed = is_location || (m->name == "location" && !is_window);
+    if (m->kind == NT_V8_METHOD) {
+      if (is_fixed) t->InstanceTemplate()->Set(key, f, static_cast<v8::PropertyAttribute>(v8::ReadOnly | v8::DontDelete)); else proto->Set(key, f);
+      continue;
+    }
     if (m->kind == NT_V8_STATIC) { t->Set(key, f); continue; }
     // A template keeps only the last definition of a name, so both halves always go together.
     auto &[get, set] = accessors[m->name];
     f->SetClassName(literal(iso, (m->kind == NT_V8_GETTER ? "get " : "set ") + m->name));
     (m->kind == NT_V8_GETTER ? get : set) = f;
-    (is_window ? t->InstanceTemplate() : proto)->SetAccessorProperty(key, get, set);
+    (is_window || is_fixed ? t->InstanceTemplate() : proto)->SetAccessorProperty(key, get, set, is_fixed ? v8::DontDelete : v8::None);
   }
+  if (!is_window)
+    for (int32_t i = k.parent; i >= 0; i = rt->interfaces[size_t(i)].parent)
+      if (rt->interfaces[size_t(i)].name == "Document") own_attributes(rt, size_t(i), t->InstanceTemplate(), v8::DontDelete, tells_place);
+  auto sealed = static_cast<v8::PropertyAttribute>(v8::ReadOnly | v8::DontEnum | v8::DontDelete);
+  if (is_location) {
+    t->InstanceTemplate()->SetIntrinsicDataProperty(literal(iso, "valueOf"), v8::kObjProto_valueOf, sealed);
+    t->InstanceTemplate()->Set(v8::Symbol::GetToPrimitive(iso), v8::Undefined(iso), sealed);
+    guard(t->InstanceTemplate());
+  }
+  if (is_window || is_location) t->InstanceTemplate()->SetImmutableProto();
+  if (is_window) proto->SetImmutableProto();
+  if (is_window)
+    for (auto &[name, both] : accessors)
+      if (both.second.IsEmpty() && is_replaceable(name))
+        t->InstanceTemplate()->SetAccessorProperty(literal(iso, name), both.first, replacing(iso, name, t), v8::None);
   Local<Value> data = v8::Integer::NewFromUnsigned(iso, uint32_t(iface));
-  if (k.traps[NT_V8_INDEX]) {
+  if (is_window) {
+    if (k.traps[NT_V8_INDEX]) t->InstanceTemplate()->SetHandler(v8::IndexedPropertyHandlerConfiguration(index_get, frame_set, frame_query, frame_delete, frame_list, frame_define, nullptr, data));
+  } else if (k.traps[NT_V8_INDEX]) {
     t->InstanceTemplate()->SetHandler(v8::IndexedPropertyHandlerConfiguration(index_get, nullptr, nullptr, nullptr, nullptr, data));
     proto->SetIntrinsicDataProperty(v8::Symbol::GetIterator(iso), v8::kArrayProto_values, v8::DontEnum);
   }
-  if (k.traps[NT_V8_NAMED] || k.traps[NT_V8_NAMED_SET] || k.traps[NT_V8_NAMED_DELETE] || k.traps[NT_V8_NAMED_KEYS]) {
-    // Ordinary properties (methods, attributes) win over named ones, and symbols never reach the host.
-    auto flags = static_cast<v8::PropertyHandlerFlags>(int(v8::PropertyHandlerFlags::kOnlyInterceptStrings) | int(v8::PropertyHandlerFlags::kNonMasking));
+  if (!is_window && (k.traps[NT_V8_NAMED] || k.traps[NT_V8_NAMED_SET] || k.traps[NT_V8_NAMED_DELETE] || k.traps[NT_V8_NAMED_KEYS])) {
     t->InstanceTemplate()->SetHandler(v8::NamedPropertyHandlerConfiguration(
         k.traps[NT_V8_NAMED] ? name_get : nullptr, k.traps[NT_V8_NAMED_SET] ? name_set : nullptr, nullptr,
-        k.traps[NT_V8_NAMED_DELETE] ? name_delete : nullptr, k.traps[NT_V8_NAMED_KEYS] ? name_list : nullptr, data, flags));
+        k.traps[NT_V8_NAMED_DELETE] ? name_delete : nullptr, k.traps[NT_V8_NAMED_KEYS] ? name_list : nullptr, data, kNamesOnly));
   }
   k.tmpl.Reset(iso, t);
   return hs.Escape(t);
@@ -1416,26 +1653,44 @@ void interface_wanted(Local<v8::Name>, const v8::PropertyCallbackInfo<Value> &in
     }
   }
 }
-Local<v8::ObjectTemplate> global_template(nt_v8_rt *rt) {
+// Every name of an interface, as a property that is made when a script reads it.
+void add_interfaces(nt_v8_rt *rt, Local<v8::ObjectTemplate> t) {
   v8::Isolate *iso = rt->iso;
-  Local<v8::ObjectTemplate> t = rt->window < 0 ? v8::ObjectTemplate::New(iso) : template_of(rt, size_t(rt->window))->InstanceTemplate();
-  if (rt->has_global && rt->window >= 0) return t;
-  rt->has_global = true;
-  if (rt->window >= 0) {
-    t->SetAccessCheckCallbackAndHandler(
-        may_reach, v8::NamedPropertyHandlerConfiguration(foreign_get, foreign_set, foreign_query, nullptr, foreign_list),
-        v8::IndexedPropertyHandlerConfiguration(foreign_get, foreign_set, foreign_query));
-  }
   bool has_dom_exception = false;
   for (size_t i = 0; i < rt->interfaces.size(); i++) {
     has_dom_exception |= rt->interfaces[i].name == "DOMException";
     t->SetLazyDataProperty(literal(iso, rt->interfaces[i].name), interface_wanted, v8::Integer::New(iso, int32_t(i)), v8::DontEnum);
   }
   if (!has_dom_exception) t->SetLazyDataProperty(literal(iso, "DOMException"), interface_wanted, v8::Integer::New(iso, -1), v8::DontEnum);
+}
+Local<v8::ObjectTemplate> global_template(nt_v8_rt *rt) {
+  v8::Isolate *iso = rt->iso;
+  Local<v8::ObjectTemplate> t = rt->window < 0 ? v8::ObjectTemplate::New(iso) : template_of(rt, size_t(rt->window))->InstanceTemplate();
+  if (rt->has_global && rt->window >= 0) return t;
+  rt->has_global = true;
+  if (rt->window >= 0) {
+    guard(t);
+  }
+  add_interfaces(rt, t);
   return t;
 }
-Local<v8::Context> new_context(nt_v8_rt *rt, v8::MaybeLocal<Value> window = {}) {
-  Local<v8::Context> cx = v8::Context::New(rt->iso, nullptr, global_template(rt), window);
+// A worker's global object has the members of a window, but may change its prototype while it is set up.
+Local<v8::ObjectTemplate> worker_template(nt_v8_rt *rt) {
+  if (rt->window < 0) return global_template(rt);
+  if (rt->worker_scope.IsEmpty()) {
+    global_template(rt);
+    Local<v8::FunctionTemplate> t = v8::FunctionTemplate::New(rt->iso);
+    t->Inherit(template_of(rt, size_t(rt->window)));
+    t->InstanceTemplate()->SetInternalFieldCount(kFields);
+    own_attributes(rt, size_t(rt->window), t->InstanceTemplate(), v8::None, [](const Method &) { return true; });
+    add_interfaces(rt, t->InstanceTemplate());
+    t->InstanceTemplate()->SetHandler(v8::NamedPropertyHandlerConfiguration(name_get, nullptr, nullptr, nullptr, nullptr, v8::Integer::New(rt->iso, rt->window), kNamesOnly));
+    rt->worker_scope.Reset(rt->iso, t);
+  }
+  return rt->worker_scope.Get(rt->iso)->InstanceTemplate();
+}
+Local<v8::Context> new_context(nt_v8_rt *rt, v8::MaybeLocal<Value> window = {}, bool worker = false) {
+  Local<v8::Context> cx = v8::Context::New(rt->iso, nullptr, worker ? worker_template(rt) : global_template(rt), window);
   if (cx.IsEmpty()) nt_die("no memory for another world");
   if (rt->window >= 0) {
     // The document's comes with its wrapper.
@@ -1444,6 +1699,11 @@ Local<v8::Context> new_context(nt_v8_rt *rt, v8::MaybeLocal<Value> window = {}) 
       if (!strcmp(name, "document")) v = v8::Undefined(rt->iso);
       (void)cx->Global()->SetPrivate(cx, constant_key(rt->iso, name), v);
     }
+    Local<v8::Function> own;
+    Local<Value> proto;
+    if (!worker && template_of(rt, size_t(rt->window))->GetFunction(cx).ToLocal(&own) && own->Get(cx, literal(rt->iso, "prototype")).ToLocal(&proto) &&
+        proto->IsObject() && proto.As<v8::Object>()->GetPrototype()->IsObject())
+      (void)proto.As<v8::Object>()->GetPrototype().As<v8::Object>()->Delete(cx, literal(rt->iso, "constructor"));
   }
   return cx;
 }
@@ -1656,6 +1916,7 @@ int32_t nt_v8_interface(nt_v8_rt *rt, const uint8_t *name, size_t len, int32_t p
   k.name.assign(reinterpret_cast<const char *>(name), len);
   k.parent = parent;
   if (k.name == "Window") rt->window = id;
+  if (k.name == "Location") rt->location = id;
   return id;
 }
 void nt_v8_interface_setup(nt_v8_rt *rt, uint32_t iface, const uint8_t *source, size_t len) {
@@ -1733,6 +1994,8 @@ uint32_t nt_v8_world_open(nt_v8_rt *rt, const nt_v8_page *page, const uint8_t *n
   w->main = !g->open++;
   g->worlds.push_back(w);
   w->name.assign(reinterpret_cast<const char *>(name), len);
+  w->worker = w->name == NT_V8_WORKER;
+  if (w->worker) w->name.clear();
   // Before V8 runs, no script holds a window.
   if (rt->iso) fill_world(rt, w, heir == UINT32_MAX ? nullptr : nt_world(rt, heir));
   return id;
@@ -1756,8 +2019,9 @@ static void fill_world(nt_v8_rt *rt, World *w, World *heir) {
     // Unless told otherwise the token is the window itself, which pages of the old origin may have.
     cx->SetSecurityToken(v8::Symbol::New(iso));
   } else {
-    cx = rt->spare.IsEmpty() ? new_context(rt) : rt->spare.Get(iso);
-    rt->spare.Reset();
+    bool fits = !rt->spare.IsEmpty() && !w->worker;
+    cx = fits ? rt->spare.Get(iso) : new_context(rt, {}, w->worker);
+    if (fits) rt->spare.Reset();
   }
   w->context.Reset(iso, cx);
   cx->SetAlignedPointerInEmbedderData(kWorldSlot, w, kTag);
@@ -1778,6 +2042,12 @@ void nt_v8_share(nt_v8_rt *rt, uint32_t from, uint32_t to) {
   rt->shares = true;
   nt_world(rt, to)->friend_of = nt_world(rt, from);
   if (rt->iso) make_friends(rt, nt_world(rt, to));
+}
+void nt_v8_set_token(nt_v8_rt *rt, uint32_t world, const uint8_t *token, size_t len) {
+  rt->shares = true;
+  if (!rt->iso) return;
+  Enter e(rt);
+  nt_world(rt, world)->context.Get(rt->iso)->SetSecurityToken(literal(rt->iso, std::string(reinterpret_cast<const char *>(token), len)));
 }
 int32_t nt_v8_incumbent(nt_v8_rt *rt, nt_v8_page *o) {
   if (!rt->shares || !rt->frame) return 0;
