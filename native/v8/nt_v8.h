@@ -318,13 +318,19 @@ enum { NT_V8_XML_APART = 1, NT_V8_XML_SHOWN = 2, NT_V8_SPACED = 4 };
 /* The answer to a call with NT_V8_QUICK in its operation, which the shim makes for members that
  * nt_v8_quicken names. Its arguments are bare: a node has only its id, and a text was a string already.
  * Without this answer the host must have changed nothing, and the shim makes the ordinary call. */
-enum { NT_V8_CHANGED = 1, NT_V8_CHANGED_FIRST, NT_V8_MADE, NT_V8_MORE };
+enum { NT_V8_CHANGED = 1, NT_V8_CHANGED_FIRST, NT_V8_MADE, NT_V8_MORE, NT_V8_PLAIN = 8 };
+/* PLAIN comes with a made element that nothing in the host follows. Members with a note can wait then:
+ * ATTRIBUTE sets the one of its first text, VALUE and TEXT take a text, and APPEND a node. Records of
+ * NT_V8_WAITING with NT_V8_QUICK in `kind` are such calls: `at` is `this`, `len` and `pad` are the first
+ * argument's `at` and `len`, and `handle` has those of the second as TEXT does. A call in short form also
+ * brings the waiting ones along, before its own arguments, with their number in `pad` of `self`. */
+enum { NT_V8_NOTE_NONE, NT_V8_NOTE_ATTRIBUTE, NT_V8_NOTE_VALUE, NT_V8_NOTE_TEXT, NT_V8_NOTE_APPEND };
 #define NT_V8_QUICK 0x20000000u
 NT_API void nt_v8_ret_changed(nt_v8_rt *, uint32_t answer, nt_v8_node node, uint32_t iface, const nt_v8_tree_node *nodes, size_t count,
                                const nt_v8_element *elements, size_t element_count, const nt_v8_attr *attrs, size_t attr_count,
                                const uint8_t *values, size_t len, uint32_t rules);
 /* Of the member that was added last. */
-NT_API void nt_v8_quicken(nt_v8_rt *);
+NT_API void nt_v8_quicken(nt_v8_rt *, uint32_t note);
 /* Also beside the answer, and for as long: the nodes of the list that the call was made on. */
 NT_API void nt_v8_lend_list(nt_v8_rt *, const uint32_t *ids, size_t count);
 NT_API void nt_v8_lend_refs(nt_v8_rt *, const nt_v8_node *nodes, size_t count);
