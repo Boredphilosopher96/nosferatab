@@ -24,8 +24,17 @@ All of them translate to `nt.proto.Command`.
 |---|---|---|
 | `nosferatab mcp` | Agents, over stdio | `nt.mcp` |
 | `nosferatab serve --port 9222` | Playwright and Puppeteer, over CDP | `nt.cdp` |
+| `nosferatab serve --allow-origin devtools://devtools` | Chrome's DevTools too, see below | `nt.cdp` |
 | `nosferatab <command>` | Scripts and CI | `app` |
 | `nosferatab run steps.json` | A whole flow in one call | `app` |
+
+## Chrome's DevTools
+
+Start `nosferatab serve --port 9222 --allow-origin devtools://devtools`, take the `webSocketDebuggerUrl` of a
+page from http://127.0.0.1:9222/json/list and open
+`devtools://devtools/bundled/devtools_app.html?ws=127.0.0.1:9222/devtools/page/ID` in Chrome.
+The Console and Elements panels work. Without `--allow-origin`, connections from web pages are refused,
+since any page you visit could otherwise drive the browser.
 
 ## Commands for agents
 
