@@ -1,4 +1,5 @@
-/// Selector matching, after Blink's `selector_checker.cc`. Nothing here allocates.
+/// Selector matching, after Blink's `selector_checker.cc`. A matcher allocates its two tables when a
+/// selector first needs them, so that making one for a single question is cheap.
 namespace nt.css
 
 /// Matches selectors against one unchanging document. It remembers sibling positions and `:has()`
@@ -17,10 +18,15 @@ pub struct Matcher {
     /// to hang a browser come here. Report it, since the page may then look different in Chromium.
     pub gave_up: bool
     priv anchor: nt.base.NodeId
+    /// The part of a control that the rule is for.
+    priv part: nt.base.Atom
     priv depth: u32
     priv fuel: u32
-    priv nth: [NthEntry; 16]
-    priv memo: [Memo; 256]
+    /// 16 entries, or none yet.
+    priv nth: Vec<NthEntry>
+    /// 256 entries, or none yet.
+    priv memo: Vec<Memo>
+    priv radios: RadioGroups
 }
 
 /// How deep [[match_from]] may recurse, and how often it may run for one question. `&` lets a short
@@ -48,9 +54,8 @@ priv enum Outcome { Matches, FailsHere, FailsSiblings, FailsEverywhere }
 pub fn Matcher.new(doc: view nt.dom.Doc, names: view nt.base.Atoms, states: view States, quirks: bool) -> Matcher {
     let none = nt.base.NodeId.none()
     Matcher {
-        doc, names, states, quirks, scope: none, owner: none, gave_up: false, anchor: none, depth: 0, fuel: 0
-        nth: [NthEntry { parent: none, node: none, scope: none, question: 0, index: 0 }; 16]
-        memo: [Memo { about: .Nothing, found: false, sheet: 0, id: 0, node: none, scope: none }; 256]
+        doc, names, states, quirks, scope: none, owner: none, gave_up: false, anchor: none, part: nt.base.Atom.none(), depth: 0, fuel: 0
+        nth: [], memo: [], radios: RadioGroups.new(doc, names.key())
     }
 }
 
@@ -60,6 +65,7 @@ priv fn memo_slot(about: About, id: u32, n: nt.base.NodeId) -> u64 {
 }
 
 priv fn recall(m: Matcher, about: About, sheet: u32, id: u32, n: nt.base.NodeId, within: nt.base.NodeId) -> Option<bool> {
+    if m.memo.len() == 0 { return .None }
     let e = m.memo[memo_slot(about, id, n)]
     if e.about == about && e.id == id && e.node == n && e.sheet == sheet && e.scope == within { .Some(e.found) } else { .None }
 }
@@ -67,6 +73,8 @@ priv fn recall(m: Matcher, about: About, sheet: u32, id: u32, n: nt.base.NodeId,
 /// Keeps an answer, unless it may be wrong because the matcher gave up on the way.
 priv fn remember(mut m: Matcher, about: About, sheet: u32, id: u32, n: nt.base.NodeId, within: nt.base.NodeId, found: bool) {
     if m.fuel == 0 { return }
+    let none = nt.base.NodeId.none()
+    if m.memo.len() == 0 { m.memo = Vec.filled(256, Memo { about: .Nothing, found: false, sheet: 0, id: 0, node: none, scope: none }) }
     m.memo[memo_slot(about, id, n)] = Memo { about, found, sheet, id, node: n, scope: within }
 }
 
@@ -79,7 +87,14 @@ pub fn Matcher.matches(mut m: Matcher, set: SelectorSet, sheet: u32, i: u32, n: 
 }
 
 priv fn match_one(mut m: Matcher, set: SelectorSet, sheet: u32, i: u32, n: nt.base.NodeId) -> bool {
-    match_from(mut m, set, sheet, set.complexes[i.to_u64()].from.to_u64(), n) == .Matches
+    let x = set.complexes[i.to_u64()]
+    if x.pseudo != .None { m.part = if x.pseudo == .FileSelectorButton { nt.base.names.WEBKIT_FILE_UPLOAD_BUTTON } else { x.pseudo_arg } }
+    let from = x.from.to_u64()
+    if x.to.to_u64() == from + 1 {
+        if is_simple(m, set.simples[from], n) is .Some(known) { return known }
+        if set.simples[from].kind == .Attr { return match_attr(m, set, set.simples[from], n) }
+    }
+    match_from(mut m, set, sheet, from, n) == .Matches
 }
 
 /// Whether `n` matches any selector of a list, apart from those with a pseudo-element.
@@ -136,11 +151,13 @@ priv fn match_from(mut m: Matcher, set: SelectorSet, sheet: u32, i: u64, n: nt.b
 
 priv fn match_compounds(mut m: Matcher, set: SelectorSet, sheet: u32, i: u64, n: nt.base.NodeId) -> Outcome {
     let at = i
+    let here = n
     let on_part = false
+    // A step to the parent or to the sibling before needs no call, since it leaves nothing to try again.
     while true {
         let s = set.simples[at]
         // With a default namespace, a compound without a type ends with one for the element.
-        let ok = if on_part && s.kind != .Universal { match_part(set, s) } else { match_simple(mut m, set, sheet, s, n) }
+        let ok = if on_part && s.kind != .Universal { match_part(m, set, s, n) } else { is_simple(m, s, here) ?? match_simple(mut m, set, sheet, s, here) }
         if !ok { return .FailsHere }
         if s.kind == .PseudoElement { on_part = true }
         at += 1
@@ -148,7 +165,7 @@ priv fn match_compounds(mut m: Matcher, set: SelectorSet, sheet: u32, i: u64, n:
         match s.comb {
             .None => return .Matches
             .Descendant => {
-                let p = parent_element(m, n)
+                let p = parent_element(m, here)
                 while !p.is_none() {
                     let r = match_from(mut m, set, sheet, at, p)
                     if r == .Matches || r == .FailsEverywhere { return r }
@@ -157,17 +174,15 @@ priv fn match_compounds(mut m: Matcher, set: SelectorSet, sheet: u32, i: u64, n:
                 return .FailsEverywhere
             }
             .Child => {
-                let p = parent_element(m, n)
-                if p.is_none() { return .FailsEverywhere }
-                return match_from(mut m, set, sheet, at, p)
+                here = parent_element(m, here)
+                if here.is_none() { return .FailsEverywhere }
             }
             .NextSibling => {
-                let p = prev_element(m, n)
-                if p.is_none() { return .FailsSiblings }
-                return match_from(mut m, set, sheet, at, p)
+                here = prev_element(m, here)
+                if here.is_none() { return .FailsSiblings }
             }
             .LaterSibling => {
-                let p = prev_element(m, n)
+                let p = prev_element(m, here)
                 while !p.is_none() {
                     let r = match_from(mut m, set, sheet, at, p)
                     if r != .FailsHere { return r }
@@ -176,18 +191,35 @@ priv fn match_compounds(mut m: Matcher, set: SelectorSet, sheet: u32, i: u64, n:
                 return .FailsSiblings
             }
         }
+        on_part = false
     }
     .FailsHere
 }
 
+/// The answer for the simple selectors that make up most of any, without a call. `None` for others.
+@inline priv fn is_simple(m: Matcher, s: Simple, n: nt.base.NodeId) -> Option<bool> {
+    match s.kind {
+        .Class if !m.quirks => {
+            for c in m.doc.classes(n) { if c == s.name { return .Some(true) } }
+            .Some(false)
+        }
+        .Tag if s.b == NS_ANY && m.doc.node(n).ns == .Html => .Some(m.doc.node(n).name == s.name)
+        _ => .None
+    }
+}
+
 /// Matches what follows a pseudo-element, as in `::-webkit-scrollbar-thumb:hover`. It is about the
-/// pseudo-element and not about the element it belongs to. Nothing tracks the state of
-/// pseudo-elements yet, so they are all enabled, and never hovered, pressed or focused. They have no
+/// pseudo-element `m.part` and not about the element it belongs to. Only parts of controls can be hovered
+/// or pressed, and only the fields of a date can have focus. All are enabled. They have no
 /// pseudo-elements of their own either, so `li::before::marker` must not match the marker of the `li`.
-priv fn match_part(set: SelectorSet, s: Simple) -> bool {
+priv fn match_part(m: Matcher, set: SelectorSet, s: Simple, n: nt.base.NodeId) -> bool {
     if s.kind != .PseudoClass { return false }
     match s.pseudo {
+        .Hover => m.states.is_part_hovered(n, m.part)
+        .Active => m.states.is_part_active(n, m.part)
         .Enabled => true
+        .Focus | .FocusWithin => m.states.is_part_focused(n, m.part)
+        .FocusVisible => m.states.is_part_focused(n, m.part) && m.states.focus_visible
         // Style resolution checks the look of the control, which no selector can see.
         .Internal => s.name == nt.base.names.INTERNAL_SHADOW_HOST_HAS_NON_AUTO_APPEARANCE
         .Is | .Where | .Not => {
@@ -196,7 +228,7 @@ priv fn match_part(set: SelectorSet, s: Simple) -> bool {
                 let x = set.complexes[i.to_u64()]
                 let all = true
                 for j in x.from..x.to {
-                    if !match_part(set, set.simples[j.to_u64()]) { all = false }
+                    if !match_part(m, set, set.simples[j.to_u64()], n) { all = false }
                 }
                 if all { any = true }
             }
@@ -341,7 +373,7 @@ priv fn match_pseudo(mut m: Matcher, set: SelectorSet, sheet: u32, s: Simple, n:
             let step = nth.step.to_i64()
             if step == 0 { d == 0 } else { d % step == 0 && d / step >= 0 }
         }
-        _ => match_state(m, s, n)
+        _ => match_state(mut m, s, n)
     }
 }
 
@@ -364,6 +396,8 @@ priv fn position_of(mut m: Matcher, set: SelectorSet, sheet: u32, n: nt.base.Nod
     if !of.is_empty() { question = question | of.from.to_u64() << 1 | 1 << 41 | (sheet.to_u64() & 0xfffff) << 42 }
     let mixed = (question ^ question >> 20 ^ question >> 40).to_u32() ^ me.parent.raw.wrapping_mul(31)
     let slot = (mixed & 15).to_u64()
+    let none = nt.base.NodeId.none()
+    if m.nth.len() == 0 { m.nth = Vec.filled(16, NthEntry { parent: none, node: none, scope: none, question: 0, index: 0 }) }
     let known = m.nth[slot]
     let hit = known.question == question && known.parent == me.parent && known.scope == m.scope && !known.node.is_none() && (!typed || m.doc.node(known.node).ns == me.ns)
     let count: u32 = 1
@@ -531,24 +565,6 @@ priv fn starts_scope(mut m: Matcher, s: Sheet, sheet: u32, r: Rule, root: nt.bas
         return root == m.owner
     }
     match_list(mut m, s.selectors, sheet, r.selectors, root)
-}
-
-// Queries
-
-/// The elements below `root` that match a list, in document order: `querySelectorAll()`, or with
-/// `first` only the first one.
-pub fn Matcher.query(mut m: Matcher, set: SelectorSet, l: List, root: nt.base.NodeId, first: bool) -> Vec<nt.base.NodeId> {
-    let out: Vec<nt.base.NodeId> = []
-    m.scope = root
-    let at = m.doc.next_in(root, root)
-    while !at.is_none() {
-        if m.doc.kind(at) == .Element && m.matches_any(set, 0, l, at) {
-            out.push(at)
-            if first { break }
-        }
-        at = m.doc.next_in(at, root)
-    }
-    out
 }
 
 // Ancestor filter
