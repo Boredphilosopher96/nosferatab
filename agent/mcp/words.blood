@@ -19,15 +19,22 @@ priv fn word_job(job: Job, reply: nt.proto.Reply) -> mcp.Tool.Result {
         let blob = reply.blob.view_of()[from..from + parts[i].bytes]
         from += parts[i].bytes
         let failed = parts[i].answer is .Failed { .. }
-        if step.quiet && !failed {
+        let last = !step.quiet
+        if step.quiet && !failed && !(parts[i].answer is .Opened { .. }) {
             if parts[i].answer is .Outline { text } { before = text.clone() }
             continue
         }
-        let one = if parts[i].answer is .Outline { text } && step.kind != .Snapshot { mcp.Tool.Result.text(changes(before, text)) } else { word(step.kind, parts[i].answer, blob) }
-        if job.kind == .Run { content.push(.Text("${step.number} ${tool_name(step.kind)}:")) }
+        let one = if parts[i].answer is .Outline { text } { mcp.Tool.Result.text(match step.kind {
+            .Act => changes(before, text)
+            .Open => shorten(without_head(text), OPEN_OUTLINE)
+            _ => if step.find.is_empty() { shorten(text, MAX_OUTLINE) } else { search(text, step.find) }
+        }) } else { word(step.kind, parts[i].answer, blob) }
+        if job.kind == .Run && !(step.kind == .Open && last) { content.push(.Text("${step.number} ${tool_name(step.kind)}:")) }
         for c in move one.content { content.push(c) }
         if failed {
             status = .Error
+            // The commands of `act` are a snapshot, the actions, a wait and a snapshot.
+            if step.kind == .Act && (step.at > 1 || job.steps.len() > 4) { content.push(.Text("at action ${step.at}, those before it are done")) }
             if step.number < steps { content.push(.Text("steps ${step.number + 1} to $steps did not run")) }
         }
     }
@@ -35,7 +42,7 @@ priv fn word_job(job: Job, reply: nt.proto.Reply) -> mcp.Tool.Result {
 }
 
 priv fn tool_name(k: Kind) -> str {
-    match k { .Open => "open", .Snapshot => "snapshot", .Act => "act", .Advance => "advance", .Screenshot => "screenshot", .Style => "style", .Layout => "layout", .Diff => "diff", .Evaluate => "evaluate", .Logs => "logs", .Requests => "requests", .Perf => "perf", .Video => "video", .Close => "close", .Run => "run" }
+    match k { .Open => "open", .Snapshot => "snapshot", .Act => "act", .Screenshot => "screenshot", .Style => "style", .Layout => "layout", .Diff => "diff", .Evaluate => "evaluate", .Logs => "logs", .Requests => "requests", .Perf => "perf", .Video => "video", .Close => "close", .Run => "run" }
 }
 
 /// Neighboring texts become one block, since each block costs an agent some tokens.
@@ -67,18 +74,20 @@ priv fn word(kind: Kind, answer: nt.proto.Answer, blob: [u8]) -> mcp.Tool.Result
             if !failure.hint.is_empty() { text.push(". Try: ${failure.hint}") }
             return mcp.Tool.Result.error(move text)
         }
-        .Opened { url, title, ms, status, failed, errors, gaps } => {
+        .Opened { url, title, ms: _, status, failed, errors, gaps } => {
             text.push(if title.is_empty() { "(no title)" } else { title })
-            text.push("\n$url\nready in ${num(ms)} ms\n")
+            text.push(" $url\n")
             if status >= 400 { text.push("status $status\n") }
             if failed > 0 { text.push(if failed == 1 { "1 failed request, see requests\n" } else { "$failed failed requests, see requests\n" }) }
             if errors > 0 { text.push(if errors == 1 { "1 error, see logs\n" } else { "$errors errors, see logs\n" }) }
-            push_gaps(mut text, gaps)
+            // What only looks different belongs with a picture.
+            push_some(mut text, gaps, "behavior", "scripts may act differently: ")
+            text = text.trim().clone()
         }
         .Image { path, width, height, gaps } => {
-            text.push("${width}x$height ")
-            if !path.is_empty() { text.push("saved to $path ") }
-            push_gaps(mut text, gaps)
+            text.push("${width}x$height")
+            if !path.is_empty() { text.push(" saved to $path") }
+            push_some(mut text, gaps, "visual", ", may differ from Chromium: ")
             if path.is_empty() {
                 return mcp.Tool.Result { content: [.Image { data_base64: std.enc.base64_str(blob, .Standard), mime_type: "image/png" }, .Text(move text)] }
             }
@@ -126,7 +135,7 @@ priv fn word(kind: Kind, answer: nt.proto.Answer, blob: [u8]) -> mcp.Tool.Result
                 if !explained { text.push("\nThe baseline has no record of its page, so causes are unknown. Save it again with screenshot to get them.") }
             }
         }
-        .Outline { text: outline } => { text.push(if outline.is_empty() { "nothing is on the page" } else { outline }) }
+        .Outline { text: outline } => { text.push(outline) }
         .Value { text: value } => {
             text.push(cut(value, MAX_VALUE))
             if value.len() > MAX_VALUE { text.push("\ncut, it has ${value.len()} bytes") }
@@ -179,14 +188,6 @@ priv fn push_change(mut out: str, c: nt.proto.Change) {
         if !f.to.is_empty() { out.push(" ${f.to}") }
         if !f.why.is_empty() { out.push(", ${f.why}") }
     }
-}
-
-priv fn push_gaps(mut out: str, gaps: [nt.proto.Gap]) {
-    push_some(mut out, gaps, "visual", "may differ from Chromium: ")
-    let looks_exact = true
-    for g in gaps { if g.impact == "visual" { looks_exact = false } }
-    if looks_exact { out.push("exact") }
-    push_some(mut out, gaps, "behavior", "\nscripts may act differently: ")
 }
 
 priv fn push_some(mut out: str, gaps: [nt.proto.Gap], impact: view str, intro: view str) {
@@ -289,45 +290,6 @@ priv fn push_logs(mut out: str, entries: [nt.proto.LogEntry], next: u64, dropped
         out.push("\n")
     }
     out.push("next since: $next")
-}
-
-/// More changed lines than this are only counted.
-priv const MAX_CHANGES: u64 = 40
-
-/// The lines that an action took from the outline and those it added.
-priv fn changes(before: view str, after: view str) -> str {
-    let old = std.text.split(before.to_owned(), "\n")
-    let new = std.text.split(after.to_owned(), "\n")
-    let out = ""
-    let n = push_missing(mut out, old, new, "-", 0)
-    n = push_missing(mut out, new, old, "+", n)
-    if n == 0 { return "done, the snapshot is the same" }
-    if n > MAX_CHANGES { out.push("and ${n - MAX_CHANGES} more changed lines, see snapshot\n") }
-    out.trim().clone()
-}
-
-/// Writes the lines that `others` lacks. `n` counts the lines so far.
-priv fn push_missing(mut out: str, lines: [str], others: [str], sign: view str, n: u64) -> u64 {
-    // How often each line is there. A line that only moved in or out is no change.
-    let there: std.Map<str, u32> = std.Map.new()
-    for l in others {
-        let key = l.trim().clone()
-        let count = there.get(key) ?? 0
-        there.insert(move key, count + 1)
-    }
-    let total = n
-    for l in lines {
-        let key = l.trim().clone()
-        if key.is_empty() { continue }
-        let count = there.get(key) ?? 0
-        if count > 0 {
-            there.insert(move key, count - 1)
-            continue
-        }
-        total += 1
-        if total <= MAX_CHANGES { out.push("$sign $key\n") }
-    }
-    total
 }
 
 priv fn push_requests(mut out: str, entries: [nt.proto.RequestEntry], next: u64) {

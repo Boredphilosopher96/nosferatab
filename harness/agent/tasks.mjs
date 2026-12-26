@@ -9,13 +9,12 @@ export const TASKS = {
     goal: 'Add milk and eggs to a list, tick milk, and check the count.',
     page: 'todo.html',
     nosferatab: (url) => [
-      ['open', { url }],
-      ['snapshot', {}, 'textbox "New item"'],
-      ['act', { do: 'fill', target: '@textbox "New item"', text: 'milk' }],
-      ['act', { do: 'press', key: 'Enter' }, 'checkbox "milk"'],
-      ['act', { do: 'fill', target: '@textbox "New item"', text: 'eggs' }],
-      ['act', { do: 'press', key: 'Enter' }, 'checkbox "eggs"'],
-      ['act', { do: 'click', target: '@checkbox "milk"' }, '1 left'],
+      ['open', { url }, 'textbox "New item"'],
+      ['act', { steps: [
+        { do: 'fill', target: '@textbox "New item"', text: 'milk' }, { do: 'press', key: 'Enter' },
+        { do: 'fill', target: '@textbox "New item"', text: 'eggs' }, { do: 'press', key: 'Enter' },
+      ] }, 'checkbox "eggs"'],
+      ['act', { steps: [{ do: 'click', target: '@checkbox "milk"' }] }, '1 left'],
     ],
     playwright: (url) => [
       ['browser_navigate', { url }],
@@ -31,12 +30,12 @@ export const TASKS = {
     goal: 'Sign in, where the server takes 300 ms to answer.',
     page: 'login.html',
     nosferatab: (url) => [
-      ['open', { url }],
-      ['snapshot', {}, 'textbox "Email"'],
-      ['act', { do: 'fill', target: '@textbox "Email"', text: 'ann@example.com' }],
-      ['act', { do: 'fill', target: '@textbox "Password"', text: 'open sesame' }],
-      ['act', { do: 'click', target: '@button "Sign in"' }],
-      ['advance', { ms: 1000 }, 'Welcome back, Ann'],
+      ['open', { url }, 'textbox "Email"'],
+      ['act', { steps: [
+        { do: 'fill', target: '@textbox "Email"', text: 'ann@example.com' },
+        { do: 'fill', target: '@textbox "Password"', text: 'open sesame' },
+        { do: 'click', target: '@button "Sign in"' },
+      ] }, 'Welcome back, Ann'],
     ],
     playwright: (url) => [
       ['browser_navigate', { url }],
@@ -54,11 +53,9 @@ export const TASKS = {
     goal: 'Find out why the Save button sits lower than the others, down to the CSS rule.',
     page: 'misplaced.html',
     nosferatab: (url) => [
-      ['open', { url }],
+      ['open', { url }, 'button "Save"'],
       ['screenshot', {}],
-      ['snapshot', {}, 'button "Save"'],
-      ['layout', { target: '@button "Save"' }, '28'],
-      ['style', { target: '@button "Save"', properties: ['margin-top'] }, ':last-child'],
+      ['layout', { target: '@button "Save"' }, ':last-child'],
     ],
     playwright: (url) => [
       ['browser_navigate', { url }],
@@ -72,9 +69,9 @@ export const TASKS = {
     goal: 'Ship order 1150 in a table of 200 orders.',
     page: 'orders.html',
     nosferatab: (url) => [
-      ['open', { url }],
-      ['snapshot', {}, 'Order 1150'],
-      ['act', { do: 'click', target: 'tr:has(a[href="#o1150"]) button' }, '1 shipped'],
+      ['open', { url }, 'All orders'],
+      ['snapshot', { find: 'Order 1150' }, 'button "Ship"'],
+      ['act', { steps: [{ do: 'click', target: '@button "Ship"' }] }, '1 shipped'],
     ],
     playwright: (url) => [
       ['browser_navigate', { url }],

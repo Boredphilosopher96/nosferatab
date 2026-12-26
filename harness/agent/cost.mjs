@@ -128,6 +128,12 @@ async function once(subject, task) {
 // The pages come from a server, because Chromium hides the rules of a file's style sheets from scripts.
 const TYPES = { '.html': 'text/html', '.css': 'text/css' };
 const server = http.createServer((q, a) => {
+  if (q.method === 'POST') {
+    let body = '';
+    q.on('data', (d) => { body += d; });
+    q.on('end', () => setTimeout(() => a.writeHead(body === 'open sesame' ? 200 : 401).end(), 300));
+    return;
+  }
   const file = path.join(HERE, 'pages', path.basename(q.url));
   if (!fs.existsSync(file)) return a.writeHead(404).end();
   a.writeHead(200, { 'content-type': TYPES[path.extname(file)] }).end(fs.readFileSync(file));
