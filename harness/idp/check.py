@@ -10,7 +10,7 @@ for machines with nobody there. Other systems can't ask, and check it always.
 """
 import base64, binascii, hashlib, hmac, json, os, pathlib, pty, re, select, shutil, socket, struct, subprocess, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, quote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 PASSWORD = "Correct-Horse/7 battery&staple"
 USER, CODE_KEY = "sam@acme.test", "JBSWY3DPEHPK3PXP"
@@ -58,6 +58,45 @@ $('form').onsubmit = async e => {
     $('#' + step).hidden = true; step = said.next; $('#' + step).hidden = false;
 };
 </script>"""
+
+# The same provider without a script, as most of them are. The last page is how SAML brings the answer to an app.
+PLAIN = """<!doctype html><title>Acme sign-in</title><p role=alert>ALERT</p>
+<form method=post action="PATH"><input type=hidden name=csrf value=c5rf>FIELDS<button name=go value=1>Continue</button></form>"""
+WHO = "<label>Email <input name=user autocomplete=username></label>"
+WORD = "<label>Password <input name=pass type=password></label>"
+CODE = "<label>Verification code <input name=code autocomplete=one-time-code></label>"
+CARRY = """<!doctype html><title>One moment</title><body onload="document.forms[0].submit()"><form method=post action="PLACE/acs">
+<input type=hidden name=SAMLResponse value="PHNhbWw+"><input type=hidden name=RelayState value="/"><noscript><button>Continue</button></noscript></form>"""
+
+
+def plain(method, path, query, form, raw):
+    to = query.get("to", [""])[0]
+    where = "?to=" + quote(to, safe="")
+    page = lambda at, fields, alert="": (PLAIN.replace("PATH", at + where).replace("FIELDS", fields).replace("ALERT", alert), {}, 200)
+    if method == "GET":
+        return {"/plain": page("/plain/in", WHO + WORD), "/plain/long": page("/plain/who", WHO), "/plain/code": page("/plain/code", CODE)}[path]
+    if form.get("csrf") != ["c5rf"]:
+        return "<p>stale", {}, 403
+    if path == "/plain/who":
+        return page("/plain/in", f'<input type=hidden name=user value="{form["user"][0]}">' + WORD)
+    if path == "/plain/in":
+        if form.get("user") == [USER] and form.get("pass") == [PASSWORD] and "refuse" not in to:
+            return "", {"Location": "/plain/code" + where}, 303
+        return page("/plain/in", WHO + WORD, "Wrong password.")
+    if path == "/plain/code" and form.get("code", [""])[0] in codes():
+        return CARRY.replace("PLACE", to), {}, 200
+    return "<p>no", {}, 403
+
+
+# Forms that somebody put into the provider's page.
+FORMS = {
+    "to a stranger": '<form method=post action="STRANGER/form"><input name=pass type=password><button>Go</button></form>',
+    "in an address": '<form action="/get"><input name=pass type=password><button>Go</button></form>',
+    "as plain text": '<form method=post action="/text" enctype="text/plain"><input name=pass type=password><button>Go</button></form>',
+    "twice": '<form method=post action="/twice"><input name=pass type=password><input type=hidden name=b><button onclick="form.b.value = form.pass.value">Go</button></form>',
+    "inside another text": '<form method=post action="/note"><input name=pass type=password><input type=hidden name=b><button onclick="form.b.value = `it is ${form.pass.value}`; form.pass.name = ``">Go</button></form>',
+    "past a redirect": '<form method=post action="/away"><input name=pass type=password><button>Go</button></form>',
+}
 
 # What a script would do that got into the provider's own page.
 STEAL = """<!doctype html><title>Acme sign-in</title><style>input,button{display:block;width:240px;height:24px}</style>
@@ -114,6 +153,10 @@ def provider(method, path, query, form, raw, cookie):
     to = query.get("to", [""])[0]
     if method == "GET" and path == "/sso":
         return ("", {"Location": to + "/back?ticket=1"}, 302) if "provider=1" in cookie and to else (FORM, {}, 200)
+    if path.startswith("/plain"):
+        return plain(method, path, query, form, raw)
+    if path == "/forms":
+        return "<!doctype html><title>forms</title>" + FORMS[query["kind"][0]].replace("STRANGER", stranger.url), {}, 200
     if path == "/who":
         return json.dumps({"next": "pass"} if form["who"] == [USER] else {"error": "Who?"}), {}, 200
     if path == "/pass":
@@ -157,9 +200,11 @@ def app(name):
     def answer(method, path, query, form, raw, cookie):
         if path == "/back":
             return "", {"Location": "/", "Set-Cookie": f"{name}=1; Path=/"}, 302
+        if path == "/acs" and form.get("SAMLResponse") == ["PHNhbWw+"]:
+            return "", {"Location": form["RelayState"][0], "Set-Cookie": f"{name}=1; Path=/"}, 303
         if f"{name}=1" in cookie:
             return f"<title>{name}</title><p>Hello Sam", {}, 200
-        return "", {"Location": f"{idp.url}/sso?to={quote(own[name].url, safe='')}"}, 302
+        return "", {"Location": f"{idp.url}{WAYS.get(name, '/sso')}?to={quote(own[name].url, safe='')}"}, 302
 
     return answer
 
@@ -167,7 +212,9 @@ def app(name):
 stranger = Site("localhost", lambda method, path, *_: (FORM if path == "/" else "{}", {"Access-Control-Allow-Origin": "*"}, 200))
 idp = Site("127.0.0.1", provider)
 own = {}
-for name in ("shop", "wiki"):
+# Apps whose way in has no script.
+WAYS = {"mail": "/plain", "chat": "/plain/long"}
+for name in ("shop", "wiki", *WAYS):
     own[name] = Site("localhost", app(name))
 notes = Site("localhost", lambda *_: (KEEPER, {}, 200))
 
@@ -304,6 +351,32 @@ d.go(idp.url + "/sso?refuse=1")
 r = d.sign_in()
 check("a refused password is not repeated, and the page's words come back", "refused" in r.get("error", "") and "Wrong password." in r["error"], r)
 check("it went out once here too", sum("pass=" in x for x in idp.seen) == 2, idp.seen)
+
+for name, words in (("mail", "a provider without scripts, and an app that gets the answer in a form (SAML)"), ("chat", "the same with a page for each answer")):
+    d.go(own[name].url + "/")
+    sent = len(idp.seen)
+    r = d.sign_in()
+    check(f"one call signs in through {words}", r.get("url") == own[name].url + "/" and r.get("title") == name and not r.get("stays"), (r, idp.seen[sent:]))
+    print(f"--    it took {r['ms']:.0f} ms")
+    check("the password went out once in it", sum("pass=" in x for x in idp.seen[sent:]) == 1, idp.seen[sent:])
+d.go(idp.url + "/plain?to=refuse")
+r = d.sign_in()
+check("a form that comes back with a complaint is not sent again", "refused" in r.get("error", "") and "Wrong password." in r["error"], r)
+got = {}
+for kind in FORMS:
+    d.go(idp.url + "/forms?kind=" + quote(kind))
+    strangers, ours = len(stranger.seen), len(idp.seen)
+    d.send("Nosferatab.fillSecret", secret="okta", selector="[type=password]")
+    d.value("document.querySelector('button').click()")
+    for _ in range(100):
+        if len(stranger.seen) + len(idp.seen) > strangers + ours:
+            break
+        time.sleep(0.005)
+    time.sleep(0.05)
+    got[kind] = "\n".join(stranger.seen[strangers:] + ["ours " + x for x in idp.seen[ours:]])
+said = "\n".join(stranger.seen)
+check("a form on the provider's page doesn't bring it to a stranger", "Correct" not in unquote(said) and "Nt1-" in got["to a stranger"], got)
+check("nor into an address, as text, twice or inside another", not any(got[k] for k in ("in an address", "as plain text", "twice", "inside another text")), got)
 
 d.go(stranger.url + "/")
 r = d.sign_in()
