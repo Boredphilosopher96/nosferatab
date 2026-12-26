@@ -66,6 +66,7 @@ struct Slot {
   uint32_t uses = 1, index = 0;
   bool live = false, root = true;
 };
+struct OwnScript { std::string source; v8::Global<v8::UnboundScript> script; };
 struct Temp { uint32_t serial; const void *where; };
 
 struct World {
@@ -155,6 +156,7 @@ struct nt_v8_rt {
   std::vector<Temp> temps;
   uint32_t serial = 0;
   Frame *frame = nullptr;
+  std::vector<OwnScript> own_scripts;
   int64_t broken = -1;  // the group whose host call failed last
   std::unordered_map<uint32_t, std::unique_ptr<Group>> groups;  // those with an open world
   std::unordered_multimap<int, Module> modules;  // by identity hash
