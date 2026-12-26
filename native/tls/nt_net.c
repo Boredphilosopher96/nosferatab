@@ -67,6 +67,8 @@ struct nt_net {
   size_t queued;
   /* Of the network thread. */
   long streams;
+  /* Streams connect here. Beside requests, curl would close an open one to make room for the next request. */
+  CURLM *sockets;
   /* A pipe that holds a byte while events wait. Made when somebody asks for it. */
   int wake[2], has_wake, holds_byte;
   /* `fresh`: events came that nobody was told of yet. */
@@ -322,6 +324,8 @@ static const char *failure_name(job *j, CURLcode code) {
   }
 }
 
+static CURLM *multi_of(const job *j) { return j->flags & NT_NET_STREAM ? j->net->sockets : j->net->multi; }
+
 static void finish(job *j, CURLcode code) {
   nt_net *net = j->net;
   double t[6];
@@ -345,20 +349,37 @@ static void finish(job *j, CURLcode code) {
       break;
     }
   pthread_mutex_unlock(&net->lock);
-  curl.multi_remove_handle(net->multi, j->curl);
+  curl.multi_remove_handle(multi_of(j), j->curl);
   job_free(j);
 }
 
 /* ---- Streams, on the network thread. */
 
-/* Curl counts connections of streams too, and they must not keep requests from getting one. */
-static void make_room(nt_net *net) {
-  long streams = 0;
-  for (job *j = net->running; j; j = j->next) streams += (j->flags & NT_NET_STREAM) != 0;
-  if (streams == net->streams) return;
-  net->streams = streams;
-  curl.multi_setopt(net->multi, CURLMOPT_MAX_HOST_CONNECTIONS, HOST_CONNECTIONS + streams);
-  curl.multi_setopt(net->multi, CURLMOPT_MAX_TOTAL_CONNECTIONS, TOTAL_CONNECTIONS + streams);
+static void count_streams(nt_net *net) {
+  net->streams = 0;
+  for (job *j = net->running; j; j = j->next) net->streams += (j->flags & NT_NET_STREAM) != 0;
+}
+
+/* Adds the sockets of streams that are connecting to what the thread waits for, and answers how long it
+ * may wait, in ms. */
+static int poll_connecting(nt_net *net, struct curl_waitfd **polled, unsigned *count, int wait) {
+  fd_set in, out, bad;
+  FD_ZERO(&in);
+  FD_ZERO(&out);
+  FD_ZERO(&bad);
+  int last = -1;
+  long timeout = -1;
+  curl.multi_timeout(net->sockets, &timeout);
+  if (timeout >= 0 && timeout < wait) wait = (int)timeout;
+  curl.multi_fdset(net->sockets, &in, &out, &bad, &last);
+  /* Curl has no socket to name while it looks up a host, or one that no fd_set can hold. */
+  if (last < 0) return wait > 10 ? 10 : wait;
+  *polled = need(realloc(*polled, (*count + (size_t)last + 1) * sizeof **polled));
+  for (int fd = 0; fd <= last; fd++) {
+    int events = (FD_ISSET(fd, &in) ? CURL_WAIT_POLLIN : 0) | (FD_ISSET(fd, &out) ? CURL_WAIT_POLLOUT : 0);
+    if (events) (*polled)[(*count)++] = (struct curl_waitfd){.fd = fd, .events = (short)events};
+  }
+  return wait;
 }
 
 /* Writes what waits and reads what is there. Returns 0 when the stream has ended, and frees it. */
@@ -495,7 +516,7 @@ static void begin(nt_net *net, job *j) {
     SET(CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
   }
 #undef SET
-  if (!ok || curl.multi_add_handle(net->multi, c) != CURLM_OK) finish(j, CURLE_FAILED_INIT);
+  if (!ok || curl.multi_add_handle(multi_of(j), c) != CURLM_OK) finish(j, CURLE_FAILED_INIT);
 }
 
 static void *run(void *user) {
@@ -529,7 +550,7 @@ static void *run(void *user) {
     pthread_mutex_unlock(&net->lock);
     while (gone) {
       job *next = gone->next;
-      if (gone->curl) curl.multi_remove_handle(net->multi, gone->curl);
+      if (gone->curl) curl.multi_remove_handle(multi_of(gone), gone->curl);
       job_free(gone);
       gone = next;
     }
@@ -537,7 +558,7 @@ static void *run(void *user) {
       free(polled);
       return NULL;
     }
-    make_room(net);
+    count_streams(net);
     /* The list is newest first, and the oldest should get the first connection. */
     for (;;) {
       job *oldest = NULL;
@@ -552,9 +573,11 @@ static void *run(void *user) {
           curl.easy_pause(j->curl, CURLPAUSE_CONT);
         }
     int active = 0, left = 0;
+    int connecting = 0;
     curl.multi_perform(net->multi, &active);
+    if (net->streams) curl.multi_perform(net->sockets, &connecting);
     CURLMsg *m;
-    while ((m = curl.multi_info_read(net->multi, &left)))
+    while ((m = curl.multi_info_read(net->multi, &left)) || (m = curl.multi_info_read(net->sockets, &left)))
       if (m->msg == CURLMSG_DONE) {
         job *j = NULL;
         CURLcode code = m->data.result;
@@ -575,6 +598,7 @@ static void *run(void *user) {
         /* A stream that is still readable waits for room in the queue, not for its socket. */
         polled[streams++] = (struct curl_waitfd){.fd = j->socket, .events = (short)((j->readable ? 0 : CURL_WAIT_POLLIN) | (writes ? CURL_WAIT_POLLOUT : 0))};
       }
+    if (connecting) wait = poll_connecting(net, &polled, &streams, wait);
     pthread_mutex_lock(&net->lock);
     tell(net);
     pthread_mutex_unlock(&net->lock);
@@ -628,6 +652,7 @@ nt_net *nt_net_open(const uint8_t *ca_file, size_t ca_file_len) {
 static void start_thread(nt_net *net) {
   net->started = 1;
   net->multi = need(curl.multi_init());
+  net->sockets = need(curl.multi_init());
   curl.multi_setopt(net->multi, CURLMOPT_MAX_HOST_CONNECTIONS, HOST_CONNECTIONS);
   curl.multi_setopt(net->multi, CURLMOPT_MAX_TOTAL_CONNECTIONS, TOTAL_CONNECTIONS);
   if (pthread_create(&net->thread, NULL, run, net)) FAIL_OUT_OF_MEMORY();
@@ -642,6 +667,7 @@ void nt_net_close(nt_net *net) {
     curl.multi_wakeup(net->multi);
     pthread_join(net->thread, NULL);
     curl.multi_cleanup(net->multi);
+    curl.multi_cleanup(net->sockets);
   }
   while (net->first) {
     event *next = net->first->next;
