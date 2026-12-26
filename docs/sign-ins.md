@@ -181,6 +181,8 @@ flowchart LR
 ```
 
 - **The password is sent once per call.** A wrong one doesn't lock the account by trying again.
+- **When is it over?** Not when one request ends: pages wait a moment, then go on. The walk judges once nothing has happened
+  for half a second, or at once when nothing can happen any more. A whole sign-in against a local server takes about 30 ms.
 - Fields are found as password managers do: `autocomplete` first, then type, then names.
 - A question it doesn't know, such as "Stay signed in?", ends the walk with what is on the page, and the
   agent goes on by itself.
@@ -274,7 +276,8 @@ Said plainly, so that nobody relies on it:
 | Keeper | `app/keeper.blood` | The process with the passwords, with its own `Fetcher` |
 | `WithKeeper` | `app/kept.blood` | A `Fetcher` for the pages' process. It hands a request with a live stand-in to the keeper, and all others to libcurl, so the session knows nothing of all this |
 | `vault` commands | `app/vault.blood`, `app/data.blood` | What a person types, and the files |
-| `SignIn`, `FillSecret` | `agent/proto`, `agent/driver/secrets.blood` | The commands. They ask the keeper with `Session.ask_keeper`. MCP adds `sign_in` and `act`'s `secret` |
+| `SignIn`, `FillSecret` | `agent/proto`, `agent/driver/sign_in.blood` and `secrets.blood` | The commands. They ask the keeper with `Session.ask_keeper`. MCP adds `sign_in` and `act`'s `secret` |
+| `Nosferatab.signIn`, `Nosferatab.fillSecret` | `agent/cdp/sign_ins.blood` | The same for drivers that speak Chrome's protocol, such as Playwright with a `CDPSession` |
 
 | Step | State |
 |---|---|
@@ -282,17 +285,18 @@ Said plainly, so that nobody relies on it:
 | Keeper process and guarded requests | Built |
 | `vault` commands, Keychain | Built |
 | `fill` with a secret | Built in the driver, not yet a tool of `mcp` |
-| `sign_in` | Next |
+| `sign_in` | Built in the driver and for Chrome's protocol, not yet a tool of `mcp` |
 | Profiles | |
 | Sandbox | Written, not yet run on a Mac |
 | `login` with a live view | |
 | Asking the person, hardened runtime | Before anyone stores a real password |
 | `--in-page` | |
 
-**How it is tested:** a local identity provider (`harness/idp`) with made-up accounts, a user, password and code step, two
-apps behind it, and pages that attack: a look-alike origin, a script that sends the field elsewhere, a `307`
-to a stranger, an echo in the answer, a GET form. After each run a test searches everything that the browser put
-out, and the memory of the page's process, for the password.
+**How it is tested:** `harness/idp/check.py out/nosferatab` starts a local identity provider with a made-up account, which asks for
+a user, a password and a code, two apps behind it, and pages that attack: a look-alike origin, a script that sends the
+field elsewhere, puts it in an address, in another text or twice in one request, a `307` to a stranger, and an echo in the answer.
+Then it searches everything that the browser put out and wrote, and on Linux the memory of the pages' process, for the password. The
+same search must find it in the keeper's memory, or it would prove nothing.
 
 ## 9. How to think about this
 
