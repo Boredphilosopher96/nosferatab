@@ -185,6 +185,11 @@ NT_API uint32_t nt_v8_world_open(nt_v8_rt *, const nt_v8_page *page, const uint8
  * no longer reach the host. */
 NT_API void nt_v8_world_close(nt_v8_rt *, uint32_t world);
 
+/* Gives a world `SharedArrayBuffer`, whose memory structured clones then share, also between threads. For
+ * documents and workers that are cross-origin isolated. */
+NT_API void nt_v8_share_memory(nt_v8_rt *, uint32_t world); /* (js) */
+/* Lets scripts sleep in `Atomics.wait`, on a thread that has nothing else to do. */
+NT_API void nt_v8_may_wait(nt_v8_rt *);
 /* Lets scripts of either world reach the objects of the other, as pages of one origin may. A member
  * then always works on the page of its `this`, and a wrapper of another page is no wrapper as an
  * argument. */
