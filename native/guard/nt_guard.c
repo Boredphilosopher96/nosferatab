@@ -339,8 +339,14 @@ static char *own_path(void) {
 #endif
 }
 
-/* Variables that make the system load other people's code into a program. */
-static int is_harmful(const char *variable) { return !strncmp(variable, "DYLD_", 5) || !strncmp(variable, "LD_", 3) || !strncmp(variable, "Malloc", 6); }
+/* Variables that make the system or the TLS library load other people's code into a program, or write down
+ * the keys of its connections. */
+static int is_harmful(const char *variable) {
+  static const char *const starts[] = {"DYLD_", "LD_", "Malloc", "SSLKEYLOGFILE=", "OPENSSL_CONF=", "OPENSSL_ENGINES=", "OPENSSL_MODULES="};
+  for (size_t i = 0; i < sizeof starts / sizeof *starts; i++)
+    if (!strncmp(variable, starts[i], strlen(starts[i]))) return 1;
+  return 0;
+}
 
 int32_t nt_guard_pair(int32_t *a, int32_t *b) {
   int ends[2];

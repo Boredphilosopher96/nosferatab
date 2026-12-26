@@ -64,8 +64,14 @@ All of these must hold. Otherwise the request fails with a reason, and the stand
 4. It is the **whole value** of a form field, a multipart part or a JSON string. The keeper decodes the body,
    so that the real password is escaped as that format needs. `comment=my+password+is+Nt1-…` is refused.
 5. It is young, at most 5 minutes old, and goes to the same path as the first time.
+6. A page at an origin of the secret sends it. A stranger's page that got hold of a stand-in can't have it sent from there.
 
 A redirect is a new request and passes the same test, so a `307` to another site forwards the stand-in.
+
+The keeper takes nothing from the pages' process as it comes. It writes the address anew as it understood it, because
+libcurl and browsers read `https://a.test\@b.test/` as two different hosts. It leaves out headers such as `Host`,
+`Content-Length` and `Range`, which would move the request, cut it in two or cut an echo in parts. The answer's sizes are those
+after hiding, since the real ones tell how long a password is. Two requests can't have the same number.
 
 ### What does this cost?
 
@@ -98,7 +104,7 @@ gets a socket of its own: contexts never change their lane, so nothing else woul
 
 ```text
 $ nosferatab vault add okta --origin https://acme.okta.com --user sam@acme.test
-Password for okta (not shown):
+Password for okta, to be used on https://acme.okta.com only (not shown):
 Key for one-time codes, or Enter for none (not shown):
 Saved. Agents can use it as "okta" on https://acme.okta.com only.
 ```
@@ -291,6 +297,18 @@ Said plainly, so that nobody relies on it:
   loopback origins only passwords made for tests.
 - **An agent with a shell** can also start `nosferatab` with any stored secret and sign in with it. `--secrets`
   limits an agent that has only the tools.
+- **A page that the right server shows later.** Only the answer to the request with the password is searched for echoes. If a script
+  on the provider's page, or an agent that a page talked into it, sends the stand-in as a display name or a comment, the server
+  stores the password, and the next page shows it. `--path` closes this, and without it any path of the origin will do.
+- **Echoes in unusual clothes.** The keeper knows the password as it is, and as forms, JSON, JavaScript, HTML and Latin-1 write it, each character
+  in its own way. A server that repeats it in Base64, UTF-16, escaped twice, in capitals or only in part gets past it.
+- **Guessing, where a server repeats what it is sent.** A script can send guesses beside the stand-in, and the right one is hidden in the answer.
+  That tests a whole password at a time and never a single letter, but many in one request, without the server's limit on wrong
+  tries. Use a password that is in no list.
+- **Other users of the same computer, with `serve`.** Websites can't reach its port, as it refuses their `Origin` and names other than
+  `localhost` in `Host`. But any program on the computer can connect, of any user, and `/json/version` tells it the address. It then drives the
+  browser and uses its secrets and its profile. `mcp` and the pipe have no port.
+- **Linux**, where pages run without a sandbox. Native code that a page took over can read the vault there.
 - **The site itself**, and whoever controls its server.
 - **An agent that is signed in** acts as that user, and can read and send whatever the user can.
 - **`--in-page` secrets**, as section 2 says.
@@ -325,6 +343,7 @@ Said plainly, so that nobody relies on it:
 **How it is tested:** `harness/idp/check.py out/nosferatab` starts a local identity provider with a made-up account, which asks for
 a user, a password and a code, two apps behind it, and pages that attack: a look-alike origin, a script that sends the
 field elsewhere, puts it in an address, in another text or twice in one request, a `307` to a stranger, and an echo in the answer.
+It also speaks to a keeper itself, as native code in the pages' process could, with forged addresses, headers, bodies and numbers.
 Then it searches everything that the browser put out and wrote, and on Linux the memory of the pages' process, for the password. The
 same search must find it in the keeper's memory, or it would prove nothing.
 

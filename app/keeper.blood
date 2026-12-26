@@ -14,6 +14,8 @@ priv const ASK_LOOK_MS: u64 = 100
 /// A request with a password that is on its way.
 priv struct Errand {
     id: u32
+    /// The open question to the person is about this one, and not about a later one with its number.
+    asked: bool
     /// What is still to be sent, while a person has to allow it.
     held: Option<nt.net.Request>
     admitted: nt.vault.Admitted
@@ -87,8 +89,8 @@ struct Keeping {
     priv dir: str
     priv frames: nt.vault.Frames
     priv errands: Vec<Errand>
-    /// The errand that the person is asked about, and until when.
-    priv asking: Option<(u32, u64)>
+    /// Until when the person can answer about the errand that is `asked`.
+    priv asking: Option<u64>
     priv room: Vec<u8>
 }
 
@@ -164,12 +166,16 @@ priv fn take_ask(mut post: Post, mut keeper: nt.vault.Keeper, profile: Option<Pr
                 list.push(nt.net.Header { name: headers[i].clone(), value: headers[i + 1].clone() })
                 i += 2
             }
-            let kind = (nt.net.find_header(list, "content-type") ?? "").to_owned()
-            let r: Result<nt.vault.Admitted, nt.vault.Refusal> = try keeper.admit(url, method, kind, raw, any_certificate, wall_ms())
+            // Two requests with one number would get each other's answers, without what to hide in them.
+            if errands.any({ e => e.id == id }) {
+                refuse(mut post, id, nt.vault.Refusal { code: "secret_blocked", message: "the request has the number of another one", hint: "" })
+                return
+            }
+            let r: Result<nt.vault.Admitted, nt.vault.Refusal> = try keeper.admit(url, method, list, raw, any_certificate, wall_ms())
             match move r {
                 .Ok(a) => {
-                    let request = nt.net.Request { id: nt.net.RequestId { raw: id }, url: url.clone(), method: method.clone(), headers: move list, body: std.mem.take(mut a.body), any_certificate: false, stream: false }
-                    errands.push(Errand { id, held: .Some(move request), admitted: a, head: .None, body: [] })
+                    let request = nt.net.Request { id: nt.net.RequestId { raw: id }, url: a.url.clone(), method: method.clone(), headers: std.mem.take(mut a.headers), body: std.mem.take(mut a.body), any_certificate: false, stream: false }
+                    errands.push(Errand { id, asked: false, held: .Some(move request), admitted: a, head: .None, body: [] })
                 }
                 .Err(x) => {
                     refuse(mut post, id, x)
@@ -194,15 +200,16 @@ priv fn needs_person(move message: str, move hint: str) -> nt.vault.Refusal { nt
 
 /// Sends what may go out, and asks the person about the first errand that may not yet.
 priv fn Keeping.ask_person(mut k: Keeping) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, nt.guard.Person } {
-    if k.asking is .Some((id, until)) {
+    if k.asking is .Some(until) {
         let said = nt.guard.Person.answer()
-        let is_wanted = k.errands.any({ e => e.id == id })
+        let is_wanted = k.errands.any({ e => e.asked })
         if is_wanted && said == .Nothing && std.sys.Clock.now() < until { return }
         nt.guard.Person.stop()
         k.asking = .None
         if is_wanted && said == .Yes { k.keeper.blocked = .None }
         for i in 0..k.errands.len() {
-            if k.errands[i].id != id { continue }
+            if !k.errands[i].asked { continue }
+            k.errands[i].asked = false
             if said == .Yes {
                 k.keeper.allow(k.errands[i].admitted)
                 k.send(i)
@@ -223,7 +230,8 @@ priv fn Keeping.ask_person(mut k: Keeping) needs { std.sys.Fs, std.sys.Random, s
             continue
         }
         if nt.guard.Person.ask("sign in to $origin with the stored password “$name”") {
-            k.asking = .Some((k.errands[i].id, std.sys.Clock.now() + ASK_NS))
+            k.asking = .Some(std.sys.Clock.now() + ASK_NS)
+            k.errands[i].asked = true
             k.keeper.blocked = .Some(needs_person("the person at the computer is being asked to allow the password, and has not answered yet", "tell them, and sign in again when they are there"))
         } else { k.turn_down(needs_person("$name needs a person's yes for $origin, and this system has no way to ask", "for an account made for tests the person can store it with: nosferatab vault add $name --ask never")) }
         return
@@ -292,16 +300,22 @@ priv fn take_answer(mut post: Post, keeper: nt.vault.Keeper, mut errands: Vec<Er
                 errands.retain({ e => e.id != id })
             }
         }
-        .Finished { timing: t, received, .. } => {
+        .Finished { timing: t, .. } => {
             let body = std.mem.take(mut errands[at].body)
             keeper.hide(errands[at].admitted, mut body)
-            if errands[at].head is .Some(.Response { status, reason, http, remote, headers, size, .. }) {
+            if errands[at].head is .Some(.Response { status, reason, http, remote, headers, .. }) {
+                // The sizes on the wire say how long a repeated password is, and in a compressed answer also
+                // whether something else in it begins like the password. So these are the sizes after hiding.
                 let flat: Vec<str> = []
+                let words = keeper.hide_text(errands[at].admitted, reason.clone())
+                let size = words.len()
                 for h in headers {
+                    let value = if h.name.eq_ignore_ascii_case("content-length") { "${body.len()}" } else { keeper.hide_text(errands[at].admitted, h.value.clone()) }
+                    size += h.name.len() + value.len()
                     flat.push(h.name.clone())
-                    flat.push(keeper.hide_text(errands[at].admitted, h.value.clone()))
+                    flat.push(move value)
                 }
-                post.say(.Answer { id, status, reason: keeper.hide_text(errands[at].admitted, reason.clone()), http, remote: remote.clone(), headers: move flat, timing: [t.dns, t.connect, t.tls, t.send, t.first_byte, t.finished], size, received }, body)
+                post.say(.Answer { id, status, reason: move words, http, remote: remote.clone(), headers: move flat, timing: [t.dns, t.connect, t.tls, t.send, t.first_byte, t.finished], size, received: body.len() }, body)
             }
             errands.retain({ e => e.id != id })
         }

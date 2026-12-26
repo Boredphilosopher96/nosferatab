@@ -8,7 +8,7 @@ included. All accounts are made up. The vault is a folder below ./out with a key
 --ask also uses a password that a person has to allow. On macOS that opens a question on the screen, so it is
 for machines with nobody there. Other systems can't ask, and check it always.
 """
-import base64, binascii, hashlib, hmac, json, os, pathlib, pty, select, shutil, socket, struct, subprocess, sys, threading, time
+import base64, binascii, hashlib, hmac, json, os, pathlib, pty, re, select, shutil, socket, struct, subprocess, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlparse
 
@@ -125,6 +125,11 @@ def provider(method, path, query, form, raw, cookie):
         return json.dumps({"to": to + "/back?ticket=1"} if good else {"error": "Wrong code."}), {"Set-Cookie": "provider=1; HttpOnly; Path=/"} if good else {}, 200
     if path == "/away":
         return "{}", {"Location": stranger.url + "/redirected"}, 307
+    if path == "/ways":
+        # The ways in which common servers write what they repeat.
+        p = form["p"][0]
+        said = [re.sub("%..", lambda m: m[0].lower(), quote(p)), json.dumps(p).replace("/", "\\/"), json.dumps(p).replace("&", "\\u0026"), p.replace("&", "&#38;"), p.replace("&", "&#x26;")]
+        return " | ".join(said), {}, 200
     if path == "/steal":
         return STEAL.replace("STRANGER", stranger.url), {}, 200
     return json.dumps({"got": raw}), {}, 200
@@ -294,6 +299,15 @@ check("the thief's requests arrived with the stand-in", len(got) >= 3, stranger.
 real = [x for x in idp.seen[sent:] if quote(PASSWORD, safe="") in x or "Correct" in x]
 check("only a plain field of the provider got the password", len(real) == 1 and "/away" in real[0], real)
 
+# The thief's page has the stand-in now, and its own site uses it on the provider.
+d.go(idp.url + "/steal")
+d.send("Nosferatab.fillSecret", secret="okta", selector="#pass")
+stolen = d.value("document.querySelector('#pass').value")
+d.go(stranger.url + "/")
+sent = len(idp.seen)
+d.value(f"fetch('{idp.url}/profile', {{ method: 'POST', mode: 'no-cors', body: new URLSearchParams({{ name: '{stolen}' }}) }}).then(String, String)")
+check("a stolen stand-in is worth nothing on a stranger's page", not any("Correct" in x for x in idp.seen[sent:]), idp.seen[sent:])
+
 # Where it must not be
 
 forms = {PASSWORD, quote(PASSWORD), quote(PASSWORD, safe=""), quote(PASSWORD, safe="").replace("%20", "+"), json.dumps(PASSWORD)[1:-1], PASSWORD.replace("&", "&amp;")}
@@ -372,11 +386,79 @@ if sys.platform != "darwin" or "--ask" in sys.argv:
     print(f"--    the agent hears: {r.get('error')}")
     check("the provider never got it", not any("pass=" in x for x in idp.seen[-3:]) and sum("pass=" in x for x in idp.seen) == passes, idp.seen[-3:])
     check("a browser that waits for a person ends well", end(asking, d))
+
+
+class Line:
+    """Native code that took over the pages' process: it says what it likes to a keeper of its own."""
+
+    def __init__(self, *secrets):
+        self.s, far = socket.socketpair()
+        self.p = subprocess.Popen([program, "keeper", "", *secrets], env=env, pass_fds=[3], preexec_fn=lambda: os.dup2(far.fileno(), 3), stderr=errors)
+        far.close()
+        self.s.settimeout(5)
+        self.f, self.n = self.s.makefile("rb"), 0
+
+    def say(self, m, raw):
+        data = json.dumps(m).encode()
+        self.s.sendall(struct.pack("<II", len(data), len(raw)) + data + raw)
+
+    def hear(self):
+        """The next answer, or nothing if none comes."""
+        try:
+            a, b = struct.unpack("<II", self.f.read(8))
+        except TimeoutError:
+            return {}, b""
+        got = json.loads(self.f.read(a)), self.f.read(b)
+        outputs.append(repr(got).encode())
+        return got
+
+    def stand_in(self, secret="okta"):
+        self.say({"Ask": {"id": 1}}, json.dumps({"Issue": {"secret": secret, "part": "Password", "origin": idp.url, "room": 100}}).encode() + b"\n")
+        return json.loads(self.hear()[1])["Issued"]["text"]
+
+    def post(self, body, url="/plain", kind="application/x-www-form-urlencoded", number=None, **headers):
+        self.n += 1
+        flat = ["Content-Type", kind] + [x for k, v in headers.items() for x in (k.replace("_", "-"), v)]
+        self.say({"Send": {"id": number or self.n, "url": url if ":" in url else idp.url + url, "method": "POST", "headers": flat, "any_certificate": False}}, body.encode())
+
+
+code, said = in_terminal(["vault", "add", "second", "--origin", idp.url], ["Another-Made-Up-One", ""])
+line = Line("okta", "second")
+seen = len(stranger.seen)
+# libcurl takes what follows the @ for the host, and browsers what comes before the backslash.
+line.post("p=" + line.stand_in(), url=idp.url + "\\@" + stranger.url.removeprefix("http://") + "/x")
+line.hear()
+check("an address that can be read in two ways doesn't go to the stranger", len(stranger.seen) == seen, stranger.seen[seen:])
+before = len(idp.seen)
+line.post("GET /smuggled HTTP/1.1\r\nX: p=" + line.stand_in(), Content_Length="0", Host="evil.test")
+line.hear()
+# The server says what it was sent as one body, or the rest would be a request of its own.
+check("no header cuts the request in two", "p=Correct" in idp.seen[before], idp.seen[before:])
+t = line.stand_in()
+line.post(f"--b\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nit is\r\n\r\n{t}\r\n--b--\r\n", kind="multipart/form-data; boundary=b")
+check("a text of several lines is not a field of its own", "Failed" in line.hear()[0])
+line.post("p=" + line.stand_in(), url="/ways")
+got = line.hear()[1].decode()
+check("an echo is hidden however servers write it", got.count("Nt1-") == 5 and "battery" not in got.lower(), got)
+line.post("p=" + line.stand_in() + "&x=1", url="/plain")
+head = line.hear()[0]["Answer"]
+told = {k.lower(): v for k, v in zip(head["headers"][::2], head["headers"][1::2])}
+check("no size says how long the password is", int(told["content-length"]) == head["received"] == len(json.dumps({"got": "p=" + t + "&x=1"})), head)
+# The second one's answer would hide only the second password.
+a, b = line.stand_in(), line.stand_in("second")
+line.post("p=" + a, number=900)
+line.post("p=" + b, number=900)
+got = [line.hear(), line.hear()]
+check("two requests under one number don't mix up their answers", sum("Failed" in g[0] for g in got) == 1 and not any(b"battery" in g[1] for g in got), got)
+line.s.close()
+line.f.close()
+check("the keeper ends with its line", line.p.wait(10) == 0)
+
 kept = [f for f in (root / "vault" / "profiles").rglob("*") if f.is_file()]
 check("the profile's files say nothing", kept and not any(w in f.read_bytes() for f in kept for w in (b"provider", b"wiki", b"theme")))
-errors.close()
 code, log = in_terminal(["vault", "log"], [])
-check("the log names each use and place", log.count("okta  password filled") == 3 and log.count("  sent") >= 3, log)
+check("the log names each use and place", log.count("okta  password filled") >= 4 and log.count("  sent") >= 3, log)
+errors.close()
 check("nothing that was put out holds it", not holds(b"".join(outputs)) and not holds((root / "errors").read_bytes()))
 check("no file holds it", not any(holds(f.read_bytes()) for f in root.rglob("*") if f.is_file()))
 shutil.rmtree(root)
