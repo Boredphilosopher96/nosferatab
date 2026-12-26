@@ -464,7 +464,7 @@ cell at a time.
 |---|---|---|
 | PNG | Compresses it as its own block | Compressed strips |
 | Video | Converts its cells to NV12 in the recording's own copy | That copy and two or three pixel buffers, 1.4 MB each, only while recording |
-| JPEG, for CDP's screencast, which Playwright records from | Compresses it with its own restart interval | Compressed strips |
+| JPEG, for CDP's screencast, which Playwright records from | Compresses the runs of about 128x16 px whose pixels changed, each with its own restart marker | Compressed strips, with a hash of each run |
 | Compare | Compares it with the same rows of the baseline | The differences |
 
 - **Sticky and fixed boxes and what a box scrolls have tiles of their own.** Chromium draws them apart from the page,

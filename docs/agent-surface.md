@@ -235,6 +235,12 @@ printf 'The checkout after this change:\n\n![](videos/checkout.webm)\n' > body.m
 gh pr comment 123 --body-file body.md --attach videos/checkout.webm
 ```
 
+In Playwright's own test runner, `video: 'retain-on-failure'` records every test and deletes the files of those
+that passed. The browser can't know beforehand which will pass, so this costs as much as `'on'`: in a suite of 27
+short tests, a fifth of the time, most of it in Playwright's video encoder. With `video: 'on-first-retry'` and
+`retries: 1` only tests that failed are recorded, while they run again. What they show is the second try, so a test
+that fails only now and then may pass in its video.
+
 ## Waiting
 
 | Condition | Meaning |
