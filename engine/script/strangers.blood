@@ -1,0 +1,387 @@
+/// Nodes and events that come from another page of the same origin. Each page has a document, listeners and
+/// events of its own, so what crosses over moves: it gets a new place there, and its JavaScript object, which
+/// scripts of both pages may hold, names that from then on.
+///
+/// After Document::adoptNode and TreeScopeAdopter in Blink.
+namespace nt.script
+
+/// Whether a value is an object of another page of ours. Its number would mean something else here.
+pub fn is_from_afar(a: Arg) -> bool needs { Js } { a.kind == OBJECT && a.len == 0 && a.handle != 0 && Js.home(Value { raw: a.handle }).is_some() }
+priv fn is_window_from_afar(a: Arg) -> bool needs { Js } {
+    if a.kind != OBJECT || a.len != 0 || a.handle == 0 { return false }
+    match Js.home(Value { raw: a.handle }) { .Some(x) => x.what.kind == OBJECT && x.what.len == WINDOW + 1, .None => false }
+}
+priv fn is_element_from_afar(a: Arg) -> bool needs { Js } {
+    let .Some(x) = Js.home(Value { raw: a.handle }) else { return false }
+    x.host.page.with({ mut p => p.doc.kind(arg_node(p, x.what)) == .Element }) == .Some(true)
+}
+
+/// Where the nodes are among the arguments that an operation puts into the tree.
+priv enum Takes { None, One { at: u64 }, All }
+
+priv fn taken_by(op: u32) -> Takes {
+    match op {
+        APPEND | PREPEND | REPLACE_CHILDREN | BEFORE | AFTER | REPLACE_WITH => .All
+        APPEND_CHILD | INSERT_BEFORE | REPLACE_CHILD | ADOPT_NODE | SELECT_ADD => .One { at: 0 }
+        INSERT_ELEMENT | SELECT_SET => .One { at: 1 }
+        _ if op == BODY | SETS => .One { at: 0 }
+        _ => .None
+    }
+}
+
+/// An operation that got a node of another page.
+priv fn stranger_call(c: Call, args: [Arg], text: view str) needs { Js, Ciphers, std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper, nt.paint.Raster } {
+    let op = c.op & ~QUICK
+    let first = arg(args, 0)
+    match op {
+        // One of another document can't be a child here.
+        INSERT_BEFORE if arg(args, 1).pad != 0 => return Js.throw_dom("NotFoundError", "The node before which the new node is to be inserted is not a child of this node.")
+        REPLACE_CHILD if arg(args, 1).pad != 0 => return Js.throw_dom("NotFoundError", "The node to be replaced is not a child of this node.")
+        REMOVE_CHILD => return Js.throw_dom("NotFoundError", "The node to be removed is not a child of this node.")
+        MOVE_BEFORE => return Js.throw_dom("HierarchyRequestError", "State-preserving atomic move cannot be performed on nodes participating in an invalid hierarchy.")
+        RANGE_COMPARE_POINT => return Js.throw_dom("WrongDocumentError", "The node provided and the Range are not in the same tree.")
+        RANGE_IS_IN | RANGE_INTERSECTS | PICKED_CONTAINS => return Js.ret_bool(false)
+        // The selection of a document stays in it.
+        PICKED_COLLAPSE | PICKED_EXTEND | PICKED_SET | PICKED_ALL => return Js.ret_undefined()
+        COMPARE_POSITION => {
+            let other = Js.home(Value { raw: first.handle })
+            let comes_later = if other is .Some(x) { x.host.group > c.host.group } else { true }
+            return Js.ret_number(if comes_later { 37.0 } else { 35.0 })
+        }
+        IS_EQUAL_NODE | IMPORT_NODE => return copy_call(c, args)
+        _ => {}
+    }
+    if op >= RANGE_SET_START && op <= RANGE_SELECT_CONTENTS && op != RANGE_COLLAPSE { return range_goes(c, args, text) }
+    if op == OBSERVE {
+        let .Some(callback) = c.host.realm({ mut r => callback_of(r.observers, c.this.at.to_u64()) }) else { return }
+        let options = if args.len() > 1 { Value { raw: args[1].handle } } else { Value { raw: 0 } }
+        let none = Js.undefined()
+        drop_some(observe_afar(c, 0.0, [Value { raw: c.this.handle }, callback, Value { raw: first.handle }, if options.raw == 0 { none } else { options }]))
+        Js.drop_value(none)
+        return Js.ret_undefined()
+    }
+    let takes = taken_by(op)
+    if takes is .None { return refuse_stranger(c.host) }
+    if op is BEFORE | AFTER | REPLACE_WITH && c.host.page.with({ mut p => p.doc.node(arg_node(p, c.this)).parent.is_none() }) != .Some(false) { return }
+    let out: Vec<Arg> = []
+    for i in 0..args.len() {
+        let a = args[i]
+        if a.pad != 0 && (takes is .All || takes is .One { at } && at == i) {
+            let .Some(own) = take_stranger(c, a) else { return }
+            a = own
+        }
+        out.push(a)
+    }
+    // Any other stranger can't be meant.
+    for i in 0..out.len() { if out[i].pad != 0 { out[i].pad = 0 } }
+    connected_call(Call { op, ..c }, out, text)
+}
+
+priv fn refuse_stranger(h: Host) needs { Js } {
+    let _ = h.page.with({ mut p => p.ledger.note(.Script, .Behavior, "node.other-document", nt.dom.ROOT) })
+    Js.throw_dom("NotSupportedError", "This does not work with nodes of another document yet.")
+}
+
+/// `importNode` and `isEqualNode`, which look at a copy.
+priv fn copy_call(c: Call, args: [Arg]) needs { Js, nt.text.Shaper } {
+    let .Some(from) = Js.home(Value { raw: arg(args, 0).handle }) else { return refuse_stranger(c.host) }
+    let is_import = c.op & ~QUICK == IMPORT_NODE
+    let packed = from.host.page.with() { mut p =>
+        let n = arg_node(p, from.what)
+        if is_import && p.doc.kind(n) is .Document | .ShadowRoot | .Free { return Option.None }
+        // Documents and shadow roots compare by what is in them, which is enough here: their kind is told apart below.
+        Option.Some((p.doc.kind(n), p.pack(n, if is_import && !arg_bool(args, 1) { .ShallowCopy } else { .Copy })))
+    }
+    let .Some(.Some((kind, parcel))) = move packed else {
+        return refuse_import(from.host.page.with({ mut p => p.doc.kind(arg_node(p, from.what)) == .ShadowRoot }) == .Some(true))
+    }
+    let _ = c.host.page.with() { mut p =>
+        let made = p.unpack(parcel, nt.dom.ROOT)
+        if made.is_empty() { return throw_full() }
+        if is_import {
+            let own = this_document(p, c)
+            if own == nt.dom.ROOT { p.upgrade_below(made[0].1) }
+            return ret_new_in(mut p, c, own, made[0].1)
+        }
+        let n = arg_node(p, c.this)
+        p.sync_styles_in(n)
+        let is_apart = kind is .Document | .ShadowRoot
+        Js.ret_bool(if is_apart { p.doc.kind(n) == kind && has_equal_children(p, n, made[0].1) } else { is_equal(p, n, made[0].1) })
+        discard(p, c, made[0].1)
+    }
+    if is_import { settle(c) }
+}
+
+priv fn has_equal_children(p: nt.page.Page, a: nt.base.NodeId, b: nt.base.NodeId) -> bool {
+    let (x, y) = (p.doc.node(a).first, p.doc.node(b).first)
+    while !x.is_none() && !y.is_none() {
+        if !is_equal(p, x, y) { return false }
+        x = p.doc.node(x).next
+        y = p.doc.node(y).next
+    }
+    x.is_none() && y.is_none()
+}
+
+/// Brings a node over for an operation that puts it somewhere. `None` after throwing.
+priv fn take_stranger(c: Call, a: Arg) -> Option<Arg> needs { Js, nt.text.Shaper } {
+    let op = c.op & ~QUICK
+    let .Some(from) = Js.home(Value { raw: a.handle }) else {
+        refuse_stranger(c.host)
+        return .None
+    }
+    let about = from.host.page.with() { mut p =>
+        let n = arg_node(p, from.what)
+        let children: Vec<nt.base.NodeRef> = []
+        let at = p.doc.node(n).first
+        while !at.is_none() {
+            children.push(p.doc.handle(at))
+            at = p.doc.node(at).next
+        }
+        (p.doc.kind(n), node_name(p, n), !p.doc.host(n).is_none(), children)
+    }
+    let .Some((kind, name, has_host, children)) = move about else { return .None }
+    if op == ADOPT_NODE {
+        if kind is .Document | .Free { Js.throw_dom("NotSupportedError", "The node provided is of type '#document', which may not be adopted.") }
+        else if kind == .ShadowRoot { Js.throw_dom("HierarchyRequestError", "The node provided is a shadow root, which may not be adopted.") }
+        // What a template holds stays with it.
+        else if has_host { Js.ret_value(Value { raw: a.handle }) }
+        else { return move_over(c, from, a) }
+        return .None
+    }
+    if !can_take(c, from, kind, name) { return .None }
+    if kind != .Fragment { return move_over(c, from, a) }
+    // Only its children go, by way of a fragment of ours.
+    let made = c.host.page.with() { mut p =>
+        let n = p.doc.create_plain(.Fragment, nt.base.Atom.none()) ?? nt.base.NodeId.none()
+        if n.is_none() { Option.None } else { Option.Some(p.doc.handle(n)) }
+    }
+    let .Some(.Some(own)) = made else {
+        throw_full()
+        return .None
+    }
+    for child in children {
+        let wrapper = wrap_node(from.host.page, from.world, child)
+        let what = Arg { kind: NODE, at: child.node.raw, len: child.generation, handle: wrapper.raw, ..Arg.undefined() }
+        let there = move_over(c, Home { what, ..from }, what)
+        Js.drop_value(wrapper)
+        let .Some(moved) = there else { return .None }
+        let _ = c.host.page.with() { mut p => if p.doc.resolve(own) is .Some(top) { place(mut p, top, arg_node(p, moved), nt.base.NodeId.none()) } }
+    }
+    let _ = c.host.page.with() { mut p => if p.doc.resolve(own) is .Some(top) { discard(p, c, top) } }
+    .Some(Arg { kind: NODE, at: own.node.raw, len: own.generation, pad: 0, ..a })
+}
+
+/// The checks that come before a node leaves its document. Those that need it in place come after.
+priv fn can_take(c: Call, from: Home, kind: nt.dom.Kind, name: view str) -> bool needs { Js } {
+    // A frame can't take what is around it.
+    let up = around(c.host)
+    while up is .Some(x) {
+        if x.host.group == from.host.group {
+            let is_around = x.host.page.with() { mut p => if p.doc.resolve(x.node) is .Some(n) { p.doc.is_within_host(n, arg_node(p, from.what)) } else { false } }
+            if is_around == .Some(true) {
+                Js.throw_dom("HierarchyRequestError", "The new child element contains the parent.")
+                return false
+            }
+        }
+        up = around(x.host)
+    }
+    let place = c.host.page.with() { mut p =>
+        let n = arg_node(p, c.this)
+        if c.op & ~QUICK is BEFORE | AFTER | REPLACE_WITH { n = p.doc.node(n).parent }
+        (p.doc.kind(n), node_name(p, n))
+    }
+    let .Some((parent, parent_name)) = move place else { return false }
+    if !(parent is .Element | .Document | .Fragment | .ShadowRoot) {
+        Js.throw_dom("HierarchyRequestError", "This node type does not support this method.")
+        return false
+    }
+    if kind is .Document | .ShadowRoot | .Free || kind == .Doctype && parent != .Document || kind == .Text && parent == .Document {
+        Js.throw_dom("HierarchyRequestError", "Nodes of type '$name' may not be inserted inside nodes of type '$parent_name'.")
+        return false
+    }
+    true
+}
+
+/// Moves a tree with its wrappers and listeners. Answers what the argument is now.
+priv fn move_over(c: Call, from: Home, a: Arg) -> Option<Arg> needs { Js, nt.text.Shaper } {
+    let there = Call { host: from.host, world: from.world, op: REMOVE, this: from.what }
+    let _ = let_focus_go(there, [])
+    let was_in = from.host.page.with() { mut p =>
+        if p.owes_frame { p.end_frame() }
+        let n = arg_node(p, from.what)
+        if n.is_none() || p.doc.node(n).parent.is_none() { return false }
+        take_out_for_user(mut p, from.host, n)
+        true
+    }
+    if was_in == .Some(true) { settle(there) }
+    let packed = from.host.page.with() { mut p =>
+        let n = arg_node(p, from.what)
+        // A callback may have put it somewhere again.
+        if !n.is_none() && !p.doc.node(n).parent.is_none() { take_out_for_user(mut p, from.host, n) }
+        if n.is_none() { Option.None } else { Option.Some(p.pack(n, .Whole)) }
+    }
+    let .Some(.Some(parcel)) = move packed else { return .None }
+    let landed = c.host.page.with() { mut p => [(x.0, p.doc.handle(x.1)) for x in p.unpack(parcel, nt.dom.ROOT)] } ?? []
+    if landed.is_empty() {
+        throw_full()
+        return .None
+    }
+    // Handlers that attributes name are there before the others join them.
+    settle(c)
+    Js.tree_moved(from.host.group, c.world, landed)
+    let seen: Vec<bool> = []
+    let _ = from.host.page.with() { mut p =>
+        for x in landed {
+            let n = p.doc.resolve(x.0) ?? nt.base.NodeId.none()
+            seen.push(p.doc.node(n).flags & nt.dom.WRAPPED != 0)
+            if !n.is_none() { p.doc.set_wrapped(n, false) }
+        }
+    }
+    let _ = with_objects(from.host.objects, { mut o => o.loose.push(landed[0].0) })
+    let _ = c.host.page.with() { mut p =>
+        for i in 0..landed.len() {
+            if i < seen.len() && seen[i] { if p.doc.resolve(landed[i].1) is .Some(n) { p.doc.set_wrapped(n, true) } }
+        }
+    }
+    bring_listeners(from.host, c.host, landed)
+    bring_definitions(from.host, c, landed)
+    .Some(Arg { kind: NODE, at: landed[0].1.node.raw, len: landed[0].1.generation, pad: 0, ..a })
+}
+
+/// Hands the listeners of nodes over. Those of a driver's worlds end.
+priv fn bring_listeners(from: Host, to: Host, nodes: [(nt.base.NodeRef, nt.base.NodeRef)]) needs { Js } {
+    let (old, new) = (main_world(from), main_world(to))
+    for x in nodes {
+        let all = from.realm({ mut r => r.events.take_target(.Node { node: x.0 }) }) ?? []
+        if all.is_empty() { continue }
+        let names = from.page.with({ mut p => [p.names.text(l.name).to_owned() for l in all] }) ?? []
+        let atoms = to.page.with({ mut p => [p.names.intern(n) for n in names] }) ?? []
+        let _ = to.realm() { mut r =>
+            r.events.forget(.Node { node: x.1 })
+            for i in 0..std.num.min(all.len(), atoms.len()) {
+                if all[i].world == old { let _ = r.events.add(.Node { node: x.1 }, Listener { name: atoms[i], world: new, ..all[i] }) }
+            }
+        }
+    }
+}
+
+/// Custom elements keep the class that they have, and hear that they moved.
+priv fn bring_definitions(from: Host, c: Call, nodes: [(nt.base.NodeRef, nt.base.NodeRef)]) {
+    let found = from.page.with() { mut p =>
+        let out: Vec<(nt.base.NodeRef, u32, u32, str, Vec<str>, [bool; 3])> = []
+        if !p.has_custom() { return out }
+        for x in nodes {
+            let .Some(n) = p.doc.resolve(x.0) else { continue }
+            if p.doc.node(n).flags & nt.dom.CUSTOM == 0 { continue }
+            let .Some(i) = p.custom_of(n) else { continue }
+            let (group, index) = if i >= nt.page.BROUGHT { let b = p.brought[(i - nt.page.BROUGHT).to_u64()]; (b.group, b.index) } else { (from.group, i) }
+            let d = p.custom_def(i)
+            out.push((x.1, group, index, p.names.text(d.name).to_owned(), [p.names.text(a).to_owned() for a in d.observed], [d.connected, d.disconnected, d.adopted]))
+        }
+        out
+    } ?? []
+    if found.is_empty() { return }
+    let old = from.page.with({ mut p => p.doc.handle(nt.dom.ROOT) }) ?? nodes[0].0
+    let _ = c.host.page.with() { mut p =>
+        for x in found {
+            let .Some(n) = p.doc.resolve(x.0) else { continue }
+            if x.1 == c.host.group { continue }
+            let def = nt.page.CustomName { name: p.names.intern(x.3), observed: [p.names.intern(a) for a in x.4], connected: x.5[0], disconnected: x.5[1], adopted: x.5[2] }
+            p.bring_custom(n, nt.page.ForeignName { group: x.1, index: x.2, def })
+        }
+        if p.doc.resolve(nodes[0].1) is .Some(top) { p.tell_adopted(top, .Some(from.group), old, p.doc.handle(nt.dom.ROOT)) }
+    }
+}
+
+/// A boundary of a range goes into another page. Then all of it does.
+priv fn range_goes(c: Call, args: [Arg], text: view str) needs { Js, Ciphers, std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper, nt.paint.Raster } {
+    let .Some(to) = Js.home(Value { raw: arg(args, 0).handle }) else { return refuse_stranger(c.host) }
+    let id = c.this.at
+    let _ = c.host.page.with({ mut p => release_range(mut p, c.host, id, true) })
+    let new = to.host.page.with({ mut p => p.doc.add_range() }) ?? 0
+    Js.object_moved(Value { raw: c.this.handle }, main_world(to.host), ObjectRef { interface: RANGE, id: new })
+    range_has_wrapper(to.host, new)
+    let all = [if i == 0 { Arg { kind: to.what.kind, at: to.what.at, len: to.what.len, pad: 0, ..args[0] } } else { args[i] } for i in 0..args.len()]
+    connected_call(Call { host: to.host, world: main_world(to.host), op: c.op, this: Arg { at: new, ..c.this } }, all, text)
+    // The other end was nowhere in this tree, so it follows.
+    if c.op is RANGE_SET_END | RANGE_END_BEFORE | RANGE_END_AFTER {
+        let _ = to.host.page.with({ mut p => { let (_, end) = p.doc.range(new); p.doc.set_range(new, end, end) } })
+    }
+}
+
+/// Stands in for a `MutationObserver` in the pages of other documents. One there tells ours.
+priv const OBSERVE_AFAR: str = r#"((others, what, self, callback, target, options) => {
+  if (what === 0) {
+    const view = (target.ownerDocument ?? target).defaultView;
+    let mine = others.find(o => o.view === view);
+    if (!mine) others.push(mine = { view, inner: new view.MutationObserver(records => callback.call(self, records, self)) });
+    mine.inner.observe(target, options);
+  } else if (what === 1) for (const o of others.splice(0)) o.inner.disconnect();
+  else return self.concat(...others.map(o => o.inner.takeRecords()));
+})"#
+
+/// `what` as in [[OBSERVE_AFAR]]. `rest` are the arguments that follow it.
+priv fn observe_afar(c: Call, what: f64, rest: [Value]) -> Option<Value> needs { Js } {
+    let at = c.this.at.to_u64()
+    let others = c.host.realm({ mut r => others_of(r.observers, at) }) ?? .None
+    if others.is_none() {
+        if what != 0.0 { return .None }
+        let list = Js.array(c.world, [])
+        let kept = Js.keep_on(Value { raw: c.this.handle }, list)
+        Js.drop_value(list)
+        let _ = c.host.realm({ mut r => set_others(mut r.observers, at, kept) })
+        others = .Some(kept)
+    }
+    let .Some(kept) = others else { return .None }
+    let .Some(helper) = run_script(c.host, c.world, OBSERVE_AFAR, "", 1) else { return .None }
+    let (none, number) = (Js.undefined(), Js.number(what))
+    let args: Vec<Value> = [kept, number]
+    for v in rest { args.push(v) }
+    let out: Option<Value> = .None
+    match try Js.call(c.world, helper, none, args) {
+        .Ok(v) => { out = .Some(v) }
+        .Err(e) => {
+            Js.throw_value(e.value)
+            Js.drop_value(e.value)
+        }
+    }
+    for v in [none, number, helper] { Js.drop_value(v) }
+    out
+}
+
+priv enum FromAfar { Here { event: Arg }, Refused, Other }
+
+/// Moves an event of another page here.
+priv fn event_from_afar(c: Call, a: Arg) -> FromAfar needs { Js } {
+    let value = Value { raw: a.handle }
+    let .Some(from) = Js.home(value) else { return .Other }
+    if from.what.kind != OBJECT || from.what.len == 0 || !is_kind_of(from.what.len - 1, EVENT) { return .Other }
+    let interface = from.what.len - 1
+    let id = from.what.at
+    let lifted = from.host.realm() { mut r =>
+        let name = r.events.event(id).name
+        match r.events.lift(id) { .Some(e) => Option.Some((name, e)), .None => Option.None }
+    } ?? .None
+    let .Some((atom, carried)) = move lifted else {
+        Js.throw_dom("InvalidStateError", "The event is already being dispatched.")
+        return .Refused
+    }
+    // What names something of the old page becomes a plain value, held by the event.
+    for i in 0..carried.fields.len() {
+        let target = if carried.fields[i].value is .Target { target: t } { t } else { Target.None }
+        if target == .None { continue }
+        let there = wrap_target(from.host, from.world, target)
+        carried.fields[i].value = .Held { value: Js.keep_on(value, there) }
+        Js.drop_value(there)
+    }
+    let text = from.host.page.with({ mut p => p.names.text(atom).to_owned() }) ?? ""
+    let name = c.host.page.with({ mut p => p.names.intern(text) }) ?? nt.base.Atom.none()
+    let slot = Option.Some(move carried)
+    let new = c.host.realm({ mut r => if std.mem.replace(mut slot, .None) is .Some(e) { r.events.land(name, e) } else { 0u32 } }) ?? 0
+    Js.object_moved(value, main_world(c.host), ObjectRef { interface, id: new })
+    .Here { event: Arg { at: new, len: from.what.len, pad: 0, ..a } }
+}
+
+priv fn refuse_import(is_shadow: bool) needs { Js } {
+    Js.throw_dom("NotSupportedError", "The node provided is a ${if is_shadow { "shadow root" } else { "document" }}, which may not be imported.")
+}
