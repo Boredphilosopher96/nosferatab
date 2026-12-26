@@ -297,6 +297,7 @@ struct nt_v8_packet {
   std::vector<uint32_t> copied;  // ids of the `ImageBitmap`s in it that do not move
   bool has_errors = false;
   std::vector<std::unique_ptr<nt_v8_packet>> described;  // what `clone` said of objects
+  mutable std::vector<uint8_t> bundle;                    // for nt_v8_packet_bytes
   ~nt_v8_packet();
 };
 
