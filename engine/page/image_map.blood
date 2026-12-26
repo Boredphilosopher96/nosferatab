@@ -1,0 +1,236 @@
+/// Image maps: which `area` of a `map` is at a point of an image, and which image an `area` belongs to.
+/// After Blink's core/html/html_area_element.cc, html_map_element.cc and html_image_element.cc,
+/// HitTestResult::ImageAreaForImage, and TreeScope::GetImageMap.
+namespace nt.page
+
+/// Whether `usemap` finds the map under this name: by its `id`, or by its `name`, which may start with a `#`.
+priv fn goes_by(p: Page, map: nt.base.NodeId, name: view str) -> bool {
+    if p.doc.attr(map, nt.base.names.ID) is .Some(id) && id == name { return true }
+    let .Some(own) = p.doc.attr(map, nt.base.names.NAME) else { return false }
+    (if own.starts_with("#") { own[1..] == name } else { own == name })
+}
+
+/// The map of an image, in the image's own tree, or none. Whatever stands before the first `#` doesn't count.
+priv fn map_of_image(p: Page, image: nt.base.NodeId) -> nt.base.NodeId {
+    let none = nt.base.NodeId.none()
+    let use = p.doc.attr(image, nt.base.names.USEMAP) ?? ""
+    let hash = use.find("#") ?? use.len()
+    if hash + 1 >= use.len() { return none }
+    let name: view str = use[hash + 1..]
+    let top = image
+    while !p.doc.node(top).parent.is_none() { top = p.doc.node(top).parent }
+    let at = top
+    while !at.is_none() {
+        if p.is_html(at, nt.base.names.MAP) && goes_by(p, at, name) { return at }
+        at = p.doc.next_in(at, top)
+    }
+    none
+}
+
+/// HTMLMapElement::ImageElement: the first image of the document that names the map, or none.
+priv fn image_of_map(p: Page, map: nt.base.NodeId) -> nt.base.NodeId {
+    let at = if map.is_none() { map } else { nt.dom.ROOT }
+    while !at.is_none() {
+        if p.is_html(at, nt.base.names.IMG) && p.doc.attr(at, nt.base.names.USEMAP) is .Some(use) {
+            // The first character is taken for the `#`, whatever it is.
+            let start: u64 = if use.is_empty() { 0 } else { std.text.scalar_len(use.byte(0)) }
+            if use.len() > start && goes_by(p, map, use[start..]) { return at }
+        }
+        at = p.doc.next_in(at, nt.dom.ROOT)
+    }
+    at
+}
+
+priv fn map_of_area(p: Page, area: nt.base.NodeId) -> nt.base.NodeId {
+    let at = p.doc.node(area).parent
+    while !at.is_none() && !p.is_html(at, nt.base.names.MAP) { at = p.doc.node(at).parent }
+    at
+}
+
+/// The image that shows an `area`, or none.
+pub fn Page.image_of_area(p: Page, area: nt.base.NodeId) -> nt.base.NodeId { image_of_map(p, map_of_area(p, area)) }
+
+/// HTMLAreaElement::IsFocusableStyle, as far as it is up to the map: its image must show.
+priv fn map_shows(p: Page, map: nt.base.NodeId) -> bool {
+    let image = image_of_map(p, map)
+    !image.is_none() && p.is_visible(image) && !p.is_inert(image)
+}
+
+/// The rest of it, which is up to the area. A negative `tabindex` keeps even scripts from giving it focus.
+priv fn takes_focus(p: Page, area: nt.base.NodeId) -> bool {
+    match p.tab_index(area) { .Some(i) => i >= 0, .None => p.doc.attr(area, nt.base.names.HREF).is_some() || p.is_editing_host(area) }
+}
+
+/// What the element in front at a point of the page is once image maps count: an `area` of the image, or
+/// the element itself.
+priv fn through_map(p: Page, front: nt.base.NodeId, at: nt.base.Point) -> nt.base.NodeId {
+    if !p.is_html(front, nt.base.names.IMG) || p.doc.attr(front, nt.base.names.USEMAP).is_none() { return front }
+    let map = map_of_image(p, front)
+    if map.is_none() { return front }
+    let .Some(inside) = p.point_in(front, at.x.to_f64(), at.y.to_f64()) else { return front }
+    let .Some(first) = p.first_fragment(front) else { return front }
+    let f = p.fragments.fragments[first.raw.to_u64()]
+    // Areas count from the border's corner.
+    let b = p.styles.border_of(f.style)
+    let x = on_grid(inside.0 + edge(b.left).to_f64())
+    let y = on_grid(inside.1 + edge(b.top).to_f64())
+    let area = area_for_point(p, map, x, y, f.rect.w.to_f64().to_f32(), f.rect.h.to_f64().to_f32())
+    if area.is_none() { front } else { area }
+}
+
+priv fn on_grid(v: f64) -> f32 { ((v * 64.0).round() / 64.0).to_f32() }
+
+/// HTMLMapElement::AreaForPoint. `w` and `h` are the size of the image's border box.
+priv fn area_for_point(p: Page, map: nt.base.NodeId, x: f32, y: f32, w: f32, h: f32) -> nt.base.NodeId {
+    let spare = nt.base.NodeId.none()
+    let at = p.doc.next_in(map, map)
+    while !at.is_none() {
+        if p.is_html(at, nt.base.names.AREA) {
+            let shape = shape_of(p, at)
+            // Any `default` after the first counts as a rectangle over everything.
+            if shape == .Default && spare.is_none() { spare = at }
+            else if shape_holds(shape, p.doc.attr(at, nt.base.names.COORDS) ?? "", x, y, w, h) { return at }
+        }
+        at = p.doc.next_in(at, map)
+    }
+    spare
+}
+
+@derive(Copy, Eq, Show)
+priv enum Shape { Rect, Circle, Poly, Default }
+
+priv fn shape_of(p: Page, area: nt.base.NodeId) -> Shape {
+    let s = p.doc.attr(area, nt.base.names.SHAPE) ?? ""
+    if s.eq_ignore_ascii_case("default") { return .Default }
+    if s.eq_ignore_ascii_case("circle") || s.eq_ignore_ascii_case("circ") { return .Circle }
+    if s.eq_ignore_ascii_case("poly") || s.eq_ignore_ascii_case("polygon") { .Poly } else { .Rect }
+}
+
+/// HTMLAreaElement::GetPath and whether that holds the point. What lies on the edge is inside.
+priv fn shape_holds(shape: Shape, coords: view str, x: f32, y: f32, w: f32, h: f32) -> bool {
+    if shape == .Default { return x >= 0.0 && y >= 0.0 && x <= w && y <= h }
+    let c = coords_of(coords)
+    match shape {
+        .Circle => {
+            if c.len() < 3 || c[2] <= 0.0 { return false }
+            let dx = (x - clamped(c[0])).to_f64()
+            let dy = (y - clamped(c[1])).to_f64()
+            let r = clamped(c[2]).to_f64()
+            dx * dx + dy * dy <= r * r
+        }
+        .Poly => c.len() >= 6 && polygon_holds([clamped(v) for v in c], x, y)
+        _ => {
+            if c.len() < 4 { return false }
+            let (x0, y0, x1, y1) = (clamped(c[0]), clamped(c[1]), clamped(c[2]), clamped(c[3]))
+            // Skia finds only some corners of a rectangle without an area.
+            if x0 == x1 || y0 == y1 { return polygon_holds([x0, y0, x1, y0, x1, y1, x0, y1], x, y) }
+            x >= x0.min(x1) && x <= x0.max(x1) && y >= y0.min(y1) && y <= y0.max(y1)
+        }
+    }
+}
+
+/// ClampCoordinate: what a LayoutUnit can hold.
+priv fn clamped(v: f64) -> f32 { nt.base.Lu.from_f64(v.max(-4.0e7).min(4.0e7)).to_f64().to_f32() }
+
+/// SkPath::contains for closed lines with the even-odd rule.
+priv fn polygon_holds(c: [f32], x: f32, y: f32) -> bool {
+    let n = c.len() / 2
+    let inside = false
+    let touched: u32 = 0
+    for i in 0..n {
+        let k = if i + 1 == n { 0 } else { i + 1 }
+        let (x0, y0, x1, y1) = (c[i * 2], c[i * 2 + 1], c[k * 2], c[k * 2 + 1])
+        if y < y0.min(y1) || y > y0.max(y1) { continue }
+        // Each corner belongs to the line that starts there.
+        let on_flat = y0 == y1 && x != x1 && x >= x0.min(x1) && x <= x0.max(x1)
+        if on_flat || y0 != y1 && x == x0 && y == y0 {
+            touched += 1
+            continue
+        }
+        if y == y0.max(y1) { continue }
+        let cross = (x1 - x0) * (y - y0) - (y1 - y0) * (x - x0)
+        if cross == 0.0 {
+            if x != x1 || y != y1 { touched += 1 }
+        } else if (cross > 0.0) != (y1 > y0) { inside = !inside }
+    }
+    inside || touched & 1 == 1
+}
+
+/// ParseHTMLListOfFloatingPointNumbers: anything that can't start a number is skipped, and what follows
+/// one up to the next separator is dropped, such as a percent sign.
+priv fn coords_of(s: view str) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let at = past_separators(s, 0)
+    while at < s.len() {
+        while at < s.len() && !is_separator(s.byte(at)) && !starts_number(s.byte(at)) { at += 1 }
+        let start = at
+        while at < s.len() && !is_separator(s.byte(at)) { at += 1 }
+        out.push(leading_number(s[start..at]))
+        at = past_separators(s, at)
+    }
+    out
+}
+
+priv fn past_separators(s: view str, from: u64) -> u64 {
+    let at = from
+    while at < s.len() && is_separator(s.byte(at)) { at += 1 }
+    at
+}
+
+priv fn is_separator(c: u8) -> bool { c == ' ' || c == ',' || c == ';' || c == '\t' || c == '\n' || c == '\r' || c == 12 }
+priv fn a_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn starts_number(c: u8) -> bool { a_digit(c) || c == '.' || c == '-' }
+
+/// The number that the text begins with, or 0 without one or when it is infinite.
+priv fn leading_number(s: view str) -> f64 {
+    let at: u64 = if s.starts_with("-") { 1 } else { 0 }
+    let digits: u64 = 0
+    while at < s.len() && a_digit(s.byte(at)) {
+        at += 1
+        digits += 1
+    }
+    if at < s.len() && s.byte(at) == '.' {
+        at += 1
+        while at < s.len() && a_digit(s.byte(at)) {
+            at += 1
+            digits += 1
+        }
+    }
+    if digits == 0 { return 0.0 }
+    let end = at
+    if at < s.len() && (s.byte(at) == 'e' || s.byte(at) == 'E') {
+        at += 1
+        if at < s.len() && (s.byte(at) == '-' || s.byte(at) == '+') { at += 1 }
+        while at < s.len() && a_digit(s.byte(at)) {
+            at += 1
+            end = at
+        }
+    }
+    let v = (try std.num.parse_f64(s[0..end])).ok() ?? 0.0
+    if std.f64.is_finite(v) { v } else { 0.0 }
+}
+
+/// Where a click at a point of the window went on an image with `ismap`, as `?x,y` for the link around it.
+/// Nothing for other elements. AppendServerMapMousePosition in html_anchor_element.cc.
+pub fn Page.server_map_place(mut p: Page, n: nt.base.NodeId, x: f64, y: f64) -> str needs { nt.text.Shaper } {
+    if !p.is_html(n, nt.base.names.IMG) || p.doc.attr(n, nt.base.names.ISMAP).is_none() || p.doc.attr(n, nt.base.names.USEMAP).is_some() { return "" }
+    p.bring_to(.Paint)
+    let from = p.fragments.window()
+    let .Some(inside) = p.point_in(n, from.x.to_f64() + x, from.y.to_f64() + y) else { return "" }
+    let .Some(first) = p.first_fragment(n) else { return "" }
+    let pad = p.styles.surround_of(p.fragments.fragments[first.raw.to_u64()].style).padding
+    let around = containing_rect(p, first).w
+    let left = p.styles.resolve(pad.left, around) ?? nt.base.Lu.zero()
+    let top = p.styles.resolve(pad.top, around) ?? nt.base.Lu.zero()
+    "?${whole_from_zero(inside.0 - left.to_f64())},${whole_from_zero(inside.1 - top.to_f64())}"
+}
+
+priv fn whole_from_zero(v: f64) -> i64 { v.round().max(0.0).min(2147483647.0).to_i64() }
+
+/// HTMLImageElement::x and y: where the box starts in the window, without transforms and cut to whole px.
+pub fn Page.image_corner(p: Page, n: nt.base.NodeId) -> (f64, f64) {
+    let .Some(first) = p.first_fragment(n) else { return (0.0, 0.0) }
+    let r = p.document_rect(first)
+    let from = p.fragments.window()
+    (r.x.sub(from.x).to_f64().trunc(), r.y.sub(from.y).to_f64().trunc())
+}
