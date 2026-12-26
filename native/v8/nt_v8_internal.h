@@ -54,6 +54,7 @@ struct Interface {
   Identity blank;              // of a new object whose constructor has not answered yet
   std::string name;
   int32_t parent;
+  std::string setup;
   v8::Global<v8::FunctionTemplate> tmpl;  // empty until something needs it, see template_of
   Method *construct = nullptr;
   std::vector<Method *> members;  // everything but the constructor and the traps
@@ -78,6 +79,7 @@ struct World {
   v8::Global<v8::Context> context;
   v8::Global<v8::Map> held;  // what the global object holds
   v8::Global<v8::Function> dom_exception;
+  std::vector<bool> ready;  // interfaces that were set up here
   std::vector<Wrapper *> nodes;  // by node id
   std::unordered_map<uint64_t, Wrapper *> objects;
   std::unordered_map<uint64_t, Tree *> trees;
