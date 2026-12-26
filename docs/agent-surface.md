@@ -178,6 +178,25 @@ with a set of ordinary Playwright scripts that must pass on both browsers.
 With virtual time, `idle` jumps over waits instead of sitting through them, so a 300 ms transition
 costs only the frames we ask for.
 
+## A file of steps
+
+`nosferatab run steps.json` does what the tool `run` does, for scripts and CI, and prints each answer below the
+name of its tool. A step may say what its answer must contain:
+
+```json
+{"steps": [
+  {"tool": "open", "args": {"url": "localhost:5173"}},
+  {"tool": "act", "args": {"steps": [{"do": "click", "target": "#save"}]}, "expect": "Saved"}
+]}
+```
+
+It stops at the first step that fails or lacks its `expect`, says so on standard error, and ends with 1. A wrong
+file ends with 2 before any page is open. `--json` prints one object with `ok`, `steps` and `error`. `expect` works
+only in files, because agents would pay for its description.
+
+`nosferatab doctor [URL]` checks the machine and, if given, a page. A server on this machine needs no scheme
+wherever a URL is taken.
+
 ## Command line for milestone 1
 
 ```text

@@ -1,0 +1,117 @@
+/// `nosferatab run`: the steps of a file, done as `nosferatab mcp` does them for an agent.
+namespace nosferatab
+
+/// `file` is `-` for standard input.
+pub struct RunArgs { pub file: str, pub json: bool, pub secrets: Vec<str>, pub walls: Walls }
+
+/// Larger files are no list of steps.
+priv const STEPS_MAX: u64 = 16 << 20
+
+priv fn parse_run_args(args: [str]) -> RunArgs fails { BadArgs } {
+    let a = RunArgs { file: "", json: false, secrets: [], walls: Walls { files: [], open: false } }
+    let i: u64 = 0
+    while i < args.len() {
+        let flag = args[i].clone()
+        i += 1
+        match flag {
+            "--json" => { a.json = true }
+            "--no-sandbox" => { a.walls.open = true }
+            "--files" | "--secrets" => {
+                if i == args.len() { fail BadArgs { message: "$flag needs a value" } }
+                if flag == "--files" { a.walls.files.push(args[i].clone()) } else { for name in args[i].split(",") { if !name.is_empty() { a.secrets.push(name.clone()) } } }
+                i += 1
+            }
+            _ => {
+                if flag != "-" && flag.starts_with("-") { fail unknown_option(flag, ["--json", "--no-sandbox", "--files", "--secrets"]) }
+                if !a.file.is_empty() { fail BadArgs { message: "run takes one file, not also $flag" } }
+                a.file = move flag
+            }
+        }
+    }
+    if a.file.is_empty() { fail BadArgs { message: "run needs a file with steps, or - for standard input" } }
+    if a.walls.open && !a.secrets.is_empty() { fail BadArgs { message: "secrets need the sandbox, so --secrets and --no-sandbox don't go together" } }
+    a
+}
+
+/// The steps that [[run_script]] does.
+priv struct Script { steps: Vec<nt.mcp.FileStep>, json: bool }
+
+/// Reads the file, before the sandbox closes the folder that it is in. Says itself what is wrong with it.
+priv fn read_script(a: RunArgs) -> Option<Script> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let name = if a.file == "-" { "standard input" } else { a.file.clone() }
+    let got: Result<Vec<u8>, std.sys.IoError> = try { if a.file == "-" { std.sys.Stdio.read_all_bytes(STEPS_MAX)?.into_vec() } else { std.sys.Fs.read(a.file)? } }
+    let problem = match move got {
+        .Err(e) => match e.kind {
+            .NotFound => "there is no file ${std.path.normalize(std.path.join(std.sys.Env.var("PWD") ?? "", a.file))}"
+            .IsDir => "$name is a folder; run needs a file with steps"
+            _ => "can't read $name"
+        }
+        .Ok(bytes) => {
+            let text = std.text.from_utf8_slice(bytes) ?? ""
+            let read: Result<Vec<nt.mcp.FileStep>, nt.mcp.BadSteps> = try nt.mcp.read_steps(text)
+            match move read {
+                .Ok(steps) => { return .Some(Script { steps: move steps, json: a.json }) }
+                .Err(e) => "$name: ${e.message}"
+            }
+        }
+    }
+    std.sys.Stdio.eprintln("nosferatab: $problem")
+    .None
+}
+
+@derive(std.Json)
+priv struct StepReport { tool: str, ok: bool, answer: str }
+
+@derive(std.Json)
+priv struct RunReport {
+    ok: bool
+    steps: Vec<StepReport>
+    /// Why it stopped.
+    error: Option<str>
+}
+
+priv fn run_script(s: Script) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, std.sys.Stdio, std.tasks.Tasks, nt.v8.Native, HostSymbol, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder }
+{
+    let v8 = Scripting.open()
+    defer v8.close()
+    provide { nt.v8.V8(v8.runtime) } {
+        let browser = nt.driver.Browser.new(nt.driver.Options { cwd: std.sys.Env.var("PWD") ?? "/", hosts: v8.hosts, virtual_time: true, events: false, logs: true })
+        defer browser.close()
+        do_steps(mut browser, s)
+    }
+}
+
+priv fn do_steps(mut browser: nt.driver.Browser, s: Script) -> u8
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, std.sys.Stdio, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder }
+{
+    let report = RunReport { ok: true, steps: [], error: .None }
+    for i in 0..s.steps.len() {
+        let step = s.steps[i]
+        browser.catch_up(NEWS_MS)
+        let replies = carry_out(mut browser, step.page, step.command)
+        let answer = if replies.is_empty() { nt.mcp.StepAnswer { text: "internal: the step got no answer", failed: true, missing: [] } } else { step.word(replies[0]) }
+        // Each answer is shown when it is there, as a long run is watched.
+        if !s.json { let _ = try std.sys.Stdio.write_out("${if i == 0 { "" } else { "\n" }}${i + 1} ${step.tool}:\n${answer.text.trim()}\n") }
+        report.steps.push(StepReport { tool: step.tool.clone(), ok: !answer.failed && answer.missing.is_empty(), answer: answer.text.clone() })
+        if !answer.failed && answer.missing.is_empty() { continue }
+        report.ok = false
+        report.error = .Some("${why(i + 1, step.tool, answer)}${left_out(i + 1, s.steps.len())}")
+        break
+    }
+    if s.json { let _ = try std.sys.Stdio.write_out("${std.json.encode(report)}\n") }
+    if report.error is .Some(e) { std.sys.Stdio.eprintln("nosferatab: $e") }
+    if report.ok { 0 } else { 1 }
+}
+
+priv fn why(number: u64, tool: view str, answer: nt.mcp.StepAnswer) -> str {
+    if answer.failed { return "step $number ($tool) failed" }
+    let quoted: Vec<str> = []
+    for m in answer.missing { quoted.push(std.json.encode(m)) }
+    "the answer to step $number ($tool) doesn't contain ${std.text.join(quoted, " or ")}"
+}
+
+priv fn left_out(at: u64, all: u64) -> str {
+    if at == all { return "" }
+    if at + 1 == all { "; step $all did not run" } else { "; steps ${at + 1} to $all did not run" }
+}

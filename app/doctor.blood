@@ -1,0 +1,246 @@
+/// `nosferatab doctor`: whether everything that the program needs is here and works. It changes nothing,
+/// besides files of its own that it removes at once.
+namespace nosferatab
+
+@derive(Eq, Show)
+priv enum Finding {
+    Ok(str)
+    /// Worth knowing, but nothing is broken.
+    Note(str)
+    Problem { what: str, fix: str }
+}
+
+/// Prints findings as they come.
+priv struct Checkup { problems: u32 }
+
+priv fn Checkup.add(mut c: Checkup, f: Finding) needs { std.sys.Stdio } {
+    if f is .Problem { .. } { c.problems += 1 }
+    let _ = try std.sys.Stdio.write_out(finding_text(f))
+}
+
+priv fn finding_text(f: Finding) -> str {
+    match f {
+        .Ok(t) => "ok       $t\n"
+        .Note(t) => "note     $t\n"
+        .Problem { what, fix } => "problem  $what\n         To fix it: $fix\n"
+    }
+}
+
+/// What a command of the system printed, and whether it ended well. `None` if it could not run.
+priv fn told_by(program: view str, args: [str]) -> Option<(bool, str)> needs { std.sys.Process } {
+    let c = std.sys.command(program.to_owned())
+    for a in args { std.sys.arg(mut c, a) }
+    std.sys.timeout(mut c, 5_000_000_000)
+    let got: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(c)
+    match move got { .Ok(o) => .Some((o.status == .Code { code: 0 }, "${o.stdout}${o.stderr}")), .Err(_) => .None }
+}
+
+priv const OLDEST_MACOS: u64 = 15
+
+priv fn system_finding(is_mac: bool, version: str) -> Finding {
+    if !is_mac { return .Note("this is Linux, which is only for developing nosferatab. For real use, take a Mac with an M chip") }
+    if version.is_empty() { return .Note("can't find out the version of macOS. It has to be $OLDEST_MACOS or later") }
+    let major = std.num.parse_u64(version.split(".")[0]) ?? 0
+    if major >= OLDEST_MACOS { .Ok("macOS $version") } else { .Problem { what: "macOS $version is too old", fix: "update to macOS $OLDEST_MACOS or later" } }
+}
+
+/// The version of macOS from the file that the system keeps it in.
+priv fn version_in(plist: view str) -> str {
+    let at = plist.find("<key>ProductVersion</key>") ?? plist.len()
+    let from = plist.find_from("<string>", at) ?? plist.len()
+    let to = plist.find_from("</string>", from) ?? plist.len()
+    if from + 8 >= to { "" } else { plist[from + 8..to].trim() }
+}
+
+/// What macOS thinks of the program file. `signed` is what `codesign` says about it.
+priv fn signature_finding(is_intact: bool, signed: view str, path: view str) -> Finding {
+    if !is_intact { return .Problem { what: "the program file was changed after it was signed, so macOS may stop it", fix: "download or build nosferatab again" } }
+    for line in signed.lines() { if line.starts_with("Authority=Developer ID Application: ") { return .Ok("the program is signed by ${line[36..]}") } }
+    .Ok("the program is signed without a developer name, which is enough on the Mac that built it (${path})")
+}
+
+priv fn check_program(mut c: Checkup, path: view str) needs { std.sys.Process, std.sys.Stdio } {
+    if !(std.os.target() is .MacOs) { return }
+    let p = path.to_owned()
+    if told_by("/usr/bin/codesign", ["--verify", p.clone()]) is .Some(v) {
+        let about = told_by("/usr/bin/codesign", ["-d", "--verbose=2", p.clone()]) ?? (false, "")
+        c.add(signature_finding(v.0, about.1, path))
+    } else { c.add(.Note("can't ask macOS about the signature of the program")) }
+    if told_by("/usr/bin/xattr", ["-p", "com.apple.quarantine", p.clone()]) is .Some(q) {
+        if q.0 { c.add(.Note("macOS marked the program as downloaded. If it asks or refuses when an agent starts it, run: xattr -d com.apple.quarantine ${for_shell(p)}")) }
+    }
+}
+
+/// Makes a file and removes it again.
+priv fn can_write(dir: view str) -> bool needs { std.sys.Fs } {
+    let path = std.path.join(dir.to_owned(), ".nosferatab-doctor-${std.os.current_pid()}")
+    let made: Result<(), std.sys.IoError> = try std.sys.Fs.write_atomic(path, [111u8, 107])
+    let _ = try std.sys.Fs.remove(path)
+    made.is_ok()
+}
+
+priv fn check_folders(mut c: Checkup, cwd: view str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let named = std.sys.Env.var("TMPDIR") ?? ""
+    let temp = if named.is_empty() { "/tmp" } else { named }
+    let (here, there) = (can_write(cwd), can_write(temp))
+    if here && there { c.add(.Ok("files can be written here and in $temp")) }
+    if !here { c.add(.Problem { what: "can't write in the working folder, $cwd", fix: "go to a folder of your own before you start nosferatab" }) }
+    if !there { c.add(.Problem { what: "can't write in the temporary folder, $temp", fix: "set TMPDIR to a folder of your own" }) }
+}
+
+priv const USUAL_PORT: u16 = 9222
+
+priv fn check_port(mut c: Checkup) needs { std.sys.Net, std.sys.Stdio } {
+    let got: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.listen(std.sys.SocketAddr.localhost(USUAL_PORT), std.sys.ListenOptions { })
+    match move got {
+        .Ok(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            c.add(.Ok("port $USUAL_PORT is free for \"nosferatab serve\""))
+        }
+        .Err(_) => c.add(.Note("port $USUAL_PORT is taken, so \"nosferatab serve\" needs another one, such as --port ${USUAL_PORT + 1}"))
+    }
+}
+
+priv fn check_video(mut c: Checkup) needs { nt.video.Native, std.sys.Stdio } {
+    if !(std.os.target() is .MacOs) {
+        c.add(.Note("there is no video encoder on Linux, so video files get large"))
+        return
+    }
+    let (works, fast) = provide { nt.video.Toolbox } {
+        match nt.capture.VideoEncoder.open(640, 360, 25) {
+            .None => (false, false)
+            .Some(id) => {
+                let bytes: Vec<u8> = []
+                let took = nt.capture.VideoEncoder.submit(id, nt.capture.Planes.new(640, 360), 0) && nt.capture.VideoEncoder.take(id, true, mut bytes).is_some()
+                let fast = nt.video.is_hardware(id)
+                nt.capture.VideoEncoder.close(id)
+                (took, fast)
+            }
+        }
+    }
+    c.add(if works { .Ok(if fast { "videos can be recorded" } else { "videos can be recorded, but not by the graphics hardware, so more slowly" }) } else {
+        .Problem { what: "macOS can't encode video, so the tool video won't work", fix: "restart the Mac. In a virtual machine this may be impossible" }
+    })
+}
+
+/// A blue box with a line of text below it.
+priv const TRIAL_PAGE: str = "data:text/html,<body style='margin:0;background:white'><div style='width:100px;height:20px;background:blue'></div><p style='margin:0;font:20px sans-serif'>Nosferatab</p>"
+
+/// Which of the two parts of [[TRIAL_PAGE]] can be seen.
+priv fn parts_drawn(shot: nt.driver.Shot) -> (bool, bool) {
+    let (box_drawn, text_drawn) = (false, false)
+    let at: u64 = 0
+    while at + 3 < shot.pixels.len() {
+        // Both are dark in red.
+        if shot.pixels[at] < 128 { if at / 4 / shot.width.to_u64() < 20 { box_drawn = true } else { text_drawn = true } }
+        at += 4
+    }
+    (box_drawn, text_drawn)
+}
+
+priv fn check_page(mut c: Checkup, mut b: nt.driver.Browser)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, std.sys.Stdio, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder }
+{
+    let _ = try ask_page(mut b, .SetViewport { width: 200, height: 60, dpr: 1.0 })
+    let opened: Result<nt.proto.Reply, nt.proto.Failure> = try ask_page(mut b, .Open { url: TRIAL_PAGE, until: .Load, timeout_ms: 5000 })
+    let counted: Result<nt.proto.Reply, nt.proto.Failure> = try ask_page(mut b, .Evaluate { source: "[1, 2, 3].map(x => x * 2).join('-')" })
+    let runs = match move counted { .Ok(r) => r.answer is .Value { text } && text == "\"2-4-6\"", .Err(_) => false }
+    c.add(if runs { .Ok("scripts run (V8 $V8_VERSION)") } else { .Problem { what: "V8 started but a small script went wrong", fix: "download or build nosferatab again" } })
+    let drawn: Option<(bool, bool)> = .None
+    if opened.is_ok() && b.host(1) is .Some(host) {
+        drawn = host.page.with() { mut p =>
+            p.update()
+            let area = nt.driver.view_area(p)
+            let shot: Result<nt.driver.Shot, nt.proto.Failure> = try nt.driver.shoot(mut p, area, 1.0)
+            match move shot { .Ok(s) => parts_drawn(s), .Err(_) => (false, false) }
+        }
+    }
+    let (box_drawn, text_drawn) = drawn ?? (false, false)
+    c.add(if !box_drawn { .Problem { what: "a small page could not be drawn", fix: "download or build nosferatab again" } }
+        else if !text_drawn { .Problem { what: "pages are drawn, but without text, as no font was found", fix: if std.os.target() is .MacOs { "look in Font Book whether the fonts of macOS are there" } else { "install fonts, for example with: apt install fonts-liberation" } } }
+        else { .Ok("pages are drawn, and there are fonts for text") })
+}
+
+/// Goes into the sandbox for the rest of the process, which only has the page of the person left to load.
+/// False if that page must not be loaded.
+priv fn check_sandbox(mut c: Checkup, url: view str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, nt.guard.Native } {
+    if !nt.guard.has_sandbox() {
+        c.add(.Note("there is no sandbox on Linux, so open only pages that you trust"))
+        return true
+    }
+    let walls = Walls { files: if url.is_empty() { [] } else { [place_of(url)] }, open: false }
+    let inside = enter_sandbox(walls, "", false)
+    c.add(if inside { .Ok("the sandbox works") } else { .Problem { what: "macOS refuses the sandbox", fix: "start nosferatab from a normal terminal and not from another sandbox. Without it only --no-sandbox works" } })
+    inside
+}
+
+priv const SHOWN_GAPS: u64 = 6
+
+priv fn gaps_finding(gaps: [nt.proto.Gap]) -> Finding {
+    let names: Vec<str> = []
+    // Script errors are a finding of their own.
+    for g in gaps { if g.impact != "harmless" && g.what != "js.uncaught-error" { names.push(g.what.clone()) } }
+    if names.is_empty() { return .Ok("the page uses nothing that nosferatab lacks") }
+    let more = names.len().saturating_sub(SHOWN_GAPS)
+    names.truncate(SHOWN_GAPS)
+    .Note("the page may look or act differently than in Chromium, as this is not supported yet: ${std.text.join(names, ", ")}${if more > 0 { " and $more more" } else { "" }}")
+}
+
+priv fn check_url(mut c: Checkup, mut b: nt.driver.Browser, url: view str)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, std.sys.Stdio, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder }
+{
+    let _ = try ask_page(mut b, .SetViewport { width: 1280, height: 720, dpr: 1.0 })
+    let opened: Result<nt.proto.Reply, nt.proto.Failure> = try ask_page(mut b, .Open { url: url.to_owned(), until: .Load, timeout_ms: 15_000 })
+    let reply = match move opened {
+        .Ok(r) => r
+        .Err(e) => {
+            c.add(.Problem { what: e.message.clone(), fix: if e.code == "timeout" { "look at what the server or the page is still doing" } else if url.starts_with("file:") { "check the path" } else { "check the address, and start the server if it is yours" } })
+            return
+        }
+    }
+    let .Opened { url: _, title: _, ms: _, status, failed, errors, gaps } = reply.answer else { return }
+    if status >= 400 {
+        c.add(.Problem { what: "$url answers with status $status", fix: "check the address, or look at what the server prints" })
+        return
+    }
+    c.add(.Ok(if status > 0 && !url.starts_with("file:") { "$url answers with status $status" } else { "$url can be read" }))
+    if failed > 0 { c.add(.Problem { what: if failed == 1 { "1 request of the page failed" } else { "$failed requests of the page failed" }, fix: "see which with the tool requests, in \"nosferatab run\" or from your agent" }) }
+    if errors == 0 { c.add(.Ok("its scripts ran without errors")) } else {
+        let logged: Result<nt.proto.Reply, nt.proto.Failure> = try ask_page(mut b, .Logs { since: 0 })
+        let first = ""
+        if move logged is .Ok(r) { if r.answer is .Logs { entries, .. } { for e in entries { if first.is_empty() && (e.level == "uncaught" || e.level == "error") { first = "${e.text.split("\n")[0]}${if e.url.is_empty() { "" } else { " (${e.url}:${e.line})" }}" } } } }
+        c.add(.Problem { what: "${if errors == 1 { "1 script error" } else { "$errors script errors" }}, the first is: $first", fix: "see whether it also happens in Chromium. If not, nosferatab lacks something that the page needs" })
+    }
+    c.add(gaps_finding(gaps))
+}
+
+/// Without a page the URL is empty.
+priv fn run_doctor(typed: view str) -> u8
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Clock, nt.net.Fetcher, std.sys.Stdio, std.tasks.Tasks, nt.v8.Native, nt.video.Native, nt.guard.Native, HostSymbol, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder }
+{
+    let c = Checkup { problems: 0 }
+    let cwd = std.sys.Env.var("PWD") ?? "/"
+    let is_mac = std.os.target() is .MacOs
+    c.add(system_finding(is_mac, if is_mac { version_in(std.sys.Fs.read_text("/System/Library/CoreServices/SystemVersion.plist") ?? "") } else { "" }))
+    check_program(mut c, std.sys.Process.self_path() ?? "")
+    check_folders(mut c, cwd)
+    check_port(mut c)
+    check_video(mut c)
+    let s = Scripting.open()
+    defer s.close()
+    provide { nt.v8.V8(s.runtime) } {
+        let b = nt.driver.Browser.new(nt.driver.Options { cwd: cwd.clone(), hosts: s.hosts, virtual_time: true, events: false, logs: true })
+        defer b.close()
+        check_page(mut c, mut b)
+        let url = if typed.is_empty() { "" } else { nt.driver.url_of(typed, cwd) }
+        // The last check, as there is no way out of the sandbox.
+        if check_sandbox(mut c, url) && !url.is_empty() { check_url(mut c, mut b, url) }
+    }
+    let end = match c.problems {
+        0 => "\nAll is well. To give nosferatab to Claude Code:\n  ${registration()}\nTo take a first picture:\n  ${own_name()} capture ${if typed.is_empty() { "https://example.com" } else { for_shell(typed.to_owned()) }} --out out\n"
+        1 => "\nThere is 1 problem. Fix it, then run doctor again.\n"
+        _ => "\nThere are ${c.problems} problems. Fix them, then run doctor again.\n"
+    }
+    let _ = try std.sys.Stdio.write_out(end)
+    if c.problems == 0 { 0 } else { 1 }
+}

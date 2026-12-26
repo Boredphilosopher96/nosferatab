@@ -21,3 +21,6 @@
 - `native/skia/nt_sk_sample.cc` is a port of Skia's legacy image sampler (Copyright 2011 Google Inc.,
   [BSD 3-Clause](https://github.com/google/skia/blob/main/LICENSE)).
 - The native libraries that the program links, such as V8 and Skia: see `native/deps/LICENSES.md`.
+
+`nosferatab licenses` prints the full texts for everything that is in the program. They are in
+`third_party/licenses/`, and `tools/gen-licenses.py` puts them together.

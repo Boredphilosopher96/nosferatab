@@ -71,3 +71,6 @@ Checked with Blood 0.0.23. Add what you learn, with how you checked it.
 - **`.clone()` on a `view` gives another view.** `.to_owned()` gives a value to keep or change.
 - **Free `priv fn`s share one name space with the rest of the namespace,** so two files can't both have
   a `priv fn px`.
+- **A file can't be embedded at compile time.** `tools/gen-licenses.py` writes a source file with raw strings instead. 200 KB of them compile without trouble.
+- **Fixed arrays have no `contains`** either, only `Vec` does.
+- **`if kind == .Other { code: X } {` doesn't parse,** since the first brace opens the body. Write `kind is .Other { code } && code == X`.
