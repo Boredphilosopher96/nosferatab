@@ -517,7 +517,9 @@ the same way.
 testing and geometry read final positions and know nothing of offsets. The viewport is the exception:
 its content stays at its place in the document and the window moves over it, because a full page
 picture and a scrolled one are then the same drawing. Fixed boxes move along with the window. Sticky
-boxes are placed again after each scroll.
+boxes are placed again after each scroll. A container that snaps is the one thing that waits for a frame:
+each frame measures its snap areas again (`engine/page/snap.blood`), and scrolls until the next one use
+those.
 
 A layout can move what a scrolled container shows. Just before it, the page picks an anchor in the old
 boxes, and after it scrolls by as much as the anchor moved (`engine/page/anchor.blood`). Pages that are
