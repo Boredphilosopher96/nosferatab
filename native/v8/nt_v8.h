@@ -84,11 +84,33 @@ enum { NT_V8_VALUE_NONE, NT_V8_VALUE_BOOL, NT_V8_VALUE_NUMBER, NT_V8_VALUE_TEXT 
 #define NT_V8_STYLE_PUT 0x51du
 #define NT_V8_STYLE_SET 0x51eu
 #define NT_V8_STYLE_DONE 2
-/* The operation that the second stands for, and the one that reads `style` of a node. On that object, which the shim
+/* The short way for reading one, by the same two kinds of names and with the same answer. When it is done it has also
+ * called nt_v8_ret_text. `self.pad` tells apart what is read. */
+#define NT_V8_STYLE_READ 0x51bu
+#define NT_V8_STYLE_ASK 0x51cu
+/* In `self.pad` of these and of every other operation on such an object: the computed style of the node, not its inline
+ * one. NT_V8_FRAMED: pages share the runtime, so the size of this one can depend on another. */
+#define NT_V8_COMPUTED 1u
+#define NT_V8_FRAMED 2u
+/* `getComputedStyle`, whose object the shim makes too unless a pseudo-element is asked for. */
+#define NT_V8_COMPUTED_STYLE 0x501u
+#define NT_V8_STYLE_GET 0x506u
+/* In an operation that reads sizes or positions of a node: the same short way for it. It is only done, with an answer
+ * by nt_v8_ret_number or nt_v8_ret_rect, while the layout is up to date. */
+#define NT_V8_SHORT 0x10000000u
+/* getBoundingClientRect, and the last operation of such a kind. offsetParent is none. */
+#define NT_V8_BOUNDING_RECT 0x600u
+#define NT_V8_OFFSET_PARENT 0x606u
+#define NT_V8_LAST_SIZE 0x60eu
+/* x, y, width, height, left, top, right and bottom of a DOMRect, in this order. */
+#define NT_V8_RECT_X 0x610u
+#define NT_V8_RECT_BOTTOM 0x617u
+/* The operation that NT_V8_STYLE_SET stands for, and the one that reads `style` of a node. On that object, which the shim
  * makes, `self` is the node. */
 #define NT_V8_STYLE 0x500u
 /* `classList` of an element, which the shim makes too. */
 #define NT_V8_CLASS_LIST 0x204u
+#define NT_V8_CLASS_CONTAINS 0x414u
 #define NT_V8_SET_PROPERTY 0x508u
 /* The one entry into the host. Answer with one nt_v8_ret_* or nt_v8_throw_*. No answer means
  * undefined, or for a property handler that there is no such property. Returns 0 when it could not
@@ -379,6 +401,8 @@ NT_API void nt_v8_ret_undefined(nt_v8_rt *);
 NT_API void nt_v8_ret_null(nt_v8_rt *);
 NT_API void nt_v8_ret_bool(nt_v8_rt *, int32_t);
 NT_API void nt_v8_ret_number(nt_v8_rt *, double);
+/* A DOMRect that scripts own alone: the shim keeps its numbers, and the host never hears of it again. */
+NT_API void nt_v8_ret_rect(nt_v8_rt *, double x, double y, double width, double height);
 NT_API void nt_v8_ret_text(nt_v8_rt *, const uint8_t *text, size_t len);
 NT_API void nt_v8_ret_value(nt_v8_rt *, nt_v8_val);
 /* The same as returning nt_v8_wrap_*, without making a value. */
