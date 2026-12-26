@@ -234,7 +234,7 @@ struct World {
   uint64_t loaded = 0;      // the groups of late members that are here, one bit each
   std::unordered_map<uint32_t, v8::Global<v8::Function>> makers;  // by group, see Method::each
   std::vector<v8::Global<v8::Object>> patterns;  // by interface: an object to copy, which no script sees
-  v8::Global<v8::Object> own[2];  // the same for the `style` and the `classList` of a node
+  v8::Global<v8::Object> own[4];  // the same by Own
   size_t ended = 0;  // wrappers of nodes that went since give_back made `nodes` smaller
   // By node id: the slot that V8 keeps for the wrapper's handle, or null. So a getter goes from a node to
   // its object without the row, whose place the object knows.
@@ -418,7 +418,7 @@ struct nt_v8_rt {
   v8::Global<v8::Context> last_context;
   World *last_world = nullptr;
   StyleNames style_names;
-  uint32_t own_iface[2] = {UINT32_MAX, UINT32_MAX};  // CSSStyleDeclaration and DOMTokenList, once a node has one
+  uint32_t own_iface[4] = {UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};  // by Own, once there is one
   int32_t window = -1;
   bool hosted = false;         // nt_v8_mark_hosted was called
   int32_t location = -1;
