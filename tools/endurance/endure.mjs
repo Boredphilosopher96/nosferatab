@@ -59,7 +59,9 @@ async function measure(open, make, url) {
     }
     const [first, last] = [samples[0], samples.at(-1)];
     const r = { rounds: at, perRound: slope(samples, 'rss'), dataPerRound: slope(samples, 'data'), rss: samples.map(s => s.rss), threads: last.threads - first.threads, files: last.files - first.files };
-    r.grew = r.perRound > +o.limit && last.rss - samples[SAMPLES >> 1].rss > NOISE || Math.min(slope(samples, 'threads'), last.threads - first.threads) > 0 || slope(samples, 'files') > 0;
+    // A pool of threads or of connections to a server fills up, and then stays.
+    const more = key => Math.min(slope(samples, key), last[key] - samples[SAMPLES >> 1][key]) > 0;
+    r.grew = r.perRound > +o.limit && last.rss - samples[SAMPLES >> 1].rss > NOISE || more('threads') || more('files');
     return r;
   } finally { await b.close(); }
 }
