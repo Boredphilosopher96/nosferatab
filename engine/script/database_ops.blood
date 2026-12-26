@@ -1,0 +1,359 @@
+/// What `indexedDB` asks of the store. Its objects are in [[DATABASE_SETUP]], and so is the making of
+/// keys: here, they are texts that sort like the keys.
+namespace nt.script
+
+const DB_OPEN: u32 = 0x5b00
+const DB_DROP: u32 = 0x5b01
+const DB_LIST: u32 = 0x5b02
+const DB_SCHEMA: u32 = 0x5b03
+const DB_MAKE: u32 = 0x5b04
+const DB_ALTER: u32 = 0x5b05
+const DB_BEGIN: u32 = 0x5b06
+const DB_READY: u32 = 0x5b07
+const DB_END: u32 = 0x5b08
+const DB_CLOSE: u32 = 0x5b09
+const DB_PUT: u32 = 0x5b0a
+const DB_INDEX: u32 = 0x5b0b
+const DB_ERASE: u32 = 0x5b0c
+const DB_NEXT: u32 = 0x5b0d
+const DB_FIND: u32 = 0x5b0e
+const DB_COUNT: u32 = 0x5b0f
+const DB_ASKED: u32 = 0x5b10
+const DB_TOLD: u32 = 0x5b11
+const DB_HOOK: u32 = 0x5b12
+const DB_LATER: u32 = 0x5b13
+const DB_PACK: u32 = 0x5b14
+const DB_FIRE: u32 = 0x5b15
+
+/// An event that a task of [[DATABASE_SETUP]] wants dispatched once it has returned, so that microtasks
+/// run after each listener.
+struct Firing {
+    event: u32
+    wrapper: Value
+    path: Vec<Target>
+    /// Hears whether the event was canceled and whether a listener threw.
+    after: Value
+}
+
+pub struct DatabaseState {
+    /// What to call when something in the store may let a script go on.
+    hooks: Vec<(World, Value)>
+    firing: Option<Firing>
+}
+
+fn DatabaseState.new() -> DatabaseState { DatabaseState { hooks: [], firing: .None } }
+
+priv fn database_members_of_document(mut t: Vec<Member>) {
+    m(mut t, "__dbOpen", "Sdl", DB_OPEN)
+    m(mut t, "__dbDrop", "Sl", DB_DROP)
+    m(mut t, "__dbList", "", DB_LIST)
+    m(mut t, "__dbSchema", "l", DB_SCHEMA)
+    m(mut t, "__dbMake", "llSSb", DB_MAKE)
+    m(mut t, "__dbAlter", "lls", DB_ALTER)
+    m(mut t, "__dbBegin", "llS", DB_BEGIN)
+    m(mut t, "__dbReady", "l", DB_READY)
+    m(mut t, "__dbEnd", "lb", DB_END)
+    m(mut t, "__dbClose", "l", DB_CLOSE)
+    m(mut t, "__dbPut", "llSoSb", DB_PUT)
+    m(mut t, "__dbIndex", "llSS", DB_INDEX)
+    m(mut t, "__dbErase", "llSS", DB_ERASE)
+    m(mut t, "__dbNext", "lld", DB_NEXT)
+    m(mut t, "__dbFind", "llSSbddb", DB_FIND)
+    m(mut t, "__dbCount", "llSS", DB_COUNT)
+    m(mut t, "__dbAsked", "", DB_ASKED)
+    m(mut t, "__dbTold", "l", DB_TOLD)
+    m(mut t, "__dbHook", "f", DB_HOOK)
+    m(mut t, "__dbLater", "f", DB_LATER)
+    m(mut t, "__dbPack", "ob", DB_PACK)
+    m(mut t, "__dbFire", "of|o*", DB_FIRE)
+}
+
+/// Lends the store of the page to `f`.
+priv fn with_store<R>(h: Host, f: (mut nt.store.Store) -> R from { f }) -> Option<R> {
+    let store = h.page.with({ mut p => p.storage() }) ?? nt.store.StoreRef.none()
+    store.with(f)
+}
+
+priv fn table_of(text: view str) -> Option<u32> {
+    let n: Option<u64> = try std.text.parse_u64(text)
+    .Some((n?).to_u32())
+}
+
+/// Reads `table, key, table, key`, as in the texts of [[DATABASE_SETUP]].
+priv fn refs_of(text: view str) -> Vec<nt.store.Ref> {
+    let out: Vec<nt.store.Ref> = []
+    let table: Option<u32> = .None
+    let start: u64 = 0
+    for i in 0..text.len() + 1 {
+        // The first byte of U+E000, which separates. No character of a key starts with it.
+        if i < text.len() && text.byte(i) != 0xee { continue }
+        let part = text[start..i]
+        start = i + 3
+        if table is .Some(t) {
+            out.push(nt.store.Ref { table: t, key: "$part" })
+            table = .None
+        } else { table = table_of(part) }
+    }
+    out
+}
+
+/// Reads `1,2,3`.
+priv fn numbers_of(text: view str) -> Vec<u32> {
+    let out: Vec<u32> = [0]
+    for i in 0..text.len() {
+        if text.byte(i) == ',' { out.push(0) } else {
+            let last = out.len() - 1
+            out[last] = out[last] * 10 + (text.byte(i) - '0').to_u32()
+        }
+    }
+    out
+}
+
+/// 0 when done, 1 for a key that exists, or the name of the index that has one of the keys.
+priv fn ret_put(p: nt.store.Put) needs { Js } {
+    match p {
+        .Done | .Gone => Js.ret_number(0.0)
+        .Exists => Js.ret_number(1.0)
+        .Taken { index } => Js.ret_text(index)
+    }
+}
+
+priv fn ret_values(c: Call, all: [Value]) needs { Js } {
+    ret_own(Js.array(c.world, all))
+    for v in all { Js.drop_value(v) }
+}
+
+priv fn database_call(c: Call, args: [Arg], text: view str) needs { Js } {
+    let h = c.host
+    let id = arg_u32(args, 0)
+    let table = arg_u32(args, 1)
+    match c.op {
+        DB_OPEN | DB_DROP | DB_LIST => name_call(c, args, text)
+        DB_SCHEMA => ret_schema(c, id)
+        DB_MAKE => {
+            let (name, spec) = (arg_text(args, 2, text), arg_text(args, 3, text))
+            Js.ret_number((with_store(h) { mut s =>
+                if table == 0 { s.add_shelf(id, name, spec) } else { s.add_index(id, table, name, spec, arg_bool(args, 4)) }
+            } ?? 0).to_f64())
+        }
+        DB_ALTER => {
+            let name: Option<str> = if arg(args, 2).kind == TEXT { Option.Some(arg_text(args, 2, text).to_owned()) } else { Option.None }
+            let _ = with_store(h, { mut s => s.alter(id, table, name) })
+            Js.ret_undefined()
+        }
+        DB_BEGIN => {
+            let mode = if arg(args, 1).number == 0.0 { nt.store.Mode.Read } else { nt.store.Mode.Write }
+            let scope = numbers_of(arg_text(args, 2, text))
+            Js.ret_number((with_store(h, { mut s => s.begin(id, mode, scope.clone()) }) ?? 0).to_f64())
+        }
+        DB_READY => Js.ret_bool(with_store(h, { mut s => s.can_start(id) }) ?? false)
+        DB_END => {
+            let _ = with_store(h, { mut s => s.end(id, arg_bool(args, 1)) })
+            Js.ret_undefined()
+        }
+        DB_CLOSE => {
+            let _ = with_store(h, { mut s => s.close_link(id) })
+            Js.ret_undefined()
+        }
+        DB_PUT => {
+            let bytes: Vec<u8> = []
+            let _ = Js.read_bytes(Value { raw: arg(args, 3).handle }, mut bytes)
+            let refs = refs_of(arg_text(args, 4, text))
+            ret_put(with_store(h, { mut s => s.put(id, table, arg_text(args, 2, text), std.mem.take(mut bytes), refs, arg_bool(args, 5)) }) ?? .Gone)
+        }
+        DB_INDEX => {
+            let refs = refs_of(arg_text(args, 3, text))
+            ret_put(with_store(h, { mut s => s.index_record(id, table, arg_text(args, 2, text), refs) }) ?? .Gone)
+        }
+        DB_ERASE => {
+            let _ = with_store(h, { mut s => s.drop_records(id, table, arg_text(args, 2, text), arg_text(args, 3, text)) })
+            Js.ret_undefined()
+        }
+        DB_NEXT => Js.ret_number(with_store(h, { mut s => s.next_number(id, table, arg(args, 2).number) }) ?? 0.0)
+        DB_FIND => find_records(c, args, text)
+        DB_COUNT => Js.ret_number((with_store(h, { mut s => s.count_records(id, table, arg_text(args, 2, text), arg_text(args, 3, text)) }) ?? 0).to_f64())
+        DB_ASKED => {
+            let tab = h.page.with({ mut p => p.tab }) ?? 0
+            let out: Vec<f64> = []
+            for (link, version) in with_store(h, { mut s => s.take_asked(tab, c.world.raw.to_u64()) }) ?? [] {
+                out.push(link.to_f64())
+                out.push(version)
+            }
+            ret_numbers(c, out)
+        }
+        DB_TOLD => {
+            let _ = with_store(h, { mut s => s.told(id) })
+            Js.ret_undefined()
+        }
+        DB_HOOK => {
+            let hook = Js.keep(Value { raw: arg(args, 0).handle })
+            let _ = h.with_web({ mut w => w.databases.hooks.push((c.world, hook)) })
+            Js.ret_undefined()
+        }
+        DB_LATER => {
+            queue(h, .Web { job: .Database { world: c.world, step: Js.keep(Value { raw: arg(args, 0).handle }) } })
+            Js.ret_undefined()
+        }
+        DB_PACK => pack_value(c, args, text)
+        DB_FIRE => {
+            let event = arg(args, 0)
+            let path = [args[i].target() for i in 2u64..args.len()]
+            let firing = Firing { event: event.at, wrapper: Js.keep(Value { raw: event.handle }), path, after: Js.keep(Value { raw: arg(args, 1).handle }) }
+            let slot = Option.Some(move firing)
+            let _ = h.with_web({ mut w => w.databases.firing = std.mem.replace(mut slot, .None) })
+            Js.ret_undefined()
+        }
+        _ => Js.throw_type("Illegal invocation")
+    }
+}
+
+/// Operations on the databases of the origin by their names.
+priv fn name_call(c: Call, args: [Arg], text: view str) needs { Js } {
+    let (origin, tab) = c.host.page.with() { mut p =>
+        let _ = p.storage()
+        (origin_of(p.url), p.tab)
+    } ?? ("null", 0u32)
+    if origin == "null" { return Js.throw_dom("SecurityError", "access to the Indexed Database API is denied in this context.") }
+    let name = arg_text(args, 0, text)
+    match c.op {
+        DB_OPEN => {
+            let opened = with_store(c.host, { mut s => s.open_database(tab, c.world.raw.to_u64(), origin, name, arg(args, 1).number, arg_u32(args, 2)) })
+            ret_numbers(c, match opened {
+                .Some(.Open { link, version }) => [0.0, link.to_f64(), version, 0.0, 0.0]
+                .Some(.Upgrade { link, deal, old, new }) => [1.0, link.to_f64(), new, deal.to_f64(), old]
+                .Some(.Wait { wish, told }) => [2.0, wish.to_f64(), if told { 1.0 } else { 0.0 }, 0.0, 0.0]
+                .Some(.Older { version }) => [3.0, 0.0, version, 0.0, 0.0]
+                .None => [2.0, 0.0, 0.0, 0.0, 0.0]
+            })
+        }
+        DB_DROP => {
+            ret_numbers(c, match with_store(c.host, { mut s => s.delete_database(tab, origin, name, arg_u32(args, 1)) }) {
+                .Some(.Dropped { version }) => [0.0, 0.0, version]
+                .Some(.Wait { wish, told }) => [2.0, wish.to_f64(), if told { 1.0 } else { 0.0 }]
+                .None => [2.0, 0.0, 0.0]
+            })
+        }
+        _ => {
+            let out: Vec<Value> = []
+            for (each, version) in with_store(c.host, { mut s => s.databases(origin) }) ?? [] {
+                out.push(Js.text(each))
+                out.push(Js.number(version))
+            }
+            ret_values(c, out)
+        }
+    }
+}
+
+/// The object stores as `id, name, spec, count of indexes`, each with `id, name, spec` of its indexes.
+priv fn ret_schema(c: Call, link: u32) needs { Js } {
+    let parts = with_store(c.host) { mut s =>
+        let out: Vec<(f64, str)> = []
+        if s.database_of(link) is .Some(d) {
+            for x in d.shelves {
+                out.push((x.id.to_f64(), ""))
+                out.push((-1.0, x.name.clone()))
+                out.push((-1.0, x.spec.clone()))
+                out.push((x.indexes.len().to_f64(), ""))
+                for y in x.indexes {
+                    out.push((y.id.to_f64(), ""))
+                    out.push((-1.0, y.name.clone()))
+                    out.push((-1.0, y.spec.clone()))
+                }
+            }
+        }
+        out
+    } ?? []
+    ret_values(c, [if x.0 < 0.0 { Js.text(x.1) } else { Js.number(x.0) } for x in parts])
+}
+
+/// `key, key of the record, value` for each entry. The value is undefined when it wasn't asked for.
+priv fn find_records(c: Call, args: [Arg], text: view str) needs { Js } {
+    let values = arg_bool(args, 7)
+    let limit = std.num.min(arg(args, 6).number, 4294967295.0).to_u64()
+    let found = with_store(c.host) { mut s =>
+        s.find_records(arg_u32(args, 0), arg_u32(args, 1), arg_text(args, 2, text), arg_text(args, 3, text), arg_bool(args, 4), arg(args, 5).number.to_u64(), limit, values)
+    } ?? []
+    let out: Vec<Value> = []
+    for f in found {
+        out.push(Js.text(f.key))
+        out.push(Js.text(f.primary))
+        if !values {
+            out.push(Js.undefined())
+            continue
+        }
+        match try Js.unpack(c.world, Js.packet_of(f.value), []) {
+            .Ok(v) => out.push(v)
+            .Err(e) => {
+                for v in out { Js.drop_value(v) }
+                return rethrow(move e)
+            }
+        }
+    }
+    ret_values(c, out)
+}
+
+/// The bytes of a structured clone, and with `args[1]` also the clone.
+priv fn pack_value(c: Call, args: [Arg], text: view str) needs { Js } {
+    let given = own_arg(arg(args, 0), text)
+    let packed = try Js.pack(c.world, given, [])
+    Js.drop_value(given)
+    match move packed {
+        .Ok(packet) => {
+            let bytes: Vec<u8> = []
+            if !Js.packet_bytes(packet, mut bytes) {
+                Js.drop_packet(packet)
+                return Js.throw_dom("DataCloneError", "The object can not be stored.")
+            }
+            let out = [Js.bytes(c.world, bytes)]
+            if arg_bool(args, 1) {
+                match try Js.unpack(c.world, packet, []) {
+                    .Ok(copy) => ret_values(c, [out[0], copy])
+                    .Err(e) => {
+                        Js.drop_value(out[0])
+                        rethrow(move e)
+                    }
+                }
+            } else {
+                Js.drop_packet(packet)
+                ret_values(c, out)
+            }
+        }
+        .Err(e) => rethrow(move e)
+    }
+}
+
+// The event loop
+
+/// Calls the hooks when something happened in the store that scripts here may wait for.
+fn hear_databases(h: Host) -> bool needs { Js } {
+    let hooks = h.with_web({ mut w => w.databases.hooks.clone() }) ?? []
+    if hooks.is_empty() { return false }
+    let (store, tab) = h.page.with({ mut p => (p.store, p.tab) }) ?? (nt.store.StoreRef.none(), 0u32)
+    if store.with({ mut s => s.take_wake(tab) }) != .Some(true) { return false }
+    for (world, hook) in hooks { call_plain(h, world, hook, []) }
+    true
+}
+
+priv fn call_plain(h: Host, world: World, f: Value, args: [Value]) needs { Js } {
+    let this = Js.undefined()
+    if invoke(h, world, f, this, args) is .Some(v) { Js.drop_value(v) }
+    Js.drop_value(this)
+}
+
+/// Runs one step, and dispatches the event that it left.
+priv fn run_database_step(h: Host, world: World, step: Value) needs { Js } {
+    call_plain(h, world, step, [])
+    Js.drop_value(step)
+    let .Some(.Some(firing)) = h.with_web({ mut w => std.mem.replace(mut w.databases.firing, .None) }) else { return }
+    let Firing { event, wrapper, path, after } = move firing
+    let shown = path[0]
+    let before = h.realm() { mut r =>
+        r.events.set_trusted(event, true)
+        r.reports
+    }
+    let canceled = dispatch_along(h, event, [Step { target: t, shown } for t in path])
+    let threw = h.realm({ mut r => r.reports }) != before
+    let told = [Js.boolean(canceled), Js.boolean(threw)]
+    call_plain(h, world, after, told)
+    for v in [wrapper, after, told[0], told[1]] { Js.drop_value(v) }
+}
