@@ -91,5 +91,12 @@ Times on a CI runner mean nothing, but instruction counts repeat within 0.1%. `c
 node harness/perf/cost.mjs --base old/nosferatab --head out/nosferatab
 ```
 
-It only reports while the engine is still gaining features, because replacing a stand-in with real work
+`load-cost.mjs` counts one load of a small shop page over CDP: its style sheet, script, images and two JSON
+answers. With a limit it fails, so work that slips into every page can't stay unseen:
+
+```sh
+node harness/perf/load-cost.mjs out/nosferatab --limit 32
+```
+
+`cost.mjs` only reports while the engine is still gaining features, because replacing a stand-in with real work
 costs instructions. `--max-growth 5` turns it into a gate.
