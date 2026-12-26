@@ -1,6 +1,6 @@
 // Asks real Chromium what it makes of SVG attributes, and writes its answers as Blood tests.
-// Run from the repository root with Playwright's Chromium: node tools/svg-oracle.js
-const { chromium } = require('playwright');
+// Run from the repository root, with Playwright installed: node tools/svg-oracle.js
+const { launch } = require('./pinned.js');
 const fs = require('fs');
 const paths = [
   'M1 2L3 4', 'm1 2 3 4z l5 6', 'M1 2L3 4X9 9', 'M1,2,3,4,5', 'M1 2h3v4s1 2 3 4t5 6', 'M.1.2-3e2,4', 'M 1 2 L 3 .', 'L1 2', '',
@@ -32,7 +32,7 @@ const boxes = [
 const quote = s => '"' + s.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n').replace(/\t/g, '\\t').replace(/\r/g, '\\r').replace(/\f/g, '\\u{c}') + '"';
 const float = v => { const s = String(v); return /[.e]/.test(s) ? s.replace(/^(-?\d+)e/, '$1.0e') : s + '.0'; };
 (async () => {
-  const browser = await chromium.launch();
+  const browser = await launch();
   const page = await browser.newPage();
   await page.setContent('<svg id=s width=200 height=200></svg>');
   const got = await page.evaluate(([paths, lists, transforms, boxes]) => {

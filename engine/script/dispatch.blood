@@ -67,7 +67,8 @@ pub fn make_ready(h: Host, world: World) needs { Js } {
         open_net(h, world)
         return
     }
-    for setup in [WORLD_SETUP, "$LAZY_SETUP(true)"] { if run_now(h, world, setup, "", 1) is .Some(v) { Js.drop_value(v) } }
+    if run_now(h, world, WORLD_SETUP, "", 1) is .Some(v) { Js.drop_value(v) }
+    open_parts(h, world, true)
     set_up_motion(h, world)
     open_net(h, world)
     // V8 asked for each name that the setups define. [[note_missing]] would read them all and so load
@@ -134,7 +135,7 @@ pub fn checkpoint(h: Host) needs { Js } {
                     again = true
                 }
                 .Rejected | .HandledLater => {
-                    if u.kind == .Rejected && is_module_run(h, u.promise) {
+                    if u.kind == .Rejected && is_module_run(h, u.promise, u.exception) {
                         Js.drop_value(u.promise)
                         let Uncaught { exception, .. } = move u
                         report(h, move exception)
@@ -179,9 +180,13 @@ priv fn keep_problem(h: Host, e: Exception) {
 
 /// Keeps a problem for agents, who look at the page. A worker sends its problems there.
 fn add_problem(h: Host, move p: Problem) {
-    if creator_of(h) is .Some(up) { return up.put(.Trouble { problem: p }) }
+    if creator_of(h) is .Some(up) {
+        if p.worker.is_empty() { p.worker = h.page.with({ mut q => q.url.href() }) ?? "" }
+        return up.put(.Trouble { problem: p })
+    }
     let slot = Option.Some(p)
     let _ = h.realm() { mut r =>
+        r.reports += 1
         if std.mem.replace(mut slot, .None) is .Some(one) && r.problems.len() < PROBLEMS_MAX {
             one.at = r.now_ms()
             r.problems.push(one)
@@ -199,18 +204,17 @@ pub fn report(h: Host, move e: Exception) needs { Js } {
     e.message = "Uncaught ${e.message}"
     keep_problem(h, e)
     if h.realm({ mut r => if r.worlds.is_empty() { Option.None } else { Option.Some(r.worlds[0].world) } }) is .Some(.Some(world)) { Js.inspect_error(world, e) }
-    // Scripts of other origins must not tell the page what is in them.
-    let is_muted = h.realm({ mut r => r.loader.is_muted(e.url) }) ?? false
-    if is_muted { e = Exception { message: "Script error.", url: "", line: 0, column: 0, ..e } }
+    // What a script of a stranger throws can tell the page what the stranger knows about the user.
+    let is_hidden = !is_worker(h) && h.realm({ mut r => r.modules.is_foreign(e.url) }) == .Some(true)
     let event = h.realm() { mut r =>
         if r.reporting || !r.events.is_heard(nt.base.names.ERROR) || r.worlds.is_empty() { Option.None } else {
             r.reporting = true
             let id = r.events.create(ERROR_EVENT, nt.base.names.ERROR, Init { cancelable: true }, r.now_ms())
             r.events.set_trusted(id, true)
-            r.events.set_field(id, field_key(ERROR_EVENT, "message"), .Text { text: if is_muted || e.message.starts_with("Uncaught ") { e.message.clone() } else { "Uncaught ${e.message}" } })
-            r.events.set_field(id, field_key(ERROR_EVENT, "filename"), .Text { text: e.url.clone() })
-            r.events.set_field(id, field_key(ERROR_EVENT, "lineno"), .Number { number: e.line.to_f64() })
-            r.events.set_field(id, field_key(ERROR_EVENT, "colno"), .Number { number: e.column.to_f64() })
+            r.events.set_field(id, field_key(ERROR_EVENT, "message"), .Text { text: if is_hidden { "Script error." } else if e.message.starts_with("Uncaught ") { e.message.clone() } else { "Uncaught ${e.message}" } })
+            r.events.set_field(id, field_key(ERROR_EVENT, "filename"), .Text { text: if is_hidden { "" } else { e.url.clone() } })
+            r.events.set_field(id, field_key(ERROR_EVENT, "lineno"), .Number { number: if is_hidden { 0.0 } else { e.line.to_f64() } })
+            r.events.set_field(id, field_key(ERROR_EVENT, "colno"), .Number { number: if is_hidden { 0.0 } else { e.column.to_f64() } })
             Option.Some((id, r.worlds[0].world))
         }
     }
@@ -219,9 +223,9 @@ pub fn report(h: Host, move e: Exception) needs { Js } {
     if event is .Some(.Some(made)) {
         let (id, world) = made
         let wrapper = wrap_event(h, world, id)
-        let error = if is_muted { Js.null() } else { Js.keep(e.value) }
-        let held = Js.keep_on(wrapper, error)
-        Js.drop_value(error)
+        let nothing: Option<Value> = if is_hidden { (try Js.run(world, "null", "", 1)).ok() } else { Option.None }
+        let held = Js.keep_on(wrapper, nothing ?? e.value)
+        if nothing is .Some(v) { Js.drop_value(v) }
         let _ = h.realm() { mut r => r.events.set_field(id, field_key(ERROR_EVENT, "error"), .Held { value: held }) }
         canceled = dispatch(h, id, .Window)
         let _ = h.realm({ mut r => r.events.done(id) })
@@ -353,6 +357,11 @@ pub fn dispatch(h: Host, id: u32, target: Target) -> bool needs { Js } {
         if what.3 is .Some(other) { shrink(p, mut out, other) }
         out
     } ?? []
+    dispatch_along(h, id, move path)
+}
+
+/// The same with the way that the event takes, from the target up.
+fn dispatch_along(h: Host, id: u32, move path: Vec<Step>) -> bool needs { Js } {
     let started = h.realm({ mut r => r.events.begin(id, std.mem.take(mut path)) })
     let .Some(w) = move started else { return false }
     // One wrapper for the whole dispatch: a listener may leave properties on the event for the next.
@@ -373,8 +382,9 @@ pub fn dispatch(h: Host, id: u32, target: Target) -> bool needs { Js } {
     }
     let canceled = h.realm({ mut r => r.events.end(mut w) }) ?? false
     // Without a listener there was nothing to see.
+    let name = h.realm({ mut r => r.events.event(id).name }) ?? nt.base.Atom.none()
     if piece is .Some(start) {
-        if !wrappers.is_empty() { h.end_piece(.Event { name: h.page.with({ mut p => p.names.text(what.0).to_owned() }) ?? "" }, start) }
+        if !wrappers.is_empty() { h.end_piece(.Event { name: h.page.with({ mut p => p.names.text(name).to_owned() }) ?? "" }, start) }
     }
     for known in wrappers { Js.drop_value(known.global) }
     canceled

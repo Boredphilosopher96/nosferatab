@@ -4,9 +4,10 @@ namespace nt.paint
 @derive(Copy, Eq, Show)
 priv enum Ramp { Linear, Radial, Conic }
 
-/// `placed` is false until the stop has a position. A hint has no color of its own.
+/// `placed` is false until the stop has a position. A hint has no color of its own. `color` keeps its space, since
+/// parts that it doesn't have come from its neighbors.
 @derive(Copy, Eq, Show)
-priv struct Stop { at: f32, color: ColorF, placed: bool, hint: bool }
+priv struct Stop { at: f32, color: nt.css.WideColor, placed: bool, hint: bool }
 
 /// Ready for [[List.gradient]]. `geometry` is described at [[OP_GRADIENT]].
 @derive(Eq, Show)
@@ -17,8 +18,8 @@ pub struct Gradient {
     hue: Hue
     geometry: [f32; 6]
     stops: Vec<Stop>
-    /// Some color had to be mixed in sRGB although the gradient asks for another space.
-    mixed_roughly: bool
+    /// What Skia gets, in sRGB.
+    shown: Vec<SvgStop>
 }
 
 @derive(Copy, Eq, Show)
@@ -92,7 +93,7 @@ priv fn gradient_in(styles: nt.style.Styles, id: nt.base.StyleId, v: nt.css.Valu
         center: PointF { x: w / 2.0, y: h / 2.0 }, space: .None, hue: .Shorter
     }
     if has_setup { read_setup(mut s, args[0], w, h) }
-    let g = Gradient { ramp, repeats, space: .Srgb, hue: s.hue, geometry: [0.0f32; 6], stops: [], mixed_roughly: false }
+    let g = Gradient { ramp, repeats, space: .Srgb, hue: s.hue, geometry: [0.0f32; 6], stops: [], shown: [] }
     // Stop positions in px refer to this length.
     let long: f32 = 1.0
     match ramp {
@@ -111,8 +112,9 @@ priv fn gradient_in(styles: nt.style.Styles, id: nt.base.StyleId, v: nt.css.Valu
     }
     let legacy = true
     for i in (if has_setup { 1u64 } else { 0u64 })..args.len() {
-        if !is_hint(args[i]) && part(args[i], 0) is .WideColor(_) { legacy = false }
-        g.stops.push(stop_in(styles, id, args[i], ramp == .Conic, long))
+        let (s, plain) = stop_in(styles, id, args[i], ramp == .Conic, long)
+        legacy = legacy && plain
+        g.stops.push(s)
     }
     if g.stops.len() == 0 { return .None }
     // Gradient::CreateShaderInternal and Color::GetColorInterpolationSpace.
@@ -120,20 +122,22 @@ priv fn gradient_in(styles: nt.style.Styles, id: nt.base.StyleId, v: nt.css.Valu
     g.place_stops()
     g.replace_hints()
     g.normalize()
+    g.fill_missing()
     .Some(g)
 }
 
-priv fn stop_in(styles: nt.style.Styles, id: nt.base.StyleId, v: nt.css.Value, conic: bool, long: f32) -> Stop {
+/// The bool is false for a color that mixes in Oklab.
+priv fn stop_in(styles: nt.style.Styles, id: nt.base.StyleId, v: nt.css.Value, conic: bool, long: f32) -> (Stop, bool) {
     let hint = is_hint(v)
-    let clear = ColorF { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
-    let s = Stop { at: 0.0, color: if hint { clear } else { color_in(styles, id, part(v, 0)) ?? clear }, placed: false, hint }
-    if !hint && part_count(v) < 2 { return s }
+    let (color, plain) = if hint { (CLEAR, true) } else { tinted(styles, id, part(v, 0)) ?? (CLEAR, true) }
+    let s = Stop { at: 0.0, color, placed: false, hint }
+    if !hint && part_count(v) < 2 { return (s, plain) }
     let at = part(v, if hint { 0 } else { 1 })
     s.placed = true
     if at is .Num { value, unit } && unit == .Percent { s.at = value.to_f32() / 100.0 }
     else if conic { s.at = (degrees_in(at).map({ move d => (d / 360.0).to_f32() })) ?? (length_in(at, 1.0) ?? 0.0) }
     else if long > 0.0 { s.at = (length_in(at, long) ?? 0.0) / long }
-    s
+    (s, plain)
 }
 
 priv fn read_setup(mut s: Setup, v: nt.css.Value, w: f32, h: f32) {
@@ -344,18 +348,35 @@ priv fn Gradient.replace_hints(mut g: Gradient) {
 /// WebCoreFloatNearlyEqual to 0.
 priv fn near_zero(v: f32) -> bool { absf(v) < 0.000001 }
 
-/// Color::InterpolateColors, but always in sRGB.
-priv fn Gradient.mix(mut g: Gradient, a: ColorF, b: ColorF, t: f32) -> ColorF {
-    if g.space != .Srgb { g.mixed_roughly = true }
-    if !(t >= 0.0 && t <= 1.0) { return ColorF { r: 0.0, g: 0.0, b: 0.0, a: 0.0 } }
-    let alpha = a.a + (b.a - a.a) * t
-    if alpha == 0.0 { return ColorF { a: 0.0, ..a } }
-    ColorF {
-        r: blended(a.r * a.a, b.r * b.a, t) / alpha, g: blended(a.g * a.a, b.g * b.a, t) / alpha
-        b: blended(a.b * a.a, b.b * b.a, t) / alpha, a: alpha
+priv const CLEAR: nt.css.WideColor = nt.css.WideColor { space: .Srgb, a: 0.0, b: 0.0, c: 0.0, alpha: 0.0, missing: 0 }
+
+/// Color::InterpolateColors.
+priv fn Gradient.mix(g: Gradient, a: nt.css.WideColor, b: nt.css.WideColor, t: f32) -> nt.css.WideColor {
+    if !(t >= 0.0 && t <= 1.0) { return CLEAR }
+    nt.css.mix_colors(a, b, g.space, match g.hue {
+        .Shorter => nt.css.kw.SHORTER
+        .Longer => nt.css.kw.LONGER
+        .Increasing => nt.css.kw.INCREASING
+        .Decreasing => nt.css.kw.DECREASING
+    }, t)
+}
+
+/// The part of Gradient::FillSkiaStops that deals with `none`: such a stop comes twice, with what it lacks from the
+/// stop before it and then from the one after. Grays have no hue either.
+priv fn Gradient.fill_missing(mut g: Gradient) {
+    let n = g.stops.len()
+    for i in 0..n {
+        let s = g.stops[i]
+        let c = nt.css.for_gradient(s.color, g.space)
+        if c.missing == 0 || n == 1 {
+            // Colors without gaps are not converted on the way, which would cost a little of them.
+            g.shown.push(SvgStop { at: s.at, color: wide(if c.missing == 0 { s.color } else { c }) })
+            continue
+        }
+        if i != 0 { g.shown.push(SvgStop { at: s.at, color: wide(nt.css.with_parts_of(c, g.stops[i - 1].color)) }) }
+        if i + 1 != n { g.shown.push(SvgStop { at: s.at, color: wide(nt.css.with_parts_of(c, g.stops[i + 1].color)) }) }
     }
 }
-priv fn blended(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
 
 /// The second half of CSSGradientValue::AddStops. Moves the geometry instead of having stops outside
 /// 0 to 1, and makes one period of a repeating gradient fill that range.
