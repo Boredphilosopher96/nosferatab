@@ -1,12 +1,12 @@
 // Asks real Chromium how it parses and matches CSS, and writes its answers as Blood tests.
-// Run from the repository root with Playwright's Chromium: node tools/css-oracle/generate.js
-const { chromium } = require('playwright');
+// Run from the repository root with Playwright installed: node tools/css-oracle/generate.js
+const { launch } = require('../pinned.js');
 const fs = require('fs');
 const { selectors, rules, media, trees, matching, cascades } = require('./cases.js');
 const q = s => '"' + s.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n').replace(/\r/g, '\\r').replace(/\0/g, '\\0').replace(/\$/g, '$$$$') + '"';
 const table = (name, rows) => `priv const ${name}: [str; ${rows.length}] = [\n${rows.map(r => '    ' + q(r)).join('\n')}\n]\n`;
 (async () => {
-  const browser = await chromium.launch();
+  const browser = await launch();
   const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
   await page.setContent('<!doctype html>');
   const valid = await page.evaluate(list => list.map(s => {
