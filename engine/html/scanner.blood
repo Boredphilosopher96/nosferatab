@@ -1,0 +1,125 @@
+/// A look at the input behind the script that a parser waits for, so that what the page needs from there can
+/// load meanwhile. Nothing is built, so it can be wrong about what a script writes. After Blink's
+/// html_preload_scanner.cc.
+namespace nt.html
+
+@derive(Copy, Eq, Show)
+pub enum AheadKind { Script, SvgScript, Image, SvgImage, Source, Picture, PictureEnd, Link, Input, Video, Base, Meta, Body }
+
+/// A tag that can ask for something, or changes what later ones ask for.
+pub struct Ahead { pub kind: AheadKind, pub attrs: Vec<nt.dom.Attr> }
+pub fn Ahead.value(a: Ahead, name: nt.base.Atom) -> Option<str> {
+    for x in a.attrs { if x.name == name { return .Some(x.value.clone()) } }
+    .None
+}
+
+/// Tags that mean the same wherever they are.
+priv const KINDS: [(nt.base.Atom, AheadKind); 7] = [
+    (nt.base.names.IMG, .Image), (nt.base.names.SOURCE, .Source), (nt.base.names.PICTURE, .Picture), (nt.base.names.LINK, .Link)
+    (nt.base.names.INPUT, .Input), (nt.base.names.VIDEO, .Video), (nt.base.names.BODY, .Body)
+]
+
+priv struct Scan {
+    /// Open templates whose content is inert, and those that become shadow trees.
+    inert: u32
+    shadows: u32
+    /// Whether each open `svg` or `math` is the first of the two.
+    foreign: Vec<bool>
+}
+
+/// Reads what follows the script that [[Step.Script]] named last, as far as it is here and no earlier call
+/// has seen it.
+pub fn Parser.look_ahead(mut p: Parser, mut names: nt.base.Atoms) -> Vec<Ahead> {
+    let out: Vec<Ahead> = []
+    if p.xml.is_some() { return out }
+    let is_split = p.after.any({ level => level.is_some() })
+    if is_split && !p.has_seen_text {
+        p.has_seen_text = true
+        if !scan(p.tokens.buf[p.tokens.at..].clone(), p.builder.scripting, mut names, mut out) { return out }
+    }
+    if p.has_seen_rest { return out }
+    p.has_seen_rest = true
+    let rest = p.tokens.buf[p.tokens.at..].clone()
+    for level in p.after { if level is .Some(text) { rest = text.clone(); break } }
+    let _ = scan(move rest, p.builder.scripting, mut names, mut out)
+    out
+}
+
+/// False at a policy, since what comes after it has to wait until the policy counts.
+priv fn scan(move text: str, scripting: bool, mut names: nt.base.Atoms, mut out: Vec<Ahead>) -> bool {
+    let t = new_tokenizer()
+    t.buf = move text
+    let s = Scan { inert: 0, shadows: 0, foreign: [] }
+    loop {
+        match next_token(mut t, mut names) {
+            .More | .Eof => return true
+            .Start => {
+                if !scan_start(mut s, mut t, scripting, mut out) { return false }
+            }
+            .End => scan_end(mut s, t.tag.name, mut out)
+            _ => {}
+        }
+    }
+    true
+}
+
+priv fn scan_end(mut s: Scan, name: nt.base.Atom, mut out: Vec<Ahead>) {
+    if name == nt.base.names.TEMPLATE {
+        if s.inert > 0 { s.inert -= 1 } else if s.shadows > 0 { s.shadows -= 1 }
+        return
+    }
+    if s.inert > 0 { return }
+    if name == nt.base.names.SVG || name == nt.base.names.MATH { let _ = s.foreign.try_pop() }
+    if name == nt.base.names.PICTURE { out.push(Ahead { kind: .PictureEnd, attrs: [] }) }
+}
+
+priv fn scan_start(mut s: Scan, mut t: Tokenizer, scripting: bool, mut out: Vec<Ahead>) -> bool {
+    let name = t.tag.name
+    let attrs = std.mem.take(mut t.tag.attrs)
+    if state_inside(name, scripting) is .Some(state) { t.state = state }
+    if name == nt.base.names.TEMPLATE {
+        let mode = find_attr(attrs, nt.base.names.SHADOWROOTMODE) ?? ""
+        if s.inert == 0 && (mode.eq_ignore_ascii_case("open") || mode.eq_ignore_ascii_case("closed")) { s.shadows += 1 } else { s.inert += 1 }
+    }
+    if s.inert > 0 { return true }
+    if !s.foreign.is_empty() && breaks_out(name, attrs) { s.foreign.clear() }
+    let is_svg = name == nt.base.names.SVG
+    if is_svg || name == nt.base.names.MATH {
+        if !t.tag.self_closing { s.foreign.push(is_svg) }
+        return true
+    }
+    let inside: Option<bool> = if s.foreign.is_empty() { .None } else { .Some(s.foreign[s.foreign.len() - 1]) }
+    let kind = AheadKind.PictureEnd
+    if name == nt.base.names.SCRIPT || name == nt.base.names.IMAGE {
+        // MathML knows neither.
+        if inside == .Some(false) { return true }
+        let is_script = name == nt.base.names.SCRIPT
+        kind = if inside.is_some() { if is_script { .SvgScript } else { .SvgImage } } else if is_script { .Script } else { .Image }
+    } else if name == nt.base.names.BASE || name == nt.base.names.META {
+        if s.shadows > 0 { return true }
+        if (find_attr(attrs, nt.base.names.HTTP_EQUIV) ?? "").eq_ignore_ascii_case("content-security-policy") { return false }
+        kind = if name == nt.base.names.BASE { .Base } else { .Meta }
+    } else {
+        for k in KINDS { if k.0 == name { kind = k.1 } }
+        if kind == .PictureEnd && is_empty_kind(name) { return true }
+    }
+    // Whatever else can hold an image is between that and the picture.
+    if kind == .PictureEnd && (out.is_empty() || out[out.len() - 1].kind == .PictureEnd) { return true }
+    out.push(Ahead { kind, attrs: move attrs })
+    true
+}
+
+/// How the text inside of an element is read. HTMLTokenizer::UpdateStateFor.
+priv fn state_inside(name: nt.base.Atom, scripting: bool) -> Option<State> {
+    if name == nt.base.names.SCRIPT { return .Some(.Script) }
+    if name == nt.base.names.TITLE || name == nt.base.names.TEXTAREA { return .Some(.Rcdata) }
+    if name == nt.base.names.PLAINTEXT { return .Some(.Plaintext) }
+    if scripting && name == nt.base.names.NOSCRIPT { return .Some(.Rawtext) }
+    for n in [nt.base.names.STYLE, nt.base.names.IFRAME, nt.base.names.XMP, nt.base.names.NOEMBED, nt.base.names.NOFRAMES] { if n == name { return .Some(.Rawtext) } }
+    .None
+}
+
+priv fn is_empty_kind(name: nt.base.Atom) -> bool {
+    for n in [nt.base.names.AREA, nt.base.names.BR, nt.base.names.COL, nt.base.names.EMBED, nt.base.names.HR, nt.base.names.TRACK, nt.base.names.WBR] { if n == name { return true } }
+    false
+}
