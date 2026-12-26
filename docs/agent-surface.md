@@ -52,7 +52,7 @@ as the engine learns it.
 | `layout` | Box model, position, what clips it, what covers it, and why it has this size |
 | `diff` | Compares with a baseline: changed regions, the elements in them, and the style values that changed |
 | `logs`, `requests` | Console, exceptions with stacks, network with timing. Filtered, and only what is new |
-| `perf` | Time in script, style, layout, paint; layouts forced by scripts, with the lines that read and changed the page; long tasks; heap. With `profile`, also the functions that took time and memory |
+| `perf` | The one or two causes that cost the most, each with its script line and what to do, in 25 to 100 tokens. With `profile`, functions that took time and memory count too. `detail` gives everything: time by stage, all forced layouts, long tasks, heap, profile (up to about 550 tokens) |
 | `video` | An MP4 file, plus one picture of up to nine key moments with their times, because an agent can read that and not a video |
 | `evaluate` | Runs JavaScript in the page, awaits it, and answers JSON |
 | `run` | Several of these in one call, in order, up to the first failure |
@@ -154,5 +154,7 @@ nosferatab capture URL --viewport 1280x720 --dpr 1 --out DIR [--full-page] [--wa
 ```
 
 It writes `screenshot.png`, `geometry.json`, `styles.json` and `report.json`. `harness/CONTRACT.md`
-defines the first three. `report.json` holds the ledger, console, requests and stage times. Exit codes:
+defines the first three, and when the picture is taken: also two frames after `load`, and not while
+`html` has the class `reftest-wait`. `report.json` holds the ledger, uncaught script errors, what
+the page wrote with `console`, and stage times. `exact` is false when a gap or an uncaught error can have changed the picture. Exit codes:
 0 done, 2 bad arguments, 3 load failed, 4 timed out.

@@ -1,0 +1,610 @@
+/// `text-wrap: balance` and `text-wrap: pretty`: chooses the breaks of several lines together, before they
+/// are laid out. Ports Blink's ScoreLineBreaker, LineBreakCandidateContext, LineWidths and
+/// ParagraphLineBreaker (core/layout/inline). Every other paragraph skips all of this.
+namespace nt.layout
+
+@derive(Copy, Eq, Show)
+pub enum WrapStyle { Greedy, Balance, Pretty }
+
+/// Where a line has to end: `item` and `byte` are where the next one starts, and the text shows up to `end_byte`.
+@derive(Copy, Eq, Show)
+pub struct BreakAt { pub item: u32, pub byte: u32, pub end_item: u32, pub end_byte: u32, pub hyphen: bool }
+
+/// A place where a line could end, after Blink's LineBreakCandidate. Positions are on one endless line.
+@derive(Copy)
+priv struct Candidate {
+    at: BreakAt
+    /// The position when the line goes on.
+    stay: f32
+    /// The position when it ends here: without spaces, and with a hyphen.
+    leave: f32
+    penalty: f32
+}
+
+/// The best way to reach a candidate.
+@derive(Copy)
+priv struct Score { score: f32, prev: u64, line: u64 }
+
+/// Where a line starts.
+@derive(Copy, Eq)
+priv struct LineStart { item: u32, byte: u32, look: u32 }
+
+/// The widths of the lines to come. The first `count` are beside a float.
+@derive(Copy)
+priv struct LineWidths { rest: nt.base.Lu, beside: nt.base.Lu, count: u64 }
+
+/// kMaxLinesForBalance and kMaxLinesForOptimal.
+priv const MOST_BALANCED: u64 = 6
+priv const MOST_PRETTY: u64 = 4
+/// The time to choose grows with the square of the candidates. Only a line of thousands of words has more.
+priv const MOST_CANDIDATES: u64 = 4000
+priv const OVERFULL: f32 = 1.0e12
+priv const WORST: f32 = 3.4e38
+priv const ORPHAN: f32 = 10000.0
+
+/// The plan for the lines of one paragraph.
+pub struct Plan {
+    priv style: WrapStyle
+    /// Whether the content is simple enough for each of the two ways.
+    priv can_score: bool
+    priv can_bisect: bool
+    priv has_floats: bool
+    /// This item stands in the way of scores, for lines that start up to it.
+    priv blocked: Option<u32>
+    /// Nothing stands in the way from here on.
+    priv is_clear: bool
+    /// Has nothing to plan until the paragraph ends.
+    priv waits: bool
+    priv points: Vec<BreakAt>
+    priv next: u64
+    /// The first lines that end where they would anyway. They are broken as always, since details such as
+    /// spaces that don't hang come out differently at a planned end.
+    priv same: u64
+    /// Where the lines end when broken greedily.
+    priv ends: Vec<LineStart>
+    priv width: Option<nt.base.Lu>
+    /// The starts of the lines that were looked at already, the first of them after the next line.
+    priv ahead: Vec<LineStart>
+    priv candidates: Vec<Candidate>
+    /// The next candidate replaces the last one, which is within a word.
+    priv within: bool
+    priv place: f32
+    /// Text up to this byte is in the candidates.
+    priv done: Option<u32>
+    /// The first line has to have something on it: the item and byte it may end at first.
+    priv least: (u32, u32)
+}
+
+pub fn Plan.new(input: Input, style: nt.base.StyleId, s: Prepared, looks: Looks) -> Plan {
+    let kind: WrapStyle = match input.styles.rare_inherited_of(style).get(nt.css.prop.TEXT_WRAP_STYLE) {
+        .Some(v) => if v.is_kw(nt.css.kw.BALANCE) { .Balance } else if v.is_kw(nt.css.kw.PRETTY) { .Pretty } else { .Greedy }
+        .None => .Greedy
+    }
+    let p = Plan {
+        style: kind, can_score: true, can_bisect: true, has_floats: false, blocked: .None, is_clear: false, waits: false, points: [], next: 0, same: 0, ends: [], width: .None, ahead: []
+        candidates: [], within: false, place: 0.0, done: .None, least: (0, 0)
+    }
+    if kind == .Greedy { return p }
+    for i in 0..s.p.items.len() {
+        match s.p.items[i].kind {
+            .Tab => p.can_score = false
+            // Chromium doesn't score spaces that take room at a line's end.
+            .Text => if looks.at(s.p.items[i].look).breaks_spaces() { p.can_score = false }
+            .NewLine | .BlockInside => p.can_bisect = false
+            .Float => {
+                p.has_floats = true
+                p.can_bisect = false
+            }
+            _ => ()
+        }
+    }
+    p
+}
+
+@inline pub fn Plan.is_greedy(p: Plan) -> bool { p.style == .Greedy }
+
+/// Forgets what was planned for a room that turned out too small.
+pub fn Plan.reset(mut p: Plan) {
+    p.points.clear()
+    p.next = 0
+    p.waits = false
+    p.width = .None
+    p.ahead.clear()
+}
+
+/// Sets the breaker up for the line that it has begun.
+pub fn Plan.apply(p: Plan, mut b: LineBreaker) {
+    if p.width is .Some(v) { b.narrow(v) }
+    else if p.next >= p.same && p.next < p.points.len() { b.end_at(p.points[p.next]) }
+}
+
+/// Goes on after a line.
+pub fn Plan.did_line(mut p: Plan, was_last: bool) {
+    if was_last { p.waits = false }
+    if p.ahead.len() > 0 { let _ = p.ahead.remove(0) ?? LineStart { item: 0, byte: 0, look: 0 } }
+    if p.points.is_empty() { return }
+    p.next += 1
+    if p.next >= p.points.len() {
+        p.points.clear()
+        p.next = 0
+    }
+}
+
+@inline priv fn px_of(v: nt.base.Lu) -> f32 { (v.raw.to_f64() / 64.0).to_f32() }
+
+/// Plans the lines from `at` on. Ports LineBreakStrategy::Prepare. `room` is that of the next line. Returns
+/// it anew, since floats at the line's start are placed first.
+pub fn Plan.prepare(
+    mut p: Plan, mut b: LineBreaker, s: Prepared, mut w: Work, input: Input, at: LineCursor, given: Opening
+    start: nt.base.Point, width: nt.base.Lu, indent: nt.base.Lu
+) -> Opening needs { nt.text.Shaper } {
+    let room = given
+    let is_start = at.item == 0 && at.byte == 0
+    if p.style == .Balance && !is_start || p.waits || !p.points.is_empty() { return room }
+    if p.has_floats && b.leading <= at.item && starts_with_float(s, at) {
+        // Breaking the line places them, and they stay.
+        b.begin(w.inlines.looks, at.item, at.byte, room, w.floats.is_last(room), indent)
+        b.next_line(s, mut w, input)
+        b.undo_floats(mut w)
+        room = b.opening
+        p.ahead.clear()
+    }
+    // Past the clamp, lines are planned as if there were none.
+    let clamp = if w.floats.is_clamped() || w.floats.lines_left() == ANY_LINES { 0 } else { w.floats.lines_left().to_u64() }
+    let state = b.look_state()
+    let from = LineStart { item: at.item, byte: at.byte, look: b.look_for(at.item, at.byte) }
+    if p.can_score {
+        if p.widths(b, s, w, at, room, start, width) is .Some(widths) {
+            if p.style == .Balance { p.balance(mut b, s, mut w, input, from, widths, indent, clamp) }
+            else { p.pretty(mut b, s, mut w, input, from, widths, indent, clamp) }
+        }
+    }
+    if p.style == .Balance && p.points.is_empty() && p.can_bisect && other_room(w, room, start, width, s.rtl).is_none() && room.width().raw > 0 {
+        p.width = p.bisect(mut b, s, mut w, input, from, room.width(), indent, clamp)
+    }
+    b.set_look_state(state)
+    room
+}
+
+/// The next room below `room` that has other floats beside it. As in Blink, those count even where they
+/// stay clear of the paragraph.
+priv fn other_room(w: Work, room: Opening, start: nt.base.Point, width: nt.base.Lu, rtl: bool) -> Option<Opening> {
+    let next = room
+    let (left, right) = w.floats.edges(nt.base.Point { x: room.left, y: room.top }, room.top)
+    while !w.floats.is_last(next) {
+        next = w.floats.after(next, start, width, rtl)
+        let now = w.floats.edges(nt.base.Point { x: next.left, y: next.top }, next.top)
+        if now.0 != left || now.1 != right { return .Some(next) }
+    }
+    .None
+}
+
+/// Whether a float comes before all else on the line.
+priv fn starts_with_float(s: Prepared, at: LineCursor) -> bool {
+    let i = at.item.to_u64()
+    while i < s.p.items.len() {
+        let item = s.p.items[i]
+        if item.kind == .Float { return true }
+        if item.len() > 0 || item.kind == .Atomic || item.kind == .BlockInside { return false }
+        i += 1
+    }
+    false
+}
+
+/// The widths of the lines if nothing but one float is in the way and all lines are as high as the block's
+/// own font makes them. Ports LineWidths::Set.
+priv fn Plan.widths(mut p: Plan, b: LineBreaker, s: Prepared, w: Work, at: LineCursor, room: Opening, start: nt.base.Point, width: nt.base.Lu) -> Option<LineWidths> {
+    let none = nt.base.Lu.zero()
+    let next = other_room(w, room, start, width, s.rtl)
+    let is_last = next.is_none()
+    if is_last && (!p.has_floats || p.is_clear) { return .Some(LineWidths { rest: room.width(), beside: none, count: 0 }) }
+    let last = next ?? room
+    if other_room(w, last, start, width, s.rtl).is_some() { return .None }
+    if p.blocked is .Some(item) { if at.item <= item { return .None } }
+    let root = w.inlines.looks.at(b.root_look())
+    let line = text_height(root)
+    let first = if p.is_clear { s.p.items.len() } else { at.item.to_u64() }
+    for i in first..s.p.items.len() {
+        let item = s.p.items[i]
+        let fits = true
+        match item.kind {
+            .Text => {
+                if item.len() == 0 { continue }
+                let look = w.inlines.looks.at(item.look)
+                let k = run_at(s.runs, item.start)
+                while k < s.runs.len() && s.runs[k].start < item.end {
+                    let run = s.runs[k]
+                    if run.run.font != root.font || look.size != root.size {
+                        let height = text_height(look)
+                        if look.normal_height { height = height.with((Height { over: run.ascent, under: run.descent }).led(run.line_spacing)) }
+                        if height.over.raw > line.over.raw || height.under.raw > line.under.raw { fits = false }
+                    }
+                    k += 1
+                }
+            }
+            .Open => if w.inlines.looks.at(item.look).align != .Baseline { fits = false }
+            .Atomic | .BlockInside => fits = false
+            // Those at the start are placed.
+            .Float => if i.to_u32() >= b.leading { fits = false }
+            _ => ()
+        }
+        if !fits {
+            p.blocked = .Some(i.to_u32())
+            return .None
+        }
+    }
+    p.is_clear = true
+    if is_last { return .Some(LineWidths { rest: room.width(), beside: none, count: 0 }) }
+    let height = line.sum()
+    let taken = last.top.sub(room.top)
+    if height.raw <= 0 || taken.raw <= 0 { return .None }
+    .Some(LineWidths { rest: last.width(), beside: room.width(), count: ((taken.raw.to_i64() + height.raw.to_i64() - 1) / height.raw.to_i64()).to_u64() })
+}
+
+@inline priv fn LineWidths.at(v: LineWidths, line: u64) -> nt.base.Lu { if line < v.count { v.beside } else { v.rest } }
+
+/// Breaks one line ahead of time. Returns where the next one starts.
+priv fn line_ahead(mut b: LineBreaker, s: Prepared, mut w: Work, input: Input, from: LineStart, width: nt.base.Lu, indent: nt.base.Lu) -> LineStart needs { nt.text.Shaper } {
+    let zero = nt.base.Lu.zero()
+    b.begin_with(w.inlines.looks, from.look, from.item, from.byte, Opening { left: zero, top: zero, right: zero.max(width), bottom: FAR, is_closed: false }, indent)
+    b.next_line(s, mut w, input)
+    LineStart { item: b.item, byte: b.byte, look: b.look_now() }
+}
+
+priv fn Plan.balance(
+    mut p: Plan, mut b: LineBreaker, s: Prepared, mut w: Work, input: Input, start: LineStart, widths: LineWidths, indent: nt.base.Lu, clamp: u64
+) needs { nt.text.Shaper } {
+    let from = start
+    let lines = 0u64
+    p.first_candidate(start)
+    let font_size = w.inlines.looks.at(b.root_look()).size
+    while true {
+        let next = line_ahead(mut b, s, mut w, input, from, widths.at(lines), if lines == 0 { indent } else { nt.base.Lu.zero() })
+        if b.multi_pass || next == from { return }
+        p.ends.push(next)
+        lines += 1
+        if !p.add_line(mut b, s, mut w, hyphen_penalty(widths, font_size, b.is_justified())) { return }
+        if b.last_line || lines == clamp { break }
+        if lines >= MOST_BALANCED { return }
+        from = next
+    }
+    if lines <= 1 { return }
+    let justified = b.is_justified()
+    p.choose(widths, indent, lines, font_size, justified, true)
+}
+
+priv fn Plan.pretty(
+    mut p: Plan, mut b: LineBreaker, s: Prepared, mut w: Work, input: Input, start: LineStart, widths: LineWidths, indent: nt.base.Lu, clamp: u64
+) needs { nt.text.Shaper } {
+    let zero = nt.base.Lu.zero()
+    // `ahead` has the starts of the second line and later ones, as far as they are known.
+    let is_end = false
+    while !is_end {
+        let known = p.ahead.len()
+        let from = if known == 0 { start } else { p.ahead[known - 1] }
+        let next = line_ahead(mut b, s, mut w, input, from, widths.at(known), if known == 0 { indent } else { zero })
+        if b.multi_pass || next == from {
+            p.waits = true
+            return
+        }
+        is_end = b.last_line || known + 1 == clamp
+        if !is_end {
+            p.ahead.push(next)
+            if p.ahead.len() >= MOST_PRETTY { return }
+        }
+    }
+    p.waits = true
+    let lines = p.ahead.len() + 1
+    if lines <= 1 { return }
+    // Worth its cost only if the last line is a short word, or the two before it end with hyphens.
+    let is_short = b.position.raw < b.room.width().raw / 3 && !b.can_break_inside(s, w.inlines.looks)
+    if !is_short && lines < 3 { return }
+    let font_size = w.inlines.looks.at(b.root_look()).size
+    let justified = b.is_justified()
+    let hyphen = hyphen_penalty(widths, font_size, justified)
+    p.first_candidate(start)
+    let hyphens = 0u64
+    for i in 0..lines {
+        let next = line_ahead(mut b, s, mut w, input, if i == 0 { start } else { p.ahead[i - 1] }, widths.at(i), if i == 0 { indent } else { zero })
+        p.ends.push(next)
+        if b.is_hyphenated() && i + 3 >= lines && i + 1 < lines { hyphens += 1 }
+        if !p.add_line(mut b, s, mut w, hyphen) { return }
+    }
+    if !is_short && hyphens < 2 { return }
+    p.choose(widths, indent, lines, font_size, justified, false)
+}
+
+/// Ports SetupParameters.
+priv fn hyphen_penalty(widths: LineWidths, font_size: f32, justified: bool) -> f32 {
+    let area = px_of(nt.base.Lu.zero().max(widths.rest)) * font_size
+    if justified { area / 2.0 } else { area * 2.0 }
+}
+
+// Candidates
+
+priv fn Plan.first_candidate(mut p: Plan, from: LineStart) {
+    p.ends.clear()
+    p.candidates.clear()
+    p.candidates.push(Candidate { at: BreakAt { item: from.item, byte: from.byte, end_item: from.item, end_byte: from.byte, hyphen: false }, stay: 0.0, leave: 0.0, penalty: 0.0 })
+    p.within = false
+    p.place = 0.0
+    p.done = .None
+}
+
+/// Adds a candidate, or moves the last one if that is within a word.
+priv fn Plan.push(mut p: Plan, c: Candidate, within: bool) {
+    if p.within { p.candidates[p.candidates.len() - 1] = c } else { p.candidates.push(c) }
+    p.place = c.stay
+    p.within = within
+}
+
+/// Spaces after a word move where the next line starts, but not where this one ends.
+priv fn Plan.push_spaces(mut p: Plan, item: u32, byte: u32, stay: f32, within: bool) {
+    let last = p.candidates.len() - 1
+    p.candidates[last].at.item = item
+    p.candidates[last].at.byte = byte
+    p.candidates[last].stay = stay
+    p.place = stay
+    p.within = within
+}
+
+@inline priv fn Plan.snapped(p: Plan) -> f32 { px_of(nt.base.Lu { raw: (p.place.to_f64() * 64.0).ceil().to_i32() }) }
+
+/// Adds the candidates of the line that `b` has broken. Ports LineBreakCandidateContext::AppendLine.
+priv fn Plan.add_line(mut p: Plan, mut b: LineBreaker, s: Prepared, mut w: Work, hyphen_penalty: f32) -> bool needs { nt.text.Shaper } {
+    let count = b.pieces.len()
+    let last = count
+    while last > 0 && s.p.items[b.pieces[last - 1].item.to_u64()].kind == .OutOfFlow { last -= 1 }
+    if last > 0 { b.pieces[last - 1].can_break_after = true }
+    if p.ends.len() == 1 {
+        // The first line may not end before this.
+        p.least = (b.leading, 0)
+        for i in 0..count {
+            let piece = b.pieces[i]
+            if !piece.makes_line { continue }
+            p.least = if piece.len() == 0 { (std.num.max(p.least.0, piece.item + 1), 0) } else { (std.num.max(p.least.0, piece.item), piece.start + 1) }
+            break
+        }
+    }
+    for i in 0..count {
+        let piece = b.pieces[i]
+        if piece.width.raw < 0 || p.candidates.len() > MOST_CANDIDATES { return false }
+        let item = s.p.items[piece.item.to_u64()]
+        match item.kind {
+            .Text => p.add_text(mut b, s, mut w, i, item, hyphen_penalty)
+            .Tab | .NewLine | .BreakHint | .Ignored => {
+                let stay = p.snapped() + px_of(piece.width)
+                p.push_spaces(piece.item, piece.end, stay, !piece.can_break_after)
+                p.done = .Some(piece.end)
+            }
+            .OutOfFlow => ()
+            _ => {
+                let end = p.snapped() + px_of(piece.width)
+                let before = p.candidates[p.candidates.len() - 1]
+                let here = BreakAt { item: piece.item + 1, byte: piece.end, end_item: piece.item + 1, end_byte: piece.end, hyphen: false }
+                let c = Candidate { at: here, stay: end, leave: end, penalty: 0.0 }
+                if item.len() == 0 && item.kind != .Atomic {
+                    // Tags don't move the end of the line, like spaces.
+                    c.at.end_item = before.at.end_item
+                    c.at.end_byte = before.at.end_byte
+                    c.leave = before.leave
+                }
+                p.push(c, !piece.can_break_after)
+                p.done = .Some(piece.end)
+            }
+        }
+    }
+    true
+}
+
+/// Where byte `at` is, from the left edge of its item, as CachedPositionForOffset.
+priv fn place_of(s: Prepared, item: InlineItem, at: u32) -> f32 {
+    px_of(if item.level & 1 == 1 { s.place(at, item.end) } else { s.place(item.start, at) })
+}
+
+/// Ports LineBreaker::AppendCandidates.
+priv fn Plan.add_text(mut p: Plan, mut b: LineBreaker, s: Prepared, mut w: Work, at: u64, item: InlineItem, hyphen_penalty: f32) needs { nt.text.Shaper } {
+    let piece = b.pieces[at]
+    if item.len() == 0 {
+        let within = !piece.can_break_after && p.within
+        let stay = p.place
+        p.push_spaces(piece.item, item.end, stay, within)
+        p.done = .Some(item.end)
+        return
+    }
+    let text: view str = s.p.text
+    let rtl = item.level & 1 == 1
+    let start = piece.start
+    let end = std.num.max(piece.end, std.num.min(item.end, b.byte))
+    if p.done is .Some(done) {
+        if done >= end { return }
+        start = done
+    }
+    let origin = if rtl { p.place + place_of(s, item, start) } else { p.place - place_of(s, item, start) }
+    if p.done.is_some() && is_breakable_space(text.byte(start.to_u64())) {
+        while start < end && is_breakable_space(text.byte(start.to_u64())) { start += 1 }
+        let stay = if rtl { origin - place_of(s, item, start) } else { origin + place_of(s, item, start) }
+        let is_all = start >= end
+        p.push_spaces(piece.item, start, stay, if is_all { !piece.can_break_after } else { !b.wraps_at(w.inlines.looks, item.look) })
+        if is_all {
+            p.done = .Some(end)
+            return
+        }
+    }
+    p.done = .Some(end)
+    let wraps = b.wraps_at(w.inlines.looks, item.look)
+    b.look_back(start)
+    let look = w.inlines.looks.at(item.look)
+    while p.candidates.len() <= MOST_CANDIDATES {
+        let next = end
+        let is_break = false
+        if wraps {
+            let found = b.next_or_none(s, start + 1, end)
+            next = found.0
+            is_break = found.1
+        }
+        // The breaker may allow a break here for other reasons, such as an inline block that follows.
+        if next == end && piece.can_break_after { is_break = true }
+        let within = !is_break || next == end && !piece.can_break_after
+        let stop = next
+        let hyphen = false
+        let stay = if rtl { origin - place_of(s, item, next) } else { origin + place_of(s, item, next) }
+        let leave = stay
+        if is_break {
+            while stop > start && is_breakable_space(text.byte(stop.to_u64() - 1)) { stop -= 1 }
+            let safe = if within { stop } else { std.num.max(s.previous_safe(stop, item.start), start) }
+            leave = if rtl { origin - place_of(s, item, safe) } else { origin + place_of(s, item, safe) }
+            if safe < stop { leave += b.width_apart(s, mut w, item, safe, stop) }
+            hyphen = if stop == piece.end { b.hyphen == at } else { !within && ends_with_soft_hyphen(text, stop) }
+            if hyphen { leave += px_of(look.hyphen_width) }
+        }
+        p.push(Candidate {
+            at: BreakAt { item: piece.item, byte: next, end_item: piece.item, end_byte: stop, hyphen }
+            stay, leave, penalty: if hyphen { hyphen_penalty } else { 0.0 }
+        }, within)
+        if next >= end { break }
+        start = next
+    }
+}
+
+// Scores
+
+/// Chooses the breaks with the best score, if that takes as many lines as breaking greedily. Ports Optimize,
+/// ComputeScores and ComputeBreakPoints.
+priv fn Plan.choose(mut p: Plan, widths: LineWidths, indent: nt.base.Lu, lines: u64, font_size: f32, justified: bool, balanced: bool) {
+    let count = p.candidates.len()
+    if count < 5 || count > MOST_CANDIDATES { return }
+    let hyphen = hyphen_penalty(widths, font_size, justified)
+    let line_penalty: f32 = if justified { 0.0 } else { hyphen * 2.0 }
+    // A last line of one word costs more.
+    let i = count - 1
+    while i > 0 {
+        i -= 1
+        p.candidates[i].penalty += ORPHAN
+        if !p.candidates[i].at.hyphen { break }
+    }
+    let scores = Vec.with_capacity<Score>(count)
+    scores.push(Score { score: 0.0, prev: 0, line: 0 })
+    let active = 0u64
+    for end in 1..count {
+        let e = p.candidates[end]
+        let is_last = end == count - 1
+        let best = WORST
+        let best_prev = 0u64
+        let line = scores[active].line
+        let room = room_for(widths, line, indent)
+        let edge = e.leave - room
+        let hope: f32 = 0.0
+        for start in active..end {
+            let from = scores[start]
+            if from.line != line {
+                line = from.line
+                let now = room_for(widths, line, indent)
+                if now != room {
+                    room = now
+                    edge = e.leave - room
+                    hope = 0.0
+                }
+            }
+            if from.score + hope >= best { continue }
+            let c = p.candidates[start]
+            let delta = c.stay - edge
+            let cost: f32 = 0.0
+            let extra: f32 = 0.0
+            if (is_last || !justified) && delta < 0.0 { cost = OVERFULL }
+            else if is_last && !balanced { extra = 4.0 * c.penalty }
+            else if delta < 0.0 { cost = OVERFULL }
+            else { cost = delta * delta }
+            if delta < 0.0 { active = start + 1 } else { hope = cost }
+            let score = from.score + cost + extra
+            if score <= best {
+                best = score
+                best_prev = start
+            }
+        }
+        scores.push(Score { score: best + e.penalty + line_penalty, prev: best_prev, line: scores[best_prev].line + 1 })
+    }
+    if scores[count - 1].line != lines { return }
+    let k = count - 1
+    while k > 0 {
+        p.points.push(p.candidates[k].at)
+        k = scores[k].prev
+    }
+    p.points.reverse()
+    p.next = 0
+    p.same = 0
+    // Ports LeavesLeadingFloatsUnconsumedOrEmpty.
+    let first = p.points[0]
+    if first.item < p.least.0 || first.item == p.least.0 && first.byte < p.least.1 {
+        p.points.clear()
+        return
+    }
+    while p.same < p.points.len() && p.same < p.ends.len() && p.ends[p.same].item == p.points[p.same].item && p.ends[p.same].byte == p.points[p.same].byte {
+        p.same += 1
+    }
+}
+
+/// The width for text of a line, with the epsilon that the breaker allows.
+priv fn room_for(widths: LineWidths, line: u64, indent: nt.base.Lu) -> f32 {
+    let width = widths.at(line)
+    if line == 0 { width = width.sub(indent) }
+    px_of(nt.base.Lu { raw: nt.base.Lu.zero().max(width).raw + 1 })
+}
+
+// Bisection
+
+/// The least width that makes no more lines than `width` does. Ports AttemptParagraphBalancing.
+priv fn Plan.bisect(
+    _p: Plan, mut b: LineBreaker, s: Prepared, mut w: Work, input: Input, start: LineStart, width: nt.base.Lu, indent: nt.base.Lu, clamp: u64
+) -> Option<nt.base.Lu> needs { nt.text.Shaper } {
+    if clamp == 1 { return .None }
+    let most = MOST_BALANCED
+    let is_clamped = clamp > 0 && clamp <= MOST_BALANCED
+    if is_clamped { most = clamp } else {
+        let space = w.inlines.looks.at(b.root_look()).space_width
+        if space > 0.0 {
+            let fit = (px_of(width) / space).to_i64()
+            if fit <= 0 { return .None }
+            let chars: i64 = 0
+            for i in 0..s.p.text.len() {
+                let c = s.p.text.byte(i)
+                if c & 0xC0 != 0x80 { chars += if c >= 0xF0 { 2 } else { 1 } }
+            }
+            if (chars + fit - 1) / fit > MOST_BALANCED.to_i64() * 2 { return .None }
+        }
+    }
+    let (lines, sum, stop) = lines_within(mut b, s, mut w, input, start, width, indent, most, .None)
+    if lines <= 1 || lines > most && !is_clamped { return .None }
+    if lines > most { lines = most }
+    let upper = width
+    let lower = nt.base.Lu { raw: (sum.raw.to_f64() / lines.to_f64()).to_i64().to_i32() }
+    lower = nt.base.Lu.from_f64((px_of(lower) * 0.8).to_f64())
+    // Less than a pixel is not worth it.
+    while lower.raw + 64 < upper.raw {
+        let middle = nt.base.Lu { raw: ((upper.raw.to_i64() + lower.raw.to_i64()) / 2).to_i32() }
+        let (count, _, _) = lines_within(mut b, s, mut w, input, start, middle, indent, lines, .Some(stop))
+        if count == 0 || count > lines { lower = middle } else { upper = middle }
+    }
+    .Some(upper)
+}
+
+/// How many lines there are at `width` until the end or `stop`, or `most + 1` if more, or 0 if a line needs
+/// more than one attempt. Then the sum of their widths, and where they end.
+priv fn lines_within(
+    mut b: LineBreaker, s: Prepared, mut w: Work, input: Input, start: LineStart, width: nt.base.Lu, indent: nt.base.Lu, most: u64, stop: Option<LineStart>
+) -> (u64, nt.base.Lu, LineStart) needs { nt.text.Shaper } {
+    let from = start
+    let sum = nt.base.Lu.zero()
+    let lines = 0u64
+    while true {
+        let next = line_ahead(mut b, s, mut w, input, from, width, if lines == 0 { indent } else { nt.base.Lu.zero() })
+        if b.multi_pass || next == from { return (0, sum, from) }
+        lines += 1
+        sum = sum.add(b.position)
+        from = next
+        if b.last_line { break }
+        if stop is .Some(end) { if from.item >= end.item && from.byte >= end.byte { break } }
+        if lines >= most { return (most + 1, sum, from) }
+    }
+    (lines, sum, from)
+}

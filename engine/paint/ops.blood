@@ -31,6 +31,7 @@ pub const OP_FILL_DRRECT: u32 = 8
 /// 3 + 3n words: font, size, color, then glyph id, x, y for each glyph.
 pub const OP_GLYPHS: u32 = 9
 /// 10 words: image, source x y w h, target x y w h, sampling (0 nearest, 1 linear, 2 mipmap).
+/// The source counts the pixels of the file, after EXIF has turned them.
 pub const OP_IMAGE: u32 = 10
 /// 6 words: opacity, one of the `BLEND_` numbers, then bounds x y w h. Ends at the matching `Restore`.
 pub const OP_LAYER: u32 = 11
@@ -93,13 +94,29 @@ pub const OP_TRANSFORM_3D: u32 = 23
 /// The words of `Layer`, then filters in the order they apply, each a `FILTER_` number and its values.
 /// The bounds hold what is drawn inside, before the filters.
 pub const OP_FILTER_LAYER: u32 = 24
+/// 11 words, dashes, then a path: `SHAPE_` flags, r g b a, then for a stroke: width, cap (0 butt,
+/// 1 round, 2 square), join (0 miter, 1 round, 2 bevel), miter limit, dash offset and the number of
+/// dash lengths, which is even. For SVG. The color is as in `Gradient`. A replayer leaves out dashes
+/// too many to draw.
+pub const OP_SHAPE: u32 = 25
+
+/// Without antialiasing.
+pub const SHAPE_SHARP: u32 = 1
+pub const SHAPE_EVEN_ODD: u32 = 2
+/// Draws the line along the path, not what it holds.
+pub const SHAPE_STROKE: u32 = 4
 /// Puts what was drawn so far in the innermost layer through filters and draws it again:
 /// `backdrop-filter`. The box whose drawing they see, x y w h, a round rectangle to draw in, opacity,
 /// then filters as above. Beyond the box they see its mirror image.
 ///
 /// It is the one operation whose pixels depend on others, up to the filters' reach away. The replayer
-/// takes care of that when it draws a page in parts. 25 is taken by strokes of SVG shapes.
+/// takes care of that when it draws a page in parts.
 pub const OP_BACKDROP: u32 = 26
+
+/// 20 words: image, sampling as in `Image`, target x y w h and radii, corner x y of the first copy,
+/// px per pixel of the file across and down, room between copies across and down. An axis repeats
+/// only if one copy with its room doesn't reach over the target, as Blink's ComputeTileMode decides.
+pub const OP_IMAGE_TILES: u32 = 40
 
 /// `mix-blend-mode`, in the order of CSS Compositing.
 pub const BLEND_NORMAL: u32 = 0
@@ -149,6 +166,13 @@ pub const PATH_RECT: u32 = 5
 pub const PATH_RRECT: u32 = 6
 /// Corner, end point: a quarter of an ellipse from the current point, inside the corner.
 pub const PATH_ARC: u32 = 7
+/// Control point, end point, weight.
+pub const PATH_CONIC: u32 = 8
+/// The rest is another shape, and the whole path covers what either covers. 1 fills the next shape by
+/// the even-odd rule, 0 by the other one.
+pub const PATH_UNION: u32 = 9
+/// x y w h of an ellipse, clockwise from its rightmost point.
+pub const PATH_OVAL: u32 = 10
 
 @derive(Copy, Eq, Show)
 pub enum Cap { Butt, Round }
@@ -172,15 +196,22 @@ pub struct List {
     priv bytes: std.bytes.Bytes
     /// Whether it shows form controls whose look follows hovering, pressing and checking.
     pub has_controls: bool = false
+    /// Something drawn stays in place when the window scrolls, as `background-attachment: fixed` does.
+    pub follows_window: bool = false
 }
 
 pub fn List.new() -> List { List { bytes: std.bytes.Bytes.new() } }
 pub fn List.clear(mut l: List) {
     l.bytes.clear()
     l.has_controls = false
+    l.follows_window = false
 }
 /// Adds what `other` draws.
-pub fn List.append(mut l: List, other: List) { l.bytes.push_bytes(other.bytes.view_of()) }
+pub fn List.append(mut l: List, other: List) {
+    l.bytes.push_bytes(other.bytes.view_of())
+    l.has_controls = l.has_controls || other.has_controls
+    l.follows_window = l.follows_window || other.follows_window
+}
 pub fn List.view_of(l: List) -> [u8] { l.bytes.view_of() }
 
 priv fn head(mut l: List, op: u32, words: u32) { l.bytes.push_u32_le(op | words << 8) }
@@ -306,6 +337,17 @@ pub fn List.image(mut l: List, id: nt.base.ImageId, source: RectF, target: RectF
     put_rect(mut l, source)
     put_rect(mut l, target)
     put_word(mut l, sampling)
+}
+
+pub fn List.image_tiles(mut l: List, id: nt.base.ImageId, sampling: u32, target: RRect, first: PointF, scale: PointF, room: PointF) {
+    head(mut l, OP_IMAGE_TILES, 20)
+    put_word(mut l, id.raw)
+    put_word(mut l, sampling)
+    put_rrect(mut l, target)
+    for p in [first, scale, room] {
+        put(mut l, p.x)
+        put(mut l, p.y)
+    }
 }
 
 pub fn List.box_shadow(mut l: List, r: RRect, offset: PointF, sigma: f32, color: nt.base.Color) {
@@ -439,6 +481,52 @@ pub fn List.glyph(mut l: List, g: GlyphAt) {
     put(mut l, g.x)
     put(mut l, g.y)
 }
+
+/// The lines of a stroke in SVG.
+pub struct Pen { pub width: f32, pub cap: u32, pub join: u32, pub miter: f32, pub offset: f32, pub dashes: Vec<f32> }
+
+/// Fills a path, or draws along it with a pen. A path too long for one operation draws nothing.
+pub fn List.shape(mut l: List, path: nt.svg.Path, color: ColorF, flags: u32, pen: Option<view Pen>) {
+    let dashes: u64 = if pen is .Some(p) { p.dashes.len() } else { 0 }
+    let words = 11 + dashes + path.verbs.len() + path.coords.len()
+    if words > 0xff_ffff { return }
+    head(mut l, OP_SHAPE, words.to_u32())
+    put_word(mut l, if pen.is_some() { flags | SHAPE_STROKE } else { flags })
+    for v in [color.r, color.g, color.b, color.a] { put(mut l, v) }
+    if pen is .Some(p) {
+        put(mut l, p.width)
+        put_word(mut l, p.cap)
+        put_word(mut l, p.join)
+        put(mut l, p.miter)
+        put(mut l, p.offset)
+        put_word(mut l, dashes.to_u32())
+        for d in p.dashes { put(mut l, d) }
+    } else {
+        for _ in 0..6 { put_word(mut l, 0) }
+    }
+    put_shape(mut l, path)
+}
+
+pub fn List.clip_shape(mut l: List, path: nt.svg.Path, flags: u32) {
+    let words = 1 + path.verbs.len() + path.coords.len()
+    if words > 0xff_ffff { return }
+    head(mut l, OP_CLIP_PATH, words.to_u32())
+    put_word(mut l, flags)
+    put_shape(mut l, path)
+}
+
+/// `nt.svg` numbers its verbs as `PATH_` does.
+priv fn put_shape(mut l: List, path: nt.svg.Path) {
+    let at: u64 = 0
+    for v in path.verbs {
+        put_word(mut l, v.to_u32())
+        for _ in 0..nt.svg.COORDS[v.to_u64()] {
+            put(mut l, path.coords[at])
+            at += 1
+        }
+    }
+}
+
 
 priv fn poly_words(points: [PointF]) -> u32 { (points.len() * 3).to_u32() }
 priv fn put_poly(mut l: List, points: [PointF]) {
@@ -599,9 +687,6 @@ pub fn List.stroke_curves(mut l: List, points: [PointF], s: Stroke, color: nt.ba
 @repr(C)
 pub struct Tile { pub x: i32, pub y: i32, pub w: i32, pub h: i32, pub scale: f32 }
 
-@derive(Copy, Eq, Show)
-pub struct ImageInfo { pub id: nt.base.ImageId, pub width: u32, pub height: u32, pub frames: u32 }
-
 /// Pixels. `native/skia` answers with Skia's CPU backend, the one the reference Chromium uses.
 pub shareable service Raster {
     /// Draws the part of `list` inside `tile` into premultiplied sRGB, 4 bytes a pixel in R G B A
@@ -610,7 +695,37 @@ pub shareable service Raster {
     /// The same, but in a row of tiles `across` px wide that overlap by 2 px, as Chromium's compositor
     /// draws. Curves differ a little where tiles meet. It starts from nothing instead of `pixels`.
     fn replay_tiles(list: [u8], tile: Tile, across: u32, mut pixels: [u8], stride: u32) -> bool
-    /// Reads the size now and may decode later, on the first replay that needs it.
-    fn add_image(bytes: [u8]) -> Option<ImageInfo>
+    /// Keeps a file, in place of what had this id before, and decodes it while a list that shows it is
+    /// drawn. `orientation` is EXIF's, 1 to 8. Returns false for a file that it can't read.
+    fn put_image(id: nt.base.ImageId, bytes: [u8], orientation: u8) -> bool
+    /// Decodes the images that `tile` shows and that no other thread has begun, as far as they are kept.
+    /// Several threads at once share the work. Use [[ready_images]], which starts them.
+    fn decode_images(list: [u8], tile: Tile)
     fn drop_image(id: nt.base.ImageId)
+
+    // The bitmaps of canvas elements, which display lists draw as images. 0 is no canvas. None of
+    // these may run while a list that shows the canvas is replayed.
+
+    /// A clear bitmap, or a black one. 0 when Chromium does not allow the size.
+    fn open_canvas(width: u32, height: u32, opaque: bool) -> nt.base.ImageId
+    /// The pixels as they are now, for a pattern.
+    fn copy_canvas(canvas: nt.base.ImageId) -> nt.base.ImageId
+    fn close_canvas(canvas: nt.base.ImageId)
+    /// Runs a list of `nt.canvas`. The bitmap has the number that this returns from then on, so that a
+    /// display list differs when its pixels do. 0 for a malformed list, which changes nothing.
+    fn draw_canvas(canvas: nt.base.ImageId, list: [u8]) -> nt.base.ImageId
+    /// R G B A, not premultiplied, and clear outside of the canvas.
+    fn read_canvas(canvas: nt.base.ImageId, area: nt.base.PxRect, mut pixels: [u8]) -> bool
+    /// A PNG or JPEG file. A quality outside of 0 to 1 is the default. Empty when it fails.
+    fn encode_canvas(canvas: nt.base.ImageId, jpeg: bool, quality: f32) -> Vec<u8>
+    /// Whether a path of `nt.canvas` holds a point.
+    fn is_inside(path: [u8], even_odd: bool, x: f32, y: f32) -> bool
+    /// Whether its stroke does. `line` is width, cap, join, miter limit and dash offset.
+    fn is_on_line(path: [u8], line: [f32], dash: [f32], x: f32, y: f32) -> bool
+    /// What the glyphs of a list of `nt.canvas` cover.
+    fn ink_bounds(list: [u8]) -> RectF
+    /// A number for the upper half of a page's image ids that no open page has, or 0 when none is left.
+    fn open_page() -> u16
+    /// Drops all images of a page.
+    fn close_page(page: u16)
 }
