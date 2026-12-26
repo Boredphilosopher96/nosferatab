@@ -34,6 +34,8 @@ priv enum SvgFilter {
     Hides
     Nodes(Vec<u32>)
     Functions
+    /// Both, one after the other.
+    Passes(Vec<FilterPass>)
 }
 
 priv fn svg_filter_of(
@@ -46,12 +48,12 @@ priv fn svg_filter_of(
         if v.is_kw(nt.css.kw.NONE) { return .Nothing }
         for i in 0..part_count(v) {
             if part(v, i) is .Url(u) {
-                if part_count(v) > 1 {
-                    ledger.note(.Paint, .Visual, "svg.filter", node)
-                    return .Nothing
-                }
                 url = .Some(u.clone())
             }
+        }
+        if part_count(v) > 1 && url.is_some() {
+            let b = box ?? nt.svg.Bounds { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 }
+            return .Passes(page_filters(page, mut styles, mut w, mut ledger, [nt.css.prop.FILTER], id, node, b, SvgSpace { to_box: nt.svg.IDENTITY, ..space }))
         }
     }
     let .Some(u) = url else { return .Functions }
@@ -229,7 +231,17 @@ priv fn flood_of(styles: nt.style.Styles, id: nt.base.StyleId) -> ColorF {
 
 /// Whether the color depends on `color`, which a visited link can have another of.
 priv fn is_flood_secret(styles: nt.style.Styles, id: nt.base.StyleId) -> bool {
-    rare_value(styles, id, nt.css.prop.FLOOD_COLOR) is .Some(v) && v.is_kw(nt.css.kw.CURRENTCOLOR)
+    rare_value(styles, id, nt.css.prop.FLOOD_COLOR) is .Some(v) && is_current(v)
+}
+
+/// Whether a color is made from `currentcolor`: StyleColorTaintsOrigin.
+priv fn is_current(v: nt.css.Value) -> bool {
+    match v {
+        .Kw(k) => k.raw == nt.css.kw.CURRENTCOLOR
+        .Func { args, .. } => args.any({ a => is_current(a) })
+        .List { items, .. } => items.any({ a => is_current(a) })
+        _ => false
+    }
 }
 
 priv fn to_light(v: f32) -> f32 {
@@ -259,6 +271,7 @@ priv fn primitive(
         let made = g.node(GRAPH_FLOOD, g.source, g.source, step_area(page, styles, id, node, at, g.whole, []), false, [c.r, c.g, c.b, c.a])
         return FilterStep { secret: is_flood_secret(styles, id), ..made }
     }
+    if tag == nt.base.names.FE_IMAGE { return image_step(page, mut styles, mut w, mut ledger, node, at, mut g, step_area(page, styles, id, node, at, g.whole, [])) }
     if tag == nt.base.names.FE_TURBULENCE {
         let area = step_area(page, styles, id, node, at, g.whole, [])
         let f = number_pair(page, node, nt.base.names.BASE_FREQUENCY, 0.0)
@@ -381,9 +394,160 @@ priv fn primitive(
         }
         return FilterStep { node: g.count, linear, area, secret: a.secret }
     }
-    // Light, images and convolution pass on what they get.
-    ledger.note(.Paint, .Visual, "svg.filter", node)
+    if tag == nt.base.names.FE_DIFFUSE_LIGHTING || tag == nt.base.names.FE_SPECULAR_LIGHTING { return light_step(page, styles, id, node, at, mut g, first, linear, area) }
+    if tag == nt.base.names.FE_CONVOLVE_MATRIX { return convolution(page, node, mut g, first, linear, area) }
+    // An unknown one passes on what it gets.
     first
+}
+
+/// Nothing at all, which FilterEffect::CreateTransparentBlack makes.
+priv fn Graph.clear(mut g: Graph, area: RectF) -> FilterStep { g.node(GRAPH_FLOOD, g.source, g.source, area, false, [0.0, 0.0, 0.0, 0.0]) }
+
+/// FELighting::CreateImageFilter
+priv fn light_step(page: SvgPage, styles: nt.style.Styles, id: nt.base.StyleId, node: nt.base.NodeId, at: FilterSpace, mut g: Graph, first: FilterStep, linear: bool, area: RectF) -> FilterStep {
+    let lamp = page.doc.node(node).first
+    while !lamp.is_none() {
+        let name = page.doc.node(lamp).name
+        if page.doc.node(lamp).ns == .Svg && (name == nt.base.names.FE_DISTANT_LIGHT || name == nt.base.names.FE_POINT_LIGHT || name == nt.base.names.FE_SPOT_LIGHT) { break }
+        lamp = page.doc.node(lamp).next
+    }
+    if lamp.is_none() || id == nt.style.HIDDEN { return g.clear(area) }
+    let is_specular = page.doc.node(node).name == nt.base.names.FE_SPECULAR_LIGHTING
+    let strength = maxf(number_attr(page, node, if is_specular { nt.base.names.SPECULAR_CONSTANT } else { nt.base.names.DIFFUSE_CONSTANT }, 1.0), 0.0)
+    let v: [f32; 16] = [0.0; 16]
+    v[0] = if is_specular && strength > 0.0 { 1.0 } else { 0.0 }
+    v[2] = number_attr(page, node, nt.base.names.SURFACE_SCALE, 1.0)
+    v[3] = strength
+    v[4] = std.num.clamp(number_attr(page, node, nt.base.names.SPECULAR_EXPONENT, 1.0), 1.0, 128.0)
+    let color = ColorF { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+    let is_secret = false
+    if rare_value(styles, id, nt.css.prop.LIGHTING_COLOR) is .Some(c) {
+        color = color_in(styles, id, c) ?? color
+        is_secret = is_current(c)
+    }
+    if linear { color = ColorF { r: to_light(color.r), g: to_light(color.g), b: to_light(color.b), a: 1.0 } }
+    v[5] = color.r
+    v[6] = color.g
+    v[7] = color.b
+    let kind = page.doc.node(lamp).name
+    if kind == nt.base.names.FE_DISTANT_LIGHT {
+        let around = number_attr(page, lamp, nt.base.names.AZIMUTH, 0.0) * std.f32.PI / 180.0
+        let up = number_attr(page, lamp, nt.base.names.ELEVATION, 0.0) * std.f32.PI / 180.0
+        v[8] = std.f32.cos(around) * std.f32.cos(up)
+        v[9] = std.f32.sin(around) * std.f32.cos(up)
+        v[10] = std.f32.sin(up)
+    } else {
+        v[1] = if kind == nt.base.names.FE_SPOT_LIGHT { 2.0 } else { 1.0 }
+        let place = at.place(page, lamp, [nt.base.names.X, nt.base.names.Y, nt.base.names.Z])
+        let target = at.place(page, lamp, [nt.base.names.POINTS_AT_X, nt.base.names.POINTS_AT_Y, nt.base.names.POINTS_AT_Z])
+        for i in 0..3 {
+            v[8 + i] = place[i]
+            v[11 + i] = target[i]
+        }
+        v[14] = std.num.clamp(number_attr(page, lamp, nt.base.names.SPECULAR_EXPONENT, 1.0), 1.0, 128.0)
+        let angle = number_attr(page, lamp, nt.base.names.LIMITING_CONE_ANGLE, 0.0)
+        v[15] = if angle == 0.0 || angle > 90.0 || angle < -90.0 { 90.0 } else { angle }
+    }
+    let a = g.in_space(first, linear)
+    let made = g.node(GRAPH_LIGHT, a, g.source, area, linear, v)
+    FilterStep { secret: made.secret || is_secret, ..made }
+}
+
+/// Filter::Resolve3dPoint
+priv fn FilterSpace.place(s: FilterSpace, page: SvgPage, node: nt.base.NodeId, names: [nt.base.Atom; 3]) -> [f32; 3] {
+    let v: [f32; 3] = [number_attr(page, node, names[0], 0.0), number_attr(page, node, names[1], 0.0), number_attr(page, node, names[2], 0.0)]
+    if !s.by_box { return v }
+    let (w, h) = (s.box.x1 - s.box.x0, s.box.y1 - s.box.y0)
+    [s.box.x0 + v[0] * w, s.box.y0 + v[1] * h, v[2] * std.f32.sqrt((w * w + h * h) / 2.0)]
+}
+
+/// Skia takes no more.
+priv const MAX_WEIGHTS: u64 = 256
+
+/// FEConvolveMatrix::CreateImageFilter
+priv fn convolution(page: SvgPage, node: nt.base.NodeId, mut g: Graph, first: FilterStep, linear: bool, area: RectF) -> FilterStep {
+    let order = number_pair(page, node, nt.base.names.ORDER, 3.0)
+    if !(order[0] >= 1.0 && order[1] >= 1.0) || order[0] != order[0].floor() || order[1] != order[1].floor() { order = [3.0, 3.0] }
+    let weights = numbers(page.doc.shown(node, nt.base.names.KERNEL_MATRIX) ?? "")
+    let n = weights.len()
+    let target: [f32; 2] = [number_attr(page, node, nt.base.names.TARGET_X, (order[0] / 2.0).floor()), number_attr(page, node, nt.base.names.TARGET_Y, (order[1] / 2.0).floor())]
+    if (order[0].to_f64() * order[1].to_f64()) != n.to_f64() || n > MAX_WEIGHTS || !(target[0] >= 0.0 && target[0] < order[0] && target[1] >= 0.0 && target[1] < order[1]) {
+        return g.clear(area)
+    }
+    let divisor = number_attr(page, node, nt.base.names.DIVISOR, 0.0)
+    if divisor == 0.0 { for v in weights { divisor += v } }
+    if divisor == 0.0 { divisor = 1.0 }
+    let edge: f32 = match page.doc.shown(node, nt.base.names.EDGE_MODE) ?? "" {
+        "wrap" => 1.0
+        "none" => 3.0
+        _ => 0.0
+    }
+    let keeps_alpha = (page.doc.shown(node, nt.base.names.PRESERVE_ALPHA) ?? "") == "true"
+    let a = g.in_space(first, linear)
+    let made = g.node(GRAPH_CONVOLVE, a, g.source, area, linear, [order[0], order[1], 1.0 / divisor, number_attr(page, node, nt.base.names.BIAS, 0.0) * 255.0, target[0], target[1], edge, if keeps_alpha { 0.0 } else { 1.0 }])
+    for i in 0..n { g.words.push(tame(weights[n - 1 - i])) }
+    made
+}
+
+/// FEImage::CreateImageFilter: a file, or an element of the page.
+priv fn image_step(
+    page: SvgPage, mut styles: nt.style.Styles, mut w: SvgWork, mut ledger: nt.base.Ledger, node: nt.base.NodeId, at: FilterSpace, mut g: Graph, area: RectF
+) -> FilterStep needs { nt.text.Shaper } {
+    let address = page.doc.shown(node, nt.base.names.HREF) ?? page.doc.shown(node, nt.base.names.XLINK_HREF) ?? ""
+    let list = std.mem.replace(mut w.list, List.new())
+    let is_secret = true
+    if address.starts_with("#") {
+        if w.find(page, address) is .Some(target) && page.doc.node(target).ns == .Svg && !w.is_inside(target) && styles.of(target) != nt.style.HIDDEN {
+            let space = SvgSpace { depth: at.space.depth, ..at.space }
+            let m = nt.svg.Affine.moving(area.x.to_f64(), area.y.to_f64())
+            // ComputeViewportAdjustmentScale
+            if space.w > 0.0 && space.h > 0.0 && has_shares(page, target) { m = m.then(nt.svg.Affine { a: (area.w / space.w).to_f64(), d: (area.h / space.h).to_f64(), ..nt.svg.IDENTITY }) }
+            space.to_box = space.to_box.then(m)
+            w.list.transform(matrix_from(m))
+            // What a `foreignObject` holds goes into the list of the page, which this is not.
+            let foreign = std.mem.replace(mut w.foreign, std.Map<u32, u32>.new())
+            let copies = std.mem.replace(mut w.in_copy, false)
+            let around = std.mem.replace(mut w.drawn, SvgReach { box: .None, is_open: false })
+            w.targets.push(target)
+            draw_element(page, mut styles, mut w, mut ledger, target, space)
+            w.targets.truncate(w.targets.len() - 1)
+            w.drawn = around
+            w.in_copy = copies
+            w.foreign = move foreign
+        }
+    } else if page.images is .Some(images) && image_in(page, node) is .Some(p) {
+        if images.shown(page.doc.handle(node)) is .Some(s) { is_secret = images.get(s.row).is_foreign }
+        draw_picture(page, mut w, mut ledger, node, p, area, 2)
+    }
+    let drawn = std.mem.replace(mut w.list, move list)
+    let bytes = drawn.view_of()
+    if bytes.is_empty() { return FilterStep { secret: is_secret, ..g.clear(area) } }
+    g.start(GRAPH_LIST, g.source, g.source, area)
+    g.words.push((bytes.len() / 4).to_u32())
+    for i in 0..bytes.len() / 4 { g.words.push(bytes[4 * i].to_u32() | bytes[4 * i + 1].to_u32() << 8 | bytes[4 * i + 2].to_u32() << 16 | bytes[4 * i + 3].to_u32() << 24) }
+    FilterStep { node: g.count, linear: false, area, secret: is_secret }
+}
+
+/// HasVisibleViewportDependence: whether the place or size of something drawn is a share of the view.
+priv fn has_shares(page: SvgPage, top: nt.base.NodeId) -> bool {
+    let n = top
+    while !n.is_none() {
+        let skips = false
+        if page.doc.kind(n) == .Element {
+            let name = page.doc.node(n).name
+            skips = kind_of(name) == .Nothing && name != nt.base.names.TSPAN && name != nt.base.names.TEXT_PATH && n != top
+            if !skips {
+                for a in page.doc.attrs(n) {
+                    let is_place = a.name == nt.base.names.X || a.name == nt.base.names.Y || a.name == nt.base.names.WIDTH || a.name == nt.base.names.HEIGHT || a.name == nt.base.names.CX
+                        || a.name == nt.base.names.CY || a.name == nt.base.names.R || a.name == nt.base.names.RX || a.name == nt.base.names.RY || a.name == nt.base.names.X1
+                        || a.name == nt.base.names.X2 || a.name == nt.base.names.Y1 || a.name == nt.base.names.Y2 || a.name == nt.base.names.DX || a.name == nt.base.names.DY
+                    if is_place && page.doc.value(a).contains("%") { return true }
+                }
+            }
+        }
+        n = page.doc.next_linked(n, top, skips)
+    }
+    false
 }
 
 /// The 256 values of a transfer function, four in a word: FEComponentTransfer's GetValues.

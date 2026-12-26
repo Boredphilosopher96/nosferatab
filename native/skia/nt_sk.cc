@@ -409,17 +409,31 @@ bool path_is_sound(const uint8_t *p, size_t i, size_t n) {
 }
 enum Node : uint32_t {
   kFloodNode, kOffsetNode, kBlurNode, kShadowNode, kMatrixNode, kBlendNode, kCompositeNode, kArithmeticNode, kMergeNode, kTableNode, kMorphNode, kNoiseNode,
-  kDisplaceNode, kTileNode, kLinearNode, kSrgbNode, kNodes
+  kDisplaceNode, kTileNode, kLinearNode, kSrgbNode, kLightNode, kConvolveNode, kListNode, kNodes
 };
-constexpr uint32_t kNodeWords[kNodes] = {4, 2, 2, 8, 20, 1, 1, 4, 0, 256, 3, 7, 3, 4, 0, 0};
-bool graph_is_sound(const uint8_t *p, size_t i, size_t end) {
+constexpr uint32_t kNodeWords[kNodes] = {4, 2, 2, 8, 20, 1, 1, 4, 0, 256, 3, 7, 3, 4, 0, 0, 16, 8, 1};
+constexpr float kMostWeights = 1 << 16;
+// How many words follow the area of a node. More than there are, if it makes no sense.
+size_t node_words(const uint8_t *p, size_t i, size_t end) {
+  uint32_t kind = word(p, i);
+  if (kNodeWords[kind] > end - i - 7) return end;
+  if (kind == kListNode) return 1 + size_t(word(p, i + 7));
+  if (kind != kConvolveNode) return kNodeWords[kind];
+  float across = number(p, i + 7), down = number(p, i + 8);
+  return across >= 1 && down >= 1 && across <= kMostWeights && down <= kMostWeights ? 8 + size_t(across) * size_t(down) : end;
+}
+bool list_is_sound(const uint8_t *list, size_t words, bool &looks, int level = 0);
+bool graph_is_sound(const uint8_t *p, size_t i, size_t end, bool &looks, int level) {
   if (i == end) return false;
   for (uint32_t made = 0; i < end; made++) {
     if (end - i < 7) return false;
     uint32_t kind = word(p, i);
-    if (kind >= kNodes || word(p, i + 1) > made || word(p, i + 2) > made || kNodeWords[kind] > end - i - 7) return false;
+    if (kind >= kNodes || word(p, i + 1) > made || word(p, i + 2) > made) return false;
+    size_t n = node_words(p, i, end);
+    if (n > end - i - 7) return false;
+    if (kind == kListNode && !list_is_sound(p + (i + 8) * 4, n - 1, looks, level + 1)) return false;
     if (kind != kTableNode)
-      for (size_t k = i + 3; k < i + 7 + kNodeWords[kind]; k++)
+      for (size_t k = i + 3; k < i + 7 + (kind == kListNode ? 0 : n); k++)
         if (!std::isfinite(number(p, k))) return false;
     float v = kNodeWords[kind] ? number(p, i + 7) : 0;
     if (kind == kBlendNode && !(v >= 0 && v < float(std::size(kBlends)))) return false;
@@ -428,17 +442,20 @@ bool graph_is_sound(const uint8_t *p, size_t i, size_t end) {
       for (size_t k : {10, 12, 13})
         if (!(number(p, i + k) >= 0 && number(p, i + k) <= 65536)) return false;
     if (kind == kDisplaceNode && !(number(p, i + 8) >= 0 && number(p, i + 8) < 4 && number(p, i + 9) >= 0 && number(p, i + 9) < 4)) return false;
-    i += 7 + kNodeWords[kind];
+    if (kind == kConvolveNode)
+      for (size_t k : {11, 12})
+        if (!(number(p, i + k) >= 0 && number(p, i + k) < number(p, i + k - 4))) return false;
+    i += 7 + n;
   }
   return true;
 }
-bool filters_are_sound(const uint8_t *p, size_t i, size_t n) {
+bool filters_are_sound(const uint8_t *p, size_t i, size_t n, bool &looks, int level) {
   while (i < n) {
     uint32_t f = word(p, i++);
     if (f >= kFilters || kFilterWords[f] > n - i) return false;
     if (f == kGraph) {
       uint32_t inside = word(p, i);
-      if (inside > n - i - 1 || !graph_is_sound(p, i + 1, i + 1 + inside)) return false;
+      if (inside > n - i - 1 || !graph_is_sound(p, i + 1, i + 1 + inside, looks, level)) return false;
       i += inside;
     }
     i += kFilterWords[f];
@@ -449,7 +466,7 @@ constexpr int kMaxListDepth = 8;
 constexpr float kFarthest = 1 << 26;  // of a sheet, in px
 // Checks everything that drawing relies on, so that a bad list leaves no trace. Tells whether it has a
 // backdrop filter.
-bool list_is_sound(const uint8_t *list, size_t words, bool &looks, int level = 0) {
+bool list_is_sound(const uint8_t *list, size_t words, bool &looks, int level) {
   if (level > kMaxListDepth) return false;
   size_t depth = 0;
   for (size_t at = 0; at < words;) {
@@ -470,9 +487,9 @@ bool list_is_sound(const uint8_t *list, size_t words, bool &looks, int level = 0
       case kPlane: if ((n - kWords[op]) % 2 || (n > kWords[op] && n < kWords[op] + 6) || !(number(p, 12) > 0)) return false; depth++; break;
       case kRestore: if (!depth--) return false; break;
       case kLayer: if (word(p, 1) >= std::size(kBlends)) return false; depth++; break;
-      case kFilterLayer: if (word(p, 1) >= std::size(kBlends) || !filters_are_sound(p, 6, n)) return false; depth++; break;
+      case kFilterLayer: if (word(p, 1) >= std::size(kBlends) || !filters_are_sound(p, 6, n, looks, level)) return false; depth++; break;
       case kBackdropLayer: depth++; [[fallthrough]];
-      case kBackdrop: if (!filters_are_sound(p, 17, n)) return false; looks = true; break;
+      case kBackdrop: if (!filters_are_sound(p, 17, n, looks, level)) return false; looks = true; break;
       case kGradient: if ((n - kWords[op]) % 5 || word(p, 18) > 2 || word(p, 19) >> 8 >= std::size(kBlends) || word(p, 20) >= std::size(kSpaces) || word(p, 21) > 3) return false; break;
       case kShadowPath: if (word(p, 4) > 2 || !path_is_sound(p, 5, n)) return false; break;
       case kGlyphs: case kClipInk: case kShadowGlyphs: if ((n - kWords[op]) % 3) return false; break;
@@ -1005,6 +1022,19 @@ float node_reach(const uint8_t *p, size_t i) {
   }
 }
 
+// As cc's LightingDistantPaintFilter and its like, for the values of a node.
+sk_sp<SkImageFilter> light(const float *v, const sk_sp<SkImageFilter> &in, const SkRect &crop) {
+  SkPoint3 at = {v[8], v[9], v[10]}, target = {v[11], v[12], v[13]};
+  SkColor color = SkColor4f{v[5], v[6], v[7], 1}.toSkColor();
+  if (v[0] > 0) {
+    if (v[1] < 1) return SkImageFilters::DistantLitSpecular(at, color, v[2], v[3], v[4], in, crop);
+    if (v[1] < 2) return SkImageFilters::PointLitSpecular(at, color, v[2], v[3], v[4], in, crop);
+    return SkImageFilters::SpotLitSpecular(at, target, v[14], v[15], color, v[2], v[3], v[4], in, crop);
+  }
+  if (v[1] < 1) return SkImageFilters::DistantLitDiffuse(at, color, v[2], v[3], in, crop);
+  if (v[1] < 2) return SkImageFilters::PointLitDiffuse(at, color, v[2], v[3], in, crop);
+  return SkImageFilters::SpotLitDiffuse(at, target, v[14], v[15], color, v[2], v[3], in, crop);
+}
 // As cc's render_surface_filters.cc.
 // As Blink's fe_*.cc build cc's paint filters, which are these.
 sk_sp<SkImageFilter> graph_at(const uint8_t *p, size_t i, size_t end, const sk_sp<SkImageFilter> &source, float scale, float &left) {
@@ -1016,7 +1046,7 @@ sk_sp<SkImageFilter> graph_at(const uint8_t *p, size_t i, size_t end, const sk_s
     sk_sp<SkImageFilter> a = input(word(p, i + 1)), b = input(word(p, i + 2)), f;
     SkRect crop = rect_at(p, i + 3);
     float v[20] = {};
-    if (kind != kTableNode) memcpy(v, p + (i + 7) * 4, kNodeWords[kind] * 4);
+    if (kind != kTableNode && kind != kListNode) memcpy(v, p + (i + 7) * 4, kNodeWords[kind] * 4);
     switch (kind) {
       case kFloodNode: f = SkImageFilters::Shader(SkShaders::Color(SkColor4f{v[0], v[1], v[2], v[3]}, nullptr), crop); break;
       case kOffsetNode: f = SkImageFilters::Offset(v[0], v[1], a, crop); break;
@@ -1050,12 +1080,25 @@ sk_sp<SkImageFilter> graph_at(const uint8_t *p, size_t i, size_t end, const sk_s
         break;
       }
       case kDisplaceNode: f = SkImageFilters::DisplacementMap(SkColorChannel(int(v[1])), SkColorChannel(int(v[2])), v[0], a, b, crop); break;
+      case kLightNode: f = light(v, a, crop); break;
+      case kConvolveNode: {
+        std::vector<float> weights(size_t(v[0]) * size_t(v[1]));
+        memcpy(weights.data(), p + (i + 15) * 4, weights.size() * 4);
+        f = SkImageFilters::MatrixConvolution({int(v[0]), int(v[1])}, weights.data(), v[2], v[3], {int(v[4]), int(v[5])}, SkTileMode(std::clamp(int(v[6]), 0, 3)), v[7] > 0, a, crop);
+        break;
+      }
+      case kListNode: {
+        SkPictureRecorder recorder;
+        play(*recorder.beginRecording(crop), p + (i + 8) * 4, word(p, i + 7));
+        f = SkImageFilters::Picture(recorder.finishRecordingAsPicture(), crop);
+        break;
+      }
       case kTileNode: f = SkImageFilters::Tile(SkRect::MakeXYWH(v[0], v[1], v[2], v[3]), crop, a); break;
       default: f = colored(kind == kLinearNode ? SkColorFilters::SRGBToLinearGamma() : SkColorFilters::LinearToSRGBGamma(), a, crop); break;
     }
     // Skia answers nothing for values that it refuses, and nothing would mean what is drawn.
     made.push_back(f ? f : SkImageFilters::Empty());
-    i += 7 + kNodeWords[kind];
+    i += 7 + node_words(p, i, end);
   }
   return made.back();
 }
