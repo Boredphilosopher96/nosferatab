@@ -51,3 +51,32 @@ test('a style sheet tells of its load before a module that came with it runs', a
     return [...told, 'module']
   })).toEqual(['sheet', 'module'])
 })
+
+test('what a service worker logs stays in its context', async ({ browser, baseURL }) => {
+  const heard: string[] = []
+  for (const name of ['first', 'second']) {
+    const context = await browser.newContext({ baseURL })
+    context.on('console', (message) => heard.push(`${name} hears ${message.text()}`))
+    const page = await context.newPage()
+    const [worker] = await Promise.all([context.waitForEvent('serviceworker'), register(page)])
+    const said = context.waitForEvent('console', (message) => message.text() === `from ${name}`)
+    await worker.evaluate((text) => console.log(text), `from ${name}`)
+    await said
+    await context.close()
+  }
+  expect(heard).toEqual(['first hears from first', 'second hears from second'])
+})
+
+test('a module that is here comes before a timer', async ({ page, context }) => {
+  await context.route('**/here.js', (route) => route.fulfill({ contentType: 'text/javascript', body: '' }))
+  await page.goto('/account.html')
+  expect(await page.evaluate(async () => {
+    const told: string[] = [], url = '/here.js'
+    await import(url)
+    await new Promise<void>((done) => {
+      import(url).then(() => told.push('module'))
+      setTimeout(() => { told.push('timer'); done() }, 0)
+    })
+    return told
+  })).toEqual(['module', 'timer'])
+})
