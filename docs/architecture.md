@@ -1,7 +1,7 @@
 # Architecture
 
-Companions: [agent surface](agent-surface.md), [sign-ins and the sandbox](sign-ins.md), [performance](performance.md),
-[work packages](work-packages.md). The interfaces themselves are code: each package's contract file is
+Companions: [agent surface](agent-surface.md), [sign-ins and the sandbox](sign-ins.md), [compiled scripts](compiled-scripts.md),
+[warm starts](warm-starts.md) (a design only), [performance](performance.md), [work packages](work-packages.md). The interfaces themselves are code: each package's contract file is
 named below, and the code wins where this text lags.
 
 ## 1. The problem
@@ -253,7 +253,9 @@ page loads, and only if a page uses one. Nothing lists all font families, which 
 
 **Where does the latency of a new page go?** The front door accepts connections before anything else
 starts. V8 starts on the first lane right after. An idle lane keeps one finished blank page, globals
-included, so that opening a page finds it ready. It also collects V8's garbage then, when nobody waits.
+included, so that opening a page finds it ready. It also collects V8's garbage then, when nobody waits. The empty
+pages that V8 keeps in reserve after collections go back to the system in the same moment. While a page opens, V8
+puts off collections of the whole heap, since what a first render makes mostly stays.
 One command can carry a list of commands and answer once: a CDP client spends more time on its eleven
 round trips than the engine spends on a small page. Style sheets and scripts that several
 contexts load are parsed and compiled once: the parsed sheet is shared by all lanes, the compiled

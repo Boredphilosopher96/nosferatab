@@ -384,6 +384,7 @@ struct nt_v8_rt {
   std::deque<nt_v8_collection> collections;  // not taken yet, with times of steady_ns
   nt_v8_collection collecting = {};
   bool dropped_much = false;  // since the last nt_v8_give_back
+  bool has_pool = false;  // a collection since the last nt_v8_empty_pool
   Waiting waiting;
 };
 void nt_send_waiting(nt_v8_rt *);
@@ -409,6 +410,11 @@ inline void nt_go_on(nt_v8_rt *rt) {
 }
 
 // Entered around everything that is not already inside a host call of the right world.
+// nt_v8_code.cc. The bytes are borrowed until V8 has compiled.
+bool nt_recording();
+v8::ScriptCompiler::CachedData *nt_saved_code(const uint8_t *code, size_t len);
+void nt_count_code(const v8::ScriptCompiler::CachedData *code);
+
 struct Enter {
   v8::Isolate::Scope isolate;
   v8::HandleScope handles;

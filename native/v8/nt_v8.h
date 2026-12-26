@@ -128,6 +128,11 @@ NT_API void nt_v8_tidy(nt_v8_rt *);
  * heap much smaller since the last call. Call it when what the collection let go of is freed, and nobody
  * waits: it takes some ms. */
 NT_API void nt_v8_give_back(nt_v8_rt *);
+// Gives the empty pages that V8 holds in reserve since the last collection back to the system, on another
+// thread. The next work takes new ones, about 0.2 ms for each MB, so call it when a page is idle.
+NT_API void nt_v8_empty_pool(nt_v8_rt *);
+// Whether pages are opening documents. V8 then puts off collections of the whole heap, for 7 s at most.
+NT_API void nt_v8_set_loading(nt_v8_rt *, int32_t on);
 NT_API void nt_v8_heap_stats(nt_v8_rt *, nt_v8_heap *out);
 /* Takes the oldest garbage collection that nobody took yet. Returns 0 if there is none. */
 NT_API int32_t nt_v8_take_collection(nt_v8_rt *, nt_v8_collection *out);
@@ -190,7 +195,7 @@ NT_API void nt_v8_snapshot(nt_v8_rt *, uint32_t world, nt_v8_text *out);
  * than the one it was made with does without. */
 NT_API void nt_v8_use_snapshot(const uint8_t *data, size_t len);
 
-NT_API nt_v8_val nt_v8_run(nt_v8_rt *, uint32_t world, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len, uint32_t line); /* (js) */
+NT_API nt_v8_val nt_v8_run(nt_v8_rt *, uint32_t world, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len, uint32_t line, const uint8_t *code, size_t code_len); /* (js) */
 /* The text of an `on...` attribute as a function. The last scope is the innermost. */
 NT_API nt_v8_val nt_v8_compile_handler(nt_v8_rt *, uint32_t world, const uint8_t *name, size_t name_len, int32_t on_error, const uint8_t *body, size_t len, const uint8_t *url, size_t url_len, const nt_v8_val *scopes, size_t scope_count);
 /* A value that is no longer alive is not called, and the result is `undefined`. */
@@ -206,8 +211,36 @@ NT_API int32_t nt_v8_to_json(nt_v8_rt *, uint32_t world, nt_v8_val, nt_v8_text *
  * it when it is not 0. */
 NT_API int32_t nt_v8_get(nt_v8_rt *, uint32_t world, nt_v8_val object, const uint8_t *name, size_t len, nt_v8_arg *out, nt_v8_text *text); /* (js) */
 
+/* Bytecode from earlier runs: docs/compiled-scripts.md. `code` of nt_v8_run and nt_v8_module is what
+ * nt_v8_code_make answered for the same source, or empty. V8 compiles as ever when it doesn't fit.
+ * nt_v8_code_record and nt_v8_code_open come before the threads of pages. */
+#define NT_V8_LONG_SCRIPT 16384 /* shorter ones compile fast enough */
+/* V8's version and settings as one number. Starts V8. */
+NT_API uint32_t nt_v8_code_tag(void);
+/* Names V8's archive and the files that it was built with. */
+NT_API void nt_v8_code_build(nt_v8_text *out);
+/* From now on V8 notes which functions of long scripts run. What the runtimes noted belongs into `folder`,
+ * and an empty one ends this. */
+NT_API void nt_v8_code_record(const uint8_t *folder, size_t len);
+NT_API void nt_v8_code_recording(nt_v8_text *out);
+/* Takes over `fd`. Each entry has 80 bytes: the key of its source, SHA-256 of the code, and where in the
+ * file it is, as an offset and a size of 8 bytes each. */
+NT_API void nt_v8_code_open(int32_t fd, uint32_t tag, const uint8_t *entries, size_t len);
+/* Whether to look for the code of a script before it runs: not while the runtime still has it. */
+NT_API int32_t nt_v8_code_wanted(nt_v8_rt *, size_t len, const uint8_t *url, size_t url_len, uint32_t line, int32_t module);
+/* The size of the code for a key, or 0. */
+NT_API uint64_t nt_v8_code_find(const uint8_t *key, size_t key_len, uint8_t *sum, size_t sum_len, uint64_t *at);
+NT_API int32_t nt_v8_code_read(uint64_t at, uint8_t *out, size_t len);
+/* How often V8 took code in this process, and how often it didn't fit. */
+NT_API void nt_v8_code_counts(uint32_t *used, uint32_t *refused);
+/* The i-th long script that a recording runtime has: its source, where the functions begin that ran after
+ * the script itself, as numbers with spaces, and whether it is a module. 0 after the last one. */
+NT_API int32_t nt_v8_code_recorded(nt_v8_rt *, size_t i, nt_v8_text *source, nt_v8_text *functions, int32_t *module);
+/* Compiles a source with these functions and runs nothing. 0 when it has a syntax error. */
+NT_API int32_t nt_v8_code_make(nt_v8_rt *, const uint8_t *source, size_t len, const uint8_t *functions, size_t functions_len, int32_t module, nt_v8_text *out);
+
 /* Modules. Link every module of a graph before evaluating its root. */
-NT_API nt_v8_val nt_v8_module(nt_v8_rt *, uint32_t world, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len);
+NT_API nt_v8_val nt_v8_module(nt_v8_rt *, uint32_t world, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len, const uint8_t *code, size_t code_len);
 /* A module without imports, whose default export is the value of a JSON text. */
 NT_API nt_v8_val nt_v8_json_module(nt_v8_rt *, uint32_t world, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len);
 NT_API uint32_t nt_v8_module_requests(nt_v8_rt *, nt_v8_val module);
