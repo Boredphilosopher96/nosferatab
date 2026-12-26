@@ -110,6 +110,7 @@ seal() {
     sed 's/^/_/' "$tmp/names" > "$tmp/exports"
     "$cxx" -arch arm64 -r -nostdlib -Wl,-exported_symbols_list,"$tmp/exports" -o "$tmp/sealed.o" "$@"
     strip -S "$tmp/sealed.o"
+    droppable "$tmp/sealed.o" "$out"
   else
     ld -r --force-group-allocation --gc-sections $(sed 's/^/-u /' "$tmp/names") -o "$tmp/linked.o" --start-group "$@" --end-group
     objcopy --strip-debug --keep-global-symbols="$tmp/names" "$tmp/linked.o" "$tmp/sealed.o"
@@ -122,7 +123,7 @@ seal() {
   name=$(comm -23 "$tmp/names" "$tmp/defined")
   if [ -n "$name" ]; then echo "native/deps: not defined in $out: $name" >&2; rm -f "$out"; exit 1; fi
   # V8 functions with a std type in their signature compile here but are not in the archive.
-  name=$(nm "$out" 2>/dev/null | awk 'NF > 1 && $(NF-1) == "U" { print $NF }' | grep -E '^_*Z.*(2v8|12v8_inspector|Sk[A-Z])|^_?(hb|v8|temporal)_' || true)
+  name=$(nm "$out" 2>/dev/null | awk 'NF > 1 && $(NF-1) == "U" { print $NF }' | grep -E '^_*Z.*(2v8|12v8_inspector|Sk[A-Z])|^_?(hb|v8|temporal)_' | grep -v '^_v8_Default_embedded_blob_' || true)
   if [ -n "$name" ]; then echo "native/deps: undefined in $out: $name" >&2; rm -f "$out"; exit 1; fi
   if nm "$out" 2>/dev/null | grep -E ' [^U] _?icudt[0-9]+_dat$'; then echo "native/deps: $out has ICU's data in it" >&2; rm -f "$out"; exit 1; fi
 }
@@ -148,6 +149,13 @@ without_data() {
   local member
   member=$(ar t "$1" | grep 'icudtl_dat\.o$')
   ar d "$1" "$member"
+  ranlib "$1"
+}
+# Apple's linker drops unused functions only from objects that allow it (MH_SUBSECTIONS_VIA_SYMBOLS), and
+# an object that it joins from many allows it only if each of them did.
+droppable() { # OBJECT NAME
+  otool -hv "$1" | grep SUBSECTIONS_VIA_SYMBOLS > /dev/null ||
+    echo "native/deps: warning: the linker will keep every unused function of $(basename "$2"), as one of its parts can't be split" >&2
 }
 
 build_v8() {
@@ -156,6 +164,12 @@ build_v8() {
   gunzip -c "$(file v8-lib)" > "$tmp/libv8.a"
   icu_data "$tmp" "$native/v8/lib/libnt_icudata.a"
   without_data "$tmp/libv8.a"
+  if [ $os = macos ]; then
+    # V8's own machine code can't be split, so it stays outside the sealed object: see droppable.
+    ar p "$tmp/libv8.a" embedded.o > "$tmp/nt_v8_embedded.o"
+    ar d "$tmp/libv8.a" embedded.o
+    ranlib "$tmp/libv8.a"
+  fi
   # The archive is built with compressed pointers, and the headers must know: heaps are a third smaller.
   for src in nt_v8 nt_v8_inspector; do
     compile "$tmp" "$native/v8/$src.cc" -isystem "$inc" -DV8_COMPRESS_POINTERS -DV8_31BIT_SMIS_ON_64BIT_ARCH
@@ -166,7 +180,7 @@ build_v8() {
     "$tmp/nt_v8.o" "$tmp/nt_v8_inspector.o" "$tmp/libv8.a" "$cache/cargo/$rust_target/release/libnt_temporal.a"
   if [ $os = macos ]; then
     clang -arch arm64 -O2 -Wall -Werror -c "$native/v8/nt_v8_rust.c" -o "$tmp/nt_v8_rust.o"
-    ar rcs "$native/v8/lib/libnt_v8.a" "$tmp/nt_v8_rust.o"
+    ar rcs "$native/v8/lib/libnt_v8.a" "$tmp/nt_v8_rust.o" "$tmp/nt_v8_embedded.o"
   fi
 }
 skia_libs() { echo "$1"/*-gpu/lib/Release/*; }
