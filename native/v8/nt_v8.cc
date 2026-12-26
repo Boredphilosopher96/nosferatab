@@ -1585,6 +1585,15 @@ v8::Intercepted name_delete(Local<v8::Name> name, const v8::PropertyCallbackInfo
   info.GetReturnValue().Set(true);
   return v8::Intercepted::kYes;
 }
+// Of an object with names but no indexes, such as a Storage: 5 is a name like any other.
+template <class T>
+Local<v8::Name> digits(const v8::PropertyCallbackInfo<T> &info, uint32_t i) {
+  v8::Isolate *iso = info.GetIsolate();
+  return v8::Integer::NewFromUnsigned(iso, i)->ToString(iso->GetCurrentContext()).ToLocalChecked();
+}
+v8::Intercepted digits_get(uint32_t i, const v8::PropertyCallbackInfo<Value> &info) { return name_get(digits(info, i), info); }
+v8::Intercepted digits_set(uint32_t i, Local<Value> v, const v8::PropertyCallbackInfo<v8::Boolean> &info) { return name_set(digits(info, i), v, info); }
+v8::Intercepted digits_delete(uint32_t i, const v8::PropertyCallbackInfo<v8::Boolean> &info) { return name_delete(digits(info, i), info); }
 void name_list(const v8::PropertyCallbackInfo<v8::Array> &info) {
   World *w = world_of(info.GetIsolate()->GetCurrentContext());
   Method *m = trap_of(w, info.Data(), NT_V8_NAMED_KEYS);
@@ -2268,6 +2277,8 @@ Local<v8::FunctionTemplate> template_of(nt_v8_rt *rt, size_t iface) {
       proto->SetIntrinsicDataProperty(literal(iso, "values"), v8::kArrayProto_values);
       proto->SetIntrinsicDataProperty(literal(iso, "entries"), v8::kArrayProto_entries);
     }
+  } else if (k.traps[NT_V8_NAMED] && k.traps[NT_V8_NAMED_SET] && k.traps[NT_V8_NAMED_DELETE]) {
+    t->InstanceTemplate()->SetHandler(v8::IndexedPropertyHandlerConfiguration(digits_get, digits_set, nullptr, digits_delete, nullptr, data));
   }
   if (k.traps[NT_V8_NAMED] && k.traps[NT_V8_NAMED]->name == "override") {
     t->InstanceTemplate()->SetHandler(v8::NamedPropertyHandlerConfiguration(
