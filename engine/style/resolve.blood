@@ -9,6 +9,8 @@ pub struct Above {
     /// The nearest ancestor with a box is a flex or grid container, whose children become blocks.
     pub blockify: bool
     pub is_root: bool
+    /// It is inside of an outer `svg`, which draws all that is in it by its own zoom.
+    pub in_svg: bool = false
 }
 
 /// Whether children become block-level. Those of the old flexbox do not.
@@ -24,7 +26,8 @@ pub fn Styles.resolve_element(
     let n = doc.node(node)
     let who = Who { node, tag: if n.ns == .Html { n.name } else { nt.base.Atom.none() }, pseudo: .None }
     collect_sources(mut s.engine, .None, s.hint_of(node), s.inline_of(node))
-    compute(mut s, doc, names, mut ledger, who, above)
+    let in_svg = n.ns == .Svg && doc.node(n.parent).ns == .Svg
+    compute(mut s, doc, names, mut ledger, who, Above { in_svg, ..above })
 }
 
 @derive(Copy)
@@ -106,7 +109,7 @@ priv fn compute(
         for part in [parent.font, parent.text, parent.rare_inherited, parent.vars] { s.engine.key.push(part) }
     }
     s.engine.key.push(who.tag.raw)
-    s.engine.key.push((if above.blockify { 2u32 } else { 0 }) | (if above.is_root { 1u32 } else { 0 }) | (if s.engine.inherits { 4u32 } else { 0 }) | (if who.pseudo == .Marker { 8u32 } else { 0 }) | (if s.engine.uses_container_units { 16u32 } else { 0 }) | (if who.pseudo == .FirstLetter { 32u32 } else { 0 }))
+    s.engine.key.push((if above.blockify { 2u32 } else { 0 }) | (if above.is_root { 1u32 } else { 0 }) | (if s.engine.inherits { 4u32 } else { 0 }) | (if who.pseudo == .Marker { 8u32 } else { 0 }) | (if s.engine.uses_container_units { 16u32 } else { 0 }) | (if who.pseudo == .FirstLetter { 32u32 } else { 0 }) | (if above.in_svg { 64u32 } else { 0 }))
     for i in 0..s.engine.cascade.sources.len() {
         let x = s.engine.cascade.sources[i]
         if s.engine.blocks[x.block.to_u64()].uses_attr { uses_attr = true }
@@ -151,7 +154,7 @@ priv fn compute_new(
     env.is_root = above.is_root
     env.parent_rtl = parent.text.rtl
     let initial = Computed.initial(env)
-    if above.is_root { parent.font.size = initial.font.size }
+    parent.font.size = if above.is_root { initial.font.size } else { parent.font.plain_size }
     let c = Computed.initial(env)
     c.font = parent.font.clone()
     c.text = parent.text
@@ -165,13 +168,33 @@ priv fn compute_new(
     let start = s.engine.known.passed_on(mut s.engine.vars, from.vars)
     let vars = Substitution.new(s.engine.vars.row(start).to_owned(), s.engine.var_decls, s.engine.known, env)
     if start != from.vars { vars.whole = .Some(s.engine.vars.row(from.vars).to_owned()) }
-    if vars.is_typed() { vars.font = .Some(c.font.clone()) }
+    if vars.is_typed() {
+        // Custom properties have their lengths without the zoom.
+        let plain = c.font.clone()
+        plain.zoom = 1.0
+        vars.font = .Some(move plain)
+    }
     vars.line = c.text.line_height
     if uses_attr { for a in doc.attrs(who.node) { vars.attrs.push(nt.dom.Attr { name: a.name, value: a.value.clone() }) } }
     let row = start
     if s.engine.var_decls.len() != 0 { row = s.engine.vars.put(vars.finish(names, s.engine.known, mut s.engine.texts)) }
 
     let w = Work { c: move c, parent: move parent, vars: move vars, env, mode, rtl, initial: move initial }
+    apply_winner(mut s, names, mut ledger, who, mut w, nt.css.PropId { raw: nt.css.prop.ZOOM })
+    let zoom = if above.in_svg { 1.0 } else { zoom_within(w.parent.font.zoom, w.c.rare.get(nt.css.prop.ZOOM)) }
+    if zoom != w.parent.font.zoom {
+        let k = zoom.to_f64() / w.parent.font.zoom.to_f64()
+        w.c.grow_inherited(k, mut s.calcs)
+        w.parent.grow(k, mut s.calcs)
+        w.c.font.zoom = zoom
+    }
+    if zoom != 1.0 {
+        // What the theme draws keeps its size.
+        if auto_appearance(doc, who.node, who.tag) != .None { ledger.note(.Paint, .Visual, "zoom.control", who.node) }
+        for i in 0..5 { w.c.lines[i] = 3.0 * zoom }
+        // The width of an outline prints even without a style.
+        w.c.touched |= group_bit(.Paint)
+    }
     // Then what others depend on: the writing direction, the font and the color, in that order.
     for raw in 2..nt.css.PROP_FIRST_END {
         apply_winner(mut s, names, mut ledger, who, mut w, nt.css.PropId { raw })
@@ -180,7 +203,9 @@ priv fn compute_new(
             if w.vars.waits {
                 w.env.metrics = .Some(metrics_of(mut s.text, w.c.font))
                 s.engine.uses_metrics = true
-                w.vars.set_font(w.c.font.clone(), w.c.text.line_height, w.env)
+                let plain = w.c.font.clone()
+                plain.zoom = 1.0
+                w.vars.set_font(move plain, w.c.text.line_height, w.env)
                 row = s.engine.vars.put(w.vars.finish(names, s.engine.known, mut s.engine.texts))
             }
         }
@@ -195,6 +220,8 @@ priv fn compute_new(
 
     let (mode, rtl, place) = (w.mode, w.rtl, w.env)
     let Work { c: done, parent: item, .. } = move w
+    done.font.plain_size = done.font.size
+    done.font.size *= done.font.zoom
     finish_lines(mut done)
     if who.pseudo == .Marker { adjust_marker(mut done, item, mode) }
     finish_colors(mut done, place)
@@ -320,7 +347,7 @@ priv fn note_gap(mut ledger: nt.base.Ledger, prop: nt.css.PropId, value: nt.css.
     match prop.raw {
         nt.css.prop.CONTENT | nt.css.prop.CURSOR | nt.css.prop.POINTER_EVENTS | nt.css.prop.USER_SELECT
         | nt.css.prop.WILL_CHANGE | nt.css.prop.TOUCH_ACTION | nt.css.prop.TEXT_RENDERING | nt.css.prop.RESIZE
-        | nt.css.prop.APPEARANCE => { }
+        | nt.css.prop.APPEARANCE | nt.css.prop.ZOOM => { }
         // Lines of text read these.
         nt.css.prop.TEXT_WRAP_STYLE | nt.css.prop.TEXT_OVERFLOW | nt.css.prop.LIST_STYLE_TYPE | nt.css.prop.LIST_STYLE_POSITION
         | nt.css.prop.QUOTES | nt.css.prop.UNICODE_BIDI | nt.css.prop.FIELD_SIZING => { }
