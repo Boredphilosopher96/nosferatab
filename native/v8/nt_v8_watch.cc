@@ -32,9 +32,27 @@ void stop_here(v8::Isolate *iso, void *data) {
   Watch &w = rt->watch;
   // The script that ran too long can have ended just before.
   if (w.turn.load(std::memory_order_relaxed) != w.late || w.stopped || w.held.load(std::memory_order_relaxed)) return;
+  uint32_t ms = w.limit_ms.load(std::memory_order_relaxed);
+  char text[80];
+  snprintf(text, sizeof text, "script ran %g s without a pause and was stopped", ms / 1000.0);
   w.stopped = true;
-  nt_report_stop(rt, w.limit_ms.load(std::memory_order_relaxed));
+  nt_report_stop(rt, ms, text);
   iso->TerminateExecution();
+}
+
+void stop_full(v8::Isolate *iso, void *data) {
+  auto *rt = static_cast<nt_v8_rt *>(data);
+  if (rt->watch.stopped || !rt->watch.depth) return;
+  rt->watch.stopped = true;
+  nt_report_stop(rt, 0, "script needed more memory than a page can have and was stopped");
+  iso->TerminateExecution();
+}
+// V8 ends the process when a heap is full. It asks here first, inside a collection, where no script can
+// be stopped yet, so the heap gets an eighth more to reach the point where it can.
+size_t near_limit(void *data, size_t now, size_t first) {
+  auto *rt = static_cast<nt_v8_rt *>(data);
+  rt->iso->RequestInterrupt(stop_full, rt);
+  return std::min(now + first / 8, std::max(now, size_t(15) << 28));
 }
 
 void watch() {
@@ -76,6 +94,8 @@ std::atomic<bool> nt_watch_awake{false};
 void nt_watch_wake() { watcher().wake.notify_one(); }
 
 void nt_watch_add(nt_v8_rt *rt) {
+  rt->iso->AddNearHeapLimitCallback(near_limit, rt);
+  rt->iso->AutomaticallyRestoreInitialHeapLimit();
   Watcher &me = watcher();
   std::lock_guard<std::mutex> hold(me.lock);
   me.all.push_back(rt);

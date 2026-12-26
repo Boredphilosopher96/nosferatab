@@ -4,7 +4,7 @@ namespace nt.page
 
 /// A request whose answer has not arrived.
 @derive(Copy)
-priv struct Pending {
+struct Pending {
     id: nt.net.RequestId
     node: nt.base.NodeRef
     purpose: nt.net.Purpose
@@ -13,11 +13,13 @@ priv struct Pending {
 
 /// Who gets the answer.
 @derive(Copy, Eq)
-priv enum Goal {
+enum Goal {
     /// The caller of [[Page.request]].
     Caller
     /// The page itself, for the sheet of `node`.
     Sheet
+    /// The page itself, for an `@import` below the sheet of `node`: a row of `Page.imports`.
+    Import { row: u32 }
     /// The page itself, for the face that `nt.text.FaceRequest` numbers.
     Font { face: u32 }
     /// The page itself, for a row of its images.
@@ -45,7 +47,11 @@ pub fn Page.begin(mut p: Page, move url: nt.net.Url, bytes: [u8], charset: view 
     p.base_url = url.clone()
     p.styles.set_base(p.base_url.href())
     p.ready = .Loading
-    let parser = nt.html.Parser.new(nt.html.Options { charset: charset.to_owned(), scripting: true, is_local: url.scheme == "file" })
+    let is_xml = p.is_xml()
+    p.doc.set_xml(is_xml)
+    p.styles.keep_case(is_xml)
+    let coding = if is_xml && charset == "" { xml_encoding(bytes) } else { charset.to_owned() }
+    let parser = nt.html.Parser.new(nt.html.Options { charset: move coding, scripting: true, is_local: url.scheme == "file", is_xml })
     p.url = move url
     parser.push(bytes)
     parser.close()
@@ -54,11 +60,32 @@ pub fn Page.begin(mut p: Page, move url: nt.net.Url, bytes: [u8], charset: view 
     p.written = false
 }
 
+/// Whether the document is XML, whose names keep their case.
+pub fn Page.is_xml(p: Page) -> bool { nt.net.is_xml_type(p.mime) }
+
+/// What an XML document says about its encoding, which is UTF-8 unless its declaration names another.
+priv fn xml_encoding(bytes: [u8]) -> str {
+    let head = std.text.from_utf8_lossy(bytes[..std.num.min(bytes.len(), 200)])
+    let end = head.find("?>") ?? 0
+    let at = head.find("encoding") ?? end
+    if !head.starts_with("<?xml") || at >= end { return "utf-8" }
+    let name = ""
+    let is_open = false
+    for i in at..end {
+        let c = head.byte(i)
+        if c == '"' || c == '\'' {
+            if is_open { return name }
+            is_open = true
+        } else if is_open { name.push(head[i..i + 1]) }
+    }
+    "utf-8"
+}
+
 /// `document.open`: a parser for what scripts write from now on. Empty the document first.
 pub fn Page.begin_written(mut p: Page) {
     p.ready = .Loading
     p.doc.set_mode(.NoQuirks)
-    p.parser = .Some(nt.html.Parser.new(nt.html.Options { charset: "utf-8", scripting: true, is_local: false }))
+    p.parser = .Some(nt.html.Parser.new(nt.html.Options { charset: "utf-8", scripting: true, is_local: false, is_xml: false }))
     p.open_scripts = 0
     p.written = true
 }
@@ -156,8 +183,11 @@ priv fn settle(mut p: Page, from_parser: bool) {
         for i in 0..count { if p.doc.change(i) is .Removed { .. } { deep = true } }
     }
     let shows = false
-    for i in 0..count {
+    // One `details` that opens closes another, which adds to the log.
+    let i: u64 = 0
+    while i < p.doc.logged() {
         let c = p.doc.change(i)
+        i += 1
         apply(mut p, c, from_parser, deep)
         if !p.custom.is_empty() { react_to(mut p, c, deep) }
         if is_shown(p.doc, c) {
@@ -165,8 +195,8 @@ priv fn settle(mut p: Page, from_parser: bool) {
             shows = true
         }
     }
-    if p.observed { observe_log(mut p, count) }
-    p.doc.drop_log(count)
+    if p.observed { observe_log(mut p, i) }
+    p.doc.drop_log(i)
     if shows { p.invalidate(.Style) }
 }
 
@@ -174,7 +204,7 @@ priv fn settle(mut p: Page, from_parser: bool) {
 /// inserted, all of it is new.
 priv fn is_shown(d: nt.dom.Doc, c: nt.dom.Change) -> bool {
     let place = match c {
-        .Inserted { node } | .TextSet { node } | .AttrSet { node, .. } | .Renamed { node, .. } => node
+        .Inserted { node } | .TextSet { node } | .AttrSet { node, .. } | .Renamed { node, .. } | .StateSet { node, .. } => node
         .Removed { parent, .. } => parent
         .HandlerSet { .. } => { return false }
     }
@@ -192,7 +222,7 @@ priv fn observe_log(mut p: Page, count: u64) {
             k += 1
         }
         let change = p.doc.change(i)
-        if !(change is .HandlerSet { .. } | .Renamed { .. }) { p.mutations.push(Mutation { change, old: move before }) }
+        if !(change is .HandlerSet { .. } | .Renamed { .. }) { p.mutations.push(Mutation { change, old: move before, prev: .None }) }
     }
 }
 
@@ -208,6 +238,7 @@ priv fn apply(mut p: Page, c: nt.dom.Change, from_parser: bool, deep: bool) {
                 // Images load outside of the document too.
                 if p.doc.kind(at) == .Element {
                     image_changed(mut p, at, p.doc.node(at).parent, .None)
+                    overlay_arrived(mut p, at, is_connected)
                     if is_connected { connected(mut p, at, from_parser) }
                 }
                 if !deep { return }
@@ -224,6 +255,7 @@ priv fn apply(mut p: Page, c: nt.dom.Change, from_parser: bool, deep: bool) {
             while !at.is_none() {
                 forget_offset(mut p, at)
                 let name = p.doc.node(at).name
+                overlay_left(mut p, at)
                 if name == nt.base.names.STYLE || name == nt.base.names.LINK {
                     drop_sheet(mut p, at)
                     cancel_sheets(mut p, at)
@@ -231,12 +263,13 @@ priv fn apply(mut p: Page, c: nt.dom.Change, from_parser: bool, deep: bool) {
                 at = p.doc.next_in(at, node)
             }
         }
-        .AttrSet { node, name } => {
+        .AttrSet { node, name, .. } => {
             // Handlers work on detached elements too.
             if nt.dom.is_handler_name(name) { p.now.push(.Handler { node: p.doc.handle(node), name }) }
             let n = p.doc.node(node)
             if name == nt.base.names.SELECTED && n.name == nt.base.names.OPTION { selected_changed(mut p, node) }
             image_changed(mut p, node, n.parent, .Some(name))
+            overlay_attribute(mut p, node, name)
             canvas_changed(mut p, node, name)
             if n.kind != .Element || n.flags & nt.dom.CONNECTED == 0 { return }
             if name == nt.base.names.STYLE || name == nt.base.names.BACKGROUND { see_inline(mut p, node) }
@@ -248,7 +281,7 @@ priv fn apply(mut p: Page, c: nt.dom.Change, from_parser: bool, deep: bool) {
         }
         .HandlerSet { node, name } => { p.now.push(.Handler { node: p.doc.handle(node), name }) }
         .TextSet { node } => { refresh_parent(mut p, p.doc.node(node).parent) }
-        .Renamed { .. } => { }
+        .Renamed { .. } | .StateSet { .. } => {}
     }
 }
 
@@ -293,7 +326,7 @@ priv fn refresh_parent(mut p: Page, parent: nt.base.NodeId) {
     if n.kind == .Element && n.name == nt.base.names.STYLE && n.flags & nt.dom.CONNECTED != 0 { refresh_style(mut p, parent) }
 }
 
-priv fn attr_or_empty(p: Page, node: nt.base.NodeId, name: nt.base.Atom) -> str {
+fn attr_or_empty(p: Page, node: nt.base.NodeId, name: nt.base.Atom) -> str {
     match p.doc.attr(node, name) { .Some(v) => v.to_owned(), .None => "" }
 }
 
@@ -317,9 +350,9 @@ priv fn refresh_style(mut p: Page, node: nt.base.NodeId) {
         at = p.doc.node(at).next
     }
     let media = attr_or_empty(p, node, nt.base.names.MEDIA)
+    cancel_sheets(mut p, node)
     put_sheet(mut p, node, text, p.base_url.href(), media)
-    // Scripts wait for it, such as Playwright's `addStyleTag`.
-    p.later.push(.Dispatch { target: p.doc.handle(node), name: nt.base.names.LOAD, bubbles: false, cancelable: false })
+    sheet_ready(mut p, node)
 }
 
 priv fn put_sheet(mut p: Page, node: nt.base.NodeId, text: view str, url: view str, media: view str) {
@@ -334,10 +367,8 @@ priv fn drop_sheet(mut p: Page, node: nt.base.NodeId) {
     p.styles.drop_sheet(node)
 }
 
-priv fn note_wanted(mut p: Page) {
-    for w in p.styles.take_wanted() {
-        p.ledger.note(.Css, .Visual, match w.kind { .Import => "css.import" }, w.owner)
-    }
+fn note_wanted(mut p: Page) {
+    for w in p.styles.take_wanted() { ask_import(mut p, w) }
 }
 
 /// Requests the sheet of a `link` element when it asks for one.
@@ -425,7 +456,7 @@ priv fn ask(mut p: Page, url: view str, purpose: nt.net.Purpose, node: nt.base.N
     id
 }
 
-priv fn missing_url() -> nt.net.Url { nt.net.Url { path: "invalid", ..nt.net.Url.blank() } }
+fn missing_url() -> nt.net.Url { nt.net.Url { path: "invalid", ..nt.net.Url.blank() } }
 
 /// Sends a request in this page's name, for whoever builds one by hand.
 pub fn Page.start(mut p: Page, move ask: nt.net.Ask) -> nt.net.RequestId {
@@ -484,14 +515,18 @@ pub fn Page.leave(mut p: Page) {
 /// Gives up on the sheet that an element waits for.
 priv fn cancel_sheets(mut p: Page, node: nt.base.NodeId) {
     for x in p.pending {
-        if x.goal == .Sheet && x.node.node == node { let _ = p.net.with({ mut s => s.cancel(x.id) }) }
+        if is_for_sheet(x.goal) && x.node.node == node { let _ = p.net.with({ mut s => s.cancel(x.id) }) }
     }
-    p.pending.retain({ x => !(x.goal == .Sheet && x.node.node == node) })
+    p.pending.retain({ x => !(is_for_sheet(x.goal) && x.node.node == node) })
+    p.imports.broken.retain({ x => x != node })
 }
 
 /// Sends new requests and queues what has arrived, without waiting. Answers whether anything got
 /// further. Call it when no task is ready.
 pub fn Page.pump(mut p: Page) -> bool needs { std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper } { p.wait(0) }
+
+/// How often a page looks for answers while it waits beside other threads.
+priv const SHARED_STEP_NS: u64 = 500_000
 
 /// Like [[Page.pump]], but waits up to `wait_ns` for the network when nothing has arrived.
 pub fn Page.wait(mut p: Page, wait_ns: u64) -> bool needs { std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper } {
@@ -500,10 +535,21 @@ pub fn Page.wait(mut p: Page, wait_ns: u64) -> bool needs { std.sys.Fs, std.sys.
     let start = std.perf.now_ns()
     let owner = p.net_owner
     let moved = false
-    let news = p.net.with() { mut s =>
-        moved = s.step(if chose { 0 } else { wait_ns })
-        s.take_news(owner)
-    } ?? []
+    let left = if chose { 0 } else { wait_ns }
+    let news: Vec<nt.net.News> = []
+    while true {
+        let shared = false
+        news = p.net.with() { mut s =>
+            shared = s.is_shared()
+            moved = s.step(if shared { 0 } else { left })
+            if shared { s.call_others(owner) }
+            s.take_news(owner)
+        } ?? []
+        if !shared || moved || !news.is_empty() || left < SHARED_STEP_NS { break }
+        // Another thread needs the session, too.
+        std.sys.Clock.sleep(std.time.Duration { ns: SHARED_STEP_NS.to_i64() })
+        left -= SHARED_STEP_NS
+    }
     if news.is_empty() { return moved || chose }
     count(mut p.times.load, start)
     for n in move news {
@@ -548,25 +594,28 @@ priv fn finish(mut p: Page, id: nt.net.RequestId, move head: Option<nt.net.Head>
             p.invalidate(.Layout)
             return
         }
+        .Import { row } => {
+            import_arrived(mut p, job.node, row, if ok { move head } else { .None }, body)
+            return
+        }
         .Sheet => {}
     }
     let .Some(node) = p.doc.resolve(job.node) else { return }
     let .Some(h) = head else {
-        sheet_done(mut p, job.node, node, false)
+        sheet_failed(mut p, job.node, node)
         return
     }
     if ok {
         let media = attr_or_empty(p, node, nt.base.names.MEDIA)
         let text = css_text(mut p, body, h.charset(), node)
         put_sheet(mut p, node, text, h.url, media)
-    }
-    sheet_done(mut p, job.node, node, ok)
+        sheet_ready(mut p, node)
+    } else { sheet_failed(mut p, job.node, node) }
 }
 
-priv fn sheet_done(mut p: Page, target: nt.base.NodeRef, node: nt.base.NodeId, ok: bool) {
-    if !ok { drop_sheet(mut p, node) }
-    let name = if ok { nt.base.names.LOAD } else { nt.base.names.ERROR }
-    p.later.push(.Dispatch { target, name, bubbles: false, cancelable: false })
+priv fn sheet_failed(mut p: Page, target: nt.base.NodeRef, node: nt.base.NodeId) {
+    drop_sheet(mut p, node)
+    p.later.push(.Dispatch { target, name: nt.base.names.ERROR, bubbles: false, cancelable: false })
 }
 
 /// Whether an answer may be what it was asked for. Pictures count whatever the status, but an error page
@@ -592,7 +641,7 @@ priv fn is_usable(mut p: Page, job: Pending, h: nt.net.Head) -> bool {
 priv fn is_script_type(mime: str) -> bool { mime.ends_with("javascript") || mime.ends_with("ecmascript") || mime.starts_with("text/javascript1.") || mime == "text/jscript" || mime == "text/livescript" }
 
 /// https://drafts.csswg.org/css-syntax/#input-byte-stream, for UTF-8 and what it contains.
-priv fn css_text(mut p: Page, b: [u8], charset: str, node: nt.base.NodeId) -> str {
+fn css_text(mut p: Page, b: [u8], charset: str, node: nt.base.NodeId) -> str {
     if !charset.is_empty() && !charset.eq_ignore_ascii_case("utf-8") && !charset.eq_ignore_ascii_case("utf8") && !charset.eq_ignore_ascii_case("us-ascii") {
         p.ledger.note(.Css, .Visual, "css.encoding.$charset", node)
     }
@@ -624,10 +673,42 @@ fn request_fonts(mut p: Page) {
     }
 }
 
-/// Lays out, so that text asks for the web fonts it needs. The `load` event waits for those, so call
-/// this before it. Costs nothing on a page without `@font-face`.
+/// Asks for the web fonts that the text on the page needs. The `load` event waits for those, so call
+/// this before it, and again when they are there, as laying out can find more. Costs nothing on a page
+/// without `@font-face`.
 pub fn Page.find_fonts(mut p: Page) needs { nt.text.Shaper } {
-    if p.styles.has_font_faces() || p.styles.text.face_count() > 0 { p.bring_to(.Paint) }
+    if !p.styles.has_font_faces() && p.styles.text.face_count() == 0 { return }
+    p.expect_fonts()
+    if !p.fonts_loading() { p.bring_to(.Paint) }
+}
+
+/// Asks for web fonts by the styles of the text alone. Laying out would find these too, but with other
+/// fonts in their place, which the system must look up, and all of it would be done again.
+pub fn Page.expect_fonts(mut p: Page) needs { nt.text.Shaper } {
+    if !p.styles.has_font_faces() && p.styles.text.face_count() == 0 { return }
+    p.bring_to(.Layout)
+    if p.stale != .Layout || !p.styles.text.has_unused_faces() { return }
+    // By row of the styles' fonts.
+    let done: Vec<bool> = []
+    let n = p.doc.next_in(nt.dom.ROOT, nt.dom.ROOT)
+    while !n.is_none() {
+        if p.doc.kind(n) == .Text {
+            let id = p.styles.of(p.doc.node(n).parent)
+            // What is inside such an element has no style, but it has one itself.
+            if id != nt.style.HIDDEN && p.styles.box_of(id).display != .None {
+                let row = p.styles.style(id).font.to_u64()
+                while done.len() <= row { done.push(false) }
+                if !done[row] {
+                    let font = p.styles.font_of(id)
+                    let families = font.families.clone()
+                    let style = font.style
+                    if !p.styles.text.expect_faces(families, style, p.doc.text(n)) { done[row] = true }
+                }
+            }
+        }
+        n = p.doc.next_in(n, nt.dom.ROOT)
+    }
+    request_fonts(mut p)
 }
 
 /// Lays out and loads the web fonts that the text needs, until all are there or have failed. A
@@ -650,7 +731,7 @@ pub fn Page.fonts_loading(p: Page) -> bool {
 /// Whether a sheet that scripts must wait for is still loading.
 pub fn Page.sheets_pending(p: Page) -> bool {
     for x in p.pending {
-        if x.goal == .Sheet { return true }
+        if is_for_sheet(x.goal) { return true }
     }
     false
 }

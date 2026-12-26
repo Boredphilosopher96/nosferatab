@@ -15,11 +15,12 @@ typedef struct {
 
 // Handles are never 0. 0 means that this size can't be encoded, or this system has no encoder.
 uint64_t nt_vt_open(uint32_t width, uint32_t height, uint32_t fps);
-// `planes` as nt.capture.Planes lays them out. Returns 1 when the frame was taken, 0 when too many are
-// waiting, the sizes are wrong or the encoder is broken.
-int32_t nt_vt_submit(uint64_t h, const uint8_t *planes, size_t len, uint32_t strip_rows, uint64_t at);
-// Describes the next finished frame without taking it. Returns 0 when there is none. With `wait`, it
-// first finishes everything submitted.
+// `planes` as nt.capture.Planes lays them out. `changed` has a byte per strip, and only strips where it is
+// not 0 are read. Returns 1 when the frame was taken, 0 when too much is waiting, the sizes are wrong or
+// the encoder is broken.
+int32_t nt_vt_submit(uint64_t h, const uint8_t *planes, size_t len, const uint8_t *changed, size_t strips, uint32_t strip_rows, uint64_t at);
+// Describes the next finished frame without taking it. With `wait`, it waits for one.
+// Returns 0 when there is none, which with `wait` means that nothing is under way.
 int32_t nt_vt_next(uint64_t h, int32_t wait, nt_vt_frame *out);
 // Takes that frame. Returns 0 and keeps it when `len` is not its size.
 int32_t nt_vt_take(uint64_t h, uint8_t *out, size_t len);

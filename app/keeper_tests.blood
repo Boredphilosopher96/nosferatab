@@ -1,0 +1,190 @@
+/// Both sides of the keeper in one process, over a real socket, with a made-up server and passwords.
+namespace nosferatab
+
+/// The bodies that the server was sent, and what it will say.
+struct Wire { sent: Vec<str>, events: Vec<nt.net.Event> }
+struct WireSlot { wire: Box<Wire> }
+
+fn on_wire<R>(w: u64, f: (mut Wire) -> R from { f }) -> R {
+    match std.hot.try_box_ticket<WireSlot>(w, std.hot.box_key<WireSlot>()) {
+        .Claimed(t) => {
+            let (lease, slot) = std.hot.box_open(move t)
+            let v = slot.wire.view_of_mut()
+            let r = f(mut v[0])
+            std.hot.box_restore(move lease, move slot)
+            r
+        }
+        // Nobody holds it twice at once.
+        .Busy => on_wire(w, f)
+        .Invalid => on_wire(w, f)
+    }
+}
+
+fn wire() -> u64 { std.hot.box_new(WireSlot { wire: Box.new(Wire { sent: [], events: [] }) }) }
+
+/// Repeats what it is sent, in a header and in the body.
+layer Echo(w: u64): nt.net.Fetcher {
+    fn start(move request: nt.net.Request) {
+        on_wire(w) { mut s =>
+            let id = request.id
+            let text = std.text.from_utf8_lossy(request.body)
+            s.events.push(.Response { id, status: 200, reason: "OK", http: 11, remote: "127.0.0.1:1", headers: [nt.net.Header { name: "X-Echo", value: text.clone() }], size: 0, timing: nt.net.Timing.none() })
+            s.events.push(.Data { id, bytes: request.body.clone() })
+            s.events.push(.Finished { id, timing: nt.net.Timing.none(), received: request.body.len() })
+            s.sent.push(text)
+        }
+    }
+    fn send(id: nt.net.RequestId, bytes: [u8]) { let _ = (id, bytes.len()) }
+    fn token() -> (u64, u32) { (0, 0) }
+    fn cancel(id: nt.net.RequestId) { let _ = id }
+    fn poll(wait_ns: u64, mut out: Vec<nt.net.Event>) {
+        let _ = wait_ns
+        on_wire(w) { mut s => for e in move std.mem.take(mut s.events) { out.push(move e) } }
+    }
+}
+
+const PASSWORD: str = "correct horse battery"
+
+fn vault_of_tests() -> nt.vault.Vault fails { nt.vault.BadSecret } {
+    let v = nt.vault.Vault.new()
+    v.add(nt.vault.Secret { name: "okta", origins: ["https://login.example"], user: "sam@example.com", password: PASSWORD, code_key: "", path: "", made: 0.0 })?
+    v
+}
+
+fn post(id: u32, move url: str, body: str) -> nt.net.Request {
+    nt.net.Request { id: nt.net.RequestId { raw: id }, url, method: "POST", headers: [nt.net.Header { name: "Content-Type", value: "application/x-www-form-urlencoded" }], body: std.bytes.of_str(body), any_certificate: false, stream: false }
+}
+
+fn question(id: u32, q: nt.vault.Question) -> nt.net.Request {
+    nt.net.Request { id: nt.net.RequestId { raw: id }, url: KEEPER_URL, method: "ASK", headers: [], body: std.bytes.of_str(std.json.encode(q)), any_certificate: false, stream: false }
+}
+
+/// Status and body of an answer, or the reason and detail of a failure.
+fn read_answer(events: [nt.net.Event], id: u32) -> str {
+    let out = ""
+    for e in events {
+        match e {
+            .Response { id: r, status, headers, .. } => if r.raw == id {
+                out.push("$status ")
+                for h in headers { out.push("${h.name}=${h.value} ") }
+            }
+            .Data { id: r, bytes } => if r.raw == id { out.push(std.text.from_utf8_lossy(bytes)) }
+            .Sent { .. } | .Finished { .. } => {}
+            .Failed { id: r, reason, detail } => if r.raw == id { out.push("$reason $detail") }
+        }
+    }
+    out
+}
+
+fn from_page(k: KeptRef, w: u64, move r: nt.net.Request) needs { nt.guard.Native } {
+    provide { Echo(w) } { provide { WithKeeper(k, 0, -1) } { nt.net.Fetcher.start(move r) } }
+}
+
+fn at_keeper(mut k: Keeping, w: u64) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.guard.Native } fails { nt.guard.HungUp } {
+    // The first turn sends, and the second takes the answer that is here at once.
+    provide { Echo(w) } {
+        k.turn()?
+        k.turn()?
+    }
+}
+
+fn polled(k: KeptRef, w: u64, id: u32) -> str needs { nt.guard.Native } {
+    let events: Vec<nt.net.Event> = []
+    provide { Echo(w) } { provide { WithKeeper(k, 0, -1) } { nt.net.Fetcher.poll(0, mut events) } }
+    read_answer(events, id)
+}
+
+test "a password goes to its server and never to the pages" {
+    provide { std.sys.Host, nt.guard.Native } {
+        let dir = std.r#test.TempDir.with_prefix("nt-keeper")?
+        defer dir.close_quiet()
+        let (near, far) = nt.guard.Line.pair()?
+        defer far.close()
+        let pages = wire()
+        let outside = wire()
+        let page = KeptRef.open(near)
+        defer page.close()
+        let keeping = Keeping.new(far, nt.vault.Keeper.new(vault_of_tests()?, ["okta"])?, dir.path())
+
+        from_page(page, pages, question(1, .Issue { secret: "okta", part: .Password, origin: "https://login.example", room: 100 }))
+        at_keeper(mut keeping, outside)?
+        let reply: nt.vault.Reply = std.json.decode<nt.vault.Reply>(polled(page, pages, 1)[4..])?
+        let .Issued { text, origins } = reply else { fail std.NotFound { } }
+        assert(origins == ["https://login.example"])
+
+        // Elsewhere it is only text, and goes the usual way.
+        from_page(page, pages, post(2, "https://evil.example/", "p=$text"))
+        assert(on_wire(pages, { mut s => s.sent[0].clone() }) == "p=$text")
+
+        from_page(page, pages, post(3, "https://login.example/in", "u=sam&p=$text"))
+        at_keeper(mut keeping, outside)?
+        assert(on_wire(pages, { mut s => s.sent.len() }) == 1)
+        assert(on_wire(outside, { mut s => s.sent[0].clone() }) == "u=sam&p=correct+horse+battery")
+        let events = polled(page, pages, 3)
+        assert(events == "200 X-Echo=u=sam&p=$text u=sam&p=$text")
+
+        from_page(page, pages, nt.net.Request { method: "GET", ..post(4, "https://login.example/in?p=$text", "") })
+        at_keeper(mut keeping, outside)?
+        assert(polled(page, pages, 4) == "net::ERR_BLOCKED_BY_CLIENT a GET request can't carry a password")
+
+        let uses = read_uses(dir.path())
+        assert(uses.map({ u => "${u.what} ${u.place}" }) == ["password filled https://login.example", "sent https://login.example/in"])
+    }
+}
+
+test "without its keeper a browser goes on, and says what is missing" {
+    provide { nt.guard.Native } {
+        let (near, far) = nt.guard.Line.pair()?
+        let pages = wire()
+        let page = KeptRef.open(near)
+        defer page.close()
+        from_page(page, pages, question(1, .List))
+        let said = std.bytes.Bytes.new()
+        nt.vault.frame(nt.vault.KeeperWord.Closed { refusal: nt.vault.Refusal { code: "no_vault", message: "nothing is stored yet", hint: "" } }, [], mut said)
+        far.send_all(said)?
+        far.close()
+        assert(polled(page, pages, 1).contains("nothing is stored yet"))
+        // Later questions get the same answer, and other requests still go out.
+        from_page(page, pages, question(2, .List))
+        assert(polled(page, pages, 2).contains("no_vault"))
+        from_page(page, pages, post(3, "https://login.example/", "a=b"))
+        assert(polled(page, pages, 3).starts_with("200 "))
+    }
+}
+
+test "contexts of one browser ask the keeper under the same number and get their own answers" {
+    provide { std.sys.Host, std.os.Libc, nt.guard.Native } {
+        let dir = std.r#test.TempDir.with_prefix("nt-contexts")?
+        defer dir.close_quiet()
+        let (near, far) = nt.guard.Line.pair()?
+        defer far.close()
+        let w = wire()
+        let k = KeptRef.open(near)
+        defer k.close()
+        let keeping = Keeping.new(far, nt.vault.Keeper.new(vault_of_tests()?, ["okta"])?, dir.path())
+        ask_by(k, 1, w, .List)
+        ask_by(k, 2, w, .Issue { secret: "okta", part: .User, origin: "https://login.example", room: 100 })
+        ask_by(k, 3, w, .List)
+        k.leave(3)
+        provide { Echo(w) } {
+            keeping.turn()?
+            keeping.turn()?
+        }
+        let first = polled_by(k, 1, w)
+        assert first.contains("https://login.example") && !first.contains("Issued")
+        // The first look brought the other's answer along.
+        assert k.has_news()
+        assert polled_by(k, 2, w).contains("sam@example.com")
+        assert !k.has_news() && polled_by(k, 3, w) == ""
+    }
+}
+
+fn ask_by(k: KeptRef, client: u32, w: u64, q: nt.vault.Question) needs { nt.guard.Native } {
+    provide { Echo(w) } { provide { WithKeeper(k, client, -1) } { nt.net.Fetcher.start(question(1, q)) } }
+}
+
+fn polled_by(k: KeptRef, client: u32, w: u64) -> str needs { nt.guard.Native } {
+    let events: Vec<nt.net.Event> = []
+    provide { Echo(w) } { provide { WithKeeper(k, client, -1) } { nt.net.Fetcher.poll(0, mut events) } }
+    read_answer(events, 1)
+}

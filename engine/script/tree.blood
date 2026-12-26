@@ -42,14 +42,23 @@ pub fn can_insert(p: nt.page.Page, parent: nt.base.NodeId, child: nt.base.NodeId
         Js.throw_dom("HierarchyRequestError", "Nodes of type '${node_name(p, child)}' may not be inserted inside nodes of type '${node_name(p, parent)}'.")
         return false
     }
-    if host.kind == .Document { return can_insert_in_document(p, child, replaced) }
+    if host.kind == .Document { return can_insert_in_document(p, parent, child, before, replaced, false) }
     true
 }
 
-/// A document holds one element, and no text.
-priv fn can_insert_in_document(p: nt.page.Page, child: nt.base.NodeId, replaced: nt.base.NodeId) -> bool needs { Js } {
+/// For `replaceChildren`, which takes all children out first.
+pub fn can_insert_all(p: nt.page.Page, parent: nt.base.NodeId, child: nt.base.NodeId) -> bool needs { Js } {
+    let none = nt.base.NodeId.none()
+    if p.doc.kind(parent) != .Document || p.doc.kind(child) is .Document | .ShadowRoot { return can_insert(p, parent, child, none, none) }
+    can_insert_in_document(p, parent, child, none, none, true)
+}
+
+/// A document holds one element, no text, and its doctype before the element. `replaced` goes away, and
+/// so does everything if `empties`. After Blink's Document::CanAcceptChild.
+priv fn can_insert_in_document(p: nt.page.Page, parent: nt.base.NodeId, child: nt.base.NodeId, before: nt.base.NodeId, replaced: nt.base.NodeId, empties: bool) -> bool needs { Js } {
     let incoming: u64 = 0
     let has_text = false
+    let is_doctype = p.doc.kind(child) == .Doctype
     if p.doc.kind(child) == .Fragment {
         let at = p.doc.node(child).first
         while !at.is_none() {
@@ -65,14 +74,35 @@ priv fn can_insert_in_document(p: nt.page.Page, child: nt.base.NodeId, replaced:
         Js.throw_dom("HierarchyRequestError", "Nodes of type '#text' may not be inserted inside nodes of type '#document'.")
         return false
     }
-    if incoming == 0 { return true }
-    let at = p.doc.node(nt.dom.ROOT).first
+    let is_element = incoming > 0
+    if !is_element && !is_doctype { return true }
+    let is_past = false
+    let has_doctype = false
+    let is_misplaced = false
+    let at = if empties { nt.base.NodeId.none() } else { p.doc.node(parent).first }
     while !at.is_none() {
-        if p.doc.kind(at) == .Element && at != replaced && at != child { incoming += 1 }
+        if at == before { is_past = true }
+        // Its old place counts for nothing, since it leaves it.
+        if at != replaced && at != child {
+            match p.doc.kind(at) {
+                .Element => {
+                    if is_element { incoming += 1 } else if !is_past { is_misplaced = true }
+                }
+                .Doctype => {
+                    has_doctype = true
+                    if is_element && is_past { is_misplaced = true }
+                }
+                _ => {}
+            }
+        }
         at = p.doc.node(at).next
     }
-    if incoming > 1 {
-        Js.throw_dom("HierarchyRequestError", "Only one element on document allowed.")
+    if is_element && incoming > 1 || is_doctype && has_doctype {
+        Js.throw_dom("HierarchyRequestError", if is_doctype { "Only one doctype on document allowed." } else { "Only one element on document allowed." })
+        return false
+    }
+    if is_misplaced {
+        Js.throw_dom("HierarchyRequestError", if is_doctype { "Can't insert a doctype after the root element." } else { "Can't insert an element before a doctype." })
         return false
     }
     true
@@ -123,10 +153,32 @@ pub fn tree_returned(mut p: nt.page.Page, h: Host, r: nt.base.NodeRef) needs { J
     Js.tree_joined(.Some(h.group), p.doc.handle(n), p.doc.handle(nt.dom.ROOT), interface_of(p, nt.dom.ROOT))
 }
 
+/// Whether scripts have a node below the fragment `top`.
+priv fn has_wrapper_below(p: nt.page.Page, top: nt.base.NodeId) -> bool {
+    // The root of a tree has a wrapper if any of its nodes does.
+    if p.doc.node(p.doc.group_root(top)).flags & nt.dom.WRAPPED == 0 { return false }
+    let at = p.doc.next_linked(top, top, true)
+    while !at.is_none() {
+        if p.doc.node(at).flags & nt.dom.WRAPPED != 0 { return true }
+        at = p.doc.next_linked(at, top, true)
+    }
+    false
+}
+
 /// Moves a node, or a fragment's children, in front of `before`. Check with [[can_insert]] first.
 pub fn place(mut p: nt.page.Page, parent: nt.base.NodeId, child: nt.base.NodeId, before: nt.base.NodeId) needs { Js } {
     if p.doc.kind(child) != .Fragment {
         place_one(mut p, parent, child, before)
+        return
+    }
+    if !has_wrapper_below(p, child) {
+        let first = p.doc.node(child).first
+        if (try p.doc.insert_children(parent, child, before)).is_err() { return }
+        let at = first
+        while at != before && !at.is_none() {
+            if p.doc.is_html(at, nt.base.names.OPTION) { p.option_inserted(at) }
+            at = p.doc.node(at).next
+        }
         return
     }
     while !p.doc.node(child).first.is_none() {
@@ -190,8 +242,14 @@ priv fn has_node(all: [nt.base.NodeId], n: nt.base.NodeId) -> bool {
 
 /// Checks all of `nodes`, then puts them in front of `before`.
 pub fn place_all(mut p: nt.page.Page, parent: nt.base.NodeId, nodes: [nt.base.NodeId], before: nt.base.NodeId, replaced: nt.base.NodeId) -> bool needs { Js } {
+    let elements: u64 = 0
     for n in nodes {
         if !can_insert(p, parent, n, before, replaced) { return false }
+        if p.doc.kind(n) == .Element { elements += 1 }
+    }
+    if elements > 1 && p.doc.kind(parent) == .Document {
+        Js.throw_dom("HierarchyRequestError", "Only one element on document allowed.")
+        return false
     }
     let at = before
     // A node that moves can't mark the place. Its next sibling that stays can.
@@ -205,73 +263,45 @@ priv const MAX_TEMPLATES: u32 = 256
 
 /// A copy without its place in the tree. None when the document is full.
 pub fn clone_tree(mut p: nt.page.Page, top: nt.base.NodeId, deep: bool) -> nt.base.NodeId {
-    clone_nested(mut p, top, deep, 0)
+    clone_below(mut p, top, nt.base.NodeId.none(), deep, 0)
 }
 
-priv fn clone_contents(mut p: nt.page.Page, from: nt.base.NodeId, to: nt.base.NodeId, depth: u32) -> bool {
-    let inner = p.doc.contents(from)
-    if inner.is_none() { return true }
-    if depth >= MAX_TEMPLATES { return false }
-    let into = p.doc.contents(to)
-    let at = p.doc.node(inner).first
-    while !at.is_none() {
-        let copy = clone_nested(mut p, at, true, depth + 1)
-        if copy.is_none() || (try p.doc.append(into, copy)).is_err() { return false }
-        at = p.doc.node(at).next
-    }
-    true
-}
-
-priv fn clone_nested(mut p: nt.page.Page, top: nt.base.NodeId, deep: bool, depth: u32) -> nt.base.NodeId {
-    let made = clone_one(mut p, top)
+/// Copies `top`, and with `deep` what is below it, as the last child of `into` if that isn't none.
+priv fn clone_below(mut p: nt.page.Page, top: nt.base.NodeId, into: nt.base.NodeId, deep: bool, depth: u32) -> nt.base.NodeId {
+    let made = clone_one(mut p, top, into, deep, depth)
     if made.is_none() || !deep { return made }
-    if !clone_contents(mut p, top, made, depth) { return nt.base.NodeId.none() }
     let from = p.doc.next_in(top, top)
     let last_from = top
     let last_made = made
     while !from.is_none() {
-        let copy = clone_one(mut p, from)
-        if copy.is_none() { return copy }
-        if !clone_contents(mut p, from, copy, depth) { return nt.base.NodeId.none() }
         // Climb on both sides until the copy's parent is found.
         let parent = p.doc.node(from).parent
         while last_from != parent {
             last_from = p.doc.node(last_from).parent
             last_made = p.doc.node(last_made).parent
         }
-        if (try p.doc.append(last_made, copy)).is_err() { return nt.base.NodeId.none() }
+        last_made = clone_one(mut p, from, last_made, true, depth)
+        if last_made.is_none() { return last_made }
         last_from = from
-        last_made = copy
         from = p.doc.next_in(from, top)
     }
     made
 }
 
-priv fn clone_one(mut p: nt.page.Page, n: nt.base.NodeId) -> nt.base.NodeId {
-    let node = p.doc.node(n)
+priv fn clone_one(mut p: nt.page.Page, n: nt.base.NodeId, into: nt.base.NodeId, deep: bool, depth: u32) -> nt.base.NodeId {
     let none = nt.base.NodeId.none()
-    match node.kind {
-        .Element => {
-            let attrs = [nt.dom.Attr { name: a.name, value: a.value.clone() } for a in p.doc.attrs(n)]
-            let made = p.doc.create_element_with(mut p.names, node.name, node.ns, move attrs) ?? none
-            if !made.is_none() { p.copy_control(n, made) }
-            made
-        }
-        .Doctype => {
-            let public_id = p.doc.public_id(n).to_owned()
-            let system_id = p.doc.system_id(n).to_owned()
-            p.doc.create_doctype(node.name, move public_id, move system_id) ?? none
-        }
-        .Instruction => {
-            let data = p.doc.text(n).to_owned()
-            p.doc.create_instruction(node.name, move data) ?? none
-        }
-        .Text | .Comment => {
-            let text = p.doc.text(n).to_owned()
-            p.doc.create_text(node.kind, move text) ?? none
-        }
-        _ => p.doc.create_plain(node.kind, node.name) ?? none
+    let made = p.doc.copy_node(n, into) ?? none
+    if made.is_none() || p.doc.kind(n) != .Element { return made }
+    p.copy_control(n, made)
+    let inner = p.doc.contents(n)
+    if !deep || inner.is_none() { return made }
+    if depth >= MAX_TEMPLATES { return none }
+    let at = p.doc.node(inner).first
+    while !at.is_none() {
+        if clone_below(mut p, at, p.doc.contents(made), true, depth + 1).is_none() { return none }
+        at = p.doc.node(at).next
     }
+    made
 }
 
 /// The text of every text node below `top`, in order.

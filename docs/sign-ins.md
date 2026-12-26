@@ -70,9 +70,14 @@ A redirect is a new request and passes the same test, so a `307` to another site
 ### What does this cost?
 
 A second process, and only when someone asked for secrets or a stored profile. It is the same executable
-started as `nosferatab keeper` with pipes for input and output. Everyone else starts exactly as before. A
+started as `nosferatab keeper` with a socket between the two. Everyone else starts exactly as before. A
 sign-in needs one more connection than usual. The targets are at most 2 MB and no time that anyone waits
-for, because it starts beside V8. Section 8 holds the measurements once we have them.
+for, because it starts beside V8. On a Linux cloud machine the keeper has 1.3 MB of its own memory, and answers its first
+question 4 ms after it was started.
+
+The socket is for one thread. So a browser with secrets runs all its contexts in one lane, one after the other,
+while others use every fast core. When someone signs in as many users at once and that is too slow, each lane
+gets a socket of its own: contexts never change their lane, so nothing else would have to be shared.
 
 ### Where the idea ends
 
@@ -94,7 +99,7 @@ for, because it starts beside V8. Section 8 holds the measurements once we have 
 ```text
 $ nosferatab vault add okta --origin https://acme.okta.com --user sam@acme.test
 Password for okta (not shown):
-One-time code key, or Enter for none (not shown):
+Key for one-time codes, or Enter for none (not shown):
 Saved. Agents can use it as "okta" on https://acme.okta.com only.
 ```
 
@@ -127,6 +132,37 @@ this protects from other users only.
 
 `nosferatab mcp --secrets okta,github`. Without the flag there is no keeper and no secret. The person who
 registers the server decides, in one place, and it costs the agent no context.
+
+### When is the person asked?
+
+`--secrets` says yes in advance, and an agent with a shell can write that flag itself. So the keeper asks too, with
+Touch ID or the Mac's password. This is a plan, not built yet:
+
+| The secret is for | Asked by default | Why |
+|---|---|---|
+| Loopback origins only | Never | Test accounts on the person's own machine, and tests must run with nobody there |
+| Anything else | At the first password that a browser session sends to an origin | One question for one sign-in, at the moment that it says something: "Sign in to acme.okta.com with okta?" |
+| Anything, stored with `--ask always` | Each time it is sent | For accounts that can do harm |
+
+- The keeper asks when the password is about to leave, not when a field is filled, so the question names the real address.
+- The rule is sealed in the vault. Making it weaker asks as well.
+- If nobody answers within a minute, the agent gets `needs_person` and can go on with other work.
+- Asking at every use by default would teach people to say yes without reading.
+- It doesn't limit what an agent does once it is signed in.
+
+**This only holds if nobody can go around our program.** Another program that wants the key gets the Keychain's prompt.
+But our builds are signed without the hardened runtime, so a shell could load a library into ours
+(`DYLD_INSERT_LIBRARIES`) and read the key as if it were us. Builds for real passwords need the hardened runtime, with
+the exception for V8's compiler, and that has to be measured and tested on a Mac.
+
+### Can one signature stop the prompt after each build?
+
+A certificate that we make ourselves probably can't. The Keychain checks two things, and
+[both must hold](https://developer.apple.com/forums/thread/845980): the entry's access list, which would accept a
+stable certificate, and its partition list. Someone whose builds had such a certificate
+[found a new hash of the program in that second list after each upgrade](https://developer.apple.com/forums/thread/98484),
+and was asked again. That is one old report, not Apple's word. A signature with a team from Apple should be stable in both. A free
+Apple ID in Xcode may be enough for one's own builds. Both are to be tried on a Mac with a made-up password before we rely on them.
 
 ## 4. SSO: one password, many sites
 
@@ -186,7 +222,7 @@ machine code in our process. What does it reach?
 
 | It wants | Without a sandbox | With it |
 |---|---|---|
-| Passwords | Nothing. They are in the keeper | The same |
+| Passwords | Not in its own memory, but it can open the vault as the keeper does: same user, and to the Keychain the same program | No |
 | `~/.ssh`, `~/.aws`, browser profiles, other projects | Yes | No |
 | To start programs, or to stay after a restart | Yes | No |
 | The Keychain, other apps, screen, microphone | It can ask macOS | No |
@@ -199,12 +235,46 @@ is permanent, inherited, and costs no extra process or memory worth naming. The 
 some system parts must work inside: fonts, the certificate service, VideoToolbox. So the order is: start the keeper, close the
 door, then load anything of a page.
 
-- **Reading**: system files, fonts, the working folder and the folders of opened files. Everything else in the home folder is closed.
+- **Reading**: system files, fonts, the working folder, temporary folders, the folder of the page given to
+  `capture`, and what the person adds with `--files DIR`. Everything else in the home folder is closed. A browser that was started
+  in the home folder or above it gets nothing of it, or `~/.ssh` would come along.
+- **Writing**: in those folders only names that end in `.png`, `.jpg` or `.mp4`, and JSON too in `--out`. Otherwise a page that took
+  over the process could write a git hook or change a project's code, and run later without any sandbox.
+- **Closed in any case**: our own data folder, the Keychain's service and starting programs. After entering, the process asks the
+  system whether programs and the Keychain are really closed, and refuses to load anything if not.
+- `--no-sandbox` turns it off for one run, and doesn't go together with `--secrets`. The rules are in `native/guard/sandbox.blood`,
+  and `tools/check-sandbox.py` checks them from outside.
 - `compare --reference chromium` starts a program, so it runs without the sandbox and says so.
 - **Two ways it could fail to hold**, which tests must cover: a system service that does work on our behalf, and a descriptor that was open before the door closed.
-- If it costs more than 1 ms of the 17.5 ms start, we look for a cheaper way before we ship it, such as entering it beside V8's start.
+- `capture` gets it too. It runs a page's scripts and decoders like the server does, so a hostile page could take over
+  either. `--no-sandbox` is there for pages of one's own.
+- A process that was started inside another sandbox can't enter a second one. It says so and loads nothing without `--no-sandbox`.
 
-The keeper gets a stricter one: its own folder, the Keychain and the network, and nothing else. It runs no
+### How does it cost less than a millisecond?
+
+macOS starts an interpreter to translate the rules, and that took 6 to 8 ms of each start on an M1 Max, more than a third
+of what a blank page takes. The first idea was a thread that translates while V8 starts. It hid some of the time where a
+core was free, and none on a busy machine, which is where agents run.
+
+The question behind it: what of this work is the same every time? The rules, once the folders of the run are taken out of
+them. So there are two parts now:
+
+1. **Rules without folders, translated once.** The result is a file in our own folder, named by a hash of the rules and of
+   the build of macOS, so an update of either makes a new one. Chromium passes translated rules between its processes in
+   the same way (`sandbox/mac/seatbelt.cc`).
+2. **Folders as grants.** Before the door closes, the process gets a token for each folder of this run (`sandbox_extension_issue_file`).
+   Inside, it hands them in, and the rules say what a grant of that kind opens.
+
+Keeping a result always asks for two answers. *Who could change it?* Nobody from inside: the folder is closed to pages, also
+when they may read the folder around it. Another program of the same user could, but it could change our program as well.
+*What if it is wrong?* The file carries a hash of its content. If that doesn't fit, or macOS refuses it, the rules are translated again.
+There is no way around the sandbox: when that fails too, nothing is loaded.
+
+**So the keeper alone is not enough.** It keeps passwords from scripts, from the agent and out of the page's
+memory. Against machine code in the page's process it only holds together with the sandbox, which has to close
+the data folder and the Keychain. Until the sandbox is built, store only made-up passwords.
+
+The keeper gets a stricter one, which it enters after it has read the vault: its own folder and the network, and nothing else. It runs no
 page code and decodes no images. It turns off core dumps and refuses debuggers.
 
 ## 7. What this does not protect from
@@ -214,6 +284,8 @@ Said plainly, so that nobody relies on it:
 - **A program that runs as you**, with your rights, can replace `nosferatab` itself, or listen on `localhost` in place of
   your test server. An agent with a shell is such a program. The Keychain makes reading the vault visible, not impossible. Give
   loopback origins only passwords made for tests.
+- **An agent with a shell** can also start `nosferatab` with any stored secret and sign in with it. `--secrets`
+  limits an agent that has only the tools.
 - **The site itself**, and whoever controls its server.
 - **An agent that is signed in** acts as that user, and can read and send whatever the user can.
 - **`--in-page` secrets**, as section 2 says.
@@ -224,21 +296,23 @@ Said plainly, so that nobody relies on it:
 | Part | Where | Job |
 |---|---|---|
 | `nt.vault` | `engine/vault`, pure Blood | Sealing, the vault and profile formats, stand-ins, swapping them in bodies, echoes, one-time codes, the keeper's messages |
-| Keychain, terminal, sandbox | `native/guard`, C | The key, reading without echo, entering the sandbox, no core dumps |
-| Keeper | `app/keeper.blood` | The other end of the pipes, with its own `Fetcher` |
-| `Request.guarded` | `engine/net` | The session marks a request whose body has a live stand-in. `app` sends those through the keeper |
+| Keychain, terminal, sandbox | `native/guard`, C | The key, reading without echo, starting the keeper and the socket to it, entering the sandbox, no core dumps |
+| Keeper | `app/keeper.blood` | The process with the passwords, with its own `Fetcher` |
+| `WithKeeper` | `app/kept.blood` | A `Fetcher` for the pages' process. It hands a request with a live stand-in to the keeper, and all others to libcurl, so the session knows nothing of all this |
+| `vault` commands | `app/vault.blood`, `app/data.blood` | What a person types, and the files |
 | `SignIn`, `Fill` with a secret | `agent/proto`, `agent/driver` | The commands. MCP adds `sign_in` and `act`'s `secret` |
 
 | Step | State |
 |---|---|
 | Vault format, stand-ins, one-time codes | Built (`engine/vault`) |
-| Keeper process and guarded requests | Next |
-| `vault` commands, Keychain | |
-| `fill` with a secret, `sign_in` | |
+| Keeper process and guarded requests | Built |
+| `vault` commands, Keychain | Built |
+| `fill` with a secret, `sign_in` | Next |
 | Profiles | |
-| Sandbox, measured on Apple silicon | |
+| Sandbox | Built (`native/guard/sandbox.blood`, `app/sandbox.blood`) |
 | `login` with a live view | |
-| `--in-page`, `--ask` | |
+| Asking the person, hardened runtime | Before anyone stores a real password |
+| `--in-page` | |
 
 **How it is tested:** a local identity provider (`harness/idp`) with made-up accounts, a user, password and code step, two
 apps behind it, and pages that attack: a look-alike origin, a script that sends the field elsewhere, a `307`

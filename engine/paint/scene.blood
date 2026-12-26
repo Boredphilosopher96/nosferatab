@@ -1,0 +1,251 @@
+/// `transform-style: preserve-3d`: boxes that share one space with depth. They are drawn from back to
+/// front, and cut where they go through each other. After viz's BspTree and DrawPolygon in Chromium.
+namespace nt.paint
+
+/// More planes than this are drawn in paint order, and cuts end at MAX_FACETS pieces.
+priv const MAX_PLANES: u64 = 512
+priv const MAX_FACETS: u64 = 2048
+/// How thick a plane is, in px.
+priv const THICKNESS: f64 = 0.05
+/// What lies closer to the eye than this is cut off, as in MathUtil::MapClippedQuad3d.
+priv const NEAR: f64 = 0.00001
+
+/// ComputedStyle::UsedTransformStyle3D: whatever needs its content as one picture is flat.
+priv fn preserves_depth(styles: nt.style.Styles, id: nt.base.StyleId) -> bool {
+    if styles.style(id).rare == 0 { return false }
+    let .Some(v) = styles.rare_of(id).get(nt.css.prop.TRANSFORM_STYLE) else { return false }
+    let box = styles.box_of(id)
+    v.is_kw(nt.css.kw.PRESERVE_3D) && box.overflow_x == .Visible && box.overflow_y == .Visible
+        && styles.paint_of(id).opacity >= 1.0 && !style_paints_alone(styles, id)
+}
+
+/// One plane of a scene, and what is drawn on it.
+@derive(Copy, Eq, Show)
+priv struct Plane { row: u32, part: PlanePart, solid: u32 }
+
+@derive(Copy, Eq, Show)
+priv enum PlanePart {
+    /// The box of a layer that preserves depth, without the layers in it.
+    Own
+    /// Only its background, and only the rest, with layers of a negative `z-index` between them.
+    Back
+    Front
+    /// A layer with all that is in it, on the plane of the layer around it.
+    Around
+    /// The same, on a plane of its own.
+    Whole
+}
+
+/// A plane or a piece of one. The points are on the page, with their depth.
+priv struct Facet { plane: u32, is_cut: bool, normal: [f64; 3], points: Vec<[f64; 3]> }
+
+/// Lists what is in the scene that `row` starts or continues, in paint order. With `all`, also boxes of
+/// their own that show nothing.
+priv fn list_planes(p: Plan, styles: nt.style.Styles, tree: nt.layout.Tree, row: u64, depth: u32, all: bool, mut out: Vec<Plane>) {
+    if depth >= MAX_DEPTH { return }
+    let layer = p.layers[row]
+    let i = layer.fragment.to_u64()
+    let shows = !(hides_back(styles, tree.fragments[i].style) && shows_back(p.solids[layer.solid.to_u64()]))
+        && flat(p.solids[layer.solid.to_u64()]).determinant() != 0.0
+    let own = shows && (all || draws_itself(styles, tree, p, i))
+    let k = p.lists[row].to_u64()
+    let end = p.lists[row + 1].to_u64()
+    let splits = k < end && p.layers[p.order[k].to_u64()].z < 0
+    if own { out.push(Plane { row: row.to_u32(), part: if splits { .Back } else { .Own }, solid: layer.solid }) }
+    let is_front_due = own && splits
+    while k < end {
+        let c = p.layers[p.order[k].to_u64()]
+        if is_front_due && c.z >= 0 {
+            out.push(Plane { row: row.to_u32(), part: .Front, solid: layer.solid })
+            is_front_due = false
+        }
+        if c.in_scene && c.keeps_depth { list_planes(p, styles, tree, p.order[k].to_u64(), depth + 1, all, mut out) }
+        else if !c.in_scene { out.push(Plane { row: p.order[k], part: .Around, solid: layer.solid }) }
+        else if p.matrices[c.matrix.to_u64()].determinant() != 0.0 { out.push(Plane { row: p.order[k], part: .Whole, solid: c.solid }) }
+        k += 1
+    }
+    if is_front_due { out.push(Plane { row: row.to_u32(), part: .Front, solid: layer.solid }) }
+}
+
+/// Whether a box that preserves depth has anything on its own plane. Most only hold others.
+priv fn draws_itself(styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, i: u64) -> bool {
+    let id = tree.fragments[i].style
+    if has_background(styles, id) || styles.style(id).border != 0 || box_shadow_of(styles, id) is .Some(_) || styles.paint_of(id).outline.width.raw != 0 { return true }
+    let first = tree.fragments[i].first_child.to_u64()
+    for c in first..first + tree.fragments[i].child_count.to_u64() { if p.places[c].layer == 0 { return true } }
+    false
+}
+
+/// Draws the scene that layer `row` starts.
+priv fn paint_scene(
+    mut l: List, mut open: Open, mut ledger: nt.base.Ledger
+    doc: nt.dom.Doc, styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, row: u64, depth: u32
+) needs { nt.text.Shaper } {
+    let planes: Vec<Plane> = []
+    list_planes(p, styles, tree, row, depth, false, mut planes)
+    let facets: Vec<Facet> = []
+    for k in 0..planes.len() {
+        let ink = p.inks[p.layers[planes[k].row.to_u64()].fragment.to_u64()]
+        if facet_of(p.solids[planes[k].solid.to_u64()], ink, k.to_u32()) is .Some(f) { facets.push(move f) }
+    }
+    if facets.len() > MAX_PLANES { ledger.note(.Paint, .Visual, "paint.many-planes", tree.fragments[p.layers[row].fragment.to_u64()].node) }
+    else { facets = back_to_front(move facets) }
+    switch_clip(mut l, mut open, p, p.layers[row].clip)
+    let base = open.base
+    let outside = open.outside
+    for f in facets {
+        let plane = planes[f.plane.to_u64()]
+        l.save()
+        if f.is_cut { l.clip_polygon([PointF { x: a[0].to_f32(), y: a[1].to_f32() } for a in f.points], 0) }
+        let at = plane.row.to_u64()
+        if plane.part != .Whole {
+            l.transform(flat(p.solids[plane.solid.to_u64()]))
+            open.outside = p.clips[p.layers[at].clip.to_u64()].depth
+        }
+        open.base = open.rows.len()
+        let i = p.layers[at].fragment.to_u64()
+        match plane.part {
+            .Own => paint_own_part(mut l, mut open, mut ledger, doc, styles, tree, p, i, true, true, depth)
+            .Back => paint_own_part(mut l, mut open, mut ledger, doc, styles, tree, p, i, true, false, depth)
+            .Front => paint_own_part(mut l, mut open, mut ledger, doc, styles, tree, p, i, false, true, depth)
+            .Around | .Whole => paint_layer(mut l, mut open, mut ledger, doc, styles, tree, p, at, depth + 1)
+        }
+        while open.rows.len() > open.base {
+            let _ = open.rows.pop() ?? 0
+            l.restore()
+        }
+        l.restore()
+        open.base = base
+        open.outside = outside
+    }
+}
+
+/// A box without the layers in it: its background, then the rest.
+priv fn paint_own_part(
+    mut l: List, mut open: Open, mut ledger: nt.base.Ledger
+    doc: nt.dom.Doc, styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, i: u64, back: bool, front: bool, depth: u32
+) needs { nt.text.Shaper } {
+    if back { paint_own_box(mut l, mut open, mut ledger, doc, styles, tree, p, i) }
+    if !front { return }
+    for phase in [Phase.Backgrounds, Phase.Floats, Phase.Foreground, Phase.Outlines] {
+        if phase == .Foreground { paint_replaced(mut l, mut open, mut ledger, doc, styles, tree, p, i, depth) }
+        if is_needed(phase, p.places[i].below) { paint_below(mut l, mut open, mut ledger, doc, styles, tree, p, i, phase, depth + 1) }
+    }
+    paint_own_outline(mut l, mut open, mut ledger, doc, styles, tree, p, i)
+}
+
+/// The image of `r`, short of what is behind the eye. `None` when nothing is left, or no more than a
+/// line. MathUtil::MapClippedQuad3d and DrawPolygon::ConstructNormal.
+priv fn facet_of(m: nt.style.Matrix4, r: RectF, plane: u32) -> Option<Facet> {
+    if r.is_empty() { return .None }
+    let corners: [[f64; 4]; 4] = [[0.0; 4]; 4]
+    let x0 = r.x.to_f64()
+    let y0 = r.y.to_f64()
+    let x1 = r.right().to_f64()
+    let y1 = r.bottom().to_f64()
+    let ends = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+    for i in 0..4u64 {
+        let (x, y) = ends[i]
+        for k in 0..4u64 { corners[i][k] = m.m[k * 4] * x + m.m[k * 4 + 1] * y + m.m[k * 4 + 3] }
+    }
+    let points: Vec<[f64; 3]> = []
+    for i in 0..4u64 {
+        let a = corners[i]
+        let b = corners[(i + 1) % 4]
+        if a[3] >= NEAR { points.push([a[0] / a[3], a[1] / a[3], a[2] / a[3]]) }
+        if (a[3] >= NEAR) != (b[3] >= NEAR) {
+            let t = (NEAR - a[3]) / (b[3] - a[3])
+            points.push([(a[0] + (b[0] - a[0]) * t) / NEAR, (a[1] + (b[1] - a[1]) * t) / NEAR, (a[2] + (b[2] - a[2]) * t) / NEAR])
+        }
+    }
+    if points.len() < 3 { return .None }
+    let normal = [0.0f64, 0.0, 0.0]
+    let half = points.len() / 2
+    let i: u64 = 1
+    while i + half < points.len() {
+        let u = apart(points[i], points[0])
+        let v = apart(points[i + half], points[0])
+        normal[0] += u[1] * v[2] - u[2] * v[1]
+        normal[1] += u[2] * v[0] - u[0] * v[2]
+        normal[2] += u[0] * v[1] - u[1] * v[0]
+        i += 1
+    }
+    let long = std.f64.sqrt(inner(normal, normal))
+    // The side that faces the viewer without a transform stays the front.
+    if inner(normal, [m.m[2], m.m[6], m.m[10]]) < 0.0 { long = -long }
+    if long != 0.0 { for k in 0..3u64 { normal[k] /= long } }
+    if !(std.f64.abs(inner(normal, normal) - 1.0) < 0.01) { return .None }
+    .Some(Facet { plane, is_cut: false, normal, points: move points })
+}
+
+@inline priv fn apart(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+@inline priv fn inner(a: [f64; 3], b: [f64; 3]) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+
+/// BspTree: the first facet's plane divides the others into those behind it, on it and in front of it,
+/// and so on for each side. Facets on one plane keep their order.
+priv fn back_to_front(move facets: Vec<Facet>) -> Vec<Facet> {
+    let out: Vec<Facet> = []
+    // Groups to sort, the next one last. A group that is done holds a plane's facets in order.
+    let todo: Vec<(bool, Vec<Facet>)> = [(false, move facets)]
+    let left: u64 = MAX_FACETS
+    while !todo.is_empty() {
+        let (is_done, group) = todo.pop() ?? (true, [])
+        if is_done || group.len() < 2 {
+            for f in move group { out.push(move f) }
+            continue
+        }
+        let faces = group[0].normal[2] > 0.0
+        let through = group[0].points[0]
+        let normal = group[0].normal
+        let on: Vec<Facet> = []
+        let ahead: Vec<Facet> = []
+        let behind: Vec<Facet> = []
+        for f in move group {
+            if on.is_empty() {
+                on.push(move f)
+                continue
+            }
+            let far: Vec<f64> = []
+            let most: f64 = 0.0
+            let least: f64 = 0.0
+            for a in f.points {
+                let d = inner(apart(a, through), normal)
+                if std.f64.abs(d) <= THICKNESS { d = 0.0 }
+                most = std.num.max(most, d)
+                least = std.num.min(least, d)
+                far.push(d)
+            }
+            if most == 0.0 && least == 0.0 { on.push(move f) }
+            else if least == 0.0 { ahead.push(move f) }
+            else if most == 0.0 { behind.push(move f) }
+            else if left == 0 { ahead.push(move f) }
+            else {
+                left -= 1
+                ahead.push(piece_of(f, far, 1.0))
+                behind.push(piece_of(f, far, -1.0))
+            }
+        }
+        // The last one goes out first.
+        let (first, last) = if faces { (move behind, move ahead) } else { (move ahead, move behind) }
+        todo.push((false, move last))
+        todo.push((true, move on))
+        todo.push((false, move first))
+    }
+    out
+}
+
+/// The part of a facet on one side of a plane, given how `far` its points are from it.
+priv fn piece_of(f: Facet, far: [f64], side: f64) -> Facet {
+    let points: Vec<[f64; 3]> = []
+    for i in 0..f.points.len() {
+        let next = (i + 1) % f.points.len()
+        let a = f.points[i]
+        let b = f.points[next]
+        if far[i] * side >= 0.0 { points.push(a) }
+        if far[i] * far[next] < 0.0 {
+            let t = far[i] / (far[i] - far[next])
+            points.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t])
+        }
+    }
+    Facet { plane: f.plane, is_cut: true, normal: f.normal, points: move points }
+}
