@@ -477,7 +477,7 @@ priv fn Plan.place(
         will & nt.style.WILL_STACK != 0 || will & nt.style.WILL_ORDER != 0 && (positioned || in_items)
     }
     // PaintLayerStackingNode appends these after all other layers, whatever their z-index.
-    let on_top = parent == 0 && !node.is_none() && node != root && styles.is_on_top(node)
+    let on_top = parent == 0 && !node.is_none() && node != root && (styles.is_on_top(node) || tree.fragments[i].pseudo == .Picker)
     let stacks = on_top || will_stack || transforms || own && node == root || box.position == .Fixed || box.position == .Sticky || has_z || look.opacity < 1.0
         || contained & (nt.style.CONTAINS_LAYOUT | nt.style.CONTAINS_PAINT) != 0 || style_paints_alone(styles, id)
     if is_isolated(contained) || kind != .Inline && will & nt.style.WILL_SNAP != 0 {
@@ -525,6 +525,11 @@ priv fn Plan.place(
         }
         if stacks { within = row }
     }
+    if (box.position == .Absolute || box.position == .Fixed) && css_clip(styles, id, rect_at(here, rect)) is .Some(shape) {
+        p.clips.push(Clip { parent: here.clip, depth: p.clips[here.clip.to_u64()].depth + 1, shape })
+        here.clip = (p.clips.len() - 1).to_u32()
+        here.inner = here.clip
+    }
     // StopPropagateTextDecorations.
     if box.float != .None || box.position == .Absolute || box.position == .Fixed || is_atomic(box.display) { here.decor = 0 }
     if look.decoration.lines != 0 {
@@ -550,10 +555,7 @@ priv fn Plan.place(
         // the whole border that the table asked for, though it uses only half of one.
         if frame_row(tree, i) is .Some(k) && tree.tables[k].borders.is_some() {
             shape = if own && outline.outer.is_rounded() { border_box(styles, styles.of(node), rect_at(here, rect), nt.layout.ALL_EDGES).inner() } else { outline.outer }
-        } else if box.overflow_x == .Clip && box.overflow_y == .Clip && has_content_margin(styles, id) {
-            // What `img` and others that hold one thing start with.
-            shape = content_edge_of(outline, padding_of(styles, tree, i))
-        }
+        } else if nt.layout.clip_edge(styles, tree, i) is .Some(edge) { shape = shape_at_edge(styles, tree, i, rect_at(here, rect), edge) }
         // `clip` can apply to one axis alone.
         if box.overflow_x == .Visible && !contains { shape = RRect.sharp(RectF { x: -FAR, w: 2.0 * FAR, ..shape.rect }) }
         if box.overflow_y == .Visible && !contains { shape = RRect.sharp(RectF { y: -FAR, h: 2.0 * FAR, ..shape.rect }) }
@@ -630,9 +632,22 @@ priv fn is_isolated(containment: u8) -> bool {
     containment & nt.style.CONTAINS_PAINT != 0 || containment & both == both
 }
 
-/// `overflow-clip-margin: content-box`.
-priv fn has_content_margin(styles: nt.style.Styles, id: nt.base.StyleId) -> bool {
-    styles.rare_of(id).get(nt.css.prop.OVERFLOW_CLIP_MARGIN) is .Some(v) && v.is_kw(nt.css.kw.CONTENT_BOX)
+/// The clip of a box at `at` that ends `edge` outside of it. Follows OverflowClipRect in Blink's layout_box.cc
+/// and, for round corners, AdjustRoundedClipForOverflowClipMargin in paint_property_tree_builder.cc.
+fn shape_at_edge(styles: nt.style.Styles, tree: nt.layout.Tree, i: u64, at: nt.base.Rect, edge: nt.style.Sides<nt.base.Lu>) -> RRect {
+    let outline = border_box(styles, tree.fragments[i].style, at, tree.fragments[i].edges)
+    if !outline.outer.is_rounded() {
+        let w = at.w.add(edge.left).add(edge.right)
+        let h = at.h.add(edge.top).add(edge.bottom)
+        let none = nt.base.Lu.zero()
+        return RRect.sharp(RectF.from_px(nt.base.Rect { x: at.x.sub(edge.left), y: at.y.sub(edge.top), w: w.max(none), h: h.max(none) }.pixel_snapped()))
+    }
+    // The corners are those of the inner edge, moved.
+    let e = outline.edges
+    outline.inner().spread_by(EdgesF {
+        top: edge.top.to_f64().to_f32() + e[0].used_width().to_f32(), right: edge.right.to_f64().to_f32() + e[1].used_width().to_f32()
+        bottom: edge.bottom.to_f64().to_f32() + e[2].used_width().to_f32(), left: edge.left.to_f64().to_f32() + e[3].used_width().to_f32()
+    })
 }
 
 /// Where a sticky box is drawn that has moved `by` to get to `at`. It keeps the fraction of its place in the
@@ -643,6 +658,30 @@ priv fn whole_step(at: nt.base.Lu, by: nt.base.Lu) -> nt.base.Lu {
 }
 
 priv const FAR: f32 = 16777216.0
+
+/// The `clip` property of a box at `at`. LayoutBox::ClipRect in Blink.
+priv fn css_clip(styles: nt.style.Styles, id: nt.base.StyleId, at: nt.base.Rect) -> Option<RRect> {
+    if styles.style(id).rare == 0 { return .None }
+    let .Some(v) = styles.rare_of(id).get(nt.css.prop.CLIP) else { return .None }
+    let .Func { name, args } = v else { return .None }
+    if name.raw != nt.css.kw.RECT { return .None }
+    let sides: Vec<Option<nt.base.Lu>> = []
+    for a in args {
+        if a is .List { items, .. } { for x in items { sides.push(clip_edge(x)) } } else { sides.push(clip_edge(a)) }
+    }
+    if sides.len() != 4 { return .None }
+    let top = at.y.add(sides[0] ?? ZERO)
+    let right = if sides[1] is .Some(x) { at.x.add(x) } else { at.x.add(at.w) }
+    let bottom = if sides[2] is .Some(y) { at.y.add(y) } else { at.y.add(at.h) }
+    let left = at.x.add(sides[3] ?? ZERO)
+    .Some(RRect.sharp(snapped_rect(nt.base.Rect { x: left, y: top, w: right.sub(left).max(ZERO), h: bottom.sub(top).max(ZERO) })))
+}
+
+/// `None` for `auto`.
+priv fn clip_edge(v: nt.css.Value) -> Option<nt.base.Lu> {
+    if v.is_kw(nt.css.kw.AUTO) { return .None }
+    if span_of(v, 1.0) is .Some(s) { .Some(s.resolve(ZERO)) } else { .None }
+}
 
 priv fn can_clip(display: nt.style.Display) -> bool {
     match display {
@@ -727,7 +766,6 @@ priv fn note_group(g: nt.style.RareGroup, node: nt.base.NodeId, mut ledger: nt.b
         if v.prop.raw == nt.css.prop.FILTER && has_url(v.value) { ledger.note(.Paint, .Visual, "paint.filter-url", node) }
         if v.prop.raw == nt.css.prop.MASK_IMAGE && has_page_reference(v.value) { ledger.note(.Paint, .Visual, "paint.mask-image", node) }
         if !is_gap(v.prop.raw) || v.value.is_kw(nt.css.kw.NONE) || v.value.is_kw(nt.css.kw.NORMAL) || v.value.is_kw(nt.css.kw.AUTO) { continue }
-        if v.prop.raw == nt.css.prop.OVERFLOW_CLIP_MARGIN && v.value.is_kw(nt.css.kw.CONTENT_BOX) { continue }
         ledger.note(.Paint, .Visual, "paint.property.${v.prop.name()}", node)
     }
 }
@@ -763,7 +801,7 @@ priv fn is_gap(property: u16) -> bool {
     for p in [
         nt.css.prop.CORNER_TOP_LEFT_SHAPE, nt.css.prop.CORNER_TOP_RIGHT_SHAPE, nt.css.prop.CORNER_BOTTOM_LEFT_SHAPE
         nt.css.prop.CORNER_BOTTOM_RIGHT_SHAPE
-        nt.css.prop.OVERFLOW_CLIP_MARGIN, nt.css.prop.OFFSET_PATH
+        nt.css.prop.OFFSET_PATH
         nt.css.prop.TEXT_EMPHASIS_STYLE, nt.css.prop.TEXT_UNDERLINE_POSITION
         nt.css.prop.WEBKIT_TEXT_STROKE_WIDTH
     ] {

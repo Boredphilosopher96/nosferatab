@@ -195,25 +195,45 @@ priv fn userinfo(name: str, password: str) -> str {
     if password.is_empty() { "${escaped(name)}@" } else { "${escaped(name)}:${escaped(password)}@" }
 }
 
-/// `u` with one part replaced, or `None` when that gives no URL.
+/// `u` with one part replaced, as the setters of KURL do it. A part that can't be used leaves the URL as it
+/// is, and `None` means that the result would be none.
 priv fn with_part(u: nt.net.Url, op: u32, value: view str) -> Option<nt.net.Url> {
+    let special = u.is_special()
+    // Without a host there is no place for these, and a path without segments can't be replaced.
+    if u.opaque && !(op is HREF | PROTOCOL | SEARCH | HASH) { return .Some(u.clone()) }
+    if op is PORT | USER_NAME | PASSWORD && (u.host.is_empty() || u.scheme == "file") { return .Some(u.clone()) }
     let text = match op {
         HASH => {
             let rest = nt.net.Url { fragment: "", ..u.clone() }
-            return nt.net.Url.parse("#${without_mark(value, "#")}", .Some(rest))
+            // The parser would trim a space at the end.
+            return nt.net.Url.parse("#${without_mark(value, "#").replace(" ", "%20")}", .Some(rest))
         }
-        SEARCH => "?${without_mark(value, "?")}"
+        SEARCH => {
+            // The query is escaped by the rules of the scheme, whatever the rest of the URL is.
+            let alike = if special { "http" } else { "x" }
+            let made = nt.net.Url.parse("$alike://h/?${without_mark(value, "?").replace("#", "%23")}#", .None)?
+            return .Some(nt.net.Url { query: made.query.clone(), ..u.clone() })
+        }
         PATH_NAME => {
             let path = value.to_owned().replace("?", "%3F").replace("#", "%23")
-            "${if path.starts_with("/") { "" } else { "/" }}$path${u.query}"
+            let slash = if path.starts_with("/") || special && path.starts_with("\\") || path.is_empty() && !u.host.is_empty() { "" } else { "/" }
+            let front = if special || !u.host.is_empty() { "${u.scheme}://${u.credentials}${url_part(u, HOST_PORT)}" } else { "" }
+            "$front$slash$path${u.query}"
         }
-        PROTOCOL => {
-            let end = value.find(":") ?? value.len()
-            "${value[0..end]}://${u.credentials}${url_part(u, HOST_PORT)}${u.path}${u.query}"
+        PROTOCOL => return with_scheme(u, value[0..value.find(":") ?? value.len()])
+        HOST_NAME => {
+            let host = host_part(value, special)
+            // A colon belongs only into the brackets of an address.
+            if !host.starts_with("[") && host.contains(":") || host.is_empty() && (special && u.scheme != "file" || u.port.is_some()) { return .None }
+            "${u.scheme}://${u.credentials}$host${port_part(u)}${u.path}${u.query}"
         }
-        HOST_NAME => "${u.scheme}://${u.credentials}$value${port_part(u)}${u.path}${u.query}"
-        HOST_PORT => "${u.scheme}://${u.credentials}$value${u.path}${u.query}"
-        PORT => "${u.scheme}://${u.credentials}${u.host}:$value${u.path}${u.query}"
+        HOST_PORT => return with_host(u, host_part(value, special))
+        PORT => {
+            if value.is_empty() { return .Some(nt.net.Url { port: .None, ..u.clone() }) }
+            let port = leading_port(value)
+            if port.is_empty() { return .Some(u.clone()) }
+            "${u.scheme}://${u.credentials}${u.host}:$port${u.path}${u.query}"
+        }
         USER_NAME => "${u.scheme}://${userinfo(value, user_of(u).1)}${url_part(u, HOST_PORT)}${u.path}${u.query}"
         PASSWORD => "${u.scheme}://${userinfo(user_of(u).0, value)}${url_part(u, HOST_PORT)}${u.path}${u.query}"
         _ => value.to_owned()
@@ -221,6 +241,61 @@ priv fn with_part(u: nt.net.Url, op: u32, value: view str) -> Option<nt.net.Url>
     let made = nt.net.Url.parse(text, .Some(u.clone()))
     if op != HREF && made is .Some(m) { return .Some(nt.net.Url { fragment: u.fragment.clone(), ..m }) }
     made
+}
+
+/// The same for `a`, `area` and `URL`, where an empty query or fragment leaves no lone mark behind.
+/// core/url/dom_url_utils.cc.
+priv fn with_link_part(u: nt.net.Url, op: u32, value: view str) -> Option<nt.net.Url> {
+    if op == HASH && value.is_empty() { return .Some(nt.net.Url { fragment: "", ..u.clone() }) }
+    if op == SEARCH && (value.is_empty() || value == "?") { return .Some(nt.net.Url { query: "", ..u.clone() }) }
+    if op == PROTOCOL { return .Some(with_part(u, op, value) ?? u.clone()) }
+    with_part(u, op, value)
+}
+
+/// KURL::SetProtocol. A special scheme stays one, and any other stays another.
+priv fn with_scheme(u: nt.net.Url, name: view str) -> Option<nt.net.Url> {
+    // Whether it is a scheme at all shows when it is parsed as one.
+    let .Some(probe) = nt.net.Url.parse("$name:x", .None) else { return .None }
+    let special = probe.is_special()
+    if special != u.is_special() { return .Some(u.clone()) }
+    if probe.scheme == "file" && u.scheme != "file" && (u.port.is_some() || !u.credentials.is_empty()) { return .Some(u.clone()) }
+    if u.scheme == "file" && u.host.is_empty() { return .Some(u.clone()) }
+    let made = nt.net.Url.parse(nt.net.Url { scheme: probe.scheme.clone(), ..u.clone() }.href(), .None)
+    if made.is_some() { made } else { .Some(u.clone()) }
+}
+
+/// KURL::SetHostAndPort. A bad port counts as none, and the old one stays.
+priv fn with_host(u: nt.net.Url, host: view str) -> Option<nt.net.Url> {
+    let from = if host.starts_with("[") { host.find("]") ?? host.len() } else { 0 }
+    let colon = from
+    while colon < host.len() && host.byte(colon) != ':' { colon += 1 }
+    if colon == 0 && !host.is_empty() { return .Some(u.clone()) }
+    let made = with_part(u, HOST_NAME, host[0..colon])?
+    if colon + 1 >= host.len() || made.scheme == "file" { return .Some(move made) }
+    let port = leading_port(host[colon + 1..])
+    .Some(if port.is_empty() { made } else { with_part(made, PORT, port) ?? made })
+}
+
+/// The part of a host before what would end it. FindHostPart in kurl.cc.
+priv fn host_part(value: view str, special: bool) -> str {
+    let plain = value.to_owned().replace("\t", "").replace("\n", "").replace("\r", "")
+    let end: u64 = 0
+    while end < plain.len() && !(plain.byte(end) is '/' | '?' | '#') && !(special && plain.byte(end) == '\\') { end += 1 }
+    plain[0..end].clone()
+}
+
+/// The digits that the text begins with, if they are a port. ParsePortFromString in kurl.cc.
+priv fn leading_port(value: view str) -> str {
+    let port: u32 = 0
+    let digits: u64 = 0
+    let plain = value.to_owned().replace("\t", "").replace("\n", "").replace("\r", "")
+    for c in std.bytes.of_str(plain) {
+        if !std.text.is_ascii_digit(c) { break }
+        digits += 1
+        port = port * 10 + (c - '0').to_u32()
+        if port > 65535 { return "" }
+    }
+    if digits == 0 { "" } else { "$port" }
 }
 
 priv fn without_mark(value: view str, mark: view str) -> str {
