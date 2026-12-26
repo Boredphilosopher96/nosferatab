@@ -30,6 +30,7 @@ Only Apple silicon numbers count. Linux is for working on the suites.
 | `steps` | Connect, open, navigate, evaluate, click, look up a style and close, each timed alone, median and 95th percentile | both, and the floor |
 | `video` | Change the page and wait until the screencast frame that shows it has arrived | Chromium |
 | `dom` | Building, walking, selecting and parsing 20,000 rows, and a loop without DOM, timed in the page | both |
+| `styles` | Styles read and written by scripts, rules added one by one, whole style sheets; microseconds per call. `--match 'style\.'` picks calls, `--sheets a.css,b.css` adds sheets | both |
 
 `react.mjs` stands apart from the suites. It adds, rerenders, changes, selects, reverses, filters and clears
 10,000 rows with production React, and gives React's time and the layout after it apart. In "add all rows",

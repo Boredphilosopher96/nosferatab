@@ -58,6 +58,12 @@ struct Block {
     legend_room: nt.base.Lu
     /// `block_shift` of the lines before the next child.
     raise: nt.base.Lu
+    /// What `text-box-trim` still has to cut: [[TRIM_START]] and others.
+    trims: u8
+    /// Where the last line box starts that wasn't known to be the last, and once the block is laid out
+    /// again for it, the same as `forced_end`.
+    last_line: Option<LineCursor>
+    forced_end: Option<LineCursor>
 }
 
 /// The origin of `y` in the formatting context.
@@ -172,7 +178,7 @@ priv fn reuse(mut w: Work, input: Input, box: BoxId, space: Space) -> Option<Res
         let (old, result, next) = w.answer(at)
         at = next
         let item = w.item(result)
-        if item.size.w != width || old.inline_block != space.inline_block { continue }
+        if item.size.w != width || old.inline_block != space.inline_block || old.trims != space.trims { continue }
         if space.sides_base.is_some() && !is_grid_item(input, box) && looks_same(input, row, old, space) { return .Some(result) }
         if (old.percent_inline != space.percent_inline || old.sides_base != space.sides_base) && edges_of(input, row.style, old.sides_width()) != edges { continue }
         if row.has(ANONYMOUS) && old.percent_block != space.percent_block { continue }
@@ -258,18 +264,23 @@ priv fn layout_deeper(mut w: Work, input: Input, box: BoxId, space: Space, flow:
 
 priv fn layout_block(mut w: Work, input: Input, box: BoxId, space: Space, flow: Flow) -> Laid needs { nt.text.Shaper } {
     let clamp = if space.new_context { clamp_of(input, input.boxes.get(box).style) } else { 0 }
-    if clamp == 0 { return try_block(mut w, input, box, space, flow) }
+    let trims = ALL_TRIMS
+    if clamp == 0 { return try_block(mut w, input, box, space, flow, mut trims) }
     w.floats.clamp_after(clamp)
-    let laid = try_block(mut w, input, box, space, flow)
+    let laid = try_block(mut w, input, box, space, flow, mut trims)
     // Nothing came after the last line, so nothing is cut off. ShouldRelayoutWithNoForcedTruncate in Blink.
     if w.floats.lines_left() == 0 {
         w.floats.clamp_after(ANY_LINES)
-        laid = try_block(mut w, input, box, space, flow)
+        laid = try_block(mut w, input, box, space, flow, mut trims)
     }
     laid
 }
 
-priv fn try_block(mut w: Work, input: Input, box: BoxId, space: Space, flow: Flow) -> Laid needs { nt.text.Shaper } {
+priv const ALL_TRIMS: u8 = TRIM_START | TRIM_END | TRIM_CLAMPED
+
+/// `trims` limits what `text-box-trim` may do. Afterwards it lacks [[TRIM_END]] if that found its line: when
+/// Blink then starts over without the clamp, it trims no end (SetupRelayoutData).
+priv fn try_block(mut w: Work, input: Input, box: BoxId, space: Space, flow: Flow, mut trims: u8) -> Laid needs { nt.text.Shaper } {
     let row = input.boxes.get(box)
     // An anonymous flex or grid item has a size of its own, like any other item.
     let is_anonymous = row.has(ANONYMOUS) && !space.new_context
@@ -296,11 +307,29 @@ priv fn try_block(mut w: Work, input: Input, box: BoxId, space: Space, flow: Flo
         top: .None, pushed_by_floats: false, adjoining: flow.adjoining, is_committed: flow.adjoining != 0
         y: zero(), strut: flow.strut, collapsed_after_clear: false, natural_height: zero(), beyond: zero(), first_baseline: .None, last_baseline: .None, clamped: .None
         fills, is_quirky: is_quirky_container(input, row), marker: no_marker(), own_floats: w.floats.mark(), cutting
-        legend: legend_of(input, row), legend_room: zero(), raise: zero()
+        legend: legend_of(input, row), legend_room: zero(), raise: zero(), last_line: .None, forced_end: .None
+        trims: first_trims(input, row.style, space, edges) & (if cutting.is_resumed { trims & ~TRIM_START } else { trims })
     }
     if !f.legend.is_none() && !cutting.is_resumed { add_legend(mut w, input, mut f) }
     if !row.first.is_none() && !cutting.is_resumed { f.marker = marker_of(mut w, input, row.first, f.inner_width, f.percent_block) }
+    let start = f
+    let floats = w.floats.save()
     let is_done = layout_children(mut w, input, mut f, row)
+    if is_done && f.trims & TRIM_END != 0 && f.last_line.is_some() && f.clamped.is_none() && !w.strip.is_on {
+        // The line to trim was not the one that ends the content. RelayoutForTextBoxTrimEnd in Blink.
+        w.reset(mark)
+        w.floats.restore(floats)
+        let found = f.last_line
+        f = start
+        f.forced_end = found
+        if space.new_context && clamp_of(input, row.style) != 0 {
+            // The new attempt starts with no lines left in Blink, whose count was never copied.
+            w.floats.clamp_after(0)
+            f.clamped = .Some(f.edges.top)
+        }
+        is_done = layout_children(mut w, input, mut f, row)
+    }
+    trims = if f.trims & TRIM_END == 0 { trims & ~TRIM_END } else { trims }
     let height: Option<nt.base.Lu> = if is_done { finish_height(mut w, input, mut f, known) } else { .None }
     let .Some(h) = height else {
         w.reset(mark)
@@ -333,6 +362,32 @@ priv fn try_block(mut w: Work, input: Input, box: BoxId, space: Space, flow: Flo
     }
 }
 
+/// What `text-box-trim` of a box and of those around it asks for at its start. SetInitialTextBoxTrim in Blink.
+priv fn first_trims(input: Input, style: nt.base.StyleId, space: Space, edges: nt.style.Sides<nt.base.Lu>) -> u8 {
+    let trims = space.trims
+    if edges.top.raw != 0 { trims = trims & ~TRIM_START }
+    if edges.bottom.raw != 0 { trims = trims & ~TRIM_END }
+    trims | trims_of(input.styles, style)
+}
+
+/// What is left of it for a child, which is the last one in the flow or is not.
+@inline priv fn Block.trims_for(f: Block, w: Work, is_last: bool) -> u8 {
+    let trims = f.trims
+    if trims == 0 { return 0 }
+    if trims & TRIM_END != 0 && w.floats.is_counting() { trims = trims | TRIM_CLAMPED }
+    if is_last { trims } else { trims & ~TRIM_END }
+}
+
+priv fn is_last_in_flow(input: Input, c: BoxNode) -> bool {
+    let at = c.next
+    while !at.is_none() {
+        let next = input.boxes.get(at)
+        if next.in_flow() { return false }
+        at = next.next
+    }
+    true
+}
+
 /// `false` when the attempt was given up.
 priv fn layout_children(mut w: Work, input: Input, mut f: Block, row: BoxNode) -> bool needs { nt.text.Shaper } {
     // Edges are not cut. SetupFragmentBuilderForFragmentation in Blink.
@@ -348,7 +403,7 @@ priv fn layout_children(mut w: Work, input: Input, mut f: Block, row: BoxNode) -
         let cursor = LineCursor.start()
         if f.cutting.is_resumed && w.strip.resumed_at(f.box) is .Some(r) && r.lines is .Some(c) {
             if !r.next.is_none() {
-                if !place_child(mut w, input, mut f, r.next, input.boxes.get(r.next)) { return false }
+                if !place_child(mut w, input, mut f, r.next, input.boxes.get(r.next), 0) { return false }
                 if w.strip.again || f.cutting.is_stopped {
                     f.cutting.stopped_at = r.lines
                     return true
@@ -371,9 +426,16 @@ priv fn layout_children(mut w: Work, input: Input, mut f: Block, row: BoxNode) -
             let lines = w.floats.lines_left()
             let before = f.y
             f.raise = out.block_shift
-            let is_whole = place_child(mut w, input, mut f, out.block, input.boxes.get(out.block))
+            let around = LineCursor { item: out.cursor.item - 1, byte: 0, line: 0 }
+            let is_open = f.top.is_none()
+            let trims = f.trims_for(w, f.forced_end == .Some(around))
+            let is_whole = place_child(mut w, input, mut f, out.block, input.boxes.get(out.block), trims)
             f.raise = zero()
             if !is_whole { return false }
+            if f.trims != 0 && (f.y != before || is_open && f.top.is_some()) {
+                f.trims = f.trims & ~TRIM_START
+                f.last_line = .Some(around)
+            }
             if w.strip.again { return true }
             if f.cutting.is_stopped {
                 f.cutting.stopped_at = .Some(out.cursor)
@@ -394,6 +456,7 @@ priv fn layout_children(mut w: Work, input: Input, mut f: Block, row: BoxNode) -
         let id = at
         let c = input.boxes.get(id)
         at = c.next
+        let is_last = f.trims != 0 && is_last_in_flow(input, c)
         let lines = w.floats.lines_left()
         if f.cutting.after == .Force && w.strip.is_on && c.has(FLOATING | OUT_OF_FLOW) { force_break(mut w, mut f) }
         let is_fine = if id == f.legend || c.has(OUTSIDE_MARKER) && !takes_line(input, c) { true } else if c.pseudo == .Placeholder {
@@ -406,9 +469,10 @@ priv fn layout_children(mut w: Work, input: Input, mut f: Block, row: BoxNode) -
             add_float(mut w, input, mut f, id)
             true
         } else {
-            place_child(mut w, input, mut f, id, c)
+            place_child(mut w, input, mut f, id, c, f.trims_for(w, is_last))
         }
         if !is_fine { return false }
+        if f.trims != 0 && c.in_flow() && id != f.legend { f.trims = f.trims & (if is_last { 0u8 } else { ~TRIM_START }) }
         if w.strip.is_on && (w.strip.again || f.cutting.is_stopped) { return true }
         if c.in_flow() && id != f.legend { f.clamp_child(mut w, lines) }
     }
@@ -455,8 +519,10 @@ priv fn finish_height(mut w: Work, input: Input, mut f: Block, known: Option<nt.
         unaligned = content
     } else if input.styles.ignores_content_height(f.style) {
         content = down(f.edges).sub(f.legend_room)
+        // A list still shows as many lines of its own text.
+        if row.widget == .List && is_fixed_field(input, row.style) { content = content.add(list_height(mut w, input, .None, row)) }
     } else if row.widget == .List && is_fixed_field(input, row.style) {
-        content = list_height(mut w, input, f, row).add(down(f.edges))
+        content = list_height(mut w, input, .Some(f.mark), row).add(down(f.edges))
         unaligned = content
     }
     // CalculateIntrinsicBlockSizeIgnoringChildren.
@@ -499,7 +565,7 @@ priv fn finish_height(mut w: Work, input: Input, mut f: Block, known: Option<nt.
 
 /// `align-content` works on a plain block too, which then keeps its margins and floats inside.
 priv fn aligns_content(input: Input, row: BoxNode) -> bool {
-    let is_plain = input.styles.box_of(row.style).display is .Block | .FlowRoot | .InlineBlock | .ListItem
+    let is_plain = input.styles.box_of(row.style).display is .Block | .FlowRoot | .InlineBlock | .ListItem | .InlineFlowRootListItem | .FlowRootListItem
     is_plain && row.kind == .Block && !row.has(ANONYMOUS | VIEWPORT) && input.styles.flex_of(row.style).align_content != .Normal
 }
 
@@ -558,7 +624,17 @@ priv fn add_lines(mut w: Work, input: Input, mut f: Block, from: LineCursor) -> 
         }
     }
     if out.first_baseline is .Some(b) {
-        if !f.marker.result.is_none() { put_marker(mut w, input, mut f, inside.add(b).sub(f.marker.baseline), true) }
+        if !f.marker.result.is_none() {
+            put_marker(mut w, input, mut f, inside.add(b).sub(f.marker.baseline), true)
+            // It is painted before the lines, unlike the marker beside a block.
+            let at = w.open.len() - 1
+            while at > mark {
+                let (a, b) = (w.open[at - 1], w.open[at])
+                w.open[at - 1] = b
+                w.open[at] = a
+                at -= 1
+            }
+        }
         if f.first_baseline.is_none() { f.first_baseline = .Some(b.add(inside)) }
     }
     if out.last_baseline is .Some(b) { f.last_baseline = .Some(b.add(inside)) }
@@ -567,6 +643,10 @@ priv fn add_lines(mut w: Work, input: Input, mut f: Block, from: LineCursor) -> 
     f.strut = MarginStrut.new()
     f.collapsed_after_clear = false
     if w.strip.is_on { end_lines(mut w, mut f, out) }
+    if f.trims != 0 {
+        f.trims = f.trims & ~(out.trimmed | TRIM_START)
+        f.last_line = out.last_line
+    }
     .Some(out)
 }
 
@@ -575,6 +655,7 @@ priv fn lines_at(mut w: Work, input: Input, f: Block, from: LineCursor, edge: nt
         width: f.inner_width, flow: nt.base.Point { x: f.flow.at.x.add(f.edges.left), y: edge }
         inside: nt.base.Point { x: f.edges.left, y: inside }, percent_block: f.percent_block
         least_ascent: f.marker.baseline, needs_line: !f.marker.result.is_none()
+        trims: f.trims_for(w, true), forced_end: f.forced_end
     }, from)
 }
 
@@ -625,7 +706,8 @@ priv fn child_space(input: Input, f: Block, c: BoxNode) -> Space {
 priv fn put_child(mut w: Work, input: Input, mut f: Block, c: BoxNode, result: ResultId, place: nt.base.Point, bottom_margin: nt.base.Lu, end_margin: nt.base.Lu, is_cut: bool) -> nt.base.Lu {
     let at = place
     if !f.marker.result.is_none() && !c.has(OUTSIDE_MARKER) && item_baseline(input, w.item(result), false) is .Some(b) {
-        at.y = at.y.add(at_least_zero(f.marker.baseline.sub(b)))
+        // With `text-box-trim` the marker goes higher instead of pushing the content down.
+        if f.trims & TRIM_START == 0 { at.y = at.y.add(at_least_zero(f.marker.baseline.sub(b))) }
         put_marker(mut w, input, mut f, at.y.add(b).sub(f.marker.baseline), true)
     }
     if c.widget == .Thumb { at.x = at.x.add(thumb_offset(input, f, c, w.item(result).size.w)) }
@@ -735,7 +817,7 @@ priv fn moves_blocks(input: Input, container: nt.base.StyleId, c: BoxNode) -> bo
 }
 
 /// A child in the same formatting context. HandleInflow and FinishInflow in Blink.
-priv fn add_child(mut w: Work, input: Input, mut f: Block, id: BoxId) -> bool needs { nt.text.Shaper } {
+priv fn add_child(mut w: Work, input: Input, mut f: Block, id: BoxId, trims: u8) -> bool needs { nt.text.Shaper } {
     let c = input.boxes.get(id)
     let clear = clear_of(input, f.style, c.style)
     let is_past_floats = f.top.is_none() && f.touches(clear)
@@ -745,7 +827,7 @@ priv fn add_child(mut w: Work, input: Input, mut f: Block, id: BoxId) -> bool ne
         if !f.fix_top_here() { return false }
         forced = .Some(w.floats.clearance(clear))
     }
-    let space = child_space(input, f, c)
+    let space = Space { trims, ..child_space(input, f, c) }
     let margins = margins_of(input, c.style, f.inner_width)
     if w.strip.resumed_at(id).is_some() { margins.top = zero() }
     let top_quirk = has_quirk(input, c.style, nt.style.QUIRKY_TOP)
@@ -865,7 +947,7 @@ priv fn add_child(mut w: Work, input: Input, mut f: Block, id: BoxId) -> bool ne
 
 /// A child that starts its own formatting context, so floats may not reach into it: it goes beside
 /// or below them. HandleNewFormattingContext in Blink.
-priv fn add_context(mut w: Work, input: Input, mut f: Block, id: BoxId) -> bool needs { nt.text.Shaper } {
+priv fn add_context(mut w: Work, input: Input, mut f: Block, id: BoxId, trims: u8) -> bool needs { nt.text.Shaper } {
     let c = input.boxes.get(id)
     let clear = clear_of(input, f.style, c.style)
     let margins = margins_of(input, c.style, f.inner_width)
@@ -896,14 +978,14 @@ priv fn add_context(mut w: Work, input: Input, mut f: Block, id: BoxId) -> bool 
     // If the child must go below floats, its margin no longer touches the ones above, which moves
     // this box's top edge.
     let may_abort = margins.top.raw != 0 && !is_separated && decides_top
-    let spot = find_spot(mut w, input, f, id, c, margins, edge, may_abort)
+    let spot = find_spot(mut w, input, f, id, c, margins, edge, may_abort, trims & ~TRIM_CLAMPED)
     if spot.is_none() {
         let old = f.top
         f = open
         let _ = f.fix_top(separate)
         if (was_forced || has_floats) && old != f.top { return false }
         edge = separate
-        spot = find_spot(mut w, input, f, id, c, margins, edge, false)
+        spot = find_spot(mut w, input, f, id, c, margins, edge, false, trims & ~TRIM_CLAMPED)
     }
     let .Some(s) = spot else { return false }
     let y = s.at.y.sub(f.top ?? zero())
@@ -923,7 +1005,7 @@ priv struct Spot { result: ResultId, at: nt.base.Point }
 /// Finds the first room between floats that fits the child, whose size may depend on the room.
 /// `None` when it would have to go below `edge` and `may_abort` is set. LayoutNewFormattingContext in Blink.
 priv fn find_spot(
-    mut w: Work, input: Input, f: Block, id: BoxId, c: BoxNode, margins: nt.style.Sides<nt.base.Lu>, edge: nt.base.Lu, may_abort: bool
+    mut w: Work, input: Input, f: Block, id: BoxId, c: BoxNode, margins: nt.style.Sides<nt.base.Lu>, edge: nt.base.Lu, may_abort: bool, trims: u8
 ) -> Option<Spot> needs { nt.text.Shaper } {
     let raw = input.styles.surround_of(c.style).margin
     let rtl = input.styles.text_of(f.style).rtl
@@ -944,7 +1026,7 @@ priv fn find_spot(
         let right = if is_free { room.right.sub(margins.right) } else { room.right.min(end.sub(at_least_zero(margins.right))) }
         let available = at_least_zero(at_least_zero(right.sub(left)).add(across(margins)))
         let space = Space {
-            available_inline: available, new_context: true, ..child_space(input, f, c)
+            available_inline: available, new_context: true, trims, ..child_space(input, f, c)
         }
         if is_table(input.styles, c) { space = table_space(mut w, input, id, space) }
         w.strip.restore(strip)
