@@ -73,8 +73,9 @@ which is the worst property a testing tool can have. C keeps B's design and make
 We give no dates, since we haven't measured our own pace yet. The share of harness fixtures that pass is the
 progress figure to trust. Two risks stand out:
 
-- **Skia versions.** The prebuilt Skia is release 158, and the reference is Chromium 161. If text or
-  curves differ because of that, we build Skia at Chromium's own revision.
+- **Skia versions.** Skia is compiled from the commit and with the settings of the reference Chromium
+  (`native/deps/skia`). Both decide the last bits of curves, blurs and blending. When the reference moves,
+  `lock.txt` and `config.h` have to move with it.
 - **Font selection.** Chromium asks CoreText and then applies its own rules. Our text layer must
   apply the same rules, not just call the same API.
 
