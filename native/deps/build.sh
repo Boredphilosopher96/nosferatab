@@ -139,6 +139,8 @@ build_v8() {
   # The rest is as in the library's own arguments, which are next to it with .gn at the end of the name.
   local defs=(-DV8_COMPRESS_POINTERS -DV8_COMPRESS_POINTERS_IN_SHARED_CAGE -DV8_31BIT_SMIS_ON_64BIT_ARCH -DV8_ENABLE_SANDBOX
     -DV8_ARRAY_BUFFER_INTERNAL_FIELD_COUNT=0 -DV8_ARRAY_BUFFER_VIEW_INTERNAL_FIELD_COUNT=0 -DV8_PROMISE_INTERNAL_FIELD_COUNT=0)
+  # The library with V8's checks (native/deps/v8/build.sh DIR checks) has larger classes in its headers.
+  if grep -q "^v8-lib|$os|.*-checks" "$here/lock.txt"; then defs+=(-DV8_ENABLE_MEMORY_ACCOUNTING_CHECKS); fi
   for src in nt_v8 nt_v8_ahead nt_v8_cbor nt_v8_code nt_v8_inspector nt_v8_watch; do
     # $want has all that this library is made from. Kept bytecode is only good for the same one.
     compile "$tmp" "$native/v8/$src.cc" -isystem "$inc" "${defs[@]}" "-DNT_V8_BUILD=\"$want\""
