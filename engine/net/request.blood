@@ -41,6 +41,8 @@ pub struct Ask {
     pub cache: CacheMode
     /// Hands the answer over piece by piece instead of at its end.
     pub stream: bool
+    /// A stranger has redirected it to another stranger, so that servers hear of no origin.
+    pub is_tainted: bool
 }
 
 /// Who asks when a document or worker at this address does. One with a `blob:` address belongs to the
@@ -59,7 +61,7 @@ pub fn Ask.get(url: Url, purpose: Purpose, owner: u32, from: Url) -> Ask {
         policy: .StrictOriginWhenCrossOrigin
         mode: match purpose { .Document => .Navigate, .Font | .Fetch | .Module => .Cors, _ => .NoCors }
         credentials: match purpose { .Font | .Fetch | .Module => .SameOrigin, _ => .Include }
-        on_redirect: .Follow, cache: .Default, stream: false
+        on_redirect: .Follow, cache: .Default, stream: false, is_tainted: false
     }
 }
 
@@ -198,7 +200,7 @@ priv fn is_foreign(ask: Ask, url: Url, strayed: bool) -> bool {
     // Chromium lets a page opened from a file use fonts next to it, but no modules. Here those work too,
     // and the page notes it.
     if (ask.purpose == .Module || ask.purpose == .Font) && ask.from.scheme == "file" && url.scheme == "file" { return false }
-    ask.from.scheme != "about" && (strayed || !same_origin(ask.from, url))
+    strayed || !same_origin(ask.from, url)
 }
 
 /// Everything that goes out with a request but its cookies.
@@ -227,7 +229,7 @@ priv fn default_headers(ask: Ask, url: Url, strayed: bool, user_agent: str) -> V
 }
 
 /// A file has no origin that a server could know.
-priv fn origin_header(ask: Ask) -> str { if ask.from.is_http() { ask.from.origin() } else { "null" } }
+priv fn origin_header(ask: Ask) -> str { if ask.from.is_http() && !ask.is_tainted { ask.from.origin() } else { "null" } }
 
 /// https://fetch.spec.whatwg.org/#append-a-request-origin-header. Without CORS the policy has a say.
 priv fn sent_origin(ask: Ask, url: Url) -> str {
@@ -244,18 +246,44 @@ priv fn sent_origin(ask: Ask, url: Url) -> str {
 priv fn is_simple_header(h: Header) -> bool {
     let n = std.text.ascii_lower_str(h.name)
     if h.value.len() > 128 { return false }
-    if n == "accept" || n == "accept-language" || n == "content-language" { return true }
-    if n == "range" { return h.value.starts_with("bytes=") }
+    if n == "accept-language" || n == "content-language" {
+        for b in std.bytes.of_str(h.value) { if !std.text.is_ascii_alnum(b) && b != ' ' && b != '*' && b != ',' && b != '-' && b != '.' && b != ';' && b != '=' { return false } }
+        return true
+    }
+    if n == "range" { return is_simple_range(h.value) }
+    for b in std.bytes.of_str(h.value) { if is_unsafe_byte(b) { return false } }
+    if n == "accept" { return true }
     if n != "content-type" { return false }
     let mime: str = std.text.ascii_lower_str(h.value).split(";")[0].trim()
     mime == "application/x-www-form-urlencoded" || mime == "multipart/form-data" || mime == "text/plain"
 }
 
+/// Without CORS no server gets to say what it accepts, so only what a form could send may go out.
+pub fn is_no_cors_header(h: Header) -> bool { is_simple_header(h) && !h.name.eq_ignore_ascii_case("range") }
+
+/// https://fetch.spec.whatwg.org/#cors-unsafe-request-header-byte
+priv fn is_unsafe_byte(b: u8) -> bool {
+    b < 0x20 && b != '\t' || b == 0x7f || b == '"' || b == '(' || b == ')' || b == ':' || b == '<' || b == '>' || b == '?' || b == '@'
+        || b == '[' || b == '\\' || b == ']' || b == '{' || b == '}'
+}
+
+/// `bytes=5-` or `bytes=5-9`.
+priv fn is_simple_range(v: view str) -> bool {
+    if !v.starts_with("bytes=") { return false }
+    let dash = v.find("-") ?? return false
+    if dash == 6 { return false }
+    for i in 6..v.len() { if i != dash && (v.byte(i) < '0' || v.byte(i) > '9') { return false } }
+    true
+}
+
 /// The names that a preflight has to ask about, in lowercase and sorted.
 priv fn unsafe_headers(ask: Ask) -> Vec<str> {
     let out: Vec<str> = []
+    // Many small ones could carry as much as a large one.
+    let size: u64 = 0
+    for h in ask.headers { if is_simple_header(h) { size += h.value.len() } }
     for h in ask.headers {
-        if !is_simple_header(h) { out.push(std.text.ascii_lower_str(h.name)) }
+        if size > 1024 || !is_simple_header(h) { out.push(std.text.ascii_lower_str(h.name)) }
     }
     out.sort()
     out
@@ -325,7 +353,9 @@ priv fn is_bad_port(port: u16) -> bool {
 
 /// Why `ask` may not go to `url` at all, or empty.
 priv fn refusal(ask: Ask, url: Url) -> str {
-    if url.scheme == "file" && ask.from.scheme != "file" && ask.from.scheme != "about" { return "net::ERR_ACCESS_DENIED" }
+    // Only a driver opens files from `about:blank`. What it put into such a page is as strange as any other.
+    if url.scheme == "file" && ask.from.scheme != "file" && (ask.from.scheme != "about" || ask.mode != .Navigate) { return "net::ERR_ACCESS_DENIED" }
+    if ask.mode == .NoCors && ask.method != "GET" && ask.method != "HEAD" && ask.method != "POST" { return "net::ERR_FAILED" }
     if ask.mode == .SameOrigin && is_foreign(ask, url, false) { return "net::ERR_FAILED" }
     if url.is_http() && url.port is .Some(p) {
         if is_bad_port(p) { return "net::ERR_UNSAFE_PORT" }
