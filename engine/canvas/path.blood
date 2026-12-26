@@ -1,0 +1,261 @@
+/// The path of a context and `Path2D`, after Blink's `canvas_path.cc`.
+namespace nt.canvas
+
+// A path is verbs, each followed by its numbers. Arcs stay arcs until Skia draws them, so that they
+// come out exactly as Blink's.
+const PATH_MOVE: u32 = 0
+const PATH_LINE: u32 = 1
+const PATH_QUAD: u32 = 2
+const PATH_CUBIC: u32 = 3
+const PATH_CLOSE: u32 = 4
+/// x y w h, then x and y radius of each corner from the top left clockwise.
+const PATH_RRECT: u32 = 5
+/// Center x y, radii, rotation, start and end angle.
+const PATH_ELLIPSE: u32 = 6
+/// The corner, the point after it, radius.
+const PATH_ARC_TO: u32 = 7
+/// 6 numbers: moves everything before it.
+const PATH_TRANSFORM: u32 = 8
+/// Control point, end point, weight.
+const PATH_CONIC: u32 = 9
+
+pub struct Path {
+    pub words: std.bytes.Bytes
+    /// Where a line goes on from, which decides whether some arcs are lines.
+    priv at: (f64, f64)
+    priv start: (f64, f64)
+}
+
+pub fn Path.new() -> Path { Path { words: std.bytes.Bytes.new(), at: (0.0, 0.0), start: (0.0, 0.0) } }
+pub fn Path.is_empty(p: Path) -> bool { p.words.is_empty() }
+pub fn Path.clear(mut p: Path) { p.words.clear() }
+
+priv fn finite(values: [f64]) -> bool {
+    for v in values { if !std.f64.is_finite(v.to_f32().to_f64()) { return false } }
+    true
+}
+
+priv fn verb(mut p: Path, v: u32, values: [f64]) {
+    p.words.push_u32_le(v)
+    for x in values { p.words.push_u32_le(x.to_f32().to_bits()) }
+}
+
+pub fn Path.close(mut p: Path) {
+    if p.is_empty() { return }
+    verb(mut p, PATH_CLOSE, [])
+    p.at = p.start
+}
+pub fn Path.move_to(mut p: Path, x: f64, y: f64) {
+    if !finite([x, y]) { return }
+    verb(mut p, PATH_MOVE, [x, y])
+    p.at = (x, y)
+    p.start = (x, y)
+}
+pub fn Path.line_to(mut p: Path, x: f64, y: f64) {
+    if p.is_empty() { return p.move_to(x, y) }
+    if !finite([x, y]) { return }
+    verb(mut p, PATH_LINE, [x, y])
+    p.at = (x, y)
+}
+pub fn Path.quad_to(mut p: Path, v: [f64; 4]) {
+    if !finite(v) { return }
+    if p.is_empty() { p.move_to(v[0], v[1]) }
+    verb(mut p, PATH_QUAD, v)
+    p.at = (v[2], v[3])
+}
+pub fn Path.cubic_to(mut p: Path, v: [f64; 6]) {
+    if !finite(v) { return }
+    if p.is_empty() { p.move_to(v[0], v[1]) }
+    verb(mut p, PATH_CUBIC, v)
+    p.at = (v[4], v[5])
+}
+
+/// The radius is not negative.
+pub fn Path.arc_to(mut p: Path, x1: f64, y1: f64, x2: f64, y2: f64, r: f64) {
+    if !finite([x1, y1, x2, y2, r]) { return }
+    let (x, y) = p.at
+    if p.is_empty() { return p.move_to(x1, y1) }
+    if x1 == x && y1 == y || x1 == x2 && y1 == y2 || r == 0.0 { return p.line_to(x1, y1) }
+    verb(mut p, PATH_ARC_TO, [x1, y1, x2, y2, r])
+    // Where the circle touches the second line.
+    let (ax, ay) = (x - x1, y - y1)
+    let (bx, by) = (x2 - x1, y2 - y1)
+    let (la, lb) = (std.f64.sqrt(ax * ax + ay * ay), std.f64.sqrt(bx * bx + by * by))
+    let cos = (ax * bx + ay * by) / (la * lb)
+    let sin = std.f64.sqrt(std.f64.max(0.0, 1.0 - cos * cos))
+    let reach = if sin > 0.0 { r * (1.0 + cos) / sin / lb } else { 0.0 }
+    p.at = if std.f64.is_finite(reach) { (x1 + bx * reach, y1 + by * reach) } else { (x1, y1) }
+}
+
+/// `CanonicalizeAngle` and `AdjustEndAngle`, in 32 bits as there.
+priv fn sweep(start: f64, end: f64, ccw: bool) -> (f64, f64) {
+    let turn: f32 = 6.2831855
+    let from = start.to_f32()
+    let to = end.to_f32()
+    let first = from % turn
+    if first < 0.0 {
+        first += turn
+        // A tiny negative angle comes out as a whole turn.
+        if first >= turn { first -= turn }
+    }
+    let last = to + (first - from)
+    if !ccw && last - first >= turn { last = first + turn }
+    else if ccw && first - last >= turn { last = first - turn }
+    else if !ccw && first > last { last = first + (turn - (first - last) % turn) }
+    else if ccw && first < last { last = first - (turn - (last - first) % turn) }
+    (first.to_f64(), last.to_f64())
+}
+
+/// The point of an ellipse at an angle. The shape is its center, its radii, and cosine and sine of its
+/// rotation.
+priv fn spot(shape: [f64; 6], angle: f64) -> (f64, f64) {
+    let (u, v) = (shape[2] * std.f64.cos(angle), shape[3] * std.f64.sin(angle))
+    (shape[0] + u * shape[4] - v * shape[5], shape[1] + u * shape[5] + v * shape[4])
+}
+
+/// `rx` and `ry` are not negative.
+pub fn Path.ellipse(mut p: Path, x: f64, y: f64, rx: f64, ry: f64, rotation: f64, start: f64, end: f64, ccw: bool) {
+    if !finite([x, y, rx, ry, rotation, start, end]) { return }
+    let (first, last) = sweep(start, end, ccw)
+    let shape = [x, y, rx, ry, std.f64.cos(rotation), std.f64.sin(rotation)]
+    let (sx, sy) = spot(shape, first)
+    let (ex, ey) = spot(shape, last)
+    let fresh = p.is_empty()
+    if rx == 0.0 || ry == 0.0 || start == end {
+        // `DegenerateEllipse`
+        p.line_to(sx, sy)
+        if rx == 0.0 && ry == 0.0 || start == end { return }
+        let half: f64 = 1.5707963267948966
+        if last > first {
+            let a = first - first % half + half
+            while a < last {
+                let (hx, hy) = spot(shape, a)
+                p.line_to(hx, hy)
+                a += half
+            }
+        } else {
+            let a = first - first % half
+            while a > last {
+                let (hx, hy) = spot(shape, a)
+                p.line_to(hx, hy)
+                a -= half
+            }
+        }
+        p.line_to(ex, ey)
+        return
+    }
+    verb(mut p, PATH_ELLIPSE, [x, y, rx, ry, rotation, first, last])
+    if fresh { p.start = (sx, sy) }
+    p.at = (ex, ey)
+}
+
+pub fn Path.rect(mut p: Path, x: f64, y: f64, w: f64, h: f64) {
+    if !finite([x, y, w, h]) { return }
+    p.move_to(x, y)
+    if w == 0.0 && h == 0.0 { return }
+    p.line_to(x + w, y)
+    p.line_to(x + w, y + h)
+    p.line_to(x, y + h)
+    p.close()
+}
+
+/// `radii` are x and y of each corner, from the top left clockwise, and none is negative.
+pub fn Path.round_rect(mut p: Path, x: f64, y: f64, w: f64, h: f64, radii: [f64; 8]) {
+    if !finite([x, y, w, h]) || !finite(radii) { return }
+    let r = radii
+    // With a negative size the corners trade places.
+    if w < 0.0 { r = [r[2], r[3], r[0], r[1], r[6], r[7], r[4], r[5]] }
+    if h < 0.0 { r = [r[6], r[7], r[4], r[5], r[2], r[3], r[0], r[1]] }
+    if w == 0.0 || h == 0.0 {
+        p.rect(x, y, w, h)
+        return
+    }
+    let (left, top) = (std.f64.min(x, x + w), std.f64.min(y, y + h))
+    verb(mut p, PATH_RRECT, [left, top, std.f64.abs(w), std.f64.abs(h), r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]])
+    p.move_to(x, y)
+}
+
+/// Appends SVG path data, up to the first mistake in it.
+pub fn Path.data(mut p: Path, text: [u8]) {
+    let outline = nt.svg.Path.new()
+    let _ = outline.data(text)
+    let next: u64 = 0
+    for v in outline.verbs {
+        let count = nt.svg.COORDS[v.to_u64()].to_u64()
+        let n = [outline.coords[next + i].to_f64() for i in 0u64..count]
+        next += count
+        match v {
+            nt.svg.MOVE => p.move_to(n[0], n[1])
+            nt.svg.LINE => p.line_to(n[0], n[1])
+            nt.svg.QUAD => p.quad_to([n[0], n[1], n[2], n[3]])
+            nt.svg.CUBIC => p.cubic_to([n[0], n[1], n[2], n[3], n[4], n[5]])
+            nt.svg.CONIC => {
+                verb(mut p, PATH_CONIC, n)
+                p.at = (n[2], n[3])
+            }
+            nt.svg.CLOSE => p.close()
+            _ => { }
+        }
+    }
+}
+
+/// Moves all of the path.
+pub fn Path.transform(mut p: Path, m: Matrix) {
+    if p.is_empty() || m == IDENTITY { return }
+    verb(mut p, PATH_TRANSFORM, [m.a, m.b, m.c, m.d, m.e, m.f])
+    let ((x, y), (sx, sy)) = (p.at, p.start)
+    p.at = m.apply(x, y)
+    p.start = m.apply(sx, sy)
+}
+
+/// `Path2D.addPath`. Adds nothing when `m` can't be undone.
+pub fn Path.add(mut p: Path, other: Path, m: Matrix) {
+    if other.is_empty() { return }
+    // A transform moves all that is before it, so undo this one for what was here already.
+    let before = p.words.len()
+    let moves = m != IDENTITY || holds_transform(other.words.view_of())
+    if moves && before > 0 {
+        let .Some(own) = undo_of(other.words.view_of(), m) else { return }
+        verb(mut p, PATH_TRANSFORM, [own.a, own.b, own.c, own.d, own.e, own.f])
+    }
+    p.words.push_bytes(other.words.view_of())
+    if m != IDENTITY { verb(mut p, PATH_TRANSFORM, [m.a, m.b, m.c, m.d, m.e, m.f]) }
+    let ((x, y), (sx, sy)) = (other.at, other.start)
+    p.at = m.apply(x, y)
+    p.start = m.apply(sx, sy)
+}
+
+priv const VERB_WORDS: [u64; 10] = [2, 2, 4, 6, 0, 12, 7, 5, 6, 5]
+
+priv fn read(b: [u8], at: u64) -> u32 { b[at].to_u32() | b[at + 1].to_u32() << 8 | b[at + 2].to_u32() << 16 | b[at + 3].to_u32() << 24 }
+
+priv fn holds_transform(b: [u8]) -> bool {
+    let at: u64 = 0
+    while at < b.len() {
+        let v = read(b, at)
+        if v == PATH_TRANSFORM { return true }
+        at += 4 + 4 * VERB_WORDS[v.to_u64()]
+    }
+    false
+}
+
+/// What undoes all the transforms of a path and then `last`.
+priv fn undo_of(b: [u8], last: Matrix) -> Option<Matrix> {
+    let all = IDENTITY
+    let at: u64 = 0
+    while at < b.len() {
+        let v = read(b, at)
+        if v == PATH_TRANSFORM {
+            let v = [std.f32.from_bits(read(b, at + 4 + 4 * i)).to_f64() for i in 0u64..6]
+            all = Matrix { a: v[0], b: v[1], c: v[2], d: v[3], e: v[4], f: v[5] }.mul(all)
+        }
+        at += 4 + 4 * VERB_WORDS[v.to_u64()]
+    }
+    last.mul(all).invert()
+}
+
+pub fn Path.duplicate(p: Path) -> Path {
+    let words = std.bytes.Bytes.new()
+    words.push_bytes(p.words.view_of())
+    Path { words, at: p.at, start: p.start }
+}
