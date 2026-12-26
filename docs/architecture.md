@@ -290,6 +290,9 @@ cell at a time.
 - Encoding is asynchronous. Changed strips wait for it packed: a block that equals the row above is
   only marked. Up to 3 MB may wait, or 12 MB while the encoder starts, which takes 0.1 to 0.3 s. If more would wait, the next frame is skipped and counted, and the
   page never waits.
+- A command's result is drawn after its answer has gone out, so an agent that pauses between two commands
+  doesn't wait for the recording. A command that takes page time gets one frame at its end, and one for what
+  was on screen long enough before that.
 - In virtual time no frame is skipped. The page's clock stands still until there is room for the frame.
 - A contact sheet is made from the video's own frames while recording, by averaging only the strips that
   changed. Up to nine small pictures are held, about 1.2 MB. Screencasts are drawn at their own scale
