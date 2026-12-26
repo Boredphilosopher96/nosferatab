@@ -92,9 +92,15 @@ Checked with Blood 0.0.23. Add what you learn, with how you checked it.
   build a small executable with `--release`. `dbg` prints nothing there, so use `std.sys.Stdio.write_out`.
 - **`blood test` skips most tests that passed before on the same code,** but only in the same directory:
   another checkout of the same commit runs them all again. `BLOOD_NO_VERDICT_CACHE=1` runs every test.
+- **A list comprehension only lends its elements,** also over `move v`. To keep whole structs, use
+  `v.retain(...)`, or a loop with `out.push(move e)`.
+- **`assert [a, b] == [...]` doesn't print the texts when it fails.** Compare one `str` to see them.
 - **`std.Map.get` fails with `std.NotFound`** instead of giving an `Option`: `m.get(k) catch { std.NotFound { .. } => return .None }`.
 - A `for` loop only lends its items, also those of a list that nobody else has. `Vec.drain_with { move x => … }`
   gives them away, from first to last.
 - **`is .Some(x)` binds a copy** when the value can be copied, so changing `x` changes nothing outside.
 - **In an `is` pattern, `A | B` means either of the two,** also for flags. To ask for both bits, write
   `c.op == A | B`.
+- **`let l = p.list[i].part` copies when `part` is owned,** also through a method that returns a view. A
+  copy of a style sheet for each `insertRule` made 2,000 of them take 27 ms instead of 5. Read through
+  small methods that return one field in place.

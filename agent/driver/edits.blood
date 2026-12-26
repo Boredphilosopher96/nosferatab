@@ -1,0 +1,206 @@
+/// What an Elements panel changes: style sheets, `style` attributes and nodes.
+namespace nt.driver
+
+/// The rule that a `style` attribute stands for, without declarations.
+fn inline_rule(n: nt.base.NodeId, text: view str) -> nt.style.MatchedRule {
+    nt.style.MatchedRule {
+        origin: .StyleAttribute, selector: "", within: [], owner: n, sheet: .None, url: "", line: 1, column: 1, specificity: 0, layer: nt.style.UNLAYERED
+        body: text.to_owned(), body_from: (1, 1), body_to: nt.css.position(text, text.len().to_u32()), declared: []
+    }
+}
+
+/// The declarations in comments of a rule's body, one in each. `from` is where the body starts.
+fn disabled(mut names: nt.base.Atoms, body: view str, from: (u32, u32)) -> Vec<nt.proto.DeclInfo> {
+    let out: Vec<nt.proto.DeclInfo> = []
+    if !body.contains("/*") { return out }
+    let quote: u8 = 0
+    let depth: u32 = 0
+    let places = nt.css.Places.new(from)
+    let i: u64 = 0
+    while i < body.len() {
+        let c = body.byte(i)
+        if c == '\\' { i += 1 } else if quote != 0 { if c == quote || c == '\n' { quote = 0 } } else if c == '"' || c == '\'' { quote = c }
+        else if c == '{' { depth += 1 } else if c == '}' { depth = depth.saturating_sub(1) }
+        else if c == '/' && i + 1 < body.len() && body.byte(i + 1) == '*' {
+            let len = body[i + 2..].find("*/") ?? { return out }
+            let end = i + 2 + len + 2
+            let inner = nt.css.Block.parse(mut names, body[i + 2..i + 2 + len].clone())
+            if depth == 0 && inner.decls.len() == 1 && (inner.decls[0].is_custom() || inner.decls[0].prop != nt.css.PropId.unknown()) {
+                let d = inner.decls[0]
+                let (line, column) = places.find(body, i.to_u32())
+                let (end_line, end_column) = places.find(body, end.to_u32())
+                out.push(nt.proto.DeclInfo {
+                    name: if d.is_custom() { names.text(d.name).to_owned() } else { nt.css.decl_name(inner.text, d) }
+                    value: inner.text[d.value.start.to_u64()..d.value.end.to_u64()].clone(), important: d.is_important(), valid: true, disabled: true
+                    text: body[i..end].clone(), line, column, end_line, end_column
+                })
+            }
+            i = end
+            continue
+        }
+        i += 1
+    }
+    out
+}
+
+/// Whether `text` in the place of a part of a rule leaves what is around it alone.
+priv fn fits(mut names: nt.base.Atoms, part: nt.proto.StylePart, text: view str) -> bool {
+    let whole = match part {
+        .Body => "x{$text}y{z:1}"
+        .Selector => "$text{z:1}y{z:1}"
+        .Rule => "$text y{z:1}"
+        .Whole => { return true }
+    }
+    let sheet = nt.css.Sheet.parse(mut names, whole, nt.css.Options {})
+    if sheet.rules.is_empty() { return false }
+    let next = sheet.rules[0].end.to_u64()
+    if next + 1 != sheet.rules.len() || sheet.slice(sheet.rules[next].prelude) != "y" { return false }
+    match part {
+        .Body => sheet.slice(sheet.rules[0].prelude) == "x"
+        .Selector => sheet.rules[0].kind == .Style && sheet.slice(sheet.rules[0].prelude) == text.trim()
+        _ => true
+    }
+}
+
+/// What to put back when a later edit fails.
+priv enum Before { Sheet { serial: u32, text: str }, Attribute { node: nt.base.NodeId, text: Option<str> } }
+
+fn edit_styles(mut p: nt.page.Page, edits: [nt.proto.StyleEdit]) -> nt.proto.Answer needs { nt.text.Shaper } fails { nt.proto.Failure } {
+    let before: Vec<Before> = []
+    let rules: Vec<nt.proto.RuleInfo> = []
+    let problem: Option<nt.proto.Failure> = .None
+    for k in 0..edits.len() {
+        let e = edits[k]
+        match try edit_one(mut p, e, mut before) {
+            .Ok(r) => rules.push(move r)
+            .Err(f) => {
+                problem = .Some(if e.part == .Body { failure(f.code, "Failed applying edit #$k: ${f.message}", "") } else { move f })
+                break
+            }
+        }
+    }
+    let .Some(f) = move problem else { return .Edited { rules } }
+    while before.try_pop() is .Some(b) {
+        match b {
+            .Sheet { serial, text } => p.edit_sheet(serial, text)
+            .Attribute { node, text } => match text {
+                .Some(t) => p.doc.set_attr(mut p.names, node, nt.base.names.STYLE, t)
+                .None => p.doc.remove_attr(node, nt.base.names.STYLE)
+            }
+        }
+    }
+    fail f
+}
+
+priv fn edit_one(mut p: nt.page.Page, e: nt.proto.StyleEdit, mut before: Vec<Before>) -> nt.proto.RuleInfo needs { nt.text.Shaper } fails { nt.proto.Failure } {
+    if !fits(mut p.names, e.part, e.text) {
+        let what = match e.part { .Body => "Style text", .Selector => "Selector or media text", _ => "Rule text" }
+        fail failure("bad_argument", "SyntaxError $what is not valid.", "")
+    }
+    if e.owner is .Some(t) {
+        let n = styled_at(mut p, t)?
+        let old: Option<str> = match p.doc.attr(n, nt.base.names.STYLE) { .Some(v) => .Some(v.to_owned()), .None => .None }
+        let text = splice(old ?? "", e)?
+        before.push(.Attribute { node: n, text: move old })
+        p.doc.set_attr(mut p.names, n, nt.base.names.STYLE, text)
+        p.bring_to(.Layout)
+        for r in p.styles.matched_rules(p.doc, mut p.names, p.states, n, .None) { if r.origin == .StyleAttribute { return rule_info(mut p, r) } }
+        let now = (p.doc.attr(n, nt.base.names.STYLE) ?? "").to_owned()
+        return rule_info(mut p, inline_rule(n, now))
+    }
+    p.write_sheets()
+    let old = p.styles.sheet_text(e.sheet) ?? { fail failure("not_found", "No style sheet with given id found", "") }
+    if e.part == .Whole {
+        before.push(.Sheet { serial: e.sheet, text: old })
+        p.edit_sheet(e.sheet, e.text.clone())
+        return rule_info(mut p, inline_rule(nt.base.NodeId.none(), ""))
+    }
+    let at = nt.css.offset_at(old, e.line, e.column) ?? { fail misplaced() }
+    let is_there = match e.part {
+        .Body => match p.styles.rule_at(p.names, e.sheet, at, .Around) {
+            .Some(r) => r.body_from == (e.line, e.column) && r.body_to == (e.end_line, e.end_column)
+            .None => false
+        }
+        .Selector => match p.styles.rule_at(p.names, e.sheet, at, .From) {
+            .Some(r) => (r.line, r.column) == (e.line, e.column) && nt.css.offset_at(old, e.end_line, e.end_column) == .Some(at + r.selector.len().to_u32())
+            .None => false
+        }
+        _ => true
+    }
+    if !is_there { fail misplaced() }
+    let text = splice(old, e)?
+    before.push(.Sheet { serial: e.sheet, text: old })
+    p.edit_sheet(e.sheet, text)
+    let place: nt.style.RulePlace = if e.part == .Body { .Around } else { .From }
+    let now = p.styles.rule_at(p.names, e.sheet, at, place) ?? { fail failure("bad_argument", "SyntaxError Rule text is not valid.", "") }
+    rule_info(mut p, now)
+}
+
+priv fn misplaced() -> nt.proto.Failure { failure("not_found", "NotFoundError Source range didn't match existing style source range", "") }
+
+/// `old` with the text of the edit in its place.
+priv fn splice(old: view str, e: nt.proto.StyleEdit) -> str fails { nt.proto.Failure } {
+    let from = nt.css.offset_at(old, e.line, e.column) ?? { fail misplaced() }
+    let to = nt.css.offset_at(old, e.end_line, e.end_column) ?? { fail misplaced() }
+    if from > to { fail misplaced() }
+    "${old[0..from.to_u64()]}${e.text}${old[to.to_u64()..]}"
+}
+
+fn markup(mut p: nt.page.Page, target: nt.proto.Target) -> nt.proto.Answer needs { nt.text.Shaper } fails { nt.proto.Failure } {
+    let n = node_at(mut p, target)?
+    .Text { text: nt.html.serialize(p.doc, p.names, n, false) }
+}
+
+/// Runs in a world of its own, so that the page's scripts can't get in between.
+priv const ALTER: str = r#"(node, what, a, b) => {
+  const parse = (html) => { const t = document.createElement('template'); t.innerHTML = html; return t.content; };
+  if (what === 'set') node.setAttribute(a, b);
+  else if (what === 'drop') node.removeAttribute(a);
+  else if (what === 'value') node.nodeValue = a;
+  else if (what === 'remove') node.remove();
+  else if (what === 'markup') node.outerHTML = a;
+  else {
+    // `svg` attributes keep their case only inside of an `svg`.
+    const inside = node.namespaceURI === 'http://www.w3.org/2000/svg';
+    const made = parse(inside ? `<svg><g ${a}></g></svg>` : `<span ${a}></span>`).firstChild;
+    const all = [...(inside ? made?.firstChild : made)?.attributes ?? []];
+    if (a.trim() && !all.length) throw new Error('Could not parse value as attributes');
+    let kept = false;
+    for (const x of all) {
+      node.setAttribute(x.name, x.value);
+      kept ||= x.name === b.toLowerCase();
+    }
+    if (b && !kept) node.removeAttribute(b);
+  }
+}"#
+
+fn Browser.alter(mut b: Browser, i: u64, target: nt.proto.Target, change: nt.proto.NodeChange) -> nt.proto.Answer
+    needs { nt.script.Js, nt.text.Shaper } fails { nt.proto.Failure }
+{
+    let h = b.tabs[i].host
+    let node = found(h.page.with({ mut p => try handle_of(mut p, sessionless(target)) }))?
+    let (what, one, two) = match change {
+        .SetAttribute { name, value } => ("set", name.clone(), value.clone())
+        .SetAttributes { text, name } => ("all", text.clone(), name.clone())
+        .DropAttribute { name } => ("drop", name.clone(), "")
+        .SetValue { value } => ("value", value.clone(), "")
+        .SetMarkup { html } => ("markup", html.clone(), "")
+        .Remove => ("remove", "", "")
+    }
+    let world = b.world(i, "nosferatab-inspector")
+    let seen = h.realm({ mut r => r.problems.len() }) ?? 0
+    let .Some(f) = nt.script.run_script(h, world, ALTER, "", 1) else { fail failure("internal", "the page is busy", "") }
+    let args = [nt.script.wrap_node(h.page, world, node), nt.script.Js.text(what), nt.script.Js.text(one), nt.script.Js.text(two)]
+    let this = nt.script.Js.undefined()
+    let done = nt.script.invoke(h, world, f, this, args)
+    for a in args { nt.script.Js.drop_value(a) }
+    nt.script.Js.drop_value(this)
+    nt.script.Js.drop_value(f)
+    if done is .Some(v) {
+        nt.script.Js.drop_value(v)
+        return .Done
+    }
+    // The error is the inspector's and not one of the page.
+    let why = h.realm() { mut r => if r.problems.len() > seen { match r.problems.try_pop() { .Some(x) => x.message, .None => "" } } else { "" } }
+    fail failure("bad_argument", why ?? "", "")
+}

@@ -1,0 +1,234 @@
+/// Which answers Chromium saves instead of showing, and under which name.
+namespace nt.net
+
+/// What a `Content-Disposition` header says.
+priv struct Disposition { is_attachment: bool, name: str }
+
+/// After net/http/http_content_disposition.cc. The first of each parameter counts, and `filename*` wins.
+priv fn disposition_of(value: view str) -> Disposition {
+    let kind_end = value.find(";") ?? value.len()
+    let kind = value[0..kind_end].trim()
+    let out = Disposition { is_attachment: !kind.is_empty() && !kind.contains("=") && !kind.eq_ignore_ascii_case("inline"), name: "" }
+    let plain: Option<str> = .None
+    let extended: Option<str> = .None
+    // Without a type, the parameters begin at once.
+    let i = if kind.contains("=") { 0 } else { kind_end }
+    while i < value.len() {
+        while i < value.len() && (value.byte(i) == ';' || value.byte(i) <= ' ') { i += 1 }
+        let from = i
+        while i < value.len() && value.byte(i) != '=' && value.byte(i) != ';' { i += 1 }
+        let word = value[from..i].trim().lower()
+        if i >= value.len() || value.byte(i) == ';' { continue }
+        i += 1
+        let (text, end) = parameter(value, i)
+        i = end
+        if word == "filename" && plain.is_none() { plain = .Some(decode_name(text)) }
+        if word == "filename*" && extended.is_none() { extended = extended_value(text) }
+    }
+    out.name = extended ?? plain ?? ""
+    out
+}
+
+/// The value that starts at `i`, quoted or not, and where it ends.
+priv fn parameter(value: view str, i: u64) -> (str, u64) {
+    let at = i
+    while at < value.len() && (value.byte(at) == ' ' || value.byte(at) == '\t') { at += 1 }
+    if at >= value.len() || value.byte(at) != '"' {
+        let end = at
+        while end < value.len() && value.byte(end) != ';' { end += 1 }
+        return (value[at..end].trim().clone(), end)
+    }
+    let out = std.bytes.Bytes.new()
+    at += 1
+    while at < value.len() && value.byte(at) != '"' {
+        if value.byte(at) == '\\' && at + 1 < value.len() { at += 1 }
+        out.push_byte(value.byte(at))
+        at += 1
+    }
+    while at < value.len() && value.byte(at) != ';' { at += 1 }
+    (std.text.from_utf8_lossy(out), at)
+}
+
+/// Headers come as Latin-1, but servers write UTF-8.
+priv fn decode_name(text: view str) -> str {
+    let raw = std.bytes.Bytes.new()
+    for v in text.chars() {
+        if v > 255 { return text.trim_start().clone() }
+        raw.push_byte(v.to_u8())
+    }
+    let bytes = percent_decoded(raw)
+    let out: Result<str, std.Malformed> = try std.text.from_utf8(bytes)
+    match move out { .Ok(s) => s.trim_start().clone(), .Err(_) => of_latin(bytes).trim_start().clone() }
+}
+
+priv fn of_latin(bytes: [u8]) -> str {
+    let out = ""
+    for b in bytes { std.text.push_char(mut out, std.text.Char(b.to_u32())) }
+    out
+}
+
+/// `UTF-8''na%C3%AFve.txt`, as RFC 5987 has it.
+priv fn extended_value(text: view str) -> Option<str> {
+    let first = text.find("'") ?? return .None
+    let second = first + 1 + (text[first + 1..].find("'") ?? return .None)
+    let bytes = percent_decoded(std.bytes.of_str(text[second + 1..]))
+    if text[0..first].eq_ignore_ascii_case("utf-8") { return .Some(std.text.from_utf8_lossy(bytes)) }
+    if !text[0..first].eq_ignore_ascii_case("iso-8859-1") { return .None }
+    .Some(of_latin(bytes))
+}
+
+/// Types whose real one Chromium finds out from the first bytes.
+pub fn is_vague(mime: view str) -> bool { mime is "" | "unknown/unknown" | "application/unknown" | "*/*" }
+
+/// Whether Chromium shows a document of this type. After blink's common/mime_util/mime_util.cc.
+pub fn is_shown(mime: view str) -> bool {
+    let slash = mime.find("/") ?? return false
+    let name = mime[slash + 1..]
+    match mime[0..slash] {
+        "text" => !(name is "calendar" | "x-calendar" | "x-vcalendar" | "vcalendar" | "vcard" | "x-vcard" | "directory" | "ldif" | "qif" | "x-qif" | "x-csv" | "x-vcf" | "rtf" | "comma-separated-values" | "csv" | "tab-separated-values" | "tsv" | "ofx" | "vnd.sun.j2me.app-descriptor" | "x-ms-iqy" | "x-ms-odc")
+        "image" => name is "png" | "x-png" | "apng" | "jpeg" | "jpg" | "pjpeg" | "gif" | "webp" | "avif" | "bmp" | "x-icon" | "vnd.microsoft.icon" | "x-xbitmap" | "svg+xml"
+        "application" => name is "json" | "javascript" | "x-javascript" | "ecmascript" | "x-ecmascript" | "xml" || name.ends_with("+json") || name.ends_with("+xml")
+        "audio" => name is "mpeg" | "mp3" | "x-mp3" | "mp4" | "x-m4a" | "wav" | "x-wav" | "wave" | "vnd.wave" | "ogg" | "webm" | "flac" | "aac"
+        "video" => name is "mp4" | "x-m4v" | "webm" | "ogg" | "x-matroska"
+        _ => false
+    }
+}
+
+/// Whether the status and headers already say that Chromium saves this answer.
+pub fn Head.is_file(h: Head) -> bool {
+    if find_header(h.headers, "content-disposition") is .Some(d) && disposition_of(d).is_attachment { return true }
+    if h.status == 204 || h.status == 205 { return false }
+    let mime = h.mime()
+    !is_vague(mime) && !is_shown(mime)
+}
+
+/// The usual ending for a type and, after it, others that go with it. After net/base/mime_util.cc.
+priv fn endings(mime: view str) -> view str {
+    match mime {
+        "text/html" => "html htm shtml shtm ehtml"
+        "text/plain" => "txt text"
+        "text/css" => "css"
+        "text/csv" => "csv"
+        "text/calendar" => "ics"
+        "text/markdown" => "md markdown"
+        "text/xml" => "xml"
+        "text/javascript" | "application/javascript" => "js mjs"
+        "application/json" => "json"
+        "application/xhtml+xml" => "xhtml xht xhtm"
+        "application/pdf" => "pdf"
+        "application/zip" => "zip"
+        "application/gzip" | "application/x-gzip" => "gz tgz"
+        "application/x-tar" => "tar"
+        "application/wasm" => "wasm"
+        "application/rtf" => "rtf"
+        "application/msword" => "doc dot"
+        "application/vnd.ms-excel" => "xls"
+        "application/vnd.ms-powerpoint" => "ppt"
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "docx"
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "xlsx"
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => "pptx"
+        "image/png" => "png"
+        "image/jpeg" => "jpeg jpg jfif pjpeg pjp"
+        "image/gif" => "gif"
+        "image/webp" => "webp"
+        "image/avif" => "avif"
+        "image/bmp" => "bmp"
+        "image/x-icon" | "image/vnd.microsoft.icon" => "ico"
+        "image/svg+xml" => "svg svgz"
+        "image/tiff" => "tiff tif"
+        "audio/mpeg" | "audio/mp3" => "mp3"
+        "audio/wav" => "wav"
+        "audio/ogg" => "ogg oga opus"
+        "audio/webm" => "webm weba"
+        "audio/flac" => "flac"
+        "video/mp4" => "mp4 m4v"
+        "video/webm" => "webm"
+        "message/rfc822" => "eml"
+        "multipart/related" => "mht mhtml"
+        _ => ""
+    }
+}
+
+/// File systems take no more bytes than this in a name.
+priv const MAX_NAME: u64 = 255
+
+/// What to call a saved answer: by its header, by what the link `asked` for, or by its address. After
+/// GetSuggestedFilename in net/base/filename_util_icu.cc. The page chooses all of these, so whatever comes
+/// in, the result is one name: never empty, `.` or `..`, and without separators or control characters.
+pub fn file_name(url: Url, headers: [Header], asked: view str, mime: view str) -> str {
+    let by_header = disposition_of(find_header(headers, "content-disposition") ?? "").name
+    let name = by_header.clone()
+    let generated = false
+    if name.is_empty() { name = asked.to_owned() }
+    if name.is_empty() && !(url.scheme is "data" | "blob" | "about") {
+        let last = url.path.clone()
+        let at_slash: Option<u64> = try std.text.rfind(last, "/")
+        if at_slash is .Some(slash) { last = last[slash + 1..].clone() }
+        std.enc.push_percent_decode_lossy(mut name, last)
+        // Behind a query stands a program, whose name says nothing about what it makes.
+        generated = !name.is_empty() && !url.query.is_empty()
+    }
+    name = tame(undotted(name))
+    if name.is_empty() { name = "download" }
+    if by_header.is_empty() { name = with_ending(name, mime, generated) }
+    shortened(name)
+}
+
+priv fn undotted(name: view str) -> str {
+    let (from, to) = (0u64, name.len())
+    while from < to && name.byte(from) == '.' { from += 1 }
+    while to > from && name.byte(to - 1) == '.' { to -= 1 }
+    name[from..to].clone()
+}
+
+/// After base/i18n/file_util_icu.cc.
+priv fn tame(name: view str) -> str {
+    let out = ""
+    let i: u64 = 0
+    for v in name.chars() {
+        let next = i + if v < 0x80 { 1 } else if v < 0x800 { 2 } else if v < 0x10000 { 3 } else { 4 }
+        let is_end = i == 0 || next == name.len()
+        let is_bad = v < 32 || v >= 127 && v < 160 || v is '"' | '*' | '/' | ':' | '<' | '>' | '?' | '\\' | '|'
+            || is_unseen(v) || is_end && (v is ' ' | '.' | '~' || v == 0xA0 || v == 0x3000)
+        if is_bad { out.push("_") } else { std.text.push_char(mut out, std.text.Char(v)) }
+        i = next
+    }
+    out
+}
+
+/// Characters that steer the text around them, noncharacters, and spaces that break lines.
+priv fn is_unseen(v: u32) -> bool {
+    v == 0xAD || v == 0x61C || v == 0x180E || v >= 0x200B && v <= 0x200F || v >= 0x2028 && v <= 0x202E || v >= 0x2060 && v <= 0x206F
+        || v == 0xFEFF || v >= 0xFFF9 && v <= 0xFFFD || v & 0xFFFE == 0xFFFE || v >= 0xFDD0 && v <= 0xFDEF || v >= 0xE0000 && v <= 0xE007F
+}
+
+priv fn ending_at(name: view str) -> u64 {
+    let i = name.len()
+    while i > 0 {
+        i -= 1
+        if name.byte(i) == '.' { return if i == 0 { name.len() } else { i } }
+    }
+    name.len()
+}
+
+/// Adds the ending that goes with the type, or `replaces` one that doesn't.
+priv fn with_ending(name: view str, mime: view str, replaces: bool) -> str {
+    let known = endings(mime).split(" ")
+    let dot = ending_at(name)
+    let has_one = dot + 1 < name.len()
+    if known[0].is_empty() || has_one && !replaces { return name.to_owned() }
+    if has_one {
+        let now = name[dot + 1..].lower()
+        if known.any({ e => e == now }) { return name.to_owned() }
+    }
+    "${name[0..dot]}.${known[0]}"
+}
+
+priv fn shortened(name: view str) -> str {
+    if name.len() <= MAX_NAME { return name.to_owned() }
+    let dot = ending_at(name)
+    let tail = if name.len() - dot <= 32 { name[dot..].clone() } else { "" }
+    let end = MAX_NAME - tail.len()
+    while !name.is_char_boundary(end) { end -= 1 }
+    "${name[0..end]}$tail"
+}

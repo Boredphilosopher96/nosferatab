@@ -26,6 +26,7 @@ const REACT_CONSTRUCT: f64 = 5.0
 const REACT_REGISTRY: f64 = 6.0
 const REACT_REGISTRY_CLASS: f64 = 7.0
 const REACT_MEND: f64 = 8.0
+const REACT_ADOPTED: f64 = 9.0
 
 /// Runs in the page's own world when a script first asks for `customElements`, so that other pages
 /// don't pay for it. Answers with `react`.
@@ -93,7 +94,7 @@ const CUSTOM_SETUP: str = r#"((define, make, mark, upgrade) => {
       defs.push(def);
       byName.set(name, def);
       byConstructor.set(constructor, def);
-      define(name, (def.connectedCallback ? 1 : 0) | (def.disconnectedCallback ? 2 : 0), ...observed);
+      define(name, (def.connectedCallback ? 1 : 0) | (def.disconnectedCallback ? 2 : 0) | (def.adoptedCallback ? 4 : 0), ...observed);
       const promise = waiting.get(name);
       waiting.delete(name);
       promise?.resolve(constructor);
@@ -158,6 +159,8 @@ const CUSTOM_SETUP: str = r#"((define, make, mark, upgrade) => {
       case 8:
         isDefining = false;
         for (const def of defs) def.stack.length = 0;
+        return;
+      case 9: def.adoptedCallback.call(target, name, value);
     }
   };
 })"#
@@ -213,7 +216,7 @@ priv fn create_custom(c: Call, args: [Arg], text: view str) -> bool needs { Js }
     let found = c.host.page.with({ mut p => if p.names.find(name) is .Some(a) { p.custom_named(a) } else { Option.None<u32> } })
     let .Some(.Some(index)) = found else { return false }
     let none = Js.undefined()
-    if ask_react(c.host, REACT_CREATE, none, index, .None) is .Some(made) {
+    if ask_react(c.host, REACT_CREATE, none, index, []) is .Some(made) {
         ret_own(made)
         Js.drop_value(none)
         return true
@@ -232,59 +235,79 @@ priv fn create_custom(c: Call, args: [Arg], text: view str) -> bool needs { Js }
 }
 
 /// Calls the script's `react`. `None` when it threw, which is reported.
-priv fn ask_react(h: Host, what: f64, target: Value, index: u32, attribute: Option<(nt.dom.AttrName, Option<str>)>) -> Option<Value> needs { Js } {
+priv fn ask_react(h: Host, what: f64, target: Value, index: u32, more: [Value]) -> Option<Value> needs { Js } {
     let .Some(.Some(react)) = with_objects(h.objects, { mut o => o.react }) else { return .None }
     let args: Vec<Value> = [Js.number(what), target, Js.number(index.to_f64())]
-    if attribute is .Some(a) {
-        args.push(Js.text(a.0.local))
-        args.push(match a.1 { .Some(v) => Js.text(v), .None => Js.null() })
-        args.push(if a.0.uri.len() > 0 { Js.text(a.0.uri) } else { Js.null() })
-    }
+    for v in more { args.push(v) }
     let none = Js.undefined()
-    let result = invoke(h, react.world, react.function, none, args)
+    let is_callback = what >= REACT_CONNECTED && what <= REACT_ATTRIBUTE || what == REACT_ADOPTED
+    let result = if is_callback && is_silent(h, react.world) { Option.None } else { invoke(h, react.world, react.function, none, args) }
     Js.drop_value(none)
-    for i in 0..args.len() { if i != 1 { Js.drop_value(args[i]) } }
+    Js.drop_value(args[0])
+    Js.drop_value(args[2])
     result
+}
+
+/// The page of this group around or below `h`.
+priv fn relative(h: Host, group: u32) -> Option<Host> {
+    if h.group == group { return .Some(h) }
+    for x in family(topmost(h)) { if x.group == group { return .Some(x) } }
+    .None
 }
 
 /// See [[mend]]: a constructor or `define` that was stopped is over.
 fn mend_custom(h: Host) needs { Js } {
     let none = Js.undefined()
-    if ask_react(h, REACT_MEND, none, 0, .None) is .Some(v) { Js.drop_value(v) }
+    if ask_react(h, REACT_MEND, none, 0, []) is .Some(v) { Js.drop_value(v) }
     Js.drop_value(none)
 }
 
 /// Runs one reaction that the page queued.
 pub fn run_reaction(h: Host, node: nt.base.NodeRef, what: nt.page.Reaction) needs { Js } {
-    let world = match with_objects(h.objects, { mut o => o.react }) { .Some(.Some(r)) => r.world, _ => { return } }
     let about = h.page.with() { mut p =>
         let .Some(n) = p.doc.resolve(node) else { return Option.None }
-        let .Some(index) = p.custom_named(p.doc.node(n).name) else { return Option.None }
+        let .Some(index) = p.custom_of(n) else { return Option.None }
         // An earlier reaction may have upgraded it.
         let flags = p.doc.node(n).flags
         if what is .Upgrade && flags & (nt.dom.CUSTOM | nt.dom.FAILED) != 0 { return Option.None }
         // Until its constructor is through. What that defines must not upgrade it again.
         if what is .Upgrade { p.doc.set_flag(n, nt.dom.FAILED, true) }
+        let (group, place) = if index >= nt.page.BROUGHT { let b = p.brought[(index - nt.page.BROUGHT).to_u64()]; (b.group, b.index) } else { (h.group, index) }
         if what is .Attribute { name } {
+            p.sync_style(n)
             let value = if p.doc.attr(n, name) is .Some(v) { Option.Some(v.to_owned()) } else { Option.None<str> }
-            return Option.Some((index, Option.Some((nt.dom.attr_name(p.doc.node(n).ns, p.names.text(name)), move value))))
+            return Option.Some((index, group, place, Option.Some((nt.dom.attr_name(p.doc.node(n).ns, p.names.text(name)), move value))))
         }
-        Option.Some((index, Option.None<(nt.dom.AttrName, Option<str>)>))
+        Option.Some((index, group, place, Option.None<(nt.dom.AttrName, Option<str>)>))
     }
-    let .Some(.Some((index, attribute))) = about else { return }
+    let .Some(.Some((index, group, place, attribute))) = about else { return }
+    // Callbacks run in the page that has the class. Once that is gone they are quiet.
+    let .Some(home) = relative(h, group) else { return }
+    if with_objects(home.objects, { mut o => o.react.is_some() }) != .Some(true) { return }
+    let world = main_world(h)
     let target = wrap_node(h.page, world, node)
+    let more: Vec<Value> = []
     let code = match what {
         .Upgrade => REACT_UPGRADE
         .Connected => REACT_CONNECTED
         .Disconnected => REACT_DISCONNECTED
         .Attribute { .. } => REACT_ATTRIBUTE
+        .Adopted { group: from, old, new } => {
+            let old_page = relative(h, from ?? h.group) ?? h
+            more = [wrap_node(old_page.page, main_world(old_page), old), wrap_node(h.page, world, new)]
+            REACT_ADOPTED
+        }
+    }
+    if attribute is .Some(a) {
+        more = [Js.text(a.0.local), match a.1 { .Some(v) => Js.text(v), .None => Js.null() }, if a.0.uri.len() > 0 { Js.text(a.0.uri) } else { Js.null() }]
     }
     // What the constructor adds isn't told, so this looks first.
     let next = if what is .Upgrade { after_upgrade(h, node, index) } else { [] }
-    if ask_react(h, code, target, index, attribute) is .Some(v) {
+    if ask_react(home, code, target, place, more) is .Some(v) {
         Js.drop_value(v)
         for r in next { run_reaction(h, node, r) }
     }
+    for v in more { Js.drop_value(v) }
     Js.drop_value(target)
 }
 
@@ -293,8 +316,9 @@ priv fn after_upgrade(h: Host, node: nt.base.NodeRef, index: u32) -> Vec<nt.page
     let todo = h.page.with() { mut p =>
         let out: Vec<nt.page.Reaction> = []
         let .Some(n) = p.doc.resolve(node) else { return out }
-        for a in p.doc.attrs(n) { if p.custom[index.to_u64()].observed.contains(a.name) { out.push(.Attribute { name: a.name }) } }
-        if p.doc.node(n).flags & nt.dom.CONNECTED != 0 && p.custom[index.to_u64()].connected { out.push(.Connected) }
+        p.sync_style(n)
+        for a in p.doc.attrs(n) { if p.custom_def(index).observed.contains(a.name) { out.push(.Attribute { name: a.name }) } }
+        if p.doc.node(n).flags & nt.dom.CONNECTED != 0 && p.custom_def(index).connected { out.push(.Connected) }
         out
     }
     todo ?? []
@@ -316,7 +340,7 @@ priv fn custom_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) n
             let observed: Vec<nt.base.Atom> = []
             for i in 3..args.len() { observed.push(p.names.intern(arg_text(args, i, text))) }
             let name = p.names.intern(arg_text(args, 1, text))
-            p.define_custom(nt.page.CustomName { name, observed: move observed, connected: bits & 1 != 0, disconnected: bits & 2 != 0 })
+            p.define_custom(nt.page.CustomName { name, observed: move observed, connected: bits & 1 != 0, disconnected: bits & 2 != 0, adopted: bits & 4 != 0 })
         }
         CUSTOM_MAKE => {
             let i = arg_u32(args, 1).to_u64()

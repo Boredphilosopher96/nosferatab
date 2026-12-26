@@ -45,6 +45,12 @@ layer Fake(h: u64): Fetcher {
                     s.events.push(.Data { id: r.id, bytes: std.bytes.of_str(x.body[0..half]) })
                     s.events.push(.Data { id: r.id, bytes: std.bytes.of_str(x.body[half..]) })
                 }
+                // Two servers that never get to the end.
+                if x.body == "endless" { continue }
+                if x.body == "cut" {
+                    s.events.push(.Failed { id: r.id, reason: "net::ERR_CONTENT_LENGTH_MISMATCH", detail: "" })
+                    continue
+                }
                 s.events.push(.Finished { id: r.id, timing: Timing.none(), received: x.body.len() })
             }
             if !found { s.events.push(.Failed { id: r.id, reason: "net::ERR_CONNECTION_REFUSED", detail: "" }) }
@@ -52,6 +58,7 @@ layer Fake(h: u64): Fetcher {
         }
     }
     fn send(id: RequestId, bytes: [u8]) { let _ = (id, bytes.len()) }
+    fn hold(_id: RequestId, _on: bool) {}
     fn cancel(id: RequestId) {
         with_server(h) { mut s =>
             s.canceled += 1
@@ -293,6 +300,40 @@ test "other origins have to agree" {
     }
 }
 
+test "a page without an origin may read nothing of others" {
+    let srv = serve([ok("GET http://api.test/no", "secret")])
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Fake(srv) } {
+        std.sys.Fs.write("/passwd", std.bytes.of_str("root"))?
+        let s = Session.new()
+        for from in ["about:blank", "data:text/html,x", "file:///home/a.html"] {
+            assert run(mut s, load("http://api.test/no", .Fetch, from)).contains("from origin 'null' has been blocked by CORS policy")
+            assert run(mut s, load("http://api.test/no", .Image, from)) == "200 http://api.test/no Access.Opaque secret"
+            assert !run(mut s, load("file:///passwd", .Fetch, from)).contains("root")
+        }
+        assert run(mut s, load("file:///passwd", .Script, "about:blank")) == "net::ERR_ACCESS_DENIED"
+        // This is how a driver opens a file.
+        assert run(mut s, load("file:///passwd", .Document, "about:blank")).ends_with("root")
+    }
+}
+
+test "headers that need a preflight" {
+    let ask = load("http://api.test/", .Fetch, "http://app.test/")
+    let cases = [
+        ("Accept", "a/b, */*;q=0.1", false), ("Accept", "\"{x}\"", true), ("Accept-Language", "de-AT, *;q=0.5", false), ("Accept-Language", "a_b", true)
+        ("Content-Type", "text/plain; charset=utf-8", false), ("Content-Type", "text/plain; a=\"(x)\"", true), ("Range", "bytes=0-1", false)
+        ("Range", "bytes=5-", false), ("Range", "bytes=-5", true), ("Range", "bytes=0-1,5-6", true), ("X-A", "1", true)
+    ]
+    for c in cases {
+        ask.headers = [Header { name: c.0.clone(), value: c.1.clone() }]
+        assert needs_preflight(ask, ask.url, false) == c.2
+    }
+    ask.headers = [Header { name: "Accept", value: "a".repeat(120) } for _ in 0..9]
+    assert needs_preflight(ask, ask.url, false)
+    ask.mode = .NoCors
+    ask.method = "PUT"
+    assert refusal(ask, ask.url) == "net::ERR_FAILED"
+}
+
 test "a redirect hides who asked from strangers" {
     let star = ("Access-Control-Allow-Origin", "*")
     let srv = serve([
@@ -414,6 +455,25 @@ test "a driver answers for the server" {
     }
 }
 
+test "requests go on when the driver that paused them goes" {
+    let srv = serve([ok("GET http://localhost/api/a", "real")])
+    for stage in [Stage.Request, Stage.Response] {
+        provide { std.sys.Clock.Fixed, std.sys.MemFs, Fake(srv) } {
+            let s = Session.new()
+            s.set(pausing(stage))
+            assert run(mut s, load("http://localhost/api/a", .Fetch, "http://localhost/")) == ""
+            s.set(Settings.new(2))
+            assert run_on(mut s) == ""
+            s.set(Settings.new(1))
+            assert run_on(mut s) == "200 http://localhost/api/a Access.Basic real"
+        }
+    }
+}
+fn run_on(mut s: Session) -> str needs { Fetcher, std.sys.Clock, std.sys.Fs } {
+    settle_all(mut s)
+    told(mut s)
+}
+
 test "a driver changes the server's answer" {
     let srv = serve([ok("GET http://localhost/api/a", "real")])
     provide { std.sys.Clock.Fixed, std.sys.MemFs, Fake(srv) } {
@@ -468,6 +528,48 @@ test "streams, cancels and settings" {
     }
 }
 
+test "the log lets go of a body that is too long" {
+    let long = "x".repeat(30 << 20)
+    let srv = serve([ok("GET http://localhost/long", "$long$long$long$long"), ok("GET http://localhost/s", "abcd")])
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Fake(srv) } {
+        let s = Session.new()
+        s.observe(true)
+        for (to, kept) in [("http://localhost/s", 4u64), ("http://localhost/long", 0), ("http://localhost/s", 4)] {
+            let a = load(to, .Fetch, "http://localhost/")
+            a.stream = true
+            let id = s.start(move a)
+            settle_all(mut s)
+            assert (s.body(id) ?? []).len() == kept
+        }
+        assert s.kept_bytes == 8
+    }
+}
+
+test "a page can't have requests without end" {
+    let srv = serve([ok("GET http://localhost/s", "a")])
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Fake(srv) } {
+        let s = Session.new()
+        for _ in 0..3000 { let _ = s.start(load("http://localhost/s", .Fetch, "http://localhost/")) }
+        // Another page still can.
+        let other = load("http://localhost/s", .Fetch, "http://localhost/")
+        other.owner = 2
+        let _ = s.start(move other)
+        settle_all(mut s)
+        let (good, bad): (u64, u64) = (0, 0)
+        for owner in [1u32, 2] {
+            for n in s.take_news(owner) {
+                match n { .Loaded { .. } => { good += 1 }, .Failed { reason, .. } => { if reason == "net::ERR_INSUFFICIENT_RESOURCES" { bad += 1 } }, _ => {} }
+            }
+        }
+        assert good == 2651 && bad == 350
+    }
+}
+
+test "languages have falling weights" {
+    assert accepted_languages("") == "en-US" && accepted_languages("de-DE") == "de-DE"
+    assert accepted_languages("fr-FR, fr,en") == "fr-FR,fr;q=0.9,en;q=0.8"
+}
+
 test "globs" {
     assert glob("*", "") && glob("*", "http://a/") && glob("**/api/*", "http://a/api/x") && glob("http://a/?", "http://a/b")
     assert !glob("http://a/?", "http://a/") && !glob("a*b", "acbc") && glob("a*b", "acbcb")
@@ -490,6 +592,17 @@ test "an announced size is a hint, not a promise" {
         assert announced(.Some(h)) == x.1
     }
     assert announced(.None) == 0
+}
+
+test "a request belongs to the page that asked" {
+    let srv = serve([route("GET http://localhost/a", 200, [], "")])
+    provide { std.sys.Clock.Test, std.sys.MemFs, Fake(srv) } {
+        let s = Session.new()
+        let ask = load("http://localhost/a", .Fetch, "http://localhost/")
+        ask.owner = 7
+        let id = s.start(move ask)
+        assert s.owns(7, id) && !s.owns(8, id) && !s.owns(7, RequestId { raw: id.raw + 1 })
+    }
 }
 
 test "the log has one entry per exchange" {
@@ -518,7 +631,7 @@ test "blob addresses work until they are dropped, for their own origin" {
     let srv = serve([])
     provide { std.sys.Clock.Fixed, std.sys.MemFs, Fake(srv) } {
         let s = Session.new()
-        s.keep_blob(Blob { url: "blob:http://localhost/1", mime: "text/css", bytes: std.bytes.of_str("p{}"), owner: 1 })
+        assert s.keep_blob(Blob { url: "blob:http://localhost/1", mime: "text/css", bytes: std.bytes.of_str("p{}"), owner: 1 })
         assert run(mut s, load("blob:http://localhost/1#f", .Style, "http://localhost/")) == "200 blob:http://localhost/1 Access.Basic p{}"
         assert run(mut s, load("blob:http://localhost/1", .Fetch, "http://other.test/")).starts_with("net::ERR_FAILED")
         let _ = s.start(load("blob:http://localhost/1", .Image, "http://localhost/"))
@@ -526,6 +639,29 @@ test "blob addresses work until they are dropped, for their own origin" {
         settle_all(mut s)
         assert told(mut s) == "200 blob:http://localhost/1 Access.Basic p{}"
         assert run(mut s, load("blob:http://localhost/1", .Image, "http://localhost/")) == "net::ERR_FILE_NOT_FOUND"
+    }
+}
+
+test "a request that a driver sends elsewhere takes the cookies of there, and only servers get one" {
+    let srv = serve([ok("GET http://b.test/api/x", "b")])
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Fake(srv) } {
+        let s = Session.new()
+        s.set(pausing(.Request))
+        for host in ["a", "b"] {
+            let url = Url.parse("http://$host.test/", .None) ?? Url.blank()
+            assert s.with_context(0, { mut c => c.cookies.set_from_header(url, "from=$host", .SameSite, 0.0) }).is_some()
+        }
+        let goals = ["http://me:pw@b.test/api/x#f", "keeper:", "KEEPER:", "file:///etc/hosts", "b.test"]
+        for goal in goals {
+            let _ = run(mut s, load("http://me:secret@a.test/api/x", .Document, "about:blank"))
+            let id = RequestId { raw: s.next_id - 1 }
+            assert s.decide(id, .Continue { url: .Some(goal.clone()), method: .None, headers: .None, body: .None })
+            settle_all(mut s)
+            let news = told(mut s)
+            assert news.contains("net::ERR_INVALID_URL") == (goal != goals[0])
+        }
+        assert asked(srv) == "GET http://b.test/api/x"
+        assert sent(srv, 0, "cookie") == "from=b"
     }
 }
 
@@ -557,4 +693,33 @@ test "only a page from a file finds its own blobs" {
     assert s.copy_blob(url, 1).is_some() && s.copy_blob(url, 2).is_none()
     s.drop_blob("blob:null/1", 1)
     assert s.copy_blob(url, 1).is_none()
+}
+
+test "a redirect and a preflight count before their bodies end" {
+    let allow: Vec<(str, str)> = [("Access-Control-Allow-Origin", "*"), ("Access-Control-Allow-Methods", "PUT")]
+    for body in ["endless", "cut"] {
+        let srv = serve([
+            route("GET http://localhost/a", 302, [("Location", "/b")], body), ok("GET http://localhost/b", "b")
+            route("OPTIONS http://api.test/put", 200, allow, body), route("PUT http://api.test/put", 200, allow, "stored")
+        ])
+        provide { std.sys.Clock.Fixed, std.sys.MemFs, Fake(srv) } {
+            let s = Session.new()
+            assert run(mut s, load("http://localhost/a", .Document, "about:blank")) == "200 http://localhost/b Access.Basic b"
+            let put = load("http://api.test/put", .Fetch, "http://localhost/")
+            put.method = "PUT"
+            assert run(mut s, move put) == "200 http://api.test/put Access.Cors stored"
+            assert s.busy(1) == 0
+            assert with_server(srv, { mut x => x.canceled }) == 2
+        }
+    }
+}
+
+test "only regular files can be read" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, Fetcher.None } {
+        let s = Session.new()
+        // It would never end.
+        assert run(mut s, load("file:///dev/zero", .Image, "file:///x")) == "net::ERR_ACCESS_DENIED"
+        assert run(mut s, load("file:///dev", .Image, "file:///x")) == "net::ERR_ACCESS_DENIED"
+        assert run(mut s, load("file:///nowhere/at/all", .Image, "file:///x")) == "net::ERR_FILE_NOT_FOUND"
+    }
 }

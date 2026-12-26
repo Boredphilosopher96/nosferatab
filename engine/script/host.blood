@@ -26,6 +26,11 @@ pub struct Host {
 @derive(Copy, Eq, Show)
 pub struct Hosts { pub raw: u64 }
 
+/// Who drives the page of a group. `outbox` is where it puts what it has to tell, and `page` is what it
+/// calls the page.
+@derive(Copy)
+pub struct Owner { pub group: u32, pub outbox: u64, pub page: u32 }
+
 priv struct HostsSlot {
     /// Which group numbers are in use.
     taken: Vec<bool>
@@ -37,6 +42,9 @@ priv struct HostsSlot {
     owners: u32
     /// The last block of them that a worker's thread got.
     last_block: u32
+    /// See [[Hosts.set_desk]].
+    desk: u64
+    drivers: Vec<Owner>
     births: Vec<Seed>
     stops: Vec<Remote>
     /// Shared workers of these pages.
@@ -51,7 +59,7 @@ priv const FIRST_OWNER: u32 = 0x8000_0000
 
 priv const HOSTS_KEY: std.hot.BoxKey<HostsSlot> = std.hot.box_key<HostsSlot>()
 
-pub fn Hosts.open() -> Hosts { Hosts { raw: std.hot.box_new_shared(HostsSlot { taken: [], fetcher: (0, 0), caller: nt.net.Caller.none(), has_threads: false, owners: FIRST_OWNER, last_block: 0, births: [], stops: [], runs: [], air: Air { raw: 0 }, owns_air: false }) } }
+pub fn Hosts.open() -> Hosts { Hosts { raw: std.hot.box_new_shared(HostsSlot { taken: [], fetcher: (0, 0), caller: nt.net.Caller.none(), has_threads: false, owners: FIRST_OWNER, last_block: 0, desk: 0, drivers: [], births: [], stops: [], runs: [], air: Air { raw: 0 }, owns_air: false }) } }
 pub fn Hosts.close(s: Hosts) {
     if with_slot(s, { mut all => if all.owns_air { Option.Some(all.air) } else { Option.None } }) is .Some(.Some(air)) { air.close() }
     let _ = std.hot.try_box_drop<HostsSlot>(s.raw)
@@ -81,6 +89,21 @@ pub fn Hosts.reserve(s: Hosts) -> u32 {
 /// Keeps what [[nt.net.Fetcher.token]] says, for calls from JavaScript that wait for the network.
 pub fn Hosts.set_fetcher(s: Hosts, token: (u64, u32)) { let _ = with_slot(s, { mut all => all.fetcher = token }) }
 pub fn Hosts.fetcher(s: Hosts) -> (u64, u32) { with_slot(s, { mut all => all.fetcher }) ?? (0, 0) }
+/// Keeps what a dialog of any of the pages needs to find a driver, or 0.
+pub fn Hosts.set_desk(s: Hosts, desk: u64) { let _ = with_slot(s, { mut all => all.desk = desk }) }
+pub fn Hosts.desk(s: Hosts) -> u64 { with_slot(s, { mut all => all.desk }) ?? 0 }
+pub fn Hosts.set_owner(s: Hosts, o: Owner) {
+    let _ = with_slot(s) { mut all =>
+        all.drivers.retain({ x => x.group != o.group })
+        all.drivers.push(o)
+    }
+}
+pub fn Hosts.owner(s: Hosts, group: u32) -> Option<Owner> {
+    with_slot(s) { mut all =>
+        for o in all.drivers { if o.group == group { return Option.Some(o) } }
+        .None
+    } ?? .None
+}
 
 /// Lets the workers of these pages run on threads of their own. Whoever calls this has to look at
 /// [[Hosts.take_births]] and [[Hosts.take_stops]] after each turn.
@@ -115,7 +138,10 @@ fn Hosts.stop(s: Hosts, r: Remote) { let _ = with_slot(s, { mut all => all.stops
 /// Close the page's host first.
 pub fn Hosts.release(s: Hosts, group: u32) {
     let at = group.to_u64()
-    let _ = with_slot(s) { mut all => if at < all.taken.len() { all.taken[at] = false } }
+    let _ = with_slot(s) { mut all =>
+        if at < all.taken.len() { all.taken[at] = false }
+        all.drivers.retain({ o => o.group != group })
+    }
 }
 
 priv fn with_slot<R>(s: Hosts, f: (mut HostsSlot) -> R from { f }) -> Option<R> {
@@ -154,23 +180,42 @@ pub fn needs_fetcher(op: u32) -> bool { op == IMPORT_SCRIPTS || op == WAIT_REQUE
 /// Answers a call from V8 where no network is at hand, as in most tests: a worker's `importScripts`
 /// then finds only what needs no server.
 pub fn host_call(c: Call, args: [Arg], text: view str) needs { Js, nt.text.Shaper, nt.paint.Raster } {
-    provide { std.sys.MemFs, std.sys.Clock.Test, nt.net.Fetcher.None } { connected_call(c, args, text) }
+    provide { std.sys.MemFs, std.sys.Clock.Test, nt.net.Fetcher.None, Ciphers.None } { connected_call(c, args, text) }
 }
 
 /// Answers a call from V8. The operations that [[needs_fetcher]] names wait for the network.
-pub fn connected_call(c: Call, args: [Arg], text: view str) needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper, nt.paint.Raster } {
+pub fn connected_call(c: Call, args: [Arg], text: view str) needs { Js, Ciphers, std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper, nt.paint.Raster } {
+    // A host that has no short way: without its answer the long one follows.
+    if is_quick_op(c.op) { return }
+    if is_dialog(c.op) {
+        // Nobody can answer here.
+        provide { Dialogs.None } { dialog_call(c, args, text) }
+        return
+    }
     if c.op == WAITING_CALLS { return waiting_calls(c, args, text) }
-    if has_stranger(c.op & ~QUICK, args) { return refuse_stranger(c.host) }
+    // The shim offers only nodes of this page here.
     if c.op & QUICK != 0 { return quick_call(c, args, text) }
+    if has_stranger(c.op, args) { return stranger_call(c, args, text) }
+    if c.op == DISPATCH && args.len() > 0 && args[0].kind == OBJECT && args[0].len == 0 {
+        // An event of another page comes over to the one where it happens.
+        match event_from_afar(c, args[0]) {
+            .Here { event } => return connected_call(c, [event], text)
+            .Refused => return
+            .Other => {}
+        }
+    }
+    if asks_for_size(c.op) { fit_around(c.host) }
     let is_direct = c.op & REFLECTED != 0 || c.op & ~SETS < EVENT_OPS && !is_scroll_op(c.op) && !is_input_action(c.op)
     if !is_direct { let _ = c.host.page.with({ mut p => if p.owes_frame { p.end_frame() } }) }
+    if asks_size(c.op) { fit_to_around(c.host) }
     if c.op == MOTION_LOAD || c.op == MOTION_HOST { return motion_call(c, args, text) }
+    if (c.op & ~SETS) >> 8 == WINDOW_OPEN >> 8 || c.op == DOCUMENT_OPEN && args.len() > 2 { return if c.op == DOCUMENT_OPEN { open_window(c, args, text) } else { window_op(c, args, text) } }
     if c.op == MEDIA_API || c.op == MEDIA_HOST { return media_element_call(c, args) }
     if c.op == EXEC_COMMAND { return exec_command(c, args, text) }
     if c.op >= QUERY_STATE && c.op <= QUERY_INDETERMINATE { return query_command(c, text_of(arg(args, 0), text)) }
     if is_scroll_op(c.op) { return scroll_call(c, args, text) }
     if c.op & REFLECTED == 0 && c.op & ~SETS >= EVENT_OPS {
-        if is_unshown_call(c) { return }
+        if is_unshown_call(c, args, text) { return }
         if c.op & ~SETS >= WEB_OPS { return web_call(c, args, text) }
         loop_call(c, args, text)
         return
@@ -241,18 +286,18 @@ pub fn connected_call(c: Call, args: [Arg], text: view str) needs { Js, std.sys.
     if stream != 0 { ret_stream(c, stream) }
 }
 
+/// Whether the answer can depend on how large the window is.
+priv fn asks_for_size(op: u32) -> bool {
+    op == STYLE_GET || op == STYLE_NAMED || op >= BOUNDING_RECT && op <= SCROLL_HEIGHT || op == INNER_WIDTH || op == INNER_HEIGHT
+        || op == MATCH_MEDIA || op == MEDIA_MATCHES
+}
+
 /// Whether the operation got a node of another document that it can't do without. An operation that
 /// takes any value, such as `postMessage`, still gets the object.
 priv fn has_stranger(op: u32, args: [Arg]) -> bool {
     if op == CONTAINS || op == IS_SAME_NODE { return false }
     let takes_nodes = op & REFLECTED == 0 && op & ~SETS < EVENT_OPS
     args.any({ a => a.pad == 2 || (a.pad == 1 && takes_nodes) })
-}
-
-/// Chromium adopts such a node or compares it. Here its id means nothing outside of its own page.
-priv fn refuse_stranger(h: Host) needs { Js } {
-    let _ = h.page.with({ mut p => p.ledger.note(.Script, .Behavior, "node.other-document", nt.dom.ROOT) })
-    Js.throw_dom("NotSupportedError", "Nodes of another document are not supported yet. Create the node with the document that it goes into.")
 }
 
 /// Whether an operation reads the document and nothing else: no styles, and no change. What is missing
@@ -279,6 +324,11 @@ priv fn waiting_calls(c: Call, args: [Arg], text: view str) needs { Js, nt.text.
         while at < args.len() {
             at = recorded_calls(mut p, c, args, at, text)
             if at >= args.len() { break }
+            if args[at].kind & QUICK != 0 {
+                noted_calls(mut p, args[at..at + 1], text)
+                at += 1
+                continue
+            }
             let w = Waited.at(args, at)
             let all = w.args(args)
             canvas_call(mut p, Call { op: w.op, this: w.this, ..c }, all[0..w.count], text)

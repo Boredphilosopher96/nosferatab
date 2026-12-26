@@ -39,7 +39,7 @@ fn is_observing(h: Host) -> bool { h.with_web({ mut w => w.watch.is_on }) ?? fal
 priv fn observing_wants_frame(h: Host) -> bool {
     let state = h.with_web({ mut w => (w.watch.is_on, w.watch.is_new, w.watch.seen) }) ?? (false, false, 0u64)
     if !state.0 { return false }
-    state.1 || (h.page.with({ mut p => p.stale > .Paint || p.places_version() != state.2 }) ?? false)
+    state.1 || (h.page.with({ mut p => p.stale > .Paint }) ?? false) || places_around(h) != state.2
 }
 
 priv fn run_observers(h: Host) needs { Js } {
@@ -83,13 +83,13 @@ priv fn observe_call(c: Call, args: [Arg]) needs { Js, nt.text.Shaper } {
             Js.ret_undefined()
         }
         OBSERVER_CHANGED => {
-            let places = h.page.with() { mut p =>
+            let _ = h.page.with() { mut p =>
                 p.bring_to(.Paint)
                 // What a callback's layout scrolled is news of this frame, as each pass of
                 // LocalFrameView::UpdateLifecyclePhasesInternal ends with the deferred scroll events.
                 p.settle_scrolls()
-                p.places_version()
-            } ?? 0
+            }
+            let places = places_around(h)
             let changed = h.with_web() { mut w =>
                 let is_changed = w.watch.is_new || w.watch.seen != places
                 w.watch.is_new = false
@@ -112,10 +112,15 @@ priv fn observe_call(c: Call, args: [Arg]) needs { Js, nt.text.Shaper } {
             let .Some(target) = numbered_node(h, args, 0) else { return Js.ret_null() }
             let root = numbered_node(h, args, 2) ?? nt.base.NodeId.none()
             let margins = [nt.page.Margin { px: arg(args, i * 2 + 4).number, percent: arg(args, i * 2 + 5).number } for i in 0u64..4]
+            let edges: [nt.page.Margin; 4] = [margins[0], margins[1], margins[2], margins[3]]
+            // Only the window of the outermost page has the margins. -2 stands for the document as the root.
+            let is_outer = around(h).is_none() || !root.is_none() || arg(args, 2).number == -2.0
+            let none: [nt.page.Margin; 4] = [nt.page.Margin { px: 0.0, percent: 0.0 }; 4]
             let found = h.page.with() { mut p =>
                 if p.is_in_skipped(target) { return Option.None }
-                p.meet(target, root, [margins[0], margins[1], margins[2], margins[3]])
+                p.meet(target, root, if is_outer { edges } else { none })
             } ?? .None
+            if !is_outer && found is .Some(m) { found = .Some(meet_through(h, m, edges)) }
             let .Some(m) = found else { return Js.ret_undefined() }
             let all: Vec<f64> = []
             for r in [m.target, m.root, m.common] { for v in [r.x, r.y, r.w, r.h] { all.push(v) } }
@@ -145,11 +150,50 @@ priv fn observe_call(c: Call, args: [Arg]) needs { Js, nt.text.Shaper } {
             // `invoke` reports what the callback throws.
             let this = Value { raw: arg(args, 1).handle }
             let entries = Value { raw: arg(args, 2).handle }
-            if invoke(h, c.world, Value { raw: arg(args, 0).handle }, this, [entries, this]) is .Some(v) { Js.drop_value(v) }
+            if !is_silent(h, c.world) && invoke(h, c.world, Value { raw: arg(args, 0).handle }, this, [entries, this]) is .Some(v) { Js.drop_value(v) }
             Js.ret_undefined()
         }
         _ => Js.throw_type("Illegal invocation")
     }
+}
+
+/// What the pages around a frame leave of `m`, up to the window of the outermost one.
+/// IntersectionGeometry, for targets in local frames.
+priv fn meet_through(h: Host, m: nt.page.Meeting, margins: [nt.page.Margin; 4]) -> nt.page.Meeting needs { nt.text.Shaper } {
+    let path: Vec<nt.script.Around> = []
+    let out = m
+    let none: [nt.page.Margin; 4] = [nt.page.Margin { px: 0.0, percent: 0.0 }; 4]
+    let at = h
+    while around(at) is .Some(a) {
+        let is_last = around(a.host).is_none()
+        let part = out.common
+        let next = a.host.page.with() { mut p =>
+            p.bring_to(.Paint)
+            let .Some(n) = p.doc.resolve(a.node) else { return Option.None }
+            p.meet_inside(n, part, if is_last { margins } else { none })
+        } ?? .None
+        let .Some(there) = next else {
+            out.meets = false
+            out.common = nt.page.CssRect.zero()
+            break
+        }
+        out.root = there.root
+        out.meets = out.meets && there.meets
+        out.common = there.common
+        path.push(a)
+        at = a.host
+    }
+    if !out.meets {
+        out.common = nt.page.CssRect.zero()
+        return out
+    }
+    // The answer is measured in the window of the target.
+    for i in 0..path.len() {
+        let a = path[path.len() - 1 - i]
+        let common = out.common
+        if a.host.page.with({ mut p => p.rect_in_frame(a.node, common) }) is .Some(.Some(r)) { out.common = r }
+    }
+    out
 }
 
 /// The node that two numbers from `__numbers` stand for, unless it is gone.
@@ -196,9 +240,21 @@ pub const OBSERVER_SETUP: str = r#"inside => {
     if (typeof f !== 'function') throw new TypeError(`Failed to construct '${name}': parameter 1 is not of type 'Function'.`);
     return f;
   };
+  // Nodes of other pages count too, and those that came from one keep its prototypes.
+  const kindOf = Object.getOwnPropertyDescriptor(Node.prototype, 'nodeType').get;
+  const kind = node => { try { return kindOf.call(node); } catch { return 0; } };
+  const viewOf = e => (e.ownerDocument ?? e).defaultView;
+  const isFar = e => { const view = viewOf(e); return view !== null && view !== globalThis; };
+  // An observer in the page of `target` stands in for ours there.
+  const standIn = (others, self, call, target, name, options) => {
+    const view = viewOf(target);
+    let mine = others.find(o => o.view === view);
+    if (!mine) others.push(mine = { view, inner: new view[name](entries => tell(call, self, entries), options) });
+    return mine.inner;
+  };
   const element = (e, count, method, name) => {
     if (!count) throw new TypeError(`Failed to execute '${method}' on '${name}': 1 argument required, but only 0 present.`);
-    if (!(e instanceof Element)) throw new TypeError(`Failed to execute '${method}' on '${name}': parameter 1 is not of type 'Element'.`);
+    if (kind(e) !== 1) throw new TypeError(`Failed to execute '${method}' on '${name}': parameter 1 is not of type 'Element'.`);
     return e;
   };
 
@@ -307,19 +363,27 @@ pub const OBSERVER_SETUP: str = r#"inside => {
   }
   const resizing = [];
   class ResizeObserver {
-    #callback; #targets = new Targets(resizing, this);
+    #callback; #targets = new Targets(resizing, this); #others = [];
     constructor(callback_) { this.#callback = callback(callback_, arguments.length, 'ResizeObserver'); }
     observe(target, options = undefined) {
       element(target, arguments.length, 'observe', 'ResizeObserver');
       const asked = options?.box;
       const box = asked === undefined ? 0 : BOXES.indexOf(String(asked));
       if (box < 0) throw new TypeError(`Failed to execute 'observe' on 'ResizeObserver': Failed to read the 'box' property from 'ResizeObserverOptions': The provided value '${asked}' is not a valid enum value of type ResizeObserverBoxOptions.`);
+      if (isFar(target)) return standIn(this.#others, this, this.#callback, target, 'ResizeObserver').observe(target, options);
       if (this.#targets.get(target)?.box === box) return;
       this.#targets.drop(target, this);
       this.#targets.add(target, this, { box, w: -1, h: -1 });
     }
-    unobserve(target) { this.#targets.drop(element(target, arguments.length, 'unobserve', 'ResizeObserver'), this); }
-    disconnect() { this.#targets.clear(this); }
+    unobserve(target) {
+      element(target, arguments.length, 'unobserve', 'ResizeObserver');
+      if (isFar(target)) return standIn(this.#others, this, this.#callback, target, 'ResizeObserver').unobserve(target);
+      this.#targets.drop(target, this);
+    }
+    disconnect() {
+      this.#targets.clear(this);
+      for (const o of this.#others.splice(0)) o.inner.disconnect();
+    }
     static deliver(o, found) {
       const entries = found.map(([target, m, last, w, h]) => {
         last.w = w;
@@ -416,11 +480,11 @@ pub const OBSERVER_SETUP: str = r#"inside => {
   // The observers that have something to report once their tasks run.
   const waiting = new Set();
   class IntersectionObserver {
-    #callback; #root = null; #margin; #scrollMargin; #thresholds; #delay; #tracks; #targets; #records = [];
+    #callback; #root = null; #margin; #scrollMargin; #thresholds; #delay; #tracks; #targets; #records = []; #others = [];
     constructor(callback_, options = undefined) {
       this.#callback = callback(callback_, arguments.length, 'IntersectionObserver');
       const root = options?.root ?? null;
-      if (root !== null && !(root instanceof Element) && !(root instanceof Document)) throw new TypeError(field('root') + "The provided value is not of type '(Document or Element)'.");
+      if (root !== null && kind(root) !== 1 && kind(root) !== 9) throw new TypeError(field('root') + "The provided value is not of type '(Document or Element)'.");
       this.#root = root;
       this.#margin = margin(options?.rootMargin ?? '', 'rootMargin');
       this.#scrollMargin = margin(options?.scrollMargin ?? '', 'scrollMargin');
@@ -433,7 +497,7 @@ pub const OBSERVER_SETUP: str = r#"inside => {
       this.#tracks = !!options?.trackVisibility;
       if (this.#tracks && this.#delay < 100) throw new DOMException(INIT + "To enable the 'trackVisibility' option, you must also use a 'delay' option with a value of at least 100. Visibility is more expensive to compute than the basic intersection; enabling this option may negatively affect your page's performance. Please make sure you *really* need visibility tracking before enabling the 'trackVisibility' option.", 'NotSupportedError');
       this.#targets = new Targets(crossing, this, {
-        root: root instanceof Element ? numbers(root) : [-1, 0], margin: this.#margin[0], thresholds: this.#thresholds,
+        root: kind(root) === 1 && !isFar(root) ? numbers(root) : [root === null ? -1 : -2, 0], margin: this.#margin[0], thresholds: this.#thresholds,
       });
     }
     get root() { return this.#root; }
@@ -444,21 +508,36 @@ pub const OBSERVER_SETUP: str = r#"inside => {
     get trackVisibility() { return this.#tracks; }
     observe(target) {
       element(target, arguments.length, 'observe', 'IntersectionObserver');
+      if (isFar(target)) return this.#far(target)?.observe(target);
       if (!this.#targets.get(target)) this.#targets.add(target, this, { index: -1 });
     }
-    unobserve(target) { this.#targets.drop(element(target, arguments.length, 'unobserve', 'IntersectionObserver'), this); }
+    #far(target) {
+      // A root says nothing about elements of other documents.
+      const root = this.#root;
+      if (root && viewOf(root) !== viewOf(target)) return;
+      const options = { root, rootMargin: this.rootMargin, scrollMargin: this.scrollMargin, threshold: this.#thresholds, delay: this.#delay, trackVisibility: this.#tracks };
+      return standIn(this.#others, this, this.#callback, target, 'IntersectionObserver', options);
+    }
+    unobserve(target) {
+      element(target, arguments.length, 'unobserve', 'IntersectionObserver');
+      if (isFar(target)) return this.#far(target)?.unobserve(target);
+      this.#targets.drop(target, this);
+    }
     disconnect() {
       this.#targets.clear(this);
       this.#records = [];
+      for (const o of this.#others.splice(0)) o.inner.disconnect();
     }
-    takeRecords() { const all = this.#records; this.#records = []; return all; }
+    takeRecords() { const all = this.#records; this.#records = []; return all.concat(...this.#others.map(o => o.inner.takeRecords())); }
+    static own(o) { const all = o.#records; o.#records = []; return all; }
     static record(o, entry) { o.#records.push(entry); }
     static report(o) {
-      const records = o.takeRecords();
+      const records = own(o);
       if (records.length) tell(o.#callback, o, records);
     }
   }
-  const { record, report } = IntersectionObserver;
+  const { record, report, own } = IntersectionObserver;
+  delete IntersectionObserver.own;
   delete IntersectionObserver.record;
   delete IntersectionObserver.report;
   const cross = () => {

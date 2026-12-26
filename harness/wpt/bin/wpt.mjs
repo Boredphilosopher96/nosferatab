@@ -25,6 +25,7 @@ const USAGE = `usage: wpt.mjs <command> [directory or test URL ...]
   --out DIR             where results go (default harness/out/wpt)
   --match TEXT          only tests whose URL contains the text
   --type TYPE           only testharness, reftest or crashtest
+  --https               also run the tests that need a secure page, from http://localhost
   --verbose             print each failure
 
 Without directories: ${FIRST.join(', ')}.`;
@@ -32,7 +33,7 @@ Without directories: ${FIRST.join(', ')}.`;
 const { values: opt, positionals } = parseArgs({ allowPositionals: true, options: {
   browser: { type: 'string' }, chromium: { type: 'boolean' }, jobs: { type: 'string' }, seconds: { type: 'string' },
   memory: { type: 'string', default: '1024' }, out: { type: 'string', default: path.join(HARNESS, 'out', 'wpt') },
-  match: { type: 'string' }, type: { type: 'string' }, verbose: { type: 'boolean' }, help: { type: 'boolean' } } });
+  match: { type: 'string' }, type: { type: 'string' }, verbose: { type: 'boolean' }, https: { type: 'boolean' }, help: { type: 'boolean' } } });
 const [command, ...places] = positionals;
 const dirs = (places.length ? places : FIRST).map((d) => d.replace(/^\/|\/$/g, ''));
 const EXPECTED = path.join(HERE, 'expected.json');
@@ -75,7 +76,7 @@ else if (command === 'run') {
   const name = opt.chromium ? 'chromium' : 'nosferatab';
   // Only what Chromium passes counts, so the rest need not run when that is known.
   const theirs = opt.chromium ? {} : load('chromium');
-  const results = await run(pick(listTests(dirs)).filter((t) => !theirs[t.url] || passes(theirs[t.url]).length), name);
+  const results = await run(pick(listTests(dirs, opt.https)).filter((t) => !theirs[t.url] || passes(theirs[t.url]).length), name);
   fs.mkdirSync(opt.out, { recursive: true });
   fs.writeFileSync(file(name), JSON.stringify({ ...load(name), ...results }));
 } else if (command === 'table' || command === 'failures') {
@@ -89,7 +90,7 @@ else if (command === 'run') {
   // expected.json holds how many checks of each file must pass.
   fetchTests();
   const expected = JSON.parse(fs.readFileSync(EXPECTED, 'utf8'));
-  let tests = pick(listTests(FIRST)).filter((t) => t.url in expected && inPlaces(t.url));
+  let tests = pick(listTests(FIRST, true)).filter((t) => t.url in expected && inPlaces(t.url));
   const enough = (t, r) => passes(r).length >= expected[t.url];
   let bad = [], results = {};
   // A busy machine can stop a test that passes, so what fails runs again, with fewer at once.

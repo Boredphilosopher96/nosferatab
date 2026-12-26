@@ -41,12 +41,16 @@ priv struct Builder {
     phase: Phase
     /// Finds the ends of values and preludes by their bytes where it can. Tests turn it off.
     skims: bool
+    /// How many rules stand at the top.
+    tops: u32
+    /// The source ended inside of something.
+    cut: bool
 }
 
-priv fn Builder.new(options: Options) -> Builder {
+priv fn builder(options: Options) -> Builder {
     Builder {
         rules: [], decls: [], selectors: SelectorBuilder.new(options), offsets: [], dropped: []
-        open: [], phase: .Layers, skims: true
+        open: [], phase: .Layers, skims: true, tops: 0, cut: false
     }
 }
 
@@ -56,19 +60,23 @@ pub fn Sheet.parse(mut names: nt.base.Atoms, move text: str, options: Options) -
 }
 
 pub fn parse_sheet(mut names: nt.base.Atoms, move text: str, options: Options, skims: bool) -> Sheet {
-    let b = Builder.new(options)
+    let b = builder(options)
     b.skims = skims
     let t = Tokenizer.new(text)
     if text.starts_with("\u{feff}") { t.at = 3 }
     read_block(mut b, mut names, text, mut t, Place { parent: NO_RULE, content: .Rules, nest: .None, scoped: false, depth: 0, top: true })
-    let Builder { rules, decls, selectors, offsets, dropped, .. } = move b
+    let is_clean = !b.cut
+    let Builder { rules, decls, selectors, offsets, dropped, tops, .. } = move b
     let SelectorBuilder { set, .. } = move selectors
-    Sheet { text: move text, rules: move rules, decls: move decls, selectors: move set, offsets: move offsets, dropped: move dropped }
+    Sheet {
+        text: move text, rules: move rules, decls: move decls, selectors: move set, offsets: move offsets, dropped: move dropped
+        tops, is_clean
+    }
 }
 
 /// Parses the value of a `style` attribute.
 pub fn Block.parse(mut names: nt.base.Atoms, move text: str) -> Block {
-    let b = Builder.new(Options {})
+    let b = builder(Options {})
     let t = Tokenizer.new(text)
     let at_rule = Place { parent: NO_RULE, content: .Descriptors, nest: .None, scoped: false, depth: 0, top: true }
     read_block(mut b, mut names, text, mut t, at_rule)
@@ -118,7 +126,10 @@ priv fn skip_block(mut b: Builder, mut t: Tokenizer) {
     b.open.push(.RBrace)
     while b.open.len() > 0 {
         let k = t.next()
-        if k.kind == .Eof { return }
+        if k.kind == .Eof {
+            b.cut = true
+            return
+        }
         track(mut b.open, k.kind)
     }
 }
@@ -137,7 +148,11 @@ priv fn read_block(mut b: Builder, mut names: nt.base.Atoms, text: view str, mut
         match k.kind {
             .Whitespace => continue
             .Semicolon if described => continue
-            .Eof => return
+            .Eof => {
+                // A comment without an end also cuts.
+                if !p.top || before < t.end { b.cut = true }
+                return
+            }
             .RBrace if !p.top => return
             .Cdo | .Cdc if p.top && !described => continue
             .AtKeyword => {
@@ -186,10 +201,12 @@ priv fn skip_declaration(mut b: Builder, mut t: Tokenizer, top: bool) {
     drop_at(mut b, .BadDeclaration, start, t.at)
 }
 
+priv const SUBSTITUTED: [str; 6] = ["var", "env", "attr", "if", "inherit", "random-item"]
+
 priv fn substitutes(src: [u8], k: Token) -> bool {
-    let known: [str; 6] = ["var", "env", "attr", "if", "inherit", "random-item"]
-    for n in known {
-        if text_is(src, k, n) { return true }
+    // An escape can stand for any of the letters.
+    if k.flags & ESCAPED != 0 || k.text < k.text_end && ascii_lower(src[k.text.to_u64()]) is 'v' | 'e' | 'a' | 'i' | 'r' {
+        for n in SUBSTITUTED { if text_is(src, k, n) { return true } }
     }
     k.text_end - k.text > 2 && src[k.text.to_u64()] == '-' && src[k.text.to_u64() + 1] == '-'
 }
@@ -208,7 +225,7 @@ priv fn declaration(mut b: Builder, mut names: nt.base.Atoms, text: view str, mu
     let custom = prop == PropId.custom()
     // Of the descriptors only `initial-value` of `@property` may be empty, or hold blocks between other things.
     let free = custom || p.content == .Descriptors && raw.eq_ignore_ascii_case("initial-value")
-    let flags: u8 = if custom { CUSTOM } else { 0 }
+    let flags: u8 = if custom { CUSTOM } else if raw.byte(0) == '-' && !prop.name().starts_with("-") { ALIAS } else { 0 }
     let is_try = p.parent != NO_RULE && b.rules[p.parent.to_u64()].kind == .PositionTry
     let from = t.at
     if b.skims && !is_try {
@@ -317,7 +334,10 @@ priv fn prelude(mut b: Builder, mut t: Tokenizer, nested: bool, statement: bool)
     while true {
         let before = t.at
         let k = t.next()
-        if k.kind == .Eof { return (.End, Span { start, end }) }
+        if k.kind == .Eof {
+            b.cut = true
+            return (.End, Span { start, end })
+        }
         if b.open.len() == 0 {
             if k.kind == .LBrace { return (.Block, Span { start, end }) }
             if k.kind == .Semicolon && statement { return (.Semicolon, Span { start, end }) }
@@ -338,6 +358,7 @@ priv fn prelude(mut b: Builder, mut t: Tokenizer, nested: bool, statement: bool)
 priv fn open_rule(mut b: Builder, kind: RuleKind, p: Place, start: u32, prelude: Span) -> u32 {
     let id = b.rules.len().to_u32()
     let d = b.decls.len().to_u32()
+    if p.parent == NO_RULE { b.tops += 1 }
     b.rules.push(Rule {
         kind, parent: p.parent, end: id + 1, start, prelude, decls: Span { start: d, end: d }, selectors: List.none(), limits: List.none()
     })
@@ -521,7 +542,7 @@ priv fn start_at_rule(mut b: Builder, mut names: nt.base.Atoms, text: view str, 
         .Container => container_conditions(text, span).is_some()
         .Supports => supports_condition(text, span).is_some()
         .FontFeatureValues => family_names(text, span).is_some()
-        .Function => c.kind() == .Function
+        .Function => is_function_prelude(text, span)
         .Page => is_page_selector(c)
         .Scope => {
             match scope_spans(text, span) {
@@ -589,7 +610,7 @@ priv fn is_reserved_counter(c: Cursor) -> bool {
 }
 
 priv fn is_keyframes_name(c: Cursor) -> bool {
-    if c.kind() == .String { return is_single(c) }
+    if c.kind() == .String { return is_single(c) && !c.value().is_empty() }
     c.kind() == .Ident && is_single(c) && !is_keyword(c, ["none", "initial", "inherit", "unset", "revert", "revert-layer", "default"])
 }
 

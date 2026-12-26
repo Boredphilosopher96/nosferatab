@@ -3,7 +3,7 @@
 namespace nt.driver
 
 /// Bounds the memory a forgetful driver can take.
-pub const MAX_PAGES: u64 = 64
+pub const MAX_PAGES: u64 = nt.proto.MAX_PAGES
 /// The largest side of a viewport in CSS px.
 pub const MAX_SIDE: u32 = 16_384
 
@@ -29,11 +29,11 @@ priv struct Tab {
     openings: u32
     worlds: Vec<NamedWorld>
     scripts: Vec<InitScript>
-    /// Inspector sessions.
-    sessions: Vec<u32>
     past: Past
     /// The URL that was reported last.
     url: nt.net.Url
+    /// The [[nt.dom.Doc.version]] that a driver has seen and wants to hear of changes to.
+    watched: Option<u64>
     /// The session that gets what the mouse drags, or 0.
     drags_to: u32
     console: Console
@@ -42,16 +42,33 @@ priv struct Tab {
     owners: Vec<u32>
     /// The document that is on its way.
     loading: Option<Loading>
+    /// Where the page wants to go when a driver has said that it may leave.
+    asking: Option<Exit>
     /// Why the last navigation came to nothing, or empty.
     error: str
+    /// It came to a file, which is a download now.
+    saved: bool
     /// How many of its requests were not worth waiting for. See [[Browser.extend]].
     given_up: u64
     /// A command got more time because of requests, whose last answer the page may not have used yet.
     extended: bool
     /// The system clock when the page began to wait for the network, or 0.
     online_since: u64
+    /// Its number among [[Browser.windows]].
+    window: u32
+    /// Another page opened it, and nothing runs in it before [[nt.proto.Command.Release]].
+    held: bool
+    /// What the page said to a navigation of its own that is about to begin.
+    stays: Option<nt.script.Parting>
     /// The last profile, and the document that it ended in.
     profile: Option<(nt.proto.Profile, u32)>
+}
+
+fn Tab.new(id: u32, host: nt.script.Host, window: u32, owner: u32) -> Tab {
+    Tab {
+        id, host, document: 0, last_document: 0, followed: 0, reported: 0, openings: 0, worlds: [], scripts: [], past: Past.new(), workers: TabWorkers.new(), url: nt.net.Url.blank(), loading: .None, asking: .None, error: "", saved: false
+        given_up: 0, extended: false, online_since: 0, watched: .None, drags_to: 0, console: Console.new(), owners: [owner], profile: .None, window, held: false, stays: .None
+    }
 }
 
 /// A document whose answer has not arrived. The page keeps the old one until then.
@@ -117,6 +134,9 @@ pub struct Options {
     /// How long a script can run without a pause, in real time, before it is stopped. 0 is no limit. Browsers
     /// that share a runtime share it, too.
     pub script_limit_ms: u32 = SCRIPT_LIMIT_MS
+    /// The first of [[NEW_PAGES]] numbers for pages that open by themselves, and how many of them are used.
+    pub new_pages_from: u32 = 2
+    pub new_pages_used: u64 = 0
 }
 
 /// One browser context. Several can share a JavaScript runtime and its thread. Session numbers of
@@ -130,8 +150,14 @@ pub struct Browser {
     pub net: nt.net.SessionRef
     /// What the pages of each browser context store, by the context's number in `net`.
     stores: Vec<(u32, nt.store.StoreRef)>
-    /// What the next document is called in `net`.
-    priv next_owner: u32
+    priv windows: nt.script.Windows
+    /// Where files go.
+    folder: Folder
+    downloads: Vec<Download>
+    /// For [[Browser.take_offered]].
+    offered: Vec<str>
+    /// Pages for [[Browser.take_opened]].
+    priv opened: Vec<u32>
     priv tabs: Vec<Tab>
     /// The page that runs next.
     priv next: u64
@@ -142,7 +168,7 @@ pub struct Browser {
     /// The key given to a batch last. Clients choose the ids of commands, so those can repeat.
     priv last_batch: u64
     priv replies: Vec<nt.proto.Reply>
-    priv events: Vec<nt.proto.Event>
+    priv outbox: Outbox
     /// At most one per page.
     priv seeks: Vec<Seek>
     /// Recordings, at most one per page.
@@ -152,6 +178,15 @@ pub struct Browser {
     /// The page that a command may have changed since recordings and live views last looked. They look
     /// on the next turn, so that the answer doesn't wait for the picture.
     priv unshown: Option<u32>
+    /// The size of the header block of answers whose body is still coming.
+    priv heads: Vec<(u32, u64)>
+    /// Messages of WebSockets that have more frames to come.
+    priv parts: Vec<Fragment>
+    /// Whether requests are reported.
+    priv observes: bool
+    priv owned: Vec<Owned>
+    /// What the person allowed.
+    priv permissions: Vec<nt.page.Permission>
     /// Sign-ins on their way, at most one per page.
     priv walks: Vec<Walk>
     /// What was granted, once somebody has asked.
@@ -177,7 +212,13 @@ pub enum Turn {
 }
 
 pub fn Browser.new(move options: Options) -> Browser {
-    Browser { options: move options, net: nt.net.SessionRef.open(nt.net.Session.new()), stores: [], next_owner: 1, tabs: [], next: 0, queue: [], waiting: [], batches: [], last_batch: 0, replies: [], events: [], seeks: [], films: [], casts: [], unshown: .None, owes_pages: false, walks: [], last_walk: 0, secrets: .None, profile: .None, warnings: [] }
+    let net = nt.net.SessionRef.open(nt.net.Session.new())
+    let outbox = Outbox.open(options.events)
+    let windows = nt.script.Windows.open(nt.script.WindowOptions { hosts: options.hosts, net, virtual_time: options.virtual_time, numbers_nodes: options.events, canvas_words: options.canvas_words, limit: MAX_PAGES })
+    Browser {
+        options: move options, net, windows, folder: Folder { path: "", by_guid: false }, downloads: [], offered: [], opened: [], tabs: [], next: 0, queue: [], waiting: [], batches: [], last_batch: 0
+        replies: [], outbox, seeks: [], films: [], casts: [], unshown: .None, owes_pages: false, observes: false, heads: [], parts: [], owned: [], permissions: [], stores: [], walks: [], last_walk: 0, secrets: .None, profile: .None, warnings: []
+    }
 }
 
 pub fn Browser.submit(mut b: Browser, move e: nt.proto.Envelope) { b.queue.push(move e) }
@@ -187,13 +228,16 @@ pub fn Browser.is_busy(b: Browser) -> bool { !b.queue.is_empty() || !b.waiting.i
 
 /// How many documents were opened, and how many pages there are. Another answer than before means that
 /// a page has left things behind.
-pub fn Browser.documents(b: Browser) -> (u32, u64) { (b.next_owner, b.tabs.len()) }
+pub fn Browser.documents(b: Browser) -> (u32, u64) { (b.windows.owners(), b.tabs.len()) }
 
 /// Whether a page waits for its next document. Until the answer comes, that page has nothing to do.
 pub fn Browser.is_loading(b: Browser) -> bool {
     for t in b.tabs { if t.loading.is_some() { return true } }
     false
 }
+
+/// The same until its new document has loaded and the network has been quiet for a while.
+pub fn Browser.is_opening(b: Browser) -> bool { b.tabs.any({ t => t.loading.is_some() || t.reported < PHASES }) }
 
 /// A page itself, for what no command does.
 pub fn Browser.host(b: Browser, page: u32) -> Option<nt.script.Host> {
@@ -205,7 +249,7 @@ pub fn Browser.host(b: Browser, page: u32) -> Option<nt.script.Host> {
 pub fn Browser.take_replies(mut b: Browser) -> Vec<nt.proto.Reply> { std.mem.take(mut b.replies) }
 
 /// Hands over the events since the last call, oldest first. They follow the replies of the same turn.
-pub fn Browser.take_events(mut b: Browser) -> Vec<nt.proto.Event> { std.mem.take(mut b.events) }
+pub fn Browser.take_events(mut b: Browser) -> Vec<nt.proto.Event> { b.outbox.take() }
 
 /// Whether a page of this context, or a worker of one, has this group number.
 pub fn Browser.owns(b: Browser, group: u32) -> bool { b.tabs.any({ t => nt.script.has_group(t.host, group) }) }
@@ -213,10 +257,20 @@ pub fn Browser.owns(b: Browser, group: u32) -> bool { b.tabs.any({ t => nt.scrip
 /// Closes all pages and completes their recordings. The runtime can close after this.
 pub fn Browser.close(mut b: Browser) needs { nt.net.Fetcher, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder } {
     b.show_last()
+    for ask in b.windows.take_asks() {
+        // Nobody has a page for this one yet.
+        if ask is .Made { window, .. } && b.windows.host(window) is .Some(h) {
+            h.close()
+            b.options.hosts.release(h.group)
+        }
+    }
     while !b.tabs.is_empty() { b.close_tab(b.tabs.len() - 1) }
+    b.drop_downloads()
     b.finish_profile()
+    b.windows.close()
     b.net.close()
     for x in b.stores { x.1.close() }
+    b.outbox.close()
 }
 
 /// Whether the keeper took all that [[Browser.close]] saved. Without it the browser went on and forgot.
@@ -318,8 +372,10 @@ pub fn Browser.turn(mut b: Browser) -> Turn
 {
     b.options.hosts.set_fetcher(nt.net.Fetcher.token())
     b.show_last()
+    if b.tend_windows() { return .Ran }
+    let saved = b.tend_downloads()
     // A client that asks again as soon as it has an answer must not keep the pages from their own work.
-    if b.owes_pages {
+    if b.owes_pages || b.is_ahead() {
         b.owes_pages = false
         if b.turn_pages() is .Ran { return .Ran }
     }
@@ -328,7 +384,18 @@ pub fn Browser.turn(mut b: Browser) -> Turn
         let _ = b.collect_inspected()
         return .Ran
     }
-    let next: Result<nt.proto.Envelope, std.NotFound> = try b.queue.remove(0)
+    let at: u64 = 0
+    // The others wait in their order until the page may leave or stay.
+    while at < b.queue.len() && b.is_asking(b.queue[at].page) && !(b.queue[at].command is .HandleDialog { .. } | .Close) { at += 1 }
+    if at < b.queue.len() && !may_only_read(b.queue[at].command) {
+        for t in b.tabs {
+            if t.id == b.queue[at].page && nt.script.end_put_off(t.host) {
+                b.owes_pages = true
+                return .Ran
+            }
+        }
+    }
+    let next: Result<nt.proto.Envelope, std.NotFound> = try b.queue.remove(at)
     if move next is .Ok(e) {
         if e.command is .Batch { commands } {
             b.last_batch += 1
@@ -341,14 +408,25 @@ pub fn Browser.turn(mut b: Browser) -> Turn
         }
         b.owes_pages = true
         b.start(e, .None)
+        let _ = b.tend_windows()
         let _ = b.collect_inspected()
         return .Ran
     }
+    let told = b.outbox.count()
     let left = b.turn_pages()
     // A page of another context can have settled a promise that a session here awaits.
     if left is .Ran || b.collect_inspected() { return .Ran }
+    // The front end can have a question about these at once, as it does when a document changed.
+    if saved || b.outbox.count() > told { return .Ran }
+    // Files come in while the pages rest.
+    if left is .Idle && !b.downloads.is_empty() { return .Wait { until: std.sys.Clock.now() + 1_000_000_000, network: true } }
+    if left is .Wait { until, network: false } && !b.downloads.is_empty() { return .Wait { until, network: true } }
     left
 }
+
+/// Whether a page has the elements of its new document, but the scripts between them have not run yet. No
+/// command may find it so.
+priv fn Browser.is_ahead(b: Browser) -> bool { b.tabs.any({ t => t.host.page.with({ mut p => p.is_ahead() }) == .Some(true) }) }
 
 /// One piece of the pages' own work, each page in its turn.
 priv fn Browser.turn_pages(mut b: Browser) -> Turn
@@ -416,11 +494,14 @@ priv fn Browser.start(mut b: Browser, move e: nt.proto.Envelope, batch: Option<u
 {
     let page = e.page
     // A command finds the page as it looks at this time, and what it changes begins to move now.
-    let may_only_read = e.command is .Inspect { .. } | .Evaluate { .. } | .Navigate { .. } | .Detach { .. } | .Close
-    for t in b.tabs { if t.id == page { if may_only_read { nt.script.show_before_change(t.host) } else { nt.script.show(t.host) } } }
+    let reads = may_only_read(e.command)
+    for t in b.tabs { if t.id == page { if reads { nt.script.show_before_change(t.host) } else { nt.script.show(t.host) } } }
     b.step(e, std.sys.Clock.now(), .None, batch, .None, 0)
-    for t in b.tabs { if t.id == page { if may_only_read { nt.script.show_changed(t.host) } else { nt.script.show(t.host) } } }
+    for t in b.tabs { if t.id == page { if reads { nt.script.show_changed(t.host) } else { nt.script.show(t.host) } } }
 }
+
+/// Whether a command may leave the page as it is, so that nothing has to be shown for it.
+priv fn may_only_read(c: nt.proto.Command) -> bool { c is .Inspect { .. } | .Evaluate { .. } | .Navigate { .. } | .Detach { .. } | .Close }
 
 /// Shows what the last command came to, before anything else happens. The next [[Browser.turn]] does it
 /// too, but whoever then waits for a command can do it now, so that the command finds it done.
@@ -462,6 +543,16 @@ priv fn Browser.step(mut b: Browser, move e: nt.proto.Envelope, since: u64, move
                 b.put_off(e, since, .None, LOAD_MS.to_u32(), batch, .None, 0)
                 return
             }
+            // The same goes for one that opens another page. A front end has events for that.
+            if !is_loading && e.command is .Click { .. } | .Press { .. } {
+                let known = b.opened.len()
+                let _ = b.tend_windows()
+                if b.opened.len() > known {
+                    let page = b.opened[b.opened.len() - 1]
+                    b.put_off(nt.proto.Envelope { page, ..e }, since, .None, LOAD_MS.to_u32(), batch, .None, 0)
+                    return
+                }
+            }
             b.answer(e.id, batch, answer, move blob)
             b.unshown = .Some(e.page)
         }
@@ -492,8 +583,8 @@ fn Browser.page_time(b: Browser, page: u32) -> u64 needs { std.sys.Clock } {
     0
 }
 
-/// Tries every waiting command of a page again. After `now` they are out of time.
-priv fn Browser.retry(mut b: Browser, i: u64, now: u64)
+/// Tries every waiting command of a page again, and shows what the page came to. After `now` they are out of time.
+fn Browser.retry(mut b: Browser, i: u64, now: u64)
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder }
 {
     let page = b.tabs[i].id
@@ -539,7 +630,8 @@ priv fn Browser.turn_tab(mut b: Browser, i: u64) -> Turn
 {
     // The page may have asked for another document or a new URL.
     let page = b.tabs[i].id
-    let _ = b.follow_page(page)
+    if b.tabs[i].held || b.tabs[i].asking.is_some() { return .Idle }
+    if b.follow_page(page) && b.tabs[i].asking.is_some() { return .Ran }
     let advanced: Result<bool, nt.proto.Failure> = try b.advance_document(i)
     if advanced is .Err(e) {
         b.drop_loading(i)
@@ -547,7 +639,7 @@ priv fn Browser.turn_tab(mut b: Browser, i: u64) -> Turn
     }
     if advanced != .Ok(false) {
         let now = b.tabs[i].host.realm({ mut r => r.time.now }) ?? 0
-        b.retry(i, now)
+        if !b.is_ahead() { b.retry(i, now) }
         return .Ran
     }
     let h = b.tabs[i].host
@@ -566,6 +658,7 @@ priv fn Browser.turn_tab(mut b: Browser, i: u64) -> Turn
     let _ = h.page.with({ mut p => if p.images.has_unsent() { p.send_images() } })
     if did == .Ran && b.tabs[i].console.open { b.hear(i) }
     b.report_phases(i)
+    b.report_changes(i)
     let time = h.realm({ mut r => r.time }) ?? nt.script.Timeline.new(true, 0)
     if did == .Ran {
         let _ = b.follow_page(page)
@@ -612,9 +705,12 @@ priv fn Browser.turn_tab(mut b: Browser, i: u64) -> Turn
         let next = std.num.min(until ?? std.u64.MAX, limit ?? std.u64.MAX)
         if b.show(i, .Live) is .Some(due) { next = std.num.min(next, due) }
         let wake = clock.saturating_add(next.saturating_sub(time.now))
+        if b.net.with({ mut s => s.patience(clock) }) is .Some(.Some(left)) { wake = std.num.min(wake, clock.saturating_add(left)) }
         return .Wait { until: std.num.min(wake, quiet ?? wake), network: true }
     }
     b.tabs[i].online_since = 0
+    // Another page may be about to answer this one.
+    if limit.is_some() && b.tabs.len() > 1 && b.tabs.any({ t => t.id != page && !t.held && nt.script.has_jobs(t.host) }) { return .Idle }
     if limit is .Some(l) {
         // Nothing will change any more, or time is up.
         if time.now >= l || (until.is_none() && !advancing) {
@@ -639,7 +735,9 @@ priv fn Browser.turn_tab(mut b: Browser, i: u64) -> Turn
 // Events
 
 fn Browser.tell(mut b: Browser, page: u32, move kind: nt.proto.EventKind) needs { std.sys.Clock } {
-    if b.options.events { b.events.push(nt.proto.Event { page, at: std.sys.Clock.now().to_f64() / 1_000_000_000.0, kind, blob: [] }) }
+    // What led to this goes first.
+    b.report_requests()
+    if b.options.events { b.outbox.put(nt.proto.Event { page, at: std.sys.Clock.now().to_f64() / 1_000_000_000.0, kind, blob: [] }) }
 }
 
 /// How many phases a document has.
@@ -663,83 +761,204 @@ priv fn Browser.report_phases(mut b: Browser, i: u64) needs { std.sys.Clock } {
     }
 }
 
-/// Takes what V8's inspector had to say, and whether that was anything. Any page's microtasks can
-/// answer any session of the runtime.
+/// See [[Outbox.collect_inspected]].
 priv fn Browser.collect_inspected(mut b: Browser) -> bool needs { std.sys.Clock, nt.script.Js } {
+    b.report_requests()
     let any = false
-    for i in 0..b.tabs.len() {
-        any = b.hear_workers(i) || any
-        for k in 0..b.tabs[i].sessions.len() {
-            let session = b.tabs[i].sessions[k]
-            let page = b.tabs[i].id
-            let out: Vec<str> = []
-            nt.script.Js.take_inspected(session, mut out)
-            any = any || !out.is_empty()
-            for message in move out { b.tell(page, .Inspected { session, message: dated(message) }) }
-        }
-    }
-    any
-}
-
-/// The inspector has no clock of its own, and says 0 ms for when something was logged or thrown. Quotes
-/// inside the page's text are escaped, so the pattern can't match there.
-priv fn dated(move message: str) -> str needs { std.sys.Clock } {
-    if !message.starts_with("{\"method\":\"Runtime.consoleAPICalled\"") && !message.starts_with("{\"method\":\"Runtime.exceptionThrown\"") { return message }
-    let mark = "\"timestamp\":0"
-    if !message.contains(mark) { return message }
-    let end = (message.find(mark) ?? 0) + mark.len()
-    let now = std.sys.Clock.wall().ns.to_f64() / 1_000_000.0
-    "${message[0..end - 1]}$now${message[end..]}"
+    for i in 0..b.tabs.len() { any = b.hear_workers(i) || any }
+    b.outbox.collect_inspected() || any
 }
 
 // Commands
 
 /// `Open`, `Create` and `SetViewport` make the page if it doesn't exist.
+/// Input and what drivers evaluate go another way than the rest, which needs more of the stack than is
+/// good for the scripts that they run: V8 counts all of it.
 priv fn execute(mut b: Browser, page: u32, command: nt.proto.Command, mut blob: Vec<u8>) -> Step
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder } fails { nt.proto.Failure }
+{
+    if command is .Inspect { .. } | .Mouse { .. } | .Touch { .. } | .DragInput { .. } | .Key { .. } | .InsertText { .. } | .Paste { .. } | .Press { .. } { return hand_in(mut b, page, command)? }
+    if command is .Open { .. } | .Wait { .. } | .Evaluate { .. } | .SignIn { .. } | .Navigate { .. } { return set_out(mut b, page, command)? }
+    carry_out(mut b, page, command, mut blob)?
+}
+
+@inline(never)
+priv fn hand_in(mut b: Browser, page: u32, command: nt.proto.Command) -> Step
+    needs { std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.script.Js, nt.text.Shaper } fails { nt.proto.Failure }
+{
+    let i = b.tab(page)?
+    let h = b.tabs[i].host
+    if command is .Mouse { .. } | .Touch { .. } | .DragInput { .. } { nt.script.catch_up_drag(h) }
+    // What a driver does to a page can keep it as busy as its own tasks.
+    let task: Option<nt.script.Task> = if command is .Press { .. } { .None } else { .Some(nt.script.begin_task(h)) }
+    match command {
+        .Inspect { session, message } => {
+            b.outbox.add_session(session, page)
+            if is_user_gesture(message) { nt.script.activate(h) }
+            nt.script.inspect(h, session, std.bytes.of_str(message))
+        }
+        .Touch { kind, points, modifiers } => {
+            // From the screen to the window.
+            let pan = h.page.with({ mut p => p.pan() }) ?? (0.0, 0.0)
+            let how: nt.script.TouchKind = match kind { .Start => .Start, .Move => .Move, .End => .End, .Cancel => .Cancel }
+            let fingers = [nt.script.TouchPoint { id: t.id, x: t.x + pan.0, y: t.y + pan.1, radius_x: t.radius_x, radius_y: t.radius_y, force: t.force, angle: t.angle } for t in points]
+            if !nt.script.touch(h, how, fingers, modifiers) { fail failure("no_touch", "Must send a TouchStart first to start a new touch.", "") }
+        }
+        .Mouse { kind, x: on_x, y: on_y, button, count, modifiers, dx, dy, is_pen } => {
+            let pan = h.page.with({ mut p => p.pan() }) ?? (0.0, 0.0)
+            let (x, y) = (on_x + pan.0, on_y + pan.1)
+            let session = b.tabs[i].drags_to
+            nt.script.hand_over_drags(h, session != 0)
+            match kind {
+                .Move => nt.script.mouse(h, nt.script.Mouse { kind: .Move, x, y, button: button_number(button), clicks: count, modifiers, is_pen })
+                .Down => nt.script.mouse(h, nt.script.Mouse { kind: .Down, x, y, button: button_number(button), clicks: count, modifiers, is_pen })
+                .Up => nt.script.mouse(h, nt.script.Mouse { kind: .Up, x, y, button: button_number(button), clicks: count, modifiers, is_pen })
+                .Wheel => nt.script.wheel(h, nt.script.Wheel { x, y, dx, dy, modifiers })
+            }
+            if nt.script.take_handed(h) is .Some(d) {
+                let items = [nt.proto.DragItem { kind: k.kind.clone(), text: k.text.clone(), title: k.title.clone(), base: k.base.clone() } for k in d.items]
+                b.tell(page, .DragStarted { session, items: move items, allowed: d.allowed })
+            }
+        }
+        .Key { kind, key, code, text, key_code, location, modifiers, repeats } => {
+            let how: nt.script.KeyKind = match kind { .Down => .Down, .RawDown => .RawDown, .Up => .Up, .Char => .Char }
+            nt.script.key(h, nt.script.Key { kind: how, key: key.clone(), code: code.clone(), key_code, location, text: text.clone(), modifiers, repeats })
+        }
+        .DragInput { kind, x: on_x, y: on_y, items, allowed, modifiers } => {
+            let pan = h.page.with({ mut p => p.pan() }) ?? (0.0, 0.0)
+            let (x, y) = (on_x + pan.0, on_y + pan.1)
+            let how: nt.script.LedDrag = match kind { .Enter => .Enter, .Over => .Over, .Drop => .Drop, .Cancel => .Cancel }
+            let clips = [nt.script.Clip { kind: k.kind.clone(), text: k.text.clone() } for k in items]
+            nt.script.lead_drag(h, how, x, y, modifiers, move clips, allowed)
+        }
+        .InsertText { text } => {
+            nt.script.insert_text(h, text)
+        }
+        .Paste { text } => {
+            nt.script.paste_text(h, text)
+        }
+        .Press { key } => {
+            if !nt.script.press_keys(h, key) { fail failure("bad_argument", "there is no key $key", "name it as in KeyboardEvent.key, with modifiers in front: Enter, a, Control+Shift+K") }
+        }
+        _ => {}
+    }
+    if task is .Some(t) { nt.script.end_task(h, t, if command is .Inspect { .. } { "command of a driver" } else { "input" }) }
+    .Done { answer: .Done }
+}
+
+/// The commands that run scripts of the page for long or wait for it.
+@inline(never)
+priv fn set_out(mut b: Browser, page: u32, command: nt.proto.Command) -> Step
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, nt.script.Js, nt.text.Shaper, nt.paint.Raster } fails { nt.proto.Failure }
 {
     match command {
         .Open { url, until, timeout_ms } => {
             let i = b.tab_or_new(page)?
             let full = url_of(url, b.options.cwd)
-            nt.script.ask_to_leave(b.tabs[i].host)
             b.navigate(i, full, .New, Sender.nobody(""), .None)?
             // What needs no network is here already.
             let clock = std.sys.Clock.now()
-            return resume(mut b, page, .Open { url: full, until, timeout_ms }, clock, 0)?
-        }
-        .SetViewport { width, height, dpr } => {
-            let view = viewport(width, height, dpr)?
-            let i = b.tab_or_new(page)?
-            let _ = b.tabs[i].host.page.with({ mut p => p.resize(view) })
-            return .Done { answer: .Done }
+            resume(mut b, page, .Open { url: full, until, timeout_ms }, clock, 0)?
         }
         .Wait { until, timeout_ms } => {
             if !(until is .Stable | .Settled) && nt.script.has_reached(b.tabs[b.tab(page)?].host, if until == .Load { .Load } else { .Idle }) { return .Done { answer: .Done } }
-            return .Later { within_ms: timeout_ms }
+            .Later { within_ms: timeout_ms }
         }
         .Evaluate { source } => {
             let i = b.tab(page)?
-            return b.evaluate(i, source)?
+            b.evaluate(i, source)?
         }
         .SignIn { secret, timeout_ms } => {
             let key = b.start_walk(b.tab(page)?, secret)?
-            return b.walk(b.tab(page)?, key, timeout_ms)?
+            b.walk(b.tab(page)?, key, timeout_ms)?
         }
         .Navigate { url, referrer } => {
             let i = b.tab(page)?
             if b.goes_within(i, url) { return .Done { answer: .Navigating { document: 0 } } }
-            nt.script.ask_to_leave(b.tabs[i].host)
             b.navigate(i, url, .New, Sender.nobody(referrer), .None)?
             let clock = std.sys.Clock.now()
-            return resume(mut b, page, command, clock, 0)?
+            resume(mut b, page, command, clock, 0)?
+        }
+        _ => .Done { answer: .Done }
+    }
+}
+
+@inline(never)
+priv fn carry_out(mut b: Browser, page: u32, command: nt.proto.Command, mut blob: Vec<u8>) -> Step
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder } fails { nt.proto.Failure }
+{
+    match command {
+        .SetViewport { width, height, dpr } => {
+            let view = viewport(width, height, dpr)?
+            let i = b.tab_or_new(page)?
+            set_device(b.tabs[i].host, view, false, .None, .None)
+            return .Done { answer: .Done }
+        }
+        .SetDevice { width, height, dpr, mobile, screen, turned } => {
+            let view = viewport(width, height, dpr)?
+            let i = b.tab_or_new(page)?
+            set_device(b.tabs[i].host, view, mobile, screen, turned)
+            return .Done { answer: .Done }
         }
         // A recording that starts first shows the load.
         .StartVideo { .. } => { let _ = b.tab_or_new(page)? }
+        .HandleDialog { accept, .. } => {
+            // A script takes its answer itself, so this one is for a page that asked to stay.
+            b.answer_exit(b.tab(page)?, accept)?
+            return .Done { answer: .Done }
+        }
+        .Leave => {
+            b.leave(b.tab(page)?)
+            return .Done { answer: .Done }
+        }
         // Finished files need no page.
         .CompareVideos { baseline, path } => return .Done { answer: b.compare_film(page, baseline, path, mut blob)? }
         .Create => {
             let _ = b.tab_or_new(page)?
+            return .Done { answer: .Done }
+        }
+        .Observe { on } => {
+            b.observe(on)
+            return .Done { answer: .Done }
+        }
+        .TrustAll { on } => {
+            let _ = b.net.with() { mut s =>
+                s.with_context(0, { mut c => c.any_certificate = on })
+            }
+            return .Done { answer: .Done }
+        }
+        .Downloads { folder, by_guid } => {
+            b.folder = Folder { path: if folder.is_empty() { "" } else { file_of(folder, b.options.cwd) }, by_guid }
+            return .Done { answer: .Done }
+        }
+        .CancelDownload { guid } => { return .Done { answer: b.cancel_download(guid)? } }
+        .Cookies => { return .Done { answer: b.list_cookies() } }
+        .SetCookies { cookies } => {
+            b.set_cookies(cookies)?
+            return .Done { answer: .Done }
+        }
+        .Grant { origin: named, kinds } => {
+            let origin = origin_named(named)
+            b.permissions.retain({ r => r.origin != origin })
+            b.permissions.push(nt.page.Permission { origin: origin.clone(), kind: "*", state: .Denied })
+            for k in kinds { b.permissions.push(nt.page.Permission { origin: origin.clone(), kind: k.clone(), state: .Granted }) }
+            b.share_permissions()
+            return .Done { answer: .Done }
+        }
+        .Allow { origin: named, kind, state } => {
+            let origin = origin_named(named)
+            b.permissions.retain({ r => r.origin != origin || r.kind != kind })
+            b.permissions.push(nt.page.Permission { origin: origin.clone(), kind: kind.clone(), state: match state { .Granted => .Granted, .Denied => .Denied, .Prompt => .Prompt } })
+            b.share_permissions()
+            return .Done { answer: .Done }
+        }
+        .ForgetGrants => {
+            b.permissions.clear()
+            b.share_permissions()
+            return .Done { answer: .Done }
+        }
+        .ClearCookies => {
+            let _ = b.net.with({ mut s => s.with_context(0, { mut c => c.cookies.clear() }) })
             return .Done { answer: .Done }
         }
         _ => ()
@@ -754,15 +973,34 @@ priv fn execute(mut b: Browser, page: u32, command: nt.proto.Command, mut blob: 
         nt.script.finish_motion(h)
         return .Later { within_ms: FRAME_MS }
     }
-    if command is .Mouse { .. } | .Touch { .. } | .DragInput { .. } { nt.script.catch_up_drag(h) }
-    // What a driver does to a page can keep it as busy as its own tasks.
-    let is_action = command is .Inspect { .. } | .Mouse { .. } | .Touch { .. } | .Key { .. } | .InsertText { .. } | .DragInput { .. } | .Paste { .. }
-    let task: Option<nt.script.Task> = if is_action { .Some(nt.script.begin_task(h)) } else { .None }
+    let task: Option<nt.script.Task> = if command is .Emulate { .. } { .Some(nt.script.begin_task(h)) } else { .None }
     let answer: nt.proto.Answer = match command {
         .Screenshot { path, full_page, target, max_pixels } => screenshot(mut b, i, path, full_page, target, max_pixels, mut blob)?
-        .Capture { clip, scale } => capture(mut b, i, clip, scale, mut blob)?
+        .Capture { clip, scale, format, quality } => capture(mut b, i, clip, scale, if format == .Jpeg { .Some(quality) } else { .None }, mut blob)?
         .Compare { baseline, path } => compare(mut b, i, baseline, path)?
         .Describe { target } => found(h.page.with({ mut p => try describe_node(mut p, sessionless(target)) }))?
+        .Tree { target, depth } => found(h.page.with({ mut p => try tree(mut p, target, depth) }))?
+        .Follow { targets } => b.follow_nodes(i, targets)
+        .Paths { targets } => {
+            let direct: Vec<nt.proto.Target> = []
+            for t in targets { direct.push(sessionless(t)) }
+            h.page.with({ mut p => paths(mut p, direct) }) ?? .Done
+        }
+        .Matched { target } => found(h.page.with({ mut p => try matched(mut p, sessionless(target)) }))?
+        .Computed { target } => found(h.page.with({ mut p => try computed(mut p, sessionless(target)) }))?
+        .Sheets => h.page.with({ mut p => sheets(mut p) }) ?? .Done
+        .SheetText { sheet } => found(h.page.with({ mut p => try sheet_text(mut p, sheet) }))?
+        .EditStyles { edits } => {
+            let direct: Vec<nt.proto.StyleEdit> = []
+            for e in edits { direct.push(nt.proto.StyleEdit { owner: match e.owner { .Some(t) => .Some(sessionless(t)), .None => .None }, text: e.text.clone(), ..e }) }
+            found(h.page.with({ mut p => try edit_styles(mut p, direct) }))?
+        }
+        .AddSheet => h.page.with({ mut p =>
+            let _ = p.add_tools_sheet()
+            sheets(mut p)
+        }) ?? .Done
+        .Alter { target, change } => b.alter(i, target, change)?
+        .Markup { target } => found(h.page.with({ mut p => try markup(mut p, sessionless(target)) }))?
         .Boxes { target } => found(h.page.with({ mut p => try boxes(mut p, sessionless(target)) }))?
         .Reveal { target } => found(h.page.with({ mut p => try reveal(mut p, sessionless(target)) }))?
         .Wrap { target, session, world, group } => {
@@ -775,6 +1013,7 @@ priv fn execute(mut b: Browser, page: u32, command: nt.proto.Command, mut blob: 
             .Object { json: made }
         }
         .Styles { target, properties } => found(document_with(h, target)?.page.with({ mut p => try styles(mut p, target, properties) }))?
+        .BoxModel { target } => found(h.page.with({ mut p => try box_model(mut p, sessionless(target)) }))?
         .Layout { target } => layout_in(document_with(h, target)?, sessionless(target))?
         .Logs { since } => b.logs(i, since)
         .Requests { since } => b.requests(i, since)
@@ -788,7 +1027,6 @@ priv fn execute(mut b: Browser, page: u32, command: nt.proto.Command, mut blob: 
         .Metrics => h.page.with({ mut p => metrics(mut p) }) ?? .Done
         .Perf => b.perf(i)
         .Reload => {
-            nt.script.ask_to_leave(h)
             b.reload(i)?
             .Done
         }
@@ -797,19 +1035,30 @@ priv fn execute(mut b: Browser, page: u32, command: nt.proto.Command, mut blob: 
             b.visit(i, entry)?
             .Done
         }
+        .NetSettings { .. } => {
+            let before = h.page.with({ mut p => p.has_network() })
+            b.set_network(i, command)
+            let now = h.page.with({ mut p => p.has_network() })
+            if now != before { nt.script.tell_network(h, now == .Some(true)) }
+            .Done
+        }
+        .Decide { request, decision } => {
+            if !b.decide(request, decision) { fail failure("not_found", "Invalid InterceptionId.", "") }
+            .Done
+        }
+        .Body { request } => {
+            let found = b.net.with({ mut s => s.body(nt.net.RequestId { raw: request.to_u32() }) })
+            let .Some(.Some(bytes)) = move found else { fail failure("not_found", "No resource with given identifier found", "") }
+            blob = move bytes
+            .Done
+        }
         .Profile => {
             b.tabs[i].profile = .None
             start_profile(h)
             .Done
         }
-        .Inspect { session, message } => {
-            if !b.tabs[i].sessions.contains(session) { b.tabs[i].sessions.push(session) }
-            if is_user_gesture(message) { nt.script.activate(h) }
-            nt.script.inspect(h, session, std.bytes.of_str(message))
-            .Done
-        }
         .Detach { session } => {
-            b.tabs[i].sessions.retain({ s => s != session })
+            b.outbox.drop_session(session)
             if b.tabs[i].drags_to == session { b.tabs[i].drags_to = 0 }
             nt.script.Js.close_session(session)
             .Done
@@ -852,68 +1101,16 @@ priv fn execute(mut b: Browser, page: u32, command: nt.proto.Command, mut blob: 
             }
             .Done
         }
-        .Cookies { urls } => {
-            let asked = [nt.net.Url.parse(u, .None) ?? nt.net.Url.blank() for u in urls]
-            let list = h.page.with() { mut p =>
-                if asked.is_empty() { asked.push(p.url.clone()) }
-                p.network().with({ mut s => s.cookies_of(p.net_owner, asked) }) ?? []
-            } ?? []
-            .Cookies { list: [cookie_info(c) for c in list] }
-        }
-        .ClearCookies => {
-            let _ = h.page.with({ mut p => p.network().with({ mut s => s.clear_cookies(p.net_owner) }) })
-            .Done
-        }
-        .Touch { kind, points, modifiers } => {
-            let how: nt.script.TouchKind = match kind { .Start => .Start, .Move => .Move, .End => .End, .Cancel => .Cancel }
-            let fingers = [nt.script.TouchPoint { id: t.id, x: t.x, y: t.y, radius_x: t.radius_x, radius_y: t.radius_y, force: t.force, angle: t.angle } for t in points]
-            if !nt.script.touch(h, how, fingers, modifiers) { fail failure("no_touch", "Must send a TouchStart first to start a new touch.", "") }
+        .Emulate { what } => {
+            emulate(h, what)?
             .Done
         }
         .TouchScreen { points } => {
-            let _ = h.page.with({ mut p => p.emulate(nt.css.Media { touch: points, ..p.options.media }) })
-            .Done
-        }
-        .Mouse { kind, x, y, button, count, modifiers, dx, dy, is_pen } => {
-            let session = b.tabs[i].drags_to
-            nt.script.hand_over_drags(h, session != 0)
-            match kind {
-                .Move => nt.script.mouse(h, nt.script.Mouse { kind: .Move, x, y, button: button_number(button), clicks: count, modifiers, is_pen })
-                .Down => nt.script.mouse(h, nt.script.Mouse { kind: .Down, x, y, button: button_number(button), clicks: count, modifiers, is_pen })
-                .Up => nt.script.mouse(h, nt.script.Mouse { kind: .Up, x, y, button: button_number(button), clicks: count, modifiers, is_pen })
-                .Wheel => nt.script.wheel(h, nt.script.Wheel { x, y, dx, dy, modifiers })
-            }
-            if nt.script.take_handed(h) is .Some(d) {
-                let items = [nt.proto.DragItem { kind: k.kind.clone(), text: k.text.clone(), title: k.title.clone(), base: k.base.clone() } for k in d.items]
-                b.tell(page, .DragStarted { session, items: move items, allowed: d.allowed })
-            }
-            .Done
-        }
-        .Key { kind, key, code, text, key_code, location, modifiers, repeats } => {
-            let how: nt.script.KeyKind = match kind { .Down => .Down, .RawDown => .RawDown, .Up => .Up, .Char => .Char }
-            nt.script.key(h, nt.script.Key { kind: how, key: key.clone(), code: code.clone(), key_code, location, text: text.clone(), modifiers, repeats })
+            let _ = h.page.with({ mut p => p.set_touches(points) })
             .Done
         }
         .InterceptDrags { session, on } => {
             b.tabs[i].drags_to = if on { session } else if b.tabs[i].drags_to == session { 0 } else { b.tabs[i].drags_to }
-            .Done
-        }
-        .DragInput { kind, x, y, items, allowed, modifiers } => {
-            let how: nt.script.LedDrag = match kind { .Enter => .Enter, .Over => .Over, .Drop => .Drop, .Cancel => .Cancel }
-            let clips = [nt.script.Clip { kind: k.kind.clone(), text: k.text.clone() } for k in items]
-            nt.script.lead_drag(h, how, x, y, modifiers, move clips, allowed)
-            .Done
-        }
-        .InsertText { text } => {
-            nt.script.insert_text(h, text)
-            .Done
-        }
-        .Paste { text } => {
-            nt.script.paste_text(h, text)
-            .Done
-        }
-        .Press { key } => {
-            if !nt.script.press_keys(h, key) { fail failure("bad_argument", "there is no key $key", "name it as in KeyboardEvent.key, with modifiers in front: Enter, a, Control+Shift+K") }
             .Done
         }
         .StartTrace => {
@@ -940,13 +1137,17 @@ priv fn execute(mut b: Browser, page: u32, command: nt.proto.Command, mut blob: 
             b.casts.retain({ c => c.page != page })
             .Done
         }
+        .Release => {
+            b.release(i)
+            .Done
+        }
         .Close => {
             b.close_tab(i)
             .Done
         }
         _ => { fail failure("unsupported", "this command is not built yet", "") }
     }
-    if task is .Some(t) { nt.script.end_task(h, t, if command is .Inspect { .. } { "command of a driver" } else { "input" }) }
+    if task is .Some(t) { nt.script.end_task(h, t, "input") }
     .Done { answer }
 }
 
@@ -968,13 +1169,14 @@ priv fn resume(mut b: Browser, page: u32, command: nt.proto.Command, since: u64,
             if !(until is .Stable | .Settled) && nt.script.has_reached(h, if until == .Load { .Load } else { .Idle }) { .Done { answer: .Done } } else { .Later { within_ms: timeout_ms } }
         }
         .Navigate { .. } => {
-            if b.tabs[i].loading.is_some() { return .Later { within_ms: DOCUMENT_MS } }
+            if b.tabs[i].loading.is_some() || b.tabs[i].asking.is_some() { return .Later { within_ms: DOCUMENT_MS } }
             // A failed load leaves the page that was there.
-            if !b.tabs[i].error.is_empty() { fail failure("load_failed", b.tabs[i].error.clone(), "") }
+            if !b.tabs[i].error.is_empty() { fail failure(if b.tabs[i].saved { "download" } else { "load_failed" }, b.tabs[i].error.clone(), "") }
             .Done { answer: .Navigating { document: b.tabs[i].document } }
         }
         .Open { url, until, timeout_ms } => {
             if b.tabs[i].loading.is_some() { return .Later { within_ms: timeout_ms } }
+            if b.tabs[i].saved { fail failure("download", "$url is a file to download, not a page", "the page stays where it was") }
             if !b.tabs[i].error.is_empty() { fail failure("load_failed", "can't load ${nt.net.hide_login(url)}: ${b.tabs[i].error}", "") }
             if !nt.script.has_reached(h, if until == .Load { .Load } else { .Idle }) { return .Later { within_ms: timeout_ms } }
             b.hear(i)
@@ -988,7 +1190,7 @@ priv fn resume(mut b: Browser, page: u32, command: nt.proto.Command, since: u64,
             }
             .Done { answer: opened ?? .Done }
         }
-        .Click { .. } | .Press { .. } => if b.tabs[i].loading.is_none() && nt.script.has_reached(h, .Load) && !nt.script.frames_load(h) { .Done { answer: .Done } } else { .Later { within_ms: 0 } }
+        .Click { .. } | .Press { .. } => if b.tabs[i].loading.is_none() && !nt.script.wants_navigation(h) && nt.script.has_reached(h, .Load) && !nt.script.frames_load(h) { .Done { answer: .Done } } else { .Later { within_ms: 0 } }
         .Advance { .. } | .Finish => .Later { within_ms: 0 }
         _ => .Done { answer: .Done }
     }
@@ -1021,23 +1223,28 @@ priv fn Browser.tab_or_new(mut b: Browser, id: u32) -> u64 needs { std.sys.Rando
     if b.tabs.len() >= MAX_PAGES { fail failure("too_many_pages", "$MAX_PAGES pages are open", "close one, or open the URL in an existing page") }
     nt.script.Js.limit(b.options.script_limit_ms)
     let owner = b.new_owner()
-    let page = b.new_page(id, viewport(1280, 720, 1.0)?, nt.css.Media { width: 0.0, height: 0.0 }, owner)?
+    b.own(owner, id, 0)
+    let page = b.new_page(viewport(1280, 720, 1.0)?, nt.css.Media { width: 0.0, height: 0.0 }, owner)?
     let host = nt.script.Host.open(move page, b.options.hosts, b.options.hosts.reserve())
+    b.options.hosts.set_owner(nt.script.Owner { group: host.group, outbox: b.outbox.raw, page: id })
+    let window = b.windows.add(host)
     nt.script.begin_load(host, nt.net.Url.blank(), [], "utf-8")
+    let tab = Tab.new(id, host, window, owner)
     // Nobody waits for the empty document. Told of it, a client that just started a navigation takes its
     // load event for the one of the new document.
-    b.tabs.push(Tab { id, host, document: 0, last_document: 0, followed: 0, reported: PHASES, openings: 0, worlds: [], scripts: [], sessions: [], drags_to: 0, past: Past.new(), url: nt.net.Url.blank(), loading: .None, error: "", given_up: 0, extended: false, online_since: 0, console: Console.new(), workers: TabWorkers.new(), owners: [owner], profile: .None })
+    tab.reported = PHASES
+    b.tabs.push(tab)
     if b.options.logs { b.listen(b.tabs.len() - 1) }
     b.tabs.len() - 1
 }
 
-priv fn Browser.close_tab(mut b: Browser, i: u64)
+fn Browser.close_tab(mut b: Browser, i: u64)
     needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder }
 {
     // Nobody is left to hear how the recording went.
     let unseen: Vec<u8> = []
     let _: Result<nt.proto.Answer, nt.proto.Failure> = try b.end_film(i, mut unseen)
-    for s in b.tabs[i].sessions { nt.script.Js.close_session(s) }
+    for s in b.outbox.take_sessions(b.tabs[i].id) { nt.script.Js.close_session(s) }
     b.drop_loading(i)
     let host = b.tabs[i].host
     if b.tabs[i].console.open { nt.script.Js.close_session(OWN_SESSIONS + host.group) }
@@ -1046,19 +1253,24 @@ priv fn Browser.close_tab(mut b: Browser, i: u64)
     let page = b.tabs[i].id
     nt.script.say_goodbye(host, false)
     host.close_pictures()
+    b.windows.remove(b.tabs[i].window)
     host.close()
     b.options.hosts.release(host.group)
     for x in b.stores {
-        let _ = x.1.with({ mut s => s.close_tab(store_tab(page)) })
+        let _ = x.1.with({ mut s => s.close_tab(b.tabs[i].window) })
         nt.page.call_waiting(x.1)
     }
     b.tabs.retain({ t => t.id != page })
     b.casts.retain({ c => c.page != page })
+    b.opened.retain({ x => x != page })
     b.walks.retain({ w => w.page != page })
     // A batch goes on after its step, so it has to hear that the step is over.
     for w in move std.mem.take(mut b.waiting) {
         if w.e.page != page {
             b.waiting.push(move w)
+        } else if w.e.command is .Click { .. } | .Press { .. } {
+            // The page that it led to is gone, but it did what it should.
+            b.answer(w.e.id, w.batch, .Done, [])
         } else if w.batch.is_some() {
             b.answer(w.e.id, w.batch, .Failed { failure: failure("closed", "the page closed before this was done", "") }, [])
         }
@@ -1070,6 +1282,8 @@ priv fn Browser.drop_loading(mut b: Browser, i: u64) {
     let old = std.mem.replace(mut b.tabs[i].loading, .None)
     if old is .Some(l) { let _ = b.net.with({ mut s => s.close_owner(l.owner) }) }
 }
+
+priv fn Browser.new_owner(b: Browser) -> u32 { b.windows.new_owner() }
 
 /// The storage of a browser context, 0 for the default one. Empty the first time.
 pub fn Browser.store_of(mut b: Browser, context: u32, key: std.crypto.SipKey) -> nt.store.StoreRef {
@@ -1086,23 +1300,7 @@ pub fn Browser.close_context(mut b: Browser, context: u32) {
     b.stores.retain({ x => x.0 != context })
 }
 
-/// A page's number in the store, where 0 is none.
-priv fn store_tab(page: u32) -> u32 { page.wrapping_add(1) }
-
-priv fn Browser.new_owner(mut b: Browser) -> u32 {
-    b.next_owner += 1
-    b.next_owner - 1
-}
-
 /// What media queries see with the emulation that a driver asks for, and whether that is all of it.
-priv fn cookie_info(c: nt.net.Cookie) -> nt.proto.CookieInfo {
-    nt.proto.CookieInfo {
-        name: c.name.clone(), value: c.value.clone(), domain: if c.host_only { c.domain.clone() } else { ".${c.domain}" }, path: c.path.clone()
-        expires: if c.expires is .Some(ms) { .Some(ms / 1000.0) } else { .None }, http_only: c.http_only, secure: c.secure
-        same_site: match c.same_site { .Unset => "", .Lax => "Lax", .Strict => "Strict", .None => "None" }
-    }
-}
-
 priv fn emulated(kind: str, features: [nt.proto.MediaFeature]) -> (nt.css.Media, bool) {
     let m = nt.css.Media { width: 0.0, height: 0.0, print: kind == "print" }
     let known = kind is "" | "print" | "screen"
@@ -1131,13 +1329,17 @@ priv fn emulated(kind: str, features: [nt.proto.MediaFeature]) -> (nt.css.Media,
     (m, known)
 }
 
-priv fn Browser.new_page(mut b: Browser, tab: u32, view: nt.layout.Viewport, media: nt.css.Media, owner: u32) -> nt.page.Page needs { std.sys.Random, nt.paint.Raster } fails { nt.proto.Failure } {
+priv fn Browser.new_page(mut b: Browser, view: nt.layout.Viewport, media: nt.css.Media, owner: u32) -> nt.page.Page needs { std.sys.Random, nt.paint.Raster } fails { nt.proto.Failure } {
     let key: Result<std.crypto.SipKey, std.os.Errno> = try std.crypto.SipKey.random()
     let .Ok(sip) = move key else { fail failure("internal", "the system gave no random numbers", "") }
     let p = nt.page.Page.new(sip, nt.page.Options { viewport: view, virtual_time: b.options.virtual_time, media })
     p.join(b.net, owner)
+    p.emulated.permissions = b.permissions.clone()
+    // Ids that a driver kept from the document before must not name something in this one.
+    if b.options.events { p.set_number(owner) }
+    // Its window brings the number of the tab, see [[nt.script.Windows.add]].
     let context = b.net.with({ mut s => s.context_of(owner) }) ?? 0
-    p.keep_in(b.store_of(context, sip), store_tab(tab))
+    p.keep_in(b.store_of(context, sip), 0)
     p.images.page = nt.paint.Raster.open_page()
     p.canvases.keep_words = b.options.canvas_words
     p
@@ -1153,6 +1355,14 @@ fn Browser.navigate(mut b: Browser, i: u64, url: view str, how: Arrival, sender:
 {
     // Chromium's way to test what happens after a crash.
     assert url != "chrome://crash"
+    if b.asks_to_stay(i, .Go { url: url.to_owned(), how, sender: sender.clone(), sends: sends.clone() }) { return }
+    b.set_off(i, url, how, sender, sends)?
+}
+
+/// The same for a page that may leave.
+fn Browser.set_off(mut b: Browser, i: u64, url: view str, how: Arrival, sender: Sender, sends: Option<nt.script.FormBody>)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, nt.script.Js, nt.paint.Raster, nt.text.Shaper } fails { nt.proto.Failure }
+{
     let page = b.tabs[i].id
     // Whoever waits for the document before this one waits in vain.
     if b.tabs[i].loading is .Some(l) {
@@ -1167,6 +1377,7 @@ fn Browser.navigate(mut b: Browser, i: u64, url: view str, how: Arrival, sender:
     }
     b.tabs[i].last_document += 1
     b.tabs[i].error = ""
+    b.tabs[i].saved = false
     let document = b.tabs[i].last_document
     let parsed = nt.net.Url.parse(url, .None)
     let href = match parsed { .Some(u) => u.href(), .None => url.to_owned() }
@@ -1177,6 +1388,7 @@ fn Browser.navigate(mut b: Browser, i: u64, url: view str, how: Arrival, sender:
         return
     }
     let owner = b.new_owner()
+    b.own(owner, page, document)
     let old = b.tabs[i].host.page.with({ mut p => p.net_owner }) ?? 0
     b.tabs[i].owners.push(owner)
     let request = b.net.with() { mut s =>
@@ -1207,14 +1419,32 @@ priv fn Browser.advance_document(mut b: Browser, i: u64) -> bool
         s.take_news(owner)
     } ?? []
     let answer: Option<nt.net.News> = .None
-    for n in move news { if n is .Loaded { .. } || n is .Failed { .. } { answer = .Some(move n) } }
+    let pieces: Vec<nt.net.News> = []
+    for n in move news {
+        if n is .Loaded { .. } || n is .Failed { .. } && pieces.is_empty() { answer = .Some(move n) } else if n is .Began { .. } || !pieces.is_empty() { pieces.push(move n) }
+    }
+    if !pieces.is_empty() {
+        b.turn_to_file(i, move pieces)
+        return true
+    }
     let reason = ""
     match move answer {
         .None => { return false }
-        .Some(.Loaded { id: _, head, body }) => {
-            let view = b.tabs[i].host.page.with({ mut p => p.options.viewport }) ?? viewport(1280, 720, 1.0)?
+        .Some(.Loaded { id, head, body }) => {
+            if nt.page.file_type(head, body) is .Some(real) {
+                nt.net.put_header(mut head.headers, "content-type", real)
+                let whole: Vec<nt.net.News> = []
+                whole.push(.Began { id, head: move head })
+                whole.push(.Piece { id, bytes: move body })
+                whole.push(.Ended { id })
+                b.turn_to_file(i, move whole)
+                return true
+            }
+            let (view, mobile) = b.tabs[i].host.page.with({ mut p => p.screen() }) ?? (viewport(1280, 720, 1.0)?, false)
             let media = b.tabs[i].host.page.with({ mut p => p.options.media }) ?? nt.css.Media { width: 0.0, height: 0.0 }
-            let next = b.new_page(b.tabs[i].id, view, media, owner)?
+            let next = b.new_page(view, media, owner)?
+            next.emulated = b.tabs[i].host.page.with({ mut p => p.emulated.clone() }) ?? nt.page.Emulated {}
+            if mobile { next.set_screen(view, true) }
             let mime = head.mime()
             let shown: Result<nt.page.Fetched, nt.page.LoadFailed> = try next.show(head, move body)
             match move shown {
@@ -1238,8 +1468,19 @@ priv fn Browser.advance_document(mut b: Browser, i: u64) -> bool
     true
 }
 
+/// What a navigation led to is a file. The page stays, and the file goes on without it.
+priv fn Browser.turn_to_file(mut b: Browser, i: u64, move news: Vec<nt.net.News>) needs { std.sys.Clock } {
+    let old = std.mem.replace(mut b.tabs[i].loading, .None)
+    let .Some(l) = move old else { return }
+    let page = b.tabs[i].id
+    b.tabs[i].error = "net::ERR_ABORTED"
+    b.tabs[i].saved = true
+    b.tell(page, .Failed { document: l.document, url: l.url.clone(), error: "net::ERR_ABORTED" })
+    b.save(page, l.owner, l.url, "", "", move news)
+}
+
 priv fn Browser.commit(mut b: Browser, i: u64, document: u32, how: Arrival, sender: Sender, move next: nt.page.Page, file: nt.page.Fetched, asked: nt.net.Url, move mime: str)
-    needs { std.sys.Clock, nt.net.Fetcher, nt.script.Js, nt.paint.Raster, nt.text.Shaper }
+    needs { std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.script.Js, nt.paint.Raster, nt.text.Shaper }
 {
     let page = b.tabs[i].id
     let old = b.tabs[i].host
@@ -1247,7 +1488,7 @@ priv fn Browser.commit(mut b: Browser, i: u64, document: u32, how: Arrival, send
     old.close_pictures()
     // `window.name` stays when the origin does.
     let is_kin = nt.script.origin_of(old.page.with({ mut p => p.asker() }) ?? nt.net.Url.blank()) == nt.script.origin_of(file.url)
-    let name = if is_kin { old.with_web({ mut w => w.subframes.name.clone() }) ?? "" } else { "" }
+    let name = if is_kin || b.windows.has_opener(b.tabs[i].window) { old.with_web({ mut w => w.subframes.name.clone() }) ?? "" } else { "" }
     let last_document = old.with_web({ mut w => w.subframes.last_document }) ?? 0
     let clip = old.with_web({ mut w => std.mem.take(mut w.clipboard.items) }) ?? []
     let before = old.realm({ mut r => r.time.now }) ?? 0
@@ -1259,10 +1500,16 @@ priv fn Browser.commit(mut b: Browser, i: u64, document: u32, how: Arrival, send
     b.forget_frames(i)
     b.tabs[i].console.errors = 0
     b.forget_workers(i)
-    old.close()
     let url = nt.page.with_fragment(file.url, asked)
     b.tell(page, .Committed { document, url: url.href(), mime })
+    // A script of the driver's must see the document empty.
+    if !b.tabs[i].scripts.any({ s => !is_empty_script(s.source) }) {
+        next.begin_ahead(url.clone(), file.bytes, file.charset)
+        let _ = b.net.with({ mut s => s.step(0) })
+    }
+    old.close()
     let host = nt.script.Host.open(move next, b.options.hosts, old.group)
+    b.windows.show(b.tabs[i].window, host)
     let _ = host.with_web() { mut w =>
         w.clipboard.items = std.mem.take(mut clip)
         w.subframes.last_document = last_document
@@ -1281,6 +1528,7 @@ priv fn Browser.commit(mut b: Browser, i: u64, document: u32, how: Arrival, send
     b.tabs[i].document = document
     b.tabs[i].reported = 0
     b.tabs[i].openings = 0
+    b.tabs[i].watched = .None
     b.tabs[i].worlds = []
     b.tabs[i].loading = .None
     b.tabs[i].online_since = 0
@@ -1291,13 +1539,19 @@ priv fn Browser.commit(mut b: Browser, i: u64, document: u32, how: Arrival, send
     for s in b.tabs[i].scripts.clone() { b.run_init(i, s) }
 }
 
-priv fn Browser.run_init(mut b: Browser, i: u64, s: InitScript) needs { nt.script.Js } {
+/// Whether a script does nothing. Playwright sends one that only names itself, to get a world of its own.
+priv fn is_empty_script(source: view str) -> bool {
+    let text = source.trim()
+    text.is_empty() || text.starts_with("//") && !text.contains("\n") && !text.contains("\r") && !text.contains("\u{2028}") && !text.contains("\u{2029}")
+}
+
+fn Browser.run_init(mut b: Browser, i: u64, s: InitScript) needs { nt.script.Js } {
     let world = b.world(i, s.world)
     if nt.script.run_script(b.tabs[i].host, world, s.source, "", 1) is .Some(v) { nt.script.Js.drop_value(v) }
 }
 
 /// The document's world with this name, which opens on first use. The page's own has none.
-priv fn Browser.world(mut b: Browser, i: u64, name: view str) -> nt.script.World needs { nt.script.Js } {
+fn Browser.world(mut b: Browser, i: u64, name: view str) -> nt.script.World needs { nt.script.Js } {
     let h = b.tabs[i].host
     if name.is_empty() { return h.realm({ mut r => r.worlds[0].world }) ?? nt.script.World { raw: 0 } }
     for w in b.tabs[i].worlds { if w.name == name { return w.world } }

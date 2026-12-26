@@ -475,7 +475,8 @@ priv fn rule_text(mut p: nt.page.Page, id: u32, depth: u32) -> str {
         return if inside.is_empty() { "$out { }" } else { "$out { $inside }" }
     }
     if kind == .Property { return property_rule_text(mut p, id) }
-    let declared = nt.style.properties_text(rule_properties(mut p, id))
+    let all = rule_properties(mut p, id)
+    let declared = nt.style.properties_text(p.names, all)
     if kind == .NestedDecls { return declared }
     let shown = match kind {
         .Style => selector_of(p.cssom, id)
@@ -515,6 +516,14 @@ priv fn rule_text(mut p: nt.page.Page, id: u32, depth: u32) -> str {
     let kids = p.cssom.rules[id.to_u64()].rules.clone()
     let is_group = kind is .Media | .Supports | .Container | .LayerBlock | .Scope | .StartingStyle | .Keyframes
     if kids.is_empty() && !is_group || depth > nt.css.MAX_NESTING { return if declared.len() > 0 { "$shown { $declared }" } else { "$shown { }" } }
+    if kind == .Page {
+        // Everything on one line.
+        let out = "$shown { "
+        if declared.len() > 0 { out.push("$declared ") }
+        for k in kids { out.push("${rule_text(mut p, k, depth + 1)} ") }
+        out.push("}")
+        return out
+    }
     let out = "$shown {${if kind == .Keyframes { " " } else { "" }}\n"
     if declared.len() > 0 { out.push("  $declared\n") }
     for k in kids {
@@ -664,7 +673,7 @@ priv fn cssom_call(c: Call, args: [Arg], text: view str) needs { Js } {
         let base_text = if base.kind == TEXT { property_text(bytes) } else { "" }
         let _ = c.host.page.with() { mut p =>
             let url = nt.net.Url.parse(base_text, .Some(p.base_url.clone())) ?? p.base_url.clone()
-            let id = p.cssom.make_sheet(url.href(), query, off.kind == BOOL && off.number != 0.0)
+            let id = p.make_sheet(url.href(), query, off.kind == BOOL && off.number != 0.0)
             ret_sheet(mut p, c, id)
         }
         return
@@ -688,10 +697,17 @@ priv fn list_of_rules_call(mut p: nt.page.Page, c: Call, args: [Arg]) needs { Js
         if at >= 0.0 && at < all.len().to_f64() { return ret_sheet(mut p, c, all[at.to_u64()]) }
         return if c.op == SHEETS_INDEX { Js.ret_missing() } else { Js.ret_null() }
     }
-    let all = if c.this.at & OF_RULE == 0 { p.sheet_rules(c.this.at) } else {
-        p.open_rule(c.this.at & ~OF_RULE)
-        p.cssom.rules[(c.this.at & ~OF_RULE).to_u64()].rules.clone()
+    if c.this.at & OF_RULE == 0 {
+        let count = p.rule_count(c.this.at)
+        if c.op == RULES_LENGTH { return Js.ret_number(count.to_f64()) }
+        if at >= 0.0 && at < count.to_f64() {
+            let row = p.rule_at(c.this.at, at.to_u32())
+            return ret_own(rule_object(mut p, c, row))
+        }
+        return if c.op == RULES_INDEX { Js.ret_missing() } else { Js.ret_null() }
     }
+    p.open_rule(c.this.at & ~OF_RULE)
+    let all = p.cssom.rules[(c.this.at & ~OF_RULE).to_u64()].rules.clone()
     if c.op == RULES_LENGTH { Js.ret_number(all.len().to_f64()) } else { ret_rule_at(mut p, c, all, at, c.op == RULES_INDEX) }
 }
 
@@ -699,8 +715,8 @@ priv fn list_of_rules_call(mut p: nt.page.Page, c: Call, args: [Arg]) needs { Js
 priv fn may_read(p: nt.page.Page, id: u32) -> bool {
     let row = p.cssom.sheets[id.to_u64()]
     if row.made || row.owner.node.is_none() { return true }
-    let .Some(u) = nt.net.Url.parse(row.url, .None) else { return true }
     if p.doc.resolve(row.owner) is .Some(n) && p.doc.node(n).name == nt.base.names.STYLE { return true }
+    let .Some(u) = nt.net.Url.parse(row.url, .None) else { return true }
     u.scheme != "file" && u.has_host == false || origin_of(u) == origin_of(p.asker())
 }
 
@@ -708,6 +724,7 @@ priv fn throw_refusal(refusal: nt.page.Refusal, rule: view str, index: u32, made
     match refusal {
         .Index { most } => Js.throw_dom("IndexSizeError", "The index provided ($index) is larger than the maximum index ($most).")
         .Order => Js.throw_dom("HierarchyRequestError", "Failed to insert the rule.")
+        .Namespace => Js.throw_dom("InvalidStateError", "Failed to insert the rule")
         .Syntax => if made && std.text.trim(rule).starts_with("@import") { Js.throw_dom("SyntaxError", "Can't insert @import rules into a constructed stylesheet.") }
             else { Js.throw_dom("SyntaxError", "Failed to parse the rule '$rule'.") }
     }
@@ -769,16 +786,17 @@ priv fn sheet_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) ne
         }
         SHEET_ADD => {
             let rule = "$word { ${arg_text(args, 1, text)} }"
-            let index = if arg(args, 2).kind == NUMBER { arg_u32(args, 2) } else { p.sheet_rules(id).len().to_u32() }
+            let index = if arg(args, 2).kind == NUMBER { arg_u32(args, 2) } else { p.rule_count(id) }
             if p.insert_rule(id, nt.page.NO_ROW, rule, index) is .Some(why) { return throw_refusal(why, rule, index, p.cssom.sheets[at].made) }
             // As Internet Explorer did.
             Js.ret_number(-1.0)
         }
         SHEET_DELETE => {
             let index = arg_u32(args, 0)
+            if p.must_stay(id, index) { return Js.throw_dom("InvalidStateError", "Failed to delete rule") }
             if !p.delete_rule(id, nt.page.NO_ROW, index) {
-                let most = p.cssom.sheets[at].rules.len()
-                Js.throw_dom("IndexSizeError", "The index provided ($index) is larger than the maximum index (${if most > 0 { most - 1 } else { 0u64 }}).")
+                let most = p.rule_count(id)
+                Js.throw_dom("IndexSizeError", "The index provided ($index) is larger than the maximum index (${if most > 0 { most - 1 } else { 0u32 }}).")
             }
         }
         SHEET_REPLACE => {
@@ -829,7 +847,8 @@ priv fn rule_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) nee
         RULE_STYLE => {
             if sets {
                 let keeps = keeps_all(p, id)
-                return put_rule_properties(mut p, id, nt.style.read_properties(mut p.names, word, false, keeps))
+                let all = if kind == .FontFace { nt.style.read_face(mut p.names, word) } else { nt.style.read_properties(mut p.names, word, false, keeps) }
+                return put_rule_properties(mut p, id, move all)
             }
             ret_rule_style(c, id, if kind == .PositionTry { CSS_POSITION_TRY_DESCRIPTORS } else { STYLE_DECLARATION })
         }
@@ -840,7 +859,7 @@ priv fn rule_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) nee
                 .None => Js.ret_number(index.to_f64())
                 .Some(.Index { .. }) => Js.throw_dom("IndexSizeError", "the index $index must be less than or equal to the length of the rule list.")
                 .Some(.Syntax) => Js.throw_dom("SyntaxError", "the rule '$word' is invalid and cannot be parsed.")
-                .Some(.Order) => Js.throw_dom("HierarchyRequestError", "'@import' rules cannot be inserted inside a group rule.")
+                .Some(.Order | .Namespace) => Js.throw_dom("HierarchyRequestError", "'@import' rules cannot be inserted inside a group rule.")
             }
         }
         RULE_DELETE => {
@@ -881,7 +900,10 @@ priv fn rule_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) nee
                 p.cssom.rules[at].head = move head
                 return p.touch_rule(id)
             }
-            if !sets { return Js.ret_text(prelude(p.cssom.rules[at].head)) }
+            if !sets {
+                let name = prelude(p.cssom.rules[at].head)
+                return Js.ret_text(if kind == .FontPaletteValues { css_name(name) } else { name })
+            }
             p.cssom.rules[at].head = "@keyframes $word"
             p.touch_rule(id)
         }
