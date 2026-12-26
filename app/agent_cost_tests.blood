@@ -25,18 +25,28 @@ priv fn seen(answer: view str, label: view str) -> str {
     rest[0..end].clone()
 }
 
-test "the tool list stays small" {
-    let s = a_client()?
+/// The answer to `tools/list` for a browser with these secrets.
+priv fn list_of(secrets: [str]) -> str fails { mcp.Error } {
+    let s = a_client(secrets)?
     let _ = s.feed(std.bytes.of_str(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#))
     let list = ""
     for o in s.take_outbound() { list.push(std.text.from_utf8_lossy(o.bytes)) }
+    list
+}
+
+test "the tool list stays small" {
     // Clients leave out the annotations, which are a fifth of this.
+    let list = list_of([])?
     assert list.contains("snapshot") && list.len() < 5_000
+    assert !list.contains("secret") && !list.contains("sign_in")
+    let more = list_of(["okta"])?
+    assert more.contains("sign_in")
+    assert more.len() < 5_450
 }
 
 test "whole tasks stay cheap for agents" {
     provide { std.sys.Host, std.tasks.PoolTasks, nt.v8.Native, HostSymbol, nt.text.Shaper.Boxes, nt.paint.Raster.Plain, nt.capture.VideoEncoder.Plain, nt.net.Fetcher.None } {
-        let s = a_client()?
+        let s = a_client([])?
         let scripting = Scripting.open()
         provide { nt.v8.V8(scripting.runtime) } {
             let b = nt.driver.Browser.new(nt.driver.Options { cwd: "${std.sys.Env.var("PWD") ?? "."}/harness/agent/pages", hosts: scripting.hosts, virtual_time: true, events: false, logs: true })
@@ -69,5 +79,57 @@ test "whole tasks stay cheap for agents" {
             b.close()
         }
         scripting.close()
+    }
+}
+
+test "a sign-in takes an agent one call" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, nt.guard.Native, nt.v8.Native, HostSymbol, nt.text.Shaper.Boxes, nt.paint.Raster.Plain, nt.capture.VideoEncoder.Plain } {
+        let dir = std.r#test.TempDir.with_prefix("nt-signin")?
+        defer dir.close_quiet()
+        let (near, far) = nt.guard.Line.pair()?
+        let (pages, outside) = (wire(), wire())
+        let v = nt.vault.Vault.new()
+        v.add(nt.vault.Secret { name: "okta", origins: ["https://login.example"], user: "sam@example.com", password: PASSWORD, code_key: "JBSWY3DPEHPK3PXP", path: "", made: 0.0, ask: .Some(.Never) })?
+        let keeping = Keeping.new(far, nt.vault.Keeper.new(v, ["okta"])?, .None, dir.path())
+        let k = std.hot.box_new(KeepingSlot { keeping: Box.new(move keeping) })
+        let page = KeptRef.open(near)
+        let scripting = provide { nt.net.Fetcher.None } { Scripting.open() }
+        provide { nt.v8.V8(scripting.runtime), PagesNet(pages, k, outside) } {
+            provide { WithKeeper(page, 0, -1) } {
+                let b = nt.driver.Browser.new(nt.driver.Options { cwd: "/", hosts: scripting.hosts, virtual_time: true, events: false, logs: true, has_secrets: true })
+                let s = a_client(["okta"])?
+
+                let whole = Bill { bytes: 0 }
+                let opened = pay(mut whole, mut b, mut s, "open", r#"{"url":"https://shop.example/"}"#)
+                assert opened.contains("sign_in fits this page, secret: okta")
+                assert pay(mut whole, mut b, mut s, "sign_in", "{}").contains("signed in, now at https://shop.example/home")
+                assert whole.bytes < 450
+
+                // The same by hand, for forms that the walk doesn't understand.
+                let steps = Bill { bytes: 0 }
+                let who = seen(pay(mut steps, mut b, mut s, "open", r#"{"url":"https://login.example/sso?refuse"}"#), r#"textbox \"Email or name\""#)
+                let asked = pay(mut steps, mut b, mut s, "act", "{\"steps\":[{\"do\":\"fill\",\"target\":\"$who\",\"secret\":\"okta\",\"part\":\"user\"},{\"do\":\"wait\",\"ms\":50},{\"do\":\"press\",\"key\":\"Enter\"}]}")
+                // It has been told of already.
+                assert !asked.contains("sign_in")
+                // The first field is a trap out of sight.
+                let field = seen(asked, "textbox ${seen(asked, "textbox")} | textbox")
+                let filled = pay(mut steps, mut b, mut s, "act", "{\"steps\":[{\"do\":\"fill\",\"target\":\"$field\",\"secret\":\"okta\"},{\"do\":\"wait\",\"ms\":50}]}")
+                assert filled.contains("•") && !filled.contains("Nt1-")
+                let refused = pay(mut steps, mut b, mut s, "act", r#"{"steps":[{"do":"press","key":"Enter"}]}"#)
+                assert refused.contains("That password is wrong.")
+                assert steps.bytes < 1_200
+
+                // A page of the same site without a form, and one of another site.
+                assert !call(mut b, mut s, "open", r#"{"url":"https://login.example/plain"}"#).contains("sign_in")
+                assert !call(mut b, mut s, "open", r#"{"url":"https://evil.example/"}"#).contains("sign_in")
+                assert call(mut b, mut s, "sign_in", "{}").contains("wrong_origin: okta belongs to https://login.example")
+                b.close()
+            }
+        }
+        assert on_wire(outside, { mut o => o.sent.clone() }) == ["pass=correct+horse+battery", "pass=correct+horse+battery"]
+        page.close()
+        scripting.close()
+        let _ = std.hot.try_box_drop<KeepingSlot>(k)
+        far.close()
     }
 }
