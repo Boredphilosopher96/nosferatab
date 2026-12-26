@@ -1,0 +1,599 @@
+/// What styles know about CSS anchor positioning. `anchor()` and `anchor-size()` can only be worked out
+/// while the box is placed, so a style keeps the values that hold one in an [[AnchoredGroup]], along
+/// with a whole style for each of the `position-try-fallbacks`. Layout does the rest: see
+/// `engine/layout/anchored.blood`. (Scroll anchoring is something else: `engine/page/anchor.blood`.)
+/// Follows Blink's core/css/style_cascade.cc, style_engine.cc (UpdateStyleForOutOfFlow) and
+/// try_value_flips.cc.
+namespace nt.style
+
+/// Why a box needs layout's attention, as bits.
+pub const USES_AREA: u8 = 1
+pub const USES_CENTER: u8 = 2
+pub const HIDES_OVERFLOW: u8 = 4
+pub const NEEDS_VALID_ANCHOR: u8 = 8
+/// Has a `position-anchor`. An anchor alone makes the containing block all that can be scrolled to.
+pub const NAMES_ANCHOR: u8 = 16
+
+@derive(Eq, Hash)
+pub struct AnchoredGroup {
+    /// Physical insets, margins and sizes that hold an anchor function, with the units inside resolved.
+    /// The field of each has what the value comes to without any anchor.
+    pub values: Vec<nt.css.PropValue>
+    /// A style for each of the fallbacks that exist, in their order. These have none of their own.
+    pub tries: Vec<nt.base.StyleId>
+    /// The same where the containing block runs from right to left, which only `flip-start` sees. Empty if
+    /// nothing in them depends on it.
+    pub mirrored: Vec<nt.base.StyleId>
+    pub uses: u8
+}
+pub fn AnchoredGroup.initial() -> AnchoredGroup { AnchoredGroup { values: [], tries: [], mirrored: [], uses: 0 } }
+
+/// Blink tries the style itself and no more than five others: `CalculateOffset` in out_of_flow_layout_part.cc.
+priv const MAX_TRIES: u64 = 5
+
+/// What the page asks of anchors, so that a page without them pays for one look at this.
+@derive(Copy, Eq)
+pub struct AnchorUse {
+    /// Some style has had an `anchor-name`.
+    pub names: bool
+    pub scopes: bool
+    /// Some style has had an [[AnchoredGroup]].
+    pub boxes: bool
+}
+
+/// A fallback under way: what the cascade does differently.
+@derive(Copy)
+priv struct Trying {
+    /// A `position-area` in the place of the element's own, as a row of `position-try-fallbacks`.
+    area: Option<(u16, u16)>
+    flip: u8
+    /// The direction of the containing block.
+    rtl: bool
+}
+
+// Reading
+
+@inline pub fn Styles.anchored_of(s: Styles, id: nt.base.StyleId) -> view AnchoredGroup { s.anchored.row(s.style(id).anchored) }
+@inline pub fn Styles.is_anchored(s: Styles, id: nt.base.StyleId) -> bool { s.style(id).anchored != 0 }
+
+/// Whether a value holds an anchor function. Values nest no deeper than the parser allows.
+pub fn has_anchor_function(v: nt.css.Value) -> bool {
+    match v {
+        .Func { name, args } => {
+            if nt.css.is_anchor_function(name.raw) { return true }
+            for a in args { if has_anchor_function(a) { return true } }
+            false
+        }
+        .List { items, .. } => {
+            for i in items { if has_anchor_function(i) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+/// `v` with each anchor function replaced by what `measure` says, or else by its fallback. `None` if one
+/// has neither, which makes the whole declaration invalid.
+pub fn with_anchors(v: nt.css.Value, measure: (u16, Option<str>, Option<nt.css.Value>) -> Option<nt.base.Lu>) -> Option<nt.css.Value> {
+    match v {
+        .Func { name, args } => {
+            if nt.css.is_anchor_function(name.raw) {
+                let (anchor, side) = nt.css.anchor_head(name.raw, args)
+                if measure(name.raw, anchor, side) is .Some(l) { return .Some(nt.css.Value.px(l.to_f64())) }
+                return with_anchors(nt.css.anchor_fallback(name.raw, args)?, measure)
+            }
+            let out: Vec<nt.css.Value> = []
+            for a in args { out.push(with_anchors(a, measure)?) }
+            .Some(.Func { name, args: out })
+        }
+        .List { sep, items } => {
+            let out: Vec<nt.css.Value> = []
+            for i in items { out.push(with_anchors(i, measure)?) }
+            .Some(.List { sep, items: out })
+        }
+        _ => .Some(v.clone())
+    }
+}
+
+/// The style `id` with every anchor function worked out by `measure`. `None` where it answers `None`
+/// for all stands for a page without anchors.
+pub fn Styles.with_anchor_values(
+    mut s: Styles, id: nt.base.StyleId, measure: (nt.css.PropId, u16, Option<str>, Option<nt.css.Value>) -> Option<nt.base.Lu>
+) -> nt.base.StyleId {
+    let row = s.style(id)
+    let count = s.anchored.row(row.anchored).values.len()
+    if count == 0 { return id }
+    let box = s.box_of(id).to_owned()
+    let around = s.surround_of(id).to_owned()
+    for i in 0..count {
+        let prop = s.anchored.row(row.anchored).values[i].prop
+        let v = s.anchored.row(row.anchored).values[i].value.clone()
+        let length: Option<nt.css.Length> = match with_anchors(v, { n, a, side => measure(prop, n, a, side) }) {
+            .Some(done) => to_length(nt.css.fold_math(done), is_size(prop.raw), mut s.calcs)
+            .None => .None
+        }
+        put_length(mut box, mut around, prop.raw, length)
+    }
+    let box_row = s.add_box(move box)
+    let around_row = s.add_surround(move around)
+    s.add(Style { box: box_row, surround: around_row, ..row })
+}
+
+priv fn is_size(raw: u16) -> bool {
+    raw is nt.css.prop.WIDTH | nt.css.prop.HEIGHT | nt.css.prop.MIN_WIDTH | nt.css.prop.MIN_HEIGHT | nt.css.prop.MAX_WIDTH | nt.css.prop.MAX_HEIGHT
+}
+
+/// Without a value the property is `unset`, which is its initial value for all of these.
+priv fn put_length(mut box: BoxGroup, mut around: SurroundGroup, raw: u16, l: Option<nt.css.Length>) {
+    let free = l ?? .Auto
+    let margin = l ?? .Px(nt.base.Lu.zero())
+    match raw {
+        nt.css.prop.WIDTH => { box.width = free }
+        nt.css.prop.HEIGHT => { box.height = free }
+        nt.css.prop.MIN_WIDTH => { box.min_width = free }
+        nt.css.prop.MIN_HEIGHT => { box.min_height = free }
+        nt.css.prop.MAX_WIDTH => { box.max_width = l ?? .None }
+        nt.css.prop.MAX_HEIGHT => { box.max_height = l ?? .None }
+        nt.css.prop.TOP => { around.inset.top = free }
+        nt.css.prop.RIGHT => { around.inset.right = free }
+        nt.css.prop.BOTTOM => { around.inset.bottom = free }
+        nt.css.prop.LEFT => { around.inset.left = free }
+        nt.css.prop.MARGIN_TOP => { around.margin.top = margin }
+        nt.css.prop.MARGIN_RIGHT => { around.margin.right = margin }
+        nt.css.prop.MARGIN_BOTTOM => { around.margin.bottom = margin }
+        nt.css.prop.MARGIN_LEFT => { around.margin.left = margin }
+        _ => { }
+    }
+}
+
+/// Which box a style's `position-anchor` names, and with it an `anchor()` without a name.
+pub enum DefaultAnchor {
+    None
+    /// The element that opened a popover, or the one a generated box belongs to.
+    Implicit
+    Named(str)
+}
+
+/// DefaultAnchorData in Blink: `normal` is `auto` along with a `position-area`, and else `none`.
+pub fn Styles.default_anchor(s: Styles, id: nt.base.StyleId) -> DefaultAnchor {
+    let by_area: DefaultAnchor = if s.anchored_of(id).uses & USES_AREA != 0 { .Implicit } else { .None }
+    if s.style(id).rare == 0 { return by_area }
+    match s.rare_of(id).get(nt.css.prop.POSITION_ANCHOR) {
+        .Some(.Ident(name)) => .Named("${name}")
+        .Some(.Kw(k)) => if k.raw == nt.css.kw.AUTO { .Implicit } else if k.raw == nt.css.kw.NONE { .None } else { by_area }
+        _ => by_area
+    }
+}
+
+/// The names in an `anchor-name` or an `anchor-scope`.
+pub fn names_in(v: nt.css.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    match v {
+        .Ident(name) => { out.push("${name}") }
+        .List { items, .. } => { for i in items { if i is .Ident(name) { out.push("${name}") } } }
+        _ => { }
+    }
+    out
+}
+
+/// The first and the last of the three parts of an axis that an area keyword covers, from the left or from
+/// the top. `across` says that it stands for the horizontal axis. ToPhysicalRegion in Blink.
+pub fn area_span(raw: u16, across: bool, container_rtl: bool, own_rtl: bool) -> (u8, u8) {
+    for row in 0..SIDES.len() {
+        for i in 0..4u64 {
+            if SIDES[row][i] != raw { continue }
+            let flips = across && row >= 2 && (if (row / 2) % 2 == 0 && row >= 4 { own_rtl } else { container_rtl })
+            return span_at((i % 2 == 1) != flips, row % 2 == 1)
+        }
+    }
+    let flips = across && container_rtl
+    let own_flips = across && own_rtl
+    match raw {
+        nt.css.kw.CENTER => (1, 1)
+        nt.css.kw.START => span_at(flips, false)
+        nt.css.kw.END => span_at(!flips, false)
+        nt.css.kw.SPAN_START => span_at(flips, true)
+        nt.css.kw.SPAN_END => span_at(!flips, true)
+        nt.css.kw.SELF_START => span_at(own_flips, false)
+        nt.css.kw.SELF_END => span_at(!own_flips, false)
+        nt.css.kw.SPAN_SELF_START => span_at(own_flips, true)
+        nt.css.kw.SPAN_SELF_END => span_at(!own_flips, true)
+        _ => (0, 2)
+    }
+}
+
+priv fn span_at(is_last: bool, spans: bool) -> (u8, u8) {
+    match (is_last, spans) { (false, false) => (0, 0), (true, false) => (2, 2), (false, true) => (0, 1), _ => (1, 2) }
+}
+
+/// The names of the anchors that a style's lengths ask for, without the default anchor. Each is there once.
+pub fn Styles.anchors_asked(s: Styles, id: nt.base.StyleId) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in s.anchored_of(id).values { list_asked(v.value, mut out) }
+    out
+}
+
+/// Enough for any page, and bounds the search.
+priv const MAX_ASKED: u64 = 128
+
+priv fn list_asked(v: nt.css.Value, mut out: Vec<str>) {
+    match v {
+        .Func { name, args } => {
+            if nt.css.is_anchor_function(name.raw) {
+                let (anchor, _) = nt.css.anchor_head(name.raw, args)
+                if anchor is .Some(n) && out.len() < MAX_ASKED && !out.contains(n) { out.push(n) }
+            }
+            for a in args { list_asked(a, mut out) }
+        }
+        .List { items, .. } => { for i in items { list_asked(i, mut out) } }
+        _ => { }
+    }
+}
+
+/// Whether some inset has an `anchor()` for that anchor, or for the default one.
+pub fn Styles.asks_anchor_by(s: Styles, id: nt.base.StyleId, name: Option<str>) -> bool {
+    for v in s.anchored_of(id).values { if asks_side_of(v.value, name) { return true } }
+    false
+}
+
+priv fn asks_side_of(v: nt.css.Value, name: Option<str>) -> bool {
+    match v {
+        .Func { name: function, args } => {
+            if function.raw == nt.css.kw.ANCHOR && nt.css.anchor_head(function.raw, args).0 == name { return true }
+            for a in args { if asks_side_of(a, name) { return true } }
+            false
+        }
+        .List { items, .. } => {
+            for i in items { if asks_side_of(i, name) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+// Writing
+
+pub fn Styles.add_anchored(mut s: Styles, move g: AnchoredGroup) -> u32 { s.anchored.put(move g) }
+
+/// The bits of [[AnchoredGroup.uses]] for a style in the making, and what the page now uses.
+priv fn anchor_uses(c: Computed, mut use: AnchorUse) -> u8 {
+    let bits: u8 = 0
+    for v in c.rare.values {
+        match v.prop.raw {
+            nt.css.prop.ANCHOR_NAME => { if !v.value.is_kw(nt.css.kw.NONE) { use.names = true } }
+            nt.css.prop.ANCHOR_SCOPE => { if !v.value.is_kw(nt.css.kw.NONE) { use.scopes = true } }
+            nt.css.prop.POSITION_AREA => { if !v.value.is_kw(nt.css.kw.NONE) { bits |= USES_AREA } }
+            nt.css.prop.POSITION_ANCHOR => { if !(v.value.is_kw(nt.css.kw.NONE) || v.value.is_kw(nt.css.kw.NORMAL)) { bits |= NAMES_ANCHOR } }
+            nt.css.prop.ALIGN_SELF | nt.css.prop.JUSTIFY_SELF => { if has_word(v.value, nt.css.kw.ANCHOR_CENTER) { bits |= USES_CENTER } }
+            nt.css.prop.POSITION_VISIBILITY => {
+                if has_word(v.value, nt.css.kw.NO_OVERFLOW) { bits |= HIDES_OVERFLOW }
+                if has_word(v.value, nt.css.kw.ANCHOR_VALID) { bits |= NEEDS_VALID_ANCHOR }
+            }
+            _ => { }
+        }
+    }
+    bits
+}
+
+/// The style `id` along with one for each of its `position-try-fallbacks`. The cascade still holds the
+/// sources that `id` came from, and with `base` what moves on top of that style.
+priv fn with_tries(
+    mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, mut ledger: nt.base.Ledger, who: Who, above: Above, base: Option<nt.base.StyleId>, id: nt.base.StyleId
+) -> nt.base.StyleId needs { nt.text.Shaper } {
+    let row = s.style(id)
+    if row.rare == 0 || !(s.box_of(id).position is .Absolute | .Fixed) { return id }
+    let .Some(v) = s.rare_of(id).get(nt.css.prop.POSITION_TRY_FALLBACKS) else { return id }
+    let list: Vec<nt.css.Value> = match v {
+        .List { sep: .Comma, items } => items.clone()
+        other => [other.to_owned()]
+    }
+    let tries: Vec<nt.base.StyleId> = []
+    let mirrored: Vec<nt.base.StyleId> = []
+    let turns = false
+    for i in 0..std.num.min(list.len(), MAX_TRIES) {
+        let t = Trying { area: area_words(list[i]), flip: 0, rtl: false }
+        let had = s.engine.cascade.sources.len()
+        if t.area is .None {
+            let parts: Vec<nt.css.Value> = match list[i] {
+                .List { items, .. } => items.clone()
+                other => [other.clone()]
+            }
+            let exists = true
+            for p in parts {
+                match p {
+                    .Ident(name) => {
+                        match s.engine.find_try(name) {
+                            .Some((sheet, rule)) => {
+                                let items = s.engine.items_of(sheet, rule)
+                                let l = s.engine.sheets[sheet.to_u64()]
+                                let source = Source { origin: l.origin, inline: false, layer: UNLAYERED, block: l.block, from: items.start, to: items.end, entry: .None, is_try: true }
+                                s.engine.cascade.sources.push(source)
+                            }
+                            .None => { exists = false }
+                        }
+                    }
+                    .Kw(k) => { t.flip = flip_after(t.flip, k.raw) }
+                    _ => { }
+                }
+            }
+            if !exists { continue }
+        }
+        let left = compute_new(mut s, doc, names, mut ledger, who, above, base, .Some(t))
+        let right = left
+        if t.flip & FLIP_START != 0 {
+            turns = true
+            t.rtl = true
+            right = compute_new(mut s, doc, names, mut ledger, who, above, base, .Some(t))
+        }
+        tries.push(left)
+        mirrored.push(right)
+        s.engine.cascade.sources.truncate(had)
+    }
+    if tries.is_empty() { return id }
+    if !turns { mirrored.clear() }
+    let g = AnchoredGroup { tries: move tries, mirrored: move mirrored, ..s.anchored_of(id).to_owned() }
+    let at = s.add_anchored(move g)
+    s.anchor_use.boxes = true
+    s.add(Style { anchored: at, ..row })
+}
+
+/// A `@position-try` rule that applies.
+pub struct TryRule { pub name: str, pub sheet: u32, pub rule: u32 }
+
+/// The last rule of that name.
+priv fn Engine.find_try(e: Engine, name: view str) -> Option<(u32, u32)> {
+    let i = e.tries.len()
+    while i > 0 {
+        i -= 1
+        if e.tries[i].name == name { return .Some((e.tries[i].sheet, e.tries[i].rule)) }
+    }
+    .None
+}
+
+/// The properties that `@position-try` can set, by physical name: `valid_for_position_try` in css_properties.json5.
+priv fn fits_try(raw: u16) -> bool {
+    is_size(raw) || raw is nt.css.prop.TOP | nt.css.prop.RIGHT | nt.css.prop.BOTTOM | nt.css.prop.LEFT | nt.css.prop.MARGIN_TOP
+        | nt.css.prop.MARGIN_RIGHT | nt.css.prop.MARGIN_BOTTOM | nt.css.prop.MARGIN_LEFT | nt.css.prop.ALIGN_SELF
+        | nt.css.prop.JUSTIFY_SELF | nt.css.prop.POSITION_ANCHOR | nt.css.prop.POSITION_AREA
+}
+
+// Flips, after TryTacticTransform and TryValueFlips. Bits say what happens in this order: the block sides
+// change places, then the inline sides, and then start and end of one axis go to the other.
+
+priv const FLIP_BLOCK: u8 = 1
+priv const FLIP_INLINE: u8 = 2
+priv const FLIP_START: u8 = 4
+
+/// Text runs across here, so `flip-x` is `flip-inline`.
+priv fn flip_after(flip: u8, tactic: u16) -> u8 {
+    let turned = flip & FLIP_START != 0
+    match tactic {
+        nt.css.kw.FLIP_BLOCK | nt.css.kw.FLIP_Y => flip ^ (if turned { FLIP_INLINE } else { FLIP_BLOCK })
+        nt.css.kw.FLIP_INLINE | nt.css.kw.FLIP_X => flip ^ (if turned { FLIP_BLOCK } else { FLIP_INLINE })
+        nt.css.kw.FLIP_START => flip ^ FLIP_START
+        _ => flip
+    }
+}
+
+priv fn flip_back(flip: u8) -> u8 {
+    if flip == FLIP_BLOCK | FLIP_START { FLIP_INLINE | FLIP_START } else if flip == FLIP_INLINE | FLIP_START { FLIP_BLOCK | FLIP_START } else { flip }
+}
+
+/// Sides are 0 left, 1 right, 2 top and 3 bottom.
+priv fn flip_side(side: u8, flip: u8, rtl: bool) -> u8 {
+    let s = side
+    if flip & FLIP_BLOCK != 0 && s >= 2 { s = 5 - s }
+    if flip & FLIP_INLINE != 0 && s < 2 { s = 1 - s }
+    if flip & FLIP_START == 0 { return s }
+    if rtl { 3 - s } else { (s + 2) % 4 }
+}
+
+/// By side, or the width and the height.
+priv const FLIPPED: [[u16; 4]; 3] = [
+    [nt.css.prop.LEFT, nt.css.prop.RIGHT, nt.css.prop.TOP, nt.css.prop.BOTTOM]
+    [nt.css.prop.MARGIN_LEFT, nt.css.prop.MARGIN_RIGHT, nt.css.prop.MARGIN_TOP, nt.css.prop.MARGIN_BOTTOM]
+    [0, 0, 0, 0]
+]
+priv const TURNED: [(u16, u16); 4] = [
+    (nt.css.prop.ALIGN_SELF, nt.css.prop.JUSTIFY_SELF), (nt.css.prop.WIDTH, nt.css.prop.HEIGHT)
+    (nt.css.prop.MIN_WIDTH, nt.css.prop.MIN_HEIGHT), (nt.css.prop.MAX_WIDTH, nt.css.prop.MAX_HEIGHT)
+]
+
+/// The property whose declarations `prop` takes under a flip. `own_rtl` is the direction of the element.
+priv fn flip_source(prop: u16, flip: u8, own_rtl: bool) -> u16 {
+    for four in FLIPPED {
+        for i in 0..4u8 { if four[i.to_u64()] == prop && prop != 0 { return four[flip_side(i, flip_back(flip), own_rtl).to_u64()] } }
+    }
+    if flip & FLIP_START != 0 { for (a, b) in TURNED { if a == prop { return b } else if b == prop { return a } } }
+    prop
+}
+
+/// Every property that a flip may give a value.
+priv fn flip_targets() -> [u16; 17] {
+    [
+        nt.css.prop.LEFT, nt.css.prop.RIGHT, nt.css.prop.TOP, nt.css.prop.BOTTOM, nt.css.prop.MARGIN_LEFT, nt.css.prop.MARGIN_RIGHT
+        nt.css.prop.MARGIN_TOP, nt.css.prop.MARGIN_BOTTOM, nt.css.prop.ALIGN_SELF, nt.css.prop.JUSTIFY_SELF, nt.css.prop.POSITION_AREA
+        nt.css.prop.WIDTH, nt.css.prop.HEIGHT, nt.css.prop.MIN_WIDTH, nt.css.prop.MIN_HEIGHT, nt.css.prop.MAX_WIDTH, nt.css.prop.MAX_HEIGHT
+    ]
+}
+
+/// `v` as another property takes it over from `from`. TryValueFlips::FlipValue in Blink.
+priv fn flip_value(from: u16, v: nt.css.Value, flip: u8, rtl: bool) -> nt.css.Value {
+    let is_block = from is nt.css.prop.TOP | nt.css.prop.BOTTOM | nt.css.prop.MARGIN_TOP | nt.css.prop.MARGIN_BOTTOM | nt.css.prop.ALIGN_SELF
+        | nt.css.prop.HEIGHT | nt.css.prop.MIN_HEIGHT | nt.css.prop.MAX_HEIGHT
+    let swaps = flip & (if is_block { FLIP_BLOCK } else { FLIP_INLINE }) != 0
+    match from {
+        nt.css.prop.ALIGN_SELF | nt.css.prop.JUSTIFY_SELF => match v {
+            .Kw(k) => .Kw(nt.css.Kw { raw: flip_alignment(k.raw, swaps, flip, rtl) })
+            .List { sep, items } if items.len() == 2 && items[1] is .Kw(_) => {
+                let last = if items[1] is .Kw(k) { flip_alignment(k.raw, swaps, flip, rtl) } else { 0 }
+                .List { sep, items: [items[0].clone(), word(last)] }
+            }
+            _ => v.clone()
+        }
+        nt.css.prop.POSITION_AREA => flip_area(v, flip, rtl)
+        _ => if has_anchor_function(v) { flip_anchors(v, swaps, flip, rtl) } else { v.clone() }
+    }
+}
+
+priv fn flip_alignment(raw: u16, swaps: bool, flip: u8, rtl: bool) -> u16 {
+    let to = if !swaps { raw } else {
+        match raw {
+            nt.css.kw.LEFT => nt.css.kw.RIGHT
+            nt.css.kw.RIGHT => nt.css.kw.LEFT
+            nt.css.kw.START => nt.css.kw.END
+            nt.css.kw.END => nt.css.kw.START
+            nt.css.kw.SELF_START => nt.css.kw.SELF_END
+            nt.css.kw.SELF_END => nt.css.kw.SELF_START
+            nt.css.kw.FLEX_START => nt.css.kw.FLEX_END
+            nt.css.kw.FLEX_END => nt.css.kw.FLEX_START
+            _ => raw
+        }
+    }
+    // `align-self` knows no left and right.
+    if flip & FLIP_START == 0 { return to }
+    match to {
+        nt.css.kw.LEFT => if rtl { nt.css.kw.SELF_END } else { nt.css.kw.SELF_START }
+        nt.css.kw.RIGHT => if rtl { nt.css.kw.SELF_START } else { nt.css.kw.SELF_END }
+        _ => to
+    }
+}
+
+/// CSSMathExpressionAnchorQuery::TransformAnchors in Blink.
+priv fn flip_anchors(v: nt.css.Value, swaps: bool, flip: u8, rtl: bool) -> nt.css.Value {
+    match v {
+        .Func { name, args } => {
+            let out: Vec<nt.css.Value> = []
+            for i in 0..args.len() {
+                if nt.css.is_anchor_function(name.raw) && i == 0 && !has_anchor_function(args[0]) { out.push(flip_head(name.raw, args[0], swaps, flip, rtl)) }
+                else { out.push(flip_anchors(args[i], swaps, flip, rtl)) }
+            }
+            .Func { name, args: out }
+        }
+        .List { sep, items } => {
+            let out: Vec<nt.css.Value> = []
+            for i in items { out.push(flip_anchors(i, swaps, flip, rtl)) }
+            .List { sep, items: out }
+        }
+        _ => v.clone()
+    }
+}
+
+priv fn flip_head(name: u16, v: nt.css.Value, swaps: bool, flip: u8, rtl: bool) -> nt.css.Value {
+    match v {
+        .List { sep: .Space, items } => .List { sep: .Space, items: [items[0].clone(), flip_head(name, items[1], swaps, flip, rtl)] }
+        .Kw(k) => {
+            for i in 0..4u8 { if SIDES[0][i.to_u64()] == k.raw { return word(SIDES[0][flip_side(i, flip, rtl).to_u64()]) } }
+            let turns = flip & FLIP_START != 0
+            word(match k.raw {
+                nt.css.kw.START if swaps => nt.css.kw.END
+                nt.css.kw.END if swaps => nt.css.kw.START
+                nt.css.kw.SELF_START if swaps => nt.css.kw.SELF_END
+                nt.css.kw.SELF_END if swaps => nt.css.kw.SELF_START
+                nt.css.kw.WIDTH if turns => nt.css.kw.HEIGHT
+                nt.css.kw.HEIGHT if turns => nt.css.kw.WIDTH
+                nt.css.kw.BLOCK if turns => nt.css.kw.INLINE
+                nt.css.kw.INLINE if turns => nt.css.kw.BLOCK
+                nt.css.kw.SELF_BLOCK if turns => nt.css.kw.SELF_INLINE
+                nt.css.kw.SELF_INLINE if turns => nt.css.kw.SELF_BLOCK
+                raw => raw
+            })
+        }
+        .Ident(_) => v.clone()
+        _ => {
+            if name != nt.css.kw.ANCHOR || !swaps { return v.clone() }
+            if v is .Num { value, unit } { return nt.css.Value.num(100.0 - value, unit) }
+            nt.css.Value.func(nt.css.kw.CALC, [nt.css.add(nt.css.Value.num(100.0, .Percent), nt.css.times(v.clone(), -1.0))])
+        }
+    }
+}
+
+// Areas
+
+/// The names of the four sides, in each of the ways to say them that keep to an axis.
+priv const SIDES: [[u16; 4]; 10] = [
+    [nt.css.kw.LEFT, nt.css.kw.RIGHT, nt.css.kw.TOP, nt.css.kw.BOTTOM]
+    [nt.css.kw.SPAN_LEFT, nt.css.kw.SPAN_RIGHT, nt.css.kw.SPAN_TOP, nt.css.kw.SPAN_BOTTOM]
+    [nt.css.kw.X_START, nt.css.kw.X_END, nt.css.kw.Y_START, nt.css.kw.Y_END]
+    [nt.css.kw.SPAN_X_START, nt.css.kw.SPAN_X_END, nt.css.kw.SPAN_Y_START, nt.css.kw.SPAN_Y_END]
+    [nt.css.kw.SELF_X_START, nt.css.kw.SELF_X_END, nt.css.kw.SELF_Y_START, nt.css.kw.SELF_Y_END]
+    [nt.css.kw.SPAN_SELF_X_START, nt.css.kw.SPAN_SELF_X_END, nt.css.kw.SPAN_SELF_Y_START, nt.css.kw.SPAN_SELF_Y_END]
+    [nt.css.kw.INLINE_START, nt.css.kw.INLINE_END, nt.css.kw.BLOCK_START, nt.css.kw.BLOCK_END]
+    [nt.css.kw.SPAN_INLINE_START, nt.css.kw.SPAN_INLINE_END, nt.css.kw.SPAN_BLOCK_START, nt.css.kw.SPAN_BLOCK_END]
+    [nt.css.kw.SELF_INLINE_START, nt.css.kw.SELF_INLINE_END, nt.css.kw.SELF_BLOCK_START, nt.css.kw.SELF_BLOCK_END]
+    [nt.css.kw.SPAN_SELF_INLINE_START, nt.css.kw.SPAN_SELF_INLINE_END, nt.css.kw.SPAN_SELF_BLOCK_START, nt.css.kw.SPAN_SELF_BLOCK_END]
+]
+/// The first of these four rows are about left and right, the others about start and end.
+priv const PHYSICAL_ROWS: u64 = 6
+
+/// Whether an area keyword speaks of the horizontal axis. `None` if it could be either.
+pub fn area_axis(raw: u16) -> Option<bool> {
+    for four in SIDES { for i in 0..4u64 { if four[i] == raw { return .Some(i < 2) } } }
+    .None
+}
+
+/// Whether an area keyword alone stands for both axes. The others go with `span-all`.
+pub fn area_repeats(raw: u16) -> bool { area_axis(raw) is .None }
+
+/// Both keywords of a `position-area`. `None` for `none` and for what is no area.
+pub fn area_words(v: nt.css.Value) -> Option<(u16, u16)> {
+    match v {
+        .Kw(k) => {
+            if !is_area_word(k.raw) { return .None }
+            .Some((k.raw, if area_repeats(k.raw) { k.raw } else { nt.css.kw.SPAN_ALL }))
+        }
+        .List { sep: .Space, items } if items.len() == 2 => match (items[0], items[1]) {
+            (.Kw(a), .Kw(b)) => if is_area_word(a.raw) && is_area_word(b.raw) { .Some((a.raw, b.raw)) } else { .None }
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn is_area_word(raw: u16) -> bool {
+    area_axis(raw) is .Some(_) || raw is nt.css.kw.CENTER | nt.css.kw.SPAN_ALL | nt.css.kw.START | nt.css.kw.END | nt.css.kw.SPAN_START
+        | nt.css.kw.SPAN_END | nt.css.kw.SELF_START | nt.css.kw.SELF_END | nt.css.kw.SPAN_SELF_START | nt.css.kw.SPAN_SELF_END
+}
+
+/// The value of two area keywords, as short as it goes.
+priv fn area_value(a: u16, b: u16) -> nt.css.Value {
+    if a == b { return word(a) }
+    if a == nt.css.kw.SPAN_ALL && !area_repeats(b) { return word(b) }
+    if b == nt.css.kw.SPAN_ALL && !area_repeats(a) { return word(a) }
+    .List { sep: .Space, items: [word(a), word(b)] }
+}
+
+/// TransformPositionArea in Blink.
+priv fn flip_area(v: nt.css.Value, flip: u8, rtl: bool) -> nt.css.Value {
+    let .Some((a, b)) = area_words(v) else { return v.clone() }
+    // Without a clear axis, the first word is about the block axis.
+    let first_across = match (area_axis(a), area_axis(b)) {
+        (.Some(x), _) => x
+        (_, .Some(x)) => !x
+        _ => false
+    }
+    let x = flip_area_word(a, first_across, flip, rtl)
+    let y = flip_area_word(b, !first_across, flip, rtl)
+    if flip & FLIP_START != 0 { area_value(y, x) } else { area_value(x, y) }
+}
+
+priv fn flip_area_word(raw: u16, across: bool, flip: u8, rtl: bool) -> u16 {
+    for row in 0..SIDES.len() {
+        for i in 0..4u8 {
+            // Logical sides pair up as they would in text from left to right.
+            if SIDES[row][i.to_u64()] == raw { return SIDES[row][flip_side(i, flip, rtl && row < PHYSICAL_ROWS).to_u64()] }
+        }
+    }
+    if flip & (if across { FLIP_INLINE } else { FLIP_BLOCK }) == 0 { return raw }
+    match raw {
+        nt.css.kw.START => nt.css.kw.END
+        nt.css.kw.END => nt.css.kw.START
+        nt.css.kw.SPAN_START => nt.css.kw.SPAN_END
+        nt.css.kw.SPAN_END => nt.css.kw.SPAN_START
+        nt.css.kw.SELF_START => nt.css.kw.SELF_END
+        nt.css.kw.SELF_END => nt.css.kw.SELF_START
+        nt.css.kw.SPAN_SELF_START => nt.css.kw.SPAN_SELF_END
+        nt.css.kw.SPAN_SELF_END => nt.css.kw.SPAN_SELF_START
+        _ => raw
+    }
+}
