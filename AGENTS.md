@@ -61,8 +61,12 @@ Blood is pre-alpha: `blood guide` is the authority on syntax, and
 
 ## CI and merging
 
-- **The merge queue is switched off for now,** because its workflow doesn't start. `tools/merge.sh`
-  tests your branch with the newest `main` here and merges directly, as before. Don't use `--queue`.
+- **For now, merges go directly to `main` without the merge queue,** and a pass on Sam's Mac counts in
+  place of GitHub's macOS runner. Sam decided both on 2026-12-25, and they hold until Sam says
+  otherwise. The limits: Linux on GitHub must pass before every merge, and two changes that clash can
+  break `main` for a while. Sam's Mac runs macOS 27, so a problem only on macOS 15 shows after the
+  merge. `tools/merge.sh` does this by default: it tests your branch with the newest `main` in a
+  separate checkout, waits for Linux, merges, and waits until `main` is green. Don't use `--queue` yet.
 - **Merge only with `tools/merge.sh`**, run on your branch with everything committed. It waits for your
   checks, puts the pull request in the merge queue and waits for the outcome, usually a few minutes,
   so run it in the background. You don't need to merge `main` into your branch first, unless they
@@ -74,8 +78,8 @@ Blood is pre-alpha: `blood guide` is the authority on syntax, and
   `queue` by hand.
 - **Changes to `.github/` or `tools/merge.sh`** don't go through the queue, because they decide what it
   does. The design thread reads them and merges them.
-- **`tools/merge.sh --direct`** merges without the queue. Use it only when the queue or `main` is broken
-  and the coordinator says so.
+- **`tools/merge.sh --direct`** merges without the queue. Once everyone uses the queue, it is only for a
+  broken queue or a broken `main`, when the coordinator says so.
 - **What must be green to merge:** Linux, always. macOS only when the pull request changes `native/`,
   `.github/`, `workspace.blood` or `tools/install-blood.sh`; nothing else waits for a macOS runner.
   A macOS job that failed stops the merge in every case, until macOS passes on a newer commit.

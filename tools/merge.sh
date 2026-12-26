@@ -3,8 +3,7 @@
 #
 #   tools/merge.sh [--squash] [--mac-tested COMMIT] [--direct | --queue]
 #
-# For now --direct is the default, because the queue doesn't start on GitHub yet. What follows describes
-# --queue.
+# For now --direct is the default, by Sam's decision (AGENTS.md). What follows describes --queue.
 #
 # It pushes the branch, waits until its checks are green, puts the pull request in the merge queue (the
 # label "queue") and waits until it is merged or dropped. The queue is .github/workflows/queue.yml: it
@@ -30,7 +29,7 @@ export PATH="$HOME/.local/blood:$PATH"
 stop() { echo "merge: $*" >&2; exit 1; }
 say() { echo "merge: $*" >&2; }
 
-# The queue doesn't start on GitHub yet, so merge directly unless told otherwise.
+# Direct by default until everyone moves to the queue at once: a direct merge spoils the queue's round.
 method=merge mac='' direct=1
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -133,6 +132,11 @@ passes() {
     sleep 20
   done
 }
+# Gets in line and starts the queue. A round that is under way goes on, and one more waits behind it.
+join() {
+  gh api "$api/issues/$number/labels" -f 'labels[]=queue' --silent
+  gh api "$api/actions/workflows/queue.yml/dispatches" -f ref=main --silent
+}
 # The queue lives on GitHub. This joins it and waits for the outcome.
 queue() {
   local pr state idle=0 kicked='' runs body
@@ -145,7 +149,7 @@ queue() {
     fi
   fi
   if [ $method = squash ]; then gh api "$api/issues/$number/labels" -f 'labels[]=squash' --silent; fi
-  gh api "$api/issues/$number/labels" -f 'labels[]=queue' --silent
+  join
   say "#$number is in line"
   while :; do
     sleep 15
@@ -164,7 +168,7 @@ queue() {
     [ -z "$kicked" ] || stop "the queue is broken: #$number waits and nothing runs. Tell the coordinator, who can allow --direct. See https://github.com/$repo/actions/workflows/queue.yml"
     say "the queue stands still, so starting it again"
     gh api -X DELETE "$api/issues/$number/labels/queue" --silent
-    gh api "$api/issues/$number/labels" -f 'labels[]=queue' --silent
+    join
     kicked=1 idle=0
   done
 }
