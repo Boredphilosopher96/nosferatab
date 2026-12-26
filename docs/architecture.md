@@ -261,12 +261,21 @@ round trips than the engine spends on a small page. Style sheets and scripts tha
 contexts load are parsed and compiled once: the parsed sheet is shared by all lanes, the compiled
 script by its lane.
 
+**Who compiles a page's scripts?** Build tools cut an app into ten or more files, and the largest take 50 ms
+each. A lane that compiles them one by one reads no answers meanwhile either. So other threads compile files of
+16 kB or more as they arrive, the longest first, and the lane goes on with whatever else is there. A page of 12
+files with 4 MB loads 60 ms faster this way on 4 cores. The lane never waits inside a script: what isn't begun
+when a script needs it, or still under way, it compiles itself. A thread in the middle of a file may itself wait
+for a garbage collection, which only the lane can do. What nobody comes for goes when a page closes, and beyond
+32 MB of source. Nothing is compiled ahead that the lane has compiled before, or has bytecode for.
+
 ### Threads
 
 | Thread | Owns | Talks by |
 |---|---|---|
 | Porter | The sockets while lanes work | The hub, behind a lock |
 | Lane, up to 64 contexts | Their pages, V8, style, layout, building display lists | Calls |
+| Compiler, up to 6 for the process, only while there is something to compile | One script each, until it is done | A queue behind a lock (`nt_v8_ahead.cc`) |
 | Raster, one per performance core, shared by all lanes | One strip of pixels. Each reads the finished display list, draws a strip and hands it to a sink | `PoolTasks`, disjoint slices |
 | Network, one per lane that uses it | Nothing. It goes on with requests (`native/tls`) when the lane hasn't looked at its answers for 4 ms, as while a script runs. Otherwise the lane does that itself | A lock, and a queue of `nt.net.Event`, bounded so that a fast download waits for the page |
 
@@ -349,7 +358,8 @@ so page and worker take turns in a fixed order. In real time, as for Playwright,
 | A worker that computes for a second | The page waits, and a test can't see its spinner turn | The page goes on, as in Chromium |
 | Turns | One task, then the other side's | Both at once |
 | `terminate()` on a loop without end | Can't be called, since the page waits. The watchdog stops the worker's script | V8 is told to stop it |
-| `SharedArrayBuffer`, `Atomics.wait` | Missing, and throws | Possible, for pages that are cross-origin isolated |
+| `SharedArrayBuffer` | For pages that are cross-origin isolated | The same |
+| `Atomics.wait` | Throws, because the page would wait too | Sleeps, as in Chromium |
 
 The page's lane leaves what the worker needs to know as a `Seed`, and `app/crew.blood` starts a thread from
 it. Beside letters, the two sides share one small record, the `Remote`: whether the worker has something to
@@ -564,6 +574,7 @@ list dependencies.
 | Order | Package | Contract | Job |
 |---|---|---|---|
 | 1 | `nt.base` | `engine/base/*.blood` | Ids, `Lu` lengths, atoms, feature ledger |
+| 1 | `nt.coding` | `engine/coding/legacy.blood` | Text in the encodings older than UTF-8, both ways. The tables come from `tools/gen-encodings.mjs` |
 | 2 | `nt.dom` | `engine/dom/doc.blood` | Document tree and its change log |
 | 2 | `nt.text` | `engine/text/shaper.blood` | Font matching, shaping cache, line breaks |
 | 2 | `nt.image` | `engine/image/images.blood` | Image headers, `srcset`, and which image an element shows |

@@ -5,8 +5,8 @@ namespace nt.script
 
 pub const DATABASE_SETUP: str = r#"inside => {
   const secret = {};
-  const [open, drop, list, schema, make, alter, begin, ready, end, close, put, index, erase, next, find, count, asked, told, hook, later, pack, fire] =
-    ['Open', 'Drop', 'List', 'Schema', 'Make', 'Alter', 'Begin', 'Ready', 'End', 'Close', 'Put', 'Index', 'Erase', 'Next', 'Find', 'Count', 'Asked', 'Told', 'Hook', 'Later', 'Pack', 'Fire']
+  const [open, drop, list, schema, make, alter, begin, ready, end, close, put, index, erase, next, find, count, asked, told, hook, later, pack, fire, turn, isProxy] =
+    ['Open', 'Drop', 'List', 'Schema', 'Make', 'Alter', 'Begin', 'Ready', 'End', 'Close', 'Put', 'Index', 'Erase', 'Next', 'Find', 'Count', 'Asked', 'Told', 'Hook', 'Later', 'Pack', 'Fire', 'Turn', 'IsProxy']
       .map(name => inside['__db' + name].bind(inside));
 
   const need = (args, wanted, method, on) => {
@@ -51,6 +51,7 @@ pub const DATABASE_SETUP: str = r#"inside => {
     if (typeof v === 'string') return STRING + units(v) + '\0';
     if (typeof v !== 'object' || v === null) return null;
     if (Array.isArray(v)) {
+      if (isProxy(v)) return null;
       if (above?.includes(v)) return null;
       const inside = above ? [...above, v] : [v];
       let out = ARRAY;
@@ -83,8 +84,8 @@ pub const DATABASE_SETUP: str = r#"inside => {
       return tag === DATE ? new Date(x) : x;
     }
     if (tag === ARRAY) {
-      const out = [];
-      while (s[state.at] !== '\0') out.push(decode(s, state));
+      // Unlike `push`, this calls no setter that a page gave to Object.prototype.
+      const out = [...function* () { while (s[state.at] !== '\0') yield decode(s, state); }()];
       state.at++;
       return out;
     }
@@ -305,7 +306,7 @@ pub const DATABASE_SETUP: str = r#"inside => {
     constructor(given, link, name, version) {
       only(given, 'IDBDatabase');
       super();
-      const parts = { self: this, link, name, version, stores: readSchema(link), isClosing: false, live: new Set(), upgrade: null };
+      const parts = { self: this, link, name, version, stores: readSchema(link), isClosing: false, live: new Set(), upgrade: null, held: null };
       databases.set(this, parts);
       opened.set(link, parts);
     }
@@ -373,7 +374,7 @@ pub const DATABASE_SETUP: str = r#"inside => {
       only(given, 'IDBTransaction');
       super();
       // An upgrade has begun already. `isOver` once nothing can be asked of it any more.
-      const tx = { self: this, db, id, mode, scope, durability, isActive: true, isOver: false, isCommitting: false, hasStarted: mode === 'versionchange', isPlanned: false, queue: [], error: null, stores: new Map(), request: null, before: null };
+      const tx = { self: this, db, id, mode, scope, durability, isActive: true, turn: mode === 'versionchange' ? 0 : turn(), isOver: false, isCommitting: false, hasStarted: mode === 'versionchange', isPlanned: false, queue: [], error: null, stores: new Map(), request: null, before: null };
       transactions.set(this, tx);
       db.live.add(tx);
     }
@@ -398,7 +399,7 @@ pub const DATABASE_SETUP: str = r#"inside => {
     commit() {
       const tx = transactionOf(this);
       if (tx.isOver || tx.isCommitting) throw failure('InvalidStateError', 'commit', 'IDBTransaction', 'The transaction has finished.');
-      if (!tx.isActive) throw failure('InvalidStateError', 'commit', 'IDBTransaction', 'The transaction is not active.');
+      if (!isLive(tx)) throw failure('InvalidStateError', 'commit', 'IDBTransaction', 'The transaction is not active.');
       tx.isCommitting = true;
       tx.isActive = false;
     }
@@ -409,21 +410,27 @@ pub const DATABASE_SETUP: str = r#"inside => {
     if (!store) tx.stores.set(name, store = new IDBObjectStore(secret, tx, tx.db.stores.get(name)));
     return store;
   };
-  const upgradeOf = (db, method, on) => {
-    const tx = db.upgrade;
+  // A new transaction is active until the microtasks after its making are done.
+  const isLive = tx => {
+    if (tx.turn && tx.turn !== turn()) tx.isActive = false;
+    return tx.isActive;
+  };
+  const upgradeOf = (db, method, on, tx = db.upgrade) => {
     if (!tx) throw failure('InvalidStateError', method, on, 'The database is not running a version change transaction.');
     // One that was aborted counts until its event.
-    if (tx.isOver || !tx.isActive) throw failure('TransactionInactiveError', method, on, `The transaction ${tx.isOver ? 'has finished' : 'is not active'}.`);
+    if (tx.isOver || !isLive(tx)) throw failure('TransactionInactiveError', method, on, `The transaction ${tx.isOver ? 'has finished' : 'is not active'}.`);
     return tx;
   };
   const checkActive = (tx, method, on) => {
     if (tx.isOver || tx.isCommitting) throw failure('TransactionInactiveError', method, on, 'The transaction has finished.');
-    if (!tx.isActive) throw failure('TransactionInactiveError', method, on, 'The transaction is not active.');
+    if (!isLive(tx)) throw failure('TransactionInactiveError', method, on, 'The transaction is not active.');
   };
 
   // Does the next thing in a task of its own.
   const advance = tx => {
     if (tx.isPlanned || tx.isOver) return;
+    // Whoever opened the database hears of it before anything else happens in it.
+    if (tx.db.held) return void tx.db.held.push(tx);
     tx.isPlanned = true;
     later(() => { tx.isPlanned = false; step(tx); });
   };
@@ -431,6 +438,7 @@ pub const DATABASE_SETUP: str = r#"inside => {
     if (tx.isOver) return;
     // The task that made the transaction or heard an event is over, and its microtasks too.
     tx.isActive = false;
+    tx.turn = 0;
     if (!tx.hasStarted) {
       if (!ready(tx.id)) { queued.add(tx); return; }
       queued.delete(tx);
@@ -459,9 +467,10 @@ pub const DATABASE_SETUP: str = r#"inside => {
       if (tx.isOver) return;
       // The listeners and their microtasks are done.
       tx.isActive = false;
-      if (threw) abort(tx, new DOMException('Uncaught exception in event handler.', 'AbortError'));
-      else if (error && !canceled) abort(tx, error);
-      else advance(tx);
+      if (threw && !tx.isCommitting) return abort(tx, new DOMException('Uncaught exception in event handler.', 'AbortError'));
+      if (error && !canceled) return abort(tx, error);
+      if (!tx.queue.length) tx.isCommitting = true;
+      advance(tx);
     }, request.self, tx.self, tx.db.self);
   };
   const leave = tx => {
@@ -474,12 +483,21 @@ pub const DATABASE_SETUP: str = r#"inside => {
     end(tx.id, true);
     leave(tx);
     const { db, request } = tx;
-    if (request) db.upgrade = null;
+    if (request) {
+      db.upgrade = null;
+      db.held = [];
+    }
+    const release = () => {
+      const { held } = db;
+      db.held = null;
+      for (const tx of held) advance(tx);
+    };
     fire(new Event('complete'), () => {
+      if (request) request.tx = null;
       if (request) later(() => {
-        request.tx = null;
+        if (db.isClosing) release();
         if (db.isClosing) return failOpen(request, new DOMException('The connection was closed.', 'AbortError'));
-        fire(new Event('success'), nothing, request.self);
+        fire(new Event('success'), release, request.self);
       });
       tryClose(db);
     }, tx.self);
@@ -597,8 +615,10 @@ pub const DATABASE_SETUP: str = r#"inside => {
   });
 
   class IDBFactory {
+    #own;
     constructor(given) { only(given, 'IDBFactory'); }
     open(name, version) {
+      this.#own;
       need(arguments, 1, 'open', 'IDBFactory');
       name = String(name);
       let wanted = 0;
@@ -613,6 +633,7 @@ pub const DATABASE_SETUP: str = r#"inside => {
       return request;
     }
     deleteDatabase(name) {
+      this.#own;
       need(arguments, 1, 'deleteDatabase', 'IDBFactory');
       name = String(name);
       allowed('deleteDatabase');
@@ -621,13 +642,15 @@ pub const DATABASE_SETUP: str = r#"inside => {
       return request;
     }
     async databases() {
+      this.#own;
       allowed('databases');
-      await new Promise(resolve => later(resolve));
       const all = list(), out = [];
+      await new Promise(resolve => later(resolve));
       for (let i = 0; i < all.length; i += 2) out.push({ name: all[i], version: all[i + 1] });
       return out;
     }
     cmp(first, second) {
+      this.#own;
       need(arguments, 2, 'cmp', 'IDBFactory');
       const a = keyOf(first, 'cmp', 'IDBFactory'), b = keyOf(second, 'cmp', 'IDBFactory');
       return a < b ? -1 : a > b ? 1 : 0;
@@ -742,6 +765,8 @@ pub const DATABASE_SETUP: str = r#"inside => {
       throw e;
     }
   };
+  // The last number of a key generator. The store answers with a larger one when they are used up.
+  const MOST = 2 ** 53;
   // `put` and `add`, and `update` of a cursor.
   const store = (s, method, on, value, given, isNew, request) => {
     const { info, tx } = s, { keyPath, autoIncrement } = info;
@@ -768,7 +793,7 @@ pub const DATABASE_SETUP: str = r#"inside => {
       let own = key;
       if (autoIncrement && own === null) {
         const n = next(tx.id, info.id, 0);
-        if (n > 2 ** 53) throw new DOMException('Maximum key generator value reached.', 'ConstraintError');
+        if (n > MOST) throw new DOMException('Maximum key generator value reached.', 'ConstraintError');
         own = encode(n);
         if (isInjected) {
           inject(clone, keyPath, n);
@@ -789,7 +814,7 @@ pub const DATABASE_SETUP: str = r#"inside => {
     const { info, tx } = s;
     if (info.isDeleted) throw new DOMException(`Failed to set the 'name' property on '${on}': The ${s.isIndex ? 'index' : 'object store'} has been deleted.`, 'InvalidStateError');
     if (tx.mode !== 'versionchange') throw new DOMException(`Failed to set the 'name' property on '${on}': The database is not running a version change transaction.`, 'InvalidStateError');
-    if (tx.isOver || !tx.isActive) throw new DOMException(`Failed to set the 'name' property on '${on}': The transaction ${tx.isOver ? 'has finished' : 'is not active'}.`, 'TransactionInactiveError');
+    if (tx.isOver || !isLive(tx)) throw new DOMException(`Failed to set the 'name' property on '${on}': The transaction ${tx.isOver ? 'has finished' : 'is not active'}.`, 'TransactionInactiveError');
     if (name === info.name) return;
     if (map.has(name)) throw new DOMException(`Failed to set the 'name' property on '${on}': ${s.isIndex ? 'An index' : 'An object store'} with the specified name already exists.`, 'ConstraintError');
     map.delete(info.name);
@@ -805,7 +830,7 @@ pub const DATABASE_SETUP: str = r#"inside => {
     constructor(given, tx, info) { only(given, 'IDBObjectStore'); sources.set(this, { self: this, tx, info, isIndex: false, made: new Map() }); }
     get name() { return sourceOf(this).info.name; }
     set name(v) { const s = sourceOf(this); rename(s, v, s.tx.db.stores, 'IDBObjectStore'); }
-    get keyPath() { const { info } = sourceOf(this); return Array.isArray(info.keyPath) ? info.list ??= [...info.keyPath] : info.keyPath; }
+    get keyPath() { const s = sourceOf(this), { keyPath } = s.info; return Array.isArray(keyPath) ? s.list ??= [...keyPath] : keyPath; }
     get indexNames() { return namesOf(sourceOf(this).info.indexes); }
     get transaction() { return sourceOf(this).tx.self; }
     get autoIncrement() { return sourceOf(this).info.autoIncrement; }
@@ -848,8 +873,8 @@ pub const DATABASE_SETUP: str = r#"inside => {
       const s = sourceOf(this), wrong = (error, text) => failure(error, 'createIndex', 'IDBObjectStore', text);
       keyPath = Array.isArray(keyPath) ? keyPath.map(String) : String(keyPath);
       const unique = !!options?.unique, multiEntry = !!options?.multiEntry;
-      const tx = upgradeOf(s.tx.mode === 'versionchange' ? s.tx.db : { upgrade: null }, 'createIndex', 'IDBObjectStore');
-      if (s.info.isDeleted) throw wrong('InvalidStateError', 'The object store has been deleted.');
+      if (s.tx.mode === 'versionchange' && s.info.isDeleted) throw wrong('InvalidStateError', 'The object store has been deleted.');
+      const tx = upgradeOf(s.tx.db, 'createIndex', 'IDBObjectStore', s.tx.mode === 'versionchange' ? s.tx : null);
       if (s.info.indexes.has(name)) throw wrong('ConstraintError', 'An index with the specified name already exists.');
       if (!isPath(keyPath)) throw wrong('SyntaxError', 'The keyPath argument contains an invalid key path.');
       if (Array.isArray(keyPath) && multiEntry) throw wrong('InvalidAccessError', 'The keyPath argument was an array and the multiEntry option is true.');
@@ -875,7 +900,7 @@ pub const DATABASE_SETUP: str = r#"inside => {
       name = String(name);
       const s = sourceOf(this);
       if (s.tx.mode === 'versionchange' && s.info.isDeleted) throw failure('InvalidStateError', 'deleteIndex', 'IDBObjectStore', 'The object store has been deleted.');
-      const tx = upgradeOf(s.tx.mode === 'versionchange' ? s.tx.db : { upgrade: null }, 'deleteIndex', 'IDBObjectStore'), info = s.info.indexes.get(name);
+      const tx = upgradeOf(s.tx.db, 'deleteIndex', 'IDBObjectStore', s.tx.mode === 'versionchange' ? s.tx : null), info = s.info.indexes.get(name);
       if (!info) throw failure('NotFoundError', 'deleteIndex', 'IDBObjectStore', 'The specified index was not found.');
       s.info.indexes.delete(name);
       s.made.delete(name);
@@ -893,7 +918,7 @@ pub const DATABASE_SETUP: str = r#"inside => {
     get name() { return sourceOf(this).info.name; }
     set name(v) { const s = sourceOf(this); rename(s, v, s.store.info.indexes, 'IDBIndex'); }
     get objectStore() { return sourceOf(this).store.self; }
-    get keyPath() { const { info } = sourceOf(this); return Array.isArray(info.keyPath) ? info.list ??= [...info.keyPath] : info.keyPath; }
+    get keyPath() { const s = sourceOf(this), { keyPath } = s.info; return Array.isArray(keyPath) ? s.list ??= [...keyPath] : keyPath; }
     get multiEntry() { return sourceOf(this).info.multiEntry; }
     get unique() { return sourceOf(this).info.unique; }
   }
@@ -932,7 +957,7 @@ pub const DATABASE_SETUP: str = r#"inside => {
     continuePrimaryKey(key, primary) {
       need(arguments, 2, 'continuePrimaryKey', 'IDBCursor');
       const c = cursorOf(this), wrong = (error, text) => failure(error, 'continuePrimaryKey', 'IDBCursor', text);
-      checkActive(c.s.tx, 'continuePrimaryKey', 'IDBCursor');
+      checkSource(c, 'continuePrimaryKey');
       if (!c.s.isIndex) throw wrong('InvalidAccessError', "The cursor's source is not an index.");
       if (c.direction.endsWith('unique')) throw wrong('InvalidAccessError', "The cursor's direction is not 'next' or 'prev'.");
       checkMove(c, 'continuePrimaryKey');
@@ -961,9 +986,12 @@ pub const DATABASE_SETUP: str = r#"inside => {
     get value() { return cursorOf(this).value; }
   }
   const PAST = 'The cursor is being iterated or has iterated past its end.';
-  const checkMove = (c, method) => {
+  const checkSource = (c, method) => {
     checkActive(c.s.tx, method, 'IDBCursor');
     if (c.s.info.isDeleted || c.s.store?.info.isDeleted) throw failure('InvalidStateError', method, 'IDBCursor', "The cursor's source or effective object store has been deleted.");
+  };
+  const checkMove = (c, method) => {
+    checkSource(c, method);
     if (!c.isAtEntry) throw failure('InvalidStateError', method, 'IDBCursor', PAST);
   };
   // The object store that a cursor may change.
@@ -1029,5 +1057,9 @@ pub const DATABASE_SETUP: str = r#"inside => {
   }
   for (const type of [IDBObjectStore, IDBIndex]) for (const name of ['getAll', 'getAllKeys', 'getAllRecords', 'count', 'openCursor', 'openKeyCursor']) Object.defineProperty(type.prototype[name], 'length', { value: 0, configurable: true });
   const factory = new IDBFactory(secret);
-  Object.defineProperty(globalThis, 'indexedDB', { get() { return factory; }, configurable: true, enumerable: true });
+  const place = { get indexedDB() {
+    if (this !== undefined && this !== globalThis) throw new TypeError('Illegal invocation');
+    return factory;
+  } };
+  for (const on of [globalThis, globalThis.WorkerGlobalScope?.prototype]) if (on) Object.defineProperty(on, 'indexedDB', Object.getOwnPropertyDescriptor(place, 'indexedDB'));
 }"#

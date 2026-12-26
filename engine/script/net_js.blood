@@ -23,7 +23,7 @@ priv const FILES_SETUP: str = r#"inside => {
 /// Called with the functions of [[net_call]], in the order of [[NET_FUNCTIONS]], timers and an error log as
 /// they were before the page could replace them, and a `FormEntries`. Answers with a function that gives
 /// one of these things by its name.
-pub const NET_SOURCE: str = r#"(parseUrl, changeUrl, unescape, encode, decode, encodingOf, start, cancel, keepBlob, dropBlob, documentUrl, random, openSocket, sendSocket, closeSocket, newFiles, addFile, clearFiles, countFiles, partOf, listOf, giveList, say, shadowOf, giveValue, waitFor, holdRequest, dropTruth, wantTruth, mimeParts, isPlain, loadStreams, fire, originIn, isSameSite, markHosted, setTimeout, clearTimeout, complain, anyEntries) => {
+pub const NET_SOURCE: str = r#"(parseUrl, changeUrl, unescape, encode, decode, encodingOf, start, cancel, keepBlob, dropBlob, documentUrl, random, openSocket, sendSocket, closeSocket, newFiles, addFile, clearFiles, countFiles, partOf, listOf, giveList, say, shadowOf, giveValue, about, waitFor, holdRequest, dropTruth, wantTruth, mimeParts, isPlain, loadStreams, fire, originIn, isSameSite, markHosted, readDocument, openZip, feedZip, dropZip, setTimeout, clearTimeout, complain, anyEntries) => {
 'use strict';
 const FormEntries = anyEntries.constructor;
 /**
@@ -69,7 +69,11 @@ const need = (args, n, what) => {
 };
 const isBuffer = v => v instanceof ArrayBuffer || typeof SharedArrayBuffer !== 'undefined' && v instanceof SharedArrayBuffer;
 /** The bytes of a buffer or a view, not copied. */
-const viewOf = v => isBuffer(v) ? new Uint8Array(v) : new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+const viewOf = v => {
+  const buffer = isBuffer(v) ? v : v.buffer;
+  // Whoever took the bytes left none.
+  return buffer.detached ? new Uint8Array(0) : v === buffer ? new Uint8Array(v) : new Uint8Array(buffer, v.byteOffset, v.byteLength);
+};
 /** Pages that aren't isolated have no `SharedArrayBuffer`, but may get one from WebAssembly. */
 const isShared = v => ArrayBuffer.isView(v) ? false : Object.prototype.toString.call(v) === '[object SharedArrayBuffer]';
 const isBytes = v => isBuffer(v) || ArrayBuffer.isView(v);
@@ -265,7 +269,7 @@ markHosted([URL.prototype, URLSearchParams.prototype]);
 return { URL, URLSearchParams, originOfUrl };
 });
 
-const KEEP_BOM = 1, FATAL = 2;
+const KEEP_BOM = 1, FATAL = 2, MORE = 4, READS_ALL = {};
 /** How many bytes at the end begin a character that is not complete. */
 const cutOff = (b, encoding) => {
   if (encoding === 'utf-8') {
@@ -286,10 +290,10 @@ const cutOff = (b, encoding) => {
 const decodersPart = part(() => {
 /** For use in here. Scripts get the one of `CODING_SETUP`. */
 class TextDecoder {
-  #encoding; #fatal; #ignoreBOM; #rest = null; #begun = false;
+  #encoding; #fatal; #ignoreBOM; #rest = null; #begun = false; #state = 0;
   constructor(label = 'utf-8', options = undefined) {
     const found = encodingOf(text(label));
-    if (found === null) throw new RangeError(`Failed to construct 'TextDecoder': The encoding label provided ('${label}') is invalid.`);
+    if (found === null || found === 'replacement' && options !== READS_ALL) throw new RangeError(`Failed to construct 'TextDecoder': The encoding label provided ('${label}') is invalid.`);
     this.#encoding = found;
     this.#fatal = !!options?.fatal;
     this.#ignoreBOM = !!options?.ignoreBOM;
@@ -306,7 +310,12 @@ class TextDecoder {
       const n = cutOff(bytes, this.#encoding);
       if (n) { this.#rest = bytes.slice(bytes.length - n); bytes = bytes.subarray(0, bytes.length - n); }
     }
-    const out = bytes.length ? decode(bytes, this.#encoding, (this.#ignoreBOM || this.#begun ? KEEP_BOM : 0) | (this.#fatal ? FATAL : 0)) : '';
+    let out = '';
+    if (bytes.length || this.#state) {
+      out = decode(bytes, this.#encoding, (this.#ignoreBOM || this.#begun ? KEEP_BOM : 0) | (this.#fatal ? FATAL : 0) | (stream ? MORE : 0), this.#state);
+      // The legacy encodings tell what to go on with.
+      if (Array.isArray(out)) [out, this.#state] = out;
+    }
     this.#begun = stream && (this.#begun || bytes.length > 0);
     if (out === null) {
       this.#rest = null;
@@ -372,13 +381,67 @@ markHosted([TextEncoderStream.prototype, TextDecoderStream.prototype]);
 return { TextEncoderStream, TextDecoderStream };
 });
 
+// ---- CompressionStream, DecompressionStream
+
+const zipsPart = part(() => {
+const FORMATS = ['gzip', 'deflate', 'deflate-raw'];
+const lost = new FinalizationRegistry(dropZip);
+/** A stream that hands on what zlib makes of its chunks, in parts of at most `most` bytes. */
+const zipped = (what, format, opens, most) => {
+  const kind = FORMATS.indexOf(format);
+  if (kind < 0) throw new TypeError(`Failed to construct '${what}': Unsupported compression format: '${format}'`);
+  let id = openZip(kind, opens), ended = false;
+  const feed = (bytes, ends, give) => {
+    if (ended) { if (bytes.length) throw new TypeError(streams().doing() + 'Junk found after end of compressed data.'); return; }
+    const out = id ? feedZip(id, bytes, ends) : '';
+    if (typeof out === 'string') { id = 0; throw new TypeError(`The compressed data was not valid: ${out}.`); }
+    const n = out.length - 1, end = out[n];
+    for (let at = 0; at < n; at += most) give(out.slice(at, Math.min(n, at + most)));
+    if (end) { dropZip(id); id = 0; ended = true; }
+    if (end === 2) throw new TypeError('Junk found after end of compressed data.');
+  };
+  const t = streams().transform((chunk, give) => {
+    if (!isBytes(chunk) || isShared(chunk) || ArrayBuffer.isView(chunk) && isShared(chunk.buffer)) throw new TypeError(streams().doing() + "The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.");
+    feed(viewOf(chunk), false, give);
+  }, give => {
+    if (!ended) feed(new Uint8Array(0), true, give);
+    if (!ended) throw new TypeError(streams().doing() + 'Compressed input was truncated.');
+  });
+  lost.register(t, id);
+  return t;
+};
+class CompressionStream {
+  #t;
+  constructor(format) {
+    need(arguments, 1, "construct 'CompressionStream'");
+    this.#t = zipped('CompressionStream', `${format}`, false, 16384);
+  }
+  get readable() { return this.#t.readable; }
+  get writable() { return this.#t.writable; }
+}
+class DecompressionStream {
+  #t;
+  constructor(format) {
+    need(arguments, 1, "construct 'DecompressionStream'");
+    this.#t = zipped('DecompressionStream', `${format}`, true, 65536);
+  }
+  get readable() { return this.#t.readable; }
+  get writable() { return this.#t.writable; }
+}
+expose(CompressionStream);
+expose(DecompressionStream);
+markHosted([CompressionStream.prototype, DecompressionStream.prototype]);
+return { CompressionStream, DecompressionStream };
+});
+
 // ---- Blob, File, FormData, FileReader
 
 const blobsPart = part(() => {
-let rawBytes, makeBlob;
+let rawBytes, makeBlob, ageBlob;
 class Blob {
-  #bytes; #type;
+  #bytes; #type; #isOld = null;
   static {
+    ageBlob = (b, bytes, isOld) => { b.#bytes = bytes; b.#isOld = isOld; };
     rawBytes = b => b.#bytes;
     makeBlob = (bytes, type) => { const b = new Blob(); b.#bytes = bytes; b.#type = type; return b; };
   }
@@ -391,8 +454,10 @@ class Blob {
       const native = options?.endings === 'native';
       for (const p of parts) {
         if (p instanceof Blob) all.push(p.#bytes);
-        else if (isBytes(p)) all.push(viewOf(p).slice());
-        else all.push(encode(native ? text(p).replace(/\r\n?/g, '\n') : text(p)));
+        else if (isBytes(p)) {
+          if (ArrayBuffer.isView(p) && isShared(p.buffer)) throw new TypeError(`Failed to construct '${new.target.name}': The provided ArrayBufferView value must not be shared.`);
+          all.push(viewOf(p).slice());
+        } else all.push(encode(native ? text(p).replace(/\r\n?/g, '\n') : text(p)));
       }
     }
     this.#bytes = join(all);
@@ -403,11 +468,19 @@ class Blob {
   get type() { return this.#type; }
   slice(from = 0, to = this.size, type = '') {
     type = `${type}`;
-    return makeBlob(this.#bytes.slice(from, to), /[^ -~]/.test(type) ? '' : type.toLowerCase());
+    const b = makeBlob(this.#bytes.slice(from, to), /[^ -~]/.test(type) ? '' : type.toLowerCase());
+    b.#isOld = this.#isOld;
+    return b;
   }
-  async arrayBuffer() { return this.#bytes.slice().buffer; }
-  async bytes() { return this.#bytes.slice(); }
-  async text() { return utf8(this.#bytes); }
+  /** The bytes, unless the file that they are from has changed. */
+  #read() {
+    const fault = this.#isOld?.();
+    if (fault) throw new DOMException(fault === 'NotFoundError' ? 'A requested file or directory could not be found at the time an operation was processed.' : 'The requested file could not be read, typically due to permission problems that have occurred after a reference to a file was acquired.', fault);
+    return this.#bytes;
+  }
+  async arrayBuffer() { return this.#read().slice().buffer; }
+  async bytes() { return this.#read().slice(); }
+  async text() { return utf8(this.#read()); }
   stream() { return streamOf(this.#bytes); }
 }
 expose(Blob);
@@ -435,7 +508,9 @@ class File extends Blob {
 }
 expose(File);
 markHosted([Blob.prototype, File.prototype]);
-return { folders, Blob, File, rawBytes, makeBlob, streamOf };
+/** A file whose bytes nobody else has. `isOld` gives the name of the error for whoever reads it now, or ''. */
+const fileOf = (bytes, name, type, lastModified, isOld) => { const f = new File([], name, { type, lastModified }); ageBlob(f, bytes, isOld); return f; };
+return { folders, Blob, File, rawBytes, makeBlob, streamOf, fileOf };
 });
 const listsPart = part(() => {
 
@@ -590,10 +665,10 @@ const multipart = form => {
   const letters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789AB';
   let boundary = '----WebKitFormBoundary';
   for (const b of random(16)) boundary += letters[b & 63];
-  const lines = s => s.replace(/\r\n|\r|\n/g, '\r\n'), quoted = s => lines(s).replace(/\r\n/g, '%0D%0A').replace(/"/g, '%22');
+  const lines = s => s.replace(/\r\n|\r|\n/g, '\r\n'), quoted = s => s.replace(/\r/g, '%0D').replace(/\n/g, '%0A').replace(/"/g, '%22');
   const parts = [];
   for (const [name, value] of entriesOf(form)) {
-    const head = `--${boundary}\r\nContent-Disposition: form-data; name="${quoted(name)}"`;
+    const head = `--${boundary}\r\nContent-Disposition: form-data; name="${quoted(lines(name))}"`;
     if (typeof value === 'string') parts.push(encode(`${head}\r\n\r\n${lines(value)}\r\n`));
     else parts.push(encode(`${head}; filename="${quoted(value.name)}"\r\nContent-Type: ${value.type || 'application/octet-stream'}\r\n\r\n`), blobsPart().rawBytes(value), encode('\r\n'));
   }
@@ -651,7 +726,11 @@ const handlers = (C, names) => {
 const tell = (target, name, loaded, total) => fire(target, loaded === undefined ? new Event(name) : new ProgressEvent(name, { lengthComputable: total > 0, loaded, total }));
 
 const asBuffer = b => b.slice().buffer, asBinary = b => decode(b, 'x-bytes', 0);
-const asText = (b, blob, label) => decode(b, label === undefined ? 'utf-8' : encodingOf(text(label)) ?? 'utf-8', 0);
+const asText = (b, blob, label) => {
+  const out = decode(b, label === undefined ? 'utf-8' : encodingOf(text(label)) ?? 'utf-8', 0);
+  // The legacy encodings also tell what to go on with.
+  return Array.isArray(out) ? out[0] : out;
+};
 const asAddress = (b, blob) => `data:${blob.type || 'application/octet-stream'};base64,${btoa(decode(b, 'x-bytes', 0))}`;
 const readersPart = part(() => {
 class FileReader extends EventTarget {
@@ -891,15 +970,18 @@ class Feed {
     }, () => { feed.stop?.(); }, fail => { feed.broken = fail; });
   }
 }
+/** Bodies made of blobs. Drivers don't hear of what is in them until they decide about the request. */
+const ofBlobs = new WeakSet();
+const fromBlobs = b => { ofBlobs.add(b); return b; };
 /** Turns what a page gives as a body into `{ bytes }`, `{ feed }` or `{ stream }`, with its type. */
 const bodyOf = init => {
   if (isStream(init)) {
     if (streams().isLocked(init) || streams().isDisturbed(init)) throw new TypeError('Response body object should not be disturbed or locked');
     return { stream: init, type: null };
   }
-  if (isA(blobsPart, 'Blob', init)) return { bytes: blobsPart().rawBytes(init), type: init.type || null };
+  if (isA(blobsPart, 'Blob', init)) return { bytes: fromBlobs(blobsPart().rawBytes(init)), type: init.type || null };
   if (isBytes(init)) return { bytes: viewOf(init).slice(), type: null };
-  if (isA(formsPart, 'FormData', init)) { const [bytes, type] = formsPart().multipart(init); return { bytes, type }; }
+  if (isA(formsPart, 'FormData', init)) { const [bytes, type] = formsPart().multipart(init); return { bytes: formsPart().entriesOf(init).some(p => typeof p[1] !== 'string') ? fromBlobs(bytes) : bytes, type }; }
   if (isA(urlsPart, 'URLSearchParams', init)) return { bytes: encode(init.toString()), type: 'application/x-www-form-urlencoded;charset=UTF-8' };
   return { bytes: encode(text(init)), type: 'text/plain;charset=UTF-8' };
 };
@@ -1007,7 +1089,7 @@ const cloneBody = s => {
   s.body = { stream: one, type: b.type };
   return { stream: two, type: b.type };
 };
-return { Feed, bodyOf, collect, states, takeAll, isUsed, isHeld, isHidden, truthOf, lastOf, blobType, withBody, cloneBody };
+return { Feed, ofBlobs, bodyOf, collect, states, takeAll, isUsed, isHeld, isHidden, truthOf, lastOf, blobType, withBody, cloneBody };
 });
 
 const responsesPart = part(() => {
@@ -1220,7 +1302,7 @@ const send = (r, on) => {
         if (a) complain(r.kind === 'Request' ? a : b);
         on.failed(a);
       }
-    }, r.referrer ?? 'about:client', r.referrerPolicy ?? '', r.integrity ?? '', r.preflight ?? 0, r.keepalive ? 1 : 0, r.cause, r.kind === 'Request' ? 1 : 0);
+    }, r.referrer ?? 'about:client', r.referrerPolicy ?? '', r.integrity ?? '', r.preflight ?? 0, r.keepalive ? 1 : 0, r.cause, r.kind === 'Request' ? 1 : 0, r.bytes && bodiesPart().ofBlobs.has(r.bytes) ? 1 : 0);
   if (r.waits) {
     let done;
     while ((done = waitFor(id, r.timeout)) === null);
@@ -1314,6 +1396,13 @@ class XMLHttpRequestUpload extends XMLHttpRequestEventTarget {
 }
 expose(XMLHttpRequestUpload);
 const PROGRESS_EVERY = 50;
+const Serializer = inDocument ? XMLSerializer : null;
+const markupOf = body => {
+  if (body.contentType !== 'text/html') return new Serializer().serializeToString(body);
+  let all = '';
+  for (let n = body.firstChild; n; n = n.nextSibling) all += n.outerHTML ?? new Serializer().serializeToString(n);
+  return all;
+};
 class XMLHttpRequest extends XMLHttpRequestEventTarget {
   #start = 0; #state = 0; #method = ''; #url = ''; #headers = null; #sent = false; #type = ''; #mime = null; #timeout = 0; #credentials = false;
   #status = 0; #statusText = ''; #answer = null; #from = ''; #chunks = []; #size = 0; #text = null; #made = undefined; #failed = false;
@@ -1418,7 +1507,7 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
     if (this.#sent) throw new DOMException("Failed to execute 'send' on 'XMLHttpRequest': The object's state must be OPENED.", 'InvalidStateError');
     let given = null;
     if (body !== null && body !== undefined && this.#method !== 'GET' && this.#method !== 'HEAD') {
-      if (typeof Document !== 'undefined' && body instanceof Document) given = { bytes: encode(body.documentElement?.outerHTML ?? ''), type: 'text/html;charset=UTF-8' };
+      if (typeof Document !== 'undefined' && body instanceof Document) given = { bytes: encode(markupOf(body)), type: `${body.contentType === 'text/html' ? 'text/html' : 'application/xml'};charset=UTF-8` };
       else {
         if (isShared(body)) throw new TypeError("Failed to convert value to 'ArrayBuffer'.");
         if (isShared(body.buffer)) throw new TypeError("Failed to execute 'send' on 'XMLHttpRequest': The provided ArrayBufferView value must not be shared.");
@@ -1532,7 +1621,8 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
     if (first?.[0] === 0xff && first[1] === 0xfe) return 'utf-16le';
     if (first?.[0] === 0xef && first[1] === 0xbb && first[2] === 0xbf) return 'utf-8';
     let [type, label] = this.#kind();
-    if (!label && first && this.#type === '' && (type === 'text/xml' || type === 'application/xml' || type.endsWith('+xml'))) {
+    if (!label && first && this.#type === 'document' && type === 'text/html') label = /<meta[^>]*\scharset\s*=\s*["']?([\w.:-]+)/i.exec(decode(first.subarray(0, 1024), 'x-bytes', 0))?.[1];
+    if (!label && first && (this.#type === '' || this.#type === 'document') && (type === 'text/xml' || type === 'application/xml' || type.endsWith('+xml'))) {
       label = /^<\?xml[^>]*\sencoding\s*=\s*["']([\w.:-]+)["']/.exec(decode(first.subarray(0, 256), 'x-bytes', 0))?.[1];
     }
     return label && encodingOf(label) || 'utf-8';
@@ -1543,7 +1633,7 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
       if (this.#size < 3 && this.#state !== 4) return '';
       if (this.#chunks.length > 1 && this.#chunks[0].length < 3) this.#chunks = [join(this.#chunks)];
       this.#text = '';
-      this.#decoder = new (decodersPart().TextDecoder)(this.#encoding());
+      this.#decoder = new (decodersPart().TextDecoder)(this.#encoding(), READS_ALL);
     }
     for (const c of this.#chunks.splice(0)) this.#text += this.#decoder.decode(c, { stream: true });
     if (this.#state === 4) this.#text += this.#decoder.decode();
@@ -1555,10 +1645,17 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
   }
   get responseXML() {
     if (this.#type !== '' && this.#type !== 'document') throw new DOMException(`Failed to read the 'responseXML' property from 'XMLHttpRequest': The value is only accessible if the object's 'responseType' is '' or 'document' (was '${this.#type}').`, 'InvalidStateError');
-    return null;
+    if (this.#state !== 4 || this.#failed) return null;
+    if (this.#made === undefined) {
+      const [type] = this.#kind(), isMarkup = type === 'text/xml' || type === 'application/xml' || type.endsWith('+xml') || type === 'text/html' && this.#type === 'document';
+      // HTML is only read as a document for those who ask for one.
+      this.#made = isMarkup && inDocument && this.#size ? readDocument(this.#words(), type, this.#from) : null;
+    }
+    return this.#made;
   }
   get response() {
     if (this.#type === '' || this.#type === 'text') return this.responseText;
+    if (this.#type === 'document') return this.responseXML;
     if (this.#state !== 4 || this.#failed) return null;
     if (this.#made !== undefined) return this.#made;
     const bytes = join(this.#chunks);
@@ -1962,13 +2059,14 @@ class CustomStateSet {
 alias(CustomStateSet, Symbol.iterator, 'values');
 expose(CustomStateSet);
 
+// In the order of their bits.
 const FLAGS = ['valueMissing', 'typeMismatch', 'patternMismatch', 'tooLong', 'tooShort', 'rangeUnderflow', 'rangeOverflow', 'stepMismatch', 'badInput', 'customError'];
 class ElementInternals {
-  #element; #isField; #states; #flags = {}; #message = ''; #anchor = null;
+  #element; #isField; #states; #validity;
   constructor(key, element) {
     if (key !== secret) throw new TypeError("Failed to construct 'ElementInternals': Illegal constructor");
     this.#element = element;
-    this.#isField = !!element.constructor.formAssociated;
+    this.#isField = (about(element, 0) & 1) !== 0;
   }
   #field(what) {
     if (!this.#isField) throw new DOMException(`Failed to ${what} 'ElementInternals': The target element is not a form-associated custom element.`, 'NotSupportedError');
@@ -1982,39 +2080,25 @@ class ElementInternals {
     const all = isA(formsPart, 'FormData', value);
     giveValue(e, formsPart().entriesFor(all ? formsPart().entriesOf(value) : [['', isA(blobsPart, 'Blob', value) ? isA(blobsPart, 'File', value) ? value : new (blobsPart().File)([value], 'blob', { type: value.type }) : text(value)]]), all);
   }
-  get form() {
-    const e = this.#field("read the 'form' property from"), id = e.getAttribute('form');
-    if (id === null) return e.closest('form');
-    const other = e.isConnected ? e.getRootNode().getElementById(id) : null;
-    return other instanceof HTMLFormElement ? other : null;
+  get form() { return about(this.#field("read the 'form' property from"), 1); }
+  get labels() { return about(this.#field("read the 'labels' property from"), 2); }
+  setValidity(flags = undefined, message = undefined, anchor = undefined) {
+    const e = this.#field("execute 'setValidity' on"), what = "Failed to execute 'setValidity' on 'ElementInternals': ";
+    if (flags !== undefined && flags !== null && typeof flags !== 'object' && typeof flags !== 'function') throw new TypeError(`${what}The provided value is not of type 'ValidityStateFlags'.`);
+    let bits = 0;
+    for (const f of [...FLAGS].sort()) if (flags?.[f]) bits |= 1 << FLAGS.indexOf(f);
+    message = message === undefined ? '' : text(message);
+    if (anchor !== undefined && !(anchor instanceof HTMLElement)) throw new TypeError(`${what}parameter 3 is not of type 'HTMLElement'.`);
+    if (bits !== 0 && message === '') throw new TypeError(`${what}The second argument should not be empty if one or more flags in the first argument are true.`);
+    for (let at = anchor; at !== undefined && at !== e; at = at.parentNode ?? at.host ?? null)
+      if (!at) throw new DOMException(`${what}The provided anchor element is not a shadow-including descendant of the target element.`, 'NotFoundError');
+    about(e, 4, bits, bits === 0 ? '' : message);
   }
-  get labels() {
-    const e = this.#field("read the 'labels' property from"), id = e.id;
-    return [...e.getRootNode().querySelectorAll?.('label') ?? []].filter(l => l.hasAttribute('for') ? id && l.htmlFor === id : l.contains(e));
-  }
-  setValidity(flags = {}, message = undefined, anchor = undefined) {
-    this.#field("execute 'setValidity' on");
-    const next = {};
-    for (const f of FLAGS) if (flags[f]) next[f] = true;
-    const isBad = Object.keys(next).length > 0;
-    if (isBad && !message) throw new TypeError("Failed to execute 'setValidity' on 'ElementInternals': The second argument should not be empty if one or more flags in the first argument are true.");
-    this.#flags = next; this.#message = isBad ? text(message) : ''; this.#anchor = anchor ?? null;
-  }
-  get willValidate() { const e = this.#field("read the 'willValidate' property from"); return !e.matches(':disabled') && !e.hasAttribute('readonly') && !e.closest('datalist'); }
-  get validity() {
-    this.#field("read the 'validity' property from");
-    const v = Object.create(globalThis.ValidityState?.prototype ?? Object.prototype);
-    for (const f of FLAGS) Object.defineProperty(v, f, { value: !!this.#flags[f], enumerable: true });
-    return Object.defineProperty(v, 'valid', { value: !this.#message, enumerable: true });
-  }
-  get validationMessage() { this.#field("read the 'validationMessage' property from"); return this.#message; }
-  checkValidity() {
-    const e = this.#field("execute 'checkValidity' on");
-    if (!this.#message || !this.willValidate) return true;
-    e.dispatchEvent(new Event('invalid', { cancelable: true }));
-    return false;
-  }
-  reportValidity() { this.#field("execute 'reportValidity' on"); return this.checkValidity(); }
+  get willValidate() { return about(this.#field("read the 'willValidate' property from"), 3); }
+  get validity() { const e = this.#field("read the 'validity' property from"); return this.#validity ??= about(e, 7); }
+  get validationMessage() { return about(this.#field("read the 'validationMessage' property from"), 8); }
+  checkValidity() { return about(this.#field("execute 'checkValidity' on"), 5); }
+  reportValidity() { return about(this.#field("execute 'reportValidity' on"), 6); }
   static {
     const own = new WeakMap();
     for (const name of ['role', 'ariaAtomic', 'ariaAutoComplete', 'ariaBrailleLabel', 'ariaBrailleRoleDescription', 'ariaBusy', 'ariaChecked', 'ariaColCount', 'ariaColIndex', 'ariaColIndexText', 'ariaColSpan', 'ariaCurrent',
@@ -2032,14 +2116,30 @@ class ElementInternals {
         }, enumerable: true, configurable: true,
       });
     }
+    // TODO: the accessibility tree doesn't follow these yet.
+    for (const name of ['ActiveDescendant', 'Controls', 'DescribedBy', 'Details', 'ErrorMessage', 'FlowTo', 'LabelledBy', 'Owns']) {
+      const one = name === 'ActiveDescendant', member = `aria${name}${one ? 'Element' : 'Elements'}`;
+      const element = v => { if (!(v instanceof Element)) throw new TypeError(`Failed to set the '${member}' property on 'ElementInternals': Failed to convert value to 'Element'.`); return v; };
+      Object.defineProperty(this.prototype, member, {
+        get() { this.#element; return own.get(this)?.[member] ?? null; },
+        set(v) {
+          this.#element;
+          v = v === null || v === undefined ? null : one ? element(v) : Object.freeze(Array.from(v, element));
+          if (!own.has(this)) own.set(this, {});
+          own.get(this)[member] = v;
+        }, enumerable: true, configurable: true,
+      });
+    }
   }
 }
 expose(ElementInternals);
 const attach = e => {
   const fail = why => { throw new DOMException(`Failed to execute 'attachInternals' on 'HTMLElement': ${why}`, 'NotSupportedError'); };
   if (!(e instanceof HTMLElement)) throw new TypeError('Illegal invocation');
-  if (!e.localName.includes('-') || e.constructor === HTMLElement) fail('Unable to attach ElementInternals to non-custom elements.');
-  if (e.constructor.disabledFeatures?.includes('internals')) fail('ElementInternals is disabled by disabledFeature static field.');
+  const facts = about(e, 0);
+  if (!e.localName.includes('-')) fail(`Unable to attach ElementInternals to ${facts & 4 ? 'a customized built-in element' : 'non-custom elements'}.`);
+  if (facts & 2) fail('ElementInternals is disabled by disabledFeature static field.');
+  if (!(facts & 4)) fail('The attachInternals() function cannot be called prior to the execution of the custom element constructor.');
   if (attached.has(e)) fail('ElementInternals for the specified element was already attached.');
   attached.add(e);
   return new ElementInternals(secret, e);
@@ -2060,6 +2160,7 @@ const clone = (object, about) => {
 const homes = [
   [urlsPart, ['URL', 'URLSearchParams']],
   [codingsPart, ['TextEncoderStream', 'TextDecoderStream']],
+  [zipsPart, ['CompressionStream', 'DecompressionStream']],
   [blobsPart, ['Blob', 'File']],
   [listsPart, ['FileList', 'filesOf', 'useFiles', 'filesIn', 'holdPicture']],
   [formsPart, ['FormData', 'dataOf']],
@@ -2085,6 +2186,7 @@ return name => {
   if (name === 'isEntries') return e => e instanceof FormEntries;
   // For the Cache API and service workers.
   if (name === 'inner') return { states: bodiesPart().states, takeAll: bodiesPart().takeAll, lastOf: bodiesPart().lastOf, isHidden: bodiesPart().isHidden, wantTruth, revive: responsesPart().revive, headerList: headersPart().headerList };
+  if (name === 'files') return blobsPart();
   if (name === 'webkitURL') name = 'URL';
   for (const [have, names] of homes) if (names.includes(name)) return have()[name];
   return streams()[name];

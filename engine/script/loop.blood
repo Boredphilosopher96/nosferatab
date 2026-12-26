@@ -32,6 +32,20 @@ pub enum Turn {
     Wait { until: Option<u64> }
 }
 
+/// How long tasks wait for more input.
+priv const INPUT_PATIENCE: u64 = 1_500_000
+
+/// After a key or a button went down, Chromium runs no other task before the next frame (its feature
+/// DeferRendererTasksAfterInput), so what a page puts off meets none of the letters that are typed quickly. Here they wait for the
+/// next frame too, but no longer than the next key of a driver would take.
+pub fn hold_tasks(h: Host) needs { std.sys.Clock } {
+    let clock = std.sys.Clock.now()
+    let _ = h.realm({ mut r => if !r.time.stepped { r.held_until = r.time.read(clock) + INPUT_PATIENCE } })
+}
+
+/// The driver does something else than give input.
+pub fn release_tasks(h: Host) { let _ = h.realm({ mut r => r.held_until = 0 }) }
+
 /// Runs one task, one animation frame or one step of loading, of the page or of one of its frames and workers.
 /// Then frees what scripts let go of.
 pub fn turn(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper } {
@@ -49,6 +63,7 @@ priv fn turn_alone(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.ne
         checkpoint(h)
         result = .Ran
     }
+    tell_evals(h)
     if h.realm({ mut r => !r.missing.is_empty() }) == .Some(true) { note_missing(h) }
     if result == .Ran { end_task(h, task, "load") }
     // The parser keeps ids of open elements, also of those that a script removed.
@@ -74,6 +89,7 @@ priv fn step(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetc
         p.now_ms = at
         std.mem.take(mut p.later)
     } ?? []
+    compile_ahead(h, later)
     show_frames(h)
     let letters = h.with_web({ mut w => w.inbox.take() }) ?? []
     let motion = motion_due(h)
@@ -108,13 +124,20 @@ priv fn step(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetc
         let _ = h.realm() { mut r =>
             r.in_frame = false
             r.framed_at = r.time.read(after)
+            r.held_until = 0
         }
         h.look()
         if piece is .Some(start) { h.end_piece(.Frame, start) }
         return .Ran
     }
+    let hold = h.realm({ mut r => if r.held_until > r.time.now { Option.Some(r.held_until) } else { Option.None } })
+    if hold is .Some(.Some(until)) {
+        let at = h.realm({ mut r => if !held && next_frame(mut r, wanted, motion) is .Some(f) { std.num.min(f, until) } else { until } })
+        return .Wait { until: at }
+    }
     if run_idle(h, true) { return .Ran }
-    let job = h.realm({ mut r => r.next_job() })
+    let compiles = waits_for_compiler(h, 0)
+    let job: Option<Option<Job>> = if compiles { .None } else { h.realm({ mut r => r.next_job() }) }
     if job is .Some(.Some(j)) {
         run_job(h, j)
         return .Ran
@@ -130,6 +153,10 @@ priv fn step(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetc
     }
     // What the load didn't wait for.
     if !waits && h.page.with({ mut p => p.lay_out_owed() }) == .Some(true) { return .Ran }
+    if compiles {
+        let _ = waits_for_compiler(h, COMPILE_STEP)
+        return .Ran
+    }
     if run_idle(h, false) { return .Ran }
     motion = motion_due(h)
     let (awaited, online) = network_state(h)
@@ -336,7 +363,7 @@ priv fn run_page_task(h: Host, move task: nt.page.Task) needs { Js, nt.text.Shap
         .ImagesDue => queue_data_images(h)
         .Preload { node } => preload_module(h, node)
         .Handler { node, name } => handler_attribute_changed(h, node, name)
-        .Custom { node, what } => run_reaction(h, node, what)
+        .Custom { node, what } => run_reactions(h, [(node, what)])
         .FocusedDate { node } => check_focused_date(h, node)
         .Media { node, parent, what } => run_media(h, node, parent, what)
         .Dispatch { target, name, bubbles, cancelable } => {
@@ -350,6 +377,7 @@ priv fn run_page_task(h: Host, move task: nt.page.Task) needs { Js, nt.text.Shap
         .Interest { turn } => run_interest(h, turn)
         .Answer { news } => run_net_task(h, news)
         .Refresh => start_refresh(h)
+        .Violation { violation } => tell_violation(h, violation)
         .Animation { about } => {
             let name = h.page.with({ mut p => p.names.intern(match about.told { .Begin => "beginEvent", .End => "endEvent", .Repeat => "repeatEvent" }) })
             let _ = fire(h, .Node { node: about.node }, EVENT, name ?? nt.base.Atom.none(), Init {})
@@ -403,7 +431,8 @@ fn drop_action(a: Action) needs { Js } {
 pub fn show(h: Host) needs { std.sys.Clock, nt.text.Shaper } {
     read_clock(h)
     begin_moment(h)
-    let _ = h.page.with({ mut p => p.end_frame() })
+    // Before a page is parsed there is nothing that could start to move.
+    let _ = h.page.with({ mut p => if p.ready != .Loading { p.end_frame() } })
 }
 
 /// Like [[show]], for a command that may turn out to change nothing. The styles from before are made
@@ -427,10 +456,12 @@ pub fn finish_motion(h: Host) needs { std.sys.Clock, nt.text.Shaper } {
     let _ = h.page.with({ mut p => p.finish_motion() })
 }
 
-/// A driver sent a command, and is likely to wait for the frames that show what it did.
-pub fn expect_frames(h: Host) {
+/// A driver sent a command, and is likely to wait for the frames that show what it did. `is_input` for
+/// one of a mouse or a finger.
+pub fn expect_frames(h: Host, is_input: bool) {
+    let drags = h.page.with({ mut p => p.input.buttons != 0 || !p.input.touch.fingers.is_empty() }) == .Some(true)
     let _ = h.realm() { mut r =>
-        r.quick = QUICK_FRAMES
+        r.quick = quick_frames(drags, is_input, r.quick)
         // What input changes now can be put off again, also if the frame before it has not come yet.
         if r.check_at == .Some(0) { r.check_at = .None }
     }
@@ -477,6 +508,9 @@ priv fn run_frame(h: Host) needs { Js, nt.text.Shaper, std.sys.Clock } {
         r.now_ms()
     }
     before_frame(h)
+    // Chromium looks where the selection ends before anything moves, which brings styles up to date.
+    // So what a task changed starts to move in this frame, also with the caret in a field.
+    if picked_range(h) != NO_RANGE { let _ = h.page.with({ mut p => if p.moves() { p.settle_styles() } }) }
     begin_moment(h)
     let happened = h.page.with({ mut p => std.mem.take(mut p.styles.motion.happened) }) ?? []
     // What scripts ended or canceled themselves is older, but not than its start.
@@ -521,6 +555,7 @@ priv fn run_rejection(h: Host, move u: Uncaught) needs { Js } {
     if first && h.realm({ mut r => r.modules.is_foreign(u.exception.url) }) == .Some(true) {
         u.exception.message = "Uncaught (in promise) ${u.exception.message}"
         keep_problem(h, u.exception)
+        if own_world(h) is .Some(w) { Js.inspect_error(w, u.exception, true) }
         Js.drop_value(u.promise)
         return Js.drop_value(u.exception.value)
     }
@@ -545,7 +580,7 @@ priv fn run_rejection(h: Host, move u: Uncaught) needs { Js } {
         if first && !canceled {
             u.exception.message = "Uncaught (in promise) ${u.exception.message}"
             keep_problem(h, u.exception)
-            if about is .Some((_, world)) && world.raw != 0 { Js.inspect_error(world, u.exception) }
+            if about is .Some((_, world)) && world.raw != 0 { Js.inspect_error(world, u.exception, false) }
         }
     }
     Js.drop_value(u.promise)
@@ -570,11 +605,10 @@ pub fn settle_page(h: Host) needs { Js, nt.text.Shaper } {
     queue_slots(h)
     let tasks = h.page.with({ mut p => std.mem.take(mut p.now) }) ?? []
     // Blink runs scripts as it inserts them, and what custom elements are owed when the call ends.
-    let late: Vec<nt.page.Task> = []
-    let has_script = false
-    for t in tasks { has_script = has_script || t is .RunScript { .. } }
-    for t in move tasks { if has_script && t is .Custom { .. } { late.push(t) } else { run_page_task(h, t) } }
-    for t in move late { run_page_task(h, t) }
+    let late: Vec<(nt.base.NodeRef, nt.page.Reaction)> = []
+    for t in move tasks { if t is .Custom { node, what } { late.push((node, what)) } else { run_page_task(h, t) } }
+    run_reactions(h, late)
+    tell_barred(h)
 }
 
 // The window's functions
@@ -660,9 +694,7 @@ pub fn loop_call(c: Call, args: [Arg], text: view str) needs { Js, std.sys.Clock
         CURRENT_EVENT => {
             let found = h.realm({ mut r => r.current })
             let .Some(.Some(e)) = found else { return Js.ret_undefined() }
-            // What is inside a shadow tree stays there.
-            let hidden = e.target is .Node { node } && h.page.with({ mut p => p.doc.resolve(node) is .Some(n) && p.doc.kind(root_of(p, n)) == .ShadowRoot }) == .Some(true)
-            if e.world != c.world || hidden { Js.ret_undefined() } else { Js.ret_value(e.event) }
+            if e.world != c.world || e.is_hidden { Js.ret_undefined() } else { Js.ret_value(e.event) }
         }
         PERFORMANCE_NOW => {
             let clock = std.sys.Clock.now()
@@ -696,6 +728,7 @@ priv fn set_timer(c: Call, repeats: bool, args: [Arg], text: view str) needs { J
         let source = if first.handle != 0 && !is_a(first, .Text) { reported_text(c, first) } else { text_of(first, text) }
         // Blink sets no timer for an empty string.
         if source.is_empty() { return Js.ret_number(0.0) }
+        if c.host.page.with({ mut p => p.has_rules() && p.bars_eval() }) == .Some(true) && c.world == main_world(c.host) { return Js.ret_number(0.0) }
         action.source = .Some(source)
     }
     // The delay counts from this call, not from where its task began.

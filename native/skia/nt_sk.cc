@@ -372,13 +372,13 @@ enum Op : uint32_t {
   kImageTiles = 40, kSheet, kPlane, kBackdropLayer, kOps
 };
 // Words of each operation. The ones that end in a path or in glyphs have at least this many.
-constexpr uint32_t kWords[kOps] = {0, 0, 0, 6, 5, 13, 5, 13, 25, 5, 10, 6, 9, 17, 1, 2, 5, 6, 14, 5, 5, 6, 28, 9, 6, 11, 17, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 24, 4, 14, 17};
+constexpr uint32_t kWords[kOps] = {0, 0, 0, 6, 5, 13, 5, 13, 25, 5, 10, 6, 9, 17, 1, 2, 5, 6, 14, 5, 5, 6, 28, 9, 6, 11, 17, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 24, 8, 14, 17};
 bool opens(uint32_t op) { return op == kSave || op == kLayer || op == kFilterLayer || op == kPlane || op == kSheet || op == kBackdropLayer; }
 bool looks_below(uint32_t op) { return op == kBackdrop || op == kBackdropLayer; }
 enum Filter : uint32_t { kMatrix, kBlur, kDropShadow, kShadowOnly, kLightness, kGraph, kFilters };
 constexpr uint32_t kFilterWords[kFilters] = {20, 1, 4, 4, 0, 1};
-enum Verb : uint32_t { kMove, kLineTo, kQuad, kCubic, kClose, kRect, kRRect, kArc, kConic, kUnion, kOval, kVerbs };
-constexpr uint32_t kVerbWords[kVerbs] = {2, 2, 4, 6, 0, 4, 12, 4, 5, 1, 4};
+enum Verb : uint32_t { kMove, kLineTo, kQuad, kCubic, kClose, kRect, kRRect, kArc, kConic, kUnion, kOval, kMinus, kFrame, kGrow, kVerbs };
+constexpr uint32_t kVerbWords[kVerbs] = {2, 2, 4, 6, 0, 4, 12, 4, 5, 1, 4, 1, 4, 2};
 constexpr uint32_t kShapeSharp = 1, kShapeEvenOdd = 2, kShapeStroke = 4, kShapeGradient = 8, kShapeText = 16, kShapePattern = 32;
 constexpr SkBlendMode kBlends[] = {
     SkBlendMode::kSrcOver, SkBlendMode::kMultiply, SkBlendMode::kScreen, SkBlendMode::kOverlay, SkBlendMode::kDarken, SkBlendMode::kLighten,
@@ -408,17 +408,31 @@ bool path_is_sound(const uint8_t *p, size_t i, size_t n) {
 }
 enum Node : uint32_t {
   kFloodNode, kOffsetNode, kBlurNode, kShadowNode, kMatrixNode, kBlendNode, kCompositeNode, kArithmeticNode, kMergeNode, kTableNode, kMorphNode, kNoiseNode,
-  kDisplaceNode, kTileNode, kLinearNode, kSrgbNode, kNodes
+  kDisplaceNode, kTileNode, kLinearNode, kSrgbNode, kLightNode, kConvolveNode, kListNode, kNodes
 };
-constexpr uint32_t kNodeWords[kNodes] = {4, 2, 2, 8, 20, 1, 1, 4, 0, 256, 3, 7, 3, 4, 0, 0};
-bool graph_is_sound(const uint8_t *p, size_t i, size_t end) {
+constexpr uint32_t kNodeWords[kNodes] = {4, 2, 2, 8, 20, 1, 1, 4, 0, 256, 3, 7, 3, 4, 0, 0, 16, 8, 1};
+constexpr float kMostWeights = 1 << 16;
+// How many words follow the area of a node. More than there are, if it makes no sense.
+size_t node_words(const uint8_t *p, size_t i, size_t end) {
+  uint32_t kind = word(p, i);
+  if (kNodeWords[kind] > end - i - 7) return end;
+  if (kind == kListNode) return 1 + size_t(word(p, i + 7));
+  if (kind != kConvolveNode) return kNodeWords[kind];
+  float across = number(p, i + 7), down = number(p, i + 8);
+  return across >= 1 && down >= 1 && across <= kMostWeights && down <= kMostWeights ? 8 + size_t(across) * size_t(down) : end;
+}
+bool list_is_sound(const uint8_t *list, size_t words, bool &looks, int level = 0);
+bool graph_is_sound(const uint8_t *p, size_t i, size_t end, bool &looks, int level) {
   if (i == end) return false;
   for (uint32_t made = 0; i < end; made++) {
     if (end - i < 7) return false;
     uint32_t kind = word(p, i);
-    if (kind >= kNodes || word(p, i + 1) > made || word(p, i + 2) > made || kNodeWords[kind] > end - i - 7) return false;
+    if (kind >= kNodes || word(p, i + 1) > made || word(p, i + 2) > made) return false;
+    size_t n = node_words(p, i, end);
+    if (n > end - i - 7) return false;
+    if (kind == kListNode && !list_is_sound(p + (i + 8) * 4, n - 1, looks, level + 1)) return false;
     if (kind != kTableNode)
-      for (size_t k = i + 3; k < i + 7 + kNodeWords[kind]; k++)
+      for (size_t k = i + 3; k < i + 7 + (kind == kListNode ? 0 : n); k++)
         if (!std::isfinite(number(p, k))) return false;
     float v = kNodeWords[kind] ? number(p, i + 7) : 0;
     if (kind == kBlendNode && !(v >= 0 && v < float(std::size(kBlends)))) return false;
@@ -427,17 +441,20 @@ bool graph_is_sound(const uint8_t *p, size_t i, size_t end) {
       for (size_t k : {10, 12, 13})
         if (!(number(p, i + k) >= 0 && number(p, i + k) <= 65536)) return false;
     if (kind == kDisplaceNode && !(number(p, i + 8) >= 0 && number(p, i + 8) < 4 && number(p, i + 9) >= 0 && number(p, i + 9) < 4)) return false;
-    i += 7 + kNodeWords[kind];
+    if (kind == kConvolveNode)
+      for (size_t k : {11, 12})
+        if (!(number(p, i + k) >= 0 && number(p, i + k) < number(p, i + k - 4))) return false;
+    i += 7 + n;
   }
   return true;
 }
-bool filters_are_sound(const uint8_t *p, size_t i, size_t n) {
+bool filters_are_sound(const uint8_t *p, size_t i, size_t n, bool &looks, int level) {
   while (i < n) {
     uint32_t f = word(p, i++);
     if (f >= kFilters || kFilterWords[f] > n - i) return false;
     if (f == kGraph) {
       uint32_t inside = word(p, i);
-      if (inside > n - i - 1 || !graph_is_sound(p, i + 1, i + 1 + inside)) return false;
+      if (inside > n - i - 1 || !graph_is_sound(p, i + 1, i + 1 + inside, looks, level)) return false;
       i += inside;
     }
     i += kFilterWords[f];
@@ -448,9 +465,10 @@ constexpr int kMaxListDepth = 8;
 constexpr float kFarthest = 1 << 26;  // of a sheet, in px
 // Checks everything that drawing relies on, so that a bad list leaves no trace. Tells whether it has a
 // backdrop filter.
-bool list_is_sound(const uint8_t *list, size_t words, bool &looks, int level = 0) {
+bool list_is_sound(const uint8_t *list, size_t words, bool &looks, int level) {
   if (level > kMaxListDepth) return false;
   size_t depth = 0;
+  bool has_text_layer = false;  // which is read up to its end
   for (size_t at = 0; at < words;) {
     uint32_t head = word(list, at++), op = head & 0xff;
     size_t n = head >> 8;
@@ -458,20 +476,20 @@ bool list_is_sound(const uint8_t *list, size_t words, bool &looks, int level = 0
     const uint8_t *p = list + at * 4;
     bool open = op == kGlyphs || op == kClipInk || op == kClipPath || op == kFillPath || op == kStrokePath || op == kShadowPath || op == kShadowGlyphs ||
                 op == kGradient || op == kFilterLayer || op == kShape || looks_below(op) || op == kPlane;
-    bool has_corner = (op == kImage || op == kImageTiles) && n == kWords[op] + 2;
+    bool has_corner = ((op == kImage || op == kImageTiles) && n == kWords[op] + 2) || (op == kLayer && n == kWords[op] + 4);
     if (open ? n < kWords[op] : n != kWords[op] && !has_corner) return false;
     switch (op) {
       case kSheet:
         // !(a <= b), so that NaN is refused as well.
-        for (size_t i = 0; i < 4; i++) if (!(std::abs(number(p, i)) <= kFarthest)) return false;
+        for (size_t i = 0; i < 8; i++) if (!(std::abs(number(p, i)) <= kFarthest)) return false;
         [[fallthrough]];
       case kSave: depth++; break;
       case kPlane: if ((n - kWords[op]) % 2 || (n > kWords[op] && n < kWords[op] + 6) || !(number(p, 12) > 0)) return false; depth++; break;
       case kRestore: if (!depth--) return false; break;
-      case kLayer: if (word(p, 1) >= std::size(kBlends)) return false; depth++; break;
-      case kFilterLayer: if (word(p, 1) >= std::size(kBlends) || !filters_are_sound(p, 6, n)) return false; depth++; break;
+      case kLayer: if (word(p, 1) >= std::size(kBlends)) return false; depth++, has_text_layer |= n != kWords[op]; break;
+      case kFilterLayer: if (word(p, 1) >= std::size(kBlends) || !filters_are_sound(p, 6, n, looks, level)) return false; depth++; break;
       case kBackdropLayer: depth++; [[fallthrough]];
-      case kBackdrop: if (!filters_are_sound(p, 17, n)) return false; looks = true; break;
+      case kBackdrop: if (!filters_are_sound(p, 17, n, looks, level)) return false; looks = true; break;
       case kGradient: if ((n - kWords[op]) % 5 || word(p, 18) > 2 || word(p, 19) >> 8 >= std::size(kBlends) || word(p, 20) >= std::size(kSpaces) || word(p, 21) > 3) return false; break;
       case kShadowPath: if (word(p, 4) > 2 || !path_is_sound(p, 5, n)) return false; break;
       case kGlyphs: case kClipInk: case kShadowGlyphs: if ((n - kWords[op]) % 3) return false; break;
@@ -488,7 +506,7 @@ bool list_is_sound(const uint8_t *list, size_t words, bool &looks, int level = 0
           if (word(p, 0) & kShapeText ? n - at < 2 || (n - at) % 3 != 2 : !path_is_sound(p, at, n)) return false;
         } else if (!path_is_sound(p, at, n)) return false;
         break;
-      case kImage: if (word(p, 9) > 2) return false; break;
+      case kImage: if (word(p, 9) > 3) return false; break;
       case kImageTiles: if (word(p, 1) > 2) return false; break;
       case kFillPath: if ((word(p, 1) & ~kFillSharp) > 2) return false; [[fallthrough]];
       case kClipPath: case kStrokePath: if (!path_is_sound(p, kWords[op], n)) return false; break;
@@ -496,7 +514,7 @@ bool list_is_sound(const uint8_t *list, size_t words, bool &looks, int level = 0
     }
     at += n;
   }
-  return true;
+  return !depth || !has_text_layer;
 }
 
 SkRect rect_at(const uint8_t *p, size_t i) { return SkRect::MakeXYWH(number(p, i), number(p, i + 1), number(p, i + 2), number(p, i + 3)); }
@@ -507,8 +525,20 @@ SkRRect rrect_at(const uint8_t *p, size_t i) {
   r.setRectRadii(rect_at(p, i), radii);
   return r;
 }
+// A shape with a line along its edge, or without it. BorderShapePainter::OuterPath and InnerPath.
+SkPath grown(const SkPath &path, float by, float join) {
+  SkPaint line;
+  line.setStyle(SkPaint::kStroke_Style);
+  line.setStrokeWidth(std::abs(by) * 2);
+  if (join == 1 && !(path.getSegmentMasks() & ~SkPath::kLine_SegmentMask)) line.setStrokeMiter(1e10f);
+  if (join == 2) line.setStrokeJoin(SkPaint::kRound_Join);
+  SkPathBuilder edge;
+  if (!skpathutils::FillPathWithPaint(path, line, &edge)) return path;
+  return ::Op(path, edge.detach(), by < 0 ? kDifference_SkPathOp : kUnion_SkPathOp).value_or(path);
+}
 SkPath path_at(const uint8_t *p, size_t i, size_t n, uint32_t rule) {
   std::optional<SkPath> before;
+  SkPathOp op = kUnion_SkPathOp;
   SkPathBuilder b(rule == 1 ? SkPathFillType::kEvenOdd : rule == 2 ? SkPathFillType::kInverseWinding : SkPathFillType::kWinding);
   while (i < n) {
     uint32_t v = word(p, i++);
@@ -524,16 +554,21 @@ SkPath path_at(const uint8_t *p, size_t i, size_t n, uint32_t rule) {
       case kRect: b.addRect(rect_at(p, i), SkPathDirection::kCW, 0); break;
       case kOval: b.addOval(rect_at(p, i), SkPathDirection::kCW, 1); break;
       case kConic: b.conicTo(a[0], a[1], a[2], a[3], a[4]); break;
-      case kUnion:
-        if (before) before = ::Op(*before, b.detach(), kUnion_SkPathOp).value_or(SkPath());
+      case kGrow: b = SkPathBuilder(grown(b.detach(), number(p, i), number(p, i + 1))); break;
+      case kFrame:
+        before = ::Op(SkPath::Rect(rect_at(p, i)), before ? ::Op(*before, b.detach(), op).value_or(SkPath()) : b.detach(), kDifference_SkPathOp);
+        return before.value_or(SkPath());
+      case kUnion: case kMinus:
+        if (before) before = ::Op(*before, b.detach(), op).value_or(SkPath());
         else before = b.detach();
+        op = v == kMinus ? kDifference_SkPathOp : kUnion_SkPathOp;
         b.setFillType(number(p, i) == 1 ? SkPathFillType::kEvenOdd : SkPathFillType::kWinding);
         break;
       default: b.addRRect(rrect_at(p, i), SkPathDirection::kCW, 0); break;
     }
     i += kVerbWords[v];
   }
-  if (before) return ::Op(*before, b.detach(), kUnion_SkPathOp).value_or(SkPath());
+  if (before) return ::Op(*before, b.detach(), op).value_or(SkPath());
   return b.detach();
 }
 
@@ -944,10 +979,24 @@ float node_reach(const uint8_t *p, size_t i) {
     case kShadowNode: return std::max(v(0), v(1)) + 3 * std::max(v(2), v(3));
     case kMorphNode: return std::max(v(1), v(2));
     case kDisplaceNode: return v(0) / 2;
+    case kConvolveNode: return std::max(v(0), v(1));
     default: return 0;
   }
 }
 
+// As cc's LightingDistantPaintFilter and its like, for the values of a node.
+sk_sp<SkImageFilter> light(const float *v, const sk_sp<SkImageFilter> &in, const SkRect &crop) {
+  SkPoint3 at = {v[8], v[9], v[10]}, target = {v[11], v[12], v[13]};
+  SkColor color = SkColor4f{v[5], v[6], v[7], 1}.toSkColor();
+  if (v[0] > 0) {
+    if (v[1] < 1) return SkImageFilters::DistantLitSpecular(at, color, v[2], v[3], v[4], in, crop);
+    if (v[1] < 2) return SkImageFilters::PointLitSpecular(at, color, v[2], v[3], v[4], in, crop);
+    return SkImageFilters::SpotLitSpecular(at, target, v[14], v[15], color, v[2], v[3], v[4], in, crop);
+  }
+  if (v[1] < 1) return SkImageFilters::DistantLitDiffuse(at, color, v[2], v[3], in, crop);
+  if (v[1] < 2) return SkImageFilters::PointLitDiffuse(at, color, v[2], v[3], in, crop);
+  return SkImageFilters::SpotLitDiffuse(at, target, v[14], v[15], color, v[2], v[3], in, crop);
+}
 // As cc's render_surface_filters.cc.
 // As Blink's fe_*.cc build cc's paint filters, which are these.
 sk_sp<SkImageFilter> graph_at(const uint8_t *p, size_t i, size_t end, const sk_sp<SkImageFilter> &source, float scale, float &left) {
@@ -959,7 +1008,7 @@ sk_sp<SkImageFilter> graph_at(const uint8_t *p, size_t i, size_t end, const sk_s
     sk_sp<SkImageFilter> a = input(word(p, i + 1)), b = input(word(p, i + 2)), f;
     SkRect crop = rect_at(p, i + 3);
     float v[20] = {};
-    if (kind != kTableNode) memcpy(v, p + (i + 7) * 4, kNodeWords[kind] * 4);
+    if (kind != kTableNode && kind != kListNode) memcpy(v, p + (i + 7) * 4, kNodeWords[kind] * 4);
     switch (kind) {
       case kFloodNode: f = SkImageFilters::Shader(SkShaders::Color(SkColor4f{v[0], v[1], v[2], v[3]}, nullptr), crop); break;
       case kOffsetNode: f = SkImageFilters::Offset(v[0], v[1], a, crop); break;
@@ -993,12 +1042,25 @@ sk_sp<SkImageFilter> graph_at(const uint8_t *p, size_t i, size_t end, const sk_s
         break;
       }
       case kDisplaceNode: f = SkImageFilters::DisplacementMap(SkColorChannel(int(v[1])), SkColorChannel(int(v[2])), v[0], a, b, crop); break;
+      case kLightNode: f = light(v, a, crop); break;
+      case kConvolveNode: {
+        std::vector<float> weights(size_t(v[0]) * size_t(v[1]));
+        memcpy(weights.data(), p + (i + 15) * 4, weights.size() * 4);
+        f = SkImageFilters::MatrixConvolution({int(v[0]), int(v[1])}, weights.data(), v[2], v[3], {int(v[4]), int(v[5])}, SkTileMode(std::clamp(int(v[6]), 0, 3)), v[7] > 0, a, crop);
+        break;
+      }
+      case kListNode: {
+        SkPictureRecorder recorder;
+        play(*recorder.beginRecording(crop), p + (i + 8) * 4, word(p, i + 7));
+        f = SkImageFilters::Picture(recorder.finishRecordingAsPicture(), crop);
+        break;
+      }
       case kTileNode: f = SkImageFilters::Tile(SkRect::MakeXYWH(v[0], v[1], v[2], v[3]), crop, a); break;
       default: f = colored(kind == kLinearNode ? SkColorFilters::SRGBToLinearGamma() : SkColorFilters::LinearToSRGBGamma(), a, crop); break;
     }
     // Skia answers nothing for values that it refuses, and nothing would mean what is drawn.
     made.push_back(f ? f : SkImageFilters::Empty());
-    i += 7 + kNodeWords[kind];
+    i += 7 + node_words(p, i, end);
   }
   return made.back();
 }
@@ -1120,6 +1182,19 @@ bool near_enough(const SkCanvas &canvas, const SkRect &seen, float reach, SkRect
   return true;
 }
 
+// Where a group with text starts in Blink. The letters count with what they show outside of the box of their text.
+SkRect with_letters(const uint8_t *list, size_t words, SkRect bounds);
+SkRect bounds_with_letters(const uint8_t *p) {
+  const uint8_t *list = p + 10 * 4;
+  size_t end = 0;
+  for (size_t depth = 1; depth; end += 1 + (word(list, end) >> 8)) {
+    uint32_t op = word(list, end) & 0xff;
+    if (opens(op)) depth++;
+    else if (op == kRestore) depth--;
+  }
+  return with_letters(list, end, rect_at(p, 6));
+}
+
 void draw(SkCanvas &canvas, uint32_t op, const uint8_t *p, size_t n) {
   switch (op) {
     // Only the compositor puts a sheet on tiles. See `draw_sheet`.
@@ -1133,8 +1208,8 @@ void draw(SkCanvas &canvas, uint32_t op, const uint8_t *p, size_t n) {
       break;
     case kClipRect:
       if (word(p, 4) & 8 && canvas.getTotalMatrix().isScaleTranslate()) clip_outward(canvas, rect_at(p, 0));
-      // The plane inside knows this rectangle, and cuts itself.
-      else if (word(p, 4) & 8 && !canvas.getTotalMatrix().rectStaysRect()) break;
+      // The plane inside knows this rectangle, and cuts itself, unless the clip is one of `clip-path`.
+      else if ((word(p, 4) & 24) == 8 && !canvas.getTotalMatrix().rectStaysRect()) break;
       else canvas.clipRect(rect_at(p, 0), clip_op(word(p, 4)), word(p, 4) & 1);
       break;
     case kClipRRect:
@@ -1153,7 +1228,12 @@ void draw(SkCanvas &canvas, uint32_t op, const uint8_t *p, size_t n) {
     }
     case kStrokePath: nt_sk_draw_stroke(canvas, path_at(p, 5, n, 0), stroke_at(p, 0)); break;
     case kStrokeRect: canvas.drawRect(rect_at(p, 0), stroke(number(p, 4), word(p, 5))); break;
-    case kStrokeRRect: canvas.drawRRect(rrect_at(p, 0), stroke(number(p, 12), word(p, 13))); break;
+    case kStrokeRRect: {
+      SkPaint line = stroke(std::abs(number(p, 12)), word(p, 13));
+      line.setAntiAlias(number(p, 12) >= 0);
+      canvas.drawRRect(rrect_at(p, 0), line);
+      break;
+    }
     case kLine: canvas.drawLine(number(p, 0), number(p, 1), number(p, 2), number(p, 3), stroke_at(p, 4)); break;
     case kGlyphs: draw_glyphs(canvas, p, n); break;
     case kClipInk: clip_ink(canvas, p, n); break;
@@ -1214,7 +1294,7 @@ void draw(SkCanvas &canvas, uint32_t op, const uint8_t *p, size_t n) {
     }
     case kLayer: case kFilterLayer: {
       // The bounds tell how much to keep, not what to cut off: Skia grows them for the filters.
-      SkRect bounds = rect_at(p, 2);
+      SkRect bounds = op == kLayer && n == 10 ? bounds_with_letters(p) : rect_at(p, 2);
       SkPaint paint;
       // Skia starts the layer of a color filter elsewhere than that of an image filter, which shows in dither.
       if (op == kFilterLayer && n == 7 && word(p, 6) == kLightness) paint.setColorFilter(SkLumaColorFilter::Make());
@@ -1254,7 +1334,7 @@ class Reach {
     switch (op) {
       case kFillRect: case kFillRRect: case kFillDRRect: case kGradient: r.add(rect_at(p, 0)); break;
       case kStrokeRect: r.add(rect_at(p, 0)), r.grow(number(p, 4)); break;
-      case kStrokeRRect: r.add(rect_at(p, 0)), r.grow(number(p, 12)); break;
+      case kStrokeRRect: r.add(rect_at(p, 0)), r.grow(std::abs(number(p, 12))); break;
       case kImage: r.add(rect_at(p, 5)); break;
       case kImageTiles: r.add(rect_at(p, 2)); break;
       case kWave: r.add(rect_at(p, 0)); break;
@@ -1302,10 +1382,13 @@ class Reach {
   }
   // A curve stays between its end and control points.
   void path(const uint8_t *p, size_t i, size_t n) {
+    for (size_t k = i; k < n; k += 1 + kVerbWords[word(p, k)])
+      if (word(p, k) == kGrow) return add(path_at(p, i, n, 0).getBounds());
     while (i < n) {
       uint32_t v = word(p, i++);
-      if (v == kRect || v == kRRect || v == kOval) add(rect_at(p, i));
+      if (v == kRect || v == kRRect || v == kOval || v == kFrame) add(rect_at(p, i));
       else if (v == kUnion) add(-SK_ScalarInfinity, 0);
+      else if (v == kMinus);
       else for (size_t k = 0; k + 1 < kVerbWords[v]; k += 2) add(number(p, i + k), number(p, i + k + 1));
       i += kVerbWords[v];
     }
@@ -1502,7 +1585,7 @@ SkRect ink_of(uint32_t op, const uint8_t *p, size_t n) {
   switch (op) {
     case kFillRect: case kFillRRect: case kFillDRRect: case kGradient: case kBackdrop: case kBackdropLayer: case kWave: return rect_at(p, 0);
     case kStrokeRect: return grown(rect_at(p, 0), number(p, 4) / 2);
-    case kStrokeRRect: return grown(rect_at(p, 0), number(p, 12) / 2);
+    case kStrokeRRect: return grown(rect_at(p, 0), std::abs(number(p, 12)) / 2);
     case kImage: return rect_at(p, 5);
     case kImageTiles: return rect_at(p, 2);
     case kGlyphs: return letters(0, 5).makeOffset(number(p, 3), number(p, 4));
@@ -1527,7 +1610,7 @@ SkRect ink_of(uint32_t op, const uint8_t *p, size_t n) {
 }
 // All that a list draws on. Clear rectangles are boxes that show nothing: they count where the list draws
 // something on the same layer itself, and not only planes of their own.
-SkRect ink_of_list(const uint8_t *list, size_t words) {
+SkRect ink_of_list(const uint8_t *list, size_t words, SkRect *drawn = nullptr) {
   struct State { SkMatrix m; SkRect clip; float reach; };
   constexpr float kFar = 1e7f;
   State s{SkMatrix::I(), SkRect::MakeLTRB(-kFar, -kFar, kFar, kFar), 0};
@@ -1560,6 +1643,7 @@ SkRect ink_of_list(const uint8_t *list, size_t words) {
       draws = draws || plane == SIZE_MAX;
     }
   }
+  if (drawn) *drawn = all;
   if (draws) all.join(clear);
   return all;
 }
@@ -1720,7 +1804,8 @@ std::vector<Pane> panes_of(const uint8_t *list, size_t words) {
 void draw_plane_at(SkCanvas &canvas, const uint8_t *p, size_t n, const uint8_t *list, size_t words) {
   SkMatrix page = canvas.getTotalMatrix();
   page.postTranslate(SkIntToScalar(drawing_corner.x()), SkIntToScalar(drawing_corner.y()));
-  Plane plane{SkMatrix::Concat(page, matrix3_at(p)), {number(p, 9), number(p, 10)}, std::min(number(p, 11), 1.f), number(p, 12), (word(p, 13) & 2) != 0, (word(p, 13) & 1) != 0, {}, ink_of_list(list, words).roundOut(), {}, {}, has_text(list, words), (word(p, 13) & 4) != 0, (word(p, 13) & 8) != 0, {}};
+  SkRect drawn, all = ink_of_list(list, words, &drawn);
+  Plane plane{SkMatrix::Concat(page, matrix3_at(p)), {number(p, 9), number(p, 10)}, std::min(number(p, 11), 1.f), number(p, 12), (word(p, 13) & 2) != 0, (word(p, 13) & 1) != 0, {}, all.roundOut(), drawn.roundOut(), {}, {}, has_text(list, words), (word(p, 13) & 4) != 0, (word(p, 13) & 8) != 0, {}};
   if (!plane.to.isFinite() || plane.bounds.isEmpty()) return;
   if (plane.snaps && n > kWords[kPlane] && !page.rectStaysRect()) plane.window = SkRect::MakeLTRB(number(p, 14), number(p, 15), number(p, 18), number(p, 19));
   if (std::vector<Pane> panes = panes_of(list, words); !panes.empty()) {
@@ -1764,7 +1849,7 @@ void draw_plane_at(SkCanvas &canvas, const uint8_t *p, size_t n, const uint8_t *
 }
 
 
-bool draw_sheet(SkCanvas &canvas, const uint8_t *list, size_t words, SkRect bounds, int64_t x, int64_t y, float scale, SkIRect area);
+bool draw_sheet(SkCanvas &canvas, const uint8_t *list, size_t words, SkRect bounds, SkRect drawn, int64_t x, int64_t y, float scale, SkIRect area);
 
 // A canvas as large as the frame, of which only the part in `out` has memory: for clips, which Skia rounds
 // differently when the edge of the canvas cuts them. Whatever draws here has to clip to that part last.
@@ -1876,7 +1961,7 @@ bool draw_part(const uint8_t *list, size_t words, const SkPixmap &out, int64_t x
       end = std::min(end, words);
       SkCanvas *whole = framed->get();
       SkIPoint corner = whole ? drawing_frame.topLeft() : area.topLeft();
-      if (!draw_sheet(whole ? *whole : *canvas, list + after(i) * 4, end - after(i), rect_at(p, 0), corner.x(), corner.y(), to.getScaleX(), area)) return leave(false);
+      if (!draw_sheet(whole ? *whole : *canvas, list + after(i) * 4, end - after(i), rect_at(p, 0), rect_at(p, 4), corner.x(), corner.y(), to.getScaleX(), area)) return leave(false);
       i = end;
       if (i == words) break;
       continue;
@@ -2054,7 +2139,7 @@ bool is_only_canvas(const uint8_t *list, size_t words) {
   return shown == 1;
 }
 
-bool draw_sheet(SkCanvas &canvas, const uint8_t *list, size_t words, SkRect bounds, int64_t x, int64_t y, float scale, SkIRect area) {
+bool draw_sheet(SkCanvas &canvas, const uint8_t *list, size_t words, SkRect bounds, SkRect drawn, int64_t x, int64_t y, float scale, SkIRect area) {
   if (is_only_canvas(list, words)) {
     SkAutoCanvasRestore restore(&canvas, true);
     SkMatrix m = canvas.getTotalMatrix();
@@ -2065,13 +2150,20 @@ bool draw_sheet(SkCanvas &canvas, const uint8_t *list, size_t words, SkRect boun
     return true;
   }
   auto px = [](double v) { return int64_t(std::clamp(v, -double(1 << 30), double(1 << 30))); };
-  bounds = with_letters(list, words, bounds);
+  SkRect all = with_letters(list, words, bounds);
+  if (all != bounds) bounds = all, drawn.join(all);
   int64_t left = px(std::floor(double(bounds.fLeft) * scale)), top = px(std::floor(double(bounds.fTop) * scale));
   int64_t w = px(std::ceil(double(bounds.fRight) * scale)) - left, h = px(std::ceil(double(bounds.fBottom) * scale)) - top;
   SkAutoCanvasRestore restore(&canvas, true);
   canvas.resetMatrix();
   canvas.clipIRect(area.makeOffset(int32_t(-x), int32_t(-y)));
   SkIRect shown = canvas.getDeviceClipBounds();
+  // PictureLayerTiling::ComputeTilingRect: tiles cover what is drawn, from a multiple of 128 px.
+  if (drawn.isEmpty() || !drawn.intersect(bounds)) return true;
+  int64_t from_x = std::max<int64_t>(px(std::floor(double(drawn.fLeft) * scale)) - left, 0) / 128 * 128, from_y = std::max<int64_t>(px(std::floor(double(drawn.fTop) * scale)) - top, 0) / 128 * 128;
+  int64_t to_x = px(std::ceil(double(drawn.fRight) * scale)) - left, to_y = px(std::ceil(double(drawn.fBottom) * scale)) - top;
+  w = (to_x + 128 > w ? w : to_x) - from_x, h = (to_y + 128 > h ? h : to_y) - from_y;
+  left += from_x, top += from_y;
   int64_t l = std::max<int64_t>(shown.fLeft + x - left, 0), r = std::min<int64_t>(shown.fRight + x - left, w);
   int64_t t = std::max<int64_t>(shown.fTop + y - top, 0), b = std::min<int64_t>(shown.fBottom + y - top, h);
   if (l >= r || t >= b) return true;
@@ -2109,7 +2201,7 @@ struct Work {
           uint32_t f = word(p, i++);
           if (f == kGraph) {
             size_t end = i + 1 + word(p, i);
-            for (i++; i < end; i += 7 + kNodeWords[word(p, i)]) {
+            for (i++; i < end; i += 7 + node_words(p, i, end)) {
               float looks_by = std::min(node_reach(p, i) * scale, 3 * kWidestSigma);
               reach += std::min(looks_by, left);
               left = std::max(left - looks_by, 0.f);
@@ -2248,7 +2340,7 @@ void prepare(const uint8_t *list, size_t words, const nt_sk_tile &t) {
         break;
       case kSave: case kRestore: case kTransform: case kClipRect: case kClipRRect: case kTransform3d: draw(canvas, head & 0xff, p, head >> 8); break;
       case kPlane: {
-        Plane plane{SkMatrix::Concat(canvas.getTotalMatrix(), matrix3_at(p)), {number(p, 9), number(p, 10)}, 1, number(p, 12), false, false, {}, SkIRect::MakeWH(1, 1), {}, {}, false, (word(p, 13) & 4) != 0, false, {}};
+        Plane plane{SkMatrix::Concat(canvas.getTotalMatrix(), matrix3_at(p)), {number(p, 9), number(p, 10)}, 1, number(p, 12), false, false, {}, SkIRect::MakeWH(1, 1), SkIRect::MakeWH(1, 1), {}, {}, false, (word(p, 13) & 4) != 0, false, {}};
         SkVector by = plane_scale(plane);
         canvas.save();
         canvas.setMatrix(SkMatrix::Scale(by.x(), by.y()));

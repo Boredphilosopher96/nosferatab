@@ -28,7 +28,6 @@ priv fn is_absolute(v: nt.css.Value, depth: u32) -> bool {
 /// The style for `s.engine.key`, made from the one for row `before` of the keys. `None` when more differs
 /// than such values. Everything else that a style depends on is in its key.
 fn Styles.with_new_values(mut s: Styles, who: Who, before: u32) -> Option<nt.base.StyleId> needs { nt.text.Shaper } {
-    if who.pseudo != .None || who.svg != .None || part_appearance(who.tag) is .Some(_) { return .None }
     let new = s.engine.key
     let old = s.engine.seen.row(before)
     if new.len() != old.len() { return .None }
@@ -43,24 +42,47 @@ fn Styles.with_new_values(mut s: Styles, who: Who, before: u32) -> Option<nt.bas
         at = source
     }
     if at == 0 { return .None }
-    let was = s.engine.answers[before.to_u64()]
-    if was == HIDDEN || s.style(was).anchored != 0 { return .None }
     let a = s.engine.blocks[old[at].to_u64()]
     let b = s.engine.blocks[new[at].to_u64()]
+    // Its values are not those that the last style was made from.
+    if !a.owner.is_none() && (!a.changed.is_empty() || a.made != s.name_of(before)) { return .None }
     if a.items.len() != b.items.len() { return .None }
     let changed: Vec<u32> = []
     for i in 0..a.items.len() {
         let x = a.items[i]
         let y = b.items[i]
         if x.prop != y.prop || x.important != y.important { return .None }
+        if x.set is .Custom { .. } && x.set == y.set { continue }
         let (.Value(from), .Value(to)) = (x.set, y.set) else { return .None }
         if a.values[from.to_u64()].value == b.values[to.to_u64()].value { continue }
-        if x.important || !may_change_alone(x.prop) || !is_absolute(b.values[to.to_u64()].value, DEPTH) || !is_absolute(a.values[from.to_u64()].value, DEPTH) { return .None }
+        if !is_plain_change(x, a.values[from.to_u64()].value, b.values[to.to_u64()].value) { return .None }
         changed.push(i.to_u32())
     }
+    s.with_items(who, s.engine.answers[before.to_u64()], new[at].to_u64(), changed)
+}
+
+/// Whether a declaration can get the value `to` in place of `from` without a say about anything else.
+priv fn is_plain_change(x: Item, from: nt.css.Value, to: nt.css.Value) -> bool {
+    !x.important && may_change_alone(x.prop) && is_absolute(to, DEPTH) && is_absolute(from, DEPTH)
+}
+
+/// The same for the style of row `row`, which `block` has made and has new values since. Its key is still `row`'s.
+fn Styles.with_changed(mut s: Styles, who: Who, row: u32, block: u64) -> Option<nt.base.StyleId> needs { nt.text.Shaper } {
+    if s.engine.blocks[block].made == 0 || s.engine.blocks[block].made != s.name_of(row) { return .None }
+    let changed = std.mem.take(mut s.engine.blocks[block].changed)
+    let id = s.with_items(who, s.engine.answers[row.to_u64()], block, changed)
+    // Its room is used again.
+    s.engine.blocks[block].changed = move changed
+    id
+}
+
+/// The style `was` with the values that some items of the `style` attribute have.
+priv fn Styles.with_items(mut s: Styles, who: Who, was: nt.base.StyleId, block: u64, changed: [u32]) -> Option<nt.base.StyleId> needs { nt.text.Shaper } {
+    if who.pseudo != .None || who.svg != .None || part_appearance(who.tag) is .Some(_) { return .None }
+    if was == HIDDEN || s.style(was).anchored != 0 { return .None }
     let mode = s.writing_mode(was)
     let rtl = s.text_of(was).rtl
-    for i in changed { if !s.engine.inline_wins(b.items[i.to_u64()].prop, i.to_u64(), new[at], mode, rtl) { return .None } }
+    for i in changed { if !s.engine.inline_wins(s.engine.blocks[block].items[i.to_u64()].prop, i.to_u64(), block.to_u32(), mode, rtl) { return .None } }
     let row = s.style(was)
     let c = Computed {
         box: s.box_of(was).to_owned(), surround: s.surround_of(was).to_owned(), border: BorderGroup.initial(), flex: FlexGroup.initial()
@@ -70,11 +92,11 @@ fn Styles.with_new_values(mut s: Styles, who: Who, before: u32) -> Option<nt.bas
     let had_exact = false
     let env = s.engine.env
     for i in changed {
-        let item = s.engine.blocks[s.engine.key[at].to_u64()].items[i.to_u64()]
+        let item = s.engine.blocks[block].items[i.to_u64()]
         let .Value(value) = item.set else { return .None }
         had_exact = had_exact || c.rare.get(item.prop.raw).is_some()
         c.touched = 0
-        let _fits = apply(mut c, item.prop, s.engine.blocks[s.engine.key[at].to_u64()].values[value.to_u64()].value, env, mut s.calcs)
+        let _fits = apply(mut c, item.prop, s.engine.blocks[block].values[value.to_u64()].value, env, mut s.calcs)
         had_exact = had_exact || has(c.touched, .Rare)
         match item.prop.group() {
             .Box => { row.box = s.add_box(c.box.clone()) }
@@ -100,3 +122,47 @@ priv fn Engine.inline_wins(e: Engine, prop: nt.css.PropId, i: u64, block: u32, m
     }
     true
 }
+
+/// How many declarations a script must have set on an element before it gets a block of its own. Fewer are
+/// found among those of equal elements for less than a new value costs.
+priv const OWN_FROM: u64 = 8
+
+/// The block for the declarations that a script has set on `n`, whose last one was `before`. An element
+/// with many of which only values change that can go onto the last style gets a block of its own, where
+/// they are put down: to look for an equal one takes a hash and a copy of all. [[Engine.is_ahead]] tells
+/// what the number of the block then can't.
+fn Engine.own_block(mut e: Engine, n: nt.base.NodeId, before: u32, all: [Property]) -> u32 {
+    let at = before.to_u64()
+    if all.len() < OWN_FROM || at == 0 || at >= e.blocks.len() || !e.blocks[at].is_set || e.blocks[at].items.len() != all.len() { return e.set_block(all) }
+    let is_own = e.blocks[at].owner == n
+    if !is_own && !e.blocks[at].owner.is_none() { return e.set_block(all) }
+    let differs = false
+    for i in 0..all.len() {
+        let x = e.blocks[at].items[i]
+        let d = all[i]
+        if x.decl.to_u64() != i || x.prop != d.prop || x.important != d.important { return e.set_block(all) }
+        match x.set {
+            .Value(row) => {
+                if d.is_text { return e.set_block(all) }
+                if e.blocks[at].values[row.to_u64()].value == d.value { continue }
+                if has_url(d.value) && e.blocks[at].values[row.to_u64()].value == with_base(d.value, e.base) { continue }
+                if !is_plain_change(x, e.blocks[at].values[row.to_u64()].value, d.value) { return e.set_block(all) }
+                differs = true
+                if !is_own { continue }
+                e.blocks[at].values[row.to_u64()].value = d.value.clone()
+                if !e.blocks[at].changed.contains(i.to_u32()) { e.blocks[at].changed.push(i.to_u32()) }
+            }
+            .Custom { name, text, substitutes } => {
+                if !d.is_text || name != d.own_name || substitutes != d.substitutes || e.texts.row(text) != d.text() { return e.set_block(all) }
+            }
+            .Pending { .. } => { return e.set_block(all) }
+        }
+    }
+    if is_own || !differs { return before }
+    let b = e.block_of(all)
+    b.owner = n
+    e.push_block(move b)
+}
+
+/// Whether an element's own block has values that are in no style yet.
+fn Engine.is_ahead(e: Engine, block: u32) -> bool { !e.blocks[block.to_u64()].changed.is_empty() }

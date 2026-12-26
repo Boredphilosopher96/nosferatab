@@ -1,0 +1,224 @@
+// Compiles scripts on other threads while the page waits for the rest of its files.
+#include <pthread.h>
+#include <unistd.h>
+
+#include <condition_variable>
+#include <mutex>
+
+#include "nt_v8_internal.h"
+
+// `StreamedSource(std::unique_ptr<FlexibleExternalSourceStream>)`. V8's C++ library passes a unique_ptr
+// like the pointer in it.
+void nt_streamed_source(void *self, v8::ScriptCompiler::FlexibleExternalSourceStream *stream)
+    NT_SYMBOL("_ZN2v814ScriptCompiler14StreamedSourceC1ENSt4__Cr10unique_ptrINS0_28FlexibleExternalSourceStreamENS2_14default_deleteIS4_EEEE");
+// The languages that `Intl` knows for numbers and for dates. V8 finds out once, which takes 10 to 20 ms, and
+// whoever comes meanwhile waits for it.
+const void *nt_number_locales() NT_SYMBOL("_ZN2v88internal14JSNumberFormat19GetAvailableLocalesEv");
+const void *nt_date_locales() NT_SYMBOL("_ZN2v88internal16JSDateTimeFormat19GetAvailableLocalesEv");
+
+namespace {
+using Compiler = v8::ScriptCompiler;
+
+// The text of one script in one piece.
+class Text final : public Compiler::FlexibleExternalSourceStream {
+ public:
+  explicit Text(const std::string &utf8) : from_(utf8) {}
+  Chunk GetNextChunk() override {
+    using Encoding = Compiler::FlexibleExternalSourceStream::ChunkEncoding;
+    if (given_) return Chunk(nullptr, length_, 0, Encoding::kOneByte);
+    given_ = true;
+    if (std::all_of(from_.begin(), from_.end(), [](char c) { return !(c & 0x80); })) {
+      length_ = from_.size();
+      return Chunk(reinterpret_cast<const uint8_t *>(from_.data()), 0, length_, Encoding::kOneByte);
+    }
+    widen();
+    length_ = wide_.size();
+    return Chunk(reinterpret_cast<const uint8_t *>(wide_.data()), 0, length_, Encoding::kTwoByte);
+  }
+
+ private:
+  // The engine's texts are always well-formed.
+  void widen() {
+    wide_.reserve(from_.size());
+    auto *s = reinterpret_cast<const uint8_t *>(from_.data()), *end = s + from_.size();
+    while (s < end) {
+      uint32_t c = *s++;
+      int more = c < 0x80 ? 0 : c < 0xe0 ? 1 : c < 0xf0 ? 2 : 3;
+      if (more) c &= 0x3f >> more;
+      while (more-- && s < end) c = c << 6 | (*s++ & 0x3f);
+      if (c >= 0x10000) {
+        wide_.push_back(uint16_t(0xd7c0 + (c >> 10)));
+        c = 0xdc00 | (c & 0x3ff);
+      }
+      wide_.push_back(uint16_t(c));
+    }
+  }
+  const std::string &from_;
+  std::vector<uint16_t> wide_;
+  size_t length_ = 0;
+  bool given_ = false;
+};
+}  // namespace
+
+struct Ahead {
+  enum State { kQueued = 1, kRunning, kDone };  // as nt_v8_is_ahead tells
+  uint64_t id;
+  bool module;
+  std::string text;
+  alignas(Compiler::StreamedSource) unsigned char room[sizeof(Compiler::StreamedSource)];
+  Compiler::ScriptStreamingTask *task = nullptr;
+  State state = kQueued;  // guarded by the queue's lock
+
+  Compiler::StreamedSource *source() { return reinterpret_cast<Compiler::StreamedSource *>(room); }
+  Ahead(v8::Isolate *iso, uint64_t i, bool m, std::string_view t) : id(i), module(m), text(t) {
+    nt_streamed_source(room, new Text(text));
+    task = Compiler::StartStreaming(iso, source(), m ? v8::ScriptType::kModule : v8::ScriptType::kClassic, Compiler::kNoCompileOptions, nullptr, nullptr);
+  }
+  ~Ahead() {
+    delete task;
+    source()->~StreamedSource();
+  }
+  Ahead(const Ahead &) = delete;
+};
+
+namespace {
+// For all runtimes. The threads end when nothing is left to do.
+struct Queue {
+  std::mutex lock;
+  std::condition_variable done;
+  std::deque<Ahead *> jobs;
+  bool numbers = false, dates = false;  // a script will want them
+  bool had_numbers = false, had_dates = false;
+  int threads = 0;
+};
+int most_threads() {
+  static const int n = int(std::min(sysconf(_SC_NPROCESSORS_ONLN) - 1, 6L));
+  return n;
+}
+Queue &queue() {
+  static Queue *q = new Queue;
+  return *q;
+}
+bool start_thread();
+// Has another thread get ready for what the script names, while this one compiles.
+void look_for_locales(Queue &q, const std::string &text) {
+  bool numbers = text.find("NumberFormat") != text.npos || text.find("toLocaleString") != text.npos;
+  bool dates = text.find("DateTimeFormat") != text.npos || text.find("toLocaleDateString") != text.npos;
+  std::lock_guard<std::mutex> hold(q.lock);
+  q.numbers |= numbers && !std::exchange(q.had_numbers, q.had_numbers || numbers);
+  q.dates |= dates && !std::exchange(q.had_dates, q.had_dates || dates);
+  if ((q.numbers || q.dates) && q.threads < most_threads() && start_thread()) q.threads++;
+}
+void *work(void *) {
+  Queue &q = queue();
+  std::unique_lock<std::mutex> hold(q.lock);
+  while (!q.jobs.empty() || q.numbers || q.dates) {
+    if (q.jobs.empty()) {
+      auto find = std::exchange(q.numbers, false) ? nt_number_locales : nt_date_locales;
+      if (find == nt_date_locales) q.dates = false;
+      hold.unlock();
+      find();
+      hold.lock();
+      continue;
+    }
+    Ahead *a = q.jobs.front();
+    q.jobs.pop_front();
+    a->state = Ahead::kRunning;
+    hold.unlock();
+    look_for_locales(q, a->text);
+    a->task->Run();
+    hold.lock();
+    a->state = Ahead::kDone;
+    q.done.notify_all();
+  }
+  q.threads--;
+  return nullptr;
+}
+// The parser recurses, and V8 thinks that it has 1 MB for that. A Mac gives threads half as much.
+bool start_thread() {
+  pthread_attr_t how;
+  pthread_attr_init(&how);
+  pthread_attr_setstacksize(&how, 4 << 20);
+  pthread_attr_setdetachstate(&how, PTHREAD_CREATE_DETACHED);
+#ifdef __APPLE__
+  pthread_attr_set_qos_class_np(&how, QOS_CLASS_USER_INITIATED, 0);
+#endif
+  pthread_t t;
+  bool ok = !pthread_create(&t, &how, work, nullptr);
+  pthread_attr_destroy(&how);
+  return ok;
+}
+// Whether nobody runs it, now or later.
+bool withdraw(Ahead *a) {
+  Queue &q = queue();
+  std::lock_guard<std::mutex> hold(q.lock);
+  if (a->state == Ahead::kRunning) return false;
+  q.jobs.erase(std::remove(q.jobs.begin(), q.jobs.end(), a), q.jobs.end());
+  return true;
+}
+constexpr size_t kMostText = 32 << 20;
+}  // namespace
+
+void nt_ahead_forget(nt_v8_rt *rt) {
+  std::erase_if(rt->ahead, [](Ahead *a) { return withdraw(a) && (delete a, true); });
+}
+void nt_ahead_end(nt_v8_rt *rt) {
+  if (rt->ahead.empty()) return;
+  Enter e(rt);
+  nt_ahead_forget(rt);
+  while (!rt->ahead.empty()) {
+    // A thread that needs a collection waits until this one has done it.
+    nt_v8_run_task(rt);
+    Queue &q = queue();
+    {
+      std::unique_lock<std::mutex> hold(q.lock);
+      q.done.wait_for(hold, std::chrono::milliseconds(1));
+    }
+    nt_ahead_forget(rt);
+  }
+}
+bool nt_ahead_take(nt_v8_rt *rt, std::string_view text, bool module, const std::function<void(v8::ScriptCompiler::StreamedSource *)> &use) {
+  auto i = std::find_if(rt->ahead.begin(), rt->ahead.end(), [&](Ahead *a) { return a->module == module && a->text == text; });
+  // This thread must not wait for one that still works, since that one may wait for a collection here.
+  if (i == rt->ahead.end()) return false;
+  Ahead *a = *i;
+  if (!withdraw(a)) return false;
+  rt->ahead.erase(i);
+  bool is_done = a->state == Ahead::kDone;
+  if (is_done) use(a->source());
+  delete a;
+  return is_done;
+}
+
+extern "C" {
+void nt_v8_ahead(nt_v8_rt *rt, uint64_t id, const uint8_t *text, size_t len, const uint8_t *url, size_t url_len, int32_t module) {
+  // Scripts with bytecode from an earlier run don't need it, and a recording wants to know what ran.
+  if (most_threads() < 1 || len < NT_V8_LONG_SCRIPT || nt_recording() || nt_v8_code_wanted(rt, len, url, url_len, 1, module)) return;
+  std::string_view from(reinterpret_cast<const char *>(url), url_len);
+  for (const Known &k : rt->known)
+    if (k.script.IsEmpty() == bool(module) && k.url == from) return;
+  Enter e(rt);
+  // What nobody came for.
+  size_t all = len;
+  for (Ahead *a : rt->ahead) all += a->text.size();
+  if (all > kMostText) nt_ahead_forget(rt);
+  auto *a = new Ahead(rt->iso, id, module, {reinterpret_cast<const char *>(text), len});
+  if (!a->task) { delete a; return; }
+  rt->ahead.push_back(a);
+  Queue &q = queue();
+  std::lock_guard<std::mutex> hold(q.lock);
+  // The longest first, or the others would all be done and wait for it.
+  q.jobs.insert(std::find_if(q.jobs.begin(), q.jobs.end(), [&](Ahead *b) { return b->text.size() < len; }), a);
+  if (q.threads < most_threads() && start_thread()) q.threads++;
+}
+int32_t nt_v8_is_ahead(nt_v8_rt *rt, uint64_t id, uint32_t wait_us) {
+  for (Ahead *a : rt->ahead) {
+    if (a->id != id) continue;
+    Queue &q = queue();
+    std::unique_lock<std::mutex> hold(q.lock);
+    if (wait_us && a->state == Ahead::kRunning) q.done.wait_for(hold, std::chrono::microseconds(wait_us));
+    return a->state;
+  }
+  return 0;
+}
+}

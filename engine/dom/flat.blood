@@ -10,6 +10,9 @@ namespace nt.dom
 /// A slot and the children of its host that it shows. Without any, it shows its own children.
 priv struct SlotRow { slot: nt.base.NodeRef, host: nt.base.NodeRef, name: str, nodes: Vec<nt.base.NodeId> }
 
+/// What a script gave a slot with `slot.assign()`, whether or not the nodes are in place for it.
+priv struct ManualRow { slot: nt.base.NodeRef, nodes: Vec<nt.base.NodeRef> }
+
 @derive(Copy)
 priv struct SlotPlace { row: u32, index: u32 }
 
@@ -22,12 +25,20 @@ pub struct Slots {
     fillings: std.Map<u32, u32>
     /// Something changed that can move a child to another slot.
     stale: bool
+    /// Slots to tell about a change that comparing the assignments can miss: one undone since, or one of what
+    /// an empty slot shows instead.
+    signals: Vec<nt.base.NodeRef>
+    /// The shadow trees whose slots may show other nodes, in the order of the changes. Not all of them.
+    touched: Vec<nt.base.NodeId>
+    manual: Vec<ManualRow>
+    /// By node, the slot whose row in `manual` it is in.
+    manual_of: std.Map<u32, nt.base.NodeRef>
 }
 priv fn no_slot() -> SlotRow {
     let none = nt.base.NodeRef { node: nt.base.NodeId.none(), generation: 0 }
     SlotRow { slot: none, host: none, name: "", nodes: [] }
 }
-pub fn Slots.new() -> Slots { Slots { roots: [], rows: [no_slot()], places: std.Map.new(), fillings: std.Map.new(), stale: false } }
+pub fn Slots.new() -> Slots { Slots { roots: [], rows: [no_slot()], places: std.Map.new(), fillings: std.Map.new(), stale: false, signals: [], touched: [], manual: [], manual_of: std.Map.new() } }
 
 /// What [[Doc.assign_slots]] changed.
 pub struct Reassigned {
@@ -38,11 +49,192 @@ pub struct Reassigned {
 }
 
 /// Notes that `child` is about to come to `parent`, or to leave it.
-priv fn touch_slots(mut d: Doc, parent: nt.base.NodeId, child: nt.base.NodeId) {
-    if d.slots.stale || d.slots.roots.is_empty() { return }
+@inline priv fn touch_slots(mut d: Doc, parent: nt.base.NodeId, child: nt.base.NodeId, leaves: bool) {
+    if !d.slots.roots.is_empty() { touch_known(mut d, parent, child, leaves) }
+}
+
+priv fn touch_known(mut d: Doc, parent: nt.base.NodeId, child: nt.base.NodeId, leaves: bool) {
     let c = d.nodes[child.at()]
+    let up = d.nodes[parent.at()]
+    if leaves { signal_leaving(mut d, parent, child) } else { note_coming(mut d, parent, child) }
+    if is_slot(up) && up.flags & FILLED == 0 && d.nodes[top_of(d, parent).at()].kind == .ShadowRoot { signal(mut d, parent) }
+    if d.slots.stale { return }
     // Slots that come in a larger tree are found by the next assignment, so any subtree counts.
     if !c.first.is_none() || c.kind == .Element && c.name == nt.base.names.SLOT || !d.shadow(parent).is_none() { d.slots.stale = true }
+}
+
+priv fn is_slot(n: Node) -> bool { n.kind == .Element && n.name == nt.base.names.SLOT && n.ns == .Html }
+
+priv fn top_of(d: Doc, n: nt.base.NodeId) -> nt.base.NodeId {
+    let at = n
+    while !d.nodes[at.at()].parent.is_none() { at = d.nodes[at.at()].parent }
+    at
+}
+
+priv fn signal(mut d: Doc, slot: nt.base.NodeId) {
+    let r = d.handle(slot)
+    let len = d.slots.signals.len()
+    if len == 0 || d.slots.signals[len - 1] != r { d.slots.signals.push(r) }
+}
+
+/// Notes the trees where slots may get nodes, and tells slots that lose those they just got to a new one.
+priv fn note_coming(mut d: Doc, parent: nt.base.NodeId, child: nt.base.NodeId) {
+    let shadow = d.shadow(parent)
+    if !shadow.is_none() {
+        touch_tree(mut d, shadow)
+        return
+    }
+    let c = d.nodes[child.at()]
+    if c.kind != .Element || c.first.is_none() && !is_slot(c) { return }
+    let root = top_of(d, parent)
+    if d.nodes[root.at()].kind != .ShadowRoot { return }
+    let host = d.host(root)
+    if d.nodes[host.at()].first.is_none() { return }
+    let has_slots = false
+    let at = child
+    while !at.is_none() {
+        if is_slot(d.nodes[at.at()]) {
+            has_slots = true
+            if d.slots.stale { signal_rival(mut d, root, host, at) }
+        }
+        at = d.next_in(at, child)
+    }
+    if has_slots { touch_tree(mut d, root) }
+}
+
+priv fn touch_tree(mut d: Doc, root: nt.base.NodeId) {
+    let len = d.slots.touched.len()
+    if len == 0 || d.slots.touched[len - 1] != root { d.slots.touched.push(root) }
+}
+
+/// `slot` comes to a tree where another of its name may have got nodes since the last assignment.
+priv fn signal_rival(mut d: Doc, root: nt.base.NodeId, host: nt.base.NodeId, slot: nt.base.NodeId) {
+    if d.nodes[root.at()].flags & SHADOW_MANUAL_SLOTS != 0 { return }
+    let at = d.nodes[root.at()].first
+    while !at.is_none() {
+        let n = d.nodes[at.at()]
+        if is_slot(n) && (d.attr(at, nt.base.names.NAME) ?? "") == (d.attr(slot, nt.base.names.NAME) ?? "") {
+            if n.flags & FILLED == 0 && gets_any(d, root, host, at) { signal(mut d, at) }
+            return
+        }
+        at = d.next_in(at, root)
+    }
+}
+
+priv fn gets_any(d: Doc, root: nt.base.NodeId, host: nt.base.NodeId, slot: nt.base.NodeId) -> bool {
+    let at = d.nodes[host.at()].first
+    while !at.is_none() {
+        if takes(d, root, slot, at) { return true }
+        at = d.nodes[at.at()].next
+    }
+    false
+}
+
+/// Before `slot` changes on a child of a host, or `name` on a slot: those that show nodes by it lose them.
+priv fn touch_slot_name(mut d: Doc, n: nt.base.NodeId, name: nt.base.Atom) {
+    if d.slots.roots.is_empty() || name != nt.base.names.SLOT && name != nt.base.names.NAME { return }
+    let node = d.nodes[n.at()]
+    if name == nt.base.names.SLOT {
+        if node.parent.is_none() { return }
+        let shadow = d.shadow(node.parent)
+        if shadow.is_none() { return }
+        signal_child(mut d, node.parent, n)
+        touch_tree(mut d, shadow)
+    } else if is_slot(node) {
+        let root = top_of(d, n)
+        if d.nodes[root.at()].kind != .ShadowRoot { return }
+        if node.flags & FILLED != 0 || d.slots.stale && gets_any(d, root, d.host(root), n) { signal(mut d, n) }
+        touch_tree(mut d, root)
+    }
+}
+
+/// Tells the slot that shows `child`, also if it got it since the last assignment.
+priv fn signal_child(mut d: Doc, parent: nt.base.NodeId, child: nt.base.NodeId) {
+    let c = d.nodes[child.at()]
+    if c.flags & SLOTTED != 0 {
+        let slot = d.assigned_slot(child)
+        if !slot.is_none() { signal(mut d, slot) }
+    } else if d.slots.stale && (c.kind == .Element || c.kind == .Text) && !d.shadow(parent).is_none() {
+        let root = d.shadow(parent)
+        let at = d.nodes[root.at()].first
+        while !at.is_none() {
+            if is_slot(d.nodes[at.at()]) && takes(d, root, at, child) {
+                signal(mut d, at)
+                break
+            }
+            at = d.next_in(at, root)
+        }
+    }
+}
+
+/// Tells the slots that lose nodes because `child` leaves.
+priv fn signal_leaving(mut d: Doc, parent: nt.base.NodeId, child: nt.base.NodeId) {
+    signal_child(mut d, parent, child)
+    let c = d.nodes[child.at()]
+    if c.kind != .Element || c.first.is_none() && !is_slot(c) { return }
+    let root = top_of(d, parent)
+    if d.nodes[root.at()].kind != .ShadowRoot { return }
+    let host = d.host(root)
+    let at = child
+    while !at.is_none() {
+        let n = d.nodes[at.at()]
+        if is_slot(n) {
+            if n.flags & FILLED != 0 || d.slots.stale && gets_any(d, root, host, at) { signal(mut d, at) }
+        }
+        at = d.next_in(at, child)
+    }
+}
+
+/// Whether `slot` asks for this child of the host. Another slot of its name may still come first.
+priv fn takes(d: Doc, root: nt.base.NodeId, slot: nt.base.NodeId, child: nt.base.NodeId) -> bool {
+    let n = d.nodes[child.at()]
+    if d.nodes[root.at()].flags & SHADOW_MANUAL_SLOTS != 0 { return d.manual_slot(child) == slot }
+    if n.kind != .Element && n.kind != .Text { return false }
+    let wanted: view str = if n.kind == .Element { d.attr(child, nt.base.names.SLOT) ?? "" } else { "" }
+    (d.attr(slot, nt.base.names.NAME) ?? "") == wanted
+}
+
+/// The slot that a script gave this node to, wherever the two are now.
+priv fn Doc.manual_slot(d: Doc, n: nt.base.NodeId) -> nt.base.NodeId {
+    let .Some(slot) = d.slots.manual_of.lookup(n.raw) else { return nt.base.NodeId.none() }
+    for r in d.slots.manual {
+        if r.slot != slot { continue }
+        if !r.nodes.contains(d.handle(n)) { return nt.base.NodeId.none() }
+        return d.resolve(slot) ?? nt.base.NodeId.none()
+    }
+    nt.base.NodeId.none()
+}
+
+/// `slot.assign(...nodes)`: the slot shows these children of its host, in this order. A node given to
+/// another slot before leaves that one.
+pub fn Doc.assign_by_hand(mut d: Doc, slot: nt.base.NodeId, nodes: [nt.base.NodeId]) {
+    let to = d.handle(slot)
+    // Rows of slots that are gone go too.
+    let rows: Vec<ManualRow> = []
+    let had: Vec<nt.base.NodeRef> = []
+    for m in d.slots.manual { if m.slot == to { had = m.nodes.clone() } }
+    for r in std.mem.take(mut d.slots.manual) {
+        if r.slot != to && d.resolve(r.slot) is .Some(_) { rows.push(r.clone()) } else { for n in r.nodes { let _ = d.slots.manual_of.remove(n.node.raw) } }
+    }
+    let taken: Vec<nt.base.NodeRef> = []
+    for n in nodes {
+        let node = d.handle(n)
+        if d.slots.manual_of.lookup(n.raw) is .Some(from) {
+            if from == to { continue }
+            for i in 0..rows.len() { if rows[i].slot == from { rows[i].nodes.retain({ (x: nt.base.NodeRef) -> bool => x != node }) } }
+        }
+        let _ = d.slots.manual_of.insert(n.raw, to)
+        taken.push(node)
+    }
+    // Blink tells of nodes that aren't in place, too.
+    let root = top_of(d, slot)
+    let host = if d.nodes[root.at()].kind == .ShadowRoot { d.host(root) } else { nt.base.NodeId.none() }
+    let is_apart = false
+    for n in nodes { if d.nodes[n.at()].parent != host { is_apart = true } }
+    if is_apart && had != taken && d.nodes[root.at()].kind == .ShadowRoot && d.nodes[root.at()].flags & SHADOW_MANUAL_SLOTS != 0 { signal(mut d, slot) }
+    if !taken.is_empty() { rows.push(ManualRow { slot: to, nodes: move taken }) }
+    d.slots.manual = move rows
+    d.slots.stale = true
 }
 
 priv fn touch_slot_attr(mut d: Doc, n: nt.base.NodeId, name: nt.base.Atom) {
@@ -57,13 +249,15 @@ priv fn touch_root(mut d: Doc, root: nt.base.NodeId) {
 }
 
 /// Whether [[Doc.assign_slots]] has something to do.
-@inline pub fn Doc.slots_are_stale(d: Doc) -> bool { d.slots.stale }
+@inline pub fn Doc.slots_are_stale(d: Doc) -> bool { d.slots.stale || !d.slots.signals.is_empty() }
 
 /// Brings the slots up to date. An empty answer is by far the most common one.
 pub fn Doc.assign_slots(mut d: Doc) -> Reassigned {
     let out = Reassigned { hosts: [], slots: [] }
+    for r in std.mem.take(mut d.slots.signals) { if d.resolve(r) is .Some(s) { out.slots.push(s) } }
     if !d.slots.stale { return out }
     d.slots.stale = false
+    let touched = std.mem.take(mut d.slots.touched)
     let old = std.mem.take(mut d.slots.rows)
     d.slots.rows.push(no_slot())
     for r in old {
@@ -83,7 +277,26 @@ pub fn Doc.assign_slots(mut d: Doc) -> Reassigned {
     let known: std.Map<u32, u32> = std.Map.new()
     for i in 1..old.len() { let _ = known.insert(old[i].slot.node.raw, i.to_u32()) }
     let hosts: std.Map<u32, bool> = std.Map.new()
-    for i in 1..d.slots.rows.len() {
+    let order: Vec<u64> = []
+    // Rows of one tree are together. Those of the trees that changed first come first.
+    let starts: std.Map<u32, u64> = std.Map.new()
+    if touched.len() > 1 {
+        for i in 1..d.slots.rows.len() {
+            let host = d.slots.rows[i].host.node.raw
+            if !starts.contains(host) { let _ = starts.insert(host, i) }
+        }
+        for t in touched {
+            let host = d.nodes[t.at()].data
+            let .Some(i) = starts.remove(host) else { continue }
+            while i < d.slots.rows.len() && d.slots.rows[i].host.node.raw == host {
+                order.push(i)
+                i += 1
+            }
+        }
+    }
+    let is_first = touched.len() <= 1
+    for i in 1..d.slots.rows.len() { if is_first || starts.contains(d.slots.rows[i].host.node.raw) { order.push(i) } }
+    for i in order {
         let row = d.slots.rows[i]
         let was = known.remove(row.slot.node.raw)
         let same = if was is .Some(k) { old[k.to_u64()].slot == row.slot && same_nodes(old[k.to_u64()].nodes, row.nodes) } else { row.nodes.is_empty() }
@@ -126,6 +339,15 @@ priv fn fill_slots(mut d: Doc, root: nt.base.NodeId) {
         at = d.next_in(at, root)
     }
     if d.slots.rows.len() == first { return }
+    if d.nodes[root.at()].flags & SHADOW_MANUAL_SLOTS != 0 {
+        if d.slots.manual.is_empty() { return }
+        for r in first..d.slots.rows.len() {
+            let given: Vec<nt.base.NodeRef> = []
+            for m in d.slots.manual { if m.slot == d.slots.rows[r].slot { given = m.nodes.clone() } }
+            for g in given { if d.resolve(g) is .Some(child) { if d.nodes[child.at()].parent == host { fill_slot(mut d, r, child) } } }
+        }
+        return
+    }
     // Rows by name, then in tree order. A page picks the names, so this sorts instead of hashing.
     let sorted: Vec<u64> = [i for i in first..d.slots.rows.len()]
     sorted.sort_by({ (a: u64, b: u64) -> Ordering =>
@@ -138,19 +360,23 @@ priv fn fill_slots(mut d: Doc, root: nt.base.NodeId) {
         if n.kind == .Element || n.kind == .Text {
             let name: view str = if n.kind == .Element { d.attr(child, nt.base.names.SLOT) ?? "" } else { "" }
             if find_slot(d.slots.rows, sorted, name) is .Some(r) {
-                let row = r.to_u32()
-                let slot = d.slots.rows[r].slot.node
-                let _ = d.slots.places.insert(child.raw, SlotPlace { row, index: d.slots.rows[r].nodes.len().to_u32() })
-                if d.slots.rows[r].nodes.is_empty() {
-                    let _ = d.slots.fillings.insert(slot.raw, row)
-                    d.set_flag(slot, FILLED, true)
-                }
-                d.slots.rows[r].nodes.push(child)
-                d.set_flag(child, SLOTTED, true)
+                fill_slot(mut d, r, child)
             }
         }
         child = n.next
     }
+}
+
+priv fn fill_slot(mut d: Doc, r: u64, child: nt.base.NodeId) {
+    let row = r.to_u32()
+    let slot = d.slots.rows[r].slot.node
+    let _ = d.slots.places.insert(child.raw, SlotPlace { row, index: d.slots.rows[r].nodes.len().to_u32() })
+    if d.slots.rows[r].nodes.is_empty() {
+        let _ = d.slots.fillings.insert(slot.raw, row)
+        d.set_flag(slot, FILLED, true)
+    }
+    d.slots.rows[r].nodes.push(child)
+    d.set_flag(child, SLOTTED, true)
 }
 
 /// The first row of this name.
@@ -169,6 +395,9 @@ pub fn Doc.assigned_slot(d: Doc, n: nt.base.NodeId) -> nt.base.NodeId {
     if d.nodes[n.at()].flags & SLOTTED == 0 { return nt.base.NodeId.none() }
     match try d.slots.places.get(n.raw) { .Ok(p) => d.slots.rows[p.row.to_u64()].slot.node, .Err(_) => nt.base.NodeId.none() }
 }
+
+/// Whether a slot shows this child of a shadow host.
+@inline pub fn Doc.is_slotted(d: Doc, n: nt.base.NodeId) -> bool { d.nodes[n.at()].flags & SLOTTED != 0 }
 
 /// The nodes that a slot shows in place of its own children.
 pub fn Doc.assigned_nodes(d: Doc, slot: nt.base.NodeId) -> [nt.base.NodeId] {
@@ -221,6 +450,16 @@ pub fn Doc.flat_parent(d: Doc, n: nt.base.NodeId) -> nt.base.NodeId {
     node.parent
 }
 
+/// Whether the node has a place in the flat tree of the document.
+pub fn Doc.has_flat_place(d: Doc, n: nt.base.NodeId) -> bool {
+    let at = n
+    while at != ROOT {
+        at = d.flat_parent(at)
+        if at.is_none() { return false }
+    }
+    true
+}
+
 /// What `n` is in: its flat tree parent, or its parent or host while it is not shown in any slot.
 pub fn Doc.shown_in(d: Doc, n: nt.base.NodeId) -> nt.base.NodeId {
     let up = d.flat_parent(n)
@@ -238,11 +477,7 @@ pub fn Doc.is_shown_in(d: Doc, n: nt.base.NodeId, top: nt.base.NodeId) -> bool {
 /// The node after `n` in the flat tree, in document order, staying inside `top`.
 pub fn Doc.flat_next_in(d: Doc, n: nt.base.NodeId, top: nt.base.NodeId) -> nt.base.NodeId {
     let first = d.flat_first(n)
-    if first.is_none() { d.flat_next_after(n, top) } else { first }
-}
-
-/// The node after `n` and all that is in it.
-pub fn Doc.flat_next_after(d: Doc, n: nt.base.NodeId, top: nt.base.NodeId) -> nt.base.NodeId {
+    if !first.is_none() { return first }
     let at = n
     while at != top && !at.is_none() {
         let next = d.flat_next(at)
@@ -250,44 +485,4 @@ pub fn Doc.flat_next_after(d: Doc, n: nt.base.NodeId, top: nt.base.NodeId) -> nt
         at = d.flat_parent(at)
     }
     nt.base.NodeId.none()
-}
-
-/// The first node that is not before `at` in the flat tree, or none at its end. Places among children that
-/// show nowhere count as the end of their parent, as in Blink's ToPositionInFlatTree.
-pub fn Doc.flat_node_at(d: Doc, at: Point) -> nt.base.NodeId {
-    let is_in = !(d.kind(at.node) is .Element | .Document | .Fragment | .ShadowRoot)
-    if is_in { return at.node }
-    let within = if d.kind(at.node) == .ShadowRoot { d.host(at.node) } else { at.node }
-    let child = if at.offset == 0 { d.flat_first(within) } else { d.child_at(at.node, at.offset) }
-    if child.is_none() || at.offset > 0 && d.flat_parent(child).is_none() { d.flat_next_after(within, ROOT) } else { child }
-}
-
-/// Whether `a` comes after `b` in the flat tree. None is its end.
-pub fn Doc.is_flat_after(d: Doc, a: nt.base.NodeId, b: nt.base.NodeId) -> bool {
-    if a == b || b.is_none() { return false }
-    if a.is_none() { return true }
-    let over_a = flat_chain(d, a)
-    let over_b = flat_chain(d, b)
-    let i = over_a.len() - 1
-    let j = over_b.len() - 1
-    if over_a[i] != over_b[j] { return false }
-    while i > 0 && j > 0 && over_a[i - 1] == over_b[j - 1] {
-        i -= 1
-        j -= 1
-    }
-    if j == 0 { return true }
-    if i == 0 { return false }
-    let at = d.flat_next(over_b[j - 1])
-    while !at.is_none() && at != over_a[i - 1] { at = d.flat_next(at) }
-    !at.is_none()
-}
-
-priv fn flat_chain(d: Doc, n: nt.base.NodeId) -> Vec<nt.base.NodeId> {
-    let out: Vec<nt.base.NodeId> = []
-    let at = n
-    while !at.is_none() {
-        out.push(at)
-        at = d.flat_parent(at)
-    }
-    out
 }

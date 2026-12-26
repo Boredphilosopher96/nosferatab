@@ -66,10 +66,12 @@ pub struct Loader {
     priv openings: u32
     /// Streams of markup that are not closed yet.
     priv streams: Set<u32>
+    /// `window.stop()` ended the load, so no event will say that it is over.
+    priv is_halted: bool
 }
 
 pub fn Loader.new() -> Loader {
-    Loader { phase: .Idle, parsed: Map.new(), blocking: .None, waiting: [], ordered: Map.new(), current: .None, external: false, running: 0, openings: 0, streams: Set.new() }
+    Loader { phase: .Idle, parsed: Map.new(), blocking: .None, waiting: [], ordered: Map.new(), current: .None, external: false, running: 0, openings: 0, streams: Set.new(), is_halted: false }
 }
 
 pub fn Loader.is_parsing(l: Loader) -> bool { l.phase == .Parsing }
@@ -148,6 +150,7 @@ priv fn prepare(mut p: nt.page.Page, mut l: Loader, node: nt.base.NodeRef, by_pa
         if p.doc.attr(n, nt.base.names.NOMODULE).is_some() { return .Nothing }
         if !is_for_everyone(attribute(p, n, nt.base.names.FOR), attribute(p, n, nt.base.names.EVENT)) { return .Nothing }
     }
+    if src.is_none() && p.has_rules() && p.bars(.Script, n, text, by_parser) { return .Nothing }
     if kind == .ImportMap {
         if src.is_none() { return .ImportMap { text } }
         p.ledger.note(.Script, .Behavior, "js.import-map.external", n)
@@ -159,17 +162,18 @@ priv fn prepare(mut p: nt.page.Page, mut l: Loader, node: nt.base.NodeRef, by_pa
     let is_async = p.doc.attr(n, nt.base.names.ASYNC).is_some() || (!by_parser && !l.ordered.contains(node))
     let order = script_order(true, by_parser, is_async, kind == .Module || p.doc.attr(n, nt.base.names.DEFER).is_some())
     let with_cookies = (attribute(p, n, nt.base.names.CROSSORIGIN) ?? "").eq_ignore_ascii_case("use-credentials")
-    let fetch = ModuleFetch { credentials: if with_cookies { .Include } else { .SameOrigin }, policy: p.policy_of(n) }
+    let fetch = ModuleFetch { credentials: if with_cookies { .Include } else { .SameOrigin }, policy: p.policy_of(n), nonce: attribute(p, n, nt.base.names.NONCE) ?? "", by_parser }
     let .Some(source) = src else {
         if kind == .Module { return .Module { node, start: ModuleStart { source: .Some(text), url: page_url, line: 1, fetch, integrity: .None }, order } }
         return .Inline { script: ReadyScript { node, source: .Some(text), url: page_url, line: 1, external: false, module: .None } }
     }
     let trimmed = source.trim()
     if trimmed.is_empty() { return .Bad }
-    let .Some(url) = nt.net.Url.parse(trimmed, .Some(p.base_url.clone())) else { return .Bad }
+    let .Some(url) = p.link(trimmed) else { return .Bad }
     let href = url.href()
     let integrity = attribute(p, n, nt.base.names.INTEGRITY)
     if kind == .Module { return .Module { node, start: ModuleStart { source: .None, url: if url.credentials == p.url.credentials { url.shown() } else { href }, line: 1, fetch, integrity }, order } }
+    p.rules.by_parser = by_parser
     let id = p.request(href, .Script, node)
     .External {
         waiting: Waiting { id, order, loaded: false, script: ReadyScript { node, source: .None, url: url.shown(), line: 1, external: true, module: .None } }
@@ -205,9 +209,10 @@ pub fn Loader.is_async_by_birth(l: Loader, node: nt.base.NodeRef) -> bool {
 }
 pub fn Loader.set_async(mut l: Loader, node: nt.base.NodeRef) { l.ordered.insert(node, true) }
 
-priv fn prepare_script(h: Host, node: nt.base.NodeRef, by_parser: bool) -> Prepared {
+priv fn prepare_script(h: Host, node: nt.base.NodeRef, by_parser: bool) -> Prepared needs { Js } {
     if is_silent(h, main_world(h)) { return .Nothing }
     let got = h.page.with({ mut p => h.realm({ mut r => prepare(mut p, mut r.loader, node, by_parser) }) })
+    tell_barred(h)
     match move got {
         .Some(.Some(x)) => x
         _ => .Nothing
@@ -228,6 +233,8 @@ priv fn open_main(h: Host) -> World needs { Js } {
 /// Runs a script whose source is here, then fires its `load` or `error`.
 priv fn execute(h: Host, move s: ReadyScript) needs { Js } {
     if is_silent(h, main_world(h)) { return }
+    settle_rules(h)
+    tell_barred(h)
     let target = Target.Node { node: s.node }
     if s.module is .Some(root) {
         let name = if run_module(h, root) { nt.base.names.LOAD } else { nt.base.names.ERROR }
@@ -282,6 +289,33 @@ pub fn run_inserted(h: Host, node: nt.base.NodeRef) needs { Js } {
 fn script_text(b: [u8]) -> str {
     let from: u64 = if b.len() >= 3 && b[0] == 0xef && b[1] == 0xbb && b[2] == 0xbf { 3 } else { 0 }
     std.text.from_utf8_lossy(b[from..])
+}
+
+/// How long a page waits at a time for the thread that compiles the next script, in microseconds. More files
+/// may arrive meanwhile.
+priv const COMPILE_STEP: u32 = 300
+
+/// Lets other threads compile the scripts that arrived, while this one takes in the next files. Pages come
+/// in many parts, and one thread would compile them one after the other.
+priv fn compile_ahead(h: Host, later: [nt.page.Task]) needs { Js } {
+    for t in later {
+        let .Loaded { id, head: .Some(head), bytes, ok: true, .. } = t else { continue }
+        if !nt.page.is_script_type(head.mime()) { continue }
+        let found = h.realm() { mut r =>
+            for m in r.modules.rows { if m.state == .Loading && m.request == id { return if m.kind.is_empty() { Option.Some((m.base.href(), true)) } else { Option.None } } }
+            if r.loader.blocking is .Some(w) && w.id == id { return Option.Some((w.script.url.clone(), false)) }
+            for w in r.loader.waiting { if w.id == id { return Option.Some((w.script.url.clone(), false)) } }
+            Option.None
+        }
+        let .Some(.Some((url, is_module))) = move found else { continue }
+        Js.compile_ahead(id.raw.to_u64(), script_text(bytes), url, is_module)
+    }
+}
+
+/// Whether the next task is a script that another thread still compiles.
+priv fn waits_for_compiler(h: Host, wait_us: u32) -> bool needs { Js } {
+    let next = h.realm({ mut r => match r.jobs.get(0) { .Some(.Page { task: .Loaded { id, .. } }) => Option.Some(id.raw.to_u64()), _ => Option.None } }) ?? .None
+    match next { .Some(id) => Js.is_compiling(id, wait_us), .None => false }
 }
 
 /// The answer to a request, if it was for a script.
@@ -352,6 +386,9 @@ priv fn set_ready(h: Host, ready: nt.page.Ready) needs { Js } {
     }
     if document is .Some(node) { let _ = fire(h, .Node { node }, EVENT, nt.base.names.READYSTATECHANGE, Init {}) }
 }
+
+/// Whether nobody will hear that the document has loaded, since a script stopped it.
+pub fn is_halted(h: Host) -> bool { h.realm({ mut r => r.loader.is_halted }) ?? false }
 
 /// Takes the load one step further when no task is ready. False when it waits for something.
 priv fn advance_load(h: Host) -> bool needs { Js, nt.text.Shaper } {
@@ -464,6 +501,8 @@ priv fn advance_parser(h: Host) -> bool needs { Js, nt.text.Shaper } {
         if !is_parsing(h) { return true }
         match progress {
             .NeedInput => return false
+            .Custom => make_parsed(h, false)
+            .Placed => {}
             .Parsed => {
                 let _ = h.realm({ mut r => r.loader.phase = .Deferred })
                 reach(h, .Parsed)
@@ -503,7 +542,10 @@ priv fn execute_parsed(h: Host, move s: ReadyScript) -> bool needs { Js } {
 /// `document.write` doesn't wait for style sheets.
 priv fn run_parsed(h: Host, node: nt.base.NodeRef, line: u32, is_written: bool) -> bool needs { Js } {
     checkpoint(h)
-    match prepare_script(h, node, true) {
+    let _ = h.page.with({ mut p => p.rules.line = line })
+    let made = prepare_script(h, node, true)
+    let _ = h.page.with({ mut p => p.rules.line = 0 })
+    match move made {
         .Nothing => {}
         .Bad => queue(h, .Fire { target: .Node { node }, name: nt.base.names.ERROR })
         .Inline { script } => {
@@ -550,6 +592,12 @@ priv fn advance_deferred(h: Host) -> bool needs { Js, nt.text.Shaper } {
             reach(h, .ContentStart)
             let _ = fire(h, .Node { node }, EVENT, nt.base.names.DOMCONTENT_LOADED, Init { bubbles: true })
             reach(h, .ContentEnd)
+            // Document::FinishedParsing brings the styles up to date here, so what `load` changes can move.
+            // Only the text of the sheets tells whether something can.
+            let _ = h.page.with() { mut p =>
+                p.read_sheets()
+                p.owe_frame()
+            }
         }
         // Document::FinishedParsing: what `load` changes can start transitions.
         let _ = h.page.with({ mut p => if p.styles.can_move() { p.settle_styles() } })
@@ -587,6 +635,7 @@ pub fn open_document(c: Call) needs { Js, nt.text.Shaper } {
     }
     let _ = h.realm() { mut r =>
         r.loader.phase = .Parsing
+        r.loader.is_halted = false
         r.loader.blocking = .None
         r.loader.waiting.clear()
         r.loader.openings += 1
@@ -600,6 +649,7 @@ fn abandon_load(h: Host) needs { Js, nt.text.Shaper } {
     let is_open = h.realm() { mut r =>
         if r.loader.phase is .Idle | .Done { return false }
         r.loader.phase = .Done
+        r.loader.is_halted = true
         r.loader.blocking = .None
         r.loader.waiting.clear()
         r.loader.openings += 1
@@ -655,8 +705,12 @@ pub fn write_document(c: Call, text: view str) needs { Js, nt.text.Shaper } {
     let got = h.page.with({ mut p => p.write(text) })
     while true {
         settle_page(h)
-        let .Some(.Script { node, line }) = got else { return }
-        if !run_parsed(h, node, line, true) { return }
+        match got {
+            .Some(.Script { node, line }) => if !run_parsed(h, node, line, true) { return }
+            .Some(.Custom) => make_parsed(h, true)
+            .Some(.Placed) => {}
+            _ => { return }
+        }
         got = h.page.with({ mut p => p.advance() })
     }
 }
@@ -715,14 +769,16 @@ pub fn begin_load(h: Host, move url: nt.net.Url, bytes: [u8], charset: view str)
             p.begin(u, bytes, charset)
             p.reached(.Began)
         }
+        p.owes_frame = false
         let tab = p.tab
-        let origin = origin_of(p.asker())
+        let origin = storage_key(p)
         let _ = p.store.with({ mut s => s.enter(tab, origin) })
         nt.page.call_waiting(p.store)
     }
     let _ = h.realm() { mut r =>
         r.loader = Loader.new()
         r.loader.phase = .Parsing
+        r.loader.is_halted = false
     }
     enter_fleet(h, 0)
 }

@@ -21,6 +21,7 @@ priv fn compute(
     if !s.engine.moves && s.motion.live == 0 { return Resolved { id: base, after: still } }
 
     let kind = pseudo_kind(who.pseudo)
+    let told: u64 = 0
     if kind == .FirstLetter {
         if !s.collect_layers(who.node, kind, true) { return Resolved { id: base, after: still } }
         s.motion.made += 1
@@ -31,23 +32,45 @@ priv fn compute(
         if kind == .None && old != HIDDEN { old = s.with_shape(doc, who.node, old) }
         s.update_frames(doc.handle(who.node), kind, base, old)
         let was_shown = old != HIDDEN && s.box_of(old).display != .None
+        told = s.motion.happened.len()
         // What runs on its pseudo-elements ends with their boxes.
         if was_shown && kind == .None && s.box_of(base).display == .None { s.motion.cancel_generated(who.node) }
         // Styled once more now that its container has a size, it still is as new as it was.
         let is_again = s.motion.is_new(who.node)
         if !was_shown && s.wants_container_sizes() { s.motion.note_new(who.node) }
-        if was_shown && !is_again { s.update_transitions(names, doc.handle(who.node), kind, old, still) }
+        if was_shown && !is_again {
+            // An anchored box comes from where layout put it, and only layout can tell where it goes.
+            let is_open = s.depends_on_layout(still)
+            if is_open != s.depends_on_layout(old) {
+                match s.settled_at(doc.handle(who.node), kind) {
+                    .Ok(i) => { if !is_open { old = s.settled[i].style } }
+                    .Err(i) => { if is_open { let _ = try s.settled.insert(i, Settled { node: doc.handle(who.node), pseudo: kind, style: old }) } }
+                }
+            }
+            s.update_transitions(names, doc.handle(who.node), kind, old, still, if is_open { .Rest } else { .All })
+        }
         // What was not displayed has nothing to come from but `@starting-style`.
         else {
             if is_again { s.motion.drop_transitions(who.node, kind) }
-            if s.starting_style(doc, names, mut ledger, who, above, still) is .Some(from) { s.update_transitions(names, doc.handle(who.node), kind, from, still) }
+            if s.starting_style(doc, names, mut ledger, who, above, still) is .Some(from) { s.update_transitions(names, doc.handle(who.node), kind, from, still, .All) }
         }
     }
-    if !s.collect_layers(who.node, kind, true) { return Resolved { id: base, after: still } }
+    if !s.collect_layers(who.node, kind, true) {
+        if !s.motion.quiet && s.motion.first(who.node) != 0 && s.box_of(base).display == .None {
+            s.motion.cut_short(who.node, kind)
+            s.motion.forget_brief(told)
+        }
+        return Resolved { id: base, after: still }
+    }
     s.motion.made += 1
     let id = compute_moved(mut s, doc, names, mut ledger, who, above, base)
     if s.box_of(id).display == .None {
-        if !s.motion.quiet { s.motion.cancel(who.node, .Some(kind)) }
+        // What an animation hides keeps the animation.
+        if s.box_of(base).display != .None { return Resolved { id, after: id } }
+        if !s.motion.quiet {
+            s.motion.cancel(who.node, .Some(kind))
+            s.motion.forget_brief(told)
+        }
         return Resolved { id: base, after: still }
     }
     // Children inherit what transitions change from the style without them, as far as their own
@@ -240,6 +263,8 @@ pub fn Running.is_same(a: Running, b: Running) -> bool {
 
 /// A value as it mixes: computed, with `currentcolor` left in.
 pub fn Styles.mixable(s: Styles, id: nt.base.StyleId, prop: nt.css.PropId) -> nt.css.Value {
+    // `auto` prints as a color and is none.
+    if prop.raw == nt.css.prop.CARET_COLOR && s.rare_inherited_of(id).get(prop.raw) is .None { return nt.css.Value.kw(nt.css.kw.AUTO) }
     let v = s.computed_value(id, prop, true)
     let .Raw(text) = v else { return v }
     let out: Vec<nt.css.PropValue> = []
@@ -271,7 +296,8 @@ pub fn Motion.animates(m: Motion, node: nt.base.NodeId, pseudo: Pseudo, prop: nt
     let at = m.first(node)
     while at != 0 {
         let r = m.rows[at.to_u64() - 1]
-        if r.pseudo == pseudo && r.what is .Frames { set, .. } {
+        // One that is over or waits says nothing.
+        if r.pseudo == pseudo && r.what is .Frames { set, .. } && r.moment(m.now).progress is .Some(_) {
             for t in m.sets[set.to_u64()].tracks { if t.prop == prop && t.name == name { return true } }
         }
         at = r.next
@@ -317,9 +343,81 @@ pub fn Styles.has_transitions(s: Styles, node: nt.base.NodeId, pseudo: Pseudo) -
     false
 }
 
+/// Which properties [[Styles.update_transitions]] looks at.
+@derive(Copy, Eq)
+pub enum Moving {
+    All
+    /// Those of an anchored box that layout has no say in.
+    Rest
+    /// The ones that it has.
+    Placed
+}
+
+/// What the lengths of an anchored box came to.
+@derive(Copy, Eq)
+pub struct Settled { pub node: nt.base.NodeRef, pub pseudo: Pseudo, pub style: nt.base.StyleId }
+
+/// The row of a box in `settled`, which is sorted, or where it would be.
+priv fn Styles.settled_at(s: Styles, node: nt.base.NodeRef, pseudo: Pseudo) -> Result<u64, u64> {
+    let low: u64 = 0
+    let high = s.settled.len()
+    while low < high {
+        let middle = (low + high) / 2
+        let x = s.settled[middle]
+        if (x.node.node.raw, x.pseudo) < (node.node.raw, pseudo) { low = middle + 1 } else { high = middle }
+    }
+    if low < s.settled.len() && s.settled[low].node == node && s.settled[low].pseudo == pseudo { .Ok(low) } else { .Err(low) }
+}
+
+/// The style of a box with what layout made of its anchors, if it has any.
+pub fn Styles.settled_style(s: Styles, node: nt.base.NodeRef, pseudo: Pseudo) -> Option<nt.base.StyleId> {
+    if s.settled_at(node, pseudo) is .Ok(i) { .Some(s.settled[i].style) } else { .None }
+}
+
+/// Whether only layout knows some of the lengths.
+pub fn Styles.depends_on_layout(s: Styles, id: nt.base.StyleId) -> bool {
+    let g = s.anchored_of(id)
+    !g.values.is_empty() || !g.tries.is_empty()
+}
+
+/// Takes what a layout made of all anchored boxes, sorted, and starts the transitions that follow from it.
+/// Answers whether there are any, which the next update shows. In Blink layout itself does this, in
+/// StyleEngine::UpdateStyleForOutOfFlow.
+pub fn Styles.settle(mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, move now: Vec<Settled>) -> bool {
+    if s.settled == now { return false }
+    let any = false
+    for i in 0..now.len() {
+        let x = now[i]
+        let .Ok(at) = s.settled_at(x.node, x.pseudo) else { continue }
+        let old = s.settled[at].style
+        if old == x.style || s.motion.quiet { continue }
+        let started = s.motion.live
+        s.update_transitions(names, x.node, x.pseudo, old, x.style, .Placed)
+        if s.motion.live != started {
+            s.tracking.mark(doc, x.node.node, SELF)
+            any = true
+        } else if s.moves_placed(x.node.node, x.pseudo) {
+            // It is under way to where the last one ends.
+            now[i].style = old
+        }
+    }
+    s.settled = move now
+    any
+}
+
+priv fn Styles.moves_placed(s: Styles, node: nt.base.NodeId, pseudo: Pseudo) -> bool {
+    let at = s.motion.first(node)
+    while at != 0 {
+        let r = s.motion.rows[at.to_u64() - 1]
+        if r.pseudo == pseudo { if r.what is .Transition { prop, .. } { if fits_try(prop.raw) { return true } } }
+        at = r.next
+    }
+    false
+}
+
 /// Starts and ends transitions between the style that shows and the one that comes. This is
 /// CalculateTransitionUpdate.
-pub fn Styles.update_transitions(mut s: Styles, names: nt.base.Atoms, who: nt.base.NodeRef, pseudo: Pseudo, old: nt.base.StyleId, new: nt.base.StyleId) {
+pub fn Styles.update_transitions(mut s: Styles, names: nt.base.Atoms, who: nt.base.NodeRef, pseudo: Pseudo, old: nt.base.StyleId, new: nt.base.StyleId, which: Moving) {
     let node = who.node
     let running = s.has_transitions(node, pseudo)
     let g = s.rare_of(new)
@@ -343,7 +441,11 @@ pub fn Styles.update_transitions(mut s: Styles, names: nt.base.Atoms, who: nt.ba
             if !running && timing.delay + timing.duration <= 0.0 { continue }
             for k in 0..nt.css.computed_prop_count() {
                 let p = nt.css.computed_prop(k)
-                if !p.is_shorthand() { s.transit(names, who, pseudo, old, new, p, NO_NAME, timing, discrete, running, mut seen) }
+                if !p.is_shorthand() { s.transit(names, who, pseudo, old, new, p, NO_NAME, timing, discrete, running, mut seen, which) }
+            }
+            // Computed styles only list their shorthands.
+            for p in [nt.css.prop.BACKGROUND_POSITION_X, nt.css.prop.BACKGROUND_POSITION_Y, nt.css.prop.WEBKIT_BORDER_HORIZONTAL_SPACING, nt.css.prop.WEBKIT_BORDER_VERTICAL_SPACING] {
+                s.transit(names, who, pseudo, old, new, nt.css.PropId { raw: p }, NO_NAME, timing, discrete, running, mut seen, which)
             }
             // Custom properties without a registration are not among `all`.
             if s.engine.known.all.is_empty() || !running && s.style(old).vars == s.style(new).vars { continue }
@@ -351,7 +453,7 @@ pub fn Styles.update_transitions(mut s: Styles, names: nt.base.Atoms, who: nt.ba
                 let name = s.engine.known.all[k].name
                 if seen_names.contains(name) { continue }
                 seen_names.push(name)
-                s.transit(names, who, pseudo, old, new, .custom(), name, timing, discrete, running, mut seen)
+                s.transit(names, who, pseudo, old, new, .custom(), name, timing, discrete, running, mut seen, which)
             }
             continue
         }
@@ -361,16 +463,16 @@ pub fn Styles.update_transitions(mut s: Styles, names: nt.base.Atoms, who: nt.ba
             let .Some(atom) = names.find(name) else { continue }
             if seen_names.contains(atom) { continue }
             seen_names.push(atom)
-            s.transit(names, who, pseudo, old, new, p, atom, timing, discrete, running, mut seen)
+            s.transit(names, who, pseudo, old, new, p, atom, timing, discrete, running, mut seen, which)
             continue
         }
         if !p.is_shorthand() {
-            s.transit(names, who, pseudo, old, new, p.to_physical(mode, rtl), NO_NAME, timing, discrete, running, mut seen)
+            s.transit(names, who, pseudo, old, new, p.to_physical(mode, rtl), NO_NAME, timing, discrete, running, mut seen, which)
             continue
         }
-        for k in 0..p.longhand_count() { s.transit(names, who, pseudo, old, new, p.longhand(k).to_physical(mode, rtl), NO_NAME, timing, discrete, running, mut seen) }
+        for k in 0..p.longhand_count() { s.transit(names, who, pseudo, old, new, p.longhand(k).to_physical(mode, rtl), NO_NAME, timing, discrete, running, mut seen, which) }
     }
-    if !running { return }
+    if !running || which == .Placed { return }
     let at = s.motion.first(node)
     while at != 0 {
         let next = s.motion.after(at)
@@ -385,13 +487,18 @@ priv const NO_NAME: nt.base.Atom = nt.base.Atom.none()
 /// Decides about one property, or with a `name` about a custom one. This is CalculateTransitionUpdateForPropertyHandle.
 pub fn Styles.transit(
     mut s: Styles, names: nt.base.Atoms, who: nt.base.NodeRef, pseudo: Pseudo, old: nt.base.StyleId, new: nt.base.StyleId, prop: nt.css.PropId, name: nt.base.Atom
-    timing: Timing, discrete: bool, running: bool, mut seen: PropSet
+    timing: Timing, discrete: bool, running: bool, mut seen: PropSet, which: Moving
 ) {
     let node = who.node
     let is_custom = !name.is_none()
     if !is_custom {
         if seen.contains(prop) { return }
         seen.add(prop)
+    }
+    if which != .All && (!is_custom && fits_try(prop.raw)) != (which == .Placed) {
+        // Where this one goes is only known later. One that runs ends if no other could take over.
+        if which == .Rest && running && timing.delay + timing.duration <= 0.0 { s.end_transition(who.node, pseudo, prop) }
+        return
     }
     let how = mix_of(prop)
     if how == .Never { return }
@@ -404,11 +511,16 @@ pub fn Styles.transit(
             at = r.next
         }
     }
+    // Layout doesn't know the end of one that runs.
+    if which == .Placed && row.is_some() { return }
     if is_custom {
         if row is .None && s.style(old).vars == s.style(new).vars { return }
     } else if row is .None && (how.is_discrete() && !discrete || s.same_row(old, new, prop)) { return }
     if s.motion.animates(node, pseudo, prop, name) { return }
-    let there = if is_custom { s.custom_text(new, name) } else { Option.Some(s.mixable(new, prop)) }
+    // Where a custom property without a type has no value, it moves as if that were empty.
+    let missing: Option<nt.css.Value> = if is_custom && s.engine.known.find(name).is_none() { .Some(.Raw("")) } else { .None }
+    if missing.is_some() && s.custom_text(new, name).is_none() && s.custom_text(old, name).is_none() { missing = .None }
+    let there = if is_custom { if s.custom_text(new, name) is .Some(v) { Option<nt.css.Value>.Some(move v) } else { missing.clone() } } else { Option.Some(s.mixable(new, prop)) }
     let .Some(to) = there else {
         if row is .Some(at) { s.motion.remove(at) }
         return
@@ -441,20 +553,34 @@ pub fn Styles.transit(
                 shorter.duration = shorter.duration * share
                 if shorter.delay < 0.0 { shorter.delay = shorter.delay * share }
             }
+        } else {
+            // One that is over has arrived, even if no frame has shown it yet.
+            before = .Some(end.clone())
         }
         s.motion.remove(at)
     }
-    let from = if before is .Some(v) { move v } else if is_custom { s.custom_text(old, name) ?? return } else { s.mixable(old, prop) }
+    let from = if before is .Some(v) { move v } else if is_custom { s.custom_text(old, name) ?? (move missing ?? return) } else { s.mixable(old, prop) }
     if from == to { return }
+    if how == .Extent && s.mixes_keywords(new) && sized_end(from, to) is .Some(v) { from = move v }
     if is_custom {
         if !s.fits_custom(name, from, to) || !discrete && s.mix_custom(name, from, to, 0.5, s.text_of(new).color) is .None { return }
     } else if !discrete && (how.is_discrete() || blend(how, from, to, 0.5, s.text_of(new).color) is .None) { return }
-    if shorter.delay + shorter.duration <= 0.0 { return }
+    // Before the share: one that turns back at once takes no time, but still tells that it ran.
+    if timing.delay + timing.duration <= 0.0 { return }
     let first = if back is .Some(v) { move v } else { from.clone() }
     s.motion.add(Running {
         node, who, pseudo, what: .Transition { prop, name, label: if is_custom { names.text(name).to_owned() } else { "" }, from: move from, to: move to, back: move first, share }, timing: move shorter, place: 0
         start: .None, hold: 0.0, pending: true, paused: false, shown: IDLE, told: .Idle, told_turn: .None, next: 0, used: true
     })
+}
+
+priv fn Styles.end_transition(mut s: Styles, node: nt.base.NodeId, pseudo: Pseudo, of: nt.css.PropId) {
+    let at = s.motion.first(node)
+    while at != 0 {
+        let next = s.motion.after(at)
+        if s.motion.rows[at.to_u64() - 1].pseudo == pseudo && s.motion.rows[at.to_u64() - 1].what is .Transition { prop, .. } && prop == of { s.motion.remove(at) }
+        at = next
+    }
 }
 
 /// `blend`, or a jump halfway. At both ends too: `none` that mixes with a transform is one that does
@@ -467,6 +593,7 @@ priv fn mixed(how: Mix, a: nt.css.Value, b: nt.css.Value, t: f64, current: nt.ba
 /// names, then transitions. False when nothing is.
 pub fn Styles.collect_layers(mut s: Styles, node: nt.base.NodeId, pseudo: Pseudo, transitions: bool) -> bool {
     s.motion.layers.clear()
+    if s.motion.asked_frame is .Some((i, at)) { return s.collect_frame(node, pseudo, i, at) }
     let now = s.motion.now
     let order: Vec<(u32, u32)> = []
     let at = s.motion.first(node)
@@ -474,7 +601,7 @@ pub fn Styles.collect_layers(mut s: Styles, node: nt.base.NodeId, pseudo: Pseudo
         let i = at.to_u64() - 1
         let next = s.motion.rows[i].next
         if s.motion.rows[i].pseudo == pseudo {
-            let m = s.motion.rows[i].moment(now)
+            let m = if s.motion.asked_below is .Some((top, idle)) { s.motion.moment_below(i, top, idle) } else { s.motion.rows[i].moment(now) }
             let moves = s.motion.rows[i].what is .Transition { .. }
             if !s.motion.quiet { s.motion.rows[i].shown = m }
             if moves && m.phase == .After && !s.motion.quiet { s.motion.remove(at) }
@@ -485,7 +612,7 @@ pub fn Styles.collect_layers(mut s: Styles, node: nt.base.NodeId, pseudo: Pseudo
     if order.len() > 1 { order.sort_by({ (a: (u32, u32), b: (u32, u32)) -> Ordering => a.0.cmp(b.0) }) }
     for (_, i) in order {
         let r = s.motion.rows[i.to_u64()]
-        let progress = r.shown.progress ?? (r.moment(now).progress ?? 0.0)
+        let progress = if s.motion.asked_below is .Some((top, idle)) { s.motion.moment_below(i.to_u64(), top, idle).progress ?? 0.0 } else { r.shown.progress ?? (r.moment(now).progress ?? 0.0) }
         match r.what {
             // An animation of the same property hides a transition.
             .Transition { prop, name, .. } => if s.motion.layers.any({ l => l.prop == prop && l.name == name }) { } else { s.motion.layers.push(Overlay { prop, name, row: i, track: 0, progress }) }
@@ -497,6 +624,18 @@ pub fn Styles.collect_layers(mut s: Styles, node: nt.base.NodeId, pseudo: Pseudo
     }
     // What a marker can't have doesn't move either.
     if pseudo is .Marker | .BeforeMarker | .AfterMarker { s.motion.layers.retain({ l => l.prop.fits_marker() || l.prop == nt.css.PropId.custom() }) }
+    s.motion.layers.len() != 0
+}
+
+/// Finds what the keyframes at `at` of row `i` say, and nothing else that moves.
+priv fn Styles.collect_frame(mut s: Styles, node: nt.base.NodeId, pseudo: Pseudo, i: u32, at: f64) -> bool {
+    let r = s.motion.rows[i.to_u64()]
+    if r.node != node || r.pseudo != pseudo { return false }
+    let .Frames { set, .. } = r.what else { return false }
+    let tracks = s.motion.sets[set.to_u64()].tracks
+    for k in 0..tracks.len() {
+        if tracks[k].key_at(at) is .Some(_) { s.motion.layers.push(Overlay { prop: tracks[k].prop, name: tracks[k].name, row: i, track: k.to_u32(), progress: at }) }
+    }
     s.motion.layers.len() != 0
 }
 
@@ -514,6 +653,12 @@ priv fn move_prop(
         let r = s.motion.rows[l.row.to_u64()]
         match r.what {
             .Transition { from, to, .. } => { value = .Some(mixed(how, from, to, l.progress, w.c.text.color)) }
+            .Frames { set, .. } if s.motion.asked_frame is .Some(_) => {
+                let track = s.motion.sets[set.to_u64()].tracks[l.track.to_u64()]
+                let block = s.motion.sets[set.to_u64()].block
+                let k = track.key_at(l.progress) ?? continue
+                value = .Some(key_value(mut s, names, mut w, block, track.keys[k].item, .Replace, how, prop, base, .None))
+            }
             .Frames { set, easing, stack, .. } => {
                 if important { continue }
                 let track = s.motion.sets[set.to_u64()].tracks[l.track.to_u64()]
@@ -524,6 +669,7 @@ priv fn move_prop(
                 let under = move value
                 let from = key_value(mut s, names, mut w, block, a, p, how, prop, base, under)
                 let to = key_value(mut s, names, mut w, block, b, q, how, prop, base, under)
+                if how == .Extent && s.mixes_keywords(base) && sized_end(from, to) is .Some(v) { from = move v }
                 value = .Some(mixed(how, from, to, t, w.c.text.color))
             }
         }
@@ -559,7 +705,12 @@ priv fn key_value(
         .Pending { property, text } => {
             let raw = s.engine.texts.row(text).to_owned()
             let joined = Joined.new()
+            w.vars.fill_for(.Known(property))
             if !w.vars.substitute(names, s.engine.known, s.engine.vars, mut s.engine.texts, raw, mut joined, 0) { return below(s, w, prop, base, under) }
+            if joined.is_tainted {
+                if nt.css.leaks_attribute(joined.text) { return below(s, w, prop, base, under) }
+                joined.text = nt.css.untainted(joined.text)
+            }
             let out: Vec<nt.css.PropValue> = []
             if !nt.css.parse_property(property, joined.text, whole(joined.text), nt.css.ParseOptions { quirks: w.env.quirks, any_name: true }, mut out) { return below(s, w, prop, base, under) }
             let hit: Option<nt.css.Value> = .None
@@ -571,7 +722,11 @@ priv fn key_value(
     let done: nt.css.Value = match v {
         .Wide(k) => {
             let id = match k {
-                .Initial => INITIAL
+                .Initial => {
+                    // The initial style has no border, and then its width counts as 0.
+                    if is_line_width(prop) { return line_px(nt.css.Value.kw(nt.css.kw.MEDIUM), w.c.font.zoom) }
+                    INITIAL
+                }
                 .Inherit => w.above
                 .Unset => if prop.is_inherited() { w.above } else { INITIAL }
                 .Revert | .RevertLayer | .RevertRule => return below(s, w, prop, base, under)
@@ -580,11 +735,27 @@ priv fn key_value(
         }
         _ => {
             if wants_metrics(prop, v) { s.measure(mut w, v) }
-            font_point(prop, v, w.c, w.parent.font, w.env)
+            {
+                let done = font_point(prop, v, w.c, w.parent.font, w.env)
+                if is_line_width(prop) { line_px(done, w.c.font.zoom) } else { move done }
+            }
         }
     }
     if stack == .Replace { return done }
-    if stacked(how, below(s, w, prop, base, under), done, stack == .Accumulate) is .Some(sum) { move sum } else { move done }
+    let lower = below(s, w, prop, base, under)
+    if how == .Extent && s.mixes_keywords(base) && sized_end(lower, done) is .Some(v) { lower = move v }
+    if stacked(how, lower, done, stack == .Accumulate, w.c.text.color) is .Some(sum) { move sum } else { move done }
+}
+
+priv fn is_line_width(prop: nt.css.PropId) -> bool {
+    prop.raw is nt.css.prop.BORDER_TOP_WIDTH | nt.css.prop.BORDER_RIGHT_WIDTH | nt.css.prop.BORDER_BOTTOM_WIDTH | nt.css.prop.BORDER_LEFT_WIDTH | nt.css.prop.OUTLINE_WIDTH | nt.css.prop.COLUMN_RULE_WIDTH | nt.css.prop.ROW_RULE_WIDTH
+}
+
+/// `thin`, `medium` and `thick` in pixels.
+priv fn line_px(move v: nt.css.Value, zoom: f32) -> nt.css.Value {
+    let .Kw(k) = v else { return move v }
+    let wide = match k.raw { nt.css.kw.THIN => 1.0, nt.css.kw.MEDIUM => 3.0, nt.css.kw.THICK => 5.0, _ => return move v }
+    nt.css.Value.px(wide * zoom.to_f64())
 }
 
 /// Fonts are sized by the parent's font.

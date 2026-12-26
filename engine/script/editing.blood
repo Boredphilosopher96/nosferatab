@@ -17,13 +17,14 @@ priv fn picked_ends(p: nt.page.Page, h: Host) -> Option<Ends> {
 }
 
 fn Ends.sorted(e: Ends, p: nt.page.Page) -> (nt.dom.Point, nt.dom.Point) {
-    if p.doc.compare_points(e.focus, e.anchor) == .Some(-1) { (e.focus, e.anchor) } else { (e.anchor, e.focus) }
+    if p.doc.compare_composed(e.focus, e.anchor) == .Some(-1) { (e.focus, e.anchor) } else { (e.anchor, e.focus) }
 }
 
 /// Selects from one place to another, unless that is so already.
 priv fn choose(mut p: nt.page.Page, h: Host, anchor: nt.dom.Point, focus: nt.dom.Point) {
     if picked_ends(p, h) == .Some(Ends { anchor, focus }) { return }
     pick_between(mut p, h, anchor, focus)
+    if p.doc.has_shadows() { let _ = h.with_web({ mut w => w.picked.by_hand = true }) }
 }
 
 /// The region that the selection is in, or none.
@@ -39,6 +40,15 @@ priv fn enter_region(mut p: nt.page.Page, h: Host, host: nt.base.NodeId) needs {
     p.bring_to(.Paint)
     let to = p.text_point(p.visible_text(host), 0, .Before)
     choose(mut p, h, to, to)
+}
+
+/// Input for a region that has the focus while nothing is selected puts the caret at its start, before the page hears of it.
+/// WebFrameWidgetImpl::SetFocus, which each press asks for.
+priv fn wake_region(h: Host) needs { nt.text.Shaper } {
+    let _ = h.page.with() { mut p =>
+        let on = p.states.focus
+        if !on.is_none() && picked_ends(p, h).is_none() { enter_region(mut p, h, on) }
+    }
 }
 
 // Moving
@@ -98,19 +108,12 @@ priv fn move_in_region(h: Host, root: nt.base.NodeId, way: Way, reach: Reach, ex
 }
 
 /// Left is back, and in a paragraph from right to left it is on. `way` is for text from left to right.
-priv fn seen_way(h: Host, root: nt.base.NodeId, way: Way, reach: Reach) -> Way needs { nt.text.Shaper } {
+priv fn seen_way(h: Host, root: nt.base.NodeId, way: Way) -> Way needs { nt.text.Shaper } {
     let rtl = h.page.with() { mut p =>
         p.bring_to(.Paint)
         let .Some(e) = picked_ends(p, h) else { return false }
         let block = p.block_around(e.focus.node, root)
-        if block.is_none() { return false }
-        let style = p.styles.of(block)
-        // The end of a line is where the line goes, which its text can decide.
-        if reach == .Line && p.styles.rare_of(style).get(nt.css.prop.UNICODE_BIDI) is .Some(b) && b.is_kw(nt.css.kw.PLAINTEXT) {
-            let v = p.visible_text(block)
-            return nt.layout.BaseDirection.Plain.is_rtl(v.text, p.offset_in(v, e.focus).to_u64())
-        }
-        p.styles.text_of(style).rtl
+        !block.is_none() && p.styles.text_of(p.styles.of(block)).rtl
     }
     if rtl == .Some(true) { turned_way(way) } else { way }
 }
@@ -148,7 +151,7 @@ priv fn modify_selection(h: Host, how: view str, direction: view str, unit: view
     }
     let Option.Some(r) = root else { return }
     let sees = direction.eq_ignore_ascii_case("left") || direction.eq_ignore_ascii_case("right")
-    move_in_region(h, r, if sees { seen_way(h, r, way, reach) } else { way }, reach, extend)
+    move_in_region(h, r, if sees { seen_way(h, r, way) } else { way }, reach, extend)
 }
 
 /// Selects everything in the region, or on the page.
@@ -584,6 +587,8 @@ priv fn deletion(mut p: nt.page.Page, h: Host, host: nt.base.NodeId, way: Way, r
         }
     } else if way == .Back && reach == .Character { backspace_from(v.text, at.to_u64()).to_u32() }
     else { step_from(v.text, at.to_u64(), way, reach).to_u32() }
+    // At the end of a paragraph, what ends it goes.
+    if to == at && reach == .Paragraph { to = step_from(v.text, at.to_u64(), way, .Character).to_u32() }
     if to == at { return .Some(e) }
     let (from, end) = (std.num.min(at, to), std.num.max(at, to))
     // One thing that isn't text goes as a whole.
@@ -612,6 +617,7 @@ priv fn edit_quietly(h: Host, node: nt.base.NodeRef, e: Edit, text: view str, qu
         let plain = p.is_plain_host(host)
         let target = match e {
             .Delete { way, reach } => deletion(mut p, h, host, way, reach)
+            .Transpose => letter_pair(mut p, h, host)
             _ => match picked_ends(p, h) { .Some(x) => { let (a, b) = x.sorted(p); Option.Some(Ends { anchor: a, focus: b }) }, .None => Option<Ends>.None }
         }
         let .Some(t) = target else { return Option.None }
@@ -625,12 +631,13 @@ priv fn edit_quietly(h: Host, node: nt.base.NodeRef, e: Edit, text: view str, qu
     let (plain, target) = f
     let breaks = e is .Break && plain
     let kind = if breaks { "insertLineBreak" } else if e is .Break { "insertParagraph" } else if e is .Line { "insertLineBreak" } else { edit_kind(e) }
-    let data = if e is .Insert || e is .Paste | .Drop { .. } && plain { Option.Some(text) } else { Option<view str>.None }
+    let data = if e is .Insert | .Transpose | .Compose { .. } || e is .Paste | .Drop { .. } && plain { Option.Some(text) } else { Option<view str>.None }
     let pastes = e is .Paste | .Drop { .. } && !plain
     let asked = node
     // What the mouse does asks where the text is, not the whole region.
     if e is .Drop { .. } | .TakeAway { asked = h.page.with({ mut p => { let n = target.0.node; if p.doc.kind(n.node) == .Element { n } else { ref_of(p, p.doc.node(n.node).parent) } } }) ?? node }
-    if !quiet && fire_edit(h, asked, "beforeinput", kind, data, pastes, .Some(target), true) { return }
+    if !quiet && fire_edit(h, asked, "beforeinput", kind, data, pastes, .Some(target), !(e is .Compose { .. })) { return }
+    if e == (Edit.Compose { ends: true }) && !text.is_empty() { let _ = fire_text_input(h, asked, text) }
     if !quiet && e is .Insert | .Paste | .Break && fire_text_input(h, asked, if e is .Break { "\n" } else { text.to_owned() }) { return }
     let lines: Vec<str> = []
     let whole = text.to_owned()
@@ -645,7 +652,13 @@ priv fn edit_quietly(h: Host, node: nt.base.NodeRef, e: Edit, text: view str, qu
         if e is .Insert && part.is_empty() && lines.len() > 1 { continue }
         let .Some(to) = apply_edit(h, node, if breaks { .Line } else { e }, part, at) else { return }
         at = to
+        if e == (Edit.Compose { ends: true }) && text.is_empty() {
+            let _ = fire_text_input(h, asked, "")
+            data = .None
+        }
         let _ = fire_edit(h, node, "input", kind, if e is .Insert { Option.Some(part) } else { data }, pastes, .None, false)
+        // Observers hear of it after the first listener, or now if there is none.
+        checkpoint(h)
     }
 }
 
@@ -665,7 +678,7 @@ priv fn apply_edit(h: Host, node: nt.base.NodeRef, e: Edit, text: view str, targ
         if p.host_around(start.node) != host || p.host_around(end.node) != host { return Option.None }
         // A listener may have moved the caret.
         let (a, b) = old.sorted(p)
-        if !(e is .Delete { .. }) {
+        if !(e is .Delete { .. } | .Transpose) {
             start = a
             end = b
         }
@@ -679,8 +692,8 @@ priv fn apply_edit(h: Host, node: nt.base.NodeRef, e: Edit, text: view str, targ
         let from: u32 = 0
         if start != end { to = delete_between(mut p, mut w, start, end) }
         match e {
-            .Insert | .Command => {
-                to = place_text(mut p, mut w, to, text)
+            .Insert | .Command | .Transpose | .Compose { .. } => {
+                if !text.is_empty() { to = place_text(mut p, mut w, to, text) }
                 if dresses { to = dress_typed(mut p, mut w, to, utf16_len(text).to_u32()) }
             }
             .Paste => {
@@ -702,19 +715,22 @@ priv fn apply_edit(h: Host, node: nt.base.NodeRef, e: Edit, text: view str, targ
         }
         if w.steps.is_empty() { return Option.None }
         let anchor = to
+        if e is .Compose { .. } {
+            let ends = keep_composed(mut p, host, to, utf16_len(text).to_u32())
+            anchor = ends.anchor
+            to = ends.focus
+        }
         if e is .Drop { .. } {
             // What was dropped stays selected.
             p.bring_to(.Layout)
             anchor = p.text_point(p.visible_text(host), from, .After)
         }
-        let run = match e { .Insert | .Command | .Break | .Line => nt.page.Run.Typing, .Delete { .. } => nt.page.Run.Deleting, .Paste | .Cut | .Drop { .. } | .TakeAway => nt.page.Run.Whole }
+        let run = match e { .Insert | .Command | .Transpose | .Break | .Line => nt.page.Run.Typing, .Delete { .. } => nt.page.Run.Deleting, .Compose { .. } => nt.page.Run.Composing, .Paste | .Cut | .Drop { .. } | .TakeAway => nt.page.Run.Whole }
         let after = finish_edit(mut p, h, mut w, before, Ends { anchor, focus: to }, run)
         Option.Some(after)
     }
     let .Some(.Some(to)) = done else { return .None }
     settle_page(h)
-    // Observers hear of it now, even if nobody listens to the `input` event.
-    checkpoint(h)
     .Some(to)
 }
 
@@ -722,7 +738,7 @@ priv fn apply_edit(h: Host, node: nt.base.NodeRef, e: Edit, text: view str, targ
 priv fn parsed_markup(mut p: nt.page.Page, node: nt.base.NodeRef, html: view str) -> nt.base.NodeRef needs { Js } {
     let .Some(host) = p.connected(node) else { return no_node() }
     if p.is_plain_host(host) { return no_node() }
-    let made = html_fragment(mut p, host, html)
+    let made = html_fragment(mut p, host, html, p.doc.registry_mark(host))
     still_scripts(mut p, made)
     if made.is_none() { return no_node() }
     clean_nodes(mut p, made)
@@ -789,6 +805,7 @@ priv fn fire_edit(h: Host, node: nt.base.NodeRef, name: view str, kind: view str
             r.events.set_field(id, VIEW, .Target { target: .Window })
             r.events.set_field(id, INPUT_KIND, .Text { text: kind.to_owned() })
             if data is .Some(d) { r.events.set_field(id, INPUT_DATA, .Text { text: d.to_owned() }) }
+            if kind == "insertCompositionText" { r.events.set_field(id, INPUT_COMPOSING, .Bool { on: true }) }
             if !hides && target is .Some(t) {
                 r.events.set_field(id, TARGET_START, .Target { target: as_target(t.0.node) })
                 r.events.set_field(id, TARGET_START_AT, .Number { number: t.0.offset.to_f64() })

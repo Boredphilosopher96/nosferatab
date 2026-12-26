@@ -36,6 +36,13 @@ priv struct Birth {
     /// Of the page, also when a worker is the creator.
     top: Inbox
     is_shared: bool = false
+    /// See [[nt.page.Page.partition]].
+    partition: str = ""
+    /// The policies of the page, unless the script brings its own.
+    rules: Vec<nt.net.Policy> = []
+    /// Of its creator, see [[nt.page.Page.embedding]].
+    embedding: nt.net.Embedding = .Anything
+    is_isolated: bool = false
 }
 
 /// A `Worker` object, on the side of its creator.
@@ -279,6 +286,13 @@ priv fn choice(c: Call, options: Arg, name: view str, kind: view str, allowed: [
     .None
 }
 
+/// Whether the page's policy forbids a worker from this address. The page hears of it.
+fn is_kept_out(h: Host, url: nt.net.Url) -> bool needs { Js } {
+    let is_out = h.page.with({ mut p => p.has_rules() && p.bars_url(nt.net.Wanted { directive: "worker-src", url: url.clone(), by_parser: false }) }) ?? false
+    tell_barred(h)
+    is_out
+}
+
 priv fn new_worker(c: Call, args: [Arg], text: view str) needs { Js } {
     let options = arg(args, 1)
     if options.handle == 0 && options.kind != UNDEFINED && options.kind != NULL {
@@ -308,14 +322,18 @@ priv fn new_worker(c: Call, args: [Arg], text: view str) needs { Js } {
     }
     let (ours, theirs) = ChannelEnd.pair()
     let store = c.host.page.with({ mut p => p.storage() }) ?? nt.store.StoreRef.none()
+    let partition = c.host.page.with({ mut p => p.partition.clone() }) ?? ""
+    let is_barred = is_kept_out(c.host, url)
+    let rules = Option.Some(c.host.page.with({ mut p => p.policies_for(url) }) ?? [])
+    let (embedding, is_isolated) = c.host.page.with({ mut p => (p.embedding, p.is_isolated && url.scheme != "data") }) ?? (nt.net.Embedding.Anything, false)
     let slot = Option.Some(url)
     let is_safe = is_secure_host(c.host, own)
     // Blink fetches a module from the worker, whose origin is not that of who made the blob if that is `null`.
-    let is_refused = kind == "module" && from == "null" && blob.is_some()
+    let is_refused = kind == "module" && from == "null" && blob.is_some() || is_barred
     let maker = Option.Some(own)
     let id = c.host.with_web() { mut w =>
         let top = match w.duty { .Some(d) => d.top, .None => w.inbox }
-        let birth = Birth { url: std.mem.replace(mut slot, .None) ?? nt.net.Url.blank(), name: name.clone(), is_module: kind == "module", credentials, store, home: w.workers.hosts.caller(), maker: std.mem.replace(mut maker, .None) ?? nt.net.Url.blank(), end: theirs, creator: w.inbox, is_secure: is_safe, blob: std.mem.replace(mut blob, .None), is_refused, top }
+        let birth = Birth { url: std.mem.replace(mut slot, .None) ?? nt.net.Url.blank(), name: name.clone(), is_module: kind == "module", credentials, store, home: w.workers.hosts.caller(), maker: std.mem.replace(mut maker, .None) ?? nt.net.Url.blank(), end: theirs, creator: w.inbox, is_secure: is_safe, blob: std.mem.replace(mut blob, .None), is_refused, top, partition: partition.clone(), rules: std.mem.replace(mut rules, .None) ?? [], embedding, is_isolated }
         let made = WorkerRow { is_live: true, end: .Some(ours), held: Value { raw: 0 }, birth: .Some(birth), host: .None, remote: .None, owner: 0, since: 0 }
         if (try w.workers.free.pop()).ok() is .Some(id) {
             w.workers.rows[id.to_u64()] = move made
@@ -497,7 +515,7 @@ priv fn start_worker(h: Host, id: u32, move birth: Birth) -> Started needs { Js,
 /// Opens a worker on a page that belongs to a browser context already. `from` is the number of the page or
 /// worker that made it.
 fn open_worker_host(move page: nt.page.Page, hosts: Hosts, group: u32, id: u32, move birth: Birth, ears: Ears, fleet: FleetRef, from: u32) -> Host needs { Js, std.sys.Clock } {
-    let Birth { url, name, is_module, credentials, store, home, maker, end, creator, top, is_shared, is_secure, blob, is_refused } = move birth
+    let Birth { url, name, is_module, credentials, store, home, maker, end, creator, top, is_shared, is_secure, blob, is_refused, partition, rules, embedding, is_isolated } = move birth
     let (net, owner) = (page.network(), page.net_owner)
     if blob is .Some(b) {
         let slot = Option.Some(nt.net.Blob { owner, is_private: true, ..b })
@@ -507,8 +525,11 @@ fn open_worker_host(move page: nt.page.Page, hosts: Hosts, group: u32, id: u32, 
     let href = url.href()
     page.url = move url
     page.made_by = move maker
+    page.put_rules(rules)
+    page.set_embedding(embedding, is_isolated)
     let request = nt.net.RequestId { raw: 0 }
-    let origin = origin_of(page.url)
+    page.partition = move partition
+    let origin = "${origin_of(page.url)}${page.partition}"
     let tab = store.with({ mut s => s.enter_worker(origin, home.raw, hosts.caller().raw) }) ?? 0
     page.keep_in(store, tab)
     let none = page.doc.handle(nt.dom.ROOT)
@@ -559,12 +580,17 @@ pub fn close_workers(h: Host) needs { Js } {
     part(h)
     if h.with_web({ mut w => std.mem.replace(mut w.duty, .None) }) is .Some(.Some(d)) {
         close_ends(h, [d.end])
+        leave_store(h)
+    } else if h.page.with({ mut p => nt.store.is_frame_tab(p.tab) }) == .Some(true) { leave_store(h) }
+}
+
+/// Gives up the number that a worker or a frame has in the store.
+priv fn leave_store(h: Host) {
+    let _ = h.page.with() { mut p =>
+        let tab = p.tab
+        let _ = p.store.with({ mut s => s.close_tab(tab) })
         // Others may wait for its databases.
-        let _ = h.page.with() { mut p =>
-            let tab = p.tab
-            let _ = p.store.with({ mut s => s.close_tab(tab) })
-            nt.page.call_waiting(p.store)
-        }
+        nt.page.call_waiting(p.store)
     }
 }
 
@@ -661,7 +687,18 @@ priv fn worker_loaded(h: Host, id: nt.net.RequestId, answer: Option<ScriptAnswer
     let is_it = with_duty(h, { mut d => if d.phase is .Loading { request } { request == id } else { false } })
     if is_it != .Some(true) { return false }
     let refused = false
-    if answer is .Some(a) && a.head is .Some(head) && nt.net.Url.parse(head.url, .None) is .Some(u) { refused = !live_at(h, u) }
+    if answer is .Some(a) && a.head is .Some(head) && nt.net.Url.parse(head.url, .None) is .Some(u) {
+        refused = !live_at(h, u)
+        let _ = h.page.with() { mut p =>
+            p.read_rules(head.headers, u)
+            if u.is_http() {
+                // One that asks for less than its creator does not run.
+                let own = nt.net.read_embedding(head.headers, u)
+                if own == .Anything && p.embedding != .Anything { refused = true }
+                p.set_embedding(own, p.is_isolated)
+            }
+        }
+    }
     set_phase(h, .Loaded { text: if !refused && answer is .Some(a) { .Some(script_text(a.bytes)) } else { .None } })
     true
 }
@@ -854,6 +891,8 @@ priv const WORKER_SETUP: str = r#"((poster, closer, importer, name, gone, inside
   defineProperty(page, 'indexedDB', { ...getOwnPropertyDescriptor(page, 'indexedDB'), set: undefined });
   const only = value => defineProperty(page, 'FileReaderSync', { value, writable: true, configurable: true, enumerable: false });
   defineProperty(page, 'FileReaderSync', { get() { const C = inside.__net('FileReaderSync'); only(C); return C; }, set: only, configurable: true, enumerable: false });
+  // Its part comes with that of the files, and puts it here.
+  defineProperty(page, 'FileSystemSyncAccessHandle', { get() { FileSystemFileHandle; return getOwnPropertyDescriptor(page, 'FileSystemSyncAccessHandle').value; }, configurable: true, enumerable: false });
   // So do the fonts, whose part puts them on the global object.
   defineProperty(scope, 'fonts', { get() { return typeof FontFace === 'function' ? getOwnPropertyDescriptor(page, 'fonts')?.get() : undefined; }, configurable: true, enumerable: true });
   const put = (to, n, value) => defineProperty(to, n, { value, writable: true, configurable: true, enumerable: true });

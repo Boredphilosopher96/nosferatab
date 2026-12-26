@@ -10,8 +10,8 @@
 namespace {
 // Further in than any message goes, and less than V8's 300.
 constexpr int kDeepest = 200;
-// V8 gives values of a page with up to 1000 levels, but its own converter ends at 300 and leaves no answer.
-constexpr int kDeepestValue = 2100;
+// V8 gives values of a page with up to 1000 levels, but what turns them into JSON in Chromium ends here.
+constexpr int kDeepestValue = 301;
 constexpr uint64_t kOnes = 0x0101010101010101, kHighs = 0x8080808080808080;
 constexpr uint64_t kOnes16 = 0x0001000100010001, kHighs16 = 0x8000800080008000;
 
@@ -245,6 +245,8 @@ void push_double(std::string &out, double v) {
 struct Writer {
   const uint8_t *at, *end;
   std::string &out;
+  const uint8_t *start;
+  size_t too_deep = 0;
 
   void unit(uint32_t c) {
     static constexpr char kHex[] = "0123456789abcdef";
@@ -311,6 +313,7 @@ struct Writer {
   }
   bool value(int depth) {
     if (end - at >= 7 && at[0] == 0xd8 && at[1] == 0x18 && at[2] == 0x5a) at += 7;
+    if (depth == kDeepestValue) too_deep = size_t(at - start);
     if (at == end || depth == kDeepestValue) return false;
     uint64_t n;
     switch (*at) {
@@ -358,8 +361,10 @@ bool nt_to_cbor(const uint8_t *json, size_t len, std::string *out) {
   r.space();
   return r.at == r.end && uint8_t((*out)[0]) == 0xd8;
 }
-bool nt_to_json(const uint8_t *cbor, size_t len, std::string *out) {
+bool nt_to_json(const uint8_t *cbor, size_t len, std::string *out, size_t *deep) {
   out->reserve(len + len / 16 + 64);
-  Writer w{cbor, cbor + len, *out};
-  return w.value(0) && w.at == w.end;
+  Writer w{cbor, cbor + len, *out, cbor};
+  if (w.value(0)) return w.at == w.end;
+  *deep = w.too_deep;
+  return false;
 }

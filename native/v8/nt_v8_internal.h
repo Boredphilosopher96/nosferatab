@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -23,6 +24,13 @@
 #include "v8-external-memory-accounter.h"
 #include "v8-snapshot.h"
 #include "v8-fast-api-calls.h"
+
+// A function inside V8, by its full name, for the few that its interface leaves out.
+#ifdef __APPLE__
+#define NT_SYMBOL(name) __asm__("_" name)
+#else
+#define NT_SYMBOL(name) __asm__(name)
+#endif
 
 using v8::Local;
 using v8::Value;
@@ -202,6 +210,7 @@ struct Temp { uint32_t serial; const void *where; };
 
 // A class written in JavaScript whose objects a structured clone keeps, see nt_v8_clone_maker.
 struct Clonable { std::string name; v8::Global<v8::Object> prototype; v8::Global<v8::Function> save, make; };
+struct Tried { std::string url; int line = 0, column = 0; };
 struct World {
   nt_v8_rt *rt;
   Group *group;
@@ -209,6 +218,7 @@ struct World {
   bool main;  // the first of its group
   bool worker = false;
   bool bequeaths = false;  // see nt_v8_bequeath
+  bool shares_memory = false;  // see nt_v8_share_memory
   std::string name;
   World *friend_of = nullptr;  // whose objects its scripts may use, until both have globals
   v8::Global<v8::Context> context;
@@ -218,6 +228,8 @@ struct World {
   v8::Global<v8::Function> cloner;  // see nt_v8_mark_hosted
   v8::Global<v8::Function> stand_in;  // asks the host for what a window of another origin shows here
   std::vector<bool> ready;  // interfaces that were set up here
+  bool bars_code = false;    // `eval` fails here, see nt_v8_code_limit
+  std::vector<Tried> barred;  // who tried, or did where that is only watched
   uint64_t loaded = 0;      // the groups of late members that are here, one bit each
   std::unordered_map<uint32_t, v8::Global<v8::Function>> makers;  // by group, see Method::each
   std::vector<v8::Global<v8::Object>> patterns;  // by interface: an object to copy, which no script sees
@@ -304,10 +316,12 @@ struct nt_v8_packet {
   uint8_t *bytes = nullptr;
   size_t len = 0;
   std::vector<SharedStore> buffers;
+  std::vector<SharedStore> shared;  // of each `SharedArrayBuffer`
   std::vector<v8::CompiledWasmModule *> modules;
   std::vector<uint32_t> copied;  // ids of the `ImageBitmap`s in it that do not move
   bool has_errors = false;
   std::vector<std::unique_ptr<nt_v8_packet>> described;  // what `clone` said of objects
+  mutable std::vector<uint8_t> bundle;                    // for nt_v8_packet_bytes
   ~nt_v8_packet();
 };
 
@@ -378,18 +392,19 @@ struct Known {
   // One of them.
   v8::Global<v8::UnboundScript> script;
   v8::Global<v8::UnboundModuleScript> module;
-  // V8 binds a module to another page only by way of its serialized code.
-  std::unique_ptr<v8::ScriptCompiler::CachedData> code;
 };
 
+struct Ahead;
 struct nt_v8_rt {
   // The getter of `Event.isTrusted`, which every kind of event has as its own.
   v8::Global<v8::FunctionTemplate> trusted;
   std::deque<Known> known;     // the most recent last
+  std::vector<Ahead *> ahead;  // scripts that other threads compile, see nt_v8_ahead
   uintptr_t stack_limit = 0;   // what V8 was last told, see Room
   Watch watch;
   v8::Isolate *iso = nullptr;  // starts with the first operation that needs it
   uint64_t heap_limit = 0;
+  bool may_wait = false;  // see nt_v8_may_wait
   int32_t stops = 0;  // how many scripts were stopped
   nt_v8_host host;
   uint64_t user;
@@ -444,6 +459,7 @@ struct nt_v8_rt {
   Import import;  // the one taken last, for its texts
   Failure failure;
   Report taken;
+  v8::Global<v8::StackTrace> thrown_at;  // of the last failure that was no error object
   std::string lent;
   Attributes lent_attributes;
   v8::Global<v8::FunctionTemplate> worker_scope;  // of a worker's global object, whose prototype is not the window's
@@ -458,6 +474,11 @@ struct nt_v8_rt {
   Waiting waiting;
 };
 void nt_send_waiting(nt_v8_rt *);
+// Drops what other threads have compiled or not begun with. nt_ahead_end waits for the rest.
+void nt_ahead_forget(nt_v8_rt *);
+void nt_ahead_end(nt_v8_rt *);
+// Hands over a script that another thread has compiled. False if none has.
+bool nt_ahead_take(nt_v8_rt *, std::string_view text, bool module, const std::function<void(v8::ScriptCompiler::StreamedSource *)> &use);
 
 extern std::atomic<bool> nt_watch_awake;
 void nt_watch_wake();
@@ -572,4 +593,5 @@ bool nt_inspected(const nt_v8_rt *, uint32_t group);
 void nt_inspector_free(nt_v8_rt *);
 // A message for V8's inspector as CBOR, and one of its messages as JSON. False for what V8 must convert.
 bool nt_to_cbor(const uint8_t *json, size_t len, std::string *out);
-bool nt_to_json(const uint8_t *cbor, size_t len, std::string *out);
+// `deep` is where too many levels began, or left alone.
+bool nt_to_json(const uint8_t *cbor, size_t len, std::string *out, size_t *deep);

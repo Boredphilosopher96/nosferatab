@@ -2,11 +2,17 @@
 /// whoever keeps them encrypts them. `sessionStorage` is never part of it, as in Chromium.
 namespace nt.store
 
-/// Origins that have something in `localStorage`, IndexedDB or `caches`.
+/// Between an origin and the site of the page around it, for frames of other sites. Chromium keeps
+/// their storage apart, and here it lasts as long as the context.
+pub const PARTITION: str = "^"
+
+/// Origins that have something in `localStorage`, IndexedDB, `caches` or files.
 pub fn Store.origins(s: Store) -> Vec<str> {
     let out = [p.origin.clone() for p in s.places if p.tab == 0 && !p.origin.is_empty() && !p.area.items.is_empty()]
     for d in s.library.databases { if !out.contains(d.origin) { out.push(d.origin.clone()) } }
     for c in s.shed.caches { if !c.is_gone && !out.contains(c.origin) { out.push(c.origin.clone()) } }
+    for n in s.files.nodes { if !out.contains(n.origin) { out.push(n.origin.clone()) } }
+    out.retain({ o => !o.contains(PARTITION) })
     out
 }
 
@@ -18,13 +24,26 @@ pub fn Store.changed(s: Store) -> Vec<str> {
     for g in s.library.gone { if !out.contains(g.0) { out.push(g.0.clone()) } }
     for c in s.shed.caches { if c.dirty && !c.is_gone && !out.contains(c.origin) { out.push(c.origin.clone()) } }
     for g in s.shed.gone { if !out.contains(g.0) { out.push(g.0.clone()) } }
+    for n in s.files.nodes { if n.dirty && !out.contains(n.origin) { out.push(n.origin.clone()) } }
+    for g in s.files.gone { if !out.contains(g.0) { out.push(g.0.clone()) } }
+    out.retain({ o => !o.contains(PARTITION) })
     out
 }
 
 /// Deletes what the origin stored. Its pages keep working and find nothing. Later, [[Store.changed]] has it.
 pub fn Store.remove(mut s: Store, origin: view str) {
+    let parts: Vec<str> = [p.origin.clone() for p in s.places if p.tab == 0]
+    for d in s.library.databases { parts.push(d.origin.clone()) }
+    for c in s.shed.caches { if !c.is_gone { parts.push(c.origin.clone()) } }
+    for n in s.files.nodes { parts.push(n.origin.clone()) }
+    for p in parts { if p.starts_with("$origin$PARTITION") { s.remove_key(p) } }
+    s.remove_key(origin)
+}
+
+priv fn Store.remove_key(mut s: Store, origin: view str) {
     if s.find(origin, 0) is .Some(i) { let _ = s.change(i.to_u32(), { mut a => a.clear() }) }
     s.drop_caches(origin)
+    s.drop_files(origin)
     let i: u64 = 0
     while i < s.library.databases.len() {
         let (is_own, id) = (s.library.databases[i].origin == origin, s.library.databases[i].id)
@@ -72,7 +91,7 @@ pub fn Store.pack(mut s: Store, origin: view str) -> Vec<u8> {
     for g in s.library.gone { if g.0 == origin { s.library.gone_sent.push(g.clone()) } }
     s.library.gone.retain({ g => g.0 != origin })
     for i in 0..s.library.databases.len() {
-        if s.library.databases[i].origin != origin { continue }
+        if s.library.databases[i].origin != origin || s.library.databases[i].version == 0.0 { continue }
         s.library.databases[i].sent = s.library.databases[i].dirty
         s.library.databases[i].dirty = false
         let id = s.library.databases[i].id
@@ -97,6 +116,16 @@ pub fn Store.pack(mut s: Store, origin: view str) -> Vec<u8> {
         s.shed.caches[i].sent = s.shed.caches[i].dirty
         s.shed.caches[i].dirty = false
         put_cache(mut out, s.shed.caches[i])
+    }
+    s.files.gone_sent.retain({ g => g.0 != origin })
+    for g in s.files.gone { if g.0 == origin { s.files.gone_sent.push(g.clone()) } }
+    s.files.gone.retain({ g => g.0 != origin })
+    for i in 0..s.files.nodes.len() {
+        if s.files.nodes[i].origin != origin { continue }
+        s.files.nodes[i].sent = s.files.nodes[i].dirty
+        s.files.nodes[i].dirty = false
+        s.files.nodes[i].is_saved = true
+        put_file(mut out, s.files.nodes[i])
     }
     out
 }
@@ -124,6 +153,13 @@ pub fn Store.take_back(mut s: Store, origin: view str) {
         s.shed.caches[i].dirty = s.shed.caches[i].dirty || s.shed.caches[i].sent
         s.shed.caches[i].sent = false
     }
+    for g in s.files.gone_sent { if g.0 == origin { s.files.gone.push(g.clone()) } }
+    s.files.gone_sent.retain({ g => g.0 != origin })
+    for i in 0..s.files.nodes.len() {
+        if s.files.nodes[i].origin != origin { continue }
+        s.files.nodes[i].dirty = s.files.nodes[i].dirty || s.files.nodes[i].sent
+        s.files.nodes[i].sent = false
+    }
 }
 
 priv fn copy_undo(u: Undo) -> Undo {
@@ -133,7 +169,7 @@ priv fn copy_undo(u: Undo) -> Undo {
     }
 }
 
-priv struct Packed { items: Vec<(str, str)>, databases: Vec<Database>, caches: Vec<Cache> }
+priv struct Packed { items: Vec<(str, str)>, databases: Vec<Database>, caches: Vec<Cache>, files: Vec<FileNode> }
 
 /// What [[Store.pack]] put into bytes, or `None` for others.
 priv fn read_pack(bytes: [u8], origin: view str) -> Option<Packed> {
@@ -142,20 +178,22 @@ priv fn read_pack(bytes: [u8], origin: view str) -> Option<Packed> {
     let items: Option<Vec<(str, str)>> = .None
     let databases: Vec<Database> = []
     let caches: Vec<Cache> = []
+    let files: Vec<FileNode> = []
     while at < bytes.len() {
         let kind = read_byte(bytes, mut at)?
         if kind == DATABASE { databases.push(read_database(bytes, mut at, origin)?) }
         else if kind == CACHE { caches.push(read_cache(bytes, mut at, origin)?) }
+        else if kind == FILE { files.push(read_file_node(bytes, mut at, origin)?) }
         else if kind == ITEMS && items.is_none() { items = .Some(read_items(bytes, mut at)?) }
         else { return .None }
     }
-    .Some(Packed { items: items ?? [], databases, caches })
+    .Some(Packed { items: items ?? [], databases, caches, files })
 }
 
 /// Puts back what [[Store.pack]] gave, in place of what is there. Do it before the origin's scripts
 /// run: a database that one has open stays as it is. False, and no change, for other bytes.
 pub fn Store.unpack(mut s: Store, origin: view str, bytes: [u8]) -> bool {
-    let Packed { items, databases, caches } = read_pack(bytes, origin) ?? return false
+    let Packed { items, databases, caches, files } = read_pack(bytes, origin) ?? return false
     let i = s.place(origin, 0).to_u64()
     let area = Area.new(s.key)
     for (k, v) in items { if !area.set(k, v) { return false } }
@@ -172,6 +210,11 @@ pub fn Store.unpack(mut s: Store, origin: view str, bytes: [u8]) -> bool {
     s.shed.gone.retain({ g => g.0 != origin })
     s.shed.caches.retain({ c => c.is_gone || c.origin != origin })
     for c in move caches { s.shed.add(move c) }
+    s.files.gone.retain({ g => g.0 != origin })
+    let open = s.files.open_nodes()
+    s.files.retain({ n => n.origin != origin || open.contains(n.id) })
+    for n in move files { s.files.add(move n) }
+    s.files.mend(origin)
     true
 }
 
@@ -181,10 +224,10 @@ priv fn Library.add(mut l: Library, move d: Database) {
 }
 
 /// Takes over what another browser packed in the meantime, and keeps the changes made here since the last
-/// pack or unpack: each item of `localStorage`, whole databases and whole caches. False, and no change, for bytes
+/// pack or unpack: each item of `localStorage`, and whole databases, caches and files. False, and no change, for bytes
 /// that [[Store.pack]] didn't give.
 pub fn Store.absorb(mut s: Store, origin: view str, bytes: [u8]) -> bool {
-    let Packed { items, databases, caches } = read_pack(bytes, origin) ?? return false
+    let Packed { items, databases, caches, files } = read_pack(bytes, origin) ?? return false
     let i = s.place(origin, 0).to_u64()
     let area = Area.new(s.key)
     for (k, v) in items { if !area.set(k, v) { return false } }
@@ -219,6 +262,13 @@ pub fn Store.absorb(mut s: Store, origin: view str, bytes: [u8]) -> bool {
         if s.shed.named(origin, c.name) is .Some(k) && s.shed.caches[k].dirty { continue }
         s.shed.add(move c)
     }
+    // And for files. One that is open here stays.
+    let open = s.files.open_nodes()
+    s.files.retain({ n => n.origin != origin || n.dirty || open.contains(n.id) })
+    let gone: std.SecureMap<str, bool> = std.SecureMap.with_key(s.key)
+    for g in s.files.gone { if g.0 == origin { gone.insert(g.1.clone(), true) } }
+    for n in move files { if !gone.contains(n.path) { s.files.add(move n) } }
+    s.files.mend(origin)
     true
 }
 
