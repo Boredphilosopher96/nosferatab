@@ -75,13 +75,48 @@ pub struct MinMax {
     pub by_height: bool = false
 }
 
-/// A result of a box that starts a formatting context, which depends on `space` alone.
+/// An answer: a result of a box and what it depends on. That is `space` alone for a box that starts
+/// a formatting context, where `flow` is 0. For others it is the row in `Work.flows` too.
 @derive(Copy)
-priv struct Cached { space: Space, result: ResultId, next: u32 }
+priv struct Cached { space: Space, result: ResultId, flow: u32, next: u32 }
+
+/// What a box continues, and what it told its parent. Heights are relative to `Flow.at`, so the
+/// answer holds wherever the box is. There are only answers for places without floats.
+@derive(Copy)
+priv struct FlowAnswer { strut: MarginStrut, forced: Option<nt.base.Lu>, laid: Laid }
+
+/// How the answers of a box relate to the current layout. See "Answers of earlier layouts" in
+/// kept.blood.
+@derive(Copy)
+priv struct Memo {
+    /// Newest answer in `Work.cached`, 0 for none.
+    first: u32
+    /// The layout this was last used in.
+    round: u32
+    /// Answers in the list, and how many of the oldest this layout has asked for.
+    count: u8
+    valid: u8
+    /// The boxes inside have been asked what the valid answers needed.
+    is_awake: bool
+    /// Some answer is not in the list, so a later layout can't follow it.
+    is_lost: bool
+    /// The layout that the box was last changed for.
+    cleared: u32
+}
+priv const NO_MEMO: Memo = Memo { first: 0, round: 0, count: 0, valid: 0, is_awake: false, is_lost: false, cleared: 0 }
 
 /// Content widths of a box's children, measured for one height of the box.
 @derive(Copy)
-priv struct Widths { inner_height: Option<nt.base.Lu>, limits: (Option<nt.base.Lu>, Option<nt.base.Lu>), sizes: MinMax, next: u32 }
+priv struct Widths {
+    inner_height: Option<nt.base.Lu>
+    limits: (Option<nt.base.Lu>, Option<nt.base.Lu>)
+    sizes: MinMax
+    /// The layout that last used them.
+    round: u32
+    /// Measuring laid boxes out, so the next layout has to do it again.
+    is_brief: bool
+    next: u32
+}
 
 /// Flex and grid measure an item in one space and place it in another, and nested containers do so
 /// for each of their own passes. Remembering only the last answer would lay out the innermost box
@@ -96,7 +131,10 @@ pub struct Work {
     pub pieces: Vec<TextPiece>
     pub glyphs: Vec<nt.text.Glyph>
     /// See [[Tree]].
-    pub margins: Vec<ItemMargins>
+    /// Margins of the items that containers are placing now, and then by the container's result. Sorted,
+    /// since results are numbered as they are finished.
+    priv noted: Vec<ItemMargins>
+    priv margins: Vec<(ResultId, ItemMargins)>
     /// The page's fonts and shaped words, taken out of its styles while layout runs.
     pub text: nt.text.Text
     pub floats: Exclusions
@@ -104,8 +142,9 @@ pub struct Work {
     pub ledger: nt.base.Ledger
     /// Out-of-flow boxes that have their place, by containing block. See positioned.blood.
     priv positioned: Vec<Positioned>
-    /// See scroll.blood.
+    /// See scroll.blood. `tail_at` has the last row of a child, by result.
     priv tails: Vec<Tail>
+    priv tail_at: Vec<u32>
     /// Containing blocks named by [[Work.put_positioned_in]].
     priv areas: Vec<nt.base.Rect>
     /// See [[Work.name_area]]. Sorted by result, since results are numbered as they are finished.
@@ -121,11 +160,17 @@ pub struct Work {
     priv grids: Vec<UsedGrid>
     priv track_ranges: Vec<UsedRange>
     priv track_sizes: Vec<nt.base.Lu>
+    /// Counts layouts, from 1.
+    priv round: u32
+    /// Boxes whose content widths are being measured, innermost last. `true` once that took layout.
+    priv measuring: Vec<(BoxId, bool)>
     /// Answers as linked lists, newest first. Row 0 ends a list.
     priv cached: Vec<Cached>
+    priv flows: Vec<FlowAnswer>
     priv widths: Vec<Widths>
-    /// First answer in `cached` and in `widths`, by box.
-    priv first_cached: Vec<u32>
+    /// By box.
+    priv memos: Vec<Memo>
+    /// First row in `widths`, by box.
     priv first_widths: Vec<u32>
     priv depth: u32
     /// How often any box was measured or laid out.
@@ -145,11 +190,12 @@ pub const MAX_DEPTH: u32 = 400
 pub fn Work.new(boxes: u64, move text: nt.text.Text, move ledger: nt.base.Ledger) -> Work {
     let zero = nt.base.Size { w: nt.base.Lu.zero(), h: nt.base.Lu.zero() }
     Work {
-        items: [Item.new(.Box, BoxId.none(), zero)], placed: [], open: [], pieces: [], glyphs: [], margins: [], text: move text
-        floats: Exclusions.new(), inlines: InlineState.new(), ledger: move ledger, positioned: [], tails: [], areas: [], named: [], natural: .None, menus: [], nesting: 0, grids: [], track_ranges: [], track_sizes: []
-        cached: [Cached { space: Space.new(), result: ResultId.none(), next: 0 }]
-        widths: [Widths { inner_height: .None, limits: (.None, .None), sizes: MinMax { min: zero.w, max: zero.w }, next: 0 }]
-        first_cached: Vec.filled(boxes, 0), first_widths: Vec.filled(boxes, 0), depth: 0, spent: 0
+        items: [Item.new(.Box, BoxId.none(), zero)], placed: [], open: [], pieces: [], glyphs: [], text: move text
+        floats: Exclusions.new(), inlines: InlineState.new(), ledger: move ledger, positioned: [], tails: [NO_TAIL], tail_at: [], areas: [], named: [], noted: [], margins: [], natural: .None, menus: [], nesting: 0, grids: [], track_ranges: [], track_sizes: []
+        round: 1, measuring: [], cached: [Cached { space: Space.new(), result: ResultId.none(), flow: 0, next: 0 }]
+        flows: [FlowAnswer { strut: MarginStrut.new(), forced: .None, laid: isolated(ResultId.none(), zero.w) }]
+        widths: [Widths { inner_height: .None, limits: (.None, .None), sizes: MinMax { min: zero.w, max: zero.w }, round: 0, is_brief: false, next: 0 }]
+        memos: Vec.filled(boxes, NO_MEMO), first_widths: Vec.filled(boxes, 0), depth: 0, spent: 0
         spare: FlexSpare { items: [], lines: [], boxes: [] }, tables: [], frames: [], sized_table: BoxId.none()
     }
 }
@@ -167,17 +213,39 @@ pub fn Work.note_margins(mut w: Work, input: Input, box: BoxId, vertical: bool, 
     let raw = input.styles.surround_of(c.style).margin
     let (a, b) = if vertical { (raw.top, raw.bottom) } else { (raw.left, raw.right) }
     if a is .Px(_) && b is .Px(_) { return }
-    let last = w.margins.len()
-    if last == 0 || w.margins[last - 1].node != c.node {
-        w.margins.push(ItemMargins { node: c.node, used: nt.style.Sides { top: zero(), right: zero(), bottom: zero(), left: zero() } })
+    let last = w.noted.len()
+    if last == 0 || w.noted[last - 1].node != c.node {
+        w.noted.push(ItemMargins { node: c.node, used: nt.style.Sides { top: zero(), right: zero(), bottom: zero(), left: zero() } })
         last += 1
     }
     if vertical {
-        w.margins[last - 1].used.top = start
-        w.margins[last - 1].used.bottom = end
+        w.noted[last - 1].used.top = start
+        w.noted[last - 1].used.bottom = end
     } else {
-        w.margins[last - 1].used.left = start
-        w.margins[last - 1].used.right = end
+        w.noted[last - 1].used.left = start
+        w.noted[last - 1].used.right = end
+    }
+}
+
+/// Where the margins noted for the next container start. See [[Work.keep_margins]].
+@inline pub fn Work.noted(w: Work) -> u64 { w.noted.len() }
+
+/// Ties the margins noted since `mark` to the finished container.
+pub fn Work.keep_margins(mut w: Work, mark: u64, result: ResultId) {
+    for i in mark..w.noted.len() { w.margins.push((result, w.noted[i])) }
+    w.noted.truncate(mark)
+}
+
+fn Work.list_margins(w: Work, result: ResultId, mut out: Vec<ItemMargins>) {
+    let low: u64 = 0
+    let high = w.margins.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if w.margins[middle].0.raw < result.raw { low = middle + 1 } else { high = middle }
+    }
+    while low < w.margins.len() && w.margins[low].0 == result {
+        out.push(w.margins[low].1)
+        low += 1
     }
 }
 
@@ -261,18 +329,55 @@ pub fn Work.leaf(mut w: Work, item: Item) -> ResultId {
 
 @inline pub fn Work.item(w: Work, r: ResultId) -> Item { w.items[r.at()] }
 
-/// The finished layout of a formatting context root, if it was laid out in this very space.
-pub fn Work.known(w: Work, box: BoxId, space: Space) -> Option<ResultId> {
-    let at = w.first_cached[box.at()].to_u64()
+/// The state of a box's answers, ready for this layout.
+fn Work.touch(mut w: Work, box: BoxId) -> Memo {
+    let m = w.memos[box.at()]
+    if m.round == w.round { return m }
+    m = if m.is_lost { Memo { round: w.round, cleared: m.cleared, ..NO_MEMO } } else { Memo { round: w.round, valid: 0, is_awake: false, ..m } }
+    w.memos[box.at()] = m
+    m
+}
+
+/// The answer of a box to this very question, if this layout or the one before it has it.
+fn Work.known(mut w: Work, box: BoxId, space: Space, flow: Option<Flow>) -> u32 {
+    let m = w.touch(box)
+    let skip = m.count - m.valid
+    // The row of the first answer that this layout has not asked for yet.
+    let ahead: u32 = 0
+    let at = m.first
     while at != 0 {
-        if w.cached[at].space == space { return .Some(w.cached[at].result) }
-        at = w.cached[at].next.to_u64()
+        if skip == 0 {
+            if w.fits(at, space, flow) { return at }
+        } else {
+            skip -= 1
+            ahead = at
+        }
+        at = w.cached[at.to_u64()].next
     }
-    .None
+    if ahead == 0 || !w.fits(ahead, space, flow) { return 0 }
+    w.memos[box.at()].valid += 1
+    ahead
+}
+
+@inline fn Work.fits(w: Work, at: u32, space: Space, flow: Option<Flow>) -> bool {
+    let c = w.cached[at.to_u64()]
+    if c.space != space { return false }
+    match flow {
+        .None => c.flow == 0
+        .Some(f) => {
+            if c.flow == 0 { return false }
+            let a = w.flows[c.flow.to_u64()]
+            a.strut == f.strut && a.forced == moved_by(f.forced, zero().sub(f.at.y))
+        }
+    }
+}
+
+@inline priv fn moved_by(v: Option<nt.base.Lu>, by: nt.base.Lu) -> Option<nt.base.Lu> {
+    match v { .Some(y) => .Some(y.add(by)), .None => .None }
 }
 
 /// The newest answer for a box, to go through with [[Work.answer]]. 0 when there is none.
-pub fn Work.first_answer(w: Work, box: BoxId) -> u32 { w.first_cached[box.at()] }
+pub fn Work.first_answer(w: Work, box: BoxId) -> u32 { w.memos[box.at()].first }
 /// The space and the result of an answer, and the answer after it.
 pub fn Work.answer(w: Work, at: u32) -> (Space, ResultId, u32) {
     let c = w.cached[at.to_u64()]
@@ -310,42 +415,62 @@ pub fn Work.has_child_in_flow(w: Work, result: ResultId) -> bool {
     false
 }
 
-pub fn Work.keep(mut w: Work, box: BoxId, space: Space, result: ResultId) {
-    let first = w.first_cached[box.at()]
-    let last = first
-    let count: u32 = 0
-    let at = first
-    while at != 0 {
-        count += 1
-        if count == ANSWERS {
-            // The list is full: its oldest row takes the new answer and moves to the front.
-            w.cached[last.to_u64()].next = 0
-            w.cached[at.to_u64()] = Cached { space, result, next: first }
-            w.first_cached[box.at()] = at
-            return
-        }
+/// Adds an answer to a box that is awake. `flow` is a row in `Work.flows`.
+fn Work.keep(mut w: Work, box: BoxId, space: Space, result: ResultId, flow: u32) {
+    let m = w.memos[box.at()]
+    if m.count.to_u32() < ANSWERS {
+        w.cached.push(Cached { space, result, flow, next: m.first })
+        w.memos[box.at()] = Memo { first: (w.cached.len() - 1).to_u32(), count: m.count + 1, valid: m.count + 1, ..m }
+        return
+    }
+    // The list is full: its oldest row takes the new answer and moves to the front.
+    let last = m.first
+    let at = w.cached[last.to_u64()].next
+    while w.cached[at.to_u64()].next != 0 {
         last = at
         at = w.cached[at.to_u64()].next
     }
-    w.first_cached[box.at()] = w.cached.len().to_u32()
-    w.cached.push(Cached { space, result, next: first })
+    w.cached[last.to_u64()].next = 0
+    w.cached[at.to_u64()] = Cached { space, result, flow, next: m.first }
+    w.memos[box.at()] = Memo { first: at, is_lost: true, ..m }
+}
+
+/// As [[Work.keep]] for a box that continues the formatting context of its parent.
+fn Work.keep_flow(mut w: Work, box: BoxId, space: Space, flow: Flow, laid: Laid) {
+    let up = zero().sub(flow.at.y)
+    w.flows.push(FlowAnswer { strut: flow.strut, forced: moved_by(flow.forced, up), laid: Laid { top: moved_by(laid.top, up), ..laid } })
+    w.keep(box, space, laid.result, (w.flows.len() - 1).to_u32())
+}
+
+/// What `keep_flow` kept, at the place where the box is now.
+fn Work.laid_at(w: Work, answer: u32, y: nt.base.Lu) -> Laid {
+    let laid = w.flows[w.cached[answer.to_u64()].flow.to_u64()].laid
+    Laid { top: moved_by(laid.top, y), ..laid }
 }
 
 /// `limits` are what percentages in the box's own limits on width and height refer to, where they count.
 /// Sizes that no height has a say in answer for every `inner_height`, also when, as with `auto-fill`
-/// rows, they would come out differently: Blink's cache does the same.
-pub fn Work.known_widths(w: Work, box: BoxId, inner_height: Option<nt.base.Lu>, limits: (Option<nt.base.Lu>, Option<nt.base.Lu>)) -> Option<MinMax> {
-    let at = w.first_widths[box.at()].to_u64()
+/// rows, they would come out differently: Blink's cache does the same. Those of an earlier layout
+/// answer only for the height they were measured with, because the full layout would measure again.
+fn Work.known_widths(mut w: Work, box: BoxId, inner_height: Option<nt.base.Lu>, limits: (Option<nt.base.Lu>, Option<nt.base.Lu>)) -> u32 {
+    let at = w.first_widths[box.at()]
+    let old: u32 = 0
     while at != 0 {
-        let m = w.widths[at]
-        if m.limits == limits && (m.inner_height == inner_height || !m.sizes.by_height) { return .Some(m.sizes) }
-        at = m.next.to_u64()
+        let m = w.widths[at.to_u64()]
+        if m.limits == limits {
+            if m.round == w.round {
+                if m.inner_height == inner_height || !m.sizes.by_height { return at }
+            } else if m.inner_height == inner_height && !m.is_brief { old = at }
+        }
+        at = m.next
     }
-    .None
+    if old != 0 { w.widths[old.to_u64()].round = w.round }
+    old
 }
 
-pub fn Work.keep_widths(mut w: Work, box: BoxId, inner_height: Option<nt.base.Lu>, limits: (Option<nt.base.Lu>, Option<nt.base.Lu>), sizes: MinMax) {
+fn Work.keep_widths(mut w: Work, box: BoxId, m: Widths) {
     let first = w.first_widths[box.at()]
+    let row = Widths { round: w.round, next: first, ..m }
     let last = first
     let count: u32 = 0
     let at = first
@@ -353,7 +478,7 @@ pub fn Work.keep_widths(mut w: Work, box: BoxId, inner_height: Option<nt.base.Lu
         count += 1
         if count == ANSWERS {
             w.widths[last.to_u64()].next = 0
-            w.widths[at.to_u64()] = Widths { inner_height, limits, sizes, next: first }
+            w.widths[at.to_u64()] = row
             w.first_widths[box.at()] = at
             return
         }
@@ -361,11 +486,11 @@ pub fn Work.keep_widths(mut w: Work, box: BoxId, inner_height: Option<nt.base.Lu
         at = w.widths[at.to_u64()].next
     }
     w.first_widths[box.at()] = w.widths.len().to_u32()
-    w.widths.push(Widths { inner_height, limits, sizes, next: first })
+    w.widths.push(row)
 }
 
 /// How often boxes may be measured before layout begins to save work. No ordinary page comes near it.
-priv fn Work.allowance(w: Work) -> u64 { 100000 + 50 * w.first_cached.len() }
+fn Work.allowance(w: Work) -> u64 { 100000 + 50 * w.memos.len() }
 
 /// Whether a container may lay out its children once more because the first pass changed what they
 /// were measured with. Nested containers that all do so double the work at each level, which would
