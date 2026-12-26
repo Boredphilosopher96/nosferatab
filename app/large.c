@@ -33,11 +33,13 @@
 /* Blocks kept for reuse, because the system has to clear new pages. macOS takes the pages of a kept block back
  * whenever it needs memory, and doesn't count them as ours, so that reserve can be large. Linux has nothing like it. */
 #ifdef __APPLE__
+#define kCanLend 1
 #define kKept 64
 #define kKeptBytes ((size_t)256 << 20)
 static int lend(void *p, size_t n) { return madvise(p, n, MADV_FREE_REUSABLE) == 0; }
 static int take_back(void *p, size_t n) { return madvise(p, n, MADV_FREE_REUSE) == 0; }
 #else
+#define kCanLend 0
 #define kKept 16
 #define kKeptBytes ((size_t)16 << 20)
 static int lend(void *p, size_t n) { (void)p; (void)n; return 1; }
@@ -73,7 +75,9 @@ static int sys_memalign(void **out, size_t align, size_t size) {
 #define FIND() ((void)0)
 #endif
 
-typedef struct { uintptr_t at; size_t size, used, room; } Block; /* `used`: how much of it may have been written to */
+/* `used`: how much of it has pages, because it was written to at some time. Of those, the ones from `size` on are
+ * lent to the system, on macOS. */
+typedef struct { uintptr_t at; size_t size, used, room; } Block;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static Block blocks[kSlots]; /* by address, open addressing; empty where `at` is 0 */
 static uint32_t count;
@@ -116,8 +120,12 @@ static void *take(size_t size, int clean) {
   pthread_mutex_lock(&lock);
   if (!clean) {
     int best = -1;
-    for (int i = 0; i < kKept; i++)
-      if (kept[i].room >= size && kept[i].used <= size + size / 2 && kept[i].used >= size / 4 && (best < 0 || kept[i].used > kept[best].used)) best = i;
+    /* The smallest that has all pages, or else the one with the most. Where nothing can be lent, a small block
+     * must not hold a large one's pages. */
+    for (int i = 0; i < kKept; i++) {
+      if (kept[i].room < size || (!kCanLend && (kept[i].used > size + size / 2 || kept[i].used < size / 4))) continue;
+      if (best < 0 || (kept[i].used >= size ? kept[best].used < size || kept[i].used < kept[best].used : kept[i].used > kept[best].used)) best = i;
+    }
     if (best >= 0) {
       b = kept[best];
       kept_bytes -= b.used;
@@ -125,7 +133,7 @@ static void *take(size_t size, int clean) {
     }
   }
   pthread_mutex_unlock(&lock);
-  if (b.at && !take_back((void *)b.at, b.used)) {
+  if (b.at && !take_back((void *)b.at, b.used < size ? b.used : size)) {
     munmap((void *)b.at, b.room);
     b.at = 0;
   }
@@ -156,7 +164,7 @@ static int give(void *p) {
   int n = 0;
   if (b.used <= kKeptBytes / 4) {
     pthread_mutex_unlock(&lock);
-    if (!lend((void *)b.at, b.used)) { munmap((void *)b.at, b.room); return 1; }
+    if (!lend((void *)b.at, b.size)) { munmap((void *)b.at, b.room); return 1; }
     pthread_mutex_lock(&lock);
     int at = -1;
     for (int i = 0; i < kKept; i++) if (!kept[i].at) at = i;
@@ -231,19 +239,26 @@ void *memalign(size_t align, size_t size) { return aligned_alloc(align, size); }
 static void *grow_ours(void *old, size_t have, size_t size, int *moved) {
   *moved = 0;
   if (size >= kLarge / 2) {
-    size_t to = whole(size), cut = 0, room = 0;
+    size_t to = whole(size), cut = 0, room = 0, from = 0, until = 0;
     pthread_mutex_lock(&lock);
     Block *b = find((uintptr_t)old);
     if (to <= b->room) {
       large_bytes += to - b->size;
-      b->size = to;
+      from = b->size;
+      until = b->used < to ? b->used : to;
       if (b->used < to) b->used = to;
-      else if (b->used > to + to / 4) { cut = b->used; b->used = to; }
+      else if (!kCanLend && b->used > to + to / 4) { cut = b->used; b->used = to; }
+      b->size = to;
       room = 1;
     }
     pthread_mutex_unlock(&lock);
     /* What a list no longer needs goes back, but its addresses stay. */
     if (cut) mmap((char *)old + to, cut - to, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE | MAP_FIXED, -1, 0);
+    if (room && kCanLend) {
+      if (to < from) (void)lend((char *)old + to, from - to);
+      /* These pages were lent when the block was smaller. If that fails they still can be written to. */
+      else if (until > from) (void)take_back((char *)old + from, until - from);
+    }
     if (room) return old;
   }
   void *p = malloc(size);
