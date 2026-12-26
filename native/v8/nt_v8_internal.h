@@ -127,7 +127,7 @@ struct Failure {
   std::string message, url, stack;
   uint32_t line = 0, column = 0;
 };
-struct Report { uint32_t kind = 0, world = 0; v8::Global<v8::Promise> promise; Failure failure; };
+struct Report { uint32_t kind = 0, world = 0; v8::Global<v8::Promise> promise; Failure failure; bool muted = false; };
 struct Attributes { std::string type, unknown; };
 // A call of import() that waits for its module.
 struct Import {
@@ -200,6 +200,7 @@ struct nt_v8_rt {
   Watch watch;
   v8::Isolate *iso = nullptr;  // starts with the first operation that needs it
   uint64_t heap_limit = 0;
+  bool muted_scripts = false;  // one ran with NT_MUTED
   nt_v8_host host;
   uint64_t user;
   std::deque<Method> methods;  // stable addresses

@@ -119,6 +119,9 @@ NT_API uint32_t nt_v8_world_open(nt_v8_rt *, const nt_v8_page *page, const uint8
  * no longer reach the host. */
 NT_API void nt_v8_world_close(nt_v8_rt *, uint32_t world);
 
+/* Added to a line. In nt_v8_run: the page may not learn what goes wrong in this script. In
+ * nt_v8_failure: it is about such a script. */
+#define NT_MUTED 0x80000000u
 NT_API nt_v8_val nt_v8_run(nt_v8_rt *, uint32_t world, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len, uint32_t line); /* (js) */
 /* A value that is no longer alive is not called, and the result is `undefined`. */
 NT_API nt_v8_val nt_v8_invoke(nt_v8_rt *, uint32_t world, nt_v8_val function, nt_v8_val self, const nt_v8_val *args, size_t argc); /* (js) */

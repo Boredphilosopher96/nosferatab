@@ -57,6 +57,13 @@ layer Echo(h: u64): nt.net.Fetcher {
                 headers.push(nt.net.Header { name: "Cache-Control", value: "max-age=60" })
                 body.push_bytes(std.bytes.of_str(nt.net.find_header(request.headers, "x-n") ?? "none"))
             }
+            "/hidden" => { body.push_bytes(std.bytes.of_str("SECRET")) }
+            "/bad.js" => { body.push_bytes(std.bytes.of_str("SECRET")) }
+            "/late.js" => { body.push_bytes(std.bytes.of_str("setTimeout(() => { throw Error('SECRET') }); Promise.reject('SECRET')")) }
+            "/dot.png" => {
+                headers = [nt.net.Header { name: "Content-Type", value: "image/png" }, nt.net.Header { name: "Access-Control-Allow-Origin", value: "*" }].to_vec()
+                body.push_bytes([0x89, 'P', 'N', 'G', 13, 10, 26, 10, 0, 0, 0, 13, 'I', 'H', 'D', 'R', 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1f, 0x15, 0xc4, 0x89])
+            }
             "/gone" => {
                 status = 404
                 body.push_bytes(std.bytes.of_str("no"))
@@ -233,6 +240,53 @@ test "fetch sends what it is given and reads what comes" {
             ("{ const c = new AbortController(); const p = fetch('/slow', { signal: c.signal }); setTimeout(() => c.abort(), 5); return p; }", "\"AbortError: signal is aborted without reason\"")
             ("{ let n = 0, all = ''; for await (const x of (await fetch('/json')).body.pipeThrough(new TextDecoderStream())) { n++; all += x; } return [n, all]; }", "[2,\"{\\\"a\\\":[1,\\\"\u{e9}\\\"]}\"]")
             ("{ const r = await fetch('/json'), s = r.clone(); return [await r.text() === await s.text(), (await new Response('x').blob()).type]; }", "[true,\"text/plain;charset=utf-8\"]")
+        ])
+    }
+}
+
+test "nothing of another origin reaches the page, whatever it changes" {
+    provide { Native, WebSym } {
+        asks([
+            ("{ const seen = [], push = Array.prototype.push; Array.prototype.push = function(...a) { for (const x of a) if (x instanceof Uint8Array) seen[seen.length] = x.length; return push.apply(this, a); }; const r = await fetch('https://other.test/hidden', { mode: 'no-cors' }); await new Promise(f => setTimeout(f, 20)); Array.prototype.push = push; return [seen, r.type, r.status, r.url, [...r.headers], await r.text()]; }",
+                "[[],\"opaque\",0,\"\",[],\"\"]")
+            ("{ const has = Set.prototype.has; Set.prototype.has = () => false; const r = await fetch('/p', { headers: { Origin: 'http://evil.test', Cookie: 'a=b', 'X-A': '1' } }); Set.prototype.has = has; return r.text(); }", "\"GET x-a=1|\"")
+            ("fetch('https://other.test/open', { mode: 'no-cors', method: 'PUT' })", "\"TypeError: Failed to execute 'fetch' on 'Window': 'PUT' is unsupported in no-cors mode.\"")
+        ])
+    }
+}
+
+test "import() of a module that is here gives other tasks their turn" {
+    provide { Native, WebSym } {
+        asks([
+            ("{ await new Promise(f => setTimeout(f)); const u = 'data:text/javascript,export default 1'; await import(u); let n = 0; const again = () => { if (n < 1e9 && n >= 0) { n++; import(u).then(again); } }; again(); await new Promise(f => setTimeout(f, 5)); const more = n > 3; n = -1; return more; }", "true")
+            ("new Promise(f => setTimeout(f)).then(() => Promise.allSettled([import('https://app.test/json'), import('https://app.test/json', { with: { type: 'json' } }), import('https://app.test/bad.js', { with: { type: 'json' } })])).then(all => all.map(r => r.status))", "[\"rejected\",\"fulfilled\",\"rejected\"]")
+        ])
+    }
+}
+
+test "tasks that start each other for ever don't keep a timer from its time" {
+    provide { Native, WebSym } {
+        asks([("new Promise(f => { onmessage = () => postMessage(1, '*'); postMessage(1, '*'); setTimeout(() => { onmessage = null; f('timer'); }, 50); })", "\"timer\"")])
+    }
+}
+
+test "errors of another origin's scripts say nothing" {
+    provide { Native, WebSym } {
+        asks([
+            ("{ globalThis.told = []; globalThis.bring = u => new Promise(f => { const s = document.createElement('script'); s.src = u; s.onload = s.onerror = () => setTimeout(f, 5); document.body.append(s); }); onerror = (...a) => { told.push(a.map(String)); return true; }; addEventListener('unhandledrejection', () => told.push('rejection')); await bring('https://other.test/bad.js'); await bring('https://other.test/late.js'); return told; }",
+                "[[\"Script error.\",\"\",\"0\",\"0\",\"null\"],[\"Script error.\",\"\",\"0\",\"0\",\"null\"]]")
+            ("{ told = []; await bring('/bad.js'); return told[0][0]; }", "\"Uncaught ReferenceError: SECRET is not defined\"")
+        ])
+    }
+}
+
+test "a canvas with an image of another origin can't be read" {
+    provide { Native, WebSym } {
+        asks([
+            ("{ globalThis.shot = async (u, c, via) => { const i = document.createElement('img'); if (c !== undefined) i.crossOrigin = c; i.src = u; await new Promise(f => { i.onload = f; }); let g = document.createElement('canvas').getContext('2d'); if (via === 'pattern') g.fillStyle = g.createPattern(i, 'repeat'); else g.drawImage(i, 0, 0); const out = []; for (const f of [() => g.getImageData(0, 0, 1, 1), () => g.canvas.toDataURL(), () => g.canvas.toBlob(() => {})]) try { f(); out.push('ok'); } catch (e) { out.push(e.name); } g.canvas.width = 2; try { g.getImageData(0, 0, 1, 1); out.push('ok'); } catch (e) { out.push(e.name); } return out.join(); }; return [await shot('https://other.test/dot.png'), await shot('https://other.test/dot.png', null, 'pattern'), await shot('https://other.test/dot.png', ''), await shot('/dot.png')]; }",
+                "[\"SecurityError,SecurityError,SecurityError,ok\",\"SecurityError,SecurityError,SecurityError,ok\",\"ok,ok,ok,ok\",\"ok,ok,ok,ok\"]")
+            ("{ const i = document.createElement('img'), out = [i.crossOrigin]; for (const v of ['', 'x', 'USE-credentials', null]) { i.crossOrigin = v; out.push(i.crossOrigin, i.getAttribute('crossorigin')); } return out; }",
+                "[null,\"anonymous\",\"\",\"anonymous\",\"x\",\"use-credentials\",\"USE-credentials\",null,null]")
         ])
     }
 }

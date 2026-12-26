@@ -914,6 +914,7 @@ void describe_failure(nt_v8_rt *rt, Local<v8::Context> cx, Local<Value> thrown, 
   }
   Local<Value> stack;
   if (v8::TryCatch::StackTrace(cx, thrown).ToLocal(&stack) && stack->IsString()) f.stack = utf8(iso, stack.As<v8::String>());
+  if (!m.IsEmpty() && m->IsOpaque()) f.line |= NT_MUTED;
 }
 void fail_with(nt_v8_rt *rt, const char *text) {
   rt->failure = Failure();
@@ -977,6 +978,8 @@ void rejected(v8::PromiseRejectMessage m) {
   } else {
     r.kind = 1;
     Local<Value> reason = m.GetValue();
+    // Only now it is known who rejects with something that is no error.
+    r.muted = static_cast<nt_v8_rt *>(iso->GetData(0))->muted_scripts && !reason.IsEmpty() && v8::Exception::CreateMessage(iso, reason)->IsOpaque();
     r.failure.value.Reset(iso, reason.IsEmpty() ? Local<Value>(v8::Undefined(iso)) : reason);
   }
   if (w->group->reports.size() < kReports) w->group->reports.push_back(std::move(r));
@@ -1764,7 +1767,10 @@ nt_v8_val nt_v8_run(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size_t 
     if (own && o.source == text) return o.script.Get(iso)->BindToCurrentContext()->Run(cx).ToLocal(&r) ? make(rt, r) : caught(rt, cx, tc);
   Local<v8::String> s, n;
   if (!nt_str(iso, source, len).ToLocal(&s) || !nt_str(iso, url, url_len).ToLocal(&n)) { fail_with(rt, "RangeError: the script is too large"); return 0; }
-  v8::ScriptOrigin origin(n, line ? int(line) - 1 : 0);
+  bool muted = line & NT_MUTED;
+  rt->muted_scripts |= muted;
+  line &= ~NT_MUTED;
+  v8::ScriptOrigin origin(n, line ? int(line) - 1 : 0, 0, false, -1, Local<Value>(), muted);
   Local<v8::Script> script;
   if (!v8::Script::Compile(cx, s, &origin).ToLocal(&script) || !script->Run(cx).ToLocal(&r)) return caught(rt, cx, tc);
   if (own && rt->own_scripts.size() < 16) rt->own_scripts.push_back({std::string(text), v8::Global<v8::UnboundScript>(iso, script->GetUnboundScript())});
@@ -1804,6 +1810,7 @@ int32_t nt_v8_take_uncaught(nt_v8_rt *rt, uint32_t group, nt_v8_uncaught *o) {
     v8::Context::Scope cs(cx);
     Local<Value> reason = r.failure.value.Get(rt->iso);
     describe_failure(rt, cx, reason, v8::Exception::CreateMessage(rt->iso, reason), r.failure);
+    if (r.muted) r.failure.line |= NT_MUTED;
   }
   o->kind = r.kind;
   o->world = r.world;
