@@ -78,11 +78,10 @@ const SETTLE = `(async () => {
 })()`;
 
 export class Chromium {
-  // `more` flags are for looks at Chromium that no reference depends on.
-  static async launch(more = []) {
+  static async launch() {
     const self = new Chromium();
     self.profile = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-profile-'));
-    self.child = spawn(await fetchChromium(), [...chromiumFlags(self.profile), ...more, '--remote-debugging-pipe'],
+    self.child = spawn(await fetchChromium(), [...chromiumFlags(self.profile), '--remote-debugging-pipe'],
       { stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'] });
     self.pending = new Map();
     self.listeners = new Set();

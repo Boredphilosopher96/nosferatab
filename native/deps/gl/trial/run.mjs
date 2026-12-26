@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { Chromium } from '../../../../harness/runner/lib/chromium.mjs';
+import { fetchChromium } from '../../../../harness/runner/lib/chromium.mjs';
 
 const SIZE = 128;
 const here = import.meta.dirname, dir = path.resolve(process.argv[2]);
@@ -59,14 +59,13 @@ function draw(scenes, SIZE) {
   return JSON.stringify({ all, renderer: all.renderer });
 }
 
-// Without a GPU, Chromium has WebGL only with this flag, which Playwright always gives.
-const chromium = await Chromium.launch(['--enable-unsafe-swiftshader']);
-const { targetId } = await chromium.send('Target.createTarget', { url: 'about:blank' });
-const { sessionId } = await chromium.send('Target.attachToTarget', { targetId, flatten: true });
-const { result, exceptionDetails } = await chromium.send('Runtime.evaluate', { expression: `(${draw})(${JSON.stringify(scenes)}, ${SIZE})`, returnByValue: true }, sessionId);
-if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
-await chromium.close();
-const theirs = JSON.parse(result.value);
+// Without a GPU, Chromium has WebGL only with the first flag, which Playwright always gives.
+const work = fs.mkdtempSync(path.join(os.tmpdir(), 'gl-trial-')), page = path.join(work, 'page.html');
+fs.writeFileSync(page, `<body><script>document.body.textContent = (${draw})(${JSON.stringify(scenes)}, ${SIZE})</script>`);
+const shown = execFileSync(await fetchChromium('chrome-headless-shell'), ['--enable-unsafe-swiftshader', '--no-sandbox', `--user-data-dir=${path.join(work, 'profile')}`,
+  '--timeout=120000', '--dump-dom', `file://${page}`], { encoding: 'utf8', maxBuffer: 1 << 28, stdio: ['ignore', 'pipe', 'inherit'] });
+fs.rmSync(work, { recursive: true, force: true });
+const theirs = JSON.parse(/<body>(\{.*\})\s*<\/body>/s.exec(shown)[1]);
 console.log(`Chromium: ${theirs.renderer}`);
 
 const library = path.join(dir, 'out', `libnt_angle.${os.platform() === 'darwin' ? 'dylib' : 'so'}`), trial = path.join(dir, 'trial'), pixels = path.join(dir, 'pixels');
