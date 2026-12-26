@@ -1,6 +1,7 @@
 // Asks Chromium how it stores every declaration in tools/css-golden.txt, and what it reads back for
 // the shorthands there and in tools/css-joined.txt. Writes the answers to
 // engine/css/golden_table.blood, which the tests compare with. Needs Playwright with Chromium.
+// CHROMIUM is the path of the pinned one, which harness.mjs fetch downloads.
 //   node tools/css-golden.js
 const { chromium } = require("playwright");
 const fs = require("fs");
@@ -9,7 +10,7 @@ const linesOf = file => fs.readFileSync(file, "utf8").split("\n").filter(l => l 
 const cases = linesOf("tools/css-golden.txt"), joined = linesOf("tools/css-joined.txt");
 
 (async () => {
-  const browser = await chromium.launch();
+  const browser = await chromium.launch(process.env.CHROMIUM ? { executablePath: process.env.CHROMIUM } : {});
   const page = await browser.newPage();
   await page.setContent("<!doctype html><div id=a>");
   const lines = await page.evaluate(cases => cases.map(c => {
