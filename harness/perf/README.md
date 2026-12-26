@@ -65,16 +65,22 @@ many pages share an isolate.
 ## Video
 
 ```sh
-node harness/perf/video.mjs --browser out/nosferatab                  # both parts, about 30 seconds
-node harness/perf/video.mjs --browser out/nosferatab --only memory    # or --only latency
+node harness/perf/video.mjs --browser out/nosferatab                  # all parts, about 40 seconds
+node harness/perf/video.mjs --browser out/nosferatab --only memory    # or latency, start
 ```
 
 - **Latency:** the time from sending a script that changes a color until the screencast frame that shows
   it has arrived, over `--remote-debugging-pipe`, as JPEG and as PNG. Chromium does the same unless
   `--no-chrome` is given. The `video` suite measures the same as PNG over a socket.
+- **Start:** what the first 20 actions of a recording take when they come right after each other, while the
+  encoder still starts, and the same without a recording.
 - **Memory:** the peak of one process while 5 seconds of page time pass with a change every 40 ms: with
   nothing drawn, after one screenshot, and while recording an MP4 file. Page time is virtual, so `Real ms`
   is what those 5 seconds took. Only macOS records in hardware, so only its figures count.
+
+## SVG charts
+
+[charts](charts/README.md) draws dashboards with Recharts, D3, visx and Highcharts and compares pictures, boxes, time and memory with Chromium.
 
 ## Cost on shared machines
 

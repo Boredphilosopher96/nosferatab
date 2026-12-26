@@ -8,7 +8,6 @@
 
 // From nt_sk.cc.
 bool nt_sk_glyph_font(uint32_t font, float size, SkFont *out);
-void nt_sk_glyph_ink(SkPaint *paint);
 
 // Canvases have the top bit, images don't.
 inline bool is_canvas(uint32_t id) { return id >> 31; }

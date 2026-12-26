@@ -30,10 +30,13 @@ priv struct Asked { id: u64, page: u32 }
 pub struct Lane {
     scripting: Scripting
     net: nt.tls.Transport
+    kept: KeptRef
     last_client: u32
     /// Where relative paths start.
     cwd: str
     virtual_time: bool
+    /// Whether the keeper has a profile, which belongs to the first context.
+    profile: bool
     homes: Vec<Home>
     /// The context that runs next.
     next: u64
@@ -43,8 +46,23 @@ pub struct Lane {
     events: Vec<nt.proto.Event>
 }
 
-pub fn Lane.open(scripting: Scripting, net: nt.tls.Transport, move cwd: str, virtual_time: bool) -> Lane {
-    Lane { scripting, net, last_client: 0, cwd: move cwd, virtual_time, homes: [], next: 0, broken: 0, replies: [], events: [] }
+pub fn Lane.open(scripting: Scripting, net: nt.tls.Transport, kept: KeptRef, move cwd: str, virtual_time: bool) -> Lane {
+    Lane { scripting, net, kept, last_client: 0, cwd: move cwd, virtual_time, profile: false, homes: [], next: 0, broken: 0, replies: [], events: [] }
+}
+
+/// The context that a driver finds when it starts. The others are Playwright's `newContext`, which begin empty.
+priv const FIRST_CONTEXT: u32 = 1
+
+/// Gives the first context the profile that the keeper was started with. Call it before the first command.
+/// When it can't, it says why on standard error.
+pub fn Lane.open_profile(mut l: Lane) -> bool needs { nt.v8.Native, nt.tls.Native, nt.guard.Native, LaneSymbol } {
+    l.profile = true
+    let i = l.home(FIRST_CONTEXT)
+    l.bring_profile(i)
+}
+
+fn Lane.bring_profile(l: Lane, i: u64) -> bool needs { nt.v8.Native, nt.tls.Native, nt.guard.Native, LaneSymbol } {
+    LaneSymbol.turn(l.scripting.runtime, l.net, l.kept.raw(), l.homes[i].client, l.homes[i].room, Job.Profile) == RAN
 }
 
 /// Hands over the replies since the last call, oldest first.
@@ -68,15 +86,17 @@ pub fn Lane.submit(mut l: Lane, move e: nt.proto.Envelope) {
     let _ = with_room(l.homes[i].room) { mut b => for one in move std.mem.take(mut given) { b.submit(move one) } }
 }
 
-priv fn Lane.finish(l: Lane, room: u64, client: u32) needs { nt.v8.Native, nt.tls.Native, LaneSymbol } {
-    let _ = LaneSymbol.turn(l.scripting.runtime, l.net, client, room, 1)
+priv fn Lane.finish(l: Lane, room: u64, client: u32) -> bool needs { nt.v8.Native, nt.tls.Native, nt.guard.Native, LaneSymbol } {
+    let is_saved = LaneSymbol.turn(l.scripting.runtime, l.net, l.kept.raw(), client, room, Job.End) == RAN
     l.net.leave(client)
+    l.kept.leave(client)
+    is_saved
 }
 
 /// Closes a context with its pages.
-pub fn Lane.end(mut l: Lane, context: u32) needs { nt.v8.Native, nt.tls.Native, LaneSymbol } {
+pub fn Lane.end(mut l: Lane, context: u32) needs { nt.v8.Native, nt.tls.Native, nt.guard.Native, LaneSymbol } {
     for h in l.homes {
-        if h.context == context { l.finish(h.room, h.client) }
+        if h.context == context { let _ = l.finish(h.room, h.client) }
     }
     l.homes.retain({ h => h.context != context })
 }
@@ -85,24 +105,44 @@ pub fn Lane.end(mut l: Lane, context: u32) needs { nt.v8.Native, nt.tls.Native, 
 fn Lane.owes(l: Lane) -> bool { l.homes.any({ h => !h.asked.is_empty() }) }
 
 /// Queues what the hub has for this lane.
-fn Lane.take(mut l: Lane, mut work: Work) needs { nt.v8.Native, nt.tls.Native, LaneSymbol } {
+fn Lane.take(mut l: Lane, mut work: Work) needs { nt.v8.Native, nt.tls.Native, nt.guard.Native, LaneSymbol } {
     for e in move std.mem.take(mut work.commands) { l.submit(move e) }
     for context in std.mem.take(mut work.ended) { l.end(context) }
 }
 
 /// Closes every context. The runtime can close after this.
-pub fn Lane.close(mut l: Lane) needs { nt.v8.Native, nt.tls.Native, LaneSymbol } {
-    for h in l.homes { l.finish(h.room, h.client) }
+/// Answers whether the profile was saved, if there is one.
+pub fn Lane.close(mut l: Lane) -> bool needs { nt.v8.Native, nt.tls.Native, nt.guard.Native, LaneSymbol } {
+    let is_saved = true
+    for h in l.homes { if !l.finish(h.room, h.client) && h.context == FIRST_CONTEXT { is_saved = false } }
     l.homes.clear()
+    is_saved || !l.profile
+}
+
+/// How many documents were opened, and how many pages there are. Another answer than before means that a
+/// page has left things behind.
+pub fn Lane.documents(l: Lane) -> (u64, u64) {
+    let all = (l.last_client.to_u64(), l.homes.len())
+    for h in l.homes {
+        let one = with_room(h.room, { mut b => b.documents() }) ?? (0, 0)
+        all = (all.0 + one.0.to_u64(), all.1 + one.1)
+    }
+    all
+}
+
+/// Whether a page waits for its next document.
+pub fn Lane.is_loading(l: Lane) -> bool {
+    for h in l.homes { if with_room(h.room, { mut b => b.is_loading() }) ?? false { return true } }
+    false
 }
 
 /// Does one piece of work in one context, and gives each its turn.
-pub fn Lane.turn(mut l: Lane) -> nt.driver.Turn needs { nt.v8.Native, nt.tls.Native, LaneSymbol, std.sys.Clock } {
+pub fn Lane.turn(mut l: Lane) -> nt.driver.Turn needs { nt.v8.Native, nt.tls.Native, nt.guard.Native, LaneSymbol, std.sys.Clock } {
     let wake: Option<u64> = .None
     let count = l.homes.len()
     for k in 0..count {
         let i = (l.next + k) % count
-        let did = LaneSymbol.turn(l.scripting.runtime, l.net, l.homes[i].client, l.homes[i].room, 0)
+        let did = LaneSymbol.turn(l.scripting.runtime, l.net, l.kept.raw(), l.homes[i].client, l.homes[i].room, Job.Turn)
         if did == FAILED {
             l.lose(i, why())
             return .Ran
@@ -120,6 +160,8 @@ pub fn Lane.turn(mut l: Lane) -> nt.driver.Turn needs { nt.v8.Native, nt.tls.Nat
         }
         if did != IDLE { wake = .Some(std.num.min(wake ?? did, did)) }
     }
+    // One context's look at the keeper also brings what others wait for.
+    if l.kept.has_news() { return .Ran }
     match wake { .Some(until) => .Wait { until, network: true }, .None => .Idle }
 }
 
@@ -128,39 +170,55 @@ priv const FAILED: u64 = 0
 priv const RAN: u64 = 1
 priv const IDLE: u64 = 2
 
+/// What a context should do in one call.
+@repr(u32)
+@derive(Copy, Eq)
+pub enum Job { Turn, End, Profile }
+
 /// The exported function below, as C sees it. A call through C is what a failed check stops at.
 pub shareable extern service LaneSymbol {
-    fn turn(runtime: nt.v8.Runtime, net: nt.tls.Transport, client: u32, room: u64, last: u32) -> u64 = "nosferatab_context_turn"
+    fn turn(runtime: nt.v8.Runtime, net: nt.tls.Transport, keeper: u64, client: u32, room: u64, job: Job) -> u64 = "nosferatab_context_turn"
+    fn worker_turn(runtime: nt.v8.Runtime, net: nt.tls.Transport, client: u32, bench: u64, last: u32) -> u64 = "nosferatab_worker_turn"
     /// Which check ended the last call, right after it.
     fn why(mut out: [u8]) -> u64 = "nosferatab_trap_text"
 }
 
-/// One turn of one context, or its end when it is the `last` one. In a library, a failed check inside
+/// One job of one context. In a library, a failed check inside
 /// ends this call, which then returns 0. In a program it ends the process.
 @c_fn("nosferatab_context_turn")
-pub fn context_turn(runtime: nt.v8.Runtime, net: nt.tls.Transport, client: u32, room: u64, last: u32) -> u64 {
-    provide { std.sys.Host, std.tasks.PoolTasks, nt.skia.Native, nt.skia.Skia, nt.shape.Native, nt.shape.System, nt.v8.Native, nt.tls.Native, nt.video.Native } {
-        provide { nt.v8.V8(runtime), nt.tls.Curl(net, client) } {
+pub fn context_turn(runtime: nt.v8.Runtime, net: nt.tls.Transport, keeper: u64, client: u32, room: u64, job: Job) -> u64 {
+    provide { std.sys.Host, std.tasks.PoolTasks, nt.skia.Native, nt.skia.Skia, nt.shape.Native, nt.shape.System, nt.v8.Native, nt.tls.Native, nt.video.Native, nt.guard.Native } {
+        provide { nt.v8.V8(runtime), nt.tls.Curl(net, client) } { provide { WithKeeper(KeptRef.of(keeper), client, net.wake_fd()) } {
             // Videos are compressed by the media hardware. Other systems than macOS get a plain
             // encoder, with large files, so that everything can be tested there.
             if std.os.target() is .MacOs {
-                provide { nt.video.Toolbox } { turn_room(room, last != 0) }
+                provide { nt.video.Toolbox } { turn_room(room, job) }
             } else {
-                provide { nt.capture.VideoEncoder.Plain } { turn_room(room, last != 0) }
+                provide { nt.capture.VideoEncoder.Plain } { turn_room(room, job) }
             }
-        }
+        } }
     }
 }
 
-priv fn turn_room(raw: u64, last: bool) -> u64
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder }
+priv fn turn_room(raw: u64, job: Job) -> u64
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, nt.net.Fetcher, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder }
 {
-    if last {
-        let _ = with_room(raw) { mut b => b.close() }
+    if job is .Profile { return if with_room(raw, { mut b => open_profile(mut b) }) ?? false { RAN } else { FAILED } }
+    if job is .End {
+        let is_saved = with_room(raw) { mut b =>
+            b.close()
+            print_warnings(mut b)
+            b.is_saved()
+        }
         let _ = std.hot.try_box_drop<Room>(raw)
-        return IDLE
+        return if is_saved == .Some(true) { RAN } else { IDLE }
     }
-    match with_room(raw, { mut b => b.turn() }) {
+    let did = with_room(raw) { mut b =>
+        let turn = b.turn()
+        print_warnings(mut b)
+        turn
+    }
+    match did {
         .Some(.Ran) => RAN
         .Some(.Wait { until, network: _ }) => std.num.max(until, IDLE + 1)
         .Some(.Idle) => IDLE
@@ -213,7 +271,7 @@ fn Lane.collect(mut l: Lane, i: u64) {
 
 /// Reports a context's pages as crashed and gives it an empty room, as Chromium starts a new renderer
 /// for the next page. What the old one held stays behind.
-fn Lane.lose(mut l: Lane, i: u64, reason: view str) needs { std.sys.Clock, nt.tls.Native } {
+fn Lane.lose(mut l: Lane, i: u64, reason: view str) needs { std.sys.Clock, nt.v8.Native, nt.tls.Native, nt.guard.Native, LaneSymbol } {
     l.broken += 1
     for a in std.mem.take(mut l.homes[i].asked) {
         l.replies.push(nt.proto.Reply { id: a.id, answer: .Failed { failure: crashed() }, blob: [] })
@@ -225,7 +283,10 @@ fn Lane.lose(mut l: Lane, i: u64, reason: view str) needs { std.sys.Clock, nt.tl
     }
     l.homes[i].room = l.new_room()
     l.net.leave(l.homes[i].client)
+    l.kept.leave(l.homes[i].client)
     l.homes[i].client = l.new_client()
+    // The first page after a crash is still signed in.
+    if l.profile && l.homes[i].context == FIRST_CONTEXT { let _ = l.bring_profile(i) }
 }
 
 priv fn why() -> str needs { LaneSymbol } {

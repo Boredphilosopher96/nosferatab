@@ -5,9 +5,21 @@ namespace nt.script
 pub const INNER_HTML: u32 = 0x810
 pub const OUTER_HTML: u32 = 0x811
 pub const INSERT_HTML: u32 = 0x812
+pub const GET_HTML: u32 = 0x813
 
 /// Parses text into a detached fragment, whose scripts will not run. None after throwing.
-priv fn fragment_from(mut p: nt.page.Page, context: nt.base.NodeId, text: view str) -> nt.base.NodeId needs { Js } {
+priv fn fragment_from(mut p: nt.page.Page, c: Call, context: nt.base.NodeId, text: view str) -> nt.base.NodeId needs { Js } {
+    let made = if p.doc.is_xml(context) { xml_fragment(mut p, c, context, text) } else { html_fragment(mut p, context, text) }
+    if made.is_none() { return made }
+    let at = p.doc.next_linked(made, made, true)
+    while !at.is_none() {
+        if p.doc.node(at).name == nt.base.names.SCRIPT { p.doc.set_flag(at, nt.dom.STARTED, true) }
+        at = p.doc.next_linked(at, made, true)
+    }
+    made
+}
+
+priv fn html_fragment(mut p: nt.page.Page, context: nt.base.NodeId, text: view str) -> nt.base.NodeId needs { Js } {
     let scripting = !p.is_denied(nt.page.NO_SCRIPTS)
     let sink = nt.html.Sink { doc: move p.doc, names: move p.names, ledger: move p.ledger }
     let made = (try nt.html.parse_fragment(mut sink, context, text, scripting)).ok() ?? nt.base.NodeId.none()
@@ -15,17 +27,56 @@ priv fn fragment_from(mut p: nt.page.Page, context: nt.base.NodeId, text: view s
     p.doc = move doc
     p.names = move names
     p.ledger = move ledger
-    // While it is still detached, so that each node counts as inserted once, with the fragment.
-    p.settle()
-    if made.is_none() {
+    if made.is_none() { throw_full() }
+    made
+}
+
+/// The same for a document of XML, where `text` must be well-formed. None after throwing.
+priv fn xml_fragment(mut p: nt.page.Page, c: Call, context: nt.base.NodeId, text: view str) -> nt.base.NodeId needs { Js } {
+    let holder = p.doc.create_plain(.Fragment, nt.base.Atom.none()) ?? nt.base.NodeId.none()
+    if holder.is_none() {
         throw_full()
-        return made
+        return holder
     }
-    let at = p.doc.next_linked(made, made, true)
-    while !at.is_none() {
-        if p.doc.node(at).name == nt.base.names.SCRIPT { p.doc.set_flag(at, nt.dom.STARTED, true) }
-        at = p.doc.next_linked(at, made, true)
+    // An element around it has the namespaces that are in force at the context.
+    let source = "<x"
+    let seen: Vec<str> = []
+    let at = context
+    while !at.is_none() && p.doc.kind(at) == .Element {
+        let own = (p.names.text(p.doc.spelling(at).prefix).to_owned(), p.doc.uri(p.names, at))
+        let bound: Vec<(str, str)> = [own]
+        for a in p.doc.attrs(at) {
+            let parts = nt.dom.attr_name(p.doc.node(at).ns, p.names.text(a.name))
+            if parts.uri == nt.dom.XMLNS_URI { bound.push((if parts.prefix.is_empty() { "" } else { parts.local }, a.value.clone())) }
+        }
+        for (prefix, uri) in bound {
+            if seen.contains(prefix) || prefix == "xml" || !prefix.is_empty() && uri.is_empty() { continue }
+            source.push(if prefix.is_empty() { " xmlns=\"" } else { " xmlns:$prefix=\"" })
+            source.push(uri.replace("&", "&amp;").replace("<", "&lt;").replace("\"", "&quot;"))
+            source.push("\"")
+            seen.push(prefix.clone())
+        }
+        at = p.doc.node(at).parent
     }
+    source.push(">")
+    source.push(text)
+    source.push("</x>")
+    let sink = nt.html.Sink { doc: move p.doc, names: move p.names, ledger: move p.ledger }
+    let wrong = try nt.html.parse_xml(mut sink, holder, source)
+    let nt.html.Sink { doc, names, ledger } = move sink
+    p.doc = move doc
+    p.names = move names
+    p.ledger = move ledger
+    p.settle()
+    let top = p.doc.node(holder).first
+    let is_right = wrong is .Ok(.None) && !top.is_none()
+    let made = if is_right { p.doc.create_plain(.Fragment, nt.base.Atom.none()) ?? nt.base.NodeId.none() } else { nt.base.NodeId.none() }
+    if !made.is_none() {
+        while !p.doc.node(top).first.is_none() { if (try p.doc.append(made, p.doc.node(top).first)).is_err() { break } }
+        p.doc.set_owner(made, p.doc.owner(context))
+    }
+    discard(p, c, holder)
+    if !is_right { Js.throw_dom("SyntaxError", "The provided markup is invalid XML, and therefore cannot be inserted into an XML document.") }
     made
 }
 
@@ -49,7 +100,7 @@ priv fn set_inner_html(mut p: nt.page.Page, c: Call, n: nt.base.NodeId, text: vi
     let into = if contents.is_none() { n } else { contents }
     if text.len() == 0 || is_plain(text) && takes_any_text(p, n) { return set_text_content(mut p, c, into, text) }
     let context = if p.doc.kind(n) == .ShadowRoot { p.doc.host(n) } else { n }
-    let f = fragment_from(mut p, context, text)
+    let f = fragment_from(mut p, c, context, text)
     if f.is_none() { return }
     remove_children(mut p, c, into)
     place(mut p, into, f, nt.base.NodeId.none())
@@ -60,6 +111,7 @@ priv fn set_inner_html(mut p: nt.page.Page, c: Call, n: nt.base.NodeId, text: vi
 /// parent that is no element. None when the document is full.
 priv fn markup_context(mut p: nt.page.Page, parent: nt.base.NodeId) -> nt.base.NodeId {
     let node = p.doc.node(parent)
+    if node.kind == .Element && p.doc.is_xml(parent) { return parent }
     if node.kind == .Element && !(node.ns == .Html && node.name == nt.base.names.HTML) { return parent }
     p.doc.create_element(nt.base.names.BODY, .Html) ?? nt.base.NodeId.none()
 }
@@ -71,7 +123,7 @@ priv fn insert_markup(mut p: nt.page.Page, c: Call, parent: nt.base.NodeId, befo
         throw_full()
         return false
     }
-    let f = fragment_from(mut p, context, text)
+    let f = fragment_from(mut p, c, context, text)
     if context != parent { discard(p, c, context) }
     if f.is_none() { return false }
     let is_allowed = can_insert(p, parent, f, before, nt.base.NodeId.none())
@@ -86,8 +138,12 @@ priv fn markup_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) n
     let is_set = c.op & SETS != 0
     match c.op & ~SETS {
         INNER_HTML if is_set => set_inner_html(mut p, c, n, word)
-        INNER_HTML => Js.ret_text(nt.html.serialize(p.doc, p.names, n, true))
-        OUTER_HTML if !is_set => Js.ret_text(nt.html.serialize(p.doc, p.names, n, false))
+        // Shadow trees are only written on request.
+        GET_HTML | INNER_HTML | OUTER_HTML if !is_set => {
+            p.sync_styles_in(n)
+            let is_inner = c.op != OUTER_HTML
+            Js.ret_text(if c.op != GET_HTML && p.doc.is_xml(n) { nt.html.serialize_xml(p.doc, p.names, n, is_inner) } else { nt.html.serialize(p.doc, p.names, n, is_inner) })
+        }
         OUTER_HTML => {
             let parent = p.doc.node(n).parent
             if parent.is_none() { return }

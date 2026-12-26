@@ -39,6 +39,11 @@ pub fn turn(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetch
 priv fn turn_alone(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper } {
     let task = begin_task(h)
     let result = step(h)
+    // After every task, because a busy page would otherwise never let garbage collections finish.
+    if Js.run_engine_task() {
+        checkpoint(h)
+        result = .Ran
+    }
     if h.realm({ mut r => !r.missing.is_empty() }) == .Some(true) { note_missing(h) }
     if result == .Ran { end_task(h, task, "load") }
     // The parser keeps ids of open elements, also of those that a script removed.
@@ -61,6 +66,7 @@ priv fn step(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetc
         let now = r.time.read(clock)
         for t in move std.mem.take(mut later) { r.jobs.push_back(.Page { task: t }) }
         for l in move std.mem.take(mut letters) { r.jobs.push_back(.Web { job: .Letter { letter: l } }) }
+        r.take_delayed(now)
         let due: Vec<Tick> = []
         r.timers.take_due(now, mut due)
         for tick in due { r.jobs.push_back(.Timer { tick }) }
@@ -81,7 +87,7 @@ priv fn step(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetc
         run_job(h, j)
         return .Ran
     }
-    if settle_fonts(h) || advance_load(h) { return .Ran }
+    if hear_storage(h) || hear_databases(h) || settle_fonts(h) || advance_load(h) { return .Ran }
     // Chromium shows what is there while it waits.
     h.look()
     if h.page.with({ mut p => p.pump() }) == .Some(true) { return .Ran }
@@ -91,12 +97,20 @@ priv fn step(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetc
     }
     if run_idle(h, false) { return .Ran }
     motion = motion_due(h)
+    let (awaited, online) = network_state(h)
     let until = h.realm() { mut r =>
         let at = r.timers.next_due()
-        if next_frame(mut r, wanted, motion) is .Some(f) { at = .Some(std.num.min(at ?? f, f)) }
-        at
+        if !r.delayed.is_empty() { at = .Some(std.num.min(at ?? r.delayed[0].0, r.delayed[0].0)) }
+        if next_frame(mut r, wanted, motion) is .Some(f) {
+            at = .Some(std.num.min(at ?? f, f))
+            // A server doesn't hurry along, so a script's time limit for an answer must not either.
+            let hurries = r.quick > 0 && !r.watched && !awaited && (wanted || r.frames.is_wanted())
+            if hurries && r.time.hurry(at ?? f) { return Option.None }
+        }
+        r.time.idle = at.is_none() && !online
+        .Some(at)
     }
-    .Wait { until: until ?? .None }
+    match until { .Some(.Some(at)) => .Wait { until: at }, .Some(.None) => .Ran, .None => .Wait { until: .None } }
 }
 
 /// Whether an answer from the network is here that the page has not seen yet.
@@ -265,16 +279,21 @@ priv fn run_job(h: Host, move job: Job) needs { Js, std.sys.Clock, nt.text.Shape
     }
 }
 
-priv fn run_page_task(h: Host, move task: nt.page.Task) needs { Js } {
+priv fn run_page_task(h: Host, move task: nt.page.Task) needs { Js, nt.text.Shaper } {
     match move task {
         .RunScript { node } => run_inserted(h, node)
         .Handler { node, name } => handler_attribute_changed(h, node, name)
         .Custom { node, what } => run_reaction(h, node, what)
+        .FocusedDate { node } => check_focused_date(h, node)
         .Dispatch { target, name, bubbles, cancelable } => {
+            told_selection(h, target, name)
             let _ = fire(h, .Node { node: target }, EVENT, name, Init { bubbles, cancelable })
         }
         .Frame { node } => subframe_changed(h, node)
         .FrameLoading { node } => loading_changed(h, node)
+        .Toggle { toggle } => run_toggle(h, toggle)
+        .ClosePopover { node } => popover_changed(h, node)
+        .Interest { turn } => run_interest(h, turn)
         .Answer { news } => run_net_task(h, news)
         .Loaded { id, node, bytes, ok } => script_loaded(h, id, node, if ok { .Some(bytes) } else { .None })
     }
@@ -288,12 +307,18 @@ priv fn window_of(h: Host, world: World) -> Value needs { Js } { wrap_target(h, 
 priv fn run_timer(h: Host, tick: Tick) needs { Js } {
     let shot = h.realm({ mut r => r.timers.fire(r.time.now, tick) })
     let .Some(.Some(s)) = move shot else { return }
+    if s.action.steps {
+        step_again(h)
+        let _ = h.realm({ mut r => r.timers.finish() })
+        return
+    }
     let world = s.action.world
     let piece = h.begin_piece()
     let result: Option<Value> = .None
     // Those of a page around the document count too, though its animation frames and promises do run.
     if !runs_scripts(h) {} else if s.action.source is .Some(text) {
-        result = run_script(h, world, text, "", 1)
+        let url = h.page.with({ mut p => p.url.href() }) ?? ""
+        result = run_script(h, world, text, url, 1)
     } else {
         let this = window_of(h, world)
         result = invoke(h, world, s.action.function, this, s.action.args)
@@ -306,7 +331,7 @@ priv fn run_timer(h: Host, tick: Tick) needs { Js } {
 }
 
 fn drop_action(a: Action) needs { Js } {
-    if a.source.is_none() { Js.drop_value(a.function) }
+    if a.source.is_none() && !a.steps { Js.drop_value(a.function) }
     for v in a.args { Js.drop_value(v) }
 }
 
@@ -324,6 +349,11 @@ pub fn finish_motion(h: Host) needs { std.sys.Clock, nt.text.Shaper } {
     read_clock(h)
     begin_moment(h)
     let _ = h.page.with({ mut p => p.finish_motion() })
+}
+
+/// A driver sent a command, and is likely to wait for the frames that show what it did.
+pub fn expect_frames(h: Host) {
+    let _ = h.realm({ mut r => r.quick = QUICK_FRAMES })
 }
 
 /// A video needs a frame whenever something looks different.
@@ -346,6 +376,7 @@ priv fn run_frame(h: Host) needs { Js, nt.text.Shaper } {
     let _ = h.realm() { mut r =>
         r.last_frame = r.time.now / FRAME * FRAME
         r.frame_at = .None
+        r.quick = r.quick.saturating_sub(1)
     }
     follow_pointer(h)
     fire_scrolls(h)
@@ -401,7 +432,11 @@ priv fn run_rejection(h: Host, move u: Uncaught) needs { Js } {
         let reason = Js.keep_on(wrapper, u.exception.value)
         set_event_field(h, id, field_key(PROMISE_REJECTION_EVENT, "promise"), .Held { value: promise })
         set_event_field(h, id, field_key(PROMISE_REJECTION_EVENT, "reason"), .Held { value: reason })
-        let canceled = dispatch(h, id, .Window)
+        // The page may have handled it since V8 told of it, and then nobody hears of either.
+        let is_due = if first { Js.is_unhandled(u.promise, false) } else { Js.was_told(u.promise) }
+        let is_muted = h.realm({ mut r => r.loader.is_muted(u.exception.url) }) ?? false
+        let canceled = if is_muted { false } else { !is_due || dispatch(h, id, .Window) }
+        if first && is_due && !is_muted { let _ = Js.is_unhandled(u.promise, true) }
         Js.drop_value(wrapper)
         if first && !canceled {
             u.exception.message = "Uncaught (in promise) ${u.exception.message}"
@@ -415,13 +450,13 @@ priv fn run_rejection(h: Host, move u: Uncaught) needs { Js } {
 /// What a binding does after it changed the document, with the page put back and before its call
 /// returns: runs scripts it inserted, notices handler attributes, and queues mutation records.
 /// Call it once per binding call, so that one call gives one set of records.
-pub fn settle(c: Call) needs { Js } {
+pub fn settle(c: Call) needs { Js, nt.text.Shaper } {
     let _ = c.host.page.with({ mut p => p.settle() })
     settle_page(c.host)
 }
 
 /// The same for changes that the page has logged already, such as the parser's.
-pub fn settle_page(h: Host) needs { Js } {
+pub fn settle_page(h: Host) needs { Js, nt.text.Shaper } {
     queue_mutations(h)
     let tasks = h.page.with({ mut p => std.mem.take(mut p.now) }) ?? []
     for t in move tasks { run_page_task(h, t) }
@@ -456,6 +491,10 @@ pub fn performance_members() -> Vec<Member> {
 
 /// Answers every operation from [[EVENT_OPS]] up.
 pub fn loop_call(c: Call, args: [Arg], text: view str) needs { Js, std.sys.Clock, nt.text.Shaper } {
+    if is_scripted_click(c, arg(args, 0)) {
+        if event_to_dispatch(c, arg(args, 0)) is .Some(id) && c.this.target() is .Node { node } { Js.ret_bool(!dispatch_click(c.host, id, node)) }
+        return
+    }
     if is_event_op(c.op) { return event_call(c, args, text) }
     if c.op >= OBSERVER_NEW && c.op < MUTATION_OPS_END { return mutation_call(c, args) }
     if c.op >= CONTROLLER_NEW && c.op < ABORT_OPS_END { return abort_call(c, args, text) }
@@ -500,7 +539,7 @@ pub fn loop_call(c: Call, args: [Arg], text: view str) needs { Js, std.sys.Clock
                 if r.time.stepped {
                     let _ = r.time.tell(0)
                     r.started_ms + r.now_ms()
-                } else { 0.0 }
+                } else if r.time.ahead > 0 { std.sys.Clock.wall().ns.to_f64() / 1_000_000.0 + r.time.ahead.to_f64() / 1_000_000.0 } else { 0.0 }
             }
             Js.ret_number(now ?? 0.0)
         }
@@ -516,7 +555,7 @@ priv fn set_timer(c: Call, repeats: bool, args: [Arg], text: view str) needs { J
         action.function = Js.keep(Value { raw: first.handle })
         for i in 2..args.len() { action.args.push(own_arg(args[i], text)) }
     } else {
-        let source = text_of(first, text)
+        let source = if first.handle != 0 && !is_a(first, .Text) { reported_text(c, first) } else { text_of(first, text) }
         // Blink sets no timer for an empty string.
         if source.is_empty() { return Js.ret_number(0.0) }
         action.source = .Some(source)
@@ -524,8 +563,33 @@ priv fn set_timer(c: Call, repeats: bool, args: [Arg], text: view str) needs { J
     Js.ret_number(add_timer(c.host, to_long(arg(args, 1).number), repeats, action).to_f64())
 }
 
+/// Queues what the page left for later, so that it comes before what a script asks for next.
+fn queue_waiting(h: Host) {
+    let waiting = h.page.with({ mut p => std.mem.take(mut p.later) }) ?? []
+    for task in move waiting { queue(h, .Page { task }) }
+}
+
+/// `String(object)`. What it throws is reported.
+priv fn reported_text(c: Call, object: Arg) -> str needs { Js } {
+    let .Some(convert) = run_script(c.host, c.world, "(value => ({ text: String(value) }))", "", 1) else { return "" }
+    let this = Js.undefined()
+    let made = invoke(c.host, c.world, convert, this, [Value { raw: object.handle }])
+    Js.drop_value(this)
+    Js.drop_value(convert)
+    let .Some(box) = made else { return "" }
+    let bytes = std.bytes.Bytes.new()
+    let out = ""
+    if (try Js.get(c.world, box, "text", mut bytes)).ok() is .Some(a) {
+        out = text_of(a, bytes.to_str() ?? "")
+        if a.handle != 0 { Js.drop_value(Value { raw: a.handle }) }
+    }
+    Js.drop_value(box)
+    out
+}
+
 /// Sets a timer and returns its id. `delay` is in ms.
 pub fn add_timer(h: Host, delay: i32, repeats: bool, move action: Action) -> u32 {
+    queue_waiting(h)
     let slot = Option.Some(move action)
     let id = h.realm() { mut r =>
         let .Some(a) = std.mem.replace(mut slot, .None) else { return 0u32 }

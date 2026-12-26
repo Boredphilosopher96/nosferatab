@@ -1,0 +1,116 @@
+/// Where stored sign-ins and profiles live, and the key that they are sealed with. docs/sign-ins.md.
+namespace nosferatab
+
+priv const HOME_VARIABLE: str = "NOSFERATAB_HOME"
+
+@derive(Eq, Show)
+pub struct DataError { pub message: str }
+
+/// Whether someone chose the folder. Otherwise it is where the system wants it, in a person's own files.
+fn is_chosen() -> bool needs { std.sys.Env } { !(std.sys.Env.var(HOME_VARIABLE) ?? "").is_empty() }
+
+/// The folder with everything that this program keeps, if there is one. Makes nothing.
+fn data_dir_if_there() -> Option<str> needs { std.sys.Env, std.sys.Fs, nt.guard.Native } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() && !is_chosen() { return .None }
+    let dir = if is_chosen() { std.sys.Env.var(HOME_VARIABLE) ?? "" } else { "${nt.guard.data_home(home, std.sys.Env.var("XDG_DATA_HOME") ?? "")}/nosferatab" }
+    if (std.sys.Fs.exists(dir) ?? false) && (try nt.guard.private_dir(dir)).is_ok() { .Some(dir) } else { .None }
+}
+
+/// The folder with everything that this program keeps, made if there is none.
+pub fn data_dir() -> str needs { std.sys.Env, std.sys.Fs, nt.guard.Native } fails { DataError } {
+    let dir = std.sys.Env.var(HOME_VARIABLE) ?? ""
+    if dir.is_empty() {
+        let home = std.sys.Env.var("HOME") ?? ""
+        if home.is_empty() { fail DataError { message: "HOME is not set" } }
+        let above = nt.guard.data_home(home, std.sys.Env.var("XDG_DATA_HOME") ?? "")
+        let made: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(above)
+        if made is .Err(_) { fail DataError { message: "can't make the folder $above" } }
+        dir = "$above/nosferatab"
+    }
+    let done: Result<(), nt.guard.GuardError> = try nt.guard.private_dir(dir)
+    match done {
+        .Ok(_) => dir
+        .Err(.Unsafe) => { fail DataError { message: "$dir must be a folder that only you can open; chmod 700 makes it one" } }
+        .Err(_) => { fail DataError { message: "can't make the folder $dir" } }
+    }
+}
+
+/// A folder that someone chose has its key beside it, so that tests never meet the real Keychain.
+priv fn key_place(dir: view str) -> nt.guard.KeyPlace needs { std.sys.Env } {
+    if std.os.target() is .MacOs && !is_chosen() { .Keychain("vault") } else { .File("$dir/key") }
+}
+
+/// What to tell a person about how well the key is kept.
+pub fn key_note(dir: view str) -> str needs { std.sys.Env } {
+    match key_place(dir) {
+        .Keychain(_) => "The key is in your login Keychain."
+        .File(path) => "The key is in $path. That protects from other users of this computer, and not from programs that you run."
+    }
+}
+
+pub fn data_key(dir: view str, create: bool) -> Vec<u8> needs { std.sys.Env, nt.guard.Native } fails { DataError } {
+    let place = key_place(dir)
+    // To the Keychain a foreign library inside this program is this program.
+    if place is .Keychain(_) && !nt.guard.is_hardened() { fail DataError { message: "this build may not use the Keychain, because other programs could load code into it; sign it with tools/sign-mac.sh, or set NOSFERATAB_HOME to a folder for tests" } }
+    let got: Result<Vec<u8>, nt.guard.GuardError> = try nt.guard.root_key(place, create)
+    match move got {
+        .Ok(k) => k
+        .Err(e) => { fail DataError { message: match e {
+            .None => "nothing is stored yet; begin with: nosferatab vault add NAME --origin https://…"
+            .Denied => "the Keychain did not give the key"
+            .Unsafe => "the key file can be read by others, or is damaged"
+            _ => "can't get the key"
+        } } }
+    }
+}
+
+/// An empty one if none was stored.
+pub fn read_vault(dir: view str, key: [u8]) -> nt.vault.Vault needs { std.sys.Fs } fails { DataError } {
+    let path = "$dir/${nt.vault.VAULT_FILE}"
+    let got: Result<std.bytes.Bytes, std.sys.IoError> = try std.sys.Fs.read_regular_bounded_nofollow(path, 16 << 20)
+    let bytes = match move got {
+        .Ok(b) => b
+        .Err(e) => {
+            if e.kind == .NotFound { return nt.vault.Vault.new() }
+            fail DataError { message: "can't read $path" }
+        }
+    }
+    let v: Result<nt.vault.Vault, nt.vault.SealError> = try nt.vault.Vault.from_file(bytes, key)
+    match move v { .Ok(x) => x, .Err(_) => { fail DataError { message: "$path is damaged, or was sealed with another key" } } }
+}
+
+pub fn write_vault(dir: view str, key: [u8], v: nt.vault.Vault) needs { std.sys.Fs, std.sys.Random } fails { DataError } {
+    let path = "$dir/${nt.vault.VAULT_FILE}"
+    let sealed: Result<Vec<u8>, nt.vault.SealError> = try v.to_file(key)
+    let .Ok(bytes) = move sealed else { fail DataError { message: "can't seal the vault" } }
+    let done: Result<(), std.sys.IoError> = try std.sys.Fs.write_atomic(path, bytes)
+    if done is .Err(_) { fail DataError { message: "can't write $path" } }
+}
+
+priv const USES_FILE: str = "uses"
+/// The record starts over at this size and keeps one older file.
+priv const USES_MAX: u64 = 1 << 20
+
+/// Adds to what `vault log` shows. It names secrets and places, never what they hold.
+pub fn note_use(dir: view str, u: nt.vault.Use) needs { std.sys.Fs } {
+    let path = "$dir/$USES_FILE"
+    let size: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(path)
+    if size is .Ok(s) { if s.len > USES_MAX { let _ = try std.sys.Fs.rename(path, "$path.old") } }
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 0o600)
+    let .Ok(fd) = move opened else { return }
+    let _ = try std.sys.Fs.write_all(fd, std.bytes.of_str("${std.json.encode(u)}\n"))
+    std.sys.Fs.close_quiet(move fd)
+}
+
+pub fn read_uses(dir: view str) -> Vec<nt.vault.Use> needs { std.sys.Fs } {
+    let out: Vec<nt.vault.Use> = []
+    for path in ["$dir/$USES_FILE.old", "$dir/$USES_FILE"] {
+        let text = std.sys.Fs.read_text(path) ?? ""
+        for line in text.lines() {
+            let u: Result<nt.vault.Use, std.json.Bad> = try std.json.decode<nt.vault.Use>(line)
+            if move u is .Ok(x) { out.push(move x) }
+        }
+    }
+    out
+}

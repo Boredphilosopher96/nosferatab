@@ -9,6 +9,7 @@
 // Chromium.
 import { spawn } from 'node:child_process'
 import assert from 'node:assert/strict'
+import '../harness/runner/lib/paths.mjs'
 
 const [program, times = '20'] = process.argv.slice(2).filter((a) => a !== '--in-call')
 const inCall = process.argv.includes('--in-call')

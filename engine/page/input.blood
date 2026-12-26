@@ -14,6 +14,8 @@ pub struct Input {
     pub over: nt.base.NodeRef
     /// Where the last press happened, for the click that its release makes.
     pub pressed: nt.base.NodeRef
+    pub pressed_x: f64
+    pub pressed_y: f64
     pub pressed_button: i32
     /// A canceled `pointerdown` silences mouse events until the release.
     pub silenced: bool
@@ -25,12 +27,18 @@ pub struct Input {
     /// before that.
     pub dragged: nt.base.NodeRef
     pub dragged_from: str
+    /// The number field whose button is held down.
+    pub spinning: nt.base.NodeRef
     /// The element that Space is holding down.
     pub space: nt.base.NodeRef
+    /// Labels that pass a click on to their controls right now.
+    pub labels: Vec<nt.base.NodeRef>
     /// A canceled `keydown` takes the character with it.
     pub no_character: bool
     /// The last input came from the keyboard, so focus should show.
     pub by_keyboard: bool
+    /// A person moved focus last, and did it with the mouse. Scripts don't count.
+    pub focus_by_mouse: bool
     /// The field that the user changed since its last `change` event, and its value before that.
     pub edited: nt.base.NodeRef
     pub edited_from: str
@@ -44,8 +52,11 @@ pub struct Input {
     pub holding: nt.base.NodeRef
     /// The `iframe` whose document has focus.
     pub frame: nt.base.NodeRef
+    /// The field of a date that the document's selection is in.
+    pub date_selected: (nt.base.NodeRef, nt.base.Atom)
     /// Where Tab starts when nothing has focus.
     pub start: nt.base.NodeRef
+    pub selecting: Selecting
     pub undo: Undo
     /// Something may have moved under a pointer that stayed where it was.
     pub moved_under: bool
@@ -59,10 +70,10 @@ priv fn nothing() -> nt.base.NodeRef { nt.base.NodeRef { node: nt.base.NodeId.no
 
 pub fn Input.new() -> Input {
     Input {
-        x: 0.0, y: 0.0, buttons: 0, over: nothing(), pressed: nothing(), pressed_button: -1, silenced: false
-        wants_capture: nothing(), captured: nothing(), dragged: nothing(), dragged_from: "", space: nothing()
-        no_character: false, by_keyboard: false, edited: nothing(), edited_from: "", column: .None
-        region_selected: false, inside: nothing(), holding: nothing(), frame: nothing(), start: nothing(), undo: Undo.new(), moved_under: false, focus_checked: 0, hits: .None
+        x: 0.0, y: 0.0, buttons: 0, over: nothing(), pressed: nothing(), pressed_x: 0.0, pressed_y: 0.0, pressed_button: -1, silenced: false
+        wants_capture: nothing(), captured: nothing(), dragged: nothing(), dragged_from: "", spinning: nothing(), space: nothing(), labels: []
+        no_character: false, by_keyboard: false, focus_by_mouse: false, edited: nothing(), edited_from: "", column: .None
+        region_selected: false, date_selected: (nothing(), nt.base.Atom.none()), inside: nothing(), holding: nothing(), frame: nothing(), start: nothing(), selecting: Selecting.new(), undo: Undo.new(), moved_under: false, focus_checked: 0, hits: .None
     }
 }
 
@@ -84,6 +95,7 @@ pub fn Page.root_element(p: Page) -> nt.base.NodeId {
 priv fn forget_removed(mut p: Page, node: nt.base.NodeId, parent: nt.base.NodeId) {
     if p.doc.resolve(p.input.start) is .Some(at) && !parent.is_none() && p.doc.is_within_host(at, node) { p.input.start = p.doc.handle(parent) }
     let s = nt.base.NodeId.none()
+    if !p.input.selecting.open.node.is_none() && p.doc.is_within_host(p.input.selecting.open.node, node) { p.open_picker(s) }
     if p.states.hover == s && p.states.active == s && p.states.focus == s { return }
     let hover = !p.states.hover.is_none() && p.doc.is_within_host(p.states.hover, node)
     let active = !p.states.active.is_none() && p.doc.is_within_host(p.states.active, node)
@@ -105,15 +117,57 @@ priv fn in_viewport(p: Page, x: f64, y: f64) -> bool {
 
 /// Brings layout up to date and answers with the front element at a point of the viewport in CSS px:
 /// the root element where nothing else is, and none outside the viewport.
-pub fn Page.element_at(mut p: Page, x: f64, y: f64) -> nt.base.NodeId needs { nt.text.Shaper } {
+pub fn Page.element_at(mut p: Page, x: f64, y: f64) -> nt.base.NodeId needs { nt.text.Shaper } { p.under(x, y).0 }
+
+/// The same with the parts at that point, if the element is a control that has any.
+pub fn Page.under(mut p: Page, x: f64, y: f64) -> (nt.base.NodeId, nt.css.PartsOf) needs { nt.text.Shaper } {
     p.bring_to(.Paint)
-    if !in_viewport(p, x, y) { return nt.base.NodeId.none() }
+    let parts = nt.css.PartsOf.none()
+    if !in_viewport(p, x, y) { return (nt.base.NodeId.none(), move parts) }
     prepare_hits(mut p)
     let at = point_on_page(p, x, y)
-    let found: Option<nt.base.NodeId> = .None
-    if p.input.hits is .Some(m) { found = m.at(p.styles, p.fragments, at) }
-    let e = element_of(p, found ?? nt.base.NodeId.none())
-    if e.is_none() { p.root_element() } else { e }
+    let found: Vec<nt.paint.Hit> = []
+    if p.input.hits is .Some(m) { found = m.run(p.styles, p.fragments, at, false) }
+    if found.is_empty() { return (p.root_element(), move parts) }
+    parts = p.boxes.parts_at(p.styles, p.fragments, nt.base.FragmentId { raw: found[0].fragment })
+    let e = element_of(p, nodes_at(mut p, found[0], false, 0)[0])
+    (if e.is_none() { p.root_element() } else { e }, move parts)
+}
+
+/// Which button of the number field `n` is at a point, or with `held` which half of them is nearer.
+/// SpinButtonElement::CalculateUpDownStateByMouseLocation.
+pub fn Page.spin_at(mut p: Page, n: nt.base.NodeId, x: f64, y: f64, held: bool) -> nt.css.Spin needs { nt.text.Shaper } {
+    if !p.has_spin_buttons(n) || p.is_disabled(n) || p.doc.attr(n, nt.base.names.READONLY).is_some() { return .None }
+    p.bring_to(.Paint)
+    let .Some(at) = spin_box(p, n) else { return .None }
+    if !held {
+        if !in_viewport(p, x, y) { return .None }
+        prepare_hits(mut p)
+        if p.input.hits is .Some(m) && m.fragment_at(p.styles, p.fragments, point_on_page(p, x, y)) != .Some(at) { return .None }
+    }
+    let r = p.css_rect(p.document_rect(at))
+    if (local_point(p, at, x, y).1 - r.y).round() < r.h / 2.0 { .Up } else { .Down }
+}
+
+/// Whether `n` is a number field with buttons, which `display: none` takes away.
+pub fn Page.has_spin_buttons(p: Page, n: nt.base.NodeId) -> bool {
+    if p.doc.input_type(n) != .Some(.Number) { return false }
+    for s in p.styles.pseudos_of(n) {
+        if s.kind == .Part && s.part.name == nt.base.names.WEBKIT_INNER_SPIN_BUTTON { return p.styles.box_of(s.style).display != .None }
+    }
+    false
+}
+
+/// The last box in the container of the field.
+priv fn spin_box(p: Page, n: nt.base.NodeId) -> Option<nt.base.FragmentId> {
+    let all = p.fragments.fragments.view_of()
+    let field = all[p.first_fragment(n)?.raw.to_u64()]
+    for i in field.first_child..field.first_child + field.child_count {
+        let f = all[i.to_u64()]
+        if f.pseudo != .Part { continue }
+        for k in f.first_child..f.first_child + f.child_count { if all[k.to_u64()].pseudo == .Part { return .Some(nt.base.FragmentId { raw: k }) } }
+    }
+    .None
 }
 
 /// Every element at a point, front to back, each once. Ends with the root element.
@@ -122,8 +176,12 @@ pub fn Page.elements_at(mut p: Page, x: f64, y: f64) -> Vec<nt.base.NodeId> need
     let out: Vec<nt.base.NodeId> = []
     if !in_viewport(p, x, y) { return out }
     prepare_hits(mut p)
+    let found: Vec<nt.paint.Hit> = []
+    if p.input.hits is .Some(m) { found = m.run(p.styles, p.fragments, point_on_page(p, x, y), true) }
     let all: Vec<nt.base.NodeId> = []
-    if p.input.hits is .Some(m) { all = m.all_at(p.styles, p.fragments, point_on_page(p, x, y)) }
+    for h in found {
+        for n in nodes_at(mut p, h, true, 0) { all.push(n) }
+    }
     all.push(p.root_element())
     for n in all {
         let e = element_of(p, n)
@@ -131,6 +189,29 @@ pub fn Page.elements_at(mut p: Page, x: f64, y: f64) -> Vec<nt.base.NodeId> need
     }
     out
 }
+
+/// What was hit, after what is at that point in it where it is an `svg`, front to back. Unless `all` is
+/// set, only the first counts.
+priv fn nodes_at(mut p: Page, h: nt.paint.Hit, all: bool, depth: u32) -> Vec<nt.base.NodeId> needs { nt.text.Shaper } {
+    let n = p.doc.node(h.node)
+    if n.ns != .Svg || n.name != nt.base.names.SVG || p.fragments.fragments[h.fragment.to_u64()].kind != .Image || depth == MAX_DRAWINGS { return [h.node] }
+    let page = nt.paint.SvgPage.new(p.doc, p.names, p.states, p.options.viewport.size, p.images)
+    let inside = nt.paint.svg_elements_at(page, mut p.styles, p.fragments, h.fragment.to_u64(), h.x, h.y)
+    let out: Vec<nt.base.NodeId> = []
+    for e in inside {
+        if p.doc.node(e).name != nt.base.names.FOREIGN_OBJECT { out.push(e) } else if p.first_fragment(e) is .Some(f) {
+            let found: Vec<nt.paint.Hit> = []
+            if p.input.hits is .Some(m) { found = m.run_in(p.styles, p.fragments, h, f.raw.to_u64(), all) }
+            for g in found { for x in nodes_at(mut p, g, all, depth + 1) { out.push(x) } }
+        }
+        if !all && !out.is_empty() { return out }
+    }
+    out.push(h.node)
+    out
+}
+
+/// How many drawings inside each other the mouse reaches through.
+priv const MAX_DRAWINGS: u32 = 20
 
 /// From the window to the page, which it is scrolled over.
 priv fn point_on_page(p: Page, x: f64, y: f64) -> nt.base.Point {
@@ -223,6 +304,12 @@ pub fn Page.is_text_field(p: Page, n: nt.base.NodeId) -> bool {
     }
 }
 
+/// Whether focus always shows, since a keyboard is of use there: Blink's MayTriggerVirtualKeyboard.
+pub fn Page.takes_typing(p: Page, n: nt.base.NodeId) -> bool {
+    if p.is_text_field(n) || p.is_editing_host(n) { return true }
+    p.is_html(n, nt.base.names.INPUT) && p.input_type(n) is "date" | "datetime-local" | "month" | "time" | "week"
+}
+
 /// Whether the element itself starts an editable region. `contenteditable` below it changes nothing.
 pub fn Page.is_editing_host(p: Page, n: nt.base.NodeId) -> bool {
     let .Some(v) = p.doc.attr(n, nt.base.names.CONTENTEDITABLE) else { return false }
@@ -243,20 +330,34 @@ pub fn Page.tab_index(p: Page, n: nt.base.NodeId) -> Option<i32> {
 
 /// Whether the element has a visible box, which focus and clicks need. Layout must be current.
 pub fn Page.is_visible(p: Page, n: nt.base.NodeId) -> bool {
-    p.first_fragment(n).is_some() && p.styles.text_of(p.styles.of(n)).visibility == .Visible
+    p.first_fragment(n).is_some() && p.styles.text_of(p.styles.of(n)).visibility == .Visible && !p.is_skipped(n)
+}
+
+/// Whether the element is in a box that hides its content, such as a closed `details`. Layout must be
+/// current. DisplayLockUtilities::LockedInclusiveAncestorPreventingPaint, without the element itself.
+pub fn Page.is_skipped(p: Page, n: nt.base.NodeId) -> bool {
+    let .Some(i) = p.first_fragment(n) else { return false }
+    let at = i.raw.to_u64()
+    while at != 0 {
+        let f = p.fragments.fragments[at]
+        let up = f.parent.raw.to_u64()
+        if f.edges & nt.layout.HIDDEN != 0 && p.styles.hides_content(p.fragments.fragments[up].style) { return true }
+        at = up
+    }
+    false
 }
 
 /// Element::IsFocusable. Layout must be current.
 pub fn Page.is_focusable(p: Page, n: nt.base.NodeId) -> bool {
     let node = p.doc.node(n)
     if node.kind != .Element || node.flags & nt.dom.CONNECTED == 0 || p.is_disabled(n) || !p.is_visible(n) { return false }
-    if is_inert(p, n) { return false }
+    if p.is_inert(n) { return false }
     if p.tab_index(n).is_some() || p.is_editing_host(n) { return true }
     if node.name == nt.base.names.A && node.ns != .MathMl { return p.doc.attr(n, nt.base.names.HREF).is_some() }
     if node.ns != .Html { return false }
     if node.name == nt.base.names.INPUT { return p.input_type(n) != "hidden" }
     if node.name == nt.base.names.SUMMARY { return p.is_main_summary(n) }
-    is_one_of(node.name, [nt.base.names.BUTTON, nt.base.names.SELECT, nt.base.names.TEXTAREA, nt.base.names.IFRAME])
+    is_one_of(node.name, [nt.base.names.BUTTON, nt.base.names.SELECT, nt.base.names.TEXTAREA, nt.base.names.IFRAME, nt.base.names.DIALOG])
 }
 
 /// Whether something changed since the focused element was last known to be able to have focus.
@@ -270,13 +371,32 @@ pub fn Page.is_main_summary(p: Page, n: nt.base.NodeId) -> bool {
     p.is_html(n, nt.base.names.SUMMARY) && p.is_html(up, nt.base.names.DETAILS) && first_child_named(p, up, nt.base.names.SUMMARY) == n
 }
 
-priv fn is_inert(p: Page, n: nt.base.NodeId) -> bool {
-    let at = n
-    while !at.is_none() {
-        if p.doc.attr(at, nt.base.names.INERT).is_some() { return true }
-        at = p.doc.parent_or_host(at)
+/// Whether this is a `details` that can have focus because of the summary it makes when it has none.
+pub fn Page.shows_own_summary(p: Page, n: nt.base.NodeId) -> bool {
+    p.is_html(n, nt.base.names.DETAILS) && first_child_named(p, n, nt.base.names.SUMMARY).is_none() && p.is_visible(n) && !p.is_inert(n)
+}
+
+/// Whether a point of the viewport is on the summary that a `details` without one shows. It is no
+/// element of the page, so events go to the `details`. Layout must be current.
+pub fn Page.is_on_own_summary(mut p: Page, n: nt.base.NodeId, x: f64, y: f64) -> bool {
+    if !p.is_html(n, nt.base.names.DETAILS) { return false }
+    let (Some(i), Some(outer)) = (p.first_fragment(n), p.border_box(n)) else { return false }
+    let f = p.fragments.fragments[i.raw.to_u64()]
+    for k in f.first_child..f.first_child + f.child_count {
+        let c = p.fragments.fragments[k.to_u64()]
+        if c.pseudo != .DetailsSummary { continue }
+        let (left, top) = (outer.x + c.rect.x.to_f64(), outer.y + c.rect.y.to_f64())
+        return x >= left && y >= top && x < left + c.rect.w.to_f64() && y < top + c.rect.h.to_f64()
     }
     false
+}
+
+/// Whether nothing can be done with the element: it or something around it is `inert`, or a modal
+/// dialog is open that it isn't in. Styles must be current. See StyleResolver's ApplyInertness.
+pub fn Page.is_inert(p: Page, n: nt.base.NodeId) -> bool {
+    let modal = p.styles.modal()
+    if !modal.is_none() && !p.doc.is_within_host(n, modal) { return true }
+    p.styles.rare_inherited_of(p.styles.of(n)).get(nt.css.prop.INTERACTIVITY) is .Some(v) && v.is_kw(nt.css.kw.INERT)
 }
 
 /// The nearest element from `n` outward that can take focus, or none.
@@ -284,63 +404,6 @@ pub fn Page.focusable_around(p: Page, n: nt.base.NodeId) -> nt.base.NodeId {
     let at = n
     while !at.is_none() && !p.is_focusable(at) { at = p.doc.parent_or_host(at) }
     at
-}
-
-/// The next element that Tab stops at, or none past the last. Positive `tabindex` values come first,
-/// in order, then the rest in tree order. FocusController::FindFocusableElementInFocusScope.
-pub fn Page.tab_stop(mut p: Page, backward: bool) -> nt.base.NodeId needs { nt.text.Shaper } {
-    p.bring_to(.Paint)
-    let none = nt.base.NodeId.none()
-    let from = p.states.focus
-    let began = p.connected(p.input.start) ?? none
-    // Keys are (rank, place in the tree). The rank puts tabindex 0 behind every positive one.
-    let best = none
-    let best_key: (i64, i64) = (0, 0)
-    let place: i64 = 0
-    let from_place: i64 = -1
-    let start_place: i64 = -1
-    let stops: Vec<((i64, i64), nt.base.NodeId)> = []
-    let at = nt.dom.ROOT
-    while !at.is_none() {
-        place += 1
-        if at == from { from_place = place }
-        if at == began { start_place = place }
-        if at == from || p.doc.kind(at) == .Element && is_tab_stop(p, at) { stops.push(((tab_key(p, at), place), at)) }
-        at = p.doc.next_in(at, nt.dom.ROOT)
-    }
-    let here: Option<(i64, i64)> = .None
-    if from_place >= 0 { here = .Some((tab_key(p, from), from_place)) }
-    else if start_place >= 0 { here = .Some((LAST_RANK, start_place)) }
-    for s in stops {
-        let (key, n) = s
-        if here is .Some(h) {
-            // From a point that is not a stop, the stop at that very point counts as ahead.
-            let ahead = is_before(h, key) || from.is_none() && !backward && h == key
-            if n == from || (if backward { !is_before(key, h) } else { !ahead }) { continue }
-        }
-        if best.is_none() || is_before(key, best_key) != backward {
-            best = n
-            best_key = key
-        }
-    }
-    best
-}
-
-priv const LAST_RANK: i64 = 0x1_0000_0000
-
-priv fn is_before(a: (i64, i64), b: (i64, i64)) -> bool { a.0 < b.0 || a.0 == b.0 && a.1 < b.1 }
-
-priv fn tab_key(p: Page, n: nt.base.NodeId) -> i64 {
-    let t = p.tab_index(n) ?? 0
-    if t > 0 { t.to_i64() } else { LAST_RANK }
-}
-
-priv fn is_tab_stop(p: Page, n: nt.base.NodeId) -> bool {
-    if (p.tab_index(n) ?? 0) < 0 || !p.is_focusable(n) { return false }
-    if !p.is_html(n, nt.base.names.INPUT) || p.input_type(n) != "radio" { return true }
-    // A group of radio buttons is one stop: the checked one, or any if none is.
-    let checked = p.checked_radio(n)
-    checked.is_none() || checked == n
 }
 
 /// Whether a checkbox or radio button is on.
@@ -353,7 +416,10 @@ pub fn Page.is_checked(p: Page, n: nt.base.NodeId) -> bool {
 /// `checked = x` does the same.
 pub fn Page.set_checked(mut p: Page, n: nt.base.NodeId, on: bool) {
     let others: Vec<nt.base.NodeId> = []
-    if on && p.is_html(n, nt.base.names.INPUT) && p.input_type(n) == "radio" { others = p.radio_group(n) }
+    if is_radio(p.doc, n) {
+        if on { others = p.radio_group(n) }
+        if on || p.radios.focused.any({ r => r.node == n }) { forget_radio_focus(mut p, n) }
+    }
     p.set_states({ mut s =>
         for o in others {
             if o != n { s.set(o, s.get(o) & ~nt.css.CHECKED | nt.css.CHECKED_DIRTY) }
@@ -363,43 +429,8 @@ pub fn Page.set_checked(mut p: Page, n: nt.base.NodeId, on: bool) {
     })
 }
 
-/// The radio buttons that exclude each other with `n`, in tree order: same form, same name.
-pub fn Page.radio_group(p: Page, n: nt.base.NodeId) -> Vec<nt.base.NodeId> {
-    let out: Vec<nt.base.NodeId> = []
-    let name = p.doc.attr(n, nt.base.names.NAME)
-    let named = name is .Some(v) && !v.is_empty()
-    if !named { return [n] }
-    let form = p.form_of(n)
-    let top = n
-    while !p.doc.node(top).parent.is_none() { top = p.doc.node(top).parent }
-    let at = top
-    while !at.is_none() {
-        if p.is_html(at, nt.base.names.INPUT) && p.input_type(at) == "radio" && p.form_of(at) == form {
-            if p.doc.attr(at, nt.base.names.NAME) is .Some(other) && name is .Some(own) {
-                if other == own { out.push(at) }
-            }
-        }
-        at = p.doc.next_in(at, top)
-    }
-    out
-}
-
-/// The button of the group that is on, or none.
-pub fn Page.checked_radio(p: Page, n: nt.base.NodeId) -> nt.base.NodeId {
-    for r in p.radio_group(n) { if p.is_checked(r) { return r } }
-    nt.base.NodeId.none()
-}
-
-/// The form that owns a control: by its `form` attribute, or the nearest around it.
-pub fn Page.form_of(p: Page, n: nt.base.NodeId) -> nt.base.NodeId {
-    if p.doc.attr(n, nt.base.names.FORM) is .Some(id) {
-        let f = p.by_id(id)
-        return if p.is_html(f, nt.base.names.FORM) { f } else { nt.base.NodeId.none() }
-    }
-    let at = p.doc.node(n).parent
-    while !at.is_none() && !p.is_html(at, nt.base.names.FORM) { at = p.doc.node(at).parent }
-    at
-}
+/// The form that owns a control, or none.
+pub fn Page.form_of(p: Page, n: nt.base.NodeId) -> nt.base.NodeId { p.doc.form_owner(n) }
 
 /// The first element of the document with this id, or none.
 pub fn Page.by_id(p: Page, id: view str) -> nt.base.NodeId {
@@ -417,15 +448,19 @@ pub fn Page.by_id(p: Page, id: view str) -> nt.base.NodeId {
 /// The control that a `label` is for, or none. HTMLLabelElement::Control.
 pub fn Page.labeled_control(p: Page, label: nt.base.NodeId) -> nt.base.NodeId {
     if p.doc.attr(label, nt.base.names.FOR) is .Some(id) {
-        let n = p.by_id(id)
-        return if can_be_labeled(p, n) { n } else { nt.base.NodeId.none() }
+        let root = p.doc.tree_root(label)
+        // Outside of a document and its shadow trees there is nothing to look in.
+        if !(p.doc.kind(root) is .Document | .ShadowRoot) { return nt.base.NodeId.none() }
+        let n = p.doc.walk_for_id(root, id)
+        return if p.can_be_labeled(n) { n } else { nt.base.NodeId.none() }
     }
     let at = p.doc.next_in(label, label)
-    while !at.is_none() && !can_be_labeled(p, at) { at = p.doc.next_in(at, label) }
+    while !at.is_none() && !p.can_be_labeled(at) { at = p.doc.next_in(at, label) }
     at
 }
 
-priv fn can_be_labeled(p: Page, n: nt.base.NodeId) -> bool {
+/// HTMLElement::IsLabelable.
+pub fn Page.can_be_labeled(p: Page, n: nt.base.NodeId) -> bool {
     if n.is_none() || p.doc.kind(n) != .Element || p.doc.node(n).ns != .Html { return false }
     let name = p.doc.node(n).name
     if name == nt.base.names.INPUT { return p.input_type(n) != "hidden" }
@@ -436,25 +471,12 @@ priv fn can_be_labeled(p: Page, n: nt.base.NodeId) -> bool {
 }
 
 /// Whether a button submits its form when clicked.
-pub fn Page.is_submit_button(p: Page, n: nt.base.NodeId) -> bool {
-    if p.is_html(n, nt.base.names.INPUT) {
-        let t = p.input_type(n)
-        return t == "submit" || t == "image"
-    }
-    if !p.is_html(n, nt.base.names.BUTTON) { return false }
-    let .Some(t) = p.doc.attr(n, nt.base.names.TYPE) else { return true }
-    !t.eq_ignore_ascii_case("button") && !t.eq_ignore_ascii_case("reset")
-}
+pub fn Page.is_submit_button(p: Page, n: nt.base.NodeId) -> bool { nt.css.is_submit_button(p.doc, n) }
 
-/// The button that Enter in a text field clicks: the form's first submit button. Controls outside the
-/// form can belong to it too.
+/// The button that Enter in a text field clicks: the form's first submit button.
 pub fn Page.default_button(p: Page, form: nt.base.NodeId) -> nt.base.NodeId {
-    let at = nt.dom.ROOT
-    while !at.is_none() {
-        if p.is_submit_button(at) && p.form_of(at) == form { return at }
-        at = p.doc.next_in(at, nt.dom.ROOT)
-    }
-    at
+    for n in p.controls_of(form) { if p.is_submit_button(n) { return n } }
+    nt.base.NodeId.none()
 }
 
 /// The innermost node that holds both, or none. A click goes there when press and release differ.

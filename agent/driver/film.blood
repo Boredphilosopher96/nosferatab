@@ -1,6 +1,6 @@
 /// Video of a page, recorded while commands and scripts change it.
 ///
-/// A picture is only taken when the page changed, and only the strips that changed are drawn again.
+/// A picture is only taken when the page changed, and only the cells that changed are drawn again.
 /// Frames carry page time, so a page that rests costs nothing, and a run in virtual time plays at the
 /// speed that its scripts saw.
 ///
@@ -42,11 +42,11 @@ priv struct Film {
     failed: bool
 }
 
-/// Converts strips for the video encoder.
-priv struct ToPlanes { }
+/// Converts cells for the video encoder.
+priv struct ToPlanes { width: u32 }
 impl nt.paint.Sink<u8> for ToPlanes {
-    fn strip(_s: ToPlanes, _index: u32, pixels: [u8], width: u32, mut out: [u8]) {
-        nt.capture.convert_strip(pixels, width.to_u64() * 4, width, mut out)
+    fn cell(s: ToPlanes, _index: u32, x: u32, pixels: [u8], width: u32, mut out: [u8]) {
+        nt.capture.convert_cell(pixels, width, x, s.width, mut out)
     }
 }
 
@@ -79,11 +79,11 @@ priv fn Film.draw(mut f: Film, mut p: nt.page.Page) needs { std.tasks.Tasks, nt.
     let scale = f.scale
     if view != f.view { scale = std.num.min(f.planes.width.to_f32() / view.w.to_f32(), f.planes.height.to_f32() / view.h.to_f32()) }
     let area = nt.paint.Tile { x: 0, y: 0, w: f.planes.width.to_i32(), h: f.planes.height.to_i32(), scale: scale * p.options.viewport.dpr }
-    if !f.drawn.compare(p.display, area, nt.capture.STRIP_ROWS) { return }
+    if !f.drawn.compare(p.display, area, nt.capture.STRIP_ROWS, nt.capture.CELL_WIDTH) { return }
     p.send_images()
     let step = f.planes.strip_bytes()
-    if !nt.paint.raster_strips(p.display, area, nt.capture.STRIP_ROWS, f.drawn.changed, mut f.planes.bytes, step, ToPlanes { }) { f.failed = true }
-    f.sheet.update(f.planes, f.drawn.changed)
+    if !nt.paint.raster_changes(p.display, area, nt.capture.STRIP_ROWS, f.drawn, mut f.planes.bytes, step, ToPlanes { width: f.planes.width }) { f.failed = true }
+    f.sheet.update(f.planes, f.drawn.cells)
     f.unsent = true
 }
 
@@ -94,11 +94,9 @@ priv fn Film.shoot(mut f: Film, h: nt.page.Handle, patient: bool)
     let _ = h.with({ mut p => f.draw(mut p) })
     if !f.unsent { return }
     let at = std.num.max(f.now, f.next)
-    let taken = f.movie.frame(f.planes, to_ticks(at))
-    if !taken && patient {
-        f.movie.collect(true, mut f.out)
-        taken = f.movie.frame(f.planes, to_ticks(at))
-    }
+    let taken = f.movie.frame(f.planes, f.drawn.changed, to_ticks(at))
+    // One free place is enough. The encoder goes on with the frames before while the page moves on.
+    while !taken && patient && f.movie.make_room(mut f.out) { taken = f.movie.frame(f.planes, f.drawn.changed, to_ticks(at)) }
     f.unsent = !taken
     if taken { f.sheet.keep(at) } else { f.skipped += 1 }
     f.next = at + f.interval
@@ -192,20 +190,29 @@ fn Browser.end_film(mut b: Browser, i: u64, mut blob: Vec<u8>) -> nt.proto.Answe
 /// Whether somebody records or watches the page, so that every frame matters.
 fn Browser.is_seen(b: Browser, page: u32) -> bool { b.films.any({ f => f.page == page }) || b.casts.any({ c => c.page == page }) }
 
-/// Shows a page to whoever records or watches it. See [[Browser.film]] for the arguments.
-fn Browser.show(mut b: Browser, i: u64, ahead: Option<u64>) -> Option<u64>
+/// Why a page is shown now.
+enum Moment {
+    /// A command is over. In virtual time what it came to gets a frame, also when no page time passed.
+    Result
+    /// Virtual time is about to jump to this. What was on screen long enough by then gets a frame.
+    Until(u64)
+    /// Time passes by itself.
+    Live
+}
+
+/// Shows a page to whoever records or watches it. Answers the page time when it should be shown again.
+fn Browser.show(mut b: Browser, i: u64, at: Moment) -> Option<u64>
     needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder }
 {
-    let film = b.film(i, ahead)
+    let film = b.film(i, at)
     let cast = b.cast(i)
     let .Some(a) = film else { return cast }
     .Some(std.num.min(a, cast ?? a))
 }
 
-/// Records a page that is recorded, if it changed and it is time for a picture. Virtual time is about
-/// to pass until `ahead`, and after a command it may never pass, so then the picture is taken at once
-/// and appears one frame after the last. In real time, answers the page time when a picture is due.
-priv fn Browser.film(mut b: Browser, i: u64, ahead: Option<u64>) -> Option<u64>
+/// Records a page that is recorded, if it changed and it is time for a picture. Answers the page
+/// time when a picture is due.
+priv fn Browser.film(mut b: Browser, i: u64, at: Moment) -> Option<u64>
     needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder }
 {
     if b.films.is_empty() { return .None }
@@ -217,12 +224,20 @@ priv fn Browser.film(mut b: Browser, i: u64, ahead: Option<u64>) -> Option<u64>
     let changed = b.films[k].unsent || (h.with({ mut p => is_behind(mut p, paints) }) ?? false)
     if !changed { return .None }
     let early = b.films[k].next.saturating_sub(b.films[k].now)
-    if b.options.virtual_time {
-        if ahead is .Some(t) && time + early >= t { return .None }
-        b.films[k].shoot(h, true)
-        return .None
+    match at {
+        .Result if b.options.virtual_time => {
+            b.films[k].shoot(h, true)
+            // It stays for a whole frame, though the next command may come at the same page time.
+            b.films[k].now = std.num.max(b.films[k].now, b.films[k].next - b.films[k].interval)
+            return .None
+        }
+        .Until(t) => {
+            if time + early < t { b.films[k].shoot(h, true) }
+            return .None
+        }
+        _ => {}
     }
     if early > 0 { return .Some(time + early) }
-    b.films[k].shoot(h, false)
+    b.films[k].shoot(h, b.options.virtual_time)
     if b.films[k].unsent { .Some(time + b.films[k].interval) } else { .None }
 }
