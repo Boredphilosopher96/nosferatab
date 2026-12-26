@@ -18,6 +18,8 @@ pub const CHANGED_FIRST: u32 = 2
 pub const MADE: u32 = 3
 /// Is added when something is left to do.
 pub const MORE: u32 = 4
+/// Is added to [[MADE]] for an element whose first changes can wait, see [[noted_calls]].
+pub const PLAIN: u32 = 8
 
 /// Whether the shim should offer calls of this operation to [[quick_call]] first.
 pub fn is_quick(op: u32) -> bool {
@@ -28,7 +30,44 @@ pub fn is_quick(op: u32) -> bool {
 
 pub fn quick_call(c: Call, args: [Arg], text: view str) needs { Js, nt.text.Shaper } {
     if c.op == QUICK_REST { return settle(c) }
-    let _ = c.host.page.with() { mut p => if p.is_quiet() && !p.owes_frame { change(mut p, c, args, text) } }
+    let noted = std.num.min(c.this.pad.to_u64(), args.len())
+    let _ = c.host.page.with() { mut p =>
+        if noted > 0 { noted_calls(mut p, args[0..noted], text) }
+        if p.is_quiet() && !p.owes_frame { change(mut p, c, args[noted..args.len()], text) }
+    }
+}
+
+/// How the shim may let calls of this operation wait, see [[noted_calls]] and `NT_V8_NOTE_NONE` in nt_v8.h.
+pub fn note_of(op: u32) -> u32 {
+    if op == SET_ATTRIBUTE { return 1 }
+    if op & REFLECTED != 0 && (op & 0xffff == nt.base.names.CLASS.raw || op & 0xffff == nt.base.names.ID.raw) { return 2 }
+    if op == TEXT_CONTENT | SETS { return 3 }
+    if op == APPEND_CHILD { return 4 }
+    0
+}
+
+/// Changes that waited. Each is to an element that a script had just made, with [[PLAIN]], and that nothing
+/// but the script knew: it is outside of the page, with nothing that this module leaves to ordinary calls.
+/// The wrappers of a node and its new parent hold each other already.
+fn noted_calls(mut p: nt.page.Page, records: [Arg], text: view str) {
+    for r in records {
+        let n = nt.base.NodeId { raw: r.at }
+        let first = Arg { kind: TEXT, at: r.len, len: r.pad, ..Arg.undefined() }
+        let op = r.kind & ~QUICK
+        if op == APPEND_CHILD { let _ = try p.doc.insert(n, nt.base.NodeId { raw: first.at }, nt.base.NodeId.none()) }
+        else if op == TEXT_CONTENT | SETS {
+            let value = arg_text([first], 0, text)
+            if value.len() > 0 {
+                let made = new_text(mut p, value.to_owned())
+                if !made.is_none() { let _ = try p.doc.insert(n, made, nt.base.NodeId.none()) }
+            }
+        } else if op == SET_ATTRIBUTE {
+            let second = Arg { kind: TEXT, at: (r.handle & 0xffff_ffff).to_u32(), len: (r.handle >> 32).to_u32(), ..Arg.undefined() }
+            let name = p.names.intern(arg_text([first], 0, text))
+            p.doc.put_attr(mut p.names, n, name, arg_text([second], 0, text))
+        } else { p.doc.put_attr(mut p.names, n, nt.base.Atom { raw: op & 0xffff }, arg_text([first], 0, text)) }
+        let _ = p.settle_plain()
+    }
 }
 
 /// Whether a change here would be the first since the last layout. Reports name the script that made
@@ -52,9 +91,10 @@ priv fn change(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) needs 
             let name = p.names.intern(arg_text(args, 0, text))
             // Other names can be invalid, in capitals, or those of custom elements. 1 stands for no tag.
             if name.raw.to_u64() >= nt.base.names.NAME_COUNT || TAG_INTERFACES[name.raw.to_u64()] == 1 { return }
-            made(mut p, p.doc.create_element(name, .Html) ?? nt.base.NodeId.none())
+            let plain = if p.follows(name) || p.doc.has_spaced() { 0 } else { PLAIN }
+            made(mut p, p.doc.create_element(name, .Html) ?? nt.base.NodeId.none(), plain)
         }
-        CREATE_TEXT => made(mut p, new_text(mut p, arg_text(args, 0, text).to_owned()))
+        CREATE_TEXT => made(mut p, new_text(mut p, arg_text(args, 0, text).to_owned()), 0)
         APPEND_CHILD | INSERT_BEFORE => {
             let child = nt.base.NodeId { raw: args[0].at }
             let before = if op == INSERT_BEFORE { nt.base.NodeId { raw: args[1].at } } else { nt.base.NodeId.none() }
@@ -72,13 +112,13 @@ priv fn change(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) needs 
         _ => {
             if is_first_change(p, node) { return }
             let value = arg_text(args, args.len() - 1, text)
-            if op & REFLECTED != 0 { p.doc.set_attr(mut p.names, n, nt.base.Atom { raw: op & 0xffff }, value.to_owned()) }
+            if op & REFLECTED != 0 { p.doc.put_attr(mut p.names, n, nt.base.Atom { raw: op & 0xffff }, value) }
             else if op == SET_ATTRIBUTE {
                 let name = arg_text(args, 0, text)
                 if !is_attribute_name(name) || has_upper(name) || p.doc.has_spaced() { return }
                 let atom = p.names.intern(name)
                 sync_attr(mut p, n, atom)
-                p.doc.set_attr(mut p.names, n, atom, value.to_owned())
+                p.doc.put_attr(mut p.names, n, atom, value)
             } else if op == NODE_VALUE | SETS && node.kind == .Element || !set_only_text(mut p, n, node, value) { return }
             changed(mut p, CHANGED)
         }
@@ -119,14 +159,13 @@ priv fn can_place(p: nt.page.Page, parent: nt.base.NodeId, host: nt.dom.Node, ch
 }
 
 /// Answers with a new node, which is a tree of its own.
-priv fn made(mut p: nt.page.Page, n: nt.base.NodeId) needs { Js } {
+priv fn made(mut p: nt.page.Page, n: nt.base.NodeId, plain: u32) needs { Js } {
     if n.is_none() { return }
     p.doc.set_wrapped(n, true)
-    Js.ret_changed(MADE, p.doc.handle(n), interface_of(p, n), p.doc)
+    Js.ret_changed(MADE | plain, p.doc.handle(n), interface_of(p, n), p.doc)
 }
 
 priv fn changed(mut p: nt.page.Page, answer: u32) needs { Js } {
-    p.settle()
-    let more = if p.is_quiet() { 0 } else { MORE }
+    let more = if p.settle_plain() { 0 } else if p.is_quiet() { 0 } else { MORE }
     Js.ret_changed(answer | more, nt.base.NodeRef { node: nt.base.NodeId.none(), generation: 0 }, 0, p.doc)
 }
