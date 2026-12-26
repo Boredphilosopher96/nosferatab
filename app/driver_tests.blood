@@ -2,7 +2,7 @@
 namespace nosferatab
 
 /// Runs until nothing is left to do now, and lists the events as short lines.
-priv fn run_all(mut b: nt.driver.Browser) -> Vec<str>
+fn run_all(mut b: nt.driver.Browser) -> Vec<str>
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder }
 {
     while b.turn() == .Ran { }
@@ -14,12 +14,13 @@ priv fn run_all(mut b: nt.driver.Browser) -> Vec<str>
             .Failed { document, error, .. } => "${e.page} failed $document $error"
             .Reached { document, phase } => "${e.page} reached $document $phase"
             .Inspected { session, message } => "${e.page} session $session $message"
+            .Moved { url } => "${e.page} moved $url"
             _ => "other"
         })
     }
     out
 }
-priv fn send(mut b: nt.driver.Browser, page: u32, move command: nt.proto.Command) {
+fn send(mut b: nt.driver.Browser, page: u32, move command: nt.proto.Command) {
     b.submit(nt.proto.Envelope { id: 1, page, command: move command })
 }
 priv fn has(lines: Vec<str>, part: view str) -> bool { lines.any({ l => l.contains(part) }) }
@@ -44,6 +45,11 @@ test "a driver session follows its page through documents" {
             assert has(loaded, "Runtime.executionContextDestroyed")
             assert has(loaded, "1 reached 1 Phase.Loaded")
             assert loaded[loaded.len() - 1] == "1 reached 1 Phase.Idle"
+
+            // The page has touched none of the parts of the web APIs, so none is loaded: stand-ins hold
+            // their places. Loading them all doubled the time of every page.
+            send(mut b, 1, .Inspect { session: 5, message: "{\"id\":7,\"method\":\"Runtime.evaluate\",\"params\":{\"returnByValue\":true,\"expression\":\"['CSS','NodeFilter','ResizeObserver','StaticRange','PerformanceObserver','TextDecoder'].filter(n => !Object.getOwnPropertyDescriptor(window, n).get).join()\"}}" })
+            assert has(run_all(mut b), "\"id\":7,\"result\":{\"result\":{\"type\":\"string\",\"value\":\"\"}")
 
             // A promise that a timer settles is awaited.
             send(mut b, 1, .Inspect { session: 5, message: "{\"id\":2,\"method\":\"Runtime.evaluate\",\"params\":{\"awaitPromise\":true,\"expression\":\"new Promise(r => setTimeout(() => r(seen + document.querySelector('p').textContent), 5))\"}}" })
@@ -391,6 +397,62 @@ test "scrolling tells observers what comes into view" {
             send(mut b, 1, .Inspect { session: 5, message: "{\"id\":2,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"log.join()\"}}" })
             let said = std.text.join(run_all(mut b), " ")
             assert said.contains("false,2000,0,") && said.contains("true,2000,0") && said.contains("true,true")
+            b.close()
+        }
+        dir.close()?
+        s.close()
+    }
+}
+
+test "removing, hiding or disabling the focused element takes its focus" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nt.v8.Native, HostSymbol, nt.text.Shaper.Boxes, nt.paint.Raster.Plain, nt.net.Fetcher.None, nt.capture.VideoEncoder.Plain } {
+        let s = Scripting.open()
+        let dir = std.r#test.TempDir.with_prefix("nt-focus")?
+        let wrote = try std.sys.write_text("${dir.path()}/a.html", """
+            <div id=w></div><button id=o>o</button><script>
+            const L = [], out = [], w = document.querySelector('#w'), o = document.querySelector('#o');
+            for (const t of ['blur', 'focusout', 'focus', 'focusin']) addEventListener(t, e => {
+                if (e.target.nodeType === 1) L.push(t + ':' + e.target.id + (e.relatedTarget ? '>' + e.relatedTarget.id : '') + (e.target.isConnected ? '+' : '-') + (document.activeElement.id || 'body'));
+            }, true);
+            const now = [
+                x => x.remove(), x => w.removeChild(x), x => w.innerHTML = '', x => w.textContent = '', x => x.replaceWith('t'), x => w.append(x), x => document.body.insertBefore(x, o), x => w.parentNode.replaceChild(document.createElement('p'), w),
+                x => w.insertBefore(document.createElement('p'), x), x => { try { document.body.removeChild(x) } catch (e) { L.push(e.name) } },
+                x => { x.onblur = () => o.focus(); x.remove() }, x => { x.onblur = () => x.remove(); o.focus() }, x => { x.onblur = () => x.remove(); try { w.removeChild(x) } catch (e) { L.push(e.message.slice(-14)) } },
+            ];
+            const later = [
+                x => x.style.display = 'none', x => w.style.display = 'none', x => x.style.visibility = 'hidden', x => x.disabled = true, x => w.inert = true, x => x.type = 'hidden',
+                x => { x.style.display = 'none'; x.offsetTop; x.style.display = '' }, x => { x.onblur = () => o.focus(); x.disabled = true }, x => x.className = 'other',
+            ];
+            const start = () => {
+                document.activeElement.blur(); w.style = ''; w.inert = false; document.body.prepend(w); w.innerHTML = '<input>';
+                const x = w.firstChild; x.id = 'x'; x.focus(); L.length = 0; return x;
+            };
+            const end = () => out.push(L.join() + ' ' + (document.activeElement.id || 'body'));
+            const run = async () => {
+                for (const f of now) { f(start()); end(); }
+                for (const f of later) {
+                    f(start());
+                    if (L.length) out.push('early');
+                    await new Promise(r => requestAnimationFrame(() => setTimeout(r, 30)));
+                    end();
+                }
+                window.said = out.join('|');
+            };
+            run().catch(e => window.said = out.join('|') + e);
+            </script>
+            """)
+        assert wrote.is_ok()
+        provide { nt.v8.V8(s.runtime) } {
+            let b = nt.driver.Browser.new(nt.driver.Options { cwd: dir.path().clone(), hosts: s.hosts, virtual_time: true, events: true, logs: false })
+            send(mut b, 1, .Open { url: "a.html", until: .Load, timeout_ms: 1000 })
+            let _ = answer(mut b)
+            send(mut b, 1, .Advance { ms: 1000.0 })
+            let _ = answer(mut b)
+            let _ = b.take_events()
+            send(mut b, 1, .Inspect { session: 5, message: "{\"id\":2,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"window.said\"}}" })
+            let said = std.text.join(run_all(mut b), " ")
+            // What Chromium 159 says to the same page.
+            assert said.contains("blur:x+body,focusout:x+body body|blur:x+body,focusout:x+body body|blur:x+body,focusout:x+body body|blur:x+body,focusout:x+body body|blur:x+body,focusout:x+body body|blur:x+body,focusout:x+body body|blur:x+body,focusout:x+body body|blur:x+body,focusout:x+body body| x|NotFoundError x|blur:x+body,focus:o+o,focusin:o+o,focusout:x+o o|blur:x>o+body,focus:o>x+o,focusin:o>x+o o|blur:x+body,event handler? body|blur:x+body,focusout:x+body body|blur:x+body,focusout:x+body body|blur:x+body,focusout:x+body body|blur:x+body,focusout:x+body body|blur:x+body,focusout:x+body body|blur:x+body,focusout:x+body body| x|blur:x+body,focus:o+o,focusin:o+o,focusout:x+o o| x")
             b.close()
         }
         dir.close()?
