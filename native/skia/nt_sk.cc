@@ -114,8 +114,17 @@ SkFontStyle font_style(uint32_t weight, float stretch, uint32_t slant) {
 // As FontCache::CreateFontPlatformData: drawn bolder above 500, when the face isn't bold itself.
 uint32_t with_style(sk_sp<SkTypeface> face, uint32_t weight, uint32_t slant) {
   if (!face) return 0;
+#ifdef __APPLE__
+  // FontCache::CreateFontPlatformData in font_cache_mac.mm asks for the traits. Skia's style goes by the
+  // angle, which some italic fonts give as 0.
+  CTFontRef font = SkTypeface_GetCTFontRef(face.get());
+  CTFontSymbolicTraits has = font ? CTFontGetSymbolicTraits(font) : 0;
+  bool is_bold = has & kCTFontBoldTrait, is_italic = has & kCTFontItalicTrait;
+#else
   SkFontStyle has = face->fontStyle();
-  bool bold = weight > 500 && has.weight() < 600, slanted = slant != 0 && has.slant() == SkFontStyle::kUpright_Slant;
+  bool is_bold = has.weight() >= 600, is_italic = has.slant() != SkFontStyle::kUpright_Slant;
+#endif
+  bool bold = weight > 500 && !is_bold, slanted = slant != 0 && !is_italic;
   return number_of(std::move(face), bold, slanted);
 }
 #ifdef __APPLE__
@@ -1212,6 +1221,13 @@ uint32_t nt_sk_font_glyph(uint32_t font, uint32_t cp) {
   auto f = fonts().get(font);
   return f && cp <= 0x10ffff ? f->face->unicharToGlyph(SkUnichar(cp)) : 0;
 }
+// SkFontGetBoundsForGlyph in skia_text_metrics.cc. Skia's own bounds are in whole pixels.
+static SkRect glyph_bounds(const SkFont &font, SkGlyphID g) {
+#ifdef __APPLE__
+  if (auto path = font.getPath(g)) return path->getBounds();
+#endif
+  return font.getBounds(g, nullptr);
+}
 void nt_sk_font_metrics(uint32_t font, float size, nt_sk_metrics *o) {
   *o = {};
   auto f = fonts().get(font);
@@ -1221,10 +1237,10 @@ void nt_sk_font_metrics(uint32_t font, float size, nt_sk_metrics *o) {
   s.getMetrics(&m);
   SkString family;
   f->face->getFamilyName(&family);
-  // As SimpleFontData, which trusts the font's table except on macOS, where it measures the glyph.
   float x = m.fXHeight;
 #ifdef __APPLE__
-  if (SkGlyphID g = f->face->unicharToGlyph('x')) x = -s.getBounds(g, nullptr).fTop;
+  // SimpleFontData measures the glyph here instead of trusting CoreText.
+  if (SkGlyphID g = x ? f->face->unicharToGlyph('x') : 0) x = -glyph_bounds(s, g).fTop;
 #endif
   // SimpleFontData::NormalizedTypoAscentAndDescent.
   uint8_t t[4];
@@ -1245,7 +1261,9 @@ void nt_sk_font_advances(uint32_t font, float size, const uint16_t *g, size_t n,
 void nt_sk_font_bounds(uint32_t font, float size, const uint16_t *g, size_t n, nt_sk_rect *o) {
   static_assert(sizeof(nt_sk_rect) == sizeof(SkRect));
   auto f = fonts().get(font);
-  if (f && n) sized(*f, size).getWidthsBounds({g, n}, {}, {reinterpret_cast<SkRect *>(o), n}, nullptr); else std::fill_n(o, n, nt_sk_rect{});
+  if (!f) return void(std::fill_n(o, n, nt_sk_rect{}));
+  SkFont s = sized(*f, size);
+  for (size_t i = 0; i < n; i++) reinterpret_cast<SkRect *>(o)[i] = glyph_bounds(s, g[i]);
 }
 size_t nt_sk_font_axes(uint32_t font, nt_sk_axis *o, size_t cap) {
   using Axis = SkFontArguments::VariationPosition::Coordinate;
