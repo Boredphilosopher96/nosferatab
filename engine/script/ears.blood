@@ -1,0 +1,198 @@
+/// How a page's driver hears what its workers log, and talks to them through V8's inspector. A worker
+/// can run on a thread and a runtime of its own, so questions reach it as letters. It answers the page
+/// itself, also when another worker made it, since only pages have drivers. After Blink's
+/// core/inspector/worker_inspector_controller.cc.
+///
+/// Workers of a page that nobody listens to get no inspector, which would cost memory.
+namespace nt.script
+
+/// Inspector sessions of the engine's side are numbered from here, by group. Those of clients are below.
+pub const OWN_SESSIONS: u32 = 0x8000_0000
+
+/// What the driver of a page wants to hear from its workers.
+@derive(Copy, Eq, Show)
+pub struct Ears {
+    /// What they log.
+    pub logs: bool = false
+    /// Clients can open sessions with them.
+    pub sessions: bool = false
+    /// The script of a new worker waits for [[WorkerOrder.Release]], so that a client misses nothing.
+    pub holds: bool = false
+}
+
+/// A worker of a page, or a worker's worker.
+@derive(Copy, Eq, Show)
+pub struct WorkerId { pub raw: u64 }
+
+pub enum WorkerNews {
+    /// `parent` is `None` when the page made it. `waits` is [[Ears.holds]].
+    Opened { worker: WorkerId, parent: Option<WorkerId>, url: str, waits: bool, is_shared: bool }
+    /// Its script ran.
+    Began { worker: WorkerId }
+    Closed { worker: WorkerId }
+    /// What V8's inspector had to say for the client's session, or without one, about something logged.
+    Said { worker: WorkerId, session: Option<u32>, message: str }
+}
+
+/// What a client or driver wants of a worker.
+pub enum WorkerOrder {
+    Listen { ears: Ears }
+    Inspect { session: u32, message: str }
+    Detach { session: u32 }
+    /// Lets the script run.
+    Release
+}
+
+/// A worker that runs, as its page knows it.
+priv struct CrewMember { worker: WorkerId, parent: Option<WorkerId>, url: str, began: bool, is_shared: bool }
+
+/// A page's side.
+pub struct Crew {
+    priv members: Vec<CrewMember>
+    /// Grows only while somebody listens and takes it.
+    priv news: Vec<WorkerNews>
+}
+
+pub fn Crew.new() -> Crew { Crew { members: [], news: [] } }
+
+fn Ears.is_open(e: Ears) -> bool { e.logs || e.sessions }
+
+// The page's side
+
+/// Says what to hear from the page's workers, those that run and those to come. The news then begin with
+/// the workers that are there.
+pub fn set_ears(h: Host, ears: Ears) {
+    let running = h.with_web() { mut w =>
+        let was = w.ears
+        w.ears = ears
+        if !was.is_open() && ears.is_open() {
+            for m in w.crew.members {
+                w.crew.news.push(.Opened { worker: m.worker, parent: m.parent, url: m.url.clone(), waits: false, is_shared: m.is_shared })
+                if m.began { w.crew.news.push(.Began { worker: m.worker }) }
+            }
+        }
+        [m.worker for m in w.crew.members]
+    } ?? []
+    for id in running { order(id, .Listen { ears }) }
+}
+
+/// Hands over what happened to the page's workers since the last call.
+pub fn take_worker_news(h: Host) -> Vec<WorkerNews> { h.with_web({ mut w => std.mem.take(mut w.crew.news) }) ?? [] }
+
+/// Sends an order to a worker, which does it between its tasks. One that is gone hears nothing.
+pub fn order(worker: WorkerId, move what: WorkerOrder) { Inbox { raw: worker.raw }.put(.Order { order: what }) }
+
+/// Notes a worker's news.
+priv fn hear_news(h: Host, move news: WorkerNews) {
+    let slot = Option.Some(news)
+    let late = h.with_web() { mut w =>
+        let .Some(n) = std.mem.replace(mut slot, .None) else { return Option.None }
+        let late: Option<(WorkerId, Ears)> = .None
+        match n {
+            .Opened { worker, parent, url, waits: _, is_shared } => {
+                w.crew.members.push(CrewMember { worker, parent, url: url.clone(), began: false, is_shared })
+                late = .Some((worker, w.ears))
+            }
+            .Began { worker } => { for m in mut w.crew.members { if m.worker == worker { m.began = true } } }
+            .Closed { worker } => {
+                // One that crashed took its own workers along.
+                let gone: Vec<WorkerId> = [worker]
+                let i: u64 = 0
+                while i < gone.len() {
+                    for m in w.crew.members { if m.parent == .Some(gone[i]) { gone.push(m.worker) } }
+                    i += 1
+                }
+                w.crew.members.retain({ m => !gone.contains(m.worker) })
+                if w.ears.is_open() { for k in 1..gone.len() { w.crew.news.push(.Closed { worker: gone[gone.len() - k] }) } }
+            }
+            .Said { .. } => {}
+        }
+        if w.ears.is_open() { w.crew.news.push(move n) }
+        late
+    }
+    // The page can have changed its mind while the worker began.
+    if late is .Some(.Some((worker, ears))) { order(worker, .Listen { ears }) }
+}
+
+// The worker's side
+
+/// Tells the page that this worker is there, and lets the inspector see it from its first script on.
+priv fn announce_worker(h: Host, ears: Ears) needs { Js } {
+    let .Some((top, creator, is_shared)) = with_duty(h, { mut d => (d.top, d.creator, d.is_shared) }) else { return }
+    let url = h.page.with({ mut p => p.url.href() }) ?? ""
+    let parent: Option<WorkerId> = if creator == top { .None } else { .Some(WorkerId { raw: creator.raw }) }
+    top.put(.News { news: .Opened { worker: worker_id(h), parent, url, waits: ears.sessions && ears.holds, is_shared } })
+    if !ears.is_open() { return }
+    // V8 keeps what is logged for those who ask later, once it has an inspector.
+    listen_here(h, if ears.logs { "Runtime.enable" } else { "Runtime.getIsolateId" })
+    if !ears.logs { Js.close_session(OWN_SESSIONS + h.group) }
+}
+
+priv fn worker_id(h: Host) -> WorkerId { WorkerId { raw: (h.with_web({ mut w => w.inbox }) ?? Inbox { raw: 0 }).raw } }
+
+priv fn listen_here(h: Host, method: view str) needs { Js } {
+    inspect(h, OWN_SESSIONS + h.group, std.bytes.of_str("{\"id\":0,\"method\":\"$method\"}"))
+}
+
+priv fn follow_order(h: Host, move what: WorkerOrder) needs { Js } {
+    match move what {
+        .Listen { ears } => {
+            let .Some(was) = h.with_web({ mut w => std.mem.replace(mut w.ears, ears) }) else { return }
+            if ears.logs && !was.logs { listen_here(h, "Runtime.enable") }
+            if !ears.logs && was.logs { Js.close_session(OWN_SESSIONS + h.group) }
+            if !ears.holds { let _ = with_duty(h, { mut d => d.is_held = false }) }
+        }
+        .Inspect { session, message } => {
+            let _ = with_duty(h, { mut d => if !d.sessions.contains(session) { d.sessions.push(session) } })
+            inspect(h, session, std.bytes.of_str(message))
+        }
+        .Detach { session } => {
+            let _ = with_duty(h, { mut d => d.sessions.retain({ s => s != session }) })
+            Js.close_session(session)
+        }
+        .Release => { let _ = with_duty(h, { mut d => d.is_held = false }) }
+    }
+}
+
+/// Whether the worker waits for a client before it runs its script.
+priv fn is_held(h: Host) -> bool { with_duty(h, { mut d => d.is_held }) ?? false }
+
+/// Passes on what a worker's inspector had to say since the last task.
+priv fn hand_words(h: Host) needs { Js } {
+    let .Some((top, sessions)) = with_duty(h, { mut d => (d.top, d.sessions.clone()) }) else { return }
+    let worker = worker_id(h)
+    for s in sessions {
+        let out: Vec<str> = []
+        Js.take_inspected(s, mut out)
+        for message in move out { top.put(.News { news: .Said { worker, session: .Some(s), message } }) }
+    }
+    if h.with_web({ mut w => w.ears.logs }) != .Some(true) { return }
+    if hand_logs(h, top, worker) {
+        // V8 holds on to everything that was logged until then.
+        listen_here(h, "Runtime.discardConsoleEntries")
+        inspect(h, OWN_SESSIONS + h.group, std.bytes.of_str("{\"id\":0,\"method\":\"Runtime.releaseObjectGroup\",\"params\":{\"objectGroup\":\"console\"}}"))
+        // Letting go runs microtasks, which can log again.
+        let _ = hand_logs(h, top, worker)
+    }
+}
+
+priv fn hand_logs(h: Host, top: Inbox, worker: WorkerId) -> bool needs { Js } {
+    let out: Vec<str> = []
+    Js.take_inspected(OWN_SESSIONS + h.group, mut out)
+    let any = false
+    for message in move out {
+        if !message.starts_with("{\"method\":\"Runtime.consoleAPICalled\"") { continue }
+        any = true
+        top.put(.News { news: .Said { worker, session: .None, message } })
+    }
+    any
+}
+
+/// The last words of a worker that closes.
+priv fn part(h: Host) needs { Js } {
+    let .Some((top, sessions)) = with_duty(h, { mut d => (d.top, d.sessions.clone()) }) else { return }
+    hand_words(h)
+    for s in sessions { Js.close_session(s) }
+    if h.with_web({ mut w => w.ears.logs }) == .Some(true) { Js.close_session(OWN_SESSIONS + h.group) }
+    top.put(.News { news: .Closed { worker: worker_id(h) } })
+}

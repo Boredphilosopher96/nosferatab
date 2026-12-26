@@ -21,6 +21,14 @@ pub enum Act {
     Look
     /// Removes an attribute, as a script would.
     Strip { node: nt.base.NodeRef, name: nt.base.Atom }
+    /// Takes the element out of the page.
+    Remove { node: nt.base.NodeRef }
+    /// Takes so long, on a clock that [[real_clock]] made.
+    Take { ms: u64 }
+    /// Calls `setTimeout`.
+    Timer { number: u32, ms: i32 }
+    /// Calls `requestAnimationFrame`.
+    Frame { number: u32 }
 }
 
 pub struct FakeState {
@@ -35,6 +43,8 @@ pub struct FakeState {
 
 pub service FakeControl {
     fn attach(host: Host)
+    /// Forgets what functions do.
+    fn forget()
     fn make(move thing: Thing) -> Value
     fn script(number: u32, act: Act)
     fn take_log() -> Vec<str>
@@ -109,10 +119,29 @@ priv fn run_call(state: std.sync.Shared<std.sync.Mutex<FakeState>>, function: Va
                 .StopNow => { if event is .Some(e) { let _ = s.host.realm({ mut r => r.events.stop(e, true) }) } }
                 .Cancel => { if event is .Some(e) { let _ = s.host.realm({ mut r => r.events.cancel(e) }) } }
                 .Throw => { result = .Threw }
+                .Remove { node } => {
+                    let _ = s.host.page.with() { mut p =>
+                        let n = p.connected(node) ?? nt.base.NodeId.none()
+                        if !n.is_none() { p.doc.detach(n) }
+                        p.settle()
+                    }
+                }
                 .Strip { node, name: attr } => { let _ = s.host.page.with({ mut p => p.doc.remove_attr(node.node, attr) }) }
                 .Look => {
                     let _ = try s.log.pop()
                     if event is .Some(e) { s.log.push(look_at(s.host, e)) }
+                }
+                .Take { ms } => { let _ = s.host.realm({ mut r => r.time.now += ms * MS }) }
+                .Timer { number: n, ms } => {
+                    let f = add_thing(mut s, .Function { number: n })
+                    let _ = add_timer(s.host, ms, false, Action { world: MAIN, function: f, args: [], source: .None })
+                }
+                .Frame { number: n } => {
+                    let f = add_thing(mut s, .Function { number: n })
+                    let _ = s.host.realm() { mut r =>
+                        r.want_frame()
+                        r.frames.request(Callback { world: MAIN, function: f })
+                    }
                 }
                 .Return { value } => { result = .Value { value } }
                 .Enqueue { number: n } => {
@@ -162,6 +191,7 @@ pub layer Js.Fake: Js, FakeControl {
         host: Host { page: nt.page.Handle { raw: 0 }, objects: 0, events: 0, group: 0 }
     })
 
+    fn forget() { std.sync.Shared.with_mutex<FakeState, ()>(state, |mut s: FakeState| { s.acts = [] }) }
     fn attach(host: Host) { std.sync.Shared.with_mutex<FakeState, ()>(state, |mut s: FakeState| { s.host = host }) }
     fn make(move thing: Thing) -> Value { put(state, move thing) }
     fn script(number: u32, act: Act) {
@@ -176,6 +206,9 @@ pub layer Js.Fake: Js, FakeControl {
 
     fn install(_table: [Interface]) {}
     fn open_world(_host: Host, _name: view str) -> World { World { raw: 0 } }
+    fn expose(_world: World, _interface: u32) { }
+    fn original(_world: World, _name: view str) -> Value { Value { raw: 0 } }
+    fn show_touch(_world: World) { }
     fn close_world(_world: World) {}
     /// The source `!7` calls function 7 on `undefined`. Any other yields function 99, so that compiled
     /// attributes have something to call.
@@ -215,7 +248,7 @@ pub layer Js.Fake: Js, FakeControl {
     fn enqueue(_world: World, function: Value) {
         std.sync.Shared.with_mutex<FakeState, ()>(state, |mut s: FakeState| { s.queue.push(function) })
     }
-    fn take_uncaught(_group: u32, mut _out: Vec<Uncaught>) {}
+    fn take_uncaught(_group: u32, mut _out: Vec<Uncaught>) -> u32 { 0 }
     fn host_function(_world: World, op: u32, _data: f64) -> Value { put(state, .Function { number: op }) }
     fn to_json(_world: World, _value: Value) -> str fails { Exception } { "" }
     fn get(_world: World, object: Value, name: view str, mut text: std.bytes.Bytes) -> Arg fails { Exception } {
@@ -228,9 +261,11 @@ pub layer Js.Fake: Js, FakeControl {
             to_arg(s, found, mut text)
         })
     }
-    /// A module is its specifiers and the function to run: `./a.js bare !7`.
+    /// A module is its specifiers and the function to run: `./a.js ./b.css|css !7`. One that hands out a
+    /// value runs 98, and a JSON module 97.
     fn compile_module(_world: World, source: view str, _url: view str) -> Value fails { Exception } {
         let requests: Vec<str> = []
+        if source.starts_with("export default") { return put(state, .Module { requests, run: 98, links: [], done: false }) }
         let number: u32 = 0
         for w in std.text.split_whitespace(source) {
             if w.starts_with("!") { number = std.num.parse_u32(w[1..]) ?? 0 } else { requests.push(w.clone()) }
@@ -238,12 +273,18 @@ pub layer Js.Fake: Js, FakeControl {
         if number == 0 { fail boom() }
         put(state, .Module { requests, run: number, links: [], done: false })
     }
-    fn json_module(_world: World, _source: view str, _url: view str) -> Value fails { Exception } { fail boom() }
+    fn json_module(_world: World, source: view str, _url: view str) -> Value fails { Exception } {
+        if !source.starts_with("{") && !source.starts_with("\"") { fail boom() }
+        put(state, .Module { requests: [], run: 97, links: [], done: false })
+    }
     fn module_requests(module: Value, mut out: Vec<ModuleRequest>) {
         let all = std.sync.Shared.with_mutex<FakeState, Vec<str>>(state, |mut s: FakeState| -> Vec<str> {
             if s.things[module.raw] is .Module { requests, .. } { requests.clone() } else { [] }
         })
-        for r in all { out.push(ModuleRequest { specifier: r.clone(), kind: "", unknown: "" }) }
+        for r in all {
+            let bar = r.find("|") ?? r.len()
+            out.push(ModuleRequest { specifier: "${r[0..bar]}", kind: if bar < r.len() { "${r[bar + 1..]}" } else { "" }, unknown: "" })
+        }
     }
     fn link_module(module: Value, resolved: [Value]) {
         std.sync.Shared.with_mutex<FakeState, ()>(state, |mut s: FakeState| {
@@ -267,6 +308,7 @@ pub layer Js.Fake: Js, FakeControl {
     }
 
     fn text(value: view str) -> Value { put(state, .Text { text: value.to_owned() }) }
+    fn code(_world: World, text: view str) -> Value { put(state, .Text { text: text.to_owned() }) }
     fn number(value: f64) -> Value { put(state, .Number { number: value }) }
     fn boolean(value: bool) -> Value { put(state, .Bool { on: value }) }
     fn undefined() -> Value { Value { raw: 0 } }
@@ -278,12 +320,13 @@ pub layer Js.Fake: Js, FakeControl {
     fn node(_world: World, node: nt.base.NodeRef, _interface: u32, _root: nt.base.NodeRef, _root_interface: u32) -> Value { put(state, .Node { node }) }
     fn object(_world: World, object: ObjectRef) -> Value { put(state, .Object { object }) }
     fn take_dead_objects(_group: u32, mut _out: Vec<ObjectRef>) {}
+    fn tree_joined(_group: Option<u32>, _top: nt.base.NodeRef, _root: nt.base.NodeRef, _root_interface: u32) {}
     fn run_engine_task() -> bool { false }
-    fn tree_joined(_top: nt.base.NodeRef, _root: nt.base.NodeRef, _root_interface: u32) {}
     fn tree_left(_group: Option<u32>, _nodes: [nt.base.NodeRef], _top: nt.base.NodeRef, _top_interface: u32) {}
     fn take_dead(_group: u32, mut _out: Vec<nt.base.NodeRef>) {}
     fn keep(value: Value) -> Value { value }
     fn keep_on(_owner: Value, value: Value) -> Value { value }
+    fn weigh(_bytes: i64) {}
     fn is_alive(_value: Value) -> bool { true }
     fn is_unhandled(_promise: Value, _tell: bool) -> bool { true }
     fn was_told(_promise: Value) -> bool { true }
@@ -298,6 +341,12 @@ pub layer Js.Fake: Js, FakeControl {
         std.sync.Shared.with_mutex<FakeState, ()>(state, |mut s: FakeState| { s.answer = describe(s, value) })
     }
     fn lend_tree(_doc: nt.dom.Doc) {}
+    fn ret_changed(_answer: u32, _node: nt.base.NodeRef, _interface: u32, _doc: nt.dom.Doc) {}
+    fn lend_list(_nodes: [nt.base.NodeId]) {}
+    fn lend_refs(_nodes: [nt.base.NodeRef]) {}
+    fn ret_name(_name: nt.base.Atom, _upper: bool, text: view str) { set_answer(state, text) }
+    fn wants_name() -> bool { false }
+    fn learn_name(_name: nt.base.Atom, _html: bool) {}
     fn ret_node(node: nt.base.NodeRef, _interface: u32, _root: nt.base.NodeRef, _root_interface: u32) {
         let v = put(state, .Node { node })
         std.sync.Shared.with_mutex<FakeState, ()>(state, |mut s: FakeState| { s.answer = describe(s, v) })
@@ -317,8 +366,10 @@ pub layer Js.Fake: Js, FakeControl {
     fn pack(_world: World, value: Value, _transfer: [Value]) -> Packet fails { Exception } { Packet { raw: value.raw } }
     fn unpack(_world: World, packet: Packet, _wrappers: [Value]) -> Value fails { Exception } { Value { raw: packet.raw } }
     fn drop_packet(_packet: Packet) {}
+    fn copied_bitmaps(_packet: Packet) -> Vec<u32> { [] }
     fn packet_bytes(_packet: Packet, mut _out: Vec<u8>) -> bool { false }
     fn packet_of(_bytes: [u8]) -> Packet { Packet { raw: 0 } }
+    fn clone_maker(_world: World) -> Value { Value { raw: 0 } }
     fn read_bytes(_value: Value, mut _out: Vec<u8>) -> bool { false }
     fn write_bytes(_value: Value, _bytes: [u8]) -> bool { false }
     fn bytes(_world: World, _bytes: [u8]) -> Value { Value { raw: 0 } }

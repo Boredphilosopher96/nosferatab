@@ -39,7 +39,7 @@ pub struct Ports { priv rows: Vec<Port>, priv free: Vec<u32> }
 
 pub fn Ports.new() -> Ports { Ports { rows: [], free: [] } }
 
-priv fn Ports.add(mut s: Ports, end: ChannelEnd) -> u32 {
+fn Ports.add(mut s: Ports, end: ChannelEnd) -> u32 {
     let port = Port { is_live: true, end: .Some(end), was_moved: false, sibling: 0, held: Value { raw: 0 }, is_silent: false }
     if (try s.free.pop()).ok() is .Some(id) {
         s.rows[id.to_u64()] = move port
@@ -118,40 +118,59 @@ priv fn idle_members() -> Vec<Member> {
     t
 }
 
-/// What a `transfer` list names: the values themselves, and the rows of the ports among them.
-priv struct Moving { values: Vec<Value>, ports: Vec<u32> }
+/// What a `transfer` list names: the values themselves, and the objects of ours among them.
+/// `activation` is the `UserActivation` to send along, or 0.
+priv struct Moving { values: Vec<Value>, objects: Vec<ObjectRef>, activation: u32 = 0 }
 
-/// `transfer` is the array of what to move instead of copying, or an object with a property of that
-/// name. `None` after throwing.
-priv fn transfer_list(c: Call, given: Arg) -> Option<Moving> needs { Js } {
-    let out = Moving { values: [], ports: [] }
-    if given.handle == 0 { return .Some(out) }
+/// Whether objects of an interface can be in a `transfer` list.
+priv fn can_move(interface: u32) -> bool { interface == MESSAGE_PORT || interface == IMAGE_BITMAP || interface == OFFSCREEN_CANVAS }
+
+/// `transfer` is the array of what to move instead of copying, or, unless `is_list`, an object with a
+/// property of that name. `None` after throwing.
+priv fn transfer_list(c: Call, given: Arg, is_list: bool) -> Option<Moving> needs { Js } {
+    let out = Moving { values: [], objects: [] }
+    if given.kind == UNDEFINED || !is_list && given.kind == NULL { return .Some(out) }
     let bytes = std.bytes.Bytes.new()
-    let list = given
-    let length = option(c, list, "length", mut bytes)?
-    if length.kind != NUMBER {
-        list = option(c, given, "transfer", mut bytes)?
-        if list.handle == 0 { return .Some(out) }
-        length = option(c, list, "length", mut bytes)?
+    let list = items_given(c, given)?
+    if list.kind == UNDEFINED && !is_list {
+        if given.handle == 0 {
+            Js.throw_type("The provided value is not of type 'StructuredSerializeOptions'.")
+            return .None
+        }
+        let tells = option(c, given, "includeUserActivation", mut bytes)?
+        if tells.kind == BOOL && tells.number != 0.0 { out.activation = activation_now(c.host) }
+        let named = option(c, given, "transfer", mut bytes)?
+        if named.kind == UNDEFINED { return .Some(out) }
+        list = items_given(c, named)?
     }
+    if list.kind == UNDEFINED {
+        Js.throw_type("The provided value cannot be converted to a sequence.")
+        return .None
+    }
+    let length = option(c, list, "length", mut bytes)?
     let i: u64 = 0
     while i < TRANSFER_MAX && i.to_f64() < length.number {
         let v = option(c, list, "$i", mut bytes)?
-        let is_port = v.kind == OBJECT && v.len == MESSAGE_PORT + 1
+        let is_ours = v.kind == OBJECT && v.len != 0 && can_move(v.len - 1)
         if v.handle == 0 {
             Js.throw_type("Failed to convert value to 'object'.")
             return .None
         }
-        if v.kind == NODE || v.kind == OBJECT && v.len != 0 && !is_port {
+        if v.kind == NODE || v.kind == OBJECT && v.len != 0 && !is_ours {
             Js.throw_dom("DataCloneError", "Value at index $i does not have a transferable type.")
             return .None
         }
-        if is_port {
-            if out.ports.find_index({ x => x == v.at }).is_some() {
-                Js.throw_dom("DataCloneError", "Message port at index $i is a duplicate of an earlier port.")
+        if is_ours {
+            let object = ObjectRef { interface: v.len - 1, id: v.at }
+            if out.objects.find_index({ x => x == object }).is_some() {
+                Js.throw_dom("DataCloneError", match object.interface {
+                    x if x == MESSAGE_PORT => "Message port at index $i is a duplicate of an earlier port."
+                    x if x == IMAGE_BITMAP => "ImageBitmap at index $i is a duplicate of an earlier ImageBitmap."
+                    _ => "OffscreenCanvas at index $i is a duplicate of an earlier OffscreenCanvas."
+                })
                 return .None
             }
-            out.ports.push(v.at)
+            out.objects.push(object)
         }
         out.values.push(Value { raw: v.handle })
         i += 1
@@ -159,43 +178,212 @@ priv fn transfer_list(c: Call, given: Arg) -> Option<Moving> needs { Js } {
     .Some(out)
 }
 
+/// Anything that can be walked through, as an array of the page, and `undefined` for all else. `None` after throwing.
+priv fn items_given(c: Call, list: Arg) -> Option<Arg> needs { Js } {
+    if list.handle != 0 {
+        let made = try {
+            let walk = Js.run(c.world, "list => typeof list[Symbol.iterator] === 'function' ? { list: [...list] } : {}", "", 1)?
+            defer Js.drop_value(walk)
+            let this = Js.undefined()
+            defer Js.drop_value(this)
+            Js.call(c.world, walk, this, [Value { raw: list.handle }])?
+        } catch {
+            e => {
+                rethrow(move e)
+                return .None
+            }
+        }
+        defer Js.drop_value(made)
+        let bytes = std.bytes.Bytes.new()
+        if (try Js.get(c.world, made, "list", mut bytes)).ok() is .Some(items) && items.handle != 0 { return .Some(items) }
+    }
+    .Some(Arg.undefined())
+}
+
 /// Clones `v` and takes along what `transfer` names. `source` is the port that will send it.
 /// `None` after throwing. Runs JavaScript.
-priv fn make_message(c: Call, v: Value, transfer: Arg, source: Option<u32>) -> Option<Message> needs { Js } {
-    let moving = transfer_list(c, transfer)?
+priv fn make_message(c: Call, v: Value, transfer: Arg, source: Option<u32>, is_list: bool = false) -> Option<Message> needs { nt.paint.Raster, Js } {
+    let moving = transfer_list(c, transfer, is_list)?
+    let blobs: Option<Packet> = .None
     let packet = match try Js.pack(c.world, v, moving.values) {
         .Ok(p) => p
         .Err(e) => {
-            rethrow(move e)
+            if !is_about_blob(e) {
+                rethrow(move e)
+                return .None
+            }
+            // Only now is it worth to look for them.
+            match try pack_with_blobs(c, v, moving.values) {
+                .Ok((whole, inside)) => {
+                    Js.drop_value(e.value)
+                    blobs = .Some(inside)
+                    whole
+                }
+                .Err(second) => {
+                    Js.drop_value(e.value)
+                    if second.message.starts_with("DataCloneError: ") && !second.message.contains("Failed to execute") {
+                        // From `findBlobs`, which doesn't know what the page called.
+                        Js.throw_dom("DataCloneError", second.message[16..second.message.len()])
+                        Js.drop_value(second.value)
+                    } else { rethrow(move second) }
+                    return .None
+                }
+            }
+        }
+    }
+    for i in 0..moving.objects.len() {
+        if refusal(c.host, moving.objects[i], i, source, true) is .Some((name, why)) {
+            Js.drop_packet(packet)
+            if blobs is .Some(p) { Js.drop_packet(p) }
+            Js.throw_dom(name, why)
             return .None
         }
     }
-    for i in 0..moving.ports.len() {
-        let moved = c.host.with_web({ mut w => w.ports.rows[moving.ports[i].to_u64()].was_moved }) ?? true
-        let is_source = source == .Some(moving.ports[i])
-        if !moved && !is_source { continue }
-        Js.drop_packet(packet)
-        Js.throw_dom("DataCloneError", if is_source { "Port at index $i contains the source port." } else { "Port at index $i is already neutered." })
-        return .None
+    let copied = Js.copied_bitmaps(packet)
+    for id in copied {
+        if refusal(c.host, ObjectRef { interface: IMAGE_BITMAP, id }, 0, source, false) is .Some((name, why)) {
+            Js.drop_packet(packet)
+            if blobs is .Some(p) { Js.drop_packet(p) }
+            Js.throw_dom(name, why)
+            return .None
+        }
     }
-    let ports: Vec<ChannelEnd> = []
-    for id in moving.ports {
-        let (end, held) = c.host.with_web({ mut w => w.ports.take(id, true) }) ?? (.None, Value { raw: 0 })
+    let moved: Vec<Moved> = []
+    for o in moving.objects { moved.push(depart(c.host, o)) }
+    for id in copied {
+        let from = bitmap_of(c, Arg { kind: OBJECT, at: id, len: IMAGE_BITMAP + 1, ..Arg.undefined() })
+        moved.push(.Bitmap { picture: nt.canvas.Picture { image: nt.paint.Raster.copy_canvas(from.image), ..from } })
+    }
+    .Some(Message { packet, moved, given: moving.objects.len(), blobs, activation: moving.activation })
+}
+
+/// Why an object can't move: the name of the exception and its text.
+priv fn refusal(h: Host, o: ObjectRef, i: u64, source: Option<u32>, is_moved: bool) -> Option<(str, str)> {
+    if o.interface == MESSAGE_PORT {
+        if source == .Some(o.id) { return .Some(("DataCloneError", "Port at index $i contains the source port.")) }
+        let moved = h.with_web({ mut w => w.ports.rows[o.id.to_u64()].was_moved }) ?? true
+        return if moved { .Some(("DataCloneError", "Port at index $i is already neutered.")) } else { .None }
+    }
+    let is_tainted = false
+    let owner = with_objects(h.objects) { mut x =>
+        match x.rows[o.id.to_u64()].what {
+            .Bitmap { picture } => {
+                is_tainted = picture.is_tainted
+                if is_tainted || picture.image == nt.canvas.NO_IMAGE { Option.Some((true, nt.base.NodeId.none())) } else { Option.None }
+            }
+            .Offscreen { owner } => Option.Some((false, owner.node))
+            _ => Option.Some((true, nt.base.NodeId.none()))
+        }
+    } ?? .None
+    let .Some((is_bitmap, node)) = owner else { return .None }
+    if is_tainted { return .Some(("DataCloneError", "Non-origin-clean ImageBitmap cannot be ${if is_moved { "transferred" } else { "cloned" }}.")) }
+    if is_bitmap { return .Some(("DataCloneError", "An ImageBitmap is detached and could not be cloned.")) }
+    if node.is_none() { return .Some(("DataCloneError", "An OffscreenCanvas could not be transferred because it was detached.")) }
+    let is_used = h.page.with({ mut p => if p.canvases.find(node) is .Some(at) { p.canvases.all[at].used_for != .None } else { false } }) ?? false
+    if is_used { .Some(("InvalidStateError", "An OffscreenCanvas could not be transferred because it had a rendering context.")) } else { .None }
+}
+
+/// Takes what an object holds, and leaves the object empty.
+priv fn depart(h: Host, o: ObjectRef) -> Moved needs { Js } {
+    if o.interface == MESSAGE_PORT {
+        let (end, held) = h.with_web({ mut w => w.ports.take(o.id, true) }) ?? (.None, Value { raw: 0 })
         if held.raw != 0 { Js.drop_value(held) }
-        if end is .Some(e) {
-            e.detach()
-            ports.push(e)
-        } else { ports.push(closed_end()) }
+        let .Some(e) = end else { return .Port { end: closed_end() } }
+        e.detach()
+        return .Port { end: e }
     }
-    .Some(Message { packet, ports })
+    if o.interface == IMAGE_BITMAP {
+        return .Bitmap { picture: with_objects(h.objects, { mut x => x.take_bitmap(o.id) }) ?? nt.canvas.NO_PICTURE }
+    }
+    let nowhere = Moved.Canvas { width: 0, height: 0, shown_on: .None, lang: .None, rtl: false }
+    let .Some(.Some(owner)) = with_objects(h.objects, { mut x => x.take_canvas(o.id) }) else { return nowhere }
+    let seen = h.page.with({ mut p =>
+        let is_given = if p.canvases.find(owner.node) is .Some(i) { p.canvases.all[i].is_given } else { false }
+        (p.canvas_size(owner.node), is_given, p.canvas_lang(owner.node), p.canvas_rtl(owner.node))
+    })
+    let .Some(((width, height), is_given, lang, rtl)) = seen else { return nowhere }
+    let shown_on = h.with_web() { mut w =>
+        // One that already draws for another page takes the way there along.
+        if w.screens.find_index({ s => s.node == owner }) is .Some(i) {
+            let s = w.screens[i]
+            w.screens.retain({ x => x.node != owner })
+            return Option.Some((s.inbox, s.target))
+        }
+        if is_given { Option.Some((w.inbox, owner)) } else { Option.None }
+    } ?? .None
+    .Canvas { width, height, shown_on, lang, rtl }
+}
+
+/// The object for something that arrived. The caller drops it.
+priv fn arrive(h: Host, world: World, x: Moved) -> Value needs { Js } {
+    match x {
+        .Port { end } => {
+            let id = h.with_web() { mut w =>
+                let id = w.ports.add(end)
+                end.attach(w.inbox, .Port { id })
+                id
+            } ?? 0
+            Js.object(world, ObjectRef { interface: MESSAGE_PORT, id })
+        }
+        .Bitmap { picture } => object_for(h, world, IMAGE_BITMAP, .Bitmap { picture })
+        .Canvas { width, height, shown_on, lang, rtl } => {
+            let own = h.with_web({ mut w => w.inbox })
+            // Back on the page that shows it, it draws there at once.
+            if shown_on is .Some((inbox, target)) && own == Option.Some(inbox) { return object_for(h, world, OFFSCREEN_CANVAS, .Offscreen { owner: target }) }
+            let owner = h.page.with({ mut p =>
+                let node = new_hidden_canvas(mut p, "$width", "$height")
+                speak_as(mut p, node, lang.clone(), rtl)
+                p.doc.handle(node)
+            }) ?? nt.base.NodeRef { node: nt.base.NodeId.none(), generation: 0 }
+            if shown_on is .Some((inbox, target)) { let _ = h.with_web({ mut w => w.screens.push(Screen.new(owner, inbox, target)) }) }
+            object_for(h, world, OFFSCREEN_CANVAS, .Offscreen { owner })
+        }
+    }
+}
+
+/// Whether a value could not be cloned because of an object in it of [[NET_SOURCE]]. V8 knows
+/// nothing about them.
+priv fn is_about_blob(e: Exception) -> bool {
+    e.message.ends_with("Blob object could not be cloned.") || e.message.ends_with("File object could not be cloned.")
+}
+
+/// Clones `v` with stand-ins for the blobs in it, which come second. Runs JavaScript.
+priv fn pack_with_blobs(c: Call, v: Value, moving: [Value]) -> (Packet, Packet) needs { Js } fails { Exception } {
+    let found = call_net(c.host, c.world, "findBlobs", v)?
+    defer Js.drop_value(found)
+    let all: Vec<Value> = [x for x in moving]
+    let own = items_of(c.world, found)?
+    defer drop_all(own)
+    for x in own { all.push(x) }
+    let plain = call_net(c.host, c.world, "packBlobs", found)?
+    defer Js.drop_value(plain)
+    let blobs = Js.pack(c.world, plain, [])?
+    match try Js.pack(c.world, v, all) {
+        .Ok(p) => (p, blobs)
+        .Err(e) => {
+            Js.drop_packet(blobs)
+            fail move e
+        }
+    }
+}
+
+priv fn drop_all(values: [Value]) needs { Js } { for v in values { Js.drop_value(v) } }
+
+/// The items of an array of ours. The caller drops them.
+priv fn items_of(world: World, list: Value) -> Vec<Value> needs { Js } fails { Exception } {
+    let bytes = std.bytes.Bytes.new()
+    let count = Js.get(world, list, "length", mut bytes)?.number.to_u64()
+    let out: Vec<Value> = []
+    for i in 0..count { out.push(Value { raw: Js.get(world, list, "$i", mut bytes)?.handle }) }
+    out
 }
 
 /// A structured clone, or `None` after throwing. Runs JavaScript.
-priv fn clone_value(c: Call, v: Value, transfer: Arg) -> Option<Value> needs { Js } {
+priv fn clone_value(c: Call, v: Value, transfer: Arg) -> Option<Value> needs { nt.paint.Raster, Js } {
     let message = make_message(c, v, transfer, .None)?
     match try open_message(c.host, c.world, message) {
         .Ok(o) => {
-            for p in o.ports { Js.drop_value(p) }
+            for x in o.moved { Js.drop_value(x) }
             .Some(o.data)
         }
         .Err(e) => {
@@ -213,30 +401,54 @@ priv fn closed_end() -> ChannelEnd {
     a
 }
 
-/// What a message holds, as values of a world. The caller drops them.
-priv struct Opened { data: Value, ports: Vec<Value> }
+/// What a message holds, as values of a world. The caller drops `data` and `moved`; `ports` are some
+/// of the latter.
+priv struct Opened { data: Value, moved: Vec<Value>, ports: Vec<Value> }
 
 /// Turns a message into values, with new objects for its ports. Runs JavaScript.
 priv fn open_message(h: Host, world: World, move message: Message) -> Opened needs { Js } fails { Exception } {
-    let ports: Vec<Value> = []
-    for e in message.ports {
-        let id = h.with_web() { mut w =>
-            let id = w.ports.add(e)
-            e.attach(w.inbox, .Port { id })
-            id
-        } ?? 0
-        ports.push(Js.object(world, ObjectRef { interface: MESSAGE_PORT, id }))
+    let moved: Vec<Value> = []
+    let blobs: Vec<Value> = []
+    if message.blobs is .Some(p) {
+        match try unpack_blobs(h, world, p) {
+            .Ok(all) => { blobs = move all }
+            .Err(e) => {
+                message.blobs = .None
+                drop_messages(h, [message])
+                fail move e
+            }
+        }
     }
-    match try Js.unpack(world, message.packet, ports) {
-        .Ok(data) => Opened { data, ports }
+    defer drop_all(blobs)
+    let ports: Vec<Value> = []
+    for x in message.moved {
+        let v = arrive(h, world, x)
+        moved.push(v)
+        if x is .Port { .. } { ports.push(v) }
+    }
+    // In the order in which [[pack_with_blobs]] had them.
+    let wrappers: Vec<Value> = []
+    for v in moved[..message.given] { wrappers.push(v) }
+    for b in blobs { wrappers.push(b) }
+    for v in moved[message.given..] { wrappers.push(v) }
+    match try Js.unpack(world, message.packet, wrappers) {
+        .Ok(data) => Opened { data, moved, ports }
         .Err(e) => {
-            for p in ports { Js.drop_value(p) }
+            for v in moved { Js.drop_value(v) }
             fail move e
         }
     }
 }
 
-priv fn message_call(c: Call, args: [Arg], text: view str) needs { Js } {
+priv fn unpack_blobs(h: Host, world: World, packet: Packet) -> Vec<Value> needs { Js } fails { Exception } {
+    let plain = Js.unpack(world, packet, [])?
+    defer Js.drop_value(plain)
+    let made = call_net(h, world, "unpackBlobs", plain)?
+    defer Js.drop_value(made)
+    items_of(world, made)?
+}
+
+priv fn message_call(c: Call, args: [Arg], text: view str) needs { nt.paint.Raster, Js } {
     match c.op {
         NEW_CHANNEL => {
             let id = c.host.with_web() { mut w =>
@@ -308,7 +520,7 @@ priv fn sibling_of(h: Host, id: u32) -> u32 {
 /// Posts a message from one end of a channel to the other.
 pub fn send_message(h: Host, from: ChannelEnd, move message: Message) needs { Js } {
     // A port that goes through its own channel can never be read. Chromium loses it, too.
-    if message.ports.find_index({ e => e.raw == from.raw }).is_some() {
+    if message.moved.find_index({ x => if x is .Port { end } { end.raw == from.raw } else { false } }).is_some() {
         return drop_messages(h, [message])
     }
     match from.post(message) {
@@ -346,7 +558,8 @@ pub fn run_letter(h: Host, move letter: Letter) needs { Js } {
     match move letter {
         .Message { to } => {
             let .Some((end, target)) = receiver_of(h, to) else { return }
-            if end.next() is .Some(m) { fire_message(h, target, m, "") }
+            let .Some(m) = end.next() else { return }
+            if to == .Scope && with_duty(h, { mut d => d.is_shared }) == .Some(true) { fire_connect(h, m) } else { fire_message(h, target, m, "", false) }
         }
         .Closed { to } => {
             if to is .Worker { id } { return stop_worker(h, id) }
@@ -359,8 +572,14 @@ pub fn run_letter(h: Host, move letter: Letter) needs { Js } {
             if held.raw != 0 { Js.drop_value(held) }
         }
         .Failed { worker, failure } => worker_failed(h, worker, failure)
+        .Missing { worker } if !is_wanted(h, worker) => {}
         .Missing { worker } => { let _ = fire(h, .Object { object: ObjectRef { interface: WORKER, id: worker } }, EVENT, nt.base.names.ERROR, Init { cancelable: true }) }
         .Trouble { problem } => add_problem(h, problem)
+        .News { news } => hear_news(h, news)
+        .Order { order } => follow_order(h, order)
+        .Shared { run, news } => hear_shared(h, run, news)
+        .Unshared { object } => fail_shared(h, object)
+        .Heard { channel, message, origin } => hear_broadcast(h, channel, message, origin)
         .Gaps { gaps } => {
             let _ = h.page.with({ mut p => for g in gaps { p.ledger.note(g.area, g.impact, g.what, nt.base.NodeId.none()) } })
         }
@@ -384,10 +603,12 @@ priv fn receiver_of(h: Host, to: Receiver) -> Option<(ChannelEnd, Target)> {
     }))
 }
 
-/// Fires `message`, or `messageerror` when the message can't be read.
-priv fn fire_message(h: Host, target: Target, move message: Message, origin: view str) needs { Js } {
+/// Fires `message`, or `messageerror` when the message can't be read. `by_window` says that the window
+/// itself sent it.
+priv fn fire_message(h: Host, target: Target, move message: Message, origin: view str, by_window: bool) needs { Js } {
     let world = main_world(h)
     let opened: Option<Opened> = .None
+    let activation = message.activation
     match try open_message(h, world, message) {
         .Ok(o) => { opened = .Some(o) }
         .Err(e) => Js.drop_value(e.value)
@@ -400,21 +621,26 @@ priv fn fire_message(h: Host, target: Target, move message: Message, origin: vie
                 hold_field(h, e, MESSAGE_EVENT, "ports", list)
                 Js.drop_value(list)
             }
+            if activation != 0 {
+                let sent = Js.object(world, ObjectRef { interface: USER_ACTIVATION, id: activation })
+                hold_field(h, e, MESSAGE_EVENT, "userActivation", sent)
+                Js.drop_value(sent)
+            }
         }
         if origin.len() > 0 {
             set_event_field(h, e.id, field_key(MESSAGE_EVENT, "origin"), .Text { text: origin.to_owned() })
-            set_event_field(h, e.id, field_key(MESSAGE_EVENT, "source"), .Target { target: .Window })
         }
+        if by_window { set_event_field(h, e.id, field_key(MESSAGE_EVENT, "source"), .Target { target: .Window }) }
         send_event(h, e, target)
     }
     if opened is .Some(o) {
-        for p in o.ports { Js.drop_value(p) }
+        for x in o.moved { Js.drop_value(x) }
         Js.drop_value(o.data)
     }
 }
 
 /// `postMessage(message, targetOrigin, transfer)` or `postMessage(message, { targetOrigin })`.
-priv fn post_to_window(c: Call, args: [Arg], text: view str) needs { Js } {
+priv fn post_to_window(c: Call, args: [Arg], text: view str) needs { nt.paint.Raster, Js } {
     let second = arg(args, 1)
     let wanted = "/"
     if second.kind == OBJECT {
@@ -431,7 +657,7 @@ priv fn post_to_window(c: Call, args: [Arg], text: view str) needs { Js } {
         if origin_of(u) != own || own == "null" { return }
     }
     let given = own_arg(arg(args, 0), text)
-    let made = make_message(c, given, if second.kind == OBJECT { second } else { arg(args, 2) }, .None)
+    let made = make_message(c, given, if second.kind == OBJECT { second } else { arg(args, 2) }, .None, second.kind != OBJECT)
     Js.drop_value(given)
     // A document without an origin says "null", and so does a local file.
     let origin = if own == "file://" { "null" } else { own }

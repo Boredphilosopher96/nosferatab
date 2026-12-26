@@ -47,7 +47,9 @@ static char *text(const uint8_t *data, size_t len) {
  * linking it would make every start slower. */
 typedef void *(*class_fn)(const char *name);
 typedef void *(*selector_fn)(const char *name);
+/* `objc_msgSend` has no type of its own. It is called as the method is that gets the message. */
 typedef void *(*plain_fn)(void *object, void *selector);
+typedef long (*number_fn)(void *object, void *selector);
 typedef void (*evaluate_fn)(void *object, void *selector, long policy, CFStringRef reason, void (^reply)(signed char ok, void *error));
 
 enum { POLICY_DEVICE_OWNER = 2, LA_FAILED = -1, LA_USER_CANCEL = -2 };
@@ -62,6 +64,8 @@ static struct {
   class_fn class;
   selector_fn selector;
   plain_fn send;
+  number_fn send_for_number;
+  evaluate_fn send_evaluate;
 } objc;
 #endif
 
@@ -72,7 +76,10 @@ int32_t nt_guard_ask(const uint8_t *reason, size_t reason_len) {
     if (!dlopen("/System/Library/Frameworks/LocalAuthentication.framework/LocalAuthentication", RTLD_NOW)) return NT_GUARD_UNSUPPORTED;
     objc.class = (class_fn)dlsym(RTLD_DEFAULT, "objc_getClass");
     objc.selector = (selector_fn)dlsym(RTLD_DEFAULT, "sel_registerName");
-    objc.send = (plain_fn)dlsym(RTLD_DEFAULT, "objc_msgSend");
+    void *send = dlsym(RTLD_DEFAULT, "objc_msgSend");
+    objc.send = (plain_fn)send;
+    objc.send_for_number = (number_fn)send;
+    objc.send_evaluate = (evaluate_fn)send;
     if (!objc.class || !objc.selector || !objc.send) return NT_GUARD_UNSUPPORTED;
   }
   void *class = objc.class("LAContext");
@@ -82,10 +89,9 @@ int32_t nt_guard_ask(const uint8_t *reason, size_t reason_len) {
   if (!context || !words || !answer) return NT_GUARD_FAILED;
   asking.context = context;
   asking.answer = answer;
-  long (*code_of)(void *, void *) = (long (*)(void *, void *))objc.send;
   void *code = objc.selector("code");
-  ((evaluate_fn)objc.send)(context, objc.selector("evaluatePolicy:localizedReason:reply:"), POLICY_DEVICE_OWNER, words, ^(signed char ok, void *error) {
-    long why = ok || !error ? 0 : code_of(error, code);
+  objc.send_evaluate(context, objc.selector("evaluatePolicy:localizedReason:reply:"), POLICY_DEVICE_OWNER, words, ^(signed char ok, void *error) {
+    long why = ok || !error ? 0 : objc.send_for_number(error, code);
     atomic_store(answer, ok ? 1 : why == LA_FAILED || why == LA_USER_CANCEL ? 2 : 3);
   });
   CFRelease(words);
@@ -280,6 +286,80 @@ static int write_all(int fd, const uint8_t *data, size_t len) {
     len -= (size_t)n;
   }
   return 1;
+}
+
+/* Opens a folder that exists and that only its owner can open. */
+static int open_private(const char *path) {
+  int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  struct stat s;
+  if (fd >= 0 && (fstat(fd, &s) != 0 || s.st_uid != geteuid() || (s.st_mode & 0777) != 0700)) {
+    close(fd);
+    fd = -1;
+  }
+  return fd;
+}
+
+int32_t nt_guard_read_own(const uint8_t *folder_text, size_t folder_len, const uint8_t *name_text, size_t name_len, uint8_t *out, size_t out_len, uint64_t *len) {
+  *len = 0;
+  char *folder = text(folder_text, folder_len), *name = text(name_text, name_len);
+  int result = NT_GUARD_NONE, dir = open_private(folder);
+  /* Without waiting, or a pipe with this name would hold up the start. */
+  int fd = dir >= 0 ? openat(dir, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) : -1;
+  struct stat s;
+  if (fd >= 0) {
+    result = NT_GUARD_UNSAFE;
+    if (fstat(fd, &s) == 0 && S_ISREG(s.st_mode) && s.st_uid == geteuid() && (s.st_mode & 07777) == 0600 && s.st_nlink == 1 && s.st_size >= 0 &&
+        (uint64_t)s.st_size <= out_len) {
+      size_t done = 0, size = (size_t)s.st_size;
+      ssize_t n = 1;
+      while (done < size && ((n = read(fd, out + done, size - done)) > 0 || (n < 0 && errno == EINTR)))
+        if (n > 0) done += (size_t)n;
+      if (done == size) {
+        *len = size;
+        result = NT_GUARD_OK;
+      }
+    }
+    close(fd);
+  }
+  if (dir >= 0) close(dir);
+  free(folder);
+  free(name);
+  return result;
+}
+
+int32_t nt_guard_write_own(const uint8_t *folder_text, size_t folder_len, const uint8_t *name_text, size_t name_len, const uint8_t *data, size_t len) {
+  char *folder = text(folder_text, folder_len), *name = text(name_text, name_len), *draft = NULL;
+  int result = NT_GUARD_FAILED, dir = open_private(folder);
+  if (asprintf(&draft, "%s.%ld", name, (long)getpid()) < 0) abort();
+  if (dir >= 0) {
+    /* One is left behind when a program of the same number was stopped here. */
+    unlinkat(dir, draft, 0);
+    int fd = openat(dir, draft, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd >= 0) {
+      int good = fchmod(fd, 0600) == 0 && write_all(fd, data, len);
+      good = close(fd) == 0 && good;
+      if (good && renameat(dir, draft, dir, name) == 0) result = NT_GUARD_OK;
+      else unlinkat(dir, draft, 0);
+    }
+    close(dir);
+  }
+  free(folder);
+  free(name);
+  free(draft);
+  return result;
+}
+
+int32_t nt_guard_cache_home(uint8_t *out, size_t out_len, uint64_t *len) {
+  *len = 0;
+#ifdef __APPLE__
+  size_t n = confstr(_CS_DARWIN_USER_CACHE_DIR, (char *)out, out_len);
+  if (n < 2 || n > out_len) return NT_GUARD_FAILED;
+  *len = n - 1;
+  return NT_GUARD_OK;
+#else
+  (void)out, (void)out_len;
+  return NT_GUARD_UNSUPPORTED;
+#endif
 }
 
 int32_t nt_guard_prompt(const uint8_t *prompt, size_t prompt_len, uint8_t *out, size_t out_len, uint64_t *len) {

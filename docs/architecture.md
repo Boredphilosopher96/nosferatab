@@ -156,10 +156,12 @@ threads. When a lane goes to work it leaves the door behind, and three things ca
 |---|---|
 | The work takes less than 0.3 ms, as most does | The same lane, when it is back |
 | Another lane has nothing to do | That lane, when it falls asleep |
-| The work goes on | The **porter**, a thread without pages, after 0.3 ms |
+| The work goes on | The **porter**, a thread without pages, when nobody has looked at the sockets for 0.3 ms |
 
 So the browser answers and opens pages while every lane runs a long script, and it ends within 0.3 s of
-being told to. The porter costs a stack. `tools/lanes-test.mjs` runs twelve agents at once, some of whom
+being told to. The porter costs a stack. While commands come it wakes up by itself after each nap, because
+waking it would cost every command two changes of thread. With one lane it naps for 2 ms, since nobody else
+could take a command earlier. `tools/lanes-test.mjs` runs twelve agents at once, some of whom
 crash their pages or close them half way, over a socket and over the pipes of Playwright.
 
 **Why not one thread for the sockets?** It is simpler, and each command would wait for two wake-ups, 10 to
@@ -220,7 +222,20 @@ script by its lane.
 | Porter | The sockets while lanes work | The hub, behind a lock |
 | Lane, up to 64 contexts | Their pages, V8, style, layout, building display lists | Calls |
 | Raster, one per performance core, shared by all lanes | One strip of pixels. Each reads the finished display list, draws a strip and hands it to a sink | `PoolTasks`, disjoint slices |
-| Network, one per context that uses it | libcurl's handles. Written in C (`native/tls`) | A queue of `nt.net.Event`, bounded so that a fast download waits for the page |
+| Network, one per lane that uses it | Nothing. It goes on with requests (`native/tls`) when the lane hasn't looked at its answers for 4 ms, as while a script runs. Otherwise the lane does that itself | A lock, and a queue of `nt.net.Event`, bounded so that a fast download waits for the page |
+
+**Why does the lane read the answers itself?** An answer that another thread takes costs two changes of thread
+before the page sees it, 10 to 50 µs each, and a shop page has seven. The lane sleeps on `nt.poll`, a small
+layer over epoll and kqueue. The sockets of requests are a set of their own in there, so the lane wakes up when
+one has something and reads it with its next turn.
+
+**And why not libcurl for everything?** Most pages under test come from the same machine without TLS. For
+such requests `native/tls/nt_http.c` speaks plain HTTP/1.1 itself. That saves about 130,000 instructions for
+each, since libcurl does much that they don't need and asks the system several times whether there is news.
+Everything else goes to libcurl: other machines, TLS, WebSocket,
+proxies, and requests whose headers change how they are sent. A page that needs none of it doesn't even load
+libcurl. Both send the same request and give the same events, except that only libcurl offers Brotli and
+Zstandard, where the system's has them.
 
 ### Scripts without an end
 
@@ -246,7 +261,7 @@ price is that the `Date` of a page that nobody uses falls behind the wall clock 
 use workers so that computing doesn't block them. A test, however, needs both to see the same time, and
 "the page has settled" must mean that its workers are done, too.
 
-So a worker shares nothing with its page. It has a global scope, an event loop, timers and requests of
+So a worker shares no objects with its page. It has a global scope, an event loop, timers and requests of
 its own (`nt.script.Host`, with an empty page that only knows its address), and starts with copies of what
 it needs: address, name, viewport, key. After that the two exchange letters, which hold no JavaScript
 handle, no object number and no node:
@@ -268,6 +283,8 @@ flowchart LR
 ```
 
 - A message is what V8's serializer wrote, plus the buffers that moved. It belongs to no isolate.
+- V8 can't clone a `Blob` or `File`. When it stops at one, the message is written again with a stand-in for
+  each, and their bytes go along as a second clone. Messages without blobs pay nothing for this.
 - A channel has two ends. Each has a queue, and knows the inbox of whoever holds it. `MessagePort` and
   `Worker` are both such an end. Moving a port only changes the inbox. Its queue stays, so no message
   gets lost on the way.
@@ -296,11 +313,47 @@ do, so that "the page has settled" still covers it, and whether the page wants i
 the page's. So the session of a browser context is behind a lock that both threads take for some
 microseconds, never while they wait. Whoever finds an answer for the other thread wakes it.
 
+**And whose databases?** The page's, too. A worker is one more tab of the context's store, which a lock
+guards. The store remembers which threads wait for a database, and whoever frees it wakes them.
+
 **How does a worker end when its script doesn't?** The page's lane tells V8 to stop it, from outside. A lane
 waits for its workers before it closes its connections, which they use. `tools/workers-test.mjs` closes
 pages while their workers compute, load and start.
 
 Workers that a worker makes share its thread.
+
+**Who hears a worker?** Its uncaught errors always go to the page, for `logs`. What it writes to its console
+costs something only once somebody listens: the page then tells its workers so (`engine/script/ears.blood`),
+and each of them, however deep, sends its lines straight to the page's inbox. A CDP client that attaches to
+workers gets a target and a session of V8's inspector for each, as in Chromium. Protocol messages travel as
+letters, too, and a worker can be held before its first script until the client has set up its session.
+
+### Shared workers and channels
+
+**How do two pages find each other, when nothing is shared between them?** A `SharedWorker` serves every
+page of an origin that names it, and a `BroadcastChannel` reaches pages and workers alike. Both need one
+place to look, and the two places differ, because different threads look there:
+
+| | `SharedWorker` | `BroadcastChannel` |
+|---|---|---|
+| Who looks | Only pages, which are all on the lane of their browser context | Pages and workers, on any thread |
+| Where | A `Run` in the lane's `Hosts` (`engine/script/shared.blood`) | The `Air`, behind a lock (`engine/script/broadcast.blood`) |
+| By what | Context and origin, address, name | Context and origin, name |
+| What goes there | A connection: a message with a port | The message, copied for each listener as bytes |
+
+An origin without a name, such as that of a `data:` worker, has a place of its own that nobody else finds.
+
+**Who owns a shared worker?** All of its pages do, and it ends with the last one. It is the same kind of
+host as a dedicated worker, on a thread of its own or, with virtual time, in the lane. There any of its pages
+gives it turns, since the others may be asleep, and its clock only goes forward. Its letters go to a desk
+that no page owns. Whichever page has a turn next passes them on: a failure to load to all pages, and errors,
+console and gaps to the first of them, for agents. When that one closes, the next takes its place. CDP clients
+see a target of type `shared_worker` below the browser's session rather than a page's. It is that first
+page that tells of it, so it becomes a new target when the page closes. Chromium keeps the old one.
+
+**Can a message get lost while a page closes?** A sender hands out all copies while it holds the `Air`, and a
+host leaves the `Air` before it closes. So what arrives is read or freed, and never left behind. A page that
+uses neither pays for three more names on its window, and V8 makes those when a script asks.
 
 ### Frames: pictures, video and live view
 
@@ -359,6 +412,11 @@ not run one for a spinner that nobody watches. A recording asks for every frame 
 (`watch_frames`). In a frame the timeline moves first, then come the events, then the callbacks of
 `requestAnimationFrame`, and the styles last. What starts there has its time 0 there. `show` does the
 same between frames, without callbacks, after each command of an agent.
+
+A frame has a place in line, as in Chromium. It is due at the first beat since the last frame that the asking
+task had not passed when it began. It waits for the jobs that were there before that, and goes before those that
+came later: timers whose time came during a long task, and messages to ports that the task sent. After 100 ms
+without a frame it goes before everything. `order` in `engine/script/loop_tests.blood` shows it case by case.
 
 Moving values enter as one more step of the cascade: `compute` makes the style without them, which the
 cache shares, and then puts them on top, below `!important` for animations and above everything for
@@ -432,6 +490,20 @@ flowchart LR
   doc -.change log.-> style
 ```
 
+### Images
+
+**What stays in memory of an image?** Its file, once for all pages that show it. Pixels are made while a
+picture is drawn, at about the size drawn, and up to 32 MB of them stay for the next picture. When nothing
+has drawn them for two seconds they go too, with what malloc still holds from the drawing. Each lane looks
+once, two seconds after its last work, when it also collects the garbage of a heavy page (`app/rest.blood`).
+So nothing keeps an idle process awake. While pictures
+follow each other within two seconds, or a video is recorded, pixels that fit the 32 MB are decoded once. The price is the first
+picture after a pause: on a 4-core Linux machine 118 ms instead of 10 for a page with eight photos, while
+the process shrinks from 31 to 17 MB. A page without photos draws as fast as before.
+
+A page lets go of image files that it no longer shows when it has 64 images or 8 MB of them, and then
+whenever either has doubled. At rest it keeps at most 8 MB that it doesn't show.
+
 ### Canvas
 
 **When does `fillRect` on a canvas touch pixels?** Drawing at once costs a call into Skia for every
@@ -461,13 +533,52 @@ flowchart LR
   `nt_v8.cc` checks its arguments and keeps the call. All that wait cross together, as one host call
   with the operation `WAITING_CALLS`, before any other host call and when a script returns. Order
   therefore stays as written, and anything that reads sees all that came before. V8 may call such
-  members straight from compiled code.
+  members straight from compiled code. A `lineTo` takes one record of 32 bytes, which `Waited` in
+  `host.blood` describes.
+- **Why does a shaped word keep its ink?** `measureText` answers with the rectangle around the glyphs, and
+  finding the font in Skia for it was a fourth of the call. The rectangle follows from the font and the text,
+  which are the key of the word in the cache of `nt.text`. So it is kept there, and goes when the word goes.
 - Charts set their font again before every label. `Styles.read_font` therefore reads the usual form,
   such as `bold 12px "Helvetica Neue", sans-serif`, in one pass, and leaves the rest to the CSS parser.
 - The JavaScript half, such as `ImageData`, is `Interface.setup` in `canvas_table.blood`. It runs when a
   script first meets the interface, because running it for every page added 0.6 ms to each.
+- An `OffscreenCanvas` is a row of `Objects` that owns a canvas element which no script sees, so both
+  kinds of canvas share all code. After `transferControlToOffscreen` it owns the element on the page.
+- An `ImageBitmap` owns a bitmap number. Bitmaps are Skia's and belong to no thread, so a message to a
+  worker carries the number. V8 is told how many bytes hang on wrappers (`Js.weigh`), or a script that
+  drops big bitmaps would never make it collect.
 
-Not there yet, and in the ledger when a page uses them: `filter`, WebGL, WebP output, and font properties other than spacing.
+**How does a worker's drawing get onto the page, when neither may touch the other?** The worker draws on
+a hidden canvas of its own empty page. After each task that drew, `show_drawings` copies the bitmap, which
+shares its memory until the next drawing, and puts it into the page's `Inbox`. Letters queue up there,
+but pictures don't: a new one replaces one that the page has not taken, and what the page no longer shows
+goes back the same way for the worker to free. So a worker that draws faster than the page looks costs
+three bitmaps and not hundreds.
+
+`filter` takes the functions of CSS. Page painting draws those as the compositor does, but Blink draws them
+in a canvas through its SVG effects, which round otherwise. So both read the same parsed value, and
+`nt.paint.canvas_filter` writes words of its own for the canvas.
+
+Not there yet, and in the ledger when a page uses them: `url()` in `filter`, WebGL, WebP output, and font
+properties other than spacing and `fontVariantCaps`.
+
+### Markup from scripts
+
+**What stands between a script's string and the tree?** `setHTML` must drop scripts and handlers,
+`setHTMLUnsafe` must not, and a stream gets its markup in pieces. All three are one parser with a
+`nt.html.Treatment`: which sanitizer applies, if any, and whether scripts may run.
+
+- The sanitizer works while the tree is built, or on the finished fragment, never on text. What it drops
+  is therefore never in the page, so no picture loads and no custom element is upgraded.
+- `Page.open_stream` keeps such a parser between two writes. Each step hands back a `StreamStep`, because
+  a script in the markup runs between two steps, when nobody holds the page.
+- The JavaScript half is a part that a page gets when it first uses it (`engine/script/parts.blood`).
+- **Trusted types** are asked for by `Page.requires_trust`, from the header or a `<meta>`. A member's letters
+  `m` and `M` in the tables mean what `S` and `E` do, and also hand over the object itself, so that Blood can
+  tell a `TrustedHTML` from a string that reads the same. `Js.code` tells V8 what a `TrustedScript` holds.
+
+Not there yet: the other sinks (`document.write`, `DOMParser`, `srcdoc`, `script.src`, `eval` of strings), the
+`trusted-types` directive, report-only policies and violation events.
 
 ### Device pixels
 
@@ -525,12 +636,38 @@ column ends inside of them (`reuse.blood`), so three columns cost hardly more th
 `Tree.column_rules` has one rectangle for each line between two columns (`column-rule`), sorted by the
 fragment of the container. They can't come from the fragments, since an empty column still has a line.
 
+**Vertical text is laid out as if it were horizontal.** Blink's algorithms ask for inline and block
+sizes everywhere. Ours know one direction: `x` runs along the lines, `y` from one line to the next. So
+before layout, `turn_boxes` (`engine/layout/turned/turn.blood`) gives each box in vertical text a style
+whose sides, sizes and overflow have traded places (`engine/style/turn.blood`), and when `flatten` writes
+the fragments, `to_page` turns each rectangle back. Fragments are always in the page's directions, so
+what reads boxes later needs no second case. Only what is about lines or the start of scrolling asks for
+the writing mode. A page without vertical text pays for one look
+at its styles, and the lists below stay empty.
+
+- **Two directions per box.** `Boxes.faces` says how a box itself is seen, which is how the block around
+  it is written, and `Boxes.frames` how its content is.
+- **Two rows where they differ.** The outer row (`TURNED`) looks to its parent like any box and only lays
+  out the inner one, its core, which holds the content. If one is vertical and the other isn't (`ACROSS`),
+  the space given to the core has width and height swapped. In the tree both are one fragment again.
+- **Paint reads the page's own styles.** Layout sees `BoxNode.style`, which is turned. The fragments get
+  the style from `Boxes.upright`. `Boxes.on_first` holds turned styles for `::first-line`.
+- **Lines have a central baseline** in `vertical-rl` and `vertical-lr`, unless `text-orientation` is
+  `sideways` (`centered` and `centered_font` in `inline/line.blood`). Shapes are those of horizontal text,
+  and paint turns them. Letters that should stand upright, as in Japanese, lie on their side for now, and
+  the ledger notes `layout.text.upright`.
+
+When something changes on such a page, results are reused as always, but the tree is written anew
+instead of patched.
+
 **Scrolling needs no layout.** Layout ends with a list of scroll containers and how far each can move
 (`engine/layout/scroll.blood`). Scrolling one moves the fragments right below it, so painting, hit
 testing and geometry read final positions and know nothing of offsets. The viewport is the exception:
 its content stays at its place in the document and the window moves over it, because a full page
 picture and a scrolled one are then the same drawing. Fixed boxes move along with the window. Sticky
-boxes are placed again after each scroll.
+boxes are placed again after each scroll. A container that snaps is the one thing that waits for a frame:
+each frame measures its snap areas again (`engine/page/snap.blood`), and scrolls until the next one use
+those.
 
 A layout can move what a scrolled container shows. Just before it, the page picks an anchor in the old
 boxes, and after it scrolls by as much as the anchor moved (`engine/page/anchor.blood`). Pages that are
@@ -555,6 +692,18 @@ A reference is an index.
 - Freeing a page frees a few large buffers. Nothing is traced.
 - Ids can go stale. Inside one step they can't, because slots are freed only after the change log is
   drained. Across steps, code holds a `NodeRef`, whose generation is checked.
+
+**Attributes are columns too.** An element with attributes has one 32-byte row in `Doc.elements`. Its attributes
+lie side by side in a second column, 12 bytes each, and their values in one text (`engine/dom/attrs.blood`). So a
+new element needs no allocation, and 100,000 elements with four attributes take 20 MB where they took 36.
+A value that is replaced leaves waste, which goes once it is more than half.
+
+**JavaScript reads these columns in place.** With each answer to a DOM call, the engine lends its nodes, elements,
+attributes and values, and the nodes of a list that the call was about. Until the script calls the engine again
+or ends, nothing can change them, so C++ answers `nextSibling`, `className`, `getAttribute` or `list[i]` alone.
+A member with a letter at `nt.script.Member` can do so. Names of tags and values of `class` are atoms, and
+an atom never gets another text. So C++ keeps one JavaScript string for each atom that a script has read, and drops
+them all with the page. Other values become a new string each time.
 
 **Trees inside trees.** Template contents and shadow roots are separate trees that point to their host
 element, and the host points back. Plain walks (`next_in`, `next_after`) never cross that link, so
@@ -622,6 +771,7 @@ instead of corrupting memory.
 | Skia | One call per tile with the whole display list as bytes. No call per shape |
 | Fonts and images | Skia and HarfBuzz own them. Blood holds ids |
 | Pixels of images | Skia's side keeps the files, and decodes while it draws, at about the size drawn. Up to 32 MB of pixels stay for the next drawing |
+| Images with `loading=lazy` | They wait until they are less than 1250 px from what the window and the scroll containers show, as in the full Chrome. (`chrome-headless-shell`, which Playwright starts by default, takes 3000.) A frame looks for them only after a layout or a scroll (`engine/page/lazy.blood`). A picture of the full page does not load them, in either browser |
 | TLS and HTTP | macOS's own libcurl with the system's trust store, loaded by the first request so that a page from a file pays nothing. It follows no redirects and keeps no cookies: `nt.net` does, because interception and the request log need every step. Blood's TLS is unaudited, so page traffic never uses it |
 | Memory | Whoever allocates frees. Buffers are lent for one call |
 | Unsafe | `std.Unsafe` only in `native/*`, C and C++ only there too |
@@ -657,7 +807,8 @@ Linux test everything above it, and it is the first version on the next machine.
 | SIMD | `std.simd`, up to 32 bytes wide | NEON, by the compiler | A loop over single values | Every byte |
 | Raster | `nt.paint.Raster` | Skia on the CPU | The same. `Raster.Plain` only fills rectangles, for tests | Every pixel, also from a GPU that joins later |
 | Video | `nt.capture.VideoEncoder` | VideoToolbox | `VideoEncoder.Plain`, which doesn't compress | Size, times and number of frames. Lossy pictures differ |
-| HTTP and TLS | `nt.net.Fetcher` | The system's libcurl | The system's libcurl | What the page gets |
+| Waiting | `native/poll/nt_poll.h` | kqueue | epoll | Which events come |
+| HTTP and TLS | `nt.net.Fetcher` | The system's libcurl, and `nt_http.c` for loopback | The same | What the page gets |
 | Installed fonts | The font calls in `nt_sk.h` | CoreText | fontconfig and FreeType | Only the rules. The fonts are others |
 | Sandbox, key store, folders | `native/guard` | Seatbelt, Keychain | None, and a key in a file | Nothing. It must say what is missing |
 

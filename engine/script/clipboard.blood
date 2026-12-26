@@ -6,7 +6,6 @@ namespace nt.script
 
 const NEW_TRANSFER: u32 = 0x5d00
 const TRANSFER_TYPES: u32 = 0x5d01
-const TRANSFER_FILES: u32 = 0x5d02
 const TRANSFER_GET: u32 = 0x5d03
 const TRANSFER_SET: u32 = 0x5d04
 const TRANSFER_CLEAR: u32 = 0x5d05
@@ -15,18 +14,48 @@ const NEW_CLIPBOARD: u32 = 0x5d07
 const CLIPBOARD_READ: u32 = 0x5d08
 const CLIPBOARD_WRITE: u32 = 0x5d09
 const EXEC_COMMAND: u32 = 0x5d0a
+const EFFECT_ALLOWED: u32 = 0x5d14
+const TRANSFER_LIST: u32 = 0x5d15
+const TRANSFER_PUT: u32 = 0x5d16
+const TRANSFER_DROP: u32 = 0x5d17
+const DRAG_IMAGE: u32 = 0x5d18
 
-/// Text by its type, such as `text/plain`, in the order in which it was set.
-pub struct Clip { pub kind: str, pub text: str }
+/// Text by its type, such as `text/plain`, in the order in which it was set. Of a file, `text` is the
+/// name by which [[DRAG_SETUP]] knows it: a number, `/` and the file's name.
+pub struct Clip { pub kind: str, pub text: str, pub is_file: bool = false }
 
+/// `Types` shows what there is, but not what it says. DataTransferAccessPolicy.
 @derive(Copy, Eq)
-priv enum Access { Nothing, Read, All }
+priv enum Access { Nothing, Types, Read, All }
 
-priv struct Transfer { items: Vec<Clip>, access: Access, is_live: bool }
+priv struct Transfer {
+    items: Vec<Clip>
+    access: Access
+    is_live: bool
+    /// Of a drag, whose effects count. Elsewhere they stay as they are.
+    is_drag: bool = false
+    /// The bits of `effectAllowed`, or [[UNSET]].
+    allowed: u32 = UNSET
+    /// What `dropEffect` says.
+    effect: u32 = 0
+    /// The drag needs it whether or not a script still does. `is_loose` when none does.
+    is_pinned: bool = false
+    is_loose: bool = false
+}
 
-pub struct Clipboard { pub items: Vec<Clip>, priv transfers: Vec<Transfer>, priv free: Vec<u32> }
+pub struct Clipboard {
+    pub items: Vec<Clip>
+    pub drag: Drag
+    priv transfers: Vec<Transfer>
+    priv free: Vec<u32>
+}
 
-pub fn Clipboard.new() -> Clipboard { Clipboard { items: [], transfers: [], free: [] } }
+pub fn Clipboard.new() -> Clipboard { Clipboard { items: [], drag: Drag.new(), transfers: [], free: [] } }
+
+/// What an edit inserts: what is being dropped, or else what was copied.
+fn Clipboard.given(s: Clipboard) -> Vec<Clip> { copy_clips(if s.drag.dropping.is_empty() { s.items } else { s.drag.dropping }) }
+
+priv fn copy_clips(items: [Clip]) -> Vec<Clip> { [Clip { kind: i.kind.clone(), text: i.text.clone(), is_file: i.is_file } for i in items] }
 
 fn Clipboard.open(mut s: Clipboard, move items: Vec<Clip>, access: Access) -> u32 {
     let t = Transfer { items: move items, access, is_live: true }
@@ -41,17 +70,24 @@ fn Clipboard.open(mut s: Clipboard, move items: Vec<Clip>, access: Access) -> u3
 pub fn Clipboard.release(mut s: Clipboard, id: u32) {
     let at = id.to_u64()
     if at >= s.transfers.len() || !s.transfers[at].is_live { return }
+    if s.transfers[at].is_pinned {
+        s.transfers[at].is_loose = true
+        return
+    }
     s.transfers[at] = Transfer { items: [], access: .Nothing, is_live: false }
     s.free.push(id)
 }
 
+/// Whether scripts may change what a `DataTransfer` holds.
+fn Clipboard.can_write(s: Clipboard, id: u32) -> bool { id.to_u64() < s.transfers.len() && s.transfers[id.to_u64()].access == .All }
+
 priv fn text_in(items: [Clip], kind: view str) -> Option<str> {
-    for c in items { if c.kind == kind { return .Some(c.text.clone()) } }
+    for c in items { if !c.is_file && c.kind == kind { return .Some(c.text.clone()) } }
     .None
 }
 
 priv fn put_text(mut items: Vec<Clip>, kind: view str, text: view str) {
-    items.retain({ c => c.kind != kind })
+    items.retain({ c => c.is_file || c.kind != kind })
     items.push(Clip { kind: kind.to_owned(), text: text.to_owned() })
 }
 
@@ -61,16 +97,26 @@ priv fn kind_named(name: view str) -> str {
     if k == "text" || k.starts_with("text/plain;") { "text/plain" } else if k == "url" { "text/uri-list" } else { k }
 }
 
+@derive(Copy, Eq)
+priv enum Put { Refused, Double, Done }
+
 priv fn transfer_members() -> Vec<Member> {
     let t: Vec<Member> = [row("", .Constructor, NEW_TRANSFER, "")]
     gs(mut t, "dropEffect", "S", DROP_EFFECT)
-    gs(mut t, "effectAllowed", "S", DROP_EFFECT)
+    gs(mut t, "effectAllowed", "S", EFFECT_ALLOWED)
     g(mut t, "types", TRANSFER_TYPES)
-    g(mut t, "files", TRANSFER_FILES)
+    m(mut t, "setDragImage", "Ndd", DRAG_IMAGE)
     m(mut t, "clearData", "|S", TRANSFER_CLEAR)
     m(mut t, "getData", "S", TRANSFER_GET)
     m(mut t, "setData", "SS", TRANSFER_SET)
     t
+}
+
+/// What `items` is written on. The transfer is the first argument.
+fn transfer_members_inside(mut t: Vec<Member>) {
+    m(mut t, "__list", "o", TRANSFER_LIST)
+    m(mut t, "__put", "oSSb", TRANSFER_PUT)
+    m(mut t, "__drop", "ol", TRANSFER_DROP)
 }
 
 priv fn clipboard_members() -> Vec<Member> {
@@ -96,20 +142,19 @@ priv fn clipboard_call(c: Call, args: [Arg], text: view str) needs { Js } {
             let _ = c.host.with_web({ mut w => w.clipboard.items = [Clip { kind: "text/plain", text: first.clone() }] })
             return Js.ret_undefined()
         }
-        DROP_EFFECT => { return Js.ret_text("none") }
-        x if x == DROP_EFFECT | SETS => { return Js.ret_undefined() }
+        DRAG_IMAGE => { return Js.ret_undefined() }
+        TRANSFER_LIST | TRANSFER_PUT | TRANSFER_DROP => {
+            let of = arg(args, 0)
+            if of.kind != OBJECT || of.len != DATA_TRANSFER + 1 { return Js.throw_type("Illegal invocation") }
+            return transfer_call_inside(c, of.at.to_u64(), args, text)
+        }
         _ => ()
     }
     let id = c.this.at.to_u64()
-    if c.op == TRANSFER_TYPES || c.op == TRANSFER_FILES {
-        let kinds = c.host.with_web() { mut w =>
-            if c.op == TRANSFER_FILES || id >= w.clipboard.transfers.len() || w.clipboard.transfers[id].access == .Nothing { return [] }
-            [i.kind.clone() for i in w.clipboard.transfers[id].items]
-        } ?? []
-        let values = [Js.text(k) for k in kinds]
-        let list = Js.array(c.world, values)
-        for v in values { Js.drop_value(v) }
-        return ret_own(list)
+    match c.op & ~SETS {
+        DROP_EFFECT | EFFECT_ALLOWED => { return effect_call(c, first) }
+        TRANSFER_TYPES => { return list_transfer(c, id, false) }
+        _ => ()
     }
     let kind = kind_named(first)
     let second = text_of(arg(args, 1), text)
@@ -117,14 +162,99 @@ priv fn clipboard_call(c: Call, args: [Arg], text: view str) needs { Js } {
     let got = c.host.with_web() { mut w =>
         if id >= w.clipboard.transfers.len() { return Option<str>.None }
         let access = w.clipboard.transfers[id].access
-        if c.op == TRANSFER_GET { return if access == .Nothing { .None } else { text_in(w.clipboard.transfers[id].items, kind) } }
+        if c.op == TRANSFER_GET { return if access == .Nothing || access == .Types { .None } else { text_in(w.clipboard.transfers[id].items, kind) } }
         if access != .All { return .None }
         if c.op == TRANSFER_SET { put_text(mut w.clipboard.transfers[id].items, kind, second) }
-        else if is_all { w.clipboard.transfers[id].items.clear() }
-        else { w.clipboard.transfers[id].items.retain({ i => i.kind != kind }) }
+        else if is_all { w.clipboard.transfers[id].items.retain({ i => i.is_file }) }
+        else { w.clipboard.transfers[id].items.retain({ i => i.is_file || i.kind != kind }) }
         .None
     }
-    if c.op == TRANSFER_GET { Js.ret_text((got ?? Option<str>.None) ?? "") } else { Js.ret_undefined() }
+    if c.op != TRANSFER_GET { return Js.ret_undefined() }
+    let said = (got ?? Option<str>.None) ?? ""
+    Js.ret_text(if first.trim().eq_ignore_ascii_case("url") { first_url(said) } else { said })
+}
+
+/// The first address in a list of them, where `#` starts a remark. ConvertURIListToURL.
+priv fn first_url(list: str) -> str {
+    for line in list.split("\n") {
+        let l = line.trim()
+        if l.is_empty() || l.starts_with("#") { continue }
+        if nt.net.Url.parse(l, .None) is .Some(u) { return u.href() }
+    }
+    ""
+}
+
+priv fn transfer_call_inside(c: Call, id: u64, args: [Arg], text: view str) needs { Js } {
+    match c.op {
+        TRANSFER_LIST => list_transfer(c, id, true)
+        TRANSFER_PUT => {
+            let kind = text_of(arg(args, 1), text)
+            let is_file = arg(args, 3).is_true()
+            let value = text_of(arg(args, 2), text)
+            let done = c.host.with_web() { mut w =>
+                if id >= w.clipboard.transfers.len() || w.clipboard.transfers[id].access != .All { return Put.Refused }
+                if !is_file && text_in(w.clipboard.transfers[id].items, kind).is_some() { return Put.Double }
+                w.clipboard.transfers[id].items.push(Clip { kind: kind.clone(), text: value.clone(), is_file })
+                Put.Done
+            } ?? Put.Refused
+            if done == .Refused { Js.ret_null() } else { Js.ret_bool(done == .Done) }
+        }
+        _ => {
+            let at = arg(args, 1).number
+            let _ = c.host.with_web() { mut w =>
+                if id >= w.clipboard.transfers.len() || w.clipboard.transfers[id].access != .All { return }
+                if at >= 0.0 && at < w.clipboard.transfers[id].items.len().to_f64() { let _ = try w.clipboard.transfers[id].items.remove(at.to_u64()) }
+            }
+            Js.ret_undefined()
+        }
+    }
+}
+
+/// `types`, or for `__list` how much may be read, then two strings for each item: `f` or `s` and the type,
+/// and the text, or the key of a file. A target can't read the type of a file before the drop.
+priv fn list_transfer(c: Call, id: u64, whole: bool) needs { Js } {
+    let kinds = c.host.with_web() { mut w =>
+        let out: Vec<str> = []
+        let access = if id < w.clipboard.transfers.len() { w.clipboard.transfers[id].access } else { Access.Nothing }
+        if whole { out.push(match access { .Nothing => "0", .Types => "1", .Read => "2", .All => "3" }) }
+        if access == .Nothing { return move out }
+        let has_file = false
+        for i in w.clipboard.transfers[id].items {
+            if whole {
+                let hides = access == .Types
+                out.push("${if i.is_file { "f" } else { "s" }}${if hides && i.is_file && !w.clipboard.transfers[id].is_pinned { "" } else { i.kind }}")
+                out.push(if hides && !i.is_file { "" } else { i.text.clone() })
+            } else if i.is_file { has_file = true } else { out.push(i.kind.clone()) }
+        }
+        if has_file { out.push("Files") }
+        move out
+    } ?? []
+    let values = [Js.text(k) for k in kinds]
+    let list = Js.array(c.world, values)
+    for v in values { Js.drop_value(v) }
+    ret_own(list)
+}
+
+priv fn effect_call(c: Call, word: view str) needs { Js } {
+    let id = c.this.at.to_u64()
+    let of_source = c.op & ~SETS == EFFECT_ALLOWED
+    if c.op & SETS != 0 {
+        let _ = c.host.with_web() { mut w =>
+            if id >= w.clipboard.transfers.len() || !w.clipboard.transfers[id].is_drag { return }
+            let .Some(bits) = effect_bits(word) else { return }
+            if of_source {
+                if w.clipboard.transfers[id].access == .All { w.clipboard.transfers[id].allowed = bits }
+            } else if bits == 0 || bits == COPY || bits == LINK || bits == MOVE {
+                w.clipboard.transfers[id].effect = bits
+            }
+        }
+        return Js.ret_undefined()
+    }
+    let bits = c.host.with_web() { mut w =>
+        if id >= w.clipboard.transfers.len() || !w.clipboard.transfers[id].is_drag { return 0 }
+        if of_source { w.clipboard.transfers[id].allowed } else { w.clipboard.transfers[id].effect }
+    } ?? 0
+    Js.ret_text(effect_word(bits))
 }
 
 /// What a listener made of the event.
@@ -158,6 +288,15 @@ priv fn fire_clipboard(h: Host, node: nt.base.NodeRef, name: view str, move item
     Heard { canceled, items: move left }
 }
 
+/// Where these events go: to where the selection of the page starts, whatever has the focus.
+/// FindEventTargetFromSelection.
+priv fn clipboard_target(p: nt.page.Page, h: Host) -> nt.base.NodeRef {
+    let .Some(e) = picked_ends(p, h) else { return key_target(p) }
+    if picked_field(p, h).is_some() { return key_target(p) }
+    let at = element_around(p, e.sorted(p).0.node)
+    if at.is_none() { key_target(p) } else { p.doc.handle(at) }
+}
+
 /// Copies or cuts what is selected. Answers whether the clipboard may have changed.
 fn copy(h: Host, cut: bool) -> bool needs { Js, nt.text.Shaper } {
     let name = if cut { "cut" } else { "copy" }
@@ -165,6 +304,7 @@ fn copy(h: Host, cut: bool) -> bool needs { Js, nt.text.Shaper } {
     let found = h.page.with() { mut p =>
         // A password never leaves its field, and nobody is told.
         if p.doc.input_type(node.node) == .Some(.Password) { return Option.None }
+        let html = ""
         let chosen = match place {
             .Field => {
                 let s = p.selection_of(node.node)
@@ -172,13 +312,15 @@ fn copy(h: Host, cut: bool) -> bool needs { Js, nt.text.Shaper } {
                 let to = shown.floor_char_boundary(std.num.min(s.to.to_u64(), shown.len()))
                 shown[shown.floor_char_boundary(std.num.min(s.from.to_u64(), to))..to].clone()
             }
-            .Region => if p.input.region_selected { text_below(p, node.node) } else { "" }
-            .Nowhere => ""
+            _ => if copied(mut p, h) is .Some(x) {
+                html = x.1.clone()
+                x.0.clone()
+            } else { "" }
         }
-        Option.Some((key_target(p), chosen))
+        Option.Some((clipboard_target(p, h), chosen, html))
     }
     let .Some(.Some(f)) = move found else { return false }
-    let (target, chosen) = move f
+    let (target, chosen, html) = move f
     let _ = fire_clipboard(h, target, "before$name", [], .Nothing)
     let heard = fire_clipboard(h, target, name, [], .All)
     if heard.canceled {
@@ -189,7 +331,10 @@ fn copy(h: Host, cut: bool) -> bool needs { Js, nt.text.Shaper } {
         return true
     }
     if chosen.is_empty() { return false }
-    let _ = h.with_web({ mut w => w.clipboard.items = [Clip { kind: "text/plain", text: chosen.clone() }] })
+    let _ = h.with_web() { mut w =>
+        w.clipboard.items = [Clip { kind: "text/plain", text: chosen.clone() }]
+        if !html.is_empty() { w.clipboard.items.push(Clip { kind: "text/html", text: html.clone() }) }
+    }
     if cut { match place { .Field => edit_field(h, node, .Cut, ""), .Region => edit_region(h, node, .Cut, ""), .Nowhere => () } }
     true
 }
@@ -203,24 +348,37 @@ pub fn paste_text(h: Host, text: view str) needs { Js, nt.text.Shaper } { paste_
 
 priv fn paste_items(h: Host, move items: Vec<Clip>) needs { Js, nt.text.Shaper } {
     let (node, place) = typing_place(h)
-    let target = h.page.with({ mut p => key_target(p) }) ?? no_node()
+    let target = h.page.with({ mut p => clipboard_target(p, h) }) ?? no_node()
     let text = text_in(items, "text/plain") ?? ""
     if fire_clipboard(h, target, "paste", items, .Read).canceled || text.is_empty() { return }
     match place { .Field => edit_field(h, node, .Paste, text), .Region => edit_region(h, node, .Paste, text), .Nowhere => () }
 }
 
 /// Undoes or redoes the last step, which can be in another field. The focus goes there.
-fn undo(h: Host, again: bool) -> bool needs { Js, nt.text.Shaper } {
+fn undo(h: Host, again: bool) -> bool needs { Js, nt.text.Shaper } { undo_step(h, again, true) }
+
+/// `asks` fires `beforeinput`, which commands of scripts don't.
+priv fn undo_step(h: Host, again: bool, asks: bool) -> bool needs { Js, nt.text.Shaper } {
     let next = h.page.with({ mut p => p.next_undo(again) })
     let .Some(.Some(field)) = next else { return false }
     let kind = if again { "historyRedo" } else { "historyUndo" }
-    if fire_input(h, field, "beforeinput", kind, .None, true) { return false }
+    let is_field = h.page.with({ mut p => p.is_text_field(field.node) }) == .Some(true)
+    if asks && if is_field { fire_input(h, field, "beforeinput", kind, .None, true) } else { ask_undo(h, field, kind) } { return false }
     if h.page.with({ mut p => p.states.focus == field.node }) != .Some(true) { move_focus(h, field, .Script) }
     let done = h.page.with() { mut p =>
         // A listener can have changed what comes next.
         if p.next_undo(again) != .Some(field) { return false }
         let value = p.value_of(field.node)
-        if !p.step_undo(again) { return false }
+        let moved = p.undo_moves(again)
+        let (done, to) = p.step_undo(again)
+        if !done { return false }
+        trees_left(mut p, h, [m.0 for m in moved])
+        for m in moved { if !m.1 { tree_returned(mut p, h, m.0) } }
+        if to is .Some(t) {
+            if p.point_of(t.0) is .Some(a) && p.point_of(t.1) is .Some(b) { choose(mut p, h, a, b) }
+            return true
+        }
+        p.user_edited(field.node)
         if p.input.edited != field {
             p.input.edited = field
             p.input.edited_from = value
@@ -228,22 +386,9 @@ fn undo(h: Host, again: bool) -> bool needs { Js, nt.text.Shaper } {
         true
     }
     if done != .Some(true) { return false }
+    settle_page(h)
     let _ = fire_input(h, field, "input", kind, .None, false)
-    selection_changed(h, field)
-    true
-}
-
-/// Control or Meta with a letter. Answers whether that uses the key up.
-priv fn shortcut(h: Host, k: Key) -> bool needs { Js, nt.text.Shaper } {
-    let what = k.key.lower()
-    match what {
-        "c" => { let _ = copy(h, false) }
-        "x" => { let _ = copy(h, true) }
-        "v" => paste(h)
-        "z" => { let _ = undo(h, k.modifiers & SHIFT != 0) }
-        "y" => { let _ = undo(h, true) }
-        _ => { return false }
-    }
+    if is_field { selection_changed(h, field) }
     true
 }
 
@@ -256,28 +401,44 @@ fn exec_command(c: Call, args: [Arg], text: view str) needs { Js, nt.text.Shaper
     let done = match name {
         "copy" => copy(h, false)
         "cut" => copy(h, true)
-        "undo" => undo(h, false)
-        "redo" => undo(h, true)
+        "undo" => undo_step(h, false, false)
+        "redo" => undo_step(h, true, false)
         "inserttext" => {
+            if place == .Region { edit_quietly(h, node, .Insert, given, true) } else { enter_text(h, .Command, given) }
+            place != .Nowhere
+        }
+        // A field takes only the text. There is no markup to read in most of what comes.
+        "inserthtml" if place == .Field => {
+            if given.contains("<") || given.contains("&") {
+                note(h, "input.exec-command", node)
+                return Js.ret_bool(false)
+            }
             enter_text(h, .Command, given)
+            true
+        }
+        "insertparagraph" | "insertlinebreak" => {
+            let e = if name == "insertparagraph" { Edit.Break } else { Edit.Line }
+            match place { .Field => edit_field(h, node, e, ""), .Region => edit_quietly(h, node, e, "", true), .Nowhere => () }
             place != .Nowhere
         }
         "delete" | "forwarddelete" => {
             let e = Edit.Delete { way: if name == "delete" { .Back } else { .On }, reach: .Character }
-            match place { .Field => edit_field(h, node, e, ""), .Region => edit_region(h, node, e, ""), .Nowhere => () }
+            match place { .Field => edit_field(h, node, e, ""), .Region => edit_quietly(h, node, e, "", true), .Nowhere => () }
             place != .Nowhere
         }
         "selectall" => {
             if place == .Field { let _ = select_all(h, node) }
-            else if place == .Region { let _ = h.page.with({ mut p => p.input.region_selected = true }) }
+            else { let _ = h.page.with({ mut p => select_all_in(mut p, h, if place == .Region { node.node } else { body_of(p.doc) ?? p.root_element() }) }) }
             true
         }
         // Pages may not paste.
         "paste" => false
-        _ => {
-            note(h, "input.exec-command", node)
-            false
+        "stylewithcss" => {
+            let _ = h.page.with({ mut p => p.input.styles_with_css = !given.eq_ignore_ascii_case("false") })
+            true
         }
+        "defaultparagraphseparator" => given.eq_ignore_ascii_case("div")
+        _ => if place == .Region { format(h, node, name, given, false) ?? false } else { false }
     }
     Js.ret_bool(done)
 }

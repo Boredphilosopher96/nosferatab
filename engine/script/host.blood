@@ -39,6 +39,11 @@ priv struct HostsSlot {
     last_block: u32
     births: Vec<Seed>
     stops: Vec<Remote>
+    /// Shared workers of these pages.
+    runs: Vec<Run>
+    /// Opened when somebody first asks. A worker's thread has that of its page.
+    air: Air
+    owns_air: bool
 }
 
 /// Requests of workers go out under this number and up, away from those of pages.
@@ -46,8 +51,22 @@ priv const FIRST_OWNER: u32 = 0x8000_0000
 
 priv const HOSTS_KEY: std.hot.BoxKey<HostsSlot> = std.hot.box_key<HostsSlot>()
 
-pub fn Hosts.open() -> Hosts { Hosts { raw: std.hot.box_new_shared(HostsSlot { taken: [], fetcher: (0, 0), caller: nt.net.Caller.none(), has_threads: false, owners: FIRST_OWNER, last_block: 0, births: [], stops: [] }) } }
-pub fn Hosts.close(s: Hosts) { let _ = std.hot.try_box_drop<HostsSlot>(s.raw) }
+pub fn Hosts.open() -> Hosts { Hosts { raw: std.hot.box_new_shared(HostsSlot { taken: [], fetcher: (0, 0), caller: nt.net.Caller.none(), has_threads: false, owners: FIRST_OWNER, last_block: 0, births: [], stops: [], runs: [], air: Air { raw: 0 }, owns_air: false }) } }
+pub fn Hosts.close(s: Hosts) {
+    if with_slot(s, { mut all => if all.owns_air { Option.Some(all.air) } else { Option.None } }) is .Some(.Some(air)) { air.close() }
+    let _ = std.hot.try_box_drop<HostsSlot>(s.raw)
+}
+fn Hosts.air(s: Hosts) -> Air {
+    with_slot(s) { mut all =>
+        if all.air.raw == 0 {
+            all.air = Air.open()
+            all.owns_air = true
+        }
+        all.air
+    } ?? Air { raw: 0 }
+}
+fn Hosts.set_air(s: Hosts, air: Air) { let _ = with_slot(s, { mut all => all.air = air }) }
+fn Hosts.with_runs<R>(s: Hosts, f: (mut Vec<Run>) -> R from { f }) -> Option<R> { with_slot(s, { mut all => f(mut all.runs) }) }
 
 /// The lowest free group number, which a page keeps through all its documents.
 pub fn Hosts.reserve(s: Hosts) -> u32 {
@@ -126,12 +145,11 @@ pub const FUNCTION: u32 = 7
 
 pub fn Arg.undefined() -> Arg { Arg { kind: UNDEFINED, at: 0, len: 0, pad: 0, number: 0.0, handle: 0 } }
 
-/// The operation that carries calls which waited: for each a head, then its arguments. The head is
-/// `this`, with the number of arguments in `pad` and the operation in `handle`.
+/// The operation that carries calls which waited, in the form of [[Waited]].
 pub const WAITING_CALLS: u32 = 0xffff_ffff
 
 /// Whether an operation waits for the network, so that its call needs the page's real fetcher.
-pub fn needs_fetcher(op: u32) -> bool { op == IMPORT_SCRIPTS }
+pub fn needs_fetcher(op: u32) -> bool { op == IMPORT_SCRIPTS || op == FETCH_NOW }
 
 /// Answers a call from V8 where no network is at hand, as in most tests: a worker's `importScripts`
 /// then finds only what needs no server.
@@ -142,8 +160,13 @@ pub fn host_call(c: Call, args: [Arg], text: view str) needs { Js, nt.text.Shape
 /// Answers a call from V8. The operations that [[needs_fetcher]] names wait for the network.
 pub fn connected_call(c: Call, args: [Arg], text: view str) needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper, nt.paint.Raster } {
     if c.op == WAITING_CALLS { return waiting_calls(c, args, text) }
+    if c.op & QUICK != 0 { return quick_call(c, args, text) }
+    let is_direct = c.op & REFLECTED != 0 || c.op & ~SETS < EVENT_OPS && !is_scroll_op(c.op) && !is_input_action(c.op)
+    if !is_direct { let _ = c.host.page.with({ mut p => if p.owes_frame { p.end_frame() } }) }
     if c.op == MOTION_LOAD || c.op == MOTION_HOST { return motion_call(c, args, text) }
+    if c.op == MEDIA_API || c.op == MEDIA_HOST { return media_element_call(c, args) }
     if c.op == EXEC_COMMAND { return exec_command(c, args, text) }
+    if c.op >= QUERY_STATE && c.op <= QUERY_INDETERMINATE { return query_command(c, text_of(arg(args, 0), text)) }
     if is_scroll_op(c.op) { return scroll_call(c, args, text) }
     if c.op & REFLECTED == 0 && c.op & ~SETS >= EVENT_OPS {
         if is_unshown_call(c) { return }
@@ -151,31 +174,86 @@ pub fn connected_call(c: Call, args: [Arg], text: view str) needs { Js, std.sys.
         loop_call(c, args, text)
         return
     }
+    if c.op >> 4 == ASSIGNED_NODES >> 4 { return slot_call(c, args) }
     if c.op is CUSTOM_REGISTRY | CUSTOM_REGISTRY_CLASS | CUSTOM_CONSTRUCT { return custom_script_call(c, args) }
     if (c.op == CREATE_ELEMENT || c.op == CREATE_ELEMENT_NS) && create_custom(c, args, text) { return }
     if is_input_action(c.op) { return input_action(c, args) }
+    if c.op == SHOW_SELECT_PICKER { return show_select_picker(c) }
+    if is_form_action(c.op) { return form_action(c, args) }
     if is_top_layer_action(c.op) { return top_layer_action(c, args, text) }
     // Reading the options runs getters, so it happens before the page is taken.
     let shadow_flags = if c.op == ATTACH_SHADOW { read_shadow_options(c, args) } else { Option.Some(0u16) }
     let .Some(flags) = shadow_flags else { return }
+    let markup = Option.None<Markup>
+    if is_markup_method(c.op) {
+        markup = read_markup(c, args, text)
+        if markup.is_none() { return }
+    }
+    let vetted = Option.None<Markup>
+    if (c.op == INNER_HTML | SETS || c.op == OUTER_HTML | SETS || c.op == INSERT_HTML) && requires_trust(c) {
+        vetted = vet_markup(c, args, text)
+        if vetted.is_none() { return }
+    }
+    let shadows = Option.None<ShadowChoice>
+    if c.op == GET_HTML {
+        shadows = read_shadow_choice(c, args, text)
+        if shadows.is_none() { return }
+    }
     if !let_focus_go(c, args) { return }
+    let selecting = moves_selection(c.op)
+    let old: Option<(nt.base.NodeRef, nt.dom.Selection)> = if selecting { script_selection(c) } else { .None }
     let impact = Impact.Nothing
     let pieces: u64 = 0
+    let stream: u32 = 0
+    let loads = false
     let has_more = c.host.page.with() { mut p =>
+        if p.owes_frame && !only_reads(c.op) { p.end_frame() }
         let was = before(p)
+        // One that the page already has goes right on to its event.
+        let marks = p.marked_images() + p.later.len()
         pieces = p.pieces()
-        let has_more = if c.op == ATTACH_SHADOW { attach_shadow(mut p, c, flags) } else { dom_call(mut p, c, args, text) }
+        let has_more = if c.op == ATTACH_SHADOW { attach_shadow(mut p, c, flags) } else if markup is .Some(m) {
+            let queued = p.now.len()
+            if c.op & MARKUP_STREAM != 0 { stream = open_markup_stream(mut p, c, m) } else { markup_method(mut p, c, m) }
+            p.settle()
+            p.now.len() > queued || !p.mutations.is_empty()
+        } else if shadows is .Some(s) {
+            Js.ret_text(nt.html.serialize_with(p.doc, p.names, arg_node(p, c.this), true, s.all, s.roots))
+            false
+        } else { dom_call(mut p, c, args, text, vetted) }
         impact = was.impact(p)
+        loads = (p.marked_images() + p.later.len() != marks || p.marked_last(c.this.at)) && c.this.kind == NODE && is_image_alone(p, c)
         // What is left can run scripts that change the tree.
         if !has_more { Js.lend_tree(p.doc) }
         has_more
     }
     blame(c.host, impact, pieces, arg_text(args, 0, text))
+    if loads { hold_image(c) }
+    if selecting { script_moved_selection(c, old) }
+    if c.op == SELECT_TEXT { focus_selected(c) }
     match has_more {
         .Some(true) => settle(c)
         .Some(false) => {}
-        .None => Js.throw_dom("InvalidStateError", "The page is busy or closed.")
+        .None => return Js.throw_dom("InvalidStateError", "The page is busy or closed.")
     }
+    if stream != 0 { ret_stream(c, stream) }
+}
+
+/// Whether an operation reads the document and nothing else: no styles, and no change. What is missing
+/// here only costs time.
+priv fn only_reads(op: u32) -> bool {
+    if op & SETS != 0 { return false }
+    if op & REFLECTED != 0 { return true }
+    op <= BASE_URI || op is CONTAINS | HAS_CHILD_NODES || op >= GET_ROOT_NODE && op <= IS_SAME_NODE
+        || op >= CHILDREN && op <= CHILD_ELEMENT_COUNT || op is PREVIOUS_ELEMENT_SIBLING | NEXT_ELEMENT_SIBLING
+        || op is DATA | DATA_LENGTH | SUBSTRING_DATA | WHOLE_TEXT | DOCTYPE_NAME | PUBLIC_ID | SYSTEM_ID
+        || op >= TAG_NAME && op <= GET_ATTRIBUTE || op is HAS_ATTRIBUTE | ATTRIBUTE_NAMES | HAS_ATTRIBUTES | GET_ATTRIBUTE_NS
+        || op is HAS_ATTRIBUTE_NS | BY_TAG_NAME | BY_CLASS_NAME | DATASET | CONTENT | SHADOW_ROOT | SHADOW_HOST | SHADOW_MODE
+        || op >= DOCUMENT_ELEMENT && op <= DOCTYPE || op >= GET_BY_ID && op <= DOCUMENT_BY_CLASS
+        || op >= DOCUMENT_URL && op <= HIDDEN || op == REFERRER
+        || op >= LIST_LENGTH && op <= LIST_KEYS || op >= TOKENS_LENGTH && op <= TOKENS_CONTAINS
+        || op >= ATTRS_LENGTH && op <= ATTRS_GET || op >= ATTR_NAME && op <= ATTR_OWNER || op is DATA_NAMED | DATA_KEYS
+        || op >= WINDOW_SELF && op <= PIXEL_RATIO || op >= QUERY && op <= CLOSEST || op is INNER_HTML | OUTER_HTML
 }
 
 /// Only members of canvas wait. They change nothing in the document.
@@ -185,15 +263,69 @@ priv fn waiting_calls(c: Call, args: [Arg], text: view str) needs { Js, nt.text.
         while at < args.len() {
             at = recorded_calls(mut p, c, args, at, text)
             if at >= args.len() { break }
-            let end = at + 1 + args[at].pad.to_u64()
-            canvas_call(mut p, Call { op: args[at].handle.to_u32(), this: args[at], ..c }, args[at + 1..end], text)
-            at = end
+            let w = Waited.at(args, at)
+            let all = w.args(args)
+            canvas_call(mut p, Call { op: w.op, this: w.this, ..c }, all[0..w.count], text)
+            at = w.next
         }
     }
 }
 
+/// One of the calls that waited. It takes one record, and one more for every four values after its
+/// second. The first holds the operation in `kind`, `this` in `at` and `len`, and in `pad` how many values
+/// there are and from bit 8 on the kind of each. The values are 8 bytes each, from `number` of the first
+/// record on. A text is `at | len << 32`, and the others are numbers.
+@derive(Copy)
+struct Waited { op: u32, this: Arg, count: u64, kinds: u32, from: u64, next: u64 }
+
+/// The most values of a call that waits.
+const WAITED: u64 = 12
+
+fn Waited.at(records: [Arg], at: u64) -> Waited {
+    let r = records[at]
+    let count = (r.pad & 255).to_u64()
+    let more = if count > 2 { (count + 1) / 4 } else { 0u64 }
+    Waited { op: r.kind, this: Arg { kind: OBJECT, at: r.at, len: r.len, ..Arg.undefined() }, count, kinds: r.pad >> 8, from: at, next: at + 1 + more }
+}
+
+/// The values, with 0 for those that are not there.
+fn Waited.numbers(w: Waited, records: [Arg]) -> [f64; 12] {
+    let v: [f64; 12] = [0.0; 12]
+    v[0] = records[w.from].number
+    v[1] = std.f64.from_bits(records[w.from].handle)
+    let k: u64 = 2
+    for at in w.from + 1..w.next {
+        if k + 3 >= WAITED + 2 { break }
+        let r = records[at]
+        v[k] = std.f64.from_bits(r.kind.to_u64() | r.at.to_u64() << 32)
+        v[k + 1] = std.f64.from_bits(r.len.to_u64() | r.pad.to_u64() << 32)
+        if k + 3 < WAITED {
+            v[k + 2] = r.number
+            v[k + 3] = std.f64.from_bits(r.handle)
+        }
+        k += 4
+    }
+    v
+}
+
+/// The same as the arguments of a call that did not wait.
+fn Waited.args(w: Waited, records: [Arg]) -> [Arg; 12] {
+    let v = w.numbers(records)
+    let all: [Arg; 12] = [Arg.undefined(); 12]
+    for i in 0..std.num.min(w.count, WAITED) {
+        let bits = v[i].to_bits()
+        all[i] = match w.kinds >> (2 * i).to_u32() & 3 {
+            0 => Arg.undefined()
+            1 => Arg { kind: BOOL, number: v[i], ..Arg.undefined() }
+            2 => Arg { kind: NUMBER, number: v[i], ..Arg.undefined() }
+            _ => Arg { kind: TEXT, at: (bits & 0xffff_ffff).to_u32(), len: (bits >> 32).to_u32(), ..Arg.undefined() }
+        }
+    }
+    all
+}
+
 /// Runs one DOM operation and says whether it left something to do once the page is back.
-priv fn dom_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) -> bool needs { Js, nt.text.Shaper, nt.paint.Raster } {
+priv fn dom_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str, vetted: Option<Markup>) -> bool needs { Js, nt.text.Shaper, nt.paint.Raster } {
     let queued = p.now.len()
     if c.op & REFLECTED != 0 { reflect_call(mut p, c, args, text) }
     else if c.op & ~SETS >= CANVAS_OPS && c.op & ~SETS < CANVAS_OPS_END { canvas_call(mut p, c, args, text) }
@@ -211,15 +343,15 @@ priv fn dom_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) -> b
             7 => window_call(mut p, c, args, text)
             8 if c.op & ~SETS >= DIALOG_SHOW => top_layer_call(mut p, c, args, text)
             8 if c.op >= CUSTOM_DEFINE && c.op & SETS == 0 => custom_call(mut p, c, args, text)
-            8 if c.op & ~SETS >= INNER_HTML => markup_call(mut p, c, args, text)
+            8 if c.op & ~SETS >= INNER_HTML => markup_call(mut p, c, args, text, vetted)
             8 => query_call(mut p, c, args, text)
-            9 => input_call(mut p, c, args)
+            9 => input_call(mut p, c, args, text)
             10 => form_call(mut p, c, args, text)
             _ => Js.throw_type("Illegal invocation")
         }
     }
     p.settle()
-    p.now.len() > queued || !p.mutations.is_empty()
+    p.now.len() > queued || !p.mutations.is_empty() || has_slots_to_tell(p)
 }
 
 /// The `SHADOW_*` flags of `attachShadow({mode, ...})`, or `None` after throwing. Runs JavaScript.
@@ -244,6 +376,14 @@ priv fn read_shadow_options(c: Call, args: [Arg]) -> Option<u16> needs { Js } {
             let v = Js.get(c.world, options, name, mut bytes)?
             if v.number != 0.0 { flags |= flag }
         }
+        let slots = Js.get(c.world, options, "slotAssignment", mut bytes)?
+        if slots.kind != UNDEFINED {
+            let kind = if slots.kind == TEXT { bytes.to_str() ?? "" } else { "null" }
+            if kind == "manual" { flags |= nt.dom.SHADOW_MANUAL_SLOTS } else if kind != "named" {
+                Js.throw_type("Failed to read the 'slotAssignment' property from 'ShadowRootInit': The provided value '$kind' is not a valid enum value of type SlotAssignmentMode.")
+                return .None
+            }
+        }
     } catch {
         // The page's own getter threw, and its exception goes on to the caller.
         e => {
@@ -260,7 +400,20 @@ priv fn attach_shadow(mut p: nt.page.Page, c: Call, flags: u16) -> bool needs { 
         Js.throw_dom("NotSupportedError", "This element does not support attachShadow")
         return false
     }
-    if !p.doc.shadow(n).is_none() {
+    let old = p.doc.shadow(n)
+    if !old.is_none() && p.doc.node(old).flags & nt.dom.SHADOW_DECLARATIVE != 0 {
+        // A component takes over what the markup made for it. After `Element::attachShadow`.
+        if (p.doc.node(old).flags ^ flags) & nt.dom.SHADOW_CLOSED != 0 {
+            Js.throw_dom("NotSupportedError", "The requested mode does not match the existing declarative shadow root's mode")
+            return false
+        }
+        p.doc.set_flag(old, nt.dom.SHADOW_DECLARATIVE, false)
+        remove_children(mut p, c, old)
+        ret_node(mut p, c, old)
+        p.settle()
+        return true
+    }
+    if !old.is_none() {
         Js.throw_dom("NotSupportedError", "Shadow root cannot be created on a host which already hosts a shadow tree.")
         return false
     }

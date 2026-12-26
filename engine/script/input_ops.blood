@@ -12,11 +12,14 @@ pub const ALL_FROM_POINT: u32 = 0x906
 pub const SET_CAPTURE: u32 = 0x907
 pub const RELEASE_CAPTURE: u32 = 0x908
 pub const HAS_CAPTURE: u32 = 0x909
-pub const SUBMIT_FORM: u32 = 0x90a
-pub const REQUEST_SUBMIT: u32 = 0x90b
+pub const CONTENT_EDITABLE: u32 = 0x911
+pub const IS_EDITABLE: u32 = 0x912
+pub const LAYER_X: u32 = 0x90e
+pub const LAYER_Y: u32 = 0x90f
+pub const DRAGGABLE: u32 = 0x910
 
 /// Whether an operation fires events, so that it must run while the page is free.
-pub fn is_input_action(op: u32) -> bool { op == CLICK_ELEMENT || op == FOCUS_ELEMENT || op == BLUR_ELEMENT || op == SUBMIT_FORM || op == REQUEST_SUBMIT }
+pub fn is_input_action(op: u32) -> bool { op == CLICK_ELEMENT || op == FOCUS_ELEMENT || op == BLUR_ELEMENT }
 
 pub fn input_action(c: Call, args: [Arg]) needs { Js, nt.text.Shaper } {
     let node = nt.base.NodeRef { node: nt.base.NodeId { raw: c.this.at }, generation: c.this.len }
@@ -26,29 +29,15 @@ pub fn input_action(c: Call, args: [Arg]) needs { Js, nt.text.Shaper } {
         FOCUS_ELEMENT => {
             let options = arg(args, 0)
             let still = false
+            let ring: Option<bool> = .None
             if options.handle != 0 {
                 let text = std.bytes.Bytes.new()
+                let .Some(shown) = get_property(c, options, "focusVisible", mut text) else { return }
+                if shown.kind != UNDEFINED { ring = .Some(shown.is_true()) }
                 let .Some(v) = get_property(c, options, "preventScroll", mut text) else { return }
                 still = v.is_true()
             }
-            if still { focus_in_place(c.host, node) } else { focus_from_script(c.host, node) }
-        }
-        // Without an event. HTMLFormElement::submitFromJavaScript.
-        SUBMIT_FORM => {
-            send_form(c.host, node, no_node(), 0.0, 0.0)
-            settle(c)
-        }
-        REQUEST_SUBMIT => {
-            let by = arg(args, 0)
-            let submitter = if by.kind == NODE { nt.base.NodeRef { node: nt.base.NodeId { raw: by.at }, generation: by.len } } else { no_node() }
-            let (fits, owned) = c.host.page.with() { mut p =>
-                let .Some(n) = p.doc.resolve(submitter) else { return (true, true) }
-                (p.is_submit_button(n), p.form_of(n) == node.node)
-            } ?? (true, true)
-            if !fits { return Js.throw_type("Failed to execute 'requestSubmit' on 'HTMLFormElement': The specified element is not a submit button.") }
-            if !owned { return Js.throw_dom("NotFoundError", "Failed to execute 'requestSubmit' on 'HTMLFormElement': The specified element is not owned by this form element.") }
-            submit(c.host, node, submitter, 0.0, 0.0)
-            settle(c)
+            focus_if_possible(c.host, node, if still { .ScriptInPlace } else { .Script }, ring)
         }
         _ => blur_from_script(c.host, node)
     }
@@ -67,10 +56,54 @@ pub fn retarget(p: nt.page.Page, n: nt.base.NodeId, scope: nt.base.NodeId) -> nt
     }
 }
 
-pub fn input_call(mut p: nt.page.Page, c: Call, args: [Arg]) needs { Js, nt.text.Shaper } {
+/// The place of a mouse event in the positioned box around its target, for `layerX`.
+/// After MouseEvent::ComputeRelativePosition.
+priv fn layer_place(mut p: nt.page.Page, c: Call) needs { Js, nt.text.Shaper } {
+    let across = c.op == LAYER_X
+    let found = c.host.realm() { mut r => (r.events.event(c.this.at).target, r.events.number_field(c.this.at, if across { "clientX" } else { "clientY" })) }
+    let .Some((target, given)) = found else { return Js.ret_number(0.0) }
+    p.bring_to(.Paint)
+    let window = p.window()
+    let at = given + if across { window.x } else { window.y }
+    if target is .Node { node } && p.doc.resolve(node) is .Some(n) {
+        let of = n
+        while p.doc.kind(of) == .Element && p.styles.box_of(p.styles.of(of)).position == .Static { of = p.doc.parent_or_host(of) }
+        if p.doc.kind(of) == .Element && p.border_box(of) is .Some(box) {
+            at -= if across { box.x } else { box.y }
+            if of == n {
+                let inner = p.client_box(n)
+                at -= if across { inner.x } else { inner.y }
+            }
+        }
+    }
+    Js.ret_number(at.round())
+}
+
+/// The finger with this `pointerId`, unless its pointer events have ended.
+priv fn finger_named(p: nt.page.Page, which: f64) -> Option<u64> {
+    p.input.touch.fingers.find_index({ f => f.pointer.to_f64() == which && !f.is_scrolling })
+}
+
+priv fn is_mouse_or_pen(p: nt.page.Page, which: f64) -> bool { which == 1.0 || p.input.pen != 0 && which == p.input.pen.to_f64() }
+
+pub fn input_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) needs { Js, nt.text.Shaper } {
+    if c.op is LAYER_X | LAYER_Y { return layer_place(mut p, c) }
     let this = arg_node(p, c.this)
     let none = nt.base.NodeId.none()
     if this.is_none() { return Js.throw_type("Illegal invocation") }
+    if c.op == CONTENT_EDITABLE | SETS {
+        let word = text_of(arg(args, 0), text).lower()
+        match word {
+            "inherit" => p.doc.remove_attr(this, nt.base.names.CONTENTEDITABLE)
+            "true" | "false" | "plaintext-only" => p.doc.set_attr(mut p.names, this, nt.base.names.CONTENTEDITABLE, word)
+            _ => { return Js.throw_dom("SyntaxError", "Failed to set the 'contentEditable' property on 'HTMLElement': The value provided ('${text_of(arg(args, 0), text)}') is not one of 'true', 'false', 'plaintext-only', or 'inherit'.") }
+        }
+        return Js.ret_undefined()
+    }
+    if c.op == DRAGGABLE | SETS {
+        p.doc.set_attr(mut p.names, this, nt.base.names.DRAGGABLE, if arg(args, 0).is_true() { "true" } else { "false" })
+        return Js.ret_undefined()
+    }
     match c.op {
         ACTIVE_ELEMENT => {
             let seen = retarget(p, p.states.focus, this)
@@ -94,14 +127,30 @@ pub fn input_call(mut p: nt.page.Page, c: Call, args: [Arg]) needs { Js, nt.text
             ret_own(Js.array(c.world, out))
             for v in out { Js.drop_value(v) }
         }
-        HAS_CAPTURE => Js.ret_bool(arg(args, 0).number == 1.0 && p.input.wants_capture == p.doc.handle(this))
+        DRAGGABLE => {
+            let word = p.doc.attr(this, nt.base.names.DRAGGABLE) ?? ""
+            let by_itself = p.is_html(this, nt.base.names.IMG) || p.is_html(this, nt.base.names.A) && is_link(p, this)
+            Js.ret_bool(word.eq_ignore_ascii_case("true") || by_itself && !word.eq_ignore_ascii_case("false"))
+        }
+        IS_EDITABLE => Js.ret_bool(!p.host_around(this).is_none())
+        CONTENT_EDITABLE => Js.ret_text(p.editable_word(this))
+        HAS_CAPTURE => {
+            let node = p.doc.handle(this)
+            let which = arg(args, 0).number
+            if finger_named(p, which) is .Some(i) { return Js.ret_bool(p.input.touch.fingers[i].wants_capture == node) }
+            Js.ret_bool(is_mouse_or_pen(p, which) && p.input.wants_capture == node)
+        }
         SET_CAPTURE | RELEASE_CAPTURE => {
-            // The mouse is the only pointer, and its id is 1.
-            if arg(args, 0).number != 1.0 { return Js.throw_dom("NotFoundError", "No active pointer with the given id is found.") }
+            let which = arg(args, 0).number
+            let finger = finger_named(p, which)
+            if finger.is_none() && !is_mouse_or_pen(p, which) { return Js.throw_dom("NotFoundError", "No active pointer with the given id is found.") }
             let node = p.doc.handle(this)
             if c.op == SET_CAPTURE {
-                if p.connected(node).is_none() { return Js.throw_dom("InvalidStateError", "InvalidStateError") }
-                if p.input.buttons != 0 { p.input.wants_capture = node }
+                if p.connected(node).is_none() || !p.input.lock.element.node.is_none() { return Js.throw_dom("InvalidStateError", "InvalidStateError") }
+                if finger is .Some(i) { p.input.touch.fingers[i].wants_capture = node }
+                else if p.input.buttons != 0 { p.input.wants_capture = node }
+            } else if finger is .Some(i) {
+                if p.input.touch.fingers[i].wants_capture == node { p.input.touch.fingers[i].wants_capture = no_node() }
             } else if p.input.wants_capture == node { p.input.wants_capture = no_node() }
             Js.ret_undefined()
         }

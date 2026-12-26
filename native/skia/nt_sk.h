@@ -16,11 +16,12 @@ extern "C" {
 
 typedef struct { float ascent, descent, leading, x_height, cap_height, underline_position, underline_thickness;
                  uint32_t units_per_em, tall_ascent;
+                 float avg_width, max_width;
                  float em_ascent; /* the part of the em box above the baseline, 0 to 1 */ } nt_sk_metrics;
 typedef struct { float left, top, right, bottom; } nt_sk_rect;
 typedef struct { uint32_t tag; float value; } nt_sk_axis;
 /* nt.paint.Tile */
-typedef struct { int32_t x, y, w, h; float scale; } nt_sk_tile;
+typedef struct { int32_t x, y, w, h; float scale; int32_t more_x, more_y; } nt_sk_tile;
 
 /* Fonts are never removed. Asking for the same font again gives the same number. 0 is no font.
  *
@@ -34,10 +35,16 @@ NT_API void nt_sk_font_prepare(const uint8_t *families, size_t len, uint32_t wei
 /* The system's choice for a character that `base` lacks. */
 NT_API uint32_t nt_sk_font_fallback(uint32_t codepoint, uint32_t base, uint32_t weight, float stretch, uint32_t slant, float size, int32_t emoji,
                                     const uint8_t *locale, size_t locale_len);
-/* Copies the bytes of an OpenType font. */
-// `file` is the font as it was served, by which every page finds it again, and `plain` the same as OpenType.
+/* Copies the bytes of an OpenType font: `file` as it was served, by which every page finds it again with
+ * nt_sk_font_known, and `plain` the same as OpenType. Both count as a use, and a drop ends one. Fonts
+ * without a use stay for the next page while they are few. Then the number stands for no font, nor do
+ * those that nt_sk_font_vary and nt_sk_font_palette made of it. */
 NT_API uint32_t nt_sk_font_known(const uint8_t *file, size_t len);
 NT_API uint32_t nt_sk_font_add(const uint8_t *file, size_t len, const uint8_t *plain, size_t plain_len);
+NT_API void nt_sk_font_drop(uint32_t font);
+NT_API int32_t nt_sk_font_exists(uint32_t font);
+/* Grows whenever fonts went away. */
+NT_API uint32_t nt_sk_fonts_gone(void);
 /* The installed font with this full name or PostScript name. Always 0 on Linux. */
 NT_API uint32_t nt_sk_font_local(const uint8_t *name, size_t len);
 /* A web font as an element asks for it: `nt.text.Instance`, with NT_SK_* in `flags`. */
@@ -46,8 +53,13 @@ typedef struct { uint32_t tag; float value; } nt_sk_setting;
 NT_API uint32_t nt_sk_font_vary(uint32_t font, float weight, float stretch, float slope, float optical, uint32_t flags, const nt_sk_setting *settings, size_t n);
 /* An installed font for text of a size, with the page's settings. NT_SK_OPTICAL is `font-optical-sizing: auto`. */
 NT_API uint32_t nt_sk_font_tune(uint32_t font, float size, uint32_t flags, const nt_sk_setting *settings, size_t n);
+/* A font with one of its color palettes, and other colors in some of its places: `slots` with 0xAARRGGBB in
+ * `colors`. A font without colors stays as it is. */
+NT_API uint32_t nt_sk_font_palette(uint32_t font, uint32_t palette, const uint32_t *slots, const uint32_t *colors, size_t n);
 NT_API uint32_t nt_sk_font_glyph(uint32_t font, uint32_t codepoint); /* 0 when absent */
 NT_API float nt_sk_font_reach(uint32_t font); /* of any glyph from its origin, in font sizes, at least 3 */
+/* Whether the font draws letters in colors of its own, by its tables. */
+NT_API int32_t nt_sk_font_has_color(uint32_t font);
 NT_API void nt_sk_font_metrics(uint32_t font, float size, nt_sk_metrics *out);
 /* Unrounded. `out` holds one entry per glyph. */
 NT_API void nt_sk_font_advances(uint32_t font, float size, const uint16_t *glyphs, size_t n, float *out);
@@ -60,15 +72,22 @@ NT_API size_t nt_sk_font_table(uint32_t font, uint32_t tag, uint8_t *out, size_t
 /* Keeps a copy of a PNG, JPEG, WebP, GIF, BMP or ICO file under a number that the caller picks, in
  * place of what had that number before. Returns 0 when it is none of them. `orientation` is EXIF's,
  * 1..8. Pixels are made while a list is drawn, at about the size drawn, and up to 32 MB of them stay
- * for the next drawing. */
+ * for the next drawing, until nt_sk_rest. */
 NT_API int32_t nt_sk_image_put(uint32_t image, const uint8_t *bytes, size_t len, uint32_t orientation);
 NT_API void nt_sk_image_drop(uint32_t image);
 /* Pages that share the process keep their images apart by the upper 16 bits of the number. Open gives
  * a number that no open page has, or 0 when all are taken, and close drops the images of a page. */
 NT_API uint32_t nt_sk_page_open(void);
 NT_API void nt_sk_page_close(uint32_t page);
-/* Bytes of the pixels that stay. */
+/* Bytes of the pixels that stay, with copies of canvases that were drawn as images. */
 NT_API size_t nt_sk_image_kept(void);
+/* Drops pixels that no drawing asked for in the last `quiet_ns`. They are made again when needed. With
+ * `idle`, also gives the system what malloc holds and doesn't use, unless something was drawn since. That
+ * takes some milliseconds, so it is for a moment when nobody waits. After a 1, call nt_sk_rest_thread on
+ * the threads that draw, then nt_sk_rest_end. */
+NT_API int32_t nt_sk_rest(uint64_t quiet_ns, int32_t idle);
+NT_API void nt_sk_rest_thread(void);
+NT_API void nt_sk_rest_end(void);
 
 /* Finds out what the parts of a display list, as described in engine/paint/ops.blood, have in common, so that
  * drawing many takes less time. All parts have to lie in `area`. 0 is no drawing: the list is malformed, or
@@ -82,9 +101,10 @@ NT_API int32_t nt_sk_replay(const uint8_t *list, size_t len, const nt_sk_tile *t
 NT_API void nt_sk_decode(const uint8_t *list, size_t len, const nt_sk_tile *tile);
 
 /* The bitmap of a canvas element, under a number that a page's display list can draw as an image. It is
- * unlike those of images. `opaque` starts it black instead of clear. Returns 0 when Chromium does not
- * allow the size. */
-NT_API uint32_t nt_sk_canvas_open(uint32_t w, uint32_t h, int32_t opaque);
+ * unlike those of images. Bit 0 of `format` starts it black instead of clear, bits 1 and 2 are the color
+ * space (sRGB, Display P3, and the two without a curve), and bit 3 gives it half floats. Returns 0 when
+ * Chromium does not allow the size. */
+NT_API uint32_t nt_sk_canvas_open(uint32_t w, uint32_t h, uint32_t format);
 /* Another bitmap with the same pixels, which are shared until one of the two changes. */
 NT_API uint32_t nt_sk_canvas_copy(uint32_t canvas);
 NT_API void nt_sk_canvas_close(uint32_t canvas);
@@ -92,8 +112,9 @@ NT_API void nt_sk_canvas_close(uint32_t canvas);
  * compares display lists then sees the change. The state of the context stays for the next list. For a
  * malformed list it does nothing and returns 0. */
 NT_API uint32_t nt_sk_canvas_draw(uint32_t canvas, const uint8_t *list, size_t len);
-/* R G B A, not premultiplied. What lies outside the canvas is transparent black. `len` is w * h * 4. */
-NT_API int32_t nt_sk_canvas_read(uint32_t canvas, int32_t x, int32_t y, uint32_t w, uint32_t h, uint8_t *out, size_t len);
+/* R G B A, not premultiplied. What lies outside the canvas is transparent black. `len` is w * h * 4,
+ * or twice that for a `format` of half floats. */
+NT_API int32_t nt_sk_canvas_read(uint32_t canvas, int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t format, uint8_t *out, size_t len);
 /* `kind` 0 PNG, 1 JPEG. This Skia has no WebP encoder. A quality outside of 0..1 asks for the default. Returns the size, and
  * writes what fits. */
 NT_API size_t nt_sk_canvas_encode(uint32_t canvas, uint32_t kind, float quality, uint8_t *out, size_t cap);

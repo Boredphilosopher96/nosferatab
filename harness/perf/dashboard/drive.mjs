@@ -13,7 +13,7 @@ import { tool } from '../browsers.mjs';
 
 const { values: o } = parseArgs({ options: {
   browser: { type: 'string' }, rows: { type: 'string', default: '100000' }, runs: { type: 'string', default: '1' },
-  only: { type: 'string' }, 'no-chrome': { type: 'boolean', default: false }, 'no-worker': { type: 'boolean', default: false },
+  only: { type: 'string' }, steps: { type: 'string', default: 'main' }, 'no-chrome': { type: 'boolean', default: false }, 'no-worker': { type: 'boolean', default: false },
   motion: { type: 'boolean', default: false }, soak: { type: 'string', default: '0' }, out: { type: 'string', default: path.join(OUT, 'dashboard') },
 } });
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -46,7 +46,7 @@ const count = (p, wanted) => p.waitForFunction(([f, all]) => {
   return new Function(`return ${f}`)()(n, all);
 }, [String(wanted), Number(o.rows)]);
 
-const STEPS = [
+const MAIN = [
   ['load', async (p) => { await p.goto(address); }],
   ['hover the traffic chart', async (p) => { await p.mouse.move(...await middle(chart(p, 'Traffic by day'), 0.4)); }],
   ['move along the chart, 20 points', async (p) => { for (let i = 0; i < 20; i++) { await p.mouse.move(...await middle(chart(p, 'Traffic by day'), 0.2 + i * 0.03)); await frame(p); } }],
@@ -64,13 +64,63 @@ const STEPS = [
   ['scroll to the last charts', async (p) => { await p.evaluate(() => scrollTo(0, 1e6)); await p.waitForFunction(() => !document.querySelector('.wait')); }],
   ['open live view', async (p) => { await p.evaluate(() => scrollTo(0, 0)); await button(p, 'Realtime').click(); }],
   ['20 live updates', async (p) => { for (let i = 1; i <= 20; i++) { await button(p, 'Next second').click(); await p.getByText(`Second ${i}`, { exact: true }).waitFor(); await frame(p); } }],
-  ['open AG Grid', async (p) => { await button(p, 'Explorer').click(); await p.locator('.ag-row').first().waitFor(); }],
+  // The grid gives its scroll bar a height at once or 100 ms later, whichever of a frame and a timer comes first.
+  ['open AG Grid', async (p) => { await button(p, 'Explorer').click(); await p.locator('.ag-row').first().waitFor(); await p.waitForFunction(() => document.querySelector('.ag-body-horizontal-scroll').offsetHeight); }],
   ['scroll AG Grid, 20 turns', async (p) => { await wheel(p, p.locator('.ag-body-viewport'), 20, 400); }],
   ['sort AG Grid', async (p) => { await p.locator('.ag-header-cell[col-id="users"] .ag-header-cell-label').click(); }],
   ['open 30 segments', async (p) => { await button(p, 'Segments').click(); }],
   ['filter 30 segments', async (p) => { await button(p, 'mobile').click(); }],
   ['back to the overview', async (p) => { await button(p, 'all').click(); await settled(p); await button(p, 'Overview').click(); }],
 ];
+
+// Holds the mouse down on one place and lets go at another, `n` moves later.
+const drag = async (p, [x, y], [toX, toY], n = 12) => {
+  await p.mouse.move(x, y); await p.mouse.down();
+  for (let i = 1; i <= n; i++) { await p.mouse.move(x + ((toX - x) * i) / n, y + ((toY - y) * i) / n); await frame(p); }
+};
+const header = (p, name) => p.getByRole('columnheader', { name }).locator('.grip');
+const sizer = (p, name) => p.getByRole('separator', { name: `Size ${name}` });
+const sheet = (p) => p.getByRole('table', { name: 'Pages by revenue' });
+const by = async (at, dx, dy = 0) => { const [x, y] = await middle(at); return [[x, y], [x + dx, y + dy]]; };
+
+const ANALYSIS = [
+  ['load', async (p) => { await p.goto(address); }],
+  ['open the analysis', async (p) => { await button(p, 'Analysis').click(); await p.locator('.recharts-brush').waitFor(); }],
+  ['point at the trend', async (p) => { await p.mouse.move(...await middle(chart(p, 'Trend by device'), 0.45, 0.4)); await p.locator('.recharts-tooltip-wrapper').first().waitFor(); }],
+  ['move along the trend, 20 points', async (p) => { for (let i = 0; i < 20; i++) { await p.mouse.move(...await middle(chart(p, 'Trend by device'), 0.2 + i * 0.03, 0.4)); await frame(p); } }],
+  ['point at a bar', async (p) => { await p.mouse.move(...await middle(chart(p, 'Countries'), 0.35, 0.3)); }],
+  ['show less of the trend with its brush', async (p) => { await drag(p, ...await by(p.locator('.recharts-brush-traveller').first(), 150)); await p.mouse.up(); await p.mouse.move(5, 5); }],
+  ['open the calendar', async (p) => { await button(p, 'Jan 1 – Mar 31').click(); }],
+  ['pick the first day', async (p) => { await p.locator('[data-day="2026-01-12"] button').click(); }],
+  ['pick the last day', async (p) => { await p.locator('[data-day="2026-02-20"] button').click(); }],
+  ['next month', async (p) => { await p.locator('.rdp-button_next').click(); }],
+  ['apply the dates', async (p) => { await button(p, 'Apply').click(); }],
+  ['open the countries', async (p) => { await p.locator('.tools').getByRole('button', { name: 'Country' }).click(); }],
+  ['find a country', async (p) => { await p.getByLabel('Find a country').click(); await p.keyboard.type('an'); }],
+  ['choose two', async (p) => { for (let i = 0; i < 2; i++) await p.locator('.pop li input').nth(i).click(); }],
+  ['close with Escape', async (p) => { await p.keyboard.press('Escape'); }],
+  ['open the measures', async (p) => { await p.getByRole('combobox', { name: 'Measure' }).click(); }],
+  ['choose revenue with the keys', async (p) => { for (const k of ['ArrowDown', 'ArrowDown', 'Enter']) await p.keyboard.press(k); }],
+  ['drag the slider', async (p) => { await drag(p, ...await by(p.getByRole('slider', { name: 'Fewest sessions' }), 30)); await p.mouse.up(); }],
+  ['side by side instead of stacked', async (p) => { await p.getByRole('switch').click(); }],
+  ['point at the question mark', async (p) => { await p.getByRole('button', { name: 'About' }).hover(); await p.getByRole('tooltip').first().waitFor({ state: 'attached' }); }],
+  ['make a column wider', async (p) => { await p.mouse.move(5, 5); await drag(p, ...await by(sizer(p, 'Page'), 120)); await p.mouse.up(); }],
+  ['drag a column, not yet dropped', async (p) => { await drag(p, ...await by(header(p, 'Users'), -260)); }],
+  ['drop it', async (p) => { await p.mouse.up(); await p.waitForTimeout(400); }],
+  ['hide two columns', async (p) => { await button(p, 'Columns ▾').click(); for (const c of ['Views', 'Source']) await p.getByRole('menuitemcheckbox', { name: c }).click(); }],
+  ['close the menu', async (p) => { await p.keyboard.press('Escape'); await p.waitForTimeout(50); }],
+  ['scroll down and sideways', async (p) => { await sheet(p).evaluate((e) => { e.scrollTo(180, 1500); }); }],
+  ['open a row', async (p) => { await sheet(p).getByRole('row').nth(5).getByRole('cell').nth(1).dblclick(); await p.getByRole('dialog').waitFor(); }],
+  ['its facts', async (p) => { await p.getByRole('tab', { name: 'Facts' }).click(); }],
+  ['close it', async (p) => { await button(p, 'Close').click(); }],
+  ['dark', async (p) => { await button(p, 'Dark').click(); }],
+  ['a smaller window', async (p) => { await p.setViewportSize({ width: 1000, height: 1000 }); }],
+  ['as printed', async (p) => { await p.setViewportSize({ width: 1440, height: 1000 }); await p.emulateMedia({ media: 'print' }); }],
+  ['on the screen again', async (p) => { await p.emulateMedia({ media: 'screen' }); }],
+  ['live for 5 seconds', async (p) => { await button(p, 'Realtime').click(); for (let i = 1; i <= 5; i++) { await button(p, 'Next second').click(); await p.getByText(`Second ${i}`, { exact: true }).waitFor(); await p.waitForTimeout(200); } }],
+];
+const STEPS = { main: MAIN, analysis: ANALYSIS }[o.steps];
+if (!STEPS) throw new Error(`--steps is main or analysis, not ${o.steps}`);
 
 const look = () => {
   const boxes = [];
@@ -95,6 +145,8 @@ async function drive(name, exe) {
   try {
     const page = await (await browser.newContext({ viewport: { width: 1440, height: 1000 } })).newPage();
     page.setDefaultTimeout(8000);
+    // nosferatab always says that it runs on a Mac, and AG Grid has scroll bars of its own there.
+    await page.addInitScript(() => Object.defineProperty(Navigator.prototype, 'platform', { get: () => 'MacIntel', configurable: true }));
     page.on('pageerror', (e) => errors.push(String(e.stack ?? e).slice(0, 400)));
     for (const [title, act] of STEPS) {
       const n = String(rows.length + 1).padStart(2, '0'), before = usage(), t0 = performance.now(), row = { title };

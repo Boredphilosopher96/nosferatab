@@ -17,32 +17,67 @@ pub struct Matcher {
     /// Set when a selector was given up as too costly, and so counted as no match. Only sheets made
     /// to hang a browser come here. Report it, since the page may then look different in Chromium.
     pub gave_up: bool
+    /// The shadow root whose sheet asks, and its host. See [[Matcher.enter]].
+    priv tree: nt.base.NodeId
+    priv host: nt.base.NodeId
+    /// The element asked about, while the slot or the host stands in for it. See [[cross]].
+    priv crossed: nt.base.NodeId
     priv anchor: nt.base.NodeId
+    /// The part of a control that the rule is for.
+    priv part: nt.base.Atom
     priv depth: u32
     priv fuel: u32
+    /// What [[fuel]] was at the start of the question, and what costly questions may still use together.
+    priv given: u32
+    priv spare: u32
     /// 16 entries, or none yet.
     priv nth: Vec<NthEntry>
     /// 256 entries, or none yet.
     priv memo: Vec<Memo>
+    priv radios: RadioGroups
+    /// The element that a scoped rule was last asked about, after its ancestors from the top.
+    priv line: Vec<nt.base.NodeId>
+    priv line_tree: nt.base.NodeId
+    /// One for each `@scope` rule asked about, and where each is by sheet and rule.
+    priv scopes: Vec<Scope>
+    priv scope_at: Map<u64, u32>
 }
+
+/// The roots of an `@scope` rule for every element of [[Matcher.line]]: an element has those of its
+/// parent, less those that it is a limit of or that the scope around them ends for, and itself if it
+/// starts the scope. Asked about in document order, elements share the work for their ancestors.
+priv struct Scope {
+    levels: Vec<ScopeLevel>
+    /// Places in the line, the outermost first.
+    roots: Vec<u32>
+}
+
+/// The roots for one element, `from..to` in [[Scope.roots]]. No later level begins before `to`, unless it
+/// has the same roots.
+@derive(Copy)
+priv struct ScopeLevel { node: nt.base.NodeId, from: u32, to: u32 }
 
 /// How deep [[match_from]] may recurse, and how often it may run for one question. `&` lets a short
 /// sheet name a selector of exponential size.
 priv const MAX_MATCH_DEPTH: u32 = 1024
 priv const MAX_FUEL: u32 = 1 << 22
+/// What every question may use, and how much more the questions to one matcher may use together. So a
+/// page can't hang the browser with many elements that each ask for just less than too much.
+priv const FREE_FUEL: u32 = 1 << 12
+priv const SPARE_FUEL: u32 = 1 << 23
 
 /// The position of the last element asked about, by parent and question. The next question is
 /// mostly about its next sibling.
 @derive(Copy)
-priv struct NthEntry { parent: nt.base.NodeId, node: nt.base.NodeId, scope: nt.base.NodeId, question: u64, index: u32 }
+priv struct NthEntry { tree: nt.base.NodeId, parent: nt.base.NodeId, node: nt.base.NodeId, scope: nt.base.NodeId, question: u64, index: u32 }
 
 @derive(Copy, Eq)
-priv enum About { Nothing, Has, Parent, ScopeRoot }
+priv enum About { Nothing, Has, Parent }
 
-/// An answer about one node: `:has()` for selector `id`, `&` for the list that starts at `id`, or
-/// whether the node is a root of the `@scope` rule `id`. `scope` is what it depends on besides.
+/// An answer about one node: `:has()` for selector `id`, or `&` for the list that starts at `id`. `scope`
+/// is what it depends on besides.
 @derive(Copy)
-priv struct Memo { about: About, found: bool, sheet: u32, id: u32, node: nt.base.NodeId, scope: nt.base.NodeId }
+priv struct Memo { tree: nt.base.NodeId, about: About, found: bool, sheet: u32, id: u32, node: nt.base.NodeId, scope: nt.base.NodeId }
 
 /// Why a match failed says how much further a combinator to the right needs to look.
 @derive(Copy, Eq)
@@ -51,10 +86,31 @@ priv enum Outcome { Matches, FailsHere, FailsSiblings, FailsEverywhere }
 pub fn Matcher.new(doc: view nt.dom.Doc, names: view nt.base.Atoms, states: view States, quirks: bool) -> Matcher {
     let none = nt.base.NodeId.none()
     Matcher {
-        doc, names, states, quirks, scope: none, owner: none, gave_up: false, anchor: none, depth: 0, fuel: 0
-        nth: [], memo: []
+        doc, names, states, quirks, scope: none, owner: none, gave_up: false, tree: none, host: none, crossed: none, anchor: none, part: nt.base.Atom.none(), depth: 0, fuel: 0, given: 0, spare: SPARE_FUEL
+        nth: [], memo: [], radios: RadioGroups.new(doc, names.key()), line: [], line_tree: none, scopes: [], scope_at: Map.new()
     }
 }
+
+/// Begins a question.
+@inline priv fn refuel(mut m: Matcher) {
+    let used = m.given - m.fuel
+    if used > FREE_FUEL { m.spare -= std.num.min(m.spare, used - FREE_FUEL) }
+    m.given = std.num.min(FREE_FUEL + m.spare, MAX_FUEL)
+    m.fuel = m.given
+}
+
+/// Says whose sheets ask from now on: those of the shadow root `tree`, or with none those of the
+/// document. Only the former know their host, as `:host`.
+pub fn Matcher.enter(mut m: Matcher, tree: nt.base.NodeId) {
+    m.tree = tree
+    m.host = if tree.is_none() { tree } else { m.doc.host(tree) }
+}
+
+/// What the last [[Matcher.enter]] named.
+@inline pub fn Matcher.tree_of_sheets(m: Matcher) -> nt.base.NodeId { m.tree }
+
+/// Whether the last [[Matcher.enter]] named a shadow root.
+@inline pub fn Matcher.is_inside(m: Matcher) -> bool { !m.tree.is_none() }
 
 priv fn memo_slot(about: About, id: u32, n: nt.base.NodeId) -> u64 {
     let h = (id.wrapping_mul(0x9e3779b1) ^ n.raw).wrapping_mul(0x85ebca6b) ^ (if about == .Has { 1u32 } else { 0 })
@@ -64,15 +120,15 @@ priv fn memo_slot(about: About, id: u32, n: nt.base.NodeId) -> u64 {
 priv fn recall(m: Matcher, about: About, sheet: u32, id: u32, n: nt.base.NodeId, within: nt.base.NodeId) -> Option<bool> {
     if m.memo.len() == 0 { return .None }
     let e = m.memo[memo_slot(about, id, n)]
-    if e.about == about && e.id == id && e.node == n && e.sheet == sheet && e.scope == within { .Some(e.found) } else { .None }
+    if e.about == about && e.id == id && e.node == n && e.sheet == sheet && e.scope == within && e.tree == m.tree { .Some(e.found) } else { .None }
 }
 
 /// Keeps an answer, unless it may be wrong because the matcher gave up on the way.
 priv fn remember(mut m: Matcher, about: About, sheet: u32, id: u32, n: nt.base.NodeId, within: nt.base.NodeId, found: bool) {
     if m.fuel == 0 { return }
     let none = nt.base.NodeId.none()
-    if m.memo.len() == 0 { m.memo = Vec.filled(256, Memo { about: .Nothing, found: false, sheet: 0, id: 0, node: none, scope: none }) }
-    m.memo[memo_slot(about, id, n)] = Memo { about, found, sheet, id, node: n, scope: within }
+    if m.memo.len() == 0 { m.memo = Vec.filled(256, Memo { tree: none, about: .Nothing, found: false, sheet: 0, id: 0, node: none, scope: none }) }
+    m.memo[memo_slot(about, id, n)] = Memo { tree: m.tree, about, found, sheet, id, node: n, scope: within }
 }
 
 pub fn Matcher.has_focus(m: Matcher, n: nt.base.NodeId) -> bool { n == m.states.focus }
@@ -81,22 +137,25 @@ pub fn Matcher.has_focus(m: Matcher, n: nt.base.NodeId) -> bool { n == m.states.
 /// pseudo-element that it names. `sheet` is any number that tells `set` from the other sets this
 /// matcher sees.
 pub fn Matcher.matches(mut m: Matcher, set: SelectorSet, sheet: u32, i: u32, n: nt.base.NodeId) -> bool {
-    m.fuel = MAX_FUEL
+    refuel(mut m)
     match_one(mut m, set, sheet, i, n)
 }
 
 priv fn match_one(mut m: Matcher, set: SelectorSet, sheet: u32, i: u32, n: nt.base.NodeId) -> bool {
-    let from = set.complexes[i.to_u64()].from.to_u64()
-    if set.complexes[i.to_u64()].to.to_u64() == from + 1 {
-        if is_simple(m, set.simples[from], n) is .Some(known) { return known }
-        if set.simples[from].kind == .Attr { return match_attr(m, set, set.simples[from], n) }
+    let x = set.complexes[i.to_u64()]
+    if x.pseudo != .None { m.part = if x.pseudo == .FileSelectorButton { nt.base.names.WEBKIT_FILE_UPLOAD_BUTTON } else if x.pseudo == .Picker { nt.base.names.INTERNAL_SELECT_PICKER } else { x.pseudo_arg } }
+    let from = x.from.to_u64()
+    // The host has no features for the sheets of its shadow tree.
+    if x.to.to_u64() == from + 1 {
+        if is_simple(m, set.simples[from], n) is .Some(known) { return known && n != m.host }
+        if set.simples[from].kind == .Attr { return match_attr(m, set, set.simples[from], n) && n != m.host }
     }
     match_from(mut m, set, sheet, from, n) == .Matches
 }
 
 /// Whether `n` matches any selector of a list, apart from those with a pseudo-element.
 pub fn Matcher.matches_any(mut m: Matcher, set: SelectorSet, sheet: u32, l: List, n: nt.base.NodeId) -> bool {
-    m.fuel = MAX_FUEL
+    refuel(mut m)
     match_list(mut m, set, sheet, l, n)
 }
 
@@ -112,6 +171,11 @@ priv fn is_element(m: Matcher, n: nt.base.NodeId) -> bool { !n.is_none() && m.do
 priv fn parent_element(m: Matcher, n: nt.base.NodeId) -> nt.base.NodeId {
     let p = m.doc.node(n).parent
     if is_element(m, p) { p } else { nt.base.NodeId.none() }
+}
+
+/// What combinators see above the outermost elements: the host, for the sheets of its shadow tree.
+priv fn host_above(m: Matcher, n: nt.base.NodeId) -> nt.base.NodeId {
+    if m.doc.node(n).parent == m.tree { m.host } else { nt.base.NodeId.none() }
 }
 
 priv fn prev_element(m: Matcher, n: nt.base.NodeId) -> nt.base.NodeId {
@@ -150,28 +214,44 @@ priv fn match_compounds(mut m: Matcher, set: SelectorSet, sheet: u32, i: u64, n:
     let at = i
     let here = n
     let on_part = false
+    let crossed = false
     // A step to the parent or to the sibling before needs no call, since it leaves nothing to try again.
     while true {
+        if here == m.host {
+            let (fit, last) = match_host(mut m, set, sheet, at, here)
+            if fit != .Yes { return .FailsHere }
+            // Nothing is around the host for the selectors of its tree.
+            return if set.simples[last].comb == .None { .Matches } else { .FailsEverywhere }
+        }
         let s = set.simples[at]
+        let ok = false
         // With a default namespace, a compound without a type ends with one for the element.
-        let ok = if on_part && s.kind != .Universal { match_part(set, s) } else { is_simple(m, s, here) ?? match_simple(mut m, set, sheet, s, here) }
+        if on_part && s.kind != .Universal { ok = if crossed { match_crossed(mut m, set, sheet, s) } else { match_part(m, set, s, n) } }
+        else { ok = is_simple(m, s, here) ?? match_simple(mut m, set, sheet, s, here) }
         if !ok { return .FailsHere }
-        if s.kind == .PseudoElement { on_part = true }
+        if s.kind == .PseudoElement {
+            on_part = true
+            crossed = s.pseudo is .Slotted | .Part
+        }
         at += 1
         if s.flags & LAST == 0 { continue }
         match s.comb {
             .None => return .Matches
             .Descendant => {
+                let last = here
                 let p = parent_element(m, here)
                 while !p.is_none() {
                     let r = match_from(mut m, set, sheet, at, p)
                     if r == .Matches || r == .FailsEverywhere { return r }
+                    last = p
                     p = parent_element(m, p)
                 }
-                return .FailsEverywhere
+                here = host_above(m, last)
+                if here.is_none() { return .FailsEverywhere }
             }
             .Child => {
-                here = parent_element(m, here)
+                let p = parent_element(m, here)
+                here = if p.is_none() { host_above(m, here) } else { p }
                 if here.is_none() { return .FailsEverywhere }
             }
             .NextSibling => {
@@ -206,20 +286,27 @@ priv fn match_compounds(mut m: Matcher, set: SelectorSet, sheet: u32, i: u64, n:
 }
 
 /// Matches what follows a pseudo-element, as in `::-webkit-scrollbar-thumb:hover`. It is about the
-/// pseudo-element and not about the element it belongs to. Nothing tracks the state of
-/// pseudo-elements yet, so they are all enabled, and never hovered, pressed or focused. They have no
+/// pseudo-element `m.part` and not about the element it belongs to. Only parts of controls can be hovered
+/// or pressed, and only the fields of a date can have focus. All are enabled. They have no
 /// pseudo-elements of their own either, so `li::before::marker` must not match the marker of the `li`.
-priv fn match_part(set: SelectorSet, s: Simple) -> bool {
+priv fn match_part(m: Matcher, set: SelectorSet, s: Simple, n: nt.base.NodeId) -> bool {
     if s.kind != .PseudoClass { return false }
     match s.pseudo {
+        .Hover => m.states.is_part_hovered(n, m.part) || is_in_picker(m, n, m.states.hover)
+        .Active => m.states.is_part_active(n, m.part) || is_in_picker(m, n, m.states.active)
+        .PopoverOpen => m.part == nt.base.names.INTERNAL_SELECT_PICKER && m.states.get(n) & PICKER_OPEN != 0
         .Enabled => true
+        .Focus | .FocusWithin => m.states.is_part_focused(n, m.part)
+        .FocusVisible => m.states.is_part_focused(n, m.part) && m.states.focus_visible
+        // Style resolution checks the look of the control, which no selector can see.
+        .Internal => s.name == nt.base.names.INTERNAL_SHADOW_HOST_HAS_NON_AUTO_APPEARANCE
         .Is | .Where | .Not => {
             let any = false
             for i in s.a..s.b {
                 let x = set.complexes[i.to_u64()]
                 let all = true
                 for j in x.from..x.to {
-                    if !match_part(set, set.simples[j.to_u64()]) { all = false }
+                    if !match_part(m, set, set.simples[j.to_u64()], n) { all = false }
                 }
                 if all { any = true }
             }
@@ -227,6 +314,11 @@ priv fn match_part(set: SelectorSet, s: Simple) -> bool {
         }
         _ => false
     }
+}
+
+/// Whether the rule is for the picker of `select` and `n` is an element in it.
+priv fn is_in_picker(m: Matcher, select: nt.base.NodeId, n: nt.base.NodeId) -> bool {
+    m.part == nt.base.names.INTERNAL_SELECT_PICKER && !n.is_none() && n != select && m.states.get(select) & PICKER_OPEN != 0 && m.doc.is_within(n, select)
 }
 
 priv fn same_text(m: Matcher, a: nt.base.Atom, b: nt.base.Atom) -> bool {
@@ -262,7 +354,7 @@ priv fn match_simple(mut m: Matcher, set: SelectorSet, sheet: u32, s: Simple, n:
             false
         }
         .Attr => match_attr(m, set, s, n)
-        .PseudoElement => true
+        .PseudoElement => !m.crossed.is_none() || !(s.pseudo is .Slotted | .Part)
         .Parent => {
             if s.a == s.b { return is_scope(m, n) }
             if recall(m, .Parent, sheet, s.a, n, m.scope) is .Some(known) { return known }
@@ -275,8 +367,184 @@ priv fn match_simple(mut m: Matcher, set: SelectorSet, sheet: u32, s: Simple, n:
     }
 }
 
+/// A shadow host has no features for the selectors of its own tree. Only `:host` and its like can match it,
+/// and what can't is neither true nor false, so that `:not()` can't turn it around.
+/// https://drafts.csswg.org/selectors-4/#featureless and kFeaturelessFail in Blink.
+@derive(Copy, Eq)
+priv enum HostFit { No, Yes, Never }
+
+/// Matches the compound that starts at `i` with the host of the tree. Also answers where it ends.
+priv fn match_host(mut m: Matcher, set: SelectorSet, sheet: u32, i: u64, n: nt.base.NodeId) -> (HostFit, u64) {
+    let is_named = false
+    let last = i
+    while true {
+        let s = set.simples[last]
+        if s.kind == .PseudoClass && s.pseudo is .Host | .HostContext { is_named = true }
+        if s.flags & LAST != 0 { break }
+        last += 1
+    }
+    let out: HostFit = .Never
+    let on_part = false
+    let crossed = false
+    for at in i..=last {
+        let s = set.simples[at]
+        if s.kind == .PseudoElement {
+            if !m.crossed.is_none() && s.pseudo is .Slotted | .Part { crossed = true } else {
+                if s.pseudo is .Slotted | .Part { return (.Never, last) }
+                crossed = false
+            }
+            on_part = true
+            continue
+        }
+        if on_part && out == .Never { return (.Never, last) }
+        let one: HostFit = if !on_part { match_on_host(mut m, set, sheet, s, n, is_named) }
+            else if s.kind == .Universal || (if crossed { match_crossed(mut m, set, sheet, s) } else { match_part(m, set, s, n) }) { .Yes } else { .No }
+        if one == .Never { return (.Never, last) }
+        out = if one == .No || out == .No { .No } else { .Yes }
+    }
+    (out, last)
+}
+
+priv fn match_on_host(mut m: Matcher, set: SelectorSet, sheet: u32, s: Simple, n: nt.base.NodeId, is_named: bool) -> HostFit {
+    let l = List { from: s.a, to: s.b }
+    let found = false
+    match s.kind {
+        .Anchor => { found = n == m.anchor }
+        .Parent => {
+            if l.is_empty() { return if n == m.scope { .Yes } else { .Never } }
+            return list_on_host(mut m, set, sheet, l, n)
+        }
+        .PseudoClass => {
+            match s.pseudo {
+                .Is | .Where | .WebkitAny => return list_on_host(mut m, set, sheet, l, n)
+                .Not => return match list_on_host(mut m, set, sheet, l, n) { .Yes => .No, .No => .Yes, .Never => .Never }
+                .Scope => return if n == m.scope { .Yes } else { .Never }
+                .Has => {
+                    if !is_named { return .Never }
+                    found = match_pseudo(mut m, set, sheet, s, n)
+                }
+                .Host => { found = l.is_empty() || match_outside(mut m, set, sheet, l, n) }
+                .HostContext => {
+                    let at = n
+                    while !at.is_none() && !found {
+                        found = m.doc.kind(at) == .Element && match_outside(mut m, set, sheet, l, at)
+                        at = m.doc.parent_or_host(at)
+                    }
+                }
+                _ => return .Never
+            }
+        }
+        _ => return .Never
+    }
+    if found { .Yes } else { .No }
+}
+
+priv fn list_on_host(mut m: Matcher, set: SelectorSet, sheet: u32, l: List, n: nt.base.NodeId) -> HostFit {
+    let out: HostFit = .No
+    for i in l.from..l.to {
+        let x = set.complexes[i.to_u64()]
+        if x.pseudo != .None { continue }
+        let (one, last) = match_host(mut m, set, sheet, x.from.to_u64(), n)
+        if one == .Yes && set.simples[last].comb == .None { return .Yes }
+        if one == .Never { out = .Never }
+    }
+    out
+}
+
+/// What follows `::slotted()` or `::part()` is about the element that it leads to.
+priv fn match_crossed(mut m: Matcher, set: SelectorSet, sheet: u32, s: Simple) -> bool {
+    let n = m.crossed
+    m.crossed = nt.base.NodeId.none()
+    let found = match_simple(mut m, set, sheet, s, n)
+    m.crossed = n
+    found
+}
+
+/// Matches as the sheets around the shadow tree would, for the arguments of `:host()` and `::slotted()`.
+priv fn match_outside(mut m: Matcher, set: SelectorSet, sheet: u32, l: List, n: nt.base.NodeId) -> bool {
+    let tree = m.tree
+    m.enter(nt.base.NodeId.none())
+    let found = match_list(mut m, set, sheet, l, n)
+    m.enter(tree)
+    found
+}
+
+/// For `x::slotted(y)` and `x::part(y)`: whether `n` is `y`, and then the slot or the host that must
+/// be `x`. None when it is not. Other selectors keep their subject.
+priv fn cross(mut m: Matcher, set: SelectorSet, sheet: u32, i: u32, n: nt.base.NodeId) -> nt.base.NodeId {
+    let none = nt.base.NodeId.none()
+    let x = set.complexes[i.to_u64()]
+    if x.key.kind == .Slotted {
+        let at = x.from.to_u64()
+        while set.simples[at].pseudo != .Slotted || set.simples[at].kind != .PseudoElement { at += 1 }
+        let s = set.simples[at]
+        let slot = m.doc.assigned_slot(n)
+        while !slot.is_none() && root_of(m, slot) != m.tree { slot = m.doc.assigned_slot(slot) }
+        if slot.is_none() || !match_outside(mut m, set, sheet, List { from: s.a, to: s.b }, n) { return none }
+        return slot
+    }
+    if x.key.kind != .Part { return n }
+    // The names go outwards tree by tree, and each host says which of them it passes on.
+    let have = words(m.doc.attr(n, nt.base.names.PART) ?? "")
+    let host = m.doc.host(root_of(m, n))
+    // A shadow tree can name its own parts, but only as `:host::part()`.
+    if !host.is_none() && host == m.host { return if names_host(set, x, 0) && has_words(have, m.names.text(x.pseudo_arg)) { host } else { none } }
+    while !host.is_none() && !have.is_empty() {
+        let root = root_of(m, host)
+        if root == m.tree || m.tree.is_none() && m.doc.kind(root) == .Document {
+            return if has_words(have, m.names.text(x.pseudo_arg)) { host } else { none }
+        }
+        have = exported(have, m.doc.attr(host, nt.base.names.EXPORTPARTS) ?? "")
+        host = m.doc.host(root)
+    }
+    none
+}
+
+priv fn root_of(m: Matcher, n: nt.base.NodeId) -> nt.base.NodeId {
+    let at = n
+    while !m.doc.node(at).parent.is_none() { at = m.doc.node(at).parent }
+    at
+}
+
+priv fn has_words(have: [str], wanted: view str) -> bool {
+    for w in words(wanted) { if have.find_index({ h => h == w }).is_none() { return false } }
+    true
+}
+
+priv fn words(text: view str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let from = at
+        while at < text.len() && !is_space(text.byte(at)) { at += 1 }
+        if at > from { out.push(text[from..at].clone()) }
+        at += 1
+    }
+    out
+}
+
+/// What an `exportparts` attribute, such as `a, b: c`, makes of the names below it.
+priv fn exported(have: [str], attr: view str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    while from <= attr.len() {
+        let to = from
+        let colon: Option<u64> = .None
+        while to < attr.len() && attr.byte(to) != ',' {
+            if attr.byte(to) == ':' && colon.is_none() { colon = .Some(to) }
+            to += 1
+        }
+        let inner = attr[from..colon ?? to].trim()
+        let outer = if colon is .Some(c) { attr[c + 1..to].trim() } else { inner.clone() }
+        if have.find_index({ h => h == inner }).is_some() { out.push(move outer) }
+        from = to + 1
+    }
+    out
+}
+
 priv fn is_root(m: Matcher, n: nt.base.NodeId) -> bool { m.doc.node(n).parent == nt.dom.ROOT }
 priv fn is_scope(m: Matcher, n: nt.base.NodeId) -> bool {
+    if m.scope.is_none() && !m.tree.is_none() { return false }
     if m.scope.is_none() || m.scope == nt.dom.ROOT { is_root(m, n) } else { n == m.scope }
 }
 
@@ -295,7 +563,7 @@ priv fn find_attr(m: Matcher, s: Simple, n: nt.base.NodeId, html: bool) -> Optio
     if html { return m.doc.attr(n, s.name) }
     let all = m.doc.attrs(n)
     for i in 0..all.len() {
-        if all[i].name == s.name || same_text(m, all[i].name, s.name) { return .Some(all[i].value) }
+        if all[i].name == s.name || same_text(m, all[i].name, s.name) { return .Some(m.doc.value(all[i])) }
     }
     .None
 }
@@ -309,11 +577,11 @@ priv fn match_attr(m: Matcher, set: SelectorSet, s: Simple, n: nt.base.NodeId) -
 
 /// `[a|b]` and `[*|b]`.
 priv fn match_foreign_attr(m: Matcher, set: SelectorSet, s: Simple, n: nt.base.NodeId) -> bool {
-    let fold = m.doc.node(n).ns == .Html && !m.doc.is_xml(n)
+    let html = m.doc.node(n).ns == .Html && !m.doc.is_xml(n)
     for a in m.doc.attrs(n) {
         let (local, uri) = foreign_name(m, n, a.name)
         if s.a != ATTR_ANY && (uri.is_none() || uri.raw + NS_FOREIGN != s.a) { continue }
-        if (local == s.name || !m.doc.is_xml(n) && same_text(m, local, s.name)) && match_value(set, s, a.value, fold) { return true }
+        if (local == s.name || !m.doc.is_xml(n) && same_text(m, local, s.name)) && match_value(set, s, m.doc.value(a), html && uri.is_none()) { return true }
     }
     false
 }
@@ -394,7 +662,7 @@ priv fn match_pseudo(mut m: Matcher, set: SelectorSet, sheet: u32, s: Simple, n:
             let step = nth.step.to_i64()
             if step == 0 { d == 0 } else { d % step == 0 && d / step >= 0 }
         }
-        _ => match_state(m, s, n)
+        _ => match_state(mut m, s, n)
     }
 }
 
@@ -425,9 +693,9 @@ priv fn position_of(mut m: Matcher, set: SelectorSet, sheet: u32, n: nt.base.Nod
     let mixed = (question ^ question >> 20 ^ question >> 40).to_u32() ^ me.parent.raw.wrapping_mul(31)
     let slot = (mixed & 15).to_u64()
     let none = nt.base.NodeId.none()
-    if m.nth.len() == 0 { m.nth = Vec.filled(16, NthEntry { parent: none, node: none, scope: none, question: 0, index: 0 }) }
+    if m.nth.len() == 0 { m.nth = Vec.filled(16, NthEntry { tree: none, parent: none, node: none, scope: none, question: 0, index: 0 }) }
     let known = m.nth[slot]
-    let hit = known.question == question && known.parent == me.parent && known.scope == m.scope && !known.node.is_none() && (!typed || same_kind(m.doc, known.node, n))
+    let hit = known.question == question && known.parent == me.parent && known.scope == m.scope && known.tree == m.tree && !known.node.is_none() && (!typed || same_kind(m.doc, known.node, n))
     let count: u32 = 1
     let at = if from_end { me.next } else { me.prev }
     let found = false
@@ -459,7 +727,7 @@ priv fn position_of(mut m: Matcher, set: SelectorSet, sheet: u32, n: nt.base.Nod
         }
         at = if from_end { o.next } else { o.prev }
     }
-    m.nth[slot] = NthEntry { parent: me.parent, node: n, scope: m.scope, question, index: count }
+    m.nth[slot] = NthEntry { tree: m.tree, parent: me.parent, node: n, scope: m.scope, question, index: count }
     count
 }
 
@@ -493,7 +761,9 @@ priv fn search(mut m: Matcher, set: SelectorSet, sheet: u32, i: u32, anchor: nt.
         if c == .Descendant || c == .Child { deep = true }
     }
     let inside = set.simples[lead].comb == .Descendant || set.simples[lead].comb == .Child
-    let top = if inside { first_element(m, anchor) } else { next_element(m, anchor) }
+    // The host with its shadow tree has no siblings, and what is in it is that tree.
+    if anchor == m.host && !inside { return false }
+    let top = if inside { first_element(m, if anchor == m.host { m.tree } else { anchor }) } else { next_element(m, anchor) }
     while !top.is_none() {
         let at = top
         while !at.is_none() {
@@ -512,7 +782,7 @@ priv fn search(mut m: Matcher, set: SelectorSet, sheet: u32, i: u32, anchor: nt.
 /// is the number of steps from the scope's root down to `n`, which the cascade compares, or
 /// `u32.MAX` outside any scope. [[Matcher.scope]] plays no part: a sheet has its own scopes.
 pub fn Matcher.matches_rule(mut m: Matcher, s: Sheet, sheet: u32, rule: u32, i: u32, n: nt.base.NodeId) -> Option<u32> {
-    m.fuel = MAX_FUEL
+    refuel(mut m)
     let outer = m.scope
     m.scope = nt.base.NodeId.none()
     let r = match_rule(mut m, s, sheet, rule, i, n)
@@ -520,29 +790,78 @@ pub fn Matcher.matches_rule(mut m: Matcher, s: Sheet, sheet: u32, rule: u32, i: 
     r
 }
 
+/// The same for a selector that may end in `::slotted()` or `::part()`, whose rest is about another
+/// element.
+pub fn Matcher.matches_across(mut m: Matcher, s: Sheet, sheet: u32, rule: u32, i: u32, n: nt.base.NodeId) -> Option<u32> {
+    if !(s.selectors.complexes[i.to_u64()].key.kind is .Slotted | .Part) { return m.matches_rule(s, sheet, rule, i, n) }
+    m.fuel = MAX_FUEL
+    let subject = cross(mut m, s.selectors, sheet, i, n)
+    if subject.is_none() { return .None }
+    if subject != n { m.crossed = n }
+    let r = m.matches_rule(s, sheet, rule, i, subject)
+    m.crossed = nt.base.NodeId.none()
+    r
+}
+
 priv fn match_rule(mut m: Matcher, s: Sheet, sheet: u32, rule: u32, i: u32, n: nt.base.NodeId) -> Option<u32> {
     let scope = scope_around(s, rule)
     if scope == NO_RULE { return if match_one(mut m, s.selectors, sheet, i, n) { .Some(std.u32.MAX) } else { .None } }
-    // Without limits an answer about scopes holds for every element below.
-    let subject = nt.base.NodeId.none()
-    let at = scope
-    while at != NO_RULE {
-        if !s.rules[at.to_u64()].limits.is_empty() { subject = n }
-        at = scope_around(s, at)
-    }
-    let steps: u32 = 0
-    let root = n
-    while !root.is_none() {
-        if in_scope(mut m, s, sheet, scope, root, subject) {
-            m.scope = root
-            let ok = match_one(mut m, s.selectors, sheet, i, n)
-            m.scope = nt.base.NodeId.none()
-            if ok { return .Some(steps) }
-        }
-        root = parent_element(m, root)
-        steps += 1
+    stand_on(mut m, n)
+    let .Some(at) = roots_of(mut m, s, sheet, scope) else { return .None }
+    let last = m.line.len() - 1
+    let level = m.scopes[at].levels[last]
+    // The nearest root is the one that counts.
+    let k = level.to.to_u64()
+    while k > level.from.to_u64() {
+        k -= 1
+        if !spend(mut m) { return .None }
+        let root = m.scopes[at].roots[k]
+        m.scope = m.line[root.to_u64()]
+        let ok = match_one(mut m, s.selectors, sheet, i, n)
+        m.scope = nt.base.NodeId.none()
+        if ok { return .Some(last.to_u32() - root) }
     }
     .None
+}
+
+/// Uses one step for work that isn't a selector's. False when there is none left.
+priv fn spend(mut m: Matcher) -> bool {
+    if m.fuel == 0 {
+        m.gave_up = true
+        return false
+    }
+    m.fuel -= 1
+    true
+}
+
+/// Makes `n` the end of the line. The next element is mostly a child, or a sibling of an ancestor.
+priv fn stand_on(mut m: Matcher, n: nt.base.NodeId) {
+    if m.line_tree != m.tree {
+        // A host is within other elements for the document, and outermost for its own tree.
+        m.line.clear()
+        m.line_tree = m.tree
+    }
+    let len = m.line.len()
+    if len > 0 && m.line[len - 1] == n { return }
+    let parent = around(m, n)
+    while len > 0 && m.line[len - 1] != parent { len -= 1 }
+    m.line.truncate(len)
+    if len == 0 {
+        let at = parent
+        while !at.is_none() {
+            m.line.push(at)
+            at = around(m, at)
+        }
+        m.line.reverse()
+    }
+    m.line.push(n)
+}
+
+/// The element around `n` for the sheets at hand: in a shadow tree the host is the outermost.
+priv fn around(m: Matcher, n: nt.base.NodeId) -> nt.base.NodeId {
+    if n == m.host { return nt.base.NodeId.none() }
+    let p = parent_element(m, n)
+    if p.is_none() { host_above(m, n) } else { p }
 }
 
 priv fn scope_around(s: Sheet, rule: u32) -> u32 {
@@ -551,45 +870,83 @@ priv fn scope_around(s: Sheet, rule: u32) -> u32 {
     at
 }
 
-/// Whether `root` is a root of `@scope` rule `rule`, with `subject` above the limits of this scope and
-/// of those around it. No subject is given when there are no limits. Recursion is as deep as rules
-/// nest, which the parser limits.
-priv fn in_scope(mut m: Matcher, s: Sheet, sheet: u32, rule: u32, root: nt.base.NodeId, subject: nt.base.NodeId) -> bool {
-    if recall(m, .ScopeRoot, sheet, rule, root, subject) is .Some(known) { return known }
-    let saved = m.scope
+/// The place of the `@scope` rule `rule` in [[Matcher.scopes]], with its roots for the whole line. None
+/// when that costs too much. Recursion is as deep as rules nest, which the parser limits.
+priv fn roots_of(mut m: Matcher, s: Sheet, sheet: u32, rule: u32) -> Option<u64> {
+    let key = sheet.to_u64() << 32 | rule.to_u64()
+    let at = (m.scope_at.get(key) ?? m.scopes.len().to_u32()).to_u64()
+    if at == m.scopes.len() {
+        m.scope_at.insert(key, at.to_u32())
+        m.scopes.push(Scope { levels: [], roots: [] })
+    }
+    let len = m.line.len()
+    // Two lines that share an element share all above it.
+    let known = std.num.min(m.scopes[at].levels.len(), len)
+    while known > 0 && m.scopes[at].levels[known - 1].node != m.line[known - 1] { known -= 1 }
+    if known == len { return .Some(at) }
     let r = s.rules[rule.to_u64()]
     let around = scope_around(s, rule)
-    let ok = false
-    if around == NO_RULE { ok = starts_scope(mut m, s, sheet, r, root) } else {
-        let up = root
-        while !up.is_none() && !ok && m.fuel > 0 {
-            m.fuel -= 1
-            if in_scope(mut m, s, sheet, around, up, subject) {
-                m.scope = up
-                ok = starts_scope(mut m, s, sheet, r, root)
-                m.scope = saved
+    let outer: Option<u64> = .None
+    if around != NO_RULE {
+        outer = roots_of(mut m, s, sheet, around)
+        if outer.is_none() { return .None }
+    }
+    m.scopes[at].levels.truncate(known)
+    let end = if known == 0 { 0u32 } else { m.scopes[at].levels[known - 1].to }
+    m.scopes[at].roots.truncate(end.to_u64())
+    for i in known..len {
+        let node = m.line[i]
+        let start = m.scopes[at].roots.len().to_u32()
+        let above = if i == 0 { ScopeLevel { node, from: 0, to: 0 } } else { m.scopes[at].levels[i - 1] }
+        let begins = false
+        if outer is .Some(o) {
+            let l = m.scopes[o].levels[i]
+            // A scope ends where the one around it does. As in Blink, that is where no root of that one is left
+            // above the element, even if others of its roots ended before.
+            if l.from == l.to || m.scopes[o].roots[l.from.to_u64()] == i.to_u32() { above = ScopeLevel { node, from: start, to: start } }
+            for k in l.from..l.to {
+                if begins || !spend(mut m) { break }
+                m.scope = m.line[m.scopes[o].roots[k.to_u64()].to_u64()]
+                begins = starts_scope(mut m, s, sheet, r, node)
             }
-            up = parent_element(m, up)
+            m.scope = nt.base.NodeId.none()
+        } else { begins = starts_scope(mut m, s, sheet, r, node) }
+        if !r.limits.is_empty() {
+            for k in above.from..above.to {
+                if !spend(mut m) { break }
+                let root = m.scopes[at].roots[k.to_u64()]
+                if !is_limit(mut m, s, sheet, r, root, node) { m.scopes[at].roots.push(root) }
+            }
+            begins = begins && !is_limit(mut m, s, sheet, r, i.to_u32(), node)
+        } else if begins {
+            for k in above.from..above.to { m.scopes[at].roots.push(m.scopes[at].roots[k.to_u64()]) }
         }
-        if m.fuel == 0 { m.gave_up = true }
-    }
-    if ok && !r.limits.is_empty() {
-        m.scope = root
-        let at = subject
-        while ok && !at.is_none() {
-            ok = !match_list(mut m, s.selectors, sheet, r.limits, at)
-            if at == root { break }
-            at = parent_element(m, at)
+        if begins { m.scopes[at].roots.push(i.to_u32()) }
+        if m.fuel == 0 {
+            m.gave_up = true
+            m.scopes[at].roots.truncate(start.to_u64())
+            return .None
         }
-        m.scope = saved
+        let to = m.scopes[at].roots.len().to_u32()
+        let same = !begins && (r.limits.is_empty() || to - start == above.to - above.from)
+        if same { m.scopes[at].roots.truncate(start.to_u64()) }
+        m.scopes[at].levels.push(if same { ScopeLevel { node, from: above.from, to: above.to } } else { ScopeLevel { node, from: start, to } })
     }
-    remember(mut m, .ScopeRoot, sheet, rule, root, subject, ok)
+    .Some(at)
+}
+
+/// Whether element `n` is a limit of the scope of `r` that starts at place `root` of the line.
+priv fn is_limit(mut m: Matcher, s: Sheet, sheet: u32, r: Rule, root: u32, n: nt.base.NodeId) -> bool {
+    m.scope = m.line[root.to_u64()]
+    let ok = match_list(mut m, s.selectors, sheet, r.limits, n)
+    m.scope = nt.base.NodeId.none()
     ok
 }
 
 priv fn starts_scope(mut m: Matcher, s: Sheet, sheet: u32, r: Rule, root: nt.base.NodeId) -> bool {
     if r.prelude.is_empty() || s.text.byte(r.prelude.start.to_u64()) != '(' {
-        return root == m.owner
+        // At the top of a shadow tree a sheet is about the host, and so is one that a script made.
+        return if !m.tree.is_none() && (m.owner == m.tree || m.owner.is_none()) { root == m.host } else { root == m.owner }
     }
     match_list(mut m, s.selectors, sheet, r.selectors, root)
 }

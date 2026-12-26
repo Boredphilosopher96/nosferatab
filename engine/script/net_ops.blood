@@ -3,7 +3,6 @@
 /// JavaScript values.
 namespace nt.script
 
-const NET_LOAD: u32 = 0x5a00
 const PARSE_URL: u32 = 0x5a01
 const CHANGE_URL: u32 = 0x5a02
 const UNESCAPE: u32 = 0x5a03
@@ -19,13 +18,29 @@ const RANDOM: u32 = 0x5a0c
 const OPEN_SOCKET: u32 = 0x5a0d
 const SEND_SOCKET: u32 = 0x5a0e
 const CLOSE_SOCKET: u32 = 0x5a0f
+const FILES_NEW: u32 = 0x5a10
+const FILES_ADD: u32 = 0x5a11
+const FILES_CLEAR: u32 = 0x5a12
+const FILES_COUNT: u32 = 0x5a13
+const FILES_PART: u32 = 0x5a14
+const FILES_OF: u32 = 0x5a15
+const FILES_USE: u32 = 0x5a16
+const NEW_BLOB: u32 = 0x5a18
+/// What [[NET_SOURCE]] made, by its interface.
+const KIND_OF: u32 = 0x5a19
+const NET_THING: u32 = 0x5a1a
+/// A request for which the script waits.
+const FETCH_NOW: u32 = 0x5a1b
 const INTERNALS_SAY: u32 = 0x5a20
 const INTERNALS_ROOT: u32 = 0x5a21
+/// What a form-associated custom element sends: `FormEntries`, and whether they have names of their own.
+const INTERNALS_VALUE: u32 = 0x5a22
 
 /// The first parameters of [[NET_SOURCE]].
-priv const NET_FUNCTIONS: [u32; 17] = [
+priv const NET_FUNCTIONS: [u32; 28] = [
     PARSE_URL, CHANGE_URL, UNESCAPE, NET_ENCODE, NET_DECODE, NET_ENCODING_OF, START_REQUEST, CANCEL_REQUEST, KEEP_BLOB, DROP_BLOB, BASE_URL, RANDOM
-    OPEN_SOCKET, SEND_SOCKET, CLOSE_SOCKET, INTERNALS_SAY, INTERNALS_ROOT
+    OPEN_SOCKET, SEND_SOCKET, CLOSE_SOCKET, NEW_BLOB, FILES_NEW, FILES_ADD, FILES_CLEAR, FILES_COUNT, FILES_PART, FILES_OF, FILES_USE
+    INTERNALS_SAY, INTERNALS_ROOT, INTERNALS_VALUE, KIND_OF, FETCH_NOW
 ]
 
 /// How the parts of a URL follow each other in what `parseUrl` gives. `changeUrl` names them by index.
@@ -35,43 +50,82 @@ priv const URL_PARTS: [u32; 11] = [HREF, PROTOCOL, USER_NAME, PASSWORD, HOST_POR
 @derive(Copy)
 pub struct NetCall { pub id: nt.net.RequestId, pub world: World, pub function: Value }
 
-/// Announces the names in a new world, as the last of its setup.
-priv fn open_net(h: Host, world: World) needs { Js } {
-    let .Some(setup) = run_script(h, world, NET_SETUP, "", 1) else { return }
-    let load = Js.host_function(world, NET_LOAD, 0.0)
-    let this = Js.undefined()
-    if invoke(h, world, setup, this, [load]) is .Some(v) { Js.drop_value(v) }
-    Js.drop_value(this)
-    Js.drop_value(load)
-    Js.drop_value(setup)
-    // V8 asked for each name that the setup defined. Were they left for [[note_missing]], its look-up
-    // would load all the parts of the web APIs into every page.
-    let _ = h.realm({ mut r => r.missing.retain({ m => m.world != world }) })
+/// Runs [[NET_SOURCE]], and answers with what it does. The library keeps its own timers, and its errors go to
+/// the console as it was before a page could replace them.
+fn load_net(h: Host, world: World) -> Option<Value> needs { Js } {
+    let .Some(library) = run_own(h, world, NET_SOURCE) else { return .None }
+    let given = [Js.host_function(world, op, 0.0) for op in NET_FUNCTIONS]
+    for name in ["setTimeout", "clearTimeout", "error"] { given.push(Js.original(world, name)) }
+    // Its class has no name that a page could reach.
+    given.push(Js.object(world, ObjectRef { interface: FORM_DATA, id: 0 }))
+    let maker = call_own(h, world, library, given)
+    Js.drop_value(library)
+    for v in given { Js.drop_value(v) }
+    maker
 }
 
-/// Compiles [[NET_SOURCE]] and answers with what it makes. `args` are the functions that
-/// [[NET_SETUP]] saved before the page could replace them.
-priv fn load_net(c: Call, args: [Arg]) needs { Js } {
-    let factory = match try Js.run(c.world, NET_SOURCE, "", 1) {
-        .Ok(v) => v
-        .Err(e) => { return rethrow(move e) }
+/// The function that gives the things of [[NET_SOURCE]] in this world, which the realm keeps.
+fn net_of(h: Host, world: World) -> Option<Value> needs { Js } {
+    let known = known_net(h, world)
+    if known.raw != 0 { return .Some(known) }
+    let .Some(made) = load_net(h, world) else { return .None }
+    let _ = h.realm({ mut r => for i in 0..r.worlds.len() { if r.worlds[i].world == world { r.worlds[i].net = made } } })
+    .Some(made)
+}
+
+priv fn known_net(h: Host, world: World) -> Value {
+    h.realm() { mut r =>
+        for w in r.worlds { if w.world == world { return w.net } }
+        Value { raw: 0 }
+    } ?? Value { raw: 0 }
+}
+
+/// Lists of files, which the page keeps because forms send them and layout shows their names. The first
+/// parameter is mostly the number of a list.
+priv fn files_call(c: Call, args: [Arg], text: view str) needs { Js, nt.text.Shaper } {
+    let id = if arg(args, 1).kind == NUMBER { arg(args, 1).number.to_u32() } else { 0 }
+    let place = arg(args, 2).number
+    if c.op == FILES_PART && place >= 0.0 {
+        let which = arg(args, 3).number
+        let part = c.host.page.with() { mut p =>
+            let files = p.doc.file_list(id)
+            if place >= files.len().to_f64() { return Option.None }
+            let f = files[place.to_u64()]
+            let none: Vec<u8> = []
+            Option.Some((if which == 1.0 { f.mime.clone() } else { f.name.clone() }, if which == 2.0 { f.bytes.clone() } else { move none }))
+        }
+        let .Some(.Some(x)) = move part else { return Js.ret_undefined() }
+        let (said, bytes) = move x
+        return if which == 2.0 { ret_own(Js.bytes(c.world, bytes)) } else { Js.ret_text(said) }
     }
-    let given = [Js.host_function(c.world, op, 0.0) for op in NET_FUNCTIONS]
-    for i in 1..args.len() { given.push(Js.keep(Value { raw: args[i].handle })) }
-    let this = Js.undefined()
-    match try Js.call(c.world, factory, this, given) {
-        .Ok(v) => ret_own(v)
-        .Err(e) => rethrow(move e)
+    let bytes = Option.Some(if c.op == FILES_ADD { bytes_of(args, 4) } else { [] })
+    let answer = c.host.page.with() { mut p =>
+        match c.op {
+            FILES_NEW => p.doc.add_files([])
+            FILES_COUNT => p.doc.file_list(id).len().to_u32()
+            FILES_OF => p.doc.files_of(arg_node(p, arg(args, 1)))
+            FILES_ADD | FILES_CLEAR => {
+                if c.op == FILES_CLEAR { p.doc.clear_files(id) } else {
+                    p.doc.add_file(id, nt.dom.HeldFile { name: arg_text(args, 2, text).to_owned(), mime: arg_text(args, 3, text).to_owned(), bytes: std.mem.replace(mut bytes, .None) ?? [] })
+                }
+                p.files_changed(id)
+                0
+            }
+            _ => {
+                let n = arg_node(p, arg(args, 1))
+                if p.doc.input_type(n) == .Some(.File) { p.set_files(n, place.to_u32()) }
+                0
+            }
+        }
     }
-    Js.drop_value(this)
-    Js.drop_value(factory)
-    for v in given { Js.drop_value(v) }
+    if c.op is FILES_ADD | FILES_CLEAR | FILES_USE { settle_page(c.host) }
+    Js.ret_number((answer ?? 0).to_f64())
 }
 
 /// The first argument of each call is the function's own number, which nothing here uses.
-priv fn net_call(c: Call, args: [Arg], text: view str) needs { Js } {
+priv fn net_call(c: Call, args: [Arg], text: view str) needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper } {
+    if c.op >= FILES_NEW && c.op <= FILES_USE { return files_call(c, args, text) }
     match c.op {
-        NET_LOAD => load_net(c, args)
         PARSE_URL => {
             let base: Option<nt.net.Url> = .None
             if is_a(arg(args, 2), .Text) {
@@ -84,11 +138,8 @@ priv fn net_call(c: Call, args: [Arg], text: view str) needs { Js } {
             let part = arg(args, 2).number.to_u64()
             let .Some(u) = nt.net.Url.parse(arg_text(args, 1, text), .None) else { return Js.ret_null() }
             if part >= URL_PARTS.len() { return Js.ret_null() }
-            // Unlike `location`, these leave no lone mark behind.
-            if arg_text(args, 3, text).is_empty() && URL_PARTS[part] == HASH { return ret_url(.Some(nt.net.Url { fragment: "", ..u })) }
-            if arg_text(args, 3, text).is_empty() && URL_PARTS[part] == SEARCH { return ret_url(.Some(nt.net.Url { query: "", ..u })) }
             // What a setter can't use it ignores.
-            ret_url(.Some(with_part(u, URL_PARTS[part], arg_text(args, 3, text)) ?? u))
+            ret_url(.Some(with_link_part(u, URL_PARTS[part], arg_text(args, 3, text)) ?? u))
         }
         UNESCAPE => {
             let out = ""
@@ -126,6 +177,16 @@ priv fn net_call(c: Call, args: [Arg], text: view str) needs { Js } {
             Js.ret_undefined()
         }
         INTERNALS_ROOT => { let _ = c.host.page.with({ mut p => ret_node(mut p, c, p.doc.shadow(arg_node(p, arg(args, 1)))) }) }
+        INTERNALS_VALUE => {
+            let entries = with_objects(c.host.objects, { mut o => o.form_entries(arg(args, 2).at) }) ?? []
+            let _ = c.host.page.with({ mut p => p.set_form_value(arg_node(p, arg(args, 1)), std.mem.take(mut entries), arg_bool(args, 3)) })
+            Js.ret_undefined()
+        }
+        KIND_OF => {
+            let a = arg(args, 1)
+            if arg_is(a, BLOB) || arg_is(a, FILE) { Js.ret_text("Blob") } else { Js.ret_text("") }
+        }
+        FETCH_NOW => fetch_now(c, args, text)
         START_REQUEST => start_request(c, args, text)
         CANCEL_REQUEST => {
             let id = nt.net.RequestId { raw: arg(args, 1).number.to_u32() }
@@ -137,12 +198,14 @@ priv fn net_call(c: Call, args: [Arg], text: view str) needs { Js } {
             let bytes = Option.Some(bytes_of(args, 1))
             let b: [u8; 16] = [0; 16]
             let _ = c.host.with_web({ mut w => w.random.fill(mut b) })
-            let url = "blob:${origin_of(page_url(c.host))}/${uuid(b)}"
+            let url = "blob:${shown_origin(page_url(c.host))}/${uuid(b)}"
             let _ = c.host.page.with({ mut p => p.keep_blob(url, arg_text(args, 2, text), std.mem.take(mut bytes) ?? []) })
             Js.ret_text(url)
         }
         DROP_BLOB => {
-            let _ = c.host.page.with({ mut p => p.network().with({ mut s => s.drop_blob(arg_text(args, 1, text)) }) })
+            // A page may drop the address of a module right after it called `import()` for it.
+            let _ = ask_imports(c.host)
+            let _ = c.host.page.with({ mut p => p.network().with({ mut s => s.drop_blob(arg_text(args, 1, text), p.net_owner) }) })
             Js.ret_undefined()
         }
         BASE_URL => Js.ret_text((c.host.page.with({ mut p => p.base_url.clone() }) ?? nt.net.Url.blank()).href())
@@ -177,8 +240,44 @@ priv fn net_call(c: Call, args: [Arg], text: view str) needs { Js } {
             let _ = c.host.page.with({ mut p => p.network().with({ mut s => s.end_socket(id, arg(args, 2).number.to_u16(), arg_text(args, 3, text)) }) })
             Js.ret_undefined()
         }
+        NEW_BLOB => {
+            let interface = if arg_bool(args, 1) { FILE } else { BLOB }
+            // Nothing is kept here for a blob, so a number is only used once.
+            let id = c.host.with_web() { mut w =>
+                w.last_blob += 1
+                w.last_blob
+            } ?? 0
+            ret_own(Js.object(c.world, ObjectRef { interface, id }))
+        }
+        NET_THING => {
+            match try net_thing(c.host, c.world, arg_text(args, 0, text)) {
+                .Ok(v) => ret_own(v)
+                .Err(e) => rethrow(move e)
+            }
+        }
         _ => Js.throw_type("Illegal invocation")
     }
+}
+
+/// Calls a function that [[NET_SOURCE]] gives by its name. The caller drops the result.
+fn call_net(h: Host, world: World, name: view str, given: Value) -> Value needs { Js } fails { Exception } {
+    let function = net_thing(h, world, name)?
+    let this = Js.undefined()
+    defer {
+        Js.drop_value(this)
+        Js.drop_value(function)
+    }
+    Js.call(world, function, this, [given])?
+}
+
+priv fn net_thing(h: Host, world: World, name: view str) -> Value needs { Js } fails { Exception } {
+    let .Some(give) = net_of(h, world) else { return Js.undefined() }
+    let (this, word) = (Js.undefined(), Js.text(name))
+    defer {
+        Js.drop_value(this)
+        Js.drop_value(word)
+    }
+    Js.call(world, give, this, [word])?
 }
 
 /// Lets the function in argument `at` hear of `id`, and gives the script its number.
@@ -254,25 +353,29 @@ priv fn write_headers(headers: [nt.net.Header]) -> str {
     out
 }
 
-priv fn start_request(c: Call, args: [Arg], text: view str) needs { Js } {
+/// The address, method, headers, body, mode and credentials of a request, which its functions get first.
+priv fn read_ask(c: Call, args: [Arg], text: view str) -> nt.net.Ask needs { Js } {
     let url = nt.net.Url.parse(arg_text(args, 1, text), .None) ?? nt.net.Url { path: "invalid", ..nt.net.Url.blank() }
-    let headers = read_headers(arg_text(args, 3, text).to_owned())
-    let body = bytes_of(args, 4)
-    let method = arg_text(args, 2, text).to_owned()
-    let slot = Option.Some((move url, move headers, move body, move method))
+    let (owner, from, policy) = c.host.page.with({ mut p => (p.net_owner, p.url.clone(), p.policy) }) ?? (0, nt.net.Url.blank(), nt.net.ReferrerPolicy.StrictOriginWhenCrossOrigin)
+    let ask = nt.net.Ask.get(url, .Fetch, owner, from)
+    ask.method = arg_text(args, 2, text).to_owned()
+    ask.headers = read_headers(arg_text(args, 3, text).to_owned())
+    ask.body = bytes_of(args, 4)
+    ask.mode = match arg(args, 5).number.to_u32() { 0 => .NoCors, 2 => .SameOrigin, _ => .Cors }
+    ask.credentials = match arg(args, 6).number.to_u32() { 0 => .Omit, 2 => .Include, _ => .SameOrigin }
+    ask.policy = policy
+    ask.stream = true
+    ask
+}
+
+priv fn start_request(c: Call, args: [Arg], text: view str) needs { Js } {
+    let ask = read_ask(c, args, text)
+    ask.on_redirect = match arg(args, 7).number.to_u32() { 1 => .Error, 2 => .Manual, _ => .Follow }
+    ask.cache = match arg(args, 8).number.to_u32() { 1 => .NoStore, 2 => .Reload, 3 => .NoCache, 4 => .ForceCache, 5 => .OnlyIfCached, _ => .Default }
+    if nt.net.ReferrerPolicy.parse(arg_text(args, 11, text)) is .Some(policy) { ask.policy = policy }
+    let slot = Option.Some(move ask)
     let id = c.host.page.with() { mut p =>
-        let .Some(given) = std.mem.replace(mut slot, .None) else { return nt.net.RequestId { raw: 0 } }
-        let (url, headers, body, method) = move given
-        let ask = nt.net.Ask.get(url, .Fetch, p.net_owner, p.url)
-        ask.method = move method
-        ask.headers = move headers
-        ask.body = move body
-        ask.mode = match arg(args, 5).number.to_u32() { 0 => .NoCors, 2 => .SameOrigin, _ => .Cors }
-        ask.credentials = match arg(args, 6).number.to_u32() { 0 => .Omit, 2 => .Include, _ => .SameOrigin }
-        ask.on_redirect = match arg(args, 7).number.to_u32() { 1 => .Error, 2 => .Manual, _ => .Follow }
-        ask.cache = match arg(args, 8).number.to_u32() { 1 => .NoStore, 2 => .Reload, 3 => .NoCache, 4 => .ForceCache, 5 => .OnlyIfCached, _ => .Default }
-        ask.stream = true
-        ask.policy = nt.net.ReferrerPolicy.parse(arg_text(args, 11, text)) ?? p.policy
+        let .Some(ask) = std.mem.replace(mut slot, .None) else { return nt.net.RequestId { raw: 0 } }
         let named = arg_text(args, 10, text)
         if named != "about:client" {
             let r = nt.net.Url.parse(named, .None) ?? nt.net.Url.blank()
@@ -282,6 +385,68 @@ priv fn start_request(c: Call, args: [Arg], text: view str) needs { Js } {
         p.start(move ask)
     } ?? nt.net.RequestId { raw: 0 }
     keep_call(c, args, 9, id)
+}
+
+/// The longest single wait of a script for the network, in ns.
+priv const FETCH_STEP: u64 = 1_000_000_000
+
+/// Gives the parts of the answer, or a text that says why there is none. Everything else waits meanwhile.
+priv fn fetch_now(c: Call, args: [Arg], text: view str) needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper } {
+    let limit = arg(args, 7).number.to_u64() * 1_000_000
+    let slot = Option.Some(read_ask(c, args, text))
+    let id = c.host.page.with({ mut p => match std.mem.replace(mut slot, .None) { .Some(a) => p.start(move a), .None => nt.net.RequestId { raw: 0 } } }) ?? nt.net.RequestId { raw: 0 }
+    let from = std.sys.Clock.now()
+    let head: Option<nt.net.Head> = .None
+    let body: Vec<u8> = []
+    let why: Option<str> = .None
+    Js.hold(true)
+    while true {
+        let news: Vec<nt.net.News> = []
+        let is_open = c.host.page.with() { mut p =>
+            // Answers to other requests stay where they are, for the event loop.
+            let kept: Vec<nt.page.Task> = []
+            for t in move std.mem.take(mut p.later) {
+                match move t {
+                    .Answer { news: n } => if nt.net.news_id(n) == id { news.push(n) } else { kept.push(.Answer { news: n }) }
+                    other => kept.push(other)
+                }
+            }
+            p.later = move kept
+            if news.is_empty() { let _ = p.wait(if limit > 0 { std.num.min(limit, FETCH_STEP) } else { FETCH_STEP }) }
+            // The page can close meanwhile, and no answer comes any more.
+            p.network().with({ mut _ => true }).is_some()
+        }
+        let is_over = false
+        for n in move news {
+            match move n {
+                .Began { id: _, head: h } => { head = .Some(h) }
+                .Piece { id: _, bytes } => body.push_bytes(bytes)
+                .Ended { .. } => { is_over = true }
+                .Failed { id: _, reason: _, detail } => {
+                    why = .Some(detail)
+                    is_over = true
+                }
+                _ => {}
+            }
+        }
+        if is_over { break }
+        if is_open != .Some(true) {
+            why = .Some("closed")
+            break
+        }
+        if limit > 0 && std.sys.Clock.now() - from >= limit {
+            why = .Some("timeout")
+            let _ = c.host.page.with({ mut p => p.cancel(id) })
+            break
+        }
+    }
+    Js.hold(false)
+    if why is .Some(reason) { return Js.ret_text(if reason.is_empty() { "failed" } else { reason }) }
+    let .Some(h) = head else { return Js.ret_text("failed") }
+    ret_values(c, [
+        Js.number(match h.access { .Basic => 0.0, .Cors => 1.0, .Opaque => 2.0, .OpaqueRedirect => 3.0 }), Js.number(h.status.to_f64()), Js.text(h.reason), Js.text(h.url)
+        Js.text(write_headers(h.headers)), Js.bytes(c.world, body)
+    ])
 }
 
 priv fn find_call(h: Host, id: nt.net.RequestId) -> Option<NetCall> {
