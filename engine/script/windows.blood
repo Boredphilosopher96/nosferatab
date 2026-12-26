@@ -19,6 +19,9 @@ const OPENER: u32 = 0x5f4b
 const CLUSTER: u32 = 0x5f4c
 const BAR_VISIBLE: u32 = 0x5f4d
 const DOMAIN: u32 = 0x5f4e
+const WINDOW_EVENT: u32 = 0x5f4f
+const WINDOW_STATUS: u32 = 0x5f5e
+const HAS_FOCUS: u32 = 0x5f5f
 // Functions for [[STRANGER_SOURCE]].
 const ASK_STRANGER: u32 = 0x5f50
 const POST_TO_STRANGER: u32 = 0x5f51
@@ -39,6 +42,7 @@ priv fn windows_call(c: Call, args: [Arg], text: view str) needs { Js, std.sys.C
     match c.op & ~SETS {
         WINDOW_PARENT | WINDOW_TOP if is_detached(c.host) => Js.ret_null()
         WINDOW_CLOSED => Js.ret_bool(is_detached(c.host))
+        HAS_FOCUS => Js.ret_bool(has_focus(c.host))
         WINDOW_FOCUS => focus_window(c.host)
         // Only a window that a script opened closes or goes to the back.
         WINDOW_IDLE => {}
@@ -72,9 +76,21 @@ priv fn windows_call(c: Call, args: [Arg], text: view str) needs { Js, std.sys.C
         DOMAIN => if c.op & SETS != 0 { set_domain(c.host, arg_text(args, 0, text)) } else { Js.ret_text(domain_of(c.host)) }
         WINDOW_NAME if c.op & SETS != 0 => {
             let name = arg_text(args, 0, text).to_owned()
-            let _ = c.host.with_web({ mut w => w.subframes.name = .Some(name.clone()) })
+            if around(c.host) is .Some(a) { let _ = with_subframe(a.host, a.node, { mut f => f.name = name.clone() }) }
+            else { let _ = c.host.with_web({ mut w => w.subframes.name = name.clone() }) }
         }
         WINDOW_NAME => Js.ret_text(window_name(c.host))
+        WINDOW_STATUS if c.op & SETS != 0 => {
+            let status = arg_text(args, 0, text).to_owned()
+            let _ = c.host.with_web({ mut w => w.subframes.status = status.clone() })
+        }
+        WINDOW_STATUS => Js.ret_text(c.host.with_web({ mut w => w.subframes.status.clone() }) ?? "")
+        WINDOW_EVENT => {
+            let .Some(.Some((id, target))) = c.host.realm({ mut r => r.events.running }) else { return Js.ret_undefined() }
+            // Scripts outside of a shadow tree could see into it.
+            if target is .Node { node } && c.host.page.with({ mut p => p.doc.resolve(node) is .Some(n) && p.doc.node(root_of(p, n)).kind == .ShadowRoot }) == .Some(true) { return Js.ret_undefined() }
+            ret_own(wrap_event(c.host, c.world, id))
+        }
         // The first argument of each of these is the function's own number, which nothing here uses.
         STAND_IN if args.len() < 2 => {
             let own = c.host.page.with({ mut p => shown_origin(p) }) ?? "null"
@@ -142,20 +158,26 @@ priv fn frame_nodes(h: Host) -> Vec<nt.base.NodeRef> { h.with_web({ mut w => [r.
 
 /// What scripts named the window, or the frame's `name`.
 priv fn window_name(h: Host) -> str {
-    if h.with_web({ mut w => w.subframes.name.clone() }) is .Some(.Some(name)) { return name }
-    let .Some(a) = around(h) else { return "" }
-    frame_name(a.host, a.node)
+    match around(h) { .Some(a) => frame_name(a.host, a.node), .None => h.with_web({ mut w => w.subframes.name.clone() }) ?? "" }
 }
 
 priv fn frame_name(h: Host, node: nt.base.NodeRef) -> str {
-    h.page.with({ mut p => if p.doc.resolve(node) is .Some(n) { (p.doc.attr(n, nt.base.names.NAME) ?? "").to_owned() } else { "" } }) ?? ""
+    h.with_web() { mut w =>
+        let at = w.subframes.find(node)
+        if at < w.subframes.rows.len() { w.subframes.rows[at].name.clone() } else { "" }
+    } ?? ""
 }
 
-/// The window of a frame whose element has this name, for `window.preview`. Answers whether there is one.
+/// The window of the first frame with this name, for `window.preview`. Answers whether there is one.
 fn ret_frame_named(c: Call, name: view str) -> bool needs { Js, std.sys.Clock, nt.text.Shaper } {
     if is_detached(c.host) { return false }
     for node in frame_nodes(c.host) {
         if name.is_empty() || frame_name(c.host, node) != name { continue }
+        // A page of another origin can't take a name that its frame's element doesn't give it.
+        if host_in(c.host, node) is .Some(inner) && !shares_origin(c.host, inner) {
+            let given = c.host.page.with({ mut p => p.doc.resolve(node) is .Some(n) && p.doc.attr(n, nt.base.names.NAME) == .Some(name) })
+            if given != .Some(true) { return false }
+        }
         ret_window(c, subframe_host(c.host, node))
         return true
     }
@@ -262,8 +284,26 @@ fn window_for(h: Host, world: World, to: Host) -> Value needs { Js } {
     if to.group == h.group { wrap_target(h, world, .Window) } else { wrap_target(to, main_world(to), .Window) }
 }
 
-/// `focus()` of a window gives it the keyboard, whatever had it before.
-priv fn focus_window(h: Host) needs { Js } {}
+/// Whether every page around it says that the focus is in here. The window itself always has it.
+priv fn has_focus(h: Host) -> bool {
+    let .Some(a) = around(h) else { return true }
+    !is_detached(h) && a.host.page.with({ mut p => p.input.frame == a.node }) == .Some(true) && has_focus(a.host)
+}
+
+/// `focus()` of a window takes the keyboard from the frames inside of it and from the pages around it.
+priv fn focus_window(h: Host) needs { Js, nt.text.Shaper } {
+    if is_detached(h) { return }
+    if focused_frame(h) is .Some(inner) {
+        move_focus(inner, no_node(), .Script)
+        claim_focus(h, no_node())
+        let _ = fire(h, .Window, FOCUS_EVENT, nt.base.names.FOCUS, Init { composed: true })
+    }
+    let at = h
+    while around(at) is .Some(a) {
+        focus_frame(a.host, a.node)
+        at = a.host
+    }
+}
 
 /// The object that answers for a window when scripts of another origin use it, or for its `location`.
 /// No window has the last of all keys, which stands for those that are gone.

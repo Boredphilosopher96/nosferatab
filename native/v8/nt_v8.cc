@@ -948,12 +948,24 @@ v8::Intercepted refuse_change(const v8::PropertyCallbackInfo<v8::Boolean> &info,
   if (info.ShouldThrowOnError()) type_error(info.GetIsolate(), what);
   return v8::Intercepted::kYes;
 }
+v8::Intercepted refuse_name(const v8::PropertyCallbackInfo<v8::Boolean> &info, bool deletes, const std::string &which) {
+  return refuse_change(info, std::string("Failed to ") + (deletes ? "delete " : "set ") + which + (deletes ? " from" : " on") + " 'WindowProperties': Named property " +
+                                 (deletes ? "deleter" : "setter") + " is not supported.");
+}
+std::string shown_name(v8::Isolate *iso, Local<v8::Name> name) { return "a named property '" + utf8(iso, name.As<v8::String>()) + "'"; }
+v8::Intercepted window_name_set(Local<v8::Name> name, Local<Value>, const v8::PropertyCallbackInfo<v8::Boolean> &info) { return refuse_name(info, false, shown_name(info.GetIsolate(), name)); }
 v8::Intercepted window_name_define(Local<v8::Name> name, const v8::PropertyDescriptor &, const v8::PropertyCallbackInfo<v8::Boolean> &info) {
-  return refuse_change(info, "Failed to set a named property '" + utf8(info.GetIsolate(), name.As<v8::String>()) + "' on 'Window': Named property setter is not supported.");
+  return refuse_name(info, false, shown_name(info.GetIsolate(), name));
 }
-v8::Intercepted window_name_delete(Local<v8::Name> name, const v8::PropertyCallbackInfo<v8::Boolean> &info) {
-  return refuse_change(info, "Failed to delete a named property '" + utf8(info.GetIsolate(), name.As<v8::String>()) + "' from 'Window': Named property deleter is not supported.");
-}
+v8::Intercepted window_name_delete(Local<v8::Name> name, const v8::PropertyCallbackInfo<v8::Boolean> &info) { return refuse_name(info, true, shown_name(info.GetIsolate(), name)); }
+// Names that look like numbers, once no frame has that number.
+Local<v8::Name> digits(v8::Isolate *iso, uint32_t i) { return literal(iso, std::to_string(i)); }
+std::string shown_number(uint32_t i) { return "an indexed property [" + std::to_string(i) + "]"; }
+v8::Intercepted window_number_get(uint32_t i, const v8::PropertyCallbackInfo<Value> &info) { return name_get(digits(info.GetIsolate(), i), info); }
+v8::Intercepted window_number_describe(uint32_t i, const v8::PropertyCallbackInfo<Value> &info) { return window_name_describe(digits(info.GetIsolate(), i), info); }
+v8::Intercepted window_number_set(uint32_t i, Local<Value>, const v8::PropertyCallbackInfo<v8::Boolean> &info) { return refuse_name(info, false, shown_number(i)); }
+v8::Intercepted window_number_delete(uint32_t i, const v8::PropertyCallbackInfo<v8::Boolean> &info) { return refuse_name(info, true, shown_number(i)); }
+v8::Intercepted window_number_define(uint32_t i, const v8::PropertyDescriptor &, const v8::PropertyCallbackInfo<v8::Boolean> &info) { return refuse_name(info, false, shown_number(i)); }
 // How many frames a window has.
 uint32_t frames_in(World *w) {
   if (!w) return 0;
@@ -1500,9 +1512,11 @@ Local<v8::FunctionTemplate> names_of_window(nt_v8_rt *rt, uint32_t iface) {
   Local<v8::ObjectTemplate> names = t->PrototypeTemplate();
   names->Set(v8::Symbol::GetToStringTag(iso), literal(iso, "WindowProperties"), static_cast<v8::PropertyAttribute>(v8::ReadOnly | v8::DontEnum));
   names->SetImmutableProto();
-  if (k.traps[NT_V8_NAMED])
-    names->SetHandler(v8::NamedPropertyHandlerConfiguration(name_get, nullptr, nullptr, window_name_delete, nullptr, window_name_define, window_name_describe,
-                                                            v8::Integer::NewFromUnsigned(iso, iface), kNamesOnly));
+  if (k.traps[NT_V8_NAMED]) {
+    Local<v8::Integer> data = v8::Integer::NewFromUnsigned(iso, iface);
+    names->SetHandler(v8::NamedPropertyHandlerConfiguration(name_get, window_name_set, nullptr, window_name_delete, nullptr, window_name_define, window_name_describe, data, kNamesOnly));
+    names->SetHandler(v8::IndexedPropertyHandlerConfiguration(window_number_get, window_number_set, nullptr, window_number_delete, nullptr, window_number_define, window_number_describe, data));
+  }
   return t;
 }
 
@@ -1514,7 +1528,11 @@ bool is_replaceable(const std::string &name) {
   return names.contains(name);
 }
 void replace_called(const v8::FunctionCallbackInfo<Value> &info) {
-  (void)info.This()->CreateDataProperty(info.GetIsolate()->GetCurrentContext(), info.Data().As<v8::Name>(), info[0]);
+  v8::Isolate *iso = info.GetIsolate();
+  Local<v8::Name> name = info.Data().As<v8::Name>();
+  bool is_done = info.This()->CreateDataProperty(iso->GetCurrentContext(), name, info[0]).FromMaybe(true);
+  // Only the setter of `opener` minds, as in Blink's V8Window::OpenerAttributeSetterCustom.
+  if (!is_done && name->StrictEquals(literal(iso, "opener"))) type_error(iso, "Cannot redefine property: opener");
 }
 Local<v8::FunctionTemplate> replacing(v8::Isolate *iso, const std::string &name, Local<v8::FunctionTemplate> owner) {
   Local<v8::FunctionTemplate> f = v8::FunctionTemplate::New(iso, replace_called, literal(iso, name), v8::Signature::New(iso, owner), 1, v8::ConstructorBehavior::kThrow);
@@ -2197,6 +2215,8 @@ int32_t nt_v8_get(nt_v8_rt *rt, uint32_t world, nt_v8_val object, const uint8_t 
   Local<v8::Object> target;
   if (!from->ToObject(cx).ToLocal(&target)) { caught(rt, cx, tc); return -1; }
   if (!target->Get(cx, nt_str(iso, name, len, v8::NewStringType::kInternalized).ToLocalChecked()).ToLocal(&v)) { caught(rt, cx, tc); return -1; }
+  // Its ids are those of this world's page, whichever window's member is running.
+  Asked asked(w);
   if (describe(iso, v, *o)) {
     o->handle = make(rt, v);
     if (rt->frame) rt->frame->read.push_back(o->handle);
