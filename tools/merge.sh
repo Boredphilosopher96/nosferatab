@@ -183,6 +183,7 @@ queue() {
   done
 }
 
+! holds_packages "$head" || stop "$packages_help"
 git push -q origin "$head:refs/heads/$branch"
 [ -n "$direct" ] || queue
 
