@@ -1,0 +1,474 @@
+/// The transitions and animations of a page, and the moments they are at. Times are in ms on the
+/// document's timeline, which stands still between calls of [[Styles.set_time]]. After Blink's
+/// `animation.cc`, without its compositor: every moment is computed from the time alone, so the same
+/// times give the same pictures.
+namespace nt.style
+
+pub enum What {
+    /// `from` and `to` are computed values, in which `currentcolor` stays. `back` is what the value
+    /// has to become for the transition to count as reversed, and `share` how much of the way that is.
+    Transition { prop: nt.css.PropId, from: nt.css.Value, to: nt.css.Value, back: nt.css.Value, share: f64 }
+    /// A CSS animation: the `nth` with this name on its element. `set` is a row of [[Motion.sets]].
+    Frames { name: str, nth: u32, set: u32, easing: Easing, stack: Stack }
+}
+
+pub struct Running {
+    pub node: nt.base.NodeId
+    /// The same node, for events that arrive after it is gone.
+    pub who: nt.base.NodeRef
+    pub pseudo: Pseudo
+    pub what: What
+    pub timing: Timing
+    /// Its place in `animation-name`. Later ones win.
+    pub place: u32
+    /// The timeline's time at which its own time is 0. `None` while `hold` says what its time is.
+    pub start: Option<f64>
+    pub hold: f64
+    /// It has not started yet. It does so with the frame that shows it first.
+    pub pending: bool
+    pub paused: bool
+    /// How fast its own time runs.
+    pub rate: f64 = 1.0
+    /// Names it among all that ever used its row.
+    pub serial: u32 = 0
+    /// A script made it, with `Element.animate`. Styles neither start nor end it.
+    pub scripted: bool = false
+    /// A script holds an `Animation` for it, and wants to know when it ends.
+    pub held: bool = false
+    /// A script has changed its time, so `animation-play-state` no longer counts.
+    pub steered: bool = false
+    /// A script has canceled it. It stays, or its element's style would start it again.
+    pub off: bool = false
+    /// What the styles show.
+    pub shown: Moment
+    /// No frame has ended since styles started it. Chromium says nothing of a CSS animation until then,
+    /// so scripts can take one back that they only looked at.
+    priv is_fresh: bool = false
+    /// What events have been told about.
+    pub told: Phase
+    pub told_turn: Option<f64>
+    /// The next one on the same element, or the next free row, plus one.
+    priv next: u32
+    priv used: bool
+}
+
+/// A value that is on top of what the cascade says.
+@derive(Copy)
+priv struct Overlay { prop: nt.css.PropId, name: nt.base.Atom, row: u32, track: u32, progress: f64 }
+
+pub struct Motion {
+    /// The time that the styles show.
+    pub now: f64
+    pub rows: Vec<Running>
+    /// By node id, its first row plus one. Empty until something moves.
+    priv heads: Vec<u32>
+    priv free: u32
+    priv live: u32
+    pub sets: Vec<FrameSet>
+    /// Styles made for one moment since the last [[Styles.sweep]], and how many of those there were.
+    priv made: u32 = 0
+    priv sweeps: u32 = 0
+    /// Reused from element to element.
+    priv layers: Vec<Overlay>
+    /// A script wants to hear of [[Happening]]s, and of iterations too.
+    pub telling: bool = false
+    pub turns: bool = false
+    /// Oldest first.
+    pub happened: Vec<Happening> = []
+    /// Something has been styled that no frame has shown, so its time has not begun.
+    pub unshown: bool = false
+    /// Something that a script holds has started, ended or gone, or it asked for a frame. `began` is
+    /// when the frame ended in which things last started.
+    pub calls: bool = false
+    pub began: f64 = 0.0
+    pub asked: bool = false
+    priv serials: u32 = 0
+    /// By node id, the round of layout in which it was first styled. Empty without containers.
+    priv born: Vec<u32> = []
+    priv round: u32 = 1
+    /// Sets of keyframes from scripts that nothing uses any more.
+    pub spare_sets: Vec<u32> = []
+    /// When the next phase begins, when the next iteration does, and whether anything changes until then.
+    priv phase_at: f64 = std.f64.INFINITY
+    priv turn_at: f64 = std.f64.INFINITY
+    priv active: bool = false
+    /// Only the time has changed for the element being styled, so nothing starts or ends.
+    priv only_time: bool = false
+    /// Somebody asks about a style. Nothing starts or ends, and no moment counts as shown.
+    priv quiet: bool = false
+}
+
+@derive(Copy, Eq, Ord, Show)
+pub enum HappeningKind { TransitionRun, TransitionStart, TransitionEnd, TransitionCancel, AnimationStart, AnimationIteration, AnimationEnd, AnimationCancel }
+
+/// What an event has to say.
+pub struct Happening {
+    pub kind: HappeningKind
+    pub who: nt.base.NodeRef
+    pub pseudo: Pseudo
+    /// Of the property or the `@keyframes`.
+    pub name: str
+    /// In ms.
+    pub elapsed: f64
+}
+
+pub fn Motion.new() -> Motion { Motion { now: 0.0, rows: [], heads: [], free: 0, live: 0, sets: [], layers: [] } }
+
+pub fn Running.local(r: Running, now: f64) -> f64 { if r.start is .Some(s) { (now - s) * r.rate } else { r.hold } }
+pub fn Running.moment(r: Running, now: f64) -> Moment { if r.off { IDLE } else { r.timing.at(.Some(r.local(now)), r.rate >= 0.0) } }
+
+/// The place among a box's animations of the first one from a script. CSS has fewer.
+pub const SCRIPTS_FROM: u32 = 256
+
+/// The rows of one element and its generated boxes, as numbers for [[Motion.after]]. 0 ends them.
+@inline pub fn Motion.first(m: Motion, node: nt.base.NodeId) -> u32 { if node.at() < m.heads.len() { m.heads[node.at()] } else { 0 } }
+@inline pub fn Motion.after(m: Motion, at: u32) -> u32 { m.rows[at.to_u64() - 1].next }
+
+pub fn Motion.add(mut m: Motion, move r: Running) {
+    let n = r.node.at()
+    if m.heads.len() <= n {
+        m.heads.reserve(n + 1 - m.heads.len())
+        while m.heads.len() <= n { m.heads.push(0) }
+    }
+    r.next = m.heads[n]
+    r.used = true
+    r.is_fresh = !r.scripted && r.what is .Frames { .. }
+    m.serials = if m.serials == std.u32.MAX { 1 } else { m.serials + 1 }
+    r.serial = m.serials
+    m.live += 1
+    m.unshown = true
+    let at = m.free
+    if at != 0 {
+        m.free = m.rows[at.to_u64() - 1].next
+        m.rows[at.to_u64() - 1] = move r
+    } else {
+        m.rows.push(move r)
+        at = m.rows.len().to_u32()
+    }
+    m.heads[n] = at
+    m.tell(at.to_u64() - 1, m.rows[at.to_u64() - 1].moment(m.now))
+}
+
+/// Notes the events between what row `i` was at when last told and `to`. After OnEventCondition of
+/// both event delegates in `css_animations.cc`. What goes back starts at its end and ends at its start.
+pub fn Motion.tell(mut m: Motion, i: u64, to: Moment) {
+    if m.rows[i].is_fresh { return }
+    let (from, turn) = (m.rows[i].told, m.rows[i].told_turn)
+    m.rows[i].told = to.phase
+    m.rows[i].told_turn = to.iteration
+    let now = to.phase
+    if from != now && m.rows[i].held { m.calls = true }
+    if !m.telling || m.rows[i].scripted { return }
+    if now == .Idle {
+        if from == .Before || from == .Active { m.note_cancel(i) }
+        return
+    }
+    let ahead = from < .Active && now >= .Active
+    let back = from == .After && (now == .Active || now == .Before)
+    let ends = from != .After && now == .After
+    let undone = from >= .Active && now == .Before
+    let t = m.rows[i].timing.clone()
+    let length = t.active_duration()
+    let first = std.num.max(std.num.min(0.0 - t.delay, length), 0.0)
+    if m.rows[i].what is .Transition { .. } {
+        if from == .Idle && now != .Idle { m.note(i, .TransitionRun, first) }
+        if ahead { m.note(i, .TransitionStart, first) } else if back { m.note(i, .TransitionStart, t.duration) }
+        if ends { m.note(i, .TransitionEnd, t.duration) } else if undone { m.note(i, .TransitionEnd, first) }
+        return
+    }
+    let last = std.num.max(std.num.min(t.end() - t.delay, length), 0.0)
+    if ahead { m.note(i, .AnimationStart, first) } else if back { m.note(i, .AnimationStart, last) }
+    if ends { m.note(i, .AnimationEnd, last) } else if undone { m.note(i, .AnimationEnd, first) }
+    // One event stands for all iterations since the last frame.
+    if m.turns && from == .Active && now == .Active && turn != to.iteration {
+        let (a, b) = (turn ?? 0.0, to.iteration ?? 0.0)
+        m.note(i, .AnimationIteration, t.duration * (if a > b { b + 1.0 } else { b } - t.iteration_start))
+    }
+}
+
+priv fn Motion.note_cancel(mut m: Motion, i: u64) {
+    let local = m.rows[i].local(m.now)
+    let t = m.rows[i].timing.clone()
+    if m.rows[i].what is .Transition { .. } { m.note(i, .TransitionCancel, std.num.max(std.num.min(local - t.delay, t.active_duration()), 0.0)) }
+    else { m.note(i, .AnimationCancel, local) }
+}
+
+priv fn Motion.note(mut m: Motion, i: u64, kind: HappeningKind, elapsed: f64) {
+    let r = m.rows[i]
+    let name: str = match r.what { .Transition { prop, .. } => prop.name(), .Frames { name, .. } => name.clone() }
+    m.happened.push(Happening { kind, who: r.who, pseudo: r.pseudo, name: move name, elapsed })
+}
+
+/// Takes away the row `at`, a number as [[Motion.first]] gives.
+pub fn Motion.remove(mut m: Motion, at: u32) {
+    let i = at.to_u64() - 1
+    if m.rows[i].scripted {
+        if m.rows[i].what is .Frames { set, .. } {
+            m.sets[set.to_u64()].tracks = []
+            m.spare_sets.push(set)
+        }
+    } else {
+        if m.telling && (m.rows[i].told == .Before || m.rows[i].told == .Active) { m.note_cancel(i) }
+        if m.rows[i].held { m.calls = true }
+    }
+    let n = m.rows[i].node.at()
+    let next = m.rows[i].next
+    if m.heads[n] == at { m.heads[n] = next } else {
+        let k = m.heads[n]
+        while m.after(k) != at { k = m.after(k) }
+        m.rows[k.to_u64() - 1].next = next
+    }
+    m.rows[i].used = false
+    // The values go now, not when the row is used again.
+    m.rows[i].what = .Frames { name: "", nth: 0, set: 0, easing: .Linear, stack: .Replace }
+    m.rows[i].next = m.free
+    m.free = at
+    m.live -= 1
+}
+
+/// Ends all that styles have started on `node`, or on one of its boxes.
+pub fn Motion.cancel(mut m: Motion, node: nt.base.NodeId, only: Option<Pseudo>) {
+    let at = m.first(node)
+    while at != 0 {
+        let next = m.after(at)
+        let r = m.rows[at.to_u64() - 1]
+        if !r.scripted && (only is .None || only == .Some(r.pseudo)) { m.remove(at) }
+        at = next
+    }
+}
+
+/// Ends what runs on elements that have left the document.
+pub fn Motion.drop_dead(mut m: Motion, doc: nt.dom.Doc) {
+    for i in 0..m.rows.len() {
+        if m.rows[i].used && !m.rows[i].scripted && !lives(doc, m.rows[i].node) { m.remove(i.to_u32() + 1) }
+    }
+}
+
+/// The row of the tracks of an `@keyframes` rule.
+pub fn Engine.frame_set(mut e: Engine, mut m: Motion, name: view str, mode: nt.css.WritingMode, rtl: bool) -> Option<u32> {
+    let i = e.keyframes.len()
+    while i > 0 {
+        i -= 1
+        if e.keyframes[i].name != name { continue }
+        let (sheet, rule) = (e.keyframes[i].sheet, e.keyframes[i].rule)
+        let block = e.sheets[sheet.to_u64()].block
+        for k in 0..m.sets.len() {
+            let s = m.sets[k]
+            if s.block == block && s.rule == rule && s.mode == mode && s.rtl == rtl { return .Some(k.to_u32()) }
+        }
+        for r in rule + 1..e.sheets[sheet.to_u64()].sheet.rules[rule.to_u64()].end { let _ = e.items_of(sheet, r) }
+        m.sets.push(FrameSet.build(e.sheets[sheet.to_u64()], e.blocks[block.to_u64()], rule, mode, rtl))
+        return .Some((m.sets.len() - 1).to_u32())
+    }
+    .None
+}
+
+/// Every frame gives an element that moves a new style, and nobody needs the last one. This many can
+/// pile up before [[Styles.sweep]] is worth its time.
+priv const PILE: u32 = 2048
+
+pub fn Styles.wants_sweep(s: Styles) -> bool { s.motion.made >= PILE }
+pub fn Styles.sweeps(s: Styles) -> u32 { s.motion.sweeps }
+
+/// Where styles ask for the size of a container, an element that is new gets several styles before one
+/// shows. No transition runs between those.
+pub fn Motion.note_new(mut m: Motion, node: nt.base.NodeId) {
+    while m.born.len() <= node.at() { m.born.push(0) }
+    m.born[node.at()] = m.round
+}
+pub fn Motion.is_new(m: Motion, node: nt.base.NodeId) -> bool { node.at() < m.born.len() && m.born[node.at()] == m.round }
+
+/// Layout has found all containers to be as big as the styles took them to be.
+pub fn Motion.containers_settled(mut m: Motion) {
+    m.round = if m.round == std.u32.MAX { 1 } else { m.round + 1 }
+}
+
+/// Rows can mean something else from now on.
+pub fn Motion.swept(mut m: Motion) {
+    m.made = 0
+    m.sweeps = if m.sweeps == std.u32.MAX { 0 } else { m.sweeps + 1 }
+}
+
+/// Forgets the styles that no element has and that are not in `held`, which has to name all those
+/// that anybody else will still ask about.
+pub fn Styles.sweep(mut s: Styles, held: [nt.base.StyleId]) {
+    s.motion.swept()
+    // Layout keeps things by style, also of styles that go now.
+    s.touched.is_renewed = true
+    // Its keys are made of rows.
+    s.engine.forget()
+    let live = Vec.filled(s.styles.len(), false)
+    live[HIDDEN.raw.to_u64()] = true
+    for id in s.nodes { live[id.raw.to_u64()] = true }
+    for p in s.pseudos { live[p.style.raw.to_u64()] = true }
+    // What waits for layout can still name styles from before [[Styles.renew]].
+    for id in held { if id.raw.to_u64() < live.len() { live[id.raw.to_u64()] = true } }
+    let boxes = Vec.filled(s.boxes.len(), false)
+    let surrounds = Vec.filled(s.surrounds.len(), false)
+    let borders = Vec.filled(s.borders.len(), false)
+    let flexes = Vec.filled(s.flexes.len(), false)
+    let fonts = Vec.filled(s.fonts.len(), false)
+    let texts = Vec.filled(s.texts.len(), false)
+    let paints = Vec.filled(s.paints.len(), false)
+    let rares = Vec.filled(s.rares.len(), false)
+    let grids = Vec.filled(s.grids.len(), false)
+    let places = Vec.filled(s.places.len(), false)
+    live[0] = true
+    for i in 0..live.len() {
+        if !live[i] { continue }
+        let x = s.styles.row(i.to_u32())
+        boxes[x.box.to_u64()] = true
+        surrounds[x.surround.to_u64()] = true
+        borders[x.border.to_u64()] = true
+        flexes[x.flex.to_u64()] = true
+        fonts[x.font.to_u64()] = true
+        texts[x.text.to_u64()] = true
+        paints[x.paint.to_u64()] = true
+        rares[x.rare.to_u64()] = true
+        rares[x.rare_inherited.to_u64()] = true
+        grids[x.grid.to_u64()] = true
+        places[x.place.to_u64()] = true
+    }
+    s.styles.keep(live)
+    s.boxes.keep(boxes)
+    s.surrounds.keep(surrounds)
+    s.borders.keep(borders)
+    s.flexes.keep(flexes)
+    s.fonts.keep(fonts)
+    s.texts.keep(texts)
+    s.paints.keep(paints)
+    s.rares.keep(rares)
+    s.grids.keep(grids)
+    s.places.keep(places)
+}
+
+/// Whether anything runs, waits or holds a value.
+pub fn Styles.moves(s: Styles) -> bool { s.motion.live != 0 }
+
+/// Whether anything could start to run when an element is styled.
+pub fn Styles.can_move(s: Styles) -> bool { s.engine.moves }
+
+/// Sheets and `style` attributes are read only when they apply, so their text decides whether frames
+/// matter to a page. `text` is that of a `style` attribute that an element got.
+pub fn Styles.saw_inline(mut s: Styles, text: view str) { if !s.engine.moves && tells_of_motion(text) { s.engine.moves = true } }
+
+pub fn tells_of_motion(text: view str) -> bool { text.contains("transition") || text.contains("animation") }
+
+/// Moves the document's timeline, and answers whether a style may now be another one. What was
+/// styled since [[Styles.end_frame]] stays where it is.
+pub fn Styles.set_time(mut s: Styles, doc: nt.dom.Doc, now: f64) -> bool {
+    s.motion.now = now
+    if s.motion.live == 0 { return false }
+    let told: Vec<u32> = []
+    let changed = false
+    for i in 0..s.motion.rows.len() {
+        let r = s.motion.rows[i]
+        if !r.used { continue }
+        let node = r.node
+        let to = r.moment(now)
+        if r.told != to.phase || r.told_turn != to.iteration { told.push(i.to_u32()) }
+        if to == r.shown || !lives(doc, node) { continue }
+        s.tracking.mark(doc, node, TICK)
+        changed = true
+    }
+    if s.motion.telling && told.len() > 1 {
+        let places = tree_places(doc)
+        told.sort_by({ (a: u32, b: u32) -> Ordering => s.motion.order(places, a, b) })
+    }
+    for i in told { s.motion.tell(i.to_u64(), s.motion.rows[i.to_u64()].moment(now)) }
+    changed
+}
+
+/// By node id, its place in the tree.
+fn tree_places(doc: nt.dom.Doc) -> Vec<u32> {
+    let places = Vec.filled<u32>(doc.bound(), 0)
+    let (n, place) = (nt.dom.ROOT, 0u32)
+    while !n.is_none() {
+        place += 1
+        places[n.at()] = place
+        n = doc.next_in(n, nt.dom.ROOT)
+    }
+    places
+}
+
+/// The composite order, in which events of one frame are sent: transitions first, then by element,
+/// then by property or by place in `animation-name`.
+pub fn Motion.order(m: Motion, places: [u32], a: u32, b: u32) -> Ordering {
+    let x = m.rows[a.to_u64()]
+    let y = m.rows[b.to_u64()]
+    let moves = x.what is .Transition { .. }
+    if moves != (y.what is .Transition { .. }) { return if moves { .Less } else { .Greater } }
+    if x.node != y.node { return places[x.node.at()].cmp(places[y.node.at()]) }
+    if x.pseudo != y.pseudo { return x.pseudo.cmp(y.pseudo) }
+    if x.what is .Transition { prop: p, .. } && y.what is .Transition { prop: q, .. } { return p.name().cmp(q.name()) }
+    x.place.cmp(y.place)
+}
+
+/// The frame has been shown, so what was styled for it begins to run.
+pub fn Styles.end_frame(mut s: Styles) {
+    let now = s.motion.now
+    s.motion.phase_at = std.f64.INFINITY
+    s.motion.turn_at = std.f64.INFINITY
+    s.motion.active = false
+    s.motion.unshown = false
+    let asked = std.mem.replace(mut s.motion.asked, false)
+    for i in 0..s.motion.rows.len() {
+        if !s.motion.rows[i].used { continue }
+        if s.motion.rows[i].is_fresh {
+            s.motion.rows[i].is_fresh = false
+            // The next frame tells that it has started.
+            if s.motion.telling && s.motion.rows[i].moment(now).phase != s.motion.rows[i].told { s.motion.phase_at = now }
+        }
+        if s.motion.rows[i].pending {
+            let r = s.motion.rows[i]
+            let start: Option<f64> = if r.rate == 0.0 { .None } else { .Some(now - r.hold / r.rate) }
+            if s.motion.rows[i].held { asked = true }
+            s.motion.rows[i].start = start
+            s.motion.rows[i].pending = false
+        }
+        let r = s.motion.rows[i]
+        let .Some(start) = r.start else { continue }
+        let m = r.moment(now)
+        if r.off || r.rate == 0.0 { continue }
+        // The moments that its own time has yet to reach. The end counts for scripts.
+        let local = (now - start) * r.rate
+        for at in [r.timing.active_from(), r.timing.active_to(), r.timing.end(), 0.0] {
+            if at != local && at > local == r.rate > 0.0 { s.motion.phase_at = std.num.min(s.motion.phase_at, start + at / r.rate) }
+        }
+        if m.phase != .Active { continue }
+        s.motion.active = true
+        if r.what is .Frames { .. } && r.timing.duration > 0.0 && r.rate > 0.0 {
+            let turn_at = start + (r.timing.delay + ((m.iteration ?? 0.0) + 1.0 - r.timing.iteration_start) * r.timing.duration) / r.rate
+            s.motion.turn_at = std.num.min(s.motion.turn_at, turn_at)
+        }
+    }
+    if asked {
+        s.motion.calls = true
+        s.motion.began = now
+    }
+}
+
+/// Moves everything that ends to its end, also what is paused, and answers whether there was any.
+/// What runs for ever goes on.
+pub fn Styles.finish_motion(mut s: Styles) -> bool {
+    let any = false
+    for i in 0..s.motion.rows.len() {
+        let r = s.motion.rows[i]
+        let end = r.timing.end()
+        if !r.used || !std.f64.is_finite(end) || r.moment(s.motion.now).phase == .After { continue }
+        if r.off || r.rate == 0.0 { continue }
+        s.motion.rows[i].start = .Some(s.motion.now - (if r.rate > 0.0 { end } else { 0.0 }) / r.rate)
+        s.motion.rows[i].pending = false
+        any = true
+    }
+    any
+}
+
+/// The time at which a frame has something to do, or `None`. `every` counts what only looks
+/// different. An animation that runs for ever and that nobody watches asks for nothing.
+pub fn Styles.frame_due(s: Styles, every: bool) -> Option<f64> {
+    let m = s.motion
+    if !m.happened.is_empty() || m.unshown || m.calls || every && m.active { return .Some(m.now) }
+    let at = if m.turns { std.num.min(m.phase_at, m.turn_at) } else { m.phase_at }
+    if std.f64.is_finite(at) { .Some(at) } else { .None }
+}
