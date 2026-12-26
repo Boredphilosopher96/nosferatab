@@ -1,6 +1,8 @@
 /// The live view of a page, which Chromium calls a screencast. Playwright makes its videos from it.
 ///
-/// A frame follows a change at once, at most 60 times a second, and only while the driver keeps up. A
+/// A frame follows a change at once, at most 60 times a second, and only while the driver keeps up. When a
+/// frame has to wait for its time, it is drawn before that, while the processor is still at work: a Mac that
+/// rested for a few milliseconds takes twice as long. If the page changes again, it is drawn again. A
 /// frame reuses the compressed strips of the one before where nothing changed.
 namespace nt.driver
 
@@ -10,6 +12,10 @@ priv const CAST_INTERVAL: u64 = nt.script.FRAME
 /// A live view that is slower than this is of no use, and commands wait for it.
 priv const CAST_LIMIT_MS: u32 = 2000
 priv const MAX_CAST_SIDE: f32 = 16_384.0
+
+/// After a frame was drawn too early, so many are drawn only when they are due. So a page that changes several
+/// times per frame costs hardly more.
+priv const CAUTIOUS: u32 = 8
 
 priv struct Cast {
     page: u32
@@ -31,6 +37,10 @@ priv struct Cast {
     unseen: u32
     /// System time in ns before which no other frame is sent.
     next: u64
+    /// A frame that waits for that time.
+    ready: Option<(nt.proto.EventKind, Vec<u8>)>
+    /// Frames to draw only when they are due.
+    cautious: u32
 }
 
 /// The earliest time for the frame after one at `now` that was due at `due`. One that is a little late
@@ -54,7 +64,7 @@ fn Browser.start_cast(mut b: Browser, page: u32, format: nt.proto.PictureFormat,
     b.casts.retain({ c => c.page != page })
     b.casts.push(Cast {
         page, format, max_width, max_height, every: std.num.max(every, 1), sink: ToJpeg { tables: nt.capture.JpegTables.new(quality) }, drawn: nt.paint.Drawn.nothing(), strips: [], parts: []
-        document: std.u32.MAX, looks: 0, frame: 0, made: 0, unseen: 0, next: 0
+        document: std.u32.MAX, looks: 0, frame: 0, made: 0, unseen: 0, next: 0, ready: .None, cautious: 0
     })
     .Done
 }
@@ -73,6 +83,16 @@ fn tile_of(p: nt.page.Page, view: nt.base.PxRect, w: u32, h: u32, scale: f32) ->
     nt.paint.Tile {
         x: px(view.x.to_f64() * scale.to_f64()), y: px(view.y.to_f64() * scale.to_f64()), w: w.to_i32(), h: h.to_i32(), scale: scale * p.options.viewport.dpr * p.zoom().to_f32()
     }
+}
+
+priv fn Cast.count(mut c: Cast) {
+    c.frame += 1
+    c.unseen += 1
+}
+priv fn Cast.uncount(mut c: Cast) {
+    c.frame -= 1
+    // The driver may have said more often than it should that it saw one.
+    c.unseen = c.unseen.saturating_sub(1)
 }
 
 /// Puts the file of the page as it is now into `out`. Answers `None` when it looks as before.
@@ -113,8 +133,7 @@ priv fn Cast.draw(mut c: Cast, mut p: nt.page.Page, mut out: Vec<u8>) -> Option<
             if !is_sent || !nt.capture.join_png(c.parts, w, h, [], mut out) { return .None }
         }
     }
-    c.frame += 1
-    c.unseen += 1
+    c.count()
     let d = p.options.viewport.dpr.to_f64()
     let scroll = p.scroll_box(nt.dom.ROOT)
     .Some(.Shown {
@@ -124,24 +143,43 @@ priv fn Cast.draw(mut c: Cast, mut p: nt.page.Page, mut out: Vec<u8>) -> Option<
 }
 
 /// Sends a frame if the page changed. When it is too early for one, answers the page time for the next
-/// try. In virtual time it is never too early.
-fn Browser.cast(mut b: Browser, i: u64) -> Option<u64> needs { std.sys.Clock, std.tasks.Tasks, nt.text.Shaper, nt.paint.Raster } {
+/// try. In virtual time it is never too early. `rests` says that the browser has nothing else to do.
+fn Browser.cast(mut b: Browser, i: u64, rests: bool) -> Option<u64> needs { std.sys.Clock, std.tasks.Tasks, nt.text.Shaper, nt.paint.Raster } {
     let page = b.tabs[i].id
     let at: Option<u64> = .None
     for k in 0..b.casts.len() { if b.casts[k].page == page { at = .Some(k) } }
     let k = at?
-    if b.casts[k].unseen >= MAX_UNSEEN { return .None }
+    let held = b.casts[k].ready.is_some()
+    if !held && b.casts[k].unseen >= MAX_UNSEEN { return .None }
     let h = b.tabs[i].host.page
     let (document, looks) = (b.casts[k].document, b.casts[k].looks)
     let same = document == b.tabs[i].document
     let behind = !same || (h.with({ mut p => is_behind(mut p, looks) }) ?? false)
-    if !behind { return .None }
+    if !behind && !held { return .None }
     let now = std.sys.Clock.now()
-    if !b.options.virtual_time && now < b.casts[k].next { return .Some(b.page_time(page) + (b.casts[k].next - now)) }
-    b.casts[k].document = b.tabs[i].document
-    let blob: Vec<u8> = []
-    let shown = h.with({ mut p => b.casts[k].draw(mut p, mut blob) }) ?? .None
-    let .Some(kind) = move shown else { return .None }
+    let early = if b.options.virtual_time { 0u64 } else { b.casts[k].next.saturating_sub(now) }
+    let may_prepare = rests && !held && b.casts[k].cautious == 0 && b.casts[k].every == 1
+    if early > 0 && !may_prepare { return .Some(b.page_time(page) + early) }
+    if behind {
+        b.casts[k].document = b.tabs[i].document
+        let before = b.casts[k].made
+        // Nobody has seen the one that waits, so the new one takes its number.
+        if held { b.casts[k].uncount() }
+        let blob: Vec<u8> = []
+        let shown = h.with({ mut p => b.casts[k].draw(mut p, mut blob) }) ?? .None
+        if move shown is .Some(kind) {
+            if held { b.casts[k].cautious = CAUTIOUS }
+            b.casts[k].ready = .Some((kind, move blob))
+        } else if held {
+            b.casts[k].count()
+        } else if b.casts[k].made != before {
+            // Drawn, but not one that the driver asked for.
+            b.casts[k].next = next_due(b.casts[k].next, now)
+        }
+        if early > 0 && b.casts[k].ready.is_some() { return .Some(b.page_time(page) + early) }
+    }
+    let .Some((kind, blob)) = std.mem.replace(mut b.casts[k].ready, .None) else { return .None }
+    b.casts[k].cautious = b.casts[k].cautious.saturating_sub(1)
     b.casts[k].next = next_due(b.casts[k].next, now)
     b.outbox.put(nt.proto.Event { page, at: now.to_f64() / 1_000_000_000.0, kind, blob: move blob })
     .None

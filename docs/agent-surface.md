@@ -216,6 +216,25 @@ a time.
 A command we don't support gets an error that names it, never an empty success. Success is measured
 with a set of ordinary Playwright scripts that must pass on both browsers.
 
+### Recordings in a pull request
+
+GitHub plays both kinds of recordings in the text of a pull request: the MP4 files (H.264) of `video` and
+the WebM files (VP8) that Playwright writes with `recordVideo`. A file may have 10 MB in a repository of the
+free plan, and 100 MB in one of a paid plan. GitHub recommends H.264, which plays everywhere.
+
+```js
+const context = await browser.newContext({ recordVideo: { dir: 'videos', size: { width: 1280, height: 720 } } });
+```
+
+Without `size`, Playwright shrinks the video to fit 800x800. The file is complete once the context is closed.
+GitHub's command line uploads it, for whoever may push to the repository. In the body file, the picture's
+line must stand alone, or GitHub shows a link and no player:
+
+```sh
+printf 'The checkout after this change:\n\n![](videos/checkout.webm)\n' > body.md
+gh pr comment 123 --body-file body.md --attach videos/checkout.webm
+```
+
 ## Waiting
 
 | Condition | Meaning |
