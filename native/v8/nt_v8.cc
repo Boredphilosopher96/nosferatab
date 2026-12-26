@@ -188,7 +188,8 @@ inline bool near(Local<v8::Object> o, uint32_t *out) {
 void end(nt_v8_rt *rt, Wrapper *w) {
   rt->identities[w->at] = nullptr;
   rt->free_identities.push_back(w->at);
-  delete w;
+  w->~Wrapper();
+  rt->wrappers.give(w);
 }
 // An object that another world still holds, after its own world closed.
 void disown(nt_v8_rt *rt, Wrapper *w) {
@@ -301,14 +302,21 @@ Local<v8::Object> new_object(World *w, uint32_t iface) {
     f->fresh = {};
     return o;
   }
+  v8::Isolate *iso = w->rt->iso;
+  if (iface < w->patterns.size() && !w->patterns[iface].IsEmpty()) return w->patterns[iface].Get(iso)->Clone(iso);
   Local<v8::Object> o;
   if (iface >= w->rt->interfaces.size()) nt_die("no such interface");
   prepare(w, iface);
-  (void)template_of(w->rt, iface)->InstanceTemplate()->NewInstance(w->context.Get(w->rt->iso)).ToLocal(&o);
+  Local<v8::ObjectTemplate> t = template_of(w->rt, iface)->InstanceTemplate();
+  Local<v8::Context> cx = w->context.Get(iso);
+  if (!t->NewInstance(cx).ToLocal(&o) || !w->ready[iface]) return o;
+  Local<v8::Object> pattern;
+  if (w->patterns.size() <= iface) w->patterns.resize(w->rt->interfaces.size());
+  if (t->NewInstance(cx).ToLocal(&pattern)) w->patterns[iface].Reset(iso, pattern);
   return o;
 }
 Wrapper *bind(World *w, Local<v8::Object> o, uint32_t iface, bool is_node, uint32_t id, uint32_t extra) {
-  auto *r = new Wrapper{{iface, id, extra, is_node, w->rt->interfaces[iface].type, 0}, v8::Global<v8::Object>(w->rt->iso, o), w};
+  auto *r = new (w->rt->wrappers.take()) Wrapper{{iface, id, extra, is_node, w->rt->interfaces[iface].type, 0}, v8::Global<v8::Object>(w->rt->iso, o), w};
   identify(w->rt, o, r);
   if (is_node) set_near(w->rt, o, near_of(*r, w->id));
   r->handle.SetWeak(r, wrapper_died, v8::WeakCallbackType::kParameter);

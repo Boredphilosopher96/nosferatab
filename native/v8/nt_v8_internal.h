@@ -40,6 +40,28 @@ struct Wrapper : Identity {
   // Its neighbors in the ring of its tree. The wrapper's own field holds `next` too, for V8 to follow.
   Wrapper *next = this, *prev = this;
 };
+// Memory for wrappers, in blocks that are used again but not returned before the runtime ends. A page
+// can make and drop them by the hundred thousand.
+class WrapperPool {
+ public:
+  void *take() {
+    if (!free_) grow();
+    Cell *c = free_;
+    free_ = c->next;
+    return c;
+  }
+  void give(void *at) { free_ = new (at) Cell{free_}; }
+
+ private:
+  union Cell { Cell *next; alignas(Wrapper) char room[sizeof(Wrapper)]; };
+  void grow() {
+    size_t n = blocks_.size() < 6 ? size_t(64) << blocks_.size() : 4096;
+    blocks_.emplace_back(new Cell[n]);
+    for (size_t i = n; i--;) give(&blocks_.back()[i]);
+  }
+  Cell *free_ = nullptr;
+  std::vector<std::unique_ptr<Cell[]>> blocks_;
+};
 // How many worlds hold something, and whether its death was already queued.
 struct Holders { uint32_t worlds; bool queued; };
 
@@ -94,6 +116,7 @@ struct World {
   v8::Global<v8::Map> held;  // what the global object holds
   v8::Global<v8::Function> dom_exception;
   std::vector<bool> ready;  // interfaces that were set up here
+  std::vector<v8::Global<v8::Object>> patterns;  // by interface: an object to copy, which no script sees
   std::vector<Wrapper *> nodes;  // by node id
   std::unordered_map<uint64_t, Wrapper *> objects;
 };
@@ -178,6 +201,7 @@ struct nt_v8_rt {
   uint64_t user;
   std::deque<Method> methods;  // stable addresses
   std::deque<Interface> interfaces;
+  WrapperPool wrappers;
   std::vector<const Identity *> identities{nullptr};
   std::vector<uint32_t> free_identities;
   // The world that called last, since it nearly always calls again.
