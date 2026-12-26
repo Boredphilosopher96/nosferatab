@@ -12,17 +12,33 @@ priv struct Builder {
     /// after it matters.
     previous: BoxId
     lists: Lists
+    /// The element of the top layer whose turn it is. Where the others sit in the document, they make
+    /// no box.
+    raised: nt.base.NodeId
 }
 
 /// The boxes of the whole document. Row 1 is the initial containing block. Writes `styles` only to
 /// intern the styles of anonymous boxes.
 pub fn build_boxes(doc: nt.dom.Doc, mut styles: nt.style.Styles, mut ledger: nt.base.Ledger) -> Boxes {
-    let b = Builder { boxes: Boxes.new(), previous: BoxId.none(), lists: Lists.new(styles) }
+    let b = Builder { boxes: Boxes.new(), previous: BoxId.none(), lists: Lists.new(styles), raised: nt.base.NodeId.none() }
     let view_style = styles.anonymous(nt.style.INITIAL, .Block)
     let top = b.boxes.add(BoxNode { node: nt.dom.ROOT, style: view_style, flags: NEW_CONTEXT | VIEWPORT | HOLDS_ABSOLUTE | HOLDS_FIXED, ..empty_box() })
     let root = doc.node(nt.dom.ROOT).first
     while !root.is_none() && doc.kind(root) != .Element { root = doc.node(root).next }
     if !root.is_none() { add_element(mut b, doc, mut styles, mut ledger, root, top, 0) }
+    // LayoutTreeBuilderForElement: what is in the top layer hangs off the LayoutView, in its order.
+    for i in 0..styles.top_layer().len() {
+        let n = styles.top_layer()[i]
+        if n == root || styles.box_of(styles.of(n)).display == .None { continue }
+        b.previous = BoxId.none()
+        if styles.pseudo_of(n, .Backdrop) is .Some(style) {
+            let row = element_row(styles, mut ledger, n, style)
+            row.pseudo = .Backdrop
+            b.boxes.add(BoxNode { parent: top, ..row })
+        }
+        b.raised = n
+        add_element(mut b, doc, mut styles, mut ledger, n, top, 0)
+    }
     b.boxes
 }
 
@@ -214,8 +230,61 @@ priv fn add_children(
     node: nt.base.NodeId, style: nt.base.StyleId, parent: BoxId, depth: u32
 ) {
     add_generated(mut b, doc, mut styles, mut ledger, node, .Before, parent)
+    if doc.is_html(node, nt.base.names.DETAILS) { add_details(mut b, doc, mut styles, mut ledger, node, parent, depth) }
+    else { add_nodes(mut b, doc, mut styles, mut ledger, node, style, parent, depth, nt.base.NodeId.none()) }
+    add_generated(mut b, doc, mut styles, mut ledger, node, .After, parent)
+    b.lists.leave(node)
+}
+
+/// A `details` shows its summary first, wherever that is, or a summary of our own. A box holds the
+/// rest. HTMLDetailsElement::ManuallyAssignSlots.
+priv fn add_details(
+    mut b: Builder, doc: nt.dom.Doc, mut styles: nt.style.Styles, mut ledger: nt.base.Ledger, node: nt.base.NodeId, parent: BoxId, depth: u32
+) {
+    let summary = doc.node(node).first
+    while !summary.is_none() && !doc.is_html(summary, nt.base.names.SUMMARY) { summary = doc.node(summary).next }
+    if !summary.is_none() { add_element(mut b, doc, mut styles, mut ledger, summary, parent, depth + 1) }
+    else if styles.pseudo_of(node, .DetailsSummary) is .Some(style) {
+        let row = element_row(styles, mut ledger, node, style)
+        row.pseudo = .DetailsSummary
+        let id = attach(mut b, mut styles, row, parent)
+        if !id.is_none() {
+            add_marker(mut b, doc, mut styles, node, .DetailsMarker, style, 0, id)
+            b.boxes.generated.push("Details")
+            let text = b.boxes.generated.len().to_u32()
+            attach(mut b, mut styles, BoxNode { node, pseudo: .DetailsSummary, style, text, kind: .Text, flags: INLINE_LEVEL, ..empty_box() }, id)
+            b.previous = id
+        }
+    }
+    let .Some(style) = styles.pseudo_of(node, .DetailsContent) else { return }
+    match styles.box_of(style).display {
+        .None => {}
+        .Contents => add_nodes(mut b, doc, mut styles, mut ledger, node, style, parent, depth, summary)
+        _ => {
+            let row = element_row(styles, mut ledger, node, style)
+            row.pseudo = .DetailsContent
+            if styles.hides_content(style) { row.flags = row.flags | NEW_CONTEXT }
+            let before = b.previous
+            let id = attach(mut b, mut styles, row, parent)
+            if id.is_none() { return }
+            b.previous = BoxId.none()
+            add_nodes(mut b, doc, mut styles, mut ledger, node, style, id, depth, summary)
+            b.previous = if b.boxes.get(id).in_flow() { id } else { before }
+        }
+    }
+}
+
+/// The boxes of the children of `node`, short of `but`.
+priv fn add_nodes(
+    mut b: Builder, doc: nt.dom.Doc, mut styles: nt.style.Styles, mut ledger: nt.base.Ledger
+    node: nt.base.NodeId, style: nt.base.StyleId, parent: BoxId, depth: u32, but: nt.base.NodeId
+) {
     let at = doc.node(node).first
     while !at.is_none() {
+        if at == but {
+            at = doc.node(at).next
+            continue
+        }
         match doc.kind(at) {
             .Element => add_element(mut b, doc, mut styles, mut ledger, at, parent, depth + 1)
             .Text => {
@@ -236,8 +305,6 @@ priv fn add_children(
         }
         at = doc.node(at).next
     }
-    add_generated(mut b, doc, mut styles, mut ledger, node, .After, parent)
-    b.lists.leave(node)
 }
 
 /// The box of `::before` or `::after` with its text.
@@ -293,6 +360,7 @@ priv fn element_row(styles: nt.style.Styles, mut ledger: nt.base.Ledger, node: n
         .InlineTable => { flags = flags | NEW_CONTEXT | INLINE_LEVEL }
         _ => { if styles.container_axes(style) != 0 { flags = flags | NEW_CONTEXT } }
     }
+    if contains_layout(styles, style) && row.kind != .Inline { flags = flags | NEW_CONTEXT }
     if is_loose { flags = flags & ~INLINE_LEVEL }
     flags = flags | holding_flags(styles, style, row.kind == .Inline, false)
     row.flags = flags
@@ -327,6 +395,7 @@ priv fn add_element(
     let style = styles.of(node)
     let display = styles.box_of(style).display
     if display == .None { return }
+    if node != b.raised && parent != VIEWPORT_BOX && styles.is_on_top(node) { return }
     if depth >= MAX_BUILD_DEPTH {
         ledger.note(.Layout, .Visual, "layout.depth", node)
         return
@@ -364,7 +433,7 @@ priv fn add_element(
         }
     }
     // `overflow` on the root element, or else on `body`, scrolls the page instead of the element.
-    if parent == VIEWPORT_BOX {
+    if parent == VIEWPORT_BOX && node != b.raised {
         row.flags = row.flags & ~(HOLDS_ABSOLUTE | HOLDS_FIXED) | NEW_CONTEXT | holding_flags(styles, style, row.kind == .Inline, true)
     }
     else if n.name == nt.base.names.BODY && b.boxes.get(parent).parent == VIEWPORT_BOX && b.boxes.get(parent).kind == .Block {
@@ -380,7 +449,7 @@ priv fn add_element(
     let is_item = display == .ListItem
     let number = if is_item { b.lists.number(doc, styles, node, style) } else { 0 }
     b.lists.enter(doc, styles, node, style)
-    if is_item { add_marker(mut b, doc, mut styles, node, style, number, id) }
+    if is_item { add_marker(mut b, doc, mut styles, node, .Marker, style, number, id) }
     if row.widget.has_editor() { add_editor(mut b, doc, mut styles, node, style, id) }
     else if row.widget == .Button && n.name == nt.base.names.INPUT { add_control_text(mut b, node, .Value, style, id, button_label(doc, node)) }
     else { add_children(mut b, doc, mut styles, mut ledger, node, style, id, depth) }

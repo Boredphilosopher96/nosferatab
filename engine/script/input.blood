@@ -212,6 +212,13 @@ pub fn mouse(h: Host, m: Mouse) needs { Js, nt.text.Shaper } {
         .Down => press(h, target, m, at)
         .Up => lift(h, target, m, at)
     }
+    hurry_frame(h)
+}
+
+/// After input a frame goes ahead of tasks, as Chromium's scheduler has it. That shows only where a
+/// frame has events of its own to fire.
+priv fn hurry_frame(h: Host) {
+    if top_layer_wants_frame(h) { let _ = h.realm({ mut r => r.frame_at = .Some(r.time.now) }) }
 }
 
 /// `:hover` and the boundary events for a pointer that rests while the page moves under it. After
@@ -326,6 +333,8 @@ priv fn press(h: Host, target: nt.base.NodeRef, m: Mouse, at: At) needs { Js, nt
     let blocked = h.page.with() { mut p =>
         p.input.pressed = target
         p.input.pressed_button = m.button
+        p.input.pressed_x = m.x
+        p.input.pressed_y = m.y
         if first { p.input.silenced = canceled }
         let gone = p.connected(target).is_none()
         let disabled = !gone && p.is_in_disabled(target.node)
@@ -421,7 +430,7 @@ priv fn focus_by_mouse(h: Host, target: nt.base.NodeRef) needs { Js, nt.text.Sha
         p.bring_to(.Paint)
         p.input.start = target
         // A label passes the click on, and its control takes focus then.
-        Option.Some(ref_of(p, p.focusable_around(n)))
+        Option.Some(if p.is_on_own_summary(n, p.input.x, p.input.y) { target } else { ref_of(p, p.focusable_around(n)) })
     }
     if next is .Some(.Some(n)) { move_focus(h, n, .Mouse) }
 }
@@ -448,6 +457,8 @@ priv fn lift(h: Host, target: nt.base.NodeRef, m: Mouse, at: At) needs { Js, nt.
         settle_capture(h, m.x, m.y, m.modifiers, m.button)
     }
     if clicks == 0 || pressed.node.is_none() { return }
+    // A press on a backdrop that this closes had nothing else under it.
+    if m.button == 0 && dismiss_by_click(h, pressed, target, m.x, m.y) { return }
     let place = h.page.with() { mut p =>
         let .Some(a) = p.connected(pressed) else { return no_node() }
         let .Some(b) = p.connected(target) else { return no_node() }
@@ -530,6 +541,7 @@ priv fn click_on(h: Host, node: nt.base.NodeRef, class: Family, at: At, detail: 
     let before = h.page.with() { mut p =>
         let .Some(n) = p.doc.resolve(node) else { return Option.None }
         let actor = actor_of(p, n)
+        if actor.is_none() && class == .Click && p.is_on_own_summary(n, at.x, at.y) { actor = n }
         let kind = if p.is_html(actor, nt.base.names.INPUT) { p.input_type(actor) } else { "" }
         let was = nt.base.NodeId.none()
         let on = false
@@ -593,7 +605,7 @@ priv fn actor_of(p: nt.page.Page, n: nt.base.NodeId) -> nt.base.NodeId {
 }
 
 @derive(Copy)
-priv enum Effect { None, Control { node: nt.base.NodeRef }, Follow, Submit { form: nt.base.NodeRef }, Reset { form: nt.base.NodeRef }, Toggle }
+priv enum Effect { None, Control { node: nt.base.NodeRef }, Follow, Submit { form: nt.base.NodeRef }, Reset { form: nt.base.NodeRef }, Toggle, Button }
 
 /// The element's own answer to a click that nobody canceled.
 priv fn act(h: Host, clicked: nt.base.NodeRef, actor: nt.base.NodeRef, class: Family, at: At, detail: u32) needs { Js, nt.text.Shaper } {
@@ -607,18 +619,22 @@ priv fn act(h: Host, clicked: nt.base.NodeRef, actor: nt.base.NodeRef, class: Fa
             let inside = !c.is_none() && (p.doc.resolve(clicked) is .Some(k) && p.doc.is_within_host(k, c))
             return if c.is_none() || inside || p.is_disabled(c) { Effect.None } else { Effect.Control { node: p.doc.handle(c) } }
         }
-        if p.is_main_summary(n) {
-            let details = p.doc.node(n).parent
+        let own_summary = p.is_html(n, nt.base.names.DETAILS)
+        if own_summary || p.is_main_summary(n) {
+            let details = if own_summary { n } else { p.doc.node(n).parent }
             if p.doc.attr(details, nt.base.names.OPEN).is_some() { p.doc.remove_attr(details, nt.base.names.OPEN) }
             else { p.doc.set_attr(mut p.names, details, nt.base.names.OPEN, "") }
             return Effect.Toggle
         }
         if p.is_disabled(n) { return Effect.None }
         let form = p.form_of(n)
-        if form.is_none() { return Effect.None }
+        if form.is_none() { return Effect.Button }
         if p.is_submit_button(n) { return Effect.Submit { form: p.doc.handle(form) } }
         let reset = p.doc.attr(n, nt.base.names.TYPE) is .Some(t) && t.eq_ignore_ascii_case("reset")
-        if reset { Effect.Reset { form: p.doc.handle(form) } } else { Effect.None }
+        if reset { return Effect.Reset { form: p.doc.handle(form) } }
+        // In a form, a command needs a button that says it is one: HandleButtonActivation.
+        let plain = p.doc.attr(n, nt.base.names.TYPE) is .Some(t) && t.eq_ignore_ascii_case("button")
+        if plain || !p.is_html(n, nt.base.names.BUTTON) { Effect.Button } else { Effect.None }
     }
     match effect ?? .None {
         .None => {}
@@ -635,7 +651,11 @@ priv fn act(h: Host, clicked: nt.base.NodeRef, actor: nt.base.NodeRef, class: Fa
         .Reset { form } => {
             if !fire(h, as_target(form), EVENT, find_name(h, "reset"), Init { bubbles: true, cancelable: true }) { note(h, "input.form-reset", form) }
         }
-        .Toggle => settle_page(h)
+        .Toggle => {
+            let _ = h.page.with({ mut p => p.settle() })
+            settle_page(h)
+        }
+        .Button => press_button(h, actor, clicked)
     }
 }
 
@@ -665,11 +685,11 @@ priv fn follow_link(h: Host, link: nt.base.NodeRef, button: i32, modifiers: u32)
 }
 
 /// Asks the page with a `submit` event. Sending the form is for navigation to do.
-priv fn submit(h: Host, form: nt.base.NodeRef, submitter: nt.base.NodeRef) needs { Js } {
+priv fn submit(h: Host, form: nt.base.NodeRef, submitter: nt.base.NodeRef) needs { Js, nt.text.Shaper } {
     let name = find_name(h, "submit")
     let made = h.realm() { mut r =>
         if !r.events.is_heard(name) { Option.None } else {
-            let id = r.events.create(SUBMIT_EVENT, name, Init { bubbles: true, cancelable: true }, r.now_ms())
+            let id = r.events.create(SUBMIT_EVENT, name, Init { bubbles: true, cancelable: true, composed: true }, r.now_ms())
             r.events.set_trusted(id, true)
             if !submitter.node.is_none() { r.events.set_field(id, field_key(SUBMIT_EVENT, "submitter"), .Target { target: as_target(submitter) }) }
             Option.Some(id)
@@ -680,7 +700,7 @@ priv fn submit(h: Host, form: nt.base.NodeRef, submitter: nt.base.NodeRef) needs
         canceled = dispatch(h, id, as_target(form))
         let _ = h.realm({ mut r => r.events.done(id) })
     }
-    if !canceled { note(h, "input.form-submit", form) }
+    if !canceled && !submit_to_dialog(h, form, submitter) { note(h, "input.form-submit", form) }
 }
 
 // Focus
@@ -794,6 +814,7 @@ pub fn key(h: Host, k: Key) needs { Js, nt.text.Shaper } {
         .Char => character(h, k)
         .Up => key_up(h, k)
     }
+    hurry_frame(h)
 }
 
 /// Answers whether a listener canceled the event, and where it went.
@@ -852,6 +873,7 @@ priv fn key_default(h: Host, k: Key, target: nt.base.NodeRef) -> bool needs { Js
         move_focus(h, next ?? no_node(), .Keyboard)
         return true
     }
+    if k.key == "Escape" && close_by_escape(h) { return true }
     let effect = h.page.with() { mut p =>
         let .Some(n) = p.connected(target) else { return KeyEffect.None }
         let kind = if p.is_html(n, nt.base.names.INPUT) { p.input_type(n) } else { "" }
