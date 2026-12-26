@@ -1,0 +1,225 @@
+/// `cookieStore`. After Blink's modules/cookie_store/cookie_store.cc and https://cookiestore.spec.whatwg.org/.
+/// What it writes goes the way of `document.cookie`, so both obey the same rules.
+namespace nt.script
+
+const COOKIE_LIST: u32 = 0x5b28
+const COOKIE_PUT: u32 = 0x5b29
+const COOKIE_WATCH: u32 = 0x5b2a
+
+priv fn cookie_members_inside(mut t: Vec<Member>) {
+    m(mut t, "__cookieList", "", COOKIE_LIST)
+    m(mut t, "__cookiePut", "S", COOKIE_PUT)
+    m(mut t, "__cookieWatch", "", COOKIE_WATCH)
+}
+
+/// Where the cookies of the page are, and as whom it asks for them. A page without a network has none.
+priv fn jar_of(h: Host) -> (nt.net.SessionRef, u32) {
+    h.page.with({ mut p => (if p.url.is_http() { p.network() } else { nt.net.SessionRef.none() }, p.net_owner) }) ?? (nt.net.SessionRef.none(), 0u32)
+}
+
+priv fn cookie_store_call(c: Call, args: [Arg], text: view str) needs { Js } {
+    let url = c.host.page.with({ mut p => p.url.clone() }) ?? nt.net.Url.blank()
+    let now = wall_ms(c.host)
+    let (net, owner) = jar_of(c.host)
+    match c.op {
+        COOKIE_LIST => {
+            // Name, value, domain, path, end in ms, whether secure, and SameSite, for each.
+            let out: Vec<Value> = []
+            for x in net.with({ mut s => s.with_context(s.context_of(owner), { mut x => x.cookies.script_list(url, now) }) ?? [] }) ?? [] {
+                for s in [x.name, x.value] { out.push(Js.text(s)) }
+                out.push(if x.host_only { Js.null() } else { Js.text(x.domain) })
+                out.push(Js.text(x.path))
+                out.push(if x.expires is .Some(at) { Js.number(at) } else { Js.null() })
+                out.push(Js.boolean(x.secure))
+                out.push(match x.same_site { .Strict => Js.text("strict"), .None => Js.text("none"), .Lax => Js.text("lax"), .Unset => Js.null() })
+            }
+            ret_values(c, out)
+        }
+        COOKIE_PUT => {
+            let is_done = net.with({ mut s => s.with_context(s.context_of(owner), { mut x => x.cookies.set_from_script(url, arg_text(args, 0, text), now) }) ?? false }) ?? false
+            if is_done { wake_store(c.host) }
+            Js.ret_bool(is_done)
+        }
+        COOKIE_WATCH => {
+            let version = net.with({ mut s => s.with_context(s.context_of(owner), { mut x => x.cookies.version }) ?? 0 }) ?? 0
+            let _ = c.host.with_web({ mut w => w.cookies_seen = .Some(version) })
+            Js.ret_undefined()
+        }
+        _ => Js.throw_type("Illegal invocation")
+    }
+}
+
+/// Other pages of the store may wait for a change of cookies. They look once.
+fn wake_store(h: Host) {
+    let store = h.page.with({ mut p => p.store }) ?? nt.store.StoreRef.none()
+    let _ = store.with({ mut s => s.wake() })
+}
+
+/// Whether the cookies changed since a page that listens last looked.
+fn has_new_cookies(h: Host) -> bool {
+    let .Some(.Some(seen)) = h.with_web({ mut w => w.cookies_seen }) else { return false }
+    let (net, owner) = jar_of(h)
+    let version = net.with({ mut s => s.with_context(s.context_of(owner), { mut x => x.cookies.version }) ?? seen }) ?? seen
+    if version == seen { return false }
+    let _ = h.with_web({ mut w => w.cookies_seen = .Some(version) })
+    true
+}
+
+pub const COOKIE_SETUP: str = r#"inside => {
+  const secret = {}, { defineProperty, getOwnPropertyDescriptor } = Object;
+  const [list, put, watch, hook, later, fire] = ['__cookieList', '__cookiePut', '__cookieWatch', '__dbHook', '__dbLater', '__dbFire'].map(name => inside[name].bind(inside));
+  const text = v => `${v}`.toWellFormed();
+  // A cookie that doesn't say its SameSite counts as lax, but an event about its end tells the difference.
+  const unset = new WeakSet();
+  const read = () => {
+    const all = list(), out = [];
+    for (let i = 0; i < all.length; i += 7) {
+      const [name, value, domain, path, expires, secure, sameSite] = all.slice(i, i + 7);
+      const item = { domain, expires, name, partitioned: false, path, sameSite: sameSite ?? 'lax', secure, value };
+      if (sameSite === null) unset.add(item);
+      out.push(item);
+    }
+    return out;
+  };
+  const wrong = (what, why) => new TypeError(`Failed to execute '${what}' on 'CookieStore': ${why}`);
+  const isPage = 'Window' in globalThis;
+  const member = (given, name, what, type) => {
+    if (given[name] === undefined) throw wrong(what, `Failed to read the '${name}' property from '${type}': Required member is undefined.`);
+    return text(given[name]);
+  };
+  const isObject = v => typeof v === 'object' && v !== null || typeof v === 'function';
+  /** Writes one cookie. `life` is in seconds, or null for a cookie without an end. */
+  const write = (what, { name, value, domain, path, sameSite, life }) => {
+    // Space around both goes, as in `document.cookie`.
+    const trim = s => s.replace(/^[ \t]+|[ \t]+$/g, '');
+    const bare = trim(name), content = trim(value), low = bare.toLowerCase();
+    if (!bare && what === 'set') {
+      if (content.includes('=')) throw wrong(what, "Cookie value cannot contain '=' if the name is empty");
+      if (!content) throw wrong(what, 'Cookie name and value both cannot be empty');
+      if (/^__(host|secure|http|host-http)-/i.test(content)) throw wrong(what, 'Cookie value cannot start with a reserved prefix if the name is empty');
+    }
+    if (bare.includes('=')) throw wrong(what, "Cookie name cannot contain '='");
+    for (const prefix of ['__Host-Http-', '__Http-']) if (what === 'set' && low.startsWith(prefix.toLowerCase())) throw wrong(what, `Cookies with "${prefix}" prefix cannot be set using the CookieStore API.`);
+    if (domain !== null) {
+      if (domain.startsWith('.')) throw wrong(what, 'Cookie domain cannot start with "."');
+      const host = location.hostname;
+      if (!domain || host !== domain.toLowerCase() && !host.endsWith('.' + domain.toLowerCase())) throw wrong(what, 'Cookie domain must domain-match current host');
+      if (low.startsWith('__host-')) throw wrong(what, 'Cookies with "__Host-" prefix cannot have a domain');
+    }
+    if (path && !path.startsWith('/')) throw wrong(what, 'Cookie path must start with "/"');
+    // Without one, it is the folder of the page.
+    path ||= location.pathname.replace(/\/[^/]*$/, '') || '/';
+    if (low.startsWith('__host-') && path !== '/') throw wrong(what, 'Cookies with "__Host-" prefix cannot have a non-"/" path');
+    const isBad = /[\0-\x08\x0a-\x1f\x7f;]/, size = s => encodeURI(s).replace(/%../g, '.').length;
+    // Without both, the line would be no cookie at all.
+    let line = `${bare}=${bare || content ? content : '-'}`;
+    if (isBad.test(line) || isBad.test(path) || isBad.test(domain ?? '') || size(bare) + size(content) > 4096 || size(path) > 1024) {
+      throw wrong(what, 'Cookie was malformed and could not be stored, due to problem(s) while parsing.');
+    }
+    line += `; path=${path}; secure; samesite=${sameSite}`;
+    if (domain !== null) line += `; domain=${domain}`;
+    if (life !== null) line += `; max-age=${Math.ceil(life)}`;
+    if (!put(line) && what === 'set') throw wrong(what, 'Cookie was malformed and could not be stored, due to problem(s) while parsing.');
+  };
+  // The answers of Chromium come from another process, so never at once.
+  const soon = v => new Promise(resolve => later(() => resolve(v)));
+
+  let last = [];
+  const look = store => {
+    const now = read(), same = (a, b) => a.name === b.name && a.path === b.path && a.domain === b.domain;
+    const tell = init => later(() => fire(new CookieChangeEvent('change', init), () => {}, store));
+    for (const old of last) {
+      if (now.some(c => same(c, old))) continue;
+      const { value, expires, ...rest } = old;
+      if (unset.has(old)) delete rest.sameSite;
+      tell({ deleted: [rest] });
+    }
+    for (const c of now) {
+      const old = last.find(o => same(o, c));
+      if (!old || old.value !== c.value || old.expires !== c.expires || old.sameSite !== c.sameSite || old.secure !== c.secure) tell({ changed: [c] });
+    }
+    last = now;
+  };
+
+  class CookieStore extends EventTarget {
+    #own = true; #onchange = null;
+    constructor(given) { if (given !== secret) throw new TypeError("Failed to construct 'CookieStore': Illegal constructor"); super(); }
+    #found(what, args) {
+      const [given] = args, options = isObject(given);
+      if (!args.length || given === undefined || given === null) return read();
+      let name = options ? given.name : given, url = options ? given.url : undefined;
+      if (url !== undefined) {
+        const to = URL.parse(text(url), document.baseURI);
+        if (isPage ? to?.href.split('#')[0] !== location.href.split('#')[0] : to?.origin !== location.origin) throw wrong(what, isPage ? 'URL must match the document URL' : 'URL must be within the scope');
+      }
+      return name === undefined ? read() : read().filter(c => c.name === text(name));
+    }
+    async delete(name) {
+      if (!(isObject(this) && #own in this)) throw wrong('delete', 'Illegal invocation');
+      if (!arguments.length) throw wrong('delete', '1 argument required, but only 0 present.');
+      const options = isObject(name) ? name : { name }, path = options.path === undefined ? '/' : text(options.path);
+      const domain = options.domain === undefined || options.domain === null ? null : text(options.domain);
+      write('delete', { name: member(options, 'name', 'delete', 'CookieStoreDeleteOptions'), value: '', domain, path, sameSite: 'strict', life: 0 });
+      return soon();
+    }
+    async get(name) {
+      if (!(isObject(this) && #own in this)) throw wrong('get', 'Illegal invocation');
+      const [given] = arguments;
+      if (given === undefined || given === null || isObject(given) && given.name === undefined && given.url === undefined) throw wrong('get', 'CookieStoreGetOptions must not be empty');
+      return soon(this.#found('get', arguments)[0] ?? null);
+    }
+    async getAll(name) {
+      if (!(isObject(this) && #own in this)) throw wrong('getAll', 'Illegal invocation');
+      return soon(this.#found('getAll', arguments));
+    }
+    async set(name, value) {
+      if (!(isObject(this) && #own in this)) throw wrong('set', 'Illegal invocation');
+      if (!arguments.length) throw wrong('set', '1 argument required, but only 0 present.');
+      if (arguments.length === 1 && !isObject(name)) throw wrong('set', "The provided value is not of type 'CookieInit'.");
+      const o = arguments.length === 1 ? name : { name: text(name), value: text(value) };
+      const domain = o.domain === undefined || o.domain === null ? null : text(o.domain);
+      const expires = o.expires === undefined || o.expires === null ? null : +o.expires;
+      const maxAge = o.maxAge === undefined || o.maxAge === null ? null : Math.trunc(+o.maxAge) || 0;
+      const init = { name: member(o, 'name', 'set', 'CookieInit'), domain, path: o.path === undefined ? '/' : text(o.path), sameSite: o.sameSite === undefined ? 'strict' : text(o.sameSite) };
+      if (expires !== null && !Number.isFinite(expires)) throw wrong('set', "Failed to read the 'expires' property from 'CookieInit': The provided double value is non-finite.");
+      if (!['strict', 'lax', 'none'].includes(init.sameSite)) throw wrong('set', `Failed to read the 'sameSite' property from 'CookieInit': The provided value '${init.sameSite}' is not a valid enum value of type CookieSameSite.`);
+      init.value = member(o, 'value', 'set', 'CookieInit');
+      if (expires !== null && maxAge !== null) throw wrong('set', 'Cookie expires and maxAge cannot both be specified');
+      write('set', { ...init, life: maxAge ?? (expires === null ? null : (expires - Date.now()) / 1000) });
+      return soon();
+    }
+    get onchange() { return this.#onchange?.f ?? null; }
+    set onchange(f) {
+      f = isObject(f) ? f : null;
+      if (this.#onchange) { this.#onchange.f = f; return; }
+      if (!f) return;
+      const h = this.#onchange = { f };
+      this.addEventListener('change', e => { if (typeof h.f === 'function' && h.f.call(e.currentTarget, e) === false) e.preventDefault(); });
+    }
+  }
+  const copies = l => Object.freeze(l === undefined ? [] : Array.from(l, c => ({ ...c })));
+  class CookieChangeEvent extends Event {
+    #changed; #deleted;
+    constructor(type, init = undefined) {
+      if (!arguments.length) throw new TypeError("Failed to construct 'CookieChangeEvent': 1 argument required, but only 0 present.");
+      super(type, init);
+      this.#changed = copies(init?.changed);
+      this.#deleted = copies(init?.deleted);
+    }
+    get changed() { return this.#changed; }
+    get deleted() { return this.#deleted; }
+  }
+  for (const [C, order] of [[CookieStore, 'delete get getAll set onchange'], [CookieChangeEvent, 'changed deleted']]) {
+    for (const key of order.split(' ')) defineProperty(C.prototype, key, { ...getOwnPropertyDescriptor(C.prototype, key), enumerable: true });
+    defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
+    defineProperty(globalThis, C.name, { value: C, writable: true, configurable: true, enumerable: false });
+  }
+  defineProperty(CookieStore, 'length', { value: 0, configurable: true });
+  for (const [name, length] of [['delete', 1], ['get', 0], ['getAll', 0], ['set', 1]]) defineProperty(CookieStore.prototype[name], 'length', { value: length, configurable: true });
+  const store = new CookieStore(secret);
+  last = read();
+  watch();
+  hook(() => look(store));
+  const own = { get cookieStore() { return store; } };
+  defineProperty(globalThis, 'cookieStore', { ...getOwnPropertyDescriptor(own, 'cookieStore'), enumerable: true, configurable: true });
+}"#
