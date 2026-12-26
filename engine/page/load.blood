@@ -9,6 +9,8 @@ priv struct Pending {
     node: nt.base.NodeRef
     purpose: nt.net.Purpose
     goal: Goal
+    /// Scripts that the parser comes to wait for this sheet.
+    blocks: bool
 }
 
 /// Who gets the answer.
@@ -160,20 +162,25 @@ pub fn Page.settle(mut p: Page) { settle(mut p, false) }
 priv fn settle(mut p: Page, from_parser: bool) {
     let old = p.doc.take_old()
     let log = p.doc.take_log()
-    if !p.unfinished.is_empty() {
-        for n in std.mem.take(mut p.unfinished) { refresh_style(mut p, n, true) }
+    p.for_parser = from_parser
+    defer { p.for_parser = false }
+    if log.is_empty() {
+        refresh_unfinished(mut p)
+        return
     }
-    if log.is_empty() { return }
     // The parser logs each node it inserts, so walking below them would take quadratic time. Only when
     // it moved something, as misnested tags make it do, can a node arrive with others below it.
     let moved = false
     for c in log {
         if c is .Removed { .. } { moved = true }
     }
+    p.gathers = from_parser
     for c in log {
         apply(mut p, c, from_parser, !from_parser || moved)
         if !p.custom.is_empty() { react_to(mut p, c, !from_parser || moved) }
     }
+    p.gathers = false
+    refresh_unfinished(mut p)
     if p.observed {
         let k: u64 = 0
         for i in 0..log.len() {
@@ -189,6 +196,11 @@ priv fn settle(mut p: Page, from_parser: bool) {
         for c in log { p.changes.push(c) }
     }
     p.invalidate(.Style)
+}
+
+priv fn refresh_unfinished(mut p: Page) {
+    if p.unfinished.is_empty() { return }
+    for n in std.mem.take(mut p.unfinished) { refresh_style(mut p, n, true) }
 }
 
 priv fn apply(mut p: Page, c: nt.dom.Change, from_parser: bool, deep: bool) {
@@ -233,10 +245,12 @@ priv fn apply(mut p: Page, c: nt.dom.Change, from_parser: bool, deep: bool) {
             if name == nt.base.names.SELECTED && n.name == nt.base.names.OPTION { selected_changed(mut p, node) }
             image_changed(mut p, node, n.parent, .Some(name))
             canvas_changed(mut p, node, name)
+            if n.name == nt.base.names.LINK && name == nt.base.names.DISABLED && p.doc.attr(node, name).is_none() { p.styles.enable_link(p.doc.handle(node)) }
             if n.kind != .Element || n.flags & nt.dom.CONNECTED == 0 { return }
             if name == nt.base.names.STYLE { see_inline(mut p, node) }
             if n.name == nt.base.names.STYLE && (name == nt.base.names.MEDIA || name == nt.base.names.TYPE) { refresh_style(mut p, node, name == nt.base.names.TYPE) }
             if n.name == nt.base.names.LINK && (name == nt.base.names.HREF || name == nt.base.names.REL || name == nt.base.names.MEDIA || name == nt.base.names.TYPE || name == nt.base.names.DISABLED) { refresh_link(mut p, node) }
+            if (n.name == nt.base.names.STYLE || n.name == nt.base.names.LINK) && name == nt.base.names.TITLE { p.styles.see_title(p.doc, node) }
             if n.name == nt.base.names.SCRIPT && name == nt.base.names.SRC && !from_parser { queue_script(mut p, node) }
             if n.name == nt.base.names.BASE { find_base(mut p) }
             if n.name == nt.base.names.META && (name == nt.base.names.NAME || name == nt.base.names.CONTENT) { read_policy(mut p, node) }
@@ -295,7 +309,7 @@ priv fn attr_or_empty(p: Page, node: nt.base.NodeId, name: nt.base.Atom) -> str 
 priv fn refresh_style(mut p: Page, node: nt.base.NodeId, tells: bool) {
     let n = p.doc.node(node)
     if n.kind != .Element || n.flags & nt.dom.CONNECTED == 0 { return }
-    if n.flags & nt.dom.PARSING != 0 {
+    if n.flags & nt.dom.PARSING != 0 || p.gathers {
         if !p.unfinished.contains(node) { p.unfinished.push(node) }
         return
     }
@@ -319,6 +333,7 @@ priv fn refresh_style(mut p: Page, node: nt.base.NodeId, tells: bool) {
 priv fn put_sheet(mut p: Page, node: nt.base.NodeId, text: view str, url: view str, media: view str) {
     p.cssom.forget(node)
     p.styles.put_sheet(mut p.names, mut p.ledger, node, text, url, media)
+    p.styles.see_title(p.doc, node)
     ask_imports(mut p, node, true)
     p.invalidate(.Style)
 }
@@ -378,15 +393,13 @@ priv fn refresh_link(mut p: Page, node: nt.base.NodeId) {
     cancel_sheets(mut p, node)
     let rel = attr_or_empty(p, node, nt.base.names.REL)
     let sheet = false
-    let alternate = false
     for word in std.text.split_whitespace(rel) {
         if word.eq_ignore_ascii_case("stylesheet") { sheet = true }
-        if word.eq_ignore_ascii_case("alternate") { alternate = true }
     }
     let kind = attr_or_empty(p, node, nt.base.names.TYPE)
     let href = attr_or_empty(p, node, nt.base.names.HREF)
     let disabled = p.doc.attr(node, nt.base.names.DISABLED).is_some()
-    if !sheet || alternate || disabled || href.is_empty() || !kind.is_empty() && !kind.eq_ignore_ascii_case("text/css") {
+    if !sheet || disabled || href.is_empty() || !kind.is_empty() && !kind.eq_ignore_ascii_case("text/css") {
         drop_sheet(mut p, node)
         return
     }
@@ -454,7 +467,10 @@ priv fn ask(mut p: Page, url: view str, purpose: nt.net.Purpose, node: nt.base.N
         ask.credentials = if c.eq_ignore_ascii_case("use-credentials") { .Include } else { .SameOrigin }
     }
     let id = p.start(move ask)
-    p.pending.push(Pending { id, node, purpose, goal })
+    // Not for one that isn't of the chosen set, or is for another medium.
+    let blocks = goal is .Sheet | .Import && p.for_parser && p.doc.resolve(node) is .Some(n) && p.styles.fits_media(attr_or_empty(p, n, nt.base.names.MEDIA))
+        && (!nt.style.is_alternate(p.doc, n) || p.styles.is_enabled(node))
+    p.pending.push(Pending { id, node, purpose, goal, blocks })
     id
 }
 
@@ -583,6 +599,9 @@ priv fn finish(mut p: Page, id: nt.net.RequestId, move head: Option<nt.net.Head>
     if found == p.pending.len() { return }
     let job = p.pending[found]
     p.pending.retain({ x => x.id != id })
+    // Imports of the sheet are waited for like the sheet.
+    p.for_parser = job.blocks
+    defer { p.for_parser = false }
     let ok = false
     if head is .Some(h) {
         ok = is_usable(mut p, job, h)
@@ -615,10 +634,14 @@ priv fn finish(mut p: Page, id: nt.net.RequestId, move head: Option<nt.net.Head>
         .Sheet => {}
     }
     let .Some(node) = p.doc.resolve(job.node) else { return }
+    p.locked.retain({ x => x != job.node && p.doc.resolve(x).is_some() })
     let .Some(h) = head else {
-        sheet_failed(mut p, job.node, node)
+        p.locked.push(job.node)
+        let url = nt.net.Url.parse(attr_or_empty(p, node, nt.base.names.HREF), .Some(p.base_url.clone())) ?? missing_url()
+        sheet_failed(mut p, job.node, node, url.href())
         return
     }
+    if h.access == .Opaque { p.locked.push(job.node) }
     if ok {
         let media = attr_or_empty(p, node, nt.base.names.MEDIA)
         let text = css_text(mut p, body, h.charset(), node)
@@ -626,11 +649,12 @@ priv fn finish(mut p: Page, id: nt.net.RequestId, move head: Option<nt.net.Head>
         sheet_ready(mut p, job.node, node)
         return
     }
-    sheet_failed(mut p, job.node, node)
+    sheet_failed(mut p, job.node, node, h.url)
 }
 
-priv fn sheet_failed(mut p: Page, target: nt.base.NodeRef, node: nt.base.NodeId) {
-    drop_sheet(mut p, node)
+/// The element has an empty sheet then.
+priv fn sheet_failed(mut p: Page, target: nt.base.NodeRef, node: nt.base.NodeId, url: view str) {
+    put_sheet(mut p, node, "", url, attr_or_empty(p, node, nt.base.names.MEDIA))
     p.later.push(.Dispatch { target, name: nt.base.names.ERROR, bubbles: false, cancelable: false })
 }
 
@@ -685,7 +709,7 @@ fn request_fonts(mut p: Page) {
     for r in p.styles.text.take_face_requests() {
         let url = nt.net.Url.parse(r.url, .None) ?? missing_url()
         let id = p.start(nt.net.Ask.get(url, .Font, p.net_owner, p.url))
-        p.pending.push(Pending { id, node: p.doc.handle(nt.dom.ROOT), purpose: .Font, goal: .Font { face: r.face } })
+        p.pending.push(Pending { id, node: p.doc.handle(nt.dom.ROOT), purpose: .Font, goal: .Font { face: r.face }, blocks: false })
     }
 }
 
@@ -712,9 +736,14 @@ pub fn Page.fonts_loading(p: Page) -> bool {
     !p.fonts.is_empty()
 }
 
-/// Whether a sheet that scripts must wait for is still loading.
+/// Whether a sheet that scripts must wait for is still loading. For those that scripts add, no other waits.
+pub fn Page.blocks_scripts(p: Page) -> bool { p.pending.any({ x => x.blocks }) }
+
+/// Whether a sheet of the page is still loading.
 pub fn Page.sheets_pending(p: Page) -> bool {
     for x in p.pending {
+        // One that is not of the chosen set doesn't count.
+        if x.goal == .Sheet && nt.style.is_alternate(p.doc, x.node.node) && !p.styles.is_enabled(x.node) { continue }
         if x.goal is .Sheet | .Import { return true }
     }
     false
