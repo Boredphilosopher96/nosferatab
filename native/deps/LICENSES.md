@@ -14,8 +14,8 @@ program under the MIT license.
 | Crates below them: icu_calendar, zerovec, zoneinfo64 and others of ICU4X | [ICU4X](https://github.com/unicode-org/icu4x) | Unicode License v3 |
 | Crates below them: calendrical_calculations | ICU4X | Apache 2.0 |
 | Crates below them: libm, core_maths, num-traits, diplomat-runtime, smallvec and others | crates.io, see `temporal/Cargo.lock` | MIT, or MIT or Apache 2.0 |
-| Skia m158 | [skia-builder](https://github.com/olilarkin/skia-builder) archive | [BSD 3-Clause](https://github.com/google/skia/blob/main/LICENSE) |
-| In that archive: libpng, zlib | Skia's `third_party` | PNG Reference Library License, zlib |
+| Skia at the commit of Chromium 161 | [google/skia](https://github.com/google/skia), compiled here | [BSD 3-Clause](https://github.com/google/skia/blob/main/LICENSE) |
+| skia-builder m158 archive: libpng, zlib | Skia's `third_party` | PNG Reference Library License, zlib |
 | In that archive: libjpeg-turbo | Skia's `third_party` | IJG, BSD 3-Clause and zlib. This software is based in part on the work of the Independent JPEG Group |
 | In that archive: libwebp | Skia's `third_party` | BSD 3-Clause |
 | In that archive: Wuffs | Skia's `third_party` | Apache 2.0 or MIT |
