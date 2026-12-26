@@ -5,20 +5,22 @@ namespace nt.paint
 /// How many nested decorations a piece of text can show. Pages have one or two.
 priv const MAX_DECORATIONS: u64 = 32
 
-/// A text piece on the page, and what its decorations need to know.
+/// Text on the page, and what its decorations need to know. The lines run along a fragment with those that
+/// go on in other fonts, the glyphs are those of the fragment alone.
 @derive(Copy)
 priv struct Words {
-    /// Of the first font, across the line. A piece in another font has its lines in the same place.
-    height: i32
+    /// The fragments, of which the last one is `end - 1`.
+    from: u64
+    end: u64
     x: f32
     /// Page y of the top of the text's box and of its baseline.
     top: nt.base.Lu
     baseline: nt.base.Lu
     width: f32
-    /// Page y of the baseline of the line's own text, which carries a block's decorations.
-    root: nt.base.Lu
-    /// Page x of the line.
-    start: nt.base.Lu
+    height: f32
+    /// The line that it is on.
+    line: u32
+    rtl: bool
     run: nt.text.Run
     /// The font of `run` with its smoothing.
     font: nt.base.FontId
@@ -62,16 +64,17 @@ priv fn put_upright(mut l: List, glyphs: [nt.text.Glyph], x: f32, y: f32) -> f32
 /// With `flat` all is in that color and without shadows: black for a background clipped to the text, or the
 /// color of `::selection`.
 priv fn paint_text(
-    mut l: List, styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, fragment: u64, flat: Option<nt.base.Color>
+    mut l: List, doc: nt.dom.Doc, styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, fragment: u64, flat: Option<nt.base.Color>
 ) needs { nt.text.Shaper } {
+    let f = tree.fragments[fragment]
     let at = p.places[fragment]
-    let decors: view Vec<Decor> = p.decors
-    let id = tree.fragments[fragment].style
-    let text = styles.text_of(id)
-    if text.visibility != .Visible { return }
-    let piece = tree.pieces[tree.fragments[fragment].text.to_u64()]
+    let id = f.style
+    if styles.text_of(id).visibility != .Visible { return }
+    let piece = tree.pieces[f.text.to_u64()]
+    let mode = styles.writing_mode(id)
+    let is_turned = nt.style.is_vertical(mode)
     // Lines that run down the page don't show highlights yet.
-    let marks = if flat.is_some() || nt.style.is_vertical(styles.writing_mode(id)) { p.lights.spans.view_of()[0..0] } else { p.lights.on(tree.fragments[fragment]) }
+    let marks = if flat.is_some() || is_turned { p.lights.spans.view_of()[0..0] } else { p.lights.on(f) }
     if piece.glyph_count == 0 {
         if marks.len() != 0 { paint_marked_break(mut l, styles, tree, p, fragment, marks) }
         return
@@ -79,10 +82,7 @@ priv fn paint_text(
     // PhysicalBoxRect in text_fragment_painter.cc, which keeps the distances of the lines even.
     // Lines under the text don't follow, as OffsetFromDecoratingBox takes them back.
     let top = nt.base.Lu.from_px(at.frame.round()).add(at.y.sub(at.frame))
-    let mode = styles.writing_mode(id)
-    let is_turned = nt.style.is_vertical(mode)
-    let baseline = top.add(piece.baseline)
-    let size = nt.base.Size { w: tree.fragments[fragment].rect.w, h: tree.fragments[fragment].rect.h }
+    let size = nt.base.Size { w: f.rect.w, h: f.rect.h }
     if is_turned {
         l.save()
         turn_text(mut l, mode, at.x, top, size)
@@ -90,49 +90,122 @@ priv fn paint_text(
     }
     let (x, width) = (at.x.to_f64().to_f32(), size.w.to_f64().to_f32())
     let w = Words {
-        height: size.h.round(), x, top, baseline, width, line_x: x, line_width: width
-        // Vertical text does without the decorating box. TextDecorationInfo::ResolveDecorationAt.
-        root: if is_turned { baseline } else { at.baseline ?? at.y.add(piece.baseline) }, start: if is_turned { at.x } else { at.start }
-        run: piece.run, font: smoothed(styles, id, piece.run.font), first: piece.first_glyph, count: piece.glyph_count, is_turned, waits: piece.waits
+        from: fragment, end: fragment + 1, x, top, baseline: top.add(piece.baseline), width, height: size.h.to_f64().to_f32(), line: at.line
+        rtl: styles.text_of(id).rtl, run: piece.run, font: smoothed(styles, id, piece.run.font), first: piece.first_glyph, count: piece.glyph_count
+        waits: piece.waits, is_turned, line_x: x, line_width: width
     }
+    // An ellipsis has neither lines nor marks: <https://github.com/w3c/csswg-drafts/issues/6531>.
+    let plain = f.edges & nt.layout.ELLIPSIS != 0
     // The outermost element's lines are drawn first.
-    let chain: [u32; 32] = [0; 32]
-    let n: u64 = 0
-    let d = at.decor
-    while d != 0 && n < MAX_DECORATIONS {
-        chain[n] = d
-        n += 1
-        d = decors[d.to_u64()].outer
+    let chain = chain_at(p, if plain { 0 } else { at.decor })
+    let lines: u8 = 0
+    for k in 0..chain.count { lines |= styles.paint_of(p.decors[chain.rows[k].to_u64()].style).decoration.lines }
+    let dot: Option<Dot> = if p.has_marks && !plain && nt.layout.has_emphasis(styles, id) { mark_in(p, tree, fragment) } else { .None }
+    let text: view str = if lines != 0 || dot is .Some(_) { text_behind(doc, tree, fragment) } else { "" }
+    if marks.len() != 0 { paint_marked(mut l, styles, tree, p, fragment, w, chain, marks, text) } else {
+        paint_plain(mut l, styles, tree, p, fragment, w, chain, lines, dot, text, flat)
     }
-    if marks.len() != 0 {
-        paint_marked(mut l, styles, tree, p, fragment, w, chain[0..n], marks)
-        return
-    }
+    if marks.len() != 0 && dot is .Some(m) { put_marks(mut l, tree, fragment, x, w.baseline.round(), m, styles.text_of(id).letter_spacing, text, .Fill(mark_color(styles, id))) }
+    if is_turned { l.restore() }
+}
+
+/// Text without highlights.
+priv fn paint_plain(
+    mut l: List, styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, fragment: u64, w: Words, chain: Chain, lines: u8, dot: Option<Dot>, text: str
+    flat: Option<nt.base.Color>
+) needs { nt.text.Shaper } {
+    let f = tree.fragments[fragment]
+    let id = f.style
     let shadows: Option<view nt.css.Value> = if flat.is_some() { .None } else { text_shadow_of(styles, id) }
     let color = flat ?? text_color(styles, id)
+    let stroke = stroke_of(styles, id, flat)
+    let stroke_first = stroke is .Some(_) && !fills_first(styles, id)
+    // Under lines, shadows have a pass of their own, which Blink draws with the strokes again.
+    let shadows_first = shadows is .Some(_) && lines != 0
+    if stroke is .Some(s) && stroke_first && (lines == 0 || shadows_first) { put_run(mut l, tree, w, s) }
     if shadows is .Some(all) {
-        let last = entry_count(all) - 1
-        for i in 0..last + 1 {
-            if shadow_in(styles, id, entry(all, last - i)) is .Some(s) && alpha(s.color) != 0 { put_run(mut l, tree, w, s.color, .Some(s)) }
+        for back in 0..entry_count(all) {
+            if shadow_in(styles, id, entry(all, entry_count(all) - 1 - back)) is .Some(s) && alpha(s.color) != 0 { put_run(mut l, tree, w, .Shadow(s)) }
+        }
+        if stroke is .Some(s) && !stroke_first && lines != 0 { put_run(mut l, tree, w, s) }
+        if lines != 0 { mark_shadows(mut l, styles, tree, fragment, w, dot, all, text) }
+    }
+    if lines & (nt.style.UNDERLINE | nt.style.OVERLINE) != 0 && f.edges & nt.layout.CONTINUES == 0 {
+        paint_all_lines(mut l, styles, tree, p, chain, decorated(tree, p, fragment, w), shadows, id, text, nt.style.UNDERLINE | nt.style.OVERLINE, flat)
+    }
+    if stroke is .Some(s) && stroke_first && lines != 0 { put_run(mut l, tree, w, s) }
+    if alpha(color) != 0 { put_run(mut l, tree, w, .Fill(color)) }
+    if stroke is .Some(s) && !stroke_first { put_run(mut l, tree, w, s) }
+    if dot is .Some(m) {
+        if shadows is .Some(all) && lines == 0 { mark_shadows(mut l, styles, tree, fragment, w, dot, all, text) }
+        let own = flat ?? mark_color(styles, id)
+        let spacing = styles.text_of(id).letter_spacing
+        let y = w.baseline.round()
+        if stroke is .Some(s) && stroke_first { put_marks(mut l, tree, fragment, w.x, y, m, spacing, text, s) }
+        if alpha(own) != 0 { put_marks(mut l, tree, fragment, w.x, y, m, spacing, text, .Fill(own)) }
+        if stroke is .Some(s) && !stroke_first { put_marks(mut l, tree, fragment, w.x, y, m, spacing, text, s) }
+    }
+    // The last font's text is there now, so that the lines through all of it can be drawn.
+    if lines & nt.style.LINE_THROUGH != 0 && !carries_on(tree, fragment + 1) {
+        let from = fragment
+        while tree.fragments[from].edges & nt.layout.CONTINUES != 0 && from > 0 && tree.fragments[from - 1].kind == .Text { from -= 1 }
+        paint_all_lines(mut l, styles, tree, p, chain, decorated(tree, p, from, w), shadows, id, text, nt.style.LINE_THROUGH, flat)
+    }
+}
+
+/// `w` from fragment `first` on, with all that goes on in other fonts.
+priv fn decorated(tree: nt.layout.Tree, p: Plan, first: u64, w: Words) -> Words {
+    let end = first + 1
+    let size = tree.fragments[first].rect
+    let width = if w.is_turned { size.h } else { size.w }
+    while carries_on(tree, end) {
+        // What an ellipsis stands for has no line.
+        let r = tree.fragments[end].rect
+        if tree.fragments[end].edges & (nt.layout.CUT_OFF | nt.layout.HIDDEN) == 0 { width = width.add(if w.is_turned { r.h } else { r.w }) }
+        end += 1
+    }
+    let x = if first == w.from { w.x } else { w.x - start_of(p, w, w.from) + start_of(p, w, first) }
+    Words { from: first, end, x, width: width.to_f64().to_f32(), line_x: x, line_width: width.to_f64().to_f32(), ..w }
+}
+
+/// Where a fragment starts along the lines, from the same place for all of a line.
+priv fn start_of(p: Plan, w: Words, i: u64) -> f32 { (if w.is_turned { p.places[i].y } else { p.places[i].x }).to_f64().to_f32() }
+
+priv fn mark_shadows(
+    mut l: List, styles: nt.style.Styles, tree: nt.layout.Tree, fragment: u64, w: Words, dot: Option<Dot>, all: nt.css.Value, text: str
+) {
+    let .Some(m) = dot else { return }
+    let id = tree.fragments[fragment].style
+    for back in 0..entry_count(all) {
+        let .Some(s) = shadow_in(styles, id, entry(all, entry_count(all) - 1 - back)) else { continue }
+        if alpha(s.color) != 0 { put_marks(mut l, tree, fragment, w.x, w.baseline.round(), m, styles.text_of(id).letter_spacing, text, .Shadow(s)) }
+    }
+}
+
+priv fn mark_color(styles: nt.style.Styles, id: nt.base.StyleId) -> nt.base.Color {
+    if styles.rare_inherited_of(id).get(nt.css.prop.TEXT_EMPHASIS_COLOR) is .Some(v) && color_in(styles, id, v) is .Some(c) { return c.to_rgba() }
+    styles.text_of(id).color
+}
+
+/// All lines under and over the text, or all through it, each after its shadows.
+priv fn paint_all_lines(
+    mut l: List, styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, chain: Chain, w: Words, shadows: Option<view nt.css.Value>, id: nt.base.StyleId, text: str
+    wanted: u8, flat: Option<nt.base.Color>
+) needs { nt.text.Shaper } {
+    if shadows is .Some(all) {
+        for back in 0..entry_count(all) {
+            let .Some(s) = shadow_in(styles, id, entry(all, entry_count(all) - 1 - back)) else { continue }
+            if alpha(s.color) == 0 { continue }
+            l.shadow_layer(s, room_of(w, styles.font_of(id).size))
+            for k in 0..chain.count { paint_lines(mut l, styles, tree, p, chain, k, w, id, text, wanted, .Some(nt.base.BLACK)) }
+            l.restore()
         }
     }
-    let lines: u8 = 0
-    for k in 0..n { lines |= styles.paint_of(decors[chain[k].to_u64()].style).decoration.lines }
-    for wanted in [nt.style.UNDERLINE | nt.style.OVERLINE, nt.style.LINE_THROUGH] {
-        if shadows is .Some(all) && lines & wanted != 0 {
-            let last = entry_count(all) - 1
-            for i in 0..last + 1 {
-                let .Some(s) = shadow_in(styles, id, entry(all, last - i)) else { continue }
-                if alpha(s.color) == 0 { continue }
-                l.shadow_layer(s, room_of(w, size.h))
-                for k in 0..n { paint_lines(mut l, styles, tree, decors[chain[n - 1 - k].to_u64()], w, id, wanted, .Some(nt.base.BLACK)) }
-                l.restore()
-            }
-        }
-        for k in 0..n { paint_lines(mut l, styles, tree, decors[chain[n - 1 - k].to_u64()], w, id, wanted, flat) }
-        if wanted != nt.style.LINE_THROUGH && alpha(color) != 0 { put_run(mut l, tree, w, color, .None) }
-    }
-    if is_turned { l.restore() }
+    // The gaps that one line leaves around descenders are gaps in the next ones too.
+    let clips = wanted != nt.style.LINE_THROUGH && skips_ink(styles, id) != .None
+    if clips { l.save() }
+    for k in 0..chain.count { paint_lines(mut l, styles, tree, p, chain, k, w, id, text, wanted, flat) }
+    if clips { l.restore() }
 }
 
 /// FontPlatformData::CreateSkFont in font_platform_data_mac.mm: the font as `OP_GLYPHS` has it.
@@ -148,9 +221,9 @@ fn smoothed(styles: nt.style.Styles, id: nt.base.StyleId, font: nt.base.FontId) 
 }
 
 /// Where text and its lines can draw. Lines lie within twice the font's size of the text.
-priv fn room_of(w: Words, height: nt.base.Lu) -> RectF {
-    let room = 2.0 * w.run.size
-    RectF { x: w.x, y: w.top.to_f64().to_f32() - room, w: w.width, h: height.to_f64().to_f32() + 2.0 * room }
+priv fn room_of(w: Words, size: f32) -> RectF {
+    let room = 2.0 * size
+    RectF { x: w.x, y: w.top.to_f64().to_f32() - room, w: w.width, h: w.height + 2.0 * room }
 }
 
 priv fn text_shadow_of(styles: nt.style.Styles, id: nt.base.StyleId) -> Option<view nt.css.Value> {
@@ -161,8 +234,35 @@ priv fn text_shadow_of(styles: nt.style.Styles, id: nt.base.StyleId) -> Option<v
     }
 }
 
+/// `-webkit-text-stroke`, if it shows.
+priv fn stroke_of(styles: nt.style.Styles, id: nt.base.StyleId, flat: Option<nt.base.Color>) -> Option<Pass> {
+    if styles.style(id).rare_inherited == 0 { return .None }
+    let rare = styles.rare_inherited_of(id)
+    let width = match rare.get(nt.css.prop.WEBKIT_TEXT_STROKE_WIDTH)? {
+        .Kw(k) => styles.font_of(id).size * (if k.raw == nt.css.kw.THIN { 1.0f32 } else if k.raw == nt.css.kw.THICK { 5.0f32 } else { 3.0f32 }) / 48.0
+        v => length_in(v, 0.0) ?? 0.0
+    }
+    if !(width > 0.0) { return .None }
+    let color = if flat is .Some(c) { c } else if rare.get(nt.css.prop.WEBKIT_TEXT_STROKE_COLOR) is .Some(v) && color_in(styles, id, v) is .Some(c) { c.to_rgba() }
+        else { styles.text_of(id).color }
+    if alpha(color) == 0 { .None } else { .Some(.Stroke(color, width)) }
+}
+
+/// Glyphs are drawn once for each of these.
+@derive(Copy)
+priv enum Pass { Fill(nt.base.Color), Stroke(nt.base.Color, f32), Shadow(Shadow) }
+
+/// The caller adds the glyphs.
+priv fn start_glyphs(mut l: List, font: nt.base.FontId, size: f32, count: u32, pass: Pass) {
+    match pass {
+        .Fill(color) => l.glyphs(font, size, color, count)
+        .Stroke(color, width) => l.stroke_glyphs(font, size, color, width, count)
+        .Shadow(s) => l.shadow_glyphs(font, size, s, count)
+    }
+}
+
 /// The glyphs of a piece, or only their shadow. The baseline is on a whole px, before any scaling.
-priv fn put_run(mut l: List, tree: nt.layout.Tree, w: Words, color: nt.base.Color, shadow: Option<Shadow>) {
+priv fn put_run(mut l: List, tree: nt.layout.Tree, w: Words, pass: Pass) {
     if w.waits { return }
     let from = w.first.to_u64()
     let end = from + w.count.to_u64()
@@ -178,11 +278,8 @@ priv fn put_run(mut l: List, tree: nt.layout.Tree, w: Words, color: nt.base.Colo
         let to = std.num.min(end, from + MAX_GLYPHS)
         let count = (to - from).to_u32()
         let glyphs = tree.glyphs.view_of()[from..to]
-        // The shadow turns with the letters, as it does in Chromium.
-        match shadow {
-            .Some(s) => l.shadow_glyphs(w.font, w.run.size, s, count)
-            .None => l.glyphs(w.font, w.run.size, color, count)
-        }
+        // A shadow turns with the letters, as it does in Chromium.
+        start_glyphs(mut l, w.font, w.run.size, count, pass)
         if w.run.upright { down = put_upright(mut l, glyphs, w.x, y + down) - y } else { put_glyphs(mut l, glyphs, w.x, y) }
         from = to
     }
@@ -190,14 +287,11 @@ priv fn put_run(mut l: List, tree: nt.layout.Tree, w: Words, color: nt.base.Colo
 }
 
 /// ComputeThickness and TextDecorationThickness::Resolve.
-priv fn thickness_of(styles: nt.style.Styles, t: nt.style.Thickness, size: f32, font: nt.base.FontId) -> f32 needs { nt.text.Shaper } {
+priv fn thickness_of(styles: nt.style.Styles, t: nt.style.Thickness, size: f32, from_font: f32) -> f32 {
     let v = size / 10.0
     match t {
         .Auto => {}
-        .FromFont => {
-            let m = nt.text.Shaper.metrics(font, size)
-            if m.underline_thickness > 0.0 { v = m.underline_thickness }
-        }
+        .FromFont => { if from_font > 0.0 { v = from_font } }
         .Length(len) => {
             if styles.resolve(len, nt.base.Lu.from_f64(size.to_f64())) is .Some(px) { v = px.to_f64().to_f32().round() }
         }
@@ -205,91 +299,146 @@ priv fn thickness_of(styles: nt.style.Styles, t: nt.style.Thickness, size: f32, 
     maxf(v, 1.0)
 }
 
-/// One element's lines along one piece of text, as far as they are among `wanted`: under and over it before
-/// the text is drawn, through it after. `paint` replaces the color of the lines.
+/// The lines of decoration `depth` of `chain` along some text, as far as they are among `wanted`: under and
+/// over it before the text is drawn, through it after. `paint` replaces the color of the lines.
 priv fn paint_lines(
-    mut l: List, styles: nt.style.Styles, tree: nt.layout.Tree, d: Decor, w: Words, id: nt.base.StyleId, wanted: u8
+    mut l: List, styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, chain: Chain, depth: u64, w: Words, id: nt.base.StyleId, text: str, wanted: u8
     paint: Option<nt.base.Color>
 ) needs { nt.text.Shaper } {
+    let d = p.decors[chain.rows[depth].to_u64()]
     let look = styles.paint_of(d.style).decoration
+    if look.lines & wanted == 0 { return }
+    // Vertical text does without the decorating box. TextDecorationInfo::ResolveDecorationAt.
+    let inline: Option<nt.base.Point> = if d.line == w.line && !w.is_turned { d.at } else { .None }
+    // The lines keep one height along the whole element, set by the element's own font. For a block's
+    // that is the font of the line.
+    let face = face_for(p, styles, if inline is .Some(_) { d.style } else if w.is_turned { id } else { style_of_line(tree, w.line.to_u64()) }, w)
+    let origin = match inline {
+        .Some(o) => o
+        .None => if w.is_turned { nt.base.Point { x: nt.base.Lu.from_f64(w.x.to_f64()), y: w.baseline.sub(nt.base.Lu.from_px(face.ascent)) } } else {
+            let line = p.places[w.line.to_u64()]
+            nt.base.Point { x: line.x, y: line.y.add(tree.fragments[w.line.to_u64()].line_baseline()).sub(nt.base.Lu.from_px(face.ascent)) }
+        }
+    }
+    if inline is .Some(_) && nt.layout.trims_of(styles, d.style) & nt.layout.TRIM_START != 0 {
+        // `text-box-trim` lowers the top of an inline box, but not its line.
+        let m = nt.text.round_metrics(nt.text.Shaper.metrics(w.run.font, face.size))
+        origin.y = origin.y.sub(nt.base.Lu.from_px(m.ascent).sub(nt.layout.text_edge(styles, d.style, m).over))
+    }
+    let thick = thickness_of(styles, look.thickness, face.size, face.underline_thickness)
+    let (left, right) = insets_at(p, styles, w.from, depth, d.style, thick, w.rtl)
+    let line = RectF { x: w.line_x + left, y: 0.0, w: maxf(w.line_width - left - right, 0.0), h: thick }
+    put_lines(mut l, styles, tree, p, d.style, face, origin, line, w, id, text, wanted, paint ?? line_color(styles, d.style))
+}
+
+/// The same for the lines that `style` asks for, along `at`, whose y doesn't count. `origin` is the corner of
+/// the box that they decorate.
+priv fn put_lines(
+    mut l: List, styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, style: nt.base.StyleId, face: Face, origin: nt.base.Point, at: RectF, w: Words
+    id: nt.base.StyleId, text: str, wanted: u8, color: nt.base.Color
+) {
+    let look = styles.paint_of(style).decoration
     let lines = look.lines & wanted
-    if lines == 0 { return }
-    // DecorationColorIncludingFallback.
-    let own = if look.color == .CurrentColor { text_color(styles, d.style) } else { color_of(styles, d.style, look.color) }
-    let color = paint ?? own
-    // The lines keep one height along the whole element, set by the element's own font.
-    let size = styles.font_of(if w.is_turned { id } else { d.style }).size
-    let ascent = if size == w.run.size { w.baseline.sub(w.top).round() } else { nt.text.Shaper.metrics(w.run.font, size).ascent.round().to_i32() }
-    let thick = thickness_of(styles, look.thickness, size, w.run.font)
+    let (size, thick) = (face.size, at.h)
     let top = w.top.to_f64().to_f32()
-    let shift = w.line_x - (if w.is_turned { w.start } else { d.start ?? w.start }).to_f64().to_f32()
+    let shift = at.x - origin.x.to_f64().to_f32()
     if lines & nt.style.LINE_THROUGH != 0 {
-        let y = 2.0 * ascent.to_f32() / 3.0 - thick / 2.0
-        paint_line(mut l, look.style, RectF { x: w.line_x, y: top + y, w: w.line_width, h: thick }, (thick + 1.0).floor(), 0.0, shift, color)
-        return
+        let y = 2.0 * face.ascent.to_f32() / 3.0 - thick / 2.0
+        paint_line(mut l, look.style, RectF { y: top + y, ..at }, (thick + 1.0).floor(), 0.0, shift, color)
     }
     // Around a central baseline the lines keep clear of the em box. ComputeUnderlineOffsetForUnder.
-    if styles.has_central_baseline(id) {
-        let height = w.height
-        if size != w.run.size {
-            let m = nt.text.Shaper.metrics(w.run.font, size)
-            height = m.ascent.round().to_i32() + m.descent.round().to_i32()
-        }
-        if lines & nt.style.UNDERLINE != 0 {
-            let more = styles.resolve(styles.text_of(d.style).underline_offset, nt.base.Lu.from_f64(size.to_f64())) ?? nt.base.Lu.zero()
-            let below = nt.base.Lu.from_px(height).add(nt.base.Lu.from_f64(size.to_f64())).to_f64() / 2.0 + more.to_f64()
-            let line = RectF { x: w.line_x, y: top + below.floor().to_f32() + 1.0, w: w.line_width, h: thick }
-            paint_skipping(mut l, styles, tree, look.style, line, thick + 1.0, w, id, shift, color)
-        }
-        if lines & nt.style.OVERLINE != 0 {
-            let line = RectF { x: w.line_x, y: top - (height % 2).to_f32() - thick.floor(), w: w.line_width, h: thick }
-            paint_skipping(mut l, styles, tree, look.style, line, -(thick + 1.0), w, id, shift, color)
-        }
-        return
-    }
+    let is_central = styles.has_central_baseline(id)
+    let height = face.ascent + face.descent
     if lines & nt.style.UNDERLINE != 0 {
-        // ComputeUnderlineOffsetAuto, then OffsetFromDecoratingBox.
-        let auto = true
-        let more: f32 = 0.0
-        if styles.resolve(styles.text_of(d.style).underline_offset, nt.base.Lu.from_f64(size.to_f64())) is .Some(px) {
-            auto = false
-            more = px.to_f64().to_f32()
+        let more: Option<f32> = styles.resolve(styles.text_of(style).underline_offset, nt.base.Lu.from_f64(size.to_f64())).map({ move px => px.to_f64().to_f32() })
+        let offset: f32 = 0.0
+        if is_central {
+            offset = (nt.base.Lu.from_px(height).add(nt.base.Lu.from_f64(size.to_f64())).to_f64() / 2.0 + (more ?? 0.0).to_f64()).floor().to_f32() + 1.0
+        } else {
+            offset = underline_offset(underline_place(styles, style), face, more, thick).to_f32()
+            // OffsetFromDecoratingBox.
+            offset += origin.y.sub(w.top).to_f64().to_f32()
         }
-        let gap = if auto { maxi(1, (thick / 2.0).ceil().to_i32()) } else { 0 }
-        let offset = (ascent + gap).to_f32() + more.round()
-        let box = d.top ?? w.root.sub(nt.base.Lu.from_px(ascent))
-        if d.top.is_some() && nt.layout.trims_of(styles, d.style) & nt.layout.TRIM_START != 0 {
-            // `text-box-trim` lowers the top of an inline box, but not its line.
-            let m = nt.text.round_metrics(nt.text.Shaper.metrics(w.run.font, size))
-            box = box.sub(nt.base.Lu.from_px(m.ascent).sub(nt.layout.text_edge(styles, d.style, m).over))
-        }
-        offset += box.sub(w.top).to_f64().to_f32()
-        let line = RectF { x: w.line_x, y: top + offset, w: w.line_width, h: thick }
-        paint_skipping(mut l, styles, tree, look.style, line, thick + 1.0, w, id, shift, color)
+        let line = RectF { y: top + offset, ..at }
+        clip_gaps(mut l, styles, tree, p, look.style, line, thick + 1.0, w, id, text)
+        paint_line(mut l, look.style, line, thick + 1.0, thick + 1.0, shift, color)
     }
     if lines & nt.style.OVERLINE != 0 {
-        let line = RectF { x: w.line_x, y: top - thick.floor(), w: w.line_width, h: thick }
-        paint_skipping(mut l, styles, tree, look.style, line, -(thick + 1.0), w, id, shift, color)
+        let line = RectF { y: top - (if is_central { (height % 2).to_f32() } else { 0.0 }) - thick.floor(), ..at }
+        clip_gaps(mut l, styles, tree, p, look.style, line, -(thick + 1.0), w, id, text)
+        paint_line(mut l, look.style, line, -(thick + 1.0), -(thick + 1.0), shift, color)
     }
 }
 
+/// The first font of a style, or that of the text when nothing asked for it before painting.
+priv fn face_for(p: Plan, styles: nt.style.Styles, style: nt.base.StyleId, w: Words) -> Face needs { nt.text.Shaper } {
+    if face_in(p, style) is .Some(f) { return f }
+    let size = styles.font_of(style).size
+    let raw = nt.text.Shaper.metrics(w.run.font, size)
+    let m = nt.text.round_metrics(raw)
+    Face {
+        style: style.raw, size, ascent: m.ascent, descent: m.descent, em_descent: nt.layout.em_box(raw.em_ascent, size).1
+        underline_offset: raw.underline_offset, underline_thickness: raw.underline_thickness, mark: .None
+    }
+}
+
+/// `text-underline-position` in lines that go across. `left` and `right` say nothing there.
+@derive(Copy, Eq)
+priv enum UnderlinePlace { Auto, FromFont, Under }
+
+priv fn underline_place(styles: nt.style.Styles, id: nt.base.StyleId) -> UnderlinePlace {
+    if styles.style(id).rare_inherited == 0 { return .Auto }
+    let .Some(v) = styles.rare_inherited_of(id).get(nt.css.prop.TEXT_UNDERLINE_POSITION) else { return .Auto }
+    if nt.style.has_word(v, nt.css.kw.UNDER) { return .Under }
+    if nt.style.has_word(v, nt.css.kw.FROM_FONT) { .FromFont } else { .Auto }
+}
+
+/// TextDecorationOffset::ComputeUnderlineOffset. `more` is `text-underline-offset` unless that is `auto`.
+priv fn underline_offset(at: UnderlinePlace, face: Face, more: Option<f32>, thick: f32) -> i32 {
+    let px = more ?? 0.0
+    match at {
+        .Under => nt.base.Lu.from_px(face.ascent).add(face.em_descent).add(nt.base.Lu.from_f64(px.to_f64())).floor() + 1
+        .FromFont => (face.ascent.to_f32() + face.underline_offset + px).round().to_i32()
+        .Auto => face.ascent + (if more is .None { maxi(1, (thick / 2.0).ceil().to_i32()) } else { 0 }) + px.round().to_i32()
+    }
+}
+
+@derive(Copy, Eq)
+priv enum SkipInk { None, Auto, All }
+
+priv fn skips_ink(styles: nt.style.Styles, id: nt.base.StyleId) -> SkipInk {
+    if styles.style(id).rare_inherited == 0 { return .Auto }
+    let .Some(v) = styles.rare_inherited_of(id).get(nt.css.prop.TEXT_DECORATION_SKIP_INK) else { return .Auto }
+    if v.is_kw(nt.css.kw.NONE) { .None } else if v.is_kw(nt.css.kw.ALL) { .All } else { .Auto }
+}
+
 /// TextPainter::ClipDecorationLine: `text-decoration-skip-ink` leaves room around descenders.
-priv fn paint_skipping(
-    mut l: List, styles: nt.style.Styles, tree: nt.layout.Tree, style: nt.style.DecorationStyle, line: RectF, second: f32
-    w: Words, id: nt.base.StyleId, shift: f32, color: nt.base.Color
+priv fn clip_gaps(
+    mut l: List, styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, style: nt.style.DecorationStyle, line: RectF, second: f32, w: Words, id: nt.base.StyleId, text: str
 ) {
+    let skips = skips_ink(styles, id)
+    if skips == .None { return }
     let bounds = line_bounds(style, line, second, second)
     let base = w.baseline.round().to_f32()
-    let through = styles.rare_inherited_of(id).get(nt.css.prop.TEXT_DECORATION_SKIP_INK) is .Some(v) && v.is_kw(nt.css.kw.NONE)
-    let skips = w.count.to_u64() <= MAX_GLYPHS && !through && !w.run.upright
-    if skips {
-        l.save()
-        l.clip_ink(w.run.font, w.run.size, bounds.y + 0.5, bounds.bottom() - 0.5, minf(line.h, 13.0), w.count)
-        let from = w.first.to_u64()
-        put_glyphs(mut l, tree.glyphs.view_of()[from..from + w.count.to_u64()], w.x, base)
+    for i in w.from..w.end {
+        if tree.fragments[i].edges & (nt.layout.CUT_OFF | nt.layout.HIDDEN) != 0 { continue }
+        let piece = tree.pieces[tree.fragments[i].text.to_u64()]
+        if piece.glyph_count == 0 || piece.run.upright || piece.glyph_count.to_u64() > MAX_GLYPHS { continue }
+        let glyphs = tree.glyphs.view_of()[piece.first_glyph.to_u64()..(piece.first_glyph + piece.glyph_count).to_u64()]
+        let count = piece.glyph_count
+        if skips == .Auto { for g in glyphs { if !interrupts(char_of(text, g)) { count -= 1 } } }
+        if count == 0 { continue }
+        l.clip_ink(piece.run.font, piece.run.size, bounds.y + 0.5, bounds.bottom() - 0.5, minf(line.h, 13.0), count)
+        let pen = if i == w.from { w.x } else { w.x + start_of(p, w, i) - start_of(p, w, w.from) }
+        if count == piece.glyph_count {
+            put_glyphs(mut l, glyphs, pen, base)
+            continue
+        }
+        for g in glyphs {
+            if interrupts(char_of(text, g)) { l.glyph(GlyphAt { id: g.id, x: pen + g.dx, y: base + g.dy }) }
+            pen += g.advance
+        }
     }
-    paint_line(mut l, style, line, second, second, shift, color)
-    if skips { l.restore() }
 }
 
 /// DecorationLinePainter::Bounds.

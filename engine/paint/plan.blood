@@ -21,10 +21,8 @@ priv struct Place {
     layer: u32
     /// Row in `Plan.decors` of the innermost decoration, or 0.
     decor: u32
-    /// Page y of the baseline of the line's own text.
-    baseline: Option<nt.base.Lu>
-    /// Page x of the line.
-    start: nt.base.Lu
+    /// The line that the text is on, or 0.
+    line: u32
     /// What the fragments below hold, up to the next layer. Lets a walk skip whole subtrees.
     below: u8
 }
@@ -75,10 +73,10 @@ priv struct Layer {
 priv struct Decor {
     outer: u32
     style: nt.base.StyleId
-    /// Page y of the decorating box, for an inline box. A block decorates each line's root.
-    top: Option<nt.base.Lu>
-    /// Page x where the decorating box's content starts, for an inline box.
-    start: Option<nt.base.Lu>
+    /// Where an inline box has its content on the page. A block decorates each line's root.
+    at: Option<nt.base.Point>
+    /// The line that it is on.
+    line: u32
 }
 
 priv struct Plan {
@@ -88,6 +86,14 @@ priv struct Plan {
     clips: Vec<Clip>
     layers: Vec<Layer>
     decors: Vec<Decor>
+    /// Styles whose fonts painting asks for. [[find_faces]] answers in `faces`, ordered by style.
+    faced: Vec<u32>
+    faces: Vec<Face>
+    /// Some `text-decoration-inset` depends on what is around the text. See [[find_runs]].
+    has_insets: bool
+    has_marks: bool
+    /// Ordered by fragment and depth.
+    runs: Vec<DecoratedRun>
     /// Layer rows in paint order: by context, then z-index, then document order.
     order: Vec<u32>
     /// For each layer, where its list starts in `order`. One longer than `layers`.
@@ -190,13 +196,13 @@ priv fn context_in_document(doc: nt.dom.Doc, tree: nt.layout.Tree, p: Plan, from
 
 priv fn plan(doc: nt.dom.Doc, styles: nt.style.Styles, tree: nt.layout.Tree, mut ledger: nt.base.Ledger) -> Plan {
     let zero = nt.base.Lu.zero()
-    let nowhere = Place { x: zero, y: zero, frame: zero, clip: 0, inner: 0, layer: 0, decor: 0, baseline: .None, start: zero, below: UNSEEN }
+    let nowhere = Place { x: zero, y: zero, frame: zero, clip: 0, inner: 0, layer: 0, decor: 0, line: 0, below: UNSEEN }
     let open = RRect.sharp(RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
     let p = Plan {
         cuts: false
         places: Vec.filled<Place>(tree.fragments.len(), nowhere), clips: [Clip { parent: 0, depth: 0, shape: open }]
         layers: [Layer { fragment: 0, context: 0, z: 0, stacks: true, clip: 0, cut: 0, matrix: 0, solid: 0, in_scene: false, keeps_depth: false, isolates: false }]
-        decors: [Decor { outer: 0, style: nt.style.INITIAL, top: .None, start: .None }], order: [], lists: [], matrices: [Matrix.identity()], solids: [nt.style.IDENTITY], inks: [], reach: 0.0, svgs: [], lights: Highlights.none(), view: nt.base.Rect { x: zero, y: zero, w: zero, h: zero }, page: nt.base.Rect { x: zero, y: zero, w: zero, h: zero }, canvas: nt.base.NodeId.none(), root: nt.base.NodeId.none()
+        decors: [Decor { outer: 0, style: nt.style.INITIAL, at: .None, line: 0 }], faced: [], faces: [], has_insets: false, has_marks: false, runs: [], order: [], lists: [], matrices: [Matrix.identity()], solids: [nt.style.IDENTITY], inks: [], reach: 0.0, svgs: [], lights: Highlights.none(), view: nt.base.Rect { x: zero, y: zero, w: zero, h: zero }, page: nt.base.Rect { x: zero, y: zero, w: zero, h: zero }, canvas: nt.base.NodeId.none(), root: nt.base.NodeId.none()
     }
     p.places[0].below = 0
     let root = nt.base.NodeId.none()
@@ -460,7 +466,7 @@ priv fn Plan.place(
     let id = tree.fragments[i].style
     let here = Place {
         x: up.x.add(rect.x), y: up.y.add(rect.y), frame: up.frame, clip: up.inner, inner: up.inner, layer: 0, decor: up.decor
-        baseline: up.baseline, start: up.start, below: 0
+        line: up.line, below: 0
     }
     // `position-visibility` hides the box with all that is in it, which can stand in layers of its own.
     if tree.fragments[i].edges & nt.layout.HIDDEN != 0 && kind == .Box {
@@ -474,12 +480,9 @@ priv fn Plan.place(
     }
     if kind == .Line {
         here.frame = here.y
-        here.baseline = line_baseline(tree, i, here.y)
-        if tree.first_line_of(i) is .Some(line) && styles.paint_of(line.style).decoration.lines != 0 {
-            p.decors.push(Decor { outer: here.decor, style: line.style, top: .None, start: .None })
-            here.decor = (p.decors.len() - 1).to_u32()
-        }
-        here.start = here.x
+        here.line = i.to_u32()
+        if tree.first_line_of(i) is .Some(line) && styles.paint_of(line.style).decoration.lines != 0 { decorate(mut p, styles, mut here, line.style, .None) }
+        if here.decor != 0 { p.faced.push(style_of_line(tree, i).raw) }
         p.places[i] = here
         return context
     }
@@ -493,6 +496,10 @@ priv fn Plan.place(
         here = Place { x: nt.base.Lu.from_f64(x), y: nt.base.Lu.from_f64(y), clip: up.clip, inner: up.clip, decor: 0, ..here }
     }
     note_gaps(styles, id, node, mut ledger)
+    if nt.layout.has_emphasis(styles, id) {
+        p.has_marks = true
+        p.faced.push(id.raw)
+    }
     let box = styles.box_of(id)
     let look = styles.paint_of(id)
     let within = context
@@ -562,17 +569,15 @@ priv fn Plan.place(
     // StopPropagateTextDecorations.
     if box.float != .None || box.position == .Absolute || box.position == .Fixed || is_atomic(box.display) { here.decor = 0 }
     if look.decoration.lines != 0 {
-        let top: Option<nt.base.Lu> = .None
-        let start: Option<nt.base.Lu> = .None
+        let at: Option<nt.base.Point> = .None
         if kind == .Inline {
             let pad = styles.resolve(styles.surround_of(id).padding.top, tree.fragments[parent].rect.w) ?? nt.base.Lu.zero()
             let left = tree.fragments[i].edges & 8 != 0
             let before = if left { styles.resolve(styles.surround_of(id).padding.left, tree.fragments[parent].rect.w) ?? nt.base.Lu.zero() } else { nt.base.Lu.zero() }
-            start = .Some(here.x.add(if left { styles.border_of(id).left.width } else { nt.base.Lu.zero() }).add(before))
-            top = .Some(here.y.add(styles.border_of(id).top.width).add(pad))
+            at = .Some(nt.base.Point { x: here.x.add(if left { styles.border_of(id).left.width } else { nt.base.Lu.zero() }).add(before), y: here.y.add(styles.border_of(id).top.width).add(pad) })
+            p.faced.push(id.raw)
         }
-        p.decors.push(Decor { outer: here.decor, style: id, top, start })
-        here.decor = (p.decors.len() - 1).to_u32()
+        decorate(mut p, styles, mut here, id, at)
     }
     let contains = kind != .Inline && can_clip(box.display) && contained & nt.style.CONTAINS_PAINT != 0
     // The box of an `alt` text stays `inline`.
@@ -723,17 +728,6 @@ priv fn can_clip(display: nt.style.Display) -> bool {
     }
 }
 
-/// Where the text that sits directly on the line has its baseline.
-priv fn line_baseline(tree: nt.layout.Tree, line: u64, y: nt.base.Lu) -> Option<nt.base.Lu> {
-    let first = tree.fragments[line].first_child.to_u64()
-    for k in first..first + tree.fragments[line].child_count.to_u64() {
-        if tree.fragments[k].kind == .Text {
-            return .Some(y.add(tree.fragments[k].rect.y).add(tree.pieces[tree.fragments[k].text.to_u64()].baseline))
-        }
-    }
-    .None
-}
-
 /// A stacking context is drawn inside the clip that all of it shares.
 priv fn Plan.widen_clips(mut p: Plan, context: u32, clip: u32) {
     let at = context.to_u64()
@@ -835,8 +829,6 @@ priv fn is_gap(property: u16) -> bool {
         nt.css.prop.CORNER_TOP_LEFT_SHAPE, nt.css.prop.CORNER_TOP_RIGHT_SHAPE, nt.css.prop.CORNER_BOTTOM_LEFT_SHAPE
         nt.css.prop.CORNER_BOTTOM_RIGHT_SHAPE
         nt.css.prop.OFFSET_PATH
-        nt.css.prop.TEXT_EMPHASIS_STYLE, nt.css.prop.TEXT_UNDERLINE_POSITION
-        nt.css.prop.WEBKIT_TEXT_STROKE_WIDTH
     ] {
         if p == property { return true }
     }
