@@ -32,6 +32,10 @@ pub struct Engine {
     pub features: Features
     /// The rules must be collected again before the next use.
     pub stale: bool
+    /// The keyframes rules that apply, in order.
+    pub keyframes: Vec<NamedFrames>
+    /// Some block has transitions or animations.
+    pub moves: bool
     pub quirks: bool
     pub media: nt.css.Media
     /// The document's base address, for style attributes.
@@ -55,6 +59,9 @@ pub struct Engine {
     /// Style attributes and attribute hints by their text, and the block of each.
     pub inline: Table<str>
     pub inline_blocks: Vec<u32>
+    /// The same for the declarations that scripts have set.
+    pub sets: Table<Vec<Property>>
+    pub set_blocks: Vec<u32>
     pub hints: Table<str>
     pub hint_blocks: Vec<u32>
     /// Everything that a style is computed from, as numbers, and the style that came of it. After
@@ -74,8 +81,8 @@ pub struct Engine {
 pub fn Engine.new(mut names: nt.base.Atoms) -> Engine {
     Engine {
         sheets: [], blocks: [Block.new()], ua: RulesBuilder.new(false).finish(), author: RulesBuilder.new(false).finish()
-        features: Features.new(), stale: true, quirks: false, media: nt.css.Media { width: 0.0, height: 0.0 }, base: .None, inherits: false, uses_attr: false, uses_metrics: false, uses_container_units: false, has_containers: false, faces: []
-        texts: Table.new(""), vars: Table.new(Vars.initial()), known: Registry.new(), inline: Table.new(""), inline_blocks: [0]
+        features: Features.new(), stale: true, keyframes: [], moves: false, quirks: false, media: nt.css.Media { width: 0.0, height: 0.0 }, base: .None, inherits: false, uses_attr: false, uses_metrics: false, uses_container_units: false, has_containers: false, faces: []
+        texts: Table.new(""), vars: Table.new(Vars.initial()), known: Registry.new(), inline: Table.new(""), inline_blocks: [0], sets: Table.new([]), set_blocks: [0]
         hints: Table.new(""), hint_blocks: [0], seen: Table.new([]), answers: [HIDDEN]
         env: Env { viewport: nt.base.Size { w: nt.base.Lu.zero(), h: nt.base.Lu.zero() }, container: nt.base.Size { w: nt.base.Lu.zero(), h: nt.base.Lu.zero() }, root_font_size: 16.0, is_root: false, parent_rtl: false, quirks: false, text: nt.base.Color { rgba: 255 }, link: .None }
         cascade: Cascade.new(), candidates: [], matched: [], key: [], parsed: [], var_decls: []
@@ -83,7 +90,7 @@ pub fn Engine.new(mut names: nt.base.Atoms) -> Engine {
 }
 
 /// Loads Blink's own sheets before the first other one, or before the first use. They come parsed and sorted.
-priv fn Engine.start(mut e: Engine) {
+pub fn Engine.start(mut e: Engine) {
     if e.sheets.len() != 0 { return }
     let none = nt.base.NodeId.none()
     for i in 0..UA_SHEETS { e.push(none, ua_sheet(i), "", "", UA) }
@@ -92,6 +99,7 @@ priv fn Engine.start(mut e: Engine) {
 /// Parses a sheet and adds it to the end of `sheets`.
 pub fn Engine.load(mut e: Engine, mut names: nt.base.Atoms, owner: nt.base.NodeId, move text: str, url: view str, media: view str, origin: u8) {
     e.start()
+    if !e.moves { e.moves = tells_of_motion(text) }
     let sheet = nt.css.Sheet.parse(mut names, move text, nt.css.Options { quirks: e.quirks, internal: false })
     e.push(owner, move sheet, url, media, origin)
 }
@@ -106,6 +114,25 @@ priv fn Engine.push(mut e: Engine, owner: nt.base.NodeId, move sheet: nt.css.She
     })
     e.blocks.push(move b)
     e.stale = true
+}
+
+/// Reads keyframes that a script gave. Their block gets no place among the others yet.
+pub fn Engine.read_frames(mut e: Engine, mut names: nt.base.Atoms, move text: str) -> (Loaded, Block) {
+    e.start()
+    let sheet = nt.css.Sheet.parse(mut names, move text, nt.css.Options { quirks: false, internal: false })
+    let b = Block.new()
+    b.base = e.base.clone()
+    let items: Vec<nt.css.Span> = []
+    for r in sheet.rules {
+        let from = b.items.len().to_u32()
+        if r.kind == .Keyframe {
+            b.decls = r.decls.start
+            b.add(sheet.text, sheet.decls.view_of()[r.decls.start.to_u64()..r.decls.end.to_u64()], mut e.texts, false, false, e.base, mut e.parsed)
+        }
+        items.push(nt.css.Span { start: from, end: b.items.len().to_u32() })
+    }
+    let l = Loaded { owner: nt.base.NodeId.none(), sheet: move sheet, url: "", media: "", origin: AUTHOR, block: 0, items: move items, import_base: "", import_url: "", adopted: .None }
+    (move l, move b)
 }
 
 /// Of a rule whose declarations have not been read yet.
@@ -210,6 +237,8 @@ pub fn Styles.set_base(mut s: Styles, url: view str) {
     // Blocks hold absolute addresses, so they are made again.
     s.engine.inline = Table.new("")
     s.engine.inline_blocks = [0]
+    s.engine.sets = Table.new([])
+    s.engine.set_blocks = [0]
     s.engine.hints = Table.new("")
     s.engine.hint_blocks = [0]
     s.engine.stale = true
@@ -249,7 +278,6 @@ pub fn Styles.after_load(mut s: Styles, mut ledger: nt.base.Ledger, owner: nt.ba
                 let asks = nt.css.container_asks(l.sheet.text, l.sheet.rules[i].prelude)
                 if asks.is_partial { "css.rule.container.style" } else { "" }
             }
-            .Keyframes => "css.rule.keyframes"
             .CounterStyle => "css.rule.counter-style"
             .PositionTry => "css.rule.position-try"
             .Function => "css.rule.function"
@@ -279,18 +307,42 @@ pub fn Engine.forget(mut e: Engine) {
 }
 
 /// Empties everything that was made from values. Sheets stay as they are, and their values are parsed
-/// again when a rule matches.
-pub fn Engine.renew(mut e: Engine) {
+/// again when a rule matches. Only the blocks that keyframes point into stay, with their texts.
+pub fn Engine.renew(mut e: Engine, mut m: Motion) {
     e.forget()
-    e.texts = Table.new("")
+    let texts = std.mem.replace(mut e.texts, Table.new(""))
     e.vars = Table.new(Vars.initial())
     e.known.renew(mut e.texts)
     e.inline = Table.new("")
     e.inline_blocks = [0]
+    e.sets = Table.new([])
+    e.set_blocks = [0]
     e.hints = Table.new("")
     e.hint_blocks = [0]
     let blocks: Vec<Block> = [Block.new()]
+    let moved = Vec.filled(e.blocks.len(), 0u32)
+    for k in 0..m.sets.len() {
+        let at = m.sets[k].block.to_u64()
+        if moved[at] == 0 {
+            let b = std.mem.replace(mut e.blocks[at], Block.new())
+            for i in 0..b.items.len() {
+                match b.items[i].set {
+                    .Custom { name, text, substitutes } => { b.items[i].set = .Custom { name, text: e.texts.put(texts.row(text).to_owned()), substitutes } }
+                    .Pending { property, text } => { b.items[i].set = .Pending { property, text: e.texts.put(texts.row(text).to_owned()) } }
+                    .Value(_) => { }
+                }
+            }
+            moved[at] = blocks.len().to_u32()
+            blocks.push(move b)
+        }
+        m.sets[k].block = moved[at]
+    }
     for i in 0..e.sheets.len() {
+        let stays = moved[e.sheets[i].block.to_u64()]
+        if stays != 0 {
+            e.sheets[i].block = stays
+            continue
+        }
         let b = Block.new()
         b.base = e.blocks[e.sheets[i].block.to_u64()].base.clone()
         e.sheets[i].block = blocks.len().to_u32()
@@ -306,6 +358,8 @@ pub fn Engine.set_quirks(mut e: Engine, on: bool, mut names: nt.base.Atoms) {
     e.stale = true
     e.inline = Table.new("")
     e.inline_blocks = [0]
+    e.sets = Table.new([])
+    e.set_blocks = [0]
     let count = std.num.max(e.sheets.len(), UA_SHEETS)
     for _ in UA_SHEETS..count {
         // Each one is taken from the front and comes back at the end, so the order stays.
@@ -352,6 +406,7 @@ pub fn Engine.refresh(mut e: Engine, doc: nt.dom.Doc, mut names: nt.base.Atoms) 
             add_sheet(mut author, mut e.features, mut found, e.sheets, i, 0, e.media, mut names, 0)
         }
     }
+    e.keyframes = std.mem.take(mut author.keyframes)
     e.author = author.finish()
     let Found { faces, properties } = move found
     e.faces = move faces
@@ -395,6 +450,7 @@ pub fn add_sheet(
         } else { break }
     }
     f.add(sheet)
+    collect_frames(mut b.keyframes, sheet, at.to_u32(), { i => holds(sheet, i, media) })
     b.add(sheet, at.to_u32(), within, mut names, { i => holds(sheet, i, media) })
     // Cascade layers do not reorder these yet.
     for i in 0..sheet.rules.len() {
@@ -439,6 +495,21 @@ pub fn Engine.inline_block(mut e: Engine, text: view str, mut names: nt.base.Ato
     at
 }
 
+/// The block for declarations that a script has set, or read.
+pub fn Engine.set_block(mut e: Engine, all: [Property], names: nt.base.Atoms) -> u32 {
+    if all.len() == 0 { return 0 }
+    let key = all.to_vec()
+    if e.sets.find(key) is .Some(row) { return e.set_blocks[row.to_u64()] }
+    let b = Block.new()
+    b.base = e.base.clone()
+    b.is_set = true
+    b.add_set(all, names, mut e.texts, e.base)
+    let _row = e.sets.put(move key)
+    let at = e.push_block(move b)
+    e.set_blocks.push(at)
+    at
+}
+
 /// The block for attribute hints, as [[push_hints]] writes them.
 pub fn Engine.hint_block(mut e: Engine, text: view str, mut names: nt.base.Atoms) -> u32 {
     if e.hints.find(text) is .Some(row) { return e.hint_blocks[row.to_u64()] }
@@ -453,6 +524,10 @@ pub fn Engine.add_block(mut e: Engine, text: view str, mut names: nt.base.Atoms,
     let b = Block.new()
     b.base = e.base.clone()
     b.add(parsed.text, parsed.decls, mut e.texts, e.quirks, internal, e.base, mut e.parsed)
+    e.push_block(move b)
+}
+
+priv fn Engine.push_block(mut e: Engine, move b: Block) -> u32 {
     if b.inherits { e.inherits = true }
     if b.uses_attr { e.uses_attr = true }
     if b.uses_container_units { e.uses_container_units = true }

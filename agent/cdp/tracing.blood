@@ -1,0 +1,104 @@
+/// The domains Tracing and IO: a timeline of the page as DevTools and Playwright ask for it.
+namespace nt.cdp
+
+/// Events that wait for IO.read.
+priv struct Stream { id: str, link: u32, bytes: std.bytes.Bytes, at: u64 }
+
+/// A connection that records a page.
+priv struct Tracer { link: u32, session: str, page: u32, as_stream: bool }
+
+/// Chromium sends the events in pieces of about this size.
+priv const TRACE_PIECE: u64 = 1 << 20
+
+fn Server.tracing_call(mut s: Server, link: u32, i: u64, r: Request, p: std.json.Cursor) -> Reply fails { Refusal } {
+    match r.method {
+        "Tracing.start" => {
+            if s.tracers.any({ t => t.link == link }) { fail refuse_with("Tracing has already been started (possibly in another tab).") }
+            let as_stream = text_or_empty(p, "transferMode")? == "ReturnAsStream"
+            // The browser records the page that was opened last. A page's session records that page.
+            let page = s.sessions[i].page
+            if page == 0 { for t in s.tabs { page = t.page } }
+            if page == 0 { fail refuse_with("There is no page to trace") }
+            if s.tracers.any({ t => t.page == page }) { fail refuse_with("Tracing has already been started (possibly in another tab).") }
+            s.tracers.push(Tracer { link, session: r.session.clone(), page, as_stream })
+            s.ask(r, link, page, .StartTrace, .Empty)
+            .Later
+        }
+        "Tracing.end" => {
+            let at: Option<u64> = .None
+            for k in 0..s.tracers.len() { if s.tracers[k].link == link { at = .Some(k) } }
+            let .Some(k) = at else { fail refuse_with("Tracing is not started") }
+            let page = s.tracers[k].page
+            let frame = match s.tab_at(page) { .Some(t) => s.tabs[t].id.clone(), .None => "" }
+            s.ask(r, link, page, .StopTrace { frame }, .Trace)
+            ok()
+        }
+        "Tracing.getCategories" => .Now { result: "{\"categories\":[\"blink.user_timing\",\"devtools.timeline\",\"disabled-by-default-devtools.timeline\",\"disabled-by-default-v8.cpu_profiler\",\"loading\"]}" }
+        "IO.read" => {
+            let id = text_param(p, "handle")?
+            let size = std.num.min(count_or(p, "size", TRACE_PIECE.to_u32())?.to_u64(), TRACE_PIECE)
+            for x in mut s.streams {
+                if x.id != id || x.link != link { continue }
+                let from = std.num.min(count_or(p, "offset", x.at.to_u32())?.to_u64(), x.bytes.len())
+                let to = std.num.min(from + std.num.max(size, 1), x.bytes.len())
+                x.at = to
+                let data = base64_of(x.bytes, from, to)
+                // As in Chromium the end comes with an answer of its own.
+                return .Now { result: "{\"base64Encoded\":true,\"data\":\"$data\",\"eof\":${from == to}}" }
+            }
+            fail refuse_with("Invalid stream handle")
+        }
+        "IO.close" => {
+            let id = text_param(p, "handle")?
+            s.streams.retain({ x => x.id != id || x.link != link })
+            ok()
+        }
+        _ => { fail no_method(r.method) }
+    }
+}
+
+priv fn base64_of(bytes: [u8], from: u64, to: u64) -> str { std.enc.base64_str(bytes[from..to], .Standard) }
+
+/// The driver is gone, and so is its interest.
+fn Server.forget_traces(mut s: Server, link: u32) {
+    for t in s.tracers.clone() { if t.link == link { s.command(t.page, .StopTrace { frame: "" }) } }
+    s.tracers.retain({ t => t.link != link })
+    s.streams.retain({ x => x.link != link })
+}
+
+/// The events are here, or there are none because the page is gone.
+fn Server.traced(mut s: Server, w: Waiting, events: [u8]) {
+    let at: Option<u64> = .None
+    for k in 0..s.tracers.len() { if s.tracers[k].link == w.link { at = .Some(k) } }
+    let .Some(k) = at else { return }
+    let got: Result<Tracer, std.NotFound> = try s.tracers.remove(k)
+    let .Ok(t) = move got else { return }
+    let done = "{\"dataLossOccurred\":false}"
+    if t.as_stream {
+        s.last_stream += 1
+        let id = "${s.last_stream}"
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str("{\"traceEvents\":[")
+        bytes.push_bytes(events)
+        bytes.push_str("]}")
+        s.streams.push(Stream { id: id.clone(), link: w.link, bytes, at: 0 })
+        done = "{\"dataLossOccurred\":false,\"traceFormat\":\"json\",\"streamCompression\":\"none\",\"stream\":\"$id\"}"
+    } else {
+        let from: u64 = 0
+        while from < events.len() {
+            let to = std.num.min(from + TRACE_PIECE, events.len())
+            while to < events.len() && events[to] != '\n' { to += 1 }
+            let out = std.bytes.Bytes.new()
+            out.push_str("{\"method\":\"Tracing.dataCollected\",\"params\":{\"value\":[")
+            // Without the comma at the end of the line.
+            out.push_bytes(events[from..if to < events.len() { to - 1 } else { to }])
+            out.push_str("]}")
+            end_message(mut out, t.session)
+            s.send(w.link, move out)
+            from = to + 1
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    write_event(mut out, t.session, "Tracing.tracingComplete", done)
+    s.send(w.link, move out)
+}
