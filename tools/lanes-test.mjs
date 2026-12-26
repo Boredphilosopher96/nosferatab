@@ -6,6 +6,8 @@
 // load pages and count, others crash, and some are closed in the middle of their work.
 import { spawn } from 'node:child_process'
 import assert from 'node:assert/strict'
+import { setTimeout as sleep } from 'node:timers/promises'
+import '../harness/runner/lib/paths.mjs'
 
 const [program, rounds = '30'] = process.argv.slice(2)
 const limit = setTimeout(() => { console.error('no end after 120 s'); process.exit(1) }, 120_000)
@@ -96,7 +98,12 @@ const run = async (piped) => {
   assert.equal(await evaluate(kept, 'kept + 1'), 42)
   assert.equal(waiting.size, 0)
   if (piped) child.stdio[3].end()
-  else ask('Browser.close')
+  else {
+    // By then every lane sleeps, and the one that wakes up for this has to answer before it ends.
+    await sleep(50)
+    const answer = ask('Browser.close')
+    assert(await Promise.race([answer, sleep(5000)]), 'no answer to Browser.close')
+  }
   assert.equal(await ended, 0)
   console.log(`${piped ? 'pipe' : 'socket'}: ${work} pages beside crashes and early ends`)
 }

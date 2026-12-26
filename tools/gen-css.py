@@ -159,7 +159,7 @@ kw_at.append(len(kws))
 # The grammar, compiled to words that engine/css/grammar.blood interprets. A node is an operation
 # number followed by its operands; children are given by their position in the array.
 TYPES = """length lengthq lp lpq lpu lpn ln pct num np int alpha ap angle angle0 time resolution flex ratio
-weight color colorq url string ident dashed family tag counter names display any""".split()
+weight color colorq url string ident dashed family tag counter names display any lpanchor lpsize""".split()
 KWS, TYPE, SEQ, ALT, ANY, ALL, OPT, REP, REPC, FUNC, EMIT, SKIP, SLASH, SKIP_COMMA, PUT_COMMA, COMMA, WRITTEN = range(1, 18)
 code, nodes = [0], {}
 

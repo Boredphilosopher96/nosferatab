@@ -1,0 +1,197 @@
+/// `nosferatab keeper`: the process that holds passwords. Another nosferatab starts it, never a person, and
+/// it runs nothing of a page. What it allows is decided in `nt.vault`.
+namespace nosferatab
+
+/// A larger answer to a sign-in is refused, since it has to be searched as a whole.
+priv const ANSWER_MAX: u64 = 8 << 20
+priv const READ_ROOM: u64 = 65_536
+
+/// A request with a password that is on its way.
+priv struct Errand {
+    id: u32
+    admitted: nt.vault.Admitted
+    head: Option<nt.net.Event>
+    body: Vec<u8>
+}
+
+priv struct Post { line: nt.guard.Line, out: std.bytes.Bytes, sent: u64 }
+
+priv fn Post.say(mut p: Post, word: nt.vault.KeeperWord, raw: [u8]) { nt.vault.frame(word, raw, mut p.out) }
+
+priv fn Post.flush(mut p: Post) needs { nt.guard.Native } fails { nt.guard.HungUp } {
+    p.sent += p.line.send(p.out.view_of()[p.sent..])?
+    if p.sent == p.out.len() {
+        p.out.clear()
+        p.sent = 0
+    }
+}
+
+/// `granted` are the names of the secrets that this browser may use, and `network` is readable while an
+/// answer waits.
+priv fn run_keeper(granted: [str], network: i32) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, nt.net.Fetcher, nt.guard.Native }
+{
+    nt.guard.Native.harden()
+    let line = nt.guard.Line.of(nt.guard.PARENT_FD)
+    let opened: Result<(str, nt.vault.Keeper), nt.vault.Refusal> = try open_keeper(granted)
+    match move opened {
+        .Ok(x) => {
+            let (dir, keeper) = move x
+            let k = Keeping.new(line, keeper, dir)
+            if !confine_keeper(dir) { return 1 }
+            // The other process ending is how this one ends.
+            while (try k.turn()) is .Ok(_) { k.wait(network) }
+        }
+        .Err(r) => {
+            let out = std.bytes.Bytes.new()
+            nt.vault.frame(nt.vault.KeeperWord.Closed { refusal: r }, [], mut out)
+            let _ = try line.send_all(out)
+        }
+    }
+    0
+}
+
+priv fn open_keeper(granted: [str]) -> (str, nt.vault.Keeper) needs { std.sys.Env, std.sys.Fs, nt.guard.Native } fails { nt.vault.Refusal } {
+    let got: Result<(str, nt.vault.Vault), DataError> = try {
+        let dir = data_dir()?
+        let key = data_key(dir, false)?
+        let v = read_vault(dir, key)?
+        nt.guard.Native.wipe(mut key)
+        (dir, v)
+    }
+    match move got {
+        .Ok(x) => {
+            let (dir, v) = move x
+            (dir, nt.vault.Keeper.new(v, granted)?)
+        }
+        .Err(e) => { fail nt.vault.Refusal { code: "no_vault", message: e.message.clone(), hint: "" } }
+    }
+}
+
+priv fn wall_ms() -> f64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_f64() / 1_000_000.0 }
+
+/// The keeper at work.
+struct Keeping {
+    priv post: Post
+    priv keeper: nt.vault.Keeper
+    priv dir: str
+    priv frames: nt.vault.Frames
+    priv errands: Vec<Errand>
+    priv room: Vec<u8>
+}
+
+fn Keeping.new(line: nt.guard.Line, move keeper: nt.vault.Keeper, dir: str) -> Keeping {
+    Keeping { post: Post { line, out: std.bytes.Bytes.new(), sent: 0 }, keeper: move keeper, dir: dir.clone(), frames: nt.vault.Frames.new(), errands: [], room: Vec.filled<u8>(READ_ROOM, 0) }
+}
+
+fn Keeping.wait(k: Keeping, network: i32) needs { nt.guard.Native } { k.post.line.wait(network, k.post.out.len() > 0, .None) }
+
+/// Does everything that can be done without waiting. Fails when the other side is gone, or talks nonsense.
+fn Keeping.turn(mut k: Keeping) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, nt.guard.Native } fails { nt.guard.HungUp } {
+    loop {
+        let n = k.post.line.receive(mut k.room)?
+        if n == 0 { break }
+        k.frames.push(k.room[0..n])
+    }
+    while k.frames.next() is .Some(m) {
+        let ask: Result<nt.vault.KeeperAsk, std.json.Bad> = try std.json.decode<nt.vault.KeeperAsk>(m.json)
+        match move ask {
+            .Ok(a) => take_ask(mut k.post, mut k.keeper, mut k.errands, a, m.raw, k.dir)
+            .Err(_) => { fail nt.guard.HungUp { } }
+        }
+    }
+    if k.frames.is_broken() { fail nt.guard.HungUp { } }
+    if !k.errands.is_empty() {
+        let events: Vec<nt.net.Event> = []
+        nt.net.Fetcher.poll(0, mut events)
+        for e in move events { take_answer(mut k.post, k.keeper, mut k.errands, move e) }
+    }
+    k.post.flush()?
+}
+
+priv fn take_ask(mut post: Post, mut keeper: nt.vault.Keeper, mut errands: Vec<Errand>, ask: nt.vault.KeeperAsk, raw: Vec<u8>, dir: str)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher }
+{
+    match ask {
+        .Ask { id } => {
+            let q: Result<nt.vault.Question, std.json.Bad> = try std.json.decode<nt.vault.Question>(std.text.from_utf8_lossy(raw))
+            let reply: nt.vault.Reply = match move q {
+                .Ok(.List) => .Granted { known: keeper.known() }
+                .Ok(.Issue { secret, part, origin, room }) => {
+                    let now = wall_ms()
+                    let r: Result<str, nt.vault.Refusal> = try keeper.issue(secret, part, origin, room, now)
+                    match move r {
+                        .Ok(text) => {
+                            note_use(dir, nt.vault.Use { at: now, secret: secret.clone(), what: match part { .User => "user filled", .Password => "password filled", .Code => "code filled" }, place: origin.clone() })
+                            let origins: Vec<str> = []
+                            if part == .Password { for x in keeper.known() { if x.name == secret { origins = x.origins.clone() } } }
+                            .Issued { text, origins }
+                        }
+                        .Err(x) => .Refused { refusal: x }
+                    }
+                }
+                .Err(_) => .Refused { refusal: nt.vault.Refusal { code: "bad_question", message: "the keeper does not know this question", hint: "" } }
+            }
+            post.say(.Told { id }, std.bytes.of_str(std.json.encode(reply)))
+        }
+        .Send { id, url, method, headers, any_certificate } => {
+            let list: Vec<nt.net.Header> = []
+            let i: u64 = 0
+            while i + 1 < headers.len() {
+                list.push(nt.net.Header { name: headers[i].clone(), value: headers[i + 1].clone() })
+                i += 2
+            }
+            let kind = (nt.net.find_header(list, "content-type") ?? "").to_owned()
+            let r: Result<nt.vault.Admitted, nt.vault.Refusal> = try keeper.admit(url, method, kind, raw, any_certificate, wall_ms())
+            match move r {
+                .Ok(a) => {
+                    for u in a.used { note_use(dir, u) }
+                    nt.net.Fetcher.start(nt.net.Request { id: nt.net.RequestId { raw: id }, url: url.clone(), method: method.clone(), headers: move list, body: std.mem.take(mut a.body), any_certificate: false, stream: false })
+                    errands.push(Errand { id, admitted: a, head: .None, body: [] })
+                }
+                .Err(x) => post.say(.Failed { id, reason: "net::ERR_BLOCKED_BY_CLIENT", detail: if x.hint.is_empty() { x.message.clone() } else { "${x.message}; ${x.hint}" } }, [])
+            }
+        }
+        .Cancel { id } => {
+            if errands.any({ e => e.id == id }) { nt.net.Fetcher.cancel(nt.net.RequestId { raw: id }) }
+            errands.retain({ e => e.id != id })
+        }
+    }
+}
+
+priv fn take_answer(mut post: Post, keeper: nt.vault.Keeper, mut errands: Vec<Errand>, move event: nt.net.Event) needs { nt.net.Fetcher } {
+    let id = match event { .Response { id, .. } | .Data { id, .. } | .Sent { id, .. } | .Finished { id, .. } | .Failed { id, .. } => id.raw }
+    let at = errands.len()
+    for i in 0..errands.len() { if errands[i].id == id { at = i } }
+    if at == errands.len() { return }
+    match move event {
+        .Response { id: r, status, reason, http, remote, headers, size, timing } => { errands[at].head = .Some(.Response { id: r, status, reason: move reason, http, remote: move remote, headers: move headers, size, timing }) }
+        // Only streams send in pieces.
+        .Sent { .. } => {}
+        .Data { bytes, .. } => {
+            errands[at].body.push_bytes(bytes)
+            if errands[at].body.len() > ANSWER_MAX {
+                nt.net.Fetcher.cancel(nt.net.RequestId { raw: id })
+                post.say(.Failed { id, reason: "net::ERR_INSUFFICIENT_RESOURCES", detail: "the answer to a request with a password is larger than 8 MB" }, [])
+                errands.retain({ e => e.id != id })
+            }
+        }
+        .Finished { timing: t, received, .. } => {
+            let body = std.mem.take(mut errands[at].body)
+            keeper.hide(errands[at].admitted, mut body)
+            if errands[at].head is .Some(.Response { status, reason, http, remote, headers, size, .. }) {
+                let flat: Vec<str> = []
+                for h in headers {
+                    flat.push(h.name.clone())
+                    flat.push(keeper.hide_text(errands[at].admitted, h.value.clone()))
+                }
+                post.say(.Answer { id, status, reason: keeper.hide_text(errands[at].admitted, reason.clone()), http, remote: remote.clone(), headers: move flat, timing: [t.dns, t.connect, t.tls, t.send, t.first_byte, t.finished], size, received }, body)
+            }
+            errands.retain({ e => e.id != id })
+        }
+        .Failed { reason, detail, .. } => {
+            post.say(.Failed { id, reason, detail }, [])
+            errands.retain({ e => e.id != id })
+        }
+    }
+}

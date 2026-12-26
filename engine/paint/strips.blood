@@ -1,23 +1,26 @@
-/// Which strips of a picture changed since it was last drawn, found without drawing.
+/// Which cells of a picture changed since it was last drawn, found without drawing. Cells lie in
+/// strips, which are as wide as the picture.
 ///
-/// A strip's hash covers every operation that can touch it, together with the clips, transforms and
+/// A cell's hash covers every operation that can touch it, together with the clips, transforms and
 /// layers around each. Equal hashes mean equal pixels. The reverse is not promised: where the reach of
-/// an operation isn't known exactly, more strips count as touched.
+/// an operation isn't known exactly, more cells count as touched.
+///
+/// Skia antialiases curves a little differently next to the edge of its canvas. So each cell is always
+/// drawn alone, whatever changed around it, from a list of just the operations in its hash. Its pixels
+/// then can't depend on anything that the hash misses, nor on what was drawn before. Only strips that a
+/// backdrop filter looks at are drawn whole, and that is part of the hash too.
 ///
 /// What an operation names by number, such as a font or an image, must not change behind the number.
 namespace nt.paint
 
-/// Glyphs reach at most this many times their size from their origin. Real fonts stay well below it.
-priv const GLYPH_REACH: f32 = 3.0
+/// Glyphs reach at most this many times their size from their origin, unless the font says more.
+pub const GLYPH_REACH: f32 = 3.0
+/// For a width of cells: strips as they are.
+pub const UNDIVIDED: u32 = std.u32.MAX
+/// Backdrop filters look at most this many rows beyond the area, as kMostRows in native/skia/nt_sk.cc.
+priv const MOST_ROWS: f32 = 4096.0
 
-/// Rows from `top` to `bottom` in px of the picture.
-@derive(Copy)
-priv struct Reach { top: f32, bottom: f32 }
-
-priv const NOWHERE: Reach = Reach { top: 0.0, bottom: 0.0 }
-
-priv fn Reach.and(a: Reach, b: Reach) -> Reach { Reach { top: std.num.max(a.top, b.top), bottom: std.num.min(a.bottom, b.bottom) } }
-
+/// Left, top, right and bottom, in the px of an operation or of the picture.
 @derive(Copy)
 priv struct Bounds { x0: f32, y0: f32, x1: f32, y1: f32 }
 
@@ -37,65 +40,145 @@ priv fn Bounds.grown(b: Bounds, by: f32, dx: f32, dy: f32) -> Bounds {
 @derive(Copy)
 priv struct State {
     hash: u64
-    /// y = b x + d y + f
+    /// x = a x + c y + e and y = b x + d y + f
+    a: f32
     b: f32
+    c: f32
     d: f32
+    e: f32
     f: f32
     /// Perspective, whose results are not worked out.
     flat: bool
-    clip: Reach
+    clip: Bounds
     /// Inside a filter everything counts as touching all that the filter can.
     fixed: bool
     /// This state began with a layer, and ending it draws on `clip`.
-    layer: Option<Reach>
+    layer: Option<Bounds>
 }
 
-/// What one drawn picture shows, for finding the strips in which a list would draw something else.
+/// What one drawn picture shows, for finding the cells in which a list would draw something else.
 pub struct Drawn {
     hasher: Hasher
-    /// Hashes of the strips as drawn, and as they would be now.
+    /// Hashes of the cells as drawn, and as they would be now.
     then: Vec<u64>
     now: Vec<u64>
-    /// Which strips differ.
+    /// How wide cells are, and which of them differ, from left to right and then down.
+    across: u32
+    pub cells: Vec<bool>
+    /// Which strips hold such a cell.
     pub changed: Vec<bool>
 }
 
-pub fn Drawn.nothing() -> Drawn { Drawn { hasher: Hasher.new(), then: [], now: [], changed: [] } }
+pub fn Drawn.nothing() -> Drawn { Drawn { hasher: Hasher.new(), then: [], now: [], across: UNDIVIDED, cells: [], changed: [] } }
 
-/// Fills in `changed` and answers whether there is any. The strips then count as drawn.
-pub fn Drawn.compare(mut d: Drawn, list: List, area: Tile, rows: u32) -> bool {
+/// Finds out what differs in `list` and answers whether anything does. It then counts as drawn.
+/// Strips are `rows` high and cells `across` wide.
+pub fn Drawn.compare(mut d: Drawn, list: List, area: Tile, rows: u32, across: u32) -> bool needs { Raster } {
     std.mem.swap(mut d.then, mut d.now)
-    d.hasher.hash(list, area, rows, mut d.now)
+    d.hasher.hash(list, area, rows, across, mut d.now)
+    d.across = across
+    d.cells.clear()
     d.changed.clear()
     let any = false
+    let columns = parts(area.w, across)
     for k in 0..d.now.len() {
         let differs = k >= d.then.len() || d.then[k] != d.now[k]
-        d.changed.push(differs)
-        any = any || differs
+        d.cells.push(differs)
+        if k % columns == 0 { d.changed.push(false) }
+        if differs {
+            d.changed[k / columns] = true
+            any = true
+        }
     }
     any
 }
 
+/// How many parts of `size` px cover `all` px.
+priv fn parts(all: i32, size: u32) -> u64 { if all <= 0 { 0 } else { ((all.to_u32() - 1) / size + 1).to_u64() } }
+
 /// Keeps its buffers between frames.
-pub struct Hasher { priv stack: Vec<State> }
+pub struct Hasher {
+    priv stack: Vec<State>
+    /// The strips that must be drawn in one piece.
+    whole: Vec<bool>
+    /// The operations, without those that draw in no cell.
+    steps: Vec<Step>
+}
 
-pub fn Hasher.new() -> Hasher { Hasher { stack: [] } }
+pub fn Hasher.new() -> Hasher { Hasher { stack: [], whole: [], steps: [] } }
 
-/// Hashes `area` of the drawing in strips of `rows` rows, from its top. `out` gets one per strip.
-@overflow(wrap)
-pub fn Hasher.hash(mut h: Hasher, list: List, area: Tile, rows: u32, mut out: Vec<u64>) {
+/// `Open` and `Close` are a save or layer and what ends it. `State` is a transform or a clip.
+@derive(Copy, Eq)
+priv enum StepKind { State, Open, Close, Draw }
+
+/// One operation, by the bytes of the list that it takes, and the cells that it touches.
+@derive(Copy)
+priv struct Step { kind: StepKind, from: u64, end: u64, cells: Cells }
+
+/// Columns `x0` up to `x1` of strips `y0` up to `y1`.
+@derive(Copy)
+priv struct Cells { x0: u32, y0: u32, x1: u32, y1: u32 }
+
+priv const NO_CELLS: Cells = Cells { x0: 0, y0: 0, x1: 0, y1: 0 }
+
+priv fn Cells.has(c: Cells, column: u32, strip: u32) -> bool { column >= c.x0 && column < c.x1 && strip >= c.y0 && strip < c.y1 }
+
+/// Copies the operations that count for one cell to `out`. Groups in which nothing is left go too.
+priv fn Hasher.pick(h: Hasher, bytes: [u8], column: u32, strip: u32, mut out: Vec<u8>) {
     out.clear()
-    if area.h <= 0 || rows == 0 { return }
-    // A strip of another place or scale is another picture.
-    let seed = std.hash.mix64(area.scale.to_bits().to_u64() << 32 ^ area.x.to_u32().to_u64()) ^ std.hash.mix64(area.w.to_u32().to_u64() << 32 | rows.to_u64())
-    let step = rows.to_i64()
-    for k in 0..((area.h.to_u32() - 1) / rows + 1).to_i64() {
-        // The last strip can be lower than the others.
-        let height = std.num.min(step, area.h.to_i64() - k * step)
-        out.push(std.hash.mix64(std.hash.mix64(seed ^ (area.y.to_i64() + k * step).to_u64()) ^ height.to_u64()))
+    // Where each open group starts in `out`, and whether it does anything.
+    let open: Vec<(u64, bool)> = []
+    for s in h.steps {
+        match s.kind {
+            .State => {}
+            .Open => { open.push((out.len(), s.cells.has(column, strip))) }
+            .Close => {
+                let n = open.len()
+                if n > 0 {
+                    let (start, used) = open[n - 1]
+                    open.truncate(n - 1)
+                    if !used {
+                        out.truncate(start)
+                        continue
+                    }
+                    if n > 1 { open[n - 2].1 = true }
+                }
+            }
+            .Draw => {
+                if !s.cells.has(column, strip) { continue }
+                let n = open.len()
+                if n > 0 { open[n - 1].1 = true }
+            }
+        }
+        out.push_bytes(bytes[s.from..s.end])
     }
-    let all = Reach { top: area.y.to_f32(), bottom: area.y.to_f32() + area.h.to_f32() }
-    let s = State { hash: 0, b: 0.0, d: area.scale, f: 0.0, flat: false, clip: all, fixed: false, layer: .None }
+}
+
+/// Hashes `area` of the drawing in cells of `across` by `rows` px, from its top left corner. `out` gets
+/// one per cell, from left to right and then down.
+@overflow(wrap)
+pub fn Hasher.hash(mut h: Hasher, list: List, area: Tile, rows: u32, across: u32, mut out: Vec<u64>) needs { Raster } {
+    out.clear()
+    h.whole.clear()
+    h.steps.clear()
+    if area.w <= 0 || area.h <= 0 || rows == 0 || across == 0 { return }
+    let grid = Grid { area, rows, across, columns: parts(area.w, across), strips: parts(area.h, rows) }
+    // A cell of another place or scale is another picture.
+    let seed = std.hash.mix64(area.scale.to_bits().to_u64() << 32 ^ area.x.to_u32().to_u64()) ^ std.hash.mix64(area.w.to_u32().to_u64() << 32 | rows.to_u64())
+    let high = rows.to_i64()
+    for k in 0..grid.strips.to_i64() {
+        // The last strip can be lower than the others.
+        let height = std.num.min(high, area.h.to_i64() - k * high)
+        let strip = std.hash.mix64(std.hash.mix64(seed ^ (area.y.to_i64() + k * high).to_u64()) ^ height.to_u64())
+        for i in 0..grid.columns { out.push(mix(strip, i)) }
+        h.whole.push(false)
+    }
+    let (left, top) = (area.x.to_f32(), area.y.to_f32())
+    let all = Bounds { x0: left, y0: top - MOST_ROWS, x1: left + area.w.to_f32(), y1: top + area.h.to_f32() + MOST_ROWS }
+    // Hashes of what lies above and below the area.
+    let beyond: [u64; 2] = [0, 0]
+    let s = State { hash: 0, a: area.scale, b: 0.0, c: 0.0, d: area.scale, e: 0.0, f: 0.0, flat: false, clip: all, fixed: false, layer: .None }
+    let font = Reach { font: 0, by: GLYPH_REACH }
     h.stack.clear()
     let bytes = list.view_of()
     let at: u64 = 0
@@ -106,14 +189,17 @@ pub fn Hasher.hash(mut h: Hasher, list: List, area: Tile, rows: u32, mut out: Ve
         let code = std.hash.xxh64(bytes[at..end], 0)
         let op = head & 255
         let w = Args { bytes, from: at + 4, count: (end - at - 4) / 4 }
+        let step = Step { kind: .State, from: at, end, cells: NO_CELLS }
         at = end
         match op {
             OP_SAVE => {
+                step.kind = .Open
                 h.stack.push(s)
                 s.layer = .None
             }
             OP_RESTORE => {
-                if s.layer is .Some(reach) { touch(mut out, area, rows, reach, ~s.hash) }
+                step.kind = .Close
+                if s.layer is .Some(reach) { let _ = grid.touch(mut out, mut beyond, reach, ~s.hash) }
                 if h.stack.len() > 0 {
                     s = h.stack[h.stack.len() - 1]
                     h.stack.truncate(h.stack.len() - 1)
@@ -121,9 +207,12 @@ pub fn Hasher.hash(mut h: Hasher, list: List, area: Tile, rows: u32, mut out: Ve
             }
             OP_TRANSFORM => {
                 s.hash = mix(s.hash, code)
-                let (b, d) = (s.b, s.d)
+                let (a, b, c, d) = (s.a, s.b, s.c, s.d)
+                s.a = a * w.f(0) + c * w.f(1)
                 s.b = b * w.f(0) + d * w.f(1)
+                s.c = a * w.f(2) + c * w.f(3)
                 s.d = b * w.f(2) + d * w.f(3)
+                s.e = a * w.f(4) + c * w.f(5) + s.e
                 s.f = b * w.f(4) + d * w.f(5) + s.f
             }
             OP_TRANSFORM_3D => {
@@ -132,13 +221,14 @@ pub fn Hasher.hash(mut h: Hasher, list: List, area: Tile, rows: u32, mut out: Ve
             }
             OP_CLIP_RECT | OP_CLIP_RRECT => {
                 s.hash = mix(s.hash, code)
-                if w.u(w.count - 1) & CLIP_OUT == 0 { s.clip = s.reach(w.rect(0)) }
+                if w.u(w.count - 1) & CLIP_OUT == 0 { s.clip = s.reach(w.rect(0), 0.0) }
             }
             OP_CLIP_PATH | OP_CLIP_INK => { s.hash = mix(s.hash, code) }
             OP_LAYER | OP_FILTER_LAYER => {
                 let bounds = w.rect(2)
                 if op == OP_FILTER_LAYER { bounds = bounds.grown(filter_reach(w, 6), 0.0, 0.0) }
-                let reach = s.reach(bounds)
+                // These two change what is there also where the layer is empty.
+                let reach = if w.u(1) is BLEND_DESTINATION_IN | BLEND_SOURCE_OUT { s.clip } else { s.reach(bounds, 0.0) }
                 h.stack.push(s)
                 s.hash = mix(s.hash, code)
                 s.layer = .Some(reach)
@@ -146,54 +236,104 @@ pub fn Hasher.hash(mut h: Hasher, list: List, area: Tile, rows: u32, mut out: Ve
                     s.clip = reach
                     s.fixed = true
                 }
-                touch(mut out, area, rows, reach, s.hash)
+                step.kind = .Open
+                step.cells = grid.touch(mut out, mut beyond, reach, s.hash)
             }
             OP_BACKDROP => {
                 // Its pixels depend on all that the box shows, in whichever strip, even outside the clip. And
                 // a strip that needs rows of its neighbors is drawn taller, which moves smooth edges a bit.
-                let seen = State { clip: all, ..s }.reach(w.rect(0))
-                touch(mut out, area, rows, seen, mix(gathered(out, area, rows, seen), mix(s.hash, code)))
+                let r = State { clip: all, ..s }.reach(w.rect(0), 0.0)
+                step.kind = .Draw
+                let seen = Bounds { x0: all.x0, x1: all.x1, ..r }
+                let c = grid.place(seen)
+                let code = mix(gathered(out, c.y0.to_u64() * grid.columns..c.y1.to_u64() * grid.columns), mix(s.hash, code))
+                if r.y0 < top { code = mix(code, beyond[0]) }
+                if r.y1 > top + area.h.to_f32() { code = mix(code, beyond[1]) }
+                for k in c.y0..c.y1 { h.whole[k.to_u64()] = true }
+                step.cells = grid.touch(mut out, mut beyond, seen, code)
             }
-            _ => touch(mut out, area, rows, s.reach(drawn(op, w)), mix(s.hash, code))
+            _ => {
+                if (op is OP_GLYPHS | OP_SHADOW_GLYPHS) && w.u(0) != font.font { font = Reach { font: w.u(0), by: Raster.glyph_reach(nt.base.FontId { raw: w.u(0) }) } }
+                step.kind = .Draw
+                step.cells = grid.touch(mut out, mut beyond, s.reach(drawn(op, w, font.by), blur_of(op, w)), mix(s.hash, code))
+            }
         }
+        if step.kind != .Draw || step.cells.x0 < step.cells.x1 { h.steps.push(step) }
+    }
+    for k in 0..grid.strips {
+        if !h.whole[k] { continue }
+        let one = mix(gathered(out, k * grid.columns..(k + 1) * grid.columns), 1)
+        for i in 0..grid.columns { out[k * grid.columns + i] = one }
     }
 }
+
+/// How far glyphs of the last font reach.
+@derive(Copy)
+priv struct Reach { font: u32, by: f32 }
 
 @overflow(wrap)
 priv fn mix(a: u64, b: u64) -> u64 { std.hash.mix64(a * 0x9e37_79b9_7f4a_7c15 + b) }
 
-/// The hashes of the strips that `r` touches, as one.
-priv fn gathered(out: Vec<u64>, area: Tile, rows: u32, r: Reach) -> u64 {
+/// The hashes of several cells, as one.
+priv fn gathered(out: Vec<u64>, cells: std.Range) -> u64 {
     let all: u64 = 0
-    for k in touched(out.len(), area, rows, r) { all = mix(all, out[k]) }
+    for k in cells { all = mix(all, out[k]) }
     all
 }
 
-priv fn touch(mut out: Vec<u64>, area: Tile, rows: u32, r: Reach, code: u64) {
-    for k in touched(out.len(), area, rows, r) { out[k] = mix(out[k], code) }
+@derive(Copy)
+priv struct Grid { area: Tile, rows: u32, across: u32, columns: u64, strips: u64 }
+
+/// Adds `code` to the hashes of the cells that `r` lies in, and of what is above and below the area.
+priv fn Grid.touch(g: Grid, mut out: Vec<u64>, mut beyond: [u64; 2], r: Bounds, code: u64) -> Cells {
+    let c = g.place(r)
+    for y in c.y0..c.y1 {
+        let row = y.to_u64() * g.columns
+        for x in c.x0..c.x1 { out[row + x.to_u64()] = mix(out[row + x.to_u64()], code) }
+    }
+    if is_seen(r.x0, r.x1) && is_seen(r.y0, r.y1) {
+        if r.y0 - 1.0 < g.area.y.to_f32() { beyond[0] = mix(beyond[0], code) }
+        if r.y1 + 1.0 > g.area.y.to_f32() + g.area.h.to_f32() { beyond[1] = mix(beyond[1], code) }
+    }
+    c
 }
 
-/// Which of `count` strips `r` lies in.
-priv fn touched(count: u64, area: Tile, rows: u32, r: Reach) -> std.Range {
-    if !(r.top < r.bottom) || count == 0 { return 0..0 }
-    // Antialiasing and rounding stay within a px.
-    let from = std.num.max((r.top - 1.0 - area.y.to_f32()).floor().to_i64(), 0) / rows.to_i64()
-    let to = std.num.min((r.bottom + 1.0 - area.y.to_f32()).ceil().to_i64() / rows.to_i64(), count.to_i64() - 1)
-    if from > to { return 0..0 }
-    from.to_u64()..to.to_u64() + 1
+/// The cells that `r` lies in.
+priv fn Grid.place(g: Grid, r: Bounds) -> Cells {
+    let (x0, x1) = touched(r.x0 - g.area.x.to_f32(), r.x1 - g.area.x.to_f32(), g.across, g.columns)
+    let (y0, y1) = touched(r.y0 - g.area.y.to_f32(), r.y1 - g.area.y.to_f32(), g.rows, g.strips)
+    if x0 < x1 && y0 < y1 { Cells { x0, y0, x1, y1 } } else { NO_CELLS }
 }
 
-/// Where `b` lands, within the clip.
-priv fn State.reach(s: State, b: Bounds) -> Reach {
-    if b.x0 > b.x1 || b.y0 > b.y1 { return NOWHERE }
+/// Whether anything between `from` and `to` can show. Antialiasing and rounding stay within a px. So a
+/// line without width shows, and also what a clip ends just before, because both smooth the same px.
+priv fn is_seen(from: f32, to: f32) -> bool { from - 1.0 < to + 1.0 }
+
+/// Which of `count` parts of `size` px lie between `from` and `to`: the first, and the one after the last.
+priv fn touched(from: f32, to: f32, size: u32, count: u64) -> (u32, u32) {
+    if !is_seen(from, to) { return (0, 0) }
+    let first = std.num.max((from - 1.0).floor().to_i64(), 0) / size.to_i64()
+    let last = std.num.min((to + 1.0).ceil().to_i64() / size.to_i64(), count.to_i64() - 1)
+    if first > last { (0, 0) } else { (first.to_u32(), last.to_u32() + 1) }
+}
+
+/// Where `b` lands, within the clip, when it is blurred by `sigma`.
+priv fn State.reach(s: State, b: Bounds, sigma: f32) -> Bounds {
+    if b.x0 > b.x1 || b.y0 > b.y1 { return EMPTY }
     if s.fixed || s.flat { return s.clip }
-    let left = std.num.min(s.b * b.x0, s.b * b.x1)
-    let right = std.num.max(s.b * b.x0, s.b * b.x1)
-    let top = std.num.min(s.d * b.y0, s.d * b.y1)
-    let bottom = std.num.max(s.d * b.y0, s.d * b.y1)
-    let r = Reach { top: left + top + s.f, bottom: right + bottom + s.f }
+    // Skia scales the blur of a shadow by the mean of both directions, and it ends after three sigmas.
+    let soft = if sigma == 0.0 { 0.0f32 } else { sigma.abs() * 3.0 * ((s.a * s.a + s.b * s.b) * (s.c * s.c + s.d * s.d)).sqrt().sqrt() + 2.0 }
+    let (x0, x1) = reach_on_axis(s.a, s.c, s.e, b, soft, s.clip.x0, s.clip.x1)
+    let (y0, y1) = reach_on_axis(s.b, s.d, s.f, b, soft, s.clip.y0, s.clip.y1)
+    Bounds { x0, y0, x1, y1 }
+}
+
+/// The lowest and highest `p x + q y + r` in `b`, `soft` px further at both ends, within `low` and `high`.
+priv fn reach_on_axis(p: f32, q: f32, r: f32, b: Bounds, soft: f32, low: f32, high: f32) -> (f32, f32) {
+    let from = std.num.min(p * b.x0, p * b.x1) + std.num.min(q * b.y0, q * b.y1) + r - soft
+    let to = std.num.max(p * b.x0, p * b.x1) + std.num.max(q * b.y0, q * b.y1) + r + soft
     // Infinite sizes times zero are not numbers. Such a shape may be anywhere.
-    if r.top <= r.bottom { r.and(s.clip) } else { s.clip }
+    if from <= to { (std.num.max(from, low), std.num.min(to, high)) } else { (low, high) }
 }
 
 priv struct Args { bytes: view [u8], from: u64, count: u64 }
@@ -210,14 +350,24 @@ priv fn Args.rect(w: Args, i: u64) -> Bounds {
 
 priv const EVERYWHERE: Bounds = Bounds { x0: std.f32.NEG_INFINITY, y0: std.f32.NEG_INFINITY, x1: std.f32.INFINITY, y1: std.f32.INFINITY }
 
-/// What an operation can draw on, before its transform and clip.
-priv fn drawn(op: u32, w: Args) -> Bounds {
+/// The sigma of a shadow.
+priv fn blur_of(op: u32, w: Args) -> f32 {
+    match op {
+        OP_SHADOW_GLYPHS => w.f(5)
+        OP_BOX_SHADOW => w.f(14)
+        OP_SHADOW_PATH => w.f(2)
+        _ => 0.0
+    }
+}
+
+/// What an operation can draw on, before its blur, transform and clip. `reach` is that of its font.
+priv fn drawn(op: u32, w: Args, reach: f32) -> Bounds {
     match op {
         OP_FILL_RECT | OP_FILL_RRECT | OP_FILL_DRRECT | OP_GRADIENT => w.rect(0)
         OP_STROKE_RECT => w.rect(0).grown(w.f(4).abs(), 0.0, 0.0)
         OP_STROKE_RRECT => w.rect(0).grown(w.f(12).abs(), 0.0, 0.0)
-        OP_GLYPHS => glyphs(w, 3, w.f(1))
-        OP_SHADOW_GLYPHS => glyphs(w, 6, w.f(1)).grown(blur(w.f(5)), w.f(3), w.f(4))
+        OP_GLYPHS => glyphs(w, 3, w.f(1) * reach)
+        OP_SHADOW_GLYPHS => glyphs(w, 6, w.f(1) * reach).grown(0.0, w.f(3), w.f(4))
         OP_IMAGE => w.rect(5)
         OP_IMAGE_TILES => w.rect(2)
         OP_LINE => {
@@ -226,11 +376,18 @@ priv fn drawn(op: u32, w: Args) -> Bounds {
             b.add(w.f(2), w.f(3))
             b.grown(w.f(4).abs(), 0.0, 0.0)
         }
-        OP_BOX_SHADOW => w.rect(0).grown(blur(w.f(14)) + w.f(15).abs(), w.f(12), w.f(13))
+        OP_BOX_SHADOW => w.rect(0).grown(w.f(15).abs(), w.f(12), w.f(13))
         OP_FILL_PATH => if w.u(1) == FILL_OUTSIDE { EVERYWHERE } else { path(w, 2) }
         // A miter reaches four half widths.
         OP_STROKE_PATH => path(w, 5).grown(w.f(0).abs() * 2.0, 0.0, 0.0)
-        OP_SHADOW_PATH => if w.u(4) == FILL_OUTSIDE { EVERYWHERE } else { path(w, 5).grown(blur(w.f(2)), w.f(0), w.f(1)) }
+        OP_SHAPE => {
+            let from: u64 = 11 + w.u(10).to_u64()
+            if w.u(0) & SHAPE_GRADIENT != 0 { from += 15 + 5 * w.u(from + 14).to_u64() } else if w.u(0) & SHAPE_PATTERN != 0 { from += 11 + w.u(from + 10).to_u64() }
+            let b = if w.u(0) & SHAPE_TEXT != 0 { glyphs(w, from + 2, w.f(from + 1)) } else { path(w, from) }
+            // Square ends reach further than half the width, and a miter as far as its limit.
+            if w.u(0) & SHAPE_STROKE != 0 { b.grown(w.f(5).abs() * std.num.max(1.0, w.f(8)), 0.0, 0.0) } else { b }
+        }
+        OP_SHADOW_PATH => if w.u(4) == FILL_OUTSIDE { EVERYWHERE } else { path(w, 5).grown(0.0, w.f(0), w.f(1)) }
         _ => EVERYWHERE
     }
 }
@@ -238,14 +395,14 @@ priv fn drawn(op: u32, w: Args) -> Bounds {
 /// Skia's blur ends after three sigmas.
 priv fn blur(sigma: f32) -> f32 { sigma.abs() * 3.0 + 1.0 }
 
-priv fn glyphs(w: Args, from: u64, size: f32) -> Bounds {
+priv fn glyphs(w: Args, from: u64, reach: f32) -> Bounds {
     let b = EMPTY
     let i = from
     while i + 2 < w.count {
         b.add(w.f(i + 1), w.f(i + 2))
         i += 3
     }
-    b.grown(size.abs() * GLYPH_REACH, 0.0, 0.0)
+    b.grown(reach.abs(), 0.0, 0.0)
 }
 
 /// A curve stays between its end and control points.
@@ -257,12 +414,18 @@ priv fn path(w: Args, from: u64) -> Bounds {
             PATH_MOVE | PATH_LINE => 1
             PATH_QUAD | PATH_ARC => 2
             PATH_CUBIC => 3
+            PATH_CONIC => {
+                b.add(w.f(i + 1), w.f(i + 2))
+                b.add(w.f(i + 3), w.f(i + 4))
+                i += 6
+                continue
+            }
             PATH_CLOSE => 0
-            PATH_RECT | PATH_RRECT => {
+            PATH_RECT | PATH_RRECT | PATH_OVAL => {
                 let r = w.rect(i + 1)
                 b.add(r.x0, r.y0)
                 b.add(r.x1, r.y1)
-                i += if w.u(i) == PATH_RECT { 5 } else { 13 }
+                i += if w.u(i) == PATH_RRECT { 13 } else { 5 }
                 continue
             }
             _ => { return EVERYWHERE }
@@ -279,7 +442,12 @@ priv fn filter_reach(w: Args, from: u64) -> f32 {
     let i = from
     while i < w.count {
         match w.u(i) {
-            FILTER_MATRIX => { i += 21 }
+            FILTER_MATRIX => {
+                // One that adds to alpha fills all it can.
+                if w.f(i + 20) != 0.0 { return std.f32.INFINITY }
+                i += 21
+            }
+            FILTER_LIGHTNESS => { i += 1 }
             FILTER_BLUR => {
                 sum += blur(w.f(i + 1))
                 i += 2
@@ -294,31 +462,43 @@ priv fn filter_reach(w: Args, from: u64) -> f32 {
     sum
 }
 
-/// Takes drawn strips: a compressor, a comparison, a converter. The items `T` hold what it makes.
+/// Takes drawn cells: a compressor, a comparison, a converter. The items `T` hold what it makes.
 pub trait Sink<T> {
     /// `pixels` are opaque R G B A rows of `width` px without padding, gone when this returns. They are
-    /// strip `index` from the top, and `out` is the part of the output that belongs to it. Several
-    /// threads call this at once.
-    fn strip(s: Self, index: u32, pixels: [u8], width: u32, mut out: [T]) from {}
+    /// the part of strip `index` from the top that begins at column `x`, 0 when strips are drawn whole.
+    /// `out` is the part of the output that belongs to the strip. Several threads call this at once, each
+    /// for another strip.
+    fn cell(s: Self, index: u32, x: u32, pixels: [u8], width: u32, mut out: [T]) from {}
 }
 
-/// Draws the strips of `area` that `wanted` marks, several at a time, and lends each to `sink` with
-/// that strip's part of `out`, which is `step` items long. Answers false when the raster refused.
-pub fn raster_strips<T: std.Portable, S: Sink<T> + std.Shareable>(
-    list: List, area: Tile, rows: u32, wanted: [bool], mut out: [T], step: u64, sink: S
+/// Draws the cells of `area` that changed by the last [[Drawn.compare]], which had the same `list`,
+/// `area` and `rows`. It draws several strips at a time and lends each cell to `sink` with its strip's
+/// part of `out`, which is `step` items long. Answers false when the raster refused.
+pub fn raster_changes<T: std.Portable, S: Sink<T> + std.Shareable>(
+    list: List, area: Tile, rows: u32, drawn: Drawn, mut out: [T], step: u64, sink: S
 ) -> bool needs { Raster, std.tasks.Tasks } {
     if area.w <= 0 || area.h <= 0 || rows == 0 || step == 0 { return true }
     let bytes = list.view_of()
     ready_images(list, area)
     let refused = std.sync.Atomic.new(false)
-    let width = area.w.to_u32()
+    let columns = parts(area.w, drawn.across)
+    let (cells, changed, whole) = (drawn.cells.view_of(), drawn.changed.view_of(), drawn.hasher.whole.view_of())
     std.tasks.par_for_chunks_mut(mut out, step, |k, mut part| {
         let y = k * rows.to_u64()
-        if y < area.h.to_u64() && k < wanted.len() && wanted[k] {
+        if y < area.h.to_u64() && k < changed.len() && changed[k] {
             let h = std.num.min(rows.to_u64(), area.h.to_u64() - y)
-            let pixels = Vec.filled(width.to_u64() * 4 * h, 0u8)
-            let tile = Tile { y: area.y + y.to_i32(), h: h.to_i32(), ..area }
-            if Raster.replay(bytes, tile, mut pixels, width * 4) { sink.strip(k.to_u32(), pixels, width, mut part) } else { refused.store(true, .Relaxed) }
+            let across = if whole[k] { UNDIVIDED } else { drawn.across }
+            let near: Vec<u8> = []
+            for i in 0..parts(area.w, across) {
+                if !cells[k * columns + i] { continue }
+                let x = i * across.to_u64()
+                let width = std.num.min(across.to_u64(), area.w.to_u64() - x)
+                let pixels = Vec.filled(width * 4 * h, 0u8)
+                let tile = Tile { x: area.x + x.to_i32(), y: area.y + y.to_i32(), w: width.to_i32(), h: h.to_i32(), ..area }
+                // Rows of its neighbors that a whole strip needs come from the whole list.
+                if !whole[k] { drawn.hasher.pick(bytes, i.to_u32(), k.to_u32(), mut near) }
+                if Raster.replay(if whole[k] { bytes } else { near.view_of() }, tile, mut pixels, width.to_u32() * 4) { sink.cell(k.to_u32(), x.to_u32(), pixels, width.to_u32(), mut part) } else { refused.store(true, .Relaxed) }
+            }
         }
     })
     !refused.load(.Relaxed)
