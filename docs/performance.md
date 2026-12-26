@@ -189,7 +189,7 @@ display list 40, everything else 20. Each package tests its own share.
 | Reading the DOM from script | V8 fast calls that read the node table directly, for the getters a profile shows |
 | Matching selectors | Rules bucketed by rightmost id, class or tag; ancestor filter as in Blink; style sharing between like siblings |
 | Recomputing after a change | Invalidation sets built from the selectors, so that `.open` touches only what it can affect |
-| Layout | Results cached by constraint space. A changed subtree stops at the first ancestor whose result is unchanged |
+| Layout | Results cached by constraint space, and kept from one layout to the next. Only changed boxes and those around them are laid out again, with the same result as a full layout (`engine/layout/kept.blood`) |
 | Shaping | A cache by word, font and size, as in Blink |
 | Painting | Display list pieces kept per stacking context. Only tiles whose content changed are drawn |
 | Encoding | PNG bands compressed separately and in parallel. A band that did not change is not compressed again |
