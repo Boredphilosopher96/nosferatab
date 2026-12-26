@@ -11,6 +11,8 @@ pub struct HitMap {
     gaps: nt.base.Ledger
     /// Which fragments a modal dialog makes inert. Empty without one.
     priv inert: Vec<bool>
+    /// What each fragment and all inside of it draw, once [[HitMap.drawn_in]] has asked.
+    priv inks: Vec<RectF> = []
 }
 
 pub fn HitMap.new(page: SvgPage, styles: nt.style.Styles, tree: nt.layout.Tree) -> HitMap {
@@ -53,6 +55,11 @@ priv struct Probe {
     all: bool
     /// [[HitMap.inert]].
     inert: [bool]
+    /// The corners in order, where a transform turned the rectangle of a probe that has `over`. `at` is then the
+    /// rectangle around it.
+    turned: Option<[(f64, f64); 4]> = .None
+    /// Looks for what is drawn over an element, instead of what takes clicks: [[HitMap.inks]].
+    over: Option<[RectF]> = .None
     out: Vec<Hit>
 }
 
@@ -97,6 +104,40 @@ pub fn HitMap.run(m: HitMap, styles: nt.style.Styles, tree: nt.layout.Tree, at: 
     probe.out
 }
 
+/// What is drawn in a rectangle of the page, front to back, with shadows, outlines and what filters add, and also
+/// what lets clicks through. For `isVisible` of an `IntersectionObserver`: LayoutObject::HitTestForOcclusion.
+pub fn HitMap.drawn_in(mut m: HitMap, doc: nt.dom.Doc, styles: nt.style.Styles, tree: nt.layout.Tree, at: nt.base.Rect) -> Vec<nt.base.NodeId> {
+    if tree.fragments.len() == 0 || m.plan.places.len() != tree.fragments.len() { return [] }
+    if m.inks.is_empty() { m.inks = all_seen(m.plan, doc, styles, tree) }
+    let probe = Probe { at, spot: (at.x.to_f64(), at.y.to_f64()), outside: 0, all: true, inert: [], over: .Some(m.inks), out: [] }
+    let _ = hit_layer(mut probe, styles, tree, m.plan, 0, 0)
+    [h.node for h in probe.out]
+}
+
+/// Whether something changes how an element looks: transparency, blending, a filter, or a transform that does more
+/// than move it and make it larger. LayoutObject::HasDistortingVisualEffects. `start` is where the fragment's border
+/// box would be on the page without any transform.
+pub fn is_distorted(page: SvgPage, styles: nt.style.Styles, tree: nt.layout.Tree, from: u64, start: nt.base.Point) -> bool {
+    let i = from
+    let here = start
+    let whole = Matrix.identity()
+    while i != 0 {
+        let id = tree.fragments[i].style
+        if tree.fragments[i].kind != .Text && tree.fragments[i].kind != .Line {
+            if styles.paint_of(id).opacity < 1.0 { return true }
+            for p in [nt.css.prop.FILTER, nt.css.prop.BACKDROP_FILTER, nt.css.prop.MIX_BLEND_MODE] {
+                if rare_value(styles, id, p) is .Some(v) && !v.is_kw(nt.css.kw.NONE) && !v.is_kw(nt.css.kw.NORMAL) { return true }
+            }
+        }
+        let above = nt.base.Point { x: here.x.sub(tree.fragments[i].rect.x), y: here.y.sub(tree.fragments[i].rect.y) }
+        if transform_of(page, styles, tree, i, here, above) is .Some(t) { whole = t.then(whole) }
+        here = above
+        i = tree.fragments[i].parent.raw.to_u64()
+    }
+    let m = whole.m
+    !whole.is_affine() || m[1] != 0.0 || m[3] != 0.0 || m[0] != m[4] || m[0] < 1.0
+}
+
 /// The same inside a `foreignObject`, whose fragment is `i`, for a point that `svg` was hit at. Nothing
 /// where only its box is.
 pub fn HitMap.run_in(m: HitMap, styles: nt.style.Styles, tree: nt.layout.Tree, svg: Hit, i: u64, all: bool) -> Vec<Hit> {
@@ -115,7 +156,44 @@ pub fn HitMap.run_in(m: HitMap, styles: nt.style.Styles, tree: nt.layout.Tree, s
 /// HitTestLocation::Intersects. An empty rectangle meets nothing.
 priv fn meets(probe: Probe, r: nt.base.Rect) -> bool {
     let at = probe.at
-    r.w.raw > 0 && r.h.raw > 0 && r.x < at.x.add(at.w) && at.x < r.x.add(r.w) && r.y < at.y.add(at.h) && at.y < r.y.add(r.h)
+    let near = r.w.raw > 0 && r.h.raw > 0 && r.x < at.x.add(at.w) && at.x < r.x.add(r.w) && r.y < at.y.add(at.h) && at.y < r.y.add(r.h)
+    near && in_turned(probe, r.x.to_f64(), r.y.to_f64(), r.x.add(r.w).to_f64(), r.y.add(r.h).to_f64())
+}
+
+priv fn meets_ink(probe: Probe, r: RectF) -> bool {
+    let at = unsnapped_rect(probe.at)
+    !r.is_empty() && r.x < at.right() && at.x < r.right() && r.y < at.bottom() && at.y < r.bottom()
+        && in_turned(probe, r.x.to_f64(), r.y.to_f64(), r.right().to_f64(), r.bottom().to_f64())
+}
+
+/// QuadF::IntersectsRect, for a rectangle that meets the one around the square: whether it reaches
+/// over every edge of the turned square.
+priv fn in_turned(probe: Probe, left: f64, top: f64, right: f64, bottom: f64) -> bool {
+    let .Some(q) = probe.turned else { return true }
+    let area: f64 = 0.0
+    for i in 0..4 { area += q[i].0 * q[(i + 1) % 4].1 - q[(i + 1) % 4].0 * q[i].1 }
+    let way = if area < 0.0 { -1.0 } else { 1.0 }
+    for i in 0..4 {
+        let (x, y) = q[i]
+        // Points inwards.
+        let nx = (y - q[(i + 1) % 4].1) * way
+        let ny = (q[(i + 1) % 4].0 - x) * way
+        let far_x = if nx > 0.0 { right } else { left }
+        let far_y = if ny > 0.0 { bottom } else { top }
+        if (far_x - x) * nx + (far_y - y) * ny < 0.0 { return false }
+    }
+    true
+}
+
+/// The square of the distance from the origin to the segment from `a` to `b`.
+priv fn away_squared(a: (f64, f64), b: (f64, f64)) -> f64 {
+    let dx = b.0 - a.0
+    let dy = b.1 - a.1
+    let long = dx * dx + dy * dy
+    let t = if long > 0.0 { (-(a.0 * dx + a.1 * dy) / long).max(0.0).min(1.0) } else { 0.0 }
+    let x = a.0 + t * dx
+    let y = a.1 + t * dy
+    x * x + y * y
 }
 
 /// FloatRoundedRect::IntersectsQuad for the square at the point.
@@ -155,6 +233,7 @@ priv fn meets_rrect(probe: Probe, r: RRect) -> bool {
 fn BorderShape.is_hit(s: BorderShape, probe: Probe) -> bool {
     let (x, y) = probe.spot
     let f = s.outside()
+    if probe.over.is_some() { return shape_bounds(.Path { path: f.path.clone(), even_odd: f.even_odd }) is .Some(b) && meets_ink(probe, b) }
     f.path.covers(x, y, f.even_odd, 1.0)
 }
 
@@ -197,7 +276,7 @@ priv fn enter(mut probe: Probe, m: Matrix) -> Option<()> {
     let y = r.y.to_f64()
     let w = r.w.to_f64()
     let h = r.h.to_f64()
-    let q = [(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
+    let q = probe.turned ?? [(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
     let left = f64.INFINITY
     let top = f64.INFINITY
     let right = -f64.INFINITY
@@ -206,10 +285,15 @@ priv fn enter(mut probe: Probe, m: Matrix) -> Option<()> {
         let (px, py) = back.seen(q[i].0, q[i].1)?
         // Also whether the point is in front of the viewer on its way out.
         let _ = m.seen(px, py)?
+        q[i] = (px, py)
         left = left.min(px)
         right = right.max(px)
         top = top.min(py)
         bottom = bottom.max(py)
+    }
+    if probe.over.is_some() {
+        let straight = q[0].0 == q[3].0 && q[0].1 == q[1].1 && q[1].0 == q[2].0 && q[2].1 == q[3].1
+        probe.turned = if straight { .None } else { .Some(q) }
     }
     // HitTestingTransformState::BoundsOfMappedQuad. QuadF has floats, and the rectangle is never empty.
     let one = nt.base.Lu { raw: 1 }
@@ -223,9 +307,9 @@ priv fn units_below(v: f64) -> nt.base.Lu { nt.base.Lu.from_f64((v.to_f32().to_f
 priv fn units_above(v: f64) -> nt.base.Lu { nt.base.Lu.from_f64((v.to_f32().to_f64() * 64.0).ceil() / 64.0) }
 
 /// ComputedStyle::VisibleToHitTesting.
-priv fn can_be_hit(styles: nt.style.Styles, id: nt.base.StyleId) -> bool {
+priv fn can_be_hit(styles: nt.style.Styles, id: nt.base.StyleId, over: bool) -> bool {
     if styles.text_of(id).visibility != .Visible { return false }
-    if styles.style(id).rare_inherited == 0 { return true }
+    if over || styles.style(id).rare_inherited == 0 { return true }
     let rare = styles.rare_inherited_of(id)
     if rare.get(nt.css.prop.INTERACTIVITY) is .Some(v) && v.is_kw(nt.css.kw.INERT) { return false }
     if rare.get(nt.css.prop.POINTER_EVENTS) is .Some(v) { return !v.is_kw(nt.css.kw.NONE) }
@@ -246,17 +330,20 @@ priv fn found(mut probe: Probe, tree: nt.layout.Tree, i: u64, box: nt.base.Rect)
 /// Each function below answers whether the search is over.
 priv fn hit_layer(mut probe: Probe, styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, row: u64, depth: u32) -> bool {
     let layer = p.layers[row]
+    if probe.over.is_some() && row != 0 && styles.paint_of(tree.fragments[layer.fragment.to_u64()].style).opacity == 0.0 { return false }
     if layer.keeps_depth { return hit_scene(mut probe, styles, tree, p, row, depth) }
     if layer.matrix == 0 { return hit_in_layer(mut probe, styles, tree, p, row, depth) }
     if !in_clip(p, layer.clip, probe) { return false }
     let around = probe.at
     let spot = probe.spot
+    let turned = probe.turned
     let outside = probe.outside
     if enter(mut probe, p.matrices[layer.matrix.to_u64()]).is_none() { return false }
     probe.outside = p.clips[layer.clip.to_u64()].depth
     let over = hit_in_layer(mut probe, styles, tree, p, row, depth)
     probe.at = around
     probe.spot = spot
+    probe.turned = turned
     probe.outside = outside
     over
 }
@@ -267,6 +354,7 @@ priv fn in_clip_path(probe: Probe, styles: nt.style.Styles, tree: nt.layout.Tree
     if rare_value(styles, id, nt.css.prop.CLIP_PATH) is .None { return true }
     let unknown = false
     let .Some(shape) = clip_shape(styles, clip_ground(p, styles, tree, i), tree.fragments[i].edges, reference_of(p.references, row), mut unknown) else { return true }
+    if probe.over.is_some() { return shape_bounds(shape) is .Some(b) && meets_ink(probe, b) }
     let (x, y) = probe.spot
     if shape is .Round(r) { return meets_rrect(probe, r) }
     shape_holds(shape, x, y, 1.0) && more_hold(reference_of(p.references, row), x, y)
@@ -306,6 +394,7 @@ priv fn hit_scene(mut probe: Probe, styles: nt.style.Styles, tree: nt.layout.Tre
     near.sort_by({ a, b => if a.0 != b.0 { if a.0 > b.0 { .Less } else { .Greater } } else { b.1.cmp(a.1) } })
     let around = probe.at
     let spot = probe.spot
+    let turned = probe.turned
     let outside = probe.outside
     let over = false
     for (_, k) in near {
@@ -324,6 +413,7 @@ priv fn hit_scene(mut probe: Probe, styles: nt.style.Styles, tree: nt.layout.Tre
         }
         probe.at = around
         probe.spot = spot
+        probe.turned = turned
         probe.outside = outside
         if over { break }
     }
@@ -344,6 +434,13 @@ priv fn hit_in_layer(mut probe: Probe, styles: nt.style.Styles, tree: nt.layout.
     // Of a layer around another one for the same box, only that other one shows.
     let own = p.places[i].layer.to_u64() == row
     if own && !in_clip_path(probe, styles, tree, p, row, i) { return false }
+    if row != 0 && probe.over is .Some(inks) {
+        // A filter can draw beside what is in the layer.
+        let filters = filters_of(styles, tree.fragments[i].style)
+        if filters.len() != 0 && in_clip(p, p.places[i].clip, probe) && meets_ink(probe, filtered_ink(filters.view_of(), inks[i])) {
+            return found(mut probe, tree, i, rect_at(p.places[i], tree.fragments[i].rect))
+        }
+    }
     let from = p.lists[row].to_u64()
     let k = p.lists[row + 1].to_u64()
     while k > from && p.layers[p.order[k - 1].to_u64()].z >= 0 {
@@ -377,8 +474,12 @@ priv fn hit_below(
         c -= 1
         let at = p.places[c]
         if at.layer != 0 || !is_needed(phase, at.below) || tree.fragments[c].edges & nt.layout.HIDDEN != 0 { continue }
-        let ink = tree.ink(c)
-        if !p.spills && !meets(probe, nt.base.Rect { x: at.x.add(ink.x), y: at.y.add(ink.y), w: ink.w, h: ink.h }) { continue }
+        if probe.over is .Some(inks) {
+            if !meets_ink(probe, inks[c]) { continue }
+        } else {
+            let ink = tree.ink(c)
+            if !p.spills && !meets(probe, nt.base.Rect { x: at.x.add(ink.x), y: at.y.add(ink.y), w: ink.w, h: ink.h }) { continue }
+        }
         match tree.fragments[c].kind {
             .Text => { if phase == .Foreground && hit_own(mut probe, styles, tree, p, c) { return true } }
             .Line => {
@@ -429,9 +530,13 @@ priv fn hit_own(mut probe: Probe, styles: nt.style.Styles, tree: nt.layout.Tree,
     let id = tree.fragments[shown].style
     if kind == .Box && styles.box_of(id).display is .TableRow | .TableRowGroup | .TableHeaderGroup | .TableFooterGroup { return false }
     let r = rect_at(p.places[i], tree.fragments[i].rect)
+    if probe.over.is_some() {
+        if shown == 0 || kind == .Line || !can_be_hit(styles, id, true) || !meets_ink(probe, drawn_rect(styles, tree, p.places[i], i)) { return false }
+        return found(mut probe, tree, i, r)
+    }
     let contour = if kind is .Text | .Line { Option<BorderShape>.None } else { contour_at(styles, tree, p.places[i], i) }
     if contour is .Some(c) { if !c.is_hit(probe) { return false } } else if !meets(probe, r) { return false }
-    if shown == 0 || !can_be_hit(styles, id) || !probe.inert.is_empty() && probe.inert[shown] { return false }
+    if shown == 0 || !can_be_hit(styles, id, false) || !probe.inert.is_empty() && probe.inert[shown] { return false }
     if kind != .Text && styles.style(id).border != 0 {
         let box = rect_at(p.places[shown], tree.fragments[shown].rect)
         let shape = border_box(styles, id, box, tree.fragments[shown].edges).outer
