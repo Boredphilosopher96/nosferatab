@@ -8,6 +8,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "hb-aat.h"
 #include "hb-ot.h"
 #include "hb.h"
 #include "unicode/ubidi.h"
@@ -77,16 +78,17 @@ hb_bool_t variation(hb_font_t *font, void *data, hb_codepoint_t c, hb_codepoint_
   *glyph = kMissingVariation;
   return true;
 }
-hb_font_funcs_t *funcs() {
-  static hb_font_funcs_t *f = [] {
+hb_font_funcs_t *funcs(bool own_advances) {
+  auto make = [](bool own) {
     hb_font_funcs_t *f = hb_font_funcs_create();
-    hb_font_funcs_set_glyph_h_advances_func(f, advances, nullptr, nullptr);
+    if (!own) hb_font_funcs_set_glyph_h_advances_func(f, advances, nullptr, nullptr);
     hb_font_funcs_set_glyph_extents_func(f, extents, nullptr, nullptr);
     hb_font_funcs_set_variation_glyph_func(f, variation, nullptr, nullptr);
     hb_font_funcs_make_immutable(f);
     return f;
-  }();
-  return f;
+  };
+  static hb_font_funcs_t *skia = make(false), *font = make(true);
+  return own_advances ? font : skia;
 }
 
 // One face per font, which also caches the shaping plans.
@@ -141,7 +143,14 @@ SizedFont &font_of(uint32_t font, float size) {
   auto made = std::make_unique<SizedFont>();
   made->sized = {font, size, false};
   made->font.reset(hb_font_create_sub_font(base.get()));
-  hb_font_set_funcs(made->font.get(), funcs(), &made->sized, nullptr);
+#ifdef __APPLE__
+  // HarfBuzzSkiaFontFuncs::GetFunctions: CoreText's advances have the tracking of the `trak` table in
+  // them already, and HarfBuzz adds it itself.
+  bool tracked = nt_sk_font_table(font, HB_TAG('t', 'r', 'a', 'k'), nullptr, 0) && !nt_sk_font_table(font, HB_TAG('s', 'b', 'i', 'x'), nullptr, 0);
+#else
+  bool tracked = false;
+#endif
+  hb_font_set_funcs(made->font.get(), funcs(tracked), &made->sized, nullptr);
   return *(cache[key] = std::move(made));
 }
 
@@ -190,6 +199,40 @@ int64_t nt_hb_shape(const nt_hb_run *run, const uint8_t *text, size_t len, const
     o[i] = {info[i].codepoint, info[i].cluster, unsafe, units(pos[i].x_advance), units(pos[i].x_offset), -units(pos[i].y_offset)};
   }
   return n;
+}
+
+static bool has_aat_selector(hb_face_t *face, hb_aat_layout_feature_type_t type, hb_aat_layout_feature_selector_t wanted) {
+  hb_aat_layout_feature_selector_info_t infos[32];
+  unsigned total = 1;
+  for (unsigned start = 0; start < total; start += 32) {
+    unsigned n = 32;
+    total = hb_aat_layout_feature_type_get_selector_infos(face, type, start, &n, infos, nullptr);
+    for (unsigned i = 0; i < n; i++) {
+      if (infos[i].enable == wanted) return true;
+    }
+  }
+  return false;
+}
+
+/* `SupportsAatFeature`, which only knows small capitals. */
+static bool has_aat_feature(hb_face_t *face, uint32_t feature) {
+  if (feature == HB_TAG('s', 'm', 'c', 'p')) {
+    return has_aat_selector(face, HB_AAT_LAYOUT_FEATURE_TYPE_LOWER_CASE, HB_AAT_LAYOUT_FEATURE_SELECTOR_LOWER_CASE_SMALL_CAPS) ||
+           has_aat_selector(face, HB_AAT_LAYOUT_FEATURE_TYPE_LETTER_CASE, HB_AAT_LAYOUT_FEATURE_SELECTOR_SMALL_CAPS);
+  }
+  return feature == HB_TAG('c', '2', 's', 'c') &&
+         has_aat_selector(face, HB_AAT_LAYOUT_FEATURE_TYPE_UPPER_CASE, HB_AAT_LAYOUT_FEATURE_SELECTOR_UPPER_CASE_SMALL_CAPS);
+}
+
+int32_t nt_hb_has_feature(uint32_t font, uint32_t script, uint32_t feature) {
+  if (!font) return 0;
+  hb_face_t *face = face_of(font);
+  if (hb_aat_layout_has_substitution(face) && !hb_ot_layout_has_substitution(face)) return has_aat_feature(face, feature);
+  hb_tag_t tags[2];
+  unsigned n = 2, index = 0;
+  hb_ot_tags_from_script_and_language(hb_script_from_iso15924_tag(script), HB_LANGUAGE_INVALID, &n, tags, nullptr, nullptr);
+  hb_ot_layout_table_select_script(face, HB_OT_TAG_GSUB, n, tags, &index, nullptr);
+  return hb_ot_layout_language_find_feature(face, HB_OT_TAG_GSUB, index, HB_OT_LAYOUT_DEFAULT_LANGUAGE_INDEX, feature, nullptr);
 }
 
 int64_t nt_icu_breaks(int32_t kind, const uint8_t *text, size_t len, const uint8_t *lang, size_t lang_len, uint32_t *o, size_t cap) {

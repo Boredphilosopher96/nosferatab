@@ -1,0 +1,261 @@
+/// What makes a page slow, recorded as it happens: which script line made style and layout run before
+/// their time, which line had changed the page before it, and which tasks held the page up.
+///
+/// It is always on, so that an agent can ask afterwards. A normal call costs two comparisons. The stack
+/// is only walked when a call forced a layout, or was the first to change a page that was up to date.
+/// A walk takes about a microsecond, which a loop over a small page would feel. So after the first
+/// [[ALL_TRACED]] layouts only a random one in about 16 is traced, and stands for those before it.
+namespace nt.script
+
+/// As in Chromium's Long Tasks API.
+pub const LONG_TASK_MS: f64 = 50.0
+/// Shorter runs of script don't say where they began.
+priv const NAMED_RUN_NS: u64 = 5_000_000
+pub const ALL_TRACED: u32 = 100
+priv const MAX_FORCED: u64 = 256
+priv const MAX_LONG: u64 = 64
+
+/// Layouts and style updates that one pair of lines forced.
+pub struct Forced {
+    /// What was read, such as `offsetWidth`.
+    pub member: str
+    pub reader: Caller
+    /// The first change since the page was last up to date. None if no script did it.
+    pub change: Option<Caller>
+    pub count: u32
+    pub style_ms: f64
+    pub layout_ms: f64
+}
+
+/// A task of [[LONG_TASK_MS]] or more. The four parts don't overlap, and what is missing went into the
+/// engine's other work, such as parsing.
+pub struct LongTask {
+    pub kind: str
+    /// Page time at its end.
+    pub at_ms: f64
+    pub ms: f64
+    pub script_ms: f64
+    pub style_ms: f64
+    pub layout_ms: f64
+    pub paint_ms: f64
+    /// The run of script that took longest, and its time with all it caused.
+    pub longest: Option<Site>
+    pub longest_ms: f64
+}
+
+pub struct Trace {
+    pub forced: Vec<Forced>
+    pub long: Vec<LongTask>
+    /// Tasks beyond the ones in `long`, which keeps the longest.
+    pub more_long: u32
+    /// Of all forced layouts, also those that `forced` has no room for.
+    pub forced_count: u32
+    pub forced_ms: f64
+    /// Time of all scripts, without the layouts they forced.
+    pub script_ms: f64
+    priv change: Option<Caller>
+    /// Forced layouts to pass over before the next one is traced, and what they add to it.
+    priv skip: u32
+    priv skipped: u32
+    priv skipped_style: f64
+    priv skipped_layout: f64
+    priv random: u32
+    priv kind: str
+    priv entered: u64
+    priv task_script: f64
+    priv longest: Option<Site>
+    priv longest_ms: f64
+    /// Style and layout inside the current run of script.
+    priv inner_ms: f64
+}
+
+pub fn Trace.new() -> Trace {
+    Trace {
+        forced: [], long: [], more_long: 0, forced_count: 0, forced_ms: 0.0, script_ms: 0.0, change: .None, skip: 0, skipped: 0, skipped_style: 0.0, skipped_layout: 0.0, random: 0x9e37_79b9
+        kind: "", entered: 0
+        task_script: 0.0, longest: .None, longest_ms: 0.0, inner_ms: 0.0
+    }
+}
+
+/// How a DOM operation left the page, if it is worth a note.
+@derive(Copy)
+pub enum Impact {
+    Nothing
+    /// `first` when layout was up to date until now.
+    Changed { first: bool }
+    Forced { style_ms: f64, layout_ms: f64 }
+}
+
+/// What to compare with after the operation.
+@derive(Copy)
+pub struct Before { stale: nt.page.Stale, style: nt.page.StageTime, layout: nt.page.StageTime }
+
+priv fn before(p: nt.page.Page) -> Before { Before { stale: p.stale, style: p.times.style, layout: p.times.layout } }
+
+pub fn Before.impact(b: Before, p: nt.page.Page) -> Impact {
+    let t = p.times
+    if t.style.runs != b.style.runs || t.layout.runs != b.layout.runs {
+        return .Forced { style_ms: t.style.total_ms - b.style.total_ms, layout_ms: t.layout.total_ms - b.layout.total_ms }
+    }
+    if p.stale > b.stale && p.stale >= .Layout { .Changed { first: b.stale < .Layout } } else { .Nothing }
+}
+
+/// Notes who made the current host call. `name` stands in for a member without a name, such as the
+/// property in `style.width`.
+priv fn blame(h: Host, impact: Impact, from: u64, name: view str) needs { Js } {
+    if impact is .Forced { .. } && h.page.with({ mut p => p.is_recording() }) == .Some(true) {
+        if Js.caller() is .Some(c) {
+            let stack: Vec<nt.page.Place> = [place_of(.Some(c.at))]
+            if c.from is .Some(f) { stack.push(place_of(.Some(f))) }
+            let _ = h.page.with({ mut p => p.blame(from, stack) })
+        }
+    }
+    let wanted = match impact {
+        .Nothing => { return }
+        // If layout was stale already, an earlier change counts.
+        .Changed { first } => h.realm({ mut r => r.trace.skip == 0 && (first || r.trace.change.is_none()) })
+        .Forced { style_ms, layout_ms } => h.realm({ mut r => r.trace.count_forced(style_ms, layout_ms) })
+    }
+    if wanted != .Some(true) { return }
+    let .Some(who) = Js.caller() else { return }
+    if who.member.is_empty() { who.member = name.to_owned() }
+    let slot = Option.Some(move who)
+    let _ = h.realm() { mut r =>
+        let .Some(c) = std.mem.replace(mut slot, .None) else { return }
+        match impact {
+            .Forced { .. } => r.trace.add_forced(c)
+            _ => { r.trace.change = .Some(c) }
+        }
+    }
+}
+
+/// Answers whether this one is to be traced.
+fn Trace.count_forced(mut t: Trace, style_ms: f64, layout_ms: f64) -> bool {
+    t.inner_ms += style_ms + layout_ms
+    t.forced_ms += style_ms + layout_ms
+    t.forced_count += 1
+    t.skipped += 1
+    t.skipped_style += style_ms
+    t.skipped_layout += layout_ms
+    if t.skip > 0 {
+        t.skip -= 1
+        return false
+    }
+    if t.forced_count >= ALL_TRACED {
+        // Xorshift. A fixed step would always meet the same line of a loop.
+        t.random ^= t.random << 13
+        t.random ^= t.random >> 17
+        t.random ^= t.random << 5
+        t.skip = t.random % 32
+    }
+    true
+}
+
+priv fn Trace.add_forced(mut t: Trace, move reader: Caller) {
+    let change = std.mem.replace(mut t.change, .None)
+    let count = std.mem.replace(mut t.skipped, 0)
+    let style_ms = std.mem.replace(mut t.skipped_style, 0.0)
+    let layout_ms = std.mem.replace(mut t.skipped_layout, 0.0)
+    for i in 0..t.forced.len() {
+        if t.forced[i].reader == reader && t.forced[i].change == change {
+            t.forced[i].count += count
+            t.forced[i].style_ms += style_ms
+            t.forced[i].layout_ms += layout_ms
+            return
+        }
+    }
+    if t.forced.len() < MAX_FORCED {
+        t.forced.push(Forced { member: reader.member.clone(), reader, change, count, style_ms, layout_ms })
+    }
+}
+
+/// The outermost call into JavaScript begins.
+pub fn Trace.enter(mut t: Trace) {
+    t.entered = std.perf.now_ns()
+    t.inner_ms = 0.0
+}
+
+/// Its end, with the microtasks after it. Answers how long it took when that is worth a name.
+pub fn Trace.leave(mut t: Trace) -> Option<f64> {
+    let took = std.perf.now_ns() - t.entered
+    let ms = took.to_f64() / 1_000_000.0
+    let own = (ms - t.inner_ms).max(0.0)
+    t.script_ms += own
+    t.task_script += own
+    if took >= NAMED_RUN_NS && ms > t.longest_ms { .Some(ms) } else { .None }
+}
+
+/// Says where the run of script that just ended began.
+fn name_run(h: Host, ms: f64, move site: Option<Site>) {
+    let _ = h.realm() { mut r =>
+        r.trace.longest = std.mem.take(mut site)
+        r.trace.longest_ms = ms
+    }
+}
+
+/// What the page looked like when a task began.
+@derive(Copy)
+pub struct Task { priv since: u64, priv times: nt.page.Times }
+
+/// Tasks don't nest.
+pub fn begin_task(h: Host) -> Task {
+    let times = h.page.with({ mut p => p.times })
+    let _ = h.realm() { mut r =>
+        r.trace.kind = ""
+        r.trace.task_script = 0.0
+        r.trace.longest = .None
+        r.trace.longest_ms = 0.0
+    }
+    let none = nt.page.StageTime { total_ms: 0.0, last_ms: 0.0, runs: 0 }
+    Task { since: std.perf.now_ns(), times: times ?? nt.page.Times { parse: none, load: none, style: none, layout: none, paint: none } }
+}
+
+/// `kind` is what the task was, unless [[Host.task_kind]] knew better.
+pub fn end_task(h: Host, task: Task, kind: view str) {
+    let ms = (std.perf.now_ns() - task.since).to_f64() / 1_000_000.0
+    if h.page.with({ mut p => p.is_recording() }) == .Some(true) {
+        let known = h.realm({ mut r => r.trace.kind.clone() }) ?? ""
+        h.end_piece(.Task { kind: if known.is_empty() { kind.to_owned() } else { known } }, task.since)
+    }
+    if ms < LONG_TASK_MS { return }
+    let .Some(now) = h.page.with({ mut p => p.times }) else { return }
+    let was = task.times
+    let _ = h.realm() { mut r =>
+        let made = LongTask {
+            kind: if r.trace.kind.is_empty() { kind.to_owned() } else { std.mem.take(mut r.trace.kind) }
+            at_ms: r.now_ms(), ms, script_ms: r.trace.task_script
+            style_ms: now.style.total_ms - was.style.total_ms, layout_ms: now.layout.total_ms - was.layout.total_ms, paint_ms: now.paint.total_ms - was.paint.total_ms
+            longest: std.mem.take(mut r.trace.longest), longest_ms: r.trace.longest_ms
+        }
+        r.trace.add_long(move made)
+    }
+}
+
+/// When a piece of work began, or None while nothing records. Goes with [[Host.end_piece]].
+fn Host.begin_piece(h: Host) -> Option<u64> {
+    if h.page.with({ mut p => p.is_recording() }) == .Some(true) { .Some(std.perf.now_ns()) } else { .None }
+}
+fn Host.end_piece(h: Host, move work: nt.page.Work, start: u64) {
+    let slot = Option.Some(move work)
+    let _ = h.page.with({ mut p => if std.mem.take(mut slot) is .Some(w) { p.did(w, start) } })
+}
+
+/// Built-in functions have no place.
+fn place_of(s: Option<Site>) -> nt.page.Place {
+    let .Some(at) = s else { return nt.page.Place { function: "", url: "", line: 0, column: 0 } }
+    nt.page.Place { function: at.function.clone(), url: nt.page.recorded_url(at.url), line: at.line, column: at.column }
+}
+
+fn Host.task_kind(h: Host, kind: view str) { let _ = h.realm({ mut r => r.trace.kind = kind.to_owned() }) }
+
+priv fn Trace.add_long(mut t: Trace, move task: LongTask) {
+    if t.long.len() >= MAX_LONG {
+        t.more_long += 1
+        let least: u64 = 0
+        for i in 1..t.long.len() { if t.long[i].ms < t.long[least].ms { least = i } }
+        if t.long[least].ms >= task.ms { return }
+        t.long[least] = move task
+        return
+    }
+    t.long.push(move task)
+}
