@@ -230,6 +230,7 @@ Layout results, HTTP answers, images and glyphs are kept too, and are still to b
 | Matching selectors | Rules bucketed by rightmost id, class or tag; ancestor filter as in Blink; style sharing between like siblings |
 | Recomputing after a change | Invalidation sets built from the selectors, so that `.open` touches only what it can affect |
 | Layout | Results cached by constraint space, and kept from one layout to the next. Only changed boxes and those around them are laid out again, with the same result as a full layout (`engine/layout/kept.blood`). Only what changed is copied into the fragment tree while every fragment keeps its row (`patch.blood`) |
+| `@scope` | The roots of each scope for the element asked about and its ancestors, by sheet and rule. An element takes over its parent's. They last for one matcher, so for one unchanged document |
 | Shaping | A cache by word, font and size, as in Blink |
 | Painting | Display list pieces kept per stacking context. Only tiles whose content changed are drawn |
 | Encoding | PNG bands compressed separately and in parallel. A band that did not change is not compressed again |

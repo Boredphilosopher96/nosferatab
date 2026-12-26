@@ -27,12 +27,16 @@ for p in native/*/package.blood; do
   frameworks+=($(grep -E '^ *macos: Link' "$p" | grep -oE 'frameworks: \[[^]]*\]' | grep -oE '"[^"]+"' | tr -d '"' || true))
   sed -i.bak -E '/^ *(common|macos|linux): Link \{.*(libs|frameworks): \[/d' "$work/$p"
 done
-# For tools/crash-test.mjs --in-call: a program in which one attribute's value fails a check, deep in the DOM.
+# For tools/crash-test.mjs --in-call: a program in which one attribute's value fails a check, deep in the
+# DOM, and so does one type of a Blob with a URL, for workers.
 if [ -n "${NT_TEST_TRAP:-}" ]; then
-  doc=$work/engine/dom/doc.blood
-  awk '{ print } /^pub fn Doc\.set_attr\(.*\{$/ { print "    assert value != \"crash in this call\"" }' "$doc" > "$doc.new"
-  if cmp -s "$doc" "$doc.new"; then echo "tools/build.sh: found no place for the test's failing check" >&2; exit 1; fi
-  mv "$doc.new" "$doc"
+  trap_in() { # FILE START-OF-FUNCTION CHECK
+    awk -v check="$3" -v start="$2" '{ print } index($0, start) == 1 && /\{$/ { print "    " check }' "$work/$1" > "$work/$1.new"
+    if cmp -s "$work/$1" "$work/$1.new"; then echo "tools/build.sh: found no place for the test's failing check in $1" >&2; exit 1; fi
+    mv "$work/$1.new" "$work/$1"
+  }
+  trap_in engine/dom/doc.blood 'pub fn Doc.set_attr(' 'assert value != "crash in this call"'
+  trap_in engine/page/load.blood 'pub fn Page.keep_blob(' 'assert mime != "crash/in-this-call"'
 fi
 (
   cd "$work"
