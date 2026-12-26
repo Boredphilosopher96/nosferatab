@@ -1,0 +1,159 @@
+/// What the keeper decides: who gets a stand-in, and which request may carry the password in its place.
+/// It runs in a process of its own (`app/keeper.blood`), and the process with the pages only sends it
+/// [[KeeperAsk]]s, which it must not trust.
+namespace nt.vault
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum SecretPart { User, Password, Code }
+
+/// What a page's process may know about a secret.
+@derive(std.Json, Eq, Show)
+pub struct Known { pub name: str, pub user: str, pub origins: Vec<str>, pub has_code: bool }
+
+/// Why something was refused, with a stable code and what to do about it.
+@derive(std.Json, Eq, Show)
+pub struct Refusal { pub code: str, pub message: str, pub hint: str }
+
+priv struct StandIn {
+    text: str
+    /// Index in the vault.
+    secret: u64
+    made_ms: f64
+    /// Where it went first. It may go nowhere else afterwards.
+    path: str
+    sent: u32
+}
+
+pub struct Keeper {
+    priv vault: Vault
+    priv stand_ins: Vec<StandIn>
+}
+
+/// A line of the record that `vault log` shows.
+@derive(std.Json, Eq, Show)
+pub struct Use { pub at: f64, pub secret: str, pub what: str, pub place: str }
+
+pub const STAND_IN_LEN: u64 = 24
+/// Shorter ones could turn up in a body by chance.
+pub const STAND_IN_MIN: u64 = 12
+
+priv const LIFE_MS: f64 = 300_000.0
+/// A redirect or two, and a page that sends its form again.
+priv const MAX_SENDS: u32 = 4
+priv const MAX_LIVE: u64 = 64
+
+/// With only the secrets that were granted. A name that the vault doesn't have is an error, or an agent
+/// would look for it in vain.
+pub fn Keeper.new(vault: Vault, granted: [str]) -> Keeper fails { Refusal } {
+    let mine = Vault.new()
+    for name in granted {
+        let .Some(s) = vault.find(name) else {
+            fail Refusal { code: "unknown_secret", message: "there is no secret named $name", hint: "store it with: nosferatab vault add $name --origin https://…" }
+        }
+        mine.secrets.push(s.to_owned())
+    }
+    Keeper { vault: move mine, stand_ins: [] }
+}
+
+pub fn Keeper.known(k: Keeper) -> Vec<Known> {
+    let out: Vec<Known> = []
+    for s in k.vault.secrets { out.push(Known { name: s.name.clone(), user: s.user.clone(), origins: s.origins.clone(), has_code: !s.code_key.is_empty() }) }
+    out
+}
+
+/// What goes into a field of a page at `origin` that takes `room` characters: a stand-in for a password,
+/// and the thing itself for a user name or a one-time code.
+pub fn Keeper.issue(mut k: Keeper, name: view str, part: SecretPart, origin: view str, room: u64, now_ms: f64) -> str needs { std.sys.Random } fails { Refusal } {
+    let at = k.vault.secrets.len()
+    for i in 0..k.vault.secrets.len() { if k.vault.secrets[i].name == name { at = i } }
+    if at == k.vault.secrets.len() { fail Refusal { code: "unknown_secret", message: "no secret named $name was granted", hint: "grant it when the browser starts: --secrets $name" } }
+    let s = k.vault.secrets[at]
+    if !s.origins.any({ o => o == origin }) {
+        fail Refusal { code: "wrong_origin", message: "$name belongs to ${std.text.join(s.origins, " and ")}, and this page is $origin", hint: "check the address; if the site asks for this password here too, the person adds a secret for it" }
+    }
+    match part {
+        .User => {
+            if s.user.is_empty() { fail Refusal { code: "no_user", message: "$name has no user name", hint: "" } }
+            return s.user.clone()
+        }
+        .Code => {
+            let .Some(key) = CodeKey.parse(s.code_key) else { fail Refusal { code: "no_code", message: "$name has no key for one-time codes", hint: "the person stores it with vault add, or signs in with nosferatab login" } }
+            return key.at(now_ms.to_u64() / 1000)
+        }
+        .Password => {}
+    }
+    if room < STAND_IN_MIN { fail Refusal { code: "field_too_short", message: "the field takes only $room characters", hint: "" } }
+    k.stand_ins.retain({ t => now_ms - t.made_ms <= LIFE_MS })
+    if k.stand_ins.len() >= MAX_LIVE { fail Refusal { code: "too_many", message: "too many passwords were filled in the last minutes", hint: "wait five minutes" } }
+    let text = try { random_text(std.num.min(room, STAND_IN_LEN))? } catch { _ => { fail Refusal { code: "no_random", message: "the system gave no random numbers", hint: "" } } }
+    k.stand_ins.push(StandIn { text: text.clone(), secret: at, made_ms: now_ms, path: "", sent: 0 })
+    text
+}
+
+/// Letters of both cases, digits and a dash, which satisfies the rules that sites have for passwords and
+/// needs no escaping in any body.
+priv fn random_text(len: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+    let out: Vec<u8> = std.bytes.of_str("Nt1-")
+    while out.len() < len {
+        for b in std.sys.Random.bytes(32)? {
+            // 248 is 4 times 62. The rest would make some letters more likely.
+            if b < 248 && out.len() < len { out.push(letters.byte((b % 62).to_u64())) }
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// A request that may go out, with the password in its body.
+pub struct Admitted {
+    pub body: Vec<u8>
+    pub used: Vec<Use>
+    /// Indexes of stand-ins, for [[Keeper.hide]].
+    priv swapped: Vec<(str, u64)>
+}
+
+priv fn blocked(move what: str, move hint: str) -> Refusal { Refusal { code: "secret_blocked", message: move what, hint: move hint } }
+
+/// Checks a request that carries stand-ins, by the rules in docs/sign-ins.md. `url` is where it really goes.
+pub fn Keeper.admit(mut k: Keeper, url: view str, method: view str, content_type: view str, body: [u8], any_certificate: bool, now_ms: f64) -> Admitted fails { Refusal } {
+    let .Some(u) = nt.net.Url.parse(url, .None) else { fail blocked("the address is not valid", "") }
+    if any_certificate { fail blocked("certificates are not checked, so a password would go to anyone", "start without ignoring certificate errors") }
+    if !u.is_trustworthy() || !u.is_http() { fail blocked("$url is not encrypted", "") }
+    if method != "POST" && method != "PUT" && method != "PATCH" { fail blocked("a $method request can't carry a password", "") }
+    let origin = u.origin()
+    let out = Admitted { body: body.to_vec(), used: [], swapped: [] }
+    for i in 0..k.stand_ins.len() {
+        let text = k.stand_ins[i].text.clone()
+        let s = k.vault.secrets[k.stand_ins[i].secret]
+        // Another secret's stand-in is just text here.
+        if !s.origins.any({ o => o == origin }) { continue }
+        match swap(mut out.body, content_type, text, s.password) {
+            .Absent => { continue }
+            .Hidden => { fail blocked("the page sends the password inside another text, or packed in a way that can't be followed", "the person can store ${s.name} again with --in-page") }
+            .Twice => { fail blocked("the page sends the password more than once in one request", "the person can store ${s.name} again with --in-page") }
+            .Done => {}
+        }
+        if now_ms - k.stand_ins[i].made_ms > LIFE_MS { fail blocked("the password was filled more than 5 minutes ago", "fill it again") }
+        if k.stand_ins[i].sent >= MAX_SENDS { fail blocked("the page sent the password $MAX_SENDS times already", "fill it again") }
+        if !s.path.is_empty() && s.path != u.path { fail blocked("${s.name} may only be sent to ${s.path}, and this is ${u.path}", "") }
+        if k.stand_ins[i].sent > 0 && k.stand_ins[i].path != u.path { fail blocked("the password went to ${k.stand_ins[i].path} first, and now to ${u.path}", "fill it again") }
+        k.stand_ins[i].path = u.path.clone()
+        k.stand_ins[i].sent += 1
+        out.used.push(Use { at: now_ms, secret: s.name.clone(), what: "sent", place: "$origin${u.path}" })
+        out.swapped.push((text, k.stand_ins[i].secret))
+    }
+    if out.swapped.is_empty() { fail blocked("the request has no password that belongs to $origin", "") }
+    out
+}
+
+/// Puts the stand-ins back wherever an answer to `a` repeats the password.
+pub fn Keeper.hide(k: Keeper, a: Admitted, mut answer: Vec<u8>) {
+    for s in a.swapped { let _ = hide_echo(mut answer, k.vault.secrets[s.1].password, s.0) }
+}
+
+pub fn Keeper.hide_text(k: Keeper, a: Admitted, move text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let count: u64 = 0
+    for s in a.swapped { count += hide_echo(mut bytes, k.vault.secrets[s.1].password, s.0) }
+    if count == 0 { text } else { std.text.from_utf8_lossy(bytes) }
+}
