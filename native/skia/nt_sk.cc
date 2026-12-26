@@ -2248,6 +2248,11 @@ void prepare(const uint8_t *list, size_t words, const nt_sk_tile &t) {
 // that had measured text or decoded an image before its first picture. So this runs before everything else.
 __attribute__((constructor)) static void start_skia() { SkGraphics::Init(); }
 
+bool nt_sk_list_is_sound(const uint8_t *list, size_t words) {
+  bool looks = false;
+  return list_is_sound(list, words, looks);
+}
+void nt_sk_play(SkCanvas &canvas, const uint8_t *list, size_t words) { play(canvas, list, words); }
 bool nt_sk_glyph_font(uint32_t font, float size, SkFont *out) {
   auto f = fonts().get(font);
   if (f) *out = sized(*f, size);

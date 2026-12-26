@@ -15,6 +15,10 @@ float nt_sk_finest(const SkPath &path, const SkPaint &paint);
 // Draws a line with that limit.
 void nt_sk_draw_stroke(SkCanvas &canvas, const SkPath &path, SkPaint paint);
 
+// A list of nt.paint, checked and drawn. Below 2^24 words.
+bool nt_sk_list_is_sound(const uint8_t *list, size_t words);
+void nt_sk_play(SkCanvas &canvas, const uint8_t *list, size_t words);
+
 // Canvases have the top bit, images don't.
 inline bool is_canvas(uint32_t id) { return id >> 31; }
 // The pixels of a canvas as they are now, or null.
