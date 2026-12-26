@@ -30,7 +30,7 @@ pub fn Styles.resolve_element(
 ) -> Resolved needs { nt.text.Shaper } {
     match_rules(mut s.engine, mut m, ancestors, doc, names, node, above.tree)
     s.drop_unmet(doc, names, node, false)
-    let who = Who { node, tag: place_tag(doc, node), pseudo: .None }
+    let who = Who { node, tag: place_tag(doc, node), pseudo: .None, svg: svg_part(doc, node) }
     s.engine.takes_base = false
     collect_sources(mut s.engine, .None, s.hint_of(node), s.inline_of(node))
     if !s.tracking.nodes[node.at()].is_whole && s.holds_shape(node) {
@@ -53,6 +53,7 @@ struct Who {
     /// The element's name, or that of the part of a control.
     tag: nt.base.Atom
     pseudo: nt.css.Pseudo
+    svg: SvgPart = .None
     /// For a part, how its control looks.
     look: Appearance = .None
 }
@@ -232,14 +233,15 @@ fn compute_base(
     s.engine.key.push(who.tag.raw)
     s.engine.key.push((if above.blockify { 2u32 } else { 0 }) | (if above.is_root { 1u32 } else { 0 }) | (if s.engine.inherits { 4u32 } else { 0 }) | (if who.pseudo == .Marker { 8u32 } else { 0 }) | (if s.engine.uses_container_units { 16u32 } else { 0 }) | (if who.pseudo == .FirstLetter { 32u32 } else { 0 }) | (if above.in_svg { 64u32 } else { 0 }) | (if who.pseudo == .FirstLine { 128u32 } else { 0 })
         | (if who.pseudo == .Backdrop || who.pseudo == .None && s.layers.contains(who.node) { 256u32 } else { 0 })
-        | (if s.engine.asked != .None { special_pseudo(who.pseudo) } else { 0 }) | (if who.look == .None { 0u32 } else { 2048 }))
+        | (who.svg.key() * 2048) | (if who.look == .None { 0u32 } else { 8192 })
+        | (if s.engine.asked != .None { special_pseudo(who.pseudo) } else { 0 }))
     for i in 0..s.engine.cascade.sources.len() {
         let x = s.engine.cascade.sources[i]
         s.engine.key.push(x.block)
         s.engine.key.push(x.from)
         s.engine.key.push((x.origin.to_u32() << 24) | (x.level.to_u32() << 16) | x.layer.to_u32())
     }
-    if s.engine.asks_attrs() {
+    if s.engine.asks_attrs() || s.engine.asks_siblings() {
         let id = compute_new(mut s, doc, names, mut ledger, who, above, .None, .None)
         return with_tries(mut s, doc, names, mut ledger, who, above, .None, id)
     }
@@ -265,6 +267,40 @@ priv fn special_pseudo(p: nt.css.Pseudo) -> u32 {
 priv fn Engine.asks_attrs(e: Engine) -> bool {
     for x in e.cascade.sources { if e.blocks[x.block.to_u64()].uses_attr { return true } }
     false
+}
+
+/// Whether a source counts siblings, or may do so through a variable.
+priv fn Engine.asks_siblings(e: Engine) -> bool {
+    if !e.uses_siblings { return false }
+    for x in e.cascade.sources { if e.blocks[x.block.to_u64()].uses_siblings || e.blocks[x.block.to_u64()].inherits { return true } }
+    false
+}
+
+/// The place of `node` among the elements of its parent, from 1, and how many there are. Styles are
+/// worked out in the order of the document, so most of the time this goes on from the last element.
+priv fn Engine.count_siblings(mut e: Engine, doc: nt.dom.Doc, node: nt.base.NodeId) -> (u32, u32) {
+    let (last, place, all) = e.counted
+    if last == node && place != 0 { return (place, all) }
+    let at = doc.node(node).prev
+    let n: u32 = 1
+    while !at.is_none() {
+        if doc.kind(at) == .Element {
+            if at == last && place != 0 {
+                e.counted = (node, n + place, all)
+                return (n + place, all)
+            }
+            n += 1
+        }
+        at = doc.node(at).prev
+    }
+    let sum = n
+    at = doc.node(node).next
+    while !at.is_none() {
+        if doc.kind(at) == .Element { sum += 1 }
+        at = doc.node(at).next
+    }
+    e.counted = (node, n, sum)
+    (n, sum)
 }
 
 /// The parent's values, which `inherit` reads.
@@ -302,6 +338,11 @@ priv fn compute_new(
     env.is_root = above.is_root
     env.parent_rtl = parent.text.rtl
     env.dark = parent.text.dark
+    if s.engine.asks_siblings() {
+        let (place, all) = s.engine.count_siblings(doc, who.node)
+        env.place = place
+        env.siblings = all
+    }
     let initial = Computed.initial(env)
     parent.font.size = if above.is_root { initial.font.size } else { parent.font.plain_size }
     let c = Computed.initial(env)
@@ -330,20 +371,22 @@ priv fn compute_new(
 
     // Custom properties come first, since every other value may refer to them.
     s.engine.cascade.custom_winners(s.engine.blocks, s.engine.texts, mut s.engine.var_decls)
-    if base.is_some() { move_vars(mut s) }
+    let moves: Vec<VarMove> = if base.is_some() { var_moves(mut s) } else { [] }
     let start = s.engine.known.passed_on(mut s.engine.vars, from.vars)
     let vars = Substitution.new(s.engine.vars.row(start).to_owned(), s.engine.var_decls, s.engine.known, env)
     if s.engine.cascade.backs.len() != 0 { vars.backs = s.engine.cascade.backs.clone() }
     vars.media = s.engine.media
     if start != from.vars { vars.whole = .Some(s.engine.vars.row(from.vars).to_owned()) }
+    if !moves.is_empty() && base is .Some(b) { vars.put_moves(move moves, s.engine.vars.row(s.style(b).vars)) }
     if vars.is_typed() {
+        for b in vars.blocks_with_addresses(s.engine.known) { vars.bases.push((b, s.engine.blocks[b.to_u64()].base.clone())) }
         // Custom properties have their lengths without the zoom.
         let plain = c.font.clone()
         plain.zoom = 1.0
         vars.font = .Some(move plain)
     }
     vars.line = c.text.line_height
-    if s.engine.asks_attrs() { for a in doc.attrs(who.node) { vars.attrs.push(nt.dom.Attr { name: a.name, value: a.value.clone() }) } }
+    if s.engine.asks_attrs() { vars.attrs = doc.copy_attrs(who.node) }
     let row = start
     if s.engine.var_decls.len() != 0 { row = s.engine.vars.put(vars.finish(names, s.engine.known, mut s.engine.texts)) }
 
@@ -355,17 +398,26 @@ priv fn compute_new(
         w.c.grow_inherited(k, mut s.calcs)
         w.parent.grow(k, mut s.calcs)
         w.c.font.zoom = zoom
+        // The limits apply again.
+        w.c.font.size = w.c.font.em()
     }
     if zoom != 1.0 {
         // What the theme draws keeps its size.
         if auto_appearance(doc, who.node, who.tag) != .None { ledger.note(.Paint, .Visual, "zoom.control", who.node) }
-        for i in 0..5 { w.c.lines[i] = 3.0 * zoom }
+        // Lines that nothing was said about have a width at least where the zoom is that of the parent.
+        let line = if zoom == w.parent.font.zoom { snap(3.0 * zoom).to_f64().to_f32() } else { initial_line(zoom) }
+        for i in 0..5 {
+            w.c.lines[i] = line
+            w.initial.lines[i] = initial_line(zoom)
+        }
+        if line == 0.0 { for raw in [nt.css.prop.COLUMN_RULE_WIDTH, nt.css.prop.ROW_RULE_WIDTH] { keep(mut w.c, nt.css.PropId { raw }, nt.css.Value.px(0.0)) } }
         // The width of an outline prints even without a style.
         w.c.touched |= group_bit(.Paint)
     }
     // Then what others depend on: the writing direction, the font and the color, in that order.
     for raw in 2..nt.css.PROP_FIRST_END {
-        apply_winner(mut s, names, mut ledger, who, mut w, nt.css.PropId { raw })
+        if w.vars.waits && raw >= nt.css.prop.FONT_FAMILY && raw <= nt.css.prop.LINE_HEIGHT { apply_waiting(mut s, names, mut ledger, who, mut w, raw) }
+        else { apply_winner(mut s, names, mut ledger, who, mut w, nt.css.PropId { raw }) }
         if base is .Some(b) { move_prop(mut s, names, mut ledger, who, mut w, nt.css.PropId { raw }, b) }
         if raw == nt.css.prop.COLOR_SCHEME {
             let dark = uses_dark(w.c, w.env)
@@ -392,10 +444,24 @@ priv fn compute_new(
                 plain.zoom = 1.0
                 w.vars.set_font(move plain, w.c.text.line_height, w.env)
                 row = s.engine.vars.put(w.vars.finish(names, s.engine.known, mut s.engine.texts))
+            } else { w.vars.stage = .Sized }
+        }
+        if raw == nt.css.prop.LINE_HEIGHT {
+            w.vars.stage = .Done
+            if w.vars.waits {
+                w.vars.line = if w.c.text.line_height is .Px(v) { .Px(nt.base.Lu.from_f64(v.to_f64() / w.c.font.zoom.to_f64())) } else { w.c.text.line_height }
+                w.vars.retry()
+                row = s.engine.vars.put(w.vars.finish(names, s.engine.known, mut s.engine.texts))
             }
+        }
+        if raw == nt.css.prop.COLOR && w.vars.waits_ink {
+            w.vars.ink = .Some(w.c.text.color)
+            w.vars.retry()
+            row = s.engine.vars.put(w.vars.finish(names, s.engine.known, mut s.engine.texts))
         }
     }
     w.mode = mode_of(w.c)
+    w.env.vertical = w.mode != .HorizontalTb
     w.rtl = w.c.text.rtl
     if w.mode != mode || w.rtl != rtl { s.engine.cascade.collect(s.engine.blocks, w.mode, w.rtl) }
     for i in 0..s.engine.cascade.set.len() {
@@ -429,7 +495,7 @@ priv fn compute_new(
     finish_origins(mut w.c, s.engine.cascade)
     let (mode, rtl, place) = (w.mode, w.rtl, w.env)
     if w.vars.is_partial { ledger.note(.Css, .Visual, "css.if.style", who.node) }
-    let Work { c: done, parent: item, anchored, .. } = move w
+    let Work { c: done, parent: item, initial, anchored, .. } = move w
     done.font.plain_size = done.font.size
     done.font.size *= done.font.zoom
     finish_lines(mut done)
@@ -451,6 +517,7 @@ priv fn compute_new(
     if done.rare.get(nt.css.prop.DISPLAY) is .Some(v) && holds_ruby(v) { s.engine.inherits = true }
     if who.pseudo == .None { adjust_writing_mode(mut done, item) }
     finish_display(mut done, is_block)
+    if who.svg != .None { adjust_svg(mut done, who.svg, initial) }
     if who.tag == nt.base.names.TABLE {
         adjust_text(mut done.text, who.tag)
         done.touched |= group_bit(.Text)
@@ -485,7 +552,16 @@ priv fn compute_new(
 
 @inline priv fn has(touched: u32, g: nt.css.Group) -> bool { touched & group_bit(g) != 0 }
 
-pub fn Styles.writing_mode(s: Styles, id: nt.base.StyleId) -> nt.css.WritingMode { mode_of(s.computed(id)) }
+pub fn Styles.writing_mode(s: Styles, id: nt.base.StyleId) -> nt.css.WritingMode {
+    if s.style(id).rare_inherited == 0 { .HorizontalTb } else { mode_from(s.rare_inherited_of(id)) }
+}
+
+/// Vertical text has its baseline in the middle of the letters, unless they all lie on their side.
+/// ComputedStyle::GetFontBaseline in Blink.
+pub fn Styles.has_central_baseline(s: Styles, id: nt.base.StyleId) -> bool {
+    if s.style(id).rare_inherited == 0 || !(s.writing_mode(id) is .VerticalRl | .VerticalLr) { return false }
+    match s.rare_inherited_of(id).get(nt.css.prop.TEXT_ORIENTATION) { .Some(v) => !v.is_kw(nt.css.kw.SIDEWAYS), .None => true }
+}
 
 /// ComputedStyle::UsedColorScheme for a value of `color-scheme`. Names of schemes that nobody knows count
 /// as light.
@@ -503,12 +579,7 @@ priv fn uses_dark(c: Computed, env: Env) -> bool {
     if v.is_kw(nt.css.kw.NORMAL) { env.page_dark } else { is_dark(v, env) }
 }
 
-priv fn mode_of(c: Computed) -> nt.css.WritingMode {
-    let .Some(v) = c.rare_inherited.get(nt.css.prop.WRITING_MODE) else { return .HorizontalTb }
-    if v.is_kw(nt.css.kw.VERTICAL_RL) { .VerticalRl } else if v.is_kw(nt.css.kw.VERTICAL_LR) { .VerticalLr }
-    else if v.is_kw(nt.css.kw.SIDEWAYS_RL) { .SidewaysRl } else if v.is_kw(nt.css.kw.SIDEWAYS_LR) { .SidewaysLr }
-    else { .HorizontalTb }
-}
+priv fn mode_of(c: Computed) -> nt.css.WritingMode { mode_from(c.rare_inherited) }
 
 priv fn fits_pseudo(p: nt.css.Pseudo, prop: nt.css.PropId) -> bool {
     match p {
@@ -516,6 +587,24 @@ priv fn fits_pseudo(p: nt.css.Pseudo, prop: nt.css.PropId) -> bool {
         .FirstLine => styles_lines(prop)
         _ => !is_highlight(p) || styles_highlights(prop)
     }
+}
+
+/// Applies a property of the font while some custom properties wait for that font. If it refers to any,
+/// those count from the parent's font, or are part of a cycle.
+priv fn apply_waiting(
+    mut s: Styles, names: nt.base.Atoms, mut ledger: nt.base.Ledger, who: Who, mut w: Work, raw: u16
+) needs { nt.text.Shaper } {
+    let prop = nt.css.PropId { raw }
+    let refers = if s.engine.cascade.winner(prop) is .Some(win) { s.engine.cascade.item(s.engine.blocks, win).set is .Pending { .. } } else { false }
+    if !refers { return apply_winner(mut s, names, mut ledger, who, mut w, prop) }
+    let (stage, env) = (w.vars.stage, w.vars.env)
+    let metrics = if raw == nt.css.prop.LINE_HEIGHT { metrics_of(mut s.text, w.c.font, w.c.rare_inherited) } else { metrics_of(mut s.text, w.parent.font, w.parent.rare_inherited) }
+    s.engine.uses_metrics = true
+    w.vars.enter(if raw < nt.css.prop.FONT_SIZE { .Family } else if raw == nt.css.prop.FONT_SIZE { .Size } else { .Line }, metrics)
+    apply_winner(mut s, names, mut ledger, who, mut w, prop)
+    w.vars.stage = stage
+    w.vars.start_over(env)
+    w.vars.waits = true
 }
 
 /// Applies the winning declaration of one property, if it has any.
@@ -586,6 +675,7 @@ priv fn apply_from(
         match k {
             .Initial => {
                 copy_prop(mut w.c, prop, w.initial)
+                if prop.raw is nt.css.prop.COLUMN_RULE_WIDTH | nt.css.prop.ROW_RULE_WIDTH && w.initial.lines[0] == 0.0 { keep(mut w.c, prop, nt.css.Value.px(0.0)) }
                 return
             }
             .Inherit => {
@@ -704,6 +794,9 @@ priv fn note_gap(mut ledger: nt.base.Ledger, prop: nt.css.PropId, value: nt.css.
         // Layout and painting read these.
         nt.css.prop.CONTAIN | nt.css.prop.CONTAINER_TYPE | nt.css.prop.CONTAIN_INTRINSIC_WIDTH | nt.css.prop.CONTAIN_INTRINSIC_HEIGHT
         | nt.css.prop.FLEX_LINE_COUNT => { }
+        // Layout reads this, but knows no upright letters in vertical text.
+        nt.css.prop.WRITING_MODE => { }
+        nt.css.prop.TEXT_ORIENTATION if value.is_kw(nt.css.kw.MIXED) || value.is_kw(nt.css.kw.SIDEWAYS) => { }
         // Table layout reads these.
         nt.css.prop.BORDER_COLLAPSE | nt.css.prop.TABLE_LAYOUT | nt.css.prop.CAPTION_SIDE
         | nt.css.prop.WEBKIT_BORDER_HORIZONTAL_SPACING | nt.css.prop.WEBKIT_BORDER_VERTICAL_SPACING => { }

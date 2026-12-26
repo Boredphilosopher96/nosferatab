@@ -36,8 +36,9 @@ export function checkHosts() {
   }
 }
 
-// All tests below the given directories, as { url, type, long, refs, fuzzy }.
-export function listTests(dirs) {
+// All tests below the given directories, as { url, type, long, refs, fuzzy }. With `https` also those that
+// want a secure page: they get one from http://localhost, which browsers trust as much.
+export function listTests(dirs, https) {
   const file = path.join(ROOT, 'MANIFEST.json');
   if (!fs.existsSync(file)) {
     execFileSync('./wpt', ['manifest', '--no-download', '-p', file], { cwd: ROOT, stdio: ['ignore', 'ignore', 'inherit'] });
@@ -64,9 +65,12 @@ export function listTests(dirs) {
     }
   };
   for (const type of ['testharness', 'reftest', 'crashtest']) visit(type, items[type] ?? {}, '');
-  // HTTPS and HTTP/2 need certificates, and shared and service workers are not planned.
-  return tests.filter((t) => !/\.(https|h2|serviceworker|sharedworker)\b/.test(t.url)).sort((a, b) => (a.url < b.url ? -1 : 1));
+  // HTTP/2 needs certificates, and service workers are not planned.
+  return tests.filter((t) => !/\.(h2|serviceworker)\b/.test(t.url) && (https || !isSecure(t.url))).sort((a, b) => (a.url < b.url ? -1 : 1));
 }
+
+const isSecure = (url) => /\.https\b/.test(url);
+export const originFor = (url, origin) => (isSecure(url) ? origin.replace(HOST, 'localhost') : origin);
 
 // [[[url, ref, relation] or null, [[least, most] channel, [least, most] pixels]], ...]
 const readFuzzy = (list) => (list ?? []).map(([key, limits]) => ({ ref: key?.[1] ?? null, limits }));

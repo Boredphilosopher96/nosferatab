@@ -18,6 +18,8 @@ priv const SPARE_BYTES: u64 = 8 << 20
 
 /// How many elements wait for the next choice.
 pub fn Page.marked_images(p: Page) -> u64 { p.marked.len() }
+/// Whether an element was the last to be marked. Setting `src` after `crossOrigin` marks nothing new.
+pub fn Page.marked_last(p: Page, node: u32) -> bool { p.marked.len() > 0 && p.marked[p.marked.len() - 1].node.node.raw == node }
 /// Whether an element has a choice before it, or its image is on the way.
 pub fn Page.image_waits(p: Page, node: nt.base.NodeId) -> bool {
     let r = p.doc.handle(node)
@@ -25,6 +27,10 @@ pub fn Page.image_waits(p: Page, node: nt.base.NodeId) -> bool {
 }
 
 priv fn mark_image(mut p: Page, node: nt.base.NodeId, anew: bool) {
+    if !p.data_images_due && names_data(p, node) {
+        p.data_images_due = true
+        p.now.push(.ImagesDue)
+    }
     let r = p.doc.handle(node)
     let last = p.marked.len()
     // Attributes of one element are mostly set in a row.
@@ -143,6 +149,37 @@ priv fn has_image(p: Page, node: nt.base.NodeId, media: nt.css.Media) -> bool {
     p.images.find(element_key(p, node, full)) is .Some(row) && p.images.get(row).state == .Ready
 }
 
+/// Whether an attribute gives an image as a `data:` address.
+priv fn names_data(p: Page, node: nt.base.NodeId) -> bool {
+    let d = p.doc.node(node)
+    let name = if d.ns == .Svg { nt.base.names.HREF } else { nt.base.names.SRC }
+    is_data(p.doc.attr(node, name) ?? "") || is_data(p.doc.attr(node, nt.base.names.SRCSET) ?? "")
+}
+priv fn is_data(url: view str) -> bool {
+    let u = url.trim()
+    u.len() >= 5 && u[0..u.floor_char_boundary(5)].eq_ignore_ascii_case("data:")
+}
+
+/// The microtask that follows a change of `src`. An image whose bytes are in its address, or that the
+/// page has, is whole after it, and only its event comes in a task. ImageLoader::DoUpdateFromElement in Blink.
+pub fn Page.take_data_images(mut p: Page) needs { std.sys.Clock } {
+    p.data_images_due = false
+    let media = p.media()
+    let kept: Vec<Marked> = []
+    let marked = std.mem.take(mut p.marked)
+    for m in marked {
+        let node = p.doc.resolve(m.node) ?? continue
+        let is_here = !is_in_template(p.doc, node) && match candidate_of(p, node, media) { .Some(c) => is_data(c.url), .None => false }
+        if is_here { choose_image(mut p, node, m, media) } else { kept.push(m) }
+    }
+    p.marked = move kept
+    p.looked = 0
+    take_data_answers(mut p)
+}
+
+/// Brings in what scripts are about to draw, if the page has it.
+pub fn Page.take_ready_images(mut p: Page) { if p.looked < p.marked.len() { take_known(mut p) } }
+
 /// The key of an image of an element, which with `crossorigin` asks another site for more.
 priv fn element_key(p: Page, node: nt.base.NodeId, url: nt.net.Url) -> u64 {
     let .Some(word) = p.doc.attr(node, nt.base.names.CROSSORIGIN) else { return p.images.key_of(url.href()) }
@@ -245,7 +282,7 @@ priv fn find_backgrounds(mut p: Page) -> bool {
             row = p.images.add(key) ?? 0
             if row == 0 { break }
             let url = nt.net.Url.parse(address, .Some(p.base_url.clone())) ?? missing_url()
-            let ask = nt.net.Ask.get(url, .Image, p.net_owner, p.url)
+            let ask = nt.net.Ask.get(url, .Image, p.net_owner, p.asker())
             ask.mode = .Cors
             ask.credentials = .SameOrigin
             let id = p.start(move ask)
@@ -447,7 +484,10 @@ pub fn Page.send_images(mut p: Page) needs { nt.paint.Raster } {
 priv fn Page.drop_images(mut p: Page) needs { nt.paint.Raster } {
     let gone = p.images.take_dropped()
     // Ids are used again, so what is gone goes first. Drawing that scripts recorded can still show them.
-    if !gone.is_empty() { p.draw_canvases() }
+    if !gone.is_empty() {
+        p.draw_canvases()
+        p.script_files.clear()
+    }
     for id in gone { nt.paint.Raster.drop_image(id) }
 }
 
@@ -455,6 +495,11 @@ priv fn Page.drop_images(mut p: Page) needs { nt.paint.Raster } {
 pub fn Page.release(mut p: Page) needs { nt.paint.Raster, nt.text.Shaper } {
     p.close_images()
     p.styles.text.close()
+}
+
+/// What draws the SVG file of an `img` at `w` by `h`: a display list, and the whole size it is made for.
+pub fn Page.svg_drawing(mut p: Page, file: nt.base.ImageId, w: f64, h: f64, node: nt.base.NodeId) -> (Vec<u8>, f64, f64) needs { nt.text.Shaper } {
+    p.script_files.for_script(mut p.ledger, p.images, file, w, h, p.options.viewport.dpr, node)
 }
 
 /// Tells the raster layer that the page is gone, and its images with it.
@@ -508,10 +553,13 @@ pub fn Page.image_of(p: Page, node: nt.base.NodeId) -> ImageView {
 
 /// The size with the sides that an SVG file leaves out, as if it were shown in 300 x 150 px.
 /// SVGImage::ConcreteObjectSize.
-priv fn concrete(v: nt.image.Vector) -> (f64, f64) {
+priv fn concrete(v: nt.image.Vector) -> (f64, f64) { concrete_in(v, 300.0, 150.0) }
+
+/// The same where `across` by `down` stands in for the size that the file doesn't have.
+pub fn concrete_in(v: nt.image.Vector, across: f64, down: f64) -> (f64, f64) {
     if v.width is .Some(w) && v.height is .Some(h) { return (w, h) }
-    if v.ratio <= 0.0 { return (v.width ?? 300.0, v.height ?? 150.0) }
+    if v.ratio <= 0.0 { return (v.width ?? across, v.height ?? down) }
     if v.width is .Some(w) { return (w, w / v.ratio) }
     if v.height is .Some(h) { return (h * v.ratio, h) }
-    if v.ratio > 2.0 { (300.0, 300.0 / v.ratio) } else { (150.0 * v.ratio, 150.0) }
+    if v.ratio * down > across { (across, across / v.ratio) } else { (down * v.ratio, down) }
 }

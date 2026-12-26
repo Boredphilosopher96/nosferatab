@@ -3,6 +3,7 @@
 // archive carries Chromium's libc++ under the inline namespace std::__Cr. A V8 function whose
 // signature names a std type therefore does not link here (it never links wrongly). For those, the
 // shim uses the C functions that rusty_v8 compiles into the archive (v8__*).
+#include <sys/mman.h>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -46,19 +47,24 @@ struct Wrapper : Identity {
   v8::Global<v8::Object> handle;  // empty for a window and for an object under construction
 };
 static_assert(sizeof(Wrapper) == 40);
-// Rows for wrappers, in blocks that stay where they are. A page can make and drop them by the hundred
-// thousand, so a block without any goes back, and one takes memory only as far as it was used. Place 0
-// stays free.
+// Rows for wrappers, all in one range of addresses, so that a getter comes from a node's number to its
+// wrapper with one step. The range takes memory only where rows were used. A page can make and drop them
+// by the hundred thousand, so a block of rows without any goes back. Place 0 stays free.
 class Wrappers {
  public:
-  Wrapper &operator[](uint32_t at) { return blocks_[at / kBlock].rows[at % kBlock].wrapper; }
+  Wrappers() : rows_(static_cast<Row *>(map(nullptr, size_t(kMost) * sizeof(Row)))) {}
+  ~Wrappers() { munmap(rows_, size_t(kMost) * sizeof(Row)); }
+  Wrappers(const Wrappers &) = delete;
+  Wrappers &operator=(const Wrappers &) = delete;
+  Wrapper &operator[](uint32_t at) { return rows_[at].wrapper; }
   Wrapper *take() {
     if (blocks_.empty() || is_full(blocks_[current_])) next_block();
     Block &b = blocks_[current_];
+    Row *rows = rows_ + size_t(current_) * kBlock;
     uint32_t i = b.free;
-    if (i) b.free = b.rows[i - 1].next; else i = ++b.used;
+    if (i) b.free = rows[i - 1].next; else i = ++b.used;
     b.live++;
-    auto *w = new (&b.rows[--i]) Wrapper;
+    auto *w = new (&rows[--i]) Wrapper;
     w->at = w->next = w->prev = current_ * kBlock + i;
     return w;
   }
@@ -68,27 +74,35 @@ class Wrappers {
     Block &b = blocks_[at / kBlock];
     // The current block is never in the list, and every other one with room is there once.
     if (is_full(b) && at / kBlock != current_) roomy_.push_back(at / kBlock);
-    b.rows[at % kBlock].next = b.free;
+    rows_[at].next = b.free;
     b.free = at % kBlock + 1;
-    if (!--b.live && at / kBlock != current_) b = {};
+    if (!--b.live && at / kBlock != current_) {
+      b = {};
+      // Fresh pages in place of the old ones, which go back at once on every system.
+      map(rows_ + at / kBlock * kBlock, kBlock * sizeof(Row));
+    }
   }
 
  private:
   static constexpr uint32_t kBlock = 2048;
+  static constexpr uint32_t kMost = uint32_t(1) << 26;  // 2.5 GB of addresses
   union Row {
     Row() {}
     ~Row() {}
     Wrapper wrapper;
     uint32_t next;  // of the free ones in this block, from 1
   };
-  struct Block {
-    std::unique_ptr<Row[]> rows;
-    uint32_t used = 0, live = 0, free = 0;
-  };
+  static_assert(kBlock * sizeof(Row) % 16384 == 0);  // whole pages, also on a Mac
+  struct Block { uint32_t used = 0, live = 0, free = 0; };
   static bool is_full(const Block &b) { return !b.free && b.used == kBlock; }
+  static void *map(void *at, size_t size) {
+    void *p = mmap(at, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE | (at ? MAP_FIXED : 0), -1, 0);
+    if (p == MAP_FAILED) abort();
+    return p;
+  }
   void next_block() {
     if (roomy_.empty()) {
-      if (blocks_.size() >= UINT32_MAX / kBlock) abort();
+      if (blocks_.size() >= kMost / kBlock) abort();
       current_ = uint32_t(blocks_.size());
       blocks_.emplace_back();
     } else {
@@ -96,9 +110,9 @@ class Wrappers {
       roomy_.pop_back();
     }
     Block &b = blocks_[current_];
-    if (!b.rows) b.rows.reset(new Row[kBlock]);
     if (!current_ && !b.used) b.used = b.live = 1;
   }
+  Row *rows_;
   std::vector<Block> blocks_;
   std::vector<uint32_t> roomy_;
   uint32_t current_ = 0;
@@ -129,6 +143,14 @@ struct Quick { uint32_t op, radii; };
 struct Loan {
   const nt_v8_tree_node *nodes = nullptr;
   size_t count = 0;
+  const nt_v8_element *elements = nullptr;
+  const nt_v8_attr *attrs = nullptr;
+  const uint8_t *values = nullptr;
+  uint32_t rules = 0;  // see nt_v8_lend_tree
+  // The nodes of one list: every `step`th of these numbers is an id.
+  const uint32_t *list = nullptr;
+  uint32_t step = 0, list_at = 0;  // Wrapper::at of the list
+  size_t list_count = 0;
   const World *owner = nullptr;  // of the script
   uint32_t world = UINT32_MAX;
 };
@@ -155,15 +177,22 @@ struct Slot {
 struct OwnScript { std::string source; v8::Global<v8::UnboundScript> script; };
 struct Temp { uint32_t serial; const void *where; };
 
+// A class written in JavaScript whose objects a structured clone keeps, see nt_v8_clone_maker.
+struct Clonable { std::string name; v8::Global<v8::Object> prototype; v8::Global<v8::Function> save, make; };
 struct World {
   nt_v8_rt *rt;
   Group *group;
   uint32_t id;
   bool main;  // the first of its group
+  bool worker = false;
   std::string name;
+  World *friend_of = nullptr;  // whose objects its scripts may use, until both have globals
   v8::Global<v8::Context> context;
   v8::Global<v8::Map> held;  // what the global object holds
   v8::Global<v8::Function> dom_exception;
+  std::vector<Clonable> clonable;
+  v8::Global<v8::Function> cloner;  // see nt_v8_mark_hosted
+  v8::Global<v8::Function> stand_in;  // asks the host for what a window of another origin shows here
   std::vector<bool> ready;  // interfaces that were set up here
   uint64_t loaded = 0;      // the groups of late members that are here, one bit each
   std::unordered_map<uint32_t, v8::Global<v8::Function>> makers;  // by group, see Method::each
@@ -189,11 +218,22 @@ struct Import {
 
 struct Place { std::string url, function; };
 
+// JavaScript's strings for the names of one page. The page keeps an atom and its text for good, so nothing
+// here ever goes out of date. A string is made when a script first reads the name.
+struct Names {
+  std::vector<v8::Global<v8::String>> plain, upper;  // by atom
+  // The other way, for the names of attributes that scripts ask for. An open table, by V8's own hash.
+  struct Asked { v8::Global<v8::String> text; int hash = 0; uint32_t atom[2] = {}; };  // atom[1] is for HTML elements
+  std::vector<Asked> asked;
+  size_t asked_count = 0;
+};
+
 // The worlds of one page. Node and object ids mean something only within one.
 struct Group {
   uint32_t id, open = 0;
   nt_v8_page page;  // goes with every call from its scripts
   std::vector<World *> worlds;
+  Names names;
   std::unordered_map<uint64_t, Holders> object_holders;
   std::vector<uint64_t> dead_objects;
   std::vector<nt_v8_node> dead_nodes;
@@ -231,6 +271,7 @@ struct nt_v8_packet {
   std::vector<v8::CompiledWasmModule *> modules;
   std::vector<uint32_t> copied;  // ids of the `ImageBitmap`s in it that do not move
   bool has_errors = false;
+  std::vector<std::unique_ptr<nt_v8_packet>> described;  // what `clone` said of objects
   ~nt_v8_packet();
 };
 
@@ -284,6 +325,7 @@ struct nt_v8_rt {
   Watch watch;
   v8::Isolate *iso = nullptr;  // starts with the first operation that needs it
   uint64_t heap_limit = 0;
+  int32_t stops = 0;  // how many scripts were stopped
   nt_v8_host host;
   uint64_t user;
   std::deque<Method> methods;  // stable addresses
@@ -294,6 +336,11 @@ struct nt_v8_rt {
   v8::Global<v8::Context> last_context;
   World *last_world = nullptr;
   int32_t window = -1;
+  bool hosted = false;         // nt_v8_mark_hosted was called
+  int32_t location = -1;
+  uint32_t class_name = 0;     // the atom of `class`, the same in every page
+  v8::Global<v8::String> node_names[9];  // by nt.dom.Kind, of nodes without a name of their own
+  Local<v8::String> asked_name;     // what the current call asks for, see nt_v8_wants_name
   bool has_global = false;     // the global object's template is complete
   v8::ExternalMemoryAccounter outside;  // see nt_v8_weigh
   std::vector<std::vector<Method *>> late;  // by group
@@ -320,6 +367,8 @@ struct nt_v8_rt {
   nt_v8_node made{};
   std::vector<OwnScript> own_scripts;
   int64_t broken = -1;  // the group whose host call failed last
+  bool shares = false;        // scripts of one page reach into another, as with frames
+  World *asked = nullptr;     // while such a runtime converts arguments: whose member is called
   std::unordered_map<uint32_t, std::unique_ptr<Group>> groups;  // those with an open world
   std::unordered_multimap<int, Module> modules;  // by identity hash
   Import import;  // the one taken last, for its texts
@@ -327,12 +376,14 @@ struct nt_v8_rt {
   Report taken;
   std::string lent;
   Attributes lent_attributes;
+  v8::Global<v8::FunctionTemplate> worker_scope;  // of a worker's global object, whose prototype is not the window's
   v8::Global<v8::ObjectTemplate> error_object;  // of DOMExceptions
   Place places[2];  // what nt_v8_caller and nt_v8_site_of lent
   Inspector *inspector = nullptr;
   nt_v8_pause pause = nullptr;
   std::deque<nt_v8_collection> collections;  // not taken yet, with times of steady_ns
   nt_v8_collection collecting = {};
+  bool dropped_much = false;  // since the last nt_v8_give_back
   Waiting waiting;
 };
 void nt_send_waiting(nt_v8_rt *);
@@ -348,6 +399,13 @@ void nt_wake(nt_v8_rt *);
 inline v8::Isolate *nt_awake(nt_v8_rt *rt) {
   if (!rt->iso) nt_wake(rt);
   return rt->iso;
+}
+
+// Scripts may run again after one was stopped. V8 may have thrown away all queued microtasks, which hosts
+// notice by the count.
+inline void nt_go_on(nt_v8_rt *rt) {
+  rt->iso->CancelTerminateExecution();
+  rt->stops = (rt->stops + 1) & 0x3fffffff;
 }
 
 // Entered around everything that is not already inside a host call of the right world.
@@ -373,7 +431,7 @@ struct Enter {
     if (!rt->watch.stopped) return;
     // All of the script has unwound, so later ones may run.
     rt->watch.stopped = false;
-    rt->iso->CancelTerminateExecution();
+    nt_go_on(rt);
   }
   Enter(const Enter &) = delete;
 

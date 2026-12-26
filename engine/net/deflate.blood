@@ -1,0 +1,168 @@
+/// `permessage-deflate`, RFC 7692: what a server answers to our offer, and its compressed messages.
+/// Our own go out uncompressed, which the RFC leaves to each side.
+namespace nt.net
+
+/// As Chromium offers it.
+priv const DEFLATE_OFFER: str = "permessage-deflate; client_max_window_bits"
+/// How far back a match can reach.
+priv const DEFLATE_WINDOW: u64 = 32768
+
+/// How a server compresses.
+priv struct Packing {
+    /// Each message may refer to the ones before it.
+    keeps: bool
+    /// The end of what came before.
+    past: Vec<u8>
+}
+
+priv struct Extension { name: str, params: Vec<(str, Option<str>)> }
+
+priv fn is_token_byte(b: u8) -> bool {
+    if b <= ' ' || b >= 127 { return false }
+    for x in std.bytes.of_str("()<>@,;:\\\"/[]?={}") { if x == b { return false } }
+    true
+}
+
+priv fn skip_blank(text: str, mut at: u64) { while at < text.len() && (text.byte(at) == ' ' || text.byte(at) == '\t') { at += 1 } }
+
+priv fn take_token(text: str, mut at: u64) -> Option<str> {
+    skip_blank(text, mut at)
+    let start = at
+    while at < text.len() && is_token_byte(text.byte(at)) { at += 1 }
+    let end = at
+    skip_blank(text, mut at)
+    if end == start { .None } else { .Some(text[start..end].clone()) }
+}
+
+/// A token, plain or in quotes.
+priv fn take_value(text: str, mut at: u64) -> Option<str> {
+    skip_blank(text, mut at)
+    if at >= text.len() || text.byte(at) != '"' { return take_token(text, mut at) }
+    let out = ""
+    at += 1
+    while at < text.len() && text.byte(at) != '"' {
+        if text.byte(at) == '\\' { at += 1 }
+        if at >= text.len() || !is_token_byte(text.byte(at)) { return .None }
+        out.push_byte(text.byte(at) & 127)
+        at += 1
+    }
+    if at >= text.len() || out.is_empty() { return .None }
+    at += 1
+    skip_blank(text, mut at)
+    .Some(out)
+}
+
+/// websocket_extension_parser.cc.
+priv fn read_extensions(text: str) -> Option<Vec<Extension>> {
+    let out: Vec<Extension> = []
+    let at: u64 = 0
+    loop {
+        let .Some(name) = take_token(text, mut at) else { return .None }
+        let params: Vec<(str, Option<str>)> = []
+        while at < text.len() && text.byte(at) == ';' {
+            at += 1
+            let .Some(key) = take_token(text, mut at) else { return .None }
+            let value: Option<str> = .None
+            if at < text.len() && text.byte(at) == '=' {
+                at += 1
+                value = take_value(text, mut at)
+                if value.is_none() { return .None }
+            }
+            params.push((move key, move value))
+        }
+        out.push(Extension { name: move name, params: move params })
+        if at == text.len() { return .Some(move out) }
+        if text.byte(at) != ',' { return .None }
+        at += 1
+    }
+}
+
+priv fn is_window_bits(v: str) -> bool {
+    for n in ["8", "9", "10", "11", "12", "13", "14", "15"] { if v == n { return true } }
+    false
+}
+
+/// Whether messages may refer to earlier ones, or what is wrong, in the words of
+/// websocket_deflate_parameters.cc. Window sizes don't matter to who reads with the largest.
+priv fn read_deflate(e: Extension) -> Result<bool, str> {
+    let keeps = true
+    let bare = false
+    let seen: Vec<str> = []
+    for (name, value) in e.params {
+        let is_flag = name == "server_no_context_takeover" || name == "client_no_context_takeover"
+        if !is_flag && name != "server_max_window_bits" && name != "client_max_window_bits" { return .Err("Received an unexpected permessage-deflate extension parameter") }
+        if seen.contains(name) { return .Err("Received duplicate permessage-deflate extension parameter $name") }
+        seen.push(name.clone())
+        let fits = match value {
+            .Some(v) => !is_flag && is_window_bits(v)
+            .None => is_flag || name == "client_max_window_bits"
+        }
+        if !fits { return .Err("Received invalid $name parameter") }
+        if value.is_none() && name == "client_max_window_bits" { bare = true }
+        if name == "server_no_context_takeover" { keeps = false }
+    }
+    if bare { .Err("client_max_window_bits must have value") } else { .Ok(keeps) }
+}
+
+/// What the server agreed to. `ValidateExtensions` in websocket_basic_handshake_stream.cc.
+priv fn agreed_packing(headers: [Header]) -> Result<Option<Packing>, str> {
+    let out: Option<Packing> = .None
+    for h in headers {
+        if !h.name.eq_ignore_ascii_case("sec-websocket-extensions") || h.value.is_empty() { continue }
+        let .Some(all) = read_extensions(h.value) else { return .Err("'Sec-WebSocket-Extensions' header value is rejected by the parser: ${h.value}") }
+        for e in all {
+            if e.name != "permessage-deflate" { return .Err("Found an unsupported extension '${e.name}' in 'Sec-WebSocket-Extensions' header") }
+            if out.is_some() { return .Err("Received duplicate permessage-deflate response") }
+            match read_deflate(e) {
+                .Ok(keeps) => { out = .Some(Packing { keeps, past: [] }) }
+                .Err(why) => { return .Err("Error in permessage-deflate: $why") }
+            }
+        }
+    }
+    .Ok(move out)
+}
+
+@derive(Eq, Show)
+priv enum Unpacked { Whole(Vec<u8>), Malformed, TooLarge }
+
+/// The message that `body` holds, unless it is longer than `limit`.
+///
+/// The decoder starts afresh each time. Text from before comes back to it as a block that is not
+/// compressed, which any match can then reach.
+priv fn unpack(mut p: Packing, body: [u8], limit: u64) -> Unpacked {
+    let past = p.past.len()
+    let input: Vec<u8> = Vec.with_capacity(past + body.len() + 9)
+    if past > 0 {
+        input.push(0)
+        for n in [past, 65535 - past] {
+            input.push((n & 255).to_u8())
+            input.push((n >> 8).to_u8())
+        }
+        input.push_bytes(p.past)
+    }
+    input.push_bytes(body)
+    // What the sender has cut off.
+    input.push_bytes([0, 0, 255, 255])
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    // Where the text begins that a match can still reach.
+    let reach: u64 = 0
+    while at < input.len() {
+        // One byte too many tells a message that is too long from one that just fits.
+        let options = std.compress.deflate.Options { max_out: past + limit + 1 - out.len(), max_blocks: input.len() * 8 }
+        let got: Result<std.compress.deflate.InflatePrefix, std.compress.deflate.Error> = try std.compress.deflate.inflate_prefix_into(input[at..], options, DEFLATE_WINDOW, mut out)
+        match got {
+            // zlib forgets everything after a last block, and goes on with the next byte.
+            .Ok(.Complete { consumed, .. }) => {
+                at += consumed
+                reach = out.len()
+                if reach > past + limit { return .TooLarge }
+            }
+            .Ok(.NeedInput { .. }) => { at = input.len() }
+            .Ok(.PrefixReached { .. }) => { return .TooLarge }
+            .Err(_) => { return .Malformed }
+        }
+    }
+    if p.keeps { p.past = out[std.num.max(reach, out.len().saturating_sub(DEFLATE_WINDOW))..].to_vec() }
+    if past == 0 { .Whole(move out) } else { .Whole(out[past..].to_vec()) }
+}

@@ -251,7 +251,9 @@ sk_sp<SkTypeface> at_size(uint32_t font, const Font &f, float size) {
   return face;
 }
 #endif
-// The system takes milliseconds to answer, so every answer is kept, also the ones that say no.
+// The system takes milliseconds to answer, so answers are kept, also the ones that say no. Pages choose the
+// names, so after this many it starts over. Equal faces get their old numbers again.
+constexpr size_t kMatches = 4096;
 uint32_t match(const std::string &family, uint32_t weight, float stretch, uint32_t slant) {
   static std::shared_mutex lock;
   static auto *known = new std::unordered_map<std::string, uint32_t>;
@@ -271,6 +273,7 @@ uint32_t match(const std::string &family, uint32_t weight, float stretch, uint32
     id = with_style(set->matchStyle(want), weight, slant);
   }
   std::unique_lock l(lock);
+  if (known->size() >= kMatches) known->clear();
   known->emplace(std::move(key), id);
   return id;
 }
@@ -1354,6 +1357,16 @@ void prepare(const uint8_t *list, size_t words, const nt_sk_tile &t) {
 
 }  // namespace
 
+// Skia chooses the code for this processor here. Whatever it makes before that, such as the numbers by which it
+// tells color spaces apart, doesn't fit what it makes later, and gradients then came out differently in a process
+// that had measured text or decoded an image before its first picture. So this runs before everything else.
+__attribute__((constructor)) static void start_skia() { SkGraphics::Init(); }
+
+bool nt_sk_list_is_sound(const uint8_t *list, size_t words) {
+  bool looks = false;
+  return list_is_sound(list, words, looks);
+}
+void nt_sk_play(SkCanvas &canvas, const uint8_t *list, size_t words) { play(canvas, list, words); }
 bool nt_sk_glyph_font(uint32_t font, float size, SkFont *out) {
   auto f = fonts().get(font);
   if (f) *out = sized(*f, size);
@@ -1678,8 +1691,6 @@ int32_t nt_sk_replay(const uint8_t *list, size_t len, const nt_sk_tile *t, uint3
   size_t words = len / 4;
   if (len % 4 || !(t->scale > 0) || !fits(pixels, pixels_len, t->w, t->h, stride)) return 0;
   struct Note { ~Note() { nt_sk_drew(); } } at_the_end;
-  static std::once_flag once;
-  std::call_once(once, SkGraphics::Init);
   int32_t w = t->w + std::max(t->more_x, 0), h = t->h + std::max(t->more_y, 0);
   if (!fits(pixels, pixels_len, w, h, stride)) w = t->w, h = t->h;
   // Pixels outside of that exist only as padding of the rows.

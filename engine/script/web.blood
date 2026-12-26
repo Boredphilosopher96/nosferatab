@@ -20,6 +20,8 @@ pub struct WebState {
     pub media: MediaState
     pub ports: Ports
     pub workers: Workers
+    pub subframes: Subframes
+    pub broadcasters: Broadcasters
     /// Only a worker's host has one.
     pub duty: Option<Duty>
     /// What a driver wants to hear of the workers. A worker has it from its page.
@@ -32,8 +34,8 @@ pub struct WebState {
     pub idle: Idle
     pub random: Dice
     pub clipboard: Clipboard
-    /// The number of the newest `Blob`.
-    pub last_blob: u32
+    /// The number of the newest `ImageData`.
+    last_picture: u32
     /// Requests of scripts that are not finished.
     pub calls: Vec<NetCall>
     /// Streams of markup from scripts.
@@ -48,6 +50,7 @@ pub struct WebState {
     pub activated: Option<u64>
     /// Something that needs an action of the user, such as a picker, has used the last one up.
     is_spent: bool
+    lock_requests: LockRequests
     priv singles: Vec<Single>
     /// See [[hold_image]].
     priv loading: Vec<(nt.base.NodeRef, Value)>
@@ -56,7 +59,7 @@ pub struct WebState {
 pub fn WebState.new(key: std.crypto.SipKey) -> WebState {
     WebState {
         storage: [.None; 2], history: History.new(), media: MediaState.new()
-        ports: Ports.new(), workers: Workers.new(), duty: .None, ears: Ears { }, crew: Crew.new(), inbox: Inbox.open(), screens: [], idle: Idle.new(), random: Dice.new(key), watch: WatchState.new(), picked: Picked.new(), activated: .None, is_spent: false, reached: Milestones.new(), fonts_watches: [], calls: [], streaming: Streaming.new(), last_blob: 0, clipboard: Clipboard.new(), databases: DatabaseState.new(), singles: [], loading: []
+        ports: Ports.new(), workers: Workers.new(), subframes: Subframes.new(), broadcasters: Broadcasters.new(), duty: .None, ears: Ears { }, crew: Crew.new(), inbox: Inbox.open(), screens: [], idle: Idle.new(), random: Dice.new(key), watch: WatchState.new(), picked: Picked.new(), activated: .None, is_spent: false, lock_requests: LockRequests.new(), reached: Milestones.new(), fonts_watches: [], calls: [], streaming: Streaming.new(), last_picture: 0, clipboard: Clipboard.new(), databases: DatabaseState.new(), singles: [], loading: []
     }
 }
 
@@ -85,24 +88,26 @@ pub fn Host.with_web<R>(h: Host, f: (mut WebState) -> R from { f }) -> Option<R>
 
 /// Answers with an object of which each world has one. The window holds it, so that properties that
 /// a page adds to it stay.
-pub fn ret_single(c: Call, interface: u32, id: u32) needs { Js } {
+pub fn ret_single(c: Call, interface: u32, id: u32) needs { Js } { ret_own(single(c.host, c.world, interface, id)) }
+
+priv fn single(h: Host, world: World, interface: u32, id: u32) -> Value needs { Js } {
     let object = ObjectRef { interface, id }
-    let made = Js.object(c.world, object)
-    let is_new = c.host.with_web() { mut w =>
-        for s in w.singles { if s.world == c.world && s.object == object { return false } }
-        w.singles.push(Single { world: c.world, object })
+    let made = Js.object(world, object)
+    let is_new = h.with_web() { mut w =>
+        for s in w.singles { if s.world == world && s.object == object { return false } }
+        w.singles.push(Single { world, object })
         true
     }
     if is_new == .Some(true) {
-        let window = wrap_target(c.host, c.world, .Window)
+        let window = wrap_target(h, world, .Window)
         let _ = Js.keep_on(window, made)
         Js.drop_value(window)
     }
-    ret_own(made)
+    made
 }
 
 /// Answers every operation from [[WEB_OPS]] up to [[WEB_OPS_END]].
-pub fn web_call(c: Call, args: [Arg], text: view str) needs { nt.paint.Raster, Js, std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper } {
+pub fn web_call(c: Call, args: [Arg], text: view str) needs { nt.paint.Raster, Js, Ciphers, std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper } {
     match (c.op & ~SETS) >> 8 {
         0x50 => storage_call(c, args, text)
         0x51 => navigator_call(c, args, text)
@@ -116,10 +121,12 @@ pub fn web_call(c: Call, args: [Arg], text: view str) needs { nt.paint.Raster, J
         0x59 => part_call(c, args, text)
         0x5a => net_call(c, args, text)
         0x5b => if c.op >= LOCK_ASK { lock_call(c, args, text) } else { database_call(c, args, text) }
+        0x5c if c.op >= REQUEST_POINTER_LOCK => pointer_lock_call(c, args)
         0x5c if c.op >= TRUSTED_CODE => trusted_call(c, args, text)
         0x5c => stream_call(c, args, text)
         0x5d => clipboard_call(c, args, text)
-        0x5e => worker_call(c, args, text)
+        0x5e => if c.op >= NEW_BROADCAST { broadcast_call(c, args, text) } else if c.op >= NEW_SHARED { shared_call(c, args, text) } else { worker_call(c, args, text) }
+        0x5f => windows_call(c, args, text)
         _ => Js.throw_type("Illegal invocation")
     }
 }
@@ -129,12 +136,13 @@ pub fn web_call(c: Call, args: [Arg], text: view str) needs { nt.paint.Raster, J
 /// Work that waits its turn in the event loop's queue.
 pub enum WebJob {
     Letter { letter: Letter }
-    WindowMessage { message: Message, origin: str }
+    /// `source` is the key of the window that sent it, and `from` its [[full_origin]].
+    WindowMessage { message: Message, origin: str, source: u32, from: str }
     HashChange { from: str, to: str }
-    /// A `javascript:` URL that a script or a link went to.
-    UrlScript { source: str }
-    /// `history.go()`.
-    Traverse { delta: i32 }
+    /// `history.go()`, to this step of the outermost page.
+    Traverse { to: i64 }
+    /// A `javascript:` address, for the document itself or that of the frame `node`.
+    ScriptUrl { node: Option<nt.base.NodeRef>, code: str }
     SelectionChange
     /// `content-visibility: auto` began or stopped to skip something.
     LockChange
@@ -144,29 +152,40 @@ pub enum WebJob {
     Database { world: World, step: Value }
     /// A function that [[MEDIA_JS]] queued.
     Step { world: World, function: Value }
+    /// The browser's answer to the oldest `requestPointerLock()`.
+    PointerLock { waited: bool }
 }
 
-pub fn run_web_job(h: Host, move job: WebJob) needs { Js, nt.text.Shaper } {
+pub fn run_web_job(h: Host, move job: WebJob) needs { Js, std.sys.Clock, nt.text.Shaper } {
     match move job {
         .Letter { letter } => run_letter(h, letter)
-        .WindowMessage { message, origin } => fire_message(h, .Window, message, origin)
+        .WindowMessage { message, origin, source, from } => fire_message(h, .Window, message, origin, source, from)
         .HashChange { from, to } => fire_hash_change(h, from, to)
-        .UrlScript { source } => run_url_script(h, source)
-        .Traverse { delta } => traverse(h, delta)
+        .Traverse { to } => {
+            let delta = topmost(h).with_web() { mut w =>
+                if w.history.heading == .Some(to) { w.history.heading = .None }
+                to - w.history.step.to_i64()
+            } ?? 0
+            if delta != 0 && !is_leaving(h) { traverse(h, delta.to_i32()) }
+        }
+        .ScriptUrl { node, code } => run_script_url(h, node, code)
         .SelectionChange => fire_selection_change(h)
         .LockChange => fire_lock_changes(h)
         .StorageNews { change } => fire_storage(h, move change)
         .Database { world, step } => run_database_step(h, world, step)
         .Step { world, function } => run_step(h, world, function)
+        .PointerLock { waited } => answer_pointer_lock(h, waited)
     }
 }
 
 /// Whether something other than `requestAnimationFrame` needs a frame.
-pub fn web_wants_frame(h: Host) -> bool { media_wants_frame(h) || observing_wants_frame(h) || top_layer_wants_frame(h) || doubts_focus(h) || h.page.with({ mut p => p.scrolls.has_moved() || p.may_scroll() || p.lazy_due() || p.wants_settling() || p.wants_look() || waits_for_pointer(p) || !p.input.selected.is_empty() }) == .Some(true) }
+pub fn web_wants_frame(h: Host) -> bool { awaits_reveal(h) || lazy_wants_frame(h) || media_wants_frame(h) || observing_wants_frame(h) || top_layer_wants_frame(h) || doubts_focus(h) || h.page.with({ mut p => p.scrolls.has_moved() || p.scrolls.is_gliding() || p.may_scroll() || p.lazy_due() || p.wants_settling() || p.wants_look() || waits_for_pointer(p) || !p.input.selected.is_empty() }) == .Some(true) }
 
 /// The part of a frame that comes before the animation frame callbacks.
 pub fn before_frame(h: Host) needs { Js, nt.text.Shaper } {
     report_media(h)
+    let _ = go_back_to_place(h, false)
+    reveal(h)
     flush_autofocus(h)
     fire_frame_events(h)
 }
@@ -193,6 +212,7 @@ pub fn web_listeners_changed(h: Host, object: ObjectRef, wrapper: Value, by_hand
         match object.interface {
             x if x == MEDIA_QUERY_LIST => w.media.held(object.id)
             x if x == MESSAGE_PORT => w.ports.held(object.id)
+            x if x == BROADCAST_CHANNEL => w.broadcasters.held(object.id)
             _ => Option.None
         }
     }
@@ -200,7 +220,7 @@ pub fn web_listeners_changed(h: Host, object: ObjectRef, wrapper: Value, by_hand
     let new = if has_any && old.raw == 0 { Js.keep(wrapper) } else if !has_any { Value { raw: 0 } } else { old }
     if new == old { return }
     let _ = h.with_web() { mut w =>
-        if object.interface == MEDIA_QUERY_LIST { w.media.hold(object.id, new) } else { w.ports.hold(object.id, new) }
+        if object.interface == MEDIA_QUERY_LIST { w.media.hold(object.id, new) } else if object.interface == BROADCAST_CHANNEL { w.broadcasters.hold(object.id, new) } else { w.ports.hold(object.id, new) }
     }
     if old.raw != 0 { Js.drop_value(old) }
 }
@@ -213,6 +233,7 @@ pub fn free_web_objects(h: Host, dead: [ObjectRef]) needs { Js } {
             match o.interface {
                 x if x == MEDIA_QUERY_LIST => w.media.release(o.id)
                 x if x == WORKER => w.workers.release(o.id)
+                x if x == SHARED_WORKER => w.workers.shared.release(o.id)
                 x if x == MESSAGE_PORT => { if w.ports.release(o.id) is .Some(e) { gone.push(e) } }
                 x if x == DATA_TRANSFER => w.clipboard.release(o.id)
                 _ => {}
@@ -220,6 +241,7 @@ pub fn free_web_objects(h: Host, dead: [ObjectRef]) needs { Js } {
         }
     }
     close_ends(h, gone)
+    for o in dead { if o.interface == BROADCAST_CHANNEL { free_broadcaster(h, o.id) } }
     let _ = h.page.with() { mut p =>
         for o in dead {
             if o.interface == RANGE { release_range(mut p, h, o.id, true) }
@@ -287,7 +309,7 @@ priv fn option(c: Call, options: Arg, name: view str, mut bytes: std.bytes.Bytes
 pub fn origin_of(u: nt.net.Url) -> str {
     if u.scheme == "file" { return "file://" }
     if u.scheme == "blob" && nt.net.Url.parse(u.path, .None) is .Some(maker) && maker.is_http() { return origin_of(maker) }
-    if !u.has_host { return "null" }
+    if !u.has_host || !is_in(["http", "https", "ws", "wss", "ftp"], u.scheme) { return "null" }
     "${u.scheme}://${u.host}${port_part(u)}"
 }
 

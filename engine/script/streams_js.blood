@@ -1,0 +1,1097 @@
+/// Streams, after https://streams.spec.whatwg.org/. Every step is there and in the order of the
+/// standard, because pages can tell: each promise that is passed on takes one more turn.
+///
+/// Functions that begin with a lower-case prefix work on inner records: `rs` on the record of a readable
+/// stream, `rc` on its controller, `bc` on that of a byte stream, `ws` and `wc` on the writable side,
+/// `ts` on a transform stream. The classes only check what a page gives them and pass it on, so
+/// a page that replaces their methods doesn't change how streams work.
+namespace nt.script
+
+/// Compiled when something needs a stream. Gives the interfaces and what bodies need.
+pub const STREAMS_SOURCE: str = r#"(expose, isShared) => {
+'use strict';
+const { Promise, TypeError, RangeError, Symbol, Object, ArrayBuffer, DataView, Uint8Array, AbortController, AbortSignal } = globalThis;
+const { apply } = Reflect, promiseThen = Promise.prototype.then, all = Promise.all.bind(Promise), microtask = queueMicrotask;
+const listen = EventTarget.prototype.addEventListener, unlisten = EventTarget.prototype.removeEventListener;
+const then = (p, f, r) => apply(promiseThen, p, [f, r]);
+const resolved = v => new Promise(r => r(v)), rejected = e => new Promise((_, r) => r(e));
+const nothing = () => {}, quiet = p => { then(p, undefined, nothing); return p; };
+/** Hears of a promise. A mistake in here is not the page's. */
+const upon = (p, f, r) => { then(p, f, r); };
+const defer = () => { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject, open: true }; };
+const settle = (d, v) => { d.open = false; d.resolve(v); }, refuse = (d, e) => { d.open = false; quiet(d.promise); d.reject(e); };
+const doneWith = e => { const d = defer(); refuse(d, e); return d; };
+const isObject = v => typeof v === 'object' && v !== null || typeof v === 'function';
+const optional = (v, what) => { if (v !== undefined && v !== null && !isObject(v)) throw new TypeError(`${what} is not an object`); return v ?? {}; };
+const method = (of, name) => { const f = of[name]; if (f !== undefined && typeof f !== 'function') throw new TypeError(`${name} is not a function`); return f; };
+const isPositive = v => typeof v === 'number' && v >= 0;
+const transferOf = ArrayBuffer.prototype.transfer, detachedOf = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'detached').get;
+const transfer = b => apply(transferOf, b, []), isDetached = b => apply(detachedOf, b, []);
+const illegal = () => new TypeError('Illegal constructor'), wrong = () => new TypeError('Illegal invocation');
+const key = Symbol();
+
+// ---- strategies
+
+const strategyOf = s => {
+  s = optional(s, 'The strategy');
+  let high = s.highWaterMark;
+  if (high !== undefined) high = +high;
+  return { high, size: method(s, 'size') };
+};
+const markOf = (s, usual) => {
+  if (s.high === undefined) return usual;
+  if (!(s.high >= 0)) throw new RangeError('Invalid highWaterMark');
+  return s.high;
+};
+const sizeOf = s => { const f = s.size; return f === undefined ? () => 1 : v => +apply(f, undefined, [v]); };
+const markIn = init => {
+  if (!isObject(init) || init.highWaterMark === undefined) throw new TypeError("Failed to read the 'highWaterMark' property from 'QueuingStrategyInit': Required member is undefined.");
+  return +init.highWaterMark;
+};
+const countSize = { size() { return 1; } }.size, byteSize = { size(chunk) { return chunk.byteLength; } }.size;
+class CountQueuingStrategy {
+  #mark;
+  constructor(init) { this.#mark = markIn(init); }
+  get highWaterMark() { return this.#mark; }
+  get size() { this.#mark; return countSize; }
+}
+class ByteLengthQueuingStrategy {
+  #mark;
+  constructor(init) { this.#mark = markIn(init); }
+  get highWaterMark() { return this.#mark; }
+  get size() { this.#mark; return byteSize; }
+}
+
+// ---- a queue with sizes
+
+const put = (c, value, size) => {
+  if (!isPositive(size) || size === Infinity) throw new RangeError('The return value of a queuing strategy\'s size function must be a finite, non-NaN, non-negative number');
+  c.queue.push({ value, size });
+  c.total += size;
+};
+const take = c => { const { value, size } = c.queue.shift(); c.total = Math.max(0, c.total - size); return value; };
+const empty = c => { c.queue = new Queue(); c.total = 0; };
+/** First in, first out, without moving everything for each. */
+class Queue {
+  #in = []; #out = []; #at = 0;
+  get length() { return this.#in.length + this.#out.length - this.#at; }
+  push(v) { this.#in.push(v); }
+  #turn() { if (this.#at === this.#out.length) { this.#out = this.#in; this.#in = []; this.#at = 0; } }
+  get first() { this.#turn(); return this.#out[this.#at]; }
+  shift() { this.#turn(); const v = this.#out[this.#at]; this.#out[this.#at++] = undefined; return v; }
+}
+
+// ---- readable streams
+
+const rsNew = () => ({ state: 'readable', reader: null, error: undefined, disturbed: false, control: null, bytes: false, pub: null });
+const rsClose = s => {
+  s.state = 'closed';
+  const r = s.reader;
+  if (!r) return;
+  settle(r.closed);
+  if (!r.byob) { const q = r.reads; r.reads = new Queue(); while (q.length) q.shift().close(); }
+};
+const rsError = (s, e) => {
+  s.state = 'errored';
+  s.error = e;
+  const r = s.reader;
+  if (!r) return;
+  refuse(r.closed, e);
+  const q = r.reads;
+  r.reads = new Queue();
+  while (q.length) q.shift().error(e);
+};
+const rsCancel = (s, reason) => {
+  s.disturbed = true;
+  if (s.state === 'closed') return resolved();
+  if (s.state === 'errored') return rejected(s.error);
+  rsClose(s);
+  const r = s.reader;
+  if (r?.byob) { const q = r.reads; r.reads = new Queue(); while (q.length) q.shift().close(undefined); }
+  const c = s.control;
+  if (s.bytes) { bcClearPending(c); }
+  empty(c);
+  const p = c.cancel(reason);
+  forget(c);
+  return then(p, nothing);
+};
+const waiting = s => s.reader.reads.length;
+const answerRead = (s, chunk, done) => { const r = s.reader.reads.shift(); done ? r.close(chunk) : r.chunk(chunk); };
+const lock = (s, byob) => {
+  if (s.reader) throw new TypeError('ReadableStreamDefaultReader constructor can only accept readable streams that are not yet locked to a reader');
+  if (byob && !s.bytes) throw new TypeError('Cannot use a BYOB reader with a non-byte stream');
+  const r = { stream: s, byob, reads: new Queue(), closed: null };
+  s.reader = r;
+  if (s.state === 'readable') r.closed = defer();
+  else if (s.state === 'closed') { r.closed = defer(); settle(r.closed); }
+  else r.closed = doneWith(s.error);
+  return r;
+};
+const release = r => {
+  const s = r.stream, e = new TypeError('This readable stream reader has been released and cannot be used to monitor the stream\'s state');
+  if (r.closed.open) refuse(r.closed, e); else r.closed = doneWith(e);
+  if (s.bytes && s.control.pending.length) { const first = s.control.pending[0]; first.reader = 'none'; s.control.pending = [first]; }
+  s.reader = r.stream = null;
+  const q = r.reads;
+  r.reads = new Queue();
+  const lost = new TypeError('The reader was released');
+  while (q.length) q.shift().error(lost);
+};
+const readChunk = (r, request) => {
+  const s = r.stream;
+  s.disturbed = true;
+  if (s.state === 'closed') request.close();
+  else if (s.state === 'errored') request.error(s.error);
+  else s.bytes ? bcRead(s.control, request) : rcRead(s.control, request);
+};
+/** Gives up the page's functions, so that what they hold can be collected. */
+const forget = c => { c.pull = c.cancel = c.size = undefined; };
+
+const callPull = c => {
+  if (!shouldPull(c)) return;
+  if (c.pulling) { c.again = true; return; }
+  c.pulling = true;
+  upon(c.pull(), () => { c.pulling = false; if (c.again) { c.again = false; callPull(c); } }, e => cError(c, e));
+};
+const shouldPull = c => {
+  const s = c.stream;
+  if (s.state !== 'readable' || c.closing || !c.started) return false;
+  if (s.reader && waiting(s)) return true;
+  return roomOf(c) > 0;
+};
+const roomOf = c => { const { state } = c.stream; return state === 'errored' ? null : state === 'closed' ? 0 : c.mark - c.total; };
+const cError = (c, e) => {
+  if (c.stream.state !== 'readable') return;
+  if (c.stream.bytes) bcClearPending(c);
+  empty(c);
+  forget(c);
+  rsError(c.stream, e);
+};
+const begin = (s, c, start) => {
+  s.control = c;
+  const first = start();
+  upon(resolved(first), () => { c.started = true; callPull(c); }, e => cError(c, e));
+};
+const rcNew = (s, pull, cancel, mark, size) => ({ stream: s, queue: new Queue(), total: 0, started: false, closing: false, again: false, pulling: false, pull, cancel, mark, size });
+const canClose = c => !c.closing && c.stream.state === 'readable';
+const whyFull = c => c.closing ? 'a readable stream that is closed or has been requested to be closed' : c.stream.state === 'errored' ? 'an errored readable stream' : 'a closed readable stream';
+const rcClose = c => { if (!canClose(c)) return; c.closing = true; if (!c.queue.length) { forget(c); rsClose(c.stream); } };
+const rcEnqueue = (c, chunk) => {
+  if (!canClose(c)) return;
+  const s = c.stream;
+  if (s.reader && waiting(s)) answerRead(s, chunk, false);
+  else {
+    try { put(c, chunk, c.size(chunk)); } catch (e) { cError(c, e); throw e; }
+  }
+  callPull(c);
+};
+const rcRead = (c, request) => {
+  if (c.queue.length) {
+    const chunk = take(c);
+    if (c.closing && !c.queue.length) { forget(c); rsClose(c.stream); } else callPull(c);
+    request.chunk(chunk);
+  } else { c.stream.reader.reads.push(request); callPull(c); }
+};
+/** A stream whose functions are ours. */
+const rsMake = (start, pull, cancel, mark, size) => {
+  const s = rsNew();
+  const c = rcNew(s, pull, cancel, mark, size);
+  begin(s, c, () => start(c));
+  return s;
+};
+
+// ---- byte streams
+
+const bcNew = (s, pull, cancel, mark, auto) => ({ stream: s, queue: new Queue(), total: 0, started: false, closing: false, again: false, pulling: false, pull, cancel, mark, auto, pending: [], request: null });
+const bcClearPending = c => { bcDropRequest(c); c.pending = []; };
+const bcDropRequest = c => { if (c.request) { c.request.control = c.request.view = null; c.request = null; } };
+const bcRequest = c => {
+  if (c.request === null && c.pending.length) {
+    const d = c.pending[0];
+    c.request = { control: c, view: new Uint8Array(d.buffer, d.at + d.filled, d.length - d.filled), pub: null };
+    new ReadableStreamBYOBRequest(key, c.request);
+  }
+  return c.request?.pub ?? null;
+};
+const bcClose = c => {
+  const s = c.stream;
+  if (c.closing || s.state !== 'readable') return;
+  if (c.total > 0) { c.closing = true; return; }
+  if (c.pending.length && c.pending[0].filled % c.pending[0].unit) {
+    const e = new TypeError('Insufficient bytes to fill elements in the given buffer');
+    cError(c, e);
+    throw e;
+  }
+  forget(c);
+  rsClose(s);
+};
+const bcPut = (c, buffer, at, length) => { c.queue.push({ buffer, at, length }); c.total += length; };
+const bcCopy = (c, buffer, at, length) => {
+  let copy;
+  try { copy = buffer.slice(at, at + length); } catch (e) { cError(c, e); throw e; }
+  bcPut(c, copy, 0, length);
+};
+const bcReleased = (c, d) => { if (d.filled > 0) bcCopy(c, d.buffer, d.at, d.filled); bcShift(c); };
+const bcShift = c => c.pending.shift();
+const bcEnqueue = (c, chunk) => {
+  const s = c.stream;
+  if (c.closing || s.state !== 'readable') return;
+  const { buffer, byteOffset, byteLength } = chunk;
+  if (isDetached(buffer)) throw new TypeError("chunk's buffer is detached and so cannot be enqueued");
+  const moved = transfer(buffer);
+  if (c.pending.length) {
+    const first = c.pending[0];
+    if (isDetached(first.buffer)) throw new TypeError("The BYOB request's buffer has been detached and so cannot be filled with an enqueued chunk");
+    bcDropRequest(c);
+    first.buffer = transfer(first.buffer);
+    if (first.reader === 'none') bcReleased(c, first);
+  }
+  if (s.reader && !s.reader.byob) {
+    while (waiting(s) && c.total > 0) bcFromQueue(c, s.reader.reads.shift());
+    if (!waiting(s)) bcPut(c, moved, byteOffset, byteLength);
+    else {
+      if (c.pending.length) bcShift(c);
+      answerRead(s, new Uint8Array(moved, byteOffset, byteLength), false);
+    }
+  } else if (s.reader) {
+    bcPut(c, moved, byteOffset, byteLength);
+    for (const d of bcServe(c)) bcCommit(s, d);
+  } else bcPut(c, moved, byteOffset, byteLength);
+  callPull(c);
+};
+const bcFromQueue = (c, request) => {
+  const e = c.queue.shift();
+  c.total -= e.length;
+  bcDrained(c);
+  request.chunk(new Uint8Array(e.buffer, e.at, e.length));
+};
+const bcDrained = c => { if (c.total === 0 && c.closing) { forget(c); rsClose(c.stream); } else callPull(c); };
+const bcRead = (c, request) => {
+  if (c.total > 0) return bcFromQueue(c, request);
+  if (c.auto !== undefined) {
+    let buffer;
+    try { buffer = new ArrayBuffer(c.auto); } catch (e) { return request.error(e); }
+    c.pending.push({ buffer, whole: c.auto, at: 0, length: c.auto, filled: 0, least: 1, unit: 1, View: Uint8Array, reader: 'default' });
+  }
+  c.stream.reader.reads.push(request);
+  callPull(c);
+};
+const bcCommit = (s, d) => {
+  const done = s.state === 'closed', view = viewFrom(d);
+  answerRead(s, view, done);
+};
+const viewFrom = d => new d.View(transfer(d.buffer), d.at, d.filled / d.unit);
+/** Moves bytes from the queue to where a reader wants them. True when that is enough. */
+const bcFill = (c, d) => {
+  const most = Math.min(c.total, d.length - d.filled), filled = d.filled + most;
+  let left = most, enough = false;
+  const whole = filled - filled % d.unit;
+  if (whole >= d.least) { left = whole - d.filled; enough = true; }
+  while (left > 0) {
+    const e = c.queue.first, n = Math.min(left, e.length);
+    new Uint8Array(d.buffer, d.at + d.filled, n).set(new Uint8Array(e.buffer, e.at, n));
+    if (e.length === n) c.queue.shift(); else { e.at += n; e.length -= n; }
+    c.total -= n;
+    d.filled += n;
+    left -= n;
+  }
+  return enough;
+};
+const bcServe = c => {
+  const out = [];
+  while (c.pending.length && c.total > 0) {
+    const d = c.pending[0];
+    if (!bcFill(c, d)) break;
+    bcShift(c);
+    out.push(d);
+  }
+  return out;
+};
+const bcPullInto = (c, view, min, request) => {
+  const s = c.stream, isData = view instanceof DataView, View = isData ? DataView : kindOf(view), unit = isData ? 1 : View.BYTES_PER_ELEMENT;
+  const { byteOffset, byteLength } = view;
+  let buffer;
+  try { buffer = transfer(view.buffer); } catch (e) { return request.error(e); }
+  const d = { buffer, whole: buffer.byteLength, at: byteOffset, length: byteLength, filled: 0, least: min * unit, unit, View, reader: 'byob' };
+  if (c.pending.length) { c.pending.push(d); s.reader.reads.push(request); return; }
+  if (s.state === 'closed') return request.close(new View(d.buffer, d.at, 0));
+  if (c.total > 0) {
+    if (bcFill(c, d)) { const v = viewFrom(d); bcDrained(c); return request.chunk(v); }
+    if (c.closing) { const e = new TypeError('Insufficient bytes to fill elements in the given buffer'); cError(c, e); return request.error(e); }
+  }
+  c.pending.push(d);
+  s.reader.reads.push(request);
+  callPull(c);
+};
+const VIEWS = Object.fromEntries([Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array, BigInt64Array, BigUint64Array]
+  .concat(typeof Float16Array === 'undefined' ? [] : [Float16Array]).map(V => [V.name, V]));
+const nameOfView = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag).get;
+const kindOf = view => VIEWS[apply(nameOfView, view, [])];
+const bcRespond = (c, n) => {
+  const d = c.pending[0], s = c.stream;
+  if (s.state === 'closed') { if (n !== 0) throw new TypeError('bytesWritten must be 0 when calling respond() on a closed stream'); }
+  else {
+    if (n === 0) throw new TypeError('bytesWritten must be greater than 0 when calling respond() on a readable stream');
+    if (d.filled + n > d.length) throw new RangeError('bytesWritten out of range');
+  }
+  d.buffer = transfer(d.buffer);
+  bcResponded(c, n);
+};
+const bcRespondNew = (c, view) => {
+  const d = c.pending[0], s = c.stream;
+  if (s.state === 'closed') { if (view.byteLength !== 0) throw new TypeError('The view\'s length must be 0 when calling respondWithNewView() on a closed stream'); }
+  else if (view.byteLength === 0) throw new TypeError('The view\'s length must be greater than 0 when calling respondWithNewView() on a readable stream');
+  if (d.at + d.filled !== view.byteOffset) throw new RangeError('The region specified by view does not match byobRequest');
+  if (d.whole !== view.buffer.byteLength) throw new RangeError('The buffer of view has different capacity than byobRequest');
+  if (d.filled + view.byteLength > d.length) throw new RangeError('The region specified by view is larger than byobRequest');
+  const n = view.byteLength;
+  d.buffer = transfer(view.buffer);
+  bcResponded(c, n);
+};
+const bcResponded = (c, n) => {
+  const d = c.pending[0], s = c.stream;
+  bcDropRequest(c);
+  if (s.state === 'closed') {
+    if (d.reader === 'none') bcShift(c);
+    if (s.reader?.byob) { const out = []; while (out.length < waiting(s)) out.push(bcShift(c)); for (const p of out) bcCommit(s, p); }
+  } else {
+    d.filled += n;
+    if (d.reader === 'none') { bcReleased(c, d); for (const p of bcServe(c)) bcCommit(s, p); }
+    else if (d.filled >= d.least) {
+      bcShift(c);
+      const rest = d.filled % d.unit;
+      if (rest) bcCopy(c, d.buffer, d.at + d.filled - rest, rest);
+      d.filled -= rest;
+      const more = bcServe(c);
+      bcCommit(s, d);
+      for (const p of more) bcCommit(s, p);
+    }
+  }
+  callPull(c);
+};
+const bsMake = (start, pull, cancel, mark, auto) => {
+  const s = rsNew();
+  s.bytes = true;
+  const c = bcNew(s, pull, cancel, mark, auto);
+  begin(s, c, () => start(c));
+  return s;
+};
+
+// ---- tee
+
+const copyOf = chunk => structuredClone(chunk);
+const teeAny = (s, copies) => {
+  const r = lock(s, false), gone = [false, false], reasons = [], out = [], over = defer();
+  let reading = false, again = false;
+  const pull = () => {
+    if (reading) { again = true; return resolved(); }
+    reading = true;
+    readChunk(r, {
+      chunk(chunk) {
+        microtask(() => {
+          again = false;
+          let second = chunk;
+          if (!gone[1] && copies) {
+            try { second = copyOf(chunk); } catch (e) { cError(out[0].control, e); cError(out[1].control, e); over.resolve(rsCancel(s, e)); return; }
+          }
+          if (!gone[0]) rcEnqueue(out[0].control, chunk);
+          if (!gone[1]) rcEnqueue(out[1].control, second);
+          reading = false;
+          if (again) pull();
+        });
+      },
+      close() { reading = false; for (const i of [0, 1]) if (!gone[i]) rcClose(out[i].control); if (!gone[0] || !gone[1]) over.resolve(); },
+      error() { reading = false; },
+    });
+    return resolved();
+  };
+  const cancel = i => reason => { gone[i] = true; reasons[i] = reason; if (gone[0] && gone[1]) over.resolve(rsCancel(s, reasons)); return over.promise; };
+  for (const i of [0, 1]) out[i] = rsMake(nothing, pull, cancel(i), 1, () => 1);
+  upon(r.closed.promise, undefined, e => { cError(out[0].control, e); cError(out[1].control, e); if (!gone[0] || !gone[1]) over.resolve(); });
+  return out;
+};
+const teeBytes = s => {
+  let r = lock(s, false), reading = false;
+  const gone = [false, false], reasons = [], out = [], over = defer(), again = [false, false];
+  const watch = mine => upon(mine.closed.promise, undefined, e => {
+    if (mine !== r) return;
+    cError(out[0].control, e); cError(out[1].control, e);
+    if (!gone[0] || !gone[1]) over.resolve();
+  });
+  const failed = e => { cError(out[0].control, e); cError(out[1].control, e); over.resolve(rsCancel(s, e)); };
+  const next = () => { reading = false; if (again[0]) pull(0); else if (again[1]) pull(1); };
+  const pullChunk = () => {
+    if (r.byob) { release(r); r = lock(s, false); watch(r); }
+    readChunk(r, {
+      chunk(chunk) {
+        microtask(() => {
+          again[0] = again[1] = false;
+          let second = chunk;
+          if (!gone[0] && !gone[1]) { try { second = new Uint8Array(chunk.buffer.slice(chunk.byteOffset, chunk.byteOffset + chunk.byteLength)); } catch (e) { return failed(e); } }
+          if (!gone[0]) bcEnqueue(out[0].control, chunk);
+          if (!gone[1]) bcEnqueue(out[1].control, second);
+          next();
+        });
+      },
+      close() {
+        reading = false;
+        for (const i of [0, 1]) if (!gone[i]) bcClose(out[i].control);
+        for (const i of [0, 1]) if (out[i].control.pending.length) bcRespond(out[i].control, 0);
+        if (!gone[0] || !gone[1]) over.resolve();
+      },
+      error() { reading = false; },
+    });
+  };
+  const pullView = (view, i) => {
+    if (!r.byob) { release(r); r = lock(s, true); watch(r); }
+    const mine = out[i], other = out[1 - i];
+    readInto(r, view, 1, {
+      chunk(chunk) {
+        microtask(() => {
+          again[0] = again[1] = false;
+          if (!gone[1 - i]) {
+            let copy;
+            try { copy = new Uint8Array(chunk.buffer.slice(chunk.byteOffset, chunk.byteOffset + chunk.byteLength)); } catch (e) { return failed(e); }
+            if (!gone[i]) bcRespondNew(mine.control, chunk);
+            bcEnqueue(other.control, copy);
+          } else if (!gone[i]) bcRespondNew(mine.control, chunk);
+          next();
+        });
+      },
+      close(chunk) {
+        reading = false;
+        if (!gone[i]) bcClose(mine.control);
+        if (!gone[1 - i]) bcClose(other.control);
+        if (chunk !== undefined) {
+          if (!gone[i]) bcRespondNew(mine.control, chunk);
+          if (!gone[1 - i] && other.control.pending.length) bcRespond(other.control, 0);
+        }
+        if (!gone[i] || !gone[1 - i]) over.resolve();
+      },
+      error() { reading = false; },
+    });
+  };
+  const pull = i => {
+    if (reading) { again[i] = true; return resolved(); }
+    reading = true;
+    const c = out[i].control;
+    bcRequest(c);
+    if (c.request) pullView(c.request.view, i); else pullChunk();
+    return resolved();
+  };
+  const cancel = i => reason => { gone[i] = true; reasons[i] = reason; if (gone[0] && gone[1]) over.resolve(rsCancel(s, reasons)); return over.promise; };
+  for (const i of [0, 1]) out[i] = bsMake(nothing, () => pull(i), cancel(i), 0, undefined);
+  watch(r);
+  return out;
+};
+const readInto = (r, view, min, request) => {
+  const s = r.stream;
+  s.disturbed = true;
+  if (s.state === 'errored') request.error(s.error); else bcPullInto(s.control, view, min, request);
+};
+
+// ---- writable streams
+
+const wsNew = () => ({ state: 'writable', error: undefined, writer: null, control: null, writes: new Queue(), writing: null, closing: null, closeAsked: null, aborting: null, backpressure: false, pub: null });
+const closeQueued = s => s.closeAsked !== null || s.closing !== null;
+const wsAbort = (s, reason) => {
+  if (s.state === 'closed' || s.state === 'errored') return resolved();
+  s.control.stop.abort(reason);
+  if (s.state === 'closed' || s.state === 'errored') return resolved();
+  if (s.aborting) return s.aborting.d.promise;
+  const was = s.state === 'erroring', d = defer();
+  if (was) reason = undefined;
+  s.aborting = { d, reason, was };
+  if (!was) wsStartErroring(s, reason);
+  return d.promise;
+};
+const wsClose = s => {
+  if (s.state === 'closed' || s.state === 'errored') return rejected(new TypeError(`Cannot close a ${s.state.toUpperCase()} writable stream`));
+  const d = s.closeAsked = defer();
+  if (s.writer && s.backpressure && s.state === 'writable') settle(s.writer.ready);
+  wcClose(s.control);
+  return d.promise;
+};
+const wsDeal = (s, e) => { if (s.state === 'writable') wsStartErroring(s, e); else wsFinishErroring(s); };
+const wsStartErroring = (s, reason) => {
+  s.state = 'erroring';
+  s.error = reason;
+  if (s.writer) readyFails(s.writer, reason);
+  if (!s.writing && !s.closing && s.control.started) wsFinishErroring(s);
+};
+const wsFinishErroring = s => {
+  s.state = 'errored';
+  empty(s.control);
+  const q = s.writes;
+  s.writes = new Queue();
+  while (q.length) q.shift().reject(s.error);
+  const a = s.aborting;
+  if (!a) return wsRejectClose(s);
+  s.aborting = null;
+  if (a.was) { a.d.reject(s.error); return wsRejectClose(s); }
+  const p = s.control.abort(a.reason);
+  wcForget(s.control);
+  upon(p, () => { a.d.resolve(); wsRejectClose(s); }, e => { a.d.reject(e); wsRejectClose(s); });
+};
+const wsRejectClose = s => {
+  if (s.closeAsked) { s.closeAsked.reject(s.error); s.closeAsked = null; }
+  if (s.writer) refuse(s.writer.closed, s.error);
+};
+const wsBackpressure = (s, v) => {
+  if (s.writer && v !== s.backpressure) { if (v) s.writer.ready = defer(); else settle(s.writer.ready); }
+  s.backpressure = v;
+};
+const readyFails = (w, e) => { if (w.ready.open) refuse(w.ready, e); else w.ready = doneWith(e); };
+const closedFails = (w, e) => { if (w.closed.open) refuse(w.closed, e); else w.closed = doneWith(e); };
+const lockWriter = s => {
+  if (s.writer) throw new TypeError("Cannot create writer when WritableStream is locked");
+  const w = { stream: s, ready: defer(), closed: defer() };
+  s.writer = w;
+  if (s.state === 'writable') { if (closeQueued(s) || !s.backpressure) settle(w.ready); }
+  else if (s.state === 'erroring') refuse(w.ready, s.error);
+  else if (s.state === 'closed') { settle(w.ready); settle(w.closed); }
+  else { refuse(w.ready, s.error); refuse(w.closed, s.error); }
+  return w;
+};
+const releaseWriter = w => {
+  const e = new TypeError('This writable stream writer has been released and cannot be used to monitor the stream\'s state');
+  readyFails(w, e);
+  closedFails(w, e);
+  w.stream.writer = null;
+  w.stream = null;
+};
+const writeChunk = (w, chunk) => {
+  const s = w.stream, c = s.control;
+  let size = 1;
+  if (c.size) { try { size = c.size(chunk); } catch (e) { wcErrorIfNeeded(c, e); } }
+  if (s !== w.stream) return rejected(new TypeError('This writable stream writer has been released and cannot be used to write to its previous owner stream'));
+  if (s.state === 'errored') return rejected(s.error);
+  if (closeQueued(s) || s.state === 'closed') return rejected(new TypeError(`Cannot write to a ${s.state === 'closed' ? 'CLOSED' : 'CLOSING'} writable stream`));
+  if (s.state === 'erroring') return rejected(s.error);
+  const d = defer();
+  s.writes.push(d);
+  try { put(c, { chunk }, size); } catch (e) { wcErrorIfNeeded(c, e); return d.promise; }
+  if (!closeQueued(s) && s.state === 'writable') wsBackpressure(s, wcBackpressure(c));
+  wcAdvance(c);
+  return d.promise;
+};
+const roomIn = w => { const s = w.stream; return s.state === 'errored' || s.state === 'erroring' ? null : s.state === 'closed' ? 0 : s.control.mark - s.control.total; };
+const wcForget = c => { c.write = c.close = c.abort = c.size = undefined; };
+const wcBackpressure = c => c.mark - c.total <= 0;
+const wcErrorIfNeeded = (c, e) => { if (c.stream.state === 'writable') wcError(c, e); };
+const wcError = (c, e) => { const s = c.stream; wcForgetAll(c); wsStartErroring(s, e); };
+const wcClose = c => { put(c, null, 0); wcAdvance(c); };
+const wcAdvance = c => {
+  const s = c.stream;
+  if (!c.started || s.writing) return;
+  if (s.state === 'erroring') return wsFinishErroring(s);
+  if (!c.queue.length || s.closing) return;
+  const first = c.queue.first.value;
+  if (first === null) {
+    s.closing = s.closeAsked;
+    s.closeAsked = null;
+    take(c);
+    const p = c.close();
+    wcForgetAll(c);
+    upon(p, () => {
+      s.closing.resolve();
+      s.closing = null;
+      if (s.state === 'erroring') { s.error = undefined; if (s.aborting) { s.aborting.d.resolve(); s.aborting = null; } }
+      s.state = 'closed';
+      if (s.writer) settle(s.writer.closed);
+    }, e => {
+      s.closing.reject(e);
+      s.closing = null;
+      if (s.aborting) { s.aborting.d.reject(e); s.aborting = null; }
+      wsDeal(s, e);
+    });
+  } else {
+    s.writing = s.writes.shift();
+    upon(c.write(first.chunk), () => {
+      s.writing.resolve();
+      s.writing = null;
+      take(c);
+      if (!closeQueued(s) && s.state === 'writable') wsBackpressure(s, wcBackpressure(c));
+      wcAdvance(c);
+    }, e => {
+      if (s.state === 'writable') wcForgetAll(c);
+      s.writing.reject(e);
+      s.writing = null;
+      wsDeal(s, e);
+    });
+  }
+};
+const wcForgetAll = c => { c.write = c.close = c.size = undefined; };
+const wsMake = (start, write, close, abort, mark, size) => {
+  const s = wsNew();
+  const c = { stream: s, queue: new Queue(), total: 0, started: false, stop: new AbortController(), write, close, abort, mark, size };
+  s.control = c;
+  wsBackpressure(s, wcBackpressure(c));
+  const first = start(c);
+  upon(resolved(first), () => { c.started = true; wcAdvance(c); }, e => { c.started = true; wsDeal(s, e); });
+  return s;
+};
+
+// ---- pipes
+
+const pipe = (from, to, noClose, noAbort, noCancel, signal) => {
+  const r = lock(from, false), w = lockWriter(to);
+  from.disturbed = true;
+  let stopping = false, current = resolved();
+  return new Promise((resolve, reject) => {
+    const finish = (failed, e) => {
+      releaseWriter(w);
+      release(r);
+      if (signal) apply(unlisten, signal, ['abort', aborted]);
+      failed ? reject(e) : resolve();
+    };
+    const lastWrite = () => { const old = current; return then(current, () => old !== current ? lastWrite() : undefined); };
+    const shutdown = (action, failed, e) => {
+      if (stopping) return;
+      stopping = true;
+      const go = () => action ? upon(action(), () => finish(failed, e), x => finish(true, x)) : finish(failed, e);
+      if (to.state === 'writable' && !closeQueued(to)) upon(lastWrite(), go); else go();
+    };
+    const aborted = () => {
+      const e = signal.reason, actions = [];
+      if (!noAbort) actions.push(() => to.state === 'writable' ? wsAbort(to, e) : resolved());
+      if (!noCancel) actions.push(() => from.state === 'readable' ? rsCancel(from, e) : resolved());
+      shutdown(() => all(actions.map(f => f())), true, e);
+    };
+    if (signal) {
+      if (signal.aborted) return aborted();
+      apply(listen, signal, ['abort', aborted]);
+    }
+    const loop = () => {
+      if (stopping) return;
+      upon(w.ready.promise, () => {
+        if (stopping) return;
+        readChunk(r, {
+          // Whoever enqueues must not find the sink running before `enqueue` is back.
+          chunk(chunk) { current = then(resolved(), () => { if (!w.stream) return; const p = writeChunk(w, chunk); loop(); return then(p, undefined, nothing); }); },
+          close: nothing, error: nothing,
+        });
+      }, nothing);
+    };
+    const errored = (s, p, f) => { if (s.state === 'errored') f(s.error); else upon(p, undefined, f); };
+    errored(from, r.closed.promise, e => noAbort ? shutdown(null, true, e) : shutdown(() => wsAbort(to, e), true, e));
+    errored(to, w.closed.promise, e => noCancel ? shutdown(null, true, e) : shutdown(() => rsCancel(from, e), true, e));
+    const closed = () => noClose ? shutdown(null) : shutdown(() => closeQueued(to) || to.state === 'closed' ? resolved() : to.state === 'errored' ? rejected(to.error) : wsClose(to));
+    if (from.state === 'closed') closed(); else upon(r.closed.promise, closed, nothing);
+    if (closeQueued(to) || to.state === 'closed') {
+      const e = new TypeError('Destination stream closed');
+      noCancel ? shutdown(null, true, e) : shutdown(() => rsCancel(from, e), true, e);
+    }
+    loop();
+  });
+};
+
+// ---- transform streams
+
+// As Chromium 161 has it: the standard as it was before transformers had `cancel`. When the readable side is canceled, the
+// writable one fails at once, whether `flush` still runs or not.
+const tsMake = (start, transform, flush, writing, writeSize, reading, readSize) => {
+  const t = { readable: null, writable: null, backpressure: undefined, change: null, transform, flush, pub: null };
+  const first = defer();
+  t.writable = wsMake(() => first.promise, chunk => {
+    if (!t.backpressure) return tsTransform(t, chunk);
+    return then(t.change.promise, () => { if (t.writable.state === 'erroring') throw t.writable.error; return tsTransform(t, chunk); });
+  }, () => {
+    const p = t.flush(), c = t.readable.control;
+    tsForget(t);
+    return then(p, () => { if (t.readable.state === 'errored') throw t.readable.error; if (canClose(c)) rcClose(c); }, e => { tsError(t, e); throw t.readable.error; });
+  }, reason => { tsError(t, reason); return resolved(); }, writing, writeSize);
+  t.readable = rsMake(() => first.promise, () => { tsBackpressure(t, false); return t.change.promise; }, reason => { tsErrorWritable(t, reason); return resolved(); }, reading, readSize);
+  tsBackpressure(t, true);
+  first.resolve(start(t));
+  return t;
+};
+const tsForget = t => { t.transform = t.flush = undefined; };
+const tsBackpressure = (t, v) => { if (t.backpressure === v) return; t.change?.resolve(); t.change = defer(); t.backpressure = v; };
+const tsUnblock = t => { if (t.backpressure) tsBackpressure(t, false); };
+const tsErrorWritable = (t, e) => { tsForget(t); wcErrorIfNeeded(t.writable.control, e); tsUnblock(t); };
+const tsError = (t, e) => { cError(t.readable.control, e); tsErrorWritable(t, e); };
+const tsTransform = (t, chunk) => then(t.transform(chunk), undefined, e => { tsError(t, e); throw e; });
+const tsEnqueue = (t, chunk) => {
+  const c = t.readable.control;
+  if (!canClose(c)) throw new TypeError("Failed to execute 'enqueue' on 'TransformStreamDefaultController': Cannot enqueue a chunk into " + whyFull(c));
+  try { rcEnqueue(c, chunk); } catch (e) { tsErrorWritable(t, e); throw t.readable.error; }
+  const full = !shouldPull(c);
+  if (full !== t.backpressure) tsBackpressure(t, true);
+};
+const attempt = f => { try { return resolved(f()); } catch (e) { return rejected(e); } };
+
+// ---- what a page sees
+
+const byPub = new WeakMap(), recordOf = pub => byPub.get(pub);
+const dress = (C, s) => { if (s.pub) return s.pub; adopting = s; return new C(key); };
+let adopting = null;
+class ReadableStreamDefaultController {
+  #c;
+  constructor(k, c) { if (k !== key) throw illegal(); this.#c = c; }
+  get desiredSize() { return roomOf(this.#c); }
+  close() {
+    if (!canClose(this.#c)) throw new TypeError("Failed to execute 'close' on 'ReadableStreamDefaultController': Cannot close " + (this.#c.closing ? 'a readable stream that has already been requested to be closed' : 'an errored readable stream'));
+    rcClose(this.#c);
+  }
+  enqueue(chunk = undefined) {
+    if (!canClose(this.#c)) throw new TypeError("Failed to execute 'enqueue' on 'ReadableStreamDefaultController': Cannot enqueue a chunk into " + whyFull(this.#c));
+    rcEnqueue(this.#c, chunk);
+  }
+  error(e = undefined) { cError(this.#c, e); }
+}
+class ReadableByteStreamController {
+  #c;
+  constructor(k, c) { if (k !== key) throw illegal(); this.#c = c; }
+  get byobRequest() { return bcRequest(this.#c); }
+  get desiredSize() { return roomOf(this.#c); }
+  close() {
+    if (this.#c.closing) throw new TypeError("Failed to execute 'close' on 'ReadableByteStreamController': The stream has already been closed; do not close it again!");
+    if (this.#c.stream.state !== 'readable') throw new TypeError(`Failed to execute 'close' on 'ReadableByteStreamController': The stream is in the ${this.#c.stream.state} state and cannot be closed`);
+    bcClose(this.#c);
+  }
+  enqueue(chunk) {
+    this.#c;
+    if (!ArrayBuffer.isView(chunk) || isShared(chunk.buffer)) throw new TypeError("Failed to execute 'enqueue' on 'ReadableByteStreamController': parameter 1 is not of type 'ArrayBufferView'.");
+    if (chunk.byteLength === 0) throw new TypeError("Failed to execute 'enqueue' on 'ReadableByteStreamController': chunk must have non-zero byteLength");
+    if (chunk.buffer.byteLength === 0) throw new TypeError("Failed to execute 'enqueue' on 'ReadableByteStreamController': chunk's buffer must have non-zero byteLength");
+    if (this.#c.closing) throw new TypeError("Failed to execute 'enqueue' on 'ReadableByteStreamController': stream is closed or draining");
+    if (this.#c.stream.state !== 'readable') throw new TypeError(`Failed to execute 'enqueue' on 'ReadableByteStreamController': The stream is in the ${this.#c.stream.state} state and cannot be enqueued to`);
+    bcEnqueue(this.#c, chunk);
+  }
+  error(e = undefined) { cError(this.#c, e); }
+}
+class ReadableStreamBYOBRequest {
+  #r;
+  constructor(k, r) { if (k !== key) throw illegal(); this.#r = r; r.pub = this; }
+  get view() { return this.#r.view; }
+  respond(n) {
+    this.#r;
+    if (!arguments.length) throw new TypeError("Failed to execute 'respond' on 'ReadableStreamBYOBRequest': 1 argument required, but only 0 present.");
+    n = Math.trunc(+n);
+    if (!(n >= 0 && n <= Number.MAX_SAFE_INTEGER)) throw new TypeError("Failed to execute 'respond' on 'ReadableStreamBYOBRequest': Value is outside the 'unsigned long long' value range.");
+    if (!this.#r.control) throw new TypeError('This BYOB request has been invalidated');
+    if (isDetached(this.#r.view.buffer)) throw new TypeError("The BYOB request's buffer has been detached and so cannot be used as a response");
+    bcRespond(this.#r.control, n);
+  }
+  respondWithNewView(view) {
+    this.#r;
+    if (!ArrayBuffer.isView(view) || isShared(view.buffer)) throw new TypeError("Failed to execute 'respondWithNewView' on 'ReadableStreamBYOBRequest': parameter 1 is not of type 'ArrayBufferView'.");
+    if (!this.#r.control) throw new TypeError('This BYOB request has been invalidated');
+    if (isDetached(view.buffer)) throw new TypeError("The given view's buffer has been detached and so cannot be used as a response");
+    bcRespondNew(this.#r.control, view);
+  }
+}
+const promised = () => { const d = defer(); return { promise: d.promise, chunk: value => d.resolve({ done: false, value }), close: value => d.resolve({ done: true, value }), error: e => d.reject(e) }; };
+const isReadable = v => v instanceof ReadableStream && byPub.has(v);
+class ReadableStreamDefaultReader {
+  #r;
+  constructor(stream) {
+    if (!isReadable(stream)) throw new TypeError("Failed to construct 'ReadableStreamDefaultReader': parameter 1 is not of type 'ReadableStream'.");
+    this.#r = lock(recordOf(stream), false);
+  }
+  get closed() { if (!isObject(this) || !(#r in this)) return rejected(wrong()); return this.#r.closed.promise; }
+  cancel(reason = undefined) {
+    if (!isObject(this) || !(#r in this)) return rejected(wrong());
+    if (!this.#r.stream) return rejected(new TypeError("Failed to execute 'cancel' on 'ReadableStreamDefaultReader': This readable stream reader has been released and cannot be used to cancel its previous owner stream"));
+    return rsCancel(this.#r.stream, reason);
+  }
+  read() {
+    if (!isObject(this) || !(#r in this)) return rejected(wrong());
+    if (!this.#r.stream) return rejected(new TypeError("Failed to execute 'read' on 'ReadableStreamDefaultReader': This readable stream reader has been released and cannot be used to read from its previous owner stream"));
+    const p = promised();
+    readChunk(this.#r, p);
+    return p.promise;
+  }
+  releaseLock() { if (this.#r.stream) release(this.#r); }
+}
+class ReadableStreamBYOBReader {
+  #r;
+  constructor(stream) {
+    if (!isReadable(stream)) throw new TypeError("Failed to construct 'ReadableStreamBYOBReader': parameter 1 is not of type 'ReadableStream'.");
+    this.#r = lock(recordOf(stream), true);
+  }
+  get closed() { if (!isObject(this) || !(#r in this)) return rejected(wrong()); return this.#r.closed.promise; }
+  cancel(reason = undefined) {
+    if (!isObject(this) || !(#r in this)) return rejected(wrong());
+    if (!this.#r.stream) return rejected(new TypeError("Failed to execute 'cancel' on 'ReadableStreamBYOBReader': This readable stream reader has been released and cannot be used to cancel its previous owner stream"));
+    return rsCancel(this.#r.stream, reason);
+  }
+  read(view, options = undefined) {
+    if (!isObject(this) || !(#r in this)) return rejected(wrong());
+    try {
+      if (!ArrayBuffer.isView(view) || isShared(view.buffer)) throw new TypeError("Failed to execute 'read' on 'ReadableStreamBYOBReader': parameter 1 is not of type 'ArrayBufferView'.");
+      let min = optional(options, 'The options').min;
+      if (min === undefined) min = 1;
+      else { min = Math.trunc(+min); if (!(min >= 0 && min <= Number.MAX_SAFE_INTEGER)) throw new TypeError("Value is outside the 'unsigned long long' value range."); }
+      if (view.byteLength === 0) throw new TypeError('This readable stream reader cannot be used to read as the view has byte length equal to 0');
+      if (view.buffer.byteLength === 0) throw new TypeError('This readable stream reader cannot be used to read as the viewed array buffer has 0 byte length');
+      if (isDetached(view.buffer)) throw new TypeError('This readable stream reader cannot be used to read as the viewed array buffer has been detached');
+      if (min === 0) throw new TypeError('options.min must be greater than 0');
+      if (min > (view instanceof DataView ? view.byteLength : view.length)) throw new RangeError('options.min must be less than or equal to view\'s length');
+      if (!this.#r.stream) throw new TypeError("Failed to execute 'read' on 'ReadableStreamBYOBReader': This readable stream reader has been released and cannot be used to read from its previous owner stream");
+      const p = promised();
+      readInto(this.#r, view, min, p);
+      return p.promise;
+    } catch (e) { return rejected(e); }
+  }
+  releaseLock() { if (this.#r.stream) release(this.#r); }
+}
+const abortedOf = Object.getOwnPropertyDescriptor(AbortSignal.prototype, 'aborted').get;
+const isSignal = v => { try { apply(abortedOf, v, []); return true; } catch { return false; } };
+const pipeOptions = o => {
+  o = optional(o, 'The options');
+  const noAbort = !!o.preventAbort, noCancel = !!o.preventCancel, noClose = !!o.preventClose, signal = o.signal;
+  if (signal !== undefined && !isSignal(signal)) throw new TypeError("Failed to read the 'signal' property from 'StreamPipeOptions': Failed to convert value to 'AbortSignal'.");
+  return [noClose, noAbort, noCancel, signal];
+};
+const walks = new WeakMap(), AsyncIteratorPrototype = Object.getPrototypeOf(Object.getPrototypeOf(async function* () {}.prototype));
+/** Each step waits for the one before. */
+const queueStep = (w, f) => { const p = w.last ? then(w.last, f, f) : f(); w.last = then(p, nothing, nothing); return p; };
+const Walk = {
+  __proto__: AsyncIteratorPrototype,
+  next() {
+    const w = walks.get(this);
+    if (!w) return rejected(wrong());
+    return queueStep(w, () => {
+      if (w.over) return resolved({ done: true, value: undefined });
+      const d = defer();
+      readChunk(w.r, {
+        chunk(value) { d.resolve({ done: false, value }); },
+        close() { w.over = true; release(w.r); d.resolve({ done: true, value: undefined }); },
+        error(e) { w.over = true; release(w.r); d.reject(e); },
+      });
+      return d.promise;
+    });
+  },
+  return(value) {
+    const w = walks.get(this);
+    if (!w) return rejected(wrong());
+    const end = () => ({ done: true, value });
+    return then(queueStep(w, () => {
+      if (w.over) return resolved();
+      w.over = true;
+      const p = w.keeps ? resolved() : rsCancel(w.r.stream, value);
+      release(w.r);
+      return p;
+    }), end);
+  },
+};
+Object.defineProperty(Walk, Symbol.toStringTag, { value: 'ReadableStream AsyncIterator', configurable: true });
+class ReadableStream {
+  constructor(source = undefined, strategy = undefined) {
+    if (source === key) { byPub.set(this, adopting); adopting.pub = this; adopting = null; return; }
+    if (source !== undefined && !isObject(source)) throw new TypeError("Failed to construct 'ReadableStream': The provided value is not of type 'object'.");
+    const plan = strategyOf(strategy), from = source ?? {};
+    let auto = from.autoAllocateChunkSize;
+    if (auto !== undefined) { auto = Math.trunc(+auto); if (!(auto >= 0 && auto <= Number.MAX_SAFE_INTEGER)) throw new TypeError("Value is outside the 'unsigned long long' value range."); }
+    const cancel = method(from, 'cancel'), pull = method(from, 'pull'), start = method(from, 'start');
+    let type = from.type;
+    if (type !== undefined && (type = `${type}`) !== 'bytes') throw new RangeError("Failed to construct 'ReadableStream': Invalid type is specified");
+    const s = rsNew();
+    byPub.set(this, s);
+    s.pub = this;
+    let control, c;
+    const pulls = pull ? () => attempt(() => apply(pull, source, [control])) : () => resolved();
+    const cancels = cancel ? reason => attempt(() => apply(cancel, source, [reason])) : () => resolved();
+    if (type) {
+      if (plan.size !== undefined) throw new RangeError("Failed to construct 'ReadableStream': The strategy for a byte stream cannot have a size function");
+      const mark = markOf(plan, 0);
+      if (auto === 0) throw new TypeError("Failed to construct 'ReadableStream': autoAllocateChunkSize must be greater than 0");
+      s.bytes = true;
+      c = bcNew(s, pulls, cancels, mark, auto);
+      control = new ReadableByteStreamController(key, c);
+    } else {
+      const size = sizeOf(plan);
+      c = rcNew(s, pulls, cancels, markOf(plan, 1), size);
+      control = new ReadableStreamDefaultController(key, c);
+    }
+    begin(s, c, start ? () => apply(start, source, [control]) : nothing);
+  }
+  get locked() { return recordFor(this).reader !== null; }
+  cancel(reason = undefined) {
+    const s = recordOf(this);
+    if (!s) return rejected(wrong());
+    if (s.reader) return rejected(new TypeError("Failed to execute 'cancel' on 'ReadableStream': Cannot cancel a locked stream"));
+    return rsCancel(s, reason);
+  }
+  getReader(options = undefined) {
+    recordFor(this);
+    let mode = optional(options, 'The options').mode;
+    if (mode !== undefined && (mode = `${mode}`) !== 'byob') throw new TypeError(`Failed to execute 'getReader' on 'ReadableStream': Failed to read the 'mode' property from 'ReadableStreamGetReaderOptions': The provided value '${mode}' is not a valid enum value of type ReadableStreamReaderMode.`);
+    return mode ? new ReadableStreamBYOBReader(this) : new ReadableStreamDefaultReader(this);
+  }
+  pipeThrough(transform, options = undefined) {
+    const s = recordFor(this);
+    if (!isObject(transform)) throw new TypeError("Failed to execute 'pipeThrough' on 'ReadableStream': parameter 1 is not of type 'ReadableWritablePair'.");
+    const { readable } = transform;
+    if (!isReadable(readable)) throw new TypeError("Failed to execute 'pipeThrough' on 'ReadableStream': Failed to read the 'readable' property from 'ReadableWritablePair': Failed to convert value to 'ReadableStream'.");
+    const { writable } = transform;
+    if (!isWritable(writable)) throw new TypeError("Failed to execute 'pipeThrough' on 'ReadableStream': Failed to read the 'writable' property from 'ReadableWritablePair': Failed to convert value to 'WritableStream'.");
+    const o = pipeOptions(options), to = recordOf(writable);
+    if (s.reader) throw new TypeError("Failed to execute 'pipeThrough' on 'ReadableStream': Cannot pipe a locked stream");
+    if (to.writer) throw new TypeError("Failed to execute 'pipeThrough' on 'ReadableStream': Cannot pipe to a locked stream");
+    quiet(pipe(s, to, ...o));
+    return readable;
+  }
+  pipeTo(destination, options = undefined) {
+    try {
+      const s = recordFor(this);
+      if (!isWritable(destination)) throw new TypeError("Failed to execute 'pipeTo' on 'ReadableStream': parameter 1 is not of type 'WritableStream'.");
+      const o = pipeOptions(options), to = recordOf(destination);
+      if (s.reader) throw new TypeError("Failed to execute 'pipeTo' on 'ReadableStream': Cannot pipe a locked stream");
+      if (to.writer) throw new TypeError("Failed to execute 'pipeTo' on 'ReadableStream': Cannot pipe to a locked stream");
+      return pipe(s, to, ...o);
+    } catch (e) { return rejected(e); }
+  }
+  tee() { return tee(recordFor(this), false).map(s => dress(ReadableStream, s)); }
+  values(options = undefined) {
+    const s = recordFor(this), keeps = !!optional(options, 'The options').preventCancel, w = { r: lock(s, false), keeps, over: false, last: null }, walk = { __proto__: Walk };
+    walks.set(walk, w);
+    return walk;
+  }
+}
+const tee = (s, copies) => s.bytes ? teeBytes(s) : teeAny(s, copies);
+const recordFor = v => { const s = recordOf(v); if (!s) throw wrong(); return s; };
+Object.defineProperty(ReadableStream.prototype, Symbol.asyncIterator, { value: ReadableStream.prototype.values, writable: true, configurable: true });
+
+class WritableStreamDefaultController {
+  #c;
+  constructor(k, c) { if (k !== key) throw illegal(); this.#c = c; }
+  get signal() { return this.#c.stop.signal; }
+  error(e = undefined) { if (this.#c.stream.state === 'writable') wcError(this.#c, e); }
+}
+const isWritable = v => v instanceof WritableStream && byPub.has(v);
+class WritableStreamDefaultWriter {
+  #w;
+  constructor(stream) {
+    if (!isWritable(stream)) throw new TypeError("Failed to construct 'WritableStreamDefaultWriter': parameter 1 is not of type 'WritableStream'.");
+    this.#w = lockWriter(recordOf(stream));
+  }
+  get closed() { if (!isObject(this) || !(#w in this)) return rejected(wrong()); return this.#w.closed.promise; }
+  get desiredSize() { if (!this.#w.stream) throw new TypeError("This writable stream writer has been released and cannot be used to get the desiredSize of its previous owner stream"); return roomIn(this.#w); }
+  get ready() { if (!isObject(this) || !(#w in this)) return rejected(wrong()); return this.#w.ready.promise; }
+  abort(reason = undefined) {
+    if (!isObject(this) || !(#w in this)) return rejected(wrong());
+    if (!this.#w.stream) return rejected(new TypeError('This writable stream writer has been released and cannot be used to abort its previous owner stream'));
+    return wsAbort(this.#w.stream, reason);
+  }
+  close() {
+    if (!isObject(this) || !(#w in this)) return rejected(wrong());
+    const s = this.#w.stream;
+    if (!s) return rejected(new TypeError('This writable stream writer has been released and cannot be used to close its previous owner stream'));
+    if (closeQueued(s)) return rejected(new TypeError('Cannot close a writable stream that has already been requested to be closed'));
+    return wsClose(s);
+  }
+  releaseLock() { if (this.#w.stream) releaseWriter(this.#w); }
+  write(chunk = undefined) {
+    if (!isObject(this) || !(#w in this)) return rejected(wrong());
+    if (!this.#w.stream) return rejected(new TypeError('This writable stream writer has been released and cannot be used to write to its previous owner stream'));
+    return writeChunk(this.#w, chunk);
+  }
+}
+class WritableStream {
+  constructor(sink = undefined, strategy = undefined) {
+    if (sink === key) { byPub.set(this, adopting); adopting.pub = this; adopting = null; return; }
+    if (sink !== undefined && !isObject(sink)) throw new TypeError("Failed to construct 'WritableStream': The provided value is not of type 'object'.");
+    const plan = strategyOf(strategy), to = sink ?? {};
+    const abort = method(to, 'abort'), close = method(to, 'close'), start = method(to, 'start'), type = to.type, write = method(to, 'write');
+    if (type !== undefined) throw new RangeError("Failed to construct 'WritableStream': Invalid type is specified");
+    const size = sizeOf(plan), mark = markOf(plan, 1);
+    let control;
+    const s = wsMake(c => { byPub.set(this, c.stream); c.stream.pub = this; control = new WritableStreamDefaultController(key, c); return start && apply(start, sink, [control]); },
+      write ? chunk => attempt(() => apply(write, sink, [chunk, control])) : () => resolved(),
+      close ? () => attempt(() => apply(close, sink, [])) : () => resolved(),
+      abort ? reason => attempt(() => apply(abort, sink, [reason])) : () => resolved(), mark, size);
+  }
+  get locked() { return recordFor(this).writer !== null; }
+  abort(reason = undefined) {
+    const s = recordOf(this);
+    if (!s) return rejected(wrong());
+    return s.writer ? rejected(new TypeError("Failed to execute 'abort' on 'WritableStream': Cannot abort a locked stream")) : wsAbort(s, reason);
+  }
+  close() {
+    const s = recordOf(this);
+    if (!s) return rejected(wrong());
+    if (s.writer) return rejected(new TypeError("Failed to execute 'close' on 'WritableStream': Cannot close a locked stream"));
+    if (closeQueued(s)) return rejected(new TypeError("Failed to execute 'close' on 'WritableStream': Cannot close a writable stream that has already been requested to be closed"));
+    return wsClose(s);
+  }
+  getWriter() { recordFor(this); return new WritableStreamDefaultWriter(this); }
+}
+class TransformStreamDefaultController {
+  #t;
+  constructor(k, t) { if (k !== key) throw illegal(); this.#t = t; }
+  get desiredSize() { return roomOf(this.#t.readable.control); }
+  enqueue(chunk = undefined) { tsEnqueue(this.#t, chunk); }
+  error(reason = undefined) { tsError(this.#t, reason); }
+  terminate() { const t = this.#t; rcClose(t.readable.control); tsErrorWritable(t, new TypeError('The transform stream has been terminated')); }
+}
+class TransformStream {
+  #t;
+  constructor(transformer = undefined, writing = undefined, reading = undefined) {
+    if (transformer !== undefined && !isObject(transformer)) throw new TypeError("Failed to construct 'TransformStream': The provided value is not of type 'object'.");
+    writing = strategyOf(writing); reading = strategyOf(reading);
+    const by = transformer ?? {}, flush = method(by, 'flush'), readableType = by.readableType, start = method(by, 'start'), transform = method(by, 'transform'), writableType = by.writableType;
+    if (readableType !== undefined) throw new RangeError("Failed to construct 'TransformStream': Invalid readableType was specified");
+    if (writableType !== undefined) throw new RangeError("Failed to construct 'TransformStream': Invalid writableType was specified");
+    const readMark = markOf(reading, 0), readSize = sizeOf(reading), writeMark = markOf(writing, 1), writeSize = sizeOf(writing);
+    let control, t;
+    tsMake(made => { this.#t = t = made; control = new TransformStreamDefaultController(key, t); return start && apply(start, transformer, [control]); },
+      transform ? chunk => attempt(() => apply(transform, transformer, [chunk, control])) : chunk => attempt(() => tsEnqueue(t, chunk)),
+      flush ? () => attempt(() => apply(flush, transformer, [control])) : () => resolved(),
+      writeMark, writeSize, readMark, readSize);
+  }
+  get readable() { return dress(ReadableStream, this.#t.readable); }
+  get writable() { return dress(WritableStream, this.#t.writable); }
+}
+for (const C of [ReadableStreamDefaultController, ReadableByteStreamController, ReadableStreamBYOBRequest, WritableStreamDefaultController, TransformStreamDefaultController]) Object.defineProperty(C, 'length', { value: 0 });
+for (const C of [CountQueuingStrategy, ByteLengthQueuingStrategy, ReadableStreamDefaultController, ReadableByteStreamController, ReadableStreamBYOBRequest, ReadableStreamDefaultReader,
+  ReadableStreamBYOBReader, ReadableStream, WritableStreamDefaultController, WritableStreamDefaultWriter, WritableStream, TransformStreamDefaultController, TransformStream]) expose(C);
+
+return {
+  CountQueuingStrategy, ByteLengthQueuingStrategy, ReadableStreamDefaultController, ReadableByteStreamController, ReadableStreamBYOBRequest, ReadableStreamDefaultReader,
+  ReadableStreamBYOBReader, ReadableStream, WritableStreamDefaultController, WritableStreamDefaultWriter, WritableStream, TransformStreamDefaultController, TransformStream,
+  isReadable,
+  isDisturbed: v => recordOf(v).disturbed,
+  isLocked: v => recordOf(v).reader !== null,
+  /** Locks a stream for good, as when its body was read. */
+  use(v) { const s = recordOf(v); s.disturbed = true; lock(s, false); },
+  tee: v => tee(recordOf(v), true).map(s => dress(ReadableStream, s)),
+  /** A stream of bytes. `pull(push, close)` may give a promise. `hear` gets what breaks the stream at any time. */
+  bytes(pull, cancel, hear) {
+    const s = bsMake(nothing, () => attempt(() => pull(b => bcEnqueue(s.control, b), () => { bcClose(s.control); if (s.control.pending.length) bcRespond(s.control, 0); })), reason => attempt(() => cancel?.(reason)), 0, undefined);
+    hear?.(e => cError(s.control, e));
+    return dress(ReadableStream, s);
+  },
+  /** A stream of anything, and a writable one for `WebSocketStream`. */
+  readable(start, pull, cancel, mark = 1) { return dress(ReadableStream, rsMake(c => start({ push: v => rcEnqueue(c, v), close: () => rcClose(c), fail: e => cError(c, e) }), () => attempt(pull), reason => attempt(() => cancel(reason)), mark, () => 1)); },
+  writable(start, write, close, abort) { return dress(WritableStream, wsMake(c => start(e => wcErrorIfNeeded(c, e)), chunk => attempt(() => write(chunk)), () => attempt(close), reason => attempt(() => abort(reason)), 1, () => 1)); },
+  transform(change, flush) {
+    const t = tsMake(nothing, chunk => attempt(() => change(chunk, v => tsEnqueue(t, v))), () => attempt(() => flush(v => tsEnqueue(t, v))), 1, () => 1, 0, () => 1);
+    return { get readable() { return dress(ReadableStream, t.readable); }, get writable() { return dress(WritableStream, t.writable); } };
+  },
+  through(v, t) { quiet(pipe(recordOf(v), recordOf(t.writable), false, false, false, undefined)); return t.readable; },
+  /** Reads everything, chunk by chunk, until `take` throws or the end. */
+  drain(v, take) {
+    return new Promise((resolve, reject) => {
+      const s = recordOf(v), r = lock(s, false);
+      let ready = 0, inside = false;
+      const next = () => {
+        ready++;
+        if (inside) return;
+        inside = true;
+        while (ready > 0) {
+          ready--;
+          readChunk(r, {
+            chunk(c) { try { take(c); } catch (e) { reject(e); quiet(rsCancel(s, e)); return; } next(); },
+            close() { resolve(); }, error(e) { reject(e); },
+          });
+        }
+        inside = false;
+      };
+      next();
+    });
+  },
+};
+}"#
