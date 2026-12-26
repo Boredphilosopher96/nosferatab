@@ -1,0 +1,272 @@
+/// `clipPath` elements, after Blink's `layout_svg_resource_clipper.cc` and `clip_path_clipper.cc`: outlines where
+/// that is all there is to it, and otherwise a picture that says what stays.
+namespace nt.paint
+
+/// Blink's limit for joined outlines, and for the outlines of a clip that is clipped itself.
+priv const MAX_CLIP_SHAPES: u64 = 42
+priv const MAX_CLIP_VERBS: u64 = 500
+
+/// The `clipPath` with a box that `url` names. `None` clips nothing.
+priv fn clip_named(page: SvgPage, mut styles: nt.style.Styles, mut w: SvgWork, mut ledger: nt.base.Ledger, url: view str) -> Option<nt.base.NodeId> needs { nt.text.Shaper } {
+    let clip = w.find(page, url)?
+    if page.doc.node(clip).ns != .Svg || page.doc.node(clip).name != nt.base.names.CLIP_PATH_TAG || w.is_inside(clip) { return .None }
+    if styles.box_of(w.style_anywhere(page, mut styles, mut ledger, clip)).display == .None { return .None }
+    .Some(clip)
+}
+
+/// LayoutSVGResourceClipper::CalculateClipTransform, for something with the box `box`.
+priv fn way_into_clip(page: SvgPage, styles: nt.style.Styles, id: nt.base.StyleId, mut ledger: nt.base.Ledger, clip: nt.base.NodeId, box: Option<nt.svg.Bounds>, space: SvgSpace) -> nt.svg.Affine {
+    let empty = nt.svg.Path.new()
+    let step = own_transform(page, styles, id, space, empty, mut ledger, clip) ?? nt.svg.IDENTITY
+    if (page.doc.shown(clip, nt.base.names.CLIP_PATH_UNITS) ?? "") != "objectBoundingBox" { return step }
+    let b = box ?? nt.svg.Bounds { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 }
+    step.then(nt.svg.Affine { a: (b.x1 - b.x0).to_f64(), b: 0.0, c: 0.0, d: (b.y1 - b.y0).to_f64(), e: b.x0.to_f64(), f: b.y0.to_f64() })
+}
+
+/// One thing in a `clipPath`.
+priv struct ClipPart {
+    /// The element that is drawn, and its style. For a `use`, those of what it shows.
+    node: nt.base.NodeId
+    id: nt.base.StyleId
+    /// From there to the content of the `clipPath`.
+    step: nt.svg.Affine
+    /// Empty for a text.
+    shape: nt.svg.Path
+    /// Its own `clip-path`, and that of the `use`, which counts from `outer`.
+    is_cut: bool
+    outer: Option<(nt.base.NodeId, nt.base.StyleId, nt.svg.Affine)>
+}
+
+/// What a `clipPath` is made of: shapes, texts, and a `use` of one of them.
+priv fn clip_parts(
+    page: SvgPage, mut styles: nt.style.Styles, mut w: SvgWork, mut ledger: nt.base.Ledger, clip: nt.base.NodeId, space: SvgSpace
+) -> Vec<ClipPart> needs { nt.text.Shaper } {
+    let out: Vec<ClipPart> = []
+    let n = page.doc.node(clip).first
+    while !n.is_none() {
+        let at = n
+        n = page.doc.node(n).next
+        if page.doc.kind(at) != .Element || page.doc.node(at).ns != .Svg || w.left == 0 { continue }
+        let kind = kind_of(page.doc.node(at).name)
+        if !(kind is .Shape | .Text | .Use) || !nt.style.is_chosen(page.doc, at) { continue }
+        w.left -= 1
+        let id = w.style_anywhere(page, mut styles, mut ledger, at)
+        if styles.box_of(id).display == .None { continue }
+        let one = ClipPart { node: at, id, step: nt.svg.IDENTITY, shape: nt.svg.Path.new(), is_cut: false, outer: .None }
+        if kind == .Use {
+            let empty = nt.svg.Path.new()
+            let step = own_transform(page, styles, id, space, empty, mut ledger, at) ?? nt.svg.IDENTITY
+            if rare_value(styles, id, nt.css.prop.CLIP_PATH) is .Some(_) { one.outer = .Some((at, id, step)) }
+            let x = geometry(styles, id, nt.css.prop.X, space.w) ?? 0.0
+            let y = geometry(styles, id, nt.css.prop.Y, space.h) ?? 0.0
+            one.step = step.then(nt.svg.Affine.moving(x.to_f64(), y.to_f64()))
+            let .Some(target) = w.find(page, href_of(page, at) ?? "") else { continue }
+            if page.doc.node(target).ns != .Svg || !(kind_of(page.doc.node(target).name) is .Shape | .Text) { continue }
+            let copies: Vec<nt.style.CopyStyle> = []
+            styles.copy_styles(page.doc, page.names, page.states, mut ledger, target, id, mut copies)
+            if copies.len() == 0 { continue }
+            one.node = target
+            one.id = copies[0].style
+            if styles.box_of(one.id).display == .None { continue }
+        }
+        if styles.text_of(one.id).visibility != .Visible { continue }
+        one.is_cut = rare_value(styles, one.id, nt.css.prop.CLIP_PATH) is .Some(_)
+        let tag = page.doc.node(one.node).name
+        if kind_of(tag) == .Shape {
+            if !shape_of(page, styles, one.node, tag, one.id, space, mut one.shape) { continue }
+            if own_transform(page, styles, one.id, space, one.shape, mut ledger, one.node) is .Some(m) { one.step = one.step.then(m) }
+        }
+        out.push(move one)
+    }
+    out
+}
+
+/// ClipPathClipper::PathBasedClip: the outlines that a `clipPath` keeps, all of which count, with their fill rules.
+/// `step` leads from the coordinates of the box `box`. `None` where a picture is needed.
+priv fn clip_of(
+    page: SvgPage, mut styles: nt.style.Styles, mut w: SvgWork, mut ledger: nt.base.Ledger, clip: nt.base.NodeId, box: Option<nt.svg.Bounds>
+    space: SvgSpace, step: nt.svg.Affine
+) -> Option<Vec<(nt.svg.Path, u32)>> needs { nt.text.Shaper } {
+    let own = w.style_anywhere(page, mut styles, mut ledger, clip)
+    let into = step.then(way_into_clip(page, styles, own, mut ledger, clip, box, space))
+    let path = nt.svg.Path.new()
+    let rule: u32 = 0
+    let parts = clip_parts(page, mut styles, mut w, mut ledger, clip, space)
+    if parts.len() > MAX_CLIP_SHAPES { return .None }
+    for one in parts {
+        if one.is_cut || one.outer.is_some() || kind_of(page.doc.node(one.node).name) != .Shape { return .None }
+        let even_odd = inherited_kw(styles, one.id, nt.css.prop.CLIP_RULE) == nt.css.kw.EVENODD
+        if path.verbs.is_empty() { rule = if even_odd { CLIP_EVEN_ODD } else { 0 } } else {
+            path.verbs.push(nt.svg.UNION)
+            path.coords.push(if even_odd { 1.0 } else { 0.0 })
+        }
+        path.add(one.shape, into.then(one.step))
+    }
+    let out: Vec<(nt.svg.Path, u32)> = [(move path, rule)]
+    let .Some(v) = rare_value(styles, own, nt.css.prop.CLIP_PATH) else { return .Some(out) }
+    let .Url(u) = v else { return .None }
+    let url = u.clone()
+    w.targets.push(clip)
+    let inner: Option<Vec<(nt.svg.Path, u32)>> = .Some([])
+    if clip_named(page, mut styles, mut w, mut ledger, url) is .Some(named) { inner = clip_of(page, mut styles, mut w, mut ledger, named, box, space, step) }
+    w.targets.truncate(w.targets.len() - 1)
+    let .Some(more) = inner else { return .None }
+    for (p, r) in more { out.push((p.clone(), r)) }
+    let verbs: u64 = 0
+    for (p, _) in out { verbs += p.verbs.len() }
+    if verbs > MAX_CLIP_VERBS { .None } else { .Some(out) }
+}
+
+/// What the `clip-path` of something with the box `box` leaves of it.
+priv enum FoundClip {
+    /// All of it.
+    Nothing
+    /// See [[clip_of]].
+    Outlines(Vec<(nt.svg.Path, u32)>)
+    /// To be drawn over it, in its coordinates.
+    Picture(List)
+}
+
+priv fn find_clip(
+    page: SvgPage, mut styles: nt.style.Styles, mut w: SvgWork, mut ledger: nt.base.Ledger, url: str, box: Option<nt.svg.Bounds>, space: SvgSpace
+) -> FoundClip needs { nt.text.Shaper } {
+    if is_outside(url) {
+        let o = match w.take_outside(page, mut ledger, url, page.images.reference_key(url)) {
+            .Missing => { return .Nothing }
+            .Loading => { return .Outlines([(nt.svg.Path.new(), 0)]) }
+            .Here(o) => o
+        }
+        let own = SvgPage { doc: o.doc, names: o.names, states: o.states, view: page.view, images: page.images, in_file: true }
+        let out = find_clip(own, mut o.styles, mut o.w, mut ledger, fragment_of(url), box, space)
+        w.put_outside(move o)
+        return out
+    }
+    let .Some(clip) = clip_named(page, mut styles, mut w, mut ledger, url) else { return .Nothing }
+    if clip_of(page, mut styles, mut w, mut ledger, clip, box, space, nt.svg.IDENTITY) is .Some(paths) { return .Outlines(move paths) }
+    let before = std.mem.replace(mut w.list, List.new())
+    let (drawn, bytes) = (w.drawn, before.view_of().len())
+    w.before += bytes
+    draw_clip(page, mut styles, mut w, mut ledger, clip, box, space)
+    w.before -= bytes
+    w.drawn = drawn
+    .Picture(std.mem.replace(mut w.list, move before))
+}
+
+/// ClipPathClipper::PaintClipPathAsMask: leaves of the innermost layer what a `clipPath` keeps of something with the
+/// box `box`.
+priv fn draw_clip(
+    page: SvgPage, mut styles: nt.style.Styles, mut w: SvgWork, mut ledger: nt.base.Ledger, clip: nt.base.NodeId, box: Option<nt.svg.Bounds>, space: SvgSpace
+) needs { nt.text.Shaper } {
+    w.list.mask_layer(false)
+    draw_clip_content(page, mut styles, mut w, mut ledger, clip, box, space)
+    w.list.restore()
+}
+
+priv fn draw_clip_content(
+    page: SvgPage, mut styles: nt.style.Styles, mut w: SvgWork, mut ledger: nt.base.Ledger, clip: nt.base.NodeId, box: Option<nt.svg.Bounds>, space: SvgSpace
+) needs { nt.text.Shaper } {
+    let own = w.style_anywhere(page, mut styles, mut ledger, clip)
+    let into = way_into_clip(page, styles, own, mut ledger, clip, box, space)
+    if into.is_invertible() {
+        let before = std.mem.replace(mut w.keeps, true)
+        w.list.save()
+        w.list.transform(matrix_from(into))
+        draw_content(page, mut styles, mut w, mut ledger, clip, SvgSpace { to_box: space.to_box.then(into), ..space }, [.None, .None])
+        w.list.restore()
+        w.keeps = before
+    }
+    let .Some(v) = rare_value(styles, own, nt.css.prop.CLIP_PATH) else { return }
+    if v is .Url(u) {
+        let url = u.clone()
+        w.targets.push(clip)
+        if clip_named(page, mut styles, mut w, mut ledger, url) is .Some(named) { draw_clip(page, mut styles, mut w, mut ledger, named, box, space) }
+        w.targets.truncate(w.targets.len() - 1)
+    } else if box is .Some(b) {
+        let shape = v.to_owned()
+        w.list.mask_layer(false)
+        w.list.save()
+        if shape_around(shape, space, b, b) is .Some(o) { cut_out(mut w.list, o, false) } else { ledger.note(.Paint, .Visual, "svg.clip-path", clip) }
+        w.list.fill_rect(EVERYTHING, nt.base.BLACK)
+        w.list.restore()
+        w.list.restore()
+    }
+}
+
+/// LayoutSVGResourceClipper::HitTestClipContent: whether a `clipPath` keeps the point `at` of something with the box
+/// `box`. `scale` is how large a unit is in px.
+priv fn is_kept(
+    page: SvgPage, mut styles: nt.style.Styles, mut w: SvgWork, mut ledger: nt.base.Ledger, clip: nt.base.NodeId, box: Option<nt.svg.Bounds>, space: SvgSpace
+    at: (f64, f64), scale: f64
+) -> bool needs { nt.text.Shaper } {
+    let own = w.style_anywhere(page, mut styles, mut ledger, clip)
+    w.targets.push(clip)
+    let out = passes_clip(page, mut styles, mut w, mut ledger, own, box, space, at, scale)
+    if out {
+        out = false
+        if way_into_clip(page, styles, own, mut ledger, clip, box, space).inverse() is .Some(back) {
+            let p = through(back, at)
+            for one in clip_parts(page, mut styles, mut w, mut ledger, clip, space) {
+                if holds_part(page, mut styles, mut w, mut ledger, one, space, p, scale) {
+                    out = true
+                    break
+                }
+            }
+        }
+    }
+    w.targets.truncate(w.targets.len() - 1)
+    out
+}
+
+priv fn through(m: nt.svg.Affine, at: (f64, f64)) -> (f64, f64) { (m.a * at.0 + m.c * at.1 + m.e, m.b * at.0 + m.d * at.1 + m.f) }
+
+priv fn holds_part(
+    page: SvgPage, mut styles: nt.style.Styles, mut w: SvgWork, mut ledger: nt.base.Ledger, one: ClipPart, space: SvgSpace, at: (f64, f64), scale: f64
+) -> bool needs { nt.text.Shaper } {
+    let .Some(back) = one.step.inverse() else { return false }
+    let (x, y) = through(back, at)
+    let bounds = one.shape.bounds()
+    if kind_of(page.doc.node(one.node).name) == .Text {
+        let t = lay_text(page, mut styles, mut w, mut ledger, one.node, one.id, space)
+        bounds = t.bounds
+        if !t.has_letter_at(x.to_f32() * t.scale, y.to_f32() * t.scale) { return false }
+    } else if !one.shape.covers(x, y, inherited_kw(styles, one.id, nt.css.prop.CLIP_RULE) == nt.css.kw.EVENODD, scale) { return false }
+    if one.outer is .Some((_, id, step)) {
+        let .Some(way) = step.inverse() else { return false }
+        let around = if bounds is .Some(b) { Option<nt.svg.Bounds>.Some(b.seen_through(way.then(one.step))) } else { bounds }
+        if !passes_clip(page, mut styles, mut w, mut ledger, id, around, space, through(way, at), scale) { return false }
+    }
+    !one.is_cut || passes_clip(page, mut styles, mut w, mut ledger, one.id, bounds, space, (x, y), scale)
+}
+
+/// Whether the `clip-path` of the style `id` lets a point through.
+priv fn passes_clip(
+    page: SvgPage, mut styles: nt.style.Styles, mut w: SvgWork, mut ledger: nt.base.Ledger, id: nt.base.StyleId, box: Option<nt.svg.Bounds>, space: SvgSpace
+    at: (f64, f64), scale: f64
+) -> bool needs { nt.text.Shaper } {
+    let .Some(v) = rare_value(styles, id, nt.css.prop.CLIP_PATH) else { return true }
+    let .Url(u) = v else {
+        let b = box ?? nt.svg.Bounds { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 }
+        return if shape_around(v, space, b, b) is .Some(o) { shape_holds(o, at.0, at.1, scale) } else { true }
+    }
+    let url = u.clone()
+    url_keeps(page, mut styles, mut w, mut ledger, url, box, space, at, scale)
+}
+
+/// The same for the `clipPath` that `url` names.
+priv fn url_keeps(
+    page: SvgPage, mut styles: nt.style.Styles, mut w: SvgWork, mut ledger: nt.base.Ledger, url: str, box: Option<nt.svg.Bounds>, space: SvgSpace, at: (f64, f64), scale: f64
+) -> bool needs { nt.text.Shaper } {
+    if is_outside(url) {
+        let o = match w.take_outside(page, mut ledger, url, page.images.reference_key(url)) {
+            .Missing => { return true }
+            .Loading => { return false }
+            .Here(o) => o
+        }
+        let own = SvgPage { doc: o.doc, names: o.names, states: o.states, view: page.view, images: page.images, in_file: true }
+        let out = url_keeps(own, mut o.styles, mut o.w, mut ledger, fragment_of(url), box, space, at, scale)
+        w.put_outside(move o)
+        return out
+    }
+    let .Some(named) = clip_named(page, mut styles, mut w, mut ledger, url) else { return true }
+    is_kept(page, mut styles, mut w, mut ledger, named, box, space, at, scale)
+}
