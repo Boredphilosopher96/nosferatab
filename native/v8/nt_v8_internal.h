@@ -272,6 +272,7 @@ struct nt_v8_rt {
   Watch watch;
   v8::Isolate *iso = nullptr;  // starts with the first operation that needs it
   uint64_t heap_limit = 0;
+  int32_t stops = 0;  // how many scripts were stopped
   nt_v8_host host;
   uint64_t user;
   std::deque<Method> methods;  // stable addresses
@@ -331,6 +332,13 @@ inline v8::Isolate *nt_awake(nt_v8_rt *rt) {
   return rt->iso;
 }
 
+// Scripts may run again after one was stopped. V8 may have thrown away all queued microtasks, which hosts
+// notice by the count.
+inline void nt_go_on(nt_v8_rt *rt) {
+  rt->iso->CancelTerminateExecution();
+  rt->stops = (rt->stops + 1) & 0x3fffffff;
+}
+
 // Entered around everything that is not already inside a host call of the right world.
 struct Enter {
   v8::Isolate::Scope isolate;
@@ -354,7 +362,7 @@ struct Enter {
     if (!rt->watch.stopped) return;
     // All of the script has unwound, so later ones may run.
     rt->watch.stopped = false;
-    rt->iso->CancelTerminateExecution();
+    nt_go_on(rt);
   }
   Enter(const Enter &) = delete;
 

@@ -1382,7 +1382,7 @@ nt_v8_val caught(nt_v8_rt *rt, Local<v8::Context> cx, v8::TryCatch &tc) {
   if (tc.HasTerminated()) {
     fail_with(rt, "execution was terminated");
     // The outermost script has unwound, so later ones may run.
-    if (!rt->frame) rt->iso->CancelTerminateExecution();
+    if (!rt->frame) nt_go_on(rt);
   } else if (tc.HasCaught()) {
     describe_failure(rt, cx, tc.Exception(), tc.Message(), rt->failure);
   } else {
@@ -2421,7 +2421,7 @@ void nt_v8_checkpoint(nt_v8_rt *rt) {
   if (!rt->iso) return;
   Enter e(rt);
   rt->iso->PerformMicrotaskCheckpoint();
-  if (!rt->frame && rt->iso->IsExecutionTerminating()) rt->iso->CancelTerminateExecution();
+  if (!rt->frame && rt->iso->IsExecutionTerminating()) nt_go_on(rt);
 }
 void nt_v8_enqueue(nt_v8_rt *rt, uint32_t world, nt_v8_val function) {
   Enter e(rt);
@@ -2431,7 +2431,7 @@ void nt_v8_enqueue(nt_v8_rt *rt, uint32_t world, nt_v8_val function) {
 }
 int32_t nt_v8_take_uncaught(nt_v8_rt *rt, uint32_t group, nt_v8_uncaught *o) {
   Group *g = group_at(rt, group);
-  if (!g || g->reports.empty()) return 0;
+  if (!g || g->reports.empty()) return -rt->stops;
   Enter e(rt);
   rt->taken = std::move(g->reports.front());
   g->reports.pop_front();
@@ -2590,7 +2590,7 @@ void nt_v8_finish_import(nt_v8_rt *rt, nt_v8_val request, nt_v8_val module) {
     if (v8::Function::New(cx, imported, v8::Array::New(iso, pair, 2)).ToLocal(&good) && v8::Function::New(cx, import_failed, d).ToLocal(&bad))
       (void)done.As<v8::Promise>()->Then(cx, good, bad);
   } else if (tc.HasTerminated()) {
-    if (!rt->frame) iso->CancelTerminateExecution();
+    if (!rt->frame) nt_go_on(rt);
   } else if (tc.HasCaught()) {
     (void)d->Reject(cx, tc.Exception());
   }

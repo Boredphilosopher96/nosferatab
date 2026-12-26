@@ -368,6 +368,11 @@ not run one for a spinner that nobody watches. A recording asks for every frame 
 `requestAnimationFrame`, and the styles last. What starts there has its time 0 there. `show` does the
 same between frames, without callbacks, after each command of an agent.
 
+A frame has a place in line, as in Chromium. It is due at the first beat since the last frame that the asking
+task had not passed when it began. It waits for the jobs that were there before that, and goes before those that
+came later: timers whose time came during a long task, and messages to ports that the task sent. After 100 ms
+without a frame it goes before everything. `order` in `engine/script/loop_tests.blood` shows it case by case.
+
 Moving values enter as one more step of the cascade: `compute` makes the style without them, which the
 cache shares, and then puts them on top, below `!important` for animations and above everything for
 transitions. Both kinds need the style of the element *without* them again and again, which is why the
