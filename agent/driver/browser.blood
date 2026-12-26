@@ -120,6 +120,9 @@ pub struct Browser {
     /// The page that a command may have changed since recordings and live views last looked. They look
     /// on the next turn, so that the answer doesn't wait for the picture.
     priv unshown: Option<u32>
+    /// Sign-ins on their way, at most one per page.
+    priv walks: Vec<Walk>
+    priv last_walk: u64
 }
 
 /// What [[Browser.turn]] did.
@@ -135,7 +138,7 @@ pub enum Turn {
 }
 
 pub fn Browser.new(move options: Options) -> Browser {
-    Browser { options: move options, net: nt.net.SessionRef.open(nt.net.Session.new()), next_owner: 1, tabs: [], next: 0, encoder: nt.capture.Encoder.new(), queue: [], waiting: [], batches: [], last_batch: 0, replies: [], events: [], films: [], casts: [], unshown: .None }
+    Browser { options: move options, net: nt.net.SessionRef.open(nt.net.Session.new()), next_owner: 1, tabs: [], next: 0, encoder: nt.capture.Encoder.new(), queue: [], waiting: [], batches: [], last_batch: 0, replies: [], events: [], films: [], casts: [], unshown: .None, walks: [], last_walk: 0 }
 }
 
 pub fn Browser.submit(mut b: Browser, move e: nt.proto.Envelope) { b.queue.push(move e) }
@@ -328,6 +331,7 @@ priv fn Browser.retry(mut b: Browser, i: u64, now: u64)
                     b.answer(late.e.id, late.batch, .Done, [])
                     continue
                 }
+                if late.e.command is .SignIn { .. } { b.end_walk(late.question) }
                 let why = match late.attempt { .Some(t) => b.obstacle(page, late.e.command, t.stuck()), .None => failure("timeout", "the page did not get there in time", "wait longer, or see its logs for what it is doing") }
                 b.answer(late.e.id, late.batch, .Failed { failure: why }, [])
             }
@@ -383,6 +387,7 @@ priv fn Browser.turn_tab(mut b: Browser, i: u64) -> Turn
         limit = .Some(std.num.min(limit ?? w.limit, w.limit))
         advancing = advancing || w.e.command is .Advance { .. }
     }
+    if b.walk_due(page) is .Some(due) { limit = .Some(std.num.min(limit ?? due, due)) }
     let (awaited, online) = h.page.with({ mut p => (p.awaited() > 0, p.is_online()) }) ?? (false, false)
     if b.tabs[i].loading.is_some() || awaited || online && (until.is_none() || !time.stepped) {
         if limit is .Some(l) && time.now >= l {
@@ -399,6 +404,7 @@ priv fn Browser.turn_tab(mut b: Browser, i: u64) -> Turn
     if limit is .Some(l) {
         // Nothing will change any more, or time is up.
         if time.now >= l || (until.is_none() && !advancing) {
+            b.rest_walk(page, time.now)
             b.retry(i, l)
             return .Ran
         }
@@ -495,6 +501,10 @@ priv fn execute(mut b: Browser, page: u32, command: nt.proto.Command, mut blob: 
             let question = b.start_evaluate(i, source)
             // Most values are there at once.
             return b.evaluated(i, question)?
+        }
+        .SignIn { secret, timeout_ms } => {
+            let key = b.start_walk(b.tab(page)?, secret)?
+            return b.walk(b.tab(page)?, key, timeout_ms)?
         }
         .Navigate { url, .. } => {
             let i = b.tab(page)?
@@ -626,12 +636,13 @@ priv fn button_number(b: Option<nt.proto.MouseButton>) -> i32 {
 
 /// Tries a waiting command again.
 priv fn resume(mut b: Browser, page: u32, command: nt.proto.Command, since: u64, question: u64) -> Step
-    needs { std.sys.Clock, nt.script.Js, nt.text.Shaper } fails { nt.proto.Failure }
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, nt.script.Js, nt.text.Shaper } fails { nt.proto.Failure }
 {
     let i = b.tab(page)?
     let h = b.tabs[i].host
     match command {
         .Evaluate { .. } => b.evaluated(i, question)?
+        .SignIn { timeout_ms, .. } => b.walk(i, question, timeout_ms)?
         .Wait { until, timeout_ms } => {
             if until != .Stable && nt.script.has_reached(h, if until == .Load { .Load } else { .Idle }) { .Done { answer: .Done } } else { .Later { within_ms: timeout_ms } }
         }
@@ -710,6 +721,7 @@ priv fn Browser.close_tab(mut b: Browser, i: u64)
     b.options.hosts.release(host.group)
     b.tabs.retain({ t => t.id != page })
     b.casts.retain({ c => c.page != page })
+    b.walks.retain({ w => w.page != page })
     // A batch goes on after its step, so it has to hear that the step is over.
     for w in move std.mem.take(mut b.waiting) {
         if w.e.page != page {
@@ -741,7 +753,7 @@ priv fn Browser.new_page(b: Browser, view: nt.layout.Viewport, owner: u32) -> nt
 
 /// Loads the document that a page asked for itself, by a link or a script. Answers whether one is on
 /// its way.
-priv fn Browser.follow_page(mut b: Browser, page: u32) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, nt.script.Js } {
+fn Browser.follow_page(mut b: Browser, page: u32) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, nt.script.Js } {
     let i = (try b.tab(page)).ok() ?? b.tabs.len()
     if i == b.tabs.len() { return false }
     let .Some(to) = nt.script.take_navigation(b.tabs[i].host) else { return false }

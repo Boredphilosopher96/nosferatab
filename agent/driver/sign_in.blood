@@ -1,0 +1,454 @@
+/// Signing in with a stored secret. The walk looks at the page after each of its turns, fills what is
+/// asked, sends it, and judges only once the page has come to rest. docs/sign-ins.md says why.
+namespace nt.driver
+
+/// How long nothing must happen before the page counts as done with what was sent, in page time.
+priv const REST_NS: u64 = 500_000_000
+/// A page that never rests, such as one with a moving background, is judged this long after the last step.
+priv const RESTLESS_NS: u64 = 5_000_000_000
+/// How often a page may replace a field while it is being filled.
+priv const MAX_TRIES: u32 = 5
+/// Bytes of the page's outline and of its complaint in an answer.
+priv const MAX_PAGE_SHOWN: u64 = 2000
+priv const MAX_COMPLAINT: u64 = 200
+
+/// One sign-in on its way.
+priv struct Walk {
+    key: u64
+    page: u32
+    known: nt.vault.Known
+    sent_user: bool
+    sent_password: bool
+    sent_code: bool
+    /// The field whose form is to be sent, once its button can be used.
+    to_send: Option<nt.base.NodeRef>
+    tries: u32
+    /// The document and its version at the last look.
+    seen: (u32, u64)
+    /// Page time at which the page counts as resting, unless something happens before.
+    due: u64
+    /// Page time of the last step.
+    began: u64
+}
+
+/// The fields that a sign-in page shows.
+struct Asked {
+    user: nt.base.NodeRef
+    password: nt.base.NodeRef
+    /// One field for a one-time code, or one for each digit.
+    code: Vec<nt.base.NodeRef>
+    /// The page wants to change a password or to make an account.
+    new_password: bool
+}
+
+priv fn is_there(r: nt.base.NodeRef) -> bool { !r.node.is_none() }
+priv fn nowhere() -> nt.base.NodeRef { nt.base.NodeRef { node: nt.base.NodeId.none(), generation: 0 } }
+
+fn Browser.start_walk(mut b: Browser, i: u64, secret: view str) -> u64 needs { std.sys.Clock, nt.net.Fetcher } fails { nt.proto.Failure } {
+    let page = b.tabs[i].id
+    if b.walks.any({ w => w.page == page }) { fail failure("busy", "this page is signing in already", "") }
+    let .Granted { known, .. } = b.ask_keeper(.List)? else { fail failure("internal", "the keeper answered another question", "") }
+    let origin = b.tabs[i].host.page.with({ mut p => p.url.origin() }) ?? ""
+    let mine: Option<nt.vault.Known> = .None
+    let fitting: u64 = 0
+    let names: Vec<str> = []
+    for k in known {
+        names.push(k.name.clone())
+        if !secret.is_empty() {
+            if k.name == secret { mine = .Some(k.clone()) }
+        } else if known.len() == 1 || k.origins.any({ o => o == origin }) {
+            mine = .Some(k.clone())
+            fitting += 1
+        }
+    }
+    let list = std.text.join(names, ", ")
+    if fitting > 1 { fail failure("which_secret", "more than one secret fits $origin: $list", "name one") }
+    let .Some(found) = move mine else {
+        fail failure("unknown_secret", if secret.is_empty() { "no secret belongs to $origin" } else { "no secret named $secret was granted" }, "granted are: $list")
+    }
+    b.last_walk += 1
+    let now = b.page_time(page)
+    b.walks.push(Walk { key: b.last_walk, page, known: move found, sent_user: false, sent_password: false, sent_code: false, to_send: .None, tries: 0, seen: (0, 0), due: now + REST_NS, began: now })
+    b.last_walk
+}
+
+fn Browser.end_walk(mut b: Browser, key: u64) { b.walks.retain({ w => w.key != key }) }
+
+/// The next time in page time that a walk on this page wants to look again.
+fn Browser.walk_due(b: Browser, page: u32) -> Option<u64> {
+    for w in b.walks { if w.page == page { return .Some(w.due) } }
+    .None
+}
+
+/// Nothing can happen on this page any more by itself.
+fn Browser.rest_walk(mut b: Browser, page: u32, now: u64) { for k in 0..b.walks.len() { if b.walks[k].page == page { b.walks[k].due = now } } }
+
+fn Browser.walk(mut b: Browser, i: u64, key: u64, within_ms: u32) -> Step
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, nt.script.Js, nt.text.Shaper } fails { nt.proto.Failure }
+{
+    let k = b.walks.len()
+    for n in 0..b.walks.len() { if b.walks[n].key == key { k = n } }
+    if k == b.walks.len() { fail failure("internal", "the sign-in was forgotten", "") }
+    let done: Result<Option<nt.proto.Answer>, nt.proto.Failure> = try b.walk_step(i, k)
+    match move done {
+        .Ok(.None) => {
+            // Looking again at once would find the same.
+            let now = b.page_time(b.walks[k].page)
+            if b.walks[k].due <= now { b.walks[k].due = now + REST_NS }
+            .Asked { question: key, within_ms }
+        }
+        .Ok(.Some(answer)) => {
+            b.end_walk(key)
+            .Done { answer }
+        }
+        .Err(f) => {
+            b.end_walk(key)
+            fail f
+        }
+    }
+}
+
+/// One look at the page, and what follows from it.
+priv fn Browser.walk_step(mut b: Browser, i: u64, k: u64) -> Option<nt.proto.Answer>
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, nt.script.Js, nt.text.Shaper } fails { nt.proto.Failure }
+{
+    let h = b.tabs[i].host
+    let page = b.tabs[i].id
+    let now = b.page_time(page)
+    if !b.tabs[i].error.is_empty() { fail failure("load_failed", b.tabs[i].error.clone(), "") }
+    let (origin, version, awaited) = h.page.with({ mut p => (p.url.origin(), p.doc.version(), p.awaited() > 0) }) ?? ("", 0, false)
+    let seen = (b.tabs[i].document, version)
+    let is_loading = b.tabs[i].loading.is_some() || !nt.script.has_reached(h, .Load)
+    if is_loading || awaited || seen != b.walks[k].seen {
+        b.walks[k].seen = seen
+        b.walks[k].due = now + REST_NS
+    }
+    if is_loading { return .None }
+    let rests = !awaited && (now >= b.walks[k].due || now >= b.walks[k].began + RESTLESS_NS)
+    let has_sent = b.walks[k].sent_user || b.walks[k].sent_password || b.walks[k].sent_code
+    let name = b.walks[k].known.name.clone()
+    if !b.walks[k].known.origins.any({ o => o == origin }) {
+        if !rests { return .None }
+        if has_sent { return h.page.with({ mut p => signed_in(p, false, "") }) }
+        fail failure("wrong_origin", "$name belongs to ${std.text.join(b.walks[k].known.origins, " and ")}, and this page is $origin", "if this page has a link or button to sign in, use that first; if it shows that you are signed in, there is nothing to do")
+    }
+    if b.walks[k].to_send is .Some(field) {
+        if !send_form(h, field, rests)? { return .None }
+        b.walks[k].to_send = .None
+        b.walks[k].due = now + REST_NS
+        let _ = b.follow_page(page)
+        return .None
+    }
+    let .Some(f) = h.page.with({ mut p => asked_by(mut p) }) else { return .None }
+    if f.new_password {
+        if !rests { return .None }
+        fail failure("not_a_sign_in", "the page asks for a new password", "fill it yourself, with a password that is made up")
+    }
+    let ask_password = is_there(f.password) && !b.walks[k].sent_password
+    // A page can show the code's field from the start, beside the password.
+    let ask_code = !f.code.is_empty() && !b.walks[k].sent_code && (ask_password || !is_there(f.password))
+    let ask_user = is_there(f.user) && (ask_password || !is_there(f.password) && f.code.is_empty() && !b.walks[k].sent_user)
+    if ask_code && !b.walks[k].known.has_code && !ask_password {
+        if !rests { return .None }
+        fail failure("needs_code", "the page asks for a one-time code, and $name has no key for those", "ask the person for the code and fill it, or let them store the key with: nosferatab vault add")
+    }
+    if ask_password || ask_code || ask_user {
+        let last = nowhere()
+        let filled = true
+        if ask_user && !b.walks[k].known.user.is_empty() {
+            filled = b.put(h, f.user, name, .User, b.walks[k].known.user)?
+            last = f.user
+        }
+        if filled && ask_password {
+            filled = b.put(h, f.password, name, .Password, "")?
+            last = f.password
+        }
+        if filled && ask_code && b.walks[k].known.has_code {
+            filled = b.put_code(h, f.code, name)?
+            last = f.code[f.code.len() - 1]
+        }
+        b.walks[k].tries += 1
+        if !is_there(last) { fail failure("no_user", "the page asks for a user name, and $name has none", "") }
+        if !filled {
+            if b.walks[k].tries >= MAX_TRIES { fail failure("moving", "the page replaces its fields while they are filled", "") }
+            return .None
+        }
+        b.walks[k].tries = 0
+        b.walks[k].began = now
+        b.walks[k].due = now + REST_NS
+        b.walks[k].sent_user = b.walks[k].sent_user || ask_user
+        b.walks[k].sent_password = b.walks[k].sent_password || ask_password
+        b.walks[k].sent_code = b.walks[k].sent_code || ask_code && b.walks[k].known.has_code
+        // Many pages send a code themselves with its last digit.
+        let went = b.follow_page(page) || ask_code && h.page.with({ mut p => p.awaited() > 0 }) == .Some(true)
+        if !went && !send_form(h, last, false)? { b.walks[k].to_send = .Some(last) }
+        let _ = b.follow_page(page)
+        return .None
+    }
+    if !rests { return .None }
+    let again = if is_there(f.password) { f.password } else if !f.code.is_empty() { f.code[0] } else { f.user }
+    if !is_there(again) {
+        if !has_sent { fail failure("no_form", "the page shows no field for a user name or a password", "look at its outline; perhaps a button opens the form") }
+        let shown = found(h.page.with({ mut p => try outline(mut p, .None) }))?
+        return h.page.with({ mut p => signed_in(p, true, if shown is .Outline { text } { text } else { "" }) })
+    }
+    if b.ask_keeper(.List)? is .Granted { blocked: .Some(why), .. } { fail failure(why.code, why.message.clone(), why.hint) }
+    let what = if is_there(f.password) { "password" } else if !f.code.is_empty() { "one-time code" } else { "user name" }
+    let words = h.page.with({ mut p => complaint(p, again) }) ?? ""
+    fail failure("refused", if words.is_empty() { "the page asks for the $what again" } else { "the page asks for the $what again and says: $words" }, "don't repeat it: more wrong tries can lock the account. Tell the person")
+}
+
+priv fn signed_in(p: nt.page.Page, stays: bool, shown: view str) -> nt.proto.Answer {
+    .SignedIn { url: p.url.href(), title: nt.inspect.title(p), stays, shown: shortened(shown, MAX_PAGE_SHOWN) }
+}
+
+priv fn shortened(s: view str, most: u64) -> str {
+    if s.len() <= most { return s.to_owned() }
+    "${s[0..std.text.floor_char_boundary(s, most)]}…"
+}
+
+/// Puts a part of the secret into a field. False when the page took the field away.
+priv fn Browser.put(b: Browser, h: nt.script.Host, field: nt.base.NodeRef, secret: view str, part: nt.proto.SecretPart, user: view str) -> bool
+    needs { std.sys.Clock, nt.net.Fetcher, nt.script.Js, nt.text.Shaper } fails { nt.proto.Failure }
+{
+    let (origin, room, value) = h.page.with() { mut p =>
+        let value = match p.connected(field) { .Some(n) => p.value_of(n), .None => "" }
+        (p.url.origin(), p.room_in(field), value)
+    } ?? ("", 0, "")
+    // Such a field is often read only.
+    if part == .User && value == user {
+        nt.script.focus_from_script(h, field)
+        return true
+    }
+    let text = b.issue(secret, part, origin, room)?
+    write_in(h, field, text)
+}
+
+priv fn write_in(h: nt.script.Host, field: nt.base.NodeRef, move text: str) -> bool needs { nt.script.Js, nt.text.Shaper } {
+    let t = nt.script.Attempt.new()
+    t.step(h, .Fill { text: move text }, 0, field) is .Some(.Ok(_))
+}
+
+priv fn Browser.put_code(b: Browser, h: nt.script.Host, fields: [nt.base.NodeRef], secret: view str) -> bool
+    needs { std.sys.Clock, nt.net.Fetcher, nt.script.Js, nt.text.Shaper } fails { nt.proto.Failure }
+{
+    if fields.len() == 1 { return b.put(h, fields[0], secret, .Code, "")? }
+    let origin = h.page.with({ mut p => p.url.origin() }) ?? ""
+    let code = b.issue(secret, .Code, origin, fields.len())?
+    if code.len() != fields.len() { fail failure("no_code", "the page wants ${fields.len()} digits, and the code has ${code.len()}", "") }
+    for i in 0..fields.len() {
+        // The page may send the code with its last digit and take the fields away.
+        if !write_in(h, fields[i], code[i..i + 1].clone()) { return i + 1 == fields.len() }
+    }
+    true
+}
+
+/// Sends the form of a field as Enter does. Without a form it looks for a button. False when the button
+/// can't be used yet, which with `at_last` is a failure.
+priv fn send_form(h: nt.script.Host, field: nt.base.NodeRef, at_last: bool) -> bool needs { nt.script.Js, nt.text.Shaper } fails { nt.proto.Failure } {
+    let (is_there, in_form, button, off) = h.page.with() { mut p =>
+        p.bring_to(.Paint)
+        match p.connected(field) {
+            .None => (false, false, nowhere(), false)
+            .Some(n) => {
+                let form = p.form_of(n)
+                let b = if form.is_none() { button_by(p, n) } else { p.default_button(form) }
+                let off = !b.is_none() && (p.is_in_disabled(b) || attribute(p, b, "aria-disabled") == "true")
+                (true, !form.is_none(), if b.is_none() { nowhere() } else { p.doc.handle(b) }, off)
+            }
+        }
+    } ?? (false, false, nowhere(), false)
+    // Whatever took the field away has sent it.
+    if !is_there { return true }
+    if off {
+        if at_last { fail failure("disabled", "the button that sends the form stays disabled", "see what else the page asks for") }
+        return false
+    }
+    if !in_form && !button.node.is_none() {
+        let t = nt.script.Attempt.new()
+        if t.step(h, .Click { button: 0, count: 1 }, 0, button) is .Some(.Ok(_)) { return true }
+        if !at_last { return false }
+    }
+    nt.script.focus_from_script(h, field)
+    let _ = nt.script.press_keys(h, "Enter")
+    true
+}
+
+/// The button that goes with a field that is in no form: in the smallest element around both, the one
+/// whose words say that it goes on, or the only one.
+priv fn button_by(p: nt.page.Page, field: nt.base.NodeId) -> nt.base.NodeId {
+    let up = p.doc.parent_or_host(field)
+    while !up.is_none() {
+        let only = nt.base.NodeId.none()
+        let count: u32 = 0
+        let at = p.doc.next_in(up, up)
+        while !at.is_none() {
+            if p.is_html(at, nt.base.names.BUTTON) || p.is_submit_button(at) || attribute(p, at, "role") == "button" {
+                if p.is_visible(at) {
+                    let words = "${text_in(p, at)} ${attribute(p, at, "value")} ${attribute(p, at, "aria-label")}".lower()
+                    if has_any(words, ["sign in", "log in", "login", "signin", "next", "continue", "submit", "verify", "confirm"]) { return at }
+                    only = at
+                    count += 1
+                }
+            }
+            at = p.doc.next_in(at, up)
+        }
+        if count == 1 { return only }
+        if count > 1 { break }
+        up = p.doc.parent_or_host(up)
+    }
+    nt.base.NodeId.none()
+}
+
+priv enum Kind { Other, User, Password, NewPassword, Code }
+
+/// Finds the fields as password managers do: by `autocomplete`, then by type, then by names.
+fn asked_by(mut p: nt.page.Page) -> Asked needs { nt.text.Shaper } {
+    p.bring_to(.Paint)
+    let out = Asked { user: nowhere(), password: nowhere(), code: [], new_password: false }
+    let fields: Vec<nt.base.NodeId> = []
+    for root in trees(p) {
+        let at = p.doc.next_in(root, root)
+        while !at.is_none() {
+            if p.is_html(at, nt.base.names.INPUT) && p.is_text_field(at) && is_shown(p, at) { fields.push(at) }
+            at = p.doc.next_in(at, root)
+        }
+    }
+    let digits = [n for n in fields if p.input_type(n) != "search" && attribute(p, n, "maxlength") == "1"]
+    let has_digits = digits.len() >= 4 && digits.len() <= 8
+    if has_digits { for n in digits { out.code.push(p.doc.handle(n)) } }
+    let (passwords, fresh) = (0u32, false)
+    let users: Vec<nt.base.NodeId> = []
+    for n in fields {
+        if has_digits && digits.contains(n) { continue }
+        match kind_of(p, n) {
+            .Password => {
+                passwords += 1
+                if !is_there(out.password) { out.password = p.doc.handle(n) }
+            }
+            .NewPassword => { fresh = true }
+            .Code => { if out.code.is_empty() { out.code.push(p.doc.handle(n)) } }
+            .User => users.push(n)
+            .Other => {}
+        }
+    }
+    out.new_password = passwords > 1 || fresh && passwords == 0
+    if !is_there(out.password) {
+        if !users.is_empty() { out.user = p.doc.handle(users[0]) }
+        return out
+    }
+    // Another form of the page may have a field for an address too.
+    let form = p.form_of(out.password.node)
+    let before = nt.base.NodeId.none()
+    for n in fields {
+        if n == out.password.node { break }
+        if p.form_of(n) == form && p.input_type(n) != "search" { before = n }
+    }
+    for n in users { if p.form_of(n) == form { before = n } }
+    if !before.is_none() { out.user = p.doc.handle(before) }
+    out
+}
+
+/// The document and all shadow trees.
+priv fn trees(p: nt.page.Page) -> Vec<nt.base.NodeId> {
+    let out: Vec<nt.base.NodeId> = [nt.dom.ROOT]
+    for i in 1..p.doc.bound() {
+        let n = nt.base.NodeId { raw: i.to_u32() }
+        if p.doc.kind(n) == .Element && p.doc.node(n).flags & nt.dom.CONNECTED != 0 && !p.doc.shadow(n).is_none() { out.push(p.doc.shadow(n)) }
+    }
+    out
+}
+
+/// Whether a person sees the field and can use it. Pages keep the fields of later steps in the document,
+/// out of sight, and set traps for programs that fill everything.
+priv fn is_shown(p: nt.page.Page, n: nt.base.NodeId) -> bool {
+    if !p.is_visible(n) || p.is_in_disabled(n) { return false }
+    let .Some(r) = p.border_box(n) else { return false }
+    if r.w < 2.0 || r.h < 2.0 || r.x + r.w <= 0.0 || r.y + r.h <= 0.0 { return false }
+    let at = n
+    while !at.is_none() {
+        if p.doc.kind(at) == .Element && attribute(p, at, "aria-hidden") == "true" { return false }
+        at = p.doc.parent_or_host(at)
+    }
+    true
+}
+
+priv fn kind_of(p: nt.page.Page, n: nt.base.NodeId) -> Kind {
+    let kind = p.input_type(n)
+    if kind == "search" || kind == "url" { return .Other }
+    for token in std.text.split_whitespace(attribute(p, n, "autocomplete").lower()) {
+        match token {
+            "one-time-code" => { return .Code }
+            "current-password" => { return .Password }
+            "new-password" => { return .NewPassword }
+            "username" => { return .User }
+            "email" if kind != "password" => { return .User }
+            _ => {}
+        }
+    }
+    let words = words_of(p, n)
+    if has_any(words, ["otp", "mfa", "2fa", "one-time", "onetime", "one time", "authenticator"]) { return .Code }
+    if kind == "password" { return .Password }
+    if has_any(words, ["passcode", "verification", "security code", "securitycode", "authentication code", "6-digit", "6 digit"]) { return .Code }
+    if kind == "email" || kind != "number" && has_any(words, ["user", "email", "e-mail", "login", "signin", "identifier", "account"]) { return .User }
+    .Other
+}
+
+priv fn has_any(words: view str, all: [str]) -> bool { all.any({ w => words.contains(w) }) }
+
+/// Everything that names a field, in lowercase.
+priv fn words_of(p: nt.page.Page, n: nt.base.NodeId) -> str {
+    let out = ""
+    for a in ["name", "id", "aria-label", "placeholder"] { out.push("${attribute(p, n, a)} ") }
+    let at = nt.dom.ROOT
+    while !at.is_none() {
+        if p.is_html(at, nt.base.names.LABEL) && p.labeled_control(at) == n { out.push(text_in(p, at)) }
+        at = p.doc.next_in(at, nt.dom.ROOT)
+    }
+    out.lower()
+}
+
+priv fn attribute(p: nt.page.Page, n: nt.base.NodeId, name: view str) -> str {
+    let .Some(atom) = p.names.find(name) else { return "" }
+    if p.doc.kind(n) != .Element { return "" }
+    (p.doc.attr(n, atom) ?? "").to_owned()
+}
+
+/// The text in an element, with single spaces.
+priv fn text_in(p: nt.page.Page, n: nt.base.NodeId) -> str {
+    let out = ""
+    let at = p.doc.next_in(n, n)
+    while !at.is_none() && out.len() < MAX_PAGE_SHOWN {
+        if p.doc.kind(at) == .Text && !p.is_html(p.doc.node(at).parent, nt.base.names.STYLE) && !p.is_html(p.doc.node(at).parent, nt.base.names.SCRIPT) { out.push("${p.doc.text(at)} ") }
+        at = p.doc.next_in(at, n)
+    }
+    std.text.join(std.text.split_whitespace(out), " ")
+}
+
+/// What the page says about a refused field, or nothing.
+priv fn complaint(p: nt.page.Page, field: nt.base.NodeRef) -> str {
+    let weak = ""
+    for root in trees(p) {
+        let at = p.doc.next_in(root, root)
+        while !at.is_none() {
+            if p.doc.kind(at) == .Element && p.is_visible(at) {
+                let strong = attribute(p, at, "role") == "alert" || attribute(p, at, "aria-live") == "assertive"
+                if strong || weak.is_empty() && has_any(attribute(p, at, "class").lower(), ["error", "alert", "invalid"]) {
+                    let text = shortened(text_in(p, at), MAX_COMPLAINT)
+                    if strong && !text.is_empty() { return text }
+                    weak = move text
+                }
+            }
+            at = p.doc.next_in(at, root)
+        }
+    }
+    if weak.is_empty() {
+        if p.connected(field) is .Some(n) {
+            for id in std.text.split_whitespace(attribute(p, n, "aria-describedby")) {
+                let by = p.by_id(id)
+                if !by.is_none() && weak.is_empty() { weak = shortened(text_in(p, by), MAX_COMPLAINT) }
+            }
+        }
+    }
+    weak
+}
