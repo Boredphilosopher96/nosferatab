@@ -1604,7 +1604,34 @@ void draw_plane_at(SkCanvas &canvas, const uint8_t *p, size_t n, const uint8_t *
 }
 
 
-bool draw_sheet(SkCanvas &canvas, const uint8_t *list, size_t words, SkRect bounds, int64_t x, int64_t y, float scale);
+bool draw_sheet(SkCanvas &canvas, const uint8_t *list, size_t words, SkRect bounds, int64_t x, int64_t y, float scale, SkIRect area);
+
+// A canvas as large as the frame, of which only the part in `out` has memory: for clips, which Skia rounds
+// differently when the edge of the canvas cuts them. Whatever draws here has to clip to that part last.
+class Framed {
+ public:
+  Framed(const SkPixmap &out, SkIRect part, const SkSurfaceProps &props) {
+    if (!drawing_frame.contains(part) || drawing_frame == part) return;
+    SkIPoint from = part.topLeft() - drawing_frame.topLeft();
+    size_t stride = std::max(out.rowBytes(), size_t(drawing_frame.width()) * 4);
+    if (stride != out.rowBytes() && part.height() > 1) return;
+    uintptr_t corner = reinterpret_cast<uintptr_t>(out.writable_addr()) - size_t(from.y()) * stride - size_t(from.x()) * 4;
+    canvas_ = SkCanvas::MakeRasterDirect(out.info().makeDimensions(drawing_frame.size()), reinterpret_cast<void *>(corner), stride, &props);
+  }
+  // Follows what the other canvas does to its matrix and clip.
+  void follow(uint32_t op, const uint8_t *p, size_t n) {
+    if (!canvas_) return;
+    if (opens(op) && op != kSave) layers_.push_back(canvas_->getSaveCount());
+    if (is_state(op)) draw(*canvas_, op, p, n);
+    else if (opens(op)) canvas_->save();
+    if (op == kRestore && !layers_.empty() && layers_.back() == canvas_->getSaveCount()) layers_.pop_back();
+  }
+  SkCanvas *get() { return layers_.empty() ? canvas_.get() : nullptr; }
+
+ private:
+  std::unique_ptr<SkCanvas> canvas_;
+  std::vector<int> layers_;
+};
 
 // Draws a list with the page's px `x`, `y` in the corner of `out`. With `kept`, only the operations that
 // start at these words. What stands before `from` is drawn there already, and then the rest is the
@@ -1625,6 +1652,12 @@ bool draw_part(const uint8_t *list, size_t words, const SkPixmap &out, int64_t x
   auto leave = [&](bool ok) { drawing_corner = around; return ok; };
   canvas->translate(SkScalar(-x), SkScalar(-y));
   canvas->concat(to);
+  SkIRect area = SkIRect::MakeXYWH(int32_t(x), int32_t(y), out.width(), out.height());
+  std::optional<Framed> framed;
+  if (composes) {
+    framed.emplace(out, area, props);
+    if (SkCanvas *whole = framed->get()) whole->translate(SkScalar(-drawing_frame.x()), SkScalar(-drawing_frame.y())), whole->concat(to);
+  }
   Cull cull(*canvas);
   constexpr size_t kNone = SIZE_MAX;
   // Operations are counted in `kept`, or without it by the words where they start.
@@ -1662,8 +1695,8 @@ bool draw_part(const uint8_t *list, size_t words, const SkPixmap &out, int64_t x
     if (cull.skips(op, p, head >> 8)) continue;
     uint32_t before = std::exchange(last, op);
     if (composes && at < from) {
-      if (is_state(op)) draw(*canvas, op, p, head >> 8);
-      else if (opens(op)) canvas->save();
+      uint32_t only = opens(op) ? uint32_t(kSave) : op;
+      if (is_state(only)) draw(*canvas, only, p, head >> 8), framed->follow(only, p, head >> 8);
       continue;
     }
     if (composes && op == kSheet) {
@@ -1674,7 +1707,9 @@ bool draw_part(const uint8_t *list, size_t words, const SkPixmap &out, int64_t x
         if (inner == kRestore && !--depth) break;
       }
       end = std::min(end, words);
-      if (!draw_sheet(*canvas, list + after(i) * 4, end - after(i), rect_at(p, 0), x, y, to.getScaleX())) return leave(false);
+      SkCanvas *whole = framed->get();
+      SkIPoint corner = whole ? drawing_frame.topLeft() : area.topLeft();
+      if (!draw_sheet(whole ? *whole : *canvas, list + after(i) * 4, end - after(i), rect_at(p, 0), corner.x(), corner.y(), to.getScaleX(), area)) return leave(false);
       i = end;
       if (i == words) break;
       continue;
@@ -1698,6 +1733,7 @@ bool draw_part(const uint8_t *list, size_t words, const SkPixmap &out, int64_t x
       draw_shape(*canvas, p, head >> 8, known);
     } else {
       draw(*canvas, op, p, head >> 8);
+      if (framed) framed->follow(op, p, head >> 8);
     }
   }
   canvas->restoreToCount(1);
@@ -1807,8 +1843,6 @@ bool draw_tiles(const uint8_t *list, size_t words, const nt_sk_tile &t, const nt
   });
 }
 
-// Puts a sheet on a canvas that has the page's px `x`, `y` in its corner. Its tiles start at its own
-// corner and are clear at first. Their size is that of `raster_tile` in engine/paint/page.blood.
 // What glyphs show outside of the box of their text belongs to a sheet too, as in InkOverflow in Blink. Only those
 // near its edges are measured.
 SkRect with_letters(const uint8_t *list, size_t words, SkRect bounds) {
@@ -1838,19 +1872,22 @@ SkRect with_letters(const uint8_t *list, size_t words, SkRect bounds) {
   return all == bounds ? bounds : SkRect::Make(all.roundOut());
 }
 
-bool draw_sheet(SkCanvas &canvas, const uint8_t *list, size_t words, SkRect bounds, int64_t x, int64_t y, float scale) {
+// Puts a sheet on a canvas that has the page's px `x`, `y` in its corner, within `area` of the page. Its tiles start
+// at its own corner and are clear at first. Their size is that of `raster_tile` in engine/paint/page.blood.
+bool draw_sheet(SkCanvas &canvas, const uint8_t *list, size_t words, SkRect bounds, int64_t x, int64_t y, float scale, SkIRect area) {
   auto px = [](double v) { return int64_t(std::clamp(v, -double(1 << 30), double(1 << 30))); };
   bounds = with_letters(list, words, bounds);
   int64_t left = px(std::floor(double(bounds.fLeft) * scale)), top = px(std::floor(double(bounds.fTop) * scale));
   int64_t w = px(std::ceil(double(bounds.fRight) * scale)) - left, h = px(std::ceil(double(bounds.fBottom) * scale)) - top;
+  SkAutoCanvasRestore restore(&canvas, true);
+  canvas.resetMatrix();
+  canvas.clipIRect(area.makeOffset(int32_t(-x), int32_t(-y)));
   SkIRect shown = canvas.getDeviceClipBounds();
   int64_t l = std::max<int64_t>(shown.fLeft + x - left, 0), r = std::min<int64_t>(shown.fRight + x - left, w);
   int64_t t = std::max<int64_t>(shown.fTop + y - top, 0), b = std::min<int64_t>(shown.fBottom + y - top, h);
   if (l >= r || t >= b) return true;
   bool small = w < 512 && h < 512;
   Tiling across{small || h < 256 ? 512 : 256, w}, down{small || w < 256 ? 512 : 256, h};
-  SkAutoCanvasRestore restore(&canvas, true);
-  canvas.resetMatrix();
   return each_tile(list, words, across, down, SkIRect::MakeLTRB(int32_t(l), int32_t(t), int32_t(r), int32_t(b)), left, top, scale, [&](const SkPixmap &part, int64_t tx, int64_t ty, SkIRect r) {
     SkRect to = SkRect::Make(r).makeOffset(float(left - x), float(top - y));
     canvas.drawImageRect(SkImages::RasterFromPixmap(part, nullptr, nullptr), SkRect::Make(r).makeOffset(float(-tx), float(-ty)), to, SkSamplingOptions(), nullptr, SkCanvas::kStrict_SrcRectConstraint);
