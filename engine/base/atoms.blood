@@ -4,48 +4,110 @@ namespace nt.base
 /// An interned string of one page. `0` is the empty name. Ids below `nt.base.names.NAME_COUNT` are the
 /// same in every page, so code can compare with `nt.base.names.DIV`.
 @derive(Copy, Eq, Ord, Hash, Show)
+@repr(transparent)
 pub struct Atom { pub raw: u32 }
 
 pub fn Atom.none() -> Atom { Atom { raw: 0 } }
 @inline pub fn Atom.is_none(a: Atom) -> bool { a.raw == 0 }
 
-/// The names of one page. Names come from page content, so the index is keyed.
+/// The names of one page. The ones that every page knows are in the program and cost a page nothing.
+/// The others come from page content, so their index is keyed.
 pub struct Atoms {
+    /// Atom `NAME_COUNT + i` is the name at place `i`.
     priv index: std.SecureMap<str, u32>
+    /// Names met lately, by a cheap hash of their text. An entry only says where to look first, so a
+    /// page that finds names with the same hash gains nothing.
+    priv recent: Vec<u32>
     priv key: std.crypto.SipKey
 }
 
-pub fn Atoms.new(key: std.crypto.SipKey) -> Atoms {
-    let index: std.SecureMap<str, u32> = std.SecureMap.with_key_and_capacity(key, nt.base.names.NAME_COUNT * 2)
-    for i in 0..nt.base.names.NAME_COUNT {
-        index.insert(nt.base.names.ALL_NAMES[i].clone(), i.to_u32())
+/// Of the names that every page knows.
+priv const LONGEST: u64 = 48
+/// Where to look for a known name, by its hash and then the places after that. 0 is an empty place.
+/// These names are fixed, so nobody can make them collide.
+priv const PLACES: [u16; 4096] = places()
+
+priv fn places() -> [u16; 4096] {
+    let t: [u16; 4096] = [0u16; 4096]
+    for i in 1..nt.base.names.NAME_COUNT {
+        let name: [u8] = nt.base.names.ALL_NAMES[i]
+        assert name.len() <= LONGEST
+        let at = place_of(name)
+        while t[at] != 0 { at = (at + 1) & 4095 }
+        t[at] = i.to_u16()
     }
-    Atoms { index: move index, key }
+    t
 }
+
+/// FNV-1a.
+@overflow(wrap)
+priv fn place_of(name: [u8]) -> u64 {
+    let h: u32 = 0x811c_9dc5
+    for b in name { h = (h ^ b.to_u32()) * 0x0100_0193 }
+    ((h ^ h >> 15) & 4095).to_u64()
+}
+
+/// The atom of a name that every page knows, or `none` for any other.
+priv fn known(name: view str) -> Atom {
+    if name.len() > LONGEST { return Atom.none() }
+    let at = place_of(name)
+    while PLACES[at] != 0 {
+        let i = PLACES[at].to_u32()
+        if nt.base.names.ALL_NAMES[i.to_u64()] == name { return Atom { raw: i } }
+        at = (at + 1) & 4095
+    }
+    Atom.none()
+}
+
+pub fn Atoms.new(key: std.crypto.SipKey) -> Atoms { Atoms { index: std.SecureMap.with_key(key), recent: Vec.filled(RECENT, 0u32), key } }
 
 /// The page's hash key, for its other tables.
 pub fn Atoms.key(t: Atoms) -> std.crypto.SipKey { t.key }
 
+priv const RECENT: u64 = 256
+
+/// The place of a name in `recent`.
+@inline priv fn recent_place(name: view str) -> u64 {
+    let n = name.len()
+    if n == 0 { return 0 }
+    let a = name.byte(0).to_u64()
+    let b = name.byte(n / 2).to_u64()
+    let c = name.byte(n - 1).to_u64()
+    (n * 0x9e37 ^ a * 0x85eb ^ b * 0x27d5 ^ c * 0x1656 ^ c << 3) % RECENT
+}
+
 /// Names are case-sensitive here. The HTML parser lowercases first.
 pub fn Atoms.intern(mut t: Atoms, name: view str) -> Atom {
-    match t.index.index_of_str_opt(name) {
-        .Some(i) => Atom { raw: i.to_u32() }
-        .None => {
-            let next = t.index.len().to_u32()
-            t.index.insert(name.to_owned(), next)
-            Atom { raw: next }
-        }
-    }
+    let place = recent_place(name)
+    let guess = Atom { raw: t.recent[place] }
+    if t.text(guess) == name { return guess }
+    let a = t.look_up(name)
+    t.recent[place] = a.raw
+    a
+}
+
+priv fn Atoms.look_up(mut t: Atoms, name: view str) -> Atom {
+    if t.find(name) is .Some(a) { return a }
+    let next = t.index.len().to_u32()
+    t.index.insert(name.to_owned(), next)
+    Atom { raw: nt.base.names.NAME_COUNT.to_u32() + next }
 }
 
 /// Finds a name without adding it: a selector for an unknown class can't match anything.
 pub fn Atoms.find(t: Atoms, name: view str) -> Option<Atom> {
+    if name.is_empty() { return .Some(Atom.none()) }
+    let a = known(name)
+    if !a.is_none() { return .Some(a) }
     match t.index.index_of_str_opt(name) {
-        .Some(i) => .Some(Atom { raw: i.to_u32() })
+        .Some(i) => .Some(Atom { raw: nt.base.names.NAME_COUNT.to_u32() + i.to_u32() })
         .None => .None
     }
 }
 
-/// Entries are never removed, so an atom's index in insertion order is its id.
-pub fn Atoms.text(t: Atoms, a: Atom) -> view str { t.index.keys_view()[a.raw.to_u64()] }
-pub fn Atoms.len(t: Atoms) -> u64 { t.index.len() }
+/// Entries are never removed, so a name's place in insertion order gives its atom.
+pub fn Atoms.text(t: Atoms, a: Atom) -> view str {
+    let i = a.raw.to_u64()
+    if i < nt.base.names.NAME_COUNT { return nt.base.names.text_of(a.raw) }
+    t.index.keys_view()[i - nt.base.names.NAME_COUNT]
+}
+pub fn Atoms.len(t: Atoms) -> u64 { nt.base.names.NAME_COUNT + t.index.len() }
