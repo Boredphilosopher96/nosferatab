@@ -1,0 +1,138 @@
+/// `linearGradient` and `radialGradient` for the shapes of an `svg`, after Blink's
+/// `svg_linear_gradient_element.cc` and `layout_svg_resource_gradient.cc`.
+namespace nt.paint
+
+@derive(Copy, Eq, Show)
+pub struct SvgStop { pub at: f32, pub color: ColorF }
+
+/// Colors along a line or between two circles, instead of one color.
+@derive(Eq, Show)
+pub struct SvgGradient {
+    pub radial: bool
+    /// Beyond the ends: 0 goes on with the last color, 1 goes back and forth, 2 starts again.
+    pub spread: u32
+    /// Mixes the colors as light adds up, for `color-interpolation: linearRGB`.
+    pub linear: bool
+    /// x1 y1 x2 y2 for a line, else the center and radius of the inner circle and then the outer one.
+    pub geometry: [f32; 6]
+    /// From the coordinates of `geometry` to those of the shape.
+    pub matrix: nt.svg.Affine
+    /// By rising offset. At least one.
+    pub stops: Vec<SvgStop>
+}
+
+priv const MAX_GRADIENT_CHAIN: u64 = 32
+
+/// `href` leads from one gradient or pattern to the next, which fills in what the first doesn't say.
+priv fn gradient_chain(page: SvgPage, mut w: SvgWork, node: nt.base.NodeId) -> Vec<nt.base.NodeId> {
+    let chain: Vec<nt.base.NodeId> = [node]
+    while chain.len() < MAX_GRADIENT_CHAIN {
+        let .Some(href) = href_of(page, chain[chain.len() - 1]) else { break }
+        let .Some(next) = w.find(page, href) else { break }
+        let (own, other) = (page.doc.node(node).name, page.doc.node(next).name)
+        if !(is_svg_gradient(own) && is_svg_gradient(other)) && own != other { break }
+        let again = false
+        for c in chain { if c == next { again = true } }
+        if again { break }
+        chain.push(next)
+    }
+    chain
+}
+
+/// Whether a gradient or pattern is measured by the bounds of a shape that has none, such as a level line. The shape
+/// then has its fallback color.
+priv fn lacks_box(page: SvgPage, mut w: SvgWork, node: nt.base.NodeId, shape: nt.svg.Path) -> bool {
+    let units = if page.doc.node(node).name == nt.base.names.PATTERN { nt.base.names.PATTERN_UNITS } else { nt.base.names.GRADIENT_UNITS }
+    if from_chain(page, gradient_chain(page, mut w, node), units) is .Some((_, v)) && v == "userSpaceOnUse" { return false }
+    if shape.bounds() is .Some(b) { !(b.x1 > b.x0 && b.y1 > b.y0) } else { true }
+}
+
+/// The gradient that `node` describes for a shape. `None` draws nothing.
+priv fn gradient_for(
+    page: SvgPage, mut styles: nt.style.Styles, mut w: SvgWork, mut ledger: nt.base.Ledger, node: nt.base.NodeId, space: SvgSpace, shape: nt.svg.Path
+) -> Option<SvgGradient> needs { nt.text.Shaper } {
+    let radial = page.doc.node(node).name == nt.base.names.RADIAL_GRADIENT
+    let chain = gradient_chain(page, mut w, node)
+    let g = SvgGradient { radial, spread: 0, linear: false, geometry: [0.0; 6], matrix: nt.svg.IDENTITY, stops: [] }
+    for c in chain {
+        if g.stops.len() != 0 { break }
+        g.stops = stops_of(page, mut styles, mut w, mut ledger, c)
+    }
+    if g.stops.len() == 0 { return .None }
+    if from_chain(page, chain, nt.base.names.SPREAD_METHOD) is .Some((_, v)) {
+        g.spread = if v == "reflect" { 1 } else if v == "repeat" { 2 } else { 0 }
+    }
+    let own = w.style_anywhere(page, mut styles, mut ledger, node)
+    g.linear = inherited_kw(styles, own, nt.css.prop.COLOR_INTERPOLATION) == nt.css.kw.LINEARRGB
+    let on_box = true
+    if from_chain(page, chain, nt.base.names.GRADIENT_UNITS) is .Some((_, v)) { on_box = v != "userSpaceOnUse" }
+    for c in chain {
+        let id = w.style_anywhere(page, mut styles, mut ledger, c)
+        let empty = nt.svg.Path.new()
+        let own = own_transform(styles, id, space, empty, mut ledger, c)
+        if own.is_none() && page.doc.attr(c, nt.base.names.GRADIENT_TRANSFORM) is .Some(t) { own = nt.svg.parse_transform(t) }
+        if own is .Some(m) {
+            g.matrix = m
+            break
+        }
+    }
+    let sides = if on_box { SvgSpace { w: 1.0, h: 1.0, ..space } } else { space }
+    let names = if radial { [nt.base.names.FX, nt.base.names.FY, nt.base.names.FR, nt.base.names.CX, nt.base.names.CY, nt.base.names.R] }
+        else { [nt.base.names.X1, nt.base.names.Y1, nt.base.names.X2, nt.base.names.Y2, nt.base.names.X2, nt.base.names.Y2] }
+    let usual: [f32; 6] = if radial { [0.5, 0.5, 0.0, 0.5, 0.5, 0.5] } else { [0.0, 0.0, 1.0, 0.0, 0.0, 0.0] }
+    let bases = if radial { [sides.w, sides.h, sides.diagonal(), sides.w, sides.h, sides.diagonal()] } else { [sides.w, sides.h, sides.w, sides.h, 0.0, 0.0] }
+    let said = [false; 6]
+    for i in 0..if radial { 6u64 } else { 4 } {
+        g.geometry[i] = usual[i] * bases[i]
+        if from_chain(page, chain, names[i]) is .Some((c, _)) {
+            let id = w.style_anywhere(page, mut styles, mut ledger, c)
+            if attr_length(page, styles, id, c, names[i], bases[i]) is .Some(v) {
+                g.geometry[i] = v
+                said[i] = true
+            }
+        }
+    }
+    // The focus is in the center unless it says otherwise.
+    if radial { for i in 0..2 { if !said[i] { g.geometry[i] = g.geometry[i + 3] } } }
+    if on_box {
+        let b = shape.bounds()?
+        if !(b.x1 > b.x0 && b.y1 > b.y0) { return .None }
+        g.matrix = nt.svg.Affine {
+            a: (b.x1 - b.x0).to_f64(), b: 0.0, c: 0.0, d: (b.y1 - b.y0).to_f64(), e: b.x0.to_f64(), f: b.y0.to_f64()
+        }.then(g.matrix)
+    }
+    .Some(g)
+}
+
+priv fn is_svg_gradient(tag: nt.base.Atom) -> bool { tag == nt.base.names.LINEAR_GRADIENT || tag == nt.base.names.RADIAL_GRADIENT }
+
+/// An attribute of the first gradient that has it.
+priv fn from_chain(page: SvgPage, chain: [nt.base.NodeId], name: nt.base.Atom) -> Option<(nt.base.NodeId, str)> {
+    for c in chain { if page.doc.attr(c, name) is .Some(v) { return .Some((c, v.to_owned())) } }
+    .None
+}
+
+/// SVGGradientElement::BuildStops: offsets never fall.
+priv fn stops_of(
+    page: SvgPage, mut styles: nt.style.Styles, mut w: SvgWork, mut ledger: nt.base.Ledger, node: nt.base.NodeId
+) -> Vec<SvgStop> needs { nt.text.Shaper } {
+    let out: Vec<SvgStop> = []
+    let n = page.doc.node(node).first
+    let last: f32 = 0.0
+    while !n.is_none() && out.len() < 10_000 {
+        if page.doc.kind(n) == .Element && page.doc.node(n).ns == .Svg && page.doc.node(n).name == nt.base.names.STOP {
+            let id = w.style_anywhere(page, mut styles, mut ledger, n)
+            let at: f32 = 0.0
+            if page.doc.attr(n, nt.base.names.OFFSET) is .Some(t) && nt.svg.parse_length(t) is .Some(l) {
+                if l.unit == .Percent { at = (l.value / 100.0).to_f32() } else if l.unit == .Px { at = l.value.to_f32() }
+            }
+            last = std.num.max(last, std.num.clamp(at, 0.0, 1.0))
+            let color = ColorF { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+            if rare_value(styles, id, nt.css.prop.STOP_COLOR) is .Some(v) { color = color_in(styles, id, v) ?? color }
+            if rare_value(styles, id, nt.css.prop.STOP_OPACITY) is .Some(v) && number_in(v) is .Some(x) { color.a *= std.num.clamp(x, 0.0, 1.0).to_f32() }
+            out.push(SvgStop { at: last, color })
+        }
+        n = page.doc.node(n).next
+    }
+    out
+}
