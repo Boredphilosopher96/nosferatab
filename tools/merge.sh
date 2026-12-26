@@ -13,9 +13,10 @@
 # the same, so merging main into the branch doesn't lose the pass. The merge message records it. A macOS
 # job that failed always stops the merge, also on an earlier commit when macOS has not passed since.
 #
-# --direct merges without the queue, and so spoils the round that the queue is testing. It is for a queue that is broken, for a broken main, and for changes
-# to the queue itself, and only when the coordinator says so. It tests the branch with the newest main in
-# a separate checkout here, merges, and waits until Linux is green on main.
+# --direct merges without the queue, and so spoils the round that the queue is testing. It is for a
+# queue that is broken, for a broken main, and for changes to the queue itself, and only when the
+# coordinator says so. It tests the branch with the newest main in a separate checkout here, merges, and
+# waits until Linux is green on main.
 #
 # The branch gets no new commits, so running this again keeps its CI results and its place in the queue
 # for a macOS runner. Your checkout stays as it is.
