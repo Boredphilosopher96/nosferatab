@@ -30,8 +30,13 @@ pub struct Engine {
     pub ua: Rules
     pub author: Rules
     pub features: Features
-    /// The rules must be collected again before the next use.
+    /// The rules must be collected again before the next use, and every style made again.
     pub stale: bool
+    /// Only the list of sheets changed since the last [[Engine.refresh]].
+    pub resheeted: bool = false
+    /// The blocks of the sheets that apply, in order. A block belongs to one sheet for good.
+    priv applied: Vec<u32>
+    pub changed: Subjects
     /// The keyframes rules that apply, in order.
     pub keyframes: Vec<NamedFrames>
     /// Some block has transitions or animations.
@@ -48,6 +53,10 @@ pub struct Engine {
     pub uses_attr: bool
     /// Some length was relative to the metrics of a font.
     pub uses_metrics: bool
+    /// A `meta` element came or changed.
+    pub metas_changed: bool = false
+    /// The one that sets the page's color scheme.
+    pub scheme_meta: Option<nt.base.NodeRef> = .None
     /// Some block has a unit such as `cqw`.
     pub uses_container_units: bool
     /// Some sheet has `@container`.
@@ -74,18 +83,42 @@ pub struct Engine {
     pub matched: Vec<Entry>
     pub key: Vec<u32>
     pub parsed: Vec<nt.css.PropValue>
+    /// The latest values that had `var()` replaced, by a hash of their text. The parts of a shorthand
+    /// ask for the same text one after the other, and so do elements of the same kind.
+    pub replaced: Vec<Replaced>
     pub var_decls: Vec<VarDecl>
 }
 
 pub fn Engine.new(mut names: nt.base.Atoms) -> Engine {
     Engine {
         sheets: [], blocks: [Block.new()], ua: RulesBuilder.new(false).finish(), author: RulesBuilder.new(false).finish()
-        features: Features.new(), stale: true, keyframes: [], moves: false, has_images: false, quirks: false, media: nt.css.Media { width: 0.0, height: 0.0 }, base: .None, inherits: false, uses_attr: false, uses_metrics: false, uses_container_units: false, has_containers: false, faces: []
+        features: Features.new(), stale: true, applied: [], changed: Subjects.new(), keyframes: [], moves: false, has_images: false, quirks: false, media: nt.css.Media { width: 0.0, height: 0.0 }, base: .None, inherits: false, uses_attr: false, uses_metrics: false, uses_container_units: false, has_containers: false, faces: []
         texts: Table.new(""), vars: Table.new(Vars.initial()), known: Registry.new(), inline: Table.new(""), inline_blocks: [0]
         hints: Table.new(""), hint_blocks: [0], seen: Table.new([]), answers: [HIDDEN]
         env: Env { viewport: nt.base.Size { w: nt.base.Lu.zero(), h: nt.base.Lu.zero() }, container: nt.base.Size { w: nt.base.Lu.zero(), h: nt.base.Lu.zero() }, root_font_size: 16.0, is_root: false, parent_rtl: false, quirks: false, text: nt.base.Color { rgba: 255 }, link: .None }
-        cascade: Cascade.new(), candidates: [], matched: [], key: [], parsed: [], var_decls: []
+        cascade: Cascade.new(), candidates: [], matched: [], key: [], parsed: [], replaced: [], var_decls: []
     }
+}
+
+/// What a declaration says once `var()` is replaced. No values if it is not valid.
+pub struct Replaced { property: nt.css.PropId, quirks: bool, text: str, pub values: Vec<nt.css.PropValue> }
+
+priv const REPLACED: u64 = 128
+
+/// Parses `text` as the value of `property`, unless that was done lately. Answers the row of `replaced`.
+pub fn Engine.reparse(mut e: Engine, property: nt.css.PropId, text: view str) -> u64 {
+    while e.replaced.len() < REPLACED { e.replaced.push(Replaced { property: nt.css.PropId { raw: 0 }, quirks: false, text: "", values: [] }) }
+    let src: [u8] = text
+    let h = property.raw.to_u32()
+    for b in src { h = (h ^ b.to_u32()).wrapping_mul(0x0100_0193) }
+    let slot = ((h ^ h >> 15).to_u64()) % REPLACED
+    let quirks = e.env.quirks
+    if e.replaced[slot].property == property && e.replaced[slot].quirks == quirks && e.replaced[slot].text == text { return slot }
+    let out: Vec<nt.css.PropValue> = []
+    let whole = nt.css.Span { start: 0, end: src.len().to_u32() }
+    if !nt.css.parse_property(property, src, whole, nt.css.ParseOptions { quirks }, mut out) { out.clear() }
+    e.replaced[slot] = Replaced { property, quirks, text: text.to_owned(), values: move out }
+    slot
 }
 
 /// Loads Blink's own sheets before the first other one, or before the first use. They come parsed and sorted.
@@ -98,13 +131,13 @@ pub fn Engine.start(mut e: Engine) {
 /// Parses a sheet and adds it to the end of `sheets`.
 pub fn Engine.load(mut e: Engine, mut names: nt.base.Atoms, owner: nt.base.NodeId, move text: str, url: view str, media: view str, origin: u8) {
     e.start()
-    if !e.moves { e.moves = tells_of_motion(text) }
-    if !e.has_images { e.has_images = tells_of_images(text) }
     let sheet = nt.css.Sheet.parse(mut names, move text, nt.css.Options { quirks: e.quirks, internal: false })
     e.push(owner, move sheet, url, media, origin)
 }
 
 priv fn Engine.push(mut e: Engine, owner: nt.base.NodeId, move sheet: nt.css.Sheet, url: view str, media: view str, origin: u8) {
+    if !e.moves && origin != UA { e.moves = tells_of_motion(sheet.text) }
+    if !e.has_images && origin != UA { e.has_images = tells_of_images(sheet.text) }
     let b = Block.new()
     b.base = nt.net.Url.parse(url, .None)
     let items: Vec<nt.css.Span> = Vec.filled(sheet.rules.len(), NOT_READY)
@@ -113,7 +146,7 @@ priv fn Engine.push(mut e: Engine, owner: nt.base.NodeId, move sheet: nt.css.She
         items: move items, import_base: "", import_url: "", adopted: .None
     })
     e.blocks.push(move b)
-    e.stale = true
+    e.resheeted = true
 }
 
 /// Reads keyframes that a script gave. Their block gets no place among the others yet.
@@ -172,9 +205,26 @@ pub fn Styles.put_sheet(
     mut s: Styles, mut names: nt.base.Atoms, mut ledger: nt.base.Ledger
     owner: nt.base.NodeId, text: view str, url: view str, media: view str
 ) {
+    let sheet = nt.css.Sheet.parse(mut names, text.to_owned(), nt.css.Options { quirks: s.engine.quirks, internal: false })
+    for i in 0..s.engine.sheets.len() {
+        let l = s.engine.sheets[i]
+        if owner.is_none() || l.owner != owner { continue }
+        if l.origin != AUTHOR || l.url != url || l.media != media { break }
+        let .Some(same) = same_rules(l.sheet, sheet) else { break }
+        // Animations know their keyframes by the block and the place of the rule in it.
+        let has_frames = false
+        for r in l.sheet.rules[same.head..] { if r.kind == .Keyframes { has_frames = true } }
+        if has_frames { break }
+        // The block still holds the values of rules that went.
+        if s.engine.blocks[l.block.to_u64()].items.len() > 1000 + 4 * sheet.decls.len() { break }
+        s.engine.edit(i, move sheet, same)
+        s.after_load(mut ledger, owner, i, same.head, same.now)
+        return
+    }
     s.drop_sheet(owner)
-    s.engine.load(mut names, owner, text.to_owned(), url, media, AUTHOR)
-    s.after_load(mut ledger, owner)
+    s.engine.start()
+    s.engine.push(owner, move sheet, url, media, AUTHOR)
+    s.after_push(mut ledger, owner)
 }
 
 /// Adds a sheet that `take_wanted` asked for with kind `Import`. `base` and `url` are the ones it
@@ -186,7 +236,9 @@ pub fn Styles.put_import(
     let at = s.engine.sheets.len() - 1
     s.engine.sheets[at].import_base = base.to_owned()
     s.engine.sheets[at].import_url = url.to_owned()
-    s.after_load(mut ledger, nt.base.NodeId.none())
+    // Sheets that import it are not in the list of changes.
+    s.engine.stale = true
+    s.after_push(mut ledger, nt.base.NodeId.none())
 }
 
 pub fn Styles.drop_sheet(mut s: Styles, owner: nt.base.NodeId) {
@@ -207,7 +259,7 @@ pub fn Styles.put_adopted(
     s.engine.load(mut names, nt.base.NodeId.none(), text.to_owned(), url, media, AUTHOR)
     let at = s.engine.sheets.len() - 1
     s.engine.sheets[at].adopted = .Some(place)
-    s.after_load(mut ledger, nt.base.NodeId.none())
+    s.after_push(mut ledger, nt.base.NodeId.none())
 }
 
 pub fn Styles.drop_adopted(mut s: Styles, place: u32) {
@@ -243,18 +295,102 @@ pub fn Styles.set_base(mut s: Styles, url: view str) {
 }
 
 /// Removes a sheet. Its block keeps its row, since rows are part of the keys of cached styles.
+/// The rules `head..was` of a sheet were replaced by the rules `head..now` of its next version.
+@derive(Copy)
+priv struct Same { head: u64, was: u64, now: u64 }
+
+/// Compares two versions of a sheet, as when a script inserts a rule. `None` if they can't share
+/// anything, because rules that look the same can mean something else.
+priv fn same_rules(a: nt.css.Sheet, b: nt.css.Sheet) -> Option<Same> {
+    for r in a.rules { if r.kind is .Import | .Namespace { return .None } }
+    for r in b.rules { if r.kind is .Import | .Namespace { return .None } }
+    let x: [u8] = a.text
+    let y: [u8] = b.text
+    let most = std.num.min(x.len(), y.len())
+    let start: u64 = 0
+    while start < most && x[start] == y[start] { start += 1 }
+    let tail: u64 = 0
+    while tail < most - start && x[x.len() - 1 - tail] == y[y.len() - 1 - tail] { tail += 1 }
+    let fewer = std.num.min(a.rules.len(), b.rules.len())
+    let head: u64 = 0
+    // Rules with the same parts at the same places are the same if the source is, up to their ends.
+    while head < fewer && is_same(a, b, head, head, start.to_u32()) { head += 1 }
+    let left: u64 = 0
+    while left < fewer - head && is_same_tail(a, b, a.rules.len() - 1 - left, b.rules.len() - 1 - left, (x.len() - tail).to_u32()) { left += 1 }
+    // Rules at the end stay only together with those around them.
+    let first = a.rules.len() - left
+    for r in a.rules[first..] { if r.parent != nt.css.NO_RULE && r.parent.to_u64() < first { return .Some(Same { head, was: a.rules.len(), now: b.rules.len() }) } }
+    if head == 0 && left == 0 { return .None }
+    .Some(Same { head, was: a.rules.len() - left, now: b.rules.len() - left })
+}
+
+/// Whether rule `i` is the same in both, with everything it has before `stop` in the source.
+priv fn is_same(a: nt.css.Sheet, b: nt.css.Sheet, i: u64, k: u64, stop: u32) -> bool {
+    let (x, y) = (a.rules[i], b.rules[k])
+    if x.kind != y.kind || x.parent != y.parent || x.end != y.end || x.start != y.start || x.prelude != y.prelude || x.decls != y.decls { return false }
+    if x.start >= stop || x.prelude.end >= stop { return false }
+    for d in x.decls.start.to_u64()..x.decls.end.to_u64() {
+        if a.decls[d] != b.decls[d] || a.decls[d].value.end >= stop { return false }
+    }
+    true
+}
+
+/// The same for rules that moved, where the source is the same from `from` on in `a`.
+priv fn is_same_tail(a: nt.css.Sheet, b: nt.css.Sheet, i: u64, k: u64, from: u32) -> bool {
+    let (x, y) = (a.rules[i], b.rules[k])
+    if x.start < from || x.kind != y.kind || (x.parent == nt.css.NO_RULE) != (y.parent == nt.css.NO_RULE) { return false }
+    let rows = k.to_i64() - i.to_i64()
+    if x.parent != nt.css.NO_RULE && x.parent.to_i64() + rows != y.parent.to_i64() { return false }
+    let moved = b.text.len().to_i64() - a.text.len().to_i64()
+    if x.end.to_i64() + rows != y.end.to_i64() || y.start.to_i64() - x.start.to_i64() != moved { return false }
+    if y.prelude.start.to_i64() - x.prelude.start.to_i64() != moved || y.prelude.end.to_i64() - x.prelude.end.to_i64() != moved { return false }
+    let n = x.decls.end - x.decls.start
+    if y.decls.end - y.decls.start != n { return false }
+    for j in 0..n {
+        let (d, e) = (a.decls[(x.decls.start + j).to_u64()], b.decls[(y.decls.start + j).to_u64()])
+        if d.prop != e.prop || d.name != e.name || d.flags != e.flags { return false }
+        if e.start.to_i64() - d.start.to_i64() != moved || e.value.start.to_i64() - d.value.start.to_i64() != moved || e.value.end.to_i64() - d.value.end.to_i64() != moved { return false }
+    }
+    true
+}
+
+/// Puts the next version of a sheet in the place of the last one. Rules that stay keep their values.
+priv fn Engine.edit(mut e: Engine, i: u64, move sheet: nt.css.Sheet, same: Same) {
+    e.changed.add_rules(e.sheets[i].sheet, same.head, same.was)
+    e.changed.add_rules(sheet, same.head, same.now)
+    if e.quirks { e.changed.all = true }
+    if (!e.moves || !e.has_images) && same.head < same.now {
+        let end = if same.now < sheet.rules.len() { sheet.rules[same.now].start.to_u64() } else { sheet.text.len() }
+        let fresh = sheet.text[sheet.rules[same.head].start.to_u64()..end]
+        e.moves = e.moves || tells_of_motion(fresh)
+        e.has_images = e.has_images || tells_of_images(fresh)
+    }
+    let items = e.sheets[i].items[..same.head].to_vec()
+    for _ in same.head..same.now { items.push(NOT_READY) }
+    for x in e.sheets[i].items[same.was..] { items.push(x) }
+    e.sheets[i].items = move items
+    e.sheets[i].sheet = move sheet
+    e.resheeted = true
+}
+
 priv fn Engine.drop_at(mut e: Engine, i: u64) {
-    e.blocks[e.sheets[i].block.to_u64()] = Block.new()
+    let block = e.sheets[i].block
+    if e.applied.contains(block) { e.changed.add(e.sheets[i].sheet) }
+    e.blocks[block.to_u64()] = Block.new()
     let _gone = e.sheets.remove(i) ?? return
-    e.stale = true
+    e.resheeted = true
 }
 
 /// Asks for what the last sheet refers to, and notes what the engine will not do with it.
-pub fn Styles.after_load(mut s: Styles, mut ledger: nt.base.Ledger, owner: nt.base.NodeId) {
+priv fn Styles.after_push(mut s: Styles, mut ledger: nt.base.Ledger, owner: nt.base.NodeId) {
     let at = s.engine.sheets.len() - 1
+    s.after_load(mut ledger, owner, at, 0, s.engine.sheets[at].sheet.rules.len())
+}
+
+priv fn Styles.after_load(mut s: Styles, mut ledger: nt.base.Ledger, owner: nt.base.NodeId, at: u64, from: u64, to: u64) {
     let l = s.engine.sheets[at]
     let wanted: Vec<Wanted> = []
-    for i in 0..l.sheet.rules.len() {
+    for i in from..to {
         let what: str = match l.sheet.rules[i].kind {
             .Import => {
                 if l.sheet.import_of(i.to_u32()) is .Some(x) {
@@ -283,9 +419,12 @@ pub fn Styles.after_load(mut s: Styles, mut ledger: nt.base.Ledger, owner: nt.ba
         }
         if what.len() != 0 { ledger.note(.Css, .Visual, what, owner) }
     }
-    for x in l.sheet.selectors.complexes {
-        if x.pseudo is .FirstLine | .Selection | .Backdrop | .FileSelectorButton | .WebkitScrollbar
-            | .WebkitScrollbarThumb | .Vendor { ledger.note(.Css, .Visual, "css.pseudo.${x.pseudo}", owner) }
+    for r in l.sheet.rules[from..to] {
+        if !(r.kind is .Style | .NestedDecls) { continue }
+        for x in l.sheet.selectors.complexes[r.selectors.from.to_u64()..r.selectors.to.to_u64()] {
+            if x.pseudo is .FirstLine | .Selection | .Backdrop | .FileSelectorButton | .WebkitScrollbar
+                | .WebkitScrollbarThumb | .Vendor { ledger.note(.Css, .Visual, "css.pseudo.${x.pseudo}", owner) }
+        }
     }
     for w in move wanted { s.wanted.push(move w) }
 }
@@ -316,6 +455,7 @@ pub fn Engine.renew(mut e: Engine, mut m: Motion) {
     e.hints = Table.new("")
     e.hint_blocks = [0]
     let blocks: Vec<Block> = [Block.new()]
+    let row_now = Vec.filled(e.blocks.len(), 0u32)
     let moved = Vec.filled(e.blocks.len(), 0u32)
     for k in 0..m.sets.len() {
         let at = m.sets[k].block.to_u64()
@@ -336,15 +476,18 @@ pub fn Engine.renew(mut e: Engine, mut m: Motion) {
     for i in 0..e.sheets.len() {
         let stays = moved[e.sheets[i].block.to_u64()]
         if stays != 0 {
+            row_now[e.sheets[i].block.to_u64()] = stays
             e.sheets[i].block = stays
             continue
         }
         let b = Block.new()
         b.base = e.blocks[e.sheets[i].block.to_u64()].base.clone()
+        row_now[e.sheets[i].block.to_u64()] = blocks.len().to_u32()
         e.sheets[i].block = blocks.len().to_u32()
         e.sheets[i].items = Vec.filled(e.sheets[i].sheet.rules.len(), NOT_READY)
         blocks.push(move b)
     }
+    for b in mut e.applied { b = row_now[b.to_u64()] }
     e.blocks = move blocks
 }
 
@@ -369,15 +512,44 @@ pub fn Engine.set_quirks(mut e: Engine, on: bool, mut names: nt.base.Atoms) {
     }
 }
 
-/// Collects the rules that apply under the current conditions.
-pub fn Engine.refresh(mut e: Engine, doc: nt.dom.Doc, mut names: nt.base.Atoms) needs { nt.text.Shaper } {
+/// Takes the new list of sheets that apply, and notes in `changed` which rules came and went.
+priv fn Engine.apply(mut e: Engine, order: [u64]) {
+    let is_new = Vec.filled(e.blocks.len(), false)
+    for i in order { is_new[e.sheets[i].block.to_u64()] = true }
+    let was = Vec.filled(e.blocks.len(), false)
+    for b in e.applied { was[b.to_u64()] = true }
+    // Sheets that are in both lists must stand in the same order.
+    let at: u64 = 0
+    let next: Vec<u32> = []
+    for i in order {
+        let b = e.sheets[i].block
+        next.push(b)
+        if !was[b.to_u64()] {
+            e.changed.add(e.sheets[i].sheet)
+            continue
+        }
+        while at < e.applied.len() && !is_new[e.applied[at].to_u64()] { at += 1 }
+        if at >= e.applied.len() || e.applied[at] != b { e.changed.all = true }
+        at += 1
+    }
+    // One that is left out but still there, because its element is not in the document.
+    for l in e.sheets { if was[l.block.to_u64()] && !is_new[l.block.to_u64()] { e.changed.add(l.sheet) } }
+    // Quirks mode compares names in lowercase.
+    if e.changed.some && e.quirks { e.changed.all = true }
+    e.applied = move next
+}
+
+/// Collects the rules that apply under the current conditions. Answers whether values that were computed
+/// before may differ now, because of registered properties.
+pub fn Engine.refresh(mut e: Engine, doc: nt.dom.Doc, mut names: nt.base.Atoms) -> bool needs { nt.text.Shaper } {
     e.start()
     e.stale = false
+    e.resheeted = false
     e.has_containers = false
     for l in e.sheets { for r in l.sheet.rules { if r.kind == .Container { e.has_containers = true } } }
     let Own { rules, features } = own_of(e.quirks)
     e.ua = move rules
-    e.features = move features
+    let before = std.mem.replace(mut e.features, move features)
     let found = Found { faces: [], properties: [] }
     let author = RulesBuilder.new(e.quirks)
     // Sheets of elements that are not in the document do not apply.
@@ -394,6 +566,7 @@ pub fn Engine.refresh(mut e: Engine, doc: nt.dom.Doc, mut names: nt.base.Atoms) 
     for place in 0..e.sheets.len().to_u32() {
         for i in UA_SHEETS..e.sheets.len() { if e.sheets[i].adopted == .Some(place) { order.push(i) } }
     }
+    e.apply(order)
     for i in order {
         let media: view str = e.sheets[i].media
         if nt.css.media_matches(media, whole(media), e.media) {
@@ -402,6 +575,7 @@ pub fn Engine.refresh(mut e: Engine, doc: nt.dom.Doc, mut names: nt.base.Atoms) 
     }
     e.keyframes = std.mem.take(mut author.keyframes)
     e.author = author.finish()
+    e.changed.add_reach(before, e.features)
     let Found { faces, properties } = move found
     e.faces = move faces
     let known: Vec<Registered> = []
