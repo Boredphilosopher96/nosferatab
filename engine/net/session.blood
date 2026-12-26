@@ -156,7 +156,12 @@ pub struct Entry {
 /// How many entries stay.
 priv const MAX_LOG: u64 = 1000
 
-priv struct Kept { id: RequestId, body: Vec<u8> }
+priv struct Kept {
+    id: RequestId
+    /// While it still comes in.
+    parts: Vec<u8>
+    body: Body
+}
 
 /// What the pages of one browser context share. Every session has context 0, where owners begin.
 pub struct Context {
@@ -182,7 +187,9 @@ pub struct Session {
     priv notes: Vec<Note>
     /// Bodies for [[Session.body]], oldest first.
     priv kept: Vec<Kept>
+    /// Of all of them, counting equal ones each time.
     priv kept_bytes: u64
+    priv bodies: Bodies
     priv blobs: Vec<Blob>
     priv log: std.VecDeque<Entry>
     priv logged: u64
@@ -195,6 +202,10 @@ pub struct Session {
     /// Of the current step.
     priv now: f64
     priv wall: f64
+    /// The pages on other threads than the rest, which are workers, and how to call them.
+    priv away: Vec<(u32, Caller)>
+    /// Calls the thread of all others, once there is one elsewhere.
+    priv home: Caller
 }
 
 /// Chromium stops here too.
@@ -206,7 +217,7 @@ priv const MAX_KEPT: u64 = 100 << 20
 pub fn Session.new() -> Session {
     Session {
         contexts: [new_context(0)], homes: [], loads: [], sockets: [], mail: [], settings: [], doomed: [], next_id: 1, observed: false, notes: []
-        kept: [], kept_bytes: 0, blobs: [], log: std.VecDeque.new(), logged: 0, scopes: [], guarded: [], has_handed: false, now: 0.0, wall: 0.0
+        kept: [], kept_bytes: 0, bodies: Bodies.new(), blobs: [], log: std.VecDeque.new(), logged: 0, scopes: [], guarded: [], has_handed: false, now: 0.0, wall: 0.0, away: [], home: Caller.none()
     }
 }
 
@@ -237,6 +248,7 @@ pub fn Session.close_context(mut s: Session, context: u32) {
     s.homes.retain({ h => h.1 != context })
     s.scopes.retain({ x => x.0 != context })
     if context == 0 { s.contexts[0] = new_context(0) } else { s.contexts.retain({ c => c.id != context }) }
+    s.sweep_bodies()
 }
 
 /// Where the context of a page is in `contexts`.
@@ -286,6 +298,7 @@ pub fn Session.inherit(mut s: Session, owner: u32, from: u32) {
 
 /// Forgets a page and its settings.
 pub fn Session.close_owner(mut s: Session, owner: u32) {
+    if owner % OWNER_BLOCK == 0 { s.away.retain({ a => a.0 != owner / OWNER_BLOCK }) }
     s.cancel_all(owner)
     s.settings.retain({ x => x.owner != owner })
     s.homes.retain({ h => h.0 != owner })
@@ -314,6 +327,35 @@ priv fn Session.stop(mut s: Session, i: u64) {
             id: s.loads[i].id, owner: s.loads[i].ask.owner, purpose: s.loads[i].ask.purpose, reason: "net::ERR_ABORTED", detail: "", canceled: true, at: s.now
         })
     }
+}
+
+/// Owners whose numbers differ only below this are on the same thread.
+pub const OWNER_BLOCK: u32 = 4096
+
+/// From now on the block of `owner` belongs to another thread, which `caller` wakes. `home` wakes the
+/// one of all others.
+pub fn Session.send_away(mut s: Session, owner: u32, caller: Caller, home: Caller) {
+    s.away.push((owner / OWNER_BLOCK, caller))
+    s.home = home
+}
+
+/// Whether several threads use the session. None of them may wait while it holds it then.
+pub fn Session.is_shared(s: Session) -> bool { !s.away.is_empty() }
+
+/// Tells the threads of the other pages what came for them while `owner` looked.
+pub fn Session.call_others(s: Session, owner: u32) {
+    let block = owner / OWNER_BLOCK
+    let is_away = s.away.any({ a => a.0 == block })
+    // A service worker, which runs on that thread, may have to answer.
+    let home = is_away && (!s.notes.is_empty() || s.has_handed)
+    for m in s.mail {
+        if m.owner / OWNER_BLOCK == block { continue }
+        match s.away.find({ a => a.0 == m.owner / OWNER_BLOCK }) {
+            .Some(a) => a.1.call()
+            .None => { home = home || is_away }
+        }
+    }
+    if home { s.home.call() }
 }
 
 /// What happened to the requests of a page since the last call.
@@ -459,6 +501,7 @@ pub fn Session.observe(mut s: Session, on: bool) {
         s.notes.clear()
         s.kept.clear()
         s.kept_bytes = 0
+        s.sweep_bodies()
     }
 }
 
@@ -479,7 +522,7 @@ pub fn Session.settings_of(s: Session, owner: u32) -> Option<view Settings> from
 /// The body of an answer, while its request is paused or if the log was on.
 pub fn Session.body(s: Session, id: RequestId) -> Option<Vec<u8>> {
     for l in s.loads { if l.id == id && l.state == .PausedResponse { return .Some(l.body.clone()) } }
-    for k in s.kept { if k.id == id { return .Some(k.body.clone()) } }
+    for k in s.kept { if k.id == id { return .Some(if k.parts.is_empty() { s.bodies.get(k.body).to_vec() } else { k.parts.clone() }) } }
     .None
 }
 
@@ -825,9 +868,9 @@ priv fn look_up(mut s: Session, i: u64) -> bool {
 priv fn serve_stored(mut s: Session, i: u64, e: Stored) {
     s.loads[i].cached = true
     s.loads[i].state = .Sent
-    s.loads[i].body = e.body.clone()
+    s.loads[i].body = s.bodies.get(e.body).to_vec()
     s.loads[i].past.encoded = e.wire
-    s.loads[i].past.decoded = e.body.len()
+    s.loads[i].past.decoded = s.loads[i].body.len()
     take_head(mut s, i, e.status, e.reason.clone(), e.http, e.remote.clone(), e.headers.clone())
 }
 
@@ -837,15 +880,16 @@ priv fn store(mut s: Session, i: u64) {
     let k = s.place(s.loads[i].ask.owner)
     let copy = std.mem.take(mut s.loads[i].copy)
     if s.loads[i].head is .Some(h) {
-        let body = if copy.is_empty() { s.loads[i].body.clone() } else { move copy }
+        let body = if copy.is_empty() { s.bodies.put(s.loads[i].body) } else { s.bodies.put(copy) }
         let vary = varied(h.headers, s.loads[i].sent)
         let headers: Vec<Header> = []
         for x in h.headers { if !keeps_out(x.name) { headers.push(x.clone()) } }
         s.contexts[k].cache.put(Stored {
-            key, status: h.status, reason: h.reason.clone(), http: h.http, remote: h.remote.clone(), headers: move headers, body: move body, wire: s.loads[i].received
+            key, status: h.status, reason: h.reason.clone(), http: h.http, remote: h.remote.clone(), headers: move headers, body, wire: s.loads[i].received
             vary: move vary, checked: s.wall, age: age_at(h.headers, s.wall - (s.now - s.loads[i].started), s.wall), used: 0
         })
     }
+    if s.bodies.wants_sweep() { s.sweep_bodies() }
 }
 
 priv fn refuse_cors(mut s: Session, i: u64, problem: str) {
@@ -950,6 +994,7 @@ priv fn conclude(mut s: Session, i: u64) {
     let body = std.mem.take(mut s.loads[i].body)
     if s.observed {
         if !live { keep_body(mut s, id, body) }
+        seal(mut s, id)
         s.notes.push(.Finished { id, owner, received, timing, at: s.now })
     }
     if live {
@@ -1037,14 +1082,32 @@ priv fn keep_body(mut s: Session, id: RequestId, bytes: [u8]) {
     let last = s.kept.len()
     let known = false
     for k in 0..last { if s.kept[k].id == id {
-        s.kept[k].body.push_bytes(bytes)
+        s.kept[k].parts.push_bytes(bytes)
         known = true
     } }
-    if !known { s.kept.push(Kept { id, body: bytes.to_vec() }) }
+    if !known { s.kept.push(Kept { id, parts: bytes.to_vec(), body: Body { row: 0, size: 0 } }) }
     while s.kept_bytes > MAX_KEPT && s.kept.len() > 1 {
-        s.kept_bytes -= s.kept[0].body.len()
-        let _ = s.kept.remove(0) ?? Kept { id, body: [] }
+        s.kept_bytes -= s.kept[0].body.size + s.kept[0].parts.len()
+        let _ = s.kept.remove(0) ?? Kept { id, parts: [], body: Body { row: 0, size: 0 } }
     }
+}
+
+/// All of the body is here, so an equal one that something else keeps can stand for it.
+priv fn seal(mut s: Session, id: RequestId) {
+    for k in 0..s.kept.len() { if s.kept[k].id == id && !s.kept[k].parts.is_empty() {
+        let whole = std.mem.take(mut s.kept[k].parts)
+        s.kept[k].body = s.bodies.put(whole)
+    } }
+    if s.bodies.wants_sweep() { s.sweep_bodies() }
+}
+
+/// Forgets the bodies that nothing has any more.
+priv fn Session.sweep_bodies(mut s: Session) {
+    let live: Vec<bool> = Vec.filled(s.bodies.count(), false)
+    for k in s.kept { live[k.body.row.to_u64()] = true }
+    for c in s.contexts { c.cache.mark(mut live) }
+    for l in s.loads { if l.stale is .Some(e) { live[e.body.row.to_u64()] = true } }
+    s.bodies.sweep(live)
 }
 
 /// Which request it is about.
@@ -1072,18 +1135,30 @@ pub fn SessionRef.open(move s: Session) -> SessionRef { SessionRef { raw: std.ho
 pub fn SessionRef.none() -> SessionRef { SessionRef { raw: 0 } }
 pub fn SessionRef.close(r: SessionRef) { let _ = std.hot.try_box_drop<SessionSlot>(r.raw) }
 
-/// Lends the session to `f`. Answers `None` when it is taken already or gone. `f` must not run
-/// JavaScript, which may need the session.
+/// How long a thread waits for another that holds the session. That takes some microseconds, unless
+/// the other one failed a check and holds it for ever.
+priv const PATIENCE_NS: u64 = 2_000_000_000
+
+/// Lends the session to `f`. Answers `None` when it is gone. `f` must not run JavaScript, which may
+/// need the session, and must not ask for it again.
 pub fn SessionRef.with<R>(r: SessionRef, f: (mut Session) -> R from { f }) -> Option<R> {
-    match std.hot.try_box_ticket<SessionSlot>(r.raw, KEY) {
-        .Claimed(ticket) => {
-            let (lease, slot) = std.hot.box_open(move ticket)
-            let s = slot.session.view_of_mut()
-            let out = f(mut s[0])
-            std.hot.box_restore(move lease, move slot)
-            .Some(out)
+    let end: u64 = 0
+    while true {
+        match std.hot.try_box_ticket<SessionSlot>(r.raw, KEY) {
+            .Claimed(ticket) => {
+                let (lease, slot) = std.hot.box_open(move ticket)
+                let s = slot.session.view_of_mut()
+                let out = f(mut s[0])
+                std.hot.box_restore(move lease, move slot)
+                return .Some(out)
+            }
+            .Busy => {
+                let now = std.perf.now_ns()
+                if end == 0 { end = now + PATIENCE_NS }
+                if now >= end { return .None }
+            }
+            .Invalid => { return .None }
         }
-        .Busy => .None
-        .Invalid => .None
     }
+    .None
 }

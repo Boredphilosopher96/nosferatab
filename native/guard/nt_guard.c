@@ -1,0 +1,588 @@
+#define _GNU_SOURCE
+#include "nt_guard.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <spawn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <termios.h>
+#include <unistd.h>
+
+#ifdef __APPLE__
+#include <Security/Security.h>
+#include <dlfcn.h>
+#include <mach-o/dyld.h>
+#include <pthread.h>
+#include <sys/event.h>
+#include <sys/ptrace.h>
+#include <sys/sysctl.h>
+#include <sys/types.h>
+#else
+#include <sys/epoll.h>
+#include <sys/prctl.h>
+#include <sys/random.h>
+#endif
+
+extern char **environ;
+
+static char *text(const uint8_t *data, size_t len) {
+  char *s = malloc(len + 1);
+  if (!s) abort();
+  if (len) memcpy(s, data, len);
+  s[len] = 0;
+  return s;
+}
+
+void nt_guard_wipe(uint8_t *data, size_t len) {
+  volatile uint8_t *p = data;
+  while (len--) *p++ = 0;
+}
+
+static int random_bytes(uint8_t *out, size_t len) {
+#ifdef __APPLE__
+  return SecRandomCopyBytes(kSecRandomDefault, len, out) == errSecSuccess;
+#else
+  size_t at = 0;
+  while (at < len) {
+    ssize_t n = getrandom(out + at, len - at, 0);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) return 0;
+    at += (size_t)n;
+  }
+  return 1;
+#endif
+}
+
+static int read_key(const char *path, uint8_t *out) {
+  int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (fd < 0) return errno == ENOENT ? NT_GUARD_NONE : errno == EACCES ? NT_GUARD_DENIED : NT_GUARD_FAILED;
+  struct stat s;
+  int result = NT_GUARD_UNSAFE;
+  if (fstat(fd, &s) == 0 && S_ISREG(s.st_mode) && s.st_uid == geteuid() && !(s.st_mode & 077) && s.st_size == NT_GUARD_KEY_LEN) {
+    ssize_t n;
+    do n = read(fd, out, NT_GUARD_KEY_LEN);
+    while (n < 0 && errno == EINTR);
+    result = n == NT_GUARD_KEY_LEN ? NT_GUARD_OK : NT_GUARD_FAILED;
+  }
+  close(fd);
+  return result;
+}
+
+int32_t nt_guard_key_file(const uint8_t *path_text, size_t path_len, int32_t create, uint8_t *out, size_t out_len) {
+  if (out_len != NT_GUARD_KEY_LEN) return NT_GUARD_FAILED;
+  char *path = text(path_text, path_len);
+  int result = read_key(path, out);
+  if (result == NT_GUARD_NONE && create) {
+    /* Written beside its place and then linked there, so that nobody ever sees half a key, and of two
+     * programs that make one at the same time the second takes the first one's. */
+    char *draft = NULL;
+    result = NT_GUARD_FAILED;
+    uint8_t key[NT_GUARD_KEY_LEN];
+    if (asprintf(&draft, "%s.%ld", path, (long)getpid()) < 0) abort();
+    int fd = random_bytes(key, sizeof key) ? open(draft, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600) : -1;
+    if (fd >= 0) {
+      int good = write(fd, key, sizeof key) == (ssize_t)sizeof key && fsync(fd) == 0;
+      good = close(fd) == 0 && good;
+      if (good && (link(draft, path) == 0 || errno == EEXIST)) result = read_key(path, out);
+      unlink(draft);
+    }
+    nt_guard_wipe(key, sizeof key);
+    free(draft);
+  }
+  free(path);
+  return result;
+}
+
+#ifdef __APPLE__
+static int of_status(OSStatus s) {
+  switch (s) {
+    case errSecSuccess: return NT_GUARD_OK;
+    case errSecItemNotFound: return NT_GUARD_NONE;
+    case errSecUserCanceled:
+    case errSecAuthFailed:
+    case errSecInteractionNotAllowed: return NT_GUARD_DENIED;
+    default: return NT_GUARD_FAILED;
+  }
+}
+
+static CFMutableDictionaryRef keychain_item(CFStringRef account) {
+  CFMutableDictionaryRef d = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+  if (!d) abort();
+  CFDictionarySetValue(d, kSecClass, kSecClassGenericPassword);
+  CFDictionarySetValue(d, kSecAttrService, CFSTR("nosferatab"));
+  CFDictionarySetValue(d, kSecAttrAccount, account);
+  return d;
+}
+
+static int keychain_read(CFStringRef account, uint8_t *out) {
+  CFMutableDictionaryRef query = keychain_item(account);
+  CFDictionarySetValue(query, kSecReturnData, kCFBooleanTrue);
+  CFTypeRef found = NULL;
+  int result = of_status(SecItemCopyMatching(query, &found));
+  if (result == NT_GUARD_OK) {
+    if (found && CFGetTypeID(found) == CFDataGetTypeID() && CFDataGetLength(found) == NT_GUARD_KEY_LEN)
+      CFDataGetBytes(found, CFRangeMake(0, NT_GUARD_KEY_LEN), out);
+    else
+      result = NT_GUARD_UNSAFE;
+  }
+  if (found) CFRelease(found);
+  CFRelease(query);
+  return result;
+}
+#endif
+
+int32_t nt_guard_key_keychain(const uint8_t *account_text, size_t account_len, int32_t create, uint8_t *out, size_t out_len) {
+#ifdef __APPLE__
+  if (out_len != NT_GUARD_KEY_LEN) return NT_GUARD_FAILED;
+  CFStringRef account = CFStringCreateWithBytes(NULL, account_text, (CFIndex)account_len, kCFStringEncodingUTF8, false);
+  if (!account) return NT_GUARD_FAILED;
+  int result = keychain_read(account, out);
+  if (result == NT_GUARD_NONE && create) {
+    uint8_t key[NT_GUARD_KEY_LEN];
+    result = NT_GUARD_FAILED;
+    if (random_bytes(key, sizeof key)) {
+      CFMutableDictionaryRef item = keychain_item(account);
+      CFDataRef data = CFDataCreate(NULL, key, sizeof key);
+      if (!data) abort();
+      CFDictionarySetValue(item, kSecValueData, data);
+      CFDictionarySetValue(item, kSecAttrLabel, CFSTR("nosferatab"));
+      CFDictionarySetValue(item, kSecAttrDescription, CFSTR("key for stored sign-ins and profiles"));
+      OSStatus s = SecItemAdd(item, NULL);
+      /* Another program of ours can have been faster. */
+      result = s == errSecSuccess || s == errSecDuplicateItem ? keychain_read(account, out) : of_status(s);
+      CFRelease(data);
+      CFRelease(item);
+    }
+    nt_guard_wipe(key, sizeof key);
+  }
+  CFRelease(account);
+  return result;
+#else
+  (void)account_text, (void)account_len, (void)create, (void)out, (void)out_len;
+  return NT_GUARD_UNSUPPORTED;
+#endif
+}
+
+int32_t nt_guard_real_path(const uint8_t *path_text, size_t path_len, uint8_t *out, size_t out_len, uint64_t *len) {
+  *len = 0;
+  char *path = text(path_text, path_len), *real = realpath(path, NULL);
+  free(path);
+  if (!real) return NT_GUARD_NONE;
+  size_t n = strlen(real);
+  int result = n <= out_len ? NT_GUARD_OK : NT_GUARD_FAILED;
+  if (result == NT_GUARD_OK) {
+    memcpy(out, real, n);
+    *len = n;
+  }
+  free(real);
+  return result;
+}
+
+int32_t nt_guard_private_dir(const uint8_t *path_text, size_t path_len) {
+  char *path = text(path_text, path_len);
+  int result = NT_GUARD_FAILED;
+  struct stat s;
+  if (mkdir(path, 0700) == 0 || errno == EEXIST) {
+    if (lstat(path, &s) == 0) result = S_ISDIR(s.st_mode) && s.st_uid == geteuid() && !(s.st_mode & 077) ? NT_GUARD_OK : NT_GUARD_UNSAFE;
+  }
+  free(path);
+  return result;
+}
+
+static int write_all(int fd, const uint8_t *data, size_t len) {
+  while (len) {
+    ssize_t n = write(fd, data, len);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) return 0;
+    data += n;
+    len -= (size_t)n;
+  }
+  return 1;
+}
+
+int32_t nt_guard_prompt(const uint8_t *prompt, size_t prompt_len, uint8_t *out, size_t out_len, uint64_t *len) {
+  *len = 0;
+  int fd = open("/dev/tty", O_RDWR | O_CLOEXEC | O_NOCTTY);
+  if (fd < 0) return NT_GUARD_UNSUPPORTED;
+  struct termios before, quiet;
+  if (tcgetattr(fd, &before) != 0) {
+    close(fd);
+    return NT_GUARD_UNSUPPORTED;
+  }
+  /* Byte by byte and without signals, so that the terminal is always put back, also after Ctrl-C. */
+  quiet = before;
+  quiet.c_lflag &= ~(tcflag_t)(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
+  quiet.c_iflag &= ~(tcflag_t)(INLCR | IGNCR);
+  quiet.c_iflag |= ICRNL;
+  quiet.c_cc[VMIN] = 1;
+  quiet.c_cc[VTIME] = 0;
+  int result = NT_GUARD_FAILED;
+  if (tcsetattr(fd, TCSAFLUSH, &quiet) == 0 && write_all(fd, prompt, prompt_len)) {
+    size_t n = 0;
+    for (;;) {
+      uint8_t c;
+      ssize_t got = read(fd, &c, 1);
+      if (got < 0 && errno == EINTR) continue;
+      if (got <= 0 || c == 3 || c == 4 || c == 28) { result = NT_GUARD_DENIED; break; }
+      if (c == '\n') { result = n ? NT_GUARD_OK : NT_GUARD_NONE; break; }
+      if (c == 127 || c == 8) {
+        /* A whole character, which can be several bytes. */
+        while (n && (out[--n] & 0xc0) == 0x80) {}
+      } else if (c == 21) n = 0;
+      else if (n < out_len) out[n++] = c;
+      else { result = NT_GUARD_FAILED; break; }
+    }
+    *len = result == NT_GUARD_OK ? n : 0;
+    write_all(fd, (const uint8_t *)"\n", 1);
+  }
+  tcsetattr(fd, TCSAFLUSH, &before);
+  close(fd);
+  return result;
+}
+
+/* The path of this program's file. */
+static char *own_path(void) {
+#ifdef __APPLE__
+  uint32_t size = 0;
+  _NSGetExecutablePath(NULL, &size);
+  char *path = malloc(size + 1);
+  if (!path) abort();
+  if (_NSGetExecutablePath(path, &size) != 0) {
+    free(path);
+    return NULL;
+  }
+  return path;
+#else
+  return strdup("/proc/self/exe");
+#endif
+}
+
+/* Variables that make the system load other people's code into a program. */
+static int is_harmful(const char *variable) { return !strncmp(variable, "DYLD_", 5) || !strncmp(variable, "LD_", 3) || !strncmp(variable, "Malloc", 6); }
+
+int32_t nt_guard_pair(int32_t *a, int32_t *b) {
+  int ends[2];
+  *a = *b = -1;
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, ends) != 0) return -1;
+  for (int i = 0; i < 2; i++) {
+    /* A started process gets its end as descriptor 3, so neither may be in the way there. */
+    int up = fcntl(ends[i], F_DUPFD_CLOEXEC, 10);
+    close(ends[i]);
+    ends[i] = up;
+    /* macOS heeds MSG_DONTWAIT when receiving but not when sending. This also holds for the end that a
+     * started process gets, since both descriptors are of the same open socket. */
+    if (up >= 0) fcntl(up, F_SETFL, fcntl(up, F_GETFL) | O_NONBLOCK);
+#ifdef __APPLE__
+    int on = 1;
+    if (up >= 0) setsockopt(up, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+#endif
+  }
+  if (ends[0] < 0 || ends[1] < 0) {
+    nt_guard_close(ends[0]);
+    nt_guard_close(ends[1]);
+    return -1;
+  }
+  *a = ends[0];
+  *b = ends[1];
+  return 0;
+}
+
+int32_t nt_guard_start(const uint8_t *args, size_t args_len, int32_t *pid) {
+  int ends[2];
+  *pid = 0;
+  char *path = own_path();
+  if (!path) return -1;
+  if (nt_guard_pair(&ends[0], &ends[1]) != 0) {
+    free(path);
+    return -1;
+  }
+  size_t count = 0, vars = 0;
+  for (size_t i = 0; i < args_len; i++) count += args[i] == 0;
+  while (environ[vars]) vars++;
+  char **argv = calloc(count + 2, sizeof *argv), **env = calloc(vars + 1, sizeof *env);
+  char *copy = text(args, args_len);
+  if (!argv || !env) abort();
+  argv[0] = (char *)"nosferatab";
+  const char *at = copy;
+  for (size_t i = 0; i < count; i++) {
+    argv[i + 1] = (char *)at;
+    at += strlen(at) + 1;
+  }
+  for (size_t i = 0, k = 0; i < vars; i++) if (!is_harmful(environ[i])) env[k++] = environ[i];
+
+  posix_spawn_file_actions_t files;
+  posix_spawnattr_t attr;
+  posix_spawn_file_actions_init(&files);
+  posix_spawnattr_init(&attr);
+  int bad = posix_spawn_file_actions_addopen(&files, 0, "/dev/null", O_RDONLY, 0);
+  bad = bad || posix_spawn_file_actions_addopen(&files, 1, "/dev/null", O_WRONLY, 0);
+  bad = bad || posix_spawn_file_actions_adddup2(&files, ends[1], 3);
+  /* A group of its own, so that Ctrl-C in a terminal doesn't end it before the pages are closed. */
+  short flags = POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGMASK;
+  sigset_t none;
+  sigemptyset(&none);
+  posix_spawnattr_setsigmask(&attr, &none);
+#ifdef __APPLE__
+  flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
+  bad = bad || posix_spawn_file_actions_addinherit_np(&files, 2);
+#else
+  bad = bad || posix_spawn_file_actions_addclosefrom_np(&files, 4);
+#endif
+  bad = bad || posix_spawnattr_setflags(&attr, flags);
+  pid_t child = 0;
+  bad = bad || posix_spawn(&child, path, &files, &attr, argv, env);
+  posix_spawn_file_actions_destroy(&files);
+  posix_spawnattr_destroy(&attr);
+  free(argv);
+  free(env);
+  free(copy);
+  free(path);
+  close(ends[1]);
+  if (bad) {
+    close(ends[0]);
+    return -1;
+  }
+  *pid = child;
+  return ends[0];
+}
+
+void nt_guard_reap(int32_t pid) {
+  if (pid <= 0) return;
+  while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+}
+
+#ifdef MSG_NOSIGNAL
+#define QUIET MSG_NOSIGNAL
+#else
+#define QUIET 0 /* SO_NOSIGPIPE does it. */
+#endif
+
+int64_t nt_guard_send(int32_t fd, const uint8_t *data, size_t len, int32_t wait) {
+  size_t at = 0;
+  while (at < len) {
+    ssize_t n = send(fd, data + at, len - at, MSG_DONTWAIT | QUIET);
+    if (n > 0) at += (size_t)n;
+    else if (n < 0 && errno == EINTR) continue;
+    else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS)) {
+      if (!wait) break;
+      struct pollfd p = {fd, POLLOUT, 0};
+      poll(&p, 1, 1000);
+    } else return -1;
+  }
+  return (int64_t)at;
+}
+
+int64_t nt_guard_receive(int32_t fd, uint8_t *out, size_t out_len) {
+  for (;;) {
+    ssize_t n = recv(fd, out, out_len, MSG_DONTWAIT);
+    if (n > 0) return n;
+    if (n < 0 && errno == EINTR) continue;
+    return n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) ? 0 : -1;
+  }
+}
+
+void nt_guard_close(int32_t fd) {
+  if (fd >= 0) close(fd);
+}
+
+void nt_guard_wait(int32_t a, int32_t b, int32_t to_write, int64_t timeout_ms) {
+  /* Descriptors below 0 are skipped. */
+  struct pollfd p[2] = {{a, (short)(POLLIN | (to_write ? POLLOUT : 0)), 0}, {b, POLLIN, 0}};
+  poll(p, 2, timeout_ms < 0 ? -1 : timeout_ms > 60000 ? 60000 : (int)timeout_ms);
+}
+
+int32_t nt_guard_either(int32_t a, int32_t b) {
+#ifdef __APPLE__
+  int q = kqueue();
+  if (q < 0) return -1;
+  fcntl(q, F_SETFD, FD_CLOEXEC);
+  struct kevent e[2];
+  EV_SET(&e[0], a, EVFILT_READ, EV_ADD, 0, 0, NULL);
+  EV_SET(&e[1], b, EVFILT_READ, EV_ADD, 0, 0, NULL);
+  int good = kevent(q, e, 2, NULL, 0, NULL) == 0;
+#else
+  int q = epoll_create1(EPOLL_CLOEXEC);
+  if (q < 0) return -1;
+  struct epoll_event e = {.events = EPOLLIN};
+  int good = epoll_ctl(q, EPOLL_CTL_ADD, a, &e) == 0 && epoll_ctl(q, EPOLL_CTL_ADD, b, &e) == 0;
+#endif
+  if (good) return q;
+  close(q);
+  return -1;
+}
+
+void nt_guard_harden(void) {
+  struct rlimit none = {0, 0};
+  setrlimit(RLIMIT_CORE, &none);
+#ifdef __APPLE__
+  ptrace(PT_DENY_ATTACH, 0, 0, 0);
+#else
+  prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+#endif
+}
+
+#ifdef __APPLE__
+/* Parts of the system's library that no public header has, except for one that is marked as outdated. Apple
+ * offers nothing in their place to command-line tools. Chromium enters its sandbox in the same way, in
+ * sandbox/mac/seatbelt.cc. */
+extern int sandbox_check(pid_t pid, const char *operation, int type, ...);
+extern char *sandbox_extension_issue_file(const char *class, const char *path, uint32_t flags);
+extern int64_t sandbox_extension_consume(const char *token);
+enum { FILTER_NONE = 0, FILTER_PATH = 1, FILTER_GLOBAL_NAME = 2 };
+
+struct profile {
+  char *builtin;
+  const uint8_t *data;
+  size_t size;
+};
+typedef struct profile *(*compile_fn)(const char *policy, void *params, char **error);
+typedef int (*apply_fn)(struct profile *profile);
+typedef void (*release_fn)(struct profile *profile);
+
+static void *sandbox_function(const char *name) {
+  static void *lib;
+  if (!lib) lib = dlopen("/usr/lib/libsandbox.1.dylib", RTLD_NOW | RTLD_LOCAL);
+  return lib ? dlsym(lib, name) : NULL;
+}
+
+static struct {
+  pthread_t thread;
+  char *policy, *error;
+  struct profile *profile;
+  int begun;
+} translation;
+
+static void *translate(void *unused) {
+  (void)unused;
+  compile_fn compile = (compile_fn)sandbox_function("sandbox_compile_string");
+  if (compile) translation.profile = compile(translation.policy, NULL, &translation.error);
+  return NULL;
+}
+#endif
+
+int32_t nt_guard_translate(const uint8_t *policy, size_t policy_len) {
+#ifdef __APPLE__
+  if (translation.begun) return NT_GUARD_FAILED;
+  memset(&translation, 0, sizeof translation);
+  translation.policy = text(policy, policy_len);
+  if (pthread_create(&translation.thread, NULL, translate, NULL) != 0) {
+    free(translation.policy);
+    return NT_GUARD_FAILED;
+  }
+  translation.begun = 1;
+  return NT_GUARD_OK;
+#else
+  (void)policy, (void)policy_len;
+  return NT_GUARD_UNSUPPORTED;
+#endif
+}
+
+int32_t nt_guard_translated(uint8_t *out, size_t out_len, uint64_t *len) {
+  *len = 0;
+#ifdef __APPLE__
+  if (!translation.begun) return NT_GUARD_FAILED;
+  translation.begun = 0;
+  pthread_join(translation.thread, NULL);
+  free(translation.policy);
+  if (translation.error) {
+    fprintf(stderr, "nosferatab: sandbox: %s\n", translation.error);
+    free(translation.error);
+  }
+  struct profile *p = translation.profile;
+  if (!p) return NT_GUARD_FAILED;
+  int result = p->size <= out_len ? NT_GUARD_OK : NT_GUARD_FAILED;
+  if (result == NT_GUARD_OK) {
+    memcpy(out, p->data, p->size);
+    *len = p->size;
+  }
+  release_fn release = (release_fn)sandbox_function("sandbox_free_profile");
+  if (release) release(p);
+  return result;
+#else
+  (void)out, (void)out_len;
+  return NT_GUARD_UNSUPPORTED;
+#endif
+}
+
+int32_t nt_guard_enter(const uint8_t *translated, size_t len) {
+#ifdef __APPLE__
+  apply_fn apply = (apply_fn)sandbox_function("sandbox_apply");
+  struct profile p = {NULL, translated, len};
+  return apply && len && apply(&p) == 0 ? NT_GUARD_OK : NT_GUARD_FAILED;
+#else
+  (void)translated, (void)len;
+  return NT_GUARD_UNSUPPORTED;
+#endif
+}
+
+int32_t nt_guard_grant(const uint8_t *class_text, size_t class_len, const uint8_t *path_text, size_t path_len, uint8_t *out, size_t out_len, uint64_t *len) {
+  *len = 0;
+#ifdef __APPLE__
+  char *class = text(class_text, class_len), *path = text(path_text, path_len);
+  char *token = sandbox_extension_issue_file(class, path, 0);
+  free(class);
+  free(path);
+  if (!token) return NT_GUARD_FAILED;
+  size_t n = strlen(token);
+  int result = n <= out_len ? NT_GUARD_OK : NT_GUARD_FAILED;
+  if (result == NT_GUARD_OK) {
+    memcpy(out, token, n);
+    *len = n;
+  }
+  free(token);
+  return result;
+#else
+  (void)class_text, (void)class_len, (void)path_text, (void)path_len, (void)out, (void)out_len;
+  return NT_GUARD_UNSUPPORTED;
+#endif
+}
+
+int32_t nt_guard_use_grant(const uint8_t *token_text, size_t token_len) {
+#ifdef __APPLE__
+  char *token = text(token_text, token_len);
+  int64_t handle = sandbox_extension_consume(token);
+  free(token);
+  return handle >= 0 ? NT_GUARD_OK : NT_GUARD_FAILED;
+#else
+  (void)token_text, (void)token_len;
+  return NT_GUARD_UNSUPPORTED;
+#endif
+}
+
+int32_t nt_guard_system_build(uint8_t *out, size_t out_len, uint64_t *len) {
+  *len = 0;
+#ifdef __APPLE__
+  size_t n = out_len;
+  if (sysctlbyname("kern.osversion", out, &n, NULL, 0) != 0 || n == 0) return NT_GUARD_FAILED;
+  *len = n - 1;
+  return NT_GUARD_OK;
+#else
+  (void)out, (void)out_len;
+  return NT_GUARD_UNSUPPORTED;
+#endif
+}
+
+int32_t nt_guard_is_denied(int32_t what, const uint8_t *name_text, size_t name_len) {
+#ifdef __APPLE__
+  char *name = text(name_text, name_len);
+  int denied = what == 0   ? sandbox_check(getpid(), "mach-lookup", FILTER_GLOBAL_NAME, name)
+               : what == 1 ? sandbox_check(getpid(), "file-read-data", FILTER_PATH, name)
+               : what == 2 ? sandbox_check(getpid(), "file-write-data", FILTER_PATH, name)
+               : what == 3 ? sandbox_check(getpid(), "process-exec*", FILTER_PATH, "/bin/sh")
+                           : sandbox_check(getpid(), NULL, FILTER_NONE);
+  free(name);
+  /* -1 means that it did not understand the question. */
+  return denied == 1;
+#else
+  (void)what, (void)name_text, (void)name_len;
+  return 0;
+#endif
+}

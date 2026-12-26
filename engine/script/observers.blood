@@ -1,7 +1,9 @@
 /// `ResizeObserver` and `IntersectionObserver`. What each observes stands in the tables here, which one call
 /// per frame goes through, so that thousands of targets that did not change cost no JavaScript. The objects are
 /// written in JavaScript. The target of an observer keeps it alive, and the observer does not keep its targets.
-/// A frame in which nothing moved costs nothing. After Blink's core/resize_observer and core/intersection_observer.
+/// A frame in which nothing moved costs nothing, and nothing reads a weak reference before something changed.
+/// What reads one while V8 marks makes it live through that collection, so a read in every frame would keep each
+/// page view that the page has left. After Blink's core/resize_observer and core/intersection_observer.
 namespace nt.script
 
 const OBSERVER_HOOK: u32 = 0x5600
@@ -114,7 +116,16 @@ priv fn run_observers(h: Host) needs { Js, nt.text.Shaper } {
     let hooks = h.with_web({ mut w => w.watch.hooks.clone() }) ?? []
     for (world, hook) in hooks {
         let this = Js.undefined()
-        if invoke(h, world, hook, this, []) is .Some(v) { Js.drop_value(v) }
+        let yes = Js.boolean(true)
+        let goes_on = true
+        while goes_on {
+            goes_on = false
+            if invoke(h, world, hook, this, []) is .Some(v) {
+                goes_on = Js.same(v, yes)
+                Js.drop_value(v)
+            }
+        }
+        Js.drop_value(yes)
         Js.drop_value(this)
     }
 }
@@ -141,6 +152,9 @@ priv fn look_at_sizes(h: Host, world: World, depth: u32) -> Vec<u8> needs { nt.t
     let sizers = h.with_web({ mut w => std.mem.take(mut w.watch.sizers) }) ?? []
     let version = h.page.with() { mut p =>
         p.bring_to(.Paint)
+        // What a callback's layout scrolled is news of this frame, as each pass of
+        // LocalFrameView::UpdateLifecyclePhasesInternal ends with the deferred scroll events.
+        p.settle_scrolls()
         p.sizes_version()
     } ?? 0
     let settled = h.with_web({ mut w => if w.watch.hooks.len() == 1 { w.watch.settled } else { UNSEEN } }) ?? UNSEEN
@@ -388,6 +402,14 @@ priv fn observe_call(c: Call, args: [Arg]) needs { Js, nt.text.Shaper } {
     Js.ret_undefined()
 }
 
+/// The node that two numbers from `__numbers` stand for, unless it is gone.
+priv fn numbered_node(h: Host, args: [Arg], at: u64) -> Option<nt.base.NodeId> {
+    if arg(args, at).number < 0.0 { return .None }
+    let node = nt.base.NodeId { raw: arg(args, at).number.to_u32() }
+    let r = nt.base.NodeRef { node, generation: arg(args, at + 1).number.to_u32() }
+    h.page.with({ mut p => p.doc.resolve(r) }) ?? .None
+}
+
 priv fn ret_numbers(c: Call, all: [f64]) needs { Js } {
     let values = [Js.number(v) for v in all]
     ret_own(Js.array(c.world, values))
@@ -562,7 +584,26 @@ pub const OBSERVER_SETUP: str = r#"inside => {
   }
   const { deliver } = ResizeObserver;
   delete ResizeObserver.deliver;
-  const resize = () => {
+  // The targets that changed and lie deeper than `depth`.
+  const gather = (all, depth, state) => {
+    const found = [];
+    for (const row of all.rows) {
+      let m = measure(row.id, row.generation);
+      if (m === null) { row.isGone = state.isStale = true; continue; }
+      m ??= NOTHING;
+      const [w, h] = size(m, row.box);
+      if (w === row.w && h === row.h) continue;
+      const target = row.target.deref();
+      if (!target) continue;
+      let own = 0;
+      for (let n = target; n; n = n.parentNode ?? n.host) own++;
+      if (own <= depth) { state.skipped = true; continue; }
+      state.shallowest = Math.min(state.shallowest, own);
+      found.push([target, m, row, w, h]);
+    }
+    return found;
+  };
+  const resize = function* () {
     for (let depth = 0; ;) {
       const all = numbers(sizesLook(depth));
       if (all.length === 1) {
@@ -583,7 +624,9 @@ pub const OBSERVER_SETUP: str = r#"inside => {
       }
       for (const [id, list] of found) {
         const o = resizing.get(id);
-        if (o) deliver(o, list);
+        if (!o) continue;
+        deliver(o, list);
+        yield;
       }
     }
   };
@@ -616,7 +659,7 @@ pub const OBSERVER_SETUP: str = r#"inside => {
       if (!m) throw new DOMException(INIT + `${name} must be specified in absolute length units or percent.`, 'SyntaxError');
       if (m[2] === '%') return [0, Math.fround(m[1])];
       const unit = { px: 1, cm: 96 / 2.54, mm: 96 / 25.4, q: 96 / 101.6, in: 96, pt: 4 / 3, pc: 16 }[m[2].toLowerCase()];
-      return [Math.trunc(m[1] * unit) || 0, 0];
+      return [Math.floor(m[1] * unit) || 0, 0];
     });
     const top = sides[0] ?? [0, 0], right = sides[1] ?? top, bottom = sides[2] ?? top, left = sides[3] ?? right;
     const all = [top, right, bottom, left];
@@ -643,6 +686,9 @@ pub const OBSERVER_SETUP: str = r#"inside => {
       this.#delay = Math.max(0, Math.trunc(options?.delay ?? 0) || 0);
       this.#tracks = !!options?.trackVisibility;
       if (this.#tracks && this.#delay < 100) throw new DOMException(INIT + "To enable the 'trackVisibility' option, you must also use a 'delay' option with a value of at least 100. Visibility is more expensive to compute than the basic intersection; enabling this option may negatively affect your page's performance. Please make sure you *really* need visibility tracking before enabling the 'trackVisibility' option.", 'NotSupportedError');
+      this.#targets = new Targets(crossing, this, {
+        root: root instanceof Element ? numbers(root) : [-1, 0], margin: this.#margin[0], thresholds: this.#thresholds,
+      });
     }
     get root() { return this.#root; }
     get rootMargin() { return this.#margin[1]; }
@@ -688,6 +734,13 @@ pub const OBSERVER_SETUP: str = r#"inside => {
   const { record, report } = IntersectionObserver;
   delete IntersectionObserver.record;
   delete IntersectionObserver.report;
+  // One task tells one observer, so that the promises of its callback settle before the next one hears.
+  const deliverNext = () => {
+    const [o] = pending;
+    pending.delete(o);
+    if (pending.size) setTimeout(deliverNext, 0);
+    report(o);
+  };
   const cross = () => {
     const time = performance.now();
     const all = numbers(crossLook(time));
@@ -700,15 +753,20 @@ pub const OBSERVER_SETUP: str = r#"inside => {
       pending.add(o);
     }
     if (!pending.size || isWaiting) return;
-    setTimeout(() => {
-      const list = [...pending];
-      pending.clear();
-      for (const o of list) report(o);
-    }, 0);
+    setTimeout(deliverNext, 0);
   };
   for (const [name, type] of Object.entries({ ResizeObserver, ResizeObserverEntry, ResizeObserverSize, IntersectionObserver, IntersectionObserverEntry })) define(type, name);
-  const frame = () => {
-    if (resizing.size) resize();
+  const look = function* () {
+    if (resizing.size) yield* resize();
     if (crossing.size) cross();
+  };
+  // Returns to the event loop after each callback, whose microtasks run before the next look, and is
+  // called again as long as it answers `true`.
+  let steps = null;
+  const frame = () => {
+    steps ??= look();
+    const more = !steps.next().done;
+    if (!more) steps = null;
+    return more;
   };
 }"#

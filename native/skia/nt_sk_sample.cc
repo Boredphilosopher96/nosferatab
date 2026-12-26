@@ -7,6 +7,7 @@
 // works out the pixels for a part of the device, which Skia then only has to clip and blend.
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <vector>
 
 #include "include/core/SkBitmap.h"
@@ -140,56 +141,90 @@ sk_sp<SkImage> sampled(const SkPixmap &from, const SkMatrix &to_device, const Sk
 // Halves an image once, a row at a time.
 class Halves::Step {
  public:
-  Step(SkISize from) : across(taps(from.width())), down(taps(from.height())), size(from), low(size_t(from.width())), high(size_t(from.width())) {}
+  Step(SkISize from) : across(taps(from.width())), down(taps(from.height())), size(from), sums(size_t(from.width()) * 4) {}
   SkISize out() const { return {std::max(1, size.width() / 2), std::max(1, size.height() / 2)}; }
   // Takes the next row, and answers whether `to` got one.
   bool take(const uint32_t *row, uint32_t *to) {
     int y = taken++;
+    const uint8_t *in = reinterpret_cast<const uint8_t *>(row);
     if (y >= out().height() * 2 + (down.n == 3)) return false;  // not reached, as sizes agree
-    if (down.n == 1) {
-      add(row, 1);
-      finish(to);
-      return true;
+    if (y == 0 && down.n > 1) {
+      begin(in);
+      return false;
     }
-    if (y % 2) {
-      add(row, down.weight[1]);
-      if (down.n == 3) return false;
-      finish(to);
-      return true;
+    if (y % 2 && down.n == 3) {
+      add_twice(in);
+      return false;
     }
+    if (down.n == 1) std::fill(sums.begin(), sums.end(), 0);
+    else if (y % 2 == 0 && down.n == 2) {
+      begin(in);
+      return false;
+    }
+    finish(in, reinterpret_cast<uint8_t *>(to));
     // Of three rows, the last is also the first of the next three.
-    bool ends = down.n == 3 && y > 0;
-    if (ends) {
-      add(row, 1);
-      finish(to);
-    }
-    add(row, 1);
-    return ends;
+    if (down.n == 3) begin(in);
+    return true;
   }
 
  private:
-  void add(const uint32_t *row, uint32_t weight) {
-    for (size_t x = 0; x < low.size(); x++) {
-      low[x] += (row[x] & kHalf) * weight;
-      high[x] += (row[x] >> 8 & kHalf) * weight;
-    }
+  using Bytes = uint8_t __attribute__((vector_size(8)));
+  using Wide = uint16_t __attribute__((vector_size(16)));
+  static Wide load(const uint16_t *p) {
+    Wide v;
+    memcpy(&v, p, sizeof v);
+    return v;
   }
-  void finish(uint32_t *to) {
+  static Wide widened(const uint8_t *p) {
+    Bytes b;
+    memcpy(&b, p, sizeof b);
+    return __builtin_convertvector(b, Wide);
+  }
+  // The compiler turns these two into vectors by itself.
+  void begin(const uint8_t *__restrict in) {
+    uint16_t *__restrict s = sums.data();
+    for (size_t i = 0, n = sums.size(); i < n; i++) s[i] = in[i];
+  }
+  void add_twice(const uint8_t *__restrict in) {
+    uint16_t *__restrict s = sums.data();
+    for (size_t i = 0, n = sums.size(); i < n; i++) s[i] = uint16_t(s[i] + 2 * in[i]);
+  }
+  // Adds the last row and writes the small one. A channel sums up to 16 * 255 at most.
+  void finish(const uint8_t *in, uint8_t *to) {
+    const uint16_t *s = sums.data();
     int shift = across.shift + down.shift;
-    size_t w = size_t(out().width());
-    for (size_t x = 0; x < w; x++) {
-      uint32_t a = 0, b = 0;
-      for (size_t k = 0; k < size_t(across.n); k++) a += low[2 * x + k] * across.weight[k], b += high[2 * x + k] * across.weight[k];
-      to[x] = (a >> shift & kHalf) | (b >> shift & kHalf) << 8;
+    size_t w = size_t(out().width()), x = 0;
+    auto at = [&](size_t i) { return load(s + 4 * i) + widened(in + 4 * i); };
+    auto put = [&](Wide sum) {
+      Bytes b = __builtin_convertvector(sum >> uint16_t(shift), Bytes);
+      memcpy(to + 4 * x, &b, sizeof b);
+    };
+    if (across.n == 2) {
+      for (; x + 2 <= w; x += 2) {
+        Wide a = at(2 * x), b = at(2 * x + 2);
+        put(__builtin_shufflevector(a, b, 0, 1, 2, 3, 8, 9, 10, 11) + __builtin_shufflevector(a, b, 4, 5, 6, 7, 12, 13, 14, 15));
+      }
+    } else if (across.n == 3 && w > 1) {
+      Wide a = at(0);
+      for (; x + 3 <= w; x += 2) {
+        Wide b = at(2 * x + 2), c = at(2 * x + 4);
+        Wide middle = __builtin_shufflevector(a, b, 4, 5, 6, 7, 12, 13, 14, 15);
+        put(__builtin_shufflevector(a, b, 0, 1, 2, 3, 8, 9, 10, 11) + middle + middle + __builtin_shufflevector(b, c, 0, 1, 2, 3, 8, 9, 10, 11));
+        a = c;
+      }
     }
-    std::fill(low.begin(), low.end(), 0);
-    std::fill(high.begin(), high.end(), 0);
+    for (; x < w; x++) {
+      for (size_t c = 0; c < 4; c++) {
+        uint32_t sum = 0;
+        for (size_t k = 0; k < size_t(across.n); k++) sum += (s[8 * x + 4 * k + c] + in[8 * x + 4 * k + c]) * across.weight[k];
+        to[4 * x + c] = uint8_t(sum >> shift);
+      }
+    }
   }
-  static constexpr uint32_t kHalf = 0xff00ff;
   Taps across, down;
   SkISize size;
   int taken = 0;
-  std::vector<uint32_t> low, high;
+  std::vector<uint16_t> sums;
 };
 
 Halves::Halves(SkISize from, int times) {

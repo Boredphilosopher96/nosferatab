@@ -26,8 +26,8 @@ priv struct Observer {
     live: bool
     callback: Value
     world: World
-    /// Keeps the object alive while it observes something.
-    held: Option<Value>
+    /// The object, once on each node that it observes, so that it lives as long as any of them.
+    held: Vec<(nt.base.NodeRef, Value)>
     nodes: Vec<nt.base.NodeRef>
     /// Record ids, oldest first.
     records: Vec<u32>
@@ -212,7 +212,7 @@ priv fn record_changes(p: nt.page.Page, mut o: Observers, mut objects: Objects, 
     for k in 0..batch.len() {
         let m = batch[k]
         match m.change {
-            .AttrSet { node, name } => {
+            .AttrSet { node, name, .. } => {
                 flush(p, mut o, mut objects, mut open)
                 add_records(p, mut o, mut objects, node, .Attributes, name, m.old, .None)
             }
@@ -268,7 +268,7 @@ priv fn record_changes(p: nt.page.Page, mut o: Observers, mut objects: Objects, 
                 if !at.makes_way { flush(p, mut o, mut objects, mut open) }
                 follow_removed(p.doc, mut o, parent, node)
             }
-            .HandlerSet { .. } | .Renamed { .. } => {}
+            .HandlerSet { .. } | .Renamed { .. } | .StateSet { .. } => {}
         }
     }
     flush(p, mut o, mut objects, mut open)
@@ -339,6 +339,11 @@ priv fn deliver(h: Host) needs { Js } {
         let records = take_records(h, world, id)
         // An observer before this one can have disconnected it.
         if records.is_empty() { continue }
+        if !Js.is_alive(callback) {
+            // It went with everything that it observed.
+            for v in records { Js.drop_value(v) }
+            continue
+        }
         let list = Js.array(world, records)
         for v in records { Js.drop_value(v) }
         let this = Js.object(world, ObjectRef { interface: MUTATION_OBSERVER, id })
@@ -374,7 +379,7 @@ priv fn drop_record(mut o: Observers, mut objects: Objects, id: u32) {
 }
 
 /// Ends all registrations of an observer and forgets its records. Returns what kept it alive.
-priv fn unwatch(mut o: Observers, mut objects: Objects, id: u32) -> Option<Value> {
+priv fn unwatch(mut o: Observers, mut objects: Objects, id: u32) -> Vec<(nt.base.NodeRef, Value)> {
     let at = id.to_u64()
     for r in std.mem.take(mut o.rows[at].nodes) {
         if o.watched.remove(r.node.raw) is .Some(w) {
@@ -386,7 +391,7 @@ priv fn unwatch(mut o: Observers, mut objects: Objects, id: u32) -> Option<Value
         o.records[i.to_u64()].waiting -= 1
         if o.records[i.to_u64()].waiting == 0 && !o.records[i.to_u64()].wrapped { drop_record(mut o, mut objects, i) }
     }
-    std.mem.replace(mut o.rows[at].held, .None)
+    std.mem.take(mut o.rows[at].held)
 }
 
 /// V8 has collected an observer or a record.
@@ -400,9 +405,8 @@ pub fn free_mutation_object(mut o: Observers, mut objects: Objects, dead: Object
 
 /// Forgets registrations on nodes that are gone. An observer that has no others and no records can
 /// then be collected. Returns the values that kept such observers alive.
-priv fn sweep_dead(d: nt.dom.Doc, mut o: Observers) -> Vec<Value> {
-    let out: Vec<Value> = []
-    if o.watched.len() < o.sweep_at { return out }
+priv fn sweep_dead(d: nt.dom.Doc, mut o: Observers) {
+    if o.watched.len() < o.sweep_at { return }
     let gone: Vec<u32> = []
     for raw in o.watched.keys() {
         let generation = match o.watched.get_view(raw) { .Some(w) => w.generation, .None => 0 }
@@ -411,12 +415,10 @@ priv fn sweep_dead(d: nt.dom.Doc, mut o: Observers) -> Vec<Value> {
     for raw in gone { let _ = o.watched.remove(raw) }
     for row in mut o.rows {
         row.nodes.retain({ r => d.resolve(r).is_some() })
-        if row.nodes.is_empty() && row.records.is_empty() {
-            if std.mem.replace(mut row.held, .None) is .Some(v) { out.push(v) }
-        }
+        // What was kept on a node went with it.
+        row.held.retain({ x => d.resolve(x.0).is_some() })
     }
     o.sweep_at = o.watched.len() * 2 + 64
-    out
 }
 
 // The interfaces
@@ -460,7 +462,7 @@ pub fn mutation_call(c: Call, args: [Arg]) needs { Js } {
             let made = h.realm() { mut r =>
                 r.observers.serial += 1
                 let row = Observer {
-                    live: true, callback: Value { raw: 0 }, world: c.world, held: .None, nodes: [], records: []
+                    live: true, callback: Value { raw: 0 }, world: c.world, held: [], nodes: [], records: []
                     serial: r.observers.serial
                 }
                 if (try r.observers.free.pop()).ok() is .Some(again) {
@@ -480,7 +482,7 @@ pub fn mutation_call(c: Call, args: [Arg]) needs { Js } {
         OBSERVE => observe(c, args)
         DISCONNECT => {
             let held = h.realm({ mut r => with_objects(h.objects, { mut objects => unwatch(mut r.observers, mut objects, id) }) })
-            if held is .Some(.Some(.Some(v))) { Js.drop_value(v) }
+            if held is .Some(.Some(all)) { for x in all { Js.drop_value(x.1) } }
             let idle = h.realm({ mut r => r.observers.watched.is_empty() })
             if idle == .Some(true) { let _ = h.page.with({ mut p => p.observe(false) }) }
             Js.ret_undefined()
@@ -594,16 +596,17 @@ priv fn observe(c: Call, args: [Arg]) needs { Js } {
     } else { "" }
     if !wrong.is_empty() { return Js.throw_type("$start$wrong") }
     let target = nt.base.NodeRef { node: nt.base.NodeId { raw: arg(args, 0).at }, generation: arg(args, 0).len }
-    let held = Js.keep(Value { raw: c.this.handle })
+    let held = Js.keep_on(Value { raw: arg(args, 0).handle }, Value { raw: c.this.handle })
     let slot = Option.Some(move x)
-    let loose = c.host.page.with() { mut p =>
+    let extra = c.host.page.with() { mut p =>
         p.observe(true)
         c.host.realm() { mut r =>
-            let .Some(w) = std.mem.replace(mut slot, .None) else { return [] }
+            let .Some(w) = std.mem.replace(mut slot, .None) else { return false }
             let id = w.observer
-            let out: Vec<Value> = []
             let at = id.to_u64()
-            if r.observers.rows[at].held.is_some() { out.push(held) } else { r.observers.rows[at].held = .Some(held) }
+            let has_one = false
+            for x in r.observers.rows[at].held { if x.0 == target { has_one = true } }
+            if !has_one { r.observers.rows[at].held.push((target, held)) }
             if !r.observers.rows[at].nodes.contains(target) { r.observers.rows[at].nodes.push(target) }
             // Observing a node again replaces the options.
             if r.observers.watched.remove(target.node.raw) is .Some(before) {
@@ -621,11 +624,11 @@ priv fn observe(c: Call, args: [Arg]) needs { Js } {
             }
             w.source = target
             watch(mut r.observers, target, w)
-            for v in sweep_dead(p.doc, mut r.observers) { out.push(v) }
-            out
+            sweep_dead(p.doc, mut r.observers)
+            has_one
         }
     }
-    if loose is .Some(.Some(all)) { for v in all { Js.drop_value(v) } }
+    if extra == .Some(.Some(true)) { Js.drop_value(held) }
     Js.ret_undefined()
 }
 
@@ -644,5 +647,5 @@ priv fn read_names(c: Call, list: Arg) -> Option<Vec<nt.base.Atom>> needs { Js }
 
 /// Appends the values that must be dropped with the page.
 pub fn Observers.held(o: Observers, mut out: Vec<Value>) {
-    for row in o.rows { if row.held is .Some(v) { out.push(v) } }
+    for row in o.rows { for x in row.held { out.push(x.1) } }
 }

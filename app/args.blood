@@ -2,22 +2,31 @@
 namespace nosferatab
 
 pub const USAGE: str = r#"usage: nosferatab capture URL --out DIR [--viewport WIDTHxHEIGHT] [--dpr N]
-                         [--full-page] [--wait load|idle] [--timeout MS]
+                         [--full-page] [--wait load|idle] [--timeout MS] [--no-sandbox]
        nosferatab compare URL --reference chromium --out DIR [--chromium PATH] [OPTION OF capture]...
-       nosferatab mcp [--script-limit MS]
-       nosferatab serve [--port N]
+       nosferatab compare BEFORE.mp4 AFTER.mp4 [--out DIR]
+       nosferatab mcp [--script-limit MS] [--files DIR]... [--no-sandbox]
+       nosferatab vault add NAME --origin URL [--origin URL]... [--user NAME] [--path PATH]
+       nosferatab vault list | log | remove NAME
+       nosferatab serve [--port N] [--files DIR]... [--no-sandbox]
        nosferatab --remote-debugging-pipe [CHROMIUM FLAG]...
        nosferatab --version
 
 capture writes screenshot.png, geometry.json, styles.json and report.json into DIR.
 compare opens the page in an installed Chromium too, says which elements and styles differ, and writes
 chromium.png and nosferatab.png into DIR. It waits for idle by default, as frameworks draw after load. It is the only command that needs a Chromium.
+With two recordings made by the video tool, compare says when and where they first differ, and writes
+that part of both to difference.png in DIR.
 mcp serves agents over standard input and output with the Model Context Protocol. A script that runs
 for longer than --script-limit without a pause is stopped: 15000 by default, 0 for no limit.
 serve keeps pages open for Playwright and others, which connect to http://127.0.0.1:PORT with the
 Chrome DevTools Protocol. The port is 9222 by default, and 0 takes a free one.
 --remote-debugging-pipe is for Playwright's executablePath: it speaks the Chrome DevTools
 Protocol on file descriptors 3 and 4.
+vault keeps passwords that agents can use on the pages of these origins, and can't see. It asks for
+the password in the terminal. With --path it only goes to that path. log shows what was used where.
+On macOS all of them but compare run in a sandbox. It can read pages from the working folder, temporary
+folders and those given with --files, and write only pictures and recordings there. The rest of your files is closed.
 URL can also be the path of a local file. The viewport is in CSS px, 1280x720 by default.
 Exit codes: 0 done, 2 bad arguments, 3 load failed, 4 timed out, 5 compare found a difference.
 "#
@@ -31,19 +40,32 @@ pub struct CaptureArgs {
     pub full_page: bool
     pub until: nt.proto.Until
     pub timeout_ms: u32
+    /// No sandbox.
+    pub open: bool = false
 }
+
+/// What the sandbox lets through. `files` are folders to read pages from and to write pictures to, besides
+/// the working folder, and `open` means no sandbox.
+pub struct Walls { pub files: Vec<str>, pub open: bool }
 
 /// `chromium` is the program, or empty for the first one found.
 pub struct CompareArgs { pub page: CaptureArgs, pub chromium: str }
 
+pub struct CompareVideosArgs { pub before: str, pub after: str, pub out: str }
+
 pub enum Args {
     Help
     Version
-    /// The time limit of scripts in ms.
-    Mcp(u32)
-    Serve { port: u16 }
+    /// `secrets` are the names in the vault that the agent may use.
+    /// `script_limit` is the time limit of scripts in ms.
+    Mcp { script_limit: u32, secrets: Vec<str>, walls: Walls }
+    Serve { port: u16, secrets: Vec<str>, walls: Walls }
     Capture(CaptureArgs)
     Compare(CompareArgs)
+    Vault(VaultArgs)
+    /// Not for people: the process that holds the secrets of these names. See app/keeper.blood.
+    Keeper { granted: Vec<str> }
+    CompareVideos(CompareVideosArgs)
     /// Started as Playwright starts a browser, with Chromium's own flags.
     Pipe
 }
@@ -60,21 +82,41 @@ pub fn parse_args(args: [str]) -> Args fails { BadArgs } {
     // Chromium's other flags ask for what this browser does anyway or doesn't have.
     for a in args { if a == "--remote-debugging-pipe" { return .Pipe } }
     if args[0] == "--help" || args[0] == "-h" || args[0] == "help" { return .Help }
-    if args[0] == "mcp" {
-        if args.len() == 1 { return .Mcp(nt.driver.SCRIPT_LIMIT_MS) }
-        if args[1] != "--script-limit" || args.len() > 3 { fail BadArgs { message: "mcp takes only --script-limit MS" } }
-        let ms = if args.len() == 3 { std.num.parse_u64(args[2]) ?? std.u64.MAX } else { std.u64.MAX }
-        if ms > 86_400_000 { fail BadArgs { message: "--script-limit needs a number of ms, up to a day" } }
-        return .Mcp(ms.to_u32())
+    if args[0] == "mcp" || args[0] == "serve" {
+        let is_mcp = args[0] == "mcp"
+        let own = if is_mcp { "--script-limit" } else { "--port" }
+        let port: u64 = 9222
+        let script_limit: u64 = nt.driver.SCRIPT_LIMIT_MS.to_u64()
+        let secrets: Vec<str> = []
+        let walls = Walls { files: [], open: false }
+        let i: u64 = 1
+        while i < args.len() {
+            if args[i] == "--no-sandbox" {
+                walls.open = true
+                i += 1
+                continue
+            }
+            if args[i] != "--files" && args[i] != "--secrets" && args[i] != own { fail BadArgs { message: "${args[0]} takes only ${if is_mcp { "--script-limit MS" } else { "--port N" }}, --secrets NAME,NAME, --files DIR and --no-sandbox, not ${args[i]}" } }
+            if i + 1 == args.len() { fail BadArgs { message: "${args[i]} needs a value" } }
+            if args[i] == "--port" {
+                port = std.num.parse_u64(args[i + 1]) ?? 65_536
+                if port > 65_535 { fail BadArgs { message: "--port must be from 0 to 65535, not ${args[i + 1]}" } }
+            } else if args[i] == "--script-limit" {
+                script_limit = std.num.parse_u64(args[i + 1]) ?? std.u64.MAX
+                if script_limit > 86_400_000 { fail BadArgs { message: "--script-limit needs a number of ms, up to a day" } }
+            } else if args[i] == "--files" { walls.files.push(args[i + 1].clone()) } else { for name in args[i + 1].split(",") { if !name.is_empty() { secrets.push(name.clone()) } } }
+            i += 2
+        }
+        if walls.open && !secrets.is_empty() { fail BadArgs { message: "secrets need the sandbox, so --secrets and --no-sandbox don't go together" } }
+        return if is_mcp { .Mcp { script_limit: script_limit.to_u32(), secrets, walls } } else { .Serve { port: port.to_u16(), secrets, walls } }
     }
-    if args[0] == "serve" {
-        if args.len() == 1 { return .Serve { port: 9222 } }
-        if args.len() != 3 || args[1] != "--port" { fail BadArgs { message: "serve takes only --port N" } }
-        let port = std.num.parse_u64(args[2]) ?? 65_536
-        if port > 65_535 { fail BadArgs { message: "--port must be from 0 to 65535, not ${args[2]}" } }
-        return .Serve { port: port.to_u16() }
-    }
+    if args[0] == "vault" { return .Vault(parse_vault_args(args[1..])?) }
+    if args[0] == "keeper" { return .Keeper { granted: args[1..].to_vec() } }
     let comparing = args[0] == "compare"
+    if comparing && args.len() > 2 && args[1].ends_with(".mp4") && args[2].ends_with(".mp4") {
+        if args.len() != 3 && !(args.len() == 5 && args[3] == "--out") { fail BadArgs { message: "compare takes only --out DIR with two recordings" } }
+        return .CompareVideos(CompareVideosArgs { before: args[1].clone(), after: args[2].clone(), out: if args.len() == 5 { args[4].clone() } else { "" } })
+    }
     if args[0] != "capture" && !comparing { fail BadArgs { message: "unknown command: ${args[0]}" } }
     let a = CaptureArgs { url: "", out: "", width: 1280, height: 720, dpr: 1.0, full_page: false, until: if comparing { .Idle } else { .Load }, timeout_ms: 30_000 }
     let reference = ""
@@ -83,6 +125,10 @@ pub fn parse_args(args: [str]) -> Args fails { BadArgs } {
     while i < args.len() {
         let flag = args[i].clone()
         i += 1
+        if flag == "--no-sandbox" && !comparing {
+            a.open = true
+            continue
+        }
         if flag == "--full-page" {
             a.full_page = true
             continue

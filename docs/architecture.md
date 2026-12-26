@@ -275,19 +275,32 @@ flowchart LR
 - The clock belongs to the page. With virtual time it jumps only when the page and all of its workers
   wait.
 
-**Where does a worker run?** That changes in two steps, and only the second needs threads:
+**Where does a worker run?** That depends on the page's clock. With virtual time, runs must repeat exactly,
+so page and worker take turns in a fixed order. In real time, as for Playwright, a worker gets a thread:
 
-| | Now: in the page's lane | Then: in a lane of its own |
+| | Virtual time: in the page's lane | Real time: a thread of its own |
 |---|---|---|
 | Thread and V8 isolate | The page's | Its own |
-| Memory for each worker | One V8 context | About 2 MB more, for pages with workers only |
+| Memory for each worker | One V8 context, 0.5 MB | 3 MB, for pages with workers only |
+| Until its first message | 3 ms | 5 ms |
 | A worker that computes for a second | The page waits, and a test can't see its spinner turn | The page goes on, as in Chromium |
 | Turns | One task, then the other side's | Both at once |
 | `terminate()` on a loop without end | Can't be called, since the page waits. The watchdog stops the worker's script | V8 is told to stop it |
 | `SharedArrayBuffer`, `Atomics.wait` | Missing, and throws | Possible, for pages that are cross-origin isolated |
 
-The step is small because `ports.blood` is already safe between threads, and `worker.blood` is the only
-place that knows that a worker's host can be called directly.
+The page's lane leaves what the worker needs to know as a `Seed`, and `app/crew.blood` starts a thread from
+it. Beside letters, the two sides share one small record, the `Remote`: whether the worker has something to
+do, so that "the page has settled" still covers it, and whether the page wants it to end.
+
+**Whose network is it?** The page's. A worker sends the page's cookies, and a driver sees its requests among
+the page's. So the session of a browser context is behind a lock that both threads take for some
+microseconds, never while they wait. Whoever finds an answer for the other thread wakes it.
+
+**How does a worker end when its script doesn't?** The page's lane tells V8 to stop it, from outside. A lane
+waits for its workers before it closes its connections, which they use. `tools/workers-test.mjs` closes
+pages while their workers compute, load and start.
+
+Workers that a worker makes share its thread.
 
 ### Service workers
 
@@ -334,29 +347,44 @@ each answer to a question, so attributes, events and promises change in the orde
 
 **How does video cost no more than drawing?** A full RGBA frame is 3.7 MB at 1280x720, and a recorder
 would copy it at least twice. So there is no full frame. Raster threads draw a strip into a small
-buffer and lend it to a **sink**: `band(y, rows, pixels, stride)`, called from several threads at once
-with disjoint strips, whose `y` and height are multiples of 16.
+buffer and lend it to a **sink**, called from several threads at once with disjoint strips, whose `y` and
+height are multiples of 16. For video a strip is cut into cells of 256 by 64 px, and the sink gets one
+cell at a time.
 
 | Sink | What it does with a strip | What it keeps |
 |---|---|---|
 | PNG | Compresses it as its own block | Compressed strips |
-| Video | Converts it to NV12, straight into the memory of a `CVPixelBuffer`, which VideoToolbox reads | Two or three pixel buffers of 1.4 MB, only while recording |
+| Video | Converts its cells to NV12 in the recording's own copy | That copy and two or three pixel buffers, 1.4 MB each, only while recording |
 | JPEG, for CDP's screencast, which Playwright records from | Compresses it with its own restart interval | Compressed strips |
 | Compare | Compares it with the same rows of the baseline | The differences |
 
-- **Unchanged strips are found before drawing.** Each strip has a hash of the operations that touch it.
-  Equal hashes mean the sink reuses what it has. If all are equal, there is no new frame.
-- A video sink has several pixel buffers, and each holds an older frame. So it asks for the strips that
-  changed since *that buffer* was last written, not since the last frame.
+- **Unchanged cells are found before drawing** (`engine/paint/strips.blood`). Each cell has a hash of the
+  operations that touch it. Equal hashes mean the sink reuses what it has. If all are equal, there is no
+  new frame. For JPEG a cell is a whole strip, because it compresses whole strips.
+- **A cell's pixels depend only on the page's state,** not on what changed before, so recordings can be
+  compared by their pixels. Skia smooths a curve a little differently next to the edge of its canvas, so
+  each cell is drawn on a canvas of its own, from a list of just the operations in its hash. Strips that a
+  `backdrop-filter` looks at are drawn and compared whole.
+- The encoder gets a copy of the strips that changed. Its own thread makes the next picture from them and
+  from the picture before, which VideoToolbox may still be reading.
 - The driver asks for a frame after a turn that changed the page, at most `fps` times a second of the
   page's own clock, and once for the last state. Frames carry that clock's time, so a page that rests
   costs nothing and a video under virtual time plays at the right speed.
-- Encoding is asynchronous. If the encoder falls behind, the next frame is skipped and counted. The page
-  never waits for it.
-- In virtual time the page's clock stands still while a frame is encoded, so there no frame is skipped.
+- Encoding is asynchronous. Changed strips wait for it packed: a block that equals the row above is
+  only marked. Up to 3 MB may wait, or 12 MB while the encoder starts, which takes 0.1 to 0.3 s. If more would wait, the next frame is skipped and counted, and the
+  page never waits.
+- A command's result is drawn after its answer has gone out, so an agent that pauses between two commands
+  doesn't wait for the recording. A command that takes page time gets one frame at its end, and one for what
+  was on screen long enough before that.
+- In virtual time no frame is skipped. The page's clock stands still until there is room for the frame.
 - A contact sheet is made from the video's own frames while recording, by averaging only the strips that
-  changed. Up to nine small pictures are held, about 1.2 MB. Screencasts are drawn at their own scale
-  from the display list.
+  changed. Up to nine small pictures are held, about 1.2 MB.
+- A recording also notes a hash of each 64x64 px cell that changed, in `uuid` boxes of the MP4 file that
+  players skip: 5 bytes a cell, 1.2 KB when all of 1280x720 changed, which takes 0.1 ms. Two recordings are
+  compared by these notes, without decoding video. They are aligned by what they show and not by when, as
+  `agent/capture/reel_compare.blood` explains. Only for the picture of a difference is one frame of each file
+  decoded, by the `VideoEncoder` service.
+- Screencasts are drawn at their own scale from the display list.
 
 ### What moves without a script?
 
@@ -463,16 +491,24 @@ flowchart LR
 
 - The bitmap keeps its state between lists, so `clip` and `save` cross from one list to the next.
 - A bitmap gets a new image id each time it changes. A display list that shows it then differs by
-  itself, and the strips that video compares by hash are drawn again.
+  itself, and the cells that video compares by hash are drawn again.
 - Bitmaps are in the native order of the Skia archive, R G B A on macOS and B G R A on Linux. Skia's
   older drawing code takes only that order and rounds otherwise than its raster pipeline, and
   Chromium's canvases go through the older code.
 - `Page.draw_canvases` comes before `Page.update` for every picture. Nothing may draw on a canvas
   while a display list is replayed.
+- **Why doesn't each `lineTo` cross into Blood?** The crossing costs more than the line. A member whose
+  `args` start with `~` in `canvas_table.blood` answers nothing and can't fail in Blood, so
+  `nt_v8.cc` checks its arguments and keeps the call. All that wait cross together, as one host call
+  with the operation `WAITING_CALLS`, before any other host call and when a script returns. Order
+  therefore stays as written, and anything that reads sees all that came before. V8 may call such
+  members straight from compiled code.
+- Charts set their font again before every label. `Styles.read_font` therefore reads the usual form,
+  such as `bold 12px "Helvetica Neue", sans-serif`, in one pass, and leaves the rest to the CSS parser.
 - The JavaScript half, such as `ImageData`, is `Interface.setup` in `canvas_table.blood`. It runs when a
   script first meets the interface, because running it for every page added 0.6 ms to each.
 
-Not there yet, and in the ledger when a page uses them: `filter`, WebGL, WebP output, and font properties other than spacing. `toBlob` needs `Blob`.
+Not there yet, and in the ledger when a page uses them: `filter`, WebGL, WebP output, and font properties other than spacing.
 
 ### Device pixels
 
@@ -495,7 +531,18 @@ differently.
 the finished size of its containing block. So layout of the flow only leaves a placeholder at its
 static position (`Work.put_positioned`), and one walk afterwards sizes and places each box
 (`engine/layout/positioned.blood`). Its fragment is a child of its containing block, after the other
-children. `Fragment.order` keeps the document order that painting needs.
+children. `Fragment.order` keeps the document order that painting needs, with `Tree.ranks` where an
+anonymous block has changed it.
+
+**CSS anchors are found on the same walk** (`engine/layout/anchored.blood`; `engine/page/anchor.blood` is
+about scroll anchoring, which is something else). By the time that a box is placed, the walk has passed
+all that Blink lets it be anchored to, so it notes where anchors are and which scroll containers, sticky
+boxes and transforms are around them. The style of an anchored box holds its anchor functions
+unevaluated, and one more style for each `position-try-fallbacks`; layout evaluates them and tries the
+styles one after the other. The box goes to where its anchor shows now, so scrolling an anchor needs a new layout
+(`Tree.follows_anchors`), in which only anchored boxes are laid out again. Blink moves the box by a
+translation instead and lays it out later. A page without `position-anchor`, `position-area` or an anchor
+function skips all of it after one check of `Styles.anchor_use`.
 
 **What a table says beside its fragments.** The fragment of a table covers its captions too. When it has
 captions, columns or collapsed borders, `Fragment.text` points into `Tree.tables`: where the grid is,
@@ -503,7 +550,8 @@ which columns have a background and where, and one entry per edge of the grid wi
 won. That is why a cell, row or section in a table with collapsed borders has a style of its own in the
 tree: its borders have the widths that layout used and no color, so painting draws only the edges.
 `HIDDEN` in `Fragment.edges` marks rows and cells that `visibility: collapse` took out. They keep their
-place in the tree, because scripts can still ask for their rectangle.
+place in the tree, because scripts can still ask for their rectangle. `position-visibility` hides boxes
+the same way.
 
 **Scrolling needs no layout.** Layout ends with a list of scroll containers and how far each can move
 (`engine/layout/scroll.blood`). Scrolling one moves the fragments right below it, so painting, hit
@@ -511,6 +559,10 @@ testing and geometry read final positions and know nothing of offsets. The viewp
 its content stays at its place in the document and the window moves over it, because a full page
 picture and a scrolled one are then the same drawing. Fixed boxes move along with the window. Sticky
 boxes are placed again after each scroll.
+
+A layout can move what a scrolled container shows. Just before it, the page picks an anchor in the old
+boxes, and after it scrolls by as much as the anchor moved (`engine/page/anchor.blood`). Pages that are
+not scrolled down pay nothing for this.
 
 Each arrow is a function from one immutable input to one output, plus a cache. The change log is what
 makes the second frame cheap: a changed class gives a set of elements whose style may differ, their
@@ -601,7 +653,7 @@ instead of corrupting memory.
 | TLS and HTTP | macOS's own libcurl with the system's trust store, loaded by the first request so that a page from a file pays nothing. It follows no redirects and keeps no cookies: `nt.net` does, because interception and the request log need every step. Blood's TLS is unaudited, so page traffic never uses it |
 | Memory | Whoever allocates frees. Buffers are lent for one call |
 | Unsafe | `std.Unsafe` only in `native/*`, C and C++ only there too |
-| Assembly | `native/asm`, C calling convention. The next section says what stands beside it |
+| Assembly | None now. Five routines were measured on the M1, and none made a whole step faster. One that does goes in `native/`, and the next section says what stands beside it |
 
 **Where assembly may pay:** scanning HTML and CSS bytes, comparing images, PNG filters, and pixel
 format conversion. Try Blood's `std.simd` first. V8 and Skia already carry their own.
@@ -629,7 +681,7 @@ Linux test everything above it, and it is the first version on the next machine.
 
 | What depends on the machine | The interface | On the Mac | The portable one | What must be equal |
 |---|---|---|---|---|
-| Assembly | `native/asm/nt_asm.h` | arm64 | plain C | Every byte |
+| Assembly, once we have some | A C header in `native/` | arm64 | plain C | Every byte |
 | SIMD | `std.simd`, up to 32 bytes wide | NEON, by the compiler | A loop over single values | Every byte |
 | Raster | `nt.paint.Raster` | Skia on the CPU | The same. `Raster.Plain` only fills rectangles, for tests | Every pixel, also from a GPU that joins later |
 | Video | `nt.capture.VideoEncoder` | VideoToolbox | `VideoEncoder.Plain`, which doesn't compress | Size, times and number of frames. Lossy pictures differ |

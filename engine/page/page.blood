@@ -74,6 +74,7 @@ pub struct Page {
     /// The place of each name in `custom`, by atom.
     priv custom_at: std.Map<u32, u32>
     pub scrolls: Scrolls
+    priv anchors: Anchors
     pub options: Options
     pub fragments: nt.layout.Tree
     /// What layout keeps for the next one.
@@ -127,6 +128,8 @@ pub struct Page {
     priv marked: Vec<Marked>
     /// How often the elements that `decode()` was called on wanted an image since.
     priv image_changes: Vec<(nt.base.NodeRef, u32)>
+    /// How many of them [[take_known]] has seen.
+    priv looked: u64
     /// Rows of rare styles whose images have been asked for.
     priv seen_rare: u32
     /// As much of `Styles.rare_reuses`, and the `Styles.sweeps` that both are good for.
@@ -164,13 +167,13 @@ pub fn Page.new(key: std.crypto.SipKey, options: Options) -> Page {
     images.dpr = options.viewport.dpr
     Page {
         key
-        doc: nt.dom.Doc.new(), names: move names, ledger: nt.base.Ledger.new(), styles: move styles, cssom: Cssom.new(), states: nt.css.States.new(), finder: nt.css.Finder.new(), input: Input.new(), scrolls: Scrolls.new(), custom: [], custom_at: std.Map.new(), options
+        doc: nt.dom.Doc.new(), names: move names, ledger: nt.base.Ledger.new(), styles: move styles, cssom: Cssom.new(), states: nt.css.States.new(), finder: nt.css.Finder.new(), input: Input.new(), scrolls: Scrolls.new(), anchors: Anchors.new(), custom: [], custom_at: std.Map.new(), options
         fragments: nt.layout.Tree.new(), boxes: nt.layout.Kept.new(), display: nt.paint.List.new(), canvases: nt.canvas.Canvases.new()
         url: nt.net.Url.blank(), base_url: nt.net.Url.blank(), referrer: "", policy: .StrictOriginWhenCrossOrigin, ready: .Complete, stale: .Style
         times: Times { parse: none, load: none, style: none, layout: none, paint: none }
         record: .None, watch: .None, now: [], later: [], observed: false, mutations: [], below: .Layout, changes: [], parser: .None
         open_scripts: 0, unfinished: [], gathers: false, for_parser: false, locked: [], pending: [], imports: [], dead: [], net: nt.net.SessionRef.none(), net_owner: 0, now_ms: 0.0, from_parser: false, owns_net: false, store: nt.store.StoreRef.none(), tab: 0, owns_store: false, fonts: []
-        images: move images, files: nt.paint.SvgFiles.new(key), svg_boxes: .None, marked: [], image_changes: [], seen_rare: 1, seen_reused: 0, seen_sweeps: 0, sweep_at: SWEEP_AT, written: false
+        images: move images, files: nt.paint.SvgFiles.new(key), svg_boxes: .None, marked: [], image_changes: [], looked: 0, seen_rare: 1, seen_reused: 0, seen_sweeps: 0, sweep_at: SWEEP_AT, written: false
     }
 }
 
@@ -200,6 +203,7 @@ pub fn Page.observe(mut p: Page, on: bool) {
 pub fn Page.invalidate(mut p: Page, from_stage: Stale) {
     p.svg_boxes = .None
     if from_stage == .Layout { p.boxes.forget() }
+    if from_stage == .Paint { p.fragments.changes.all() }
     p.mark_stale(from_stage)
 }
 
@@ -228,6 +232,7 @@ fn Page.mark_stale(mut p: Page, from_stage: Stale) {
 /// `.Layout`, for boxes `.Paint`, for pixels `.Nothing`.
 pub fn Page.bring_to(mut p: Page, may_stay: Stale) needs { nt.text.Shaper } {
     p.settle()
+    if p.looked < p.marked.len() { take_known(mut p) }
     if !p.fonts.is_empty() { use_fonts(mut p) }
     let rounds: u32 = 0
     while p.stale > may_stay {
@@ -235,6 +240,7 @@ pub fn Page.bring_to(mut p: Page, may_stay: Stale) needs { nt.text.Shaper } {
         match p.stale {
             .Style => restyle(mut p)
             .Layout => {
+                hold_anchors(mut p)
                 p.boxes.layout(p.doc, mut p.styles, p.images, p.options.viewport, mut p.fragments, mut p.ledger)
                 request_fonts(mut p)
                 p.stale = .Paint
@@ -246,11 +252,14 @@ pub fn Page.bring_to(mut p: Page, may_stay: Stale) needs { nt.text.Shaper } {
                 p.svg_boxes = .None
                 p.input.moved_under = true
                 restore_offsets(mut p)
+                follow_moves(mut p)
+                follow_anchors(mut p)
                 count(mut p.times.layout, start)
                 if p.is_recording() { p.did(.Layout { boxes: p.fragments.fragments.len().to_u32() }, start) }
             }
             .Paint => {
                 nt.paint.paint_page(p.doc, p.names, p.states, mut p.styles, p.images, mut p.files, p.fragments, p.options.viewport, mut p.display, mut p.ledger)
+                p.fragments.changes.clear()
                 p.stale = .Nothing
                 if p.times.paint.runs == 0 { p.reached(.FirstPaint) }
                 count(mut p.times.paint, start)
@@ -334,12 +343,27 @@ pub fn Page.frame_due(p: Page, every: bool) -> Option<f64> {
     p.styles.frame_due(every)
 }
 
+/// Anchored boxes follow what was scrolled or stuck, and that is known only once there is a layout.
+/// See nt.layout's anchored.blood.
+priv fn follow_moves(mut p: Page) needs { nt.text.Shaper } {
+    let rounds: u32 = 0
+    while rounds < MAX_FOLLOWS && p.boxes.set_moves(p.fragments, p.scrolls.moves()) {
+        rounds += 1
+        p.boxes.layout(p.doc, mut p.styles, p.images, p.options.viewport, mut p.fragments, mut p.ledger)
+        restore_offsets(mut p)
+    }
+}
+
+/// Moving an anchored box can change how far its container scrolls.
+priv const MAX_FOLLOWS: u32 = 3
+
 /// Computes the styles that are out of date.
 priv fn restyle(mut p: Page) needs { nt.text.Shaper } {
     let start = std.perf.now_ns()
     flush_sheets(mut p)
     let v = p.options.viewport
     let changes = std.mem.take(mut p.changes)
+    note_fresh(mut p, changes)
     if p.styles.wants_sweep() {
         p.styles.sweep(p.boxes.styles_in(p.fragments))
     }
