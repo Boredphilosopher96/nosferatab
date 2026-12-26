@@ -34,7 +34,8 @@ constexpr size_t kMaxText = size_t(1) << 30;  // both libraries count in int32_t
 
 constexpr hb_codepoint_t kMissingVariation = 0xffffffff;
 
-struct Sized { uint32_t font; float size; uint32_t vs; bool color, tracked; };
+struct Vertical;
+struct Sized { uint32_t font; float size; uint32_t vs; bool color, tracked; float ascent = 0, descent = 0; std::shared_ptr<const Vertical> vertical = nullptr; };
 
 hb_position_t fixed(float v) { return hb_position_t(std::clamp(double(v) * 65536, double(INT32_MIN), double(INT32_MAX))); }
 float units(hb_position_t v) { return float(v) / 65536.f; }
@@ -77,6 +78,79 @@ hb_bool_t extents(hb_font_t *, void *data, hb_codepoint_t glyph, hb_glyph_extent
   *e = {fixed(r.left), fixed(-r.top), fixed(r.right - r.left), fixed(r.top - r.bottom)};
   return true;
 }
+// OpenTypeVerticalData of open_type_vertical_data.cc. A font with a wrong table counts as one without, up to
+// that table. Widths are those of the default instance, also of a variable font.
+struct Vertical {
+  float scale = 0;  // px in a font unit
+  std::vector<uint16_t> widths, heights;
+  std::vector<int16_t> bearings;
+  std::unordered_map<uint32_t, int16_t> origins;
+  bool has_origins = false;
+  int16_t origin = 0;
+
+  Vertical(uint32_t font, float size) {
+    auto head = read(font, HB_TAG('h', 'e', 'a', 'd'));
+    unsigned em = head.size() >= 20 ? u16(head, 18) : 0;
+    scale = size / float(em ? em : 1);
+    auto hhea = read(font, HB_TAG('h', 'h', 'e', 'a'));
+    size_t n = hhea.size() >= 36 ? u16(hhea, 34) : 0;
+    auto hmtx = read(font, HB_TAG('h', 'm', 't', 'x'));
+    if (!n || hmtx.size() < 4 * n) return;
+    for (size_t i = 0; i < n; i++) widths.push_back(u16(hmtx, 4 * i));
+    auto vhea = read(font, HB_TAG('v', 'h', 'e', 'a'));
+    size_t m = vhea.size() >= 36 ? u16(vhea, 34) : 0;
+    if (!m) return;
+    auto vorg = read(font, HB_TAG('V', 'O', 'R', 'G'));
+    if (vorg.size() >= 12) {
+      size_t k = u16(vorg, 6);
+      if (vorg.size() >= 8 + 4 * std::max<size_t>(k, 1)) {
+        has_origins = true;
+        origin = int16_t(u16(vorg, 4));
+        for (size_t i = 0; i < k; i++) origins[u16(vorg, 8 + 4 * i)] = int16_t(u16(vorg, 10 + 4 * i));
+      }
+    }
+    auto vmtx = read(font, HB_TAG('v', 'm', 't', 'x'));
+    if (vmtx.size() < 4 * m) return;
+    for (size_t i = 0; i < m; i++) heights.push_back(u16(vmtx, 4 * i));
+    if (has_origins || (vmtx.size() - 4 * m) % 2) return;
+    for (size_t i = 0; i < m; i++) bearings.push_back(int16_t(u16(vmtx, 4 * i + 2)));
+    for (size_t at = 4 * m; at < vmtx.size(); at += 2) bearings.push_back(int16_t(u16(vmtx, at)));
+  }
+  static std::vector<uint8_t> read(uint32_t font, uint32_t tag) {
+    std::vector<uint8_t> bytes(nt_sk_font_table(font, tag, nullptr, 0));
+    if (!bytes.empty()) nt_sk_font_table(font, tag, bytes.data(), bytes.size());
+    return bytes;
+  }
+  static uint16_t u16(const std::vector<uint8_t> &b, size_t at) { return uint16_t(b[at] << 8 | b[at + 1]); }
+  // Glyphs past the end have the last one's.
+  template <class T> static T last_of(const std::vector<T> &all, size_t at) { return all[std::min(at, all.size() - 1)]; }
+};
+const Vertical &vertical_of(Sized &s) {
+  if (!s.vertical) s.vertical = std::make_shared<Vertical>(s.font, s.size);
+  return *s.vertical;
+}
+hb_position_t advance_down(hb_font_t *, void *data, hb_codepoint_t glyph, void *) {
+  auto *s = static_cast<Sized *>(data);
+  const Vertical &v = vertical_of(*s);
+  return fixed(-(v.heights.empty() ? s->ascent + s->descent : float(Vertical::last_of(v.heights, glyph)) * v.scale));
+}
+hb_bool_t top_middle(hb_font_t *, void *data, hb_codepoint_t glyph, hb_position_t *x, hb_position_t *y, void *) {
+  auto *s = static_cast<Sized *>(data);
+  const Vertical &v = vertical_of(*s);
+  *x = v.widths.empty() ? 0 : fixed(float(Vertical::last_of(v.widths, glyph)) * v.scale / 2);
+  if (v.has_origins) {
+    auto own = v.origins.find(glyph);
+    *y = fixed(float(glyph && own != v.origins.end() ? own->second : v.origin) * v.scale);
+  } else if (!v.bearings.empty()) {
+    uint16_t id = glyph > 0xffff ? 0 : uint16_t(glyph);
+    nt_sk_rect r;
+    nt_sk_font_bounds(s->font, s->size, &id, 1, &r);
+    *y = fixed(float(Vertical::last_of(v.bearings, glyph)) * v.scale - r.top);
+  } else {
+    *y = fixed(s->ascent);
+  }
+  return true;
+}
 // IsVariationSequence of character_variation_sequences.cc. Of the first selectors, only some go with a given
 // letter, but fonts have no glyph for the other pairs, so all count here.
 bool is_sequence(hb_codepoint_t c, hb_codepoint_t selector) {
@@ -117,6 +191,8 @@ hb_font_funcs_t *funcs() {
   static hb_font_funcs_t *all = [] {
     hb_font_funcs_t *f = hb_font_funcs_create();
     hb_font_funcs_set_glyph_h_advances_func(f, advances, nullptr, nullptr);
+    hb_font_funcs_set_glyph_v_advance_func(f, advance_down, nullptr, nullptr);
+    hb_font_funcs_set_glyph_v_origin_func(f, top_middle, nullptr, nullptr);
     hb_font_funcs_set_glyph_extents_func(f, extents, nullptr, nullptr);
     hb_font_funcs_set_nominal_glyph_func(f, nominal, nullptr, nullptr);
     hb_font_funcs_set_nominal_glyphs_func(f, nominals, nullptr, nullptr);
@@ -424,7 +500,10 @@ int64_t nt_hb_shape(const nt_hb_run *run, const uint8_t *text, size_t len, const
   hb_buffer_t *b = buffer.get();
   hb_buffer_reset(b);
   hb_buffer_add_utf8(b, chars(text), int(len), run->start, int(run->end - run->start));
-  hb_buffer_set_direction(b, run->rtl ? HB_DIRECTION_RTL : HB_DIRECTION_LTR);
+  f.sized.ascent = run->ascent;
+  f.sized.descent = run->descent;
+  hb_direction_t way = run->upright ? HB_DIRECTION_TTB : HB_DIRECTION_LTR;
+  hb_buffer_set_direction(b, run->rtl ? HB_DIRECTION_REVERSE(way) : way);
   if (run->script) hb_buffer_set_script(b, hb_script_from_iso15924_tag(run->script));
   if (lang_len) hb_buffer_set_language(b, hb_language_from_string(chars(lang), int(lang_len)));
   hb_buffer_guess_segment_properties(b);
@@ -436,7 +515,7 @@ int64_t nt_hb_shape(const nt_hb_run *run, const uint8_t *text, size_t len, const
   hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(b, &n);
   for (size_t i = 0; i < std::min(size_t(n), cap); i++) {
     bool unsafe = hb_glyph_info_get_glyph_flags(&info[i]) & HB_GLYPH_FLAG_UNSAFE_TO_BREAK;
-    o[i] = {info[i].codepoint, info[i].cluster, unsafe, units(pos[i].x_advance), units(pos[i].x_offset), -units(pos[i].y_offset)};
+    o[i] = {info[i].codepoint, info[i].cluster, unsafe, run->upright ? -units(pos[i].y_advance) : units(pos[i].x_advance), units(pos[i].x_offset), -units(pos[i].y_offset)};
   }
   return n;
 }

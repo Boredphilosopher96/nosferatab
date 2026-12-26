@@ -8,6 +8,8 @@
     waiting.delete(id);
     if (error) w.reject(new Error(error)); else w.resolve(value);
   };
+  // The binding stands only in the page itself, so its frames ask through it.
+  if (!window.__wptDriver && window !== top) return void Object.assign(window.test_driver_internal, top.test_driver_internal);
   const call = (method, args) => new Promise((resolve, reject) => {
     const id = ++next;
     waiting.set(id, { resolve, reject });
