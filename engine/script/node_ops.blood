@@ -83,13 +83,16 @@ pub fn set_text_content(mut p: nt.page.Page, c: Call, n: nt.base.NodeId, value: 
     if kind != .Element && kind != .Fragment && kind != .ShadowRoot { return }
     // Blink keeps the text node when it is the only child and already says this.
     let first = p.doc.node(n).first
-    if !first.is_none() && p.doc.node(first).next.is_none() && p.doc.kind(first) == .Text && p.doc.text(first) == value && value.len() > 0 { return }
+    // Not while somebody observes mutations, who is to hear of it.
+    if !p.is_observed() && !first.is_none() && p.doc.node(first).next.is_none() && p.doc.kind(first) == .Text && p.doc.text(first) == value && value.len() > 0 { return }
     remove_children(mut p, c, n)
     if value.len() == 0 { return }
     let made = new_text(mut p, value.to_owned())
     if made.is_none() { throw_full() } else { place(mut p, n, made, nt.base.NodeId.none()) }
 }
 
+/// Joins each run of text nodes into its first one, and drops empty ones. Text above goes before text that
+/// follows, as in Blink's Node::normalize.
 priv fn normalize(mut p: nt.page.Page, c: Call, top: nt.base.NodeId) needs { Js } {
     let at = p.doc.next_in(top, top)
     while !at.is_none() {
@@ -103,14 +106,23 @@ priv fn normalize(mut p: nt.page.Page, c: Call, top: nt.base.NodeId) needs { Js 
             let more = p.doc.node(at).next
             if !more.is_none() && p.doc.kind(more) == .Text {
                 let joined = p.doc.text(at).to_owned()
+                let is_open = false
                 while !more.is_none() && p.doc.kind(more) == .Text {
                     let after = p.doc.node(more).next
-                    p.doc.ranges_joined(at, utf16_len(joined).to_u32(), more)
-                    joined.push(p.doc.text(more))
+                    if p.doc.text(more).len() > 0 {
+                        p.doc.ranges_joined(at, utf16_len(joined).to_u32(), more)
+                        joined.push(p.doc.text(more))
+                        is_open = true
+                        // An observer hears of each step.
+                        if p.is_observed() {
+                            p.doc.edit_text(at, joined.clone(), std.u32.MAX, 0, 0)
+                            is_open = false
+                        }
+                    }
                     take_out(mut p, c, more)
                     more = after
                 }
-                p.doc.edit_text(at, move joined, std.u32.MAX, 0, 0)
+                if is_open { p.doc.edit_text(at, move joined, std.u32.MAX, 0, 0) }
                 next = p.doc.next_in(at, top)
             }
         }
@@ -173,23 +185,28 @@ priv fn place_beside(mut p: nt.page.Page, c: Call, n: nt.base.NodeId, args: [Arg
     if parent.is_none() { return }
     let .Some(nodes) = nodes_from(mut p, args, text) else { return }
     if c.op == BEFORE {
-        let _ = place_all(mut p, parent, nodes, n, nt.base.NodeId.none())
+        let _ = place_all(mut p, c, parent, nodes, n, nt.base.NodeId.none())
         return
     }
     let next = p.doc.node(n).next
     if c.op == AFTER {
-        let _ = place_all(mut p, parent, nodes, next, nt.base.NodeId.none())
+        let _ = place_all(mut p, c, parent, nodes, next, nt.base.NodeId.none())
         return
     }
     while !next.is_none() && nodes.contains(next) { next = p.doc.node(next).next }
-    if place_all(mut p, parent, nodes, next, n) && !nodes.contains(n) { take_out(mut p, c, n) }
+    let _ = place_all(mut p, c, parent, nodes, next, n)
 }
 
 priv fn insert_child(mut p: nt.page.Page, c: Call, n: nt.base.NodeId, args: [Arg]) needs { Js } {
     let child = arg_node(p, arg(args, 0))
     let before = if c.op == INSERT_BEFORE { arg_node(p, arg(args, 1)) } else { nt.base.NodeId.none() }
     if !can_insert(p, n, child, before, nt.base.NodeId.none()) { return }
-    if before != child { place(mut p, n, child, before) }
+    // In front of itself: Blink takes it out and puts it back.
+    if before == child {
+        before = p.doc.node(child).next
+        p.doc.detach(child)
+    }
+    place(mut p, n, child, before)
     Js.ret_value(arg_value(args, 0))
 }
 
@@ -204,12 +221,11 @@ priv fn replace_child(mut p: nt.page.Page, c: Call, n: nt.base.NodeId, args: [Ar
         Js.throw_dom("NotFoundError", "The node to be replaced is not a child of this node.")
         return
     }
-    if child != old {
-        let next = p.doc.node(old).next
-        if next == child { next = p.doc.node(child).next }
-        take_out(mut p, c, old)
-        place(mut p, n, child, next)
-    }
+    let next = p.doc.node(old).next
+    if next == child { next = p.doc.node(child).next }
+    if p.doc.kind(child) != .Fragment { p.doc.detach(child) }
+    if child != old { take_out_replaced(mut p, c, old) }
+    place(mut p, n, child, next)
     Js.ret_value(arg_value(args, 1))
 }
 
@@ -301,15 +317,17 @@ priv fn node_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) nee
         APPEND | PREPEND => {
             let .Some(nodes) = nodes_from(mut p, args, text) else { return }
             let before = if c.op == PREPEND { p.doc.node(n).first } else { nt.base.NodeId.none() }
-            let _ = place_all(mut p, n, nodes, before, nt.base.NodeId.none())
+            let _ = place_all(mut p, c, n, nodes, before, nt.base.NodeId.none())
         }
         REPLACE_CHILDREN => {
             let .Some(nodes) = nodes_from(mut p, args, text) else { return }
             for i in 0..nodes.len() {
                 if !can_insert(p, n, nodes[i], nt.base.NodeId.none(), element_child(p, n, true)) { return }
             }
+            // One node that is a child already goes together with the others.
+            if p.is_observed() && !(nodes.len() == 1 && p.doc.node(nodes[0]).parent == n) { lift_nodes(mut p, nodes) }
             remove_children(mut p, c, n)
-            let _ = place_all(mut p, n, nodes, nt.base.NodeId.none(), nt.base.NodeId.none())
+            let _ = place_all(mut p, c, n, nodes, nt.base.NodeId.none(), nt.base.NodeId.none())
         }
         BEFORE | AFTER | REPLACE_WITH => place_beside(mut p, c, n, args, text)
         REMOVE => take_out(mut p, c, n)

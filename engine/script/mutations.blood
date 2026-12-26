@@ -16,6 +16,8 @@ priv struct Watch {
     filter: Option<Vec<nt.base.Atom>>
     /// Follows a removed subtree until the records are delivered.
     transient: bool
+    /// The node that `observe` was called with.
+    source: nt.base.NodeRef
 }
 
 priv struct Watched { generation: u32, list: Vec<Watch> }
@@ -77,36 +79,14 @@ pub fn Observers.live_records(o: Observers) -> u64 { o.records.len() - o.free_re
 
 // From changes to records
 
-/// Nodes added or removed in one place by one operation.
+/// Nodes that one operation added, removed or replaced in one place.
 priv struct Group {
     parent: nt.base.NodeId
     added: Vec<nt.base.NodeId>
     removed: Vec<nt.base.NodeId>
-    /// What followed the last removed node.
+    /// The siblings around the place.
+    prev: nt.base.NodeId
     next: nt.base.NodeId
-}
-
-/// Every node from `n` up to `end` arrived in this batch.
-priv fn is_new_run(d: nt.dom.Doc, batch: [nt.page.Mutation], n: nt.base.NodeId, end: nt.base.NodeId) -> bool {
-    let at = n
-    while !at.is_none() && at != end {
-        let found = false
-        for m in batch { if m.change is .Inserted { node } && node == at { found = true } }
-        if !found { return false }
-        at = d.node(at).next
-    }
-    at == end
-}
-
-priv fn takes_added(d: nt.dom.Doc, g: Group, batch: [nt.page.Mutation], n: nt.base.NodeId) -> bool {
-    if g.added.len() > 0 { return d.node(n).prev == g.added[g.added.len() - 1] }
-    is_new_run(d, batch, n, g.next)
-}
-
-priv fn takes_removed(g: Group, n: nt.base.NodeId, next: nt.base.NodeId) -> bool {
-    // `replaceWith` adds first.
-    if g.added.len() > 0 { return g.removed.is_empty() && next == g.added[0] }
-    g.next == n
 }
 
 /// Who wants a change at `target`, and whether with the old value.
@@ -159,9 +139,7 @@ priv fn add_records(p: nt.page.Page, mut o: Observers, mut objects: Objects, tar
         if g is .Some(x) {
             r.added = objects.add(.Static { nodes: [p.doc.handle(n) for n in x.added] })
             r.removed = objects.add(.Static { nodes: [p.doc.handle(n) for n in x.removed] })
-            let next = if x.added.is_empty() { x.next } else { p.doc.node(x.added[x.added.len() - 1]).next }
-            if !next.is_none() && p.doc.node(next).parent != x.parent { next = nt.base.NodeId.none() }
-            let prev = if x.added.len() > 0 { p.doc.node(x.added[0]).prev } else if next.is_none() { p.doc.node(x.parent).last } else { p.doc.node(next).prev }
+            let (prev, next) = (x.prev, x.next)
             if !prev.is_none() {
                 r.prev = .Some(p.doc.handle(prev))
                 pinned.push(p.doc.handle(prev))
@@ -204,26 +182,33 @@ priv fn watch(mut o: Observers, r: nt.base.NodeRef, move x: Watch) {
     o.watched.insert(r.node.raw, w)
 }
 
-priv fn flush(p: nt.page.Page, mut o: Observers, mut objects: Objects, mut open: Vec<Group>) {
-    for g in move std.mem.take(mut open) {
+priv fn flush(p: nt.page.Page, mut o: Observers, mut objects: Objects, mut open: Option<Group>) {
+    if std.mem.replace(mut open, .None) is .Some(g) {
         let parent = g.parent
         add_records(p, mut o, mut objects, parent, .ChildList, nt.base.Atom.none(), .None, .Some(move g))
     }
 }
 
-priv fn record_changes(p: nt.page.Page, mut o: Observers, mut objects: Objects, batch: [nt.page.Mutation]) {
-    // One operation can move nodes from one parent to another, one by one.
-    let open: Vec<Group> = []
-    // Where each node is taken from later in the batch, by the place of that entry, last first.
-    let left: Map<u32, Vec<(u64, nt.base.NodeId)>> = Map.new()
-    for i in 0..batch.len() {
-        let at = batch.len() - 1 - i
-        if batch[at].change is .Removed { parent, node, .. } {
-            let all = left.remove(node.raw) ?? []
-            all.push((at, parent))
-            left.insert(node.raw, all)
-        }
+/// Whether `n` or something above it came into its place after entry `k`. It was no part of the observed
+/// tree then, like what a parser makes for `innerHTML`.
+priv fn comes_later(d: nt.dom.Doc, last: Map<u32, u64>, n: nt.base.NodeId, k: u64) -> bool {
+    let at = n
+    while !at.is_none() {
+        let arrives = (try last.get(at.raw)).ok() ?? 0
+        if arrives > k { return true }
+        at = d.node(at).parent
     }
+    false
+}
+
+/// One record for each node that goes, and one for all nodes that arrive side by side, together with those
+/// that made way for them. That is what Blink's ChildListMutationAccumulator makes of the same steps.
+priv fn record_changes(p: nt.page.Page, mut o: Observers, mut objects: Objects, batch: [nt.page.Mutation]) {
+    let open: Option<Group> = .None
+    // Where each node arrives for the last time. The parser reports nodes from the top down, one by one.
+    let last: Map<u32, u64> = Map.new()
+    for k in 0..batch.len() { if batch[k].change is .Inserted { node } && !batch[k].from_parser { last.insert(node.raw, k) } }
+    let emptied = nt.base.NodeId.none()
     for k in 0..batch.len() {
         let m = batch[k]
         match m.change {
@@ -236,50 +221,57 @@ priv fn record_changes(p: nt.page.Page, mut o: Observers, mut objects: Objects, 
                 add_records(p, mut o, mut objects, node, .CharacterData, nt.base.Atom.none(), m.old, .None)
             }
             .Inserted { node } => {
-                let parent = p.doc.node(node).parent
-                let moved = false
-                if left.get_view(node.raw) is .Some(all) {
-                    // The nearest one after this entry says where the node was in between.
-                    for j in 0..all.len() {
-                        let x = all[j]
-                        if x.0 > k {
-                            parent = x.1
-                            moved = true
+                let .Some(at) = m.spot else { continue }
+                if !last.is_empty() && comes_later(p.doc, last, at.parent, k) { continue }
+                let joins = false
+                if !m.from_parser && open is .Some(g) && g.parent == at.parent && at.next == g.next {
+                    joins = at.prev == (if g.added.is_empty() { g.prev } else { g.added[g.added.len() - 1] })
+                }
+                if !joins {
+                    flush(p, mut o, mut objects, mut open)
+                    open = .Some(Group { parent: at.parent, added: [], removed: [], prev: at.prev, next: at.next })
+                }
+                if std.mem.replace(mut open, .None) is .Some(g) {
+                    g.added.push(node)
+                    open = .Some(move g)
+                }
+            }
+            .Removed { parent, node, .. } => {
+                let .Some(at) = m.spot else { continue }
+                if p.doc.kind(parent) == .Fragment {
+                    // A fragment that is inserted loses all its nodes at once, before they arrive.
+                    if parent == emptied { continue }
+                    emptied = parent
+                    let all: Vec<nt.base.NodeId> = []
+                    let next = nt.base.NodeId.none()
+                    for x in batch[k..] {
+                        if x.change is .Removed { parent: q, node: n, .. } && q == parent && x.spot is .Some(y) {
+                            all.push(n)
+                            next = y.next
                         }
                     }
+                    let g = Group { parent, added: [], removed: move all, prev: at.prev, next }
+                    add_records(p, mut o, mut objects, parent, .ChildList, nt.base.Atom.none(), .None, .Some(move g))
+                    continue
                 }
-                if parent.is_none() || p.doc.kind(node) == .ShadowRoot { continue }
-                let i = open_group(p.doc, mut open, parent)
-                if !is_fresh(open[i]) && !moved && !takes_added(p.doc, open[i], batch, node) {
+                let joins = false
+                if at.makes_way && open is .Some(g) { joins = g.parent == parent && g.added.is_empty() && g.next == node && at.prev == g.prev }
+                if !joins {
                     flush(p, mut o, mut objects, mut open)
-                    i = open_group(p.doc, mut open, parent)
+                    open = .Some(Group { parent, added: [], removed: [], prev: at.prev, next: at.next })
                 }
-                open[i].added.push(node)
-            }
-            .Removed { parent, node, next } => {
-                let i = open_group(p.doc, mut open, parent)
-                if !is_fresh(open[i]) && !takes_removed(open[i], node, next) {
-                    flush(p, mut o, mut objects, mut open)
-                    i = open_group(p.doc, mut open, parent)
+                if std.mem.replace(mut open, .None) is .Some(g) {
+                    g.removed.push(node)
+                    g.next = at.next
+                    open = .Some(move g)
                 }
-                open[i].removed.push(node)
-                open[i].next = next
+                if !at.makes_way { flush(p, mut o, mut objects, mut open) }
                 follow_removed(p.doc, mut o, parent, node)
             }
             .HandlerSet { .. } => {}
         }
     }
     flush(p, mut o, mut objects, mut open)
-}
-
-priv fn is_fresh(g: Group) -> bool { g.added.is_empty() && g.removed.is_empty() }
-
-/// The open group of a parent, or a new one.
-priv fn open_group(d: nt.dom.Doc, mut open: Vec<Group>, parent: nt.base.NodeId) -> u64 {
-    if open.find_index({ g => g.parent == parent }) is .Some(i) { return i }
-    let _ = d
-    open.push(Group { parent, added: [], removed: [], next: nt.base.NodeId.none() })
-    open.len() - 1
 }
 
 /// Turns what the page collected into records, and asks for a microtask that delivers them.
@@ -290,6 +282,15 @@ pub fn queue_mutations(h: Host) needs { Js } {
         let made = h.realm() { mut r =>
             let _ = with_objects(h.objects) { mut objects => record_changes(p, mut r.observers, mut objects, batch) }
             if r.observers.scheduled { return Option.None }
+            // What was removed is observed until then, also when nobody asked to hear of the removal.
+            if !r.observers.transients.is_empty() {
+                for row in r.observers.rows {
+                    if row.live {
+                        r.observers.scheduled = true
+                        return Option.Some(row.world)
+                    }
+                }
+            }
             for row in r.observers.rows {
                 if row.records.len() > 0 {
                     r.observers.scheduled = true
@@ -553,7 +554,7 @@ priv fn observe(c: Call, args: [Arg]) needs { Js } {
     let dict = arg(args, 1)
     let x = Watch {
         observer: c.this.at, kinds: [false, false, false], subtree: false, old_attribute: false, old_text: false
-        filter: .None, transient: false
+        filter: .None, transient: false, source: nt.base.NodeRef { node: nt.base.NodeId.none(), generation: 0 }
     }
     let attributes: Option<bool> = .None
     let text: Option<bool> = .None
@@ -567,18 +568,20 @@ priv fn observe(c: Call, args: [Arg]) needs { Js } {
         }
         let .Some(old_attribute) = get_property(c, dict, "attributeOldValue", mut bytes) else { return }
         x.old_attribute = old_attribute.is_true()
+        let tells_attribute = !is_a(old_attribute, .Undefined)
         let .Some(a) = get_property(c, dict, "attributes", mut bytes) else { return }
         if !is_a(a, .Undefined) { attributes = .Some(a.is_true()) }
         let .Some(t) = get_property(c, dict, "characterData", mut bytes) else { return }
         if !is_a(t, .Undefined) { text = .Some(t.is_true()) }
         let .Some(old_text) = get_property(c, dict, "characterDataOldValue", mut bytes) else { return }
         x.old_text = old_text.is_true()
+        let tells_text = !is_a(old_text, .Undefined)
         let .Some(children) = get_property(c, dict, "childList", mut bytes) else { return }
         x.kinds[0] = children.is_true()
         let .Some(subtree) = get_property(c, dict, "subtree", mut bytes) else { return }
         x.subtree = subtree.is_true()
-        x.kinds[1] = attributes ?? (x.old_attribute || x.filter.is_some())
-        x.kinds[2] = text ?? x.old_text
+        x.kinds[1] = attributes ?? (tells_attribute || x.filter.is_some())
+        x.kinds[2] = text ?? tells_text
     }
     let wrong = if !x.kinds[0] && !x.kinds[1] && !x.kinds[2] && !x.old_attribute && !x.old_text && x.filter.is_none() {
         "The options object must set at least one of 'attributes', 'characterData', or 'childList' to true."
@@ -604,9 +607,19 @@ priv fn observe(c: Call, args: [Arg]) needs { Js } {
             if !r.observers.rows[at].nodes.contains(target) { r.observers.rows[at].nodes.push(target) }
             // Observing a node again replaces the options.
             if r.observers.watched.remove(target.node.raw) is .Some(before) {
+                let again = before.list.find_index({ y => y.observer == id && !y.transient }).is_some()
                 before.list.retain({ y => y.observer != id || y.transient })
                 r.observers.watched.insert(target.node.raw, before)
+                // It also ends what follows subtrees that were removed from this node.
+                if again {
+                    for raw in r.observers.transients {
+                        let .Some(all) = r.observers.watched.remove(raw) else { continue }
+                        all.list.retain({ y => !(y.transient && y.observer == id && y.source == target) })
+                        r.observers.watched.insert(raw, all)
+                    }
+                }
             }
+            w.source = target
             watch(mut r.observers, target, w)
             for v in sweep_dead(p.doc, mut r.observers) { out.push(v) }
             out
