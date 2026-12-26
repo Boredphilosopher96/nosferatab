@@ -15,7 +15,7 @@ extern "C" {
 #define NT_API __attribute__((visibility("default")))
 
 typedef struct { float ascent, descent, leading, x_height, cap_height, underline_position, underline_thickness;
-                 uint32_t units_per_em, tall_ascent; } nt_sk_metrics;
+                 uint32_t units_per_em, tall_ascent; float avg_width, max_width; } nt_sk_metrics;
 typedef struct { float left, top, right, bottom; } nt_sk_rect;
 typedef struct { uint32_t tag; float value; } nt_sk_axis;
 /* nt.paint.Tile */
