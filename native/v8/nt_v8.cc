@@ -739,7 +739,7 @@ bool quick_answer(const Method &m, const v8::FunctionCallbackInfo<Value> &info) 
   for (size_t i = 0; i < argc; i++) {
     Local<Value> v = info[int(i)];
     switch (m.args[i]) {
-      case 'S': case 'E':
+      case 'S': case 's': case 'E':
         if (!text.add(rt->iso, v, args[i])) return false;
         break;
       case 'N':
