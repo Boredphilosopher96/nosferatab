@@ -1,0 +1,132 @@
+/// The changes that scripts make by the hundred thousand while they build a page, in as few steps as
+/// they need when nothing out of the ordinary is going on.
+///
+/// The shim offers such a call here first, with [[QUICK]] in the operation. Then the arguments are bare: a
+/// node is an id without a handle, and a text is a string that the script passed, not converted. What isn't
+/// answered with [[Js.ret_changed]] must not have changed anything, and the shim makes the ordinary call
+/// for it. So every exception, and all that needs more than the page, stays with that one.
+namespace nt.script
+
+/// Marks a call that may be left unanswered.
+pub const QUICK: u32 = 0x2000_0000
+/// Runs what an answered call left to do once the page is back.
+pub const QUICK_REST: u32 = QUICK
+
+/// What [[Js.ret_changed]] answers with.
+pub const CHANGED: u32 = 1
+pub const CHANGED_FIRST: u32 = 2
+pub const MADE: u32 = 3
+/// Is added when something is left to do.
+pub const MORE: u32 = 4
+
+/// Whether the shim should offer calls of this operation to [[quick_call]] first.
+pub fn is_quick(op: u32) -> bool {
+    if op & REFLECTED != 0 { return op >> 16 == (REFLECTED | SETS) >> 16 | AS_TEXT }
+    op is CREATE_ELEMENT | CREATE_TEXT | APPEND_CHILD | INSERT_BEFORE | REMOVE_CHILD | SET_ATTRIBUTE
+        || op == TEXT_CONTENT | SETS || op == NODE_VALUE | SETS || op == DATA | SETS
+}
+
+pub fn quick_call(c: Call, args: [Arg], text: view str) needs { Js, nt.text.Shaper } {
+    if c.op == QUICK_REST { return settle(c) }
+    let _ = c.host.page.with() { mut p => if p.is_quiet() && !p.owes_frame { change(mut p, c, args, text) } }
+}
+
+/// Whether a change here would be the first since the last layout. Reports name the script that made
+/// that one, which the ordinary call finds out.
+@inline priv fn is_first_change(p: nt.page.Page, node: nt.dom.Node) -> bool {
+    node.flags & nt.dom.CONNECTED != 0 && p.stale != .Style
+}
+
+/// Whether taking `n` out could take the focus along.
+@inline priv fn holds_focus(p: nt.page.Page, n: nt.base.NodeId) -> bool {
+    !p.states.focus.is_none() && p.doc.is_within_host(p.states.focus, n)
+}
+
+priv fn change(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) needs { Js } {
+    let n = nt.base.NodeId { raw: c.this.at }
+    let node = p.doc.node(n)
+    let op = c.op & ~QUICK
+    match op {
+        CREATE_ELEMENT | CREATE_TEXT if n != nt.dom.ROOT || p.doc.is_xml(n) => {}
+        CREATE_ELEMENT => {
+            let name = p.names.intern(arg_text(args, 0, text))
+            // Other names can be invalid, in capitals, or those of custom elements. 1 stands for no tag.
+            if name.raw.to_u64() >= nt.base.names.NAME_COUNT || TAG_INTERFACES[name.raw.to_u64()] == 1 { return }
+            made(mut p, p.doc.create_element(name, .Html) ?? nt.base.NodeId.none())
+        }
+        CREATE_TEXT => made(mut p, new_text(mut p, arg_text(args, 0, text).to_owned()))
+        APPEND_CHILD | INSERT_BEFORE => {
+            let child = nt.base.NodeId { raw: args[0].at }
+            let before = if op == INSERT_BEFORE { nt.base.NodeId { raw: args[1].at } } else { nt.base.NodeId.none() }
+            if can_place(p, n, node, child, before) {
+                place_one(mut p, n, child, before)
+                changed(mut p, CHANGED_FIRST)
+            }
+        }
+        REMOVE_CHILD => {
+            let child = nt.base.NodeId { raw: args[0].at }
+            if p.doc.node(child).parent != n || is_first_change(p, node) || holds_focus(p, child) { return }
+            take_out(mut p, c, child)
+            changed(mut p, CHANGED_FIRST)
+        }
+        _ => {
+            if is_first_change(p, node) { return }
+            let value = arg_text(args, args.len() - 1, text)
+            if op & REFLECTED != 0 { p.doc.set_attr(mut p.names, n, nt.base.Atom { raw: op & 0xffff }, value.to_owned()) }
+            else if op == SET_ATTRIBUTE {
+                let name = arg_text(args, 0, text)
+                if !is_attribute_name(name) || has_upper(name) || p.doc.has_spaced() { return }
+                let atom = p.names.intern(name)
+                sync_attr(mut p, n, atom)
+                p.doc.set_attr(mut p.names, n, atom, value.to_owned())
+            } else if op == NODE_VALUE | SETS && node.kind == .Element || !set_only_text(mut p, n, node, value) { return }
+            changed(mut p, CHANGED)
+        }
+    }
+}
+
+/// The text of a text node, or of an element with no children or only a text.
+priv fn set_only_text(mut p: nt.page.Page, n: nt.base.NodeId, node: nt.dom.Node, value: view str) -> bool needs { Js } {
+    if node.kind is .Text | .Comment {
+        p.doc.set_text(n, value.to_owned())
+        return true
+    }
+    if node.kind != .Element { return false }
+    if !node.first.is_none() {
+        // No script has seen the text node that is there, so it can as well say the new text as go.
+        let only = p.doc.node(node.first)
+        if !only.next.is_none() || !is_plain_text(p.doc, node.first) || only.flags & (nt.dom.WRAPPED | nt.dom.HELD) != 0 || value.len() == 0 || p.doc.has_ranges() { return false }
+        if p.doc.text(node.first) != value { p.doc.set_text(node.first, value.to_owned()) }
+        return true
+    }
+    if value.len() > 0 {
+        let made = new_text(mut p, value.to_owned())
+        if made.is_none() { return false }
+        place_one(mut p, n, made, nt.base.NodeId.none())
+    }
+    true
+}
+
+/// [[can_insert]] for an element or a text that goes into an element, or into a fragment.
+priv fn can_place(p: nt.page.Page, parent: nt.base.NodeId, host: nt.dom.Node, child: nt.base.NodeId, before: nt.base.NodeId) -> bool {
+    let kid = p.doc.node(child)
+    if !(host.kind is .Element | .Fragment | .ShadowRoot) || !(kid.kind is .Element | .Text | .Comment) { return false }
+    if is_first_change(p, host) || child == before { return false }
+    if !before.is_none() && p.doc.node(before).parent != parent { return false }
+    if !kid.parent.is_none() && (holds_focus(p, child) || is_first_change(p, kid)) { return false }
+    // Only something with nodes below it can be around its new parent.
+    if p.doc.is_leaf(child) { child != parent } else { !p.doc.is_within_host(parent, child) }
+}
+
+/// Answers with a new node, which is a tree of its own.
+priv fn made(mut p: nt.page.Page, n: nt.base.NodeId) needs { Js } {
+    if n.is_none() { return }
+    p.doc.set_wrapped(n, true)
+    Js.ret_changed(MADE, p.doc.handle(n), interface_of(p, n), p.doc)
+}
+
+priv fn changed(mut p: nt.page.Page, answer: u32) needs { Js } {
+    p.settle()
+    let more = if p.is_quiet() { 0 } else { MORE }
+    Js.ret_changed(answer | more, nt.base.NodeRef { node: nt.base.NodeId.none(), generation: 0 }, 0, p.doc)
+}
