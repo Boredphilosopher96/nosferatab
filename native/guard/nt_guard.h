@@ -51,6 +51,10 @@ int32_t nt_guard_either(int32_t a, int32_t b);
 
 /* Keeps debuggers away, and memory out of crash files. Can't be undone. */
 void nt_guard_harden(void);
+
+/* Whether the system keeps foreign libraries and debuggers out of this program, which on macOS depends on
+ * how it was signed. */
+int32_t nt_guard_is_hardened(void);
 /* Enters the sandbox with a policy in the language of sandbox-exec, for good. */
 int32_t nt_guard_confine(const uint8_t *policy, size_t policy_len);
 /* Asks the sandbox of this process, without trying: 0 looks up a system service, 1 reads and 2 writes a

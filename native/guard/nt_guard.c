@@ -427,6 +427,23 @@ void nt_guard_harden(void) {
 }
 
 #ifdef __APPLE__
+/* Not in a public header, but the system's own tools and Chromium call it. The flags are in cs_blobs.h of
+ * Apple's kernel sources. */
+extern int csops(pid_t pid, unsigned int what, void *out, size_t out_len);
+enum { CS_STATUS = 0, CS_VALID_FLAG = 0x1, CS_DEBUGGABLE_FLAG = 0x4, CS_RUNTIME_FLAG = 0x10000 };
+#endif
+
+int32_t nt_guard_is_hardened(void) {
+#ifdef __APPLE__
+  uint32_t flags = 0;
+  if (csops(getpid(), CS_STATUS, &flags, sizeof flags) != 0) return 0;
+  return (flags & CS_VALID_FLAG) && (flags & CS_RUNTIME_FLAG) && !(flags & CS_DEBUGGABLE_FLAG);
+#else
+  return 0;
+#endif
+}
+
+#ifdef __APPLE__
 /* Part of the system's library. The first is public but marked as outdated since 10.8, without anything
  * in its place for command-line tools. Chromium and Safari use it. The second is how both test theirs. */
 extern int sandbox_init(const char *profile, uint64_t flags, char **error);

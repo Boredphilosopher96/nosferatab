@@ -101,6 +101,10 @@ if "--online" in sys.argv:
     check("a public server's certificate is accepted", good, said)
 
 if is_mac:
+    # The loader prints this for a program that accepts orders from its environment. Those could also name
+    # a library to load.
+    r = subprocess.run([program, "--version"], env={**os.environ, "DYLD_PRINT_LIBRARIES": "1"}, capture_output=True, text=True)
+    check("the loader takes no orders from outside", r.returncode == 0 and "dyld" not in r.stderr, r.stderr[:200])
     said, good = a.tool("open", url=str(outside / "private.html"))
     check("a file elsewhere stays closed", not good, said)
     said, good = a.tool("open", url="/private/etc/zshrc")

@@ -147,9 +147,9 @@ Touch ID or the Mac's password. This is a plan, not built yet:
 - It doesn't limit what an agent does once it is signed in.
 
 **This only holds if nobody can go around our program.** Another program that wants the key gets the Keychain's prompt.
-But our builds are signed without the hardened runtime, so a shell could load a library into ours
-(`DYLD_INSERT_LIBRARIES`) and read the key as if it were us. Builds for real passwords need the hardened runtime, with
-the exception for V8's compiler, and that has to be measured and tested on a Mac.
+But a shell could load a library into ours (`DYLD_INSERT_LIBRARIES`) and read the key as if it were us. The hardened
+runtime of macOS stops that. `tools/sign-mac.sh` signs a build with it, and gives up only what V8's compiler needs.
+A build without it refuses to use the Keychain and says why.
 
 ### Can one signature stop the prompt after each build?
 
@@ -290,7 +290,8 @@ Said plainly, so that nobody relies on it:
 | Profiles | Cookies are built (`app/profile.blood`, `agent/driver/profile.blood`). Storage comes with `nt.store` |
 | Sandbox | Written, not yet run on a Mac |
 | `login` with a live view | |
-| Asking the person, hardened runtime | Before anyone stores a real password |
+| Hardened runtime | Written (`tools/sign-mac.sh`), not yet run on a Mac |
+| Asking the person | Before anyone stores a real password |
 | `--in-page` | |
 
 **How it is tested:** `harness/idp/check.py out/nosferatab` starts a local identity provider with a made-up account, which asks for
