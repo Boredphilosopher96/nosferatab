@@ -44,17 +44,14 @@ struct Method {
   std::string args;  // one letter per declared argument
   uint32_t required;
   bool rest;
-};
-struct Accessor {
-  std::string name;
-  v8::Global<v8::FunctionTemplate> get, set;
+  double constant;
 };
 struct Interface {
   std::string name;
   int32_t parent;
-  v8::Global<v8::FunctionTemplate> tmpl;
+  v8::Global<v8::FunctionTemplate> tmpl;  // empty until something needs it, see template_of
   Method *construct = nullptr;
-  std::deque<Accessor> accessors;
+  std::vector<Method *> members;  // everything but the constructor and the traps
   Method *traps[NT_V8_NAMED_KEYS + 1] = {};
 };
 
@@ -140,6 +137,8 @@ struct nt_v8_rt {
   std::deque<Method> methods;  // stable addresses
   std::deque<Interface> interfaces;
   int32_t window = -1;
+  bool has_global = false;     // the global object's template is complete
+  v8::Global<v8::Context> spare;  // for the next world
   std::vector<std::unique_ptr<World>> worlds;
   std::deque<Slot> slots;
   std::vector<uint32_t> free_slots;
@@ -187,5 +186,8 @@ inline v8::MaybeLocal<v8::String> nt_str(v8::Isolate *iso, const void *s, size_t
   if (n > size_t(v8::String::kMaxLength)) return {};
   return v8::String::NewFromUtf8(iso, n ? static_cast<const char *>(s) : "", t, int(n));
 }
+// Whether a value is the wrapper of a node, and which. `v` points to where its handle does.
+bool nt_node_of(const Value *v, nt_v8_node *);
+Local<Value> nt_value(nt_v8_rt *, nt_v8_val);
 void nt_inspector_world(nt_v8_rt *, World *, bool open);
 void nt_inspector_free(nt_v8_rt *);

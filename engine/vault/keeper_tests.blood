@@ -1,0 +1,92 @@
+namespace nt.vault
+
+priv const FORM_TYPE: str = "application/x-www-form-urlencoded"
+
+priv fn made() -> Keeper fails { Refusal, BadSecret } {
+    let v = Vault.new()
+    v.add(Secret { name: "okta", origins: ["https://acme.okta.com"], user: "sam@acme.test", password: "correct horse", code_key: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", path: "", made: 0.0 })?
+    v.add(Secret { name: "bank", origins: ["https://bank.test"], user: "", password: "battery staple", code_key: "", path: "/login", made: 0.0 })?
+    v.add(Secret { name: "other", origins: ["https://other.test"], user: "x", password: "never granted", code_key: "", path: "", made: 0.0 })?
+    Keeper.new(v, ["okta", "bank"])?
+}
+
+/// The code of the refusal, or what was issued.
+priv fn issued(mut k: Keeper, name: view str, part: SecretPart, origin: view str, room: u64) -> str needs { std.sys.Random } {
+    let r: Result<str, Refusal> = try k.issue(name, part, origin, room, 59_000.0)
+    match move r { .Ok(s) => s, .Err(e) => "!${e.code}" }
+}
+
+/// The body that goes out, or why none does.
+priv fn sent(mut k: Keeper, url: view str, method: view str, body: view str, now: f64) -> str {
+    let r: Result<Admitted, Refusal> = try k.admit(url, method, FORM_TYPE, std.bytes.of_str(body), false, now)
+    match move r { .Ok(a) => std.text.from_utf8_lossy(a.body), .Err(e) => "!${e.message}" }
+}
+
+test "a page gets a stand-in, and only at the origin of the secret" {
+    provide { std.sys.Random.Live } {
+        let k = made()?
+        let t = issued(mut k, "okta", .Password, "https://acme.okta.com", 1000)
+        assert t.len() == STAND_IN_LEN && t.starts_with("Nt1-") && t != issued(mut k, "okta", .Password, "https://acme.okta.com", 1000)
+        assert issued(mut k, "okta", .Password, "https://acme.okta.com", 16).len() == 16
+        assert issued(mut k, "okta", .Password, "https://acme.okta.com", 8) == "!field_too_short"
+        assert issued(mut k, "okta", .User, "https://acme.okta.com", 1000) == "sam@acme.test"
+        assert issued(mut k, "okta", .Code, "https://acme.okta.com", 6) == "287082"
+        for o in ["https://acme-okta.com", "https://acme.okta.com.evil.test", "http://acme.okta.com", "https://acme.okta.com:8443", "https://okta.com", "null", ""] {
+            for part in [SecretPart.User, SecretPart.Password, SecretPart.Code] { assert issued(mut k, "okta", part, o, 1000) == "!wrong_origin" }
+        }
+        assert issued(mut k, "other", .Password, "https://other.test", 1000) == "!unknown_secret"
+        assert issued(mut k, "bank", .User, "https://bank.test", 1000) == "!no_user"
+        assert issued(mut k, "bank", .Code, "https://bank.test", 1000) == "!no_code"
+        let shown = std.json.encode(k.known())
+        assert !shown.contains("horse") && !shown.contains("GEZD") && shown.contains("sam@acme.test")
+    }
+}
+
+test "the password goes only where it belongs" {
+    provide { std.sys.Random.Live } {
+        let k = made()?
+        let t = issued(mut k, "okta", .Password, "https://acme.okta.com", 1000)
+        let body = "user=sam&password=$t"
+        // None of these uses the stand-in up.
+        for bad in ["https://evil.test/login", "https://acme.okta.com.evil.test/login", "http://acme.okta.com/login", "https://acme.okta.com:444/login", "https://acme.okta.com@evil.test/login", "ftp://acme.okta.com/", "x"] {
+            assert sent(mut k, bad, "POST", body, 60_000.0).starts_with("!")
+        }
+        assert sent(mut k, "https://acme.okta.com/login", "GET", body, 60_000.0).starts_with("!a GET")
+        assert sent(mut k, "https://acme.okta.com/login", "POST", "text=I+am+$t", 60_000.0).starts_with("!the page sends the password inside")
+        assert sent(mut k, "https://acme.okta.com/login", "POST", "a=$t&b=$t", 60_000.0).starts_with("!the page sends the password more")
+        assert sent(mut k, "https://acme.okta.com/login?next=%2F", "POST", body, 60_000.0) == "user=sam&password=correct+horse"
+        // The first place decides.
+        assert sent(mut k, "https://acme.okta.com/profile", "POST", "name=$t", 60_000.0).starts_with("!the password went to /login first")
+        for _ in 0..3 { assert sent(mut k, "https://acme.okta.com/login", "POST", body, 60_000.0).ends_with("horse") }
+        assert sent(mut k, "https://acme.okta.com/login", "POST", body, 60_000.0).starts_with("!the page sent the password 4 times")
+    }
+}
+
+test "a stand-in ends, and a path can be fixed" {
+    provide { std.sys.Random.Live } {
+        let k = made()?
+        let t = issued(mut k, "okta", .Password, "https://acme.okta.com", 1000)
+        assert sent(mut k, "https://acme.okta.com/login", "POST", "password=$t", 59_000.0 + 300_001.0).starts_with("!the password was filled more")
+        let b = issued(mut k, "bank", .Password, "https://bank.test", 1000)
+        assert sent(mut k, "https://bank.test/profile", "POST", "password=$b", 60_000.0).starts_with("!bank may only be sent to /login")
+        assert sent(mut k, "https://bank.test/login", "POST", "password=$b", 60_000.0) == "password=battery+staple"
+        // One secret's stand-in means nothing at another's origin.
+        let u = issued(mut k, "okta", .Password, "https://acme.okta.com", 1000)
+        assert sent(mut k, "https://bank.test/login", "POST", "password=$u", 60_000.0).starts_with("!the request has no password")
+        let unchecked: Result<Admitted, Refusal> = try k.admit("https://acme.okta.com/login", "POST", FORM_TYPE, std.bytes.of_str("password=$u"), true, 60_000.0)
+        assert unchecked.is_err()
+    }
+}
+
+test "an answer that repeats the password shows the stand-in" {
+    provide { std.sys.Random.Live } {
+        let k = made()?
+        let t = issued(mut k, "okta", .Password, "https://acme.okta.com", 1000)
+        let a = k.admit("https://acme.okta.com/login", "POST", FORM_TYPE, std.bytes.of_str("password=$t"), false, 60_000.0)?
+        assert a.used == [Use { at: 60_000.0, secret: "okta", what: "sent", place: "https://acme.okta.com/login" }].to_vec()
+        let page = std.bytes.of_str("<input value='correct horse'>")
+        k.hide(a, mut page)
+        assert std.text.from_utf8_lossy(page) == "<input value='$t'>"
+        assert k.hide_text(a, "/retry?p=correct+horse") == "/retry?p=$t" && k.hide_text(a, "/ok") == "/ok"
+    }
+}
