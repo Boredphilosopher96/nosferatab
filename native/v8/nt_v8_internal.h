@@ -69,16 +69,20 @@ class WrapperPool {
 class StyleNames {
  public:
   struct Name { v8::Global<v8::String> string; uint32_t means[2] = {0, 0}; };
-  // The place of a string, which another one may have. Strings that the collector moved are learned again.
+  // One of the two places of a string, which another one may have. Strings that the collector moved are learned
+  // again.
   Name &at(Local<v8::String> s) {
     if (!all_) all_.reset(new Name[kCount]);
-    auto where = v8::internal::ValueHelper::ValueAsAddress(*s);
-    return all_[(where >> 3 ^ where >> 11) & (kCount - 1)];
+    size_t i = size_t(uint64_t(v8::internal::ValueHelper::ValueAsAddress(*s)) * 0x9e3779b97f4a7c15u >> 56);
+    if (all_[i].string == s) return all_[i];
+    size_t other = i ^ 1;
+    return all_[other].string == s || all_[other].string.IsEmpty() || (++turn_ & 1) ? all_[other] : all_[i];
   }
 
  private:
   static constexpr size_t kCount = 256;
   std::unique_ptr<Name[]> all_;
+  uint32_t turn_ = 0;
 };
 // How many worlds hold something, and whether its death was already queued.
 struct Holders { uint32_t worlds; bool queued; };
@@ -196,6 +200,7 @@ struct World {
   v8::Global<v8::Function> dom_exception;
   std::vector<bool> ready;  // interfaces that were set up here
   std::vector<v8::Global<v8::Object>> patterns;  // by interface: an object to copy, which no script sees
+  v8::Global<v8::Object> own_style;  // the same for the `style` of a node
   std::vector<Wrapper *> nodes;  // by node id
   Keyed<Wrapper *> objects;
 };
@@ -316,7 +321,7 @@ struct nt_v8_rt {
   v8::Global<v8::Context> last_context;
   World *last_world = nullptr;
   StyleNames style_names;
-  int32_t style_iface = -1;  // CSSStyleDeclaration, once it is known
+  uint32_t style_iface = UINT32_MAX;  // CSSStyleDeclaration, once a node has one
   std::deque<Identity> windows;    // global objects can outlive their world
   int32_t window = -1;
   bool has_global = false;     // the global object's template is complete

@@ -180,8 +180,7 @@ Identity *identity(v8::Isolate *iso, Local<v8::Object> o) {
 inline bool is_own_style(Local<v8::Object> o) { uint32_t n; return small_field(o, kOwn, &n); }
 // The node of such an object, or NULL once its world is closed.
 const Identity *style_owner(v8::Isolate *iso, Local<v8::Object> o) {
-  Local<v8::Data> node = o->GetInternalField(kHeld);
-  return node->IsValue() && node.As<Value>()->IsObject() ? identity(iso, node.As<Value>().As<v8::Object>()) : nullptr;
+  return identity(iso, o->GetInternalField(kHeld).As<Value>().As<v8::Object>());
 }
 void identify(nt_v8_rt *rt, Local<v8::Object> o, Identity *who) {
   if (who && !who->at) {
@@ -681,12 +680,12 @@ struct Args {
 
 // Sets a property of an inline style the short way, see NT_V8_STYLE_PUT. The tree that the host lent stays
 // lent, since a style changes nothing in it. Answers false when the operation itself has to run.
-bool style_set(World *w, uint32_t op, Local<v8::Object> self, Local<v8::String> name, Local<Value> v) {
-  nt_v8_rt *rt = w->rt;
-  if (rt->waiting.count) nt_send_waiting(rt);
+bool style_set(nt_v8_rt *rt, uint32_t op, Local<v8::Object> self, Local<v8::String> name, Local<Value> v) {
   if (!is_own_style(self)) return false;
   const Identity *who = style_owner(rt->iso, self);
   if (!who) return false;
+  if (rt->waiting.count) nt_send_waiting(rt);
+  World *w = static_cast<const Wrapper *>(who)->world;
   constexpr int kLongest = 64;
   if (name->Length() > kLongest) return false;
   uint8_t text[2 * kLongest];
@@ -765,8 +764,7 @@ void member_called(const v8::FunctionCallbackInfo<Value> &info) {
 // `setProperty` with a name and a value.
 void style_called(const v8::FunctionCallbackInfo<Value> &info) {
   auto *rt = static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0));
-  World *w = info.Length() == 2 && info[0]->IsString() ? calling_world(rt) : nullptr;
-  if (!w || !style_set(w, NT_V8_STYLE_SET, info.This(), info[0].As<v8::String>(), info[1])) member_called(info);
+  if (info.Length() != 2 || !info[0]->IsString() || !style_set(rt, NT_V8_STYLE_SET, info.This(), info[0].As<v8::String>(), info[1])) member_called(info);
 }
 
 // Optimized code calls these instead of member_called for a call that can wait.
@@ -888,18 +886,23 @@ void own_called(const v8::FunctionCallbackInfo<Value> &info) {
 void style_got(const v8::FunctionCallbackInfo<Value> &info) {
   v8::Isolate *iso = info.GetIsolate();
   Local<v8::Object> self = info.This();
-  Local<v8::Data> own = self->GetInternalField(kOwn);
-  if (own->IsValue() && own.As<Value>()->IsObject()) return info.GetReturnValue().Set(own.As<Value>());
+  Local<Value> own = self->GetInternalField(kOwn).As<Value>();
+  if (!own->IsUndefined()) return info.GetReturnValue().Set(own);
   const Identity *who = identity(iso, self);
   if (!who || !who->is_node) return member_called(info);
   World *w = static_cast<const Wrapper *>(who)->world;
   nt_v8_rt *rt = w->rt;
-  for (size_t i = 0; rt->style_iface < 0; i++) if (rt->interfaces[i].name == "CSSStyleDeclaration") rt->style_iface = int32_t(i);
-  Local<v8::Object> o = new_object(w, uint32_t(rt->style_iface));
-  if (o.IsEmpty()) return;
-  identify(rt, o, nullptr);
+  for (uint32_t i = 0; rt->style_iface == UINT32_MAX; i++) if (rt->interfaces[i].name == "CSSStyleDeclaration") rt->style_iface = i;
+  if (w->own_style.IsEmpty()) {
+    Local<v8::Object> pattern = new_object(w, rt->style_iface);
+    if (pattern.IsEmpty()) return;
+    identify(rt, pattern, nullptr);
+    pattern->SetInternalField(kOwn, v8::Integer::New(iso, 1));
+    if (w->ready[rt->style_iface]) w->own_style.Reset(iso, pattern);
+  }
+  if (w->own_style.IsEmpty()) return;
+  Local<v8::Object> o = w->own_style.Get(iso)->Clone(iso);
   o->SetInternalField(kHeld, self);
-  o->SetInternalField(kOwn, v8::Integer::New(iso, 1));
   self->SetInternalField(kOwn, o);
   info.GetReturnValue().Set(o);
 }
@@ -992,14 +995,15 @@ v8::Intercepted name_get(Local<v8::Name> name, const v8::PropertyCallbackInfo<Va
   return ask(w, *m, info, &a, 1, text) ? v8::Intercepted::kYes : v8::Intercepted::kNo;
 }
 v8::Intercepted name_set(Local<v8::Name> name, Local<Value> v, const v8::PropertyCallbackInfo<v8::Boolean> &info) {
+  auto *rt = static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0));
+  if (info.Data().As<v8::Uint32>()->Value() == rt->style_iface && style_set(rt, NT_V8_STYLE_PUT, info.Holder(), name.As<v8::String>(), v)) {
+    info.GetReturnValue().Set(true);
+    return v8::Intercepted::kYes;
+  }
   Local<v8::Context> cx = info.GetIsolate()->GetCurrentContext();
   World *w = world_of(cx);
   Method *m = trap_of(w, info.Data(), NT_V8_NAMED_SET);
   if (!m) return v8::Intercepted::kNo;
-  if (m->op == NT_V8_NAMED_STYLE && style_set(w, NT_V8_STYLE_PUT, info.Holder(), name.As<v8::String>(), v)) {
-    info.GetReturnValue().Set(true);
-    return v8::Intercepted::kYes;
-  }
   Borrowed borrowed(w->rt);
   Text text;
   nt_v8_arg a[2] = {};
