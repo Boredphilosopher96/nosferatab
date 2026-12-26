@@ -158,7 +158,7 @@ included. Knows when the page is `load`, `idle` and `stable`. Measures each stag
 | `incremental` | `engine/style`, `engine/layout`, `engine/paint` | M | Wave 2 layout | Reuse on small changes, to the budgets |
 | `animations` | `engine/style`, `engine/page` | M | `paint-effects` | Transitions, keyframes, Web Animations, virtual time |
 | `layout-table` | `engine/layout/table` | M | `layout-block` | `core/layout/table/` |
-| `svg` | `engine/layout`, `engine/paint` | M | `paint-effects` | Inline SVG and SVG images: shapes, paths, text, gradients, `use` |
+| `svg` | `engine/svg`, `engine/layout`, `engine/paint` | M | `paint-effects` | Inline SVG and SVG images: shapes, paths, text, gradients, `use` |
 | `shadow-dom` | `engine/dom`, `engine/style`, `engine/script` | M | `script-dom` | Shadow trees, slots, custom elements, adopted sheets |
 | `canvas-2d` (done) | `engine/canvas`, `engine/script`, `native/skia` | M | `script-dom` | The 2D context |
 | `perf-report` | `engine/inspect` | M | `incremental` | Forced layouts with call sites, long tasks, CPU profile, heap |

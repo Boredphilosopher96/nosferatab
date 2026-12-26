@@ -480,7 +480,6 @@ void run(Canvas &c, uint32_t op, const uint8_t *p, size_t n) {
       }
       if (ids.empty()) break;
       SkPaint q = line ? line_of(s) : paint_of(s, s.fill);
-      if (!line) nt_sk_glyph_ink(&q);
       shape(c, q, false, [&](SkCanvas &k, const SkPaint &q) { k.drawGlyphs({ids.data(), ids.size()}, {at.data(), at.size()}, {0, 0}, f, q); });
       break;
     }

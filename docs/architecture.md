@@ -1,6 +1,6 @@
 # Architecture
 
-Companions: [agent surface](agent-surface.md), [performance](performance.md),
+Companions: [agent surface](agent-surface.md), [sign-ins and the sandbox](sign-ins.md), [performance](performance.md),
 [work packages](work-packages.md). The interfaces themselves are code: each package's contract file is
 named below, and the code wins where this text lags.
 
@@ -234,12 +234,14 @@ list dependencies.
 | 2 | `nt.dom` | `engine/dom/doc.blood` | Document tree and its change log |
 | 2 | `nt.text` | `engine/text/shaper.blood` | Font matching, shaping cache, line breaks |
 | 2 | `nt.image` | `engine/image/images.blood` | Image headers, `srcset`, and which image an element shows |
-| 2 | `nt.net` | `engine/net/types.blood`, `engine/net/session.blood` | URLs, cookies, redirects, cross-origin rules, interception, request log, `blob:` addresses. One `Session` per browser context; its pages share it through a `SessionRef`, and each takes only the news for its own number |
+| 2 | `nt.net` | `engine/net/types.blood`, `engine/net/session.blood` | URLs, cookies, redirects, cross-origin rules, WebSocket, interception, request log, `blob:` addresses. One `Session` per browser context; its pages share it through a `SessionRef`, and each takes only the news for its own number. A session can hold several contexts, each with its own cookies, for drivers that open many |
 | 2 | `nt.proto` | `agent/proto/commands.blood`, `results.blood` | Commands and results |
+| 2 | `nt.svg` | `engine/svg/path.blood` | SVG attributes: path data, transforms, view boxes |
 | 3 | `nt.html` | `engine/html/parser.blood` | Bytes to document |
 | 3 | `nt.css` | `engine/css/values.blood` | Style sheets, selectors, value types |
 | 3 | `nt.capture`, `nt.cdp`, `nt.mcp` | in each | PNG, video, compare; protocol servers |
 | 3 | `nt.canvas` | `engine/canvas/context.blood` | What 2D contexts are set to and have recorded |
+| 3 | `nt.vault` | `engine/vault/vault.blood` | Secrets and profiles on disk, and the stand-ins that pages get in place of passwords |
 | 4 | `nt.style` | `engine/style/computed.blood` | Cascade, computed styles, invalidation |
 | 5 | `nt.layout` | `engine/layout/fragment.blood` | Styles to a fragment tree |
 | 6 | `nt.paint` | `engine/paint/ops.blood` | Fragments to a display list |
@@ -459,7 +461,8 @@ Order of authority: the pinned Chromium, then the standard, then our taste.
 
 Pages under test are mostly the user's own, but they load third-party code, so treat them as hostile.
 
-- The process runs in a macOS sandbox: network, its socket, fonts and the output folder.
+- The process will run in a macOS sandbox, and passwords stay in a second process that no page code reaches.
+  [Sign-ins](sign-ins.md) has the design and what is built.
 - Page-derived keys use `std.SecureMap`. Nesting, node counts and list lengths have limits.
 - Arithmetic on page data saturates (`Lu`) or wraps on purpose. An overflow trap ends the context.
 - V8 comes prebuilt with pointer compression, as in Chromium, and without its own sandbox. The

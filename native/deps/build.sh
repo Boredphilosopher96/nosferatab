@@ -184,9 +184,16 @@ skia_file() {
     *TransformSkx.cc | src/opts/*_ml4.cpp) if [ "$os" = linux ]; then more=(-march=x86-64-v4 -mprefer-vector-width=512); fi ;;
   esac
   if [ "$os" = macos ]; then more+=(-arch arm64); else more+=(-fPIC); fi
+  local from=$1
+  if [ "$os" = linux ] && grep -q "^+++ b/$1$" "$here/skia/glyphs-linux.patch"; then
+    mkdir -p "$dir/patched/$(dirname "$1")"
+    from=$dir/patched/$1
+    cp "$1" "$from"
+    awk -v want="$1" '/^--- a\// { on = $2 == "a/" want } on' "$here/skia/glyphs-linux.patch" | patch -s "$from"
+  fi
   # shellcheck disable=SC2086 # `inc` is a list of flags without spaces inside.
   "$cxx" -std=c++20 -O3 -DNDEBUG -w -fno-exceptions -fno-rtti -ffp-contract=off -fno-math-errno -fvisibility=hidden \
-    -ffunction-sections -fdata-sections "${more[@]}" -include "$here/skia/config.h" -I. $inc -c "$1" -o "$dir/$(basename "${1%.*}").o"
+    -ffunction-sections -fdata-sections "${more[@]}" -include "$here/skia/config.h" -I. $inc -c "$from" -o "$dir/$(basename "${1%.*}").o"
 }
 build_skia() {
   local tmp=$1 src lib
