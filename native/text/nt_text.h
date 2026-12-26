@@ -44,6 +44,9 @@ NT_API int64_t nt_icu_breaks(int32_t kind, const uint8_t *text, size_t len, cons
 typedef struct { uint32_t start, end, value; } nt_icu_run;
 /* Embedding levels in logical order. `base` is 0, 1, or -1 to take it from the text. */
 NT_API int64_t nt_icu_bidi(const uint8_t *text, size_t len, int32_t base, nt_icu_run *out, size_t cap);
+/* Where the system would put a hyphen into the word, as ascending byte offsets. -1 for languages that
+ * it can't hyphenate, also with an empty word. Only macOS can. */
+NT_API int64_t nt_icu_hyphens(const uint8_t *word, size_t len, const uint8_t *lang, size_t lang_len, uint32_t *out, size_t cap);
 /* Runs of one script; `value` is the ISO 15924 tag. Common characters join their neighbours. */
 NT_API int64_t nt_icu_scripts(const uint8_t *text, size_t len, nt_icu_run *out, size_t cap);
 /* Case mapping: 0 lower, 1 upper, 2 title. */
