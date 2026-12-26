@@ -1,0 +1,226 @@
+/// The front door: listens on a port of this machine and carries bytes between drivers and
+/// [[nt.cdp.Server]]. It never waits for a page, and a driver that doesn't read holds up no other.
+namespace nosferatab
+
+/// What a driver may leave unread before its connection ends.
+priv const UNREAD_MAX: u64 = 1_073_741_824
+/// Larger buffers go back to the system once they are sent.
+priv const KEEP_MAX: u64 = 65_536
+priv const READ_MAX: u64 = 262_144
+/// Connections beyond this wait in the system's queue.
+priv const PEERS_MAX: u64 = 1024
+
+/// The token of the listening socket. Connections count from 1.
+priv const LISTENER: u64 = 0
+/// Of the descriptor that says that an answer from the network waits.
+priv const NETWORK: u64 = std.u64.MAX
+
+priv linear struct Peer {
+    id: u64
+    fd: std.os.Fd
+    link: nt.cdp.Link
+    /// The number that the server knows it by, or 0 before the WebSocket opens.
+    number: u32
+    /// How much of `link.output` is sent.
+    sent: u64
+    /// Whether the poller also waits for room to write.
+    is_blocked: bool
+}
+
+pub linear struct Front {
+    /// Turns messages into commands. Whoever runs the pages gives it their replies and events.
+    pub server: nt.cdp.Server
+    pub port: u16
+    priv listener: std.os.Fd
+    priv is_full: bool
+    priv poller: std.sys.Poller
+    priv peers: Vec<Peer>
+    priv last_id: u64
+    priv ready: Vec<std.sys.PollEvent>
+    /// The message at hand, kept to reuse its memory.
+    priv message: std.bytes.Bytes
+}
+
+/// Listens on 127.0.0.1. Port 0 takes a free one, which `port` then names. Waiting also ends when
+/// `network` is readable, unless it is below 0.
+pub fn Front.open(port: u16, network: i32, chromium: view str, v8: view str) -> Front
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError }
+{
+    let id = random_id()?
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { })?
+    errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let bound = std.sys.Net.local_port(listener)?
+    let poller = std.sys.Poll.open()?
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    if network >= 0 { std.sys.Poll.register(mut poller, network, std.sys.Token { raw: NETWORK }, std.sys.Interest.of(.Readable))? }
+    let info = nt.cdp.Info { chromium: chromium.to_owned(), v8: v8.to_owned(), id, address: "127.0.0.1:$bound" }
+    Front {
+        server: nt.cdp.Server.new(move info), port: bound, listener: move listener, is_full: false, poller: move poller
+        peers: Vec.new_linear<Peer>(), last_id: 0, ready: [], message: std.bytes.Bytes.new()
+    }
+}
+
+/// 32 hexadecimal digits, so that no other program can guess the address of the WebSocket.
+priv fn random_id() -> str needs { std.sys.Random } fails { std.sys.IoError } {
+    let got: Result<Vec<u8>, std.os.Errno> = try std.sys.Random.bytes(16)
+    match move got {
+        .Ok(b) => std.enc.hex_str_in(b, .Upper)
+        .Err(_) => { fail std.sys.io(.Invalid, "the system's random numbers") }
+    }
+}
+
+/// Where a driver connects.
+pub fn Front.address(f: Front) -> str { "ws://127.0.0.1:${f.port}/devtools/browser/${f.server.id()}" }
+
+/// Waits until a driver sends something, the network has an answer or `timeout_ns` is over, and hands it to the server. No
+/// timeout waits for as long as it takes, and 0 only looks. False if nothing came.
+pub fn Front.wait(mut f: Front, timeout_ns: Option<u64>) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.os.Libc } fails { std.sys.IoError }
+{
+    f.ready.clear()
+    let n = std.sys.Poll.wait(mut f.poller, mut f.ready, timeout_ns)?
+    for k in 0..n {
+        let e = f.ready[k]
+        if e.token.raw == LISTENER {
+            f.accept()
+            continue
+        }
+        if e.token.raw == NETWORK { continue }
+        // An earlier event of this round may have ended it.
+        let .Some(i) = f.peer(e.token.raw) else { continue }
+        let alive = if e.readable || e.hangup || e.error { f.read(i) } else { true }
+        if !alive || !f.write(i) { f.drop(i) }
+    }
+    n > 0
+}
+
+/// Sends what the server has for the drivers. Call it after each piece of work.
+pub fn Front.flush(mut f: Front) needs { std.sys.Net, std.sys.Poll } {
+    for m in move f.server.take_outgoing() {
+        for i in 0..f.peers.len_linear() {
+            if f.peers[i].number == m.link { f.peers[i].link.send(m.bytes) }
+        }
+    }
+    let i: u64 = 0
+    while i < f.peers.len_linear() { if f.write(i) { i += 1 } else { f.drop(i) } }
+}
+
+pub fn Front.close(move f: Front) needs { std.sys.Net, std.sys.Poll } {
+    while !f.peers.is_empty_linear() { f.drop(0) }
+    let Front { listener, poller, peers, .. } = move f
+    let _ = try std.sys.Poll.close(mut poller)
+    std.sys.Net.close_quiet(move listener)
+    Vec.drain_with(move peers) { move p => release(move p) }
+}
+
+priv fn release(move p: Peer) needs { std.sys.Net } {
+    let Peer { fd, .. } = move p
+    std.sys.Net.close_quiet(move fd)
+}
+
+fn Front.peer(f: Front, id: u64) -> Option<u64> {
+    for i in 0..f.peers.len_linear() { if f.peers[i].id == id { return .Some(i) } }
+    .None
+}
+
+fn Front.accept(mut f: Front) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    while f.peers.len_linear() < PEERS_MAX {
+        let got: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept_nonblocking(f.listener)
+        let .Ok(fd) = move got else { return }
+        // Answers are small and a driver waits for each, so none may wait to be joined by another.
+        let _ = try std.os.Libc.setsockopt(fd.borrow().raw_fd(), std.os.IPPROTO_TCP, std.os.TCP_NODELAY, std.os.SockOpt { value: 1 }, 4)
+        f.last_id += 1
+        let added: Result<(), std.sys.IoError> = try std.sys.Poll.register_fd(mut f.poller, fd.borrow(), std.sys.Token { raw: f.last_id }, std.sys.Interest.of(.Readable))
+        if added is .Err(_) {
+            std.sys.Net.close_quiet(move fd)
+            return
+        }
+        f.peers.push_linear(Peer { id: f.last_id, fd: move fd, link: nt.cdp.Link.socket(), number: 0, sent: 0, is_blocked: false })
+    }
+    // The listening socket stays readable, so stop asking until someone leaves.
+    let done: Result<(), std.sys.IoError> = try std.sys.Poll.deregister_fd(mut f.poller, f.listener.borrow())
+    f.is_full = done is .Ok(_)
+}
+
+/// Reads what is there. False when the connection is over.
+fn Front.read(mut f: Front, i: u64) -> bool needs { std.sys.Net } {
+    let bytes = std.bytes.Bytes.new()
+    while true {
+        bytes.clear()
+        let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(f.peers[i].fd, mut bytes, READ_MAX)
+        match got {
+            .Ok(n) => {
+                if n == 0 { return false }
+                f.peers[i].link.push(bytes)
+                f.handle(i)
+                // A short read emptied the socket, which saves asking once more.
+                if n < READ_MAX || f.peers[i].link.is_closed() { return true }
+            }
+            .Err(e) => { return e.kind == .WouldBlock || e.is_interrupted() }
+        }
+    }
+    true
+}
+
+fn Front.handle(mut f: Front, i: u64) {
+    while true {
+        match f.peers[i].link.next(mut f.message) {
+            .More | .Closed => { return }
+            .Message => f.server.receive(f.peers[i].number, f.message)
+            .Get { path } => {
+                let (status, mime, body) = f.server.get(path)
+                f.peers[i].link.reply(status, mime, body)
+            }
+            .Upgrade { path } => match f.server.connect(path) {
+                .Some(number) => {
+                    f.peers[i].number = number
+                    f.peers[i].link.accept()
+                }
+                .None => f.peers[i].link.reply(404, "text/plain", "No such target.")
+            }
+        }
+    }
+}
+
+/// Sends as much as the socket takes. False when the connection is over.
+fn Front.write(mut f: Front, i: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let size = f.peers[i].link.output.len()
+    while f.peers[i].sent < size {
+        let got: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(f.peers[i].fd, f.peers[i].link.output, f.peers[i].sent)
+        match got {
+            .Ok(n) => { f.peers[i].sent += n }
+            .Err(e) => {
+                if e.is_interrupted() { continue }
+                if e.kind != .WouldBlock || size - f.peers[i].sent > UNREAD_MAX { return false }
+                return f.wait_for_room(i, true)
+            }
+        }
+    }
+    if size > 0 {
+        if size > KEEP_MAX { f.peers[i].link.output = std.bytes.Bytes.new() } else { f.peers[i].link.output.clear() }
+        f.peers[i].sent = 0
+    }
+    if f.peers[i].link.is_closed() { return false }
+    f.wait_for_room(i, false)
+}
+
+fn Front.wait_for_room(mut f: Front, i: u64, on: bool) -> bool needs { std.sys.Poll } {
+    if f.peers[i].is_blocked == on { return true }
+    f.peers[i].is_blocked = on
+    let both = std.sys.Interest.of(.Readable)
+    if on { both = both.with(.Writable) }
+    let done: Result<(), std.sys.IoError> = try std.sys.Poll.modify_fd(mut f.poller, f.peers[i].fd.borrow(), std.sys.Token { raw: f.peers[i].id }, both)
+    done is .Ok(_)
+}
+
+fn Front.drop(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    if f.peers[i].number != 0 { f.server.disconnect(f.peers[i].number) }
+    let _ = try std.sys.Poll.deregister_fd(mut f.poller, f.peers[i].fd.borrow())
+    let taken: Result<Peer, std.NotFound> = try f.peers.swap_remove(i)
+    match move taken { .Ok(p) => release(move p), .Err(_) => {} }
+    if f.is_full {
+        let done: Result<(), std.sys.IoError> = try std.sys.Poll.register_fd(mut f.poller, f.listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))
+        f.is_full = done is .Err(_)
+    }
+}
