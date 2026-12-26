@@ -42,6 +42,7 @@ struct Session {
   void *channel = nullptr;
   vi::V8InspectorSession *session = nullptr;
   std::deque<std::string> replies;
+  size_t logged = 0;  // bytes of replies that are logs
   std::string taken;
 };
 struct Inspector {
@@ -96,6 +97,20 @@ struct Wide {
     text = {units.data(), units.size()};
   }
 };
+// A script that logs in a loop is not heard until it ends, so the oldest of its logs go.
+constexpr size_t kLogBytes = 64 << 20;
+bool is_log(const std::string &r) { return r.rfind("{\"method\":\"Runtime.consoleAPICalled\"", 0) == 0; }
+void queue(Session &s, std::string r) {
+  if (is_log(r)) {
+    s.logged += r.size();
+    for (auto i = s.replies.begin(); s.logged > kLogBytes && i != s.replies.end();) {
+      if (!is_log(*i)) { ++i; continue; }
+      s.logged -= i->size();
+      i = s.replies.erase(i);
+    }
+  }
+  s.replies.push_back(std::move(r));
+}
 void deliver(void *channel, vi::StringBuffer *b) {
   Words3 raw = v8_inspector__StringBuffer__string(*b);
   vi::StringView v;
@@ -113,7 +128,7 @@ void deliver(void *channel, vi::StringBuffer *b) {
     append(r, c);
   }
   v8_inspector__StringBuffer__DELETE(b);
-  static_cast<Session *>(channel)->replies.push_back(std::move(r));
+  queue(*static_cast<Session *>(channel), std::move(r));
 }
 }  // namespace
 
@@ -174,6 +189,7 @@ int32_t nt_v8_take_inspected(nt_v8_rt *rt, uint32_t id, nt_v8_text *o) {
   if (!s || s->replies.empty()) return 0;
   s->taken = std::move(s->replies.front());
   s->replies.pop_front();
+  if (is_log(s->taken)) s->logged -= s->taken.size();
   *o = {s->taken.data(), s->taken.size()};
   return 1;
 }
