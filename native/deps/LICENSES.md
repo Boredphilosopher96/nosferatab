@@ -1,6 +1,6 @@
 # Licenses of the native libraries
 
-`native/deps/build.sh` downloads these and links them into the program, or into the library beside it that draws WebGL. The versions are pinned in
+`native/deps/build.sh` downloads these and links them into the program. The versions are pinned in
 `lock.txt`. A release of the program must carry the texts behind the links. All of them allow use in a
 program under the MIT license.
 

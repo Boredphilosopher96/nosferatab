@@ -3,7 +3,7 @@
 #
 #   tools/build.sh [OUT]     (default: out/nosferatab)
 #
-# It is one executable, with the library that draws WebGL beside it: app/main.c around Blood built as a static library, so that a failed check ends
+# It is one executable: app/main.c around Blood built as a static library, so that a failed check ends
 # one page instead of the process. `blood build nosferatab.main` still makes a program for quick tries,
 # which ends at the first failed check and is a fifth slower. Run native/deps/build.sh first.
 set -euo pipefail
@@ -69,7 +69,4 @@ program() { # out, flags of the compiler
 program "$work/first"
 "$work/first" --write-snapshot "$work/snapshot.bin"
 program "$out" "-DNOSFERATAB_SNAPSHOT=\"$work/snapshot.bin\""
-for library in native/skia/lib/libnt_angle.*; do
-  if [ -f "$library" ]; then cp "$library" "$(dirname "$out")/"; fi
-done
 echo "built $out" >&2

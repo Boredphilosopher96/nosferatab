@@ -68,7 +68,7 @@ which is the worst property a testing tool can have. C keeps B's design and make
 | Milestone 1 | Static pages with block and inline layout: every box exact, plain fills exact, text exact or with a small, recorded tolerance |
 | Wave 2 done | Typical app pages: flex, grid, positioning, web fonts, images, forms, gradients, shadows, transforms |
 | Wave 3 done | Most of what component libraries use: tables, SVG icons, transitions, shadow DOM, canvas 2D |
-| After that | WebGL 1, equal to Chromium's software drawing in every pixel of the map and chart libraries we tried. WebGL 2 comes next |
+| After that | WebGL 1 and 2, equal to Chromium's software drawing in every pixel of the map and chart libraries we tried |
 | Not planned | WebGPU, video playback, PDF, printing. The ledger reports them |
 
 We give no dates, since we haven't measured our own pace yet. The share of harness fixtures that pass is the
@@ -699,7 +699,7 @@ three bitmaps and not hundreds.
 in a canvas through its SVG effects, which round otherwise. So both read the same parsed value, and
 `nt.paint.canvas_filter` writes words of its own for the canvas.
 
-Not there yet, and in the ledger when a page uses them: `url()` in `filter`, WebGL 2, WebP output, and font
+Not there yet, and in the ledger when a page uses them: `url()` in `filter`, WebP output, and font
 properties other than spacing and `fontVariantCaps`.
 
 ### WebGL
@@ -709,13 +709,14 @@ that Chromium uses when it has none either: ANGLE turns OpenGL into Vulkan and c
 and SwiftShader is a Vulkan driver that compiles shaders for the CPU. Both come from the commits of the pinned
 Chromium and with its settings (`native/deps/gl`), because they decide each pixel, as Skia does elsewhere.
 
-They take 11 MB on Linux and more on a Mac, and most pages never ask for them. So they are a library of their own
-beside the program, `libnt_angle`, which the first context opens. A page without WebGL pays only for the disk.
+They take 11 MB on Linux and more on a Mac, and most pages never ask for them. So nothing of them runs before the first
+context, not even their constructors, and a page without WebGL pays only for the disk. They are a part of the program:
+macOS trusts the program's signature with the Keychain, and could not vouch for a library beside it.
 
 ```mermaid
 flowchart LR
   subgraph page thread
-    js["webgl_js.blood: checks arguments, keeps what scripts can ask back"] --> buf["Buffer of words"]
+    js["webgl_js.blood, webgl2_js.blood: check arguments, keep what scripts can ask back"] --> buf["Buffer of words"]
     show["Page.show_canvas"]
   end
   subgraph WebGL's thread
@@ -732,13 +733,11 @@ flowchart LR
   the reading side can move to a process of its own one day without a change to the JavaScript side. That is how
   Chromium's command buffer works. Today it runs in the page's process, inside the sandbox, so a flaw in ANGLE or
   SwiftShader is a flaw of that process. `--no-webgl` closes this way for pages that one doesn't trust.
-- **Limits.** 16 contexts for a page, after which the oldest is lost, as in Chromium. 2 GB for all pictures, textures
-  and buffers, 256 MB of waiting calls, 4 MB for a shader. A drawing that takes 10 s ends WebGL for the process, since
-  nobody can stop compiled shader code halfway.
-- **On macOS** the sandbox opens this one file for code, and the signed program compares its checksum before it
-  loads it (`is_ours` in `nt_sk_gl.cc`).
-
-`NOSFERATAB_WEBGL_LIBRARY` names another library, for trying a new build of it.
+- **Why one interface for both versions?** `WebGL2RenderingContext` has all calls of version 1, with a few more rules.
+  `tools/gen-webgl.py` writes the calls that only pass numbers on, for both sides, from Khronos' interface files.
+- **Limits.** 16 contexts for a page, after which the oldest is lost, as in Chromium. 2 GB of memory for all contexts,
+  which ANGLE and SwiftShader count themselves (`native/deps/gl/rest.cc`), 256 MB of waiting calls, 4 MB for a shader.
+  A drawing that takes 10 s ends WebGL for the process, since nobody can stop compiled shader code halfway.
 
 ### Markup from scripts
 

@@ -232,6 +232,7 @@ struct World {
   std::vector<Tried> barred;  // who tried, or did where that is only watched
   uint64_t loaded = 0;      // the groups of late members that are here, one bit each
   std::unordered_map<uint32_t, v8::Global<v8::Function>> makers;  // by group, see Method::each
+  std::vector<v8::Global<Value>> stand_ins;  // by interface: what its setup put in its place, or nothing
   std::vector<v8::Global<v8::Object>> patterns;  // by interface: an object to copy, which no script sees
   v8::Global<v8::Object> own[2];  // the same for the `style` and the `classList` of a node
   size_t ended = 0;  // wrappers of nodes that went since give_back made `nodes` smaller

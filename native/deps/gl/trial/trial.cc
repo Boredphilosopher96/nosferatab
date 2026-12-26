@@ -1,5 +1,5 @@
-// Draws every scene of scenes.txt with the library, as page.html does in Chromium.
-//   trial LIBRARY SCENES OUT    writes 128x128 RGBA pixels for each scene, without and with antialiasing
+// Draws every scene of scenes.txt as page.html does in Chromium.
+//   trial SCENES OUT    writes 128x128 RGBA pixels for each scene, without and with antialiasing
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <EGL/eglext_angle.h>
@@ -7,7 +7,6 @@
 #define GL_GLEXT_PROTOTYPES
 #include <GLES2/gl2ext.h>
 #include <GLES2/gl2ext_angle.h>
-#include <dlfcn.h>
 
 #include <chrono>
 #include <cstdio>
@@ -28,7 +27,15 @@
 struct { EACH(DECLARE) PFNEGLGETPLATFORMDISPLAYEXTPROC eglGetPlatformDisplayEXT; PFNGLREQUESTEXTENSIONANGLEPROC glRequestExtensionANGLE;
   PFNGLRENDERBUFFERSTORAGEMULTISAMPLEANGLEPROC glRenderbufferStorageMultisampleANGLE; PFNGLBLITFRAMEBUFFERANGLEPROC glBlitFramebufferANGLE; } gl;
 
+extern "C" void (*nt_angle_find(const char *))();
 constexpr int kSize = 128;
+// Chromium's choice (DrawingBuffer::CreateImageInfo). Samples of another order are averaged by other code, with
+// other rounding.
+#ifdef __APPLE__
+constexpr GLenum kPicture = GL_BGRA_EXT;
+#else
+constexpr GLenum kPicture = GL_RGBA;
+#endif
 [[noreturn]] void fail(const char *what) {
   std::fprintf(stderr, "trial: %s (EGL %x)\n", what, gl.eglGetError ? gl.eglGetError() : 0);
   std::exit(1);
@@ -46,10 +53,7 @@ GLuint shader(GLenum kind, const std::string &text) {
 
 int main(int, char **argv) {
   auto start = std::chrono::steady_clock::now();
-  void *library = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
-  if (!library) fail(dlerror());
-  auto find = reinterpret_cast<void (*(*)(const char *))()>(dlsym(library, "nt_angle_find"));
-#define FIND(name) gl.name = reinterpret_cast<decltype(gl.name)>(find(#name)); if (!gl.name) fail(#name);
+#define FIND(name) gl.name = reinterpret_cast<decltype(gl.name)>(nt_angle_find(#name)); if (!gl.name) fail(#name);
   EACH(FIND) FIND(eglGetPlatformDisplayEXT) FIND(glRequestExtensionANGLE) FIND(glRenderbufferStorageMultisampleANGLE) FIND(glBlitFramebufferANGLE)
   EGLint kind[] = {EGL_PLATFORM_ANGLE_TYPE_ANGLE, EGL_PLATFORM_ANGLE_TYPE_VULKAN_ANGLE, EGL_PLATFORM_ANGLE_DEVICE_TYPE_ANGLE, EGL_PLATFORM_ANGLE_DEVICE_TYPE_SWIFTSHADER_ANGLE, EGL_NONE};
   EGLDisplay display = gl.eglGetPlatformDisplayEXT(EGL_PLATFORM_ANGLE_ANGLE, nullptr, kind);
@@ -58,21 +62,21 @@ int main(int, char **argv) {
   EGLConfig config;
   gl.eglChooseConfig(display, want, &config, 1, &n);
   std::vector<std::pair<std::string, std::string>> scenes;
-  std::ifstream in(argv[2]);
+  std::ifstream in(argv[1]);
   for (std::string line; std::getline(in, line);) {
     if (line.rfind("== ", 0) == 0) scenes.push_back({line.substr(3), ""}); else scenes.back().second += line + "\n";
   }
-  std::ofstream out(argv[3], std::ios::binary);
+  std::ofstream out(argv[2], std::ios::binary);
   for (int smooth = 0; smooth < 2; smooth++) {
     EGLint how[] = {EGL_CONTEXT_MAJOR_VERSION, 2, EGL_CONTEXT_WEBGL_COMPATIBILITY_ANGLE, EGL_TRUE, EGL_ROBUST_RESOURCE_INITIALIZATION_ANGLE, EGL_TRUE, EGL_NONE};
     EGLContext context = gl.eglCreateContext(display, config, nullptr, how);
     if (!context || !gl.eglMakeCurrent(display, nullptr, nullptr, context)) fail("no context");
     if (!smooth) std::printf("%s\n", reinterpret_cast<const char *>(gl.glGetString(GL_RENDERER)));
-    for (const char *e : {"GL_OES_standard_derivatives", "GL_ANGLE_framebuffer_multisample", "GL_ANGLE_framebuffer_blit", "GL_OES_rgb8_rgba8"}) gl.glRequestExtensionANGLE(e);
+    for (const char *e : {"GL_OES_standard_derivatives", "GL_ANGLE_framebuffer_multisample", "GL_ANGLE_framebuffer_blit", "GL_OES_rgb8_rgba8", "GL_EXT_texture_format_BGRA8888"}) gl.glRequestExtensionANGLE(e);
     GLuint picture, plain, many = 0, samples, texture, corners;
     gl.glGenTextures(1, &picture);
     gl.glBindTexture(GL_TEXTURE_2D, picture);
-    gl.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, kSize, kSize, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    gl.glTexImage2D(GL_TEXTURE_2D, 0, kPicture, kSize, kSize, 0, kPicture, GL_UNSIGNED_BYTE, nullptr);
     gl.glGenFramebuffers(1, &plain);
     gl.glBindFramebuffer(GL_FRAMEBUFFER, plain);
     gl.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, picture, 0);

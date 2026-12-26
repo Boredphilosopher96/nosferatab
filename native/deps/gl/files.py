@@ -82,7 +82,9 @@ files += [
 ]
 if not mac:
     files.append("src/common/linux/dma_buf_utils.cpp")
-sources = [f"{angle}/{f}" for f in dict.fromkeys(files) if f.endswith((".cpp", ".cc", ".c", ".mm"))]
+# Windows and GPUs of macOS. They need frameworks that would make every start of the program slower.
+apart = ("src/common/apple_platform_utils.mm", "src/gpu_info_util/SystemInfo_macos.mm", vulkan + "mac/")
+sources = [f"{angle}/{f}" for f in dict.fromkeys(files) if f.endswith((".cpp", ".cc", ".c", ".mm")) and not f.startswith(apart)]
 sources += [f"{others}/abseil/absl/{f}.cc" for f in "container/internal/raw_hash_set hash/internal/hash hash/internal/city base/internal/raw_logging base/throw_delegate numeric/int128".split()]
 sources += [f"{others}/zlib/{f}.c" for f in "adler32 compress crc32 deflate infback inffast inflate inftrees trees uncompr zutil".split()]
 sources += [f"{others}/google/compression_utils_portable.cc", f"{others}/volk/volk.c", os.path.join(os.path.dirname(os.path.abspath(__file__)), "rest.cc")]
@@ -97,7 +99,9 @@ ANGLE_USE_CUSTOM_VULKAN_OUTSIDE_RENDER_PASS_CMD_BUFFERS=1 ANGLE_USE_CUSTOM_VULKA
 ANGLE_VULKAN_API_PERF_COUNTERS_MODE=0 ANGLE_VMA_VERSION=3003000 ANGLE_STATIC=1 LIBANGLE_IMPLEMENTATION NDEBUG
 ANGLE_USE_ABSEIL ANGLE_CAPTURE_ENABLED=0 GL_GLES_PROTOTYPES=1 EGL_EGL_PROTOTYPES=1 GL_GLEXT_PROTOTYPES EGL_EGLEXT_PROTOTYPES
 EGL_NO_X11
-""".split() + (["VK_USE_PLATFORM_METAL_EXT"] if mac else ["ANGLE_IS_LINUX"])
+""".split() + ([] if mac else ["ANGLE_IS_LINUX"])
+# Strings would come from the C++ library's own functions, whose memory rest.cc can't count.
+defines += ["'_LIBCPP_EXTERN_TEMPLATE(...)='" if mac else "_GLIBCXX_EXTERN_TEMPLATE=0"]
 for name in ("ANGLE_VK_SWIFTSHADER_ICD_JSON", "ANGLE_VK_LAYERS_DIR", "ANGLE_VK_MOCK_ICD_JSON"):
     defines.append(name + '=\\"\\"')
 for name in ("EGL_LIBRARY_NAME", "GLESV2_LIBRARY_NAME", "DISPATCH_LIBRARY"):

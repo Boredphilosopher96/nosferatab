@@ -128,13 +128,9 @@ NT_API int32_t nt_sk_canvas_read(uint32_t canvas, int32_t x, int32_t y, uint32_t
 /* `kind` 0 PNG, 1 JPEG. This Skia has no WebP encoder. A quality outside of 0..1 asks for the default. Returns the size, and
  * writes what fits. */
 NT_API size_t nt_sk_canvas_encode(uint32_t canvas, uint32_t kind, float quality, uint8_t *out, size_t cap);
-/* WebGL. The first context opens a library beside the program, libnt_angle.so or .dylib, or the one that
- * NOSFERATAB_WEBGL_LIBRARY names. After nt_sk_gl_allow(0) there are no contexts. */
+/* WebGL. After nt_sk_gl_allow(0) there are no contexts. */
 NT_API void nt_sk_gl_allow(int32_t on);
-/* The path of that library without links. Returns its length, or 0 when there is none or WebGL is off, and writes
- * what fits. */
-NT_API size_t nt_sk_gl_library(uint8_t *out, size_t cap);
-/* `attributes`: 1 alpha, 2 depth, 4 stencil, 8 antialias, 16 preserveDrawingBuffer. 0 when there can be none. */
+/* `attributes`: 1 alpha, 2 depth, 4 stencil, 8 antialias, 16 preserveDrawingBuffer, 1024 WebGL 2. 0 when there can be none. */
 NT_API uint32_t nt_sk_gl_open(uint32_t w, uint32_t h, uint32_t attributes);
 NT_API void nt_sk_gl_close(uint32_t context);
 /* Makes calls, soon: an operation of nt_sk_gl_calls.h, the number of its words, and those. 0 when the context is lost. */

@@ -137,7 +137,7 @@ if is_mac:
     if re.search(r"flags=\S*\bruntime\b", signature):
         given_up = subprocess.run(["codesign", "--display", "--entitlements", "-", "--xml", program], capture_output=True).stdout
         given_up = plistlib.loads(given_up) if given_up else {}
-        check("the signature gives up only what V8's compiler and WebGL's library need", given_up == {"com.apple.security.cs.allow-jit": True, "com.apple.security.cs.disable-library-validation": True}, given_up)
+        check("the signature gives up only what V8's compiler needs", given_up == {"com.apple.security.cs.allow-jit": True}, given_up)
         # Without System Integrity Protection macOS lets everybody give the loader orders, whatever a
         # program's signature says. Any other answer, or none, counts as protected.
         protection = subprocess.run(["csrutil", "status"], capture_output=True, text=True).stdout.strip()

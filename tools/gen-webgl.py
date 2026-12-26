@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Writes the repetitive part of WebGL 1 from Khronos's interface files:
+"""Writes the repetitive part of WebGL 1 and 2 from Khronos's interface files:
 
   engine/script/webgl_calls.blood   JavaScript that checks the arguments of each call and writes it down
   native/skia/nt_sk_gl_calls.h      C++ that reads such calls and makes them
@@ -26,20 +26,38 @@ WEBGL_compressed_texture_s3tc:WebGLCompressedTextureS3TC WEBGL_compressed_textur
 WEBGL_debug_renderer_info:WebGLDebugRendererInfo WEBGL_debug_shaders:WebGLDebugShaders WEBGL_depth_texture:WebGLDepthTexture
 WEBGL_draw_buffers:WebGLDrawBuffers WEBGL_lose_context:WebGLLoseContext WEBGL_multi_draw:WebGLMultiDraw WEBGL_polygon_mode:WebGLPolygonMode""".split()
 
+# Those of WebGL 2. WEBGL_shader_pixel_local_storage, a draft, isn't there yet.
+EXTENSIONS_2 = """EXT_clip_control:EXTClipControl EXT_color_buffer_float:EXTColorBufferFloat EXT_color_buffer_half_float:EXTColorBufferHalfFloat
+EXT_conservative_depth:EXTConservativeDepth EXT_depth_clamp:EXTDepthClamp EXT_float_blend:EXTFloatBlend EXT_polygon_offset_clamp:EXTPolygonOffsetClamp
+EXT_texture_compression_bptc:EXTTextureCompressionBPTC EXT_texture_compression_rgtc:EXTTextureCompressionRGTC
+EXT_texture_filter_anisotropic:EXTTextureFilterAnisotropic EXT_texture_mirror_clamp_to_edge:EXTTextureMirrorClampToEdge
+NV_shader_noperspective_interpolation:NVShaderNoperspectiveInterpolation OES_draw_buffers_indexed:OESDrawBuffersIndexed
+OES_sample_variables:OESSampleVariables OES_shader_multisample_interpolation:OESShaderMultisampleInterpolation
+OES_texture_float_linear:OESTextureFloatLinear OVR_multiview2:OVRMultiview2 WEBGL_clip_cull_distance:WebGLClipCullDistance
+WEBGL_compressed_texture_astc:WebGLCompressedTextureASTC WEBGL_compressed_texture_etc:WebGLCompressedTextureETC
+WEBGL_compressed_texture_etc1:WebGLCompressedTextureETC1 WEBGL_compressed_texture_s3tc:WebGLCompressedTextureS3TC
+WEBGL_compressed_texture_s3tc_srgb:WebGLCompressedTextureS3TCsRGB WEBGL_debug_renderer_info:WebGLDebugRendererInfo
+WEBGL_debug_shaders:WebGLDebugShaders WEBGL_lose_context:WebGLLoseContext WEBGL_multi_draw:WebGLMultiDraw WEBGL_polygon_mode:WebGLPolygonMode
+WEBGL_stencil_texturing:WebGLStencilTexturing""".split()
+
 # Operations whose words are written and read by hand.
 OPERATIONS = """create remove shaderSource bindAttribLocation bufferData bufferSubData texImage texSubImage compressedImage compressedSubImage
 capability bindFramebuffer bindVertexArray vector matrix drawBuffers multiDraw readPixels extension resize storage isEnabled is getInteger getFloat getString
 getProgram getShader getLog getSource getActive getAttribLocation getUniformLocation getUniform getBuffer getAttachment getRenderbuffer getTexture getVertex
-getVertexOffset getPrecision checkFramebuffer getError renderbufferStorage""".split()
+getVertexOffset getPrecision checkFramebuffer getError renderbufferStorage
+image compressed storage3 readInto getBufferData invalidate clearBuffer varyings getMany getIndexed getSampler getQuery getVertexWhole getFormat getBlock
+getNamed getIndices""".split()
 # Methods that webgl_js.blood has whole.
 BY_HAND = set("""getContextAttributes isContextLost getSupportedExtensions getExtension drawingBufferStorage bindFramebuffer enable disable isEnabled
 shaderSource bindAttribLocation pixelStorei flush finish renderbufferStorage
-vertexAttrib1fv vertexAttrib2fv vertexAttrib3fv vertexAttrib4fv""".split())
-KINDS = {"WebGLBuffer": 1, "WebGLFramebuffer": 2, "WebGLRenderbuffer": 3, "WebGLTexture": 4, "WebGLProgram": 5, "WebGLShader": 6}
+vertexAttrib1fv vertexAttrib2fv vertexAttrib3fv vertexAttrib4fv
+bindVertexArray renderbufferStorageMultisample texStorage2D texStorage3D texImage3D texSubImage3D compressedTexImage3D
+compressedTexSubImage3D waitSync""".split())
+KINDS = {"WebGLBuffer": 1, "WebGLFramebuffer": 2, "WebGLRenderbuffer": 3, "WebGLTexture": 4, "WebGLProgram": 5, "WebGLShader": 6, "WebGLVertexArrayObject": 7, "WebGLQuery": 8, "WebGLSampler": 9, "WebGLTransformFeedback": 10}
 # Where OpenGL ES says it otherwise.
 NAMES = {"clearDepth": "ClearDepthf", "depthRange": "DepthRangef", "polygonModeWEBGL": "PolygonModeANGLE"}
-DRAWS = {"drawArrays", "drawElements", "drawArraysInstancedANGLE", "drawElementsInstancedANGLE"}
-READS = {"copyTexImage2D", "copyTexSubImage2D"}
+DRAWS = {"drawArrays", "drawElements", "drawArraysInstanced", "drawElementsInstanced", "drawRangeElements", "clearBufferfi", "blitFramebuffer", "drawArraysInstancedANGLE", "drawElementsInstancedANGLE"}
+READS = {"copyTexImage2D", "copyTexSubImage2D", "copyTexSubImage3D"}
 # What the C++ calls apart from these.
 FUNCTIONS = """GenTextures DeleteTextures GenBuffers DeleteBuffers GenFramebuffers DeleteFramebuffers GenRenderbuffers DeleteRenderbuffers CreateProgram DeleteProgram
 CreateShader DeleteShader GenVertexArraysOES DeleteVertexArraysOES BindVertexArrayOES ShaderSource BindAttribLocation BufferData BufferSubData Enable Disable IsEnabled
@@ -52,7 +70,14 @@ GetVertexAttribfvRobustANGLE GetVertexAttribivRobustANGLE GetVertexAttribPointer
 IsBuffer IsFramebuffer IsRenderbuffer IsTexture IsProgram IsShader IsVertexArrayOES MultiDrawArraysANGLE MultiDrawElementsANGLE
 MultiDrawArraysInstancedANGLE MultiDrawElementsInstancedANGLE BlitFramebufferANGLE RenderbufferStorageMultisampleANGLE TexStorage2DEXT FramebufferTexture2D
 FramebufferRenderbuffer Clear ClearColor ClearDepthf ClearStencil ColorMask DepthMask StencilMaskSeparate Viewport Scissor BindTexture BindRenderbuffer
-RenderbufferStorage PixelStorei Finish Flush CopyTexSubImage2D""".split()
+RenderbufferStorage PixelStorei Finish Flush CopyTexSubImage2D GenVertexArrays DeleteVertexArrays
+BindVertexArray IsVertexArray GenQueries DeleteQueries IsQuery GenSamplers DeleteSamplers IsSampler GenTransformFeedbacks DeleteTransformFeedbacks IsTransformFeedback
+DrawBuffers BlitFramebuffer RenderbufferStorageMultisample TexStorage2D TexStorage3D TexImage3DRobustANGLE TexSubImage3DRobustANGLE CompressedTexImage3D
+CompressedTexSubImage3D ReadPixels MapBufferRange UnmapBuffer InvalidateFramebuffer InvalidateSubFramebuffer ClearBufferfv ClearBufferiv ClearBufferuiv
+TransformFeedbackVaryings GetTransformFeedbackVarying GetInteger64vRobustANGLE GetInteger64i_vRobustANGLE GetIntegeri_vRobustANGLE GetSamplerParameterfvRobustANGLE
+GetQueryObjectuivRobustANGLE GetVertexAttribIivRobustANGLE GetVertexAttribIuivRobustANGLE GetInternalformativRobustANGLE GetActiveUniformBlockivRobustANGLE
+GetActiveUniformBlockName GetUniformBlockIndex GetFragDataLocation GetUniformIndices GetActiveUniformsiv GetUniformuivRobustANGLE Uniform1uiv Uniform2uiv
+Uniform3uiv Uniform4uiv UniformMatrix2x3fv UniformMatrix3x2fv UniformMatrix2x4fv UniformMatrix4x2fv UniformMatrix3x4fv UniformMatrix4x3fv ColorMaskiOES""".split()
 
 
 def idl(path):
@@ -81,15 +106,20 @@ def methods(text):
 base = idl(KHRONOS / "specs/latest/1.0/webgl.idl")
 core = methods(body(base, "WebGLRenderingContextBase"))
 overloaded = {m[1] for m in methods(body(base, "WebGLRenderingContextOverloads"))}
+second = idl(KHRONOS / "specs/latest/2.0/webgl2.idl")
+core2 = methods(body(second, "WebGL2RenderingContextBase"))
+overloaded2 = {m[1] for m in methods(body(second, "WebGL2RenderingContextOverloads"))}
 extensions = []
-for pair in EXTENSIONS:
+for pair in dict.fromkeys(EXTENSIONS + EXTENSIONS_2):
     name, shown = pair.split(":")
     text = idl(KHRONOS / "extensions" / name / "extension.xml")
     # The last one is the extension itself.
     inside = re.findall(r"interface \w+[^{;]*\{(.*?)\}\s*;", text, re.S)[-1]
     extensions.append((name, shown, constants(inside), methods(inside)))
 
-NUMBERS = {"GLenum": "u", "GLuint": "u", "GLbitfield": "u", "GLint": "i", "GLsizei": "i", "GLfloat": "f", "GLclampf": "f", "GLboolean": "b", "GLintptr": "p"}
+NUMBERS = {"GLenum": "u", "GLuint": "u", "GLbitfield": "u", "GLint": "i", "GLsizei": "i", "GLfloat": "f", "GLclampf": "f", "GLboolean": "b", "GLintptr": "p", "GLsizeiptr": "p"}
+# Calls whose offsets are pointers in OpenGL.
+POINTERS = {"vertexAttribPointer", "vertexAttribIPointer", "drawElements", "drawElementsInstanced", "drawElementsInstancedANGLE", "drawRangeElements"}
 
 
 def is_plain(m):
@@ -100,7 +130,7 @@ def is_plain(m):
 
 
 ops = {name: i + 1 for i, name in enumerate(OPERATIONS)}
-by_hand = pathlib.Path("engine/script/webgl_js.blood").read_text()
+by_hand = "".join(pathlib.Path(f"engine/script/{f}.blood").read_text() for f in ("webgl_js", "webgl2_js"))
 js, cases, counts, functions = [], [], [], list(FUNCTIONS)
 
 
@@ -113,15 +143,15 @@ def add(m, where):
     if args:
         line.append(f"if (arguments.length < {len(args)}) few(s, '{name}', {len(args)}, arguments.length);")
     live, put, read = [], [], []
-    for i, (t, _) in enumerate(args):
+    for i, (t, said) in enumerate(args):
         v = names[i]
         kind = NUMBERS.get(t)
         if kind:
             line.append(f"{v} = {{}};".format({"u": f"{v} >>> 0", "i": f"{v} | 0", "f": f"+{v}", "b": f"!!{v}", "p": f"long({v})"}[kind]))
             put.append(f"s.{'f' if kind == 'f' else 'w'}[n{f' + {i}' if i else ''}] = {v};")
             if kind == "p":
-                live.append(f"!fits(s, '{name}', 'offset', {v})")
-            read.append({"u": f"a[{i}]", "i": f"integer(a[{i}])", "f": f"real(a[{i}])", "b": f"flag(a[{i}])", "p": f"at(a[{i}])"}[kind])
+                live.append(f"!fits(s, '{name}', '{said}', {v})")
+            read.append({"u": f"a[{i}]", "i": f"integer(a[{i}])", "f": f"real(a[{i}])", "b": f"flag(a[{i}])", "p": f"at(a[{i}])" if name in POINTERS else f"GLintptr(a[{i}])"}[kind])
         elif t == "WebGLUniformLocation?":
             line.append(f"{v} = placeArg(s, {v}, '{name}', {i + 1});")
             live.append(f"!isHere(s, {v}, '{name}')")
@@ -147,8 +177,12 @@ def add(m, where):
         call = "c.clear(a[0]);"
     if name in READS:
         call = f"if (Reading r(c); true) {call}"
+    if name == "blitFramebuffer":
+        call = call.replace("a[8]", "c.before_blit(a[8])")
+    if name == "readBuffer":
+        call = "c.read_buffer(a[0]);"
     if name == "copyTexImage2D":
-        call = "c.hold_texture(a[0], a[1], a[5], a[6], 4); " + call
+        call = "if (!c.room(a[5], a[6], 1, 4)) return true; " + call
     cases.append(f"    case {number}: {before}{call} return true;  // {name}")
     counts.append((number, len(args)))
     return "    " + " ".join(line) + " },"
@@ -157,6 +191,7 @@ def add(m, where):
 for m in core:
     if is_plain(m) and m[1] not in overloaded:
         js.append(add(m, "of"))
+js2 = [add(m, "of") for m in core2 if is_plain(m) and m[1] not in overloaded2]
 made = {}
 for name, shown, consts, all_methods in extensions:
     made[name] = [add(m, "ofExtension") for m in all_methods if is_plain(m) and m[1] not in {"loseContext", "restoreContext"}]
@@ -170,6 +205,12 @@ out.append("  const op = { " + ", ".join(f"{n}: {ops[n]}" for n in OPERATIONS) +
 out.append("  const plainCalls = {")
 out += js
 out.append("  };")
+out.append("  const constants2 = " + repr(" ".join(f"{n}={v:x}" for n, v in constants(body(second, "WebGL2RenderingContextBase")))) + ";")
+out.append("  const plainCalls2 = {")
+out += js2
+out.append("  };")
+for which, names in (("extensionNames", EXTENSIONS), ("extensionNames2", EXTENSIONS_2)):
+    out.append(f"  const {which} = '{' '.join(n.split(':')[0] for n in names)}'.split(' ');")
 out.append("  const extensionTable = {")
 for name, shown, consts, all_methods in extensions:
     out.append(f"    {name}: ['{shown}', '{' '.join(f'{n}={v:x}' for n, v in consts)}', {{")
@@ -190,7 +231,7 @@ h.append("      " + ", ".join(str(n) for _, n in counts) + "};")
 first = counts[0][0]
 h += [f"  if (op < {first} || op >= kOps || kWords[op - {first}] != words) return false;", "  switch (op) {"] + cases + ["  }", "  return false;", "}"]
 pathlib.Path("native/skia/nt_sk_gl_calls.h").write_text("\n".join(h) + "\n")
-rest = [m[1] for m in core if not is_plain(m)] + sorted(overloaded) + [m[1] for e in extensions for m in e[3] if not is_plain(m)]
+rest = [m[1] for m in core + core2 if not is_plain(m)] + sorted(overloaded | overloaded2) + [m[1] for e in extensions for m in e[3] if not is_plain(m)]
 missing = [n for n in rest if f"    {n}(" not in by_hand]
 if missing:
     print("not in webgl_js.blood:", *missing)

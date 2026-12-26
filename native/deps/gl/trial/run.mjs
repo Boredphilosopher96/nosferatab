@@ -68,10 +68,10 @@ fs.rmSync(work, { recursive: true, force: true });
 const theirs = JSON.parse(/<body>(\{.*\})\s*<\/body>/s.exec(shown)[1]);
 console.log(`Chromium: ${theirs.renderer}`);
 
-const library = path.join(dir, 'out', `libnt_angle.${os.platform() === 'darwin' ? 'dylib' : 'so'}`), trial = path.join(dir, 'trial'), pixels = path.join(dir, 'pixels');
+const isMac = os.platform() === 'darwin', object = path.join(dir, `angle-${isMac ? 'macos-arm64' : 'linux-x64'}.o`), trial = path.join(dir, 'trial'), pixels = path.join(dir, 'pixels');
 execFileSync(process.env.NT_CXX ?? 'clang++', ['-std=c++20', '-O1', '-I', path.join(dir, 'src/angle/include'), '-DEGL_EGL_PROTOTYPES=1', '-DGL_GLES_PROTOTYPES=1',
-  path.join(here, 'trial.cc'), '-ldl', '-o', trial], { stdio: 'inherit' });
-console.log(`Ours: ${execFileSync(trial, [library, path.join(here, 'scenes.txt'), pixels], { encoding: 'utf8' }).trim()}`);
+  path.join(here, 'trial.cc'), object, ...(isMac ? ['-framework', 'CoreFoundation', '-framework', 'Foundation'] : ['-ldl', '-lpthread']), '-o', trial], { stdio: 'inherit' });
+console.log(`Ours: ${execFileSync(trial, [path.join(here, 'scenes.txt'), pixels], { encoding: 'utf8' }).trim()}`);
 const ours = fs.readFileSync(pixels), one = SIZE * SIZE * 4;
 let bad = 0;
 theirs.all.forEach((text, i) => {

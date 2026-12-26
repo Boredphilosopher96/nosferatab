@@ -421,7 +421,7 @@ void interface_named(const v8::FunctionCallbackInfo<Value> &info) {
 Local<Value> prepare(World *w, uint32_t iface) {
   nt_v8_rt *rt = w->rt;
   if (w->ready.size() < rt->interfaces.size()) w->ready.resize(rt->interfaces.size());
-  if (w->ready[iface]) return {};
+  if (w->ready[iface]) return iface < w->stand_ins.size() ? w->stand_ins[iface].Get(rt->iso) : Local<Value>();
   w->ready[iface] = true;
   const Interface &k = rt->interfaces[iface];
   if (k.parent >= 0) prepare(w, uint32_t(k.parent));
@@ -439,7 +439,13 @@ Local<Value> prepare(World *w, uint32_t iface) {
     Local<v8::Function> maker, named;
     if (!v8::Function::New(cx, add_clonable).ToLocal(&maker) || !v8::Function::New(cx, interface_named).ToLocal(&named)) return {};
     Local<Value> args[] = {own, maker, named};
-    if (f.As<v8::Function>()->Call(cx, v8::Undefined(iso), 3, args).ToLocal(&r)) return r->IsObject() ? r : Local<Value>();
+    if (f.As<v8::Function>()->Call(cx, v8::Undefined(iso), 3, args).ToLocal(&r)) {
+      if (!r->IsObject()) return {};
+      // Whoever asks later gets the same one.
+      if (w->stand_ins.size() < rt->interfaces.size()) w->stand_ins.resize(rt->interfaces.size());
+      w->stand_ins[iface].Reset(iso, r);
+      return r;
+    }
   }
   // A page that is being stopped or has no stack left gets another chance.
   w->ready[iface] = false;

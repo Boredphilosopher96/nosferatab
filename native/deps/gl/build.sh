@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Builds libnt_angle, which draws WebGL as Chromium does without a GPU: ANGLE's OpenGL ES over SwiftShader, a
-# Vulkan driver that compiles shaders for the CPU. This is not part of a normal build, which downloads the
-# result through native/deps/lock.txt. The browser opens the library when a page first asks for WebGL.
+# Builds what draws WebGL as Chromium does without a GPU: ANGLE's OpenGL ES over SwiftShader, a Vulkan driver that
+# compiles shaders for the CPU. This is not part of a normal build, which downloads the result through
+# native/deps/lock.txt. The result is one object with one visible function, nt_angle_find. It is a part of the
+# program instead of a library beside it, so that the program's signature vouches for it. Its constructors
+# don't run when the program starts: rest.cc calls them when a page first asks for WebGL.
 #
 # Usage: native/deps/gl/build.sh DIR
 #   DIR  where to put about 2 GB of sources and objects. The result is DIR/out. Delete it afterwards.
@@ -29,8 +31,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 [ $# -eq 1 ] || { sed -n '6,9p' "$0" >&2; exit 2; }
 # SwiftShader makes machine code with Subzero, which is small, where it can. It can't for Apple silicon.
 case $(uname -s)-$(uname -m) in
-  Linux-x86_64) system=linux backend=Subzero suffix=so name=linux-x64 ;;
-  Darwin-arm64) system=macos backend=LLVM suffix=dylib name=macos-arm64; export MACOSX_DEPLOYMENT_TARGET=15.0 ;;
+  Linux-x86_64) system=linux backend=Subzero name=linux-x64 ;;
+  Darwin-arm64) system=macos backend=LLVM name=macos-arm64; export MACOSX_DEPLOYMENT_TARGET=15.0 ;;
   *) echo "native/deps/gl: no build for this system" >&2; exit 2 ;;
 esac
 cxx=${NT_CXX:-clang++}
@@ -51,12 +53,23 @@ for f in compression_utils_portable.cc compression_utils_portable.h; do
   [ -f "src/google/$f" ] || curl -fsSL --retry 4 -o "src/google/$f" "https://raw.githubusercontent.com/chromium/chromium/$chromium/third_party/zlib/google/$f"
 done
 
+# What pages make is in memory from operator new, which rest.cc has, and from these three files.
+for f in angle/src/common/MemoryBuffer.cpp angle/src/common/aligned_memory.cpp swiftshader/src/System/Memory.cpp; do
+  grep -q nt_gl_malloc src/$f && continue
+  sed -i.bak -E 's/([^a-z_])malloc\(/\1nt_gl_malloc(/; s/([^a-z_])free\(/\1nt_gl_free(/; s/posix_memalign\(&/nt_gl_memalign(\&/' src/$f
+  { echo '#include <cstddef>'; echo 'void *nt_gl_malloc(size_t); void nt_gl_free(void *); int nt_gl_memalign(void **, size_t, size_t);'; cat src/$f; } > src/$f.new
+  mv src/$f.new src/$f
+done
+
 # SwiftShader, as one object that shows only how a program finds the driver's functions.
 sed -i.bak 's/add_library(vk_swiftshader SHARED/add_library(vk_swiftshader STATIC/' src/swiftshader/src/Vulkan/CMakeLists.txt
 # ANGLE's own table of functions has the name vkGetInstanceProcAddr, and what drivers offer beside it is only for
 # loaders, with rules of its own.
 driver=src/swiftshader/src/Vulkan/libVulkan.cpp
 grep -q nt_vulkan_find $driver || echo 'extern "C" __attribute__((visibility("default"))) PFN_vkVoidFunction nt_vulkan_find(VkInstance instance, const char *name) { return vk::GetInstanceProcAddr(vk::Cast(instance), name); }' >> $driver
+# Windows on the screen need frameworks that would make every start of the program slower.
+sed -i.bak -E '/^ +MetalSurface\.(mm|hpp)$/d' src/swiftshader/src/WSI/CMakeLists.txt
+sed -i.bak -E '/VK_USE_PLATFORM_(MACOS_MVK|METAL_EXT)"/d' src/swiftshader/CMakeLists.txt
 cmake -G Ninja -S src/swiftshader -B swiftshader -DCMAKE_BUILD_TYPE=Release -DREACTOR_BACKEND=$backend \
   -DCMAKE_C_COMPILER="${cxx%++}" -DCMAKE_CXX_COMPILER="$cxx" \
   -DCMAKE_CXX_FLAGS="-w -ffp-contract=off -fvisibility=hidden -ffunction-sections -fdata-sections -DSWIFTSHADER_LEGACY_PRECISION=true -DSWIFTSHADER_HIGH_PRECISION_FILTERING -DSWIFTSHADER_ZERO_INITIALIZE_DEVICE_MEMORY" \
@@ -99,19 +112,20 @@ printf '#define ANGLE_PROGRAM_VERSION "%s"\n#define ANGLE_PROGRAM_VERSION_HASH_S
 python3 "$here/files.py" "$dir/src/angle" "$dir/src" "$dir/made" $system "$cxx"
 ninja -k 0 -f made/build.ninja "$dir/made/objects" > angle.log || { grep -A5 -E 'error|FAILED' angle.log | head -60; exit 1; }
 
+object=angle-$name.o
 if [ $system = macos ]; then
   echo _nt_angle_find > shown
-  "$cxx" -arch arm64 -dynamiclib -Wl,-dead_strip -Wl,-exported_symbols_list,shown -Wl,-install_name,@rpath/libnt_angle.dylib \
-    -o "out/libnt_angle.$suffix" @made/objects swiftshader.o -framework CoreFoundation -framework Foundation -framework CoreGraphics \
-    -framework IOKit -framework IOSurface -framework Metal -framework QuartzCore -framework AppKit
-  strip -x "out/libnt_angle.$suffix"
+  "$cxx" -arch arm64 -r -nostdlib -Wl,-u,_nt_angle_find -Wl,-exported_symbols_list,shown -o "$object" @made/objects swiftshader.o
+  strip -S "$object"
+  python3 "$here/constructors.py" "$object"
 else
-  echo '{ global: nt_angle_find; local: *; };' > shown
-  "$cxx" -shared -static-libstdc++ -static-libgcc -Wl,--gc-sections -Wl,--version-script=shown -Wl,-z,noexecstack -Wl,-z,relro -Wl,-z,now \
-    -o "out/libnt_angle.$suffix" @made/objects swiftshader.o -ldl -lpthread
-  strip "out/libnt_angle.$suffix"
+  echo 'SECTIONS { nt_gl_constructors : { nt_gl_first = .; KEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*))) KEEP(*(.init_array)) nt_gl_last = .; } }' > sections
+  ld -r --force-group-allocation --gc-sections -u nt_angle_find -T sections -o linked.o @made/objects swiftshader.o
+  # SwiftShader has assembly that says nothing about the stack, and then programs get one that can hold code.
+  objcopy --remove-section .note.GNU-stack --add-section .note.GNU-stack=/dev/null --strip-debug --keep-global-symbol=nt_angle_find linked.o "$object"
+  strip --strip-unneeded "$object"
 fi
-gzip -9 -c "out/libnt_angle.$suffix" > "out/angle-$name.$suffix.gz"
+gzip -9 -c "$object" > "out/$object.gz"
 cp src/angle/LICENSE out/LICENSE.angle
 cp src/swiftshader/LICENSE.txt out/LICENSE.swiftshader
 ls -l out
