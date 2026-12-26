@@ -1,0 +1,82 @@
+/// The files that a driver chooses in a file field, as a person does in the dialog.
+namespace nt.driver
+
+/// More than this from one folder is left out.
+priv const MOST_FILES: u64 = 10_000
+/// The page holds what it was given, so there is a limit to all files of one choice, in bytes.
+priv const MOST_CHOSEN: u64 = 512 << 20
+
+/// Whether a node is a file field, and if so whether it takes a whole folder.
+priv fn file_field(h: nt.script.Host, node: nt.base.NodeRef) -> Option<bool> {
+    h.page.with() { mut p =>
+        let .Some(n) = p.doc.resolve(node) else { return Option.None }
+        if p.doc.input_type(n) != .Some(.File) { return .None }
+        Option.Some(p.doc.attr(n, nt.base.names.WEBKITDIRECTORY).is_some())
+    } ?? .None
+}
+
+/// Reads the files and chooses them in a field, with the events of that.
+fn Browser.choose_files(b: Browser, h: nt.script.Host, field: nt.base.NodeRef, paths: [str]) needs { std.sys.Fs, nt.script.Js, nt.text.Shaper } fails { nt.proto.Failure } {
+    let .Some(takes_folder) = file_field(h, field) else { fail failure("not_a_file_field", "Node is not a file input element", "") }
+    let out: Vec<nt.script.ChosenFile> = []
+    let left = MOST_CHOSEN
+    for typed in paths {
+        let path = file_of(typed, b.options.cwd)
+        let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = if takes_folder { try std.sys.Fs.list(path.clone()) } else { .Ok([]) }
+        if takes_folder && listed is .Ok(_) {
+            let slash = path.rfind("/") ?? 0
+            let name = path[slash + 1..]
+            read_folder(path, name, mut left, mut out)?
+        } else { out.push(read_chosen(path, "", mut left)?) }
+    }
+    nt.script.choose_files(h, field, out)
+}
+
+/// Every file below a folder. `shown` is its path from the folder that was chosen. Links to folders are
+/// not followed, so it can't go round in a circle.
+priv fn read_folder(dir: view str, shown: view str, mut left: u64, mut out: Vec<nt.script.ChosenFile>) needs { std.sys.Fs } fails { nt.proto.Failure } {
+    let all: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(dir.to_owned())
+    let .Ok(entries) = move all else { return }
+    for e in entries {
+        if out.len() >= MOST_FILES { return }
+        let path = "$dir/${e.name}"
+        match e.kind {
+            .Dir => read_folder(path, "$shown/${e.name}", mut left, mut out)?
+            .File => out.push(read_chosen(path, "$shown/${e.name}", mut left)?)
+            _ => {}
+        }
+    }
+}
+
+priv fn read_chosen(path: view str, folder: view str, mut left: u64) -> nt.script.ChosenFile needs { std.sys.Fs } fails { nt.proto.Failure } {
+    // Opening a pipe any other way waits for its other end.
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(path.to_owned(), .ReadNonBlock)
+    let .Ok(fd) = move opened else { fail failure("no_file", "there is no file $path that can be read", "") }
+    let stat: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_fd(fd)
+    std.sys.Fs.close_quiet(move fd)
+    let .Ok(s) = stat else { fail failure("no_file", "there is no file $path that can be read", "") }
+    if s.kind != .File { fail failure("no_file", "$path is not a file", "") }
+    if s.len > left { fail failure("too_big", "the chosen files are larger than ${MOST_CHOSEN >> 20} MB together", "") }
+    let read: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path.to_owned())
+    let .Ok(bytes) = move read else { fail failure("no_file", "the file $path can't be read", "") }
+    left -= std.num.min(left, bytes.len())
+    nt.script.ChosenFile { path: path.to_owned(), bytes: move bytes, folder: folder.to_owned(), modified: (s.modified.ns / 1000000).to_f64() }
+}
+
+/// What an agent writes into a file field: one path in each line.
+fn Browser.fill_files(b: Browser, h: nt.script.Host, field: nt.base.NodeRef, text: view str) needs { std.sys.Fs, nt.script.Js, nt.text.Shaper } fails { nt.proto.Failure } {
+    let paths: Vec<str> = []
+    for l in std.text.split(text.to_owned(), "\n") {
+        let path = l.trim()
+        if !path.is_empty() { paths.push(path) }
+    }
+    if paths.is_empty() { fail failure("bad_value", "a file field takes the paths of files", "give the path of a file, or several in lines of their own") }
+    if h.page.with({ mut p => p.connected(field) is .Some(n) && p.is_disabled(n) }) == .Some(true) { fail failure("disabled", "the file field is disabled", "") }
+    b.choose_files(h, field, paths)?
+}
+
+/// Tells the driver of the dialogs that pages opened.
+fn Browser.report_choosers(mut b: Browser, i: u64) needs { std.sys.Clock } {
+    if !b.tabs[i].catches_files { return }
+    for c in nt.script.take_choosers(b.tabs[i].host) { b.tell(b.tabs[i].id, .AsksFiles { node: c.field.node.raw, generation: c.field.generation, many: c.many }) }
+}

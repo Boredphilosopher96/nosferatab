@@ -5,6 +5,7 @@
 // shim uses the C functions that rusty_v8 compiles into the archive (v8__*).
 #include <sys/mman.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -229,7 +230,7 @@ struct World {
 struct Failure {
   v8::Global<Value> value;
   std::string message, url, stack;
-  uint32_t line = 0, column = 0;
+  uint32_t line = 0, column = 0, script = 0;
 };
 struct Report { uint32_t kind = 0, world = 0; v8::Global<v8::Promise> promise; Failure failure; };
 struct Attributes { std::string type, unknown; };
@@ -256,6 +257,9 @@ struct Names {
 // The worlds of one page. Node and object ids mean something only within one.
 struct Group {
   uint32_t id, open = 0;
+  // Of a document in a frame: the group of the outermost page, whose inspector sessions see this one too,
+  // and the frame's number there.
+  uint32_t root = 0, frame = 0;
   nt_v8_page page;  // goes with every call from its scripts
   std::vector<World *> worlds;
   Names names;
@@ -278,6 +282,12 @@ struct Frame {
   Frame *outer = nullptr;
   double *number = nullptr;  // where a number goes when V8 itself asked
   std::vector<nt_v8_val> read = {};  // what nt_v8_get handed out, dropped with the frame
+  // What the host throws. V8 hears of it when the host is done, since asking it for anything before loses it.
+  Local<Value> thrown = {};
+};
+struct Key {
+  std::string text;
+  v8::Global<v8::String> name;
 };
 struct Module {
   v8::Global<v8::Module> handle;
@@ -411,6 +421,8 @@ struct nt_v8_rt {
   std::vector<uint32_t> free_slots;
   uint64_t roots = 0;
   size_t live = 0;      // bytes in the heap after the last collection of closed worlds
+  size_t cleaned = 0;   // the heap's size after the last nt_v8_collect
+  std::array<Key, 256> keys;  // names of properties that the host has read lately
   bool litter = false;  // a world was closed since
   std::vector<Temp> temps;
   uint32_t serial = 0;
@@ -524,6 +536,7 @@ inline v8::MaybeLocal<v8::String> nt_str(v8::Isolate *iso, const void *s, size_t
 }
 // Whether a value is the wrapper of a node, and which. `v` points to where its handle does.
 bool nt_node_of(const Value *v, nt_v8_node *);
+bool nt_is_dom_exception(Local<Value>);
 Local<Value> nt_value(nt_v8_rt *, nt_v8_val);
 void nt_inspector_world(nt_v8_rt *, World *, bool open);
 // Whether a session looks at the page.

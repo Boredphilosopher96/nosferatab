@@ -3,7 +3,7 @@ namespace nt.driver
 
 /// Which document a page of the network session belongs to.
 @derive(Copy)
-priv struct Owned { owner: u32, page: u32, document: u32 }
+priv struct Owned { owner: u32, page: u32, document: u32, frame: u32 }
 /// Notes for documents that are gone may still be on their way, so this many are remembered.
 priv const MAX_OWNED: u64 = 256
 
@@ -12,8 +12,22 @@ priv struct Fragment { socket: u32, sent: bool, is_text: bool, body: Vec<u8> }
 /// A longer message is cut in the report.
 priv const MAX_MESSAGE: u64 = 16 << 20
 
+/// What it takes to tell of requests. It is with the [[Outbox]], since a script can wait for one of them.
+priv struct Watch {
+    net: nt.net.SessionRef
+    observes: bool
+    /// See [[Browser.hides_cookies]].
+    hides: bool
+    /// Sizes of the headers of answers whose bodies are on their way.
+    heads: Vec<(u32, u64)>
+    /// Messages of WebSockets that came in part.
+    parts: Vec<Fragment>
+    owned: Vec<Owned>
+}
+fn Watch.new(net: nt.net.SessionRef) -> Watch { Watch { net, observes: false, hides: true, heads: [], parts: [], owned: [] } }
+
 /// Adds a frame, and gives back the message that it ends.
-priv fn Browser.add_frame(mut b: Browser, socket: u32, sent: bool, opcode: u8, is_last: bool, move body: Vec<u8>) -> Option<Fragment> {
+priv fn Watch.add_frame(mut b: Watch, socket: u32, sent: bool, opcode: u8, is_last: bool, move body: Vec<u8>) -> Option<Fragment> {
     // Pings and the like come between the frames of a message, and Chromium doesn't report them.
     if opcode >= 8 { return .None }
     let at = b.parts.len()
@@ -29,33 +43,37 @@ priv fn Browser.add_frame(mut b: Browser, socket: u32, sent: bool, opcode: u8, i
     if is_last { b.parts.try_remove(at) } else { .None }
 }
 
-fn Browser.own(mut b: Browser, owner: u32, page: u32, document: u32) {
-    if b.owned.len() >= MAX_OWNED {
-        // Those of the documents that are open stay, whatever other pages do.
-        let live: Vec<u32> = []
+fn Browser.own(mut b: Browser, owner: u32, page: u32, document: u32, frame: u32) {
+    // Those of the documents that are open stay, whatever other pages do.
+    let live: Vec<u32> = []
+    if b.outbox.watch({ mut w => w.owned.len() >= MAX_OWNED }) == .Some(true) {
         for i in 0..b.tabs.len() {
             live.push(b.tabs[i].host.page.with({ mut p => p.net_owner }) ?? 0)
             if b.tabs[i].loading is .Some(l) { live.push(l.owner) }
-        }
-        for k in 0..b.owned.len() {
-            if live.contains(b.owned[k].owner) { continue }
-            let _ = b.owned.try_remove(k)
-            break
+            for f in b.tabs[i].frames.frames {
+                if f.host is .Some(h) { live.push(h.page.with({ mut p => p.net_owner }) ?? 0) }
+                live.push(f.arriving)
+            }
         }
     }
-    b.owned.push(Owned { owner, page, document })
+    let _ = b.outbox.watch() { mut w =>
+        // Frames use the numbers of others again.
+        if frame != 0 { w.owned.retain({ o => o.owner != owner }) }
+        if w.owned.len() >= MAX_OWNED && w.owned.find_index({ o => !live.contains(o.owner) }) is .Some(k) { let _ = w.owned.try_remove(k) }
+        w.owned.push(Owned { owner, page, document, frame })
+    }
 }
 
 priv fn kind_name(p: nt.net.Purpose) -> str {
     match p {
         .Document => "Document", .Script | .Module => "Script", .Style => "Stylesheet", .Image => "Image", .Font => "Font"
-        .Fetch => "Fetch", .Media => "Media", .WebSocket => "WebSocket", .Other => "Other"
+        .Fetch => "Fetch", .Xhr => "XHR", .EventSource => "EventSource", .Media => "Media", .WebSocket => "WebSocket", .Other => "Other"
     }
 }
 priv fn purpose_of(kind: view str) -> Option<nt.net.Purpose> {
     match kind.to_owned() {
         "Document" => .Some(.Document), "Script" => .Some(.Script), "Stylesheet" => .Some(.Style), "Image" => .Some(.Image), "Font" => .Some(.Font)
-        "Fetch" | "XHR" => .Some(.Fetch), "Media" => .Some(.Media), "WebSocket" => .Some(.WebSocket), "Other" => .Some(.Other), _ => .None
+        "Fetch" => .Some(.Fetch), "XHR" => .Some(.Xhr), "EventSource" => .Some(.EventSource), "Media" => .Some(.Media), "WebSocket" => .Some(.WebSocket), "Other" => .Some(.Other), _ => .None
     }
 }
 
@@ -70,7 +88,7 @@ priv fn plain_head(h: nt.net.Head) -> nt.proto.NetHead {
     }
 }
 
-priv fn Browser.head_size(mut b: Browser, request: u32) -> u64 {
+priv fn Watch.head_size(mut b: Watch, request: u32) -> u64 {
     let size: u64 = 0
     for h in b.heads { if h.0 == request { size = h.1 } }
     b.heads.retain({ h => h.0 != request })
@@ -79,11 +97,11 @@ priv fn Browser.head_size(mut b: Browser, request: u32) -> u64 {
 
 /// Whether pages can be signed in with what a person keeps from the driver. Cookies that scripts can't read
 /// are then a secret of theirs.
-priv fn Browser.hides_cookies(b: Browser) -> bool { b.options.has_secrets || b.profile.is_some() }
+fn Browser.hides_cookies(b: Browser) -> bool { b.options.has_secrets || b.profile.is_some() && !b.shows_profile }
 
-priv fn Browser.shown_headers(b: Browser, all: [nt.net.Header]) -> Vec<nt.proto.NetHeader> {
+priv fn Watch.shown_headers(b: Watch, all: [nt.net.Header]) -> Vec<nt.proto.NetHeader> {
     let out = plain_headers(all)
-    if b.hides_cookies() {
+    if b.hides {
         for h in mut out {
             if h.name.eq_ignore_ascii_case("cookie") || h.name.eq_ignore_ascii_case("set-cookie") && h.value.lower().contains("httponly") { h.value = "(hidden)" }
         }
@@ -91,7 +109,7 @@ priv fn Browser.shown_headers(b: Browser, all: [nt.net.Header]) -> Vec<nt.proto.
     out
 }
 
-priv fn Browser.shown_head(b: Browser, h: nt.net.Head) -> nt.proto.NetHead {
+priv fn Watch.shown_head(b: Watch, h: nt.net.Head) -> nt.proto.NetHead {
     let out = plain_head(h)
     out.headers = b.shown_headers(h.headers)
     out
@@ -99,7 +117,14 @@ priv fn Browser.shown_head(b: Browser, h: nt.net.Head) -> nt.proto.NetHead {
 
 /// Reports what happened to requests so far. Comes before every event that a request leads to.
 fn Browser.report_requests(mut b: Browser) needs { std.sys.Clock } {
-    if !b.observes { return }
+    if b.options.events { for i in 0..b.tabs.len() { b.meet_frames(i) } }
+    let hides = b.hides_cookies()
+    let _ = b.outbox.watch({ mut w => w.hides = hides })
+    b.outbox.report_notes()
+    if b.options.events { for i in 0..b.tabs.len() { b.show_frames(i) } }
+}
+
+fn report(mut b: Watch, wanted: bool, mut out: Vec<nt.proto.Event>) needs { std.sys.Clock } {
     let now = std.sys.Clock.now().to_f64() / 1_000_000.0
     let notes: Vec<nt.net.Note> = b.net.with({ mut s => s.take_notes() }) ?? Vec.new()
     for n in move notes {
@@ -137,6 +162,13 @@ fn Browser.report_requests(mut b: Browser) needs { std.sys.Clock } {
                 let answer: Option<nt.proto.NetHead> = match head { .Some(h) => .Some(b.shown_head(h)), .None => .None }
                 (id, owner, .Paused { url, method, headers: b.shown_headers(headers), kind: kind_name(purpose), head: answer })
             }
+            .Preflight { id, owner, url, headers, at: when, wall } => {
+                at = when
+                (id, owner, .Preflight { url, headers: plain_headers(headers), wall: wall / 1000.0 })
+            }
+            .LoginAsked { id, owner, url, method, headers, purpose, origin, scheme, realm, by_proxy } => {
+                (id, owner, .LoginAsked { url, method, headers: b.shown_headers(headers), kind: kind_name(purpose), origin, scheme, realm, by_proxy })
+            }
             .Socket { id, owner, what, at: when, wall } => {
                 at = when
                 let told: nt.proto.SocketNews = match move what {
@@ -158,30 +190,36 @@ fn Browser.report_requests(mut b: Browser) needs { std.sys.Clock } {
                 (id, owner, .Socket { what: move told })
             }
         }
+        let speaker = b.net.with({ mut s => s.speaker(owner) }) ?? owner
         for o in b.owned.clone() {
-            if o.owner != owner { continue }
-            if b.options.events { b.outbox.put(nt.proto.Event { page: o.page, at: at / 1000.0, kind: .Net { request: id.raw.to_u64(), document: o.document, news }, blob }) }
+            if o.owner != speaker { continue }
+            if wanted { out.push(nt.proto.Event { page: o.page, at: at / 1000.0, kind: .Net { request: id.raw.to_u64(), document: o.document, frame: o.frame, news }, blob }) }
             break
         }
     }
 }
 
 fn Browser.observe(mut b: Browser, on: bool) {
-    b.observes = on
-    b.heads.clear()
-    b.parts.clear()
+    let _ = b.outbox.watch() { mut w =>
+        w.observes = on
+        w.heads.clear()
+        w.parts.clear()
+    }
     let _ = b.net.with({ mut s => s.observe(on) })
 }
 
 /// Applies to the document that is there and to the one on its way. Later ones inherit it.
 fn Browser.set_network(mut b: Browser, i: u64, command: nt.proto.Command) {
-    let .NetSettings { headers, user_agent, languages, platform, hints, offline, no_cache, patterns } = command else { return }
-    let owners = [b.tabs[i].host.page.with({ mut p => p.net_owner }) ?? 0, match b.tabs[i].loading { .Some(l) => l.owner, .None => 0 }]
+    let .NetSettings { headers, user_agent, languages, platform, hints, offline, no_cache, patterns, asks_login } = command else { return }
+    let top = b.tabs[i].host
+    let owners = [h.page.with({ mut p => p.net_owner }) ?? 0 for h in nt.script.family(top)]
+    for f in nt.script.frame_views(top) { owners.push(f.arriving) }
+    if b.tabs[i].loading is .Some(l) { owners.push(l.owner) }
     let _ = b.net.with() { mut s =>
         for owner in owners {
             if owner == 0 { continue }
             s.set(nt.net.Settings {
-                owner, extra_headers: net_headers(headers), user_agent: user_agent.clone(), languages: languages.clone(), platform: platform.clone(), hints: read_hints(hints), offline, no_cache
+                owner, extra_headers: net_headers(headers), user_agent: user_agent.clone(), languages: languages.clone(), platform: platform.clone(), hints: read_hints(hints), offline, no_cache, asks_login
                 patterns: [nt.net.Pattern { url: p.url.clone(), purpose: purpose_of(p.kind), stage: if p.at_response { .Response } else { .Request } } for p in patterns]
             })
         }
@@ -201,7 +239,10 @@ priv fn read_brands(l: Option<Vec<nt.proto.NetBrand>>, full: bool) -> Vec<nt.net
     match l { .Some(all) => [nt.net.Brand { name: b.name.clone(), version: b.version.clone() } for b in all], .None => nt.net.own_brands(full) }
 }
 
-fn Browser.decide(mut b: Browser, request: u64, d: nt.proto.NetDecision) -> bool {
+fn Browser.decide(mut b: Browser, request: u64, d: nt.proto.NetDecision) -> bool { decide(b.net, request, d) }
+
+/// Does what a driver has decided about a request that waits for it. False when there is none.
+pub fn decide(net: nt.net.SessionRef, request: u64, d: nt.proto.NetDecision) -> bool {
     let decision: nt.net.Decision = match d {
         .Continue { url, method, headers, body } => .Continue {
             url: url.clone(), method: method.clone(), headers: match headers { .Some(h) => .Some(net_headers(h)), .None => .None }, body: body.clone()
@@ -210,7 +251,7 @@ fn Browser.decide(mut b: Browser, request: u64, d: nt.proto.NetDecision) -> bool
         .Fail { reason } => .Fail { reason: reason.clone() }
     }
     let slot = Option.Some(move decision)
-    b.net.with() { mut s =>
+    net.with() { mut s =>
         match std.mem.replace(mut slot, .None) { .Some(x) => s.decide(nt.net.RequestId { raw: request.to_u32() }, move x), .None => false }
     } ?? false
 }
@@ -223,11 +264,13 @@ priv fn plain_cookie(c: nt.net.Cookie) -> nt.proto.Cookie {
     }
 }
 
-fn Browser.list_cookies(b: Browser) -> nt.proto.Answer needs { std.sys.Clock } {
+fn list_cookies(net: nt.net.SessionRef, hides: bool) -> nt.proto.Answer needs { std.sys.Clock } {
     let now = std.sys.Clock.wall().ns.to_f64() / 1_000_000.0
-    let found = b.net.with({ mut s => s.with_context(0, { mut x => [plain_cookie(c) for c in x.cookies.all() if (c.expires ?? now + 1.0) > now] }) })
+    let found = net.with({ mut s => s.with_context(0, { mut x => [plain_cookie(c) for c in x.cookies.all() if (c.expires ?? now + 1.0) > now] }) })
     let all: Vec<nt.proto.Cookie> = match move found { .Some(.Some(x)) => x, _ => [] }
-    if b.hides_cookies() { for c in mut all { if c.http_only { c.value = "" } } }
+    // As in Chromium, longer paths first and then the older ones, which are first here.
+    all.sort_by({ (a: nt.proto.Cookie, b: nt.proto.Cookie) -> std.Ordering => b.path.len().cmp(a.path.len()) })
+    if hides { for c in mut all { if c.http_only { c.value = "" } } }
     .Cookies { cookies: all }
 }
 
@@ -237,7 +280,7 @@ priv fn is_cookie_text(s: view str) -> bool {
 }
 
 /// Takes all cookies or none.
-fn Browser.set_cookies(mut b: Browser, all: [nt.proto.Cookie]) needs { std.sys.Clock } fails { nt.proto.Failure } {
+fn set_cookies(net: nt.net.SessionRef, all: [nt.proto.Cookie]) needs { std.sys.Clock } fails { nt.proto.Failure } {
     let now = std.sys.Clock.wall().ns.to_f64() / 1_000_000.0
     let made: Vec<nt.net.Cookie> = []
     for c in all {
@@ -252,7 +295,32 @@ fn Browser.set_cookies(mut b: Browser, all: [nt.proto.Cookie]) needs { std.sys.C
         })
     }
     let slot = move made
-    let _ = b.net.with() { mut s =>
+    let _ = net.with() { mut s =>
         s.with_context(0, { mut x => { for c in move std.mem.take(mut slot) { x.cookies.put(move c, now) } } })
     }
 }
+
+fn decide_login(net: nt.net.SessionRef, request: u64, login: Option<nt.proto.NetLogin>) -> bool {
+    let given: Option<(str, str)> = match login { .Some(l) => .Some((l.name.clone(), l.password.clone())), .None => .None }
+    net.with({ mut s => s.decide_login(nt.net.RequestId { raw: request.to_u32() }, given.clone()) }) ?? false
+}
+
+/// Carries out a command about requests or cookies while a script of the page with this group number stands still.
+pub fn judge(hosts: nt.script.Hosts, group: u32, net: nt.net.SessionRef, e: nt.proto.Envelope) -> nt.proto.Reply needs { std.sys.Clock } {
+    let answer: nt.proto.Answer = match e.command {
+        .Decide { request, decision } => if decide(net, request, decision) { .Done } else { .Failed { failure: no_such_request() } }
+        .DecideLogin { request, login } => if decide_login(net, request, login) { .Done } else { .Failed { failure: no_such_request() } }
+        .Cookies => {
+            let hides = if hosts.owner(group) is .Some(o) { Outbox { raw: o.outbox }.watch({ mut w => w.hides }) ?? true } else { true }
+            list_cookies(net, hides)
+        }
+        .SetCookies { cookies } => {
+            let done: Result<(), nt.proto.Failure> = try set_cookies(net, cookies)
+            if done is .Err(f) { .Failed { failure: f } } else { .Done }
+        }
+        _ => .Failed { failure: failure("internal", "", "") }
+    }
+    nt.proto.Reply { id: e.id, answer, blob: [] }
+}
+
+priv fn no_such_request() -> nt.proto.Failure { failure("not_found", "Invalid InterceptionId.", "") }

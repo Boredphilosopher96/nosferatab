@@ -43,7 +43,7 @@ priv fn node_info(mut p: nt.page.Page, n: nt.base.NodeId, depth: u32, lone_text:
     let h = p.doc.handle(n)
     nt.proto.NodeInfo {
         id: h.node.raw, generation: h.generation, kind: nt.script.node_type(node.kind), name: nt.script.node_name(p, n)
-        local_name, value, children, attributes, is_root: node.kind == .Element && node.parent == nt.dom.ROOT, nodes, inner
+        local_name, value, children, attributes, is_root: node.kind == .Element && node.parent == nt.dom.ROOT, frame: 0, nodes, inner
     }
 }
 
@@ -53,25 +53,35 @@ priv fn tree(mut p: nt.page.Page, target: Option<nt.proto.Target>, depth: u32) -
 }
 
 fn Browser.follow_nodes(mut b: Browser, i: u64, targets: [nt.proto.Target]) -> nt.proto.Answer {
-    let armed = b.tabs[i].watched
-    let answer = b.tabs[i].host.page.with() { mut p =>
-        // Another driver may still have to hear of an earlier change.
-        if armed.is_none() { armed = .Some(p.doc.version()) }
-        let nodes: Vec<nt.proto.NodeInfo> = []
-        for t in targets {
-            if t is .Ref { id, generation } && p.doc.resolve(nt.base.NodeRef { node: nt.base.NodeId { raw: id }, generation }) is .Some(n) {
-                nodes.push(node_info(mut p, n, 1, true))
-            }
-        }
-        nt.proto.Answer.Nodes { nodes }
+    let top = b.tabs[i].host
+    // Another driver may still have to hear of an earlier change.
+    if b.tabs[i].watched.is_none() { b.tabs[i].watched = .Some(version_of(top)) }
+    let nodes: Vec<nt.proto.NodeInfo> = []
+    for t in targets {
+        let .Ref { id, generation } = t else { continue }
+        let node = nt.base.NodeRef { node: nt.base.NodeId { raw: id }, generation }
+        let .Some(h) = home_of(top, node) else { continue }
+        if move info_in(h, node) is .Some(info) { nodes.push(info) }
     }
-    b.tabs[i].watched = armed
-    answer ?? .Done
+    .Nodes { nodes }
+}
+
+/// A node of `h` with its children.
+priv fn info_in(h: nt.script.Host, node: nt.base.NodeRef) -> Option<nt.proto.NodeInfo> {
+    let made = h.page.with({ mut p => if p.doc.resolve(node) is .Some(n) { Option.Some(node_info(mut p, n, 1, true)) } else { Option.None } }) ?? .None
+    match move made { .Some(n) => .Some(with_frames(h, move n)), .None => .None }
+}
+
+/// Another number after each change in a document of the page.
+priv fn version_of(top: nt.script.Host) -> u64 {
+    let sum: u64 = nt.script.frame_changes(top).to_u64()
+    for h in nt.script.family(top) { sum = sum.wrapping_add(h.page.with({ mut p => p.doc.version() }) ?? 0) }
+    sum
 }
 
 fn Browser.report_changes(mut b: Browser, i: u64) needs { std.sys.Clock } {
     let .Some(seen) = b.tabs[i].watched else { return }
-    if b.tabs[i].host.page.with({ mut p => p.doc.version() }) == .Some(seen) { return }
+    if version_of(b.tabs[i].host) == seen { return }
     b.tabs[i].watched = .None
     b.tell(b.tabs[i].id, .Changed)
 }
@@ -82,33 +92,57 @@ priv fn above(p: nt.page.Page, n: nt.base.NodeId) -> nt.base.NodeId {
     if up.is_none() && p.doc.kind(n) is .Fragment | .ShadowRoot { p.doc.host(n) } else { up }
 }
 
-priv fn paths(mut p: nt.page.Page, targets: [nt.proto.Target]) -> nt.proto.Answer {
-    let parents: Vec<nt.base.NodeId> = []
-    let known: std.Map<u32, bool> = std.Map.new()
+priv fn paths(top: nt.script.Host, targets: [nt.proto.Target]) -> nt.proto.Answer {
+    let parents: Vec<(nt.script.Host, nt.base.NodeRef)> = []
     let found: Vec<u64> = []
     for t in targets {
-        let line: Vec<nt.base.NodeId> = []
-        if t is .Ref { id, generation } && p.doc.resolve(nt.base.NodeRef { node: nt.base.NodeId { raw: id }, generation }) is .Some(n) {
-            let up = n
-            while up != nt.dom.ROOT && !up.is_none() {
-                up = above(p, up)
-                if !up.is_none() { line.push(up) }
+        let home: Option<nt.script.Host> = .None
+        let node = nt.base.NodeRef { node: nt.base.NodeId.none(), generation: 0 }
+        if t is .Ref { id, generation } {
+            node = nt.base.NodeRef { node: nt.base.NodeId { raw: id }, generation }
+            home = home_of(top, node)
+        }
+        let line: Vec<(nt.script.Host, nt.base.NodeRef)> = []
+        let is_there = false
+        // From the inside out, through the frames.
+        while home is .Some(h) {
+            let own = h.page.with({ mut p => line_above(mut p, node) }) ?? .None
+            let .Some(above_it) = own else { break }
+            for n in above_it { line.push((h, n)) }
+            let .Some(a) = nt.script.around(h) else {
+                is_there = true
+                break
             }
-            // A node outside the document has no place in the tree.
-            found.push(if up == nt.dom.ROOT { generation.to_u64() * 4_294_967_296 + id.to_u64() } else { 0 })
-            if up == nt.dom.ROOT {
-                line.reverse()
-                for l in line { 
-                    if known.contains(l.raw) { continue }
-                    let _ = known.insert(l.raw, true)
-                    parents.push(l)
-                 }
-            }
-        } else { found.push(0) }
+            line.push((a.host, a.node))
+            home = .Some(a.host)
+            node = a.node
+        }
+        // A node outside the document has no place in the tree.
+        if !is_there {
+            found.push(0)
+            continue
+        }
+        found.push(if t is .Ref { id, generation } { generation.to_u64() * 4_294_967_296 + id.to_u64() } else { 0 })
+        line.reverse()
+        for (h, n) in line { if !parents.any({ x => x.1 == n }) { parents.push((h, n)) } }
     }
     let told: Vec<nt.proto.NodeInfo> = []
-    for n in parents { told.push(node_info(mut p, n, 1, true)) }
+    for (h, n) in parents {
+        if move info_in(h, n) is .Some(info) { told.push(info) }
+    }
     .Paths { parents: told, found }
+}
+
+/// What a node is in, up to its document. `None` for one that is not in the document.
+priv fn line_above(mut p: nt.page.Page, node: nt.base.NodeRef) -> Option<Vec<nt.base.NodeRef>> {
+    let up = p.doc.resolve(node)?
+    let out: Vec<nt.base.NodeRef> = []
+    while up != nt.dom.ROOT {
+        up = above(p, up)
+        if up.is_none() { return .None }
+        out.push(p.doc.handle(up))
+    }
+    .Some(out)
 }
 
 /// The parts of a selector list, cut at its outer commas.
@@ -259,7 +293,7 @@ priv fn computed(mut p: nt.page.Page, target: nt.proto.Target) -> nt.proto.Answe
     .Computed { values }
 }
 
-priv fn sheets(mut p: nt.page.Page) -> nt.proto.Answer {
+fn sheets(mut p: nt.page.Page) -> nt.proto.Answer {
     p.write_sheets()
     let out: Vec<nt.proto.SheetInfo> = []
     for l in p.styles.author_sheets() {
@@ -271,6 +305,18 @@ priv fn sheets(mut p: nt.page.Page) -> nt.proto.Answer {
         })
     }
     .Sheets { sheets: out }
+}
+
+/// Walks the whole page, so what applied only for a while is not among them.
+fn used_rules(mut p: nt.page.Page) -> Vec<(u32, u32, u32)> needs { nt.text.Shaper } {
+    p.bring_to(.Layout)
+    let used: std.Set<u64> = std.Set.new()
+    for i in 1..p.doc.slots() {
+        let n = nt.base.NodeId { raw: i }
+        if p.doc.kind(n) != .Element || p.doc.node(n).flags & nt.dom.CONNECTED == 0 { continue }
+        for pseudo in [nt.style.Pseudo.None, .Before, .After, .Marker] { p.styles.note_used(p.doc, p.names, p.states, n, pseudo, mut used) }
+    }
+    p.styles.places_of(used)
 }
 
 priv fn sheet_text(mut p: nt.page.Page, sheet: u32) -> nt.proto.Answer fails { nt.proto.Failure } {
