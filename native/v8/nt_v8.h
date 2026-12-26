@@ -38,7 +38,8 @@ enum nt_v8_member_kind {
 
 /* nt.script.Arg: TEXT is `at`, `len` in the text of the call; BOOL and NUMBER are in `number`; NODE
  * has its id in `at` and its generation in `len`; OBJECT has its id in `at` and its interface plus
- * 1 in `len`, or zeros for an object that scripts made. */
+ * 1 in `len`, or zeros for an object that scripts made. `pad` is 1 for an OBJECT that is a node of
+ * another page, and 2 where the member wants a node. */
 typedef struct { uint32_t kind, at, len, pad; double number; nt_v8_val handle; } nt_v8_arg;
 typedef struct { uint32_t id, generation; } nt_v8_node;
 typedef struct { uint32_t iface, id; } nt_v8_object;
@@ -69,6 +70,12 @@ enum { NT_V8_VALUE_NONE, NT_V8_VALUE_BOOL, NT_V8_VALUE_NUMBER, NT_V8_VALUE_TEXT 
 /* The operation with which V8 asks for the time of day of the page that runs, in ms since 1970. Without
  * an answer it is the system's. */
 #define NT_V8_CLOCK 0x4809u
+/* The operation with which it asks for the object that answers for a window of another origin. The
+ * argument after the function's own is the group of that window. Without one the host throws what
+ * strangers get. */
+#define NT_V8_STAND_IN 0x5f54u
+// The name with which a worker's world opens. No page or driver can give it.
+#define NT_V8_WORKER "\x01worker"
 /* The one entry into the host. Answer with one nt_v8_ret_* or nt_v8_throw_*. No answer means
  * undefined, or for a property handler that there is no such property. Returns 0 when it could not
  * finish. The scripts that run are then stopped, up to the outermost call into V8. */
@@ -150,11 +157,21 @@ NT_API int32_t nt_v8_member(nt_v8_rt *, uint32_t iface, uint32_t kind, uint32_t 
  * `sure`, only when an open world still needs one. Returns 0 if nothing was left to do. Also collects
  * closed worlds. Call it while nobody waits. */
 NT_API int32_t nt_v8_prepare(nt_v8_rt *, int32_t sure);
-NT_API uint32_t nt_v8_world_open(nt_v8_rt *, const nt_v8_page *page, const uint8_t *name, size_t len);
+/* `heir` is a world whose window goes on as that of the new one, as when a frame gets another document,
+ * or UINT32_MAX. */
+NT_API uint32_t nt_v8_world_open(nt_v8_rt *, const nt_v8_page *page, const uint8_t *name, size_t len, uint32_t heir);
 /* Drops every object of the world that is still held. Other worlds may keep its functions, which then
  * no longer reach the host. */
 NT_API void nt_v8_world_close(nt_v8_rt *, uint32_t world);
 
+/* Lets scripts of either world reach the objects of the other, as pages of one origin may. A member
+ * then always works on the page of its `this`, and a wrapper of another page is no wrapper as an
+ * argument. */
+NT_API void nt_v8_share(nt_v8_rt *, uint32_t from, uint32_t to);
+NT_API void nt_v8_set_token(nt_v8_rt *, uint32_t world, const uint8_t *token, size_t len);  // of a page that has an own `document.domain`
+/* The page of the script that made the current host call, which is not always that of the function it
+ * called. Returns 0 when there is none or no worlds share. */
+NT_API int32_t nt_v8_incumbent(nt_v8_rt *, nt_v8_page *);
 /* Shows an interface of workers in a world, which has the others from the start. */
 NT_API void nt_v8_expose(nt_v8_rt *, uint32_t world, uint32_t iface);
 /* A function as it was before any script could replace it: "setTimeout", "clearTimeout" or "error" of the console. */
@@ -220,8 +237,15 @@ NT_API size_t nt_v8_packet_copied(const nt_v8_packet *, uint32_t *out, size_t ca
 /* Frees the packet too, also when it fails. */
 NT_API nt_v8_val nt_v8_unpack(nt_v8_rt *, uint32_t world, nt_v8_packet *, const nt_v8_val *wrappers, size_t len); /* (js) */
 NT_API void nt_v8_packet_free(nt_v8_packet *);
+/* Objects that the host wrote in JavaScript are plain ones to V8, which would copy them as `{}`. The
+ * array names the prototypes of those that have clones. The function that makes the late member `Blob`
+ * also makes `clone`: `clone(object)` answers with an array that describes one, or with undefined when
+ * it can't be cloned, and `clone(undefined, description)` makes the copy. */
+NT_API void nt_v8_mark_hosted(nt_v8_rt *, uint32_t world, nt_v8_val prototypes);
 /* The bytes of a packet, which it keeps. 0 when it holds more than bytes. */
 NT_API int32_t nt_v8_packet_bytes(const nt_v8_packet *, nt_v8_text *);
+/* Another like it, or NULL if it holds what only one can have, such as moved buffers. */
+NT_API nt_v8_packet *nt_v8_packet_copy(const nt_v8_packet *);
 /* A packet from such bytes, which are copied. They may come from a file: V8 checks them. */
 NT_API nt_v8_packet *nt_v8_packet_of(const uint8_t *bytes, size_t len);
 /* A function of JavaScript, `(name, C, save, make)`, that lets structured clones keep objects of the class

@@ -211,7 +211,7 @@ priv fn import_script(c: Call, word: view str) -> bool needs { Js, std.sys.Fs, s
         return false
     }
     if came_from is .Some(head) { let _ = c.host.realm({ mut r => r.modules.note_base(href, head) }) }
-    match try Js.run(c.world, code, href, 1) {
+    match try Js.run(c.world, code, url.shown(), 1) {
         .Ok(v) => {
             Js.drop_value(v)
             true
@@ -272,7 +272,7 @@ priv fn new_worker(c: Call, args: [Arg], text: view str) needs { Js } {
     let name = if named.kind == UNDEFINED { "" } else { arg_string([named], 0, property_text(bytes)) }
     let .Some(kind) = choice(c, options, "type", "WorkerType", ["classic", "module"]) else { return }
     let word = arg_text(args, 0, text)
-    let (base, own) = c.host.page.with({ mut p => (p.base_url.clone(), p.url.clone()) }) ?? (nt.net.Url.blank(), nt.net.Url.blank())
+    let (base, own) = c.host.page.with({ mut p => (p.base_url.clone(), p.asker()) }) ?? (nt.net.Url.blank(), nt.net.Url.blank())
     let .Some(url) = nt.net.Url.parse(word, .Some(base)) else {
         return Js.throw_dom("SyntaxError", "'$word' is not a valid URL.")
     }
@@ -333,16 +333,17 @@ pub fn stop_worker(h: Host, id: u32) needs { Js } {
 /// What a row of [[Workers]] is due for.
 priv enum Chore { Nothing, Birth { birth: Birth }, Turn { host: Host, since: u64 }, End { host: Option<Host>, birth: Option<Birth> }, Stop { remote: Remote }, Forget { remote: Remote } }
 
-/// Runs one task of the host itself or of one of its workers, who take turns. Time passes only when
+/// Runs one task of the host itself or of one of its workers or frames, who take turns. Time passes only when
 /// all of them wait.
 pub fn take_turns(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper } {
-    let (count, first) = h.with_web({ mut w => (w.workers.rows.len() + 1, w.workers.next) }) ?? (1, 0)
-    let own = count
-    count += h.with_web({ mut w => w.workers.shared.len() }) ?? 0
+    close_left(h)
+    let (workers, frames, shared, first) = h.with_web({ mut w => (w.workers.rows.len(), [r.node for r in w.subframes.rows], w.workers.shared.len(), w.workers.next) }) ?? (0, [], 0, 0)
+    let own = 1 + workers + frames.len()
+    let count = own + shared
     let until: Option<u64> = .None
     for i in 0..count {
         let who = (first + i) % count
-        match if who == 0 { turn_alone(h) } else if who >= own { turn_shared(h, who - own) } else { turn_worker(h, (who - 1).to_u32()) } {
+        match if who == 0 { turn_alone(h) } else if who <= workers { turn_worker(h, (who - 1).to_u32()) } else if who < own { turn_subframe(h, frames[who - 1 - workers]) } else { turn_shared(h, who - own) } {
             .Ran => {
                 let _ = h.with_web({ mut w => w.workers.next = who + 1 })
                 return .Ran
@@ -469,7 +470,7 @@ fn open_worker_host(move page: nt.page.Page, hosts: Hosts, group: u32, id: u32, 
     page.base_url = url.clone()
     let href = url.href()
     page.url = move url
-    page.maker = move maker
+    page.made_by = move maker
     let request = nt.net.RequestId { raw: 0 }
     let origin = origin_of(page.url)
     let tab = store.with({ mut s => s.enter_worker(origin, home.raw, hosts.caller().raw) }) ?? 0
@@ -478,7 +479,7 @@ fn open_worker_host(move page: nt.page.Page, hosts: Hosts, group: u32, id: u32, 
     if !is_module { request = page.request_worker() }
     let phase: DutyPhase = if is_refused { .Loaded { text: .None } } else { .Loading { request } }
     let duty = Duty { end, creator, top, sessions: [], is_held: ears.sessions && ears.holds, worker: id, name, is_module, is_secure, phase, import_failure: .None, is_over: false, is_shared }
-    let host = open_host(move page, hosts, group, .Some(duty))
+    let host = open_host(move page, hosts, group, .Some(duty), .None)
     if host.with_web({ mut w => w.inbox }) is .Some(inbox) { end.attach(inbox, .Scope) }
     let _ = host.with_web({ mut w => w.ears = ears })
     announce_worker(host, ears)
@@ -522,12 +523,23 @@ pub fn close_workers(h: Host) needs { Js } {
     }
 }
 
-/// Whether a worker still has something to do that is ready or on its way from the network.
-pub fn workers_are_busy(h: Host) -> bool {
-    for w in worker_hosts(h) { if is_busy_here(w) { return true } }
+/// Whether a worker or frame still has something to do that is ready or on its way from the network.
+pub fn others_are_busy(h: Host) -> bool {
+    if subframes_are_loading(h) { return true }
+    for w in inner_hosts(h) {
+        let leaving = w.with_web({ mut s => s.history.wanted.is_some() }) ?? false
+        if leaving || is_busy_here(w) { return true }
+    }
     for r in remote_workers(h) { if r.is_busy() { return true } }
     if shared_is_new(h) { return true }
     h.with_web({ mut w => w.workers.rows.find_index({ r => r.birth.is_some() }).is_some() }) ?? false
+}
+
+/// The workers that run, and the documents in frames.
+priv fn inner_hosts(h: Host) -> Vec<Host> {
+    let out = worker_hosts(h)
+    for f in subframe_hosts(h) { out.push(f) }
+    out
 }
 
 /// The same for one worker on this thread, and for its own workers.
@@ -535,7 +547,7 @@ fn is_busy_here(w: Host) -> bool {
     let is_new = with_duty(w, { mut d => !(d.phase is .Running) }) ?? false
     let loading = w.page.with({ mut p => p.loads_pending() > 0 || !p.later.is_empty() }) ?? false
     let ready = w.realm({ mut r => !r.jobs.is_empty() }) ?? false
-    is_new || loading || ready || has_letters(w) || workers_are_busy(w)
+    is_new || loading || ready || has_letters(w) || others_are_busy(w)
 }
 
 fn is_duty_over(h: Host) -> bool { with_duty(h, { mut d => d.is_over }) ?? true }
@@ -560,12 +572,16 @@ pub fn has_group(h: Host, group: u32) -> bool {
     false
 }
 
-/// Whether a page or its workers wait for an answer that must come, and whether they have any request
+/// Whether a page, its frames or its workers wait for an answer that must come, and whether they have any request
 /// open.
 pub fn network_state(h: Host) -> (bool, bool) {
     let (awaited, online) = h.page.with({ mut p => (p.awaited() > 0, p.is_online()) }) ?? (false, false)
     awaited = awaited || is_held(h)
-    for w in worker_hosts(h) {
+    if h.page.with({ mut p => subframes_await(h, p) }) == .Some(true) {
+        awaited = true
+        online = true
+    }
+    for w in inner_hosts(h) {
         let (a, o) = network_state(w)
         awaited = awaited || a
         online = online || o

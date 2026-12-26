@@ -116,7 +116,7 @@ fn noted(mut s: Session) -> str {
             .Failed { reason, canceled, .. } => { out.push("failed $reason $canceled\n") }
             .Socket { what, .. } => {
                 out.push(match what {
-                    .Opening { url } => "opening $url\n"
+                    .Opening { url, .. } => "opening $url\n"
                     .Request { headers } => "request ${headers.len()}\n"
                     .Opened { status, reason, headers } => "opened $status $reason ${headers.len()}\n"
                     .Frame { sent, opcode, body, .. } => "${if sent { ">" } else { "<" }}$opcode ${std.text.from_utf8_lossy(body)}\n"
@@ -316,23 +316,6 @@ test "a page without an origin may read nothing of others" {
     }
 }
 
-test "what redirects through a stranger" {
-    let agrees = "Access-Control-Allow-Origin"
-    let srv = serve([
-        route("GET http://api.test/back", 302, [("Location", "http://app.test/mine"), (agrees.clone(), "*")], ""), ok("GET http://app.test/mine", "mine")
-        route("GET http://api.test/on", 302, [("Location", "http://third.test/x"), (agrees.clone(), "*")], ""), route("GET http://third.test/x", 200, [(agrees.clone(), "http://app.test")], "x")
-        route("GET http://app.test/in", 302, [("Location", "http://u:p@api.test/x")], ""), route("GET http://api.test/x", 200, [(agrees.clone(), "*")], "x")
-    ])
-    provide { std.sys.Clock.Fixed, std.sys.MemFs, Fake(srv) } {
-        let s = Session.new()
-        // Nobody there can tell whose idea the request was.
-        assert run(mut s, load("http://api.test/back", .Fetch, "http://app.test/")).contains("No 'Access-Control-Allow-Origin'")
-        assert sent(srv, 1, "origin") == "null"
-        assert run(mut s, load("http://api.test/on", .Fetch, "http://app.test/")).contains("from origin 'null'")
-        assert run(mut s, load("http://app.test/in", .Fetch, "http://app.test/")).contains("contains a username and password")
-    }
-}
-
 test "headers that need a preflight" {
     let ask = load("http://api.test/", .Fetch, "http://app.test/")
     let cases = [
@@ -349,6 +332,86 @@ test "headers that need a preflight" {
     ask.mode = .NoCors
     ask.method = "PUT"
     assert refusal(ask, ask.url) == "net::ERR_FAILED"
+}
+
+test "a redirect hides who asked from strangers" {
+    let star = ("Access-Control-Allow-Origin", "*")
+    let srv = serve([
+        route("GET http://api.test/back", 302, [star.clone(), ("Location", "http://app.test/open"), ("Referrer-Policy", "unsafe-url")], "")
+        route("GET http://api.test/closed", 302, [star.clone(), ("Location", "http://app.test/no")], ""), route("GET http://app.test/open", 200, [star.clone()], "open"), ok("GET http://app.test/no", "no")
+        route("GET http://api.test/login", 302, [star.clone(), ("Location", "http://u:p@app.test/open")], ""), route("GET http://app.test/snow", 302, [("Location", "/\u{e2}\u{98}\u{83}")], ""), ok("GET http://app.test/%E2%98%83", "snow")
+        route("GET http://app.test/bare", 302, [], "")
+    ])
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Fake(srv) } {
+        let s = Session.new()
+        let from = "http://app.test/page?x"
+        // It stays an answer from a stranger, though it ends at home.
+        assert run(mut s, load("http://api.test/back", .Fetch, from)) == "200 http://app.test/open Access.Cors open"
+        assert sent(srv, 0, "origin") == "http://app.test"
+        assert sent(srv, 1, "origin") == "null"
+        // A policy that comes later can't tell more than the first server knew.
+        assert sent(srv, 0, "referer") == "http://app.test/"
+        assert sent(srv, 1, "referer") == "http://app.test/"
+        assert run(mut s, load("http://api.test/closed", .Fetch, from)).contains("No 'Access-Control-Allow-Origin'")
+        assert run(mut s, load("http://api.test/login", .Fetch, from)).contains("contains a username and password")
+        assert run(mut s, load("http://app.test/snow", .Fetch, from)) == "200 http://app.test/%E2%98%83 Access.Basic snow"
+        let bare = load("http://app.test/bare", .Fetch, from)
+        bare.on_redirect = .Manual
+        assert run(mut s, move bare) == "302 http://app.test/bare Access.OpaqueRedirect "
+        let hidden = load("http://api.test/back", .Image, from)
+        hidden.on_redirect = .Manual
+        assert run(mut s, move hidden) == "net::ERR_FAILED"
+    }
+}
+
+test "a stranger can keep its answers at home" {
+    let srv = serve([
+        route("GET http://b.app.test/site", 200, [("Cross-Origin-Resource-Policy", "same-site")], "x"), route("GET http://b.app.test/origin", 200, [("Cross-Origin-Resource-Policy", "same-origin")], "x")
+        route("GET http://other.test/site", 200, [("Cross-Origin-Resource-Policy", "same-site"), ("Access-Control-Allow-Origin", "*")], "x")
+    ])
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Fake(srv) } {
+        let s = Session.new()
+        let from = "http://a.app.test/"
+        assert run(mut s, load("http://b.app.test/site", .Image, from)) == "200 http://b.app.test/site Access.Opaque x"
+        assert run(mut s, load("http://b.app.test/origin", .Image, from)) == "net::ERR_BLOCKED_BY_RESPONSE.NotSameOrigin"
+        assert run(mut s, load("http://other.test/site", .Script, from)) == "net::ERR_BLOCKED_BY_RESPONSE.NotSameOrigin"
+        assert run(mut s, load("http://other.test/site", .Fetch, from)) == "200 http://other.test/site Access.Cors x"
+    }
+}
+
+test "what a preflight allowed holds for a while" {
+    let allow = [("Access-Control-Allow-Origin", "http://app.test"), ("Access-Control-Allow-Credentials", "true"), ("Access-Control-Allow-Methods", "PUT, delete"), ("Access-Control-Allow-Headers", "x-a"), ("Access-Control-Max-Age", "60")].to_vec()
+    let srv = serve([
+        route("OPTIONS http://api.test/a", 204, allow.clone(), ""), route("PUT http://api.test/a", 200, allow.clone(), "a"), route("GET http://api.test/a", 200, allow.clone(), "a")
+        route("OPTIONS http://api.test/bad", 204, [("Access-Control-Allow-Origin", "*"), ("Access-Control-Allow-Methods", "PUT,no no")], "")
+    ])
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Fake(srv) } {
+        let s = Session.new()
+        let ask = load("http://api.test/a", .Fetch, "http://app.test/")
+        ask.method = "PUT"
+        ask.credentials = .Include
+        assert run(mut s, ask.clone()) == "200 http://api.test/a Access.Cors a"
+        assert run(mut s, ask.clone()) == "200 http://api.test/a Access.Cors a"
+        assert asked(srv) == "OPTIONS http://api.test/a\nPUT http://api.test/a\nPUT http://api.test/a"
+        assert sent(srv, 0, "referer") == "http://app.test/"
+        // Another header was not in question yet.
+        ask.headers = [Header { name: "X-A", value: "1" }]
+        assert run(mut s, ask.clone()) == "200 http://api.test/a Access.Cors a"
+        ask.headers = [Header { name: "X-B", value: "1" }]
+        assert run(mut s, ask.clone()).contains("Request header field x-b is not allowed")
+        let _ = asked(srv)
+        let del = load("http://api.test/a", .Fetch, "http://app.test/")
+        del.method = "DELETE"
+        assert run(mut s, move del).contains("Method DELETE is not allowed")
+        assert asked(srv) == "OPTIONS http://api.test/a"
+        let watched = load("http://api.test/a", .Fetch, "http://app.test/")
+        watched.preflight = true
+        assert run(mut s, move watched) == "200 http://api.test/a Access.Cors a"
+        assert asked(srv) == "OPTIONS http://api.test/a\nGET http://api.test/a"
+        let bad = load("http://api.test/bad", .Fetch, "http://app.test/")
+        bad.method = "PUT"
+        assert run(mut s, move bad).contains("Cannot parse Access-Control-Allow-Methods")
+    }
 }
 
 fn pausing(stage: Stage) -> Settings {
@@ -429,8 +492,9 @@ test "streams, cancels and settings" {
         assert told(mut s) == "" && s.busy(1) == 0
         assert with_server(srv, { mut x => x.canceled }) == 1
 
+        // A password waits until the server asks for one.
         assert run(mut s, load("http://me:p%40ss@localhost/", .Document, "about:blank")) == "200 http://me:p%40ss@localhost/ Access.Basic in"
-        assert sent(srv, 2, "authorization") == "Basic bWU6cEBzcw=="
+        assert sent(srv, 2, "authorization") == "-"
         let x = Settings.new(1)
         x.extra_headers = [Header { name: "X-Test", value: "1" }, Header { name: "accept", value: "mine" }]
         x.user_agent = "Phone"
@@ -540,6 +604,26 @@ test "blob addresses work until they are dropped, for their own origin" {
         settle_all(mut s)
         assert told(mut s) == "200 blob:http://localhost/1 Access.Basic p{}"
         assert run(mut s, load("blob:http://localhost/1", .Image, "http://localhost/")) == "net::ERR_FILE_NOT_FOUND"
+    }
+}
+
+test "a preflight with a body and lengths that differ" {
+    let allow = [("Access-Control-Allow-Origin", "*"), ("Access-Control-Allow-Methods", "PUT")].to_vec()
+    let srv = serve([
+        route("OPTIONS http://api.test/a", 200, allow.clone(), "nobody reads this"), route("PUT http://api.test/a", 200, allow.clone(), "done")
+        route("GET http://app.test/one", 200, [("Content-Length", "4, 4"), ("content-length", " 4 ")], "same")
+        route("GET http://app.test/two", 200, [("Content-Length", "4"), ("Content-Length", "40")], "evil")
+        route("GET http://app.test/three", 200, [("Content-Length", "4,")], "evil")
+    ])
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Fake(srv) } {
+        let s = Session.new()
+        assert run(mut s, Ask { method: "PUT", mode: .Cors, ..load("http://api.test/a", .Fetch, "http://app.test/") }).contains("done")
+        assert asked(srv) == "OPTIONS http://api.test/a\nPUT http://api.test/a"
+        assert with_server(srv, { mut x => x.canceled }) == 1
+        assert run(mut s, load("http://app.test/one", .Fetch, "http://app.test/")).contains("same")
+        for u in ["two", "three"] { assert run(mut s, load("http://app.test/$u", .Fetch, "http://app.test/")) == "net::ERR_RESPONSE_HEADERS_MULTIPLE_CONTENT_LENGTH" }
+        assert run(mut s, Ask { headers: [Header { name: "Range", value: "bytes=0-3" }], ..load("http://app.test/one", .Fetch, "http://app.test/") }).contains("same")
+        assert sent(srv, 5, "Accept-Encoding") == "identity"
     }
 }
 
