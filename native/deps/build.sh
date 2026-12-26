@@ -206,21 +206,28 @@ build_skia() {
   seal "$native/skia/lib/libnt_sk.a" "$native/skia/nt_sk.h" nt_sk_ "$tmp"/nt_sk*.o "$lib"
 }
 build_text() {
-  local tmp=$1 sk hb icu
+  local tmp=$1 sk hb icu symbol section
   sk=$(unpacked_skia)
   hb=$(headers harfbuzz-headers '/src/hb*.h' /COPYING)
   icu=$(headers icu-headers /icu4c/source/common/unicode/ /icu4c/source/i18n/unicode/ /LICENSE)/icu4c/source
   # Skia's build of ICU has no version suffix on its functions.
   compile "$tmp" "$native/text/nt_text.cc" -DU_DISABLE_RENAMING=1 -isystem "$hb/src" -isystem "$icu/common" -isystem "$icu/i18n"
+  # An object that has ICU's data comes before the archive, so the whole data stays out.
+  "$cxx" "${flags[@]}" "$here/icu/trim.cc" "$(skia_libs "$sk")/libskunicode_icu.a" -o "$tmp/trim"
+  "$tmp/trim" > "$tmp/icu.dat"
+  if [ $os = macos ]; then symbol=_icudt78_dat section=__TEXT,__const; else symbol=icudt78_dat section=.rodata; fi
+  printf '.section %s\n.globl %s\n.p2align 4\n%s:\n.incbin "%s"\n' $section $symbol $symbol "$tmp/icu.dat" > "$tmp/icu.s"
+  if [ $os = linux ]; then echo '.section .note.GNU-stack,"",%progbits' >> "$tmp/icu.s"; fi
+  "$cxx" ${MACOSX_DEPLOYMENT_TARGET:+-arch arm64} -c "$tmp/icu.s" -o "$tmp/icu.o"
   seal "$native/text/lib/libnt_text.a" "$native/text/nt_text.h" 'nt_hb_|nt_icu_' \
-    "$tmp/nt_text.o" "$(skia_libs "$sk")/libskshaper.a" "$(skia_libs "$sk")/libskunicode_icu.a"
+    "$tmp/nt_text.o" "$tmp/icu.o" "$(skia_libs "$sk")/libskshaper.a" "$(skia_libs "$sk")/libskunicode_icu.a"
 }
 
 [ $# -gt 0 ] || set -- v8 skia text
 for lib in "$@"; do
   case $lib in v8|skia|text) ;; *) echo "native/deps: no library named $lib" >&2; exit 2 ;; esac
   stamp=$native/$lib/lib/stamp
-  want=$( (cat "$here/lock.txt" "$here/build.sh" "$here"/temporal/Cargo.* "$here"/skia/*.* "$here"/skia/third_party/* "$native/$lib"/*.c* "$native/$lib"/*.h "$native/skia/nt_sk.h"; "$cxx" --version) | sha256 | cut -d' ' -f1)
+  want=$( (cat "$here/lock.txt" "$here/build.sh" "$here"/temporal/Cargo.* "$here"/icu/* "$here"/skia/*.* "$here"/skia/third_party/* "$native/$lib"/*.c* "$native/$lib"/*.h "$native/skia/nt_sk.h"; "$cxx" --version) | sha256 | cut -d' ' -f1)
   if [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$want" ]; then echo "$lib: up to date"; continue; fi
   work=$(mktemp -d)
   trap 'rm -rf "$work"' EXIT
