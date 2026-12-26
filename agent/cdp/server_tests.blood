@@ -177,6 +177,21 @@ test "a negative id, which Playwright closes the browser with" {
     assert (out[0].bytes.to_str() ?? "") == "{\"id\":-9999,\"result\":{}}"
 }
 
+test "a driver signs in by the name of a secret" {
+    let s = server()
+    let (link, session, _) = with_page(mut s)
+    let _ = commands(mut s)
+    assert say(mut s, link, "{\"id\":3,\"method\":\"Nosferatab.signIn\",\"params\":{\"secret\":\"okta\"},\"sessionId\":\"$session\"}").is_empty()
+    assert say(mut s, link, "{\"id\":4,\"method\":\"Nosferatab.fillSecret\",\"params\":{\"secret\":\"okta\",\"selector\":\"#p\"},\"sessionId\":\"$session\"}").is_empty()
+    let c = commands(mut s)
+    assert c[0].command == .SignIn { secret: "okta", timeout_ms: 30_000 }
+    assert c[1].command == .FillSecret { target: .Selector { css: "#p" }, secret: "okta", part: .Password }
+    s.reply(nt.proto.Reply { id: c[0].id, answer: .SignedIn { url: "https://a.test/", title: "A \"b\"", stays: false, shown: "" }, blob: [] })
+    assert heard(mut s) == ["{\"id\":3,\"result\":{\"url\":\"https://a.test/\",\"title\":\"A \\\"b\\\"\",\"stays\":false,\"shown\":\"\"},\"sessionId\":\"$session\"}"]
+    s.reply(nt.proto.Reply { id: c[1].id, answer: .Failed { failure: nt.proto.Failure { code: "wrong_origin", message: "no", hint: "" } }, blob: [] })
+    assert heard(mut s)[0].contains("\"message\":\"no\"")
+}
+
 test "a trace goes out as a stream, or as events" {
     let s = server()
     let (link, session, tab) = with_page(mut s)
@@ -218,4 +233,55 @@ test "a trace goes out as a stream, or as events" {
     let _ = commands(mut s)
     s.disconnect(link)
     assert commands(mut s).any({ e => e.command is .StopTrace { .. } })
+}
+
+fn tell(mut s: Server, move kind: nt.proto.EventKind) -> Vec<str> {
+    s.event(nt.proto.Event { page: 1, at: 0.0, kind: move kind, blob: [] })
+    heard(mut s)
+}
+
+test "workers are targets below their page" {
+    let s = server()
+    let (link, session, _) = with_page(mut s)
+    let _ = commands(mut s)
+    let auto = "\"method\":\"Target.setAutoAttach\",\"params\":{\"autoAttach\":true,\"waitForDebuggerOnStart\":true,\"flatten\":true}"
+    let _ = say(mut s, link, "{\"id\":3,$auto,\"sessionId\":\"$session\"}")
+    let c = commands(mut s)
+    assert c.len() == 1 && c[0].command == .WatchWorkers { on: true, hold: true }
+
+    let made = tell(mut s, .WorkerOpened { worker: 1, parent: 0, url: "http://a.test/w.js", waits: true })
+    let before = "{\"method\":\"Target.attachedToTarget\",\"params\":{\"sessionId\":\""
+    assert made.len() == 1 && made[0].starts_with(before) && made[0].ends_with("\"waitingForDebugger\":true},\"sessionId\":\"$session\"}")
+    assert made[0].contains("\"type\":\"worker\",\"title\":\"http://a.test/w.js\",\"url\":\"http://a.test/w.js\"")
+    let own = made[0][before.len()..before.len() + 32].clone()
+
+    let ask = "{\"id\":4,\"method\":\"Runtime.enable\",\"sessionId\":\"$own\"}"
+    assert say(mut s, link, ask).is_empty()
+    let _ = say(mut s, link, "{\"id\":5,\"method\":\"Runtime.runIfWaitingForDebugger\",\"sessionId\":\"$own\"}")
+    let d = commands(mut s)
+    let .InspectWorker { worker, session: number, message } = d[0].command else { fail std.NotFound {} }
+    assert worker == 1 && message == ask && d.len() == 2 && d[1].command == .ReleaseWorker { worker: 1 }
+    // A worker belongs to no frame.
+    let created = "{\"method\":\"Runtime.executionContextCreated\",\"params\":{\"context\":{\"id\":1,\"name\":\"\",\"auxData\":{\"isDefault\":true}}}}"
+    assert tell(mut s, .Inspected { session: number, message: created.clone() }) == ["${created[0..created.len() - 1]},\"sessionId\":\"$own\"}"]
+    assert tell(mut s, .WorkerReady { worker: 1 }) == ["{\"method\":\"Inspector.workerScriptLoaded\",\"params\":{},\"sessionId\":\"$own\"}"]
+
+    // Nobody asked for the workers of this worker, so its own must not wait.
+    assert tell(mut s, .WorkerOpened { worker: 2, parent: 1, url: "http://a.test/in.js", waits: true }).is_empty()
+    assert commands(mut s)[0].command == .ReleaseWorker { worker: 2 }
+    let late = say(mut s, link, "{\"id\":6,$auto,\"sessionId\":\"$own\"}")
+    assert late.len() == 2 && late[0].contains("in.js") && late[0].contains("\"waitingForDebugger\":false},\"sessionId\":\"$own\"")
+    let _ = tell(mut s, .WorkerClosed { worker: 2 })
+
+    // Its end answers whoever still waits, and the page's session goes on.
+    let gone = tell(mut s, .WorkerClosed { worker: 1 })
+    assert gone.len() == 2 && gone[0].contains("\"id\":4,\"error\"") && gone[1].starts_with("{\"method\":\"Target.detachedFromTarget\"") && gone[1].contains(own)
+    assert say(mut s, link, ask)[0].contains("Session with given id not found")
+
+    // A driver that leaves lets go of a worker that waits for it.
+    let _ = tell(mut s, .WorkerOpened { worker: 3, parent: 0, url: "http://a.test/w.js", waits: true })
+    let _ = commands(mut s)
+    s.disconnect(link)
+    let end = commands(mut s)
+    assert end.any({ e => e.command == .ReleaseWorker { worker: 3 } }) && end.any({ e => e.command == .WatchWorkers { on: false, hold: false } })
 }

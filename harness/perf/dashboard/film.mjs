@@ -11,7 +11,7 @@ import { tool } from '../browsers.mjs';
 
 const { values: o } = parseArgs({ options: {
   browser: { type: 'string' }, rows: { type: 'string', default: '20000' }, runs: { type: 'string', default: '3' },
-  dpr: { type: 'string', default: '1' }, keep: { type: 'string' },
+  dpr: { type: 'string', default: '1' }, pause: { type: 'string', default: '0' }, keep: { type: 'string' },
 } });
 if (!o.browser) throw new Error('give the program with --browser PATH');
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -21,6 +21,7 @@ const { start } = await import('./server.mjs');
 const site = await start();
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nt-film-'));
 
+const pause = Number(o.pause);
 const js = (source) => ['evaluate', { source }];
 const press = (name) => js(`[...document.querySelectorAll('button, [role=columnheader]')].find((e) => e.textContent.trim() === '${name}').click()`);
 const times = (n, f) => Array.from({ length: n }, (_, i) => f(i));
@@ -71,9 +72,14 @@ async function run(recorded) {
     if (recorded) await call('video', { path: path.join(dir, 'a.mp4') });
     const rows = [];
     for (const [name, calls] of STEPS) {
-      const cpu = usage().cpuMs, from = performance.now();
-      for (const [t, args] of [...calls, ready]) await call(t, args);
-      const ms = performance.now() - from;
+      const cpu = usage().cpuMs;
+      let ms = 0;
+      for (const [t, args] of [...calls, ready]) {
+        const from = performance.now();
+        await call(t, args);
+        ms += performance.now() - from;
+        if (pause) await new Promise((r) => { setTimeout(r, pause); });
+      }
       rows.push({ name, ms, cpu: usage().cpuMs - cpu });
     }
     const said = recorded ? await call('video', {}) : '';

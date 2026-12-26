@@ -64,7 +64,8 @@ const STEPS = [
   ['scroll to the last charts', async (p) => { await p.evaluate(() => scrollTo(0, 1e6)); await p.waitForFunction(() => !document.querySelector('.wait')); }],
   ['open live view', async (p) => { await p.evaluate(() => scrollTo(0, 0)); await button(p, 'Realtime').click(); }],
   ['20 live updates', async (p) => { for (let i = 1; i <= 20; i++) { await button(p, 'Next second').click(); await p.getByText(`Second ${i}`, { exact: true }).waitFor(); await frame(p); } }],
-  ['open AG Grid', async (p) => { await button(p, 'Explorer').click(); await p.locator('.ag-row').first().waitFor(); }],
+  // The grid gives its scroll bar a height at once or 100 ms later, whichever of a frame and a timer comes first.
+  ['open AG Grid', async (p) => { await button(p, 'Explorer').click(); await p.locator('.ag-row').first().waitFor(); await p.waitForFunction(() => document.querySelector('.ag-body-horizontal-scroll').offsetHeight); }],
   ['scroll AG Grid, 20 turns', async (p) => { await wheel(p, p.locator('.ag-body-viewport'), 20, 400); }],
   ['sort AG Grid', async (p) => { await p.locator('.ag-header-cell[col-id="users"] .ag-header-cell-label').click(); }],
   ['open 30 segments', async (p) => { await button(p, 'Segments').click(); }],
@@ -95,6 +96,8 @@ async function drive(name, exe) {
   try {
     const page = await (await browser.newContext({ viewport: { width: 1440, height: 1000 } })).newPage();
     page.setDefaultTimeout(8000);
+    // nosferatab always says that it runs on a Mac, and AG Grid has scroll bars of its own there.
+    await page.addInitScript(() => Object.defineProperty(Navigator.prototype, 'platform', { get: () => 'MacIntel', configurable: true }));
     page.on('pageerror', (e) => errors.push(String(e.stack ?? e).slice(0, 400)));
     for (const [title, act] of STEPS) {
       const n = String(rows.length + 1).padStart(2, '0'), before = usage(), t0 = performance.now(), row = { title };

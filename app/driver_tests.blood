@@ -15,6 +15,9 @@ fn run_all(mut b: nt.driver.Browser) -> Vec<str>
             .Reached { document, phase } => "${e.page} reached $document $phase"
             .Inspected { session, message } => "${e.page} session $session $message"
             .Moved { url } => "${e.page} moved $url"
+            .WorkerOpened { worker, parent, url, waits } => "${e.page} worker $worker of $parent $waits $url"
+            .WorkerReady { worker } => "${e.page} ready $worker"
+            .WorkerClosed { worker } => "${e.page} closed $worker"
             _ => "other"
         })
     }
@@ -179,6 +182,75 @@ priv fn value_of(mut b: nt.driver.Browser, source: view str) -> str
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder, nt.net.Fetcher }
 {
     match reply_of(mut b, .Evaluate { source: source.to_owned() }) { .Value { text } => text, .Failed { failure } => "${failure.code} ${failure.message}", _ => "no value" }
+}
+
+/// A page whose worker logs and throws, and makes another worker.
+priv const WITH_WORKER: str = "data:text/html,<script>console.log('page'); w = new Worker('data:text/javascript,' %2B encodeURIComponent(`console.log('up', {a: 1}); onmessage = e => { console.warn(e.data); nope() }; new Worker('data:text/javascript,console.log(5)')`), {name: 'w'}); w.postMessage('hi')</script>"
+
+test "agents read what workers log, and in which" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nt.v8.Native, HostSymbol, nt.text.Shaper.Boxes, nt.paint.Raster.Plain, nt.capture.VideoEncoder.Plain, nt.net.Fetcher.None } {
+        let s = Scripting.open()
+        provide { nt.v8.V8(s.runtime) } {
+            let b = nt.driver.Browser.new(nt.driver.Options { cwd: "/", hosts: s.hosts, virtual_time: true, events: false, logs: true })
+            // The second document's workers are heard like those of the first.
+            for round in 0u64..2 {
+                let _ = reply_of(mut b, .Open { url: WITH_WORKER, until: .Idle, timeout_ms: 1000 })
+                let .Logs { entries, .. } = reply_of(mut b, .Logs { since: round * 5 }) else { assert false; return }
+                let lines = [("${e.level} ${if e.text.contains("nope is not defined") { "nope" } else { e.text.clone() }}", e.worker.starts_with("data:text/javascript,")) for e in entries]
+                assert lines.len() == 5
+                for wanted in [("log page", false), ("log up {a: 1}", true), ("warning hi", true), ("uncaught nope", true), ("log 5", true)] { assert lines.contains(wanted) }
+                for e in entries { assert e.worker.len() <= 210 }
+            }
+            // When a check fails in a worker of the page's thread, the page answers for it.
+            let .Some(h) = b.host(1) else { assert false; return }
+            let up = nt.script.worker_hosts(h)
+            assert up.len() == 1
+            let deep = nt.script.worker_hosts(up[0])
+            assert deep.len() == 1
+            assert b.owns(h.group) && b.owns(up[0].group) && b.owns(deep[0].group) && !b.owns(9999)
+            b.close()
+            assert s.runtime.roots() == 0
+        }
+        s.close()
+    }
+}
+
+test "a client gets a session for each worker before its script runs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nt.v8.Native, HostSymbol, nt.text.Shaper.Boxes, nt.paint.Raster.Plain, nt.net.Fetcher.None, nt.capture.VideoEncoder.Plain } {
+        let s = Scripting.open()
+        provide { nt.v8.V8(s.runtime) } {
+            let b = nt.driver.Browser.new(nt.driver.Options { cwd: "/", hosts: s.hosts, virtual_time: false, events: true })
+            send(mut b, 1, .Create)
+            send(mut b, 1, .WatchWorkers { on: true, hold: true })
+            send(mut b, 1, .Navigate { url: WITH_WORKER, referrer: "" })
+            let first = run_all(mut b)
+            assert has(first, "1 worker 1 of 0 true data:text/javascript,console.log")
+            assert !has(first, "ready") && !has(first, "worker 2")
+            // V8 keeps what the script logs for a session that comes too late.
+            send(mut b, 1, .ReleaseWorker { worker: 1 })
+            let second = run_all(mut b)
+            assert has(second, "1 ready 1") && has(second, "1 worker 2 of 1 true data:text/javascript,console.log(5)")
+            send(mut b, 1, .InspectWorker { worker: 1, session: 7, message: "{\"id\":1,\"method\":\"Runtime.enable\"}" })
+            let third = run_all(mut b)
+            assert has(third, "1 session 7 {\"method\":\"Runtime.executionContextCreated\"")
+            assert has(third, "\"value\":\"up\"") && has(third, "Runtime.exceptionThrown") && has(third, "{\"id\":1,\"result\":{}}")
+            assert !has(third, "\"timestamp\":0,")
+            send(mut b, 1, .InspectWorker { worker: 1, session: 7, message: "{\"id\":2,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"name\"}}" })
+            assert has(run_all(mut b), "\"id\":2,\"result\":{\"result\":{\"type\":\"string\",\"value\":\"w\"}")
+            // The end of the document ends its workers.
+            let _ = b.take_replies()
+            send(mut b, 1, .Navigate { url: "data:text/html,two", referrer: "" })
+            let last = run_all(mut b)
+            assert has(last, "1 closed 1") && has(last, "1 closed 2")
+            send(mut b, 1, .InspectWorker { worker: 1, session: 7, message: "{\"id\":3,\"method\":\"Runtime.enable\"}" })
+            let _ = run_all(mut b)
+            let r = b.take_replies()
+            assert r[r.len() - 1].answer is .Failed { failure } && failure.code == "no_worker"
+            b.close()
+            assert s.runtime.roots() == 0
+        }
+        s.close()
+    }
 }
 
 test "agents run scripts and read what a page logs" {
@@ -368,6 +440,78 @@ test "a recording in virtual time shows each step when the page saw it" {
         }
         dir.close()?
         s.close()
+    }
+}
+
+test "what a page stores outlives it, and other pages hear of it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nt.v8.Native, HostSymbol, nt.text.Shaper.Boxes, nt.paint.Raster.Plain, nt.capture.VideoEncoder.Plain, nt.net.Fetcher.None } {
+        let path = "/tmp/nt-store-test.html"
+        std.sys.Fs.write(path, std.bytes.of_str("<script>log = []; addEventListener('storage', e => log.push(e.key, e.oldValue, e.newValue, e.url.slice(-4), e.storageArea === localStorage))</script>"))?
+        let s = Scripting.open()
+        provide { nt.v8.V8(s.runtime) } {
+            let b = nt.driver.Browser.new(nt.driver.Options { cwd: "/", hosts: s.hosts, virtual_time: true, events: false })
+            let _ = reply_of(mut b, .Open { url: "file://$path", until: .Load, timeout_ms: 1000 })
+            assert value_of(mut b, "localStorage.token = 'a'; sessionStorage.tab = 'b'; localStorage.length") == "1"
+            let _ = reply_of(mut b, .Open { url: "file://$path#two", until: .Load, timeout_ms: 1000 })
+            let _ = reply_of(mut b, .Open { url: "file://$path?two", until: .Load, timeout_ms: 1000 })
+            assert value_of(mut b, "[localStorage.token, sessionStorage.tab, log.length].join()") == "\"a,b,0\""
+            b.submit(nt.proto.Envelope { id: 9, context: 1, page: 2, command: .Open { url: "file://$path?2", until: .Load, timeout_ms: 1000 } })
+            while b.take_replies().is_empty() { let _ = b.turn() }
+            b.submit(nt.proto.Envelope { id: 10, context: 1, page: 2, command: .Evaluate { source: "localStorage.token = 'c'; localStorage.token = 'c'; localStorage.clear(); sessionStorage.length" } })
+            let there: Vec<nt.proto.Reply> = []
+            while there.is_empty() {
+                let _ = b.turn()
+                for r in b.take_replies() { there.push(r.clone()) }
+            }
+            assert there[0].answer is .Value { text } && text == "0"
+            while b.turn() == .Ran {}
+            assert value_of(mut b, "JSON.stringify(log) + localStorage.length") == "\"[\\\"token\\\",\\\"a\\\",\\\"c\\\",\\\"ml?2\\\",true,null,null,null,\\\"ml?2\\\",true]0\""
+            b.close()
+            assert s.runtime.roots() == 0
+        }
+        s.close()
+        std.sys.Fs.remove(path)?
+    }
+}
+
+/// The answer of another page than the first, once nothing is left to do.
+priv fn told_by(mut b: nt.driver.Browser, page: u32, move command: nt.proto.Command) -> str needs { std.sys.Random, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, nt.script.Js, nt.net.Fetcher, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder } {
+    b.submit(nt.proto.Envelope { id: 90, context: 1, page, command })
+    let out = ""
+    while true {
+        let ran = b.turn() == .Ran
+        for r in b.take_replies() { if r.answer is .Value { text } { out = text.clone() } }
+        if !ran { break }
+    }
+    out
+}
+
+test "pages take turns with a lock, and make room for a newer database" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nt.v8.Native, HostSymbol, nt.text.Shaper.Boxes, nt.paint.Raster.Plain, nt.capture.VideoEncoder.Plain, nt.net.Fetcher.None } {
+        let path = "/tmp/nt-turns-test.html"
+        std.sys.Fs.write(path, std.bytes.of_str("<script>log = []; ask = (name, version) => { const r = indexedDB.open(name, version); r.onupgradeneeded = () => { log.push('upgrade'); if (version === 1) r.result.createObjectStore('s').put('v', 'k') }; r.onblocked = () => log.push('blocked'); r.onsuccess = () => { log.push('open'); db = r.result } }; lock = () => { navigator.locks.request('turn', () => new Promise(r => { log.push('locked'); release = r })) }</script>"))?
+        let s = Scripting.open()
+        provide { nt.v8.V8(s.runtime) } {
+            let b = nt.driver.Browser.new(nt.driver.Options { cwd: "/", hosts: s.hosts, virtual_time: true, events: false })
+            for page in [1u32, 2] { let _ = told_by(mut b, page, .Open { url: "file://$path?$page", until: .Load, timeout_ms: 1000 }) }
+            let _ = told_by(mut b, 1, .Evaluate { source: "ask('d', 1); lock(); 1" })
+            let _ = told_by(mut b, 1, .Evaluate { source: "db.onversionchange = e => log.push('asked ' + e.newVersion); 1" })
+            let _ = told_by(mut b, 2, .Evaluate { source: "ask('d', 2); lock(); 1" })
+            assert told_by(mut b, 2, .Evaluate { source: "log.join()" }) == "\"blocked\""
+            assert told_by(mut b, 1, .Evaluate { source: "db.close(); release(); log.join()" }) == "\"upgrade,locked,open,asked 2\""
+            assert told_by(mut b, 2, .Evaluate { source: "db.transaction('s').objectStore('s').get('k').onsuccess = e => log.push(e.target.result); log.sort().join()" }) == "\"blocked,locked,open,upgrade\""
+            assert told_by(mut b, 2, .Evaluate { source: "log.at(-1)" }) == "\"v\""
+            // Another browser context has a store of its own, for as long as it is open.
+            let key = std.crypto.SipKey.from_bytes([5; 16])
+            let own = b.store_of(1, key)
+            assert own == b.store_of(1, key) && own != b.store_of(0, key) && own.with({ mut x => x.origins().len() }) == .Some(0)
+            b.close_context(1)
+            assert own.with({ mut x => x.version }).is_none() && b.store_of(0, key).with({ mut x => x.origins() }) == .Some(["file://"])
+            b.close()
+            assert s.runtime.roots() == 0
+        }
+        s.close()
+        std.sys.Fs.remove(path)?
     }
 }
 

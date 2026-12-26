@@ -1,6 +1,7 @@
 #include "nt_v8_internal.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <mutex>
@@ -193,12 +194,13 @@ uint32_t near_of(const Identity &who, uint32_t world) {
 }
 void set_near(nt_v8_rt *rt, Local<v8::Object> o, uint32_t near) { o->SetInternalField(kNode, v8::Integer::New(rt->iso, int32_t(near << 1) >> 1)); }
 // Reads it back from the wrapper of a node. V8's own functions for this are not inlined whole.
-inline bool near(Local<v8::Object> o, uint32_t *out) {
+inline bool field(Local<v8::Object> o, int i, uint32_t *out) {
   using I = v8::internal::Internals;
-  uint32_t v = I::ReadRawField<uint32_t>(v8::internal::ValueHelper::ValueAsAddress(*o), I::kJSAPIObjectWithEmbedderSlotsHeaderSize + I::kEmbedderDataSlotSize * kNode);
+  uint32_t v = I::ReadRawField<uint32_t>(v8::internal::ValueHelper::ValueAsAddress(*o), I::kJSAPIObjectWithEmbedderSlotsHeaderSize + I::kEmbedderDataSlotSize * i);
   *out = v >> 1;
   return !I::HasHeapObjectTag(v);  // a constructor has not given it an identity yet
 }
+inline bool near(Local<v8::Object> o, uint32_t *out) { return field(o, kNode, out); }
 void end(nt_v8_rt *rt, Wrapper *w) {
   rt->identities[w->at] = nullptr;
   rt->free_identities.push_back(w->at);
@@ -381,6 +383,19 @@ class Text {
   const uint8_t *data() const { return reinterpret_cast<const uint8_t *>(data_); }
   size_t size() const { return size_; }
   void add(v8::Isolate *iso, Local<v8::String> s, nt_v8_arg &a) {
+    // Most texts are short and plain, and then their length needs no counting.
+    if (size_t n = size_t(s->Length()); n <= cap_ - size_ && s->IsOneByte()) {
+      s->WriteOneByte(iso, 0, uint32_t(n), reinterpret_cast<uint8_t *>(data_ + size_));
+      unsigned char all = 0;
+      for (size_t i = 0; i < n; i++) all |= static_cast<unsigned char>(data_[size_ + i]);
+      if (all < 0x80) {
+        a.kind = NT_V8_TEXT;
+        a.at = uint32_t(size_);
+        a.len = uint32_t(n);
+        size_ += n;
+        return;
+      }
+    }
     size_t n = s->Utf8Length(iso);
     if (n > cap_ - size_) grow(n);
     a.kind = NT_V8_TEXT;
@@ -544,34 +559,64 @@ struct Borrowed {
   explicit Borrowed(nt_v8_rt *r) : rt(r), base(r->temps.size()) {}
   ~Borrowed() { rt->temps.resize(base); }
 };
-// Keeps a call back unless something about it needs the host now. Says whether it did.
-bool wait(World *w, const Method &m, Local<v8::Object> self, const nt_v8_arg *args, size_t n, const char *text, size_t text_len) {
-  while (n && args[n - 1].kind == NT_V8_UNDEFINED) n--;
-  for (size_t i = 0; i < n; i++) {
-    if (args[i].handle || args[i].kind == NT_V8_NULL) return false;
-    if (m.radii >> i & 1 && args[i].number < 0) return false;
+// Keeps calls back. `self` is an object of the member's interface, which V8 has checked.
+class Later {
+ public:
+  static constexpr size_t kValues = 12;
+  // Makes room for a call. False when this object's calls can't wait.
+  bool open(nt_v8_rt *rt, Local<v8::Object> self, size_t text) {
+    uint32_t at;
+    if (!field(self, kSelf, &at)) return false;
+    const Identity *who = rt->identities[at];
+    // An object that a constructor is still making is no Wrapper yet.
+    if (!who || who->is_node || who->extra != who->iface) return false;
+    World *w = static_cast<const Wrapper *>(who)->world;
+    Waiting &q = rt->waiting;
+    if (q.world != w || Waiting::kRecords - q.count < 1 + kValues / 4 || Waiting::kText - q.text_len < text) {
+      if (q.count) nt_send_waiting(rt);
+      if (!q.records) {
+        q.records.reset(new nt_v8_arg[Waiting::kRecords]);
+        q.text.reset(new char[Waiting::kText]);
+      }
+      q.world = w;
+    }
+    q_ = &q;
+    head_ = &q.records[q.count];
+    head_->at = who->id;
+    head_->len = who->iface + 1;
+    text_ = q.text_len;
+    return true;
   }
-  if (text_len > Waiting::kText || n >= Waiting::kArgs) return false;
-  const Identity *who = is_wrapper(self) ? identity(w->rt->iso, self) : nullptr;
-  if (!who) return false;
-  Waiting &q = w->rt->waiting;
-  if (q.count && (q.world != w || q.count + n + 1 > Waiting::kArgs || q.text_len + text_len > Waiting::kText)) nt_send_waiting(w->rt);
-  if (!q.args) {
-    q.args.reset(new nt_v8_arg[Waiting::kArgs]);
-    q.text.reset(new char[Waiting::kText]);
+  void put(size_t i, double v) { memcpy(place(i), &v, 8); }
+  // False when it is not plain ASCII.
+  bool put(size_t i, const char *s, size_t n) {
+    if (s) memcpy(room(), s, n);
+    unsigned char all = 0;
+    for (size_t k = 0; k < n; k++) all |= static_cast<unsigned char>(room()[k]);
+    uint64_t v = text_ | uint64_t(n) << 32;
+    memcpy(place(i), &v, 8);
+    text_ += n;
+    return all < 0x80;
   }
-  q.world = w;
-  nt_v8_arg *at = &q.args[q.count];
-  *at = {NT_V8_OBJECT, who->id, who->iface + 1, uint32_t(n), 0, m.op};
-  for (size_t i = 0; i < n; i++) {
-    at[i + 1] = args[i];
-    if (args[i].kind == NT_V8_TEXT) at[i + 1].at += uint32_t(q.text_len);
+  char *room() { return &q_->text[text_]; }
+  // Until here nothing has happened. `kinds` has two bits for each of the `n` values.
+  void close(uint32_t op, size_t n, uint32_t kinds) {
+    for (size_t i = n; i < 2 || i % 4 != 2; i++) put(i, 0.0);
+    head_->kind = op;
+    head_->pad = uint32_t(n) | kinds << 8;
+    q_->count += n > 2 ? 1 + (n + 1) / 4 : 1;
+    q_->text_len = text_;
   }
-  if (text_len) memcpy(&q.text[q.text_len], text, text_len);
-  q.count += n + 1;
-  q.text_len += text_len;
-  return true;
-}
+
+ private:
+  char *place(size_t i) { return reinterpret_cast<char *>(&head_->number) + i * 8; }
+  Waiting *q_;
+  nt_v8_arg *head_;
+  size_t text_;
+};
+// A smi, without a call into V8.
+inline uint32_t small(Local<Value> v) { return uint32_t(v8::internal::Internals::SmiValue(v8::internal::ValueHelper::ValueAsAddress(*v))); }
+
 bool call_host(World *w, const Method *m, uint32_t op, Local<Value> self, v8::ReturnValue<Value> *rv, Local<v8::Object> fresh, uint32_t iface, const nt_v8_arg *args, size_t argc, const Text &text) {
   nt_v8_rt *rt = w->rt;
   if (rt->waiting.count) nt_send_waiting(rt);
@@ -664,7 +709,51 @@ struct Args {
   }
 };
 
+// V8's own functions for this are not inlined.
+inline bool number_in(Local<Value> v, double *out) {
+  using I = v8::internal::Internals;
+  auto at = v8::internal::ValueHelper::ValueAsAddress(*v);
+  if (!I::HasHeapObjectTag(at)) { *out = I::SmiValue(at); return true; }
+  if (!v->IsNumber()) return false;
+  *out = v.As<v8::Number>()->Value();
+  return true;
+}
+// Keeps back a call whose arguments are what the member wants, so that nothing has to be converted.
+bool called_later(const Method &m, const v8::FunctionCallbackInfo<Value> &info) {
+  size_t n = size_t(info.Length());
+  if (n < m.required || n > Later::kValues || (!m.rest && n > m.args.size())) return false;
+  constexpr size_t kLongest = 256;  // of a text
+  Later call;
+  if (!call.open(m.rt, info.This(), n * kLongest)) return false;
+  uint32_t kinds = 0;
+  for (size_t i = 0; i < n; i++) {
+    Local<Value> v = info[int(i)];
+    char letter = m.args[std::min(i, m.args.size() - 1)];
+    if (letter == 'd' || letter == 'r') {
+      double d;
+      if (!number_in(v, &d) || (letter == 'r' && d < 0)) return false;
+      call.put(i, d);
+      kinds |= NT_V8_VALUE_NUMBER << 2 * i;
+    } else if (letter == 'b') {
+      if (!v->IsBoolean()) return false;
+      call.put(i, v->IsTrue());
+      kinds |= NT_V8_VALUE_BOOL << 2 * i;
+    } else {
+      if (!v->IsString()) return false;
+      Local<v8::String> s = v.As<v8::String>();
+      size_t len = size_t(s->Length());
+      if (len > kLongest || !s->IsOneByte()) return false;
+      s->WriteOneByte(info.GetIsolate(), 0, uint32_t(len), reinterpret_cast<uint8_t *>(call.room()));
+      if (!call.put(i, nullptr, len)) return false;
+      kinds |= NT_V8_VALUE_TEXT << 2 * i;
+    }
+  }
+  call.close(m.op, n, kinds);
+  return true;
+}
+
 void called(const Method &m, const v8::FunctionCallbackInfo<Value> &info) {
+  if (m.waits && called_later(m, info)) return;
   bool construct = m.kind == NT_V8_CONSTRUCTOR;
   if (construct && !info.IsConstructCall())
     return fail_call(m, "Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
@@ -683,7 +772,6 @@ void called(const Method &m, const v8::FunctionCallbackInfo<Value> &info) {
   Text text;
   for (uint32_t i = 0; i < argc; i++)
     if (char letter = m.args[std::min(i, declared - 1)]; !convert(m, cx, i, letter, letter == 't' ? info.NewTarget() : info[int(i)], text, args.at[i])) return;
-  if (m.waits && wait(w, m, info.This(), args.at, argc, reinterpret_cast<const char *>(text.data()), text.size())) return;
   v8::ReturnValue<Value> rv = info.GetReturnValue();
   if (construct) {
     Interface &k = m.rt->interfaces[m.iface];
@@ -704,12 +792,34 @@ void put_fast(Text &text, nt_v8_arg &a, const v8::FastOneByteString &v) {
   a = {NT_V8_UNDEFINED, 0, 0, 0, 0, 0};
   text.add_latin1(v.data, v.length, a);
 }
+bool later(Later &call, size_t i, double v, uint32_t &kinds) { call.put(i, v); kinds |= NT_V8_VALUE_NUMBER << 2 * i; return true; }
+bool later(Later &call, size_t i, bool v, uint32_t &kinds) { call.put(i, v); kinds |= NT_V8_VALUE_BOOL << 2 * i; return true; }
+bool later(Later &call, size_t i, const v8::FastOneByteString &v, uint32_t &kinds) { kinds |= NT_V8_VALUE_TEXT << 2 * i; return call.put(i, v.data, v.length); }
+bool negative(double v) { return v < 0; }
+template <class T> bool negative(const T &) { return false; }
+size_t text_of(const v8::FastOneByteString &v) { return v.length; }
+template <class T> size_t text_of(const T &) { return 0; }
+
 template <class... A>
 struct Fast {
   static void call(Local<v8::Object> self, A... values, v8::FastApiCallbackOptions &options) {
-    v8::HandleScope hs(options.isolate);
     auto *rt = static_cast<nt_v8_rt *>(options.isolate->GetData(0));
-    const Method &m = rt->methods[options.DataV2().template As<Value>().template As<v8::Uint32>()->Value()];
+    uint32_t at = small(options.DataV2().template As<Value>());
+    const Quick q = rt->quick[at];
+    size_t text = (text_of(values) + ... + 0), i = 0;
+    bool wrong = text > Waiting::kText;
+    if (q.radii) ((wrong |= (q.radii >> i++ & 1) && negative(values)), ...);
+    Later call;
+    if (!wrong && call.open(rt, self, text)) {
+      uint32_t kinds = 0;
+      i = 0;
+      if ((later(call, i++, values, kinds) && ... && true)) return call.close(q.op, sizeof...(A), kinds);
+    }
+    now(rt->methods[at], self, values..., options);
+  }
+  // It throws, or says something that has to be converted.
+  static void now(const Method &m, Local<v8::Object> self, A... values, v8::FastApiCallbackOptions &options) {
+    v8::HandleScope hs(options.isolate);
     auto *w = static_cast<World *>(self->GetAlignedPointerFromEmbedderDataInCreationContext(options.isolate, kWorldSlot, kTag));
     if (!w) return;
     constexpr size_t n = sizeof...(A);
@@ -717,8 +827,7 @@ struct Fast {
     Text text;
     size_t i = 0;
     (put_fast(text, args[i++], values), ...);
-    if (wait(w, m, self, args, n, reinterpret_cast<const char *>(text.data()), text.size())) return;
-    call_host(w, &m, m.op, self, nullptr, {}, 0, args, n, text);  // it throws
+    call_host(w, &m, m.op, self, nullptr, {}, 0, args, n, text);
   }
 };
 // By the letters of the arguments, where `d` stands for `r` too.
@@ -1262,7 +1371,7 @@ struct PacketWriter final : v8::ValueSerializer::Delegate {
     out->WriteRawBytes(s.data(), s.size());
   }
   // Wrappers and DOMExceptions have internal fields, so V8 asks here for them. The number written
-  // first is the place among those that move, from 1, or 0 for an exception.
+  // first is the place among those that move, from 1, or 0 for an exception. Copies come after what moves.
   v8::Maybe<bool> WriteHostObject(v8::Isolate *iso, Local<v8::Object> o) override {
     auto place = std::find(moving.begin(), moving.end(), o);
     if (place != moving.end()) {
@@ -1281,7 +1390,12 @@ struct PacketWriter final : v8::ValueSerializer::Delegate {
     }
     const Identity *who = is_wrapper(o) ? identity(iso, o) : nullptr;
     std::string name = who ? rt->interfaces[who->iface].name : "Object";
-    throw_uncloneable(rt, w, name == "MessagePort" ? "A MessagePort could not be cloned because it was not transferred." : name + " object could not be cloned.");
+    if (name == "ImageBitmap") {
+      to->copied.push_back(who->id);
+      out->WriteUint32(uint32_t(moving.size() + to->copied.size()));
+      return v8::Just(true);
+    }
+    throw_uncloneable(rt, w, name == "MessagePort" || name == "OffscreenCanvas" ? (name == "MessagePort" ? "A " : "An ") + name + " could not be cloned because it was not transferred." : name + " object could not be cloned.");
     return v8::Nothing<bool>();
   }
   // No page here is cross-origin isolated.
@@ -1320,6 +1434,7 @@ struct PacketReader final : v8::ValueDeserializer::Delegate {
     return e;
   }
   v8::MaybeLocal<v8::WasmModuleObject> GetWasmModuleFromId(v8::Isolate *iso, uint32_t i) override {
+    if (i >= from->modules.size()) return {};
     return local<v8::WasmModuleObject>(v8__WasmModuleObject__FromCompiledModule(iso, from->modules[i]));
   }
 };
@@ -1609,7 +1724,7 @@ void nt_send_waiting(nt_v8_rt *rt) {
   Frame *outer = rt->frame;
   rt->frame = nullptr;  // nobody waits for an answer
   rt->loan = {};
-  if (!rt->host(&call, q.args.get(), n, reinterpret_cast<const uint8_t *>(q.text.get()), text_len)) {
+  if (!rt->host(&call, q.records.get(), n, reinterpret_cast<const uint8_t *>(q.text.get()), text_len)) {
     rt->broken = int64_t(q.world->group->id);
     rt->iso->TerminateExecution();  // scripts notice at their next loop or call
   }
@@ -1743,8 +1858,14 @@ nt_v8_rt *nt_v8_rt_new(nt_v8_host host, uint64_t user, uint64_t heap_limit) {
 }  // extern "C"
 
 static void fill_world(nt_v8_rt *rt, World *w);
+// Runtimes that have an isolate, on all threads.
+static std::atomic<size_t> g_isolates{0};
+
 void nt_wake(nt_v8_rt *rt) {
-  nt_v8_init(nullptr, 0, 0);
+  // V8 begins with half a megabyte for new objects, so a page's own were copied by some small
+  // collections before it closed. With 4 MB they are garbage by then. V8 takes the memory as it fills.
+  static const char flags[] = "--min-semi-space-size=4";
+  nt_v8_init(reinterpret_cast<const uint8_t *>(flags), sizeof flags - 1, 0);
   v8::Isolate::CreateParams params;
   params.array_buffer_allocator = g_allocator;
   // As in Chromium. V8's own defaults are for small machines: they end a page at 1.4 GB, and collect
@@ -1754,6 +1875,7 @@ void nt_wake(nt_v8_rt *rt) {
   // Compressed pointers reach 4 GB. The rest is for a script that has to be stopped, see `near_limit`.
   params.constraints.set_max_old_generation_size_in_bytes(std::min(params.constraints.max_old_generation_size_in_bytes(), size_t(3) << 30));
   rt->iso = v8::Isolate::New(params);
+  g_isolates++;
   v8::Isolate::Scope is(rt->iso);
   v8::HandleScope hs(rt->iso);
   rt->iso->SetData(0, rt);
@@ -1791,6 +1913,7 @@ void nt_v8_rt_free(nt_v8_rt *rt) {
   if (!iso) return;
   v8__Platform__NotifyIsolateShutdown(g_platform, iso);
   iso->Dispose();
+  g_isolates--;
 }
 void nt_v8_set_user(nt_v8_rt *rt, uint64_t user) { rt->user = user; }
 int32_t nt_v8_pump(nt_v8_rt *rt, int32_t max) {
@@ -1834,6 +1957,11 @@ uint64_t nt_v8_malloced(void) {
   struct mallinfo2 m = mallinfo2();
   return uint64_t(m.uordblks) + m.hblkhd;
 #endif
+}
+void nt_v8_weigh(nt_v8_rt *rt, int64_t bytes) {
+  Enter e(rt);
+  if (bytes > 0) rt->outside.Increase(rt->iso, size_t(bytes));
+  else rt->outside.Decrease(rt->iso, size_t(-bytes));
 }
 void nt_v8_heap_stats(nt_v8_rt *rt, nt_v8_heap *o) {
   *o = {0, 0, 0};
@@ -1931,6 +2059,7 @@ int32_t nt_v8_member(nt_v8_rt *rt, uint32_t iface, uint32_t kind, uint32_t op, c
     m.args += c;
     if (!optional) m.required++;
   }
+  rt->quick.push_back({m.op, m.radii});
   rt->methods.push_back(std::move(m));
   Method *kept = &rt->methods.back();
   Interface &k = rt->interfaces[iface];
@@ -1942,7 +2071,9 @@ int32_t nt_v8_member(nt_v8_rt *rt, uint32_t iface, uint32_t kind, uint32_t op, c
 
 // ---- worlds
 
-static constexpr size_t kMuchLitter = 16 << 20;
+// How much closed worlds may pile up while nobody waits. All isolates together keep to 8 MB, down to 1 MB
+// for each, so that a browser with many threads stays small. Less costs more time than it saves memory.
+static size_t litter_limit() { return std::clamp((size_t(8) << 20) / std::max<size_t>(g_isolates, 1), size_t(1) << 20, size_t(4) << 20); }
 static bool has_grown(nt_v8_rt *rt, size_t most) { return heap_size(rt) >= rt->live + std::max(most, rt->live); }
 // V8 lets closed worlds pile up to some 50 MB. This collects them once the heap has grown by `most` or
 // doubled, whichever is more, which takes 1 to 3 ms with a few pages open.
@@ -1954,9 +2085,8 @@ static bool collect_worlds(nt_v8_rt *rt, size_t most) {
   return true;
 }
 int32_t nt_v8_prepare(nt_v8_rt *rt) {
-  if (!rt->spare.IsEmpty()) return 0;
   Enter e(rt);
-  if (collect_worlds(rt, 4 << 20)) return 1;
+  if (!rt->spare.IsEmpty()) return collect_worlds(rt, litter_limit());
   rt->spare.Reset(rt->iso, new_context(rt));
   return 1;
 }
@@ -2058,7 +2188,7 @@ void nt_v8_world_close(nt_v8_rt *rt, uint32_t id) {
   // Usually nt_v8_prepare collects, when nobody waits. This is for a program that is never idle. The
   // handles of `close_world` have to be gone, or the world survives.
   v8::Isolate::Scope is(rt->iso);
-  collect_worlds(rt, kMuchLitter);
+  collect_worlds(rt, 4 * litter_limit());
 }
 
 // ---- code
@@ -2368,6 +2498,25 @@ nt_v8_packet::~nt_v8_packet() {
   for (v8::CompiledWasmModule *m : modules) v8__CompiledWasmModule__DELETE(m);
 }
 void nt_v8_packet_free(nt_v8_packet *p) { delete p; }
+size_t nt_v8_packet_copied(const nt_v8_packet *p, uint32_t *out, size_t cap) {
+  std::copy_n(p->copied.begin(), std::min(cap, p->copied.size()), out);
+  return p->copied.size();
+}
+int32_t nt_v8_packet_bytes(const nt_v8_packet *p, nt_v8_text *o) {
+  if (!p->buffers.empty() || !p->modules.empty() || !p->copied.empty()) return 0;
+  *o = {reinterpret_cast<const char *>(p->bytes), p->len};
+  return 1;
+}
+nt_v8_packet *nt_v8_packet_of(const uint8_t *bytes, size_t n) {
+  auto packet = std::make_unique<nt_v8_packet>();
+  packet->bytes = static_cast<uint8_t *>(malloc(n ? n : 1));
+  if (!packet->bytes) abort();
+  if (n) memcpy(packet->bytes, bytes, n);
+  packet->len = n;
+  // Only the reader knows whether there are any.
+  packet->has_errors = true;
+  return packet.release();
+}
 int32_t nt_v8_buffer(nt_v8_rt *rt, nt_v8_val v, nt_v8_text *o) {
   Enter e(rt);
   uint8_t *at = nullptr;

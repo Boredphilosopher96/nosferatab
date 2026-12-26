@@ -59,7 +59,11 @@ pub struct LinesOut {
     /// A block inside an inline element that comes next. The caller lays it out as a block child,
     /// then continues from `cursor`. None at the end of the content.
     pub block: BoxId
+    /// How far `vertical-align` of the elements around that block moves it, if it has no height.
+    pub block_shift: nt.base.Lu
     pub cursor: LineCursor
+    /// Set where lines go on in the next column, from `cursor`.
+    cut: Option<LineCut> = .None
 }
 
 /// `text-align` as an offset from the left of the room. Ports LineOffsetForTextAlign.
@@ -93,12 +97,50 @@ priv fn align_of(text: nt.style.TextGroup, last: bool) -> nt.style.TextAlign {
     }
 }
 
-/// `text-indent` of the first line. Text that an anonymous block wraps has none when something comes
+/// `text-indent` of a paragraph's lines. Ports ShouldApplyTextIndent of Blink's line_breaker.cc.
+@derive(Copy)
+struct Indent {
+    by: nt.base.Lu
+    each: bool
+    hangs: bool
+}
+
+/// The indent of the line that starts at `item` and `byte`.
+fn Indent.at(i: Indent, s: Prepared, is_first: bool, item: u32, byte: u32) -> nt.base.Lu {
+    if i.by.raw == 0 { return i.by }
+    if (is_first || i.each && after_forced_break(s, item, byte)) != i.hangs { i.by } else { nt.base.Lu.zero() }
+}
+
+/// Whether the line before ended with a forced break, or was a block.
+priv fn after_forced_break(s: Prepared, item: u32, byte: u32) -> bool {
+    let at = std.num.min(item.to_u64(), s.p.items.len())
+    if byte > 0 && s.p.text.byte(byte.to_u64() - 1) == '\n' { return true }
+    while at > 0 {
+        at -= 1
+        match s.p.items[at].kind {
+            .Close => ()
+            .BlockInside => return true
+            _ => return false
+        }
+    }
+    false
+}
+
+/// `text-indent` of a block. Text that an anonymous block wraps has none when something comes
 /// before it, unless it is a flex or grid item. Ports InlineNode::CanContainFirstFormattedLine.
-priv fn first_indent(input: Input, container: BoxId, width: nt.base.Lu) -> nt.base.Lu {
+priv fn is_first_text(input: Input, container: BoxId) -> bool {
     let row = input.boxes.get(container)
-    if row.has(ANONYMOUS) && !row.has(NEW_CONTEXT) && !input.boxes.is_first(container) { return nt.base.Lu.zero() }
-    input.styles.resolve(input.styles.text_of(row.style).indent, width) ?? nt.base.Lu.zero()
+    !row.has(ANONYMOUS) || row.has(NEW_CONTEXT) || input.boxes.is_first(container)
+}
+
+priv fn indent_of(input: Input, container: BoxId, width: nt.base.Lu) -> Indent {
+    let text = input.styles.text_of(input.boxes.get(container).style)
+    Indent { by: input.styles.resolve(text.indent, width) ?? nt.base.Lu.zero(), each: text.indent_each, hangs: text.indent_hangs }
+}
+
+priv fn first_indent(input: Input, container: BoxId, width: nt.base.Lu) -> nt.base.Lu {
+    let i = indent_of(input, container, width)
+    if is_first_text(input, container) != i.hangs { i.by } else { nt.base.Lu.zero() }
 }
 
 /// Places a float among lines. It moves along with the elements around it that are `position: relative`.
@@ -108,8 +150,9 @@ pub fn place_line_float(mut w: Work, input: Input, container: BoxId, box: BoxId,
     let around = input.boxes.get(box).parent
     while around != container && !around.is_none() {
         let row = input.boxes.get(around)
-        let by = relative_offset(input, row.style, space.width, space.percent_block, input.styles.text_of(input.boxes.get(container).style).rtl)
+        let by = relative_offset(input.styles, row.style, space.width, space.percent_block, input.styles.text_of(input.boxes.get(container).style).rtl)
         w.open[last].at = nt.base.Point { x: w.open[last].at.x.add(by.x), y: w.open[last].at.y.add(by.y) }
+        w.strip.add_move(w.open[last].result, by)
         around = row.parent
     }
     side
@@ -126,12 +169,12 @@ pub fn layout_lines(mut w: Work, input: Input, container: BoxId, space: LineSpac
     let b = breaker.view_of_mut()
     let m = maker.view_of_mut()
     let first: Option<FirstLine> = if from.line == 0 && from.item == 0 { first_line(mut w, input, container, s) } else { .None }
-    let out = LinesOut { height: nt.base.Lu.zero(), first_baseline: .None, last_baseline: .None, is_empty: true, clamped: .None, floats: 0, block: BoxId.none(), cursor: from }
+    let out = LinesOut { height: nt.base.Lu.zero(), first_baseline: .None, last_baseline: .None, is_empty: true, clamped: .None, floats: 0, block: BoxId.none(), block_shift: nt.base.Lu.zero(), cursor: from }
     if first is .Some(f) {
         let own = nt.text.LineBreaks.new("")
         out = lines(mut w, input, container, space, from, .First, f.style, f.s, mut own, mut b[0], mut m[0])
         out.cursor = f.back(s, out.cursor)
-        if out.block.is_none() && !out.is_empty && out.cursor.item.to_u64() < s.p.items.len() {
+        if out.block.is_none() && out.cut.is_none() && !out.is_empty && out.cursor.item.to_u64() < s.p.items.len() {
             let below = LineSpace {
                 flow: nt.base.Point { x: space.flow.x, y: space.flow.y.add(out.height) }, inside: nt.base.Point { x: space.inside.x, y: space.inside.y.add(out.height) }
                 needs_line: false, ..space
@@ -154,13 +197,15 @@ priv enum Which { All, First, Rest }
 
 /// The lines `a` with those that `b` found below them.
 priv fn LinesOut.then(a: LinesOut, b: LinesOut) -> LinesOut {
+    // The first line goes to the next column too.
+    if b.cut.is_some() && b.cursor.line == 0 { return LinesOut { height: a.height.add(b.height), ..b } }
     LinesOut {
         height: a.height.add(b.height)
         first_baseline: if a.first_baseline.is_some() { a.first_baseline } else { add_to(b.first_baseline, a.height) }
         last_baseline: if b.last_baseline.is_some() { add_to(b.last_baseline, a.height) } else { a.last_baseline }
         is_empty: a.is_empty && b.is_empty
         clamped: if a.clamped.is_some() { a.clamped } else { add_to(b.clamped, a.height) }
-        floats: a.floats | b.floats, block: b.block, cursor: b.cursor
+        floats: a.floats | b.floats, block: b.block, block_shift: b.block_shift, cursor: b.cursor, cut: b.cut
     }
 }
 
@@ -172,7 +217,7 @@ priv fn lines(mut w: Work, input: Input, container: BoxId, space: LineSpace, fro
     // Limited quirks keep the old line heights too.
     let quirks = input.doc.mode() != .NoQuirks
     let last_look = b.look_now()
-    b.reset(.Content, container, space, root, s.rtl, quirks, which == .First)
+    b.reset(.Content, container, space, root, w.inlines.looks.at(root).rtl, quirks, which == .First)
     std.mem.swap(mut b.breaks, mut breaks)
     b.set_align(text)
     m.reset(w.inlines.looks.at(root), space, quirks, input.styles.box_of(style).display == .ListItem)
@@ -193,24 +238,32 @@ priv fn lines(mut w: Work, input: Input, container: BoxId, space: LineSpace, fro
     let empty = true
     let clamped: Option<nt.base.Lu> = .None
     let block = BoxId.none()
+    let block_shift = zero
     let cuts = cuts_text(input, container)
+    let cut: Option<LineCut> = .None
+    let indents = indent_of(input, container, space.width)
+    let is_start = is_first_text(input, container)
     let plan = if which == .All { Plan.new(input, style, s, w.inlines.looks) } else { Plan.greedy() }
     while at.item.to_u64() < count || space.needs_line && empty {
         if at.item.to_u64() < count && s.p.items[at.item.to_u64()].kind == .BlockInside {
             let next = s.p.items[at.item.to_u64()]
             block = next.box
+            block_shift = m.shift_of_block(input, w.inlines.looks, s.p, container, block)
             at = LineCursor { item: at.item + 1, byte: next.end, line: at.line }
             break
         }
         let placed = w.begin()
-        let indent = if at.line == 0 { first_indent(input, container, space.width) } else { zero }
+        let before = CutStart { cursor: at, top, open: placed, floats: w.floats.save(), first, last }
+        if w.strip.is_on && w.strip.stops_before(container, before) { break }
+        let is_first = is_start && at.line == 0
+        let indent = indents.at(s, is_first, at.item, at.byte)
         let start = nt.base.Point { x: space.flow.x, y: top }
-        let room = w.floats.find(start, space.width, s.rtl, nt.base.Size { w: zero, h: zero })
+        let room = w.floats.find(start, space.width, text.rtl, nt.base.Size { w: zero, h: zero })
         let height = Height { over: zero, under: zero }
         let shown = false
         m.save()
         while true {
-            if !plan.is_greedy() { room = plan.prepare(mut b, s, mut w, input, at, room, start, space.width, indent) }
+            if !plan.is_greedy() { room = plan.prepare(mut b, s, mut w, input, at, room, start, space.width, indents, is_first) }
             b.begin(w.inlines.looks, at.item, at.byte, room, w.floats.is_last(room), indent)
             if !plan.is_greedy() { plan.apply(mut b) }
             b.next_line(s, mut w, input)
@@ -226,24 +279,24 @@ priv fn lines(mut w: Work, input: Input, container: BoxId, space: LineSpace, fro
             b.undo_floats(mut w)
             m.restore()
             plan.reset()
-            room = w.floats.after(room, start, space.width, s.rtl)
+            room = w.floats.after(room, start, space.width, text.rtl)
         }
         if !plan.is_greedy() { plan.did_line(b.last_line) }
         let Hang { width: hang, end: solid } = b.hang(s, w.inlines.looks)
         let spare = b.room.width().sub(b.position.sub(hang))
         let align = align_of(text, b.last_line)
-        if align == .Justify && !m.justify(s, spare, solid) { align = .Start }
+        if align == .Justify && !m.justify(b, s, w.inlines.looks, spare, solid) { align = .Start }
         let mark = w.begin()
-        let from = if s.rtl { zero.sub(hang) } else { zero }
+        let from = if b.line_rtl { zero.sub(hang) } else { zero }
         // The last line before -webkit-line-clamp cuts always gets its ellipsis.
         let ends_here = w.floats.lines_left() == 1
         let end = if shown && (ends_here || cuts && b.has_overflow) { m.write_cut(b, s, mut w, input, from, height.over, container, b.room.width().sub(indent), hang, ends_here, !ends_here && cuts_middle(input, container)) }
             else { m.write(b, s, mut w, input, from, height.over) }
         let bottom = if shown { b.room.top.add(height.sum()) } else { top }
         if shown || w.begin() > mark || m.has_absent() {
-            let content = zero.max(if s.rtl { end } else { end.sub(hang) })
-            let offset = if align == .Justify && spare.raw > 0 { zero } else { align_offset(align, s.rtl, spare) }
-            if !s.rtl { offset = offset.add(indent) }
+            let content = zero.max(if b.line_rtl { end } else { end.sub(hang) })
+            let offset = if align == .Justify && spare.raw > 0 { zero } else { align_offset(align, b.line_rtl, spare) }
+            if !b.line_rtl { offset = offset.add(indent) }
             let place = nt.base.Point {
                 x: space.inside.x.add(b.room.left.sub(space.flow.x)).add(offset)
                 y: space.inside.y.add((if shown { b.room.top } else { top }).sub(space.flow.y))
@@ -266,8 +319,9 @@ priv fn lines(mut w: Work, input: Input, container: BoxId, space: LineSpace, fro
                 let result = w.finish(mark, line)
                 w.put(result, place)
             }
-            if m.place_absent(mut w, input, s.rtl, place, space.inside.x, height.sum()) { b.placed_floats = b.placed_floats | INLINE_POSITIONED }
+            if m.place_absent(mut w, input, b.line_rtl, place, space.inside.x, height.sum()) { b.placed_floats = b.placed_floats | INLINE_POSITIONED }
         }
+        if shown && w.strip.is_on && w.strip.ends_with(input, container, before, b.room.top, height.sum()) { break }
         let had_line = !empty
         if shown {
             empty = false
@@ -310,10 +364,33 @@ priv fn lines(mut w: Work, input: Input, container: BoxId, space: LineSpace, fro
         at = LineCursor { item: b.item, byte: b.byte, line: at.line + (if shown { 1 } else { 0 }) }
         if shown && which == .First { break }
     }
+    // After the first line alone, more lines decide where to cut, unless it is over already.
+    let is_settled = which != .First || w.strip.lines.is_over || at.item.to_u64() >= count || !block.is_none()
+    if w.strip.is_on && is_settled && w.strip.line_to_cut(input, container) is .Some(back) {
+        cut = .Some(w.strip.lines_cut(back))
+        let from = w.strip.lines.starts[back]
+        w.open.truncate(from.open)
+        w.floats.restore(from.floats)
+        w.strip.lines.starts.truncate(back)
+        at = from.cursor
+        top = from.top
+        first = from.first
+        last = from.last
+        block = BoxId.none()
+        empty = false
+        if back == 0 && w.strip.lines.is_pushed && at.item < b.leading {
+            // The floats that push the line down stay in this column.
+            for i in at.item..b.leading {
+                let item = s.p.items[i.to_u64()]
+                if item.kind == .Float { let _ = place_line_float(mut w, input, container, item.box, b.float_space(top)) }
+            }
+            at = LineCursor { item: b.leading, byte: s.p.items[(b.leading - 1).to_u64()].end, line: at.line }
+        }
+    }
     std.mem.swap(mut b.breaks, mut breaks)
     LinesOut {
         height: top.sub(space.flow.y), first_baseline: first, last_baseline: last, is_empty: empty, clamped
-        floats: b.placed_floats, block, cursor: at
+        floats: b.placed_floats, block, block_shift, cursor: at, cut
     }
 }
 
@@ -362,7 +439,7 @@ priv fn widest(mut w: Work, input: Input, container: BoxId, mode: BreakMode, per
         width: zero, flow: nt.base.Point { x: zero, y: zero }, inside: nt.base.Point { x: zero, y: zero }, least_ascent: zero, needs_line: false, percent_block
     }
     let quirks = input.doc.mode() != .NoQuirks
-    b.reset(mode, container, space, root, s.rtl, quirks, own != style)
+    b.reset(mode, container, space, root, w.inlines.looks.at(root).rtl, quirks, own != style)
     std.mem.swap(mut b.breaks, mut breaks)
     // One less than the largest length, so that the epsilon does not overflow.
     let right = if mode == .Max { nt.base.Lu { raw: FAR.raw - 1 } } else { zero }
@@ -373,17 +450,18 @@ priv fn widest(mut w: Work, input: Input, container: BoxId, mode: BreakMode, per
     let byte: u32 = 0
     let count = s.p.items.len()
     // Percentages count as zero here.
-    let indent = first_indent(input, container, zero)
+    let indents = indent_of(input, container, zero)
+    let is_first = is_first_text(input, container)
     while item.to_u64() < count {
         let next = s.p.items[item.to_u64()]
         if next.kind == .BlockInside {
             best = best.max(outer_width(mut w, input, next.box, mode, percent_block, mut b))
             item += 1
             byte = next.end
-            indent = zero
+            is_first = false
             continue
         }
-        b.begin(w.inlines.looks, item, byte, room, true, indent)
+        b.begin(w.inlines.looks, item, byte, room, true, indents.at(s, is_first, item, byte))
         b.next_line(s, mut w, input)
         // Spaces that hang count too. The least width has none, since they are measured as zero for it.
         let line = if mode == .Max { b.position.max(zero) } else { b.position }
@@ -411,7 +489,7 @@ priv fn widest(mut w: Work, input: Input, container: BoxId, mode: BreakMode, per
         }
         best = best.max(line.add(beside))
         beside = zero
-        indent = zero
+        is_first = false
         if b.item == item && b.byte == byte {
             b.item += 1
             b.byte = next.end
