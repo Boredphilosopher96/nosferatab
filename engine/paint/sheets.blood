@@ -1,0 +1,295 @@
+/// Which boxes the compositor of Chromium draws apart from the page, each on tiles of its own, and what has
+/// to go on top of them. After PaintChunker, PaintArtifactCompositor, PendingLayer and GeometryMapper in Blink.
+///
+/// While such a page is painted, its operations are split into chunks. At the end the chunks are dealt out:
+/// the page takes all that can't lie over a box drawn apart, and comes first in the list. Everything else
+/// goes to sheets, in order. A page without such boxes takes no notice of any of this.
+namespace nt.paint
+
+/// Something that moves on its own when the page or a box scrolls: a transform node of the compositor.
+@derive(Copy, Eq, Show)
+priv enum Motion { Window, Contents, Sticky }
+
+@derive(Copy, Eq, Show)
+priv struct Space {
+    around: u32
+    depth: u32
+    motion: Motion
+    /// The box that sticks.
+    fragment: u32
+    /// For the window and for contents: all there is, where it is now, and the opening that shows it.
+    all: RectF
+    port: RectF
+    /// How far contents can still go up and left, and down and right.
+    ahead: PointF
+    back: PointF
+}
+
+/// Rows of `Plan.spaces`.
+priv const PAGE_SPACE: u32 = 0
+priv const WINDOW_SPACE: u32 = 1
+
+priv const NO_RECT: RectF = RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+priv const STILL: PointF = PointF { x: 0.0, y: 0.0 }
+
+priv fn first_spaces() -> Vec<Space> {
+    let page = Space { around: WINDOW_SPACE, depth: 1, motion: .Contents, fragment: 0, all: NO_RECT, port: NO_RECT, ahead: STILL, back: STILL }
+    [page, Space { depth: 0, motion: .Window, ..page }]
+}
+
+@derive(Copy, Eq, Show)
+priv enum Way {
+    /// Can go on any sheet of its space.
+    Shared
+    /// Has a sheet of its own.
+    Apart
+    /// Is drawn without tiles: a scene, or something that filters what is below.
+    Bare
+    /// Blends with what is below.
+    Blends
+}
+
+/// Consecutive operations with the same space and clip, as bytes of the list. They don't hold that clip.
+@derive(Copy, Eq, Show)
+priv struct Chunk {
+    from: u64
+    to: u64
+    space: u32
+    clip: u32
+    bounds: RectF
+    way: Way
+}
+
+/// A layer of the compositor. The first one is the page.
+priv struct Pane { chunks: Vec<u32>, space: u32, clip: u32, bounds: RectF, way: Way }
+
+/// Beyond these the page is drawn on its own tiles as a whole.
+priv const MAX_PANES: u64 = 256
+priv const MAX_STEPS: u64 = 1 << 20
+
+/// Takes the scroll container `k`, whose padding box is `port`, as a space. The answer is its row.
+priv fn add_contents(mut p: Plan, tree: nt.layout.Tree, k: u64, around: u32, port: RectF) -> u32 {
+    let s = tree.scrollers[k]
+    // Their size ends on the whole px where the opening does.
+    let all = RectF {
+        x: port.x + (s.least_x - s.x).to_f32(), y: port.y + (s.least_y - s.y).to_f32()
+        w: port.w + (s.most_x - s.least_x).to_f32(), h: port.h + (s.most_y - s.least_y).to_f32()
+    }
+    let ahead = PointF { x: (s.most_x - s.x).to_f32(), y: (s.most_y - s.y).to_f32() }
+    let back = PointF { x: (s.x - s.least_x).to_f32(), y: (s.y - s.least_y).to_f32() }
+    add_space(mut p, Space { around, depth: 0, motion: .Contents, fragment: s.fragment.raw, all, port, ahead, back })
+}
+
+/// Fills in what the page scrolls over, now that the caller has said where the window is.
+priv fn set_window(mut p: Plan, tree: nt.layout.Tree) {
+    let view = RectF.from_px(p.view.pixel_snapped())
+    let s = tree.scrollers[0]
+    p.spaces[WINDOW_SPACE.to_u64()].all = view
+    p.spaces[PAGE_SPACE.to_u64()] = Space {
+        all: snapped_rect(p.page), port: view, ahead: PointF { x: (s.most_x - s.x).to_f32(), y: (s.most_y - s.y).to_f32() }
+        back: PointF { x: (s.x - s.least_x).to_f32(), y: (s.y - s.least_y).to_f32() }, ..p.spaces[PAGE_SPACE.to_u64()]
+    }
+}
+
+priv fn add_space(mut p: Plan, s: Space) -> u32 {
+    p.spaces.push(Space { depth: p.spaces[s.around.to_u64()].depth + 1, ..s })
+    p.has_sheets = true
+    (p.spaces.len() - 1).to_u32()
+}
+
+/// ComputeNeedsCompositedScrolling: whether the user can scroll the box. Chromium leaves out inputs and lists.
+priv fn scrolls_apart(doc: nt.dom.Doc, tree: nt.layout.Tree, k: u64, node: nt.base.NodeId, box: nt.style.BoxGroup) -> bool {
+    let s = tree.scrollers[k]
+    if s.most_x == s.least_x && s.most_y == s.least_y { return false }
+    if !(box.overflow_x is .Auto | .Scroll) && !(box.overflow_y is .Auto | .Scroll) { return false }
+    node.is_none() || doc.node(node).name != nt.base.names.SELECT && doc.node(node).name != nt.base.names.INPUT
+}
+
+/// LayoutBox::ComputeBackgroundPaintLocation, for a background that is only a color or is all `local`: whether
+/// it is drawn with the contents of a scroller, and then whether the box itself gets it too.
+priv fn moves_with_contents(styles: nt.style.Styles, id: nt.base.StyleId) -> Option<bool> {
+    let c = color_of(styles, id, styles.paint_of(id).background)
+    let images = background_images(styles, id)
+    if alpha(c) == 0 && images is .None || border_image_of(styles, id) is .Some(_) { return .None }
+    if images is .Some(v) {
+        for i in 0..entry_count(v) {
+            let f = fill_of(styles.rare_of(id), i, 1.0)
+            if !f.local || !(f.clip is .Border | .Padding) { return .None }
+        }
+    } else if layer_value(styles.rare_of(id), nt.css.prop.BACKGROUND_CLIP, 0) is .Some(v) && !v.is_kw(nt.css.kw.BORDER_BOX) { return .None }
+    if rare_value(styles, id, nt.css.prop.SCROLLBAR_GUTTER) is .Some(v) && !v.is_kw(nt.css.kw.AUTO) { return .None }
+    if box_shadow_of(styles, id) is .Some(v) {
+        for i in 0..entry_count(v) { if shadow_in(styles, id, entry(v, i)) is .Some(s) && s.inset { return .None } }
+    }
+    if images is .Some(_) { return .Some(false) }
+    if bounces(styles, id) { return if alpha(c) == 255 { .Some(true) } else { .None } }
+    let g = styles.border_of(id)
+    for side in [g.top, g.right, g.bottom, g.left] {
+        if side.width.raw > 0 && (side.style != .Solid || alpha(color_of(styles, id, side.color)) != 255) { return if alpha(c) == 255 { .Some(true) } else { .None } }
+    }
+    .Some(false)
+}
+
+/// Whether contents can be pulled away from the edge of their box, as on macOS. It then shows beside them.
+priv fn bounces(styles: nt.style.Styles, id: nt.base.StyleId) -> bool {
+    if !(std.os.target() is .MacOs) { return false }
+    for property in [nt.css.prop.OVERSCROLL_BEHAVIOR_X, nt.css.prop.OVERSCROLL_BEHAVIOR_Y] {
+        if !(rare_value(styles, id, property) is .Some(v) && v.is_kw(nt.css.kw.NONE)) { return true }
+    }
+    false
+}
+
+/// Says that something is about to be drawn within `bounds`.
+priv fn note(mut l: List, mut open: Open, space: u32, clip: u32, bounds: RectF) {
+    if !open.splits { return }
+    let last = open.chunks.len() - 1
+    let c = open.chunks[last]
+    if open.is_fresh || c.space != space || c.clip != clip || c.way != .Shared { start_chunk(mut l, mut open, space, clip, bounds, .Shared) }
+    else { open.chunks[last].bounds = joined_rect(c.bounds, bounds) }
+}
+
+priv fn start_chunk(mut l: List, mut open: Open, space: u32, clip: u32, bounds: RectF, way: Way) {
+    end_chunk(mut l, mut open)
+    open.rows.clear()
+    if clip != 0 { open.rows.push(clip) }
+    open.base = open.rows.len()
+    let at = l.view_of().len()
+    open.chunks.push(Chunk { from: at, to: at, space, clip, bounds, way })
+    open.is_fresh = way != .Shared
+}
+
+priv fn end_chunk(mut l: List, mut open: Open) {
+    while open.rows.len() > open.base {
+        let _ = open.rows.pop() ?? 0
+        l.restore()
+    }
+    let last = open.chunks.len() - 1
+    open.chunks[last].to = l.view_of().len()
+}
+
+/// gfx::UnionRects.
+priv fn joined_rect(a: RectF, b: RectF) -> RectF { if a.is_empty() { b } else if b.is_empty() { a } else { a.union(b) } }
+priv fn area(r: RectF) -> f32 { if r.is_empty() { 0.0 } else { r.w * r.h } }
+priv fn would_meet(a: RectF, b: RectF) -> bool { !a.is_empty() && !b.is_empty() && !a.overlap(b).is_empty() }
+
+/// GeometryMapper::VisibilityLimit.
+priv fn limited_to(p: Plan, r: RectF, space: u32, clip: u32) -> RectF {
+    let c = p.clips[clip.to_u64()]
+    let s = p.spaces[space.to_u64()]
+    if clip != 0 && c.space == space { r.overlap(c.shape.rect) } else if s.motion != .Sticky { r.overlap(s.all) } else { r }
+}
+
+/// `r` within the clips from `clip` up to `end`, or `None` when one of them moves apart from `space`.
+priv fn within_clips(p: Plan, r: RectF, space: u32, clip: u32, end: u32) -> Option<RectF> {
+    let out = r
+    let at = clip
+    while at != end {
+        let c = p.clips[at.to_u64()]
+        if c.space != space { return .None }
+        out = out.overlap(c.shape.rect)
+        at = c.parent
+    }
+    .Some(out)
+}
+
+/// GeometryMapper::VisualRectForCompositingOverlap: where `r` can come to lie in the space `to`, however
+/// things scroll.
+priv fn where_seen(p: Plan, r: RectF, space: u32, clip: u32, to: u32, to_clip: u32) -> RectF {
+    let out = r
+    let (at, c) = (space, clip)
+    while true {
+        while c != to_clip && p.clips[c.to_u64()].space == at {
+            out = out.overlap(p.clips[c.to_u64()].shape.rect)
+            c = p.clips[c.to_u64()].parent
+        }
+        if at == to { return limited_to(p, out, to, to_clip) }
+        let s = p.spaces[at.to_u64()]
+        if s.motion == .Sticky { out = RectF { x: -FAR, y: -FAR, w: 2.0 * FAR, h: 2.0 * FAR } }
+        else if !out.is_empty() {
+            out = RectF { x: out.x - s.ahead.x, y: out.y - s.ahead.y, w: out.w + s.ahead.x + s.back.x, h: out.h + s.ahead.y + s.back.y }.overlap(s.port)
+        }
+        at = s.around
+    }
+    out
+}
+
+/// GeometryMapper::MightOverlapForCompositing.
+priv fn might_overlap(p: Plan, a: Pane, b: Pane) -> bool {
+    if a.space == b.space && a.clip == b.clip { return would_meet(a.bounds, b.bounds) }
+    let (x, y) = (a.space, b.space)
+    while x != y {
+        if p.spaces[x.to_u64()].depth >= p.spaces[y.to_u64()].depth { x = p.spaces[x.to_u64()].around } else { y = p.spaces[y.to_u64()].around }
+    }
+    let clip = common_clip(p.clips, a.clip, b.clip)
+    would_meet(where_seen(p, a.bounds, a.space, a.clip, x, clip), where_seen(p, b.bounds, b.space, b.clip, x, clip))
+}
+
+/// PendingLayer::Merge. Answers whether `b` went into `a`.
+priv fn take_in(p: Plan, styles: nt.style.Styles, tree: nt.layout.Tree, mut a: Pane, b: Pane) -> bool {
+    if a.way != .Shared || b.way != .Shared { return false }
+    if a.space != b.space {
+        let (x, y) = (p.spaces[a.space.to_u64()], p.spaces[b.space.to_u64()])
+        if x.motion != .Sticky || y.motion != .Sticky || x.around != y.around || tree.sticking(styles, x.fragment.to_u64()) != tree.sticking(styles, y.fragment.to_u64()) { return false }
+    }
+    let clip = common_clip(p.clips, a.clip, b.clip)
+    let .Some(old) = within_clips(p, a.bounds, a.space, a.clip, clip) else { return false }
+    let .Some(new) = within_clips(p, b.bounds, a.space, b.clip, clip) else { return false }
+    old = limited_to(p, old, a.space, clip)
+    new = limited_to(p, new, a.space, clip)
+    let all = joined_rect(old, new)
+    if area(all) - area(old) - area(new) > 10000.0 * p.dpr * p.dpr { return false }
+    a.clip = clip
+    a.bounds = all
+    for c in b.chunks { a.chunks.push(c) }
+    true
+}
+
+/// PaintArtifactCompositor::Layerizer.
+priv fn deal_out(p: Plan, styles: nt.style.Styles, tree: nt.layout.Tree, chunks: Vec<Chunk>) -> Vec<Pane> {
+    let panes: Vec<Pane> = []
+    let steps: u64 = 0
+    for k in 0..chunks.len() {
+        let c = chunks[k]
+        let new = Pane { chunks: [k.to_u32()], space: c.space, clip: c.clip, bounds: limited_to(p, c.bounds, c.space, c.clip), way: c.way }
+        // A blend needs what it blends with on the same sheet.
+        if c.way == .Blends { new.way = if panes.len() == 1 && c.space == PAGE_SPACE { .Shared } else { .Bare } }
+        let at = panes.len()
+        let is_done = false
+        while at > 0 && !is_done {
+            at -= 1
+            steps += 1
+            if take_in(p, styles, tree, mut panes[at], new) { is_done = true } else if might_overlap(p, new, panes[at]) { break }
+        }
+        if !is_done { panes.push(move new) }
+        if panes.len() > MAX_PANES || steps > MAX_STEPS { return [Pane { chunks: [i.to_u32() for i in 0..chunks.len()], space: 0, clip: 0, bounds: NO_RECT, way: .Shared }] }
+    }
+    panes
+}
+
+/// The list again, in the order of the compositor's layers.
+priv fn into_sheets(l: List, p: Plan, styles: nt.style.Styles, tree: nt.layout.Tree, chunks: Vec<Chunk>) -> List {
+    let out = List.new()
+    let rows: Vec<u32> = []
+    let panes = deal_out(p, styles, tree, chunks)
+    for k in 0..panes.len() {
+        let pane = panes[k]
+        let first = chunks[pane.chunks[0].to_u64()]
+        if pane.chunks.len() == 1 && first.from == first.to { continue }
+        let has_sheet = k > 0 && pane.way != .Bare
+        if k > 0 { move_clip(mut out, mut rows, 0, p, pane.clip, false) }
+        let base = if k > 0 { rows.len() } else { 0 }
+        if has_sheet { out.sheet(whole_px(pane.bounds)) }
+        for i in pane.chunks {
+            let c = chunks[i.to_u64()]
+            move_clip(mut out, mut rows, base, p, c.clip, false)
+            out.append_part(l, c.from, c.to)
+        }
+        if k > 0 { move_clip(mut out, mut rows, base, p, pane.clip, false) }
+        if has_sheet { out.restore() }
+        if k == 0 { move_clip(mut out, mut rows, 0, p, 0, false) }
+    }
+    move_clip(mut out, mut rows, 0, p, 0, false)
+    out.has_controls = l.has_controls
+    out.follows_window = l.follows_window
+    out
+}

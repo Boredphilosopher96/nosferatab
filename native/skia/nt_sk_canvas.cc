@@ -35,12 +35,12 @@ namespace {
 // The numbers of engine/canvas/ops.blood.
 enum Op : uint32_t {
   kReset = 1, kSave, kRestore, kMatrix, kColor, kGradient, kPattern, kLine, kDash, kAlpha, kBlend, kShadow, kSmoothing,
-  kClear, kFillRect, kStrokeRect, kFillPath, kStrokePath, kClip, kGlyphs, kImage, kPixels, kErase, kFilter, kOps
+  kClear, kFillRect, kStrokeRect, kFillPath, kStrokePath, kClip, kGlyphs, kImage, kPixels, kErase, kFilter, kFile, kOps
 };
 // Words of each operation. Those with an open end have at least this many.
-constexpr uint32_t kWords[kOps] = {0, 0, 0, 0, 6, 2, 8, 9, 4, 1, 1, 1, 7, 1, 4, 4, 4, 1, 0, 1, 3, 9, 4, 0, 0};
+constexpr uint32_t kWords[kOps] = {0, 0, 0, 0, 6, 2, 8, 9, 4, 1, 1, 1, 7, 1, 4, 4, 4, 1, 0, 1, 3, 9, 4, 0, 0, 8};
 constexpr bool open_ended(uint32_t op) {
-  return op == kColor || op == kGradient || op == kDash || op == kFillPath || op == kStrokePath || op == kClip || op == kGlyphs || op == kPixels || op == kFilter;
+  return op == kColor || op == kGradient || op == kDash || op == kFillPath || op == kStrokePath || op == kClip || op == kGlyphs || op == kPixels || op == kFilter || op == kFile;
 }
 enum Verb : uint32_t { kMove, kLineTo, kQuad, kCubic, kClose, kRRect, kEllipse, kArcTo, kTransform, kConic, kVerbs };
 constexpr uint32_t kVerbWords[kVerbs] = {2, 2, 4, 6, 0, 12, 7, 5, 6, 5};
@@ -102,7 +102,7 @@ struct State {
   float width = 1, miter = 10, alpha = 1, dash_offset = 0;
   SkPaint::Cap cap = SkPaint::kButt_Cap;
   SkPaint::Join join = SkPaint::kMiter_Join;
-  std::vector<float> dash;
+  std::shared_ptr<const std::vector<float>> dash;  // shared, since a page can save long ones often. Null for none
   SkBlendMode blend = SkBlendMode::kSrcOver;
   SkColor4f shadow = SkColors::kTransparent;
   SkVector shadow_at = {0, 0};
@@ -113,7 +113,53 @@ struct State {
   uint32_t smoothing = 1;  // 0 none, 1 low, 2 medium, 3 high
   bool shadows() const { return shadow.fA > 0 && (shadow_sigma > 0 || shadow_at.fX != 0 || shadow_at.fY != 0); }
 };
+// The bytes of all canvases of the process. A page chooses their number and sizes, so there is a limit,
+// which leaves room for two of the largest. Past it a page gets no bitmap, as when Chromium finds no
+// memory for one.
+constexpr size_t kMostBytes = size_t(2) << 30;
+struct Bytes {
+  std::mutex lock;
+  size_t all = 0;
+  // Copies of a canvas that didn't change share their pixels, which count once. By the image's number.
+  std::unordered_map<uint32_t, size_t> shared;
+  bool take(size_t n) {
+    std::lock_guard l(lock);
+    if (n > kMostBytes - all) return false;
+    all += n;
+    return true;
+  }
+  void give(size_t n) {
+    std::lock_guard l(lock);
+    all -= n;
+  }
+  bool share(const SkImage &i) {
+    std::lock_guard l(lock);
+    size_t &users = shared[i.uniqueID()], n = users ? 0 : i.imageInfo().computeMinByteSize();
+    if (n > kMostBytes - all) {
+      shared.erase(i.uniqueID());
+      return false;
+    }
+    users++;
+    all += n;
+    return true;
+  }
+  void unshare(const SkImage &i) {
+    std::lock_guard l(lock);
+    auto s = shared.find(i.uniqueID());
+    if (--s->second) return;
+    shared.erase(s);
+    all -= i.imageInfo().computeMinByteSize();
+  }
+};
+Bytes &bytes() { static auto *b = new Bytes; return *b; }
+
 struct Canvas {
+  Canvas() = default;
+  Canvas(const Canvas &) = delete;
+  ~Canvas() {
+    if (surface) bytes().give(surface->imageInfo().computeMinByteSize());
+    if (still) bytes().unshare(*still);
+  }
   std::recursive_mutex lock;  // a canvas can be drawn into itself
   sk_sp<SkSurface> surface;
   sk_sp<SkImage> now, pixels;  // dropped before drawing, or Skia would copy the pixels first
@@ -177,6 +223,7 @@ bool list_is_sound(const uint8_t *list, size_t words) {
       case kStrokePath: if (!path_is_sound(p, 0, n)) return false; break;
       case kGlyphs: if ((n - kWords[op]) % 3) return false; break;
       case kFilter: if (!filter_is_sound(p, n)) return false; break;
+      case kFile: if (!nt_sk_list_is_sound(p + 8 * 4, n - 8)) return false; break;
       case kPixels: {
         uint64_t w = word(p, 2) & 0xffffff, h = word(p, 3), each = word(p, 2) >> 24 & kFloat ? 2 : 1;
         if (w == 0 || h == 0 || w > 1 << 16 || h > 1 << 16 || w * h * each != n - 4) return false;
@@ -257,6 +304,9 @@ bool only_arc(const uint8_t *p, size_t i, size_t n, Arc *out) {
   *out = {SkRect::MakeLTRB(x - r, y - r, x + r, y + r), from * 180 / kPi, (to - from) * 180 / kPi};
   return true;
 }
+
+// The same for a path that is one line. Skia has a way of its own to draw such a line with dashes.
+bool only_line(const uint8_t *p, size_t n) { return n == 6 && word(p, 0) == kMove && word(p, 3) == kLineTo; }
 
 // ---- drawing
 
@@ -346,7 +396,7 @@ SkPaint line_of(const State &s) {
   p.setStrokeCap(s.cap);
   p.setStrokeJoin(s.join);
   p.setStrokeMiter(s.miter);
-  if (!s.dash.empty()) p.setPathEffect(SkDashPathEffect::Make({s.dash.data(), s.dash.size()}, s.dash_offset));
+  if (s.dash) p.setPathEffect(SkDashPathEffect::Make({s.dash->data(), s.dash->size()}, s.dash_offset));
   return p;
 }
 // FilterEffectBuilder::BuildFilterEffect with the effects' CreateImageFilter. FEComponentTransfer works with
@@ -437,25 +487,15 @@ void shape(Canvas &c, SkPaint paint, bool is_image, F draw) {
   }
   draw(k, paint);
 }
-// As draw_stroke of nt_sk.cc: dashes get finer with the scale, without a limit.
-void stroke_path(SkCanvas &k, const SkPath &path, SkPaint p) {
-  constexpr float kFinest = 1000;
-  if (!p.getPathEffect() || k.getTotalMatrix().getMaxScale() <= kFinest) return k.drawPath(path, p);
-  SkPathBuilder outline;
-  if (!skpathutils::FillPathWithPaint(path, p, &outline, nullptr, SkMatrix::Scale(kFinest, kFinest))) return;
-  p.setPathEffect(nullptr);
-  p.setStyle(SkPaint::kFill_Style);
-  k.drawPath(outline.detach(), p);
-}
-
 constexpr size_t kMaxStates = 4096;
 
-void reset(Canvas &c) {
+// Pixels of a new bitmap are clear, and leaving them alone saves the memory until something is drawn.
+void reset(Canvas &c, bool is_new = false) {
   SkCanvas &k = *c.surface->getCanvas();
   k.restoreToCount(1);
   k.resetMatrix();
   k.save();  // so that a clip can be undone
-  k.clear(c.opaque ? SkColors::kBlack : SkColors::kTransparent);
+  if (c.opaque || !is_new) k.clear(c.opaque ? SkColors::kBlack : SkColors::kTransparent);
   c.states.assign(1, State{});
 }
 std::shared_ptr<Canvas> blank(uint32_t w, uint32_t h, uint32_t format) {
@@ -472,7 +512,10 @@ std::shared_ptr<Canvas> blank(uint32_t w, uint32_t h, uint32_t format) {
   c->floats = format & kFloat;
   // In Skia's native order, which the older drawing code asks for. It rounds otherwise than the raster
   // pipeline, as in Chromium's canvases.
-  c->surface = SkSurfaces::Raster(SkImageInfo::Make(int(w), int(h), c->floats ? kRGBA_F16_SkColorType : kN32_SkColorType, opaque ? kOpaque_SkAlphaType : kPremul_SkAlphaType, space_of(format)), &props);
+  SkImageInfo info = SkImageInfo::Make(int(w), int(h), c->floats ? kRGBA_F16_SkColorType : kN32_SkColorType, opaque ? kOpaque_SkAlphaType : kPremul_SkAlphaType, space_of(format));
+  if (!bytes().take(info.computeMinByteSize())) return nullptr;
+  c->surface = SkSurfaces::Raster(info, &props);
+  if (!c->surface) bytes().give(info.computeMinByteSize());
   return c->surface ? c : nullptr;
 }
 void run(Canvas &c, uint32_t op, const uint8_t *p, size_t n) {
@@ -500,8 +543,12 @@ void run(Canvas &c, uint32_t op, const uint8_t *p, size_t n) {
       break;
     case kDash:
       s.dash_offset = number(p, 0);
-      s.dash.clear();
-      for (size_t i = 1; i < n; i++) s.dash.push_back(number(p, i));
+      s.dash = nullptr;
+      if (n > 1) {
+        std::vector<float> dash(n - 1);
+        memcpy(dash.data(), p + 4, (n - 1) * 4);
+        s.dash = std::make_shared<const std::vector<float>>(std::move(dash));
+      }
       break;
     case kAlpha: s.alpha = number(p, 0); s.exact = c.floats; break;
     case kBlend: s.blend = kBlends[word(p, 0)]; break;
@@ -517,7 +564,7 @@ void run(Canvas &c, uint32_t op, const uint8_t *p, size_t n) {
     case kFillRect: if (!s.fill.nothing) shape(c, paint_of(s, s.fill), false, [&](SkCanvas &k, const SkPaint &q) { k.drawRect(rect_at(p, 0), q); }); break;
     case kStrokeRect:
       if (!s.stroke.nothing) shape(c, line_of(s), false, [&](SkCanvas &k, const SkPaint &q) {
-        if (q.getPathEffect()) stroke_path(k, SkPath::Rect(rect_at(p, 0)), q); else k.drawRect(rect_at(p, 0), q);
+        if (q.getPathEffect()) nt_sk_draw_stroke(k, SkPath::Rect(rect_at(p, 0)), q); else k.drawRect(rect_at(p, 0), q);
       });
       break;
     case kFillPath: {
@@ -532,14 +579,17 @@ void run(Canvas &c, uint32_t op, const uint8_t *p, size_t n) {
     }
     case kStrokePath: {
       if (s.stroke.nothing) break;
-      if (Arc a; s.dash.empty() && only_arc(p, 0, n, &a)) {
+      if (Arc a; !s.dash && only_arc(p, 0, n, &a)) {
         shape(c, line_of(s), false, [&](SkCanvas &k, const SkPaint &q) { k.drawArc(a.oval, a.start, a.sweep, false, q); });
         break;
       }
       SkPath path = path_at(p, 0, n, SkPathFillType::kWinding);
       // A lone point has no line, not even round ends.
       if (path.getBounds().width() == 0 && path.getBounds().height() == 0) break;
-      shape(c, line_of(s), false, [&](SkCanvas &k, const SkPaint &q) { stroke_path(k, path, q); });
+      shape(c, line_of(s), false, [&](SkCanvas &k, const SkPaint &q) {
+        if (only_line(p, n) && nt_sk_is_fine(k, path, q)) k.drawLine(number(p, 1), number(p, 2), number(p, 4), number(p, 5), q);
+        else nt_sk_draw_stroke(k, path, q);
+      });
       break;
     }
     case kClip: k.clipPath(path_at(p, 1, n, word(p, 0) ? SkPathFillType::kEvenOdd : SkPathFillType::kWinding), SkClipOp::kIntersect, true); break;
@@ -575,6 +625,18 @@ void run(Canvas &c, uint32_t op, const uint8_t *p, size_t n) {
         // Files are made smaller beforehand, as on a page.
         shape(c, q, true, [&](SkCanvas &k, const SkPaint &q) { draw_image(k, id, from, to, s.smoothing, &q); });
       }
+      break;
+    }
+    case kFile: {  // SVGImage::DrawInternal
+      c.now = c.pixels = nullptr;
+      SkRect from = rect_at(p, 0), to = rect_at(p, 4);
+      shape(c, paint_of(s, Style{}), true, [&](SkCanvas &k, const SkPaint &q) {
+        SkAutoCanvasRestore back(&k, true);
+        if (q.getAlphaf() != 1 || !q.isSrcOver()) k.saveLayer(&to, &q);
+        k.clipRect(SkRect::Make(to.roundOut()));
+        k.concat(SkMatrix::RectToRectOrIdentity(from, to));
+        nt_sk_play(k, p + 8 * 4, n - 8);
+      });
       break;
     }
     case kPixels: {  // x y w h, then R G B A that is not premultiplied
@@ -653,19 +715,23 @@ extern "C" {
 uint32_t nt_sk_canvas_open(uint32_t w, uint32_t h, uint32_t format) {
   auto c = blank(w, h, format);
   if (!c) return 0;
-  reset(*c);
+  reset(*c, true);
   return add(std::move(c));
 }
 uint32_t nt_sk_canvas_copy(uint32_t id) {
   sk_sp<SkImage> now = full_picture(id);
-  if (!now) return 0;
+  if (!now || !bytes().share(*now)) return 0;
   auto c = std::make_shared<Canvas>();
   c->still = std::move(now);
   return add(std::move(c));
 }
 void nt_sk_canvas_close(uint32_t id) {
+  std::shared_ptr<Canvas> last;  // freed after the lock
   std::lock_guard l(canvases().lock);
-  canvases().rows.erase(id);
+  if (auto r = canvases().rows.find(id); r != canvases().rows.end()) {
+    last = std::move(r->second);
+    canvases().rows.erase(r);
+  }
 }
 uint32_t nt_sk_canvas_draw(uint32_t id, const uint8_t *list, size_t len) {
   size_t words = len / 4;
@@ -733,9 +799,13 @@ int32_t nt_sk_canvas_hit_line(const uint8_t *path, size_t len, const float *line
   s.join = line[2] == 0 ? SkPaint::kMiter_Join : line[2] == 1 ? SkPaint::kRound_Join : SkPaint::kBevel_Join;
   s.miter = line[3];
   s.dash_offset = line[4];
-  s.dash.assign(dash, dash + dashes);
+  if (dashes) s.dash = std::make_shared<const std::vector<float>>(dash, dash + dashes);
   SkPathBuilder outline;
-  skpathutils::FillPathWithPaint(path_at(path, 0, len / 4, SkPathFillType::kWinding), line_of(s), &outline);
+  SkPath shape = path_at(path, 0, len / 4, SkPathFillType::kWinding);
+  SkPaint paint = line_of(s);
+  float finest = std::min(nt_sk_finest(shape, paint), 1.f);
+  if (!(finest > 0)) return 0;
+  skpathutils::FillPathWithPaint(shape, paint, &outline, nullptr, SkMatrix::Scale(finest, finest));
   return outline.detach().contains(x, y);
 }
 

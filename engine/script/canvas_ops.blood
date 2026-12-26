@@ -199,7 +199,7 @@ fn canvas_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) needs 
         CTX_FILL_TEXT | CTX_STROKE_TEXT | CTX_MEASURE => text_call_2d(mut p, i, op, args, text)
         CTX_DRAW_IMAGE => draw_image(mut p, c, i, args)
         CTX_LINEAR | CTX_RADIAL | CTX_CONIC => new_gradient(mut p, c, args)
-        CTX_PATTERN => new_pattern(mut p, c, args, text)
+        CTX_PATTERN => new_pattern(mut p, c, i, args, text)
         CTX_READ => read_pixels(mut p, c, i, args)
         CTX_WRITE => write_pixels(mut p, i, args)
         CTX_CANVAS => {
@@ -538,10 +538,14 @@ priv struct Source {
     is_tainted: bool
     /// That of its canvas.
     format: u32 = 0
+    /// The element, if `image` is an SVG file, which has no pixels.
+    file: Option<nt.base.NodeId> = .None
+    /// Whether such a file has a size of its own.
+    is_sized: bool = true
 }
 
-/// `None` when there is nothing to draw, or after throwing.
-priv fn source_of(mut p: nt.page.Page, c: Call, a: Arg) -> Option<Source> needs { Js, nt.paint.Raster } {
+/// `None` when there is nothing to draw, or after throwing. `room` stands in for the size that an SVG file lacks.
+priv fn source_of(mut p: nt.page.Page, c: Call, a: Arg, room: (f64, f64)) -> Option<Source> needs { Js, nt.paint.Raster } {
     if arg_is(a, IMAGE_BITMAP) {
         let b = bitmap_of(c, a)
         if b.image == nt.canvas.NO_IMAGE {
@@ -570,6 +574,7 @@ priv fn source_of(mut p: nt.page.Page, c: Call, a: Arg) -> Option<Source> needs 
     }
     if !node.is_none() && p.doc.node(node).name == nt.base.names.IMG {
         // One whose source has changed has nothing to draw until it is there.
+        p.take_ready_images()
         let seen = p.image_of(node)
         if !seen.is_complete || seen.url.is_empty() { return .None }
         let .Some(shown) = p.images.shown(p.doc.handle(node)) else { return .None }
@@ -579,8 +584,15 @@ priv fn source_of(mut p: nt.page.Page, c: Call, a: Arg) -> Option<Source> needs 
             return .None
         }
         if image.state != .Ready { return .None }
-        let (width, height) = image.info.natural()
         let is_tainted = image.is_foreign
+        if image.vector is .Some(v) {
+            let (width, height) = nt.page.concrete_in(v, room.0, room.1)
+            if width <= 0.0 || height <= 0.0 { return .None }
+            return .Some(Source {
+                image: p.images.id(shown.row), width, height, canvas: .None, can_change: false, is_tainted, file: .Some(node), is_sized: v.width.is_some() && v.height.is_some()
+            })
+        }
+        let (width, height) = image.info.natural()
         p.send_images()
         return .Some(Source { image: p.images.id(shown.row), width: width.to_f64(), height: height.to_f64(), canvas: .None, can_change: false, is_tainted })
     }
@@ -593,6 +605,19 @@ priv fn source_of(mut p: nt.page.Page, c: Call, a: Arg) -> Option<Source> needs 
     .None
 }
 
+/// The pixels of an SVG file, `width` by `height`, for what can't take its drawing. The caller frees them.
+priv fn in_pixels(mut p: nt.page.Page, s: Source, width: f64, height: f64) -> Option<Source> needs { nt.paint.Raster, nt.text.Shaper } {
+    let .Some(node) = s.file else { return .Some(s) }
+    let (w, h) = (width.ceil().to_u32_sat(), height.ceil().to_u32_sat())
+    if w == 0 || h == 0 || w.to_u64() * h.to_u64() > 1 << 28 { return .None }
+    let (drawing, across, down) = p.svg_drawing(s.image, s.width, s.height, node)
+    let x = nt.canvas.Context.new(w, h, false)
+    x.file(drawing, (across, down), [0.0, 0.0, across, down], [0.0, 0.0, width, height])
+    let image = drawn(w, h, x, 0)
+    if image == nt.canvas.NO_IMAGE { return .None }
+    .Some(Source { image, width: w.to_f64(), height: h.to_f64(), file: .None, ..s })
+}
+
 /// A canvas that nobody drew on. It is clear, but drawing it can still matter to `copy` and its like.
 priv fn blank_source(mut p: nt.page.Page, width: u32, height: u32) -> Option<Source> needs { nt.paint.Raster } {
     let blank = nt.paint.Raster.open_canvas(width, height, 0)
@@ -601,7 +626,7 @@ priv fn blank_source(mut p: nt.page.Page, width: u32, height: u32) -> Option<Sou
     .Some(Source { image: blank, width: width.to_f64(), height: height.to_f64(), canvas: .None, can_change: true, is_tainted: false })
 }
 
-priv fn new_pattern(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) needs { Js, nt.paint.Raster } {
+priv fn new_pattern(mut p: nt.page.Page, c: Call, i: u64, args: [Arg], text: view str) needs { Js, nt.paint.Raster, nt.text.Shaper } {
     let word = arg_string(args, 1, text)
     let repeat = match word {
         "" | "repeat" => 3u32
@@ -610,16 +635,20 @@ priv fn new_pattern(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) n
         "no-repeat" => 0
         _ => { return Js.throw_dom("SyntaxError", "The provided type ('$word') is not one of 'repeat', 'no-repeat', 'repeat-x', or 'repeat-y'.") }
     }
-    let .Some(s) = source_of(mut p, c, arg(args, 0)) else { return Js.ret_null() }
+    let .Some(source) = source_of(mut p, c, arg(args, 0), room_of(p, i)) else { return Js.ret_null() }
+    let .Some(s) = in_pixels(mut p, source, source.width, source.height) else { return Js.ret_null() }
     forget_paints(mut p, c)
-    let image = nt.paint.Raster.copy_canvas(s.image)
+    let image = if source.file.is_some() { s.image } else { nt.paint.Raster.copy_canvas(s.image) }
     if image == nt.canvas.NO_IMAGE { return Js.ret_null() }
     let row = p.canvases.add_paint(.Pattern { image, is_tainted: s.is_tainted, repeat, matrix: nt.canvas.IDENTITY })
     ret_object(c, CANVAS_PATTERN, .CanvasPaint { row })
 }
 
-priv fn draw_image(mut p: nt.page.Page, c: Call, i: u64, args: [Arg]) needs { Js, nt.paint.Raster } {
-    let .Some(s) = source_of(mut p, c, arg(args, 0)) else { return }
+/// The size of a canvas.
+priv fn room_of(p: nt.page.Page, i: u64) -> (f64, f64) { (p.canvases.all[i].width.to_f64(), p.canvases.all[i].height.to_f64()) }
+
+priv fn draw_image(mut p: nt.page.Page, c: Call, i: u64, args: [Arg]) needs { Js, nt.paint.Raster, nt.text.Shaper } {
+    let .Some(s) = source_of(mut p, c, arg(args, 0), room_of(p, i)) else { return }
     // Those left out are there as `undefined`.
     let n: u64 = 0
     for a in args { if a.kind != UNDEFINED { n += 1 } }
@@ -630,7 +659,11 @@ priv fn draw_image(mut p: nt.page.Page, c: Call, i: u64, args: [Arg]) needs { Js
         (whole, [num(args, 1), num(args, 2), num(args, 3), num(args, 4)])
     } else { (whole, [num(args, 1), num(args, 2), s.width, s.height]) }
     if s.is_tainted && from[2] != 0.0 && from[3] != 0.0 && to[2] != 0.0 && to[3] != 0.0 { p.canvases.all[i].is_tainted = true }
-    let _ = p.canvases.with(i, { mut x => x.image(s.image, (s.width, s.height), from, to) })
+    if s.file is .Some(node) {
+        let (drawing, w, h) = p.svg_drawing(s.image, s.width, s.height, node)
+        let (kx, ky) = (w / s.width, h / s.height)
+        let _ = p.canvases.with(i, { mut x => x.file(drawing, (w, h), [from[0] * kx, from[1] * ky, from[2] * kx, from[3] * ky], to) })
+    } else { let _ = p.canvases.with(i, { mut x => x.image(s.image, (s.width, s.height), from, to) }) }
     if p.canvases.keep_words && s.canvas != .Some(i) {
         // A picture hides what is below. Most canvases that are drawn on others are layers one can see through.
         let words: Vec<nt.canvas.Words> = match s.canvas { .Some(k) => p.canvases.with(k, { mut x => x.words.clone() }) ?? [], .None => [] }
@@ -1077,7 +1110,7 @@ priv fn speak_as(mut p: nt.page.Page, node: nt.base.NodeId, lang: Option<str>, r
 }
 
 /// `ImageBitmap`, and what has no canvas behind it.
-priv fn bitmap_call(mut p: nt.page.Page, c: Call, args: [Arg]) needs { Js, nt.paint.Raster } {
+priv fn bitmap_call(mut p: nt.page.Page, c: Call, args: [Arg]) needs { Js, nt.paint.Raster, nt.text.Shaper } {
     match c.op {
         NEW_OFFSCREEN => {
             let .Some(width) = exact_side(num(args, 0)) else { return }
@@ -1151,7 +1184,7 @@ priv fn ret_context(mut p: nt.page.Page, c: Call, node: nt.base.NodeId, kind: vi
     }
 }
 
-priv fn element_canvas_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) needs { Js, nt.paint.Raster } {
+priv fn element_canvas_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) needs { Js, nt.paint.Raster, nt.text.Shaper } {
     if !(c.op & ~SETS is GET_CONTEXT | CANVAS_WIDTH | CANVAS_HEIGHT | TO_DATA_URL | ENCODE_CANVAS | TAKE_BITMAP | GIVE_CONTROL) {
         return bitmap_call(mut p, c, args)
     }
