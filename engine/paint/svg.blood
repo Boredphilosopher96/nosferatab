@@ -11,18 +11,28 @@ priv const MAX_SVG_ELEMENTS: u64 = 200_000
 priv const MAX_SVG_DEPTH: u32 = 200
 
 /// The drawing of one `svg` with a box.
-priv struct SvgDrawing { fragment: u32, list: List }
+priv struct SvgDrawing { fragment: u32, list: List, gaps: Vec<SvgGap> }
+
+/// Where in the list the content of a `foreignObject` belongs.
+@derive(Copy)
+priv struct SvgGap { at: u64, fragment: u32 }
 
 /// The page, as drawing reads it.
-priv struct SvgPage {
+pub struct SvgPage {
     doc: view nt.dom.Doc
     names: view nt.base.Atoms
     states: view nt.css.States
     view: nt.base.Size
+    /// Missing inside an SVG file, where nothing loads.
+    images: Option<view nt.image.Images>
+}
+
+pub fn SvgPage.new(doc: view nt.dom.Doc, names: view nt.base.Atoms, states: view nt.css.States, size: nt.base.Size, images: view nt.image.Images) -> SvgPage {
+    SvgPage { doc, names, states, view: size, images: .Some(images) }
 }
 
 /// What changes on the way through the elements.
-priv struct SvgWork {
+pub struct SvgWork {
     list: List
     /// By name. Filled when the first reference turns up.
     ids: std.Map<u32, nt.base.NodeId>
@@ -36,23 +46,71 @@ priv struct SvgWork {
     /// The originals that are being copied, outermost first.
     targets: Vec<nt.base.NodeId>
     left: u64
+    /// How many patterns are being drawn, one in the other.
+    tiles: u32
+    /// What `context-fill` and `context-stroke` mean inside a marker.
+    around: [Option<ColorF>; 2]
+    /// Only adds up `bounds`, in the coordinates of the container at hand, and draws nothing.
+    measuring: bool
+    /// Whether strokes count too.
+    stroked: bool
+    bounds: Option<nt.svg.Bounds>
+    /// The view box of the next root, if it has none itself. It fills the whole of its box.
+    stand_in: Option<nt.svg.ViewBox>
+    /// While measuring, the box of every element that isn't a copy.
+    boxes: Vec<SvgBox>
+    keeps_boxes: bool
+    /// Draws nothing and looks for what is at a point, in the coordinates of the root's border box.
+    seeks: Option<(f32, f32)>
+    /// What is there, back to front.
+    hits: Vec<nt.base.NodeId>
+    /// The one element that a script asks about, which counts even where it isn't drawn.
+    asked: nt.base.NodeId
+    /// The letters of `asked`, and how long it is.
+    letters: Vec<SvgLetter>
+    length: f32
+    /// The files that `image` elements show, while drawing.
+    files: Option<SvgFiles>
+    /// The fragments of `foreignObject` elements by node, while drawing.
+    foreign: std.Map<u32, u32>
+    gaps: Vec<SvgGap>
+}
+
+/// The box that scripts see around an element, or a text node, inside an `svg`.
+@derive(Copy)
+pub struct SvgBox {
+    pub node: nt.base.NodeId
+    /// What `getBBox` says: fills only, without the element's own transform.
+    pub own: nt.svg.Bounds
+    /// From there to the border box of the outermost `svg`.
+    pub to_root: nt.svg.Affine
+    /// The fragment of that `svg`.
+    pub root: u32
+}
+
+pub fn SvgWork.new() -> SvgWork {
+    SvgWork {
+        list: List.new(), ids: std.Map.new(), has_ids: false, unseen: std.Map.new(), copies: [], next_copy: 0, in_copy: false, targets: [], left: MAX_SVG_ELEMENTS
+        around: [.None, .None], tiles: 0, measuring: false, stroked: false, bounds: .None, stand_in: .None, boxes: [], keeps_boxes: false, seeks: .None, hits: []
+        asked: nt.base.NodeId.none(), letters: [], length: 0.0, files: .None, foreign: std.Map.new(), gaps: []
+    }
 }
 
 /// Where an element is drawn: what percentages refer to, and the way to the border box of the `svg`.
 @derive(Copy)
-priv struct SvgSpace { w: f32, h: f32, to_box: nt.svg.Affine, depth: u32 }
+pub struct SvgSpace { w: f32, h: f32, to_box: nt.svg.Affine, depth: u32 }
 
 /// SVGViewportResolver::ResolveLength for lengths that are neither across nor down.
-priv fn SvgSpace.diagonal(s: SvgSpace) -> f32 { std.f32.sqrt((s.w * s.w + s.h * s.h) / 2.0) }
+pub fn SvgSpace.diagonal(s: SvgSpace) -> f32 { std.f32.sqrt((s.w * s.w + s.h * s.h) / 2.0) }
 
 /// Draws every `svg` of the page that has a box.
 priv fn draw_svgs(
-    page: SvgPage, mut styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, mut ledger: nt.base.Ledger
+    page: SvgPage, mut styles: nt.style.Styles, mut files: SvgFiles, tree: nt.layout.Tree, p: Plan, mut ledger: nt.base.Ledger
 ) -> Vec<SvgDrawing> needs { nt.text.Shaper } {
     let out: Vec<SvgDrawing> = []
-    let w = SvgWork {
-        list: List.new(), ids: std.Map.new(), has_ids: false, unseen: std.Map.new(), copies: [], next_copy: 0, in_copy: false, targets: [], left: MAX_SVG_ELEMENTS
-    }
+    let w = SvgWork.new()
+    w.files = .Some(std.mem.replace(mut files, SvgFiles.new(files.key)))
+    for f in tree.foreign { let _ = w.foreign.insert(tree.fragments[f.fragment.to_u64()].node.raw, f.fragment) }
     for i in 0..tree.fragments.len() {
         let f = tree.fragments[i]
         if f.kind != .Image || f.node.is_none() || f.pseudo != .None { continue }
@@ -60,10 +118,57 @@ priv fn draw_svgs(
         if n.name != nt.base.names.SVG || n.ns != .Svg { continue }
         draw_root(page, mut styles, mut w, mut ledger, f.node, f.style, rect_at(p.places[i], f.rect), f.edges)
         let list = std.mem.replace(mut w.list, List.new())
-        out.push(SvgDrawing { fragment: i.to_u32(), list: move list })
+        out.push(SvgDrawing { fragment: i.to_u32(), list: move list, gaps: std.mem.take(mut w.gaps) })
     }
+    if std.mem.take(mut w.files) is .Some(own) { files = move own }
     if w.left == 0 { ledger.note(.Paint, .Visual, "svg.too-many", nt.dom.ROOT) }
     out
+}
+
+/// The boxes of everything inside the `svg` elements of a page.
+pub fn svg_boxes(page: SvgPage, mut styles: nt.style.Styles, tree: nt.layout.Tree) -> Vec<SvgBox> needs { nt.text.Shaper } {
+    let out: Vec<SvgBox> = []
+    let w = SvgWork.new()
+    w.measuring = true
+    w.keeps_boxes = true
+    // Drawing has reported what is missing.
+    let quiet = nt.base.Ledger.new()
+    for i in 0..tree.fragments.len() {
+        let f = tree.fragments[i]
+        if f.kind != .Image || f.node.is_none() || f.pseudo != .None { continue }
+        let n = page.doc.node(f.node)
+        if n.name != nt.base.names.SVG || n.ns != .Svg { continue }
+        w.bounds = .None
+        draw_root(page, mut styles, mut w, mut quiet, f.node, f.style, f.rect, f.edges)
+        w.list.clear()
+        for b in std.mem.take(mut w.boxes) { out.push(SvgBox { root: i.to_u32(), ..b }) }
+    }
+    out
+}
+
+/// The elements at a point of the `svg` that fragment `i` shows, front to back, without the `svg` itself.
+/// The point counts from the corner of the border box. After Blink's `HitTestShape`.
+pub fn svg_elements_at(page: SvgPage, mut styles: nt.style.Styles, tree: nt.layout.Tree, i: u64, x: f64, y: f64) -> Vec<nt.base.NodeId> needs { nt.text.Shaper } {
+    let w = SvgWork.new()
+    w.seeks = .Some((x.to_f32(), y.to_f32()))
+    let quiet = nt.base.Ledger.new()
+    let f = tree.fragments[i]
+    draw_root(page, mut styles, mut w, mut quiet, f.node, f.style, f.rect, f.edges)
+    w.hits.reverse()
+    w.hits
+}
+
+/// The point that is looked for, where `to_box` leads from.
+pub fn SvgWork.sought(w: SvgWork, to_box: nt.svg.Affine) -> Option<(f64, f64)> {
+    let (x, y) = w.seeks?
+    let (u, v) = to_box.inverse()?.map(x, y)
+    .Some((u.to_f64(), v.to_f64()))
+}
+
+/// Notes the box of an element. Copies have none that a script could ask for.
+pub fn SvgWork.keep_box(mut w: SvgWork, node: nt.base.NodeId, own: Option<nt.svg.Bounds>, to_root: nt.svg.Affine) {
+    if w.in_copy || !w.keeps_boxes { return }
+    w.boxes.push(SvgBox { node, own: own ?? nt.svg.Bounds { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 }, to_root, root: 0 })
 }
 
 /// LayoutSVGRoot::BuildLocalToBorderBoxTransform. The border box moves to whole px and keeps its size.
@@ -74,17 +179,11 @@ priv fn draw_root(
     let snapped = RectF.from_px(at.pixel_snapped())
     let width = at.w.to_f64()
     let height = at.h.to_f64()
-    if snapped.w <= 0.0 || snapped.h <= 0.0 { return }
-    let g = styles.border_of(id)
-    let s = styles.surround_of(id)
-    let base = at.w
-    let zero = nt.base.Lu.zero()
-    let pad = [s.padding.top, s.padding.right, s.padding.bottom, s.padding.left]
-    let inset: [f64; 4] = [g.top.width.to_f64(), g.right.width.to_f64(), g.bottom.width.to_f64(), g.left.width.to_f64()]
-    for i in 0..4 { inset[i] = if edges.to_u32() >> i.to_u32() & 1 != 0 { inset[i] + (styles.resolve(pad[i], base) ?? zero).to_f64() } else { 0.0 } }
+    if !w.measuring && (snapped.w <= 0.0 || snapped.h <= 0.0) { return }
+    let inset = svg_insets(styles, id, at.w, edges)
     let inner_w = width - inset[1] - inset[3]
     let inner_h = height - inset[0] - inset[2]
-    if inner_w <= 0.0 || inner_h <= 0.0 { return }
+    if !w.measuring && (inner_w <= 0.0 || inner_h <= 0.0) { return }
     // What is inside has its lengths without the zoom.
     let zoom = styles.zoom_of(id).to_f64()
     let to_box = nt.svg.Affine.moving(inset[3], inset[0]).then(nt.svg.Affine.scaling(zoom, zoom))
@@ -113,21 +212,31 @@ priv fn draw_view(
     let inside = space
     let fit = nt.svg.IDENTITY
     if nt.svg.parse_view_box(page.doc.attr(node, nt.base.names.VIEW_BOX) ?? "") is .Some(b) {
-        // A view box without an area turns off drawing.
-        if b.w <= 0.0 || b.h <= 0.0 { return }
-        fit = nt.svg.parse_aspect_ratio(page.doc.attr(node, nt.base.names.PRESERVE_ASPECT_RATIO) ?? "").fit(b, space.w, space.h)
+        // A view box without an area turns off drawing, but the elements still have boxes.
+        if b.w > 0.0 && b.h > 0.0 {
+            fit = nt.svg.parse_aspect_ratio(page.doc.attr(node, nt.base.names.PRESERVE_ASPECT_RATIO) ?? "").fit(b, space.w, space.h)
+            inside.w = b.w
+            inside.h = b.h
+        } else if !w.measuring { return }
+    } else if std.mem.replace(mut w.stand_in, Option<nt.svg.ViewBox>.None) is .Some(b) {
+        fit = nt.svg.Affine.scaling((space.w / b.w).to_f64(), (space.h / b.h).to_f64())
         inside.w = b.w
         inside.h = b.h
     }
     inside.to_box = space.to_box.then(fit)
     let m = step.then(fit)
-    if !m.is_invertible() { return }
+    if !m.is_invertible() && !w.measuring { return }
     let moves = m != nt.svg.IDENTITY
     if moves {
         w.list.save()
         w.list.transform(matrix_from(m))
     }
+    let before = std.mem.replace(mut w.bounds, Option<nt.svg.Bounds>.None)
     draw_children(page, mut styles, mut w, mut ledger, node, inside)
+    // An `svg` measures what is in it by its own view box.
+    if page.doc.node(node).name == nt.base.names.SVG { w.keep_box(node, w.bounds, inside.to_box) }
+    let held = std.mem.replace(mut w.bounds, before)
+    if held is .Some(b) { w.reach(b, m) }
     if moves { w.list.restore() }
 }
 
@@ -146,8 +255,11 @@ priv fn draw_children(
 }
 
 /// The style of an element, or of its copy.
-priv fn SvgWork.style_of(mut w: SvgWork, styles: nt.style.Styles, node: nt.base.NodeId) -> nt.base.StyleId {
-    if !w.in_copy { return styles.of(node) }
+pub fn SvgWork.style_of(mut w: SvgWork, styles: nt.style.Styles, node: nt.base.NodeId) -> nt.base.StyleId {
+    if !w.in_copy {
+        let id = styles.of(node)
+        return if id == nt.style.HIDDEN { w.unseen.get(node.raw) ?? id } else { id }
+    }
     let i = w.next_copy
     while i < w.copies.len() {
         if w.copies[i].node == node {
@@ -160,7 +272,7 @@ priv fn SvgWork.style_of(mut w: SvgWork, styles: nt.style.Styles, node: nt.base.
 }
 
 @derive(Copy, Eq)
-priv enum SvgKind { Group, Shape, View, Use, Switch, Gap, Nothing }
+priv enum SvgKind { Group, Shape, Text, Image, View, Use, Switch, Foreign, Nothing }
 
 priv fn kind_of(tag: nt.base.Atom) -> SvgKind {
     if tag == nt.base.names.G || tag == nt.base.names.A { return .Group }
@@ -169,7 +281,9 @@ priv fn kind_of(tag: nt.base.Atom) -> SvgKind {
     if tag == nt.base.names.SVG { return .View }
     if tag == nt.base.names.USE { return .Use }
     if tag == nt.base.names.SWITCH { return .Switch }
-    if tag == nt.base.names.TEXT || tag == nt.base.names.IMAGE || tag == nt.base.names.FOREIGN_OBJECT { return .Gap }
+    if tag == nt.base.names.TEXT { return .Text }
+    if tag == nt.base.names.IMAGE { return .Image }
+    if tag == nt.base.names.FOREIGN_OBJECT { return .Foreign }
     .Nothing
 }
 
@@ -178,32 +292,81 @@ priv fn draw_element(
 ) needs { nt.text.Shaper } {
     let tag = page.doc.node(node).name
     let kind = kind_of(tag)
+    let asked = node == w.asked
+    if kind == .Nothing && asked { kind = .Group }
     if kind == .Nothing || w.left == 0 { return }
     w.left -= 1
     let id = w.style_of(styles, node)
-    if styles.box_of(id).display == .None { return }
-    if kind == .Gap {
-        ledger.note(.Paint, .Visual, if tag == nt.base.names.TEXT { "svg.text" } else if tag == nt.base.names.IMAGE { "svg.image" } else { "svg.foreignObject" }, node)
-        return
-    }
+    if styles.box_of(id).display == .None && !asked { return }
     if outer.depth == MAX_SVG_DEPTH {
         ledger.note(.Paint, .Visual, "svg.depth", node)
         return
     }
     let space = SvgSpace { depth: outer.depth + 1, ..outer }
     let shape = nt.svg.Path.new()
-    if kind == .Shape && !shape_of(page, styles, node, tag, id, space, mut shape) { return }
+    let hits = w.hits.len()
+    if kind == .Shape && !shape_of(page, styles, node, tag, id, space, mut shape) && !w.measuring { return }
+    if kind == .Image && !image_box(page, styles, node, id, space, mut shape) && !w.measuring { return }
+    if kind == .Foreign { shape.rect(geometry(styles, id, nt.css.prop.X, space.w) ?? 0.0, geometry(styles, id, nt.css.prop.Y, space.h) ?? 0.0, extent(styles, id, true, space.w), extent(styles, id, false, space.h)) }
     let saved = false
+    let moved = nt.svg.IDENTITY
     if own_transform(styles, id, space, shape, mut ledger, node) is .Some(m) {
-        if !m.is_invertible() { return }
+        if !m.is_invertible() && !w.measuring { return }
+        moved = m
         w.list.save()
         w.list.transform(matrix_from(m))
         saved = true
         space.to_box = space.to_box.then(m)
     }
+    let text: Option<SvgText> = .None
+    if kind == .Text {
+        let t = lay_text(page, mut styles, mut w, mut ledger, node, id, space)
+        if t.bounds is .Some(b) { shape.rect(b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0) }
+        text = .Some(t)
+    }
+    if w.measuring {
+        let before = std.mem.replace(mut w.bounds, Option<nt.svg.Bounds>.None)
+        if kind is .Shape | .Text | .Image | .Foreign {
+            let b = shape.bounds()
+            if b is .Some(x) && w.stroked && kind is .Shape | .Text { b = .Some(with_stroke(styles, id, space, x)) }
+            w.bounds = b
+            if b.is_none() && kind == .Shape { w.keep_box(node, empty_box(styles, id, tag, space), space.to_box) } else { w.keep_box(node, b, space.to_box) }
+        } else { draw_inside(page, mut styles, mut w, mut ledger, node, kind, id, space) }
+        let own = std.mem.replace(mut w.bounds, before)
+        if !(kind is .Shape | .Text | .Image | .Foreign | .View) { w.keep_box(node, own, space.to_box) }
+        if own is .Some(b) { w.reach(b, moved) }
+        if saved { w.list.restore() }
+        return
+    }
+    if w.seeks.is_some() {
+        seek(page, mut styles, mut w, mut ledger, node, kind, id, space, shape)
+        // Copies answer for the `use` that made them.
+        if kind == .Use && !w.in_copy && w.hits.len() > hits {
+            w.hits.truncate(hits)
+            w.hits.push(node)
+        }
+        if saved { w.list.restore() }
+        return
+    }
     let clip: Option<str> = .None
+    let cut: Option<nt.css.Value> = .None
     if rare_value(styles, id, nt.css.prop.CLIP_PATH) is .Some(v) {
-        if v is .Url(url) { clip = .Some(url.clone()) } else { ledger.note(.Paint, .Visual, "svg.clip-path", node) }
+        if v is .Url(url) { clip = .Some(url.clone()) } else if !v.is_kw(nt.css.kw.NONE) { cut = .Some(v.to_owned()) }
+    }
+    let mask = mask_for(page, styles, id, mut w, mut ledger, node)
+    if mask is .By(m) && w.is_inside(m) { mask = .Nothing }
+    let filtered = rare_value(styles, id, nt.css.prop.FILTER).is_some()
+    if !(kind is .Shape | .Text | .Image | .Foreign) && (filtered || clip.is_some() || cut.is_some() || mask != .Nothing) {
+        if bounds_within(page, mut styles, mut w, mut ledger, node, kind, id, space, false) is .Some(b) { shape.rect(b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0) }
+    }
+    if cut is .Some(v) && shape.bounds() is .Some(fill) {
+        let whole = fill
+        if kind == .Shape || kind == .Text { whole = with_stroke(styles, id, space, fill) }
+        else if !(kind is .Image | .Foreign) && bounds_within(page, mut styles, mut w, mut ledger, node, kind, id, space, true) is .Some(b) { whole = b }
+        if !saved { w.list.save() }
+        saved = true
+        let rough = has_stroke(styles, id) && kind != .Group && !is_plain(tag)
+        if !clip_to_shape(mut w.list, v, space, fill, whole) || rough { ledger.note(.Paint, .Visual, "svg.clip-path", node) }
     }
     if clip is .Some(url) {
         if clip_of(page, mut styles, mut w, mut ledger, url, shape, space, node) is .Some((path, rule)) {
@@ -212,18 +375,161 @@ priv fn draw_element(
             w.list.clip_shape(path, CLIP_ANTIALIAS | rule)
         }
     }
-    for (prop, name) in [(nt.css.prop.MASK_IMAGE, "svg.mask"), (nt.css.prop.FILTER, "svg.filter")] {
-        if rare_value(styles, id, prop).is_some() { ledger.note(.Paint, .Visual, name, node) }
+    let filter = if filtered { svg_filter_of(page, mut styles, mut w, mut ledger, id, node, space, shape.bounds()) } else { SvgFilter.Nothing }
+    let filters = false
+    if filter is .Nodes(_) || filter is .Functions { filters = true }
+    if filter is .Hides {
+        if saved { w.list.restore() }
+        return
     }
     let opacity = std.num.min(std.num.max(styles.paint_of(id).opacity, 0.0), 1.0)
     let blend = if rare_value(styles, id, nt.css.prop.MIX_BLEND_MODE) is .Some(.Kw(k)) { blend_number(k.raw) } else { BLEND_NORMAL }
-    let fill = if kind == .Shape { fill_of_shape(page, styles, id, node, mut w, mut ledger) } else { Option<ColorF>.None }
-    let line = if kind == .Shape { line_of_shape(page, styles, id, node, space, shape, mut w, mut ledger) } else { Option<SvgLine>.None }
+    let fill = if kind == .Shape { fill_of_shape(page, mut styles, id, node, space, shape, mut w, mut ledger) } else { Option<SvgInk>.None }
+    let line = if kind == .Shape { line_of_shape(page, mut styles, id, node, space, shape, mut w, mut ledger) } else { Option<SvgLine>.None }
     // One operation needs no layer, as cc folds them.
-    let folds = blend == BLEND_NORMAL && kind == .Shape && !(fill.is_some() && line.is_some())
-    let layered = blend != BLEND_NORMAL || opacity < 1.0 && !folds
-    if layered { w.list.layer(opacity, blend, RectF { x: -FAR, y: -FAR, w: 2.0 * FAR, h: 2.0 * FAR }) }
+    let single = if text is .Some(t) { t.runs() == 1 && !has_stroke(styles, id) } else { kind == .Image || kind == .Shape && !(fill.is_some() && line.is_some()) }
+    let marked = !is_plain(tag) && has_markers(styles, id)
+    let folds = blend == BLEND_NORMAL && single && mask == .Nothing && !marked && !filters
+    let layered = blend != BLEND_NORMAL || mask != .Nothing || opacity < 1.0 && !folds
+    if layered { w.list.layer(opacity, blend, EVERYTHING) }
+    // Moved pictures show how much was kept: their edges are soft at a part of a px. What can reach further
+    // than its own lines keeps all.
+    let kept = EVERYTHING
+    if filters && kind == .Shape && !marked && shape.bounds() is .Some(b) {
+        let o = with_stroke(styles, id, space, b)
+        kept = RectF { x: o.x0, y: o.y0, w: o.x1 - o.x0, h: o.y1 - o.y0 }
+    }
+    match filter {
+        .Nodes(words) => w.list.graph_layer(kept, words)
+        .Functions => w.list.filter_layer(kept, filters_of(styles, id))
+        _ => {}
+    }
     let alpha = if layered { 1.0 } else { opacity }
+    match kind {
+        .Text => if text is .Some(t) { draw_text(page, mut styles, mut w, mut ledger, node, space, t, shape, alpha) }
+        .Image => if alpha > 0.0 && styles.text_of(id).visibility == .Visible { draw_image(page, styles, mut w, mut ledger, node, id, shape, alpha) }
+        .Shape => if alpha > 0.0 && styles.text_of(id).visibility == .Visible {
+            let sharp = if styles.rare_inherited_of(id).get(nt.css.prop.SHAPE_RENDERING) is .Some(v)
+                && (v.is_kw(nt.css.kw.CRISPEDGES) || v.is_kw(nt.css.kw.OPTIMIZESPEED)) { SHAPE_SHARP } else { 0 }
+            for part in paint_order(styles, id) {
+                if part == nt.css.kw.FILL && fill is .Some(c) {
+                    let rule = if inherited_kw(styles, id, nt.css.prop.FILL_RULE) == nt.css.kw.EVENODD { SHAPE_EVEN_ODD } else { 0 }
+                    w.list.shape(shape, c, Inking { alpha }, sharp | rule, .None)
+                }
+                if part == nt.css.kw.STROKE && line is .Some(k) {
+                    draw_line(mut w.list, styles, id, shape, k, alpha, sharp, space)
+                }
+                if part == nt.css.kw.MARKERS && marked {
+                    let around: [Option<ColorF>; 2] = [if fill is .Some(c) { .Some(c.color) } else { .None }, if line is .Some(k) { .Some(k.ink.color) } else { .None }]
+                    draw_markers(page, mut styles, mut w, mut ledger, node, id, space, shape, around)
+                }
+            }
+        }
+        .Foreign => {
+            if !w.in_copy && w.foreign.lookup(node.raw) is .Some(f) { w.gaps.push(SvgGap { at: w.list.view_of().len(), fragment: f }) }
+            else if page.images.is_none() || !w.in_copy { ledger.note(.Paint, .Visual, "svg.foreignObject", node) }
+        }
+        _ => draw_inside(page, mut styles, mut w, mut ledger, node, kind, id, space)
+    }
+    if filters { w.list.restore() }
+    if mask is .By(m) { draw_mask(page, mut styles, mut w, mut ledger, m, space, shape.bounds()) }
+    if layered { w.list.restore() }
+    if saved { w.list.restore() }
+}
+
+/// Looks for the point in one element. What it holds comes after it.
+priv fn seek(
+    page: SvgPage, mut styles: nt.style.Styles, mut w: SvgWork, mut ledger: nt.base.Ledger, node: nt.base.NodeId, kind: SvgKind, id: nt.base.StyleId, space: SvgSpace
+    shape: nt.svg.Path
+) needs { nt.text.Shaper } {
+    let .Some((x, y)) = w.sought(space.to_box) else { return }
+    let m = space.to_box
+    let scale = std.f64.sqrt((m.a * m.a + m.b * m.b + m.c * m.c + m.d * m.d) / 2.0)
+    let clip: Option<str> = if rare_value(styles, id, nt.css.prop.CLIP_PATH) is .Some(.Url(url)) { .Some(url.clone()) } else { .None }
+    if clip is .Some(url) {
+        let whole = nt.svg.Path.new()
+        whole.add(shape, nt.svg.IDENTITY)
+        if !(kind is .Shape | .Text | .Image | .Foreign) {
+            if bounds_within(page, mut styles, mut w, mut ledger, node, kind, id, space, false) is .Some(b) { whole.rect(b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0) }
+        }
+        if clip_of(page, mut styles, mut w, mut ledger, url, whole, space, node) is .Some((path, rule)) && !path.covers(x, y, rule != 0, scale) { return }
+    }
+    // The text has looked at its letters.
+    if kind == .Text { return }
+    if !(kind is .Shape | .Image | .Foreign) { return draw_inside(page, mut styles, mut w, mut ledger, node, kind, id, space) }
+    if kind == .Foreign {
+        // The page looks at what it holds, which can reach out of it.
+        let spills = styles.box_of(id).overflow_x == .Visible || styles.box_of(id).overflow_y == .Visible
+        if spills { w.hits.push(node) } else if shape.bounds() is .Some(b) && x >= b.x0.to_f64() && x <= b.x1.to_f64() && y >= b.y0.to_f64() && y <= b.y1.to_f64() { w.hits.push(node) }
+        return
+    }
+    let want = pointer_of(styles, id)
+    if kind == .Image {
+        // An image counts as filled, edges included.
+        let plain = styles.rare_inherited_of(id).get(nt.css.prop.POINTER_EVENTS).is_none() && styles.text_of(id).visibility == .Visible
+        if (want.fill || plain) && shape.bounds() is .Some(b) && x >= b.x0.to_f64() && x <= b.x1.to_f64() && y >= b.y0.to_f64() && y <= b.y1.to_f64() { w.hits.push(node) }
+        return
+    }
+    if !want.fill && !want.line && !want.box { return }
+    let even_odd = inherited_kw(styles, id, nt.css.prop.FILL_RULE) == nt.css.kw.EVENODD
+    let hit = want.fill && shape.covers(x, y, even_odd, scale)
+    if !hit && want.line {
+        // A line without a color is as wide as one with a color.
+        let line = line_from(pen_of(page, styles, id, node, space, shape))
+        hit = line.width > 0.0 && shape.line_covers(x, y, line, scale)
+    }
+    if !hit && want.box && shape.bounds() is .Some(b) { hit = x >= b.x0.to_f64() && x <= b.x1.to_f64() && y >= b.y0.to_f64() && y <= b.y1.to_f64() }
+    if hit { w.hits.push(node) }
+}
+
+priv fn line_from(pen: Pen) -> nt.svg.Line {
+    nt.svg.Line {
+        width: pen.width.to_f64(), cap: pen.cap, join: pen.join, miter: pen.miter.to_f64(), offset: pen.offset.to_f64(), dashes: [d.to_f64() for d in pen.dashes]
+    }
+}
+
+/// Which parts of a shape take part in finding what is under the mouse, after Blink's PointerEventsHitRules.
+@derive(Copy, Eq)
+priv struct Pointer { fill: bool, line: bool, box: bool }
+
+priv fn pointer_of(styles: nt.style.Styles, id: nt.base.StyleId) -> Pointer {
+    let filled = if styles.rare_inherited_of(id).get(nt.css.prop.FILL) is .Some(v) { !v.is_kw(nt.css.kw.NONE) } else { true }
+    let lined = has_stroke(styles, id)
+    let seen = styles.text_of(id).visibility == .Visible
+    let out = Pointer { fill: seen && filled, line: seen && lined, box: false }
+    let .Some(v) = styles.rare_inherited_of(id).get(nt.css.prop.POINTER_EVENTS) else { return out }
+    let k = match v { .Kw(k) => k.raw, _ => 0 }
+    match k {
+        nt.css.kw.NONE => Pointer { fill: false, line: false, box: false }
+        nt.css.kw.VISIBLE => Pointer { fill: seen, line: seen, box: false }
+        nt.css.kw.VISIBLEFILL => Pointer { fill: seen, line: false, box: false }
+        nt.css.kw.VISIBLESTROKE => Pointer { fill: false, line: seen, box: false }
+        nt.css.kw.PAINTED => Pointer { fill: filled, line: lined, box: false }
+        nt.css.kw.FILL => Pointer { fill: true, line: false, box: false }
+        nt.css.kw.STROKE => Pointer { fill: false, line: true, box: false }
+        nt.css.kw.ALL => Pointer { fill: true, line: true, box: false }
+        nt.css.kw.BOUNDING_BOX => Pointer { fill: false, line: false, box: true }
+        _ => out
+    }
+}
+
+/// Where a shape without an area is. Containers don't count it.
+priv fn empty_box(styles: nt.style.Styles, id: nt.base.StyleId, tag: nt.base.Atom, space: SvgSpace) -> Option<nt.svg.Bounds> {
+    if tag == nt.base.names.RECT {
+        let x = geometry(styles, id, nt.css.prop.X, space.w) ?? 0.0
+        let y = geometry(styles, id, nt.css.prop.Y, space.h) ?? 0.0
+        return .Some(nt.svg.Bounds { x0: x, y0: y, x1: x + maxf(extent(styles, id, true, space.w), 0.0), y1: y + maxf(extent(styles, id, false, space.h), 0.0) })
+    }
+    if tag != nt.base.names.CIRCLE && tag != nt.base.names.ELLIPSE { return .None }
+    let e = ellipse_of(styles, id, tag, space)
+    let (rx, ry) = (maxf(e.rx, 0.0), maxf(e.ry, 0.0))
+    .Some(nt.svg.Bounds { x0: e.cx - rx, y0: e.cy - ry, x1: e.cx + rx, y1: e.cy + ry })
+}
+
+/// Draws the elements in a container.
+priv fn draw_inside(
+    page: SvgPage, mut styles: nt.style.Styles, mut w: SvgWork, mut ledger: nt.base.Ledger, node: nt.base.NodeId, kind: SvgKind, id: nt.base.StyleId, space: SvgSpace
+) needs { nt.text.Shaper } {
     match kind {
         .Group => draw_children(page, mut styles, mut w, mut ledger, node, space)
         .Switch => {
@@ -234,22 +540,17 @@ priv fn draw_element(
         }
         .View => draw_inner(page, mut styles, mut w, mut ledger, node, nt.base.NodeId.none(), id, space)
         .Use => draw_use(page, mut styles, mut w, mut ledger, node, id, space)
-        _ => if alpha > 0.0 && styles.text_of(id).visibility == .Visible {
-            let sharp = if styles.rare_inherited_of(id).get(nt.css.prop.SHAPE_RENDERING) is .Some(v)
-                && (v.is_kw(nt.css.kw.CRISPEDGES) || v.is_kw(nt.css.kw.OPTIMIZESPEED)) { SHAPE_SHARP } else { 0 }
-            for part in paint_order(styles, id) {
-                if part == nt.css.kw.FILL && fill is .Some(c) {
-                    let rule = if inherited_kw(styles, id, nt.css.prop.FILL_RULE) == nt.css.kw.EVENODD { SHAPE_EVEN_ODD } else { 0 }
-                    w.list.shape(shape, ColorF { a: c.a * alpha, ..c }, sharp | rule, .None)
-                }
-                if part == nt.css.kw.STROKE && line is .Some(k) {
-                    draw_line(mut w.list, styles, id, shape, k, alpha, sharp, space)
-                }
-            }
-        }
+        _ => {}
     }
-    if layered { w.list.restore() }
-    if saved { w.list.restore() }
+}
+
+/// Shapes that have no markers.
+priv fn is_plain(tag: nt.base.Atom) -> bool { tag == nt.base.names.RECT || tag == nt.base.names.CIRCLE || tag == nt.base.names.ELLIPSE }
+
+priv fn has_markers(styles: nt.style.Styles, id: nt.base.StyleId) -> bool {
+    let g = styles.rare_inherited_of(id)
+    for p in [nt.css.prop.MARKER_START, nt.css.prop.MARKER_MID, nt.css.prop.MARKER_END] { if g.get(p) is .Some(.Url(_)) { return true } }
+    false
 }
 
 /// SVGElement::CalculateTransform: the `transform` property and its like about their origin. The box they
@@ -258,7 +559,7 @@ priv fn own_transform(
     styles: nt.style.Styles, id: nt.base.StyleId, space: SvgSpace, shape: nt.svg.Path, mut ledger: nt.base.Ledger, node: nt.base.NodeId
 ) -> Option<nt.svg.Affine> {
     let (x, y, w, h) = (0.0f32, 0.0f32, space.w, space.h)
-    if rare_value(styles, id, nt.css.prop.TRANSFORM_BOX) is .Some(v) && !v.is_kw(nt.css.kw.VIEW_BOX) && !v.is_kw(nt.css.kw.BORDER_BOX) {
+    if is_about_shape(styles, id) {
         if shape.bounds() is .Some(b) {
             x = b.x0
             y = b.y0
@@ -270,6 +571,45 @@ priv fn own_transform(
     let (ox, oy, oz) = position_in(styles, id, nt.css.prop.TRANSFORM_ORIGIN, w, h)
     let m = flat(nt.style.about(own, x.to_f64() + ox, y.to_f64() + oy, oz)).m
     .Some(nt.svg.Affine { a: m[0], b: m[3], c: m[1], d: m[4], e: m[2], f: m[5] })
+}
+
+/// Whether transforms refer to the element's own shape instead of the view.
+pub fn is_about_shape(styles: nt.style.Styles, id: nt.base.StyleId) -> bool {
+    if rare_value(styles, id, nt.css.prop.TRANSFORM_BOX) is .Some(v) { !v.is_kw(nt.css.kw.VIEW_BOX) && !v.is_kw(nt.css.kw.BORDER_BOX) } else { false }
+}
+
+/// The size of the view that an element inside an `svg` is in: what percentages refer to.
+pub fn svg_view_size(page: SvgPage, styles: nt.style.Styles, node: nt.base.NodeId, tree: nt.layout.Tree) -> (f32, f32) {
+    let at = page.doc.node(node).parent
+    while !at.is_none() && page.doc.kind(at) == .Element && page.doc.node(at).ns == .Svg {
+        if page.doc.node(at).name == nt.base.names.SVG {
+            if nt.svg.parse_view_box(page.doc.attr(at, nt.base.names.VIEW_BOX) ?? "") is .Some(b) { return (b.w, b.h) }
+            let row = if at.at() < tree.by_node.len() { tree.by_node[at.at()].raw.to_u64() } else { 0 }
+            if row != 0 { return content_size(styles, tree.fragments[row]) }
+            let (w, h) = svg_view_size(page, styles, at, tree)
+            let id = styles.of(at)
+            return (attr_length(page, styles, id, at, nt.base.names.WIDTH, w) ?? w, attr_length(page, styles, id, at, nt.base.names.HEIGHT, h) ?? h)
+        }
+        at = page.doc.node(at).parent
+    }
+    (0.0, 0.0)
+}
+
+/// The size of an outermost `svg` inside its border and padding.
+priv fn content_size(styles: nt.style.Styles, f: nt.layout.Fragment) -> (f32, f32) {
+    let inset = svg_insets(styles, f.style, f.rect.w, f.edges)
+    ((f.rect.w.to_f64() - inset[1] - inset[3]).to_f32(), (f.rect.h.to_f64() - inset[0] - inset[2]).to_f32())
+}
+
+/// Border and padding of an outermost `svg`, clockwise from the top.
+priv fn svg_insets(styles: nt.style.Styles, id: nt.base.StyleId, base: nt.base.Lu, edges: u8) -> [f64; 4] {
+    let g = styles.border_of(id)
+    let s = styles.surround_of(id)
+    let zero = nt.base.Lu.zero()
+    let pad = [s.padding.top, s.padding.right, s.padding.bottom, s.padding.left]
+    let inset: [f64; 4] = [g.top.width.to_f64(), g.right.width.to_f64(), g.bottom.width.to_f64(), g.left.width.to_f64()]
+    for i in 0..4 { inset[i] = if edges.to_u32() >> i.to_u32() & 1 != 0 { inset[i] + (styles.resolve(pad[i], base) ?? zero).to_f64() } else { 0.0 } }
+    inset
 }
 
 /// A property such as `cx`. Percentages refer to `base`.
@@ -304,7 +644,7 @@ priv fn shape_of(
         if rare_value(styles, id, nt.css.prop.D) is .Some(.Func { args, .. }) {
             for a in args { if a is .Str(d) { let _whole = out.data(d) } }
         } else if page.doc.attr(node, nt.base.names.D) is .Some(d) { let _whole = out.data(d) }
-        return out.verbs.len() > 1
+        return out.verbs.len() > 1 || out.verbs.len() == 1 && has_markers(styles, id)
     }
     if tag == nt.base.names.RECT {
         let w = extent(styles, id, true, space.w)
@@ -320,21 +660,9 @@ priv fn shape_of(
         return true
     }
     if tag == nt.base.names.CIRCLE || tag == nt.base.names.ELLIPSE {
-        let cx = geometry(styles, id, nt.css.prop.CX, space.w) ?? 0.0
-        let cy = geometry(styles, id, nt.css.prop.CY, space.h) ?? 0.0
-        let rx = 0.0f32
-        let ry = 0.0f32
-        if tag == nt.base.names.CIRCLE {
-            rx = geometry(styles, id, nt.css.prop.R, space.diagonal()) ?? 0.0
-            ry = rx
-        } else {
-            let a = geometry(styles, id, nt.css.prop.RX, space.w)
-            let b = geometry(styles, id, nt.css.prop.RY, space.h)
-            rx = a ?? (b ?? 0.0)
-            ry = b ?? (a ?? 0.0)
-        }
-        if !(rx > 0.0 && ry > 0.0) { return false }
-        out.oval(cx - rx, cy - ry, rx * 2.0, ry * 2.0)
+        let e = ellipse_of(styles, id, tag, space)
+        if !(e.rx > 0.0 && e.ry > 0.0) { return false }
+        out.oval(e.cx - e.rx, e.cy - e.ry, e.rx * 2.0, e.ry * 2.0)
         return true
     }
     if tag == nt.base.names.LINE {
@@ -345,7 +673,26 @@ priv fn shape_of(
         return true
     }
     out.points(page.doc.attr(node, nt.base.names.POINTS) ?? "", tag == nt.base.names.POLYGON)
-    out.verbs.len() > 1
+    out.verbs.len() > 1 || out.verbs.len() == 1 && has_markers(styles, id)
+}
+
+priv struct Ellipse { cx: f32, cy: f32, rx: f32, ry: f32 }
+
+priv fn ellipse_of(styles: nt.style.Styles, id: nt.base.StyleId, tag: nt.base.Atom, space: SvgSpace) -> Ellipse {
+    let cx = geometry(styles, id, nt.css.prop.CX, space.w) ?? 0.0
+    let cy = geometry(styles, id, nt.css.prop.CY, space.h) ?? 0.0
+    let rx = 0.0f32
+    let ry = 0.0f32
+    if tag == nt.base.names.CIRCLE {
+        rx = geometry(styles, id, nt.css.prop.R, space.diagonal()) ?? 0.0
+        ry = rx
+    } else {
+        let a = geometry(styles, id, nt.css.prop.RX, space.w)
+        let b = geometry(styles, id, nt.css.prop.RY, space.h)
+        rx = a ?? (b ?? 0.0)
+        ry = b ?? (a ?? 0.0)
+    }
+    Ellipse { cx, cy, rx, ry }
 }
 
 priv fn inherited_kw(styles: nt.style.Styles, id: nt.base.StyleId, property: u16) -> u16 {
@@ -358,53 +705,81 @@ priv fn share(styles: nt.style.Styles, id: nt.base.StyleId, property: u16) -> f3
     } else { 1.0 }
 }
 
-/// `fill` or `stroke`: a color, or `None` for nothing to draw.
-priv fn ink_of(
-    page: SvgPage, styles: nt.style.Styles, id: nt.base.StyleId, v: nt.css.Value, node: nt.base.NodeId
-    mut w: SvgWork, mut ledger: nt.base.Ledger
-) -> Option<ColorF> {
-    if part(v, 0) is .Url(url) {
-        // A reference to nothing gives way to the color after it.
-        if w.find(page, url) is .Some(target) && is_server(page.doc.node(target).name) && styles.of(target) != nt.style.HIDDEN {
-            ledger.note(.Paint, .Visual, "svg.paint-server", node)
-        }
-        if part_count(v) < 2 { return .None }
-        return color_in(styles, id, part(v, 1))
-    }
-    if v.is_kw(nt.css.kw.NONE) { return .None }
-    let c = color_in(styles, id, v)
-    if c.is_none() { ledger.note(.Paint, .Visual, "svg.paint", node) }
-    c
+priv fn has_stroke(styles: nt.style.Styles, id: nt.base.StyleId) -> bool {
+    if styles.rare_inherited_of(id).get(nt.css.prop.STROKE) is .Some(v) { !v.is_kw(nt.css.kw.NONE) } else { false }
 }
 
-priv fn is_server(tag: nt.base.Atom) -> bool {
-    tag == nt.base.names.LINEAR_GRADIENT || tag == nt.base.names.RADIAL_GRADIENT || tag == nt.base.names.PATTERN
+/// What `fill` or `stroke` draws with. With a gradient only the alpha of the color counts.
+pub struct SvgInk { color: ColorF, gradient: Option<SvgGradient> = .None, pattern: Option<SvgPattern> = .None }
+
+/// `None` for nothing to draw.
+priv fn ink_of(
+    page: SvgPage, mut styles: nt.style.Styles, id: nt.base.StyleId, property: u16, node: nt.base.NodeId, space: SvgSpace, shape: nt.svg.Path
+    mut w: SvgWork, mut ledger: nt.base.Ledger
+) -> Option<SvgInk> needs { nt.text.Shaper } {
+    let black = ColorF { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+    let color = Option<ColorF>.Some(black)
+    let url: Option<str> = .None
+    match styles.rare_inherited_of(id).get(property) {
+        .None => if property == nt.css.prop.STROKE { return .None }
+        .Some(v) => {
+            if part(v, 0) is .Url(u) {
+                url = .Some(u.clone())
+                color = if part_count(v) < 2 { .None } else { color_in(styles, id, part(v, 1)) }
+            } else if v.is_kw(nt.css.kw.NONE) { return .None }
+            else if v.is_kw(nt.css.kw.CONTEXT_FILL) { color = w.around[0] }
+            else if v.is_kw(nt.css.kw.CONTEXT_STROKE) { color = w.around[1] } else {
+                color = color_in(styles, id, v)
+                if color.is_none() { ledger.note(.Paint, .Visual, "svg.paint", node) }
+            }
+        }
+    }
+    if url is .Some(u) && w.find(page, u) is .Some(target) && page.doc.node(target).ns == .Svg {
+        let shown = w.style_anywhere(page, mut styles, mut ledger, target)
+        if styles.box_of(shown).display != .None {
+            if is_svg_gradient(page.doc.node(target).name) && !lacks_box(page, mut w, target, shape) {
+                let g = gradient_for(page, mut styles, mut w, mut ledger, target, space, shape)?
+                return .Some(SvgInk { color: black, gradient: .Some(g) })
+            }
+            if page.doc.node(target).name == nt.base.names.PATTERN && !w.is_inside(target) && !lacks_box(page, mut w, target, shape) {
+                let t = pattern_for(page, mut styles, mut w, mut ledger, target, space, shape)?
+                return .Some(SvgInk { color: black, pattern: .Some(t) })
+            }
+        }
+    }
+    .Some(SvgInk { color: color? })
 }
 
 priv fn fill_of_shape(
-    page: SvgPage, styles: nt.style.Styles, id: nt.base.StyleId, node: nt.base.NodeId, mut w: SvgWork, mut ledger: nt.base.Ledger
-) -> Option<ColorF> {
+    page: SvgPage, mut styles: nt.style.Styles, id: nt.base.StyleId, node: nt.base.NodeId, space: SvgSpace, shape: nt.svg.Path
+    mut w: SvgWork, mut ledger: nt.base.Ledger
+) -> Option<SvgInk> needs { nt.text.Shaper } {
     if page.doc.node(node).name == nt.base.names.LINE { return .None }
-    let c = ColorF { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
-    if styles.rare_inherited_of(id).get(nt.css.prop.FILL) is .Some(v) { c = ink_of(page, styles, id, v, node, mut w, mut ledger)? }
-    c.a *= share(styles, id, nt.css.prop.FILL_OPACITY)
-    if c.a > 0.0 { .Some(c) } else { .None }
+    let ink = ink_of(page, mut styles, id, nt.css.prop.FILL, node, space, shape, mut w, mut ledger)?
+    ink.color.a *= share(styles, id, nt.css.prop.FILL_OPACITY)
+    if ink.color.a > 0.0 { .Some(ink) } else { .None }
 }
 
-/// A stroke and its color.
-priv struct SvgLine { color: ColorF, pen: Pen }
+/// A stroke and what it is drawn with.
+priv struct SvgLine { ink: SvgInk, pen: Pen }
 
 priv fn line_of_shape(
-    page: SvgPage, styles: nt.style.Styles, id: nt.base.StyleId, node: nt.base.NodeId, space: SvgSpace, shape: nt.svg.Path
+    page: SvgPage, mut styles: nt.style.Styles, id: nt.base.StyleId, node: nt.base.NodeId, space: SvgSpace, shape: nt.svg.Path
     mut w: SvgWork, mut ledger: nt.base.Ledger
-) -> Option<SvgLine> {
+) -> Option<SvgLine> needs { nt.text.Shaper } {
+    let ink = ink_of(page, mut styles, id, nt.css.prop.STROKE, node, space, shape, mut w, mut ledger)?
+    ink.color.a *= share(styles, id, nt.css.prop.STROKE_OPACITY)
+    let pen = pen_of(page, styles, id, node, space, shape)
+    if !(ink.color.a > 0.0 && pen.width > 0.0) { return .None }
+    .Some(SvgLine { ink: move ink, pen: move pen })
+}
+
+/// How the line of a shape is drawn, whether it has a color or not.
+priv fn pen_of(page: SvgPage, styles: nt.style.Styles, id: nt.base.StyleId, node: nt.base.NodeId, space: SvgSpace, shape: nt.svg.Path) -> Pen {
     let g = styles.rare_inherited_of(id)
-    let c = ink_of(page, styles, id, g.get(nt.css.prop.STROKE)?, node, mut w, mut ledger)?
-    c.a *= share(styles, id, nt.css.prop.STROKE_OPACITY)
     let base = space.diagonal()
     let width: f32 = 1.0
     if g.get(nt.css.prop.STROKE_WIDTH) is .Some(v) { width = length_in(v, base) ?? 1.0 }
-    if !(c.a > 0.0 && width > 0.0) { return .None }
     let miter: f64 = 4.0
     if g.get(nt.css.prop.STROKE_MITERLIMIT) is .Some(v) { miter = number_in(v) ?? 4.0 }
     let cap = inherited_kw(styles, id, nt.css.prop.STROKE_LINECAP)
@@ -424,7 +799,7 @@ priv fn line_of_shape(
             pen.offset *= k
         }
     }
-    .Some(SvgLine { color: c, pen: move pen })
+    pen
 }
 
 /// StrokeData::SetLineDash: an odd list counts twice, and one without a length is a whole line.
@@ -446,10 +821,9 @@ priv fn settle_dashes(mut pen: Pen) {
 priv fn draw_line(
     mut l: List, styles: nt.style.Styles, id: nt.base.StyleId, shape: nt.svg.Path, line: SvgLine, alpha: f32, flags: u32, space: SvgSpace
 ) {
-    let color = ColorF { a: line.color.a * alpha, ..line.color }
     let fixed = if rare_value(styles, id, nt.css.prop.VECTOR_EFFECT) is .Some(v) { v.is_kw(nt.css.kw.NON_SCALING_STROKE) } else { false }
     if !fixed {
-        l.shape(shape, color, flags, .Some(line.pen))
+        l.shape(shape, line.ink, Inking { alpha }, flags, .Some(line.pen))
         return
     }
     // The width counts in px of the page: draw the outline as it is there.
@@ -458,7 +832,7 @@ priv fn draw_line(
     there.add(shape, space.to_box)
     l.save()
     l.transform(matrix_from(back))
-    l.shape(there, color, flags, .Some(line.pen))
+    l.shape(there, line.ink, Inking { alpha, matrix: space.to_box }, flags, .Some(line.pen))
     l.restore()
 }
 
@@ -502,12 +876,13 @@ priv fn draw_inner(
     let inside = space
     inside.w = width ?? space.w
     inside.h = height ?? space.h
-    if !(inside.w > 0.0 && inside.h > 0.0) { return }
+    if !(inside.w > 0.0 && inside.h > 0.0) && !w.measuring { return }
     let x = geometry(styles, id, nt.css.prop.X, space.w) ?? 0.0
     let y = geometry(styles, id, nt.css.prop.Y, space.h) ?? 0.0
     let step = nt.svg.Affine.moving(x.to_f64(), y.to_f64())
     inside.to_box = space.to_box.then(step)
     let clips = styles.box_of(id).overflow_x != .Visible || styles.box_of(id).overflow_y != .Visible
+    if clips && w.sought(space.to_box) is .Some((u, v)) && (u < x.to_f64() || v < y.to_f64() || u > (x + inside.w).to_f64() || v > (y + inside.h).to_f64()) { return }
     if clips {
         w.list.save()
         w.list.clip_rect(RectF { x, y, w: inside.w, h: inside.h }, CLIP_ANTIALIAS)
@@ -538,6 +913,7 @@ priv fn draw_use(
         w.list.save()
         w.list.transform(matrix_from(step))
     }
+    let before = std.mem.replace(mut w.bounds, Option<nt.svg.Bounds>.None)
     let copies: Vec<nt.style.CopyStyle> = []
     styles.copy_styles(page.doc, page.names, page.states, mut ledger, target, id, mut copies)
     w.left -= std.num.min(w.left, copies.len())
@@ -555,11 +931,13 @@ priv fn draw_use(
     w.copies = move kept
     w.next_copy = next
     w.in_copy = within
+    let held = std.mem.replace(mut w.bounds, before)
+    if held is .Some(b) { w.reach(b, nt.svg.Affine.moving(x.to_f64(), y.to_f64())) }
     if moves { w.list.restore() }
 }
 
 /// The element that `#name` refers to.
-priv fn SvgWork.find(mut w: SvgWork, page: SvgPage, reference: view str) -> Option<nt.base.NodeId> {
+pub fn SvgWork.find(mut w: SvgWork, page: SvgPage, reference: view str) -> Option<nt.base.NodeId> {
     let t = reference.trim()
     if !t.starts_with("#") || t.len() < 2 { return .None }
     let name = page.names.find(t[1..])?
@@ -579,7 +957,7 @@ priv fn SvgWork.find(mut w: SvgWork, page: SvgPage, reference: view str) -> Opti
 
 /// The style of an element that something refers to. It is also there inside a `g` with `display: none`,
 /// where Blink keeps a LayoutSVGHiddenContainer, and `HIDDEN` inside anything else that has it.
-priv fn SvgWork.style_anywhere(
+pub fn SvgWork.style_anywhere(
     mut w: SvgWork, page: SvgPage, mut styles: nt.style.Styles, mut ledger: nt.base.Ledger, node: nt.base.NodeId
 ) -> nt.base.StyleId needs { nt.text.Shaper } {
     let id = styles.of(node)
@@ -591,7 +969,7 @@ priv fn SvgWork.style_anywhere(
             top = up
             up = page.doc.node(top).parent
         }
-        if !up.is_none() && page.doc.kind(up) == .Element && page.doc.node(up).ns == .Svg && page.doc.node(up).name == nt.base.names.G {
+        if !up.is_none() && page.doc.kind(up) == .Element && page.doc.node(up).ns == .Svg && (page.doc.node(up).name == nt.base.names.G || page.doc.node(up).name == nt.base.names.MARKER || page.doc.node(up).name == nt.base.names.MASK) {
             let copies: Vec<nt.style.CopyStyle> = []
             styles.copy_styles(page.doc, page.names, page.states, mut ledger, top, styles.of(up), mut copies)
             w.left -= std.num.min(w.left, copies.len())
