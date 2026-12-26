@@ -278,6 +278,8 @@ struct Frame {
   Frame *outer = nullptr;
   double *number = nullptr;  // where a number goes when V8 itself asked
   std::vector<nt_v8_val> read = {};  // what nt_v8_get handed out, dropped with the frame
+  // What the host throws. V8 hears of it when the host is done, since asking it for anything before loses it.
+  Local<Value> thrown = {};
 };
 struct Module {
   v8::Global<v8::Module> handle;
@@ -411,6 +413,7 @@ struct nt_v8_rt {
   std::vector<uint32_t> free_slots;
   uint64_t roots = 0;
   size_t live = 0;      // bytes in the heap after the last collection of closed worlds
+  size_t cleaned = 0;   // the heap's size after the last nt_v8_collect
   bool litter = false;  // a world was closed since
   std::vector<Temp> temps;
   uint32_t serial = 0;
