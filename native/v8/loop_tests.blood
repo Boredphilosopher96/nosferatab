@@ -10,7 +10,7 @@ priv extern service LoopSym {
 pub fn loop_host(call: Call, args: [nt.script.Arg], bytes: [u8]) needs { Native } {
     let hosts = nt.script.Hosts { raw: call.user }
     let .Some(host) = hosts.find(call.group) else { return }
-    provide { V8(call.runtime), nt.text.Shaper.Boxes } {
+    provide { V8(call.runtime), std.sys.MemFs, std.sys.Clock.Test, nt.net.Fetcher.None, nt.text.Shaper.Boxes, nt.paint.Raster.Plain } {
         let c = nt.script.Call { host, world: nt.script.World { raw: call.world }, op: call.op, this: call.this }
         nt.script.host_call(c, args, std.text.from_utf8_slice(bytes) ?? "")
     }
@@ -131,5 +131,85 @@ test "document.open, write and close make a new document after load" {
         ])
         assert log == "[\"old load\",\"complete\",true,0,\"loading\",false,\"inline BODY\",\"new\",\"u\",\"bold\",\"parsed\",\"load complete\",\"closed\",\"BackCompat\",\"micro\",\"loading\",0,\"b\",\"second load\",\"<i>after</i><s></s>\",\"CSS1Compat\"]"
         assert problems == []
+    }
+}
+
+/// Runs each script on one page in virtual time, with a limit in ms, and answers what each gave.
+priv fn limited(limit: u32, scripts: [str]) -> (Vec<str>, Vec<str>) needs { Native, LoopSym } {
+    let out: Vec<str> = []
+    let problems: Vec<str> = []
+    provide { std.sys.MemFs, std.sys.Clock.Test, nt.text.Shaper.Boxes, nt.net.Fetcher.None } {
+        start("", 1)
+        let size = nt.base.Size { w: nt.base.Lu.from_px(800), h: nt.base.Lu.from_px(600) }
+        let page = nt.page.Page.new(std.crypto.SipKey.from_bytes([5; 16]), nt.page.Options { viewport: nt.layout.Viewport { size, dpr: 1.0 }, virtual_time: true })
+        let table = nt.script.interface_table(page.names)
+        let hosts = nt.script.Hosts.open()
+        let rt = Runtime.open(LoopSym.host(), hosts.raw, 0)
+        provide { V8(rt) } {
+            nt.script.Js.install(table)
+            nt.script.Js.limit(limit)
+            let h = nt.script.Host.open(move page, hosts, hosts.reserve())
+            let _ = nt.script.load(h, "data:text/html,<p>x", .Idle, 1000.0)
+            let w = h.realm({ mut r => r.worlds[0].world }) ?? nt.script.World { raw: 0 }
+            for s in scripts {
+                if nt.script.run_script(h, w, s, "https://app.test/js/app.js?v=1", 1) is .Some(v) {
+                    out.push(nt.script.Js.to_json(w, v) ?? "")
+                    nt.script.Js.drop_value(v)
+                } else { out.push("nothing") }
+                let until = (h.realm({ mut r => r.time.now }) ?? 0) + 1_000_000_000
+                let _ = nt.script.run_until(h, until, { _ => false })
+            }
+            for p in h.realm({ mut r => [p.message.clone() for p in r.problems] }) ?? [] { problems.push(p.clone()) }
+            h.close(hosts)
+            assert rt.roots() == 0
+        }
+        rt.close()
+        hosts.close()
+    }
+    (move out, move problems)
+}
+
+test "a script that waits for time to pass ends, at the same time on every run" {
+    provide { Native, LoopSym } {
+        let scripts = [
+            "at = performance.now(); while (performance.now() - at < 70); Math.round(performance.now() - at)"
+            "at = Date.now(); while (Date.now() - at < 70); Date.now() - at"
+            "at = new Date(); while (new Date() - at < 70); new Date() - at"
+            // Both follow one clock.
+            "Math.floor(performance.timeOrigin + performance.now()) - Date.now()"
+            "a = Date.now(); b = performance.now(); setTimeout(() => out = [Date.now() - a, performance.now() - b], 500); 0"
+            "out"
+            // Few questions get the same answer.
+            "at = performance.now(); for (i = 0; i < 3000; i++) performance.now(); performance.now() - at"
+        ]
+        let (once, _) = limited(15_000, scripts)
+        let (again, problems) = limited(15_000, scripts)
+        assert once == again
+        assert once == ["70", "70", "70", "0", "0", "[500,500]", "0"]
+        assert problems.is_empty()
+    }
+}
+
+test "a script without an end is stopped, and the page goes on" {
+    provide { Native, LoopSym } {
+        let (got, problems) = limited(200, [
+            "ran = []; 1"
+            "function poll() {\n  while (true) ran.length;\n}\npoll()"
+            "setTimeout(() => { ran.push('timer'); for (;;); }, 10); setTimeout(() => ran.push('later'), 20); 2"
+            "ran"
+            // In a microtask, inside of an event, and in a regular expression.
+            "Promise.resolve().then(function spin() { for (;;); }); addEventListener('x', function heard() { for (;;); }); addEventListener('x', () => ran.push('second')); 3"
+            "try { dispatchEvent(new Event('x')) } catch { ran.push('caught') } finally { ran.push('finally') } 4"
+            "ran"
+            "/^(a+)+$/.test('a'.repeat(60) + 'b')"
+            "while (true) dispatchEvent(new Event('x'))"
+            "ran.length"
+        ])
+        assert got == ["1", "nothing", "2", "[\"timer\",\"later\"]", "3", "nothing", "[\"timer\",\"later\"]", "nothing", "nothing", "2"]
+        assert problems.len() == 6
+        assert problems[0] == "script ran 0.2 s without a pause and was stopped, at app.js:2:3, in poll"
+        assert problems[1].starts_with("script ran 0.2 s without a pause and was stopped, at app.js:1:")
+        assert problems[2].ends_with(", in spin")
+        assert problems[3].ends_with(", in heard")
     }
 }

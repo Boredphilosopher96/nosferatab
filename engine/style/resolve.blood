@@ -6,6 +6,8 @@ namespace nt.style
 @derive(Copy)
 pub struct Above {
     pub parent: nt.base.StyleId
+    /// The parent as it will be without its transitions. Mostly the same as `parent`.
+    pub after: nt.base.StyleId
     /// The nearest ancestor with a box is a flex or grid container, whose children become blocks.
     pub blockify: bool
     pub is_root: bool
@@ -18,7 +20,7 @@ pub fn BoxGroup.holds_items(b: BoxGroup) -> bool { !b.is_webkit_box && b.display
 pub fn Styles.resolve_element(
     mut s: Styles, mut m: nt.css.Matcher, ancestors: nt.css.Ancestors, doc: nt.dom.Doc, names: nt.base.Atoms
     mut ledger: nt.base.Ledger, node: nt.base.NodeId, above: Above
-) -> nt.base.StyleId needs { nt.text.Shaper } {
+) -> Resolved needs { nt.text.Shaper } {
     match_rules(mut s.engine, mut m, ancestors, doc, names, node)
     s.drop_unmet(doc, node, false)
     let n = doc.node(node)
@@ -89,11 +91,11 @@ priv fn collect_sources(mut e: Engine, pseudo: nt.css.Pseudo, hints: u32, inline
 }
 
 /// The style that `s.engine.cascade` gives on top of the parent, from the cache when it is there.
-priv fn compute(
+/// Transitions and animations come after this, in [[compute]].
+priv fn compute_base(
     mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, mut ledger: nt.base.Ledger, who: Who, above: Above
 ) -> nt.base.StyleId needs { nt.text.Shaper } {
     let parent = s.style(above.parent)
-    let uses_attr = false
     s.engine.key.clear()
     if s.engine.uses_container_units {
         let base = s.container_base(doc, if who.pseudo == .None { doc.node(who.node).parent } else { who.node })
@@ -109,17 +111,22 @@ priv fn compute(
     s.engine.key.push((if above.blockify { 2u32 } else { 0 }) | (if above.is_root { 1u32 } else { 0 }) | (if s.engine.inherits { 4u32 } else { 0 }) | (if who.pseudo == .Marker { 8u32 } else { 0 }) | (if s.engine.uses_container_units { 16u32 } else { 0 }) | (if who.pseudo == .FirstLetter { 32u32 } else { 0 }))
     for i in 0..s.engine.cascade.sources.len() {
         let x = s.engine.cascade.sources[i]
-        if s.engine.blocks[x.block.to_u64()].uses_attr { uses_attr = true }
         s.engine.key.push(x.block)
         s.engine.key.push(x.from)
         s.engine.key.push((x.origin.to_u32() << 16) | x.layer.to_u32())
     }
-    if uses_attr { return compute_new(mut s, doc, names, mut ledger, who, above, true) }
+    if s.engine.asks_attrs() { return compute_new(mut s, doc, names, mut ledger, who, above, .None) }
     if s.engine.seen.find(s.engine.key) is .Some(row) { return s.engine.answers[row.to_u64()] }
-    let id = compute_new(mut s, doc, names, mut ledger, who, above, false)
+    let id = compute_new(mut s, doc, names, mut ledger, who, above, .None)
     let _row = s.engine.seen.put(s.engine.key.clone())
     s.engine.answers.push(id)
     id
+}
+
+/// Whether a source uses `attr()`, so that equal elements can have different styles.
+priv fn Engine.asks_attrs(e: Engine) -> bool {
+    for x in e.cascade.sources { if e.blocks[x.block.to_u64()].uses_attr { return true } }
+    false
 }
 
 /// The parent's values, which `inherit` reads.
@@ -140,10 +147,13 @@ priv struct Work {
     mode: nt.css.WritingMode
     rtl: bool
     initial: Computed
+    /// The parent's style.
+    above: nt.base.StyleId
 }
 
+/// With `base`, the style without them, this puts what moves on top.
 priv fn compute_new(
-    mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, mut ledger: nt.base.Ledger, who: Who, above: Above, uses_attr: bool
+    mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, mut ledger: nt.base.Ledger, who: Who, above: Above, base: Option<nt.base.StyleId>
 ) -> nt.base.StyleId needs { nt.text.Shaper } {
     let from = s.style(above.parent)
     let parent = s.computed(above.parent)
@@ -162,16 +172,30 @@ priv fn compute_new(
 
     // Custom properties come first, since every other value may refer to them.
     s.engine.cascade.custom_winners(s.engine.blocks, s.engine.texts, mut s.engine.var_decls)
-    let vars = Substitution.new(s.engine.vars.row(from.vars).to_owned(), s.engine.var_decls)
-    if uses_attr { for a in doc.attrs(who.node) { vars.attrs.push(nt.dom.Attr { name: a.name, value: a.value.clone() }) } }
-    let row = from.vars
-    if s.engine.var_decls.len() != 0 { row = s.engine.vars.put(vars.finish(names, mut s.engine.texts)) }
+    if base.is_some() { move_vars(mut s) }
+    let start = s.engine.known.passed_on(mut s.engine.vars, from.vars)
+    let vars = Substitution.new(s.engine.vars.row(start).to_owned(), s.engine.var_decls, s.engine.known, env)
+    if start != from.vars { vars.whole = .Some(s.engine.vars.row(from.vars).to_owned()) }
+    if vars.is_typed() { vars.font = .Some(c.font.clone()) }
+    vars.line = c.text.line_height
+    if s.engine.asks_attrs() { for a in doc.attrs(who.node) { vars.attrs.push(nt.dom.Attr { name: a.name, value: a.value.clone() }) } }
+    let row = start
+    if s.engine.var_decls.len() != 0 { row = s.engine.vars.put(vars.finish(names, s.engine.known, mut s.engine.texts)) }
 
-    let w = Work { c: move c, parent: move parent, vars: move vars, env, mode, rtl, initial: move initial }
+    let w = Work { c: move c, parent: move parent, vars: move vars, env, mode, rtl, initial: move initial, above: above.parent }
     // Then what others depend on: the writing direction, the font and the color, in that order.
     for raw in 2..nt.css.PROP_FIRST_END {
         apply_winner(mut s, names, mut ledger, who, mut w, nt.css.PropId { raw })
-        if raw == nt.css.prop.FONT_SIZE { finish_font(mut w.c, w.parent.font, w.env) }
+        if base is .Some(b) { move_prop(mut s, names, mut ledger, who, mut w, nt.css.PropId { raw }, b) }
+        if raw == nt.css.prop.FONT_SIZE {
+            finish_font(mut w.c, w.parent.font, w.env)
+            if w.vars.waits {
+                w.env.metrics = .Some(metrics_of(mut s.text, w.c.font))
+                s.engine.uses_metrics = true
+                w.vars.set_font(w.c.font.clone(), w.c.text.line_height, w.env)
+                row = s.engine.vars.put(w.vars.finish(names, s.engine.known, mut s.engine.texts))
+            }
+        }
     }
     w.mode = mode_of(w.c)
     w.rtl = w.c.text.rtl
@@ -179,6 +203,15 @@ priv fn compute_new(
     for i in 0..s.engine.cascade.set.len() {
         let prop = s.engine.cascade.set[i]
         if prop.raw >= nt.css.PROP_FIRST_END { apply_winner(mut s, names, mut ledger, who, mut w, prop) }
+    }
+    if base is .Some(b) {
+        let done = PropSet.new()
+        for i in 0..s.motion.layers.len() {
+            let prop = s.motion.layers[i].prop
+            if prop.raw < nt.css.PROP_FIRST_END || done.contains(prop) { continue }
+            done.add(prop)
+            move_prop(mut s, names, mut ledger, who, mut w, prop, b)
+        }
     }
 
     let (mode, rtl, place) = (w.mode, w.rtl, w.env)
@@ -253,7 +286,7 @@ priv fn apply_winner(
             .Pending { property, text } => {
                 let raw = s.engine.texts.row(text).to_owned()
                 let out = Joined.new()
-                if !w.vars.substitute(names, mut s.engine.texts, raw, mut out, 0) { .Some(.Unset) }
+                if !w.vars.substitute(names, s.engine.known, mut s.engine.texts, raw, mut out, 0) { .Some(.Unset) }
                 else if wide_keyword(out.text) is .Some(k) { .Some(k) }
                 else { apply_text(mut s, mut ledger, who, mut w, source.block, property, prop, out.text) }
             }
@@ -309,6 +342,9 @@ priv fn note_gap(mut ledger: nt.base.Ledger, prop: nt.css.PropId, value: nt.css.
         nt.css.prop.CONTENT | nt.css.prop.CURSOR | nt.css.prop.POINTER_EVENTS | nt.css.prop.USER_SELECT
         | nt.css.prop.WILL_CHANGE | nt.css.prop.TOUCH_ACTION | nt.css.prop.TEXT_RENDERING | nt.css.prop.RESIZE
         | nt.css.prop.APPEARANCE => { }
+        // Lines of text read these.
+        nt.css.prop.TEXT_WRAP_STYLE | nt.css.prop.TEXT_OVERFLOW | nt.css.prop.LIST_STYLE_TYPE | nt.css.prop.LIST_STYLE_POSITION
+        | nt.css.prop.QUOTES | nt.css.prop.UNICODE_BIDI | nt.css.prop.FIELD_SIZING => { }
         // Table layout reads these.
         nt.css.prop.BORDER_COLLAPSE | nt.css.prop.TABLE_LAYOUT | nt.css.prop.CAPTION_SIDE
         | nt.css.prop.WEBKIT_BORDER_HORIZONTAL_SPACING | nt.css.prop.WEBKIT_BORDER_VERTICAL_SPACING => { }
@@ -322,11 +358,13 @@ priv fn note_gap(mut ledger: nt.base.Ledger, prop: nt.css.PropId, value: nt.css.
         | nt.css.prop.FILTER | nt.css.prop.CLIP_PATH | nt.css.prop.MIX_BLEND_MODE | nt.css.prop.MASK_IMAGE | nt.css.prop.MASK_SIZE
         | nt.css.prop.MASK_REPEAT | nt.css.prop.MASK_ORIGIN | nt.css.prop.MASK_CLIP | nt.css.prop.MASK_COMPOSITE | nt.css.prop.MASK_MODE
         | nt.css.prop.WEBKIT_MASK_POSITION_X | nt.css.prop.WEBKIT_MASK_POSITION_Y
+        | nt.css.prop.OBJECT_FIT | nt.css.prop.OBJECT_POSITION | nt.css.prop.IMAGE_RENDERING | nt.css.prop.OVERFLOW_CLIP_MARGIN
         | nt.css.prop.WEBKIT_TEXT_FILL_COLOR | nt.css.prop.WEBKIT_TEXT_STROKE_WIDTH | nt.css.prop.WEBKIT_TEXT_STROKE_COLOR => { }
         nt.css.prop.TRANSITION_PROPERTY | nt.css.prop.TRANSITION_DURATION | nt.css.prop.TRANSITION_DELAY
-        | nt.css.prop.TRANSITION_TIMING_FUNCTION | nt.css.prop.TRANSITION_BEHAVIOR => {
-            ledger.note(.Css, .Visual, "css.transition", node)
-        }
+        | nt.css.prop.TRANSITION_TIMING_FUNCTION | nt.css.prop.TRANSITION_BEHAVIOR | nt.css.prop.ANIMATION_NAME
+        | nt.css.prop.ANIMATION_DURATION | nt.css.prop.ANIMATION_DELAY | nt.css.prop.ANIMATION_TIMING_FUNCTION
+        | nt.css.prop.ANIMATION_ITERATION_COUNT | nt.css.prop.ANIMATION_DIRECTION | nt.css.prop.ANIMATION_FILL_MODE
+        | nt.css.prop.ANIMATION_PLAY_STATE | nt.css.prop.ANIMATION_COMPOSITION => { }
         _ => {
             // Shorthands such as `border` reset many properties to what they are anyway.
             let text = ""
@@ -341,19 +379,19 @@ priv fn note_gap(mut ledger: nt.base.Ledger, prop: nt.css.PropId, value: nt.css.
 /// The generated boxes of an element whose rules have just been matched, into `out`.
 pub fn Styles.resolve_pseudos(
     mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, mut ledger: nt.base.Ledger, node: nt.base.NodeId
-    id: nt.base.StyleId, blockify: bool, mut out: Vec<PseudoStyle>
+    id: nt.base.StyleId, after: nt.base.StyleId, blockify: bool, mut out: Vec<PseudoStyle>
 ) needs { nt.text.Shaper } {
     out.clear()
     s.forget_letter(node)
     let display = s.box_of(id).display
     if display == .None { return }
-    let above = Above { parent: id, blockify: if display == .Contents { blockify } else { s.box_of(id).holds_items() }, is_root: false }
+    let above = Above { parent: id, after, blockify: if display == .Contents { blockify } else { s.box_of(id).holds_items() }, is_root: false }
     let tag = doc.node(node).name
     s.drop_unmet(doc, node, true)
     if display == .ListItem {
         let who = Who { node, tag: nt.base.Atom.none(), pseudo: .Marker }
         collect_sources(mut s.engine, .Marker, 0, 0)
-        let style = compute(mut s, doc, names, mut ledger, who, above)
+        let style = compute(mut s, doc, names, mut ledger, who, above).id
         let content = ""
         let has = push_content(s, names, node, style, mut ledger, mut content)
         // An empty content stands for the marker that `list-style-type` gives.
@@ -362,7 +400,7 @@ pub fn Styles.resolve_pseudos(
     for (kind, css) in [(Pseudo.Before, nt.css.Pseudo.Before), (Pseudo.After, nt.css.Pseudo.After)] {
         if !s.engine.has_match(css) { continue }
         collect_sources(mut s.engine, css, 0, 0)
-        let style = compute(mut s, doc, names, mut ledger, Who { node, tag: nt.base.Atom.none(), pseudo: css }, above)
+        let style = compute(mut s, doc, names, mut ledger, Who { node, tag: nt.base.Atom.none(), pseudo: css }, above).id
         if s.box_of(style).display == .None {
             s.has_unshown = true
             continue
@@ -376,14 +414,21 @@ pub fn Styles.resolve_pseudos(
         let text: str = match doc.attr(node, nt.base.names.PLACEHOLDER) { .Some(v) => v.to_owned(), .None => "" }
         if text.len() != 0 {
             collect_sources(mut s.engine, .Placeholder, 0, 0)
-            let style = compute(mut s, doc, names, mut ledger, Who { node, tag: nt.base.Atom.none(), pseudo: .Placeholder }, above)
+            let style = compute(mut s, doc, names, mut ledger, Who { node, tag: nt.base.Atom.none(), pseudo: .Placeholder }, above).id
             out.push(PseudoStyle { node, kind: .Placeholder, style, content: move text })
+        }
+    }
+    if s.motion.first(node) != 0 {
+        for kind in [Pseudo.Marker, Pseudo.Before, Pseudo.After, Pseudo.Placeholder] {
+            let there = false
+            for p in out { if p.kind == kind { there = true } }
+            if !there { s.motion.cancel(node, .Some(kind)) }
         }
     }
     if s.engine.has_match(.FirstLetter) && has_first_letter(display) {
         collect_sources(mut s.engine, .FirstLetter, 0, 0)
         s.letters.push(Letter { node, sources: s.engine.cascade.sources.clone() })
-        let style = compute(mut s, doc, names, mut ledger, Who { node, tag: nt.base.Atom.none(), pseudo: .FirstLetter }, above)
+        let style = compute(mut s, doc, names, mut ledger, Who { node, tag: nt.base.Atom.none(), pseudo: .FirstLetter }, above).id
         out.push(PseudoStyle { node, kind: .FirstLetter, style, content: "" })
     }
 }

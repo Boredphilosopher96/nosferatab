@@ -24,7 +24,8 @@ case "$(uname -s)-$(uname -m)" in
   *) echo "native/deps: unsupported machine $(uname -sm)" >&2; exit 1 ;;
 esac
 cxx=${NT_CXX:-clang++}
-flags=(-std=c++20 -O2 -Wall -Wextra -Werror -fno-exceptions -fno-rtti -fvisibility=hidden -ffunction-sections -fdata-sections)
+# Skia and Chromium round every product and sum by itself. On arm64 the compiler would fuse them.
+flags=(-std=c++20 -O2 -ffp-contract=off -Wall -Wextra -Werror -fno-exceptions -fno-rtti -fvisibility=hidden -ffunction-sections -fdata-sections)
 if [ $os = macos ]; then
   export MACOSX_DEPLOYMENT_TARGET=15.0
   flags+=(-arch arm64)
@@ -126,13 +127,13 @@ build_v8() {
   inc=$(headers v8-headers /include/ '/LICENSE*')/include
   gunzip -c "$(file v8-lib)" > "$tmp/libv8.a"
   # The archive is built with compressed pointers, and the headers must know: heaps are a third smaller.
-  for src in nt_v8 nt_v8_inspector; do
+  for src in nt_v8 nt_v8_inspector nt_v8_watch; do
     compile "$tmp" "$native/v8/$src.cc" -isystem "$inc" -DV8_COMPRESS_POINTERS -DV8_31BIT_SMIS_ON_64BIT_ARCH
   done
   # V8's Temporal is a Rust library that rusty_v8 leaves to its embedder.
   CARGO_TARGET_DIR=$cache/cargo cargo build --quiet --release --locked --target $rust_target --manifest-path "$here/temporal/Cargo.toml"
   seal "$native/v8/lib/libnt_v8.a" "$native/v8/nt_v8.h" nt_v8_ \
-    "$tmp/nt_v8.o" "$tmp/nt_v8_inspector.o" "$tmp/libv8.a" "$cache/cargo/$rust_target/release/libnt_temporal.a"
+    "$tmp/nt_v8.o" "$tmp/nt_v8_inspector.o" "$tmp/nt_v8_watch.o" "$tmp/libv8.a" "$cache/cargo/$rust_target/release/libnt_temporal.a"
   if [ $os = macos ]; then
     clang -arch arm64 -O2 -Wall -Werror -c "$native/v8/nt_v8_rust.c" -o "$tmp/nt_v8_rust.o"
     ar rcs "$native/v8/lib/libnt_v8.a" "$tmp/nt_v8_rust.o"
@@ -143,7 +144,8 @@ build_skia() {
   local tmp=$1 sk
   sk=$(unpacked_skia)
   for src in "$native"/skia/*.cc; do compile "$tmp" "$src" -isystem "$sk/include"; done
-  seal "$native/skia/lib/libnt_sk.a" "$native/skia/nt_sk.h" nt_sk_ "$tmp"/nt_sk*.o "$(skia_libs "$sk")/libskia.a"
+  # libskia leaves out the operations on paths. libsksg has them, beside copies of what libskia has.
+  seal "$native/skia/lib/libnt_sk.a" "$native/skia/nt_sk.h" nt_sk_ "$tmp"/nt_sk*.o "$(skia_libs "$sk")/libskia.a" "$(skia_libs "$sk")/libsksg.a"
 }
 build_text() {
   local tmp=$1 sk hb icu

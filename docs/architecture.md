@@ -144,7 +144,7 @@ Sharing must not change a test's result. Each way to misbehave has its own answe
 | A page | What happens | Neighbors in the lane |
 |---|---|---|
 | Trips a failed check in our Blood code | The command answers `crashed` with the trap. The context is closed | Go on |
-| Loops forever | The front door notices. Its script is terminated when its own command times out or its context closes, never earlier | Wait. The wait does not count against their timeouts or their virtual time, and their replies report it as `stalled_ms` |
+| Loops forever | A watchdog stops the script after 15 s of real time without a pause, or after `--script-limit`. The page goes on with its next task, and the agent reads which line it was | Wait. The wait does not count against their timeouts or their virtual time, and their replies report it as `stalled_ms` |
 | Fills the JavaScript heap | V8 warns near the limit. We raise the limit once, stop the running script and close its context | Go on, unless the memory isn't given back. Then the lane ends |
 | Stops at a breakpoint | Its lane waits, as Chromium's does | Wait, as above |
 | Makes V8 or Skia crash, or overflows the native stack | The process ends, and with it every context | End too |
@@ -190,6 +190,73 @@ script by its lane.
 | Raster, one per performance core, shared by all lanes | One strip of pixels. Each reads the finished display list, draws a strip and hands it to a sink | `PoolTasks`, disjoint slices |
 | Network, one per context that uses it | libcurl's handles. Written in C (`native/tls`) | A queue of `nt.net.Event`, bounded so that a fast download waits for the page |
 
+### Scripts without an end
+
+**How can `while (true)` cost an agent one answer, and not the browser?** JavaScript can't be interrupted
+from its own thread. So one more thread, the watchdog (`nt_v8_watch.cc`), looks after all isolates.
+Entering and leaving V8 counts up a number, odd inside and even outside. If the watchdog finds the same odd
+number until the limit is over, it interrupts that isolate, which notes the script, line and function
+before it unwinds. This costs a script two plain writes, and the thread sleeps while nothing runs. Time at a
+breakpoint or waiting for the network doesn't count.
+
+Page time then moves on by the limit. Otherwise a timer that hangs every 10 ms could hold a command with a
+timeout of 5 s for hours.
+
+**And a loop that waits for time to pass?** With virtual time, `while (performance.now() < end);` would
+never end, because time stands still during a task. After 4,000 reads in one task, each further one moves
+page time on by 0.1 ms. That counts reads and not real time, so every run gives the same. `Date` and
+`performance` follow this one clock: V8 asks its platform for the time, and the shim asks the page. The
+price is that the `Date` of a page that nobody uses falls behind the wall clock until it loads anew.
+
+### Workers
+
+**How does a worker run without holding up its page, and still stay in step with a test's clock?** Pages
+use workers so that computing doesn't block them. A test, however, needs both to see the same time, and
+"the page has settled" must mean that its workers are done, too.
+
+So a worker shares nothing with its page. It has a global scope, an event loop, timers and requests of
+its own (`nt.script.Host`, with an empty page that only knows its address), and starts with copies of what
+it needs: address, name, viewport, key. After that the two exchange letters, which hold no JavaScript
+handle, no object number and no node:
+
+```mermaid
+flowchart LR
+    subgraph P[Page]
+        PW[Worker object] ~~~ PI[Inbox]
+    end
+    subgraph C[Channel, behind a lock]
+        Q1[Queue to the worker]
+        Q2[Queue to the page]
+    end
+    subgraph W[Worker]
+        WS[Global scope] ~~~ WI[Inbox]
+    end
+    PW -- "message: bytes and moved buffers" --> Q1 -- letter --> WI
+    WS -- message --> Q2 -- letter --> PI
+```
+
+- A message is what V8's serializer wrote, plus the buffers that moved. It belongs to no isolate.
+- A channel has two ends. Each has a queue, and knows the inbox of whoever holds it. `MessagePort` and
+  `Worker` are both such an end. Moving a port only changes the inbox. Its queue stays, so no message
+  gets lost on the way.
+- Errors, the end of a worker and gaps for the feature ledger are letters as well.
+- The clock belongs to the page. With virtual time it jumps only when the page and all of its workers
+  wait.
+
+**Where does a worker run?** That changes in two steps, and only the second needs threads:
+
+| | Now: in the page's lane | Then: in a lane of its own |
+|---|---|---|
+| Thread and V8 isolate | The page's | Its own |
+| Memory for each worker | One V8 context | About 2 MB more, for pages with workers only |
+| A worker that computes for a second | The page waits, and a test can't see its spinner turn | The page goes on, as in Chromium |
+| Turns | One task, then the other side's | Both at once |
+| `terminate()` on a loop without end | Can't be called, since the page waits. The watchdog stops the worker's script | V8 is told to stop it |
+| `SharedArrayBuffer`, `Atomics.wait` | Missing, and throws | Possible, for pages that are cross-origin isolated |
+
+The step is small because `ports.blood` is already safe between threads, and `worker.blood` is the only
+place that knows that a worker's host can be called directly.
+
 ### Frames: pictures, video and live view
 
 **How does video cost no more than drawing?** A full RGBA frame is 3.7 MB at 1280x720, and a recorder
@@ -218,6 +285,27 @@ with disjoint strips, whose `y` and height are multiples of 16.
   changed. Up to nine small pictures are held, about 1.2 MB. Screencasts are drawn at their own scale
   from the display list.
 
+### What moves without a script?
+
+How can a transition run when nobody calls anything? In a browser with a screen, a timer asks 60 times
+a second whether something moved. Here the page's clock is the only input. `Page.set_time(ms)` moves
+the document's timeline. `nt.style` works out from the time alone where each transition and animation
+is, and marks only the elements whose moment differs from the one they show. The next update styles
+those. So the same times give the same pictures, in any steps, and a page that rests costs nothing.
+
+The event loop runs a frame when a script asked for one, when a style changed on a page with moving
+styles, and when a transition or animation begins, ends or starts over with someone listening. It does
+not run one for a spinner that nobody watches. A recording asks for every frame that looks different
+(`watch_frames`). In a frame the timeline moves first, then come the events, then the callbacks of
+`requestAnimationFrame`, and the styles last. What starts there has its time 0 there. `show` does the
+same between frames, without callbacks, after each command of an agent.
+
+Moving values enter as one more step of the cascade: `compute` makes the style without them, which the
+cache shares, and then puts them on top, below `!important` for animations and above everything for
+transitions. Both kinds need the style of the element *without* them again and again, which is why the
+two steps are apart. Every frame leaves a style behind that nobody needs. `Styles.sweep` collects them
+when 2048 have piled up, so a long recording takes no more memory than a short one.
+
 Style and layout start single-threaded. JavaScript forces them to be synchronous anyway, pages in
 tests are small, and incremental work beats parallel work. If a profile shows a large first layout
 dominating, split it by independent subtrees.
@@ -233,11 +321,13 @@ list dependencies.
 | 2 | `nt.dom` | `engine/dom/doc.blood` | Document tree and its change log |
 | 2 | `nt.text` | `engine/text/shaper.blood` | Font matching, shaping cache, line breaks |
 | 2 | `nt.image` | `engine/image/images.blood` | Image headers, `srcset`, and which image an element shows |
-| 2 | `nt.net` | `engine/net/types.blood`, `engine/net/session.blood` | URLs, cookies, redirects, cross-origin rules, interception, request log, `blob:` addresses. One `Session` per browser context; its pages share it through a `SessionRef`, and each takes only the news for its own number |
+| 2 | `nt.net` | `engine/net/types.blood`, `engine/net/session.blood` | URLs, cookies, redirects, cross-origin rules, WebSocket, interception, request log, `blob:` addresses. One `Session` per browser context; its pages share it through a `SessionRef`, and each takes only the news for its own number. A session can hold several contexts, each with its own cookies, for drivers that open many |
 | 2 | `nt.proto` | `agent/proto/commands.blood`, `results.blood` | Commands and results |
+| 2 | `nt.svg` | `engine/svg/path.blood` | SVG attributes: path data, transforms, view boxes |
 | 3 | `nt.html` | `engine/html/parser.blood` | Bytes to document |
 | 3 | `nt.css` | `engine/css/values.blood` | Style sheets, selectors, value types |
 | 3 | `nt.capture`, `nt.cdp`, `nt.mcp` | in each | PNG, video, compare; protocol servers |
+| 3 | `nt.canvas` | `engine/canvas/context.blood` | What 2D contexts are set to and have recorded |
 | 3 | `nt.vault` | `engine/vault/vault.blood` | Secrets and profiles on disk, and the stand-ins that pages get in place of passwords |
 | 4 | `nt.style` | `engine/style/computed.blood` | Cascade, computed styles, invalidation |
 | 5 | `nt.layout` | `engine/layout/fragment.blood` | Styles to a fragment tree |
@@ -281,6 +371,35 @@ flowchart LR
   js[JavaScript] <-->|nt.script| doc
   doc -.change log.-> style
 ```
+
+### Canvas
+
+**When does `fillRect` on a canvas touch pixels?** Drawing at once costs a call into Skia for every
+line of script, and a chart makes thousands of them between two pictures. Keeping all calls until
+someone looks costs memory without end. So a context records its calls as a list, as Blink does, and
+Skia runs the list over the canvas's bitmap when something needs the pixels: a picture of the page,
+`getImageData`, `drawImage` from that canvas, or a list that grew past 8 MB.
+
+```mermaid
+flowchart LR
+  js["fillRect, arc, fillText"] -->|nt.script| rec["List in nt.canvas"]
+  rec -->|"draw_canvas"| bmp[Bitmap in Skia]
+  bmp -->|"as an image"| list[Display list]
+  bmp --> read["getImageData, toDataURL"]
+```
+
+- The bitmap keeps its state between lists, so `clip` and `save` cross from one list to the next.
+- A bitmap gets a new image id each time it changes. A display list that shows it then differs by
+  itself, and the strips that video compares by hash are drawn again.
+- Bitmaps are in the native order of the Skia archive, R G B A on macOS and B G R A on Linux. Skia's
+  older drawing code takes only that order and rounds otherwise than its raster pipeline, and
+  Chromium's canvases go through the older code.
+- `Page.draw_canvases` comes before `Page.update` for every picture. Nothing may draw on a canvas
+  while a display list is replayed.
+- The JavaScript half, such as `ImageData`, is `Interface.setup` in `canvas_table.blood`. It runs when a
+  script first meets the interface, because running it for every page added 0.6 ms to each.
+
+Not there yet, and in the ledger when a page uses them: `filter`, WebGL, WebP output, and font properties other than spacing. `toBlob` needs `Blob`.
 
 ### Device pixels
 
@@ -405,6 +524,7 @@ instead of corrupting memory.
 | Page handle | A `u64` from `std.hot`, checked for type, thread and reuse. It costs about 20 ns a call on our Linux test machine |
 | Skia | One call per tile with the whole display list as bytes. No call per shape |
 | Fonts and images | Skia and HarfBuzz own them. Blood holds ids |
+| Pixels of images | Skia's side keeps the files, and decodes while it draws, at about the size drawn. Up to 32 MB of pixels stay for the next drawing |
 | TLS and HTTP | macOS's own libcurl with the system's trust store, loaded by the first request so that a page from a file pays nothing. It follows no redirects and keeps no cookies: `nt.net` does, because interception and the request log need every step. Blood's TLS is unaudited, so page traffic never uses it |
 | Memory | Whoever allocates frees. Buffers are lent for one call |
 | Unsafe | `std.Unsafe` only in `native/*`, C and C++ only there too |

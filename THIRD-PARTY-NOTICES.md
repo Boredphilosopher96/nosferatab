@@ -7,6 +7,8 @@
   `engine/html/entities.blood` is generated from it.
 - `third_party/html5lib-tests/`: test data from html5lib-tests, MIT, see
   `third_party/html5lib-tests/LICENSE`.
+- `third_party/frameworks/`: production builds of React and Vue for tests, MIT, see
+  `third_party/frameworks/LICENSE.react` and `LICENSE.vue`.
 - `engine/text/unicode_data.blood` is generated from ICU 78 and the Unicode Character Database
   (Unicode License v3, https://www.unicode.org/license.txt) and from Chromium's emoji list (BSD
   3-Clause, see `third_party/blink/LICENSE`). The break tables in `engine/text/breaks.blood` and the
@@ -18,4 +20,6 @@
   google/woff2 (both MIT, https://opensource.org/license/mit).
 - `engine/text/woff_tests.blood` has three glyphs of the Inter typeface, SIL Open Font License 1.1
   (https://openfontlicense.org).
+- `native/skia/nt_sk_sample.cc` is a port of Skia's legacy image sampler (Copyright 2011 Google Inc.,
+  [BSD 3-Clause](https://github.com/google/skia/blob/main/LICENSE)).
 - The native libraries that the program links, such as V8 and Skia: see `native/deps/LICENSES.md`.

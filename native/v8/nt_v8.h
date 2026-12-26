@@ -44,6 +44,9 @@ typedef struct { uint32_t iface, id; } nt_v8_object;
 
 /* One call from a script. `self` is `this`. */
 typedef struct { nt_v8_rt *rt; uint64_t user; uint32_t group, world, op, pad; nt_v8_arg self; } nt_v8_call;
+/* The operation with which V8 asks for the time of day of the page that runs, in ms since 1970. Without
+ * an answer it is the system's. */
+#define NT_V8_CLOCK 0x4809u
 /* The one entry into the host. Answer with one nt_v8_ret_* or nt_v8_throw_*. No answer means
  * undefined, or for a property handler that there is no such property. */
 typedef void (*nt_v8_host)(const nt_v8_call *call, const nt_v8_arg *args, size_t argc, const uint8_t *text, size_t text_len);
@@ -57,7 +60,8 @@ typedef struct {
 } nt_v8_failure;
 /* A place in a script. `line` and `column` count from 1, and are 0 when unknown. */
 typedef struct { nt_v8_text url, function; uint32_t line, column; } nt_v8_site;
-/* `kind` is the order of nt.script.UncaughtKind. */
+/* `kind` is the order of nt.script.UncaughtKind. For a script that was stopped, `world` is the limit in
+ * ms, and `stack` is the name of its function. */
 typedef struct { uint32_t kind, world; nt_v8_val promise; nt_v8_failure failure; } nt_v8_uncaught;
 
 /* Starts V8 once per process, for flags or a number of workers other than the default (one per
@@ -72,6 +76,11 @@ NT_API void nt_v8_set_user(nt_v8_rt *, uint64_t user);
 NT_API int32_t nt_v8_pump(nt_v8_rt *, int32_t max);
 /* Stops the running script from any thread. It fails with "execution was terminated". */
 NT_API void nt_v8_terminate(nt_v8_rt *);
+/* A script that runs for longer than this without a pause is stopped, and the page reads of it from
+ * nt_v8_take_uncaught. At first it is 15 s, and 0 is no limit. */
+NT_API void nt_v8_limit(nt_v8_rt *, uint32_t ms);
+/* While a host call waits for something else, such as the network, its time doesn't count. */
+NT_API void nt_v8_hold(nt_v8_rt *, int32_t on);
 NT_API void nt_v8_collect(nt_v8_rt *);
 NT_API void nt_v8_heap_stats(nt_v8_rt *, nt_v8_heap *out);
 NT_API void nt_v8_error(nt_v8_rt *, nt_v8_failure *out);
@@ -88,6 +97,8 @@ NT_API size_t nt_v8_copy(const nt_v8_text *from, uint8_t *out, size_t cap);
  * children, or is -1. The interface called Window is the class of the global objects. `args` is
  * described at nt.script.Member; a bad letter returns -1. */
 NT_API int32_t nt_v8_interface(nt_v8_rt *, const uint8_t *name, size_t len, int32_t parent);
+/* What nt.script.Interface.setup says. */
+NT_API void nt_v8_interface_setup(nt_v8_rt *, uint32_t iface, const uint8_t *source, size_t len);
 NT_API int32_t nt_v8_member(nt_v8_rt *, uint32_t iface, uint32_t kind, uint32_t op, const uint8_t *name, size_t len, const uint8_t *args, size_t args_len, double constant);
 
 /* Makes a global object ahead of time, which is most of the work of opening a world. Returns 0 if

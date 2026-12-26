@@ -24,6 +24,14 @@ pub enum Filter {
     TableRows
     /// Child elements with one of these tags, for `tBodies`, `rows` of a section and `cells`.
     ChildrenOf(Vec<nt.base.Atom>)
+    /// `select.options`.
+    Options
+    /// `select.selectedOptions`, which changes without the document.
+    SelectedOptions
+    /// `form.elements`.
+    Controls
+    /// The labels of the root.
+    Labels
 }
 
 pub enum What {
@@ -41,6 +49,11 @@ pub enum What {
     RuleStyle { rule: u32 }
     Rect { x: f64, y: f64, width: f64, height: f64 }
     Rects { rects: Vec<[f64; 4]> }
+    Validity { owner: nt.base.NodeRef }
+    Context2d { owner: nt.base.NodeRef }
+    /// A gradient or pattern, by its row in `Page.canvases`.
+    CanvasPaint { row: u32 }
+    Path { path: nt.canvas.Path }
 }
 
 pub struct Row {
@@ -53,6 +66,10 @@ pub struct Row {
 priv fn row_of(move what: What) -> Row { Row { what: move what, nodes: [], version: std.u64.MAX } }
 
 /// Rows of all these interfaces share one table, so an id alone names an object.
+/// What custom elements call into. See [[open_custom]].
+@derive(Copy)
+pub struct React { pub world: World, pub function: Value }
+
 pub struct Objects {
     pub rows: Vec<Row>
     priv free: Vec<u32>
@@ -62,6 +79,9 @@ pub struct Objects {
     priv pins: std.Map<u32, u32>
     /// Detached trees without wrappers, to be freed between tasks.
     pub loose: Vec<nt.base.NodeRef>
+    pub react: Option<React>
+    /// Gradients and patterns without wrappers, for `Page.canvases`.
+    pub dropped_paints: Vec<u32>
 }
 
 /// Boxed twice, like the page, so that taking it moves one word.
@@ -70,7 +90,7 @@ pub struct ObjectsSlot { priv inner: Box<Objects> }
 priv const OBJECTS_KEY: std.hot.BoxKey<ObjectsSlot> = std.hot.box_key<ObjectsSlot>()
 
 pub fn Objects.open() -> u64 {
-    let empty = Objects { rows: [row_of(.Free)], free: [], known: std.Map.new(), pins: std.Map.new(), loose: [] }
+    let empty = Objects { rows: [row_of(.Free)], free: [], known: std.Map.new(), pins: std.Map.new(), loose: [], react: .None, dropped_paints: [] }
     std.hot.box_new(ObjectsSlot { inner: Box.new(move empty) })
 }
 pub fn Objects.close(raw: u64) { let _ = std.hot.try_box_drop<ObjectsSlot>(raw) }
@@ -125,6 +145,7 @@ pub fn Objects.release(mut o: Objects, id: u32) {
     if id == 0 || id.to_u64() >= o.rows.len() || o.rows[id.to_u64()].what is .Free { return }
     let old = std.mem.replace(mut o.rows[id.to_u64()], row_of(.Free)).what
     if known_key(old) is .Some(key) { if (o.known.get(key) ?? 0) == id { let _ = o.known.remove(key) } }
+    if old is .CanvasPaint { row } { o.dropped_paints.push(row) }
     if old is .Static { nodes } {
         for r in nodes {
             let left = (o.pins.get(r.node.raw) ?? 1) - 1
@@ -145,12 +166,18 @@ priv fn known_key(row: What) -> Option<u64> {
             .ChildNodes => (root, 1)
             .Children => (root, 2)
             .TableRows => (root, 3)
+            .Options => (root, 7)
+            .SelectedOptions => (root, 8)
+            .Controls => (root, 9)
+            .Labels => (root, 10)
             _ => { return .None }
         }
         .Tokens { owner, attr } => (owner, 16 + attr.raw.to_u64())
         .Attrs { owner } => (owner, 4)
         .Data { owner } => (owner, 5)
+        .Validity { owner } => (owner, 11)
         .Style { owner, computed, .. } => if computed { return .None } else { (owner, 6) }
+        .Context2d { owner } => (owner, 8)
         // No node has this kind, so the rule can stand in its place.
         .RuleStyle { rule } => (nt.base.NodeRef { node: nt.base.NodeId { raw: rule }, generation: 0 }, 7)
         _ => { return .None }
@@ -164,9 +191,11 @@ priv fn owner_of(row: What) -> nt.base.NodeRef {
         .Tokens { owner, .. } => owner
         .Attrs { owner } => owner
         .Data { owner } => owner
+        .Validity { owner } => owner
         .RuleStyle { rule } => nt.base.NodeRef { node: nt.base.NodeId { raw: rule }, generation: 0 }
         .Style { owner, .. } => owner
         .Attr { owner, .. } => owner
+        .Context2d { owner } => owner
         _ => nt.base.NodeRef { node: nt.base.NodeId.none(), generation: 0 }
     }
 }
@@ -241,7 +270,8 @@ priv fn selects(p: nt.page.Page, filter: Filter, n: nt.base.NodeId) -> bool {
         .Named(name) => node.ns == .Html && p.doc.attr(n, nt.base.names.NAME) is .Some(v) && v == name
         .AnyOf(tags) | .ChildrenOf(tags) => is_html(p, n, tags)
         .Links => is_html(p, n, [nt.base.names.A, nt.base.names.AREA]) && p.doc.attr(n, nt.base.names.HREF).is_some()
-        .TableRows => false
+        .Options => is_html(p, n, [nt.base.names.OPTION])
+        .TableRows | .SelectedOptions | .Controls | .Labels => false
     }
 }
 
@@ -273,6 +303,12 @@ priv fn refresh(p: nt.page.Page, mut row: Row) {
         row.nodes.clear()
         let .Some(top) = p.doc.resolve(root) else { return }
         if filter is .TableRows { return add_table_rows(p, top, mut row.nodes) }
+        if filter is .Controls | .Labels | .SelectedOptions {
+            let all = if filter is .Controls { listed_controls(p, top) } else if filter is .Labels { labels_of(p, top) } else { p.selected_options(top) }
+            for x in all { row.nodes.push(x) }
+            if filter is .SelectedOptions { row.version = std.u64.MAX }
+            return
+        }
         let only_children = filter is .ChildNodes | .Children | .ChildrenOf(_)
         let at = p.doc.node(top).first
         while !at.is_none() {

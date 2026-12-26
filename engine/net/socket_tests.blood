@@ -1,0 +1,223 @@
+namespace nt.net
+
+/// A line to a server that does nothing by itself.
+struct Line { wire: Box<Vec<u8>>, events: Box<Vec<Event>>, url: Box<str>, canceled: u64 }
+
+fn with_line<R>(h: u64, f: (mut Line) -> R from { f }) -> Option<R> {
+    match std.hot.try_box_ticket<Line>(h, std.hot.box_key<Line>()) {
+        .Claimed(t) => {
+            let (lease, slot) = std.hot.box_open(move t)
+            let r = f(mut slot)
+            std.hot.box_restore(move lease, move slot)
+            .Some(r)
+        }
+        .Busy | .Invalid => .None
+    }
+}
+
+layer Wire(h: u64): Fetcher {
+    fn token() -> u64 { 0 }
+    fn start(move request: Request) {
+        assert request.stream
+        let _ = with_line(h) { mut l =>
+            let v = l.wire.view_of_mut()
+            v[0].push_bytes(request.body)
+            let u = l.url.view_of_mut()
+            u[0] = request.url.clone()
+        }
+    }
+    fn send(id: RequestId, bytes: [u8]) {
+        let _ = id
+        let _ = with_line(h) { mut l =>
+            let v = l.wire.view_of_mut()
+            v[0].push_bytes(bytes)
+        }
+    }
+    fn cancel(id: RequestId) {
+        let _ = id
+        let _ = with_line(h, { mut l => l.canceled += 1 })
+    }
+    fn poll(wait_ns: u64, mut out: Vec<Event>) {
+        let _ = wait_ns
+        let events = with_line(h) { mut l =>
+            let v = l.events.view_of_mut()
+            std.mem.take(mut v[0])
+        } ?? []
+        for e in move events { out.push(move e) }
+    }
+}
+
+fn new_line() -> u64 { std.hot.box_new(Line { wire: Box.new([]), events: Box.new([]), url: Box.new(""), canceled: 0 }) }
+
+fn arrive(h: u64, move e: Event) {
+    let slot = Option.Some(move e)
+    let _ = with_line(h) { mut l =>
+        let v = l.events.view_of_mut()
+        if std.mem.replace(mut slot, .None) is .Some(x) { v[0].push(move x) }
+    }
+}
+
+/// What went out since the last call.
+fn wire(h: u64) -> Vec<u8> {
+    with_line(h) { mut l =>
+        let v = l.wire.view_of_mut()
+        std.mem.take(mut v[0])
+    } ?? []
+}
+
+const ID: RequestId = RequestId { raw: 1 }
+
+fn hears(mut s: Session, h: u64, bytes: [u8]) -> str needs { Fetcher, std.sys.Fs, std.sys.Clock } {
+    arrive(h, .Data { id: ID, bytes: bytes.to_vec() })
+    let _ = s.step(0)
+    told(mut s)
+}
+
+/// Undoes the mask. Answers opcode and body.
+fn unmask(frame: [u8]) -> (u8, str) {
+    let n = (frame[1] & 127).to_u64()
+    assert frame[1] & 128 != 0 && n < 126 && frame.len() == 6 + n
+    (frame[0] & 15, std.text.from_utf8_lossy([frame[6 + i] ^ frame[2 + (i & 3)] for i in 0..n]))
+}
+
+fn connect(mut s: Session, move protocols: Vec<str>) -> RequestId {
+    let random: [u8; 32] = [0; 32]
+    // The example of RFC 6455.
+    let nonce = std.bytes.of_str("the sample nonce")
+    for i in 0..16 { random[i] = nonce[i] }
+    s.connect(Connect { url: url("ws://localhost:3000/live?a=1"), protocols: move protocols, owner: 1, from: url("http://localhost:3000/x"), random })
+}
+
+const YES: str = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: WebSocket\r\nconnection: keep-alive, Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSet-Cookie: seen=1\r\n"
+
+test "a socket opens, talks and says goodbye" {
+    let h = new_line()
+    provide { std.sys.Clock.Test, std.sys.MemFs, Wire(h) } {
+        let s = Session.new()
+        let _ = s.contexts[0].cookies.set_from_header(url("http://localhost:3000/"), "who=me", .SameSite, 0.0)
+        assert connect(mut s, ["chat", "other"]) == ID
+        assert s.awaited(1) == 1 && s.is_ready()
+        let _ = s.step(0)
+        assert with_line(h, { mut l => l.url.view_of()[0].clone() }) == .Some("http://localhost:3000/live?a=1")
+        let hello = std.text.from_utf8_lossy(wire(h))
+        assert hello.starts_with("GET /live?a=1 HTTP/1.1\r\nHost: localhost:3000\r\n") && hello.ends_with("\r\n\r\n")
+        for line in ["Origin: http://localhost:3000", "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==", "Sec-WebSocket-Protocol: chat, other", "Cookie: who=me"] {
+            assert hello.contains("\r\n$line\r\n")
+        }
+        // The answer comes in two pieces, the second with a message behind it.
+        assert hears(mut s, h, std.bytes.of_str(YES)) == ""
+        let rest = std.bytes.of_str("Sec-WebSocket-Protocol: chat\r\n\r\n")
+        rest.push_bytes([0x81, 5, 'H', 'e', 'l', 'l', 'o'])
+        assert hears(mut s, h, rest) == "SocketNews.Opened { protocol: chat };SocketNews.Message { is_text: true, bytes: [72, 101, 108, 108, 111] };"
+        assert s.awaited(1) == 0 && s.busy(1) == 1
+        assert s.contexts[0].cookies.header(url("http://localhost:3000/"), .SameSite, true, 0.0) == "who=me; seen=1"
+        assert s.log(0).len() == 1 && s.log(0)[0].status == 101 && s.log(0)[0].purpose == .WebSocket
+
+        s.send_message(ID, true, std.bytes.of_str("hé"))
+        let _ = s.step(0)
+        let sent = wire(h)
+        assert unmask(sent) == (1, "hé")
+        arrive(h, .Sent { id: ID, total: hello.len() + sent.len() })
+        let _ = s.step(0)
+        assert told(mut s) == "SocketNews.Drained { bytes: 3 };"
+
+        // A message in fragments, with a ping between them.
+        assert hears(mut s, h, [0x01, 1, 'a', 0x89, 1, '!', 0x80, 1, 'b']) == "SocketNews.Message { is_text: true, bytes: [97, 98] };"
+        assert unmask(wire(h)) == (10, "!")
+
+        s.end_socket(ID, 3001, "bye")
+        let _ = s.step(0)
+        assert unmask(wire(h)).0 == 8
+        // What the server said meanwhile is lost.
+        assert hears(mut s, h, [0x81, 1, 'x', 0x88, 5, 0x0b, 0xb9, 'b', 'y', 'e']) == "SocketNews.Closed { code: 3001, reason: bye, clean: true, detail:  };"
+        assert s.busy(1) == 0
+        arrive(h, .Finished { id: ID, timing: Timing.none(), received: 0 })
+        let _ = s.step(0)
+        assert told(mut s) == "" && !s.is_waiting()
+    }
+}
+
+/// Opens a socket and says how it went on after `answer`.
+fn after(answer: [u8]) -> str {
+    let h = new_line()
+    provide { std.sys.Clock.Test, std.sys.MemFs, Wire(h) } {
+        let s = Session.new()
+        let _ = connect(mut s, [])
+        let _ = s.step(0)
+        let said = hears(mut s, h, answer)
+        assert !s.is_waiting() && with_line(h, { mut l => l.canceled }) != .Some(0)
+        said
+    }
+}
+
+fn after_opening(bytes: [u8]) -> str {
+    let all = std.bytes.of_str("$YES\r\n")
+    all.push_bytes(bytes)
+    after(all)
+}
+
+test "what a server may not do ends the connection" {
+    assert after(std.bytes.of_str("HTTP/1.1 404 Not Found\r\n\r\n")).ends_with("Error during WebSocket handshake: Unexpected response code: 404 };")
+    assert after(std.bytes.of_str("HTTP/1.1 101 X\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: no\r\n\r\n")).contains("Incorrect 'Sec-WebSocket-Accept'")
+    assert after_opening([0x81, 0x81, 0, 0, 0, 0, 'x']).ends_with("A server must not mask any frames that it sends to the client. };")
+    assert after_opening([0xc1, 0]).contains("reserved1 = 1")
+    assert after_opening([0x83, 0]).contains("Unrecognized frame opcode: 3")
+    assert after_opening([0x09, 0]).contains("fragmented control frame")
+    assert after_opening([0x80, 0]).contains("unexpected continuation")
+    assert after_opening([0x01, 0, 0x81, 0]).contains("previous message is unfinished")
+    assert after_opening([0x81, 1, 0xff]).contains("Could not decode a text frame as UTF-8.")
+    assert after_opening([0x82, 127, 255, 255, 255, 255, 255, 255, 255, 255]).contains("Max frame length exceeded")
+    assert after_opening([0x88, 2, 3, 237]).contains("reserved status code")
+}
+
+test "a socket ends without a goodbye" {
+    let h = new_line()
+    provide { std.sys.Clock.Test, std.sys.MemFs, Wire(h) } {
+        let s = Session.new()
+        let _ = connect(mut s, [])
+        let _ = s.step(0)
+        arrive(h, .Failed { id: ID, reason: "net::ERR_CONNECTION_REFUSED", detail: "" })
+        let _ = s.step(0)
+        assert told(mut s).ends_with("detail: Error in connection establishment: net::ERR_CONNECTION_REFUSED };")
+        assert s.log(0)[0].error == "net::ERR_CONNECTION_REFUSED"
+        // A page that goes away takes its sockets along and hears nothing more.
+        let _ = connect(mut s, [])
+        let _ = s.step(0)
+        s.close_owner(1)
+        let _ = s.step(0)
+        assert s.busy(1) == 0 && !s.is_waiting() && told(mut s) == ""
+    }
+}
+
+/// What the page hears when `bytes` follow the handshake in pieces of `size`.
+fn heard_in(size: u64, bytes: [u8]) -> str {
+    let h = new_line()
+    provide { std.sys.Clock.Test, std.sys.MemFs, Wire(h) } {
+        let s = Session.new()
+        let _ = connect(mut s, [])
+        let _ = s.step(0)
+        let out = hears(mut s, h, std.bytes.of_str("$YES\r\n"))
+        let at: u64 = 0
+        while at < bytes.len() && !out.contains("Closed") {
+            let end = std.num.min(at + size, bytes.len())
+            out.push(hears(mut s, h, bytes[at..end]))
+            at = end
+        }
+        out
+    }
+}
+
+test "hostile frames sound the same in any pieces" (seed: u64) {
+    let d = Dice { state: seed }
+    for _ in 0..20 {
+        let bytes: Vec<u8> = []
+        for _ in 0..d.roll(8) + 1 {
+            let size = d.roll(5)
+            bytes.push([0x81u8, 0x82, 0x01, 0x02, 0x80, 0x00, 0x88, 0x89, 0x8a, 0xf1][d.roll(10)])
+            bytes.push(if d.roll(12) == 0 { 127 } else { size.to_u8() })
+            for _ in 0..size { bytes.push([0x61u8, 0xc3, 0xa9, 0x03, 0xe8][d.roll(5)]) }
+        }
+        let whole = heard_in(bytes.len(), bytes)
+        assert whole.starts_with("SocketNews.Opened") && heard_in(1, bytes) == whole && heard_in(3, bytes) == whole
+    }
+}
