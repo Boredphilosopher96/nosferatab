@@ -121,14 +121,17 @@ const visit = async (cases, i) => {
   const [ref, error] = await Promise.all([page.evaluate(SNAPSHOT), run(BROWSER, ['capture', file, '--out', dir, '--viewport', `${VIEW.width}x${VIEW.height}`])]);
   await page.close();
   if (!fs.existsSync(path.join(dir, 'styles.json'))) { bad++; console.log(`page ${file}: ${error}`); return; }
-  for (const e of [ref.styles.defaults, ...ref.styles.elements.map((x) => x.style)]) {
+  const act = JSON.parse(fs.readFileSync(path.join(dir, 'styles.json'), 'utf8'));
+  // The initial font is Times on the Mac, and has a longer name on Linux.
+  for (const e of [ref, { styles: act }].flatMap((x) => [x.styles.defaults, ...x.styles.elements.map((y) => y.style)])) {
     if (e['font-family'] === '"Times New Roman"') e['font-family'] = 'Times';
   }
-  const act = JSON.parse(fs.readFileSync(path.join(dir, 'styles.json'), 'utf8'));
   const geometry = compareGeometry(ref.geometry, JSON.parse(fs.readFileSync(path.join(dir, 'geometry.json'), 'utf8')));
   const result = compareStyles(ref.styles, act, geometry);
   values += result.elements * Object.keys(ref.styles.defaults).length;
   for (const d of result.diffs) {
+    // The snapshot of Chromium asks for markers of `list-item` alone, not of `inline list-item`.
+    if (d.kind === 'extra' && d.path.endsWith('::marker')) continue;
     const at = /section\[(\d+)\](.*)/.exec(d.path);
     const c = at ? cases[at[1] - 1] : ['', d.path];
     const where = !at || !at[2] ? 'section' : at[2].includes('>b') ? 'b' : 'div';
