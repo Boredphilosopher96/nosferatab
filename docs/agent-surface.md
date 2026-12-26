@@ -60,7 +60,8 @@ An agent pays for every word it reads and waits for every call. So:
 - **No call only to look or to wait.** `open` answers the outline too. `act` runs the page for up to half
   a second of page time, which takes no real time when nothing is due. Requests that run by then are
   waited for, for up to 3 s. One that never ends is waited for once.
-- **Long pages stay short.** A table row is one line, also when a grid keeps its pinned columns elsewhere. Over 4 KB with `open` and 10 KB with `snapshot`,
+- **Long pages stay short.** A table row is one line, also when a grid keeps its pinned columns elsewhere, and a grid
+  says how many of its columns are in the page. Over 4 KB with `open` and 10 KB with `snapshot`,
   siblings that are alike are folded after the fifth, and the rest is cut. `find` gets at all of it.
 - **Pictures are the dearest answer.** A viewport of 1280x720 costs about 1,200 tokens, ten times what
   `layout` does. So one that is shown is drawn at about 800x450, where text stays legible, and `detail`
