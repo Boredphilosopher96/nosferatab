@@ -3936,8 +3936,21 @@ static bool is_word(v8::Isolate *iso, Local<v8::String> s) {
 }
 static void make_friends(nt_v8_rt *rt, World *w) {
   Enter e(rt);
-  w->context.Get(rt->iso)->SetSecurityToken(nt_world(rt, w->friend_of->id)->context.Get(rt->iso)->GetSecurityToken());
+  Local<Value> token = w->friend_of ? nt_world(rt, w->friend_of->id)->context.Get(rt->iso)->GetSecurityToken() : w->friend_token.Get(rt->iso);
+  w->context.Get(rt->iso)->SetSecurityToken(token);
   w->friend_of = nullptr;
+  w->friend_token.Reset();
+}
+// Those who wait for the globals of a world that closes still belong together.
+static void leave_friends(nt_v8_rt *rt, World *w) {
+  for (auto &o : rt->worlds) {
+    if (!o || o.get() == w || o->friend_of != w) continue;
+    o->friend_of = w->friend_of == w ? nullptr : w->friend_of;
+    if (w->context.IsEmpty() && w->friend_token.IsEmpty()) continue;
+    Enter e(rt);
+    o->friend_of = nullptr;
+    o->friend_token.Reset(rt->iso, w->context.IsEmpty() ? w->friend_token.Get(rt->iso) : w->context.Get(rt->iso)->GetSecurityToken());
+  }
 }
 // Gives a world its globals, when something needs them for the first time.
 static void fill_world(nt_v8_rt *rt, World *w, World *heir) {
@@ -4006,13 +4019,14 @@ static void fill_world(nt_v8_rt *rt, World *w, World *heir) {
     }
     (void)cx->Global()->CreateDataProperty(cx, key, value);
   }
-  if (w->friend_of) make_friends(rt, w);
+  if (w->friend_of || !w->friend_token.IsEmpty()) make_friends(rt, w);
   nt_inspector_world(rt, w, true);
 }
 void nt_v8_share(nt_v8_rt *rt, uint32_t from, uint32_t to) {
   rt->shares = true;
   World *w = rt->worlds[to].get();
   w->friend_of = rt->worlds[from].get();
+  w->friend_token.Reset();
   if (!w->context.IsEmpty()) make_friends(rt, w);
 }
 void nt_v8_share_memory(nt_v8_rt *rt, uint32_t world) {
@@ -4034,7 +4048,10 @@ void nt_v8_set_token(nt_v8_rt *rt, uint32_t world, const uint8_t *token, size_t 
   Enter e(rt);
   nt_world(rt, world)->context.Get(rt->iso)->SetSecurityToken(literal(rt->iso, std::string(reinterpret_cast<const char *>(token), len)));
 }
-static int32_t page_in(Local<v8::Context> cx, nt_v8_page *o) {
+int32_t nt_v8_incumbent(nt_v8_rt *rt, int32_t first, nt_v8_page *o) {
+  if (!rt->shares || !rt->frame) return 0;
+  Enter e(rt);
+  Local<v8::Context> cx = first ? rt->iso->GetEnteredOrMicrotaskContext() : rt->iso->GetIncumbentContext();
   World *w = cx.IsEmpty() ? nullptr : world_of(cx);
   if (w) *o = w->group->page;
   return w != nullptr;
@@ -4048,16 +4065,6 @@ void nt_v8_running_terms(nt_v8_rt *rt, nt_v8_text *o) {
   if (!rt->iso->GetCurrentHostDefinedOptions().ToLocal(&options)) return;
   rt->lent = terms_in(rt->iso, options);
   if (!rt->lent.empty()) *o = {rt->lent.data() + 1, rt->lent.size() - 1};
-}
-int32_t nt_v8_incumbent(nt_v8_rt *rt, nt_v8_page *o) {
-  if (!rt->shares || !rt->frame) return 0;
-  Enter e(rt);
-  return page_in(rt->iso->GetIncumbentContext(), o);
-}
-int32_t nt_v8_entered(nt_v8_rt *rt, nt_v8_page *o) {
-  if (!rt->shares || !rt->frame) return 0;
-  Enter e(rt);
-  return page_in(rt->iso->GetEnteredOrMicrotaskContext(), o);
 }
 // Objects that a page still held when it closed. A handle carries its slot's use count, so whoever
 // drops one later does no harm.
@@ -4080,9 +4087,8 @@ static void drop_values(nt_v8_rt *rt, World *w) {
 }
 static void close_world(nt_v8_rt *rt, uint32_t id) {
   World *w = rt->worlds[id].get();
+  leave_friends(rt, w);
   if (w->context.IsEmpty()) {
-    for (auto &o : rt->worlds)
-      if (o && o->friend_of == w) o->friend_of = nullptr;
     std::erase(w->group->worlds, w);
     if (!--w->group->open) rt->groups.erase(w->group->id);
     rt->worlds[id].reset();

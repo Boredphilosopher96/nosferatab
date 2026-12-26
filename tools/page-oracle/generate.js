@@ -1,12 +1,12 @@
 // Asks real Chromium what happens in each case and writes the answers as a Blood table, which
-// app/page_rules_tests.blood plays back on our engine. Run from the repository root:
+// tests/page_rules_tests.blood plays back on our engine. Run from the repository root:
 //
 //     NODE_PATH=$(npm root -g) node tools/page-oracle/generate.js
 const { launch } = require('../pinned.js');
 const fs = require('fs');
 const { LOG, cases } = require('./cases.js');
 
-const OUT = 'app/page_rules_cases_tests.blood';
+const OUT = 'tests/page_rules_cases_tests.blood';
 const quoted = s => '"' + s.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n').replace(/\$/g, '$$$$') + '"';
 const settled = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 60))));
 const isKey = x => /^(Shift\+)?Tab$/.test(x);

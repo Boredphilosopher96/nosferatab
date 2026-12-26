@@ -77,7 +77,7 @@ Checked with Blood 0.0.23. Add what you learn, with how you checked it.
 - **In a static library a failed check ends the exported call, not the process** (`tools/build.sh`). The
   call returns zero. What it had open stays behind: `defer` does not run.
 - **An exported function costs 25 thread-local lookups to enter and leave on macOS,** where each one is a
-  call: 40 ns on an M1 Max, for every property that a script reads. `app/entry_mac.c` does the same steps with
+  call: 40 ns on an M1 Max, for every property that a script reads. `program/entry_mac.c` does the same steps with
   one lookup. It knows Blood 0.0.23 from the inside, so every other version and every other system gets Blood's
   own entry (`tools/build.sh` chooses). When you change the version of Blood, compare the two again, and run
   `tools/crash-test.mjs --in-call`. Blood could make this file unnecessary by keeping what
@@ -104,3 +104,21 @@ Checked with Blood 0.0.23. Add what you learn, with how you checked it.
 - **`let l = p.list[i].part` copies when `part` is owned,** also through a method that returns a view. A
   copy of a style sheet for each `insertRule` made 2,000 of them take 27 ms instead of 5. Read through
   small methods that return one field in place.
+
+## Memory of the compiler
+
+A test of the whole browser once took 13 to 15 GB to build, more than CI's machines have. Two things decide it:
+
+- **For each function, the compiler keeps tables of every type that its arguments can reach.** 400 made-up functions
+  with 2,500 types in reach took 2.6 GB, with 600 types 0.9. Most of our functions take a `Page`, which reaches
+  over a thousand. So a type that is a world of its own goes behind a number in `std.hot`, as pages themselves do:
+  `nt.layout.Kept` is a handle of 270 types and saved a fifth. Whoever makes one closes it, see `Page.end`.
+- **Exports are roots, also those of other packages' tests.** Each test holds every `@c_fn` and `@export` of its
+  package and of all packages below, with everything they call, and a `provide` of other services in there compiles
+  all of it once more. V8's five callbacks for its own tests were in every test of the program. So whatever exports
+  is in a package that nothing depends on: `program` (the shipped entry points, and the few tests that need the
+  real layers), `tests` (the browser with stand-ins) and `native/v8_tests`.
+
+Not worth trying again: the number of threads and `MALLOC_ARENA_MAX`.
+To measure, use a cache of its own (`BLOOD_CACHE_DIR=DIR`, after `blood pkg fetch`) and watch the process's memory.
+The highest point is short, right after all functions are checked.

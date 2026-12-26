@@ -1,0 +1,372 @@
+/// Functions of the page: `@function --f(--a <length>: 1px) returns <length> { result: … }` and `--f(…)` in
+/// values. Ported from ResolveFunctionInto and FlattenFunctionBody in Blink's `style_cascade.cc`.
+namespace nt.style
+
+/// One `@function` rule that applies.
+@derive(Eq)
+pub struct PageFunction {
+    name: nt.base.Atom
+    /// The shadow tree it is in, by its place in `Engine.scopes`.
+    scope: Option<u64>
+    parameters: Vec<LocalType>
+    returns: Option<nt.css.Syntax>
+    body: Vec<BodyItem>
+}
+
+/// A parameter, with its value when no argument is given.
+@derive(Eq)
+priv struct LocalType { name: nt.base.Atom, syntax: Option<nt.css.Syntax>, usual: Option<str> }
+
+/// A declaration in the body, in order. One with the name of `result` has no atom.
+@derive(Eq)
+priv struct BodyItem {
+    name: nt.base.Atom
+    text: str
+    /// One more than its place in `Functions.guarded`, or 0.
+    guard: u32
+}
+
+/// The functions of a page, sorted by name. Of those with the same name in one tree the last one counts.
+@derive(Eq)
+pub struct Functions {
+    all: Vec<PageFunction>
+    /// Declarations inside `@container`, by sheet and rule. Their conditions are for each element to answer.
+    pub guarded: Vec<(u32, u32)> = []
+    pub has_scopes: bool = false
+    /// The value of a call can differ between elements that are equal otherwise.
+    pub asks_element: bool = false
+    /// Some values have a type, or are chosen by a style.
+    pub needs_font: bool = false
+    /// Some types take addresses, which count from where the call stands.
+    pub has_address: bool = false
+    pub uses_attr: bool = false
+    pub uses_siblings: bool = false
+    pub uses_container_units: bool = false
+    pub uses_root_units: bool = false
+}
+
+pub fn Functions.new() -> Functions { Functions { all: [] } }
+
+pub fn Functions.is_empty(f: Functions) -> bool { f.all.is_empty() }
+
+/// Reads the rule `at` of a sheet. `applies` answers for `@media` and `@supports` inside.
+pub fn Functions.add(mut f: Functions, sheet: nt.css.Sheet, number: u32, at: u32, scope: Option<u64>, mut names: nt.base.Atoms, applies: u32 -> bool) {
+    let rule = sheet.rules[at.to_u64()]
+    let .Some(head) = nt.css.function_head(sheet.text, rule.prelude) else { return }
+    let made = PageFunction { name: names.intern(head.name), scope, parameters: [], returns: head.returns.clone(), body: [] }
+    if head.returns is .Some(t) { f.note_type(t) }
+    for p in head.parameters {
+        if p.syntax is .Some(t) { f.note_type(t) }
+        if p.usual is .Some(t) { f.note(t) }
+        made.parameters.push(LocalType { name: names.intern(p.name), syntax: p.syntax.clone(), usual: p.usual.clone() })
+    }
+    // Rows of `guarded` belong to the rule they stand for, so the innermost one is enough.
+    let i = at + 1
+    while i < rule.end {
+        let r = sheet.rules[i.to_u64()]
+        if r.kind is .Media | .Supports && !applies(i) {
+            i = std.num.max(r.end, i + 1)
+            continue
+        }
+        if r.kind == .FunctionDecls {
+            let guard: u32 = 0
+            let up = r.parent
+            while up != at && up != nt.css.NO_RULE {
+                if sheet.rules[up.to_u64()].kind == .Container && guard == 0 {
+                    f.guarded.push((number, i))
+                    f.asks_element = true
+                    guard = f.guarded.len().to_u32()
+                }
+                up = sheet.rules[up.to_u64()].parent
+            }
+            for k in r.decls.start..r.decls.end {
+                let d = sheet.decls[k.to_u64()]
+                let text = sheet.slice(d.value).to_owned()
+                f.note(text)
+                made.body.push(BodyItem { name: if d.is_custom() { d.name } else { nt.base.Atom.none() }, text, guard })
+            }
+        }
+        i += 1
+    }
+    if scope.is_some() { f.has_scopes = true }
+    f.all.push(move made)
+}
+
+/// What the text of a function needs from the elements that call it.
+priv fn Functions.note(mut f: Functions, text: view str) {
+    if has_attr(text) { f.uses_attr = true }
+    if asks_style(text) { f.needs_font = true }
+    if asks_place(text) { f.uses_siblings = true }
+    if text.contains("cq") { f.uses_container_units = true }
+    if names_root_unit(text) { f.uses_root_units = true }
+}
+
+priv fn Functions.note_type(mut f: Functions, t: nt.css.Syntax) {
+    f.needs_font = true
+    if t.has_address() { f.has_address = true }
+}
+
+/// Once all are there.
+pub fn Functions.finish(mut f: Functions) {
+    f.all.sort_by({ (a: PageFunction, b: PageFunction) -> Ordering => a.name.raw.cmp(b.name.raw) })
+    f.asks_element = f.asks_element || f.uses_attr || f.uses_siblings || f.has_scopes
+}
+
+/// The last function of that name in the first of `trees` that has one, and the place of that tree.
+/// 0 is the tree of the document, the others are one more than their place in `Engine.scopes`.
+priv fn Functions.find(f: Functions, name: nt.base.Atom, trees: [u32], from: u64) -> Option<(u64, u64)> {
+    let lo: u64 = 0
+    let hi = f.all.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if f.all[mid].name.raw <= name.raw { lo = mid + 1 } else { hi = mid }
+    }
+    for t in from..std.num.max(trees.len(), 1) {
+        let tree: u32 = if trees.is_empty() { 0 } else { trees[t] }
+        let i = lo
+        while i > 0 && f.all[i - 1].name == name {
+            i -= 1
+            let own: u32 = if f.all[i].scope is .Some(x) { x.to_u32() + 1 } else { 0 }
+            if own == tree { return .Some((i, t)) }
+        }
+    }
+    .None
+}
+
+/// A call under way.
+struct Frame {
+    function: u64
+    /// Which call of the element it is, from 1.
+    call: u32
+    /// Where the call stands: one more than another frame, whose variables can be seen from here too, or 0.
+    outer: u32
+    /// Where to look for the functions it calls.
+    tree: At
+    /// Arguments with their rows, or `None` for one that is invalid.
+    values: Vec<(nt.base.Atom, Option<u32>)>
+    locals: Vec<LocalVar>
+}
+
+struct LocalVar { name: nt.base.Atom, text: str, progress: Progress, position: u32, row: Option<u32> }
+
+/// Calls for one element. More would take long without giving much text.
+priv const MAX_CALLS: u32 = 50_000
+
+/// Whose declarations are filled: those of rules at `level`, see [[match_rules]].
+pub fn Substitution.set_level(mut s: Substitution, level: u8) {
+    s.tree = At { chain: 0, from: 0 }
+    for i in 0..s.chains.len() { if s.chains[i].0 == level { s.tree = At { chain: i, from: 0 } } }
+}
+
+/// `--name(argument, …)`.
+fn Substitution.replace_call(
+    mut s: Substitution, names: nt.base.Atoms, known: Registry, vars: Table<Vars>, mut texts: Table<str>, source: view str, k: nt.css.Token
+    span: nt.css.Span, mut out: Joined, depth: u32
+) -> bool needs { nt.text.Shaper } {
+    if known.functions.is_empty() || s.calls >= MAX_CALLS { return false }
+    let .Some(atom) = names.find(nt.css.text_of(source, k)) else { return false }
+    let trees: Vec<u32> = if s.tree.chain < s.chains.len() { s.chains[s.tree.chain].1.clone() } else { [] }
+    let .Some((index, tree)) = known.functions.find(atom, trees, s.tree.from) else { return false }
+    // Also in the arguments a call of the same function is a cycle.
+    for (open, position) in s.open_calls {
+        if open == index {
+            s.cycle = std.num.min(s.cycle, position)
+            return false
+        }
+    }
+    let position = s.running
+    s.running += 1
+    let around = s.cycle
+    s.cycle = NO_CYCLE
+    s.open_calls.push((index, position))
+    let frame = s.frame
+    let place = s.tree
+    let count = s.frames.len()
+    let taint = std.mem.replace(mut s.saw_taint, false)
+    let done = s.called(names, known, vars, mut texts, source, span, index, At { chain: s.tree.chain, from: tree }, depth)
+    let by_attr = std.mem.replace(mut s.saw_taint, taint)
+    s.frames.truncate(count)
+    s.frame = frame
+    s.tree = place
+    s.open_calls.truncate(s.open_calls.len() - 1)
+    let is_circular = s.in_cycle()
+    s.cycle = if s.cycle < position { std.num.min(around, s.cycle) } else { around }
+    if is_circular { return false }
+    let .Some(row) = done else { return false }
+    if by_attr { s.saw_taint = true }
+    if by_attr { append_tainted(mut out, nt.css.untainted(texts.row(row))) } else { append_all(mut out, texts.row(row)) }
+}
+
+/// The row of the result.
+priv fn Substitution.called(
+    mut s: Substitution, names: nt.base.Atoms, known: Registry, vars: Table<Vars>, mut texts: Table<str>, source: view str, span: nt.css.Span
+    index: u64, tree: At, depth: u32
+) -> Option<u32> needs { nt.text.Shaper } {
+    let f = known.functions.all[index]
+    let args = nt.css.function_arguments(source, span, f.parameters.len())?
+    let values: Vec<(nt.base.Atom, Option<u32>)> = []
+    let defaults: Vec<LocalVar> = []
+    // Arguments belong to where the call stands.
+    for i in 0..f.parameters.len() {
+        let p = f.parameters[i]
+        let row: Option<u32> = .None
+        if i < args.len() { row = s.typed_value(names, known, vars, mut texts, trim(source, args[i].start, args[i].end), p.syntax, p.name, depth) } else if p.usual.is_none() { return .None }
+        if row.is_none() && p.usual is .Some(t) { defaults.push(LocalVar { name: p.name, text: t.clone(), progress: .Waiting, position: 0, row: .None }) } else { values.push((p.name, row)) }
+    }
+    s.calls += 1
+    let call = s.calls
+    let outer = s.frame
+    s.tree = tree
+    if !defaults.is_empty() {
+        // They can refer to each other and to the arguments, as local variables do.
+        s.frames.push(Frame { function: index, call, outer, tree, values: values.clone(), locals: move defaults })
+        s.settle_locals(names, known, vars, mut texts, depth)
+        let done = s.frames.pop() ?? return .None
+        if s.in_cycle() { return .None }
+        for x in done.locals { values.push((x.name, x.row)) }
+    }
+    let result: Option<str> = .None
+    let locals: Vec<LocalVar> = []
+    for item in f.body {
+        if item.guard != 0 && !(s.holds.len() >= item.guard.to_u64() && s.holds[item.guard.to_u64() - 1]) { continue }
+        if item.name.is_none() {
+            result = .Some(item.text.clone())
+            continue
+        }
+        let is_new = true
+        for x in mut locals { if x.name == item.name {
+            x.text = item.text.clone()
+            is_new = false
+        } }
+        if is_new { locals.push(LocalVar { name: item.name, text: item.text.clone(), progress: .Waiting, position: 0, row: .None }) }
+    }
+    let text = result?
+    s.frames.push(Frame { function: index, call, outer, tree, values: move values, locals: move locals })
+    s.settle_locals(names, known, vars, mut texts, depth)
+    if s.in_cycle() { return .None }
+    s.typed_value(names, known, vars, mut texts, text, f.returns, nt.base.Atom.none(), depth)
+}
+
+/// Works out all variables of the last frame, which stays the one that is looked at.
+priv fn Substitution.settle_locals(
+    mut s: Substitution, names: nt.base.Atoms, known: Registry, vars: Table<Vars>, mut texts: Table<str>, depth: u32
+) needs { nt.text.Shaper } {
+    let at = s.frames.len() - 1
+    s.frame = s.frames.len().to_u32()
+    for i in 0..s.frames[at].locals.len() { let _row = s.settle_local(names, known, vars, mut texts, at, i, depth) }
+}
+
+/// The value of one variable of a frame. ResolveLocalVariable.
+priv fn Substitution.settle_local(
+    mut s: Substitution, names: nt.base.Atoms, known: Registry, vars: Table<Vars>, mut texts: Table<str>, at: u64, i: u64, depth: u32
+) -> Option<u32> needs { nt.text.Shaper } {
+    match s.frames[at].locals[i].progress {
+        .Waiting => { }
+        .Running => {
+            s.cycle = std.num.min(s.cycle, s.frames[at].locals[i].position)
+            return .None
+        }
+        _ => return s.frames[at].locals[i].row
+    }
+    let position = s.running
+    s.running += 1
+    s.frames[at].locals[i].progress = .Running
+    s.frames[at].locals[i].position = position
+    let around = s.cycle
+    s.cycle = NO_CYCLE
+    let frame = std.mem.replace(mut s.frame, at.to_u32() + 1)
+    let tree = std.mem.replace(mut s.tree, s.frames[at].tree)
+    let name = s.frames[at].locals[i].name
+    let text = s.frames[at].locals[i].text.clone()
+    let syntax: Option<nt.css.Syntax> = .None
+    for p in known.functions.all[s.frames[at].function].parameters { if p.name == name { syntax = p.syntax.clone() } }
+    let row = s.typed_value(names, known, vars, mut texts, text, syntax, name, depth)
+    if row is .Some(r) && wide_keyword(texts.row(r)) is .Some(word) {
+        row = s.wide_local(names, known, vars, mut texts, at.to_u32() + 1, name, word, depth)
+    }
+    if s.in_cycle() { row = .None }
+    s.frame = frame
+    s.tree = tree
+    s.cycle = if s.cycle < position { std.num.min(around, s.cycle) } else { around }
+    s.frames[at].locals[i].row = row
+    s.frames[at].locals[i].progress = .Valid
+    row
+}
+
+/// What a CSS-wide keyword means for a variable of a frame. GetKeywordVariableData.
+fn Substitution.wide_local(
+    mut s: Substitution, names: nt.base.Atoms, known: Registry, vars: Table<Vars>, mut texts: Table<str>, frame: u32, name: nt.base.Atom, word: nt.css.Wide, depth: u32
+) -> Option<u32> needs { nt.text.Shaper } {
+    let at = frame.to_u64() - 1
+    if word == .Initial { for (n, value) in s.frames[at].values { if n == name { return value } } }
+    if word != .Inherit { return .None }
+    let before = std.mem.replace(mut s.frame, s.frames[at].outer)
+    let row = lookup(mut s, names, known, vars, mut texts, name, depth + 1)
+    s.frame = before
+    row
+}
+
+/// What a variable of the calls under way stands for. The outer `None` is for a name that none of them has.
+fn Substitution.local_value(
+    mut s: Substitution, names: nt.base.Atoms, known: Registry, vars: Table<Vars>, mut texts: Table<str>, name: nt.base.Atom, depth: u32
+) -> Option<Option<u32>> needs { nt.text.Shaper } {
+    let frame = s.frame
+    while frame != 0 {
+        let at = frame.to_u64() - 1
+        for i in 0..s.frames[at].locals.len() {
+            if s.frames[at].locals[i].name == name { return .Some(s.settle_local(names, known, vars, mut texts, at, i, depth)) }
+        }
+        for (n, row) in s.frames[at].values { if n == name { return .Some(row) } }
+        frame = s.frames[at].outer
+    }
+    .None
+}
+
+/// The type of a parameter that can be seen from here, if there is one of that name. FindVariableType.
+fn Substitution.local_syntax(s: Substitution, known: Registry, name: nt.base.Atom) -> Option<Option<nt.css.Syntax>> {
+    let frame = s.frame
+    while frame != 0 {
+        let at = s.frames[frame.to_u64() - 1]
+        for p in known.functions.all[at.function].parameters { if p.name == name { return .Some(p.syntax.clone()) } }
+        frame = at.outer
+    }
+    .None
+}
+
+/// `text` with its substitutions, as a value of that type. ResolveTypedExpression.
+priv fn Substitution.typed_value(
+    mut s: Substitution, names: nt.base.Atoms, known: Registry, vars: Table<Vars>, mut texts: Table<str>, text: view str
+    syntax: Option<nt.css.Syntax>, name: nt.base.Atom, depth: u32
+) -> Option<u32> needs { nt.text.Shaper } {
+    let word = if name.is_none() { "result" } else { names.text(name).to_owned() }
+    if s.frame != 0 {
+        let f = s.frames[s.frame.to_u64() - 1]
+        word = nt.css.asker_in(names.text(known.functions.all[f.function].name), f.call, word)
+    }
+    let asker = std.mem.replace(mut s.asker, Asker.Local(word.clone()))
+    let randoms = std.mem.replace(mut s.randoms, 0)
+    let row = s.typed_text_of(names, known, vars, mut texts, text, syntax, word, depth)
+    s.asker = move asker
+    s.randoms = randoms
+    row
+}
+
+priv fn Substitution.typed_text_of(
+    mut s: Substitution, names: nt.base.Atoms, known: Registry, vars: Table<Vars>, mut texts: Table<str>, text: view str
+    syntax: Option<nt.css.Syntax>, word: view str, depth: u32
+) -> Option<u32> needs { nt.text.Shaper } {
+    let joined = Joined.new()
+    let ok = s.substitute(names, known, vars, mut texts, text, mut joined, depth + 1)
+    if !ok || s.in_cycle() { return .None }
+    let .Some(type_of) = syntax else { return .Some(texts.put(if joined.is_tainted { nt.css.tainted(joined.text) } else { std.mem.take(mut joined.text) })) }
+    if joined.is_tainted { s.saw_taint = true }
+    let v = type_of.read_on(nt.css.untainted(joined.text), word, mut s.randoms)?
+    // For an ordinary property the font is the one that this has now, as for `font-size` that of the parent.
+    if s.open != 0 && needs_font(v, s.env.is_root) && (s.stage == .Early || s.stage == .Sized && needs_line(v, s.env.is_root)) {
+        s.waits = true
+        return .None
+    }
+    if type_of.has_address() { v = s.based(v, s.block) }
+    let done = computed_text(type_of, v, if s.font is .Some(font) { font.clone() } else { FontGroup.initial() }, s.line, s.env)
+    .Some(texts.put(if joined.is_tainted { nt.css.tainted(done) } else { move done }))
+}

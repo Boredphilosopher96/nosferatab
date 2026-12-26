@@ -95,7 +95,7 @@ An agent pays for every word it reads and waits for every call. So:
   fits, the last line says `sign_in fits this page, secret: okta`. `open` and `sign_in` took 288 bytes in
   `harness/idp/check.py`. Filling the same three forms with `act` took 4 calls and 802 bytes.
 
-`app/agent_cost_tests.blood` holds whole tasks to a limit in bytes. `harness/agent/cost.mjs` does the same
+`tests/agent_cost_tests.blood` holds whole tasks to a limit in bytes. `harness/agent/cost.mjs` does the same
 tasks with Playwright's MCP server on Chromium, and compares tokens, calls, time, memory and CPU.
 
 Measured on an M1 Max on battery on 2026-12-26 at commit 6094294b, medians of 5 runs. Each cell is
