@@ -18,17 +18,21 @@
 typedef struct nt_net nt_net;
 typedef struct { const uint8_t *data; size_t len; } nt_net_bytes;
 
-/* For `flags`: accept any certificate, as Playwright's ignoreHTTPSErrors asks. */
-enum { NT_NET_ANY_CERTIFICATE = 1 };
-enum { NT_NET_RESPONSE, NT_NET_DATA, NT_NET_FINISHED, NT_NET_FAILED };
+/* For `flags`. ANY_CERTIFICATE: accept every certificate, as Playwright's ignoreHTTPSErrors asks.
+ * STREAM: only connect, with TLS for https, and then carry bytes both ways as they are, for WebSocket.
+ * The body goes out first, the method and the headers count for nothing, and FINISHED means that the
+ * server has closed the connection. */
+enum { NT_NET_ANY_CERTIFICATE = 1, NT_NET_STREAM = 2 };
+/* SENT: a stream has handed all bytes that it was given to the system. */
+enum { NT_NET_RESPONSE, NT_NET_DATA, NT_NET_FINISHED, NT_NET_FAILED, NT_NET_SENT };
 
 typedef struct {
   uint32_t kind, id;
   /* RESPONSE: the status, and the HTTP version times ten. */
   uint32_t status, http;
-  /* Milliseconds since the start, or -1: dns, connect, tls, send, first byte, finished. */
+  /* RESPONSE and FINISHED: milliseconds since the start, or -1: dns, connect, tls, send, first byte, finished. */
   double timing[6];
-  /* FINISHED: bytes of the body as they came, compressed or not. */
+  /* RESPONSE: bytes of the status line and the headers. FINISHED: bytes of the body as they came, compressed or not. SENT: bytes since the stream began. */
   uint64_t received;
   /* RESPONSE: the server's address and port, 0, the words after the
    * status, 0, then each header as name, 0, value, 0, in UTF-8. DATA: the bytes, already decompressed.
@@ -46,7 +50,9 @@ NT_API void nt_net_close(nt_net *);
  * is reported by a FAILED event, like any other failure. */
 NT_API void nt_net_start(nt_net *, uint64_t key, const uint8_t *method, size_t method_len, const uint8_t *url, size_t url_len,
                          const uint8_t *headers, size_t headers_len, const uint8_t *body, size_t body_len, uint32_t flags);
-/* No event for `key` follows. */
+/* More bytes for a stream. They wait until it is connected. */
+NT_API void nt_net_send(nt_net *, uint64_t key, const uint8_t *bytes, size_t len);
+/* Ends a request or a stream. No event for `key` follows. */
 NT_API void nt_net_cancel(nt_net *, uint64_t key);
 /* The same for all requests of a client. */
 NT_API void nt_net_leave(nt_net *, uint32_t client);
