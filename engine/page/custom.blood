@@ -1,14 +1,36 @@
 /// Which elements a page made custom, and the reactions that changes of the tree owe them.
+///
+/// An element looks for its definition in one registry: the one of its document, unless it was given
+/// another. `Doc` keeps only the exceptions, see [[nt.dom.Doc.registry_mark]].
 namespace nt.page
 
-/// A name that `customElements.define` was given.
+/// The registry that `window.customElements` is. Those that scripts make count up from here.
+pub const GLOBAL_REGISTRY: u32 = 0
+/// Nothing is looked up for the element.
+pub const NO_REGISTRY: u32 = 0xffff_ffff
+
+// What a definition has, see [[CustomName]].
+pub const HEARS_CONNECTED: u32 = 1
+pub const HEARS_DISCONNECTED: u32 = 2
+pub const HEARS_ADOPTED: u32 = 4
+pub const HEARS_MOVED: u32 = 8
+/// It may stand in for a form control.
+pub const HAS_FORM: u32 = 16
+pub const HEARS_FORM: u32 = 32
+pub const HEARS_DISABLED: u32 = 64
+pub const HEARS_RESET: u32 = 128
+pub const HEARS_RESTORE: u32 = 256
+pub const NO_SHADOW: u32 = 512
+pub const NO_INTERNALS: u32 = 1024
+
+/// What a registry was given with `define`.
 pub struct CustomName {
     pub name: nt.base.Atom
+    /// The name of its elements, which is another one if they are built-in ones with `is`.
+    pub local: nt.base.Atom
+    pub registry: u32
     pub observed: Vec<nt.base.Atom>
-    /// Whether the class has these callbacks.
-    pub connected: bool
-    pub disconnected: bool
-    pub adopted: bool
+    pub has: u32
 }
 
 /// A definition of another page, which its elements brought along. `group` is that page, and `index` the
@@ -20,40 +42,117 @@ pub const BROUGHT: u32 = 0x8000_0000
 
 @derive(Copy, Eq, Show)
 pub enum Reaction {
-    Upgrade, Connected, Disconnected, Attribute { name: nt.base.Atom }
+    Upgrade, Connected, Disconnected, Moved, Attribute { name: nt.base.Atom }
     /// It went from one document to another. `group` is the page of the old one, if that is another.
     Adopted { group: Option<u32>, old: nt.base.NodeRef, new: nt.base.NodeRef }
+    /// `form` is the one that it belongs to now.
+    Form { form: Option<nt.base.NodeRef> }
+    Disabled { is_on: bool }
+    Reset
 }
 
-/// The place of a name in `Page.custom`.
-pub fn Page.custom_named(p: Page, name: nt.base.Atom) -> Option<u32> {
-    match try p.custom_at.get(name.raw) { .Ok(i) => .Some(i), .Err(_) => .None }
+pub struct Customs {
+    /// Filled by `define` of any registry of this page.
+    pub defs: Vec<CustomName>
+    /// The place in `defs`, by registry and name.
+    priv at: std.Map<u64, u32>
+    /// The names that elements with a definition can have.
+    priv locals: std.Set<u32>
+    /// Definitions of other pages that elements here have.
+    pub brought: Vec<ForeignName>
+    /// The definition of each custom element whose name in the page's own registry doesn't say it, by node,
+    /// with the generation of the node.
+    priv bound: std.Map<u32, (u32, u32)>
+    /// Roots that are about to go to another document: node, old and new document.
+    priv adopting: Vec<(nt.base.NodeId, nt.base.NodeRef, nt.base.NodeRef)>
+    /// What each element still has to hear, in order. An operation inside of a callback also delivers
+    /// what is left for the elements that it concerns.
+    priv owed: std.Map<u32, Vec<(nt.base.NodeRef, Reaction)>>
+}
+
+pub fn Customs.new() -> Customs {
+    Customs { defs: [], at: std.Map.new(), locals: std.Set.new(), brought: [], bound: std.Map.new(), adopting: [], owed: std.Map.new() }
+}
+
+priv fn custom_key(registry: u32, name: nt.base.Atom) -> u64 { registry.to_u64() << 32 | name.raw.to_u64() }
+
+/// The registry in which an element, a shadow root or a document looks for definitions.
+pub fn Page.registry_of(p: Page, n: nt.base.NodeId) -> u32 {
+    if p.doc.registry_mark(n) is .Some(r) { return r }
+    if p.doc.node(n).flags & nt.dom.CONNECTED != 0 { return GLOBAL_REGISTRY }
+    let own = p.doc.owner(n)
+    if own != nt.dom.ROOT { return p.doc.registry_mark(own) ?? NO_REGISTRY }
+    // What a template holds belongs to a document of its own.
+    let at = n
+    while !at.is_none() {
+        if p.doc.kind(at) == .Fragment && !p.doc.host(at).is_none() { return NO_REGISTRY }
+        at = p.doc.parent_or_host(at)
+    }
+    GLOBAL_REGISTRY
+}
+
+/// The definition for elements called `local`, perhaps with `is`, in one registry.
+pub fn Page.custom_named(p: Page, registry: u32, local: nt.base.Atom, is: Option<view str>) -> Option<u32> {
+    if registry == NO_REGISTRY || !p.customs.locals.contains(local.raw) { return .None }
+    if p.customs.at.lookup(custom_key(registry, local)) is .Some(i) { if p.customs.defs[i.to_u64()].local == local { return .Some(i) } }
+    let .Some(word) = is else { return .None }
+    let .Some(name) = p.names.find(word) else { return .None }
+    let .Some(i) = p.customs.at.lookup(custom_key(registry, name)) else { return .None }
+    if p.customs.defs[i.to_u64()].local == local { .Some(i) } else { .None }
+}
+
+/// The definition that would make `n` custom.
+pub fn Page.custom_for(p: Page, n: nt.base.NodeId) -> Option<u32> {
+    let node = p.doc.node(n)
+    if node.kind != .Element || node.ns != .Html || !p.customs.locals.contains(node.name.raw) { return .None }
+    p.custom_named(p.registry_of(n), node.name, p.doc.is_name(n))
 }
 
 /// The definition that made `n` custom, or that would.
 pub fn Page.custom_of(p: Page, n: nt.base.NodeId) -> Option<u32> {
-    if p.brought_at.len() > 0 {
-        if (try p.brought_at.get(n.raw)).ok() is .Some((generation, i)) && generation == p.doc.handle(n).generation { return .Some(i) }
+    if p.customs.bound.len() > 0 {
+        if p.customs.bound.lookup(n.raw) is .Some((generation, i)) { if generation == p.doc.handle(n).generation { return .Some(i) } }
     }
-    p.custom_named(p.doc.node(n).name)
+    let node = p.doc.node(n)
+    if node.flags & nt.dom.CUSTOM == 0 { return p.custom_for(n) }
+    // It may be in a document without a registry by now.
+    p.customs.at.lookup(custom_key(GLOBAL_REGISTRY, node.name))
 }
 pub fn Page.custom_def(p: Page, i: u32) -> view CustomName {
-    if i >= BROUGHT { p.brought[(i - BROUGHT).to_u64()].def } else { p.custom[i.to_u64()] }
+    if i >= BROUGHT { p.customs.brought[(i - BROUGHT).to_u64()].def } else { p.customs.defs[i.to_u64()] }
 }
-pub fn Page.has_custom(p: Page) -> bool { !p.custom.is_empty() || !p.brought.is_empty() }
+@inline pub fn Page.has_custom(p: Page) -> bool { !p.customs.defs.is_empty() || !p.customs.brought.is_empty() }
+
+/// What the definition of a custom element has. 0 for any other element.
+pub fn Page.custom_has(p: Page, n: nt.base.NodeId) -> u32 {
+    if p.doc.node(n).flags & nt.dom.CUSTOM == 0 { return 0 }
+    match p.custom_of(n) { .Some(i) => p.custom_def(i).has, .None => 0 }
+}
+
+/// `n` is custom from now on, by the definition at `index`, or its constructor failed.
+pub fn Page.set_custom(mut p: Page, n: nt.base.NodeId, index: u32, worked: bool) {
+    if worked {
+        let def: view CustomName = p.custom_def(index)
+        let is_plain = index < BROUGHT && def.registry == GLOBAL_REGISTRY && def.name == def.local
+        let has_form = def.has & HAS_FORM != 0
+        if !is_plain { p.customs.bound.insert(n.raw, (p.doc.handle(n).generation, index)) }
+        if has_form { p.doc.set_form_custom(n) }
+    }
+    p.doc.set_custom(n, worked)
+}
 
 /// Keeps the definition of an element that came from another page.
 pub fn Page.bring_custom(mut p: Page, n: nt.base.NodeId, move from: ForeignName) {
-    let at = p.brought.find_index({ x => x.group == from.group && x.index == from.index }) ?? p.brought.len()
-    if at == p.brought.len() { p.brought.push(from) }
-    p.brought_at.insert(n.raw, (p.doc.handle(n).generation, BROUGHT + at.to_u32()))
+    let at = p.customs.brought.find_index({ x => x.group == from.group && x.index == from.index }) ?? p.customs.brought.len()
+    if at == p.customs.brought.len() { p.customs.brought.push(from) }
+    p.customs.bound.insert(n.raw, (p.doc.handle(n).generation, BROUGHT + at.to_u32()))
 }
 
 /// The custom elements at and below `top` belong to another document from now on.
 pub fn Page.tell_adopted(mut p: Page, top: nt.base.NodeId, group: Option<u32>, old: nt.base.NodeRef, new: nt.base.NodeRef) {
     let at = top
     while !at.is_none() {
-        if p.doc.node(at).flags & nt.dom.CUSTOM != 0 && p.custom_of(at) is .Some(i) && p.custom_def(i).adopted { react(mut p, at, .Adopted { group, old, new }) }
+        if p.custom_has(at) & HEARS_ADOPTED != 0 { react(mut p, at, .Adopted { group, old, new }) }
         at = p.doc.next_linked(at, top, false)
     }
 }
@@ -65,27 +164,50 @@ pub fn Page.will_adopt(mut p: Page, n: nt.base.NodeId, parent: nt.base.NodeId) {
     if old == new { return }
     let first = if p.doc.kind(n) == .Fragment { p.doc.node(n).first } else { n }
     while !first.is_none() {
-        p.adopting.push((first, p.doc.handle(old), p.doc.handle(new)))
+        p.customs.adopting.push((first, p.doc.handle(old), p.doc.handle(new)))
         first = if p.doc.kind(n) == .Fragment { p.doc.node(first).next } else { nt.base.NodeId.none() }
     }
 }
 
 pub fn Page.define_custom(mut p: Page, move c: CustomName) {
-    let _ = p.custom_at.insert(c.name.raw, p.custom.len().to_u32())
-    p.custom.push(c)
+    let _ = p.customs.at.insert(custom_key(c.registry, c.name), p.customs.defs.len().to_u32())
+    p.customs.locals.insert(c.local.raw)
+    p.customs.defs.push(c)
     p.upgrade_below(nt.dom.ROOT)
 }
 
+pub fn Page.react(mut p: Page, node: nt.base.NodeId, what: Reaction) { react(mut p, node, what) }
 priv fn react(mut p: Page, node: nt.base.NodeId, what: Reaction) { p.now.push(.Custom { node: p.doc.handle(node), what }) }
+
+/// Files reactions under their elements. Answers the elements in the order in which they are due.
+pub fn Page.owe_reactions(mut p: Page, all: [(nt.base.NodeRef, Reaction)]) -> Vec<nt.base.NodeRef> {
+    let out: Vec<nt.base.NodeRef> = []
+    let seen: std.Set<u32> = std.Set.new()
+    for x in all {
+        if seen.insert(x.0.node.raw) { out.push(x.0) }
+        let queue = p.customs.owed.remove(x.0.node.raw) ?? []
+        queue.push(x)
+        p.customs.owed.insert(x.0.node.raw, queue)
+    }
+    out
+}
+
+/// The next one that an element is owed.
+pub fn Page.next_reaction(mut p: Page, node: nt.base.NodeRef) -> Option<(nt.base.NodeRef, Reaction)> {
+    let .Some(queue) = p.customs.owed.remove(node.node.raw) else { return .None }
+    let first = (try queue.remove(0)).ok()
+    if !queue.is_empty() { p.customs.owed.insert(node.node.raw, queue) }
+    first
+}
+pub fn Page.owes_reactions(p: Page) -> bool { p.customs.owed.len() > 0 }
 
 /// Queues an upgrade for every element at or below `top` that has a definition and isn't custom yet,
 /// through shadow trees too.
 pub fn Page.upgrade_below(mut p: Page, top: nt.base.NodeId) {
-    if p.custom.is_empty() { return }
+    if p.customs.defs.is_empty() { return }
     let at = top
     while !at.is_none() {
-        let n = p.doc.node(at)
-        if n.kind == .Element && n.ns == .Html && n.flags & (nt.dom.CUSTOM | nt.dom.FAILED) == 0 && p.custom_named(n.name).is_some() { react(mut p, at, .Upgrade) }
+        if p.doc.node(at).flags & (nt.dom.CUSTOM | nt.dom.FAILED) == 0 && p.custom_for(at).is_some() { react(mut p, at, .Upgrade) }
         at = p.doc.next_linked(at, top, false)
     }
 }
@@ -96,25 +218,20 @@ priv fn react_to(mut p: Page, c: nt.dom.Change, deep: bool) {
         .Inserted { node } | .Removed { node, .. } => {
             let is_in = c is .Inserted { .. }
             let place = match c { .Removed { parent, .. } => parent, _ => node }
-            if is_in && p.adopting.find_index({ x => x.0 == node }) is .Some(i) {
-                let (_, old, new) = p.adopting[i]
+            if is_in && p.customs.adopting.find_index({ x => x.0 == node }) is .Some(i) {
+                let (_, old, new) = p.customs.adopting[i]
                 p.tell_adopted(node, .None, old, new)
             }
-            // In a document that nothing shows, elements hear of it, but none is upgraded.
             let is_shown = p.doc.node(place).flags & nt.dom.CONNECTED != 0
             if !is_shown && !(p.doc.has_documents() && p.doc.kind(p.doc.group_root(place)) == .Document) { return }
             let at = node
             while !at.is_none() {
                 let n = p.doc.node(at)
-                if n.kind == .Element && n.ns == .Html {
-                    if p.custom_of(at) is .Some(i) {
-                        let (connected, disconnected) = (p.custom_def(i).connected, p.custom_def(i).disconnected)
-                        if n.flags & nt.dom.CUSTOM != 0 {
-                            if is_in && connected { react(mut p, at, .Connected) }
-                            if !is_in && disconnected { react(mut p, at, .Disconnected) }
-                        } else if is_shown && is_in && i < BROUGHT && n.flags & nt.dom.FAILED == 0 { react(mut p, at, .Upgrade) }
-                    }
-                }
+                if n.flags & nt.dom.CUSTOM != 0 {
+                    let has = p.custom_has(at)
+                    if is_in && has & HEARS_CONNECTED != 0 { react(mut p, at, .Connected) }
+                    if !is_in && has & HEARS_DISCONNECTED != 0 { react(mut p, at, .Disconnected) }
+                } else if is_in && n.flags & nt.dom.FAILED == 0 && p.custom_for(at).is_some() { react(mut p, at, .Upgrade) }
                 if !deep && is_in { return }
                 at = p.doc.next_linked(at, node, false)
             }
