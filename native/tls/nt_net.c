@@ -20,6 +20,11 @@
 /* What Chromium allows for HTTP/1.1. */
 #define HOST_CONNECTIONS 6L
 #define TOTAL_CONNECTIONS 256L
+/* Chromium's limit for the headers of an answer. Ours counts its trailers and early hints too. */
+#define HEAD_MAX (256u << 10)
+/* What Chromium still reads of a body that nobody wants, so that the connection can be used again. */
+#define DRAIN_MAX (16u << 10)
+#define DRAIN_MS 5000
 
 #define FAIL_OUT_OF_MEMORY() (fputs("nt_net: out of memory\n", stderr), abort())
 
@@ -41,7 +46,10 @@ typedef struct job {
   uint8_t *body;
   size_t body_len;
   buffer head, reason;
-  size_t head_bytes;
+  size_t head_bytes, all_head_bytes;
+  /* Once cancelled: how much came since, and until when more may come. */
+  size_t drained;
+  uint64_t drain_until;
   /* Of a stream: `more` waits under the lock, and `out` from `out_at` belongs to the network thread. */
   buffer more, out;
   size_t out_at;
@@ -158,6 +166,25 @@ static void job_free(job *j) {
   free(j);
 }
 
+static uint64_t now_ms(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (uint64_t)t.tv_sec * 1000u + (uint64_t)t.tv_nsec / 1000000u;
+}
+
+/* The bodies of redirects and preflights are short, as a rule. */
+static int may_drain(const job *j) {
+  return j->answered && !j->paused && !(j->flags & NT_NET_STREAM) && ((j->status >= 300 && j->status < 400) || !strcmp(j->method, "OPTIONS"));
+}
+
+/* Whether a cancelled job stays until its body ends. */
+static int drains(job *j) {
+  if (!may_drain(j)) return 0;
+  uint64_t now = now_ms();
+  if (!j->drain_until) j->drain_until = now + DRAIN_MS;
+  return now < j->drain_until;
+}
+
 /* ---- Callbacks of curl, on the network thread. */
 
 static size_t on_body(char *data, size_t size, size_t n, void *user) {
@@ -167,7 +194,8 @@ static size_t on_body(char *data, size_t size, size_t n, void *user) {
   pthread_mutex_lock(&net->lock);
   if (j->cancelled) {
     pthread_mutex_unlock(&net->lock);
-    return CURL_WRITEFUNC_ERROR;
+    j->drained += len;
+    return may_drain(j) && j->drained <= DRAIN_MAX ? len : CURL_WRITEFUNC_ERROR;
   }
   if (net->queued >= QUEUE_MAX) {
     net->full = 1;
@@ -224,6 +252,8 @@ static void read_timing(job *j, double t[6]) {
 static size_t on_header(char *line, size_t size, size_t n, void *user) {
   job *j = user;
   size_t whole = size * n, len = whole;
+  j->all_head_bytes += whole;
+  if (j->all_head_bytes > HEAD_MAX) return 0;
   if (j->answered) return whole; /* A trailer. */
   j->head_bytes += whole;
   while (len && (line[len - 1] == '\n' || line[len - 1] == '\r')) len--;
@@ -282,6 +312,7 @@ static size_t on_header(char *line, size_t size, size_t n, void *user) {
 /* The names that Chromium reports, which tests and agents know. */
 static const char *failure_name(job *j, CURLcode code) {
   long os = 0;
+  if (j->all_head_bytes > HEAD_MAX) return "net::ERR_RESPONSE_HEADERS_TOO_BIG";
   switch (code) {
     case CURLE_COULDNT_RESOLVE_HOST: return "net::ERR_NAME_NOT_RESOLVED";
     case CURLE_COULDNT_RESOLVE_PROXY:
@@ -509,7 +540,7 @@ static void *run(void *user) {
     job *gone = NULL;
     for (job **at = &net->running; *at;) {
       job *j = *at;
-      if (j->cancelled || closing) {
+      if ((j->cancelled && !drains(j)) || closing) {
         *at = j->next;
         j->next = gone;
         gone = j;
