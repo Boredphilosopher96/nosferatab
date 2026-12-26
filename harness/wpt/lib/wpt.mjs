@@ -99,9 +99,20 @@ export class Server {
     let log = '';
     for (const s of [self.child.stdout, self.child.stderr]) s.on('data', (d) => { log = (log + d).slice(-4000); });
     self.child.on('exit', () => { self.gone = true; });
-    const answers = () => new Promise((resolve) => {
-      http.get(`${self.origin}/resources/testharness.js`, (r) => { r.resume(); resolve(r.statusCode === 200); }).on('error', () => resolve(false));
+    const answer = () => new Promise((resolve) => {
+      http.get(`${self.origin}/websockets/constants.sub.js`, (r) => {
+        let text = '';
+        r.on('data', (d) => { text += d; }).on('end', () => resolve(r.statusCode === 200 ? text : '')).on('error', () => resolve(''));
+      }).on('error', () => resolve(''));
     });
+    const listens = (at) => new Promise((resolve) => {
+      const s = net.connect(at, HOST, () => { s.destroy(); resolve(true); }).on('error', () => resolve(false));
+    });
+    // The one for sockets is a server of its own, and starts later.
+    const answers = async () => {
+      const sockets = /'ws';\s*__PORT = "(\d+)"/.exec(await answer());
+      return sockets !== null && listens(Number(sockets[1]));
+    };
     for (let i = 0; !(await answers()); i++) {
       if (self.gone || i > 600) { self.stop(); throw new Error(`the tests' server did not start\n${log}`); }
       await new Promise((r) => setTimeout(r, 100));

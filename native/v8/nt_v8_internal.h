@@ -221,6 +221,7 @@ struct World {
   bool shares_memory = false;  // see nt_v8_share_memory
   std::string name;
   World *friend_of = nullptr;  // whose objects its scripts may use, until both have globals
+  v8::Global<v8::Value> friend_token;  // that of a friend who closed before
   v8::Global<v8::Context> context;
   v8::Global<v8::Map> held;  // what the global object holds
   v8::Global<v8::Function> dom_exception;
