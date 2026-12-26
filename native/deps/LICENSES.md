@@ -9,7 +9,7 @@ program under the MIT license.
 | V8 15.8 | [rusty_v8](https://github.com/denoland/rusty_v8/blob/v158.1.0/LICENSE) archive | [BSD 3-Clause](https://github.com/v8/v8/blob/15.8.62/LICENSE); the archive's bindings are MIT |
 | In that archive: Abseil, Highway, simdutf, fast_float, dragonbox | V8's `third_party` | Apache 2.0, MIT or Boost 1.0, at the choice each one gives |
 | In that archive: libc++ and libc++abi | LLVM | [Apache 2.0 with LLVM exception](https://github.com/llvm/llvm-project/blob/main/LICENSE.TXT) |
-| In that archive: ICU 78 and its data | Unicode | [Unicode License v3](https://www.unicode.org/license.txt) |
+| In that archive: ICU 78 and its data, of which `icu_data.c` drops the parts nobody reads | Unicode | [Unicode License v3](https://www.unicode.org/license.txt) |
 | temporal_capi 0.2.3 and temporal_rs | [boa-dev/temporal](https://github.com/boa-dev/temporal) | MIT or Apache 2.0 |
 | Crates below them: icu_calendar, zerovec, zoneinfo64 and others of ICU4X | [ICU4X](https://github.com/unicode-org/icu4x) | Unicode License v3 |
 | Crates below them: calendrical_calculations | ICU4X | Apache 2.0 |
@@ -21,5 +21,5 @@ program under the MIT license.
 | In that archive: Wuffs | Skia's `third_party` | Apache 2.0 or MIT |
 | In that archive: FreeType, on Linux | Skia's `third_party` | FreeType License. Portions of this software are copyright The FreeType Project, all rights reserved |
 | HarfBuzz 13.1 | skia-builder archive | [Old MIT](https://github.com/harfbuzz/harfbuzz/blob/main/COPYING) |
-| ICU 78.2 and its data | skia-builder archive | Unicode License v3 |
+| ICU 78.2, which reads the data of V8's ICU | skia-builder archive | Unicode License v3 |
 | libcurl | The operating system's own copy | [curl license](https://curl.se/docs/copyright.html) |

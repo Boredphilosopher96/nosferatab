@@ -8,6 +8,10 @@
 # Each one is a single object file whose only visible symbols are the functions in its header. V8
 # and Skia bring different C++ runtimes and two copies of ICU, and this keeps them apart.
 #
+# Both copies of ICU are version 78 and read the same data, 10 MB. It is V8's, as Chromium has it, in a
+# library of its own, libnt_icudata.a. v8 and text each get a copy of that file, so that either can be
+# built and tested alone. The linker takes the first one it finds, so the program has the data once.
+#
 # Usage: native/deps/build.sh [v8] [skia] [text]     (default: all)
 # Needs Clang, git, curl, unzip and, for V8, cargo. Downloads go to native/deps/cache, or to
 # $NT_DEPS_CACHE. A library is rebuilt only when something it is made from has changed.
@@ -120,12 +124,38 @@ seal() {
   # V8 functions with a std type in their signature compile here but are not in the archive.
   name=$(nm "$out" 2>/dev/null | awk 'NF > 1 && $(NF-1) == "U" { print $NF }' | grep -E '^_*Z.*(2v8|12v8_inspector|Sk[A-Z])|^_?(hb|v8|temporal)_' || true)
   if [ -n "$name" ]; then echo "native/deps: undefined in $out: $name" >&2; rm -f "$out"; exit 1; fi
+  if nm "$out" 2>/dev/null | grep -E ' [^U] _?icudt[0-9]+_dat$'; then echo "native/deps: $out has ICU's data in it" >&2; rm -f "$out"; exit 1; fi
+}
+
+# icu_data TMP OUT: makes a library of the data in $TMP/libv8.a, without the parts nobody reads.
+icu_data() {
+  local tmp=$1 out=$2 section symbol=icudt78_dat
+  clang -O2 -Wall -Werror "$here/icu_data.c" -o "$tmp/icu_data"
+  "$tmp/icu_data" "$tmp/libv8.a" "$tmp/icu.dat"
+  if [ $os = macos ]; then section=__TEXT,__const symbol=_$symbol; else section='.rodata,"a"'; fi
+  {
+    printf '.section %s\n.globl %s\n.p2align 4\n%s:\n.incbin "%s"\n' "$section" $symbol $symbol "$tmp/icu.dat"
+    # Otherwise the linker would ask for a stack that can run code.
+    if [ $os = linux ]; then printf '.type %s, @object\n.size %s, . - %s\n.section .note.GNU-stack,"",@progbits\n' $symbol $symbol $symbol; fi
+  } > "$tmp/icu_data.s"
+  clang $([ $os = macos ] && echo -arch arm64) -c "$tmp/icu_data.s" -o "$tmp/nt_icudata.o"
+  mkdir -p "$(dirname "$out")"
+  rm -f "$out"
+  ar rcs "$out" "$tmp/nt_icudata.o"
+}
+# without_data ARCHIVE: takes ICU's data out of an archive, so that the sealed object asks for it.
+without_data() {
+  local member
+  member=$(ar t "$1" | grep 'icudtl_dat\.o$')
+  ar d "$1" "$member"
 }
 
 build_v8() {
   local tmp=$1 inc lib
   inc=$(headers v8-headers /include/ '/LICENSE*')/include
   gunzip -c "$(file v8-lib)" > "$tmp/libv8.a"
+  icu_data "$tmp" "$native/v8/lib/libnt_icudata.a"
+  without_data "$tmp/libv8.a"
   # The archive is built with compressed pointers, and the headers must know: heaps are a third smaller.
   for src in nt_v8 nt_v8_inspector; do
     compile "$tmp" "$native/v8/$src.cc" -isystem "$inc" -DV8_COMPRESS_POINTERS -DV8_31BIT_SMIS_ON_64BIT_ARCH
@@ -152,17 +182,22 @@ build_text() {
   sk=$(unpacked_skia)
   hb=$(headers harfbuzz-headers '/src/hb*.h' /COPYING)
   icu=$(headers icu-headers /icu4c/source/common/unicode/ /icu4c/source/i18n/unicode/ /LICENSE)/icu4c/source
+  gunzip -c "$(file v8-lib)" > "$tmp/libv8.a"
+  icu_data "$tmp" "$native/text/lib/libnt_icudata.a"
+  cp "$(skia_libs "$sk")/libskunicode_icu.a" "$tmp/libicu.a"
+  chmod u+w "$tmp/libicu.a"
+  without_data "$tmp/libicu.a"
   # Skia's build of ICU has no version suffix on its functions.
   compile "$tmp" "$native/text/nt_text.cc" -DU_DISABLE_RENAMING=1 -isystem "$hb/src" -isystem "$icu/common" -isystem "$icu/i18n"
   seal "$native/text/lib/libnt_text.a" "$native/text/nt_text.h" 'nt_hb_|nt_icu_' \
-    "$tmp/nt_text.o" "$(skia_libs "$sk")/libskshaper.a" "$(skia_libs "$sk")/libskunicode_icu.a"
+    "$tmp/nt_text.o" "$(skia_libs "$sk")/libskshaper.a" "$tmp/libicu.a"
 }
 
 [ $# -gt 0 ] || set -- v8 skia text
 for lib in "$@"; do
   case $lib in v8|skia|text) ;; *) echo "native/deps: no library named $lib" >&2; exit 2 ;; esac
   stamp=$native/$lib/lib/stamp
-  want=$( (cat "$here/lock.txt" "$here/build.sh" "$here"/temporal/Cargo.* "$native/$lib"/*.c* "$native/$lib"/*.h "$native/skia/nt_sk.h"; "$cxx" --version) | sha256 | cut -d' ' -f1)
+  want=$( (cat "$here/lock.txt" "$here/build.sh" "$here/icu_data.c" "$here"/temporal/Cargo.* "$native/$lib"/*.c* "$native/$lib"/*.h "$native/skia/nt_sk.h"; "$cxx" --version) | sha256 | cut -d' ' -f1)
   if [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$want" ]; then echo "$lib: up to date"; continue; fi
   work=$(mktemp -d)
   trap 'rm -rf "$work"' EXIT
