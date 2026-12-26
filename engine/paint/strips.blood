@@ -162,7 +162,7 @@ pub fn Hasher.hash(mut h: Hasher, list: List, area: Tile, rows: u32, across: u32
     h.whole.clear()
     h.steps.clear()
     if area.w <= 0 || area.h <= 0 || rows == 0 || across == 0 { return }
-    let grid = Grid { area, rows, across, columns: parts(area.w, across), strips: parts(area.h, rows) }
+    let grid = Net { area, rows, across, columns: parts(area.w, across), strips: parts(area.h, rows) }
     // A cell of another place or scale is another picture.
     let seed = std.hash.mix64(area.scale.to_bits().to_u64() << 32 ^ area.x.to_u32().to_u64()) ^ std.hash.mix64(area.w.to_u32().to_u64() << 32 | rows.to_u64())
     let high = rows.to_i64()
@@ -219,11 +219,26 @@ pub fn Hasher.hash(mut h: Hasher, list: List, area: Tile, rows: u32, across: u32
                 s.hash = mix(s.hash, code)
                 s.flat = true
             }
+            OP_PLANE => {
+                step.kind = .Open
+                // Its insides show wherever the plane is, whichever cell they would lie in.
+                h.stack.push(s)
+                s.hash = mix(s.hash, code)
+                s.flat = true
+                s.layer = .None
+            }
             OP_CLIP_RECT | OP_CLIP_RRECT => {
                 s.hash = mix(s.hash, code)
                 if w.u(w.count - 1) & CLIP_OUT == 0 { s.clip = s.reach(w.rect(0), 0.0) }
             }
             OP_CLIP_PATH | OP_CLIP_INK => { s.hash = mix(s.hash, code) }
+            OP_SHEET => {
+                // Cells have no tiles, so it is a group like others here.
+                step.kind = .Open
+                h.stack.push(s)
+                s.hash = mix(s.hash, code)
+                s.layer = .None
+            }
             OP_LAYER | OP_FILTER_LAYER => {
                 let bounds = w.rect(2)
                 if op == OP_FILTER_LAYER { bounds = bounds.grown(filter_reach(w, 6), 0.0, 0.0) }
@@ -287,10 +302,10 @@ priv fn gathered(out: Vec<u64>, cells: std.Range) -> u64 {
 }
 
 @derive(Copy)
-priv struct Grid { area: Tile, rows: u32, across: u32, columns: u64, strips: u64 }
+priv struct Net { area: Tile, rows: u32, across: u32, columns: u64, strips: u64 }
 
 /// Adds `code` to the hashes of the cells that `r` lies in, and of what is above and below the area.
-priv fn Grid.touch(g: Grid, mut out: Vec<u64>, mut beyond: [u64; 2], r: Bounds, code: u64) -> Cells {
+priv fn Net.touch(g: Net, mut out: Vec<u64>, mut beyond: [u64; 2], r: Bounds, code: u64) -> Cells {
     let c = g.place(r)
     for y in c.y0..c.y1 {
         let row = y.to_u64() * g.columns
@@ -304,7 +319,7 @@ priv fn Grid.touch(g: Grid, mut out: Vec<u64>, mut beyond: [u64; 2], r: Bounds, 
 }
 
 /// The cells that `r` lies in.
-priv fn Grid.place(g: Grid, r: Bounds) -> Cells {
+priv fn Net.place(g: Net, r: Bounds) -> Cells {
     let (x0, x1) = touched(r.x0 - g.area.x.to_f32(), r.x1 - g.area.x.to_f32(), g.across, g.columns)
     let (y0, y1) = touched(r.y0 - g.area.y.to_f32(), r.y1 - g.area.y.to_f32(), g.rows, g.strips)
     if x0 < x1 && y0 < y1 { Cells { x0, y0, x1, y1 } } else { NO_CELLS }
@@ -388,7 +403,8 @@ priv fn drawn(op: u32, w: Args, reach: f32) -> Bounds {
         OP_STROKE_PATH => path(w, 5).grown(w.f(0).abs() * 2.0, 0.0, 0.0)
         OP_SHAPE => {
             let from = shape_at(w)
-            let b = if w.u(0) & SHAPE_TEXT != 0 { glyphs(w, from + 2, w.f(from + 1) * reach) } else { path(w, from) }
+            let b = if w.u(0) & SHAPE_TEXT != 0 { glyphs(w, from + (if w.u(0) & SHAPE_MARKS != 0 { 5 } else { 2 }), w.f(from + 1) * reach) } else { path(w, from) }
+            if w.u(0) & SHAPE_SHADOW != 0 { return b.grown(blur(w.f(9)), w.f(5), w.f(8)) }
             // Square ends reach further than half the width, and a miter as far as its limit.
             if w.u(0) & SHAPE_STROKE != 0 { b.grown(w.f(5).abs() * std.num.max(1.0, w.f(8)), 0.0, 0.0) } else { b }
         }
@@ -498,6 +514,7 @@ pub fn raster_changes<T: std.Portable, S: Sink<T> + std.Shareable>(
     for k in 0..changed.len() { if changed[k] && whole[k] { has_whole = true } }
     // Whole strips are drawn from the whole list, which is read once for all of them.
     let drawing = if has_whole { Raster.open_drawing(bytes, area) } else { 0 }
+    let frame = Grid { across: 0, down: 0, w: 0, h: 0, shown: area }
     std.tasks.par_for_chunks_mut(mut out, step, |k, mut part| {
         let y = k * rows.to_u64()
         if y < area.h.to_u64() && k < changed.len() && changed[k] {
@@ -513,7 +530,7 @@ pub fn raster_changes<T: std.Portable, S: Sink<T> + std.Shareable>(
                 // Rows of its neighbors that a whole strip needs come from the whole list.
                 if !whole[k] { drawn.hasher.pick(bytes, i.to_u32(), k.to_u32(), mut near) }
                 let line = width.to_u32() * 4
-                let is_drawn = if whole[k] { Raster.replay_part(drawing, bytes, tile, mut pixels, line) } else { Raster.replay(near, tile, mut pixels, line) }
+                let is_drawn = if whole[k] { Raster.replay_tiles(drawing, bytes, tile, frame, mut pixels, line) } else { Raster.replay(near, tile, mut pixels, line) }
                 if is_drawn { sink.cell(k.to_u32(), x.to_u32(), pixels, width.to_u32(), mut part) } else { refused.store(true, .Relaxed) }
             }
         }
