@@ -12,6 +12,9 @@ pub struct ShapeOptions {
     pub word_spacing: f32 = 0.0
     /// A space at the very start of the text gets word spacing only when spaces are preserved.
     pub preserve_spaces: bool = false
+    /// Nothing changes across a space, as in Blink's canvas (`CachingWordShapeIterator`). Layout shapes
+    /// lines as a whole instead, where fonts can move a letter and a space closer together.
+    pub word_by_word: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -172,6 +175,7 @@ pub fn Text.shape(mut t: Text, set: FontSetId, text: view str, segments: Segment
     out.start = start
     out.end = end
     out.rtl = options.rtl
+    t.last_word = .None
     if start >= end { return }
     let i = segments.find(start)
     let at = start
@@ -183,7 +187,10 @@ pub fn Text.shape(mut t: Text, set: FontSetId, text: view str, segments: Segment
         i += 1
     }
     out.sort_runs()
-    if options.letter_spacing != 0.0 || options.word_spacing != 0.0 { out.add_spacing(text, options) }
+    if options.letter_spacing != 0.0 || options.word_spacing != 0.0 {
+        out.add_spacing(text, options)
+        t.last_word = .None
+    }
     out.sum_runs()
 }
 
@@ -206,7 +213,25 @@ fn Text.shape_segment(mut t: Text, set: u64, text: view str, start: u64, end: u6
     let spaced = options.letter_spacing != 0.0
     let fallback = Fallback { stage: .Families, index: 0, first: .None }
     let vs: VsMode = .Strict
+    // `ApplyFontVariantEmojiOnFallbackPriority` and `GetVariationSelectorModeFromFontVariantEmoji`
+    let kind = segment.kind
+    let selectors: Selectors = .Strict
+    if t.sets[set].special is .Some(x) && x.emoji != .Normal {
+        selectors = match x.emoji { .Text => .Text, .Emoji => .Emoji, _ => .Unicode }
+        if !kind.has_vs() && x.emoji != .Unicode { kind = if x.emoji == .Emoji { .Emoji } else { .Text } }
+    }
     let head: u64 = 0
+    if options.word_by_word {
+        let part = ShapeOptions { word_by_word: false, ..options }
+        let at = start
+        while at < end {
+            let to = at + 1
+            if b[at] != ' ' { while to < end && b[to] != ' ' { to += 1 } }
+            t.shape_segment(set, text, at, to, segment, part, mut out)
+            at = to
+        }
+        return
+    }
     t.scratch.queue.clear()
     t.scratch.asked.clear()
     t.scratch.returned.clear()
@@ -224,9 +249,10 @@ fn Text.shape_segment(mut t: Text, set: u64, text: view str, start: u64, end: u6
                 t.scratch.asked.clear()
                 t.scratch.returned.clear()
                 vs = .Ignore
+                selectors = .Ignore
             }
             let found: Option<Candidate> = .None
-            if pending_hint(b, t.scratch.queue.view_of()[head..]) is .Some(hint) { found = t.next_font(set, segment.kind, mut fallback, hint, b, head) }
+            if pending_hint(b, t.scratch.queue.view_of()[head..]) is .Some(hint) { found = t.next_font(set, kind, mut fallback, hint, b, head) }
             if found is .Some(c) { font = c } else { break }
             marked = false
             // Drop finished work, so the queue doesn't grow with each font.
@@ -242,7 +268,7 @@ fn Text.shape_segment(mut t: Text, set: u64, text: view str, start: u64, end: u6
         let run = Run { font: font.font, size, rtl: options.rtl, script: nt.text.unicode.script_tag(segment.script) }
         if caps == .Normal {
             Shaper.shape(
-                run, text, Span { start: item.start, end: item.end, ignore_vs: vs == .Ignore }, t.sets[set].locale
+                run, text, Span { start: item.start, end: item.end, vs: selectors }, t.sets[set].language
                 t.sets[set].features_for(font, spaced), mut t.scratch.glyphs
             )
         } else {
@@ -261,7 +287,7 @@ fn Text.shape_segment(mut t: Text, set: u64, text: view str, start: u64, end: u6
             // `SmallCapsFontData`, which counts from the computed size.
             if how.small { size = (t.sets[set].size * 0.7).round() }
             run.size = size
-            t.shape_caps(set, font, run, text, Span { start: item.start, end: item.end, ignore_vs: vs == .Ignore }, how, spaced)
+            t.shape_caps(set, font, run, text, Span { start: item.start, end: item.end, vs: selectors }, how, spaced)
         }
         let space = if latin1 { MISSING } else { t.font_info(font.font, size, font.adjust).space_glyph }
         // `ExtractShapeResults`: keep what the font has, queue the rest.
@@ -318,12 +344,12 @@ fn Text.shape_segment(mut t: Text, set: u64, text: view str, start: u64, end: u6
 priv fn Text.shape_caps(mut t: Text, set: u64, font: Candidate, run: Run, text: view str, span: Span, how: CapsRun, spaced: bool) needs { Shaper } {
     add_caps(how.use, t.sets[set].features_for(font, spaced), mut t.scratch.features)
     if !how.upper && !how.lower {
-        Shaper.shape(run, text, span, t.sets[set].locale, t.scratch.features, mut t.scratch.glyphs)
+        Shaper.shape(run, text, span, t.sets[set].language, t.scratch.features, mut t.scratch.glyphs)
         return
     }
     let other = recase(text, span.start, span.end, how.upper, t.sets[set].locale)
     Shaper.shape(
-        run, other.text, Span { start: 0, end: other.text.len(), ignore_vs: span.ignore_vs }, t.sets[set].locale, t.scratch.features
+        run, other.text, Span { start: 0, end: other.text.len(), vs: span.vs }, t.sets[set].language, t.scratch.features
         mut t.scratch.glyphs
     )
     for g in mut t.scratch.glyphs { g.cluster = other.from[g.cluster.to_u64()] }
@@ -411,9 +437,7 @@ priv fn Text.next_font(mut t: Text, set: u64, kind: EmojiKind, mut f: Fallback, 
                 if found is .None {
                     f.stage = .FirstCandidate
                     let style = t.sets[set].style
-                    let font = t.match_name("Times", style)
-                    if font is .None { font = t.match_name("Lucida Grande", style) }
-                    if font is .Some(x) { found = .Some(Candidate.whole(x)) }
+                    if t.first_match(last_resorts(), style) is .Some(x) { found = .Some(Candidate.whole(x)) }
                 }
             }
             .FirstCandidate => {
@@ -438,7 +462,7 @@ priv fn Text.system_font(mut t: Text, set: u64, c: u32, emoji: bool) -> Option<C
     let base = t.primary_font(FontSetId { raw: set.to_u32() })?
     let font = Shaper.match_fallback(c, base, t.sets[set].style, effective(t.sets[set].size), emoji, t.sets[set].locale)?
     // Blink leaves the page's settings out here.
-    let adjust = t.system_adjust(set)
+    let adjust = t.system_adjust(set, .None)
     .Some(Candidate { adjust, ..Candidate.whole(t.tuned(set, font, [])) })
 }
 
@@ -452,13 +476,24 @@ priv fn Shaped.sort_runs(mut s: Shaped) {
     s.runs.sort_unstable_by({ a, b => if rtl { b.start.cmp(a.start) } else { a.start.cmp(b.start) } })
 }
 
+priv fn has_own_script(b: [u8], start: u64, end: u64) -> bool {
+    let at = start
+    while at < end {
+        let c = nt.text.unicode.char_at(b, at)
+        if !nt.text.unicode.props(c.c).is_common() { return true }
+        at += c.len
+    }
+    false
+}
+
 /// `ApplySpacing`
 priv fn Shaped.add_spacing(mut s: Shaped, text: view str, options: ShapeOptions) {
     let b: [u8] = text
     let letter = spacing(options.letter_spacing)
     let word = spacing(options.word_spacing)
     for r in s.runs {
-        let cursive = nt.text.unicode.is_cursive(r.script)
+        // A word by itself, such as a number, doesn't take the script of its neighbors.
+        let cursive = nt.text.unicode.is_cursive(r.script) && (!options.word_by_word || has_own_script(b, r.start, r.end))
         for i in r.glyph_start..r.glyph_end {
             // Only after the last glyph of a cluster.
             if i + 1 < r.glyph_end && s.glyphs[i].cluster == s.glyphs[i + 1].cluster { continue }

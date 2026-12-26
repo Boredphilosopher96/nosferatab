@@ -1,0 +1,751 @@
+/// When animation elements begin, repeat and end: `svg_smil_element.cc` and `smil_time_container.cc`.
+///
+/// Each element has lists of moments at which it may begin and end, called instance times. They come from
+/// its attributes, from scripts, from events, and from other elements that it waits for. Out of them it
+/// always resolves one interval: the current one or the next. An `svg` is the time line of what is
+/// directly in it. Moving a line forward visits all moments at which an interval begins, repeats or ends.
+namespace nt.smil
+
+/// Where an instance time comes from.
+@derive(Copy, Eq, Show)
+pub enum Origin { Attribute, Script, SyncBase, Repeat, Event, Link }
+
+@derive(Copy, Eq, Show)
+priv struct Instance { at: i64, origin: Origin }
+
+@derive(Copy, Eq, Show)
+pub struct Interval { pub begin: i64, pub end: i64 }
+pub const NEVER: Interval = Interval { begin: UNRESOLVED, end: UNRESOLVED }
+pub fn Interval.is_real(v: Interval) -> bool { is_finite(v.begin) }
+pub fn Interval.holds(v: Interval, t: i64) -> bool { t >= v.begin && t < v.end }
+
+/// What a begin or end waits for: the begin, the end or a repeat of another animation, or an event.
+@derive(Copy, Eq, Show)
+pub enum Signal { Begin, End, Repeat { nth: u32 }, Event }
+
+pub struct Condition {
+    pub is_end: bool
+    pub signal: Signal
+    /// The id before the dot. `None` for an event of the target.
+    pub id: Option<str>
+    /// The type of the event.
+    pub event: str
+    pub offset: i64
+    /// The row of the animation that it waits for. The page finds it.
+    pub base: Option<u32> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum State { Inactive, Active, Frozen }
+@derive(Copy, Eq, Show)
+priv enum Restart { Always, WhenNotActive, Never }
+
+@derive(Copy, Eq, Show)
+pub enum Told { Begin, End, Repeat }
+
+pub struct Timed {
+    /// Its time line.
+    pub line: u32
+    pub is_free: bool = false
+    /// It has a target, so that its line moves it.
+    pub is_on: bool = false
+    /// Its place in the document. Of two that begin together, the later one wins.
+    pub order: u32 = 0
+    /// A `set`, whose value stays the same as long as it lasts.
+    pub is_set: bool = false
+    pub conditions: Vec<Condition> = []
+    /// Those that wait for this one.
+    pub waiting: Vec<u32> = []
+    priv begins: Vec<Instance> = []
+    priv ends: Vec<Instance> = []
+    /// `end` has events that can still come.
+    priv awaits_end: bool = false
+    priv has_end: bool = false
+    /// No interval has begun yet.
+    priv is_first: bool = true
+    pub now: Interval = NEVER
+    pub before: Interval = NEVER
+    pub state: State = .Inactive
+    priv restart: Restart = .Always
+    priv freezes: bool = false
+    /// How far it is into its simple duration, from 0 to 1, and how often it has repeated.
+    pub progress: f32 = 0.0
+    pub turn: u32 = 0
+    priv dur: i64 = UNRESOLVED
+    priv repeat_dur: i64 = UNRESOLVED
+    /// Not a number when there is no `repeatCount`.
+    priv count: f64 = std.f64.NAN
+    priv min: i64 = 0
+    priv max: i64 = INDEFINITE
+    priv is_renewed: bool = false
+    priv has_new_times: bool = false
+    priv is_doubtful: bool = false
+    priv is_telling: bool = false
+    /// When its line has to look at it next.
+    priv due: i64 = UNRESOLVED
+}
+
+pub struct Line {
+    pub started: bool = false
+    pub paused: bool = false
+    /// Its time when it last started, stopped or was set, and what the document's clock said then.
+    priv at: i64 = 0
+    priv since: i64 = 0
+    /// The time up to which its elements are.
+    priv reached: i64 = 0
+    /// The document's time at which it wants to move. `UNRESOLVED` for never.
+    pub wake: i64 = UNRESOLVED
+    priv is_busy: bool = false
+}
+
+/// All animation elements of a page, and the clock of the document.
+pub struct Timing {
+    pub timed: Vec<Timed>
+    pub lines: Vec<Line>
+    /// What to dispatch events about, oldest first.
+    pub told: Vec<(u32, Told)>
+    pub now: i64
+}
+pub fn Timing.new() -> Timing { Timing { timed: [], lines: [], told: [], now: 0 } }
+
+// Rows
+
+/// One line more, for an `svg`.
+pub fn Timing.add_line(mut s: Timing) -> u32 {
+    s.lines.push(Line { })
+    s.lines.len().to_u32() - 1
+}
+
+/// A row for an animation on a line.
+pub fn Timing.open(mut s: Timing, line: u32) -> u32 {
+    for i in 0..s.timed.len() {
+        if !s.timed[i].is_free { continue }
+        s.timed[i] = Timed { line }
+        return i.to_u32()
+    }
+    s.timed.push(Timed { line })
+    s.timed.len().to_u32() - 1
+}
+
+/// Lets go of a row. Nobody waits for it any more.
+pub fn Timing.close(mut s: Timing, i: u32) {
+    if s.timed[i.to_u64()].is_on { s.turn_off(i) }
+    s.stop_waiting(i)
+    for w in s.timed[i.to_u64()].waiting { for c in mut s.timed[w.to_u64()].conditions { if c.base == .Some(i) { c.base = .None } } }
+    s.timed[i.to_u64()] = Timed { line: 0, is_free: true }
+}
+
+/// Takes element `i` out of the lists of those it waits for.
+pub fn Timing.stop_waiting(mut s: Timing, i: u32) {
+    for c in mut s.timed[i.to_u64()].conditions { c.base = .None }
+    for t in mut s.timed { t.waiting.retain({ w => w != i }) }
+}
+
+// Attributes
+
+/// The value of `begin`, `end`, `dur` and so on. `None` when the attribute is gone. Afterwards the page
+/// finds the bases of the conditions again, for `begin` and `end`, and calls [[Timing.lists_changed]].
+pub fn Timed.set(mut t: Timed, name: view str, value: Option<view str>, other: Option<view str>) {
+    let text = value ?? ""
+    match name {
+        "begin" | "end" => {
+            // Conditions of both are in one list.
+            let is_end = name == "end"
+            if t.conditions.len() != 0 {
+                t.conditions.clear()
+                t.read_times(other, !is_end)
+            }
+            t.read_times(value, is_end)
+        }
+        "restart" => { t.restart = if text == "never" { .Never } else if text == "whenNotActive" { .WhenNotActive } else { .Always } }
+        "fill" => { t.freezes = text == "freeze" }
+        "dur" => { t.dur = positive(text) }
+        "repeatDur" => { t.repeat_dur = positive(text) }
+        "repeatCount" => {
+            t.count = std.f64.NAN
+            if text == "indefinite" { t.count = std.f64.INFINITY }
+            else if whole_number(text) is .Some(v) && v > 0.0 && v.is_finite() { t.count = v }
+        }
+        "min" => {
+            let v = parse_clock(text)
+            t.min = if v == UNRESOLVED || v < 0 { 0 } else { v }
+        }
+        "max" => {
+            let v = parse_clock(text)
+            t.max = if v == UNRESOLVED || v <= 0 { INDEFINITE } else { v }
+        }
+        _ => {}
+    }
+}
+
+priv fn positive(text: view str) -> i64 {
+    let v = parse_clock(text)
+    if v <= 0 { UNRESOLVED } else { v }
+}
+
+priv fn Timed.read_times(mut t: Timed, value: Option<view str>, is_end: bool) {
+    if is_end {
+        t.awaits_end = false
+        t.has_end = false
+        t.ends.retain({ x => x.origin != .Attribute })
+    } else { t.begins.retain({ x => x.origin != .Attribute }) }
+    let own: Vec<Instance> = []
+    for part in pieces(value ?? "") {
+        if part.len() == 0 { continue }
+        let at = parse_clock(part)
+        if at == UNRESOLVED { t.read_condition(part, is_end) } else {
+            own.push(Instance { at, origin: .Attribute })
+            if is_end { t.has_end = true }
+        }
+    }
+    if !is_end && value.is_none() { own.push(Instance { at: 0, origin: .Attribute }) }
+    for x in own {
+        let at = if is_end { after(t.ends, x.at) } else { after(t.begins, x.at) }
+        let _ = if is_end { try t.ends.insert(at, x) } else { try t.begins.insert(at, x) }
+    }
+}
+
+/// `id.click + 2s`, `other.end`, `mouseover`, `other.repeat(2) - 1s`.
+priv fn Timed.read_condition(mut t: Timed, text: view str, is_end: bool) {
+    let name = text
+    let offset: i64 = 0
+    let sign: Option<u64> = if place(text, "+") is .Some(at) { .Some(at) } else { place(text, "-") }
+    if sign is .Some(at) {
+        name = text[..at].trim()
+        let .Some(v) = parse_offset(text[at + 1..]) else { return }
+        offset = if text.byte(at) == '-' { -v } else { v }
+    }
+    if name.len() == 0 { return }
+    if name.len() >= 10 && std.text.eq_ignore_ascii_case(name[..10], "accesskey(") && name.ends_with(")") { return }
+    let id: Option<str> = .None
+    if bare_dot(name) is .Some(dot) {
+        id = .Some(without_escapes(name[..dot]))
+        name = name[dot + 1..]
+    }
+    if name.len() == 0 { return }
+    let signal = Signal.Event
+    if name.starts_with("repeat(") && name.ends_with(")") {
+        let .Some(n) = whole_digits(name[7..name.len() - 1]) else { return }
+        signal = .Repeat { nth: n.to_u32() }
+    } else if name == "begin" || name == "end" {
+        if id is .None { return }
+        if id is .Some(x) && x.len() == 0 { return }
+        signal = if name == "begin" { .Begin } else { .End }
+    }
+    if is_end {
+        t.has_end = true
+        if signal is .Event | .Repeat { .. } { t.awaits_end = true }
+    }
+    t.conditions.push(Condition { is_end, signal, id: move id, event: name.to_owned(), offset })
+}
+
+/// The first dot without a backslash before it.
+priv fn bare_dot(name: view str) -> Option<u64> {
+    let b: [u8] = name
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '.' { return .Some(i) }
+        i += if b[i] == '\\' { 2 } else { 1 }
+    }
+    .None
+}
+priv fn without_escapes(name: view str) -> str {
+    let out = ""
+    let b: [u8] = name
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '\\' {
+            out.push(name[from..i])
+            from = i + 1
+            i += 1
+        }
+        i += 1
+    }
+    if from < b.len() { out.push(name[from..]) }
+    out
+}
+
+// Instance times
+
+/// The place of the first one later than `t`.
+priv fn after(list: Vec<Instance>, t: i64) -> u64 {
+    let i: u64 = 0
+    while i < list.len() && list[i].at <= t { i += 1 }
+    i
+}
+priv fn next_after(list: Vec<Instance>, t: i64) -> i64 {
+    let i = after(list, t)
+    if i < list.len() { list[i].at } else { UNRESOLVED }
+}
+
+priv fn add_once(mut list: Vec<Instance>, x: Instance) {
+    let i: u64 = 0
+    while i < list.len() && list[i].at < x.at { i += 1 }
+    let k = i
+    while k < list.len() && list[k].at == x.at {
+        if list[k].origin == x.origin { return }
+        k += 1
+    }
+    let _ = try list.insert(i, x)
+}
+
+/// More moments from scripts than this are forgotten, oldest first.
+priv const MANY: u64 = 100
+
+priv fn Timed.prune(t: Timed, mut list: Vec<Instance>) {
+    let past = t.before
+    if past.is_real() { list.retain({ x => x.origin != .Script || x.at >= past.end }) }
+    if list.len() <= MANY { return }
+    let extra = list.len() - MANY
+    let now = t.now
+    let kept: Vec<Instance> = []
+    for x in list {
+        let matters = x.origin != .Script || now.is_real() && x.at == now.begin || past.is_real() && (x.at == past.begin || x.at == past.end)
+        if extra > 0 && !matters { extra -= 1 } else { kept.push(x) }
+    }
+    list = move kept
+}
+
+// Intervals
+
+/// The time that one turn takes.
+pub fn Timed.simple(t: Timed) -> i64 { std.num.min(t.dur, INDEFINITE) }
+
+/// All turns together.
+priv fn Timed.repeating(t: Timed) -> i64 {
+    let simple = t.simple()
+    let is_counted = t.count == t.count
+    if t.repeat_dur == UNRESOLVED && !is_counted || !is_finite(simple) && t.repeat_dur == UNRESOLVED { return simple }
+    let all = if !is_counted || !t.count.is_finite() || !is_finite(simple) { INDEFINITE } else {
+        let us = simple.to_f64() * t.count
+        if us >= 9.2e18 { LATEST } else { us.to_i64() }
+    }
+    std.num.min(std.num.min(t.repeat_dur, INDEFINITE), all)
+}
+
+priv fn Timed.end_of(t: Timed, begin: i64) -> i64 {
+    let end = INDEFINITE
+    if t.ends.len() != 0 {
+        let next = next_after(t.ends, begin)
+        if next != UNRESOLVED { end = next } else if !t.awaits_end && t.has_end { return UNRESOLVED }
+    }
+    let is_plain = t.dur == UNRESOLVED && t.repeat_dur == UNRESOLVED && t.count != t.count
+    let lasts = if is_plain { minus(end, begin) } else if !is_finite(end) { t.repeating() } else { std.num.min(t.repeating(), minus(end, begin)) }
+    let (least, most): (i64, i64) = if t.min > t.max { (0, INDEFINITE) } else { (t.min, t.max) }
+    plus(begin, std.num.min(most, std.num.max(least, lasts)))
+}
+
+/// The first interval that begins at `from` or later and ends after `now`.
+priv fn Timed.resolve(mut t: Timed, from: i64, now: i64) -> Interval {
+    let is_first = t.is_first
+    let start = from
+    for i in 0..t.begins.len() {
+        let begin = t.begins[i].at
+        if begin < start { continue }
+        if begin == INDEFINITE { break }
+        let end = t.end_of(begin)
+        if end == UNRESOLVED { break }
+        let v = Interval { begin, end }
+        if end > now { return v }
+        // It is over, but may have left a frozen value.
+        if is_first && end > 0 {
+            t.now = v
+            t.is_first = false
+        }
+        start = end
+    }
+    NEVER
+}
+
+/// The interval that counts at a moment: the last one until the next has begun.
+pub fn Timed.active_at(t: Timed, at: i64) -> Interval {
+    if !t.now.is_real() || t.before.is_real() && at < t.now.begin { t.before } else { t.now }
+}
+
+priv fn Timed.state_at(t: Timed, v: Interval, at: i64) -> State {
+    if v.holds(at) { .Active } else if t.is_first || !t.freezes { .Inactive } else { .Frozen }
+}
+
+/// Whether it has a value at this time.
+pub fn Timed.contributes(t: Timed, at: i64) -> bool {
+    t.state == .Active && (t.freezes || at <= plus(t.now.begin, t.repeating())) || t.state == .Frozen
+}
+
+/// How far it is, and in which turn.
+pub fn Timed.place_at(t: Timed, at: i64) -> (f32, u32) {
+    let simple = t.simple()
+    if simple == INDEFINITE { return (0.0, 0) }
+    if simple == 0 { return (1.0, 0) }
+    let v = t.active_at(at)
+    let passed = minus(at, v.begin)
+    let whole = t.repeating()
+    if at < v.end && passed <= whole { return share(passed % simple, simple, passed / simple) }
+    let lasted = if at >= v.end { minus(v.end, v.begin) } else { whole }
+    if !is_finite(lasted) { return (0.0, 0) }
+    let rest = lasted % simple
+    if rest != 0 { share(rest - TICK, simple, lasted / simple) } else { share(simple, simple, lasted / simple - 1) }
+}
+
+priv fn share(part: i64, simple: i64, turn: i64) -> (f32, u32) {
+    ((part.to_f64() / simple.to_f64()).to_f32(), std.num.clamp(turn, 0, std.u32.MAX.to_i64()).to_u32())
+}
+
+/// The next moment at which something other than the value changes.
+priv fn Timed.next_change(t: Timed, at: i64, with_turns: bool) -> i64 {
+    let next = UNRESOLVED
+    if at < t.now.begin { next = t.now.begin } else if at < t.now.end {
+        next = t.now.end
+        let simple = t.simple()
+        if with_turns && is_finite(simple) && simple != 0 {
+            next = std.num.min(next, plus(at, simple - (at - t.now.begin) % simple))
+        }
+    }
+    let begin = next_after(t.begins, at)
+    if is_finite(begin) { std.num.min(next, begin) } else { next }
+}
+
+/// The next moment at which it may look different.
+priv fn Timed.next_look(t: Timed, at: i64) -> i64 {
+    if t.state != .Active { return if t.now.begin >= at { t.now.begin } else { UNRESOLVED } }
+    if t.simple() != INDEFINITE && !t.is_set { return at }
+    let end = plus(t.now.begin, t.repeating())
+    if at < end && is_finite(end) && end < t.now.end { end } else { t.now.end }
+}
+
+priv fn Timed.check_interval(mut t: Timed, at: i64) -> bool {
+    if !t.now.is_real() { return false }
+    if at < t.now.begin {
+        t.now = NEVER
+        return false
+    }
+    if at >= t.now.end { return false }
+    let end = t.end_of(t.now.begin)
+    if end == UNRESOLVED {
+        t.now = NEVER
+        if !t.before.is_real() { t.is_first = true }
+        return false
+    }
+    let differs = end != t.now.end
+    t.now.end = end
+    differs
+}
+
+/// Moves on to the next interval when the current one is over, or when it has to give way.
+priv fn update_interval(mut s: Timing, i: u32, at: i64) {
+    let k = i.to_u64()
+    if s.timed[k].has_new_times || s.timed[k].is_doubtful {
+        s.timed[k].has_new_times = false
+        s.timed[k].is_doubtful = false
+        if s.timed[k].check_interval(at) { tell_interval(mut s, i) }
+    }
+    if s.timed[k].restart == .Never && !s.timed[k].is_first { return }
+    if s.timed[k].now.is_real() && at < s.timed[k].now.end {
+        if s.timed[k].restart != .Always { return }
+        let next = next_after(s.timed[k].begins, s.timed[k].now.begin)
+        if next >= s.timed[k].now.end { return }
+        s.timed[k].now.end = next
+        tell_interval(mut s, i)
+        if at < s.timed[k].now.end { return }
+    }
+    let from = if s.timed[k].is_first { EARLIEST } else if s.timed[k].now.is_real() { s.timed[k].now.end }
+        else if s.timed[k].before.is_real() { s.timed[k].before.end } else { EARLIEST }
+    let next = s.timed[k].resolve(from, at)
+    if next == s.timed[k].now { return }
+    s.timed[k].is_renewed = true
+    if s.timed[k].now.is_real() { s.timed[k].before = s.timed[k].now }
+    s.timed[k].now = next
+    if !next.is_real() { return }
+    tell_interval(mut s, i)
+    for is_end in [false, true] {
+        let list = if is_end { std.mem.take(mut s.timed[k].ends) } else { std.mem.take(mut s.timed[k].begins) }
+        s.timed[k].prune(mut list)
+        if is_end { s.timed[k].ends = move list } else { s.timed[k].begins = move list }
+    }
+}
+
+// Those that wait for others
+
+priv fn tell_interval(mut s: Timing, i: u32) {
+    let v = s.timed[i.to_u64()].now
+    tell_waiting(mut s, i, .None, v)
+}
+
+/// Tells those that wait for this one about its interval, or about the start of turn `nth`.
+priv fn tell_waiting(mut s: Timing, i: u32, nth: Option<u32>, v: Interval) {
+    let k = i.to_u64()
+    // Two that wait for each other would go on forever.
+    if s.timed[k].is_telling { return }
+    s.timed[k].is_telling = true
+    for n in 0..s.timed[k].waiting.len() {
+        let to = s.timed[k].waiting[n]
+        hear(mut s, to, i, nth, v)
+    }
+    s.timed[k].is_telling = false
+}
+
+priv fn hear(mut s: Timing, i: u32, base: u32, nth: Option<u32>, v: Interval) {
+    let k = i.to_u64()
+    for c in 0..s.timed[k].conditions.len() {
+        if s.timed[k].conditions[c].base != .Some(base) { continue }
+        let at = match (s.timed[k].conditions[c].signal, nth) {
+            (.Begin, .None) => v.begin
+            (.End, .None) => v.end
+            (.Repeat { nth: n }, .Some(m)) if n == m => v.begin
+            _ => UNRESOLVED
+        }
+        at = plus(at, s.timed[k].conditions[c].offset)
+        if !is_finite(at) { continue }
+        let origin: Origin = if nth.is_some() { .Repeat } else { .SyncBase }
+        s.timed[k].add_time(s.timed[k].conditions[c].is_end, at, origin)
+    }
+    if s.timed[k].has_new_times && !s.timed[k].is_telling { s.lists_changed(i) }
+}
+
+priv fn Timed.add_time(mut t: Timed, is_end: bool, at: i64, origin: Origin) {
+    if is_end { add_once(mut t.ends, Instance { at, origin }) } else { add_once(mut t.begins, Instance { at, origin }) }
+    t.has_new_times = true
+}
+
+/// Element `i` waits for `base` from now on, and hears what is known already.
+pub fn Timing.wait_for(mut s: Timing, i: u32, base: u32) {
+    let b = base.to_u64()
+    if !s.timed[b].waiting.contains(i) { s.timed[b].waiting.push(i) }
+    if s.timed[b].now.is_real() { hear(mut s, i, base, .None, s.timed[b].now) }
+}
+
+/// A script, an event or a link says when it begins or ends, in seconds from now.
+pub fn Timing.add(mut s: Timing, i: u32, is_end: bool, offset: i64, origin: Origin) {
+    let k = i.to_u64()
+    if is_end && s.timed[k].state == .Inactive && origin == .Script { return }
+    s.timed[k].add_time(is_end, plus(s.elapsed(s.timed[k].line), offset), origin)
+    s.lists_changed(i)
+}
+
+/// The instance times or conditions of an element have changed.
+pub fn Timing.lists_changed(mut s: Timing, i: u32) {
+    let k = i.to_u64()
+    s.timed[k].has_new_times = true
+    let at = s.lines[s.timed[k].line.to_u64()].reached
+    let was_active = s.timed[k].state == .Active
+    update_interval(mut s, i, at)
+    // The next move of the line begins right before, so that it finds what has changed.
+    let earlier = at - TICK
+    if was_active { s.timed[k].state = s.timed[k].state_at(s.timed[k].active_at(earlier), earlier) }
+    let before = s.timed[k].before
+    let due = if before.is_real() && earlier < before.end { before.end } else { s.timed[k].next_change(earlier, true) }
+    s.plan(i, due)
+}
+
+/// Another attribute about timing has changed.
+pub fn Timing.doubt(mut s: Timing, i: u32) {
+    s.timed[i.to_u64()].is_doubtful = true
+    s.plan(i, EARLIEST)
+}
+
+priv fn Timing.plan(mut s: Timing, i: u32, due: i64) {
+    let k = i.to_u64()
+    if !s.timed[k].is_on { return }
+    s.timed[k].due = due
+    let l = s.timed[k].line.to_u64()
+    if s.lines[l].is_busy || !s.lines[l].started { return }
+    s.lines[l].wake = s.now
+}
+
+// Targets
+
+/// The element has a target now, and moves with its line.
+pub fn Timing.turn_on(mut s: Timing, i: u32) {
+    let k = i.to_u64()
+    let l = s.timed[k].line
+    if s.lines[l.to_u64()].started && !s.any_on(l) { s.lines[l.to_u64()].reached = s.elapsed(l) }
+    s.timed[k].is_on = true
+    s.timed[k].due = UNRESOLVED
+    let at = s.lines[l.to_u64()].reached
+    update_interval(mut s, i, at)
+    let earlier = at - TICK
+    s.timed[k].state = s.timed[k].state_at(s.timed[k].now, earlier)
+    s.plan(i, s.timed[k].next_change(earlier, true))
+    if s.timed[k].state != .Inactive {
+        s.timed[k].is_first = false
+        if s.timed[k].state == .Active && s.lines[l.to_u64()].started { s.told.push((i, .Begin)) }
+    }
+}
+
+/// The element has lost its target, or left the document.
+pub fn Timing.turn_off(mut s: Timing, i: u32) {
+    let k = i.to_u64()
+    if s.timed[k].state == .Active && s.lines[s.timed[k].line.to_u64()].started { s.told.push((i, .End)) }
+    s.timed[k].is_on = false
+}
+
+priv fn Timing.any_on(s: Timing, line: u32) -> bool {
+    for t in s.timed { if t.is_on && t.line == line { return true } }
+    false
+}
+
+// Lines
+
+/// The time on a line.
+pub fn Timing.elapsed(s: Timing, line: u32) -> i64 {
+    let l = line.to_u64()
+    if !s.lines[l].started { return 0 }
+    if s.lines[l].paused { return s.lines[l].at }
+    std.num.min(plus(s.lines[l].at, s.now - s.lines[l].since), LATEST - TICK)
+}
+
+/// Starts a line, which happens to all of them once the document has loaded. A time that was set before is
+/// where it starts.
+pub fn Timing.start(mut s: Timing, line: u32) {
+    let l = line.to_u64()
+    if s.lines[l].started { return }
+    s.lines[l].since = s.now
+    s.lines[l].started = true
+    move_to(mut s, line, s.lines[l].at, true, true)
+}
+
+pub fn Timing.pause(mut s: Timing, line: u32) {
+    let l = line.to_u64()
+    if s.lines[l].paused { return }
+    if s.lines[l].started {
+        s.lines[l].at = s.elapsed(line)
+        s.lines[l].wake = UNRESOLVED
+    }
+    s.lines[l].paused = true
+}
+pub fn Timing.go_on(mut s: Timing, line: u32) {
+    let l = line.to_u64()
+    if !s.lines[l].paused { return }
+    s.lines[l].paused = false
+    if !s.lines[l].started { return }
+    s.lines[l].since = s.now
+    s.lines[l].wake = s.now
+}
+
+/// Jumps to a time. Events tell only what differs between here and there.
+pub fn Timing.seek(mut s: Timing, line: u32, to: i64) {
+    let l = line.to_u64()
+    s.lines[l].at = std.num.min(to, LATEST - TICK)
+    if !s.lines[l].started { return }
+    if !s.lines[l].paused { s.lines[l].since = s.now }
+    move_to(mut s, line, s.lines[l].at, true, false)
+}
+
+/// Moves a line to the document's time.
+pub fn Timing.advance(mut s: Timing, line: u32) { move_to(mut s, line, s.elapsed(line), false, false) }
+
+/// The next one of a line that is due by `at`.
+priv fn next_due(s: Timing, line: u32) -> (u32, i64) {
+    let best: u32 = 0
+    let due = UNRESOLVED
+    for i in 0..s.timed.len() {
+        if !s.timed[i].is_on || s.timed[i].line != line || s.timed[i].due >= due { continue }
+        best = i.to_u32()
+        due = s.timed[i].due
+    }
+    (best, due)
+}
+
+/// Far more than pages have at one moment.
+priv const MOST_STEPS: u64 = 1_000_000
+
+/// With `is_seek`, what is skipped says nothing. `is_start` for the first move, when nothing was active yet.
+priv fn move_to(mut s: Timing, line: u32, to: i64, is_seek: bool, is_start: bool) {
+    let l = line.to_u64()
+    s.lines[l].wake = UNRESOLVED
+    if !s.any_on(line) { return }
+    s.lines[l].is_busy = true
+    // For a jump: those that were active, and those that changed on the way.
+    let was: Vec<(u32, Interval)> = []
+    if is_seek && !is_start {
+        let at = s.lines[l].reached
+        for i in 0..s.timed.len() {
+            if !s.timed[i].is_on || s.timed[i].line != line { continue }
+            let v = s.timed[i].active_at(at)
+            if v.is_real() && v.holds(at) { was.push((i.to_u32(), v)) }
+        }
+        if to < at {
+            for i in 0..s.timed.len() { if s.timed[i].is_on && s.timed[i].line == line { s.timed[i].rewind(at, to) } }
+            s.lines[l].reached = 0
+        }
+    }
+    let steps: u64 = 0
+    while steps < MOST_STEPS {
+        let at = s.lines[l].reached
+        while steps < MOST_STEPS {
+            let (i, due) = next_due(s, line)
+            if due > at { break }
+            steps += 1
+            update_interval(mut s, i, at)
+            let news = s.update_state(i, at, is_seek)
+            if !is_seek { for x in news { s.told.push((i, x)) } } else if was.find_index({ w => w.0 == i }).is_none() { was.push((i, NEVER)) }
+            s.timed[i.to_u64()].due = s.timed[i.to_u64()].next_change(at, !is_seek)
+        }
+        if at >= to { break }
+        let (_, due) = next_due(s, line)
+        s.lines[l].reached = std.num.min(due, to)
+        // What is due exactly then is still to do.
+        if due > to { break }
+    }
+    for x in was {
+        let k = x.0.to_u64()
+        s.timed[k].due = s.timed[k].next_change(to, true)
+        let is_active = s.timed[k].state == .Active
+        if x.1.is_real() && !(is_active && s.timed[k].now == x.1) { s.told.push((x.0, .End)) }
+        if is_active && s.timed[k].now != x.1 { s.told.push((x.0, .Begin)) }
+    }
+    s.lines[l].is_busy = false
+    if s.lines[l].paused { return }
+    let next = UNRESOLVED
+    for t in s.timed { if t.is_on && t.line == line { next = std.num.min(next, t.next_look(to)) } }
+    if is_finite(next) { s.lines[l].wake = plus(s.now, std.num.max(0, minus(next, to))) }
+}
+
+/// Goes back to before the beginning. What scripts and events said is forgotten, but for the begin of the
+/// interval that stays.
+priv fn Timed.rewind(mut t: Timed, at: i64, to: i64) {
+    let v = t.active_at(at)
+    let kept = if v.begin <= to { v.begin } else { UNRESOLVED }
+    t.begins.retain({ x => x.origin is .Attribute | .SyncBase || x.at == kept })
+    t.ends.retain({ x => x.origin is .Attribute | .SyncBase })
+    t.state = .Inactive
+    t.is_first = true
+    t.now = NEVER
+    t.before = NEVER
+    t.progress = 0.0
+    t.turn = 0
+    t.due = EARLIEST
+}
+
+/// Brings its state to a moment, and says what that means for events.
+priv fn Timing.update_state(mut s: Timing, i: u32, at: i64, skips_turns: bool) -> Vec<Told> {
+    let k = i.to_u64()
+    let was_active = s.timed[k].state == .Active
+    s.timed[k].state = s.timed[k].state_at(s.timed[k].now, at)
+    let is_active = s.timed[k].state == .Active
+    let again = s.timed[k].is_renewed && s.timed[k].before.end == s.timed[k].now.begin
+    s.timed[k].is_renewed = false
+    let news: Vec<Told> = []
+    if was_active && !is_active || again { news.push(.End) }
+    if !s.timed[k].contributes(at) { return news }
+    if !was_active && is_active || again {
+        news.push(.Begin)
+        s.timed[k].is_first = false
+    }
+    if skips_turns { return news }
+    let (progress, turn) = s.timed[k].place_at(at)
+    if turn != 0 && turn != s.timed[k].turn {
+        tell_waiting(mut s, i, .Some(turn), Interval { begin: at, end: UNRESOLVED })
+        news.push(.Repeat)
+    }
+    s.timed[k].progress = progress
+    s.timed[k].turn = turn
+    news
+}
+
+/// Whether `a` goes on top of `b`.
+pub fn Timing.is_above(s: Timing, a: u32, b: u32, at: i64) -> bool {
+    let (x, y) = (s.timed[a.to_u64()].rank(at), s.timed[b.to_u64()].rank(at))
+    x > y || x == y && s.timed[a.to_u64()].order > s.timed[b.to_u64()].order
+}
+priv fn Timed.rank(t: Timed, at: i64) -> i64 { if t.state == .Frozen && at < t.now.begin { t.before.begin } else { t.now.begin } }

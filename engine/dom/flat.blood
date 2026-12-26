@@ -1,0 +1,249 @@
+/// The flat tree, which styles and layout walk: a shadow tree stands in for the children of its host,
+/// and the host's children appear where the `slot` elements say. After Blink's `flat_tree_traversal.h`
+/// and `slot_assignment.cc`.
+///
+/// Which child goes to which slot is worked out for the whole document at once, by
+/// [[Doc.assign_slots]]. Call it before walking, whenever the document may have changed. Nodes that
+/// have nothing to do with slots pay for a flag test.
+namespace nt.dom
+
+/// A slot and the children of its host that it shows. Without any, it shows its own children.
+priv struct SlotRow { slot: nt.base.NodeRef, host: nt.base.NodeRef, name: str, nodes: Vec<nt.base.NodeId> }
+
+@derive(Copy)
+priv struct SlotPlace { row: u32, index: u32 }
+
+pub struct Slots {
+    /// Every shadow root that may still exist.
+    roots: Vec<nt.base.NodeRef>
+    rows: Vec<SlotRow>
+    /// By node id, for nodes with [[SLOTTED]] and slots with [[FILLED]].
+    places: std.Map<u32, SlotPlace>
+    fillings: std.Map<u32, u32>
+    /// Something changed that can move a child to another slot.
+    stale: bool
+}
+priv fn no_slot() -> SlotRow {
+    let none = nt.base.NodeRef { node: nt.base.NodeId.none(), generation: 0 }
+    SlotRow { slot: none, host: none, name: "", nodes: [] }
+}
+pub fn Slots.new() -> Slots { Slots { roots: [], rows: [no_slot()], places: std.Map.new(), fillings: std.Map.new(), stale: false } }
+
+/// What [[Doc.assign_slots]] changed.
+pub struct Reassigned {
+    /// The hosts whose children moved to another slot, to or from none.
+    pub hosts: Vec<nt.base.NodeId>
+    /// The slots that show other nodes than before, in tree order.
+    pub slots: Vec<nt.base.NodeId>
+}
+
+/// Notes that `child` is about to come to `parent`, or to leave it.
+priv fn touch_slots(mut d: Doc, parent: nt.base.NodeId, child: nt.base.NodeId) {
+    if d.slots.stale || d.slots.roots.is_empty() { return }
+    let c = d.nodes[child.at()]
+    // Slots that come in a larger tree are found by the next assignment, so any subtree counts.
+    if !c.first.is_none() || c.kind == .Element && c.name == nt.base.names.SLOT || !d.shadow(parent).is_none() { d.slots.stale = true }
+}
+
+priv fn touch_slot_attr(mut d: Doc, n: nt.base.NodeId, name: nt.base.Atom) {
+    if d.slots.roots.is_empty() { return }
+    if name == nt.base.names.SLOT || name == nt.base.names.NAME && d.nodes[n.at()].name == nt.base.names.SLOT { d.slots.stale = true }
+}
+
+priv fn touch_root(mut d: Doc, root: nt.base.NodeId) {
+    let r = d.handle(root)
+    d.slots.roots.push(r)
+    d.slots.stale = true
+}
+
+/// Whether [[Doc.assign_slots]] has something to do.
+@inline pub fn Doc.slots_are_stale(d: Doc) -> bool { d.slots.stale }
+
+/// Brings the slots up to date. An empty answer is by far the most common one.
+pub fn Doc.assign_slots(mut d: Doc) -> Reassigned {
+    let out = Reassigned { hosts: [], slots: [] }
+    if !d.slots.stale { return out }
+    d.slots.stale = false
+    let old = std.mem.take(mut d.slots.rows)
+    d.slots.rows.push(no_slot())
+    for r in old {
+        for n in r.nodes { d.set_flag(n, SLOTTED, false) }
+        if d.resolve(r.slot) is .Some(s) { d.set_flag(s, FILLED, false) }
+    }
+    d.slots.places = std.Map.new()
+    d.slots.fillings = std.Map.new()
+    let roots: Vec<nt.base.NodeRef> = []
+    for r in d.slots.roots {
+        let .Some(root) = d.resolve(r) else { continue }
+        roots.push(r)
+        fill_slots(mut d, root)
+    }
+    d.slots.roots = move roots
+    // Rows of one slot stand in both lists, mostly at the same place.
+    let known: std.Map<u32, u32> = std.Map.new()
+    for i in 1..old.len() { let _ = known.insert(old[i].slot.node.raw, i.to_u32()) }
+    let hosts: std.Map<u32, bool> = std.Map.new()
+    for i in 1..d.slots.rows.len() {
+        let row = d.slots.rows[i]
+        let was = known.remove(row.slot.node.raw)
+        let same = if was is .Some(k) { old[k.to_u64()].slot == row.slot && same_nodes(old[k.to_u64()].nodes, row.nodes) } else { row.nodes.is_empty() }
+        if same { continue }
+        out.slots.push(row.slot.node)
+        if !hosts.contains(row.host.node.raw) {
+            let _ = hosts.insert(row.host.node.raw, true)
+            out.hosts.push(row.host.node)
+        }
+    }
+    // Slots that are gone, whose nodes may now show nowhere.
+    for r in old {
+        if known.remove(r.slot.node.raw).is_none() || r.nodes.is_empty() { continue }
+        let .Some(host) = d.resolve(r.host) else { continue }
+        if !hosts.contains(host.raw) {
+            let _ = hosts.insert(host.raw, true)
+            out.hosts.push(host)
+        }
+    }
+    out
+}
+
+priv fn same_nodes(a: [nt.base.NodeId], b: [nt.base.NodeId]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+/// Finds the slots of one shadow tree and gives each its nodes. The first slot of a name gets them.
+priv fn fill_slots(mut d: Doc, root: nt.base.NodeId) {
+    let host = d.host(root)
+    let first = d.slots.rows.len()
+    let at = d.nodes[root.at()].first
+    while !at.is_none() {
+        let n = d.nodes[at.at()]
+        if n.kind == .Element && n.name == nt.base.names.SLOT && n.ns == .Html {
+            let name = (d.attr(at, nt.base.names.NAME) ?? "").to_owned()
+            d.slots.rows.push(SlotRow { slot: d.handle(at), host: d.handle(host), name: move name, nodes: [] })
+        }
+        at = d.next_in(at, root)
+    }
+    if d.slots.rows.len() == first { return }
+    // Rows by name, then in tree order. A page picks the names, so this sorts instead of hashing.
+    let sorted: Vec<u64> = [i for i in first..d.slots.rows.len()]
+    sorted.sort_by({ (a: u64, b: u64) -> Ordering =>
+        let by_name = d.slots.rows[a].name.cmp(d.slots.rows[b].name)
+        if by_name == .Equal { a.cmp(b) } else { by_name }
+    })
+    let child = d.nodes[host.at()].first
+    while !child.is_none() {
+        let n = d.nodes[child.at()]
+        if n.kind == .Element || n.kind == .Text {
+            let name: view str = if n.kind == .Element { d.attr(child, nt.base.names.SLOT) ?? "" } else { "" }
+            if find_slot(d.slots.rows, sorted, name) is .Some(r) {
+                let row = r.to_u32()
+                let slot = d.slots.rows[r].slot.node
+                let _ = d.slots.places.insert(child.raw, SlotPlace { row, index: d.slots.rows[r].nodes.len().to_u32() })
+                if d.slots.rows[r].nodes.is_empty() {
+                    let _ = d.slots.fillings.insert(slot.raw, row)
+                    d.set_flag(slot, FILLED, true)
+                }
+                d.slots.rows[r].nodes.push(child)
+                d.set_flag(child, SLOTTED, true)
+            }
+        }
+        child = n.next
+    }
+}
+
+/// The first row of this name.
+priv fn find_slot(rows: [SlotRow], sorted: [u64], name: view str) -> Option<u64> {
+    let low: u64 = 0
+    let high = sorted.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if rows[sorted[mid]].name.cmp(name) == .Less { low = mid + 1 } else { high = mid }
+    }
+    if low < sorted.len() && rows[sorted[low]].name == name { .Some(sorted[low]) } else { .None }
+}
+
+/// The slot that shows a child of a shadow host, or none.
+pub fn Doc.assigned_slot(d: Doc, n: nt.base.NodeId) -> nt.base.NodeId {
+    if d.nodes[n.at()].flags & SLOTTED == 0 { return nt.base.NodeId.none() }
+    match try d.slots.places.get(n.raw) { .Ok(p) => d.slots.rows[p.row.to_u64()].slot.node, .Err(_) => nt.base.NodeId.none() }
+}
+
+/// The nodes that a slot shows in place of its own children.
+pub fn Doc.assigned_nodes(d: Doc, slot: nt.base.NodeId) -> [nt.base.NodeId] {
+    // Row 0 stands for every slot without any.
+    let row = if d.nodes[slot.at()].flags & FILLED != 0 { d.slots.fillings.get(slot.raw) ?? 0 } else { 0 }
+    d.slots.rows[row.to_u64()].nodes
+}
+
+/// Whether any shadow root was made here. Most pages have none, and then the flat tree is the document.
+@inline pub fn Doc.has_shadows(d: Doc) -> bool { !d.slots.roots.is_empty() }
+
+/// The first child in the flat tree.
+@inline pub fn Doc.flat_first(d: Doc, n: nt.base.NodeId) -> nt.base.NodeId {
+    let node = d.nodes[n.at()]
+    if d.has_shadows() && node.kind == .Element {
+        let shadow = d.elements[node.data.to_u64()].shadow
+        if !shadow.is_none() { return d.nodes[shadow.at()].first }
+        if node.flags & FILLED != 0 { return d.assigned_nodes(n)[0] }
+    }
+    node.first
+}
+
+/// The next sibling in the flat tree.
+@inline pub fn Doc.flat_next(d: Doc, n: nt.base.NodeId) -> nt.base.NodeId {
+    let node = d.nodes[n.at()]
+    if node.flags & SLOTTED == 0 { return node.next }
+    next_slotted(d, n)
+}
+
+priv fn next_slotted(d: Doc, n: nt.base.NodeId) -> nt.base.NodeId {
+    match try d.slots.places.get(n.raw) {
+        .Ok(p) => {
+            let all: [nt.base.NodeId] = d.slots.rows[p.row.to_u64()].nodes
+            if p.index.to_u64() + 1 < all.len() { all[p.index.to_u64() + 1] } else { nt.base.NodeId.none() }
+        }
+        .Err(_) => nt.base.NodeId.none()
+    }
+}
+
+/// The parent in the flat tree. None for the document, and for a node that shows nowhere because its
+/// parent has a shadow root without a slot for it, or is a slot that shows other nodes.
+pub fn Doc.flat_parent(d: Doc, n: nt.base.NodeId) -> nt.base.NodeId {
+    let node = d.nodes[n.at()]
+    if !d.has_shadows() { return node.parent }
+    if node.flags & SLOTTED != 0 { return d.assigned_slot(n) }
+    if node.parent.is_none() { return node.parent }
+    let up = d.nodes[node.parent.at()]
+    if up.kind == .ShadowRoot { return nt.base.NodeId { raw: up.data } }
+    if up.kind == .Element && (up.flags & FILLED != 0 || !d.elements[up.data.to_u64()].shadow.is_none()) { return nt.base.NodeId.none() }
+    node.parent
+}
+
+/// What `n` is in: its flat tree parent, or its parent or host while it is not shown in any slot.
+pub fn Doc.shown_in(d: Doc, n: nt.base.NodeId) -> nt.base.NodeId {
+    let up = d.flat_parent(n)
+    if up.is_none() { d.parent_or_host(n) } else { up }
+}
+
+/// Whether [[Doc.shown_in]] leads from `n` to `top`, or `n` is `top`.
+pub fn Doc.is_shown_in(d: Doc, n: nt.base.NodeId, top: nt.base.NodeId) -> bool {
+    if !d.has_shadows() { return d.is_within(n, top) }
+    let at = n
+    while !at.is_none() && at != top { at = d.shown_in(at) }
+    !at.is_none()
+}
+
+/// The node after `n` in the flat tree, in document order, staying inside `top`.
+pub fn Doc.flat_next_in(d: Doc, n: nt.base.NodeId, top: nt.base.NodeId) -> nt.base.NodeId {
+    let first = d.flat_first(n)
+    if !first.is_none() { return first }
+    let at = n
+    while at != top && !at.is_none() {
+        let next = d.flat_next(at)
+        if !next.is_none() { return next }
+        at = d.flat_parent(at)
+    }
+    nt.base.NodeId.none()
+}

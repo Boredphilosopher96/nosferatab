@@ -32,9 +32,21 @@ pub fn Runtime.take_broken(rt: Runtime) -> Option<u32> needs { Native } {
 }
 /// Tasks between two looks at the page.
 priv const TASKS_MAX: i32 = 16
-/// Makes the global object of the next world ahead of time. That is a third of the work of opening a
-/// page, so call it while nobody waits, after the interfaces are installed. False if one is there.
-pub fn Runtime.prepare(rt: Runtime) -> bool needs { Native } { Native.prepare(rt) != 0 }
+/// Makes the global object of the next world ahead of time, which a page's first script would wait for.
+/// Without `sure`, only when an open world still needs one. Call it while nobody waits, after the
+/// interfaces are installed. False if nothing was left to do.
+pub fn Runtime.prepare(rt: Runtime, sure: bool) -> bool needs { Native } { Native.prepare(rt, if sure { 1 } else { 0 }) != 0 }
+/// Call it first on a runtime that ends with [[Runtime.snapshot]].
+pub fn Runtime.record(rt: Runtime) needs { Native } { Native.record(rt) }
+/// The state of a world that new ones can start from, for the program to carry along. Only
+/// [[Runtime.close]] can follow.
+pub fn Runtime.snapshot(rt: Runtime, world: nt.script.World) -> Vec<u8> needs { Native } {
+    let lent = NOTHING
+    Native.snapshot(rt, world.raw, mut lent)
+    let out = Vec.filled<u8>(lent.len, 0)
+    let _ = Native.copy(lent, mut out)
+    out
+}
 /// A full garbage collection.
 pub fn Runtime.collect(rt: Runtime) needs { Native } { Native.collect(rt) }
 /// What V8's heap holds and has taken from the system.
@@ -101,6 +113,8 @@ fn kind_number(k: nt.script.MemberKind) -> u32 {
         .NamedSet => 8
         .NamedDelete => 9
         .NamedKeys => 10
+        .IndexSet => 11
+        .Late => 12
     }
 }
 
@@ -110,15 +124,20 @@ pub layer V8(rt: Runtime): nt.script.Js needs { Native } {
             let id = Native.interface(rt, table[i].name, table[i].parent)
             // An interface comes after its parent, and all of them before the first world.
             assert id >= 0
+            if table[i].is_worker { Native.interface_worker(rt, id.to_u32()) }
             if !table[i].setup.is_empty() { Native.interface_setup(rt, id.to_u32(), table[i].setup) }
             for j in 0..table[i].members.len() {
                 let ok = Native.member(rt, id.to_u32(), kind_number(table[i].members[j].kind), table[i].members[j].op, table[i].members[j].name, table[i].members[j].args, table[i].members[j].constant)
                 // Otherwise `args` has a letter that is not described at `Member`.
                 assert ok == 0
+                if nt.script.is_quick(table[i].members[j].op) { Native.quicken(rt) }
             }
         }
     }
     fn open_world(host: nt.script.Host, name: view str) -> nt.script.World { nt.script.World { raw: Native.world_open(rt, host, name) } }
+    fn expose(world: nt.script.World, interface: u32) { Native.expose(rt, world.raw, interface) }
+    fn original(world: nt.script.World, name: view str) -> nt.script.Value { value(Native.original(rt, world.raw, name)) }
+    fn show_touch(world: nt.script.World) { Native.show_touch(rt, world.raw) }
     fn close_world(world: nt.script.World) { Native.world_close(rt, world.raw) }
 
     fn run(world: nt.script.World, source: view str, url: view str, line: u32) -> nt.script.Value fails { nt.script.Exception } {
@@ -135,9 +154,11 @@ pub layer V8(rt: Runtime): nt.script.Js needs { Native } {
     fn hold(on: bool) { Native.hold(rt, if on { 1i32 } else { 0i32 }) }
     fn pump() -> bool { rt.pump(TASKS_MAX) > 0 }
     fn enqueue(world: nt.script.World, function: nt.script.Value) { Native.enqueue(rt, world.raw, function.raw) }
-    fn take_uncaught(group: u32, mut out: Vec<nt.script.Uncaught>) {
+    fn take_uncaught(group: u32, mut out: Vec<nt.script.Uncaught>) -> u32 {
         let raw = UncaughtRaw { kind: 0, world: 0, promise: 0, failure: NO_FAILURE }
-        while Native.take_uncaught(rt, group, mut raw) != 0 {
+        while true {
+            let left = Native.take_uncaught(rt, group, mut raw)
+            if left <= 0 { return (0 - left).to_u32() }
             let kind: nt.script.UncaughtKind = match raw.kind {
                 0 => .Error
                 1 => .Rejected
@@ -146,6 +167,7 @@ pub layer V8(rt: Runtime): nt.script.Js needs { Native } {
             }
             out.push(nt.script.Uncaught { kind, promise: value(raw.promise), exception: exception(raw.failure), limit_ms: if raw.kind == 3 { raw.world } else { 0u32 } })
         }
+        0
     }
     fn host_function(world: nt.script.World, op: u32, data: f64) -> nt.script.Value { value(Native.host_function(rt, world.raw, op, data)) }
     fn to_json(world: nt.script.World, v: nt.script.Value) -> str fails { nt.script.Exception } {
@@ -198,7 +220,14 @@ pub layer V8(rt: Runtime): nt.script.Js needs { Native } {
     fn unpack(world: nt.script.World, packet: nt.script.Packet, wrappers: [nt.script.Value]) -> nt.script.Value fails { nt.script.Exception } {
         checked(rt, Native.unpack(rt, world.raw, packet.raw, wrappers))?
     }
+    fn clone_maker(world: nt.script.World) -> nt.script.Value { nt.script.Value { raw: Native.clone_maker(rt, world.raw) } }
     fn drop_packet(packet: nt.script.Packet) { Native.packet_free(packet.raw) }
+    fn copied_bitmaps(packet: nt.script.Packet) -> Vec<u32> {
+        let none: [u32; 1] = [0]
+        let ids = Vec.filled<u32>(Native.packet_copied(packet.raw, mut none), 0)
+        if ids.len() > 0 { let _ = Native.packet_copied(packet.raw, mut ids) }
+        ids
+    }
     fn packet_bytes(packet: nt.script.Packet, mut out: Vec<u8>) -> bool {
         let from = NOTHING
         if Native.packet_bytes(packet.raw, mut from) == 0 { return false }
@@ -220,6 +249,7 @@ pub layer V8(rt: Runtime): nt.script.Js needs { Native } {
     fn bytes(world: nt.script.World, bytes: [u8]) -> nt.script.Value { value(Native.from_bytes(rt, world.raw, bytes)) }
 
     fn text(v: view str) -> nt.script.Value { value(Native.from_text(rt, v)) }
+    fn code(world: nt.script.World, v: view str) -> nt.script.Value { value(Native.code(rt, world.raw, v)) }
     fn number(v: f64) -> nt.script.Value { value(Native.from_number(rt, v)) }
     fn boolean(v: bool) -> nt.script.Value { value(Native.from_bool(rt, if v { 1 } else { 0 })) }
     fn undefined() -> nt.script.Value { value(Native.undefined(rt)) }
@@ -242,7 +272,7 @@ pub layer V8(rt: Runtime): nt.script.Js needs { Native } {
             for i in 0..n { out.push(nt.script.ObjectRef { interface: some[i].interface, id: some[i].id }) }
         }
     }
-    fn tree_joined(top: nt.base.NodeRef, root: nt.base.NodeRef, root_interface: u32) { Native.tree_joined(rt, node(top), node(root), root_interface) }
+    fn tree_joined(group: Option<u32>, top: nt.base.NodeRef, root: nt.base.NodeRef, root_interface: u32) { Native.tree_joined(rt, if group is .Some(g) { g.to_i64() } else { -1 }, node(top), node(root), root_interface) }
     fn tree_left(group: Option<u32>, nodes: [nt.base.NodeRef], top: nt.base.NodeRef, top_interface: u32) {
         let raw = Vec.with_capacity<NodeRaw>(nodes.len())
         for i in 0..nodes.len() { raw.push(node(nodes[i])) }
@@ -258,6 +288,7 @@ pub layer V8(rt: Runtime): nt.script.Js needs { Native } {
     }
     fn keep(v: nt.script.Value) -> nt.script.Value { value(Native.keep(rt, v.raw)) }
     fn keep_on(owner: nt.script.Value, v: nt.script.Value) -> nt.script.Value { value(Native.keep_on(rt, owner.raw, v.raw)) }
+    fn weigh(bytes: i64) { Native.weigh(rt, bytes) }
     fn is_alive(v: nt.script.Value) -> bool { Native.is_alive(rt, v.raw) != 0 }
     fn is_unhandled(v: nt.script.Value, tell: bool) -> bool { Native.promise_state(rt, v.raw, if tell { 1i32 } else { 0i32 }) & 1 != 0 }
     fn was_told(v: nt.script.Value) -> bool { Native.promise_state(rt, v.raw, 0) & 2 != 0 }
@@ -269,7 +300,15 @@ pub layer V8(rt: Runtime): nt.script.Js needs { Native } {
     fn ret_number(v: f64) { Native.ret_number(rt, v) }
     fn ret_text(v: view str) { Native.ret_text(rt, v) }
     fn ret_value(v: nt.script.Value) { Native.ret_value(rt, v.raw) }
-    fn lend_tree(doc: nt.dom.Doc) { Native.lend_tree(rt, doc.all()) }
+    fn lend_tree(doc: nt.dom.Doc) { Native.lend_tree(rt, doc.all(), doc.all_elements(), doc.all_attrs(), doc.all_values(), doc.lent_rules()) }
+    fn ret_changed(answer: u32, n: nt.base.NodeRef, interface: u32, doc: nt.dom.Doc) {
+        Native.ret_changed(rt, answer, node(n), interface, doc.all(), doc.all_elements(), doc.all_attrs(), doc.all_values(), doc.lent_rules())
+    }
+    fn lend_list(nodes: [nt.base.NodeId]) { Native.lend_list(rt, nodes) }
+    fn lend_refs(nodes: [nt.base.NodeRef]) { Native.lend_refs(rt, nodes) }
+    fn ret_name(name: nt.base.Atom, upper: bool, text: view str) { Native.ret_name(rt, name.raw, if upper { 1 } else { 0 }, text) }
+    fn wants_name() -> bool { Native.wants_name(rt) != 0 }
+    fn learn_name(name: nt.base.Atom, html: bool) { Native.learn_name(rt, name.raw, if html { 1 } else { 0 }) }
     fn ret_node(n: nt.base.NodeRef, interface: u32, root: nt.base.NodeRef, root_interface: u32) { Native.ret_node(rt, node(n), interface, node(root), root_interface) }
     fn ret_missing() { Native.ret_missing(rt) }
     fn throw_dom(name: view str, message: view str) { Native.throw_dom(rt, name, message) }

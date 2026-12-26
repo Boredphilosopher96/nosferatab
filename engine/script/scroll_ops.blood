@@ -1,8 +1,7 @@
 /// `scrollTo()` and its kin, `scrollIntoView()`, and the `scroll` events. After Blink's
 /// core/dom/element.cc and core/frame/local_dom_window.cc.
 ///
-/// Every scroll arrives at once. Chromium answers with a promise that `await` waits for; here there
-/// is nothing to wait for, so the functions answer `undefined`.
+/// Chromium answers with a promise that `await` waits for; here the functions answer `undefined`.
 namespace nt.script
 
 /// They read options, which can run getters, so they start with the page free.
@@ -10,6 +9,7 @@ const SCROLL_OPS: u32 = 0x5f00
 pub const SCROLL_TO: u32 = 0x5f00
 pub const SCROLL_BY: u32 = 0x5f01
 pub const SCROLL_INTO_VIEW: u32 = 0x5f02
+pub const CHECK_VISIBILITY: u32 = 0x5f05
 pub const SCROLL_IF_NEEDED: u32 = 0x5f03
 pub const SCROLLING_ELEMENT: u32 = 0x5f04
 const SCROLL_OPS_END: u32 = 0x5f10
@@ -21,6 +21,7 @@ pub fn scroll_call(c: Call, args: [Arg], text: view str) needs { Js, nt.text.Sha
     match c.op {
         SCROLL_TO | SCROLL_BY => scroll_by_options(c, this, args, text)
         SCROLL_INTO_VIEW => into_view(c, this, arg(args, 0))
+        CHECK_VISIBILITY => check_visibility(c, this, arg(args, 0))
         SCROLL_IF_NEEDED => {
             let center = is_a(arg(args, 0), .Undefined) || arg(args, 0).is_true()
             let rule = if center { nt.page.CENTER_IF_HIDDEN } else { nt.page.TO_NEAREST }
@@ -47,7 +48,7 @@ priv fn word_option(c: Call, options: Arg, name: view str) -> Option<Option<str>
 priv fn scroll_by_options(c: Call, this: nt.base.NodeRef, args: [Arg], text: view str) needs { Js, nt.text.Shaper } {
     let x: Option<f64> = .None
     let y: Option<f64> = .None
-    let smooth = false
+    let how: nt.page.Manner = .Auto
     if args.len() >= 2 && !is_a(arg(args, 1), .Undefined) {
         x = .Some(number_of(arg(args, 0), text))
         y = .Some(number_of(arg(args, 1), text))
@@ -55,7 +56,7 @@ priv fn scroll_by_options(c: Call, this: nt.base.NodeRef, args: [Arg], text: vie
         let options = arg(args, 0)
         let bytes = std.bytes.Bytes.new()
         let .Some(behavior) = word_option(c, options, "behavior") else { return }
-        smooth = behavior is .Some(w) && w == "smooth"
+        how = manner_named(behavior)
         let .Some(left) = get_property(c, options, "left", mut bytes) else { return }
         if !is_a(left, .Undefined) { x = .Some(number_of(left, property_text(bytes))) }
         let .Some(top) = get_property(c, options, "top", mut bytes) else { return }
@@ -64,16 +65,19 @@ priv fn scroll_by_options(c: Call, this: nt.base.NodeRef, args: [Arg], text: vie
     let _ = c.host.page.with() { mut p =>
         let n = if this.node.is_none() { nt.dom.ROOT } else { p.connected(this) ?? nt.base.NodeId.none() }
         if !n.is_none() {
-            let moved = if c.op == SCROLL_TO { p.scroll_to(n, x, y) } else { p.scroll_by(n, x ?? 0.0, y ?? 0.0) }
-            if moved { note_smooth(mut p, n, smooth) }
+            let _ = if c.op == SCROLL_TO { p.send_to(n, x, y, how) } else { p.send_by(n, x ?? 0.0, y ?? 0.0, how) }
         }
     }
     Js.ret_undefined()
 }
 
-/// The way there is not drawn.
-priv fn note_smooth(mut p: nt.page.Page, node: nt.base.NodeId, asked: bool) {
-    if asked { p.ledger.note(.Script, .Behavior, "js.scroll.smooth", node) }
+priv fn manner_named(name: Option<str>) -> nt.page.Manner {
+    let .Some(w) = name else { return .Auto }
+    match w {
+        "smooth" => .Smooth
+        "instant" => .Instant
+        _ => .Auto
+    }
 }
 
 priv fn position_named(name: view str) -> Option<nt.page.LogicalPosition> {
@@ -90,11 +94,11 @@ priv fn position_named(name: view str) -> Option<nt.page.LogicalPosition> {
 priv fn into_view(c: Call, this: nt.base.NodeRef, a: Arg) needs { Js, nt.text.Shaper } {
     let block: nt.page.LogicalPosition = .Start
     let inline: nt.page.LogicalPosition = .Nearest
-    let smooth = false
+    let how: nt.page.Manner = .Auto
     let only_nearest = false
     if a.handle != 0 {
         let .Some(behavior) = word_option(c, a, "behavior") else { return }
-        smooth = behavior is .Some(w) && w == "smooth"
+        how = manner_named(behavior)
         let .Some(b) = word_option(c, a, "block") else { return }
         if b is .Some(w) { block = position_named(w) ?? .Start }
         let .Some(container) = word_option(c, a, "container") else { return }
@@ -106,26 +110,66 @@ priv fn into_view(c: Call, this: nt.base.NodeRef, a: Arg) needs { Js, nt.text.Sh
         if p.connected(this) is .Some(n) {
             p.bring_to(.Paint)
             let (x, y) = p.rules_for(n, block, inline)
-            if p.reveal(n, x, y, only_nearest, false) { note_smooth(mut p, n, smooth) }
+            let _ = p.reveal_as(n, x, y, only_nearest, false, how)
         }
     }
     Js.ret_undefined()
 }
 
-/// The scrolling part of a frame: each container that moved gets one `scroll`, and as every scroll
-/// arrives at once, `scrollend`.
-priv fn fire_scrolls(h: Host) needs { Js } {
+/// The scrolling part of a frame: what is on its way goes on, each container that moved gets one `scroll`,
+/// and `scrollend` if it is where it was sent.
+priv fn fire_scrolls(h: Host) needs { Js, nt.text.Shaper } {
+    let now = h.realm({ mut r => r.now_ms() }) ?? 0.0
+    let _ = h.page.with({ mut p => p.glide(now) })
+    let ended = h.page.with({ mut p => p.take_arrived() }) ?? []
     let moved = h.page.with({ mut p => p.take_scrolled() }) ?? []
-    if moved.is_empty() { return }
+    if moved.is_empty() && ended.is_empty() { return }
     // Observers look at where things are now, and scrolling makes no new layout.
     let _ = h.with_web({ mut w => w.watch.is_new = true })
     let end = find_name(h, "scrollend")
     for n in moved {
-        let there = h.page.with({ mut p => p.doc.resolve(n).is_some() })
-        if there != .Some(true) { continue }
-        // Only the document's own events bubble, to the window.
-        let init = Init { bubbles: n.node == nt.dom.ROOT }
-        let _ = fire(h, .Node { node: n }, EVENT, nt.base.names.SCROLL, init)
-        let _ = fire(h, .Node { node: n }, EVENT, end, init)
+        fire_scroll(h, n, nt.base.names.SCROLL)
+        if ended.any({ e => e == n }) { fire_scroll(h, n, end) }
     }
+    for n in ended { if !moved.any({ m => m == n }) { fire_scroll(h, n, end) } }
+}
+
+priv fn fire_scroll(h: Host, n: nt.base.NodeRef, name: nt.base.Atom) needs { Js } {
+    if h.page.with({ mut p => p.doc.resolve(n).is_some() }) != .Some(true) { return }
+    // Only the document's own events bubble, to the window.
+    let _ = fire(h, .Node { node: n }, EVENT, name, Init { bubbles: n.node == nt.dom.ROOT })
+}
+
+/// Element::checkVisibility.
+priv fn check_visibility(c: Call, this: nt.base.NodeRef, options: Arg) needs { Js, nt.text.Shaper } {
+    // Whether `opacity: 0`, `visibility` and `content-visibility: auto` count too. The old names came first.
+    let asks = [false; 5]
+    if options.handle != 0 {
+        let bytes = std.bytes.Bytes.new()
+        let names = ["checkOpacity", "checkVisibilityCSS", "contentVisibilityAuto", "opacityProperty", "visibilityProperty"]
+        for i in 0..names.len() {
+            let .Some(a) = get_property(c, options, names[i], mut bytes) else { return }
+            asks[i] = a.is_true()
+        }
+    }
+    let shows = c.host.page.with() { mut p =>
+        let .Some(n) = p.connected(this) else { return false }
+        p.bring_to(.Layout)
+        if p.styles.of(n) == nt.style.HIDDEN || p.is_in_closed_picker(n) { return false }
+        let display = p.resolved_value(n, .None, "display")
+        if display == "none" || display == "contents" || p.is_skipped(n) { return false }
+        if (asks[1] || asks[4]) && p.styles.text_of(p.styles.of(n)).visibility != .Visible { return false }
+        if asks[2] && p.is_in_skipped(n) { return false }
+        let at = n
+        while !at.is_none() {
+            if p.doc.kind(at) == .Element {
+                let style = p.styles.of(at)
+                if at != n && p.styles.buries_content(style) { return false }
+                if (asks[0] || asks[3]) && p.styles.paint_of(style).opacity == 0.0 { return false }
+            }
+            at = p.doc.flat_parent(at)
+        }
+        true
+    }
+    Js.ret_bool(shows ?? false)
 }

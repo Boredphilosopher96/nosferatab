@@ -1,0 +1,190 @@
+/// What the user does in a `select` between two events: the drop-down that is open, the ends of the
+/// selection in a list, and the letters typed to find an option. After Blink's
+/// core/html/forms/select_type.cc and type_ahead.cc.
+namespace nt.page
+
+pub struct Picking {
+    /// The `select` whose drop-down is open, and the option that is lit in it. The choice counts once the
+    /// drop-down closes.
+    pub menu: nt.base.NodeRef
+    pub lit: nt.base.NodeRef
+    /// The open drop-down is made of boxes: it has the base appearance, and its options take focus.
+    pub is_base: bool
+    /// Where the pointer went down on the button of a `select` and opened such a drop-down, until it comes up.
+    pub opened_at: Option<(f64, f64)>
+    /// The press that is going on closed this drop-down, so it doesn't open it again.
+    pub closed: nt.base.NodeRef
+    /// The list that the rest is about.
+    pub list: nt.base.NodeRef
+    /// Where a range starts, and its other end, from which the arrows go on.
+    pub anchor: nt.base.NodeRef
+    pub active: nt.base.NodeRef
+    /// What is chosen outside of the range.
+    pub kept: Vec<nt.base.NodeId>
+    /// The arrows moved with Control, so Space chooses.
+    pub loose: bool
+    /// A button went down in the list, when these were chosen.
+    pub pressed: bool
+    pub before: Vec<nt.base.NodeId>
+    /// Letters typed within a second of each other, and when the last one was, in ms.
+    pub typed: str
+    /// The `select` they were typed in.
+    pub typed_in: nt.base.NodeRef
+    pub typed_at: f64
+}
+
+pub fn Picking.new() -> Picking {
+    Picking {
+        menu: nothing(), lit: nothing(), is_base: false, opened_at: .None, closed: nothing(), list: nothing(), anchor: nothing(), active: nothing(), kept: [], loose: false
+        pressed: false, before: [], typed: "", typed_in: nothing(), typed_at: 0.0
+    }
+}
+
+/// The `select` that an element is or belongs to, if the user can change it, or none.
+pub fn Page.select_for(p: Page, n: nt.base.NodeId) -> nt.base.NodeId {
+    // What is in an option belongs to it.
+    let at = n
+    while !at.is_none() && !p.doc.is_html(at, nt.base.names.SELECT) && !p.doc.is_html(at, nt.base.names.OPTION) { at = p.doc.node(at).parent }
+    let s = if p.doc.is_html(at, nt.base.names.SELECT) { at } else if at.is_none() { at } else { p.doc.select_around(at).select }
+    if s.is_none() || p.is_disabled(s) || p.first_fragment(s).is_none() { nt.base.NodeId.none() } else { s }
+}
+
+/// Opens the list of a drop-down, or closes the one that is open when `select` is none.
+pub fn Page.open_picker(mut p: Page, select: nt.base.NodeId) {
+    let old = p.connected(p.input.picking.menu) ?? p.input.picking.menu.node
+    p.input.picking.menu = if select.is_none() { nothing() } else { p.doc.handle(select) }
+    if old == select { return }
+    p.set_states({ mut s =>
+        if !old.is_none() { s.set(old, s.get(old) & ~nt.css.PICKER_OPEN) }
+        if !select.is_none() { s.set(select, s.get(select) | nt.css.PICKER_OPEN) }
+    })
+    p.input.picking.is_base = !select.is_none() && p.styles.base_select(p.doc, select) == .Picker
+    if !select.is_none() && !p.input.picking.is_base { p.ledger.note(.Script, .Visual, "forms.select-picker", select) }
+}
+
+/// Closes a picker that is no longer made of boxes, after a layout.
+fn close_lost_picker(mut p: Page) {
+    if p.input.picking.is_base && p.styles.base_select(p.doc, p.input.picking.menu.node) != .Picker { p.open_picker(nt.base.NodeId.none()) }
+}
+
+/// Chooses as the user does, which makes the option dirty even if it was on. Answers whether another
+/// one is on now.
+pub fn Page.choose_by_hand(mut p: Page, select: nt.base.NodeId, option: nt.base.NodeId) -> bool {
+    let old = p.selected_options(select)
+    p.choose(select, [option])
+    old.len() != 1 || old[0] != option
+}
+
+pub fn Page.is_picker_open(p: Page, select: nt.base.NodeId) -> bool { !select.is_none() && p.input.picking.menu.node == select }
+
+/// How long a pause ends the word that is typed.
+priv const PAUSE_MS: f64 = 1000.0
+
+/// The options, groups and rules that a `select` lists, in order. Paging counts them all.
+priv fn rows_of(p: Page, select: nt.base.NodeId) -> Vec<nt.base.NodeId> {
+    let out: Vec<nt.base.NodeId> = []
+    let at = p.doc.next_in(select, select)
+    while !at.is_none() {
+        let name = p.doc.node(at).name
+        if p.doc.is_html(at, name) && is_one_of(name, [nt.base.names.OPTION, nt.base.names.OPTGROUP, nt.base.names.HR]) { out.push(at) }
+        at = p.doc.next_in(at, select)
+    }
+    out
+}
+
+/// Whether the user can choose it.
+pub fn Page.can_pick(mut p: Page, option: nt.base.NodeId) -> bool needs { nt.text.Shaper } {
+    p.is_html(option, nt.base.names.OPTION) && !p.doc.is_option_disabled(option) && p.resolved_value(option, .None, "display") != "none"
+}
+
+@derive(Copy, Eq)
+pub enum PickStep { Next, Before, PageOn, PageBack, First, Last }
+
+/// The option that a key goes to from `from`, or none if there is none on that side.
+pub fn Page.option_beside(mut p: Page, select: nt.base.NodeId, from: nt.base.NodeId, step: PickStep) -> nt.base.NodeId needs { nt.text.Shaper } {
+    let rows = rows_of(p, select)
+    let len = rows.len().to_i64()
+    let here: i64 = match rows.find_index({ x => x == from }) { .Some(i) => i.to_i64(), .None => -1 }
+    let is_list = p.doc.is_list_box(select)
+    let page: i64 = if is_list { std.num.max(p.rows_shown(select) - 1, 1) } else { 3 }
+    let (at, way, skip): (i64, i64, i64) = match step {
+        .Next => (here, 1, 1)
+        .Before => (if here < 0 { len } else { here }, -1, 1)
+        .First => (-1, 1, 1)
+        .Last => (len, -1, 1)
+        .PageOn => if is_list { (0, 1, page + std.num.max(here, 0)) } else { (here, 1, page) }
+        .PageBack => if is_list { (len - 1, -1, page + len - 1 - (if here < 0 { len - 1 } else { here })) } else { (if here < 0 { len } else { here }, -1, page) }
+    }
+    let good = nt.base.NodeId.none()
+    let i = at + way
+    while i >= 0 && i < len {
+        skip -= 1
+        // Pages are counted out before anything looks at styles.
+        if skip <= 0 || step is .PageOn | .PageBack {
+            let row = rows[i.to_u64()]
+            if p.can_pick(row) {
+                good = row
+                if skip <= 0 { return good }
+            }
+        }
+        i += way
+    }
+    good
+}
+
+/// How many rows a list shows.
+priv fn Page.rows_shown(p: Page, select: nt.base.NodeId) -> i64 {
+    let given = if p.doc.attr(select, nt.base.names.SIZE) is .Some(v) { (try std.num.parse_u64(v.trim())).ok() ?? 0 } else { 0 }
+    if given == 0 || given > 100_000 { 4 } else { given.to_i64() }
+}
+
+/// Adds a letter to the word being typed and answers the option that it now leads to, if any. A letter
+/// again and again goes through all options that start with it.
+pub fn Page.option_typed(mut p: Page, select: nt.base.NodeId, from: nt.base.NodeId, letter: view str, now: f64) -> nt.base.NodeId needs { nt.text.Shaper } {
+    let none = nt.base.NodeId.none()
+    if !p.is_finding(select, now) { p.input.picking.typed = "" }
+    p.input.picking.typed_in = p.doc.handle(select)
+    p.input.picking.typed_at = now
+    // Nobody types that much into a list.
+    if p.input.picking.typed.len() > 256 { return none }
+    p.input.picking.typed.push(letter.lower())
+    let word = p.input.picking.typed.clone()
+    let again = word.replace(letter.lower(), "").is_empty()
+    let wanted = if again { letter.lower() } else { word }
+    let options = p.doc.options_of(select)
+    if options.is_empty() { return none }
+    let at = options.find_index({ x => x == from }) ?? 0
+    for i in 0..options.len() {
+        let o = options[(at + i + (if again { 1u64 } else { 0 })) % options.len()]
+        if p.doc.option_label(o).trim_start().lower().starts_with(wanted) && p.can_pick(o) { return o }
+    }
+    none
+}
+
+/// Whether letters typed in `select` now still belong to a word, so that a space does too.
+pub fn Page.is_finding(p: Page, select: nt.base.NodeId, now: f64) -> bool { p.input.picking.typed_in == p.doc.handle(select) && !p.input.picking.typed.is_empty() && now - p.input.picking.typed_at <= PAUSE_MS }
+
+/// The `select` that shows a list and has `n` in it, or none.
+pub fn Page.list_around(p: Page, n: nt.base.NodeId) -> nt.base.NodeId {
+    let at = n
+    for _ in 0..4 {
+        if at.is_none() || p.is_html(at, nt.base.names.SELECT) { break }
+        at = p.doc.node(at).parent
+    }
+    if at.is_none() || !p.is_html(at, nt.base.names.SELECT) || !p.doc.is_list_box(at) { nt.base.NodeId.none() } else { at }
+}
+
+/// Chooses the options from the anchor to `to`, and what `kept` holds.
+pub fn Page.pick_range(mut p: Page, select: nt.base.NodeId, to: nt.base.NodeId) needs { nt.text.Shaper } {
+    let options = p.doc.options_of(select)
+    let a = options.find_index({ x => p.doc.handle(x) == p.input.picking.anchor }) ?? 0
+    let b = options.find_index({ x => x == to }) ?? a
+    let kept = p.input.picking.kept.clone()
+    let on: Vec<nt.base.NodeId> = []
+    for i in 0..options.len() {
+        let inside = i >= std.num.min(a, b) && i <= std.num.max(a, b)
+        if inside && p.can_pick(options[i]) || !inside && kept.contains(options[i]) { on.push(options[i]) }
+    }
+    p.input.picking.active = p.doc.handle(to)
+    p.choose(select, on)
+}

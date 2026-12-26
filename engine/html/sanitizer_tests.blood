@@ -1,0 +1,139 @@
+/// What `setHTML` lets through, on markup that wants to get past it.
+namespace nt.html
+
+priv const HOSTILE_TAGS: str = "script script iframe object embed frame base use svg svg math math animate set animateTransform a a area form button input img style noscript template template table td tr select option title textarea mtext mglyph annotation-xml foreignObject desc p div b i font x-y xmp plaintext noembed noframes frameset body head html details video link meta"
+priv const HOSTILE_ATTRS: str = "onerror=x()| onload=x()| onbegin=x()| onrepeat=x()| ONCLICK=x()| on=1| onfoo=x()| href=javascript:x()| href=\" jAva\tscript:x()\"| xlink:href=javascript:x()| action=javascript:x()| formaction=javascript:x()| src=javascript:x()| attributeName=href| attributeName=xlink:href| attributeName=onclick| to=javascript:x()| values=javascript:x()| style=color:red| id=a| title=\"--><script>x()</script><img onerror=x()>\"| class=\"</style></noscript></title><img onerror=x()>\"| shadowrootmode=open| shadowrootmode=closed| encoding=text/html| data-x=1| srcdoc=\"<script>x()</script>\"| dir=ltr"
+priv const HOSTILE_BITS: str = "x|<!--|-->|--!>|<![CDATA[|]]>|&lt;script&gt;x()&lt;/script&gt;|<?a b?>|\0|</|<|/>|\"|<script>x()</script>|<!--<script>|<svg><style><!--</style><img title=\"--&gt;&lt;img onerror=x()&gt;\">"
+/// Takes nothing away by itself, so that only what must never pass is stopped.
+priv const OPEN_RULES: str = "cdj."
+
+priv fn hostile(mut d: Dice, pieces: u64) -> str {
+    let tags = HOSTILE_TAGS.split(" ")
+    let attrs = HOSTILE_ATTRS.split("|")
+    let bits = HOSTILE_BITS.split("|")
+    let text = ""
+    for _ in 0..pieces {
+        let name = tags[d.roll(tags.len())]
+        match d.roll(8) {
+            0 | 1 | 2 | 3 => {
+                text.push("<$name")
+                for _ in 0..d.roll(4) { text.push(attrs[d.roll(attrs.len())]) }
+                text.push(">")
+            }
+            4 | 5 => { text.push("</$name>") }
+            _ => { text.push(bits[d.roll(bits.len())]) }
+        }
+    }
+    text
+}
+
+/// The first thing below `top` that could run a script. Knows nothing of how the sanitizer works.
+priv fn forbidden_below(s: Sink, top: nt.base.NodeId) -> Option<str> {
+    let at = top
+    while !at.is_none() {
+        let n = s.doc.node(at)
+        if n.kind == .Element {
+            let name = std.text.ascii_lower_str(s.names.text(n.name).to_owned())
+            if "script iframe object embed frame base".split(" ").contains(name) && n.ns is .Html | .Svg && !(n.ns == .Svg && name != "script") { return .Some(name) }
+            if n.ns == .Svg && name == "use" { return .Some(name) }
+            for a in s.doc.attrs(at) {
+                let attr = std.text.ascii_lower_str(s.names.text(a.name).to_owned())
+                let value = std.text.ascii_lower_str(s.doc.value(a).to_owned().replace("\t", "").replace("\n", "").replace("\r", "").trim())
+                // `on` and names that Blink doesn't know as handlers do nothing.
+                if attr.starts_with("on") && attr != "on" && attr != "onfoo" { return .Some("$name $attr") }
+                let goes = attr == "href" || attr == "xlink:href" || attr == "action" || attr == "formaction"
+                let is_taker = n.ns != .Html || "a area form button input".split(" ").contains(name)
+                let is_goer = goes && is_taker && !(n.ns == .Html && attr != "href" && attr != "action" && attr != "formaction")
+                if is_goer && value.starts_with("javascript:") && can_go(n.ns, name, attr) { return .Some("$name $attr=$value") }
+                if n.ns == .Svg && (name == "animate" || name == "set" || name == "animatetransform") && attr == "attributename" && (value == "href" || value == "xlink:href") { return .Some("$name $attr=$value") }
+            }
+        }
+        at = s.doc.next_linked(at, top, true)
+    }
+    .None
+}
+
+/// Whether following the attribute of this element runs what its address says.
+priv fn can_go(ns: nt.dom.Ns, name: view str, attr: view str) -> bool {
+    match ns {
+        .Html => (attr == "href" && (name == "a" || name == "area")) || (attr == "action" && name == "form") || (attr == "formaction" && (name == "button" || name == "input"))
+        .Svg => name == "a" && attr.ends_with("href")
+        .MathMl => attr.ends_with("href")
+        .Other => false
+    }
+}
+
+priv fn sanitized(mut s: Sink, around: view str, text: view str, rules: view str) -> nt.base.NodeId fails { nt.dom.Error } {
+    let bare: Vec<nt.dom.Attr> = []
+    let name = s.names.intern(around)
+    let context = s.doc.create_element_with(mut s.names, name, .Html, mut bare)?
+    let how = Treatment { shadow_roots: true, run_scripts: true, sanitizer: .Some(Sanitizer.new(mut s.names, true, rules)) }
+    parse_fragment_with(mut s, context, text, false, mut how)?.root
+}
+
+test "nothing that runs scripts gets past the sanitizer" (seed: u64) {
+    let d = Dice { state: seed.wrapping_mul(0x9e3779b97f4a7c15).wrapping_add(7) }
+    for _ in 0..200 {
+        let around = ["div", "body", "table", "tr", "select", "template", "p", "title"][d.roll(8)]
+        let text = hostile(mut d, 4 + d.roll(24))
+        for rules in [DEFAULT_SANITIZER, OPEN_RULES] {
+            let s = new_sink()
+            let made = sanitized(mut s, around, text, rules)?
+            check_links(s.doc, made, 0)
+            let found = forbidden_below(s, made)
+            if found.is_some() { let _ = dbg("$around [$text]") }
+            assert found == .None
+            // Without the usual list a page can keep elements whose text turns into markup when it is
+            // written and read again, as in Chromium.
+            if rules != DEFAULT_SANITIZER { continue }
+            let written = serialize(s.doc, s.names, made, true)
+            for scripting in [true, false] {
+                let again = new_sink()
+                let bare: Vec<nt.dom.Attr> = []
+                let name = again.names.intern(around)
+                let context = again.doc.create_element_with(mut again.names, name, .Html, mut bare)?
+                let how = Treatment { shadow_roots: true, run_scripts: true, sanitizer: .None }
+                let root = parse_fragment_with(mut again, context, written, scripting, mut how)?.root
+                let left = forbidden_below(again, root)
+                if left.is_some() { let _ = dbg("$around [$text] [$written]") }
+                assert left == .None
+            }
+        }
+    }
+}
+
+test "what the sanitizer keeps" {
+    let cases = [
+        ("<p onclick=x() id=a>t<script>x()</script></p>", "<p>t</p>", "<p id=\"a\">t</p>")
+        ("<a href=\"java\nscript:x()\">1</a><a href=/b>2</a>", "<a>1</a><a href=\"/b\">2</a>", "<a>1</a><a href=\"/b\">2</a>")
+        ("<svg><a xlink:href=javascript:x()><use href=#a></use><script>x()</script>t</a></svg>", "<svg><a>t</a></svg>", "<svg><a>t</a></svg>")
+        ("<svg><set attributeName=href to=javascript:x()></set></svg>", "<svg></svg>", "<svg><set to=\"javascript:x()\"></set></svg>")
+        ("<div><template shadowrootmode=open><b onfocus=x()>t</b></template></div>", "<div></div>", "<div></div>")
+        ("<template><img onerror=x()><iframe></iframe></template>", "", "<template><img></template>")
+        ("<!--c--><x-y>t</x-y>", "", "<!--c--><x-y>t</x-y>")
+    ]
+    for (text, usual, open) in cases {
+        for (rules, want) in [(DEFAULT_SANITIZER, usual.clone()), (OPEN_RULES, open.clone())] {
+            let s = new_sink()
+            let made = sanitized(mut s, "div", text, rules)?
+            assert serialize(s.doc, s.names, made, true) == want
+        }
+    }
+    // An element that is replaced gives its children to its parent, one that is removed keeps them.
+    let s = new_sink()
+    let made = sanitized(mut s, "div", "<b>1<i>2<u>3</u></i></b><p hidden title=t lang=x>4</p>", "A. =hb -hu +hp <-title @-lang")?
+    assert serialize(s.doc, s.names, made, true) == "1<i>2</i><p title=\"t\" lang=\"x\">4</p>"
+}
+
+/// The JavaScript side offers to remove these, and the safe methods strip what the names say.
+test "every handler that the sanitizer lists is one" {
+    let s = new_sink()
+    let count: u64 = 0
+    for word in HANDLER_NAMES.replace("\n", " ").split(" ") {
+        let one = word.trim()
+        if one.is_empty() { continue }
+        count += 1
+        assert runs_as_handler(s.names.intern(one))
+    }
+    assert count > 100
+}

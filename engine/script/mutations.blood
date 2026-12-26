@@ -88,6 +88,8 @@ priv struct Group {
     next: nt.base.NodeId
     /// See [[nt.page.Mutation]]. Then `next` was right at that time too.
     prev: Option<nt.base.NodeId>
+    /// What followed the added nodes, if known.
+    after: Option<nt.base.NodeId>
 }
 
 /// Every node from `n` up to `end` arrived in this batch.
@@ -169,7 +171,7 @@ priv fn add_records(p: nt.page.Page, mut o: Observers, mut objects: Objects, tar
         if g is .Some(x) {
             r.added = objects.add(.Static { nodes: [p.doc.handle(n) for n in x.added] })
             r.removed = objects.add(.Static { nodes: [p.doc.handle(n) for n in x.removed] })
-            let next = if x.added.is_empty() { x.next } else { p.doc.node(x.added[x.added.len() - 1]).next }
+            let next = if x.after is .Some(known) { known } else if x.added.is_empty() { x.next } else { p.doc.node(x.added[x.added.len() - 1]).next }
             if !next.is_none() && x.prev.is_none() && p.doc.node(next).parent != x.parent { next = nt.base.NodeId.none() }
             let prev = if x.prev is .Some(known) { known } else if x.added.len() > 0 { p.doc.node(x.added[0]).prev } else if next.is_none() { p.doc.node(x.parent).last } else { p.doc.node(next).prev }
             if !prev.is_none() {
@@ -224,7 +226,7 @@ priv fn flush(p: nt.page.Page, mut o: Observers, mut objects: Objects, mut open:
 /// Writes the record of one group, which goes on empty.
 priv fn flush_one(p: nt.page.Page, mut o: Observers, mut objects: Objects, mut g: Group) {
     let parent = g.parent
-    let full = std.mem.replace(mut g, Group { parent, added: [], removed: [], next: nt.base.NodeId.none(), prev: .None })
+    let full = std.mem.replace(mut g, Group { parent, added: [], removed: [], next: nt.base.NodeId.none(), prev: .None, after: .None })
     add_records(p, mut o, mut objects, parent, .ChildList, nt.base.Atom.none(), .None, .Some(move full))
 }
 
@@ -269,6 +271,10 @@ priv fn record_changes(p: nt.page.Page, mut o: Observers, mut objects: Objects, 
                 let i = open_group(p.doc, mut open, parent)
                 if !is_fresh(open[i]) && !moved && !takes_added(p.doc, open[i], batch, node) { flush_one(p, mut o, mut objects, mut open[i]) }
                 open[i].added.push(node)
+                if m.prev.is_some() {
+                    open[i].prev = m.prev
+                    open[i].after = m.next
+                }
             }
             .Removed { parent, node, next } => {
                 let i = open_group(p.doc, mut open, parent)
@@ -280,7 +286,7 @@ priv fn record_changes(p: nt.page.Page, mut o: Observers, mut objects: Objects, 
             }
             // From [[nt.page.Page.end_records]].
             .HandlerSet { .. } => flush(p, mut o, mut objects, mut open)
-            .Renamed { .. } | .StateSet { .. } => {}
+            .Renamed { .. } | .Reslotted { .. } | .StateSet { .. } | .Shown { .. } => {}
         }
     }
     flush(p, mut o, mut objects, mut open)
@@ -292,29 +298,36 @@ priv fn is_fresh(g: Group) -> bool { g.added.is_empty() && g.removed.is_empty() 
 priv fn open_group(d: nt.dom.Doc, mut open: Vec<Group>, parent: nt.base.NodeId) -> u64 {
     if open.find_index({ g => g.parent == parent }) is .Some(i) { return i }
     let _ = d
-    open.push(Group { parent, added: [], removed: [], next: nt.base.NodeId.none(), prev: .None })
+    open.push(Group { parent, added: [], removed: [], next: nt.base.NodeId.none(), prev: .None, after: .None })
     open.len() - 1
 }
 
 /// Turns what the page collected into records, and asks for a microtask that delivers them.
 pub fn queue_mutations(h: Host) needs { Js } {
-    let due = h.page.with() { mut p =>
-        if p.mutations.is_empty() { return Option.None }
+    let changed = h.page.with() { mut p =>
+        if p.mutations.is_empty() { return false }
         let batch = std.mem.take(mut p.mutations)
-        let made = h.realm() { mut r =>
-            let _ = with_objects(h.objects) { mut objects => record_changes(p, mut r.observers, mut objects, batch) }
-            if r.observers.scheduled { return Option.None }
-            // Following a removed subtree ends then too, even if nobody wants a record.
-            let follows = !r.observers.transients.is_empty()
-            for row in r.observers.rows {
-                if row.records.len() > 0 || follows && row.held.len() > 0 {
-                    r.observers.scheduled = true
-                    return Option.Some(row.world)
-                }
+        let _ = h.realm({ mut r => with_objects(h.objects, { mut objects => record_changes(p, mut r.observers, mut objects, batch) }) })
+        true
+    }
+    if changed == .Some(true) { schedule_records(h, false) }
+}
+
+/// Asks for a microtask that delivers the records, if there are any. `anew` is for when an earlier one may
+/// be lost. Two do no harm, since the second finds nothing.
+fn schedule_records(h: Host, anew: bool) needs { Js } {
+    let due = h.realm() { mut r =>
+        if anew { r.observers.scheduled = false }
+        if r.observers.scheduled { return Option.None }
+        // Following a removed subtree ends then too, even if nobody wants a record.
+        let follows = !r.observers.transients.is_empty()
+        for row in r.observers.rows {
+            if row.records.len() > 0 || follows && row.held.len() > 0 {
+                r.observers.scheduled = true
+                return Option.Some(row.world)
             }
-            Option.None
         }
-        made ?? Option.None
+        Option.None
     }
     let .Some(.Some(world)) = due else { return }
     let deliver = Js.host_function(world, DELIVER_MUTATIONS, 0.0)
@@ -365,6 +378,8 @@ priv fn deliver(h: Host) needs { Js } {
         drop_some(invoke(h, world, callback, this, [list, this]))
         Js.drop_value(this)
         Js.drop_value(list)
+        // The other observers keep their records until [[mend]] asks for them again.
+        if h.realm({ mut r => r.is_unwinding }) == .Some(true) { return }
     }
 }
 
@@ -469,7 +484,7 @@ pub fn record_members() -> Vec<Member> {
     ]
 }
 
-pub fn mutation_call(c: Call, args: [Arg]) needs { Js } {
+pub fn mutation_call(c: Call, args: [Arg]) needs { Js, nt.text.Shaper } {
     let h = c.host
     let id = c.this.at
     match c.op {
@@ -507,6 +522,10 @@ pub fn mutation_call(c: Call, args: [Arg]) needs { Js } {
             let list = Js.array(c.world, records)
             for v in records { Js.drop_value(v) }
             ret_owned(list)
+        }
+        FILL_MIRRORS => {
+            fill_due_mirrors(h)
+            Js.ret_undefined()
         }
         DELIVER_MUTATIONS => {
             deliver(h)
