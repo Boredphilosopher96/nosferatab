@@ -108,6 +108,8 @@ struct Slot {
 struct OwnScript { std::string source; v8::Global<v8::UnboundScript> script; };
 struct Temp { uint32_t serial; const void *where; };
 
+// A class written in JavaScript whose objects a structured clone keeps, see nt_v8_clone_maker.
+struct Clonable { std::string name; v8::Global<v8::Object> prototype; v8::Global<v8::Function> save, make; };
 struct World {
   nt_v8_rt *rt;
   Group *group;
@@ -117,6 +119,7 @@ struct World {
   v8::Global<v8::Context> context;
   v8::Global<v8::Map> held;  // what the global object holds
   v8::Global<v8::Function> dom_exception;
+  std::vector<Clonable> clonable;
   std::vector<bool> ready;  // interfaces that were set up here
   std::vector<v8::Global<v8::Object>> patterns;  // by interface: an object to copy, which no script sees
   std::vector<Wrapper *> nodes;  // by node id
@@ -181,6 +184,7 @@ struct nt_v8_packet {
   std::vector<v8::CompiledWasmModule *> modules;
   bool has_errors = false;
   std::vector<uint32_t> copies;  // ids of ImageBitmaps
+  std::vector<std::string> classes;  // names of a World's `clonable`
   ~nt_v8_packet();
 };
 

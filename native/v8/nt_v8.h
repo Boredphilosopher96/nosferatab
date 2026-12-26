@@ -165,6 +165,10 @@ NT_API void nt_v8_packet_free(nt_v8_packet *);
 /* The ids of the ImageBitmaps that a packet names without moving them. Their wrappers follow those of
    `transfer` in nt_v8_unpack. Returns how many there are, which can be more than `cap`. */
 NT_API size_t nt_v8_packet_copies(const nt_v8_packet *, uint32_t *out, size_t cap);
+/* A function of JavaScript, `(name, C, save, make)`, that lets structured clones keep objects of the class
+ * `C`. `save(object)` answers with what to clone in its place and throws for an object that only looks like
+ * one, and `make` turns that into an object again. */
+NT_API nt_v8_val nt_v8_clone_maker(nt_v8_rt *, uint32_t world);
 /* The bytes of an ArrayBuffer, a SharedArrayBuffer or a view, lent until JavaScript runs. Returns 0
  * for any other value. */
 NT_API int32_t nt_v8_buffer(nt_v8_rt *, nt_v8_val, nt_v8_text *out);
