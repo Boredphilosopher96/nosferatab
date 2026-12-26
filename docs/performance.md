@@ -201,6 +201,28 @@ None of these was a slow loop. So look for work that nobody needs before you mak
 - **The compiler sees the whole program.** Blood inlines nothing from one source file into another without
   `--lto thin`. With it a page takes 14 to 23% fewer instructions. Profiles for the compiler (`--pgo`) add nothing.
 
+## What a read from JavaScript costs
+
+An answer from the engine costs about 90 ns, most of it the way there and back. So C++ gives what it can from the
+columns that the engine lends (see [the architecture](architecture.md)). Linux x64, ns for each read, 10,000 elements:
+
+| Read | Before | Now | Chromium |
+|---|---|---|---|
+| `className` | 91 | 15 | 17 |
+| `id` | 91 | 26 | 34 |
+| `tagName`, `nodeName` | 103 | 11 | 24 |
+| `localName` | 91 | 10 | 12 |
+| `getAttribute('data-i')`, another value on each element | 152 | 27 | 47 |
+| `hasAttribute` | 130 | 15 | 27 |
+| `title`, read over and over | 91 | 27 | 19 |
+| `title`, the first time | 110 | 40 | 900 |
+| `list[i]` with `list.length` | 200 | 18 to 23 | 20 to 23 |
+| `for (const e of list)`, per element | 310 | 83 | 77 |
+| `[...list]`, per element | 328 | 3 | 3 |
+
+Chromium keeps a JavaScript string for each value of an attribute. That makes the first read slow and the next ones
+quick. We make a new string each time, unless the value is that of `class`.
+
 ## Caches
 
 **A cache is the last resort,** because it often hides a slow design: first remove the work, then lay out the
@@ -242,6 +264,10 @@ These are not caches, though they keep things:
 What did not stay: a table for names of tags and one for names lately met hid a slow lookup. 10,000 table rows as
 `innerHTML` took 46 ms instead of 27 without one of them. A table made at compile time (`base/known.blood`) replaced
 both, and is quicker. A second table of installed fonts by name, in front of the one above, saved 0 to 0.7%.
+
+JavaScript's strings for atoms (`Names` in `native/v8/nt_v8_internal.h`) are no cache: an atom never gets another
+text, so no entry goes out of date. There is at most one for each atom, and only for tags and values of `class`
+that a script has read. The table of names that scripts give to `getAttribute` stops at 1,024.
 
 ## Where the time should go, and what we do about it
 
