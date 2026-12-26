@@ -20,12 +20,16 @@ priv struct Backdrop {
     letters: Option<List>
 }
 
-/// FillLayer::ImageOccludesNextLayers.
+/// Whether nothing below the layer shows where it does. A gradient never counts, because it has no size of its own.
 priv fn hides_lower_layers(images: nt.image.Images, styles: nt.style.Styles, id: nt.base.StyleId, set: nt.css.Value, i: u64) -> bool {
+    fill_of(styles.rare_of(id), i, 1.0).clip != .Shape && is_covering(images, styles, id, set, i)
+}
+
+/// FillLayer::ImageOccludesNextLayers. A gradient has no size of its own, which Blink takes for empty.
+priv fn is_covering(images: nt.image.Images, styles: nt.style.Styles, id: nt.base.StyleId, set: nt.css.Value, i: u64) -> bool {
     let .Some(nt.layout.Chosen { image, density: _ }) = nt.layout.chosen(set, images.dpr) else { return false }
-    if is_clipped_to_text(styles, id, i) { return false }
     let f = fill_of(styles.rare_of(id), i, 1.0)
-    f.repeat_x == .Repeat && f.repeat_y == .Repeat && blend_of(styles, id, i) == BLEND_NORMAL && (is_opaque_gradient(styles, id, image) || is_opaque_picture(images, image))
+    f.repeat_x == .Repeat && f.repeat_y == .Repeat && blend_of(styles, id, i) == BLEND_NORMAL && is_opaque_picture(images, image)
 }
 
 priv fn blend_of(styles: nt.style.Styles, id: nt.base.StyleId, i: u64) -> u32 {
@@ -60,7 +64,7 @@ priv fn Backdrop.scrolls(b: Backdrop, f: Fill) -> bool { f.local && b.ground.scr
 /// How far a fill box reaches. A layer can hide only what stays within its own.
 priv fn Backdrop.reach_of(b: Backdrop, f: Fill) -> u32 {
     match f.clip {
-        .NoClip | .Border => if b.scrolls(f) { 1 } else { 2 }
+        .NoClip | .Shape | .Border => if b.scrolls(f) { 1 } else { 2 }
         .Padding => 1
         .Content => 0
     }
@@ -107,16 +111,17 @@ priv struct Layering {
     /// Nothing below it shows.
     hides: bool
     bottom: bool
-    /// Only shows within the text of the box.
+    /// Only shows within the text of the box, the lines of its border, or both.
     letters: bool
+    rim: bool
     is_mask: bool
 }
 
 priv fn layering_of(images: nt.image.Images, styles: nt.style.Styles, id: nt.base.StyleId, image: Option<view nt.css.Value>, i: u64, bottom: bool) -> Layering {
     Layering {
         fill: fill_of(styles.rare_of(id), i, 1.0), blend: blend_of(styles, id, i)
-        hides: image is .Some(v) && hides_lower_layers(images, styles, id, v, i), bottom
-        letters: is_clipped_to_text(styles, id, i), is_mask: false
+        hides: image is .Some(v) && is_covering(images, styles, id, v, i), bottom
+        letters: is_clipped_to(styles, id, i, nt.css.kw.TEXT), rim: is_clipped_to(styles, id, i, nt.css.kw.BORDER_AREA), is_mask: false
     }
 }
 
@@ -133,16 +138,18 @@ priv fn paint_fill(
     let f = k.fill
     let bottom = k.bottom
     let blend = k.blend
-    let letters = k.letters
+    let aside = f.clip == .Shape
     if f.fixed && b.ground.viewport.is_some() { l.follows_window = true }
     if b.ground.root is .Some(_) {
         f.clip = .Border
-        letters = false
+        aside = false
     }
     let gradient: Option<Gradient> = .None
     let picture: Option<Picture> = .None
     let none = nt.base.Size { w: ZERO, h: ZERO }
     let nowhere = nt.base.Rect { x: ZERO, y: ZERO, w: ZERO, h: ZERO }
+    // The size of the tile that a gradient is made for, before it is stretched.
+    let made = none
     let t = Tiling { dest: nowhere, unsnapped_dest: nowhere, tile: none, phase: nt.base.Point { x: ZERO, y: ZERO }, spacing: none }
     if image is .Some(set) && nt.layout.chosen(set, b.images.dpr) is .Some(c) && !c.image.is_kw(nt.css.kw.NONE) {
         let v = c.image
@@ -158,45 +165,70 @@ priv fn paint_fill(
         } else if is_gradient(v) { t = place_fill(styles, b.ground, f, NaturalSize.none()) }
         else { ledger.note(.Paint, .Visual, "paint.background-image", b.node) }
         if !t.is_empty() && picture is .None {
-            settle_tile(mut t)
-            gradient = gradient_in(styles, b.style, v, t.tile.w.to_f64().to_f32(), t.tile.h.to_f64().to_f32())
+            made = t.tile
+            // OptimizeToSingleTileDraw leaves the tile as it is, and what it lacks to the snapped edge stays free.
+            if !contains(tile_rect(t), unsnapped_size(t)) { settle_tile(mut t) }
+            gradient = gradient_in(styles, b.style, v, made.w.to_f64().to_f32(), made.h.to_f64().to_f32())
         }
     }
     let color = if bottom && !((gradient is .Some(_) || picture is .Some(_)) && k.hides) { b.color } else { nt.base.TRANSPARENT }
     if alpha(color) == 0 && gradient is .None && picture is .None { return }
     let is_local = b.scrolls(f)
-    let rounded = f.clip != .NoClip && b.border.outer.is_rounded() && (is_local || !(f.clip == .Border && b.bleed.is_clipping()))
+    let inside = b.ground.fill == .Inside
+    let rounded = !inside && f.clip != .NoClip && b.border.outer.is_rounded() && (is_local || !(f.clip == .Border && b.bleed.is_clipping()))
     let shape = match f.clip {
-        .Border | .NoClip => if b.bleed == .Shrink { shrunk(b.border) } else { b.border.outer }
+        // Without round corners the exact edges are snapped, not each inset.
+        .Padding | .Content if !rounded => {
+            let insets = if f.clip == .Content { summed(b.ground.border, b.ground.padding) } else { b.ground.border }
+            RRect.sharp(snapped_rect(at_least_zero(contracted(b.ground.at, insets))))
+        }
+        .Shape | .NoClip => b.border.outer
+        .Border => if b.bleed == .Shrink { shrunk(b.border) } else { b.border.outer }
         .Padding => b.border.inner()
         .Content => content_edge(b)
     }
     let tile = tile_rect(t)
     // PaintFastBottomLayer: a single shape needs no clip, so its edge is smoothed only once.
-    if bottom && f.clip == .Border && !letters && !is_local && (gradient is .None && picture is .None || b.bleed != .Shrink) {
+    if bottom && f.clip == .Border && !is_local && (gradient is .None && picture is .None || b.bleed != .Shrink) {
         let target = if rounded { shape } else { RRect.sharp(snapped_rect(t.dest)) }
         // Sizes before snapping keep the parts of a sprite whole.
         let exact = if rounded { target.rect } else { unsnapped_size(t) }
         if gradient is .None && picture is .None || contains(tile, if picture is .Some(_) { exact } else { target.rect }) {
-            if alpha(color) != 0 { l.fill_rrect(if rounded { shape } else { RRect.sharp(b.border.outer.rect) }, color) }
-            if gradient is .Some(x) { blended_gradient(mut l, target, tile, at(0.0, 0.0), x, blend) }
+            let clips = rounded && !shape.is_renderable()
+            if clips {
+                l.save()
+                clip_corners(mut l, shape, unsnapped_rect(b.ground.at))
+                target = RRect.sharp(target.rect)
+            }
+            if alpha(color) != 0 { l.fill_rrect(if rounded { target } else { RRect.sharp(b.border.outer.rect) }, color) }
+            if gradient is .Some(x) { l.blended_gradient(target, tile, at(0.0, 0.0), x, blend) }
             if picture is .Some(x) { blended_picture(mut l, mut files, mut ledger, styles, b, x, target, tile, t, .Some(exact), blend) }
+            if clips { l.restore() }
             return
         }
     }
-    // PaintFillLayerTextFillBox: the layer is drawn aside, then kept where the text is.
-    if letters {
-        l.save()
-        l.clip_rect(b.border.outer.rect, 0)
-        l.layer(1.0, blend, b.border.outer.rect)
-        blend = BLEND_NORMAL
-    }
-    let clips = rounded || is_local || f.clip != .Border && f.clip != .NoClip
+    let clips = !inside && (rounded || is_local || f.clip == .Padding || f.clip == .Content)
     if clips {
         l.save()
         // What scrolls doesn't show over the borders, but goes on below the padding. AdjustRectForScrolledContent.
         if is_local && !(rounded && f.clip == .Content) { shape = b.border.inner() }
-        if rounded { l.clip_rrect(shape, CLIP_ANTIALIAS) } else { l.clip_rect(shape.rect, 0) }
+        if rounded { clip_corners(mut l, shape, unsnapped_rect(b.ground.at)) } else { l.clip_rect(shape.rect, 0) }
+    }
+    // PaintFillLayerBorderAreaFillBox: a border without gaps is a shape to clip to.
+    let ring = aside && k.rim && !k.letters && !has_gaps(b.border)
+    if ring {
+        aside = false
+        l.save()
+        let inner = b.border.inner()
+        if b.border.outer.is_rounded() { l.clip_rrect(b.border.outer, CLIP_ANTIALIAS) } else { l.clip_rect(b.border.outer.rect, 0) }
+        if inner.is_rounded() { l.clip_rrect(inner, CLIP_ANTIALIAS | CLIP_OUT) } else { l.clip_rect(inner.rect, CLIP_OUT) }
+    }
+    // PaintFillLayerTextFillBox: the layer is drawn aside, then kept where the text or the border is.
+    if aside {
+        l.save()
+        l.clip_rect(b.border.outer.rect, 0)
+        l.layer(1.0, blend, b.border.outer.rect)
+        blend = BLEND_NORMAL
     }
     if alpha(color) != 0 {
         let all = b.border.outer.rect
@@ -212,7 +244,21 @@ priv fn paint_fill(
             target.w = minf(target.right(), tile.right()) - target.x
             target.h = minf(target.bottom(), tile.bottom()) - target.y
         } else { step = at(tile.w + t.spacing.w.to_f64().to_f32(), tile.h + t.spacing.h.to_f64().to_f32()) }
-        blended_gradient(mut l, RRect.sharp(target), tile, step, x, blend)
+        if made == t.tile || step.x == 0.0 { l.blended_gradient(RRect.sharp(target), tile, step, x, blend) } else {
+            // ImageTilingInfo::scale
+            let w = made.w.to_f64().to_f32()
+            let h = made.h.to_f64().to_f32()
+            let across = tile.w / w
+            let down = tile.h / h
+            l.save()
+            l.transform(Matrix { m: [across.to_f64(), 0.0, target.x.to_f64(), 0.0, down.to_f64(), target.y.to_f64(), 0.0, 0.0, 1.0] })
+            let space = at(t.spacing.w.to_f64().to_f32(), t.spacing.h.to_f64().to_f32())
+            l.blended_gradient(
+                RRect.sharp(RectF { x: 0.0, y: 0.0, w: target.w / across, h: target.h / down })
+                RectF { x: (tile.x - target.x) / across, y: (tile.y - target.y) / down, w, h }, at(w + space.x / across, h + space.y / down), x, blend
+            )
+            l.restore()
+        }
     }
     if picture is .Some(x) {
         let target = snapped_rect(t.dest)
@@ -220,13 +266,38 @@ priv fn paint_fill(
         let exact = unsnapped_size(t)
         blended_picture(mut l, mut files, mut ledger, styles, b, x, RRect.sharp(target), tile, t, if contains(tile, exact) { .Some(exact) } else { .None }, blend)
     }
-    if clips { l.restore() }
-    if letters {
+    if aside {
         l.layer(1.0, BLEND_DESTINATION_IN, b.border.outer.rect)
-        if b.letters is .Some(text) { l.append(text) }
+        if k.rim { paint_border(mut l, in_black(b.border), b.bleed) }
+        if k.letters && b.letters is .Some(text) { l.append(text) }
         for _ in 0..3 { l.restore() }
     }
+    if ring { l.restore() }
+    if clips { l.restore() }
 }
+
+/// RoundedInnerRectClipper: where the corners don't fit in the shape, each cuts on its own. `around` is the whole box.
+priv fn clip_corners(mut l: List, r: RRect, around: RectF) {
+    if r.is_renderable() {
+        l.clip_rrect(r, CLIP_ANTIALIAS)
+        return
+    }
+    for pair in [[0u64, 2], [1u64, 3]] {
+        if is_sharp(r.radii[pair[0]]) && is_sharp(r.radii[pair[1]]) { continue }
+        for k in pair {
+            let radii = NO_RADII
+            radii[k] = r.radii[k]
+            // From the corner to the far ends of the box.
+            let left = if k is 0 | 3 { r.rect.x } else { around.x }
+            let right = if k is 0 | 3 { around.right() } else { r.rect.right() }
+            let top = if k < 2 { r.rect.y } else { around.y }
+            let bottom = if k < 2 { around.bottom() } else { r.rect.bottom() }
+            l.clip_rrect(RRect { rect: RectF { x: left, y: top, w: right - left, h: bottom - top }, radii }, CLIP_ANTIALIAS)
+        }
+    }
+}
+
+priv fn is_sharp(corner: PointF) -> bool { corner.x <= 0.0 || corner.y <= 0.0 }
 
 /// The destination at its snapped place, with the size it had before.
 priv fn unsnapped_size(t: Tiling) -> RectF {
@@ -276,7 +347,7 @@ priv fn blended_picture(
             if target.is_rounded() && x.info.orientation == 1 && is_kept_by_overlap(source, size) {
                 // Drawn from the whole image, so that pixels beyond the edge of the part blend in.
                 let scale = at(target.rect.w / source.w, target.rect.h / source.h)
-                l.image_tiles(x.id, how, target, at(target.rect.x - source.x * scale.x, target.rect.y - source.y * scale.y), scale, at(0.0, 0.0), WHOLE)
+                l.image_tiles(x.id, how, target, at(target.rect.x - l.corner.x - source.x * scale.x, target.rect.y - l.corner.y - source.y * scale.y), scale, at(0.0, 0.0), WHOLE)
             } else if target.is_rounded() {
                 l.save()
                 l.clip_rrect(target, CLIP_ANTIALIAS)
@@ -289,7 +360,7 @@ priv fn blended_picture(
         let across = if is_near(t.tile.w, t.dest.w) { target.rect.w } else { tile.w }
         let down = if is_near(t.tile.h, t.dest.h) { target.rect.h } else { tile.h }
         let gap = at(t.spacing.w.to_f64().to_f32(), t.spacing.h.to_f64().to_f32())
-        l.image_tiles(x.id, how, target, at(tile.x, tile.y), at(across / size.w, down / size.h), gap, WHOLE)
+        l.image_tiles(x.id, how, target, at(tile.x - l.corner.x, tile.y - l.corner.y), at(across / size.w, down / size.h), gap, WHOLE)
     }
     if blend != BLEND_NORMAL {
         l.restore()
@@ -315,29 +386,34 @@ priv fn near_whole(r: RectF) -> RectF {
     if s.w <= 0.0 || s.h <= 0.0 { r } else { s }
 }
 
-/// The operator applies within `target` only.
-priv fn blended_gradient(mut l: List, target: RRect, tile: RectF, step: PointF, g: Gradient, blend: u32) {
-    if blend == BLEND_NORMAL {
-        l.gradient(target, tile, step, g)
-        return
-    }
-    l.save()
-    l.clip_rect(target.rect, 0)
-    l.layer(1.0, blend, target.rect)
-    l.gradient(target, tile, step, g)
-    l.restore()
-    l.restore()
+/// Whether layer `i` of the background shows within the text, or within the lines of the border.
+priv fn is_clipped_to(styles: nt.style.Styles, id: nt.base.StyleId, i: u64, what: u16) -> bool {
+    layer_value(styles.rare_of(id), nt.css.prop.BACKGROUND_CLIP, i) is .Some(v) && has_word(v, what)
 }
 
-priv fn is_clipped_to_text(styles: nt.style.Styles, id: nt.base.StyleId, i: u64) -> bool {
-    layer_value(styles.rare_of(id), nt.css.prop.BACKGROUND_CLIP, i) is .Some(v) && v.is_kw(nt.css.kw.TEXT)
+priv fn has_word(v: nt.css.Value, word: u16) -> bool {
+    for i in 0..part_count(v) { if part(v, i).is_kw(word) { return true } }
+    false
+}
+
+/// AllBordersFillBorderArea.
+priv fn has_gaps(b: BorderBox) -> bool {
+    for e in b.edges { if e.used_width() > 0 && effective(e.style, e.width) is .Dotted | .Dashed | .Double { return true } }
+    false
+}
+
+/// The same lines without their colors, which don't count for `border-area`.
+priv fn in_black(b: BorderBox) -> BorderBox {
+    let out = b.clone()
+    for i in 0..4 { out.edges[i].color = nt.base.BLACK }
+    out
 }
 
 /// Whether a layer of the background only shows within the text of the box.
 priv fn has_text_clip(styles: nt.style.Styles, id: nt.base.StyleId) -> bool {
     let .Some(v) = rare_value(styles, id, nt.css.prop.BACKGROUND_CLIP) else { return false }
     for i in 0..entry_count(v) {
-        if entry(v, i).is_kw(nt.css.kw.TEXT) { return true }
+        if has_word(entry(v, i), nt.css.kw.TEXT) { return true }
     }
     false
 }

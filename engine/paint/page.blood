@@ -16,6 +16,19 @@ priv struct Open {
     rows: Vec<u32>
     /// Clips below this one belong to the group around the current one and stay open.
     base: u64
+    /// The transform that the group around the current clips begins with, and all that it includes.
+    turn: Option<Matrix>
+    /// A transform does more to what is drawn than to move it by whole px, so contents that scroll show it.
+    turned: bool
+    /// What is drawn becomes a layer of the compositor whose place decides how its px are smoothed.
+    in_plane: bool
+    /// A smooth clip is open that ends where the first layer of the compositor begins.
+    is_soft: bool
+    /// The list is being split for sheets of its own. Not inside a group, which goes on one as a whole.
+    splits: bool
+    /// The next operation starts a new chunk.
+    is_fresh: bool
+    chunks: Vec<Chunk>
     /// Set once the tree turns out deeper than [[MAX_DEPTH]].
     too_deep: bool
     files: SvgFiles
@@ -26,49 +39,62 @@ priv struct Open {
     outside: u32
     /// The selection or caret to draw.
     marks: view Option<Marks>
+    /// Where the compositor has put boxes on the page so far. What turns and lies over one of them is
+    /// left to the compositor too.
+    lifted: Vec<RectF> = []
+    /// How many groups and planes are open.
+    nested: u32 = 0
     /// While the text of those is painted.
     is_editing: bool = false
 }
 
-/// Replaces `list` with the drawing of the whole page, in device px.
+/// Replaces `list` with the drawing of the whole page, in device px. `below` is what a driver wants to
+/// see where the page draws nothing.
 pub fn paint_page(
     doc: nt.dom.Doc, names: nt.base.Atoms, states: view nt.css.States, mut styles: nt.style.Styles, images: nt.image.Images, mut files: SvgFiles, tree: nt.layout.Tree
-    viewport: nt.layout.Viewport, mut list: List, mut ledger: nt.base.Ledger, marks: Option<Marks>
+    viewport: nt.layout.Viewport, below: Option<nt.base.Color>, mut list: List, mut ledger: nt.base.Ledger, marks: Option<Marks>
 ) needs { nt.text.Shaper } {
     let map = HitMap.new(doc, styles, tree)
-    paint_mapped(doc, names, states, mut styles, images, mut files, tree, viewport, mut map, mut list, mut ledger, marks)
+    paint_mapped(doc, names, states, mut styles, images, mut files, tree, viewport, below, mut map, mut list, mut ledger, marks, Highlights.none())
 }
 
 /// [[paint_page]] with a map of the page as it is now.
 pub fn paint_mapped(
     doc: nt.dom.Doc, names: nt.base.Atoms, states: view nt.css.States, mut styles: nt.style.Styles, images: nt.image.Images, mut files: SvgFiles, tree: nt.layout.Tree
-    viewport: nt.layout.Viewport, mut map: HitMap, mut list: List, mut ledger: nt.base.Ledger, marks: Option<Marks>
+    viewport: nt.layout.Viewport, below: Option<nt.base.Color>, mut map: HitMap, mut list: List, mut ledger: nt.base.Ledger, marks: Option<Marks>, move lights: Highlights
 ) needs { nt.text.Shaper } {
     ledger.add(map.gaps)
     files.begin(viewport.dpr)
     map.plan.svgs = draw_svgs(SvgPage.new(doc, names, states, viewport.size, images), mut styles, mut files, tree, map.plan, mut ledger)
-    paint_planned(doc, states, styles, images, mut files, tree, viewport, mut map.plan, mut list, mut ledger, marks)
+    map.plan.lights = move lights
+    map.plan.accents = find_accents(doc, mut styles, tree, viewport.dpr, mut ledger)
+    paint_planned(doc, states, styles, images, mut files, tree, viewport, below, mut map.plan, mut list, mut ledger, marks)
     // Whoever asks for places next has no use for these.
     map.plan.svgs = []
+    map.plan.accents = []
+    map.plan.lights = Highlights.none()
 }
 
 priv fn paint_planned(
     doc: nt.dom.Doc, states: view nt.css.States, styles: nt.style.Styles, images: nt.image.Images, mut files: SvgFiles, tree: nt.layout.Tree
-    viewport: nt.layout.Viewport, mut p: Plan, mut list: List, mut ledger: nt.base.Ledger, marks: view Option<Marks>
+    viewport: nt.layout.Viewport, below: Option<nt.base.Color>, mut p: Plan, mut list: List, mut ledger: nt.base.Ledger, marks: view Option<Marks>
 ) needs { nt.text.Shaper } {
     list.clear()
     let zero = nt.base.Lu.zero()
-    let page = nt.base.Rect { x: zero, y: zero, w: viewport.size.w, h: viewport.size.h }
+    let page = nt.base.Rect { x: zero, y: zero, w: viewport.shown().w, h: viewport.shown().h }
     if tree.fragments.len() > 0 {
         let s = tree.scrollable(0)
         page = nt.base.Rect { w: page.w.max(s.x.add(s.w)), h: page.h.max(s.y.add(s.h)), ..page }
     }
     let from = tree.window()
-    p.view = nt.base.Rect { x: from.x, y: from.y, w: viewport.size.w, h: viewport.size.h }
+    p.view = nt.base.Rect { x: from.x, y: from.y, w: viewport.shown().w, h: viewport.shown().h }
     p.page = page
-    // Blink's base background follows the root element's scheme.
-    let base = if list.is_inset { nt.base.TRANSPARENT } else if !p.root.is_none() && styles.text_of(styles.of(p.root)).dark { nt.css.word_color(nt.css.kw.CANVAS, true) ?? nt.base.WHITE } else { nt.base.WHITE }
+    p.dpr = viewport.dpr
+    // Blink's base background follows the root element's scheme, and then only no color at all overrides it.
+    let given = below ?? nt.base.WHITE
+    let base = if list.is_inset { nt.base.TRANSPARENT } else if alpha(given) != 0 && !p.root.is_none() && styles.text_of(styles.of(p.root)).dark { nt.css.word_color(nt.css.kw.CANVAS, true) ?? nt.base.WHITE } else { given }
     let ground = base
+    if p.has_sheets { set_window(mut p, tree) }
     let inside = is_canvas_inside(styles, tree, p)
     if !p.canvas.is_none() && !inside {
         let id = styles.of(p.canvas)
@@ -78,11 +104,17 @@ priv fn paint_planned(
     list.page_w = whole.w
     list.page_h = whole.h
     if alpha(ground) > 0 { list.fill_rect(whole, ground) }
+    // The tiles of a frame are those of the page around it. Sheets count from the corner of the page.
+    let splits = p.has_sheets && !list.is_inset
     if tree.fragments.len() == 0 { return }
     if !p.canvas.is_none() && !inside { paint_canvas_images(mut list, mut files, mut ledger, images, styles, tree, p) }
-    let open = Open { doc, images, files: std.mem.replace(mut files, SvgFiles.new(files.key)), rows: [], base: 0, too_deep: false, states, outside: 0, marks }
+    let open = Open { doc, images, files: std.mem.replace(mut files, SvgFiles.new(files.key)), rows: [], base: 0, turn: .None, turned: false, in_plane: false, is_soft: false, splits, is_fresh: false, chunks: [], too_deep: false, states, outside: 0, marks }
+    if splits { open.chunks.push(Chunk { from: 0, to: 0, space: PAGE_SPACE, clip: 0, bounds: snapped_rect(page), way: .Shared }) }
     paint_layer(mut list, mut open, mut ledger, doc, styles, tree, p, 0, 0)
-    switch_clip(mut list, mut open, p, 0)
+    if splits {
+        end_chunk(mut list, mut open)
+        if open.chunks.len() > 1 { list = into_sheets(list, p, styles, tree, open.chunks) }
+    } else { switch_clip(mut list, mut open, p, 0) }
     files = std.mem.replace(mut open.files, SvgFiles.new(files.key))
     files.end()
     if open.too_deep { ledger.note(.Paint, .Visual, "paint.depth", nt.dom.ROOT) }
@@ -129,7 +161,9 @@ priv fn ground_of(p: Plan, styles: nt.style.Styles, tree: nt.layout.Tree, i: u64
         style: id, at
         border: nt.style.Sides { top: kept(edges, 1, b.top.width), right: kept(edges, 2, b.right.width), bottom: kept(edges, 4, b.bottom.width), left: kept(edges, 8, b.left.width) }
         padding: padding_of(styles, tree, i)
-        root: .None, viewport: if is_transformed_at(p, tree, i) { .None } else { .Some(p.view) }, scrolled: scrolled_of(styles, tree, i, at), border_hides_nothing: false
+        around: tree.fragments[tree.fragments[i].parent.raw.to_u64()].rect.w
+        root: .None, viewport: if is_transformed_at(p, styles, tree, i) { .None } else { .Some(p.view) }, scrolled: scrolled_of(styles, tree, i, at)
+        border_hides_nothing: tree.fragments[i].kind == .Inline || has_open_border(styles, id)
     }
 }
 
@@ -145,38 +179,10 @@ priv fn scrolled_of(styles: nt.style.Styles, tree: nt.layout.Tree, i: u64, at: n
     })
 }
 
-/// PaintRectForImageStrip. Without an image or a round corner each piece can be filled by itself.
-priv fn make_strip(styles: nt.style.Styles, tree: nt.layout.Tree, i: u64, mut g: Ground) {
-    let id = tree.fragments[i].style
-    if background_images(styles, id) is .None && !border_box(styles, id, g.at, nt.layout.ALL_EDGES).outer.is_rounded() { return }
-    let up = tree.fragments[i].parent
-    while tree.fragments[up.raw.to_u64()].kind == .Inline { up = tree.fragments[up.raw.to_u64()].parent }
-    if tree.fragments[up.raw.to_u64()].kind != .Line { return }
-    // All pieces are in the lines of one block.
-    let before = ZERO
-    let all = ZERO
-    let left: Vec<u64> = [tree.fragments[up.raw.to_u64()].parent.raw.to_u64()]
-    let next: u64 = 0
-    while next < left.len() {
-        let at = left[next]
-        next += 1
-        let first = tree.fragments[at].first_child.to_u64()
-        for k in first..first + tree.fragments[at].child_count.to_u64() {
-            let f = tree.fragments[k]
-            if f.kind == .Inline && f.order == tree.fragments[i].order {
-                if k < i { before = before.add(f.rect.w) }
-                all = all.add(f.rect.w)
-            } else if f.kind is .Line | .Inline { left.push(k) }
-        }
-    }
-    let rest = all.sub(before).sub(g.at.w)
-    let offset = if styles.text_of(id).rtl { rest } else { before }
-    let b = styles.border_of(id)
-    g.border = nt.style.Sides { left: b.left.width, right: b.right.width, ..g.border }
-    let around = tree.fragments[tree.fragments[i].parent.raw.to_u64()].rect.w
-    let pad = styles.surround_of(id).padding
-    g.padding = nt.style.Sides { left: styles.resolve(pad.left, around) ?? ZERO, right: styles.resolve(pad.right, around) ?? ZERO, ..g.padding }
-    g.strip = .Some(nt.base.Rect { x: g.at.x.sub(offset), w: all, ..g.at })
+/// DisallowBorderDerivedAdjustment. The same goes for every inline box, which paints with the text.
+priv fn has_open_border(styles: nt.style.Styles, id: nt.base.StyleId) -> bool {
+    if border_image_of(styles, id) is .Some(v) && !v.is_kw(nt.css.kw.NONE) { return true }
+    styles.style(id).rare_inherited != 0 && styles.rare_inherited_of(id).get(nt.css.prop.BORDER_COLLAPSE) is .Some(v) && v.is_kw(nt.css.kw.COLLAPSE)
 }
 
 /// Lowers the top edge of a `fieldset` to the middle of a legend that is higher than the border, and
@@ -214,12 +220,11 @@ priv fn padding_of(styles: nt.style.Styles, tree: nt.layout.Tree, i: u64) -> nt.
 priv fn kept(edges: u8, side: u8, v: nt.base.Lu) -> nt.base.Lu { if edges & side != 0 { v } else { nt.base.Lu.zero() } }
 
 /// Whether a transform applies to fragment `i`, which makes a fixed background scroll with it.
-priv fn is_transformed_at(p: Plan, tree: nt.layout.Tree, i: u64) -> bool {
-    if p.matrices.len() == 1 && tree.foreign.is_empty() { return false }
+priv fn is_transformed_at(p: Plan, styles: nt.style.Styles, tree: nt.layout.Tree, i: u64) -> bool {
     let at = i
     while at != 0 {
         let layer = p.layers[p.places[at].layer.to_u64()]
-        if layer.matrix != 0 || layer.context == IN_DRAWING { return true }
+        if layer.matrix != 0 || layer.context == IN_DRAWING || layer.fragment != 0 && will_move(styles, tree, layer.fragment.to_u64()) { return true }
         at = tree.fragments[at].parent.raw.to_u64()
     }
     false
@@ -231,40 +236,96 @@ priv fn laid_on(below: nt.base.Color, c: nt.base.Color) -> nt.base.Color {
     if a == 255 { return c }
     if a == 0 { return below }
     let k = a.to_f32() / 255.0
-    let rgba: u32 = 255
+    let rest = alpha(below).to_f32() / 255.0 * (1.0 - k)
+    let all = k + rest
+    let rgba: u32 = (all * 255.0).round().to_u32()
     for shift in [24u32, 16u32, 8u32] {
         let v = (c.rgba >> shift & 255).to_f32() / 255.0
         let under = (below.rgba >> shift & 255).to_f32() / 255.0
-        rgba |= ((v * k + under * (1.0 - k)) * 255.0).round().to_u32() << shift
+        rgba |= ((v * k + under * rest) / all * 255.0).round().to_u32() << shift
     }
     nt.base.Color { rgba }
 }
 
 /// Closes and opens clips until exactly those around `to` apply.
-priv fn switch_clip(mut l: List, mut open: Open, p: Plan, to: u32) {
-    let top: u32 = if open.rows.len() > open.base { open.rows[open.rows.len() - 1] } else { 0 }
-    if top == to && (to != 0 || open.rows.len() == open.base) { return }
-    while open.rows.len() > open.base {
-        let row = open.rows[open.rows.len() - 1]
+priv fn switch_clip(mut l: List, mut open: Open, p: Plan, to: u32) { move_clip(mut l, mut open.rows, open.base, p, to, open.turned) }
+
+/// Those in `rows` are open, and the first `base` of them stay it. With `turned`, contents that scroll are planes.
+priv fn move_clip(mut l: List, mut rows: Vec<u32>, base: u64, p: Plan, to: u32, turned: bool) {
+    let top: u32 = if rows.len() > base { rows[rows.len() - 1] } else { 0 }
+    if top == to && (to != 0 || rows.len() == base) { return }
+    while rows.len() > base {
+        let row = rows[rows.len() - 1]
         if common_clip(p.clips, row, to) == row { break }
-        let _ = open.rows.pop() ?? 0
-        l.restore()
+        let _ = rows.pop() ?? 0
+        end_clip(mut l, p, row, turned)
     }
-    let have = if open.rows.len() > 0 { p.clips[open.rows[open.rows.len() - 1].to_u64()].depth } else { 0 }
+    let have = if rows.len() > 0 { p.clips[rows[rows.len() - 1].to_u64()].depth } else { 0 }
     let want = p.clips[to.to_u64()].depth
     // From the outermost missing clip inward.
     for depth in have + 1..want + 1 {
         let row = to
         while p.clips[row.to_u64()].depth > depth { row = p.clips[row.to_u64()].parent }
         l.save()
-        l.clip_rrect(p.clips[row.to_u64()].shape, CLIP_ANTIALIAS)
-        open.rows.push(row)
+        if turned && p.clips[row.to_u64()].origin is .Some(at) {
+            let shape = p.clips[row.to_u64()].shape
+            l.clip_rrect(shape, CLIP_ANTIALIAS | CLIP_OUTWARD)
+            let around = nt.style.moving(at.x.to_f64(), at.y.to_f64(), 0.0)
+            if shape.is_rounded() { l.plane(around, 1.0, p.dpr, PLANE_SNAPPED, []) } else {
+                let left = shape.rect.x.to_f64()
+                let top = shape.rect.y.to_f64()
+                let right = shape.rect.right().to_f64()
+                let bottom = shape.rect.bottom().to_f64()
+                l.plane(around, 1.0, p.dpr, PLANE_SNAPPED, [[left, top, 0.0], [right, top, 0.0], [right, bottom, 0.0], [left, bottom, 0.0]])
+            }
+            l.transform(flat(nt.style.moving(-at.x.to_f64(), -at.y.to_f64(), 0.0)))
+        } else { l.clip_rrect(p.clips[row.to_u64()].shape, CLIP_ANTIALIAS) }
+        rows.push(row)
     }
+}
+
+priv fn end_clip(mut l: List, p: Plan, row: u32, turned: bool) {
+    if turned && p.clips[row.to_u64()].origin is .Some(_) { l.restore() }
+    l.restore()
+}
+
+/// Closes the clips that the innermost group or plane holds.
+priv fn end_clips(mut l: List, mut open: Open, p: Plan) {
+    while open.rows.len() > open.base { end_clip(mut l, p, open.rows.pop() ?? 0, open.turned) }
+}
+
+/// Paints a layer, as part of the page or as something the compositor draws apart.
+priv fn paint_layer(
+    mut l: List, mut open: Open, mut ledger: nt.base.Ledger
+    doc: nt.dom.Doc, styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, row: u64, depth: u32
+) needs { nt.text.Shaper } {
+    if !open.splits || row == 0 {
+        paint_whole_layer(mut l, mut open, mut ledger, doc, styles, tree, p, row, depth)
+        return
+    }
+    let layer = p.layers[row]
+    let i = layer.fragment.to_u64()
+    let id = tree.fragments[i].style
+    let bare = layer.keeps_depth || rare_value(styles, id, nt.css.prop.BACKDROP_FILTER) is .Some(_)
+    let filters = filters_of(styles, id)
+    let clips = rare_value(styles, id, nt.css.prop.CLIP_PATH) is .Some(_)
+    let mixes = mix_of(styles, id) != BLEND_NORMAL
+    // PaintLayerPainter::ShouldCreateSubsequence.
+    open.is_fresh = true
+    if bare || layer.matrix != 0 || layer.isolates || is_group(styles, id) || filters.len() > 0 || clips {
+        let m = p.matrices[layer.matrix.to_u64()]
+        let way: Way = if mixes { .Blends } else if bare { .Bare } else { .Shared }
+        start_chunk(mut l, mut open, p.places[i].space, layer.clip, m.bounds(filtered_ink(filters.view_of(), p.seen[i])), way)
+        open.splits = false
+    }
+    paint_whole_layer(mut l, mut open, mut ledger, doc, styles, tree, p, row, depth)
+    open.splits = true
+    open.is_fresh = true
 }
 
 /// PaintLayerPainter::Paint. A layer that is not a stacking context has an empty list, because what
 /// is in it belongs to the context around it.
-priv fn paint_layer(
+priv fn paint_whole_layer(
     mut l: List, mut open: Open, mut ledger: nt.base.Ledger
     doc: nt.dom.Doc, styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, row: u64, depth: u32
 ) needs { nt.text.Shaper } {
@@ -285,23 +346,75 @@ priv fn paint_layer(
     if layer.matrix == 0 && p.lists[row] == p.lists[row + 1] && !style_paints_alone(styles, tree.fragments[i].style) && is_cut_away(open, tree, p, i) { return }
     let base = open.base
     let outside_before = open.outside
+    let turn = open.turn
+    let turned = open.turned
+    let replaces = false
     let groups: u32 = 0
+    let own = tree.fragments[i].style
+    // One that only moves by whole px is a layer too, which shows when something around it is turned.
+    let shows = open.turned && is_apart(styles, tree, i)
+    let solid = p.solids[layer.solid.to_u64()]
+    let is_lifted = layer.matrix != 0 && (is_deep(styles, own) || is_apart(styles, tree, i) || is_pinned(styles, tree, i) && !p.matrices[layer.matrix.to_u64()].moves())
+    if layer.matrix != 0 && open.nested == 0 && p.solids.len() > 1 {
+        let there = p.matrices[layer.matrix.to_u64()].bounds(p.inks[i])
+        if !is_lifted && lies_on(open.lifted, there) {
+            is_lifted = true
+            solid = deepened(p.matrices[layer.matrix.to_u64()])
+        }
+        if is_lifted { open.lifted.push(there) }
+    }
+    if is_lifted && is_plane(styles, layer, own, if shows { nt.style.scaling(2.0, 2.0, 1.0) } else { solid }) {
+        if p.matrices[layer.matrix.to_u64()].determinant() == 0.0 { return }
+        switch_clip(mut l, mut open, p, layer.clip)
+        l.plane(solid, opacity, p.dpr, if asks_to_move(styles, own) { PLANE_KEPT } else { 0 }, [])
+        paint_flat(mut l, mut open, mut ledger, doc, styles, tree, p, row, depth)
+        return
+    }
+    // PaintArtifactCompositor::DecompositeEffect: with contents that scroll in it, an effect stays the compositor's, and
+    // so does what it is about.
+    if layer.matrix != 0 && layer.holds_scroller && (layer.scales || opacity < 1.0) && is_plane(styles, layer, own, solid_of(p.matrices[layer.matrix.to_u64()])) {
+        let m = p.matrices[layer.matrix.to_u64()]
+        if m.determinant() == 0.0 { return }
+        switch_clip(mut l, mut open, p, layer.clip)
+        l.plane(solid_of(m), opacity, p.dpr, 0, [])
+        paint_flat(mut l, mut open, mut ledger, doc, styles, tree, p, row, depth)
+        return
+    }
+    if layer.matrix == 0 && is_apart(styles, tree, i) && is_plane(styles, layer, own, nt.style.scaling(2.0, 2.0, 1.0)) && open.turned {
+        switch_clip(mut l, mut open, p, layer.clip)
+        l.plane(nt.style.IDENTITY, opacity, p.dpr, if asks_to_move(styles, own) { PLANE_KEPT } else { 0 }, [])
+        paint_flat(mut l, mut open, mut ledger, doc, styles, tree, p, row, depth)
+        return
+    }
     if layer.matrix != 0 {
         let m = p.matrices[layer.matrix.to_u64()]
         if m.determinant() == 0.0 { return }
         switch_clip(mut l, mut open, p, layer.clip)
+        // ConversionContext::SwitchToTransform: a transform right inside another one replaces it with their
+        // product. Two turns that cancel each other out leave nothing then that rounding could tilt.
+        if turn is .Some(around) && open.rows.len() == open.base {
+            l.restore()
+            m = around.then(m)
+            replaces = true
+        }
         l.save()
         l.transform(m)
+        open.turned = open.turned || !m.moves_whole_px()
+        open.turn = .Some(m)
         open.base = open.rows.len()
         groups += 1
     }
     let id = tree.fragments[i].style
     let node = tree.fragments[i].node
     let unknown = false
+    let soft: Option<Shape> = .None
     if clip_shape(styles, ground_of(p, styles, tree, i), tree.fragments[i].edges, mut unknown) is .Some(shape) {
         switch_clip(mut l, mut open, p, layer.clip)
         l.save()
-        l.clip_to(shape)
+        cut_out(mut l, shape, layer.holds_plane)
+        // What comes before the first layer of the compositor is part of the page, where Skia does the clip.
+        if layer.holds_plane && !layer.holds_scroller && shape is .Round(r) && !r.is_rounded() { soft = .Some(shape) }
+        open.turn = .None
         open.base = open.rows.len()
         groups += 1
     }
@@ -311,7 +424,7 @@ priv fn paint_layer(
     let bounds = if p.inks.len() > 0 { p.inks[i] } else { RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
     if holds_canvas { bounds = bounds.union(snapped_rect(p.page)) }
     let outside = whole_px(filtered_ink(filters.view_of(), bounds))
-    if layer.isolates || is_group(styles, id) {
+    if layer.isolates || layer.scales || is_group(styles, id) {
         switch_clip(mut l, mut open, p, layer.clip)
         let behind = backdrop_filters_of(styles, id)
         if behind.len() > 0 && styles.text_of(id).visibility == .Visible {
@@ -323,13 +436,21 @@ priv fn paint_layer(
         }
         // SoftwareRenderer::DoDrawQuad: the compositor joins the planes of a scene, and cuts the opacity to a byte.
         if layer.in_scene { opacity = (opacity * 255.0).floor() / 255.0 }
+        // CSSMaskPainter::MaskBoundingBox cuts off the group as a whole.
+        if tree.fragments[i].kind != .Inline && mask_of(styles, id) is .Some(_) && !is_mask_wide(styles.rare_of(id)) {
+            l.save()
+            l.clip_rect(whole_px(unsnapped_rect(rect_at(p.places[i], tree.fragments[i].rect))), CLIP_ANTIALIAS)
+            groups += 1
+        }
         l.layer(opacity, mix_of(styles, id), outside)
+        open.turn = .None
         open.base = open.rows.len()
         groups += 1
     }
     if filters.len() > 0 {
         switch_clip(mut l, mut open, p, if layer.cut != 0 { layer.cut } else { layer.clip })
         l.filter_layer(whole_px(bounds), filters.view_of())
+        open.turn = .None
         open.base = open.rows.len()
         groups += 1
     }
@@ -338,23 +459,71 @@ priv fn paint_layer(
         paint_canvas_images(mut l, mut open.files, mut ledger, open.images, styles, tree, p)
     }
     if groups > 0 { open.outside = p.clips[layer.clip.to_u64()].depth }
+    if soft is .Some(shape) {
+        l.save()
+        cut_out(mut l, shape, false)
+        open.turn = .None
+        open.is_soft = true
+    }
+    if groups > 0 { open.nested += 1 }
     paint_in_layer(mut l, mut open, mut ledger, doc, styles, tree, p, row, depth)
+    if soft is .Some(_) { end_soft_clip(mut l, mut open, p) }
     if groups > 0 {
-        while open.rows.len() > open.base {
-            let _ = open.rows.pop() ?? 0
-            l.restore()
-        }
+        open.nested -= 1
+        end_clips(mut l, mut open, p)
         if filters.len() > 0 {
             l.restore()
             groups -= 1
         }
         if mask_of(styles, id) is .Some(all) {
-            paint_mask(mut l, mut open.files, mut ledger, open.images, styles, ground_of(p, styles, tree, i), tree.fragments[i].edges, outside, all, node)
+            l.layer(1.0, BLEND_DESTINATION_IN, outside)
+            paint_mask(mut l, mut open.files, mut ledger, open.images, styles, ground_of(p, styles, tree, i), tree.fragments[i].edges, outside, strip_of(styles, tree, p, i), all, node)
+            l.restore()
         }
         for _ in 0..groups { l.restore() }
+        open.turned = turned
         open.base = base
         open.outside = outside_before
+        if replaces && turn is .Some(around) {
+            l.save()
+            l.transform(around)
+        }
+        open.turn = turn
     }
+}
+
+priv fn end_soft_clip(mut l: List, mut open: Open, p: Plan) {
+    if !open.is_soft { return }
+    end_clips(mut l, mut open, p)
+    l.restore()
+    open.turn = .None
+    open.is_soft = false
+}
+
+priv fn lies_on(lifted: Vec<RectF>, r: RectF) -> bool {
+    for x in lifted { if would_meet(x, r) { return true } }
+    false
+}
+
+/// The insides of a plane, which this ends.
+priv fn paint_flat(
+    mut l: List, mut open: Open, mut ledger: nt.base.Ledger
+    doc: nt.dom.Doc, styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, row: u64, depth: u32
+) needs { nt.text.Shaper } {
+    let base = open.base
+    let turn = std.mem.replace(mut open.turn, .None)
+    let turned = std.mem.replace(mut open.turned, p.layers[row].holds_scroller)
+    let in_plane = std.mem.replace(mut open.in_plane, true)
+    open.base = open.rows.len()
+    open.nested += 1
+    paint_in_layer(mut l, mut open, mut ledger, doc, styles, tree, p, row, depth)
+    end_clips(mut l, mut open, p)
+    l.restore()
+    open.nested -= 1
+    open.base = base
+    open.turned = turned
+    open.in_plane = in_plane
+    open.turn = turn
 }
 
 /// The box of a layer and all in it, in the order of appendix E.
@@ -368,11 +537,13 @@ priv fn paint_in_layer(
     paint_own_part(mut l, mut open, mut ledger, doc, styles, tree, p, i, true, false, depth)
     let k = from
     while k < end && p.layers[p.order[k].to_u64()].z < 0 {
+        if p.layers[p.order[k].to_u64()].holds_plane { end_soft_clip(mut l, mut open, p) }
         paint_layer(mut l, mut open, mut ledger, doc, styles, tree, p, p.order[k].to_u64(), depth + 1)
         k += 1
     }
     paint_own_part(mut l, mut open, mut ledger, doc, styles, tree, p, i, false, true, depth)
     while k < end {
+        if p.layers[p.order[k].to_u64()].holds_plane { end_soft_clip(mut l, mut open, p) }
         paint_layer(mut l, mut open, mut ledger, doc, styles, tree, p, p.order[k].to_u64(), depth + 1)
         k += 1
     }
@@ -390,7 +561,7 @@ priv fn whole_px(r: RectF) -> RectF {
 priv fn is_cut_away(open: Open, tree: nt.layout.Tree, p: Plan, i: u64) -> bool {
     let at = p.places[i]
     let clip = p.clips[at.clip.to_u64()]
-    if clip.depth <= open.outside || at.below & SPILLS != 0 { return false }
+    if open.in_plane || clip.depth <= open.outside || at.below & SPILLS != 0 { return false }
     let ink = tree.ink(i)
     let x = at.x.add(ink.x).to_f64().to_f32()
     let y = at.y.add(ink.y).to_f64().to_f32()
@@ -425,13 +596,22 @@ priv fn paint_below(
         let at = p.places[c]
         if at.layer != 0 || !is_needed(phase, at.below) { continue }
         // What an ellipsis stands for or a collapsed row holds keeps its place but does not show.
-        if tree.fragments[c].edges & (nt.layout.CUT_OFF | nt.layout.HIDDEN) != 0 || is_cut_away(open, tree, p, c) { continue }
+        if tree.fragments[c].edges & (nt.layout.CUT_OFF | nt.layout.HIDDEN) != 0 { continue }
+        if is_cut_away(open, tree, p, c) {
+            // It makes its sheet as large as if it was drawn.
+            if open.splits { note(mut l, mut open, at.space, at.clip, p.seen[c]) }
+            continue
+        }
         match tree.fragments[c].kind {
             .Text => {
                 if phase == .Foreground {
+                    note(mut l, mut open, at.space, at.clip, if open.splits { visual_rect(styles, tree, at, c) } else { NO_RECT })
                     switch_clip(mut l, mut open, p, at.clip)
-                    if open.is_editing && open.marks is .Some(m) && m.ink is .Some(ink) { paint_selected_text(mut l, styles, tree, p, m, ink, c) }
-                    else { paint_text(mut l, styles, tree, p.decors, c, at, .None) }
+                    if open.is_editing && open.marks is .Some(m) && m.ink is .Some(ink) {
+                        paint_selected_text(mut l, styles, tree, p, m, ink, c)
+                        continue
+                    }
+                    widen(mut open, paint_text(mut l, styles, tree, p, c, at, .Own))
                 }
             }
             .Line => {
@@ -441,7 +621,7 @@ priv fn paint_below(
             .Inline => {
                 if phase == .Foreground { paint_own_box(mut l, mut open, mut ledger, doc, styles, tree, p, c) }
                 paint_below(mut l, mut open, mut ledger, doc, styles, tree, p, c, phase, depth + 1)
-                if phase == .Outlines { paint_own_outline(mut l, mut open, mut ledger, doc, styles, tree, p, c) }
+                if phase == .Outlines { paint_own_outline(mut l, mut open, doc, styles, tree, p, c) }
             }
             .Box | .Image | .Marker => {
                 let box = styles.box_of(tree.fragments[c].style)
@@ -457,7 +637,7 @@ priv fn paint_below(
                 if phase == .Backgrounds { paint_own_box(mut l, mut open, mut ledger, doc, styles, tree, p, c) }
                 if phase == .Foreground { paint_replaced(mut l, mut open, mut ledger, doc, styles, tree, p, c, depth) }
                 paint_below(mut l, mut open, mut ledger, doc, styles, tree, p, c, phase, depth + 1)
-                if phase == .Outlines { paint_own_outline(mut l, mut open, mut ledger, doc, styles, tree, p, c) }
+                if phase == .Outlines { paint_own_outline(mut l, mut open, doc, styles, tree, p, c) }
             }
         }
     }
@@ -478,7 +658,7 @@ priv fn is_painted_whole(styles: nt.style.Styles, tree: nt.layout.Tree, i: u64, 
 /// A block inside an inline box takes part in the phases like any other block.
 priv fn is_block_level(display: nt.style.Display) -> bool {
     match display {
-        .Block | .FlowRoot | .ListItem | .Flex | .Grid | .Table => true
+        .Block | .FlowRoot | .ListItem | .FlowRootListItem | .Flex | .Grid | .Table => true
         _ => false
     }
 }
@@ -493,7 +673,7 @@ priv fn paint_whole(
         if phase == .Foreground { paint_replaced(mut l, mut open, mut ledger, doc, styles, tree, p, i, depth) }
         if is_needed(phase, p.places[i].below) { paint_below(mut l, mut open, mut ledger, doc, styles, tree, p, i, phase, depth + 1) }
     }
-    paint_own_outline(mut l, mut open, mut ledger, doc, styles, tree, p, i)
+    paint_own_outline(mut l, mut open, doc, styles, tree, p, i)
 }
 
 priv fn paint_own_box(mut l: List, mut open: Open, mut ledger: nt.base.Ledger, doc: nt.dom.Doc, styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, i: u64) needs { nt.text.Shaper } {
@@ -501,6 +681,8 @@ priv fn paint_own_box(mut l: List, mut open: Open, mut ledger: nt.base.Ledger, d
     let kind = tree.fragments[i].kind
     if i == 0 || kind == .Line || kind == .Text || styles.text_of(id).visibility != .Visible { return }
     let node = tree.fragments[i].node
+    let at = p.places[i]
+    if open.splits { note(mut l, mut open, at.space, at.clip, visual_rect(styles, tree, at, i)) }
     let own = !node.is_none() && tree.fragments[i].pseudo == .None
     let is_control = (own || tree.fragments[i].pseudo == .Part && kind == .Box) && kind != .Inline && paint_own_control(mut l, mut open, mut ledger, doc, styles, tree, p, i)
     if !is_control { paint_own_decoration(mut l, mut open, mut ledger, doc, styles, tree, p, i) }
@@ -509,12 +691,92 @@ priv fn paint_own_box(mut l: List, mut open: Open, mut ledger: nt.base.Ledger, d
         let b = styles.border_of(id)
         paint_arrow(mut l, rect_at(p.places[i], tree.fragments[i].rect).pixel_snapped(), b.left.width, b.right.width, styles.text_of(id).rtl, styles.text_of(id).color)
     }
+    // ObjectPainter::RecordHitTestData: a box that shows nothing makes its layer larger all the same.
+    if open.in_plane && kind != .Inline && !(kind == .Box && is_table_part(styles, id)) && !(at.within == at.space && has_full_color(styles, id)) {
+        switch_clip(mut l, mut open, p, at.clip)
+        l.fill_rect(snapped_rect(rect_at(at, tree.fragments[i].rect)), nt.base.TRANSPARENT)
+    }
     paint_columns(mut l, mut open, mut ledger, styles, tree, p, i)
     // Blink paints this over the text, which only shows when text runs below it.
     if own && kind == .Box && is_resizable(styles, id) {
         switch_clip(mut l, mut open, p, p.places[i].clip)
         paint_grip(mut l, border_box(styles, id, rect_at(p.places[i], tree.fragments[i].rect), nt.layout.ALL_EDGES).inner().rect, styles.text_of(id).rtl)
     }
+    if open.splits && at.within != at.space {
+        // RecordScrollHitTestData: the box counts as a layer that shows nothing, below its contents.
+        start_chunk(mut l, mut open, at.space, at.clip, visual_rect(styles, tree, at, i), .Apart)
+        note(mut l, mut open, at.within, at.inner, p.spaces[at.within.to_u64()].all)
+    }
+    if at.within != at.space && !(own && node == p.canvas) && moves_with_contents(styles, id) is .Some(_) {
+        switch_clip(mut l, mut open, p, at.inner)
+        l.fill_rect(p.spaces[at.within.to_u64()].all, color_of(styles, id, styles.paint_of(id).background))
+        if background_images(styles, id) is .Some(_) {
+            l.corner = PointF { x: p.spaces[at.within.to_u64()].all.x, y: p.spaces[at.within.to_u64()].all.y }
+            paint_inside(mut l, mut open.files, mut ledger, open.images, styles, id, node, Ground { fill: .Inside, ..ground_of(p, styles, tree, i) }, tree.fragments[i].edges)
+            l.corner = STILL
+        }
+    } else if at.within != at.space && open.turned {
+        // As above: the layer of the contents is as large as they are.
+        switch_clip(mut l, mut open, p, at.inner)
+        l.fill_rect(p.spaces[at.within.to_u64()].all, nt.base.TRANSPARENT)
+    }
+}
+
+/// Whether the color of the background reaches the edges of the box, and is all there is to it.
+priv fn has_full_color(styles: nt.style.Styles, id: nt.base.StyleId) -> bool {
+    alpha(color_of(styles, id, styles.paint_of(id).background)) != 0 && background_images(styles, id) is .None && fill_of(styles.rare_of(id), 0, 1.0).clip == .Border
+}
+
+/// Whether children hide the whole background, so that Blink doesn't draw it. Shows at soft edges, where it
+/// would shine through. LayoutBox::ComputeBackgroundIsKnownToBeObscured, but for what images hide.
+priv fn is_obscured(styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, i: u64) -> bool {
+    let id = tree.fragments[i].style
+    let see = alpha(color_of(styles, id, styles.paint_of(id).background))
+    if see == 0 || tree.fragments[i].kind != .Box || p.places[i].within != p.places[i].space || box_shadow_of(styles, id) is .Some(_) { return false }
+    // A single image can end before the box does.
+    if see != 255 && background_images(styles, id) is .Some(_) { return false }
+    is_hidden_in(styles, tree, p, i, rect_at(p.places[i], tree.fragments[i].rect), 4)
+}
+
+/// LayoutBox::ForegroundIsKnownToBeOpaqueInRect
+priv fn is_hidden_in(styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, i: u64, all: nt.base.Rect, depth: u32) -> bool {
+    if depth == 0 { return false }
+    let f = tree.fragments[i]
+    for c in f.first_child.to_u64()..(f.first_child + f.child_count).to_u64() {
+        if tree.fragments[c].kind != .Box || p.places[c].layer != 0 { continue }
+        let id = tree.fragments[c].style
+        let box = styles.box_of(id)
+        if box.overflow_x != .Visible || box.overflow_y != .Visible || styles.text_of(id).visibility != .Visible { continue }
+        let own = rect_at(p.places[c], tree.fragments[c].rect)
+        if own.w.raw <= 0 && own.h.raw <= 0 { continue }
+        if all.x < own.x || all.y < own.y { return false }
+        if all.x.add(all.w) > own.x.add(own.w) || all.y.add(all.h) > own.y.add(own.h) { continue }
+        if box.appearance == .None && has_full_color(styles, id) && alpha(color_of(styles, id, styles.paint_of(id).background)) == 255
+            && !border_box(styles, id, own, nt.layout.ALL_EDGES).outer.is_rounded() { return true }
+        if is_hidden_in(styles, tree, p, c, all, depth - 1) { return true }
+    }
+    false
+}
+
+/// Where the places in fragment `i` count from in Chromium: the corner of the innermost box that sticks, is fixed
+/// or scrolls it, on whole px. FragmentPaintPropertyTreeBuilder::UpdatePaintOffsetTranslation. What a transform
+/// is about has places of its own already.
+priv fn corner_of(styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, i: u64) -> PointF {
+    if !p.has_corners { return STILL }
+    let at = i
+    while at != 0 {
+        let place = p.places[at]
+        if place.layer != 0 && p.layers[place.layer.to_u64()].matrix != 0 { return STILL }
+        let f = tree.fragments[at]
+        let position = styles.box_of(f.style).position
+        if f.kind != .Inline && (position == .Sticky || position == .Fixed) { return PointF { x: place.x.round().to_f32(), y: place.y.round().to_f32() } }
+        at = f.parent.raw.to_u64()
+        if at != 0 && tree.scroller_at(nt.base.FragmentId { raw: at.to_u32() }) is .Some(k) {
+            let s = tree.scrollers[k]
+            return PointF { x: (p.places[at].x.to_f64() - s.x.to_f64()).round().to_f32(), y: (p.places[at].y.to_f64() - s.y.to_f64()).round().to_f32() }
+        }
+    }
+    STILL
 }
 
 /// The background and shadow of `::first-line`, if this is a first line with a style of its own. Ports
@@ -531,8 +793,8 @@ priv fn paint_first_line(mut l: List, mut open: Open, mut ledger: nt.base.Ledger
     let none = nt.style.Sides { top: zero, right: zero, bottom: zero, left: zero }
     paint_decoration(mut l, mut open.files, mut ledger, open.images, styles, id, nt.base.NodeId.none(), Ground {
         style: id, at: nt.base.Rect { x: here.x.add(line.rect.x), y: here.y.add(line.rect.y), ..line.rect }, border: none, padding: none
-        root: .None, viewport: if is_transformed_at(p, tree, i) { .None } else { .Some(p.view) }, scrolled: .None, border_hides_nothing: false
-    }, nt.layout.ALL_EDGES, true, false, .None)
+        root: .None, viewport: if is_transformed_at(p, styles, tree, i) { .None } else { .Some(p.view) }, scrolled: .None, border_hides_nothing: false
+    }, nt.layout.ALL_EDGES, true, false, .None, .None)
 }
 
 priv fn paint_own_decoration(mut l: List, mut open: Open, mut ledger: nt.base.Ledger, doc: nt.dom.Doc, styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, i: u64) needs { nt.text.Shaper } {
@@ -545,7 +807,8 @@ priv fn paint_own_decoration(mut l: List, mut open: Open, mut ledger: nt.base.Le
         return
     }
     if kind == .Box && is_hidden_cell(styles, tree, i) { return }
-    let fills = !(own && node == p.canvas)
+    let is_apart = p.places[i].within != p.places[i].space && moves_with_contents(styles, id) == .Some(false)
+    let fills = !is_apart && !(own && node == p.canvas) && !is_obscured(styles, tree, p, i)
     let color = if fills { alpha(color_of(styles, id, styles.paint_of(id).background)) } else { 0 }
     if color == 0 && styles.style(id).border == 0 && box_shadow_of(styles, id) is .None && background_images(styles, id) is .None && border_image_of(styles, id) is .None {
         paint_column_rules(mut l, mut open, styles, tree, p, i)
@@ -553,20 +816,21 @@ priv fn paint_own_decoration(mut l: List, mut open: Open, mut ledger: nt.base.Le
     }
     switch_clip(mut l, mut open, p, p.places[i].clip)
     let ground = ground_of(p, styles, tree, i)
-    if kind == .Inline && tree.fragments[i].edges & 10 != 10 { make_strip(styles, tree, i, mut ground) }
     let is_fieldset = own && kind == .Box && doc.is_html(node, nt.base.names.FIELDSET)
     if is_fieldset { make_gap(doc, styles, tree, i, mut ground) }
-    if kind == .Box && color != 0 { ground.fill = scrolled_fill(styles, tree, i, color == 255) }
+    if kind == .Box && color != 0 && p.places[i].within == p.places[i].space { ground.fill = scrolled_fill(styles, tree, i, color == 255) }
     let row = tree.fragments[i].parent.raw.to_u64()
     let clips = kind == .Box && styles.box_of(id).display == .TableCell && is_over_borders(tree, p, row, i)
     if clips {
         l.save()
         l.clip_rect(snapped_rect(contracted(ground.at, ground.border)), 0)
     }
+    l.corner = corner_of(styles, tree, p, i)
     paint_decoration(
-        mut l, mut open.files, mut ledger, open.images, styles, id, node, move ground, tree.fragments[i].edges, fills, kind != .Inline && !(own && node == p.root) && !is_fieldset
+        mut l, mut open.files, mut ledger, open.images, styles, id, node, move ground, tree.fragments[i].edges, fills, kind != .Inline && !(own && node == p.root) && !is_fieldset, strip_of(styles, tree, p, i)
         if fills && has_text_clip(styles, id) { .Some(letters_in(styles, tree, p, i)) } else { .None }
     )
+    l.corner = STILL
     if clips { l.restore() }
     paint_column_rules(mut l, mut open, styles, tree, p, i)
 }
@@ -658,19 +922,88 @@ priv fn thumb_place(tree: nt.layout.Tree, i: u64) -> f32 {
     tree.fragments[at].rect.x.add(box).to_f64().round().to_f32()
 }
 
+/// A fragment whose text is wanted, and how far that text and the boxes further in are from their places.
+@derive(Copy)
+priv struct Lettered { fragment: u32, by: nt.base.Point, boxes_by: nt.base.Point }
+
+/// Whether the box has a PaintOffsetTranslation, though its place counts from the page all the same.
+priv fn starts_space(styles: nt.style.Styles, tree: nt.layout.Tree, i: u64) -> bool {
+    is_apart(styles, tree, i) || tree.scroller_at(nt.base.FragmentId { raw: i.to_u32() }) is .Some(_)
+}
+
 /// PaintTextClipMask: all text in fragment `i` as black shapes. Clips, opacity and transforms further
 /// in don't count.
 priv fn letters_in(styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, i: u64) -> List needs { nt.text.Shaper } {
     let l = List.new()
-    let todo: Vec<u32> = [i.to_u32()]
+    // Blink does not scroll the text here, only the text that it paints later.
+    if tree.scroller_at(nt.base.FragmentId { raw: i.to_u32() }) is .Some(k) && (tree.scrollers[k].x != 0 || tree.scrollers[k].y != 0) {
+        l.transform(flat(nt.style.moving(tree.scrollers[k].x.to_f64(), tree.scrollers[k].y.to_f64(), 0.0)))
+    }
+    let still = nt.base.Point { x: ZERO, y: ZERO }
+    // The corner of the space that the background is drawn in.
+    let corner = still
+    let around = i
+    while around != 0 && !(p.places[around].layer != 0 && p.layers[p.places[around].layer.to_u64()].matrix != 0) {
+        if starts_space(styles, tree, around) {
+            corner = nt.base.Point { x: p.places[around].x, y: p.places[around].y }
+            break
+        }
+        around = tree.fragments[around].parent.raw.to_u64()
+    }
+    // Nor do places in a space of their own know how far this box is scrolled.
+    if tree.scroller_at(nt.base.FragmentId { raw: i.to_u32() }) is .Some(k) {
+        corner.x = corner.x.sub(nt.base.Lu.from_f64(tree.scrollers[k].x.to_f64()))
+        corner.y = corner.y.sub(nt.base.Lu.from_f64(tree.scrollers[k].y.to_f64()))
+    }
+    let todo: Vec<Lettered> = [Lettered { fragment: i.to_u32(), by: still, boxes_by: still }]
     while todo.len() > 0 {
-        let k = (todo.pop() ?? 0).to_u64()
-        if tree.fragments[k].kind == .Text { paint_text(mut l, styles, tree, p.decors, k, p.places[k], .Some(nt.base.BLACK)) }
-        let first = tree.fragments[k].first_child.to_u64()
-        let n = tree.fragments[k].child_count.to_u64()
-        for back in 0..n { todo.push((first + n - 1 - back).to_u32()) }
+        let next = todo.pop() ?? Lettered { fragment: 0, by: still, boxes_by: still }
+        let k = next.fragment.to_u64()
+        let f = tree.fragments[k]
+        if f.edges & (nt.layout.CUT_OFF | nt.layout.HIDDEN) != 0 { continue }
+        if k != i && f.kind == .Box {
+            next.by = next.boxes_by
+            let place = p.places[k]
+            let moves = place.layer != 0 && p.layers[place.layer.to_u64()].fragment == next.fragment && p.layers[place.layer.to_u64()].matrix != 0
+            if moves || is_apart(styles, tree, k) {
+                let up = f.parent.raw.to_u64()
+                // Blink hands the offset of a block on to its lines. All else takes the PaintOffset that it has in
+                // the space of the box, as if that was the space around.
+                next.boxes_by = if moves { corner } else { nt.base.Point { x: corner.x.sub(place.x), y: corner.y.sub(place.y) } }
+                if tree.fragments[up].kind is .Line | .Inline && !is_block_level(styles.box_of(f.style).display) { next.by = next.boxes_by }
+                else if moves {
+                    next.by = nt.base.Point { x: p.places[up].x.add(f.rect.x).sub(place.x), y: p.places[up].y.add(f.rect.y).sub(place.y) }
+                    if tree.scroller_at(nt.base.FragmentId { raw: up.to_u32() }) is .Some(s) {
+                        next.by.x = next.by.x.sub(nt.base.Lu.from_f64(tree.scrollers[s].x.to_f64()))
+                        next.by.y = next.by.y.sub(nt.base.Lu.from_f64(tree.scrollers[s].y.to_f64()))
+                    }
+                }
+            }
+        }
+        if f.kind == .Text {
+            let at = p.places[k]
+            at.x = at.x.add(next.by.x)
+            at.y = at.y.add(next.by.y)
+            at.frame = at.frame.add(next.by.y)
+            at.start = at.start.add(next.by.x)
+            if at.baseline is .Some(y) { at.baseline = .Some(y.add(next.by.y)) }
+            let _ = paint_text(mut l, styles, tree, p, k, at, .Mask)
+        }
+        let first = f.first_child.to_u64()
+        let n = f.child_count.to_u64()
+        for back in 0..n {
+            next.fragment = (first + n - 1 - back).to_u32()
+            todo.push(next)
+        }
     }
     l
+}
+
+/// Something was drawn in `at` that may lie outside of the box it belongs to.
+priv fn widen(mut open: Open, at: RectF) {
+    if !open.splits || at.is_empty() { return }
+    let last = open.chunks.len() - 1
+    open.chunks[last].bounds = joined_rect(open.chunks[last].bounds, whole_px(at))
 }
 
 /// What a box shows in place of children: an image, or the symbol of a list item.
@@ -680,6 +1013,7 @@ priv fn paint_replaced(
     let kind = tree.fragments[i].kind
     let id = tree.fragments[i].style
     if styles.hides_content(id) { return }
+    if open.splits && kind is .Image | .Marker { note(mut l, mut open, p.places[i].space, p.places[i].clip, visual_rect(styles, tree, p.places[i], i)) }
     if kind == .Image {
         let row = svg_at(p.svgs, i.to_u32())
         if row < p.svgs.len() && p.svgs[row].fragment.to_u64() == i {
@@ -702,15 +1036,19 @@ priv fn paint_replaced(
     if kind == .Image && styles.text_of(id).visibility == .Visible {
         let node = tree.fragments[i].node
         let pseudo = tree.fragments[i].pseudo
-        if pseudo != .None && pseudo != .Alt && tree.fragments[i].text != 0 {
+        if pseudo != .Alt && tree.fragments[i].text != 0 {
             let .Some(c) = nt.layout.content_image(open.images, styles, node, pseudo, tree.fragments[i].text) else { return }
             switch_clip(mut l, mut open, p, p.places[i].clip)
+            l.corner = corner_of(styles, tree, p, i)
             paint_styled_image(mut l, mut open.files, mut ledger, open.images, styles, ground_of(p, styles, tree, i), c, node)
+            l.corner = STILL
             return
         }
-        if pseudo == .Marker {
+        if pseudo is .Marker | .BeforeMarker | .AfterMarker {
             switch_clip(mut l, mut open, p, p.places[i].clip)
+            l.corner = corner_of(styles, tree, p, i)
             paint_marker_image(mut l, mut open.files, mut ledger, open.images, styles, ground_of(p, styles, tree, i), node)
+            l.corner = STILL
             return
         }
         let is_canvas = open.doc.node(node).name == nt.base.names.CANVAS
@@ -726,7 +1064,10 @@ priv fn paint_replaced(
         switch_clip(mut l, mut open, p, p.places[i].clip)
         // HTMLCanvasElement::FilterQuality never asks for smaller copies.
         let sampling = if is_canvas { std.num.min(sampling_of(styles, id), 1) } else { sampling_of(styles, id) }
+        l.corner = corner_of(styles, tree, p, i)
         paint_picture(mut l, mut open.files, mut ledger, open.images, styles, ground_of(p, styles, tree, i), tree.fragments[i].edges, picture, sampling, node)
+        widen(mut open, paint_marked_box(mut l, styles, tree, p, i))
+        l.corner = STILL
         return
     }
     if kind != .Marker || tree.fragments[i].child_count != 0 || styles.text_of(id).visibility != .Visible { return }
@@ -744,15 +1085,17 @@ priv fn paint_foreign(
     }
     let row = p.places[gap.fragment.to_u64()].layer.to_u64()
     let base = open.base
+    let turn = std.mem.replace(mut open.turn, .None)
+    let splits = open.splits
+    open.splits = false
     open.base = open.rows.len()
     l.save()
     paint_in_layer(mut l, mut open, mut ledger, doc, styles, tree, p, row, depth + 1)
-    while open.rows.len() > open.base {
-        let _ = open.rows.pop() ?? 0
-        l.restore()
-    }
+    end_clips(mut l, mut open, p)
     l.restore()
     open.base = base
+    open.turn = turn
+    open.splits = splits
 }
 
 /// The document of a frame, cut off at the content box. EmbeddedContentPainter in Blink.
@@ -798,20 +1141,19 @@ priv fn svg_at(all: Vec<SvgDrawing>, i: u32) -> u64 {
 }
 
 /// TextFragmentPainter::PaintSymbol.
-priv fn paint_symbol(mut l: List, styles: nt.style.Styles, id: nt.base.StyleId, whole: nt.base.Rect) {
-    let at = whole.pixel_snapped()
-    let color = styles.text_of(id).color
-    let r = RectF.from_px(at)
+priv fn paint_symbol(mut l: List, styles: nt.style.Styles, id: nt.base.StyleId, place: nt.base.Rect) {
+    let color = text_color(styles, id)
+    let r = snapped_rect(place)
     let round = PointF { x: r.w / 2.0, y: r.h / 2.0 }
     let disc = RRect { rect: r, radii: [round, round, round, round] }
     if styles.rare_of(id).get(nt.css.prop.CONTENT) is .Some(v) && triangle_in(styles, v) is .Some(shape) {
-        paint_triangle(mut l, styles, id, whole, shape == nt.css.kw.DISCLOSURE_OPEN)
+        paint_triangle(mut l, styles, id, place, shape == nt.css.kw.DISCLOSURE_OPEN)
         return
     }
     if styles.rare_inherited_of(id).get(nt.css.prop.LIST_STYLE_TYPE) is .Some(v) {
         let shape = styles.marker_shape(v)
         if nt.style.is_triangle(shape) {
-            paint_triangle(mut l, styles, id, whole, shape == nt.css.kw.DISCLOSURE_OPEN)
+            paint_triangle(mut l, styles, id, place, shape == nt.css.kw.DISCLOSURE_OPEN)
             return
         }
         if shape == nt.css.kw.SQUARE {
@@ -846,7 +1188,7 @@ priv fn paint_triangle(mut l: List, styles: nt.style.Styles, id: nt.base.StyleId
     let r = RectF { x: at.x.to_f64().to_f32(), y: at.y.to_f64().to_f32(), w: at.w.to_f64().to_f32(), h: at.h.to_f64().to_f32() }
     let points: Vec<PointF> = []
     for p in triangle(styles.writing_mode(id), styles.text_of(id).rtl, is_open) { points.push(PointF { x: r.x + p.x * r.w, y: r.y + p.y * r.h }) }
-    l.fill_polygon(points, styles.text_of(id).color)
+    l.fill_polygon(points, text_color(styles, id))
 }
 
 /// GetDisclosurePathPoints: the triangle of a `details` in a box of size 1. It points where the content
@@ -871,43 +1213,74 @@ priv fn raster_tile(width: u32, height: u32) -> (u32, u32) {
     (if height < 256 { 512 } else { 256 }, if width < 256 { 512 } else { 256 })
 }
 
-/// Rows of tiles that are drawn before their px go to the picture.
-priv const ROWS_AT_ONCE: u32 = 8
-
 /// Draws the top left `width` by `height` px of the page. Answers false when the raster refused, or
-/// `pixels` is too small. The px come from the same tiles as in Chromium's compositor
-/// (cc/tiles/picture_layer_tiling.cc): each is drawn by itself, and overlaps its neighbors by 2 px, of
-/// which it shows one. Skia draws a curve a little differently when the edge of a tile cuts it.
+/// `pixels` is too small.
 pub fn raster_page(list: List, width: u32, height: u32, scale: f32, mut pixels: [u8], stride: u32) -> bool needs { Raster, std.tasks.Tasks } {
-    raster_from(list, 0, 0, width, height, scale, mut pixels, stride, 0) == .Done
+    raster_part(list, Tile { x: 0, y: 0, w: width.to_i32(), h: height.to_i32(), scale }, mut pixels, stride, 0) == .Done
 }
 
-/// [[raster_page]] with `x`, `y` at the top left, both in px of the raster. The tiles start there too, while
-/// Chromium's start at the top left of the page. After `limit_ms` it gives up; 0 is no limit.
-pub fn raster_from(list: List, x: i32, y: i32, width: u32, height: u32, scale: f32, mut pixels: [u8], stride: u32, limit_ms: u32) -> Drawing
-    needs { Raster, std.tasks.Tasks }
-{
-    if width == 0 || height == 0 { return .Done }
-    let line = width.to_u64() * 4
-    let need = (height.to_u64() - 1) * stride.to_u64() + line
-    if stride.to_u64() < line || pixels.len() < need || width > 0x7fff_ffff || height.to_i64() + y.to_i64() > 0x7fff_ffff { return .Refused }
+/// The tiles that show a part of the page, as in Chromium's compositor (cc/tiles/picture_layer_tiling.cc):
+/// they start at the top left of the page, and each is drawn by itself and overlaps its neighbors by 2 px, of
+/// which it shows one. Skia draws a curve a little differently when the edge of a tile cuts it.
+@derive(Copy)
+priv struct TileRows {
+    grid: Grid
+    /// How many px a row of tiles shows. The first one also shows its upper edge.
+    step: i32
+    /// How much of the part the first row of tiles shows.
+    first: i32
+    count: u64
+}
+
+priv fn TileRows.of(list: List, part: Tile) -> TileRows {
+    // The page can be larger than its picture. Without a size in the list it is not.
+    let w = std.num.max((list.page_w * part.scale).ceil().to_i32(), part.x.saturating_add(part.w)).to_u32()
+    let h = std.num.max((list.page_h * part.scale).ceil().to_i32(), part.y.saturating_add(part.h)).to_u32()
+    let (across, down) = raster_tile(w, h)
+    let step = down.to_i32() - 2
+    let first = std.num.min(if part.y < 1 { (step + 1).saturating_sub(part.y) } else { step - (part.y - 1) % step }, part.h)
+    TileRows { grid: Grid { across, down, w, h, shown: part }, step, first, count: 1 + (part.h - first + step - 1).to_u64() / step.to_u64() }
+}
+
+/// The part of the picture that row `k` of tiles shows.
+priv fn TileRows.at(r: TileRows, k: u64) -> Tile {
+    let part = r.grid.shown
+    if k == 0 { return Tile { h: r.first, ..part } }
+    let y = r.first + (k.to_i32() - 1) * r.step
+    Tile { y: part.y + y, h: std.num.min(r.step, part.h - y), ..part }
+}
+
+/// Whether the raster can count all px up to the end of `part`.
+priv fn is_countable(part: Tile) -> bool { part.w.to_i64() + part.x.to_i64() <= 0x7fff_ffff && part.h.to_i64() + part.y.to_i64() <= 0x7fff_ffff }
+
+/// Draws a part of the page, in px of the raster. After `limit_ms` it gives up; 0 is no limit.
+pub fn raster_part(list: List, part: Tile, mut pixels: [u8], stride: u32, limit_ms: u32) -> Drawing needs { Raster, std.tasks.Tasks } {
+    if part.w <= 0 || part.h <= 0 { return .Done }
+    let line = part.w.to_u64() * 4
+    let row = stride.to_u64()
+    let need = (part.h.to_u64() - 1) * row + line
+    if row < line || pixels.len() < need || !is_countable(part) { return .Refused }
     let bytes = list.view_of()
-    let area = Tile { x, y, w: width.to_i32(), h: height.to_i32(), scale }
-    let g = TileRows.of(list, area)
-    let drawing = Raster.open_drawing(bytes, area, g.across, g.down, limit_ms)
-    ready_images(list, area)
+    let rows = TileRows.of(list, part)
     let refused = std.sync.Atomic.new(false)
-    let row: u32 = 0
-    while row < g.rows && !refused.load(.Relaxed) {
-        let count = std.num.min(ROWS_AT_ONCE, g.rows - row)
-        let tiles = Vec.filled(count.to_u64() * g.columns.to_u64() * g.tile_size(), 0u8)
-        if !g.draw(drawing, bytes, row, mut tiles) { refused.store(true, .Relaxed) }
-        let (first, end) = (g.first_of(row), g.first_of(row + count))
-        let to = std.num.min((end - 1).to_u64() * stride.to_u64() + line, need)
-        std.tasks.par_for_chunks_mut(mut pixels[first.to_u64() * stride.to_u64()..to], (g.down - 2).to_u64() * stride.to_u64(), |k, mut strip| {
-            g.show(tiles, row, first + k.to_u32() * (g.down - 2), end, stride, mut strip)
-        })
-        row += count
+    let drawing = Raster.open_drawing(bytes, part, rows.grid.across, rows.grid.down, limit_ms)
+    ready_images(list, part)
+    let top = rows.first
+    scope {
+        let first = fork {
+            let own: Vec<u8> = Vec.filled(top.to_u64() * line, 0)
+            if !Raster.replay_tiles(drawing, bytes, rows.at(0), rows.grid, mut own, line.to_u32()) { refused.store(true, .Relaxed) }
+            own
+        }
+        if top < part.h {
+            std.tasks.par_for_chunks_mut(mut pixels[top.to_u64() * row..need], rows.step.to_u64() * row, |k, mut out| {
+                if !Raster.replay_tiles(drawing, bytes, rows.at(k + 1), rows.grid, mut out, stride) { refused.store(true, .Relaxed) }
+            })
+        }
+        let own = std.tasks.Task.join_ok(move first)
+        for y in 0..top.to_u64() {
+            for i in 0..line { pixels[y * row + i] = own[y * line + i] }
+        }
     }
     outcome(drawing, refused.load(.Relaxed))
 }
@@ -919,119 +1292,44 @@ fn outcome(drawing: u32, refused: bool) -> Drawing needs { Raster } {
     if late { .Late } else { .Refused }
 }
 
-/// The tiles of a picture: `columns` by `rows`, each `across` by `down` px, of which 2 are its neighbor's too.
-@derive(Copy)
-priv struct TileRows { area: Tile, across: u32, down: u32, columns: u32, rows: u32, more_x: i32, more_y: i32 }
-
-priv fn TileRows.of(page: List, area: Tile) -> TileRows {
-    let list = page.view_of()
-    let (width, height) = (area.w.to_u32(), area.h.to_u32())
-    let (across, down) = raster_tile(width, height)
-    // Backdrop filters look further than a tile, and Chromium applies them after it has joined its tiles.
-    if has_backdrop(list) || across > width { across = width }
-    // What the page has to the right of the area and below it.
-    let more_x = (page.page_w * area.scale).ceil().to_i32().saturating_sub(area.x).saturating_sub(area.w)
-    let more_y = (page.page_h * area.scale).ceil().to_i32().saturating_sub(area.y).saturating_sub(area.h)
-    TileRows { area, across, down, columns: tiles_in(width, across), rows: tiles_in(height, down), more_x: std.num.max(more_x, 0), more_y: std.num.max(more_y, 0) }
-}
-
-priv fn TileRows.tile_size(g: TileRows) -> u64 { g.across.to_u64() * 4 * g.down.to_u64() }
-
-/// The first px row that this row of tiles shows. The first tile shows its first px too, and the last its last.
-priv fn TileRows.first_of(g: TileRows, row: u32) -> u32 { if row == 0 { 0 } else if row == g.rows { g.area.h.to_u32() } else { row * (g.down - 2) + 1 } }
-
-/// Draws as many rows of tiles as fit into `tiles`, from `row` on.
-priv fn TileRows.draw(g: TileRows, drawing: u32, list: [u8], row: u32, mut tiles: [u8]) -> bool needs { Raster, std.tasks.Tasks } {
-    let refused = std.sync.Atomic.new(false)
-    std.tasks.par_for_chunks_mut(mut tiles, g.tile_size(), |k, mut part| {
-        let left = (k.to_u32() % g.columns * g.across.saturating_sub(2)).to_i32()
-        let top = ((row + k.to_u32() / g.columns) * (g.down - 2)).to_i32()
-        let (w, h) = (std.num.min(g.across.to_i32(), g.area.w - left), std.num.min(g.down.to_i32(), g.area.h - top))
-        let tile = Tile {
-            x: g.area.x + left, y: g.area.y + top, w, h, scale: g.area.scale
-            more_x: std.num.min(g.across.to_i32() - w, g.more_x), more_y: std.num.min(g.down.to_i32() - h, g.more_y)
-        }
-        if !Raster.replay_part(drawing, list, tile, mut part, g.across * 4) { refused.store(true, .Relaxed) }
-    })
-    !refused.load(.Relaxed)
-}
-
-/// Copies the px rows from `from` on, but none from `end` on, out of tiles that begin with row `row` of them.
-priv fn TileRows.show(g: TileRows, tiles: [u8], row: u32, from: u32, end: u32, stride: u32, mut out: [u8]) {
-    let tile_line = g.across.to_u64() * 4
-    let at = from
-    while at < end && (at - from).to_u64() * stride.to_u64() < out.len() {
-        let r = tile_of(at, g.rows, g.down)
-        for c in 0..g.columns {
-            let left = c * g.across.saturating_sub(2)
-            let a: u64 = if c == 0 { 0 } else { 4 }
-            let b = (if c + 1 == g.columns { g.area.w.to_u32() - left } else { g.across - 1 }).to_u64() * 4
-            let source = ((r - row) * g.columns + c).to_u64() * g.tile_size() + (at - r * (g.down - 2)).to_u64() * tile_line
-            let target = (at - from).to_u64() * stride.to_u64() + left.to_u64() * 4
-            copy_px(tiles[source + a..source + b], mut out[target + a..target + b])
-        }
-        at += 1
-    }
-}
-
 /// The rows that a [[Sink]] of [[raster_parts]] gets at a time.
 priv const PART_ROWS: u32 = 32
 
-/// How many items [[raster_parts]] fills for a picture of this size.
-pub fn parts_of(width: u32, height: u32) -> u64 {
-    let (_, down) = raster_tile(width, height)
-    tiles_in(height, down).to_u64() * (down / PART_ROWS).to_u64()
+/// How many items [[raster_parts]] fills for this part of the page.
+pub fn parts_of(list: List, part: Tile) -> u64 {
+    if part.w <= 0 || part.h <= 0 || !is_countable(part) { return 0 }
+    let rows = TileRows.of(list, part)
+    rows.count * (rows.grid.down / PART_ROWS).to_u64()
 }
 
-/// The pixels of [[raster_from]], which never exist all at once. Each row of tiles is drawn apart and lent
-/// to `sink` in parts from the top, several at a time. A tile that shows fewer rows leaves its last parts of
+/// The pixels of [[raster_part]], which never exist all at once. Each row of tiles is drawn apart and lent
+/// to `sink` in parts from the top, several at a time. A row that shows less leaves its last parts of
 /// `out` as they are, so the parts in order make up the picture without them. After `limit_ms` it gives up;
 /// 0 is no limit.
 pub fn raster_parts<T: std.Portable, S: Sink<T> + std.Shareable>(list: List, area: Tile, mut out: [T], sink: S, limit_ms: u32) -> Drawing
     needs { Raster, std.tasks.Tasks }
 {
     if area.w <= 0 || area.h <= 0 { return .Done }
-    let (width, height) = (area.w.to_u32(), area.h.to_u32())
-    if out.len() != parts_of(width, height) || height.to_i64() + area.y.to_i64() > 0x7fff_ffff { return .Refused }
+    if !is_countable(area) || out.len() != parts_of(list, area) { return .Refused }
     let bytes = list.view_of()
-    let g = TileRows.of(list, area)
-    let drawing = Raster.open_drawing(bytes, area, g.across, g.down, limit_ms)
-    ready_images(list, area)
-    let line = width.to_u64() * 4
+    let rows = TileRows.of(list, area)
+    let each = (rows.grid.down / PART_ROWS).to_u64()
+    let line = area.w.to_u64() * 4
     let refused = std.sync.Atomic.new(false)
-    std.tasks.par_for_chunks_mut(mut out, (g.down / PART_ROWS).to_u64(), |k, mut parts| {
-        let row = k.to_u32()
-        let tiles = Vec.filled(g.columns.to_u64() * g.tile_size(), 0u8)
-        if !g.draw(drawing, bytes, row, mut tiles) {
+    let drawing = Raster.open_drawing(bytes, area, rows.grid.across, rows.grid.down, limit_ms)
+    ready_images(list, area)
+    std.tasks.par_for_chunks_mut(mut out, each, |k, mut parts| {
+        let tile = rows.at(k)
+        let pixels = Vec.filled(tile.h.to_u64() * line, 0u8)
+        if !Raster.replay_tiles(drawing, bytes, tile, rows.grid, mut pixels, line.to_u32()) {
             refused.store(true, .Relaxed)
             return
         }
-        let end = g.first_of(row + 1)
         std.tasks.par_for_chunks_mut(mut parts, 1, |i, mut part| {
-            let from = g.first_of(row) + i.to_u32() * PART_ROWS
-            if from >= end { return }
-            let pixels = Vec.filled(std.num.min(end - from, PART_ROWS).to_u64() * line, 0u8)
-            g.show(tiles, row, from, end, width * 4, mut pixels)
-            sink.cell(row * (g.down / PART_ROWS) + i.to_u32(), 0, pixels, width, mut part)
+            let from = i * PART_ROWS.to_u64() * line
+            if from >= pixels.len() { return }
+            sink.cell((k * each + i).to_u32(), 0, pixels[from..std.num.min(from + PART_ROWS.to_u64() * line, pixels.len())], area.w.to_u32(), mut part)
         })
     })
     outcome(drawing, refused.load(.Relaxed))
-}
-
-@inline priv fn copy_px(from: [u8], mut to: [u8]) { for i in 0..from.len() { to[i] = from[i] } }
-
-/// ComputeNumTiles in cc/base/tiling_data.cc: how many tiles cover `length` px.
-priv fn tiles_in(length: u32, tile: u32) -> u32 { if length <= tile { 1 } else { (length - 2 + tile - 3) / (tile - 2) } }
-
-/// Which of `count` tiles shows the px `at`.
-priv fn tile_of(at: u32, count: u32, tile: u32) -> u32 { std.num.min(std.num.max(at, 1) - 1, (count - 1) * (tile - 2)) / (tile - 2) }
-
-priv fn has_backdrop(list: [u8]) -> bool {
-    let at: u64 = 0
-    while at + 4 <= list.len() {
-        let head = word(list, at)
-        if head & 255 == OP_BACKDROP { return true }
-        at += 4 + (head >> 8).to_u64() * 4
-    }
-    false
 }

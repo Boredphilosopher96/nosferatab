@@ -38,8 +38,11 @@ namespace {
 // The internal fields of a wrapper. kSelf has the place of its Identity in a table of ours, since V8
 // looks up a pointer in a table of its own, by a call that is not inlined. kNext is the next wrapper in
 // the ring of its tree, and kHeld the values kept on it: a map, or the value itself while a node has only
-// one. kNode has what the shortest answers need, see near. kOwn has the object that the node always
-// answers with for the getter with the letter O, once a script has asked for it.
+// one. kNode has what the shortest answers need, see near. kOwn has the node's
+// `style`, once a script has asked for it.
+// The `style` and the `classList` of a node are of the shim alone: they have no identity, the node in kHeld, and their
+// Own in kOwn. The first keeps the second in kNext.
+enum Own { kOwnStyle = 1, kOwnClasses = 2 };
 enum { kSelf, kNext, kHeld, kNode, kOwn, kFields };
 // The id of the page's document among its nodes.
 constexpr uint32_t kDocument = 1;
@@ -48,6 +51,8 @@ enum { kErrorName, kErrorMessage, kErrorSpare, kErrorFields };
 constexpr v8::EmbedderDataTypeTag kTag = 1;
 constexpr int kWorldSlot = 1;
 constexpr nt_v8_val kTemp = 1ull << 63;
+// What nt.script.quick_style calls the name of any custom property.
+constexpr uint32_t kCustomName = 2;
 constexpr uint32_t kSelfTemp = UINT32_MAX;  // in place of an index: what the current call is made on
 
 v8::Platform *g_platform;
@@ -189,14 +194,30 @@ void drop(nt_v8_rt *rt, nt_v8_val v) {
 
 // ---- wrappers and trees
 
+// Reads a small number from a field of a wrapper, if it has one. V8's own functions for this are not inlined whole.
+inline bool field(Local<v8::Object> o, int i, uint32_t *out) {
+  using I = v8::internal::Internals;
+  uint32_t v = I::ReadRawField<uint32_t>(v8::internal::ValueHelper::ValueAsAddress(*o), I::kJSAPIObjectWithEmbedderSlotsHeaderSize + I::kEmbedderDataSlotSize * i);
+  *out = v >> 1;
+  return !I::HasHeapObjectTag(v);
+}
 // Only objects made from an interface have exactly these fields, so the count identifies them.
 bool is_wrapper(Local<v8::Object> o) { return o->InternalFieldCount() == kFields; }
 // NULL before the wrapper has an identity.
 Identity *identity(v8::Isolate *iso, Local<v8::Object> o) {
-  auto at = v8::internal::ValueHelper::ValueAsAddress(*o->GetInternalField(kSelf));
-  if (v8::internal::Internals::HasHeapObjectTag(at)) return nullptr;
-  uint32_t place = uint32_t(v8::internal::Internals::SmiValue(at));
-  return place ? &static_cast<nt_v8_rt *>(iso->GetData(0))->wrappers[place] : nullptr;
+  uint32_t place;
+  return field(o, kSelf, &place) && place ? &static_cast<nt_v8_rt *>(iso->GetData(0))->wrappers[place] : nullptr;
+}
+// Whether a wrapper is the `style` or the `classList` of a node, see own_object.
+inline bool is_own(Local<v8::Object> o) { uint32_t n; return field(o, kOwn, &n); }
+// The node of such an object, or NULL once its world is closed.
+const Identity *own_owner(v8::Isolate *iso, Local<v8::Object> o) {
+  return identity(iso, o->GetInternalField(kHeld).As<Value>().As<v8::Object>());
+}
+uint32_t own_iface(const nt_v8_rt *rt, Local<v8::Object> o) {
+  uint32_t what = kOwnStyle;
+  field(o, kOwn, &what);
+  return rt->own_iface[what - 1];
 }
 void identify(nt_v8_rt *rt, Local<v8::Object> o, const Wrapper *who) {
   o->SetInternalField(kSelf, v8::Integer::NewFromUnsigned(rt->iso, who ? who->at : 0));
@@ -213,13 +234,7 @@ uint32_t near_of(nt_v8_rt *rt, const Identity &who, uint32_t world) {
   return (who.id & ((1u << kIdBits) - 1)) | type << kIdBits | std::min(world, kNoWorld) << (kIdBits + kTypeBits);
 }
 void set_near(nt_v8_rt *rt, Local<v8::Object> o, uint32_t near) { o->SetInternalField(kNode, v8::Integer::New(rt->iso, int32_t(near << 1) >> 1)); }
-// Reads it back from the wrapper of a node. V8's own functions for this are not inlined whole.
-inline bool field(Local<v8::Object> o, int i, uint32_t *out) {
-  using I = v8::internal::Internals;
-  uint32_t v = I::ReadRawField<uint32_t>(v8::internal::ValueHelper::ValueAsAddress(*o), I::kJSAPIObjectWithEmbedderSlotsHeaderSize + I::kEmbedderDataSlotSize * i);
-  *out = v >> 1;
-  return !I::HasHeapObjectTag(v);  // a constructor has not given it an identity yet
-}
+// Reads it back from the wrapper of a node. False if a constructor has not given it an identity yet.
 inline bool near(Local<v8::Object> o, uint32_t *out) { return field(o, kNode, out); }
 // The same for a wrapper that has only just been made, as plain writes: a small integer in place of
 // V8's `undefined` is nothing that its collector has to hear of, also while it marks on another thread.
@@ -316,16 +331,27 @@ void split(nt_v8_rt *rt, size_t len, F at) {
   }
   if (last && next(last) != first) link(last, last->handle.Get(iso), first, first->handle.Get(iso));
 }
-Wrapper *wrapper_at(World *w, nt_v8_node n) {
-  uint32_t at = n.id < w->nodes.size() ? w->nodes[n.id] : 0;
-  Wrapper *found = at ? &w->rt->wrappers[at] : nullptr;
-  return found && found->extra == n.generation ? found : nullptr;
+v8::internal::Address *slot_of(const Wrapper &w) {
+  static_assert(sizeof w.handle == sizeof(void *));
+  return *reinterpret_cast<v8::internal::Address *const *>(&w.handle);
 }
+inline Wrapper *wrapper_in(nt_v8_rt *rt, v8::internal::Address *slot) {
+  uint32_t at = 0;
+  field(*reinterpret_cast<const Local<v8::Object> *>(&slot), kSelf, &at);
+  return &rt->wrappers[at];
+}
+Wrapper *wrapper_at(World *w, nt_v8_node n) {
+  auto *slot = n.id < w->nodes.size() ? w->nodes[n.id] : nullptr;
+  if (!slot) return nullptr;
+  Wrapper *found = wrapper_in(w->rt, slot);
+  return found->extra == n.generation ? found : nullptr;
+}
+// Before its handle goes.
 void forget(nt_v8_rt *rt, Wrapper *w) {
   World *world = rt->worlds[w->world].get();
   if (w->is_node) {
     // The list may have got smaller since a newer wrapper took this place.
-    if (w->id < world->nodes.size() && world->nodes[w->id] == w->at) world->nodes[w->id] = 0;
+    if (w->id < world->nodes.size() && world->nodes[w->id] == slot_of(*w)) world->nodes[w->id] = nullptr;
     world->ended++;
     world->group->dead_nodes.push_back({w->id, w->extra});
   } else {
@@ -337,11 +363,11 @@ void forget(nt_v8_rt *rt, Wrapper *w) {
 void wrapper_died(const v8::WeakCallbackInfo<Wrapper> &info) {
   Wrapper *w = info.GetParameter();
   auto *rt = static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0));
-  w->handle.Reset();
   // The others of the ring die in this same collection.
   rt->wrappers[w->prev].next = w->next;
   rt->wrappers[w->next].prev = w->prev;
   forget(rt, w);
+  w->handle.Reset();
   rt->wrappers.give(w);
 }
 Local<v8::FunctionTemplate> template_of(nt_v8_rt *rt, size_t iface);
@@ -431,7 +457,7 @@ Wrapper *wrap_alone(World *w, nt_v8_node n, uint32_t iface) {
     (void)cx->Global()->SetPrivate(cx, constant_key(w->rt->iso, "document"), o);
   }
   Wrapper *made = bind(w, o, iface, true, n.id, n.generation);
-  w->nodes[n.id] = made->at;
+  w->nodes[n.id] = slot_of(*made);
   return made;
 }
 Local<v8::Object> wrap(World *w, nt_v8_node n, uint32_t iface, nt_v8_node root, uint32_t root_iface) {
@@ -705,12 +731,9 @@ class Later {
     if (who->is_node || who->extra != who->iface) return false;
     World *w = rt->worlds[who->world].get();
     Waiting &q = rt->waiting;
-    if (q.world != w || Waiting::kRecords - q.count < 1 + kValues / 4 || Waiting::kText - q.text_len < text) {
+    if (q.notes || q.world != w || Waiting::kRecords - q.count < 1 + kValues / 4 || Waiting::kText - q.text_len < text) {
       if (q.count) nt_send_waiting(rt);
-      if (!q.records) {
-        q.records.reset(new nt_v8_arg[Waiting::kRecords]);
-        q.text.reset(new char[Waiting::kText]);
-      }
+      q.prepare();
       q.world = w;
     }
     q_ = &q;
@@ -762,6 +785,7 @@ void stop_broken(World *w) {
 bool call_host(World *w, const Method *m, uint32_t op, Local<Value> self, v8::ReturnValue<Value> *rv, Local<v8::Object> fresh, uint32_t iface, const nt_v8_arg *args, size_t argc, const Text &text) {
   nt_v8_rt *rt = w->rt;
   if (rt->waiting.count) nt_send_waiting(rt);
+  rt->fresh.count = 0;
   Frame f{m, w, rv, fresh, iface, false, {}, {}, 0, rt->frame};
   nt_v8_call call{rt, rt->user, w->group->page, w->id, op, {}};
   // V8 has checked the receiver of a member against its interface.
@@ -773,6 +797,8 @@ bool call_host(World *w, const Method *m, uint32_t op, Local<Value> self, v8::Re
     f.self = self;
     f.serial = ++rt->serial & 0x7fffffff;
     call.self.handle = kTemp | uint64_t(f.serial) << 32 | kSelfTemp;
+    if (Local<v8::Object> o = self.As<v8::Object>(); call.self.kind == NT_V8_OBJECT && !call.self.len && self->IsObject() && is_wrapper(o) && is_own(o))
+      if (const Identity *who = own_owner(rt->iso, o)) { call.self.kind = NT_V8_NODE; call.self.at = who->id; call.self.len = who->extra; }
   }
   rt->asked = nullptr;
   rt->loan = {};
@@ -934,6 +960,56 @@ bool called_later(const Method &m, const v8::FunctionCallbackInfo<Value> &info) 
   return true;
 }
 
+// Sets a property of an inline style the short way, see NT_V8_STYLE_PUT. The tree that the host lent stays
+// lent, since a style changes nothing in it. Answers false when the operation itself has to run.
+bool style_set(nt_v8_rt *rt, uint32_t op, Local<v8::Object> self, Local<v8::String> name, Local<Value> v) {
+  if (!is_own(self)) return false;
+  const Identity *who = own_owner(rt->iso, self);
+  if (!who) return false;
+  if (rt->waiting.count) nt_send_waiting(rt);
+  World *w = rt->worlds[static_cast<const Wrapper *>(who)->world].get();
+  constexpr int kLongest = 64;
+  if (name->Length() > kLongest) return false;
+  uint8_t text[2 * kLongest];
+  nt_v8_arg a[2] = {};
+  if (v->IsString()) {
+    Local<v8::String> s = v.As<v8::String>();
+    if (s->Length() > kLongest || !s->IsOneByte()) return false;
+    a[1].kind = NT_V8_TEXT;
+    a[1].len = uint32_t(s->Length());
+    s->WriteOneByte(rt->iso, 0, a[1].len, text);
+  } else if (v->IsNumber()) {
+    a[1].kind = NT_V8_NUMBER;
+    a[1].number = v.As<v8::Number>()->Value();
+  } else if (v->IsNull()) {
+    a[1].kind = NT_V8_TEXT;
+  } else {
+    return false;
+  }
+  for (uint32_t i = 0; i < a[1].len; i++) if (text[i] >= 0x80) return false;
+  StyleNames::Name &known = rt->style_names.at(name);
+  bool is_set = op == NT_V8_STYLE_SET;
+  if (known.string != name) {
+    known.string.Reset(rt->iso, name);
+    known.means[0] = known.means[1] = 0;
+  }
+  a[0].kind = NT_V8_TEXT;
+  a[0].at = a[1].len;
+  a[0].pad = known.means[is_set];
+  // A custom property has no number for its name, only one that says so.
+  if (a[0].pad == 0 || a[0].pad == kCustomName) {
+    if (!name->IsOneByte()) return false;
+    a[0].len = uint32_t(name->Length());
+    name->WriteOneByte(rt->iso, 0, a[0].len, text + a[0].at);
+    for (uint32_t i = 0; i < a[0].len; i++) if (text[a[0].at + i] >= 0x80) return false;
+  }
+  nt_v8_call call{rt, rt->user, w->group->page, w->id, op, {NT_V8_NODE, who->id, who->extra, 0, 0, 0}};
+  int32_t done = rt->host(&call, a, 2, text, a[0].at + a[0].len);
+  if (!done) { stop_broken(w); return true; }
+  known.means[is_set] = uint32_t(done) >> 2;
+  return (done & 3) == NT_V8_STYLE_DONE;
+}
+
 void called(const Method &m, const v8::FunctionCallbackInfo<Value> &info) {
   if (m.waits && called_later(m, info)) return;
   bool construct = m.kind == NT_V8_CONSTRUCTOR;
@@ -981,6 +1057,12 @@ void called(const Method &m, const v8::FunctionCallbackInfo<Value> &info) {
 void member_called(const v8::FunctionCallbackInfo<Value> &info) {
   auto *rt = static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0));
   called(rt->methods[info.Data().As<v8::Uint32>()->Value()], info);
+}
+
+// `setProperty` with a name and a value.
+void style_called(const v8::FunctionCallbackInfo<Value> &info) {
+  auto *rt = static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0));
+  if (info.Length() != 2 || !info[0]->IsString() || !style_set(rt, NT_V8_STYLE_SET, info.This(), info[0].As<v8::String>(), info[1])) member_called(info);
 }
 
 // Optimized code calls these instead of member_called for a call that can wait.
@@ -1065,13 +1147,15 @@ inline bool quick_node(const World *w, Local<Value> v, uint32_t *id) {
 }
 // The texts of such a call. What doesn't fit goes the ordinary way.
 struct QuickText {
-  uint32_t size = 0;
-  char at[1024];
+  static constexpr size_t kMost = 1024;
+  char *at;  // the waiting texts, with room for as many more
+  uint32_t size, end;
+  QuickText(char *all, size_t used) : at(all), size(uint32_t(used)), end(uint32_t(used + kMost)) {}
   bool add(v8::Isolate *iso, Local<Value> v, nt_v8_arg &a) {
     a.kind = NT_V8_TEXT;
     a.at = size;
     if (v->IsInt32()) {
-      auto done = std::to_chars(at + size, at + sizeof at, v.As<v8::Int32>()->Value());
+      auto done = std::to_chars(at + size, at + end, v.As<v8::Int32>()->Value());
       if (done.ec != std::errc()) return false;
       a.len = uint32_t(done.ptr - at) - size;
       size += a.len;
@@ -1079,7 +1163,7 @@ struct QuickText {
     }
     if (!v->IsString()) return false;
     Local<v8::String> s = v.As<v8::String>();
-    size_t n = size_t(s->Length()), room = sizeof at - size;
+    size_t n = size_t(s->Length()), room = end - size;
     if (n + 8 > room) return false;
     if (s->IsOneByte() && add_ascii(iso, s, n)) a.len = uint32_t(n);
     else if (n * 3 > room) return false;
@@ -1114,17 +1198,58 @@ struct QuickText {
     return !(all & 0x8080808080808080);
   }
 };
+// A name that no part of the engine knows, and that is valid as it is.
+bool is_data_name(const char *s, size_t n) {
+  if (n < 6 || memcmp(s, "data-", 5)) return false;
+  for (size_t i = 5; i < n; i++) if (!(s[i] >= 'a' && s[i] <= 'z') && !(s[i] >= '0' && s[i] <= '9') && s[i] != '-') return false;
+  return true;
+}
+// Lets a change to a node of Fresh wait. `args` are where its record goes.
+bool take_note(const Method &m, World *w, uint32_t self, nt_v8_arg *args, const QuickText &text, Waiting &q) {
+  nt_v8_rt *rt = w->rt;
+  Fresh::One *to = rt->fresh.find(w, self);
+  if (!to) return false;
+  nt_v8_arg first = args[0], second = args[1];
+  switch (m.note) {
+    case NT_V8_NOTE_ATTRIBUTE: if (!is_data_name(text.at + first.at, first.len)) return false; break;
+    case NT_V8_NOTE_TEXT:
+      if (to->filled) return false;
+      to->filled = true;
+      break;
+    case NT_V8_NOTE_APPEND: {
+      Fresh::One *child = rt->fresh.find(w, first.at);
+      // Without elements of its own the child can't be around its new parent.
+      if (!child || child == to || child->placed || child->parent) return false;
+      v8::HandleScope hs(rt->iso);
+      join(rt, wrapper_in(rt, w->nodes[self]), wrapper_in(rt, w->nodes[first.at]));
+      child->placed = to->filled = to->parent = true;
+      break;
+    }
+  }
+  nt_v8_arg &r = args[0];
+  r = {m.op | NT_V8_QUICK, self, first.at, first.len, 0, uint64_t(second.at) | uint64_t(second.len) << 32};
+  q.count++;
+  q.text_len = text.size;
+  q.world = w;
+  q.notes = true;
+  rt->loan = {};
+  return true;
+}
 bool quick_answer(const Method &m, const v8::FunctionCallbackInfo<Value> &info) {
   nt_v8_rt *rt = m.rt;
   World *w = calling_world(rt);
-  if (!w || w->id >= kNoWorld || uint32_t(info.Length()) < m.required) return false;
+  size_t argc = m.args.size();
+  if (!w || w->id >= kNoWorld || uint32_t(info.Length()) < m.required || argc > 2) return false;
   nt_v8_call call{rt, rt->user, w->group->page, w->id, m.op | NT_V8_QUICK, {}};
   // V8 has checked that the receiver is an object of ours.
   if (!quick_id(w, info.This(), &call.self.at)) return false;
-  nt_v8_arg args[2] = {};
-  QuickText text;
-  size_t argc = m.args.size();
-  if (argc > 2) return false;
+  Waiting &q = rt->waiting;
+  q.prepare();
+  if (q.count && (!q.notes || q.world != w || Waiting::kRecords - q.count < 2 || Waiting::kText - q.text_len < QuickText::kMost)) nt_send_waiting(rt);
+  nt_v8_arg *args = &q.records[q.count];
+  args[0] = args[1] = {};
+  QuickText text(q.text.get(), q.text_len);
+  bool moves = false;
   for (size_t i = 0; i < argc; i++) {
     Local<Value> v = info[int(i)];
     switch (m.args[i]) {
@@ -1133,6 +1258,7 @@ bool quick_answer(const Method &m, const v8::FunctionCallbackInfo<Value> &info) 
         break;
       case 'N':
         if (!quick_node(w, v, &args[i].at)) return false;
+        moves = true;
         break;
       case 'n':
         if (!v->IsNullOrUndefined() && !quick_node(w, v, &args[i].at)) return false;
@@ -1141,14 +1267,23 @@ bool quick_answer(const Method &m, const v8::FunctionCallbackInfo<Value> &info) 
         if (!v->IsUndefined()) return false;
     }
   }
-  if (rt->waiting.count) nt_send_waiting(rt);
+  if (m.note && take_note(m, w, call.self.at, args, text, q)) {
+    if (m.note == NT_V8_NOTE_APPEND) info.GetReturnValue().Set(info[0]);
+    return true;
+  }
+  // What a node gets below it can be one of these.
+  if (moves) rt->fresh.count = 0;
+  call.self.pad = uint32_t(q.count);
+  size_t records = q.count + argc;
+  q.count = q.text_len = 0;
+  q.notes = false;
   rt->short_world = w;
   rt->changed = 0;
   rt->loan = {};
-  bool whole = rt->host(&call, args, argc, reinterpret_cast<const uint8_t *>(text.at), text.size);
+  bool whole = rt->host(&call, q.records.get(), records, reinterpret_cast<const uint8_t *>(text.at), text.size);
   rt->short_world = nullptr;
   if (!whole) { stop_broken(w); return true; }
-  switch (rt->changed & ~uint32_t(NT_V8_MORE)) {
+  switch (rt->changed & ~uint32_t(NT_V8_MORE | NT_V8_PLAIN)) {
     case NT_V8_CHANGED: break;
     case NT_V8_CHANGED_FIRST: info.GetReturnValue().Set(info[0]); break;
     case NT_V8_MADE:
@@ -1156,7 +1291,10 @@ bool quick_answer(const Method &m, const v8::FunctionCallbackInfo<Value> &info) 
       {
         // An object whose constructor is still running is not for this node.
         Frame *outer = std::exchange(rt->frame, nullptr);
-        if (Wrapper *made = wrap_alone(w, rt->made, rt->made_iface)) info.GetReturnValue().SetNonEmpty(made->handle);
+        if (Wrapper *made = wrap_alone(w, rt->made, rt->made_iface)) {
+          info.GetReturnValue().SetNonEmpty(made->handle);
+          if (rt->changed & NT_V8_PLAIN) rt->fresh.add(w, made->id);
+        }
         rt->frame = outer;
       }
       return true;
@@ -1186,7 +1324,7 @@ inline bool answer_node(const World &w, uint32_t id, const Info &info) {
   if (!id) { info.GetReturnValue().SetNull(); return true; }
   const auto &all = w.nodes;
   if (id >= all.size() || !all[id]) return false;
-  info.GetReturnValue().SetNonEmpty(w.rt->wrappers[all[id]].handle);
+  info.GetReturnValue().SetNonEmpty(reinterpret_cast<const v8::Global<v8::Object> &>(all[id]));
   return true;
 }
 static_assert(sizeof(nt_v8_tree_node) == 32 && offsetof(nt_v8_tree_node, kind) == 28 && offsetof(nt_v8_tree_node, flags) == 30);
@@ -1399,15 +1537,53 @@ void item_called(const v8::FunctionCallbackInfo<Value> &info) {
   if (!answer_node(*t.owner, i < t.list_count ? t.list[size_t(i) * t.step] : 0, info)) member_called(info);
 }
 
-// A getter that always answers with the same object, as `style` does. The node's wrapper keeps the object,
-// so the host is asked once.
-void own_called(const v8::FunctionCallbackInfo<Value> &info) {
-  Local<v8::Object> self = info.This();
-  Local<v8::Data> own = self->GetInternalField(kOwn);
-  if (own->IsValue() && own.As<Value>()->IsObject()) return info.GetReturnValue().Set(own.As<Value>());
-  member_called(info);
-  Local<Value> made = info.GetReturnValue().Get();
-  if (made->IsObject()) self->SetInternalField(kOwn, made);
+// The host needs no objects of its own for `style` and `classList`: the node says everything, so this makes the object
+// alone, in the node's world. The two hold each other, and V8 drops them together. Empty for what is no node, or once
+// the world is closed.
+Local<v8::Object> own_object(v8::Isolate *iso, Local<v8::Object> node, Own what) {
+  const Identity *who = identity(iso, node);
+  if (!who || !who->is_node) return {};
+  nt_v8_rt *rt = static_cast<nt_v8_rt *>(iso->GetData(0));
+  World *w = rt->worlds[static_cast<const Wrapper *>(who)->world].get();
+  v8::Global<v8::Object> &made = w->own[what - 1];
+  if (made.IsEmpty()) {
+    const char *name = what == kOwnStyle ? "CSSStyleDeclaration" : "DOMTokenList";
+    uint32_t &iface = rt->own_iface[what - 1];
+    for (uint32_t i = 0; iface == UINT32_MAX; i++) if (rt->interfaces[i].name == name) iface = i;
+    Local<v8::Object> pattern = new_object(w, iface);
+    if (pattern.IsEmpty()) return {};
+    identify(rt, pattern, nullptr);
+    pattern->SetInternalField(kOwn, v8::Integer::New(iso, what));
+    if (!w->ready[iface]) return {};
+    made.Reset(iso, pattern);
+  }
+  Local<v8::Object> o = made.Get(iso)->Clone(iso);
+  o->SetInternalField(kHeld, node);
+  return o;
+}
+// `style` of a node, which is always the same object.
+Local<v8::Object> style_of(v8::Isolate *iso, Local<v8::Object> node) {
+  Local<Value> own = node->GetInternalField(kOwn).As<Value>();
+  if (own->IsObject()) return own.As<v8::Object>();
+  Local<v8::Object> o = own_object(iso, node, kOwnStyle);
+  if (!o.IsEmpty()) node->SetInternalField(kOwn, o);
+  return o;
+}
+void style_got(const v8::FunctionCallbackInfo<Value> &info) {
+  Local<v8::Object> o = style_of(info.GetIsolate(), info.This());
+  if (o.IsEmpty()) return member_called(info);
+  info.GetReturnValue().Set(o);
+}
+// `classList` of an element. The element has no field left for it, so its `style` keeps it.
+void classes_got(const v8::FunctionCallbackInfo<Value> &info) {
+  Local<v8::Object> keeper = style_of(info.GetIsolate(), info.This());
+  if (keeper.IsEmpty()) return member_called(info);
+  Local<Value> own = keeper->GetInternalField(kNext).As<Value>();
+  if (own->IsObject()) return info.GetReturnValue().Set(own);
+  Local<v8::Object> o = own_object(info.GetIsolate(), info.This(), kOwnClasses);
+  if (o.IsEmpty()) return member_called(info);
+  keeper->SetInternalField(kNext, o);
+  info.GetReturnValue().Set(o);
 }
 // `onclick = f` and the like. Frameworks set the same function again on every render, which changes
 // nothing: a node keeps its handler for as long as it is set.
@@ -1437,11 +1613,17 @@ v8::FunctionCallback near_callback(char what) {
     case '?': return attribute_called<true>;
     case 'Q': return length_called;
     case '#': return item_called;
-    case 'O': return own_called;
     case 'H': return handler_called;
     case 'q': return quick_called;
   }
   return nullptr;
+}
+
+v8::FunctionCallback callback_of(const Method &m) {
+  if (m.op == NT_V8_STYLE && m.kind == NT_V8_GETTER) return style_got;
+  if (m.op == NT_V8_CLASS_LIST && m.kind == NT_V8_GETTER) return classes_got;
+  if (m.op == NT_V8_SET_PROPERTY && m.kind == NT_V8_METHOD) return style_called;
+  return m.near ? near_callback(m.near) : member_called;
 }
 
 void interface_called(const v8::FunctionCallbackInfo<Value> &info) {
@@ -1516,7 +1698,7 @@ void put_back(Local<v8::Context> cx, Local<v8::Object> holder, Local<v8::String>
   else define(v8::PropertyDescriptor(part("value"), part("writable")->IsTrue()));
 }
 Local<v8::FunctionTemplate> member_function(nt_v8_rt *rt, const Method &m) {
-  return v8::FunctionTemplate::New(rt->iso, m.near ? near_callback(m.near) : member_called, v8::Integer::NewFromUnsigned(rt->iso, m.at),
+  return v8::FunctionTemplate::New(rt->iso, callback_of(m), v8::Integer::NewFromUnsigned(rt->iso, m.at),
                                    v8::Signature::New(rt->iso, template_of(rt, m.iface)), int(m.required), v8::ConstructorBehavior::kThrow);
 }
 // Defines what the table says about a name of an interface, apart from late members.
@@ -1688,7 +1870,7 @@ void index_list(const v8::PropertyCallbackInfo<Value> &info) {
       if (i >= t.list_count) break;
       uint32_t id = t.list[size_t(i) * t.step];
       const auto &nodes = t.owner->nodes;
-      if (id && id < nodes.size() && nodes[id]) v = rt->wrappers[nodes[id]].handle.Get(iso);
+      if (id && id < nodes.size() && nodes[id]) v = reinterpret_cast<const v8::Global<v8::Object> &>(nodes[id]).Get(iso);
       if (all.empty()) all.reserve(t.list_count);
     }
     if (v.IsEmpty() && !self->Get(cx, i).ToLocal(&v)) return;
@@ -1708,6 +1890,11 @@ v8::Intercepted name_get(Local<v8::Name> name, const v8::PropertyCallbackInfo<Va
   return ask(w, *m, info, &a, 1, text) ? v8::Intercepted::kYes : v8::Intercepted::kNo;
 }
 v8::Intercepted name_set(Local<v8::Name> name, Local<Value> v, const v8::PropertyCallbackInfo<v8::Boolean> &info) {
+  auto *rt = static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0));
+  if (info.Data().As<v8::Uint32>()->Value() == rt->own_iface[kOwnStyle - 1] && style_set(rt, NT_V8_STYLE_PUT, info.Holder(), name.As<v8::String>(), v)) {
+    info.GetReturnValue().Set(true);
+    return v8::Intercepted::kYes;
+  }
   Local<v8::Context> cx = info.GetIsolate()->GetCurrentContext();
   World *w = world_of(info);
   Method *m = trap_of(w, info.Data(), NT_V8_NAMED_SET);
@@ -2353,7 +2540,7 @@ struct PacketWriter final : v8::ValueSerializer::Delegate {
       return v8::Just(true);
     }
     const Identity *who = is_wrapper(o) ? identity(iso, o) : nullptr;
-    std::string name = who ? rt->interfaces[who->iface].name : "Object";
+    std::string name = who ? rt->interfaces[who->iface].name : is_wrapper(o) && is_own(o) ? rt->interfaces[own_iface(rt, o)].name : "Object";
     if (!o->InternalFieldCount()) {
       std::unique_ptr<nt_v8_packet> about = describe(rt, w, o);
       if (!about) return v8::Nothing<bool>();
@@ -2624,7 +2811,7 @@ Local<v8::FunctionTemplate> member_template(nt_v8_rt *rt, Method &m, Local<v8::F
   if (m.waits) m.fast = fast_forms(m);
   Local<v8::Integer> self = v8::Integer::NewFromUnsigned(iso, m.at);
   if (is_window && m.kind == NT_V8_GETTER && is_constant(m.name)) return v8::FunctionTemplate::NewWithCache(iso, member_called, constant_key(iso, m.name), self, receiver);
-  return local<v8::FunctionTemplate>(v8__FunctionTemplate__New(iso, m.near ? near_callback(m.near) : member_called, raw(self), raw(receiver), int(m.required),
+  return local<v8::FunctionTemplate>(v8__FunctionTemplate__New(iso, callback_of(m), raw(self), raw(receiver), int(m.required),
                                                                v8::ConstructorBehavior::kThrow, v8::SideEffectType::kHasSideEffect, m.near == 'T' ? &type_call : m.fast.data(), m.near == 'T' ? 1 : m.fast.size()));
 }
 // See nt_v8_show_touch.
@@ -2724,7 +2911,7 @@ Local<v8::FunctionTemplate> template_of(nt_v8_rt *rt, size_t iface) {
     }
     Local<v8::FunctionTemplate> f = member_template(rt, *m, t, is_window);
     // Scripts can't replace what tells where a page is.
-    bool is_fixed = is_location || (m->name == "location" && !is_window);
+    bool is_fixed = is_location || (tells_place(*m) && k.name == "Document");
     if (m->kind == NT_V8_METHOD) {
       if (is_fixed) t->InstanceTemplate()->Set(key, f, static_cast<v8::PropertyAttribute>(v8::ReadOnly | v8::DontDelete)); else holder->Set(key, f);
       continue;
@@ -2751,7 +2938,7 @@ Local<v8::FunctionTemplate> template_of(nt_v8_rt *rt, size_t iface) {
     for (const Method *m : rt->interfaces[size_t(at)].members) {
       if (m->name != "isTrusted" || m->kind != NT_V8_GETTER) continue;
       if (rt->trusted.IsEmpty()) {
-        Local<v8::FunctionTemplate> get = v8::FunctionTemplate::New(iso, m->near ? near_callback(m->near) : member_called, v8::Integer::NewFromUnsigned(iso, m->at),
+        Local<v8::FunctionTemplate> get = v8::FunctionTemplate::New(iso, callback_of(*m), v8::Integer::NewFromUnsigned(iso, m->at),
                                                                     v8::Signature::New(iso, at == int(iface) ? t : template_of(rt, size_t(at))), 0, v8::ConstructorBehavior::kThrow);
         get->SetClassName(literal(iso, "get isTrusted"));
         rt->trusted.Reset(iso, get);
@@ -2893,7 +3080,7 @@ const intptr_t *references() {
     add(replace_called), add(frame_set), add(frame_query), add(frame_delete), add(frame_list), add(frame_define);
     add(window_name_set), add(window_name_delete), add(window_name_define), add(window_name_describe);
     add(window_number_get), add(window_number_set), add(window_number_delete), add(window_number_define), add(window_number_describe);
-    add(may_reach), add(foreign_list), add(foreign_frames);
+    add(style_got), add(classes_got), add(style_called), add(may_reach), add(foreign_list), add(foreign_frames);
     add(foreign_get<Local<v8::Name>>), add(foreign_set<Local<v8::Name>>), add(foreign_query<Local<v8::Name>>), add(foreign_describe<Local<v8::Name>>);
     add(foreign_get<uint32_t>), add(foreign_set<uint32_t>), add(foreign_query<uint32_t>), add(foreign_describe<uint32_t>);
     for (char c = '!'; c <= 'z'; c++)
@@ -2981,6 +3168,7 @@ void nt_send_waiting(nt_v8_rt *rt) {
   size_t n = q.count, text_len = q.text_len;
   // The host runs no script now, so nothing is added while it reads.
   q.count = q.text_len = 0;
+  q.notes = false;
   nt_v8_call call{rt, rt->user, q.world->group->page, q.world->id, NT_V8_WAITING, {}};
   Frame *outer = rt->frame;
   rt->frame = nullptr;  // nobody waits for an answer
@@ -3041,8 +3229,8 @@ static size_t heap_size(nt_v8_rt *rt) {
   return h.used_heap_size() + h.external_memory();
 }
 
-// Shorter scripts compile fast enough, and all sources together stay below the second number.
-static constexpr int kLongScript = 16 << 10, kKnownScripts = 16 << 20;
+// All sources together stay below the first number, or below the second while they are recorded.
+static constexpr int kLongScript = NT_V8_LONG_SCRIPT, kKnownScripts = 16 << 20, kRecordedScripts = 256 << 20;
 
 static Known *find_known(nt_v8_rt *rt, Local<v8::String> source, std::string_view url, uint32_t line, bool module) {
   if (source->Length() < kLongScript) return nullptr;
@@ -3059,9 +3247,9 @@ static void know(nt_v8_rt *rt, Local<v8::String> source, std::string_view url, u
   if (source->Length() < kLongScript) return;
   rt->known.push_back({v8::Global<v8::String>(rt->iso, source), std::string(url), line, v8::Global<v8::UnboundScript>(rt->iso, script),
                        v8::Global<v8::UnboundModuleScript>(rt->iso, module), nullptr});
-  int all = 0;
+  int all = 0, most = nt_recording() ? kRecordedScripts : kKnownScripts;
   size_t first = rt->known.size();
-  while (first && (all += rt->known[first - 1].source.Get(rt->iso)->Length()) <= kKnownScripts) first--;
+  while (first && (all += rt->known[first - 1].source.Get(rt->iso)->Length()) <= most) first--;
   rt->known.erase(rt->known.begin(), rt->known.begin() + first);
 }
 
@@ -3358,7 +3546,7 @@ void nt_v8_interface_worker(nt_v8_rt *rt, uint32_t iface) {
 }
 int32_t nt_v8_member(nt_v8_rt *rt, uint32_t iface, uint32_t kind, uint32_t op, const uint8_t *name, size_t len, const uint8_t *args, size_t args_len, double constant) {
   if (!rt->worlds.empty() || iface >= rt->interfaces.size() || kind > NT_V8_LATE) return -1;
-  Method m{rt, uint32_t(rt->methods.size()), kind, op, iface, std::string(reinterpret_cast<const char *>(name), len), {}, 0, false, constant, false, 0, {}, 0, false, false};
+  Method m{rt, uint32_t(rt->methods.size()), kind, op, iface, std::string(reinterpret_cast<const char *>(name), len), {}, 0, false, constant, false, 0, {}, 0, false, 0, false};
   if (kind == NT_V8_LATE) {
     if (!(constant >= 0 && constant < 64)) return -1;
     std::string_view how(reinterpret_cast<const char *>(args), args_len);
@@ -3407,8 +3595,9 @@ int32_t nt_v8_member(nt_v8_rt *rt, uint32_t iface, uint32_t kind, uint32_t op, c
   else k.members.push_back(kept);
   return 0;
 }
-void nt_v8_quicken(nt_v8_rt *rt) {
+void nt_v8_quicken(nt_v8_rt *rt, uint32_t note) {
   Method &m = rt->methods.back();
+  m.note = note;
   if (!m.near && (m.kind == NT_V8_METHOD || m.kind == NT_V8_SETTER)) m.near = 'q';
 }
 
@@ -3428,10 +3617,10 @@ static bool collect_worlds(nt_v8_rt *rt, size_t most) {
   return true;
 }
 // `sure`: a script will need the next world, as far as the caller knows.
-int32_t nt_v8_prepare(nt_v8_rt *rt, int32_t sure) {
+int32_t nt_v8_prepare(nt_v8_rt *rt, int32_t sure, int32_t has_time) {
   if (rt->recorder) return 0;
   Enter e(rt);
-  if (!rt->spare.IsEmpty()) return collect_worlds(rt, litter_limit());
+  if (!rt->spare.IsEmpty()) return has_time && collect_worlds(rt, litter_limit());
   for (auto &[id, g] : rt->groups)
     for (World *w : g->worlds) sure |= w->context.IsEmpty();
   if (!sure) return 0;
@@ -3573,9 +3762,9 @@ static void close_world(nt_v8_rt *rt, uint32_t id) {
   }
   // Scripts of another world may still hold functions of this one. They then find no host.
   w->context.Get(rt->iso)->SetAlignedPointerInEmbedderData(kWorldSlot, nullptr, kTag);
-  for (uint32_t &at : w->nodes) {
-    if (!at) continue;
-    Wrapper *n = &rt->wrappers[std::exchange(at, 0)];
+  for (auto &slot : w->nodes) {
+    if (!slot) continue;
+    Wrapper *n = wrapper_in(rt, std::exchange(slot, nullptr));
     w->group->dead_nodes.push_back({n->id, n->extra});
     disown(rt, n);
   }
@@ -3633,7 +3822,7 @@ void nt_v8_snapshot(nt_v8_rt *rt, uint32_t id, nt_v8_text *o) {
   World *w = nt_world(rt, id);
   v8::SnapshotCreator *recorder = rt->recorder;
   if (!recorder || !rt->iso) nt_die("nothing was recorded");
-  for (uint32_t n : w->nodes)
+  for (auto *n : w->nodes)
     if (n) nt_die("a node can't go into a snapshot");
   if (!w->objects.empty()) nt_die("an object can't go into a snapshot");
   nt_inspector_free(rt);
@@ -3643,11 +3832,29 @@ void nt_v8_snapshot(nt_v8_rt *rt, uint32_t id, nt_v8_text *o) {
     v8::HandleScope hs(rt->iso);
     Local<v8::Context> cx = w->context.Get(rt->iso);
     Local<v8::Object> g = cx->Global();
-    // Every page that runs a script has a document, so its prototypes come along. Those of elements would
-    // make each copy larger, also for pages that have no use for them.
+    // What nearly every page with a script comes to use: its document, elements and their styles, and the event of
+    // a click, each with its parents. Any more would make every page's copy larger. V8 keeps the methods of a new
+    // class in a hash table, until the first use of one sorts them into the layout of a class. That use is here.
+    static constexpr std::string_view usual[] = {"HTMLDocument", "HTMLDivElement", "PointerEvent", "CSSStyleDeclaration"};
+    v8::Context::Scope in_context(cx);
     for (size_t i = 0; i < rt->interfaces.size(); i++) {
+      if (std::ranges::find(usual, std::string_view(rt->interfaces[i].name)) == std::end(usual)) continue;
       Local<v8::Function> made;
-      if (rt->interfaces[i].name == "HTMLDocument" && !template_of(rt, i)->GetFunction(cx).ToLocal(&made)) nt_die("no prototypes for the document");
+      Local<Value> prototype, none;
+      if (!template_of(rt, i)->GetFunction(cx).ToLocal(&made) || !made->Get(cx, literal(rt->iso, "prototype")).ToLocal(&prototype)) nt_die("no prototypes for the snapshot");
+      Local<v8::String> source = literal(rt->iso, "(p => { Object.create(p).none = 1 })");
+      if (!v8::Script::Compile(cx, source).ToLocalChecked()->Run(cx).ToLocal(&none) || !none.As<v8::Function>()->Call(cx, cx->Global(), 1, &prototype).ToLocal(&none)) nt_die("a prototype can't be used");
+      // V8 copies the first object of a template for all others. An event has an accessor of its own, `isTrusted`.
+      Local<v8::Object> first;
+      if (rt->interfaces[i].name != "HTMLDocument" && !template_of(rt, i)->InstanceTemplate()->NewInstance(cx).ToLocal(&first)) nt_die("no first object for the snapshot");
+    }
+    // V8 lays a prototype out for quick reads at the first read that goes through a cache, which a function
+    // has once it ran often. The copies keep that layout.
+    {
+      v8::Context::Scope scope(cx);
+      Local<v8::Script> reads;
+      const char *text = "((d, read) => { for (let i = 0; i < 1000; i++) read(d); })(Object.create(HTMLDocument.prototype), d => d.toString)";
+      if (!v8::Script::Compile(cx, literal(rt->iso, text)).ToLocal(&reads) || reads->Run(cx).IsEmpty()) nt_die("no reads through the prototypes");
     }
     if (is_wrapper(g)) identify(rt, g, nullptr);
     Local<Value> inner = g->GetPrototype();
@@ -3692,7 +3899,7 @@ void nt_v8_snapshot(nt_v8_rt *rt, uint32_t id, nt_v8_text *o) {
 
 // ---- code
 
-nt_v8_val nt_v8_run(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len, uint32_t line) {
+nt_v8_val nt_v8_run(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len, uint32_t line, const uint8_t *code, size_t code_len) {
   NT_TRY(rt, world);
   Local<Value> r;
   // The engine's own scripts run in every world, so they are compiled once.
@@ -3708,7 +3915,9 @@ nt_v8_val nt_v8_run(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size_t 
   if (Known *k = own ? nullptr : find_known(rt, s, from, line, false)) {
     script = k->script.Get(iso)->BindToCurrentContext();
   } else {
-    if (!v8::Script::Compile(cx, s, &origin).ToLocal(&script)) return caught(rt, cx, tc);
+    v8::ScriptCompiler::Source src(s, origin, nt_saved_code(code, code_len));
+    if (!v8::ScriptCompiler::Compile(cx, &src, code_len ? v8::ScriptCompiler::kConsumeCodeCache : nt_recording() ? v8::ScriptCompiler::kProduceCompileHints : v8::ScriptCompiler::kNoCompileOptions).ToLocal(&script)) return caught(rt, cx, tc);
+    nt_count_code(src.GetCachedData());
     if (!own) know(rt, s, from, line, script->GetUnboundScript(), {});
   }
   if (!script->Run(cx).ToLocal(&r)) return caught(rt, cx, tc);
@@ -3817,21 +4026,25 @@ int32_t nt_v8_get(nt_v8_rt *rt, uint32_t world, nt_v8_val object, const uint8_t 
 
 // ---- modules
 
-nt_v8_val nt_v8_module(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len) {
+nt_v8_val nt_v8_module(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len, const uint8_t *saved, size_t saved_len) {
   NT_TRY(rt, world);
   Local<v8::String> s, n;
   if (!nt_str(iso, source, len).ToLocal(&s) || !nt_str(iso, url, url_len).ToLocal(&n)) { fail_with(rt, "RangeError: the module is too large"); return 0; }
   v8::ScriptOrigin origin(n, 0, 0, false, -1, {}, false, false, true);
   std::string_view from(reinterpret_cast<const char *>(url), url_len);
   v8::ScriptCompiler::CachedData *code = nullptr;  // V8 deletes it
-  if (Known *k = find_known(rt, s, from, 0, true)) {
+  // A copy from its code would keep to itself which functions ran.
+  if (Known *k = nt_recording() ? nullptr : find_known(rt, s, from, 0, true)) {
     if (!k->code) k->code.reset(v8::ScriptCompiler::CreateCodeCache(k->module.Get(iso)));
     if (k->code) code = new v8::ScriptCompiler::CachedData(k->code->data, k->code->length);
   }
+  bool is_known = code;
+  if (!code) code = nt_saved_code(saved, saved_len);
   v8::ScriptCompiler::Source src(s, origin, code);
   Local<v8::Module> m;
-  if (!v8::ScriptCompiler::CompileModule(iso, &src, code ? v8::ScriptCompiler::kConsumeCodeCache : v8::ScriptCompiler::kNoCompileOptions).ToLocal(&m)) return caught(rt, cx, tc);
-  if (!code) know(rt, s, from, 0, {}, m->GetUnboundModuleScript());
+  if (!v8::ScriptCompiler::CompileModule(iso, &src, code ? v8::ScriptCompiler::kConsumeCodeCache : nt_recording() ? v8::ScriptCompiler::kProduceCompileHints : v8::ScriptCompiler::kNoCompileOptions).ToLocal(&m)) return caught(rt, cx, tc);
+  if (!is_known) nt_count_code(code);
+  if (!is_known) know(rt, s, from, 0, {}, m->GetUnboundModuleScript());
   rt->modules.emplace(m->GetIdentityHash(), Module{v8::Global<v8::Module>(iso, m), world, std::string(reinterpret_cast<const char *>(url), url_len), {}, {}});
   return make(rt, m);
 }
@@ -4139,7 +4352,9 @@ static Group *calling_group(nt_v8_rt *rt) {
 void nt_v8_tree_joined(nt_v8_rt *rt, int64_t group, nt_v8_node top, nt_v8_node root, uint32_t root_iface) {
   Group *g = group < 0 ? calling_group(rt) : group_at(rt, uint32_t(group));
   if (!g) return;
-  Enter e(rt);
+  // A change in short form comes from inside of V8, and what it had lent is taken back already.
+  std::optional<Enter> e;
+  if (!rt->short_world) e.emplace(rt);
   for (World *w : g->worlds) {
     v8::HandleScope hs(rt->iso);
     Wrapper *moved = wrapper_at(w, top);
@@ -4212,7 +4427,7 @@ nt_v8_val nt_v8_keep_on(nt_v8_rt *rt, nt_v8_val owner, nt_v8_val v) {
   rt->slots[at].root = false;
   rt->slots[at].value.SetWeak();
   Local<v8::Map> held;
-  if (is_wrapper(o)) {
+  if (is_wrapper(o) && !is_own(o)) {
     World *w = world_of(cx);
     if (w && o == cx->Global()) {
       held = w->held.Get(iso);

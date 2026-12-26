@@ -101,7 +101,7 @@ priv fn answer_unshown(p: nt.page.Page, c: Call) -> bool needs { Js } {
     if c.op & SETS != 0 || !p.doc.has_documents() || this_document(p, c) == nt.dom.ROOT { return false }
     match c.op {
         DEFAULT_VIEW => Js.ret_null()
-        READY_STATE => Js.ret_text("complete")
+        READY_STATE => Js.ret_text(ready_name(p.ready_of(this_document(p, c))))
         VISIBILITY_STATE => Js.ret_text("hidden")
         HIDDEN => Js.ret_bool(true)
         REFERRER => Js.ret_text("")
@@ -111,21 +111,64 @@ priv fn answer_unshown(p: nt.page.Page, c: Call) -> bool needs { Js } {
 }
 
 /// Whether a call for the page's document came to one that no window shows, and the answer it then gets.
-priv fn is_unshown_call(c: Call) -> bool needs { Js } {
+priv fn is_unshown_call(c: Call, args: [Arg], text: view str) -> bool needs { Js } {
     if c.this.kind != NODE || c.this.at == nt.dom.ROOT.raw { return false }
     match c.op {
         LOCATION_GET => Js.ret_null()
         COOKIE => Js.ret_text("")
         CURRENT_SCRIPT | GET_SELECTION => Js.ret_null()
-        DOCUMENT_WRITE | DOCUMENT_WRITELN | DOCUMENT_OPEN | DOCUMENT_CLOSE => {
-            let is_xml = c.host.page.with({ mut p => p.doc.is_xml(arg_node(p, c.this)) }) ?? true
-            if is_xml { Js.throw_dom("InvalidStateError", "Only HTML documents support this method.") }
-            else if c.op == DOCUMENT_OPEN { Js.ret_value(Value { raw: c.this.handle }) } else { Js.ret_undefined() }
-        }
+        DOCUMENT_WRITE | DOCUMENT_WRITELN | DOCUMENT_OPEN | DOCUMENT_CLOSE => write_unshown(c, args, text)
         _ if c.op & ~SETS is LOCATION_GET | COOKIE => Js.ret_undefined()
         _ => { return false }
     }
     true
+}
+
+/// `document.write` and its relatives, for a document that no window shows. After Blink's Document::open,
+/// write and close.
+priv fn write_unshown(c: Call, args: [Arg], text: view str) needs { Js } {
+    let h = c.host
+    let node = c.this.node_ref()
+    let is_xml = h.page.with({ mut p => p.doc.is_xml(arg_node(p, c.this)) }) ?? true
+    if is_xml {
+        let name = match c.op { DOCUMENT_OPEN => "open", DOCUMENT_CLOSE => "close", _ => "write" }
+        return Js.throw_dom("InvalidStateError", "Only HTML documents support $name().")
+    }
+    if c.op == DOCUMENT_CLOSE {
+        let is_ended = h.page.with({ mut p => p.end_document(arg_node(p, c.this)) }) ?? false
+        if is_ended {
+            let _ = fire(h, .Node { node }, EVENT, nt.base.names.READYSTATECHANGE, Init {})
+            let _ = fire(h, .Node { node }, EVENT, nt.base.names.DOMCONTENT_LOADED, Init { bubbles: true })
+            // A listener may have opened it again.
+            let is_over = h.page.with() { mut p =>
+                let is_over = p.doc.resolve(node) is .Some(n) && p.ready_of(n) == .Interactive
+                if is_over { p.forget_written(arg_node(p, c.this)) }
+                is_over
+            }
+            if is_over == .Some(true) { let _ = fire(h, .Node { node }, EVENT, nt.base.names.READYSTATECHANGE, Init {}) }
+        }
+        return Js.ret_undefined()
+    }
+    let is_open = h.page.with({ mut p => p.ready_of(arg_node(p, c.this)) == .Loading }) ?? false
+    if c.op == DOCUMENT_OPEN || !is_open {
+        let heard = h.page.with() { mut p =>
+            let top = arg_node(p, c.this)
+            h.realm({ mut r => r.events.take_document(p.doc, top) })
+        }
+        if heard is .Some(.Some(all)) { for v in all { Js.drop_value(v) } }
+        let _ = h.page.with() { mut p =>
+            let top = arg_node(p, c.this)
+            remove_children(mut p, c, top)
+            p.settle()
+            p.open_document(top)
+        }
+    }
+    if c.op == DOCUMENT_OPEN { return Js.ret_value(Value { raw: c.this.handle }) }
+    let all = ""
+    for i in 0..args.len() { all.push(arg_text(args, i, text)) }
+    if c.op == DOCUMENT_WRITELN { all.push("\n") }
+    let _ = h.page.with({ mut p => p.write_document(arg_node(p, c.this), all) })
+    Js.ret_undefined()
 }
 
 // Making documents
@@ -324,6 +367,7 @@ priv fn move_before(mut p: nt.page.Page, parent: nt.base.NodeId, n: nt.base.Node
     // The focus and the pointer stay on what they are on, which any other move takes from them.
     p.settle()
     let (hover, active, focus, shows) = (p.states.hover, p.states.active, p.states.focus, p.states.focus_visible)
+    p.styles.keep_moved(n)
     place(mut p, parent, n, before)
     p.settle()
     if (p.states.hover, p.states.active, p.states.focus) == (hover, active, focus) { return }

@@ -1,0 +1,426 @@
+/// Highlighted text: `::selection`, `::highlight()`, `::target-text` and the like. After Blink's
+/// HighlightPainter, HighlightOverlay and HighlightStyleUtils, and TextPainter::PaintSelectedText.
+namespace nt.paint
+
+/// A stretch of one text that a highlight covers.
+@derive(Copy, Eq, Show)
+pub struct Mark {
+    /// The text, a `br`, an image, or the text field whose value it is about.
+    pub node: nt.base.NodeId
+    /// Row in [[Highlights.kinds]].
+    pub layer: u32
+    /// Bytes of the text. An image or a `br` is marked from 0 to the largest number.
+    pub from: u32
+    pub to: u32
+    /// A selection that goes on in what follows the text.
+    pub goes_on: bool
+    pub light: nt.style.Light
+    /// How far a selected line shows beyond its text.
+    pub space: f32
+}
+
+/// All that is highlighted on the page.
+pub struct Highlights {
+    /// By node, then from the lowest layer up, then by place. Those of one layer don't overlap.
+    pub spans: Vec<Mark>
+    pub kinds: Vec<nt.css.Pseudo>
+}
+
+pub fn Highlights.none() -> Highlights { Highlights { spans: [], kinds: [] } }
+
+/// Puts them in the order that painting needs.
+pub fn Highlights.sort(mut m: Highlights) {
+    m.spans.sort_by({ (a: Mark, b: Mark) -> Ordering =>
+        if a.node != b.node { a.node.raw.cmp(b.node.raw) } else if a.layer != b.layer { a.layer.cmp(b.layer) } else { a.from.cmp(b.from) }
+    })
+}
+
+/// What is marked in the node of a fragment. Generated text can't be.
+fn Highlights.on(m: Highlights, f: nt.layout.Fragment) -> [Mark] {
+    if m.spans.is_empty() || f.node.is_none() || !(f.pseudo is .None | .Value | .FirstLetter) || f.edges & nt.layout.ELLIPSIS != 0 { return m.spans.view_of()[0..0] }
+    let (lo, hi) = (0u64, m.spans.len())
+    while lo < hi {
+        let middle = (lo + hi) / 2
+        if m.spans[middle].node.raw < f.node.raw { lo = middle + 1 } else { hi = middle }
+    }
+    let end = lo
+    while end < m.spans.len() && m.spans[end].node == f.node { end += 1 }
+    m.spans.view_of()[lo..end]
+}
+
+/// The colors of the text where one layer is on top.
+@derive(Copy, Eq)
+priv struct Tint { text: nt.base.Color, lines: nt.base.Color, ground: nt.base.Color }
+
+/// kFragmentTextBackgroundColorARGB.
+priv const TARGET_GROUND: nt.base.Color = nt.base.Color { rgba: 0xe9d2_fdff }
+priv const NO_GROUND: nt.base.Color = nt.base.Color { rgba: 0 }
+/// LayoutTheme::PlatformTextSearchHighlightColor.
+priv const FOUND_GROUND: nt.base.Color = nt.base.Color { rgba: 0xffff_00ff }
+
+/// HighlightStyleUtils::HighlightPaintingStyle. `below` is the color of the layer under it, which `currentcolor` means.
+priv fn tint_of(styles: nt.style.Styles, id: nt.base.StyleId, kind: nt.css.Pseudo, light: nt.style.Light, below: nt.base.Color) -> Tint {
+    let dark = styles.text_of(id).dark
+    let text = below
+    let ground = NO_GROUND
+    if !light.paired {
+        if kind == .Selection {
+            text = nt.css.word_color(nt.css.kw.HIGHLIGHTTEXT, dark) ?? below
+            ground = nt.css.word_color(nt.css.kw.HIGHLIGHT, dark) ?? NO_GROUND
+        }
+        if kind is .TargetText | .SearchText {
+            text = nt.base.BLACK
+            ground = if kind == .TargetText { TARGET_GROUND } else { FOUND_GROUND }
+        }
+    }
+    let lines = text
+    if light.style is .Some(own) {
+        if light.paired {
+            if light.colored { text = styles.text_of(own).color }
+            ground = match styles.paint_of(own).background { .Rgba(c) => c, .CurrentColor => text }
+        }
+        lines = match styles.paint_of(own).decoration.color { .Rgba(c) => c, .CurrentColor => text }
+    }
+    Tint { text, lines, ground }
+}
+
+/// The glyphs of some neighboring characters that can't be told apart, and where they are.
+@derive(Copy)
+priv struct Cluster { at: u32, first: u32, end: u32, left: f32, right: f32 }
+
+/// The clusters of a piece in the order of its text.
+priv fn clusters_of(tree: nt.layout.Tree, w: Words) -> Vec<Cluster> {
+    let out: Vec<Cluster> = []
+    let pen = w.x
+    for i in w.first..w.first + w.count {
+        let g = tree.glyphs[i.to_u64()]
+        let right = pen + g.advance
+        let last = out.len()
+        if last > 0 && out[last - 1].at == g.cluster {
+            out[last - 1].end = i + 1
+            out[last - 1].right = right
+        } else { out.push(Cluster { at: g.cluster, first: i, end: i + 1, left: pen, right }) }
+        pen = right
+    }
+    if w.run.rtl { out.reverse() }
+    out
+}
+
+/// The cluster that the byte is in.
+priv fn cluster_at(all: [Cluster], byte: u32) -> u64 {
+    let (lo, hi) = (0u64, all.len())
+    while lo + 1 < hi {
+        let middle = (lo + hi) / 2
+        if all[middle].at <= byte { lo = middle } else { hi = middle }
+    }
+    lo
+}
+
+/// A piece of text between two edges of highlights.
+@derive(Copy)
+priv struct Part { from: u32, to: u32, left: f32, right: f32 }
+
+/// What it takes to find a place in the piece. `from..to` are its bytes.
+priv struct Ruler { all: Vec<Cluster>, from: u32, to: u32, left: f32, right: f32, rtl: bool }
+
+/// ShapeResult::CaretPositionForOffset: in a ligature, the letters share its width.
+priv fn Ruler.x(r: Ruler, byte: u32) -> f32 {
+    if byte <= r.from { return if r.rtl { r.right } else { r.left } }
+    if byte >= r.to || r.all.is_empty() { return if r.rtl { r.left } else { r.right } }
+    let k = cluster_at(r.all, byte)
+    let c = r.all[k]
+    let next = if k + 1 < r.all.len() { r.all[k + 1].at } else { r.to }
+    let done = if byte > c.at && next > c.at { (byte - c.at).to_f32() / (next - c.at).to_f32() } else { 0.0 }
+    if r.rtl { c.right - done * (c.right - c.left) } else { c.left + done * (c.right - c.left) }
+}
+
+/// Both edges round outward to layout units.
+priv fn Ruler.part(r: Ruler, from: u32, to: u32) -> Part {
+    let (a, b) = (r.x(from), r.x(to))
+    Part { from, to, left: (minf(a, b) * 64.0).floor() / 64.0, right: (maxf(a, b) * 64.0).ceil() / 64.0 }
+}
+
+/// The glyphs of a part with their stroke, or only their shadow. Those of a ligature that goes beyond it are cut.
+priv fn put_marked_part(mut l: List, tree: nt.layout.Tree, w: Words, r: Ruler, part: Part, look: TextLook, color: nt.base.Color, shadow: Option<Shadow>) {
+    if w.waits || part.from >= part.to || r.all.is_empty() || shadow is .None && look.stroke is .None && alpha(color) == 0 { return }
+    let a = cluster_at(r.all, part.from)
+    let b = cluster_at(r.all, part.to - 1)
+    let cuts = r.all[a].at < part.from && part.from > r.from || b + 1 < r.all.len() && r.all[b + 1].at > part.to
+    let (first, last) = if r.rtl { (r.all[b], r.all[a]) } else { (r.all[a], r.all[b]) }
+    if cuts {
+        l.save()
+        l.clip_rect(RectF { x: part.left, y: -FAR, w: part.right - part.left, h: 2.0 * FAR }, 0)
+    }
+    let some = Words { x: first.left, first: first.first, count: last.end - first.first, ..w }
+    if shadow is .None && look.stroke_first && look.stroke is .Some(c) { put_stroked(mut l, tree, some, c, look.pen) }
+    put_run(mut l, tree, some, color, shadow)
+    if shadow is .None && !look.stroke_first && look.stroke is .Some(c) { put_stroked(mut l, tree, some, c, look.pen) }
+    if cuts { l.restore() }
+}
+
+/// The background of a selected stretch: as high as the line, and beyond its end if the selection goes on in
+/// the next. InlineCursor::CurrentLocalSelectionRectForText.
+priv fn selected_rect(styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, i: u64, part: Part, mark: Mark, end: u32, rtl: bool) -> nt.base.Rect {
+    let at = p.places[i]
+    let (top, bottom) = (at.y, at.y.add(tree.fragments[i].rect.h))
+    let (left, right) = (part.left, part.right)
+    let k = i
+    while k != 0 && tree.fragments[k].kind is .Text | .Inline | .Image { k = tree.fragments[k].parent.raw.to_u64() }
+    if tree.fragments[k].kind == .Line {
+        top = top.min(p.places[k].y)
+        bottom = bottom.max(p.places[k].y.add(tree.fragments[k].rect.h))
+        let block = tree.fragments[tree.fragments[k].parent.raw.to_u64()].style
+        let cuts_text = styles.rare_of(block).get(nt.css.prop.TEXT_OVERFLOW) is .Some(v) && !v.is_kw(nt.css.kw.CLIP) && styles.box_of(block).overflow_x != .Visible
+        if part.to == end && (mark.goes_on || mark.to > end) && !cuts_text && styles.text_of(block).rtl == rtl && ends_line(tree, k, i, rtl) {
+            if rtl { left -= mark.space } else { right += mark.space }
+        }
+    }
+    let x = nt.base.Lu.from_f64(left.to_f64())
+    nt.base.Rect { x, y: top, w: nt.base.Lu.from_f64(right.to_f64()).sub(x), h: bottom.sub(top) }
+}
+
+/// Whether fragment `i` is at the end of the line.
+priv fn ends_line(tree: nt.layout.Tree, line: u64, i: u64, rtl: bool) -> bool {
+    let k = line
+    while tree.fragments[k].child_count != 0 && tree.fragments[k].kind is .Line | .Inline {
+        k = (if rtl { tree.fragments[k].first_child } else { tree.fragments[k].first_child + tree.fragments[k].child_count - 1 }).to_u64()
+    }
+    k == i
+}
+
+/// The answer is what was filled.
+priv fn fill_mark(mut l: List, r: nt.base.Rect, color: nt.base.Color) -> RectF {
+    if alpha(color) == 0 { return NO_RECT }
+    let at = RectF.from_px(r.pixel_snapped())
+    l.fill_rect(at, color)
+    at
+}
+
+/// A selected `br` shows as a space. The answer is where that is.
+priv fn paint_marked_break(mut l: List, styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, i: u64, marks: [Mark]) -> RectF {
+    let reach = NO_RECT
+    let id = tree.fragments[i].style
+    let x = p.places[i].x.to_f64().to_f32()
+    for m in marks {
+        if p.lights.kinds[m.layer.to_u64()] != .Selection || !m.goes_on { continue }
+        let part = Part { from: 0, to: 0, left: x, right: x }
+        let r = selected_rect(styles, tree, p, i, part, Mark { goes_on: false, to: 0, ..m }, 0, styles.text_of(id).rtl)
+        r.w = nt.base.Lu.from_f64(m.space.to_f64())
+        if styles.text_of(id).rtl { r.x = r.x.sub(r.w) }
+        reach = joined_rect(reach, fill_mark(mut l, r, tint_of(styles, id, .Selection, m.light, styles.text_of(id).color).ground))
+    }
+    reach
+}
+
+/// ReplacedPainter: highlights lie over an image, and the selection is never opaque. The answer is where they are.
+priv fn paint_marked_box(mut l: List, styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, i: u64) -> RectF {
+    let reach = NO_RECT
+    let id = tree.fragments[i].style
+    let below = styles.text_of(id).color
+    for m in p.lights.on(tree.fragments[i]) {
+        let kind = p.lights.kinds[m.layer.to_u64()]
+        let x = p.places[i].x
+        let part = Part { from: 0, to: 0, left: x.to_f64().to_f32(), right: x.add(tree.fragments[i].rect.w).to_f64().to_f32() }
+        let r = if kind == .Selection { selected_rect(styles, tree, p, i, part, Mark { goes_on: false, to: 0, ..m }, 0, false) } else { content_of(ground_of(p, styles, tree, i)) }
+        let c = tint_of(styles, id, kind, m.light, below)
+        reach = joined_rect(reach, fill_mark(mut l, r, if kind == .Selection { with_white(c.ground) } else { c.ground }))
+        below = c.text
+    }
+    reach
+}
+
+/// Color::BlendWithWhite: a color with some transparency that looks the same on white.
+priv fn with_white(c: nt.base.Color) -> nt.base.Color {
+    if alpha(c) != 255 { return c }
+    let out = c
+    for a in [153u32, 170, 187, 204] {
+        let is_enough = true
+        let word = a
+        for shift in [24u32, 16, 8] {
+            let v = ((((c.rgba >> shift) & 255).to_i32() - (255 - a).to_i32()).to_f32() / (a.to_f32() / 255.0)).to_i32()
+            if v < 0 { is_enough = false }
+            word |= std.num.max(v, 0).to_u32() << shift
+        }
+        out = nt.base.Color { rgba: word }
+        if is_enough { break }
+    }
+    out
+}
+
+/// More layers than this on one text are left out.
+priv const MAX_LIGHTS: u64 = 64
+
+/// A piece of text of which some is highlighted. `chain` has its decorations, the innermost first. The answer
+/// is where backgrounds and lines are.
+priv fn paint_marked(
+    mut l: List, styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, i: u64, w: Words, chain: [u32], marks: [Mark]
+    look: TextLook, accents: Option<view Accents>
+) -> RectF needs { nt.text.Shaper } {
+    let reach = NO_RECT
+    let id = tree.fragments[i].style
+    let piece = tree.pieces[tree.fragments[i].text.to_u64()]
+    let r = Ruler { all: clusters_of(tree, w), from: piece.start, to: piece.end, left: w.x, right: w.x + w.width, rtl: w.run.rtl }
+    let here: Vec<Mark> = []
+    let layers: Vec<u32> = []
+    let edges: Vec<u32> = [r.from, r.to]
+    for m in marks {
+        if m.from >= r.to || m.to <= r.from { continue }
+        if layers.is_empty() || layers[layers.len() - 1] != m.layer {
+            if layers.len() == MAX_LIGHTS { break }
+            layers.push(m.layer)
+        }
+        here.push(m)
+        edges.push(std.num.max(m.from, r.from))
+        edges.push(std.num.min(m.to, r.to))
+    }
+    let height = tree.fragments[i].rect.h
+    // PaintOriginatingShadow.
+    if look.shadows.len() > 0 { put_text(mut l, tree, w, look, accents, true, false) }
+    let own = styles.text_of(id).color
+    let parts: Vec<Part> = []
+    edges.sort()
+    for k in 1..edges.len() { if edges[k - 1] < edges[k] { parts.push(r.part(edges[k - 1], edges[k])) } }
+    // HighlightOverlay::ComputeParts. For each part, by layer: the row in `here`, or none, and its colors.
+    let n = layers.len()
+    let rows = Vec.filled(parts.len() * n, NO_MARK)
+    let tints = Vec.filled(parts.len() * n, Tint { text: own, lines: own, ground: NO_GROUND })
+    let next: Vec<u64> = []
+    let k: u64 = 0
+    for t in 0..n {
+        next.push(k)
+        while k < here.len() && here[k].layer == layers[t] { k += 1 }
+    }
+    next.push(k)
+    let ends = next.clone()
+    for q in 0..parts.len() {
+        let below = own
+        for t in 0..n {
+            while next[t] < ends[t + 1] && here[next[t]].to <= parts[q].from { next[t] += 1 }
+            if next[t] == ends[t + 1] || here[next[t]].from >= parts[q].to { continue }
+            let m = here[next[t]]
+            rows[q * n + t] = next[t].to_u32()
+            let c = tint_of(styles, id, p.lights.kinds[layers[t].to_u64()], m.light, below)
+            tints[q * n + t] = c
+            below = c.text
+        }
+    }
+    // A selection alone, without lines: the letters change color exactly at its edge.
+    let is_plain = n == 1 && p.lights.kinds[layers[0].to_u64()] == .Selection && chain.is_empty()
+        && !(here[0].light.style is .Some(s) && styles.paint_of(s).decoration.lines != 0)
+    if is_plain {
+        for q in 0..parts.len() { if rows[q] == NO_MARK { put_marked_part(mut l, tree, w, r, parts[q], look, text_color(styles, id), .None) } }
+    }
+    for t in 0..n {
+        let kind = p.lights.kinds[layers[t].to_u64()]
+        let q: u64 = 0
+        while q < parts.len() {
+            if rows[q * n + t] == NO_MARK {
+                q += 1
+                continue
+            }
+            // Parts of one color are drawn as one.
+            let from = q
+            while q < parts.len() && rows[q * n + t] != NO_MARK && tints[q * n + t] == tints[from * n + t] { q += 1 }
+            let run = r.part(parts[from].from, parts[q - 1].to)
+            let mark = here[rows[(q - 1) * n + t].to_u64()]
+            let ground = tints[from * n + t].ground
+            if alpha(ground) != 0 {
+                let x = nt.base.Lu.from_f64(run.left.to_f64())
+                let box = if kind == .Selection { selected_rect(styles, tree, p, i, run, mark, r.to, r.rtl) }
+                    else { nt.base.Rect { x, y: w.top, w: nt.base.Lu.from_f64(run.right.to_f64()).sub(x), h: height } }
+                reach = joined_rect(reach, fill_mark(mut l, box, ground))
+            }
+            if mark.light.style is .Some(s) && text_shadow_of(styles, s) is .Some(all) {
+                for k in 0..entry_count(all) {
+                    if shadow_on(styles, s, entry(all, entry_count(all) - 1 - k), tints[from * n + t].text) is .Some(x) && alpha(x.color) != 0 {
+                        put_marked_part(mut l, tree, w, r, run, look, x.color, .Some(x))
+                    }
+                }
+            }
+        }
+    }
+    if is_plain {
+        let is_whole = parts.len() == 1
+        for q in 0..parts.len() {
+            if rows[q] == NO_MARK { continue }
+            let clip = RectF { x: parts[q].left, y: -FAR, w: parts[q].right - parts[q].left, h: 2.0 * FAR }
+            if !is_whole {
+                l.save()
+                l.clip_rect(clip, CLIP_OUT)
+                put_marked_part(mut l, tree, w, r, parts[q], look, text_color(styles, id), .None)
+                l.restore()
+                l.save()
+                l.clip_rect(clip, 0)
+            }
+            put_marked_part(mut l, tree, w, r, parts[q], look, tints[q].text, .None)
+            if !is_whole { l.restore() }
+        }
+        if accents is .Some(m) { put_accents(mut l, w, look, m, false, true) }
+        return reach
+    }
+    for q in 0..parts.len() {
+        let color = text_color(styles, id)
+        let is_lit = false
+        for t in 0..n {
+            if rows[q * n + t] != NO_MARK {
+                color = tints[q * n + t].text
+                is_lit = true
+            }
+        }
+        for wanted in [nt.style.UNDERLINE, nt.style.OVERLINE, nt.style.LINE_THROUGH] {
+            if wanted == nt.style.LINE_THROUGH { put_marked_part(mut l, tree, w, r, parts[q], look, color, .None) }
+            let is_open = false
+            for k in 0..chain.len() {
+                let d = p.decors[chain[chain.len() - 1 - k].to_u64()]
+                if styles.paint_of(d.style).decoration.lines & wanted == 0 { continue }
+                if !is_open { open_part(mut l, parts[q]) }
+                is_open = true
+                paint_lit_lines(mut l, styles, tree, d, w, id, wanted, if is_lit { .Some(color) } else { .None }, id, styles.text_of(id).color, height, mut reach)
+            }
+            for t in 0..n {
+                if rows[q * n + t] == NO_MARK { continue }
+                let m = here[rows[q * n + t].to_u64()]
+                let .Some(s) = m.light.style else { continue }
+                if styles.paint_of(s).decoration.lines & wanted == 0 { continue }
+                if !is_open { open_part(mut l, parts[q]) }
+                is_open = true
+                let along = r.part(std.num.max(m.from, r.from), std.num.min(m.to, r.to))
+                let place = Words { line_x: along.left, line_width: along.right - along.left, ..w }
+                let start = nt.base.Lu.from_f64(along.left.to_f64())
+                paint_lit_lines(mut l, styles, tree, Decor { outer: 0, style: s, top: .Some(w.top), start: .Some(start) }, place, id, wanted, .Some(tints[q * n + t].lines), s, tints[q * n + t].text, height, mut reach)
+            }
+            if is_open { l.restore() }
+        }
+    }
+    if accents is .Some(m) { put_accents(mut l, w, look, m, false, true) }
+    reach
+}
+
+priv const NO_MARK: u32 = 0xffff_ffff
+
+/// ClipToPartRect.
+priv fn open_part(mut l: List, part: Part) {
+    l.save()
+    l.clip_rect(RectF { x: part.left, y: -FAR, w: part.right - part.left, h: 2.0 * FAR }, 0)
+}
+
+/// Lines with their shadows, which `shady` has, with `current` for `currentcolor`.
+priv fn paint_lit_lines(
+    mut l: List, styles: nt.style.Styles, tree: nt.layout.Tree, d: Decor, w: Words, id: nt.base.StyleId, wanted: u8
+    paint: Option<nt.base.Color>, shady: nt.base.StyleId, current: nt.base.Color, height: nt.base.Lu
+    mut reach: RectF
+) needs { nt.text.Shaper } {
+    let own = NO_RECT
+    if text_shadow_of(styles, shady) is .Some(all) {
+        for k in 0..entry_count(all) {
+            let .Some(s) = shadow_on(styles, shady, entry(all, entry_count(all) - 1 - k), current) else { continue }
+            if alpha(s.color) == 0 { continue }
+            l.shadow_layer(s, room_of(w, height))
+            paint_lines(mut l, styles, tree, d, w, id, wanted, .Some(nt.base.BLACK), mut own)
+            l.restore()
+        }
+    }
+    paint_lines(mut l, styles, tree, d, w, id, wanted, paint, mut own)
+    if text_shadow_of(styles, shady) is .Some(all) && !own.is_empty() { own = with_shadows(styles, shady, all, own) }
+    reach = joined_rect(reach, own)
+}
