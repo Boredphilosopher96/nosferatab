@@ -68,6 +68,12 @@ priv struct Layer {
     keeps_depth: bool
     /// Something in it blends with what is below, but not beyond this stacking context.
     isolates: bool
+    /// Chromium's compositor has a layer for it.
+    own: bool = false
+    /// Its matrix has no transform. It is there because Chromium counts from the box's own corner, too.
+    only_moves: bool = false
+    /// Where the coordinates in it start, in those of the page or of the transformed box around it.
+    base: nt.base.Point = nt.base.Point { x: nt.base.Lu.zero(), y: nt.base.Lu.zero() }
 }
 
 /// One element's `text-decoration`, and its place in the chain of those around it.
@@ -84,6 +90,8 @@ priv struct Decor {
 priv struct Plan {
     /// Some box has a `clip`.
     cuts: bool
+    /// Some layer [[Layer.only_moves]].
+    has_moved: bool = false
     places: Vec<Place>
     clips: Vec<Clip>
     layers: Vec<Layer>
@@ -99,6 +107,9 @@ priv struct Plan {
     /// What each fragment and all it contains can draw on, inside its own transform and
     /// filters. Only for a page with groups, otherwise empty.
     inks: Vec<RectF>
+    /// For every layer, where the one is that Chromium's compositor has for it, and all that may be drawn in it.
+    /// Empty when there is none.
+    owns: Vec<(RectF, RectF)> = []
     /// How far anything draws beyond its box at most: shadows, outlines, letters.
     reach: f32
     /// What is inside each `svg`, by fragment. The caller fills it in.
@@ -234,6 +245,7 @@ priv fn plan(doc: nt.dom.Doc, styles: nt.style.Styles, tree: nt.layout.Tree, mut
     p.sort_layers(tree)
     p.find_isolation(styles, tree)
     p.find_inks(doc, styles, tree)
+    p.find_owns(doc, styles, tree)
     p
 }
 
@@ -361,6 +373,78 @@ priv fn Plan.find_inks(mut p: Plan, doc: nt.dom.Doc, styles: nt.style.Styles, tr
         if l.context == IN_DRAWING { continue }
         p.join_ink(styles, tree, p.layers[l.context.to_u64()].fragment.to_u64(), l.fragment.to_u64(), true)
     }
+}
+
+/// Fills [[Plan.owns]] if any layer is [[Layer.own]].
+priv fn Plan.find_owns(mut p: Plan, doc: nt.dom.Doc, styles: nt.style.Styles, tree: nt.layout.Tree) {
+    let any = false
+    for l in p.layers { if l.own { any = true } }
+    if !any { return }
+    p.owns = Vec.filled<(RectF, RectF)>(p.layers.len(), (NOTHING, NOTHING))
+    // The layer that each fragment is drawn in. What is in a `foreignObject` stays in the box of its drawing.
+    let rows = Vec.filled<u32>(p.places.len(), 0)
+    for i in 1..p.places.len() {
+        if p.places[i].below & UNSEEN != 0 {
+            rows[i] = IN_DRAWING
+            continue
+        }
+        let row = p.places[i].layer
+        if row == 0 { row = rows[tree.fragments[i].parent.raw.to_u64()] } else if p.layers[row.to_u64()].context == IN_DRAWING { row = IN_DRAWING }
+        rows[i] = row
+        if row == IN_DRAWING || row == 0 { continue }
+        let most = own_ink(doc, styles, tree, p.places[i], i)
+        // Chromium counts the box that a pointer can hit, also where nothing is drawn. How far letters reach
+        // out of their line isn't known here.
+        let r = tree.fragments[i].rect
+        let least = if tree.fragments[i].kind is .Text | .Box { floats_of(rect_at(p.places[i], r)) } else { NOTHING }
+        if tree.fragments[i].kind != .Text { least = around_both(least, most) }
+        let inner = p.places[i].clip
+        let outer = p.layers[row.to_u64()].clip
+        p.add_own(row, p.within(least, inner, outer), p.within(most, inner, outer))
+    }
+    // Contexts come before what is in them.
+    for back in 1..p.layers.len() {
+        let row = p.layers.len() - back
+        let l = p.layers[row]
+        if l.context == IN_DRAWING { continue }
+        let filters = filters_of(styles, tree.fragments[l.fragment.to_u64()].style)
+        let m = p.matrices[l.matrix.to_u64()]
+        let (least, most) = p.owns[row]
+        if !most.is_empty() { most = m.bounds(filtered_ink(filters.view_of(), most)) }
+        if !least.is_empty() { least = m.bounds(filtered_ink(filters.view_of(), least)) }
+        let to = l.context
+        // The matrix covers the whole scene.
+        if l.in_scene {
+            while p.layers[to.to_u64()].in_scene { to = p.layers[to.to_u64()].context }
+            to = p.layers[to.to_u64()].context
+        }
+        if to == 0 || to == IN_DRAWING { continue }
+        let outer = p.layers[to.to_u64()].clip
+        // One in another has its own place there, but still has to be drawn.
+        p.add_own(to, if l.own { NOTHING } else { p.within(least, l.clip, outer) }, p.within(most, l.clip, outer))
+    }
+}
+
+priv fn Plan.add_own(mut p: Plan, row: u32, least: RectF, most: RectF) {
+    let (a, b) = p.owns[row.to_u64()]
+    p.owns[row.to_u64()] = (around_both(a, least), around_both(b, most))
+}
+
+priv const NOTHING: RectF = RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+
+priv fn around_both(a: RectF, b: RectF) -> RectF { if b.is_empty() { a } else if a.is_empty() { b } else { a.union(b) } }
+
+priv fn floats_of(r: nt.base.Rect) -> RectF { RectF { x: r.x.to_f64().to_f32(), y: r.y.to_f64().to_f32(), w: r.w.to_f64().to_f32(), h: r.h.to_f64().to_f32() } }
+
+/// What the clips from `inner` out to `outer` leave of `r`.
+priv fn Plan.within(p: Plan, r: RectF, inner: u32, outer: u32) -> RectF {
+    let out = r
+    let at = inner
+    while p.clips[at.to_u64()].depth > p.clips[outer.to_u64()].depth && !out.is_empty() {
+        out = out.overlap(p.clips[at.to_u64()].shape.rect)
+        at = p.clips[at.to_u64()].parent
+    }
+    out
 }
 
 priv fn Plan.join_ink(mut p: Plan, styles: nt.style.Styles, tree: nt.layout.Tree, into: u64, from: u64, by_context: bool) {
@@ -505,7 +589,9 @@ priv fn Plan.place(
     }
     // PaintLayerStackingNode appends these after all other layers, whatever their z-index.
     let on_top = parent == 0 && !node.is_none() && node != root && (styles.is_on_top(node) || tree.fragments[i].pseudo == .Picker)
-    let stacks = on_top || will_stack || transforms || own && node == root || box.position == .Fixed || box.position == .Sticky || has_z || look.opacity < 1.0
+    // HasCurrentOpacityAnimation and the like stack too, whatever the value is now.
+    let animated = kind != .Inline && styles.motion.is_composited(node, tree.fragments[i].pseudo)
+    let stacks = on_top || will_stack || animated || transforms || own && node == root || box.position == .Fixed || box.position == .Sticky || has_z || look.opacity < 1.0
         || contained & (nt.style.CONTAINS_LAYOUT | nt.style.CONTAINS_PAINT) != 0 || style_paints_alone(styles, id)
     if is_isolated(contained) || kind != .Inline && will & nt.style.WILL_SNAP != 0 {
         here.x = nt.base.Lu.from_px(here.x.round())
@@ -522,13 +608,30 @@ priv fn Plan.place(
             // A generated box hangs below its own element.
             within = context_in_document(doc, tree, p, if own { doc.parent_or_host(node) } else { node }, context)
         }
+        if p.has_moved && (on_top || box.position == .Absolute || box.position == .Fixed) {
+            // It is drawn among boxes that can count from another corner than the box that it hangs in.
+            let from = base_at(p, tree, parent)
+            let to = base_at(p, tree, p.layers[within.to_u64()].fragment.to_u64())
+            here.x = here.x.add(from.x).sub(to.x)
+            here.y = here.y.add(from.y).sub(to.y)
+        }
         let z = if on_top { std.i32.MAX } else if has_z { look.z_index ?? 0 } else { 0 }
         let matrix: u32 = 0
         let solid: u32 = 0
         let outer = p.places[box_around(tree, i)].layer.to_u64()
         let in_scene = transforms && p.layers[outer].keeps_depth && outer.to_u32() == within
         let keeps_depth = kind != .Inline && !(own && node == root) && preserves_depth(styles, id)
-        if transforms && p.matrix_of(styles, tree, i, mut here, if in_scene { p.solids[p.layers[outer].solid.to_u64()] } else { nt.style.IDENTITY }, in_scene || keeps_depth) is .Some(m) {
+        // NeedsPaintOffsetTranslation.
+        let is_own = kind != .Inline && !(own && node == root) && !in_scene && !keeps_depth && !on_top && mix_of(styles, id) == BLEND_NORMAL
+            && (will & nt.style.WILL_LAYER != 0 || animated || tree.stays(styles, i))
+        let moves = kind != .Inline && !on_top && (is_own || box.position == .Sticky || box.position == .Fixed && parent == 0)
+        let only_moves = false
+        let base = nt.base.Point { x: nt.base.Lu.zero(), y: nt.base.Lu.zero() }
+        if moves {
+            let around = base_at(p, tree, p.layers[within.to_u64()].fragment.to_u64())
+            base = nt.base.Point { x: around.x.add(nt.base.Lu.from_px(here.x.round())), y: around.y.add(nt.base.Lu.from_px(here.y.round())) }
+        }
+        if (transforms || moves) && p.matrix_of(styles, tree, i, mut here, if in_scene { p.solids[p.layers[outer].solid.to_u64()] } else { nt.style.IDENTITY }, in_scene || keeps_depth || moves) is .Some(m) {
             let shown = flat(m)
             // A box that keeps depth hides its own back alone, when it is drawn.
             if hides_back(styles, id) && shows_back(m) && !keeps_depth { shown = Matrix { m: [0.0; 9] } }
@@ -538,10 +641,12 @@ priv fn Plan.place(
             }
             if shown != Matrix.identity() {
                 matrix = p.matrices.len().to_u32()
+                only_moves = moves && !in_scene && !keeps_depth && shown.is_step()
                 p.matrices.push(shown)
+                if only_moves { p.has_moved = true } else { base = nt.base.Point { x: nt.base.Lu.zero(), y: nt.base.Lu.zero() } }
             }
         }
-        p.layers.push(Layer { fragment: i.to_u32(), context: within, z, stacks, clip: here.clip, cut: 0, matrix, solid, in_scene, keeps_depth, isolates: false })
+        p.layers.push(Layer { fragment: i.to_u32(), context: within, z, stacks, clip: here.clip, cut: 0, matrix, solid, in_scene, keeps_depth, isolates: false, own: is_own, only_moves, base })
         p.widen_clips(within, here.clip)
         here.layer = row
         if p.cuts && box.position == .Fixed { p.cut_like_ancestors(doc, tree, i, mut here) }
@@ -599,6 +704,17 @@ priv fn Plan.place(
     within
 }
 
+/// [[Layer.base]] of the innermost layer around what is in fragment `i`.
+priv fn base_at(p: Plan, tree: nt.layout.Tree, i: u64) -> nt.base.Point {
+    let at = i
+    while p.has_moved && at != 0 {
+        let layer = p.layers[p.places[at].layer.to_u64()]
+        if layer.matrix != 0 { return layer.base }
+        at = tree.fragments[at].parent.raw.to_u64()
+    }
+    nt.base.Point { x: nt.base.Lu.zero(), y: nt.base.Lu.zero() }
+}
+
 priv fn Plan.cut(mut p: Plan, mut here: Place, shape: RRect) {
     p.clips.push(Clip { parent: here.clip, depth: p.clips[here.clip.to_u64()].depth + 1, shape })
     here.clip = (p.clips.len() - 1).to_u32()
@@ -612,7 +728,9 @@ priv fn Plan.cut_like_ancestors(mut p: Plan, doc: nt.dom.Doc, tree: nt.layout.Tr
     if node.is_none() { return }
     let holder = tree.fragments[box_around(tree, i)].node
     let at = if tree.fragments[i].pseudo == .None { doc.parent_or_host(node) } else { node }
-    // One clip for all of them: nothing between the two has a matrix.
+    let own = p.layers[here.layer.to_u64()]
+    let to = if own.matrix != 0 { own.base } else { base_at(p, tree, p.layers[own.context.to_u64()].fragment.to_u64()) }
+    // One clip for all of them: no matrix between the two does more than move.
     let left: Option<RectF> = .None
     while !at.is_none() && at != holder {
         if at.at() < tree.by_node.len() {
@@ -620,7 +738,10 @@ priv fn Plan.cut_like_ancestors(mut p: Plan, doc: nt.dom.Doc, tree: nt.layout.Tr
             if f != 0 && f < p.places.len() {
                 let cut = p.layers[p.places[f].layer.to_u64()].cut.to_u64()
                 if cut != 0 && p.places[f].layer != 0 {
+                    let from = base_at(p, tree, f)
                     let r = p.clips[cut].shape.rect
+                    r.x += from.x.sub(to.x).to_f64().to_f32()
+                    r.y += from.y.sub(to.y).to_f64().to_f32()
                     left = .Some(if left is .Some(l) { l.overlap(r) } else { r })
                 }
             }
