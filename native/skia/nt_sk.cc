@@ -2266,11 +2266,14 @@ float nt_sk_finest(const SkPath &path, const SkPaint &p) {
   float size = std::max({r.width(), r.height(), p.getStrokeWidth()});
   return std::min(p.getPathEffect() ? kFinestDash : INFINITY, kLargest / size);
 }
-void nt_sk_draw_stroke(SkCanvas &canvas, const SkPath &path, SkPaint p) {
-  float finest = nt_sk_finest(path, p);
+bool nt_sk_is_fine(const SkCanvas &canvas, const SkPath &path, const SkPaint &p) {
   SkMatrix m = canvas.getTotalMatrix();
   // Under perspective Skia takes 1.
-  if ((m.hasPerspective() ? 1 : m.getMaxScale()) <= finest && !(p.getPathEffect() && m.hasPerspective())) return canvas.drawPath(path, p);
+  return (m.hasPerspective() ? 1 : m.getMaxScale()) <= nt_sk_finest(path, p) && !(p.getPathEffect() && m.hasPerspective());
+}
+void nt_sk_draw_stroke(SkCanvas &canvas, const SkPath &path, SkPaint p) {
+  if (nt_sk_is_fine(canvas, path, p)) return canvas.drawPath(path, p);
+  float finest = nt_sk_finest(path, p);
   // Its two sides are the same floats, so Skia never finds them exact enough.
   if (SkRect r = path.getBounds(); p.getStrokeWidth() < std::max(r.width(), r.height()) * 0x1p-23f && !p.getPathEffect()) {
     p.setStrokeWidth(0);
