@@ -6,6 +6,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "hb-aat.h"
@@ -96,6 +97,7 @@ hb_font_funcs_t *funcs(bool own_advances) {
 struct Faces {
   std::mutex lock;
   std::unordered_map<uint32_t, hb_face_t *> all;
+  std::unordered_map<uint32_t, std::unordered_set<uint64_t>> plans;  // of each font, by a hash
 };
 Faces &faces() { static auto *f = new Faces; return *f; }
 hb_face_t *face_of(uint32_t font) {
@@ -110,6 +112,47 @@ hb_face_t *face_of(uint32_t font) {
     hb_face_make_immutable(f);
   }
   return f;
+}
+
+// A face keeps every plan it made in a list that it walks each time, and a page can ask for any number of
+// font features and languages. So plans beyond this many for a font are made for one run and forgotten.
+constexpr size_t kMostPlans = 256;
+bool plan_stays(const nt_hb_run *run, const uint8_t *lang, size_t lang_len, const nt_hb_feature *features, size_t nf) {
+  if (!nf && !lang_len) return true;
+  std::string key(reinterpret_cast<const char *>(lang), lang_len);
+  key.append(reinterpret_cast<const char *>(features), nf * sizeof *features);
+  uint64_t hash = std::hash<std::string>()(key) * 31 + run->script + uint64_t(run->rtl != 0);
+  uint32_t font = nt_sk_font_base(run->font);
+  std::lock_guard l(faces().lock);
+  auto &known = faces().plans[font];
+  if (known.contains(hash)) return true;
+  if (known.size() >= kMostPlans) return false;
+  known.insert(hash);
+  return true;
+}
+
+// A font may turn a character into many glyphs, over and over: HarfBuzz stops at 64 for each, and all that
+// follows costs hundreds of bytes a glyph. Real text stays far below this many.
+bool is_flood(unsigned glyphs, size_t bytes) { return glyphs > 4096 + 8 * bytes; }
+// One glyph for each character, without anything that the font wants to do to them.
+void shape_plainly(hb_font_t *font, hb_buffer_t *b, const uint8_t *text, const nt_hb_run *run) {
+  hb_direction_t direction = hb_buffer_get_direction(b);
+  hb_buffer_reset(b);
+  for (int32_t i = int32_t(run->start), end = int32_t(run->end); i < end;) {
+    uint32_t at = uint32_t(i);
+    UChar32 c;
+    U8_NEXT_OR_FFFD(text, i, end, c);
+    hb_codepoint_t glyph = 0;
+    hb_font_get_nominal_glyph(font, hb_codepoint_t(c), &glyph);
+    hb_buffer_add(b, glyph, at);
+  }
+  hb_buffer_set_content_type(b, HB_BUFFER_CONTENT_TYPE_GLYPHS);
+  hb_buffer_set_direction(b, direction);
+  unsigned n = 0;
+  hb_glyph_info_t *info = hb_buffer_get_glyph_infos(b, &n);
+  hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(b, &n);
+  for (unsigned i = 0; i < n; i++) pos[i].x_advance = hb_font_get_glyph_h_advance(font, info[i].codepoint);
+  if (HB_DIRECTION_IS_BACKWARD(direction)) hb_buffer_reverse(b);
 }
 
 const char *chars(const uint8_t *p) { return reinterpret_cast<const char *>(p); }
@@ -183,6 +226,7 @@ extern "C" {
 void nt_hb_forget_fonts(void) {
   std::erase_if(cache, [](const auto &c) { return !nt_sk_font_lives(c.second->sized.font); });
   std::lock_guard l(faces().lock);
+  std::erase_if(faces().plans, [](const auto &f) { return !nt_sk_font_lives(f.first); });
   std::erase_if(faces().all, [](const auto &f) {
     if (nt_sk_font_lives(f.first)) return false;
     hb_face_destroy(f.second);
@@ -204,7 +248,26 @@ int64_t nt_hb_shape(const nt_hb_run *run, const uint8_t *text, size_t len, const
   if (lang_len) hb_buffer_set_language(b, hb_language_from_string(chars(lang), int(lang_len)));
   hb_buffer_guess_segment_properties(b);
   static_assert(sizeof(nt_hb_feature) == sizeof(hb_feature_t));
-  hb_shape(f.font.get(), b, reinterpret_cast<const hb_feature_t *>(features), unsigned(nf));
+  auto *wanted = reinterpret_cast<const hb_feature_t *>(features);
+  if (plan_stays(run, lang, lang_len, features, nf)) {
+    hb_shape(f.font.get(), b, wanted, unsigned(nf));
+  } else {
+    hb_segment_properties_t props;
+    hb_buffer_get_segment_properties(b, &props);
+    unsigned count = 0;
+    const int *coords = hb_font_get_var_coords_normalized(f.font.get(), &count);
+    hb_shape_plan_t *plan = hb_shape_plan_create2(hb_font_get_face(f.font.get()), &props, wanted, unsigned(nf), coords, count, nullptr);
+    hb_shape_plan_execute(plan, f.font.get(), b, wanted, unsigned(nf));
+    hb_shape_plan_destroy(plan);
+  }
+  if (is_flood(hb_buffer_get_length(b), run->end - run->start)) {
+    // The large buffer goes too.
+    hb_direction_t direction = hb_buffer_get_direction(b);
+    buffer.reset(hb_buffer_create());
+    b = buffer.get();
+    hb_buffer_set_direction(b, direction);
+    shape_plainly(f.font.get(), b, text, run);
+  }
 
   unsigned n = 0;
   hb_glyph_info_t *info = hb_buffer_get_glyph_infos(b, &n);
