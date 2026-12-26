@@ -44,7 +44,6 @@
 #define SK_GAMMA_EXPONENT 1.2f
 #define SK_GAMMA_CONTRAST 0.2f
 #define SK_ENABLE_AVX512_OPTS
-#define SK_USE_FREETYPE_EMBOLDEN
 #define SK_TYPEFACE_FACTORY_FREETYPE
 // Chromium on Linux draws glyphs with Fontations, which always applies the gamma. FreeType needs this.
 #define SK_GAMMA_APPLY_TO_A8

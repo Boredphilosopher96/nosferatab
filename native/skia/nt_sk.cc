@@ -519,7 +519,10 @@ void draw_gradient(SkCanvas &canvas, const uint8_t *p, size_t n) {
     paint.setShader(gradient_at(p, n, SkMatrix::I()));
     SkPictureRecorder recorder;
     recorder.beginRecording(tile.width(), tile.height())->drawRect(SkRect::MakeWH(tile.width(), tile.height()), paint);
-    SkMatrix to = SkMatrix::Translate(tile.x(), tile.y());
+    // Blink counts from the last tile that starts before the shape, and floats round by it.
+    SkRect shape = rect_at(p, 0);
+    auto first = [](float at, float step, float edge) { return at > edge ? at - step * std::ceil((at - edge) / step) : at; };
+    SkMatrix to = SkMatrix::Translate(first(tile.x(), step_x, shape.x()), first(tile.y(), step_y, shape.y()));
     SkRect repeats = SkRect::MakeWH(step_x, step_y);
     paint = fill(0xff);
     paint.setShader(recorder.finishRecordingAsPicture()->makeShader(SkTileMode::kRepeat, SkTileMode::kRepeat, SkFilterMode::kLinear, &to, &repeats));
