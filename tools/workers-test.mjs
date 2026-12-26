@@ -109,6 +109,17 @@ assert.equal(await run(`(async () => {
   w.postMessage(bytes.buffer, [bytes.buffer])
   return [sum, await back, bytes.length].join()
 })()`), '19900,7,0')
+// Blobs cross as copies, and an address made on one side works on the other.
+assert.equal(await run(`(async () => {
+  const w = new Worker(URL.createObjectURL(new Blob([\`onmessage = async ({ data: { file, url } }) => {
+    const text = await file.text() + await (await fetch(url)).text()
+    postMessage({ blob: new Blob([text, file.name]), url: URL.createObjectURL(new Blob(['theirs'])) })
+  }\`])))
+  const back = new Promise((done) => w.onmessage = (e) => done(e.data))
+  w.postMessage({ file: new File(['x'.repeat(2e6)], 'a.txt'), url: URL.createObjectURL(new Blob(['ours'])) })
+  const { blob, url } = await back
+  return [blob instanceof Blob, blob.size, await blob.slice(-9).text(), await (await fetch(url)).text()].join()
+})()`), 'true,2000009,oursa.txt,theirs')
 
 const kinds = ['go("/loop.js")', 'go("/fetch.js"); 0', 'go("/busy.js").then(() => { w.postMessage(20); return 0 })', 'go("/outer.js"); 0', 'go("/imports.js")', 'new Worker("/echo.js"); 0', 'go("/module.js", { type: "module" }); 0']
 let pages = 0

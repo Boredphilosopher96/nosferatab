@@ -6,7 +6,8 @@
 /// [[NET_SOURCE]], so a page that uses none pays nothing.
 namespace nt.script
 
-/// Called with the function that compiles [[NET_SOURCE]] and gives what it makes.
+/// Called with the function that compiles [[NET_SOURCE]] and gives what it makes. Answers with a function
+/// that gives one of these things by its name.
 pub const NET_SETUP: str = r#"load => {
   const { setTimeout, clearTimeout, console } = globalThis, complain = console.error.bind(console);
   const names = ['URL', 'URLSearchParams', 'Headers', 'Request', 'Response', 'Blob', 'File', 'FileReader', 'FormData',
@@ -29,10 +30,11 @@ pub const NET_SETUP: str = r#"load => {
   if (typeof Navigator !== 'undefined') Object.defineProperty(Navigator.prototype, 'sendBeacon', { value: function sendBeacon(url, data) {
     return get('beacon')(url, data);
   }, writable: true, configurable: true, enumerable: true });
+  return get;
 }"#
 
 /// Called with the functions of [[net_call]], in the order of [[NET_FUNCTIONS]].
-pub const NET_SOURCE: str = r#"(parseUrl, changeUrl, unescape, encode, decode, encodingOf, start, cancel, keepBlob, dropBlob, documentUrl, random, openSocket, sendSocket, closeSocket, setTimeout, clearTimeout, complain) => {
+pub const NET_SOURCE: str = r#"(parseUrl, changeUrl, unescape, encode, decode, encodingOf, start, cancel, keepBlob, dropBlob, documentUrl, random, openSocket, sendSocket, closeSocket, newBlob, setTimeout, clearTimeout, complain) => {
 'use strict';
 const text = v => `${v}`.toWellFormed();
 const later = f => setTimeout(f, 0);
@@ -703,14 +705,22 @@ expose(TextDecoderStream);
 
 // ---- Blob, File, FormData, FileReader
 
-let rawBytes, makeBlob;
-class Blob {
+/** In place of the parts of a blob: the bytes themselves, which nobody else changes, and the type. */
+class Raw { constructor(bytes, type) { this.bytes = bytes; this.type = type; } }
+class Given { constructor(o) { return o; } }
+/** What a blob holds, on an object of the engine's. */
+class Content extends Given {
   #bytes; #type;
-  static {
-    rawBytes = b => b.#bytes;
-    makeBlob = (bytes, type) => { const b = new Blob(); b.#bytes = bytes; b.#type = type; return b; };
-  }
+  constructor(o, bytes, type) { super(o); this.#bytes = bytes; this.#type = type; }
+  static bytes(b) { return b.#bytes; }
+  static type(b) { return b.#type; }
+  static is(o) { return #bytes in o; }
+}
+const rawBytes = Content.bytes, makeBlob = (bytes, type) => new Blob(new Raw(bytes, type)), asFile = {};
+class Blob {
   constructor(parts = undefined, options = undefined) {
+    const make = (bytes, type) => new Content(Object.setPrototypeOf(newBlob(arguments[2] === asFile), new.target.prototype), bytes, type);
+    if (parts instanceof Raw) return make(parts.bytes, parts.type);
     const all = [];
     if (parts !== undefined) {
       if (parts === null || typeof parts !== 'object' || typeof parts[Symbol.iterator] !== 'function') {
@@ -718,25 +728,24 @@ class Blob {
       }
       const native = options?.endings === 'native';
       for (const p of parts) {
-        if (p instanceof Blob) all.push(p.#bytes);
+        if (p instanceof Blob) all.push(rawBytes(p));
         else if (isBytes(p)) all.push(viewOf(p).slice());
         else all.push(encode(native ? text(p).replace(/\r\n?/g, '\n') : text(p)));
       }
     }
-    this.#bytes = join(all);
     const type = options?.type === undefined ? '' : `${options.type}`;
-    this.#type = /[^ -~]/.test(type) ? '' : type.toLowerCase();
+    return make(join(all), /[^ -~]/.test(type) ? '' : type.toLowerCase());
   }
-  get size() { return this.#bytes.length; }
-  get type() { return this.#type; }
+  get size() { return rawBytes(this).length; }
+  get type() { return Content.type(this); }
   slice(from = 0, to = this.size, type = '') {
     type = `${type}`;
-    return makeBlob(this.#bytes.slice(from, to), /[^ -~]/.test(type) ? '' : type.toLowerCase());
+    return makeBlob(rawBytes(this).slice(from, to), /[^ -~]/.test(type) ? '' : type.toLowerCase());
   }
-  async arrayBuffer() { return this.#bytes.slice().buffer; }
-  async bytes() { return this.#bytes.slice(); }
-  async text() { return utf8(this.#bytes); }
-  stream() { return streamOf(this.#bytes); }
+  async arrayBuffer() { return rawBytes(this).slice().buffer; }
+  async bytes() { return rawBytes(this).slice(); }
+  async text() { return utf8(rawBytes(this)); }
+  stream() { return streamOf(rawBytes(this)); }
 }
 expose(Blob);
 const streamOf = bytes => {
@@ -753,7 +762,7 @@ class File extends Blob {
   #name; #time;
   constructor(parts, name, options = undefined) {
     need(arguments, 2, "construct 'File'");
-    super(parts, options);
+    super(parts, options, asFile);
     this.#name = text(name);
     this.#time = options?.lastModified === undefined ? Date.now() : Math.trunc(+options.lastModified) || 0;
   }
@@ -763,6 +772,32 @@ class File extends Blob {
   get webkitRelativePath() { return ''; }
 }
 expose(File);
+
+/**
+ * The blobs that a structured clone of `root` meets, each once. The clone itself calls the getters, so
+ * this one leaves them out.
+ */
+const findBlobs = root => {
+  const seen = new Set([root]), found = [];
+  const add = v => { if (typeof v === 'object' && v !== null) seen.add(v); };
+  // A set gives what was added to it on the way, too.
+  for (const o of seen) {
+    if (Content.is(o)) { found.push(o); continue; }
+    if (isBytes(o)) continue;
+    if (o instanceof Map) o.forEach((v, k) => { add(k); add(v); });
+    else if (o instanceof Set) o.forEach(add);
+    for (const k of Object.keys(o)) add(Object.getOwnPropertyDescriptor(o, k)?.value);
+  }
+  return found;
+};
+/** Blobs as plain values, for their way to another world, and back. */
+const packBlobs = blobs => blobs.map(b => {
+  const bytes = rawBytes(b);
+  // V8 takes the whole buffer along, whatever part of it a view shows.
+  const all = [bytes.byteLength === bytes.buffer.byteLength ? bytes : bytes.slice(), Content.type(b)];
+  return b instanceof File ? [...all, b.name, b.lastModified] : all;
+});
+const unpackBlobs = all => all.map(([bytes, type, name, lastModified]) => name === undefined ? makeBlob(bytes, type) : new File(new Raw(bytes, type), name, { lastModified }));
 
 let entriesOf;
 class FormData {
@@ -1687,5 +1722,6 @@ return {
   ReadableStreamDefaultController, WritableStream, WritableStreamDefaultWriter, WritableStreamDefaultController, TransformStream,
   TransformStreamDefaultController, ByteLengthQueuingStrategy, CountQueuingStrategy, TextEncoderStream,
   TextDecoderStream, XMLHttpRequest, XMLHttpRequestEventTarget, XMLHttpRequestUpload, EventSource, WebSocket, CloseEvent, fetch, beacon,
+  findBlobs, packBlobs, unpackBlobs,
 };
 }"#
