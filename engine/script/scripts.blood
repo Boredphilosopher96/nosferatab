@@ -527,7 +527,7 @@ pub struct LoadResult {
 /// Whether the page's load has got there.
 pub fn has_reached(h: Host, until: Until) -> bool {
     let busy = h.page.with({ mut p => p.loads_pending() > 0 || !p.later.is_empty() }) ?? false
-    let elsewhere = until == .Idle && (has_letters(h) || workers_are_busy(h))
+    let elsewhere = until == .Idle && (has_letters(h) || workers_are_busy(h) || fleet_is_busy(h))
     h.realm() { mut r =>
         match until {
             .Parsed => r.loader.phase == .Resources || r.loader.phase == .Done
@@ -551,6 +551,7 @@ pub fn begin_load(h: Host, move url: nt.net.Url, bytes: [u8], charset: view str)
         r.loader = Loader.new()
         r.loader.phase = .Parsing
     }
+    enter_fleet(h, 0)
 }
 
 /// Loads a page and runs it until it is where `until` says, or until `timeout_ms` of page time
@@ -581,17 +582,18 @@ pub fn load(h: Host, url: view str, until: Until, timeout_ms: f64) -> LoadResult
 /// with [[interface_table]]. `hosts` is what the function that V8 calls looks pages up in, and
 /// `group` comes from [[Hosts.reserve]].
 pub fn Host.open(move page: nt.page.Page, hosts: Hosts, group: u32) -> Host needs { Js, std.sys.Clock } {
-    open_host(move page, hosts, group, .None)
+    open_host(move page, hosts, group, .None, FleetRef.none())
 }
 
 /// The same for a worker, which has a `duty`.
-fn open_host(move page: nt.page.Page, hosts: Hosts, group: u32, move duty: Option<Duty>) -> Host needs { Js, std.sys.Clock } {
+fn open_host(move page: nt.page.Page, hosts: Hosts, group: u32, move duty: Option<Duty>, fleet: FleetRef) -> Host needs { Js, std.sys.Clock } {
     page.styles.motion.telling = true
     let realm = Realm.new(mut page.names, Timeline.new(page.options.virtual_time, std.sys.Clock.now()))
     realm.started_ms = std.sys.Clock.wall().ns.to_f64() / 1_000_000.0
     let state = WebState.new(page.key)
     state.workers.hosts = hosts
     state.duty = move duty
+    state.fleet = fleet
     let web = WebState.open(move state)
     let h = Host { page: nt.page.Handle.open(move page), objects: Objects.open(), events: Realm.open(move realm), group, web }
     hosts.set(group, .Open { host: h })
@@ -602,6 +604,7 @@ fn open_host(move page: nt.page.Page, hosts: Hosts, group: u32, move duty: Optio
 /// Closes the page's worlds and frees the page. Never inside a call from one of its scripts.
 pub fn Host.close(h: Host, hosts: Hosts) needs { Js } {
     close_workers(h)
+    leave_fleet(h)
     for a in h.realm({ mut r => r.timers.clear() }) ?? [] { drop_action(a) }
     let held = h.realm() { mut r =>
         let values: Vec<Value> = [w.global for w in r.worlds]
@@ -624,13 +627,23 @@ pub fn Host.close(h: Host, hosts: Hosts) needs { Js } {
     let lost: Vec<Message> = []
     let _ = h.realm() { mut r =>
         while r.jobs.pop_front() is .Some(j) {
-            if j is .Web { job: .WindowMessage { message, .. } } { lost.push(message) }
+            match move j {
+                .Web { job: .WindowMessage { message, .. } } => lost.push(message)
+                .Web { job: .Letter { letter: .Fleet { news } } } => { if news.message is .Some(m) { lost.push(m) } }
+                _ => {}
+            }
         }
     }
     drop_messages(h, lost)
     let ports = h.with_web({ mut w => w.ports.take_all() }) ?? []
     close_ends(h, ports)
-    if h.with_web({ mut w => w.inbox }) is .Some(inbox) { inbox.close() }
+    let mail = h.with_web({ mut w => std.mem.take(mut w.fleet_mail) }) ?? []
+    if h.with_web({ mut w => w.inbox }) is .Some(inbox) {
+        for l in move inbox.take() { match move l { .Fleet { news } => mail.push(news), _ => {} } }
+        inbox.close()
+    }
+    for n in move mail { if n.message is .Some(m) { drop_messages(h, [m]) } }
+    if h.with_web({ mut w => w.owns_fleet }) == .Some(true) { fleet_of(h).close(hosts) }
     if with_objects(h.objects, { mut o => std.mem.take(mut o.react) }) is .Some(.Some(r)) { Js.drop_value(r.function) }
     hosts.set(h.group, .Reserved)
     h.page.close()
@@ -648,6 +661,7 @@ pub fn open_world(h: Host, name: view str) -> World needs { Js } {
     if is_worker(h) {
         make_worker_world(h, world)
         open_net(h, world)
+        if crew_of(h) != 0 { open_service_scope(h, world) }
         return world
     }
     if run_script(h, world, WORLD_SETUP, "", 1) is .Some(v) { Js.drop_value(v) }

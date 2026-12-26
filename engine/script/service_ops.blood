@@ -1,0 +1,281 @@
+/// What the JavaScript in `service.blood` asks of the [[Fleet]], and how news gets there. Answers to
+/// questions come back as news too, so that scripts learn of everything in the order in which it happened.
+namespace nt.script
+
+const FLEET_LOOK: u32 = 0x5c10
+const FLEET_ASK: u32 = 0x5c11
+const FLEET_POST: u32 = 0x5c12
+const FLEET_HOOK: u32 = 0x5c13
+const FLEET_LIVED: u32 = 0x5c14
+
+priv fn service_members_inside(mut t: Vec<Member>) {
+    m(mut t, "__fleetLook", "", FLEET_LOOK)
+    m(mut t, "__fleetAsk", "lSSsS", FLEET_ASK)
+    m(mut t, "__fleetPost", "Soo", FLEET_POST)
+    m(mut t, "__fleetHook", "f", FLEET_HOOK)
+    m(mut t, "__fleetLived", "bb", FLEET_LIVED)
+}
+
+priv fn service_call(c: Call, args: [Arg], text: view str) needs { Js } {
+    let h = c.host
+    match c.op {
+        FLEET_LOOK => {
+            let fleet = need_fleet(h)
+            let (owner, url) = h.page.with({ mut p => (p.net_owner, p.url.clone()) }) ?? (0u32, nt.net.Url.blank())
+            let crew = crew_of(h)
+            Js.ret_text(fleet.with({ mut f => f.look(owner, url, crew) }) ?? "{}")
+        }
+        FLEET_ASK => ask_fleet(c, args, text)
+        FLEET_POST => post_to_fleet(c, args, text)
+        FLEET_HOOK => {
+            let hook = Js.keep(Value { raw: arg(args, 0).handle })
+            let mail = h.with_web() { mut w =>
+                w.fleet_hooks.push((c.world, hook))
+                std.mem.take(mut w.fleet_mail)
+            } ?? []
+            for news in move mail { queue(h, .Web { job: .Letter { letter: .Fleet { news } } }) }
+            Js.ret_undefined()
+        }
+        FLEET_LIVED => {
+            let crew = crew_of(h)
+            let _ = fleet_of(h).with({ mut f => f.lived(crew, arg_bool(args, 0), arg_bool(args, 1)) })
+            Js.ret_undefined()
+        }
+        _ => Js.throw_type("Illegal invocation")
+    }
+}
+
+/// What a script finds when it first looks.
+priv fn Fleet.look(mut f: Fleet, owner: u32, url: nt.net.Url, crew: u32) -> str {
+    let controller = "null"
+    for c in f.clients { if c.owner == owner { controller = f.crew_json(c.crew) } }
+    let own = "null"
+    if f.find_crew(crew) is .Some(i) && f.find_registration(f.crews[i].registration) is .Some(k) { own = f.registration_json(k) }
+    let ready = "null"
+    if f.find_match(url) is .Some(k) && f.registrations[k].active != 0 { ready = f.registration_json(k) }
+    // A script that runs for the first time has no registration, only the scope that it was given.
+    let scope = ""
+    for e in f.errands { if e.crew == crew { scope = e.scope.clone() } }
+    "{\"crew\":${f.crew_json(crew)},\"scope\":${std.json.encode(scope)},\"controller\":$controller,\"registration\":$own,\"ready\":$ready}"
+}
+
+priv fn id_from(text: view str) -> u32 { std.num.min(std.num.parse_u64(text) ?? 0, 0xffff_ffff).to_u32() }
+
+priv fn refused(c: Call, kind: view str, message: view str) needs { Js } { ret_texts(c, [kind.to_owned(), message.to_owned()]) }
+
+/// The arguments are a ticket for the answer, what is asked, and up to three texts. Answers with the
+/// kind and message of an error when that is known at once.
+priv fn ask_fleet(c: Call, args: [Arg], text: view str) needs { Js } {
+    let h = c.host
+    let ticket = arg_u32(args, 0)
+    let (first, third) = (arg_text(args, 2, text), arg_text(args, 4, text))
+    let fleet = need_fleet(h)
+    let .Some(inbox) = h.with_web({ mut w => w.inbox }) else { return }
+    let .Some((base, own)) = h.page.with({ mut p => (p.base_url.clone(), p.url.clone()) }) else { return }
+    let origin = own.origin()
+    let crew = crew_of(h)
+    let id: u32 = id_from(first)
+    match arg_text(args, 1, text) {
+        "register" => {
+            let given: Option<str> = if arg(args, 3).kind == TEXT { Option.Some(arg_text(args, 3, text).to_owned()) } else { Option.None }
+            return register(c, fleet, ticket, first, given, third)
+        }
+        "get" => {
+            let to = nt.net.Url.parse(first, .Some(base))
+            let theirs = match to { .Some(u) => u.origin(), .None => "null" }
+            if theirs != origin { return refused(c, "SecurityError", "Failed to get a ServiceWorkerRegistration: The origin of the provided documentURL ('$theirs') does not match the current origin ('$origin').") }
+            let _ = fleet.with() { mut f =>
+                let found = if to is .Some(u) && f.find_match(u) is .Some(k) { f.registration_json(k) } else { "null" }
+                settle_ticket(inbox, ticket, found)
+            }
+        }
+        "all" => {
+            let _ = fleet.with() { mut f =>
+                let out: Vec<str> = []
+                for k in 0..f.registrations.len() { if f.registrations[k].origin == origin && !f.registrations[k].is_gone { out.push(f.registration_json(k)) } }
+                settle_ticket(inbox, ticket, "[${std.text.join(out, ",")}]")
+            }
+        }
+        "update" => {
+            let gone = fleet.with() { mut f =>
+                if f.find_registration(id) is .Some(k) && !f.registrations[k].is_gone {
+                    let due = f.now
+                    // Whoever asks need not wait for the browser's own look.
+                    let scope = f.registrations[k].scope.clone()
+                    f.errands.retain({ e => e.scope != scope || e.ticket != 0 || e.stage != .New })
+                    f.errands.push(f.update_of(k, inbox, ticket, due))
+                    false
+                } else { true }
+            } ?? true
+            if gone { return refused(c, "TypeError", "Failed to update a ServiceWorker for scope ('${arg_text(args, 3, text)}') with script ('$third'): Not found") }
+        }
+        "unregister" => {
+            let _ = fleet.with() { mut f =>
+                if f.find_registration(id) is .Some(k) {
+                    let (scope, due) = (f.registrations[k].scope.clone(), f.now)
+                    let url = nt.net.Url.parse(scope, .None) ?? nt.net.Url.blank()
+                    f.errands.push(Errand { kind: .Unregister, scope, url, is_module: false, via: "", inbox, ticket, due, stage: .New, crew: 0, loaded: [] })
+                } else { settle_ticket(inbox, ticket, "false") }
+            }
+        }
+        "skip" => {
+            let _ = fleet.with({ mut f => f.skip(crew, inbox, ticket) })
+        }
+        "claim" => {
+            if fleet.with({ mut f => f.claim(crew) }) != .Some(true) { return refused(c, "InvalidStateError", "Only the active worker can claim clients.") }
+            settle_ticket(inbox, ticket, "null")
+        }
+        "clients" => {
+            // `first` has "w" for windows, "d" for workers, and "u" for those of other workers.
+            let _ = fleet.with() { mut f =>
+                let out: Vec<str> = []
+                for x in f.clients {
+                    if x.url.origin() != origin && x.url.is_http() || x.crew != crew && (!first.contains("u") || !x.url.is_http()) { continue }
+                    if first.contains(if x.is_window { "w" } else { "d" }) { out.push(client_json(x)) }
+                }
+                settle_ticket(inbox, ticket, "[${std.text.join(out, ",")}]")
+            }
+        }
+        "client" => {
+            let _ = fleet.with() { mut f =>
+                let found = "null"
+                for x in f.clients { if x.id == first && (x.crew == crew || x.url.origin() == origin) { found = client_json(x) } }
+                settle_ticket(inbox, ticket, found)
+            }
+        }
+        "visit" => {
+            let to = nt.net.Url.parse(third, .Some(base))
+            let group = fleet.with() { mut f =>
+                for x in f.clients { if x.id == first && x.crew == crew && x.is_window { return Option.Some(x.group) } }
+                .None
+            } ?? .None
+            let .Some(g) = group else { return refused(c, "TypeError", "This service worker is not the client's active service worker.") }
+            let .Some(url) = to else { return refused(c, "TypeError", "'$third' is not a valid URL.") }
+            let hosts = h.with_web({ mut w => w.workers.hosts }) ?? Hosts { raw: 0 }
+            if hosts.find(g) is .Some(page) { want(page, Navigation { url: url.href(), replaces: false, reloads: false }) }
+            // Whoever loads the page doesn't say when it is there.
+            settle_ticket(inbox, ticket, "null")
+        }
+        "preload" => {
+            let _ = fleet.with() { mut f =>
+                if f.find_registration(id) is .Some(k) {
+                    if arg(args, 3).kind == TEXT { f.registrations[k].preload_header = arg_text(args, 3, text).to_owned() }
+                    if !third.is_empty() { f.registrations[k].preloads = third == "on" }
+                    settle_ticket(inbox, ticket, f.registration_json(k))
+                }
+            }
+        }
+        _ => {}
+    }
+    Js.ret_undefined()
+}
+
+/// The checks that need no network. `how` has the words `module`, `imports`, `all` and `none`.
+priv fn register(c: Call, fleet: FleetRef, ticket: u32, word: view str, given: Option<str>, how: view str) needs { Js } {
+    let .Some(inbox) = c.host.with_web({ mut w => w.inbox }) else { return }
+    let .Some((base, own)) = c.host.page.with({ mut p => (p.base_url.clone(), p.url.clone()) }) else { return }
+    let start = "Failed to register a ServiceWorker: "
+    let origin = own.origin()
+    if !own.is_http() { return refused(c, "TypeError", "${start}The URL protocol of the current origin ('${if own.scheme == "file" { "null" } else { origin }}') is not supported.") }
+    let .Some(url) = nt.net.Url.parse(word, .Some(base.clone())) else { return refused(c, "TypeError", "${start}The URL protocol of the script ('$word/') is not supported.") }
+    url.fragment = ""
+    let href = url.without_fragment()
+    if !url.is_http() { return refused(c, "TypeError", "${start}The URL protocol of the script ('$href') is not supported.") }
+    let scope_url = match given { .Some(s) => nt.net.Url.parse(s, .Some(base)), .None => nt.net.Url.parse("./", .Some(url.clone())) }
+    let .Some(to) = scope_url else { return refused(c, "TypeError", "${start}The URL protocol of the scope ('${given ?? ""}/') is not supported.") }
+    let scope = to.without_fragment()
+    if url.origin() != origin { return refused(c, "SecurityError", "${start}The origin of the provided scriptURL ('${url.origin()}') does not match the current origin ('$origin').") }
+    if !to.is_http() { return refused(c, "TypeError", "${start}The URL protocol of the scope ('$scope') is not supported.") }
+    if to.origin() != origin { return refused(c, "SecurityError", "${start}The origin of the provided scope ('${to.origin()}') does not match the current origin ('$origin').") }
+    for path in [to.path.clone(), url.path.clone()] {
+        let low = std.text.ascii_lower_str(path)
+        if low.contains("%2f") || low.contains("%5c") { return refused(c, "TypeError", "${start}The provided scope ('$scope') or scriptURL ('$href') includes a disallowed escape character.") }
+    }
+    let via = if how.contains("all") { "all" } else if how.contains("none") { "none" } else { "imports" }
+    let _ = fleet.with() { mut f =>
+        let due = f.now
+        f.errands.push(Errand { kind: .Register, scope: scope.clone(), url: url.clone(), is_module: how.contains("module"), via: via.clone(), inbox, ticket, due, stage: .New, crew: 0, loaded: [] })
+    }
+    Js.ret_undefined()
+}
+
+/// Sends a message to version `w3` of a service worker or to client `c5f0...`.
+priv fn post_to_fleet(c: Call, args: [Arg], text: view str) needs { Js } {
+    let h = c.host
+    let to = arg_text(args, 0, text)
+    let given = own_arg(arg(args, 1), text)
+    let made = make_message(c, given, arg(args, 2), .None)
+    Js.drop_value(given)
+    let .Some(message) = made else { return }
+    let owner = h.page.with({ mut p => p.net_owner }) ?? 0
+    let crew = crew_of(h)
+    let id = to[1..]
+    let slot = Option.Some(move message)
+    let _ = fleet_of(h).with() { mut f =>
+        let news = FleetNews { about: "", message: std.mem.replace(mut slot, .None), body: [] }
+        if to.starts_with("w") {
+            let .Some(k) = f.find_crew(id_from(id)) else {
+                slot = std.mem.replace(mut news.message, .None)
+                return
+            }
+            let (from, origin) = ("null", f.crews[k].url.origin())
+            for x in f.clients { if x.owner == owner { from = client_json(x) } }
+            news.about = "{\"k\":\"message\",\"c\":$from,\"w\":${f.crew_json(crew)},\"o\":${std.json.encode(origin)}}"
+            f.crews[k].queue.push(move news)
+            return
+        }
+        for x in f.clients {
+            if x.id != id { continue }
+            news.about = "{\"k\":\"message\",\"w\":${f.crew_json(crew)},\"o\":${std.json.encode(x.url.origin())}}"
+            x.inbox.put(.Fleet { news })
+            return
+        }
+        slot = std.mem.replace(mut news.message, .None)
+    }
+    // Whom it was for is gone.
+    if slot is .Some(m) { drop_messages(h, [m]) }
+    Js.ret_undefined()
+}
+
+/// Hands news to the scripts of a page or a service worker, and dispatches the event that they left.
+fn hear_fleet(h: Host, move news: FleetNews) needs { Js } {
+    let hooks = h.with_web({ mut w => w.fleet_hooks.clone() }) ?? []
+    if hooks.is_empty() {
+        // Only messages wait for a script that listens. The rest is found when one looks.
+        if news.message.is_some() {
+            let slot = Option.Some(move news)
+            let _ = h.with_web({ mut w => if std.mem.replace(mut slot, .None) is .Some(n) { w.fleet_mail.push(n) } })
+        }
+        return
+    }
+    let FleetNews { about, message, body } = move news
+    let left = message
+    for x in hooks {
+        let (world, hook) = x
+        let opened: Option<Opened> = .None
+        if std.mem.replace(mut left, .None) is .Some(m) {
+            match try open_message(h, world, m) {
+                .Ok(o) => { opened = .Some(o) }
+                .Err(e) => Js.drop_value(e.value)
+            }
+        }
+        let args = [Js.text(about), Js.undefined(), Js.undefined(), if body.is_empty() { Js.undefined() } else { Js.bytes(world, body) }]
+        if opened is .Some(o) {
+            args[1] = o.data
+            args[2] = Js.array(world, o.ports)
+            for p in o.ports { Js.drop_value(p) }
+        }
+        call_plain(h, world, hook, args)
+        for a in args { Js.drop_value(a) }
+        fire_left(h, world)
+    }
+}
+
+/// Gives the global scope of a service worker what a dedicated one doesn't have.
+fn open_service_scope(h: Host, world: World) needs { Js } {
+    let .Some(setup) = run_script(h, world, SERVICE_SETUP, "", 1) else { return }
+    let inside = Js.object(world, ObjectRef { interface: INSIDE, id: 0 })
+    call_plain(h, world, setup, [inside])
+    Js.drop_value(inside)
+    Js.drop_value(setup)
+}
