@@ -176,7 +176,11 @@ const visit = async (cases, i) => {
   const file = isPage ? cases : path.join(dir, 'page.html');
   if (!isPage) fs.writeFileSync(file, html(cases));
   const page = await browser.newPage({ viewport: VIEW });
-  await page.goto(isPage ? file : 'file://' + file, { waitUntil: isPage ? 'networkidle' : 'load' });
+  try { await page.goto(isPage ? file : 'file://' + file, { waitUntil: isPage ? 'networkidle' : 'load' }); } catch (e) {
+    bad++;
+    console.log(`page ${file}: Chromium: ${e.message.split('\n')[0]}`);
+    return;
+  }
   await page.evaluate(() => document.fonts.ready);
   const [ref, error] = await Promise.all([page.evaluate(SNAPSHOT), run(BROWSER, ['capture', file, '--out', dir, '--viewport', `${VIEW.width}x${VIEW.height}`, ...(isPage ? ['--wait', 'idle'] : [])])]);
   await page.close();
