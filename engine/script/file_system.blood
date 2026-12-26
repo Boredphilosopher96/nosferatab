@@ -1,0 +1,501 @@
+/// `navigator.storage` and the origin private file system behind it. After https://fs.spec.whatwg.org/ and,
+/// for what errors say, Blink's modules/file_system_access and modules/quota. The files are in
+/// engine/store/files.blood, which all tabs and workers of a context share.
+namespace nt.script
+
+const FS_ENTRY: u32 = 0x5c60
+const FS_NAMES: u32 = 0x5c61
+const FS_REMOVE: u32 = 0x5c62
+const FS_MOVE: u32 = 0x5c63
+const FS_BYTES: u32 = 0x5c64
+const FS_TIME: u32 = 0x5c65
+const FS_OPEN: u32 = 0x5c66
+const FS_READ: u32 = 0x5c67
+const FS_WRITE: u32 = 0x5c68
+const FS_CUT: u32 = 0x5c69
+const FS_SIZE: u32 = 0x5c6a
+const FS_CLOSE: u32 = 0x5c6b
+const FS_USAGE: u32 = 0x5c6c
+
+priv fn file_members_inside(mut t: Vec<Member>) {
+    m(mut t, "__fsEntry", "Sbbd", FS_ENTRY)
+    m(mut t, "__fsNames", "S", FS_NAMES)
+    m(mut t, "__fsRemove", "Sb", FS_REMOVE)
+    m(mut t, "__fsMove", "SS", FS_MOVE)
+    m(mut t, "__fsBytes", "S", FS_BYTES)
+    m(mut t, "__fsTime", "S", FS_TIME)
+    m(mut t, "__fsOpen", "Slb", FS_OPEN)
+    m(mut t, "__fsRead", "lodd", FS_READ)
+    m(mut t, "__fsWrite", "lodd", FS_WRITE)
+    m(mut t, "__fsCut", "ldd", FS_CUT)
+    m(mut t, "__fsSize", "l", FS_SIZE)
+    m(mut t, "__fsClose", "lbd", FS_CLOSE)
+    m(mut t, "__fsUsage", "", FS_USAGE)
+}
+
+/// How the scripts below know a fault. 0 is none.
+priv fn number_of_fault(f: Option<nt.store.FileFault>) -> f64 {
+    match f { .None => 0.0, .Some(.Missing) => -1.0, .Some(.WrongKind) => -2.0, .Some(.Busy) => -3.0, .Some(.Full) => -4.0, .Some(.NotEmpty) => -5.0 }
+}
+priv const NOT_OPEN: f64 = -6.0
+
+priv fn size_from(x: f64) -> u64 { if x >= 0.0 && x < 9007199254740992.0 { x.to_u64() } else if x > 0.0 { 1 << 53 } else { 0 } }
+
+priv fn file_call(c: Call, args: [Arg], text: view str) needs { Js } {
+    let h = c.host
+    let (origin, tab) = h.page.with() { mut p =>
+        let _ = p.storage()
+        (storage_key(p), p.tab)
+    } ?? ("null", 0u32)
+    if origin == "null" { return Js.throw_dom("SecurityError", "Storage directory access is denied because the context is sandboxed and lacks the 'allow-same-origin' flag.") }
+    let id = arg_u32(args, 0)
+    match c.op {
+        // The path, whether it is a folder, whether to make it, and the time.
+        FS_ENTRY => {
+            let now: Option<f64> = if arg_bool(args, 2) { .Some(arg(args, 3).number) } else { .None }
+            Js.ret_number(number_of_fault(with_store(h, { mut s => s.file_entry(origin, arg_text(args, 0, text), arg_bool(args, 1), now) }) ?? .None))
+        }
+        // Names, each with a `/` behind it for a folder.
+        FS_NAMES => {
+            let .Some(.Some(all)) = with_store(h, { mut s => s.file_names(origin, arg_text(args, 0, text)) }) else { return Js.ret_null() }
+            ret_texts(c, [if x.1 { "${x.0}/" } else { x.0.clone() } for x in all])
+        }
+        FS_REMOVE => Js.ret_number(number_of_fault(with_store(h, { mut s => s.remove_file(origin, arg_text(args, 0, text), arg_bool(args, 1)) }) ?? .None))
+        FS_MOVE => Js.ret_number(number_of_fault(with_store(h, { mut s => s.move_file(origin, arg_text(args, 0, text), arg_text(args, 1, text)) }) ?? .None))
+        // The bytes, the time and the type.
+        FS_BYTES => {
+            let path = arg_text(args, 0, text)
+            let .Some(.Some((bytes, modified))) = with_store(h, { mut s => s.file_bytes(origin, path) }) else { return Js.ret_null() }
+            ret_values(c, [Js.bytes(c.world, bytes), Js.number(modified), Js.text(mime_of_file(path))])
+        }
+        FS_TIME => match with_store(h, { mut s => s.file_time(origin, arg_text(args, 0, text)) }) {
+            .Some(.Some(t)) => Js.ret_number(t)
+            _ => Js.ret_null()
+        }
+        // The path, the place of the mode in `MODES`, and whether a draft begins with what is there.
+        FS_OPEN => {
+            let mode: nt.store.FileMode = match arg_u32(args, 1) { 0 => .ReadWrite, 1 => .ReadOnly, 2 => .Unsafe, 3 => .Siloed, _ => .Exclusive }
+            match with_store(h, { mut s => s.open_file(tab, origin, arg_text(args, 0, text), mode, arg_bool(args, 2)) }) {
+                .Some(.Ok(n)) => Js.ret_number(n.to_f64())
+                .Some(.Err(e)) => Js.ret_number(number_of_fault(.Some(e)))
+                .None => Js.ret_number(number_of_fault(.Some(.Missing)))
+            }
+        }
+        // A buffer, its length, and where to read.
+        FS_READ => {
+            let into = Value { raw: arg(args, 1).handle }
+            let (room, at) = (size_from(arg(args, 2).number), size_from(arg(args, 3).number))
+            let n = with_store(h) { mut s =>
+                s.read_file(tab, id) { b =>
+                    let from = std.num.min(at, b.len())
+                    let end = std.num.min(b.len(), from + room)
+                    let _ = Js.write_bytes(into, b[from..end])
+                    end - from
+                }
+            }
+            Js.ret_number(if n is .Some(.Some(n)) { n.to_f64() } else { NOT_OPEN })
+        }
+        FS_WRITE => {
+            let bytes = bytes_of(args, 1)
+            let done = with_store(h, { mut s => s.write_file(tab, id, size_from(arg(args, 2).number), bytes, arg(args, 3).number) })
+            Js.ret_number(if done is .Some(.Some(f)) { if f.is_some() { number_of_fault(f) } else { bytes.len().to_f64() } } else { NOT_OPEN })
+        }
+        FS_CUT => {
+            let done = with_store(h, { mut s => s.cut_file(tab, id, size_from(arg(args, 1).number), arg(args, 2).number) })
+            Js.ret_number(if done is .Some(.Some(f)) { number_of_fault(f) } else { NOT_OPEN })
+        }
+        FS_SIZE => Js.ret_number(if with_store(h, { mut s => s.read_file(tab, id, { b => b.len() }) }) is .Some(.Some(n)) { n.to_f64() } else { NOT_OPEN })
+        FS_CLOSE => {
+            let _ = with_store(h, { mut s => s.close_file(tab, id, arg_bool(args, 1), arg(args, 2).number) })
+            Js.ret_undefined()
+        }
+        FS_USAGE => {
+            let (files, caches, databases) = with_store(h, { mut s => s.usage(origin) }) ?? (0u64, 0u64, 0u64)
+            ret_values(c, [Js.number(files.to_f64()), Js.number(caches.to_f64()), Js.number(databases.to_f64())])
+        }
+        _ => Js.throw_type("Illegal invocation")
+    }
+}
+
+pub const FILE_SYSTEM_SETUP: str = r#"inside => {
+  const { defineProperty, getOwnPropertyDescriptor, getPrototypeOf, create } = Object, secret = {}, { now } = Date;
+  const [entry, names, remove, move, bytesOf, timeOf, open, read, write, cut, size, close, usage] =
+    ['Entry', 'Names', 'Remove', 'Move', 'Bytes', 'Time', 'Open', 'Read', 'Write', 'Cut', 'Size', 'Close', 'Usage'].map(name => inside['__fs' + name].bind(inside));
+  const later = inside.__dbLater.bind(inside);
+  /** Answers come with a task of their own, as from Chromium's browser process. Scripts count on that. */
+  const answer = async n => { await new Promise(done => later(done)); return n; };
+  const isPage = typeof Document === 'function', isDedicated = typeof DedicatedWorkerGlobalScope === 'function';
+  const net = name => inside.__net(name), { fileOf } = net('files'), Blob = net('Blob'), WritableStream = net('WritableStream');
+  const MODES = ['readwrite', 'read-only', 'readwrite-unsafe', 'siloed', 'exclusive'];
+  const MISSING = -1, WRONG_KIND = -2, BUSY = -3, FULL = -4, NOT_EMPTY = -5, NOT_OPEN = -6;
+  const LOCKED = 'An attempt was made to modify an object where modifications are not allowed.';
+  const only = (given, name) => { if (given !== secret) throw new TypeError(`Failed to construct '${name}': Illegal constructor`); };
+  const start = (o, method) => `Failed to execute '${method}' on '${o}': `;
+  const need = (args, n, o, method) => {
+    if (args.length < n) throw new TypeError(`${start(o, method)}${n} argument${n > 1 ? 's' : ''} required, but only ${args.length} present.`);
+  };
+  /** Throws what a number below 0 stands for. */
+  const check = (n, o, method, busy = LOCKED) => {
+    if (n >= 0) return n;
+    if (n === MISSING) throw new DOMException('A requested file or directory could not be found at the time an operation was processed.', 'NotFoundError');
+    if (n === WRONG_KIND) throw new DOMException('The path supplied exists, but was not an entry of requested type.', 'TypeMismatchError');
+    if (n === NOT_EMPTY) throw new DOMException('The object can not be modified in this way.', 'InvalidModificationError');
+    if (n === FULL) throw full(start(o, method) + 'No capacity available for this operation.');
+    throw new DOMException(start(o, method) + busy, 'NoModificationAllowedError');
+  };
+  const full = message => typeof QuotaExceededError === 'function' ? new QuotaExceededError(message) : new DOMException(message, 'QuotaExceededError');
+  /** Moves or deletes a file, which nobody else can open meanwhile. */
+  const alone = async (path, act, o, method, busy) => {
+    const id = open(path, 0, false);
+    if (id === WRONG_KIND || path === '') return check(await answer(act()), o, method, busy);
+    check(await answer(id), o, method, busy);
+    close(id, false, 0);
+    check(act(), o, method, busy);
+  };
+  /** The member of a dictionary with `[EnforceRange] unsigned long long`. */
+  const whole = (v, about) => {
+    v = Math.trunc(Number(v));
+    if (!(v >= 0 && v <= Number.MAX_SAFE_INTEGER)) throw new TypeError(about + "Value is outside the 'unsigned long long' value range.");
+    return v;
+  };
+  const isObject = v => typeof v === 'object' && v !== null || typeof v === 'function';
+  const options = (o, name, prefix) => {
+    if (o !== undefined && o !== null && !isObject(o)) throw new TypeError(`${prefix}The provided value is not of type '${name}'.`);
+    return o ?? {};
+  };
+  const oneOf = (v, all, prefix, type) => {
+    v = `${v}`;
+    if (!all.includes(v)) throw new TypeError(`${prefix}The provided value '${v}' is not a valid enum value of type ${type}.`);
+    return v;
+  };
+
+  /** Of a handle: its path and whether it is a folder. */
+  const held = new WeakMap();
+  const of = (o, C = FileSystemHandle, method = '') => {
+    if (!held.has(o) || !(o instanceof C)) throw new TypeError(`${method && start(C.name, method)}Illegal invocation`);
+    return held.get(o);
+  };
+  const lastName = path => path.slice(path.lastIndexOf('/') + 1), folderOf = path => path.slice(0, Math.max(path.lastIndexOf('/'), 0));
+  const handle = (path, isFolder) => new (isFolder ? FileSystemDirectoryHandle : FileSystemFileHandle)(secret, path);
+  const child = (folder, name, method) => {
+    if (name === '' || name === '.' || name === '..' || /[/\\]/.test(name)) throw new TypeError(`${start('FileSystemDirectoryHandle', method)}Name is not allowed.`);
+    return folder ? `${folder}/${name}` : name;
+  };
+  const text = v => `${v}`.toWellFormed();
+
+  class FileSystemHandle {
+    constructor(given, path, isFolder) { only(given, new.target.name); held.set(this, { path, isFolder }); }
+    get kind() { return of(this).isFolder ? 'directory' : 'file'; }
+    get name() { return lastName(of(this).path); }
+    async isSameEntry(other) {
+      const mine = of(this, FileSystemHandle, 'isSameEntry');
+      need(arguments, 1, 'FileSystemHandle', 'isSameEntry');
+      const theirs = held.get(other);
+      if (!theirs) throw new TypeError(`${start('FileSystemHandle', 'isSameEntry')}parameter 1 is not of type 'FileSystemHandle'.`);
+      return mine.path === theirs.path && mine.isFolder === theirs.isFolder;
+    }
+    async queryPermission(descriptor = undefined) { of(this, FileSystemHandle, 'queryPermission'); modeOf(descriptor, 'queryPermission'); return 'granted'; }
+    async remove(given = undefined) {
+      const { path } = of(this, FileSystemHandle, 'remove');
+      const whole = !!options(given, 'FileSystemRemoveOptions', start('FileSystemHandle', 'remove')).recursive;
+      // The root itself stays.
+      await alone(path, () => remove(path, whole || path === ''), 'FileSystemHandle', 'remove');
+    }
+    async requestPermission(descriptor = undefined) { of(this, FileSystemHandle, 'requestPermission'); modeOf(descriptor, 'requestPermission'); return 'granted'; }
+  }
+  const modeOf = (descriptor, method) => {
+    const prefix = start('FileSystemHandle', method), { mode } = options(descriptor, 'FileSystemHandlePermissionDescriptor', prefix);
+    if (mode !== undefined) oneOf(mode, ['read', 'readwrite'], `${prefix}Failed to read the 'mode' property from 'FileSystemHandlePermissionDescriptor': `, 'FileSystemPermissionMode');
+  };
+
+  class FileSystemFileHandle extends FileSystemHandle {
+    constructor(given, path) { super(given, path, false); }
+    async createWritable(given = undefined) {
+      const { path } = of(this, FileSystemFileHandle, 'createWritable'), prefix = start('FileSystemFileHandle', 'createWritable'), o = options(given, 'FileSystemCreateWritableOptions', prefix);
+      const keeps = !!o.keepExistingData;
+      const mode = o.mode === undefined ? 'siloed' : oneOf(o.mode, ['exclusive', 'siloed'], `${prefix}Failed to read the 'mode' property from 'FileSystemCreateWritableOptions': `, 'FileSystemWritableFileStreamMode');
+      return new FileSystemWritableFileStream(secret, check(await answer(open(path, MODES.indexOf(mode), keeps)), 'FileSystemFileHandle', 'createWritable'), mode);
+    }
+    async getFile() {
+      const { path } = of(this, FileSystemFileHandle, 'getFile'), found = bytesOf(path);
+      const n = await answer(found ? 0 : entry(path, false, false, 0) || MISSING);
+      check(n);
+      const [bytes, time, type] = found;
+      return fileOf(bytes, lastName(path), type, time, () => { const at = timeOf(path); return at === null ? 'NotFoundError' : at === time ? '' : 'NotReadableError'; });
+    }
+    async move(to, name) {
+      const mine = of(this, FileSystemFileHandle, 'move'), what = ['FileSystemFileHandle', 'move'];
+      need(arguments, 1, ...what);
+      let folder = folderOf(mine.path);
+      if (held.get(to)?.isFolder) {
+        folder = held.get(to).path;
+        name = arguments.length > 1 ? text(name) : lastName(mine.path);
+      } else {
+        if (arguments.length > 1) throw new TypeError(`${start(...what)}parameter 1 is not of type 'FileSystemDirectoryHandle'.`);
+        name = text(to);
+      }
+      if (name === '' || name === '.' || name === '..' || /[/\\]/.test(name)) throw new TypeError(`${start(...what)}Name is not allowed.`);
+      const path = folder ? `${folder}/${name}` : name;
+      await alone(mine.path, () => move(mine.path, path), ...what, `Failed to move ${lastName(mine.path)}. A FileSystemHandle cannot be moved while it is locked.`);
+      mine.path = path;
+    }
+  }
+
+  /** What `entries`, `keys` and `values` answer. */
+  const steps = new WeakMap();
+  const walker = Object.setPrototypeOf({
+    async next() {
+      const s = steps.get(this);
+      if (!s) throw new TypeError('Illegal invocation');
+      if (s.isDone) return { value: undefined, done: true };
+      if (!s.all) {
+        const all = await answer(names(s.path));
+        s.all ??= all ?? check(MISSING);
+      }
+      if (s.i >= s.all.length) { s.isDone = true; return { value: undefined, done: true }; }
+      const shown = s.all[s.i++], isFolder = shown.endsWith('/'), name = isFolder ? shown.slice(0, -1) : shown;
+      const value = s.kind === 'keys' ? name : handle(s.path ? `${s.path}/${name}` : name, isFolder);
+      return { value: s.kind === 'entries' ? [name, value] : value, done: false };
+    },
+    async return(value) {
+      const s = steps.get(this);
+      if (!s) throw new TypeError('Illegal invocation');
+      s.isDone = true;
+      return { value, done: true };
+    },
+  }, getPrototypeOf(getPrototypeOf(async function* () { }.prototype)));
+  defineProperty(walker, Symbol.toStringTag, { value: 'FileSystemDirectoryHandle AsyncIterator', configurable: true });
+  const walk = (o, kind) => {
+    const { path } = of(o, FileSystemDirectoryHandle, kind), it = create(walker);
+    steps.set(it, { path, kind, i: 0, all: null, isDone: false });
+    return it;
+  };
+
+  class FileSystemDirectoryHandle extends FileSystemHandle {
+    constructor(given, path) { super(given, path, true); }
+    async getDirectoryHandle(name, given = undefined) { return get(this, arguments, true, 'getDirectoryHandle'); }
+    async getFileHandle(name, given = undefined) { return get(this, arguments, false, 'getFileHandle'); }
+    async removeEntry(name, given = undefined) {
+      const { path } = of(this, FileSystemDirectoryHandle, 'removeEntry'), what = ['FileSystemDirectoryHandle', 'removeEntry'];
+      need(arguments, 1, ...what);
+      name = text(name);
+      const whole = !!options(given, 'FileSystemRemoveOptions', start(...what)).recursive;
+      const gone = child(path, name, 'removeEntry');
+      await alone(gone, () => remove(gone, whole), ...what);
+    }
+    async resolve(other) {
+      const { path } = of(this, FileSystemDirectoryHandle, 'resolve');
+      need(arguments, 1, 'FileSystemDirectoryHandle', 'resolve');
+      const theirs = held.get(other);
+      if (!theirs) throw new TypeError(`${start('FileSystemDirectoryHandle', 'resolve')}parameter 1 is not of type 'FileSystemHandle'.`);
+      if (theirs.path === path) return theirs.isFolder ? [] : null;
+      if (path && !theirs.path.startsWith(`${path}/`)) return null;
+      return theirs.path.slice(path ? path.length + 1 : 0).split('/');
+    }
+    entries() { return walk(this, 'entries'); }
+    keys() { return walk(this, 'keys'); }
+    values() { return walk(this, 'values'); }
+  }
+  const get = async (o, args, isFolder, method) => {
+    const { path } = of(o, FileSystemDirectoryHandle, method), what = ['FileSystemDirectoryHandle', method];
+    need(args, 1, ...what);
+    const name = text(args[0]), make = !!options(args[1], isFolder ? 'FileSystemGetDirectoryOptions' : 'FileSystemGetFileOptions', start(...what)).create;
+    const to = child(path, name, method);
+    check(await answer(entry(to, isFolder, make, now())), ...what);
+    return handle(to, isFolder);
+  };
+  defineProperty(FileSystemDirectoryHandle.prototype, Symbol.asyncIterator, { value: FileSystemDirectoryHandle.prototype.entries, writable: true, configurable: true });
+
+  // Writable streams
+
+  const isBuffer = v => ArrayBuffer.isView(v) || v instanceof ArrayBuffer;
+  const copyOf = v => (ArrayBuffer.isView(v) ? new Uint8Array(v.buffer, v.byteOffset, v.byteLength) : new Uint8Array(v)).slice();
+  const encode = inside.__encode.bind(inside), WRITE = start('FileSystemWritableFileStream', 'write');
+  const ready = new WeakSet();
+  /** What a script gave to `write`, as [[FileSystemWritableFileStream]] wants it. */
+  const params = data => {
+    if (ready.has(data)) return data;
+    let p;
+    const plain = v => isBuffer(v) ? copyOf(v) : v instanceof Blob ? v : text(v);
+    if (isBuffer(data) || data instanceof Blob) p = { type: 'write', data: plain(data) };
+    else if (data === null || data === undefined) throw new TypeError(WRITE + "The provided value is not of type 'WriteParams'.");
+    else if (typeof data !== 'object' && typeof data !== 'function') p = { type: 'write', data: text(data) };
+    else {
+      const about = name => `${WRITE}Failed to read the '${name}' property from 'WriteParams': `;
+      const number = name => { const v = data[name]; return v === undefined || v === null ? v : whole(v, about(name)); };
+      const given = data.data, position = number('position'), size = number('size'), { type } = data;
+      if (type === undefined) throw new TypeError(about('type') + 'Required member is undefined.');
+      p = { type: oneOf(type, ['write', 'seek', 'truncate'], about('type'), 'WriteCommandType'), data: given === undefined || given === null ? given : plain(given), position, size };
+    }
+    ready.add(p);
+    return p;
+  };
+  const wrong = text => new DOMException(`${WRITE}Invalid params passed. ${text}`, 'SyntaxError');
+  const dropped = new FinalizationRegistry(id => close(id, false, 0));
+  class FileSystemWritableFileStream extends WritableStream {
+    #mode;
+    constructor(given, id, mode) {
+      only(given, 'FileSystemWritableFileStream');
+      let at = 0;
+      const token = {};
+      const end = keeps => { close(id, keeps, now()); dropped.unregister(token); };
+      super({
+        async write(chunk) {
+          try {
+            const { type, data, position, size: length } = params(chunk);
+            if (type === 'seek') {
+              if (position === undefined || position === null) throw wrong('seek requires a position argument');
+              at = position;
+            } else if (type === 'truncate') {
+              if (length === undefined || length === null) throw wrong('truncate requires a size argument');
+              check(cut(id, length, now()), 'FileSystemWritableFileStream', 'write');
+              at = Math.min(at, length);
+            } else {
+              if (data === undefined) throw wrong('write requires a data argument');
+              if (data === null) throw new TypeError(`${WRITE}Invalid params passed. write requires a non-null data`);
+              const from = position ?? at, bytes = typeof data === 'string' ? encode(data) : data instanceof Blob ? await data.bytes() : data;
+              at = from + check(write(id, bytes, from, now()), 'FileSystemWritableFileStream', 'write');
+            }
+          } catch (e) { end(false); throw e; }
+        },
+        close() { end(true); },
+        abort() { end(false); },
+      });
+      this.#mode = mode;
+      dropped.register(this, id, token);
+    }
+    get mode() { return this.#mode; }
+    async seek(position) {
+      this.#mode;
+      need(arguments, 1, 'FileSystemWritableFileStream', 'seek');
+      return through(this, params({ type: 'seek', position: whole(position, start('FileSystemWritableFileStream', 'seek')) }));
+    }
+    async truncate(size) {
+      this.#mode;
+      need(arguments, 1, 'FileSystemWritableFileStream', 'truncate');
+      return through(this, params({ type: 'truncate', size: whole(size, start('FileSystemWritableFileStream', 'truncate')) }));
+    }
+    async write(data) {
+      this.#mode;
+      need(arguments, 1, 'FileSystemWritableFileStream', 'write');
+      return through(this, params(data));
+    }
+  }
+  const through = (stream, p) => {
+    const writer = stream.getWriter(), done = writer.write(p);
+    writer.releaseLock();
+    return done;
+  };
+
+  // Access handles
+
+  class FileSystemSyncAccessHandle {
+    #id; #mode; #at = 0; #isOpen = true;
+    constructor(given, id, mode) { only(given, 'FileSystemSyncAccessHandle'); this.#id = id; this.#mode = mode; }
+    #check(n, method, text = 'The file was already closed') {
+      if (n === NOT_OPEN) throw new DOMException(start('FileSystemSyncAccessHandle', method) + text, 'InvalidStateError');
+      return check(n, 'FileSystemSyncAccessHandle', method);
+    }
+    #place(method, buffer, given) {
+      const prefix = start('FileSystemSyncAccessHandle', method);
+      if (!isBuffer(buffer) && !(typeof SharedArrayBuffer === 'function' && buffer instanceof SharedArrayBuffer)) throw new TypeError(`${prefix}parameter 1 is not of type 'ArrayBuffer'.`);
+      const { at } = options(given, 'FileSystemReadWriteOptions', prefix);
+      const place = at === undefined ? this.#at : whole(at, `${prefix}Failed to read the 'at' property from 'FileSystemReadWriteOptions': `);
+      if (!this.#isOpen) this.#check(NOT_OPEN, method, 'The access handle was already closed');
+      return place;
+    }
+    #mayWrite(method) {
+      if (this.#mode === 'read-only') throw new DOMException(`${start('FileSystemSyncAccessHandle', method)}Cannot write to access handle in 'read-only' mode`, 'NoModificationAllowedError');
+    }
+    close() { if (this.#isOpen) close(this.#id, false, 0); this.#isOpen = false; }
+    flush() { this.#check(size(this.#id), 'flush'); this.#mayWrite('flush'); }
+    getSize() { return this.#check(size(this.#id), 'getSize'); }
+    read(buffer, given = undefined) {
+      need(arguments, 1, 'FileSystemSyncAccessHandle', 'read');
+      const from = this.#place('read', buffer, given), n = this.#check(read(this.#id, buffer, buffer.byteLength, from), 'read');
+      this.#at = from + n;
+      return n;
+    }
+    truncate(to) {
+      need(arguments, 1, 'FileSystemSyncAccessHandle', 'truncate');
+      to = whole(to, start('FileSystemSyncAccessHandle', 'truncate'));
+      this.#check(size(this.#id), 'truncate');
+      this.#mayWrite('truncate');
+      this.#check(cut(this.#id, to, now()), 'truncate');
+      this.#at = Math.min(this.#at, to);
+    }
+    write(buffer, given = undefined) {
+      need(arguments, 1, 'FileSystemSyncAccessHandle', 'write');
+      const from = this.#place('write', buffer, given);
+      this.#mayWrite('write');
+      const n = this.#check(write(this.#id, buffer, from, now()), 'write');
+      this.#at = from + n;
+      return n;
+    }
+    get mode() { return this.#mode; }
+  }
+  const createSync = {
+    async createSyncAccessHandle(given = undefined) {
+      const { path } = of(this, FileSystemFileHandle, 'createSyncAccessHandle'), what = ['FileSystemFileHandle', 'createSyncAccessHandle'], prefix = start(...what);
+      const { mode } = options(given, 'FileSystemCreateSyncAccessHandleOptions', prefix);
+      const own = mode === undefined ? MODES[0] : oneOf(mode, MODES.slice(0, 3), `${prefix}Failed to read the 'mode' property from 'FileSystemCreateSyncAccessHandleOptions': `, 'FileSystemSyncAccessHandleMode');
+      const id = check(await answer(open(path, MODES.indexOf(own), false)), ...what, 'Access Handles cannot be created if there is another open Access Handle or Writable stream associated with the same file.');
+      return new FileSystemSyncAccessHandle(secret, id, own);
+    },
+  }.createSyncAccessHandle;
+
+  // The rest of `navigator.storage`
+
+  const QUOTA = 10 * 2 ** 30;
+  class StorageManager {
+    #own = true;
+    constructor(given) { only(given, 'StorageManager'); }
+    async estimate() {
+      this.#own;
+      const [fileSystem, caches, indexedDB] = usage(), usageDetails = {};
+      if (caches) usageDetails.caches = caches;
+      if (fileSystem) usageDetails.fileSystem = fileSystem;
+      if (indexedDB) usageDetails.indexedDB = indexedDB;
+      const all = fileSystem + caches + indexedDB;
+      return { quota: QUOTA + all, usage: all, usageDetails };
+    }
+    async persisted() { this.#own; return false; }
+    async getDirectory() {
+      this.#own;
+      check(await answer(entry('', true, false, 0)));
+      return handle('', true);
+    }
+    // Nobody can be asked.
+    async persist() { this.#own; return false; }
+  }
+  if (!isPage) delete StorageManager.prototype.persist;
+
+  if (isDedicated) defineProperty(FileSystemFileHandle.prototype, 'createSyncAccessHandle', { value: createSync, writable: true, configurable: true });
+  for (const [C, order] of [
+    [StorageManager, 'estimate persisted getDirectory persist'],
+    [FileSystemHandle, 'kind name isSameEntry queryPermission remove requestPermission'],
+    [FileSystemFileHandle, 'createWritable getFile move createSyncAccessHandle'],
+    [FileSystemDirectoryHandle, 'getDirectoryHandle getFileHandle removeEntry resolve entries keys values'],
+    [FileSystemWritableFileStream, 'seek truncate write mode'],
+    [FileSystemSyncAccessHandle, 'close flush getSize read truncate write mode'],
+  ]) {
+    for (const key of order.split(' ')) {
+      const d = getOwnPropertyDescriptor(C.prototype, key);
+      if (d) defineProperty(C.prototype, key, { ...d, enumerable: true });
+    }
+    defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
+    defineProperty(C, 'length', { value: 0, configurable: true });
+    if (C !== FileSystemSyncAccessHandle || isDedicated) defineProperty(globalThis, C.name, { value: C, writable: true, configurable: true, enumerable: false });
+  }
+  defineProperty(FileSystemFileHandle.prototype.move, 'length', { value: 1, configurable: true });
+  const keepClones = inside.__clones(), { origin } = globalThis;
+  for (const C of [FileSystemFileHandle, FileSystemDirectoryHandle]) {
+    keepClones(C.name, C, o => [held.get(o).path, origin], ([path, from]) => {
+      if (from !== origin) throw new DOMException('The object could not be cloned.', 'DataCloneError');
+      return new C(secret, path);
+    });
+  }
+  const storage = new StorageManager(secret), illegal = getOwnPropertyDescriptor((isPage ? Navigator : WorkerNavigator).prototype, 'onLine')?.get;
+  const own = { get storage() { illegal?.call(this); return storage; } };
+  defineProperty((isPage ? Navigator : WorkerNavigator).prototype, 'storage', { ...getOwnPropertyDescriptor(own, 'storage'), enumerable: true, configurable: true });
+}"#

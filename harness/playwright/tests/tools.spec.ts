@@ -61,3 +61,40 @@ test('a persistent context remembers', async ({ baseURL }) => {
   expect(seen).toEqual([[null, ''], 1, ['1', 'seen=yes'], 1])
   fs.rmSync(folder, { recursive: true })
 })
+
+test('answers to requests of a worker', async ({ page }) => {
+  await page.goto('/account.html')
+  const kinds: string[] = []
+  await page.route('**/made-up/**', (route) => { kinds.push(route.request().resourceType()); return route.fulfill({ json: { from: 'the test' } }) })
+  const said = await page.evaluate(() => new Promise((done) => {
+    const code = `fetch('${location.origin}/made-up/a').then((r) => r.json()).then((v) => {
+      const x = new XMLHttpRequest(); x.open('GET', '${location.origin}/made-up/b'); x.onload = () => postMessage([v.from, x.responseText]); x.send() })`
+    new Worker(URL.createObjectURL(new Blob([code]))).onmessage = (e) => done(e.data)
+  }))
+  expect(said).toEqual(['the test', '{"from":"the test"}'])
+  expect(kinds).toEqual(['fetch', 'xhr'])
+})
+
+test('the address right after a script changed it, and elements without a box', async ({ page }) => {
+  await page.goto('/account.html')
+  await page.evaluate(() => { history.pushState(0, '', '/moved'); document.body.insertAdjacentHTML('beforeend', '<div role="cell" style="display:contents"><div>Open it</div></div>') })
+  expect(new URL(page.url()).pathname).toBe('/moved')
+  await page.evaluate(() => { document.querySelector('[role=cell]')!.addEventListener('click', () => { location.hash = 'open' }) })
+  await page.getByRole('cell').click()
+  expect(new URL(page.url()).hash).toBe('#open')
+})
+
+test('text from an input method, and compressed streams', async ({ page }) => {
+  await page.evaluate(() => { document.body.insertAdjacentHTML('beforeend', '<input id=typed value=ab>'); const i = document.querySelector<HTMLInputElement>('#typed')!; i.focus(); i.setSelectionRange(1, 1) })
+  const cdp = await page.context().newCDPSession(page)
+  await cdp.send('Input.imeSetComposition', { text: 'す', selectionStart: 1, selectionEnd: 1 })
+  await expect(page.locator('#typed')).toHaveValue('aすb')
+  await cdp.send('Input.insertText', { text: '寿司' })
+  await expect(page.locator('#typed')).toHaveValue('a寿司b')
+  const said = await page.evaluate(async () => {
+    const pack = new Response(new Blob(['abcabcabc']).stream().pipeThrough(new CompressionStream('deflate')))
+    const bytes = new Uint8Array(await pack.arrayBuffer())
+    return [[...bytes].join(), await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate'))).text()]
+  })
+  expect(said).toEqual(['120,156,75,76,74,78,4,35,0,17,61,3,115', 'abcabcabc'])
+})
