@@ -67,6 +67,8 @@ typedef struct { nt_v8_rt *rt; uint64_t user; nt_v8_page page; uint32_t world, o
  *
  * TEXT is `at | len << 32`, and the others are doubles. What is left of the last record is 0. */
 #define NT_V8_WAITING 0xffffffffu
+/* A script runs for long, see nt_v8_ask. Answers with one of the numbers there. */
+#define NT_V8_ASK 0xfffffffeu
 enum { NT_V8_VALUE_NONE, NT_V8_VALUE_BOOL, NT_V8_VALUE_NUMBER, NT_V8_VALUE_TEXT };
 /* The operation with which V8 asks for the time of day of the page that runs, in ms since 1970. Without
  * an answer it is the system's. */
@@ -154,6 +156,10 @@ NT_API void nt_v8_terminate(nt_v8_rt *);
 /* A script that runs for longer than this without a pause is stopped, and the page reads of it from
  * nt_v8_take_uncaught. At first it is 15 s, and 0 is no limit. */
 NT_API void nt_v8_limit(nt_v8_rt *, uint32_t ms);
+/* Asks the host with NT_V8_ASK about each script that runs for longer than this, again and again: 1 lets it
+ * run on, however long it takes, 2 stops it, and 3 leaves it to nt_v8_limit. The call comes in the middle of
+ * the script and must not touch V8. At first it is 0, which never asks. */
+NT_API void nt_v8_ask(nt_v8_rt *, uint32_t ms);
 /* While a host call waits for something else, such as the network, its time doesn't count. */
 NT_API void nt_v8_hold(nt_v8_rt *, int32_t on);
 /* The group whose host call returned 0 last, once. Otherwise -1. */
