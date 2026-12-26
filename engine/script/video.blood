@@ -1,0 +1,926 @@
+/// Media elements without a decoder: every member answers, resource selection runs, and then the
+/// element says that it can't play its source, as Chromium does for an unknown format. Text tracks
+/// load and their cues can be read. After Blink's core/html/media/html_media_element.cc,
+/// core/html/track/html_track_element.cc and text_track.cc. The JavaScript loads when a script first
+/// touches a media element or one of these names, or when an element of the page has a source.
+namespace nt.script
+
+/// Answers the api object of [[MEDIA_JS]].
+const MEDIA_API: u32 = 0x5910
+const MEDIA_HOST: u32 = 0x5911
+
+/// What the first argument of `host` in [[MEDIA_JS]] can say.
+priv const MEDIA_QUEUE: u32 = 0
+priv const MEDIA_FIRE: u32 = 1
+
+/// [[MEDIA_JS]] and what it returned, by world.
+@derive(Copy)
+pub struct MediaApi { pub world: World, pub api: Value, pub react: Value }
+
+priv fn add_media_members(mut t: Vec<Member>, name: view str) {
+    if name == "HTMLTrackElement" {
+        let all: [(str, f64); 4] = [("NONE", 0.0), ("LOADING", 1.0), ("LOADED", 2.0), ("ERROR", 3.0)]
+        for (word, value) in all { whole_constant(mut t, word, value) }
+    } else if name == "HTMLMediaElement" {
+        let all: [(str, f64); 9] = [
+            ("NETWORK_EMPTY", 0.0), ("NETWORK_IDLE", 1.0), ("NETWORK_LOADING", 2.0), ("NETWORK_NO_SOURCE", 3.0), ("HAVE_NOTHING", 0.0)
+            ("HAVE_METADATA", 1.0), ("HAVE_CURRENT_DATA", 2.0), ("HAVE_FUTURE_DATA", 3.0), ("HAVE_ENOUGH_DATA", 4.0)
+        ]
+        for (word, value) in all { whole_constant(mut t, word, value) }
+        gs(mut t, "controlsList", "S", CONTROLS_LIST)
+        for event in ["encrypted", "waitingforkey"] { handler_pair(mut t, event) }
+    } else if name == "HTMLVideoElement" {
+        for event in ["enterpictureinpicture", "leavepictureinpicture"] { handler_pair(mut t, event) }
+    }
+    // The setup takes it away before a page can see it.
+    m(mut t, "__media", "", MEDIA_API)
+}
+
+priv fn media_element_call(c: Call, args: [Arg]) needs { Js, nt.text.Shaper } {
+    if c.op == MEDIA_API {
+        match media_api(c.host, c.world) { .Some(a) => ret_owned(Js.keep(a.api)), .None => Js.ret_undefined() }
+        return
+    }
+    // The first argument is the function's own.
+    let first = arg(args, 2)
+    match arg(args, 1).number.to_u32() {
+        MEDIA_QUEUE => {
+            if first.kind == FUNCTION { queue(c.host, .Web { job: .Step { world: c.world, function: Js.keep(Value { raw: first.handle }) } }) }
+        }
+        MEDIA_FIRE => {
+            let event = arg(args, 3)
+            if event.kind != OBJECT || event.len == 0 { return Js.ret_undefined() }
+            let id = event.at
+            let target = target_of(c.host, first)
+            let _ = c.host.realm({ mut r => r.events.set_trusted(id, true) })
+            let _ = dispatch(c.host, id, target)
+        }
+        _ => {}
+    }
+    Js.ret_undefined()
+}
+
+priv fn target_of(h: Host, a: Arg) -> Target {
+    if a.kind == NODE {
+        let node = nt.base.NodeRef { node: nt.base.NodeId { raw: a.at }, generation: a.len }
+        if h.page.with({ mut p => p.doc.resolve(node).is_some() }) == .Some(true) { return .Node { node } }
+    }
+    if a.kind == OBJECT && a.len > 0 { return .Object { object: ObjectRef { interface: a.len - 1, id: a.at } } }
+    .None
+}
+
+/// Runs a function that `host` queued. It holds up `load` until then, as a loading element does.
+priv fn run_step(h: Host, world: World, function: Value) needs { Js } {
+    let this = Js.undefined()
+    if invoke(h, world, function, this, []) is .Some(v) { Js.drop_value(v) }
+    Js.drop_value(this)
+    Js.drop_value(function)
+}
+
+priv fn media_api(h: Host, world: World) -> Option<MediaApi> needs { Js } {
+    let known = h.realm() { mut r =>
+        for a in r.media_apis { if a.world == world { return Option.Some(a) } }
+        Option.None
+    }
+    if known is .Some(.Some(a)) { return .Some(a) }
+    let make = run_script(h, world, MEDIA_JS, "", 1)?
+    let host = Js.host_function(world, MEDIA_HOST, 0.0)
+    let this = Js.undefined()
+    let made = invoke(h, world, make, this, [host])
+    Js.drop_value(this)
+    Js.drop_value(host)
+    Js.drop_value(make)
+    let api = made?
+    let bytes = std.bytes.Bytes.new()
+    match try Js.get(world, api, "react", mut bytes) {
+        .Ok(f) => {
+            let react = Js.keep(Value { raw: f.handle })
+            let _ = h.realm({ mut r => r.media_apis.push(MediaApi { world, api, react }) })
+            .Some(MediaApi { world, api, react })
+        }
+        .Err(e) => {
+            report(h, move e)
+            .None
+        }
+    }
+}
+
+/// Something happened to a media element, or to a source or track of one. Without a script nobody can
+/// see what comes of it, so a page without scripts doesn't start V8 for this.
+pub fn run_media(h: Host, node: nt.base.NodeRef, parent: nt.base.NodeRef, what: nt.page.MediaNews) needs { Js } {
+    let world = main_world(h)
+    if h.realm({ mut r => r.worlds.len() > 0 && r.worlds[0].ready }) != .Some(true) {
+        let _ = h.realm({ mut r => r.media_waiting.push((node, parent, what)) })
+        return
+    }
+    let is_here = h.page.with({ mut p => (p.doc.resolve(node).is_some(), p.doc.resolve(parent).is_some()) }) ?? (false, false)
+    if !is_here.0 { return }
+    let .Some(a) = media_api(h, world) else { return }
+    let code = Js.number(match what { .Inserted => 0.0, .Removed => 1.0, .Src => 2.0, .Muted => 3.0 })
+    let target = wrap_node(h.page, world, node)
+    let above = if is_here.1 { wrap_node(h.page, world, parent) } else { Js.null() }
+    let this = Js.undefined()
+    if invoke(h, world, a.react, this, [code, target, above]) is .Some(v) { Js.drop_value(v) }
+    for v in [this, above, target, code] { Js.drop_value(v) }
+}
+
+/// The page's first script is about to run.
+priv fn wake_media(h: Host) {
+    for (node, parent, what) in h.realm({ mut r => std.mem.take(mut r.media_waiting) }) ?? [] {
+        queue(h, .Page { task: .Media { node, parent, what } })
+    }
+}
+
+/// Defines the members of `HTMLMediaElement`. Each asks [[MEDIA_JS]], which loads then.
+priv const MEDIA_SETUP: str = r#"(C => {
+  const p = C.prototype, load = p.__media;
+  delete p.__media;
+  let api;
+  const need = me => api ??= load.call(me);
+  const put = (name, d) => Object.defineProperty(p, name, { enumerable: true, configurable: true, ...d });
+  const read = name => ({ get [name]() { return need(this).read(this, name); } });
+  const write = name => ({ set [name](v) { need(this).write(this, name, v); } });
+  const pair = (name, both) => put(name, { get: Object.getOwnPropertyDescriptor(read(name), name).get, set: both ? Object.getOwnPropertyDescriptor(write(name), name).set : undefined });
+  for (const name of 'error currentSrc networkState buffered readyState seeking duration paused played seekable ended textTracks webkitAudioDecodedByteCount webkitVideoDecodedByteCount mediaKeys'.split(' ')) pair(name);
+  for (const name of 'currentTime defaultPlaybackRate playbackRate preservesPitch volume muted srcObject disableRemotePlayback'.split(' ')) pair(name, true);
+  const methods = {
+    addTextTrack(kind) { return need(this).call(this, 'addTextTrack', arguments); },
+    canPlayType(type) { return need(this).call(this, 'canPlayType', arguments); },
+    load() { need(this).call(this, 'load', arguments); },
+    pause() { need(this).call(this, 'pause', arguments); },
+    play() { try { return need(this).call(this, 'play', arguments); } catch (e) { return Promise.reject(e); } },
+  };
+  for (const name in methods) put(name, { value: methods[name], writable: true });
+})"#
+
+priv const VIDEO_SETUP: str = r#"(C => {
+  const p = C.prototype, load = p.__media;
+  delete p.__media;
+  let api;
+  const need = me => api ??= load.call(me);
+  for (const name of ['videoWidth', 'videoHeight', 'webkitDecodedFrameCount', 'webkitDroppedFrameCount', 'disablePictureInPicture']) {
+    const { get, set } = Object.getOwnPropertyDescriptor({
+      get [name]() { return need(this).read(this, name); },
+      set [name](v) { need(this).write(this, name, v); },
+    }, name);
+    Object.defineProperty(p, name, { get, set: name[0] === 'd' ? set : undefined, enumerable: true, configurable: true });
+  }
+  const methods = {
+    cancelVideoFrameCallback(handle) { need(this).call(this, 'cancelVideoFrameCallback', arguments); },
+    getVideoPlaybackQuality() { return need(this).call(this, 'getVideoPlaybackQuality', arguments); },
+    async requestPictureInPicture() { return need(this).call(this, 'requestPictureInPicture', arguments); },
+    requestVideoFrameCallback(callback) { return need(this).call(this, 'requestVideoFrameCallback', arguments); },
+  };
+  for (const name in methods) Object.defineProperty(p, name, { value: methods[name], writable: true, enumerable: true, configurable: true });
+})"#
+
+priv const TRACK_SETUP: str = r#"(C => {
+  const p = C.prototype, load = p.__media;
+  delete p.__media;
+  let api;
+  const need = me => api ??= load.call(me);
+  Object.defineProperties(p, Object.getOwnPropertyDescriptors({
+    get readyState() { return need(this).stateOf(this); },
+    get track() { return need(this).trackOf(this); },
+  }));
+})"#
+
+/// Puts the interfaces of [[MEDIA_JS]] into the window. A part of [[LAZY_SETUP]].
+priv const MEDIA_NAMES_SETUP: str = r#"(() => {
+  const { types } = Document.prototype.__media.call(document);
+  for (const name in types) Object.defineProperty(globalThis, name, { value: types[name], writable: true, configurable: true, enumerable: false });
+})()"#
+
+/// `host(QUEUE, f)` runs `f` as a task, and `host(FIRE, target, event)` dispatches as the browser does.
+priv const MEDIA_JS: str = r#"(host => {
+  const [QUEUE, FIRE] = [0, 1];
+  const [EMPTY, IDLE, LOADING, NO_SOURCE] = [0, 1, 2, 3];
+  const key = {};
+  const { defineProperty, getOwnPropertyDescriptor, apply } = Reflect;
+  const { Event, DOMException, Promise, TypeError, String, Number } = globalThis;
+  const getterOf = (type, name) => { const f = getOwnPropertyDescriptor(type.prototype, name).get; return o => apply(f, o, []); };
+  const srcOf = getterOf(HTMLMediaElement, 'src'), trackSrcOf = getterOf(HTMLTrackElement, 'src'), sourceSrcOf = getterOf(HTMLSourceElement, 'src');
+  const kindOf = getterOf(HTMLTrackElement, 'kind'), preloadOf = getterOf(HTMLMediaElement, 'preload');
+  const attributeOf = (e, name) => apply(Element.prototype.getAttribute, e, [name]);
+  const media = globalThis.matchMedia;
+  const queue = f => { host(QUEUE, f); };
+  // A trusted event in a task of its own.
+  const tell = (target, type) => queue(() => host(FIRE, target, new Event(type, { cancelable: true })));
+  const fail = (method, type, why) => new TypeError(`Failed to execute '${method}' on '${type}': ${why}`);
+  const needs = (count, args, method, type) => {
+    if (args.length < count) throw fail(method, type, `${count} argument${count > 1 ? 's' : ''} required, but only ${args.length} present.`);
+  };
+  const finite = (v, name, type) => {
+    v = Number(v);
+    if (!Number.isFinite(v)) throw new TypeError(`Failed to set the '${name}' property on '${type}': The provided double value is non-finite.`);
+    return v;
+  };
+  const closed = (secret, name) => { if (secret !== key) throw new TypeError(`Failed to construct '${name}': Illegal constructor`); };
+  const show = (type, name, handlers = []) => {
+    for (const [member, d] of Object.entries(Object.getOwnPropertyDescriptors(type.prototype))) {
+      if (member !== 'constructor') defineProperty(type.prototype, member, { ...d, enumerable: true });
+    }
+    // The secret is no argument of the page's.
+    defineProperty(type, 'length', { value: name === 'VTTCue' ? 3 : name === 'TrackEvent' ? 1 : 0, configurable: true });
+    defineProperty(type.prototype, Symbol.toStringTag, { value: name, configurable: true });
+    for (const event of handlers) {
+      const all = new WeakMap(), on = 'on' + event;
+      defineProperty(type.prototype, on, { ...getOwnPropertyDescriptor({
+        get [on]() { return all.get(this)?.f ?? null; },
+        set [on](v) {
+          const f = typeof v === 'function' || typeof v === 'object' && v !== null ? v : null;
+          let h = all.get(this);
+          if (h && f) return void (h.f = f);
+          if (h) { this.removeEventListener(event, h.run); all.delete(this); }
+          if (!f) return;
+          h = { f, run: e => { if (typeof h.f === 'function' && apply(h.f, this, [e]) === false) e.preventDefault(); } };
+          all.set(this, h);
+          this.addEventListener(event, h.run);
+        },
+      }, on), enumerable: true, configurable: true });
+    }
+    return type;
+  };
+
+  // Small types
+
+  class MediaError {
+    #code; #message;
+    constructor(secret, code, message) { closed(secret, 'MediaError'); this.#code = code; this.#message = message; }
+    get code() { return this.#code; }
+    get message() { return this.#message; }
+    static { ['ABORTED', 'NETWORK', 'DECODE', 'SRC_NOT_SUPPORTED'].forEach((name, i) => { for (const to of [this, this.prototype]) defineProperty(to, 'MEDIA_ERR_' + name, { value: i + 1, enumerable: true }); }); }
+  }
+  class TimeRanges {
+    #none = true;
+    constructor(secret) { closed(secret, 'TimeRanges'); }
+    #outside(method, args) {
+      needs(1, args, method, 'TimeRanges');
+      throw new DOMException(`Failed to execute '${method}' on 'TimeRanges': The index provided (${args[0] >>> 0}) is greater than or equal to the maximum bound (0).`, 'IndexSizeError');
+    }
+    get length() { this.#none; return 0; }
+    end(index) { this.#outside('end', arguments); }
+    start(index) { this.#outside('start', arguments); }
+  }
+  class VideoPlaybackQuality {
+    #time = performance.now();
+    constructor(secret) { closed(secret, 'VideoPlaybackQuality'); }
+    get creationTime() { return this.#time; }
+    get totalVideoFrames() { this.#time; return 0; }
+    get droppedVideoFrames() { this.#time; return 0; }
+    get corruptedVideoFrames() { this.#time; return 0; }
+  }
+  const indexed = target => new Proxy(target, handler);
+  const at = name => typeof name === 'string' && /^(0|[1-9]\d{0,9})$/.test(name) ? +name : -1;
+  // `list[0]` for objects whose items `itemsOf` knows.
+  const itemsOf = new WeakMap(), hidden = new WeakMap();
+  const handler = {
+    get(t, name) { const i = at(name); if (i >= 0) return itemsOf.get(t)()[i]; return Reflect.get(t, name, t); },
+    set(t, name, v) { return at(name) < 0 && Reflect.set(t, name, v, t); },
+    has(t, name) { const i = at(name); return i >= 0 ? i < itemsOf.get(t)().length : Reflect.has(t, name); },
+    ownKeys(t) { return [...itemsOf.get(t)().keys()].map(String).concat(Reflect.ownKeys(t)); },
+    getOwnPropertyDescriptor(t, name) {
+      const i = at(name);
+      if (i < 0) return Reflect.getOwnPropertyDescriptor(t, name);
+      const value = itemsOf.get(t)()[i];
+      return value && { value, enumerable: true, configurable: true, writable: false };
+    },
+    defineProperty(t, name, d) { return at(name) < 0 && Reflect.defineProperty(t, name, d); },
+    deleteProperty(t, name) { return at(name) < 0 ? Reflect.deleteProperty(t, name) : at(name) >= itemsOf.get(t)().length; },
+  };
+  const inner = o => hidden.get(o) ?? o;
+  const values = Array.prototype[Symbol.iterator];
+
+  // Cues
+
+  const cueParts = new WeakMap(), trackParts = new WeakMap();
+  const partsOf = (all, o) => { const x = all.get(o); if (!x) throw new TypeError('Illegal invocation'); return x; };
+  class TextTrackCue extends EventTarget {
+    constructor(secret) { closed(secret, 'TextTrackCue'); super(); }
+    get track() { return partsOf(cueParts, this).track; }
+    get id() { return partsOf(cueParts, this).id; }
+    set id(v) { partsOf(cueParts, this).id = String(v); }
+    get startTime() { return partsOf(cueParts, this).start; }
+    set startTime(v) { const c = partsOf(cueParts, this); c.start = finite(v, 'startTime', 'TextTrackCue'); resort(c); }
+    get endTime() { return partsOf(cueParts, this).end; }
+    set endTime(v) {
+      const c = partsOf(cueParts, this);
+      v = Number(v);
+      if (v !== v || v === -Infinity) finite(v, 'endTime', 'TextTrackCue');
+      c.end = v;
+      resort(c);
+    }
+    get pauseOnExit() { return partsOf(cueParts, this).pauses; }
+    set pauseOnExit(v) { partsOf(cueParts, this).pauses = !!v; }
+  }
+  const ALIGN = ['start', 'center', 'end', 'left', 'right'];
+  const percent = (v, name) => {
+    v = finite(v, name, 'VTTCue');
+    if (v < 0 || v > 100) throw new DOMException(`Failed to set the '${name}' property on 'VTTCue': The value provided (${v}) is outside the range [0, 100].`, 'IndexSizeError');
+    return v;
+  };
+  class VTTCue extends TextTrackCue {
+    constructor(startTime, endTime, text) {
+      if (startTime !== key) needs3(arguments);
+      super(key);
+      const [start, end] = startTime === key ? [endTime[0], endTime[1]] : [Number(startTime), Number(endTime)];
+      if (!Number.isFinite(start) || end !== end || end === -Infinity) throw new TypeError("Failed to construct 'VTTCue': The provided double value is non-finite.");
+      cueParts.set(this, { cue: this, track: null, id: '', start, end, pauses: false, text: String(text), vertical: '', snaps: true, line: 'auto', position: 'auto', size: 100, align: 'center', order: 0 });
+    }
+    get vertical() { return partsOf(cueParts, this).vertical; }
+    set vertical(v) { v = String(v); if (['', 'rl', 'lr'].includes(v)) partsOf(cueParts, this).vertical = v; }
+    get snapToLines() { return partsOf(cueParts, this).snaps; }
+    set snapToLines(v) { partsOf(cueParts, this).snaps = !!v; }
+    get line() { return partsOf(cueParts, this).line; }
+    set line(v) { partsOf(cueParts, this).line = v === 'auto' ? v : finite(v, 'line', 'VTTCue'); }
+    get position() { return partsOf(cueParts, this).position; }
+    set position(v) { partsOf(cueParts, this).position = v === 'auto' ? v : percent(v, 'position'); }
+    get size() { return partsOf(cueParts, this).size; }
+    set size(v) { partsOf(cueParts, this).size = percent(v, 'size'); }
+    get align() { return partsOf(cueParts, this).align; }
+    set align(v) { v = String(v); if (ALIGN.includes(v)) partsOf(cueParts, this).align = v; }
+    get text() { return partsOf(cueParts, this).text; }
+    set text(v) { partsOf(cueParts, this).text = String(v); }
+    getCueAsHTML() { return cueTree(partsOf(cueParts, this).text); }
+  }
+  const needs3 = args => { if (args.length < 3) throw new TypeError(`Failed to construct 'VTTCue': 3 arguments required, but only ${args.length} present.`); };
+
+  class TextTrackCueList {
+    constructor(secret, items) {
+      closed(secret, 'TextTrackCueList');
+      itemsOf.set(this, items);
+      const shown = indexed(this);
+      hidden.set(shown, this);
+      return shown;
+    }
+    get length() { return partsOf(itemsOf, inner(this))().length; }
+    getCueById(id) {
+      needs(1, arguments, 'getCueById', 'TextTrackCueList');
+      id = String(id);
+      return id === '' ? null : partsOf(itemsOf, inner(this))().find(c => cueParts.get(c).id === id) ?? null;
+    }
+  }
+  defineProperty(TextTrackCueList.prototype, Symbol.iterator, { value: values, writable: true, configurable: true });
+
+  // Tracks
+
+  let nextOrder = 0;
+  // By start, the longer one first, then as they were added.
+  const sort = t => { t.cues.sort((a, b) => { a = cueParts.get(a); b = cueParts.get(b); return a.start - b.start || (a.end === b.end ? 0 : b.end - a.end) || a.order - b.order; }); };
+  const resort = c => { if (c.track) sort(trackParts.get(c.track)); };
+  const put = (t, cue) => {
+    const c = cueParts.get(cue);
+    c.track = t.track;
+    c.order = nextOrder++;
+    t.cues.push(cue);
+  };
+  class TextTrack extends EventTarget {
+    constructor(secret, about) {
+      closed(secret, 'TextTrack');
+      super();
+      const t = { track: this, element: null, owner: null, kind: '', label: '', language: '', mode: 'disabled', cues: [], list: null, active: null, state: 0, load: 0, isChosen: false, ...about };
+      trackParts.set(this, t);
+    }
+    get kind() { const t = partsOf(trackParts, this); return t.element ? kindOf(t.element) : t.kind; }
+    get label() { const t = partsOf(trackParts, this); return t.element ? attributeOf(t.element, 'label') ?? '' : t.label; }
+    get language() { const t = partsOf(trackParts, this); return t.element ? attributeOf(t.element, 'srclang') ?? '' : t.language; }
+    get id() { const t = partsOf(trackParts, this); return t.element ? attributeOf(t.element, 'id') ?? '' : ''; }
+    get mode() { return partsOf(trackParts, this).mode; }
+    set mode(v) { v = String(v); if (['disabled', 'hidden', 'showing'].includes(v)) setMode(partsOf(trackParts, this), v); }
+    get cues() { const t = partsOf(trackParts, this); return t.mode === 'disabled' ? null : t.list ??= new TextTrackCueList(key, () => t.cues); }
+    get activeCues() { const t = partsOf(trackParts, this); return t.mode === 'disabled' ? null : t.active ??= new TextTrackCueList(key, () => []); }
+    addCue(cue) {
+      const t = partsOf(trackParts, this);
+      needs(1, arguments, 'addCue', 'TextTrack');
+      const c = cueParts.get(cue);
+      if (!c) throw fail('addCue', 'TextTrack', "parameter 1 is not of type 'TextTrackCue'.");
+      if (c.track) c.track.removeCue(cue);
+      put(t, cue);
+      sort(t);
+    }
+    removeCue(cue) {
+      const t = partsOf(trackParts, this);
+      needs(1, arguments, 'removeCue', 'TextTrack');
+      const c = cueParts.get(cue);
+      if (!c) throw fail('removeCue', 'TextTrack', "parameter 1 is not of type 'TextTrackCue'.");
+      if (c.track !== this) throw new DOMException("Failed to execute 'removeCue' on 'TextTrack': The specified cue is not listed in the TextTrack's list of cues.", 'NotFoundError');
+      t.cues.splice(t.cues.indexOf(cue), 1);
+      c.track = null;
+    }
+  }
+  const setMode = (t, mode) => {
+    if (mode === t.mode) return;
+    t.mode = mode;
+    t.isChosen = true;
+    if (t.element) scheduleLoad(t);
+    if (t.owner) tell(t.owner.lists, 'change');
+  };
+  class TextTrackList extends EventTarget {
+    constructor(secret, items) {
+      closed(secret, 'TextTrackList');
+      super();
+      itemsOf.set(this, items);
+    }
+    get length() { return partsOf(itemsOf, this)().length; }
+    getTrackById(id) {
+      needs(1, arguments, 'getTrackById', 'TextTrackList');
+      id = String(id);
+      return partsOf(itemsOf, this)().find(t => t.id === id) ?? null;
+    }
+  }
+  defineProperty(TextTrackList.prototype, Symbol.iterator, { value: values, writable: true, configurable: true });
+  class TrackEvent extends Event {
+    #track = null;
+    constructor(type, init) {
+      if (!arguments.length) throw new TypeError("Failed to construct 'TrackEvent': 1 argument required, but only 0 present.");
+      super(type, init);
+      const track = init?.track;
+      if (track != null && !trackParts.has(track)) throw new TypeError("Failed to construct 'TrackEvent': Failed to read the 'track' property from 'TrackEventInit': The provided value is not of type '(AudioTrack or TextTrack or VideoTrack)'.");
+      this.#track = track ?? null;
+    }
+    get track() { return this.#track; }
+  }
+
+  // WebVTT, after core/html/track/vtt/
+
+  const TIME = /^(?:(\d{2,}):)?([0-5]\d):([0-5]\d)\.(\d{3})/;
+  const seconds = m => (+(m[1] ?? 0)) * 3600 + +m[2] * 60 + +m[3] + m[4] / 1000;
+  const portion = text => { const m = /^(\d+(?:\.\d+)?)%$/.exec(text); return m && +m[1] <= 100 ? +m[1] : null; };
+  const settings = (c, text) => {
+    for (const word of text.split(/[\t\n\f\r ]+/)) {
+      const colon = word.indexOf(':');
+      if (colon < 1 || colon === word.length - 1) continue;
+      const name = word.slice(0, colon), all = word.slice(colon + 1).split(','), v = all[0];
+      if (all.length > (name === 'line' || name === 'position' ? 2 : 1)) continue;
+      if (name === 'vertical') { if (v === 'rl' || v === 'lr') c.vertical = v; }
+      else if (name === 'size') c.size = portion(v) ?? c.size;
+      else if (name === 'align') { if (ALIGN.includes(v)) c.align = v; }
+      else if (name === 'position') { if (all.length === 1 || ['line-left', 'center', 'line-right'].includes(all[1])) c.position = portion(v) ?? c.position; }
+      else if (name === 'line' && (all.length === 1 || ['start', 'center', 'end'].includes(all[1]))) {
+        const part = portion(v);
+        if (part !== null) { c.line = part; c.snaps = false; }
+        else if (/^-?\d+(\.\d+)?$/.test(v)) { c.line = +v; c.snaps = true; }
+      }
+    }
+  };
+  // The cues of a file, or null when it is no WebVTT.
+  const parse = text => {
+    text = text.replace(/^\ufeff/, '').replace(/\0/g, '\ufffd');
+    if (!/^WEBVTT(?:[ \t\r\n]|$)/.test(text)) return null;
+    const lines = text.split(/\r\n|\r|\n/), out = [];
+    let i = 1;
+    // What follows the first line, up to an empty one, is no cue, unless it looks like one.
+    if (lines[i]) while (i < lines.length && lines[i] && !lines[i].includes('-->')) i++;
+    while (i < lines.length) {
+      if (!lines[i]) { i++; continue; }
+      let id = '';
+      if (!lines[i].includes('-->')) {
+        id = lines[i++];
+        if (i >= lines.length || !lines[i]) continue;
+        if (!lines[i].includes('-->')) {
+          while (i < lines.length && lines[i] && !lines[i].includes('-->')) id = lines[i++];
+          if (i >= lines.length || !lines[i]) continue;
+          id = '';
+        }
+      }
+      const line = lines[i++].replace(/^[\t\f ]+/, ''), first = TIME.exec(line);
+      const rest = first && /^[\t\f ]*-->[\t\f ]*/.exec(line.slice(first[0].length));
+      const after = rest && line.slice(first[0].length + rest[0].length), second = rest && TIME.exec(after);
+      const body = [];
+      while (i < lines.length && lines[i] && !lines[i].includes('-->')) body.push(lines[i++]);
+      if (!second) continue;
+      const cue = new VTTCue(key, [seconds(first), seconds(second)], body.join('\n')), c = cueParts.get(cue);
+      c.id = id;
+      settings(c, after.slice(second[0].length));
+      out.push(cue);
+    }
+    return out;
+  };
+  const make = (name, d) => apply(Document.prototype.createElement, d, [name]);
+  const decode = text => {
+    if (!text.includes('&')) return text;
+    const box = make('textarea', document);
+    box.innerHTML = text.replace(/</g, '&lt;').replace(/^\n/, '\n\n');
+    return box.value;
+  };
+  const cueTree = text => {
+    const root = document.createDocumentFragment(), languages = [];
+    let at = root;
+    if (text === '') root.append('');
+    const depth = () => { let n = 0; for (let e = at; e !== root; e = e.parentNode) n++; return n; };
+    const tokens = text.replace(/\0/g, '\ufffd').match(/<[^>]*>?|[^<]+/g) ?? [];
+    for (const token of tokens) {
+      if (token[0] !== '<') { at.append(decode(token)); continue; }
+      const tag = token.replace(/^<|>$/g, '');
+      if (tag[0] === '/') {
+        const name = tag.slice(1), own = at.__proto__ && kinds.get(at);
+        if (own === name) at = at.parentNode;
+        else if (name === 'ruby' && own === 'rt') at = at.parentNode.parentNode;
+        else continue;
+        if (name === 'lang') languages.pop();
+        continue;
+      }
+      if (/^\d/.test(tag)) {
+        const m = TIME.exec(tag);
+        if (m && m[0].length === tag.length) at.append(document.createProcessingInstruction('timestamp', tag));
+        continue;
+      }
+      const [, name, classes, note] = /^([^.\t\n\f\r ]*)((?:\.[^.\t\n\f\r ]*)*)[\t\n\f\r ]*([^]*)$/.exec(tag);
+      const element = { c: 'span', v: 'span', lang: 'span', i: 'i', b: 'b', u: 'u', ruby: 'ruby', rt: 'rt' }[name];
+      if (!element || name === 'rt' && kinds.get(at) !== 'ruby' || depth() > 500) continue;
+      const e = make(element, document), words = classes.split('.').filter(Boolean).join(' ');
+      kinds.set(e, name);
+      if (words) e.className = words;
+      const said = decode(note).trim().replace(/[\t\n\f\r ]+/g, ' ');
+      if (name === 'v') e.setAttribute('title', said);
+      if (name === 'lang') languages.push(said);
+      if (languages.length && languages.at(-1)) e.setAttribute('lang', languages.at(-1));
+      at.append(e);
+      at = e;
+    }
+    return root;
+  };
+  const kinds = new WeakMap();
+
+  // Track elements
+
+  const [NONE, BUSY, LOADED, FAILED] = [0, 1, 2, 3];
+  const tracks = new WeakMap();
+  const trackFor = e => {
+    let t = tracks.get(e);
+    if (!t) {
+      // Throws for what is no track element.
+      trackSrcOf(e);
+      t = trackParts.get(new TextTrack(key, { element: e }));
+      tracks.set(e, t);
+    }
+    return t;
+  };
+  const fetchOf = () => { const d = getOwnPropertyDescriptor(globalThis, 'fetch'); return d.get ? apply(d.get, globalThis, []) : d.value; };
+  let fetching;
+  const scheduleLoad = t => {
+    if (t.isDue || t.mode === 'disabled' || !isMedia(t.element.parentNode)) return;
+    t.isDue = true;
+    queue(() => { t.isDue = false; loadTrack(t); });
+  };
+  const empty = t => { for (const c of t.cues.splice(0)) cueParts.get(c).track = null; };
+  const loadTrack = async t => {
+    const url = trackSrcOf(t.element);
+    if (t.state !== NONE && t.url === url) return;
+    t.url = url;
+    if (t.state === BUSY) queue(() => host(FIRE, t.element, new Event('error')));
+    const id = ++t.load;
+    empty(t);
+    t.state = BUSY;
+    let cues = null;
+    if (attributeOf(t.element, 'src') && !/^javascript:/i.test(url)) {
+      const cross = attributeOf(t.element, 'crossorigin') ?? (isMedia(t.element.parentNode) ? attributeOf(t.element.parentNode, 'crossorigin') : null);
+      try {
+        fetching ??= fetchOf();
+        const answer = await fetching(url, cross === null ? { mode: 'same-origin' } : { mode: 'cors', credentials: /^use-credentials$/i.test(cross) ? 'include' : 'same-origin' });
+        if (answer.ok) cues = parse(await answer.text());
+      } catch {}
+    }
+    queue(() => {
+      if (id !== t.load) return;
+      t.state = cues ? LOADED : FAILED;
+      for (const c of cues ?? []) put(t, c);
+      sort(t);
+      host(FIRE, t.element, new Event(cues ? 'load' : 'error'));
+    });
+  };
+
+  // Media elements
+
+  const isMedia = e => e instanceof HTMLMediaElement;
+  const states = new WeakMap();
+  const failure = (m, name, text) => { for (const { reject } of m.promises.splice(0)) reject(new DOMException(text, name)); };
+  const stateFor = (e, isMuted) => {
+    let m = states.get(e);
+    if (m) return m;
+    // Throws for what is no media element.
+    const src = srcOf(e);
+    m = {
+      e, network: EMPTY, error: null, url: '', paused: true, volume: 1, muted: isMuted ?? attributeOf(e, 'muted') !== null, rate: 1, usual: 1,
+      pitch: true, time: 0, promises: [], turn: 0, load: 0, isPicking: false, source: null, next: null, isEager: false, isHeld: false, object: null,
+      added: [], owned: [], lists: null, isChoosing: false,
+    };
+    states.set(e, m);
+    m.lists = new TextTrackList(key, () => tracksOf(m));
+    for (const c of e.children) if (c.localName === 'track') addTrack(m, trackFor(c));
+    if (attributeOf(e, 'src') !== null || firstSource(e)) select(m);
+    return m;
+  };
+  const firstSource = e => { for (const c of e.children) if (c.localName === 'source') return c; return null; };
+  // Those of elements in the order of the tree, then those of scripts.
+  const tracksOf = m => {
+    const own = [];
+    if (m.owned.length) for (const c of m.e.children) { const t = tracks.get(c); if (t && t.owner === m) own.push(t.track); }
+    return own.concat(m.added);
+  };
+  // The list is an event target, so it can't be a proxy.
+  const number = m => {
+    const all = tracksOf(m);
+    all.forEach((value, i) => defineProperty(m.lists, i, { value, enumerable: true, configurable: true }));
+    for (let i = all.length; Object.hasOwn(m.lists, i); i++) delete m.lists[i];
+  };
+  const report = (m, type, track) => queue(() => host(FIRE, m.lists, new TrackEvent(type, { track })));
+  const addTrack = (m, t) => {
+    if (t.owner === m) return;
+    t.owner = m;
+    m.owned.push(t);
+    number(m);
+    report(m, 'addtrack', t.track);
+    if (t.mode !== 'disabled') scheduleLoad(t);
+    if (m.isChoosing) return;
+    m.isChoosing = true;
+    // Automatic track selection.
+    queue(() => {
+      m.isChoosing = false;
+      for (const t of m.owned) {
+        if (t.isChosen || t.mode !== 'disabled' || attributeOf(t.element, 'default') === null) continue;
+        const kind = kindOf(t.element);
+        if (kind === 'metadata') setMode(t, 'hidden');
+        else if (kind === 'subtitles' || kind === 'captions') {
+          if (!m.owned.some(o => o !== t && o.mode === 'showing')) setMode(t, 'showing');
+        } else setMode(t, kind === 'chapters' ? 'hidden' : 'showing');
+        t.isChosen = true;
+      }
+    });
+  };
+  const dropTrack = (m, t) => {
+    if (t.owner !== m) return;
+    t.owner = null;
+    m.owned.splice(m.owned.indexOf(t), 1);
+    number(m);
+    report(m, 'removetrack', t.track);
+  };
+
+  // An event of the element or of a source. A new load drops those that wait.
+  const say = (m, type, target = m.e) => {
+    const { load } = m;
+    queue(() => { if (load === m.load) host(FIRE, target, new Event(type, { cancelable: true })); });
+  };
+  // InvokeResourceSelectionAlgorithm and SelectMediaResource
+  const select = m => {
+    m.network = NO_SOURCE;
+    const turn = ++m.turn;
+    queue(() => {
+      if (turn !== m.turn) return;
+      const { e } = m, src = attributeOf(e, 'src');
+      if (src === null && !(m.next ??= firstSource(e))) return void (m.network = EMPTY);
+      m.network = LOADING;
+      say(m, 'loadstart');
+      if (src === null) return choose(m, turn);
+      if (src === '') return refuse(m, 'Empty src attribute');
+      if (!isSafe(srcOf(e))) return refuse(m, 'Media load rejected by URL safety check');
+      m.url = srcOf(e);
+      m.isPicking = false;
+      open(m, turn);
+    });
+  };
+  const isSafe = url => { try { return !/^javascript:/.test(new URL(url).protocol); } catch { return false; } };
+  // There is no decoder, so what loads turns out to have an unknown format.
+  const open = (m, turn) => {
+    const { e } = m;
+    if (preloadOf(e) === 'none' && !m.isEager && m.paused && attributeOf(e, 'autoplay') === null) {
+      m.isHeld = true;
+      m.network = IDLE;
+      return say(m, 'suspend');
+    }
+    m.isHeld = false;
+    m.network = LOADING;
+    queue(() => queue(() => {
+      if (turn !== m.turn) return;
+      if (!m.isPicking) return refuse(m, 'Format error');
+      // It may have left since.
+      if (m.source) say(m, 'error', m.source);
+      if (candidate(m, m.next, false)) queue(() => { if (turn === m.turn) choose(m, turn); });
+      else rest(m);
+    }));
+  };
+  const refuse = (m, why) => {
+    m.error = new MediaError(key, 4, `MEDIA_ELEMENT_ERROR: ${why}`);
+    m.network = NO_SOURCE;
+    say(m, 'error');
+    queue(() => failure(m, 'NotSupportedError', 'Failed to load because no supported source was found.'));
+  };
+  // The next source that may work, from `from` on. Tells the others that they don't if it `complains`.
+  const candidate = (m, from, complains) => {
+    for (let c = from; c; c = c.nextSibling) {
+      if (c.localName !== 'source' || c.parentNode !== m.e) continue;
+      const url = attributeOf(c, 'src'), query = attributeOf(c, 'media'), type = attributeOf(c, 'type');
+      if (url && isSafe(sourceSrcOf(c)) && (!query || media(query).matches) && (!type || canPlay(type) !== '')) return c;
+      if (complains) say(m, 'error', c);
+    }
+    return null;
+  };
+  const choose = (m, turn) => {
+    const found = candidate(m, m.next, true);
+    if (!found) return rest(m);
+    m.source = found;
+    m.isPicking = true;
+    m.next = found.nextSibling;
+    m.url = sourceSrcOf(found);
+    open(m, turn);
+  };
+  // WaitForSourceChange
+  const rest = m => {
+    m.network = NO_SOURCE;
+    m.next = m.source = null;
+    m.isWaiting = true;
+  };
+  const start = m => {
+    m.load++;
+    if (m.network === LOADING || m.network === IDLE) say(m, 'abort');
+    m.next = m.source = null;
+    m.isWaiting = m.isHeld = false;
+    if (m.network !== EMPTY) {
+      say(m, 'emptied');
+      if (!m.paused) {
+        m.paused = true;
+        const promises = m.promises.splice(0);
+        queue(() => failure({ promises }, 'AbortError', 'The play() request was interrupted by a new load request. https://goo.gl/LdLk22'));
+      }
+      m.time = 0;
+    }
+    if (m.rate !== m.usual) { m.rate = m.usual; say(m, 'ratechange'); }
+    m.error = null;
+    select(m);
+  };
+  const wake = m => {
+    m.isEager = true;
+    if (m.isHeld) open(m, m.turn);
+  };
+  const halt = m => {
+    if (m.paused) return;
+    m.paused = true;
+    say(m, 'timeupdate');
+    say(m, 'pause');
+    const promises = m.promises.splice(0);
+    queue(() => failure({ promises }, 'AbortError', 'The play() request was interrupted by a call to pause(). https://goo.gl/LdLk22'));
+  };
+
+  // What Chromium's build without licensed extras plays, by media/base/mime_util_internal.cc.
+  const SOUND = 'opus|vorbis', MP4_SOUND = 'mp4a\\.(?:40\\.(?:0?[1-9]|[1-9]\\d)|6[79bB]|69)|mp3|opus|flac|iamf\\.\\d{3}\\.\\d{3}\\.(?:Opus|mp4a\\.40\\.2|fLaC|ipcm)';
+  const AV1 = 'av01\\.[01]\\.\\d\\d[MH]\\.(?:08|10)(?:\\.[\\d.]+)?', VP9 = 'vp09\\.0[0-3]\\.\\d\\d\\.(?:08|10|12)(?:\\.[\\d.]+)?';
+  const H264 = 'avc[13]\\.[0-9a-fA-F]{6}', PLAIN = [null, 'probably'];
+  const MP4 = [`${H264}|${AV1}|${VP9}|${MP4_SOUND}`, 'maybe'], M4A = [MP4_SOUND, 'maybe'], HLS = [`${H264}|mp4a\\.40\\.\\d+|mp3`, 'maybe'], OGG = [`${SOUND}|flac`, 'maybe'];
+  const WEBM = `vp8|vp8\\.0|vp9|vp9\\.0|${VP9}|${AV1}|${SOUND}`;
+  const TYPES = {
+    __proto__: null,
+    'video/webm': [WEBM, 'maybe'], 'audio/webm': [SOUND, 'maybe'], 'video/x-matroska': [`${WEBM}|${H264}|${MP4_SOUND}`, 'maybe'],
+    'video/mp4': MP4, 'video/x-m4v': MP4, 'video/3gpp': MP4, 'audio/mp4': M4A, 'audio/x-m4a': M4A,
+    'audio/ogg': OGG, 'video/ogg': [`${SOUND}|flac|vp8`, 'maybe'], 'application/ogg': [`${SOUND}|flac|vp8`, 'maybe'],
+    'audio/wav': ['1', 'maybe'], 'audio/x-wav': ['1', 'maybe'], 'audio/mpeg': ['mp3', 'probably'], 'audio/mp3': ['mp3', 'probably'], 'audio/x-mp3': ['mp3', 'probably'],
+    'audio/aac': PLAIN, 'audio/flac': PLAIN,
+    'application/x-mpegurl': HLS, 'application/vnd.apple.mpegurl': HLS, 'audio/mpegurl': HLS, 'audio/x-mpegurl': HLS,
+  };
+  const canPlay = text => {
+    const [name, ...rest] = String(text).split(';'), known = TYPES[name.trim().toLowerCase()];
+    if (!known) return '';
+    const found = /(?:^|;)\s*codecs\s*=\s*(?:"([^"]*)"?|([^;]*))/i.exec(rest.join(';'));
+    const codecs = (found?.[1] ?? found?.[2] ?? '').trim();
+    if (!codecs) return known[1];
+    if (!known[0]) return '';
+    const all = new RegExp(`^(?:${known[0]})$`);
+    let answer = 'probably';
+    for (const word of codecs.split(',')) {
+      const codec = word.trim();
+      if (all.test(codec)) continue;
+      // It could be any H.264.
+      if (/^avc[13]$/.test(codec) && known[0].includes('avc')) answer = 'maybe';
+      else return '';
+    }
+    return answer;
+  };
+
+  const readers = {
+    error: m => m.error, currentSrc: m => m.url, networkState: m => m.network, readyState: () => 0, seeking: () => false, duration: () => NaN,
+    paused: m => m.paused, ended: () => false, textTracks: m => m.lists, webkitAudioDecodedByteCount: () => 0, webkitVideoDecodedByteCount: () => 0,
+    mediaKeys: () => null, currentTime: m => m.time, defaultPlaybackRate: m => m.usual, playbackRate: m => m.rate, preservesPitch: m => m.pitch,
+    volume: m => m.volume, muted: m => m.muted, srcObject: m => m.object, disableRemotePlayback: m => attributeOf(m.e, 'disableremoteplayback') !== null,
+    buffered: () => new TimeRanges(key), played: () => new TimeRanges(key), seekable: () => new TimeRanges(key),
+  };
+  for (const name of ['videoWidth', 'videoHeight', 'webkitDecodedFrameCount', 'webkitDroppedFrameCount']) readers[name] = () => 0;
+  readers.disablePictureInPicture = m => attributeOf(m.e, 'disablepictureinpicture') !== null;
+  let lastFrame = 0;
+  const type = 'HTMLMediaElement';
+  const cannot = (name, why, kind) => new DOMException(`Failed to set the '${name}' property on '${type}': ${why}`, kind);
+  const writers = {
+    currentTime(m, v) { m.time = finite(v, 'currentTime', type); },
+    defaultPlaybackRate(m, v) {
+      v = finite(v, 'defaultPlaybackRate', type);
+      if (v !== m.usual) { m.usual = v; say(m, 'ratechange'); }
+    },
+    playbackRate(m, v) {
+      v = finite(v, 'playbackRate', type);
+      if (v !== 0 && (v < 0.0625 || v > 16)) throw cannot('playbackRate', `The provided playback rate (${v}) is not in the supported playback range.`, 'NotSupportedError');
+      if (v !== m.rate) { m.rate = v; say(m, 'ratechange'); }
+    },
+    preservesPitch(m, v) { m.pitch = !!v; },
+    volume(m, v) {
+      v = finite(v, 'volume', type);
+      if (v < 0 || v > 1) throw cannot('volume', `The volume provided (${v}) is outside the range [0, 1].`, 'IndexSizeError');
+      if (v !== m.volume) { m.volume = v; say(m, 'volumechange'); }
+    },
+    muted(m, v) { if (m.muted !== !!v) { m.muted = !!v; say(m, 'volumechange'); } },
+    srcObject(m, v) {
+      if (v != null) throw new TypeError(`Failed to set the 'srcObject' property on '${type}': The provided value is not of type '(MediaSourceHandle or MediaStream)'.`);
+      start(m);
+    },
+    disableRemotePlayback(m, v) { m.e.toggleAttribute('disableremoteplayback', !!v); },
+  };
+  writers.disablePictureInPicture = (m, v) => { m.e.toggleAttribute('disablepictureinpicture', !!v); };
+  const KINDS = ['subtitles', 'captions', 'descriptions', 'chapters', 'metadata'];
+  const methods = {
+    addTextTrack(m, args) {
+      needs(1, args, 'addTextTrack', type);
+      const kind = String(args[0]);
+      if (!KINDS.includes(kind)) throw fail('addTextTrack', type, `The provided value '${kind}' is not a valid enum value of type TextTrackKind.`);
+      const track = new TextTrack(key, { kind, label: String(args[1] ?? (args[1] === null ? 'null' : '')), language: String(args[2] ?? (args[2] === null ? 'null' : '')), owner: m, mode: 'hidden' });
+      m.added.push(track);
+      number(m);
+      report(m, 'addtrack', track);
+      return track;
+    },
+    canPlayType(m, args) { needs(1, args, 'canPlayType', type); return canPlay(args[0]); },
+    load(m) { m.isEager = true; start(m); },
+    pause(m) {
+      if (m.network === EMPTY) select(m);
+      halt(m);
+    },
+    play(m) {
+      if (m.error) return Promise.reject(new DOMException('The element has no supported sources.', 'NotSupportedError'));
+      if (m.network === EMPTY) select(m);
+      if (m.paused) {
+        m.paused = false;
+        say(m, 'play');
+        say(m, 'waiting');
+      }
+      wake(m);
+      return new Promise((resolve, reject) => m.promises.push({ resolve, reject }));
+    },
+    getVideoPlaybackQuality: () => new VideoPlaybackQuality(key),
+    requestPictureInPicture() { throw new DOMException("Failed to execute 'requestPictureInPicture' on 'HTMLVideoElement': Metadata for the video element are not loaded yet.", 'InvalidStateError'); },
+    // No frame will ever come.
+    requestVideoFrameCallback(m, args) {
+      needs(1, args, 'requestVideoFrameCallback', 'HTMLVideoElement');
+      if (typeof args[0] !== 'function') throw fail('requestVideoFrameCallback', 'HTMLVideoElement', "parameter 1 is not of type 'Function'.");
+      return ++lastFrame;
+    },
+    cancelVideoFrameCallback(m, args) { needs(1, args, 'cancelVideoFrameCallback', 'HTMLVideoElement'); },
+  };
+
+  // The page tells of elements that came, went or got another `src`. `above` is the parent, also a former one.
+  const [CAME, WENT, SRC, MUTED] = [0, 1, 2, 3];
+  const react = (what, e, above) => {
+    if (e instanceof HTMLTrackElement) {
+      const t = trackFor(e);
+      if (what === SRC) { if (t.owner) scheduleLoad(t); }
+      else if (isMedia(above)) {
+        const m = stateFor(above);
+        if (what === WENT && e.parentNode !== above) dropTrack(m, t);
+        else if (e.parentNode === above) { addTrack(m, t); number(m); }
+      }
+      return;
+    }
+    if (e.localName === 'source') {
+      if (!isMedia(above)) return;
+      const isNew = !states.has(above), m = stateFor(above);
+      if (what === WENT) {
+        if (e === m.next) m.next = m.source?.nextSibling ?? null;
+        else if (e === m.source) m.source = null;
+      } else if (what === CAME && !isNew && attributeOf(above, 'src') === null) {
+        if (m.network === EMPTY) { m.next = e; select(m); }
+        else if (m.source && m.source.nextSibling === e) m.next = e;
+        else if (m.isWaiting) {
+          m.isWaiting = false;
+          m.next = e;
+          m.network = LOADING;
+          const { turn } = m;
+          queue(() => { if (turn === m.turn) choose(m, turn); });
+        }
+      }
+      return;
+    }
+    const isNew = !states.has(e), m = stateFor(e, what === MUTED ? false : undefined);
+    if (what === SRC) { if (!isNew && attributeOf(e, 'src') !== null) { m.isEager = false; start(m); } }
+    else if (what === WENT && !e.isConnected && m.network !== EMPTY) halt(m);
+  };
+
+  const types = {
+    MediaError: show(MediaError, 'MediaError'), TimeRanges: show(TimeRanges, 'TimeRanges'), TextTrack: show(TextTrack, 'TextTrack', ['cuechange']),
+    TextTrackList: show(TextTrackList, 'TextTrackList', ['change', 'addtrack', 'removetrack']), TextTrackCue: show(TextTrackCue, 'TextTrackCue', ['enter', 'exit']),
+    VTTCue: show(VTTCue, 'VTTCue'), TextTrackCueList: show(TextTrackCueList, 'TextTrackCueList'), TrackEvent: show(TrackEvent, 'TrackEvent'),
+    VideoPlaybackQuality: show(VideoPlaybackQuality, 'VideoPlaybackQuality'),
+  };
+  return {
+    react, types,
+    read: (e, name) => readers[name](stateFor(e)),
+    write: (e, name, v) => { writers[name](stateFor(e), v); },
+    call: (e, name, args) => methods[name](stateFor(e), args),
+    trackOf: e => trackFor(e).track,
+    stateOf: e => trackFor(e).state,
+  };
+})"#
