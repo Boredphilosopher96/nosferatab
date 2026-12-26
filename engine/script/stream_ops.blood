@@ -1,0 +1,218 @@
+/// `streamHTML` and its relatives, which answer with a `WritableStream` that parses what is written to
+/// it right into the page. Its JavaScript is in `sanitizer_js.blood`, its parser in engine/page/streams.blood.
+/// After Blink's core/html/parser/html_stream... and core/dom/dom_patching; when scripts run follows
+/// html_parser_script_runner.cc.
+namespace nt.script
+
+const STREAM_WRITE: u32 = 0x5c00
+const STREAM_CLOSE: u32 = 0x5c01
+const STREAM_DROP: u32 = 0x5c02
+
+/// The function that hears when a stream that waited has gone on.
+@derive(Copy)
+priv struct StreamEar { stream: u32, world: World, function: Value }
+
+pub struct Streaming {
+    priv ears: Vec<StreamEar>
+    /// Streams that are on the stack now, so that what their scripts write waits.
+    priv running: Vec<u32>
+}
+
+fn Streaming.new() -> Streaming { Streaming { ears: [], running: [] } }
+
+/// How far a stream got.
+@derive(Copy, Eq)
+priv enum StreamEnd { Idle, Waits, Done, Lost }
+
+/// Where a stream goes: the parent, the node behind, and the element for the parser. None after throwing.
+priv fn stream_target(p: nt.page.Page, n: nt.base.NodeId, at: u32) -> Option<(nt.base.NodeId, nt.base.NodeId, nt.base.NodeId)> needs { Js } {
+    let none = nt.base.NodeId.none()
+    let parent = if at < AT_BEFORE { n } else { p.doc.node(n).parent }
+    let host = if parent.is_none() { none } else { markup_host(p, parent) }
+    let is_beside = at >= AT_BEFORE
+    let wrong = if parent.is_none() { "Cannot stream before/after a node with a null parent" }
+        else if host.is_none() { "Cannot stream before/after a node that is not an element or shadow root" }
+        else if at != AT_SET && p.doc.is_html(parent, nt.base.names.HTML) { HTML_CHILD }
+        else if is_beside && p.doc.is_html(parent, nt.base.names.TEMPLATE) { "Cannot stream around a direct child of a template element." }
+        else { "" }
+    if wrong != "" {
+        Js.throw_dom("HierarchyRequestError", wrong)
+        return .None
+    }
+    if is_script_element(p, host) {
+        Js.throw_dom("NotSupportedError", "Cannot stream into a script element")
+        return .None
+    }
+    if is_beside { return .Some((parent, if at == AT_BEFORE { n } else { p.doc.node(n).next }, host)) }
+    let contents = p.doc.contents(n)
+    let into = if contents.is_none() { n } else { contents }
+    .Some((into, if at == AT_PREPEND { p.doc.node(into).first } else { none }, host))
+}
+
+/// Opens the stream that a method asks for. 0 after throwing.
+priv fn open_markup_stream(mut p: nt.page.Page, c: Call, m: Markup) -> u32 needs { Js } {
+    let n = arg_node(p, c.this)
+    let at = c.op & 0xf
+    let .Some((parent, before, host)) = stream_target(p, n, at) else { return 0 }
+    if has_bad_rules(m) { return 0 }
+    // What is replaced goes at once.
+    if at == AT_SET { remove_children(mut p, c, parent) }
+    if at == AT_REPLACE { take_out(mut p, c, n) }
+    let how = treatment_of(mut p, c, m)
+    let id = p.open_stream(parent, before, host, scripts_run_at(p, host), mut how)
+    if id == 0 { throw_full() } else { let _ = c.host.realm({ mut r => r.loader.streams.insert(id) }) }
+    id
+}
+
+/// Answers with the object for a stream.
+priv fn ret_stream(c: Call, id: u32) needs { Js } {
+    let given = [Js.number(3.0), Js.number(id.to_f64())]
+    if ask_markup(c, given) is .Some(v) { ret_own(v) }
+    for v in given { Js.drop_value(v) }
+}
+
+/// The first argument of each call is the function's own number, which nothing here uses. Writing and
+/// closing answer 0 when all is done, 1 when the place is gone, and 2 when the last argument will hear.
+priv fn stream_call(c: Call, args: [Arg], text: view str) needs { Js, nt.text.Shaper } {
+    let h = c.host
+    let id = arg(args, 1).number.to_u32()
+    if c.op == STREAM_DROP {
+        drop_stream(h, id, .Idle)
+        return Js.ret_undefined()
+    }
+    let ear = arg(args, if c.op == STREAM_WRITE { 3 } else { 2 })
+    if c.op == STREAM_CLOSE { let _ = h.page.with({ mut p => p.end_stream(id) }) }
+    else if h.page.with({ mut p => p.feed_stream(id, arg_text(args, 2, text)) }) == .Some(false) {
+        drop_stream(h, id, .Lost)
+        return Js.ret_number(1.0)
+    }
+    let end = if waits_for_script(h, id) { StreamEnd.Waits } else { run_stream(h, id) }
+    if end == .Waits { keep_ear(h, id, c.world, Js.keep(Value { raw: ear.handle })) } else { take_ear(h, id, end) }
+    Js.ret_number(if end == .Waits { 2.0 } else if end == .Lost { 1.0 } else { 0.0 })
+}
+
+/// Ends a stream before its time.
+priv fn drop_stream(h: Host, id: u32, end: StreamEnd) needs { Js, nt.text.Shaper } {
+    end_scripts(h, id, true)
+    let _ = h.page.with({ mut p => p.drop_stream(id) })
+    settle_page(h)
+    take_ear(h, id, end)
+}
+
+priv fn waits_for_script(h: Host, id: u32) -> bool {
+    h.realm() { mut r =>
+        for w in r.loader.waiting { if w.order == (Order.Held { stream: id }) { return true } }
+        for i in 0..r.jobs.len() { if r.jobs.get(i) is .Some(.Streamed { stream, .. }) && stream == id { return true } }
+        false
+    } ?? false
+}
+
+priv fn keep_ear(h: Host, stream: u32, world: World, function: Value) needs { Js } {
+    let old = h.with_web() { mut w =>
+        let old = Option.None<Value>
+        for e in mut w.streaming.ears { if e.stream == stream { old = .Some(std.mem.replace(mut e.function, function)) } }
+        if old.is_none() { w.streaming.ears.push(StreamEar { stream, world, function }) }
+        old
+    }
+    if old is .Some(.Some(f)) { Js.drop_value(f) }
+}
+
+/// Forgets who listens to a stream, and tells them if it ended.
+priv fn take_ear(h: Host, stream: u32, end: StreamEnd) needs { Js } {
+    let found = h.with_web() { mut w =>
+        let .Some(i) = w.streaming.ears.find_index({ e => e.stream == stream }) else { return Option.None<StreamEar> }
+        let ear = w.streaming.ears[i]
+        let _ = try w.streaming.ears.remove(i)
+        .Some(ear)
+    }
+    let .Some(.Some(StreamEar { world, function, .. })) = found else { return }
+    if end is .Done | .Lost {
+        let this = Js.undefined()
+        let how = Js.number(if end == .Lost { 1.0 } else { 0.0 })
+        if invoke(h, world, function, this, [how]) is .Some(v) { Js.drop_value(v) }
+        Js.drop_value(how)
+        Js.drop_value(this)
+    }
+    Js.drop_value(function)
+}
+
+/// The stream is closed: its last scripts may run now. Or, with `drop`, none of them does any more.
+priv fn end_scripts(h: Host, id: u32, drop: bool) {
+    let _ = h.realm() { mut r =>
+        let _ = r.loader.streams.remove(id)
+        if drop { r.loader.waiting.retain({ w => w.order != (Order.Held { stream: id }) && w.order != (Order.Late { stream: id }) }) }
+    }
+    release_ready(h)
+}
+
+priv fn enter_stream(h: Host, id: u32) -> bool {
+    h.with_web() { mut w =>
+        if w.streaming.running.contains(id) { return false }
+        w.streaming.running.push(id)
+        true
+    } ?? false
+}
+
+priv fn leave_stream(h: Host, id: u32) { let _ = h.with_web({ mut w => w.streaming.running.retain({ x => x != id }) }) }
+
+/// Parses what a stream has, and runs the scripts in it.
+priv fn run_stream(h: Host, id: u32) -> StreamEnd needs { Js, nt.text.Shaper } {
+    if !enter_stream(h, id) { return .Waits }
+    let end = stream_on(h, id)
+    leave_stream(h, id)
+    end
+}
+
+priv fn stream_on(h: Host, id: u32) -> StreamEnd needs { Js, nt.text.Shaper } {
+    loop {
+        let step = h.page.with({ mut p => p.step_stream(id) }) ?? .Gone
+        settle_page(h)
+        match step {
+            .Gone => { return .Idle }
+            // Custom elements stop the parser until their reactions ran, which may also have written more.
+            .Idle => if h.page.with({ mut p => p.stream_can_go(id) }) != .Some(true) { return .Idle }
+            .Script { node, line } => if !run_streamed(h, id, node, line) { return .Waits }
+            .Done => {
+                end_scripts(h, id, false)
+                return .Done
+            }
+            .Lost => {
+                end_scripts(h, id, true)
+                return .Lost
+            }
+        }
+    }
+    .Idle
+}
+
+/// A script that a stream finished. False when the stream has to wait for it. Style sheets that load don't
+/// hold it up.
+priv fn run_streamed(h: Host, id: u32, node: nt.base.NodeRef, line: u32) -> bool needs { Js } {
+    checkpoint(h)
+    match prepare_script(h, node, true) {
+        .Nothing => {}
+        .Bad => queue(h, .Fire { target: .Node { node }, name: nt.base.names.ERROR })
+        .Inline { script } => {
+            script.line = line
+            execute(h, script)
+        }
+        .External { waiting } => {
+            let waits = waiting.order == .Blocking
+            if waits { waiting.order = .Held { stream: id } } else if waiting.order == .Defer { waiting.order = .Late { stream: id } }
+            wait_for(h, waiting)
+            return !waits
+        }
+        .Module { node: at, source, url, order } => wait_for_module(h, at, source, url, if order == .Async { order } else { .Late { stream: id } })
+        .ImportMap { text } => add_import_map(h, text)
+    }
+    true
+}
+
+/// The script that a stream waited for is here.
+priv fn go_on_streaming(h: Host, id: u32, move script: ReadyScript) needs { Js, nt.text.Shaper } {
+    if h.page.with({ mut p => p.has_stream(id) }) != .Some(true) || !enter_stream(h, id) { return }
+    execute(h, script)
+    let end = stream_on(h, id)
+    leave_stream(h, id)
+    if end != .Waits { take_ear(h, id, end) }
+}

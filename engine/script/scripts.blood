@@ -19,6 +19,10 @@ pub enum Order {
     InOrder
     /// When loaded.
     Async
+    /// When loaded, and the stream of markup that has it waits for it.
+    Held { stream: u32 }
+    /// After the stream that has it is closed, in its order.
+    Late { stream: u32 }
 }
 
 /// A script whose source is here.
@@ -58,10 +62,12 @@ pub struct Loader {
     priv openings: u32
     /// URLs of scripts of other origins without CORS, whose errors stay secret.
     priv muted: Set<str>
+    /// Streams of markup that are not closed yet.
+    priv streams: Set<u32>
 }
 
 pub fn Loader.new() -> Loader {
-    Loader { phase: .Idle, parsed: Map.new(), blocking: .None, waiting: [], ordered: Map.new(), current: .None, external: false, openings: 0, muted: Set.new() }
+    Loader { phase: .Idle, parsed: Map.new(), blocking: .None, waiting: [], ordered: Map.new(), current: .None, external: false, openings: 0, muted: Set.new(), streams: Set.new() }
 }
 
 pub fn Loader.is_parsing(l: Loader) -> bool { l.phase == .Parsing }
@@ -206,7 +212,9 @@ priv fn execute(h: Host, move s: ReadyScript) needs { Js } {
         return
     }
     if s.source is .Some(text) {
-        let outer = h.realm({ mut r => std.mem.replace(mut r.loader.current, .Some(s.node)) })
+        // Scripts in shadow trees don't show themselves.
+        let is_shown = h.page.with({ mut p => match p.doc.resolve(s.node) { .Some(n) => p.doc.kind(root_of(p, n)) != .ShadowRoot, .None => true } }) ?? true
+        let outer = h.realm({ mut r => std.mem.replace(mut r.loader.current, if is_shown { .Some(s.node) } else { .None }) })
         let was_external = h.realm({ mut r => std.mem.replace(mut r.loader.external, s.external) }) ?? false
         if s.external { mute_stranger(h, s.node, s.url) }
         if run_script(h, main_world(h), text, s.url, s.line) is .Some(v) { Js.drop_value(v) }
@@ -290,14 +298,21 @@ priv fn release_ready(h: Host) {
         // Async scripts run as they arrive, in-order ones only behind those before them.
         let kept: Vec<Waiting> = []
         let held = false
+        let late: Vec<u32> = []
         for w in move std.mem.take(mut r.loader.waiting) {
-            let ready = w.loaded && (w.order == .Async || (w.order == .InOrder && !held))
+            let ready = w.loaded && match w.order {
+                .Async | .Held { .. } => true
+                .InOrder => !held
+                .Late { stream } => !r.loader.streams.contains(stream) && !late.contains(stream)
+                _ => false
+            }
             if ready {
-                let Waiting { script, .. } = move w
-                r.jobs.push_back(.Script { script })
+                let Waiting { script, order, .. } = move w
+                r.jobs.push_back(if order is .Held { stream } { .Streamed { stream, script } } else { .Script { script } })
                 continue
             }
             if w.order == .InOrder { held = true }
+            if w.order is .Late { stream } { if !late.contains(stream) { late.push(stream) } }
             kept.push(w)
         }
         r.loader.waiting = move kept
@@ -335,10 +350,12 @@ priv fn advance_load(h: Host) -> bool needs { Js, nt.text.Shaper } {
             }
             let open = h.page.with({ mut p => p.loads_pending() > 0 || !p.later.is_empty() }) ?? false
             let waiting = h.realm() { mut r =>
-                let some = !r.loader.waiting.is_empty()
+                // A page can leave a stream open for as long as it likes.
+                let some = false
+                for w in r.loader.waiting { if !(w.order is .Late { stream } && r.loader.streams.contains(stream)) { some = true } }
                 for i in 0..r.jobs.len() {
                     match r.jobs.get(i) {
-                        .Some(.Page { .. }) | .Some(.Script { .. }) | .Some(.Fire { .. }) => { some = true }
+                        .Some(.Page { .. }) | .Some(.Script { .. }) | .Some(.Streamed { .. }) | .Some(.Fire { .. }) => { some = true }
                         _ => {}
                     }
                 }
@@ -671,6 +688,7 @@ pub fn Host.close(h: Host) needs { Js } {
     if h.with_web({ mut w => w.inbox }) is .Some(inbox) { inbox.close() }
     if with_objects(h.objects, { mut o => std.mem.take(mut o.react) }) is .Some(.Some(r)) { Js.drop_value(r.function) }
     for r in with_objects(h.objects, { mut o => std.mem.take(mut o.markup) }) ?? [] { Js.drop_value(r.function) }
+    for r in with_objects(h.objects, { mut o => std.mem.take(mut o.net) }) ?? [] { Js.drop_value(r.function) }
     h.page.close()
     Objects.close(h.objects)
     Realm.close(h.events)

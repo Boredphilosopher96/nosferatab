@@ -33,12 +33,13 @@ pub const NET_SETUP: str = r#"load => {
   if (typeof Navigator !== 'undefined') Object.defineProperty(Navigator.prototype, 'sendBeacon', { value: function sendBeacon(url, data) {
     return get('beacon')(url, data);
   }, writable: true, configurable: true, enumerable: true });
+  return get;
 }"#
 
 /// Called with the functions of [[net_call]], in the order of [[NET_FUNCTIONS]].
 pub const NET_SOURCE: str = r#"(parseUrl, changeUrl, unescape, encode, decode, encodingOf, start, cancel, keepBlob, dropBlob, documentUrl, random, openSocket, sendSocket, closeSocket, say, shadowOf, setTimeout, clearTimeout, complain) => {
 'use strict';
-const text = v => `${v}`.toWellFormed();
+const text = v => `${v}`.toWellFormed(), { apply } = Reflect;
 const later = f => setTimeout(f, 0);
 const expose = (C, name = C.name) => {
   for (const [of, all] of [[C.prototype, Object.getOwnPropertyDescriptors(C.prototype)], [C, Object.getOwnPropertyDescriptors(C)]]) {
@@ -288,10 +289,18 @@ class TextDecoder {
 
 // ---- streams, after https://streams.spec.whatwg.org/
 
-const defer = () => { const d = Promise.withResolvers(); d.promise.catch(() => {}); return d; };
-const strategyOf = (s, mark) => {
+const settled = new WeakSet();
+/** A promise to settle later, whose rejection nobody has to handle. */
+const defer = () => {
+  const d = Promise.withResolvers(), { resolve, reject } = d;
+  d.promise.catch(() => {});
+  d.resolve = v => { settled.add(d); resolve(v); };
+  d.reject = e => { settled.add(d); reject(e); };
+  return d;
+};
+const strategyOf = (s, mark, name) => {
   const size = s?.size, high = s?.highWaterMark;
-  if (high !== undefined && !(+high >= 0)) throw new RangeError('Invalid highWaterMark');
+  if (high !== undefined && !(+high >= 0)) throw new RangeError(`Failed to construct '${name}': A queuing strategy's highWaterMark property must be a nonnegative, non-NaN number`);
   return { size: size === undefined ? () => 1 : v => +size(v), mark: high === undefined ? mark : +high };
 };
 class CountQueuingStrategy { constructor(i) { this.highWaterMark = +i.highWaterMark; } get size() { return () => 1; } }
@@ -419,7 +428,7 @@ class ReadableStream {
   static { sourceOf = v => { if (v === null || typeof v !== 'object' || !(#s in v)) throw new TypeError("parameter 1 is not of type 'ReadableStream'."); return v.#s; }; }
   constructor(source = {}, strategy = {}) {
     if (source === null) source = {};
-    const plan = strategyOf(strategy, source.type === 'bytes' ? 0 : 1);
+    const plan = strategyOf(strategy, source.type === 'bytes' ? 0 : 1, 'ReadableStream');
     let s;
     new ReadableStreamDefaultController(inner, c => s = new Source(source, plan, c));
     this.#s = s;
@@ -518,75 +527,142 @@ class ReadableStream {
 alias(ReadableStream, Symbol.asyncIterator, 'values');
 expose(ReadableStream);
 
-/** What a writable stream, its controller and its writer share. */
+/** What a writable stream, its controller and its writer share. After https://streams.spec.whatwg.org/#ws-abstract-ops */
 class Sink {
-  queue = []; total = 0; state = 'writable'; error = undefined; writer = null; busy = true; closing = null;
-  closed = defer(); ready = defer(); stop = new AbortController();
-  constructor(to, strategy, controller) { this.to = to; this.strategy = strategy; this.controller = controller; if (strategy.mark > 0) this.ready.resolve(); }
-  get room() { return this.state === 'errored' ? null : this.state === 'closed' ? 0 : this.strategy.mark - this.total; }
+  queue = []; total = 0; state = 'writable'; error = undefined; writer = null; started = false; stop = new AbortController();
+  // The chunk that is being written, whether the end is, who asked for the end, and who asked to give up.
+  active = null; ending = false; closing = null; aborting = null;
+  constructor(to, strategy, controller) {
+    const of = {};
+    for (const name of ['abort', 'close', 'start', 'type', 'write']) of[name] = to?.[name];
+    for (const name of ['abort', 'close', 'start', 'write']) {
+      if (of[name] !== undefined && typeof of[name] !== 'function') throw new TypeError(`Failed to construct 'WritableStream': underlyingSink.${name} must be a function or undefined`);
+    }
+    if (of.type !== undefined) throw new RangeError("Failed to construct 'WritableStream': Invalid type is specified");
+    this.call = (name, ...args) => { try { return Promise.resolve(of[name] && apply(of[name], to, args)); } catch (e) { return Promise.reject(e); } };
+    this.first = () => of.start && apply(of.start, to, [controller]);
+    this.strategy = strategy; this.controller = controller;
+    this.full = strategy.mark <= 0;
+  }
+  get room() { return this.state === 'closed' ? 0 : this.state === 'writable' ? this.strategy.mark - this.total : null; }
   begin() {
-    let first;
-    try { first = this.to.start?.(this.controller); } catch (e) { this.fail(e); throw e; }
-    Promise.resolve(first).then(() => { this.busy = false; this.next(); }, e => this.fail(e));
+    Promise.resolve(this.first()).then(() => { this.started = true; this.next(); }, e => { this.started = true; this.refuse(e); });
+  }
+  take(writer) {
+    this.writer = writer;
+    writer.closed = defer(); writer.ready = defer();
+    const { state, error } = this;
+    if (state === 'closed') writer.closed.resolve();
+    if (state === 'errored') writer.closed.reject(error);
+    if (state === 'erroring' || state === 'errored') writer.ready.reject(error);
+    else if (state === 'closed' || this.closing || !this.full) writer.ready.resolve();
   }
   write(chunk) {
+    let n = 1;
+    try {
+      n = this.strategy.size(chunk);
+      if (!(n >= 0 && n < Infinity)) throw new RangeError("Failed to execute 'write' on 'WritableStreamDefaultWriter': The return value of a queuing strategy's size function must be a finite, non-NaN, non-negative number");
+    } catch (e) { this.fail(e); }
     if (this.state === 'errored') return Promise.reject(this.error);
-    if (this.closing || this.state === 'closed') return Promise.reject(new TypeError('Cannot write to a CLOSED writable stream'));
-    let n;
-    try { n = this.strategy.size(chunk); } catch (e) { this.fail(e); return Promise.reject(e); }
-    const d = defer();
+    if (this.closing) return Promise.reject(new TypeError('Cannot write to a closing writable stream'));
+    if (this.state === 'closed') return Promise.reject(new TypeError('Cannot write to a CLOSED writable stream'));
+    if (this.state === 'erroring') return Promise.reject(this.error);
+    const d = Promise.withResolvers();
     this.queue.push({ chunk, n, d });
     this.total += n;
-    if (this.room <= 0 && this.ready.done !== false) { this.ready = defer(); this.ready.done = false; }
+    this.weigh();
     this.next();
     return d.promise;
   }
+  /** Tells the writer when there is no room any more, or some again. */
+  weigh() {
+    const full = this.strategy.mark - this.total <= 0;
+    if (full === this.full || this.state !== 'writable' || this.closing) return;
+    this.full = full;
+    if (!this.writer) return;
+    if (full) this.writer.ready = defer(); else this.writer.ready.resolve();
+  }
   next() {
-    if (this.busy || this.state !== 'writable') return;
+    if (!this.started || this.active || this.ending || this.state === 'closed' || this.state === 'errored') return;
+    if (this.state === 'erroring') return this.finish();
     const job = this.queue[0];
-    if (!job) {
-      if (!this.closing) return;
-      this.busy = true;
-      let end;
-      try { end = Promise.resolve(this.to.close?.()); } catch (e) { end = Promise.reject(e); }
-      end.then(() => { this.state = 'closed'; this.closing.resolve(); this.closed.resolve(); this.ready.resolve(); }, e => { this.closing.reject(e); this.fail(e); });
-      return;
+    if (job) {
+      this.active = job;
+      this.call('write', job.chunk, this.controller).then(() => {
+        this.active = null;
+        job.d.resolve();
+        this.queue.shift();
+        this.total = this.queue.length ? this.total - job.n : 0;
+        this.weigh();
+        this.next();
+      }, e => {
+        this.active = null;
+        this.queue.shift();
+        job.d.reject(e);
+        this.refuse(e);
+      });
+    } else if (this.closing) {
+      this.ending = true;
+      const over = how => { this.ending = false; const d = this.closing; this.closing = null; how(d); };
+      this.call('close').then(() => {
+        over(d => d.resolve());
+        this.aborting?.d.resolve();
+        this.aborting = null;
+        this.state = 'closed'; this.error = undefined;
+        this.writer?.closed.resolve();
+      }, e => {
+        over(d => d.reject(e));
+        this.aborting?.d.reject(e);
+        this.aborting = null;
+        this.refuse(e);
+      });
     }
-    this.busy = true;
-    let done;
-    try { done = Promise.resolve(this.to.write?.(job.chunk, this.controller)); } catch (e) { done = Promise.reject(e); }
-    done.then(() => {
-      this.queue.shift();
-      this.total = this.queue.length ? this.total - job.n : 0;
-      this.busy = false;
-      job.d.resolve();
-      if (this.room > 0 && this.ready.done === false) { this.ready.done = true; this.ready.resolve(); }
-      this.next();
-    }, e => this.fail(e));
   }
   close() {
-    if (this.closing || this.state !== 'writable') return Promise.reject(this.state === 'errored' ? this.error : new TypeError('Cannot close a CLOSED writable stream'));
-    this.closing = defer();
+    if (this.state === 'closed' || this.state === 'errored') return Promise.reject(new TypeError(`Cannot close a ${this.state.toUpperCase()} writable stream`));
+    this.closing = Promise.withResolvers();
+    if (this.full && this.state === 'writable') this.writer?.ready.resolve();
+    const { promise } = this.closing;
     this.next();
-    return this.closing.promise;
+    return promise;
   }
+  /** Something went wrong. What the sink works on now is still waited for. */
   fail(e) {
     if (this.state !== 'writable') return;
-    this.state = 'errored';
+    this.state = 'erroring';
     this.error = e;
-    for (const j of this.queue.splice(0)) j.d.reject(e);
-    this.closing?.reject(e);
-    if (this.ready.done === false || this.strategy.mark <= 0) this.ready.reject(e);
-    else { this.ready = defer(); this.ready.reject(e); }
-    this.closed.reject(e);
+    if (this.writer) this.writer.ready = spoil(this.writer.ready, e);
+    if (!this.active && !this.ending && this.started) this.finish();
+  }
+  refuse(e) { if (this.state === 'writable') this.fail(e); else this.finish(); }
+  finish() {
+    if (this.state !== 'erroring') return;
+    this.state = 'errored';
+    for (const j of this.queue.splice(0)) j.d.reject(this.error);
+    this.total = 0;
+    const a = this.aborting, over = () => {
+      this.closing?.reject(this.error);
+      this.closing = null;
+      this.writer?.closed.reject(this.error);
+    };
+    this.aborting = null;
+    if (!a) return over();
+    if (a.late) { a.d.reject(this.error); return over(); }
+    this.call('abort', a.reason).then(() => { a.d.resolve(); over(); }, e => { a.d.reject(e); over(); });
   }
   abort(reason) {
-    if (this.state !== 'writable') return Promise.resolve();
+    if (this.state === 'closed' || this.state === 'errored') return Promise.resolve();
     this.stop.abort(reason);
-    this.fail(reason);
-    try { return Promise.resolve(this.to.abort?.(reason)).then(() => {}); } catch (e) { return Promise.reject(e); }
+    if (this.state === 'closed' || this.state === 'errored') return Promise.resolve();
+    if (this.aborting) return this.aborting.d.promise;
+    const late = this.state === 'erroring', d = Promise.withResolvers();
+    this.aborting = { d, reason, late };
+    if (!late) this.fail(reason);
+    return d.promise;
   }
 }
+/** Rejects a promise, or answers with a rejected one if it was settled already. */
+const spoil = (d, e) => { if (settled.has(d)) d = defer(); d.reject(e); return d; };
 class WritableStreamDefaultController {
   #s;
   constructor(key, make) { if (key !== inner) throw illegal(); this.#s = make(this); }
@@ -596,38 +672,59 @@ class WritableStreamDefaultController {
 expose(WritableStreamDefaultController);
 let sinkOf;
 class WritableStreamDefaultWriter {
-  #s;
+  #s; #own = {};
   constructor(stream) {
     const s = sinkOf(stream);
     if (s.writer) throw new TypeError("Failed to construct 'WritableStreamDefaultWriter': Cannot create writer when WritableStream is locked");
-    s.writer = this;
     this.#s = s;
+    s.take(this.#own);
   }
-  #sink() { if (!this.#s) throw new TypeError('This writable stream writer has been released and cannot be used'); return this.#s; }
-  get closed() { return this.#s ? this.#s.closed.promise : Promise.reject(new TypeError('This writable stream writer has been released')); }
-  get ready() { return this.#s ? this.#s.ready.promise : Promise.reject(new TypeError('This writable stream writer has been released')); }
-  get desiredSize() { return this.#sink().room; }
-  async write(chunk = undefined) { return this.#sink().write(chunk); }
-  async close() { return this.#sink().close(); }
-  async abort(reason = undefined) { return this.#sink().abort(reason); }
-  releaseLock() { if (this.#s) this.#s = this.#s.writer = null; }
+  static #gone(what, why) { return new TypeError(`${what}This writable stream writer has been released and cannot be ${why}`); }
+  static #run(w, method, why, f) {
+    if (w === null || typeof w !== 'object' || !(#s in w)) return Promise.reject(new TypeError(`Failed to execute '${method}' on 'WritableStreamDefaultWriter': Illegal invocation`));
+    return w.#s ? f(w.#s) : Promise.reject(WritableStreamDefaultWriter.#gone(`Failed to execute '${method}' on 'WritableStreamDefaultWriter': `, why));
+  }
+  get closed() { return this.#own.closed.promise; }
+  get ready() { return this.#own.ready.promise; }
+  get desiredSize() {
+    if (!this.#s) throw WritableStreamDefaultWriter.#gone("Failed to read the 'desiredSize' property from 'WritableStreamDefaultWriter': ", 'used to get the desiredSize');
+    return this.#s.room;
+  }
+  write(chunk = undefined) { return WritableStreamDefaultWriter.#run(this, 'write', 'written to', s => s.write(chunk)); }
+  close() {
+    return WritableStreamDefaultWriter.#run(this, 'close', 'closed', s => s.closing ? Promise.reject(new TypeError("Failed to execute 'close' on 'WritableStreamDefaultWriter': Cannot close a writable stream that has already been requested to be closed")) : s.close());
+  }
+  abort(reason = undefined) { return WritableStreamDefaultWriter.#run(this, 'abort', 'aborted', s => s.abort(reason)); }
+  releaseLock() {
+    if (!this.#s) return;
+    const e = WritableStreamDefaultWriter.#gone('', "used to monitor the stream's state"), own = this.#own;
+    own.ready = spoil(own.ready, e);
+    own.closed = spoil(own.closed, e);
+    this.#s = this.#s.writer = null;
+  }
 }
 expose(WritableStreamDefaultWriter);
 class WritableStream {
   #s;
-  static { sinkOf = v => { if (v === null || typeof v !== 'object' || !(#s in v)) throw new TypeError("parameter 1 is not of type 'WritableStream'."); return v.#s; }; }
+  static { sinkOf = v => { if (v === null || typeof v !== 'object' || !(#s in v)) throw new TypeError("Failed to construct 'WritableStreamDefaultWriter': parameter 1 is not of type 'WritableStream'."); return v.#s; }; }
   constructor(sink = {}, strategy = {}) {
-    if (sink === null) sink = {};
-    const plan = strategyOf(strategy, 1);
     let s;
+    const plan = strategyOf(strategy, 1, 'WritableStream');
     new WritableStreamDefaultController(inner, c => s = new Sink(sink, plan, c));
     this.#s = s;
     s.begin();
   }
   get locked() { return this.#s.writer !== null; }
-  getWriter() { return new WritableStreamDefaultWriter(this); }
-  close() { return this.locked ? Promise.reject(new TypeError("Failed to execute 'close' on 'WritableStream': Cannot close a locked stream")) : this.#s.close(); }
-  abort(reason = undefined) { return this.locked ? Promise.reject(new TypeError("Failed to execute 'abort' on 'WritableStream': Cannot abort a locked stream")) : this.#s.abort(reason); }
+  getWriter() {
+    if (this.locked) throw new TypeError("Failed to execute 'getWriter' on 'WritableStream': Cannot create writer when WritableStream is locked");
+    return new WritableStreamDefaultWriter(this);
+  }
+  static #run(stream, method, f) {
+    const refuse = why => Promise.reject(new TypeError(`Failed to execute '${method}' on 'WritableStream': ${why}`));
+    return stream === null || typeof stream !== 'object' || !(#s in stream) ? refuse('Illegal invocation') : stream.locked ? refuse(`Cannot ${method} a locked stream`) : f(stream.#s, refuse);
+  }
+  close() { return WritableStream.#run(this, 'close', (s, refuse) => s.closing ? refuse('Cannot close a closed or closing stream') : s.close()); }
+  abort(reason = undefined) { return WritableStream.#run(this, 'abort', s => s.abort(reason)); }
 }
 expose(WritableStream);
 class TransformStreamDefaultController {
@@ -642,14 +739,14 @@ expose(TransformStreamDefaultController);
 class TransformStream {
   #readable; #writable;
   constructor(t = {}, writing = {}, reading = {}) {
-    let out, into, room = defer(), controller;
+    let out, into, room = defer(), controller, broken = null;
     // Whether the reading side wants more. A read can ask before anything is written.
     let wanted = false;
     this.#readable = new ReadableStream({
       start(c) { out = c; }, pull() { wanted = true; room.resolve(); room = defer(); },
       cancel(reason) { into?.error(reason); return t.cancel?.(reason); },
     }, { highWaterMark: 0, ...reading });
-    controller = new TransformStreamDefaultController(inner, out, () => { wanted = false; }, e => into?.error(e));
+    controller = new TransformStreamDefaultController(inner, out, () => { wanted = false; }, e => { broken ??= { e }; into?.error(e); });
     this.#writable = new WritableStream({
       start(c) { into = c; return t.start?.(controller); },
       async write(chunk) {
@@ -659,6 +756,7 @@ class TransformStream {
       },
       async close() {
         try { await t.flush?.(controller); } catch (e) { out.error(e); throw e; }
+        if (broken) throw broken.e;
         try { out.close(); } catch {}
       },
       abort(reason) { out.error(reason); return t.cancel?.(reason); },
