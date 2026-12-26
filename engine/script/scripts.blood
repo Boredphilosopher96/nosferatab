@@ -229,14 +229,19 @@ pub fn run_inserted(h: Host, node: nt.base.NodeRef) needs { Js } {
     }
 }
 
+/// Without its byte order mark.
+priv fn script_text(b: [u8]) -> str {
+    let from: u64 = if b.len() >= 3 && b[0] == 0xef && b[1] == 0xbb && b[2] == 0xbf { 3 } else { 0 }
+    std.text.from_utf8_lossy(b[from..])
+}
+
 /// The answer to a request, if it was for a script.
 priv fn script_loaded(h: Host, id: nt.net.RequestId, node: nt.base.NodeRef, bytes: Option<Vec<u8>>) needs { Js } {
     let text: Option<str> = .None
     if bytes is .Some(b) {
-        let all = b.view_of()
-        let from: u64 = if all.len() >= 3 && all[0] == 0xef && all[1] == 0xbb && all[2] == 0xbf { 3 } else { 0 }
-        text = .Some(std.text.from_utf8_lossy(all[from..]))
+        text = .Some(script_text(b))
     }
+    worker_loaded(h, id, text)
     module_loaded(h, id, node, text)
     let _ = finish_imports(h)
     let _ = h.realm() { mut r =>
@@ -292,7 +297,8 @@ priv fn set_ready(h: Host, ready: nt.page.Ready) needs { Js } {
 /// Takes the load one step further when no task is ready. False when it waits for something.
 priv fn advance_load(h: Host) -> bool needs { Js, nt.text.Shaper } {
     match h.realm({ mut r => r.loader.phase }) ?? LoadPhase.Idle {
-        .Idle | .Done => false
+        .Idle => advance_worker(h)
+        .Done => false
         .Parsing => advance_parser(h)
         .Deferred => advance_deferred(h)
         .Resources => {
@@ -526,11 +532,12 @@ pub struct LoadResult {
 /// Whether the page's load has got there.
 pub fn has_reached(h: Host, until: Until) -> bool {
     let busy = h.page.with({ mut p => p.loads_pending() > 0 || !p.later.is_empty() }) ?? false
+    let elsewhere = until == .Idle && (has_letters(h) || workers_are_busy(h))
     h.realm() { mut r =>
         match until {
             .Parsed => r.loader.phase == .Resources || r.loader.phase == .Done
             .Load => r.loader.phase == .Done
-            .Idle => r.loader.phase == .Done && !busy && r.jobs.is_empty()
+            .Idle => r.loader.phase == .Done && !busy && !elsewhere && r.jobs.is_empty()
         }
     } ?? true
 }
@@ -576,10 +583,19 @@ pub fn load(h: Host, url: view str, until: Until, timeout_ms: f64) -> LoadResult
 /// with [[interface_table]]. `hosts` is what the function that V8 calls looks pages up in, and
 /// `group` comes from [[Hosts.reserve]].
 pub fn Host.open(move page: nt.page.Page, hosts: Hosts, group: u32) -> Host needs { Js, std.sys.Clock } {
+    open_host(move page, hosts, group, .None)
+}
+
+/// The same for a worker, which has a `duty`.
+fn open_host(move page: nt.page.Page, hosts: Hosts, group: u32, move duty: Option<Duty>) -> Host needs { Js, std.sys.Clock } {
+    page.styles.motion.telling = true
     let realm = Realm.new(mut page.names, Timeline.new(page.options.virtual_time, std.sys.Clock.now()))
     realm.started_ms = std.sys.Clock.wall().ns.to_f64() / 1_000_000.0
-    let web = WebState.open(WebState.new(page.key))
-    let h = Host { page: nt.page.Handle.open(move page), objects: Objects.open(), events: Realm.open(move realm), web, group }
+    let state = WebState.new(page.key)
+    state.workers.hosts = hosts
+    state.duty = move duty
+    let web = WebState.open(move state)
+    let h = Host { page: nt.page.Handle.open(move page), objects: Objects.open(), events: Realm.open(move realm), group, web }
     hosts.set(group, .Open { host: h })
     let _ = open_world(h, "")
     h
@@ -587,10 +603,12 @@ pub fn Host.open(move page: nt.page.Page, hosts: Hosts, group: u32) -> Host need
 
 /// Closes the page's worlds and frees the page. Never inside a call from one of its scripts.
 pub fn Host.close(h: Host, hosts: Hosts) needs { Js } {
+    close_workers(h)
     for a in h.realm({ mut r => r.timers.clear() }) ?? [] { drop_action(a) }
     let held = h.realm() { mut r =>
         let values: Vec<Value> = [w.global for w in r.worlds]
         r.frames.held(mut values)
+        for f in r.motion_frames { values.push(f.1) }
         r.modules.held(mut values)
         r.observers.held(mut values)
         for i in 0..r.jobs.len() {
@@ -605,6 +623,17 @@ pub fn Host.close(h: Host, hosts: Hosts) needs { Js } {
         for v in values { Js.drop_value(v) }
         for w in worlds { Js.close_world(w) }
     }
+    let lost: Vec<Message> = []
+    let _ = h.realm() { mut r =>
+        while r.jobs.pop_front() is .Some(j) {
+            if j is .Web { job: .WindowMessage { message, .. } } { lost.push(message) }
+        }
+    }
+    drop_messages(h, lost)
+    let ports = h.with_web({ mut w => w.ports.take_all() }) ?? []
+    close_ends(h, ports)
+    if h.with_web({ mut w => w.inbox }) is .Some(inbox) { inbox.close() }
+    if with_objects(h.objects, { mut o => std.mem.take(mut o.react) }) is .Some(.Some(r)) { Js.drop_value(r.function) }
     hosts.set(h.group, .Reserved)
     h.page.close()
     Objects.close(h.objects)
@@ -618,7 +647,13 @@ pub fn open_world(h: Host, name: view str) -> World needs { Js } {
     if run_script(h, world, "globalThis", "", 1) is .Some(global) {
         let _ = h.realm({ mut r => r.worlds.push(OpenWorld { world, global }) })
     }
-    for setup in [WORLD_SETUP, LAZY_SETUP] { if run_script(h, world, setup, "", 1) is .Some(v) { Js.drop_value(v) } }
+    if is_worker(h) {
+        make_worker_world(h, world)
+        open_net(h, world)
+        return world
+    }
+    for setup in [WORLD_SETUP, "$LAZY_SETUP(true)"] { if run_script(h, world, setup, "", 1) is .Some(v) { Js.drop_value(v) } }
+    set_up_motion(h, world)
     open_net(h, world)
     // Properties that a page sets on `document` must last.
     let document = h.page.with({ mut p => p.doc.handle(nt.dom.ROOT) })
