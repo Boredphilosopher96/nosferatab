@@ -1,0 +1,260 @@
+/// `requestPointerLock()`, `exitPointerLock()`, `pointerLockElement`, and the mouse while an element has
+/// it locked. After Blink's core/page/pointer_lock_controller.cc, with what the browser answers from
+/// chrome/browser/ui/exclusive_access/pointer_lock_controller.cc. The sequences in the tests were
+/// recorded in Chromium. Escape from the DevTools protocol never reaches Chromium's own window, so it
+/// ends no lock.
+namespace nt.script
+
+const REQUEST_POINTER_LOCK: u32 = 0x5c10
+const EXIT_POINTER_LOCK: u32 = 0x5c11
+const POINTER_LOCK_ELEMENT: u32 = 0x5c12
+
+/// More requests than this within [[LOCK_WINDOW]] are refused.
+priv const MAX_LOCKS: u64 = 10
+/// In ns.
+priv const LOCK_WINDOW: u64 = 2_000_000_000
+
+/// A request that the browser hasn't answered. `settle` is what [[LOCK_PROMISE]] gave.
+priv struct LockRequest { world: World, settle: Value, unadjusted: bool, activated: bool }
+
+pub struct LockRequests {
+    priv open: std.VecDeque<LockRequest>
+    /// Page times of the last requests.
+    priv times: Vec<u64>
+}
+
+pub fn LockRequests.new() -> LockRequests { LockRequests { open: std.VecDeque.new(), times: [] } }
+
+/// Makes a function that first gives a promise and later settles it. The constructor comes from an async
+/// function, since libraries put their own `Promise` on the window.
+priv const LOCK_PROMISE: str = r#"(() => {
+  let done, fail;
+  const promise = new ((async () => {})().constructor)((a, b) => { done = a; fail = b; });
+  return (name, what) => {
+    if (name === undefined) return promise;
+    if (name === '') return done();
+    fail(name === null ? what : name === 'TypeError' ? new TypeError(what) : new DOMException(what, name));
+  };
+})()"#
+
+priv const LOCK_FAILED: str = "Failed to execute 'requestPointerLock' on 'Element': "
+
+priv fn pointer_lock_call(c: Call, args: [Arg]) needs { Js, nt.text.Shaper } {
+    if c.op == REQUEST_POINTER_LOCK { return request_pointer_lock(c, args) }
+    let _ = c.host.page.with() { mut p =>
+        let this = arg_node(p, c.this)
+        if this.is_none() { return Js.throw_type("Illegal invocation") }
+        if c.op == EXIT_POINTER_LOCK {
+            if this == nt.dom.ROOT { p.unlock_pointer() }
+            return Js.ret_undefined()
+        }
+        let seen = retarget(p, p.pointer_locked(), this)
+        ret_node(mut p, c, if !seen.is_none() && root_of(p, seen) == this { seen } else { nt.base.NodeId.none() })
+    }
+}
+
+/// Settles the promise of a request: an empty name fulfills it.
+priv fn settle_lock(h: Host, world: World, settle: Value, name: view str, message: view str) needs { Js } {
+    let this = Js.undefined()
+    let given = [Js.text(name), Js.text(message)]
+    if invoke(h, world, settle, this, given) is .Some(v) { Js.drop_value(v) }
+    for v in given { Js.drop_value(v) }
+    Js.drop_value(settle)
+}
+
+priv fn request_pointer_lock(c: Call, args: [Arg]) needs { Js } {
+    let h = c.host
+    let this = Js.undefined()
+    let settle = match try Js.run(c.world, LOCK_PROMISE, "", 1) {
+        .Ok(v) => v
+        .Err(e) => { return Js.throw_value(e.value) }
+    }
+    match try Js.call(c.world, settle, this, []) {
+        .Ok(v) => ret_own(v)
+        .Err(e) => {
+            Js.drop_value(settle)
+            return Js.throw_value(e.value)
+        }
+    }
+    let options = arg(args, 0)
+    let unadjusted = false
+    if options.kind is NODE | OBJECT | FUNCTION {
+        let text = std.bytes.Bytes.new()
+        match try Js.get(c.world, Value { raw: options.handle }, "unadjustedMovement", mut text) {
+            .Ok(v) => { unadjusted = v.is_true() }
+            .Err(e) => {
+                // What a getter of the page threw is the reason, as it is.
+                let null = Js.null()
+                if invoke(h, c.world, settle, this, [null, e.value]) is .Some(v) { Js.drop_value(v) }
+                for v in [null, e.value, settle] { Js.drop_value(v) }
+                return
+            }
+        }
+    } else if options.kind != UNDEFINED && options.kind != NULL {
+        return settle_lock(h, c.world, settle, "TypeError", "${LOCK_FAILED}The provided value is not of type 'PointerLockOptions'.")
+    }
+    match ask_pointer_lock(c, unadjusted) {
+        .Done => settle_lock(h, c.world, settle, "", "")
+        .Refused { name, message } => settle_lock(h, c.world, settle, name, message)
+        .Waits => {
+            let activated = is_activated(h)
+            let _ = h.with_web({ mut w => w.lock_requests.open.push_back(LockRequest { world: c.world, settle, unadjusted, activated }) })
+            queue(h, .Web { job: .PointerLock { waited: false } })
+        }
+    }
+}
+
+priv enum Asked { Done, Waits, Refused { name: str, message: str } }
+
+priv fn refused(name: view str, message: view str) -> Asked { .Refused { name: name.to_owned(), message: message.to_owned() } }
+
+/// PointerLockController::RequestPointerLock, as far as it goes without the browser.
+priv fn ask_pointer_lock(c: Call, unadjusted: bool) -> Asked {
+    let h = c.host
+    let now = h.realm({ mut r => r.time.now }) ?? 0
+    h.page.with() { mut p =>
+        let n = arg_node(p, c.this)
+        if n.is_none() || p.doc.owner(n) != nt.dom.ROOT {
+            return refused("WrongDocumentError", "PointerLock cannot be requested when there is no frame or that frame has no page.")
+        }
+        let node = p.doc.handle(n)
+        if p.connected(node).is_none() {
+            p.tell_pointer_lock("pointerlockerror")
+            return refused("WrongDocumentError", "${LOCK_FAILED}Target Element removed from DOM")
+        }
+        if p.input.lock.element.node.is_none() {
+            let allowed = h.with_web() { mut w =>
+                w.lock_requests.times.retain({ t => now - t < LOCK_WINDOW })
+                if w.lock_requests.times.len() >= MAX_LOCKS { return false }
+                w.lock_requests.times.push(now)
+                true
+            }
+            if allowed != .Some(true) {
+                p.tell_pointer_lock("pointerlockerror")
+                return refused("NotAllowedError", "${LOCK_FAILED}Too many pointer lock requests in a short window of time.")
+            }
+            p.input.lock.element = node
+            p.input.lock.pending = true
+            return .Waits
+        }
+        // No lock has unadjusted movement, so this asks for a change of the lock there is.
+        if unadjusted {
+            if !p.input.lock.pending { return .Waits }
+            p.tell_pointer_lock("pointerlockerror")
+            return refused("InUseAttributeError", "${LOCK_FAILED}Pointer lock pending.")
+        }
+        p.tell_pointer_lock("pointerlockchange")
+        p.input.lock.element = node
+        .Done
+    } ?? refused("WrongDocumentError", "${LOCK_FAILED}Target Element removed from DOM")
+}
+
+/// The browser's answer comes from another process, so it lets the tasks pass that are there already.
+/// PointerLockController::LockRequestCallback.
+priv fn answer_pointer_lock(h: Host, waited: bool) needs { Js } {
+    if !waited { return queue(h, .Web { job: .PointerLock { waited: true } }) }
+    let .Some(.Some(r)) = h.with_web({ mut w => w.lock_requests.open.pop_front() }) else { return }
+    let refusal = h.page.with() { mut p =>
+        let is_locked = !p.input.lock.element.node.is_none() && !p.input.lock.pending
+        // A lock that goes on without the options that were asked for.
+        if is_locked && r.unadjusted { return ("NotSupportedError", UNSUPPORTED) }
+        let gave_up = std.mem.replace(mut p.input.lock.gave_up, false)
+        let why = if is_locked { ("InUseAttributeError", "Pointer is already locked.") }
+            else if !r.activated && !gave_up { ("NotAllowedError", "A user gesture is required to request Pointer Lock.") }
+            else if r.unadjusted { ("NotSupportedError", UNSUPPORTED) }
+            else { ("", "") }
+        let is_wanted = !p.input.lock.element.node.is_none()
+        if why.0 != "" {
+            if is_wanted { p.tell_pointer_lock("pointerlockerror") }
+            p.drop_pointer_lock()
+            return why
+        }
+        // The page gave up while it waited.
+        if !is_wanted {
+            p.input.lock.gave_up = true
+            return why
+        }
+        p.tell_pointer_lock("pointerlockchange")
+        p.input.lock.pending = false
+        p.input.lock.x = p.input.x
+        p.input.lock.y = p.input.y
+        p.input.wants_capture = no_node()
+        why
+    } ?? ("", "")
+    settle_lock(h, r.world, r.settle, refusal.0, refusal.1)
+}
+
+priv const UNSUPPORTED: str = "The options asked for in this request are not supported on this platform."
+
+// The mouse
+
+/// Mouse input while the pointer is locked: all of it goes to the element that has the lock, at the
+/// place where the pointer was then, without a hit test. Answers whether there is a lock.
+/// WebFrameWidgetImpl::PointerLockMouseEvent and PointerLockController::DispatchLockedMouseEvent.
+priv fn locked_mouse(h: Host, m: Mouse) -> bool needs { Js, nt.text.Shaper } {
+    let found = h.page.with() { mut p =>
+        let n = p.pointer_locked()
+        if n.is_none() { return Option.None }
+        let (dx, dy) = move_pointer(mut p, m)
+        let bit = button_bit(m.button)
+        match m.kind {
+            .Move => {}
+            .Down => {
+                p.input.buttons |= bit
+                p.input.by_keyboard = false
+                // If the lock ends before the release, that makes no click.
+                p.input.pressed = no_node()
+                p.input.pressed_button = m.button
+            }
+            .Up => { p.input.buttons &= ~bit }
+        }
+        let at = At { x: p.input.lock.x, y: p.input.lock.y, dx, dy, buttons: p.input.buttons, modifiers: m.modifiers, lifts: m.kind == .Up }
+        Option.Some((p.doc.handle(n), at))
+    }
+    let .Some(.Some(f)) = found else { return false }
+    let (target, at) = f
+    if m.kind == .Down { activate(h) }
+    let button = if m.kind == .Move { -1 } else { m.button }
+    let gets = settle_capture(h, at, button)
+    cross(h, target, at, button, gets)
+    let pointer = match m.kind {
+        .Down if at.buttons == button_bit(m.button) => "pointerdown"
+        .Up if at.buttons == 0 => "pointerup"
+        _ => "pointermove"
+    }
+    let _ = fire_at(h, as_target(target), pointer, .Pointer, at, button, 0, .None, TRAVELS)
+    // A canceled `pointerdown` silences nothing here.
+    let takes_mouse = h.page.with({ mut p => p.connected(target) is .Some(n) && (m.kind == .Move || !p.is_in_disabled(n)) }) == .Some(true)
+    if takes_mouse {
+        match m.kind {
+            .Move => { let _ = fire_at(h, as_target(target), "mousemove", .Mouse, at, 0, 0, .None, TRAVELS) }
+            .Down => { let _ = fire_at(h, as_target(target), "mousedown", .Mouse, at, m.button, m.clicks, .None, TRAVELS) }
+            .Up => { let _ = fire_at(h, as_target(target), "mouseup", .Mouse, at, m.button, m.clicks, .None, TRAVELS) }
+        }
+    }
+    if m.kind != .Up { return true }
+    if m.button == 0 {
+        let_go(h)
+        end_selecting(h)
+        release_list(h)
+    }
+    if at.buttons == 0 { let _ = h.page.with({ mut p => p.input.silenced = false }) }
+    click_locked(h, m, at)
+    true
+}
+
+/// Every release is a click of its button, on the element that has the lock by then.
+priv fn click_locked(h: Host, m: Mouse, at: At) needs { Js, nt.text.Shaper } {
+    let node = h.page.with() { mut p =>
+        let n = p.pointer_locked()
+        if n.is_none() || p.is_in_disabled(n) { no_node() } else { p.doc.handle(n) }
+    } ?? no_node()
+    if node.node.is_none() { return }
+    if m.button == 0 { click_on(h, node, .Locked, at, m.clicks) } else {
+        let canceled = fire_at(h, as_target(node), "click", .Locked, at, m.button, m.clicks, .None, TRAVELS)
+        if m.button == 1 && !canceled { follow_middle_click(h, node, at) }
+    }
+    if m.clicks == 2 && h.page.with({ mut p => p.connected(node).is_some() }) == .Some(true) {
+        let _ = fire_at(h, as_target(node), "dblclick", .Mouse, at, m.button, 2, .None, TRAVELS)
+    }
+}
