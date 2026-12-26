@@ -285,14 +285,19 @@ struct WebFonts {
   std::vector<std::pair<sk_sp<SkData>, uint32_t>> rows;
 };
 WebFonts &web_fonts() { static auto *w = new WebFonts; return *w; }
+// The top two bits of a font's number in a list say how to smooth its glyphs: see `smoothed` in
+// engine/paint/text.blood. Only macOS has these, as in Chromium.
+constexpr uint32_t kSmoothing = 30, kFontNumber = (1u << kSmoothing) - 1;
+enum Smoothing : uint32_t { kThin = 1, kSharp = 2, kExact = 3 };
 // The one place that decides how glyphs look, for measuring and for drawing.
-SkFont sized(const Font &f, float size) {
+SkFont sized(const Font &f, float size, [[maybe_unused]] uint32_t number = 0) {
   SkFont r(f.face, size, 1, f.slanted ? -0.25f : 0);
 #ifdef __APPLE__
   // As font_platform_data_mac.mm. Without a pixel geometry this draws gray, but with the weight that
   // LCD text has. Skia calls that weight hinting here.
-  r.setEdging(SkFont::Edging::kSubpixelAntiAlias);
-  r.setHinting(SkFontHinting::kNormal);
+  uint32_t smoothing = number >> kSmoothing;
+  r.setEdging(smoothing == kThin ? SkFont::Edging::kAntiAlias : smoothing == kSharp ? SkFont::Edging::kAlias : SkFont::Edging::kSubpixelAntiAlias);
+  r.setHinting(smoothing == kThin || smoothing == kExact ? SkFontHinting::kNone : SkFontHinting::kNormal);
 #else
   r.setEdging(SkFont::Edging::kAntiAlias);
   r.setHinting(SkFontHinting::kNone);
@@ -341,6 +346,7 @@ constexpr Mix::ColorSpace kSpaces[] = {
     Mix::ColorSpace::kOKLab, Mix::ColorSpace::kLCH, Mix::ColorSpace::kOKLCH, Mix::ColorSpace::kHSL, Mix::ColorSpace::kHWB};
 
 uint32_t word(const uint8_t *p, size_t i) { uint32_t v; memcpy(&v, p + i * 4, 4); return v; }
+std::shared_ptr<const Font> font_at(const uint8_t *p, size_t i) { return fonts().get(word(p, i) & kFontNumber); }
 float number(const uint8_t *p, size_t i) { float v; memcpy(&v, p + i * 4, 4); return v; }
 
 bool path_is_sound(const uint8_t *p, size_t i, size_t n) {
@@ -610,9 +616,9 @@ void draw_shape(SkCanvas &canvas, const uint8_t *p, size_t n, const SkPath *know
     }
   }
   if (flags & kShapeText) {
-    auto f = fonts().get(word(p, at));
+    auto f = font_at(p, at);
     const Glyphs &g = glyphs_at(p, at + 2, n);
-    if (f && !g.ids.empty()) canvas.drawGlyphs({g.ids.data(), g.ids.size()}, {g.at.data(), g.at.size()}, {0, 0}, sized(*f, number(p, at + 1)), paint);
+    if (f && !g.ids.empty()) canvas.drawGlyphs({g.ids.data(), g.ids.size()}, {g.at.data(), g.at.size()}, {0, 0}, sized(*f, number(p, at + 1), word(p, at)), paint);
     return;
   }
   SkPath path = path_at(p, at, n, flags & kShapeEvenOdd ? 1 : 0);
@@ -659,13 +665,13 @@ SkRRect spread_by(const SkRRect &r, float spread) {
 }
 
 void draw_glyphs(SkCanvas &canvas, const uint8_t *p, size_t n) {
-  auto f = fonts().get(word(p, 0));
+  auto f = font_at(p, 0);
   const Glyphs &g = glyphs_at(p, 3, n);
-  if (f && !g.ids.empty()) canvas.drawGlyphs({g.ids.data(), g.ids.size()}, {g.at.data(), g.at.size()}, {0, 0}, sized(*f, number(p, 1)), fill(word(p, 2)));
+  if (f && !g.ids.empty()) canvas.drawGlyphs({g.ids.data(), g.ids.size()}, {g.at.data(), g.at.size()}, {0, 0}, sized(*f, number(p, 1), word(p, 0)), fill(word(p, 2)));
 }
 // As TextPainter::ClipDecorationLine: a line leaves room around the glyphs that it crosses.
 void clip_ink(SkCanvas &canvas, const uint8_t *p, size_t n) {
-  auto f = fonts().get(word(p, 0));
+  auto f = font_at(p, 0);
   const Glyphs &g = glyphs_at(p, 5, n);
   if (!f || g.ids.empty()) return;
   float top = number(p, 2), bottom = number(p, 3), reach = number(p, 4);
@@ -680,10 +686,10 @@ SkPaint shadow(uint32_t rgba, float sigma) {
   return p;
 }
 void draw_glyph_shadow(SkCanvas &canvas, const uint8_t *p, size_t n) {
-  auto f = fonts().get(word(p, 0));
+  auto f = font_at(p, 0);
   const Glyphs &g = glyphs_at(p, 6, n);
   if (f && !g.ids.empty())
-    canvas.drawGlyphs({g.ids.data(), g.ids.size()}, {g.at.data(), g.at.size()}, {number(p, 3), number(p, 4)}, sized(*f, number(p, 1)), shadow(word(p, 2), number(p, 5)));
+    canvas.drawGlyphs({g.ids.data(), g.ids.size()}, {g.at.data(), g.at.size()}, {number(p, 3), number(p, 4)}, sized(*f, number(p, 1), word(p, 0)), shadow(word(p, 2), number(p, 5)));
 }
 // As gradient.cc. `to` moves the geometry, which is relative to the tile's corner.
 sk_sp<SkShader> gradient_at(const uint8_t *p, size_t n, SkMatrix to) {
@@ -1434,7 +1440,7 @@ uint32_t nt_sk_font_tune(uint32_t font, float size, uint32_t flags, const nt_sk_
   return number_of(changed ? moved(font, *f, at) : f->face, bold, slanted);
 }
 float nt_sk_font_reach(uint32_t font) {
-  auto f = fonts().get(font);
+  auto f = fonts().get(font & kFontNumber);
   return f ? f->reach : 3;
 }
 uint32_t nt_sk_font_glyph(uint32_t font, uint32_t cp) {
