@@ -3,7 +3,7 @@
 #
 #   tools/build.sh [OUT]     (default: out/nosferatab)
 #
-# It is one executable: app/main.c around Blood built as a static library, so that a failed check ends
+# It is one executable: program/main.c around Blood built as a static library, so that a failed check ends
 # one page instead of the process. `blood build nosferatab.main` still makes a program for quick tries,
 # which ends at the first failed check and is a fifth slower. Run native/deps/build.sh first.
 set -euo pipefail
@@ -29,7 +29,7 @@ fi
 
 # Blood makes no static library from packages that name libraries to link, because it can't carry the
 # names along. So build a copy without the names, and link here.
-{ git ls-files --cached --others --exclude-standard | grep -E '\.blood$|^(app|native)/.*\.[ch]$|\.lock$'; } | tar cf - -T - | tar xf - -C "$work"
+{ git ls-files --cached --others --exclude-standard | grep -E '\.blood$|^(app|program|native)/.*\.[ch]$|\.lock$'; } | tar cf - -T - | tar xf - -C "$work"
 libs=() frameworks=()
 for p in native/*/package.blood; do
   dir=$(dirname "$p")
@@ -53,17 +53,17 @@ fi
   cd "$work"
   blood pkg fetch
   # Without --lto, Blood inlines nothing from one source file into another.
-  blood build app --release --lto thin --emit staticlib --emit-header nosferatab.h -o libnosferatab.a
+  blood build program --release --lto thin --emit staticlib --emit-header nosferatab.h -o libnosferatab.a
 ) >&2
 
 if [ "$(uname -s)" = Darwin ]; then
   link=(-arch arm64 -mmacosx-version-min=15.0 -Wl,-dead_strip -lc++)
   # shellcheck disable=SC2207
   for f in $(printf '%s\n' "${frameworks[@]}" | sort -u); do link+=(-framework "$f"); done
-  # app/entry_mac.c knows how this version of Blood enters a call. Other versions use their own entry.
-  inner=$(nm "$work/libnosferatab.a" 2>/dev/null | awk '$2 == "T" && $3 ~ /^_blood\$nosferatab_nosferatab\.on_host_call\$[0-9a-f]+$/ { print $3 }')
+  # program/entry_mac.c knows how this version of Blood enters a call. Other versions use their own entry.
+  inner=$(nm "$work/libnosferatab.a" 2>/dev/null | awk '$2 == "T" && $3 ~ /^_blood\$nosferatab\.program_nosferatab\.on_host_call\$[0-9a-f]+$/ { print $3 }')
   if [[ $(blood --version) == "blood 0.0.23 "* && $inner == _blood* && $inner != *$'\n'* ]]; then
-    link+=(-DNT_QUICK_ENTRY app/entry_mac.c "-Wl,-alias,$inner,_nosferatab_on_host_call")
+    link+=(-DNT_QUICK_ENTRY program/entry_mac.c "-Wl,-alias,$inner,_nosferatab_on_host_call")
   else
     echo "tools/build.sh: this Blood has no quick entry, so property reads are slower" >&2
   fi
@@ -73,7 +73,7 @@ fi
 program() { # out, flags of the compiler
   local to=$1
   shift
-  clang -O2 -Wall -Wextra -Werror "$@" -I"$work" app/main.c "$work/libnosferatab.a" "${libs[@]}" "${link[@]}" -o "$to"
+  clang -O2 -Wall -Wextra -Werror "$@" -I"$work" program/main.c "$work/libnosferatab.a" "${libs[@]}" "${link[@]}" -o "$to"
 }
 # The first program sets one page's world up and writes it down. The second carries that along, so that
 # its pages start from a copy instead (native/v8/nt_v8.h has the details).

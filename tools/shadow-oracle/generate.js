@@ -34,7 +34,7 @@ set = (a, b) => { doc.textContent = a; own.textContent = b; return show() };`;
   const version = browser.version();
   await browser.close();
   const table = (name, rows) => [`priv const ${name}: [(str, str); ${rows.length}] = [`, ...rows.map(r => `    (${q(r[0])}, ${q(JSON.stringify(r[1]))})`), ']'];
-  fs.writeFileSync('app/shadow_data_tests.blood', [
+  fs.writeFileSync('tests/shadow_data_tests.blood', [
     `/// Widths of the elements of one page under different sheets, from Chromium ${version}. Written by`,
     '/// tools/shadow-oracle/generate.js. Do not edit.', 'namespace nosferatab', '',
     `priv const SHADOW_PAGE: str = ${q(PAGE)}`, `priv const SHADOW_SETUP: str = ${q(SETUP)}`,

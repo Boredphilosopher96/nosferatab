@@ -59,7 +59,7 @@ const CASES = [
   }
   const version = browser.version();
   await browser.close();
-  fs.writeFileSync('app/markup_data_tests.blood', [
+  fs.writeFileSync('tests/markup_data_tests.blood', [
     `/// What setHTML and its relatives do in Chromium ${version}. Written by`, '/// tools/dom-oracle/markup.js. Do not edit.', 'namespace nosferatab', '',
     `priv const MARKUP: [(str, str); ${rows.length}] = [`, ...rows.map(r => `    (${q(r[0])}, ${q(r[1])})`), ']', ''].join('\n'));
   console.log(version, rows.length);

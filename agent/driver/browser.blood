@@ -754,7 +754,7 @@ fn Browser.tell(mut b: Browser, page: u32, move kind: nt.proto.EventKind) needs 
 /// How many phases a document has.
 const PHASES: u8 = 3
 
-priv fn Browser.report_phases(mut b: Browser, i: u64) needs { std.sys.Clock } {
+priv fn Browser.report_phases(mut b: Browser, i: u64) needs { std.sys.Clock, nt.script.Js, nt.text.Shaper } {
     let t = b.tabs[i]
     let (page, document, host, from) = (t.id, t.document, t.host, t.reported)
     // `document.open()` starts the document over, and may have closed it again already.
@@ -767,6 +767,8 @@ priv fn Browser.report_phases(mut b: Browser, i: u64) needs { std.sys.Clock } {
     let phases = [(nt.script.Until.Parsed, nt.proto.Phase.Parsed), (nt.script.Until.Load, nt.proto.Phase.Loaded), (nt.script.Until.Idle, nt.proto.Phase.Idle)]
     for k in from.to_u64()..phases.len() {
         if !nt.script.has_reached(host, phases[k].0) || nt.script.is_halted(host) { return }
+        // The last frame and the page around it can load in one task, and the frame is told of first.
+        if k == 1 && b.options.events && nt.script.has_frames(host) { let _ = b.collect_inspected() }
         b.tabs[i].reported += 1
         if b.tabs[i].tells_sheets && k < 2 && host.page.with({ mut p => sheets(mut p) }) is .Some(.Sheets { sheets }) { b.tell(page, .SheetsSeen { sheets: sheets.clone() }) }
         b.tell(page, .Reached { document, phase: phases[k].1 })
@@ -1555,6 +1557,7 @@ fn Browser.set_off(mut b: Browser, i: u64, url: view str, how: Arrival, sender: 
         let ask = nt.net.Ask.get(full, .Document, owner, sender.from)
         ask.referrer = sender.referrer.clone()
         ask.policy = sender.policy
+        ask.stream = true
         if how is .Reload { ask.cause = .Reload }
         // What the document needs may still come from the cache.
         if how is .Reload { ask.cache = .NoCache }
@@ -1578,33 +1581,20 @@ priv fn Browser.advance_document(mut b: Browser, i: u64) -> bool
         let _ = s.step(0)
         s.take_news(owner)
     } ?? []
-    let answer: Option<nt.net.News> = .None
-    let pieces: Vec<nt.net.News> = []
-    for n in move news {
-        if n is .Loaded { .. } || n is .Failed { .. } && pieces.is_empty() { answer = .Some(move n) } else if n is .Began { .. } || !pieces.is_empty() { pieces.push(move n) }
-    }
-    if !pieces.is_empty() {
-        b.turn_to_file(i, move pieces)
-        return true
-    }
     let reason = ""
-    match move answer {
-        .None => { return false }
-        .Some(.Loaded { id, head, body }) => {
-            if nt.page.file_type(head, body) is .Some(real) {
-                nt.net.put_header(mut head.headers, "content-type", real)
-                let whole: Vec<nt.net.News> = []
-                whole.push(.Began { id, head: move head })
-                whole.push(.Piece { id, bytes: move body })
-                whole.push(.Ended { id })
-                b.turn_to_file(i, move whole)
-                return true
-            }
+    match nt.page.arrived(move news) {
+        .Nothing => { return false }
+        .File { news: pieces } => {
+            b.turn_to_file(i, move pieces)
+            return true
+        }
+        .Document { id, head, body, is_open, is_cut } => {
             let (view, mobile) = b.tabs[i].host.page.with({ mut p => p.screen() }) ?? (viewport(1280, 720, 1.0)?, false)
             let media = b.tabs[i].host.page.with({ mut p => p.options.media }) ?? nt.css.Media { width: 0.0, height: 0.0 }
             let next = b.new_page(view, media, owner)?
             next.emulated = b.tabs[i].host.page.with({ mut p => p.emulated.clone() }) ?? nt.page.Emulated {}
             if mobile { next.set_screen(view, true) }
+            if is_open { next.expect_rest(id, is_cut) }
             let mime = head.mime()
             let shown: Result<nt.page.Fetched, nt.page.LoadFailed> = try next.show(head, move body)
             match move shown {
@@ -1618,8 +1608,7 @@ priv fn Browser.advance_document(mut b: Browser, i: u64) -> bool
                 }
             }
         }
-        .Some(.Failed { id: _, reason: why, detail: _ }) => { reason = move why }
-        .Some(_) => { return false }
+        .Failed { reason: why, detail: _ } => { reason = move why }
     }
     let _ = request
     b.drop_loading(i)
@@ -1648,7 +1637,8 @@ priv fn Browser.commit(mut b: Browser, i: u64, document: u32, how: Arrival, send
     old.close_pictures()
     // `window.name` stays when the origin does.
     let is_kin = nt.script.origin_of(old.page.with({ mut p => p.asker() }) ?? nt.net.Url.blank()) == nt.script.origin_of(file.url)
-    let name = if is_kin || b.windows.has_opener(b.tabs[i].window) { old.with_web({ mut w => w.subframes.name.clone() }) ?? "" } else { "" }
+    // The first empty document of a window only holds the place for the one that was asked for.
+    let name = if is_kin || b.windows.has_opener(b.tabs[i].window) || b.tabs[i].past.last_key == 1 && b.tabs[i].url.scheme == "about" { old.with_web({ mut w => w.subframes.name.clone() }) ?? "" } else { "" }
     let last_document = old.with_web({ mut w => w.subframes.last_document }) ?? 0
     let before = old.realm({ mut r => r.time.now }) ?? 0
     let left = nt.script.trail(old)
@@ -1663,6 +1653,20 @@ priv fn Browser.commit(mut b: Browser, i: u64, document: u32, how: Arrival, send
     b.tell(page, .Committed { document, url: url.href(), mime })
     // What scripts find in a page depends on its address.
     next.url = url.clone()
+    let giver: u32 = 0
+    if url.scheme == "about" {
+        if sender.heir is .Some(x) {
+            next.home = .Some(x.home.clone())
+            next.home_base = .Some(x.base.clone())
+            giver = x.key
+        }
+        // The first one of a window got them from the page that opened it.
+        else if how is .Reload {
+            next.home = old.page.with({ mut p => p.home.clone() }) ?? .None
+            next.home_base = old.page.with({ mut p => p.home_base.clone() }) ?? .None
+            giver = nt.script.giver_key(old)
+        }
+    }
     // A script of the driver's must see the document empty, and a service worker hear of every request.
     let context = b.net.with({ mut s => s.context_of(next.net_owner) }) ?? 0
     let is_served = b.fleets.any({ x => x.0 == context && x.1.covers(url) })
@@ -1684,7 +1688,9 @@ priv fn Browser.commit(mut b: Browser, i: u64, document: u32, how: Arrival, send
     let _ = host.with_web() { mut w =>
         w.subframes.last_document = last_document
         w.subframes.name = name.clone()
+        w.subframes.giver = giver
     }
+    nt.script.confine_window(host, b.windows, b.tabs[i].window)
     // The new document's time starts over, and who waits has what was left.
     let after = host.realm({ mut r => r.time.now }) ?? 0
     for k in 0..b.waiting.len() {

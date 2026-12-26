@@ -22,9 +22,10 @@ const table = (name, rows) => `priv const ${name}: [str; ${rows.length}] = [\n${
       let out = r.constructor.name.replace(/^CSS/, '').replace(/Rule$/, '');
       if (out === 'NestedDeclarations' ) out = 'NestedDecls';
       if (out === 'Margin') out = 'PageMargin';
-      const names = r.style && out !== 'FontFace' ? [...r.style].map(n => n + (r.style.getPropertyPriority(n) ? '!' : '')) : [];
+      if (out === 'FunctionDeclarations') out = 'FunctionDecls';
+      const names = r.style && out !== 'FontFace' ? Array.from(r.style, (_, i) => r.style.item(i)).map(n => n + (r.style.getPropertyPriority(n) ? '!' : '')) : [];
       if (names.length) out += '[' + names.join() + ']';
-      const inner = r.cssRules && out !== 'Function' ? [...r.cssRules].map(dump) : [];
+      const inner = r.cssRules ? [...r.cssRules].map(dump) : [];
       return inner.length ? out + '{' + inner.join(' ') + '}' : out;
     };
     const out = [...style.sheet.cssRules].map(dump).join(' ');
