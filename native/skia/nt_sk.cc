@@ -2454,7 +2454,7 @@ void nt_sk_font_prepare(const uint8_t *families, size_t len, uint32_t weight, fl
     early().done.notify_all();
   }).detach();
 }
-uint32_t nt_sk_font_fallback(uint32_t cp, uint32_t base, uint32_t weight, float stretch, uint32_t slant, float size, int32_t emoji, const uint8_t *locale, size_t locale_len) {
+uint32_t nt_sk_font_fallback(uint32_t cp, uint32_t base, uint32_t weight, float stretch, uint32_t slant, [[maybe_unused]] float size, int32_t emoji, const uint8_t *locale, size_t locale_len) {
   SkFontStyle want = font_style(weight, stretch, slant);
 #ifdef __APPLE__
   constexpr const char *kEmoji = "Apple Color Emoji";
