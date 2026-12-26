@@ -129,8 +129,9 @@ test('focus goes at once with the attribute that allowed it, and later with ever
       change(b)
       log.push(document.activeElement === b ? 'has it' : 'lost it')
       await new Promise((done) => requestAnimationFrame(() => setTimeout(done, 20)))
+      const said = log.join()
       b.remove()
-      return log.join()
+      return said
     }
     return [
       await after((b) => { b.disabled = true }), await after((b) => { b.removeAttribute('tabindex') }), await after((b) => { b.hidden = true }),
