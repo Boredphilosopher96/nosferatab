@@ -12,9 +12,10 @@
 
 // What changed may wait for the encoder up to this many bytes: two whole pictures at 1280x720, or some
 // thirty small changes. So starting a recording holds nothing up, though the encoder needs about 0.1 s.
-#define MAX_HELD (3u << 20)
+static uint32_t knob(const char *name, uint32_t usual) { const char *v = getenv(name); return v ? (uint32_t)atoi(v) : usual; }
+#define MAX_HELD (knob("NT_VT_HELD", 3) << 20)
 // Pictures the encoder may work on at once. It would take more and gain nothing from them.
-#define MAX_INSIDE 2
+#define MAX_INSIDE knob("NT_VT_INSIDE", 2)
 #define TICKS 90000
 
 typedef struct unit {
@@ -123,7 +124,7 @@ static int start(encoder *e) {
     if (VTSessionSetProperty(s, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse) != noErr) return 0;
     // In real time it compresses each frame when that one is due, and the page may be far ahead of that. This takes
     // under a third of the time, for files about a third larger.
-    VTSessionSetProperty(s, kVTCompressionPropertyKey_RealTime, kCFBooleanFalse);
+    VTSessionSetProperty(s, kVTCompressionPropertyKey_RealTime, knob("NT_VT_REALTIME", 0) ? kCFBooleanTrue : kCFBooleanFalse);
     set_number(s, kVTCompressionPropertyKey_MaxFrameDelayCount, 1);
     set_number(s, kVTCompressionPropertyKey_ExpectedFrameRate, e->fps);
     set_number(s, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, 10);
