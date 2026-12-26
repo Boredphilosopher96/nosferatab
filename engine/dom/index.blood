@@ -1,0 +1,508 @@
+/// Where the elements with some class, id, tag or attribute are, so that scripts can ask without a walk
+/// over the document. It costs memory, so none of it exists before a script asks for a name for the
+/// second time.
+///
+/// It covers the document's own tree, not shadow trees and not what is detached. A list is made when
+/// it is first read. After that, changes only note which elements they touched, and the next read
+/// sorts those in. The order of nodes comes from numbers with gaps between them, so that most
+/// insertions number only what is new.
+namespace nt.dom
+
+@derive(Copy, Eq)
+pub enum NameKind { Class, Id, Tag, Attr }
+
+/// What is known about one name.
+priv struct Watch {
+    kind: NameKind
+    /// None in a row that is free.
+    name: nt.base.Atom
+    /// Whether `nodes` and `touched` are kept up. Not before the first read, and no longer when so much
+    /// changed that a new list is cheaper.
+    is_listed: bool
+    /// In document order, but for what `touched` names.
+    nodes: Vec<nt.base.NodeId>
+    /// Elements that may have joined, left or moved since.
+    touched: Vec<nt.base.NodeId>
+}
+
+pub struct Index {
+    /// Until some name is watched, nothing here costs more than looking at this.
+    is_on: bool
+    /// By node, its place in the document. 0 for a node outside of it.
+    priv order: Vec<u32>
+    /// Whether the places are in order. An insertion that finds no room ends that.
+    priv is_ordered: bool
+    priv watches: Vec<Watch>
+    /// By atom, one more than the row in `watches`.
+    priv classes: Vec<u8>
+    priv ids: Vec<u8>
+    priv tags: Vec<u8>
+    priv attrs: Vec<u8>
+    /// Names that were asked for once, by a hash.
+    priv asked: Vec<u32>
+    /// The next watch to give up when there are too many.
+    priv next: u32
+    /// By the atom of an id, the element that has it, or `MANY`. Empty until ids are asked for twice.
+    priv by_id: Vec<u32>
+    priv has_ids: bool
+    /// Names of elements and attributes outside of HTML, once each. Selectors ignore their case, and
+    /// the lists here don't.
+    priv foreign_tags: Vec<nt.base.Atom>
+    priv foreign_attrs: Vec<nt.base.Atom>
+    /// One bit for each node, all 0 between calls.
+    priv marks: Vec<u64>
+    /// Classes of the element that is changing, or its id.
+    priv had: Vec<nt.base.Atom>
+    /// Whether it had the attribute.
+    priv had_attr: bool
+}
+
+pub fn Index.new() -> Index {
+    Index {
+        is_on: false, order: [], is_ordered: false, watches: [], classes: [], ids: [], tags: [], attrs: [], asked: [], next: 0
+        by_id: [], has_ids: false, foreign_tags: [], foreign_attrs: [], marks: [], had: [], had_attr: false
+    }
+}
+
+pub const MAX_WATCHES: u64 = 64
+priv const ASKED: u64 = 128
+/// Several elements have the id.
+priv const MANY: u32 = std.u32.MAX
+/// The room left between the numbers of neighbors, when counting everything and when inserting.
+priv const WIDE: u64 = 1 << 16
+priv const GAP: u32 = 64
+/// A page with more names than this outside of HTML gets no help with tags and attributes.
+pub const MAX_FOREIGN: u64 = 200
+
+@inline priv fn row_in(v: Vec<u8>, name: nt.base.Atom) -> u64 {
+    let i = name.raw.to_u64()
+    if i < v.len() { v[i].to_u64() } else { 0 }
+}
+
+priv fn set_row(mut v: Vec<u8>, name: nt.base.Atom, row: u8) {
+    let i = name.raw.to_u64()
+    while v.len() <= i { v.push(0) }
+    v[i] = row
+}
+
+/// One more than the row of a name, or 0.
+@inline priv fn Index.row(x: Index, kind: NameKind, name: nt.base.Atom) -> u64 {
+    match kind { .Class => row_in(x.classes, name), .Id => row_in(x.ids, name), .Tag => row_in(x.tags, name), .Attr => row_in(x.attrs, name) }
+}
+
+priv fn Index.set(mut x: Index, kind: NameKind, name: nt.base.Atom, row: u8) {
+    match kind {
+        .Class => { set_row(mut x.classes, name, row) }
+        .Id => { set_row(mut x.ids, name, row) }
+        .Tag => { set_row(mut x.tags, name, row) }
+        .Attr => { set_row(mut x.attrs, name, row) }
+    }
+}
+
+// What the document tells the index. Only called while it is on.
+
+/// Element `n` of the document has or had the name.
+@inline priv fn Index.touch(mut x: Index, kind: NameKind, name: nt.base.Atom, n: nt.base.NodeId) {
+    let row = x.row(kind, name)
+    if row != 0 { x.watches[row - 1].touch(n) }
+}
+
+priv fn Watch.touch(mut w: Watch, n: nt.base.NodeId) {
+    if !w.is_listed || w.touched.len() > 0 && w.touched[w.touched.len() - 1] == n { return }
+    w.touched.push(n)
+    // Nobody has read it for so long that making it again costs less than keeping it up.
+    if w.touched.len() > w.nodes.len() / 2 + 1024 { w.unlist() }
+}
+
+priv fn Watch.unlist(mut w: Watch) {
+    w.is_listed = false
+    w.nodes = []
+    w.touched = []
+}
+
+priv fn Index.id_came(mut x: Index, name: nt.base.Atom, n: nt.base.NodeId) {
+    if name.is_none() { return }
+    x.touch(.Id, name, n)
+    if !x.has_ids { return }
+    let i = name.raw.to_u64()
+    while x.by_id.len() <= i { x.by_id.push(0) }
+    x.by_id[i] = if x.by_id[i] == 0 || x.by_id[i] == n.raw { n.raw } else { MANY }
+}
+
+priv fn Index.id_went(mut x: Index, name: nt.base.Atom, n: nt.base.NodeId) {
+    if name.is_none() { return }
+    x.touch(.Id, name, n)
+    let i = name.raw.to_u64()
+    if i < x.by_id.len() && x.by_id[i] == n.raw { x.by_id[i] = 0 }
+}
+
+/// The element came to the document, or left it, with all its names.
+priv fn note_element(mut d: Doc, n: nt.base.NodeId, came: bool) {
+    let node = d.nodes[n.at()]
+    if node.kind != .Element { return }
+    d.index.touch(.Tag, node.name, n)
+    if came && node.ns != .Html { note_foreign(mut d, n) }
+    if node.data == 0 { return }
+    let id = d.id_name(n)
+    if came { d.index.id_came(id, n) } else { d.index.id_went(id, n) }
+    for i in 0..d.classes(n).len() {
+        let class = d.classes(n)[i]
+        d.index.touch(.Class, class, n)
+    }
+    for i in 0..d.attrs(n).len() {
+        let attr = d.attrs(n)[i].name
+        d.index.touch(.Attr, attr, n)
+    }
+}
+
+priv fn note_foreign(mut d: Doc, n: nt.base.NodeId) {
+    let name = d.nodes[n.at()].name
+    if !d.index.foreign_tags.contains(name) && d.index.foreign_tags.len() <= MAX_FOREIGN { d.index.foreign_tags.push(name) }
+    for i in 0..d.attrs(n).len() {
+        let attr = d.attrs(n)[i].name
+        d.index.foreign_attr(attr)
+    }
+}
+
+priv fn Index.foreign_attr(mut x: Index, name: nt.base.Atom) {
+    if !x.foreign_attrs.contains(name) && x.foreign_attrs.len() <= MAX_FOREIGN { x.foreign_attrs.push(name) }
+}
+
+/// Every new node has a place, 0 at first.
+priv fn note_node(mut d: Doc, n: nt.base.NodeId) {
+    while d.index.order.len() <= n.at() { d.index.order.push(0) }
+}
+
+/// Attribute `attr` of the element is about to change. [[note_attr]] follows.
+priv fn note_old_attr(mut d: Doc, n: nt.base.NodeId, attr: nt.base.Atom) {
+    d.index.had.clear()
+    if d.index.order[n.at()] == 0 { return }
+    d.index.had_attr = d.index.row(.Attr, attr) != 0 && d.attr(n, attr).is_some()
+    if attr == nt.base.names.ID { d.index.had.push(d.id_name(n)) }
+    if attr == nt.base.names.CLASS { for i in 0..d.classes(n).len() { d.index.had.push(d.classes(n)[i]) } }
+}
+
+/// Attribute `attr` is new, gone, or has another value.
+priv fn note_attr(mut d: Doc, n: nt.base.NodeId, attr: nt.base.Atom) {
+    if d.index.order[n.at()] == 0 { return }
+    if d.index.row(.Attr, attr) != 0 && d.attr(n, attr).is_some() != d.index.had_attr { d.index.touch(.Attr, attr, n) }
+    if d.nodes[n.at()].ns != .Html { d.index.foreign_attr(attr) }
+    let had = std.mem.take(mut d.index.had)
+    if attr == nt.base.names.ID {
+        let id = d.id_name(n)
+        if had[0] != id {
+            d.index.id_went(had[0], n)
+            d.index.id_came(id, n)
+        }
+    } else if attr == nt.base.names.CLASS {
+        for i in 0..d.classes(n).len() {
+            let c = d.classes(n)[i]
+            // What stays the same tells nobody anything new.
+            if had.contains(c) { had.retain({ x => x != c }) } else { d.index.touch(.Class, c, n) }
+        }
+        for c in had { d.index.touch(.Class, c, n) }
+    }
+    d.index.had = move had
+}
+
+/// The node has got its place, with all that is below it.
+priv fn note_inserted(mut d: Doc, parent: nt.base.NodeId, child: nt.base.NodeId, is_leaf: bool) {
+    if d.index.order[parent.at()] == 0 { return }
+    let count: u32 = 1
+    if !is_leaf {
+        let at = d.next_in(child, child)
+        while !at.is_none() {
+            count += 1
+            at = d.next_in(at, child)
+        }
+    }
+    // The last node before it in the document.
+    let before = d.nodes[child.at()].prev
+    let is_first = before.is_none()
+    if is_first { before = parent } else {
+        while !d.nodes[before.at()].last.is_none() { before = d.nodes[before.at()].last }
+    }
+    let after = d.next_after(child, ROOT)
+    let low = d.index.order[before.at()]
+    let high = if after.is_none() { std.u32.MAX } else { d.index.order[after.at()] }
+    let step = if high > low { std.num.min((high - low) / (count + 1), GAP) } else { 0 }
+    // Without room the order is wrong until the next count. It still says what is in the document.
+    if step == 0 { d.index.is_ordered = false }
+    // Leave the room where more will come: insertions at the start of a parent go on there.
+    if is_first && !after.is_none() && step != 0 { low = high - step * (count + 1) }
+    let at = child
+    while !at.is_none() {
+        low = low.saturating_add(step)
+        d.index.order[at.at()] = low
+        note_element(mut d, at, true)
+        at = d.next_in(at, child)
+    }
+}
+
+/// The node has lost its place, with all that is below it.
+priv fn note_removed(mut d: Doc, n: nt.base.NodeId) {
+    if d.index.order[n.at()] == 0 { return }
+    let at = n
+    while !at.is_none() {
+        d.index.order[at.at()] = 0
+        note_element(mut d, at, false)
+        at = d.next_in(at, n)
+    }
+}
+
+// Asking
+
+priv fn turn_on(mut d: Doc) {
+    if d.index.is_on { return }
+    d.index.is_on = true
+    d.index.order = Vec.filled(d.nodes.len(), 0u32)
+    number(mut d)
+    for i in 0..d.nodes.len() { if d.nodes[i].kind == .Element && d.nodes[i].ns != .Html { note_foreign(mut d, nt.base.NodeId { raw: i.to_u32() }) } }
+}
+
+/// Numbers all nodes of the document again.
+priv fn number(mut d: Doc) {
+    if d.index.is_ordered { return }
+    let count: u64 = 0
+    let at = ROOT
+    while !at.is_none() {
+        count += 1
+        at = d.next_in(at, ROOT)
+    }
+    // At least half of the numbers stay free after the last node.
+    let step = std.num.max(1, std.num.min(std.u32.MAX.to_u64() / (2 * count + 2), WIDE)).to_u32()
+    let place: u32 = 0
+    at = ROOT
+    while !at.is_none() {
+        place += step
+        d.index.order[at.at()] = place
+        at = d.next_in(at, ROOT)
+    }
+    d.index.is_ordered = true
+}
+
+/// Remembers that a script asked for the name. Whether it has asked before, so that watching pays.
+pub fn Doc.asks_again(mut d: Doc, kind: NameKind, name: nt.base.Atom) -> bool {
+    if d.index.row(kind, name) != 0 { return true }
+    if d.index.asked.len() == 0 { d.index.asked = Vec.filled(ASKED, 0u32) }
+    // Never 0. Ids count together, because each is asked for on its own and all share one table.
+    let key = (match kind { .Class => name.raw * 4 + 1, .Tag => name.raw * 4 + 2, .Attr => name.raw * 4 + 3, .Id => 4u32 })
+    let slot = (key.wrapping_mul(0x9e3779b1) >> 25).to_u64()
+    let again = d.index.asked[slot] == key
+    d.index.asked[slot] = key
+    again
+}
+
+/// Starts to watch the name. Answers its row, which holds until the next call.
+pub fn Doc.watch(mut d: Doc, kind: NameKind, name: nt.base.Atom) -> u64 {
+    turn_on(mut d)
+    let row = d.index.row(kind, name)
+    if row != 0 { return row - 1 }
+    let w = Watch { kind, name, is_listed: false, nodes: [], touched: [] }
+    let at = d.index.watches.len()
+    if at < MAX_WATCHES { d.index.watches.push(move w) } else {
+        at = d.index.next.to_u64() % MAX_WATCHES
+        d.index.next += 1
+        let (was_kind, was) = (d.index.watches[at].kind, d.index.watches[at].name)
+        d.index.set(was_kind, was, 0)
+        d.index.watches[at] = move w
+    }
+    d.index.set(kind, name, (at + 1).to_u8())
+    at
+}
+
+/// The row of a name that is watched.
+pub fn Doc.watched(d: Doc, kind: NameKind, name: nt.base.Atom) -> Option<u64> {
+    let row = d.index.row(kind, name)
+    if row == 0 { .None } else { .Some(row - 1) }
+}
+
+/// Names of elements and attributes outside of HTML, once each, once something is watched.
+pub fn Doc.foreign_tags(d: Doc) -> [nt.base.Atom] { d.index.foreign_tags.view_of() }
+pub fn Doc.foreign_attrs(d: Doc) -> [nt.base.Atom] { d.index.foreign_attrs.view_of() }
+
+priv fn has_name(d: Doc, kind: NameKind, name: nt.base.Atom, n: nt.base.NodeId) -> bool {
+    let node = d.nodes[n.at()]
+    if node.kind != .Element { return false }
+    match kind {
+        .Tag => node.name == name
+        .Id => d.id_name(n) == name
+        .Class => {
+            for c in d.classes(n) { if c == name { return true } }
+            false
+        }
+        .Attr => d.attr(n, name).is_some()
+    }
+}
+
+/// Brings the list of a row up to date, for [[Doc.listed]].
+pub fn Doc.tidy(mut d: Doc, row: u64) {
+    number(mut d)
+    let (kind, name) = (d.index.watches[row].kind, d.index.watches[row].name)
+    let nodes = std.mem.take(mut d.index.watches[row].nodes)
+    let touched = std.mem.take(mut d.index.watches[row].touched)
+    if !d.index.watches[row].is_listed {
+        d.index.watches[row].is_listed = true
+        if kind == .Id {
+            // The table of ids knows, unless several have this one.
+            let who = d.holder(name)
+            if who is .One(n) { nodes.push(n) }
+            if who != .Several {
+                d.index.watches[row].nodes = move nodes
+                return
+            }
+        }
+        let last: u32 = 0
+        let sorted = true
+        for i in 1..d.nodes.len() {
+            let n = nt.base.NodeId { raw: i.to_u32() }
+            let place = d.index.order[i]
+            if place == 0 || !has_name(d, kind, name, n) { continue }
+            if place < last { sorted = false }
+            last = place
+            nodes.push(n)
+        }
+        if !sorted { sort(d, mut nodes) }
+    } else if touched.len() > 0 {
+        merge(mut d, kind, name, mut nodes, mut touched)
+    }
+    d.index.watches[row].nodes = move nodes
+}
+
+priv fn sort(d: Doc, mut nodes: Vec<nt.base.NodeId>) {
+    let order: [u32] = d.index.order.view_of()
+    nodes.sort_by({ (a: nt.base.NodeId, b: nt.base.NodeId) -> Ordering => order[a.at()].cmp(order[b.at()]) })
+}
+
+/// Takes the touched nodes out of a list, and puts those back that belong there now.
+priv fn merge(mut d: Doc, kind: NameKind, name: nt.base.Atom, mut nodes: Vec<nt.base.NodeId>, mut touched: Vec<nt.base.NodeId>) {
+    let words = d.nodes.len() / 64 + 1
+    while d.index.marks.len() < words { d.index.marks.push(0) }
+    for n in touched { d.index.marks[n.at() / 64] |= 1u64 << (n.raw & 63) }
+    let kept: u64 = 0
+    for i in 0..nodes.len() {
+        let n = nodes[i]
+        if d.index.marks[n.at() / 64] >> (n.raw & 63) & 1 != 0 { continue }
+        nodes[kept] = n
+        kept += 1
+    }
+    nodes.truncate(kept)
+    let fresh: u64 = 0
+    for i in 0..touched.len() {
+        let n = touched[i]
+        let bit = 1u64 << (n.raw & 63)
+        // Each only once.
+        if d.index.marks[n.at() / 64] & bit == 0 { continue }
+        d.index.marks[n.at() / 64] &= ~bit
+        if d.index.order[n.at()] == 0 || !has_name(d, kind, name, n) { continue }
+        touched[fresh] = n
+        fresh += 1
+    }
+    touched.truncate(fresh)
+    sort(d, mut touched)
+    // From the end, so that each node moves once at most.
+    for _ in 0..fresh { nodes.push(nt.base.NodeId.none()) }
+    let to = nodes.len()
+    while fresh > 0 {
+        to -= 1
+        if kept > 0 && d.index.order[nodes[kept - 1].at()] > d.index.order[touched[fresh - 1].at()] {
+            kept -= 1
+            nodes[to] = nodes[kept]
+        } else {
+            fresh -= 1
+            nodes[to] = touched[fresh]
+        }
+    }
+}
+
+/// Whether [[Doc.listed]] works below `root`: it is in the document, and not in a shadow tree. Only
+/// for when a name is watched.
+@inline pub fn Doc.has_place(d: Doc, root: nt.base.NodeId) -> bool { d.index.order[root.at()] != 0 }
+
+/// The elements of the document that have the name of a row, in document order, as they were at the
+/// last [[Doc.tidy]].
+pub fn Doc.listed(d: Doc, row: u64) -> [nt.base.NodeId] from { d } { d.index.watches[row].nodes.view_of() }
+
+/// The elements below `root` that have the name, in document order, for a script that asked for it
+/// before. `None` when a walk is better or the only way.
+pub fn Doc.below(mut d: Doc, kind: NameKind, name: nt.base.Atom, root: nt.base.NodeId) -> Option<[nt.base.NodeId]> from { d } {
+    if d.nodes[root.at()].flags & CONNECTED == 0 || !d.asks_again(kind, name) { return .None }
+    let row = d.watch(kind, name)
+    if !d.has_place(root) { return .None }
+    d.tidy(row)
+    .Some(d.listed_below(row, root))
+}
+
+/// The part of [[Doc.listed]] that is below `root`.
+pub fn Doc.listed_below(d: Doc, row: u64, root: nt.base.NodeId) -> [nt.base.NodeId] from { d } {
+    let all = d.listed(row)
+    if root == ROOT { return all }
+    let from = d.first_after(all, 0, d.place(root))
+    all[from..d.first_after(all, from, d.last_place(root))]
+}
+
+/// The first element below `root` with the id, by the table of ids. `None` when only a walk can tell.
+pub fn Doc.find_id(mut d: Doc, name: nt.base.Atom, root: nt.base.NodeId) -> Option<nt.base.NodeId> {
+    if d.nodes[root.at()].flags & CONNECTED == 0 || !d.asks_again(.Id, name) { return .None }
+    let who = d.holder(name)
+    if !d.has_place(root) { return .None }
+    match who {
+        .Nobody => .Some(nt.base.NodeId.none())
+        .One(n) => .Some(if n != root && d.is_within(n, root) { n } else { nt.base.NodeId.none() })
+        .Several => {
+            let row = d.watch(.Id, name)
+            d.tidy(row)
+            let all = d.listed_below(row, root)
+            .Some(if all.len() > 0 { all[0] } else { nt.base.NodeId.none() })
+        }
+    }
+}
+
+/// The place of a node in the document. Holds until the document changes, or a list is brought up
+/// to date.
+@inline pub fn Doc.place(d: Doc, n: nt.base.NodeId) -> u32 { d.index.order[n.at()] }
+
+/// The nodes below `n` have places up to this one.
+pub fn Doc.last_place(d: Doc, n: nt.base.NodeId) -> u32 {
+    let after = d.next_after(n, ROOT)
+    if after.is_none() { std.u32.MAX } else { d.index.order[after.at()] - 1 }
+}
+
+/// The first index from `from` on whose node comes after `place`. What is near is found faster.
+pub fn Doc.first_after(d: Doc, nodes: [nt.base.NodeId], from: u64, place: u32) -> u64 {
+    let lo = from
+    let step: u64 = 1
+    while lo + step <= nodes.len() && d.index.order[nodes[lo + step - 1].at()] <= place {
+        lo += step
+        step *= 2
+    }
+    let hi = std.num.min(lo + step - 1, nodes.len())
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if d.index.order[nodes[mid].at()] <= place { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// The elements with an id, as far as one look can tell.
+@derive(Copy, Eq)
+pub enum IdHolder { Nobody, One(nt.base.NodeId), Several }
+
+/// Who in the document has the id. Makes the table of all ids when it is missing.
+pub fn Doc.holder(mut d: Doc, name: nt.base.Atom) -> IdHolder {
+    if !d.index.has_ids {
+        turn_on(mut d)
+        d.index.has_ids = true
+        for i in 1..d.nodes.len() {
+            let n = nt.base.NodeId { raw: i.to_u32() }
+            if d.index.order[i] != 0 && d.nodes[i].kind == .Element { d.index.id_came(d.id_name(n), n) }
+        }
+    }
+    let i = name.raw.to_u64()
+    let raw = if i < d.index.by_id.len() { d.index.by_id[i] } else { 0 }
+    if raw == 0 { return .Nobody }
+    if raw == MANY { .Several } else { .One(nt.base.NodeId { raw }) }
+}
+
+/// Gives up all lists and what they need. They come back when names are asked for again.
+pub fn Doc.forget_names(mut d: Doc) { d.index = Index.new() }
