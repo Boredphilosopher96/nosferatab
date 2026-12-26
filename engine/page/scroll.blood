@@ -25,9 +25,13 @@ pub struct Scrolls {
     priv moved: Vec<nt.base.NodeRef>
     /// How often something was scrolled.
     count: u64
+    /// Something may have changed what `scroll-state()` finds since the last frame.
+    asks_state: bool
+    /// The sides that each container went to with its last relative scroll of an axis, for `scrolled`.
+    priv ways: Vec<(nt.base.NodeRef, u8)>
 }
 
-fn Scrolls.new() -> Scrolls { Scrolls { offsets: [], moved: [], count: 0 } }
+fn Scrolls.new() -> Scrolls { Scrolls { offsets: [], moved: [], count: 0, asks_state: false, ways: [] } }
 
 /// Whether something moved that [[Page.take_scrolled]] has not reported.
 pub fn Scrolls.has_moved(s: Scrolls) -> bool {
@@ -84,11 +88,66 @@ priv fn Scrolls.tell(mut s: Scrolls, i: u64) {
 }
 
 /// Whether [[Page.settle_scrolls]] has something to do: a layout may still move what is scrolled.
-pub fn Page.may_scroll(p: Page) -> bool { p.stale > .Paint && p.scrolls.is_down() }
+pub fn Page.may_scroll(p: Page) -> bool { p.scrolls.asks_state || p.stale > .Paint && (p.scrolls.is_down() || p.styles.wants_scroll_states()) }
+
+/// Tells the styles how the containers are scrolled that `scroll-state()` can ask. A frame does it once
+/// its boxes are done, and again after observers changed something, and shows what follows from it.
+/// ScrollStateQuerySnapshot::UpdateSnapshot, and ValidateScrollSnapshotClients of LocalFrameView in Blink.
+pub fn Page.settle_scroll_states(mut p: Page) needs { nt.text.Shaper } {
+    if !p.styles.wants_scroll_states() || !p.scrolls.asks_state && p.stale <= .Paint { return }
+    p.bring_to(.Paint)
+    let changed = false
+    let all = p.styles.scroll_containers()
+    for n in all { if p.styles.set_scroll_state(p.doc, n, scroll_state(p, n)) { changed = true } }
+    p.styles.keep_scroll_states(all)
+    if changed {
+        p.invalidate(.Style)
+        p.bring_to(.Paint)
+    }
+    // What this changed in turn waits for the next change, or a page could keep going forever.
+    p.scrolls.asks_state = false
+}
+
+priv fn scroll_state(p: Page, n: nt.base.NodeId) -> nt.css.ScrollState {
+    let out = nt.css.ScrollState { }
+    let .Some(f) = p.first_fragment(n) else { return out }
+    let by = p.fragments.stuck_by(p.styles, f)
+    out.stuck = sides(by.x.raw > 0, by.x.raw < 0, by.y.raw > 0, by.y.raw < 0)
+    let is_root = n == p.root_element()
+    let .Some(k) = (if is_root { own_scroller(p, nt.dom.ROOT) } else { p.fragments.scroller_at(f) }) else { return out }
+    let s = p.fragments.scrollers[k]
+    let (by_x, by_y) = handles(p, k)
+    out.scrollable = sides(by_x && s.x > s.least_x, by_x && s.x < s.most_x, by_y && s.y > s.least_y, by_y && s.y < s.most_y)
+    let owner = p.doc.handle(if is_root { nt.dom.ROOT } else { n })
+    for w in p.scrolls.ways { if w.0 == owner { out.scrolled = w.1 } }
+    out
+}
+
+priv fn sides(left: bool, right: bool, top: bool, bottom: bool) -> u8 {
+    (if left { nt.css.SIDE_LEFT } else { 0 }) | (if right { nt.css.SIDE_RIGHT } else { 0 }) | (if top { nt.css.SIDE_TOP } else { 0 }) | (if bottom { nt.css.SIDE_BOTTOM } else { 0 })
+}
+
+/// Notes where a relative scroll of container `k` went, which was at `x` and `y`. The other axis keeps
+/// its last way.
+priv fn note_way(mut p: Page, k: u64, x: i32, y: i32) {
+    if !p.styles.wants_scroll_states() { return }
+    let s = p.fragments.scrollers[k]
+    let new = sides(s.x < x, s.x > x, s.y < y, s.y > y)
+    if new == 0 { return }
+    let keeps: u8 = (if s.x == x { nt.css.SIDE_LEFT | nt.css.SIDE_RIGHT } else { 0 }) | (if s.y == y { nt.css.SIDE_TOP | nt.css.SIDE_BOTTOM } else { 0 })
+    let owner = p.doc.handle(if k == 0 { nt.dom.ROOT } else { p.fragments.fragments[s.fragment.raw.to_u64()].node })
+    for i in 0..p.scrolls.ways.len() {
+        if p.scrolls.ways[i].0 != owner { continue }
+        p.scrolls.ways[i].1 = p.scrolls.ways[i].1 & keeps | new
+        return
+    }
+    p.scrolls.ways.push((owner, new))
+}
 
 /// The end of a frame: brings boxes up to date if that can scroll something, and then reports what
 /// layouts moved. LocalFrameView::ProcessDeferredScrollEvents.
 pub fn Page.settle_scrolls(mut p: Page) needs { nt.text.Shaper } {
+    p.settle_scroll_states()
     if p.may_scroll() { p.bring_to(.Paint) }
     for i in 0..p.scrolls.offsets.len() {
         if !p.scrolls.offsets[i].waits { continue }
@@ -107,6 +166,7 @@ pub fn Page.take_scrolled(mut p: Page) -> Vec<nt.base.NodeRef> {
 
 /// An element that leaves the document starts at the top when it comes back.
 priv fn forget_offset(mut p: Page, node: nt.base.NodeId) {
+    if !p.scrolls.ways.is_empty() { p.scrolls.ways.retain({ w => w.0.node != node }) }
     if p.scrolls.offsets.is_empty() { return }
     let i = p.scrolls.find(node)
     if i == p.scrolls.offsets.len() || p.scrolls.offsets[i].node.node != node { return }
@@ -161,6 +221,7 @@ priv fn after_scroll(mut p: Page, only_window: bool) {
     if p.fragments.follows_anchors { p.invalidate(.Layout) }
     p.input.moved_under = true
     p.scrolls.count += 1
+    if p.styles.wants_scroll_states() { p.scrolls.asks_state = true }
     if !only_window || follows { p.fragments.place_sticky(p.styles) }
     if only_window && !follows && !p.display.follows_window { return }
     p.input.hits = .None
@@ -185,7 +246,9 @@ pub fn Page.scroll_by(mut p: Page, node: nt.base.NodeId, dx: f64, dy: f64) -> bo
     let .Some(k) = scroller_for(p, node) else { return false }
     let s = p.fragments.scrollers[k]
     let z = scroll_zoom(p, k).to_f64()
-    p.scroll_to(node, .Some(s.x.to_f64() / z + finite(dx)), .Some(s.y.to_f64() / z + finite(dy)))
+    let moved = p.scroll_to(node, .Some(s.x.to_f64() / z + finite(dx)), .Some(s.y.to_f64() / z + finite(dy)))
+    if moved { note_way(mut p, k, s.x, s.y) }
+    moved
 }
 
 /// Offsets are whole px, and NaN and infinity count as 0. ScrollableArea::NormalizeNonFiniteScroll.
@@ -251,6 +314,9 @@ pub fn is_within(d: nt.dom.Doc, node: nt.base.NodeId, top: nt.base.NodeId) -> bo
     top == nt.dom.ROOT
 }
 
+/// What the Home and End keys scroll by: further than any page is long.
+pub const TO_END: f64 = 1.0e8
+
 /// How far a page step goes, as a part of what a container shows. cc::kMinFractionToStepWhenPaging.
 const PAGE_STEP: f64 = 0.875
 
@@ -279,6 +345,8 @@ priv fn Page.scroll_outward(mut p: Page, under: nt.base.NodeId, dx: f64, dy: f64
             let to_x = if by_x { whole_offset(s.x.to_f64() + x) } else { s.x }
             let to_y = if by_y { whole_offset(s.y.to_f64() + y) } else { s.y }
             if move_scroller(mut p, k, to_x, to_y) {
+                // Going to an end is no step from where it was.
+                if dx.abs() < TO_END && dy.abs() < TO_END { note_way(mut p, k, s.x, s.y) }
                 after_scroll(mut p, k == 0)
                 return true
             }
