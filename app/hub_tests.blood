@@ -1,0 +1,119 @@
+namespace nosferatab
+
+priv const MS: u64 = 1_000_000
+
+/// Runs `f` with a hub without threads, whose first lane is asleep. The test plays the lanes.
+priv fn with_hub(most: u64, f: (mut Hub) -> () from { f }) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc } fails { std.sys.IoError } {
+    let (front, door) = Front.open(0, "161.0.0.0", "1.2")?
+    let waker: Result<std.sys.Waker, std.sys.IoError> = try door.waker()
+    match move waker {
+        .Ok(w) => {
+            let h = Hub.new(move front, move door, move w, most)
+            h.seats[0].is_asleep = true
+            f(mut h)
+            h.close()
+        }
+        .Err(e) => {
+            front.close(move door)
+            fail e
+        }
+    }
+}
+
+test "idle contexts share a lane, and busy ones get their own" {
+    provide { std.sys.Host, std.os.Libc } {
+        with_hub(3) { mut h =>
+            for context in 1..=ROOM.to_u32() { assert h.seat_of(context, 0) == 0 }
+            // The first is full.
+            assert h.seat_of(120, 0) == 2 && h.wanted == [2]
+            assert h.seat_of(2, 0) == 0 && h.seat_of(120, 0) == 2
+            h.seats[2].owes = true
+            h.seats[0].contexts.retain({ c => c < 3 })
+            assert h.seat_of(121, 0) == 0
+            h.seats[0].owes = true
+            assert h.seat_of(122, 0) == 3
+            // There are as many lanes as may be, so the one with the fewest contexts takes it.
+            h.seats[3].owes = true
+            assert h.seat_of(123, 0) == 2
+        }?
+    }
+}
+
+test "a lane at work for long is not free, one that just woke up is" {
+    provide { std.sys.Host, std.os.Libc } {
+        with_hub(2) { mut h =>
+            assert h.seat_of(1, 0) == 0
+            h.wake_up(0, 5 * MS)
+            assert h.is_free(0, 6 * MS) && !h.is_free(0, 5 * MS + BUSY_NS)
+            assert h.seat_of(2, 6 * MS) == 0
+            assert h.seat_of(3, 99 * MS) == 2
+        }?
+    }
+}
+
+test "a lane without contexts ends, and its place is used again" {
+    provide { std.sys.Host, std.os.Libc } {
+        with_hub(4) { mut h =>
+            assert h.seat_of(1, 0) == 0
+            h.seats[0].owes = true
+            assert h.seat_of(2, 0) == 2
+            assert !h.retire(2)
+            h.seats[2].contexts.clear()
+            h.seats[2].ended.push(2)
+            // It has to let go of the page first.
+            assert !h.retire(2)
+            h.seats[2].ended.clear()
+            assert h.retire(2) && !h.retire(FIRST)
+            h.wanted.clear()
+            assert h.seat_of(3, 0) == 2 && h.wanted == [2] && h.seats.len() == 3
+        }?
+    }
+}
+
+test "the work of a lane without a thread goes to the first" {
+    provide { std.sys.Host, std.os.Libc } {
+        with_hub(4) { mut h =>
+            assert h.seat_of(1, 0) == 0
+            h.seats[0].owes = true
+            assert h.seat_of(2, 0) == 2
+            h.seats[2].commands.push(nt.proto.Envelope { id: 7, context: 2, page: 1, command: .Metrics })
+            h.give_up(2)
+            let work = Work { commands: [], ended: [], is_closing: false }
+            h.collect(FIRST, mut work)
+            assert work.commands.len() == 1 && work.commands[0].id == 7
+            assert h.seat_of(2, 0) == 0 && h.seat_of(3, 0) == 0
+        }?
+    }
+}
+
+test "the door goes to whoever rests, unless it was asked to come later" {
+    provide { std.sys.Host, std.os.Libc } {
+        with_hub(4) { mut h =>
+            h.seats[PORTER.to_u64()].is_asleep = true
+            h.call_porter()
+            assert h.napper == PORTER
+            // The porter leaves it to the lane for now.
+            assert !gets_door(mut h, PORTER)
+            let work = Work { commands: [], ended: [], is_closing: false }
+            h.rise(PORTER, true, 0, mut work)
+            assert h.napper == NOBODY
+            let got = h.rest(PORTER)
+            assert got.is_some() && h.holder == PORTER && !gets_door(mut h, FIRST)
+            if move got is .Some(d) { h.leave_door(PORTER, move d, 0, mut work) }
+            assert h.holder == NOBODY && h.door.is_some()
+            h.end()
+            h.collect(FIRST, mut work)
+            assert work.is_closing
+        }?
+    }
+}
+
+priv fn gets_door(mut h: Hub, me: u32) -> bool needs { std.sys.Net, std.sys.Poll } {
+    match h.rest(me) {
+        .Some(d) => {
+            h.put_door(move d)
+            true
+        }
+        .None => false
+    }
+}

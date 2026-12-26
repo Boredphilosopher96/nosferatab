@@ -32,7 +32,9 @@ struct Identity {
   uint32_t iface = 0, id = 0, extra = 0;  // `extra` is a node's generation, or an object's interface
   bool is_node = false;
   uint8_t type = 0;  // a node's `nodeType`
+  uint16_t only_by = 0;  // the operation of this node that kept `only`
   uint32_t at = 0;  // its place in nt_v8_rt::identities, once an object has it
+  uint32_t only = 0;  // the slot, from 1, of the one value kept on a node's wrapper, see nt_v8_keep_on
 };
 struct Wrapper : Identity {
   v8::Global<v8::Object> handle;
@@ -74,7 +76,7 @@ struct Method {
   uint32_t required;
   bool rest;
   double constant;
-  char near;  // which answer about the tree a getter gives, see nt_v8_member
+  char near;  // which calls the shim answers alone, see near_callback
 };
 // The nodes of a page, which the host lent with its last answer. They stay as they are while the script
 // runs that got the answer: whatever enters the host or V8 again gives them back first.
@@ -99,7 +101,7 @@ struct Interface {
 
 struct Slot {
   v8::Global<v8::Data> value;
-  v8::Global<v8::Map> owner;  // weak; what holds a value of keep_on
+  v8::Global<v8::Object> owner;  // weak; what holds a value of keep_on: a map, or a node's wrapper
   uint32_t uses = 1, index = 0;
   bool live = false, root = true;
 };
@@ -140,6 +142,7 @@ struct Place { std::string url, function; };
 // The worlds of one page. Node and object ids mean something only within one.
 struct Group {
   uint32_t id, open = 0;
+  nt_v8_page page;  // goes with every call from its scripts
   std::vector<World *> worlds;
   std::unordered_map<uint64_t, Holders> object_holders;
   std::vector<uint64_t> dead_objects;
@@ -217,7 +220,7 @@ struct nt_v8_rt {
   std::deque<Method> methods;  // stable addresses
   std::deque<Interface> interfaces;
   WrapperPool wrappers;
-  std::vector<const Identity *> identities{nullptr};
+  std::vector<Identity *> identities{nullptr};
   std::vector<uint32_t> free_identities;
   // The world that called last, since it nearly always calls again.
   v8::Global<v8::Context> last_context;

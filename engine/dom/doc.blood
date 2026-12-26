@@ -85,6 +85,8 @@ pub enum Change {
     /// A new element came with an event handler attribute such as `onclick`. Other attributes of a new
     /// element need no entry, because `Inserted` covers them.
     HandlerSet { node: nt.base.NodeId, name: nt.base.Atom }
+    /// An element of the document gained or lost a class or an id. Follows its `AttrSet`.
+    Renamed { node: nt.base.NodeId, name: nt.base.Atom, is_id: bool }
 }
 
 /// What an attribute or a text was before the change at place `at` of the log. `None` when the
@@ -114,6 +116,8 @@ pub struct Doc {
     priv log: Vec<Change>
     /// Changes already handed over by [[Doc.take_log]].
     priv taken: u64
+    /// The version at the last change of what is where.
+    priv shaped: u64
     /// Set while something wants to know what an attribute or text was before it changed.
     priv keeps_old: bool
     priv old: Vec<Old>
@@ -121,6 +125,7 @@ pub struct Doc {
     /// Sorted by node. Only controls whose value or selection has changed have a row.
     priv controls: Vec<Control>
     priv ranges: Ranges
+    priv index: Index
 }
 
 pub const ROOT: nt.base.NodeId = nt.base.NodeId { raw: 1 }
@@ -150,7 +155,7 @@ pub fn Doc.new() -> Doc {
     elements.push(empty_element())
     Doc {
         nodes: [blank(.Free), root], generations: [0, 0], elements: move elements, texts: [""]
-        free_nodes: [], free_elements: [], free_texts: [], log: [], taken: 0, keeps_old: false, old: [], mode: .NoQuirks, controls: [], ranges: Ranges.new()
+        free_nodes: [], free_elements: [], free_texts: [], log: [], taken: 0, shaped: 0, keeps_old: false, old: [], mode: .NoQuirks, controls: [], ranges: Ranges.new(), index: Index.new()
     }
 }
 
@@ -180,12 +185,14 @@ pub fn Doc.resolve(d: Doc, r: nt.base.NodeRef) -> Option<nt.base.NodeId> {
 priv fn add(mut d: Doc, node: Node) -> nt.base.NodeId fails { Error } {
     if (try d.free_nodes.pop()).ok() is .Some(id) {
         d.nodes[id.at()] = node
+        if d.index.is_on { note_node(mut d, id) }
         return id
     }
     if d.nodes.len() >= MAX_NODES { fail .TooLarge }
     let id = nt.base.NodeId { raw: d.nodes.len().to_u32() }
     d.nodes.push(node)
     d.generations.push(0)
+    if d.index.is_on { note_node(mut d, id) }
     id
 }
 
@@ -369,6 +376,9 @@ pub fn Doc.set_attr(mut d: Doc, mut names: nt.base.Atoms, n: nt.base.NodeId, nam
     if node.kind != .Element { return }
     if name == nt.base.names.TYPE && node.name == nt.base.names.INPUT { type_changes(mut d, mut names, n, value) }
     let row = element_row(mut d, n)
+    if d.index.is_on { note_old_attr(mut d, n, name) }
+    let had_id = d.elements[row].id
+    let had = if name == nt.base.names.CLASS { std.mem.take(mut d.elements[row].classes) } else { [] }
     parse_attr(mut d.elements[row], mut names, name, value)
     let at = d.elements[row].attrs.find_index({ a => a.name == name })
     if d.keeps_old {
@@ -380,7 +390,9 @@ pub fn Doc.set_attr(mut d: Doc, mut names: nt.base.Atoms, n: nt.base.NodeId, nam
         .Some(i) => { d.elements[row].attrs[i].value = move value }
         .None => { d.elements[row].attrs.push(Attr { name, value: move value }) }
     }
+    if d.index.is_on { note_attr(mut d, n, name) }
     d.log.push(.AttrSet { node: n, name, same })
+    if node.flags & CONNECTED != 0 { log_names(mut d, n, name, had_id, had) }
 }
 
 pub fn Doc.remove_attr(mut d: Doc, n: nt.base.NodeId, name: nt.base.Atom) {
@@ -389,10 +401,35 @@ pub fn Doc.remove_attr(mut d: Doc, n: nt.base.NodeId, name: nt.base.Atom) {
     let row = node.data.to_u64()
     let .Some(i) = d.elements[row].attrs.find_index({ a => a.name == name }) else { return }
     if d.keeps_old { d.old.push(Old { at: d.log.len(), value: .Some(d.elements[row].attrs[i].value.clone()) }) }
+    if d.index.is_on { note_old_attr(mut d, n, name) }
     d.elements[row].attrs.retain({ a => a.name != name })
+    let had_id = d.elements[row].id
+    let had = if name == nt.base.names.CLASS { std.mem.take(mut d.elements[row].classes) } else { [] }
     if name == nt.base.names.ID { d.elements[row].id = nt.base.Atom.none() }
-    if name == nt.base.names.CLASS { d.elements[row].classes.clear() }
+    if d.index.is_on { note_attr(mut d, n, name) }
     d.log.push(.AttrSet { node: n, name, same: false })
+    if node.flags & CONNECTED != 0 { log_names(mut d, n, name, had_id, had) }
+}
+
+/// Above this many comparisons all names count as changed, so that two long lists cost no square.
+priv const MAX_COMPARED: u64 = 4096
+
+/// Logs the names that the attribute gave or took, so that styling looks only at what they reach.
+priv fn log_names(mut d: Doc, n: nt.base.NodeId, attr: nt.base.Atom, had_id: nt.base.Atom, had: Vec<nt.base.Atom>) {
+    if attr == nt.base.names.ID {
+        let id = d.id_name(n)
+        if id == had_id { return }
+        for name in [had_id, id] { if !name.is_none() { d.log.push(.Renamed { node: n, name, is_id: true }) } }
+    } else if attr == nt.base.names.CLASS {
+        let row = d.nodes[n.at()].data.to_u64()
+        let count = d.elements[row].classes.len()
+        let all = had.len() * count > MAX_COMPARED
+        for name in had { if all || !d.elements[row].classes.contains(name) { d.log.push(.Renamed { node: n, name, is_id: false }) } }
+        for i in 0..count {
+            let name = d.elements[row].classes[i]
+            if all || !had.contains(name) { d.log.push(.Renamed { node: n, name, is_id: false }) }
+        }
+    }
 }
 
 // Template contents and shadow roots: trees of their own that belong to a host element
@@ -571,7 +608,9 @@ pub fn Doc.insert(mut d: Doc, parent: nt.base.NodeId, child: nt.base.NodeId, bef
         if is_leaf { d.set_flag(child, CONNECTED, true) } else { set_connected(mut d, child, true) }
     }
     range_inserted(mut d, parent, child)
+    if d.index.is_on { note_inserted(mut d, parent, child, is_leaf) }
     d.log.push(.Inserted { node: child })
+    d.shaped = d.version()
 }
 
 pub fn Doc.append(mut d: Doc, parent: nt.base.NodeId, child: nt.base.NodeId) fails { Error } {
@@ -584,8 +623,12 @@ pub fn Doc.detach(mut d: Doc, n: nt.base.NodeId) {
     if node.parent.is_none() { return }
     range_removing(mut d, node.parent, n)
     unlink(mut d, n)
-    if node.flags & CONNECTED != 0 { set_connected(mut d, n, false) }
+    if node.flags & CONNECTED != 0 {
+        set_connected(mut d, n, false)
+        if d.index.is_on { note_removed(mut d, n) }
+    }
     d.log.push(.Removed { parent: node.parent, node: n, next: node.next })
+    d.shaped = d.version()
 }
 
 pub fn Doc.set_wrapped(mut d: Doc, n: nt.base.NodeId, on: bool) { d.set_flag(n, WRAPPED, on) }
@@ -667,3 +710,5 @@ pub fn Doc.take_old(mut d: Doc) -> Vec<Old> { std.mem.take(mut d.old) }
 
 /// Grows with every change, so that a live collection knows when its cached answer is out of date.
 pub fn Doc.version(d: Doc) -> u64 { d.taken + d.log.len() }
+/// The same, but only nodes that come, go or move count.
+pub fn Doc.shape_version(d: Doc) -> u64 { d.shaped }
