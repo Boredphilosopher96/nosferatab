@@ -274,6 +274,9 @@ int32_t nt_guard_pair(int32_t *a, int32_t *b) {
     int up = fcntl(ends[i], F_DUPFD_CLOEXEC, 10);
     close(ends[i]);
     ends[i] = up;
+    /* macOS heeds MSG_DONTWAIT when receiving but not when sending. This also holds for the end that a
+     * started process gets, since both descriptors are of the same open socket. */
+    if (up >= 0) fcntl(up, F_SETFL, fcntl(up, F_GETFL) | O_NONBLOCK);
 #ifdef __APPLE__
     int on = 1;
     if (up >= 0) setsockopt(up, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
