@@ -1,6 +1,7 @@
 #include "nt_text.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <memory>
 #include <mutex>
