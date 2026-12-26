@@ -57,6 +57,8 @@ pub struct Key {
     pub text: str
     pub modifiers: u32
     pub repeats: bool
+    /// What a Mac makes of the key, such as `moveToBeginningOfParagraph`, in place of our own table.
+    pub commands: Vec<str> = []
 }
 
 const DETAIL: u32 = field_key(UI_EVENT, "detail")
@@ -91,6 +93,7 @@ const KEY_CODE_NAME: u32 = field_key(KEYBOARD_EVENT, "code")
 const KEY_NUMBER: u32 = field_key(KEYBOARD_EVENT, "keyCode")
 const KEY_CHAR: u32 = field_key(KEYBOARD_EVENT, "charCode")
 const KEY_LOCATION: u32 = field_key(KEYBOARD_EVENT, "location")
+const KEY_COMPOSING: u32 = field_key(KEYBOARD_EVENT, "isComposing")
 const KEY_REPEAT: u32 = field_key(KEYBOARD_EVENT, "repeat")
 const FOCUS_RELATED: u32 = field_key(FOCUS_EVENT, "relatedTarget")
 
@@ -477,6 +480,7 @@ priv fn path_below(p: nt.page.Page, n: nt.base.NodeId, top: nt.base.NodeId) -> V
 }
 
 priv fn press(h: Host, under: nt.base.NodeRef, m: Mouse, at: At) needs { Js, nt.text.Shaper } {
+    wake_region(h)
     let _ = h.page.with() { mut p =>
         p.input.pressed = under
         p.input.selecting.is_held = false
@@ -508,8 +512,9 @@ priv fn press(h: Host, under: nt.base.NodeRef, m: Mouse, at: At) needs { Js, nt.
         let on_selected = hold_press(h, m)
         // A slider moves before it gets focus.
         if m.button == 0 && !on_selected { grab(h, target, m) }
-        if m.button != 0 || h.page.with({ mut p => keeps_focus(p, target) }) != .Some(true) { focus_by_mouse(h, target) }
-        if m.button == 0 && !on_selected && !starts_selection(h, target, m) { place_caret(h, target, m) }
+        let took = true
+        if m.button != 0 || h.page.with({ mut p => keeps_focus(p, target) }) != .Some(true) { took = focus_by_mouse(h, target) }
+        if m.button == 0 && !on_selected && took && !starts_selection(h, target, m) { place_caret(h, target, m) }
         press_select(h, target, m)
     }
     if m.button == 2 && !disabled { let _ = fire_at(h, as_target(target), "contextmenu", .Click, at, 2, 0, .None, TRAVELS) }
@@ -578,10 +583,13 @@ priv fn starts_selection(h: Host, target: nt.base.NodeRef, m: Mouse) -> bool nee
 
 /// A press in a field puts the caret there. Two select the word, three the paragraph. With Shift the
 /// selection grows to there.
-priv fn place_caret(h: Host, target: nt.base.NodeRef, m: Mouse) needs { nt.text.Shaper } {
+priv fn place_caret(h: Host, target: nt.base.NodeRef, m: Mouse) needs { Js, nt.text.Shaper } {
     let (node, place) = typing_place(h)
     let in_field = place == .Field && h.page.with({ mut p => p.connected(target) is .Some(n) && p.doc.is_within_host(n, node.node) }) == .Some(true)
-    if in_field { place_in_field(h, node, m, false) } else { place_in_text(h, target, m) }
+    if in_field { return place_in_field(h, node, m, false) }
+    let was = picked_range(h)
+    place_in_text(h, target, m)
+    if picked_range(h) != was { focus_picked(h) }
 }
 
 /// Where a selection that the mouse makes has no direction: EditingBehavior::ShouldConsiderSelectionAsDirectional.
@@ -647,7 +655,8 @@ priv fn end_selecting(h: Host) {
 
 /// A press moves focus to the nearest element that takes it, and away from the old one if there is
 /// none. MouseEventManager::HandleMouseFocus.
-priv fn focus_by_mouse(h: Host, target: nt.base.NodeRef) needs { Js, nt.text.Shaper } {
+/// Gives focus to what was pressed. False if a listener moved it on, and then the press selects nothing.
+priv fn focus_by_mouse(h: Host, target: nt.base.NodeRef) -> bool needs { Js, nt.text.Shaper } {
     let next = h.page.with() { mut p =>
         let .Some(n) = p.connected(target) else { return Option.None }
         p.bring_to(.Paint)
@@ -657,9 +666,14 @@ priv fn focus_by_mouse(h: Host, target: nt.base.NodeRef) needs { Js, nt.text.Sha
     }
     if next is .Some(.Some(n)) {
         let part = h.page.with({ mut p => p.date_stop_at(n.node, p.input.x, p.input.y) }) ?? nt.base.Atom.none()
+        let had = h.page.with({ mut p => p.states.focus == n.node })
         move_focus(h, n, .Mouse)
+        // A region has its caret at the start, and a press on a picture leaves it there.
+        let _ = h.page.with({ mut p => if had != .Some(true) && p.connected(target) is .Some(t) && is_picture(p, t) && p.connected(n) is .Some(host) { enter_region(mut p, h, host) } })
         if !part.is_none() { move_in_date(h, n, part) }
+        if !n.node.is_none() { return h.page.with({ mut p => p.states.focus.is_none() || !p.host_around(p.states.focus).is_none() && p.states.focus != n.node }) != .Some(true) }
     }
+    true
 }
 
 priv fn lift(h: Host, under: nt.base.NodeRef, m: Mouse, at: At) needs { Js, nt.text.Shaper } {
@@ -933,6 +947,9 @@ priv fn is_link(p: nt.page.Page, n: nt.base.NodeId) -> bool {
     (name == nt.base.names.A || name == nt.base.names.AREA) && p.doc.attr(n, nt.base.names.HREF).is_some()
 }
 
+/// Whether a click follows the link. In a region that can be edited it only puts the caret. HTMLAnchorElement::IsLiveLink.
+priv fn is_live_link(p: nt.page.Page, n: nt.base.NodeId) -> bool { is_link(p, n) && p.host_around(n).is_none() }
+
 /// The nearest element, from the click outward, that does something when clicked, or none. Only an
 /// event that bubbles gets further than its target, and only a composed one out of a shadow tree.
 priv fn actor_of(p: nt.page.Page, n: nt.base.NodeId, init: Init) -> nt.base.NodeId {
@@ -942,7 +959,7 @@ priv fn actor_of(p: nt.page.Page, n: nt.base.NodeId, init: Init) -> nt.base.Node
         if at != n && !init.bubbles || !init.composed && p.doc.kind(at) == .ShadowRoot { return nt.base.NodeId.none() }
         let node = p.doc.node(at)
         if node.kind == .Element {
-            if is_link(p, at) { return at }
+            if is_live_link(p, at) { return at }
             for name in [nt.base.names.BUTTON, nt.base.names.INPUT, nt.base.names.SELECT, nt.base.names.TEXTAREA] {
                 if p.is_html(at, name) { return at }
             }
@@ -985,7 +1002,7 @@ priv fn effect_of(h: Host, mut p: nt.page.Page, path: [nt.base.NodeRef], own_sum
     let interactive = false
     for r in path {
         let .Some(n) = p.doc.resolve(r) else { continue }
-        if is_link(p, n) { return .Follow { link: r } }
+        if is_live_link(p, n) { return .Follow { link: r } }
         if p.is_html(n, nt.base.names.LABEL) {
             let c = p.labeled_control(n)
             if c.is_none() { on_label = true }
@@ -1167,6 +1184,7 @@ pub enum FocusBy {
 
 /// Takes focus from what has it, with the events of that, unless that is `to`. Answers what it was.
 priv fn drop_focus(h: Host, to: nt.base.NodeRef) -> Option<nt.base.NodeRef> needs { Js, nt.text.Shaper } {
+    leave_composition(h, to)
     if h.page.with({ mut p => p.states.focus != to.node }) == .Some(true) { leave_date(h) }
     let last = h.page.with() { mut p =>
         let n = p.states.focus
@@ -1307,6 +1325,7 @@ pub fn key(h: Host, k: Key) needs { Js, nt.text.Shaper } {
     // While something is dragged, the page hears no keys.
     if h.page.with({ mut p => p.input.is_dragging }) == .Some(true) { return }
     if menu_key(h, k) { return }
+    wake_region(h)
     match k.kind {
         .Down | .RawDown => {
             h.saw_input()
@@ -1323,6 +1342,7 @@ pub fn key(h: Host, k: Key) needs { Js, nt.text.Shaper } {
 priv fn fire_key(h: Host, name: nt.base.Atom, k: Key, char_code: u32) -> (bool, nt.base.NodeRef) needs { Js } {
     let target = h.page.with({ mut p => key_target(p) }) ?? no_node()
     if target.node.is_none() { return (true, target) }
+    let composes = is_composing(h)
     let made = h.realm() { mut r =>
         if !r.events.is_heard(name) { Option.None } else {
             let id = r.events.create(KEYBOARD_EVENT, name, TRAVELS, r.now_ms())
@@ -1337,6 +1357,7 @@ priv fn fire_key(h: Host, name: nt.base.Atom, k: Key, char_code: u32) -> (bool, 
             for pair in [(KEY_ALT, ALT), (KEY_CTRL, CTRL), (KEY_META, META), (KEY_SHIFT, SHIFT)] {
                 if k.modifiers & pair.1 != 0 { r.events.set_field(id, pair.0, .Bool { on: true }) }
             }
+            if composes { r.events.set_field(id, KEY_COMPOSING, .Bool { on: true }) }
             if k.repeats { r.events.set_field(id, KEY_REPEAT, .Bool { on: true }) }
             Option.Some(id)
         }
@@ -1386,7 +1407,7 @@ priv fn key_default(h: Host, k: Key, target: nt.base.NodeRef) -> bool needs { Js
     let effect = h.page.with() { mut p =>
         let .Some(n) = p.connected(target) else { return KeyEffect.None }
         let kind = if p.is_html(n, nt.base.names.INPUT) { p.input_type(n) } else { "" }
-        if k.key == "Enter" && is_link(p, n) { return KeyEffect.Click }
+        if k.key == "Enter" && is_live_link(p, n) { return KeyEffect.Click }
         if k.key == " " && (is_button(p, n) || kind == "checkbox" || kind == "radio" && !p.is_checked(n) || p.is_main_summary(n)) {
             // A listener may have disabled it just now.
             return if p.is_disabled(n) { KeyEffect.None } else { KeyEffect.Space }
@@ -1491,7 +1512,7 @@ priv fn character(h: Host, k: Key) needs { Js, nt.text.Shaper } {
         n.is_none() || !p.is_text_field(n) && !p.is_editing_host(n) && !is_button(p, n) && !p.is_html(n, nt.base.names.INPUT)
             && !p.is_html(n, nt.base.names.SELECT) && !p.is_main_summary(n)
     } == .Some(true)
-    if scrolls { let _ = scroll_key(h, k) } else { insert_text(h, k.text) }
+    if scrolls { let _ = scroll_key(h, k) } else { enter_text(h, .Insert, k.text) }
 }
 
 priv fn first_char(s: str) -> u32 {
