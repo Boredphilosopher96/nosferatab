@@ -23,6 +23,10 @@
 #include "unicode/utf16.h"
 #include "unicode/utf8.h"
 
+#ifdef __APPLE__
+#include <CoreFoundation/CoreFoundation.h>
+#endif
+
 namespace {
 
 constexpr size_t kMaxText = size_t(1) << 30;  // both libraries count in int32_t
@@ -599,6 +603,60 @@ int64_t nt_icu_bidi(const uint8_t *text, size_t len, int32_t base, nt_icu_run *o
     at = limit;
   }
   return runs.n;
+}
+
+// As HyphenationCF of Blink.
+int64_t nt_icu_hyphens(const uint8_t *word, size_t len, const uint8_t *lang, size_t lang_len, uint32_t *o, size_t cap) {
+#ifdef __APPLE__
+  if (!lang_len || lang_len > 256) return -1;
+  // Pages ask for one language many times.
+  thread_local std::string last;
+  thread_local CFLocaleRef locale = nullptr;
+  std::string name(chars(lang), lang_len);
+  if (name != last) {
+    if (locale) CFRelease(locale);
+    locale = nullptr;
+    last = name;
+    if (CFStringRef id = CFStringCreateWithBytes(nullptr, lang, CFIndex(lang_len), kCFStringEncodingUTF8, false)) {
+      locale = CFLocaleCreate(nullptr, id);
+      CFRelease(id);
+    }
+    if (locale && !CFStringIsHyphenationAvailableForLocale(locale)) {
+      CFRelease(locale);
+      locale = nullptr;
+    }
+  }
+  if (!locale) return -1;
+  if (!len || len > 4096) return 0;
+  CFStringRef text = CFStringCreateWithBytes(nullptr, word, CFIndex(len), kCFStringEncodingUTF8, false);
+  if (!text) return 0;
+  // `offset` maps every UTF-16 unit back to its byte.
+  std::vector<uint32_t> offset;
+  for (int32_t i = 0, n = int32_t(len); i < n;) {
+    uint32_t at = uint32_t(i);
+    UChar32 c;
+    U8_NEXT_OR_FFFD(word, i, n, c);
+    if (c > 0xffff) offset.push_back(at);
+    offset.push_back(at);
+  }
+  std::vector<uint32_t> found;
+  CFIndex size = CFStringGetLength(text);
+  if (size == CFIndex(offset.size())) {
+    for (CFIndex at = size;;) {
+      CFIndex next = CFStringGetHyphenationLocationBeforeIndex(text, at, CFRangeMake(0, size), 0, locale, nullptr);
+      if (next == kCFNotFound || next <= 0 || next >= at) break;
+      found.push_back(offset[size_t(next)]);
+      at = next;
+    }
+  }
+  CFRelease(text);
+  std::reverse(found.begin(), found.end());
+  for (size_t i = 0; i < found.size() && i < cap; i++) o[i] = found[i];
+  return int64_t(found.size());
+#else
+  (void)word, (void)len, (void)lang, (void)lang_len, (void)o, (void)cap;
+  return -1;
+#endif
 }
 
 int64_t nt_icu_scripts(const uint8_t *text, size_t len, nt_icu_run *o, size_t cap) {

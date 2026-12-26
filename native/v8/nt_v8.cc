@@ -1935,9 +1935,8 @@ static bool collect_worlds(nt_v8_rt *rt, size_t most) {
   return true;
 }
 int32_t nt_v8_prepare(nt_v8_rt *rt) {
-  if (!rt->spare.IsEmpty()) return 0;
   Enter e(rt);
-  if (collect_worlds(rt, 4 << 20)) return 1;
+  if (!rt->spare.IsEmpty()) return collect_worlds(rt, 4 << 20);
   rt->spare.Reset(rt->iso, new_context(rt));
   return 1;
 }
