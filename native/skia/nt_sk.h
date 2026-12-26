@@ -77,6 +77,8 @@ NT_API size_t nt_sk_font_table(uint32_t font, uint32_t tag, uint8_t *out, size_t
  * for the next drawing, until nt_sk_rest. */
 NT_API int32_t nt_sk_image_put(uint32_t image, const uint8_t *bytes, size_t len, uint32_t orientation);
 NT_API void nt_sk_image_drop(uint32_t image);
+// All pixels of an image, upright, in R G B A, multiplied by alpha or as the file has them. 0 when it has another size.
+NT_API int32_t nt_sk_image_read(uint32_t image, uint32_t w, uint32_t h, uint32_t how, uint8_t *out, size_t len);  // how: 1 multiplied by alpha, 2 converted to sRGB
 /* Pages that share the process keep their images apart by the upper 16 bits of the number. Open gives
  * a number that no open page has, or 0 when all are taken, and close drops the images of a page. */
 NT_API uint32_t nt_sk_page_open(void);
@@ -113,6 +115,8 @@ NT_API uint32_t nt_sk_canvas_open(uint32_t w, uint32_t h, uint32_t format);
 /* Another bitmap with the same pixels, which are shared until one of the two changes. 0 when canvases
  * take too much already. */
 NT_API uint32_t nt_sk_canvas_copy(uint32_t canvas);
+// A copy of pixels in R G B A that are not multiplied by alpha, and stay so. Nothing can draw on it.
+NT_API uint32_t nt_sk_canvas_keep(uint32_t w, uint32_t h, const uint8_t *rgba, size_t len);
 NT_API void nt_sk_canvas_close(uint32_t canvas);
 /* Runs a command list of nt.canvas, and gives the bitmap a new number, which it returns: whoever
  * compares display lists then sees the change. The state of the context stays for the next list. For a
@@ -138,7 +142,7 @@ NT_API int32_t nt_sk_gl_resize(uint32_t context, uint32_t w, uint32_t h);
 NT_API int64_t nt_sk_gl_wait(uint32_t context, int32_t *is_text);
 NT_API void nt_sk_gl_take(uint32_t context, uint8_t *out, size_t len);
 /* What was drawn becomes what the canvas shows. */
-NT_API void nt_sk_gl_present(uint32_t context);
+NT_API void nt_sk_gl_present(uint32_t context, int32_t gives);
 /* Copies that, or with `back` what scripts drew since, into a bitmap of the same size, and returns its new
  * number, or 0. */
 NT_API uint32_t nt_sk_gl_show(uint32_t context, uint32_t canvas, int32_t back, int32_t premultiplied);

@@ -27,6 +27,8 @@ pub struct GlBuffer {
     pub words: Value
     /// There may be something in it.
     pub is_awake: bool
+    /// Scripts drew since the page last showed it.
+    pub is_due: bool
 }
 
 /// Makes the calls that wait in the buffer of this canvas, unless it has none. False when the context is lost.
@@ -57,7 +59,7 @@ fn catch_up_gl(mut p: nt.page.Page, h: Host, i: u64) needs { Js, nt.paint.Raster
 }
 
 /// Whether [[show_gl]] has something to do.
-pub fn has_gl(h: Host) -> bool { h.with_web({ mut w => w.gl.any({ b => b.is_awake }) }) ?? false }
+pub fn has_gl(h: Host) -> bool { h.with_web({ mut w => w.gl.any({ b => b.is_due }) }) ?? false }
 
 /// The end of a frame: the page shows what its scripts drew. Only calls from JavaScript can draw, so this is one.
 pub fn show_gl(h: Host) needs { Js } {
@@ -70,10 +72,12 @@ pub fn show_gl(h: Host) needs { Js } {
 }
 
 fn show_all_gl(mut p: nt.page.Page, h: Host) needs { Js, nt.paint.Raster } {
+    let _ = h.with_web({ mut w => for at in 0..w.gl.len() { w.gl[at].is_due = false } })
     for i in 0..p.canvases.all.len() {
         if p.canvases.all[i].used_for != .WebGl { continue }
         let _ = drain_gl(mut p, h, i)
-        p.present_gl(i)
+        // Chromium's compositor takes no picture of a canvas that is on no page.
+        if p.connected(p.canvases.all[i].node).is_some() { p.present_gl(i) }
     }
     // Buffers of canvases that are gone.
     let dead = h.with_web() { mut w =>
@@ -108,7 +112,7 @@ fn gl_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) needs { Js
                 let old = w.gl.find_index({ b => b.owner == owner })
                 let before = if old is .Some(at) { Option.Some(w.gl[at].words) } else { Option.None }
                 w.gl.retain({ b => b.owner != owner })
-                w.gl.push(GlBuffer { owner, words, is_awake: false })
+                w.gl.push(GlBuffer { owner, words, is_awake: false, is_due: false })
                 before
             }
             if old is .Some(.Some(v)) { Js.drop_value(v) }
@@ -116,8 +120,10 @@ fn gl_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) needs { Js
         }
         GL_WAKE => {
             if p.canvases.all[i].gl.context == 0 { return Js.ret_bool(false) }
-            let _ = c.host.with_web({ mut w => for at in 0..w.gl.len() { if w.gl[at].owner == owner { w.gl[at].is_awake = true } } })
-            let _ = c.host.realm({ mut r => r.want_frame() })
+            let _ = c.host.with_web({ mut w => for at in 0..w.gl.len() { if w.gl[at].owner == owner {
+                w.gl[at].is_awake = true
+                w.gl[at].is_due = true
+            } } })
             Js.ret_bool(true)
         }
         GL_RUN => Js.ret_bool(run_words(mut p, i, Value { raw: arg(args, 0).handle }))
@@ -162,16 +168,30 @@ priv fn gl_source(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) nee
     if !is_bitmap && !is_canvas && !is_video && !p.doc.is_html(node, nt.base.names.IMG) { return Js.ret_undefined() }
     // Videos have no pictures yet.
     if is_video { return Js.ret_null() }
-    let found = source_of(mut p, c, from, (300.0, 150.0), node)
-    let .Some(s) = found else { return Js.ret_null() }
+    if !is_bitmap && !is_canvas {
+        p.take_ready_images()
+        if p.images.shown(p.doc.handle(node)) is .Some(shown) { if p.images.get(shown.row).state == .Broken { return Js.ret_null() } }
+    }
+    // An SVG file without a size, in an element without one, gives an empty texture.
+    let is_drawing = p.images.shown(p.doc.handle(node)) is .Some(row) && p.images.get(row.row).vector.is_some()
+    let has_size = p.doc.attr(node, nt.base.names.WIDTH).is_some() || p.doc.attr(node, nt.base.names.HEIGHT).is_some()
+    let shown: (f64, f64) = (300.0, 150.0)
+    if is_drawing { shown = (shown_length(mut p, node, true), shown_length(mut p, node, false)) }
+    let found = source_of(mut p, c, from, if is_drawing && !has_size { (0.0, 0.0) } else { shown }, node)
+    let .Some(s) = found else { return if is_drawing { ret_gl_source(c, args, 0, 0, false, []) } else { Js.ret_null() } }
     if s.is_tainted {
         return Js.throw_dom("SecurityError", if is_canvas { "Tainted canvases may not be loaded." } else if is_bitmap { "The ImageBitmap contains cross-origin data, and may not be loaded." } else { "The image element contains cross-origin data, and may not be loaded." })
     }
     let own = nt.canvas.NO_IMAGE
-    let (w, h) = (s.width.to_u32_sat(), s.height.to_u32_sat())
+    let (w, h) = if is_drawing { (shown.0.to_u32_sat(), shown.1.to_u32_sat()) } else { (s.width.to_u32_sat(), s.height.to_u32_sat()) }
+    if w == 0 || h == 0 { return ret_gl_source(c, args, 0, 0, is_bitmap, []) }
     let image = s.image
-    if !is_canvas && !is_bitmap {
-        let made = if s.file.is_some() { in_pixels(mut p, s, s.width, s.height) } else {
+    // A bitmap was made for one or the other.
+    let premultiplied = if is_bitmap { !bitmap_of(c, from).is_plain } else { arg(args, 1).number.to_u32_sat() & 1 != 0 }
+    let pixels = Vec.filled<u8>(if w.to_u64() * h.to_u64() > 1 << 28 { 0 } else { w.to_u64() * h.to_u64() * 4 }, 0)
+    let done = !is_canvas && !is_bitmap && s.file.is_none() && nt.paint.Raster.read_image(image, w, h, premultiplied, arg(args, 1).number.to_u32_sat() & 2 == 0, mut pixels)
+    if !done && !is_canvas && !is_bitmap {
+        let made = if s.file.is_some() { in_pixels(mut p, s, shown.0, shown.1) } else {
             let x = nt.canvas.Context.new(w, h, false)
             x.state.smooth = false
             x.send_smoothing()
@@ -184,13 +204,23 @@ priv fn gl_source(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) nee
         w = m.width.to_u32_sat()
         h = m.height.to_u32_sat()
     }
-    let pixels = Vec.filled<u8>(w.to_u64() * h.to_u64() * 4, 0)
-    let premultiplied = arg(args, 1).number != 0.0
-    let area = nt.base.PxRect { x: 0, y: 0, w: w.to_i32(), h: h.to_i32() }
-    let done = image != nt.canvas.NO_IMAGE && nt.paint.Raster.read_canvas(image, area, if premultiplied { nt.canvas.READ_PREMULTIPLIED } else { 0 }, mut pixels)
+    // What the context holds, not times the alpha and back, which would lose bits.
+    if !premultiplied && s.canvas is .Some(i) && p.canvases.all[i].used_for == .WebGl && p.canvases.all[i].attributes & nt.canvas.GL_PREMULTIPLIED == 0 {
+        image = p.copy_gl_plain(i)
+        premultiplied = true
+    }
+    if !done && image != nt.canvas.NO_IMAGE && w.to_u64() * h.to_u64() <= 1 << 28 {
+        pixels = Vec.filled<u8>(w.to_u64() * h.to_u64() * 4, 0)
+        let area = nt.base.PxRect { x: 0, y: 0, w: w.to_i32(), h: h.to_i32() }
+        done = nt.paint.Raster.read_canvas(image, area, if premultiplied { nt.canvas.READ_PREMULTIPLIED } else { 0 }, mut pixels)
+    }
     if own != nt.canvas.NO_IMAGE { p.canvases.old.push(own) }
     p.free_bitmaps()
     if !done { return Js.ret_null() }
+    ret_gl_source(c, args, w, h, is_bitmap, pixels)
+}
+
+priv fn ret_gl_source(c: Call, args: [Arg], w: u32, h: u32, is_bitmap: bool, pixels: [u8]) needs { Js } {
     let told: Vec<u8> = []
     for v in [w, h, if is_bitmap { 1 } else { 0 }] { told.push_u32_le(v) }
     let _ = Js.write_bytes(Value { raw: arg(args, 2).handle }, told)

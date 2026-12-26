@@ -30,6 +30,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
@@ -75,6 +76,10 @@ struct Context {
   GLuint bound = 0;  // the framebuffer that the page bound, or 0
   bool wants_depth = false, wants_stencil = false;  // enable() of these, which do nothing without such a buffer
   bool needs_clear = false, dirty = false;
+  bool draws_nothing = false;  // the page took the back picture off the list of what it draws on
+  GLuint placed = 0;  // the program whose uniforms are in `places`, by location with their types, and how often it was linked then
+  uint32_t placed_links = 0;
+  std::unordered_map<GLint, GLenum> places;
   Answer answer;
   bool broken = false;             // seen by the thread alone
   std::atomic<bool> lost{false};   // seen by everybody
@@ -92,7 +97,7 @@ struct Context {
   void blank();
   bool make(int w, int h);
   void unmake();
-  void present();
+  void present(bool gives);
   void run(const uint32_t *w, size_t n);
   bool by_hand(uint32_t op, const uint32_t *a, size_t n);
   void apply_tests();
@@ -204,7 +209,10 @@ void Context::blank() {
   gl.DepthMask(GL_TRUE);
   gl.StencilMaskSeparate(GL_FRONT, ~0u);
   bind_back();
+  const GLenum color_too = GL_COLOR_ATTACHMENT0, nothing = GL_NONE;
+  if (draws_nothing) gl.DrawBuffersEXT(1, &color_too);
   gl.Clear(GL_COLOR_BUFFER_BIT | (drawing.deep ? GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT : 0));
+  if (draws_nothing) gl.DrawBuffersEXT(1, &nothing);
   if (cuts) gl.Enable(GL_SCISSOR_TEST);
   gl.ClearColor(color[0], color[1], color[2], color[3]);
   gl.ClearDepthf(deep);
@@ -242,8 +250,9 @@ Reading::Reading(Context &c) : c(c) {
   gl_bind(c.drawing.plain[c.drawing.back]);
 }
 Reading::~Reading() { c.bind_again(); }
-// What was drawn is what the page shows from now on.
-void Context::present() {
+// What was drawn is what the page shows from now on. With `gives` it is gone from the context, even if that keeps its drawing.
+void Context::present(bool gives) {
+  if (gives) needs_clear = true;
   if (!dirty) return;
   dirty = false;
   Drawing &d = drawing;
@@ -257,9 +266,18 @@ void Context::present() {
     gl.BlitFramebufferANGLE(0, 0, d.w, d.h, 0, 0, d.w, d.h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
     if (cuts) gl.Enable(GL_SCISSOR_TEST);
   }
-  if (smooth || !keeps) d.back = 1 - d.back;
+  if (smooth || !keeps) {
+    // Each framebuffer has a list of its own.
+    const GLenum color = GL_COLOR_ATTACHMENT0, nothing = GL_NONE;
+    if (draws_nothing && !smooth) gl_bind(d.plain[d.back]), gl.DrawBuffersEXT(1, &color);
+    d.back = 1 - d.back;
+    if (draws_nothing && !smooth) gl_bind(d.plain[d.back]), gl.DrawBuffersEXT(1, &nothing);
+  }
   if (!keeps) needs_clear = true;
   bind_again();
+  // ANGLE puts the resolve off to the end of a render pass, and what is cleared next can then get into it. A flush
+  // isn't enough. Only this thread waits.
+  gl.Finish();
 }
 void Context::apply_tests() {
   (wants_depth && (bound || depth) ? gl.Enable : gl.Disable)(GL_DEPTH_TEST);
@@ -386,6 +404,24 @@ struct Upload {
   bool tight = false;
   std::vector<uint8_t> made;
 };
+// A row of R G B A bytes for a format without alpha, which takes the colors times the alpha.
+void pack_faint_row(const uint8_t *from, uint8_t *to, size_t n, GLenum format, GLenum type) {
+  if (format == GL_ALPHA) { pack_row(from, to, n, format, type); return; }
+  const bool real = type == GL_FLOAT || type == GL_HALF_FLOAT_OES;
+  const Layout one = layout_of(format, type);
+  uint8_t v[16];
+  for (; n--; from += 4, to += one.bytes) {
+    if (real) {
+      pack_row(from, v, 1, GL_RGBA, type);
+      premultiply_row(v, 1, type, 4);
+      memcpy(to, v, one.bytes);
+    } else {
+      memcpy(v, from, 4);
+      premultiply_row(v, 1, GL_UNSIGNED_BYTE, 4);
+      pack_row(v, to, 1, format, type);
+    }
+  }
+}
 // False when there are too few bytes, which the page's own checks should have found.
 bool prepare(Upload &u, uint32_t how, int w, int h, GLenum format, GLenum type, uint32_t alignment, const uint8_t *bytes, size_t len) {
   if (!(how & kHasPixels)) return true;
@@ -403,7 +439,8 @@ bool prepare(Upload &u, uint32_t how, int w, int h, GLenum format, GLenum type, 
   for (size_t y = 0; y < rows; y++) {
     const uint8_t *in = bytes + from * (how & kFlip ? rows - 1 - y : y);
     uint8_t *out = u.made.data() + row * y;
-    if (how & kPlainPixels) pack_row(in, out, columns, format, type);
+    if (how & kPlainPixels && how & kPremultiply && one.channels != 2 && one.channels != 4) pack_faint_row(in, out, columns, format, type);
+    else if (how & kPlainPixels) pack_row(in, out, columns, format, type);
     else memcpy(out, in, row);
     if (how & kPremultiply && (one.channels == 2 || one.channels == 4)) premultiply_row(out, columns, type, one.channels);
   }
@@ -472,40 +509,47 @@ void remove(Context &c, uint32_t kind, uint32_t id) {
       break;
     case 3: gl.DeleteRenderbuffers(1, &name); break;
     case 4: gl.DeleteTextures(1, &name); break;
-    case 5: gl.DeleteProgram(name); break;
+    case 5: gl.DeleteProgram(name); c.placed = 0; break;
     case 6: gl.DeleteShader(name); break;
     case 7: gl.DeleteVertexArraysOES(1, &name); break;
     default: break;
   }
 }
 // The type of the uniform at a place, with its value.
-void get_uniform(Context &c, GLuint program, GLint place) {
-  GLint count = 0, most = 0;
-  gl.GetProgramivRobustANGLE(program, GL_ACTIVE_UNIFORMS, 1, nullptr, &count);
-  gl.GetProgramivRobustANGLE(program, GL_ACTIVE_UNIFORM_MAX_LENGTH, 1, nullptr, &most);
-  std::string name(size_t(std::max(most, 1)), 0);
-  for (GLint i = 0; i < count; i++) {
-    GLsizei len = 0;
-    GLint size = 0;
-    GLenum type = 0;
-    gl.GetActiveUniform(program, GLuint(i), GLsizei(name.size()), &len, &size, &type, name.data());
-    std::string stem = name.substr(0, size_t(len));
-    if (stem.size() > 3 && stem.compare(stem.size() - 3, 3, "[0]") == 0) stem.resize(stem.size() - 3);
-    else if (size == 1 && gl.GetUniformLocation(program, stem.c_str()) != place) continue;
-    bool found = gl.GetUniformLocation(program, stem.c_str()) == place;
-    for (GLint k = 0; k < size && !found; k++) found = gl.GetUniformLocation(program, (stem + "[" + std::to_string(k) + "]").c_str()) == place;
-    if (!found) continue;
-    uint32_t v[17] = {type};
-    GLsizei n = 0;
-    switch (type) {
-      case GL_FLOAT: case GL_FLOAT_VEC2: case GL_FLOAT_VEC3: case GL_FLOAT_VEC4: case GL_FLOAT_MAT2: case GL_FLOAT_MAT3: case GL_FLOAT_MAT4:
-        gl.GetUniformfvRobustANGLE(program, place, 64, &n, reinterpret_cast<GLfloat *>(v + 1));
-        break;
-      default: gl.GetUniformivRobustANGLE(program, place, 64, &n, reinterpret_cast<GLint *>(v + 1));
+void get_uniform(Context &c, GLuint program, uint32_t links, GLint place) {
+  if (c.placed != program || c.placed_links != links) {
+    c.placed = program;
+    c.placed_links = links;
+    c.places.clear();
+    GLint count = 0, most = 0;
+    gl.GetProgramivRobustANGLE(program, GL_ACTIVE_UNIFORMS, 1, nullptr, &count);
+    gl.GetProgramivRobustANGLE(program, GL_ACTIVE_UNIFORM_MAX_LENGTH, 1, nullptr, &most);
+    std::string name(size_t(std::max(most, 1)), 0);
+    for (GLint i = 0; i < count; i++) {
+      GLsizei len = 0;
+      GLint size = 0;
+      GLenum type = 0;
+      gl.GetActiveUniform(program, GLuint(i), GLsizei(name.size()), &len, &size, &type, name.data());
+      std::string stem = name.substr(0, size_t(len));
+      const bool many = stem.size() > 3 && stem.compare(stem.size() - 3, 3, "[0]") == 0;
+      if (many) stem.resize(stem.size() - 3);
+      for (GLint k = 0; k < (many ? size : 1); k++) {
+        const GLint at = gl.GetUniformLocation(program, many ? (stem + "[" + std::to_string(k) + "]").c_str() : stem.c_str());
+        if (at >= 0) c.places[at] = type;
+      }
     }
-    answer_with(c, v, 1 + size_t(std::clamp(n, 0, 16)));
-    return;
   }
+  const auto found = c.places.find(place);
+  if (found == c.places.end()) return;
+  uint32_t v[17] = {found->second};
+  GLsizei n = 0;
+  switch (found->second) {
+    case GL_FLOAT: case GL_FLOAT_VEC2: case GL_FLOAT_VEC3: case GL_FLOAT_VEC4: case GL_FLOAT_MAT2: case GL_FLOAT_MAT3: case GL_FLOAT_MAT4:
+      gl.GetUniformfvRobustANGLE(program, place, 64, &n, reinterpret_cast<GLfloat *>(v + 1));
+      break;
+    default: gl.GetUniformivRobustANGLE(program, place, 64, &n, reinterpret_cast<GLint *>(v + 1));
+  }
+  answer_with(c, v, 1 + size_t(std::clamp(n, 0, 16)));
 }
 // Answers false for a list that no script of ours writes.
 bool Context::by_hand(uint32_t op, const uint32_t *a, size_t n) {
@@ -596,6 +640,7 @@ bool Context::by_hand(uint32_t op, const uint32_t *a, size_t n) {
       // The default framebuffer is one of ours, where the back is the first color.
       if (!bound) for (GLenum &b : all) if (b == GL_BACK) b = GL_COLOR_ATTACHMENT0;
       gl.DrawBuffersEXT(GLsizei(n), all.data());
+      if (!bound && n == 1) draws_nothing = all[0] == GL_NONE;
       return true;
     }
     case kOpMultiDraw: {  // which, mode, type, draws, and lists as long as that
@@ -703,7 +748,7 @@ bool Context::by_hand(uint32_t op, const uint32_t *a, size_t n) {
       answer_number(*this, uint32_t((op == kOpGetAttribLocation ? gl.GetAttribLocation : gl.GetUniformLocation)(name(5, a[0]), text.c_str())));
       return true;
     }
-    case kOpGetUniform: if (n != 2) return false; get_uniform(*this, name(5, a[0]), integer(a[1])); return true;
+    case kOpGetUniform: if (n != 3) return false; get_uniform(*this, name(5, a[0]), a[1], integer(a[2])); return true;
     case kOpGetBuffer: case kOpGetRenderbuffer: {
       if (n != 2) return false;
       GLint v = 0;
@@ -980,9 +1025,9 @@ void nt_sk_gl_take(uint32_t id, uint8_t *out, size_t len) {
   memcpy(out, c->answer.bytes.data(), std::min(len, c->answer.bytes.size()));
   c->answer = {};
 }
-void nt_sk_gl_present(uint32_t id) {
+void nt_sk_gl_present(uint32_t id, int32_t gives) {
   Machine &m = machine();
-  if (auto c = m.find(id); c && !c->lost) m.post([&m, c] { if (!c->broken && m.enter(*c)) c->present(); }, 0, false);
+  if (auto c = m.find(id); c && !c->lost) m.post([&m, c, gives] { if (!c->broken && m.enter(*c)) c->present(gives != 0); }, 0, false);
 }
 uint32_t nt_sk_gl_show(uint32_t id, uint32_t canvas, int32_t back, int32_t premultiplied) {
   Machine &m = machine();
@@ -1002,10 +1047,13 @@ uint32_t nt_sk_gl_show(uint32_t id, uint32_t canvas, int32_t back, int32_t premu
     const GLuint bound = c->bound;
     if (back) c->bound = 0;
     {
-      Reading r(*c);
+      std::optional<Reading> r;
+      if (back) r.emplace(*c);
       gl_bind(d.plain[back ? d.back : 1 - d.back]);
       gl.ReadPixelsRobustANGLE(0, 0, d.w, d.h, GL_RGBA, GL_UNSIGNED_BYTE, GLsizei(s->pixels.size()), nullptr, nullptr, nullptr, s->pixels.data());
+      r.reset();
       c->bound = bound;
+      c->bind_again();
     }
     gl.PixelStorei(GL_PACK_ALIGNMENT, alignment);
   }, 0, true);

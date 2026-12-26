@@ -56,7 +56,7 @@ sed -i.bak 's/add_library(vk_swiftshader SHARED/add_library(vk_swiftshader STATI
 # ANGLE's own table of functions has the name vkGetInstanceProcAddr, and what drivers offer beside it is only for
 # loaders, with rules of its own.
 driver=src/swiftshader/src/Vulkan/libVulkan.cpp
-grep -q nt_vulkan_find $driver || echo 'extern "C" PFN_vkVoidFunction nt_vulkan_find(VkInstance instance, const char *name) { return vk::GetInstanceProcAddr(vk::Cast(instance), name); }' >> $driver
+grep -q nt_vulkan_find $driver || echo 'extern "C" __attribute__((visibility("default"))) PFN_vkVoidFunction nt_vulkan_find(VkInstance instance, const char *name) { return vk::GetInstanceProcAddr(vk::Cast(instance), name); }' >> $driver
 cmake -G Ninja -S src/swiftshader -B swiftshader -DCMAKE_BUILD_TYPE=Release -DREACTOR_BACKEND=$backend \
   -DCMAKE_C_COMPILER="${cxx%++}" -DCMAKE_CXX_COMPILER="$cxx" \
   -DCMAKE_CXX_FLAGS="-w -ffp-contract=off -fvisibility=hidden -ffunction-sections -fdata-sections -DSWIFTSHADER_LEGACY_PRECISION=true -DSWIFTSHADER_HIGH_PRECISION_FILTERING -DSWIFTSHADER_ZERO_INITIALIZE_DEVICE_MEMORY" \

@@ -647,6 +647,27 @@ void draw_image_tiles(SkCanvas &canvas, uint32_t id, uint32_t sampling, const Sk
 
 extern "C" {
 
+int32_t nt_sk_image_read(uint32_t id, uint32_t w, uint32_t h, uint32_t how, uint8_t *out, size_t len) {
+  std::shared_ptr<const File> file;
+  {
+    std::lock_guard l(store().lock);
+    auto f = store().files.find(id);
+    if (f == store().files.end()) return 0;
+    file = f->second;
+  }
+  if (file->size != SkISize::Make(int(w), int(h)) || len != size_t(w) * h * 4) return 0;
+  std::unique_ptr<SkCodec> codec = codec_of(file->bytes);
+  if (!codec) return 0;
+  const SkAlphaType alpha = codec->getInfo().alphaType() == kOpaque_SkAlphaType ? kOpaque_SkAlphaType : how & 1 ? kPremul_SkAlphaType : kUnpremul_SkAlphaType;
+  const SkImageInfo info = SkImageInfo::Make(codec->dimensions(), kRGBA_8888_SkColorType, alpha, how & 2 ? SkColorSpace::MakeSRGB() : nullptr);
+  SkPixmap whole(info.makeDimensions(file->size), out, size_t(w) * 4);
+  SkBitmap stored;
+  const bool turns = file->origin != kTopLeft_SkEncodedOrigin;
+  if (turns && (info.computeMinByteSize() > kLargest || !stored.tryAllocPixels(info))) return 0;
+  const SkCodec::Result r = codec->getPixels(turns ? stored.pixmap() : whole);
+  if (r != SkCodec::kSuccess && r != SkCodec::kIncompleteInput && r != SkCodec::kErrorInInput) return 0;
+  return !turns || SkPixmapUtils::Orient(whole, stored.pixmap(), file->origin);
+}
 int32_t nt_sk_image_put(uint32_t id, const uint8_t *p, size_t n, uint32_t orientation) {
   if (orientation < 1 || orientation > 8) return 0;
   Store &s = store();

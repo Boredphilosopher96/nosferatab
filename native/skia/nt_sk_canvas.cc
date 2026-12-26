@@ -738,6 +738,15 @@ uint32_t nt_sk_canvas_copy(uint32_t id) {
   c->still = std::move(now);
   return add(std::move(c));
 }
+uint32_t nt_sk_canvas_keep(uint32_t w, uint32_t h, const uint8_t *rgba, size_t len) {
+  if (w < 1 || h < 1 || w > 1 << 16 || h > 1 << 16 || len != uint64_t(w) * h * 4) return 0;
+  const SkImageInfo info = SkImageInfo::Make(int(w), int(h), kRGBA_8888_SkColorType, kUnpremul_SkAlphaType, SkColorSpace::MakeSRGB());
+  sk_sp<SkImage> image = SkImages::RasterFromPixmapCopy(SkPixmap(info, rgba, size_t(w) * 4));
+  if (!image || !bytes().share(*image)) return 0;
+  auto c = std::make_shared<Canvas>();
+  c->still = std::move(image);
+  return add(std::move(c));
+}
 void nt_sk_canvas_close(uint32_t id) {
   std::shared_ptr<Canvas> last;  // freed after the lock
   std::lock_guard l(canvases().lock);
