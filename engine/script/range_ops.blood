@@ -52,14 +52,15 @@ const PICKED_CONTAINS: u32 = 0x5733
 const PICKED_TEXT: u32 = 0x5734
 const PICKED_MODIFY: u32 = 0x5735
 const PICKED_COMPOSED: u32 = 0x5736
+const CARET_UNDER: u32 = 0x5737
 
 const NO_RANGE: u32 = 0xffff_ffff
 
 /// The page has one selection, which is one range or none.
 pub struct Picked {
     priv range: u32
-    /// What scripts get as the range when the ends are in different trees: only where the selection was
-    /// extended to. Else [[NO_RANGE]].
+    /// What scripts get as the range when the ends are in different trees: only where the selection
+    /// ends. Else [[NO_RANGE]].
     priv single: u32
     /// The user selected it. Scripts then see the hosts of shadow trees, not what is in there.
     priv by_hand: bool
@@ -384,7 +385,8 @@ fn pick_between(mut p: nt.page.Page, h: Host, anchor: nt.dom.Point, focus: nt.do
     pick(mut p, h, id, is_backward)
     if root_of(p, anchor.node) == root_of(p, focus.node) { return }
     let single = p.doc.add_range()
-    p.doc.set_range(single, focus, focus)
+    let last = if is_backward { anchor } else { focus }
+    p.doc.set_range(single, last, last)
     let _ = h.with_web({ mut w => w.picked.single = single })
 }
 
@@ -533,17 +535,42 @@ priv fn picked_call(mut p: nt.page.Page, c: Call, args: [Arg]) needs { Js, nt.te
             let at = if is_end { end } else { start }
             let known: Vec<nt.base.NodeId> = []
             for i in 1..args.len() { known.push(arg_node(p, args[i])) }
-            // Trees that the script doesn't name stay hidden: the place is then beside their host.
-            loop {
-                let own = root_of(p, at.node)
-                if p.doc.kind(own) != .ShadowRoot || known.any({ k => p.doc.is_within_host(k, own) }) { break }
-                let .Some(up) = p.doc.place_of_host(at) else { break }
-                at = nt.dom.Point { node: up.node, offset: if is_end { up.offset + 1 } else { up.offset } }
-            }
+            at = seen_with(p, at, known, is_end)
             if which == 0.0 || which == 2.0 { ret_node(mut p, c, at.node) } else { Js.ret_number(at.offset.to_f64()) }
         }
         _ => Js.throw_type("Illegal invocation")
     }
+}
+
+/// A place as a script sees it that only names some shadow trees. The others stay hidden: the place is then
+/// beside their host, behind it for an end.
+priv fn seen_with(p: nt.page.Page, place: nt.dom.Point, known: Vec<nt.base.NodeId>, is_end: bool) -> nt.dom.Point {
+    let at = place
+    loop {
+        let own = root_of(p, at.node)
+        if p.doc.kind(own) != .ShadowRoot || known.any({ k => p.doc.is_within_host(k, own) }) { return at }
+        let .Some(up) = p.doc.place_of_host(at) else { return at }
+        at = nt.dom.Point { node: up.node, offset: if is_end { up.offset + 1 } else { up.offset } }
+    }
+}
+
+/// `caretPositionFromPoint`: the node or the offset at a point of the window, for a script that knows the
+/// shadow roots behind the first three arguments.
+priv fn caret_call(mut p: nt.page.Page, c: Call, args: [Arg]) needs { Js, nt.text.Shaper } {
+    let which = arg(args, 2).number
+    if which >= 2.0 {
+        // Where a caret stands in a field.
+        let field = arg_node(p, arg(args, 3))
+        p.bring_to(.Paint)
+        let at = utf16_at(p.doc.shown_text(field), arg(args, 0).number.to_u64())
+        let .Some(r) = p.caret_rect_at(field, at) else { return Js.ret_null() }
+        return Js.ret_number(if which == 2.0 { r.x } else if which == 3.0 { r.y } else { r.h })
+    }
+    let .Some(found) = caret_under(mut p, arg(args, 0).number, arg(args, 1).number) else { return Js.ret_null() }
+    let known: Vec<nt.base.NodeId> = []
+    for i in 3..args.len() { known.push(arg_node(p, args[i])) }
+    let at = seen_with(p, found, known, false)
+    if which == 0.0 { ret_node(mut p, c, at.node) } else { Js.ret_number(at.offset.to_f64()) }
 }
 
 /// `createContextualFragment`. After Blink's `CreateContextualFragment` in core/editing/serializers/serialization.cc.
@@ -606,6 +633,10 @@ priv fn place_call(c: Call, args: [Arg], text: view str) needs { Js, nt.text.Sha
     if c.op == RANGE_FRAGMENT {
         let _ = c.host.page.with({ mut p => range_fragment(mut p, c, arg_text(args, 0, text)) })
         return settle(c)
+    }
+    if c.op == CARET_UNDER {
+        let _ = c.host.page.with({ mut p => caret_call(mut p, c, args) })
+        return
     }
     if c.op < GET_SELECTION {
         let _ = c.host.page.with({ mut p => range_call(mut p, c, args) })
@@ -689,7 +720,12 @@ pub const RANGE_SETUP: str = r#"inside => {
       const { startContainer: from, startOffset } = this;
       if (from.nodeType === 7 || from.nodeType === 8 || isText(from) && !from.parentNode) fail('Nodes of type \'' + from.nodeName + '\' may not contain other nodes.', 'HierarchyRequestError');
       if (node.contains(from)) fail('The new child element contains the parent.', 'HierarchyRequestError');
-      if (node.nodeType === 9 || node.nodeType === 11 && node.host) fail(`Nodes of type '${node.nodeName}' may not be inserted.`, 'HierarchyRequestError');
+      if (node.nodeType === 9) fail(`Nodes of type '${node.nodeName}' may not be inserted.`, 'HierarchyRequestError');
+      if (node.nodeType === 11 && node.host) {
+        const content = document.createDocumentFragment();
+        content.append(...node.childNodes);
+        node = content;
+      }
       let next = isText(from) ? from : from.childNodes[startOffset] ?? null;
       const parent = next ? next.parentNode : from;
       if (isText(from)) next = from.splitText(startOffset);
@@ -751,6 +787,57 @@ pub const RANGE_SETUP: str = r#"inside => {
   Object.setPrototypeOf(StaticRange.prototype, AbstractRange.prototype);
   Object.defineProperty(StaticRange.prototype, Symbol.toStringTag, { value: 'StaticRange', configurable: true });
   Reflect.defineProperty(globalThis, 'StaticRange', { value: StaticRange, writable: true, configurable: true, enumerable: false });
+  const caret = inside.__caret.bind(inside);
+  // The node of a place in a text field is the field, and the offset counts its value.
+  class CaretPosition {
+    #node; #offset;
+    constructor() {
+      if (arguments[0] !== inside) throw new TypeError("Failed to construct 'CaretPosition': Illegal constructor");
+      this.#node = arguments[1];
+      this.#offset = arguments[2];
+    }
+    get offsetNode() { return this.#node; }
+    get offset() {
+      const node = this.#node;
+      return node instanceof HTMLInputElement && /^(button|checkbox|color|file|hidden|image|radio|range|reset|submit)$/.test(node.type) ? 0 : this.#offset;
+    }
+    getClientRect() {
+      const node = this.#node, offset = this.offset;
+      if (node instanceof HTMLInputElement || node instanceof HTMLTextAreaElement) {
+        const x = caret(offset, 0, 2, node);
+        return x === null ? null : new DOMRect(x, caret(offset, 0, 3, node), 0, caret(offset, 0, 4, node));
+      }
+      const range = new Range();
+      range.setStart(node, offset);
+      return range.getBoundingClientRect();
+    }
+  }
+  for (const name of ['offsetNode', 'offset', 'getClientRect']) {
+    Object.defineProperty(CaretPosition.prototype, name, { ...Object.getOwnPropertyDescriptor(CaretPosition.prototype, name), enumerable: true });
+  }
+  Object.defineProperty(CaretPosition.prototype, Symbol.toStringTag, { value: 'CaretPosition', configurable: true });
+  Reflect.defineProperty(globalThis, 'CaretPosition', { value: CaretPosition, writable: true, configurable: true, enumerable: false });
+  put(Document, {
+    caretPositionFromPoint(x, y) {
+      const fail = why => { throw new TypeError("Failed to execute 'caretPositionFromPoint' on 'Document': " + why); };
+      if (arguments.length < 2) fail(`2 arguments required, but only ${arguments.length} present.`);
+      const options = arguments[2] ?? {};
+      x = +x; y = +y;
+      if (!Number.isFinite(x) || !Number.isFinite(y)) fail('The provided double value is non-finite.');
+      if (typeof options !== 'object' && typeof options !== 'function') fail("The provided value is not of type 'CaretPositionFromPointOptions'.");
+      const roots = [...options.shadowRoots ?? []];
+      for (const root of roots) if (!(root instanceof ShadowRoot)) fail("Failed to read the 'shadowRoots' property from 'CaretPositionFromPointOptions': Failed to convert value to 'ShadowRoot'.");
+      const node = this.defaultView && caret(x, y, 0, ...roots);
+      return node ? new CaretPosition(inside, node, caret(x, y, 1, ...roots)) : null;
+    },
+    caretRangeFromPoint(x = 0, y = 0) {
+      const node = this.defaultView && caret(+x | 0, +y | 0, 0);
+      if (!node) return null;
+      const range = this.createRange();
+      range.setStart(node, node instanceof HTMLInputElement || node instanceof HTMLTextAreaElement ? 0 : caret(+x | 0, +y | 0, 1));
+      return range;
+    },
+  });
   const place = inside.__place.bind(inside);
   Object.defineProperty(InputEvent.prototype, 'getTargetRanges', { value: { getTargetRanges() {
     const startContainer = place(this, 0);
