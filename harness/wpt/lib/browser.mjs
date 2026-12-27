@@ -6,18 +6,21 @@ import { spawn } from 'node:child_process';
 import { chromiumFlags, fetchChromium } from '../../runner/lib/chromium.mjs';
 import { pinFontRendering } from '../../runner/lib/fonts.mjs';
 
+// As WPT's own runner does: a camera and microphones made up for tests.
+const FAKES = ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'];
+
 export class Browser {
   static async chromium() {
     pinFontRendering();
     const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'wpt-profile-'));
     const flags = chromiumFlags(profile).filter((f) => !f.startsWith('--host-resolver-rules'));
-    return new Browser(await fetchChromium(), [...flags, '--disable-popup-blocking', '--ignore-certificate-errors', '--remote-debugging-pipe', 'about:blank'], { profile });
+    return new Browser(await fetchChromium(), [...flags, '--disable-popup-blocking', '--ignore-certificate-errors', ...FAKES, '--remote-debugging-pipe', 'about:blank'], { profile });
   }
 
   // `memory` is the most that the process may hold, in MB.
   static nosferatab(exe, memory) {
     pinFontRendering();
-    return new Browser(exe, ['--remote-debugging-pipe'], { memory });
+    return new Browser(exe, ['--remote-debugging-pipe', ...FAKES], { memory });
   }
 
   constructor(exe, args, { profile, memory }) {
