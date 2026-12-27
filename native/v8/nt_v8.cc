@@ -3952,6 +3952,7 @@ static void judge_worlds(nt_v8_rt *rt, size_t size, size_t enough, size_t clean)
   rt->litter = rt->is_held = is_held && size >= enough && !rt->is_held;
   rt->unlittered = rt->litter ? clean : size;
   if (!rt->litter) rt->closed.clear();
+  rt->bare = std::min(rt->bare, size);
 }
 static void marking_begins(v8::Isolate *, v8::GCType, v8::GCCallbackFlags, void *data) { static_cast<nt_v8_rt *>(data)->is_marking = true; }
 static void collection_ends(v8::Isolate *iso, v8::GCType type, v8::GCCallbackFlags, void *data) {
@@ -4445,6 +4446,9 @@ void nt_v8_quicken(nt_v8_rt *rt, uint32_t note) {
 // for each, so that a browser with many threads stays small. Less costs more time than it saves memory.
 static constexpr size_t kMuchLitter = 128 << 20;
 static constexpr size_t kMuchCode = 128 << 20;
+// V8 keeps what it compiled for 3 minutes, since the next page often has the same scripts. Where they differ on each
+// load, as with a page's data or names in them, that would come to gigabytes. Whether a heap of `size` has too much.
+static bool has_old_code(const nt_v8_rt *rt, size_t size) { return size > rt->bare + std::max(kMuchCode, rt->bare / 2); }
 static size_t litter_limit() { return std::clamp((size_t(8) << 20) / std::max<size_t>(g_isolates, 1), size_t(1) << 20, size_t(4) << 20); }
 // V8 lets closed worlds pile up to some 50 MB. This collects them once the heap has grown by `most` or
 // doubled, whichever is more, which takes 1 to 3 ms with a few pages open. A large heap needs less than that,
@@ -4462,10 +4466,8 @@ static bool collect_worlds(nt_v8_rt *rt, size_t most) {
     rt->iso->ContextDisposedNotification(v8::ContextDependants::kSomeDependants);
     collect_once(rt);
   }
-  // V8 keeps what it compiled for 3 minutes, since the next page often has the same scripts. Where they differ on each
-  // load, as with a page's data or names in them, that would come to gigabytes.
   rt->bare = std::min(rt->bare, rt->live);
-  if (rt->live > rt->bare + std::max(kMuchCode, rt->bare / 2)) {
+  if (has_old_code(rt, rt->live)) {
     rt->iso->ClearCachesForTesting();
     collect_once(rt);
     rt->bare = rt->live;
@@ -4479,7 +4481,8 @@ static constexpr size_t kTooMuchLitter = 192 << 20, kSmallHeap = 40 << 20;
 static bool clear_worlds(nt_v8_rt *rt, size_t most) {
   size_t now = heap_size(rt), clean = rt->unlittered, enough = clean + std::max(most, std::min(clean, kMuchLitter));
   // Below this a whole collection is over sooner than V8's threads would be.
-  if (now < kSmallHeap || now >= clean + kTooMuchLitter) return collect_worlds(rt, most);
+  // And only a whole one drops old code.
+  if (now < kSmallHeap || now >= clean + kTooMuchLitter || has_old_code(rt, clean)) return collect_worlds(rt, most);
   // What V8 marks already counts the closed world as alive. The next pause comes back to it.
   if (!rt->litter || rt->is_marking || now < enough) return false;
   rt->iso->ContextDisposedNotification(v8::ContextDependants::kSomeDependants);
