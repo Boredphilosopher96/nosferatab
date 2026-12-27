@@ -3640,9 +3640,21 @@ const intptr_t *references() {
 // A blob is of no use to another table of interfaces, since its functions know their members by number.
 uint64_t table_hash(const nt_v8_rt *rt) {
   uint64_t h = 0xcbf29ce484222325;
-  auto add = [&h](const void *p, size_t n) {
-    for (size_t i = 0; i < n; i++) h = (h ^ static_cast<const uint8_t *>(p)[i]) * 0x100000001b3;
-    h = (h ^ 0xff) * 0x100000001b3;
+  auto mix = [&h](uint64_t v) {
+    h = (h ^ v) * 0x9e3779b97f4a7c15;
+    h ^= h >> 32;
+  };
+  // Eight bytes at a time, since every start does this and the scripts of the interfaces are long.
+  auto add = [&mix](const void *p, size_t n) {
+    auto *at = static_cast<const uint8_t *>(p);
+    mix(n);
+    for (; n >= 8; at += 8, n -= 8) {
+      uint64_t v;
+      memcpy(&v, at, 8);
+      mix(v);
+    }
+    uint64_t rest = 0;
+    if (n) memcpy(&rest, at, n), mix(rest);
   };
   for (const Interface &k : rt->interfaces) add(k.name.data(), k.name.size()), add(&k.parent, sizeof k.parent), add(&k.is_worker, 1), add(k.setup.data(), k.setup.size());
   for (const Method &m : rt->methods) {

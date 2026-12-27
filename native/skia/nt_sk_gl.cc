@@ -300,7 +300,10 @@ void Context::pause() {
   else if (took < std::chrono::milliseconds(50)) bearable = std::min(bearable * 2, kMostWork);
 }
 void Context::before_draw() {
-  work += uint32_t(uint64_t(drawing.w) * uint64_t(drawing.h) >> 20);
+  // A framebuffer of the page's own can be larger than the canvas. A draw reaches no further than the viewport.
+  GLint view[4] = {0, 0, drawing.w, drawing.h};
+  if (bound) gl.GetIntegervRobustANGLE(GL_VIEWPORT, 4, nullptr, view);
+  work += uint32_t(uint64_t(view[2]) * uint64_t(view[3]) >> 20);
   if (bound) return;
   if (needs_clear) blank();
   dirty = true;

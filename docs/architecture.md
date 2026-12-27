@@ -463,7 +463,7 @@ cell at a time.
 
 | Sink | What it does with a strip | What it keeps |
 |---|---|---|
-| PNG | Compresses it as its own block | Compressed strips |
+| PNG | Compresses it as its own block | Compressed strips, with a hash of each, until the browser rests |
 | Video | Converts its cells to NV12 in the recording's own copy | That copy and two or three pixel buffers, 1.4 MB each, only while recording |
 | JPEG, for CDP's screencast, which Playwright records from | Compresses the runs of about 128x16 px whose pixels changed, each with its own restart marker | Compressed strips, with a hash of each run |
 | Compare | Compares it with the same rows of the baseline | The differences |
@@ -473,6 +473,10 @@ cell at a time.
   `nt.layout` tells when a box sticks (`Tree.sticking`). The raster starts new tiles at the corner of each `Sheet`.
   A box with an animation of a transform, opacity or filter that runs, is paused or still fills is a plane of its own, and
   an image in a sticky, fixed or scrolled box counts from that box's corner (`List.corner`).
+- **Screenshots draw and compress only the parts that changed** since the tab's last one. A part is a piece of 32 rows
+  of a row of Chromium's tiles, and its pixels are the same whether or not the rest is drawn. Its hash also
+  covers what other parts have to do with it: where sheets begin, all that is in a layer around it, and where
+  each sheet's tiles start, which `List.settle` works out once. A page with filters has a single hash.
 - **Unchanged cells are found before drawing** (`engine/paint/strips.blood`). Each cell has a hash of the
   operations that touch it. Equal hashes mean the sink reuses what it has. If all are equal, there is no
   new frame. For JPEG a cell is a whole strip, because it compresses whole strips.
@@ -875,7 +879,9 @@ one piece. If a column ends inside of it, `pages.blood` goes through its rows an
 stay, back to the last good place if a break would fall on a bad one. An item or a cell with the end of a
 column in it is laid out again where it is (`relay`), as part of the strip. Columns inside of columns know
 where the outer ones end and make a row of their own for each. Absolutely positioned boxes wait until the
-columns around their containing block are done and are then cut themselves (`positioned.blood`).
+columns around their containing block are done and are then cut themselves (`positioned.blood`). The
+search for the height still counts them: each pass lays them out where they would go and asks how tall they are
+and what they lack (`demand_of_positioned`), as a column that is too low for them has to grow in Chromium.
 
 `Tree.column_rules` has one rectangle for each line between two columns (`column-rule`), sorted by the
 fragment of the container. They can't come from the fragments, since an empty column still has a line.

@@ -273,7 +273,7 @@ priv fn place_in_field(
     // What a containing block cuts off below makes no columns after the one that it ends in.
     let end: Option<u32> = if !own.is_empty() && styles.box_of(boxes.get(it.holder).style).overflow_y == .Clip { .Some(own[own.len() - 1].column) } else { .None }
     if y.add(height).raw <= size.raw || is_never_cut(input, row) || end is .Some(e) && first >= e { slices.push(Slice { column: 0, result: done.result, at: nt.base.Point { x, y } }) } else {
-        cut_positioned(mut w, input, it.box, done, nt.base.Point { x, y }, size, mut slices)
+        let _ = cut_positioned(mut w, input, it.box, done, nt.base.Point { x, y }, size, mut slices)
         if end is .Some(e) { slices.retain({ (c: Slice) -> bool => first + c.column <= e }) }
     }
     let held: u32 = 0
@@ -309,10 +309,11 @@ priv fn place_in_field(
     s.fields[field].column = .None
 }
 
-/// Lays a box out again where it is in its column, `at` from the top of that, and cuts it.
+/// Lays a box out again where it is in its column, `at` from the top of that, and cuts it. Returns how much higher the
+/// columns must at least be for another way to cut it.
 priv fn cut_positioned(
     mut w: Work, input: Input, box: BoxId, done: Settled, at: nt.base.Point, size: nt.base.Lu, mut out: Vec<Slice>
-) needs { nt.text.Shaper } {
+) -> Option<nt.base.Lu> needs { nt.text.Shaper } {
     let outer = std.mem.replace(mut w.strip, Strip.new())
     let result = ResultId.none()
     while result.is_none() {
@@ -330,7 +331,106 @@ priv fn cut_positioned(
     w.strip.homes.sort_by(|a, b| a.result.raw.cmp(b.result.raw))
     slice(mut w, input, Placed { result, at }, zero(), mut out)
     out.sort_by(|a, b| a.column.cmp(b.column))
+    let missing: Option<nt.base.Lu> = .None
+    for c in w.strip.cuts { missing = least_shortage(missing, c.shortage) }
     w.strip = move outer
+    missing
+}
+
+/// What positioned boxes say about columns of some height.
+struct LateDemand {
+    columns: u32
+    missing: Option<nt.base.Lu>
+    /// One that isn't cut doesn't fit.
+    is_bad: bool
+    /// Where the lowest one ends in the strip.
+    end: nt.base.Lu
+    /// The tallest thing in them that can't be cut, if the height isn't known yet.
+    least: nt.base.Lu
+    /// How high the runs between forced breaks are, if the height isn't known yet.
+    runs: Vec<nt.base.Lu>
+}
+
+/// Which columns the positioned boxes in a strip need, if their containing block lies in it too. They are laid out only
+/// for this and placed when all is done. LayoutCandidates in Blink's first pass, where no `height` is known, then
+/// HandleFragmentation with ColumnBalancingInfo.
+fn demand_of_positioned(mut w: Work, input: Input, strip: ResultId, height: Option<nt.base.Lu>) -> LateDemand needs { nt.text.Shaper } {
+    let out = LateDemand { columns: 0, missing: .None, is_bad: false, end: zero(), least: zero(), runs: w.strip.runs.clone() }
+    let owners: Vec<Owner> = []
+    ask_positioned(mut w, input, strip, nt.base.Point { x: zero(), y: zero() }, height, true, mut owners, mut out)
+    out
+}
+
+priv fn ask_positioned(
+    mut w: Work, input: Input, r: ResultId, at: nt.base.Point, height: Option<nt.base.Lu>, is_strip: bool, mut owners: Vec<Owner>, mut out: LateDemand
+) needs { nt.text.Shaper } {
+    let item = w.item(r)
+    let owns = false
+    // The strip has the box with the columns as its own, which isn't in them.
+    if !item.box.is_none() && !is_strip {
+        let row = input.boxes.get(item.box)
+        if !row.has(POSITIONED_BELOW) || is_never_cut(input, row) || has_columns(input.styles, row) { return }
+        owns = row.kind != .Inline && row.has(HOLDS_ABSOLUTE | HOLDS_FIXED)
+    }
+    if owns { owners.push(Owner { box: item.box, result: r, at, size: item.size, first: 0, last: 0, spots: 0, late: 0, base: .None, field: 0 }) }
+    for k in item.first_child..item.first_child + item.child_count {
+        let placed = w.child(k)
+        // Columns don't care where `position: relative` moves something.
+        let moved = w.strip.move_of(placed.result)
+        let there = nt.base.Point { x: at.x.add(placed.at.x).sub(moved.x), y: at.y.add(placed.at.y).sub(moved.y) }
+        if w.item(placed.result).waiting is .Some(edges) { ask_one(mut w, input, w.item(placed.result).box, there, edges, height, owners, mut out) } else {
+            ask_positioned(mut w, input, placed.result, there, height, false, mut owners, mut out)
+        }
+    }
+    if owns { owners.truncate(owners.len() - 1) }
+}
+
+priv fn ask_one(
+    mut w: Work, input: Input, box: BoxId, at: nt.base.Point, edges: StaticEdges, height: Option<nt.base.Lu>, owners: Vec<Owner>, mut out: LateDemand
+) needs { nt.text.Shaper } {
+    let holder = owner_box(input, box)
+    let .Some(i) = owners.find_index({ o => o.box == holder }) else { return }
+    let o = owners[i]
+    let row = input.boxes.get(box)
+    let c = containing_box(input, o, input.styles.box_of(row.style).position == .Fixed)
+    let outer = std.mem.replace(mut w.strip, Strip.new())
+    let done = layout_positioned(mut w, input, box, c, nt.base.Point { x: at.x.sub(o.at.x).sub(c.rect.x), y: at.y.sub(o.at.y).sub(c.rect.y) }, edges, Pull.plain(input.styles, row.style))
+    w.strip = move outer
+    let top = at_least_zero(o.at.y.add(c.rect.y).add(done.at.y))
+    let tall = height_with_rest(w, input, done.result)
+    let .Some(height) = height else {
+        let start = zero()
+        let run: u64 = 0
+        while run + 1 < out.runs.len() && top.raw >= start.add(out.runs[run]).raw {
+            start = start.add(out.runs[run])
+            run += 1
+        }
+        if run < out.runs.len() { out.runs[run] = out.runs[run].max(top.add(tall).sub(start)) }
+        out.end = out.end.max(top.add(tall))
+        out.least = out.least.max(if is_never_cut(input, row) { tall } else { tallest_in(mut w, input, box, done, top) })
+        return
+    }
+    let first = column_over(top, height)
+    let y = top.sub(multiple(height, first))
+    let bottom = y.add(tall)
+    let last = first
+    let is_clipped = input.styles.box_of(input.boxes.get(holder).style).overflow_y == .Clip && column_over(o.at.y.add(o.size.h).sub(nt.base.Lu { raw: 1 }), height) <= first
+    if bottom.raw > height.raw {
+        if is_clipped || is_never_cut(input, row) {
+            out.is_bad = true
+            out.missing = least_shortage(out.missing, .Some(bottom.sub(height)))
+        } else {
+            let slices: Vec<Slice> = []
+            out.missing = least_shortage(out.missing, cut_positioned(mut w, input, box, done, nt.base.Point { x: zero(), y }, height, mut slices))
+            for s in slices { last = std.num.max(last, first + s.column) }
+            // What is left for the last column would have fitted into the one before.
+            let before = multiple(height, last - first)
+            if last > first { out.missing = least_shortage(out.missing, .Some(bottom.sub(before).min(height))) }
+            w.columns_made += (last - first).to_u64()
+        }
+    }
+    out.columns = std.num.max(out.columns, last + 1)
+    out.end = out.end.max(top.add(tall))
 }
 
 fn point_after(at: nt.base.Point, by: nt.base.Point) -> nt.base.Point { nt.base.Point { x: at.x.add(by.x), y: at.y.add(by.y) } }
@@ -349,4 +449,15 @@ fn Walk.home_of(s: Walk, field: u64, column: u32) -> u32 {
     if column.to_u64() <= last { return f.homes[column.to_u64()] }
     let c = f.columns[last]
     if c.count == 0 { f.homes[last] } else { f.homes[last] + (c.index + column - last.to_u32()) / c.count }
+}
+
+/// The height of the tallest thing in a positioned box that can't be cut.
+priv fn tallest_in(mut w: Work, input: Input, box: BoxId, done: Settled, top: nt.base.Lu) -> nt.base.Lu needs { nt.text.Shaper } {
+    if is_cut_by_blink(input, input.boxes.get(box)) { return zero() }
+    let outer = std.mem.replace(mut w.strip, Strip.new())
+    w.strip.begin(.None)
+    let _ = layout_at(mut w, input, box, done.space, top)
+    let out = w.strip.tallest
+    w.strip = move outer
+    out
 }
