@@ -69,8 +69,7 @@ typedef struct job {
   uint64_t key;
   uint32_t status, flags;
   int answered, paused, held;
-  /* Whether curl unpacks the body, and whether its socket has yet to be told to wait. */
-  int packed, is_eager;
+  int is_eager; /* Whether its socket has yet to be told to wait. */
   /* Once nobody wants the answer any more: how much of it came since, and until when more may come. */
   size_t drained;
   int64_t drain_until;

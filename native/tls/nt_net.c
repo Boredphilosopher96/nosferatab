@@ -191,9 +191,8 @@ static size_t on_body(char *data, size_t size, size_t n, void *user) {
     /* A held one must not keep the others waiting. */
     if (!j->held) net->full = 1;
     j->paused = 1;
-    if (!j->packed) return CURL_WRITEFUNC_PAUSE;
-    /* Curl forgets what it has unpacked and couldn't hand over when the connection ends meanwhile, and calls that a
-     * success. So all of a packed piece is taken, and only the socket waits, from the end of curl's turn. */
+    /* Curl loses a piece that it is told to keep when the connection ends meanwhile, and calls that a success. So
+     * the piece is taken, and only the socket waits, from the end of curl's turn. */
     j->is_eager = net->has_eager = 1;
   }
   nt_deliver(j, (const uint8_t *)data, size * n, UINT64_MAX);
@@ -245,7 +244,6 @@ void nt_header_line(job *j, const char *line, size_t len) {
   if (len >= 5 && !memcmp(line, "HTTP/", 5)) {
     const char *p = memchr(line, ' ', len);
     j->head.len = j->reason.len = 0;
-    j->packed = 0;
     j->head_bytes = whole;
     j->status = 0;
     for (p = p ? p + 1 : line + len; p < line + len && *p >= '0' && *p <= '9' && j->status < 1000; p++) j->status = j->status * 10 + (uint32_t)(*p - '0');
@@ -258,7 +256,6 @@ void nt_header_line(job *j, const char *line, size_t len) {
     const char *end = line + len, *value = colon + 1;
     while (value < end && (*value == ' ' || *value == '\t')) value++;
     while (end > value && (end[-1] == ' ' || end[-1] == '\t')) end--;
-    if (colon - line == 16 && !strncasecmp(line, "Content-Encoding", 16)) j->packed = 1;
     push_latin1(&j->head, line, (size_t)(colon - line));
     nt_push(&j->head, "", 1);
     push_latin1(&j->head, value, (size_t)(end - value));
@@ -624,7 +621,7 @@ void nt_begin_curl(job *j) {
   if (!ok || curl.multi_add_handle(all->multi, c) != CURLM_OK) finish(j, CURLE_FAILED_INIT);
 }
 
-/* Lets the sockets of packed answers wait that came faster than they are read. */
+/* Lets the sockets of answers wait that came faster than they are read. */
 static void slow_down(nt_net *net) {
   net->has_eager = 0;
   for (job *j = net->running; j; j = j->next) {

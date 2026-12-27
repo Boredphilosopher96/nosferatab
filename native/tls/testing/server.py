@@ -5,7 +5,7 @@ import gzip, http.server, json, os, shutil, socket, ssl, subprocess, tempfile, t
 
 BIG = 20 << 20
 # Some 30 kB that become 32 MB, so all of it is there before the reader has taken much.
-PACKED = gzip.compress(b"0123456789abcdef" * (2 << 20))
+PILE = gzip.compress(b"0123456789abcdef" * (2 << 20))
 # 15 MB in one read of the socket. Its answer ends with the connection.
 TINY = gzip.compress(bytes(15 << 20))
 
@@ -56,7 +56,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif path == "/gzip": self.answer(gzip.compress(b"x" * 10000), headers=[("Content-Encoding", "gzip")])
         elif path == "/deflate": self.answer(zlib.compress(b"x" * 10000), headers=[("Content-Encoding", "deflate")])
         elif path == "/bare": self.answer(bare_deflate(b"x" * 10000), headers=[("Content-Encoding", "deflate")])
-        elif path == "/packed": self.answer(PACKED, headers=[("Content-Encoding", "gzip")])
+        elif path == "/packed": self.answer(PILE, headers=[("Content-Encoding", "gzip")])
         elif path == "/tiny": self.connection.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Encoding: gzip\r\n\r\n" + TINY); self.close_connection = True
         elif path == "/unasked": self.answer(b"packed?", headers=[("Content-Encoding", "made-up")])
         elif path == "/big": self.answer(b"0123456789abcdef" * (BIG // 16))
