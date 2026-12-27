@@ -1805,7 +1805,40 @@ std::vector<Pane> panes_of(const uint8_t *list, size_t words) {
   return panes;
 }
 
+// What is captured of the page for a view transition is drawn once, as sharp as the page. The nearest pixels of that go
+// where the matrix says, as SoftwareRenderer::DrawRenderPassQuad does it. Only what the canvas shows is drawn at all.
+void draw_captured(SkCanvas &canvas, const uint8_t *p, const uint8_t *list, size_t words) {
+  float scale = number(p, 12);
+  SkMatrix to = SkMatrix::Concat(canvas.getTotalMatrix(), matrix3_at(p));
+  to.preScale(1 / scale, 1 / scale);
+  std::optional<SkMatrix> back = to.invert();
+  SkRect all = ink_of_list(list, words);
+  SkMatrix sharp = SkMatrix::Scale(scale, scale);
+  if (!back || !all.isFinite()) return;
+  SkRect seen = back->mapRect(SkRect::Make(canvas.getDeviceClipBounds())), ink = sharp.mapRect(all);
+  if (!seen.isFinite() || !seen.intersect(ink)) return;
+  SkIRect area = seen.roundOut();
+  SkBitmap px;
+  if (area.width() > 1 << 14 || area.height() > 1 << 14 || !px.tryAllocPixels(canvas.imageInfo().makeWH(area.width(), area.height()).makeAlphaType(kPremul_SkAlphaType))) return;
+  px.eraseColor(SK_ColorTRANSPARENT);
+  sharp.postTranslate(-area.x(), -area.y());
+  if (!draw_part(list, words, px.pixmap(), 0, 0, sharp, nullptr)) return;
+  px.setImmutable();
+  SkAutoCanvasRestore restore(&canvas, true);
+  canvas.setMatrix(to);
+  SkPaint paint;
+  paint.setAntiAlias(true);
+  paint.setAlphaf(std::min(number(p, 11), 1.f));
+  canvas.drawImage(px.asImage(), area.x(), area.y(), SkSamplingOptions(SkFilterMode::kNearest), &paint);
+}
+
 void draw_plane_at(SkCanvas &canvas, const uint8_t *p, size_t n, const uint8_t *list, size_t words) {
+  if (word(p, 13) & 16) {
+    planes_around++;
+    draw_captured(canvas, p, list, words);
+    planes_around--;
+    return;
+  }
   SkMatrix page = canvas.getTotalMatrix();
   page.postTranslate(SkIntToScalar(drawing_corner.x()), SkIntToScalar(drawing_corner.y()));
   SkRect drawn, all = ink_of_list(list, words, &drawn);
