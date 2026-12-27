@@ -137,6 +137,19 @@ NT_API void nt_sk_canvas_ink(const uint8_t *list, size_t len, float *out, size_t
  * `cap`, only the start was written. 0 is a failure. */
 NT_API size_t nt_sk_png(const uint8_t *pixels, size_t len, uint32_t width, uint32_t height, uint32_t stride, int32_t level, uint8_t *out, size_t cap);
 
+/* PDF files. `title` is UTF-8. With `parts`, which are in px of the page's lists, text lies in elements that readers
+ * know: `kind` is 1 to 6 for a heading of that level and 7 for a paragraph. With `outline`, headings are listed as chapters.
+ * Lists that take longer than `limit_ms` in all end the file. 0 is a failure. */
+typedef struct { float x, y, w, h; uint32_t kind; } nt_sk_part;
+NT_API uint32_t nt_sk_pdf_open(const uint8_t *title, size_t len, const nt_sk_part *parts, size_t count, uint32_t outline, uint32_t limit_ms);
+/* Begins a page of this size in points. */
+NT_API int32_t nt_sk_pdf_page(uint32_t pdf, float w, float h);
+/* Draws the part of a list inside of `from` on the page, with its corner at `x`, `y` and `scale` points for a px. */
+NT_API int32_t nt_sk_pdf_draw(uint32_t pdf, const uint8_t *list, size_t len, const nt_sk_rect *from, float x, float y, float scale);
+/* Ends the file and returns its size, or 0. Then `read` copies it and forgets it. */
+NT_API size_t nt_sk_pdf_end(uint32_t pdf);
+NT_API void nt_sk_pdf_read(uint32_t pdf, uint8_t *out, size_t cap);
+
 /* zlib. `format` is 0 gzip, 1 zlib or 2 neither. All state is in `room`, which may not move, and which nobody
  * has to close. 256 kB and some are needed to compress, and 64 kB to decompress. 0 is a failure. */
 NT_API int32_t nt_sk_zip_open(uint8_t *room, size_t len, uint32_t format, uint32_t opens);

@@ -156,6 +156,14 @@ void nt_inspector_world(nt_v8_rt *rt, World *w, bool open) {
   std::string aux = std::string("{\"isDefault\":") + (w->main ? "true" : "false") + ",\"type\":\"" + (w->main ? "default" : "isolated") + "\"" + (w->group->frame ? ",\"frame\":" + std::to_string(w->group->frame) : "") + "}";
   v8_inspector__V8Inspector__contextCreated(i->inspector, c, number(root_of(*w->group)), view(w->name.data(), w->name.size()), view(aux.data(), aux.size()));
 }
+// V8 keeps what a group logged for sessions to come. Another page can get the number of one that is gone, and
+// must not find its words.
+void nt_inspector_forget(nt_v8_rt *rt, uint32_t group) {
+  if (!rt->inspector || rt->groups.count(group)) return;
+  for (auto &[id, s] : rt->inspector->sessions)
+    if (s->group == group) return;
+  rt->inspector->inspector->resetContextGroup(number(group));
+}
 bool nt_inspected(const nt_v8_rt *rt, uint32_t group) {
   if (!rt->inspector) return false;
   auto g = rt->groups.find(group);
@@ -223,8 +231,10 @@ void nt_v8_inspect_close(nt_v8_rt *rt, uint32_t id) {
   auto s = rt->inspector->sessions.find(id);
   if (s == rt->inspector->sessions.end()) return;
   Enter e(rt);
+  uint32_t group = s->second->group;
   v8_inspector__V8InspectorSession__DELETE(s->second->session);
   rt->inspector->sessions.erase(s);
+  nt_inspector_forget(rt, group);
 }
 int32_t nt_v8_take_inspected(nt_v8_rt *rt, uint32_t id, nt_v8_text *o) {
   *o = {nullptr, 0};

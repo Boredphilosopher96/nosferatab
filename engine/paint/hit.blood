@@ -36,7 +36,7 @@ priv fn outside(doc: nt.dom.Doc, tree: nt.layout.Tree, modal: nt.base.NodeId) ->
     if modal.is_none() { return out }
     for f in tree.fragments {
         let up = f.parent.raw.to_u64()
-        out.push(if !f.node.is_none() { !doc.is_within_host(f.node, modal) } else { up >= out.len() || out[up] })
+        out.push(if !f.node.is_none() { !doc.is_shown_in(f.node, modal) } else { up >= out.len() || out[up] })
     }
     out
 }
@@ -71,6 +71,8 @@ pub struct Hit {
     /// The point from the corner of the fragment's border box, without the transforms around it.
     pub x: f64
     pub y: f64
+    /// It lets clicks through, but as an `svg` it can hold shapes that don't. The search went on behind it.
+    pub through: bool = false
 }
 
 /// The innermost node drawn at a point of the page, in device px: an element, or the text node under
@@ -83,15 +85,15 @@ pub fn HitMap.at(m: HitMap, styles: nt.style.Styles, tree: nt.layout.Tree, at: n
 /// The fragment of that node which the point is on.
 pub fn HitMap.fragment_at(m: HitMap, styles: nt.style.Styles, tree: nt.layout.Tree, at: nt.base.Point) -> Option<nt.base.FragmentId> {
     let found = m.run(styles, tree, at, false)
-    if found.is_empty() { return .None }
-    let i = found[0].fragment.to_u64()
+    if found.is_empty() || found[found.len() - 1].through { return .None }
+    let i = found[found.len() - 1].fragment.to_u64()
     while tree.fragments[i].node.is_none() { i = tree.fragments[i].parent.raw.to_u64() }
     .Some(nt.base.FragmentId { raw: i.to_u32() })
 }
 
 /// Everything at a point, front to back. A node can be in it more than once.
 pub fn HitMap.all_at(m: HitMap, styles: nt.style.Styles, tree: nt.layout.Tree, at: nt.base.Point) -> Vec<nt.base.NodeId> {
-    [h.node for h in m.run(styles, tree, at, true)]
+    [h.node for h in m.run(styles, tree, at, true) if !h.through]
 }
 
 /// The same with where the point is in each. Stops at the first unless `all` is set.
@@ -316,11 +318,20 @@ priv fn can_be_hit(styles: nt.style.Styles, id: nt.base.StyleId, over: bool) -> 
     true
 }
 
+/// Whether something in an element that can't be hit itself may say otherwise. Being inert reaches all of it.
+priv fn can_be_inside(styles: nt.style.Styles, id: nt.base.StyleId) -> bool {
+    !(styles.rare_inherited_of(id).get(nt.css.prop.INTERACTIVITY) is .Some(v) && v.is_kw(nt.css.kw.INERT))
+}
+
 /// Records the node of fragment `i`, or the nearest around it for a box that no element owns.
 /// Answers whether the search is over.
 priv fn found(mut probe: Probe, tree: nt.layout.Tree, i: u64, box: nt.base.Rect) -> bool {
-    let at = i
-    while at != 0 && tree.fragments[at].node.is_none() { at = tree.fragments[at].parent.raw.to_u64() }
+    let at = if tree.fragments[i].kind == .Line { tree.fragments[i].parent.raw.to_u64() } else { i }
+    if tree.fragments[at].node.is_none() {
+        while at != 0 && tree.fragments[at].node.is_none() { at = tree.fragments[at].parent.raw.to_u64() }
+        // In a list only what is made for a pseudo-element counts for that. LayoutObject::NodeForHitTest.
+        if probe.all && probe.over.is_none() && tree.fragments[at].pseudo == .None { return false }
+    }
     if at == 0 { return false }
     let (x, y) = probe.spot
     probe.out.push(Hit { node: tree.fragments[at].node, fragment: i.to_u32(), x: x - box.x.to_f64(), y: y - box.y.to_f64() })
@@ -409,7 +420,7 @@ priv fn hit_scene(mut probe: Probe, styles: nt.style.Styles, tree: nt.layout.Tre
         if plane.part is .Whole | .Around { over = hit_layer(mut probe, styles, tree, p, at, depth + 1) }
         else {
             over = plane.part != .Back && hit_inside(mut probe, styles, tree, p, i, depth)
-            if !over && plane.part != .Front { over = in_clip(p, p.places[i].clip, probe) && hit_own(mut probe, styles, tree, p, i) }
+            if !over && plane.part != .Front { over = hit_back(mut probe, styles, tree, p, i) }
         }
         probe.at = around
         probe.spot = spot
@@ -452,7 +463,7 @@ priv fn hit_in_layer(mut probe: Probe, styles: nt.style.Styles, tree: nt.layout.
         k -= 1
         if hit_layer(mut probe, styles, tree, p, p.order[k].to_u64(), depth + 1) { return true }
     }
-    own && in_clip(p, p.places[i].clip, probe) && hit_own(mut probe, styles, tree, p, i)
+    own && hit_back(mut probe, styles, tree, p, i)
 }
 
 /// All phases of what is in fragment `i`, without the box itself.
@@ -485,7 +496,7 @@ priv fn hit_below(
             .Line => {
                 if phase == .Backgrounds { continue }
                 if hit_below(mut probe, styles, tree, p, c, phase, depth + 1) { return true }
-                if phase == .Foreground && !on_float(probe, styles, tree, p, c) && hit_own(mut probe, styles, tree, p, c) { return true }
+                if phase == .Foreground && !waits_behind(probe, tree, p, i, c) && !on_float(probe, styles, tree, p, c) && hit_own(mut probe, styles, tree, p, c) { return true }
             }
             .Inline => {
                 if hit_below(mut probe, styles, tree, p, c, phase, depth + 1) { return true }
@@ -506,6 +517,31 @@ priv fn hit_below(
         }
     }
     false
+}
+
+/// Whether line `c` of box `i` is below the layers with a negative z-index, as the background of the box is. Not one that
+/// draws something itself. ShouldDeferLineBoxHitToBackground.
+priv fn waits_behind(probe: Probe, tree: nt.layout.Tree, p: Plan, i: u64, c: u64) -> bool {
+    has_below(p, i) && probe.over.is_none() && tree.first_line_of(c).is_none()
+}
+
+/// Whether a box is a stacking context with something that has a negative z-index.
+priv fn has_below(p: Plan, i: u64) -> bool {
+    let row = p.places[i].layer.to_u64()
+    if row == 0 || p.layers[row].fragment.to_u64() != i || !p.layers[row].stacks { return false }
+    let first = p.lists[row]
+    first < p.lists[row + 1] && p.layers[p.order[first.to_u64()].to_u64()].z < 0
+}
+
+/// The box of a layer itself, after all that is in it.
+priv fn hit_back(mut probe: Probe, styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, i: u64) -> bool {
+    if has_below(p, i) && probe.over.is_none() && in_clip(p, p.places[i].inner, probe) {
+        let first = tree.fragments[i].first_child.to_u64()
+        for c in first..first + tree.fragments[i].child_count.to_u64() {
+            if tree.fragments[c].kind == .Line && waits_behind(probe, tree, p, i, c) && !on_float(probe, styles, tree, p, c) && hit_own(mut probe, styles, tree, p, c) { return true }
+        }
+    }
+    in_clip(p, p.places[i].clip, probe) && hit_own(mut probe, styles, tree, p, i)
 }
 
 /// A line covers the floats that are anchored in it, but they are tested after it.
@@ -536,11 +572,16 @@ priv fn hit_own(mut probe: Probe, styles: nt.style.Styles, tree: nt.layout.Tree,
     }
     let contour = if kind is .Text | .Line { Option<BorderShape>.None } else { contour_at(styles, tree, p.places[i], i) }
     if contour is .Some(c) { if !c.is_hit(probe) { return false } } else if !meets(probe, r) { return false }
-    if shown == 0 || !can_be_hit(styles, id, false) || !probe.inert.is_empty() && probe.inert[shown] { return false }
+    if shown == 0 || !probe.inert.is_empty() && probe.inert[shown] { return false }
+    let through = !can_be_hit(styles, id, false)
+    if through && (kind != .Image || !can_be_inside(styles, id)) { return false }
     if kind != .Text && styles.style(id).border != 0 {
         let box = rect_at(p.places[shown], tree.fragments[shown].rect)
         let shape = border_box(styles, id, box, tree.fragments[shown].edges).outer
         if shape.is_rounded() && !meets_rrect(probe, shape) { return false }
     }
-    found(mut probe, tree, i, r)
+    let is_over = found(mut probe, tree, i, r)
+    if !through { return is_over }
+    if probe.out.len() > 0 { probe.out[probe.out.len() - 1].through = true }
+    false
 }

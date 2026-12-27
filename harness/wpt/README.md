@@ -39,4 +39,8 @@ more times, and exits with 1 when one still falls short. After a change that mak
 node bin/wpt.mjs run --browser ../../out/nosferatab css/css-grid && node bin/wpt.mjs expect
 ```
 
+CI does `check --every 3` for each pull request: a third of the files, always the same ones, spread over all folders. That takes
+three minutes on four cores, and all of them take nine. Tests that need a second or more aren't listed. On a new machine,
+`./prepare.sh` downloads the tests and adds their host names.
+
 `expect` only raises numbers. Lowering one by hand needs a reason in the pull request.

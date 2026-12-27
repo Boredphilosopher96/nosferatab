@@ -68,7 +68,7 @@ which is the worst property a testing tool can have. C keeps B's design and make
 | Milestone 1 | Static pages with block and inline layout: every box exact, plain fills exact, text exact or with a small, recorded tolerance |
 | Wave 2 done | Typical app pages: flex, grid, positioning, web fonts, images, forms, gradients, shadows, transforms |
 | Wave 3 done | Most of what component libraries use: tables, SVG icons, transitions, shadow DOM, canvas 2D |
-| Not planned | WebGL, WebGPU, video playback, PDF, printing. The ledger reports them |
+| Not planned | WebGL, WebGPU, video playback. PDF files (`page.pdf`) work, `window.print` does nothing. The ledger reports them |
 
 We give no dates, since we haven't measured our own pace yet. The share of harness fixtures that pass is the
 progress figure to trust. Two risks stand out:
@@ -218,7 +218,7 @@ Sharing must not change a test's result. Each way to misbehave has its own answe
 | A page | What happens | Neighbors in the lane |
 |---|---|---|
 | Trips a failed check in our Blood code | The command answers `crashed` with the trap. The context is closed | Go on |
-| Loops forever | A watchdog stops the script after 15 s of real time without a pause, or after `--script-limit`. The page goes on with its next task, and the agent reads which line it was | Wait. The wait does not count against their timeouts or their virtual time, and their replies report it as `stalled_ms` |
+| Loops forever | In `mcp` a watchdog stops the script after 15 s of real time without a pause, or after `--script-limit`. Under Playwright and `serve` it runs on, as in Chromium, until its page is closed. The page goes on with its next task, and the agent reads which line it was | Wait. The wait does not count against their timeouts or their virtual time, and their replies report it as `stalled_ms` |
 | Fills the JavaScript heap | V8 warns near the limit. We raise the limit once, stop the running script and close its context | Go on, unless the memory isn't given back. Then the lane ends |
 | Opens a dialog | Its script waits for the driver, or not at all when none listens | Wait, as above |
 | Stops at a breakpoint | Its lane waits, as Chromium's does | Wait, as above |
@@ -600,6 +600,9 @@ list dependencies.
 The front ends `nt.cdp` and `nt.mcp` only translate: bytes in, commands out, replies in, bytes out.
 They can't name `nt.driver`; `app` connects the two. `Browser.submit` never
 waits, and `Browser.turn` does one piece of work, so a page that is loading holds up no other.
+A command goes behind the tasks that its page has ready when it arrives (`nt.script.line_up`), and input before
+them, as in Chromium. Tests rely on it without knowing: what they ask one after the other sees a busy page some
+tasks later each time.
 
 `native/*` implements the services `Js`, `Raster`, `Shaper` and `Fetcher`, and only `app` and `program` connect
 the two. So every engine package builds and tests on Linux with pure Blood layers, such as
@@ -691,6 +694,7 @@ flowchart LR
   script first meets the interface, because running it for every page added 0.6 ms to each.
 - An `OffscreenCanvas` is a row of `Objects` that owns a canvas element which no script sees, so both
   kinds of canvas share all code. After `transferControlToOffscreen` it owns the element on the page.
+  Its clips have hard edges, though (`Context.hard_clips`), as in Blink.
 - An `ImageBitmap` owns a bitmap number. Bitmaps are Skia's and belong to no thread, so a message to a
   worker carries the number. V8 is told how many bytes hang on wrappers (`Js.weigh`), or a script that
   drops big bitmaps would never make it collect.
@@ -708,6 +712,19 @@ in a canvas through its SVG effects, which round otherwise. So both read the sam
 
 Not there yet, and in the ledger when a page uses them: `url()` in `filter`, WebGL, WebP output, and font
 properties other than spacing and `fontVariantCaps`.
+
+### Documents that arrive slowly
+
+**A server renders a page in steps and sends each as it is ready. When do its scripts run?** As in Chromium,
+as soon as they are here. A navigation asks for its answer in pieces (`Ask.stream`), and the session gives them
+when it is certain that they are HTML and no driver may replace them.
+
+- `nt.page.arrived` sorts what came so far. When all of it is here, which is the usual case, nothing differs
+  from a document that came whole.
+- Otherwise the page begins with the parser left open (`Page.expect_rest`). It takes the rest from the network
+  by itself, between tasks, so timers and frames run in the gaps.
+- A script that writes in such a gap starts a new document, and one that calls `stop()` ends the old one.
+- If the connection breaks, the document stays "loading" for ever (`Progress.Cut`), as it does in Chromium.
 
 ### Markup from scripts
 

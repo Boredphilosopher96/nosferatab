@@ -370,6 +370,30 @@ class Table {
   bool gave_up() const { return reads_ > 4000000; }
   unsigned u16(size_t at) const { reads_++; return at + 2 <= size_ ? unsigned(data_[at] << 8 | data_[at + 1]) : 0; }
   size_t u32(size_t at) const { return size_t(u16(at)) << 16 | u16(at + 2); }
+  /* The value of the glyph in one of Apple's lookup tables, or -1. */
+  int value_of(size_t at, unsigned glyph) const {
+    unsigned format = u16(at);
+    if (format == 0) return int(u16(at + 2 + 2 * size_t(glyph)));
+    if (format == 8) {
+      unsigned first = u16(at + 2);
+      return glyph >= first && glyph - first < u16(at + 4) ? int(u16(at + 6 + 2 * size_t(glyph - first))) : -1;
+    }
+    if (format != 2 && format != 4 && format != 6) return -1;
+    size_t width = u16(at + 2), rows = at + 12;
+    int lo = 0, hi = int(u16(at + 4)) - 1;
+    /* The last row can be a mark for the end. */
+    size_t end = rows + size_t(std::max(hi, 0)) * width;
+    if (u16(end) == 0xffff && (format == 6 || u16(end + 2) == 0xffff)) hi--;
+    while (lo <= hi) {
+      int mid = (lo + hi) / 2;
+      size_t row = rows + size_t(mid) * width;
+      unsigned last = u16(row), first = format == 6 ? last : u16(row + 2);
+      if (glyph < first) hi = mid - 1;
+      else if (glyph > last) lo = mid + 1;
+      else return int(format == 6 ? u16(row + 2) : format == 2 ? u16(row + 4) : u16(at + u16(row + 4) + 2 * size_t(glyph - first)));
+    }
+    return -1;
+  }
   /* Where the glyph is in a coverage table, or -1. */
   int coverage(size_t at, unsigned glyph) const {
     unsigned format = u16(at), n = u16(at + 2);
@@ -411,7 +435,19 @@ class Table {
 bool kerns_in_pairs(hb_face_t *face) {
   Table t(face, HB_TAG('k', 'e', 'r', 'n'));
   if (!t.size()) return true;
-  if (t.u16(0) != 0) return false; /* Apple's, which can have state machines */
+  if (t.u16(0) == 1) {
+    /* Apple's, which can have state machines. */
+    size_t at = 8;
+    for (size_t i = 0, n = t.u32(4); i < n && at < t.size(); i++) {
+      unsigned coverage = t.u16(at + 4), format = coverage & 0xff;
+      if (format == 1 || (coverage & 0x4000)) return false;
+      size_t length = t.u32(at);
+      if (length < 8) return i + 1 == n;
+      at += length;
+    }
+    return true;
+  }
+  if (t.u16(0) != 0) return false;
   size_t at = 4;
   for (unsigned i = 0, n = t.u16(2); i < n && at < t.size(); i++) {
     unsigned coverage = t.u16(at + 4), format = coverage >> 8;
@@ -421,6 +457,136 @@ bool kerns_in_pairs(hb_face_t *face) {
     at += length;
   }
   return true;
+}
+
+/* What the letters of `nt_hb_pairwise` can do, by letter and by pair. */
+struct Letters {
+  const std::vector<unsigned> &glyphs;
+  uint8_t *alone, *pairs;
+  void mark(size_t i, size_t j) {
+    size_t bit = i * glyphs.size() + j;
+    pairs[bit / 8] |= uint8_t(1 << (bit % 8));
+  }
+};
+
+/* Looks for all that one of Apple's state machines can do to text of these letters. HarfBuzz runs it from one
+   end of a text to the other. Marks each letter and each pair at which something happens, and each pair after
+   which the machine isn't in the state that it would be in after the second letter alone. In a text without
+   any of them, what happens at a letter follows from it and the one before. `acts` tells whether an entry
+   does something. */
+template <class F>
+bool run_machine(const Table &t, size_t at, size_t entry_size, bool backwards, Letters &letters, F acts) {
+  const size_t classes = t.u32(at), names = at + t.u32(at + 4), states = at + t.u32(at + 8), entries = at + t.u32(at + 12);
+  if (classes < 4) return false;
+  constexpr unsigned kDontAdvance = 0x4000;
+  struct Step { size_t state; bool acts; };
+  auto entry = [&](size_t state, size_t kind) { return entries + entry_size * t.u16(states + 2 * (state * classes + kind)); };
+  auto step = [&](size_t state, size_t kind) {
+    bool any = false;
+    for (int i = 0; i < 8; i++) {
+      size_t e = entry(state, kind);
+      any = any || acts(e);
+      state = t.u16(e);
+      if (!(t.u16(e + 2) & kDontAdvance)) return Step{state, any};
+    }
+    return Step{0, true};
+  };
+  /* HarfBuzz leaves out a machine that no letter of a text wakes, which must make no difference. It doesn't
+     count letters without a class of their own. */
+  size_t other = entry(0, 1);
+  if (acts(entry(0, 0)) || acts(other) || t.u16(other) || (t.u16(other + 2) & kDontAdvance)) return false;
+
+  const size_t n = letters.glyphs.size();
+  std::vector<size_t> kinds, kind_of(n);
+  for (size_t i = 0; i < n; i++) {
+    int k = t.value_of(names, letters.glyphs[i]);
+    size_t kind = k < 0 || size_t(k) >= classes ? 1 : size_t(k);
+    size_t row = size_t(std::find(kinds.begin(), kinds.end(), kind) - kinds.begin());
+    if (row == kinds.size()) kinds.push_back(kind);
+    kind_of[i] = row;
+  }
+  const size_t m = kinds.size();
+  std::vector<Step> first(m);
+  std::vector<uint8_t> single(m), pair(m * m);
+  for (size_t i = 0; i < m; i++) {
+    first[i] = step(0, kinds[i]);
+    /* Nothing here looks at the letters from the other end. */
+    if (backwards && (first[i].acts || first[i].state)) return false;
+    single[i] = first[i].acts || acts(entry(first[i].state, 0));
+  }
+  for (size_t i = 0; i < m; i++) {
+    for (size_t j = 0; j < m; j++) {
+      Step s = step(first[i].state, kinds[j]);
+      pair[i * m + j] = s.acts || s.state != first[j].state;
+    }
+  }
+  for (size_t i = 0; i < n; i++) {
+    if (single[kind_of[i]]) letters.alone[i] = 1;
+    for (size_t j = 0; j < n; j++) if (pair[kind_of[i] * m + kind_of[j]]) letters.mark(i, j);
+  }
+  return !t.gave_up();
+}
+
+/* Marks what Apple's `morx` table does to the letters. */
+bool look_at_morx(hb_face_t *face, Letters &letters) {
+  Table t(face, HB_TAG('m', 'o', 'r', 'x'));
+  if (t.size() < 8) return false;
+  size_t chain = 8;
+  for (size_t c = 0, chains = t.u32(4); c < chains && !t.gave_up(); c++) {
+    const size_t length = t.u32(chain + 4), features = t.u32(chain + 8), subtables = t.u32(chain + 12);
+    if (length < 16 || length > t.size() - chain || features > length / 12) return false;
+    size_t wanted = t.u32(chain);
+    /* Some are only for a language. All of them count here. */
+    constexpr unsigned kLanguage = 39;
+    for (size_t i = 0; i < features; i++) if (t.u16(chain + 16 + 12 * i) == kLanguage) wanted |= t.u32(chain + 16 + 12 * i + 4);
+    size_t at = chain + 16 + 12 * features;
+    for (size_t i = 0; i < subtables && !t.gave_up(); i++) {
+      const size_t size = t.u32(at), coverage = t.u32(at + 4), body = at + 12;
+      if (size < 12 || size > t.size() - at) return false;
+      constexpr size_t kVertical = 0x80000000, kBackwards = 0x40000000, kBoth = 0x20000000;
+      if ((t.u32(at + 8) & wanted) && ((coverage & kBoth) || !(coverage & kVertical))) {
+        const bool backwards = coverage & kBackwards;
+        bool known = false;
+        switch (coverage & 0xff) {
+          case 0: known = run_machine(t, body, 4, backwards, letters, [&](size_t e) { return (t.u16(e + 2) & 0xf) != 0; }); break;
+          case 1: known = run_machine(t, body, 8, backwards, letters, [&](size_t e) { return t.u16(e + 4) != 0xffff || t.u16(e + 6) != 0xffff; }); break;
+          case 2: known = run_machine(t, body, 6, backwards, letters, [&](size_t e) { return (t.u16(e + 2) & 0x2000) != 0; }); break;
+          case 4:
+            for (size_t k = 0; k < letters.glyphs.size(); k++) {
+              int to = t.value_of(body, letters.glyphs[k]);
+              if (to >= 0 && unsigned(to) != letters.glyphs[k]) letters.alone[k] = 1;
+            }
+            known = true;
+            break;
+          case 5: known = run_machine(t, body, 8, backwards, letters, [&](size_t e) { return (t.u16(e + 2) & 0x3ff) != 0; }); break;
+        }
+        if (!known) return false;
+      }
+      at += size;
+    }
+    chain += length;
+  }
+  return !t.gave_up();
+}
+
+/* Marks what Apple's `kerx` table does to the letters, other than to move two of them closer. */
+bool look_at_kerx(hb_face_t *face, Letters &letters) {
+  Table t(face, HB_TAG('k', 'e', 'r', 'x'));
+  if (t.size() < 8) return false;
+  size_t at = 8;
+  for (size_t i = 0, n = t.u32(4); i < n && !t.gave_up(); i++) {
+    const size_t size = t.u32(at), coverage = t.u32(at + 4), body = at + 12, kind = coverage & 0xff;
+    constexpr size_t kVertical = 0x80000000, kAcross = 0x40000000, kBackwards = 0x10000000;
+    if (size < 12 || size > t.size() - at) return false;
+    at += size;
+    if (coverage & kVertical) continue;
+    if (kind == 1 || kind == 4) {
+      if (!run_machine(t, body, 6, coverage & kBackwards, letters, [&](size_t e) { return t.u16(e + 4) != 0xffff; })) return false;
+    } else if (coverage & kAcross) {
+      return false;
+    }
+  }
+  return !t.gave_up();
 }
 
 /* What a contextual lookup can do to text of the given glyphs. */
@@ -597,7 +763,10 @@ int32_t nt_hb_pairwise(const nt_hb_run *run, const uint8_t *lang, size_t lang_le
   f.sized.vs = run->vs;
   hb_font_t *font = f.font.get();
   hb_face_t *face = hb_font_get_face(font);
-  if (hb_aat_layout_has_substitution(face) || hb_aat_layout_has_positioning(face) || !kerns_in_pairs(face)) return 0;
+  if (!kerns_in_pairs(face)) return 0;
+  const bool has_morx = hb_aat_layout_has_substitution(face);
+  /* These two choose nothing in `morx`. */
+  for (size_t i = 0; i < nf && has_morx; i++) if (features[i].tag != HB_TAG('c', 'h', 'w', 's') && features[i].tag != HB_TAG('k', 'e', 'r', 'n')) return 0;
 
   bool known = true, by_word = true;
   std::vector<unsigned> glyphs(n);
@@ -615,6 +784,11 @@ int32_t nt_hb_pairwise(const nt_hb_run *run, const uint8_t *lang, size_t lang_le
     for (; from != to; ++from) alone[from->second] = 1;
   };
 
+  Letters letters{glyphs, alone, pairs};
+  if (has_morx && !look_at_morx(face, letters)) return 0;
+  if (hb_aat_layout_has_positioning(face) && !look_at_kerx(face, letters)) return 0;
+  if (has_morx || hb_aat_layout_has_positioning(face)) by_word = false;
+
   hb_segment_properties_t props = HB_SEGMENT_PROPERTIES_DEFAULT;
   props.direction = HB_DIRECTION_LTR;
   props.script = hb_script_from_iso15924_tag(run->script);
@@ -630,6 +804,7 @@ int32_t nt_hb_pairwise(const nt_hb_run *run, const uint8_t *lang, size_t lang_le
   hb_shape_plan_t *plan = make(face, &props, wanted.data(), unsigned(wanted.size()), coords, ncoords, nullptr);
   for (hb_tag_t tag : {HB_OT_TAG_GSUB, HB_OT_TAG_GPOS}) {
     bool sub = tag == HB_OT_TAG_GSUB;
+    if (sub && has_morx) continue; /* HarfBuzz takes only the one. */
     Table t(face, tag);
     size_t list = t.u16(8);
     Set used;
@@ -686,10 +861,7 @@ int32_t nt_hb_pairwise(const nt_hb_run *run, const uint8_t *lang, size_t lang_le
             if (t.u16(ligature + 2) < 2) { mark_all(glyphs[i]); break; }
             auto [from, to] = at.equal_range(t.u16(ligature + 4));
             if (t.gave_up()) break;
-            for (; from != to; ++from) {
-              size_t bit = i * n + from->second;
-              pairs[bit / 8] |= uint8_t(1 << (bit % 8));
-            }
+            for (; from != to; ++from) letters.mark(i, from->second);
           }
         }
       }
@@ -770,6 +942,16 @@ static uint32_t han_type(float half, float from, float to) {
   return to - from <= half && from >= half / 2 ? 3 : 0;
 }
 
+void nt_hb_baselines(uint32_t font, float size, float out[2]) {
+  static constexpr hb_ot_layout_baseline_tag_t kLines[] = {HB_OT_LAYOUT_BASELINE_TAG_HANGING, HB_OT_LAYOUT_BASELINE_TAG_IDEO_EMBOX_BOTTOM_OR_LEFT};
+  out[0] = out[1] = NAN;
+  if (!font) return;
+  hb_font_t *f = font_of(font, size).font.get();
+  for (int i = 0; i < 2; i++) {
+    hb_position_t at;
+    if (hb_ot_layout_get_baseline(f, kLines[i], HB_DIRECTION_LTR, HB_OT_TAG_DEFAULT_SCRIPT, HB_OT_TAG_DEFAULT_LANGUAGE, &at)) out[i] = float(at) / 65536;
+  }
+}
 uint32_t nt_hb_han_kerning(const nt_hb_run *run, const uint8_t *lang, size_t lang_len) {
   if (!run->font) return 0;
   const bool down = run->upright;

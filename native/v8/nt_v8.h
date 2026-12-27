@@ -67,6 +67,8 @@ typedef struct { nt_v8_rt *rt; uint64_t user; nt_v8_page page; uint32_t world, o
  *
  * TEXT is `at | len << 32`, and the others are doubles. What is left of the last record is 0. */
 #define NT_V8_WAITING 0xffffffffu
+/* A script runs for long, see nt_v8_ask. Answers with one of the numbers there. */
+#define NT_V8_ASK 0xfffffffeu
 enum { NT_V8_VALUE_NONE, NT_V8_VALUE_BOOL, NT_V8_VALUE_NUMBER, NT_V8_VALUE_TEXT };
 /* The operation with which V8 asks for the time of day of the page that runs, in ms since 1970. Without
  * an answer it is the system's. */
@@ -75,6 +77,8 @@ enum { NT_V8_VALUE_NONE, NT_V8_VALUE_BOOL, NT_V8_VALUE_NUMBER, NT_V8_VALUE_TEXT 
  * argument after the function's own is the group of that window. Without one the host throws what
  * strangers get. */
 #define NT_V8_STAND_IN 0x5f54u
+// Answers the address that a module specifier, the second argument, has for the module at the first.
+#define NT_V8_RESOLVE 0x5c05u
 // The name with which a worker's world opens. No page or driver can give it.
 #define NT_V8_WORKER "\x01worker"
 /* The short way for what scripts do most, setting one property of a node's inline style: by its JavaScript name, or by
@@ -84,11 +88,33 @@ enum { NT_V8_VALUE_NONE, NT_V8_VALUE_BOOL, NT_V8_VALUE_NUMBER, NT_V8_VALUE_TEXT 
 #define NT_V8_STYLE_PUT 0x51du
 #define NT_V8_STYLE_SET 0x51eu
 #define NT_V8_STYLE_DONE 2
-/* The operation that the second stands for, and the one that reads `style` of a node. On that object, which the shim
+/* The short way for reading one, by the same two kinds of names and with the same answer. When it is done it has also
+ * called nt_v8_ret_text. `self.pad` tells apart what is read. */
+#define NT_V8_STYLE_READ 0x51bu
+#define NT_V8_STYLE_ASK 0x51cu
+/* In `self.pad` of these and of every other operation on such an object: the computed style of the node, not its inline
+ * one. NT_V8_FRAMED: pages share the runtime, so the size of this one can depend on another. */
+#define NT_V8_COMPUTED 1u
+#define NT_V8_FRAMED 2u
+/* `getComputedStyle`, whose object the shim makes too unless a pseudo-element is asked for. */
+#define NT_V8_COMPUTED_STYLE 0x501u
+#define NT_V8_STYLE_GET 0x506u
+/* In an operation that reads sizes or positions of a node: the same short way for it. It is only done, with an answer
+ * by nt_v8_ret_number or nt_v8_ret_rect, while the layout is up to date. */
+#define NT_V8_SHORT 0x10000000u
+/* getBoundingClientRect, and the last operation of such a kind. offsetParent is none. */
+#define NT_V8_BOUNDING_RECT 0x600u
+#define NT_V8_OFFSET_PARENT 0x606u
+#define NT_V8_LAST_SIZE 0x60eu
+/* x, y, width, height, left, top, right and bottom of a DOMRect, in this order. */
+#define NT_V8_RECT_X 0x610u
+#define NT_V8_RECT_BOTTOM 0x617u
+/* The operation that NT_V8_STYLE_SET stands for, and the one that reads `style` of a node. On that object, which the shim
  * makes, `self` is the node. */
 #define NT_V8_STYLE 0x500u
 /* `classList` of an element, which the shim makes too. */
 #define NT_V8_CLASS_LIST 0x204u
+#define NT_V8_CLASS_CONTAINS 0x414u
 #define NT_V8_SET_PROPERTY 0x508u
 /* The one entry into the host. Answer with one nt_v8_ret_* or nt_v8_throw_*. No answer means
  * undefined, or for a property handler that there is no such property. Returns 0 when it could not
@@ -130,6 +156,10 @@ NT_API void nt_v8_terminate(nt_v8_rt *);
 /* A script that runs for longer than this without a pause is stopped, and the page reads of it from
  * nt_v8_take_uncaught. At first it is 15 s, and 0 is no limit. */
 NT_API void nt_v8_limit(nt_v8_rt *, uint32_t ms);
+/* Asks the host with NT_V8_ASK about each script that runs for longer than this, again and again: 1 lets it
+ * run on, however long it takes, 2 stops it, and 3 leaves it to nt_v8_limit. The call comes in the middle of
+ * the script and must not touch V8. At first it is 0, which never asks. */
+NT_API void nt_v8_ask(nt_v8_rt *, uint32_t ms);
 /* While a host call waits for something else, such as the network, its time doesn't count. */
 NT_API void nt_v8_hold(nt_v8_rt *, int32_t on);
 /* The group whose host call returned 0 last, once. Otherwise -1. */
@@ -149,6 +179,11 @@ NT_API void nt_v8_give_back(nt_v8_rt *);
 // thread. The next work takes new ones, about 0.2 ms for each MB, so call it when a page is idle.
 NT_API void nt_v8_empty_pool(nt_v8_rt *);
 // Whether pages are opening documents. V8 then puts off collections of the whole heap, for 7 s at most.
+NT_API void nt_v8_start_marking(nt_v8_rt *);
+// In the first 0.2 s after nt_v8_start_marking, nt_v8_pump runs no task for so long from now. V8's threads go
+// on, and so do scripts, which mark as they allocate. The second one tells how much of that is left, or 0.
+NT_API void nt_v8_give_way(nt_v8_rt *, uint64_t ns);
+NT_API uint64_t nt_v8_gives_way(nt_v8_rt *);
 NT_API void nt_v8_set_loading(nt_v8_rt *, int32_t on);
 NT_API void nt_v8_heap_stats(nt_v8_rt *, nt_v8_heap *out);
 /* Takes the oldest garbage collection that nobody took yet. Returns 0 if there is none. */
@@ -200,6 +235,9 @@ NT_API void nt_v8_set_token(nt_v8_rt *, uint32_t world, const uint8_t *token, si
 /* The page of the script that made the current host call, which is not always that of the function it
  * called. Returns 0 when there is none or no worlds share. */
 NT_API int32_t nt_v8_incumbent(nt_v8_rt *, int32_t first, nt_v8_page *);
+/* What `import()` in the script that is compiled next passes on, behind a zero byte after its referrer. */
+NT_API void nt_v8_terms(nt_v8_rt *, const uint8_t *text, size_t len);
+NT_API void nt_v8_running_terms(nt_v8_rt *, nt_v8_text *);
 // The page and world whose ids name this object of ours, and what it is there. 0 for anything else, and
 // while no pages share their objects.
 NT_API int32_t nt_v8_home(nt_v8_rt *, nt_v8_val, nt_v8_page *page, uint32_t *world, nt_v8_arg *);
@@ -376,10 +414,17 @@ NT_API void nt_v8_drop(nt_v8_rt *, nt_v8_val);
 NT_API uint64_t nt_v8_roots(nt_v8_rt *);
 
 /* Answers to the innermost host call. They do nothing outside of one. */
+/* The current call answers with a promise from here on, also for what it throws. */
+NT_API void nt_v8_promise(nt_v8_rt *);
+/* A promise of `{interrupted: false}`, kept already or by nt_v8_end_scroll, which drops the handle. 0 for a kept one. */
+NT_API nt_v8_val nt_v8_ret_scroll(nt_v8_rt *, int32_t is_there);
+NT_API void nt_v8_end_scroll(nt_v8_rt *, nt_v8_val promise, int32_t was_interrupted); /* (js) */
 NT_API void nt_v8_ret_undefined(nt_v8_rt *);
 NT_API void nt_v8_ret_null(nt_v8_rt *);
 NT_API void nt_v8_ret_bool(nt_v8_rt *, int32_t);
 NT_API void nt_v8_ret_number(nt_v8_rt *, double);
+/* A DOMRect that scripts own alone: the shim keeps its numbers, and the host never hears of it again. */
+NT_API void nt_v8_ret_rect(nt_v8_rt *, double x, double y, double width, double height);
 NT_API void nt_v8_ret_text(nt_v8_rt *, const uint8_t *text, size_t len);
 NT_API void nt_v8_ret_value(nt_v8_rt *, nt_v8_val);
 /* The same as returning nt_v8_wrap_*, without making a value. */
