@@ -20,6 +20,7 @@ const DOUBLE_TAP_PX: f64 = 100.0
 /// all fingers. False when a finger that isn't there should move, or none is there to go. After InputHandler::DispatchWebTouchEvent
 /// in Chromium.
 pub fn touch(h: Host, kind: TouchKind, points: [TouchPoint], modifiers: u32) -> bool needs { Js, nt.text.Shaper } {
+    if touched_frame(h, kind, points) is .Some(inner) { return touch_in_frame(h, inner, kind, points, modifiers) }
     match kind {
         .Start => { for t in points { put_down(h, t, modifiers) } }
         .Move => {
@@ -35,6 +36,70 @@ pub fn touch(h: Host, kind: TouchKind, points: [TouchPoint], modifiers: u32) -> 
         }
     }
     true
+}
+
+/// The frame that has the fingers, or that the first one comes down in.
+priv fn touched_frame(h: Host, kind: TouchKind, points: [TouchPoint]) -> Option<Inner> needs { nt.text.Shaper } {
+    let (node, is_free) = h.page.with({ mut p => (p.input.touch.frame, p.input.touch.fingers.is_empty()) })?
+    if !node.node.is_none() {
+        if host_in(h, node) is .Some(host) { return .Some(Inner { host, node, x: 0.0, y: 0.0 }) }
+        let _ = h.page.with({ mut p => p.input.touch.frame = no_node() })
+    }
+    if kind != .Start || !is_free || points.is_empty() { return .None }
+    let inner = frame_at(h, points[0].x, points[0].y)?
+    let _ = h.page.with({ mut p => p.input.touch.frame = inner.node })
+    .Some(inner)
+}
+
+/// Hands fingers to a frame, whose document gets all that they do until the last is gone. A pan that
+/// nothing in there follows scrolls this page.
+priv fn touch_in_frame(h: Host, inner: Inner, kind: TouchKind, points: [TouchPoint], modifiers: u32) -> bool needs { Js, nt.text.Shaper } {
+    let known = h.page.with() { mut p =>
+        p.bring_to(.Paint)
+        let out: Vec<TouchPoint> = []
+        for t in points { if p.point_in_frame(inner.node, t.x, t.y) is .Some(at) { out.push(TouchPoint { x: at.0, y: at.1, ..t }) } }
+        (move out, p.input.touch.last_pointer)
+    }
+    let .Some((there, last)) = move known else { return false }
+    let before = inner.host.page.with() { mut p =>
+        if p.input.touch.last_pointer < last { p.input.touch.last_pointer = last }
+        p.input.touch.panned
+    } ?? (0.0, 0.0)
+    if kind == .End { activate(h) }
+    let done = touch(inner.host, kind, there, modifiers)
+    let after = inner.host.page.with() { mut p =>
+        let t = p.input.touch
+        let is_chained = t.pan == .Scrolls && t.scroller.is_none()
+        (t.last_pointer, t.panned, is_chained, t.fingers.is_empty() && t.frame.node.is_none())
+    }
+    let (pointer, panned, is_chained, is_over) = after ?? (last, before, false, true)
+    let _ = h.page.with() { mut p =>
+        p.input.touch.last_pointer = pointer
+        if is_chained && !is_over {
+            p.input.touch.panned = panned
+            p.pan_by(panned.0 - before.0, panned.1 - before.1)
+        }
+        if is_over {
+            p.end_pan()
+            p.input.touch.frame = no_node()
+        }
+    }
+    done
+}
+
+/// A tap in a frame brings the mouse there in all the pages around it.
+priv fn tap_into(h: Host, x: f64, y: f64, pointer: u32, modifiers: u32) needs { Js, nt.text.Shaper } {
+    let .Some(a) = around(h) else { return }
+    let (x, y) = a.host.page.with({ mut p => p.point_from_frame(a.node, x, y) ?? (x, y) }) ?? (x, y)
+    tap_into(a.host, x, y, pointer, modifiers)
+    let was = a.host.page.with({ mut p => std.mem.replace(mut p.input.inside, a.node) }) ?? no_node()
+    let m = Mouse { kind: .Move, x, y, button: 0, clicks: 0, modifiers, tapped_by: pointer }
+    if was != a.node && host_in(a.host, was) is .Some(old) { leave_page(old, m) }
+    let _ = a.host.page.with() { mut p =>
+        set_pressed(mut p, a.node.node, nt.css.PartsOf.none(), .None, .Move)
+        p.input.is_away = true
+    }
+    cross(a.host, a.node, At { x, y, dx: 0.0, dy: 0.0, buttons: 0, modifiers, device: .Touch, pointer, is_tap: true }, 0, no_node())
 }
 
 /// The pointer event fields of a finger that is down.
@@ -153,7 +218,11 @@ priv fn move_fingers(h: Host, points: [TouchPoint], modifiers: u32) needs { Js, 
             if f.x == t.x && f.y == t.y && f.force == t.force { continue }
             p.input.touch.fingers[i] = nt.page.Finger { x: t.x, y: t.y, radius_x: t.radius_x, radius_y: t.radius_y, force: t.force, angle: t.angle, ..f }
             if distance(t.x - f.start_x, t.y - f.start_y) > SLOP / p.zoom() { p.input.touch.is_long = true }
-            out.push(finger_at(p.input.touch.fingers[i], modifiers))
+            // Whole px of the screen on both ends.
+            let (pan, zoom) = (p.pan(), p.zoom())
+            let dx = ((t.x - pan.0) * zoom).trunc() - ((f.x - pan.0) * zoom).trunc()
+            let dy = ((t.y - pan.1) * zoom).trunc() - ((f.y - pan.1) * zoom).trunc()
+            out.push(At { dx, dy, ..finger_at(p.input.touch.fingers[i], modifiers) })
         }
         out
     } ?? []
@@ -161,7 +230,7 @@ priv fn move_fingers(h: Host, points: [TouchPoint], modifiers: u32) needs { Js, 
     for at in moved {
         let scrolls = h.page.with({ mut p => p.input.touch.by_pointer(at.pointer) is .Some(i) && !p.input.touch.fingers[i].is_scrolling })
         if scrolls != .Some(true) { continue }
-        let to = follow_finger(h, at, -1)
+        let to = follow_finger(h, At { dx: 0.0, dy: 0.0, ..at }, -1)
         let _ = fire_at(h, as_target(to), "pointermove", .Pointer, at, -1, 0, .None, TRAVELS)
     }
     // Until a finger has gone far enough, pages that watch touches don't hear that it moves.
@@ -289,6 +358,7 @@ priv fn lift_finger(h: Host, pointer: u32, modifiers: u32) needs { Js, nt.text.S
 /// The mouse events of a tap, which happens where the finger came down. A canceled `pointerdown` leaves
 /// only the click. GestureManager::HandleGestureTap.
 priv fn tap_at(h: Host, x: f64, y: f64, pointer: u32, silenced: bool, modifiers: u32) needs { Js, nt.text.Shaper } {
+    tap_into(h, x, y, pointer, modifiers)
     let now = h.realm({ mut r => r.now_ms() }) ?? 0.0
     let clicks = h.page.with() { mut p =>
         let last = p.input.touch.tapped_at
@@ -310,7 +380,7 @@ priv fn tap_at(h: Host, x: f64, y: f64, pointer: u32, silenced: bool, modifiers:
         cross(h, over, At { is_tap: true, ..at }, 0, no_node())
         let hit = h.page.with() { mut p =>
             let n = p.element_at(x, y)
-            if n.is_none() || p.is_in_disabled(n) { no_node() } else { p.doc.handle(n) }
+            ref_of(p, n)
         } ?? no_node()
         if hit.node.is_none() { return }
         click_on(h, hit, .Click, at, clicks)

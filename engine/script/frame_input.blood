@@ -8,12 +8,13 @@ namespace nt.script
 priv struct Inner { host: Host, node: nt.base.NodeRef, x: f64, y: f64 }
 
 /// The document in the frame at a point. While a button that went down in a frame is held, that frame
-/// gets everything.
+/// gets everything, but a press in this page doesn't keep moves from frames. EventHandler::GetMouseEventTarget.
 priv fn frame_at(h: Host, x: f64, y: f64) -> Option<Inner> needs { nt.text.Shaper } {
     if h.with_web({ mut w => w.subframes.is_empty() }) != .Some(false) { return .None }
     let found = h.page.with() { mut p =>
-        // An element that captured the pointer keeps it from frames, and so does one that is dragged.
-        if p.connected(p.input.captured).is_some() || p.input.buttons != 0 { return Option.None }
+        // An element that captured the pointer keeps it from frames, and so does a slider's thumb.
+        if p.connected(p.input.wants_capture).is_some() { return Option.None }
+        if p.connected(p.input.dragged) is .Some(n) && p.doc.input_type(n) == .Some(.Range) { return Option.None }
         let n = p.connected(p.input.holding) ?? p.element_at(x, y)
         if !p.is_html(n, nt.base.names.IFRAME) && !p.is_html(n, nt.base.names.FRAME) { return Option.None }
         let r = p.doc.handle(n)
@@ -32,23 +33,37 @@ priv fn frame_at(h: Host, x: f64, y: f64) -> Option<Inner> needs { nt.text.Shape
 /// Takes a mouse event to the frame under it. False when it is for this page.
 priv fn mouse_in_frame(h: Host, m: Mouse) -> bool needs { Js, nt.text.Shaper } {
     let to = frame_at(h, m.x, m.y)
+    // The first move after a press can still start a drag, so it stays in this page. PassMouseMoveEventToSubframe.
+    // Once something is dragged, `drag_across` takes it into frames.
+    if h.page.with({ mut p => p.input.is_dragging || m.kind == .Move && p.input.held is .Some(_) && p.input.buttons & 1 != 0 }) == .Some(true) { to = .None }
     let was = h.page.with({ mut p => p.input.inside }) ?? no_node()
     let now = if to is .Some(i) { i.node } else { no_node() }
     if was != now {
-        if host_in(h, was) is .Some(old) { leave_page(old, m) }
+        if host_in(h, was) is .Some(old) {
+            let (x, y) = h.page.with({ mut p => p.point_in_frame(was, m.x, m.y) ?? (m.x, m.y) }) ?? (m.x, m.y)
+            leave_page(old, Mouse { x, y, ..m })
+        }
         let _ = h.page.with({ mut p => p.input.inside = now })
     }
     let .Some(inner) = to else { return false }
     // This page still sees that the pointer came to the frame.
-    let _ = h.page.with() { mut p =>
+    let held = h.page.with() { mut p =>
         p.input.x = m.x
         p.input.y = m.y
         set_pressed(mut p, inner.node.node, nt.css.PartsOf.none(), .None, .Move)
-    }
-    cross(h, inner.node, At { x: m.x, y: m.y, dx: 0.0, dy: 0.0, buttons: 0, modifiers: m.modifiers }, -1, no_node())
+        if p.input.holding == inner.node { 0 } else { p.input.buttons }
+    } ?? 0
+    let at = At { x: m.x, y: m.y, buttons: held, modifiers: m.modifiers, ..pointer_of(h, m) }
+    let gets = settle_capture(h, at, -1)
+    cross(h, inner.node, at, -1, gets)
     if m.kind == .Down {
         activate(h)
         let _ = h.page.with({ mut p => p.input.holding = inner.node })
+    }
+    // A button that went down in this page is still down in the frame, and may go up there.
+    if held != 0 {
+        let _ = inner.host.page.with({ mut p => p.input.buttons |= held })
+        if m.kind == .Up { let_go_outside(h, m) }
     }
     mouse(inner.host, Mouse { x: inner.x, y: inner.y, ..m })
     if m.kind == .Up && inner.host.page.with({ mut p => p.input.buttons == 0 && p.input.holding.node.is_none() }) != .Some(false) {
@@ -57,13 +72,36 @@ priv fn mouse_in_frame(h: Host, m: Mouse) -> bool needs { Js, nt.text.Shaper } {
     true
 }
 
-/// The pointer left the document through the edge of its frame.
+/// A button that went down in this page went up in a frame: no click, and nothing is dragged any more.
+priv fn let_go_outside(h: Host, m: Mouse) needs { Js } {
+    let _ = h.page.with() { mut p =>
+        p.input.buttons &= ~button_bit(m.button)
+        if p.input.buttons != 0 { return }
+        p.input.silenced = false
+        p.input.held = .None
+        p.input.selecting.is_held = false
+        p.input.pressed_button = -1
+        let over = p.states.hover
+        set_pressed(mut p, over, nt.css.PartsOf.none(), .None, .Up)
+    }
+    if m.button == 0 {
+        let_go(h)
+        release_list(h)
+    }
+}
+
+/// The pointer left the document through the edge of its frame. `m` says where it is now.
 priv fn leave_page(h: Host, m: Mouse) needs { Js, nt.text.Shaper } {
     let was = h.page.with({ mut p => std.mem.replace(mut p.input.inside, no_node()) }) ?? no_node()
-    if host_in(h, was) is .Some(inner) { leave_page(inner, m) }
+    if host_in(h, was) is .Some(inner) {
+        let (x, y) = h.page.with({ mut p => p.point_in_frame(was, m.x, m.y) ?? (m.x, m.y) }) ?? (m.x, m.y)
+        leave_page(inner, Mouse { x, y, ..m })
+    }
+    let who = pointer_of(h, m)
     let at = h.page.with() { mut p =>
         set_pressed(mut p, nt.base.NodeId.none(), nt.css.PartsOf.none(), .None, .Move)
-        At { x: p.input.x, y: p.input.y, dx: 0.0, dy: 0.0, buttons: p.input.buttons, modifiers: m.modifiers }
+        let buttons = std.mem.replace(mut p.input.buttons, 0)
+        At { x: m.x, y: m.y, buttons, modifiers: m.modifiers, ..who }
     }
     if at is .Some(a) { cross(h, no_node(), a, -1, no_node()) }
 }
@@ -131,7 +169,7 @@ priv fn tab_on(h: Host, backward: bool) needs { Js, nt.text.Shaper } {
         next = n
         ride = r
         if !next.node.is_none() { break }
-        let _ = at.page.with({ mut p => p.input.start = no_node() })
+        let _ = at.page.with({ mut p => p.start_at(no_node()) })
         let .Some(a) = around(at) else { break }
         at = a.host
     }
@@ -143,7 +181,7 @@ priv fn tab_on(h: Host, backward: bool) needs { Js, nt.text.Shaper } {
     }
     while ride.is_none() && host_in(at, next) is .Some(inner) {
         // The frame is entered at its end that is nearer.
-        let _ = inner.page.with({ mut p => p.input.start = no_node() })
+        let _ = inner.page.with({ mut p => p.start_at(no_node()) })
         let (first, first_ride) = stop_in(inner, backward)
         // One without any stop has the focus itself.
         if first.node.is_none() { return focus_document(inner) }

@@ -52,8 +52,10 @@ namespace {
 // one. kNode has what the shortest answers need, see near. kOwn has the node's
 // `style`, once a script has asked for it.
 // The `style` and the `classList` of a node are of the shim alone: they have no identity, the node in kHeld, and their
-// Own in kOwn. The first keeps the second in kNext.
-enum Own { kOwnStyle = 1, kOwnClasses = 2 };
+// Own in kOwn. The first keeps the second in kNext. What `getComputedStyle` answers is one too, a new one each time,
+// which nothing keeps. So is a DOMRect that the host answers with, but it has no node: its four doubles are the bytes of
+// a string in kNext, since V8 finds no other so small thing to keep them in at once.
+enum Own { kOwnStyle = 1, kOwnClasses = 2, kOwnComputed = 3, kOwnRect = 4 };
 enum { kSelf, kNext, kHeld, kNode, kOwn, kFields };
 // The id of the page's document among its nodes.
 constexpr uint32_t kDocument = 1;
@@ -222,12 +224,16 @@ Identity *identity(v8::Isolate *iso, Local<v8::Object> o) {
   uint32_t place;
   return field(o, kSelf, &place) && place ? &static_cast<nt_v8_rt *>(iso->GetData(0))->wrappers[place] : nullptr;
 }
-// Whether a wrapper is the `style` or the `classList` of a node, see own_object.
+// Whether a wrapper is one of the objects of a node that own_object makes.
 inline bool is_own(Local<v8::Object> o) { uint32_t n; return field(o, kOwn, &n); }
+inline bool is_own(Local<v8::Object> o, Own what) { uint32_t n; return field(o, kOwn, &n) && n == what; }
 // The node of such an object, or NULL once its world is closed.
 const Identity *own_owner(v8::Isolate *iso, Local<v8::Object> o) {
+  if (is_own(o, kOwnRect)) return nullptr;
   return identity(iso, o->GetInternalField(kHeld).As<Value>().As<v8::Object>());
 }
+// Whether this is the interface of styles, as far as one is of the shim.
+inline bool is_style(const nt_v8_rt *rt, uint32_t iface) { return iface == rt->own_iface[kOwnStyle - 1] || iface == rt->own_iface[kOwnComputed - 1]; }
 uint32_t own_iface(const nt_v8_rt *rt, Local<v8::Object> o) {
   uint32_t what = kOwnStyle;
   field(o, kOwn, &what);
@@ -605,10 +611,11 @@ World *home_of(nt_v8_rt *rt, const Identity *who) {
 // NULL when that page is gone.
 World *owner_of(World *w, Local<Value> v) {
   if (!w->rt->shares || !v->IsObject() || !is_wrapper(v.As<v8::Object>())) return w;
-  // Nodes and events can move to another page than the one whose script made them.
-  if (World *home = home_of(w->rt, identity(w->rt->iso, v.As<v8::Object>()))) return home->group == w->group ? w : home;
+  Local<v8::Object> of = v.As<v8::Object>();
+  // Nodes and events can move to another page than the one whose script made them, and a `style` goes along.
+  if (World *home = home_of(w->rt, is_own(of) ? own_owner(w->rt->iso, of) : identity(w->rt->iso, of))) return home->group == w->group ? w : home;
   Local<v8::Context> cx;
-  if (!v.As<v8::Object>()->GetCreationContext(w->rt->iso).ToLocal(&cx)) return w;
+  if (!of->GetCreationContext(w->rt->iso).ToLocal(&cx)) return w;
   World *o = world_of(cx);
   return o && o->group == w->group ? w : o;
 }
@@ -850,7 +857,7 @@ bool call_host(World *w, const Method *m, uint32_t op, Local<Value> self, v8::Re
     f.serial = ++rt->serial & 0x7fffffff;
     call.self.handle = kTemp | uint64_t(f.serial) << 32 | kSelfTemp;
     if (Local<v8::Object> o = self.As<v8::Object>(); call.self.kind == NT_V8_OBJECT && !call.self.len && self->IsObject() && is_wrapper(o) && is_own(o))
-      if (const Identity *who = own_owner(rt->iso, o)) { call.self.kind = NT_V8_NODE; call.self.at = who->id; call.self.len = who->extra; }
+      if (const Identity *who = own_owner(rt->iso, o)) { call.self.kind = NT_V8_NODE; call.self.at = who->id; call.self.len = who->extra; call.self.pad = is_own(o, kOwnComputed) ? NT_V8_COMPUTED : 0; }
   }
   rt->asked = nullptr;
   rt->loan = {};
@@ -860,7 +867,16 @@ bool call_host(World *w, const Method *m, uint32_t op, Local<Value> self, v8::Re
   rt->frame = f.outer;
   rt->asked = asked;
   for (nt_v8_val v : f.read) drop(rt, v);
-  if (!f.thrown.IsEmpty() && !rt->iso->IsExecutionTerminating()) rt->iso->ThrowException(f.thrown);
+  if (!f.thrown.IsEmpty() && !rt->iso->IsExecutionTerminating()) {
+    Local<v8::Context> cx = w->context.Get(rt->iso);
+    Local<v8::Promise::Resolver> d;
+    if (f.promises && v8::Promise::Resolver::New(cx).ToLocal(&d)) {
+      (void)d->Reject(cx, f.thrown);
+      rv->Set(d->GetPromise());
+    } else {
+      rt->iso->ThrowException(f.thrown);
+    }
+  }
   return f.answered;
 }
 
@@ -1016,7 +1032,7 @@ bool called_later(const Method &m, const v8::FunctionCallbackInfo<Value> &info) 
 // Sets a property of an inline style the short way, see NT_V8_STYLE_PUT. The tree that the host lent stays
 // lent, since a style changes nothing in it. Answers false when the operation itself has to run.
 bool style_set(nt_v8_rt *rt, uint32_t op, Local<v8::Object> self, Local<v8::String> name, Local<Value> v) {
-  if (!is_own(self)) return false;
+  if (!is_own(self, kOwnStyle)) return false;
   const Identity *who = own_owner(rt->iso, self);
   if (!who) return false;
   if (rt->waiting.count) nt_send_waiting(rt);
@@ -1060,6 +1076,43 @@ bool style_set(nt_v8_rt *rt, uint32_t op, Local<v8::Object> self, Local<v8::Stri
   int32_t done = rt->host(&call, a, 2, text, a[0].at + a[0].len);
   if (!done) { stop_broken(w); return true; }
   known.means[is_set] = uint32_t(done) >> 2;
+  return (done & 3) == NT_V8_STYLE_DONE;
+}
+
+// Reads a property of an inline or a computed style the short way, see NT_V8_STYLE_READ. The host only does that
+// while nothing has to be brought up to date for it, so the tree stays lent here too.
+bool style_read(nt_v8_rt *rt, uint32_t op, Local<v8::Object> self, Local<v8::String> name, v8::ReturnValue<Value> rv) {
+  bool computed = is_own(self, kOwnComputed);
+  if (!computed && !is_own(self, kOwnStyle)) return false;
+  const Identity *who = own_owner(rt->iso, self);
+  if (!who) return false;
+  if (rt->waiting.count) nt_send_waiting(rt);
+  World *w = rt->worlds[static_cast<const Wrapper *>(who)->world].get();
+  constexpr int kLongest = 64;
+  if (name->Length() > kLongest) return false;
+  uint8_t text[kLongest];
+  nt_v8_arg a{NT_V8_TEXT, 0, 0, 0, 0, 0};
+  StyleNames::Name &known = rt->style_names.at(name);
+  bool is_css = op == NT_V8_STYLE_ASK;
+  if (known.string != name) {
+    known.string.Reset(rt->iso, name);
+    known.means[0] = known.means[1] = 0;
+  }
+  a.pad = known.means[is_css];
+  if (a.pad == 0 || a.pad == kCustomName) {
+    if (!name->IsOneByte()) return false;
+    a.len = uint32_t(name->Length());
+    name->WriteOneByte(rt->iso, 0, a.len, text);
+    for (uint32_t i = 0; i < a.len; i++) if (text[i] >= 0x80) return false;
+  }
+  Frame f{nullptr, w, &rv};
+  f.outer = rt->frame;
+  nt_v8_call call{rt, rt->user, w->group->page, w->id, op, {NT_V8_NODE, who->id, who->extra, (computed ? NT_V8_COMPUTED : 0) | (rt->shares ? NT_V8_FRAMED : 0), 0, 0}};
+  rt->frame = &f;
+  int32_t done = rt->host(&call, &a, 1, text, a.len);
+  rt->frame = f.outer;
+  if (!done) { stop_broken(w); return true; }
+  known.means[is_css] = uint32_t(done) >> 2;
   return (done & 3) == NT_V8_STYLE_DONE;
 }
 
@@ -1119,6 +1172,11 @@ void member_called(const v8::FunctionCallbackInfo<Value> &info) {
 void style_called(const v8::FunctionCallbackInfo<Value> &info) {
   auto *rt = static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0));
   if (info.Length() != 2 || !info[0]->IsString() || !style_set(rt, NT_V8_STYLE_SET, info.This(), info[0].As<v8::String>(), info[1])) member_called(info);
+}
+// `getPropertyValue`.
+void style_asked(const v8::FunctionCallbackInfo<Value> &info) {
+  auto *rt = static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0));
+  if (!info.Length() || !info[0]->IsString() || !style_read(rt, NT_V8_STYLE_ASK, info.This(), info[0].As<v8::String>(), info.GetReturnValue())) member_called(info);
 }
 
 // Optimized code calls these instead of member_called for a call that can wait.
@@ -1596,14 +1654,12 @@ void item_called(const v8::FunctionCallbackInfo<Value> &info) {
 // The host needs no objects of its own for `style` and `classList`: the node says everything, so this makes the object
 // alone, in the node's world. The two hold each other, and V8 drops them together. Empty for what is no node, or once
 // the world is closed.
-Local<v8::Object> own_object(v8::Isolate *iso, Local<v8::Object> node, Own what) {
-  const Identity *who = identity(iso, node);
-  if (!who || !who->is_node) return {};
-  nt_v8_rt *rt = static_cast<nt_v8_rt *>(iso->GetData(0));
-  World *w = rt->worlds[static_cast<const Wrapper *>(who)->world].get();
+Local<v8::Object> own_blank(World *w, Own what) {
+  nt_v8_rt *rt = w->rt;
+  v8::Isolate *iso = rt->iso;
   v8::Global<v8::Object> &made = w->own[what - 1];
   if (made.IsEmpty()) {
-    const char *name = what == kOwnStyle ? "CSSStyleDeclaration" : "DOMTokenList";
+    const char *name = what == kOwnRect ? "DOMRect" : what == kOwnClasses ? "DOMTokenList" : "CSSStyleDeclaration";
     uint32_t &iface = rt->own_iface[what - 1];
     for (uint32_t i = 0; iface == UINT32_MAX; i++) if (rt->interfaces[i].name == name) iface = i;
     Local<v8::Object> pattern = new_object(w, iface);
@@ -1613,9 +1669,64 @@ Local<v8::Object> own_object(v8::Isolate *iso, Local<v8::Object> node, Own what)
     if (!w->ready[iface]) return {};
     made.Reset(iso, pattern);
   }
-  Local<v8::Object> o = made.Get(iso)->Clone(iso);
-  o->SetInternalField(kHeld, node);
+  return made.Get(iso)->Clone(iso);
+}
+Local<v8::Object> own_object(v8::Isolate *iso, Local<v8::Object> node, Own what) {
+  const Identity *who = identity(iso, node);
+  if (!who || !who->is_node) return {};
+  Local<v8::Object> o = own_blank(static_cast<nt_v8_rt *>(iso->GetData(0))->worlds[static_cast<const Wrapper *>(who)->world].get(), what);
+  if (!o.IsEmpty()) o->SetInternalField(kHeld, node);
   return o;
+}
+using Sides = std::array<double, 4>;  // x, y, width and height
+bool put_sides(v8::Isolate *iso, Local<v8::Object> o, const Sides &r) {
+  Local<v8::String> s;
+  if (!v8::String::NewFromOneByte(iso, reinterpret_cast<const uint8_t *>(r.data()), v8::NewStringType::kNormal, sizeof r).ToLocal(&s)) return false;
+  o->SetInternalField(kNext, s);
+  return true;
+}
+Sides sides_of(v8::Isolate *iso, Local<v8::Object> o) {
+  Sides r;
+  o->GetInternalField(kNext).As<Value>().As<v8::String>()->WriteOneByte(iso, 0, sizeof r, reinterpret_cast<uint8_t *>(r.data()));
+  return r;
+}
+// A side of such a DOMRect. Those that scripts make are of the host.
+void side_got(const v8::FunctionCallbackInfo<Value> &info) {
+  v8::Isolate *iso = info.GetIsolate();
+  if (!is_own(info.This(), kOwnRect)) return member_called(info);
+  uint32_t side = static_cast<nt_v8_rt *>(iso->GetData(0))->methods[info.Data().As<v8::Uint32>()->Value()].op - NT_V8_RECT_X;
+  Sides r = sides_of(iso, info.This());
+  if (side < 4) return info.GetReturnValue().Set(r[side]);
+  double from = r[side & 1], to = from + r[(side & 1) + 2];
+  info.GetReturnValue().Set(std::isnan(to) ? to : side < 6 ? std::min(from, to) : std::max(from, to));
+}
+void side_set(const v8::FunctionCallbackInfo<Value> &info) {
+  v8::Isolate *iso = info.GetIsolate();
+  if (!is_own(info.This(), kOwnRect) || !info.Length()) return member_called(info);
+  double v;
+  if (!info[0]->NumberValue(iso->GetCurrentContext()).To(&v)) return;
+  Sides r = sides_of(iso, info.This());
+  r[(static_cast<nt_v8_rt *>(iso->GetData(0))->methods[info.Data().As<v8::Uint32>()->Value()].op - NT_V8_RECT_X) & 3] = v;
+  put_sides(iso, info.This(), r);
+}
+// Sizes and positions of a node, see NT_V8_SHORT.
+void size_got(const v8::FunctionCallbackInfo<Value> &info) {
+  v8::Isolate *iso = info.GetIsolate();
+  auto *rt = static_cast<nt_v8_rt *>(iso->GetData(0));
+  const Identity *who = identity(iso, info.This());
+  if (!who || !who->is_node) return member_called(info);
+  if (rt->waiting.count) nt_send_waiting(rt);
+  World *w = rt->worlds[static_cast<const Wrapper *>(who)->world].get();
+  v8::ReturnValue<Value> rv = info.GetReturnValue();
+  Frame f{nullptr, w, &rv};
+  f.outer = rt->frame;
+  nt_v8_call call{rt, rt->user, w->group->page, w->id, rt->methods[info.Data().As<v8::Uint32>()->Value()].op | NT_V8_SHORT,
+                  {NT_V8_NODE, who->id, who->extra, rt->shares ? NT_V8_FRAMED : 0, 0, 0}};
+  rt->frame = &f;
+  int32_t done = rt->host(&call, nullptr, 0, reinterpret_cast<const uint8_t *>(""), 0);
+  rt->frame = f.outer;
+  if (!done) return stop_broken(w);
+  if (done != NT_V8_STYLE_DONE) member_called(info);
 }
 // `style` of a node, which is always the same object.
 Local<v8::Object> style_of(v8::Isolate *iso, Local<v8::Object> node) {
@@ -1630,6 +1741,22 @@ void style_got(const v8::FunctionCallbackInfo<Value> &info) {
   if (o.IsEmpty()) return member_called(info);
   info.GetReturnValue().Set(o);
 }
+// `getComputedStyle` of an element without a pseudo-element. The object is of the window whose function this is.
+void computed_got(const v8::FunctionCallbackInfo<Value> &info) {
+  v8::Isolate *iso = info.GetIsolate();
+  auto *rt = static_cast<nt_v8_rt *>(iso->GetData(0));
+  World *w = calling_world(rt);
+  bool plain = info.Length() == 1 || (info.Length() == 2 && info[1]->IsNullOrUndefined());
+  if (!plain || !w || !info[0]->IsObject() || !is_wrapper(info[0].As<v8::Object>())) return member_called(info);
+  Local<v8::Object> of = info[0].As<v8::Object>();
+  const Identity *who = identity(iso, of);
+  uint32_t n;
+  if (!who || !who->is_node || !near(of, &n) || kTypes[n >> kIdBits & ((1u << kTypeBits) - 1)] != 1) return member_called(info);
+  Local<v8::Object> o = own_blank(w, kOwnComputed);
+  if (o.IsEmpty()) return member_called(info);
+  o->SetInternalField(kHeld, of);
+  info.GetReturnValue().Set(o);
+}
 // `classList` of an element. The element has no field left for it, so its `style` keeps it.
 void classes_got(const v8::FunctionCallbackInfo<Value> &info) {
   Local<v8::Object> keeper = style_of(info.GetIsolate(), info.This());
@@ -1640,6 +1767,41 @@ void classes_got(const v8::FunctionCallbackInfo<Value> &info) {
   if (o.IsEmpty()) return member_called(info);
   keeper->SetInternalField(kNext, o);
   info.GetReturnValue().Set(o);
+}
+// `classList.contains`, from the lent text of the attribute.
+inline bool is_space(uint8_t c) { return c == ' ' || (c >= '\t' && c <= '\r' && c != '\v'); }
+bool class_answer(const v8::FunctionCallbackInfo<Value> &info) {
+  auto *rt = static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0));
+  const Loan &t = rt->loan;
+  if (!is_own(info.This(), kOwnClasses) || !info.Length() || !info[0]->IsString() || t.rules & NT_V8_SPACED) return false;
+  const nt_v8_tree_node *n = lent_node(t, info.This()->GetInternalField(kHeld).As<Value>().As<v8::Object>());
+  if (!n || n->kind != kElementKind) return false;
+  constexpr int kLongest = 128;
+  Local<v8::String> s = info[0].As<v8::String>();
+  size_t len = size_t(s->Length());
+  if (len > kLongest || !s->IsOneByte()) return false;
+  uint8_t word[kLongest];
+  s->WriteOneByte(rt->iso, 0, uint32_t(len), word);
+  bool plain = len > 0;
+  for (size_t i = 0; i < len; i++) {
+    if (word[i] >= 0x80) return false;
+    plain = plain && !is_space(word[i]);
+  }
+  const nt_v8_attr *a = attribute(t, *n, rt->class_name);
+  bool has = false;
+  if (plain && a) {
+    const uint8_t *at = t.values + a->at, *end = at + a->len;
+    while (!has && size_t(end - at) >= len) {
+      has = !memcmp(at, word, len) && (at + len == end || is_space(at[len]));
+      while (at != end && !is_space(*at)) at++;
+      while (at != end && is_space(*at)) at++;
+    }
+  }
+  info.GetReturnValue().Set(has);
+  return true;
+}
+void class_asked(const v8::FunctionCallbackInfo<Value> &info) {
+  if (!class_answer(info)) member_called(info);
 }
 // `onclick = f` and the like. Frameworks set the same function again on every render, which changes
 // nothing: a node keeps its handler for as long as it is set.
@@ -1678,7 +1840,12 @@ v8::FunctionCallback near_callback(char what) {
 v8::FunctionCallback callback_of(const Method &m) {
   if (m.op == NT_V8_STYLE && m.kind == NT_V8_GETTER) return style_got;
   if (m.op == NT_V8_CLASS_LIST && m.kind == NT_V8_GETTER) return classes_got;
+  if (m.op == NT_V8_CLASS_CONTAINS && m.kind == NT_V8_METHOD) return class_asked;
   if (m.op == NT_V8_SET_PROPERTY && m.kind == NT_V8_METHOD) return style_called;
+  if (m.op >= NT_V8_BOUNDING_RECT && m.op <= NT_V8_LAST_SIZE && m.op != NT_V8_OFFSET_PARENT && (m.kind == NT_V8_GETTER || m.op == NT_V8_BOUNDING_RECT)) return size_got;
+  if (uint32_t side = m.op & ~0x40000000u; side >= NT_V8_RECT_X && side <= NT_V8_RECT_BOTTOM) return m.kind == NT_V8_SETTER ? side_set : side_got;
+  if (m.op == NT_V8_STYLE_GET && m.kind == NT_V8_METHOD) return style_asked;
+  if (m.op == NT_V8_COMPUTED_STYLE && m.kind == NT_V8_METHOD) return computed_got;
   return m.near ? near_callback(m.near) : member_called;
 }
 
@@ -1936,6 +2103,8 @@ void index_list(const v8::PropertyCallbackInfo<Value> &info) {
   info.GetReturnValue().Set(v8::Array::New(iso, all.data(), all.size()));
 }
 v8::Intercepted name_get(Local<v8::Name> name, const v8::PropertyCallbackInfo<Value> &info) {
+  auto *rt = static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0));
+  if (is_style(rt, info.Data().As<v8::Uint32>()->Value()) && style_read(rt, NT_V8_STYLE_READ, info.Holder(), name.As<v8::String>(), info.GetReturnValue())) return v8::Intercepted::kYes;
   World *w = world_of(info);
   Method *m = trap_of(w, info.Data(), NT_V8_NAMED);
   if (!m) return v8::Intercepted::kNo;
@@ -2205,13 +2374,13 @@ uint32_t list_length(World *w, const v8::PropertyCallbackInfo<T> &info) {
   return n > 0 ? uint32_t(std::min(n, 4294967295.0)) : 0;
 }
 v8::Intercepted index_query(uint32_t i, const v8::PropertyCallbackInfo<v8::Integer> &info) {
-  World *w = world_of(info.GetIsolate()->GetCurrentContext());
+  World *w = world_of(info);
   if (!w || i >= list_length(w, info)) return v8::Intercepted::kNo;
   info.GetReturnValue().Set(int32_t(v8::ReadOnly));
   return v8::Intercepted::kYes;
 }
 v8::Intercepted index_set(uint32_t, Local<Value>, const v8::PropertyCallbackInfo<v8::Boolean> &info) {
-  World *w = world_of(info.GetIsolate()->GetCurrentContext());
+  World *w = world_of(info);
   Method *m = trap_of(w, info.Data(), NT_V8_INDEX);
   if (!m) return v8::Intercepted::kNo;
   refuse(*m, info, "set an indexed property on", "Indexed property setter is not supported.");
@@ -2221,7 +2390,7 @@ v8::Intercepted index_define(uint32_t, const v8::PropertyDescriptor &, const v8:
   return index_set(0, {}, info);
 }
 v8::Intercepted index_delete(uint32_t i, const v8::PropertyCallbackInfo<v8::Boolean> &info) {
-  World *w = world_of(info.GetIsolate()->GetCurrentContext());
+  World *w = world_of(info);
   Method *m = trap_of(w, info.Data(), NT_V8_INDEX);
   if (!m) return v8::Intercepted::kNo;
   bool has = i < list_length(w, info);
@@ -2232,7 +2401,7 @@ v8::Intercepted index_delete(uint32_t i, const v8::PropertyCallbackInfo<v8::Bool
 // The indexes are own properties, so `for...in` and `Object.keys` of a list have them.
 void index_keys(const v8::PropertyCallbackInfo<v8::Array> &info) {
   v8::Isolate *iso = info.GetIsolate();
-  World *w = world_of(iso->GetCurrentContext());
+  World *w = world_of(info);
   uint32_t n = w ? list_length(w, info) : 0;
   std::vector<Local<Value>> all;
   for (uint32_t i = 0; i < n; i++) all.push_back(v8::Integer::NewFromUnsigned(iso, i));
@@ -2248,21 +2417,21 @@ bool has_name(Local<v8::Name> name, Method *m, World *w, const v8::PropertyCallb
   return ask(w, *m, info, &a, 1, text);
 }
 v8::Intercepted name_query(Local<v8::Name> name, const v8::PropertyCallbackInfo<v8::Integer> &info) {
-  World *w = world_of(info.GetIsolate()->GetCurrentContext());
+  World *w = world_of(info);
   if (!has_name(name, trap_of(w, info.Data(), NT_V8_NAMED), w, info)) return v8::Intercepted::kNo;
   info.GetReturnValue().Set(int32_t(v8::ReadOnly | v8::DontEnum));
   return v8::Intercepted::kYes;
 }
 // Of names that scripts can set and delete, such as the items of a Storage.
 v8::Intercepted item_query(Local<v8::Name> name, const v8::PropertyCallbackInfo<v8::Integer> &info) {
-  World *w = world_of(info.GetIsolate()->GetCurrentContext());
+  World *w = world_of(info);
   if (!has_name(name, trap_of(w, info.Data(), NT_V8_NAMED), w, info)) return v8::Intercepted::kNo;
   info.GetReturnValue().Set(int32_t(v8::None));
   return v8::Intercepted::kYes;
 }
 v8::Intercepted digits_query(uint32_t i, const v8::PropertyCallbackInfo<v8::Integer> &info) { return item_query(digits(info, i), info); }
 v8::Intercepted name_define(Local<v8::Name> name, const v8::PropertyDescriptor &, const v8::PropertyCallbackInfo<v8::Boolean> &info) {
-  World *w = world_of(info.GetIsolate()->GetCurrentContext());
+  World *w = world_of(info);
   Method *m = trap_of(w, info.Data(), NT_V8_NAMED);
   if (!has_name(name, m, w, info)) return v8::Intercepted::kNo;
   refuse(*m, info, "set a named property on", "Named property setter is not supported.");
@@ -2270,7 +2439,7 @@ v8::Intercepted name_define(Local<v8::Name> name, const v8::PropertyDescriptor &
   return v8::Intercepted::kYes;
 }
 v8::Intercepted name_keep(Local<v8::Name> name, const v8::PropertyCallbackInfo<v8::Boolean> &info) {
-  World *w = world_of(info.GetIsolate()->GetCurrentContext());
+  World *w = world_of(info);
   Method *m = trap_of(w, info.Data(), NT_V8_NAMED);
   if (!has_name(name, m, w, info)) return v8::Intercepted::kNo;
   refuse(*m, info, "delete a named property from", "Named property deleter is not supported.");
@@ -2448,11 +2617,32 @@ v8::MaybeLocal<v8::Module> resolve(Local<v8::Context>, size_t index, Local<v8::M
   type_error(iso, "A module request was not linked");
   return {};
 }
+// `import.meta.resolve()`. `data` is the module's address.
+void meta_resolve(const v8::FunctionCallbackInfo<Value> &info) {
+  v8::Isolate *iso = info.GetIsolate();
+  Local<v8::Context> cx = iso->GetCurrentContext();
+  World *w = world_of(cx);
+  Local<v8::String> name;
+  if (!info[0]->ToString(cx).ToLocal(&name) || !w) return;
+  Borrowed borrowed(w->rt);
+  Asked asked(w);
+  Args args(2);
+  Text text;
+  if (!put_value(w->rt, info.Data(), text, args.at[0]) || !put_value(w->rt, name, text, args.at[1])) return;
+  v8::ReturnValue<Value> rv = info.GetReturnValue();
+  call_host(w, nullptr, NT_V8_RESOLVE, info.This(), &rv, {}, 0, args.at, 2, text);
+}
 void import_meta(Local<v8::Context> cx, Local<v8::Module> module, Local<v8::Object> meta) {
   v8::Isolate *iso = v8::Isolate::GetCurrent();
   Local<v8::String> url;
   Module *m = module_info(static_cast<nt_v8_rt *>(iso->GetData(0)), module);
-  if (m && nt_str(iso, m->url.data(), m->url.size()).ToLocal(&url)) (void)meta->CreateDataProperty(cx, literal(iso, "url"), url);
+  if (m && nt_str(iso, m->url.data(), m->url.size()).ToLocal(&url)) {
+    (void)meta->CreateDataProperty(cx, literal(iso, "url"), url);
+    Local<v8::Function> f;
+    if (!v8::Function::New(cx, meta_resolve, url, 1, v8::ConstructorBehavior::kThrow).ToLocal(&f)) return;
+    f->SetName(literal(iso, "resolve"));
+    (void)meta->CreateDataProperty(cx, literal(iso, "resolve"), f);
+  }
 }
 // `import x from 'y' with {type: 'json'}`. `width` is how many entries V8 lists for each attribute.
 Attributes attributes_of(v8::Isolate *iso, Local<v8::FixedArray> all, int width) {
@@ -2473,7 +2663,21 @@ v8::MaybeLocal<v8::Promise> json_module(Local<v8::Context> cx, Local<v8::Module>
   if (!v8::Promise::Resolver::New(cx).ToLocal(&d) || !d->Resolve(cx, v8::Undefined(iso)).FromMaybe(false)) return {};
   return d->GetPromise();
 }
-v8::MaybeLocal<v8::Promise> import_dynamic(Local<v8::Context> cx, Local<v8::Data>, Local<Value> referrer, Local<v8::String> specifier, Local<v8::FixedArray> attributes) {
+// What nt_v8_terms gave the script that these are from, behind a zero byte. Text that the script compiles has it, too.
+std::string terms_in(v8::Isolate *iso, Local<v8::Data> options) {
+  if (options.IsEmpty() || !options->IsFixedArray()) return "";
+  Local<v8::PrimitiveArray> a = options.As<v8::PrimitiveArray>();
+  if (a->Length() != 1 || !a->Get(iso, 0)->IsString()) return "";
+  return std::string(1, '\0') + utf8(iso, a->Get(iso, 0).As<v8::String>());
+}
+// The options with the terms for the script that is compiled next. None for most.
+Local<v8::Data> next_options(nt_v8_rt *rt) {
+  if (rt->terms.empty()) return {};
+  Local<v8::PrimitiveArray> a = v8::PrimitiveArray::New(rt->iso, 1);
+  a->Set(rt->iso, 0, literal(rt->iso, std::exchange(rt->terms, "")));
+  return a;
+}
+v8::MaybeLocal<v8::Promise> import_dynamic(Local<v8::Context> cx, Local<v8::Data> options, Local<Value> referrer, Local<v8::String> specifier, Local<v8::FixedArray> attributes) {
   v8::Isolate *iso = v8::Isolate::GetCurrent();
   Local<v8::Promise::Resolver> d;
   if (!v8::Promise::Resolver::New(cx).ToLocal(&d)) return {};
@@ -2481,7 +2685,7 @@ v8::MaybeLocal<v8::Promise> import_dynamic(Local<v8::Context> cx, Local<v8::Data
   if (w && w->group->imports.size() >= kImports)
     (void)d->Reject(cx, v8::Exception::TypeError(literal(iso, "Failed to fetch dynamically imported module: too many requests")));
   else if (w)
-    w->group->imports.push_back({w->id, utf8(iso, specifier), referrer->IsString() ? utf8(iso, referrer.As<v8::String>()) : "", attributes_of(iso, attributes, 2), v8::Global<v8::Promise::Resolver>(iso, d)});
+    w->group->imports.push_back({w->id, utf8(iso, specifier), (referrer->IsString() ? utf8(iso, referrer.As<v8::String>()) : "") + terms_in(iso, options), attributes_of(iso, attributes, 2), v8::Global<v8::Promise::Resolver>(iso, d)});
   else
     (void)d->Reject(cx, v8::Exception::TypeError(literal(iso, "The page of this script is gone")));
   return d->GetPromise();
@@ -3272,7 +3476,7 @@ const intptr_t *references() {
     add(replace_called), add(frame_set), add(frame_query), add(frame_delete), add(frame_list), add(frame_define);
     add(window_name_set), add(window_name_delete), add(window_name_define), add(window_name_describe);
     add(window_number_get), add(window_number_set), add(window_number_delete), add(window_number_define), add(window_number_describe);
-    add(style_got), add(classes_got), add(style_called), add(may_reach), add(foreign_list), add(foreign_frames);
+    add(style_got), add(classes_got), add(style_called), add(style_asked), add(computed_got), add(class_asked), add(size_got), add(side_got), add(side_set), add(may_reach), add(foreign_list), add(foreign_frames);
     add(foreign_get<Local<v8::Name>>), add(foreign_set<Local<v8::Name>>), add(foreign_query<Local<v8::Name>>), add(foreign_describe<Local<v8::Name>>);
     add(foreign_get<uint32_t>), add(foreign_set<uint32_t>), add(foreign_query<uint32_t>), add(foreign_describe<uint32_t>);
     for (char c = '!'; c <= 'z'; c++)
@@ -3422,10 +3626,11 @@ Group *group_at(nt_v8_rt *rt, uint32_t id) {
   v8::Context::Scope in_context(cx);            \
   v8::TryCatch tc(iso)
 
+World *nt_running_world(v8::Isolate *iso) { return iso->InContext() ? world_of(iso->GetCurrentContext()) : nullptr; }
 void nt_report_stop(nt_v8_rt *rt, uint32_t ms, const char *text) {
   v8::Isolate *iso = rt->iso;
   v8::HandleScope hs(iso);
-  World *w = iso->InContext() ? world_of(iso->GetCurrentContext()) : nullptr;
+  World *w = nt_running_world(iso);
   if (!w) return;
   Report r;
   r.kind = 3;
@@ -3509,8 +3714,9 @@ static void collection_begins(v8::Isolate *iso, v8::GCType type, v8::GCCallbackF
   auto *rt = static_cast<nt_v8_rt *>(data);
   rt->collecting = {steady_ns(), 0, used_bytes(iso), 0, type == v8::kGCTypeMarkSweepCompact, 0};
 }
-static void collection_ends(v8::Isolate *iso, v8::GCType, v8::GCCallbackFlags, void *data) {
+static void collection_ends(v8::Isolate *iso, v8::GCType type, v8::GCCallbackFlags, void *data) {
   auto *rt = static_cast<nt_v8_rt *>(data);
+  if (type == v8::kGCTypeMarkSweepCompact) rt->patient_until = 0;
   rt->collecting.after = used_bytes(iso);
   if (rt->collecting.before >= rt->collecting.after + kMuch) rt->dropped_much = true;
   rt->has_pool = true;
@@ -3654,8 +3860,15 @@ void nt_v8_rt_free(nt_v8_rt *rt) {
   g_isolates--;
 }
 void nt_v8_set_user(nt_v8_rt *rt, uint64_t user) { rt->user = user; }
+void nt_v8_give_way(nt_v8_rt *rt, uint64_t ns) { rt->quiet_until = steady_ns() + ns; }
+uint64_t nt_v8_gives_way(nt_v8_rt *rt) {
+  uint64_t until = std::min(rt->patient_until, rt->quiet_until);
+  if (!until) return 0;
+  uint64_t now = steady_ns();
+  return now < until ? until - now : 0;
+}
 int32_t nt_v8_pump(nt_v8_rt *rt, int32_t max) {
-  if (!rt->iso) return 0;
+  if (!rt->iso || nt_v8_gives_way(rt)) return 0;
   int32_t n = 0;
   // Each task is a turn of its own for the watcher, since it can run scripts: those of a FinalizationRegistry.
   for (bool more = true; more && n < max;) {
@@ -3707,6 +3920,8 @@ void nt_v8_start_marking(nt_v8_rt *rt) {
   rt->iso->AdjustAmountOfExternalAllocatedMemory(enough);
   rt->iso->AdjustAmountOfExternalAllocatedMemory(-enough);
   rt->live = heap_size(rt);
+  // What scripts make while V8 marks counts as alive, so it must not take long.
+  rt->patient_until = steady_ns() + 200'000'000;
 }
 void nt_v8_set_loading(nt_v8_rt *rt, int32_t on) {
   if (rt->iso) rt->iso->SetIsLoading(on != 0);
@@ -4057,6 +4272,16 @@ int32_t nt_v8_incumbent(nt_v8_rt *rt, int32_t first, nt_v8_page *o) {
   if (w) *o = w->group->page;
   return w != nullptr;
 }
+void nt_v8_terms(nt_v8_rt *rt, const uint8_t *text, size_t len) { rt->terms.assign(reinterpret_cast<const char *>(text), len); }
+void nt_v8_running_terms(nt_v8_rt *rt, nt_v8_text *o) {
+  *o = {nullptr, 0};
+  if (!rt->frame) return;
+  Enter e(rt);
+  Local<v8::Data> options;
+  if (!rt->iso->GetCurrentHostDefinedOptions().ToLocal(&options)) return;
+  rt->lent = terms_in(rt->iso, options);
+  if (!rt->lent.empty()) *o = {rt->lent.data() + 1, rt->lent.size() - 1};
+}
 // Objects that a page still held when it closed. A handle carries its slot's use count, so whoever
 // drops one later does no harm.
 static void drop_values(nt_v8_rt *rt, World *w) {
@@ -4253,10 +4478,11 @@ nt_v8_val nt_v8_run(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size_t 
     if (own && o.source == text) return o.script.Get(iso)->BindToCurrentContext()->Run(cx).ToLocal(&r) ? make(rt, r) : caught(rt, cx, tc);
   Local<v8::String> s, n;
   if (!nt_str(iso, source, len).ToLocal(&s) || !nt_str(iso, url, url_len).ToLocal(&n)) { fail_with(rt, "RangeError: the script is too large"); return 0; }
-  v8::ScriptOrigin origin = own ? own_origin(iso) : v8::ScriptOrigin(n, line ? int(line) - 1 : 0, 0, kOpen);
+  Local<v8::Data> options = own ? Local<v8::Data>() : next_options(rt);
+  v8::ScriptOrigin origin = own ? own_origin(iso) : v8::ScriptOrigin(n, line ? int(line) - 1 : 0, 0, kOpen, -1, {}, false, false, false, options);
   Local<v8::Script> script;
   std::string_view from(reinterpret_cast<const char *>(url), url_len);
-  if (Known *k = own ? nullptr : find_known(rt, s, from, line, false)) {
+  if (Known *k = own || !options.IsEmpty() ? nullptr : find_known(rt, s, from, line, false)) {
     script = k->script.Get(iso)->BindToCurrentContext();
   } else {
     bool is_ahead = !own && !code_len && nt_ahead_take(rt, text, false, [&](auto *from_ahead) { (void)v8::ScriptCompiler::Compile(cx, from_ahead, s, origin).ToLocal(&script); });
@@ -4264,7 +4490,7 @@ nt_v8_val nt_v8_run(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size_t 
     v8::ScriptCompiler::Source src(s, origin, nt_saved_code(code, code_len));
     if (!is_ahead && !v8::ScriptCompiler::Compile(cx, &src, code_len ? v8::ScriptCompiler::kConsumeCodeCache : nt_recording() ? v8::ScriptCompiler::kProduceCompileHints : v8::ScriptCompiler::kNoCompileOptions).ToLocal(&script)) return caught(rt, cx, tc);
     nt_count_code(src.GetCachedData());
-    if (!own) know(rt, s, from, line, script->GetUnboundScript(), {});
+    if (!own && options.IsEmpty()) know(rt, s, from, line, script->GetUnboundScript(), {});
   }
   if (!script->Run(cx).ToLocal(&r)) return caught(rt, cx, tc);
   if (own && rt->own_scripts.size() < 16) rt->own_scripts.push_back({std::string(text), v8::Global<v8::UnboundScript>(iso, script->GetUnboundScript())});
@@ -4387,10 +4613,11 @@ nt_v8_val nt_v8_module(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size
   NT_TRY(rt, world);
   Local<v8::String> s, n;
   if (!nt_str(iso, source, len).ToLocal(&s) || !nt_str(iso, url, url_len).ToLocal(&n)) { fail_with(rt, "RangeError: the module is too large"); return 0; }
-  v8::ScriptOrigin origin(n, 0, 0, kOpen, -1, {}, false, false, true);
+  Local<v8::Data> options = next_options(rt);
+  v8::ScriptOrigin origin(n, 0, 0, kOpen, -1, {}, false, false, true, options);
   std::string_view from(reinterpret_cast<const char *>(url), url_len);
   // From its compiled form it would keep to itself which functions ran.
-  Known *k = nt_recording() ? nullptr : find_known(rt, s, from, 0, true);
+  Known *k = nt_recording() || !options.IsEmpty() ? nullptr : find_known(rt, s, from, 0, true);
   auto keep = [&](Local<v8::Module> m) {
     rt->modules.emplace(m->GetIdentityHash(), Module{v8::Global<v8::Module>(iso, m), world, std::string(from), {}, {}});
     return make(rt, m);
@@ -4869,8 +5096,6 @@ void nt_v8_tree_moved(nt_v8_rt *rt, uint32_t group, uint32_t world, const nt_v8_
       target->nodes[n->id] = slot_of(*n);
       Local<v8::Object> o = n->handle.Get(rt->iso);
       set_near(rt, o, near_of(rt, *n, target->id));
-      // Objects such as its `style` belong to the old page.
-      o->SetInternalField(kOwn, v8::Undefined(rt->iso));
     }
 }
 void nt_v8_object_moved(nt_v8_rt *rt, nt_v8_val v, uint32_t world, nt_v8_object to) {
@@ -4995,6 +5220,34 @@ uint64_t nt_v8_roots(nt_v8_rt *rt) { return rt->roots; }
   Frame *f = (rt)->frame;    \
   if (!f || f->number) return; \
   f->answered = true
+void nt_v8_promise(nt_v8_rt *rt) { if (rt->frame) rt->frame->promises = true; }
+static void nt_keep_scroll(v8::Isolate *iso, Local<v8::Context> cx, Local<v8::Promise::Resolver> d, bool was_interrupted) {
+  Local<v8::Object> result = v8::Object::New(iso);
+  (void)result->CreateDataProperty(cx, literal(iso, "interrupted"), v8::Boolean::New(iso, was_interrupted));
+  (void)d->Resolve(cx, result);
+}
+nt_v8_val nt_v8_ret_scroll(nt_v8_rt *rt, int32_t is_there) {
+  Frame *f = rt->frame;
+  if (!f || f->number) return 0;
+  f->answered = true;
+  v8::HandleScope hs(rt->iso);
+  Local<v8::Context> cx = f->world->context.Get(rt->iso);
+  Local<v8::Promise::Resolver> d;
+  if (!v8::Promise::Resolver::New(cx).ToLocal(&d)) return 0;
+  f->rv->Set(d->GetPromise());
+  if (!is_there) return make(rt, d);
+  nt_keep_scroll(rt->iso, cx, d, false);
+  return 0;
+}
+void nt_v8_end_scroll(nt_v8_rt *rt, nt_v8_val promise, int32_t was_interrupted) {
+  Enter e(rt);
+  Local<v8::Promise::Resolver> d = request_of(rt, promise);
+  Local<v8::Context> cx;
+  if (!d.IsEmpty() && d.As<v8::Object>()->GetCreationContext(rt->iso).ToLocal(&cx)) {
+    v8::Context::Scope cs(cx);
+    nt_keep_scroll(rt->iso, cx, d, was_interrupted != 0);
+  }
+}
 void nt_v8_ret_undefined(nt_v8_rt *rt) { NT_ANSWER(rt); f->rv->SetUndefined(); }
 void nt_v8_ret_null(nt_v8_rt *rt) { NT_ANSWER(rt); f->rv->SetNull(); }
 void nt_v8_ret_bool(nt_v8_rt *rt, int32_t b) { NT_ANSWER(rt); f->rv->Set(b != 0); }
@@ -5002,6 +5255,12 @@ void nt_v8_ret_number(nt_v8_rt *rt, double d) {
   if (rt->frame && rt->frame->number) { *rt->frame->number = d; return; }
   NT_ANSWER(rt);
   f->rv->Set(d);
+}
+void nt_v8_ret_rect(nt_v8_rt *rt, double x, double y, double width, double height) {
+  NT_ANSWER(rt);
+  v8::HandleScope hs(rt->iso);
+  Local<v8::Object> o = own_blank(f->world, kOwnRect);
+  if (!o.IsEmpty() && put_sides(rt->iso, o, {x, y, width, height})) f->rv->Set(o);
 }
 void nt_v8_ret_text(nt_v8_rt *rt, const uint8_t *text, size_t len) {
   NT_ANSWER(rt);

@@ -219,7 +219,7 @@ Sharing must not change a test's result. Each way to misbehave has its own answe
 | A page | What happens | Neighbors in the lane |
 |---|---|---|
 | Trips a failed check in our Blood code | The command answers `crashed` with the trap. The context is closed | Go on |
-| Loops forever | A watchdog stops the script after 15 s of real time without a pause, or after `--script-limit`. The page goes on with its next task, and the agent reads which line it was | Wait. The wait does not count against their timeouts or their virtual time, and their replies report it as `stalled_ms` |
+| Loops forever | In `mcp` a watchdog stops the script after 15 s of real time without a pause, or after `--script-limit`. Under Playwright and `serve` it runs on, as in Chromium, until its page is closed. The page goes on with its next task, and the agent reads which line it was | Wait. The wait does not count against their timeouts or their virtual time, and their replies report it as `stalled_ms` |
 | Fills the JavaScript heap | V8 warns near the limit. We raise the limit once, stop the running script and close its context | Go on, unless the memory isn't given back. Then the lane ends |
 | Opens a dialog | Its script waits for the driver, or not at all when none listens | Wait, as above |
 | Stops at a breakpoint | Its lane waits, as Chromium's does | Wait, as above |
@@ -465,7 +465,7 @@ cell at a time.
 |---|---|---|
 | PNG | Compresses it as its own block | Compressed strips |
 | Video | Converts its cells to NV12 in the recording's own copy | That copy and two or three pixel buffers, 1.4 MB each, only while recording |
-| JPEG, for CDP's screencast, which Playwright records from | Compresses it with its own restart interval | Compressed strips |
+| JPEG, for CDP's screencast, which Playwright records from | Compresses the runs of about 128x16 px whose pixels changed, each with its own restart marker | Compressed strips, with a hash of each run |
 | Compare | Compares it with the same rows of the baseline | The differences |
 
 - **Sticky and fixed boxes and what a box scrolls have tiles of their own.** Chromium draws them apart from the page,
@@ -601,6 +601,9 @@ list dependencies.
 The front ends `nt.cdp` and `nt.mcp` only translate: bytes in, commands out, replies in, bytes out.
 They can't name `nt.driver`; `app` connects the two. `Browser.submit` never
 waits, and `Browser.turn` does one piece of work, so a page that is loading holds up no other.
+A command goes behind the tasks that its page has ready when it arrives (`nt.script.line_up`), and input before
+them, as in Chromium. Tests rely on it without knowing: what they ask one after the other sees a busy page some
+tasks later each time.
 
 `native/*` implements the services `Js`, `Raster`, `Shaper` and `Fetcher`, and only `app` and `program` connect
 the two. So every engine package builds and tests on Linux with pure Blood layers, such as
@@ -743,7 +746,7 @@ flowchart LR
   A call that takes 30 s, or a list of calls that takes 60 s, ends WebGL for the process, since nobody can stop
   compiled shader code halfway. It isn't less, since a call that reads pixels waits for the code of all shaders before it.
   SwiftShader keeps the code of every shader until its device ends, so when the last context closes and more than
-  64 MB stay, the device ends too. A new one takes about 5 ms.
+  24 MB stay, the device ends too. A new one takes about 5 ms.
 
 ### Documents that arrive slowly
 
