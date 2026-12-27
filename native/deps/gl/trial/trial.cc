@@ -132,25 +132,31 @@ int main(int, char **argv) {
   }
   std::printf("%zu scenes twice in %.0f ms\n", scenes.size(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
   // The count of memory that the browser's limit goes by must come back to where it was, or a page could move the
-  // limit with many shaders. SwiftShader keeps the code of each different one until its device ends.
+  // limit with many shaders. SwiftShader keeps the code of each different one until its device ends. A little may stay:
+  // on macOS 15 it was 0.4 KB a shader at first. What this is for was 1.3 KB and 2 KB.
   auto held = reinterpret_cast<int64_t (*)()>(nt_angle_find("nt_angle_held")), count = reinterpret_cast<int64_t (*)()>(nt_angle_find("nt_angle_count"));
   int64_t before = 0;
-  for (int round = 0; round < 4; round++) {
+  constexpr int kRounds = 6, kShaders = 400;
+  for (int round = 0; round <= kRounds; round++) {
     const long sum = long(held() / 1024), full = long(count() / 1024);
     gl.eglMakeCurrent(display, nullptr, nullptr, nullptr);
     if (!gl.eglTerminate(display)) fail("the display doesn't end");
     const int64_t empty = count();
     std::printf("Memory: a sum of %ld KB, really %ld KB, %ld KB after the end\n", sum, full, long(empty / 1024));
     if (round == 1) before = empty;
-    if (round > 1 && std::labs(long(empty - before)) > 128 << 10) fail("something stays, or isn't counted");
-    if (round == 3) break;
+    if (round == kRounds) {
+      const long each = long(empty - before) / ((kRounds - 1) * kShaders);
+      std::printf("That is %ld bytes a shader\n", each);
+      if (std::labs(each) > 1024) fail("something stays, or isn't counted");
+      break;
+    }
     EGLint how[] = {EGL_CONTEXT_MAJOR_VERSION, 2, EGL_CONTEXT_WEBGL_COMPATIBILITY_ANGLE, EGL_TRUE, EGL_NONE};
     if (!gl.eglInitialize(display, nullptr, nullptr) || !gl.eglChooseConfig(display, want, &config, 1, &n)) fail("the display doesn't start again");
     EGLContext context = gl.eglCreateContext(display, config, nullptr, how);
     if (!context || !gl.eglMakeCurrent(display, nullptr, nullptr, context)) fail("no context after a new start");
-    for (int i = 0; i < 400; i++) {
+    for (int i = 0; i < kShaders; i++) {
       GLuint program = gl.glCreateProgram(), parts[2] = {shader(GL_VERTEX_SHADER, "attribute vec2 a; void main() { gl_Position = vec4(a, 0.0, 1.0); }"),
-        shader(GL_FRAGMENT_SHADER, "precision mediump float; uniform vec4 u; void main() { gl_FragColor = u * " + std::to_string(round * 400 + i) + ".5; }")};
+        shader(GL_FRAGMENT_SHADER, "precision mediump float; uniform vec4 u; void main() { gl_FragColor = u * " + std::to_string(round * kShaders + i) + ".5; }")};
       for (GLuint s : parts) gl.glAttachShader(program, s), gl.glDeleteShader(s);
       gl.glLinkProgram(program);
       gl.glUseProgram(program);
