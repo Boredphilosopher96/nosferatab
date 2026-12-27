@@ -1,0 +1,594 @@
+/// `navigator.credentials` for passkeys: what the devices of [[nt.page.Keepers]] answer, and what drivers may
+/// change about them. After Chromium's device/fido/virtual_ctap2_device.cc, content/browser/webauth/ and
+/// content/browser/devtools/protocol/webauthn_handler.cc. The JavaScript is in `credentials.blood`.
+/// Known to be missing: ML-DSA keys. Unlike Chromium's, a device that shall prove what it is signs that with the new key itself.
+namespace nt.script
+
+const PASSKEY_PLACE: u32 = 0x7110
+const PASSKEY_ASK: u32 = 0x7111
+const PASSKEY_SAY: u32 = 0x7112
+const ON_KEEPER: u32 = 0x7113
+
+priv fn passkey_members_inside(mut t: Vec<Member>) {
+    m(mut t, "__passkeyPlace", "bS", PASSKEY_PLACE)
+    m(mut t, "__passkeyAsk", "S", PASSKEY_ASK)
+    m(mut t, "__passkeySay", "S", PASSKEY_SAY)
+    m(mut t, "__onKeeper", "f", ON_KEEPER)
+}
+
+priv fn passkey_call(c: Call, args: [Arg], text: view str) needs { Js, Ciphers } {
+    match c.op {
+        PASSKEY_PLACE => Js.ret_text(std.json.encode(key_place_of(c.host, arg_bool(args, 0), arg_text(args, 1, text))))
+        PASSKEY_ASK => {
+            if arg_text(args, 0, text) == "{\"looks\":true}" {
+                let is_inside = topmost(c.host).page.with({ mut p => p.emulated.keepers.all.any({ k => k.transport == "internal" && k.has_verification && k.is_verified }) }) ?? false
+                return Js.ret_text(std.json.encode(KeyAnswer { is_inside }))
+            }
+            let read: Result<KeyAsk, std.json.Bad> = try std.json.decode<KeyAsk>(arg_text(args, 0, text).to_owned())
+            Js.ret_text(std.json.encode(match read { .Ok(a) => answer_ask(c.host, a), .Err(_) => key_refusal("NotAllowedError") }))
+        }
+        PASSKEY_SAY => {
+            let read: Result<KeySignal, std.json.Bad> = try std.json.decode<KeySignal>(arg_text(args, 0, text).to_owned())
+            if read is .Ok(s) { follow_signal(c.host, s) }
+            Js.ret_undefined()
+        }
+        ON_KEEPER => {
+            let f = Js.keep(Value { raw: arg(args, 0).handle })
+            let _ = c.host.realm({ mut r => r.on_device.push((c.world, f)) })
+            Js.ret_undefined()
+        }
+        _ => Js.throw_type("Illegal invocation")
+    }
+}
+
+// Which page may ask
+
+/// `problem` is 1 for a place without a name, 2 for one that isn't the page's, and 3 for a frame that the page
+/// around it gave no permission.
+@derive(std.Json)
+priv struct KeyPlace { place: str, problem: u32, crosses: bool, top: str }
+
+priv fn key_place_of(h: Host, creates: bool, named: view str) -> KeyPlace {
+    let own = h.page.with({ mut p => p.asker() }) ?? nt.net.Url.blank()
+    let place = if named.is_empty() { own.host.clone() } else { std.text.ascii_lower_str(named.to_owned()) }
+    let (crosses, top, denied) = (false, own.origin(), false)
+    let feature = if creates { "publickey-credentials-create" } else { "publickey-credentials-get" }
+    let (at, inner) = (h, own.clone())
+    while around(at) is .Some(a) {
+        let found = a.host.page.with() { mut p =>
+            let outer = p.asker()
+            let said: Option<bool> = if p.doc.resolve(a.node) is .Some(n) {
+                let src = nt.net.Url.parse(p.doc.attr(n, nt.base.names.SRC) ?? "", .Some(p.base_url.clone()))
+                allowed_by(p.doc.attr(n, nt.base.names.ALLOW) ?? "", feature, outer, src, inner)
+            } else { .None }
+            let same = nt.net.same_origin(outer, inner)
+            (outer, same, said ?? same)
+        }
+        let .Some((outer, same, may)) = found else { break }
+        if !same { crosses = true }
+        if !may { denied = true }
+        top = outer.origin()
+        at = a.host
+        inner = outer
+    }
+    let problem: u32 = if denied { 3 } else if own.host.is_empty() || nt.net.is_ip(own.host) || !own.is_http() { 1 } else if fits_place(own.host, place) { 0 } else { 2 }
+    KeyPlace { place, problem, crosses, top }
+}
+
+priv fn fits_place(host: view str, place: view str) -> bool { host == place || host.ends_with(".$place") && !nt.net.is_public_suffix(place) }
+
+// What the devices answer
+
+/// All bytes are in Base64. `algorithms` and `others` are for a new key, which must not join those. `asked` are
+/// the keys that would do, or empty for any that knows its user.
+@derive(std.Json)
+priv struct KeyAsk {
+    creates: bool
+    place: str
+    /// The digest of the client data.
+    hash: str
+    attachment: str
+    resident: str
+    verification: str
+    attests: bool
+    user: Option<str>
+    user_name: Option<str>
+    user_shown: Option<str>
+    algorithms: Vec<i64>
+    keys: Vec<str>
+    /// `required`, `preferred` or empty.
+    blob: str
+    writes: Option<str>
+    prf: bool
+    salts: Vec<KeySalts>
+}
+
+/// With an empty `id` for all keys without an own row.
+@derive(std.Json)
+priv struct KeySalts { id: str, salts: Vec<str> }
+
+@derive(std.Json)
+priv struct KeyAnswer {
+    error: str = ""
+    /// Nobody answers for now.
+    waits: bool = false
+    id: str = ""
+    data: str = ""
+    proof: str = ""
+    public_key: str = ""
+    algorithm: i64 = 0
+    transports: Vec<str> = []
+    is_inside: bool = false
+    is_resident: bool = false
+    signature: str = ""
+    user: Option<str> = .None
+    has_prf: bool = false
+    prf: Vec<str> = []
+    has_blob: bool = false
+    blob: Option<str> = .None
+    wrote: bool = false
+}
+
+priv fn key_refusal(move name: str) -> KeyAnswer { KeyAnswer { error: name } }
+
+priv const ES256: i64 = -7
+priv const EDDSA: i64 = -8
+priv const ES384: i64 = -35
+priv const RS256: i64 = -257
+/// The kinds of key and the hashes in `nt_crypto.h`.
+priv const RSA_KEY: u32 = 0
+priv const P256_KEY: u32 = 1
+priv const P384_KEY: u32 = 2
+priv const ED25519_KEY: u32 = 4
+priv const SHA256_HASH: u32 = 1
+priv const SHA384_HASH: u32 = 2
+
+priv const FLAG_THERE: u8 = 1
+priv const FLAG_VERIFIED: u8 = 4
+priv const FLAG_CAN_BACK: u8 = 8
+priv const FLAG_BACKED: u8 = 16
+priv const FLAG_KEY: u8 = 64
+priv const FLAG_MORE: u8 = 128
+
+/// The model of these devices.
+priv const MODEL: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 8]
+
+priv fn from_64(text: view str) -> Vec<u8> {
+    let read: Result<Vec<u8>, std.Malformed> = try std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard)
+    read.ok() ?? []
+}
+priv fn to_64(bytes: [u8]) -> str { std.enc.base64_str(bytes, .Standard) }
+
+priv fn answer_ask(h: Host, a: KeyAsk) -> KeyAnswer needs { Ciphers } {
+    let top = topmost(h)
+    let keepers = top.page.with({ mut p => std.mem.take(mut p.emulated.keepers.all) }) ?? []
+    let news: Vec<(str, str)> = []
+    let answer = if a.creates { create_key(mut keepers, a, mut news) } else { use_key(mut keepers, a, mut news) }
+    let _ = top.page.with() { mut p =>
+        std.mem.swap(mut p.emulated.keepers.all, mut keepers)
+        p.emulated.keepers.news.append_move(std.mem.take(mut news))
+    }
+    answer
+}
+
+priv fn create_key(mut all: Vec<nt.page.Keeper>, a: KeyAsk, mut news: Vec<(str, str)>) -> KeyAnswer needs { Ciphers } {
+    let last = KeyAnswer { waits: true }
+    for i in 0..all.len() {
+        let k = all[i].clone()
+        let is_inside = k.transport == "internal"
+        if a.attachment == "platform" && (!is_inside || k.is_u2f) {
+            if is_inside { last = key_refusal("NotAllowedError") }
+            continue
+        }
+        if a.attachment == "cross-platform" && is_inside || !k.is_touched { continue }
+        let verifies = k.has_verification && k.is_verified
+        let resident = a.resident == "required" || a.resident == "preferred" && k.has_resident && (is_inside || verifies)
+        if k.has_verification && !k.is_verified || a.verification == "required" && !verifies || resident && (!k.has_resident || !is_inside && !verifies) || a.blob == "required" && !(k.has_blobs && resident) {
+            last = key_refusal("NotAllowedError")
+            continue
+        }
+        let chosen: Option<i64> = .None
+        for n in a.algorithms { if chosen.is_none() && (n == ES256 || !k.is_u2f && (n is RS256 | EDDSA | ES384)) { chosen = .Some(n) } }
+        let .Some(algorithm) = chosen else {
+            last = key_refusal("NotAllowedError")
+            continue
+        }
+        if k.keys.any({ x => x.place == a.place && a.keys.any({ id => id == to_64(x.id) }) }) { return key_refusal("InvalidStateError") }
+        let made = Ciphers.generate(match algorithm { RS256 => RSA_KEY, EDDSA => ED25519_KEY, ES384 => P384_KEY, _ => P256_KEY }, 2048, 65537)
+        let .Ok(key) = made else { return key_refusal("NotAllowedError") }
+        let .Ok(public_key) = Ciphers.public_of(key) else { return key_refusal("NotAllowedError") }
+        let id = std.crypto.sha256(public_key).to_vec()
+        let user: Option<Vec<u8>> = match a.user { .Some(u) if !k.is_u2f => .Some(from_64(u)), _ => .None }
+        if resident {
+            // A place has one key for each user.
+            for at in 0..k.keys.len() {
+                let x = k.keys[at]
+                if !x.is_resident || x.place != a.place || x.user != user { continue }
+                news.push(("credentialDeleted", "{\"authenticatorId\":\"${k.id}\",\"credentialId\":\"${to_64(x.id)}\"}"))
+                let _ = try all[i].keys.remove(at)
+                break
+            }
+        }
+        let flags = FLAG_THERE | FLAG_KEY | (if verifies { FLAG_VERIFIED } else { 0 }) | (if k.is_backed.0 { FLAG_CAN_BACK } else { 0 }) | (if k.is_backed.1 { FLAG_BACKED } else { 0 })
+        let protects = k.is_new && resident
+        let data = std.crypto.sha256(std.bytes.of_str(a.place)).to_vec()
+        data.push(if protects { flags | FLAG_MORE } else { flags })
+        push_count(mut data, if k.is_u2f { 0 } else { 1 })
+        let shows_model = !k.is_u2f && (is_inside || k.transport == "hybrid" || a.attests)
+        for b in MODEL { data.push(if shows_model { b } else { 0 }) }
+        data.push(0)
+        data.push(id.len().to_u8())
+        data.push_bytes(id)
+        data.push_bytes(cose_key(algorithm, public_key))
+        // What a device of version 2.1 says of keys that it finds by itself: they need the user or their name.
+        if protects { data.push_bytes(b"\xa1\x6bcredProtect\x03") }
+        let signed = data.clone()
+        signed.push_bytes(from_64(a.hash))
+        let proof: Vec<u8> = [0xa3]
+        push_text(mut proof, "fmt")
+        let proven = a.attests && !k.is_u2f
+        push_text(mut proof, if proven { "packed" } else { "none" })
+        push_text(mut proof, "attStmt")
+        if proven {
+            proof.push(0xa2)
+            push_text(mut proof, "alg")
+            push_number(mut proof, algorithm)
+            push_text(mut proof, "sig")
+            push_bytes(mut proof, signature_of(algorithm, key, signed) ?? [])
+        } else { proof.push(0xa0) }
+        push_text(mut proof, "authData")
+        push_bytes(mut proof, data)
+        let made_key = nt.page.Passkey { id: id.clone(), is_resident: resident, place: if k.is_u2f { "" } else { a.place.clone() }, key, user, count: 1, is_backed: k.is_backed, user_name: if k.is_u2f { Option.None } else { a.user_name.clone() }, user_shown: if k.is_u2f { Option.None } else { a.user_shown.clone() } }
+        news.push(("credentialAdded", "{\"authenticatorId\":\"${k.id}\",\"credential\":${key_json(made_key)}}"))
+        let secret = secret_of(made_key)
+        all[i].keys.push(made_key)
+        return KeyAnswer {
+            id: to_64(id), data: to_64(data), proof: to_64(proof), public_key: to_64(public_key), algorithm, is_inside, is_resident: resident
+            transports: if k.transport == "hybrid" { ["ble", "hybrid"] } else { [k.transport.clone()] }
+            has_prf: k.has_prf, prf: if a.prf && k.has_prf { salted(secret, a.salts, "") } else { [] }, has_blob: k.has_blobs && resident
+        }
+    }
+    last
+}
+
+priv fn use_key(mut all: Vec<nt.page.Keeper>, a: KeyAsk, mut news: Vec<(str, str)>) -> KeyAnswer needs { Ciphers } {
+    let last = KeyAnswer { waits: true }
+    for i in 0..all.len() {
+        let k = all[i].clone()
+        if !k.is_touched { continue }
+        let verifies = k.has_verification && k.is_verified
+        last = key_refusal("NotAllowedError")
+        if k.has_verification && !k.is_verified || !verifies && (a.verification == "required" || a.keys.is_empty()) { continue }
+        let found: Option<u64> = .None
+        if a.keys.is_empty() { found = k.keys.find_index({ x => x.is_resident && x.place == a.place }) }
+        for id in a.keys { if found.is_none() { found = k.keys.find_index({ x => (x.place == a.place || k.is_u2f) && to_64(x.id) == id }) } }
+        let .Some(at) = found else { continue }
+        all[i].keys[at].count += 1
+        let wrote = a.writes.is_some() && k.has_blobs && k.keys[at].is_resident
+        if a.writes is .Some(blob) { if wrote { all[i].keys[at].blob = .Some(from_64(blob)) } }
+        let x = all[i].keys[at]
+        let flags = (if k.spoils.2 { 0 } else { FLAG_THERE }) | (if verifies && !k.spoils.1 { FLAG_VERIFIED } else { 0 }) | (if x.is_backed.0 { FLAG_CAN_BACK } else { 0 }) | (if x.is_backed.1 { FLAG_BACKED } else { 0 })
+        let data = std.crypto.sha256(std.bytes.of_str(a.place)).to_vec()
+        data.push(flags)
+        push_count(mut data, x.count)
+        let signed = data.clone()
+        signed.push_bytes(from_64(a.hash))
+        let signature = if k.spoils.0 { Option.Some([0u8].to_vec()) } else { signature_of(algorithm_of(x.key) ?? ES256, x.key, signed) }
+        let .Some(signature) = signature else { return key_refusal("NotAllowedError") }
+        news.push(("credentialAsserted", "{\"authenticatorId\":\"${k.id}\",\"credential\":${key_json(x)}}"))
+        let id = to_64(x.id)
+        return KeyAnswer {
+            id: id.clone(), data: to_64(data), signature: to_64(signature), is_inside: k.transport == "internal"
+            user: if x.user is .Some(u) && x.is_resident { .Some(to_64(u)) } else { .None }
+            prf: if k.has_prf { salted(secret_of(x), a.salts, id) } else { [] }
+            blob: if x.blob is .Some(b) { .Some(to_64(b)) } else { .None }, wrote
+        }
+    }
+    last
+}
+
+priv fn push_count(mut out: Vec<u8>, n: u32) { for shift in [24u32, 16, 8, 0] { out.push((n >> shift & 0xff).to_u8()) } }
+
+/// Which algorithm a PrivateKeyInfo is for, told by the name of its kind.
+priv fn algorithm_of(key: [u8]) -> Option<i64> {
+    let head = key[..std.num.min(key.len(), 40)]
+    if holds(head, b"\x2a\x86\x48\xce\x3d\x03\x01\x07") { return .Some(ES256) }
+    if holds(head, b"\x06\x05\x2b\x81\x04\x00\x22") { return .Some(ES384) }
+    if holds(head, b"\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01") { return .Some(RS256) }
+    if holds(head, b"\x06\x03\x2b\x65\x70") { return .Some(EDDSA) }
+    .None
+}
+priv fn holds(all: [u8], part: [u8]) -> bool {
+    if all.len() < part.len() { return false }
+    for at in 0..all.len() - part.len() + 1 { if all[at..at + part.len()] == part { return true } }
+    false
+}
+
+/// What the key says of itself, always the same for one key. The device keeps it to itself.
+priv fn secret_of(x: nt.page.Passkey) -> Vec<u8> { std.crypto.hmac_sha256(x.key, b"hmac-secret").to_vec() }
+
+/// The answers of the `prf` extension.
+priv fn salted(secret: [u8], rows: [KeySalts], id: view str) -> Vec<str> {
+    let own = rows.find_index({ r => !id.is_empty() && r.id == id })
+    let .Some(at) = if own.is_some() { own } else { rows.find_index({ r => r.id.is_empty() }) } else { return [] }
+    [to_64(std.crypto.hmac_sha256(secret, std.crypto.sha256(prefixed(from_64(s))))) for s in rows[at].salts]
+}
+priv fn prefixed(salt: [u8]) -> Vec<u8> {
+    let out = b"WebAuthn PRF\x00".to_vec()
+    out.push_bytes(salt)
+    out
+}
+
+/// As WebAuthn has signatures: two numbers in DER for a curve, and the bytes as they are for the others.
+priv fn signature_of(algorithm: i64, key: [u8], data: [u8]) -> Option<Vec<u8>> needs { Ciphers } {
+    let .Ok(raw) = Ciphers.sign(key, if algorithm == ES384 { SHA384_HASH } else { SHA256_HASH }, -1, data) else { return .None }
+    if !(algorithm is ES256 | ES384) { return .Some(raw) }
+    let inside: Vec<u8> = []
+    let half = raw.len() / 2
+    for part in [raw[..half], raw[half..]] {
+        let at: u64 = 0
+        while at + 1 < part.len() && part[at] == 0 { at += 1 }
+        let pads = part[at] >= 128
+        inside.push(2)
+        inside.push((part.len() - at + (if pads { 1 } else { 0 })).to_u8())
+        if pads { inside.push(0) }
+        inside.push_bytes(part[at..])
+    }
+    let out: Vec<u8> = [0x30, inside.len().to_u8()]
+    out.push_bytes(inside)
+    .Some(out)
+}
+
+// CBOR, RFC 8949
+
+priv fn push_head(mut out: Vec<u8>, kind: u8, n: u64) {
+    let top = kind << 5
+    if n < 24 { out.push(top | n.to_u8()) }
+    else if n < 256 {
+        out.push(top | 24)
+        out.push(n.to_u8())
+    } else {
+        out.push(top | 25)
+        out.push((n >> 8 & 0xff).to_u8())
+        out.push((n & 0xff).to_u8())
+    }
+}
+priv fn push_text(mut out: Vec<u8>, text: view str) {
+    push_head(mut out, 3, text.len())
+    out.push_bytes(std.bytes.of_str(text))
+}
+priv fn push_bytes(mut out: Vec<u8>, bytes: [u8]) {
+    push_head(mut out, 2, bytes.len())
+    out.push_bytes(bytes)
+}
+priv fn push_number(mut out: Vec<u8>, n: i64) { if n < 0 { push_head(mut out, 1, (-1 - n).to_u64()) } else { push_head(mut out, 0, n.to_u64()) } }
+
+/// A public key as COSE has it, RFC 9053. `key` is a SubjectPublicKeyInfo, which ends with the key's numbers.
+priv fn cose_key(algorithm: i64, key: [u8]) -> Vec<u8> needs { Ciphers } {
+    let out: Vec<u8> = []
+    let end = key.len()
+    match algorithm {
+        ES256 => {
+            out.push_bytes(b"\xa5\x01\x02\x03\x26\x20\x01\x21")
+            push_bytes(mut out, key[end - 64..end - 32])
+            out.push(0x22)
+            push_bytes(mut out, key[end - 32..])
+        }
+        ES384 => {
+            out.push_bytes(b"\xa5\x01\x02\x03\x38\x22\x20\x02\x21")
+            push_bytes(mut out, key[end - 96..end - 48])
+            out.push(0x22)
+            push_bytes(mut out, key[end - 48..])
+        }
+        EDDSA => {
+            out.push_bytes(b"\xa4\x01\x01\x03\x27\x20\x06\x21")
+            push_bytes(mut out, key[end - 32..])
+        }
+        _ => {
+            let .Ok(parts) = Ciphers.take_apart(false, key) else { return [] }
+            let split = 2 + parts[0].to_u64() * 256 + parts[1].to_u64()
+            out.push_bytes(b"\xa4\x01\x03\x03\x39\x01\x00\x20")
+            push_bytes(mut out, parts[2..split])
+            out.push(0x21)
+            push_bytes(mut out, parts[split + 2..])
+        }
+    }
+    out
+}
+
+// What a place says about its keys
+
+/// PublicKeyCredential.signalUnknownCredential and its like. `keys` are those that go, or with `keeps` those that
+/// stay of a user.
+@derive(std.Json)
+priv struct KeySignal { place: str, user: Option<str>, keys: Option<Vec<str>>, keeps: bool, name: Option<str>, shown: Option<str> }
+
+priv fn follow_signal(h: Host, s: KeySignal) {
+    let _ = topmost(h).page.with() { mut p =>
+        for i in 0..p.emulated.keepers.all.len() {
+            let by = p.emulated.keepers.all[i].id.clone()
+            let at: u64 = 0
+            while at < p.emulated.keepers.all[i].keys.len() {
+                let x = p.emulated.keepers.all[i].keys[at]
+                let id = to_64(x.id)
+                let is_theirs = if s.user is .Some(u) { x.user is .Some(own) && to_64(own) == u } else { true }
+                if x.place != s.place || !is_theirs {
+                    at += 1
+                    continue
+                }
+                if s.keys is .Some(list) && list.any({ k => k == id }) != s.keeps {
+                    p.emulated.keepers.news.push(("credentialDeleted", "{\"authenticatorId\":\"$by\",\"credentialId\":\"$id\"}"))
+                    let _ = try p.emulated.keepers.all[i].keys.remove(at)
+                    continue
+                }
+                if s.name is .Some(name) {
+                    p.emulated.keepers.all[i].keys[at].user_name = .Some(name.clone())
+                    p.emulated.keepers.all[i].keys[at].user_shown = s.shown.clone()
+                    let json = key_json(p.emulated.keepers.all[i].keys[at])
+                    p.emulated.keepers.news.push(("credentialUpdated", "{\"authenticatorId\":\"$by\",\"credential\":$json}"))
+                }
+                at += 1
+            }
+        }
+    }
+}
+
+// What drivers do
+
+/// `WebAuthn.Credential` of the DevTools protocol.
+priv fn key_json(x: nt.page.Passkey) -> str {
+    let out = "{\"credentialId\":\"${to_64(x.id)}\",\"isResidentCredential\":${x.is_resident}"
+    if !x.place.is_empty() { out.push(",\"rpId\":${std.json.encode(x.place)}") }
+    out.push(",\"privateKey\":\"${to_64(x.key)}\"")
+    if x.user is .Some(u) { out.push(",\"userHandle\":\"${to_64(u)}\"") }
+    out.push(",\"signCount\":${x.count}")
+    if x.blob is .Some(b) { out.push(",\"largeBlob\":\"${to_64(b)}\"") }
+    out.push(",\"backupEligibility\":${x.is_backed.0},\"backupState\":${x.is_backed.1}")
+    if x.user_name is .Some(n) { out.push(",\"userName\":${std.json.encode(n)}") }
+    if x.user_shown is .Some(n) { out.push(",\"userDisplayName\":${std.json.encode(n)}") }
+    out.push("}")
+    out
+}
+
+@derive(std.Json)
+priv struct KeeperCall {
+    options: Option<KeeperOptions> = .None
+    authenticator_id: Option<str> = .None
+    credential_id: Option<str> = .None
+    credential: Option<KeyGiven> = .None
+    is_user_verified: Option<bool> = .None
+    enabled: Option<bool> = .None
+    is_bogus_signature: Option<bool> = .None
+    is_bad_uv: Option<bool> = .None
+    is_bad_up: Option<bool> = .None
+    backup_eligibility: Option<bool> = .None
+    backup_state: Option<bool> = .None
+}
+@derive(std.Json)
+priv struct KeeperOptions {
+    protocol: str
+    transport: str
+    ctap2_version: Option<str>
+    has_resident_key: Option<bool>
+    has_user_verification: Option<bool>
+    has_large_blob: Option<bool>
+    has_cred_blob: Option<bool>
+    has_min_pin_length: Option<bool>
+    has_prf: Option<bool>
+    automatic_presence_simulation: Option<bool>
+    is_user_verified: Option<bool>
+    default_backup_eligibility: Option<bool>
+    default_backup_state: Option<bool>
+}
+@derive(std.Json)
+priv struct KeyGiven {
+    credential_id: str
+    is_resident_credential: bool
+    rp_id: Option<str>
+    private_key: str
+    user_handle: Option<str>
+    sign_count: u32
+    large_blob: Option<str>
+    backup_eligibility: Option<bool>
+    backup_state: Option<bool>
+    user_name: Option<str>
+    user_display_name: Option<str>
+}
+
+priv const NO_KEEPER: str = "Could not find a Virtual Authenticator matching the ID"
+priv const NO_KEY: str = "Could not find a credential matching the ID"
+priv const NOT_READ: str = "Invalid parameters"
+
+@derive(std.Json)
+priv struct KeeperMessage { params: Option<KeeperCall> }
+
+/// Does what a method of the DevTools protocol's `WebAuthn` domain says. `message` is the whole call in JSON.
+/// Answers with the result in JSON, or with what is wrong.
+pub fn call_keepers(h: Host, method: view str, message: str) -> Result<str, str> needs { Js } {
+    let read: Result<KeeperMessage, std.json.Bad> = try std.json.decode<KeeperMessage>(message)
+    let .Ok(KeeperMessage { params }) = read else { return .Err(NOT_READ) }
+    let c = params ?? KeeperCall {}
+    let id: [u8; 16] = [0; 16]
+    let _ = h.with_web({ mut w => w.random.fill(mut id) })
+    let done = topmost(h).page.with({ mut p => keepers_after(mut p.emulated.keepers, method, c, uuid(id)) })
+    // Pages that wait for a device ask again.
+    if method == "addVirtualAuthenticator" { for x in family(topmost(h)) { tell_device(x, "keeper") } }
+    done ?? .Err("the page is gone")
+}
+
+/// What drivers have not heard yet.
+pub fn take_key_news(h: Host) -> Vec<(str, str)> {
+    h.page.with({ mut p => if p.emulated.keepers.news.is_empty() { [] } else { std.mem.take(mut p.emulated.keepers.news) } }) ?? []
+}
+
+priv fn keepers_after(mut k: nt.page.Keepers, method: view str, c: KeeperCall, fresh: str) -> Result<str, str> {
+    let done: Result<str, str> = .Ok("{}")
+    if method == "enable" {
+        k.is_on = true
+        return done
+    }
+    if !k.is_on { return if method == "disable" { done } else { .Err("The Virtual Authenticator Environment has not been enabled for this session") } }
+    if method == "disable" {
+        k = nt.page.Keepers {}
+        return done
+    }
+    if method == "addVirtualAuthenticator" {
+        let .Some(o) = c.options else { return .Err(NOT_READ) }
+        if !(o.protocol is "u2f" | "ctap2") { return .Err("The protocol is not valid") }
+        if !(o.transport is "usb" | "nfc" | "ble" | "hybrid" | "cable" | "internal") { return .Err("The transport is not valid") }
+        if o.ctap2_version is .Some(v) && !(v is "ctap2_0" | "ctap2_1") { return .Err("Invalid CTAP2 version") }
+        let is_new = o.ctap2_version is .Some(v) && v == "ctap2_1"
+        let (has_blobs, has_prf, has_resident) = (o.has_large_blob ?? false, o.has_prf ?? false, o.has_resident_key ?? false)
+        if o.protocol == "ctap2" && !is_new && (has_blobs || (o.has_cred_blob ?? false) || (o.has_min_pin_length ?? false) || has_prf) { return .Err("Specified options require a CTAP 2.1 authenticator") }
+        if has_blobs && !has_resident { return .Err("Specified options require an authenticator with resident key support") }
+        if o.transport == "internal" && k.all.any({ x => x.transport == "internal" }) { return .Err("Chrome only supports one internal authenticator per environment") }
+        let is_u2f = o.protocol == "u2f"
+        k.all.push(nt.page.Keeper {
+            id: fresh.clone(), is_u2f, is_new, transport: if o.transport == "cable" { "hybrid" } else { o.transport.clone() }
+            has_resident: has_resident && !is_u2f, has_verification: (o.has_user_verification ?? false) && !is_u2f, has_blobs, has_prf
+            is_verified: o.is_user_verified ?? false, is_touched: o.automatic_presence_simulation ?? true
+            is_backed: (o.default_backup_eligibility ?? false, o.default_backup_state ?? false), spoils: (false, false, false)
+        })
+        return .Ok("{\"authenticatorId\":\"$fresh\"}")
+    }
+    let named = c.authenticator_id.clone() ?? ""
+    let .Some(i) = k.all.find_index({ x => x.id == named }) else { return .Err(NO_KEEPER) }
+    match method {
+        "removeVirtualAuthenticator" => { let _ = try k.all.remove(i) }
+        "setUserVerified" => { k.all[i].is_verified = c.is_user_verified ?? false }
+        "setAutomaticPresenceSimulation" => { k.all[i].is_touched = c.enabled ?? false }
+        "setResponseOverrideBits" => { k.all[i].spoils = (c.is_bogus_signature ?? false, c.is_bad_uv ?? false, c.is_bad_up ?? false) }
+        "clearCredentials" => k.all[i].keys.clear()
+        "getCredentials" => { return .Ok("{\"credentials\":[${std.text.join([key_json(x) for x in k.all[i].keys], ",")}]}") }
+        "addCredential" => {
+            let .Some(g) = c.credential else { return .Err(NOT_READ) }
+            let place = g.rp_id.clone() ?? { return .Err("The Relying Party ID is a required parameter") }
+            if g.is_resident_credential && !k.all[i].has_resident { return .Err("The Authenticator does not support Resident Credentials.") }
+            if g.is_resident_credential && g.user_handle.is_none() { return .Err("The User Handle is required for Resident Credentials") }
+            let (id, key) = (from_64(g.credential_id), from_64(g.private_key))
+            if id.is_empty() || place.is_empty() || algorithm_of(key).is_none() || k.all[i].keys.any({ x => x.id == id }) { return .Err("An error occurred trying to create the credential") }
+            // Only a key that finds its user keeps their name.
+            let keeps = g.is_resident_credential
+            k.all[i].keys.push(nt.page.Passkey {
+                id, is_resident: keeps, place, key, count: g.sign_count, blob: match g.large_blob { .Some(b) => Option.Some(from_64(b)), .None => Option.None }
+                user: match g.user_handle { .Some(u) if keeps => Option.Some(from_64(u)), _ => Option.None }
+                is_backed: (g.backup_eligibility ?? k.all[i].is_backed.0, g.backup_state ?? k.all[i].is_backed.1)
+                user_name: if keeps { g.user_name.clone() } else { Option.None }, user_shown: if keeps { g.user_display_name.clone() } else { Option.None }
+            })
+        }
+        "getCredential" | "removeCredential" | "setCredentialProperties" => {
+            let id = from_64(c.credential_id.clone() ?? "")
+            let .Some(at) = k.all[i].keys.find_index({ x => x.id == id }) else { return .Err(NO_KEY) }
+            if method == "getCredential" { return .Ok("{\"credential\":${key_json(k.all[i].keys[at])}}") }
+            if method == "removeCredential" {
+                let _ = try k.all[i].keys.remove(at)
+                k.news.push(("credentialDeleted", "{\"authenticatorId\":\"$named\",\"credentialId\":\"${to_64(id)}\"}"))
+            } else {
+                let old = k.all[i].keys[at].is_backed
+                k.all[i].keys[at].is_backed = (c.backup_eligibility ?? old.0, c.backup_state ?? old.1)
+            }
+        }
+        _ => { return .Err("'WebAuthn.$method' wasn't found") }
+    }
+    done
+}
