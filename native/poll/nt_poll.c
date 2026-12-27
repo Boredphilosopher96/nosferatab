@@ -79,6 +79,8 @@ int32_t nt_poll_wait(nt_poll *p, int64_t wait_ns, nt_poll_event *out, size_t cap
   return n;
 }
 
+int32_t nt_poll_wait_alone(nt_poll *p, int64_t wait_ns, nt_poll_event *out, size_t cap) { return nt_poll_wait(p, wait_ns, out, cap); }
+
 void nt_poll_wake(nt_poll *p) {
   uint64_t one = 1;
   if (write(p->wake, &one, sizeof one) < 0) {}
@@ -107,7 +109,18 @@ void nt_poll_hold(nt_poll *p, int32_t on) {
 #include <sys/event.h>
 
 /* The tokens of what is no descriptor also serve as its number, which is as large as a pointer. */
-struct nt_poll { int fd; };
+struct nt_poll { int fd, has_limit; };
+
+/* The timer that ends an exact wait. Nobody else sees it. */
+#define LIMIT (UINT64_MAX - 3)
+/* An exact timer costs battery. Three frames of a display need it, longer waits don't. */
+#define LONGEST_EXACT 50000000
+
+#ifdef NOTE_CRITICAL
+#define EXACT (NOTE_NSECONDS | NOTE_CRITICAL) /* Not joined with other timers. */
+#else
+#define EXACT NOTE_NSECONDS
+#endif
 
 static int change(nt_poll *p, uint64_t ident, int filter, int flags, uint32_t fflags, int64_t data, uint64_t token) {
   struct kevent e;
@@ -139,32 +152,48 @@ int32_t nt_poll_watch(nt_poll *p, int32_t fd, uint64_t token, uint32_t was, uint
   return ok;
 }
 
-int32_t nt_poll_wait(nt_poll *p, int64_t wait_ns, nt_poll_event *out, size_t cap) {
+static int32_t wait_for(nt_poll *p, const struct kevent *first, int64_t wait_ns, nt_poll_event *out, size_t cap) {
   struct kevent got[MOST];
+  int count = 0;
   /* The system refuses waits that are too long. */
   if (wait_ns > 86400000000000) wait_ns = 86400000000000;
   struct timespec t = {.tv_sec = (time_t)(wait_ns / 1000000000), .tv_nsec = (long)(wait_ns % 1000000000)};
-  int n = kevent(p->fd, NULL, 0, got, cap < MOST ? (int)cap : MOST, wait_ns < 0 ? NULL : &t);
+  int n = kevent(p->fd, first, first ? 1 : 0, got, cap < MOST ? (int)cap : MOST, wait_ns < 0 ? NULL : &t);
   if (n < 0) return errno == EINTR ? 0 : -1;
   for (int i = 0; i < n; i++) {
+    if (got[i].filter == EVFILT_TIMER && (uint64_t)got[i].ident == LIMIT) {
+      p->has_limit = 0;
+      /* The system refused the change, and hasn't waited. */
+      if (got[i].flags & EV_ERROR) return wait_for(p, NULL, wait_ns, out, cap);
+      continue;
+    }
     int reads = got[i].filter == EVFILT_READ;
     /* A plain hang-up is something to read: whoever does gets the last bytes, then the end. */
     int broken = got[i].flags & EV_ERROR || (got[i].flags & EV_EOF && (!reads || got[i].fflags));
-    out[i].token = (uint64_t)(uintptr_t)got[i].udata;
-    out[i].what = (reads ? NT_POLL_READ : got[i].filter == EVFILT_WRITE ? NT_POLL_WRITE : 0) | (broken ? NT_POLL_BROKEN : 0);
+    out[count].token = (uint64_t)(uintptr_t)got[i].udata;
+    out[count++].what = (reads ? NT_POLL_READ : got[i].filter == EVFILT_WRITE ? NT_POLL_WRITE : 0) | (broken ? NT_POLL_BROKEN : 0);
   }
-  return n;
+  return count;
+}
+
+int32_t nt_poll_wait(nt_poll *p, int64_t wait_ns, nt_poll_event *out, size_t cap) { return wait_for(p, NULL, wait_ns, out, cap); }
+
+/* The timeout of kevent ends 1 to 2 ms late, a critical timer 0.05 ms (M1 Max, macOS 27). */
+int32_t nt_poll_wait_alone(nt_poll *p, int64_t wait_ns, nt_poll_event *out, size_t cap) {
+  int exact = wait_ns > 0 && wait_ns <= LONGEST_EXACT;
+  struct kevent e;
+  /* One that is left from a wait that ended early would end this one. */
+  if (!exact && !p->has_limit) return wait_for(p, NULL, wait_ns, out, cap);
+  EV_SET(&e, (uintptr_t)LIMIT, EVFILT_TIMER, exact ? EV_ADD | EV_ONESHOT : EV_DELETE, exact ? EXACT : 0, exact ? wait_ns : 0, NULL);
+  p->has_limit = exact;
+  /* The timeout is only there in case the timer never comes. */
+  return wait_for(p, &e, exact ? wait_ns + LONGEST_EXACT : wait_ns, out, cap);
 }
 
 void nt_poll_wake(nt_poll *p) { change(p, NT_POLL_WAKE, EVFILT_USER, 0, NOTE_TRIGGER, 0, NT_POLL_WAKE); }
 
 void nt_poll_timer(nt_poll *p, uint64_t ns) {
-#ifdef NOTE_CRITICAL
-  uint32_t unit = NOTE_NSECONDS | NOTE_CRITICAL; /* Not joined with other timers. */
-#else
-  uint32_t unit = NOTE_NSECONDS;
-#endif
-  change(p, NT_POLL_TIMER, EVFILT_TIMER, EV_ADD | EV_ONESHOT, unit, (int64_t)(ns ? ns : 1), NT_POLL_TIMER);
+  change(p, NT_POLL_TIMER, EVFILT_TIMER, EV_ADD | EV_ONESHOT, EXACT, (int64_t)(ns ? ns : 1), NT_POLL_TIMER);
 }
 
 void nt_poll_hold(nt_poll *p, int32_t on) {
