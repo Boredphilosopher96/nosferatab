@@ -1,61 +1,82 @@
 # Nosferatab
 
-A headless browser for coding agents that test web apps. An agent opens a page, clicks through it, and asks why it
-looks wrong or why it is slow. It gets short answers: the element, the value, and the line of CSS or script
-behind it. It also takes screenshots, compares versions and records videos.
+A headless browser for coding agents that test web apps end to end. It runs pages on V8, lays them
+out and paints them with its own engine written in [Blood](https://github.com/anomalyco/blood), and
+answers questions about style, layout, console, network and performance quickly.
 
-It runs scripts on V8, and does layout and painting with its own engine, written in
-[Blood](https://github.com/anomalyco/blood), to look as in Chromium. It is not made for scraping.
+It renders what Chromium renders, pixel by pixel wherever it can. It is not built for scraping.
 
-**Status: early.** When a page uses something that it doesn't support yet, it says so. Nothing is published: you
-build it yourself.
+**Status: usable, not released.** You build it yourself. It runs Playwright suites, serves agents over MCP and
+compares deployments.
 
-## Install
+- Target: Apple silicon Macs, macOS 15 or later. Linux x86-64 is used for development and tests only. Other chips and systems come later.
+- First steps, other agents, signing, and what to do when something looks wrong: [docs/getting-started.md](docs/getting-started.md)
+- Examples with a small React app: [examples/README.md](examples/README.md)
+- What agents and scripts can do with it: [docs/agent-surface.md](docs/agent-surface.md)
+- Design: [docs/architecture.md](docs/architecture.md), speed and memory: [docs/performance.md](docs/performance.md)
+- Sign-ins, profiles and the sandbox: [docs/sign-ins.md](docs/sign-ins.md)
+- Contributing, for people and agents: [AGENTS.md](AGENTS.md)
 
-For Macs with an M chip and macOS 15 or later:
+## Install it
 
 ```sh
 git clone https://github.com/Boredphilosopher96/nosferatab
-nosferatab/tools/install.sh     # builds it, some ten minutes, and says first where everything goes
+nosferatab/tools/install.sh            # builds it, some ten minutes, and says first where everything goes
+nosferatab doctor localhost:5173       # does it work here, and with your app?
 ```
 
-## Use
-
-Give it to Claude Code, start your app, and ask for a test:
-
-<!-- check -->
-```sh
-claude mcp add nosferatab -- nosferatab mcp
-```
-
-> Open localhost:5173 with nosferatab. Does the filter work, and does anything look wrong?
-
-Or without an agent:
-
-<!-- check -->
-```sh
-nosferatab doctor http://localhost:5173/                             # does it work, and with this page?
-nosferatab capture http://localhost:5173/ --wait idle --out shots    # one picture
-nosferatab run examples/table.json                                   # many steps
-```
-
-- [Getting started](docs/getting-started.md): other agents, Playwright, signing, and what to do when something
-  looks wrong
-- [Examples](examples/README.md): a virtual table, a canvas chart, two versions compared, a video, a slow page
-- [What each tool answers](docs/agent-surface.md)
-- [Passwords and sign-ins](docs/sign-ins.md)
-
-## Work on it
-
-[AGENTS.md](AGENTS.md) has the rules, for people and agents, [docs/architecture.md](docs/architecture.md) the design.
-It is for Macs with an M chip. Linux x86-64 is used for development and tests only, and other systems come later.
+Or build it step by step, to work on it:
 
 ```sh
 tools/install-blood.sh                 # Blood 0.0.23 into ~/.local/blood, checksum verified
 export PATH="$HOME/.local/blood:$PATH"
+native/deps/build.sh                   # V8, Skia, text, crypto and decoders, by checksum
 blood pkg fetch                        # dependencies pinned in package.lock
-blood check && blood test
-tools/build.sh && out/nosferatab --version   # what is shipped: a crash ends one page, not the process
+tools/build.sh                         # the program, out/nosferatab
 ```
 
-MIT licensed. `nosferatab licenses` prints the licenses of what is inside.
+## Use it
+
+**With Playwright**, without a change to the tests: name the program where Chromium's would be.
+
+```js
+// playwright.config.js
+use: { launchOptions: { executablePath: '/path/to/nosferatab' } }
+```
+
+**With an agent**, over the Model Context Protocol:
+
+```sh
+claude mcp add nosferatab -- /path/to/nosferatab mcp
+```
+
+**From the command line:**
+
+```sh
+nosferatab capture http://localhost:5173 --out shot        # picture, boxes, styles and a report
+nosferatab run examples/table.json                         # the steps of a file, with what each must answer
+nosferatab compare https://app.example https://preview.app.example --out check   # what a deployment changed
+nosferatab serve --port 9222                               # for whatever speaks Chrome's DevTools Protocol
+nosferatab --help                                          # all commands
+```
+
+## How close, how fast
+
+Against the pinned Chromium 161, on 27 December 2026:
+
+| | Chromium | Nosferatab |
+|---|---|---|
+| A Playwright suite as CI runs it, 4 workers, all tests pass (M1 Max) | 6.5 s | 3.2 s |
+| The same with two tests that fail and are tried again | 8.2 s | 4.7 s |
+| Peak memory while an app is developed with Vite (M1 Max) | 196 to 208 MB | 81 to 82 MB |
+| Export a chart of 2,000 elements as a picture (M1 Max) | 1.27 s | 0.83 s |
+| Superset's own 126 Playwright tests (Linux): time, peak memory | 423 s, 1,411 MB | 379 s, 976 MB |
+| 34 of Grafana's own Playwright tests (Linux): time, peak memory | 151 s, 1,850 MB | 90 s, 987 MB |
+
+Of the web platform tests that this Chromium passes and that we count, 94.5% pass here (52,543 of 55,576 files over HTTP).
+Never counted: Web Audio, WebRTC, MediaSource, WebCodecs, WebAuthn and speculation rules.
+
+**What is missing:** WebRTC, `MediaRecorder`, Web Audio, streaming video and WebGPU. A `<video>` plays by the clock with all
+its events, but shows its poster and no picture. Whatever else a page uses and we lack is named in the report of `capture`.
+
+MIT licensed. [Notices](THIRD-PARTY-NOTICES.md) of what is ported or linked, and `nosferatab licenses` prints all the texts.

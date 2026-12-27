@@ -1,8 +1,8 @@
 # Architecture
 
 Companions: [agent surface](agent-surface.md), [sign-ins and the sandbox](sign-ins.md), [compiled scripts](compiled-scripts.md),
-[warm starts](warm-starts.md) (a design only), [performance](performance.md), [work packages](work-packages.md). The interfaces themselves are code: each package's contract file is
-named below, and the code wins where this text lags.
+[warm starts](warm-starts.md) (a design only) and [performance](performance.md). The interfaces themselves are code: each
+package's contract file is named below, and the code wins where this text lags.
 
 ## 1. The problem
 
@@ -61,18 +61,17 @@ which is the worst property a testing tool can have. C keeps B's design and make
   It names the elements whose computed styles differ, and the boxes where the two layouts first part.
   It is optional and off by default.
 
-### How close we will get, and when
+### How close are we?
 
-| Stage | What matches Chromium |
+| What | State on 27 December 2026 |
 |---|---|
-| Milestone 1 | Static pages with block and inline layout: every box exact, plain fills exact, text exact or with a small, recorded tolerance |
-| Wave 2 done | Typical app pages: flex, grid, positioning, web fonts, images, forms, gradients, shadows, transforms |
-| Wave 3 done | Most of what component libraries use: tables, SVG icons, transitions, shadow DOM, canvas 2D |
-| After that | WebGL 1 and 2, equal to Chromium's software drawing in every pixel of the map and chart libraries we tried |
-| Not planned | WebGPU, video playback. PDF files (`page.pdf`) work, `window.print` does nothing. The ledger reports them |
+| Harness fixtures | All boxes and computed styles are equal. On Linux 182 of 192 pictures are, and the harness shows what differs in the rest |
+| Web platform tests | 94.5% of the counted files that the pinned Chromium passes over HTTP. `harness/wpt/expected.json` holds them |
+| Whole apps | Grafana's and Superset's own Playwright suites run. Their failures are compared with Chromium's one by one |
+| WebGL 1 and 2 | Equal to Chromium's software drawing in every pixel of the map and chart libraries we tried |
+| Not there | WebRTC, `MediaRecorder`, Web Audio, MediaSource, decoded video, WebGPU. `window.print` does nothing. The ledger reports them |
 
-We give no dates, since we haven't measured our own pace yet. The share of harness fixtures that pass is the
-progress figure to trust. Two risks stand out:
+The checks that CI holds are the figure to trust, not this table. Two risks stand out:
 
 - **Skia versions.** Skia is compiled from the commit and with the settings of the reference Chromium
   (`native/deps/skia`). Both decide the last bits of curves, blurs and blending. When the reference moves,
@@ -119,7 +118,7 @@ that has run one script takes 5.8 MB. Another V8 isolate takes 1.7 to 2.0 MB, an
 inside an isolate about 0.3 MB (that one measured on Linux). So a page can't have its own process, and
 most pages can't have their own isolate either.
 
-| `--isolation` | What a context has to itself | 10 contexts | 50 contexts | A crash in our code ends | A page stuck in a loop stalls |
+| Isolation | What a context has to itself | 10 contexts | 50 contexts | A crash in our code ends | A page stuck in a loop stalls |
 |---|---|---|---|---|---|
 | `process` | Process, thread, isolate | 83 MB | 415 MB | Itself | Nobody |
 | `thread` | Thread, isolate | 27 MB | 113 MB | Itself | Nobody |
@@ -127,7 +126,8 @@ most pages can't have their own isolate either.
 | *Lightpanda, measured* | *Process* | *35 MB* | *136 MB* | | |
 | *Chromium, measured* | *Process, partly shared* | *432 MB* | *1,974 MB* | | |
 
-Our figures add up measured parts, with 0.3 MB for a page of 1,000 elements and 1.5 MB for fonts. V8's
+Only `shared` is built. The other two are what we decided against. Our figures add up measured parts, with
+0.3 MB for a page of 1,000 elements and 1.5 MB for fonts. V8's
 own part of `shared` was then measured on the M1 Max, with a collection when a page has loaded and
 compressed pointers: 5.2 MB for 1 context, 10.1 for 10 and 32 for 50. That leaves us about 6 MB at 10 and
 24 MB at 50 for everything else. The totals become a promise only when `lanes` measures them.
@@ -290,8 +290,17 @@ such requests `native/tls/nt_http.c` speaks plain HTTP/1.1 itself. That saves ab
 each, since libcurl does much that they don't need and asks the system several times whether there is news.
 Everything else goes to libcurl: other machines, TLS, WebSocket,
 proxies, and requests whose headers change how they are sent. A page that needs none of it doesn't even load
-libcurl. Both send the same request and give the same events, except that only libcurl offers Brotli and
-Zstandard, where the system's has them.
+libcurl. Both send the same request and give the same events.
+
+**Who unpacks an answer?** We do, for both ways, in `native/tls/nt_unpack.cc`: gzip and deflate with the system's zlib,
+Brotli and Zstandard with the decoders of the pinned Chromium, built by `native/deps/build.sh`. Before, libcurl
+unpacked its answers itself, and macOS's is built without the newer two. So a server sent our pages more bytes than Chromium's, and a file
+came under another name in caches that go by `Vary`. As in Chromium, only https and the same machine are asked for them.
+
+**What happens when an answer comes faster than the page reads it?** Its pieces wait in a queue, and beyond a limit the
+socket has to wait. libcurl offers to keep the piece it is handing over (`CURL_WRITEFUNC_PAUSE`), but it loses that piece
+when the server closes the connection meanwhile, and reports success. So we always take the piece, and pause the
+socket once libcurl's turn is over. A page with 8 MB that its scripts haven't heard of yet doesn't look for more.
 
 ### Scripts without an end
 
@@ -832,9 +841,6 @@ when it is certain that they are HTML and no driver may replace them.
   `m` and `M` in the tables mean what `S` and `E` do, and also hand over the object itself, so that Blood can
   tell a `TrustedHTML` from a string that reads the same. `Js.code` tells V8 what a `TrustedScript` holds.
 
-Not there yet: the other sinks (`document.write`, `DOMParser`, `srcdoc`, `script.src`, `eval` of strings), the
-`trusted-types` directive, report-only policies and violation events.
-
 ### Device pixels
 
 **At a device pixel ratio of 2, where does a 0.5 px border go?** Two answers are possible. Style can
@@ -1107,7 +1113,7 @@ Three things look like machine details and need care:
 
 Order of authority: the pinned Chromium, then the standard, then our taste.
 
-1. **Port, don't invent.** Layout and paint follow the Blink files named in the work packages, with
+1. **Port, don't invent.** Layout and paint follow the Blink files named in the comments of each package, with
    `LayoutUnit` arithmetic and the same rounding at the same points. Two correct layouts that round
    differently are one pixel apart, and one pixel is a failed comparison.
 2. **Compare structure before pixels.** The harness checks computed styles, then boxes, then pixels.
@@ -1118,7 +1124,7 @@ Order of authority: the pinned Chromium, then the standard, then our taste.
 
 Pages under test are mostly the user's own, but they load third-party code, so treat them as hostile.
 
-- The process will run in a macOS sandbox, and passwords stay in a second process that no page code reaches.
+- On macOS the process runs in a sandbox, and passwords stay in a second process that no page code reaches.
   [Sign-ins](sign-ins.md) has the design and what is built.
 - Page-derived keys use `std.SecureMap`. Nesting, node counts and list lengths have limits.
 - Arithmetic on page data saturates (`Lu`) or wraps on purpose. An overflow trap ends the context.
@@ -1126,9 +1132,9 @@ Pages under test are mostly the user's own, but they load third-party code, so t
   The real head and body of an answer from another site stay in `engine/script/truths.blood`. A `Response`
   has only a number for them, which the Cache API and service workers hand back. For the same reason each
   operation checks by itself whose cache, registration or request a number means.
-- V8 comes prebuilt with pointer compression, as in Chromium, and without its own sandbox. The
-  process boundary is the only strong defense. A hostile page can reach the other contexts of its
-  process, so contexts that must not trust each other need `--isolation process`.
+- V8 is built with pointer compression and its own sandbox, as in Chromium (`native/deps/v8`). The process
+  boundary is still the only strong defense, and all contexts of a browser share one process. So contexts that
+  must not trust each other need browsers of their own.
 - Blood is pre-alpha with known gaps in its ownership checker. CI pins one version, and the risky
   pieces, parsers and the page handle, get fuzz tests.
 

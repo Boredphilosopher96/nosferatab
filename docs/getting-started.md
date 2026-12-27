@@ -66,7 +66,7 @@ const browser = await chromium.connectOverCDP('http://127.0.0.1:9222');
 ```
 
 Nearly all of Playwright works, and [What each tool answers](agent-surface.md) says more about it. Pages have no WebRTC, `MediaRecorder`, Web
-Audio or streamed video yet.
+Audio, WebGPU or streamed video yet.
 
 ## Use it on the command line
 
