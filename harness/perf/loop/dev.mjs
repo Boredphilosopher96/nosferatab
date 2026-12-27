@@ -13,7 +13,7 @@ const step = async (name, f) => {
   const t = performance.now()
   try { await f(); (times[name] ??= []).push(performance.now() - t) } catch (e) { problems[name] = e.message.split('\n')[0].slice(0, 160) }
 }
-// An editor saves at some time after the last update. Vite drops a change that comes while it handles one.
+// An editor saves at some time after the last update. Vite drops a change that comes within 50 ms of the last one, or while it handles one.
 const pause = () => new Promise((r) => { setTimeout(r, 150) })
 const change = (file, f) => { const at = path.join(source, file); fs.writeFileSync(at, f(fs.readFileSync(at, 'utf8'))) }
 const open = () => (process.env.CDP ? chromium.connectOverCDP(process.env.CDP) : chromium.launch({ executablePath: process.env.BROWSER }))
@@ -40,6 +40,7 @@ if (page) {
   let title = 'Settings'
   const rename = (to) => { change('Settings.jsx', (s) => s.replace(`<h1>${title}</h1>`, `<h1>${to}</h1>`)); title = to }
   for (let i = 1; i <= 8; i++) {
+    await pause()
     await step('change a component until it shows', async () => { rename(`Settings ${i}`); await wait(page, title) })
     await step('check: two clicks, a text, a style', async () => {
       await page.getByRole('tab', { name: 'Appearance' }).click()

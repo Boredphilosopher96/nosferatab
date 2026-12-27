@@ -392,8 +392,10 @@ struct Kept { uint32_t tmpl, ready; };
 // each full collection, and has none for modules.
 // The text of a long script, see nt_v8_sources.cc.
 constexpr size_t kShareText = 2 << 10;
+struct Shared;
 struct SharedText {
-  std::string bytes;
+  std::shared_ptr<const Shared> all;
+  std::string_view bytes;
   size_t code;   // the first so many bytes are what V8 compiles, and after them comes at most a source map
   size_t units;  // of UTF-16 in the code
   bool is_ascii, is_latin;
