@@ -4282,10 +4282,13 @@ static bool collect_worlds(nt_v8_rt *rt, size_t most) {
   if (!rt->litter) return false;
   size_t enough = rt->unlittered + std::max(most, std::min(rt->unlittered, kMuchLitter));
   if (heap_size(rt) < enough) return false;
-  collect_once(rt);
-  // V8 may have been marking since before the world closed, and then that collection only ends this and keeps
-  // what was alive when it began.
-  if (rt->live >= enough) collect_once(rt);
+  // Twice if the first one let too little go. V8 may have been marking since before the world closed, and then that
+  // collection only ends this and keeps what was alive when it began. And what V8's threads optimize holds its
+  // function, and with that the whole page: the notice drops what waits or is done, but not what a thread is at.
+  for (int i = 0; i < 2 && (!i || rt->live >= enough); i++) {
+    rt->iso->ContextDisposedNotification(v8::ContextDependants::kSomeDependants);
+    collect_once(rt);
+  }
   rt->litter = false;
   return true;
 }
