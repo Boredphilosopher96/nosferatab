@@ -70,6 +70,10 @@ NT_API void nt_sk_font_bounds(uint32_t font, float size, const uint16_t *glyphs,
 NT_API size_t nt_sk_font_axes(uint32_t font, nt_sk_axis *out, size_t cap);
 /* Copies a table of the font to `out` and returns its size, or 0 when the font has none. */
 NT_API size_t nt_sk_font_table(uint32_t font, uint32_t tag, uint8_t *out, size_t cap);
+/* The same without a copy where the system has the font's file in memory. The bytes stay until nt_sk_font_table_drop gets
+ * what this returns, which is NULL when the font has no such table. */
+NT_API void *nt_sk_font_table_hold(uint32_t font, uint32_t tag, const uint8_t **bytes, size_t *n);
+NT_API void nt_sk_font_table_drop(void *held);
 
 /* Keeps a copy of a PNG, JPEG, WebP, GIF, BMP or ICO file under a number that the caller picks, in
  * place of what had that number before. Returns 0 when it is none of them. `orientation` is EXIF's,
