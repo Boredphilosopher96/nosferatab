@@ -2,7 +2,7 @@
 
 Times what people and agents do with Playwright, in the pinned Chromium and in ours, and says whose time it is.
 
-    node harness/perf/loop/measure.mjs --browser out/nosferatab [--only regression,ci,memory,dev,recordings,compare] [--runs 3] [--json FILE]
+    node harness/perf/loop/measure.mjs --browser out/nosferatab [--only regression,plain,ci,memory,dev,recordings,compare] [--runs 3] [--json FILE]
     node harness/perf/loop/measure.mjs --browser out/nosferatab --only dev --names chromium,ours,lightpanda
 
 Build the program with `tools/build.sh` first. The first run installs the packages of this folder.
@@ -11,6 +11,7 @@ Close other programs. It needs 4 cores.
 
 - **regression**: an app was deployed again. Takes pictures of the version before, compares them with the new one,
   then runs the whole suite with one worker and records a video of every test.
+- **plain**: the suite with 1 worker and no videos or traces. A page that isn't recorded can skip waits.
 - **ci**: the suite with 4 workers. Traces, pictures and videos of failures, and two tests that fail twice.
 - **memory**: the most memory that the suite needs with 1, 4 and 8 workers (proportional set size on Linux,
   phys_footprint on macOS).
