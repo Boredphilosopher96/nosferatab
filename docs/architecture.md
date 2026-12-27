@@ -68,7 +68,8 @@ which is the worst property a testing tool can have. C keeps B's design and make
 | Milestone 1 | Static pages with block and inline layout: every box exact, plain fills exact, text exact or with a small, recorded tolerance |
 | Wave 2 done | Typical app pages: flex, grid, positioning, web fonts, images, forms, gradients, shadows, transforms |
 | Wave 3 done | Most of what component libraries use: tables, SVG icons, transitions, shadow DOM, canvas 2D |
-| Not planned | WebGL, WebGPU, video playback. PDF files (`page.pdf`) work, `window.print` does nothing. The ledger reports them |
+| After that | WebGL 1 and 2, equal to Chromium's software drawing in every pixel of the map and chart libraries we tried |
+| Not planned | WebGPU, video playback. PDF files (`page.pdf`) work, `window.print` does nothing. The ledger reports them |
 
 We give no dates, since we haven't measured our own pace yet. The share of harness fixtures that pass is the
 progress figure to trust. Two risks stand out:
@@ -534,6 +535,32 @@ transitions. Both kinds need the style of the element *without* them again and a
 two steps are apart. Every frame leaves a style behind that nobody needs. `Styles.sweep` collects them
 when 2048 have piled up, so a long recording takes no more memory than a short one.
 
+#### How does an animation follow scrolling?
+
+How far the page is scrolled is known only after layout, but animations change layout. So each frame takes a snapshot
+after its layout (`Page.follow_lines`, `engine/page/timelines.blood`): for each timeline, where it is, and which px of
+scrolling are its start and end (`nt.style.Seen`). Until the next snapshot every animation and every script is told
+that and nothing newer. If a snapshot moves boxes, the frame looks again, at most three times. The way of an element
+through its scroll container, with what sticks around it, is `Tree.passage` in `nt.layout`.
+
+In `nt.style` an animation with such a timeline has a `Line`. Its times are px of scrolling, not ms, so the timing model stays
+the same, and scripts see percentages. Keyframes such as `entry 10%` have no place until a snapshot, and then get a key
+set of their own (`settle_keys`). Timelines that scripts make are kept in `Page.lines`. A page without any of this pays
+one comparison per frame.
+
+### How does a page change its state with a view transition?
+
+The old state must stay on the screen after its elements are gone. When the old state is captured, each element
+that takes part is painted alone into a display list and from that into a picture (`Raster.keep_picture`), at
+the scale of the window. The new state needs no picture: it is a plane (`PLANE_CAPTURED`) that is painted live where its
+pseudo-element is. The `::view-transition` tree is ordinary pseudo-elements (`Pseudo.View`) with styles that `nt.page`
+writes, so animating it is the work of the cascade and the animations that were there before.
+
+`engine/page/view.blood` knows who takes part and where, `engine/script/view_ops.blood` the promises and when each step
+comes. While the callback of a transition runs, the document has no frames, and a screenshot or a recording shows
+the old state, as in Chromium. A transition between two documents hands `Carried` from the old page to the new one.
+A transition of one element (`BoxGroup.scope`) puts its tree below that element and holds nothing else.
+
 ### What happens when a script writes style sheets?
 
 A parsed sheet can be edited: `insertRule` parses only the new rule and puts it into the sheet's
@@ -711,8 +738,53 @@ three bitmaps and not hundreds.
 in a canvas through its SVG effects, which round otherwise. So both read the same parsed value, and
 `nt.paint.canvas_filter` writes words of its own for the canvas.
 
-Not there yet, and in the ledger when a page uses them: `url()` in `filter`, WebGL, WebP output, and font
+Not there yet, and in the ledger when a page uses them: `url()` in `filter`, WebP output, and font
 properties other than spacing and `fontVariantCaps`.
+
+### WebGL
+
+**Chromium has a process and a graphics driver for WebGL. What do we need, without a GPU?** The same two layers
+that Chromium uses when it has none either: ANGLE turns OpenGL into Vulkan and checks calls as WebGL asks for,
+and SwiftShader is a Vulkan driver that compiles shaders for the CPU. Both come from the commits of the pinned
+Chromium and with its settings (`native/deps/gl`), because they decide each pixel, as Skia does elsewhere.
+
+They take 11 MB on Linux and more on a Mac, and most pages never ask for them. So nothing of them runs before the first
+context, not even their constructors, and a page without WebGL pays only for the disk. They are a part of the program:
+macOS trusts the program's signature with the Keychain, and could not vouch for a library beside it.
+
+```mermaid
+flowchart LR
+  subgraph page thread
+    js["webgl_js.blood, webgl2_js.blood: check arguments, keep what scripts can ask back"] --> buf["Buffer of words"]
+    show["Page.show_canvas"]
+  end
+  subgraph WebGL's thread
+    run["nt_sk_gl.cc: checks every word"] --> angle[ANGLE] --> swift[SwiftShader]
+  end
+  buf -->|"full, a question, or the end of a task"| run
+  swift -->|"picture, once per frame"| show --> list["Display list, as an image"]
+```
+
+- **Why a buffer?** A map makes many hundred calls for a frame, and most answer nothing. A call that does answer, such as
+  `readPixels`, empties the buffer and waits. Everything else goes on while the other thread draws. What JavaScript
+  already knows, such as the bound texture, it answers alone.
+- **Why words and no pointers?** The words are the only way in. Names, sizes and ranges are checked behind them, so
+  the reading side can move to a process of its own one day without a change to the JavaScript side. That is how
+  Chromium's command buffer works. Today it runs in the page's process, inside the sandbox, so a flaw in ANGLE or
+  SwiftShader is a flaw of that process. `--no-webgl` closes this way for pages that one doesn't trust.
+- **Why one interface for both versions?** `WebGL2RenderingContext` has all calls of version 1, with a few more rules.
+  `tools/gen-webgl.py` writes the calls that only pass numbers on, for both sides, from Khronos' interface files.
+- **Limits.** 16 contexts for a page, after which the oldest is lost, as in Chromium. 2 GB of memory for all contexts,
+  which ANGLE and SwiftShader count themselves (`native/deps/gl/rest.cc`), 256 MB of waiting calls, 4 MB for a shader.
+  Draws only queue their work, so the thread waits for it from time to time (`Context::pause`), sooner when it is
+  slow. A list that isn't done after 50 s then costs its context only, not the WebGL of other pages.
+  A call that takes 30 s, or a list of calls that takes 60 s, ends WebGL for the process, since nobody can stop
+  compiled shader code halfway. It isn't less, since a call that reads pixels waits for the code of all shaders before it.
+  Machine code isn't counted: about 2.7 MB for a shader of 400 lines, and the last 1,000 or so are kept.
+  SwiftShader keeps the source of every shader until its device ends, so when the last context closes and more than
+  24 MB stay, the device ends too. A new one takes about 5 ms.
+- **A system without its object?** `native/deps/lock.txt` names one for each system, built and compared with Chromium by
+  the `gl` workflow. Where it has none, `native/deps/gl/none.cc` stands in, and pages get no context.
 
 ### Documents that arrive slowly
 
@@ -797,6 +869,13 @@ column, side by side. A box that is in more than one column then has a fragment 
 balanced columns is a search: a first pass without an end tells how tall the content is, further passes
 stretch the columns until everything fits. Those take boxes from the first pass as they are when no
 column ends inside of them (`reuse.blood`), so three columns cost hardly more than one.
+
+**What has rows is cut afterwards.** The content of a flex container, a grid or a table is first laid out in
+one piece. If a column ends inside of it, `pages.blood` goes through its rows and moves down what may not
+stay, back to the last good place if a break would fall on a bad one. An item or a cell with the end of a
+column in it is laid out again where it is (`relay`), as part of the strip. Columns inside of columns know
+where the outer ones end and make a row of their own for each. Absolutely positioned boxes wait until the
+columns around their containing block are done and are then cut themselves (`positioned.blood`).
 
 `Tree.column_rules` has one rectangle for each line between two columns (`column-rule`), sorted by the
 fragment of the container. They can't come from the fragments, since an empty column still has a line.

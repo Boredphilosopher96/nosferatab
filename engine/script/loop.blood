@@ -93,6 +93,35 @@ priv fn hear_beside_tasks(h: Host) needs { std.sys.Fs, std.sys.Clock, nt.net.Fet
     if is_due == .Some(true) { let _ = h.page.with({ mut p => p.pump_answers() }) }
 }
 
+/// How long the page's own tasks go before what otherwise has its turn when none is in line: the load, news of the
+/// store and of fonts. In Chromium these don't wait for them at all.
+priv const REST_PATIENCE: u64 = 50_000_000
+/// How long a task that `load` waits for stands behind the others. Each turn of an endless page can add one,
+/// as a new `style` does.
+priv const LOAD_TASK_PATIENCE: u64 = 1_000_000_000
+
+/// Does what waits for a rest in a page whose tasks lead to new ones for ever, such as messages it sends to itself.
+/// Answers how many tasks to pass over for one that the load waits for, or `None` when something was done.
+priv fn rest_beside_tasks(h: Host) -> Option<u64> needs { Js, nt.text.Shaper } {
+    let state = h.realm() { mut r =>
+        // A frame's clock is that of its page and has long been running when the frame is made.
+        let is_new = r.rested_at == 0
+        if is_new || r.jobs.is_empty() || !r.loader.is_under_way() { r.unloaded_at = r.time.now }
+        if is_new || r.jobs.is_empty() { r.rested_at = r.time.now }
+        let loads = r.time.now >= r.unloaded_at + REST_PATIENCE
+        let held: Option<u64> = if loads { r.first_load_job() } else { .None }
+        if loads && held.is_none() {
+            r.unloaded_at = r.time.now
+        } else if r.time.now < r.rested_at + REST_PATIENCE {
+            return (false, if r.time.now >= r.unloaded_at + LOAD_TASK_PATIENCE { held ?? 0 } else { 0 })
+        }
+        r.rested_at = r.time.now
+        (true, 0)
+    }
+    let (is_due, skipped) = state ?? (false, 0)
+    if is_due && (hear_storage(h) || hear_databases(h) || settle_fonts(h) || advance_load(h)) { .None } else { .Some(skipped) }
+}
+
 priv fn step(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper } {
     let clock = std.sys.Clock.now()
     let at = h.realm() { mut r =>
@@ -113,6 +142,8 @@ priv fn step(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetc
     let owes_styles = h.page.with({ mut p => p.owes_styles() }) == .Some(true)
     let owes_layout = h.page.with({ mut p => p.owes_layout() }) == .Some(true)
     let wanted = others || checks
+    let views = views_hold(h)
+    if views is .Some(at) && h.realm({ mut r => r.time.now >= at }) == .Some(true) { step_views(h, VIEWS_LATE) }
     let held = frames_are_held(h)
     let compiling = count_compiling(h)
     let frame = h.realm() { mut r =>
@@ -160,7 +191,12 @@ priv fn step(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetc
     let compiles = waits_for_compiler(h, 0)
     let is_stuck = compiles && (compiling == 0 || h.realm({ mut r => r.jobs.len() <= compiling }) != .Some(false))
     if !compiles && lets_others_hear(h) { return .Wait { until: h.realm({ mut r => r.time.now }) } }
-    let job: Option<Option<Job>> = if is_stuck { .None } else { h.realm({ mut r => r.next_job(if compiles { compiling } else { 0 }) }) }
+    let skipped: u64 = 0
+    if !compiles {
+        let .Some(n) = rest_beside_tasks(h) else { return .Ran }
+        skipped = n
+    }
+    let job: Option<Option<Job>> = if is_stuck { .None } else { h.realm({ mut r => r.next_job(if compiles { compiling } else { skipped }) }) }
     if job is .Some(.Some(j)) {
         run_job(h, j)
         return .Ran
@@ -195,6 +231,7 @@ priv fn step(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetc
             r.time.idle = false
             return Option.Some(Option.Some(std.num.min(at ?? later, later)))
         }
+        if views is .Some(last) { at = .Some(std.num.min(at ?? last, last)) }
         // A server doesn't hurry along, so a script's time limit for an answer must not either.
         let may_hurry = !held && !awaited && !r.watched
         // What runs beside the page, or comes over an open connection, must not lose a race against a timer.
@@ -357,8 +394,8 @@ priv fn event_name(k: nt.style.HappeningKind) -> view str {
 /// Dispatches what a transition or an animation has to say, at the element even if it is out of the
 /// document by now.
 priv fn send(h: Host, move x: nt.style.Happening) needs { Js } {
-    let name = h.page.with({ mut p => if p.doc.resolve(x.who) is .Some(_) { Option.Some(p.names.intern(event_name(x.kind))) } else { Option.None } })
-    let .Some(.Some(atom)) = name else { return }
+    let name = h.page.with({ mut p => if p.doc.resolve(x.who) is .Some(_) { Option.Some((p.names.intern(event_name(x.kind)), pseudo_text_of(p, x.who.node, x.pseudo))) } else { Option.None } })
+    let .Some(.Some((atom, pseudo))) = name else { return }
     let moves = x.kind <= .TransitionCancel
     let interface = if moves { TRANSITION_EVENT } else { ANIMATION_EVENT }
     let made = h.realm() { mut r =>
@@ -369,7 +406,6 @@ priv fn send(h: Host, move x: nt.style.Happening) needs { Js } {
         }
     }
     let .Some(.Some(id)) = made else { return }
-    let pseudo = pseudo_text(x.pseudo)
     set_event_field(h, id, field_key(interface, if moves { "propertyName" } else { "animationName" }), .Text { text: x.name })
     set_event_field(h, id, field_key(interface, "animation"), .Number { number: x.row.to_f64() * 4_294_967_296.0 + x.serial.to_f64() })
     set_event_field(h, id, field_key(interface, "elapsedTime"), .Number { number: x.elapsed / 1000.0 })
@@ -569,7 +605,7 @@ priv fn begin_moment(h: Host) {
 /// What the pointer is over and `scroll` events come first. Then transitions and animations move, send
 /// their events, and the callbacks run, which all get the same time. What starts in this frame is
 /// styled last, and its time begins now.
-priv fn run_frame(h: Host) needs { Js, nt.text.Shaper, std.sys.Clock } {
+fn run_frame(h: Host) needs { Js, nt.text.Shaper, std.sys.Clock } {
     let _ = h.realm() { mut r =>
         r.last_frame = if r.time.stepped { r.time.now / FRAME * FRAME } else { r.time.now }
         r.frame_at = .None
@@ -593,6 +629,7 @@ priv fn run_frame(h: Host) needs { Js, nt.text.Shaper, std.sys.Clock } {
     // So what a task changed starts to move in this frame, also with the caret in a field.
     if picked_range(h) != NO_RANGE { let _ = h.page.with({ mut p => if p.moves() { p.settle_styles() } }) }
     begin_moment(h)
+    let _ = h.page.with({ mut p => p.follow_lines(true) })
     let happened = h.page.with({ mut p => std.mem.take(mut p.styles.motion.happened) }) ?? []
     // What scripts ended or canceled themselves is older, but not than its start.
     let begun: u64 = 0
@@ -614,8 +651,10 @@ priv fn run_frame(h: Host) needs { Js, nt.text.Shaper, std.sys.Clock } {
     run_callbacks(h, time ?? 0.0)
     note_drawing(h, true)
     after_frame(h)
+    step_views(h, VIEWS_FRAME)
     start_lazy_frames(h)
     check_focus(h)
+    show_gl(h)
     let _ = h.page.with({ mut p => p.end_frame() })
     if wants_motion_call(h, false) { call_motion(h, 2.0) }
 }

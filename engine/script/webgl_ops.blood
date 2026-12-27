@@ -1,0 +1,228 @@
+/// The engine's side of `WebGLRenderingContext`. What scripts call is in webgl_js.blood. It writes calls into
+/// a buffer, which is emptied here when a script asks for something, when somebody reads the canvas, and at the
+/// end of each frame.
+namespace nt.script
+
+pub const GL_OPS: u32 = 0x30c0
+const GL_OPS_END: u32 = 0x30d0
+pub const GL_START: u32 = 0x30c0
+pub const GL_WAKE: u32 = 0x30c1
+pub const GL_RUN: u32 = 0x30c2
+pub const GL_ASK: u32 = 0x30c3
+pub const GL_READ: u32 = 0x30c4
+pub const GL_SOURCE: u32 = 0x30c5
+pub const GL_LOSE: u32 = 0x30c6
+pub const GL_REVIVE: u32 = 0x30c7
+pub const GL_RESIZE: u32 = 0x30c8
+pub const GL_WIDTH: u32 = 0x30c9
+pub const GL_HEIGHT: u32 = 0x30ca
+pub const GL_CANVAS: u32 = 0x30cb
+/// Makes and shows what all contexts of a page wrote down. No script calls it.
+pub const GL_FRAME: u32 = 0x30cc
+
+/// Where the script of a context writes its calls: how many words are used, then those.
+@derive(Copy)
+pub struct GlBuffer {
+    pub owner: nt.base.NodeRef
+    pub words: Value
+    /// There may be something in it.
+    pub is_awake: bool
+    /// Scripts drew since the page last showed it.
+    pub is_due: bool
+}
+
+/// Makes the calls that wait in the buffer of this canvas, unless it has none. False when the context is lost.
+priv fn drain_gl(mut p: nt.page.Page, h: Host, i: u64) -> bool needs { Js, nt.paint.Raster } {
+    let owner = p.canvases.all[i].node
+    let buffer = h.with_web() { mut w =>
+        let .Some(at) = w.gl.find_index({ b => b.owner == owner && b.is_awake }) else { return Option.None }
+        w.gl[at].is_awake = false
+        Option.Some(w.gl[at].words)
+    }
+    if buffer is .Some(.Some(words)) { return run_words(mut p, i, words) }
+    p.run_gl(i, [])
+}
+
+/// Makes the calls in a buffer, and empties it.
+priv fn run_words(mut p: nt.page.Page, i: u64, words: Value) -> bool needs { Js, nt.paint.Raster } {
+    let bytes: Vec<u8> = []
+    if !Js.read_bytes(words, mut bytes) || bytes.len() < 4 { return false }
+    let end = (bytes[0].to_u64() | bytes[1].to_u64() << 8 | bytes[2].to_u64() << 16 | bytes[3].to_u64() << 24) * 4
+    let _ = Js.write_bytes(words, [1, 0, 0, 0])
+    if end < 4 || end > bytes.len() { return false }
+    p.run_gl(i, bytes[4..end])
+}
+
+/// Everything that scripts called so far, for who reads the canvas.
+fn catch_up_gl(mut p: nt.page.Page, h: Host, i: u64) needs { Js, nt.paint.Raster } {
+    if p.canvases.all[i].used_for == .WebGl { let _ = drain_gl(mut p, h, i) }
+}
+
+/// Whether [[show_gl]] has something to do.
+pub fn has_gl(h: Host) -> bool { h.with_web({ mut w => w.gl.any({ b => b.is_due }) }) ?? false }
+
+/// The end of a frame: the page shows what its scripts drew. Only calls from JavaScript can draw, so this is one.
+pub fn show_gl(h: Host) needs { Js } {
+    if !has_gl(h) { return }
+    let world = main_world(h)
+    let (f, this) = (Js.host_function(world, GL_FRAME, 0.0), Js.undefined())
+    if invoke(h, world, f, this, []) is .Some(v) { Js.drop_value(v) }
+    Js.drop_value(this)
+    Js.drop_value(f)
+}
+
+fn show_all_gl(mut p: nt.page.Page, h: Host) needs { Js, nt.paint.Raster } {
+    let _ = h.with_web({ mut w => for at in 0..w.gl.len() { w.gl[at].is_due = false } })
+    for i in 0..p.canvases.all.len() {
+        if p.canvases.all[i].used_for != .WebGl { continue }
+        let _ = drain_gl(mut p, h, i)
+        // Chromium's compositor takes no picture of a canvas that is on no page.
+        if p.connected(p.canvases.all[i].node).is_some() { p.present_gl(i) }
+    }
+    // Buffers of canvases that are gone.
+    let dead = h.with_web() { mut w =>
+        let dead: Vec<Value> = []
+        for b in w.gl { if p.doc.resolve(b.owner).is_none() { dead.push(b.words) } }
+        w.gl.retain({ b => p.doc.resolve(b.owner).is_some() })
+        dead
+    } ?? []
+    for v in dead { Js.drop_value(v) }
+}
+
+/// The row of the canvas whose context `this` is.
+priv fn gl_canvas(mut p: nt.page.Page, c: Call) -> Option<u64> needs { Js } {
+    let owner = with_row(c, { mut row => if row.what is .Context2d { owner } { Option.Some(owner) } else { Option.None } }) ?? .None
+    if owner is .Some(r) {
+        if p.doc.resolve(r) is .Some(node) {
+            if p.canvases.find(node) is .Some(i) { if p.canvases.all[i].used_for == .WebGl { return .Some(i) } }
+        }
+    }
+    Js.throw_type("Illegal invocation")
+    .None
+}
+
+fn gl_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) needs { Js, nt.paint.Raster, nt.text.Shaper } {
+    if c.op == GL_FRAME { return show_all_gl(mut p, c.host) }
+    let .Some(i) = gl_canvas(mut p, c) else { return }
+    let owner = p.canvases.all[i].node
+    match c.op {
+        GL_START => {
+            let words = Js.keep(Value { raw: arg(args, 0).handle })
+            let old = c.host.with_web() { mut w =>
+                let old = w.gl.find_index({ b => b.owner == owner })
+                let before = if old is .Some(at) { Option.Some(w.gl[at].words) } else { Option.None }
+                w.gl.retain({ b => b.owner != owner })
+                w.gl.push(GlBuffer { owner, words, is_awake: false, is_due: false })
+                before
+            }
+            if old is .Some(.Some(v)) { Js.drop_value(v) }
+            Js.ret_number((p.canvases.all[i].attributes >> nt.canvas.GL_SHIFT).to_f64())
+        }
+        GL_WAKE => {
+            if p.canvases.all[i].gl.context == 0 { return Js.ret_bool(false) }
+            let _ = c.host.with_web({ mut w => for at in 0..w.gl.len() { if w.gl[at].owner == owner {
+                w.gl[at].is_awake = true
+                w.gl[at].is_due = true
+            } } })
+            Js.ret_bool(true)
+        }
+        GL_RUN => Js.ret_bool(run_words(mut p, i, Value { raw: arg(args, 0).handle }))
+        GL_ASK | GL_READ => {
+            if !drain_gl(mut p, c.host, i) { return Js.ret_null() }
+            let context = p.canvases.all[i].gl.context
+            let answer = nt.paint.Raster.wait_gl(context)
+            let .Some(size) = answer.size else {
+                p.lose_gl(i)
+                return Js.ret_null()
+            }
+            let bytes = Vec.filled<u8>(size, 0)
+            nt.paint.Raster.take_gl(context, mut bytes)
+            if answer.is_text { return Js.ret_text(std.text.from_utf8_lossy(bytes)) }
+            let _ = Js.write_bytes(Value { raw: arg(args, 0).handle }, bytes)
+            if c.op == GL_READ { Js.ret_bool(true) } else { Js.ret_number((size / 4).to_f64()) }
+        }
+        GL_SOURCE => gl_source(mut p, c, args, text)
+        GL_LOSE => p.lose_gl(i)
+        GL_REVIVE => Js.ret_bool(p.canvases.all[i].gl.context != 0 || p.open_gl(i))
+        GL_RESIZE => if drain_gl(mut p, c.host, i) { p.resize_gl(i, num(args, 0).to_u32_sat(), num(args, 1).to_u32_sat()) }
+        GL_WIDTH => Js.ret_number(p.gl_buffer(i).0.to_f64())
+        GL_HEIGHT => Js.ret_number(p.gl_buffer(i).1.to_f64())
+        _ => {
+            // An element that no script saw belongs to an `OffscreenCanvas`.
+            if with_objects(c.host.objects, { mut o => o.has_offscreen(owner) }) == .Some(true) { ret_object(c, OFFSCREEN_CANVAS, .Offscreen { owner }) }
+            else { ret_node(mut p, c, owner.node) }
+        }
+    }
+}
+
+/// The pixels of a picture for a texture, `R G B A`, from the top. `this`, the picture, whether to premultiply them,
+/// where to write width, height and whether it comes as it is, and the name of the method. Undefined for what is no
+/// picture, and null for one without anything in it.
+priv fn gl_source(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) needs { Js, nt.paint.Raster, nt.text.Shaper } {
+    let from = arg(args, 0)
+    let is_bitmap = arg_is(from, IMAGE_BITMAP)
+    let node = canvas_node(p, c, from)
+    let is_offscreen = arg_is(from, OFFSCREEN_CANVAS)
+    let is_canvas = is_offscreen || p.doc.is_html(node, nt.base.names.CANVAS)
+    let is_video = p.doc.is_html(node, nt.base.names.VIDEO)
+    if !is_bitmap && !is_canvas && !is_video && !p.doc.is_html(node, nt.base.names.IMG) { return Js.ret_undefined() }
+    // Videos have no pictures yet.
+    if is_video { return Js.ret_null() }
+    if !is_bitmap && !is_canvas {
+        p.take_ready_images()
+        if p.images.shown(p.doc.handle(node)) is .Some(shown) { if p.images.get(shown.row).state == .Broken { return Js.ret_null() } }
+    }
+    // An SVG file without a size, in an element without one, gives an empty texture.
+    let is_drawing = p.images.shown(p.doc.handle(node)) is .Some(row) && p.images.get(row.row).vector.is_some()
+    let has_size = p.doc.attr(node, nt.base.names.WIDTH).is_some() || p.doc.attr(node, nt.base.names.HEIGHT).is_some()
+    let shown: (f64, f64) = (300.0, 150.0)
+    if is_drawing { shown = (shown_length(mut p, node, true), shown_length(mut p, node, false)) }
+    let found = source_of(mut p, c, from, if is_drawing && !has_size { (0.0, 0.0) } else { shown }, node)
+    let .Some(s) = found else { return if is_drawing { ret_gl_source(c, args, 0, 0, false, []) } else { Js.ret_null() } }
+    if s.is_tainted {
+        return Js.throw_dom("SecurityError", if is_canvas { "Tainted canvases may not be loaded." } else if is_bitmap { "The ImageBitmap contains cross-origin data, and may not be loaded." } else { "The image element contains cross-origin data, and may not be loaded." })
+    }
+    let own = nt.canvas.NO_IMAGE
+    let (w, h) = if is_drawing { (shown.0.to_u32_sat(), shown.1.to_u32_sat()) } else { (s.width.to_u32_sat(), s.height.to_u32_sat()) }
+    if w == 0 || h == 0 { return ret_gl_source(c, args, 0, 0, is_bitmap, []) }
+    let image = s.image
+    // A bitmap was made for one or the other.
+    let premultiplied = if is_bitmap { !bitmap_of(c, from).is_plain } else { arg(args, 1).number.to_u32_sat() & 1 != 0 }
+    let pixels = Vec.filled<u8>(if w.to_u64() * h.to_u64() > 1 << 28 { 0 } else { w.to_u64() * h.to_u64() * 4 }, 0)
+    let done = !is_canvas && !is_bitmap && s.file.is_none() && nt.paint.Raster.read_image(image, w, h, premultiplied, arg(args, 1).number.to_u32_sat() & 2 == 0, mut pixels)
+    if !done && !is_canvas && !is_bitmap {
+        let made = if s.file.is_some() { in_pixels(mut p, s, shown.0, shown.1) } else {
+            let x = nt.canvas.Context.new(w, h, false)
+            x.state.smooth = false
+            x.send_smoothing()
+            x.image(s.image, (s.width, s.height), [0.0, 0.0, s.width, s.height], [0.0, 0.0, s.width, s.height])
+            Option<Source>.Some(Source { image: drawn(w, h, x, 0), ..s })
+        }
+        let .Some(m) = made else { return Js.ret_null() }
+        own = m.image
+        image = own
+        w = m.width.to_u32_sat()
+        h = m.height.to_u32_sat()
+    }
+    // What the context holds, not times the alpha and back, which would lose bits.
+    if !premultiplied && s.canvas is .Some(i) && p.canvases.all[i].used_for == .WebGl && p.canvases.all[i].attributes & nt.canvas.GL_PREMULTIPLIED == 0 {
+        image = p.copy_gl_plain(i)
+        premultiplied = true
+    }
+    if !done && image != nt.canvas.NO_IMAGE && w.to_u64() * h.to_u64() <= 1 << 28 {
+        pixels = Vec.filled<u8>(w.to_u64() * h.to_u64() * 4, 0)
+        let area = nt.base.PxRect { x: 0, y: 0, w: w.to_i32(), h: h.to_i32() }
+        done = nt.paint.Raster.read_canvas(image, area, if premultiplied { nt.canvas.READ_PREMULTIPLIED } else { 0 }, mut pixels)
+    }
+    if own != nt.canvas.NO_IMAGE { p.canvases.old.push(own) }
+    p.free_bitmaps()
+    if !done { return Js.ret_null() }
+    ret_gl_source(c, args, w, h, is_bitmap, pixels)
+}
+
+priv fn ret_gl_source(c: Call, args: [Arg], w: u32, h: u32, is_bitmap: bool, pixels: [u8]) needs { Js } {
+    let told: Vec<u8> = []
+    for v in [w, h, if is_bitmap { 1 } else { 0 }] { told.push_u32_le(v) }
+    let _ = Js.write_bytes(Value { raw: arg(args, 2).handle }, told)
+    ret_own(Js.bytes(c.world, pixels))
+}

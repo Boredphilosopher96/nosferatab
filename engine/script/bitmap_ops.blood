@@ -7,6 +7,7 @@ namespace nt.script
 priv fn make_bitmap(mut p: nt.page.Page, c: Call, args: [Arg]) needs { Js, nt.paint.Raster, nt.text.Shaper } {
     let found: Option<Source> = .None
     let own = nt.canvas.NO_IMAGE
+    let plain: Vec<u8> = []
     let (dw, dh) = (num(args, 8), num(args, 9))
     match num(args, 1).to_u32_sat() {
         0 => {
@@ -39,11 +40,12 @@ priv fn make_bitmap(mut p: nt.page.Page, c: Call, args: [Arg]) needs { Js, nt.pa
             x.put_pixels(pixels, w.to_u64() * each, 0, 0, nt.base.PxRect { x: 0, y: 0, w: w.to_i32(), h: h.to_i32() }, format)
             own = drawn(w, h, x, format)
             found = .Some(Source { image: own, width: w.to_f64(), height: h.to_f64(), canvas: .None, can_change: true, is_tainted: false, format })
+            if format == 0 { plain = pixels }
         }
         _ => {
             let file: Vec<u8> = []
             let _ = Js.read_bytes(Value { raw: arg(args, 0).handle }, mut file)
-            found = source_in_file(mut p, move file)
+            found = source_in_file(mut p, move file, num(args, 10).to_u32_sat() & 8 != 0, mut plain)
             if found is .Some(s) { own = s.image }
         }
     }
@@ -66,11 +68,29 @@ priv fn make_bitmap(mut p: nt.page.Page, c: Call, args: [Arg]) needs { Js, nt.pa
     if flags & 1 != 0 { x.set_matrix(nt.canvas.Matrix { d: -1.0, f: th, ..nt.canvas.IDENTITY }) }
     x.image(s.image, (s.width, s.height), from, [0.0, 0.0, tw, th])
     let format = s.format & ~nt.canvas.OPAQUE
-    let image = drawn(width, height, x, format)
+    // Colors that are not multiplied by alpha, in the source's size: one that scales takes them from the scaled pixels.
+    let is_plain = flags & 8 != 0 && format == 0
+    let whole = nt.base.PxRect { x: 0, y: 0, w: s.width.to_i32_sat(), h: s.height.to_i32_sat() }
+    if is_plain && plain.is_empty() && (tw, th) == (w, h) && whole.w.to_u64() * whole.h.to_u64() <= 1 << 28 {
+        plain = Vec.filled<u8>(whole.w.to_u64() * whole.h.to_u64() * 4, 0)
+        if !nt.paint.Raster.read_image(s.image, whole.w.to_u32(), whole.h.to_u32(), false, true, mut plain) && !nt.paint.Raster.read_canvas(s.image, whole, 0, mut plain) { plain = [] }
+    }
+    let image = nt.canvas.NO_IMAGE
+    if is_plain && !plain.is_empty() && (tw, th) == (w, h) {
+        image = nt.paint.Raster.keep_pixels(width, height, cut_out(plain, whole, from, width, height, flags & 1 != 0))
+    } else {
+        image = drawn(width, height, x, format)
+        if is_plain && image != nt.canvas.NO_IMAGE {
+            let pixels = Vec.filled<u8>(width.to_u64() * height.to_u64() * 4, 0)
+            let _ = nt.paint.Raster.read_canvas(image, nt.base.PxRect { x: 0, y: 0, w: width.to_i32(), h: height.to_i32() }, 0, mut pixels)
+            p.canvases.old.push(image)
+            image = nt.paint.Raster.keep_pixels(width, height, pixels)
+        }
+    }
     if own != nt.canvas.NO_IMAGE { p.canvases.old.push(own) }
     if image == nt.canvas.NO_IMAGE { return Js.throw_dom("InvalidStateError", "The ImageBitmap could not be allocated.") }
     forget_paints(mut p, c)
-    ret_object(c, IMAGE_BITMAP, .Bitmap { picture: nt.canvas.Picture { image, width, height, is_tainted: s.is_tainted, format } })
+    ret_object(c, IMAGE_BITMAP, .Bitmap { picture: nt.canvas.Picture { image, width, height, is_tainted: s.is_tainted, format, is_plain } })
     p.free_bitmaps()
 }
 
@@ -90,8 +110,27 @@ priv fn drawn(width: u32, height: u32, x: nt.canvas.Context, format: u32) -> nt.
     still
 }
 
+/// The part `from` of pixels that fill `whole`, clear where there are none. A side below 0 reaches the other way.
+priv fn cut_out(pixels: [u8], whole: nt.base.PxRect, from: [f64], width: u32, height: u32, is_turned: bool) -> Vec<u8> {
+    let (left, top) = (std.num.min(from[0], from[0] + from[2]).to_i32_sat().to_i64(), std.num.min(from[1], from[1] + from[3]).to_i32_sat().to_i64())
+    let (w, h) = (width.to_i64(), height.to_i64())
+    let out = Vec.filled<u8>(width.to_u64() * height.to_u64() * 4, 0)
+    let (first, last) = (std.num.clamp(-left, 0, w), std.num.clamp(whole.w.to_i64() - left, 0, w))
+    if first >= last { return out }
+    for y in 0..h {
+        let row = top + if is_turned { h - 1 - y } else { y }
+        if row < 0 || row >= whole.h.to_i64() { continue }
+        let at = ((row * whole.w.to_i64() + left + first) * 4).to_u64()
+        let to = ((y * w + first) * 4).to_u64()
+        let n = ((last - first) * 4).to_u64()
+        let line = out.items.slice_mut(to, to + n)
+        line.copy_from(pixels[at..at + n])
+    }
+    out
+}
+
 /// Decodes a file into a bitmap that the caller frees.
-priv fn source_in_file(mut p: nt.page.Page, move file: Vec<u8>) -> Option<Source> needs { nt.paint.Raster } {
+priv fn source_in_file(mut p: nt.page.Page, move file: Vec<u8>, is_plain: bool, mut plain: Vec<u8>) -> Option<Source> needs { nt.paint.Raster } {
     let key = p.images.key_of("nt:createImageBitmap")
     let row = p.images.add(key)?
     let _ = p.images.arrived(row, move file, false, false, true, { _ => Option.None })
@@ -100,6 +139,10 @@ priv fn source_in_file(mut p: nt.page.Page, move file: Vec<u8>) -> Option<Source
     if image.state == .Ready {
         let (width, height) = image.info.natural()
         p.send_images()
+        if is_plain {
+            plain = Vec.filled<u8>(width.to_u64() * height.to_u64() * 4, 0)
+            if !nt.paint.Raster.read_image(p.images.id(row), width, height, false, true, mut plain) { plain = [] }
+        }
         // What the raster has goes with the row, so the pixels move to a bitmap.
         let x = nt.canvas.Context.new(width, height, false)
         let all: [f64; 4] = [0.0, 0.0, width.to_f64(), height.to_f64()]

@@ -29,6 +29,11 @@ bool nt_sk_play_seen(SkCanvas &canvas, const uint8_t *list, size_t words, const 
 inline bool is_canvas(uint32_t id) { return id >> 31; }
 // The pixels of a canvas as they are now, or null.
 sk_sp<SkImage> nt_sk_canvas_image(uint32_t canvas);
+// Whether its lowest row is the first, as Chromium's compositor gets the pictures of WebGL. Only what
+// draws a canvas in a page knows about that.
+bool nt_sk_canvas_low_first(uint32_t canvas);
+// Whether it belongs to a WebGL context without alpha.
+bool nt_sk_canvas_is_solid(uint32_t canvas);
 // The same in the order of images.
 sk_sp<SkImage> nt_sk_canvas_pixels(uint32_t canvas);
 // Drops the copies that the one above made, if nobody asked for them since.
