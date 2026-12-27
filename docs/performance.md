@@ -222,14 +222,27 @@ None of these was a slow loop. So look for work that nobody needs before you mak
 - **Frames without a wait** (`Timeline.hurry`). For 8 frames after a command, the page's clock moves on to the
   next frame when the page waits for nothing else. The page still sees frames 16.7 ms apart, and its timers,
   `Date` and `performance.now()` move along. It doesn't happen while a request is open, since servers don't
-  hurry, nor while somebody records. While a button is held it is 1 frame, because pages measure how long a drag
-  takes.
+  hurry, nor while something moves in a recording. While a button is held it is 1 frame, because pages measure how long a drag
+  takes. While the driver goes from one step to the next, a timer that came early this way waits until the
+  system's clock is there too (`Realm.take_timers`): an app that takes the focus 200 ms after a click must not do it
+  in the middle of steps that Chromium finishes before. While the driver only waits for a script's promise, while a look
+  of its is kept (`turn_ahead`), or once page and driver were still for 15 ms, no timer waits.
 - **Short timers without a wait** (`HEAD_START` in timers.blood). React holds back a part of a page that it loads later
   for up to 300 ms after a placeholder shows. Playwright looks after 20, 50, 100, 100 and then 500 ms, so it just missed
   such a page and waited for another half second. From the start of a page to the first input its clock skips timers, 300
   ms in all. Not after input, because between the keys of a word no time may pass for a search field that waits for
   the last one. Not within 15 ms of a command, so that a test which asks right after a load sees the placeholder. And not
-  with a request or connection open, a worker, a frame, or a recording. A suite of 27 tests went from 14.9 to 12.2 s.
+  with a request or connection open, a worker, a frame, or something that moves in a recording. A suite of 27 tests went from
+  14.9 to 12.2 s.
+- **Questions that wait here** (`agent/driver/looks.blood`). An assertion that isn't true yet, or an action on an element
+  that isn't there yet, makes Playwright ask again after 20, 50, 100, 100 and every 500 ms, and sleep in between: what is
+  there after 280 ms is seen after 770. The question only reads, so the driver keeps it, asks it again whenever the page
+  comes to rest after it did something, and answers as soon as it is true, or after 400 ms. While it waits nobody acts on
+  the page, so the page's clock moves on to its next timer, also after input, by 1 s at most for one question. Errors go
+  out at once, other commands go on, and the same limits as above apply. It knows Playwright's functions by their text;
+  one that it doesn't know is answered as ever. The same 27 tests: 7.2 s without videos (Chromium 16.1), and with
+  videos and traces 10.5 instead of 15.0 s (Chromium 18.5). With 4 workers, two failing tests and retries, 6.9 s instead
+  of 8.4 (Chromium 10.5). What is left of a test there is mostly the server's answers and Playwright's video encoder.
 - **The compiler sees the whole program.** Blood inlines nothing from one source file into another without
   `--lto thin`. With it a page takes 14 to 23% fewer instructions. Profiles for the compiler (`--pgo`) add nothing.
 

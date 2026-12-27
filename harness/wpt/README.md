@@ -45,4 +45,7 @@ CI does `check --every 8` for each pull request: an eighth of the files, always 
 takes under two minutes on four cores, and all of them take about twelve. Tests that need a second or more aren't listed. On a new machine,
 `./prepare.sh` downloads the tests and adds their host names.
 
+What passes over HTTPS is in [expected-tls.json](expected-tls.json). `check --tls` and `expect --tls` use it, and CI runs a
+quarter of it, 400 files in half a minute.
+
 `expect` only raises numbers. Lowering one by hand needs a reason in the pull request.

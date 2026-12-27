@@ -70,6 +70,22 @@ the working folder or the one for temporary files. `fps` is 30 unless you name a
 On Linux there is no H.264 encoder yet, only one that keeps every sample: 26 tests took 136 MB, the largest 14 MB.
 Use Playwright's `video: 'on'` there. Its WebM files took 1.5 MB for the same tests, and GitHub shows them too.
 
+## Signing in with a passkey
+
+Chromium's virtual authenticator works as in its own guide. Nothing leaves the browser's memory, and the keys of the
+computer are never asked:
+
+```js
+const session = await page.context().newCDPSession(page)
+await session.send('WebAuthn.enable')
+await session.send('WebAuthn.addVirtualAuthenticator', { options: {
+  protocol: 'ctap2', transport: 'internal', hasResidentKey: true, hasUserVerification: true, isUserVerified: true,
+} })
+```
+
+The page has to be on a name, such as `localhost`, not on an address such as `127.0.0.1`. The device lasts as long as the
+session.
+
 ## Chrome's DevTools
 
 Start `nosferatab serve --port 9222 --allow-origin devtools://devtools`, take the `webSocketDebuggerUrl` of a
@@ -283,10 +299,15 @@ short tests, a fifth of the time, most of it in Playwright's video encoder. With
 `retries: 1` only tests that failed are recorded, while they run again. What they show is the second try, so a test
 that fails only now and then may pass in its video.
 
-Without a recording the browser also skips waits that nobody sees: frames, and short timers while a page loads. A page
-that is recorded keeps real time. The same 27 tests take 12.2 s with `video: 'off'` and 19.5 s with `'on'` (Chromium:
-21.8 and 23.9 s, on Linux). While tests pass, `'on-first-retry'` costs no more than `'off'`, so it is the fast way for
-a full suite in CI.
+A page that is recorded skips waits like any other (see [Performance](performance.md)), except while something on it
+moves, so its video shows no dead time. The same 27 tests take 7.2 s with `video: 'off'` and 9.4 s with `'on'`
+(Chromium: 16.1 and 17.7 s, on Linux). While tests pass, `'on-first-retry'` costs no more than `'off'`, so it is the
+fast way for a full suite in CI.
+
+Each worker starts a new Node and a new browser, and Playwright starts a new worker after every test that fails. Both
+begin by compiling the same scripts again. Two settings keep what was compiled, and need a folder that stays between
+runs: `NODE_COMPILE_CACHE=FOLDER` for Playwright's own scripts, 0.2 s of a run of 7 s, and `nosferatab compile` for
+the app's, a quarter of the processor time of a new browser's first page (see [Compiled scripts](compiled-scripts.md)).
 
 ### Faster edits with Vite on a Mac
 
