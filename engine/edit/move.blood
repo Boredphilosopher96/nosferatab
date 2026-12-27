@@ -1,0 +1,245 @@
+/// Moving paragraphs elsewhere in an editable region. After Blink's core/editing/commands/composite_edit_command.cc.
+namespace nt.edit
+
+// Places counted in what shows, which outlast a move
+
+/// What shows between a place and another: letters, `br` and pictures count 1, as does each border between blocks.
+/// A border counts nothing right after a line break. With `limit`, the place after so many.
+priv struct Count { done: u32, found: Place }
+
+priv fn walk_shown(p: nt.page.Page, from: Place, to: Place, limit: Option<u32>) -> Count {
+    let c = Count { done: 0, found: NOWHERE }
+    let (a, b) = (point_of(p, from), point_of(p, to))
+    let n = first_in(p, a)
+    let stop = past_last(p, b)
+    let block = NONE
+    let is_first = true
+    let is_broken = false
+    while !n.is_none() && n != stop {
+        let next = next_in(p, n, NONE)
+        let is_thing = !is_text(p, n) && has_box(p, n) && (is_br(p, n) || is_replaced(p, n) || is_solid(p, n))
+        if is_thing || is_text(p, n) && shows_text(p, n) {
+            let here = flow_of(p, n)
+            if !is_first && here != block && !is_broken { c.done += 1 }
+            block = here
+            is_first = false
+            is_broken = is_br(p, n)
+            if is_thing {
+                if limit == .Some(c.done) {
+                    c.found = before(n)
+                    return c
+                }
+                c.done += 1
+                next = next_past(p, n, NONE)
+            } else {
+                let units = units_of(p, n)
+                let at = if n == a.node { a.offset } else { 0 }
+                let end = if n == b.node { b.offset } else { units.len().to_u32() }
+                while at < end {
+                    if shows_unit(p, n, units, at) {
+                        if limit == .Some(c.done) {
+                            c.found = in_node(n, at)
+                            return c
+                        }
+                        c.done += 1
+                        is_broken = units[at.to_u64()] == 10 && keeps_breaks(p, n)
+                    }
+                    at += 1
+                }
+                if limit == .Some(c.done) {
+                    c.found = in_node(n, end)
+                    return c
+                }
+            }
+        }
+        n = next
+    }
+    // The border before a place that has nothing in front of it in its block, as in an empty item.
+    if limit.is_none() && !is_first && !is_broken && !is_text(p, b.node) {
+        let there = if p.doc.child_at(b.node, b.offset).is_none() { b.node } else { p.doc.child_at(b.node, b.offset) }
+        if flow_of(p, there) != block { c.done += 1 }
+    }
+    c
+}
+
+fn shown_between(p: nt.page.Page, from: Place, to: Place) -> u32 { walk_shown(p, from, to, .None).done }
+
+/// The place after so many letters from a start on, or none.
+fn place_after(p: nt.page.Page, from: Place, count: u32) -> Place {
+    let c = walk_shown(p, from, at_end(p, p.root_element()), .Some(count))
+    if c.found.is_none() && c.done == count { seen_at(p, at_end(p, p.root_element())) } else { c.found }
+}
+
+/// Where the selection is within paragraphs, or none if it is outside.
+fn Work.within(w: Work, mut p: nt.page.Page, start: Place, end: Place) -> Option<(u32, u32)> needs { nt.text.Shaper } {
+    let s = w.seen(mut p)
+    if s.is_none() || order(p, s.start, end) > 0 || order(p, s.end, start) < 0 { return .None }
+    let from = if order(p, s.start, start) >= 0 { shown_between(p, start, s.start) } else { 0 }
+    let to = if order(p, s.end, end) <= 0 { shown_between(p, start, s.end) } else { 0 }
+    .Some((from, to))
+}
+
+// Moves
+
+/// Moves paragraphs to a place. With `keep_selection` what was selected in them is again. With `keep_look`
+/// they look there as they did. MoveParagraphs.
+fn Work.move_paragraphs(mut w: Work, mut p: nt.page.Page, start: Place, end: Place, dest: Place, keep_selection: bool, keep_look: bool, within: nt.base.NodeId) needs { nt.text.Shaper } fails { Halt } {
+    if start == dest || start.is_none() { return }
+    lay(mut p)
+    stop_if(order(p, dest, start) >= 0 && order(p, dest, end) <= 0)?
+    let picked = if keep_selection { w.within(mut p, start, end) } else { Option.None<(u32, u32)> }
+    let ahead = w.keep(mut p, prev_seen(p, start, .Stop))
+    let next = w.keep(mut p, next_seen(p, end, .Stop))
+    let is_empty = start == end
+    let from = if is_empty { start } else { downstream(p, start) }
+    let to = if is_empty { end } else { upstream(p, end) }
+    if order(p, to, from) < 0 { to = from }
+    let made = NONE
+    if !is_empty {
+        let html = markup(mut p, anchored(p, from), anchored(p, to), Shape { notes: false, inlines: true, within })
+        made = parsed(mut p, html)?
+    }
+    let look = Option.None<Look>
+    if is_empty && keep_look {
+        let l = look_of(p, start, .Inherited)
+        if w.typing is .Some(t) { l.merge(t.all, true) }
+        l.drop_block()
+        look = .Some(l)
+    }
+    w.select(from, to)
+    if root_at(p, seen_selection(p, dest, dest).start).is_none() || root_at(p, w.seen(mut p).start).is_none() { return }
+    w.delete(mut p, Cuts { merges: false, expands: false, tidies: true })?
+    w.clean_after_delete(mut p, dest)?
+    lay(mut p)
+    let (a, b) = (seen_at(p, w.kept_at(p, ahead)), seen_at(p, w.kept_at(p, next)))
+    if !a.is_none() && (!starts_paragraph(p, a) && !ends_paragraph(p, a) || a == b) {
+        w.put_br(mut p, a)?
+        lay(mut p)
+    }
+    // The place may have moved with what was in front of it.
+    let there = seen_selection(p, dest, dest)
+    stop_if(w.anchor.is_none())?
+    w.select_seen(there)
+    w.paste(mut p, made, Paste { selects: true, moves: true, matches: !keep_look, ..PASTE })?
+    stop_if(!w.is_sound(p))?
+    let begin = w.start(p)
+    lay(mut p)
+    if look is .Some(l) {
+        let s = w.seen(mut p).start
+        if w.is_caret() && starts_paragraph(p, s) && ends_paragraph(p, s) { w.apply(mut p, l)? }
+    }
+    if picked is .Some((first, last)) {
+        lay(mut p)
+        let (x, y) = (place_after(p, begin, first), place_after(p, begin, last))
+        if !x.is_none() && !y.is_none() { w.select_seen(seen_selection(p, x, y)) }
+    }
+}
+
+/// What an emptied paragraph leaves behind goes too. CleanupAfterDeletion.
+fn Work.clean_after_delete(mut w: Work, mut p: nt.page.Page, dest: Place) needs { nt.text.Shaper } fails { Halt } {
+    let caret = w.seen(mut p).start
+    if caret == dest || !starts_paragraph(p, caret) || !ends_paragraph(p, caret) { return }
+    let at = downstream(p, caret)
+    let n = at.node
+    if !dest.is_none() {
+        stop_if(dest.node == n)?
+        if is_below(p, dest.node, n) { return }
+    }
+    if is_br(p, n) { w.take_and_prune(mut p, n, dest.node) }
+    else if is_block(p, n) {
+        if dest.is_none() || seen_at(p, at) == seen_at(p, dest) { return w.prune(mut p, n, dest.node) }
+        w.take_and_prune(mut p, n, dest.node)
+    } else if has_break_at(p, at) && is_text(p, n) {
+        if length_of(p, n) == 1 { w.take_and_prune(mut p, n, dest.node) } else { w.cut_text(mut p, n, holder_offset(p, at), 1) }
+    }
+}
+
+/// Moves a paragraph into a new block, with copies of the elements that it is in up to `top`. MoveParagraphWithClones.
+fn Work.move_with_clones(mut w: Work, mut p: nt.page.Page, start: Place, end: Place, block: nt.base.NodeId, top: nt.base.NodeId) needs { nt.text.Shaper } fails { Halt } {
+    stop_if(start.is_none() || end.is_none())?
+    let ahead = w.keep(mut p, prev_seen(p, start, .Cross))
+    let next = w.keep(mut p, next_seen(p, end, .Cross))
+    let from = downstream(p, start)
+    let to = if start == end { from } else { upstream(p, end) }
+    if order(p, from, to) > 0 { to = from }
+    w.clone_under(mut p, from, to, top, block)?
+    w.select(from, to)
+    w.delete(mut p, Cuts { merges: false, expands: false, tidies: true })?
+    w.clean_after_delete(mut p, NOWHERE)?
+    lay(mut p)
+    let (a, b) = (seen_at(p, w.kept_at(p, ahead)), seen_at(p, w.kept_at(p, next)))
+    if !a.is_none() && !is_in_table(p, a.node) && (!starts_paragraph(p, a) && !ends_paragraph(p, a) || a == b) { w.put_br(mut p, a)? }
+}
+
+/// IsDisplayInsideTable.
+fn is_in_table(p: nt.page.Page, n: nt.base.NodeId) -> bool { p.is_html(n, nt.base.names.TABLE) || is_table_part(p, n) || display_of(p, n) is .Table | .InlineTable | .TableCaption }
+
+/// CloneParagraphUnderNewElement.
+priv fn Work.clone_under(mut w: Work, mut p: nt.page.Page, start: Place, end: Place, given: nt.base.NodeId, block: nt.base.NodeId) fails { Halt } {
+    let top = given
+    let last = block
+    if !is_root(p, top) {
+        last = copy_of(mut p, top, is_in_table(p, top))?
+        w.append(mut p, last, block)?
+    }
+    if start.node != top && is_element(p, last) && is_below(p, start.node, top) {
+        let all: Vec<nt.base.NodeId> = []
+        let at = start.node
+        while !at.is_none() && at != top {
+            all.push(at)
+            at = parent_of(p, at)
+        }
+        for i in 0..all.len() {
+            let n = all[all.len() - 1 - i]
+            let child = copy_of(mut p, n, is_in_table(p, n))?
+            w.append(mut p, child, last)?
+            last = child
+        }
+    }
+    if !is_connected(p, top) || start.node == end.node || is_below(p, start.node, end.node) { return }
+    while !top.is_none() && !is_below(p, end.node, top) { top = parent_of(p, top) }
+    if top.is_none() { return }
+    let from = start.node
+    let n = next_past(p, from, top)
+    while !n.is_none() {
+        while !from.is_none() && !last.is_none() && parent_of(p, from) != parent_of(p, n) {
+            from = parent_of(p, from)
+            last = parent_of(p, last)
+        }
+        if last.is_none() || parent_of(p, last).is_none() { return }
+        let made = copy_of(mut p, n, true)?
+        w.put_after(mut p, made, last)?
+        last = made
+        if n == end.node || is_below(p, end.node, n) { return }
+        n = next_past(p, n, top)
+    }
+}
+
+/// Gives a paragraph a block of its own if it shares one. Answers it, or none. MoveParagraphContentsToNewBlockIfNecessary.
+fn Work.own_block(mut w: Work, mut p: nt.page.Page, a: Place) -> nt.base.NodeId needs { nt.text.Shaper } fails { Halt } {
+    lay(mut p)
+    let seen = seen_at(p, a)
+    stop_if(seen.is_none())?
+    let (start, end) = (paragraph_start(p, seen, .Stop), paragraph_end(p, seen, .Stop))
+    let next = next_seen(p, end, .Cross)
+    let to = if next.is_none() { end } else { next }
+    let (up, down) = (upstream(p, start), upstream(p, to))
+    if order(p, a, up) < 0 { return NONE }
+    if is_block(p, up.node) {
+        if up.node == root_at(p, up) { if !has_content(p, up.node) { return w.put_paragraph(mut p, up)? } }
+        else if is_block(p, down.node) { if !is_below(p, down.node, up.node) { return NONE } }
+        else if block_of(p, down.node) != up.node { return NONE }
+        else if next_seen(p, to, .Cross).is_none() { return NONE }
+    }
+    if end.is_none() { return NONE }
+    let made = w.put_paragraph(mut p, up)?
+    let was_br = is_br(p, end.node)
+    lay(mut p)
+    let dest = seen_at(p, first_place(p, made))
+    seen = seen_at(p, a)
+    stop_if(dest.is_none() || seen.is_none())?
+    let (from, last) = (paragraph_start(p, seen, .Stop), paragraph_end(p, seen, .Stop))
+    w.move_paragraphs(mut p, from, last, dest, false, true, NONE)?
+    if is_br(p, last_of(p, made)) && !was_br { w.take(mut p, last_of(p, made)) }
+    made
+}
