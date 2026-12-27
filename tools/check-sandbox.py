@@ -165,7 +165,7 @@ d.ask("Browser.setDownloadBehavior", behavior="allow", downloadPath=str(saved), 
 state, guid, path = d.download(session, "new.csv")
 check("or under its own name", state == "completed" and path == saved / "new.csv" and path.read_text() == "new", f"{state} {path}")
 if is_mac:
-    for name, was in [("package.json", None), ("code.sh", None), ("old.csv", "old"), ("old.js", "old")]:
+    for name, was in [("package.json", None), ("code.sh", None), ("old.csv", "old"), ("old.js", "old"), ("macros.xls", None)]:
         if was:
             (saved / name).write_text(was)
         state, guid, path = d.download(session, name)
@@ -174,6 +174,11 @@ if is_mac:
     d.ask("Browser.setDownloadBehavior", behavior="allowAndName", downloadPath=str(outside), eventsEnabled=True)
     state, guid, path = d.download(session, "a.csv")
     check("no download is saved elsewhere", state == "canceled" and not (outside / guid).exists() and not (outside / f"{guid}.crdownload").exists(), f"{state} {path}")
+if is_mac:
+    # Nobody who follows the rules makes a link, so this tries the rule by itself.
+    rule = "(version 1)(allow default)(deny file-write-create (vnode-type SYMLINK))"
+    made = subprocess.run(["sandbox-exec", "-p", rule, "bash", "-c", "echo a > plain.txt; mkdir folder; mv plain.txt moved.csv; ln -s /etc link.csv"], cwd=work, capture_output=True, text=True)
+    check("the rule against links stops only links", (work / "moved.csv").is_file() and (work / "folder").is_dir() and not (work / "link.csv").is_symlink(), made.stderr)
 check("and it ends well under a driver", d.end() == 0)
 
 if is_mac:

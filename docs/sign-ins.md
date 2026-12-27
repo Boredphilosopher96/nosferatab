@@ -314,7 +314,8 @@ door, then load anything of a page.
 - **Downloads** go to the same folders. A page chooses their names, so here a driver gets less than in Chromium. Under
   its number, which is how Playwright saves, every file works. With `behavior: "allow"`, as Puppeteer scripts set it, a file
   gets the page's name only if that is new and ends like data (`.csv`, `.pdf`, `.xlsx` and a few more). Any other file stays under
-  its number, and `filePath` in the last `Browser.downloadProgress` says where. A `package.json` or a script from a page would
+  its number, also when a file has the name already, and `filePath` in the last `Browser.downloadProgress` says where. Pictures and `.mp4` go by the rule above and
+  replace what is there, as in Chromium. A `package.json` or a script from a page would
   otherwise be one `npm install` away from running.
 - **Closed in any case**: our own data folder, the Keychain's service and starting programs. After entering, the process asks the
   system whether programs and the Keychain are really closed, and refuses to load anything if not.
