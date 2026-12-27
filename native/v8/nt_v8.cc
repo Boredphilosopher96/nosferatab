@@ -3976,6 +3976,19 @@ void nt_v8_collect(nt_v8_rt *rt) {
   v8::Isolate::Scope is(rt->iso);
   rt->iso->LowMemoryNotification();
   rt->live = rt->cleaned = rt->unlittered = heap_size(rt);
+  // Its host asks for this once a page has been drawn or closed. Loading leaves malloc with more than twice
+  // what is still in use, even where V8's own heap shrinks little.
+  rt->dropped_much = true;
+}
+// LowMemoryNotification collects until nothing more is found, and throws away compiled code. Once is half the
+// work, and what only a second time finds can wait for that.
+void nt_v8_collect_once(nt_v8_rt *rt) {
+  if (!rt->iso) return;
+  v8::Isolate::Scope is(rt->iso);
+  rt->iso->MemoryPressureNotification(v8::MemoryPressureLevel::kCritical);
+  rt->iso->MemoryPressureNotification(v8::MemoryPressureLevel::kNone);
+  rt->live = rt->unlittered = heap_size(rt);
+  rt->dropped_much = true;
 }
 // A collection takes as long as marking what is alive, so there has to be enough to gain. The one of
 // nt_v8_collect repeats that until nothing more is found, and drops what V8 had learned about the running code:
