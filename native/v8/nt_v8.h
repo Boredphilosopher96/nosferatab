@@ -96,7 +96,10 @@ enum { NT_V8_VALUE_NONE, NT_V8_VALUE_BOOL, NT_V8_VALUE_NUMBER, NT_V8_VALUE_TEXT 
  * one. NT_V8_FRAMED: pages share the runtime, so the size of this one can depend on another. */
 #define NT_V8_COMPUTED 1u
 #define NT_V8_FRAMED 2u
-/* `getComputedStyle`, whose object the shim makes too unless a pseudo-element is asked for. */
+/* With NT_V8_COMPUTED: the style of `::before` or `::after` of the node. */
+#define NT_V8_BEFORE 4u
+#define NT_V8_AFTER 8u
+/* `getComputedStyle`, whose object the shim makes too unless another pseudo-element is asked for. */
 #define NT_V8_COMPUTED_STYLE 0x501u
 #define NT_V8_STYLE_GET 0x506u
 /* In an operation that reads sizes or positions of a node: the same short way for it. It is only done, with an answer
@@ -115,6 +118,16 @@ enum { NT_V8_VALUE_NONE, NT_V8_VALUE_BOOL, NT_V8_VALUE_NUMBER, NT_V8_VALUE_TEXT 
 /* `classList` of an element, which the shim makes too. */
 #define NT_V8_CLASS_LIST 0x204u
 #define NT_V8_CLASS_CONTAINS 0x414u
+/* Members of nodes that the shim answers from the lent tree where it can: `nodeValue` of what has none, `contains`,
+ * `shadowRoot`, `document.head` and `document.defaultView`. The names are the atoms of `html` and `head`. */
+#define NT_V8_NODE_VALUE 0x002u
+#define NT_V8_CONTAINS 0x012u
+/* `childNodes`. The operations below it read one thing of a node. */
+#define NT_V8_CHILD_NODES 0x00au
+#define NT_V8_SHADOW_ROOT 0x221u
+#define NT_V8_HEAD 0x301u
+#define NT_V8_DEFAULT_VIEW 0x314u
+enum { NT_V8_HTML_NAME = 159, NT_V8_HEAD_NAME = 155 };
 #define NT_V8_SET_PROPERTY 0x508u
 /* The one entry into the host. Answer with one nt_v8_ret_* or nt_v8_throw_*. No answer means
  * undefined, or for a property handler that there is no such property. Returns 0 when it could not
