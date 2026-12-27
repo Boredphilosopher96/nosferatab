@@ -255,7 +255,7 @@ Toker, Collabora Ltd, Frederik Holljen, Graham Dennis, Martin Jones, Motorola Mo
 Corporation, Renata Hodovan, Tobias Anton, Adobe Systems Incorporated, Andrew Wellington, Cameron McCormack,
 Kenneth Rohde Christiansen, The Karbon Developers, Alex Mathews, Brent Fulgham, Cosmin Truta, Daniel Bates,
 Gunnstein Lye, Holger Hans Peter Freyther, Jeff Schiller, Julien Chaffraix, Michelangelo De Simone, Nokia Inc,
-Patrick Gansterer, Research In Motion Limited 2010,, Sencha, Inc, Torch Mobile (Beijing) Co. Ltd, Zack Rusin,
+Patrick Gansterer, Sencha, Inc, Torch Mobile (Beijing) Co. Ltd, Zack Rusin,
 Zoltan Herczeg.
 
 ## Originals under a BSD license
