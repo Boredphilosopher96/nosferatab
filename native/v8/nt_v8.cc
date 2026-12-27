@@ -4436,9 +4436,11 @@ static bool collect_worlds(nt_v8_rt *rt, size_t most) {
   if (!rt->litter) return false;
   size_t enough = rt->unlittered + std::max(most, std::min(rt->unlittered, kMuchLitter));
   if (heap_size(rt) < enough) return false;
+  size_t before = rt->unlittered;
   // Twice if the first one let too little go. V8 may have been marking since before the world closed, and then that
   // collection only ends this and keeps what was alive when it began. And what V8's threads optimize holds its
   // function, and with that the whole page: the notice drops what waits or is done, but not what a thread is at.
+  // Where it was still at it, the next pause or the next world that closes tries once more.
   for (int i = 0; i < 2 && (!i || rt->live >= enough); i++) {
     rt->iso->ContextDisposedNotification(v8::ContextDependants::kSomeDependants);
     collect_once(rt);
@@ -4451,7 +4453,9 @@ static bool collect_worlds(nt_v8_rt *rt, size_t most) {
     collect_once(rt);
     rt->bare = rt->live;
   }
-  rt->litter = false;
+  bool is_held = std::any_of(rt->closed.begin(), rt->closed.end(), [](const auto &c) { return !c.IsEmpty(); });
+  rt->litter = rt->is_held = is_held && rt->live >= enough && !rt->is_held;
+  if (rt->litter) rt->unlittered = before; else rt->closed.clear();
   return true;
 }
 // `sure`: a script will need the next world, as far as the caller knows.
@@ -4703,6 +4707,11 @@ static void close_world(nt_v8_rt *rt, uint32_t id) {
   if (!--w->group->open) rt->groups.erase(group);
   // The last collection may have come while this world was full, and then its size says nothing of what is litter now.
   rt->unlittered = std::min(rt->unlittered, w->born);
+  std::erase_if(rt->closed, [](const auto &c) { return c.IsEmpty(); });
+  if (!rt->recorder) {
+    rt->closed.emplace_back(rt->iso, w->context.Get(rt->iso));
+    rt->closed.back().SetWeak();
+  }
   rt->worlds[id].reset();
   nt_inspector_forget(rt, group);
   rt->litter = true;
