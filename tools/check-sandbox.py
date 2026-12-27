@@ -175,8 +175,11 @@ if is_mac:
     state, guid, path = d.download(session, "a.csv")
     check("no download is saved elsewhere", state == "canceled" and not (outside / guid).exists() and not (outside / f"{guid}.crdownload").exists(), f"{state} {path}")
 if is_mac:
-    # Nobody who follows the rules makes a link, so this tries the rule by itself.
-    rule = "(version 1)(allow default)(deny file-write-create (vnode-type SYMLINK))"
+    # Nobody who follows the rules makes a link, so this tries rules of the same shape by themselves.
+    here = f'(subpath "{work}")'
+    rule = f"""(version 1)(allow default)(deny file-write*)
+(allow file-read* file-write-create file-write-data file-write-mode file-write-unlink (require-all {here} (regex #"\\.(txt|csv)$") (require-not (vnode-type SYMLINK))))
+(allow file-write-create (require-all {here} (vnode-type DIRECTORY)))"""
     made = subprocess.run(["sandbox-exec", "-p", rule, "bash", "-c", "echo a > plain.txt; mkdir folder; mv plain.txt moved.csv; ln -s /etc link.csv"], cwd=work, capture_output=True, text=True)
     check("the rule against links stops only links", (work / "moved.csv").is_file() and (work / "folder").is_dir() and not (work / "link.csv").is_symlink(), made.stderr)
 check("and it ends well under a driver", d.end() == 0)
