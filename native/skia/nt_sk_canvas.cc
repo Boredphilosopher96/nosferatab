@@ -842,9 +842,10 @@ uint32_t nt_sk_canvas_draw(uint32_t id, const uint8_t *list, size_t len) {
 }  // extern "C"
 uint32_t nt_sk_canvas_put(uint32_t id, const uint8_t *rgba, uint32_t w, uint32_t h, bool premultiplied, bool low_first, bool solid) {
   auto c = canvas_of(id);
-  if (!c || !c->surface || uint32_t(c->surface->width()) != w || uint32_t(c->surface->height()) != h) return 0;
+  if (!c || c->still) return 0;
   {
     std::lock_guard l(c->lock);
+    if (!wake(*c) || uint32_t(c->surface->width()) != w || uint32_t(c->surface->height()) != h) return 0;
     c->now = c->pixels = nullptr;
     c->low_first = low_first;
     c->solid = solid;

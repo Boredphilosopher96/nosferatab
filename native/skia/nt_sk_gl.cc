@@ -54,6 +54,8 @@ constexpr int64_t kSpare = int64_t(24) << 20;         // may stay for later page
 constexpr int64_t kWall = int64_t(3) << 30;          // and here the thread that asks for more never gets an answer
 constexpr auto kPatience = std::chrono::seconds(30);  // for one call. The first that asks for pixels waits for the code of all shaders
 constexpr auto kLongest = std::chrono::seconds(60);   // for one list of calls. A page can compile a hundred large shaders in one
+constexpr auto kLate = std::chrono::seconds(50);      // for one list too. This stops between two calls, and costs only the context
+constexpr uint32_t kMostWork = 4096;                  // see Context::pause
 std::atomic<uint64_t> steps{0};                       // calls that the thread has finished
 
 struct Context;
@@ -104,6 +106,8 @@ struct Context {
   }
   bool room(uint64_t bytes);
   bool room(uint32_t w, uint32_t h, uint32_t d, size_t pixel) { return w > kMostSide || h > kMostSide || d > kMostSide || room(uint64_t(w) * h * d * pixel); }
+  uint32_t work = 0, bearable = 512;  // see `pause`
+  void pause();
   void before_draw();
   GLbitfield before_blit(GLbitfield mask);
   void read_buffer(GLenum mode);
@@ -283,7 +287,20 @@ void Context::blank() {
   bind_again();
   needs_clear = false;
 }
+// Drawing calls only hand their work on, and SwiftShader may have to compile for each. Whoever waited next, such as the
+// close of the context, would wait for all of it at once, and the watch would take that for a call that never ends.
+// So wait here from time to time, sooner where it takes long. A call counts 1, and a draw 1 more for each million pixels.
+void Context::pause() {
+  if (work < bearable) return;
+  work = 0;
+  const auto start = std::chrono::steady_clock::now();
+  gl.Finish();
+  const auto took = std::chrono::steady_clock::now() - start;
+  if (took > std::chrono::milliseconds(500)) bearable = std::max(bearable / 4, 1u);
+  else if (took < std::chrono::milliseconds(50)) bearable = std::min(bearable * 2, kMostWork);
+}
 void Context::before_draw() {
+  work += uint32_t(uint64_t(drawing.w) * uint64_t(drawing.h) >> 20);
   if (bound) return;
   if (needs_clear) blank();
   dirty = true;
@@ -1137,11 +1154,15 @@ bool Context::by_hand2(uint32_t op, const uint32_t *a, size_t n) {
   }
 }
 void Context::run(const uint32_t *w, size_t n) {
+  const auto start = std::chrono::steady_clock::now();
   for (size_t i = 0; i < n && !broken;) {
     if (n - i < 2 || w[i + 1] > n - i - 2) { broken = true; return; }
     const uint32_t op = w[i], words = w[i + 1];
     if (!plain_call(*this, op, w + i + 2, words) && !by_hand(op, w + i + 2, words)) broken = true;
     if (library_held() > kMostHeld) room(0);
+    work++;
+    pause();
+    if (std::chrono::steady_clock::now() - start > kLate) broken = true;
     steps.store(steps.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);  // only this thread writes it
     i += 2 + size_t(words);
   }

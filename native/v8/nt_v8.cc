@@ -4055,6 +4055,8 @@ void nt_v8_rt_free(nt_v8_rt *rt) {
     iso->RemoveGCPrologueCallback(collection_begins, rt);
     iso->RemoveGCEpilogueCallback(collection_ends, rt);
   }
+  // V8's threads may still optimize a script, and read Method::fast for that until Dispose has ended them.
+  std::deque<Method> methods = std::move(rt->methods);
   delete rt;
   if (!iso) return;
   v8__Platform__NotifyIsolateShutdown(g_platform, iso);
@@ -4345,6 +4347,7 @@ void nt_v8_quicken(nt_v8_rt *rt, uint32_t note) {
 // How much closed worlds may pile up while nobody waits. All isolates together keep to 8 MB, down to 1 MB
 // for each, so that a browser with many threads stays small. Less costs more time than it saves memory.
 static constexpr size_t kMuchLitter = 128 << 20;
+static constexpr size_t kMuchCode = 128 << 20;
 static size_t litter_limit() { return std::clamp((size_t(8) << 20) / std::max<size_t>(g_isolates, 1), size_t(1) << 20, size_t(4) << 20); }
 // V8 lets closed worlds pile up to some 50 MB. This collects them once the heap has grown by `most` or
 // doubled, whichever is more, which takes 1 to 3 ms with a few pages open. A large heap needs less than that,
@@ -4359,6 +4362,14 @@ static bool collect_worlds(nt_v8_rt *rt, size_t most) {
   for (int i = 0; i < 2 && (!i || rt->live >= enough); i++) {
     rt->iso->ContextDisposedNotification(v8::ContextDependants::kSomeDependants);
     collect_once(rt);
+  }
+  // V8 keeps what it compiled for 3 minutes, since the next page often has the same scripts. Where they differ on each
+  // load, as with a page's data or names in them, that would come to gigabytes.
+  rt->bare = std::min(rt->bare, rt->live);
+  if (rt->live > rt->bare + std::max(kMuchCode, rt->bare / 2)) {
+    rt->iso->ClearCachesForTesting();
+    collect_once(rt);
+    rt->bare = rt->live;
   }
   rt->litter = false;
   return true;
@@ -4579,6 +4590,11 @@ static void close_world(nt_v8_rt *rt, uint32_t id) {
   nt_inspector_world(rt, w, false);
   uint32_t group = w->group->id;
   drop_values(rt, w);
+  // The last failures may be of this world, and one of its values keeps all of it.
+  rt->failure.value.Reset();
+  rt->taken.failure.value.Reset();
+  rt->taken.promise.Reset();
+  rt->thrown_at.Reset();
   // Its functions can still run, for example when V8 finishes a promise of theirs.
   if (rt->last_world == w) {
     rt->last_world = nullptr;
