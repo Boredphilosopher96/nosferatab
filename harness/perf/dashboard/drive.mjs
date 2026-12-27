@@ -139,9 +139,9 @@ async function drive(name, exe) {
   fs.rmSync(dir, { recursive: true, force: true });
   fs.mkdirSync(dir, { recursive: true });
   const args = name === 'chromium' ? chromiumFlags(profile).filter((f) => !/user-data-dir|host-resolver|remote-debugging/.test(f)) : [];
-  const server = await chromium.launchServer({ executablePath: exe, args });
-  const pid = server.process().pid, usage = () => JSON.parse(spawnSync(tool('treemem'), [String(pid)]).stdout);
-  const browser = await chromium.connect(server.wsEndpoint());
+  // As tests start it. Through `launchServer` a second Playwright passes each message on, which adds 9 ms to a picture.
+  const browser = await chromium.launch({ executablePath: exe, args });
+  const pid = Number(spawnSync('pgrep', ['-P', String(process.pid)], { encoding: 'utf8' }).stdout.trim().split('\n').at(-1)), usage = () => JSON.parse(spawnSync(tool('treemem'), [String(pid)]).stdout);
   const rows = [], errors = [];
   try {
     const page = await (await browser.newContext({ viewport: { width: 1440, height: 1000 } })).newPage();
@@ -174,7 +174,7 @@ async function drive(name, exe) {
     }
     return { rows, errors, soak };
   } finally {
-    await server.close().catch(() => {});
+    await browser.close().catch(() => {});
     fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5 });
   }
 }
