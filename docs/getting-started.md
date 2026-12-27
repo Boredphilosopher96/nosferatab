@@ -136,3 +136,9 @@ as downloaded. To give a built program to others, `tools/release.sh` packs it in
 
 If you did download it with a browser, macOS lets you allow this one program in System Settings, under Privacy &
 Security. Don't switch its checks off.
+
+## Licenses
+
+Nosferatab's own code is under the MIT license. Some parts are not, among them Blink's default style sheets and code
+that translates files of Blink, which are under the LGPL. `nosferatab licenses` prints all the texts and lists those
+files. Read it before you pass a built program on.

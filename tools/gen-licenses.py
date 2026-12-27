@@ -37,7 +37,10 @@ PARTS = [
     ("blood-notices", "Works that Blood's standard library and packages build on", "blood:THIRD-PARTY-NOTICES.md"),
     ("chromium", "Chromium: data files and algorithms in the engine; PartitionAlloc and base in the V8 archive", CHROMIUM + "LICENSE"),
     ("blink", "Chromium's data files in third_party/blink", "repo:third_party/blink/LICENSE"),
-    ("blink-ports", "Blink: the parts of the engine that are ported from it", CHROMIUM + "third_party/blink/LICENSE_FOR_ABOUT_CREDITS"),
+    ("blink-lgpl", "Blink's style sheets html.css and quirks.css, and the parts of the engine that translate files of Blink under this license: the GNU Library General Public License, version 2 or later (LICENSE.LGPL-2)", "repo:third_party/blink/LICENSE.LGPL-2"),
+    ("blink-lgpl-2.1", "The parts of the engine that translate files of Blink under this license: the GNU Lesser General Public License, version 2.1 or later (LICENSE.LGPL-2.1)", "repo:third_party/blink/LICENSE.LGPL-2.1"),
+    ("ported", "Which files of the engine follow files of Chromium, and under which licenses those are", "repo:third_party/blink/PORTED.md"),
+    ("blink-bsd", "Blink: the parts of the engine that follow its files under BSD licenses", CHROMIUM + "third_party/blink/LICENSE_FOR_ABOUT_CREDITS#(WebKit doesn't#                  GNU LIBRARY GENERAL PUBLIC LICENSE$"),
     ("wpt", "web-platform-tests: the table of HTML entities", "repo:third_party/wpt/LICENSE.md"),
     ("emoji-segmenter", "emoji-segmenter: the emoji grammar", "google/emoji-segmenter/main/LICENSE"),
     ("public-suffix-list", "The Public Suffix List, in source form in engine/net/suffixes.blood of this program's repository", "publicsuffix/list/main/LICENSE"),
@@ -152,6 +155,8 @@ def fetch():
     for old in TEXTS.glob("*.txt"):
         old.unlink()
     for name, _, source in PARTS:
+        if source.startswith("repo:"):
+            continue
         (TEXTS / f"{name}.txt").write_text(clean(read(source)))
     for name, text in crates():
         (TEXTS / f"{name}.txt").write_text(clean(text))
@@ -164,9 +169,11 @@ def combine():
     for p in TEXTS.glob("*.txt"):
         if p.stem not in known:
             sys.exit(f"gen-licenses: {p} belongs to no part")
+    sources = {name: source for name, _, source in PARTS}
     groups = {}
     for name, title in parts:
-        text = (TEXTS / f"{name}.txt").read_text()
+        # What is in this repository anyway is read there, so that it can't get old here.
+        text = clean(read(sources[name])) if sources.get(name, "").startswith("repo:") else (TEXTS / f"{name}.txt").read_text()
         text = without_appendix(text)
         # Texts that differ only in line breaks or in the "s" of "https" are the same.
         groups.setdefault(" ".join(text.replace("https:", "http:").split()), (text, []))[1].append(title)
