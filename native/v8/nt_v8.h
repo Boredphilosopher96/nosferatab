@@ -184,7 +184,7 @@ NT_API void nt_v8_park(nt_v8_rt *, uint64_t now);
 NT_API void nt_v8_empty_pool(nt_v8_rt *);
 // Whether pages are opening documents. V8 then puts off collections of the whole heap, for 7 s at most.
 NT_API void nt_v8_start_marking(nt_v8_rt *);
-// In the first 0.2 s after nt_v8_start_marking, nt_v8_pump runs no task for so long from now. V8's threads go
+// In the first 0.4 s after nt_v8_start_marking, nt_v8_pump runs no task for so long from now. V8's threads go
 // on, and so do scripts, which mark as they allocate. The second one tells how much of that is left, or 0.
 NT_API void nt_v8_give_way(nt_v8_rt *, uint64_t ns);
 NT_API uint64_t nt_v8_gives_way(nt_v8_rt *);
