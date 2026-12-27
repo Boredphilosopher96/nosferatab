@@ -128,8 +128,9 @@ something asks for it (`Page.lay_out_owed`). On the page with one card this took
 
 ## Budgets
 
-These are targets, and nothing of ours is measured against them yet. A target that proves wrong is
-changed here, with the measurement that showed it.
+These are targets from before the first measurement. What is measured since stands [below](#what-one-step-costs-on-a-heavy-app)
+and in the [README](../README.md#how-close-how-fast). A target that proves wrong is changed here, with the measurement
+that showed it.
 
 ### Time
 
@@ -191,8 +192,7 @@ display list 40, everything else 20. Each package tests its own share.
   (Linux x64, three runs each).
 - **What a viewer sees** (`engine/page/watch.blood`) is followed only while a profile or a timeline runs, since the page
   has to be laid out whenever Chromium would show it. Layout shifts score as in Chromium: on 45 of 47 small pages
-  the sum is the same to six digits. Shadows and outlines are a little off. The largest content leaves out
-  background images, which aren't drawn yet. Without scroll anchoring, a page that grows above a scrolled view
+  the sum is the same to six digits. Shadows and outlines are a little off. Without scroll anchoring, a page that grows above a scrolled view
   shifts here and not in Chromium.
 - **A timeline** (`engine/page/record.blood`) has every task, parse, script, call, timer, frame, event, style, layout and
   paint with its start and end, and the calling lines of each forced layout. It runs only between

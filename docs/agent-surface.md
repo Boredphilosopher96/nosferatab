@@ -26,7 +26,6 @@ All of them translate to `nt.proto.Command`.
 | `nosferatab serve --port 9222` | Playwright and Puppeteer, over CDP | `nt.cdp` |
 | `nosferatab serve --allow-origin devtools://devtools` | Chrome's DevTools too, see below | `nt.cdp` |
 | `nosferatab <command>` | Scripts and CI | `app` |
-| `nosferatab run steps.json` | A whole flow in one call | `app` |
 
 ## Is the new deployment still right?
 
@@ -263,16 +262,16 @@ runs it unless asked.
 
 ## Playwright
 
-**Can an existing Playwright script run unchanged?** That is the goal, reached through CDP:
+**Can an existing Playwright script run unchanged?** Yes, through CDP, in both ways that Playwright has:
 
 ```js
-const browser = await chromium.connectOverCDP('http://localhost:9222');
+const browser = await chromium.launch({ executablePath: '/path/to/nosferatab' });
+const other = await chromium.connectOverCDP('http://localhost:9222');   // after `nosferatab serve`
 ```
 
-`chromium.launch({ executablePath })` should work too, once we accept Chromium's launch flags and
-`--remote-debugging-pipe`.
+In a project `launchOptions: { executablePath }` does it, as in `harness/playwright/playwright.config.ts`.
 
-What it needs from us, in order:
+What it takes on our side:
 
 1. **Targets and contexts:** `Browser`, `Target` with flat sessions, `Page` lifecycle events.
 2. **Isolated worlds.** Playwright runs its own selector engine inside the page, in a second global
@@ -361,7 +360,7 @@ open for each watched file, so for a repository of tens of thousands of files ra
 With virtual time, `idle` jumps over waits instead of sitting through them, so a 300 ms transition
 costs only the frames we ask for.
 
-## Command line for milestone 1
+## A picture from the command line
 
 ```text
 nosferatab capture URL --viewport 1280x720 --dpr 1 --out DIR [--full-page] [--wait load|idle]
