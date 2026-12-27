@@ -48,6 +48,7 @@
 #include "include/core/SkShader.h"
 #include "nt_sk.h"
 #include "nt_sk_canvas.h"
+#include "nt_sk_frames.h"
 
 namespace {
 
@@ -66,6 +67,7 @@ std::unique_lock<std::mutex> large_turn(uint32_t id, SkISize size) {
 }
 
 constexpr uint32_t kAsStored = 0x8000;
+constexpr uint32_t kPages = 0x7fff;  // the highest bit of an id is for canvases
 constexpr uint32_t kInFilter = 3;  // SAMPLE_IN_FILTER in engine/paint/ops.blood
 
 struct File {
@@ -74,6 +76,10 @@ struct File {
   SkISize size;  // after the origin is applied
   uint64_t digest;
   uint32_t number;  // names it in the cache of pixels, where pages share it
+  std::shared_ptr<const Frames> frames;  // null for a file that doesn't move
+  int frame = 0;  // above 0 only for `nt_sk_image_frame`, whose files aren't in `contents`
+  // Whether what shows isn't simply the image that a decoder gives.
+  bool moves() const { return frames && (frame > 0 || frames->is_apart); }
   SkISize own_size() const { return SkEncodedOriginSwapsWidthHeight(origin) ? SkISize{size.height(), size.width()} : size; }
 };
 struct Key {
@@ -81,12 +87,13 @@ struct Key {
   SkIRect part;
   int level;  // each one halves the size
   bool upright = false;  // turned as the file says, instead of as it is stored
+  int frame = 0;
   bool operator==(const Key &) const = default;
 };
 struct Hash {
   size_t operator()(const Key &k) const {
     uint64_t h = k.id;
-    for (int v : {k.part.fLeft, k.part.fTop, k.part.fRight, k.part.fBottom, k.level * 2 + k.upright}) h = (h ^ uint32_t(v)) * 0x9e3779b97f4a7c15, h ^= h >> 32;
+    for (int v : {k.part.fLeft, k.part.fTop, k.part.fRight, k.part.fBottom, k.level * 2 + k.upright, k.frame}) h = (h ^ uint32_t(v)) * 0x9e3779b97f4a7c15, h ^= h >> 32;
     return size_t(h);
   }
 };
@@ -141,11 +148,13 @@ std::atomic<uint64_t> given_back;  // the last drawing after which that was done
 // Never destroyed, because threads may still draw while the process exits.
 Store &store() { static auto *s = new Store; return *s; }
 
+}  // namespace
 std::unique_ptr<SkCodec> codec_of(sk_sp<SkData> bytes) {
   static constexpr SkCodecs::Decoder kDecoders[] = {SkPngDecoder::Decoder(), SkJpegDecoder::Decoder(), SkWebpDecoder::Decoder(),
                                                     SkGifDecoder::Decoder(), SkBmpDecoder::Decoder(),  SkIcoDecoder::Decoder()};
   return SkCodec::MakeFromData(std::move(bytes), kDecoders);
 }
+namespace {
 
 // A copy of a file. A PNG that says nothing about its colors but a gamma of 1/2.2 means sRGB, as in the
 // png crate that Chromium reads it with, so that chunk is left out.
@@ -295,16 +304,51 @@ sk_sp<SkImage> cut_out(const File &file, const SkIRect &part) {
 
 sk_sp<SkImage> pixels_of(Key key, bool ahead = false);
 
+// The pixels of the latest frame that is still here and that drawing `file`'s can start from.
+sk_sp<SkImage> frame_below(const File &file, int *which) {
+  Store &s = store();
+  std::lock_guard l(s.lock);
+  sk_sp<SkImage> best;
+  for (auto &e : s.recent) {
+    const Key &k = e->key;
+    if (k.id != file.number || k.level || k.upright || !e->ready || !e->image || k.frame <= *which || k.part != SkIRect::MakeSize(file.own_size())) continue;
+    if (leads_to(*file.frames, k.frame, file.frame)) best = e->image, *which = k.frame;
+  }
+  return best;
+}
+
+// All pixels of a frame, as they are stored.
+sk_sp<SkImage> make_frame(const File &file) {
+  SkBitmap b;
+  if (!allocate(b, file.own_size(), kPremul_SkAlphaType)) return nullptr;
+  int below = -1;
+  sk_sp<SkImage> had = frame_below(file, &below);
+  if (had && !had->readPixels(nullptr, b.pixmap(), 0, 0)) below = -1;
+  return draw_frame(file.bytes, *file.frames, file.frame, below, b) ? finished(b) : nullptr;
+}
+
 // SoftwareImageDecodeCache::DecodeImageIfNecessary.
 sk_sp<SkImage> make(const File &file, const Key &key) {
   SkISize size = key.upright ? file.size : file.own_size();
   SkIRect all = SkIRect::MakeSize(size);
   bool whole = key.part == all;
+  const bool moves = file.moves();
+  if (moves && key.level == 0) {
+    if (whole && !key.upright) return make_frame(file);
+    sk_sp<SkImage> stored = pixels_of({key.id, SkIRect::MakeSize(file.own_size()), 0, false});
+    SkPixmap from, part;
+    SkBitmap out;
+    if (!stored || !stored->peekPixels(&from)) return nullptr;
+    if (key.upright && file.origin != kTopLeft_SkEncodedOrigin)
+      return whole && allocate(out, size, from.alphaType()) && SkPixmapUtils::Orient(out.pixmap(), from, file.origin) ? finished(out) : nullptr;
+    if (whole) return stored;
+    return from.extractSubset(&part, key.part) && allocate(out, key.part.size(), from.alphaType()) && part.readPixels(out.pixmap()) ? finished(out) : nullptr;
+  }
   if (key.level == 0 && whole) {
     auto b = decode(file, 0, key.upright);
     return b ? finished(*b) : nullptr;
   }
-  if (whole) {
+  if (whole && !moves) {
     if (auto b = decode(file, key.level, key.upright)) return finished(*b);
     if (auto small = shrink(file, at_level(size, key.level), key.upright)) return small;
   }
@@ -316,7 +360,8 @@ sk_sp<SkImage> make(const File &file, const Key &key) {
   // A format that can't come row by row, as WebP. One large image at a time is enough memory.
   static std::mutex large;
   std::unique_lock<std::mutex> turn;
-  if (whole) {
+  // The next frame of an image that moves starts from this one.
+  if (whole && !moves) {
     if (SkImageInfo::MakeN32Premul(size).computeMinByteSize() > 8 << 20) turn = std::unique_lock(large);
     auto b = decode(file, 0, key.upright);
     if (!b) return nullptr;
@@ -341,6 +386,19 @@ sk_sp<SkImage> pixels_of_canvas(const Key &key) {
   return scale_down(part, out.pixmap()) ? finished(out) : nullptr;
 }
 
+// Frames that no page shows any more go when another one is there, so that only one of a long film stays.
+void drop_other_frames(Store &s, const File &file) {
+  std::vector<int> shown;
+  for (auto &f : s.files)
+    if (f.second->number == file.number && f.second->frame) shown.push_back(f.second->frame);
+  for (auto e = s.recent.begin(); e != s.recent.end();) {
+    auto next = std::next(e);
+    const Key &k = (*e)->key;
+    if (k.id == file.number && k.frame != file.frame && (*e)->ready && std::find(shown.begin(), shown.end(), k.frame) == shown.end()) s.forget(e);
+    e = next;
+  }
+}
+
 // Threads that ask for the same pixels at once share one decode. With `ahead`, only starts one that
 // nobody has, as long as what comes of it will still be there when it is drawn.
 sk_sp<SkImage> pixels_of(Key key, bool ahead) {
@@ -351,6 +409,7 @@ sk_sp<SkImage> pixels_of(Key key, bool ahead) {
   if (file == s.files.end()) return nullptr;
   Key asked = key;
   key.id = file->second->number;
+  key.frame = file->second->frame;
   if (auto known = s.entries.find(key); known != s.entries.end()) {
     if (ahead) return nullptr;
     s.recent.splice(s.recent.begin(), s.recent, known->second);
@@ -377,6 +436,7 @@ sk_sp<SkImage> pixels_of(Key key, bool ahead) {
   if (auto here = s.entries.find(key); here != s.entries.end() && *here->second == e) {
     s.kept += e->bytes();
     s.recent.splice(s.recent.begin(), s.recent, here->second);
+    if (f->frames) drop_other_frames(s, *f);
     s.trim();
   }
   s.decoded.notify_all();
@@ -413,6 +473,7 @@ void drop(Store &s, uint32_t id) {
   if (file == s.files.end()) return;
   std::shared_ptr<const File> f = std::move(file->second);
   s.files.erase(file);
+  if (f->frame) return;
   // Threads that decode it hold it too, so ask the pages.
   for (auto [at, end] = s.contents.equal_range(f->digest); at != end; ++at) {
     if (at->second.lock() != f) continue;
@@ -658,6 +719,11 @@ int32_t nt_sk_image_read(uint32_t id, uint32_t w, uint32_t h, uint32_t how, uint
   if (file->size != SkISize::Make(int(w), int(h)) || len != size_t(w) * h * 4) return 0;
   std::unique_ptr<SkCodec> codec = codec_of(file->bytes);
   if (!codec) return 0;
+  if (file->moves()) {
+    sk_sp<SkImage> image = picture_of(id);
+    const SkImageInfo info = SkImageInfo::Make(int(w), int(h), kRGBA_8888_SkColorType, how & 1 ? kPremul_SkAlphaType : kUnpremul_SkAlphaType, SkColorSpace::MakeSRGB());
+    return image && image->readPixels(nullptr, info, out, size_t(w) * 4, 0, 0);
+  }
   const SkAlphaType alpha = codec->getInfo().alphaType() == kOpaque_SkAlphaType ? kOpaque_SkAlphaType : how & 1 ? kPremul_SkAlphaType : kUnpremul_SkAlphaType;
   const SkImageInfo info = SkImageInfo::Make(codec->dimensions(), kRGBA_8888_SkColorType, alpha, how & 2 ? SkColorSpace::MakeSRGB() : nullptr);
   SkPixmap whole(info.makeDimensions(file->size), out, size_t(w) * 4);
@@ -680,7 +746,8 @@ int32_t nt_sk_image_put(uint32_t id, const uint8_t *p, size_t n, uint32_t orient
     sk_sp<SkData> bytes = copy_of(p, n);
     std::unique_ptr<SkCodec> codec = codec_of(bytes);
     if (!codec) return 0;
-    File f{std::move(bytes), origin, codec->dimensions(), digest, 0};
+    std::shared_ptr<const Frames> frames = frames_of(*bytes, *codec);
+    File f{std::move(bytes), origin, codec->dimensions(), digest, 0, std::move(frames)};
     if (SkEncodedOriginSwapsWidthHeight(origin)) f.size = {f.size.height(), f.size.width()};
     l.lock();
     // Another thread may have been quicker.
@@ -699,7 +766,7 @@ int32_t nt_sk_image_put(uint32_t id, const uint8_t *p, size_t n, uint32_t orient
   if (origin != kTopLeft_SkEncodedOrigin && !(id & kAsStored)) {
     std::shared_ptr<const File> &plain = s.files[id | kAsStored] = same_file(s, digest, p, n, kTopLeft_SkEncodedOrigin);
     if (!plain) {
-      File f{same->bytes, kTopLeft_SkEncodedOrigin, same->own_size(), digest, 0};
+      File f{same->bytes, kTopLeft_SkEncodedOrigin, same->own_size(), digest, 0, same->frames};
       do f.number = ++s.last_number; while (s.pages_with.count(f.number) || is_canvas(f.number));
       plain = std::make_shared<const File>(std::move(f));
       s.contents.emplace(digest, plain);
@@ -707,6 +774,31 @@ int32_t nt_sk_image_put(uint32_t id, const uint8_t *p, size_t n, uint32_t orient
     s.pages_with[plain->number]++;
   }
   s.files[id] = std::move(same);
+  return 1;
+}
+uint32_t nt_sk_image_timing(uint32_t id, uint32_t *out, size_t len) {
+  std::lock_guard l(store().lock);
+  auto f = store().files.find(id);
+  if (f == store().files.end() || !f->second->frames) return 0;
+  const Frames &frames = *f->second->frames;
+  if (len) out[0] = frames.plays;
+  for (size_t i = 0; i < frames.all.size() && i + 1 < len; i++) out[i + 1] = frames.all[i].ms;
+  return uint32_t(frames.all.size()) + 1;
+}
+int32_t nt_sk_image_frame(uint32_t id, uint32_t of, uint32_t frame) {
+  Store &s = store();
+  std::lock_guard l(s.lock);
+  for (uint32_t turn : {0u, kAsStored}) {
+    drop(s, id | turn);
+    auto from = s.files.find(of | turn);
+    if (from == s.files.end() || !from->second->frames || frame == 0 || frame >= from->second->frames->all.size()) {
+      if (!turn) return 0;
+      continue;
+    }
+    File f = *from->second;
+    f.frame = int(frame);
+    s.files[id | turn] = std::make_shared<const File>(std::move(f));
+  }
   return 1;
 }
 void nt_sk_image_drop(uint32_t id) {
@@ -718,8 +810,8 @@ uint32_t nt_sk_page_open(void) {
   Store &s = store();
   std::lock_guard l(s.lock);
   // Not the lowest free number, so that a list of a closed page doesn't soon show another page's image.
-  for (uint32_t tries = 0; tries < 0xffff; tries++) {
-    s.last_page = s.last_page % 0xffff + 1;
+  for (uint32_t tries = 0; tries < kPages; tries++) {
+    s.last_page = s.last_page % kPages + 1;
     if (s.pages[s.last_page]) continue;
     s.pages[s.last_page] = true;
     return s.last_page;
@@ -727,7 +819,7 @@ uint32_t nt_sk_page_open(void) {
   return 0;
 }
 void nt_sk_page_close(uint32_t page) {
-  if (page == 0 || page > 0xffff) return;
+  if (page == 0 || page > kPages) return;
   Store &s = store();
   std::lock_guard l(s.lock);
   std::vector<uint32_t> ids;
