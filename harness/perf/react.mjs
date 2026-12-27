@@ -7,7 +7,8 @@
 // Prints the best time of each step in ms, as "React's part + the style and layout that follow". With
 // --memory it prints memory in MB after each stage instead: the whole browser's footprint, its largest
 // process, and what V8 uses of its heap and holds. --vmmap also keeps macOS's own account of our process.
-import { execFileSync } from 'node:child_process';
+// On a Mac the times of a browser given by PATH are followed by the functions that took them.
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -74,7 +75,20 @@ async function measure(server, p, label, stage) {
   return [whole, largest, heap.usedSize, heap.totalSize].map(MB).join(' / ');
 }
 
-const table = {}, labels = [], checks = new Set();
+// Adds, reverses and clears all rows for some seconds, while macOS's `sample` looks where the threads are.
+async function profile(server, p) {
+  const seconds = 8, end = Date.now() + (seconds + 1) * 1000;
+  const child = spawn('sample', [String(server.child.pid), String(seconds), '1', '-mayDie'], { stdio: ['ignore', 'pipe', 'ignore'] });
+  let text = '';
+  child.stdout.on('data', (b) => { text += b; });
+  const done = new Promise((r) => { child.on('close', r); child.on('error', r); });
+  while (Date.now() < end) await p.eval('step(0, 0); step(4, 0); step(6, 0); 0');
+  await done;
+  const lines = text.slice(text.lastIndexOf('Sort by top of stack')).split('Binary Images')[0].split('\n').slice(1);
+  return lines.filter((l) => /\S/.test(l)).slice(0, 70).map((l) => l.trim().replace(/\$[0-9a-f]{20,}|_[0-9a-f]{40,}/g, '').slice(0, 140));
+}
+
+const table = {}, labels = [], checks = new Set(), profiles = {};
 for (const a of args) {
   const [label, own] = a.split('=');
   labels.push(label);
@@ -97,6 +111,7 @@ for (const a of args) {
     } else {
       const times = JSON.parse(await p.eval(`start(${rows}); run(${runs})`));
       for (const name in times) put(name, times[name].reduce((x, y) => (x[0] + x[1] <= y[0] + y[1] ? x : y)).map((n) => n.toFixed(1)).join(' + '));
+      if (own && process.platform === 'darwin') profiles[label] = await profile(server, p);
     }
     p.close();
   } catch (e) { put('error', e.message.split('\n')[0]); }
@@ -105,4 +120,5 @@ for (const a of args) {
 if (checks.size > 1) console.log('The browsers built different pages:', [...checks].join(' | '));
 console.log(`| ${rows} rows, ${memory ? 'MB: all / largest process / heap used / heap held' : `best of ${runs}, ms: React + layout`} | ${labels.join(' | ')} |\n|---|${labels.map(() => '---:|').join('')}`);
 for (const row in table) console.log(`| ${row} | ${labels.map((l) => table[row][l] ?? '-').join(' | ')} |`);
+for (const label in profiles) console.log(`\nWhere ${label} spent its time, in samples of 1 ms:\n\n\`\`\`\n${profiles[label].join('\n')}\n\`\`\``);
 process.exit(0);

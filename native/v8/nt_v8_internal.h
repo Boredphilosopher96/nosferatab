@@ -300,6 +300,7 @@ struct Frame {
   std::vector<nt_v8_val> read = {};  // what nt_v8_get handed out, dropped with the frame
   // What the host throws. V8 hears of it when the host is done, since asking it for anything before loses it.
   Local<Value> thrown = {};
+  bool promises = false;  // what is thrown rejects a promise
 };
 struct Key {
   std::string text;
@@ -372,8 +373,11 @@ struct Watch {
   std::atomic<uint32_t> limit_ms{15000};
   std::atomic<bool> held{false};
   std::atomic<uint64_t> late{0};  // the turn to stop
+  std::atomic<uint32_t> ask_ms{0};
+  std::atomic<uint32_t> ran_ms{0};  // how long the turn that is asked about has run
+  std::atomic<bool> asking{false};  // the script hasn't come to the question yet
   uint64_t seen = 0, asked = 0;   // the watcher's
-  std::chrono::steady_clock::time_point since{};
+  std::chrono::steady_clock::time_point since{}, asked_at{};
   uint32_t depth = 0;             // the runtime's thread
   bool stopped = false;
 };
@@ -458,6 +462,7 @@ struct nt_v8_rt {
   nt_v8_node made{};
   Fresh fresh;
   std::vector<OwnScript> own_scripts;
+  std::string terms;  // for the script that is compiled next
   int64_t broken = -1;  // the group whose host call failed last
   bool shares = false;        // scripts of one page reach into another, as with frames
   World *asked = nullptr;     // while such a runtime converts arguments: whose member is called
@@ -478,6 +483,8 @@ struct nt_v8_rt {
   nt_v8_collection collecting = {};
   bool dropped_much = false;  // since the last nt_v8_give_back
   bool has_pool = false;  // a collection since the last nt_v8_empty_pool
+  // See nt_v8_give_way. Until `patient_until` a collection that nt_v8_start_marking began can wait.
+  uint64_t patient_until = 0, quiet_until = 0;
   Waiting waiting;
 };
 void nt_send_waiting(nt_v8_rt *);
@@ -493,6 +500,8 @@ void nt_watch_add(nt_v8_rt *);
 void nt_watch_remove(nt_v8_rt *);
 // Tells the page whose script runs that it is about to be stopped.
 void nt_report_stop(nt_v8_rt *, uint32_t ms, const char *text);
+// The world of the script that runs now. The caller has a handle scope.
+World *nt_running_world(v8::Isolate *);
 // Starts V8 for a runtime that has only noted its worlds so far.
 void nt_wake(nt_v8_rt *);
 inline v8::Isolate *nt_awake(nt_v8_rt *rt) {

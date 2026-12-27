@@ -205,27 +205,58 @@ priv fn wait_toggle(h: Host, node: nt.base.NodeRef, is_popover: bool, is_open: b
 }
 
 /// Whether a frame has to run for the sake of events that wait for one.
-pub fn top_layer_wants_frame(h: Host) -> bool { h.page.with({ mut p => !p.overlays.frame_events.is_empty() || !p.overlays.autofocus.is_empty() }) ?? false }
+pub fn top_layer_wants_frame(h: Host) -> bool {
+    if h.page.with({ mut p => !p.overlays.frame_events.is_empty() || !p.overlays.fullscreen.events.is_empty() || !p.overlays.autofocus.is_empty() && !p.sheets_pending() }) ?? false { return true }
+    if h.with_web({ mut w => w.subframes.is_empty() }) != .Some(false) || around(h).is_some() { return false }
+    family(h).any({ x => x.page.with({ mut p => !p.overlays.autofocus.is_empty() && !p.sheets_pending() }) == .Some(true) })
+}
+
+priv fn arounds(h: Host) -> Vec<Host> {
+    let out: Vec<Host> = []
+    let at = h
+    while around(at) is .Some(a) {
+        out.push(a.host)
+        at = a.host
+    }
+    out
+}
+
+/// No `autofocus` counts any more, in the page and its frames. Document::FinalizeAutofocus.
+fn finish_autofocus(h: Host) { for x in family(topmost(h)) { let _ = x.page.with({ mut p => p.overlays.finish_autofocus() }) } }
 
 /// Gives focus to the first element with `autofocus` that can have it, unless something has it already
-/// or the page's address points somewhere. Document::FlushAutofocusCandidates.
+/// or the address of a page around it points somewhere. The outermost page does it for all its frames.
+/// Document::FlushAutofocusCandidates.
 pub fn flush_autofocus(h: Host) needs { Js, nt.text.Shaper } {
-    let to = h.page.with() { mut p =>
-        if p.overlays.autofocus.is_empty() { return Option.None }
-        if !p.states.focus.is_none() || !p.states.target.is_none() {
-            p.overlays.finish_autofocus()
-            return Option.None
-        }
-        p.bring_to(.Paint)
-        for r in std.mem.take(mut p.overlays.autofocus) {
-            if p.connected(r) is .Some(n) && p.is_focusable(n) {
-                p.overlays.finish_autofocus()
-                return Option.Some(r)
+    if around(h).is_some() { return }
+    let all = family(h)
+    if !all.any({ x => x.page.with({ mut p => !p.overlays.autofocus.is_empty() }) == .Some(true) }) { return }
+    let is_over = h.page.with({ mut p => p.overlays.autofocus_done || !p.states.focus.is_none() || !p.input.frame.node.is_none() || !p.states.target.is_none() })
+    if is_over == .Some(true) { return finish_autofocus(h) }
+    for x in all {
+        let waits = false
+        let to = x.page.with() { mut p =>
+            if p.overlays.autofocus.is_empty() { return Option.None }
+            waits = p.sheets_pending()
+            if waits { return Option.None }
+            let rows = std.mem.take(mut p.overlays.autofocus)
+            if !p.states.target.is_none() { return Option.None }
+            p.bring_to(.Paint)
+            for r in rows {
+                let .Some(n) = p.connected(r) else { continue }
+                let to = p.focus_target(n)
+                if !to.is_none() { return Option.Some(ref_of(p, to)) }
             }
+            Option.None
         }
-        Option.None
+        if waits { return }
+        if to is .Some(.Some(t)) {
+            // A stranger can't take the focus from the page that shows it.
+            if arounds(x).any({ y => !shares_origin(x, y) }) { continue }
+            finish_autofocus(h)
+            return move_focus(x, t, .Script)
+        }
     }
-    if to is .Some(.Some(t)) { move_focus(h, t, .Script) }
 }
 
 pub fn fire_frame_events(h: Host) needs { Js } {
@@ -289,8 +320,18 @@ priv fn show_modal(h: Host, node: nt.base.NodeRef, source: nt.base.NodeRef) -> O
 /// Popovers that the dialog doesn't belong to close, and the dialog takes focus.
 priv fn dialog_opened(h: Host, node: nt.base.NodeRef) needs { Js, nt.text.Shaper } {
     let until = h.page.with({ mut p => p.popover_ancestor(node.node, nt.base.NodeId.none()) }) ?? nt.base.NodeId.none()
+    leave_picker(h, node)
     hide_until(h, until, false, true)
     focus_dialog(h, node)
+}
+
+/// A picker made of boxes is an auto popover, which closes for another one or a dialog that isn't in it.
+priv fn leave_picker(h: Host, node: nt.base.NodeRef) needs { Js, nt.text.Shaper } {
+    let closes = h.page.with() { mut p =>
+        let select = p.open_base_picker()
+        !select.is_none() && !p.doc.is_shown_in(node.node, select)
+    }
+    if closes == .Some(true) { close_base_picker(h, false) }
 }
 
 /// SetFocusForDialogLegacy: the first element with `autofocus`, else the first that can take focus,
@@ -319,7 +360,7 @@ priv fn focus_dialog(h: Host, node: nt.base.NodeRef) needs { Js, nt.text.Shaper 
     }
     if to is .Some(.Some(t)) {
         move_focus(h, t, .Script)
-        let _ = h.page.with({ mut p => p.overlays.finish_autofocus() })
+        finish_autofocus(h)
     }
 }
 
@@ -368,13 +409,13 @@ priv fn close_dialog(h: Host, node: nt.base.NodeRef, value: Option<str>, source:
     }
     let .Some(.Some(modal)) = was_modal else { return }
     let plan = h.page.with() { mut p =>
-        let inside = !p.states.focus.is_none() && p.doc.is_within_host(p.states.focus, node.node)
+        let inside = !p.states.focus.is_none() && p.doc.is_shown_in(p.states.focus, node.node)
         let back = p.with_overlay(node.node, { mut o => std.mem.replace(mut o.dialog_focus, no_node()) })
         (inside, back)
     }
     let .Some((inside, back)) = plan else { return }
     if !back.node.is_none() {
-        if modal || inside { focus_from_script(h, back) }
+        if modal || inside { focus_if_possible(h, back, .ScriptInPlace, .None) }
     } else if inside { move_focus(h, no_node(), .Script) }
 }
 
@@ -483,6 +524,9 @@ fn ready(h: Host, node: nt.base.NodeRef, aim: Aim, after_event: bool, nested: bo
         if aim == .Show && p.is_modal(n) {
             return (false, "InvalidStateError", "The dialog is already open as a dialog, and therefore cannot be opened as a popover.")
         }
+        if aim == .Show && p.states.get(n) & nt.css.FULLSCREEN != 0 {
+            return (false, "InvalidStateError", "This element is already in fullscreen mode, and therefore cannot be opened as a popover.")
+        }
         if aim == .Show && !nested && (p.overlays.showing || p.overlays.hiding != 0) {
             return (false, "InvalidStateError", "Invalid to show a popover during another show operation")
         }
@@ -574,6 +618,7 @@ priv fn make_room(h: Host, node: nt.base.NodeRef, invoker: nt.base.NodeRef, kind
         if !ok { return (.None, fault) }
         up = parent_of(h, node, invoker)
         if kind == .Auto {
+            leave_picker(h, node)
             hide_until(h, up, false, true)
             let (fine, wrong) = still_fits(h, node, kind, "The popover attribute changed while hiding other popovers.")
             if !fine { return (.None, wrong) }
@@ -595,10 +640,11 @@ priv fn focus_popover(h: Host, node: nt.base.NodeRef) needs { Js, nt.text.Shaper
         if !dialog {
             // Most popovers ask for no focus. Then nothing needs the layout that tells what can have it.
             let asks = wants_focus(p, n)
-            let at = after_in(p, n, n, false)
+            // It doesn't look into its own shadow tree, nor into those in it.
+            let at = p.doc.next_in(n, n)
             while !asks && !at.is_none() {
                 asks = wants_focus(p, at)
-                at = after_in(p, at, n, false)
+                at = p.doc.next_in(at, n)
             }
             if !asks { return Option.None }
         }
@@ -607,15 +653,21 @@ priv fn focus_popover(h: Host, node: nt.base.NodeRef) needs { Js, nt.text.Shaper
             let before = ref_of(p, p.states.focus)
             let _ = p.with_overlay(n, { mut o => o.dialog_focus = before })
         }
-        if wants_focus(p, n) { return if p.is_focusable(n) { Option.Some(ref_of(p, n)) } else { Option.None } }
+        if wants_focus(p, n) {
+            let to = p.focus_target(n)
+            return if to.is_none() { Option.None } else { Option.Some(ref_of(p, to)) }
+        }
         let first = nt.base.NodeId.none()
-        let at = after_in(p, n, n, false)
+        let at = if dialog { after_in(p, n, n, false) } else { p.doc.next_in(n, n) }
         while !at.is_none() {
-            if p.is_focusable(at) {
-                if wants_focus(p, at) { return Option.Some(ref_of(p, at)) }
-                if first.is_none() && (p.tab_index(at) ?? 0) >= 0 { first = at }
+            if p.doc.kind(at) == .Element && (p.is_focusable(at) || p.passes_focus(at)) {
+                if wants_focus(p, at) {
+                    let to = p.focus_target(at)
+                    if !to.is_none() { return Option.Some(ref_of(p, to)) }
+                }
+                if p.is_focusable(at) && first.is_none() && (p.tab_index(at) ?? 0) >= 0 { first = at }
             }
-            at = after_in(p, at, n, false)
+            at = if dialog { after_in(p, at, n, false) } else { p.doc.next_in(at, n) }
         }
         if !dialog { return Option.None }
         if first.is_none() && p.is_focusable(n) { first = n }
@@ -623,7 +675,7 @@ priv fn focus_popover(h: Host, node: nt.base.NodeRef) needs { Js, nt.text.Shaper
     }
     if to is .Some(.Some(t)) {
         move_focus(h, t, .Script)
-        let _ = h.page.with({ mut p => p.overlays.finish_autofocus() })
+        finish_autofocus(h)
     }
 }
 
@@ -708,6 +760,12 @@ priv fn close_popover(h: Host, node: nt.base.NodeRef, invoker: nt.base.NodeRef, 
             let _ = h.page.with({ mut p => p.overlays.hint_parent = nt.base.NodeId.none() })
         }
         hide_until(h, n, focus, events)
+        // The picker of a `select` in it was above it too.
+        let holds = h.page.with() { mut p =>
+            let select = p.open_base_picker()
+            !select.is_none() && p.doc.is_shown_in(select, n)
+        }
+        if holds == .Some(true) { close_base_picker(h, focus) }
         let r = ready(h, node, .Hide, true, true)
         if !r.ok { return r.fault }
     }
@@ -729,13 +787,13 @@ priv fn close_popover(h: Host, node: nt.base.NodeRef, invoker: nt.base.NodeRef, 
     let back = h.page.with() { mut p =>
         p.popover_closed(n)
         let before = p.with_overlay(n, { mut o => std.mem.replace(mut o.popover_focus, no_node()) })
-        let inside = !p.states.focus.is_none() && p.doc.is_within_host(p.states.focus, n)
+        let inside = !p.states.focus.is_none() && p.doc.is_shown_in(p.states.focus, n)
         if !focus || !inside || p.doc.resolve(before).is_none() { return no_node() }
         if p.interest_target(before.node) == n { p.quiet_interest(before.node, true) }
         before
     } ?? no_node()
     if !back.node.is_none() {
-        focus_from_script(h, back)
+        focus_if_possible(h, back, .ScriptInPlace, .None)
         let _ = h.page.with({ mut p => if p.doc.resolve(back) is .Some(b) { p.quiet_interest(b, false) } })
     }
     .None
@@ -786,7 +844,7 @@ priv fn nearest_dialog(mut p: nt.page.Page, n: nt.base.NodeId, x: f64, y: f64) -
         if x < r.x || y < r.y || x > r.x + r.w || y > r.y + r.h { return nt.base.NodeId.none() }
     }
     let at = n
-    while !at.is_none() && !p.is_open_dialog(at) { at = p.doc.parent_or_host(at) }
+    while !at.is_none() && !p.is_open_dialog(at) { at = p.doc.shown_in(at) }
     at
 }
 
@@ -824,7 +882,7 @@ pub fn press_button(h: Host, button: nt.base.NodeRef, clicked: nt.base.NodeRef) 
         let popover = p.popover_target(n)
         if popover.is_none() { return Option.None }
         // A click in a popover that the button holds is for that popover alone.
-        if popover != n && p.doc.is_within_host(popover, n) && p.doc.resolve(clicked) is .Some(k) && p.doc.is_within_host(k, popover) { return Option.None }
+        if popover != n && p.doc.is_shown_in(popover, n) && p.doc.resolve(clicked) is .Some(k) && p.doc.is_shown_in(k, popover) { return Option.None }
         let action = p.doc.attr(n, nt.base.names.POPOVERTARGETACTION) ?? ""
         let does = if action.eq_ignore_ascii_case("show") { Command.ShowPopover } else if action.eq_ignore_ascii_case("hide") { Command.HidePopover } else { Command.TogglePopover }
         Option.Some((does, "", p.doc.handle(popover), false))
