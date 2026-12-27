@@ -5244,12 +5244,25 @@ nt_v8_val nt_v8_from_text(nt_v8_rt *rt, const uint8_t *text, size_t len) {
   Local<v8::String> s;
   return nt_str(rt->iso, text, len).ToLocal(&s) ? make(rt, s) : nt_v8_undefined(rt);
 }
-nt_v8_val nt_v8_code(nt_v8_rt *rt, uint32_t world, const uint8_t *text, size_t len) {
+static void mark_called(const v8::FunctionCallbackInfo<Value> &info) {
+  v8::Isolate *iso = info.GetIsolate();
+  Local<v8::Context> cx = iso->GetCurrentContext();
+  if (info.Length() < 2 || !info[0]->IsUint32() || !info[1]->IsObject()) return;
+  uint32_t kind = info[0].As<v8::Uint32>()->Value();
+  Local<v8::Private> key = kind ? v8::Private::ForApi(iso, literal(iso, kind == 1 ? "nt.markup" : "nt.address")) : code_key(iso);
+  Local<v8::Object> o = info[1].As<v8::Object>();
+  // A window of another origin has nothing to say.
+  v8::TryCatch tries(iso);
+  Local<Value> text;
+  if (info.Length() > 2) {
+    if (info[2]->IsString() && o->SetPrivate(cx, key, info[2]).IsJust()) info.GetReturnValue().Set(o);
+  } else if (o->GetPrivate(cx, key).ToLocal(&text) && text->IsString()) info.GetReturnValue().Set(text);
+}
+nt_v8_val nt_v8_marker(nt_v8_rt *rt, uint32_t world) {
   NT_TRY(rt, world);
-  Local<v8::Object> o = v8::Object::New(iso);
-  Local<v8::String> s;
-  if (!nt_str(iso, text, len).ToLocal(&s) || o->SetPrivate(cx, code_key(iso), s).IsNothing()) return nt_v8_undefined(rt);
-  return make(rt, o);
+  Local<v8::Function> f;
+  if (!v8::Function::New(cx, mark_called, Local<Value>(), 0, v8::ConstructorBehavior::kThrow).ToLocal(&f)) return nt_v8_undefined(rt);
+  return make(rt, f);
 }
 void nt_v8_code_limit(nt_v8_rt *rt, uint32_t world, const uint8_t *error, size_t len, int32_t watched) {
   NT_TRY(rt, world);
