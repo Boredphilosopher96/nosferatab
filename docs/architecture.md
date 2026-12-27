@@ -463,7 +463,7 @@ cell at a time.
 
 | Sink | What it does with a strip | What it keeps |
 |---|---|---|
-| PNG | Compresses it as its own block | Compressed strips |
+| PNG | Compresses it as its own block | Compressed strips, with a hash of each, until the browser rests |
 | Video | Converts its cells to NV12 in the recording's own copy | That copy and two or three pixel buffers, 1.4 MB each, only while recording |
 | JPEG, for CDP's screencast, which Playwright records from | Compresses the runs of about 128x16 px whose pixels changed, each with its own restart marker | Compressed strips, with a hash of each run |
 | Compare | Compares it with the same rows of the baseline | The differences |
@@ -473,6 +473,10 @@ cell at a time.
   `nt.layout` tells when a box sticks (`Tree.sticking`). The raster starts new tiles at the corner of each `Sheet`.
   A box with an animation of a transform, opacity or filter that runs, is paused or still fills is a plane of its own, and
   an image in a sticky, fixed or scrolled box counts from that box's corner (`List.corner`).
+- **Screenshots draw and compress only the parts that changed** since the tab's last one. A part is a piece of 32 rows
+  of a row of Chromium's tiles, and its pixels are the same whether or not the rest is drawn. Its hash also
+  covers what other parts have to do with it: where sheets begin, all that is in a layer around it, and where
+  each sheet's tiles start, which `List.settle` works out once. A page with filters has a single hash.
 - **Unchanged cells are found before drawing** (`engine/paint/strips.blood`). Each cell has a hash of the
   operations that touch it. Equal hashes mean the sink reuses what it has. If all are equal, there is no
   new frame. For JPEG a cell is a whole strip, because it compresses whole strips.
