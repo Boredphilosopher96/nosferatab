@@ -740,7 +740,8 @@ flowchart LR
   `tools/gen-webgl.py` writes the calls that only pass numbers on, for both sides, from Khronos' interface files.
 - **Limits.** 16 contexts for a page, after which the oldest is lost, as in Chromium. 2 GB of memory for all contexts,
   which ANGLE and SwiftShader count themselves (`native/deps/gl/rest.cc`), 256 MB of waiting calls, 4 MB for a shader.
-  A drawing that takes 10 s ends WebGL for the process, since nobody can stop compiled shader code halfway.
+  A call that takes 30 s, or a list of calls that takes 60 s, ends WebGL for the process, since nobody can stop
+  compiled shader code halfway. It isn't less, since a call that reads pixels waits for the code of all shaders before it.
   SwiftShader keeps the code of every shader until its device ends, so when the last context closes and more than
   64 MB stay, the device ends too. A new one takes about 5 ms.
 

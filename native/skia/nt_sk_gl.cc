@@ -52,7 +52,9 @@ constexpr size_t kMostAnswer = size_t(1) << 30;
 constexpr int64_t kMostHeld = int64_t(2) << 30;      // bytes of the library's memory. A context that goes past it is lost
 constexpr int64_t kSpare = int64_t(64) << 20;         // may stay for later pages when the last context closes
 constexpr int64_t kWall = int64_t(3) << 30;          // and here the thread that asks for more never gets an answer
-constexpr auto kPatience = std::chrono::seconds(10);  // for one list of calls
+constexpr auto kPatience = std::chrono::seconds(30);  // for one call. The first that asks for pixels waits for the code of all shaders
+constexpr auto kLongest = std::chrono::seconds(60);   // for one list of calls. A page can compile a hundred large shaders in one
+std::atomic<uint64_t> steps{0};                       // calls that the thread has finished
 
 struct Context;
 void gl_bind(GLuint framebuffer);
@@ -1139,6 +1141,7 @@ void Context::run(const uint32_t *w, size_t n) {
     const uint32_t op = w[i], words = w[i + 1];
     if (!plain_call(*this, op, w + i + 2, words) && !by_hand(op, w + i + 2, words)) broken = true;
     if (library_held() > kMostHeld) room(0);
+    steps.store(steps.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);  // only this thread writes it
     i += 2 + size_t(words);
   }
 }
@@ -1261,10 +1264,15 @@ bool Machine::post(std::function<void()> job, size_t bytes, bool wait) {
   if (!allowed) return false;
   if (state == kNew) start();
   auto until = [&](auto ready) {
+    uint64_t seen = steps;
+    auto moved = std::chrono::steady_clock::now();
     while (state == kOn && !ready()) {
-      if (done.wait_for(l, std::chrono::milliseconds(200)) == std::cv_status::timeout && finished < given && std::chrono::steady_clock::now() - since > kPatience) {
+      const bool is_late = done.wait_for(l, std::chrono::milliseconds(200)) == std::cv_status::timeout;
+      const auto now = std::chrono::steady_clock::now();
+      if (const uint64_t at = steps; at != seen) seen = at, moved = now;
+      if (is_late && finished < given && now - since > (now - moved > kPatience ? kPatience : kLongest)) {
         l.unlock();
-        stop("a page's drawing took more than 10 seconds, so WebGL is off from now on");
+        stop("a page's drawing took too long, so WebGL is off from now on");
         l.lock();
       }
     }
