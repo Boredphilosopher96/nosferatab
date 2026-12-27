@@ -72,6 +72,11 @@ priv struct Layer {
     /// Row in `Plan.matrices` that applies to the box and all that is in it, or 0. `clip` lies
     /// outside of it; clips below `clip` are inside.
     matrix: u32
+    /// A transform moves it, which its place counts in already. See [[Plan.folded_move]].
+    is_moved: bool = false
+    /// A transform with a depth of 0, such as `translate3d(9.4px, 0, 0)`, only moves it. Its layer gives the move to its
+    /// contents: PendingLayer::DecompositeTransforms. Layers in it, as the slides of a carousel, move by themselves.
+    gives_move: bool = false
     /// Row in `Plan.solids`: how the box maps to the page with its depth, or 0 without depth. It
     /// includes the boxes around it that share the scene, and so does `matrix`.
     solid: u32
@@ -151,9 +156,13 @@ priv struct Plan {
     order: Vec<u32>
     /// For each layer, where its list starts in `order`. One longer than `layers`.
     lists: Vec<u32>
+    /// By fragment, whether something in it sticks. Empty if nothing on the page does.
+    around_sticky: Vec<bool>
     /// How the insides of transformed boxes map to what is around them. Row 0 changes nothing. One
     /// that can't be inverted hides the box.
     matrices: Vec<Matrix>
+    /// By row of `matrices`, the part of a px in it that a layer of its own keeps inside. See [[slide_within]].
+    slides: Vec<(u32, PointF)>
     solids: Vec<nt.style.Matrix4>
     /// What each fragment and all it contains can draw on, inside its own transform and
     /// filters. Only for a page with groups, otherwise empty.
@@ -270,9 +279,10 @@ priv fn plan(page: SvgPage, styles: nt.style.Styles, tree: nt.layout.Tree, mut l
         cuts: false
         places: Vec.filled<Place>(tree.fragments.len(), nowhere), clips: [Clip { parent: 0, depth: 0, shape: open, space: WINDOW_SPACE, origin: .None }]
         layers: [Layer { fragment: 0, context: 0, z: 0, stacks: true, clip: 0, cut: 0, matrix: 0, solid: 0, in_scene: false, keeps_depth: false, isolates: false, holds_scroller: false, holds_plane: false, scales: false }]
-        decors: [Decor { outer: 0, style: nt.style.INITIAL, at: .None, line: 0 }], grips: [], fields: [], faced: [], faces: [], has_insets: false, has_marks: false, runs: [], order: [], lists: [], matrices: [Matrix.identity()], solids: [nt.style.IDENTITY], inks: [], tight: [], reach: 0.0, seen: [], spaces: first_spaces(), has_sheets: false, svgs: [], references: [], lights: Highlights.none(), view: nt.base.Rect { x: zero, y: zero, w: zero, h: zero }, page: nt.base.Rect { x: zero, y: zero, w: zero, h: zero }, dpr: 1.0, canvas: nt.base.NodeId.none(), root: nt.base.NodeId.none()
+        decors: [Decor { outer: 0, style: nt.style.INITIAL, at: .None, line: 0 }], grips: [], fields: [], faced: [], faces: [], has_insets: false, has_marks: false, runs: [], order: [], lists: [], matrices: [Matrix.identity()], slides: [], solids: [nt.style.IDENTITY], inks: [], tight: [], reach: 0.0, seen: [], spaces: first_spaces(), has_sheets: false, around_sticky: [], svgs: [], references: [], lights: Highlights.none(), view: nt.base.Rect { x: zero, y: zero, w: zero, h: zero }, page: nt.base.Rect { x: zero, y: zero, w: zero, h: zero }, dpr: 1.0, canvas: nt.base.NodeId.none(), root: nt.base.NodeId.none()
     }
     p.places[0].below = 0
+    p.note_sticky(styles, tree)
     let root = nt.base.NodeId.none()
     if tree.fragments.len() > 1 { root = tree.fragments[tree.fragments[0].first_child.to_u64()].node }
     let viewport = viewport_scroller(doc, styles, root)
@@ -377,6 +387,46 @@ priv fn Plan.matrix_of(p: Plan, page: SvgPage, styles: nt.style.Styles, tree: nt
     here.y = here.y.sub(corner.y)
     let whole = placed(page.doc, styles, tree, i, own, corner, nt.base.Point { x: up.x, y: up.y })
     .Some(scene.then(whole))
+}
+
+/// Marks what is around boxes that stick.
+priv fn Plan.note_sticky(mut p: Plan, styles: nt.style.Styles, tree: nt.layout.Tree) {
+    for f in tree.sticky_fragments() {
+        if tree.fragments[f.to_u64()].kind == .Inline { continue }
+        let (x, y) = tree.sticking(styles, f.to_u64())
+        if x.is_none() && y.is_none() { continue }
+        if p.around_sticky.is_empty() { p.around_sticky = Vec.filled(tree.fragments.len(), false) }
+        let at = tree.fragments[f.to_u64()].parent.raw.to_u64()
+        while at != 0 && !p.around_sticky[at] {
+            p.around_sticky[at] = true
+            at = tree.fragments[at].parent.raw.to_u64()
+        }
+    }
+}
+
+/// How far a transform moves fragment `i` if that is all it does, by whole px, and something in the box sticks, as in
+/// the rows of a table with pinned columns. The compositor has such a box and what is in it on layers like any
+/// other: PendingLayer::DecompositeTransforms. So its places are counted as if it had been laid out there.
+priv fn Plan.folded_move(p: Plan, page: SvgPage, styles: nt.style.Styles, tree: nt.layout.Tree, i: u64) -> Option<nt.base.Point> {
+    if i >= p.around_sticky.len() || !p.around_sticky[i] || is_deep(styles, tree.fragments[i].style) || is_apart(styles, tree, i) || is_pinned(styles, tree, i) { return .None }
+    let to = moved_matrix(page, styles, tree, i)?
+    let f = flat(to)
+    if to != solid_of(f) || !f.moves_whole_px() || f.m[2].abs() > 1000000.0 || f.m[5].abs() > 1000000.0 { return .None }
+    .Some(nt.base.Point { x: nt.base.Lu.from_f64(f.m[2]), y: nt.base.Lu.from_f64(f.m[5]) })
+}
+
+/// The part of a px by which `transform` moves fragment `i`, if it does nothing else and `rotate` or `scale` turn or
+/// scale the box around it. Each property is a node of its own for the compositor, which turns the layer but leaves
+/// a mere move to what is drawn on it: PendingLayer::DecompositeTransforms.
+priv fn slide_within(styles: nt.style.Styles, tree: nt.layout.Tree, i: u64) -> Option<PointF> {
+    let id = tree.fragments[i].style
+    if rare_value(styles, id, nt.css.prop.ROTATE).is_none() && rare_value(styles, id, nt.css.prop.SCALE).is_none() { return .None }
+    let area = transform_area(styles, tree, i)
+    let to = nt.style.matrix_of_property(styles, id, nt.css.prop.TRANSFORM, area[2], area[3])?
+    let f = flat(to)
+    if to != solid_of(f) || f.m[0] != 1.0 || f.m[1] != 0.0 || f.m[3] != 0.0 || f.m[4] != 1.0 { return .None }
+    let by = PointF { x: (f.m[2] - f.m[2].floor()).to_f32(), y: (f.m[5] - f.m[5].floor()).to_f32() }
+    if by.x == 0.0 && by.y == 0.0 { .None } else { .Some(by) }
 }
 
 /// PaintLayer::HasNonIsolatedDescendantWithBlendMode. The page itself needs no mark. One with a backdrop
@@ -768,6 +818,11 @@ priv fn Plan.place(
         let (x, y) = foreign_corner(styles, tree, i)
         here = Place { x: nt.base.Lu.from_f64(x), y: nt.base.Lu.from_f64(y), clip: up.clip, inner: up.clip, decor: 0, ..here }
     }
+    // The legend is no part of what a `fieldset` cuts off: in Blink a box around the rest does that.
+    if up.inner != up.clip && own && is_legend(doc, styles, tree.fragments[i]) && doc.is_html(tree.fragments[parent].node, nt.base.names.FIELDSET) {
+        here.clip = up.clip
+        here.inner = up.clip
+    }
     if nt.layout.has_emphasis(styles, id) {
         p.has_marks = true
         p.faced.push(id.raw)
@@ -825,25 +880,32 @@ priv fn Plan.place(
         let z = if on_top { std.i32.MAX } else if has_z { look.z_index ?? 0 } else { 0 }
         let matrix: u32 = 0
         let solid: u32 = 0
+        let gives_move = false
         let outer = p.places[element_around(tree, i)].layer.to_u64()
         let in_scene = transforms && p.layers[outer].keeps_depth && outer.to_u32() == within && is_child(doc, styles, tree, i)
         let keeps_depth = kind != .Inline && !(own && node == root) && preserves_depth(styles, id)
-        if (transforms || will_move(styles, tree, i)) && kind != .Inline && p.matrix_of(page, styles, tree, i, mut here, if in_scene { p.solids[p.layers[outer].solid.to_u64()] } else { nt.style.IDENTITY }, in_scene || keeps_depth) is .Some(m) {
+        let fold: Option<nt.base.Point> = if transforms && !in_scene && !keeps_depth { p.folded_move(page, styles, tree, i) } else { .None }
+        if fold is .Some(by) {
+            here.x = here.x.add(by.x)
+            here.y = here.y.add(by.y)
+        } else if (transforms || will_move(styles, tree, i)) && kind != .Inline && p.matrix_of(page, styles, tree, i, mut here, if in_scene { p.solids[p.layers[outer].solid.to_u64()] } else { nt.style.IDENTITY }, in_scene || keeps_depth) is .Some(m) {
             // DrawProperties: nothing shows of a box that can't be mapped back, even if only its depth is lost.
             if determinant_of(m) == 0.0 { m = nt.style.Matrix4 { m: [0.0; 16] } }
             let shown = flat(m)
             // A box that keeps depth hides its own back alone, when it is drawn.
             if hides_back(styles, id) && shows_back(m) && !keeps_depth { shown = Matrix { m: [0.0; 9] } }
             if in_scene || keeps_depth || is_deep(styles, id) || is_apart(styles, tree, i) || is_pinned(styles, tree, i) {
+                gives_move = !in_scene && !keeps_depth && !is_apart(styles, tree, i) && !hides_back(styles, id) && shown.moves() && m == solid_of(shown)
                 solid = p.solids.len().to_u32()
                 p.solids.push(m)
             }
             if shown != Matrix.identity() {
                 matrix = p.matrices.len().to_u32()
                 p.matrices.push(shown)
+                if !is_apart(styles, tree, i) && slide_within(styles, tree, i) is .Some(by) { p.slides.push((matrix, by)) }
             }
         }
-        p.layers.push(Layer { fragment: i.to_u32(), context: within, z, stacks, clip: here.clip, cut: 0, matrix, solid, in_scene, keeps_depth, isolates: false, holds_scroller: false, holds_plane: false, scales: transforms && kind != .Image && only_scales(styles, id, will_move(styles, tree, i), rect.w.to_f64().to_f32(), rect.h.to_f64().to_f32()) })
+        p.layers.push(Layer { fragment: i.to_u32(), context: within, z, stacks, clip: here.clip, cut: 0, matrix, solid, in_scene, keeps_depth, isolates: false, holds_scroller: false, holds_plane: false, scales: transforms && kind != .Image && only_scales(styles, id, will_move(styles, tree, i), rect.w.to_f64().to_f32(), rect.h.to_f64().to_f32()), is_moved: fold.is_some(), gives_move })
         if kind != .Inline && (is_apart(styles, tree, i) || transforms && is_deep(styles, id)) {
             p.has_sheets = true
             p.has_corners = true

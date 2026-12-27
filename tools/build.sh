@@ -30,12 +30,14 @@ fi
 # Blood makes no static library from packages that name libraries to link, because it can't carry the
 # names along. So build a copy without the names, and link here.
 { git ls-files --cached --others --exclude-standard | grep -E '\.blood$|^(app|program|native)/.*\.[ch]$|\.lock$'; } | tar cf - -T - | tar xf - -C "$work"
-libs=() frameworks=()
+libs=() frameworks=() mac_libs=()
 for p in native/*/package.blood; do
   dir=$(dirname "$p")
   if [ -d "$dir/lib" ]; then libs+=("$PWD/$dir"/lib/*.a); fi
   # shellcheck disable=SC2207
   frameworks+=($(grep -E '^ *macos: Link' "$p" | grep -oE 'frameworks: \[[^]]*\]' | grep -oE '"[^"]+"' | tr -d '"' || true))
+  # shellcheck disable=SC2207
+  mac_libs+=($(grep -E '^ *macos: Link' "$p" | grep -oE '[{,] *libs: \[[^]]*\]' | grep -oE '"[^"]+"' | tr -d '"' || true))
   sed -i.bak -E '/^ *(common|macos|linux): Link \{.*(libs|frameworks): \[/d' "$work/$p"
 done
 # For tools/crash-test.mjs --in-call: a program in which one attribute's value fails a check, deep in the
@@ -57,9 +59,11 @@ fi
 ) >&2
 
 if [ "$(uname -s)" = Darwin ]; then
-  link=(-arch arm64 -mmacosx-version-min=15.0 -Wl,-dead_strip -lc++)
+  link=(-arch arm64 -mmacosx-version-min=15.0 -Wl,-dead_strip)
   # shellcheck disable=SC2207
   for f in $(printf '%s\n' "${frameworks[@]}" | sort -u); do link+=(-framework "$f"); done
+  # shellcheck disable=SC2207
+  for l in $(printf '%s\n' ${mac_libs[@]+"${mac_libs[@]}"} | sort -u); do link+=("-l$l"); done
   # program/entry_mac.c knows how this version of Blood enters a call. Other versions use their own entry.
   inner=$(nm "$work/libnosferatab.a" 2>/dev/null | awk '$2 == "T" && $3 ~ /^_blood\$nosferatab\.program_nosferatab\.on_host_call\$[0-9a-f]+$/ { print $3 }')
   if [[ $(blood --version) == "blood 0.0.23 "* && $inner == _blood* && $inner != *$'\n'* ]]; then
