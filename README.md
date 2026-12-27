@@ -68,4 +68,5 @@ Never counted: Web Audio, WebRTC, MediaSource, WebCodecs, WebAuthn and speculati
 **What is missing:** WebRTC, `MediaRecorder`, Web Audio, streaming video and WebGPU. A `<video>` plays by the clock with all
 its events, but shows its poster and no picture. Whatever else a page uses and we lack is named in the report of `capture`.
 
-MIT licensed. [Notices](THIRD-PARTY-NOTICES.md) of what is ported or linked.
+MIT licensed, but for the parts of others, some of them under the LGPL. The
+[notices](THIRD-PARTY-NOTICES.md) say what is copied, ported or linked.
