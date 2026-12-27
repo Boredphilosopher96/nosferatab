@@ -445,6 +445,7 @@ struct nt_v8_rt {
   uint64_t roots = 0;
   size_t live = 0;      // bytes in the heap after the last collection of closed worlds
   size_t cleaned = 0;   // the heap's size after the last nt_v8_collect
+  size_t left = 0;      // the same after the last full collection, whoever began it
   std::array<Key, 256> keys;  // names of properties that the host has read lately
   bool litter = false;  // a world was closed since
   std::vector<Temp> temps;

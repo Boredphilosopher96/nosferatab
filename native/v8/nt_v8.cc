@@ -3695,7 +3695,7 @@ static void collection_ends(v8::Isolate *iso, v8::GCType type, v8::GCCallbackFla
   auto *rt = static_cast<nt_v8_rt *>(data);
   if (type == v8::kGCTypeMarkSweepCompact) rt->patient_until = 0;
   rt->collecting.after = used_bytes(iso);
-  if (type == v8::kGCTypeMarkSweepCompact) rt->live = heap_size(rt);
+  if (type == v8::kGCTypeMarkSweepCompact) rt->left = heap_size(rt);
   if (rt->collecting.before >= rt->collecting.after + kMuch) rt->dropped_much = true;
   rt->has_pool = true;
   if (rt->collections.size() >= kMaxCollections) return;
@@ -3885,12 +3885,12 @@ void nt_v8_tidy(nt_v8_rt *rt, int32_t how) {
   bool fully = how == NT_V8_TIDY_FULLY;
   if (!rt->iso) return;
   v8::Isolate::Scope is(rt->iso);
-  size_t now = heap_size(rt), before = fully ? rt->cleaned : rt->live;
+  size_t now = heap_size(rt), before = fully ? rt->cleaned : rt->left;
   if (now <= 64 << 20 || now <= before + before / 2) return;
-  if (how == NT_V8_TIDY_GAP && rt->live > 256 << 20) return;
+  if (how == NT_V8_TIDY_GAP && rt->left > 256 << 20) return;
   if (fully) return nt_v8_collect(rt);
   rt->iso->MemoryPressureNotification(v8::MemoryPressureLevel::kModerate);
-  rt->live = now;
+  rt->live = rt->left = now;
   // Its end stops the page for 20 to 60 ms, which a command that runs shouldn't wait for.
   if (how == NT_V8_TIDY_GAP) rt->patient_until = steady_ns() + 300'000'000;
 }
@@ -3903,7 +3903,7 @@ void nt_v8_start_marking(nt_v8_rt *rt) {
   const int64_t enough = 80 << 20;
   rt->iso->AdjustAmountOfExternalAllocatedMemory(enough);
   rt->iso->AdjustAmountOfExternalAllocatedMemory(-enough);
-  rt->live = heap_size(rt);
+  rt->live = rt->left = heap_size(rt);
   // What scripts make while V8 marks counts as alive, so it must not take long.
   rt->patient_until = steady_ns() + 200'000'000;
 }
