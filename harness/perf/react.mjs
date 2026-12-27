@@ -24,9 +24,11 @@ const app = bundle.lastIndexOf('window.log=[];(0,'), end = bundle.indexOf('})();
 if (app < 0 || end < 0) throw new Error('react-app.js no longer ends as this script expects');
 bundle = `${bundle.slice(0, app)}window.R={React:B.default,createRoot:nd.createRoot,flushSync:ed.flushSync};${bundle.slice(end)}`;
 
+// React names its own properties with Math.random at each load. With some of these names V8 finds properties up to
+// 30 ms slower in a step, in every browser, so all loads get the same.
 const page = `<!DOCTYPE html><title>Customers</title>
 <style>td{padding:4px;border-bottom:1px solid #ddd}.row.on{background:#eef}tr:hover td{color:blue}.id{font-weight:bold}</style>
-<body><div id=root></div><script src=/bundle.js></script><script>
+<body><div id=root></div><script>Math.random = () => 0.123456789</script><script src=/bundle.js></script><script>
 const {React, createRoot, flushSync} = R, h = React.createElement, box = document.getElementById('root');
 const make = n => Array.from({length: n}, (_, i) => ({id: i, name: 'Customer ' + i, region: ['North', 'South', 'East', 'West'][i % 4], total: i * 37 % 1000, up: i % 3 == 0}));
 let set, pick, all = [];

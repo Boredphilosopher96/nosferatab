@@ -55,6 +55,18 @@ static void take_back(void *p, size_t n) { if (n) (void)madvise(p, n, MADV_FREE_
 static void lend(void *p, size_t n) { (void)p; (void)n; }
 static void take_back(void *p, size_t n) { (void)p; (void)n; }
 #endif
+/* Each page of Linux is a trip into the kernel when it is first written to, and for a text of many megabytes that takes
+ * several times as long as the copy itself. A block that is so large from the start gets pages of 2 MB where the
+ * system has them. Not a list that grows, which mostly has room that it doesn't use yet. Pages on Apple's chips are four
+ * times as large, and there more blocks are kept. */
+#define kHuge ((size_t)8 << 20)
+static void widen(void *p, size_t size) {
+#ifdef MADV_HUGEPAGE
+  if (size >= kHuge) (void)madvise(p, size, MADV_HUGEPAGE);
+#else
+  (void)p; (void)size;
+#endif
+}
 
 #ifdef __APPLE__
 static void *(*sys_malloc)(size_t), *(*sys_calloc)(size_t, size_t), *(*sys_realloc)(void *, size_t);
@@ -203,6 +215,7 @@ static void *take(size_t size, int clean) {
     void *p = mmap(NULL, room, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, kTag, 0);
     if (p == MAP_FAILED && room > size) p = mmap(NULL, room = size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, kTag, 0);
     if (p == MAP_FAILED) return NULL;
+    widen(p, size);
     b = (Block){(uintptr_t)p, size, size, size, room, 0};
   } else {
     fit(&b, size);

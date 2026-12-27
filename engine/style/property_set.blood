@@ -90,6 +90,16 @@ priv fn may_load(v: nt.css.Value, depth: u32) -> bool {
     }
 }
 
+/// Where to look after `a` was set: at the declaration of a longhand, or at all where there may be several.
+pub fn just_set(all: [Property], a: PropertyName) -> (u64, u64) {
+    if a.prop.is_shorthand() { return (0, all.len()) }
+    for i in 0..all.len() {
+        let at = all.len() - 1 - i
+        if all[at].is(a) { return (at, at + 1) }
+    }
+    (0, 0)
+}
+
 /// The same as [[tells_of_motion]] of its name.
 pub fn is_of_motion(p: nt.css.PropId) -> bool {
     let raw = p.raw
@@ -366,8 +376,32 @@ pub fn quick_set_number(mut all: Vec<Property>, a: PropertyName, number: f64, ma
     quick_put(mut all, a, may_change, { mut v => nt.css.quick_number_value(mut v, a.prop, number) })
 }
 
+/// So many that finding out whether one is there costs more than reading its value, as in a copy of a computed style.
+const LONG: u64 = 64
+
+/// A declaration of a longhand that isn't there yet, for a `text` or a number that a script gave as such. None where
+/// [[read_one]] may read something else, and for what the page has to be told of.
+fn fresh_longhand(a: PropertyName, text: view str, number: Option<f64>, quirks: bool) -> Option<Property> {
+    let value = nt.css.Value.Slash
+    if number is .Some(n) { return if nt.css.quick_number_value(mut value, a.prop, n) == .New { .Some(valued(a.prop, move value, false)) } else { .None } }
+    if nt.css.quick_value(mut value, a.prop, text) == .New { return .Some(valued(a.prop, move value, false)) }
+    if text.byte(0) == ' ' || text.byte(text.len() - 1) == ' ' || !nt.css.is_plain_value(text) || nt.css.has_all_decimals(text) { return .None }
+    let values: Vec<nt.css.PropValue> = []
+    let whole = nt.css.Span { start: 0, end: text.len().to_u32() }
+    if !nt.css.parse_property(a.prop, text, whole, nt.css.ParseOptions { quirks, alias: a.older }, mut values) || values.len() != 1 { return .None }
+    let read = values.pop() ?? return .None
+    if read.prop != a.prop || may_load(read.value, 0) { return .None }
+    .Some(valued(a.prop, move read.value, false))
+}
+
 priv fn quick_put(mut all: Vec<Property>, a: PropertyName, may_change: bool, read: (mut nt.css.Value) -> nt.css.Quick) -> nt.css.Quick {
     if a.prop.is_shorthand() { return .No }
+    // In a long list, as a copy of a computed style has, looking for the place costs more than reading the value. A
+    // transform can be readable only by its old value.
+    if all.len() > LONG && a.prop.raw != nt.css.prop.TRANSFORM {
+        let tried = nt.css.Value.Slash
+        if read(mut tried) == .No { return .No }
+    }
     for i in 0..all.len() {
         if all[i].prop != a.prop { continue }
         if all[i].important || all[i].is_text || must_move(all, i) { return .No }
@@ -415,7 +449,7 @@ priv fn has_part(all: [Property], prop: nt.css.PropId, a: PropertyName) -> bool 
 }
 
 /// Most elements have few, and a list that grows by itself starts with room for more.
-@inline priv fn push_property(mut all: Vec<Property>, move d: Property) {
+@inline fn push_property(mut all: Vec<Property>, move d: Property) {
     if all.len() == all.cap() { all.reserve(1 + all.len() / 2) }
     all.push(move d)
 }
@@ -546,7 +580,7 @@ priv fn must_move(all: [Property], i: u64) -> bool {
     false
 }
 
-priv fn find_property(all: [Property], prop: nt.css.PropId) -> Option<u64> {
+fn find_property(all: [Property], prop: nt.css.PropId) -> Option<u64> {
     for i in 0..all.len() { if all[i].prop == prop { return .Some(i) } }
     .None
 }
@@ -554,12 +588,17 @@ priv fn find_property(all: [Property], prop: nt.css.PropId) -> Option<u64> {
 /// The text of a shorthand whose longhands are all there with one importance, and that importance.
 /// `None` when it can't say what they hold.
 priv fn shorthand_of(all: [Property], prop: nt.css.PropId) -> Option<(str, bool)> {
-    let n = prop.longhand_count()
-    if n == 0 { return .None }
+    if prop.longhand_count() == 0 { return .None }
+    for i in 0..prop.longhand_count() { let _ = find_property(all, prop.longhand(i))? }
+    shorthand_at(all, prop, { p => find_property(all, p) ?? 0 })
+}
+
+/// The same where all longhands are known to be there, and `place` says where.
+priv fn shorthand_at(all: [Property], prop: nt.css.PropId, place: (nt.css.PropId) -> u64) -> Option<(str, bool)> {
     let values: Vec<nt.css.PropValue> = []
-    let first = find_property(all, prop.longhand(0))?
-    for i in 0..n {
-        let d = all[find_property(all, prop.longhand(i))?]
+    let first = place(prop.longhand(0))
+    for i in 0..prop.longhand_count() {
+        let d = all[place(prop.longhand(i))]
         if d.important != all[first].important || d.whole != all[first].whole { return .None }
         if d.whole != 0 { if d.text() != all[first].text() { return .None } }
         else if d.is_text { return .None }
@@ -641,6 +680,7 @@ priv fn text_of_set(names: nt.base.Atoms, all: [Property]) -> str {
     }
     // The shorthands that may do, those with the most longhands first.
     let wide: Vec<nt.css.PropId> = []
+    let places: Vec<(u32, u32)> = []
     if all.len() > 1 {
         let has: [u64; 16] = [0; 16]
         for d in all { has[(d.prop.raw >> 6).to_u64()] |= 1u64 << (d.prop.raw & 63).to_u32() }
@@ -656,28 +696,45 @@ priv fn text_of_set(names: nt.base.Atoms, all: [Property]) -> str {
                 }
             }
             if !is_whole { continue }
+            // Where each stands, and the first of its shorthands in `links`, both counted from 1.
+            if places.is_empty() {
+                places = Vec.filled(nt.css.PROP_COUNT.to_u64(), (0, 0))
+                for i in 0..all.len() { if places[all[i].prop.raw.to_u64()].0 == 0 { places[all[i].prop.raw.to_u64()].0 = (i + 1).to_u32() } }
+            }
             let at: u64 = 0
             while at < wide.len() && (wide[at].longhand_count() > prop.longhand_count() || wide[at].longhand_count() == prop.longhand_count() && wide[at].name() < prop.name()) { at += 1 }
             let _ = try wide.insert(at, prop)
+        }
+    }
+    // For each longhand the shorthands that may do, in the same order: which one, and where the next link is.
+    let links: Vec<(nt.css.PropId, u32)> = []
+    for w in 0..wide.len() {
+        let prop = wide[wide.len() - 1 - w]
+        for i in 0..prop.longhand_count() {
+            let part = prop.longhand(i).raw.to_u64()
+            links.push((prop, places[part].1))
+            places[part].1 = links.len().to_u32()
         }
     }
     for i in 0..all.len() {
         if written[i] { continue }
         let d = all[i]
         let done = false
-        for prop in wide {
-            if !covers(prop, d.prop) { continue }
+        let link = if places.is_empty() { 0 } else { places[d.prop.raw.to_u64()].1 }
+        while link != 0 {
+            let (prop, next) = links[link.to_u64() - 1]
+            link = next
             let is_free = true
-            for k in 0..all.len() { if written[k] && covers(prop, all[k].prop) { is_free = false } }
+            for k in 0..prop.longhand_count() { if written[places[prop.longhand(k).raw.to_u64()].0.to_u64() - 1] { is_free = false } }
             if !is_free { continue }
-            if shorthand_of(all, prop) is .Some(found) {
+            if shorthand_at(all, prop, { p => places[p.raw.to_u64()].0.to_u64() - 1 }) is .Some(found) {
                 let (text, important) = found
                 // Such as `border: none`, which its longhands have to say.
                 if text.len() == 0 { continue }
                 start_declaration(mut out, prop.name())
                 out.push(text)
                 end_declaration(mut out, important)
-                for k in 0..all.len() { if covers(prop, all[k].prop) { written[k] = true } }
+                for k in 0..prop.longhand_count() { written[places[prop.longhand(k).raw.to_u64()].0.to_u64() - 1] = true }
                 done = true
                 break
             }
