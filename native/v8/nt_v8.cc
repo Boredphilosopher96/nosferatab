@@ -4025,7 +4025,8 @@ int32_t nt_v8_caller(nt_v8_rt *rt, nt_v8_text *member, nt_v8_site *at, nt_v8_sit
     return !name.IsEmpty() && name->Length() == 0;
   };
   while (first < n && is_ours(first)) first++;
-  if (first == n) return 0;
+  // Or a driver's, which has no name either.
+  if (first == n) first = 0;
   Local<v8::StackFrame> top = trace->GetFrame(rt->iso, uint32_t(first));
   int file = top->GetScriptId();
   lend_place(rt, 0, top->GetScriptNameOrSourceURL(), top->GetFunctionName(), top->GetLineNumber(), top->GetColumn(), at);
