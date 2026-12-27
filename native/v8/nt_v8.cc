@@ -3975,7 +3975,9 @@ void nt_v8_collect(nt_v8_rt *rt) {
   if (!rt->iso) return;
   v8::Isolate::Scope is(rt->iso);
   rt->iso->LowMemoryNotification();
-  rt->live = rt->cleaned = rt->unlittered = heap_size(rt);
+  rt->live = rt->cleaned = heap_size(rt);
+  // Not more than before: a page that is open now is litter once it closes.
+  rt->unlittered = std::min(rt->unlittered, rt->live);
   // Its host asks for this once a page has been drawn or closed. Loading leaves malloc with more than twice
   // what is still in use, even where V8's own heap shrinks little.
   rt->dropped_much = true;
@@ -3987,7 +3989,8 @@ void nt_v8_collect_once(nt_v8_rt *rt) {
   v8::Isolate::Scope is(rt->iso);
   rt->iso->MemoryPressureNotification(v8::MemoryPressureLevel::kCritical);
   rt->iso->MemoryPressureNotification(v8::MemoryPressureLevel::kNone);
-  rt->live = rt->unlittered = heap_size(rt);
+  rt->live = heap_size(rt);
+  rt->unlittered = std::min(rt->unlittered, rt->live);
   rt->dropped_much = true;
 }
 // A collection takes as long as marking what is alive, so there has to be enough to gain. The one of
