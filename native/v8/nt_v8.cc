@@ -2808,6 +2808,14 @@ World *maker_of(v8::Isolate *iso, Local<v8::Object> o) {
   Local<v8::Context> cx;
   return o->GetCreationContext(iso).ToLocal(&cx) ? world_of(cx) : nullptr;
 }
+// Whether an object is of a class that nt_v8_mark_hosted said can move.
+bool can_move(v8::Isolate *iso, Local<v8::Object> o) {
+  Local<v8::Context> cx = iso->GetCurrentContext();
+  Local<Value> at = o->IsProxy() ? Local<Value>() : o->GetPrototype(), mark;
+  for (int depth = 0; depth < 8 && !at.IsEmpty() && at->IsObject() && !at->IsProxy(); depth++, at = at.As<v8::Object>()->GetPrototype())
+    if (at.As<v8::Object>()->GetPrivate(cx, constant_key(iso, "hosted")).ToLocal(&mark) && !mark->IsUndefined()) return mark->IsTrue();
+  return false;
+}
 // Calls `clone`, see nt_v8_mark_hosted.
 v8::MaybeLocal<Value> call_cloner(World *w, int argc, Local<Value> *args) {
   nt_v8_rt *rt = w->rt;
@@ -2946,7 +2954,8 @@ std::unique_ptr<nt_v8_packet> describe(nt_v8_rt *rt, World *w, Local<v8::Object>
   Local<Value> given[] = {o}, about;
   if (maker && !call_cloner(maker, 1, given).ToLocal(&about)) return nullptr;
   if (about.IsEmpty() || !about->IsArray()) {
-    throw_uncloneable(rt, w, utf8(iso, o->GetConstructorName()) + " object could not be cloned.");
+    std::string name = utf8(iso, o->GetConstructorName());
+    throw_uncloneable(rt, w, can_move(iso, o) ? "A " + name + " could not be cloned because it was not transferred." : name + " object could not be cloned.");
     return nullptr;
   }
   auto packet = std::make_unique<nt_v8_packet>();
@@ -3962,6 +3971,13 @@ void nt_v8_collect(nt_v8_rt *rt) {
   rt->iso->LowMemoryNotification();
   rt->live = rt->cleaned = rt->unlittered = heap_size(rt);
 }
+// One collection where nt_v8_collect repeats it until nothing more is found.
+static void collect_once(nt_v8_rt *rt) {
+  rt->iso->MemoryPressureNotification(v8::MemoryPressureLevel::kCritical);
+  // V8 does nothing when it is told the same again, and is frugal until it is told otherwise.
+  rt->iso->MemoryPressureNotification(v8::MemoryPressureLevel::kNone);
+  rt->live = rt->unlittered = heap_size(rt);
+}
 // A collection takes as long as marking what is alive, so there has to be enough to gain. The one of
 // nt_v8_collect repeats that until nothing more is found, and drops what V8 had learned about the running code:
 // on a heavy page a second of processor time, and a quarter more for the next steps. So for a short pause V8
@@ -3986,7 +4002,7 @@ void nt_v8_start_marking(nt_v8_rt *rt) {
   rt->iso->AdjustAmountOfExternalAllocatedMemory(-enough);
   rt->live = heap_size(rt);
   // What scripts make while V8 marks counts as alive, so it must not take long.
-  rt->patient_until = steady_ns() + 200'000'000;
+  rt->patient_until = steady_ns() + 400'000'000;
 }
 void nt_v8_set_loading(nt_v8_rt *rt, int32_t on) {
   if (rt->iso) rt->iso->SetIsLoading(on != 0);
@@ -4170,10 +4186,12 @@ static size_t litter_limit() { return std::clamp((size_t(8) << 20) / std::max<si
 // kMuchLitter. It has grown since the last collection here: others keep the pages that were open then.
 static bool collect_worlds(nt_v8_rt *rt, size_t most) {
   if (!rt->litter) return false;
-  size_t now = heap_size(rt), grown = now > rt->unlittered ? now - rt->unlittered : 0;
-  if (grown < std::max(most, std::min(rt->unlittered, kMuchLitter))) return false;
-  rt->iso->MemoryPressureNotification(v8::MemoryPressureLevel::kCritical);
-  rt->live = rt->unlittered = heap_size(rt);
+  size_t enough = rt->unlittered + std::max(most, std::min(rt->unlittered, kMuchLitter));
+  if (heap_size(rt) < enough) return false;
+  collect_once(rt);
+  // V8 may have been marking since before the world closed, and then that collection only ends this and keeps
+  // what was alive when it began.
+  if (rt->live >= enough) collect_once(rt);
   rt->litter = false;
   return true;
 }
@@ -4202,6 +4220,7 @@ uint32_t nt_v8_world_open(nt_v8_rt *rt, const nt_v8_page *page, const uint8_t *n
   w->rt = rt;
   w->group = g.get();
   w->id = id;
+  if (rt->iso) w->born = heap_size(rt);
   w->main = !g->open++;
   g->worlds.push_back(w);
   w->name.assign(reinterpret_cast<const char *>(name), len);
@@ -4414,6 +4433,8 @@ static void close_world(nt_v8_rt *rt, uint32_t id) {
   std::erase_if(w->group->imports, [&](const auto &m) { return m.world == id; });
   std::erase(w->group->worlds, w);
   if (!--w->group->open) rt->groups.erase(group);
+  // The last collection may have come while this world was full, and then its size says nothing of what is litter now.
+  rt->unlittered = std::min(rt->unlittered, w->born);
   rt->worlds[id].reset();
   nt_inspector_forget(rt, group);
   rt->litter = true;
@@ -4829,7 +4850,7 @@ nt_v8_packet *nt_v8_pack(nt_v8_rt *rt, uint32_t world, nt_v8_val v, const nt_v8_
     Local<Value> from = value(rt, transfer[i]);
     std::string at = std::to_string(i);
     std::string problem;
-    if (from->IsObject() && is_wrapper(from.As<v8::Object>())) {
+    if (from->IsObject() && (is_wrapper(from.As<v8::Object>()) || (!from->IsArrayBuffer() && can_move(iso, from.As<v8::Object>())))) {
       writer.moving.push_back(from.As<v8::Object>());
       continue;
     }
@@ -4903,13 +4924,13 @@ nt_v8_packet::~nt_v8_packet() {
   for (v8::CompiledWasmModule *m : modules) v8__CompiledWasmModule__DELETE(m);
 }
 void nt_v8_packet_free(nt_v8_packet *p) { delete p; }
-void nt_v8_mark_hosted(nt_v8_rt *rt, uint32_t world, nt_v8_val prototypes) {
+void nt_v8_mark_hosted(nt_v8_rt *rt, uint32_t world, nt_v8_val prototypes, int32_t moves) {
   NT_TRY(rt, world);
   Local<Value> list = value(rt, prototypes), one;
   if (!list->IsArray()) return;
   rt->hosted = true;
   for (uint32_t i = 0; i < list.As<v8::Array>()->Length(); i++)
-    if (list.As<v8::Array>()->Get(cx, i).ToLocal(&one) && one->IsObject()) (void)one.As<v8::Object>()->SetPrivate(cx, constant_key(iso, "hosted"), v8::True(iso));
+    if (list.As<v8::Array>()->Get(cx, i).ToLocal(&one) && one->IsObject()) (void)one.As<v8::Object>()->SetPrivate(cx, constant_key(iso, "hosted"), v8::Boolean::New(iso, moves != 0));
 }
 size_t nt_v8_packet_copied(const nt_v8_packet *p, uint32_t *out, size_t cap) {
   std::copy_n(p->copied.begin(), std::min(cap, p->copied.size()), out);

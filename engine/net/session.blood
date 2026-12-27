@@ -62,6 +62,7 @@ priv struct Load {
     preflighted: bool
     timing: Timing
     head_size: u64
+    refused: Vec<(str, str)>
     received: u64
     /// When the current request began.
     started: f64
@@ -378,7 +379,7 @@ pub fn Session.start_for(mut s: Session, move ask: Ask, reader: u32) -> RequestI
     let is_file = ask.saves
     s.loads.push(Load {
         id, ask: move ask, url: move url, wire_url: .None, wire_headers: .None, state: .New, after: .None, head: .None, body: [], redirects: 0
-        strayed: false, next: .None, preflighted: false, timing: Timing.none(), head_size: 0, received: 0, started: -1.0, blob: move blob
+        strayed: false, next: .None, preflighted: false, timing: Timing.none(), head_size: 0, refused: [], received: 0, started: -1.0, blob: move blob
         sent: [], stale: .None, cached: false, arrived: 0.0, keeps: false, checks: false, copy: [], login: .None, again: false, login_rounds: 0, held: [], released: false, offered: .None, declined: false, spent_address: false, spent_given: false, preflight: RequestId { raw: 0 }, asks_preflight: false, proxy: "", is_file
         past: Past { begun: -1.0, turned: 0.0, went: 0.0, encoded: 0, decoded: 0, hidden: false, veiled: false, foreign: false, answered: 0.0 }, reader: .None
     })
@@ -454,6 +455,9 @@ pub fn Session.standing(s: Session, owner: u32, from: Url, url: Url) -> (Origin,
 priv fn partition_in(top: Url, is_crossed: bool) -> Option<Partition> {
     if top.is_http() { .Some(Partition { site: "${top.scheme}://${site_of(top.host)}", is_crossed }) } else { .None }
 }
+
+/// The partition of what a page of `url` keeps that no other site is around.
+pub fn own_partition(url: Url) -> Option<Partition> { partition_in(url, false) }
 
 /// Whether somebody reads the notes.
 pub fn Session.is_observed(s: Session) -> bool { s.observed }
@@ -1097,11 +1101,11 @@ priv fn pauses(s: Session, i: u64, stage: Stage) -> bool {
     false
 }
 
-/// The cookies for the current URL of a load.
 /// Where a request goes, which a driver may have changed. The page never learns of it.
 priv fn address(l: Load) -> Url { match l.wire_url { .Some(u) => u.clone(), .None => l.url.clone() } }
 
-priv fn cookies_for(s: Session, i: u64) -> str {
+/// The cookies for the current URL of a load.
+priv fn cookies_for(mut s: Session, i: u64) -> str {
     let url = address(s.loads[i])
     if !takes_cookies(s, i) { return "" }
     let (from, partition) = cause(s, i)
@@ -1198,7 +1202,7 @@ priv fn send(mut s: Session, i: u64) needs { Fetcher, std.sys.Fs } {
         headers = first_headers(s, i)
     }
     let fresh = s.loads[i].state == .New
-    let cookies = cookies_for(s, i)
+    let cookies = cookies_for(mut s, i)
     if fresh && !s.loads[i].passed {
         note_sent(mut s, i, headers)
         if wants_worker(s, i) {
@@ -1269,7 +1273,12 @@ priv fn send(mut s: Session, i: u64) needs { Fetcher, std.sys.Fs } {
         let wire = [Header { name: "Host", value: address(s.loads[i]).host_port() }].to_vec()
         for h in without_login(headers, login) { wire.push(h.clone()) }
         if s.loads[i].url.scheme == "http" && find_header(wire, "accept-encoding").is_none() { wire.push(Header { name: "Accept-Encoding", value: "gzip, deflate" }) }
-        s.notes.push(.Wire { id, owner: s.loads[i].ask.owner, headers: move wire })
+        let weighed: Vec<(Cookie, Vec<str>)> = []
+        if takes_cookies(s, i) {
+            let (from, partition) = cause(s, i)
+            weighed = s.contexts[s.place(s.loads[i].ask.owner)].cookies.weigh(address(s.loads[i]), from, is_safe_method(s.loads[i].ask.method), s.wall, partition)
+        }
+        s.notes.push(.Wire { id, owner: s.loads[i].ask.owner, headers: move wire, cookies: move weighed })
     }
     s.loads[i].state = .Sent
     s.loads[i].past.went = s.now
@@ -1482,12 +1491,16 @@ priv fn is_permitted(s: Session, i: u64) -> bool {
 }
 
 priv fn keep_cookies(mut s: Session, i: u64, headers: [Header]) {
+    s.loads[i].refused.clear()
     if !takes_cookies(s, i) { return }
     let url = address(s.loads[i])
     let (from, partition) = cause(s, i)
     let k = s.place(s.loads[i].ask.owner)
     for h in headers {
-        if h.name.eq_ignore_ascii_case("set-cookie") { let _ = s.contexts[k].cookies.set_from_header(url, from_bytes(h.value), from, s.wall, partition) }
+        if !h.name.eq_ignore_ascii_case("set-cookie") { continue }
+        let text = from_bytes(h.value)
+        let why = ""
+        if !s.contexts[k].cookies.take(url, text, from, s.wall, partition, mut why) && !why.is_empty() && s.tells(i) { s.loads[i].refused.push((move text, move why)) }
     }
 }
 
@@ -1660,7 +1673,7 @@ priv fn take_head(mut s: Session, i: u64, status: u16, move reason: str, http: u
     let head = Head {
         url: url.without_fragment(), status, reason: move reason, headers: move headers, http, remote: move remote, access, redirected: s.loads[i].redirects > 0
         referrer: referrer_of(s.loads[i].ask, url), size: s.loads[i].head_size, timing: s.loads[i].timing, cached: s.loads[i].cached, fragment: url.fragment.clone()
-        arrived: if s.loads[i].cached { s.loads[i].arrived } else { s.wall }
+        arrived: if s.loads[i].cached { s.loads[i].arrived } else { s.wall }, refused: std.mem.take(mut s.loads[i].refused)
     }
     s.loads[i].next = .None
     let target = escaped_location(find_header(head.headers, "location") ?? "")
@@ -1893,10 +1906,11 @@ priv fn follow(mut s: Session, i: u64, next: Url) {
     s.loads[i].wire_url = .None
     s.loads[i].wire_headers = .None
     s.loads[i].preflighted = false
+    // What a worker redirects comes by it again. What the network redirects only does so for a visit, as each
+    // stop of that can have another worker.
+    if s.loads[i].ask.mode == .Navigate || s.loads[i].served { s.loads[i].asked_worker = false }
     s.loads[i].served = false
     s.loads[i].passed = false
-    // Only a visit asks again, as each stop of it can have another worker.
-    if s.loads[i].ask.mode == .Navigate { s.loads[i].asked_worker = false }
     s.loads[i].asks_preflight = false
     s.loads[i].login = .None
     s.loads[i].login_rounds = 0
@@ -1921,7 +1935,7 @@ priv fn give_up(mut s: Session, i: u64, move reason: str, detail: str) {
     s.write_log(i, reason, false)
     s.loads[i].state = .Done
     let is_unsent = reason == BY_POLICY && s.loads[i].ask.purpose == .Fetch
-    if s.tells(i) && !is_unsent { s.notes.push(.Failed { id, owner, purpose: s.loads[i].ask.purpose, url: s.loads[i].url.shown(), by: s.loads[i].ask.by.clone(), reason: reason.clone(), detail: detail.clone(), canceled: false, at: s.now }) }
+    if s.tells(i) && !is_unsent { s.notes.push(.Failed { id, owner, purpose: s.loads[i].ask.purpose, url: s.loads[i].url.shown(), by: s.loads[i].ask.by.clone(), reason: reason.clone(), detail: detail.clone(), canceled: reason == "net::ERR_ABORTED", at: s.now }) }
     deliver(mut s, i, .Failed { id, reason: move reason, detail: detail.clone() })
 }
 
