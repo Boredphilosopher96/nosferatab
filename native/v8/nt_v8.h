@@ -121,7 +121,9 @@ enum { NT_V8_VALUE_NONE, NT_V8_VALUE_BOOL, NT_V8_VALUE_NUMBER, NT_V8_VALUE_TEXT 
 /* Members of nodes that the shim answers from the lent tree where it can: `nodeValue` of what has none, `contains`,
  * `shadowRoot`, `document.head` and `document.defaultView`. The names are the atoms of `html` and `head`. */
 #define NT_V8_NODE_VALUE 0x002u
+#define NT_V8_TEXT_CONTENT 0x003u
 #define NT_V8_CONTAINS 0x012u
+#define NT_V8_GET_ROOT_NODE 0x015u
 /* `childNodes`. The operations below it read one thing of a node. */
 #define NT_V8_CHILD_NODES 0x00au
 #define NT_V8_SHADOW_ROOT 0x221u
