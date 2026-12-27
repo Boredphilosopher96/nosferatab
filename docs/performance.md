@@ -227,6 +227,14 @@ None of these was a slow loop. So look for work that nobody needs before you mak
   system's clock is there too (`Realm.take_timers`): an app that takes the focus 200 ms after a click must not do it
   in the middle of steps that Chromium finishes before. While the driver only waits for a script's promise, while a look
   of its is kept (`turn_ahead`), or once page and driver were still for 15 ms, no timer waits.
+- **Known files with the page** (`engine/net/ahead.blood`). Each test opens the app in a new context, whose cache is
+  empty, so it waits for one round trip after the other: the page names a script, which loads another. The browser
+  remembers which scripts, style sheets and fonts an address needed at its last visit, and sends for them together with
+  the page. Each context still downloads them, so none is old, and nobody hears of a request before the page asks: events,
+  HAR and resource timing begin there. It is off when a driver answers requests or turns the cache off, with a service
+  worker, and in a browser with a profile. A file that the page no longer uses is forgotten; the server is all that
+  can notice it. With HTTP/1.1 at most four requests are under way when an early one starts, because the page's own need
+  the other two connections: without that, Grafana's data waited behind 70 files. `--no-early-requests` turns it off.
 - **Short timers without a wait** (`HEAD_START` in timers.blood). React holds back a part of a page that it loads later
   for up to 300 ms after a placeholder shows. Playwright looks after 20, 50, 100, 100 and then 500 ms, so it just missed
   such a page and waited for another half second. From the start of a page to the first input its clock skips timers, 300

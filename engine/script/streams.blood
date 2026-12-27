@@ -1,0 +1,552 @@
+/// Cameras and microphones: `navigator.mediaDevices`, streams, their tracks and `canvas.captureStream`. There is never
+/// a real device. With Chromium's switch `--use-fake-device-for-media-stream` a page finds the made-up devices that
+/// Chromium has for tests, and `--use-fake-ui-for-media-stream`, or a permission that a driver granted, lets it use
+/// them. The camera shows Chromium's test picture, drawn when somebody looks. Nothing sounds. After Blink's
+/// modules/mediastream and media/capture/video/fake_video_capture_device.cc.
+/// What a media element does with a stream is in [[MEDIA_JS]].
+namespace nt.script
+
+const DEVICE_STATE: u32 = 0x5919
+
+priv const HAS_DEVICES: u32 = 1
+priv const MAY_SEE: u32 = 2
+priv const MAY_HEAR: u32 = 4
+priv const BARS_SIGHT: u32 = 8
+priv const BARS_SOUND: u32 = 16
+
+/// `__devices()` answers what the page may use, as a sum of the numbers above.
+fn device_state(c: Call) needs { Js } {
+    let state = c.host.page.with() { mut p =>
+        let switches = p.storage().with({ mut s => s.switches }) ?? nt.store.Switches {}
+        let state: u32 = 0
+        if switches.has_fake_devices { state = state | HAS_DEVICES }
+        if switches.skips_asking || p.permission("videoCapture") == .Granted { state = state | MAY_SEE }
+        if switches.skips_asking || p.permission("audioCapture") == .Granted { state = state | MAY_HEAR }
+        state
+    } ?? 0
+    if look_out(c.host, "camera").2 { state = state | BARS_SIGHT }
+    if look_out(c.host, "microphone").2 { state = state | BARS_SOUND }
+    Js.ret_number(state.to_f64())
+}
+
+pub const STREAMS_SETUP: str = r#"(inside, document) => {
+'use strict';
+const [readState, fireAt, media] = ['__devices', '__fireAt', '__media'].map(name => inside[name].bind(inside));
+const { DOMException, Event, EventTarget, TypeError, WeakMap } = globalThis, { apply } = Reflect;
+const { defineProperty, entries, getOwnPropertyDescriptor, getOwnPropertyDescriptors } = Object;
+const { max, min, round, trunc, abs } = Math, { now } = performance.constructor.prototype, clock = performance;
+const { getRandomValues } = Crypto.prototype, randoms = crypto;
+const isSafe = globalThis.isSecureContext, canvasProto = HTMLCanvasElement.prototype, { getContext } = canvasProto;
+const widthOf = getOwnPropertyDescriptor(canvasProto, 'width'), heightOf = getOwnPropertyDescriptor(canvasProto, 'height');
+const pen = Object.fromEntries(['arc', 'beginPath', 'closePath', 'drawImage', 'fill', 'fillRect', 'fillText', 'moveTo'].map(name => [name, CanvasRenderingContext2D.prototype[name]]));
+const inks = Object.fromEntries(['fillStyle', 'font'].map(name => [name, getOwnPropertyDescriptor(CanvasRenderingContext2D.prototype, name).set]));
+const wait = globalThis.setTimeout.bind(globalThis), makeElement = document.createElement.bind(document);
+const [DEVICES, SIGHT, SOUND, NO_SIGHT, NO_SOUND] = [1, 2, 4, 8, 16];
+
+const key = {};
+const illegal = (k, name) => { if (k !== key) throw new TypeError(`Failed to construct '${name}': Illegal constructor`); };
+const need = (args, n, name, of) => {
+  if (args.length < n) throw new TypeError(`Failed to execute '${name}' on '${of}': ${n} argument${n > 1 ? 's' : ''} required, but only ${args.length} present.`);
+};
+const isObject = v => typeof v === 'object' && v !== null || typeof v === 'function';
+const expose = (C, events = '') => {
+  for (const [k, d] of entries(getOwnPropertyDescriptors(C.prototype))) if (k !== 'constructor' && d.configurable) defineProperty(C.prototype, k, { enumerable: true });
+  for (const name of events.split(' ').filter(Boolean)) {
+    const held = new WeakMap();
+    defineProperty(C.prototype, `on${name}`, {
+      ...getOwnPropertyDescriptor({
+        get [`on${name}`]() { if (this === C.prototype || !(this instanceof C)) throw new TypeError('Illegal invocation'); return held.get(this)?.f ?? null; },
+        set [`on${name}`](f) {
+          if (this === C.prototype || !(this instanceof C)) throw new TypeError('Illegal invocation');
+          let h = held.get(this);
+          if (!h) {
+            if (!isObject(f)) return;
+            held.set(this, h = { f: null });
+            this.addEventListener(name, e => { if (typeof h.f === 'function' && h.f.call(e.currentTarget, e) === false) e.preventDefault(); });
+          }
+          h.f = isObject(f) ? f : null;
+        },
+      }, `on${name}`), enumerable: true, configurable: true,
+    });
+  }
+  defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
+  defineProperty(globalThis, C.name, { value: C, writable: true, configurable: true, enumerable: false });
+  return C;
+};
+const hex = n => Array.from(apply(getRandomValues, randoms, [new Uint8Array(n)]), b => b.toString(16).padStart(2, '0')).join('');
+const makeId = () => {
+  const s = hex(16);
+  return `${s.slice(0, 8)}-${s.slice(8, 12)}-4${s.slice(13, 16)}-${'89ab'[parseInt(s[16], 16) & 3]}${s.slice(17, 20)}-${s.slice(20)}`;
+};
+// Another one for every site, and the same after a reload.
+const idOf = name => {
+  let out = '';
+  for (let part = 0; part < 8; part++) {
+    let h = 0x811c9dc5 ^ part;
+    for (const c of `${location.origin} ${name} ${part}`) h = Math.imul(h ^ c.codePointAt(0), 0x01000193) ^ h >>> 13;
+    out += (h >>> 0).toString(16).padStart(8, '0');
+  }
+  return out;
+};
+
+// Constraints
+
+const [WHOLE, REAL, FLAG, WORD, EITHER] = ['whole', 'real', 'flag', 'word', 'either'];
+const KINDS = {
+  __proto__: null, width: WHOLE, height: WHOLE, aspectRatio: REAL, frameRate: REAL, facingMode: WORD, resizeMode: WORD, sampleRate: WHOLE, sampleSize: WHOLE, echoCancellation: EITHER,
+  autoGainControl: FLAG, noiseSuppression: FLAG, voiceIsolation: FLAG, latency: REAL, channelCount: WHOLE, deviceId: WORD, groupId: WORD, exposureMode: WORD, focusMode: WORD, whiteBalanceMode: WORD,
+  exposureTime: REAL, focusDistance: REAL, pan: EITHER, tilt: EITHER, zoom: EITHER, torch: FLAG, brightness: REAL, contrast: REAL, colorTemperature: REAL, exposureCompensation: REAL, iso: REAL,
+  saturation: REAL, sharpness: REAL, displaySurface: WORD, suppressLocalAudioPlayback: FLAG, restrictOwnAudio: FLAG,
+};
+/** What a script wrote, read once: `given` is what `getConstraints` gives back, and `rules` have `exact`, `ideal`, `min` and `max`. */
+const readSet = (v, wrong) => {
+  const given = {}, rules = {};
+  if (!isObject(v)) return { given, rules };
+  const real = (x, name) => { if (!Number.isFinite(x = Number(x))) throw wrong(`Failed to read the '${name}' property from 'MediaTrackConstraintSet': The provided double value is non-finite.`); return x; };
+  const words = x => typeof x === 'object' && x?.[Symbol.iterator] ? Array.from(x, String) : String(x);
+  for (const name in KINDS) {
+    const x = v[name], kind = KINDS[name];
+    if (x === undefined) continue;
+    const one = kind === WHOLE ? x => trunc(Number(x)) || 0 : kind === REAL ? x => real(x, name) : kind === FLAG ? Boolean : kind === WORD ? words : x => typeof x === 'number' ? real(x, name) : typeof x === 'string' ? x : !!x;
+    if (typeof x === 'object' && x !== null && !Array.isArray(x)) {
+      const rule = given[name] = {};
+      for (const side of kind === WHOLE || kind === REAL ? ['max', 'min', 'exact', 'ideal'] : ['exact', 'ideal']) if (x[side] !== undefined) rule[side] = one(x[side]);
+      rules[name] = rule;
+    } else rules[name] = { ideal: given[name] = one(x) };
+  }
+  return { given, rules };
+};
+const read = (v, wrong) => {
+  const set = readSet(v, wrong), advanced = isObject(v) ? v.advanced : undefined;
+  set.advanced = [];
+  if (advanced !== undefined) {
+    if (!isObject(advanced) || typeof advanced[Symbol.iterator] !== 'function') throw wrong('The provided value cannot be converted to a sequence.');
+    for (const x of advanced) set.advanced.push(readSet(x, wrong));
+    set.given.advanced = set.advanced.map(x => x.given);
+  }
+  return set;
+};
+const copyOf = v => isObject(v) ? Array.isArray(v) ? v.map(copyOf) : Object.fromEntries(entries(v).map(([k, x]) => [k, copyOf(x)])) : v;
+const list = v => Array.isArray(v) ? v : [v];
+const isLong = set => [set, ...set.advanced].some(({ rules }) => entries(rules).some(([name, rule]) => KINDS[name] === WORD && Object.values(rule).some(v => list(v).some(x => x.length > 500))));
+/** The range of a number, or null when nothing fits. */
+const within = (rule = {}, low, high) => {
+  low = max(low, rule.min ?? low, rule.exact ?? low);
+  high = min(high, rule.max ?? high, rule.exact ?? high);
+  return low <= high ? [low, high] : null;
+};
+const clamp = (x, [low, high]) => min(max(x, low), high);
+const far = (x, ideal) => ideal === undefined || x === ideal ? 0 : abs(x - ideal) / max(abs(x), abs(ideal));
+
+// The devices that Chromium makes up for tests
+
+const FAKES = [['audioinput', 'Fake Default Audio Input', 'default'], ['audioinput', 'Fake Audio Input 1'], ['audioinput', 'Fake Audio Input 2'], ['videoinput', 'fake_device_0'],
+  ['audiooutput', 'Fake Default Audio Output', 'default'], ['audiooutput', 'Fake Audio Output 1'], ['audiooutput', 'Fake Audio Output 2']];
+// Groups are another matter in every document.
+const salt = makeId();
+const devicesOf = () => FAKES.map(([kind, label, id]) => ({ kind, label, deviceId: id ?? idOf(label), groupId: idOf(`group of ${label} ${salt}`) }));
+const SIZES = [[96, 96], [160, 120], [320, 240], [640, 480], [1280, 720], [1920, 1080], [3840, 2160]], [WIDTH, HEIGHT] = [3840, 2160], RATE = 20;
+
+/** Which rule asks for something that no device has: its name, or undefined. */
+const unmet = (rules, known) => {
+  for (const name of ['deviceId', 'groupId', 'facingMode', 'resizeMode']) {
+    const exact = rules[name]?.exact;
+    if (exact !== undefined && known[name] && !list(exact).some(x => known[name].includes(x))) return name;
+  }
+};
+/** The picture that a camera takes under some rules: the settings, or the name of the rule that can't be kept. */
+const pickPicture = (device, set) => {
+  const known = { deviceId: [device.deviceId], groupId: [device.groupId], facingMode: [], resizeMode: ['none', 'crop-and-scale'] };
+  const solve = rules => {
+    const wrong = unmet(rules, known);
+    if (wrong) return wrong;
+    for (const [name, low, high] of [['width', 1, WIDTH], ['height', 1, HEIGHT], ['aspectRatio', 1 / HEIGHT, WIDTH], ['frameRate', 0, RATE]]) if (!within(rules[name], low, high) || name === 'frameRate' && min(rules[name]?.max ?? RATE, rules[name]?.exact ?? RATE) <= 0) return name;
+    const { width: w = {}, height: h = {}, aspectRatio: a = {}, frameRate: f = {}, resizeMode: r = {} } = rules;
+    const frameRate = clamp(f.exact ?? f.ideal ?? RATE, within(f, 0, RATE));
+    const wantsSize = [w, h].some(x => Object.keys(x).length), wantsRatio = Object.keys(a).length > 0;
+    let best, failed = 'width';
+    for (const [W, H] of SIZES) {
+      for (const mode of known.resizeMode) {
+        if (r.exact !== undefined && !list(r.exact).includes(mode)) continue;
+        let x = W, y = H;
+        if (mode === 'none') {
+          if (!within(w, W, W)) continue;
+          if (!within(h, H, H)) { failed = 'height'; continue; }
+        } else {
+          const across = within(w, 1, W), down = within(h, 1, H);
+          if (!across || !down) { failed = across ? 'height' : 'width'; continue; }
+          const ratio = a.exact ?? a.ideal ?? (wantsRatio ? clamp(W / H, [a.min ?? 0, a.max ?? Infinity]) : undefined);
+          const wide = w.exact ?? w.ideal, tall = h.exact ?? h.ideal;
+          if (wide !== undefined) { x = clamp(wide, across); y = clamp(tall ?? round(x / (ratio ?? W / H)), down); }
+          else if (tall !== undefined) { y = clamp(tall, down); x = clamp(round(y * (ratio ?? W / H)), across); }
+          else {
+            if (ratio) { if (W / H > ratio) x = round(H * ratio); else y = round(W / ratio); }
+            const k = min(1, across[1] / x, down[1] / y);
+            x = clamp(round(x * k), across);
+            y = clamp(round(y * k), down);
+          }
+        }
+        if (!within(a, x / y, x / y) && !(a.exact && abs(x / y - a.exact) < 0.01)) { failed = 'aspectRatio'; continue; }
+        const cost = [
+          far(x, w.ideal) + far(y, h.ideal) + (a.ideal !== undefined && abs(x / y - a.ideal) >= 0.01 ? far(x / y, a.ideal) : 0) + (r.ideal !== undefined && !list(r.ideal).includes(mode) ? 1 : 0),
+          mode === 'none' || wantsRatio && !wantsSize ? 0 : 1, W < 160 ? 1 : 0, abs(x - 640) + abs(y - 480), mode === 'none' ? 0 : 1, W,
+        ];
+        const i = best ? cost.findIndex((c, i) => abs(c - best.cost[i]) > 1e-9) : 0;
+        if (!best || i >= 0 && cost[i] < best.cost[i]) best = { cost, width: x, height: y, frameRate, resizeMode: mode };
+      }
+    }
+    return best ?? failed;
+  };
+  let rules = { ...set.rules }, found = solve(rules);
+  if (typeof found === 'string') return found;
+  // Each of these counts if it can be had together with those before it.
+  for (const { rules: more } of set.advanced) {
+    const next = { ...rules };
+    for (const [name, rule] of entries(more)) next[name] = { ...rules[name], ...('ideal' in rule ? { exact: rule.ideal } : rule) };
+    const better = solve(next);
+    if (typeof better !== 'string') [rules, found] = [next, better];
+  }
+  const { width, height, frameRate, resizeMode } = found;
+  return { aspectRatio: width / height, deviceId: device.deviceId, exposureMode: 'manual', exposureTime: 50, focusDistance: 50, focusMode: 'manual', frameRate, groupId: device.groupId, height, resizeMode, width };
+};
+const pickSound = (device, { rules }) => {
+  const known = { deviceId: [device.deviceId], groupId: [device.groupId] };
+  const wrong = unmet(rules, known);
+  if (wrong) return wrong;
+  const { echoCancellation: echo = {}, noiseSuppression: noise = {}, autoGainControl: gain = {}, sampleRate: rate = {}, channelCount: count = {}, latency = {}, sampleSize = {} } = rules;
+  const wanted = rate.exact ?? rate.ideal;
+  const isPlain = (echo.exact ?? echo.ideal) === false || wanted !== undefined && abs(wanted - 44100) < abs(wanted - 48000), sampleRate = isPlain ? 44100 : 48000;
+  if (!within(rate, sampleRate, sampleRate)) return 'sampleRate';
+  if (!within(count, 1, 2)) return 'channelCount';
+  if (!within(sampleSize, 16, 16)) return 'sampleSize';
+  if (!within(latency, 0.01, 0.01)) return 'latency';
+  const on = x => x.exact ?? x.ideal ?? !isPlain;
+  return {
+    autoGainControl: on(gain), channelCount: clamp(count.exact ?? count.ideal ?? (isPlain ? 2 : 1), within(count, 1, 2)), deviceId: device.deviceId, echoCancellation: (echo.exact ?? echo.ideal) === 'remote-only' ? 'remote-only' : !isPlain, groupId: device.groupId, latency: 0.01,
+    noiseSuppression: on(noise), sampleRate, sampleSize: 16, voiceIsolation: false,
+  };
+};
+const span = (high, low = 1) => ({ max: high, min: low });
+const sightOf = (d, isOpen) => ({
+  aspectRatio: span(WIDTH, 1 / HEIGHT), deviceId: d.deviceId, ...(isOpen ? { exposureMode: ['manual', 'continuous'], exposureTime: { max: 100, min: 10, step: 5 } } : {}), facingMode: [],
+  ...(isOpen ? { focusDistance: { max: 100, min: 10, step: 5 }, focusMode: ['manual', 'continuous'] } : {}), frameRate: span(RATE, isOpen ? 0 : 1), groupId: d.groupId, height: span(HEIGHT),
+  resizeMode: ['none', 'crop-and-scale'], width: span(WIDTH),
+});
+const soundOf = (d, isOpen) => ({
+  autoGainControl: [true, false], channelCount: span(2), deviceId: d.deviceId, echoCancellation: [true, false, 'remote-only'], groupId: d.groupId, latency: span(0.01, isOpen ? 0.01 : 0), noiseSuppression: [true, false],
+  sampleRate: span(48000, 44100), sampleSize: span(16, 16), voiceIsolation: [false],
+});
+
+// Pictures
+
+const paper = canvas => apply(getContext, canvas, ['2d']);
+const ink = (x, name, v) => apply(inks[name], x, [v]);
+const box = (x, color, ...at) => { ink(x, 'fillStyle', color); apply(pen.fillRect, x, at); };
+/** The test picture: a disc that fills, the time, and corners that change. PacmanFramePainter. */
+const paintFake = (x, w, h, time) => {
+  const frame = trunc(time * RATE / 1000), k = min(w, h) / 480, side = trunc(min(w, h) / 12), two = (n, d = 2) => String(trunc(n)).padStart(d, '0');
+  box(x, 'rgb(0,135,0)', 0, 0, w, h);
+  [[0, 0, 0], [w - side, 0, 90], [0, h - side, 60], [w - side, h - side, 30]].forEach(([a, b, start]) => box(x, `rgb(0,${135 + (start + frame * 2) % 121},0)`, a, b, side, side));
+  ink(x, 'fillStyle', 'rgb(74,255,22)');
+  apply(pen.beginPath, x, []);
+  apply(pen.moveTo, x, [w / 2, h / 2]);
+  apply(pen.arc, x, [w / 2, h / 2, min(w, h) / 4, 0, frame * 30 % 360 * Math.PI / 180]);
+  apply(pen.closePath, x, []);
+  apply(pen.fill, x, []);
+  ink(x, 'font', `${36 * k}px sans-serif`);
+  apply(pen.fillText, x, [`${trunc(time / 3600000)}:${two(time / 60000 % 60)}:${two(time / 1000 % 60)}:${two(time % 1000, 3)} ${frame}`, 90 * k, 60 * k]);
+};
+/** Brings what a track shows at the moment to a canvas of the engine's own. */
+const paint = (track, canvas) => {
+  const t = parts.get(track), { width: w, height: h } = t.source.sizeOf(t);
+  // A track that ended leaves its last picture.
+  if (t.state === 'ended' || !w || !h) return;
+  if (apply(widthOf.get, canvas, []) !== w) apply(widthOf.set, canvas, [w]);
+  if (apply(heightOf.get, canvas, []) !== h) apply(heightOf.set, canvas, [h]);
+  const x = paper(canvas);
+  if (t.enabled) t.source.paint(x, w, h); else box(x, '#000', 0, 0, w, h);
+};
+
+// Tracks and streams
+
+const parts = new WeakMap(), streams = new WeakMap();
+const partOf = o => { const t = parts.get(o); if (!t) throw new TypeError('Illegal invocation'); return t; };
+const streamOf = o => { const s = streams.get(o); if (!s) throw new TypeError('Illegal invocation'); return s; };
+/** The media elements that show a stream with this track look again. */
+const tell = t => { for (const ref of t.streams) { const s = ref.deref(); if (s) for (const f of streams.get(s).watchers) f(); else t.streams.delete(ref); } };
+const isActive = s => s.tracks.some(t => parts.get(t).state === 'live');
+/** Tells whom a change of its tracks made active, or no longer so. */
+const settle = (stream, was) => {
+  const s = streams.get(stream), is = isActive(s);
+  if (was !== is) wait(() => fireAt(new Event(is ? 'active' : 'inactive'), stream), 0);
+  for (const f of s.watchers) f();
+};
+const end = track => {
+  const t = parts.get(track);
+  if (t.state === 'ended') return;
+  const all = [...t.streams].map(ref => ref.deref()).filter(Boolean), was = all.map(s => isActive(streams.get(s)));
+  t.state = 'ended';
+  all.forEach((s, i) => settle(s, was[i]));
+};
+
+class MediaStreamTrack extends EventTarget {
+  constructor(k, t) {
+    illegal(k, 'MediaStreamTrack');
+    super();
+    parts.set(this, { id: makeId(), enabled: true, state: 'live', hint: '', streams: new Set(), given: {}, ...t });
+  }
+  get kind() { return partOf(this).source.kind; }
+  get id() { return partOf(this).id; }
+  get label() { return partOf(this).source.label; }
+  get enabled() { return partOf(this).enabled; }
+  set enabled(v) { const t = partOf(this); t.enabled = !!v; tell(t); }
+  get muted() { partOf(this); return false; }
+  get readyState() { return partOf(this).state; }
+  get contentHint() { return partOf(this).hint; }
+  set contentHint(v) {
+    const t = partOf(this);
+    v = `${v}`;
+    if (['', ...(t.source.kind === 'audio' ? ['speech', 'speech-recognition', 'music'] : ['motion', 'detail', 'text'])].includes(v)) t.hint = v;
+  }
+  async applyConstraints() {
+    const t = partOf(this);
+    const set = read(arguments[0], why => new TypeError(`Failed to execute 'applyConstraints' on 'MediaStreamTrack': ${why}`));
+    if (t.state === 'ended') throw new OverconstrainedError('', 'The track is not connected to any source');
+    const strange = ['torch', 'pan', 'tilt', 'zoom', 'brightness', 'contrast', 'whiteBalanceMode'].find(name => set.advanced.some(x => name in x.rules));
+    if (strange) throw new OverconstrainedError(strange, 'Unsupported constraint');
+    if (isLong(set)) throw new OverconstrainedError('', 'Constraint string too long.');
+    const found = t.source.pick(t, set);
+    if (typeof found === 'string') throw new OverconstrainedError(found, 'Cannot satisfy constraints');
+    t.settings = found;
+    t.given = set.given;
+    tell(t);
+  }
+  clone() { const { source, settings, enabled, state, hint, given } = partOf(this); return makeTrack({ source, settings, enabled, state, hint, given }); }
+  getCapabilities() { const t = partOf(this); return copyOf(t.source.capabilities(t)); }
+  getConstraints() { return copyOf(partOf(this).given); }
+  getSettings() {
+    const t = partOf(this);
+    if (t.state === 'live') return copyOf(t.source.settings(t));
+    const { deviceId, exposureMode, exposureTime, focusDistance, focusMode, groupId } = t.source.settings(t);
+    return exposureMode ? { deviceId, exposureMode, exposureTime, focusDistance, focusMode, groupId } : { deviceId, ...(groupId ? { groupId } : {}) };
+  }
+  stop() { partOf(this); end(this); }
+  getCaptureHandle() { partOf(this); return null; }
+}
+defineProperty(MediaStreamTrack, 'length', { value: 0, configurable: true });
+class CanvasCaptureMediaStreamTrack extends MediaStreamTrack {
+  constructor(k, t) { illegal(k, 'CanvasCaptureMediaStreamTrack'); super(k, t); }
+  get canvas() { return partOf(this).source.canvas; }
+  requestFrame() { tell(partOf(this)); }
+}
+defineProperty(CanvasCaptureMediaStreamTrack, 'length', { value: 0, configurable: true });
+const makeTrack = t => new (t.source.canvas ? CanvasCaptureMediaStreamTrack : MediaStreamTrack)(key, t);
+
+const join = (stream, track) => {
+  const s = streams.get(stream);
+  if (s.tracks.includes(track)) return false;
+  s.tracks.push(track);
+  parts.get(track).streams.add(s.ref);
+  return true;
+};
+class MediaStream extends EventTarget {
+  constructor(from) {
+    super();
+    const wrong = why => new TypeError(`Failed to construct 'MediaStream': ${why}`);
+    let tracks = [];
+    if (arguments.length && from !== undefined) {
+      if (streams.has(from)) ({ tracks } = streams.get(from));
+      else {
+        if (!isObject(from) || typeof from[Symbol.iterator] !== 'function') throw wrong('Overload resolution failed.');
+        tracks = [...from];
+        if (!tracks.every(t => parts.has(t))) throw wrong("Failed to convert value to 'MediaStreamTrack'.");
+      }
+    }
+    streams.set(this, { id: makeId(), tracks: [], watchers: new Set(), ref: new WeakRef(this) });
+    for (const t of tracks) join(this, t);
+  }
+  get id() { return streamOf(this).id; }
+  get active() { return isActive(streamOf(this)); }
+  addTrack(track) {
+    const s = streamOf(this), was = isActive(s);
+    need(arguments, 1, 'addTrack', 'MediaStream');
+    if (!parts.has(track)) throw new TypeError("Failed to execute 'addTrack' on 'MediaStream': parameter 1 is not of type 'MediaStreamTrack'.");
+    if (join(this, track)) settle(this, was);
+  }
+  clone() { return new MediaStream(streamOf(this).tracks.map(t => t.clone())); }
+  getAudioTracks() { return streamOf(this).tracks.filter(t => parts.get(t).source.kind === 'audio'); }
+  getTrackById(trackId) { const s = streamOf(this); need(arguments, 1, 'getTrackById', 'MediaStream'); return s.tracks.find(t => parts.get(t).id === `${trackId}`) ?? null; }
+  getTracks() { const all = streamOf(this).tracks, of = kind => all.filter(t => parts.get(t).source.kind === kind); return [...of('audio'), ...of('video')]; }
+  getVideoTracks() { return streamOf(this).tracks.filter(t => parts.get(t).source.kind === 'video'); }
+  removeTrack(track) {
+    const s = streamOf(this), was = isActive(s);
+    need(arguments, 1, 'removeTrack', 'MediaStream');
+    if (!parts.has(track)) throw new TypeError("Failed to execute 'removeTrack' on 'MediaStream': parameter 1 is not of type 'MediaStreamTrack'.");
+    const i = s.tracks.indexOf(track);
+    if (i < 0) return;
+    s.tracks.splice(i, 1);
+    parts.get(track).streams.delete(s.ref);
+    settle(this, was);
+  }
+}
+class MediaStreamTrackEvent extends Event {
+  #track;
+  constructor(type, init) {
+    const wrong = why => new TypeError(`Failed to construct 'MediaStreamTrackEvent': ${why}`);
+    if (arguments.length < 2) throw wrong(`2 arguments required, but only ${arguments.length} present.`);
+    if (!parts.has(init?.track)) throw wrong("Failed to read the 'track' property from 'MediaStreamTrackEventInit': Required member is undefined.");
+    super(type, init);
+    this.#track = init.track;
+  }
+  get track() { return this.#track; }
+}
+class OverconstrainedError extends DOMException {
+  #constraint;
+  constructor(constraint, message = '') {
+    if (!arguments.length) throw new TypeError("Failed to construct 'OverconstrainedError': 1 argument required, but only 0 present.");
+    super(message, 'OverconstrainedError');
+    this.#constraint = `${constraint}`;
+  }
+  get constraint() { return this.#constraint; }
+}
+expose(MediaStream, 'addtrack removetrack active inactive');
+expose(MediaStreamTrack, 'mute unmute ended capturehandlechange');
+expose(CanvasCaptureMediaStreamTrack);
+expose(MediaStreamTrackEvent);
+expose(OverconstrainedError);
+defineProperty(globalThis, 'webkitMediaStream', { value: MediaStream, writable: true, configurable: true, enumerable: false });
+
+// What a media element asks about the stream that it plays
+media().adopt({
+  isStream: v => streams.has(v),
+  look(stream) {
+    const { tracks } = streams.get(stream), track = tracks.find(t => parts.get(t).source.kind === 'video') ?? null, t = parts.get(track), { width = 0, height = 0 } = t ? t.source.sizeOf(t) : {};
+    return { track, width, height, isLive: tracks.some(t => parts.get(t).state === 'live'), every: t ? 1000 / (t.source.canvas ? 30 : t.settings.frameRate || 1) : 0 };
+  },
+  listen(stream, f) { const { watchers } = streams.get(stream); watchers.add(f); return () => watchers.delete(f); },
+  makeCanvas: () => makeElement('canvas'),
+  paint,
+});
+
+/** `canvas.captureStream()` */
+const capture = { captureStream(frameRate) {
+  // Throws for what is no canvas.
+  apply(widthOf.get, this, []);
+  if (frameRate !== undefined) {
+    if (!Number.isFinite(frameRate = Number(frameRate))) throw new TypeError("Failed to execute 'captureStream' on 'HTMLCanvasElement': The provided double value is non-finite.");
+    if (frameRate < 0) throw new DOMException("Failed to execute 'captureStream' on 'HTMLCanvasElement': Given frame rate is not supported.", 'NotSupportedError');
+  }
+  const canvas = this, deviceId = btoa(String.fromCharCode(...apply(getRandomValues, randoms, [new Uint8Array(64)])));
+  const sizeOf = () => ({ width: apply(widthOf.get, canvas, []), height: apply(heightOf.get, canvas, []) });
+  const source = {
+    kind: 'video', label: deviceId, canvas, sizeOf, pick: () => ({}), paint(x) { apply(pen.drawImage, x, [canvas, 0, 0]); },
+    settings: () => { const { width, height } = sizeOf(); return { aspectRatio: width / height, deviceId, frameRate: frameRate ?? 60, height, resizeMode: 'none', width }; },
+    capabilities: () => {
+      const { width, height } = sizeOf();
+      return { aspectRatio: span(width, 1 / height), deviceId, facingMode: [], frameRate: span(frameRate ?? 60, 0), height: span(height), resizeMode: ['none', 'crop-and-scale'], width: span(width) };
+    },
+  };
+  return new MediaStream([makeTrack({ source })]);
+} }.captureStream;
+defineProperty(capture, 'length', { value: 0, configurable: true });
+defineProperty(canvasProto, 'captureStream', { value: capture, writable: true, enumerable: true, configurable: true });
+if (!isSafe) return;
+
+// Devices
+
+const began = apply(now, clock, []);
+const paintCamera = (x, w, h) => paintFake(x, w, h, apply(now, clock, []) - began);
+const camera = device => ({
+  kind: 'video', label: device.label, sizeOf: t => t.settings, settings: t => t.settings, capabilities: () => sightOf(device, true), pick: (t, set) => pickPicture(device, set), paint: paintCamera,
+});
+const microphone = device => ({ kind: 'audio', label: device.label, sizeOf: () => ({}), settings: t => t.settings, capabilities: () => soundOf(device, true), pick: (t, set) => pickSound(device, set) });
+
+const infos = new WeakMap();
+class MediaDeviceInfo {
+  constructor(k, d) { illegal(k, 'MediaDeviceInfo'); infos.set(this, d); }
+  get deviceId() { return infos.get(this).deviceId; }
+  get kind() { return infos.get(this).kind; }
+  get label() { return infos.get(this).label; }
+  get groupId() { return infos.get(this).groupId; }
+  toJSON() { const { deviceId, kind, label, groupId } = infos.get(this); return { deviceId, kind, label, groupId }; }
+}
+class InputDeviceInfo extends MediaDeviceInfo {
+  constructor(k, d) { illegal(k, 'InputDeviceInfo'); super(k, d); }
+  getCapabilities() { const d = infos.get(this); return !d.deviceId ? {} : d.kind === 'videoinput' ? sightOf(d, false) : soundOf(d, false); }
+}
+const has = v => v !== undefined && v !== false;
+/** What `getUserMedia` finds. Throws what it says instead. */
+const open = (args, name, of) => {
+  const wrong = why => new TypeError(`Failed to execute '${name}' on '${of}': ${why}`);
+  const [wanted = {}] = args;
+  if (wanted !== null && !isObject(wanted)) throw wrong("The provided value is not of type 'UserMediaStreamConstraints'.");
+  const inner = on => why => wrong(`Failed to read the '${on}' property from 'UserMediaStreamConstraints': ${why}`);
+  const asked = ['audio', 'video'].map(kind => { const v = wanted?.[kind]; return has(v) && (isObject(v) || v === null || v) ? read(v, inner(kind)) : null; });
+  const [sound, sight] = asked;
+  if (asked.some(set => set && isLong(set))) throw new OverconstrainedError('', 'Constraint string too long.');
+  if (!sound && !sight) throw wrong('At least one of audio and video must be requested');
+  const state = readState();
+  if (sound && state & NO_SOUND || sight && state & NO_SIGHT) throw new DOMException('Permission denied', 'NotAllowedError');
+  if (!(state & DEVICES)) throw new DOMException('Requested device not found', 'NotFoundError');
+  const tracks = [];
+  for (const [set, kind, pick, source] of [[sound, 'audioinput', pickSound, microphone], [sight, 'videoinput', pickPicture, camera]]) {
+    if (!set) continue;
+    // The device asked for, or else the first.
+    const all = devicesOf().filter(d => d.kind === kind), want = set.rules.deviceId?.ideal, order = [...all.filter(d => list(want).includes(d.deviceId)), ...all];
+    let why, device;
+    const settings = order.reduce((found, d) => { if (found) return found; const x = pick(d, set); if (typeof x === 'string') { why ??= x; return null; } device = d; return x; }, null);
+    if (!settings) throw new OverconstrainedError(why, '');
+    tracks.push(makeTrack({ source: source(device), settings, given: set.given }));
+  }
+  if (sound && !(state & SOUND) || sight && !(state & SIGHT)) throw new DOMException('Not supported', 'NotSupportedError');
+  return new MediaStream(tracks);
+};
+const later = v => new Promise(done => wait(done, 0, v));
+class MediaDevices extends EventTarget {
+  #isOne = true;
+  constructor(k) { illegal(k, 'MediaDevices'); super(); }
+  async enumerateDevices() {
+    this.#isOne;
+    const state = readState();
+    if (!(state & DEVICES)) return [];
+    const isSeen = { audioinput: state & SOUND, videoinput: state & SIGHT, audiooutput: state & SOUND }, told = new Set();
+    const all = devicesOf().filter(d => isSeen[d.kind] || !told.has(d.kind) && told.add(d.kind));
+    return all.map(d => new (d.kind === 'audiooutput' ? MediaDeviceInfo : InputDeviceInfo)(key, isSeen[d.kind] ? d : { kind: d.kind, label: '', deviceId: '', groupId: '' }));
+  }
+  getSupportedConstraints() {
+    this.#isOne;
+    const all = 'aspectRatio autoGainControl brightness channelCount colorTemperature contrast deviceId displaySurface echoCancellation exposureCompensation exposureMode exposureTime facingMode focusDistance focusMode frameRate groupId height iso latency noiseSuppression pan pointsOfInterest resizeMode restrictOwnAudio sampleRate sampleSize saturation sharpness suppressLocalAudioPlayback tilt torch voiceIsolation whiteBalanceMode width zoom';
+    return Object.fromEntries(all.split(' ').map(name => [name, true]));
+  }
+  async getUserMedia() { this.#isOne; const stream = open(arguments, 'getUserMedia', 'MediaDevices'); return later(stream); }
+  async getDisplayMedia() {
+    this.#isOne;
+    const state = readState();
+    // Nobody is there to choose a window.
+    if (!(state & DEVICES) || !(state & SIGHT)) throw new DOMException('Not supported', 'NotSupportedError');
+    const settings = { aspectRatio: 16 / 9, cursor: 'never', deviceId: 'screen:-3:0', displaySurface: 'monitor', frameRate: 30, height: 720, logicalSurface: true, resizeMode: 'crop-and-scale', width: 1280 };
+    const source = { kind: 'video', label: 'screen:-3:0', sizeOf: t => t.settings, settings: t => t.settings, capabilities: t => ({ deviceId: t.settings.deviceId, height: span(720), width: span(1280) }), pick: t => t.settings, paint: paintCamera };
+    return later(new MediaStream([makeTrack({ source, settings })]));
+  }
+  setCaptureHandleConfig() {}
+}
+expose(MediaDevices, 'devicechange');
+expose(MediaDeviceInfo);
+expose(InputDeviceInfo);
+for (const C of [MediaDevices, MediaDeviceInfo, InputDeviceInfo, MediaStream]) defineProperty(C, 'length', { value: 0, configurable: true });
+const devices = new MediaDevices(key), online = getOwnPropertyDescriptor(Navigator.prototype, 'onLine').get;
+const older = (at, name, args) => {
+  apply(online, at, []);
+  need(args, 3, name, 'Navigator');
+  const [, yes, no] = args;
+  let stream, why;
+  try { stream = open(args, name, 'Navigator'); } catch (e) { if (e instanceof TypeError) throw e; why = e; }
+  wait(() => stream ? yes(stream) : no(why), 0);
+};
+const members = {
+  get mediaDevices() { apply(online, this, []); return devices; },
+  getUserMedia(constraints, successCallback, errorCallback) { older(this, 'getUserMedia', arguments); },
+  webkitGetUserMedia(constraints, successCallback, errorCallback) { older(this, 'webkitGetUserMedia', arguments); },
+};
+for (const [name, d] of entries(getOwnPropertyDescriptors(members))) defineProperty(Navigator.prototype, name, d);
+}"#
