@@ -1,6 +1,6 @@
-/// Media elements without a decoder: every member answers, resource selection runs, and then the
-/// element says that it can't play its source, as Chromium does for an unknown format. Text tracks
-/// load and their cues can be read. After Blink's core/html/media/html_media_element.cc,
+/// Media elements without a decoder: [[nt.media]] reads how long a file is and how large its picture, and
+/// then the element plays by the page's clock. Scripts see and hear all that they do in Chromium, but
+/// no picture shows and nothing sounds. Text tracks load, and their cues come and go with the time. After Blink's core/html/media/html_media_element.cc,
 /// core/html/track/html_track_element.cc and text_track.cc. The JavaScript loads when a script first
 /// touches a media element or one of these names, or when an element of the page has a source.
 namespace nt.script
@@ -13,6 +13,30 @@ const MEDIA_HOST: u32 = 0x59f1
 priv const MEDIA_QUEUE: u32 = 0
 priv const MEDIA_FIRE: u32 = 1
 priv const MEDIA_BARS: u32 = 2
+priv const MEDIA_TIMER: u32 = 3
+priv const MEDIA_NOW: u32 = 4
+priv const MEDIA_LOAD: u32 = 5
+priv const MEDIA_DROP: u32 = 6
+priv const MEDIA_SIZE: u32 = 7
+priv const MEDIA_ACTIVE: u32 = 8
+
+/// A larger file isn't read to its end once its facts are known.
+priv const WORTH_KEEPING: u64 = 8 << 20
+
+/// A file on its way to a media element.
+pub struct MediaFile {
+    id: nt.net.RequestId
+    world: World
+    /// Hears once: 0 and the facts, 1 for a format that nobody knows, or 2 for no answer.
+    function: Value
+    reader: nt.media.Reader
+    size: u64
+    is_foreign: bool
+    /// It has told, and the rest only fills the cache.
+    is_told: bool
+    /// The `load` event waits for it.
+    pub holds: bool
+}
 
 /// [[MEDIA_JS]] and what it returned, by world.
 @derive(Copy)
@@ -61,9 +85,127 @@ priv fn media_element_call(c: Call, args: [Arg], text: view str) needs { Js } {
             tell_barred(c.host)
             return Js.ret_bool(is_out)
         }
+        MEDIA_TIMER => {
+            if first.kind == FUNCTION { let _ = add_timer(c.host, to_long(arg(args, 3).number), false, Action { world: c.world, function: Js.keep(Value { raw: first.handle }), args: [], source: .None }) }
+        }
+        MEDIA_NOW => { return Js.ret_number((c.host.realm({ mut r => r.time.now }) ?? 0).to_f64() / 1_000_000.0) }
+        MEDIA_ACTIVE => { return Js.ret_bool(activation_now(c.host) & WAS_ACTIVE != 0) }
+        MEDIA_LOAD => { return load_media(c, args, text) }
+        MEDIA_DROP => {
+            let id = nt.net.RequestId { raw: first.number.to_u32() }
+            if take_media(c.host, id) is .Some(f) {
+                let _ = c.host.page.with({ mut p => p.cancel(id) })
+                if !f.is_told { Js.drop_value(f.function) }
+            }
+        }
+        MEDIA_SIZE => {
+            if first.kind == NODE {
+                let node = nt.base.NodeRef { node: nt.base.NodeId { raw: first.at }, generation: first.len }
+                let video = nt.image.Video { node, width: arg(args, 3).number.to_u32(), height: arg(args, 4).number.to_u32(), has_moved: arg(args, 5).number == 1.0, is_foreign: arg(args, 6).number == 1.0 }
+                let _ = c.host.page.with({ mut p => p.set_video(video) })
+            }
+        }
         _ => {}
     }
     Js.ret_undefined()
+}
+
+/// `host(LOAD, url, crossorigin, function, is_lazy)`. Gives the number to drop it by.
+priv fn load_media(c: Call, args: [Arg], text: view str) needs { Js } {
+    let url = nt.net.Url.parse(arg_text(args, 2, text), .None) ?? nt.net.Url { path: "invalid", ..nt.net.Url.blank() }
+    let slot = Option.Some(move url)
+    let cross = arg(args, 3).number
+    let id = c.host.page.with() { mut p =>
+        let .Some(url) = std.mem.replace(mut slot, .None) else { return nt.net.RequestId { raw: 0 } }
+        let ask = nt.net.Ask.get(url, .Media, p.net_owner, p.asker())
+        ask.headers = [nt.net.Header { name: "Range", value: "bytes=0-" }]
+        ask.mode = if cross == 0.0 { .NoCors } else { .Cors }
+        ask.credentials = if cross == 1.0 { .SameOrigin } else { .Include }
+        ask.stream = true
+        ask.cause = .Video
+        ask.policy = p.policy
+        p.start(move ask)
+    } ?? nt.net.RequestId { raw: 0 }
+    let function = Js.keep(Value { raw: arg(args, 4).handle })
+    let holds = arg(args, 5).number == 0.0
+    let _ = c.host.with_web({ mut w => w.media_files.push(MediaFile { id, world: c.world, function, reader: nt.media.Reader.new(.None), size: 0, is_foreign: false, is_told: false, holds }) })
+    Js.ret_number(id.raw.to_f64())
+}
+
+priv fn take_media(h: Host, id: nt.net.RequestId) -> Option<MediaFile> {
+    let found = h.with_web() { mut w =>
+        let .Some(i) = w.media_files.find_index({ f => f.id == id }) else { return Option.None<MediaFile> }
+        (try w.media_files.remove(i)).ok()
+    }
+    match move found { .Some(f) => f, .None => .None }
+}
+
+/// Whether the news were about the file of a media element.
+priv fn hear_media(h: Host, news: nt.net.News) -> bool needs { Js } {
+    let id = nt.net.news_id(news)
+    let .Some(f) = take_media(h, id) else { return false }
+    let found: Option<nt.media.Found> = .None
+    let is_last = false
+    match news {
+        .Began { head, .. } => {
+            if head.status >= 400 { is_last = true }
+            else {
+                f.is_foreign = is_hidden_kind(head.access)
+                for x in head.headers { if x.name.eq_ignore_ascii_case("content-length") { f.size = length_of_header(x.value) } }
+                f.reader = nt.media.Reader.new(if f.size > 0 { .Some(f.size) } else { .None })
+            }
+        }
+        .Piece { bytes, .. } => { if !f.is_told { found = .Some(f.reader.feed(bytes)) } }
+        .Ended { .. } => {
+            is_last = true
+            found = .Some(f.reader.finish())
+        }
+        .Loaded { body, .. } => {
+            is_last = true
+            let _ = f.reader.feed(body)
+            found = .Some(f.reader.finish())
+        }
+        .Failed { .. } => { is_last = true }
+        .Socket { .. } => {}
+    }
+    if found == .Some(.More) { found = .None }
+    let args: Vec<Value> = []
+    if !f.is_told {
+        match found {
+            .Some(.Is { facts: x }) => { args = [Js.number(0.0), Js.number(x.duration), Js.number(x.width.to_f64()), Js.number(x.height.to_f64()), Js.number(if f.is_foreign { 1.0 } else { 0.0 })] }
+            .Some(_) => { args = [Js.number(1.0)] }
+            .None => { if is_last { args = [Js.number(2.0)] } }
+        }
+    }
+    let (world, function, tells) = (f.world, f.function, !args.is_empty())
+    if tells {
+        f.is_told = true
+        f.holds = false
+    }
+    // Damaged files and long films need not come whole.
+    if is_last || tells && (found == .Some(.Nothing) || f.size == 0 || f.size > WORTH_KEEPING) { let _ = h.page.with({ mut p => p.cancel(id) }) }
+    else {
+        let slot = Option.Some(move f)
+        let _ = h.with_web({ mut w => if std.mem.replace(mut slot, .None) is .Some(f) { w.media_files.push(f) } })
+    }
+    if tells {
+        let this = Js.undefined()
+        if invoke(h, world, function, this, args) is .Some(v) { Js.drop_value(v) }
+        Js.drop_value(this)
+        Js.drop_value(function)
+        for v in args { Js.drop_value(v) }
+    }
+    true
+}
+
+/// The digits at the start of a header.
+priv fn length_of_header(text: view str) -> u64 {
+    let n: u64 = 0
+    for c in std.bytes.of_str(text) {
+        if c < '0' || c > '9' || n > 1 << 50 { break }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    n
 }
 
 priv fn target_of(h: Host, a: Arg) -> Target {
@@ -122,7 +264,7 @@ pub fn run_media(h: Host, node: nt.base.NodeRef, parent: nt.base.NodeRef, what: 
     let is_here = h.page.with({ mut p => (p.doc.resolve(node).is_some(), p.doc.resolve(parent).is_some()) }) ?? (false, false)
     if !is_here.0 { return }
     let .Some(a) = media_api(h, world) else { return }
-    let code = Js.number(match what { .Inserted => 0.0, .Removed => 1.0, .Src => 2.0, .Muted => 3.0 })
+    let code = Js.number(match what { .Inserted => 0.0, .Removed => 1.0, .Src => 2.0, .Muted => 3.0, .Loading => 4.0 })
     let target = wrap_node(h.page, world, node)
     let above = if is_here.1 { wrap_node(h.page, world, parent) } else { Js.null() }
     let this = Js.undefined()
@@ -198,9 +340,12 @@ priv const MEDIA_NAMES_SETUP: str = r#"inside => {
 }"#
 
 /// `host(QUEUE, f)` runs `f` as a task, and `host(FIRE, target, event)` dispatches as the browser does.
-/// `host(BARS, url)` asks whether the page's rules keep a source out.
+/// `host(BARS, url)` asks whether the page's rules keep a source out. `host(TIMER, f, ms)` and `host(NOW)`
+/// use the page's clock, whatever a test has put in the place of `setTimeout`. For LOAD see [[load_media]].
+/// `host(SIZE, video, width, height, has_moved, is_foreign)` tells layout, and `host(ACTIVE)` whether someone has used the page.
 priv const MEDIA_JS: str = r#"(host => {
-  const [QUEUE, FIRE, BARS] = [0, 1, 2];
+  const [QUEUE, FIRE, BARS, TIMER, NOW, LOAD, DROP, SIZE, ACTIVE] = [0, 1, 2, 3, 4, 5, 6, 7, 8];
+  const { IntersectionObserver, requestAnimationFrame, reportError } = globalThis;
   const [EMPTY, IDLE, LOADING, NO_SOURCE] = [0, 1, 2, 3];
   const key = {};
   const { defineProperty, getOwnPropertyDescriptor, apply } = Reflect;
@@ -259,15 +404,17 @@ priv const MEDIA_JS: str = r#"(host => {
     static { ['ABORTED', 'NETWORK', 'DECODE', 'SRC_NOT_SUPPORTED'].forEach((name, i) => { for (const to of [this, this.prototype]) defineProperty(to, 'MEDIA_ERR_' + name, { value: i + 1, enumerable: true }); }); }
   }
   class TimeRanges {
-    #none = true;
-    constructor(secret) { closed(secret, 'TimeRanges'); }
-    #outside(method, args) {
+    #all;
+    constructor(secret, all) { closed(secret, 'TimeRanges'); this.#all = all; }
+    #at(method, args) {
       needs(1, args, method, 'TimeRanges');
-      throw new DOMException(`Failed to execute '${method}' on 'TimeRanges': The index provided (${args[0] >>> 0}) is greater than or equal to the maximum bound (0).`, 'IndexSizeError');
+      const i = args[0] >>> 0, all = this.#all;
+      if (i >= all.length) throw new DOMException(`Failed to execute '${method}' on 'TimeRanges': The index provided (${i}) is greater than or equal to the maximum bound (${all.length}).`, 'IndexSizeError');
+      return all[i];
     }
-    get length() { this.#none; return 0; }
-    end(index) { this.#outside('end', arguments); }
-    start(index) { this.#outside('start', arguments); }
+    get length() { return this.#all.length; }
+    end(index) { return this.#at('end', arguments)[1]; }
+    start(index) { return this.#at('start', arguments)[0]; }
   }
   class VideoPlaybackQuality {
     #time = performance.now();
@@ -385,7 +532,7 @@ priv const MEDIA_JS: str = r#"(host => {
     constructor(secret, about) {
       closed(secret, 'TextTrack');
       super();
-      const t = { track: this, element: null, owner: null, kind: '', label: '', language: '', mode: 'disabled', cues: [], list: null, active: null, state: 0, load: 0, isChosen: false, ...about };
+      const t = { track: this, element: null, owner: null, kind: '', label: '', language: '', mode: 'disabled', cues: [], list: null, active: null, isOn: [], state: 0, load: 0, isChosen: false, ...about };
       trackParts.set(this, t);
     }
     get kind() { const t = partsOf(trackParts, this); return t.element ? kindOf(t.element) : t.kind; }
@@ -395,7 +542,7 @@ priv const MEDIA_JS: str = r#"(host => {
     get mode() { return partsOf(trackParts, this).mode; }
     set mode(v) { v = String(v); if (['disabled', 'hidden', 'showing'].includes(v)) setMode(partsOf(trackParts, this), v); }
     get cues() { const t = partsOf(trackParts, this); return t.mode === 'disabled' ? null : t.list ??= new TextTrackCueList(key, () => t.cues); }
-    get activeCues() { const t = partsOf(trackParts, this); return t.mode === 'disabled' ? null : t.active ??= new TextTrackCueList(key, () => []); }
+    get activeCues() { const t = partsOf(trackParts, this); return t.mode === 'disabled' ? null : t.active ??= new TextTrackCueList(key, () => t.isOn); }
     addCue(cue) {
       const t = partsOf(trackParts, this);
       needs(1, arguments, 'addCue', 'TextTrack');
@@ -404,6 +551,7 @@ priv const MEDIA_JS: str = r#"(host => {
       if (c.track) c.track.removeCue(cue);
       put(t, cue);
       sort(t);
+      if (t.owner) march(t.owner, true);
     }
     removeCue(cue) {
       const t = partsOf(trackParts, this);
@@ -412,6 +560,7 @@ priv const MEDIA_JS: str = r#"(host => {
       if (!c) throw fail('removeCue', 'TextTrack', "parameter 1 is not of type 'TextTrackCue'.");
       if (c.track !== this) throw new DOMException("Failed to execute 'removeCue' on 'TextTrack': The specified cue is not listed in the TextTrack's list of cues.", 'NotFoundError');
       t.cues.splice(t.cues.indexOf(cue), 1);
+      t.isOn = t.isOn.filter(o => o !== cue);
       c.track = null;
     }
   }
@@ -419,8 +568,9 @@ priv const MEDIA_JS: str = r#"(host => {
     if (mode === t.mode) return;
     t.mode = mode;
     t.isChosen = true;
+    if (mode === 'disabled') t.isOn = [];
     if (t.element) scheduleLoad(t);
-    if (t.owner) tell(t.owner.lists, 'change');
+    if (t.owner) { tell(t.owner.lists, 'change'); march(t.owner, true); }
   };
   class TextTrackList extends EventTarget {
     constructor(secret, items) {
@@ -570,7 +720,7 @@ priv const MEDIA_JS: str = r#"(host => {
     t.isDue = true;
     queue(() => { t.isDue = false; loadTrack(t); });
   };
-  const empty = t => { for (const c of t.cues.splice(0)) cueParts.get(c).track = null; };
+  const empty = t => { t.isOn = []; for (const c of t.cues.splice(0)) cueParts.get(c).track = null; };
   const loadTrack = async t => {
     const url = trackSrcOf(t.element);
     if (t.state !== NONE && t.url === url) return;
@@ -594,6 +744,7 @@ priv const MEDIA_JS: str = r#"(host => {
       for (const c of cues ?? []) put(t, c);
       sort(t);
       host(FIRE, t.element, new Event(cues ? 'load' : 'error'));
+      if (t.owner) { march(t.owner, true); unstick(t.owner); }
     });
   };
 
@@ -611,6 +762,10 @@ priv const MEDIA_JS: str = r#"(host => {
       e, network: EMPTY, error: null, url: '', paused: true, volume: 1, muted: isMuted ?? attributeOf(e, 'muted') !== null, rate: 1, usual: 1,
       pitch: true, time: 0, promises: [], turn: 0, load: 0, isPicking: false, source: null, next: null, isEager: false, isHeld: false, object: null,
       added: [], owned: [], lists: null, isChoosing: false,
+      // The file, and how far it has played: `time` counts at the moment `since`, unless the clock stands still.
+      loading: 0, ready: 0, duration: NaN, width: 0, height: 0, foreign: 0, startAt: 0, since: null, from: 0, played: [], ticks: 0, told: 0, last: 0,
+      isSeeking: false, seeks: 0, hasMoved: false, isStuck: false, canStart: true, isSelfMade: false, watcher: null, waiter: null, isNear: false,
+      wants: new Map(), frames: 0, isDrawing: false, isNew: false,
     };
     states.set(e, m);
     m.lists = new TextTrackList(key, () => tracksOf(m));
@@ -673,7 +828,7 @@ priv const MEDIA_JS: str = r#"(host => {
     m.network = NO_SOURCE;
     const turn = ++m.turn;
     queue(() => {
-      if (turn !== m.turn) return;
+      if (turn !== m.turn || isFar(m)) return;
       const { e } = m, src = attributeOf(e, 'src');
       if (src === null && !(m.next ??= firstSource(e))) return void (m.network = EMPTY);
       m.network = LOADING;
@@ -687,7 +842,21 @@ priv const MEDIA_JS: str = r#"(host => {
     });
   };
   const isSafe = url => { try { return !/^javascript:/.test(new URL(url).protocol); } catch { return false; } };
-  // There is no decoder, so what loads turns out to have an unknown format.
+  const isLazy = m => /^lazy$/i.test(attributeOf(m.e, 'loading') ?? '');
+  // One that loads when it is near waits here for that.
+  const isFar = m => {
+    if (m.isNear || !isLazy(m)) return false;
+    m.waiter ??= new IntersectionObserver(all => { if (all.at(-1).isIntersecting) approach(m); }, { rootMargin: '1250px', scrollMargin: '1250px' });
+    m.waiter.observe(m.e);
+    return true;
+  };
+  const approach = m => {
+    if (!m.waiter) return;
+    m.waiter.disconnect();
+    m.waiter = null;
+    m.isNear = true;
+    select(m);
+  };
   const open = (m, turn) => {
     const { e } = m;
     if (preloadOf(e) === 'none' && !m.isEager && m.paused && attributeOf(e, 'autoplay') === null) {
@@ -697,15 +866,227 @@ priv const MEDIA_JS: str = r#"(host => {
     }
     m.isHeld = false;
     m.network = LOADING;
+    const cross = attributeOf(e, 'crossorigin');
+    m.loading = host(LOAD, m.url, cross === null ? 0 : /^use-credentials$/i.test(cross) ? 2 : 1, (what, ...facts) => { if (turn === m.turn) hear(m, turn, what, facts); }, isLazy(m) ? 1 : 0);
+  };
+  // What became of a file: its facts, a format that nobody knows, or no answer.
+  const [FACTS, , NO_ANSWER] = [0, 1, 2];
+  const hear = (m, turn, what, [duration, width, height, foreign]) => {
+    m.loading = 0;
+    if (what !== NO_ANSWER) {
+      m.network = IDLE;
+      say(m, 'progress');
+      say(m, 'suspend');
+    }
+    if (what === FACTS) {
+      m.isPicking = false;
+      queue(() => {
+        if (turn !== m.turn) return;
+        const isPicture = m.e.localName === 'video';
+        Object.assign(m, { duration, width: isPicture ? width : 0, height: isPicture ? height : 0, foreign, isNew: true });
+        measure(m);
+        reach(m, ALL);
+        const at = m.startAt || fragmentOf(m.url);
+        m.startAt = 0;
+        if (at > 0) seek(m, at);
+      });
+      return;
+    }
+    if (!m.isPicking) return queue(() => { if (turn === m.turn) refuse(m, 'Format error'); });
+    // It may have left since.
+    if (m.source) say(m, 'error', m.source);
+    if (candidate(m, m.next, false)) queue(() => { if (turn === m.turn) choose(m, turn); });
+    else rest(m);
+  };
+  const measure = m => { if (m.width) host(SIZE, m.e, m.width, m.height, m.hasMoved ? 1 : 0, m.foreign); };
+  // The poster goes.
+  const move = m => { if (!m.hasMoved) { m.hasMoved = true; measure(m); } };
+  // `#t=10,20` or `#t=1:30`
+  const fragmentOf = url => {
+    let at = 0;
+    for (const part of url.includes('#') ? url.slice(url.indexOf('#') + 1).split('&') : []) {
+      let [name, value = ''] = part.split('=', 2);
+      try { name = decodeURIComponent(name); value = decodeURIComponent(value); } catch { continue; }
+      const t = name === 't' && /^(?:npt:)?([\d.:]+)(?:,|$)/.exec(value);
+      if (t) at = t[1].split(':').reduce((all, n) => all * 60 + Number(n), 0) || 0;
+    }
+    return at;
+  };
+
+  // Playing. Nothing is decoded, but the time goes on by the clock of the page, with all that a script can hear of it.
+
+  const [METADATA, CURRENT, FUTURE, ALL] = [1, 2, 3, 4];
+  const position = m => m.since === null ? m.time : Math.min(m.time + (host(NOW) - m.since) / 1000 * m.rate, m.duration);
+  const isOver = m => m.ready >= METADATA && m.time >= m.duration;
+  // Stops the clock, and notes what has been played.
+  const freeze = m => {
+    m.time = position(m);
+    if (m.since === null) return;
+    m.since = null;
+    m.ticks++;
+    const out = [];
+    for (const [a, b] of [...m.played, [m.from, m.time]].sort((a, b) => a[0] - b[0])) {
+      if (out.length && a <= out.at(-1)[1]) out.at(-1)[1] = Math.max(out.at(-1)[1], b);
+      else out.push([a, b]);
+    }
+    m.played = out;
+  };
+  const run = m => {
+    if (m.since !== null || m.paused || m.isSeeking || m.ready < FUTURE || isOver(m)) return;
+    m.since = m.told = host(NOW);
+    m.from = m.time;
+    move(m);
+    march(m, false);
+    if (m.since !== null) rouse(m);
+    draw(m);
+  };
+  const EVERY = 250;
+  // Looks again at the next `timeupdate`, cue or end, whatever comes first.
+  const rouse = m => {
+    const id = ++m.ticks, at = position(m);
+    let wait = EVERY - (host(NOW) - m.told);
+    if (m.rate > 0) {
+      const until = t => { if (t > at) wait = Math.min(wait, (t - at) * 1000 / m.rate); };
+      until(m.duration);
+      for (const track of tracksOf(m)) {
+        const t = trackParts.get(track);
+        if (t.mode !== 'disabled') for (const cue of t.cues) { const c = cueParts.get(cue); until(c.start); until(c.end); }
+      }
+    }
+    host(TIMER, () => { if (id === m.ticks) tick(m); }, Math.max(1, Math.ceil(wait)));
+  };
+  const tick = m => {
+    if (position(m) >= m.duration) return finish(m);
+    // Chromium leaves out one that `ended` would follow at once.
+    if (host(NOW) - m.told >= EVERY - 1 && m.duration - position(m) > 0.05) { m.told = host(NOW); say(m, 'timeupdate'); }
+    march(m, false);
+    if (m.since !== null) rouse(m);
+  };
+  const finish = m => {
+    freeze(m);
+    march(m, false, true);
+    if (attributeOf(m.e, 'loop') !== null) return seek(m, 0);
+    say(m, 'timeupdate');
+    if (!m.paused) { m.paused = true; say(m, 'pause'); }
+    say(m, 'ended');
+  };
+  const isPlaying = m => {
+    say(m, 'playing');
+    const all = m.promises.splice(0);
+    queue(() => { for (const p of all) p.resolve(); });
+  };
+  // HTMLMediaElement::SetReadyState
+  const reach = (m, state) => {
+    const old = m.ready;
+    m.isStuck = m.owned.some(t => t.mode !== 'disabled' && t.state < LOADED);
+    if (m.isStuck) state = CURRENT;
+    m.ready = state;
+    if (old < METADATA) {
+      say(m, 'durationchange');
+      if (m.width) say(m, 'resize');
+      say(m, 'loadedmetadata');
+      say(m, 'loadeddata');
+    }
+    if (state < ALL || old === ALL) return;
+    say(m, 'canplay');
+    if (!m.paused) isPlaying(m);
+    if (m.canStart && m.paused && attributeOf(m.e, 'autoplay') !== null) {
+      if (host(ACTIVE)) begin(m);
+      else if (mayPlay(m)) watch(m);
+    }
+    say(m, 'canplaythrough');
+    run(m);
+    draw(m);
+  };
+  const unstick = m => { if (m.isStuck) reach(m, ALL); };
+  const begin = m => {
+    m.paused = false;
+    say(m, 'play');
+    isPlaying(m);
+    run(m);
+  };
+  // AutoplayPolicy: without a gesture only a video without sound may play.
+  const mayPlay = m => host(ACTIVE) || m.muted && m.e.localName === 'video';
+  // One that began on its own only plays while someone can see it.
+  const watch = m => {
+    m.isSelfMade = true;
+    m.watcher ??= new IntersectionObserver(all => {
+      if (!m.isSelfMade) return;
+      if (!all.at(-1).isIntersecting) stop(m);
+      else if (m.paused && m.ready >= FUTURE && !isOver(m)) begin(m);
+    });
+    m.watcher.observe(m.e);
+  };
+  const unwatch = m => {
+    m.isSelfMade = m.canStart = false;
+    m.watcher?.disconnect();
+    m.watcher = null;
+  };
+  const seek = (m, to) => {
+    freeze(m);
+    m.last = m.time;
+    m.time = Math.min(Math.max(to, 0), m.duration);
+    m.isSeeking = m.isNew = true;
+    move(m);
+    m.ready = METADATA;
+    const id = ++m.seeks;
+    say(m, 'seeking');
+    if (!m.paused) say(m, 'waiting');
     queue(() => queue(() => {
-      if (turn !== m.turn) return;
-      if (!m.isPicking) return refuse(m, 'Format error');
-      // It may have left since.
-      if (m.source) say(m, 'error', m.source);
-      if (candidate(m, m.next, false)) queue(() => { if (turn === m.turn) choose(m, turn); });
-      else rest(m);
+      if (id !== m.seeks) return;
+      m.isSeeking = false;
+      march(m, true);
+      say(m, 'timeupdate');
+      say(m, 'seeked');
+      reach(m, ALL);
     }));
   };
+  // The cues that are on at this moment, and who hears of it. https://html.spec.whatwg.org/#time-marches-on
+  const march = (m, isJump, isEnd = false) => {
+    if (!m.hasMoved || m.isSeeking || m.ready < METADATA) return;
+    const at = position(m), { last } = m, news = [], changed = [];
+    m.last = at;
+    let rests = false;
+    tracksOf(m).forEach((track, order) => {
+      const t = trackParts.get(track), on = [], before = news.length;
+      if (t.mode === 'disabled') return;
+      for (const cue of t.cues) {
+        const c = cueParts.get(cue), was = t.isOn.includes(cue), is = c.start <= at && at < c.end;
+        if (is) on.push(cue);
+        const isMissed = !isJump && !was && !is && c.start >= last && (c.start < at || isEnd) && c.end <= at;
+        if (is && !was || isMissed) news.push({ time: c.start, order, type: 'enter', cue });
+        if (was && !is || isMissed) {
+          news.push({ time: Math.max(c.end, c.start), order, type: 'exit', cue });
+          rests ||= c.pauses && !isJump;
+        }
+      }
+      t.isOn = on;
+      if (news.length > before) changed.push(t);
+    });
+    news.sort((a, b) => a.time - b.time || a.order - b.order);
+    for (const { type, cue } of news) tell(cue, type);
+    for (const t of changed) {
+      tell(t.track, 'cuechange');
+      if (t.element) tell(t.element, 'cuechange');
+    }
+    if (rests) stop(m);
+  };
+  // Whoever asked for the next picture hears of it, though there is none to see.
+  const draw = m => {
+    if (m.isDrawing || !m.wants.size || !m.width || m.ready < CURRENT || !m.isNew && m.since === null) return;
+    m.isDrawing = true;
+    requestAnimationFrame(now => {
+      m.isDrawing = m.isNew = false;
+      const all = [...m.wants.values()];
+      m.wants.clear();
+      m.frames++;
+      for (const f of all) {
+        try { f(now, { presentationTime: now, expectedDisplayTime: now, width: m.width, height: m.height, mediaTime: position(m), presentedFrames: m.frames }); } catch (e) { reportError(e); }
+      }
+      draw(m);
+    });
+  };
+
   const refuse = (m, why) => {
     m.error = new MediaError(key, 4, `MEDIA_ELEMENT_ERROR: ${why}`);
     m.network = NO_SOURCE;
@@ -739,6 +1120,9 @@ priv const MEDIA_JS: str = r#"(host => {
   };
   const start = m => {
     m.load++;
+    if (m.loading) host(DROP, m.loading);
+    m.loading = 0;
+    freeze(m);
     if (m.network === LOADING || m.network === IDLE) say(m, 'abort');
     m.next = m.source = null;
     m.isWaiting = m.isHeld = false;
@@ -749,8 +1133,13 @@ priv const MEDIA_JS: str = r#"(host => {
         const promises = m.promises.splice(0);
         queue(() => failure({ promises }, 'AbortError', 'The play() request was interrupted by a new load request. https://goo.gl/LdLk22'));
       }
-      m.time = 0;
+      if (m.time !== 0) say(m, 'timeupdate');
+      if (m.width) host(SIZE, m.e, 0, 0, 0, 0);
+      Object.assign(m, { ready: 0, duration: NaN, width: 0, height: 0, startAt: 0, time: 0, played: [], last: 0, isSeeking: false, hasMoved: false, isStuck: false });
+      m.seeks++;
+      for (const track of tracksOf(m)) trackParts.get(track).isOn = [];
     }
+    m.canStart = true;
     if (m.rate !== m.usual) { m.rate = m.usual; say(m, 'ratechange'); }
     m.error = null;
     select(m);
@@ -759,8 +1148,10 @@ priv const MEDIA_JS: str = r#"(host => {
     m.isEager = true;
     if (m.isHeld) open(m, m.turn);
   };
-  const halt = m => {
+  const halt = m => { unwatch(m); stop(m); };
+  const stop = m => {
     if (m.paused) return;
+    freeze(m);
     m.paused = true;
     say(m, 'timeupdate');
     say(m, 'pause');
@@ -802,20 +1193,32 @@ priv const MEDIA_JS: str = r#"(host => {
     return answer;
   };
 
+  const wholeOf = m => m.ready ? [[0, m.duration]] : [];
   const readers = {
-    error: m => m.error, currentSrc: m => m.url, networkState: m => m.network, readyState: () => 0, seeking: () => false, duration: () => NaN,
-    paused: m => m.paused, ended: () => false, textTracks: m => m.lists, webkitAudioDecodedByteCount: () => 0, webkitVideoDecodedByteCount: () => 0,
-    mediaKeys: () => null, currentTime: m => m.time, defaultPlaybackRate: m => m.usual, playbackRate: m => m.rate, preservesPitch: m => m.pitch,
+    error: m => m.error, currentSrc: m => m.url, networkState: m => m.network, readyState: m => m.ready, seeking: m => m.isSeeking, duration: m => m.duration,
+    paused: m => m.paused, ended: m => isOver(m) && attributeOf(m.e, 'loop') === null, textTracks: m => m.lists, webkitAudioDecodedByteCount: () => 0, webkitVideoDecodedByteCount: () => 0,
+    mediaKeys: () => null, currentTime: m => m.ready ? position(m) : m.startAt, defaultPlaybackRate: m => m.usual, playbackRate: m => m.rate, preservesPitch: m => m.pitch,
     volume: m => m.volume, muted: m => m.muted, srcObject: m => m.object, disableRemotePlayback: m => attributeOf(m.e, 'disableremoteplayback') !== null,
-    buffered: () => new TimeRanges(key), played: () => new TimeRanges(key), seekable: () => new TimeRanges(key),
+    buffered: m => new TimeRanges(key, wholeOf(m)), seekable: m => new TimeRanges(key, wholeOf(m)),
+    played(m) {
+      freeze(m);
+      const all = m.played;
+      run(m);
+      return new TimeRanges(key, all);
+    },
   };
-  for (const name of ['videoWidth', 'videoHeight', 'webkitDecodedFrameCount', 'webkitDroppedFrameCount']) readers[name] = () => 0;
+  readers.videoWidth = m => m.width;
+  readers.videoHeight = m => m.height;
+  for (const name of ['webkitDecodedFrameCount', 'webkitDroppedFrameCount']) readers[name] = () => 0;
   readers.disablePictureInPicture = m => attributeOf(m.e, 'disablepictureinpicture') !== null;
   let lastFrame = 0;
   const type = 'HTMLMediaElement';
   const cannot = (name, why, kind) => new DOMException(`Failed to set the '${name}' property on '${type}': ${why}`, kind);
   const writers = {
-    currentTime(m, v) { m.time = finite(v, 'currentTime', type); },
+    currentTime(m, v) {
+      v = finite(v, 'currentTime', type);
+      if (m.ready) seek(m, v); else m.startAt = v;
+    },
     defaultPlaybackRate(m, v) {
       v = finite(v, 'defaultPlaybackRate', type);
       if (v !== m.usual) { m.usual = v; say(m, 'ratechange'); }
@@ -823,7 +1226,11 @@ priv const MEDIA_JS: str = r#"(host => {
     playbackRate(m, v) {
       v = finite(v, 'playbackRate', type);
       if (v !== 0 && (v < 0.0625 || v > 16)) throw cannot('playbackRate', `The provided playback rate (${v}) is not in the supported playback range.`, 'NotSupportedError');
-      if (v !== m.rate) { m.rate = v; say(m, 'ratechange'); }
+      if (v === m.rate) return;
+      freeze(m);
+      m.rate = v;
+      say(m, 'ratechange');
+      run(m);
     },
     preservesPitch(m, v) { m.pitch = !!v; },
     volume(m, v) {
@@ -831,7 +1238,12 @@ priv const MEDIA_JS: str = r#"(host => {
       if (v < 0 || v > 1) throw cannot('volume', `The volume provided (${v}) is outside the range [0, 1].`, 'IndexSizeError');
       if (v !== m.volume) { m.volume = v; say(m, 'volumechange'); }
     },
-    muted(m, v) { if (m.muted !== !!v) { m.muted = !!v; say(m, 'volumechange'); } },
+    muted(m, v) {
+      if (m.muted === !!v) return;
+      m.muted = !!v;
+      say(m, 'volumechange');
+      if (!v && m.isSelfMade && !host(ACTIVE)) halt(m);
+    },
     srcObject(m, v) {
       if (v != null) throw new TypeError(`Failed to set the 'srcObject' property on '${type}': The provided value is not of type '(MediaSourceHandle or MediaStream)'.`);
       start(m);
@@ -859,28 +1271,33 @@ priv const MEDIA_JS: str = r#"(host => {
     },
     play(m) {
       if (m.error) return Promise.reject(new DOMException('The element has no supported sources.', 'NotSupportedError'));
+      if (!mayPlay(m)) return Promise.reject(new DOMException("play() failed because the user didn't interact with the document first. https://goo.gl/xX8pDD", 'NotAllowedError'));
       if (m.network === EMPTY) select(m);
-      if (m.paused) {
-        m.paused = false;
-        say(m, 'play');
-        say(m, 'waiting');
-      }
+      unwatch(m);
+      const promise = new Promise((resolve, reject) => m.promises.push({ resolve, reject }));
+      if (isOver(m)) seek(m, 0);
+      const wasPaused = m.paused;
+      m.paused = false;
+      if (wasPaused) say(m, 'play');
+      if (m.ready >= FUTURE) isPlaying(m); else if (wasPaused) say(m, 'waiting');
+      run(m);
       wake(m);
-      return new Promise((resolve, reject) => m.promises.push({ resolve, reject }));
+      return promise;
     },
     getVideoPlaybackQuality: () => new VideoPlaybackQuality(key),
     requestPictureInPicture() { throw new DOMException("Failed to execute 'requestPictureInPicture' on 'HTMLVideoElement': Metadata for the video element are not loaded yet.", 'InvalidStateError'); },
-    // No frame will ever come.
     requestVideoFrameCallback(m, args) {
       needs(1, args, 'requestVideoFrameCallback', 'HTMLVideoElement');
       if (typeof args[0] !== 'function') throw fail('requestVideoFrameCallback', 'HTMLVideoElement', "parameter 1 is not of type 'Function'.");
-      return ++lastFrame;
+      m.wants.set(++lastFrame, args[0]);
+      draw(m);
+      return lastFrame;
     },
-    cancelVideoFrameCallback(m, args) { needs(1, args, 'cancelVideoFrameCallback', 'HTMLVideoElement'); },
+    cancelVideoFrameCallback(m, args) { needs(1, args, 'cancelVideoFrameCallback', 'HTMLVideoElement'); m.wants.delete(args[0] >>> 0); },
   };
 
   // The page tells of elements that came, went or got another `src`. `above` is the parent, also a former one.
-  const [CAME, WENT, SRC, MUTED] = [0, 1, 2, 3];
+  const [CAME, WENT, SRC, MUTED, WHEN] = [0, 1, 2, 3, 4];
   const react = (what, e, above) => {
     if (e instanceof HTMLTrackElement) {
       const t = trackFor(e);
@@ -913,6 +1330,7 @@ priv const MEDIA_JS: str = r#"(host => {
     }
     const isNew = !states.has(e), m = stateFor(e, what === MUTED ? false : undefined);
     if (what === SRC) { if (!isNew && attributeOf(e, 'src') !== null) { m.isEager = false; start(m); } }
+    else if (what === WHEN) { if (!isLazy(m)) approach(m); }
     else if (what === WENT && !e.isConnected && m.network !== EMPTY) halt(m);
   };
 
