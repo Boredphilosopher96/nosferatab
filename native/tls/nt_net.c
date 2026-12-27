@@ -191,7 +191,9 @@ static size_t on_body(char *data, size_t size, size_t n, void *user) {
     /* A held one must not keep the others waiting. */
     if (!j->held) net->full = 1;
     j->paused = 1;
-    return CURL_WRITEFUNC_PAUSE;
+    /* Curl loses a piece that it is told to keep when the connection ends meanwhile, and calls that a success. So
+     * the piece is taken, and only the socket waits, from the end of curl's turn. */
+    j->is_eager = net->has_eager = 1;
   }
   nt_deliver(j, (const uint8_t *)data, size * n, UINT64_MAX);
   return j->drained > DRAIN_MAX ? CURL_WRITEFUNC_ERROR : size * n;
@@ -619,6 +621,15 @@ void nt_begin_curl(job *j) {
   if (!ok || curl.multi_add_handle(all->multi, c) != CURLM_OK) finish(j, CURLE_FAILED_INIT);
 }
 
+/* Lets the sockets of answers wait that came faster than they are read. */
+static void slow_down(nt_net *net) {
+  net->has_eager = 0;
+  for (job *j = net->running; j; j = j->next) {
+    if (j->is_eager && j->paused) curl.easy_pause(j->curl, CURLPAUSE_RECV);
+    j->is_eager = 0;
+  }
+}
+
 /* Does what curl can do without waiting for a socket. */
 static void settle_crowd(crowd *all) {
   int active = 0, left = 0;
@@ -637,6 +648,7 @@ static void settle_crowd(crowd *all) {
         if (code == CURLE_OK && j->flags & NT_NET_STREAM) stream_opened(j);
         else finish(j, code);
       }
+    if (all->net->has_eager) slow_down(all->net);
     if (all->due != 0) break;
   }
 }

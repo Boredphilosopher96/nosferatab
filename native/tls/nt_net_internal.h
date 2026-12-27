@@ -69,6 +69,7 @@ typedef struct job {
   uint64_t key;
   uint32_t status, flags;
   int answered, paused, held;
+  int is_eager; /* Whether its socket has yet to be told to wait. */
   /* Once nobody wants the answer any more: how much of it came since, and until when more may come. */
   size_t drained;
   int64_t drain_until;
@@ -116,6 +117,7 @@ struct nt_net {
   /* How often the engine came by. */
   uint32_t visits;
   int started, closing, full;
+  int has_eager; /* Whether one of the requests is. */
   /* `set` says that events wait. */
   int held;
   /* Of the thread that takes events. */

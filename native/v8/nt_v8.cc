@@ -5398,7 +5398,8 @@ void nt_v8_wasm_limit(nt_v8_rt *rt, uint32_t world, const uint8_t *error, size_t
 }
 int32_t nt_v8_code_tried(nt_v8_rt *rt, uint32_t world, nt_v8_site *o) {
   *o = {};
-  World *w = nt_world(rt, world);
+  // Asked after every task, also of a page that ran no script yet or is just being replaced.
+  World *w = world < rt->worlds.size() ? rt->worlds[world].get() : nullptr;
   if (!w || w->barred.empty()) return 0;
   Tried t = std::move(w->barred.front());
   w->barred.erase(w->barred.begin());

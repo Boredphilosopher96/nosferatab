@@ -1,0 +1,106 @@
+/// `window.find(...)` and `Range.expand(...)`: both read the page as the caret goes through it.
+namespace nt.script
+
+const WINDOW_FIND: u32 = 0x5738
+const RANGE_EXPAND: u32 = 0x5739
+
+/// Text to compare, and where in the page's text each of its bytes comes from.
+priv struct Searched { bytes: Vec<u8>, from: Vec<u32> }
+
+/// Without what a search passes over: hyphens that don't show, and capitals unless `exact`.
+priv fn searched(text: view str, exact: bool) -> Searched {
+    let out = Searched { bytes: [], from: [] }
+    let i: u64 = 0
+    while i < text.len() {
+        let c = nt.text.unicode.char_at(text, i)
+        let part = if c.c == 0xa0 { " " } else if exact { "${text[i..i + c.len]}" } else { text[i..i + c.len].lower() }
+        if c.c != 0xad {
+            out.bytes.push_bytes(part)
+            for _ in 0..part.len() { out.from.push(i.to_u32()) }
+        }
+        i += c.len
+    }
+    out.from.push(text.len().to_u32())
+    out
+}
+
+priv fn is_whole_word(b: [u8], from: u64, to: u64) -> bool {
+    !(from > 0 && is_word_char(nt.text.unicode.char_before(b, from).c)) && !(to < b.len() && is_word_char(nt.text.unicode.char_at(b, to).c))
+}
+
+/// The first place in `from..to` of the text that says `word`, or the last with `back`.
+priv fn spot_of(s: Searched, word: [u8], from: u32, to: u32, back: bool, whole: bool) -> Option<(u32, u32)> {
+    if word.is_empty() || word.len() > s.bytes.len() { return .None }
+    let found: Option<(u32, u32)> = .None
+    for i in 0..s.bytes.len() - word.len() + 1 {
+        let end = i + word.len()
+        if s.from[i] < from { continue }
+        if s.from[end] > to { break }
+        if s.bytes[i] != word[0] || s.bytes[i..end] != word || whole && !is_whole_word(s.bytes, i, end) { continue }
+        found = .Some((s.from[i], s.from[end]))
+        if !back { break }
+    }
+    found
+}
+
+/// Selects the next place that says `text`. LocalDOMWindow::find. What is written in fields and on buttons isn't searched.
+priv fn find_in_page(h: Host, text: view str, exact: bool, back: bool, wraps: bool, whole: bool) -> bool needs { nt.text.Shaper } {
+    h.page.with() { mut p =>
+        p.bring_to(.Paint)
+        let v = p.visible_text(body_of(p.doc) ?? p.root_element())
+        let s = searched(v.text, exact)
+        let word = searched(text, exact)
+        let all = v.text.len().to_u32()
+        let (from, to) = match picked_ends(p, h) {
+            .Some(e) => {
+                let (a, b) = e.sorted(p)
+                if back { (0u32, p.offset_in(v, a)) } else { (p.offset_in(v, b), all) }
+            }
+            .None => if back { (0u32, 0u32) } else { (0u32, all) }
+        }
+        let found = spot_of(s, word.bytes, from, to, back, whole)
+        if found.is_none() && wraps { found = spot_of(s, word.bytes, 0, all, back, whole) }
+        let .Some((a, b)) = found else { return false }
+        let end = p.text_point(v, b, .Before)
+        choose(mut p, h, p.text_point(v, a, .After), end)
+        let _ = p.reveal_focus_at(end.node)
+        true
+    } ?? false
+}
+
+/// Where the sentence around `at` begins and ends, with the blanks after it.
+priv fn sentence_around(b: [u8], at: u64) -> (u64, u64) {
+    let (start, end) = (step_from(b, at, .Back, .Line), step_from(b, at, .On, .Line))
+    let i = start
+    while i < end {
+        let c = nt.text.unicode.char_at(b, i)
+        i += c.len
+        if !(c.c is '.' | '!' | '?' | 0x2026 | 0x3002 | 0xff01 | 0xff1f) { continue }
+        while i < end && nt.text.unicode.char_at(b, i).c is '.' | '!' | '?' | '"' | '\'' | ')' | 0x2019 | 0x201d { i += nt.text.unicode.char_at(b, i).len }
+        let next = skip_blanks_in_line(b, i)
+        // `3.5` and `e.g. this` go on.
+        if next < end && c.c < 0x3000 && (next == i || is_small(nt.text.unicode.char_at(b, next).c)) { continue }
+        if at < next { return (start, next) }
+        start = next
+        i = next
+    }
+    (start, end)
+}
+
+priv fn is_small(c: u32) -> bool { c >= 'a' && c <= 'z' || c >= 0xdf && c <= 0xff && c != 0xf7 }
+
+/// `Range.expand`, which knows words, sentences, blocks and the document. Any other word changes nothing.
+priv fn expand_range(mut p: nt.page.Page, id: u32, unit: view str) needs { nt.text.Shaper } {
+    if !(unit == "word" || unit == "sentence" || unit == "block" || unit == "document") { return }
+    p.bring_to(.Paint)
+    let (start, end) = p.doc.range(id)
+    let v = p.visible_text(body_of(p.doc) ?? p.root_element())
+    let (from, to) = (p.offset_in(v, start).to_u64(), p.offset_in(v, end).to_u64())
+    let (a, z) = match unit {
+        "word" => (word_around(v.text, from).0, word_around(v.text, to).1)
+        "sentence" => (sentence_around(v.text, from).0, sentence_around(v.text, to).1)
+        "block" => (step_from(v.text, from, .Back, .Line), step_from(v.text, to, .On, .Line))
+        _ => (0u64, v.text.len())
+    }
+    p.doc.set_range(id, p.text_point(v, a.to_u32(), .After), p.text_point(v, z.to_u32(), .Before))
+}
