@@ -311,7 +311,13 @@ door, then load anything of a page.
   in the home folder or above it gets nothing of it, or `~/.ssh` would come along.
 - **Writing**: in those folders only names that end in `.png`, `.jpg` or `.mp4`, and JSON too in `--out`. Otherwise a page that took
   over the process could write a git hook or change a project's code, and run later without any sandbox.
-- **Downloads** go to the same folders. A page chooses their names, so here a driver gets less than in Chromium. Under
+- **Downloads** go to the same folders. Under Playwright they land in its results, which a monorepo often keeps outside the
+  working folder (`outputDir: '../../results'`). So a download may also go anywhere in the git repository around the working
+  folder, but only under its number, and nothing there can be read. For a folder elsewhere, give the browser
+  `launchOptions: { args: ['--files=/some/folder'] }`; pages may then read it, too, which
+  is also how `setInputFiles` gets a file from there. Chromium passes over that flag. When a download is
+  refused, Playwright only says `canceled`. The reason is on the page's console and in the browser's log (`DEBUG=pw:browser`).
+  A page chooses their names, so here a driver gets less than in Chromium. Under
   its number, which is how Playwright saves, every file works. With `behavior: "allow"`, as Puppeteer scripts set it, a file
   gets the page's name only if that is new and ends like data (`.csv`, `.pdf`, `.xlsx` and a few more). Any other file stays under
   its number, also when a file has the name already, and `filePath` in the last `Browser.downloadProgress` says where. Pictures and `.mp4` go by the rule above and

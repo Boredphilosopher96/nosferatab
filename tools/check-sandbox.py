@@ -82,11 +82,12 @@ threading.Thread(target=server.serve_forever, daemon=True).start()
 class Driver:
     """Speaks the DevTools protocol over a pipe, started with the flags that matter here as Playwright starts it."""
 
-    def __init__(self):
+    def __init__(self, *flags):
+        self.said = open(root / "driver.txt", "w+")
         ours, theirs = os.pipe(), os.pipe()
         # The shell gives them the numbers 3 and 4.
         command = f'exec "$0" "$@" 3<&{theirs[0]} 4>&{ours[1]}'
-        self.p = subprocess.Popen(["bash", "-c", command, program, "--headless", "--no-sandbox", "--remote-debugging-pipe"], cwd=work, env={**os.environ, "PWD": str(work), "NOSFERATAB_HOME": str(home)}, pass_fds=(theirs[0], ours[1]))
+        self.p = subprocess.Popen(["bash", "-c", command, program, "--headless", "--no-sandbox", "--remote-debugging-pipe", *flags], cwd=work, env={**os.environ, "PWD": str(work), "NOSFERATAB_HOME": str(home)}, pass_fds=(theirs[0], ours[1]), stderr=self.said)
         os.close(theirs[0])
         os.close(ours[1])
         self.read, self.write = os.fdopen(ours[0], "rb"), os.fdopen(theirs[1], "wb")
@@ -120,9 +121,17 @@ class Driver:
                 p = m["params"]
                 return p["state"], p["guid"], pathlib.Path(p.get("filePath", "/none"))
 
+    def page(self, folder):
+        """An empty page whose downloads go to `folder`, in the way that Playwright wants them."""
+        self.ask("Browser.setDownloadBehavior", behavior="allowAndName", downloadPath=str(folder), eventsEnabled=True)
+        return self.ask("Target.attachToTarget", targetId=self.ask("Target.createTarget", url="about:blank")["targetId"], flatten=True)["sessionId"]
+
     def end(self):
         self.write.close()
-        return self.p.wait(10)
+        code = self.p.wait(10)
+        self.said.seek(0)
+        self.words = self.said.read()
+        return code
 
 
 (outside / "private.html").write_text("<title>private</title>")
@@ -155,10 +164,11 @@ if "--online" in sys.argv:
     said, good = a.tool("open", url="https://example.com/")
     check("a public server's certificate is accepted", good, said)
 
+# A repository of its own, so that the one around ./out doesn't count.
+(work / ".git").mkdir()
 d = Driver()
-session = d.ask("Target.attachToTarget", targetId=d.ask("Target.createTarget", url="about:blank")["targetId"], flatten=True)["sessionId"]
 saved = work / "saved"
-d.ask("Browser.setDownloadBehavior", behavior="allowAndName", downloadPath=str(saved), eventsEnabled=True)
+session = d.page(saved)
 state, guid, path = d.download(session, "page.sh")
 check("a download is saved under its number, as Playwright asks", state == "completed" and path == saved / guid and path.read_text() == "new", f"{state} {path}")
 d.ask("Browser.setDownloadBehavior", behavior="allow", downloadPath=str(saved), eventsEnabled=True)
@@ -182,7 +192,30 @@ if is_mac:
 (allow file-write-create (require-all {here} (vnode-type DIRECTORY)))"""
     made = subprocess.run(["sandbox-exec", "-p", rule, "bash", "-c", "echo a > plain.txt; mkdir folder; mv plain.txt moved.csv; ln -s /etc link.csv"], cwd=work, capture_output=True, text=True)
     check("the rule against links stops only links", (work / "moved.csv").is_file() and (work / "folder").is_dir() and not (work / "link.csv").is_symlink(), made.stderr)
-check("and it ends well under a driver", d.end() == 0)
+check("and it ends well under a driver", d.end() == 0, d.words)
+if is_mac:
+    check("the log says why", "a download was not saved: can't write in" in d.words and "--files=DIR" in d.words, d.words)
+# As with `outputDir: '../outside/results'` in a repository that holds more than the working folder.
+(work / ".git").rename(root / ".git")
+d = Driver()
+results = outside / "results"
+session = d.page(results)
+state, guid, path = d.download(session, "a.sh")
+check("a download is saved in the rest of the repository", state == "completed" and path == results / guid and path.read_text() == "new", f"{state} {path}")
+if is_mac:
+    d.ask("Browser.setDownloadBehavior", behavior="allow", downloadPath=str(results), eventsEnabled=True)
+    state, guid, path = d.download(session, "b.csv")
+    check("but only under its number", path == results / guid and not (results / "b.csv").exists(), f"{state} {path}")
+    d.ask("Page.navigate", session, url=(outside / "private.html").as_uri())
+    title = d.ask("Runtime.evaluate", session, expression="document.title").get("result", {}).get("value")
+    check("and nothing there can be read", title != "private", title)
+d.end()
+shutil.rmtree(results, ignore_errors=True)
+(root / ".git").rename(work / ".git")
+d = Driver(f"--files={results}")
+state, guid, path = d.download(d.page(results), "a.sh")
+check("or in a folder that --files names and that isn't there yet", state == "completed" and path == results / guid, f"{state} {path}")
+d.end()
 
 if is_mac:
     # Only tools/sign-mac.sh closes the loader.
