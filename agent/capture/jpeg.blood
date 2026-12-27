@@ -1,8 +1,9 @@
 /// JPEG for the live view of CDP. The picture is made of strips that are compressed on their own, at
 /// the same time or at different times, and then joined. A strip that did not change keeps its bytes.
 ///
-/// Baseline, 4:2:0, with the example tables of the standard, as Chromium's encoder makes them. Every
-/// 16 rows end with a restart marker, after which nothing depends on what came before.
+/// Baseline, 4:2:0, with the example tables of the standard, as Chromium's encoder makes them. The picture is
+/// cut into runs, 16 rows high and about 128 px wide. Each ends with a restart marker, after which nothing
+/// depends on what came before, so a run that shows the same as before keeps its bytes too.
 namespace nt.capture
 
 /// Tables for one quality, shared by all strips.
@@ -11,6 +12,22 @@ pub struct JpegTables {
     steps: [[u8; 64]; 2]
     /// What to multiply the outputs of [[transform]] by, which come out mirrored on the diagonal.
     scales: [[f32; 64]; 2]
+}
+
+/// One compressed strip, which [[JpegTables.renew]] keeps up to date.
+pub struct JpegPart {
+    pub bytes: Vec<u8>
+    width: u32
+    /// Where each run ends in `bytes`, and a hash of its pixels.
+    runs: Vec<(u64, u64)>
+}
+pub fn JpegPart.new() -> JpegPart { JpegPart { bytes: [], width: 0, runs: [] } }
+
+/// How many squares of 16 px a run has: at least 8, and whole runs fill a row, as the format wants.
+priv fn squares_of(width: u32) -> u64 {
+    let across = (width.to_u64() + 15) / 16
+    for n in 8..across { if across % n == 0 { return n } }
+    across
 }
 
 /// From row by row to the order of the file.
@@ -121,7 +138,7 @@ pub fn JpegTables.header(t: JpegTables, width: u32, height: u32, mut out: Vec<u8
         out.push_bytes(AC_SYMBOLS[c])
     }
     out.push_bytes([0xffu8, 0xdd, 0, 4])
-    out.push_u16_be(((width + 15) / 16).to_u16())
+    out.push_u16_be(squares_of(width).to_u16())
     out.push_bytes([0xffu8, 0xda, 0, 12, 3, 1, 0, 2, 0x11, 3, 0x11, 0, 63, 0])
 }
 
@@ -134,6 +151,22 @@ pub fn end_jpeg(mut out: Vec<u8>) {
 /// Compresses the rows of strip `strip` of [[STRIP_ROWS]] each to the end of `out`. `pixels` are
 /// opaque R G B A without padding.
 pub fn JpegTables.strip(t: JpegTables, pixels: [u8], width: u32, strip: u32, mut out: Vec<u8>) {
+    let runs: Vec<(u64, u64)> = []
+    t.compress(pixels, width, strip, [], [], mut runs, mut out)
+}
+
+/// The same into `part`, which had the same strip of an earlier picture or nothing. Only runs whose pixels
+/// changed are compressed. The tables must be the same too.
+pub fn JpegTables.renew(t: JpegTables, pixels: [u8], width: u32, strip: u32, mut part: JpegPart) {
+    if part.width != width { part.runs.clear() }
+    let out: Vec<u8> = Vec.with_capacity<u8>(part.bytes.len() + part.bytes.len() / 8)
+    let runs: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(part.runs.len())
+    t.compress(pixels, width, strip, part.bytes, part.runs, mut runs, mut out)
+    part = JpegPart { bytes: move out, width, runs: move runs }
+}
+
+/// `old` and `known` are the bytes and runs of the picture before.
+priv fn JpegTables.compress(t: JpegTables, pixels: [u8], width: u32, strip: u32, old: [u8], known: [(u64, u64)], mut runs: Vec<(u64, u64)>, mut out: Vec<u8>) {
     let w = width.to_u64()
     let h = pixels.len() / (w * 4)
     let wide = (w + 15) & ~15u64
@@ -143,32 +176,41 @@ pub fn JpegTables.strip(t: JpegTables, pixels: [u8], width: u32, strip: u32, mut
     let edges: Vec<u8> = Vec.filled(if wide == w { 0 } else { wide * 8 }, 0u8)
     let flat: Vec<bool> = Vec.filled(wide / 16, false)
     let b = JpegBits { hold: 0, count: 0 }
-    let part: u32 = 0
-    let y: u64 = 0
-    while y < h {
+    let squares = squares_of(width)
+    let per_row = wide / 16 / squares
+    let first = strip.to_u64() * (STRIP_ROWS / 16).to_u64() * per_row
+    for run in 0..(h + 15) / 16 * per_row {
+        let y = run / per_row * 16
+        let (start, end) = (run % per_row * squares, (run % per_row + 1) * squares)
+        let sum = run_hash(pixels, w * 4, y, std.num.min(y + 16, h), start * 64, std.num.min(end * 64, w * 4))
+        if run < known.len() && known[run].1 == sum {
+            out.push_bytes(old[(if run > 0 { known[run - 1].0 } else { 0 })..known[run].0])
+            runs.push((out.len(), sum))
+            continue
+        }
         // Most of a page is plain. Such squares skip the planes, which cost more than all the rest.
         let whole = wide == w && y + 16 <= h
-        for x in 0..flat.len() { flat[x] = whole && is_flat_square(pixels, y * w * 4 + x * 64, w * 4) }
+        for x in start..end { flat[x] = whole && is_flat_square(pixels, y * w * 4 + x * 64, w * 4) }
         for i in 0..8u64 {
             // Past the bottom and right edges the last pixels repeat.
             let a = std.num.min(y + i * 2, h - 1) * w * 4
             let c = std.num.min(y + i * 2 + 1, h - 1) * w * 4
             if wide == w {
-                let to: u64 = 0
-                while to < flat.len() {
+                let to = start
+                while to < end {
                     let from = to
-                    while to < flat.len() && flat[to] == flat[from] { to += 1 }
+                    while to < end && flat[to] == flat[from] { to += 1 }
                     if !flat[from] { planes_of(pixels[a..a + w * 4], pixels[c..c + w * 4], i, from * 16, to * 16, wide, mut luma, mut chroma) }
                 }
             } else {
                 let both = edges.view_of_mut()
                 widen(pixels[a..a + w * 4], mut both[0..wide * 4])
                 widen(pixels[c..c + w * 4], mut both[wide * 4..wide * 8])
-                planes_of(both[0..wide * 4], both[wide * 4..wide * 8], i, 0, wide, wide, mut luma, mut chroma)
+                planes_of(both[0..wide * 4], both[wide * 4..wide * 8], i, start * 16, end * 16, wide, mut luma, mut chroma)
             }
         }
         let last = [0i32; 3]
-        for x in 0..flat.len() {
+        for x in start..end {
             if flat[x] {
                 let at = y * w * 4 + x * 64
                 plain_square(t, color_of(pixels[at], pixels[at + 1], pixels[at + 2]), mut last, mut b, mut out)
@@ -178,10 +220,27 @@ pub fn JpegTables.strip(t: JpegTables, pixels: [u8], width: u32, strip: u32, mut
         }
         b.pad(mut out)
         out.push(0xff)
-        out.push(0xd0 + ((strip * (STRIP_ROWS / 16) + part) % 8).to_u8())
-        part += 1
-        y += 16
+        out.push(0xd0 + ((first + run) % 8).to_u8())
+        runs.push((out.len(), sum))
     }
+}
+
+/// Of the bytes `from` to `to` of rows `top` to `bottom`. Four sums at once keep the processor's multipliers busy.
+priv fn run_hash(pixels: [u8], stride: u64, top: u64, bottom: u64, from: u64, to: u64) -> u64 {
+    let (a, b, c, d) = (bottom - top, to - from, 0u64, 0u64)
+    for y in top..bottom {
+        let at = y * stride + from
+        let end = y * stride + to
+        while at + 64 <= end {
+            a = std.hash.wymix(word64(pixels, at) ^ K0, word64(pixels, at + 8) ^ a)
+            b = std.hash.wymix(word64(pixels, at + 16) ^ K1, word64(pixels, at + 24) ^ b)
+            c = std.hash.wymix(word64(pixels, at + 32) ^ K2, word64(pixels, at + 40) ^ c)
+            d = std.hash.wymix(word64(pixels, at + 48) ^ K3, word64(pixels, at + 56) ^ d)
+            at += 64
+        }
+        if at < end { a = std.hash.wyhash(pixels[at..end], a) }
+    }
+    std.hash.wymix(a ^ K0, b ^ K1) ^ std.hash.wymix(c ^ K2, d ^ K3)
 }
 
 /// Converts the pixels `from` to `to` of rows `2i` and `2i + 1`.

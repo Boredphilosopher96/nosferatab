@@ -1,15 +1,21 @@
 /// The live view of a page, which Chromium calls a screencast. Playwright makes its videos from it.
 ///
-/// A frame follows a change at once, at most 60 times a second, and only while the driver keeps up. A
+/// A frame follows a change at once, at most 60 times a second or fewer if the driver wants that, and only while the driver keeps up. When a
+/// frame has to wait for its time, it is drawn before that, while the processor is still at work: a Mac that
+/// rested for a few milliseconds takes twice as long. If the page changes again, it is drawn again. A
 /// frame reuses the compressed strips of the one before where nothing changed.
 namespace nt.driver
 
 /// As in Chromium.
 priv const MAX_UNSEEN: u32 = 2
-priv const CAST_INTERVAL: u64 = nt.script.FRAME
+priv const CAST_FPS: u32 = 60
 /// A live view that is slower than this is of no use, and commands wait for it.
 priv const CAST_LIMIT_MS: u32 = 2000
 priv const MAX_CAST_SIDE: f32 = 16_384.0
+
+/// After a frame was drawn too early, so many are drawn only when they are due. So a page that changes several
+/// times per frame costs hardly more.
+priv const CAUTIOUS: u32 = 8
 
 priv struct Cast {
     page: u32
@@ -20,7 +26,7 @@ priv struct Cast {
     sink: ToJpeg
     drawn: nt.paint.Drawn
     /// The compressed strips, in one of the two forms.
-    strips: Vec<Vec<u8>>
+    strips: Vec<nt.capture.JpegPart>
     parts: Vec<nt.capture.PngPart>
     /// The document, its [[nt.page.Page.looks]], and whether that has been sent.
     document: u32
@@ -29,24 +35,27 @@ priv struct Cast {
     /// Frames made, of which one in `every` is sent.
     made: u32
     unseen: u32
+    /// The shortest time from one frame to the next, in ns.
+    interval: u64
     /// System time in ns before which no other frame is sent.
     next: u64
+    /// A frame that waits for that time.
+    ready: Option<(nt.proto.EventKind, Vec<u8>)>
+    /// Frames to draw only when they are due.
+    cautious: u32
 }
 
 /// The earliest time for the frame after one at `now` that was due at `due`. One that is a little late
 /// doesn't delay those after it, as on a display. Otherwise each would add its delay to all before.
-priv fn next_due(due: u64, now: u64) -> u64 { if now < due + CAST_INTERVAL { due + CAST_INTERVAL } else { now + CAST_INTERVAL } }
+priv fn next_due(due: u64, now: u64, interval: u64) -> u64 { if now < due + interval { due + interval } else { now + interval } }
 
 /// Compresses strips.
 priv struct ToJpeg { tables: nt.capture.JpegTables }
-impl nt.paint.Sink<Vec<u8>> for ToJpeg {
-    fn cell(s: ToJpeg, index: u32, _x: u32, pixels: [u8], width: u32, mut out: [Vec<u8>]) {
-        out[0].clear()
-        s.tables.strip(pixels, width, index, mut out[0])
-    }
+impl nt.paint.Sink<nt.capture.JpegPart> for ToJpeg {
+    fn cell(s: ToJpeg, index: u32, _x: u32, pixels: [u8], width: u32, mut out: [nt.capture.JpegPart]) { s.tables.renew(pixels, width, index, mut out[0]) }
 }
 
-fn Browser.start_cast(mut b: Browser, page: u32, format: nt.proto.PictureFormat, quality: u32, max_width: u32, max_height: u32, every: u32) -> nt.proto.Answer
+fn Browser.start_cast(mut b: Browser, page: u32, format: nt.proto.PictureFormat, quality: u32, max_width: u32, max_height: u32, every: u32, fps: u32) -> nt.proto.Answer
     fails { nt.proto.Failure }
 {
     if quality > 100 { fail failure("bad_argument", "quality must be from 0 to 100, not $quality", "") }
@@ -54,7 +63,7 @@ fn Browser.start_cast(mut b: Browser, page: u32, format: nt.proto.PictureFormat,
     b.casts.retain({ c => c.page != page })
     b.casts.push(Cast {
         page, format, max_width, max_height, every: std.num.max(every, 1), sink: ToJpeg { tables: nt.capture.JpegTables.new(quality) }, drawn: nt.paint.Drawn.nothing(), strips: [], parts: []
-        document: std.u32.MAX, looks: 0, frame: 0, made: 0, unseen: 0, next: 0
+        document: std.u32.MAX, looks: 0, frame: 0, made: 0, unseen: 0, interval: 1_000_000_000 / std.num.clamp(fps, 1, CAST_FPS).to_u64(), next: 0, ready: .None, cautious: 0
     })
     .Done
 }
@@ -75,6 +84,16 @@ fn tile_of(p: nt.page.Page, view: nt.base.PxRect, w: u32, h: u32, scale: f32) ->
     }
 }
 
+priv fn Cast.count(mut c: Cast) {
+    c.frame += 1
+    c.unseen += 1
+}
+priv fn Cast.uncount(mut c: Cast) {
+    c.frame -= 1
+    // The driver may have said more often than it should that it saw one.
+    c.unseen = c.unseen.saturating_sub(1)
+}
+
 /// Puts the file of the page as it is now into `out`. Answers `None` when it looks as before.
 priv fn Cast.draw(mut c: Cast, mut p: nt.page.Page, mut out: Vec<u8>) -> Option<nt.proto.EventKind>
     needs { std.sys.Clock, std.tasks.Tasks, nt.text.Shaper, nt.paint.Raster }
@@ -91,7 +110,7 @@ priv fn Cast.draw(mut c: Cast, mut p: nt.page.Page, mut out: Vec<u8>) -> Option<
     let is_sent = (c.made - 1) % c.every == 0
     match c.format {
         .Jpeg => {
-            while c.strips.len() < c.drawn.changed.len() { c.strips.push([]) }
+            while c.strips.len() < c.drawn.changed.len() { c.strips.push(nt.capture.JpegPart.new()) }
             c.strips.truncate(c.drawn.changed.len())
             if nt.paint.raster_changes(p.display, area, nt.capture.STRIP_ROWS, c.drawn, mut c.strips, 1, c.sink, CAST_LIMIT_MS) != .Done {
                 c.drawn = nt.paint.Drawn.nothing()
@@ -99,7 +118,7 @@ priv fn Cast.draw(mut c: Cast, mut p: nt.page.Page, mut out: Vec<u8>) -> Option<
             }
             if !is_sent { return .None }
             c.sink.tables.header(w, h, mut out)
-            for s in c.strips { out.push_bytes(s) }
+            for s in c.strips { out.push_bytes(s.bytes) }
             nt.capture.end_jpeg(mut out)
         }
         .Png | .Webp => {
@@ -113,8 +132,7 @@ priv fn Cast.draw(mut c: Cast, mut p: nt.page.Page, mut out: Vec<u8>) -> Option<
             if !is_sent || !nt.capture.join_png(c.parts, w, h, [], mut out) { return .None }
         }
     }
-    c.frame += 1
-    c.unseen += 1
+    c.count()
     let d = p.options.viewport.dpr.to_f64()
     let scroll = p.scroll_box(nt.dom.ROOT)
     .Some(.Shown {
@@ -124,25 +142,45 @@ priv fn Cast.draw(mut c: Cast, mut p: nt.page.Page, mut out: Vec<u8>) -> Option<
 }
 
 /// Sends a frame if the page changed. When it is too early for one, answers the page time for the next
-/// try. In virtual time it is never too early.
-fn Browser.cast(mut b: Browser, i: u64) -> Option<u64> needs { std.sys.Clock, std.tasks.Tasks, nt.text.Shaper, nt.paint.Raster } {
+/// try. In virtual time it is never too early. `rests` says that the browser has nothing else to do.
+fn Browser.cast(mut b: Browser, i: u64, rests: bool) -> Option<u64> needs { std.sys.Clock, std.tasks.Tasks, nt.text.Shaper, nt.paint.Raster } {
     let page = b.tabs[i].id
     let at: Option<u64> = .None
     for k in 0..b.casts.len() { if b.casts[k].page == page { at = .Some(k) } }
     let k = at?
-    if b.casts[k].unseen >= MAX_UNSEEN { return .None }
+    let held = b.casts[k].ready.is_some()
+    if !held && b.casts[k].unseen >= MAX_UNSEEN { return .None }
     let h = b.tabs[i].host.page
     let (document, looks) = (b.casts[k].document, b.casts[k].looks)
     let same = document == b.tabs[i].document
-    let behind = !same || (h.with({ mut p => is_behind(mut p, looks) }) ?? false)
-    if !behind || nt.script.delays_picture(b.tabs[i].host) { return .None }
+    // While a view transition gets its new state, nothing new is drawn.
+    let behind = (!same || (h.with({ mut p => is_behind(mut p, looks) }) ?? false)) && !nt.script.delays_picture(b.tabs[i].host)
+    if !behind && !held { return .None }
     let now = std.sys.Clock.now()
-    if !b.options.virtual_time && now < b.casts[k].next { return .Some(b.page_time(page) + (b.casts[k].next - now)) }
-    b.casts[k].document = b.tabs[i].document
-    let blob: Vec<u8> = []
-    let shown = h.with({ mut p => b.casts[k].draw(mut p, mut blob) }) ?? .None
-    let .Some(kind) = move shown else { return .None }
-    b.casts[k].next = next_due(b.casts[k].next, now)
+    let early = if b.options.virtual_time { 0u64 } else { b.casts[k].next.saturating_sub(now) }
+    let may_prepare = rests && !held && b.casts[k].cautious == 0 && b.casts[k].every == 1 && b.casts[k].interval <= nt.script.FRAME
+    if early > 0 && !may_prepare { return .Some(b.page_time(page) + early) }
+    if behind {
+        b.casts[k].document = b.tabs[i].document
+        let before = b.casts[k].made
+        // Nobody has seen the one that waits, so the new one takes its number.
+        if held { b.casts[k].uncount() }
+        let blob: Vec<u8> = []
+        let shown = h.with({ mut p => b.casts[k].draw(mut p, mut blob) }) ?? .None
+        if move shown is .Some(kind) {
+            if held { b.casts[k].cautious = CAUTIOUS }
+            b.casts[k].ready = .Some((kind, move blob))
+        } else if held {
+            b.casts[k].count()
+        } else if b.casts[k].made != before {
+            // Drawn, but not one that the driver asked for.
+            b.casts[k].next = next_due(b.casts[k].next, now, b.casts[k].interval)
+        }
+        if early > 0 && b.casts[k].ready.is_some() { return .Some(b.page_time(page) + early) }
+    }
+    let .Some((kind, blob)) = std.mem.replace(mut b.casts[k].ready, .None) else { return .None }
+    b.casts[k].cautious = b.casts[k].cautious.saturating_sub(1)
+    b.casts[k].next = next_due(b.casts[k].next, now, b.casts[k].interval)
     b.outbox.put(nt.proto.Event { page, at: now.to_f64() / 1_000_000_000.0, kind, blob: move blob })
     .None
 }
