@@ -1,0 +1,582 @@
+/// Deleting what is selected. After Blink's core/editing/commands/delete_selection_command.cc.
+namespace nt.edit
+
+@derive(Copy)
+struct Cuts {
+    /// Joins what is left of the first and the last paragraph.
+    merges: bool
+    /// Also takes a link, table or float whose whole content is selected.
+    expands: bool
+    /// Also drops a plain `div` that would only hold an empty line.
+    tidies: bool
+}
+
+const NORMAL: Cuts = Cuts { merges: true, expands: true, tidies: true }
+
+/// A deletion at work.
+struct Cut {
+    how: Cuts
+    from: Place
+    to: Place
+    up_start: Place
+    down_start: Place
+    up_end: Place
+    down_end: Place
+    /// Where the caret goes.
+    ending: Place
+    /// White space before and behind, which may have to stay visible.
+    lead: Place
+    trail: Place
+    start_block: nt.base.NodeId
+    end_block: nt.base.NodeId
+    start_root: nt.base.NodeId
+    end_root: nt.base.NodeId
+    start_row: nt.base.NodeId
+    end_row: nt.base.NodeId
+    /// A `br` has to keep a paragraph open.
+    needs_br: bool
+    prunes_start: bool
+    starts_empty: bool
+    typing: Option<Look>
+    quote_look: Option<Look>
+}
+
+/// Deletes the selection of the command, if it is a range.
+fn Work.delete(mut w: Work, mut p: nt.page.Page, how: Cuts) needs { nt.text.Shaper } fails { Halt } {
+    if !w.is_range() { return }
+    let (from, to) = (w.start(p), w.end(p))
+    w.delete_between(mut p, from, to, how)?
+    stop_if(!w.is_sound(p))?
+}
+
+/// The selection doesn't matter to this one, but it is what is left afterwards.
+fn Work.delete_between(mut w: Work, mut p: nt.page.Page, from: Place, to: Place, how: Cuts) needs { nt.text.Shaper } fails { Halt } {
+    if from.is_none() || from == to || !is_valid(p, from) || !is_valid(p, to) || !is_editable_at(p, from) { return }
+    lay(mut p)
+    let inside = holder(p, downstream(p, to))
+    let root = root_of(p, inside)
+    let stays_open = inside == root || !root.is_none() && has_box(p, root) && is_inline(p, root)
+    let (first, last) = (seen_at(p, from), seen_at(p, to))
+    let ends_at_break = has_break_seen(p, last)
+    let needs_br = !stays_open && starts_paragraph(p, first, .Cross) && ends_paragraph(p, last, .Cross) && !ends_at_break
+    if needs_br {
+        let table = table_after(p, first)
+        if !table.is_none() && is_below(p, to.node, table) { needs_br = false }
+    }
+    let c = begin_cut(p, w, from, to, how)?
+    c.needs_br = needs_br
+    let was_break = has_break_seen(p, prev_seen(p, seen_at(p, c.up_start), .Cross))
+    w.drop_unseen_after(mut p, c.trail)
+    lay(mut p)
+    c.save_look(p)
+    if c.take_br(mut w, mut p) {
+        c.set_typing(mut w, mut p)
+        w.collapse_seen(mut p, c.ending)
+        w.balance_ends(mut p)
+        return
+    }
+    lay(mut p)
+    c.cut_all(mut w, mut p)?
+    fix_space_at(mut w, mut p, c.lead)
+    fix_space_at(mut w, mut p, c.trail)
+    c.join(mut w, mut p)?
+    c.take_rows(mut w, mut p)
+    if !c.needs_br && stays_open {
+        lay(mut p)
+        let seen = seen_at(p, c.ending)
+        c.needs_br = has_break_seen(p, seen) && next_seen(p, seen, .Stop).is_none() && was_break && !ends_at_break
+    }
+    if c.needs_br {
+        if how.tidies { c.unwrap_plain(mut w, mut p)? }
+        if is_valid(p, c.ending) { w.put_br(mut p, c.ending)? }
+    }
+    w.balance_at(mut p, c.ending)
+    c.set_typing(mut w, mut p)
+    w.collapse_seen(mut p, c.ending)
+}
+
+fn Work.collapse_seen(mut w: Work, mut p: nt.page.Page, a: Place) needs { nt.text.Shaper } {
+    lay(mut p)
+    w.select_seen(seen_selection(p, a, a))
+}
+
+priv fn is_special(p: nt.page.Page, n: nt.base.NodeId) -> bool {
+    is_html_element(p, n) && (is_link(p, n) || has_box(p, n) && (display_of(p, n) == .Table || p.styles.box_of(p.styles.of(n)).float != .None))
+}
+
+/// The link, table or float around a place that is its first or last.
+priv fn special_at(p: nt.page.Page, a: Place, first: bool) -> nt.base.NodeId {
+    let root = root_of(p, holder(p, a))
+    let seen = seen_at(p, a)
+    let at = a.node
+    while !at.is_none() && root_of(p, at) == root {
+        if is_special(p, at) {
+            let end = seen_at(p, if first { first_place(p, at) } else { last_place(p, at) })
+            let is_in = is_table(p, at) && (!first || !is_list_item(p, holder(p, seen))) && seen == (if first { next_seen(p, end, .Cross) } else { prev_seen(p, end, .Cross) })
+            if is_in || seen == end { return at }
+        }
+        at = parent_of(p, at)
+    }
+    NONE
+}
+priv fn out_of_special(p: nt.page.Page, a: Place, first: bool) -> (Place, nt.base.NodeId) {
+    let n = special_at(p, a, first)
+    if n.is_none() { return (a, NONE) }
+    let out = if first { ahead_of(p, n) } else { behind(p, n) }
+    if out.node.is_none() || root_of(p, out.node) != root_of(p, a.node) { (a, NONE) } else { (out, n) }
+}
+
+/// Both ends, moved out of what is selected as a whole.
+priv fn widened(p: nt.page.Page, from: Place, to: Place, expands: bool) -> (Place, Place) {
+    let (start, end) = (from, to)
+    if p.is_html(from.node, nt.base.names.HR) { start = before(from.node) } else if p.is_html(to.node, nt.base.names.HR) { end = after(to.node) }
+    if !expands { return (start, end) }
+    let (seen_from, seen_to) = (seen_at(p, from), seen_at(p, to))
+    loop {
+        let (s, first) = out_of_special(p, start, true)
+        let (e, last) = out_of_special(p, end, false)
+        if first.is_none() && last.is_none() { break }
+        if seen_at(p, start) != seen_from || seen_at(p, end) != seen_to { break }
+        if !first.is_none() && last.is_none() && order(p, behind(p, first), end) > -1 { break }
+        if !last.is_none() && first.is_none() && order(p, start, ahead_of(p, last)) > -1 { break }
+        if is_below(p, first, last) { start = s } else if is_below(p, last, first) { end = e } else {
+            start = s
+            end = e
+        }
+    }
+    (start, end)
+}
+
+/// The collapsible space right before a place, where it would no longer show.
+fn space_before(p: nt.page.Page, a: Place, any: bool) -> Place {
+    if a.is_none() || is_br(p, upstream(p, a).node) { return NOWHERE }
+    let prev = letter_place_before(p, a)
+    if prev == a || !is_text(p, prev.node) || flow_of(p, prev.node) != flow_of(p, a.node) || !any && has_box(p, prev.node) && keeps_spaces(p, prev.node) { return NOWHERE }
+    let units = units_of(p, prev.node)
+    let at = holder_offset(p, prev).to_u64()
+    if at >= units.len() || !(is_space_unit(units[at]) || any && units[at] == 0xa0) || !is_editable_at(p, prev) { return NOWHERE }
+    prev
+}
+
+/// PreviousCharacterPosition.
+priv fn letter_place_before(p: nt.page.Page, a: Place) -> Place {
+    let root = root_of(p, a.node)
+    let here = seen_at(p, a)
+    let is_fit = is_candidate(p, a)
+    let at = a
+    loop {
+        let next = step_back(p, at, false)
+        if next == at || next.is_none() { return a }
+        at = next
+        if root_of(p, at.node) != root { return a }
+        if is_fit { if seen_at(p, at) != here { return at } } else if is_candidate(p, at) { return at }
+    }
+}
+
+priv fn space_after(p: nt.page.Page, a: Place) -> Place {
+    let seen = seen_at(p, a)
+    if is_space_unit(unit_after(p, seen)) && !ends_paragraph(p, seen) && !next_seen(p, seen, .Stop).is_none() { a } else { NOWHERE }
+}
+
+priv fn quotes_around(p: nt.page.Page, a: Place) -> u32 {
+    let n: u32 = 0
+    let at = a.node
+    while !at.is_none() {
+        if is_quote(p, at) { n += 1 }
+        at = parent_of(p, at)
+    }
+    n
+}
+
+priv fn begin_cut(p: nt.page.Page, w: Work, from: Place, to: Place, how: Cuts) -> Cut fails { Halt } {
+    let (start, end) = widened(p, from, to, how.expands)
+    stop_if(!is_editable_at(p, start))?
+    if !is_editable_at(p, end) && end.side != .After && order(p, at_end(p, end.node), end) != 0 { end = last_editable_before(p, end, highest_root(p, start)) }
+    let c = Cut {
+        how, from, to, up_start: upstream(p, start), down_start: downstream(p, start), up_end: upstream(p, end), down_end: downstream(p, end)
+        ending: NOWHERE, lead: NOWHERE, trail: NOWHERE, start_block: NONE, end_block: NONE, start_root: root_at(p, start), end_root: root_at(p, end)
+        start_row: around(p, start, .Stop, { n => p.is_html(n, nt.base.names.TR) }), end_row: around(p, end, .Stop, { n => p.is_html(n, nt.base.names.TR) })
+        needs_br: false, prunes_start: false, starts_empty: false, typing: .None, quote_look: .None
+    }
+    let start_cell = around(p, c.up_start, .Cross, { n => is_cell(p, n) })
+    let end_cell = around(p, c.down_end, .Cross, { n => is_cell(p, n) })
+    if !end_cell.is_none() && end_cell != start_cell { c.how.merges = false }
+    let last = seen_at(p, c.down_end)
+    c.ending = if c.how.merges && !ends_paragraph(p, last) { c.down_end } else { c.down_start }
+    if quotes_around(p, start) != quotes_around(p, end) && starts_paragraph(p, last) && starts_paragraph(p, seen_at(p, start)) && w.is_range() {
+        c.how.merges = false
+        c.prunes_start = true
+    }
+    c.lead = space_before(p, c.up_start, false)
+    if is_editable_at(p, c.down_end) { c.trail = space_after(p, c.down_end) }
+    c.start_block = around(p, anchored(p, c.down_start), .Cross, { n => is_block(p, n) })
+    c.end_block = around(p, anchored(p, c.up_end), .Cross, { n => is_block(p, n) })
+    c
+}
+
+/// How the text looked, for what is typed next.
+priv fn Cut.save_look(mut c: Cut, p: nt.page.Page) {
+    let has_tag = false
+    let at = c.from.node
+    while !at.is_none() {
+        if said_by(p, at).is_some() { has_tag = true }
+        if !is_editable(p, at) { break }
+        at = parent_of(p, at)
+    }
+    if c.up_start.node == c.down_end.node && is_text(p, c.up_start.node) && !has_tag || !can_hold_place(p, c.from.node) { return }
+    let l = look_of(p, c.from, .InEffect)
+    l.drop_added_by(p, link_at(p, c.from))
+    at = c.from.node
+    while !at.is_none() {
+        if said_by(p, at) is .Some((prop, word)) { l.keep_tag(prop, word, p.doc.node(at).name) }
+        if !is_editable(p, at) { break }
+        at = parent_of(p, at)
+    }
+    c.typing = .Some(l)
+    if !quote_at(p, c.from).is_none() { c.quote_look = .Some(look_of(p, c.to, .Inherited)) }
+}
+
+/// A `br` alone on its line just goes.
+priv fn Cut.take_br(mut c: Cut, mut w: Work, mut p: nt.page.Page) -> bool needs { nt.text.Shaper } {
+    let (a, b) = (node_after(p, c.up_start), node_after(p, c.down_start))
+    if !is_br(p, a) || !is_br(p, b) { return false }
+    if b == node_after(p, c.up_end) {
+        c.remove(mut w, mut p, b)
+        return true
+    }
+    if !(starts_block(p, seen_at(p, before(a))) && ends_block(p, seen_at(p, after(a)))) {
+        c.starts_empty = true
+        c.ending = c.down_end
+    }
+    false
+}
+
+/// Whether taking a block out would join lines that were apart.
+priv fn Cut.leaves_gap(c: Cut, p: nt.page.Page, n: nt.base.NodeId) -> bool {
+    if n == c.start_block {
+        let prev = prev_seen(p, seen_at(p, at_start(n)), .Cross)
+        if !prev.is_none() && !ends_block(p, prev) { return true }
+    }
+    if n == c.end_block {
+        let next = next_seen(p, seen_at(p, at_end(p, n)), .Cross)
+        if !next.is_none() && !starts_block(p, next) { return true }
+    }
+    false
+}
+
+/// What is partly outside the region: only its content goes. True when that was so.
+priv fn Cut.is_across(c: Cut, mut w: Work, mut p: nt.page.Page, n: nt.base.NodeId) -> bool {
+    if c.start_root == c.end_root || is_below(p, n, c.start_root) && is_below(p, n, c.end_root) || is_editable(p, parent_of(p, n)) { return false }
+    w.take_all_in(mut p, n)
+    true
+}
+
+priv fn open_cell(mut w: Work, mut p: nt.page.Page, n: nt.base.NodeId) needs { nt.text.Shaper } {
+    lay(mut p)
+    if display_of(p, n) != .TableCell || content_height(p, n) > 0.0 { return }
+    let at = n
+    while !at.is_none() && !is_editable(p, at) { at = next_in(p, at, n) }
+    if !at.is_none() { let _ = try w.put_br(mut p, first_place(p, at)) }
+}
+
+/// Borders and paddings above and below.
+priv fn edges_of(p: nt.page.Page, n: nt.base.NodeId) -> f64 {
+    let sum = 0.0
+    for prop in [nt.css.prop.PADDING_TOP, nt.css.prop.PADDING_BOTTOM, nt.css.prop.BORDER_TOP_WIDTH, nt.css.prop.BORDER_BOTTOM_WIDTH] {
+        if computed(p, n, prop) is .Some(.Num { value, .. }) { sum += value }
+    }
+    sum
+}
+
+priv fn content_height(p: nt.page.Page, n: nt.base.NodeId) -> f64 { if has_content(p, n) { 1.0 } else { height_of(p, n) - edges_of(p, n) } }
+
+/// DeleteSelectionCommand::RemoveNode.
+priv fn Cut.remove(mut c: Cut, mut w: Work, mut p: nt.page.Page, n: nt.base.NodeId) needs { nt.text.Shaper } {
+    if n.is_none() || c.is_across(mut w, mut p, n) { return }
+    if is_table_part(p, n) || is_root(p, n) {
+        w.take_all_in(mut p, n)
+        return open_cell(mut w, mut p, n)
+    }
+    lay(mut p)
+    if c.leaves_gap(p, n) { c.needs_br = true }
+    c.ending = without(p, c.ending, n)
+    c.lead = without(p, c.lead, n)
+    c.trail = without(p, c.trail, n)
+    w.take(mut p, n)
+}
+
+priv fn moved_by_cut(a: Place, n: nt.base.NodeId, at: u32, count: u32) -> Place {
+    if a.side != .In || a.node != n || a.at <= at { a } else if a.at > at + count { in_node(n, a.at - count) } else { in_node(n, at) }
+}
+
+priv fn Cut.cut(mut c: Cut, mut w: Work, mut p: nt.page.Page, n: nt.base.NodeId, at: u32, count: u32) {
+    c.ending = moved_by_cut(c.ending, n, at, count)
+    c.lead = moved_by_cut(c.lead, n, at, count)
+    c.trail = moved_by_cut(c.trail, n, at, count)
+    c.down_end = moved_by_cut(c.down_end, n, at, count)
+    w.cut_text(mut p, n, at, count)
+}
+
+/// RemoveCompletelySelectedNodes.
+priv fn Cut.take_whole(mut c: Cut, mut w: Work, mut p: nt.page.Page, from: nt.base.NodeId) needs { nt.text.Shaper } {
+    lay(mut p)
+    let all: Vec<nt.base.NodeId> = []
+    let at = from
+    while !at.is_none() && at != c.down_end.node {
+        if order(p, first_place(p, at), c.down_end) >= 0 { break }
+        if !is_below(p, c.down_end.node, at) {
+            all.push(at)
+            at = next_past(p, at, NONE)
+            continue
+        }
+        let last = last_within(p, at)
+        if c.down_end.node == last && edit_offset(p, c.down_end) >= caret_max(p, last) {
+            all.push(at)
+            break
+        }
+        at = next_in(p, at, NONE)
+    }
+    if all.is_empty() { return }
+    c.lead = without(p, c.lead, all[0])
+    c.trail = without(p, c.trail, all[all.len() - 1])
+    if !c.needs_br { c.needs_br = all.any({ n => c.leaves_gap(p, n) }) }
+    for n in all {
+        if !is_below(p, c.down_end.node, n) { c.down_end = without(p, c.down_end, n) }
+        if c.is_across(mut w, mut p, n) { continue }
+        let whole = is_root(p, n)
+        if is_table_part(p, n) || whole {
+            if whole {
+                let below = next_in(p, n, n)
+                while !below.is_none() {
+                    if is_text(p, below) && length_of(p, below) > 0 { c.cut(mut w, mut p, below, 0, length_of(p, below)) }
+                    below = next_in(p, below, n)
+                }
+            }
+            w.take_all_in(mut p, n)
+            open_cell(mut w, mut p, n)
+            continue
+        }
+        c.ending = without(p, c.ending, n)
+        w.take(mut p, n)
+    }
+}
+
+/// `style` and `link` elements stay, at the end of the region.
+priv fn Cut.save_sheets(c: Cut, mut w: Work, mut p: nt.page.Page) needs { nt.text.Shaper } fails { Halt } {
+    lay(mut p)
+    let s = seen_selection(p, c.from, c.to)
+    if s.is_none() { return }
+    let (start, end) = (anchored(p, s.start), anchored(p, s.end))
+    let at = node_after(p, start)
+    if at.is_none() { at = if is_text(p, start.node) { start.node } else { next_past(p, start.node, NONE) } }
+    let stop = node_after(p, end)
+    if stop.is_none() { stop = next_past(p, end.node, NONE) }
+    while !at.is_none() && at != stop {
+        let next = next_in(p, at, NONE)
+        if is_any(p, at, [nt.base.names.STYLE, nt.base.names.LINK]) {
+            next = next_past(p, at, NONE)
+            let root = root_of(p, at)
+            if !root.is_none() {
+                w.take(mut p, at)
+                w.append(mut p, at, root)?
+            }
+        }
+        at = next
+    }
+}
+
+/// HandleGeneralDelete.
+priv fn Cut.cut_all(mut c: Cut, mut w: Work, mut p: nt.page.Page) needs { nt.text.Shaper } fails { Halt } {
+    if c.up_start.is_none() { return }
+    let offset = edit_offset(p, c.up_start)
+    let start = c.up_start.node
+    c.save_sheets(mut w, mut p)?
+    if start == c.start_block && offset == 0 && takes_children(p, start) && !p.is_html(start, nt.base.names.TABLE) {
+        start = next_in(p, start, NONE)
+        if start.is_none() { return }
+    }
+    lay(mut p)
+    if is_text(p, start) {
+        let max = caret_max(p, start)
+        if offset >= max && length_of(p, start) > max { c.cut(mut w, mut p, start, max, length_of(p, start) - max) }
+    }
+    if offset >= last_offset(p, start) {
+        start = next_past(p, start, NONE)
+        offset = 0
+    }
+    if start.is_none() { return }
+    if start == c.down_end.node {
+        let end = edit_offset(p, c.down_end)
+        if end > offset {
+            if is_text(p, start) { c.cut(mut w, mut p, start, offset, holder_offset(p, c.down_end) - offset) } else {
+                let id = w.keep(mut p, c.down_end)
+                w.take_children(mut p, start, offset, end)
+                c.ending = c.up_start
+                c.down_end = w.kept_at(p, id)
+            }
+            lay(mut p)
+        }
+        if !has_box(p, start) || offset == 0 && is_at_last(p, c.down_end) { c.remove(mut w, mut p, start) }
+        return
+    }
+    let was_below = is_below(p, c.up_start.node, c.down_end.node)
+    let from_first = order(p, c.up_start, at_start(c.down_end.node)) <= 0
+    let node = start
+    if offset > 0 {
+        if is_text(p, start) {
+            c.cut(mut w, mut p, start, offset, length_of(p, start) - offset)
+            node = next_in(p, node, NONE)
+        } else { node = p.doc.child_at(start, offset) }
+    } else if start == c.up_end.node && is_text(p, start) { c.cut(mut w, mut p, start, 0, holder_offset(p, c.up_end)) }
+    c.take_whole(mut w, mut p, node)
+    lay(mut p)
+    let end = c.down_end.node
+    if end == start || is_below(p, c.up_start.node, end) || !is_connected(p, end) || edit_offset(p, c.down_end) < caret_min(p, end) { return }
+    let whole = is_at_last(p, c.down_end) && (!takes_children(p, end) || from_first && (is_below(p, end, c.up_start.node) || order(p, c.down_end, w.focus) <= 0))
+    if whole { return c.remove(mut w, mut p, end) }
+    let count = edit_offset(p, c.down_end)
+    if is_text(p, end) { if count > 0 { c.cut(mut w, mut p, end, 0, count) } }
+    else if !(was_below && !is_connected(p, c.up_start.node)) {
+        w.take_children(mut p, end, 0, count)
+        c.down_end = place_at(p, end, 0)
+    }
+}
+
+/// A space that no longer shows becomes one that does. FixupWhitespace.
+priv fn fix_space_at(mut w: Work, mut p: nt.page.Page, a: Place) needs { nt.text.Shaper } {
+    if a.is_none() || !is_text(p, a.node) { return }
+    lay(mut p)
+    if !is_shown_at(p, a) { w.nbsp_at(mut p, a.node, holder_offset(p, a), 1) }
+}
+
+/// MergeParagraphs.
+priv fn Cut.join(mut c: Cut, mut w: Work, mut p: nt.page.Page) needs { nt.text.Shaper } fails { Halt } {
+    if !c.how.merges {
+        if c.prunes_start {
+            w.prune(mut p, c.start_block, NONE)
+            c.needs_br = false
+        }
+        return
+    }
+    if !is_connected(p, c.down_end.node) || !is_connected(p, c.up_start.node) || order(p, c.up_start, c.down_end) > 0 || c.up_start == c.down_end || anchored(p, c.up_start) == anchored(p, c.down_end) { return }
+    lay(mut p)
+    let origin = seen_at(p, c.down_end)
+    let dest = seen_at(p, c.up_start)
+    let end_block = block_of(p, c.down_end.node)
+    if end_block.is_none() || origin.is_none() || !holds(p, end_block, origin.node) { return c.remove(mut w, mut p, end_block) }
+    let id = w.keep(mut p, origin)
+    let place = holder(p, c.up_start)
+    if dest.is_none() || !is_below(p, dest.node, block_of(p, place)) && (!has_children(p, dest.node) || !has_children(p, place)) || c.starts_empty && dest != origin {
+        w.put_br(mut p, c.up_start)?
+        lay(mut p)
+        dest = seen_at(p, c.up_start)
+        origin = seen_at(p, w.kept_at(p, id))
+    }
+    if dest == origin { return }
+    let (from, to) = (paragraph_start(p, origin, .Stop), paragraph_end(p, origin, .Leap))
+    if dest == to { return }
+    let (first, second) = (around(p, c.up_start, .Stop, { n => is_list_item(p, n) }), around(p, c.down_end, .Stop, { n => is_list_item(p, n) }))
+    if !first.is_none() && !second.is_none() {
+        let (a, b) = (parent_of(p, first), parent_of(p, second))
+        if a != b && can_join_lists(p, a, b) {
+            w.merge(mut p, a, b)?
+            c.ending = dest
+            return
+        }
+    }
+    if !c.starts_empty && starts_paragraph(p, dest) && is_br(p, downstream(p, dest).node) && caret_x(mut p, origin) > caret_x(mut p, dest) {
+        w.take_and_prune(mut p, downstream(p, dest).node, NONE)
+        c.ending = w.kept_at(p, id)
+        return
+    }
+    if stands_alone(p, origin.node) && !starts_paragraph(p, dest) {
+        c.ending = c.up_start
+        return
+    }
+    let needs_br = c.needs_br
+    w.move_paragraphs(mut p, from, to, dest, false, from != to, NONE)?
+    c.needs_br = needs_br
+    c.ending = w.seen(mut p).start
+}
+
+/// Where a caret stands from the left.
+fn caret_x(mut p: nt.page.Page, a: Place) -> f64 needs { nt.text.Shaper } {
+    let all: Vec<nt.page.CssRect> = []
+    let n = a.node
+    if is_text(p, n) {
+        let units = units_of(p, n)
+        let at = holder_offset(p, a)
+        let behind = at > 0 && !shows_unit(p, n, units, at)
+        p.range_boxes(nt.dom.Point { node: n, offset: if behind { at - 1 } else { at } }, nt.dom.Point { node: n, offset: if behind { at } else { at + 1 } }, mut all)
+        if !all.is_empty() { return if behind { all[0].x + all[0].w } else { all[0].x } }
+    }
+    let inner = if a.side == .In && !is_text(p, n) { p.doc.child_at(n, a.at) } else { n }
+    if p.border_box(if inner.is_none() { n } else { inner }) is .Some(r) { r.x } else { 0.0 }
+}
+
+priv fn is_empty_row(p: nt.page.Page, row: nt.base.NodeId) -> bool {
+    if !p.is_html(row, nt.base.names.TR) { return false }
+    let at = first_of(p, row)
+    while !at.is_none() {
+        if is_cell(p, at) && seen_at(p, at_start(at)) != seen_at(p, at_end(p, at)) { return false }
+        at = next_of(p, at)
+    }
+    true
+}
+
+/// RemovePreviouslySelectedEmptyTableRows.
+priv fn Cut.take_rows(mut c: Cut, mut w: Work, mut p: nt.page.Page) needs { nt.text.Shaper } {
+    if c.start_row == c.end_row { return }
+    let (from, to) = (c.start_row, c.end_row)
+    if is_connected(p, to) {
+        let row = prev_of(p, to)
+        while !row.is_none() && row != from {
+            let next = prev_of(p, row)
+            lay(mut p)
+            if is_empty_row(p, row) { w.take(mut p, row) }
+            row = next
+        }
+    }
+    if is_connected(p, from) {
+        let row = next_of(p, from)
+        while !row.is_none() && row != to {
+            let next = next_of(p, row)
+            lay(mut p)
+            if is_empty_row(p, row) { w.take(mut p, row) }
+            row = next
+        }
+    }
+    lay(mut p)
+    if is_connected(p, to) && is_empty_row(p, to) && !is_below(p, c.ending.node, to) { w.take(mut p, to) }
+}
+
+/// CalculateTypingStyleAfterDelete.
+priv fn Cut.set_typing(mut c: Cut, mut w: Work, mut p: nt.page.Page) needs { nt.text.Shaper } {
+    let .Some(l) = c.typing.clone() else {
+        w.typing = .None
+        return
+    }
+    if c.quote_look is .Some(q) && quote_at(p, c.ending, .Cross).is_none() { l = q.clone() }
+    lay(mut p)
+    if !c.ending.is_none() && is_connected(p, c.ending.node) { l.fit_to(p, c.ending, false) }
+    w.typing = if l.is_empty() { .None } else { .Some(l) }
+}
+
+/// RemoveRedundantBlocks.
+priv fn Cut.unwrap_plain(mut c: Cut, mut w: Work, mut p: nt.page.Page) needs { nt.text.Shaper } fails { Halt } {
+    let at = holder(p, c.ending)
+    if at.is_none() { return }
+    let root = root_of(p, at)
+    while at != root && !at.is_none() {
+        let up = parent_of(p, at)
+        if p.is_html(at, nt.base.names.DIV) && p.doc.attrs(at).is_empty() && (up.is_none() || first_of(p, up) == last_of(p, up)) {
+            if at == c.ending.node {
+                let offset = if c.ending.side == .In { c.ending.at } else { 0 }
+                c.ending = without(p, c.ending, at)
+                if offset != 0 { c.ending = in_node(holder(p, c.ending), offset) }
+            }
+            w.unwrap(mut p, at)?
+            at = c.ending.node
+        } else { at = up }
+    }
+}

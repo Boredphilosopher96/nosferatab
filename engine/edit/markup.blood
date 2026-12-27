@@ -1,0 +1,532 @@
+/// Part of a document as markup, with the look that it has where it is, and back.
+/// After Blink's core/editing/serializers.
+namespace nt.edit
+
+/// How a part is written.
+struct Shape {
+    /// For the clipboard: everything says how it looks, and paragraph ends at the edges are marked.
+    notes: bool
+    /// Blocks around the part become inline, for text that moves into another paragraph.
+    inlines: bool
+    /// Elements such as `b` around the part come along up to this one, or up to the block around it if none.
+    within: nt.base.NodeId
+}
+
+/// A paragraph end at the edge of what was copied.
+const LINE_MARK: str = "Apple-interchange-newline"
+
+struct Writer {
+    /// Start tags in front of `out`, the last one first.
+    front: Vec<str>
+    out: str
+    from: nt.dom.Point
+    to: nt.dom.Point
+    how: Shape
+    /// Nodes with the same parent as this one get `wrap`, the look of what is around.
+    top: nt.base.NodeId
+    wrap: Option<Look>
+}
+
+priv fn is_foreign(p: nt.page.Page, n: nt.base.NodeId) -> bool {
+    let at = n
+    while !at.is_none() {
+        if is_element(p, at) && p.doc.node(at).ns != .Html { return true }
+        at = p.doc.flat_parent(at)
+    }
+    false
+}
+
+/// The first node of a region that starts at a place, and the first behind one that ends there.
+fn first_in(p: nt.page.Page, a: nt.dom.Point) -> nt.base.NodeId {
+    if is_text(p, a.node) { return a.node }
+    let child = p.doc.child_at(a.node, a.offset)
+    if !child.is_none() { child } else if a.offset == 0 { a.node } else { next_past(p, a.node, NONE) }
+}
+fn past_last(p: nt.page.Page, a: nt.dom.Point) -> nt.base.NodeId {
+    let child = if is_text(p, a.node) { NONE } else { p.doc.child_at(a.node, a.offset) }
+    if child.is_none() { next_past(p, a.node, NONE) } else { child }
+}
+
+priv fn is_plain_tag(p: nt.page.Page, n: nt.base.NodeId) -> bool { is_any(p, n, [nt.base.names.U, nt.base.names.S, nt.base.names.STRIKE, nt.base.names.I, nt.base.names.EM, nt.base.names.B, nt.base.names.STRONG]) }
+priv fn is_part(p: nt.page.Page, n: nt.base.NodeId) -> bool {
+    is_any(p, n, [nt.base.names.TD, nt.base.names.TH, nt.base.names.CAPTION, nt.base.names.COL, nt.base.names.COLGROUP, nt.base.names.TBODY, nt.base.names.THEAD, nt.base.names.TFOOT, nt.base.names.TR])
+}
+priv fn has_only_br(p: nt.page.Page, n: nt.base.NodeId) -> bool { is_br(p, first_of(p, n)) && first_of(p, n) == last_of(p, n) }
+priv fn next_named(p: nt.page.Page, n: nt.base.NodeId, all: [nt.base.Atom]) -> nt.base.NodeId {
+    let at = parent_of(p, n)
+    while !at.is_none() && !is_any(p, at, all) { at = parent_of(p, at) }
+    at
+}
+
+/// Whether a selection of all that is in a node is the same as the one between two places.
+priv fn is_whole(p: nt.page.Page, n: nt.base.NodeId, from: Place, to: Place) -> bool {
+    let (a, b) = (seen_selection(p, at_start(n), at_end(p, n)), seen_selection(p, from, to))
+    a.start == b.start && a.end == b.end
+}
+
+/// The element around the part that has to come along. HighestAncestorToWrapMarkup.
+priv fn wrapper_of(p: nt.page.Page, from: nt.dom.Point, to: nt.dom.Point, how: Shape) -> nt.base.NodeId {
+    let common = p.doc.common_ancestor(from.node, to.node)
+    let found = NONE
+    if how.notes {
+        let block = block_of(p, common)
+        if is_any(p, block, [nt.base.names.TBODY, nt.base.names.TR]) { found = next_named(p, block, [nt.base.names.TABLE]) }
+        else if is_any(p, block, [nt.base.names.OL, nt.base.names.PRE, nt.base.names.TABLE, nt.base.names.UL, nt.base.names.LISTING, nt.base.names.XMP, nt.base.names.H1, nt.base.names.H2, nt.base.names.H3, nt.base.names.H4, nt.base.names.H5]) { found = block }
+        let first = first_place(p, first_in(p, from))
+        let item = around(p, first, .Stop, { n => is_list_item(p, n) })
+        if !item.is_none() && is_whole(p, item, at_point(from), at_point(to)) { found = next_named(p, item, [nt.base.names.UL, nt.base.names.OL, nt.base.names.DL]) }
+        let quote = far_around(p, first, .Cross, NONE, { n => is_quote(p, n) })
+        if !quote.is_none() { found = quote }
+    }
+    let from_here = if found.is_none() { common } else { found }
+    if has_box(p, from_here) {
+        let within = if how.within.is_none() { block_of(p, from_here) } else { how.within }
+        let plain = far_around(p, at_start(from_here), .Cross, within, { n => is_plain_tag(p, n) })
+        if !plain.is_none() { found = plain }
+    }
+    if found.is_none() && is_tab_span_text(p, common) { found = parent_of(p, common) }
+    if found.is_none() && is_tab_span(p, common) { found = common }
+    let link = named_at(p, at_start(if found.is_none() { common } else { found }), [nt.base.names.A])
+    if link.is_none() { found } else { link }
+}
+
+/// CreateWrappingStyleForSerialization, and the same for the clipboard.
+priv fn wrap_for(mut p: nt.page.Page, n: nt.base.NodeId, notes: bool) -> Option<Look> needs { nt.text.Shaper } {
+    if n.is_none() || !is_element(p, parent_of(p, n)) { return .None }
+    let around_it = parent_of(p, n)
+    if notes {
+        let l = look_at(p, around_it, .InEffect)
+        l.drop_added_by(p, quote_at(p, first_place(p, around_it), .Cross))
+        l.settle_lines()
+        return .Some(l)
+    }
+    let l = Look.new()
+    let at = around_it
+    while is_element(p, at) {
+        if !is_quote(p, at) { l.merge_all_of(mut p, at, false, false) }
+        at = parent_of(p, at)
+    }
+    .Some(l)
+}
+
+priv fn Writer.is_top(w: Writer, p: nt.page.Page, n: nt.base.NodeId) -> bool { !w.top.is_none() && w.wrap.is_some() && parent_of(p, w.top) == parent_of(p, n) && !(is_text(p, n) && is_foreign(p, n)) }
+
+/// CreateInlineStyle.
+priv fn Writer.style_for(w: Writer, mut p: nt.page.Page, n: nt.base.NodeId) -> Look needs { nt.text.Shaper } {
+    let l = Look.new()
+    if w.is_top(p, n) { if w.wrap is .Some(wrap) {
+        l = wrap.duplicate()
+        let ruled = rule_style(mut p, n, false, true)
+        drop_all(mut l.all, ruled)
+        l.drop_touched_by(p, n)
+    } }
+    for d in own_style(mut p, n) { let _ = nt.style.put_property(mut l.all, d.clone()) }
+    if w.how.notes && is_html_element(p, n) { l.merge_rules(mut p, n) }
+    l
+}
+
+priv fn force_inline(mut p: nt.page.Page, mut l: Look) {
+    drop(mut l.all, nt.css.prop.DISPLAY)
+    let v = Look.of(mut p, nt.css.prop.DISPLAY, "inline")
+    for d in v.all { l.all.push(nt.style.Property { prop: d.prop, important: true, own_name: d.own_name, value: d.value.clone() }) }
+}
+
+/// Addresses in what is copied are whole ones.
+priv fn Writer.full_urls(w: Writer, p: nt.page.Page, n: nt.base.NodeId) -> Vec<(nt.base.Atom, str)> {
+    let out: Vec<(nt.base.Atom, str)> = []
+    if !w.how.notes { return out }
+    for name in [nt.base.names.HREF, nt.base.names.SRC, nt.base.names.ACTION, nt.base.names.CITE] {
+        let .Some(text) = p.doc.attr(n, name) else { continue }
+        if text.is_empty() { continue }
+        if nt.net.Url.parse(text, .Some(p.base_url.clone())) is .Some(u) { out.push((name, u.href())) }
+    }
+    out
+}
+
+priv fn Writer.start_tag(w: Writer, mut p: nt.page.Page, n: nt.base.NodeId, style: Option<Look>) -> str {
+    let values = w.full_urls(p, n)
+    if style is .Some(l) { values.push((nt.base.names.STYLE, l.text(p))) } else { p.sync_style(n) }
+    let out = ""
+    let _ = nt.html.start_tag(p.doc, p.names, n, values, mut out)
+    out
+}
+
+/// The text that shows, without what white space collapses to.
+priv fn shown_part(p: nt.page.Page, n: nt.base.NodeId, from: u32, to: u32) -> str {
+    let units = units_of(p, n)
+    if keeps_spaces(p, n) { return std.utf16.utf16_to_utf8_lossy(units[from.to_u64()..to.to_u64()]) }
+    let out: Vec<u16> = []
+    for i in from..to { if shows_unit(p, n, units, i) { out.push(if is_space_unit(units[i.to_u64()]) && !(units[i.to_u64()] == 0x0a && keeps_breaks(p, n)) { 0x20 } else { units[i.to_u64()] }) } }
+    std.utf16.utf16_to_utf8_lossy(out)
+}
+
+/// Spaces that would collapse elsewhere become ones that stay. ConvertHtmlTextToInterchangeFormat.
+priv fn lasting_spaces(text: view str, is_first: bool, is_last: bool) -> str {
+    let stays = "<span>\u{a0}</span>"
+    let out = ""
+    let i: u64 = 0
+    while i < text.len() {
+        if !is_space_byte(text.byte(i)) {
+            let start = i
+            while i < text.len() && !is_space_byte(text.byte(i)) { i += 1 }
+            out.push(text[start..i])
+            continue
+        }
+        let end = i
+        while end < text.len() && is_space_byte(text.byte(end)) { end += 1 }
+        let count = end - i
+        while count > 0 {
+            let some = if count % 3 == 0 { 3 } else { count % 3 }
+            if some == 3 { out.push("${stays} ${stays}") }
+            else if some == 1 { out.push(if i == 0 && is_first || i + 1 == text.len() && is_last { stays } else { " " }) }
+            else if i != 0 && i + 2 == text.len() { out.push("${stays}${stays}") }
+            else { out.push("${stays} ") }
+            count -= some
+        }
+        i = end
+    }
+    out
+}
+
+priv fn Writer.put_text(mut w: Writer, mut p: nt.page.Page, n: nt.base.NodeId) {
+    let wrap = Option.None<Look>
+    if w.is_top(p, n) && !p.is_html(parent_of(p, n), nt.base.names.TEXTAREA) { if w.wrap is .Some(l) {
+        let own = l.duplicate()
+        force_inline(mut p, mut own)
+        put_word(mut own.all, nt.css.prop.FLOAT, nt.css.kw.NONE)
+        wrap = .Some(own)
+    } }
+    if wrap is .Some(l) { w.out.push("<span style=\"${nt.html.escaped(l.text(p), true)}\">") }
+    let from = if w.from.node == n { w.from.offset } else { 0 }
+    let to = if w.to.node == n { w.to.offset } else { length_of(p, n) }
+    if from < to {
+        if !w.how.notes || is_foreign(p, n) || !named_at(p, at_start(n), [nt.base.names.SELECT]).is_none() {
+            let text = p.doc.text(n)
+            w.out.push(nt.html.escaped(text[nt.page.byte_of_unit(text, from).to_u64()..nt.page.byte_of_unit(text, to).to_u64()], false))
+        } else {
+            let text = nt.html.escaped(shown_part(p, n, from, to), false)
+            w.out.push(if keeps_breaks(p, n) { text } else { lasting_spaces(text, w.from.node == n, w.to.node == n) })
+        }
+    }
+    if wrap.is_some() { w.out.push("</span>") }
+}
+
+priv fn Writer.open(mut w: Writer, mut p: nt.page.Page, n: nt.base.NodeId) needs { nt.text.Shaper } {
+    match p.doc.kind(n) {
+        .Text => w.put_text(mut p, n)
+        .Element => {
+            let style = if w.how.notes && is_html_element(p, n) || w.is_top(p, n) { Option.Some(w.style_for(mut p, n)) } else { Option.None<Look> }
+            w.out.push(w.start_tag(mut p, n, style))
+        }
+        .Comment => w.out.push("<!--${p.doc.text(n)}-->")
+        _ => {}
+    }
+}
+priv fn Writer.close(mut w: Writer, p: nt.page.Page, n: nt.base.NodeId) { if is_element(p, n) { nt.html.end_tag(p.doc, p.names, n, mut w.out) } }
+
+priv fn Writer.inline_style(w: Writer, mut p: nt.page.Page, n: nt.base.NodeId) -> Look needs { nt.text.Shaper } {
+    let l = w.style_for(mut p, n)
+    if w.how.inlines && is_block(p, n) { force_inline(mut p, mut l) }
+    l
+}
+
+/// Puts an element that is around everything so far around it. WrapWithNode.
+priv fn Writer.put_around(mut w: Writer, mut p: nt.page.Page, n: nt.base.NodeId, move style: Look) {
+    if !is_element(p, n) { return }
+    let needs = is_html_element(p, n) && (w.how.notes || w.how.inlines && is_block(p, n))
+    let tag = w.start_tag(mut p, n, if w.is_top(p, n) || needs { Option.Some(style) } else { Option.None<Look> })
+    w.front.push(tag)
+    w.close(p, n)
+}
+
+priv fn has_shown_until(p: nt.page.Page, n: nt.base.NodeId, stop: nt.base.NodeId) -> bool {
+    if stop.is_none() || !is_below(p, stop, n) { return true }
+    let at = next_in(p, n, NONE)
+    while !at.is_none() && at != stop {
+        if has_box(p, at) && !is_below(p, stop, at) { return true }
+        at = next_in(p, at, NONE)
+    }
+    false
+}
+
+priv fn has_selectable(p: nt.page.Page, n: nt.base.NodeId) -> bool {
+    let at = n
+    while !at.is_none() {
+        if has_box(p, at) && is_selectable(p, at) { return true }
+        at = next_in(p, at, n)
+    }
+    false
+}
+
+/// Goes through a region, and writes it unless `is_dry`. Answers the last node that was closed. Traverse.
+priv fn Writer.walk(mut w: Writer, mut p: nt.page.Page, start: nt.base.NodeId, stop: nt.base.NodeId, is_dry: bool) -> nt.base.NodeId needs { nt.text.Shaper } {
+    let open: Vec<nt.base.NodeId> = []
+    let last = NONE
+    let n = start
+    while !n.is_none() && n != stop {
+        let here = n
+        let next = next_in(p, here, NONE)
+        n = next
+        if is_block(p, here) && takes_children(p, here) && next == stop && !has_only_br(p, here) && !is_part(p, here) { continue }
+        if is_part(p, here) && !has_shown_until(p, here, stop) {
+            n = stop
+            continue
+        }
+        let skips = w.how.notes && has_box(p, here) && !has_selectable(p, here)
+        let is_odd = display_of(p, here) == .Contents || !named_at(p, first_place(p, here), [nt.base.names.SELECT]).is_none()
+        if (has_box(p, here) || is_odd) && !skips {
+            if !is_dry { w.open(mut p, here) }
+            if has_children(p, here) {
+                if next == stop && has_only_br(p, here) {
+                    if !is_dry {
+                        w.open(mut p, next)
+                        w.close(p, next)
+                        w.close(p, here)
+                    }
+                    last = next
+                } else { open.push(here) }
+                continue
+            } else {
+                if !is_dry { w.close(p, here) }
+                last = here
+            }
+        } else {
+            next = next_past(p, here, NONE)
+            if is_below(p, stop, here) { next = stop }
+            n = next
+        }
+        if !next_of(p, here).is_none() && next != stop { continue }
+        while !open.is_empty() {
+            let around = open[open.len() - 1]
+            if !next.is_none() && next != stop && is_below(p, next, around) { break }
+            if !is_dry { w.close(p, around) }
+            last = around
+            let _ = try open.pop()
+        }
+        let up = if next.is_none() { NONE } else { parent_of(p, next) }
+        if next == stop || here == up { continue }
+        let at = parent_of(p, if is_below(p, here, last) { last } else { here })
+        while !at.is_none() && at != up {
+            if has_box(p, at) {
+                if !is_dry {
+                    let style = w.inline_style(mut p, at)
+                    w.put_around(mut p, at, style)
+                }
+                last = at
+            }
+            at = parent_of(p, at)
+        }
+    }
+    while !open.is_empty() {
+        let around = open[open.len() - 1]
+        if !is_dry { w.close(p, around) }
+        last = around
+        let _ = try open.pop()
+    }
+    last
+}
+
+priv fn ends_line(p: nt.page.Page, a: Place) -> bool {
+    let next = next_seen(p, a, .Cross)
+    let (up, down) = (upstream(p, next).node, downstream(p, a).node)
+    ends_paragraph(p, a) && starts_paragraph(p, next) && !(is_br(p, up) && up == down)
+}
+
+/// The part between two places. Styles and layout must be up to date.
+fn markup(mut p: nt.page.Page, from: Place, to: Place, how: Shape) -> str needs { nt.text.Shaper } {
+    if from.is_none() || to.is_none() { return "" }
+    let (a, b) = (point_of(p, from), point_of(p, to))
+    if a == b { return "" }
+    let wrapper = wrapper_of(p, a, b, how)
+    let w = Writer { front: [], out: "", from: a, to: b, how: how.clone(), top: wrapper, wrap: .None }
+    let stop = past_last(p, b)
+    let first = first_in(p, a)
+    let (seen_from, seen_to) = (seen_at(p, from), seen_at(p, to))
+    let mark = "<br class=\"${LINE_MARK}\">"
+    if how.notes && !is_foreign(p, seen_from.node) && ends_line(p, seen_from) {
+        w.out.push(mark)
+        if seen_from == prev_seen(p, seen_to, .Cross) { return w.out.clone() }
+        first = next_seen(p, seen_from, .Cross).node
+        if first.is_none() || !stop.is_none() && order(p, before(first), before(stop)) >= 0 { return w.out.clone() }
+    }
+    let adds_parent = false
+    if w.top.is_none() {
+        w.top = w.walk(mut p, first, stop, true)
+        let up = if w.top.is_none() { NONE } else { parent_of(p, w.top) }
+        let table = if is_part(p, w.top) { next_named(p, w.top, [nt.base.names.TABLE]) } else { NONE }
+        let list = if is_entry(p, w.top) { next_named(p, w.top, [nt.base.names.UL, nt.base.names.OL, nt.base.names.DL]) } else { NONE }
+        let new = if is_text(p, w.top) && is_plain_tag(p, up) { up } else if !table.is_none() { table } else { list }
+        if !new.is_none() {
+            w.top = new
+            adds_parent = true
+        }
+    }
+    w.wrap = wrap_for(mut p, w.top, how.notes)
+    let last = w.walk(mut p, first, stop, false)
+    if !wrapper.is_none() && !last.is_none() {
+        let body = named_at(p, at_start(p.doc.common_ancestor(a.node, b.node)), [nt.base.names.BODY])
+        let whole = if !body.is_none() && is_whole(p, body, from, to) { body } else { NONE }
+        let at = parent_of(p, last)
+        while !at.is_none() && is_below(p, last, wrapper) {
+            if at == whole && !how.inlines { w.put_body(mut p, at) } else {
+                let style = w.inline_style(mut p, at)
+                drop(mut style.all, nt.css.prop.FLOAT)
+                w.put_around(mut p, at, style)
+            }
+            if at == wrapper { break }
+            at = parent_of(p, at)
+        }
+    } else if adds_parent && !w.top.is_none() {
+        let style = w.inline_style(mut p, w.top)
+        let top = w.top
+        w.put_around(mut p, top, style)
+    }
+    if !is_br(p, last) && how.notes && !is_foreign(p, seen_to.node) && !is_foreign(p, last) && ends_line(p, prev_seen(p, seen_to, .Cross)) { w.out.push(mark) }
+    let all = ""
+    for i in 0..w.front.len() { all.push(w.front[w.front.len() - 1 - i]) }
+    all.push(w.out)
+    all
+}
+
+/// The selected part as the clipboard gets it.
+pub fn copied_markup(mut p: nt.page.Page, from: nt.dom.Point, to: nt.dom.Point) -> str needs { nt.text.Shaper } {
+    lay(mut p)
+    markup(mut p, at_point(from), at_point(to), Shape { notes: true, inlines: false, within: NONE })
+}
+
+/// The whole body goes as a `div` with its look.
+priv fn Writer.put_body(mut w: Writer, mut p: nt.page.Page, body: nt.base.NodeId) needs { nt.text.Shaper } {
+    let l = Look.new()
+    l.all = own_style(mut p, body)
+    l.merge_rules(mut p, body)
+    if held(l.all, nt.css.prop.BACKGROUND_IMAGE).is_none() { if p.doc.attr(body, nt.base.names.BACKGROUND) is .Some(url) { l.set(mut p, nt.css.prop.BACKGROUND_IMAGE, "url('${url}')") } }
+    if lines_in(held(l.all, LINES)) != 0 { put_word(mut l.all, LINES, nt.css.kw.NONE) }
+    if l.all.is_empty() { return }
+    w.front.push("<div style=\"${nt.html.escaped(l.text(p), true)}\">")
+    w.out.push("</div>")
+}
+
+fn body_of(p: nt.page.Page) -> nt.base.NodeId {
+    let n = p.root_element()
+    if n.is_none() { return n }
+    n = first_of(p, n)
+    while !n.is_none() && !p.is_html(n, nt.base.names.BODY) { n = next_of(p, n) }
+    n
+}
+
+/// Markup as nodes in a fragment, without what could run or change the page.
+fn parsed(mut p: nt.page.Page, html: view str) -> nt.base.NodeId fails { Halt } {
+    let body = body_of(p)
+    let sink = nt.html.Sink { doc: move p.doc, names: move p.names, ledger: move p.ledger }
+    let made = try nt.html.parse_fragment(mut sink, if body.is_none() { nt.dom.ROOT } else { body }, html, true)
+    let nt.html.Sink { doc, names, ledger } = move sink
+    p.doc = move doc
+    p.names = move names
+    p.ledger = move ledger
+    let root = found(made.ok())?
+    make_safe(mut p, root)
+    root
+}
+
+/// Takes out scripts, and attributes that run some.
+pub fn make_safe(mut p: nt.page.Page, root: nt.base.NodeId) {
+    let at = p.doc.next_in(root, root)
+    while !at.is_none() {
+        let next = p.doc.next_in(at, root)
+        if is_any(p, at, [nt.base.names.SCRIPT, nt.base.names.META, nt.base.names.BASE, nt.base.names.LINK]) {
+            next = p.doc.next_after(at, root)
+            p.doc.detach(at)
+        } else if is_element(p, at) {
+            let bad: Vec<nt.base.Atom> = []
+            for a in p.doc.attrs(at) {
+                let name = p.names.text(a.name)
+                let runs = std.text.ascii_lower_str(p.doc.value(a).trim_start()).starts_with("javascript:") && (a.name == nt.base.names.HREF || a.name == nt.base.names.SRC || a.name == nt.base.names.ACTION || a.name == nt.base.names.FORMACTION)
+                if name.starts_with("on") || runs { bad.push(a.name) }
+            }
+            for a in bad { p.doc.remove_attr(at, a) }
+        }
+        at = next
+    }
+}
+
+// Text as nodes
+
+priv fn tab_span(mut p: nt.page.Page, count: u64) -> nt.base.NodeId fails { Halt } {
+    let span = new_element(mut p, nt.base.names.SPAN)?
+    p.doc.set_attr(mut p.names, span, nt.base.names.STYLE, "white-space:pre")
+    let tabs = ""
+    for _ in 0..count { tabs.push("\t") }
+    let text = new_text(mut p, tabs)?
+    let _ = try p.doc.append(span, text)
+    span
+}
+
+/// One line. FillContainerFromString.
+priv fn fill(mut p: nt.page.Page, into: nt.base.NodeId, line: view str) fails { Halt } {
+    if line.is_empty() {
+        let br = new_br(mut p)?
+        let _ = try p.doc.append(into, br)
+        return
+    }
+    let tabs: u64 = 0
+    let first = true
+    let whole = line.to_owned()
+    let all: Vec<str> = []
+    for x in whole.split("\t") { all.push(x.clone()) }
+    for i in 0..all.len() {
+        if !all[i].is_empty() {
+            if tabs > 0 {
+                let span = tab_span(mut p, tabs)?
+                let _ = try p.doc.append(into, span)
+                tabs = 0
+            }
+            let units = std.utf16.utf8_to_utf16(all[i])
+            let text = new_text(mut p, std.utf16.utf16_to_utf8_lossy(balanced(units, first, i + 1 == all.len())))?
+            let _ = try p.doc.append(into, text)
+        }
+        if i + 1 != all.len() { tabs += 1 } else if tabs > 0 {
+            let span = tab_span(mut p, tabs)?
+            let _ = try p.doc.append(into, span)
+        }
+        first = false
+    }
+}
+
+/// Plain text as nodes that fit a place. CreateFragmentFromText.
+pub fn text_nodes(mut p: nt.page.Page, w: Work, a: Place, given: view str) -> nt.base.NodeId needs { nt.text.Shaper } fails { Halt } {
+    lay(mut p)
+    let made = found((try p.doc.create_plain(.Fragment, nt.base.Atom.none())).ok())?
+    if given.is_empty() { return made }
+    let text = nt.dom.one_kind_of_newline(given)
+    let here = first_in(p, point_of(p, a))
+    let whole = keeps_breaks(p, if has_box(p, here) { here } else { a.node })
+    if whole || !is_rich_at(p, a) {
+        let n = new_text(mut p, text)?
+        let _ = try p.doc.append(made, n)
+        if text.ends_with("\n") { put_mark(mut p, made)? }
+        return made
+    }
+    if !text.contains("\n") {
+        fill(mut p, made, text)?
+        return made
+    }
+    let block = block_of(p, here)
+    let as_block = !block.is_none() && !is_any(p, block, [nt.base.names.BODY, nt.base.names.HTML, nt.base.names.TD, nt.base.names.TH]) && block != root_at(p, a)
+    let lines: Vec<str> = [x.clone() for x in text.split("\n")]
+    for i in 0..lines.len() {
+        if lines[i].is_empty() && i + 1 == lines.len() {
+            put_mark(mut p, made)?
+            continue
+        }
+        let el = if as_block { copy_of(mut p, block, false)? } else { w.new_paragraph(mut p)? }
+        fill(mut p, el, lines[i])?
+        let _ = try p.doc.append(made, el)
+    }
+    made
+}
+
+priv fn put_mark(mut p: nt.page.Page, into: nt.base.NodeId) fails { Halt } {
+    let br = new_br(mut p)?
+    p.doc.set_attr(mut p.names, br, nt.base.names.CLASS, LINE_MARK.clone())
+    let _ = try p.doc.append(into, br)
+}
