@@ -855,6 +855,13 @@ bool call_host(World *w, const Method *m, uint32_t op, Local<Value> self, v8::Re
   rt->frame = &f;
   if (!rt->host(&call, args, argc, text.data(), text.size())) stop_broken(w);
   rt->loan = f.loan;
+  if (before.owner && before.owner == f.loan.owner) rt->loan.active = before.active;
+  if (op == NT_V8_ACTIVE_ELEMENT && sure && f.answered && call.self.kind == NT_V8_NODE && call.self.at == kDocument) {
+    Local<Value> v = rv->Get();
+    uint32_t of;
+    if (v->IsNull()) rt->loan.active = 0;
+    else if (v->IsObject() && near(v.As<v8::Object>(), &of)) rt->loan.active = of & ((1u << kIdBits) - 1);
+  }
   if (before.list && before.owner == f.loan.owner && !f.loan.list) {
     rt->loan.list = before.list;
     rt->loan.step = before.step;
@@ -1724,6 +1731,9 @@ void size_got(const v8::FunctionCallbackInfo<Value> &info) {
   if (!done) return stop_broken(w);
   if (done != NT_V8_STYLE_DONE) member_called(info);
 }
+void visible_asked(const v8::FunctionCallbackInfo<Value> &info) {
+  if (info.Length() && !info[0]->IsUndefined()) member_called(info); else size_got(info);
+}
 // `style` of a node, which is always the same object.
 Local<v8::Object> style_of(v8::Isolate *iso, Local<v8::Object> node) {
   Local<Value> own = node->GetInternalField(kOwn).As<Value>();
@@ -1836,6 +1846,14 @@ bool tree_answer(const v8::FunctionCallbackInfo<Value> &info, uint32_t op) {
       uint32_t root = t.elements[n->data].shadow;
       return answer_node(*t.owner, root && t.nodes[root].flags & kClosed ? 0 : root, info);
     }
+    case NT_V8_ASSIGNED_SLOT: {
+      const nt_v8_tree_node &up = t.nodes[n->parent];
+      if (n->parent && up.kind == kElementKind && t.elements[up.data].shadow) return false;
+      info.GetReturnValue().SetNull();
+      return true;
+    }
+    case NT_V8_ACTIVE_ELEMENT:
+      return n == &t.nodes[kDocument] && t.active != Loan::kNotAsked && answer_node(*t.owner, t.active, info);
     case NT_V8_HEAD: {
       if (n != &t.nodes[kDocument]) return false;
       uint32_t at = n->first;
@@ -1904,11 +1922,14 @@ v8::FunctionCallback callback_of(const Method &m) {
   if (uint32_t side = m.op & ~0x40000000u; side >= NT_V8_RECT_X && side <= NT_V8_RECT_BOTTOM) return m.kind == NT_V8_SETTER ? side_set : side_got;
   if (m.op == NT_V8_STYLE_GET && m.kind == NT_V8_METHOD) return style_asked;
   if (m.op == NT_V8_COMPUTED_STYLE && m.kind == NT_V8_METHOD) return computed_got;
+  if (m.op == NT_V8_CHECK_VISIBILITY && m.kind == NT_V8_METHOD) return visible_asked;
   if (m.op == NT_V8_CONTAINS && m.kind == NT_V8_METHOD) return tree_called<NT_V8_CONTAINS>;
   if (m.kind == NT_V8_GETTER) switch (m.op) {
     case NT_V8_NODE_VALUE: return tree_called<NT_V8_NODE_VALUE>;
     case NT_V8_SHADOW_ROOT: return tree_called<NT_V8_SHADOW_ROOT>;
     case NT_V8_HEAD: return tree_called<NT_V8_HEAD>;
+    case NT_V8_ASSIGNED_SLOT: return tree_called<NT_V8_ASSIGNED_SLOT>;
+    case NT_V8_ACTIVE_ELEMENT: return tree_called<NT_V8_ACTIVE_ELEMENT>;
     case NT_V8_DEFAULT_VIEW: return tree_called<NT_V8_DEFAULT_VIEW>;
   }
   return m.near ? near_callback(m.near) : member_called;
@@ -3551,7 +3572,7 @@ const intptr_t *references() {
     add(replace_called), add(frame_set), add(frame_query), add(frame_delete), add(frame_list), add(frame_define);
     add(window_name_set), add(window_name_delete), add(window_name_define), add(window_name_describe);
     add(window_number_get), add(window_number_set), add(window_number_delete), add(window_number_define), add(window_number_describe);
-    add(style_got), add(classes_got), add(style_called), add(style_asked), add(computed_got), add(class_asked), add(tree_called<NT_V8_NODE_VALUE>), add(tree_called<NT_V8_CONTAINS>), add(tree_called<NT_V8_SHADOW_ROOT>), add(tree_called<NT_V8_HEAD>), add(tree_called<NT_V8_DEFAULT_VIEW>),
+    add(style_got), add(classes_got), add(style_called), add(style_asked), add(computed_got), add(class_asked), add(tree_called<NT_V8_NODE_VALUE>), add(tree_called<NT_V8_CONTAINS>), add(tree_called<NT_V8_SHADOW_ROOT>), add(tree_called<NT_V8_HEAD>), add(tree_called<NT_V8_ASSIGNED_SLOT>), add(tree_called<NT_V8_ACTIVE_ELEMENT>), add(visible_asked), add(tree_called<NT_V8_DEFAULT_VIEW>),
         add(size_got), add(side_got), add(side_set), add(may_reach), add(foreign_list), add(foreign_frames);
     add(foreign_get<Local<v8::Name>>), add(foreign_set<Local<v8::Name>>), add(foreign_query<Local<v8::Name>>), add(foreign_describe<Local<v8::Name>>);
     add(foreign_get<uint32_t>), add(foreign_set<uint32_t>), add(foreign_query<uint32_t>), add(foreign_describe<uint32_t>);

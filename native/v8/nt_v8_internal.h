@@ -185,6 +185,9 @@ struct Loan {
   size_t list_count = 0;
   const World *owner = nullptr;  // of the script
   uint32_t seat = UINT32_MAX;  // the owner's, or one that no wrapper has
+  // `document.activeElement` when the host was last asked, 0 for null.
+  uint32_t active = kNotAsked;
+  static constexpr uint32_t kNotAsked = UINT32_MAX;
 };
 struct Interface {
   uint32_t blank = 0;          // the identity of a new object whose constructor has not answered yet
