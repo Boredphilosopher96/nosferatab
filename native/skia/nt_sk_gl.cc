@@ -806,6 +806,7 @@ bool Context::by_hand(uint32_t op, const uint32_t *a, size_t n) {
     case kOpExtension: {
       if (!(bytes = tail(a, n, 1, &len))) return false;
       const std::string name = text_at(bytes, len);
+      if (std::none_of(std::begin(kExtensions), std::end(kExtensions), [&](const char *x) { return name == x; })) return false;
       const auto *all = reinterpret_cast<const char *>(gl.GetString(GL_REQUESTABLE_EXTENSIONS_ANGLE));
       // Asking for one that is on already is an error, which the page would see.
       if (all && (' ' + std::string(all) + ' ').find(' ' + name + ' ') != std::string::npos) gl.RequestExtensionANGLE(name.c_str());

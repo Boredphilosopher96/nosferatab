@@ -230,6 +230,10 @@ h += ["", "struct {", "#define NT_DECLARE(name, type) type name;", "  NT_GL_FUNC
 h.append("      " + ", ".join(str(n) for _, n in counts) + "};")
 first = counts[0][0]
 h += [f"  if (op < {first} || op >= kOps || kWords[op - {first}] != words) return false;", "  switch (op) {"] + cases + ["  }", "  return false;", "}"]
+# A page that gets at the calls could else switch on what ANGLE has beyond WebGL.
+special = dict(re.findall(r"(\w+): \[([^\]]*)\]", re.search(r"const angleNames = \{(.*?)\n  \};", pathlib.Path("engine/script/webgl_js.blood").read_text(), re.S)[1]))
+allowed = sorted({x for e in extensions for x in (re.findall(r"'(\w+)'", special[e[0]]) if e[0] in special else [f"GL_{e[0]}"])})
+h += ["", "// The only extensions of ANGLE that WebGL asks for.", "constexpr const char *kExtensions[] = {", *(f'  "{x}",' for x in allowed), "};"]
 pathlib.Path("native/skia/nt_sk_gl_calls.h").write_text("\n".join(h) + "\n")
 rest = [m[1] for m in core + core2 if not is_plain(m)] + sorted(overloaded | overloaded2) + [m[1] for e in extensions for m in e[3] if not is_plain(m)]
 missing = [n for n in rest if f"    {n}(" not in by_hand]
