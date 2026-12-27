@@ -14,7 +14,7 @@ const VIEW_QUEUE: u32 = 0x5f77
 
 /// What the event loop knows of the transitions of its document.
 pub struct Views {
-    /// Called with 0 after the layout of a frame, and with 1 when a callback takes too long.
+    /// Called with one of the steps below, and types of a transition between documents.
     steps: Vec<(World, Value)> = []
     /// Some transition waits for a frame.
     wants: bool = false
@@ -23,6 +23,18 @@ pub struct Views {
     /// No frame runs until the page has its new state, but at most until this time.
     holds: Option<u64> = .None
 }
+
+/// After the layout of a frame.
+const VIEWS_FRAME: f64 = 0.0
+/// A page takes too long to change.
+const VIEWS_LATE: f64 = 1.0
+/// The document goes, and wants a transition to the next one.
+const VIEWS_LEAVE: f64 = 2.0
+/// It came with a transition from the last one, which begins after `pagereveal`.
+const VIEWS_ARRIVE: f64 = 3.0
+const VIEWS_BEGIN: f64 = 4.0
+/// It is no longer visible.
+const VIEWS_HIDE: f64 = 5.0
 
 /// Chromium waits this long for a page to change.
 priv const VIEW_PATIENCE: u64 = 4_000_000_000
@@ -82,9 +94,28 @@ fn views_hold(h: Host) -> Option<u64> { h.realm({ mut r => r.views.holds }) ?? .
 
 /// Whether a picture has to wait until a transition shows, as Chromium's does: it asks for a frame and gets the first
 /// one after the page has its new state.
-pub fn delays_picture(h: Host) -> bool { h.realm({ mut r => r.views.is_near }) == .Some(true) }
+pub fn delays_picture(h: Host) -> bool { h.realm({ mut r => r.views.is_near }) == .Some(true) || h.page.with({ mut p => p.expects_view() }) == .Some(true) }
 
-/// `step` is 0 after the layout of a frame, and 1 when the page took too long.
+/// Loads the JavaScript of transitions, unless the page has done so.
+fn set_up_views(h: Host) needs { Js } {
+    let world = main_world(h)
+    if h.realm({ mut r => r.views.steps.any({ f => f.0 == world }) }) != .Some(true) { let _ = load_late(h, world, VIEW_PART) }
+}
+
+/// Takes a step in the page's own world, if transitions were ever set up there.
+fn ask_views(h: Host, step: f64, types: view str) -> Option<Value> needs { Js } {
+    let world = main_world(h)
+    let .Some(.Some(f)) = h.realm({ mut r => if r.views.steps.find({ f => f.0 == world }) is .Some(f) { Option.Some(Js.keep(f.1)) } else { Option.None } }) else { return .None }
+    let args = [Js.number(step), Js.text(types)]
+    let this = Js.undefined()
+    let got = invoke(h, world, f, this, args)
+    for v in args { Js.drop_value(v) }
+    Js.drop_value(this)
+    Js.drop_value(f)
+    got
+}
+
+/// Takes a step in every world that has transitions.
 fn step_views(h: Host, step: f64) needs { Js } {
     let steps = h.realm({ mut r => if r.views.wants || r.views.holds is .Some(_) { [(f.0, Js.keep(f.1)) for f in r.views.steps] } else { [] } }) ?? []
     for f in steps {
@@ -159,13 +190,12 @@ pub const VIEW_SETUP: str = r#"(inside, document) => {
 
   // By their hosts: those that are neither finished nor skipped, and those that were skipped before their callback ran.
   const active = new Map(), late = new Map();
-  let isHooked = false;
   const tell = () => {
     let wants = false, holds = false, isNear = false;
     for (const t of active.values()) {
       if (t.state === 'new' || t.state === 'moves') wants = true;
       if (t.state === 'new' && !late.has(t.host)) isNear = true;
-      if ((t.state === 'captured' || t.state === 'changing') && t.host === rootOf()) holds = true;
+      if ((t.state === 'captured' && t.way !== 'out' || t.state === 'changing') && t.host === rootOf()) holds = true;
     }
     ask(wants, holds, isNear || holds);
   };
@@ -230,6 +260,8 @@ pub const VIEW_SETUP: str = r#"(inside, document) => {
     const said = capture(t.host, ...t.trees);
     if (said) { complain(said); return skip(t, 'InvalidStateError', 'Snapshot capture failed'); }
     go(t, 'captured');
+    // The next document has the rest.
+    if (t.way === 'out') return;
     queue(() => { if (t.state === 'captured') { go(t, 'changing'); change(t); } });
   };
   const begin = t => {
@@ -240,7 +272,26 @@ pub const VIEW_SETUP: str = r#"(inside, document) => {
     go(t, 'moves');
     soon(t.ready);
   };
-  const step = kind => {
+  // ViewTransition::CreateForSnapshotForNavigation and CreateFromSnapshotForNavigation.
+  const between = (way, types) => {
+    const host = rootOf();
+    if (!host) return undefined;
+    for (let t; t = active.get(host);) skip(t, 'AbortError', 'New ViewTransition started');
+    const t = make(host, null, types ? types.split(',') : [], []);
+    t.way = way;
+    if (way === 'in') t.state = 'changing', t.called = 2, settle(t.changed, 1);
+    active.set(host, t);
+    name(t);
+    tell();
+    return t.object;
+  };
+  const step = (kind, types) => {
+    if (kind === 2 || kind === 3) return between(kind === 2 ? 'out' : 'in', types);
+    if (kind > 3) {
+      const t = active.get(rootOf());
+      if (kind === 5) { if (t) skip(t, 'InvalidStateError', 'Document hidden'); } else if (t && t.way === 'in' && t.state === 'changing') begin(t);
+      return;
+    }
     for (const t of [...active.values()]) {
       if (kind === 1) { if (t.state === 'captured' || t.state === 'changing') skip(t, 'TimeoutError', 'DOM update timed out'); continue; }
       if (t.state === 'new') { first(t); continue; }
@@ -275,14 +326,18 @@ pub const VIEW_SETUP: str = r#"(inside, document) => {
   }
 
   const make = (host, update, types, trees) => {
-    const t = { host, isRoot: host === rootOf(), update, trees, state: 'new', called: 0, waits: 0, isFirst: false, ready: property(), finished: property(), changed: property(), types: null, object: null };
+    const t = { host, isRoot: host === rootOf(), update, trees, way: '', state: 'new', called: 0, waits: 0, isFirst: false, ready: property(), finished: property(), changed: property(), types: null, object: null };
     t.types = new ViewTransitionTypeSet(key, t, types);
     t.object = new ViewTransition(key, t);
     return t;
   };
   // ViewTransitionSupplement::StartTransition.
   const open = (host, update, types, trees) => {
-    if (!isHooked) { isHooked = true; hook(step); }
+    if (active.get(rootOf())?.way) {
+      const t = make(host, update, types, trees);
+      skip(t, 'AbortError', 'Navigation transition active');
+      return t.object;
+    }
     for (let t; t = active.get(host);) skip(t, 'AbortError', 'New ViewTransition started');
     const t = make(host, update, types, trees);
     if (!host || !apply(connected, host, [])) { skip(t, 'InvalidStateError', 'Unsupported layout or style'); return t.object; }
@@ -292,6 +347,7 @@ pub const VIEW_SETUP: str = r#"(inside, document) => {
     tell();
     return t.object;
   };
+  hook(step);
   const read = (options, where) => {
     const fail = why => { throw new TypeError(`Failed to execute 'startViewTransition' on '${where}': ${why}`); };
     if (options === undefined || options === null) return [null, [], []];
@@ -310,7 +366,6 @@ pub const VIEW_SETUP: str = r#"(inside, document) => {
     if (update !== undefined && update !== null && typeof update !== 'function') fail("Failed to read the 'update' property from 'ViewTransitionOptions': The given value is not a function.");
     return [update ?? null, all, trees];
   };
-  const inDocument = Object.getOwnPropertyDescriptor(Node.prototype, 'ownerDocument').get;
   const own = {
     startViewTransition(callbackOptions = undefined) {
       if (this === document) { const [update, types, trees] = read(callbackOptions, 'Document'); return open(rootOf(), update, types, trees); }
