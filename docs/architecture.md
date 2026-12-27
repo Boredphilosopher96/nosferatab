@@ -534,6 +534,32 @@ transitions. Both kinds need the style of the element *without* them again and a
 two steps are apart. Every frame leaves a style behind that nobody needs. `Styles.sweep` collects them
 when 2048 have piled up, so a long recording takes no more memory than a short one.
 
+#### How does an animation follow scrolling?
+
+How far the page is scrolled is known only after layout, but animations change layout. So each frame takes a snapshot
+after its layout (`Page.follow_lines`, `engine/page/timelines.blood`): for each timeline, where it is, and which px of
+scrolling are its start and end (`nt.style.Seen`). Until the next snapshot every animation and every script is told
+that and nothing newer. If a snapshot moves boxes, the frame looks again, at most three times. The way of an element
+through its scroll container, with what sticks around it, is `Tree.passage` in `nt.layout`.
+
+In `nt.style` an animation with such a timeline has a `Line`. Its times are px of scrolling, not ms, so the timing model stays
+the same, and scripts see percentages. Keyframes such as `entry 10%` have no place until a snapshot, and then get a key
+set of their own (`settle_keys`). Timelines that scripts make are kept in `Page.lines`. A page without any of this pays
+one comparison per frame.
+
+### How does a page change its state with a view transition?
+
+The old state must stay on the screen after its elements are gone. When the old state is captured, each element
+that takes part is painted alone into a display list and from that into a picture (`Raster.keep_picture`), at
+the scale of the window. The new state needs no picture: it is a plane (`PLANE_CAPTURED`) that is painted live where its
+pseudo-element is. The `::view-transition` tree is ordinary pseudo-elements (`Pseudo.View`) with styles that `nt.page`
+writes, so animating it is the work of the cascade and the animations that were there before.
+
+`engine/page/view.blood` knows who takes part and where, `engine/script/view_ops.blood` the promises and when each step
+comes. While the callback of a transition runs, the document has no frames, and a screenshot or a recording shows
+the old state, as in Chromium. A transition between two documents hands `Carried` from the old page to the new one.
+A transition of one element (`BoxGroup.scope`) puts its tree below that element and holds nothing else.
+
 ### What happens when a script writes style sheets?
 
 A parsed sheet can be edited: `insertRule` parses only the new rule and puts it into the sheet's

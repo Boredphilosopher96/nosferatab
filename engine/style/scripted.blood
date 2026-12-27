@@ -50,7 +50,7 @@ pub fn Styles.put_scripted(
             s.motion.rows[i].what = .Frames { name: "", nth: 0, set, easing: .Linear, stack: x.stack }
         }
         if s.motion.rows[i].what is .Frames { set, .. } { s.motion.rows[i].what = .Frames { name: "", nth: 0, set, easing: .Linear, stack: x.stack } }
-        s.motion.rows[i].timing = x.timing.clone()
+        if s.motion.rows[i].line.is_some() { s.motion.rows[i].give_line(x.timing.clone(), false) } else { s.motion.rows[i].timing = x.timing.clone() }
         s.motion.rows[i].start = x.start
         s.motion.rows[i].hold = x.hold
         s.motion.rows[i].rate = x.rate
@@ -64,8 +64,13 @@ pub fn Styles.put_scripted(
 /// another `@keyframes` rule. Styles leave them alone from then on.
 pub fn Styles.alter(mut s: Styles, doc: nt.dom.Doc, mut names: nt.base.Atoms, at: u32, serial: u32, own: u32, timing: Timing, frames: Option<view str>, stack: Stack) {
     let .Some(i) = s.motion.named(at, serial) else { return }
-    let mine = s.motion.rows[i].timing.with_own(timing, own)
-    s.motion.rows[i].timing = move mine
+    if s.motion.rows[i].line is .Some(l) {
+        let mine = l.given.with_own(timing, own)
+        s.motion.rows[i].give_line(move mine, own & OWN_DURATION != 0)
+    } else {
+        let mine = s.motion.rows[i].timing.with_own(timing, own)
+        s.motion.rows[i].timing = move mine
+    }
     s.motion.rows[i].own |= own
     if frames is .Some(text) {
         if s.motion.rows[i].own_frames is .Some((last, _)) {
@@ -219,6 +224,9 @@ pub struct ShownFrame {
     pub values: Vec<(str, str)>
     /// The rule has none there, so it has what the element shows.
     pub is_implied: bool = false
+    /// The range of a view timeline that it stands in, and the share of that. `offset` is `None` as long as nobody knows where that is.
+    pub spot: Option<(LineRange, f64)> = .None
+    pub at: Option<f64> = .None
 }
 
 /// The keyframes of row `i`. Those of a transition are its two ends. After `CssKeyframeEffectModel::GetComputedKeyframes`.
@@ -229,22 +237,31 @@ pub fn Styles.frames_of(mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, st
         .None => {
             let .Transition { prop, label, from, to, .. } = s.motion.rows[i].what else { return out }
             let name = label_of(prop, label)
-            out.push(ShownFrame { offset: 0.0, easing: "linear", stack: .None, values: [(name.clone(), "$from")] })
-            out.push(ShownFrame { offset: 1.0, easing: "linear", stack: .None, values: [(move name, "$to")] })
+            out.push(ShownFrame { offset: 0.0, at: .Some(0.0), easing: "linear", stack: .None, values: [(name.clone(), "$from")] })
+            out.push(ShownFrame { offset: 1.0, at: .Some(1.0), easing: "linear", stack: .None, values: [(move name, "$to")] })
             return out
         }
         .Some((set, easing, _)) => (set, easing.text())
     }
     let (node, pseudo) = (s.motion.rows[i].node, s.motion.rows[i].pseudo)
+    let spots = s.spread_spots(i)
+    let was: Option<(u32, KeysAt)> = .None
+    if !spots.is_empty() {
+        was = std.mem.take(mut s.motion.rows[i].settled)
+        set = (s.motion.sets.len() - 1).to_u32()
+        s.motion.rows[i].settled = .Some((set, KeysAt { set, seen: .None, from: 0.0, to: 0.0 }))
+    }
     // Keys that the rule has, in its order, and then those it lacks at both ends.
     let keys: Vec<(f64, u32, u64, u64)> = []
+    // Once the ranges are somewhere, those that are missing go to the keys that stand at the ends.
+    let follows = !spots.is_empty() && s.motion.rows[i].line is .Some(l) && l.seen.is_some()
+    let missing: Vec<ShownFrame> = []
     let tracks = s.motion.sets[set.to_u64()].tracks
     for t in 0..tracks.len() { for k in 0..tracks[t].keys.len() { keys.push((tracks[t].keys[k].at, tracks[t].keys[k].item ?? std.u32.MAX, t, k)) } }
     keys.sort_by({ (a: (f64, u32, u64, u64), b: (f64, u32, u64, u64)) -> Ordering => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { a.1.cmp(b.1) } })
     let at = -1.0
     let id = HIDDEN
     let first: u64 = 0
-    defer { s.motion.asked_frame = .None }
     for (offset, item, t, k) in keys {
         if offset != at {
             at = offset
@@ -259,15 +276,91 @@ pub fn Styles.frames_of(mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, st
         let one = (if track.name.is_none() { track.prop.name() } else { names.text(track.name).to_owned() }, move v)
         let place: Option<u64> = .None
         let is_missing = item == std.u32.MAX
+        if is_missing && follows {
+            missing.push(ShownFrame { offset, easing: move easing, stack: .Some(.Replace), values: [move one], is_implied: true, at: .Some(offset) })
+            continue
+        }
         for n in first..out.len() { if out[n].easing == easing && (out[n].stack == stack || is_missing && out[n].stack == .Some(.Replace)) && place is .None { place = .Some(n) } }
         if place is .Some(n) {
             out[n].values.push(move one)
             out[n].is_implied = out[n].is_implied && is_missing
         } else {
-            out.push(ShownFrame { offset, easing: move easing, stack: if is_missing { .Some(.Replace) } else { stack }, values: [move one], is_implied: is_missing })
+            let spot: Option<(LineRange, f64)> = if offset >= SPOTS { .Some(spots[(offset - SPOTS).to_u64()].place) } else { .None }
+            let where_: Option<f64> = match spot {
+                .None => .Some(offset)
+                .Some((range, share)) => if s.motion.rows[i].line is .Some(l) { l.frame_at(range, share) } else { .None }
+            }
+            out.push(ShownFrame { offset, easing: move easing, stack: if is_missing { .Some(.Replace) } else { stack }, values: [move one], is_implied: is_missing, spot, at: where_ })
         }
     }
+    s.motion.asked_frame = .None
+    if follows {
+        // `Keyframe::LessThan`, among those in ranges.
+        let near: Vec<ShownFrame> = []
+        let far: Vec<ShownFrame> = []
+        for f in move out { if f.spot.is_some() { far.push(move f) } else { near.push(move f) } }
+        far.sort_by({ (a: ShownFrame, b: ShownFrame) -> Ordering => {
+            let (x, y) = (a.at ?? 0.0, b.at ?? 0.0)
+            if x < y { .Less } else if x > y { .Greater } else { .Equal }
+        } })
+        for m in missing {
+            let taken = false
+            for f in mut far { if !taken && f.at == m.at && f.easing == m.easing { f.values.append_move(m.values.clone()); taken = true } }
+            for f in mut near { if !taken && f.at == m.at && f.easing == m.easing && f.stack == m.stack { f.values.append_move(m.values.clone()); taken = true } }
+            if !taken { if m.offset == 0.0 { let _ = try near.insert(0, m.clone()) } else { near.push(m.clone()) } }
+        }
+        out = move near
+        out.append_move(move far)
+    }
+    if !spots.is_empty() {
+        s.motion.rows[i].settled = move was
+        let _ = s.motion.sets.try_pop()
+    }
     out
+}
+
+/// Offsets from here on stand for the places in ranges that `spread_spots` found.
+priv const SPOTS: f64 = 1000.0
+
+/// Where keys with one easing stand in a range of a timeline.
+@derive(Eq)
+priv struct KeySpot { place: (LineRange, f64), easing: Option<Easing>, stack: Option<Stack> }
+
+/// For keyframes with places in ranges of a timeline: adds a set to the end of `sets` where each such place has an offset of its own
+/// behind all others, so that each can be asked for its values, wherever it is now. Answers the places in the order in which the rule has them last.
+priv fn Styles.spread_spots(mut s: Styles, i: u64) -> Vec<KeySpot> {
+    let spots: Vec<KeySpot> = []
+    let shown = match s.motion.rows[i].own_frames {
+        .Some((set, _)) => set
+        .None => if s.motion.rows[i].what is .Frames { set, .. } { set } else { return spots }
+    }
+    let base = s.motion.sets[shown.to_u64()]
+    if base.floating.is_empty() { return spots }
+    // The ends that are missing are those of the keys where they are now.
+    let now = if s.motion.rows[i].line.is_some() && s.motion.rows[i].settled is .Some((set, _)) { set } else { shown }
+    let out = FrameSet { block: base.block, start: std.u32.MAX, mode: base.mode, rtl: base.rtl, tracks: [] }
+    for t in s.motion.sets[now.to_u64()].tracks {
+        for k in t.keys {
+            if k.spot.is_some() { continue }
+            let n = out.track(t.prop, t.name)
+            out.tracks[n].put(Key { at: k.at, item: k.item, easing: k.easing.clone(), stack: k.stack }, true, std.u32.MAX)
+        }
+    }
+    for f in base.floating {
+        let .Some(place) = f.key.spot else { continue }
+        let one = KeySpot { place, easing: f.key.easing.clone(), stack: f.key.stack }
+        spots.retain({ (x: KeySpot) -> bool => x != one })
+        spots.push(move one)
+    }
+    for f in base.floating {
+        let .Some(place) = f.key.spot else { continue }
+        let n: u64 = 0
+        while n < spots.len() && (spots[n].place != place || spots[n].easing != f.key.easing || spots[n].stack != f.key.stack) { n += 1 }
+        let k = out.track(f.prop, f.name)
+        out.tracks[k].put(Key { at: SPOTS + n.to_f64(), item: f.key.item, easing: f.key.easing.clone(), stack: f.key.stack, spot: f.key.spot }, true, std.u32.MAX)
+    }
+    s.motion.sets.push(move out)
+    spots
 }
 
 /// What the element of row `i` would show if only that row and what lies below it moved, for the properties of the
