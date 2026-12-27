@@ -18,6 +18,11 @@ Close other programs. It needs 4 cores and Linux, since it reads /proc.
 `app/` is a React app with a sign-in, a table, a form, dialogs and charts. `server.mjs` serves it over HTTPS with
 HTTP/2, 10 ms of delay each way and 12 ms of work for each answer. `VITE_RELEASE=b` builds a version with two changes.
 
+## Memory on macOS
+
+`who.c` reads Linux's figures. `node harness/perf/loop/memory-mac.mjs OUT ours=out/nosferatab chromium=PATH` does the
+development steps with `footprint` after each, and leaves `vmmap -summary` of the main moments in OUT.
+
 ## Whose time
 
 A regression run has one worker, so at each moment it waits for one thing. `watch.cjs` notes when Playwright's processes
