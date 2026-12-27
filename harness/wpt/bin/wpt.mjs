@@ -28,7 +28,8 @@ const USAGE = `usage: wpt.mjs <command> [directory or test URL ...]
   --every N             check: only every Nth test file, always the same ones
   --type TYPE           only testharness, reftest or crashtest
   --https               also run the tests that need a secure page, from http://localhost
-  --tls                 the same over HTTPS from the tests' own host, and also those inside of service workers
+  --tls                 the same over HTTPS from the tests' own host, and also those inside of service workers;
+                        check and expect then use expected-tls.json
   --verbose             print each failure
 
 Without directories: ${FIRST.join(', ')}.`;
@@ -44,7 +45,7 @@ const SLOW = 1000;
 const NEEDS_FONTS = ['/html/semantics/text-level-semantics/the-ruby-element/ruby-usage.html'];
 // Left out of the check: it expects the messages of two frames in one order, which a busy machine changes.
 const LEFT_OUT = ['/webmessaging/with-ports/021.html'];
-const EXPECTED = path.join(HERE, 'expected.json');
+const EXPECTED = path.join(HERE, opt.tls ? 'expected-tls.json' : 'expected.json');
 const file = (name) => path.join(opt.out, `${name}.json`);
 const load = (name) => (fs.existsSync(file(name)) ? JSON.parse(withoutPorts(fs.readFileSync(file(name), 'utf8'))) : {});
 const inPlaces = (url) => !places.length || dirs.some((d) => url === `/${d}` || url.startsWith(`/${d}/`));
@@ -108,7 +109,7 @@ else if (command === 'run') {
   const areas = [...new Set(Object.keys(expected).map((url) => url.split('/')[1]))];
   // Neighbours test much the same thing, so a fixed share spread by address still notices most of what breaks.
   const isChosen = (url) => createHash('sha1').update(url).digest().readUInt32BE() % Number(opt.every) === 0;
-  let tests = pick(listTests(areas, true)).filter((t) => t.url in expected && inPlaces(t.url) && isChosen(t.url));
+  let tests = pick(listTests(areas, true, opt.tls)).filter((t) => t.url in expected && inPlaces(t.url) && isChosen(t.url));
   const asked = tests.length;
   const enough = (t, r) => passes(r).length >= expected[t.url];
   let bad = [], results = {};
