@@ -3908,6 +3908,15 @@ void nt_v8_init(const uint8_t *flags, size_t flags_len, int32_t workers) {
     // V8 leaves line numbers out when it compiles, and compiles again to find them for the stack of an error.
     // For a function that spans a whole bundle that is the bundle, and frameworks make errors that nobody reads.
     v8::V8::SetFlagsFromString("--no-enable-lazy-source-positions");
+    // Here for every way to start V8, since bytecode is only good for the settings that it was made with.
+    // V8 begins with half a megabyte for new objects, so a page's own were copied by some small
+    // collections before it closed. With 4 MB they are garbage by then. V8 takes the memory as it fills.
+    // Nothing goes straight to the old generation because its like lived long before. An app's data does
+    // until the next update. Once old, dead rows keep the new ones that they point to, and those get old
+    // too. V8 has dropped this by 16.1, so the flag goes at that pin.
+    // Pages that a collection empties go back to the system after 2 to 4 s, not 8 to 16. A busy page
+    // collects every few seconds and would hold as many empty pages as full ones. See also nt_v8_empty_pool.
+    v8::V8::SetFlagsFromString("--min-semi-space-size=4 --no-allocation-site-pretenuring --memory-pool-timeout=2");
     if (flags_len) v8::V8::SetFlagsFromString(reinterpret_cast<const char *>(flags), flags_len);
     g_platform = v8__Platform__NewUnprotectedDefaultPlatform(workers, false);
     take_over_clock(g_platform);
@@ -4051,15 +4060,7 @@ static bool shares_memory(Local<v8::Context> cx) {
   return w && w->shares_memory;
 }
 void nt_wake(nt_v8_rt *rt) {
-  // V8 begins with half a megabyte for new objects, so a page's own were copied by some small
-  // collections before it closed. With 4 MB they are garbage by then. V8 takes the memory as it fills.
-  // Nothing goes straight to the old generation because its like lived long before. An app's data does
-  // until the next update. Once old, dead rows keep the new ones that they point to, and those get old
-  // too. V8 has dropped this by 16.1, so the flag goes at that pin.
-  // Pages that a collection empties go back to the system after 2 to 4 s, not 8 to 16. A busy page
-  // collects every few seconds and would hold as many empty pages as full ones. See also nt_v8_empty_pool.
-  static const char flags[] = "--min-semi-space-size=4 --no-allocation-site-pretenuring --memory-pool-timeout=2";
-  nt_v8_init(reinterpret_cast<const uint8_t *>(flags), sizeof flags - 1, 0);
+  nt_v8_init(nullptr, 0, 0);
   v8::Isolate::CreateParams params;
   params.array_buffer_allocator = g_allocator;
   // As in Chromium. V8's own defaults are for small machines: they end a page at 1.4 GB, and collect

@@ -1,5 +1,6 @@
 // What scripts use around a page: its errors, coverage, metrics and a browser that remembers.
 import { chromium, expect, test } from '@playwright/test'
+import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -59,6 +60,53 @@ test('a persistent context remembers', async ({ baseURL }) => {
     await context.close()
   }
   expect(seen).toEqual([[null, ''], 1, ['1', 'seen=yes'], 1])
+  fs.rmSync(folder, { recursive: true })
+})
+
+test('nothing written right before the end is lost', async ({ baseURL }, info) => {
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'last-words-'))
+  const videos = info.outputPath('videos')
+  const open = () => chromium.launchPersistentContext(folder, { executablePath: process.env.BROWSER, baseURL, recordVideo: { dir: videos } })
+  const first = await open()
+  await first.tracing.start({ screenshots: true, snapshots: true })
+  const page = first.pages()[0]
+  await page.goto('/account.html')
+  await page.evaluate(() => { document.body.insertAdjacentHTML('beforeend', '<a id=save download="orders.csv" href="data:text/csv,a%2Cb">Export</a>') })
+  const [download] = await Promise.all([page.waitForEvent('download'), page.click('#save')])
+  await download.saveAs(info.outputPath('orders.csv'))
+  await first.tracing.stop({ path: info.outputPath('trace.zip') })
+  await page.evaluate(() => new Promise<void>((done, fail) => {
+    const ask = indexedDB.open('orders', 1)
+    ask.onupgradeneeded = () => ask.result.createObjectStore('rows')
+    ask.onerror = fail
+    ask.onsuccess = () => {
+      const t = ask.result.transaction('rows', 'readwrite')
+      for (let i = 0; i < 200; i++) t.objectStore('rows').put('x'.repeat(5000), i)
+      t.oncomplete = () => {
+        localStorage.setItem('last', 'y'.repeat(100_000))
+        document.cookie = 'last=word; max-age=600'
+        done()
+      }
+    }
+  }))
+  await first.close()
+  expect(fs.readFileSync(info.outputPath('orders.csv'), 'utf8')).toBe('a,b')
+  expect(fs.statSync(info.outputPath('trace.zip')).size).toBeGreaterThan(1000)
+  expect(fs.statSync(await page.video()!.path()).size).toBeGreaterThan(1000)
+  // Neither the browser nor the process that holds its profile stays behind.
+  expect(execFileSync('ps', ['-axww', '-o', 'args='], { encoding: 'utf8' }).split('\n').filter((l) => l.includes(folder))).toEqual([])
+
+  const second = await open()
+  const again = second.pages()[0]
+  await again.goto('/account.html')
+  expect(await again.evaluate(() => new Promise((done) => {
+    const ask = indexedDB.open('orders', 1)
+    ask.onsuccess = () => {
+      const all = ask.result.transaction('rows').objectStore('rows').getAll()
+      all.onsuccess = () => done([all.result.length, all.result[199]?.length, localStorage.getItem('last')?.length, document.cookie])
+    }
+  }))).toEqual([200, 5000, 100_000, 'last=word'])
+  await second.close()
   fs.rmSync(folder, { recursive: true })
 })
 

@@ -57,6 +57,9 @@ const quick = opens(use, 'one')
 assert.equal(quick.stderr, '')
 console.log(`page with ${Math.round(fs.statSync(path.join(dir, 'app.js')).size / 1024)} kB of script: ${plain.ms} ms, compiled ${quick.ms} ms`)
 
+// V8 says nothing when it doesn't take the bytecode, for example since it was made with other settings.
+assert(quick.ms < plain.ms * 0.8, 'the bytecode is used')
+
 // The app changes.
 page('two')
 assert.equal(opens(use, 'two').stderr, '')
