@@ -18,6 +18,7 @@ struct Shared {
   bool is_ascii;
   // What scripts know of them, whole and without a source map.
   mutable std::weak_ptr<const SharedText> known[2];
+  mutable bool is_whole = false;  // it was searched and has no source map
 
   std::string_view view() const { return {bytes, len}; }
   Shared(std::string_view s, uint64_t k, bool a) : bytes(static_cast<char *>(malloc(s.size()))), len(s.size()), key(k), is_ascii(a) {
@@ -229,11 +230,17 @@ class Parked final : public Base {
 std::shared_ptr<const SharedText> nt_share_text(nt_v8_rt *rt, const uint8_t *s, size_t len) {
   if (len < kShareText || len > size_t(v8::String::kMaxLength)) return nullptr;
   std::string_view text(reinterpret_cast<const char *>(s), len);
-  size_t code = rt->shows_sources || nt_recording() ? len : nt_code_length(s, len);
+  bool wants_all = rt->shows_sources || nt_recording();
   auto all = share(text);
+  {
+    std::lock_guard<std::mutex> l(g_texts_lock);
+    if (auto t = all->known[wants_all || all->is_whole].lock()) return t;
+  }
+  size_t code = wants_all ? len : nt_code_length(s, len);
   auto &known = all->known[code == len];
   {
     std::lock_guard<std::mutex> l(g_texts_lock);
+    if (!wants_all && code == len) all->is_whole = true;
     if (auto t = known.lock()) return t;
   }
   bool is_latin = true;

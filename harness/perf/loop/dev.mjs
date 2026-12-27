@@ -5,9 +5,9 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { chromium, expect } from '@playwright/test'
+import { listen, median } from './vite.mjs'
 
 const [url, source] = process.argv.slice(2)
-const median = (l) => l.toSorted((a, b) => a - b)[l.length >> 1]
 const times = {}, problems = {}
 const step = async (name, f) => {
   if (problems[name]) return
@@ -52,16 +52,48 @@ if (page) {
     })
     await step('take a screenshot', () => page.screenshot())
   }
-  for (let i = 1; i <= 8; i++) await pause(), await step('change the style sheet until it shows', async () => {
-    change('style.css', (s) => s.replace(/h1 \{ font-size: \d+px/, `h1 { font-size: ${24 + i}px`))
-    await expect(page.locator('h1')).toHaveCSS('font-size', `${24 + i}px`, { timeout: 5_000 })
+  // Playwright looks again after 20, 50, 100 and 100 ms, so what shows after 71 ms is seen after 170. Here the
+  // page tells when it is there. Vite's own share, from the change to its message, is a row of its own.
+  const vite = await listen(url)
+  const tells = async (name, act, look, arg) => {
+    const there = page.evaluate(([f, a]) => new Promise((r) => {
+      const is = (0, eval)(f), o = new MutationObserver(() => { if (is(a)) { o.disconnect(); r() } })
+      o.observe(document, { childList: true, characterData: true, subtree: true })
+    }), [`(${look})`, arg])
+    await page.evaluate(() => 0)
+    const from = performance.now()
+    act()
+    const told = await vite.next()
+    await there
+    ;(times['Vite notices a changed file'] ??= []).push(told - from)
+    ;(times[`${name}, from Vite's message until the page has it`] ??= []).push(performance.now() - told)
+  }
+  let size = 24
+  for (let i = 1; i <= 20; i++) await pause(), await tells('change a component', () => rename(`Settings again ${i}`), (t) => document.querySelector('h1').textContent === t, `Settings again ${i}`)
+  const resize = () => change('style.css', (s) => s.replace(/h1 \{ font-size: \d+px/, `h1 { font-size: ${++size}px`))
+  for (let i = 1; i <= 8; i++) await pause(), await step('change the style sheet until Playwright sees it', async () => {
+    resize()
+    await expect(page.locator('h1')).toHaveCSS('font-size', `${size}px`, { timeout: 5_000 })
   })
-  for (let i = 1; i <= 5; i++) await pause(), await step('change that reloads the page', async () => {
+  for (let i = 1; i <= 20; i++) await pause(), await tells('change the style sheet', resize, (px) => getComputedStyle(document.querySelector('h1')).fontSize === px, `${size + 1}px`)
+  let told = null
+  const note = async (what) => {
+    const now = performance.now()
+    ;(times[`change that reloads the page, from Vite's message until ${what}`] ??= []).push(now - await told)
+  }
+  await page.addInitScript(() => new MutationObserver((_, o) => { if (document.querySelector('h1')) { o.disconnect(); console.log('there is a heading') } }).observe(document, { childList: true, subtree: true })).catch(() => {})
+  page.on('request', (r) => { if (told && r.isNavigationRequest()) note('it asks for the page').catch(() => {}) })
+  page.on('console', (m) => { if (told && m.text() === 'there is a heading') note('the page has it').catch(() => {}) })
+  for (let i = 1; i <= 12; i++) await pause(), await step('change that reloads the page until Playwright sees it', async () => {
     await page.evaluate(() => { window.isOld = true })
+    told = vite.next()
+    told.catch(() => {})
     change('main.jsx', (s) => `${s}\n`)
     await page.waitForFunction(() => !window.isOld && document.querySelector('h1'), null, { timeout: 5_000 })
     await wait(page, title)
   })
+  told = null
+  vite.close()
   await pause()
   await step('see a script error in the console', async () => {
     change('Settings.jsx', (s) => s.replace('return (', 'console.error("broken on purpose"); return ('))
