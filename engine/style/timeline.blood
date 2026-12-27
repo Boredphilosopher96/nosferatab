@@ -1,0 +1,506 @@
+/// Animations that follow scrolling instead of the time: `animation-timeline`, and `ScrollTimeline` and `ViewTimeline`
+/// of scripts. After Blink's `scroll_snapshot_timeline.cc`, `timeline_range.cc` and the parts of `animation.cc` and
+/// `animation_effect.cc` about progress. Times on such a timeline are in px of scrolling. `nt.page` finds the scroll
+/// container and where it is, once a frame, and tells [[Styles.follow]].
+namespace nt.style
+
+@derive(Copy, Eq, Show)
+pub enum LineAxis { Block, Inline, X, Y }
+
+@derive(Copy, Eq, Show)
+pub enum LineFrom { Nearest, Root, Own }
+
+/// `Whole` is a length without the name of a range.
+@derive(Copy, Eq, Show)
+pub enum LineRange { Whole, Cover, Contain, Entry, Exit, EntryCrossing, ExitCrossing, Scroll }
+
+@derive(Eq)
+pub enum LineKind {
+    /// `animation-timeline: none`. Such an animation rests at its start.
+    Never
+    Scroll { from: LineFrom, axis: LineAxis }
+    /// The insets are `None` for `auto`.
+    View { axis: LineAxis, start: Option<nt.css.Value>, end: Option<nt.css.Value> }
+    /// A `scroll-timeline-name` or `view-timeline-name` of an element around it.
+    Named { name: str }
+    /// One that a script made.
+    Given { id: u32 }
+}
+
+/// An end of `animation-range`.
+@derive(Eq)
+pub struct LineEdge { pub range: LineRange, pub offset: nt.css.Value }
+
+/// Where a timeline is, as the last frame saw it. All in px from where the container starts to scroll.
+@derive(Copy, Eq)
+pub struct Seen {
+    pub now: f64
+    pub from: f64
+    pub to: f64
+    /// How far it scrolls while the subject enters and while it leaves. 0 without a subject.
+    pub entry: f64 = 0.0
+    pub exit: f64 = 0.0
+    /// Where the container can be scrolled to.
+    pub most: f64
+    pub source: nt.base.NodeId
+    pub subject: nt.base.NodeId
+    pub is_x: bool
+}
+
+/// What a row of [[Motion]] that follows scrolling has besides.
+pub struct Line {
+    pub kind: LineKind
+    /// `None` for `normal`.
+    pub from: Option<LineEdge>
+    pub to: Option<LineEdge>
+    /// The timing as styles or scripts gave it. [[Running.timing]] has it in px.
+    pub given: Timing
+    /// `animation-duration: auto`: as long as the range.
+    pub is_auto: bool
+    pub seen: Option<Seen> = .None
+    /// The timeline's length, or [[NO_LENGTH]] while it has none.
+    pub length: f64 = NO_LENGTH
+    /// It starts where its range does, also when that moves. Not once a script has set its time.
+    pub aligned: bool = true
+    /// [[Running.hold]] says what its time is.
+    pub has_hold: bool = false
+    /// The number of its timeline for scripts, once one asked.
+    pub id: Option<u32> = .None
+    /// Nobody has declared its name, so it waits at its start as one without a timeline. See [[Styles.lose_line]].
+    pub is_lost: bool = false
+}
+
+/// What stands for the length of a timeline that nobody can scroll. The number is ScrollSnapshotTimeline::GetDuration's.
+priv const NO_LENGTH: f64 = 100.0
+
+pub fn Seen.length(s: Seen) -> f64 { s.to - s.from }
+
+/// What a timeline's time is, from its start.
+pub fn Seen.time(s: Seen) -> f64 { s.now - s.from }
+
+/// Where a range starts and ends. ConvertNamedRange.
+pub fn Seen.range(s: Seen, name: LineRange) -> (f64, f64) {
+    if s.entry == 0.0 && s.exit == 0.0 || name is .Whole | .Cover { return (s.from, s.to) }
+    let leaves = s.to - s.exit
+    let entered = s.from + s.entry
+    match name {
+        .Whole | .Cover => (s.from, s.to)
+        .Contain => (std.num.min(leaves, entered), std.num.max(leaves, entered))
+        .Entry => (s.from, std.num.min(leaves, entered))
+        .EntryCrossing => (s.from, entered)
+        .Exit => (std.num.max(leaves, entered), s.to)
+        .ExitCrossing => (leaves, s.to)
+        .Scroll => (0.0, s.most)
+    }
+}
+
+/// Where an edge is as a share of the timeline. ToFractionalOffset.
+pub fn Seen.share(s: Seen, e: Option<view LineEdge>, usual: f64) -> f64 {
+    let .Some(edge) = e else { return usual }
+    if s.length() <= 0.0 { return 0.0 }
+    let (a, b) = s.range(edge.range)
+    let size = std.f64.floor((b - a) * 64.0) / 64.0
+    let along = if edge.offset is .Num { value, unit: .Percent } { size * value / 100.0 } else { (length_in(edge.offset, size.to_f32()) ?? 0.0f32).to_f64() }
+    (a + along - s.from) / s.length()
+}
+
+/// The share of an iteration at which a keyframe such as `entry 10%` stands, for an animation with this line.
+pub fn Line.frame_at(l: Line, range: LineRange, share: f64) -> Option<f64> {
+    let s = l.seen?
+    if s.length() <= 0.0 { return .None }
+    let (from, to) = (s.share(view_edge(l.from), 0.0), s.share(view_edge(l.to), 1.0))
+    if to <= from { return .None }
+    let (a, b) = s.range(range)
+    .Some(((a + (b - a) * share - s.from) / s.length() - from) / (to - from))
+}
+
+@inline priv fn view_edge(e: Option<LineEdge>) -> Option<view LineEdge> { if e is .Some(x) { .Some(x) } else { .None } }
+
+/// The scrolling at which it starts and ends, as shares of the timeline.
+pub fn Line.shares(l: Line) -> (f64, f64) {
+    let .Some(s) = l.seen else { return (0.0, 1.0) }
+    (s.share(view_edge(l.from), 0.0), s.share(view_edge(l.to), 1.0))
+}
+
+/// The timing in px. `AnimationEffect::EnsureNormalizedTiming`.
+pub fn Line.timing(l: Line, rate: f64) -> Timing {
+    let t = l.given.clone()
+    if l.kind is .Never || l.is_lost {
+        if l.is_auto { t.duration = 0.0 }
+        return t
+    }
+    let length = if l.seen is .Some(s) { s.length() } else { NO_LENGTH }
+    let (from, to) = l.shares()
+    let whole = std.num.max(to - from, 0.0) * length
+    if l.is_auto {
+        t.duration = if t.iterations > 0.0 && std.f64.is_finite(t.iterations) { whole / t.iterations } else { 0.0 }
+        t.delay = 0.0
+        t.end_delay = if t.duration > 0.0 { 0.0 } else { length }
+    } else {
+        let end = l.given.end()
+        if end == 0.0 || t.iterations == 0.0 {
+            t.delay = 0.0
+            t.end_delay = 0.0
+            t.duration = 0.0
+        } else if !std.f64.is_finite(end) {
+            t.delay = 0.0
+            t.end_delay = 0.0
+            t.duration = length / t.iterations
+        } else {
+            t.delay = t.delay / end * whole
+            t.end_delay = t.end_delay / end * whole
+            t.duration = t.duration / end * whole
+        }
+    }
+    // At the ends of what can be scrolled there is no way past the boundary.
+    if l.seen is .Some(s) && std.f64.abs(rate) == 1.0 {
+        t.open_start = t.delay <= 0.0 && s.from + from * s.length() - EDGE <= 0.0
+        t.open_end = t.end_delay <= 0.0 && s.from + to * s.length() + EDGE >= s.most
+    }
+    t
+}
+/// kScrollBoundaryTolerance.
+priv const EDGE: f64 = 0.5
+
+/// The time of its timeline, or `None` when that doesn't have one.
+pub fn Running.clock(r: Running, now: f64) -> Option<f64> {
+    let .Some(l) = r.line else { return .Some(now) }
+    let s = l.seen?
+    .Some(s.time())
+}
+
+/// `Animation::OnValidateSnapshot`: the timeline is at `seen` now. Answers whether anything is different.
+pub fn Running.follow(mut r: Running, seen: Option<Seen>) -> bool {
+    let .Some(l) = std.mem.take(mut r.line) else { return false }
+    if l.kind is .Never {
+        r.line = .Some(move l)
+        return false
+    }
+    let is_new = l.seen != seen
+    let length = if seen is .Some(s) { s.length() } else { NO_LENGTH }
+    if l.length != length && l.length > 0.0 {
+        let by = length / l.length
+        if l.has_hold { r.hold = r.hold * by }
+        if !l.aligned && r.start is .Some(start) && seen is .Some(s) { r.start = .Some(s.time() - (s.time() - start) * by) }
+    }
+    l.length = length
+    l.seen = seen
+    let (was, held) = (r.start, l.has_hold)
+    r.timing = l.timing(r.rate)
+    if seen is .Some(s) && !r.off {
+        let (from, to) = l.shares()
+        let ideal = (if r.rate >= 0.0 { from } else { to }) * s.length()
+        if r.paused {
+            if !l.has_hold {
+                r.hold = (s.time() - (r.start ?? ideal)) * r.rate
+                l.has_hold = true
+                r.start = .None
+            }
+            r.pending = false
+        } else if l.aligned {
+            r.start = .Some(ideal)
+            l.has_hold = false
+            r.pending = false
+        } else if l.has_hold && r.pending {
+            r.start = .Some(if r.rate == 0.0 { s.time() } else { s.time() - r.hold / r.rate })
+            l.has_hold = false
+            r.pending = false
+        }
+    }
+    let differs = is_new || was != r.start || held != l.has_hold
+    r.line = .Some(move l)
+    differs
+}
+
+/// Gives it another timing than its styles do, on a timeline that follows scrolling.
+fn Running.give_line(mut r: Running, move given: Timing, has_length: bool) {
+    let .Some(l) = std.mem.take(mut r.line) else { return }
+    l.given = move given
+    if has_length { l.is_auto = false }
+    r.timing = l.timing(r.rate)
+    r.line = .Some(move l)
+}
+
+/// A script has given it the timeline of `old`, which counts more than that of its styles.
+fn Running.keep_line(mut r: Running, old: Running) {
+    let given = if r.line is .Some(l) { l.given.clone() } else { r.timing.clone() }
+    let is_auto = if r.line is .Some(l) { l.is_auto } else { old.line is .Some(o) && o.is_auto }
+    let .Some(o) = old.line else {
+        r.line = .None
+        r.timing = move given
+        return
+    }
+    let (from, to) = if r.line is .Some(l) { (l.from.clone(), l.to.clone()) } else { (o.from.clone(), o.to.clone()) }
+    r.line = .Some(Line { kind: o.kind.clone(), from: move from, to: move to, given: move given, is_auto, id: o.id })
+}
+
+fn Running.keep_range(mut r: Running, old: Running) {
+    let .Some(o) = old.line else { return }
+    let .Some(l) = std.mem.take(mut r.line) else { return }
+    if old.own & OWN_RANGE_START != 0 { l.from = o.from.clone() }
+    if old.own & OWN_RANGE_END != 0 { l.to = o.to.clone() }
+    r.line = .Some(move l)
+}
+
+/// Puts what the styles say now about its timeline together with where it was, `old`. `Animation::setTimeline` and
+/// `Animation::OnRangeUpdate`.
+fn Running.take_line(mut r: Running, old: Running, now: f64) {
+    // How far it was, which stays when the timeline is another one.
+    let end = old.timing.end()
+    let share: Option<f64> = if old.local(now) is .Some(t) && end > 0.0 && std.f64.is_finite(end) { .Some(t / end) } else { .None }
+    if r.line is .None {
+        if share is .Some(k) && std.f64.is_finite(r.timing.end()) { r.hold = k * r.timing.end() }
+        r.start = .None
+        r.pending = !r.paused
+        return
+    }
+    let .Some(l) = std.mem.take(mut r.line) else { return }
+    // Without a timeline, which only scripts can take away, nothing runs whatever its styles say.
+    if l.kind is .Never && old.own & OWN_LINE != 0 {
+        r.paused = old.paused
+        r.pending = old.pending
+        r.start = old.start
+        r.hold = old.hold
+    }
+    if old.line is .Some(o) && o.kind == l.kind {
+        l.seen = o.seen
+        l.length = o.length
+        l.id = o.id
+        l.aligned = o.aligned || (l.from != o.from || l.to != o.to) && !old.paused || old.paused && !r.paused
+        l.has_hold = o.has_hold
+        if old.paused && !r.paused && l.kind != .Never { r.pending = true }
+        if !old.paused && r.paused {
+            // Where it is now is where it rests, if it is anywhere yet.
+            l.has_hold = o.has_hold || old.local(now).is_some()
+            if l.has_hold { r.start = .None }
+            r.pending = !l.has_hold
+        }
+        r.timing = l.timing(r.rate)
+    } else {
+        r.timing = l.timing(r.rate)
+        r.start = .None
+        r.pending = !r.paused
+        r.hold = 0.0
+        if share is .Some(k) && (l.kind is .Never || old.paused) {
+            // The way is as long as the effect until the first look at the timeline.
+            let way = if l.kind is .Never { r.timing.end() } else { 1.0 }
+            r.hold = if std.f64.is_finite(way) { k * way } else { 0.0 }
+            l.length = 1.0
+            l.has_hold = true
+        }
+    }
+    r.line = .Some(move l)
+}
+
+/// Tells row `i` where its timeline is.
+pub fn Styles.follow(mut s: Styles, doc: nt.dom.Doc, i: u64, seen: Option<Seen>) -> bool {
+    let shown = s.motion.rows[i].shown
+    let waits = s.motion.rows[i].pending
+    let moved = s.motion.rows[i].follow(seen)
+    let rekeyed = s.settle_keys(i)
+    if !moved && !rekeyed { return false }
+    let r = s.motion.rows[i]
+    let now = s.motion.now
+    if s.motion.rows[i].held { s.motion.calls = true }
+    if waits && !s.motion.rows[i].pending { s.motion.began = now }
+    let node = r.node
+    if r.moment(now) == shown && !rekeyed || !lives(doc, node) { return false }
+    s.tracking.mark(doc, node, TICK)
+    true
+}
+
+/// Says whether the name that row `i` follows is declared nowhere. Such an animation has no timeline at all and shows its first keyframe,
+/// while one whose timeline can't scroll shows nothing. Answers whether that is new.
+pub fn Styles.lose_line(mut s: Styles, doc: nt.dom.Doc, i: u64, is_lost: bool) -> bool {
+    let .Some(l) = std.mem.take(mut s.motion.rows[i].line) else { return false }
+    let is_new = l.is_lost != is_lost
+    if is_new {
+        l.is_lost = is_lost
+        l.seen = .None
+        if s.motion.rows[i].start.is_none() && !s.motion.rows[i].paused {
+            if is_lost && !l.has_hold { s.motion.rows[i].hold = 0.0 }
+            l.has_hold = is_lost
+        }
+        s.motion.rows[i].timing = l.timing(s.motion.rows[i].rate)
+        let node = s.motion.rows[i].node
+        if lives(doc, node) { s.tracking.mark(doc, node, TICK) }
+    }
+    s.motion.rows[i].line = .Some(move l)
+    is_new
+}
+
+/// Whether anything follows scrolling.
+pub fn Motion.follows(m: Motion) -> bool { m.lines != 0 && m.rows.any({ r => r.used && r.line.is_some() }) }
+
+/// What `animation-timeline` and `animation-range` say about the `i`th animation, whose timing is `given`.
+fn line_at(g: RareGroup, i: u64, given: Timing) -> Option<Line> {
+    let kind = line_kind(repeated(g.get(nt.css.prop.ANIMATION_TIMELINE), i)?)?
+    let length = repeated(g.get(nt.css.prop.ANIMATION_DURATION), i)
+    let has_hold = kind is .Never
+    .Some(Line {
+        kind: move kind, has_hold, given: given.clone(), is_auto: length is .None || length is .Some(v) && v.is_kw(nt.css.kw.AUTO)
+        from: line_edge(repeated(g.get(nt.css.prop.ANIMATION_RANGE_START), i), 0.0), to: line_edge(repeated(g.get(nt.css.prop.ANIMATION_RANGE_END), i), 100.0)
+    })
+}
+
+/// `None` for `auto`, the clock of the document.
+priv fn line_kind(v: nt.css.Value) -> Option<LineKind> {
+    match v {
+        .Ident(name) => .Some(.Named { name: name.clone() })
+        .Kw(k) => if k.raw == nt.css.kw.NONE { .Some(.Never) } else { .None }
+        .Func { name, args } => {
+            let (axis, from) = (LineAxis.Block, LineFrom.Nearest)
+            let insets: Vec<Option<nt.css.Value>> = []
+            for a in args {
+                if a is .List { items, .. } { for x in items { follow_word(x, mut axis, mut from, mut insets) } } else { follow_word(a, mut axis, mut from, mut insets) }
+            }
+            if name.raw == nt.css.kw.SCROLL { return .Some(.Scroll { from, axis }) }
+            let (start, end) = inset_pair(move insets)
+            .Some(.View { axis, start: move start, end: move end })
+        }
+        _ => .None
+    }
+}
+
+priv fn follow_word(v: nt.css.Value, mut axis: LineAxis, mut from: LineFrom, mut insets: Vec<Option<nt.css.Value>>) {
+    let .Kw(k) = v else { insets.push(.Some(v.clone())); return }
+    match k.raw {
+        nt.css.kw.AUTO => insets.push(.None)
+        nt.css.kw.ROOT => { from = .Root }
+        nt.css.kw.SELF => { from = .Own }
+        nt.css.kw.NEAREST => { from = .Nearest }
+        _ => { axis = axis_of(v) }
+    }
+}
+
+priv fn inset_pair(move insets: Vec<Option<nt.css.Value>>) -> (Option<nt.css.Value>, Option<nt.css.Value>) {
+    if insets.is_empty() { return (.None, .None) }
+    let last = insets[insets.len() - 1].clone()
+    (insets[0].clone(), move last)
+}
+
+/// One of `scroll-timeline-axis`.
+pub fn axis_of(v: nt.css.Value) -> LineAxis {
+    if v.is_kw(nt.css.kw.INLINE) { .Inline } else if v.is_kw(nt.css.kw.X) { .X } else if v.is_kw(nt.css.kw.Y) { .Y } else { .Block }
+}
+
+/// One of `view-timeline-inset`.
+priv fn insets_of(v: nt.css.Value) -> (Option<nt.css.Value>, Option<nt.css.Value>) {
+    if v is .List { items, .. } && items.len() == 2 { return (unless_kw(items[0]), unless_kw(items[1])) }
+    (unless_kw(v), unless_kw(v))
+}
+
+/// `None` for `auto`.
+priv fn unless_kw(v: nt.css.Value) -> Option<nt.css.Value> { if v.is_kw(nt.css.kw.AUTO) { .None } else { .Some(v.clone()) } }
+
+/// One of `animation-range-start` or `animation-range-end`. A range without an offset goes to `usual` percent of it.
+pub fn line_edge(v: Option<nt.css.Value>, usual: f64) -> Option<LineEdge> {
+    let one = v?
+    if one.is_kw(nt.css.kw.NORMAL) { return .None }
+    let whole = nt.css.Value.num(usual, .Percent)
+    if one is .List { sep, items } && sep == .Space && items.len() == 2 { return .Some(LineEdge { range: line_range_of(items[0]), offset: items[1].clone() }) }
+    if one is .Kw(_) { return .Some(LineEdge { range: line_range_of(one), offset: move whole }) }
+    .Some(LineEdge { range: .Whole, offset: one.clone() })
+}
+
+priv fn line_range_of(v: nt.css.Value) -> LineRange { if v is .Kw(k) { range_named(k.name()) } else { .Whole } }
+
+pub fn range_named(name: view str) -> LineRange {
+    match name { "cover" => .Cover, "contain" => .Contain, "entry" => .Entry, "exit" => .Exit, "entry-crossing" => .EntryCrossing, "exit-crossing" => .ExitCrossing, "scroll" => .Scroll, _ => .Whole }
+}
+pub fn LineRange.name(r: LineRange) -> str {
+    match r { .Whole => "", .Cover => "cover", .Contain => "contain", .Entry => "entry", .Exit => "exit", .EntryCrossing => "entry-crossing", .ExitCrossing => "exit-crossing", .Scroll => "scroll" }
+}
+
+/// The timeline that a style declares under `name`: that of its scroll container, or the view of the element itself. A name
+/// that is there twice means the last, and a scroll container comes first.
+pub fn Styles.declared_line(s: Styles, id: nt.base.StyleId, name: view str) -> Option<LineKind> {
+    if s.style(id).rare == 0 { return .None }
+    let g = s.rare_of(id)
+    if line_place(g.get(nt.css.prop.SCROLL_TIMELINE_NAME), name) is .Some(i) {
+        let axis = if repeated(g.get(nt.css.prop.SCROLL_TIMELINE_AXIS), i) is .Some(v) { axis_of(v) } else { LineAxis.Block }
+        return .Some(.Scroll { from: .Own, axis })
+    }
+    let i = line_place(g.get(nt.css.prop.VIEW_TIMELINE_NAME), name)?
+    let axis = if repeated(g.get(nt.css.prop.VIEW_TIMELINE_AXIS), i) is .Some(v) { axis_of(v) } else { LineAxis.Block }
+    let start: Option<nt.css.Value> = .None
+    let end: Option<nt.css.Value> = .None
+    if repeated(g.get(nt.css.prop.VIEW_TIMELINE_INSET), i) is .Some(v) {
+        let (a, b) = insets_of(v)
+        start = move a
+        end = move b
+    }
+    .Some(.View { axis, start: move start, end: move end })
+}
+
+/// Whether `timeline-scope` of a style names it.
+pub fn Styles.scopes_line(s: Styles, id: nt.base.StyleId, name: view str) -> bool {
+    if s.style(id).rare == 0 { return false }
+    let v = s.rare_of(id).get(nt.css.prop.TIMELINE_SCOPE)
+    v is .Some(x) && x.is_kw(nt.css.kw.ALL) || line_place(v, name).is_some()
+}
+
+priv fn line_place(v: Option<view nt.css.Value>, name: view str) -> Option<u64> {
+    let .Some(x) = v else { return .None }
+    let found: Option<u64> = .None
+    match x {
+        .Ident(n) => if n == name { found = .Some(0) }
+        .List { items, .. } => for i in 0..items.len() { if items[i] is .Ident(n) && n == name { found = .Some(i) } }
+        _ => {}
+    }
+    found
+}
+
+/// What a script says about the timeline of the animation in row `i`: `kind` is `None` for the clock. The rest is as in
+/// [[Line]]. Styles leave alone from then on a timeline that isn't theirs, and what `ranged` says of the range: 1 for its start, 2 for its end.
+pub struct Bound { pub kind: Option<LineKind>, pub id: Option<u32>, pub from: Option<LineEdge>, pub to: Option<LineEdge>, pub aligned: bool, pub has_hold: bool, pub is_auto: bool, pub is_paused: bool, pub ranged: u32, pub seen: Option<Seen> }
+
+pub fn Styles.bind_line(mut s: Styles, doc: nt.dom.Doc, i: u64, move b: Bound) {
+    let r = s.motion.rows[i]
+    let node = r.node
+    let given = if r.line is .Some(l) { l.given.clone() } else { r.timing.clone() }
+    // Without a number it follows none, though its name may get a timeline yet.
+    let same_line = match r.line { .Some(l) => l.id == b.id && (b.id.is_some() || b.kind == .Some(.Never)), .None => b.kind.is_none() }
+    let old_kind = if same_line && r.line is .Some(l) { Option<LineKind>.Some(l.kind.clone()) } else { Option<LineKind>.None }
+    if !same_line { s.motion.rows[i].own |= OWN_LINE }
+    if b.ranged & 1 != 0 { s.motion.rows[i].own |= OWN_RANGE_START }
+    if b.ranged & 2 != 0 { s.motion.rows[i].own |= OWN_RANGE_END }
+    s.motion.rows[i].paused = b.is_paused
+    if b.kind is .Some(kind) {
+        let l = Line { kind: old_kind ?? kind.clone(), from: b.from, to: b.to, given: move given, is_auto: b.is_auto, seen: b.seen, length: if b.seen is .Some(x) { x.length() } else { NO_LENGTH }, aligned: b.aligned, has_hold: b.has_hold, id: b.id }
+        s.motion.rows[i].timing = l.timing(s.motion.rows[i].rate)
+        if s.motion.rows[i].line.is_none() { s.motion.note_line() }
+        s.motion.rows[i].line = .Some(move l)
+    } else {
+        s.motion.rows[i].timing = move given
+        s.motion.rows[i].line = .None
+        let _ = s.settle_keys(i)
+    }
+    s.motion.unshown = true
+    s.motion.bound = true
+    if node.at() < s.nodes.len() && lives(doc, node) { s.tracking.mark(doc, node, TICK) }
+}
+
+/// Notes the number of the timeline of row `i` for scripts.
+pub fn Styles.name_line(mut s: Styles, i: u64, id: Option<u32>) {
+    let .Some(l) = std.mem.take(mut s.motion.rows[i].line) else { return }
+    l.id = id
+    s.motion.rows[i].line = .Some(move l)
+}
+
+/// As in a style sheet. See [[line_edge]].
+pub fn edge_text(e: Option<LineEdge>) -> str {
+    let .Some(x) = e else { return "normal" }
+    if x.range == .Whole { "${x.offset}" } else { "${x.range.name()} ${x.offset}" }
+}
+
+/// The timeline of a `ViewTimeline`, with the text of a `view-timeline-inset`.
+pub fn view_line(axis: LineAxis, insets: view str) -> LineKind {
+    let out: Vec<nt.css.PropValue> = []
+    let all = nt.css.Span { start: 0, end: insets.len().to_u32() }
+    if nt.css.parse_property(nt.css.PropId { raw: nt.css.prop.VIEW_TIMELINE_INSET }, insets, all, nt.css.ParseOptions { quirks: false }, mut out) && out.len() == 1 {
+        let (start, end) = insets_of(out[0].value)
+        return .View { axis, start: move start, end: move end }
+    }
+    .View { axis, start: .None, end: .None }
+}

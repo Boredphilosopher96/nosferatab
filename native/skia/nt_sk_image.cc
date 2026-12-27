@@ -559,9 +559,22 @@ void draw_filter_image(SkCanvas &canvas, uint32_t id, const SkRect &from, const 
 void draw_image(SkCanvas &canvas, uint32_t id, const SkRect &from, const SkRect &to, uint32_t sampling, const SkPaint *paint) {
   if (sampling == kInFilter) return draw_filter_image(canvas, id, from, to);
   if (is_canvas(id)) {
-    // Chromium scales canvases without alpha with exact weights, and others as images.
+    // Chromium's compositor draws canvases as viz's SoftwareRenderer does. It replaces what is below those without
+    // alpha, which also scales them with exact weights. Others on a page are scaled as images, but for WebGL.
     sk_sp<SkImage> image = nt_sk_canvas_image(id);
-    if (image && image->isOpaque()) return canvas.drawImageRect(image, from, to, sampler(sampling != 0), nullptr, SkCanvas::kFast_SrcRectConstraint);
+    const bool low_first = nt_sk_canvas_low_first(id), solid = image && (image->isOpaque() || nt_sk_canvas_is_solid(id));
+    if (image && !paint && (low_first || solid)) {
+      SkAutoCanvasRestore restore(&canvas, true);
+      canvas.translate(to.centerX(), to.centerY());
+      // WebGL's pictures are upside down there, which decides how weights between rows round.
+      canvas.scale(to.width(), low_first ? -to.height() : to.height());
+      SkRect part = from;
+      if (low_first) part.fTop = float(image->height()) - from.fBottom, part.fBottom = float(image->height()) - from.fTop;
+      SkPaint how;
+      how.setAntiAlias(true);
+      if (solid) how.setBlendMode(SkBlendMode::kSrc);
+      return canvas.drawImageRect(image, part, SkRect::MakeXYWH(-0.5f, -0.5f, 1, 1), sampler(sampling != 0), &how, SkCanvas::kStrict_SrcRectConstraint);
+    }
   }
   SkISize size;
   SkEncodedOrigin turn;
@@ -634,6 +647,27 @@ void draw_image_tiles(SkCanvas &canvas, uint32_t id, uint32_t sampling, const Sk
 
 extern "C" {
 
+int32_t nt_sk_image_read(uint32_t id, uint32_t w, uint32_t h, uint32_t how, uint8_t *out, size_t len) {
+  std::shared_ptr<const File> file;
+  {
+    std::lock_guard l(store().lock);
+    auto f = store().files.find(id);
+    if (f == store().files.end()) return 0;
+    file = f->second;
+  }
+  if (file->size != SkISize::Make(int(w), int(h)) || len != size_t(w) * h * 4) return 0;
+  std::unique_ptr<SkCodec> codec = codec_of(file->bytes);
+  if (!codec) return 0;
+  const SkAlphaType alpha = codec->getInfo().alphaType() == kOpaque_SkAlphaType ? kOpaque_SkAlphaType : how & 1 ? kPremul_SkAlphaType : kUnpremul_SkAlphaType;
+  const SkImageInfo info = SkImageInfo::Make(codec->dimensions(), kRGBA_8888_SkColorType, alpha, how & 2 ? SkColorSpace::MakeSRGB() : nullptr);
+  SkPixmap whole(info.makeDimensions(file->size), out, size_t(w) * 4);
+  SkBitmap stored;
+  const bool turns = file->origin != kTopLeft_SkEncodedOrigin;
+  if (turns && (info.computeMinByteSize() > kLargest || !stored.tryAllocPixels(info))) return 0;
+  const SkCodec::Result r = codec->getPixels(turns ? stored.pixmap() : whole);
+  if (r != SkCodec::kSuccess && r != SkCodec::kIncompleteInput && r != SkCodec::kErrorInInput) return 0;
+  return !turns || SkPixmapUtils::Orient(whole, stored.pixmap(), file->origin);
+}
 int32_t nt_sk_image_put(uint32_t id, const uint8_t *p, size_t n, uint32_t orientation) {
   if (orientation < 1 || orientation > 8) return 0;
   Store &s = store();

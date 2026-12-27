@@ -214,7 +214,7 @@ struct Temp { uint32_t serial; const void *where; };
 
 // A class written in JavaScript whose objects a structured clone keeps, see nt_v8_clone_maker.
 struct Clonable { std::string name; v8::Global<v8::Object> prototype; v8::Global<v8::Function> save, make; };
-struct Tried { std::string url; int line = 0, column = 0; };
+struct Tried { std::string url; int line = 0, column = 0; std::string what; };
 struct World {
   nt_v8_rt *rt;
   Group *group;
@@ -235,12 +235,19 @@ struct World {
   v8::Global<v8::Function> stand_in;  // asks the host for what a window of another origin shows here
   std::vector<bool> ready;  // interfaces that were set up here
   bool bars_code = false;    // `eval` fails here, see nt_v8_code_limit
+  bool bars_wasm = false, watches_wasm = false;
+  v8::Global<v8::Function> trust;  // what becomes of a text before it is compiled, see nt_v8_code_trust
   std::vector<Tried> barred;  // who tried, or did where that is only watched
   uint64_t loaded = 0;      // the groups of late members that are here, one bit each
   std::unordered_map<uint32_t, v8::Global<v8::Function>> makers;  // by group, see Method::each
+  std::vector<v8::Global<Value>> stand_ins;  // by interface: what its setup put in its place, or nothing
   std::vector<v8::Global<v8::Object>> patterns;  // by interface: an object to copy, which no script sees
   v8::Global<v8::Object> own[4];  // the same by Own
   size_t born = 0;  // the heap's size when it was opened
+  // What nt_v8_terms gave the scripts here, each once. A script has only the place in this list, counted from 1,
+  // because V8 compares that before it takes a script that it already knows, and keeps those for long. A policy's
+  // nonce is another one each time, so each load of a page compiled all its scripts again and left them behind.
+  std::vector<std::string> terms;
   size_t ended = 0;  // wrappers of nodes that went since give_back made `nodes` smaller
   // By node id: the slot that V8 keeps for the wrapper's handle, or null. So a getter goes from a node to
   // its object without the row, whose place the object knows.
@@ -413,6 +420,7 @@ struct Known {
   std::shared_ptr<const SharedText> text;  // the same if it is long enough
   std::string url;
   uint32_t line;
+  uint32_t terms;  // see World::terms
   // One of them.
   v8::Global<v8::UnboundScript> script;
   v8::Global<v8::UnboundModuleScript> module;
@@ -469,6 +477,7 @@ struct nt_v8_rt {
   size_t cleaned = 0;   // the heap's size after the last nt_v8_collect
   size_t left = 0;      // the same after the last full collection, whoever began it
   std::array<Key, 256> keys;  // names of properties that the host has read lately
+  size_t bare = SIZE_MAX / 4;  // the smallest that the heap was after a collection of closed worlds, since the last without compiled scripts
   bool litter = false;  // a world was closed since
   std::vector<Temp> temps;
   uint32_t serial = 0;
@@ -480,6 +489,7 @@ struct nt_v8_rt {
   Frame *frame = nullptr;
   // The call in short form that the host is in, see quick_called, and its answer.
   World *short_world = nullptr;
+  int64_t acts_for = -1;
   uint32_t changed = 0, made_iface = 0;
   nt_v8_node made{};
   Fresh fresh;

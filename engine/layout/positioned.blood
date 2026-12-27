@@ -31,7 +31,7 @@ priv struct Positioned {
 
 /// A placeholder that the walk has met. `at` is relative to the page, and `edges` are the page's too.
 @derive(Copy)
-priv struct Waiting {
+struct Waiting {
     box: BoxId
     is_fixed: bool
     at: nt.base.Point
@@ -40,6 +40,8 @@ priv struct Waiting {
     /// Row in `Work.areas` plus 1, if the box that owns it is the one that named an area for it.
     area: u32
     next: u32
+    /// The box that owns it.
+    holder: BoxId
 }
 
 /// A box around the current place of the walk that can own out-of-flow boxes, with the list of those
@@ -51,6 +53,8 @@ struct Owner {
     spots: u32, late: u32
     /// What percentages of an out-of-flow box refer to.
     base: Option<nt.base.Lu>
+    /// The row in `Walk.fields` plus 1 of the columns it is in.
+    field: u32
 }
 
 /// What an inline containing block covers on the first and the last of its lines.
@@ -64,6 +68,12 @@ struct Walk {
     /// Boxes without any of these flags have nothing for the walk in them.
     wanted: u32
     anchors: Anchors
+    /// The boxes with columns around the current place.
+    fields: Vec<Field>
+    /// Those that may go on in the next columns around them.
+    parked: Vec<Field>
+    /// How far `position: relative` moved the boxes around the current place that are in columns.
+    moved: nt.base.Point
     /// Some box may have to move when something is scrolled.
     follows: bool
     /// By box, the row in `Work.anchored` plus 1 that earlier layouts have for it.
@@ -85,7 +95,7 @@ priv fn place_positioned(mut w: Work, p: Reads, mut styles: nt.style.Styles, mut
         w.anchored.clear()
         return false
     }
-    let nothing = Waiting { box: BoxId.none(), is_fixed: false, at: nt.base.Point { x: zero(), y: zero() }, edges: TOP_LEFT, inline: BoxId.none(), area: 0, next: 0 }
+    let nothing = Waiting { box: BoxId.none(), is_fixed: false, at: nt.base.Point { x: zero(), y: zero() }, edges: TOP_LEFT, inline: BoxId.none(), area: 0, next: 0, holder: BoxId.none() }
     let is_on = styles.anchor_use.boxes
     if is_on {
         for x in styles.openers {
@@ -96,7 +106,7 @@ priv fn place_positioned(mut w: Work, p: Reads, mut styles: nt.style.Styles, mut
     let anchors = Anchors.new(styles.text.key, is_on, Input { doc: p.doc, styles, images: p.images, boxes, viewport: p.viewport })
     let s = Walk {
         waiting: [nothing], owners: [], inlines: [], wanted: if is_on { POSITIONED_BELOW | ANCHOR_BELOW } else { POSITIONED_BELOW }
-        anchors: move anchors, follows: false, old_rows: move old_rows, used_rows: Vec.filled(w.anchored.len(), false), base: .None
+        anchors: move anchors, fields: [], parked: [], moved: nt.base.Point { x: zero(), y: zero() }, follows: false, old_rows: move old_rows, used_rows: Vec.filled(w.anchored.len(), false), base: .None
     }
     walk_results(mut w, p, mut styles, mut boxes, mut s, root, nt.base.Point { x: zero(), y: zero() }, boxes.inside(VIEWPORT_BOX), ResultId.none())
     if !w.anchored.is_empty() {
@@ -140,17 +150,38 @@ priv fn walk_results(
         if row.kind == .Inline {
             // A line without content is no line, so an element does not reach down to it.
             let is_shown = line.is_none() || w.item(line).first_baseline.is_some()
-            if row.has(HOLDS_ABSOLUTE) { s.cover(item.box, line, is_shown, nt.base.Rect { x: at.x, y: at.y, w: size.w, h: size.h }) }
+            if row.has(HOLDS_ABSOLUTE) {
+                let there = s.in_strip(at)
+                s.cover(item.box, line, is_shown, nt.base.Rect { x: there.x, y: there.y, w: size.w, h: size.h })
+            }
         } else { owns = !row.has(ANONYMOUS) }
     }
     let up: Option<Owner> = if s.owners.is_empty() { .None } else { .Some(s.owners[s.owners.len() - 1]) }
-    if owns { s.owners.push(Owner { box: item.box, result, at, size, first: 0, last: 0, spots: from.to_u32(), late: 0, base: s.base }) }
+    let field = s.current_field()
+    let moved = s.moved
+    if field != 0 && !item.box.is_none() {
+        let base = if s.owners.is_empty() { zero() } else { s.owners[s.owners.len() - 1].size.w }
+        s.moved = point_after(s.moved, relative_offset(styles, boxes.get(item.box).style, base, .None, false))
+    }
+    if owns {
+        s.owners.push(Owner { box: item.box, result, at, size, first: 0, last: 0, spots: from.to_u32(), late: 0, base: s.base, field })
+        if field != 0 && boxes.get(item.box).has(HOLDS_ABSOLUTE | HOLDS_FIXED) {
+            let f = (field - 1).to_u64()
+            let there = s.to_strip(f, point_before(at, s.moved))
+            s.fields[f].pieces.push(OwnerPiece { box: item.box, result, at: there, size, column: s.fields[f].column ?? 0, moved: s.moved })
+        }
+    }
+    let has_field = owns && !w.column_spots.is_empty() && !s.anchors.is_on && s.enter_columns(w, item.box, result, at)
     s.base = .None
     let inlines = s.inlines.len()
     let inner_line = if item.kind == .Line { result } else { line }
     let c = w.content_of(Input { doc: p.doc, styles, images: p.images, boxes, viewport: p.viewport }, result, outer, size)
     let inner = if c.result == result { item } else { w.item(c.result) }
     for k in inner.first_child..inner.first_child + inner.child_count {
+        if has_field {
+            let last = s.fields.len() - 1
+            s.fields[last].column = s.fields[last].column_of(k - inner.first_child)
+        }
         let placed = w.child(k)
         let child = w.item(placed.result)
         let place = to_page(c.frame, nt.base.Rect { x: placed.at.x, y: placed.at.y, w: child.size.w, h: child.size.h }, c.size)
@@ -161,6 +192,7 @@ priv fn walk_results(
     }
     if owns {
         let me = s.owners.len() - 1
+        if has_field { leave_field(mut w, p, mut styles, mut boxes, mut s) }
         s.owners[me].late = s.anchors.spots.len().to_u32()
         // Lines from right to left and grids leave placeholders in another order than that of the document.
         if s.anchors.is_on { s.sort_waiting(me, 0, 0) }
@@ -175,8 +207,10 @@ priv fn walk_results(
             i = s.waiting[i.to_u64()].next
         }
         s.owners.truncate(me)
-        s.inlines.truncate(inlines)
+        // In columns, boxes that go by them are placed later.
+        if field == 0 { s.inlines.truncate(inlines) }
     }
+    s.moved = moved
     if s.anchors.is_on && !item.box.is_none() { s.leave_box(w, Input { doc: p.doc, styles, images: p.images, boxes, viewport: p.viewport }, item, size, at, from, up) }
 }
 
@@ -190,6 +224,13 @@ fn owner_box(input: Input, box: BoxId) -> BoxId {
     holder
 }
 
+/// The row in `Walk.fields` plus 1 of the columns that the walk is in, and not in a box that spans them all.
+@inline fn Walk.current_field(s: Walk) -> u32 {
+    if s.fields.is_empty() || s.fields[s.fields.len() - 1].column.is_none() { 0 } else { s.fields.len().to_u32() }
+}
+
+@inline priv fn Walk.in_strip(s: Walk, at: nt.base.Point) -> nt.base.Point { if s.current_field() == 0 { at } else { s.to_strip(s.fields.len() - 1, point_before(at, s.moved)) } }
+
 /// Adds a placeholder to the list of the box that will own it.
 priv fn Walk.wait(mut s: Walk, input: Input, box: BoxId, at: nt.base.Point, edges: StaticEdges, area: u32) {
     let holder = owner_box(input, box)
@@ -201,12 +242,16 @@ priv fn Walk.wait(mut s: Walk, input: Input, box: BoxId, at: nt.base.Point, edge
     }
     let k = s.owners.len() - 1
     while k > 0 && s.owners[k].box != holder { k -= 1 }
-    // The box that left the placeholder is the innermost owner.
-    let counts = inline.is_none() && k + 1 == s.owners.len()
+    let is_fixed = input.styles.box_of(input.style_of(box)).position == .Fixed
+    let it = Waiting { box, is_fixed, at, edges, inline, area: if inline.is_none() && k + 1 == s.owners.len() { area } else { 0 }, next: 0, holder }
+    let here = s.current_field()
+    if here != 0 && !inline.is_none() && s.fields[(here - 1).to_u64()].box == holder { return s.wait_in_field((here - 1).to_u64(), it) }
+    if s.owners[k].box == holder && s.owners[k].field != 0 { return s.wait_in_field((s.owners[k].field - 1).to_u64(), it) }
+    if s.owners[k].box != holder && s.field_with(holder) is .Some(f) { return s.wait_in_field(f, it) }
     let id = s.waiting.len().to_u32()
     let last = s.owners[k].last
     let next = if last == 0 { 0 } else { s.waiting[last.to_u64()].next }
-    s.waiting.push(Waiting { box, is_fixed: input.styles.box_of(input.style_of(box)).position == .Fixed, at, edges, inline, area: if counts { area } else { 0 }, next })
+    s.waiting.push(Waiting { next, ..it })
     if last == 0 { s.owners[k].first = id } else { s.waiting[last.to_u64()].next = id }
     s.owners[k].last = id
 }
@@ -272,7 +317,7 @@ priv struct Containing {
     limits: nt.style.Sides<nt.base.Lu>
 }
 
-priv fn Walk.containing(s: Walk, input: Input, owner: Owner, inline: BoxId, is_fixed: bool) -> Containing {
+fn Walk.containing(s: Walk, input: Input, owner: Owner, inline: BoxId, is_fixed: bool) -> Containing {
     let row = input.boxes.get(owner.box)
     let frame = input.boxes.inside(owner.box)
     let style = input.boxes.get(input.boxes.core(owner.box)).style
@@ -524,7 +569,7 @@ priv fn resolve_self(styles: nt.style.Styles, a: nt.style.Align, item: nt.base.S
 
 /// `align-self` or `justify-self` as positioned boxes take them.
 @derive(Copy)
-priv struct SelfAlign {
+struct SelfAlign {
     how: nt.style.Align
     /// `anchor-center`, which is `center` without an anchor.
     by_anchor: bool
@@ -542,7 +587,7 @@ priv fn own_alignment(styles: nt.style.Styles, style: nt.base.StyleId, across_: 
 
 /// What the style of a box and its anchors add to its insets.
 @derive(Copy)
-priv struct Pull {
+struct Pull {
     /// Insets and margins of `auto` count as 0.
     zero_x: bool
     zero_y: bool
@@ -553,13 +598,13 @@ priv struct Pull {
     y: SelfAlign
 }
 
-priv fn Pull.plain(styles: nt.style.Styles, style: nt.base.StyleId) -> Pull {
+fn Pull.plain(styles: nt.style.Styles, style: nt.base.StyleId) -> Pull {
     Pull { zero_x: false, zero_y: false, center_x: .None, center_y: .None, x: own_alignment(styles, style, true), y: own_alignment(styles, style, false) }
 }
 
 /// A positioned box with its size and place.
 @derive(Copy)
-priv struct Settled {
+struct Settled {
     result: ResultId
     /// Of its border box in the containing block.
     at: nt.base.Point

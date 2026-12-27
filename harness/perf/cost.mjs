@@ -102,9 +102,10 @@ class Counted {
 
   async count() { await this.idle(); this.control('-i', 'on'); }
 
-  async idle() {
+  // Until the program has done nothing for so many ms.
+  async idle(ms = 400) {
     const used = () => { const f = fs.readFileSync(`/proc/${this.server.child.pid}/stat`, 'utf8').split(') ')[1].split(' '); return Number(f[11]) + Number(f[12]); };
-    for (let before = used(), calm = 0; calm < 8;) {
+    for (let before = used(), calm = 0; calm * 50 < ms;) {
       await sleep(50);
       const now = used();
       calm = now === before ? calm + 1 : 0;
@@ -112,11 +113,13 @@ class Counted {
     }
   }
 
-  async step(name, limit, act) {
+  async step(name, limit, act, rests = false) {
     limits.set(name, limit);
     // Else a step sometimes pays for the garbage of the one before.
     if (this.page.session) await this.page.send('HeapProfiler.collectGarbage');
-    await this.idle();
+    // A page that is left alone collects its garbage after 1 s, a heavy one gives memory back after 2 s, and V8 marks by
+    // itself some seconds later. A long step pays for what is still to come, so it starts between them.
+    await this.idle(rests ? 2300 : 400);
     this.control('-z');
     await act();
     await this.idle();
@@ -176,14 +179,14 @@ const useReact = (site) => (exe, cpu) => session(exe, cpu, async (c, page) => {
   // The browser stops a script after 15 s, which leaves a page that is half built and cheap to draw.
   if (!(await page.eval(`document.querySelector('${chart}').textContent.includes('Users')`))) throw new Error('the chart shows nothing when hovered, so the React page is broken, or a script of it took over 15 s on this machine');
   await c.count();
-  await c.step('hover a React chart, 5 points', LIMIT_WIDE, async () => { for (let i = 0; i < 5; i++) await hover(i); });
+  await c.step('hover a React chart, 5 points', LIMIT_WIDE, async () => { for (let i = 0; i < 5; i++) await hover(i); }, true);
   [x, y] = await middle(table);
   await mouse('mouseMoved', x, y);
   const top = () => page.eval(`document.querySelector('${table}').scrollTop`);
   const scroll = async () => { await mouse('mouseWheel', x, y, { deltaX: 0, deltaY: 400 }); await frame(); await shot(); };
   for (let i = 0; i < 3; i++) await scroll();
   const from = await top();
-  await c.step('scroll a React table, 5 turns', LIMIT_WIDE, async () => { for (let i = 0; i < 5; i++) await scroll(); });
+  await c.step('scroll a React table, 5 turns', LIMIT_WIDE, async () => { for (let i = 0; i < 5; i++) await scroll(); }, true);
   if (await top() !== from + 2000) throw new Error(`the table scrolled from ${from} to ${await top()} instead of by 2000`);
 }, true);
 
