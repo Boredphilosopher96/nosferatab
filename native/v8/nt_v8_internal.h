@@ -136,14 +136,14 @@ class StyleNames {
   // again.
   Name &at(Local<v8::String> s) {
     if (!all_) all_.reset(new Name[kCount]);
-    size_t i = size_t(uint64_t(v8::internal::ValueHelper::ValueAsAddress(*s)) * 0x9e3779b97f4a7c15u >> 56);
+    size_t i = size_t(uint64_t(v8::internal::ValueHelper::ValueAsAddress(*s)) * 0x9e3779b97f4a7c15u >> 54);
     if (all_[i].string == s) return all_[i];
     size_t other = i ^ 1;
     return all_[other].string == s || all_[other].string.IsEmpty() || (++turn_ & 1) ? all_[other] : all_[i];
   }
 
  private:
-  static constexpr size_t kCount = 256;
+  static constexpr size_t kCount = 1024;  // twice as many as a computed style has names
   std::unique_ptr<Name[]> all_;
   uint32_t turn_ = 0;
 };
@@ -188,6 +188,8 @@ struct Loan {
   // `document.activeElement` when the host was last asked, 0 for null.
   uint32_t active = kNotAsked;
   static constexpr uint32_t kNotAsked = UINT32_MAX;
+  // The `length` of one computed style: of which node and pseudo-element, as style_kind has it.
+  uint32_t styled = 0, styled_kind = 0, styled_length = 0;
 };
 struct Interface {
   uint32_t blank = 0;          // the identity of a new object whose constructor has not answered yet
@@ -450,6 +452,7 @@ struct nt_v8_rt {
   v8::Global<v8::Context> last_context;
   World *last_world = nullptr;
   StyleNames style_names;
+  std::vector<v8::Global<v8::String>> computed_names;  // what a computed style lists, as far as somebody asked, without custom properties
   uint32_t own_iface[4] = {UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};  // by Own, once there is one
   int32_t window = -1;
   bool hosted = false;         // nt_v8_mark_hosted was called
