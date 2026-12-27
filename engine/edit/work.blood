@@ -1,0 +1,726 @@
+/// An editing command at work: changes to the tree that can be undone, and the selection that it leaves.
+/// After Blink's core/editing/commands/composite_edit_command.cc.
+namespace nt.edit
+
+/// A command gives up, because what it works on is gone or can't be edited. What it did until then stays.
+pub enum Halt { Stop }
+
+/// What a command starts with, and keeps until its end.
+pub struct Work {
+    /// All changes, in order.
+    pub steps: Vec<nt.page.Step>
+    /// The selection that the command leaves.
+    pub anchor: Place
+    pub focus: Place
+    /// How text will look that is typed next.
+    pub typing: Option<Look>
+    /// `div` or `p`, for new paragraphs.
+    pub block: nt.base.Atom
+    /// Styles go to `style` attributes instead of elements such as `b`.
+    pub css: bool
+    /// Places that move with what is around them.
+    kept: Vec<Kept>
+}
+
+@derive(Copy)
+struct Kept { range: u32, place: Place, point: nt.dom.Point }
+
+pub fn Work.new(anchor: Place, focus: Place) -> Work { Work { steps: [], anchor, focus, typing: .None, block: nt.base.names.DIV, css: false, kept: [] } }
+
+/// Selects something else before a command.
+pub fn Work.pick(mut w: Work, anchor: Place, focus: Place) { w.select(anchor, focus) }
+
+/// Lets go of the places that were kept.
+pub fn Work.finish(mut w: Work, mut p: nt.page.Page) {
+    for k in w.kept { if !k.place.is_none() { p.doc.drop_range(k.range) } }
+    w.kept.clear()
+}
+
+fn lay(mut p: nt.page.Page) needs { nt.text.Shaper } { p.bring_to(.Paint) }
+
+fn stop_if(x: bool) fails { Halt } { if x { fail .Stop } }
+
+fn found(n: Option<nt.base.NodeId>) -> nt.base.NodeId fails { Halt } {
+    let .Some(x) = n else { fail .Stop }
+    x
+}
+
+// Places that move with the tree
+
+fn Work.keep(mut w: Work, mut p: nt.page.Page, a: Place) -> u64 {
+    let k = Kept { range: 0, place: a, point: nt.dom.Point { node: NONE, offset: 0 } }
+    if !a.is_none() && !holder(p, a).is_none() {
+        k.point = point_of(p, a)
+        k.range = p.doc.add_range()
+        p.doc.set_range(k.range, k.point, k.point)
+    } else { k.place = NOWHERE }
+    w.kept.push(k)
+    w.kept.len() - 1
+}
+
+/// Where a kept place is now.
+fn Work.kept_at(w: Work, p: nt.page.Page, id: u64) -> Place {
+    let k = w.kept[id]
+    if k.place.is_none() { return NOWHERE }
+    let (at, _) = p.doc.range(k.range)
+    if at == k.point && point_of(p, k.place) == at { k.place } else { at_point(at) }
+}
+
+// The selection
+
+/// A selection between places where a caret can be. VisibleSelection.
+@derive(Copy, Eq)
+pub struct Sel { pub start: Place, pub end: Place, pub is_forward: bool }
+
+pub fn Sel.is_none(s: Sel) -> bool { s.start.is_none() }
+pub fn Sel.is_caret(s: Sel) -> bool { !s.start.is_none() && s.start == s.end }
+pub fn Sel.is_range(s: Sel) -> bool { s.start != s.end }
+
+priv const NO_SEL: Sel = Sel { start: NOWHERE, end: NOWHERE, is_forward: true }
+
+priv fn is_off(p: nt.page.Page, n: nt.base.NodeId) -> bool {
+    is_html_element(p, n) && match p.doc.attr(n, nt.base.names.CONTENTEDITABLE) { .Some(v) => v.eq_ignore_ascii_case("false"), .None => false }
+}
+priv fn is_beside_off(p: nt.page.Page, a: Place) -> bool { is_root(p, holder(p, a)) && (is_off(p, node_after(p, a)) || is_off(p, node_before(p, a))) }
+
+/// The farthest element around a node that is as editable as it.
+priv fn border_of(p: nt.page.Page, n: nt.base.NodeId) -> nt.base.NodeId {
+    if is_body(p, n) { return n }
+    let is_free = is_editable(p, n)
+    let found = n
+    let at = parent_of(p, n)
+    while !at.is_none() && is_editable(p, at) == is_free {
+        found = at
+        if is_body(p, at) { break }
+        at = parent_of(p, at)
+    }
+    found
+}
+
+/// Keeps the moving end of a selection on the anchor's side of what can be edited.
+priv fn held_focus(p: nt.page.Page, anchor: Place, focus: Place, forward: bool) -> Place {
+    let (a, f) = (holder(p, anchor), holder(p, focus))
+    if a == f { return focus }
+    let (inside, other) = (border_of(p, a), border_of(p, f))
+    if inside == other { return focus }
+    if !is_below(p, other, inside) { return if forward { at_end(p, inside) } else { at_start(inside) } }
+    let border = other
+    let last = other
+    let was_free = is_editable(p, other)
+    let at = parent_of(p, other)
+    while !at.is_none() {
+        if is_editable(p, at) != was_free { border = last }
+        if at == inside || is_body(p, at) { break }
+        was_free = is_editable(p, at)
+        last = at
+        at = parent_of(p, at)
+    }
+    if forward { before(border) } else { after(border) }
+}
+
+/// CreateVisibleSelection.
+pub fn seen_selection(p: nt.page.Page, anchor: Place, focus: Place) -> Sel {
+    if anchor.is_none() { return NO_SEL }
+    let a = seen_at(p, anchor)
+    if anchor == focus { return if a.is_none() { NO_SEL } else { Sel { start: a, end: a, is_forward: true } } }
+    let f = seen_at(p, focus)
+    if a.is_none() && f.is_none() { return NO_SEL }
+    if a.is_none() { a = if is_beside_off(p, anchor) { anchor } else { f } }
+    else if f.is_none() { f = if is_beside_off(p, focus) { focus } else { a } }
+    let forward = order(p, a, f) <= 0
+    if p.doc.tree_root(a.node) != p.doc.tree_root(f.node) { f = a }
+    f = held_focus(p, a, f, forward)
+    let (start, end) = if forward { (a, f) } else { (f, a) }
+    if point_of(p, start) == point_of(p, end) || upstream(p, start) == upstream(p, end) { return Sel { start, end: start, is_forward: true } }
+    let (from, to) = (downstream(p, start), upstream(p, end))
+    if is_editable_at(p, to) && seen_at(p, from).is_none() { from = start }
+    if is_editable_at(p, from) && seen_at(p, to).is_none() { to = end }
+    if order(p, from, to) > 0 {
+        from = start
+        to = end
+    }
+    Sel { start: from, end: to, is_forward: forward }
+}
+
+/// The selection as it is seen.
+pub fn Work.seen(w: Work, mut p: nt.page.Page) -> Sel needs { nt.text.Shaper } {
+    lay(mut p)
+    seen_selection(p, w.anchor, w.focus)
+}
+fn Work.select(mut w: Work, anchor: Place, focus: Place) {
+    w.anchor = anchor
+    w.focus = focus
+}
+fn Work.collapse(mut w: Work, a: Place) { w.select(a, a) }
+fn Work.select_seen(mut w: Work, s: Sel) { if s.is_forward { w.select(s.start, s.end) } else { w.select(s.end, s.start) } }
+fn Work.is_range(w: Work) -> bool { w.anchor != w.focus }
+fn Work.is_caret(w: Work) -> bool { !w.anchor.is_none() && w.anchor == w.focus }
+pub fn Work.is_sound(w: Work, p: nt.page.Page) -> bool { is_valid(p, w.anchor) && is_valid(p, w.focus) }
+/// Its ends in tree order.
+fn Work.start(w: Work, p: nt.page.Page) -> Place { if order(p, w.anchor, w.focus) <= 0 { w.anchor } else { w.focus } }
+fn Work.end(w: Work, p: nt.page.Page) -> Place { if order(p, w.anchor, w.focus) <= 0 { w.focus } else { w.anchor } }
+
+// New nodes
+
+fn new_element(mut p: nt.page.Page, name: nt.base.Atom) -> nt.base.NodeId fails { Halt } { found((try p.doc.create_element(name, .Html)).ok())? }
+fn new_br(mut p: nt.page.Page) -> nt.base.NodeId fails { Halt } { new_element(mut p, nt.base.names.BR)? }
+fn new_text(mut p: nt.page.Page, text: view str) -> nt.base.NodeId fails { Halt } { found((try p.doc.create_text(.Text, text.to_owned())).ok())? }
+fn copy_of(mut p: nt.page.Page, n: nt.base.NodeId, deep: bool) -> nt.base.NodeId fails { Halt } {
+    let made = nt.page.clone_tree(mut p, n, deep)
+    stop_if(made.is_none())?
+    made
+}
+
+// Nodes in and out
+
+fn Work.link(mut w: Work, mut p: nt.page.Page, parent: nt.base.NodeId, n: nt.base.NodeId, next: nt.base.NodeId) {
+    if !parent_of(p, n).is_none() { p.take(mut w.steps, n) }
+    p.put(mut w.steps, parent, n, next)
+}
+
+fn Work.put_before(mut w: Work, mut p: nt.page.Page, n: nt.base.NodeId, next: nt.base.NodeId) fails { Halt } {
+    let up = parent_of(p, next)
+    stop_if(up.is_none() || is_body(p, next) || !is_editable(p, up) && is_connected(p, up))?
+    w.link(mut p, up, n, next)
+}
+
+fn Work.append(mut w: Work, mut p: nt.page.Page, n: nt.base.NodeId, parent: nt.base.NodeId) fails { Halt } {
+    stop_if(!takes_children(p, parent) && !p.is_html(parent, nt.base.names.OBJECT) || !is_editable(p, parent) && is_connected(p, parent))?
+    w.link(mut p, parent, n, NONE)
+}
+
+fn Work.put_after(mut w: Work, mut p: nt.page.Page, n: nt.base.NodeId, prev: nt.base.NodeId) fails { Halt } {
+    let up = parent_of(p, prev)
+    stop_if(up.is_none() || is_body(p, prev))?
+    if last_of(p, up) == prev { w.append(mut p, n, up)? } else { w.put_before(mut p, n, next_of(p, prev))? }
+}
+
+fn Work.put_at(mut w: Work, mut p: nt.page.Page, n: nt.base.NodeId, place: Place) needs { nt.text.Shaper } fails { Halt } {
+    lay(mut p)
+    stop_if(!is_editable_at(p, place))?
+    let a = anchored(p, place)
+    if takes_children(p, a.node) {
+        let child = p.doc.child_at(a.node, a.at)
+        if child.is_none() { w.append(mut p, n, a.node)? } else { w.put_before(mut p, n, child)? }
+    } else if caret_min(p, a.node) >= a.at { w.put_before(mut p, n, a.node)? }
+    else if is_text(p, a.node) && caret_max(p, a.node) > a.at {
+        w.split_text(mut p, a.node, a.at)
+        w.put_before(mut p, n, a.node)?
+    } else { w.put_after(mut p, n, a.node)? }
+}
+
+fn Work.take(mut w: Work, mut p: nt.page.Page, n: nt.base.NodeId) {
+    if n.is_none() { return }
+    let up = parent_of(p, n)
+    if up.is_none() || !is_editable(p, up) && is_connected(p, up) { return }
+    p.take(mut w.steps, n)
+}
+
+fn Work.take_all_in(mut w: Work, mut p: nt.page.Page, top: nt.base.NodeId) { while true {
+    let n = first_of(p, top)
+    if n.is_none() { return }
+    w.take(mut p, n)
+    if parent_of(p, n) == top { return }
+} }
+
+fn Work.take_children(mut w: Work, mut p: nt.page.Page, top: nt.base.NodeId, from: u32, to: u32) {
+    for _ in from..to {
+        let n = p.doc.child_at(top, from)
+        if n.is_none() { return }
+        w.take(mut p, n)
+        if parent_of(p, n) == top { return }
+    }
+}
+
+/// Takes an element out and leaves its children.
+fn Work.unwrap(mut w: Work, mut p: nt.page.Page, n: nt.base.NodeId) fails { Halt } {
+    let up = parent_of(p, n)
+    stop_if(up.is_none() || !is_editable(p, up))?
+    while !first_of(p, n).is_none() {
+        let child = first_of(p, n)
+        w.take(mut p, child)
+        stop_if(!parent_of(p, child).is_none())?
+        w.put_before(mut p, child, n)?
+    }
+    w.take(mut p, n)
+}
+
+priv fn has_shown_below(p: nt.page.Page, top: nt.base.NodeId, except: nt.base.NodeId) -> bool {
+    let at = first_of(p, top)
+    while !at.is_none() {
+        if at == except { at = next_past(p, at, top) } else {
+            if has_box(p, at) { return true }
+            at = next_in(p, at, top)
+        }
+    }
+    false
+}
+
+/// The farthest element around a node, or the node, that shows nothing without `last`. None if the node shows something.
+fn prunable(p: nt.page.Page, n: nt.base.NodeId, except: nt.base.NodeId) -> nt.base.NodeId {
+    let last = NONE
+    let root = root_of(p, n)
+    let at = n
+    while !at.is_none() {
+        if has_box(p, at) && (!is_element(p, at) || !takes_children(p, at) || has_shown_below(p, at, last) || at == root || at == except) { return last }
+        last = at
+        at = parent_of(p, at)
+    }
+    NONE
+}
+/// Takes out a node that shows nothing, with everything around it that then shows nothing either.
+fn Work.prune(mut w: Work, mut p: nt.page.Page, n: nt.base.NodeId, except: nt.base.NodeId) needs { nt.text.Shaper } {
+    lay(mut p)
+    w.take(mut p, prunable(p, n, except))
+}
+fn Work.take_and_prune(mut w: Work, mut p: nt.page.Page, n: nt.base.NodeId, except: nt.base.NodeId) needs { nt.text.Shaper } {
+    let up = parent_of(p, n)
+    w.take(mut p, n)
+    w.prune(mut p, up, except)
+}
+
+/// Moves a node and those behind it, up to `stop`, to the end of an element.
+fn Work.move_on(mut w: Work, mut p: nt.page.Page, from: nt.base.NodeId, stop: nt.base.NodeId, into: nt.base.NodeId) fails { Halt } {
+    let at = from
+    while !at.is_none() && at != stop {
+        let next = next_of(p, at)
+        w.take(mut p, at)
+        w.append(mut p, at, into)?
+        at = next
+    }
+}
+
+/// A `span` in place of an element, with all it had.
+fn Work.make_span(mut w: Work, mut p: nt.page.Page, n: nt.base.NodeId) -> nt.base.NodeId fails { Halt } {
+    let span = new_element(mut p, nt.base.names.SPAN)?
+    w.link(mut p, parent_of(p, n), span, n)
+    while !first_of(p, n).is_none() { w.link(mut p, span, first_of(p, n), NONE) }
+    let all: Vec<(nt.base.Atom, str)> = []
+    p.sync_style(n)
+    for a in p.doc.attrs(n) { all.push((a.name, p.doc.value(a).to_owned())) }
+    for (name, text) in all { w.set_attr(mut p, span, name, .Some(text.clone())) }
+    p.take(mut w.steps, n)
+    span
+}
+
+/// The part of a text before `at` becomes a node of its own in front of it.
+fn Work.split_text(mut w: Work, mut p: nt.page.Page, n: nt.base.NodeId, at: u32) {
+    let byte = nt.page.byte_of_unit(p.doc.text(n), at)
+    let head = p.doc.text(n)[0..byte.to_u64()].clone()
+    let .Some(made) = (try p.doc.create_text(.Text, head)).ok() else { return }
+    p.put(mut w.steps, parent_of(p, n), made, n)
+    p.splice(mut w.steps, n, 0, byte, "")
+}
+
+/// What is in front of `child` goes to a copy of the element before it.
+fn Work.split_element(mut w: Work, mut p: nt.page.Page, el: nt.base.NodeId, child: nt.base.NodeId) fails { Halt } {
+    let up = parent_of(p, el)
+    if parent_of(p, child) != el || prev_of(p, child).is_none() || up.is_none() || !is_editable(p, up) { return }
+    let made = copy_of(mut p, el, false)?
+    p.put(mut w.steps, up, made, el)
+    if p.doc.attr(el, nt.base.names.ID).is_some() { p.put_attr(mut w.steps, el, nt.base.names.ID, .None) }
+    while !first_of(p, el).is_none() && first_of(p, el) != child { w.link(mut p, made, first_of(p, el), NONE) }
+}
+
+/// Puts what is in the first in front of what is in the second, and takes the first out.
+fn Work.merge(mut w: Work, mut p: nt.page.Page, first: nt.base.NodeId, second: nt.base.NodeId) fails { Halt } {
+    if next_of(p, first) != second {
+        w.take(mut p, second)
+        w.put_after(mut p, second, first)?
+    }
+    if next_of(p, first) != second || !is_editable(p, first) || !is_editable(p, second) { return }
+    let next = first_of(p, second)
+    while !first_of(p, first).is_none() { w.link(mut p, second, first_of(p, first), next) }
+    p.take(mut w.steps, first)
+}
+
+/// Splits a text, and the element that it is in with it.
+fn Work.split_around(mut w: Work, mut p: nt.page.Page, n: nt.base.NodeId, at: u32) needs { nt.text.Shaper } fails { Halt } {
+    w.split_text(mut p, n, at)
+    let up = parent_of(p, n)
+    if !is_element(p, up) || !is_element(p, parent_of(p, up)) || !is_editable(p, parent_of(p, up)) { return }
+    lay(mut p)
+    if !has_box(p, up) || !is_inline(p, up) {
+        let span = new_element(mut p, nt.base.names.SPAN)?
+        while !first_of(p, up).is_none() { w.link(mut p, span, first_of(p, up), NONE) }
+        p.put(mut w.steps, up, span, NONE)
+        up = span
+    }
+    w.split_element(mut p, up, n)?
+}
+
+/// Splits the elements around `from` up to `top`, so that it is the first in what it is in.
+fn Work.split_tree(mut w: Work, mut p: nt.page.Page, from: nt.base.NodeId, top: nt.base.NodeId, also_top: bool) -> nt.base.NodeId needs { nt.text.Shaper } fails { Halt } {
+    let end = if also_top && !parent_of(p, top).is_none() { parent_of(p, top) } else { top }
+    if !is_below(p, from, end) { return end }
+    let at = from
+    while parent_of(p, at) != end {
+        let up = parent_of(p, at)
+        if !is_element(p, up) { break }
+        lay(mut p)
+        if !prev_of(p, at).is_none() && upstream(p, at_start(up)) != upstream(p, ahead_of(p, at)) { w.split_element(mut p, up, at)? }
+        at = parent_of(p, at)
+    }
+    at
+}
+
+// Text and attributes
+
+fn Work.swap_text(mut w: Work, mut p: nt.page.Page, n: nt.base.NodeId, at: u32, count: u32, text: view str) {
+    let old = p.doc.text(n)
+    let (from, to) = (nt.page.byte_of_unit(old, at), nt.page.byte_of_unit(old, at + count))
+    p.splice(mut w.steps, n, from, to, text)
+}
+fn Work.put_text(mut w: Work, mut p: nt.page.Page, n: nt.base.NodeId, at: u32, text: view str) { w.swap_text(mut p, n, at, 0, text) }
+fn Work.cut_text(mut w: Work, mut p: nt.page.Page, n: nt.base.NodeId, at: u32, count: u32) { w.swap_text(mut p, n, at, count, "") }
+
+fn Work.set_attr(mut w: Work, mut p: nt.page.Page, el: nt.base.NodeId, name: nt.base.Atom, move value: Option<str>) {
+    if name == nt.base.names.STYLE { p.sync_style(el) }
+    p.put_attr(mut w.steps, el, name, move value)
+}
+
+// White space
+
+priv const NBSP: str = "\u{a0}"
+
+fn is_break(p: nt.page.Page, a: Place) -> bool { has_break_seen(p, a) }
+
+/// Whether a run of white space may be written anew here.
+priv fn can_balance(p: nt.page.Page, n: nt.base.NodeId) -> bool { is_text(p, n) && is_rich(p, n) && length_of(p, n) > 0 && !(has_box(p, n) && keeps_spaces(p, n)) }
+
+priv fn is_white(u: u16) -> bool { u == 0x20 || u == 0x0a || u == 0x09 || u == 0xa0 }
+
+fn Work.balance_at(mut w: Work, mut p: nt.page.Page, a: Place) needs { nt.text.Shaper } {
+    lay(mut p)
+    if a.is_none() || a.side != .In || !can_balance(p, a.node) { return }
+    let units = units_of(p, a.node)
+    let at = a.at.to_u64()
+    let is_near = at < units.len() && is_white(units[at]) || at > 0 && at <= units.len() && is_white(units[at - 1])
+    if is_near { w.balance(mut p, a.node, a.at, a.at) }
+}
+
+/// Writes the white space around a stretch of text so that all of it shows. RebalanceWhitespaceOnTextSubstring.
+fn Work.balance(mut w: Work, mut p: nt.page.Page, n: nt.base.NodeId, start: u32, end: u32) needs { nt.text.Shaper } {
+    let units = units_of(p, n)
+    let breaks = has_box(p, n) && keeps_breaks(p, n)
+    let (from, to) = (std.num.min(start.to_u64(), units.len()), std.num.min(end.to_u64(), units.len()))
+    while from > 0 && is_white(units[from - 1]) && !(breaks && units[from - 1] == 0x0a) { from -= 1 }
+    while to < units.len() && is_white(units[to]) && !(breaks && units[to] == 0x0a) { to += 1 }
+    if from >= to { return }
+    lay(mut p)
+    let starts = from == 0 || starts_paragraph(p, seen_at(p, in_node(n, from.to_u32())))
+    let next = next_of(p, n)
+    let goes_on = is_text(p, next) && {
+        let after = units_of(p, next)
+        !after.is_empty() && !is_white(after[0])
+    }
+    let ends = !goes_on && (to == units.len() || ends_paragraph(p, seen_at(p, in_node(n, to.to_u32()))))
+    let new = balanced(units[from..to], starts, ends)
+    if new.view_of() != units[from..to] { w.swap_text(mut p, n, from.to_u32(), (to - from).to_u32(), std.utf16.utf16_to_utf8_lossy(new)) }
+}
+
+/// StringWithRebalancedWhitespace.
+fn balanced(units: [u16], starts: bool, ends: bool) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let last: u16 = 0
+    for i in 0..units.len() {
+        let u = units[i]
+        if is_white(u) {
+            u = if i == 0 && starts || i + 1 == units.len() && ends || last == 0x20 { 0xa0 }
+                else if last == 0xa0 { 0x20 }
+                else if i + 1 < units.len() && is_white(units[i + 1]) { 0xa0 }
+                else { 0x20 }
+        }
+        out.push(u)
+        last = u
+    }
+    out
+}
+
+fn Work.balance_ends(mut w: Work, mut p: nt.page.Page) needs { nt.text.Shaper } {
+    let s = w.seen(mut p)
+    if s.is_none() { return }
+    w.balance_at(mut p, s.start)
+    if s.is_range() { w.balance_at(mut p, s.end) }
+}
+
+/// A space here that would collapse becomes one that stays.
+priv fn Work.fix_space(mut w: Work, mut p: nt.page.Page, a: Place) {
+    if !is_space_unit(unit_after(p, a)) { return }
+    let at = downstream(p, a)
+    if is_text(p, at.node) && at.side == .In { w.swap_text(mut p, at.node, at.at, 1, NBSP) }
+}
+
+/// Makes the white space around a place fit for a split there. Answers the place.
+fn Work.ready_to_split(mut w: Work, mut p: nt.page.Page, a: Place) -> Place needs { nt.text.Shaper } {
+    if !is_rich_at(p, a) || !is_text(p, a.node) || length_of(p, a.node) == 0 || has_box(p, a.node) && keeps_spaces(p, a.node) { return a }
+    let from = upstream(p, a)
+    let id = w.keep(mut p, from)
+    w.drop_unseen(mut p, from, downstream(p, a))
+    lay(mut p)
+    let at = downstream(p, w.kept_at(p, id))
+    let seen = seen_at(p, at)
+    w.fix_space(mut p, prev_seen(p, seen, .Cross))
+    lay(mut p)
+    w.fix_space(mut p, seen_at(p, at))
+    at
+}
+
+/// Takes out the characters of a text that don't show.
+priv fn Work.drop_unseen_in(mut w: Work, mut p: nt.page.Page, n: nt.base.NodeId, start: u32, end: u32) needs { nt.text.Shaper } {
+    if start >= end { return }
+    lay(mut p)
+    if !has_box(p, n) { return }
+    if !shows_text(p, n) { return w.take(mut p, n) }
+    let units = units_of(p, n)
+    if start.to_u64() >= units.len() || end.to_u64() > units.len() { return }
+    let left: Vec<u16> = []
+    for i in start..end { if shows_unit(p, n, units, i) { left.push(units[i.to_u64()]) } }
+    if left.len() < (end - start).to_u64() { w.swap_text(mut p, n, start, end - start, std.utf16.utf16_to_utf8_lossy(left)) }
+}
+
+/// The same between two places. DeleteInsignificantText.
+fn Work.drop_unseen(mut w: Work, mut p: nt.page.Page, start: Place, end: Place) needs { nt.text.Shaper } {
+    if start.is_none() || end.is_none() || order(p, start, end) >= 0 { return }
+    let all: Vec<nt.base.NodeId> = []
+    let at = start.node
+    while !at.is_none() {
+        if is_text(p, at) { all.push(at) }
+        if at == end.node { break }
+        at = next_in(p, at, NONE)
+    }
+    for n in all {
+        let from = if n == start.node { holder_offset(p, start) } else { 0 }
+        let to = if n == end.node { holder_offset(p, end) } else { length_of(p, n) }
+        w.drop_unseen_in(mut p, n, from, to)
+    }
+}
+fn Work.drop_unseen_after(mut w: Work, mut p: nt.page.Page, a: Place) needs { nt.text.Shaper } {
+    if a.is_none() { return }
+    lay(mut p)
+    w.drop_unseen(mut p, a, downstream(p, next_seen(p, seen_at(p, a), .Cross)))
+}
+
+/// Whether the character behind a place shows. IsRenderedCharacter.
+fn is_shown_at(p: nt.page.Page, a: Place) -> bool { is_text(p, a.node) && a.side == .In && shows_unit(p, a.node, units_of(p, a.node), a.at) }
+
+fn Work.nbsp_at(mut w: Work, mut p: nt.page.Page, n: nt.base.NodeId, at: u32, count: u32) { w.swap_text(mut p, n, at, count, NBSP) }
+
+// Breaks that keep a paragraph open
+
+fn Work.put_br(mut w: Work, mut p: nt.page.Page, a: Place) needs { nt.text.Shaper } fails { Halt } {
+    if a.is_none() { return }
+    let br = new_br(mut p)?
+    w.put_at(mut p, br, a)?
+}
+fn Work.append_br(mut w: Work, mut p: nt.page.Page, el: nt.base.NodeId) -> nt.base.NodeId fails { Halt } {
+    let br = new_br(mut p)?
+    w.append(mut p, br, el)?
+    br
+}
+
+/// Opens a paragraph that has no height.
+fn Work.open(mut w: Work, mut p: nt.page.Page, el: nt.base.NodeId) -> nt.base.NodeId needs { nt.text.Shaper } fails { Halt } {
+    if el.is_none() { return NONE }
+    lay(mut p)
+    if !is_flow(p, el) { return NONE }
+    if height_of(p, el) == 0.0 || is_list_item(p, el) && !has_shown_below(p, el, NONE) { w.append_br(mut p, el)? } else { NONE }
+}
+
+/// Takes out the `br` or line break at a place.
+fn Work.take_break(mut w: Work, mut p: nt.page.Page, a: Place) { if is_text(p, a.node) { w.cut_text(mut p, a.node, holder_offset(p, a), 1) } else { w.take(mut p, a.node) } }
+
+fn Work.new_paragraph(w: Work, mut p: nt.page.Page) -> nt.base.NodeId fails { Halt } { new_element(mut p, w.block)? }
+
+fn Work.put_paragraph(mut w: Work, mut p: nt.page.Page, a: Place) -> nt.base.NodeId needs { nt.text.Shaper } fails { Halt } {
+    let made = w.new_paragraph(mut p)?
+    let br = new_br(mut p)?
+    let _ = try p.doc.append(made, br)
+    w.put_at(mut p, made, a)?
+    made
+}
+
+// Lists
+
+fn is_list(p: nt.page.Page, n: nt.base.NodeId) -> bool { is_any(p, n, [nt.base.names.UL, nt.base.names.OL]) }
+fn is_any_list(p: nt.page.Page, n: nt.base.NodeId) -> bool { is_any(p, n, [nt.base.names.UL, nt.base.names.OL, nt.base.names.DL]) }
+fn is_entry(p: nt.page.Page, n: nt.base.NodeId) -> bool { is_any(p, n, [nt.base.names.LI, nt.base.names.DD, nt.base.names.DT]) }
+
+/// The child of a list that a node is in.
+fn entry_of(p: nt.page.Page, n: nt.base.NodeId) -> nt.base.NodeId {
+    if n.is_none() { return NONE }
+    let root = highest_root(p, first_place(p, n))
+    let at = n
+    while !at.is_none() && !parent_of(p, at).is_none() {
+        if at != root && (is_entry(p, at) || is_any_list(p, parent_of(p, at))) { return at }
+        if at == root || is_cell(p, at) { return NONE }
+        at = parent_of(p, at)
+    }
+    NONE
+}
+fn list_of(p: nt.page.Page, n: nt.base.NodeId) -> nt.base.NodeId {
+    if n.is_none() { return NONE }
+    let root = highest_root(p, first_place(p, n))
+    let at = parent_of(p, n)
+    while !at.is_none() {
+        if is_list(p, at) { return at }
+        if at == root { return NONE }
+        at = parent_of(p, at)
+    }
+    NONE
+}
+fn outer_list_of(p: nt.page.Page, n: nt.base.NodeId, within: nt.base.NodeId) -> nt.base.NodeId {
+    let list = list_of(p, n)
+    while !list.is_none() {
+        let next = list_of(p, list)
+        if next.is_none() || next == within { break }
+        list = next
+    }
+    list
+}
+
+priv fn empty_entry_at(p: nt.page.Page, a: Place) -> nt.base.NodeId {
+    let n = entry_of(p, a.node)
+    if n.is_none() || !starts_paragraph(p, a) || !ends_paragraph(p, a) || seen_at(p, first_place(p, n)) != a || seen_at(p, last_place(p, n)) != a { NONE } else { n }
+}
+
+/// Whether two lists of a kind follow one another. CanMergeLists.
+fn can_join_lists(p: nt.page.Page, a: nt.base.NodeId, b: nt.base.NodeId) -> bool {
+    is_html_element(p, a) && is_html_element(p, b) && p.doc.node(a).name == p.doc.node(b).name && is_editable(p, a) && is_editable(p, b) && root_of(p, a) == root_of(p, b)
+        && seen_at(p, behind(p, a)) == seen_at(p, upstream(p, ahead_of(p, b)))
+}
+
+/// Enter in an empty item leaves the list.
+fn Work.leave_list(mut w: Work, mut p: nt.page.Page) -> bool needs { nt.text.Shaper } fails { Halt } {
+    let item = empty_entry_at(p, w.seen(mut p).start)
+    if item.is_none() { return false }
+    let look = look_of(p, w.start(p), .Inherited)
+    if w.typing is .Some(t) { look.merge(t.all, true) }
+    let list = parent_of(p, item)
+    if !is_list(p, list) || !is_editable(p, list) || list == root_of(p, item) { return false }
+    let made = NONE
+    let around = parent_of(p, list)
+    if p.is_html(around, nt.base.names.LI) {
+        if seen_at(p, last_place(p, around)) == seen_at(p, last_place(p, list)) {
+            w.split_element(mut p, around, list)?
+            w.unwrap(mut p, parent_of(p, list))?
+            made = new_element(mut p, nt.base.names.LI)?
+        }
+    } else if is_list(p, around) { made = new_element(mut p, nt.base.names.LI)? }
+    if made.is_none() { made = w.new_paragraph(mut p)? }
+    let is_el = is_element(p, item)
+    let before = if is_el { prev_element(p, item) } else { prev_of(p, item) }
+    let next = if is_el { next_element(p, item) } else { next_of(p, item) }
+    if !next.is_none() {
+        if is_entry(p, before) || is_any_list(p, before) { w.split_element(mut p, list, item)? }
+        w.put_before(mut p, made, list)?
+        w.take(mut p, item)
+    } else {
+        w.put_after(mut p, made, list)?
+        w.take(mut p, if before.is_none() { list } else { item })
+    }
+    let _ = w.append_br(mut p, made)?
+    w.collapse(at_start(made))
+    lay(mut p)
+    look.fit_to(p, w.anchor, false)
+    if !look.is_empty() { w.apply(mut p, look)? }
+    true
+}
+
+/// `<blockquote type=cite>`, which mail programs use for what is answered.
+fn is_quote(p: nt.page.Page, n: nt.base.NodeId) -> bool { p.is_html(n, nt.base.names.BLOCKQUOTE) && match p.doc.attr(n, nt.base.names.TYPE) { .Some(v) => v == "cite", .None => false } }
+fn quote_at(p: nt.page.Page, a: Place, rule: Rule = .Stop) -> nt.base.NodeId { around(p, a, rule, { n => is_quote(p, n) }) }
+
+/// Delete in an empty quoted paragraph leaves the quote.
+fn Work.leave_quote(mut w: Work, mut p: nt.page.Page) -> bool needs { nt.text.Shaper } fails { Halt } {
+    if !w.is_caret() { return false }
+    let caret = w.seen(mut p).start
+    let quote = far_around(p, caret, .Stop, NONE, { n => is_quote(p, n) })
+    if quote.is_none() || !starts_paragraph(p, caret) || !ends_paragraph(p, caret) || !quote_at(p, prev_seen(p, caret, .Stop)).is_none() { return false }
+    let br = new_br(mut p)?
+    w.put_before(mut p, br, quote)?
+    lay(mut p)
+    if !starts_paragraph(p, seen_at(p, before(br))) {
+        let more = new_br(mut p)?
+        w.put_before(mut p, more, br)?
+        lay(mut p)
+    }
+    w.collapse(seen_at(p, before(br)))
+    if !has_break_seen(p, caret) { return false }
+    let at = downstream(p, caret)
+    if is_br(p, at.node) { w.take_and_prune(mut p, at.node, NONE) }
+    else if is_text(p, at.node) {
+        let up = parent_of(p, at.node)
+        w.cut_text(mut p, at.node, 0, 1)
+        w.prune(mut p, up, NONE)
+    }
+    true
+}
+
+// Links and tabs
+
+/// Out of the `span` that keeps a tab.
+fn Work.beside_tab(mut w: Work, mut p: nt.page.Page, a: Place) -> Place needs { nt.text.Shaper } fails { Halt } {
+    let n = a.node
+    if !is_tab_span_text(p, n) { return a }
+    if a.side == .Before { return ahead_of(p, n) }
+    if a.side == .After { return behind(p, n) }
+    let span = parent_of(p, n)
+    lay(mut p)
+    let at = holder_offset(p, a)
+    if at <= caret_min(p, n) { return ahead_of(p, span) }
+    if at >= caret_max(p, n) { return if next_of(p, n).is_none() { behind(p, span) } else { behind(p, n) } }
+    w.split_around(mut p, n, at)?
+    ahead_of(p, parent_of(p, n))
+}
+
+/// Gives a link to each paragraph in it, so that it no longer holds blocks.
+fn Work.push_link_down(mut w: Work, mut p: nt.page.Page, link: nt.base.NodeId) needs { nt.text.Shaper } fails { Halt } {
+    lay(mut p)
+    w.select_seen(seen_selection(p, at_start(link), at_end(p, link)))
+    w.apply_element(mut p, link, false)?
+    if is_connected(p, link) { w.unwrap(mut p, link)? }
+}
+
+/// The place, but outside a link that starts or ends there. PositionAvoidingSpecialElementBoundary.
+fn Work.outside_link(mut w: Work, mut p: nt.page.Page, a: Place) -> Place needs { nt.text.Shaper } fails { Halt } {
+    if a.is_none() { return a }
+    lay(mut p)
+    let link = link_at(p, a)
+    if link.is_none() || is_block(p, link) { return a }
+    let seen = seen_at(p, a)
+    let (first, last) = (seen_at(p, at_start(link)), seen_at(p, at_end(p, link)))
+    let found = a
+    if seen == last {
+        if is_below(p, block_of(p, a.node), link) {
+            w.push_link_down(mut p, link)?
+            link = link_at(p, a)
+            if link.is_none() { return a }
+        }
+        lay(mut p)
+        if has_break_seen(p, seen) && is_below(p, downstream(p, seen).node, link) { return a }
+        found = behind(p, link)
+    }
+    if seen == first {
+        if is_below(p, block_of(p, a.node), link) {
+            w.push_link_down(mut p, link)?
+            link = link_at(p, a)
+        }
+        if link.is_none() { return a }
+        found = ahead_of(p, link)
+    }
+    if found.is_none() || root_at(p, found).is_none() { a } else { found }
+}
+
+/// IsNodeVisiblyContainedWithin.
+fn is_seen_within(p: nt.page.Page, n: nt.base.NodeId, start: Place, end: Place) -> bool {
+    if order(p, start, before(n)) <= 0 && order(p, after(n), end) <= 0 { return true }
+    let same_start = seen_at(p, first_place_out(p, n)) == seen_at(p, start)
+    if same_start && order(p, behind(p, n), end) < 0 { return true }
+    let same_end = seen_at(p, last_place_out(p, n)) == seen_at(p, end)
+    if same_end && order(p, start, ahead_of(p, n)) < 0 { return true }
+    same_start && same_end
+}
+/// PositionBeforeNode and PositionAfterNode.
+fn first_place_out(p: nt.page.Page, n: nt.base.NodeId) -> Place { if has_children(p, n) { first_place(p, n) } else { ahead_of(p, n) } }
+fn last_place_out(p: nt.page.Page, n: nt.base.NodeId) -> Place { if has_children(p, n) { last_place(p, n) } else { behind(p, n) } }

@@ -67,6 +67,11 @@ pub struct Modules {
     priv by_url: Map<str, u32>
     priv imports: Vec<MapEntry>
     priv scopes: Vec<MapScope>
+    /// Specifiers that were looked up, each with the places in `askers` of who did. Later maps can't change them.
+    priv looked_up: Map<str, Vec<u32>>
+    /// Base addresses that looked something up, and where each is.
+    priv askers: Vec<str>
+    priv asker_at: Map<str, u32>
     /// What import maps say about the hashes of modules.
     priv hashes: Map<str, str>
     /// Where `import()` in classic scripts starts from, by their address, if that isn't the address itself.
@@ -81,7 +86,7 @@ pub struct Modules {
     reader: Option<u32>
 }
 
-pub fn Modules.new() -> Modules { Modules { rows: [], by_url: Map.new(), imports: [], scopes: [], hashes: Map.new(), bases: Map.new(), runs: [], imports_open: [], preloads: [], reader: .None } }
+pub fn Modules.new() -> Modules { Modules { rows: [], by_url: Map.new(), imports: [], scopes: [], looked_up: Map.new(), askers: [], asker_at: Map.new(), hashes: Map.new(), bases: Map.new(), runs: [], imports_open: [], preloads: [], reader: .None } }
 
 // Specifiers
 
@@ -96,33 +101,64 @@ priv fn as_url(text: view str, base: nt.net.Url) -> Option<str> {
 }
 
 /// `Some(None)` when an entry blocks the specifier.
-priv fn mapped(entries: [MapEntry], key: view str) -> Option<Option<str>> {
+priv fn mapped(entries: [MapEntry], key: view str, url: Option<nt.net.Url>) -> Option<Option<str>> {
     for e in entries {
         if e.key == key { return .Some(e.address.clone()) }
-        if e.key.ends_with("/") && key.starts_with(e.key) {
+        // The path of `data:` and the like has no parts.
+        if e.key.ends_with("/") && key.starts_with(e.key) && (url is .None || url is .Some(u) && u.is_special()) {
             let .Some(address) = e.address else { return .Some(.None) }
-            let rest = key[e.key.len()..key.len()]
-            return .Some(.Some("$address$rest"))
+            let .Some(to) = nt.net.Url.parse(key[e.key.len()..key.len()], nt.net.Url.parse(address, .None)) else { return .Some(.None) }
+            // Nor may the rest lead out of the folder.
+            let href = to.href()
+            return .Some(if href.starts_with(address) { .Some(href) } else { .None })
         }
     }
     .None
 }
 
+priv fn Modules.note_lookup(mut m: Modules, move key: str, from: str) {
+    let next = m.askers.len().to_u32()
+    let asker = m.asker_at.get(from) ?? next
+    if asker == next {
+        m.asker_at.insert(from.clone(), next)
+        m.askers.push(from.clone())
+    }
+    let by = m.looked_up.remove(key) ?? []
+    if !by.contains(asker) { by.push(asker) }
+    m.looked_up.insert(key, by)
+}
+
+/// Drops the rules of a new map that would change what was looked up already, everywhere or in a scope.
+priv fn Modules.drop_settled(m: Modules, mut entries: Vec<MapEntry>, scope: Option<str>) {
+    if entries.is_empty() || m.looked_up.is_empty() { return }
+    let is_everywhere = scope.is_none()
+    let prefix = scope.clone() ?? ""
+    let inside = [is_everywhere || covers(prefix, a) for a in m.askers]
+    let keys: Vec<str> = []
+    for key in m.looked_up.keys() { if (m.looked_up.get(key) ?? []).any({ i => inside[i.to_u64()] }) { keys.push(key.clone()) } }
+    entries.retain({ e => !keys.any({ k => k == e.key || e.key.ends_with("/") && k.starts_with(e.key) }) })
+}
+
+/// Whether a scope of an import map holds for a module there.
+priv fn covers(prefix: view str, from: view str) -> bool { prefix == from || prefix.ends_with("/") && from.starts_with(prefix) }
+
 /// The URL of a module, or why there is none.
-pub fn Modules.resolve(m: Modules, specifier: view str, base: nt.net.Url) -> Result<str, str> {
+pub fn Modules.resolve(mut m: Modules, specifier: view str, base: nt.net.Url) -> Result<str, str> {
     let url = as_url(specifier, base)
     let key = url.clone() ?? specifier.to_owned()
     let from = base.href()
-    for s in m.scopes {
-        if s.prefix != from && !(s.prefix.ends_with("/") && from.starts_with(s.prefix)) { continue }
-        if mapped(s.entries, key) is .Some(found) {
-            return if found is .Some(address) { .Ok(address.clone()) } else { .Err(blocked(specifier)) }
-        }
+    let found: Option<Option<str>> = .None
+    if !m.scopes.is_empty() || !m.imports.is_empty() {
+        let full: Option<nt.net.Url> = if url is .Some(u) { nt.net.Url.parse(u, .None) } else { .None }
+        for s in m.scopes { if found.is_none() && covers(s.prefix, from) { found = mapped(s.entries, key, full) } }
+        if found.is_none() { found = mapped(m.imports, key, full) }
     }
-    if mapped(m.imports, key) is .Some(found) {
-        return if found is .Some(address) { .Ok(address.clone()) } else { .Err(blocked(specifier)) }
+    if found is .Some(.None) { return .Err(blocked(specifier)) }
+    let to: Option<str> = if found is .Some(.Some(address)) { .Some(address.clone()) } else { url.clone() }
+    if to is .Some(address) {
+        m.note_lookup(key.clone(), from)
+        return .Ok(address.clone())
     }
-    if url is .Some(u) { return .Ok(u.clone()) }
     .Err("Failed to resolve module specifier \"$specifier\". Relative references must start with either \"/\", \"./\", or \"../\".")
 }
 
@@ -160,6 +196,7 @@ priv fn read_entries(at: std.json.Cursor, base: nt.net.Url) -> Vec<MapEntry> fai
         let address: Option<str> = .None
         if (try f.value.as_str()).ok() is .Some(text) { address = as_url(text, base) }
         if name.ends_with("/") && !(address.clone() ?? "/").ends_with("/") { address = .None }
+        out.retain({ e => e.key != key })
         out.push(MapEntry { key, address })
     }
     out.sort_by({ a, b => b.key.len().cmp(a.key.len()) })
@@ -170,7 +207,9 @@ priv fn read_entries(at: std.json.Cursor, base: nt.net.Url) -> Vec<MapEntry> fai
 pub fn Modules.add_map(mut m: Modules, text: str, base: nt.net.Url) fails { std.json.Bad } {
     let top = std.json.Cursor.new(text)
     if top.get_field("imports")? is .Some(c) {
-        for e in move read_entries(c, base)? {
+        let entries = read_entries(c, base)?
+        m.drop_settled(mut entries, .None)
+        for e in move entries {
             if m.imports.find_index({ x => x.key == e.key }).is_none() { m.imports.push(e) }
         }
         m.imports.sort_by({ a, b => b.key.len().cmp(a.key.len()) })
@@ -179,8 +218,10 @@ pub fn Modules.add_map(mut m: Modules, text: str, base: nt.net.Url) fails { std.
         let c = found
         while c.next_field()? is .Some(f) {
             let name = key_of(f)?
-            if as_url(if as_url(name, base).is_some() { name } else { "./$name" }, base) is .Some(prefix) {
-                m.scopes.push(MapScope { prefix: prefix.clone(), entries: read_entries(f.value, base)? })
+            if nt.net.Url.parse(name, .Some(base.clone())).map({ move u => u.href() }) is .Some(prefix) {
+                let entries = read_entries(f.value, base)?
+                m.drop_settled(mut entries, .Some(prefix.clone()))
+                m.scopes.push(MapScope { prefix: prefix.clone(), entries })
             }
         }
         m.scopes.sort_by({ a, b => b.prefix.len().cmp(a.prefix.len()) })
@@ -550,8 +591,8 @@ priv fn is_whole_mime(mime: str) -> bool {
     slashes == 1 && !mime.starts_with("/") && !mime.contains("/+")
 }
 
-/// The answer to a request, if it was for a module.
-pub fn module_loaded(h: Host, request: nt.net.RequestId, node: nt.base.NodeRef, answer: Option<ScriptAnswer>) needs { Js } {
+/// The answer to a request, if it was for a module. Then its bytes are taken.
+pub fn module_loaded(h: Host, request: nt.net.RequestId, node: nt.base.NodeRef, mut answer: Option<ScriptAnswer>) needs { Js } {
     let found = h.realm() { mut r =>
         let .Some(i) = r.modules.rows.find_index({ m => m.state == .Loading && m.request == request }) else { return Option.None }
         let kind = r.modules.rows[i].kind.clone()
@@ -578,8 +619,9 @@ pub fn module_loaded(h: Host, request: nt.net.RequestId, node: nt.base.NodeRef, 
     }
     tell_links(h, id, is_good)
     if !is_good { return }
-    let .Some(a) = answer else { return }
-    let source = script_text(a.bytes)
+    let .Some(a) = std.mem.take(mut answer) else { return }
+    let ScriptAnswer { bytes, .. } = move a
+    let source = taken_text(move bytes)
     let url = base.href()
     let made = match kind {
         "" => {
@@ -707,12 +749,16 @@ pub fn run_module(h: Host, root: u32) -> bool needs { Js } {
         return true
     }
     let piece = h.begin_piece()
+    called_by(h, .Module)
     enter(h)
     match try Js.evaluate_module(main_world(h), value) {
         .Ok(promise) => { let _ = h.realm({ mut r => r.modules.runs.push((promise, root)) }) }
         .Err(e) => report(h, move e)
     }
-    let _ = leave(h)
+    if leave(h) is .Some(ms) {
+        let url = h.realm({ mut r => r.modules.rows[root.to_u64()].url.clone() }) ?? ""
+        name_run(h, ms, .Some(Site { url, function: "", line: 1, column: 1, position: 0 }))
+    }
     if piece is .Some(start) {
         let url = h.realm({ mut r => r.modules.rows[root.to_u64()].url.clone() }) ?? ""
         h.end_piece(.Script { at: nt.page.Place { function: "", url: nt.page.recorded_url(url), line: 1, column: 1 } }, start)

@@ -12,6 +12,10 @@ priv struct PreloadRow {
     purpose: nt.net.Purpose
     /// Of the element's `crossorigin`. Only a request with the same one gets the answer.
     cors: Option<str>
+    /// The digests that its answer had to have.
+    integrity: str
+    /// How many policies were in force. More may forbid it to whoever asks next.
+    rules: u64
     answer: Option<Answer>
     is_used: bool
     /// [[Page.look_ahead]] asked for it, and no element so far.
@@ -43,6 +47,12 @@ priv fn purpose_of(word: view str) -> Option<nt.net.Purpose> {
     }
 }
 
+/// blink::MIMETypeRegistry::IsSupportedFontMIMEType.
+priv const FONT_TYPES: [str; 12] = [
+    "font/collection", "font/otf", "font/sfnt", "font/ttf", "font/woff", "font/woff2", "application/font-woff", "application/font-woff2"
+    "application/font-sfnt", "application/x-font-opentype", "application/x-font-truetype", "application/x-font-ttf"
+]
+
 /// Whether `type` names something that the page could use.
 priv fn can_use(purpose: nt.net.Purpose, kind: view str) -> bool {
     let end = kind.find(";") ?? kind.len()
@@ -51,8 +61,9 @@ priv fn can_use(purpose: nt.net.Purpose, kind: view str) -> bool {
     match purpose {
         .Script => is_script_type(k)
         .Style => k == "text/css"
-        .Image => k.starts_with("image/")
-        .Font => k.starts_with("font/") || k.starts_with("application/font-") || k.starts_with("application/x-font-")
+        .Image => nt.image.is_image_type(k)
+        .Font => FONT_TYPES.any({ t => t == k })
+        .Media => k == "text/vtt"
         _ => true
     }
 }
@@ -75,8 +86,9 @@ fn preload(mut p: Page, node: nt.base.NodeId) {
     for x in p.pending { if x.goal == .Preload && x.node == r && url_of(p, x.id) == url { return } }
     let cors = cors_of(p, node)
     if adopt_preload(mut p, r, purpose, url, cors) { return }
-    let id = ask(mut p, href, purpose, r, .Preload)
-    p.preloads.rows.push(PreloadRow { id, url, purpose, cors, answer: .None, is_used: false })
+    let integrity = attr_or_empty(p, node, nt.base.names.INTEGRITY)
+    let id = ask_checked(mut p, href, purpose, r, .Preload, integrity)
+    p.preloads.rows.push(PreloadRow { id, url, purpose, cors, integrity, rules: p.rules.count(), answer: .None, is_used: false })
 }
 
 fn full_href(p: Page, url: view str) -> str { (p.link(url) ?? missing_url()).without_fragment() }
@@ -98,15 +110,73 @@ priv fn url_of(p: Page, id: nt.net.RequestId) -> str {
 
 /// The request of a preload that nobody has used yet and that fits `ask`. Its answer goes to the caller, too.
 /// What a policy has to say about `ask` counts, whatever it said to the preload: a script needs its own nonce.
+/// A caller that demands `integrity` must demand the same as the preload.
 fn claim_preload(mut p: Page, ask: nt.net.Ask, cors: Option<str>) -> Option<nt.net.RequestId> {
     if p.preloads.rows.is_empty() || nt.net.has_objection(p.rules.all, ask) { return .None }
     let url = ask.url.without_fragment()
-    let at = p.preloads.rows.find_index({ x => !x.is_used && x.purpose == ask.purpose && x.url == url && x.cors == cors }) ?? p.preloads.rows.len()
+    let rules = p.rules.count()
+    let at = p.preloads.rows.find_index({ x =>
+        !x.is_used && x.purpose == ask.purpose && x.url == url && x.cors == cors && x.rules == rules && (ask.integrity.trim().is_empty() || nt.net.demands_same(x.integrity, ask.integrity))
+    }) ?? p.preloads.rows.len()
     if at == p.preloads.rows.len() { return .None }
     let id = p.preloads.rows[at].id
     p.preloads.rows[at].is_used = true
     if p.preloads.rows[at].answer.is_some() { p.preloads.ready.push(id) }
     .Some(id)
+}
+
+/// The same for a script that calls `fetch` or sends an XMLHttpRequest. It hears of the answer as of its own request.
+pub fn Page.claim_for_script(mut p: Page, ask: nt.net.Ask) -> Option<nt.net.RequestId> {
+    if p.preloads.rows.is_empty() || ask.method != "GET" || !ask.body.is_empty() || ask.cache != .Default || ask.on_redirect != .Follow || ask.preflight { return .None }
+    // Only what a preload sends too.
+    if ask.mode != .Cors || ask.headers.any({ h => !(h.name.eq_ignore_ascii_case("accept") && h.value == "*/*") }) { return .None }
+    let cors = match ask.credentials { .Include => "use-credentials", .SameOrigin => "anonymous", _ => { return .None } }
+    let id = claim_preload(mut p, ask, .Some(cors))?
+    p.pending.push(Pending { id, node: no_element(), purpose: .Fetch, goal: .Reader, is_late: true })
+    .Some(id)
+}
+
+/// Tells a script what the preload that it claimed came to, as if the answer had come in pieces.
+priv fn tell_reader(mut p: Page, id: nt.net.RequestId, move head: Option<nt.net.Head>, move body: Vec<u8>) {
+    let .Some(head) = move head else {
+        p.later.push(.Answer { news: .Failed { id, reason: "net::ERR_FAILED", detail: "" } })
+        return
+    }
+    p.later.push(.Answer { news: .Began { id, head } })
+    if !body.is_empty() { p.later.push(.Answer { news: .Piece { id, bytes: move body } }) }
+    p.later.push(.Answer { news: .Ended { id } })
+}
+
+/// A script gives up on a request that was a preload. The link still wants it. False if it was none.
+priv fn drop_reader(mut p: Page, id: nt.net.RequestId) -> bool {
+    let at = p.pending.find_index({ x => x.id == id && x.goal == .Reader }) ?? p.pending.len()
+    if at == p.pending.len() { return false }
+    let _ = p.pending.try_remove(at)
+    let _ = release_preload(mut p, id)
+    true
+}
+
+/// Requests what the document's `Link` headers preload. After Blink's PreloadHelper::LoadLinksFromHeader.
+fn follow_link_header(mut p: Page, header: view str) {
+    for l in nt.net.read_links(header) {
+        let rel = [std.text.ascii_lower_str(w) for w in std.text.split_whitespace(l.value("rel") ?? "")]
+        let is_module = rel.contains("modulepreload")
+        if !is_module && !rel.contains("preload") { continue }
+        let query = l.value("media") ?? ""
+        if !query.is_empty() && !nt.css.media_matches(query, nt.css.Span { start: 0, end: query.len().to_u32() }, p.media()) { continue }
+        let purpose: nt.net.Purpose = .Module
+        let href = l.url.clone()
+        if !is_module {
+            let .Some(found) = purpose_of(l.value("as") ?? "") else { continue }
+            if !can_use(found, l.value("type") ?? "") { continue }
+            purpose = found
+            if purpose == .Image { href = best_address(p, .Some(href), l.value("imagesrcset") ?? "", l.value("imagesizes") ?? "") }
+        }
+        ask_early(mut p, href, Wish {
+            purpose, cause: if is_module { .Script } else { .Link }, crossorigin: l.value("crossorigin"), nonce: l.value("nonce") ?? "", integrity: l.value("integrity") ?? ""
+            policy: nt.net.ReferrerPolicy.parse(l.value("referrerpolicy") ?? "") ?? p.policy, blocks: false
+        })
+    }
 }
 
 /// Whoever claimed a preload doesn't want it any more, as when a link changes again before anything ran.
@@ -122,7 +192,10 @@ fn release_preload(mut p: Page, id: nt.net.RequestId) -> bool {
 /// Keeps the answer of a preload that nobody has asked for yet, and tells its element.
 fn preload_arrived(mut p: Page, job: Pending, head: Option<nt.net.Head>, body: [u8]) {
     let ok = false
-    if head is .Some(h) { ok = job.purpose == .Image || h.status >= 200 && h.status <= 299 }
+    if head is .Some(h) {
+        ok = job.purpose is .Image | .Fetch || h.status >= 200 && h.status <= 299
+        if job.purpose == .Style && forbids_sniffing(h) && h.mime() != "text/css" { ok = false }
+    }
     let at = p.preloads.rows.find_index({ x => x.id == job.id }) ?? p.preloads.rows.len()
     if at < p.preloads.rows.len() {
         if p.preloads.rows[at].is_used { let _ = p.preloads.rows.try_remove(at) }
@@ -143,8 +216,8 @@ fn tell_link(mut p: Page, link: nt.base.NodeRef, ok: bool) {
 /// loaded. PreloadHelper::PrefetchIfNeeded.
 fn prefetch(mut p: Page, node: nt.base.NodeId) {
     let href = attr_or_empty(p, node, nt.base.names.HREF)
-    let .Some(url) = nt.net.Url.parse(href, .Some(p.base_url.clone())) else { return }
-    if href.trim().is_empty() || !url.is_http() || p.pending.len() >= MAX_KEPT { return }
+    let .Some(url) = p.link(href) else { return }
+    if href.trim().is_empty() || !(url.is_http() || url.scheme == "blob" || url.scheme == "data") || p.pending.len() >= MAX_KEPT { return }
     let link = p.doc.handle(node)
     // Once for each element and address, whatever else about it changes.
     if p.preloads.ahead.contains((link, url.href())) || p.preloads.ahead.len() >= MAX_KEPT { return }

@@ -32,6 +32,8 @@ enum Goal {
     Preload
     /// Nobody. The answer only goes to the cache.
     Prefetch
+    /// The script that claimed a preload, as [[Task.Answer]].
+    Reader
 }
 
 /// Why parsing stopped.
@@ -80,6 +82,8 @@ pub fn Page.begin(mut p: Page, move url: nt.net.Url, bytes: [u8], charset: view 
     p.ahead = .None
     p.is_starved = false
     p.written = false
+    let links = std.mem.take(mut p.link_header)
+    if !links.is_empty() { follow_link_header(mut p, links) }
 }
 
 /// Says before [[Page.begin]] that `id` still brings more of the document. The page takes it by itself.
@@ -403,7 +407,7 @@ priv fn settle(mut p: Page, from_parser: bool) {
         }
     }
     if from_parser { read_finished(mut p) }
-    if p.observed { observe_log(mut p, i, from_parser) }
+    if p.observed == .Anything || p.observed == .Top && (!p.mutations.is_empty() || changes_top(p.doc, i)) { observe_log(mut p, i, from_parser) }
     p.doc.drop_log(i)
     p.customs.adopting.clear()
     if p.customs.all_unsure || !p.customs.unsure.is_empty() { settle_fields(mut p) }
@@ -429,6 +433,19 @@ priv fn is_shown(d: nt.dom.Doc, c: nt.dom.Change) -> bool {
         .HandlerSet { .. } => { return false }
     }
     d.node(place).flags & nt.dom.CONNECTED != 0
+}
+
+/// Whether one of the first `count` changes gave the page's document a child or took one.
+priv fn changes_top(d: nt.dom.Doc, count: u64) -> bool {
+    for i in 0..count {
+        let parent = match d.change(i) {
+            .Inserted { node } => d.node(node).parent
+            .Removed { parent, .. } => parent
+            _ => { continue }
+        }
+        if parent == nt.dom.ROOT { return true }
+    }
+    false
 }
 
 /// Keeps the logged changes for observers. Each node that the parser inserts or removes gets a record of its own.
@@ -1069,7 +1086,7 @@ priv fn ask_checked(mut p: Page, url: view str, purpose: nt.net.Purpose, node: n
     }
     if p.has_rules() {
         if p.doc.resolve(node) is .Some(n) { ask.nonce = p.nonce_for(n) }
-        ask.by_parser = purpose != .Script || p.rules.by_parser
+        ask.by_parser = purpose != .Script || (if goal == .Preload { p.from_parser } else { p.rules.by_parser })
     }
     let crossorigin: Option<str> = .None
     if p.doc.resolve(node) is .Some(n) {
@@ -1079,6 +1096,10 @@ priv fn ask_checked(mut p: Page, url: view str, purpose: nt.net.Purpose, node: n
     if crossorigin is .Some(c) {
         ask.mode = .Cors
         ask.credentials = if c.eq_ignore_ascii_case("use-credentials") { .Include } else { .SameOrigin }
+    } else if goal == .Preload {
+        // Unlike the fonts and requests of scripts that it is for.
+        ask.mode = .NoCors
+        ask.credentials = .Include
     }
     modify_ask(mut ask, url)
     ask.cause = initiator(p, purpose, node)
@@ -1172,7 +1193,7 @@ priv fn initiator(p: Page, purpose: nt.net.Purpose, node: nt.base.NodeRef) -> nt
         .Style => if name == nt.base.names.LINK { .Link } else { .Css }
         .Image => if name == nt.base.names.IMG { .Img } else if name == nt.base.names.INPUT { .Input } else if name == nt.base.names.IMAGE { .Image } else if name == nt.base.names.VIDEO {
             .Video
-        } else { .Css }
+        } else if name == nt.base.names.OBJECT { .Object } else if name == nt.base.names.BODY && p.doc.resolve(node) is .Some(n) && p.doc.attr(n, nt.base.names.BACKGROUND).is_some() { .Body } else { .Css }
         .Script => if name == nt.base.names.SCRIPT { .Script } else { .Other }
         .Module => .Script
         .Font => .Css
@@ -1210,7 +1231,10 @@ pub fn Page.start(mut p: Page, move ask: nt.net.Ask) -> nt.net.RequestId {
 }
 
 /// Gives up on a request of [[Page.start]].
-pub fn Page.cancel(mut p: Page, id: nt.net.RequestId) { let _ = p.net.with({ mut s => s.cancel(id) }) }
+pub fn Page.cancel(mut p: Page, id: nt.net.RequestId) {
+    if drop_reader(mut p, id) { return }
+    let _ = p.net.with({ mut s => s.cancel(id) })
+}
 
 /// Gives up on what the elements of the page asked for, which hear that it failed.
 pub fn Page.stop_requests(mut p: Page) {
@@ -1409,6 +1433,7 @@ fn finish(mut p: Page, id: nt.net.RequestId, move head: Option<nt.net.Head>, mov
         finish(mut p, id, move head, move body)
         return
     }
+    if job.goal == .Reader { return tell_reader(mut p, id, move head, move body) }
     let ok = false
     if head is .Some(h) {
         ok = is_usable(mut p, job, h)
@@ -1447,7 +1472,7 @@ fn finish(mut p: Page, id: nt.net.RequestId, move head: Option<nt.net.Head>, mov
             import_arrived(mut p, job.node, row, if ok { move head } else { .None }, body)
             return
         }
-        .Sheet | .Preload | .Prefetch => {}
+        .Sheet | .Preload | .Prefetch | .Reader => {}
     }
     let .Some(node) = p.doc.resolve(job.node) else { return }
     let .Some(h) = head else {
@@ -1472,15 +1497,19 @@ priv fn sheet_failed(mut p: Page, target: nt.base.NodeRef, node: nt.base.NodeId)
     p.later.push(.Dispatch { target, name: nt.base.names.ERROR, bubbles: false, cancelable: false })
 }
 
+/// `X-Content-Type-Options`, of which only the first word counts.
+fn forbids_sniffing(h: nt.net.Head) -> bool {
+    let options: str = (nt.net.find_header(h.headers, "x-content-type-options") ?? "").to_owned()
+    options.split(",")[0].trim().eq_ignore_ascii_case("nosniff")
+}
+
 /// Whether an answer may be what it was asked for. Pictures count whatever the status, but an error page
 /// in place of a script or sheet does not, nor does the start page that a dev server sends for a file
 /// it doesn't have. Follows Blink's css_style_sheet_resource.cc and allowed_by_nosniff.cc.
 priv fn is_usable(mut p: Page, job: Pending, h: nt.net.Head) -> bool {
     let mime = h.mime()
     let good = h.status >= 200 && h.status <= 299
-    // Only the first word of the header counts.
-    let options: str = (nt.net.find_header(h.headers, "x-content-type-options") ?? "").to_owned()
-    let strict = options.split(",")[0].trim().eq_ignore_ascii_case("nosniff")
+    let strict = forbids_sniffing(h)
     match job.purpose {
         .Style => {
             let lax = p.doc.mode() == .Quirks && !strict && h.access == .Basic
@@ -1661,10 +1690,13 @@ pub fn Page.is_online(p: Page) -> bool {
     p.net.with({ mut s => s.busy(owner) > 0 }) ?? false
 }
 
+/// Whether the page has no use of its own for the answer.
+priv fn is_nobodys(g: Goal) -> bool { g is .Preload | .Prefetch | .Reader }
+
 /// Requests that hold back the `load` event.
 pub fn Page.loads_pending(p: Page) -> u64 {
     let n = p.marked.len()
-    for x in p.pending { if !(x.is_late && x.goal is .Image { .. }) && x.goal != .Preload && x.goal != .Prefetch { n += 1 } }
+    for x in p.pending { if !(x.is_late && x.goal is .Image { .. }) && !is_nobodys(x.goal) { n += 1 } }
     n
 }
 
@@ -1683,7 +1715,7 @@ pub fn Page.loads_lazy(p: Page) -> bool {
 /// The same without those that the `load` event doesn't wait for.
 pub fn Page.holds_load(p: Page) -> bool {
     if p.marked.any({ m => !is_deferred(p, m) }) { return true }
-    for x in p.pending { if !x.is_late && x.goal != .Preload && x.goal != .Prefetch { return true } }
+    for x in p.pending { if !x.is_late && !is_nobodys(x.goal) { return true } }
     false
 }
 
