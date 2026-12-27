@@ -2111,9 +2111,10 @@ bool each_tile(const uint8_t *list, size_t words, Tiling across, Tiling down, Sk
   auto near = SkIRect::MakeLTRB(int32_t(across.from(across.at(area.fLeft))), int32_t(down.from(down.at(area.fTop))), int32_t(across.to(across.at(area.fRight - 1))), int32_t(down.to(down.at(area.fBottom - 1))));
   keep_near(list, words, near.makeOffset(int32_t(x), int32_t(y)), scale, kept);
   bool whole = looks_around(list, kept);
-  // An SkBitmap would clear them all, which happens below.
+  // An SkBitmap would clear them all, which happens below. `new` is V8's here, which gives so large a block back to the
+  // system each time.
   size_t stride = size_t(std::min(across.size, across.all)) * 4;
-  std::unique_ptr<uint8_t[]> pixels(new (std::nothrow) uint8_t[stride * size_t(std::min(down.size, down.all))]);
+  std::unique_ptr<void, decltype(&free)> pixels(malloc(stride * size_t(std::min(down.size, down.all))), free);
   if (!pixels) return false;
   for (int64_t top = area.fTop; top < area.fBottom;) {
     int64_t row = down.at(top), bottom = std::min<int64_t>(down.shown_to(row), area.fBottom);
