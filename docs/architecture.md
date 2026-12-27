@@ -842,6 +842,13 @@ balanced columns is a search: a first pass without an end tells how tall the con
 stretch the columns until everything fits. Those take boxes from the first pass as they are when no
 column ends inside of them (`reuse.blood`), so three columns cost hardly more than one.
 
+**What has rows is cut afterwards.** The content of a flex container, a grid or a table is first laid out in
+one piece. If a column ends inside of it, `pages.blood` goes through its rows and moves down what may not
+stay, back to the last good place if a break would fall on a bad one. An item or a cell with the end of a
+column in it is laid out again where it is (`relay`), as part of the strip. Columns inside of columns know
+where the outer ones end and make a row of their own for each. Absolutely positioned boxes wait until the
+columns around their containing block are done and are then cut themselves (`positioned.blood`).
+
 `Tree.column_rules` has one rectangle for each line between two columns (`column-rule`), sorted by the
 fragment of the container. They can't come from the fragments, since an empty column still has a line.
 

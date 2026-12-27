@@ -1,0 +1,349 @@
+/// Out-of-flow boxes in columns, after LayoutFragmentainerDescendants in Blink's out_of_flow_layout_part.cc.
+///
+/// Where the containing block lies in columns it may be cut, and so may be what is positioned in it. Both are
+/// seen in the strip here, as if the columns still stood below each other: `x` from the left edge of the
+/// columns, and `y` from the top of the first one. The pieces then go back into the columns. They have no say
+/// in how high the columns are, but they can go on in columns after the last one.
+namespace nt.layout
+
+/// A column in the border box of `result`, whose children from `from` up to `to` are in it.
+@derive(Copy)
+struct ColumnSpot {
+    result: ResultId
+    rect: nt.base.Rect
+    from: u32
+    to: u32
+    /// How far the next column is to the right.
+    stride: nt.base.Lu
+    /// Its place in its row.
+    index: u32
+    /// Columns in a row before content goes on in the next one, or 0 where it never does.
+    count: u32
+}
+
+/// Adds the columns of some rows, whose first piece is the child `from`.
+priv fn note_spots(
+    mut out: Vec<ColumnSpot>, shares: Shares, r: Row, at: nt.base.Point, width: nt.base.Lu, rtl: bool, from: u32, ends: Vec<u32>
+) {
+    let before: u32 = 0
+    for column in 0..r.columns {
+        let (line, k) = r.place(column)
+        let x = shares.start(k)
+        let end = if column.to_u64() < ends.len() { ends[column.to_u64()] } else { before }
+        let stride = shares.start(k + 1).sub(x)
+        let height = if line + 1 == r.tops.len() { r.height.max(r.tall) } else { r.heights.of_row(line.to_u32()) }
+        out.push(ColumnSpot {
+            result: ResultId.none(), rect: nt.base.Rect { x: at.x.add(if rtl { width.sub(x).sub(shares.width) } else { x }), y: at.y.add(r.tops[line]), w: shares.width, h: height }
+            from: from + before, to: from + end, stride: if rtl { zero().sub(stride) } else { stride }, index: k, count: if r.heights.last_row == 0 && r.tall.raw == 0 { 0 } else { shares.count }
+        })
+        before = std.num.max(before, end)
+    }
+}
+
+/// The first column of `result`, or the place where it would be.
+priv fn first_spot(spots: Vec<ColumnSpot>, result: ResultId) -> u64 {
+    let low: u64 = 0
+    let high = spots.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if spots[middle].result.raw < result.raw { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// A box in a column that can own out-of-flow boxes, or a piece of one. `at` is in the strip, without `moved`, which is
+/// what `position: relative` did to it and the boxes around it.
+@derive(Copy)
+struct OwnerPiece { box: BoxId, result: ResultId, at: nt.base.Point, size: nt.base.Size, column: u32, moved: nt.base.Point }
+
+/// The columns that the walk is in. Those of a box that is itself cut by columns come piece by piece.
+struct Field {
+    box: BoxId
+    /// Its first piece, and the place of that on the page.
+    result: ResultId
+    at: nt.base.Point
+    /// Their places are on the page.
+    columns: Vec<ColumnSpot>
+    /// Where each column starts in the strip, and the column around it.
+    starts: Vec<nt.base.Lu>
+    homes: Vec<u32>
+    /// The first column of the piece that the walk is in.
+    here: u64
+    /// The column that the walk is in, or none in a box that spans them all.
+    column: Option<u32>
+    pieces: Vec<OwnerPiece>
+    /// Its list of [[Waiting]].
+    first: u32
+    last: u32
+}
+
+/// Goes into a box with columns, or into another piece of it. `false` if nothing in it has to know them.
+fn Walk.enter_columns(mut s: Walk, w: Work, box: BoxId, result: ResultId, at: nt.base.Point) -> bool {
+    let low = first_spot(w.column_spots, result)
+    if low >= w.column_spots.len() || w.column_spots[low].result != result { return false }
+    let home: u32 = if s.current_field() == 0 { 0 } else { s.fields[s.fields.len() - 1].column ?? 0 }
+    let known = s.parked.find_index({ f => f.box == box })
+    if known is .Some(i) && s.parked.try_remove(i) is .Some(f) { s.fields.push(move f) } else {
+        s.fields.push(Field { box, result, at, columns: [], starts: [], homes: [], here: 0, column: .None, pieces: [], first: 0, last: 0 })
+    }
+    let k = s.fields.len() - 1
+    s.fields[k].here = s.fields[k].columns.len()
+    let n = s.fields[k].here
+    let y = if n == 0 { zero() } else { s.fields[k].starts[n - 1].add(depth_of(s.fields[k].columns[n - 1].rect)) }
+    for i in low..w.column_spots.len() {
+        let c = w.column_spots[i]
+        if c.result != result { break }
+        c.rect.x = c.rect.x.add(at.x)
+        c.rect.y = c.rect.y.add(at.y)
+        s.fields[k].columns.push(c)
+        s.fields[k].starts.push(y)
+        s.fields[k].homes.push(home)
+        y = y.add(depth_of(c.rect))
+    }
+    true
+}
+
+priv fn depth_of(r: nt.base.Rect) -> nt.base.Lu { r.h.max(nt.base.Lu.from_px(1)) }
+
+/// The column that child number `k` of the box is in.
+fn Field.column_of(f: Field, k: u32) -> Option<u32> {
+    for i in f.here..f.columns.len() { if k >= f.columns[i].from && k < f.columns[i].to { return .Some(i.to_u32()) } }
+    .None
+}
+
+/// The place and the height of a column on the page, also of one after the last. Those are like the last one, or in the
+/// next columns around the box.
+fn Walk.spot_of(s: Walk, field: u64, column: u32) -> nt.base.Rect {
+    let f: view Field = s.fields[field]
+    let last = f.columns.len() - 1
+    if column.to_u64() <= last { return f.columns[column.to_u64()].rect }
+    let c = f.columns[last]
+    let more = column - last.to_u32()
+    let r = c.rect
+    let k = c.index + more
+    let back = c.index
+    let row: u32 = 0
+    if c.count != 0 && field > 0 {
+        row = k / c.count
+        k = k % c.count
+    }
+    // From the first one in the row.
+    let step = c.stride.raw.to_i64() * (k.to_i64() - back.to_i64())
+    r.x = r.x.add(nt.base.Lu { raw: std.num.clamp(step, -(FAR.raw.to_i64()), FAR.raw.to_i64()).to_i32() })
+    if row > 0 {
+        let home = f.homes[last]
+        let from = s.spot_of(field - 1, home)
+        let to = s.spot_of(field - 1, home + row)
+        r.x = r.x.add(to.x.sub(from.x))
+        r.y = to.y
+        r.h = to.h
+    }
+    r
+}
+
+/// Where a column starts in the strip.
+fn Walk.start_of(s: Walk, field: u64, column: u32) -> nt.base.Lu {
+    let f: view Field = s.fields[field]
+    let last = f.columns.len() - 1
+    if column.to_u64() <= last { return f.starts[column.to_u64()] }
+    let c = f.columns[last]
+    let more = column - last.to_u32()
+    if c.count == 0 || field == 0 { return f.starts[last].add(multiple(depth_of(c.rect), more)) }
+    let at = f.starts[last]
+    let k = last.to_u32()
+    // The rest of the row, then rows in the columns around it.
+    let rest = std.num.min(c.count - c.index % c.count, more)
+    at = at.add(multiple(depth_of(c.rect), rest))
+    k += rest
+    while k < column {
+        let some = std.num.min(c.count, column - k)
+        at = at.add(multiple(depth_of(s.spot_of(field, k)), some))
+        k += some
+    }
+    at
+}
+
+/// The column that `y` of the strip is in. ComputeStartFragmentIndexAndRelativeOffset in Blink.
+fn Walk.column_there(s: Walk, field: u64, y: nt.base.Lu, is_flat: bool) -> u32 {
+    let f: view Field = s.fields[field]
+    for i in 0..f.columns.len() {
+        let end = f.starts[i].add(depth_of(f.columns[i].rect))
+        if y.raw < end.raw || is_flat && y == end { return i.to_u32() }
+    }
+    let last = f.columns.len() - 1
+    let c = f.columns[last]
+    if c.count == 0 || field == 0 { return last.to_u32() + column_over(y.sub(f.starts[last]), depth_of(c.rect)) }
+    let k = last.to_u32() + 1
+    while k < last.to_u32() + MAX_LATE && s.start_of(field, k + 1).raw <= y.raw { k += 1 }
+    k
+}
+
+/// Columns after the last one that are looked through for a positioned box, where they have different heights.
+priv const MAX_LATE: u32 = 1000
+
+/// From the page to the strip, for something in the current column.
+fn Walk.to_strip(s: Walk, field: u64, at: nt.base.Point) -> nt.base.Point {
+    let .Some(k) = s.fields[field].column else { return at }
+    let r = s.spot_of(field, k)
+    nt.base.Point { x: at.x.sub(r.x), y: at.y.sub(r.y).add(s.start_of(field, k)) }
+}
+
+/// From a place in a column to the page.
+fn Walk.to_page(s: Walk, field: u64, column: u32, at: nt.base.Point) -> nt.base.Point {
+    let r = s.spot_of(field, column)
+    nt.base.Point { x: r.x.add(at.x), y: r.y.add(at.y) }
+}
+
+/// Adds a placeholder to the list of a field, owned by `holder`.
+fn Walk.wait_in_field(mut s: Walk, field: u64, it: Waiting) {
+    let at = s.to_strip(field, point_before(it.at, s.moved))
+    let id = s.waiting.len().to_u32()
+    let last = s.fields[field].last
+    s.waiting.push(Waiting { at, next: 0, ..it })
+    if last == 0 { s.fields[field].first = id } else { s.waiting[last.to_u64()].next = id }
+    s.fields[field].last = id
+}
+
+/// The field in which `box` was found, if it is one that the walk is still in.
+fn Walk.field_with(s: Walk, box: BoxId) -> Option<u64> {
+    let i = s.fields.len()
+    while i > 0 {
+        i -= 1
+        for p in s.fields[i].pieces { if p.box == box { return .Some(i) } }
+    }
+    .None
+}
+
+/// Places all that waits in the innermost field, once the walk has seen all of its columns.
+priv fn leave_field(mut w: Work, p: Reads, mut styles: nt.style.Styles, mut boxes: Boxes, mut s: Walk) needs { nt.text.Shaper } {
+    let field = s.fields.len() - 1
+    if field > 0 {
+        // More pieces of it can follow in the next columns around it.
+        s.fields[field].column = .None
+        if s.fields.try_remove(field) is .Some(f) { s.parked.push(move f) }
+        return
+    }
+    while s.parked.try_remove(0) is .Some(f) {
+        s.fields.push(move f)
+        place_all_in_field(mut w, p, mut styles, mut boxes, mut s, 1)
+        s.fields.truncate(1)
+    }
+    place_all_in_field(mut w, p, mut styles, mut boxes, mut s, 0)
+    s.fields.truncate(0)
+}
+
+priv fn place_all_in_field(mut w: Work, p: Reads, mut styles: nt.style.Styles, mut boxes: Boxes, mut s: Walk, field: u64) needs { nt.text.Shaper } {
+    let i = s.fields[field].first
+    while i != 0 {
+        place_in_field(mut w, p, mut styles, mut boxes, mut s, field, s.waiting[i.to_u64()])
+        i = s.waiting[i.to_u64()].next
+    }
+}
+
+priv fn place_in_field(
+    mut w: Work, p: Reads, mut styles: nt.style.Styles, mut boxes: Boxes, mut s: Walk, field: u64, it: Waiting
+) needs { nt.text.Shaper } {
+    // The containing block as if it weren't cut.
+    let own: Vec<OwnerPiece> = [x for x in s.fields[field].pieces if x.box == it.holder]
+    let o = Owner {
+        box: it.holder, result: s.fields[field].result, at: nt.base.Point { x: zero(), y: zero() }, size: w.item(s.fields[field].result).size
+        first: 0, last: 0, spots: 0, late: 0, base: .None, field: 0
+    }
+    if !own.is_empty() {
+        o.result = own[0].result
+        o.at = own[0].at
+        o.size = nt.base.Size { w: own[0].size.w, h: zero() }
+        for x in own { o.size.h = o.size.h.add(x.size.h) }
+    }
+    let input = Input { doc: p.doc, styles, images: p.images, boxes, viewport: p.viewport }
+    let row = boxes.get(it.box)
+    let c = s.containing(input, o, it.inline, it.is_fixed)
+    let area: Option<nt.base.Rect> = if it.area != 0 { .Some(w.areas[(it.area - 1).to_u64()]) } else { .None }
+    if area is .Some(a) { c.rect = a }
+    let place = nt.base.Point { x: it.at.x.sub(o.at.x).sub(c.rect.x), y: it.at.y.sub(o.at.y).sub(c.rect.y) }
+    let done = layout_positioned(mut w, input, it.box, c, place, it.edges, Pull.plain(styles, row.style))
+    let x = o.at.x.add(c.rect.x).add(done.at.x)
+    let top = o.at.y.add(c.rect.y).add(done.at.y)
+    // What sticks out below is cut too.
+    let height = height_with_rest(w, input, done.result)
+    let first = s.column_there(field, top, height.raw == 0)
+    let y = top.sub(s.start_of(field, first))
+    let size = depth_of(s.spot_of(field, first))
+    let slices: Vec<Slice> = []
+    if y.add(height).raw <= size.raw || is_never_cut(input, row) { slices.push(Slice { column: 0, result: done.result, at: nt.base.Point { x, y } }) } else {
+        cut_positioned(mut w, input, it.box, done, nt.base.Point { x, y }, size, mut slices)
+    }
+    let held: u32 = 0
+    let moved = if own.is_empty() { nt.base.Point { x: zero(), y: zero() } } else { own[0].moved }
+    let outer = s.moved
+    s.moved = moved
+    for k in 0..slices.len() {
+        let column = first + slices[k].column
+        s.fields[field].column = .Some(column)
+        if field > 0 { s.fields[field - 1].column = .Some(s.home_of(field, column)) }
+        let at = point_after(s.to_page(field, column, slices[k].at), moved)
+        // A piece goes into that of its containing block, or into the last one before.
+        let (into, corner) = (s.fields[field].result, s.fields[field].at)
+        for x in own {
+            if into != s.fields[field].result && x.column > column { break }
+            into = x.result
+            corner = point_after(s.to_page(field, x.column, nt.base.Point { x: x.at.x, y: x.at.y.sub(s.start_of(field, x.column)) }), moved)
+        }
+        let placed = Placed { result: slices[k].result, at: nt.base.Point { x: at.x.sub(corner.x), y: at.y.sub(corner.y) } }
+        if k == 0 && (area is .Some(_) || styles.flex_of(row.style).safe & (nt.style.SAFE_SELF | nt.style.SAFE_JUSTIFY_SELF) != 0) {
+            w.held.push(held_on_page(w, .HorizontalTb, o.size, c.rect, done))
+            held = w.held.len().to_u32()
+        }
+        w.positioned.push(Positioned { owner: into, placed, held })
+        held = 0
+        if row.has(s.wanted) {
+            s.base = .Some(c.rect.w)
+            s.fields[field].column = .Some(column)
+            walk_results(mut w, p, mut styles, mut boxes, mut s, slices[k].result, at, .HorizontalTb, ResultId.none())
+        }
+    }
+    s.moved = outer
+    s.fields[field].column = .None
+}
+
+/// Lays a box out again where it is in its column, `at` from the top of that, and cuts it.
+priv fn cut_positioned(
+    mut w: Work, input: Input, box: BoxId, done: Settled, at: nt.base.Point, size: nt.base.Lu, mut out: Vec<Slice>
+) needs { nt.text.Shaper } {
+    let outer = std.mem.replace(mut w.strip, Strip.new())
+    let result = ResultId.none()
+    while result.is_none() {
+        w.strip.begin(.Some(Heights.even(size)))
+        let mark = w.begin()
+        if is_cut_by_blink(input, input.boxes.get(box)) { result = paginate_box(mut w, input, done.result, at.y).result } else {
+            result = layout_at(mut w, input, box, done.space, at.y)
+            // `decided` and `doubted` grow with every attempt and are limited.
+            if w.strip.again {
+                w.reset(mark)
+                result = ResultId.none()
+            }
+        }
+    }
+    w.strip.homes.sort_by(|a, b| a.result.raw.cmp(b.result.raw))
+    slice(mut w, input, Placed { result, at }, zero(), mut out)
+    out.sort_by(|a, b| a.column.cmp(b.column))
+    w.strip = move outer
+}
+
+fn point_after(at: nt.base.Point, by: nt.base.Point) -> nt.base.Point { nt.base.Point { x: at.x.add(by.x), y: at.y.add(by.y) } }
+fn point_before(at: nt.base.Point, by: nt.base.Point) -> nt.base.Point { nt.base.Point { x: at.x.sub(by.x), y: at.y.sub(by.y) } }
+
+/// The height of a box, or how far what is in it sticks out below.
+priv fn height_with_rest(w: Work, input: Input, r: ResultId) -> nt.base.Lu {
+    let item = w.item(r)
+    if item.kind != .Box || item.box.is_none() || is_never_cut(input, input.boxes.get(item.box)) { item.size.h } else { item.size.h.max(item.natural_height) }
+}
+
+/// The column of the field around it that a column is in.
+fn Walk.home_of(s: Walk, field: u64, column: u32) -> u32 {
+    let f: view Field = s.fields[field]
+    let last = f.columns.len() - 1
+    if column.to_u64() <= last { return f.homes[column.to_u64()] }
+    let c = f.columns[last]
+    if c.count == 0 { f.homes[last] } else { f.homes[last] + (c.index + column - last.to_u32()) / c.count }
+}
