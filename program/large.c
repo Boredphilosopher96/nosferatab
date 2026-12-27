@@ -8,9 +8,11 @@
  * Each block gets kRoom times the addresses it asked for. Addresses cost nothing until they are written to, so
  * a list grows in place, and most copies go away.
  *
- * Everything smaller goes on to the system's malloc. The system's own libraries call that one directly, so a
- * large block must never be given to one of them to free, grow or measure: no *NoCopy of Core Foundation with an
- * allocator, no getline into one. What our own code calls has to be here in full, malloc_size too. */
+ * Everything smaller goes on to the system's malloc. The system's own libraries call that one directly, and are given
+ * large blocks all the same: a std::string that our code reserved grows inside libc++.dylib, which frees the old block.
+ * On Linux they find the functions here by name. On macOS they don't, so there the blocks are a zone that malloc
+ * knows, and its free, realloc and malloc_size ask that. What our own code calls has to be here in full, malloc_size
+ * too. */
 #ifndef __APPLE__
 #define _GNU_SOURCE
 #endif
@@ -22,6 +24,10 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <dlfcn.h>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#include <malloc/malloc.h>
+#endif
 
 #define kLarge ((size_t)512 << 10)
 #define kRoom 8
@@ -385,3 +391,63 @@ void *reallocarray(void *old, size_t n, size_t each) {
 }
 void free_sized(void *p, size_t size) { (void)size; free(p); }
 void free_aligned_sized(void *p, size_t align, size_t size) { (void)align; (void)size; free(p); }
+
+#ifdef __APPLE__
+/* The same blocks for the system's malloc, which asks each zone in turn whose a block is. Ours comes last, so only the
+ * system's own calls for one of our blocks get here. */
+static size_t zone_size(malloc_zone_t *z, const void *p) { (void)z; return maybe_ours(p) ? size_of(p) : 0; }
+static void *zone_malloc(malloc_zone_t *z, size_t n) { (void)z; return malloc(n); }
+static void *zone_calloc(malloc_zone_t *z, size_t n, size_t each) { (void)z; return calloc(n, each); }
+static void *zone_memalign(malloc_zone_t *z, size_t align, size_t n) { (void)z; return aligned_alloc(align, n); }
+static void *zone_valloc(malloc_zone_t *z, size_t n) { (void)z; return aligned_alloc(kPage, n); }
+static void zone_free(malloc_zone_t *z, void *p) { (void)z; free(p); }
+static void zone_free_sized(malloc_zone_t *z, void *p, size_t n) { (void)z; (void)n; free(p); }
+static void *zone_realloc(malloc_zone_t *z, void *p, size_t n) { (void)z; return realloc(p, n); }
+static void zone_destroy(malloc_zone_t *z) { (void)z; }
+static size_t zone_relief(malloc_zone_t *z, size_t goal) {
+  (void)z; (void)goal;
+  pthread_mutex_lock(&lock);
+  size_t n = hot_bytes;
+  pthread_mutex_unlock(&lock);
+  nosferatab_large_rest();
+  return n;
+}
+/* For tools that look into another process. They see the blocks as mapped memory. */
+static kern_return_t zone_blocks(task_t t, void *a, unsigned kinds, vm_address_t z, memory_reader_t read, vm_range_recorder_t tell) {
+  (void)t; (void)a; (void)kinds; (void)z; (void)read; (void)tell;
+  return KERN_SUCCESS;
+}
+static size_t zone_good_size(malloc_zone_t *z, size_t n) { (void)z; return n >= kLarge ? whole(n) : n; }
+static boolean_t zone_check(malloc_zone_t *z) { (void)z; return 1; }
+static void zone_print(malloc_zone_t *z, boolean_t more) { (void)z; (void)more; }
+static void zone_log(malloc_zone_t *z, void *p) { (void)z; (void)p; }
+/* Around a fork, so that the child finds the list whole. */
+static void zone_lock(malloc_zone_t *z) { (void)z; pthread_mutex_lock(&lock); }
+static void zone_unlock(malloc_zone_t *z) { (void)z; pthread_mutex_unlock(&lock); }
+static void zone_new_lock(malloc_zone_t *z) { (void)z; pthread_mutex_init(&lock, NULL); }
+static boolean_t zone_locked(malloc_zone_t *z) {
+  (void)z;
+  if (pthread_mutex_trylock(&lock)) return 1;
+  pthread_mutex_unlock(&lock);
+  return 0;
+}
+static void zone_statistics(malloc_zone_t *z, malloc_statistics_t *out) {
+  (void)z;
+  pthread_mutex_lock(&lock);
+  *out = (malloc_statistics_t){.blocks_in_use = count, .size_in_use = large_bytes, .max_size_in_use = large_bytes, .size_allocated = large_bytes + kept_bytes};
+  pthread_mutex_unlock(&lock);
+}
+static struct malloc_introspection_t about = {
+  .enumerator = zone_blocks, .good_size = zone_good_size, .check = zone_check, .print = zone_print, .log = zone_log,
+  .force_lock = zone_lock, .force_unlock = zone_unlock, .statistics = zone_statistics, .zone_locked = zone_locked,
+  .reinit_lock = zone_new_lock,
+};
+static malloc_zone_t zone = {
+  .size = zone_size, .malloc = zone_malloc, .calloc = zone_calloc, .valloc = zone_valloc, .free = zone_free,
+  .realloc = zone_realloc, .destroy = zone_destroy, .zone_name = "nosferatab large blocks", .introspect = &about,
+  /* The one that has reinit_lock and all before it. */
+  .version = 9,
+  .memalign = zone_memalign, .free_definite_size = zone_free_sized, .pressure_relief = zone_relief,
+};
+__attribute__((constructor)) static void tell_system(void) { malloc_zone_register(&zone); }
+#endif
