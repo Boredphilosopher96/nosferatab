@@ -3896,7 +3896,7 @@ void nt_v8_start_marking(nt_v8_rt *rt) {
   rt->iso->AdjustAmountOfExternalAllocatedMemory(-enough);
   rt->live = heap_size(rt);
   // What scripts make while V8 marks counts as alive, so it must not take long.
-  rt->patient_until = steady_ns() + 200'000'000;
+  rt->patient_until = steady_ns() + 400'000'000;
 }
 void nt_v8_set_loading(nt_v8_rt *rt, int32_t on) {
   if (rt->iso) rt->iso->SetIsLoading(on != 0);
