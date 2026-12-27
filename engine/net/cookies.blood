@@ -12,6 +12,10 @@ pub enum SameSite {
     None
 }
 
+/// Which cookies go first when a site has too many.
+@derive(std.Json, Copy, Eq, Show)
+pub enum Priority { Low, Medium, High }
+
 /// The part of the jar that a `Partitioned` cookie is in, after net::CookiePartitionKey.
 @derive(std.Json, Eq, Show)
 pub struct Partition {
@@ -38,6 +42,14 @@ pub struct Cookie {
     /// The order of creation, which decides between cookies with paths of equal length.
     pub made: u64
     pub partition: Option<Partition> = .None
+    pub priority: Priority = .Medium
+    /// When it got this value, in ms since 1970. 0 for one that no jar has had yet.
+    pub made_ms: f64 = 0.0
+    /// When a request or script last had it, give or take a minute.
+    pub seen_ms: f64 = 0.0
+    /// Where it came from. Neither decides where it goes to.
+    pub from_secure: bool = false
+    pub port: i32 = -1
 }
 
 /// Whether one takes the place of the other.
@@ -59,68 +71,193 @@ pub struct Jar {
     priv made: u64
     /// Goes up with every change.
     pub version: u64
+    /// The last changes, once somebody asked for them, and how many there were in all.
+    priv changes: Vec<CookieChange>
+    priv told: u64
+    priv is_watched: bool
 }
 
-/// Chromium's limits.
+pub struct CookieChange {
+    pub cookie: Cookie
+    pub is_gone: bool
+}
+
+/// So many changes are kept for those who hear of them late.
+priv const MAX_CHANGES: u64 = 200
+
+/// Chromium's limits. A crowded site loses more than it has to, so that it doesn't happen again at once.
 priv const MAX_COOKIES: u64 = 3300
+priv const COOKIES_LEFT: u64 = 3000
 priv const MAX_PER_SITE: u64 = 180
+priv const SITE_LEFT: u64 = 150
+priv const MAX_PARTITION_BYTES: u64 = 10_240
 priv const MAX_PAIR: u64 = 4096
 priv const MAX_ATTRIBUTE: u64 = 1024
 priv const MAX_AGE_MS: f64 = 34_560_000_000.0
+/// What was used in this time stays although the whole jar is too full.
+priv const SAFE_MS: f64 = 2_592_000_000.0
+/// So long a cookie that says nothing of `SameSite` goes along when another site's form posts. Sign-ins need it.
+priv const FRESH_MS: f64 = 120_000.0
+priv const SEEN_STEP_MS: f64 = 60_000.0
 
-pub fn Jar.new() -> Jar { Jar { cookies: [], made: 0, version: 0 } }
+pub fn Jar.new() -> Jar { Jar { cookies: [], made: 0, version: 0, changes: [], told: 0, is_watched: false } }
 
 pub fn Jar.all(j: Jar) -> [Cookie] { j.cookies.view_of() }
 
-pub fn Jar.clear(mut j: Jar) {
-    j.version += 1
-    j.cookies.clear()
-}
+pub fn Jar.clear(mut j: Jar) { j.retain({ _ => false }) }
 
 /// Removes the cookies for which `keep` answers false.
 pub fn Jar.retain(mut j: Jar, keep: Cookie -> bool) {
     j.version += 1
+    j.lose(keep)
+}
+
+/// Keeps changes from now on. Answers with the number that [[Jar.changes_from]] takes for them.
+pub fn Jar.watch(mut j: Jar) -> u64 {
+    j.is_watched = true
+    j.told
+}
+
+/// How many changes there were since the first [[Jar.watch]].
+pub fn Jar.count_changes(j: Jar) -> u64 { j.told }
+
+pub fn Jar.changes_from(j: Jar, from: u64) -> [CookieChange] {
+    let first = j.told - j.changes.len()
+    j.changes[std.num.min(from.saturating_sub(first), j.changes.len())..]
+}
+
+priv fn Jar.tell(mut j: Jar, c: Cookie, is_gone: bool) {
+    if !j.is_watched { return }
+    j.told += 1
+    if j.changes.len() == MAX_CHANGES { let _ = j.changes.try_remove(0) }
+    j.changes.push(CookieChange { cookie: c.clone(), is_gone })
+}
+
+priv fn Jar.lose(mut j: Jar, keep: Cookie -> bool) {
+    if j.is_watched { for i in 0..j.cookies.len() { if !keep(j.cookies[i]) { j.tell(j.cookies[i], true) } } }
     j.cookies.retain(keep)
 }
 
-/// Puts a cookie that a driver made, which may break rules that bind servers. An expired one deletes.
-pub fn Jar.put(mut j: Jar, move c: Cookie, now_ms: f64) {
+/// Puts a cookie in the place of the one like it. An expired one deletes.
+fn Jar.put(mut j: Jar, move c: Cookie, now_ms: f64) {
     j.version += 1
-    let made = j.made
-    for i in 0..j.cookies.len() {
-        let old = j.cookies[i]
-        if old.is_same(c) {
-            made = old.made
-            break
-        }
+    let old = j.cookies.find_index({ x => x.is_same(c) })
+    if (c.expires ?? now_ms + 1.0) <= now_ms {
+        if old is .Some(i) && j.cookies.try_remove(i) is .Some(gone) { j.tell(gone, true) }
+        return
     }
-    if made != j.made { j.cookies.retain({ x => x.made != made }) }
-    if (c.expires ?? now_ms + 1.0) <= now_ms { return }
     if c.expires is .Some(at_ms) { c.expires = .Some(std.num.min(at_ms, now_ms + MAX_AGE_MS)) }
-    c.made = made
-    if made == j.made { j.made += 1 }
+    if c.made_ms == 0.0 { c.made_ms = now_ms }
+    c.seen_ms = std.num.max(c.seen_ms, c.made_ms)
+    // The same value again leaves its age and its turn alone.
+    if old is .Some(i) {
+        if j.cookies[i].value == c.value {
+            c.made = j.cookies[i].made
+            c.made_ms = j.cookies[i].made_ms
+            let was = j.cookies[i]
+            if was.expires != c.expires || was.same_site != c.same_site || was.secure != c.secure || was.http_only != c.http_only { j.tell(c, false) }
+            j.cookies[i] = move c
+            return
+        }
+        let _ = j.cookies.try_remove(i)
+    }
+    c.made = j.made
+    j.made += 1
+    j.tell(c, false)
     j.cookies.push(move c)
     j.trim(now_ms)
 }
 
-/// Drops what expired, then the oldest of a crowded site or jar.
+/// After CookieMonster::GarbageCollect, for the newest cookie's site.
 priv fn Jar.trim(mut j: Jar, now_ms: f64) {
-    if j.cookies.len() <= MAX_PER_SITE { return }
-    j.cookies.retain({ c => (c.expires ?? now_ms + 1.0) > now_ms })
     let newest = j.cookies.len() - 1
-    let site = site_of(j.cookies[newest].domain).to_owned()
-    let same: u64 = 0
-    let oldest_same = j.cookies[newest].made
-    let oldest = oldest_same
-    for i in 0..j.cookies.len() {
-        oldest = std.num.min(oldest, j.cookies[i].made)
-        if site_of(j.cookies[i].domain) == site {
-            same += 1
-            oldest_same = std.num.min(oldest_same, j.cookies[i].made)
-        }
+    if j.cookies[newest].partition.is_some() { return j.trim_partition(now_ms) }
+    if j.cookies.len() <= MAX_PER_SITE { return }
+    let same = j.crowd(newest)
+    if same.len() > MAX_PER_SITE {
+        j.lose({ c => (c.expires ?? now_ms + 1.0) > now_ms })
+        same = j.crowd(j.cookies.len() - 1)
     }
-    if same > MAX_PER_SITE { j.cookies.retain({ x => x.made != oldest_same }) }
-    else if j.cookies.len() > MAX_COOKIES { j.cookies.retain({ x => x.made != oldest }) }
+    if same.len() > MAX_PER_SITE {
+        let goal = same.len() - SITE_LEFT
+        let gone: Vec<u64> = []
+        // How many of each priority stay, whether secure or not. Plain ones go first.
+        let rounds: [(Priority, bool, u64); 6] = [(.Low, true, 30), (.Low, false, 30), (.Medium, true, 50), (.High, true, 70), (.Medium, false, 50), (.High, false, 70)]
+        for x in rounds {
+            let (priority, spares_secure, quota) = x
+            let all: u64 = 0
+            let secure: u64 = 0
+            for i in same {
+                if j.cookies[i].priority != priority { continue }
+                all += 1
+                if j.cookies[i].secure { secure += 1 }
+            }
+            if all <= quota { continue }
+            let left = all - if spares_secure { std.num.max(secure, quota) } else { quota }
+            for i in same {
+                if left == 0 || gone.len() == goal { break }
+                if j.cookies[i].priority != priority || spares_secure && j.cookies[i].secure { continue }
+                gone.push(j.cookies[i].made)
+                left -= 1
+            }
+            same.retain({ i => !gone.contains(j.cookies[i].made) })
+        }
+        j.lose({ c => !gone.contains(c.made) })
+    }
+    if j.cookies.len() <= MAX_COOKIES { return }
+    let old = j.by_use([i for i in 0..j.cookies.len() if j.cookies[i].seen_ms < now_ms - SAFE_MS])
+    let gone: Vec<u64> = []
+    for is_secure in [false, true] {
+        for i in old { if j.cookies[i].secure == is_secure && gone.len() < j.cookies.len() - COOKIES_LEFT { gone.push(j.cookies[i].made) } }
+    }
+    j.lose({ c => !gone.contains(c.made) })
+}
+
+/// The same for a site's share of one partition, which is also limited in size.
+priv fn Jar.trim_partition(mut j: Jar, now_ms: f64) {
+    let same = j.crowd(j.cookies.len() - 1)
+    let size: u64 = 0
+    for i in same { size += j.cookies[i].size() }
+    if size <= MAX_PARTITION_BYTES && same.len() <= MAX_PER_SITE { return }
+    j.lose({ c => (c.expires ?? now_ms + 1.0) > now_ms })
+    same = j.crowd(j.cookies.len() - 1)
+    size = 0
+    for i in same { size += j.cookies[i].size() }
+    let gone: Vec<u64> = []
+    for i in same {
+        if size <= MAX_PARTITION_BYTES && same.len() - gone.len() <= MAX_PER_SITE { break }
+        size -= j.cookies[i].size()
+        gone.push(j.cookies[i].made)
+    }
+    j.lose({ c => !gone.contains(c.made) })
+}
+
+priv fn Cookie.size(c: Cookie) -> u64 { c.name.len() + c.value.len() }
+
+/// The places of the cookies that share a site and partition with this one, least used first.
+priv fn Jar.crowd(j: Jar, i: u64) -> Vec<u64> {
+    let site = site_of(j.cookies[i].domain).to_owned()
+    let is_shared = is_public_suffix(site)
+    let same: Vec<u64> = []
+    for k in 0..j.cookies.len() {
+        let c = j.cookies[k]
+        if is_of_site(c.domain, site, is_shared) && c.partition == j.cookies[i].partition { same.push(k) }
+    }
+    j.by_use(move same)
+}
+
+/// Whether a host's site is `site`, without a look at the list of suffixes.
+priv fn is_of_site(host: view str, site: view str, is_shared: bool) -> bool {
+    host == site || !is_shared && host.len() > site.len() && host.ends_with(site) && host.byte(host.len() - site.len() - 1) == '.'
+}
+
+priv fn Jar.by_use(j: Jar, move places: Vec<u64>) -> Vec<u64> {
+    places.sort_by() { (a: u64, b: u64) -> std.Ordering =>
+        let x = j.cookies[a]
+        let y = j.cookies[b]
+        if x.seen_ms < y.seen_ms { .Less } else if x.seen_ms > y.seen_ms { .Greater } else { x.made.cmp(y.made) }
+    }
+    places
 }
 
 priv fn path_matches(path: view str, cookie: view str) -> bool {
@@ -133,14 +270,8 @@ priv fn domain_matches(host: view str, c: Cookie) -> bool {
 
 /// The `Cookie` header for a request to `url`, or empty. `safe_method` is whether the method only
 /// reads, since another site's form must not post with `Lax` cookies.
-pub fn Jar.header(j: Jar, url: Url, from: Origin, safe_method: bool, now_ms: f64, partition: Option<Partition> = .None) -> str {
-    j.text(url, now_ms, partition) { c =>
-        match from {
-            .SameSite => true
-            .CrossSiteVisit => c.same_site != .Strict && (safe_method || c.same_site == .None)
-            .CrossSite => c.same_site == .None
-        }
-    }
+pub fn Jar.header(mut j: Jar, url: Url, from: Origin, safe_method: bool, now_ms: f64, partition: Option<Partition> = .None) -> str {
+    j.text(url, now_ms, partition, { c => goes_along(c, from, safe_method, now_ms) })
 }
 
 /// Those that belong to any of `urls`.
@@ -163,9 +294,12 @@ pub fn Jar.script_list(j: Jar, url: Url, now_ms: f64, from: Origin = .SameSite, 
 }
 
 /// `document.cookie`.
-pub fn Jar.script_cookies(j: Jar, url: Url, now_ms: f64, from: Origin = .SameSite, partition: Option<Partition> = .None) -> str {
+pub fn Jar.script_cookies(mut j: Jar, url: Url, now_ms: f64, from: Origin = .SameSite, partition: Option<Partition> = .None) -> str {
     j.text(url, now_ms, partition, { c => !c.http_only && (from == .SameSite || c.same_site == .None) })
 }
+
+/// Whether a script for `url` may hear of a cookie.
+pub fn Cookie.is_for(c: Cookie, url: Url) -> bool { !c.http_only && domain_matches(url.host, c) && path_matches(url.path, c.path) && (!c.secure || url.is_trustworthy()) }
 
 /// The places of the cookies for `url`, in the order in which they are sent.
 priv fn Jar.fitting(j: Jar, url: Url, now_ms: f64, partition: Option<Partition>, allow: Cookie -> bool) -> Vec<u64> {
@@ -176,7 +310,11 @@ priv fn Jar.fitting(j: Jar, url: Url, now_ms: f64, partition: Option<Partition>,
         if domain_matches(url.host, c) && path_matches(url.path, c.path) && (c.expires ?? now_ms + 1.0) > now_ms
             && (!c.secure || url.is_trustworthy()) && (c.partition.is_none() || c.partition == partition) && allow(c) { found.push(i) }
     }
-    // Longer paths first, then older cookies.
+    j.ordered(move found)
+}
+
+/// Longer paths first, then older cookies.
+priv fn Jar.ordered(j: Jar, move found: Vec<u64>) -> Vec<u64> {
     found.sort_by() { (a: u64, b: u64) -> std.Ordering =>
         let x = j.cookies[a]
         let y = j.cookies[b]
@@ -185,7 +323,7 @@ priv fn Jar.fitting(j: Jar, url: Url, now_ms: f64, partition: Option<Partition>,
     found
 }
 
-priv fn Jar.text(j: Jar, url: Url, now_ms: f64, partition: Option<Partition>, allow: Cookie -> bool) -> str {
+priv fn Jar.text(mut j: Jar, url: Url, now_ms: f64, partition: Option<Partition>, allow: Cookie -> bool) -> str {
     let out = ""
     for i in j.fitting(url, now_ms, partition, allow) {
         let c = j.cookies[i]
@@ -195,26 +333,76 @@ priv fn Jar.text(j: Jar, url: Url, now_ms: f64, partition: Option<Partition>, al
             out.push("=")
         }
         out.push(c.value)
+        if now_ms - c.seen_ms >= SEEN_STEP_MS { j.cookies[i].seen_ms = now_ms }
     }
     out
 }
 
 /// Takes a `Set-Cookie` header of an answer from `url`.
-pub fn Jar.set_from_header(mut j: Jar, url: Url, text: view str, from: Origin, now_ms: f64, partition: Option<Partition> = .None) -> bool {
-    let .Some(c) = parse_cookie(url, text, now_ms, partition) else { return false }
+pub fn Jar.set_from_header(mut j: Jar, url: Url, text: view str, from: Origin, now_ms: f64, partition: Option<Partition> = .None) -> bool { j.take(url, text, from, now_ms, partition, mut "") }
+
+/// The same, and says why not in the words of `Network.SetCookieBlockedReason`.
+fn Jar.take(mut j: Jar, url: Url, text: view str, from: Origin, now_ms: f64, partition: Option<Partition>, mut why: str) -> bool {
+    let .Some(c) = judge_cookie(url, text, now_ms, partition, mut why) else { return false }
     // An embedded stranger can only set cookies that it could also receive.
-    if from == .CrossSite && c.same_site != .None { return false }
+    if from == .CrossSite && c.same_site != .None {
+        why = foreign_reason(c.same_site)
+        return false
+    }
+    why = "OverwriteSecure"
     j.put_checked(url, move c, now_ms)
+}
+
+/// Chromium takes the scheme for a part of the site, and says so also when all of the site is another.
+priv fn foreign_reason(s: SameSite) -> str {
+    match s { .Strict => "SchemefulSameSiteStrict", .Lax => "SchemefulSameSiteLax", .Unset => "SchemefulSameSiteUnspecifiedTreatedAsLax", .None => "" }
+}
+
+/// All cookies of the site of `url`, for a driver: first those that a request leaves out, with the reasons as
+/// `Network.CookieBlockedReason` words them, then those that it has.
+fn Jar.weigh(j: Jar, url: Url, from: Origin, safe_method: bool, now_ms: f64, partition: Option<Partition>) -> Vec<(Cookie, Vec<str>)> {
+    let site = site_of(url.host).to_owned()
+    let is_shared = is_public_suffix(site)
+    let out: Vec<(Cookie, Vec<str>)> = []
+    let sent: Vec<(Cookie, Vec<str>)> = []
+    for i in j.ordered([i for i in 0..j.cookies.len() if is_of_site(j.cookies[i].domain, site, is_shared)]) {
+        let c = j.cookies[i]
+        if (c.expires ?? now_ms + 1.0) <= now_ms || c.partition.is_some() && c.partition != partition { continue }
+        let why: Vec<str> = []
+        if c.secure && !url.is_trustworthy() { why.push("SecureOnly") }
+        if !path_matches(url.path, c.path) { why.push("NotOnPath") }
+        if !domain_matches(url.host, c) { why.push("DomainMismatch") }
+        if !goes_along(c, from, safe_method, now_ms) { why.push(foreign_reason(c.same_site)) }
+        if why.is_empty() { sent.push((c.clone(), move why)) } else { out.push((c.clone(), move why)) }
+    }
+    for x in move sent { out.push(move x) }
+    out
+}
+
+priv fn goes_along(c: Cookie, from: Origin, safe_method: bool, now_ms: f64) -> bool {
+    match from {
+        .SameSite => true
+        .CrossSiteVisit => c.same_site != .Strict && (safe_method || c.same_site == .None || c.same_site == .Unset && now_ms - c.made_ms <= FRESH_MS)
+        .CrossSite => c.same_site == .None
+    }
 }
 
 /// Assignment to `document.cookie`.
 pub fn Jar.set_from_script(mut j: Jar, url: Url, text: view str, now_ms: f64, from: Origin = .SameSite, partition: Option<Partition> = .None) -> bool {
     let .Some(c) = parse_cookie(url, text, now_ms, partition) else { return false }
     if c.http_only || from != .SameSite && c.same_site != .None { return false }
+    // Chromium takes it for safe only in the answer of a server.
+    c.from_secure = url.scheme == "https"
     for old in j.cookies {
         if old.http_only && old.is_same(c) { return false }
     }
     j.put_checked(url, move c, now_ms)
+}
+
+/// Takes a cookie that a driver made for `url`, which only says how safe it is.
+pub fn Jar.set_from_driver(mut j: Jar, url: Url, move c: Cookie, now_ms: f64) {
+    if (c.same_site == .None || c.partition.is_some()) && !c.secure { return }
+    let _ = j.put_checked(url, move c, now_ms)
 }
 
 /// An insecure page may not replace a cookie that a secure one made.
@@ -237,11 +425,16 @@ priv fn trimmed(s: view str) -> view str from { s } {
 }
 
 /// Reads a cookie, or says `None` when Chromium refuses it. `partition` is for one that wants to be `Partitioned`.
-pub fn parse_cookie(url: Url, text: view str, now_ms: f64, partition: Option<Partition> = .None) -> Option<Cookie> {
+pub fn parse_cookie(url: Url, text: view str, now_ms: f64, partition: Option<Partition> = .None) -> Option<Cookie> { judge_cookie(url, text, now_ms, partition, mut "") }
+
+/// The same, and puts the reason for a `None` into `why`, as CDP's `Network.SetCookieBlockedReason` words it.
+priv fn judge_cookie(url: Url, text: view str, now_ms: f64, partition: Option<Partition>, mut why: str) -> Option<Cookie> {
+    why = "SchemeNotSupported"
     if !url.is_http() || url.host.is_empty() { return .None }
+    why = "DisallowedCharacter"
     let end = text.len()
     for b in std.bytes.of_str(text)[0..end] { if b < 0x20 && b != '\t' || b == 0x7f { return .None } }
-    let c = Cookie { name: "", value: "", domain: url.host.clone(), host_only: true, path: "", expires: .None, secure: false, http_only: false, same_site: .Unset, made: 0 }
+    let c = Cookie { name: "", value: "", domain: url.host.clone(), host_only: true, path: "", expires: .None, secure: false, http_only: false, same_site: .Unset, made: 0, made_ms: now_ms }
     let max_age: Option<f64> = .None
     let domain = ""
     let is_partitioned = false
@@ -266,8 +459,12 @@ pub fn parse_cookie(url: Url, text: view str, now_ms: f64, partition: Option<Par
                 c.name = trimmed(part[0..eq]).to_owned()
                 c.value = trimmed(part[eq + 1..part.len()]).to_owned()
             }
-            if c.name.is_empty() && (c.value.is_empty() || c.value.contains("=")) { return .None }
-            if c.name.len() + c.value.len() > MAX_PAIR { return .None }
+            why = "NoCookieContent"
+            if c.name.is_empty() && c.value.is_empty() { return .None }
+            why = "SyntaxError"
+            if c.name.is_empty() && c.value.contains("=") { return .None }
+            why = "NameValuePairExceedsMaxSize"
+            if c.size() > MAX_PAIR { return .None }
             continue
         }
         let name = trimmed(part[0..eq])
@@ -285,9 +482,13 @@ pub fn parse_cookie(url: Url, text: view str, now_ms: f64, partition: Option<Par
         else if name.eq_ignore_ascii_case("samesite") {
             c.same_site = if value.eq_ignore_ascii_case("strict") { .Strict } else if value.eq_ignore_ascii_case("lax") { .Lax } else if value.eq_ignore_ascii_case("none") { .None } else { .Unset }
         }
+        else if name.eq_ignore_ascii_case("priority") {
+            c.priority = if value.eq_ignore_ascii_case("low") { .Low } else if value.eq_ignore_ascii_case("high") { .High } else { .Medium }
+        }
         else if name.eq_ignore_ascii_case("max-age") { if parse_age(value) is .Some(a) { max_age = .Some(a) } }
         else if name.eq_ignore_ascii_case("expires") { if parse_date(value) is .Some(d) { c.expires = .Some(d) } }
     }
+    why = "InvalidDomain"
     let has_domain = !domain.is_empty()
     let says_root = c.path == "/"
     if domain.starts_with(".") { domain = domain[1..].clone() }
@@ -306,17 +507,57 @@ pub fn parse_cookie(url: Url, text: view str, now_ms: f64, partition: Option<Par
     }
     if max_age is .Some(s) { c.expires = .Some(if s <= 0.0 { 0.0 } else { now_ms + s * 1000.0 }) }
     if c.expires is .Some(at_ms) { c.expires = .Some(std.num.min(at_ms, now_ms + MAX_AGE_MS)) }
+    if is_partitioned {
+        why = ""
+        if !c.secure { return .None }
+        c.partition = partition.clone()
+    }
+    why = "InvalidPrefix"
+    c.from_secure = c.secure || url.scheme == "https"
+    c.port = source_port(url, c.secure)
+    if !c.keeps_promise(has_domain && !is_ip(url.host), says_root) { return .None }
+    why = "SecureOnly"
     if c.secure && !url.is_trustworthy() { return .None }
-    if (c.same_site == .None || is_partitioned) && !c.secure { return .None }
-    if is_partitioned { c.partition = partition.clone() }
-    let name = std.text.ascii_lower_str(c.name)
-    // A nameless cookie must not pass itself off as one with a prefix.
-    if c.name.is_empty() { name = std.text.ascii_lower_str(c.value) }
-    let is_http = name.starts_with("__http-") || name.starts_with("__host-http-")
-    if (is_http || name.starts_with("__secure-")) && (!c.secure || c.name.is_empty()) { return .None }
-    if is_http && !c.http_only { return .None }
-    if name.starts_with("__host-") && (!c.secure || has_domain && !is_ip(url.host) || !says_root || c.name.is_empty()) { return .None }
+    why = "SameSiteNoneInsecure"
+    if c.same_site == .None && !c.secure { return .None }
     .Some(move c)
+}
+
+/// A plain address on its usual port counts as a safe one if the cookie does.
+priv fn source_port(url: Url, is_secure: bool) -> i32 {
+    if url.port is .Some(p) { p.to_i32() } else if url.scheme == "https" || is_secure { 443 } else { 80 }
+}
+
+/// Whether it is what the prefix of its name says. `is_wide` when it names a domain.
+priv fn Cookie.keeps_promise(c: Cookie, is_wide: bool, is_root: bool) -> bool {
+    // A nameless cookie must not pass itself off as one with a prefix.
+    let name = std.text.ascii_lower_str(if c.name.is_empty() { c.value } else { c.name })
+    let is_http = name.starts_with("__http-") || name.starts_with("__host-http-")
+    if (is_http || name.starts_with("__secure-")) && (!c.secure || c.name.is_empty()) { return false }
+    if is_http && !c.http_only { return false }
+    !name.starts_with("__host-") || c.secure && !is_wide && is_root && !c.name.is_empty()
+}
+
+priv fn is_plain(s: view str) -> bool {
+    for b in std.bytes.of_str(s) { if b < 32 || b == 127 || b == ';' { return false } }
+    trimmed(s).len() == s.len()
+}
+
+/// What is there of a cookie that a driver makes, or `None` when Chromium refuses it, after
+/// CanonicalCookie::CreateSanitizedCookie. A domain with a dot in front is for the hosts below it too.
+pub fn sanitize_cookie(move c: Cookie, domain: view str) -> Option<(Url, Cookie)> {
+    let is_wide = domain.starts_with(".")
+    let host = domain[if is_wide { 1u64 } else { 0u64 }..domain.len()]
+    let .Some(url) = Url.parse("${if c.secure { "https" } else { "http" }}://$host", .None) else { return .None }
+    if !is_plain(c.name) || !is_plain(c.value) || !is_plain(c.path) { return .None }
+    if url.host.is_empty() || c.name.contains("=") || c.name.is_empty() && (c.value.is_empty() || c.value.contains("=")) { return .None }
+    if c.size() > MAX_PAIR || !c.path.starts_with("/") || c.path.len() > MAX_ATTRIBUTE { return .None }
+    if c.partition.is_some() && !c.secure || !c.keeps_promise(is_wide && !is_ip(url.host), c.path == "/") { return .None }
+    c.domain = url.host.clone()
+    c.host_only = !is_wide || is_ip(url.host) || is_public_suffix(url.host)
+    if c.port < 0 { c.port = source_port(url, c.secure) }
+    c.from_secure = c.secure || c.from_secure
+    .Some((move url, move c))
 }
 
 /// Digits with an optional minus. Large numbers only need to be large.
