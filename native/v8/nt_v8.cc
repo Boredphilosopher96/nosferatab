@@ -3891,6 +3891,8 @@ void nt_v8_tidy(nt_v8_rt *rt, int32_t how) {
   if (fully) return nt_v8_collect(rt);
   rt->iso->MemoryPressureNotification(v8::MemoryPressureLevel::kModerate);
   rt->live = now;
+  // Its end stops the page for 20 to 60 ms, which a command that runs shouldn't wait for.
+  if (how == NT_V8_TIDY_GAP) rt->patient_until = steady_ns() + 300'000'000;
 }
 // V8 starts to mark for three reasons that an embedder can give. A test's needs a flag. Memory pressure also
 // makes V8 frugal, which sets the next limit so low that a second collection follows within the next step. So
