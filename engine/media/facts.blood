@@ -1,0 +1,533 @@
+/// Length, size and kinds of the tracks of a media file, read from its headers while it arrives. The
+/// numbers are those that Chromium gives, which has them from FFmpeg. What this reader has passed is
+/// forgotten, so a film of a gigabyte costs no more than its headers.
+namespace nt.media
+
+@derive(Copy, Eq, Show)
+pub struct Facts {
+    /// In seconds. Infinite when the file doesn't say.
+    pub duration: f64
+    /// Natural size of the picture in CSS px. 0 without one.
+    pub width: u32
+    pub height: u32
+    pub has_sound: bool
+    pub has_picture: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum Found {
+    /// It takes more of the file.
+    More
+    /// This is no media file, or nothing in it can be played.
+    Nothing
+    Is { facts: Facts }
+}
+
+@derive(Copy, Eq)
+priv enum Kind { Unknown, Mp4, Matroska, Ogg, Wave, Flac, Mp3, Aac }
+
+/// The most that headers may take. A `moov` box of a film of several hours has a few megabytes.
+priv const MOST_HEADERS: u64 = 64 << 20
+/// The last page of an Ogg stream has at most 65,307 bytes.
+priv const OGG_TAIL: u64 = 1 << 17
+
+pub struct Reader {
+    /// The whole file's length, if the server said it.
+    size: Option<u64>
+    /// What waits to be read, and how much of what comes next doesn't matter.
+    held: Vec<u8>
+    skip: u64
+    /// How much came so far.
+    seen: u64
+    kind: Kind
+    /// Held bytes at which it is worth to look again, so that a long box isn't read again with every piece.
+    enough: u64
+    answer: Found
+    /// Matroska: seconds per tick, ticks, and whether the tracks and the length were there.
+    tick: f64
+    ticks: f64
+    in_segment: bool
+    tracks: Option<Facts>
+    /// Ogg: samples per second, samples before the first, and the stream that they belong to.
+    rate: f64
+    lead: f64
+    serial: u32
+    /// AAC and MP3: samples so far, and where the sound begins.
+    samples: f64
+    sound_at: u64
+}
+
+pub fn Reader.new(size: Option<u64>) -> Reader {
+    Reader {
+        size, held: [], skip: 0, seen: 0, kind: .Unknown, enough: 0, answer: .More, tick: 0.001, ticks: 0.0, in_segment: false, tracks: .None, rate: 0.0
+        lead: 0.0, serial: 0, samples: 0.0, sound_at: 0
+    }
+}
+
+/// Takes the next piece of the file.
+pub fn Reader.feed(mut r: Reader, bytes: [u8]) -> Found {
+    r.seen += bytes.len()
+    if r.answer != .More { return r.answer }
+    let from = std.num.min(r.skip, bytes.len())
+    r.skip -= from
+    r.held.push_bytes(bytes[from..])
+    if r.held.len() < r.enough { return .More }
+    r.enough = 0
+    r.answer = r.look(false)
+    if r.answer == .More && r.held.len() > MOST_HEADERS { r.answer = .Nothing }
+    if r.answer != .More { r.held = [] }
+    r.answer
+}
+
+/// There is no more.
+pub fn Reader.finish(mut r: Reader) -> Found {
+    if r.answer == .More {
+        r.answer = r.look(true)
+        if r.answer == .More { r.answer = .Nothing }
+        r.held = []
+    }
+    r.answer
+}
+
+/// Forgets the first `n` bytes of what is held, some of which may not be there yet.
+priv fn Reader.pass(mut r: Reader, n: u64) {
+    if n >= r.held.len() {
+        r.skip = n - r.held.len()
+        r.held = []
+    } else { r.held = r.held[n..].to_vec() }
+}
+
+priv fn sound(duration: f64) -> Found { .Is { facts: Facts { duration: micros(duration), width: 0, height: 0, has_sound: true, has_picture: false } } }
+
+/// FFmpeg counts in microseconds.
+priv fn micros(seconds: f64) -> f64 { (seconds * 1_000_000.0).round() / 1_000_000.0 }
+
+priv fn Reader.look(mut r: Reader, is_whole: bool) -> Found {
+    if r.kind == .Unknown {
+        // Tags of an MP3 or AAC file.
+        while starts(r.held, 0, b"ID3") {
+            if r.held.len() < 10 { return .More }
+            let n: u64 = 0
+            for i in 6..10 { n = n << 7 | (r.held[i] & 0x7f).to_u64() }
+            r.sound_at += n + 10
+            r.pass(n + 10)
+            if r.skip > 0 { return .More }
+        }
+        if r.held.len() < 12 && !is_whole { return .More }
+        r.kind = kind_of(r.held)
+    }
+    match r.kind {
+        .Unknown => .Nothing
+        .Mp4 => r.look_mp4()
+        .Matroska => r.look_matroska(is_whole)
+        .Ogg => r.look_ogg(is_whole)
+        .Wave => r.look_wave(is_whole)
+        .Flac => look_flac(r.held)
+        .Mp3 => r.look_mp3(is_whole)
+        .Aac => r.look_aac(is_whole)
+    }
+}
+
+priv fn kind_of(b: [u8]) -> Kind {
+    if starts(b, 0, b"\x1a\x45\xdf\xa3") { return .Matroska }
+    if starts(b, 0, b"OggS") { return .Ogg }
+    if starts(b, 0, b"RIFF") && starts(b, 8, b"WAVE") { return .Wave }
+    if starts(b, 0, b"fLaC") { return .Flac }
+    for name in [b"ftyp", b"moov", b"styp"] { if starts(b, 4, name) { return .Mp4 } }
+    if b.len() >= 4 && b[0] == 0xff {
+        if b[1] & 0xf6 == 0xf0 { return .Aac }
+        if mp3_frame(b, 0).is_some() { return .Mp3 }
+    }
+    .Unknown
+}
+
+priv fn starts(b: [u8], at: u64, what: [u8]) -> bool { b.len() >= at + what.len() && b[at..at + what.len()] == what }
+
+/// A number of up to eight bytes, or 0 past the end.
+priv fn big(b: [u8], at: u64, size: u64) -> u64 {
+    if at > b.len() || size > b.len() - at { return 0 }
+    let v: u64 = 0
+    for i in 0..size { v = v << 8 | b[at + i].to_u64() }
+    v
+}
+priv fn little(b: [u8], at: u64, size: u64) -> u64 {
+    if at > b.len() || size > b.len() - at { return 0 }
+    let v: u64 = 0
+    for i in 0..size { v = v << 8 | b[at + size - 1 - i].to_u64() }
+    v
+}
+
+// MP4, ISO/IEC 14496-12
+
+/// Where a box's contents begin and where it ends. An end past the data is as the box says it.
+@derive(Copy)
+priv struct Part { name: u32, body: u64, end: u64 }
+
+/// The name of a box as a number.
+priv fn four(name: [u8]) -> u32 { big(name, 0, 4).to_u32() }
+
+priv fn part_at(b: [u8], at: u64) -> Option<Part> {
+    if at + 8 > b.len() { return .None }
+    let size = big(b, at, 4)
+    let head: u64 = 8
+    if size == 1 {
+        if at + 16 > b.len() { return .None }
+        size = big(b, at + 8, 8)
+        head = 16
+    }
+    // 0 goes to the end of the file, and what is smaller than its own head is damaged. Neither has anything behind it.
+    let end = if size < head { std.u64.MAX } else { at.saturating_add(size) }
+    .Some(Part { name: big(b, at + 4, 4).to_u32(), body: at + head, end })
+}
+
+/// The boxes of that name inside of `from..to`.
+priv fn parts_in(b: [u8], from: u64, to: u64, name: u32) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let at = from
+    while at < to {
+        let .Some(p) = part_at(b, at) else { break }
+        let end = std.num.min(p.end, to)
+        if p.name == name && p.body <= end { out.push(Part { end, ..p }) }
+        at = end
+    }
+    out
+}
+
+priv fn Reader.look_mp4(mut r: Reader) -> Found {
+    loop {
+        let .Some(p) = part_at(r.held, 0) else { return .More }
+        if p.name == four(b"moov") {
+            if p.end > r.held.len() {
+                if p.end > MOST_HEADERS { return .Nothing }
+                r.enough = p.end
+                return .More
+            }
+            return mp4_facts(r.held[p.body..p.end])
+        }
+        if p.end == std.u64.MAX { return .Nothing }
+        r.pass(p.end)
+        if r.skip > 0 { return .More }
+    }
+}
+
+/// What a `moov` box says.
+priv fn mp4_facts(b: [u8]) -> Found {
+    let f = Facts { duration: 0.0, width: 0, height: 0, has_sound: false, has_picture: false }
+    for track in parts_in(b, 0, b.len(), four(b"trak")) {
+        for media in parts_in(b, track.body, track.end, four(b"mdia")) {
+            let codec: u32 = 0
+            for info in parts_in(b, media.body, media.end, four(b"minf")) {
+                for table in parts_in(b, info.body, info.end, four(b"stbl")) {
+                    for what in parts_in(b, table.body, table.end, four(b"stsd")) { codec = big(b, what.body + 12, 4).to_u32() }
+                }
+            }
+            let is_sound = codec == four(b"mp4a") || codec == four(b"Opus") || codec == four(b"fLaC") || codec == four(b".mp3")
+            let is_picture = codec == four(b"avc1") || codec == four(b"avc3") || codec == four(b"av01") || codec == four(b"vp09")
+            if !is_sound && !is_picture { continue }
+            for head in parts_in(b, media.body, media.end, four(b"mdhd")) {
+                let is_long = big(b, head.body, 1) == 1
+                let scale = big(b, head.body + (if is_long { 20 } else { 12 }), 4)
+                let length = big(b, head.body + (if is_long { 24 } else { 16 }), if is_long { 8 } else { 4 })
+                if scale > 0 { f.duration = std.num.max(f.duration, length.to_f64() / scale.to_f64()) }
+            }
+            if is_sound { f.has_sound = true }
+            if is_picture && !f.has_picture {
+                f.has_picture = true
+                for head in parts_in(b, track.body, track.end, four(b"tkhd")) {
+                    let at = head.body + (if big(b, head.body, 1) == 1 { 52 } else { 40 })
+                    let w = (big(b, at + 36, 4) >> 16).to_u32()
+                    let h = (big(b, at + 40, 4) >> 16).to_u32()
+                    // The matrix of a phone's film that was held upright turns it by a quarter.
+                    let is_turned = big(b, at, 4) == 0 && big(b, at + 4, 4) != 0
+                    f.width = if is_turned { h } else { w }
+                    f.height = if is_turned { w } else { h }
+                }
+            }
+        }
+    }
+    if !f.has_sound && !f.has_picture { return .Nothing }
+    if f.duration == 0.0 {
+        // The pieces of a stream follow, and only this says how long they are together.
+        let scale: u64 = 0
+        for head in parts_in(b, 0, b.len(), four(b"mvhd")) { scale = big(b, head.body + (if big(b, head.body, 1) == 1 { 20 } else { 12 }), 4) }
+        for more in parts_in(b, 0, b.len(), four(b"mvex")) {
+            for head in parts_in(b, more.body, more.end, four(b"mehd")) {
+                if scale > 0 { f.duration = big(b, head.body + 4, if big(b, head.body, 1) == 1 { 8 } else { 4 }).to_f64() / scale.to_f64() }
+            }
+        }
+        if f.duration == 0.0 { f.duration = std.f64.INFINITY }
+    }
+    if f.duration != std.f64.INFINITY { f.duration = micros(f.duration) }
+    .Is { facts: f }
+}
+
+// Matroska and WebM, RFC 9559
+
+/// An element's name, where its contents begin and where it ends. `u64.MAX` for one without a length.
+priv fn element_at(b: [u8], at: u64) -> Option<Part> {
+    if at >= b.len() || b[at] == 0 { return .None }
+    let n = b[at].leading_zeros().to_u64() + 1
+    if n > 4 || at + n >= b.len() || b[at + n] == 0 { return .None }
+    let name = big(b, at, n).to_u32()
+    let from = at + n
+    let m = b[from].leading_zeros().to_u64() + 1
+    if from + m > b.len() { return .None }
+    let most = (1u64 << (7 * m)) - 1
+    let size = big(b, from, m) & most
+    .Some(Part { name, body: from + m, end: if size == most { std.u64.MAX } else { (from + m).saturating_add(size) } })
+}
+
+priv fn elements_in(b: [u8], from: u64, to: u64) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let at = from
+    while at < to {
+        let .Some(p) = element_at(b, at) else { break }
+        let end = std.num.min(p.end, to)
+        if p.body > end { break }
+        out.push(Part { end, ..p })
+        at = end
+    }
+    out
+}
+
+priv fn whole(b: [u8], p: Part) -> u64 { if p.end - p.body > 8 { 0 } else { big(b, p.body, p.end - p.body) } }
+
+const EBML: u32 = 0x1a45dfa3
+const SEGMENT: u32 = 0x18538067
+const SEGMENT_INFO: u32 = 0x1549a966
+const TRACKS: u32 = 0x1654ae6b
+const CLUSTER: u32 = 0x1f43b675
+
+priv fn Reader.look_matroska(mut r: Reader, is_whole: bool) -> Found {
+    loop {
+        let .Some(p) = element_at(r.held, 0) else {
+            if r.held.len() >= 12 { return .Nothing }
+            break
+        }
+        if !r.in_segment && p.name == SEGMENT {
+            r.in_segment = true
+            r.pass(p.body)
+            continue
+        }
+        if p.name == CLUSTER { return r.matroska_facts() }
+        if p.end == std.u64.MAX { return .Nothing }
+        if p.name == SEGMENT_INFO || p.name == TRACKS {
+            if p.end > r.held.len() {
+                if p.end > MOST_HEADERS { return .Nothing }
+                r.enough = p.end
+                break
+            }
+            if p.name == TRACKS { r.tracks = .Some(matroska_tracks(r.held[p.body..p.end])) }
+            else {
+                for e in elements_in(r.held, p.body, p.end) {
+                    if e.name == 0x2ad7b1 { r.tick = whole(r.held, e).to_f64() / 1_000_000_000.0 }
+                    else if e.name == 0x4489 {
+                        let raw = whole(r.held, e)
+                        r.ticks = if e.end - e.body == 4 { std.f32.from_bits(raw.to_u32()).to_f64() } else { std.f64.from_bits(raw) }
+                    }
+                }
+            }
+        }
+        r.pass(p.end)
+        if r.skip > 0 { break }
+    }
+    if is_whole { r.matroska_facts() } else { .More }
+}
+
+priv fn Reader.matroska_facts(r: Reader) -> Found {
+    let .Some(f) = r.tracks else { return .Nothing }
+    if !f.has_sound && !f.has_picture { return .Nothing }
+    let seconds = r.ticks * r.tick
+    .Is { facts: Facts { duration: if seconds > 0.0 && seconds < std.f64.INFINITY { micros(seconds) } else { std.f64.INFINITY }, ..f } }
+}
+
+priv fn matroska_tracks(b: [u8]) -> Facts {
+    let f = Facts { duration: 0.0, width: 0, height: 0, has_sound: false, has_picture: false }
+    for track in elements_in(b, 0, b.len()) {
+        if track.name != 0xae { continue }
+        let codec = ""
+        let size: [u64; 5] = [0, 0, 0, 0, 0]
+        let crop: [u64; 4] = [0, 0, 0, 0]
+        for e in elements_in(b, track.body, track.end) {
+            if e.name == 0x86 { codec = std.text.from_utf8_lossy(b[e.body..e.end]) }
+            else if e.name == 0xe0 {
+                for v in elements_in(b, e.body, e.end) {
+                    let n = whole(b, v)
+                    match v.name {
+                        0xb0 => size[0] = n
+                        0xba => size[1] = n
+                        0x54b0 => size[2] = n
+                        0x54ba => size[3] = n
+                        0x54b2 => size[4] = n
+                        0x54cc => crop[0] = n
+                        0x54dd => crop[1] = n
+                        0x54bb => crop[2] = n
+                        0x54aa => crop[3] = n
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let is_sound = false
+        for name in ["A_OPUS", "A_VORBIS", "A_FLAC", "A_AAC", "A_MPEG/L3", "A_PCM"] { if codec.starts_with(name) { is_sound = true } }
+        let is_picture = false
+        for name in ["V_VP8", "V_VP9", "V_AV1", "V_MPEG4/ISO/AVC"] { if codec.starts_with(name) { is_picture = true } }
+        if is_sound { f.has_sound = true }
+        if is_picture && !f.has_picture {
+            f.has_picture = true
+            let w = size[0].saturating_sub(crop[0] + crop[1])
+            let h = size[1].saturating_sub(crop[2] + crop[3])
+            // Only in pixels. The other units are a ratio or lengths.
+            if size[4] == 0 && size[2] > 0 && size[3] > 0 {
+                w = size[2]
+                h = size[3]
+            }
+            f.width = std.num.min(w, 1 << 16).to_u32()
+            f.height = std.num.min(h, 1 << 16).to_u32()
+        }
+    }
+    f
+}
+
+// Ogg, RFC 3533
+
+priv fn Reader.look_ogg(mut r: Reader, is_whole: bool) -> Found {
+    if r.rate == 0.0 {
+        // Every stream of the file begins with a page of its own, and those come first.
+        let at: u64 = 0
+        loop {
+            if at + 27 > r.held.len() { return if is_whole { .Nothing } else { .More } }
+            if !starts(r.held, at, b"OggS") || r.held[at + 5] & 2 == 0 { return .Nothing }
+            let segments = r.held[at + 26].to_u64()
+            let from = at + 27 + segments
+            if from > r.held.len() { return if is_whole { .Nothing } else { .More } }
+            let length: u64 = 0
+            for i in at + 27..from { length += r.held[i].to_u64() }
+            if from + length > r.held.len() { return if is_whole { .Nothing } else { .More } }
+            if starts(r.held, from, b"\x01vorbis") { r.rate = little(r.held, from + 12, 4).to_f64() }
+            else if starts(r.held, from, b"OpusHead") {
+                r.rate = 48000.0
+                r.lead = little(r.held, from + 10, 2).to_f64()
+            } else if starts(r.held, from, b"\x7fFLAC") { r.rate = (big(r.held, from + 27, 3) >> 4).to_f64() }
+            if r.rate > 0.0 {
+                r.serial = little(r.held, at + 14, 4).to_u32()
+                break
+            }
+            at = from + length
+        }
+    }
+    if !is_whole {
+        if r.held.len() > 2 * OGG_TAIL { r.pass(r.held.len() - OGG_TAIL) }
+        return .More
+    }
+    // The last page of the stream says how many samples there were.
+    let at = r.held.len()
+    while at >= 27 {
+        at -= 1
+        if r.held[at] != 79 || at + 27 > r.held.len() || !starts(r.held, at, b"OggS") || little(r.held, at + 14, 4).to_u32() != r.serial { continue }
+        let samples = little(r.held, at + 6, 8)
+        if samples != std.u64.MAX { return sound(std.num.max(samples.to_f64() - r.lead, 0.0) / r.rate) }
+    }
+    .Nothing
+}
+
+// WAVE and FLAC
+
+priv fn Reader.look_wave(mut r: Reader, is_whole: bool) -> Found {
+    let at: u64 = 12
+    let speed: u64 = 0
+    while at + 8 <= r.held.len() {
+        let size = little(r.held, at + 4, 4)
+        if starts(r.held, at, b"fmt ") && at + 20 <= r.held.len() { speed = little(r.held, at + 16, 4) }
+        if starts(r.held, at, b"data") {
+            if speed == 0 { return .Nothing }
+            // A stream that was recorded doesn't know its length. The file has no more than it has.
+            let all = if is_whole { r.seen } else { r.size ?? std.u64.MAX }
+            size = std.num.min(size, all.saturating_sub(at + 8))
+            return sound(size.to_f64() / speed.to_f64())
+        }
+        at += 8 + size + (size & 1)
+    }
+    if is_whole { .Nothing } else { .More }
+}
+
+priv fn look_flac(b: [u8]) -> Found {
+    if b.len() < 26 { return .More }
+    let rate = big(b, 18, 3) >> 4
+    if rate == 0 { return .Nothing }
+    let samples = big(b, 21, 5) & 0xf_ffff_ffff
+    if samples == 0 { return sound(std.f64.INFINITY) }
+    sound(samples.to_f64() / rate.to_f64())
+}
+
+// MPEG audio
+
+@derive(Copy)
+priv struct Frame { rate: u32, samples: u32, bits: u32, size: u64, tag_at: u64 }
+
+const MP3_BITS: [u32; 30] = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160]
+const MP3_RATES: [u32; 3] = [44100, 48000, 32000]
+
+/// The head of a frame of layer 3.
+priv fn mp3_frame(b: [u8], at: u64) -> Option<Frame> {
+    if at + 4 > b.len() || b[at] != 0xff || b[at + 1] & 0xe6 != 0xe2 { return .None }
+    let version = b[at + 1] >> 3 & 3
+    let bits = (b[at + 2] >> 4).to_u64()
+    let rate = (b[at + 2] >> 2 & 3).to_u64()
+    if version == 1 || bits == 0 || bits == 15 || rate == 3 { return .None }
+    let is_first = version == 3
+    let hz = MP3_RATES[rate] >> (if is_first { 0 } else if version == 2 { 1 } else { 2 })
+    let speed = MP3_BITS[if is_first { bits } else { bits + 15 }] * 1000
+    let is_mono = b[at + 3] >> 6 == 3
+    .Some(Frame {
+        rate: hz, samples: if is_first { 1152 } else { 576 }, bits: speed, size: (speed * (if is_first { 144 } else { 72 }) / hz).to_u64() + (b[at + 2] >> 1 & 1).to_u64()
+        tag_at: 4 + (if is_first { if is_mono { 17 } else { 32 } } else if is_mono { 9 } else { 17 })
+    })
+}
+
+priv fn Reader.look_mp3(mut r: Reader, is_whole: bool) -> Found {
+    let .Some(f) = mp3_frame(r.held, 0) else { return .Nothing }
+    if r.held.len() < 200 && !is_whole { return .More }
+    let tag = f.tag_at
+    if starts(r.held, tag, b"Xing") || starts(r.held, tag, b"Info") {
+        let has = big(r.held, tag + 4, 4)
+        if has & 1 != 0 {
+            let samples = big(r.held, tag + 8, 4).to_f64() * f.samples.to_f64()
+            // LAME says how much silence it added at both ends.
+            let at = tag + 8 + 4 + (if has & 2 != 0 { 4 } else { 0 }) + (if has & 4 != 0 { 100 } else { 0 }) + (if has & 8 != 0 { 4 } else { 0 })
+            let extra = if big(r.held, at, 1) != 0 { big(r.held, at + 21, 3) } else { 0 }
+            return sound((samples - (extra >> 12).to_f64() - (extra & 0xfff).to_f64()) / f.rate.to_f64())
+        }
+    }
+    if starts(r.held, 36, b"VBRI") { return sound(big(r.held, 50, 4).to_f64() * f.samples.to_f64() / f.rate.to_f64()) }
+    // All frames are as fast as the first.
+    let size = if is_whole { r.seen } else {
+        match r.size {
+            .Some(n) => n
+            .None => {
+                r.enough = std.u64.MAX
+                return .More
+            }
+        }
+    }
+    sound(size.saturating_sub(r.sound_at).to_f64() * 8.0 / f.bits.to_f64())
+}
+
+const AAC_RATES: [u32; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350]
+
+/// Counts the frames of a stream without a head, ISO/IEC 13818-7.
+priv fn Reader.look_aac(mut r: Reader, is_whole: bool) -> Found {
+    let at: u64 = 0
+    while at + 7 <= r.held.len() && r.held[at] == 0xff && r.held[at + 1] & 0xf6 == 0xf0 {
+        let which = (r.held[at + 2] >> 2 & 15).to_u64()
+        let size = big(r.held, at + 3, 3) >> 5 & 0x1fff
+        if which >= 13 || size < 7 { return .Nothing }
+        r.rate = AAC_RATES[which].to_f64()
+        r.samples += 1024.0
+        at += size
+    }
+    if is_whole { return if r.rate > 0.0 { sound(r.samples / r.rate) } else { .Nothing } }
+    if at < r.held.len() && at + 7 <= r.held.len() { return sound(r.samples / r.rate) }
+    r.pass(at)
+    .More
+}

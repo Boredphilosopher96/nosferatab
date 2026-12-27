@@ -238,6 +238,7 @@ struct World {
   std::vector<Tried> barred;  // who tried, or did where that is only watched
   uint64_t loaded = 0;      // the groups of late members that are here, one bit each
   std::unordered_map<uint32_t, v8::Global<v8::Function>> makers;  // by group, see Method::each
+  std::vector<v8::Global<Value>> stand_ins;  // by interface: what its setup put in its place, or nothing
   std::vector<v8::Global<v8::Object>> patterns;  // by interface: an object to copy, which no script sees
   v8::Global<v8::Object> own[4];  // the same by Own
   size_t born = 0;  // the heap's size when it was opened
@@ -474,6 +475,7 @@ struct nt_v8_rt {
   size_t cleaned = 0;   // the heap's size after the last nt_v8_collect
   size_t left = 0;      // the same after the last full collection, whoever began it
   std::array<Key, 256> keys;  // names of properties that the host has read lately
+  size_t bare = SIZE_MAX / 4;  // the smallest that the heap was after a collection of closed worlds, since the last without compiled scripts
   bool litter = false;  // a world was closed since
   std::vector<Temp> temps;
   uint32_t serial = 0;

@@ -3,6 +3,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#include <sys/param.h>
+#include <unistd.h>
+#endif
 
 #include "nosferatab.h"
 
@@ -31,6 +36,33 @@ void nosferatab_trap_source(const char *(*f)(void));
 typedef int32_t host_call(const void *, const void *, size_t, const uint8_t *, size_t);
 host_call nosferatab_quick_host_call;
 void nosferatab_enter_by(host_call *f);
+#endif
+
+#ifdef __APPLE__
+/* macOS's malloc keeps the pages of small blocks after they are freed: 46 MB for 16 in use on a small app, and
+ * malloc_zone_pressure_relief gives nothing back. It only does with this variable, which it reads before any code
+ * of a program runs. So a browser starts itself again with it, in the same process and with the same files open.
+ * This runs before the C++ libraries set themselves up. Commands that end after one page do without. */
+#define kSetting "MallocLargeCache"
+static int runs_long(int argc, char **argv) {
+  if (argc > 1 && (!strcmp(argv[1], "serve") || !strcmp(argv[1], "mcp"))) return 1;
+  for (int i = 1; i < argc; i++) if (!strncmp(argv[i], "--remote-debugging-", 19)) return 1;
+  return 0;
+}
+__attribute__((constructor)) static void start_again(int argc, char **argv) {
+  if (!runs_long(argc, argv)) return;
+  if (getenv(kSetting)) {
+    /* Nothing that this one starts should have it. */
+    unsetenv(kSetting);
+    return;
+  }
+  char path[MAXPATHLEN];
+  uint32_t room = sizeof path;
+  if (_NSGetExecutablePath(path, &room) != 0 || setenv(kSetting, "0", 1) != 0) return;
+  execv(path, argv);
+  /* It runs as well without. */
+  unsetenv(kSetting);
+}
 #endif
 
 int main(int argc, char **argv) {

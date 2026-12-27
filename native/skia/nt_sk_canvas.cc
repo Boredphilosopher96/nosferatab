@@ -28,6 +28,7 @@
 #include "include/encode/SkJpegEncoder.h"
 #include "include/encode/SkPngEncoder.h"
 #include "nt_sk.h"
+#include "nt_sk_gl.h"
 #include "nt_sk_image.h"
 #include "webp/encode.h"
 
@@ -62,7 +63,7 @@ uint32_t word(const uint8_t *p, size_t i) { uint32_t v; memcpy(&v, p + i * 4, 4)
 float number(const uint8_t *p, size_t i) { float v; memcpy(&v, p + i * 4, 4); return v; }
 SkRect rect_at(const uint8_t *p, size_t i) { return SkRect::MakeXYWH(number(p, i), number(p, i + 1), number(p, i + 2), number(p, i + 3)); }
 // Bits 1 and 2 of a format name one of these, bit 3 says that channels are half floats.
-constexpr uint32_t kFloat = 8;
+constexpr uint32_t kFloat = 8, kReadPremultiplied = 16;
 sk_sp<SkColorSpace> space_of(uint32_t format) {
   switch (format >> 1 & 3) {
     case 0: return SkColorSpace::MakeSRGB();
@@ -170,6 +171,7 @@ struct Canvas {
   uint64_t used = 0;  // when `pixels` were asked for last
   sk_sp<SkImage> still;  // a copy, which has no surface
   bool opaque = false, floats = false;
+  bool low_first = false, solid = false;  // the lowest row is the first; WebGL without alpha
   std::vector<State> states{State{}};
 };
 struct Canvases {
@@ -725,6 +727,14 @@ sk_sp<SkImage> nt_sk_canvas_image(uint32_t id) {
   return c->now;
 }
 
+bool nt_sk_canvas_low_first(uint32_t id) {
+  auto c = canvas_of(id);
+  return c && c->low_first;
+}
+bool nt_sk_canvas_is_solid(uint32_t id) {
+  auto c = canvas_of(id);
+  return c && c->solid;
+}
 sk_sp<SkImage> nt_sk_canvas_pixels(uint32_t id) {
   auto c = canvas_of(id);
   sk_sp<SkImage> now = nt_sk_canvas_image(id);
@@ -769,9 +779,35 @@ uint32_t nt_sk_canvas_open(uint32_t w, uint32_t h, uint32_t format) {
   return c ? add(std::move(c)) : 0;
 }
 uint32_t nt_sk_canvas_copy(uint32_t id) {
-  sk_sp<SkImage> now = full_picture(id);
+  const bool low_first = nt_sk_canvas_low_first(id), solid = nt_sk_canvas_is_solid(id);
+  sk_sp<SkImage> now = low_first ? nt_sk_canvas_image(id) : full_picture(id);
   if (!now || !bytes().share(*now)) return 0;
   auto c = std::make_shared<Canvas>();
+  c->low_first = low_first;
+  c->solid = solid;
+  c->still = std::move(now);
+  return add(std::move(c));
+}
+uint32_t nt_sk_canvas_keep(uint32_t w, uint32_t h, const uint8_t *rgba, size_t len) {
+  if (w < 1 || h < 1 || w > 1 << 16 || h > 1 << 16 || len != uint64_t(w) * h * 4) return 0;
+  const SkImageInfo info = SkImageInfo::Make(int(w), int(h), kRGBA_8888_SkColorType, kUnpremul_SkAlphaType, SkColorSpace::MakeSRGB());
+  sk_sp<SkImage> image = SkImages::RasterFromPixmapCopy(SkPixmap(info, rgba, size_t(w) * 4));
+  if (!image || !bytes().share(*image)) return 0;
+  auto c = std::make_shared<Canvas>();
+  c->still = std::move(image);
+  return add(std::move(c));
+}
+uint32_t nt_sk_canvas_picture(const uint8_t *list, size_t len, const nt_sk_tile *tile) {
+  if (tile->w <= 0 || tile->h <= 0 || tile->w > 1 << 14 || tile->h > 1 << 14) return 0;
+  SkBitmap px;
+  if (!px.tryAllocPixels(SkImageInfo::Make(tile->w, tile->h, kRGBA_8888_SkColorType, kPremul_SkAlphaType, SkColorSpace::MakeSRGB()))) return 0;
+  px.eraseColor(SK_ColorTRANSPARENT);
+  nt_sk_grid whole{};
+  if (!nt_sk_replay(list, len, tile, 0, &whole, static_cast<uint8_t *>(px.getPixels()), px.computeByteSize(), uint32_t(px.rowBytes()))) return 0;
+  px.setImmutable();
+  auto c = std::make_shared<Canvas>();
+  auto now = px.asImage();
+  if (!now || !bytes().share(*now)) return 0;
   c->still = std::move(now);
   return add(std::move(c));
 }
@@ -803,14 +839,43 @@ uint32_t nt_sk_canvas_draw(uint32_t id, const uint8_t *list, size_t len) {
   nt_sk_canvas_close(id);
   return next;
 }
+}  // extern "C"
+uint32_t nt_sk_canvas_put(uint32_t id, const uint8_t *rgba, uint32_t w, uint32_t h, bool premultiplied, bool low_first, bool solid) {
+  auto c = canvas_of(id);
+  if (!c || c->still) return 0;
+  {
+    std::lock_guard l(c->lock);
+    if (!wake(*c) || uint32_t(c->surface->width()) != w || uint32_t(c->surface->height()) != h) return 0;
+    c->now = c->pixels = nullptr;
+    c->low_first = low_first;
+    c->solid = solid;
+    SkPixmap to;
+    if (!c->surface->peekPixels(&to)) return 0;
+    const SkImageInfo row = SkImageInfo::Make(int(w), 1, kRGBA_8888_SkColorType, premultiplied ? kPremul_SkAlphaType : kUnpremul_SkAlphaType, c->surface->imageInfo().refColorSpace());
+    for (uint32_t y = 0; y < h; y++) {
+      SkPixmap line;
+      if (!to.extractSubset(&line, SkIRect::MakeXYWH(0, int(low_first ? y : h - 1 - y), int(w), 1))) return 0;
+      SkPixmap(row, rgba + size_t(y) * w * 4, size_t(w) * 4).readPixels(line);
+    }
+    c->surface->notifyContentWillChange(SkSurface::kRetain_ContentChangeMode);
+  }
+  nt_sk_drew();
+  uint32_t next = add(std::move(c));
+  nt_sk_canvas_close(id);
+  return next;
+}
+extern "C" {
 int32_t nt_sk_canvas_read(uint32_t id, int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t format, uint8_t *out, size_t len) {
   auto c = canvas_of(id);
   uint64_t each = format & kFloat ? 8 : 4;
-  if (!c || c->still || w == 0 || h == 0 || w > 1 << 16 || h > 1 << 16 || len != uint64_t(w) * h * each) return 0;
+  if (!c || w == 0 || h == 0 || w > 1 << 16 || h > 1 << 16 || len != uint64_t(w) * h * each) return 0;
   std::lock_guard l(c->lock);
-  if (!wake(*c)) return 0;
+  if (!c->still && !wake(*c)) return 0;
   memset(out, 0, len);
-  c->surface->readPixels(page_info(w, h, format), out, w * each, x, y);
+  SkImageInfo info = page_info(w, h, format);
+  if (format & kReadPremultiplied) info = info.makeAlphaType(kPremul_SkAlphaType);
+  if (c->still) c->still->readPixels(nullptr, info, out, w * each, x, y);
+  else c->surface->readPixels(info, out, w * each, x, y);
   return 1;
 }
 // A WebP file, with the settings of SkWebpEncoder in Chromium. A quality of 100 keeps every pixel.
