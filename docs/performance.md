@@ -224,6 +224,12 @@ None of these was a slow loop. So look for work that nobody needs before you mak
   `Date` and `performance.now()` move along. It doesn't happen while a request is open, since servers don't
   hurry, nor while somebody records. While a button is held it is 1 frame, because pages measure how long a drag
   takes.
+- **Short timers without a wait** (`HEAD_START` in timers.blood). React holds back a part of a page that it loads later
+  for up to 300 ms after a placeholder shows. Playwright looks after 20, 50, 100, 100 and then 500 ms, so it just missed
+  such a page and waited for another half second. From the start of a page to the first input its clock skips timers, 300
+  ms in all. Not after input, because between the keys of a word no time may pass for a search field that waits for
+  the last one. Not within 15 ms of a command, so that a test which asks right after a load sees the placeholder. And not
+  with a request or connection open, a worker, a frame, or a recording. A suite of 27 tests went from 14.9 to 12.2 s.
 - **The compiler sees the whole program.** Blood inlines nothing from one source file into another without
   `--lto thin`. With it a page takes 14 to 23% fewer instructions. Profiles for the compiler (`--pgo`) add nothing.
 
