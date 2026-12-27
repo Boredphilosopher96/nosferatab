@@ -875,7 +875,9 @@ one piece. If a column ends inside of it, `pages.blood` goes through its rows an
 stay, back to the last good place if a break would fall on a bad one. An item or a cell with the end of a
 column in it is laid out again where it is (`relay`), as part of the strip. Columns inside of columns know
 where the outer ones end and make a row of their own for each. Absolutely positioned boxes wait until the
-columns around their containing block are done and are then cut themselves (`positioned.blood`).
+columns around their containing block are done and are then cut themselves (`positioned.blood`). The
+search for the height still counts them: each pass lays them out where they would go and asks how tall they are
+and what they lack (`demand_of_positioned`), as a column that is too low for them has to grow in Chromium.
 
 `Tree.column_rules` has one rectangle for each line between two columns (`column-rule`), sorted by the
 fragment of the container. They can't come from the fragments, since an empty column still has a line.
