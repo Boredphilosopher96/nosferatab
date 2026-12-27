@@ -311,8 +311,15 @@ door, then load anything of a page.
   in the home folder or above it gets nothing of it, or `~/.ssh` would come along.
 - **Writing**: in those folders only names that end in `.png`, `.jpg` or `.mp4`, and JSON too in `--out`. Otherwise a page that took
   over the process could write a git hook or change a project's code, and run later without any sandbox.
+- **Downloads** go to the same folders. A page chooses their names, so here a driver gets less than in Chromium. Under
+  its number, which is how Playwright saves, every file works. With `behavior: "allow"`, as Puppeteer scripts set it, a file
+  gets the page's name only if that is new and ends like data (`.csv`, `.pdf`, `.xlsx` and a few more). Any other file stays under
+  its number, also when a file has the name already, and `filePath` in the last `Browser.downloadProgress` says where. Pictures and `.mp4` go by the rule above and
+  replace what is there, as in Chromium. A `package.json` or a script from a page would
+  otherwise be one `npm install` away from running.
 - **Closed in any case**: our own data folder, the Keychain's service and starting programs. After entering, the process asks the
   system whether programs and the Keychain are really closed, and refuses to load anything if not.
+- Playwright adds `--no-sandbox` to every browser it starts, whether or not anyone wanted that, so there the flag changes nothing.
 - `--no-sandbox` turns it off for one run, and doesn't go together with `--secrets`. The rules are in `native/guard/sandbox.blood`,
   and `tools/check-sandbox.py` checks them from outside.
 - `compare --reference chromium` starts a program, so it runs without the sandbox and says so.

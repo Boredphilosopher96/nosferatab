@@ -2723,6 +2723,14 @@ World *maker_of(v8::Isolate *iso, Local<v8::Object> o) {
   Local<v8::Context> cx;
   return o->GetCreationContext(iso).ToLocal(&cx) ? world_of(cx) : nullptr;
 }
+// Whether an object is of a class that nt_v8_mark_hosted said can move.
+bool can_move(v8::Isolate *iso, Local<v8::Object> o) {
+  Local<v8::Context> cx = iso->GetCurrentContext();
+  Local<Value> at = o->IsProxy() ? Local<Value>() : o->GetPrototype(), mark;
+  for (int depth = 0; depth < 8 && !at.IsEmpty() && at->IsObject() && !at->IsProxy(); depth++, at = at.As<v8::Object>()->GetPrototype())
+    if (at.As<v8::Object>()->GetPrivate(cx, constant_key(iso, "hosted")).ToLocal(&mark) && !mark->IsUndefined()) return mark->IsTrue();
+  return false;
+}
 // Calls `clone`, see nt_v8_mark_hosted.
 v8::MaybeLocal<Value> call_cloner(World *w, int argc, Local<Value> *args) {
   nt_v8_rt *rt = w->rt;
@@ -2861,7 +2869,8 @@ std::unique_ptr<nt_v8_packet> describe(nt_v8_rt *rt, World *w, Local<v8::Object>
   Local<Value> given[] = {o}, about;
   if (maker && !call_cloner(maker, 1, given).ToLocal(&about)) return nullptr;
   if (about.IsEmpty() || !about->IsArray()) {
-    throw_uncloneable(rt, w, utf8(iso, o->GetConstructorName()) + " object could not be cloned.");
+    std::string name = utf8(iso, o->GetConstructorName());
+    throw_uncloneable(rt, w, can_move(iso, o) ? "A " + name + " could not be cloned because it was not transferred." : name + " object could not be cloned.");
     return nullptr;
   }
   auto packet = std::make_unique<nt_v8_packet>();
@@ -4738,7 +4747,7 @@ nt_v8_packet *nt_v8_pack(nt_v8_rt *rt, uint32_t world, nt_v8_val v, const nt_v8_
     Local<Value> from = value(rt, transfer[i]);
     std::string at = std::to_string(i);
     std::string problem;
-    if (from->IsObject() && is_wrapper(from.As<v8::Object>())) {
+    if (from->IsObject() && (is_wrapper(from.As<v8::Object>()) || (!from->IsArrayBuffer() && can_move(iso, from.As<v8::Object>())))) {
       writer.moving.push_back(from.As<v8::Object>());
       continue;
     }
@@ -4812,13 +4821,13 @@ nt_v8_packet::~nt_v8_packet() {
   for (v8::CompiledWasmModule *m : modules) v8__CompiledWasmModule__DELETE(m);
 }
 void nt_v8_packet_free(nt_v8_packet *p) { delete p; }
-void nt_v8_mark_hosted(nt_v8_rt *rt, uint32_t world, nt_v8_val prototypes) {
+void nt_v8_mark_hosted(nt_v8_rt *rt, uint32_t world, nt_v8_val prototypes, int32_t moves) {
   NT_TRY(rt, world);
   Local<Value> list = value(rt, prototypes), one;
   if (!list->IsArray()) return;
   rt->hosted = true;
   for (uint32_t i = 0; i < list.As<v8::Array>()->Length(); i++)
-    if (list.As<v8::Array>()->Get(cx, i).ToLocal(&one) && one->IsObject()) (void)one.As<v8::Object>()->SetPrivate(cx, constant_key(iso, "hosted"), v8::True(iso));
+    if (list.As<v8::Array>()->Get(cx, i).ToLocal(&one) && one->IsObject()) (void)one.As<v8::Object>()->SetPrivate(cx, constant_key(iso, "hosted"), v8::Boolean::New(iso, moves != 0));
 }
 size_t nt_v8_packet_copied(const nt_v8_packet *p, uint32_t *out, size_t cap) {
   std::copy_n(p->copied.begin(), std::min(cap, p->copied.size()), out);
