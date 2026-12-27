@@ -1,0 +1,138 @@
+/// Which frame of an animated image shows, after cc's ImageAnimationController.
+///
+/// It follows from the page's time alone, so nothing has to happen between two looks at a page. A frame that
+/// shows has an id of its own, so a display list tells it from the one before.
+namespace nt.image
+
+/// Chromium's frames come this often, and it shows what is due before the next one. In ms, and a little less, because
+/// what is due with the next one waits for it.
+priv const BEAT: f64 = 1000.0 / 60.0 - 0.001
+
+/// Ids of frames have 16 bits below the number of their page, and the highest is [[AS_STORED]].
+priv const MAX_FRAME_IDS: u32 = 0x7fff
+
+pub struct Moving {
+    row: u32
+    /// When each frame ends, in ms from the start of a round.
+    priv ends: Vec<f64>
+    /// How many rounds it plays, or 0 for ever.
+    priv plays: u32
+    /// The page time at which it began.
+    priv start: f64
+    /// It was in a display list since then. Until it is, it hasn't begun.
+    priv is_seen: bool = false
+    /// What shows.
+    priv frame: u32 = 0
+    priv id: nt.base.ImageId
+}
+
+/// A frame to show in place of another. Without `id` it is the first one, which the file itself stands for.
+@derive(Copy)
+pub struct Turn { pub file: nt.base.ImageId, pub old: nt.base.ImageId, pub id: Option<nt.base.ImageId>, pub frame: u32 }
+
+/// The frame `ms` after the start, and when it ends. The last round stays on its last frame.
+priv fn Moving.at(m: Moving, ms: f64) -> (u32, f64) {
+    let last = m.ends.len() - 1
+    let round = m.ends[last]
+    let past = std.num.max(ms, 0.0)
+    let rounds = std.f64.floor(past / round)
+    if m.plays > 0 && rounds >= m.plays.to_f64() { return (last.to_u32(), std.f64.INFINITY) }
+    let rest = past - rounds * round
+    let (low, high) = (0u64, last)
+    while low < high {
+        let middle = (low + high) / 2
+        if m.ends[middle] > rest { high = middle } else { low = middle + 1 }
+    }
+    if low == last && m.plays > 0 && rounds + 1.0 >= m.plays.to_f64() { return (last.to_u32(), std.f64.INFINITY) }
+    (low.to_u32(), rounds * round + m.ends[low])
+}
+
+/// Notes how the file in the row of `id` moves: how often it plays, and how long its frames stay, in ms.
+pub fn Images.set_timing(mut s: Images, id: nt.base.ImageId, timing: [u32]) {
+    if timing.len() < 3 { return }
+    let row = id.raw & 0x7fff
+    let ends: Vec<f64> = Vec.with_capacity(timing.len() - 1)
+    let end = 0.0
+    for ms in timing[1..] {
+        // Files that ask for no time at all get as much as in other browsers.
+        end += if ms <= 10 { 100.0 } else { ms.to_f64() }
+        ends.push(end)
+    }
+    s.still(row)
+    s.moving.push(Moving { row, ends: move ends, plays: timing[0], start: s.rows[row.to_u64()].loaded_ms, id })
+}
+
+/// The row is free, or gets another file.
+fn Images.still(mut s: Images, row: u32) {
+    for m in s.moving { if m.row == row && m.frame > 0 { s.dropped.push(m.id) } }
+    s.moving.retain({ m => m.row != row })
+}
+
+pub fn Images.has_moving(s: Images) -> bool { !s.moving.is_empty() }
+
+/// The id that a display list shows for `row`: that of the frame of the moment, where it moves.
+pub fn Images.shown_id(s: Images, row: u32) -> nt.base.ImageId {
+    for m in s.moving { if m.row == row & ~AS_STORED && m.frame > 0 { return nt.base.ImageId { raw: m.id.raw | row & AS_STORED } } }
+    s.id(row)
+}
+
+/// Lets the image in `row` begin anew, as setting `src` does.
+pub fn Images.restart(mut s: Images, row: u32, now: f64) {
+    for m in mut s.moving {
+        if m.row == row {
+            m.start = now
+            m.is_seen = false
+        }
+    }
+}
+
+/// Chooses the frames for page time `now`, and answers with those that change. `shows` tells whether the display list
+/// that was made last has an image.
+pub fn Images.turn(mut s: Images, now: f64, shows: |nt.base.ImageId| -> bool) -> Vec<Turn> {
+    let out: Vec<Turn> = []
+    for i in 0..s.moving.len() {
+        if !s.moving[i].is_seen {
+            if shows(s.moving[i].id) { s.moving[i].is_seen = true }
+            // It wasn't on screen at the last look, so it begins after that.
+            else if s.turned_ms > s.moving[i].start { s.moving[i].start = std.num.min(s.turned_ms, now) }
+        }
+        let (frame, _) = s.moving[i].at(now - s.moving[i].start + BEAT)
+        if frame == s.moving[i].frame { continue }
+        let file = s.id(s.moving[i].row)
+        let id: Option<nt.base.ImageId> = .None
+        if frame > 0 {
+            s.last_frame_id += 1
+            id = .Some(nt.base.ImageId { raw: s.frame_page.to_u32() << 16 | s.last_frame_id })
+        }
+        out.push(Turn { file, old: s.moving[i].id, id, frame })
+        s.moving[i].frame = frame
+        s.moving[i].id = id ?? file
+    }
+    s.turned_ms = now
+    out
+}
+
+/// Whether [[Images.turn]] needs another number for the upper half of its ids in `frame_page` before it runs. Nobody may
+/// use the ids of the old one any more.
+pub fn Images.wants_frame_page(s: Images) -> bool { s.frame_page == 0 || s.last_frame_id.to_u64() + s.moving.len() > MAX_FRAME_IDS.to_u64() }
+
+/// Takes a number for the ids of frames, and shows first frames until the next turn.
+pub fn Images.set_frame_page(mut s: Images, page: u16) {
+    s.frame_page = page
+    s.last_frame_id = 0
+    for m in mut s.moving {
+        m.frame = 0
+        m.id = nt.base.ImageId { raw: s.page.to_u32() << 16 | m.row }
+    }
+}
+
+/// When the first of the images that `shows` knows turns to another frame, in page time.
+pub fn Images.turn_due(s: Images, now: f64, shows: |nt.base.ImageId| -> bool) -> Option<f64> {
+    let first = std.f64.INFINITY
+    for m in s.moving {
+        let (frame, end) = m.at(now - m.start + BEAT)
+        let due = if frame != m.frame { now } else { m.start + end - BEAT }
+        if due < first && shows(m.id) { first = due }
+    }
+    if std.f64.is_finite(first) { .Some(first) } else { .None }
+}
