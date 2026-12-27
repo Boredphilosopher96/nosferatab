@@ -168,6 +168,8 @@ priv fn step(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetc
         r.task_from = .Some(now)
         r.put_off_check((checks || owes_styles || owes_layout) && !others && motion.is_none(), owes_layout)
         let is_due = !held && next_frame(mut r, wanted, motion) is .Some(at) && at <= now && now >= (r.check_at ?? 0)
+        // A frame behind a timer that waits for the system's clock waits with it.
+        if is_due && r.early_timer() is .Some((first, _)) && first < (r.frame_at ?? 0) && !r.only_driver_draws(others, motion) { is_due = false }
         // Before what became due or arrived while the last task ran, as in Chromium: its scheduler looks at
         // timers and other threads' messages only between tasks, and by then the frame is in line.
         if is_due { r.place_frame() } else { r.frame_place = .None }
@@ -244,11 +246,24 @@ priv fn step(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetc
     let until = h.realm() { mut r =>
         if r.still_from.is_none() { r.still_from = .Some(r.time.passed()) }
         let at = r.timers.next_due()
+        // The timer that the page's clock stopped at.
+        let stops: Option<u64> = .None
+        if r.early_timer() is .Some((first, real)) {
+            r.time.stop = .Some((first, real))
+            if first <= r.time.now {
+                // The page knows nothing of a frame that only the driver waits for, so that one can come now.
+                if (r.quick > 0 || r.driven > 0) && !held && r.only_driver_draws(others, motion) {
+                    r.frame_at = .Some(r.time.now)
+                    return Option.None
+                }
+                stops = .Some(r.look_again(real))
+                at = stops
+            }
+        }
         if !r.delayed.is_empty() { at = .Some(std.num.min(at ?? r.delayed[0].0, r.delayed[0].0)) }
         if r.puts_off_check() && r.check_at is .Some(later) {
             r.time.idle = false
-            let first = std.num.min(r.held_timer() ?? later, later)
-            return Option.Some(Option.Some(std.num.min(at ?? first, first)))
+            return Option.Some(Option.Some(if stops is .Some(again) { std.num.min(again, later) } else { std.num.min(at ?? later, later) }))
         }
         if views is .Some(last) { at = .Some(std.num.min(at ?? last, last)) }
         // A server doesn't hurry along, so a script's time limit for an answer must not either.
@@ -261,15 +276,18 @@ priv fn step(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetc
         // if they came at once.
         let is_busy = r.watched && (page_draws || others)
         // What runs beside the page, or comes over an open connection, must not lose a race against a timer.
-        let spare = may_hurry && !online && alone && match at { .Some(due) => r.skips_to(due), .None => false }
+        let spare = may_hurry && !online && alone && stops.is_none() && match at { .Some(due) => r.skips_to(due), .None => false }
         if spare && r.quiet_from() > r.time.now {
             at = .Some(std.num.min(at ?? r.quiet_from(), r.quiet_from()))
             spare = false
         }
         let hurries = false
         if !held && next_frame(mut r, wanted, motion) is .Some(f) {
-            at = .Some(std.num.min(at ?? f, f))
-            hurries = r.quick > 0 && !is_busy && (wanted || r.frames.is_wanted()) || r.driven > 0 && driver_looks
+            // The clock doesn't come to it before that timer.
+            if stops.is_none() {
+                at = .Some(std.num.min(at ?? f, f))
+                hurries = r.quick > 0 && !is_busy && (wanted || r.frames.is_wanted()) || r.driven > 0 && driver_looks
+            }
         }
         if may_hurry && at is .Some(next) {
             let by = next.saturating_sub(r.time.now)
@@ -287,7 +305,6 @@ priv fn step(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetc
                 return Option.None
             }
         }
-        if r.held_timer() is .Some(later) { at = .Some(std.num.min(at ?? later, later)) }
         r.time.idle = at.is_none() && !online
         // How long an answer takes is not to be changed, but an open socket can stay for as long as the page.
         if !awaited && !r.time.idle {
@@ -765,10 +782,13 @@ priv fn run_rejection(h: Host, move u: Uncaught) needs { Js } {
 /// returns: runs scripts it inserted, notices handler attributes, and queues mutation records.
 /// Call it once per binding call, so that one call gives one set of records.
 pub fn settle(c: Call) needs { Js, nt.text.Shaper } {
+    let has_new_rules = false
     let refused = c.host.page.with() { mut p =>
         p.settle()
+        has_new_rules = p.rules.is_new
         p.doc.take_refused()
     }
+    if has_new_rules { settle_rules(c.host) }
     settle_page(c.host)
     if refused == .Some(true) { Js.throw_dom("QuotaExceededError", "The page has more than 1 GB of text and attributes.") }
 }
@@ -900,9 +920,18 @@ priv fn set_timer(c: Call, repeats: bool, args: [Arg], text: view str) needs { J
         for i in 2..args.len() { action.args.push(own_arg(args[i], text)) }
     } else {
         let source = if first.handle != 0 && !is_a(first, .Text) { reported_text(c, first) } else { text_of(first, text) }
+        if requires_trust(c) {
+            let name = "${if is_worker(c.host) { "WorkerGlobalScope" } else { "Window" }} ${if repeats { "setInterval" } else { "setTimeout" }}"
+            let .Some(new) = trusted_text(c.host, c.world, "TrustedScript", [first], source, name, "", true) else { return }
+            source = new
+        }
         // Blink sets no timer for an empty string.
         if source.is_empty() { return Js.ret_number(0.0) }
-        if c.host.page.with({ mut p => p.has_rules() && p.bars_eval() }) == .Some(true) && c.world == main_world(c.host) { return Js.ret_number(0.0) }
+        if c.world == main_world(c.host) && c.host.page.with({ mut p => p.has_rules() }) == .Some(true) {
+            let is_out = c.host.page.with({ mut p => p.bars_eval(source) }) ?? false
+            tell_barred(c.host)
+            if is_out { return Js.ret_number(0.0) }
+        }
         action.source = .Some(source)
         action.terms = Js.running_terms()
     }
