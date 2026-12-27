@@ -70,6 +70,22 @@ the working folder or the one for temporary files. `fps` is 30 unless you name a
 On Linux there is no H.264 encoder yet, only one that keeps every sample: 26 tests took 136 MB, the largest 14 MB.
 Use Playwright's `video: 'on'` there. Its WebM files took 1.5 MB for the same tests, and GitHub shows them too.
 
+## Signing in with a passkey
+
+Chromium's virtual authenticator works as in its own guide. Nothing leaves the browser's memory, and the keys of the
+computer are never asked:
+
+```js
+const session = await page.context().newCDPSession(page)
+await session.send('WebAuthn.enable')
+await session.send('WebAuthn.addVirtualAuthenticator', { options: {
+  protocol: 'ctap2', transport: 'internal', hasResidentKey: true, hasUserVerification: true, isUserVerified: true,
+} })
+```
+
+The page has to be on a name, such as `localhost`, not on an address such as `127.0.0.1`. The device lasts as long as the
+session.
+
 ## Chrome's DevTools
 
 Start `nosferatab serve --port 9222 --allow-origin devtools://devtools`, take the `webSocketDebuggerUrl` of a
