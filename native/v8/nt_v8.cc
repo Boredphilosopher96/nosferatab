@@ -416,12 +416,31 @@ void add_clonable(const v8::FunctionCallbackInfo<Value> &info) {
   w->clonable.push_back({utf8(iso, info[0].As<v8::String>()), {iso, prototype.As<v8::Object>()}, {iso, info[2].As<v8::Function>()}, {iso, info[3].As<v8::Function>()}});
   w->rt->hosted = true;
 }
+Local<Value> prepare(World *w, uint32_t iface);
+// The interface with this name, set up, for a setup that needs another one. Its name in the page may be the
+// property that is being made right now, or something else that a script put there.
+void interface_named(const v8::FunctionCallbackInfo<Value> &info) {
+  v8::Isolate *iso = info.GetIsolate();
+  Local<v8::Context> cx = iso->GetCurrentContext();
+  World *w = world_of(cx);
+  if (!w || info.Length() != 1 || !info[0]->IsString()) return;
+  nt_v8_rt *rt = w->rt;
+  std::string name = utf8(iso, info[0].As<v8::String>());
+  for (uint32_t i = 0; i < rt->interfaces.size(); i++) {
+    if (rt->interfaces[i].name != name) continue;
+    Local<Value> other = prepare(w, i);
+    Local<v8::Function> f;
+    if (!other.IsEmpty()) info.GetReturnValue().Set(other);
+    else if (template_of(rt, i)->GetFunction(cx).ToLocal(&f)) info.GetReturnValue().Set(f);
+    return;
+  }
+}
 // Runs the setup of an interface and of its parents, before any script of this world can see it.
 // Answers what stands in for the interface, if anything.
 Local<Value> prepare(World *w, uint32_t iface) {
   nt_v8_rt *rt = w->rt;
   if (w->ready.size() < rt->interfaces.size()) w->ready.resize(rt->interfaces.size());
-  if (w->ready[iface]) return {};
+  if (w->ready[iface]) return iface < w->stand_ins.size() ? w->stand_ins[iface].Get(rt->iso) : Local<Value>();
   w->ready[iface] = true;
   const Interface &k = rt->interfaces[iface];
   if (k.parent >= 0) prepare(w, uint32_t(k.parent));
@@ -436,10 +455,16 @@ Local<Value> prepare(World *w, uint32_t iface) {
   Local<Value> f, r;
   if (nt_str(iso, k.setup.data(), k.setup.size()).ToLocal(&source) && v8::Script::Compile(cx, source).ToLocal(&script) && script->Run(cx).ToLocal(&f) &&
       f->IsFunction() && template_of(rt, iface)->GetFunction(cx).ToLocal(&own)) {
-    Local<v8::Function> maker;
-    if (!v8::Function::New(cx, add_clonable).ToLocal(&maker)) return {};
-    Local<Value> args[] = {own, maker};
-    if (f.As<v8::Function>()->Call(cx, v8::Undefined(iso), 2, args).ToLocal(&r)) return r->IsObject() ? r : Local<Value>();
+    Local<v8::Function> maker, named;
+    if (!v8::Function::New(cx, add_clonable).ToLocal(&maker) || !v8::Function::New(cx, interface_named).ToLocal(&named)) return {};
+    Local<Value> args[] = {own, maker, named};
+    if (f.As<v8::Function>()->Call(cx, v8::Undefined(iso), 3, args).ToLocal(&r)) {
+      if (!r->IsObject()) return {};
+      // Whoever asks later gets the same one.
+      if (w->stand_ins.size() < rt->interfaces.size()) w->stand_ins.resize(rt->interfaces.size());
+      w->stand_ins[iface].Reset(iso, r);
+      return r;
+    }
   }
   // A page that is being stopped or has no stack left gets another chance.
   w->ready[iface] = false;
@@ -3576,7 +3601,7 @@ const intptr_t *references() {
   static const std::vector<intptr_t> all = [] {
     std::vector<intptr_t> r;
     auto add = [&r](auto f) { r.push_back(reinterpret_cast<intptr_t>(f)); };
-    add(member_called), add(interface_called), add(interface_wanted), add(function_called), add(add_clonable), add(task_state), add(blank_called), add(field_called), add(quota_called), add(native_text);
+    add(member_called), add(interface_called), add(interface_wanted), add(function_called), add(add_clonable), add(task_state), add(interface_named), add(blank_called), add(field_called), add(quota_called), add(native_text);
     add(late_get), add(late_set), add(late_wanted), add(index_get), add(name_get), add(name_set), add(name_delete), add(name_list);
     add(index_put), add(index_query), add(index_set), add(index_define), add(index_delete), add(index_keys), add(index_list);
     add(name_query), add(name_define), add(name_keep), add(name_set_over);
