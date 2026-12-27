@@ -24,7 +24,6 @@ pub struct Reach {
     pub below: u32
 }
 pub const NO_REACH: Reach = Reach { bits: 0, below: 0 }
-pub fn any_reach(bits: u8) -> Reach { Reach { bits, below: 0 } }
 
 /// One key of a subject, in a list that `next` links and 0 ends.
 @derive(Copy)
@@ -41,14 +40,19 @@ priv fn Reaches.of(r: Reaches, name: nt.base.Atom) -> Reach {
 priv struct PseudoReach { pseudo: nt.css.Pseudo, reach: Reach }
 
 /// A compound with `:has()` in it.
-@derive(Copy, Eq)
+@derive(Copy)
 pub struct Anchor {
-    /// A name that an element needs for the compound, or `Universal`.
-    pub kind: nt.css.KeyKind
-    pub name: nt.base.Atom
-    pub reach: u8
-    /// The argument starts with `+` or `~`.
-    pub looks_ahead: bool
+    pub reach: Reach
+    pub ahead: Ahead
+}
+
+/// Which later siblings an element with `:has()` looks at.
+@derive(Copy, Eq)
+pub enum Ahead {
+    Nobody
+    /// Only the next one: `:has(+ .a)`.
+    Next
+    Any
 }
 
 /// For which elements around a child that comes or goes selectors may give another answer.
@@ -72,13 +76,87 @@ pub enum Side {
 @derive(Copy)
 pub struct Spot {
     pub side: Side
-    /// A name that an element needs for the compound, or `Universal`.
-    pub kind: nt.css.KeyKind
-    pub name: nt.base.Atom
     /// Of the twins.
     pub tag: nt.base.Atom
     /// How far selectors reach from such an element.
     pub reach: Reach
+}
+
+/// Finds rows of a list by a name that an element needs for them. Libraries that write a class for each
+/// style bring hundreds of selectors with places or `:has()`, and nearly none is about a given element.
+priv struct Named {
+    /// By atom one more than the newest row, or 0.
+    ids: Vec<u32>
+    classes: Vec<u32>
+    tags: Vec<u32>
+    /// The newest row that any element can have.
+    any: u32
+    /// By row the one before it with the same name, counted like those above.
+    older: Vec<u32>
+    /// Those with a tag for a name.
+    tagged: Vec<u32>
+}
+
+priv fn Named.new() -> Named { Named { ids: [], classes: [], tags: [], any: 0, older: [], tagged: [] } }
+
+priv fn newest(v: Vec<u32>, name: nt.base.Atom) -> u32 {
+    let i = name.raw.to_u64()
+    if i < v.len() { v[i] } else { 0 }
+}
+
+priv fn Named.first(l: Named, of: Name) -> u32 {
+    match of.kind {
+        .Id => newest(l.ids, of.name)
+        .Class => newest(l.classes, of.name)
+        .Tag => newest(l.tags, of.name)
+        _ => l.any
+    }
+}
+
+/// Lets the next row be one of another list.
+priv fn Named.skip(mut l: Named) { l.older.push(0) }
+
+/// Files the next row.
+priv fn Named.add(mut l: Named, of: Name) {
+    l.older.push(l.first(of))
+    let row = l.older.len().to_u32()
+    match of.kind {
+        .Id => { set_newest(mut l.ids, of.name, row) }
+        .Class => { set_newest(mut l.classes, of.name, row) }
+        .Tag => {
+            set_newest(mut l.tags, of.name, row)
+            l.tagged.push(row - 1)
+        }
+        _ => { l.any = row }
+    }
+}
+
+priv fn set_newest(mut v: Vec<u32>, name: nt.base.Atom, row: u32) {
+    while v.len() <= name.raw.to_u64() { v.push(0) }
+    v[name.raw.to_u64()] = row
+}
+
+priv fn Named.take(l: Named, first: u32, mut out: Vec<u32>) {
+    let row = first
+    while row != 0 {
+        out.push(row - 1)
+        row = l.older[(row - 1).to_u64()]
+    }
+}
+
+/// Adds the rows that `n` may have.
+priv fn Named.find(l: Named, doc: nt.dom.Doc, n: nt.base.NodeId, mut out: Vec<u32>) {
+    if l.older.is_empty() || doc.kind(n) != .Element { return }
+    if doc.mode() == .Quirks {
+        // Names may differ in case there.
+        for i in 0..l.older.len() { out.push(i.to_u32()) }
+        return
+    }
+    l.take(l.any, mut out)
+    l.take(newest(l.ids, doc.id_name(n)), mut out)
+    for c in doc.classes(n) { l.take(newest(l.classes, c), mut out) }
+    // So may tags of SVG.
+    if doc.node(n).ns == .Html { l.take(newest(l.tags, doc.node(n).name), mut out) } else { for row in l.tagged { out.push(row) } }
 }
 
 pub struct Features {
@@ -89,18 +167,35 @@ pub struct Features {
     priv below: Vec<Below>
     priv pseudos: Vec<PseudoReach>
     pub spots: Vec<Spot>
+    /// Those of an element by its own names, and those of its children that only the names of the parent
+    /// find, as in `.a > :first-child`.
+    priv spots_by: Named
+    priv spots_in: Named
+    /// Some spot asks for all siblings after or before it, or for twins.
+    pub looks_around: bool
     pub anchors: Vec<Anchor>
-    /// Some anchor does.
-    pub looks_ahead: bool
+    priv anchors_by: Named
+    /// What some anchor does.
+    pub looks_ahead: Ahead
 }
 
 pub fn Features.new() -> Features {
     Features {
         classes: Reaches { bits: [], below: [] }, ids: Reaches { bits: [], below: [] }, attrs: Reaches { bits: [], below: [] }
-        below: [Below { key: nt.css.Key { kind: .Universal, name: nt.base.Atom.none() }, next: 0 }], pseudos: [], anchors: [], looks_ahead: false
-        spots: []
+        below: [Below { key: nt.css.Key { kind: .Universal, name: nt.base.Atom.none() }, next: 0 }], pseudos: [], anchors: [], looks_ahead: .Nobody
+        spots: [], looks_around: false, spots_by: Named.new(), spots_in: Named.new(), anchors_by: Named.new()
     }
 }
+
+/// Adds the rows of [[Features.spots]] whose name `n` has.
+pub fn Features.spots_of(f: Features, doc: nt.dom.Doc, n: nt.base.NodeId, mut out: Vec<u32>) { f.spots_by.find(doc, n, mut out) }
+/// Adds the rows whose name the parent of the elements has.
+pub fn Features.spots_inside(f: Features, doc: nt.dom.Doc, parent: nt.base.NodeId, mut out: Vec<u32>) {
+    // There an element answers for all.
+    if doc.mode() != .Quirks { f.spots_in.find(doc, parent, mut out) }
+}
+/// Adds the rows of [[Features.anchors]] whose name `n` has.
+pub fn Features.anchors_of(f: Features, doc: nt.dom.Doc, n: nt.base.NodeId, mut out: Vec<u32>) { f.anchors_by.find(doc, n, mut out) }
 
 @inline priv fn at_name(v: Vec<u8>, name: nt.base.Atom) -> u8 {
     let i = name.raw.to_u64()
@@ -188,11 +283,35 @@ priv const MAX_LISTS: u32 = 256
 
 /// What a compound asks of an element by name.
 @derive(Copy)
-priv struct Name { kind: nt.css.KeyKind, name: nt.base.Atom, tag: nt.base.Atom }
-priv const ANY: Name = Name { kind: .Universal, name: nt.base.Atom { raw: 0 }, tag: nt.base.Atom { raw: 0 } }
+priv struct Name {
+    kind: nt.css.KeyKind
+    name: nt.base.Atom
+    tag: nt.base.Atom
+    /// What it asks of the parent.
+    up_kind: nt.css.KeyKind
+    up: nt.base.Atom
+}
+priv const ANY: Name = Name { kind: .Universal, name: nt.base.Atom { raw: 0 }, tag: nt.base.Atom { raw: 0 }, up_kind: .Universal, up: nt.base.Atom { raw: 0 } }
 
 /// The name in the compound that starts at `i`, on top of what is known from around it.
 priv fn name_of(set: nt.css.SelectorSet, i: u32, end: u32, around: Name) -> Name {
+    let out = compound_names(set, i, end, around, 0)
+    for k in i..end {
+        let s = set.simples[k.to_u64()]
+        if s.flags & nt.css.LAST == 0 { continue }
+        if s.comb == .Child {
+            let up = compound_names(set, k + 1, end, ANY, 0)
+            if up.kind != .Universal {
+                out.up_kind = up.kind
+                out.up = up.name
+            }
+        }
+        break
+    }
+    out
+}
+
+priv fn compound_names(set: nt.css.SelectorSet, i: u32, end: u32, around: Name, depth: u32) -> Name {
     let out = around
     for k in i..end {
         let s = set.simples[k.to_u64()]
@@ -213,6 +332,11 @@ priv fn name_of(set: nt.css.SelectorSet, i: u32, end: u32, around: Name) -> Name
                     out.kind = .Tag
                     out.name = s.name
                 }
+            }
+            // One selector around a nested rule says what `&` has.
+            .Parent if s.b == s.a + 1 && depth < MAX_LISTS => {
+                let x = set.complexes[s.a.to_u64()]
+                if out.kind == .Universal { out = compound_names(set, x.from, x.to, out, depth + 1) }
             }
             _ => { }
         }
@@ -262,43 +386,67 @@ priv fn Features.add_list(mut f: Features, mut seen: std.SecureMap<Visit, bool>,
     }
 }
 
-/// More different places than this count as places that any element can have.
-priv const MAX_SPOTS: u64 = 64
-
 /// Any change among children leads to the elements with `:has()` around them, so places inside its
 /// argument need no record of their own.
 priv fn Features.add_spot(mut f: Features, side: Side, of: Name, reach: u8, subject: nt.css.Key) {
     if reach == REACH_HAS { return }
-    let (kind, name) = if f.spots.len() < MAX_SPOTS { (of.kind, of.name) } else { (nt.css.KeyKind.Universal, nt.base.Atom.none()) }
     let tag = if side is .NextTwin | .LastTwin { of.tag } else { nt.base.Atom.none() }
-    for p in mut f.spots {
-        if p.side == side && p.kind == kind && p.name == name && p.tag == tag {
+    if side is .Later | .Earlier | .NextTwin | .LastTwin { f.looks_around = true }
+    let is_inside = of.kind == .Universal && of.up_kind != .Universal
+    let by = if is_inside { Name { kind: of.up_kind, name: of.up, ..ANY } } else { of }
+    let row = if is_inside { f.spots_in.first(by) } else { f.spots_by.first(by) }
+    while row != 0 {
+        let p = f.spots[(row - 1).to_u64()]
+        if p.side == side && p.tag == tag {
             p.reach = note(mut f.below, p.reach, reach, subject)
+            f.spots[(row - 1).to_u64()] = p
             return
         }
+        row = if is_inside { f.spots_in.older[(row - 1).to_u64()] } else { f.spots_by.older[(row - 1).to_u64()] }
     }
     let first = note(mut f.below, NO_REACH, reach, subject)
-    f.spots.push(Spot { side, kind, name, tag, reach: first })
+    f.spots.push(Spot { side, tag, reach: first })
+    if is_inside {
+        f.spots_in.add(by)
+        f.spots_by.skip()
+    } else {
+        f.spots_by.add(by)
+        f.spots_in.skip()
+    }
 }
 
-/// More different ones than this count as one that can be anywhere.
-priv const MAX_ANCHORS: u64 = 64
-
-priv fn Features.add_anchor(mut f: Features, set: nt.css.SelectorSet, list: nt.css.List, reach: u8, name: Name) {
-    let looks_ahead = false
+priv fn Features.add_anchor(mut f: Features, set: nt.css.SelectorSet, list: nt.css.List, reach: u8, of: Name, subject: nt.css.Key) {
+    let ahead = Ahead.Nobody
     for c in list.from..list.to {
         let x = set.complexes[c.to_u64()]
         // The last record is the anchor, and the one before it holds the leading combinator.
-        if x.to - x.from >= 2 && set.simples[(x.to - 2).to_u64()].comb is .NextSibling | .LaterSibling { looks_ahead = true }
+        if x.to - x.from >= 2 && set.simples[(x.to - 2).to_u64()].comb is .NextSibling | .LaterSibling {
+            let is_near = ahead != .Any
+            for i in x.from..(x.to - 1) {
+                let s = set.simples[i.to_u64()]
+                if s.comb == .LaterSibling || s.comb == .NextSibling && i != x.to - 2 { is_near = false }
+                // Places and lists can depend on siblings further away.
+                if !(s.kind is .Tag | .Universal | .Class | .Id | .Attr || s.kind == .PseudoClass && nt.css.is_state(s.pseudo)) { is_near = false }
+            }
+            ahead = if is_near { .Next } else { .Any }
+        }
     }
-    if looks_ahead { f.looks_ahead = true }
+    if f.looks_ahead != .Any && ahead != .Nobody { f.looks_ahead = ahead }
     // Inside another `:has()`, which selectors can't say directly.
     let far = if reach == REACH_HAS { REACH_ALL } else { reach }
-    let new = Anchor { kind: name.kind, name: name.name, reach: far, looks_ahead }
-    for a in f.anchors { if a == new { return } }
-    if f.anchors.len() == MAX_ANCHORS { new = Anchor { kind: .Universal, name: nt.base.Atom.none(), reach: REACH_ALL, looks_ahead: false } }
-    if f.anchors.len() > MAX_ANCHORS { return }
-    f.anchors.push(new)
+    let row = f.anchors_by.first(of)
+    while row != 0 {
+        let a = f.anchors[(row - 1).to_u64()]
+        if a.ahead == ahead {
+            a.reach = note(mut f.below, a.reach, far, subject)
+            f.anchors[(row - 1).to_u64()] = a
+            return
+        }
+        row = f.anchors_by.older[(row - 1).to_u64()]
+    }
+    let first = note(mut f.below, NO_REACH, far, subject)
+    f.anchors.push(Anchor { reach: first, ahead })
+    f.anchors_by.add(of)
 }
 
 priv fn Features.add_simple(mut f: Features, mut seen: std.SecureMap<Visit, bool>, set: nt.css.SelectorSet, s: nt.css.Simple, reach: u8, name: Name, subject: nt.css.Key, depth: u32) {
@@ -328,7 +476,7 @@ priv fn Features.add_simple(mut f: Features, mut seen: std.SecureMap<Visit, bool
             let has_tag = !name.tag.is_none()
             match p {
                 .Has => {
-                    f.add_anchor(set, list, reach, name)
+                    f.add_anchor(set, list, reach, name, subject)
                     inner = REACH_HAS
                 }
                 .HostContext if reach != REACH_ALL && reach != REACH_HAS => { inner = REACH_SELF | REACH_BELOW }
