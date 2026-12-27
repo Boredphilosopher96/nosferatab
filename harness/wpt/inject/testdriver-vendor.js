@@ -2,6 +2,7 @@
 // Chrome DevTools Protocol, so that they are real input and not events made by script.
 (() => {
   const waiting = new Map();
+  window.__wptAsked = [];
   let next = 0;
   window.__wptDriverReply = (id, error, value) => {
     const w = waiting.get(id);
@@ -69,6 +70,9 @@
     async get_all_cookies() { return call('cookies', { url: location.href }); },
     async get_named_cookie(name) { return (await call('cookies', { url: location.href })).find((c) => c.name === name); },
     async set_permission({ descriptor, state }) { await call('permission', { descriptor, state, origin: location.origin }); },
+    // The runner asks the accessibility tree about the element that it finds here.
+    async get_computed_label(element) { window.__wptAsked.push(element); return call('computed', { index: window.__wptAsked.length - 1, field: 'name' }); },
+    async get_computed_role(element) { window.__wptAsked.push(element); return call('computed', { index: window.__wptAsked.length - 1, field: 'role' }); },
     async get_window_rect() { return { x: screenX, y: screenY, width: outerWidth, height: outerHeight }; },
     async set_window_rect(rect) { await call('resize', rect); },
   });
