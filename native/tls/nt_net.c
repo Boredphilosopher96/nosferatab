@@ -90,6 +90,7 @@ static void job_free(job *j) {
   free(j->body);
   free(j->head.data);
   free(j->reason.data);
+  nt_unpack_free(j->unpack);
   free(j->out.data);
   free(j);
 }
@@ -163,12 +164,8 @@ static int on_timer(CURLM *multi, long ms, void *user) {
 
 /* ---- Callbacks of curl for one request. */
 
-void nt_deliver(job *j, const uint8_t *data, size_t len, uint64_t more) {
+static void deliver(job *j, const uint8_t *data, size_t len, uint64_t more) {
   nt_net *net = j->net;
-  if (j->drain_until) {
-    j->drained += len;
-    return;
-  }
   event *last = net->last;
   if (last && last->e.kind == NT_NET_DATA && last->key == j->key && last->body.len + len <= JOIN_MAX) {
     nt_push(&last->body, data, len);
@@ -184,6 +181,17 @@ void nt_deliver(job *j, const uint8_t *data, size_t len, uint64_t more) {
   }
 }
 
+static void deliver_part(void *user, const uint8_t *data, size_t len) {
+  if (len) deliver(user, data, len, UINT64_MAX);
+}
+
+int nt_deliver(job *j, const uint8_t *data, size_t len, uint64_t more) {
+  if (j->drain_until) j->drained += len;
+  else if (nt_unpack_has_work(j->unpack)) return nt_unpack_run(j->unpack, data, len, deliver_part, j);
+  else deliver(j, data, len, more);
+  return 1;
+}
+
 static size_t on_body(char *data, size_t size, size_t n, void *user) {
   job *j = user;
   nt_net *net = j->net;
@@ -195,7 +203,10 @@ static size_t on_body(char *data, size_t size, size_t n, void *user) {
      * the piece is taken, and only the socket waits, from the end of curl's turn. */
     j->is_eager = net->has_eager = 1;
   }
-  nt_deliver(j, (const uint8_t *)data, size * n, UINT64_MAX);
+  if (!nt_deliver(j, (const uint8_t *)data, size * n, UINT64_MAX)) {
+    j->is_garbled = 1;
+    return CURL_WRITEFUNC_ERROR;
+  }
   return j->drained > DRAIN_MAX ? CURL_WRITEFUNC_ERROR : size * n;
 }
 
@@ -246,6 +257,8 @@ void nt_header_line(job *j, const char *line, size_t len) {
     j->head.len = j->reason.len = 0;
     j->head_bytes = whole;
     j->status = 0;
+    nt_unpack_free(j->unpack);
+    j->unpack = NULL;
     for (p = p ? p + 1 : line + len; p < line + len && *p >= '0' && *p <= '9' && j->status < 1000; p++) j->status = j->status * 10 + (uint32_t)(*p - '0');
     if (p < line + len && *p == ' ') push_latin1(&j->reason, p + 1, (size_t)(line + len - p - 1));
     return;
@@ -256,6 +269,7 @@ void nt_header_line(job *j, const char *line, size_t len) {
     const char *end = line + len, *value = colon + 1;
     while (value < end && (*value == ' ' || *value == '\t')) value++;
     while (end > value && (end[-1] == ' ' || end[-1] == '\t')) end--;
+    if (nt_same_name(line, "Content-Encoding")) nt_unpack_add(&j->unpack, value, (size_t)(end - value));
     push_latin1(&j->head, line, (size_t)(colon - line));
     nt_push(&j->head, "", 1);
     push_latin1(&j->head, value, (size_t)(end - value));
@@ -330,6 +344,7 @@ static size_t on_header(char *line, size_t size, size_t n, void *user) {
 static const char *failure_name(job *j, CURLcode code) {
   long os = 0;
   if (j->all_head_bytes > HEAD_MAX) return "net::ERR_RESPONSE_HEADERS_TOO_BIG";
+  if (j->is_garbled) return "net::ERR_CONTENT_DECODING_FAILED";
   if (*j->proxy) {
     if (j->proxy_status == 407) return j->challenge ? "net::ERR_PROXY_AUTH_REQUESTED" : "net::ERR_PROXY_AUTH_UNSUPPORTED";
     if (j->proxy_status && j->proxy_status / 100 != 2) return "net::ERR_TUNNEL_CONNECTION_FAILED";
@@ -357,7 +372,6 @@ static const char *failure_name(job *j, CURLcode code) {
     case CURLE_PARTIAL_FILE: return "net::ERR_CONTENT_LENGTH_MISMATCH";
     case CURLE_UNSUPPORTED_PROTOCOL: return "net::ERR_UNKNOWN_URL_SCHEME";
     case CURLE_URL_MALFORMAT: return "net::ERR_INVALID_URL";
-    case CURLE_BAD_CONTENT_ENCODING: return "net::ERR_CONTENT_DECODING_FAILED";
     case CURLE_HTTP2:
     case CURLE_HTTP2_STREAM: return "net::ERR_HTTP2_PROTOCOL_ERROR";
     case CURLE_WEIRD_SERVER_REPLY: return "net::ERR_INVALID_HTTP_RESPONSE";
@@ -544,7 +558,7 @@ static struct curl_slist *header_list(struct curl_slist *list, const buffer *hea
   return list;
 }
 
-void nt_begin_curl(job *j) {
+static void begin_curl(job *j) {
   nt_net *net = j->net;
   static pthread_once_t once = PTHREAD_ONCE_INIT;
   pthread_once(&once, load_curl);
@@ -583,7 +597,6 @@ void nt_begin_curl(job *j) {
    * connection of a stream never tells, so beside one a request would wait for good. Without TLS there
    * is no HTTP/2, and waiting would only put a slow answer in the way of all others. */
   SET(CURLOPT_PIPEWAIT, net->streams || !strncasecmp(j->url, "http:", 5) ? 0L : 1L);
-  SET(CURLOPT_ACCEPT_ENCODING, "");
   SET(CURLOPT_SUPPRESS_CONNECT_HEADERS, *j->proxy ? 0L : 1L);
   SET(CURLOPT_CONNECTTIMEOUT, 60L);
   SET(CURLOPT_BUFFERSIZE, (long)SCRATCH);
@@ -874,7 +887,7 @@ void nt_net_start(nt_net *net, uint64_t key, const uint8_t *method, size_t metho
     j->next = net->running;
     net->running = j;
     if (nt_http_takes(j)) net->has_room = 1;
-    else nt_begin_curl(j);
+    else begin_curl(j);
     settle(net);
   }
   pthread_mutex_unlock(&net->lock);

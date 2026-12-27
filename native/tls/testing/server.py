@@ -8,6 +8,8 @@ BIG = 20 << 20
 PILE = gzip.compress(b"0123456789abcdef" * (2 << 20))
 # 15 MB in one read of the socket. Its answer ends with the connection.
 TINY = gzip.compress(bytes(15 << 20))
+# b"x" * 10000, for which Python has no modules. `wide` is a zstd frame that needs a window of 16 MB.
+PACKED = {"br": bytes.fromhex("1b0f27f825f0e2b14020d90300"), "zstd": bytes.fromhex("28b52ffd6010264d000010787801000b870758"), "wide": bytes.fromhex("28b52ffd0070") + b"x"}
 
 class Server(http.server.ThreadingHTTPServer):
     # Tests open many connections at once. macOS refuses those that don't fit in here, and the default is 5.
@@ -58,6 +60,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif path == "/bare": self.answer(bare_deflate(b"x" * 10000), headers=[("Content-Encoding", "deflate")])
         elif path == "/packed": self.answer(PILE, headers=[("Content-Encoding", "gzip")])
         elif path == "/tiny": self.connection.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Encoding: gzip\r\n\r\n" + TINY); self.close_connection = True
+        elif path in ("/br", "/zstd", "/wide"): self.answer(PACKED[path[1:]], headers=[("Content-Encoding", "br" if path == "/br" else "zstd")])
+        elif path == "/twice": self.answer(gzip.compress(PACKED["br"]), headers=[("Content-Encoding", "br, gzip")])
         elif path == "/unasked": self.answer(b"packed?", headers=[("Content-Encoding", "made-up")])
         elif path == "/big": self.answer(b"0123456789abcdef" * (BIG // 16))
         elif path == "/slow":

@@ -3,6 +3,7 @@
 #define NT_NET_INTERNAL_H
 #include "nt_curl.h"
 #include "nt_net.h"
+#include "nt_unpack.h"
 #include "../poll/nt_poll.h"
 
 #include <pthread.h>
@@ -57,6 +58,7 @@ typedef struct job {
   uint8_t *body;
   size_t body_len;
   buffer head, reason;
+  nt_unpack *unpack; /* By the headers in `head`. */
   /* Of the last head, and of all with their trailers. */
   size_t head_bytes, all_head_bytes;
   /* Of a stream: `out` from `out_at` waits for the socket. */
@@ -70,6 +72,7 @@ typedef struct job {
   uint32_t status, flags;
   int answered, paused, held;
   int is_eager; /* Whether its socket has yet to be told to wait. */
+  int is_garbled; /* The body can't be unpacked. */
   /* Once nobody wants the answer any more: how much of it came since, and until when more may come. */
   size_t drained;
   int64_t drain_until;
@@ -133,8 +136,9 @@ event *nt_emit(nt_net *, uint64_t key, uint32_t kind, buffer body);
 watch *nt_watch_of(nt_net *, int fd);
 void nt_want(nt_net *, int fd, unsigned what);
 int nt_same_name(const char *line, const char *name);
-/* Bytes of a body, of which `more` are still to come if that is known. */
-void nt_deliver(job *, const uint8_t *data, size_t len, uint64_t more);
+/* Bytes of a body as they came, of which `more` are still to come if that is known. Returns 0 when they can't
+ * be unpacked. */
+int nt_deliver(job *, const uint8_t *data, size_t len, uint64_t more);
 /* One line of the head of an answer with its end. An empty one gives the event. */
 void nt_header_line(job *, const char *line, size_t len);
 /* Both free the request. */
@@ -157,8 +161,6 @@ void nt_http_close(nt_net *);
 void nt_http_timing(const job *, double t[6]);
 int nt_http_version(const job *);
 void nt_http_remote(const job *, char *out, size_t cap);
-/* Sends a request on by curl after all, before the page heard anything of it. */
-void nt_begin_curl(job *);
 #pragma GCC visibility pop
 
 #endif
