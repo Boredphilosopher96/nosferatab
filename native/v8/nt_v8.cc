@@ -3957,6 +3957,8 @@ void nt_v8_rt_free(nt_v8_rt *rt) {
     iso->RemoveGCPrologueCallback(collection_begins, rt);
     iso->RemoveGCEpilogueCallback(collection_ends, rt);
   }
+  // V8's threads may still optimize a script, and read Method::fast for that until Dispose has ended them.
+  std::deque<Method> methods = std::move(rt->methods);
   delete rt;
   if (!iso) return;
   v8__Platform__NotifyIsolateShutdown(g_platform, iso);
