@@ -37,8 +37,9 @@ export function checkHosts() {
 }
 
 // All tests below the given directories, as { url, type, long, refs, fuzzy }. With `https` also those that
-// want a secure page: they get one from http://localhost, which browsers trust as much.
-export function listTests(dirs, https) {
+// want a secure page: they get one from http://localhost, which browsers trust as much. With `tls` these come
+// over HTTPS from the tests' own host, and those inside of service workers run too.
+export function listTests(dirs, https, tls) {
   const file = path.join(ROOT, 'MANIFEST.json');
   if (!fs.existsSync(file)) {
     execFileSync('./wpt', ['manifest', '--no-download', '-p', file], { cwd: ROOT, stdio: ['ignore', 'ignore', 'inherit'] });
@@ -65,12 +66,11 @@ export function listTests(dirs, https) {
     }
   };
   for (const type of ['testharness', 'reftest', 'crashtest']) visit(type, items[type] ?? {}, '');
-  // HTTP/2 needs certificates, and service workers are not planned.
-  return tests.filter((t) => !/\.(h2|serviceworker)\b/.test(t.url) && (https || !isSecure(t.url))).sort((a, b) => (a.url < b.url ? -1 : 1));
+  return tests.filter((t) => !(tls ? /\.h2\b/ : /\.(h2|serviceworker)\b/).test(t.url) && (https || tls || !isSecure(t.url))).sort((a, b) => (a.url < b.url ? -1 : 1));
 }
 
 const isSecure = (url) => /\.https\b/.test(url);
-export const originFor = (url, origin) => (isSecure(url) ? origin.replace(HOST, 'localhost') : origin);
+export const originFor = (url, { origin, secure }) => (isSecure(url) ? secure ?? origin.replace(HOST, 'localhost') : origin);
 
 // [[[url, ref, relation] or null, [[least, most] channel, [least, most] pixels]], ...]
 const readFuzzy = (list) => (list ?? []).map(([key, limits]) => ({ ref: key?.[1] ?? null, limits }));
@@ -82,7 +82,7 @@ const freePort = () => new Promise((resolve) => {
 
 export class Server {
   // On ports of its own, so that several runs can go on at once.
-  static async start() {
+  static async start(tls) {
     checkHosts();
     for (const name of ['testharnessreport.js', 'testdriver-vendor.js']) {
       const wanted = fs.readFileSync(path.join(HERE, 'inject', name)), at = path.join(ROOT, 'resources', name);
@@ -91,10 +91,11 @@ export class Server {
       fs.renameSync(`${at}.${process.pid}`, at);
     }
     const self = new Server();
-    const port = await freePort();
+    const port = await freePort(), safe = tls ? await freePort() : 'auto';
     self.origin = `http://${HOST}:${port}`;
+    if (tls) self.secure = `https://${HOST}:${safe}`;
     self.config = path.join(os.tmpdir(), `wpt-config-${process.pid}.json`);
-    fs.writeFileSync(self.config, JSON.stringify({ check_subdomains: false, ports: { http: [port, 'auto'], https: ['auto', 'auto'], ws: ['auto'], wss: ['auto'] } }));
+    fs.writeFileSync(self.config, JSON.stringify({ check_subdomains: false, ports: { http: [port, 'auto'], https: [safe, 'auto'], ws: ['auto'], wss: ['auto'] } }));
     self.child = spawn('./wpt', ['serve', '--no-h2', '--config', self.config], { cwd: ROOT, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
     let log = '';
     for (const s of [self.child.stdout, self.child.stderr]) s.on('data', (d) => { log = (log + d).slice(-4000); });

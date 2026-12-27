@@ -28,6 +28,48 @@ All of them translate to `nt.proto.Command`.
 | `nosferatab <command>` | Scripts and CI | `app` |
 | `nosferatab run steps.json` | A whole flow in one call | `app` |
 
+## Is the new deployment still right?
+
+    nosferatab compare https://app.example https://preview.app.example \
+      --state before.json --state after.json --path / --path /orders --hide .clock --out check
+
+opens each page in both deployments, waits for its data and the end of its animations, and says which elements and
+styles changed and what fails only in the new one: script errors, requests, status codes, and pages that lead
+elsewhere, such as to the sign-in. `check/` gets both pictures of every page, one that shows the change in both,
+and `report.md`. The last line of the answer is a `gh pr comment` command that puts report and pictures into a pull
+request. It exits with 0 if nothing changed, 5 if something did and 3 if a page could not be opened.
+
+The files of `--state` are what Playwright's `context.storageState({ path })` writes after a sign-in. Cookies only go
+to the sites they belong to, so two deployments mostly need one each. The report leaves out what follows a `?` in
+the two addresses, but paths, elements and texts that changed are in it.
+
+## Recordings for a pull request
+
+On a Mac the browser itself can write an MP4 file of each test, without Playwright's ffmpeg. Use this `test` in place
+of Playwright's:
+
+```js
+import { test as base } from '@playwright/test'
+
+export const test = base.extend({
+  page: async ({ page }, use, info) => {
+    const path = info.outputPath('proof.mp4')
+    const session = await page.context().newCDPSession(page)
+    await session.send('Nosferatab.startVideo', { path })
+    await use(page)
+    await session.send('Nosferatab.stopVideo')
+    await info.attach('proof', { path, contentType: 'video/mp4' })
+  },
+})
+```
+
+`gh pr comment NUMBER --body 'Orders can be sorted again' --attach test-results/…/proof.mp4` shows it in the pull
+request, and `nosferatab compare before.mp4 after.mp4` tells where two runs first differ. `path` has to be absolute, in
+the working folder or the one for temporary files. `fps` is 30 unless you name another.
+
+On Linux there is no H.264 encoder yet, only one that keeps every sample: 26 tests took 136 MB, the largest 14 MB.
+Use Playwright's `video: 'on'` there. Its WebM files took 1.5 MB for the same tests, and GitHub shows them too.
+
 ## Chrome's DevTools
 
 Start `nosferatab serve --port 9222 --allow-origin devtools://devtools`, take the `webSocketDebuggerUrl` of a
@@ -215,6 +257,31 @@ a time.
 
 A command we don't support gets an error that names it, never an empty success. Success is measured
 with a set of ordinary Playwright scripts that must pass on both browsers.
+
+### Recordings in a pull request
+
+GitHub plays both kinds of recordings in the text of a pull request: the MP4 files (H.264) of `video` and
+the WebM files (VP8) that Playwright writes with `recordVideo`. A file may have 10 MB in a repository of the
+free plan, and 100 MB in one of a paid plan. GitHub recommends H.264, which plays everywhere.
+
+```js
+const context = await browser.newContext({ recordVideo: { dir: 'videos', size: { width: 1280, height: 720 } } });
+```
+
+Without `size`, Playwright shrinks the video to fit 800x800. The file is complete once the context is closed.
+GitHub's command line uploads it, for whoever may push to the repository. In the body file, the picture's
+line must stand alone, or GitHub shows a link and no player:
+
+```sh
+printf 'The checkout after this change:\n\n![](videos/checkout.webm)\n' > body.md
+gh pr comment 123 --body-file body.md --attach videos/checkout.webm
+```
+
+In Playwright's own test runner, `video: 'retain-on-failure'` records every test and deletes the files of those
+that passed. The browser can't know beforehand which will pass, so this costs as much as `'on'`: in a suite of 27
+short tests, a fifth of the time, most of it in Playwright's video encoder. With `video: 'on-first-retry'` and
+`retries: 1` only tests that failed are recorded, while they run again. What they show is the second try, so a test
+that fails only now and then may pass in its video.
 
 ## Waiting
 

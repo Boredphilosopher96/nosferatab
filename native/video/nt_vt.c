@@ -5,13 +5,14 @@
 #include <CoreMedia/CoreMedia.h>
 #include <CoreVideo/CoreVideo.h>
 #include <VideoToolbox/VideoToolbox.h>
+#include <compression.h>
 #include <dispatch/dispatch.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
-// What changed may wait for the encoder up to this many bytes, packed. That is a hundred changes or more of a
-// usual page, or two photos of 1280x720.
+// What changed may wait for the encoder up to this many bytes, packed. That is some hundred changes of a usual
+// page, or two photos of 1280x720.
 #define MAX_HELD (3u << 20)
 // The same while the encoder starts, which takes 0.1 to 0.3 s. The page must not wait for that.
 #define MAX_HELD_AT_START (12u << 20)
@@ -202,11 +203,12 @@ static void copy_rows(uint8_t *to, size_t to_stride, const uint8_t *from, size_t
 
 // The changed strips of one picture, packed: most of a page looks like the row above, and those parts are only
 // marked. Per row of a strip there is a bit for each BLOCK bytes, set when they differ from the row above. The
-// first row of each plane in a strip differs always.
+// first row of each plane in a strip differs always. All of that goes through LZ4, which takes about a quarter
+// of what is left for the text and boxes of a page.
 #define BLOCK 16
 typedef struct {
-    // Everything after this struct.
-    size_t size;
+    // Everything after this struct, and the same before LZ4. They are equal when that gains nothing.
+    size_t size, whole;
     uint64_t at;
     uint32_t strip_rows, strips;
     // First a byte per strip that says whether it is here, then the marks of all rows, then the blocks they stand for.
@@ -324,16 +326,54 @@ static int next_done(encoder *e) {
     return pthread_cond_timedwait_relative_np(&e->done, &e->lock, &patience) == 0;
 }
 
+// Makes a patch as small as it gets. Answers the same one when that fails.
+static patch *squeeze(patch *p) {
+    patch *small = malloc(sizeof(patch) + p->whole);
+    if (!small) return p;
+    size_t size = compression_encode_buffer(small->bytes, p->whole - 1, p->bytes, p->whole, NULL, COMPRESSION_LZ4_RAW);
+    if (!size) {
+        free(small);
+        return p;
+    }
+    *small = *p;
+    small->size = size;
+    free(p);
+    patch *tight = realloc(small, sizeof(patch) + size);
+    return tight ? tight : small;
+}
+
+// The reverse. Answers NULL, and frees the patch, when there is no memory for it.
+static patch *restore(patch *p) {
+    if (p->size == p->whole) return p;
+    patch *large = malloc(sizeof(patch) + p->whole);
+    if (large) {
+        *large = *p;
+        if (compression_decode_buffer(large->bytes, p->whole, p->bytes, p->size, NULL, COMPRESSION_LZ4_RAW) != p->whole) {
+            free(large);
+            large = NULL;
+        }
+    }
+    free(p);
+    return large;
+}
+
+// Whether `size` more bytes may wait. One picture is always taken, however large it is. With the lock held.
+static int has_room(const encoder *e, size_t size) {
+    return !e->broken && (e->held == 0 || e->held + size <= (e->started ? MAX_HELD : MAX_HELD_AT_START));
+}
+
 // Compresses one picture. Runs on the queue.
 static void encode(encoder *e, patch *p) {
     pthread_mutex_lock(&e->lock);
     while (!e->broken && e->inside >= MAX_INSIDE && next_done(e)) {}
     int broken = e->broken;
     pthread_mutex_unlock(&e->lock);
-    CVPixelBufferRef picture = broken ? NULL : assemble(e, p);
+    size_t size = p->size;
     CMTime at = CMTimeMake((int64_t)p->at, TICKS);
+    p = restore(p);
+    CVPixelBufferRef picture = broken || !p ? NULL : assemble(e, p);
     pthread_mutex_lock(&e->lock);
-    e->held -= p->size;
+    e->held -= size;
     if (picture) e->inside++;
     pthread_mutex_unlock(&e->lock);
     free(p);
@@ -345,6 +385,11 @@ int32_t nt_vt_submit(uint64_t h, const uint8_t *planes, size_t len, const uint8_
     encoder *e = of(h);
     size_t w = e->width;
     if (len != w * e->height * 3 / 2 || strip_rows == 0 || (strip_rows & 1) || strips != (e->height + strip_rows - 1) / strip_rows) return 0;
+    pthread_mutex_lock(&e->lock);
+    int room = has_room(e, 1);
+    pthread_mutex_unlock(&e->lock);
+    // Then packing would be for nothing.
+    if (!room) return 0;
     size_t line = marks_of(w), rows = 0;
     for (uint32_t k = 0; k < strips; k++) if (changed[k]) rows += rows_of(e, strip_rows, k) * 3 / 2;
     uint8_t *marks = calloc(rows ? rows : 1, line);
@@ -358,21 +403,12 @@ int32_t nt_vt_submit(uint64_t h, const uint8_t *planes, size_t len, const uint8_
         size += mark_plane(from, w, n, m) + mark_plane(from + w * n, w, n / 2, m + line * n);
         m += line * (n * 3 / 2);
     }
-    pthread_mutex_lock(&e->lock);
-    // One is always taken, however large it is.
-    int full = e->broken || (e->held > 0 && e->held + size > (e->started ? MAX_HELD : MAX_HELD_AT_START));
-    if (!full) {
-        e->waiting++;
-        e->held += size;
-    }
-    pthread_mutex_unlock(&e->lock);
-    patch *p = full ? NULL : malloc(sizeof(patch) + size);
+    patch *p = malloc(sizeof(patch) + size);
     if (!p) {
         free(marks);
-        if (!full) settle(e, NULL, 1, 0);
         return 0;
     }
-    *p = (patch){ .size = size, .at = at, .strip_rows = strip_rows, .strips = (uint32_t)strips };
+    *p = (patch){ .size = size, .whole = size, .at = at, .strip_rows = strip_rows, .strips = (uint32_t)strips };
     memcpy(p->bytes + strips, marks, rows * line);
     free(marks);
     m = p->bytes + strips;
@@ -386,7 +422,19 @@ int32_t nt_vt_submit(uint64_t h, const uint8_t *planes, size_t len, const uint8_
         to = pack_plane(from + w * n, w, n / 2, m + line * n, to);
         m += line * (n * 3 / 2);
     }
-    dispatch_async(e->queue, ^{ encode(e, p); });
+    patch *small = squeeze(p);
+    pthread_mutex_lock(&e->lock);
+    room = has_room(e, small->size);
+    if (room) {
+        e->waiting++;
+        e->held += small->size;
+    }
+    pthread_mutex_unlock(&e->lock);
+    if (!room) {
+        free(small);
+        return 0;
+    }
+    dispatch_async(e->queue, ^{ encode(e, small); });
     return 1;
 }
 
