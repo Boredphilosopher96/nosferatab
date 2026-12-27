@@ -138,6 +138,13 @@ static void drop(Block *b) {
   blocks[hole] = (Block){0};
 }
 
+static Block forget(int i) {
+  Block b = kept[i];
+  kept[i] = (Block){0};
+  kept_bytes -= b.used;
+  hot_bytes -= b.ours;
+  return b;
+}
 static void unmap(Block b) { munmap((void *)b.at, b.room); }
 /* The kept block that suits best: one with about as many pages at hand, or else, where that is possible, the one
  * with the fewest lent pages that are enough, or with the most. A small block must not hold a large one's pages. */
@@ -176,24 +183,22 @@ static void *take(size_t size, int clean) {
   if (size > SIZE_MAX / 2) return NULL;
   size = whole(size);
   Block b = {0};
-  if (!clean) {
-    pthread_mutex_lock(&lock);
-    int i = choose(size);
-    if (i >= 0) {
-      b = kept[i];
-      kept[i] = (Block){0};
-      kept_bytes -= b.used;
-      hot_bytes -= b.ours;
-    }
-    pthread_mutex_unlock(&lock);
-  }
+  pthread_mutex_lock(&lock);
+  int i = choose(size);
+  /* To clear pages that are at hand takes a fifth of the time that new ones do. */
+  if (i >= 0 && (!clean || kept[i].ours)) b = forget(i);
+  pthread_mutex_unlock(&lock);
+  size_t stale = b.used < size ? b.used : size;
   if (!b.at) {
     size_t room = size <= kMostRoom / kRoom ? size * kRoom : size;
     void *p = mmap(NULL, room, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
     if (p == MAP_FAILED && room > size) p = mmap(NULL, room = size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
     if (p == MAP_FAILED) return NULL;
     b = (Block){(uintptr_t)p, size, size, size, room, 0};
-  } else fit(&b, size);
+  } else {
+    fit(&b, size);
+    if (clean) memset((void *)b.at, 0, stale);
+  }
   pthread_mutex_lock(&lock);
   int ok = put(b);
   pthread_mutex_unlock(&lock);
@@ -205,13 +210,6 @@ static int oldest(int hot) {
   int found = -1;
   for (int i = 0; i < kKept; i++) if (kept[i].at && (!hot || kept[i].ours) && (found < 0 || kept[i].freed < kept[found].freed)) found = i;
   return found;
-}
-static Block forget(int i) {
-  Block b = kept[i];
-  kept[i] = (Block){0};
-  kept_bytes -= b.used;
-  hot_bytes -= b.ours;
-  return b;
 }
 /* Whether `p` was one of ours, which is freed then. */
 static int give(void *p) {

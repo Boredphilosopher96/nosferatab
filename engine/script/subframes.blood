@@ -369,6 +369,7 @@ priv fn subframe_changed(h: Host, node: nt.base.NodeRef) needs { Js, nt.text.Sha
             .Go => { let _ = ask_to_leave(inner) }
         }
     } }
+    if url.scheme == "javascript" && !may_send_script_to(h, node, url) { to.url = "javascript:" }
     go_subframe(h, node, to, true)
 }
 
@@ -417,9 +418,9 @@ priv fn send_subframe(h: Host, node: nt.base.NodeRef, move to: Stop, placing: Pl
     if url.scheme == "javascript" {
         // Whatever is there or on its way stays.
         if host_in(h, node).is_none() { read_sandbox(h, node) }
-        return queue_script_url(h, .Some(node), url)
+        return queue_script_url(h, h, .Some(node), url)
     }
-    let (from, policy, markup, body) = (to.from.clone(), to.policy, to.markup.clone(), to.body.clone())
+    let (from, policy, markup, body, guards) = (to.from.clone(), to.policy, to.markup.clone(), to.body.clone(), to.guards.clone())
     stop_arriving(h, node)
     // A script that was to run there comes too late now.
     let _ = h.realm({ mut r => r.keep_jobs({ j => !(j is .Web { job: .ScriptUrl { node: .Some(n), .. } } && n == node) }) })
@@ -433,6 +434,7 @@ priv fn send_subframe(h: Host, node: nt.base.NodeRef, move to: Stop, placing: Pl
         f.lazy = .None
     })
     let is_barred = markup.is_none() && url.scheme != "about" && h.page.with({ mut p => p.has_rules() && p.bars_url(nt.net.Wanted { directive: "frame-src", url: url.clone() }) }) == .Some(true)
+    tell_barred(h)
     if is_barred { return empty_subframe(h, node) }
     if markup is .Some(text) {
         let _ = with_subframe(h, node) { mut f =>
@@ -469,6 +471,8 @@ priv fn send_subframe(h: Host, node: nt.base.NodeRef, move to: Stop, placing: Pl
         ask.stream = true
         ask.outer = outer.clone()
         ask.within = within.clone()
+        ask.guards = guards.clone()
+        if p.has_rules() { ask.guards.push(nt.net.PolicyGuard { owner: p.net_owner, directive: "frame-src" }) }
         if body is .Some(f) { ask.send_form(f.mime, f.bytes.view_of(), f.files) }
         if reloads { ask.cache = .NoCache }
         // As in Chromium, `performance` tells a page of the documents that its elements ask for, but not where
@@ -493,17 +497,15 @@ priv fn open_blank(h: Host, node: nt.base.NodeRef, url: nt.net.Url) needs { Js, 
     // For Blink it is a stranger, who hears of no more than the origin.
     let asker = page_url(h)
     if asker.is_http() { page.referrer = "${origin_of(asker)}/" }
-    let Heir { home, base, key, .. } = inherited(h)
+    let Heir { home, base, key } = inherited(h)
     let heir: Option<Heir> = .None
-    let rules: Option<Vec<nt.net.Policy>> = .None
     let _ = with_subframe(h, node, { mut f => if f.coming is .Some((s, _)) { heir = s.heir.clone() } })
     if heir is .Some(x) {
         home = x.home.clone()
         base = x.base.clone()
         key = x.key
-        rules = .Some(x.rules.clone())
     }
-    open_subframe(h, node, move page, Start { url: url.clone(), bytes: [], charset: "utf-8", home: .Some(home), base: .Some(base), giver: key, rules })
+    open_subframe(h, node, move page, Start { url: url.clone(), bytes: [], charset: "utf-8", home: .Some(home), base: .Some(base), giver: key })
 }
 
 /// An empty document takes the place of what was there, at once.
@@ -604,7 +606,7 @@ fn close_subframes(h: Host) needs { Js } {
 // Running them
 
 /// What a frame's new document starts from.
-priv struct Start { url: nt.net.Url, bytes: Vec<u8>, charset: str, home: Option<nt.net.Url>, base: Option<nt.net.Url>, giver: u32 = 0, by_script: bool = false, rules: Option<Vec<nt.net.Policy>> = .None }
+priv struct Start { url: nt.net.Url, bytes: Vec<u8>, charset: str, home: Option<nt.net.Url>, base: Option<nt.net.Url>, giver: u32 = 0, by_script: bool = false }
 
 /// Runs one task of a frame, or puts the document in it that has arrived.
 priv fn turn_subframe(h: Host, node: nt.base.NodeRef) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper } {
@@ -675,7 +677,7 @@ priv fn arrive_subframe(h: Host, node: nt.base.NodeRef) -> bool needs { Js, std.
         let .Some(page) = make_page(h, node, h.with_web({ mut w => w.workers.hosts.reserve() }) ?? 0) else { return false }
         page.policy = h.page.with({ mut p => p.policy }) ?? page.policy
         page.referrer = nt.net.Url { credentials: "", ..page_url(h) }.without_fragment()
-        let Heir { home, base, key, .. } = inherited(h)
+        let Heir { home, base, key } = inherited(h)
         let url = nt.net.Url.parse("about:srcdoc", .None) ?? nt.net.Url.blank()
         open_subframe(h, node, move page, Start { url, bytes: std.bytes.of_str(text), charset: "utf-8", home: .Some(home), base: .Some(base), giver: key })
         return true
@@ -727,7 +729,7 @@ priv fn arrive_subframe(h: Host, node: nt.base.NodeRef) -> bool needs { Js, std.
             if detail == nt.net.HIDDEN_LOGIN {
                 // A frame that Chromium never asks for stays blank.
                 note(h, "net.login-in-address", no_node())
-                let Heir { home, base, key, .. } = inherited(h)
+                let Heir { home, base, key } = inherited(h)
                 open_subframe(h, node, move page, Start { url: nt.net.Url.blank(), bytes: [], charset: "utf-8", home: .Some(home), base: .Some(base), giver: key })
                 return true
             }
@@ -834,7 +836,7 @@ priv fn partition_of(h: Host, own: nt.net.Url) -> str {
 priv fn joins_sites(h: Host) -> bool { h.page.with({ mut p => p.storage().with({ mut s => s.joins_sites }) ?? false }) ?? false }
 
 priv fn open_subframe(h: Host, node: nt.base.NodeRef, move page: nt.page.Page, move start: Start) needs { Js, nt.text.Shaper, std.sys.Clock } {
-    let Start { url, bytes, charset, home, base, giver, by_script, rules } = move start
+    let Start { url, bytes, charset, home, base, giver, by_script } = move start
     let clock = std.sys.Clock.now()
     let since = h.realm({ mut r => r.time.read(clock) }) ?? 0
     let hosts = h.with_web({ mut w => w.workers.hosts }) ?? Hosts { raw: 0 }
@@ -855,8 +857,16 @@ priv fn open_subframe(h: Host, node: nt.base.NodeRef, move page: nt.page.Page, m
     let _ = h.page.with({ mut p => p.network().with({ mut s => s.enclose(owner, outside, is_one) }) })
     if !joins_sites(h) { page.partition = partition_of(h, if page.home is .Some(u) { u.clone() } else { url.clone() }) }
     let is_inner = !url.is_http() && url.scheme != "file"
-    if rules is .Some(all) { page.put_rules(all) }
-    else if is_inner { let _ = h.page.with({ mut p => page.inherit_rules(p) }) }
+    // A document that no server sends has the policies of whoever asked for it, and `srcdoc` those of this page.
+    let asked: Option<Vec<nt.net.Policy>> = .None
+    let policy = h.page.with({ mut p => p.policy }) ?? page.policy
+    let is_markup = url.path == "srcdoc"
+    if is_inner && !by_script { let _ = with_subframe(h, node, { mut f => if f.coming is .Some((s, _)) && s.markup.is_none() {
+            asked = .Some(s.rules.clone())
+            if s.heir.is_some() { policy = s.policy }
+        } }) }
+    if is_inner && !by_script && !is_markup { page.policy = policy }
+    if is_inner && !by_script { page.put_rules(asked ?? h.page.with({ mut p => p.own_rules() }) ?? []) }
     let (around_it, is_isolated, from) = h.page.with({ mut p => (p.embedding, p.is_isolated, origin_of(p.asker())) }) ?? (nt.net.Embedding.Anything, false, "")
     page.set_embedding(if is_inner { around_it } else { page.embedding }, is_isolated && origin_of(if is_inner { page.asker() } else { url }) == from)
     page.frame = topmost(h).with_web() { mut w =>
@@ -999,7 +1009,7 @@ pub fn subframe_host(h: Host, node: nt.base.NodeRef) -> Option<Host> needs { Js,
     let .Some(page) = make_page(h, node, h.with_web({ mut w => w.workers.hosts.reserve() }) ?? 0) else { return .None }
     // The empty document that a frame begins with was made by this one.
     page.referrer = h.page.with({ mut p => if p.url.is_http() { p.url.without_fragment() } else { "" } }) ?? ""
-    let Heir { home, base, key, .. } = inherited(h)
+    let Heir { home, base, key } = inherited(h)
     // Another one can be on its way, whose place in the history is not for this.
     let coming: Option<(Stop, Placing)> = .None
     if first.is_some() { let _ = take_arriving(h, node) } else {

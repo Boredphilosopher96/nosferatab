@@ -40,9 +40,13 @@ priv struct Birth {
     partition: str = ""
     /// The policies of the page, unless the script brings its own.
     rules: Vec<nt.net.Policy> = []
+    /// All that it has, which hold for the modules that the worker begins with.
+    maker_rules: Vec<nt.net.Policy> = []
     /// Of its creator, see [[nt.page.Page.embedding]].
     embedding: nt.net.Embedding = .Anything
     is_isolated: bool = false
+    /// Of its creator, for the request for the script. The worker's own comes with that.
+    policy: nt.net.ReferrerPolicy
 }
 
 /// A `Worker` object, on the side of its creator.
@@ -119,7 +123,7 @@ pub struct Duty {
 }
 
 priv fn worker_members() -> Vec<Member> {
-    let t: Vec<Member> = [row("", .Constructor, NEW_WORKER, "S|o")]
+    let t: Vec<Member> = [row("", .Constructor, NEW_WORKER, "m|o")]
     m(mut t, "postMessage", "o|o", POST_TO_WORKER)
     m(mut t, "terminate", "", TERMINATE)
     handler_pair(mut t, "message")
@@ -319,6 +323,7 @@ priv fn new_worker(c: Call, args: [Arg], text: view str) needs { Js } {
     let store = c.host.page.with({ mut p => p.storage() }) ?? nt.store.StoreRef.none()
     let partition = c.host.page.with({ mut p => p.partition.clone() }) ?? ""
     let is_barred = is_kept_out(c.host, url)
+    let maker_rules = c.host.page.with({ mut p => p.own_rules() }) ?? []
     let rules = Option.Some(c.host.page.with({ mut p => p.policies_for(url) }) ?? [])
     let (embedding, is_isolated) = c.host.page.with({ mut p => (p.embedding, p.is_isolated && url.scheme != "data") }) ?? (nt.net.Embedding.Anything, false)
     let slot = Option.Some(url)
@@ -326,9 +331,10 @@ priv fn new_worker(c: Call, args: [Arg], text: view str) needs { Js } {
     // Blink fetches a module from the worker, whose origin is not that of who made the blob if that is `null`.
     let is_refused = kind == "module" && from == "null" && blob.is_some() || is_barred
     let maker = Option.Some(own)
+    let policy = c.host.page.with({ mut p => p.policy }) ?? .StrictOriginWhenCrossOrigin
     let id = c.host.with_web() { mut w =>
         let top = match w.duty { .Some(d) => d.top, .None => w.inbox }
-        let birth = Birth { url: std.mem.replace(mut slot, .None) ?? nt.net.Url.blank(), name: name.clone(), is_module: kind == "module", credentials, store, home: w.workers.hosts.caller(), maker: std.mem.replace(mut maker, .None) ?? nt.net.Url.blank(), end: theirs, creator: w.inbox, is_secure: is_safe, blob: std.mem.replace(mut blob, .None), is_refused, top, partition: partition.clone(), rules: std.mem.replace(mut rules, .None) ?? [], embedding, is_isolated }
+        let birth = Birth { url: std.mem.replace(mut slot, .None) ?? nt.net.Url.blank(), name: name.clone(), is_module: kind == "module", credentials, store, home: w.workers.hosts.caller(), maker: std.mem.replace(mut maker, .None) ?? nt.net.Url.blank(), end: theirs, creator: w.inbox, is_secure: is_safe, blob: std.mem.replace(mut blob, .None), is_refused, top, partition: partition.clone(), rules: std.mem.replace(mut rules, .None) ?? [], maker_rules: maker_rules.clone(), embedding, is_isolated, policy }
         let made = WorkerRow { is_live: true, end: .Some(ours), held: Value { raw: 0 }, birth: .Some(birth), host: .None, remote: .None, owner: 0, since: 0 }
         if (try w.workers.free.pop()).ok() is .Some(id) {
             w.workers.rows[id.to_u64()] = move made
@@ -510,7 +516,7 @@ priv fn start_worker(h: Host, id: u32, move birth: Birth) -> Started needs { Js,
 /// Opens a worker on a page that belongs to a browser context already. `from` is the number of the page or
 /// worker that made it.
 fn open_worker_host(move page: nt.page.Page, hosts: Hosts, group: u32, id: u32, move birth: Birth, ears: Ears, fleet: FleetRef, from: u32) -> Host needs { Js, std.sys.Clock } {
-    let Birth { url, name, is_module, credentials, store, home, maker, end, creator, top, is_shared, is_secure, blob, is_refused, partition, rules, embedding, is_isolated } = move birth
+    let Birth { url, name, is_module, credentials, store, home, maker, end, creator, top, is_shared, is_secure, blob, is_refused, partition, rules, maker_rules, embedding, is_isolated, policy } = move birth
     let (net, owner) = (page.network(), page.net_owner)
     if blob is .Some(b) {
         let slot = Option.Some(nt.net.Blob { owner, is_private: true, ..b })
@@ -520,7 +526,9 @@ fn open_worker_host(move page: nt.page.Page, hosts: Hosts, group: u32, id: u32, 
     let href = url.href()
     page.url = move url
     page.made_by = move maker
+    page.policy = policy
     page.put_rules(rules)
+    if is_module { let _ = net.with({ mut s => s.set_maker_policies(owner, maker_rules) }) }
     page.set_embedding(embedding, is_isolated)
     let request = nt.net.RequestId { raw: 0 }
     page.partition = move partition
@@ -528,7 +536,8 @@ fn open_worker_host(move page: nt.page.Page, hosts: Hosts, group: u32, id: u32, 
     let tab = store.with({ mut s => s.enter_worker(origin, home.raw, hosts.caller().raw) }) ?? 0
     page.keep_in(store, tab)
     let none = page.doc.handle(nt.dom.ROOT)
-    if !is_module {
+    // Not even the server may hear of one that a policy forbids.
+    if !is_module && !is_refused {
         request = page.request_worker()
         // It is a resource of the page, or of the worker, that made this one. A shared one is nobody's.
         if !is_shared { let _ = page.network().with({ mut s => s.log_for(request, from, .Other) }) }
@@ -683,19 +692,24 @@ priv fn worker_loaded(h: Host, id: nt.net.RequestId, answer: Option<ScriptAnswer
     if is_it != .Some(true) { return false }
     let refused = false
     if answer is .Some(a) && a.head is .Some(head) && nt.net.Url.parse(head.url, .None) is .Some(u) {
-        refused = !live_at(h, u)
-        let _ = h.page.with() { mut p =>
-            p.read_rules(head.headers, u)
-            if u.is_http() {
-                // One that asks for less than its creator does not run.
-                let own = nt.net.read_embedding(head.headers, u)
-                if own == .Anything && p.embedding != .Anything { refused = true }
-                p.set_embedding(own, p.is_isolated)
-            }
-        }
+        refused = !live_at(h, u) || !follow_head(h, head.headers, u)
     }
     set_phase(h, .Loaded { text: if !refused && answer is .Some(a) { .Some(script_text(a.bytes)) } else { .None } })
     true
+}
+
+/// Puts in force what came with the worker's script. False for one that asks for less than its creator, which does
+/// not run.
+priv fn follow_head(h: Host, headers: [nt.net.Header], from: nt.net.Url) -> bool {
+    h.page.with() { mut p =>
+        p.read_rules(headers, from)
+        if !from.is_http() { return true }
+        p.policy = nt.net.header_policy(headers) ?? .StrictOriginWhenCrossOrigin
+        let own = nt.net.read_embedding(headers, from)
+        if own == .Anything && p.embedding != .Anything { return false }
+        p.set_embedding(own, p.is_isolated)
+        true
+    } ?? false
 }
 
 /// A worker lives where its script came from, after redirects. Answers false when they lead to another
@@ -716,6 +730,7 @@ priv fn advance_worker(h: Host) -> bool needs { Js } {
     } ?? .None
     let .Some(phase) = move slot else { return false }
     let before = h.realm({ mut r => r.reports })
+    settle_rules(h)
     let ran = match move phase {
         .Loaded { text } => {
             if text is .Some(source) {
@@ -907,11 +922,11 @@ priv const WORKER_SETUP: str = r#"((poster, closer, importer, name, gone, inside
     if (!arguments.length) throw new Type(`Failed to execute ${what}: 1 argument required, but only 0 present.`);
     named(what, () => poster(message, options));
   }, close() { closer(); }, importScripts() {
-    const urls = [...arguments].map(String);
+    const given = [...arguments], urls = given.map(String);
     named("'importScripts' on 'WorkerGlobalScope'", () => {
       // Modules may not even call it.
       if (!urls.length) importer();
-      for (let i = 0; i < urls.length; i++) for (let id = 0; id = importer(urls[i], id););
+      for (let i = 0; i < urls.length; i++) for (let id = 0; id = importer(urls[i], id, given[i]););
     });
   } };
   put(globalThis, 'postMessage', fresh.postMessage);
