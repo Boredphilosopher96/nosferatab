@@ -309,6 +309,13 @@ begin by compiling the same scripts again. Two settings keep what was compiled, 
 runs: `NODE_COMPILE_CACHE=FOLDER` for Playwright's own scripts, 0.2 s of a run of 7 s, and `nosferatab compile` for
 the app's, a quarter of the processor time of a new browser's first page (see [Compiled scripts](compiled-scripts.md)).
 
+### Tests that read the server's request log
+
+A page that opens again in a new context gets the scripts, style sheets and fonts of its last visit together with its
+document. The page, Playwright's events, HAR files and traces show each request when the page makes it. The server sees it
+sooner, and after a new build it can see one request for each old file. Tests that count requests at the server can turn
+that off with `launchOptions: { args: ['--no-early-requests'] }`. API calls are never sent before the page makes them.
+
 ### Faster edits with Vite on a Mac
 
 Vite's file watcher waits 100 ms on macOS before it tells the page that a file changed, in any browser. Without

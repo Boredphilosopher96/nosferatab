@@ -10,7 +10,10 @@
 namespace nt.net
 
 /// One document's files, by the address without query and fragment.
-priv struct Habit { place: str, files: Vec<Ask> }
+priv struct Habit { place: str, files: Vec<Known> }
+
+/// `is_shared` if its connection could carry other requests at the same time, as HTTP/2 does.
+priv struct Known { ask: Ask, is_shared: bool }
 
 /// What the contexts of a browser know of documents that they opened. Not for one that holds a person's profile.
 pub struct Habits {
@@ -26,6 +29,11 @@ priv const MAX_FILES: u64 = 256
 priv const VISIT_MS: f64 = 2000.0
 /// Bytes that may lie here for a page that hasn't asked.
 priv const MAX_WAITING: u64 = 16 << 20
+/// Requests under way to a server after which no early one starts. With HTTP/1.1 each takes one of six connections, and
+/// what the page itself asks for must find a free one: its data mostly matters more than one more file.
+priv const MOST_ALONE: u64 = 4
+/// Servers often take 100.
+priv const MOST_SHARED: u64 = 32
 
 /// What a request has that was sent before anybody asked.
 priv struct Early {
@@ -33,6 +41,8 @@ priv struct Early {
     on: bool
     /// It comes from [[Habits.guess]].
     is_guess: bool
+    /// See [[Known]].
+    is_shared: bool
     /// The request of the page that takes what comes.
     joined: Option<RequestId>
     /// What came before that.
@@ -50,25 +60,25 @@ priv struct Visit { owner: u32, place: str, at: f64 }
 pub fn Habits.new() -> Habits { Habits { rows: [], strays: [] } }
 
 /// Hands over the files of a place, which forgets them. Those that the page uses again come back.
-priv fn Habits.take(mut h: Habits, place: view str) -> Vec<Ask> {
+priv fn Habits.take(mut h: Habits, place: view str) -> Vec<Known> {
     let .Some(i) = h.rows.find_index({ r => r.place == place }) else { return [] }
-    let out: Vec<Ask> = std.mem.take(mut h.rows[i].files)
+    let out: Vec<Known> = std.mem.take(mut h.rows[i].files)
     let _ = h.rows.try_remove(i)
     out
 }
 
 /// The files of a place that was never opened: those that every other place of the server uses, if there are two or more.
 /// Pages of one app have their main script and style sheet in common.
-priv fn Habits.guess(h: Habits, url: Url) -> Vec<Ask> {
+priv fn Habits.guess(h: Habits, url: Url) -> Vec<Known> {
     let origin = "${url.origin()}/"
     let near: Vec<u64> = [i for i in 0..h.rows.len() if h.rows[i].place.starts_with(origin)]
     if near.len() < 2 { return [] }
-    [f.clone() for f in h.rows[near[0]].files if near.all({ i => h.rows[i].files.any({ x => x.url == f.url && x.mode == f.mode }) }) && !h.strays.contains(f.url.href())]
+    [f.clone() for f in h.rows[near[0]].files if near.all({ i => h.rows[i].files.any({ x => x.ask.url == f.ask.url && x.ask.mode == f.ask.mode }) }) && !h.strays.contains(f.ask.url.href())]
 }
 
 priv fn Habits.stray(mut h: Habits, url: Url) { if h.strays.len() < MAX_FILES { h.strays.push(url.href()) } }
 
-priv fn Habits.add(mut h: Habits, place: view str, move file: Ask) {
+priv fn Habits.add(mut h: Habits, place: view str, move file: Known) {
     let i = h.rows.find_index({ r => r.place == place }) ?? h.rows.len()
     if i == h.rows.len() {
         if i >= MAX_PLACES {
@@ -77,7 +87,7 @@ priv fn Habits.add(mut h: Habits, place: view str, move file: Ask) {
         }
         h.rows.push(Habit { place: place.to_owned(), files: [] })
     }
-    if h.rows[i].files.len() >= MAX_FILES || h.rows[i].files.any({ f => f.url == file.url && f.mode == file.mode }) { return }
+    if h.rows[i].files.len() >= MAX_FILES || h.rows[i].files.any({ f => f.ask.url == file.ask.url && f.ask.mode == file.ask.mode }) { return }
     h.rows[i].files.push(move file)
 }
 
@@ -126,12 +136,28 @@ priv fn ask_ahead(mut s: Session, i: u64) {
     if is_guess { files = s.habits.with({ mut h => h.guess(url) }) ?? [] }
     if files.is_empty() || !may_ask_ahead(s, i) { return }
     for f in move files {
-        let id = s.start_for(Ask { owner, from: url.clone(), ..f }, owner)
+        let id = s.start_for(Ask { owner, from: url.clone(), ..f.ask }, owner)
         let .Some(n) = s.find(id) else { continue }
         s.loads[n].early.on = true
         s.loads[n].early.is_guess = is_guess
+        s.loads[n].early.is_shared = f.is_shared
         s.loads[n].passed = true
     }
+}
+
+/// Whether load `l` is an early one that would take a connection from the page. It goes out once others have ended.
+fn Session.waits_for_room(s: Session, l: Load) -> bool {
+    if !l.early.on || l.state != .New { return false }
+    let left = if l.early.is_shared { MOST_SHARED } else { MOST_ALONE }
+    for x in s.loads {
+        // What takes the answer of an early request has none of its own.
+        let is_open = if x.early.on { x.state == .Sent && !x.early.is_whole } else { x.state != .Done && !s.loads.any({ e => e.early.on && e.early.joined == .Some(x.id) }) }
+        if is_open && same_origin(x.url, l.url) {
+            left -= 1
+            if left == 0 { return true }
+        }
+    }
+    false
 }
 
 /// Not when a driver or a service worker wants to see requests before the server does, or a driver changed how they go.
@@ -149,8 +175,8 @@ priv fn learn(mut s: Session, i: u64) {
     let owner = s.loads[i].ask.owner
     let .Some(v) = s.visits.find({ v => v.owner == owner && s.now - v.at < VISIT_MS }) else { return }
     let place = v.place.clone()
-    let slot = Option.Some(Ask { by: .None, nonce: "", ..s.loads[i].ask.clone() })
-    let _ = s.habits.with({ mut h => if std.mem.replace(mut slot, .None) is .Some(ask) { h.add(place, move ask) } })
+    let slot = Option.Some(Known { ask: Ask { by: .None, nonce: "", ..s.loads[i].ask.clone() }, is_shared: h.http >= 20 })
+    let _ = s.habits.with({ mut x => if std.mem.replace(mut slot, .None) is .Some(file) { x.add(place, move file) } })
 }
 
 /// Whether the server says that an answer stays the same for a while, whoever asks. What a document's answer changes,
@@ -174,7 +200,12 @@ priv fn join_early(mut s: Session, i: u64) -> bool needs { Fetcher } {
         let l = s.loads[n]
         if l.early.on && l.early.joined.is_none() && l.state == .Sent && l.ask.owner == owner && l.url == s.loads[i].url && l.ask.method == s.loads[i].ask.method && is_alike(l.sent, s.loads[i].sent) { at = .Some(n) }
     }
-    let .Some(n) = at else { return false }
+    let .Some(n) = at else {
+        // The page's own request goes out now, so the early one needn't wait for its turn.
+        let same = s.loads.find_index({ l => l.early.on && l.state == .New && l.ask.owner == owner && l.url == s.loads[i].url })
+        if same is .Some(n) { s.loads[n].state = .Done }
+        return false
+    }
     let id = s.loads[i].id
     s.loads[n].early.joined = .Some(id)
     s.loads[n].early.lead = s.now - s.loads[n].past.went
@@ -241,10 +272,11 @@ priv fn take_early(mut s: Session, n: u64, move e: Event) needs { Fetcher } {
 fn Session.end_early(mut s: Session, n: u64) {
     if s.loads[n].state == .Done { return }
     let joined = s.loads[n].early.joined
-    if s.loads[n].state == .Sent { s.doomed.push(s.loads[n].id) }
+    let was_sent = s.loads[n].state == .Sent
+    if was_sent { s.doomed.push(s.loads[n].id) }
     s.loads[n].state = .Done
     s.loads[n].early.events.clear()
-    if joined.is_none() && s.loads[n].early.is_guess {
+    if was_sent && joined.is_none() && s.loads[n].early.is_guess {
         let url = s.loads[n].url.clone()
         let _ = s.habits.with({ mut h => h.stray(url) })
     }
