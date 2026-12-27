@@ -1707,7 +1707,7 @@ void side_set(const v8::FunctionCallbackInfo<Value> &info) {
   r[(static_cast<nt_v8_rt *>(iso->GetData(0))->methods[info.Data().As<v8::Uint32>()->Value()].op - NT_V8_RECT_X) & 3] = v;
   put_sides(iso, info.This(), r);
 }
-// Sizes and positions of a node, see NT_V8_SHORT.
+// Sizes, positions and texts of a node, see NT_V8_SHORT.
 void size_got(const v8::FunctionCallbackInfo<Value> &info) {
   v8::Isolate *iso = info.GetIsolate();
   auto *rt = static_cast<nt_v8_rt *>(iso->GetData(0));
@@ -1836,6 +1836,11 @@ bool tree_answer(const v8::FunctionCallbackInfo<Value> &info, uint32_t op) {
       info.GetReturnValue().Set(at == n);
       return true;
     }
+    case NT_V8_GET_ROOT_NODE: {
+      if (info.Length() && !info[0]->IsNullOrUndefined()) return false;
+      while (n->parent) n = &t.nodes[n->parent];
+      return answer_node(*t.owner, uint32_t(n - t.nodes), info);
+    }
     case NT_V8_SHADOW_ROOT: {
       if (n->kind != kElementKind) return false;
       uint32_t root = t.elements[n->data].shadow;
@@ -1873,6 +1878,10 @@ bool tree_answer(const v8::FunctionCallbackInfo<Value> &info, uint32_t op) {
 template <uint32_t Op>
 void tree_called(const v8::FunctionCallbackInfo<Value> &info) {
   if (!tree_answer(info, Op)) member_called(info);
+}
+// Texts lie apart from the tree, so the host has to say them, but the short way.
+void value_got(const v8::FunctionCallbackInfo<Value> &info) {
+  if (!tree_answer(info, NT_V8_NODE_VALUE)) size_got(info);
 }
 // `onclick = f` and the like. Frameworks set the same function again on every render, which changes
 // nothing: a node keeps its handler for as long as it is set.
@@ -1919,8 +1928,10 @@ v8::FunctionCallback callback_of(const Method &m) {
   if (m.op == NT_V8_COMPUTED_STYLE && m.kind == NT_V8_METHOD) return computed_got;
   if (m.op == NT_V8_CHECK_VISIBILITY && m.kind == NT_V8_METHOD) return visible_asked;
   if (m.op == NT_V8_CONTAINS && m.kind == NT_V8_METHOD) return tree_called<NT_V8_CONTAINS>;
+  if (m.op == NT_V8_GET_ROOT_NODE && m.kind == NT_V8_METHOD) return tree_called<NT_V8_GET_ROOT_NODE>;
   if (m.kind == NT_V8_GETTER) switch (m.op) {
-    case NT_V8_NODE_VALUE: return tree_called<NT_V8_NODE_VALUE>;
+    case NT_V8_NODE_VALUE: return value_got;
+    case NT_V8_TEXT_CONTENT: return size_got;
     case NT_V8_SHADOW_ROOT: return tree_called<NT_V8_SHADOW_ROOT>;
     case NT_V8_HEAD: return tree_called<NT_V8_HEAD>;
     case NT_V8_ASSIGNED_SLOT: return tree_called<NT_V8_ASSIGNED_SLOT>;
@@ -3557,7 +3568,7 @@ const intptr_t *references() {
     add(replace_called), add(frame_set), add(frame_query), add(frame_delete), add(frame_list), add(frame_define);
     add(window_name_set), add(window_name_delete), add(window_name_define), add(window_name_describe);
     add(window_number_get), add(window_number_set), add(window_number_delete), add(window_number_define), add(window_number_describe);
-    add(style_got), add(classes_got), add(style_called), add(style_asked), add(computed_got), add(class_asked), add(tree_called<NT_V8_NODE_VALUE>), add(tree_called<NT_V8_CONTAINS>), add(tree_called<NT_V8_SHADOW_ROOT>), add(tree_called<NT_V8_HEAD>), add(tree_called<NT_V8_ASSIGNED_SLOT>), add(tree_called<NT_V8_ACTIVE_ELEMENT>), add(visible_asked), add(tree_called<NT_V8_DEFAULT_VIEW>),
+    add(style_got), add(classes_got), add(style_called), add(style_asked), add(computed_got), add(class_asked), add(value_got), add(tree_called<NT_V8_GET_ROOT_NODE>), add(tree_called<NT_V8_CONTAINS>), add(tree_called<NT_V8_SHADOW_ROOT>), add(tree_called<NT_V8_HEAD>), add(tree_called<NT_V8_ASSIGNED_SLOT>), add(tree_called<NT_V8_ACTIVE_ELEMENT>), add(visible_asked), add(tree_called<NT_V8_DEFAULT_VIEW>),
         add(size_got), add(side_got), add(side_set), add(may_reach), add(foreign_list), add(foreign_frames);
     add(foreign_get<Local<v8::Name>>), add(foreign_set<Local<v8::Name>>), add(foreign_query<Local<v8::Name>>), add(foreign_describe<Local<v8::Name>>);
     add(foreign_get<uint32_t>), add(foreign_set<uint32_t>), add(foreign_query<uint32_t>), add(foreign_describe<uint32_t>);
