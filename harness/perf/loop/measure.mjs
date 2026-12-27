@@ -64,7 +64,7 @@ async function suite(name, site, { args = [], env = {}, watch = 0, memory = fals
   const from = performance.timeOrigin + performance.now()
   const p = spawn('node', ['node_modules/@playwright/test/cli.js', 'test', ...args], { cwd: HERE, stdio: ['ignore', 'pipe', 'inherit'], env: {
     ...process.env, BROWSER: browsers[name], BASE_URL: site.url, OUT: out, FORCE_COLOR: '0', ...(watch && { LOOP_WATCH: notes }),
-    NODE_OPTIONS: `--require ${HERE}/watch.cjs`, ...env,
+    NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --require ${HERE}/watch.cjs`, ...env,
   } })
   let log = ''
   p.stdout.on('data', (d) => { log += d })
