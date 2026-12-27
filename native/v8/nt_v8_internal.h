@@ -214,7 +214,7 @@ struct Temp { uint32_t serial; const void *where; };
 
 // A class written in JavaScript whose objects a structured clone keeps, see nt_v8_clone_maker.
 struct Clonable { std::string name; v8::Global<v8::Object> prototype; v8::Global<v8::Function> save, make; };
-struct Tried { std::string url; int line = 0, column = 0; };
+struct Tried { std::string url; int line = 0, column = 0; std::string what; };
 struct World {
   nt_v8_rt *rt;
   Group *group;
@@ -235,6 +235,8 @@ struct World {
   v8::Global<v8::Function> stand_in;  // asks the host for what a window of another origin shows here
   std::vector<bool> ready;  // interfaces that were set up here
   bool bars_code = false;    // `eval` fails here, see nt_v8_code_limit
+  bool bars_wasm = false, watches_wasm = false;
+  v8::Global<v8::Function> trust;  // what becomes of a text before it is compiled, see nt_v8_code_trust
   std::vector<Tried> barred;  // who tried, or did where that is only watched
   uint64_t loaded = 0;      // the groups of late members that are here, one bit each
   std::unordered_map<uint32_t, v8::Global<v8::Function>> makers;  // by group, see Method::each
@@ -482,6 +484,7 @@ struct nt_v8_rt {
   Frame *frame = nullptr;
   // The call in short form that the host is in, see quick_called, and its answer.
   World *short_world = nullptr;
+  int64_t acts_for = -1;
   uint32_t changed = 0, made_iface = 0;
   nt_v8_node made{};
   Fresh fresh;

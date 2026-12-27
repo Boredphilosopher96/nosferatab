@@ -2,9 +2,10 @@
 /// The rest is JavaScript, in `trusted_js.blood` and `sanitizer_js.blood`.
 namespace nt.script
 
-const TRUSTED_CODE: u32 = 0x5c03
 const TRUSTED_HELPER: u32 = 0x5c04
-const TRUSTED_NAME: u32 = 0x5c06
+const TRUSTED_FAIL: u32 = 0x5c06
+/// Handlers that need a trusted type, but that the sanitizer doesn't know.
+priv const LATER_HANDLERS: str = "onbeforematch onbeforexrselect onencrypted onfullscreenchange onfullscreenerror onrejectionhandled onunhandledrejection ontransitioncancel ontransitionrun ontransitionstart onwaitingforkey"
 
 /// Whether the page requires trusted types of this caller. Other worlds are free, as in Blink's
 /// RequireTrustedTypesCheck.
@@ -13,48 +14,236 @@ priv fn requires_trust(c: Call) -> bool {
 }
 
 /// Defines `trustedTypes` in the world, for the first look at it.
-priv fn install_trusted(c: Call) needs { Js } {
-    let factory = match try Js.run(c.world, TRUSTED_SOURCE, "", 1) {
-        .Ok(v) => v
-        .Err(e) => { return rethrow(move e) }
-    }
+priv fn install_trusted(c: Call) needs { Js } { if (try load_trusted(c)) is .Err(e) { rethrow(move e) } else { Js.ret_undefined() } }
+
+/// Defines `trustedTypes` in the world, and answers the function that [[TRUSTED_SOURCE]] makes.
+priv fn load_trusted(c: Call) -> Value needs { Js } fails { Exception } {
+    let factory = Js.run(c.world, TRUSTED_SOURCE, "", 1)?
     let is_page = !is_worker(c.host)
-    let given = [Js.host_function(c.world, TRUSTED_CODE, 0.0), if is_page { Js.host_function(c.world, TRUSTED_HELPER, 0.0) } else { Js.undefined() }, Js.text(nt.html.HANDLER_NAMES), Js.host_function(c.world, TRUSTED_NAME, 0.0)]
+    let given = [Js.marker(c.world), if is_page { Js.host_function(c.world, TRUSTED_HELPER, 0.0) } else { Js.undefined() }, Js.text("${nt.html.HANDLER_NAMES} $LATER_HANDLERS"), Js.host_function(c.world, TRUSTED_FAIL, 0.0)]
     let this = Js.undefined()
-    match try Js.call(c.world, factory, this, given) {
-        .Ok(f) => {
-            let _ = with_objects(c.host.objects, { mut o => o.trusted.push(React { world: c.world, function: f }) })
-            Js.ret_undefined()
-        }
-        .Err(e) => rethrow(move e)
-    }
+    let made = try Js.call(c.world, factory, this, given)
     for v in given { Js.drop_value(v) }
     Js.drop_value(this)
     Js.drop_value(factory)
+    let f = made?
+    let _ = with_objects(c.host.objects, { mut o => o.trusted.push(React { world: c.world, function: f }) })
+    f
 }
 
 /// The first argument is the function's own number.
 priv fn trusted_call(c: Call, args: [Arg], text: view str) needs { Js } {
-    if c.op == TRUSTED_CODE { return ret_own(Js.code(c.world, arg_text(args, 1, text))) }
-    if c.op == TRUSTED_NAME {
-        // Other worlds are free here too.
-        if c.world != main_world(c.host) { return Js.ret_number(0.0) }
-        let (name, is_known) = (arg_text(args, 1, text).to_owned(), arg(args, 2).number != 0.0)
-        let why = c.host.page.with({ mut p => p.bars_trust(name, is_known) }) ?? 0
-        tell_barred(c.host)
-        return Js.ret_number(why.to_f64())
-    }
+    if c.op == TRUSTED_FAIL { return Js.ret_number(told_untrusted(c, args, text).to_f64()) }
     if markup_helper(c) is .Some(f) { ret_own(Js.keep(f)) }
 }
 
-/// The function that [[TRUSTED_SOURCE]] made in this world, or `undefined` if no script has used it.
-/// The caller drops it.
+/// Tells of what the page's policies don't allow: a text at a place, as 0, the text, the place and the message, or
+/// the name of a policy, as 1, the name, and 1 if there is one of that name. Not 0 if it stays out.
+priv fn told_untrusted(c: Call, args: [Arg], text: view str) -> u32 needs { Js } {
+    if !requires_trust(c) && arg(args, 1).number == 0.0 || c.world != main_world(c.host) { return 0 }
+    let said = arg_text(args, 2, text).to_owned()
+    let verdict = c.host.page.with() { mut p =>
+        if arg(args, 1).number != 0.0 { p.bars_name(said, arg(args, 3).number != 0.0) }
+        else if p.bars_untrusted(arg_text(args, 3, text).to_owned(), said, arg_text(args, 4, text).to_owned()) { 1 } else { 0u32 }
+    } ?? 0
+    tell_barred(c.host)
+    verdict
+}
+
+/// Has V8 ask the page's trusted types before it compiles a text.
+priv fn watch_evals(h: Host) needs { Js } {
+    let c = Call { host: h, world: main_world(h), op: 0, this: Arg.undefined() }
+    let f = trust_helper(c)
+    Js.trust_code(c.world, f)
+    Js.drop_value(f)
+}
+
+/// What a text for a place that can run it becomes. `values` are what the script gave, if they were objects. The
+/// page's default policy may change it. None if it stays out, and then `is_loud` lets the caller hear why.
+fn trusted_text(h: Host, world: World, kind: str, values: [Arg], given: view str, sink: str, lead: str, is_loud: bool) -> Option<str> needs { Js } {
+    let c = Call { host: h, world, op: 0, this: Arg.undefined() }
+    let list: Vec<Value> = [Js.text("check"), Js.text(kind), Js.text(given), Js.text(sink), Js.text(lead)]
+    for a in values { list.push(original(a)) }
+    let f = trust_helper(c)
+    let this = Js.undefined()
+    let answer = try Js.call(world, f, this, list)
+    for v in list { Js.drop_value(v) }
+    Js.drop_value(this)
+    Js.drop_value(f)
+    let bytes = std.bytes.Bytes.new()
+    let out: Option<str> = .None
+    match move answer {
+        .Ok(v) => {
+            if (try Js.get(world, v, "text", mut bytes)).is_ok() { out = .Some(property_text(bytes)) }
+            Js.drop_value(v)
+        }
+        .Err(e) => { if is_loud { rethrow(move e) } else { Js.drop_value(e.value) } }
+    }
+    out
+}
+
+/// Whether a call can give a place something to run. Markup methods look after themselves.
+@inline priv fn is_trust_sink(op: u32) -> bool {
+    op is SET_ATTRIBUTE | SET_ATTRIBUTE_NS | SET_ATTR_NODE | ATTRS_SET | PARSE_TEXT | RANGE_FRAGMENT | DOCUMENT_WRITE | DOCUMENT_WRITELN | EXEC_COMMAND | NEW_WORKER | NEW_SHARED | IMPORT_SCRIPTS
+        || op & SETS != 0 && (op & ~SETS is ATTR_VALUE | NODE_VALUE | TEXT_CONTENT | SCRIPT_TEXT_CONTENT | SCRIPT_INNER_TEXT | TEXT_PROPERTY || op & REFLECTED != 0 && (op & 0xffff == nt.base.names.SRC.raw || op & 0xffff == nt.base.names.SRCDOC.raw))
+}
+
+/// A place that takes only a trusted type: which one, and its name in reports.
+priv struct Sink { kind: str, name: str }
+
+/// The place that an attribute is. Blink's TrustedTypesCheckFor for attributes.
+priv fn attribute_sink(p: nt.page.Page, n: nt.base.NodeId, uri: view str, name: view str) -> Option<Sink> {
+    let ns = p.doc.node(n).ns
+    let is_script = p.doc.node(n).name == nt.base.names.SCRIPT
+    if ns is .Html | .Svg | .MathMl && uri.is_empty() && name.starts_with("on") {
+        for w in std.text.split_whitespace("${nt.html.HANDLER_NAMES} $LATER_HANDLERS") { if w == name { return .Some(Sink { kind: "TrustedScript", name: "Element $name" }) } }
+    }
+    if ns == .Svg && is_script && name == "href" && (uri.is_empty() || uri == nt.dom.XLINK_URI) { return .Some(Sink { kind: "TrustedScriptURL", name: "SVGScriptElement href" }) }
+    if ns != .Html || !uri.is_empty() { return .None }
+    if is_script && name == "src" { return .Some(Sink { kind: "TrustedScriptURL", name: "HTMLScriptElement src" }) }
+    if p.doc.node(n).name == nt.base.names.IFRAME && name == "srcdoc" { return .Some(Sink { kind: "TrustedHTML", name: "HTMLIFrameElement srcdoc" }) }
+    .None
+}
+
+/// The place of an attribute of `n` that its atom names.
+priv fn atom_sink(p: nt.page.Page, n: nt.base.NodeId, name: nt.base.Atom) -> Option<Sink> {
+    let parts = nt.dom.attr_name(p.doc.node(n).ns, p.names.text(name))
+    attribute_sink(p, n, parts.uri, parts.local)
+}
+
+/// What a call gives, as [[vet_call]] finds it.
+priv struct Offer {
+    sink: Sink
+    /// The argument with the text. All of them for `document.write`.
+    at: Option<u64>
+    /// Which argument has the object, if it isn't the same.
+    object: Option<u64> = .None
+    text: Option<str> = .None
+    lead: str
+}
+
+priv fn offer_of(p: nt.page.Page, c: Call, args: [Arg], text: view str) -> Option<Offer> {
+    let n = if c.this.kind == NODE { arg_node(p, c.this) } else { nt.base.NodeId.none() }
+    match c.op {
+        SET_ATTRIBUTE => {
+            let word = arg_text(args, 0, text)
+            let is_plain = p.doc.node(n).ns == .Html && !p.doc.is_xml(n)
+            let name = if is_plain { lowered(word) } else { word.to_owned() }
+            .Some(Offer { sink: attribute_sink(p, n, "", name)?, at: .Some(1), lead: "Failed to execute 'setAttribute' on 'Element': " })
+        }
+        SET_ATTRIBUTE_NS => {
+            let word = arg_text(args, 1, text)
+            let start = if word.contains(":") { (word.find(":") ?? 0) + 1 } else { 0 }
+            .Some(Offer { sink: attribute_sink(p, n, arg_text(args, 0, text), word[start..])?, at: .Some(2), lead: "Failed to execute 'setAttributeNS' on 'Element': " })
+        }
+        SET_ATTR_NODE | ATTRS_SET => {
+            let a = arg(args, 0)
+            if !is_attr(a) { return .None }
+            let (name, value) = match see_attr(p, c.host, a.at) {
+                .Some(.Loose { name, value, .. }) => (name, value.clone())
+                .Some(.On { owner, name }) => (name, (p.doc.attr(owner, name) ?? "").to_owned())
+                _ => { return .None }
+            }
+            let owner = if c.op == SET_ATTR_NODE { n } else { named_owner(p, c) }
+            if owner.is_none() { return .None }
+            let parts = nt.dom.attr_name(.Html, p.names.text(name))
+            .Some(Offer { sink: attribute_sink(p, owner, parts.uri, parts.local)?, at: .None, text: .Some(value), lead: if c.op == SET_ATTR_NODE { "Failed to execute 'setAttributeNode' on 'Element': " } else { "Failed to execute 'setNamedItem' on 'NamedNodeMap': " } })
+        }
+        PARSE_TEXT => .Some(Offer { sink: Sink { kind: "TrustedHTML", name: "DOMParser parseFromString" }, at: .Some(0), lead: "Failed to execute 'parseFromString' on 'DOMParser': " })
+        RANGE_FRAGMENT => .Some(Offer { sink: Sink { kind: "TrustedHTML", name: "Range createContextualFragment" }, at: .Some(0), lead: "Failed to execute 'createContextualFragment' on 'Range': " })
+        DOCUMENT_WRITE | DOCUMENT_WRITELN => {
+            let name = if c.op == DOCUMENT_WRITE { "write" } else { "writeln" }
+            let all = ""
+            for i in 0..args.len() { all.push(arg_text(args, i, text)) }
+            .Some(Offer { sink: Sink { kind: "TrustedHTML", name: "Document $name" }, at: .None, text: .Some(all), lead: "Failed to execute '$name' on 'Document': " })
+        }
+        EXEC_COMMAND => {
+            if !arg_text(args, 0, text).eq_ignore_ascii_case("insertHTML") { return .None }
+            .Some(Offer { sink: Sink { kind: "TrustedHTML", name: "Document execCommand" }, at: .Some(2), lead: "Failed to execute 'execCommand' on 'Document': " })
+        }
+        NEW_WORKER => .Some(Offer { sink: Sink { kind: "TrustedScriptURL", name: "Worker constructor" }, at: .Some(0), lead: "Failed to construct 'Worker': " })
+        NEW_SHARED => .Some(Offer { sink: Sink { kind: "TrustedScriptURL", name: "SharedWorker constructor" }, at: .Some(0), lead: "Failed to construct 'SharedWorker': " })
+        IMPORT_SCRIPTS => {
+            if args.len() < 2 || arg(args, 2).number != 0.0 { return .None }
+            .Some(Offer { sink: Sink { kind: "TrustedScriptURL", name: "WorkerGlobalScope importScripts" }, at: .Some(1), object: .Some(3), lead: "" })
+        }
+        _ => {
+            if c.this.kind == OBJECT && is_attr(c.this) {
+                let .Some(.On { owner, name }) = see_attr(p, c.host, c.this.at) else { return .None }
+                return .Some(Offer { sink: atom_sink(p, owner, name)?, at: .Some(0), lead: "Failed to set the 'value' property on 'Attr': " })
+            }
+            if n.is_none() || p.doc.kind(n) != .Element { return .None }
+            if c.op & REFLECTED != 0 {
+                let sink = atom_sink(p, n, nt.base.Atom { raw: c.op & 0xffff })?
+                let space = sink.name.find(" ") ?? 0
+                let lead = "Failed to set the '${sink.name[space + 1..]}' property on '${sink.name[0..space]}': "
+                return .Some(Offer { sink, at: .Some(0), lead })
+            }
+            if !p.doc.is_html(n, nt.base.names.SCRIPT) { return .None }
+            let name = match c.op & ~SETS { SCRIPT_TEXT_CONTENT => "textContent", SCRIPT_INNER_TEXT => "innerText", TEXT_PROPERTY => "text", _ => { return .None } }
+            .Some(Offer { sink: Sink { kind: "TrustedScript", name: "HTMLScriptElement $name" }, at: .Some(0), lead: "Failed to set the '$name' property on 'HTMLScriptElement': " })
+        }
+    }
+}
+
+/// Answers a call that gives a place something to run, in a page that requires trusted types. False if it is an
+/// ordinary call after all.
+priv fn vet_call(c: Call, args: [Arg], text: view str) -> bool needs { Js, Ciphers, std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper, nt.paint.Raster } {
+    let .Some(.Some(o)) = c.host.page.with({ mut p => offer_of(p, c, args, text) }) else { return false }
+    let given = match o.text { .Some(t) => t.clone(), .None => arg_text(args, o.at ?? 0, text).to_owned() }
+    let values: Vec<Arg> = if c.op is DOCUMENT_WRITE | DOCUMENT_WRITELN { args.to_vec() } else { [arg(args, o.object ?? o.at ?? 0)] }
+    let .Some(new) = trusted_text(c.host, c.world, o.sink.kind, values, given, o.sink.name, o.lead, true) else { return true }
+    let whole = text.to_owned()
+    let put = Arg { kind: TEXT, at: whole.len().to_u32(), len: new.len().to_u32(), ..Arg.undefined() }
+    whole.push(new)
+    if c.op is SET_ATTR_NODE | ATTRS_SET {
+        if new != given { passed_call(Call { op: ATTR_VALUE | SETS, this: arg(args, 0), ..c }, [put], whole) }
+        passed_call(c, args, text)
+        return true
+    }
+    let own = if o.at.is_none() { [put].to_vec() } else { args.to_vec() }
+    if o.at is .Some(i) && i < own.len() { own[i] = put }
+    let op = match c.op & ~SETS { SCRIPT_TEXT_CONTENT => TEXT_CONTENT | SETS, SCRIPT_INNER_TEXT => INNER_TEXT | SETS, _ => c.op }
+    // First, since an empty script in the document runs as soon as it gets a text.
+    if o.sink.kind == "TrustedScript" && c.this.kind == NODE && c.op != SET_ATTRIBUTE && c.op != SET_ATTRIBUTE_NS {
+        let _ = c.host.page.with({ mut p => p.trust_text(p.doc.handle(arg_node(p, c.this)), new) })
+    }
+    passed_call(Call { op, ..c }, own, whole)
+    true
+}
+
+/// The text that a script element runs, if somebody changed it without leave. None if it was fine, and none inside
+/// if it stays out. https://w3c.github.io/trusted-types/dist/spec/#prepare-script-text
+priv fn vet_script(h: Host, node: nt.base.NodeRef, by_parser: bool) -> Option<Option<str>> needs { Js } {
+    let found = h.page.with() { mut p =>
+        if !p.requires_trust { return Option.None }
+        let .Some(n) = p.doc.resolve(node) else { return .None }
+        if p.doc.node(n).name != nt.base.names.SCRIPT || p.doc.node(n).flags & (nt.dom.CONNECTED | nt.dom.STARTED) != nt.dom.CONNECTED { return .None }
+        let text = script_text_of(p, n)
+        if by_parser { p.trust_parsed(n) }
+        if p.is_text_trusted(node, text) { return .None }
+        Option.Some((text, p.doc.node(n).ns == .Svg))
+    }
+    let .Some(.Some((text, is_svg))) = move found else { return .None }
+    .Some(trusted_text(h, main_world(h), "TrustedScript", [], text, if is_svg { "SVGScriptElement text" } else { "HTMLScriptElement text" }, "", false))
+}
+
+/// The function that [[TRUSTED_SOURCE]] made in this world, or `undefined` if no script has used it and nothing
+/// asks for it. The caller drops it.
 priv fn trust_helper(c: Call) -> Value needs { Js } {
     let known = with_objects(c.host.objects) { mut o =>
         for r in o.trusted { if r.world == c.world { return Option.Some(r.function) } }
         Option.None<Value>
     }
-    if known is .Some(.Some(f)) { Js.keep(f) } else { Js.undefined() }
+    if known is .Some(.Some(f)) { return Js.keep(f) }
+    if !requires_trust(c) { return Js.undefined() }
+    match try load_trusted(c) {
+        .Ok(f) => Js.keep(f)
+        .Err(e) => {
+            Js.drop_value(e.value)
+            Js.undefined()
+        }
+    }
 }
 
 /// The object that became an argument of the letter `m` or `M`, or `undefined`. The caller drops it.
