@@ -3883,9 +3883,14 @@ void nt_v8_collect(nt_v8_rt *rt) {
   if (!rt->iso) return;
   v8::Isolate::Scope is(rt->iso);
   rt->iso->LowMemoryNotification();
-  rt->live = rt->cleaned = heap_size(rt);
-  // Not more than before: a page that is open now is litter once it closes.
-  rt->unlittered = std::min(rt->unlittered, rt->live);
+  rt->live = rt->cleaned = rt->unlittered = heap_size(rt);
+}
+// One collection where nt_v8_collect repeats it until nothing more is found.
+static void collect_once(nt_v8_rt *rt) {
+  rt->iso->MemoryPressureNotification(v8::MemoryPressureLevel::kCritical);
+  // V8 does nothing when it is told the same again, and is frugal until it is told otherwise.
+  rt->iso->MemoryPressureNotification(v8::MemoryPressureLevel::kNone);
+  rt->live = rt->unlittered = heap_size(rt);
 }
 // A collection takes as long as marking what is alive, so there has to be enough to gain. The one of
 // nt_v8_collect repeats that until nothing more is found, and drops what V8 had learned about the running code:
@@ -4095,10 +4100,12 @@ static size_t litter_limit() { return std::clamp((size_t(8) << 20) / std::max<si
 // kMuchLitter. It has grown since the last collection here: others keep the pages that were open then.
 static bool collect_worlds(nt_v8_rt *rt, size_t most) {
   if (!rt->litter) return false;
-  size_t now = heap_size(rt), grown = now > rt->unlittered ? now - rt->unlittered : 0;
-  if (grown < std::max(most, std::min(rt->unlittered, kMuchLitter))) return false;
-  rt->iso->MemoryPressureNotification(v8::MemoryPressureLevel::kCritical);
-  rt->live = rt->unlittered = heap_size(rt);
+  size_t enough = rt->unlittered + std::max(most, std::min(rt->unlittered, kMuchLitter));
+  if (heap_size(rt) < enough) return false;
+  collect_once(rt);
+  // V8 may have been marking since before the world closed, and then that collection only ends this and keeps
+  // what was alive when it began.
+  if (rt->live >= enough) collect_once(rt);
   rt->litter = false;
   return true;
 }
@@ -4127,6 +4134,7 @@ uint32_t nt_v8_world_open(nt_v8_rt *rt, const nt_v8_page *page, const uint8_t *n
   w->rt = rt;
   w->group = g.get();
   w->id = id;
+  if (rt->iso) w->born = heap_size(rt);
   w->main = !g->open++;
   g->worlds.push_back(w);
   w->name.assign(reinterpret_cast<const char *>(name), len);
@@ -4334,6 +4342,8 @@ static void close_world(nt_v8_rt *rt, uint32_t id) {
   std::erase_if(w->group->imports, [&](const auto &m) { return m.world == id; });
   std::erase(w->group->worlds, w);
   if (!--w->group->open) rt->groups.erase(group);
+  // The last collection may have come while this world was full, and then its size says nothing of what is litter now.
+  rt->unlittered = std::min(rt->unlittered, w->born);
   rt->worlds[id].reset();
   nt_inspector_forget(rt, group);
   rt->litter = true;

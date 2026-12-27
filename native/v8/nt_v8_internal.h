@@ -235,6 +235,7 @@ struct World {
   std::unordered_map<uint32_t, v8::Global<v8::Function>> makers;  // by group, see Method::each
   std::vector<v8::Global<v8::Object>> patterns;  // by interface: an object to copy, which no script sees
   v8::Global<v8::Object> own[4];  // the same by Own
+  size_t born = 0;  // the heap's size when it was opened
   size_t ended = 0;  // wrappers of nodes that went since give_back made `nodes` smaller
   // By node id: the slot that V8 keeps for the wrapper's handle, or null. So a getter goes from a node to
   // its object without the row, whose place the object knows.
@@ -455,7 +456,7 @@ struct nt_v8_rt {
   std::vector<uint32_t> free_slots;
   uint64_t roots = 0;
   size_t live = 0;      // bytes in the heap at the last collection that was started here
-  size_t unlittered = 0;  // the heap's size after the last collection of closed worlds, or less
+  size_t unlittered = 0;  // the heap's size after the last collection of closed worlds
   size_t cleaned = 0;   // the heap's size after the last nt_v8_collect
   std::array<Key, 256> keys;  // names of properties that the host has read lately
   bool litter = false;  // a world was closed since
