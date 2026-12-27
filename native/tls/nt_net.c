@@ -1005,3 +1005,15 @@ void nt_net_copy(nt_net_bytes from, uint8_t *out, size_t cap) {
   size_t n = from.len < cap ? from.len : cap;
   if (n) memcpy(out, from.data, n);
 }
+
+static uint64_t (*texts_keep)(const uint8_t *, size_t);
+static void (*texts_read)(uint64_t, uint8_t *, size_t);
+static void (*texts_drop)(uint64_t);
+void nt_net_use_texts(uint64_t (*keep)(const uint8_t *, size_t), void (*read)(uint64_t, uint8_t *, size_t), void (*drop)(uint64_t)) {
+  texts_keep = keep;
+  texts_read = read;
+  texts_drop = drop;
+}
+uint64_t nt_net_put_away(const uint8_t *bytes, size_t len) { return texts_keep ? texts_keep(bytes, len) : 0; }
+void nt_net_put_back(uint64_t name, uint8_t *out, size_t cap) { if (name) texts_read(name, out, cap); }
+void nt_net_forget(uint64_t name) { if (name) texts_drop(name); }

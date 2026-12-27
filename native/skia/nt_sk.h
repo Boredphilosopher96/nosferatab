@@ -124,7 +124,7 @@ NT_API uint32_t nt_sk_canvas_draw(uint32_t canvas, const uint8_t *list, size_t l
  * or twice that for a `format` of half floats. */
 NT_API int32_t nt_sk_canvas_read(uint32_t canvas, int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t format, uint8_t *out, size_t len);
 /* `kind` 0 PNG, 1 JPEG, 2 WebP. A quality outside of 0..1 asks for the default. Returns the size, and
- * writes what fits. */
+ * writes what fits. When that isn't all, the same call again with more room gets the file at once. */
 NT_API size_t nt_sk_canvas_encode(uint32_t canvas, uint32_t kind, float quality, uint8_t *out, size_t cap);
 /* A WebP file of `w` by `h` pixels without gaps between rows. `quality` is from 0 to 100, which keeps every pixel. Returns the
  * size, and writes what fits. 0 when it fails, as with more than 16383 pixels on a side. */

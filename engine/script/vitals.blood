@@ -1,0 +1,342 @@
+/// What `performance` tells of how a page feels to a person: how long input waits (Blink's
+/// core/timing/window_performance.cc and responsiveness_metrics.cc), and tasks that keep the page busy. What
+/// showed when comes from engine/page/vitals.blood. Entries wait here until the script in timing.blood takes them.
+namespace nt.script
+
+const TAKE_VITALS: u32 = 0x5908
+const VITALS_HOOK: u32 = 0x5909
+const INPUT_COUNTS: u32 = 0x590a
+
+/// The events that count, in the order in which `eventCounts` has them.
+priv const INPUT_NAMES: [str; 36] = [
+    "pointerdown", "touchend", "input", "keydown", "mouseleave", "mouseenter", "drop", "beforeinput", "pointerenter", "dragend", "pointercancel", "compositionupdate"
+    "mousedown", "dragleave", "dragover", "mouseup", "pointerover", "lostpointercapture", "mouseover", "gotpointercapture", "dblclick", "keyup", "keypress", "pointerup"
+    "compositionstart", "auxclick", "dragstart", "touchstart", "compositionend", "pointerout", "dragenter", "touchcancel", "click", "contextmenu", "mouseout", "pointerleave"
+]
+priv const ON_POINTERDOWN: u64 = 0
+priv const ON_KEYDOWN: u64 = 3
+priv const ON_POINTERCANCEL: u64 = 10
+priv const ON_MOUSEDOWN: u64 = 12
+priv const ON_KEYUP: u64 = 21
+priv const ON_KEYPRESS: u64 = 22
+priv const ON_POINTERUP: u64 = 23
+priv const ON_CLICK: u64 = 32
+priv const ON_CONTEXTMENU: u64 = 33
+
+/// Entries shorter than this are kept only for a script that listens.
+priv const SLOW_MS: f64 = 104.0
+priv const MOST_KEPT: u64 = 150
+/// Ids go up in such steps, so that nobody takes them for a count.
+priv const ID_STEP: f64 = 7.0
+
+/// An event of the user, or a task. `end` is when the page showed what came of it, or 0 until then.
+priv struct InputEntry {
+    name: u64, target: Option<nt.base.NodeRef>, cancelable: bool, start: f64, from: f64, to: f64, end: f64
+    interaction: f64
+    /// Waits for `pointerup`, which tells whether it was a click or a drag.
+    waits: bool
+    is_first: bool
+}
+
+priv struct TaskEntry { start: f64, ms: f64, name: str, container: str, id: str, frame_name: str, src: str }
+
+pub struct Inputs {
+    /// Empty until the first event of a user.
+    names: Vec<nt.base.Atom>
+    counts: [u32; 36]
+    interactions: u32
+    last_id: f64
+    /// What a click after the last `pointerup` or `keydown` belongs to.
+    pointer_id: f64
+    key_id: f64
+    menu_id: f64
+    had_first: bool
+    pending: Vec<InputEntry>
+    ready: Vec<InputEntry>
+    tasks: Vec<TaskEntry>
+    slow: Vec<SlowFrame>
+    hooks: Vec<(World, Value)>
+}
+
+pub fn Inputs.new() -> Inputs {
+    Inputs { names: [], counts: [0; 36], interactions: 0, last_id: 0.0, pointer_id: 0.0, key_id: 0.0, menu_id: 0.0, had_first: false, pending: [], ready: [], tasks: [], slow: [], hooks: [] }
+}
+
+/// Which of the events it is.
+priv fn input_kind(h: Host, name: nt.base.Atom) -> Option<u64> {
+    if h.with_web({ mut w => w.inputs.names.is_empty() }) == .Some(true) {
+        let names = h.page.with({ mut p => [p.names.intern(n) for n in INPUT_NAMES] }) ?? []
+        let _ = h.with_web({ mut w => w.inputs.names = std.mem.take(mut names) })
+    }
+    h.with_web({ mut w => w.inputs.names.find_index({ n => n == name }) }) ?? .None
+}
+
+/// An event on its way.
+@derive(Copy)
+priv struct Timed { kind: u64, since: u64, row: InputTimes }
+@derive(Copy)
+priv struct InputTimes { target: Option<nt.base.NodeRef>, cancelable: bool, start: f64, from: f64 }
+
+/// Before the listeners of a trusted event run. `outer` is what the document sees as its target.
+priv fn begin_input(h: Host, id: u32, outer: Target) -> Option<Timed> {
+    let (name, start, cancelable, now) = h.realm({ mut r => (r.events.event(id).name, r.events.event(id).time, r.events.event(id).init.cancelable, r.now_ms()) })?
+    let kind = input_kind(h, name)?
+    let _ = h.with_web({ mut w => w.inputs.counts[kind] += 1 })
+    let _ = h.realm({ mut r => if r.trace.frame.first_input == 0.0 { r.trace.frame.first_input = start } })
+    .Some(Timed { kind, since: std.perf.now_ns(), row: InputTimes { target: if outer is .Node { node } { .Some(node) } else { .None }, cancelable, start, from: std.num.max(start, now) } })
+}
+
+/// After they ran.
+priv fn end_input(h: Host, t: Timed, pointer: f64) {
+    let ran = (std.perf.now_ns() - t.since).to_f64() / 1_000_000.0
+    let (now, stepped) = h.realm({ mut r => (r.now_ms(), r.time.stepped) }) ?? (0.0, true)
+    let to = std.num.max(now, if stepped { t.row.from } else { ((t.row.from + ran) * 10.0).floor() / 10.0 })
+    let _ = h.with_web() { mut w => w.inputs.add(t.kind, t.row, to, pointer) }
+}
+
+/// An event that no listener wants happened all the same.
+fn note_unheard(h: Host, name: nt.base.Atom, target: Target, cancelable: bool, pointer: f64) {
+    let Some(kind) = input_kind(h, name) else { return }
+    // Blink sends these only to who listens.
+    if INPUT_NAMES[kind].ends_with("enter") || INPUT_NAMES[kind].ends_with("leave") { return }
+    let now = h.realm({ mut r => r.now_ms() }) ?? 0.0
+    let _ = h.with_web() { mut w =>
+        w.inputs.counts[kind] += 1
+        w.inputs.add(kind, InputTimes { target: if target is .Node { node } { .Some(node) } else { .None }, cancelable, start: now, from: now }, now, pointer)
+    }
+}
+
+priv fn Inputs.next_id(mut s: Inputs) -> f64 {
+    s.interactions += 1
+    s.last_id = if s.last_id == 0.0 { 1234.0 } else { s.last_id + ID_STEP }
+    s.last_id
+}
+
+/// Lets the `pointerdown` go that waits, as part of an interaction or of none.
+priv fn Inputs.let_go(mut s: Inputs, id: f64) -> bool {
+    let found = false
+    for i in 0..s.pending.len() {
+        if s.pending[i].waits {
+            s.pending[i].waits = false
+            s.pending[i].interaction = id
+            found = true
+        }
+    }
+    found
+}
+
+/// `pointer` is the `pointerId`, -1 for the click of a key.
+priv fn Inputs.add(mut s: Inputs, kind: u64, t: InputTimes, to: f64, pointer: f64) {
+    let id = 0.0
+    match kind {
+        ON_POINTERDOWN => {
+            let _ = s.let_go(0.0)
+            s.pointer_id = 0.0
+            s.menu_id = 0.0
+            s.key_id = 0.0
+        }
+        ON_POINTERUP => {
+            if s.menu_id != 0.0 { id = s.menu_id }
+            else if s.pending.any({ e => e.waits }) {
+                id = s.next_id()
+                let _ = s.let_go(id)
+            }
+            s.menu_id = 0.0
+            s.pointer_id = id
+        }
+        ON_CONTEXTMENU => {
+            if s.pending.any({ e => e.waits }) {
+                s.menu_id = s.next_id()
+                let _ = s.let_go(s.menu_id)
+            }
+        }
+        ON_POINTERCANCEL => { let _ = s.let_go(0.0) }
+        ON_KEYDOWN => {
+            id = s.next_id()
+            s.key_id = id
+        }
+        ON_KEYPRESS | ON_KEYUP => { id = s.key_id }
+        ON_CLICK => {
+            if pointer < 0.0 {
+                id = s.key_id
+                s.key_id = 0.0
+            } else {
+                id = s.pointer_id
+                s.pointer_id = 0.0
+            }
+        }
+        _ => {}
+    }
+    let begins = kind is ON_POINTERDOWN | ON_KEYDOWN | ON_MOUSEDOWN | ON_CLICK
+    let is_first = begins && !s.had_first && !s.pending.any({ e => e.is_first })
+    s.pending.push(InputEntry {
+        name: kind, target: t.target, cancelable: t.cancelable, start: t.start, from: t.from, to, end: 0.0, interaction: id, waits: kind == ON_POINTERDOWN, is_first
+    })
+}
+
+/// The page shows at `now` what came of the events so far.
+fn settle_inputs(h: Host) needs { std.sys.Clock } {
+    if h.with_web({ mut w => w.inputs.pending.is_empty() }) != .Some(false) { return }
+    let clock = std.sys.Clock.now()
+    let now = h.realm() { mut r =>
+        let _ = r.time.read(clock)
+        r.now_ms()
+    } ?? 0.0
+    let _ = h.with_web() { mut w =>
+        let listens = !w.inputs.hooks.is_empty()
+        let left: Vec<InputEntry> = []
+        for e in move std.mem.take(mut w.inputs.pending) {
+            if e.end == 0.0 { e.end = std.num.max(now, e.to) }
+            if e.waits {
+                left.push(move e)
+                continue
+            }
+            if e.is_first {
+                // A drag is no first input.
+                if e.name == ON_POINTERDOWN && e.interaction == 0.0 { e.is_first = false } else { w.inputs.had_first = true }
+            }
+            if !listens && !e.is_first && (e.end - e.start < SLOW_MS || w.inputs.ready.len() >= MOST_KEPT) { continue }
+            w.inputs.ready.push(move e)
+        }
+        w.inputs.pending = move left
+    }
+}
+
+/// Tells every page around and in `h` about a task of it, or of its frames, that took long.
+priv fn note_long_task(h: Host, ms: f64) {
+    let pages = family(h)
+    let busiest = h
+    let most = 0.0
+    for x in pages {
+        let took = x.realm({ mut r => r.trace.task_script }) ?? 0.0
+        if took > most {
+            most = took
+            busiest = x
+        }
+    }
+    for x in family(topmost(h)) {
+        let entry = attribute_task(x, busiest)
+        let now = x.realm({ mut r => r.now_ms() }) ?? 0.0
+        let shown = (ms * 10.0).floor() / 10.0
+        entry.ms = shown.floor()
+        entry.start = std.num.max(((now - shown) * 10.0).floor() / 10.0, 0.0)
+        let slot = Option.Some(move entry)
+        let _ = x.with_web({ mut w => if w.inputs.tasks.len() < MOST_KEPT { if std.mem.replace(mut slot, .None) is .Some(e) { w.inputs.tasks.push(move e) } } })
+    }
+}
+
+/// Where a long task ran, seen from the page `x`. PerformanceMonitor and WindowPerformance::GetSanitizedLongTaskName.
+priv fn attribute_task(x: Host, busiest: Host) -> TaskEntry {
+    let out = TaskEntry { start: 0.0, ms: 0.0, name: "self", container: "window", id: "", frame_name: "", src: "" }
+    if x == busiest { return out }
+    let is_own = shares_origin(x, busiest)
+    let inside = frame_on_way(busiest, x)
+    if inside is .Some(a) {
+        out.name = if is_own { "same-origin-descendant" } else { "cross-origin-descendant" }
+        describe_frame(mut out, a)
+    } else if frame_on_way(x, busiest).is_some() {
+        out.name = if is_own { "same-origin-ancestor" } else { "cross-origin-ancestor" }
+    } else if is_own {
+        out.name = "same-origin"
+        if around(busiest) is .Some(a) { describe_frame(mut out, a) }
+    } else { out.name = "cross-origin-unreachable" }
+    out
+}
+
+/// The frame element in `outer` that `inner` is in, at any depth.
+priv fn frame_on_way(inner: Host, outer: Host) -> Option<Around> {
+    let at = inner
+    while around(at) is .Some(a) {
+        if a.host == outer { return .Some(a) }
+        at = a.host
+    }
+    .None
+}
+
+priv fn describe_frame(mut out: TaskEntry, a: Around) {
+    let said = a.host.page.with() { mut p =>
+        let n = p.doc.resolve(a.node) ?? nt.base.NodeId.none()
+        ((p.doc.attr(n, nt.base.names.ID) ?? "").to_owned(), (p.doc.attr(n, nt.base.names.NAME) ?? "").to_owned(), (p.doc.attr(n, nt.base.names.SRC) ?? "").to_owned())
+    }
+    let .Some((id, name, src)) = move said else { return }
+    out.container = "iframe"
+    out.id = move id
+    out.frame_name = move name
+    out.src = move src
+}
+
+/// Lets scripts that watch know that there is something new.
+fn hear_vitals(h: Host) -> bool needs { Js } {
+    if h.with_web({ mut w => w.inputs.hooks.is_empty() }) != .Some(false) { return false }
+    let has = h.with_web({ mut w => !w.inputs.ready.is_empty() || !w.inputs.tasks.is_empty() || !w.inputs.slow.is_empty() }) == .Some(true)
+    if !has && h.page.with({ mut p => p.has_vitals() }) != .Some(true) { return false }
+    for (world, hook) in h.with_web({ mut w => w.inputs.hooks.clone() }) ?? [] {
+        called_by(h, .Inside)
+        call_plain(h, world, hook, [])
+    }
+    true
+}
+
+fn keep_vitals_hook(c: Call, args: [Arg]) needs { Js } {
+    let hook = Js.keep(Value { raw: arg(args, 0).handle })
+    let _ = c.host.with_web({ mut w => w.inputs.hooks.push((c.world, hook)) })
+    Js.ret_undefined()
+}
+
+/// The counts of the events, and how many interactions there were.
+fn ret_input_counts(c: Call) needs { Js } {
+    let out: Vec<f64> = c.host.with_web({ mut w => [n.to_f64() for n in w.inputs.counts] }) ?? []
+    out.push(c.host.with_web({ mut w => w.inputs.interactions.to_f64() }) ?? 0.0)
+    ret_numbers(c, out)
+}
+
+/// Answers what is new since the last call, each as a list that begins with its kind. `args[0]` says what the script
+/// wants from now on, see [[nt.page.Page.want_vitals]].
+fn take_vitals(c: Call, args: [Arg]) needs { Js, nt.text.Shaper } {
+    let h = c.host
+    let wants = arg(args, 0).number.to_u32()
+    let now = h.realm({ mut r => r.now_ms() }) ?? 0.0
+    if wants != 0 { let _ = h.page.with({ mut p => p.want_vitals(wants, now) }) }
+    let news = h.page.with({ mut p => p.take_vitals() }) ?? []
+    let (inputs, tasks, slow) = h.with_web({ mut w => (std.mem.take(mut w.inputs.ready), std.mem.take(mut w.inputs.tasks), std.mem.take(mut w.inputs.slow)) }) ?? ([], [], [])
+    let rows: Vec<Value> = []
+    for n in news {
+        let v = match n {
+            .FirstPaint { ms } => [Js.text("first-paint"), Js.number(ms)].to_vec()
+            .FirstContent { ms } => [Js.text("first-contentful-paint"), Js.number(ms)].to_vec()
+            .Seen { sight: s } => [
+                Js.text("seen"), Js.number(s.ms), Js.boolean(s.kind == .Image), wrap_node(h.page, c.world, s.node), Js.number(s.rect.x), Js.number(s.rect.y), Js.number(s.rect.w), Js.number(s.rect.h)
+                Js.number(s.natural.0), Js.number(s.natural.1), Js.text(s.url), Js.number(s.loaded_ms), Js.text(s.id), Js.number(s.largest ?? -1.0)
+                if s.label is .Some(l) { Js.text(l) } else { Js.null() }
+            ].to_vec()
+            .Jumped { jump: j } => {
+                let out = [Js.text("shift"), Js.number(j.ms), Js.number(j.score), Js.boolean(j.had_input), Js.number(j.input_ms)].to_vec()
+                for s in j.sources {
+                    out.push(wrap_node(h.page, c.world, s.node))
+                    for r in [s.before, s.after] { for x in [r.x, r.y, r.w, r.h] { out.push(Js.number(x)) } }
+                }
+                out
+            }
+        }
+        push_row(c, mut rows, move v)
+    }
+    for e in inputs {
+        push_row(c, mut rows, [
+            Js.text("event"), Js.text(INPUT_NAMES[e.name]), if e.target is .Some(n) { wrap_node(h.page, c.world, n) } else { Js.null() }, Js.boolean(e.cancelable)
+            Js.number(e.start), Js.number(e.from), Js.number(e.to), Js.number(e.end), Js.number(e.interaction), Js.boolean(e.is_first)
+        ].to_vec())
+    }
+    for t in tasks {
+        push_row(c, mut rows, [
+            Js.text("longtask"), Js.number(t.start), Js.number(t.ms), Js.text(t.name), Js.text(t.container), Js.text(t.id), Js.text(t.frame_name), Js.text(t.src)
+        ].to_vec())
+    }
+    for f in slow { push_row(c, mut rows, slow_frame_row(c, f)) }
+    ret_own(Js.array(c.world, rows))
+    for v in rows { Js.drop_value(v) }
+}
+
+priv fn push_row(c: Call, mut rows: Vec<Value>, move parts: Vec<Value>) needs { Js } {
+    rows.push(Js.array(c.world, parts))
+    for v in parts { Js.drop_value(v) }
+}

@@ -1,0 +1,415 @@
+/// `URLPattern`, after https://urlpattern.spec.whatwg.org/ and Blink's core/url_pattern. The addresses are
+/// brought into their normal form by the engine's own `URL`.
+namespace nt.script
+
+pub const URL_PATTERN_SETUP: str = r#"inside => {
+  const { URL, RegExp, TypeError, String } = globalThis;
+  const PARTS = ['protocol', 'username', 'password', 'hostname', 'port', 'pathname', 'search', 'hash'];
+  const SPECIAL = { http: '80', https: '443', ws: '80', wss: '443', ftp: '21', file: '' };
+  const wrong = why => new TypeError(why);
+
+  // Words of a pattern: what they are, their text, and where they begin.
+  const ID_START = /[$_\p{ID_Start}]/u, ID_PART = /[$\u200c\u200d\p{ID_Continue}]/u;
+  const tokenize = (input, isLenient) => {
+    const chars = Array.from(input), out = [];
+    let at = 0;
+    const add = (type, next, from, to) => { out.push({ type, at, text: chars.slice(from, to).join('') }); at = next; };
+    const bad = (next, from) => { if (!isLenient) throw wrong(`Invalid pattern: unexpected character at index ${at} of '${input}'.`); add('invalid', next, from, next); };
+    while (at < chars.length) {
+      const c = chars[at];
+      if (c === '*') { add('*', at + 1, at, at + 1); continue; }
+      if (c === '+' || c === '?') { add('modifier', at + 1, at, at + 1); continue; }
+      if (c === '\\') {
+        if (at === chars.length - 1) { bad(at + 1, at); continue; }
+        add('escaped', at + 2, at + 1, at + 2);
+        continue;
+      }
+      if (c === '{' || c === '}') { add(c, at + 1, at, at + 1); continue; }
+      if (c === ':') {
+        let end = at + 1;
+        while (end < chars.length && (end === at + 1 ? ID_START : ID_PART).test(chars[end])) end++;
+        if (end === at + 1) { bad(end, at); continue; }
+        add('name', end, at + 1, end);
+        continue;
+      }
+      if (c === '(') {
+        let depth = 1, end = at + 1, isBroken = false;
+        const start = end;
+        while (end < chars.length) {
+          const d = chars[end];
+          if (d.codePointAt(0) > 127 || end === start && d === '?') { isBroken = true; break; }
+          if (d === '\\') {
+            if (end === chars.length - 1 || chars[end + 1].codePointAt(0) > 127) { isBroken = true; break; }
+            end += 2;
+            continue;
+          }
+          if (d === ')') {
+            if (--depth === 0) { end++; break; }
+          } else if (d === '(') {
+            depth++;
+            if (end === chars.length - 1 || chars[end + 1] !== '?') { isBroken = true; break; }
+          }
+          end++;
+        }
+        if (isBroken || depth || end - start - 1 === 0) { bad(isBroken || depth ? start : end, at); continue; }
+        add('regexp', end, start, end - 1);
+        continue;
+      }
+      add('char', at + 1, at, at + 1);
+    }
+    out.push({ type: 'end', at, text: '' });
+    return out;
+  };
+
+  const escapeRegExp = s => s.replace(/[.+*?^${}()[\]|/\\]/g, '\\$&'), escapePattern = s => s.replace(/[+*?:{}()\\]/g, '\\$&');
+  const segment = ({ delimiter }) => `[^${escapeRegExp(delimiter)}]+?`;
+  const ANY = '.*';
+
+  // The parts of a pattern: { type, value, modifier, name, prefix, suffix }.
+  const parse = (input, options, encode) => {
+    const tokens = tokenize(input, false), parts = [], wildcard = segment(options);
+    let index = 0, fixed = '', nextName = 0;
+    const names = new Set();
+    const take = type => tokens[index].type === type ? tokens[index++] : null;
+    const need = type => take(type) ?? (() => { throw wrong(`Invalid pattern: expected ${type} at index ${tokens[index].at} of '${input}'.`); })();
+    const takeModifier = () => take('modifier') ?? take('*');
+    const flush = () => { if (fixed) { parts.push({ type: 'fixed', value: encode(fixed), modifier: '', name: '', prefix: '', suffix: '' }); fixed = ''; } };
+    const text = () => { let out = '', t; while (t = take('char') ?? take('escaped')) out += t.text; return out; };
+    const add = (prefix, name, matcher, suffix, modifierToken) => {
+      const modifier = modifierToken?.text ?? '';
+      if (!name && !matcher && !modifier) { fixed += prefix; return; }
+      flush();
+      if (!name && !matcher) {
+        if (prefix) parts.push({ type: 'fixed', value: encode(prefix), modifier, name: '', prefix: '', suffix: '' });
+        return;
+      }
+      let value = !matcher ? wildcard : matcher.type === '*' ? ANY : matcher.text, type = 'regexp';
+      if (value === wildcard) { type = 'segment'; value = ''; } else if (value === ANY) { type = 'full'; value = ''; }
+      const own = name ? name.text : matcher ? String(nextName++) : '';
+      if (names.has(own)) throw wrong(`Invalid pattern: the name '${own}' is used twice in '${input}'.`);
+      names.add(own);
+      parts.push({ type, value, modifier, name: own, prefix: encode(prefix), suffix: encode(suffix) });
+    };
+    while (index < tokens.length) {
+      const char = take('char'), name = take('name');
+      let matcher = take('regexp') ?? (name ? null : take('*'));
+      if (name || matcher) {
+        let prefix = char?.text ?? '';
+        if (prefix && prefix !== options.prefix) { fixed += prefix; prefix = ''; }
+        flush();
+        add(prefix, name, matcher, '', takeModifier());
+        continue;
+      }
+      const plain = char ?? take('escaped');
+      if (plain) { fixed += plain.text; continue; }
+      if (take('{')) {
+        const prefix = text(), inner = take('name');
+        matcher = take('regexp') ?? (inner ? null : take('*'));
+        const suffix = text();
+        need('}');
+        add(prefix, inner, matcher, suffix, takeModifier());
+        continue;
+      }
+      flush();
+      need('end');
+    }
+    return parts;
+  };
+
+  const toRegExp = (parts, options) => {
+    let out = '^';
+    const names = [];
+    for (const p of parts) {
+      if (p.type === 'fixed') { out += p.modifier ? `(?:${escapeRegExp(p.value)})${p.modifier}` : escapeRegExp(p.value); continue; }
+      names.push(p.name);
+      const value = p.type === 'segment' ? segment(options) : p.type === 'full' ? ANY : p.value;
+      if (!p.prefix && !p.suffix) { out += p.modifier && p.modifier !== '?' ? `((?:${value})${p.modifier})` : `(${value})${p.modifier}`; continue; }
+      const [prefix, suffix] = [escapeRegExp(p.prefix), escapeRegExp(p.suffix)];
+      if (!p.modifier || p.modifier === '?') { out += `(?:${prefix}(${value})${suffix})${p.modifier}`; continue; }
+      out += `(?:${prefix}((?:${value})(?:${suffix}${prefix}(?:${value}))*)${suffix})${p.modifier === '*' ? '?' : ''}`;
+    }
+    return [`${out}$`, names];
+  };
+
+  // The shortest way to write the parts down.
+  const print = (parts, options) => {
+    let out = '';
+    for (let i = 0; i < parts.length; i++) {
+      const p = parts[i], before = parts[i - 1], after = parts[i + 1];
+      if (p.type === 'fixed') { out += p.modifier ? `{${escapePattern(p.value)}}${p.modifier}` : escapePattern(p.value); continue; }
+      const isNamed = !/^[0-9]/.test(p.name);
+      let groups = p.suffix !== '' || p.prefix !== '' && p.prefix !== options.prefix;
+      if (!groups && isNamed && p.type === 'segment' && !p.modifier && after && !after.prefix && !after.suffix) {
+        groups = after.type === 'fixed' ? ID_PART.test(Array.from(after.value)[0] ?? '') : /^[0-9]/.test(after.name);
+      }
+      if (!groups && !p.prefix && before?.type === 'fixed' && options.prefix && Array.from(before.value).at(-1) === options.prefix) groups = true;
+      if (groups) out += '{';
+      out += escapePattern(p.prefix);
+      if (isNamed) out += `:${p.name}`;
+      if (p.type === 'regexp') out += `(${p.value})`;
+      else if (p.type === 'segment' && !isNamed) out += `(${segment(options)})`;
+      else if (p.type === 'full') out += !isNamed && (!before || before.type === 'fixed' || before.modifier || groups || p.prefix) ? '*' : `(${ANY})`;
+      if (p.type === 'segment' && isNamed && p.suffix && ID_PART.test(Array.from(p.suffix)[0])) out += '\\';
+      out += escapePattern(p.suffix);
+      if (groups) out += '}';
+      out += p.modifier;
+    }
+    return out;
+  };
+
+  // How each part of an address is brought into its normal form. An address that has only this part tells.
+  const dummy = () => new URL('https://dummy.invalid/');
+  const canonical = {
+    protocol(value) {
+      if (!value) return value;
+      try { return new URL(`${value}://dummy.invalid/`).protocol.slice(0, -1); } catch { throw wrong(`Invalid protocol '${value}'.`); }
+    },
+    username(value) { const url = dummy(); url.username = value; return url.username; },
+    password(value) { const url = dummy(); url.password = value; return url.password; },
+    hostname(value) {
+      if (!value) return value;
+      if (/[\0-\x1f #/:<>?@[\\\]^|%\x7f]/.test(value.replace(/[\t\n\r]/g, '').replace(/%[0-9a-f]{2}/gi, '')) && !/^\[.*\]$/.test(value)) {
+        // The parser stops at some of these in place of refusing them.
+        const cut = value.replace(/[\t\n\r]/g, '').split(/[/?#\\]/)[0];
+        if (!cut || cut === value.replace(/[\t\n\r]/g, '') || /[\0-\x20<>@[\]^|:\x7f]/.test(cut)) throw wrong(`Invalid hostname '${value}'.`);
+        value = cut;
+      }
+      let url;
+      try { url = new URL(`https://${value.replace(/[\t\n\r]/g, '')}/`); } catch { throw wrong(`Invalid hostname '${value}'.`); }
+      return url.hostname;
+    },
+    ipv6(value) {
+      if (/[^0-9a-f[\]:]/i.test(value)) throw wrong(`Invalid IPv6 hostname '${value}'.`);
+      return value.toLowerCase();
+    },
+    port(value, protocol) {
+      if (!value) return value;
+      const plain = value.replace(/[\t\n\r]/g, ''), digits = /^[0-9]+/.exec(plain)?.[0];
+      if (digits === undefined || +digits > 65535) throw wrong(`Invalid port '${value}'.`);
+      const number = String(+digits);
+      return protocol !== undefined && SPECIAL[protocol] === number ? '' : number;
+    },
+    pathname(value) {
+      if (!value) return value;
+      const hasSlash = value[0] === '/', url = dummy();
+      url.pathname = hasSlash ? value : `/-${value}`;
+      return hasSlash ? url.pathname : url.pathname.slice(2);
+    },
+    opaque(value) {
+      if (!value) return value;
+      try {
+        // Only what comes before a query is the path.
+        const url = new URL(`data:${value.replace(/[?#]/g, c => c === '?' ? '%3F' : '%23')}x`);
+        return url.pathname.slice(0, -1);
+      } catch { throw wrong(`Invalid pathname '${value}'.`); }
+    },
+    search(value) { if (!value) return value; const url = dummy(); url.search = `?${value}`; return url.search.slice(1); },
+    hash(value) { if (!value) return value; const url = dummy(); url.hash = `#${value}`; return url.hash.slice(1); },
+  };
+  const PLAIN = { delimiter: '', prefix: '' }, HOST = { delimiter: '.', prefix: '' }, PATH = { delimiter: '/', prefix: '/' };
+
+  const compile = (input, encode, options, ignoreCase) => {
+    const parts = parse(input ?? '*', options, encode), [source, names] = toRegExp(parts, options);
+    let regexp;
+    try { regexp = new RegExp(source, ignoreCase ? 'vi' : 'v'); } catch { throw wrong(`Invalid regular expression in '${input}'.`); }
+    return { pattern: print(parts, options), regexp, names, hasGroups: parts.some(p => p.type === 'regexp'), parts, encode };
+  };
+  const matchesSpecial = c => Object.keys(SPECIAL).some(s => c.regexp.test(s));
+
+  // Splits an address with pattern characters into its parts.
+  const split = input => {
+    const tokens = tokenize(input, true), out = {};
+    let index = 0, from = 0, step = 1, depth = 0, brackets = 0, isSpecial = false, state = 'init';
+    const isChar = (i, value) => tokens[i]?.text === value && ['char', 'escaped', 'invalid'].includes(tokens[i].type);
+    const chars = Array.from(input);
+    const textOf = () => chars.slice(tokens[from]?.at ?? chars.length, tokens[index].at).join('');
+    const isSearch = () => {
+      if (isChar(index, '?')) return true;
+      if (tokens[index].text !== '?' || tokens[index].type !== 'modifier') return false;
+      const before = tokens[index - 1];
+      return !before || !['name', 'regexp', '}', '*'].includes(before.type);
+    };
+    const go = (next, skip) => {
+      if (!['init', 'authority', 'done'].includes(state)) out[state] = textOf();
+      if (state !== 'init' && next !== 'done') {
+        if (['protocol', 'authority', 'username', 'password'].includes(state) && ['port', 'pathname', 'search', 'hash'].includes(next)) out.hostname ??= '';
+        if (['protocol', 'authority', 'username', 'password', 'hostname', 'port'].includes(state) && ['search', 'hash'].includes(next)) out.pathname ??= isSpecial ? '/' : '';
+        if (['protocol', 'authority', 'username', 'password', 'hostname', 'port', 'pathname'].includes(state) && next === 'hash') out.search ??= '';
+      }
+      state = next;
+      index += skip;
+      from = index;
+      step = 0;
+    };
+    const rewind = next => { index = from; step = 0; state = next; };
+    while (index < tokens.length) {
+      step = 1;
+      const t = tokens[index];
+      if (t.type === 'end') {
+        if (state === 'init') {
+          rewind();
+          state = 'init';
+          if (isChar(index, '#')) go('hash', 1); else if (isSearch()) go('search', 1); else go('pathname', 0);
+          index += step;
+          continue;
+        }
+        if (state === 'authority') { rewind('hostname'); continue; }
+        go('done', 0);
+        break;
+      }
+      if (t.type === '{') { depth++; index++; continue; }
+      if (depth) { if (t.type === '}') depth--; else { index++; continue; } }
+      const isHash = isChar(index, '#');
+      switch (state) {
+        case 'init': if (isChar(index, ':')) rewind('protocol'); break;
+        case 'protocol':
+          if (isChar(index, ':')) {
+            isSpecial = matchesSpecial(compile(textOf(), canonical.protocol, PLAIN));
+            const hasSlashes = isChar(index + 1, '/') && isChar(index + 2, '/');
+            if (hasSlashes) go('authority', 3); else if (isSpecial) go('authority', 1); else go('pathname', 1);
+          }
+          break;
+        case 'authority':
+          if (isChar(index, '@')) rewind('username');
+          else if (isChar(index, '/') || isSearch() || isHash) rewind('hostname');
+          break;
+        case 'username': if (isChar(index, ':')) go('password', 1); else if (isChar(index, '@')) go('hostname', 1); break;
+        case 'password': if (isChar(index, '@')) go('hostname', 1); break;
+        case 'hostname':
+          if (isChar(index, '[')) brackets++; else if (isChar(index, ']')) brackets--;
+          else if (isChar(index, ':') && !brackets) go('port', 1);
+          else if (isChar(index, '/')) go('pathname', 0); else if (isSearch()) go('search', 1); else if (isHash) go('hash', 1);
+          break;
+        case 'port': if (isChar(index, '/')) go('pathname', 0); else if (isSearch()) go('search', 1); else if (isHash) go('hash', 1); break;
+        case 'pathname': if (isSearch()) go('search', 1); else if (isHash) go('hash', 1); break;
+        case 'search': if (isHash) go('hash', 1); break;
+      }
+      index += step;
+    }
+    if (out.hostname !== undefined && out.port === undefined) out.port = '';
+    return out;
+  };
+
+  // https://urlpattern.spec.whatwg.org/#process-a-urlpatterninit
+  const isAbsolute = (value, isPattern) => value !== '' && (value[0] === '/' || isPattern && value.length > 1 && (value[0] === '\\' || value[0] === '{') && value[1] === '/');
+  const strip = (value, sign, atStart) => atStart ? value.startsWith(sign) ? value.slice(1) : value : value.endsWith(sign) ? value.slice(0, -1) : value;
+  const isGiven = init => PARTS.some(name => init[name] !== undefined);
+  const process = (init, isPattern) => {
+    const out = isPattern ? {} : Object.fromEntries(PARTS.map(name => [name, '']));
+    let base = null;
+    const inherit = value => isPattern ? escapePattern(value) : value;
+    if (init.baseURL !== undefined) {
+      try { base = new URL(init.baseURL); } catch { throw wrong(`Invalid baseURL '${init.baseURL}'.`); }
+      const has = (...names) => names.some(name => init[name] !== undefined);
+      if (!has('protocol')) out.protocol = inherit(base.protocol.slice(0, -1));
+      if (!isPattern && !has('protocol', 'hostname', 'port', 'username')) out.username = base.username;
+      if (!isPattern && !has('protocol', 'hostname', 'port', 'username', 'password')) out.password = base.password;
+      if (!has('protocol', 'hostname')) out.hostname = inherit(base.hostname);
+      if (!has('protocol', 'hostname', 'port')) out.port = base.port;
+      if (!has('protocol', 'hostname', 'port', 'pathname')) out.pathname = inherit(base.pathname);
+      if (!has('protocol', 'hostname', 'port', 'pathname', 'search')) out.search = inherit(base.search.slice(1));
+      if (!has('protocol', 'hostname', 'port', 'pathname', 'search', 'hash')) out.hash = inherit(base.hash.slice(1));
+    }
+    if (init.protocol !== undefined) { const v = strip(init.protocol, ':', false); out.protocol = isPattern ? v : canonical.protocol(v); }
+    for (const name of ['username', 'password']) if (init[name] !== undefined) out[name] = isPattern ? init[name] : canonical[name](init[name]);
+    if (init.hostname !== undefined) out.hostname = isPattern ? init.hostname : canonical.hostname(init.hostname);
+    if (init.port !== undefined) out.port = isPattern ? init.port : canonical.port(init.port, out.protocol);
+    if (init.pathname !== undefined) {
+      let path = init.pathname;
+      const isOpaque = base && !base.pathname.startsWith('/') && base.host === '';
+      if (base && !isOpaque && !isAbsolute(path, isPattern)) {
+        const folder = inherit(base.pathname);
+        if (folder.includes('/')) path = folder.slice(0, folder.lastIndexOf('/') + 1) + path;
+      }
+      if (!isPattern) path = !out.protocol || out.protocol in SPECIAL ? canonical.pathname(path) : canonical.opaque(path);
+      out.pathname = path;
+    }
+    if (init.search !== undefined) { const v = strip(init.search, '?', true); out.search = isPattern ? v : canonical.search(v); }
+    if (init.hash !== undefined) { const v = strip(init.hash, '#', true); out.hash = isPattern ? v : canonical.hash(v); }
+    return out;
+  };
+
+  const readInit = (value, where) => {
+    const out = {};
+    for (const name of ['baseURL', ...[...PARTS].sort()]) if (value[name] !== undefined) out[name] = String(value[name]).toWellFormed();
+    return out;
+  };
+  const isDictionary = value => value === undefined || value === null || typeof value === 'object' || typeof value === 'function';
+
+  class URLPattern {
+    #parts; #ignoreCase;
+    constructor(input = {}, base, options) {
+      const where = "Failed to construct 'URLPattern': ";
+      if (arguments.length < 3 && isDictionary(base) && arguments.length > 1 && base !== undefined) { options = base; base = undefined; }
+      else if (arguments.length > 1 && base !== undefined || arguments.length > 2) base = String(base).toWellFormed();
+      const ignoreCase = !!options?.ignoreCase;
+      try {
+        let init;
+        if (isDictionary(input)) {
+          if (base !== undefined) throw wrong(`Invalid second argument baseURL '${base}' provided with a URLPatternInit input. Use the URLPatternInit.baseURL property instead.`);
+          init = readInit(input ?? {});
+        } else {
+          init = split(String(input).toWellFormed());
+          if (base === undefined && init.protocol === undefined) throw wrong(`Relative constructor string '${input}' must have a base URL passed as the second argument.`);
+          if (base !== undefined) init.baseURL = base;
+        }
+        const all = process(init, true);
+        for (const name of PARTS) all[name] ??= '*';
+        if (all.protocol in SPECIAL && all.port === SPECIAL[all.protocol]) all.port = '';
+        const parts = this.#parts = {};
+        parts.protocol = compile(all.protocol, canonical.protocol, PLAIN);
+        parts.username = compile(all.username, canonical.username, PLAIN);
+        parts.password = compile(all.password, canonical.password, PLAIN);
+        const isIpv6 = /^(\[|\{\[|\\\[)/.test(all.hostname);
+        parts.hostname = compile(all.hostname, isIpv6 ? canonical.ipv6 : canonical.hostname, HOST);
+        parts.port = compile(all.port, v => canonical.port(v), PLAIN);
+        const isPath = matchesSpecial(parts.protocol);
+        parts.pathname = compile(all.pathname, isPath ? canonical.pathname : canonical.opaque, isPath ? PATH : PLAIN, ignoreCase);
+        parts.search = compile(all.search, canonical.search, PLAIN, ignoreCase);
+        parts.hash = compile(all.hash, canonical.hash, PLAIN, ignoreCase);
+        this.#ignoreCase = ignoreCase;
+      } catch (e) { throw e instanceof TypeError && !e.message.startsWith('Failed') ? new TypeError(where + e.message) : e; }
+    }
+    #match(method, count, input = {}, base) {
+      const where = `Failed to execute '${method}' on 'URLPattern': `;
+      let values;
+      const inputs = [input];
+      if (isDictionary(input)) {
+        if (base !== undefined) throw new TypeError(`${where}Invalid second argument baseURL '${base}' provided with a URLPatternInit input. Use the URLPatternInit.baseURL property instead.`);
+        const init = readInit(input ?? {});
+        inputs[0] = init;
+        try { values = process(init, false); } catch { return null; }
+      } else {
+        inputs[0] = input = String(input).toWellFormed();
+        if (base !== undefined) inputs.push(base = String(base).toWellFormed());
+        let url;
+        try { url = base === undefined ? new URL(input) : new URL(input, base); } catch { return null; }
+        values = {
+          protocol: url.protocol.slice(0, -1), username: url.username, password: url.password, hostname: url.hostname, port: url.port, pathname: url.pathname,
+          search: url.search.slice(1), hash: url.hash.slice(1),
+        };
+      }
+      const out = { inputs };
+      for (const name of PARTS) {
+        const { regexp, names } = this.#parts[name], found = regexp.exec(values[name]);
+        if (!found) return null;
+        if (method === 'exec') out[name] = { input: values[name], groups: Object.fromEntries(names.map((n, i) => [n, found[i + 1]])) };
+      }
+      return out;
+    }
+    test(input, base) { return this.#match('test', arguments.length, input, base) !== null; }
+    exec(input, base) { return this.#match('exec', arguments.length, input, base); }
+    get hasRegExpGroups() { const parts = this.#parts; return PARTS.some(name => parts[name].hasGroups); }
+    static read(p, name) { return p.#parts[name]; }
+  }
+  const { read } = URLPattern, { defineProperty } = Object;
+  delete URLPattern.read;
+  for (const name of PARTS) {
+    const { get } = Object.getOwnPropertyDescriptor({ get [name]() { return read(this, name).pattern; } }, name);
+    defineProperty(URLPattern.prototype, name, { get, enumerable: true, configurable: true });
+  }
+  for (const [name, d] of Object.entries(Object.getOwnPropertyDescriptors(URLPattern.prototype))) if (name !== 'constructor') defineProperty(URLPattern.prototype, name, { ...d, enumerable: true });
+  for (const f of [URLPattern, URLPattern.prototype.test, URLPattern.prototype.exec]) defineProperty(f, 'length', { value: 0, configurable: true });
+  defineProperty(URLPattern.prototype, Symbol.toStringTag, { value: 'URLPattern', configurable: true });
+  defineProperty(globalThis, 'URLPattern', { value: URLPattern, writable: true, configurable: true, enumerable: false });
+}"#

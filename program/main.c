@@ -8,6 +8,10 @@
 
 void nt_v8_use_reserve(void (*give_back)(void));
 void nosferatab_large_rest(void);
+uint64_t nt_v8_text_keep(const uint8_t *, size_t);
+void nt_v8_text_read(uint64_t, uint8_t *, size_t);
+void nt_v8_text_drop(uint64_t);
+void nt_net_use_texts(uint64_t (*)(const uint8_t *, size_t), void (*)(uint64_t, uint8_t *, size_t), void (*)(uint64_t));
 void nt_v8_use_snapshot(const uint8_t *data, size_t len);
 /* From tools/build.sh. The first of its two builds has none. */
 #ifdef NOSFERATAB_SNAPSHOT
@@ -42,6 +46,7 @@ int main(int argc, char **argv) {
   }
   nosferatab_trap_source(blood_last_trap_msg);
   nt_v8_use_reserve(nosferatab_large_rest);
+  nt_net_use_texts(nt_v8_text_keep, nt_v8_text_read, nt_v8_text_drop);
 #ifdef NOSFERATAB_SNAPSHOT
   nt_v8_use_snapshot(snapshot, (size_t)(snapshot_end - snapshot));
 #endif
