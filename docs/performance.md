@@ -223,9 +223,10 @@ None of these was a slow loop. So look for work that nobody needs before you mak
   next frame when the page waits for nothing else. The page still sees frames 16.7 ms apart, and its timers,
   `Date` and `performance.now()` move along. It doesn't happen while a request is open, since servers don't
   hurry, nor while somebody records. While a button is held it is 1 frame, because pages measure how long a drag
-  takes. While the driver goes from one step to the next, a timer that came early this way waits until the
-  system's clock is there too (`Realm.take_timers`): an app that takes the focus 200 ms after a click must not do it
-  in the middle of steps that Chromium finishes before. Once page and driver were still for 15 ms, nothing waits.
+  takes. While the driver goes from one step to the next, the page's clock stops at the next timer until the
+  system's clock is there too (`Realm.early_timer`): an app that takes the focus 200 ms after a click must not do it
+  in the middle of steps that Chromium finishes before. Once page and driver were still for 15 ms, nothing stops.
+  Frames that only a script of the driver waits for still come at once, since the page can't see them.
 - **Short timers without a wait** (`HEAD_START` in timers.blood). React holds back a part of a page that it loads later
   for up to 300 ms after a placeholder shows. Playwright looks after 20, 50, 100, 100 and then 500 ms, so it just missed
   such a page and waited for another half second. From the start of a page to the first input its clock skips timers, 300
