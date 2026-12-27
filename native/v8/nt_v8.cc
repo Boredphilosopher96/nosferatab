@@ -2791,18 +2791,29 @@ v8::MaybeLocal<v8::Promise> json_module(Local<v8::Context> cx, Local<v8::Module>
   if (!v8::Promise::Resolver::New(cx).ToLocal(&d) || !d->Resolve(cx, v8::Undefined(iso)).FromMaybe(false)) return {};
   return d->GetPromise();
 }
-// What nt_v8_terms gave the script that these are from, behind a zero byte. Text that the script compiles has it, too.
-std::string terms_in(v8::Isolate *iso, Local<v8::Data> options) {
-  if (options.IsEmpty() || !options->IsFixedArray()) return "";
+// What nt_v8_terms gave the script of this world that these are from, behind a zero byte. Text that the script
+// compiles has it, too.
+std::string terms_in(v8::Isolate *iso, const World *w, Local<v8::Data> options) {
+  if (!w || options.IsEmpty() || !options->IsFixedArray()) return "";
   Local<v8::PrimitiveArray> a = options.As<v8::PrimitiveArray>();
-  if (a->Length() != 1 || !a->Get(iso, 0)->IsString()) return "";
-  return std::string(1, '\0') + utf8(iso, a->Get(iso, 0).As<v8::String>());
+  if (a->Length() != 1 || !a->Get(iso, 0)->IsNumber()) return "";
+  double place = -a->Get(iso, 0).As<v8::Number>()->Value();
+  if (!(place >= 1 && place <= double(w->terms.size()))) return "";
+  return std::string(1, '\0') + w->terms[size_t(place) - 1];
 }
-// The options with the terms for the script that is compiled next. None for most.
-Local<v8::Data> next_options(nt_v8_rt *rt) {
-  if (rt->terms.empty()) return {};
-  Local<v8::PrimitiveArray> a = v8::PrimitiveArray::New(rt->iso, 1);
-  a->Set(rt->iso, 0, literal(rt->iso, std::exchange(rt->terms, "")));
+// The place of the terms for the script that is compiled next, see World::terms. 0 for most, which have none.
+uint32_t next_terms(World *w) {
+  std::string text = std::exchange(w->rt->terms, "");
+  if (text.empty()) return 0;
+  auto at = std::find(w->terms.begin(), w->terms.end(), text);
+  if (at == w->terms.end()) at = w->terms.insert(at, std::move(text));
+  return uint32_t(at - w->terms.begin()) + 1;
+}
+// Below zero, as kOwnCode is above it.
+Local<v8::Data> options_of(v8::Isolate *iso, uint32_t terms) {
+  if (!terms) return {};
+  Local<v8::PrimitiveArray> a = v8::PrimitiveArray::New(iso, 1);
+  a->Set(iso, 0, v8::Number::New(iso, -double(terms)));
   return a;
 }
 v8::MaybeLocal<v8::Promise> import_dynamic(Local<v8::Context> cx, Local<v8::Data> options, Local<Value> referrer, Local<v8::String> specifier, Local<v8::FixedArray> attributes) {
@@ -2813,7 +2824,7 @@ v8::MaybeLocal<v8::Promise> import_dynamic(Local<v8::Context> cx, Local<v8::Data
   if (w && w->group->imports.size() >= kImports)
     (void)d->Reject(cx, v8::Exception::TypeError(literal(iso, "Failed to fetch dynamically imported module: too many requests")));
   else if (w)
-    w->group->imports.push_back({w->id, utf8(iso, specifier), (referrer->IsString() ? utf8(iso, referrer.As<v8::String>()) : "") + terms_in(iso, options), attributes_of(iso, attributes, 2), v8::Global<v8::Promise::Resolver>(iso, d)});
+    w->group->imports.push_back({w->id, utf8(iso, specifier), (referrer->IsString() ? utf8(iso, referrer.As<v8::String>()) : "") + terms_in(iso, w, options), attributes_of(iso, attributes, 2), v8::Global<v8::Promise::Resolver>(iso, d)});
   else
     (void)d->Reject(cx, v8::Exception::TypeError(literal(iso, "The page of this script is gone")));
   return d->GetPromise();
@@ -3796,12 +3807,12 @@ static size_t heap_size(nt_v8_rt *rt) {
 static constexpr int kLongScript = NT_V8_LONG_SCRIPT, kKnownScripts = 16 << 20, kRecordedScripts = 256 << 20;
 
 // By `text`, or for a shorter one by `source`.
-static Known *find_known(nt_v8_rt *rt, const std::shared_ptr<const SharedText> &text, Local<v8::String> source, std::string_view url, uint32_t line, bool module) {
+static Known *find_known(nt_v8_rt *rt, const std::shared_ptr<const SharedText> &text, Local<v8::String> source, std::string_view url, uint32_t line, uint32_t terms, bool module) {
   // A debugger hears only of what is compiled.
   if (rt->shows_sources) return nullptr;
   if (text ? text->units < kLongScript : source.IsEmpty() || source->Length() < kLongScript) return nullptr;
   for (auto i = rt->known.begin(); i != rt->known.end(); ++i) {
-    if (i->script.IsEmpty() != module || i->url != url || i->line != line || i->text != text || (!text && !i->source.Get(rt->iso)->StringEquals(source))) continue;
+    if (i->script.IsEmpty() != module || i->url != url || i->line != line || i->terms != terms || i->text != text || (!text && !i->source.Get(rt->iso)->StringEquals(source))) continue;
     Known k = std::move(*i);
     rt->known.erase(i);
     rt->known.push_back(std::move(k));
@@ -3809,9 +3820,9 @@ static Known *find_known(nt_v8_rt *rt, const std::shared_ptr<const SharedText> &
   }
   return nullptr;
 }
-static void know(nt_v8_rt *rt, std::shared_ptr<const SharedText> text, Local<v8::String> source, std::string_view url, uint32_t line, Local<v8::UnboundScript> script, Local<v8::UnboundModuleScript> module) {
+static void know(nt_v8_rt *rt, std::shared_ptr<const SharedText> text, Local<v8::String> source, std::string_view url, uint32_t line, uint32_t terms, Local<v8::UnboundScript> script, Local<v8::UnboundModuleScript> module) {
   if (source->Length() < kLongScript) return;
-  rt->known.push_back({v8::Global<v8::String>(rt->iso, source), std::move(text), std::string(url), line, v8::Global<v8::UnboundScript>(rt->iso, script),
+  rt->known.push_back({v8::Global<v8::String>(rt->iso, source), std::move(text), std::string(url), line, terms, v8::Global<v8::UnboundScript>(rt->iso, script),
                        v8::Global<v8::UnboundModuleScript>(rt->iso, module)});
   int all = 0, most = nt_recording() ? kRecordedScripts : kKnownScripts;
   size_t first = rt->known.size();
@@ -4552,7 +4563,9 @@ void nt_v8_running_terms(nt_v8_rt *rt, nt_v8_text *o) {
   Enter e(rt);
   Local<v8::Data> options;
   if (!rt->iso->GetCurrentHostDefinedOptions().ToLocal(&options)) return;
-  rt->lent = terms_in(rt->iso, options);
+  // The script's own window, while the function that it calls may be another's.
+  Local<v8::Context> cx = rt->iso->GetIncumbentContext();
+  rt->lent = terms_in(rt->iso, cx.IsEmpty() ? nullptr : world_of(cx), options);
   if (!rt->lent.empty()) *o = {rt->lent.data() + 1, rt->lent.size() - 1};
 }
 // Objects that a page still held when it closed. A handle carries its slot's use count, so whoever
@@ -4761,14 +4774,15 @@ nt_v8_val nt_v8_run(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size_t 
     if (own && o.source == text) return o.script.Get(iso)->BindToCurrentContext()->Run(cx).ToLocal(&r) ? make(rt, r) : caught(rt, cx, tc);
   Local<v8::String> s, n;
   std::shared_ptr<const SharedText> shared = own || !url_len ? nullptr : nt_share_text(rt, source, len);
-  Local<v8::Data> options = own ? Local<v8::Data>() : next_options(rt);
+  uint32_t terms = own ? 0 : next_terms(w);
+  Local<v8::Data> options = options_of(iso, terms);
   std::string_view from(reinterpret_cast<const char *>(url), url_len);
-  Known *k = shared && options.IsEmpty() ? find_known(rt, shared, {}, from, line, false) : nullptr;
+  Known *k = shared ? find_known(rt, shared, {}, from, line, terms, false) : nullptr;
   if (!k && !nt_source(rt, shared, source, len).ToLocal(&s)) { fail_with(rt, "RangeError: the script is too large"); return 0; }
   if (!nt_str(iso, url, url_len).ToLocal(&n)) { fail_with(rt, "RangeError: the script is too large"); return 0; }
   v8::ScriptOrigin origin = own ? own_origin(iso) : v8::ScriptOrigin(n, line ? int(line) - 1 : 0, 0, kOpen, -1, k ? Local<Value>() : nt_source_map(rt, shared), false, false, false, options);
   Local<v8::Script> script;
-  if (!own && !shared && options.IsEmpty()) k = find_known(rt, shared, s, from, line, false);
+  if (!own && !shared) k = find_known(rt, shared, s, from, line, terms, false);
   if (k) {
     script = k->script.Get(iso)->BindToCurrentContext();
   } else {
@@ -4777,7 +4791,7 @@ nt_v8_val nt_v8_run(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size_t 
     v8::ScriptCompiler::Source src(s, origin, nt_saved_code(code, code_len));
     if (!is_ahead && !v8::ScriptCompiler::Compile(cx, &src, code_len ? v8::ScriptCompiler::kConsumeCodeCache : nt_recording() ? v8::ScriptCompiler::kProduceCompileHints : v8::ScriptCompiler::kNoCompileOptions).ToLocal(&script)) return caught(rt, cx, tc);
     nt_count_code(src.GetCachedData());
-    if (!own && options.IsEmpty()) know(rt, shared, s, from, line, script->GetUnboundScript(), {});
+    if (!own) know(rt, shared, s, from, line, terms, script->GetUnboundScript(), {});
   }
   if (!script->Run(cx).ToLocal(&r)) return caught(rt, cx, tc);
   if (own && rt->own_scripts.size() < 16) rt->own_scripts.push_back({std::string(text), v8::Global<v8::UnboundScript>(iso, script->GetUnboundScript())});
@@ -4906,11 +4920,12 @@ nt_v8_val nt_v8_module(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size
   size_t gap = rt->terms.find('\0');
   std::string base = gap == std::string::npos ? "" : rt->terms.substr(gap + 1, rt->terms.find('\0', gap + 1) - gap - 1);
   std::string_view from(reinterpret_cast<const char *>(url), url_len);
-  Local<v8::Data> options = next_options(rt);
+  uint32_t terms = next_terms(w);
+  Local<v8::Data> options = options_of(iso, terms);
   // From its compiled form it would keep to itself which functions ran.
-  Known *k = nt_recording() || !shared || !options.IsEmpty() ? nullptr : find_known(rt, shared, {}, from, 0, true);
+  Known *k = nt_recording() || !shared ? nullptr : find_known(rt, shared, {}, from, 0, terms, true);
   if (!k && (!nt_source(rt, shared, source, len).ToLocal(&s) || !nt_str(iso, url, url_len).ToLocal(&n))) { fail_with(rt, "RangeError: the module is too large"); return 0; }
-  if (!k && !nt_recording() && !shared && options.IsEmpty()) k = find_known(rt, shared, s, from, 0, true);
+  if (!k && !nt_recording() && !shared) k = find_known(rt, shared, s, from, 0, terms, true);
   auto keep = [&](Local<v8::Module> m) {
     rt->modules.emplace(m->GetIdentityHash(), Module{v8::Global<v8::Module>(iso, m), world, std::string(from), base, {}, {}});
     return make(rt, m);
@@ -4924,7 +4939,7 @@ nt_v8_val nt_v8_module(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size
   if (is_ahead && m.IsEmpty()) return caught(rt, cx, tc);
   if (!is_ahead && !v8::ScriptCompiler::CompileModule(iso, &src, code ? v8::ScriptCompiler::kConsumeCodeCache : nt_recording() ? v8::ScriptCompiler::kProduceCompileHints : v8::ScriptCompiler::kNoCompileOptions).ToLocal(&m)) return caught(rt, cx, tc);
   nt_count_code(code);
-  know(rt, shared, s, from, 0, {}, m->GetUnboundModuleScript());
+  know(rt, shared, s, from, 0, terms, {}, m->GetUnboundModuleScript());
   return keep(m);
 }
 uint32_t nt_v8_module_requests(nt_v8_rt *rt, nt_v8_val v) {
