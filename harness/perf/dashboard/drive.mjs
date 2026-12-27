@@ -146,7 +146,7 @@ async function drive(name, exe) {
   try {
     const page = await (await browser.newContext({ viewport: { width: 1440, height: 1000 } })).newPage();
     page.setDefaultTimeout(8000);
-    // nosferatab always says that it runs on a Mac, and AG Grid has scroll bars of its own there.
+    // AG Grid has scroll bars of its own on a Mac, so that Linux draws the same.
     await page.addInitScript(() => Object.defineProperty(Navigator.prototype, 'platform', { get: () => 'MacIntel', configurable: true }));
     page.on('pageerror', (e) => errors.push(String(e.stack ?? e).slice(0, 400)));
     for (const [title, act] of STEPS) {
