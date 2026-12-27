@@ -2902,6 +2902,15 @@ size_t nt_sk_font_table(uint32_t font, uint32_t tag, uint8_t *o, size_t cap) {
   if (cap) f->face->getTableData(tag, 0, std::min(n, cap), o);
   return n;
 }
+void *nt_sk_font_table_hold(uint32_t font, uint32_t tag, const uint8_t **bytes, size_t *n) {
+  auto f = fonts().get(font);
+  sk_sp<SkData> data = f ? f->face->copyTableData(tag) : nullptr;
+  if (!data || data->empty()) return nullptr;
+  *bytes = data->bytes();
+  *n = data->size();
+  return const_cast<SkData *>(data.release());
+}
+void nt_sk_font_table_drop(void *held) { static_cast<SkData *>(held)->unref(); }
 
 void nt_sk_decode(const uint8_t *list, size_t len, const nt_sk_tile *t) {
   bool looks = false;
