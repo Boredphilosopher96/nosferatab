@@ -30,7 +30,9 @@ struct Shared {
 };
 
 namespace {
-constexpr uint64_t kUnused = 1'000'000'000;
+// So long nobody has read it. The next click in an app often runs functions that were never compiled, and getting the
+// text of a bundle of 8 MB again takes 5 ms, so a pause between two commands must not count.
+constexpr uint64_t kUnused = 4'000'000'000;
 
 std::mutex g_texts_lock;
 std::unordered_multimap<uint64_t, std::weak_ptr<const Shared>> &texts() {

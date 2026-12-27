@@ -12,18 +12,42 @@ pub enum Embedding {
     Nameless
 }
 
-/// The token of a header that holds one item, without its parameters. Nothing else counts, nor a second header.
+/// The token of a header that holds one item, without its parameters. Nothing else counts, nor a second header,
+/// nor anything that isn't quite right. https://www.rfc-editor.org/rfc/rfc9651#parse-item
 priv fn only_token(headers: [Header], name: view str) -> str {
     let text = joined_header(headers, name) ?? ""
-    let end = (try text.find(";")).ok() ?? text.len()
-    let is_quoted = false
-    for i in end..text.len() {
-        let b = text.byte(i)
-        if b == '"' { is_quoted = !is_quoted }
-        if b == ',' && !is_quoted { return "" }
+    let start = past_spaces(text, 0)
+    let end = start
+    while end < text.len() && (is_in_key(text.byte(end)) || text.byte(end) >= 'A' && text.byte(end) <= 'Z') { end += 1 }
+    let at = end
+    while at < text.len() && text.byte(at) == ';' {
+        let key = past_spaces(text, at + 1)
+        at = key
+        while at < text.len() && is_in_key(text.byte(at)) { at += 1 }
+        if at == key || !(text.byte(key) >= 'a' && text.byte(key) <= 'z' || text.byte(key) == '*') { return "" }
+        if at == text.len() || text.byte(at) != '=' { continue }
+        at += 1
+        if at < text.len() && text.byte(at) == '"' {
+            at += 1
+            while at < text.len() && text.byte(at) != '"' { at += if text.byte(at) == '\\' { 2 } else { 1 } }
+            if at >= text.len() { return "" }
+            at += 1
+            continue
+        }
+        let value = at
+        while at < text.len() && !(";, \"\t".contains(text[at..at + 1])) { at += 1 }
+        if at == value { return "" }
     }
-    text[0..end].trim().clone()
+    if past_spaces(text, at) == text.len() { text[start..end].clone() } else { "" }
 }
+
+priv fn past_spaces(text: view str, from: u64) -> u64 {
+    let at = from
+    while at < text.len() && text.byte(at) == ' ' { at += 1 }
+    at
+}
+
+priv fn is_in_key(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '_' || b == '-' || b == '.' || b == '*' }
 
 /// What the headers of a document say, if it came over a connection that nobody can change.
 pub fn read_embedding(headers: [Header], own: Url) -> Embedding {
@@ -36,6 +60,47 @@ pub fn is_isolated(headers: [Header], own: Url) -> bool {
     if read_embedding(headers, own) == .Anything || only_token(headers, "cross-origin-opener-policy") != "same-origin" { return false }
     // The one thing that `Permissions-Policy` can take away here.
     !(joined_header(headers, "permissions-policy") ?? "").split(",").any({ x => x.trim() == "cross-origin-isolated=()" })
+}
+
+/// `Cross-Origin-Opener-Policy`: which other windows a page wants to have to do with.
+@derive(Copy, Eq, Show)
+pub enum Openness {
+    Anyone
+    /// Pages of its origin with the same policy, and those that it opens.
+    AndPopups
+    /// Only pages of its origin with the same policy. `Isolated` is that of a page that also limits what it loads.
+    OwnOrigin
+    Isolated
+    /// Those that it opens, but not the one that opened it.
+    OnlyPopups
+}
+
+/// What a page said of that, and its origin.
+@derive(Eq, Show)
+pub struct OpenerPolicy { pub kind: Openness = .Anyone, pub origin: str = "" }
+
+pub fn read_opener_policy(headers: [Header], own: Url) -> OpenerPolicy {
+    if !own.is_trustworthy() { return OpenerPolicy { origin: own.origin() } }
+    let kind: Openness = match only_token(headers, "cross-origin-opener-policy") {
+        "same-origin" => if read_embedding(headers, own) == .Anything { .OwnOrigin } else { .Isolated }
+        "same-origin-allow-popups" => .AndPopups
+        "noopener-allow-popups" => .OnlyPopups
+        _ => .Anyone
+    }
+    OpenerPolicy { kind, origin: own.origin() }
+}
+
+/// Whether a window has to lose all others on its way through these documents, each of them an answer on the way of
+/// one navigation. `is_first` if it shows the empty document that it began with.
+/// https://html.spec.whatwg.org/#check-browsing-context-group-switch-coop-value
+pub fn parts_ways(from: OpenerPolicy, is_first: bool, path: [OpenerPolicy]) -> bool {
+    for i in 0..path.len() {
+        let now = if i == 0 { from } else { path[i - 1] }
+        let next = path[i]
+        let fits = now.kind == next.kind && (now.kind == .Anyone || now.origin == next.origin) && !(is_first && next.kind == .OnlyPopups)
+        if !fits && !(is_first && next.kind == .Anyone && now.kind is .AndPopups | .OnlyPopups) { return true }
+    }
+    false
 }
 
 /// Remembers the policy of a document, for its requests.
@@ -65,11 +130,42 @@ test "headers that isolate a page" {
     let own = Url.parse("http://localhost:3000/", .None) ?? Url.blank()
     for (opener, embedder, want) in [
         ("same-origin", "require-corp", true), ("same-origin", "credentialless", true), ("same-origin; report-to=\"a,b\"", "require-corp;report-to=\"x\"", true)
-        ("same-origin;report-to=x", " require-corp ;report-to=\"y\"", true), ("Same-Origin", "require-corp", false), ("same-origin-allow-popups", "require-corp", false)
+        ("same-origin;report-to=x", " require-corp;report-to=\"y\"", true), ("Same-Origin", "require-corp", false), ("same-origin-allow-popups", "require-corp", false)
         ("same-origin", "unsafe-none", false), ("same-origin", "require-corp, require-corp", false), ("", "require-corp", false)
     ] {
         let headers = [Header { name: "Cross-Origin-Opener-Policy", value: opener.clone() }, Header { name: "Cross-Origin-Embedder-Policy", value: embedder.clone() }]
         assert is_isolated(headers, own) == want
         assert !is_isolated(headers, Url.parse("http://app.test/", .None) ?? Url.blank())
     }
+}
+
+test "what a page says of other windows" {
+    let own = Url.parse("https://a.test/", .None) ?? Url.blank()
+    for (text, want) in [
+        ("same-origin", Openness.OwnOrigin), ("  same-origin ", .OwnOrigin), ("same-origin;a;b=1; c=\"x;,\\\"y\"", .OwnOrigin), ("same-origin-allow-popups", .AndPopups), ("noopener-allow-popups", .OnlyPopups)
+        ("unsafe-none", .Anyone), ("same-origin;", .Anyone), ("same-origin ;a=b", .Anyone), ("same-origin;\ta=b", .Anyone), ("same-origin; a=b;", .Anyone), ("same-origin,same-origin", .Anyone), ("\"same-origin\"", .Anyone)
+        ("same-origin; a=\"b", .Anyone), ("same-origin; a=", .Anyone), ("", .Anyone), (";", .Anyone), ("same-origin\u{c}", .Anyone)
+    ] {
+        assert read_opener_policy([Header { name: "Cross-Origin-Opener-Policy", value: text.clone() }], own).kind == want
+    }
+    let both = [Header { name: "Cross-Origin-Opener-Policy", value: "same-origin" }, Header { name: "Cross-Origin-Embedder-Policy", value: "require-corp" }]
+    assert read_opener_policy(both, own).kind == .Isolated
+    assert read_opener_policy(both, Url.parse("http://a.test/", .None) ?? own).kind == .Anyone
+}
+
+fn says(kind: Openness, origin: str) -> OpenerPolicy { OpenerPolicy { kind, origin: origin.clone() } }
+
+test "when a window loses those that know it" {
+    // A page and the sign-in window that it opened, by what each of them says. Then the way back.
+    for (page, popup, origin, at_first, later) in [
+        (Openness.Anyone, Openness.Anyone, "b", false, false), (.AndPopups, .Anyone, "b", false, true), (.OwnOrigin, .Anyone, "b", true, true), (.OwnOrigin, .OwnOrigin, "a", false, false), (.OwnOrigin, .OwnOrigin, "b", true, true)
+        (.Anyone, .OwnOrigin, "a", true, true), (.Isolated, .OwnOrigin, "a", true, true), (.AndPopups, .AndPopups, "a", false, false), (.OnlyPopups, .Anyone, "b", false, true), (.OnlyPopups, .OnlyPopups, "a", true, false), (.AndPopups, .OnlyPopups, "a", true, true)
+    ] {
+        let (from, to) = (says(page, "a"), says(popup, origin))
+        assert parts_ways(from, true, [to.clone()]) == at_first
+        assert parts_ways(from, false, [to.clone()]) == later
+    }
+    // A redirect counts, even if it ends where it could have stayed.
+    assert parts_ways(says(.Anyone, "a"), true, [says(.OwnOrigin, "b"), says(.Anyone, "a")])
+    assert !parts_ways(says(.Anyone, "a"), false, [])
 }

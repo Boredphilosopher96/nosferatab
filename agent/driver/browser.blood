@@ -74,6 +74,10 @@ priv struct Tab {
     stays: Option<nt.script.Parting>
     /// The last profile, and the document that it ended in.
     profile: Option<(nt.proto.Profile, u32)>
+    /// A client gave the page a function of its own to call.
+    binds: bool = false
+    /// The last search for an element that may be repeated, without its number, and when it came.
+    looked: Option<(str, u64)> = .None
 }
 
 fn Tab.new(id: u32, host: nt.script.Host, window: u32, owner: u32) -> Tab {
@@ -215,6 +219,10 @@ pub struct Browser {
     priv owes_pages: bool
     /// The place in its page's line of each command in `queue` that has been looked at, see [[nt.script.line_up]].
     priv places: Vec<Option<u64>>
+    /// Oldest first.
+    looks: Vec<HeldLook> = []
+    /// The page that a driver waits for, see [[Outbox.awaited]].
+    priv awaited: Option<u32>
 }
 
 /// What [[Browser.turn]] did.
@@ -235,7 +243,7 @@ pub fn Browser.new(move options: Options) -> Browser {
     let windows = nt.script.Windows.open(nt.script.WindowOptions { hosts: options.hosts, net, virtual_time: options.virtual_time, numbers_nodes: options.events, canvas_words: options.canvas_words, limit: MAX_PAGES })
     Browser {
         options: move options, net, windows, folder: Folder { path: "", by_guid: false }, downloads: [], saved_guids: [], offered: [], opened: [], tabs: [], next: 0, queue: [], waiting: [], batches: [], last_batch: 0
-        replies: [], outbox, seeks: [], films: [], casts: [], unshown: .None, owes_pages: false, places: [], permissions: [], stores: [], boards: [], fleets: [], services: Services.new(), walks: [], last_walk: 0, secrets: .None, profile: .None, warnings: [], shows_profile: false
+        replies: [], outbox, seeks: [], films: [], casts: [], unshown: .None, owes_pages: false, places: [], awaited: .None, permissions: [], stores: [], boards: [], fleets: [], services: Services.new(), walks: [], last_walk: 0, secrets: .None, profile: .None, warnings: [], shows_profile: false
     }
 }
 
@@ -405,6 +413,7 @@ pub fn Browser.turn(mut b: Browser) -> Turn
         }
         b.places.push(place)
     }
+    if b.decide_first() { return .Ran }
     // A client that asks again as soon as it has an answer must not keep the pages from their own work.
     if b.owes_pages || b.is_ahead() {
         b.owes_pages = false
@@ -450,7 +459,14 @@ pub fn Browser.turn(mut b: Browser) -> Turn
             return .Ran
         }
         b.owes_pages = true
+        if !waits_in_line(e.command) { for i in 0..b.tabs.len() { if b.tabs[i].id == e.page { b.tabs[i].looked = .None } } }
+        let look: Option<(u32, u32, str, Sense)> = match e.command { .Inspect { session, message } => match sense_of(message) { .Some(s) => .Some((e.page, session, message.clone(), s)), .None => .None }, _ => .None }
+        // The answer is looked at, and what came before it goes out before it.
+        if look.is_some() { let _ = b.collect_inspected() }
+        // What a command does to the page can be what a look waits for.
+        if look.is_none() { b.stir_looks(e.page, true) }
         b.start(e, .None)
+        if move look is .Some((page, session, message, sense)) { b.keep_look(page, session, message, sense) }
         let _ = b.tend_windows()
         let _ = b.collect_inspected()
         return .Ran
@@ -467,6 +483,27 @@ pub fn Browser.turn(mut b: Browser) -> Turn
     left
 }
 
+/// Lets a request go on, or answers it, as soon as the client said so. In Chromium that is no affair of the page's, so
+/// it doesn't wait for the page's tasks and for what the client asked its scripts before. A script that comes later than
+/// it could has an app draw itself later, maybe between two steps of a test.
+priv fn Browser.decide_first(mut b: Browser) -> bool
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder }
+{
+    let at: u64 = 0
+    while at < b.queue.len() && !(b.queue[at].command is .Decide { .. } | .DecideLogin { .. }) {
+        // Others can be about the requests too.
+        if waits_in_line(b.queue[at].command) && !(b.queue[at].command is .Inspect { .. } | .Evaluate { .. }) { return false }
+        at += 1
+    }
+    let next: Result<nt.proto.Envelope, std.NotFound> = try b.queue.remove(at)
+    let .Ok(e) = move next else { return false }
+    let _: Result<Option<u64>, std.NotFound> = try b.places.remove(at)
+    let blob: Vec<u8> = []
+    let done: Result<Step, nt.proto.Failure> = try execute(mut b, e.page, e.command, mut blob)
+    b.answer(e.id, .None, match move done { .Err(f) => .Failed { failure: f }, .Ok(_) => .Done }, blob)
+    true
+}
+
 /// Whether a page has the elements of its new document, but the scripts between them have not run yet. No
 /// command may find it so.
 priv fn Browser.is_ahead(b: Browser) -> bool { b.tabs.any({ t => t.host.page.with({ mut p => p.is_ahead() }) == .Some(true) }) }
@@ -475,7 +512,7 @@ priv fn Browser.is_ahead(b: Browser) -> bool { b.tabs.any({ t => t.host.page.wit
 priv fn Browser.turn_pages(mut b: Browser) -> Turn
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder }
 {
-    let wake: Option<u64> = .None
+    let wake = b.end_looks()
     let network = false
     for k in 0..b.tabs.len() {
         let i = (b.next + k) % b.tabs.len()
@@ -696,7 +733,7 @@ priv fn Browser.turn_tab(mut b: Browser, i: u64) -> Turn
         let _ = h.realm({ mut r => r.time.jump(r.time.now + clock.saturating_sub(since)) })
         b.tabs[i].online_since = clock
     }
-    nt.script.watch_frames(h, b.is_seen(page))
+    nt.script.watch_frames(h, b.is_seen(page), b.is_cast_full(page))
     let did = nt.script.turn(h)
     // How long a page's own work takes is not a server's delay, and must not use up its time.
     if did == .Ran && b.tabs[i].online_since > 0 { b.tabs[i].online_since = std.sys.Clock.now() }
@@ -712,6 +749,7 @@ priv fn Browser.turn_tab(mut b: Browser, i: u64) -> Turn
     b.report_changes(i)
     let time = h.realm({ mut r => r.time }) ?? nt.script.Timeline.new(true, 0)
     if did == .Ran {
+        b.stir_looks(page, false)
         let _ = b.follow_page(page)
         if !time.stepped { let _ = b.show(i, .Live) }
         let late = b.waiting.any({ w => w.e.page == page && time.now >= w.limit })
@@ -719,6 +757,7 @@ priv fn Browser.turn_tab(mut b: Browser, i: u64) -> Turn
         return .Ran
     }
     let .Wait { until } = did else { return .Ran }
+    if !b.looks.is_empty() && b.look_again(i, until) { return .Ran }
     let limit: Option<u64> = .None
     let advancing = false
     for w in b.waiting {
@@ -818,7 +857,7 @@ priv fn Browser.report_phases(mut b: Browser, i: u64) needs { std.sys.Clock, nt.
 }
 
 /// See [[Outbox.collect_inspected]].
-priv fn Browser.collect_inspected(mut b: Browser) -> bool needs { std.sys.Clock, nt.script.Js, nt.text.Shaper } {
+fn Browser.collect_inspected(mut b: Browser) -> bool needs { std.sys.Clock, nt.script.Js, nt.text.Shaper } {
     let _ = b.tell_calls()
     if b.options.events { for i in 0..b.tabs.len() { b.look_at_frames(i) } }
     let any = b.hear_services()
@@ -828,6 +867,14 @@ priv fn Browser.collect_inspected(mut b: Browser) -> bool needs { std.sys.Clock,
     if b.options.events { for i in 0..b.tabs.len() { b.tell_intents(i) } }
     any = b.outbox.collect_inspected() || any
     if b.options.events { for i in 0..b.tabs.len() { b.report_frame_phases(i) } }
+    let awaited = b.outbox.awaited()
+    if awaited != b.awaited {
+        for t in b.tabs {
+            if b.awaited is .Some(id) && id == t.id { nt.script.await_script(t.host, false) }
+            if awaited is .Some(id) && id == t.id { nt.script.await_script(t.host, true) }
+        }
+        b.awaited = awaited
+    }
     any
 }
 
@@ -859,7 +906,9 @@ priv fn hand_in(mut b: Browser, page: u32, command: nt.proto.Command) -> Step
     match command {
         .Inspect { session, message } => {
             b.outbox.add_session(session, page)
+            b.outbox.ask(session, page, message)
             if is_user_gesture(message) { nt.script.activate(h) }
+            if message.len() < 4000 && message.contains("\"Runtime.addBinding\"") { b.tabs[i].binds = true }
             nt.script.inspect(h, session, std.bytes.of_str(message))
         }
         .Touch { kind, points, modifiers } => {
@@ -1677,7 +1726,14 @@ priv fn Browser.advance_document(mut b: Browser, i: u64) -> bool
             if is_open { next.expect_rest(id, is_cut) }
             let mime = head.mime()
             let shown: Result<nt.page.Fetched, nt.page.LoadFailed> = try next.show(head, move body)
+            let is_lonely = b.windows.is_sandboxed(b.tabs[i].window) && next.opener_policies.any({ x => x.kind != .Anyone })
             match move shown {
+                // No document in a sandbox gets to choose its company.
+                .Ok(_) if is_lonely => {
+                    reason = "net::ERR_BLOCKED_BY_RESPONSE"
+                    next.close_images()
+                    b.part_ways(i)
+                }
                 .Ok(file) => {
                     b.commit(i, document, how, sender, move next, file, nt.net.Url.parse(url, .None) ?? nt.net.Url.blank(), move mime)
                     return true
@@ -1713,7 +1769,12 @@ priv fn Browser.commit(mut b: Browser, i: u64, document: u32, how: Arrival, send
 {
     let page = b.tabs[i].id
     let old = b.tabs[i].host
-    let legacy = b.windows.take_legacy(b.tabs[i].window, file.url)
+    if !file.url.is_http() {
+        next.opener_policies = [sender.opener_policy.clone()]
+        next.set_embedding(sender.embedding, sender.is_isolated)
+    }
+    let parts = b.windows.parts_ways(b.tabs[i].window, next.opener_policies)
+    let legacy = if parts { nt.script.Legacy.none() } else { b.windows.take_legacy(b.tabs[i].window, file.url) }
     let own = nt.script.origin_of(old.page.with({ mut p => p.asker() }) ?? nt.net.Url.blank())
     let is_kin = own == nt.script.origin_of(file.url)
     // A way over another origin says nothing either, and a sandbox can give the next one an origin of its own.
@@ -1726,7 +1787,7 @@ priv fn Browser.commit(mut b: Browser, i: u64, document: u32, how: Arrival, send
     old.close_pictures()
     // `window.name` stays when the origin does.
     // The first empty document of a window only holds the place for the one that was asked for.
-    let name = if is_kin || b.windows.has_opener(b.tabs[i].window) || b.tabs[i].past.last_key == 1 && b.tabs[i].url.scheme == "about" { old.with_web({ mut w => w.subframes.name.clone() }) ?? "" } else { "" }
+    let name = if parts { "" } else if is_kin || b.windows.has_opener(b.tabs[i].window) || b.tabs[i].past.last_key == 1 && b.tabs[i].url.scheme == "about" { old.with_web({ mut w => w.subframes.name.clone() }) ?? "" } else { "" }
     let last_document = old.with_web({ mut w => w.subframes.last_document }) ?? 0
     let before = old.realm({ mut r => r.time.now }) ?? 0
     let left = nt.script.trail(old)
@@ -1756,6 +1817,7 @@ priv fn Browser.commit(mut b: Browser, i: u64, document: u32, how: Arrival, send
             giver = nt.script.giver_key(old)
         }
     }
+    next.shelter(next.maker())
     // A script of the driver's must see the document empty, and a service worker hear of every request.
     let context = b.net.with({ mut s => s.context_of(next.net_owner) }) ?? 0
     let is_served = b.fleets.any({ x => x.0 == context && x.1.covers(url) })
@@ -1774,6 +1836,7 @@ priv fn Browser.commit(mut b: Browser, i: u64, document: u32, how: Arrival, send
     b.join_context(host)
     if b.tabs[i].loading is .Some(l) { nt.script.start_from(host, l.since) }
     if is_kin && will.is_none() && b.net.with({ mut s => s.document_start(owner) }) is .Some(.Some((_, true))) { nt.script.follow_from(host, (leaves_at, has_left)) }
+    if parts { b.part_ways(i) }
     b.windows.show(b.tabs[i].window, host)
     nt.script.hand_over(host, move legacy)
     if b.tabs[i].catches_files { nt.script.catch_choosers(host, true) }
@@ -1809,6 +1872,18 @@ priv fn Browser.commit(mut b: Browser, i: u64, document: u32, how: Arrival, send
     if move will is .Some(w) { nt.script.take_will(host, w) }
     b.arrive(i, how, sender, move left)
     for s in b.tabs[i].scripts.clone() { b.run_init(i, s) }
+}
+
+/// Makes the window of a tab a new one, with its `sessionStorage`. For all who knew the old one, that is closed.
+priv fn Browser.part_ways(mut b: Browser, i: u64) {
+    let (was, now) = (b.tabs[i].window, b.windows.sever(b.tabs[i].window))
+    for x in b.stores {
+        let _ = x.1.with() { mut s =>
+            s.copy_session(was, now)
+            s.close_tab(was)
+        }
+    }
+    b.tabs[i].window = now
 }
 
 /// Whether a script does nothing. Playwright sends one that only names itself, to get a world of its own.

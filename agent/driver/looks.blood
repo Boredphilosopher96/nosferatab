@@ -1,0 +1,248 @@
+/// Looks of Playwright's that wait here until they come true.
+///
+/// An assertion such as `toBeVisible`, or an action on an element that isn't there yet, asks the page the same thing
+/// again and again: at once, then after 20, 50, 100, 100 and every 500 ms. So what is there after 280 ms is seen after
+/// 770, and most of a test is spent asleep in Node. The questions only read, so the browser can ask them itself: it
+/// keeps one whose answer is "not yet", asks it again whenever the page comes to rest after it did something, and
+/// answers as soon as it is true. Playwright then goes on as if it had looked at that moment. An answer that
+/// doesn't come true goes out after [[LOOK_NS]], which is sooner than Playwright would have looked again, or at once
+/// when nothing is on its way that could change it.
+///
+/// Meanwhile nobody does anything to the page, so it doesn't have to wait for its own timers either: its clock
+/// moves on to the next one, see [[nt.script.turn_ahead]]. The question is asked between any two, so no state
+/// that lasts for some time is passed over.
+namespace nt.driver
+
+/// How long a question stays here, on the system clock.
+priv const LOOK_NS: u64 = 400_000_000
+
+/// How much page time a page can go without during one of them.
+priv const AHEAD_NS: u64 = 1_000_000_000
+
+/// A question that was answered with "not yet".
+struct HeldLook {
+    page: u32
+    document: u32
+    session: u32
+    id: u64
+    message: str
+    sense: Sense
+    /// The last answer.
+    last: str
+    until: u64
+    /// What is left of [[AHEAD_NS]].
+    ahead: u64
+    /// The page did something since the last answer.
+    is_stale: bool
+    /// What the page was like then. None if that can't tell whether the answer is another one now.
+    seen: Option<State>
+}
+
+/// What an answer can depend on. An app that moves something runs many tasks and frames that change none of it, and
+/// a question costs more than most of them.
+@derive(Copy, Eq)
+priv struct State {
+    doc: u64
+    /// Styles, layouts and scrolling.
+    looks: u64
+    stale: nt.page.Stale
+    focus: nt.base.NodeId
+}
+
+/// None with frames in the page, which have documents of their own.
+priv fn state_of(h: nt.script.Host) -> Option<State> {
+    if h.with_web({ mut w => w.subframes.is_empty() }) != .Some(true) { return .None }
+    h.page.with({ mut p => State { doc: p.doc.version(), looks: p.looks_version(), stale: p.stale, focus: p.states.focus } })
+}
+
+/// What answer a look is waiting for.
+@derive(Copy, Eq, Show)
+enum Sense {
+    /// Any element that fits.
+    Found
+    /// The same, but this may be somebody waiting for an element to go. That look is not repeated.
+    FoundOnceMore
+    /// `matches` must be this. `by_absence` when that is also so without an element.
+    Matches { wanted: bool, by_absence: bool }
+}
+
+/// What Playwright's functions in the page answer when no element fits the selector.
+priv const NO_ELEMENT: str = "\"value\":\"--playwright--no--result--value--\""
+
+/// What Playwright waits for with this message to V8's inspector. None if it isn't one that it repeats until
+/// the answer changes, or if that can't be told. The code is known by its text. Quotes inside
+/// strings are escaped, so what a test or a page says can't be taken for an argument.
+fn sense_of(message: view str) -> Option<Sense> {
+    if !message.contains("\"Runtime.callFunctionOn\"") || !message.contains("{\"k\":\"functionText\"") { return .None }
+    if message.contains("await injected.expect(elements[0]") {
+        let is_not = message.contains("{\"k\":\"isNot\",\"v\":true}")
+        if !is_not && !message.contains("{\"k\":\"isNot\",\"v\":false}") { return .None }
+        let mark = "{\"k\":\"expression\",\"v\":\"to."
+        if !message.contains(mark) { return .None }
+        let rest = message[(message.find(mark) ?? 0) + mark.len()..]
+        let kind = rest[..rest.find("\"") ?? 0]
+        let by_absence = if kind == "have.count" {
+            // Compared as text: a count is a whole number.
+            message.contains("{\"k\":\"expectedNumber\",\"v\":0}") != is_not
+        } else if kind.ends_with(".array") { return .None } else if is_not { kind == "be.visible" || kind == "be.attached" || kind == "be.in.viewport" } else { kind == "be.hidden" || kind == "be.detached" }
+        return .Some(.Matches { wanted: !is_not, by_absence })
+    }
+    // How an action finds its element, and what reads or changes one through a function.
+    if message.contains("Proceeding with the first one") && message.contains("injected.utils.isElementVisible(element") { return .Some(.FoundOnceMore) }
+    if message.contains("Proceeding with the first one") && message.contains("success: !!element") || message.contains("{\"k\":\"callbackText\"") { return .Some(.Found) }
+    .None
+}
+
+/// Whether this answer means that Playwright would look again. Not for an error, which it reports.
+fn is_not_yet(answer: view str, sense: Sense) -> bool {
+    if !answer.contains("\"result\":{\"result\":{") || answer.contains("\"exceptionDetails\":{") { return false }
+    if answer.contains(NO_ELEMENT) { return !(sense is .Matches { by_absence: true, .. }) }
+    match sense {
+        .Found | .FoundOnceMore => answer.contains("{\"k\":\"success\",\"v\":false}")
+        .Matches { wanted, .. } => answer.contains(if wanted { "{\"k\":\"matches\",\"v\":false}" } else { "{\"k\":\"matches\",\"v\":true}" })
+    }
+}
+
+/// The number of a message to the inspector, which clients write first.
+priv fn id_of(message: view str) -> Option<u64> {
+    if !message.starts_with("{\"id\":") { return .None }
+    let out: u64 = 0
+    let some = false
+    for c in std.bytes.of_str(message[6..std.num.min(message.len(), 26)]) {
+        if !(c >= '0' && c <= '9') { break }
+        out = out * 10 + (c - '0').to_u64()
+        some = true
+    }
+    if some { .Some(out) } else { .None }
+}
+
+/// After the command ran: keeps it if it is a look whose answer is "not yet".
+fn Browser.keep_look(mut b: Browser, page: u32, session: u32, move message: str, sense: Sense) needs { std.sys.Clock, nt.script.Js } {
+    let .Some(id) = id_of(message) else { return }
+    let .Some(i) = b.tabs.find_index({ t => t.id == page }) else { return }
+    if b.tabs[i].host.realm({ mut r => r.time.stepped }) != .Some(false) { return }
+    let now = std.sys.Clock.now()
+    let repeats = false
+    if sense == .FoundOnceMore {
+        let body = message[(message.find(",") ?? 0)..]
+        // Playwright's pauses are 20 ms and more.
+        repeats = b.tabs[i].looked is .Some(l) && l.0 == body && now >= l.1 + 19_000_000
+        b.tabs[i].looked = .Some((body.clone(), now))
+    } else { b.tabs[i].looked = .None }
+    let .Some(answer) = b.outbox.take_answer(session, id) else { return }
+    if !is_not_yet(answer, sense) || sense == .FoundOnceMore && !repeats {
+        b.outbox.put_answer(session, page, answer)
+        return
+    }
+    // A function of the test's own can answer the page at any time.
+    let ahead = if b.tabs[i].binds { 0 } else { AHEAD_NS }
+    b.looks.push(HeldLook { page, document: b.tabs[i].document, session, id, message, sense, last: answer, until: now + LOOK_NS, ahead, is_stale: false, seen: state_of(b.tabs[i].host) })
+}
+
+/// Gives the last answer to looks whose time is over or whose document is gone, and says when the next one's is.
+/// A page that waits for its driver, at a dialog or before it goes on, can't come to anything either.
+fn Browser.end_looks(mut b: Browser) -> Option<u64> needs { std.sys.Clock } {
+    if b.looks.is_empty() { return .None }
+    let now = std.sys.Clock.now()
+    let next: Option<u64> = .None
+    for l in move std.mem.take(mut b.looks) {
+        let waits = b.tabs.any({ t => t.id == l.page && t.document == l.document && !t.held && t.asking.is_none() })
+        if waits && now < l.until {
+            next = .Some(std.num.min(next ?? l.until, l.until))
+            b.looks.push(move l)
+        } else if b.tabs.any({ t => t.id == l.page }) { b.outbox.put_answer(l.session, l.page, l.last) }
+    }
+    next
+}
+
+/// The page did something, or a driver something to it, so that a look can have another answer.
+fn Browser.stir_looks(mut b: Browser, page: u32, by_driver: bool) {
+    for k in 0..b.looks.len() {
+        if b.looks[k].page != page { continue }
+        b.looks[k].is_stale = true
+        if by_driver { b.looks[k].seen = .None }
+    }
+}
+
+/// For a page that has nothing to do before `at`: asks again what may have changed, and otherwise lets the page
+/// go on without the time until then. Answers whether anything came of it.
+fn Browser.look_again(mut b: Browser, i: u64, at: Option<u64>) -> bool
+    needs { std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.script.Js, nt.text.Shaper }
+{
+    let page = b.tabs[i].id
+    let h = b.tabs[i].host
+    let ahead: Option<u64> = .None
+    for k in 0..b.looks.len() {
+        if b.looks[k].page != page { continue }
+        if b.looks[k].is_stale && b.looks[k].seen is .Some(s) && state_of(h) == .Some(s) { b.looks[k].is_stale = false }
+        if b.looks[k].is_stale {
+            b.looks[k].is_stale = false
+            let (session, id) = (b.looks[k].session, b.looks[k].id)
+            // What came before the answer is told before it.
+            let _ = b.collect_inspected()
+            nt.script.show_before_change(h)
+            let task = nt.script.begin_task(h)
+            nt.script.inspect(h, session, std.bytes.of_str(b.looks[k].message))
+            nt.script.end_task(h, task, "command of a driver")
+            nt.script.show_changed(h)
+            let answer = b.outbox.take_answer(session, id)
+            if answer is .Some(a) && is_not_yet(a, b.looks[k].sense) {
+                b.looks[k].last = a.clone()
+                b.looks[k].seen = state_of(h)
+            } else {
+                let over: Result<HeldLook, std.NotFound> = try b.looks.remove(k)
+                // A world that is gone answered "not yet" when it was still there.
+                if move over is .Ok(l) {
+                    let told = if answer is .Some(a) && a.contains("\"result\":{") { a.clone() } else { l.last.clone() }
+                    b.outbox.put_answer(session, page, move told)
+                }
+                return true
+            }
+        }
+        ahead = .Some(std.num.min(ahead ?? b.looks[k].ahead, b.looks[k].ahead))
+    }
+    let .Some(most) = ahead else { return false }
+    let .Some(passed) = nt.script.turn_ahead(h, most) else { return b.end_vain_looks(i, at) }
+    for k in 0..b.looks.len() { if b.looks[k].page == page { b.looks[k].ahead -= passed } }
+    b.stir_looks(page, false)
+    true
+}
+
+/// Ends the looks at a page that nothing can change for as long as they would stay: no answer is on its way, no
+/// connection is open, and its next timer is far off. Playwright may have to give up by then.
+priv fn Browser.end_vain_looks(mut b: Browser, i: u64, at: Option<u64>) -> bool {
+    let h = b.tabs[i].host
+    let (awaited, online) = nt.script.network_state(h)
+    let now = h.realm({ mut r => r.time.now }) ?? 0
+    if awaited || online || !nt.script.is_alone(h) || b.tabs[i].loading.is_some() || at is .Some(next) && next < now + LOOK_NS { return false }
+    for k in 0..b.looks.len() { if b.looks[k].page == b.tabs[i].id { b.looks[k].until = 0 } }
+    true
+}
+
+test "what Playwright waits for is read from its message" {
+    let start = "{\"id\":88,\"method\":\"Runtime.callFunctionOn\",\"params\":{\"arguments\":[{\"value\":{\"o\":[{\"k\":\"functionText\",\"v\":\""
+    let expect = "$start{ return { log: log2, ...await injected.expect(elements[0], options2, elements) }; }\"},"
+    assert sense_of("$expect{\"k\":\"expression\",\"v\":\"to.be.visible\"},{\"k\":\"isNot\",\"v\":false}]}}]}}") == .Some(.Matches { wanted: true, by_absence: false })
+    assert sense_of("$expect{\"k\":\"expression\",\"v\":\"to.be.visible\"},{\"k\":\"isNot\",\"v\":true}]}}]}}") == .Some(.Matches { wanted: false, by_absence: true })
+    assert sense_of("$expect{\"k\":\"expression\",\"v\":\"to.be.hidden\"},{\"k\":\"isNot\",\"v\":false}]}}]}}") == .Some(.Matches { wanted: true, by_absence: true })
+    assert sense_of("$expect{\"k\":\"expression\",\"v\":\"to.have.count\"},{\"k\":\"expectedNumber\",\"v\":0},{\"k\":\"isNot\",\"v\":false}]}}]}}") == .Some(.Matches { wanted: true, by_absence: true })
+    assert sense_of("$expect{\"k\":\"expression\",\"v\":\"to.have.count\"},{\"k\":\"expectedNumber\",\"v\":3},{\"k\":\"isNot\",\"v\":true}]}}]}}") == .Some(.Matches { wanted: false, by_absence: true })
+    assert sense_of("$expect{\"k\":\"expression\",\"v\":\"to.have.text.array\"},{\"k\":\"isNot\",\"v\":false}]}}]}}").is_none()
+    assert sense_of("$start Proceeding with the first one: return { log: log3, success: !!element4 }\"}]}}]}}") == .Some(.Found)
+    assert sense_of("$start Proceeding with the first one: const visible2 = element4 ? injected.utils.isElementVisible(element4) : false; \"}]}}]}}") == .Some(.FoundOnceMore)
+    // `isVisible` answers for the moment.
+    assert sense_of("${start}injected.elementState(elements[0], \\\"visible\\\").matches\"}]}}]}}").is_none()
+    assert id_of("{\"id\":88,\"method\"") == .Some(88) && id_of("{\"method\"").is_none()
+}
+
+test "an answer is true, not yet true or an error" {
+    let visible = Sense.Matches { wanted: true, by_absence: false }
+    let gone = Sense.Matches { wanted: false, by_absence: true }
+    let no = "{\"id\":1,\"result\":{\"result\":{\"type\":\"object\",\"value\":{\"o\":[{\"k\":\"matches\",\"v\":false}],\"id\":1}}}}"
+    let yes = no.replace("false", "true")
+    let none = "{\"id\":1,\"result\":{\"result\":{\"type\":\"string\",\"value\":\"--playwright--no--result--value--\"}}}"
+    assert is_not_yet(no, visible) && !is_not_yet(yes, visible) && is_not_yet(yes, gone) && !is_not_yet(no, gone)
+    assert is_not_yet(none, visible) && !is_not_yet(none, gone) && is_not_yet(none, .Found)
+    assert !is_not_yet("{\"id\":1,\"error\":{\"code\":-32000}}", visible)
+    assert !is_not_yet("{\"id\":1,\"result\":{\"result\":{\"type\":\"object\"},\"exceptionDetails\":{\"exceptionId\":1}}}", .Found)
+}

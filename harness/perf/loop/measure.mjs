@@ -1,6 +1,6 @@
 // Times what people and agents do with Playwright, in Chromium and in ours. The README says what it means.
 //
-//   node harness/perf/loop/measure.mjs --browser out/nosferatab [--only regression,plain,ci,memory,dev,recordings,compare] [--runs 3] [--json FILE]
+//   node harness/perf/loop/measure.mjs --browser out/nosferatab [--only regression,plain,passing,ci,memory,dev,recordings,compare] [--runs 3] [--json FILE]
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -12,7 +12,7 @@ import { fetchLightpanda } from '../browsers.mjs'
 import { fetchChromium } from '../../runner/lib/chromium.mjs'
 
 const HERE = import.meta.dirname
-const { values: opt } = parseArgs({ options: { browser: { type: 'string' }, only: { type: 'string', default: 'regression,plain,ci,memory,dev,recordings,compare' }, runs: { type: 'string', default: '3' }, json: { type: 'string' }, names: { type: 'string', default: 'chromium,ours' } } })
+const { values: opt } = parseArgs({ options: { browser: { type: 'string' }, only: { type: 'string', default: 'regression,plain,passing,ci,memory,dev,recordings,compare' }, runs: { type: 'string', default: '3' }, json: { type: 'string' }, names: { type: 'string', default: 'chromium,ours' } } })
 const RUNS = Number(opt.runs), WORK = fs.mkdtempSync(path.join(os.tmpdir(), 'loop-'))
 // Our browser keeps its data here instead of in the home folder of whoever runs this.
 process.env.NOSFERATAB_HOME = fs.mkdtempSync(path.join(WORK, 'home-'))
@@ -64,7 +64,7 @@ async function suite(name, site, { args = [], env = {}, watch = 0, memory = fals
   const from = performance.timeOrigin + performance.now()
   const p = spawn('node', ['node_modules/@playwright/test/cli.js', 'test', ...args], { cwd: HERE, stdio: ['ignore', 'pipe', 'inherit'], env: {
     ...process.env, BROWSER: browsers[name], BASE_URL: site.url, OUT: out, FORCE_COLOR: '0', ...(watch && { LOOP_WATCH: notes }),
-    NODE_OPTIONS: `--require ${HERE}/watch.cjs`, ...env,
+    NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --require ${HERE}/watch.cjs`, ...env,
   } })
   let log = ''
   p.stdout.on('data', (d) => { log += d })
@@ -79,7 +79,34 @@ async function suite(name, site, { args = [], env = {}, watch = 0, memory = fals
   const walk = (s) => { for (const x of s.specs ?? []) specs.push(x); (s.suites ?? []).forEach(walk) }
   report.suites.forEach(walk)
   const failed = specs.filter((s) => !s.ok).map((s) => s.title)
-  return { from, to, ms: to - from, out, log, failed, passed: report.stats.expected, eye: seen && JSON.parse(seen), notes: fs.readdirSync(notes).map((f) => JSON.parse(fs.readFileSync(path.join(notes, f), 'utf8'))) }
+  const tries = specs.flatMap((s) => s.tests.flatMap((t) => t.results.map((r) => ({ ...r, title: s.title })))).filter((r) => r.workerIndex >= 0).map((r) => ({ title: r.title, lane: r.parallelIndex, worker: r.workerIndex, from: Date.parse(r.startTime), to: Date.parse(r.startTime) + r.duration }))
+  return { from, to, ms: to - from, out, log, tries, failed, passed: report.stats.expected, eye: seen && JSON.parse(seen), notes: fs.readdirSync(notes).map((f) => JSON.parse(fs.readFileSync(path.join(notes, f), 'utf8'))) }
+}
+
+// Where the time of a run with several workers goes: what the worker that is ready last does, one after the other. Only
+// that decides how long the run takes, however busy the others are.
+function lastLane(r) {
+  const first = r.tries.toSorted((a, b) => a.from - b.from), end = Math.max(...first.map((t) => t.to))
+  const lane = first.filter((t) => t.lane === first.find((x) => x.to === end).lane)
+  const ms = { tests: 0, between: 0, starts: 0 }
+  for (const [i, t] of lane.entries()) {
+    ms.tests += t.to - t.from
+    if (i) ms[t.worker === lane[i - 1].worker ? 'between' : 'starts'] += t.from - lane[i - 1].to
+  }
+  return { 'until the first test, ms': first[0].from - r.from, 'last lane until its first test, ms': lane[0].from - first[0].from, 'last lane in tests, ms': ms.tests, 'last lane between tests, ms': ms.between, 'last lane, new workers, ms': ms.starts, 'after the last test, ms': r.to - end }
+}
+
+function printLanes(name, r) {
+  console.log(`\n${name}, last run, ms after its start (| is a new worker):`)
+  const seen = new Map()
+  for (const t of r.tries.toSorted((a, b) => a.from - b.from)) {
+    if (!seen.has(t.lane)) seen.set(t.lane, { text: '' })
+    const l = seen.get(t.lane)
+    l.text += `${l.worker === t.worker ? '' : ' |'} ${Math.round(t.from - r.from)}-${Math.round(t.to - r.from)} ${t.title},`
+    l.worker = t.worker
+  }
+  for (const l of seen.values()) console.log(`-${l.text}`)
+  console.log(`- end ${Math.round(r.ms)}`)
 }
 
 // Joins intervals into ones that don't meet.
@@ -164,17 +191,20 @@ try {
     })
     table('The full suite, 1 worker, no videos or traces', results.plain)
   }
-  if (only.has('ci')) {
-    results.ci = await each(async (name) => {
+  // The usual case before a deployment, and the one that shows what a failure leaves behind.
+  for (const [part, title, env] of [['passing', 'Full suite as in CI, 4 workers, every test passes', {}], ['ci', 'Full suite as in CI, 4 workers, 2 tests fail twice', { BROKEN: '1' }]]) {
+    if (!only.has(part)) continue
+    results[part] = await each(async (name) => {
       const rows = []
       for (let i = 0; i < RUNS; i++) {
-        const r = await suite(name, after, { watch: 50, args: ['--ignore-snapshots'], env: { WORKERS: '4', RETRIES: '1', BROKEN: '1' } })
+        const r = await suite(name, after, { watch: 50, args: ['--ignore-snapshots'], env: { WORKERS: '4', RETRIES: '1', ...env } })
         const kept = fs.readdirSync(path.join(r.out, 'results'), { recursive: true })
-        rows.push({ passed: r.passed, failed: r.failed.length, 'whole run, ms': r.ms, 'CPU of the browser, ms': r.eye.cpuMs.browser, 'CPU of Node, ms': r.eye.cpuMs.node, 'CPU of ffmpeg, ms': r.eye.cpuMs.ffmpeg, traces: kept.filter((f) => f.endsWith('.zip')).length, videos: kept.filter((f) => f.endsWith('.webm')).length })
+        rows.push({ passed: r.passed, failed: r.failed.length, 'whole run, ms': r.ms, 'CPU of the browser, ms': r.eye.cpuMs.browser, 'CPU of Node, ms': r.eye.cpuMs.node, 'CPU of ffmpeg, ms': r.eye.cpuMs.ffmpeg, traces: kept.filter((f) => f.endsWith('.zip')).length, videos: kept.filter((f) => f.endsWith('.webm')).length, ...lastLane(r) })
+        if (i === RUNS - 1) printLanes(name, r)
       }
       return middle(rows)
     })
-    table('Full suite as in CI, 4 workers, 2 tests fail twice', results.ci)
+    table(title, results[part])
   }
   if (only.has('memory')) {
     results.memory = await each(async (name) => {
