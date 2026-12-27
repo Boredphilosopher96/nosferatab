@@ -14,8 +14,11 @@ import { fetchChromium } from '../../runner/lib/chromium.mjs'
 const HERE = import.meta.dirname
 const { values: opt } = parseArgs({ options: { browser: { type: 'string' }, only: { type: 'string', default: 'regression,plain,passing,ci,memory,dev,recordings,compare' }, runs: { type: 'string', default: '3' }, json: { type: 'string' }, names: { type: 'string', default: 'chromium,ours' } } })
 const RUNS = Number(opt.runs), WORK = fs.mkdtempSync(path.join(os.tmpdir(), 'loop-'))
+// Node then reads macOS's certificates on a thread that a short process waits for at its end.
+delete process.env.NODE_USE_SYSTEM_CA
 // Our browser keeps its data here instead of in the home folder of whoever runs this.
-process.env.NOSFERATAB_HOME = fs.mkdtempSync(path.join(WORK, 'home-'))
+// Scripts that `nosferatab compile` has kept are only in the folder that it was given.
+process.env.NOSFERATAB_HOME ??= fs.mkdtempSync(path.join(WORK, 'home-'))
 const only = new Set(opt.only.split(','))
 const browsers = Object.fromEntries(await Promise.all(opt.names.split(',').map(async (n) => [n, fs.realpathSync(n === 'ours' ? opt.browser : n === 'lightpanda' ? fetchLightpanda() : await fetchChromium('chrome-headless-shell'))])))
 

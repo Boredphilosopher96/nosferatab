@@ -1,0 +1,190 @@
+namespace nt.net
+
+const APP: str = "http://app.test/orders?days=30"
+const SCRIPT: str = "http://app.test/assets/index-1a2b.js"
+
+/// A browser context of its own, with a page that opens the app.
+fn visit(habits: HabitsRef) -> Session {
+    let s = Session.new()
+    s.set_habits(habits)
+    s.observe(true)
+    let _ = s.start(open_app())
+    s
+}
+fn open_app() -> Ask { Ask { mode: .Navigate, ..Ask.get(url(APP), .Document, 1, Url.blank()) } }
+fn script() -> Ask { load(SCRIPT, .Script, APP) }
+fn long_lived(body: str) -> Route { route("GET $SCRIPT", 200, [("Cache-Control", "public, max-age=31536000, immutable")], body) }
+
+fn open_at(habits: HabitsRef, at: str) -> Session needs { Fetcher, std.sys.Fs, std.sys.Clock } {
+    let s = Session.new()
+    s.set_habits(habits)
+    let _ = s.start(Ask { mode: .Navigate, ..Ask.get(url("http://app.test/$at"), .Document, 1, Url.blank()) })
+    settle_all(mut s)
+    s
+}
+
+/// Lets one context open the app and use its script.
+fn teach(habits: HabitsRef, srv: u64) needs { Fetcher, std.sys.Fs, std.sys.Clock } {
+    let s = visit(habits)
+    settle_all(mut s)
+    let _ = run(mut s, script())
+    let _ = asked(srv)
+}
+
+test "what the last visit needed is asked for with the document, and nobody hears of it" {
+    let srv = serve([ok("GET $APP", "page"), long_lived("code")])
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Fake(srv) } {
+        let habits = HabitsRef.open()
+        teach(habits, srv)
+        let s = visit(habits)
+        settle_all(mut s)
+        assert asked(srv) == "GET $APP\nGET $SCRIPT"
+        assert !told(mut s).contains("code")
+        assert !noted(mut s).contains("index-")
+        assert s.busy(1) == 0 && s.awaited(1) == 0 && !s.is_waiting() && s.logged() == 1
+        assert sent(srv, 3, "referer") == APP
+
+        // The page gets that answer, and all others hear of a request like any other.
+        assert run(mut s, script()) == "200 $SCRIPT Access.Basic code"
+        assert asked(srv).is_empty()
+        let plain = visit(HabitsRef.none())
+        settle_all(mut plain)
+        let _ = noted(mut plain)
+        let _ = run(mut plain, script())
+        assert noted(mut s) == noted(mut plain)
+        assert s.logged() == 2 && !s.log(1)[0].cached
+        habits.close()
+    }
+}
+
+test "a page that asks while the answer is on its way gets all of it" {
+    let srv = serve([ok("GET $APP", "page"), long_lived("code")])
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Fake(srv) } {
+        let habits = HabitsRef.open()
+        teach(habits, srv)
+        with_server(srv, { mut x => x.routes[1].body = "endless" })
+        let s = visit(habits)
+        settle_all(mut s)
+        assert !told(mut s).is_empty()
+        let id = s.start(script())
+        settle_all(mut s)
+        assert told(mut s).is_empty() && s.awaited(1) == 1
+        with_server(srv, { mut x => x.events.push(.Finished { id: RequestId { raw: id.raw - 1 }, timing: Timing.none(), received: 7 }) })
+        settle_all(mut s)
+        assert told(mut s) == "200 $SCRIPT Access.Basic endless"
+        habits.close()
+    }
+}
+
+test "early requests leave connections for the page" {
+    let names: Vec<str> = ["http://app.test/$i.js" for i in 0..6]
+    let routes = [ok("GET $APP", "page"), ok("GET http://app.test/api", "data")].to_vec()
+    for n in names { routes.push(route("GET $n", 200, [("Cache-Control", "max-age=60")], "code")) }
+    let srv = serve(move routes)
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Fake(srv) } {
+        let habits = HabitsRef.open()
+        let first = visit(habits)
+        settle_all(mut first)
+        for n in names { let _ = run(mut first, load(n, .Script, APP)) }
+        let _ = asked(srv)
+        // Nothing ends.
+        with_server(srv, { mut x => for r in 0..x.routes.len() { x.routes[r].body = "endless" } })
+        let s = visit(habits)
+        settle_all(mut s)
+        assert asked(srv) == "GET $APP\nGET ${names[0]}\nGET ${names[1]}\nGET ${names[2]}"
+        // A policy that has come by now would forbid the files that wait, but has nothing to report yet.
+        s.add_policies(1, read_policies([Header { name: "Content-Security-Policy", value: "script-src 'nonce-abc'" }], url(APP)))
+        let done = s.loads[1].id
+        with_server(srv, { mut x => x.events.push(.Finished { id: done, timing: Timing.none(), received: 7 }) })
+        settle_all(mut s)
+        assert asked(srv) == "GET ${names[3]}" && s.take_breaches(1).is_empty()
+        s.policies.clear()
+        // The page's own go at once, also for a file that waited for its turn.
+        let _ = s.start(load("http://app.test/api", .Fetch, APP))
+        let _ = s.start(load(names[5], .Script, APP))
+        let _ = s.start(load(names[0], .Script, APP))
+        settle_all(mut s)
+        assert asked(srv) == "GET http://app.test/api\nGET ${names[5]}"
+        s.close_owner(1)
+        habits.close()
+    }
+}
+
+test "a file that a page no longer uses is asked for once and then forgotten" {
+    let srv = serve([ok("GET $APP", "page"), long_lived("code")])
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Fake(srv) } {
+        let habits = HabitsRef.open()
+        teach(habits, srv)
+        for want in ["GET $APP\nGET $SCRIPT", "GET $APP"] {
+            let s = visit(habits)
+            settle_all(mut s)
+            assert asked(srv) == want
+        }
+        habits.close()
+    }
+}
+
+test "a file that is gone leaves no trace, and the page asks for itself" {
+    let srv = serve([ok("GET $APP", "page"), long_lived("code")])
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Fake(srv) } {
+        let habits = HabitsRef.open()
+        teach(habits, srv)
+        with_server(srv, { mut x => x.routes[1].status = 404 })
+        let s = visit(habits)
+        settle_all(mut s)
+        assert !noted(mut s).contains("404") && s.logged() == 1
+        let _ = told(mut s)
+        let _ = asked(srv)
+        assert run(mut s, script()).starts_with("404 ")
+        assert asked(srv) == "GET $SCRIPT"
+        habits.close()
+    }
+}
+
+test "nothing goes ahead that a driver wants to see first, or that may differ from person to person" {
+    let cases: [(str, str)] = [("Cache-Control", "no-store"), ("Cache-Control", "no-cache"), ("Cache-Control", "private, max-age=60"), ("Vary", "Accept, Cookie"), ("Set-Cookie", "a=1")]
+    for (name, value) in cases {
+        let headers = [(name.clone(), value.clone())].to_vec()
+        if name != "Cache-Control" { headers.push(("Cache-Control", "max-age=60")) }
+        let srv = serve([ok("GET $APP", "page"), route("GET $SCRIPT", 200, headers, "code")])
+        provide { std.sys.Clock.Fixed, std.sys.MemFs, Fake(srv) } {
+            let habits = HabitsRef.open()
+            teach(habits, srv)
+            let s = visit(habits)
+            settle_all(mut s)
+            assert asked(srv) == "GET $APP"
+            habits.close()
+        }
+    }
+    let srv = serve([ok("GET $APP", "page"), long_lived("code")])
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Fake(srv) } {
+        let habits = HabitsRef.open()
+        teach(habits, srv)
+        let s = visit(habits)
+        s.set(Settings { no_cache: true, ..Settings.new(1) })
+        settle_all(mut s)
+        assert asked(srv) == "GET $APP"
+        habits.close()
+    }
+}
+
+test "a page never opened before gets what all others of the app share" {
+    let srv = serve([ok("GET http://app.test/a", "page"), ok("GET http://app.test/b", "page"), ok("GET http://app.test/c", "page"), ok("GET http://app.test/d", "page"), long_lived("code"), route("GET http://app.test/a.js", 200, [("Cache-Control", "max-age=60")], "a")])
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Fake(srv) } {
+        let habits = HabitsRef.open()
+        let first = open_at(habits, "a")
+        let _ = run(mut first, load(SCRIPT, .Script, "http://app.test/a"))
+        let _ = run(mut first, load("http://app.test/a.js", .Script, "http://app.test/a"))
+        let second = open_at(habits, "b")
+        let _ = asked(srv)
+        let _ = run(mut second, load(SCRIPT, .Script, "http://app.test/b"))
+        assert asked(srv) == "GET $SCRIPT"
+        // This one doesn't use it, so no other page is asked again on a guess.
+        let third = open_at(habits, "c")
+        assert asked(srv) == "GET http://app.test/c\nGET $SCRIPT"
+        third.close_owner(1)
+        let _ = open_at(habits, "d")
+        assert asked(srv) == "GET http://app.test/d"
+        habits.close()
+    }
+}

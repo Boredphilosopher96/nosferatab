@@ -86,6 +86,24 @@ await session.send('WebAuthn.addVirtualAuthenticator', { options: {
 The page has to be on a name, such as `localhost`, not on an address such as `127.0.0.1`. The device lasts as long as the
 session.
 
+## A page with a camera
+
+**A video call needs a camera, and a test machine has none. What does the page get?** By default what it gets
+in Chromium on such a machine: `getUserMedia` fails with `NotFoundError`. Chromium has switches for tests, and
+they do the same here:
+
+```js
+await chromium.launch({ args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'] })
+```
+
+The first makes up one camera, three microphones and three loudspeakers with Chromium's names. The second lets
+every page use them. `context.grantPermissions(['camera', 'microphone'])` does too, as in Chrome with a window.
+The camera shows Chromium's green test picture at the size that the page asked for, in `video` elements, in
+screenshots and through `drawImage`. A real camera or microphone is never opened, with or without the switches.
+
+`canvas.captureStream()` works everywhere. Nothing sounds, and `RTCPeerConnection`, `MediaRecorder` and
+`AudioContext` are missing.
+
 ## Chrome's DevTools
 
 Start `nosferatab serve --port 9222 --allow-origin devtools://devtools`, take the `webSocketDebuggerUrl` of a
@@ -308,6 +326,13 @@ Each worker starts a new Node and a new browser, and Playwright starts a new wor
 begin by compiling the same scripts again. Two settings keep what was compiled, and need a folder that stays between
 runs: `NODE_COMPILE_CACHE=FOLDER` for Playwright's own scripts, 0.2 s of a run of 7 s, and `nosferatab compile` for
 the app's, a quarter of the processor time of a new browser's first page (see [Compiled scripts](compiled-scripts.md)).
+
+### Tests that read the server's request log
+
+A page that opens again in a new context gets the scripts, style sheets and fonts of its last visit together with its
+document. The page, Playwright's events, HAR files and traces show each request when the page makes it. The server sees it
+sooner, and after a new build it can see one request for each old file. Tests that count requests at the server can turn
+that off with `launchOptions: { args: ['--no-early-requests'] }`. API calls are never sent before the page makes them.
 
 ### Faster edits with Vite on a Mac
 

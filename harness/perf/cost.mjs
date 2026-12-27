@@ -38,7 +38,8 @@ for (const p of programs) if (!fs.existsSync(p)) usage(`there is no program ${p}
 const LIMIT = 3, LIMIT_WIDE = 6;
 const limits = new Map();
 // Cases that count as their lowest run, not the median: V8 only ever adds a collection, and does so in every third run.
-const lowest = new Set(['hover a React chart, 5 points', 'scroll a React table, 5 turns']);
+// The 5,000 rows take 388 or 399 million with the same program.
+const lowest = new Set(['build 5,000 rows', 'hover a React chart, 5 points', 'scroll a React table, 5 turns']);
 const EXPECTED = path.join(HERE, 'expected-cost.json');
 
 const rows = (n) => `<!doctype html><title>Rows</title><style>
