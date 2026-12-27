@@ -1,17 +1,24 @@
 #!/usr/bin/env bash
 # Checks program/large.c, which answers malloc for large blocks: threads take, grow, shrink and free blocks of all
-# sizes, also each other's, and every block must keep what was written to it. Takes some seconds.
+# sizes, also each other's, and every block must keep what was written to it. The system's own libraries must be able to
+# free, grow and measure these blocks, too. Takes some seconds.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cat > "$work/test.c" <<'C'
+#ifndef __APPLE__
+#define _GNU_SOURCE
+#endif
+#include <dlfcn.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #ifdef __APPLE__
 #include <malloc/malloc.h>
 #define usable malloc_size
@@ -71,8 +78,44 @@ static void *work(void *arg) {
   }
   return NULL;
 }
+void grow_strings(void);
+#ifdef __APPLE__
+/* What a library of the system does with a block that it was given: it calls the system's functions, not ours. */
+static void use_as_system(void) {
+  void (*sys_free)(void *) = (void (*)(void *))dlsym(RTLD_NEXT, "free");
+  void *(*sys_realloc)(void *, size_t) = (void *(*)(void *, size_t))dlsym(RTLD_NEXT, "realloc");
+  size_t (*sys_size)(const void *) = (size_t (*)(const void *))dlsym(RTLD_NEXT, "malloc_size");
+  if (sys_free == free) fail("this test doesn't reach the system's free");
+  for (int k = 0; k < 200; k++) {
+    Held h = {malloc((size_t)1 << 20), 1 << 17, (uint64_t)k << 32 | 7};
+    mark(&h, 0);
+    if (sys_size(h.p) < h.n * 8) fail("the system doesn't know how large a block is");
+    h.p = sys_realloc(h.p, h.n * 8 * 3);
+    if (!h.p) fail("the system can't grow a block");
+    check(&h, h.n - 1);
+    if (k % 2) sys_free(h.p); else malloc_zone_free(malloc_zone_from_ptr(h.p), h.p);
+  }
+  if (!malloc_zone_check(NULL)) fail("the system finds a zone broken");
+  malloc_zone_pressure_relief(NULL, 0);
+}
+#else
+static void use_as_system(void) {}
+#endif
+/* A child of a process with threads can go on using malloc. */
+static void use_in_child(void) {
+  pid_t child = fork();
+  if (!child) {
+    for (int i = 0; i < 20; i++) free(malloc((size_t)1 << (10 + i % 12)));
+    _exit(0);
+  }
+  int how = 1;
+  if (child < 0 || waitpid(child, &how, 0) != child || how) fail("a child can't use malloc");
+}
 int main(void) {
   size_t before = nosferatab_large_bytes();
+  use_as_system();
+  use_in_child();
+  grow_strings();
   pthread_t t[8];
   for (uintptr_t i = 0; i < 8; i++) pthread_create(&t[i], NULL, work, (void *)(i + 1));
   for (int i = 0; i < 8; i++) pthread_join(t[i], NULL);
@@ -81,5 +124,33 @@ int main(void) {
   puts("large blocks: 48,000 kept what was written to them");
 }
 C
-clang -O2 -Wall -Wextra -Werror "$work/test.c" program/large.c -pthread -o "$work/test"
+# V8's library for macOS has a private operator new like this one, which calls our malloc. A string that is reserved
+# here then grows inside the system's C++ library, which frees the old block with its own operator delete.
+cat > "$work/strings.cc" <<'C'
+#include <cstdio>
+#include <cstdlib>
+#include <new>
+#include <string>
+void *operator new(size_t n) { return malloc(n); }
+void operator delete(void *p) noexcept { free(p); }
+void operator delete(void *p, size_t) noexcept { free(p); }
+extern "C" void grow_strings() {
+  for (int k = 0; k < 100; k++) {
+    std::string s;
+    s.reserve(600 << 10);
+    while (s.size() < size_t(5) << 20) s.append("a piece of a long answer, ", 26);
+    for (size_t i = 0; i < s.size(); i += 26) if (s[i] != 'a') { fprintf(stderr, "large-test: a string lost what was in it\n"); abort(); }
+    std::string copy = s;
+    s.clear();
+    s.shrink_to_fit();
+    copy.resize(copy.size() * 2, 'b');
+  }
+}
+C
+link=()
+if [[ $(uname) == Darwin ]]; then link=('-Wl,-unexported_symbol,__Zn*' '-Wl,-unexported_symbol,__Zd*'); fi
+clang -O2 -Wall -Wextra -Werror -c "$work/test.c" -o "$work/test.o"
+clang -O2 -Wall -Wextra -Werror -c program/large.c -o "$work/large.o"
+clang++ -O2 -std=c++20 -Wall -Wextra -Werror -c "$work/strings.cc" -o "$work/strings.o"
+clang++ "$work"/{test,large,strings}.o -pthread -ldl ${link[@]+"${link[@]}"} -o "$work/test"
 "$work/test"
