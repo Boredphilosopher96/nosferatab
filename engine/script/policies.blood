@@ -8,17 +8,16 @@ pub struct PolicyNews { violation: nt.page.Violation, place: nt.page.Place }
 /// Tells the page, in a task of its own, and its driver.
 fn tell_violation(h: Host, move v: nt.page.Violation) needs { Js } {
     let place = place_of(.None)
-    if v.breach.directive == "script-src-attr" {}
-    else if v.line > 0 { place = nt.page.Place { function: "", url: h.page.with({ mut p => p.url.shown() }) ?? "", line: v.line, column: 1 } }
+    if v.line > 0 { place = nt.page.Place { function: "", url: h.page.with({ mut p => p.url.shown() }) ?? "", line: v.line, column: 1 } }
     else if v.breach.by is .Some(s) { place = nt.page.Place { function: "", url: s.url.clone(), line: s.line, column: s.column } }
-    else if Js.caller() is .Some(c) { place = place_of(.Some(c.from ?? c.at)) }
+    else if Js.caller() is .Some(c) { place = place_of(.Some(c.at)) }
     say_violation(h, v, place, false)
 }
 
 priv fn say_violation(h: Host, move v: nt.page.Violation, move place: nt.page.Place, is_thrown: bool) {
     let url = if place.url.is_empty() { h.page.with({ mut p => p.url.shown() }) ?? "" } else { place.url.clone() }
     // What `eval` throws says it already.
-    if v.breach.blocked != "eval" || v.breach.reports || !is_thrown { say(h, "security", if v.breach.reports { "info" } else { "error" }, v.breach.message, url, place.line) }
+    if !v.breach.blocked.ends_with("eval") || v.breach.reports || !is_thrown { say(h, "security", if v.breach.reports { "info" } else { "error" }, v.breach.message, url, place.line) }
     queue(h, .Web { job: .PolicyNews { news: PolicyNews { violation: v, place } } })
 }
 
@@ -33,29 +32,37 @@ fn say(h: Host, source: str, level: str, text: str, url: str, line: u32) {
 
 /// Has V8 follow the page's policies, before a script runs.
 fn settle_rules(h: Host) needs { Js } {
-    let rule = h.page.with() { mut p => if std.mem.replace(mut p.rules.is_new, false) { Option.Some((p.eval_rule() ?? "", p.watches_eval())) } else { Option.None } }
-    if rule is .Some(.Some((error, is_watched))) {
+    let rule = h.page.with() { mut p => if std.mem.replace(mut p.rules.is_new, false) { Option.Some(((p.eval_rule() ?? "", p.watches_eval()), (p.wasm_rule() ?? "", p.watches_wasm()))) } else { Option.None } }
+    if rule is .Some(.Some((text, wasm))) {
         let w = open_main(h)
-        Js.limit_code(w, error, is_watched)
+        Js.limit_code(w, text.0, text.1)
+        Js.limit_wasm(w, wasm.0, wasm.1)
+        if h.page.with({ mut p => p.requires_trust }) == .Some(true) { watch_evals(h) }
     }
 }
 
-/// Tells of texts that a script gave to `eval`.
+/// Tells of texts that a script gave to `eval`, and of WebAssembly.
 fn tell_evals(h: Host) needs { Js } {
-    let breaches = h.page.with({ mut p => if p.has_rules() { p.eval_breaches() } else { [] } }) ?? []
-    if breaches.is_empty() { return }
+    if h.page.with({ mut p => p.has_rules() }) != .Some(true) { return }
     let tried: Vec<Site> = []
     Js.take_tried(main_world(h), mut tried)
     for at in move tried {
-        let place = place_of(.Some(at))
+        let place = place_of(.Some(Site { function: "", ..at.clone() }))
+        let breaches = h.page.with({ mut p => if at.function == "wasm" { p.wasm_breaches() } else { p.eval_breaches(at.function[5..].clone()) } }) ?? []
         for b in breaches { say_violation(h, nt.page.Violation { breach: b.clone(), node: .None }, place.clone(), true) }
     }
 }
 
-/// Without a query, which can be private. ContentSecurityPolicy's StripURLForUseInReport.
-priv fn unquestioned(url: str) -> str { url[0..(try url.find("?")).ok() ?? url.len()].clone() }
+/// Without a query and a login, which can be private, and only the scheme of what comes from no server.
+priv fn unquestioned(url: str) -> str {
+    let .Some(u) = nt.net.Url.parse(url, .None) else { return "" }
+    if !u.is_http() { return u.scheme.clone() }
+    let plain = nt.net.Url { credentials: "", ..u }.without_fragment()
+    plain[0..(try plain.find("?")).ok() ?? plain.len()].clone()
+}
 
-/// `securitypolicyviolation` at the element that had it, or at the document if that has gone.
+/// `securitypolicyviolation` at the element that had it, or at the document if that has gone, and the report to
+/// the server.
 fn fire_violation(h: Host, move n: PolicyNews) needs { Js } {
     let name = find_name(h, "securitypolicyviolation")
     let b = n.violation.breach
@@ -65,6 +72,11 @@ fn fire_violation(h: Host, move n: PolicyNews) needs { Js } {
         (target, p.url.without_fragment(), p.referrer.clone())
     }
     let .Some((target, url, referrer)) = about else { return }
+    let status: u32 = if url.starts_with("http") { 200 } else { 0 }
+    if !b.to.is_empty() {
+        let report = nt.net.report_text(b, nt.net.ReportPlace { url: url.clone(), referrer: referrer.clone(), status, source: unquestioned(n.place.url), line: n.place.line, column: n.place.column })
+        let _ = h.page.with({ mut p => p.send_report(b.to, report) })
+    }
     let made = h.realm() { mut r =>
         if !r.events.is_heard(name) { Option.None } else {
             let id = r.events.create(POLICY_EVENT, name, Init { bubbles: true, cancelable: false, composed: true }, r.now_ms())
@@ -74,7 +86,7 @@ fn fire_violation(h: Host, move n: PolicyNews) needs { Js } {
                 ("effectiveDirective", b.directive.clone()), ("violatedDirective", b.directive.clone()), ("originalPolicy", b.policy.clone())
                 ("referrer", referrer.clone()), ("sample", b.sample.clone()), ("sourceFile", unquestioned(n.place.url))
             ] { r.events.set_field(id, field_key(POLICY_EVENT, key), .Text { text: text.clone() }) }
-            for (key, number) in [("lineNumber", n.place.line), ("columnNumber", n.place.column), ("statusCode", 200u32)] { r.events.set_field(id, field_key(POLICY_EVENT, key), .Number { number: number.to_f64() }) }
+            for (key, number) in [("lineNumber", n.place.line), ("columnNumber", n.place.column), ("statusCode", status)] { r.events.set_field(id, field_key(POLICY_EVENT, key), .Number { number: number.to_f64() }) }
             Option.Some(id)
         }
     }
