@@ -291,6 +291,8 @@ These are not caches, though they keep things:
   tree. That is the design, and a full layout must give the same. Without the results, 36 layouts after small changes
   took over 3 times as much. Without the rows, 120 of them took 55% more.
   Everything is dropped when it has grown to three times its first size plus 8,192 rows.
+  It is also dropped when more than 4,096 nodes joined and they are three quarters of the page (`is_mostly_new`). Going
+  on from what is left built all boxes twice: 6,000 new paragraphs took 58 ms and now 34, 6,000 table rows 93 and 65.
 - **Lists to use again,** so that layout does not allocate: 16 paragraphs and 8 line breakers. They save 0.3 to 0.9%.
 - **The font of a canvas.** Setting the text it already has does nothing. Without that, 45% more for a script that sets
   the same font before each measurement.
