@@ -1,7 +1,6 @@
 # Rules for contributors
 
-Read [docs/architecture.md](docs/architecture.md) before your first change, then your package's entry
-in [docs/work-packages.md](docs/work-packages.md).
+Read [docs/architecture.md](docs/architecture.md) before your first change. Its section 4 lists the packages.
 
 ## Who owns what
 
@@ -43,9 +42,9 @@ Work inside your package's directory. To change another package's public types, 
    [The design](docs/architecture.md#what-if-the-next-machine-isnt-a-mac) has the list. This asks for
    no port now: tune for the M1.
 
-9. **A cache is the last resort.** It often hides a slow design. First remove the work, then lay the data out
-   better, then use SIMD or assembly. A cache stays only with a measurement of what it saves, a size limit,
-   and a rule for when an entry is stale. `docs/performance.md` lists each one with all three.
+10. **A cache is the last resort.** It often hides a slow design. First remove the work, then lay the data out
+    better, then use SIMD or assembly. A cache stays only with a measurement of what it saves, a size limit,
+    and a rule for when an entry is stale. `docs/performance.md` lists each one with all three.
 
 ## Before you open a pull request
 
@@ -98,12 +97,18 @@ Blood is pre-alpha: `blood guide` is the authority on syntax, and
   does. The design thread reads them and merges them.
 - **`tools/merge.sh --direct`** merges without the queue. It is only for a broken queue or a broken
   `main`, when the coordinator says so: every direct merge makes the queue start its round again.
-- **What Sam decided on 2026-12-26,** until Sam says otherwise: nothing runs on Sam's laptop anymore, so
-  GitHub's runner is the only macOS there is. It may take longer. Mind the usage of machines and models.
-- **What must be green to merge:** Linux, always. macOS only when the pull request changes `native/`,
-  `.github/`, `workspace.blood` or `tools/install-blood.sh`; nothing else waits for a macOS runner.
-  The queue's own files (`.github/queue/`, `queue.yml`) don't either, because they run only on Linux.
+- **What must be green to merge:** Linux on GitHub, always. For a change to `native/`, `.github/`,
+  `workspace.blood` or `tools/install-blood.sh` macOS too: either GitHub's runner, or a full pass on Sam's Mac on
+  the very commit that is merged (Sam allowed this on 2026-12-25, and the use of the Mac again on 2026-12-26).
+  Trains take the Mac. The queue's own files (`.github/queue/`, `queue.yml`) run only on Linux and need no macOS.
   A macOS job that failed stops the merge in every case, until macOS passes on a newer commit.
+- **A full pass on the Mac** is `native/deps/build.sh`, check, lint, all tests, `tools/build.sh`, signing,
+  `tools/large-test.sh`, the crash, lanes, workers, compiled and deployments tests, `tools/check-sandbox.py` with the
+  signed program, `harness/idp/check.py` without `--ask`, and the Playwright project. `NOSFERATAB_HOME` is a
+  temporary folder there and `NODE_USE_SYSTEM_CA` is not set, so that nothing touches the real Keychain.
+- **A train that changes how much work or memory a page costs** also gets timings on the Mac before it merges:
+  the CI suite and the development loop (`harness/perf/loop`), React and the dashboard. Mind the usage of
+  machines and models.
 - **Never push to a branch that is not your own.** `main` changes only through pull requests.
 - **When `main` is broken,** the queue drops everyone and says so. The thread whose merge broke it posts
   the only fix, at once. Everyone else waits, and does not send a fix of their own.

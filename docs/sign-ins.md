@@ -301,7 +301,7 @@ machine code in our process. What does it reach?
 | The Keychain, other apps, screen, microphone | It can ask macOS | No |
 | To write files | Everywhere | The working folder, `--out`, temporary files |
 | The network, also `localhost` | Yes | Yes. This is a browser. A page's scripts are still bound by origin rules, native code isn't |
-| Other contexts of the same process | Yes | Yes. `--isolation process` is for contexts that must not trust each other |
+| Other contexts of the same process | Yes | Yes. Contexts that must not trust each other need browsers of their own |
 
 macOS can enforce this for a process from the inside (`sandbox_init` with a profile, as Chromium's helpers do). It
 is permanent, inherited, and costs no extra process or memory worth naming. The call takes time at start, and
