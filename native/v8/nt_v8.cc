@@ -1850,7 +1850,7 @@ bool tree_answer(const v8::FunctionCallbackInfo<Value> &info, uint32_t op) {
     }
     case NT_V8_DEFAULT_VIEW: {
       World *w = calling_world(rt);
-      if (n != &t.nodes[kDocument] || w != t.owner) return false;
+      if (n != &t.nodes[kDocument] || w != t.owner || t.rules & NT_V8_LEFT) return false;
       info.GetReturnValue().Set(w->context.Get(rt->iso)->Global());
       return true;
     }
