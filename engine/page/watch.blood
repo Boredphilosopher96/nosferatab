@@ -49,10 +49,10 @@ pub struct Largest {
 }
 
 @derive(Copy)
-priv struct Seen { generation: u32, x: f64, y: f64, w: f64, h: f64, scroll_x: f64, scroll_y: f64, touches: CssRect }
+priv struct Seen { generation: u32, x: f64, y: f64, w: f64, h: f64, scroll_x: f64, scroll_y: f64, reach: CssRect, is_fixed: bool }
 
 @derive(Copy)
-priv struct Mover { index: u64, dx: f64, dy: f64, area: f64, rect: CssRect }
+priv struct Mover { index: u64, dx: f64, dy: f64, area: f64, rect: CssRect, before: CssRect, after: CssRect, was: CssRect, is: CssRect }
 
 pub struct Sights {
     /// Cumulative Layout Shift: the worst burst of shifts, at most 5 s long and with less than 1 s
@@ -88,6 +88,16 @@ pub struct Watch {
     priv window_from: f64
     priv window_last: f64
     priv worst_window: f64
+    /// A script wants all of them with what moved, see vitals.blood. Then nothing else is kept.
+    priv for_script: bool
+    priv jumps: Vec<Jump>
+}
+
+fn Watch.new(for_script: bool) -> Watch {
+    Watch {
+        is_on: true, shifts: [], shift_count: 0, largest: .None, start: std.perf.now_ns(), seen: [], was_shown: false, layouts: 0, loads: 0, has_new_font: false
+        largest_area: 0.0, input_ms: .None, window: 0.0, window_from: 0.0, window_last: 0.0, worst_window: 0.0, for_script, jumps: []
+    }
 }
 
 /// Blink ignores smaller moves.
@@ -95,13 +105,10 @@ priv const LEAST_MOVE: f64 = 3.0
 /// What moves so soon after a click or a key was expected.
 priv const INPUT_MS: f64 = 500.0
 priv const MAX_SHIFTS: u64 = 32
+/// How many of the things that moved a script hears of.
+priv const MOST_SOURCES: u64 = 5
 
-pub fn Page.start_watch(mut p: Page) {
-    p.watch = .Some(Watch {
-        is_on: true, shifts: [], shift_count: 0, largest: .None, start: std.perf.now_ns(), seen: [], was_shown: false, layouts: 0, loads: 0, has_new_font: false
-        largest_area: 0.0, input_ms: .None, window: 0.0, window_from: 0.0, window_last: 0.0, worst_window: 0.0
-    })
-}
+pub fn Page.start_watch(mut p: Page) { p.watch = .Some(Watch.new(false)) }
 pub fn Page.stop_watch(mut p: Page) {
     if std.mem.take(mut p.watch) is .Some(w) {
         w.is_on = false
@@ -117,6 +124,7 @@ pub fn Page.sights(p: Page) -> Option<Sights> {
 
 /// The user clicked, tapped or typed.
 pub fn Page.saw_input(mut p: Page, ms: f64) {
+    p.vitals.saw_input(ms)
     if std.mem.take(mut p.watch) is .Some(w) {
         w.input_ms = .Some(ms)
         p.watch = .Some(move w)
@@ -161,7 +169,11 @@ fn Page.saw_font(mut p: Page) {
 /// What the walk over the fragments knows of each: its corner in the document, how far scrolling moved
 /// it from there, how far it moved since the last look, and what of the screen it can show on.
 @derive(Copy)
-priv struct Spot { x: f64, y: f64, scroll_x: f64, scroll_y: f64, dx: f64, dy: f64, room: CssRect, is_gone: bool }
+priv struct Spot { x: f64, y: f64, scroll_x: f64, scroll_y: f64, dx: f64, dy: f64, room: CssRect
+    /// How far the fragments right below were moved by scrolling this one.
+    in_x: f64
+    in_y: f64
+    is_gone: bool, is_stuck: bool, before: CssRect, after: CssRect }
 
 priv fn compare(p: Page, mut w: Watch, ms: f64) {
     let all = p.fragments.fragments.view_of()
@@ -171,12 +183,14 @@ priv fn compare(p: Page, mut w: Watch, ms: f64) {
     let texts: Vec<Option<CssRect>> = Vec.filled(all.len(), .None)
     let touched: Vec<CssRect> = []
     let movers: Vec<Mover> = []
+    let far = 0.0
     // The page's own offset counts for all, and each scroller adds its own for what is in it.
     let scroller: u64 = 0
+    let inks = inks_of(p)
     for i in 0..all.len() {
         let f = all[i]
-        let up = if i == 0 { Spot { x: 0.0, y: 0.0, scroll_x: 0.0, scroll_y: 0.0, dx: 0.0, dy: 0.0, room: view, is_gone: false } } else { spots[f.parent.raw.to_u64()] }
-        let s = Spot { x: up.x + f.rect.x.to_f64(), y: up.y + f.rect.y.to_f64(), ..up }
+        let up = if i == 0 { Spot { x: 0.0, y: 0.0, scroll_x: 0.0, scroll_y: 0.0, dx: 0.0, dy: 0.0, room: view, in_x: 0.0, in_y: 0.0, is_gone: false, is_stuck: false, before: CssRect.zero(), after: CssRect.zero() } } else { spots[f.parent.raw.to_u64()] }
+        let s = Spot { x: up.x + up.in_x + f.rect.x.to_f64(), y: up.y + up.in_y + f.rect.y.to_f64(), in_x: 0.0, in_y: 0.0, ..up }
         let (width, height) = (f.rect.w.to_f64(), f.rect.h.to_f64())
         let (x, y) = (s.x - s.scroll_x, s.y - s.scroll_y)
         let is_element = !f.node.is_none() && f.kind != .Line
@@ -186,6 +200,11 @@ priv fn compare(p: Page, mut w: Watch, ms: f64) {
             let k = p.fragments.scrollers[scroller]
             spots[i].scroll_x += k.x.to_f64()
             spots[i].scroll_y += k.y.to_f64()
+            // The window moves over the page, but what is in a box moves itself.
+            if i != 0 {
+                spots[i].in_x = k.x.to_f64()
+                spots[i].in_y = k.y.to_f64()
+            }
             scroller += 1
         }
         if !is_element || s.is_gone || p.styles.text_of(f.style).visibility != .Visible { continue }
@@ -196,12 +215,17 @@ priv fn compare(p: Page, mut w: Watch, ms: f64) {
         let is_page = name == nt.base.names.HTML || name == nt.base.names.BODY
         let clips = false
         if f.kind == .Box && !is_page {
-            let b = p.styles.box_of(f.style)
-            if b.overflow_x != .Visible || b.overflow_y != .Visible {
-                spots[i].room = shown
+            let (on_x, on_y) = clip_axes(p, f.node, f.style)
+            if on_x || on_y {
+                let all_of_it = CssRect { x: if on_x { x } else { s.room.x }, y: if on_y { y } else { s.room.y }, w: if on_x { width } else { s.room.w }, h: if on_y { height } else { s.room.h } }
+                spots[i].room = clip(all_of_it, s.room)
                 clips = true
             }
         }
+        // What sticks moves as the page scrolls.
+        let place = p.styles.box_of(f.style).position
+        if place == .Sticky { spots[i].is_stuck = true }
+        if spots[i].is_stuck { continue }
         if f.kind == .Image {
             let node = p.doc.handle(f.node)
             if p.images.natural(node) is .Some(v) {
@@ -213,14 +237,18 @@ priv fn compare(p: Page, mut w: Watch, ms: f64) {
         }
         // Blink follows boxes and texts, but no inline boxes, nor text right beside blocks.
         if f.kind == .Inline || f.kind == .Text && is_beside_blocks(all, i) || p.fragments.by_node[f.node.at()].raw.to_u64() != i { continue }
-        // What sticks out moves with the box. A move of text touches its whole line.
-        let ink = p.fragments.ink(i)
-        let reach = CssRect { x: x + ink.x.to_f64(), y: y + ink.y.to_f64(), w: ink.w.to_f64(), h: ink.h.to_f64() }
+        // A box counts with what sticks out of it. A move of text touches its whole line.
+        let ink = inks[i]
+        let reach = CssRect { x: s.x + ink.x, y: s.y + ink.y, w: ink.w, h: ink.h }
         if f.kind == .Text {
             let b = block_of(all, i)
-            reach = CssRect { x: spots[b].x - s.scroll_x, y, w: all[b].rect.w.to_f64(), h: height }
-        } else if reach.w * reach.h <= 0.0 || clips { reach = CssRect { x, y, w: width, h: height } }
-        let seen = Seen { generation: p.doc.handle(f.node).generation, x: s.x, y: s.y, w: width, h: height, touches: clip(reach, s.room), scroll_x: s.scroll_x, scroll_y: s.scroll_y }
+            reach = CssRect { x: spots[b].x + spots[b].in_x, y: s.y, w: all[b].rect.w.to_f64(), h: height }
+        } else if f.child_count == 0 && !clips {
+            let ink = p.fragments.ink(i)
+            if ink.w.to_f64() * ink.h.to_f64() > 0.0 { reach = CssRect { x: s.x + ink.x.to_f64(), y: s.y + ink.y.to_f64(), w: ink.w.to_f64(), h: ink.h.to_f64() } }
+        }
+        let is_fixed = place == .Fixed
+        let seen = Seen { generation: p.doc.handle(f.node).generation, x: s.x, y: s.y, w: width, h: height, reach, is_fixed, scroll_x: s.scroll_x, scroll_y: s.scroll_y }
         now[f.node.at()] = .Some(seen)
         spots[i].dx = 0.0
         spots[i].dy = 0.0
@@ -230,7 +258,7 @@ priv fn compare(p: Page, mut w: Watch, ms: f64) {
         if if nt.style.is_vertical(mode) { mode is .VerticalRl | .SidewaysRl } else { p.styles.text_of(f.style).rtl } {
             // Such a box begins at its right edge, and its text there too.
             let right = dx + width - old.w
-            if f.kind == .Text { dx = up.dx } else if right.abs() < dx.abs() { dx = right }
+            if f.kind == .Text { dx = up.dx } else { dx = right }
         }
         // A box that is fixed to the window goes over the page when that scrolls.
         if (dx - s.scroll_x + old.scroll_x).abs() < LEAST_MOVE && (dy - s.scroll_y + old.scroll_y).abs() < LEAST_MOVE {
@@ -240,29 +268,89 @@ priv fn compare(p: Page, mut w: Watch, ms: f64) {
         spots[i].dx = dx
         spots[i].dy = dy
         if dx.abs() < LEAST_MOVE && dy.abs() < LEAST_MOVE { continue }
-        // What moved along with the box around it is a part of that box's move.
-        let is_part = (dx - up.dx).abs() < LEAST_MOVE && (dy - up.dy).abs() < LEAST_MOVE
-        if is_part { continue }
+        if is_fixed != old.is_fixed { continue }
         if width * height <= 0.0 || old.w * old.h <= 0.0 { continue }
         // Nobody sees an empty box go.
         let is_bare = name == nt.base.names.SVG || f.kind == .Box && f.child_count == 0 && name != nt.base.names.INPUT && name != nt.base.names.CANVAS
         if is_bare && !nt.paint.is_decorated(p.styles, f.style) { continue }
-        let area = std.num.max(old.touches.w * old.touches.h, seen.touches.w * seen.touches.h)
-        if area <= 0.0 { continue }
-        for r in [old.touches, seen.touches] { if r.w * r.h > 0.0 { touched.push(r) } }
-        movers.push(Mover { index: i, dx, dy, area, rect: CssRect { x, y, w: width, h: height } })
+        // Where it was counts from how far things are scrolled now.
+        let room = s.room
+        let was = clip(CssRect { x: old.reach.x - s.scroll_x, y: old.reach.y - s.scroll_y, ..old.reach }, room)
+        let is = clip(CssRect { x: reach.x - s.scroll_x, y: reach.y - s.scroll_y, ..reach }, room)
+        let (before, after) = (on_whole_px(was), on_whole_px(is))
+        let (is_new, is_gone) = (before.w * before.h <= 0.0, after.w * after.h <= 0.0)
+        if is_new && is_gone { continue }
+        // Things may come in from the side.
+        if (is_new || is_gone) && (if nt.style.is_vertical(mode) { dx } else { dy }).abs() < LEAST_MOVE { continue }
+        far = std.num.max(far, std.num.max(dx.abs(), dy.abs()))
+        // What moved along inside of a box around it adds nothing.
+        if encloses(up.before, before) && encloses(up.after, after) { continue }
+        spots[i].before = before
+        spots[i].after = after
+        let area = std.num.max(before.w * before.h, after.w * after.h)
+        for r in [before, after] { if r.w * r.h > 0.0 { touched.push(r) } }
+        movers.push(Mover { index: i, dx, dy, area, rect: CssRect { x, y, w: width, h: height }, before, after, was, is })
     }
     for i in 0..texts.len() {
         if texts[i] is .Some(r) { candidate(mut w, p.doc.handle(all[i].node), false, r, r.w * r.h, ms) }
     }
-    if w.was_shown && !movers.is_empty() { add_shift(p, mut w, now, movers, touched, (view.w, view.h), ms) }
+    if w.was_shown && !movers.is_empty() { add_shift(p, mut w, now, movers, far, touched, (view.w, view.h), ms) }
     w.seen = move now
+}
+
+/// The box of each fragment from its own corner, with what sticks out of it. Without what is clipped, and without what is
+/// positioned, which Blink paints apart from the box around it.
+priv fn inks_of(p: Page) -> Vec<CssRect> {
+    let all = p.fragments.fragments.view_of()
+    let out = [CssRect { x: 0.0, y: 0.0, w: f.rect.w.to_f64(), h: f.rect.h.to_f64() } for f in all]
+    for k in 1..all.len() {
+        let i = all.len() - k
+        let f = all[i]
+        let at = f.parent.raw.to_u64()
+        let up = all[at]
+        if out[i].w * out[i].h <= 0.0 || f.kind != .Line && p.styles.box_of(f.style).position != .Static { continue }
+        let around = p.styles.box_of(up.style)
+        if up.kind != .Line && (around.overflow_x != .Visible || around.overflow_y != .Visible) { continue }
+        let r = CssRect { x: out[i].x + f.rect.x.to_f64(), y: out[i].y + f.rect.y.to_f64(), ..out[i] }
+        out[at] = if out[at].w * out[at].h <= 0.0 { r } else { around_both(out[at], r) }
+    }
+    out
 }
 
 priv fn Watch.before(w: Watch, n: nt.base.NodeId, generation: u32) -> Option<Seen> {
     if n.at() >= w.seen.len() { return .None }
     let .Some(s) = w.seen[n.at()] else { return .None }
     if s.generation == generation { .Some(s) } else { .None }
+}
+
+/// LayoutShiftTracker::MaybeRecordAttribution: one that holds another stands for both, and then the largest count.
+priv fn keep_source(mut kept: Vec<Mover>, m: Mover) {
+    let least: u64 = 0
+    for i in 0..kept.len() {
+        if encloses(m.before, kept[i].before) && encloses(m.after, kept[i].after) {
+            kept[i] = m
+            return
+        }
+        if encloses(kept[i].before, m.before) && encloses(kept[i].after, m.after) { return }
+        if impact(kept[least]) > impact(kept[i]) { least = i }
+    }
+    if kept.len() < MOST_SOURCES { kept.push(m) } else if impact(m) > impact(kept[least]) { kept[least] = m }
+}
+
+priv fn impact(m: Mover) -> f64 {
+    let both = clip(m.before, m.after)
+    m.before.w * m.before.h + m.after.w * m.after.h - both.w * both.h
+}
+
+/// Whether `inner` lies in `r`, which an empty one always does.
+priv fn encloses(r: CssRect, inner: CssRect) -> bool {
+    inner.w * inner.h <= 0.0 || inner.x >= r.x && inner.y >= r.y && inner.x + inner.w <= r.x + r.w && inner.y + inner.h <= r.y + r.h
+}
+
+/// The rectangle with its edges on whole px.
+priv fn on_whole_px(r: CssRect) -> CssRect {
+    let (x, y) = ((r.x + 0.5).floor(), (r.y + 0.5).floor())
+    CssRect { x, y, w: (r.x + r.w + 0.5).floor() - x, h: (r.y + r.h + 0.5).floor() - y }
 }
 
 /// The part of `r` in `room`.
@@ -307,21 +395,25 @@ priv fn add_text(p: Page, mut texts: Vec<Option<CssRect>>, i: u64, shown: CssRec
 
 /// Only something larger replaces the largest content, and nothing does after the user did something.
 priv fn candidate(mut w: Watch, node: nt.base.NodeRef, is_image: bool, r: CssRect, area: f64, ms: f64) {
-    if area <= w.largest_area || w.input_ms.is_some() { return }
+    if area <= w.largest_area || w.input_ms.is_some() || w.for_script { return }
     w.largest_area = area
     w.largest = .Some(Largest { node, is_image, w: r.w, h: r.h, ms, at: std.perf.now_ns() })
 }
 
-priv fn add_shift(p: Page, mut w: Watch, now: Vec<Option<Seen>>, movers: Vec<Mover>, touched: Vec<CssRect>, view: (f64, f64), ms: f64) {
-    if w.input_ms is .Some(t) { if ms - t <= INPUT_MS { return } }
-    let far = 0.0
+priv fn add_shift(p: Page, mut w: Watch, now: Vec<Option<Seen>>, movers: Vec<Mover>, far: f64, touched: Vec<CssRect>, view: (f64, f64), ms: f64) {
+    let had_input = w.input_ms is .Some(t) && ms - t <= INPUT_MS
+    if had_input && !w.for_script { return }
     let first = movers[0]
-    for m in movers {
-        far = std.num.max(far, std.num.max(m.dx.abs(), m.dy.abs()))
-        if m.area > first.area { first = m }
-    }
+    for m in movers { if m.area > first.area { first = m } }
     let score = area_of(touched) / (view.0 * view.1) * std.num.min(1.0, far / std.num.max(view.0, view.1))
     if score <= 0.0 { return }
+    if w.for_script {
+        let kept: Vec<Mover> = []
+        for m in movers { keep_source(mut kept, m) }
+        let sources = [ShiftSource { node: p.doc.handle(p.fragments.fragments[m.index].node), before: m.was, after: m.is } for m in kept]
+        w.jumps.push(Jump { score, ms, had_input, input_ms: w.input_ms ?? 0.0, sources: move sources })
+        return
+    }
     if w.window == 0.0 || ms - w.window_last >= 1000.0 || ms - w.window_from >= 5000.0 {
         w.window = 0.0
         w.window_from = ms

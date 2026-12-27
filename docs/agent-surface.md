@@ -283,6 +283,27 @@ short tests, a fifth of the time, most of it in Playwright's video encoder. With
 `retries: 1` only tests that failed are recorded, while they run again. What they show is the second try, so a test
 that fails only now and then may pass in its video.
 
+Without a recording the browser also skips waits that nobody sees: frames, and short timers while a page loads. A page
+that is recorded keeps real time. The same 27 tests take 12.2 s with `video: 'off'` and 19.5 s with `'on'` (Chromium:
+21.8 and 23.9 s, on Linux). While tests pass, `'on-first-retry'` costs no more than `'off'`, so it is the fast way for
+a full suite in CI.
+
+### Faster edits with Vite on a Mac
+
+Vite's file watcher waits 100 ms on macOS before it tells the page that a file changed, in any browser. Without
+fsevents it hears of a change at once. On an M1 Max that is 5 ms instead of 121:
+
+```js
+// vite.config.js
+export default defineConfig({
+  server: { watch: { useFsEvents: false, usePolling: false } },
+})
+```
+
+Both are needed: without `usePolling: false` Vite then looks at every file 10 times a second. The setting keeps a file
+open for each watched file, so for a repository of tens of thousands of files raise `ulimit -n` or keep the default.
+`harness/perf/loop/measure.mjs --only dev` measures both ways.
+
 ## Waiting
 
 | Condition | Meaning |

@@ -10,12 +10,31 @@
 
 #include "nt_v8_internal.h"
 
+// Bytes that are here once, whoever has them. Never written to.
+struct Shared {
+  char *bytes;
+  size_t len;
+  uint64_t key;
+  bool is_ascii;
+  // What scripts know of them, whole and without a source map.
+  mutable std::weak_ptr<const SharedText> known[2];
+  mutable bool is_whole = false;  // it was searched and has no source map
+
+  std::string_view view() const { return {bytes, len}; }
+  Shared(std::string_view s, uint64_t k, bool a) : bytes(static_cast<char *>(malloc(s.size()))), len(s.size()), key(k), is_ascii(a) {
+    if (!bytes) abort();
+    memcpy(bytes, s.data(), len);
+  }
+  ~Shared() { free(bytes); }
+  Shared(const Shared &) = delete;
+};
+
 namespace {
 constexpr uint64_t kUnused = 1'000'000'000;
 
 std::mutex g_texts_lock;
-std::unordered_multimap<uint64_t, std::weak_ptr<const SharedText>> &texts() {
-  static auto *all = new std::unordered_multimap<uint64_t, std::weak_ptr<const SharedText>>;
+std::unordered_multimap<uint64_t, std::weak_ptr<const Shared>> &texts() {
+  static auto *all = new std::unordered_multimap<uint64_t, std::weak_ptr<const Shared>>;
   return *all;
 }
 uint64_t load64(const char *p) { uint64_t v; memcpy(&v, p, 8); return v; }
@@ -35,6 +54,39 @@ uint64_t digest(std::string_view s, bool *is_ascii) {
   for (; i < s.size(); i++) { seen |= uint64_t(uint8_t(s[i])); a = (a ^ uint8_t(s[i])) * 0xe7037ed1a0b428dbu; }
   *is_ascii = !(seen & 0x8080808080808080u);
   return a ^ b ^ s.size();
+}
+std::shared_ptr<const Shared> share(std::string_view text) {
+  bool is_ascii;
+  uint64_t key = digest(text, &is_ascii);
+  std::vector<std::shared_ptr<const Shared>> seen;  // goes after the lock, which its end may take
+  auto find = [&]() -> std::shared_ptr<const Shared> {
+    auto [i, end] = texts().equal_range(key);
+    for (; i != end; ++i) {
+      auto known = i->second.lock();
+      if (!known) continue;
+      if (known->view() == text) return known;
+      seen.push_back(std::move(known));
+    }
+    return nullptr;
+  };
+  {
+    std::lock_guard<std::mutex> l(g_texts_lock);
+    if (auto known = find()) return known;
+  }
+  auto made = std::shared_ptr<const Shared>(new Shared(text, key, is_ascii), [](const Shared *t) {
+    {
+      std::lock_guard<std::mutex> l(g_texts_lock);
+      auto [i, end] = texts().equal_range(t->key);
+      while (i != end) i = i->second.expired() ? texts().erase(i) : std::next(i);
+    }
+    delete t;
+  });
+  std::shared_ptr<const Shared> other;
+  std::lock_guard<std::mutex> l(g_texts_lock);
+  // Another thread may have come first.
+  if ((other = find())) return other;
+  texts().emplace(key, made);
+  return made;
 }
 // Reads one character. The text is valid UTF-8, see units_of.
 inline uint32_t next(const uint8_t *&p) {
@@ -178,33 +230,36 @@ class Parked final : public Base {
 std::shared_ptr<const SharedText> nt_share_text(nt_v8_rt *rt, const uint8_t *s, size_t len) {
   if (len < kShareText || len > size_t(v8::String::kMaxLength)) return nullptr;
   std::string_view text(reinterpret_cast<const char *>(s), len);
-  size_t code = rt->shows_sources || nt_recording() ? len : nt_code_length(s, len);
-  bool is_ascii;
-  uint64_t key = digest(text, &is_ascii);
+  bool wants_all = rt->shows_sources || nt_recording();
+  auto all = share(text);
   {
     std::lock_guard<std::mutex> l(g_texts_lock);
-    auto [i, end] = texts().equal_range(key);
-    while (i != end) {
-      auto known = i->second.lock();
-      if (known && known->code == code && known->bytes == text) return known;
-      i = known ? std::next(i) : texts().erase(i);
-    }
+    if (auto t = all->known[wants_all || all->is_whole].lock()) return t;
+  }
+  size_t code = wants_all ? len : nt_code_length(s, len);
+  auto &known = all->known[code == len];
+  {
+    std::lock_guard<std::mutex> l(g_texts_lock);
+    if (!wants_all && code == len) all->is_whole = true;
+    if (auto t = known.lock()) return t;
   }
   bool is_latin = true;
-  size_t units = is_ascii ? code : units_of(text.substr(0, code), &is_latin);
+  size_t units = all->is_ascii ? code : units_of(text.substr(0, code), &is_latin);
   if (!units) return nullptr;
-  auto made = std::shared_ptr<const SharedText>(new SharedText{std::string(text), code, units, is_ascii, is_latin}, [key](const SharedText *t) {
-    {
-      std::lock_guard<std::mutex> l(g_texts_lock);
-      auto [i, end] = texts().equal_range(key);
-      while (i != end) i = i->second.expired() ? texts().erase(i) : std::next(i);
-    }
-    delete t;
-  });
+  auto made = std::make_shared<const SharedText>(all, all->view(), code, units, all->is_ascii, is_latin);
   std::lock_guard<std::mutex> l(g_texts_lock);
-  texts().emplace(key, made);
+  if (auto t = known.lock()) return t;
+  known = made;
   return made;
 }
+extern "C" uint64_t nt_v8_text_keep(const uint8_t *bytes, size_t len) {
+  return reinterpret_cast<uintptr_t>(new std::shared_ptr<const Shared>(share({reinterpret_cast<const char *>(bytes), len})));
+}
+extern "C" void nt_v8_text_read(uint64_t name, uint8_t *out, size_t cap) {
+  auto &t = *reinterpret_cast<const std::shared_ptr<const Shared> *>(name);
+  memcpy(out, t->bytes, std::min(cap, t->len));
+}
+extern "C" void nt_v8_text_drop(uint64_t name) { delete reinterpret_cast<const std::shared_ptr<const Shared> *>(name); }
 v8::MaybeLocal<v8::String> nt_source(nt_v8_rt *rt, const std::shared_ptr<const SharedText> &text, const uint8_t *s, size_t len) {
   if (!text) return nt_str(rt->iso, s, len);
   if (text->is_ascii) {

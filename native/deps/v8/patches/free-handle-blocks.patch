@@ -1,0 +1,106 @@
+V8 keeps the blocks of its global handles until the isolate ends. Every node that a script has seen
+has a handle, so a page kept 8 MB after it had dropped 200,000 nodes. This frees the empty blocks at the
+end of a full collection once less than half of the handles are in use.
+
+diff --git a/src/handles/global-handles.cc b/src/handles/global-handles.cc
+--- a/src/handles/global-handles.cc
++++ b/src/handles/global-handles.cc
+@@ -87,6 +87,8 @@
+   V8_INLINE void ListRemove(NodeBlock** top);
+ 
+   NodeBlock* next() const { return next_; }
++  void set_next(NodeBlock* next) { next_ = next; }
++  bool IsEmpty() const { return used_nodes_ == 0; }
+   NodeBlock* next_used() const { return next_used_; }
+ 
+   const void* begin_address() const { return nodes_; }
+@@ -94,7 +96,7 @@
+ 
+  private:
+   NodeType nodes_[kBlockSize];
+-  NodeBlock* const next_;
++  NodeBlock* next_;
+   GlobalHandles* const global_handles_;
+   GlobalHandles::NodeSpace<NodeType>* const space_;
+   NodeBlock* next_used_ = nullptr;
+@@ -207,6 +209,7 @@
+   ~NodeSpace();
+ 
+   V8_INLINE NodeType* Allocate();
++  void ReleaseEmptyBlocks();
+ 
+   iterator begin() { return iterator(first_used_block_); }
+   iterator end() { return iterator(nullptr); }
+@@ -269,6 +272,33 @@
+ }
+ 
+ template <class NodeType>
++void GlobalHandles::NodeSpace<NodeType>::ReleaseEmptyBlocks() {
++  constexpr size_t kMinBlocks = 64;
++  if (blocks_ < kMinBlocks || handles_count_ > blocks_ * kBlockSize / 2) return;
++  BlockType* block = first_block_;
++  first_block_ = nullptr;
++  first_free_ = nullptr;
++  blocks_ = 0;
++  while (block != nullptr) {
++    BlockType* next = block->next();
++    if (block->IsEmpty()) {
++      delete block;
++    } else {
++      block->set_next(first_block_);
++      first_block_ = block;
++      blocks_++;
++      for (int32_t i = kBlockSize - 1; i >= 0; --i) {
++        NodeType* node = block->at(i);
++        if (node->IsInUse()) continue;
++        node->Free(first_free_);
++        first_free_ = node;
++      }
++    }
++    block = next;
++  }
++}
++
++template <class NodeType>
+ void GlobalHandles::NodeSpace<NodeType>::Release(NodeType* node) {
+   BlockType* block = BlockType::From(node);
+   block->space()->Free(node);
+@@ -822,6 +852,11 @@
+   ClearListOfYoungNodesImpl(isolate_, &young_nodes_);
+ }
+ 
++void GlobalHandles::ReleaseEmptyBlocks() {
++  // The list of young nodes may point to free ones.
++  if (young_nodes_.empty()) regular_nodes_->ReleaseEmptyBlocks();
++}
++
+ size_t GlobalHandles::InvokeFirstPassWeakCallbacks() {
+   last_gc_custom_callbacks_ = 0;
+   if (pending_phantom_callbacks_.empty()) return 0;
+diff --git a/src/handles/global-handles.h b/src/handles/global-handles.h
+--- a/src/handles/global-handles.h
++++ b/src/handles/global-handles.h
+@@ -81,6 +81,10 @@
+   void RecordStats(HeapStats* stats);
+ 
+   size_t InvokeFirstPassWeakCallbacks();
++
++  // Gives the blocks without a handle back once most handles are gone. Call it
++  // after `InvokeFirstPassWeakCallbacks` of a full garbage collection.
++  void ReleaseEmptyBlocks();
+   void InvokeSecondPassPhantomCallbacks();
+ 
+   // Schedule or invoke second pass weak callbacks.
+diff --git a/src/heap/heap.cc b/src/heap/heap.cc
+--- a/src/heap/heap.cc
++++ b/src/heap/heap.cc
+@@ -2351,6 +2351,9 @@
+   // First round weak callbacks are not supposed to allocate and trigger
+   // nested GCs.
+   isolate_->global_handles()->InvokeFirstPassWeakCallbacks();
++  if (collector == GarbageCollector::MARK_COMPACTOR) {
++    isolate_->global_handles()->ReleaseEmptyBlocks();
++  }
+ 
+   if (collector == GarbageCollector::MARK_COMPACTOR ||
+       collector == GarbageCollector::MINOR_MARK_SWEEPER) {

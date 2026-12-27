@@ -30,10 +30,11 @@
 #define kPage ((size_t)16 << 10) /* a multiple of the page size of each system */
 #define kSlots (1u << 15)
 /* Blocks kept for reuse, because the system has to clear new pages. The ones freed last stay as they are, up to
- * kHotBytes. macOS can have the pages of older ones back whenever it needs memory, and doesn't count them as ours
+ * hot_limit. macOS can have the pages of older ones back whenever it needs memory, and doesn't count them as ours
  * then, so many can stay. But both ways cost a call, a good part of what a new page costs. Linux has nothing like
  * it, so there older ones go. */
 #define kKept 64
+#define kLeastHot ((size_t)6 << 20)
 #ifdef __APPLE__
 #define kCanLend 1
 #define kHotBytes ((size_t)48 << 20)
@@ -103,6 +104,12 @@ static Block kept[kKept];
 static size_t kept_bytes, hot_bytes, large_bytes; /* the first two are the `used` and the `ours` of all kept */
 static uint64_t frees;
 
+/* How much of what is freed stays at hand. A page with 10,000 rows frees and takes blocks of megabytes in each
+ * step. A small app would only be heavier by them, so they are at most half as much as is in use. */
+static size_t hot_limit(void) {
+  size_t half = large_bytes / 2;
+  return half < kLeastHot ? kLeastHot : half < kHotBytes ? half : kHotBytes;
+}
 static size_t whole(size_t n) { return (n + kPage - 1) & ~(kPage - 1); }
 static uint32_t home(uintptr_t at) { return (uint32_t)((at / kPage * 0x9e3779b97f4a7c15u) >> 49); }
 static Block *find(uintptr_t at) {
@@ -222,7 +229,7 @@ static int give(void *p) {
   for (;;) {
     int free_place = -1;
     for (int i = 0; i < kKept; i++) if (!kept[i].at) free_place = i;
-    if (free_place >= 0 && kept_bytes + b.used <= kKeptBytes && hot_bytes + b.ours <= kHotBytes) {
+    if (free_place >= 0 && kept_bytes + b.used <= kKeptBytes && hot_bytes + b.ours <= hot_limit()) {
       kept[free_place] = b;
       kept_bytes += b.used;
       hot_bytes += b.ours;
