@@ -478,6 +478,7 @@ struct nt_v8_rt {
   size_t live = 0;      // bytes in the heap at the last collection that was started here
   size_t unlittered = 0;  // the heap's size after the last collection of closed worlds
   size_t clears = 0;      // V8 marks on its other threads to collect closed worlds, and this much was too much
+  bool is_marking = false;  // for a full collection
   size_t cleaned = 0;   // the heap's size after the last nt_v8_collect
   size_t left = 0;      // the same after the last full collection, whoever began it
   std::array<Key, 256> keys;  // names of properties that the host has read lately

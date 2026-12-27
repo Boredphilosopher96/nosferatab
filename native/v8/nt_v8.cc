@@ -3945,11 +3945,13 @@ static void collection_begins(v8::Isolate *iso, v8::GCType type, v8::GCCallbackF
   auto *rt = static_cast<nt_v8_rt *>(data);
   rt->collecting = {steady_ns(), 0, used_bytes(iso), 0, type == v8::kGCTypeMarkSweepCompact, 0};
 }
+static void marking_begins(v8::Isolate *, v8::GCType, v8::GCCallbackFlags, void *data) { static_cast<nt_v8_rt *>(data)->is_marking = true; }
 static void collection_ends(v8::Isolate *iso, v8::GCType type, v8::GCCallbackFlags, void *data) {
   auto *rt = static_cast<nt_v8_rt *>(data);
   if (type == v8::kGCTypeMarkSweepCompact) rt->patient_until = 0;
   rt->collecting.after = used_bytes(iso);
   if (type == v8::kGCTypeMarkSweepCompact) {
+    rt->is_marking = false;
     rt->left = heap_size(rt);
     // V8 may have been marking since before the world closed, and then that still has to go.
     if (size_t enough = std::exchange(rt->clears, 0); rt->left < enough) rt->unlittered = rt->left;
@@ -4119,6 +4121,7 @@ void nt_wake(nt_v8_rt *rt) {
   if (!rt->recorder) {
     rt->iso->AddGCPrologueCallback(collection_begins, rt, kStops);
     rt->iso->AddGCEpilogueCallback(collection_ends, rt, kStops);
+    rt->iso->AddGCPrologueCallback(marking_begins, rt, v8::kGCTypeIncrementalMarking);
   }
 }
 
@@ -4138,6 +4141,7 @@ void nt_v8_rt_free(nt_v8_rt *rt) {
   if (iso) {
     iso->RemoveGCPrologueCallback(collection_begins, rt);
     iso->RemoveGCEpilogueCallback(collection_ends, rt);
+    iso->RemoveGCPrologueCallback(marking_begins, rt);
   }
   // V8's threads may still optimize a script, and read Method::fast for that until Dispose has ended them.
   std::deque<Method> methods = std::move(rt->methods);
@@ -4223,13 +4227,15 @@ void nt_v8_tidy(nt_v8_rt *rt, int32_t how) {
 }
 // V8 starts to mark for three reasons that an embedder can give. A test's needs a flag. Memory pressure also
 // makes V8 frugal, which sets the next limit so low that a second collection follows within the next step. So
-// this is the third, a lot of external memory: V8 begins above 64 MB of it, and stops everything only above 128.
+// this is the third, a lot of external memory. V8 begins once that takes the heap to its limit, which nobody tells
+// us, and stops everything when it is far above. So it grows until V8 has begun.
 void nt_v8_start_marking(nt_v8_rt *rt) {
   if (!rt->iso) return;
   v8::Isolate::Scope is(rt->iso);
-  const int64_t enough = 80 << 20;
-  rt->iso->AdjustAmountOfExternalAllocatedMemory(enough);
-  rt->iso->AdjustAmountOfExternalAllocatedMemory(-enough);
+  const int64_t more = 16 << 20, most = 1 << 30;
+  int64_t added = 0;
+  for (; !rt->is_marking && added < most; added += more) rt->iso->AdjustAmountOfExternalAllocatedMemory(more);
+  rt->iso->AdjustAmountOfExternalAllocatedMemory(-added);
   rt->live = rt->left = heap_size(rt);
   // What scripts make while V8 marks counts as alive, so it must not take long.
   rt->patient_until = steady_ns() + 400'000'000;
@@ -4461,20 +4467,21 @@ static bool collect_worlds(nt_v8_rt *rt, size_t most) {
 // The same while the next page waits for its turn. Marking takes 50 to 150 ms after a heavy page, so V8 does that on its
 // other threads and stops for the end alone. It has to keep up: once that much more has piled up, all else waits.
 static constexpr size_t kTooMuchLitter = 192 << 20, kSmallHeap = 40 << 20;
-static void clear_worlds(nt_v8_rt *rt, size_t most) {
+static bool clear_worlds(nt_v8_rt *rt, size_t most) {
   size_t now = heap_size(rt), clean = rt->unlittered, enough = clean + std::max(most, std::min(clean, kMuchLitter));
   // Below this a whole collection is over sooner than V8's threads would be.
-  if (now < kSmallHeap || now >= clean + kTooMuchLitter) { collect_worlds(rt, most); return; }
-  if (!rt->litter || rt->clears || now < enough) return;
+  if (now < kSmallHeap || now >= clean + kTooMuchLitter) return collect_worlds(rt, most);
+  if (!rt->litter || rt->clears || now < enough) return false;
   rt->iso->ContextDisposedNotification(v8::ContextDependants::kSomeDependants);
   nt_v8_start_marking(rt);
   rt->clears = enough;
+  return true;
 }
 // `sure`: a script will need the next world, as far as the caller knows.
 int32_t nt_v8_prepare(nt_v8_rt *rt, int32_t sure, int32_t has_time) {
   if (rt->recorder) return 0;
   Enter e(rt);
-  if (!rt->spare.IsEmpty()) return has_time && !rt->clears && collect_worlds(rt, litter_limit());
+  if (!rt->spare.IsEmpty()) return has_time && clear_worlds(rt, litter_limit());
   for (auto &[id, g] : rt->groups)
     for (World *w : g->worlds) sure |= w->context.IsEmpty();
   if (!sure) return 0;
