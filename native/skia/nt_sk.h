@@ -117,6 +117,8 @@ NT_API uint32_t nt_sk_canvas_open(uint32_t w, uint32_t h, uint32_t format);
 NT_API uint32_t nt_sk_canvas_copy(uint32_t canvas);
 // A copy of pixels in R G B A that are not multiplied by alpha, and stay so. Nothing can draw on it.
 NT_API uint32_t nt_sk_canvas_keep(uint32_t w, uint32_t h, const uint8_t *rgba, size_t len);
+// What a display list draws in a tile, as a canvas that can only be shown. 0 when it is too large or the list is malformed.
+NT_API uint32_t nt_sk_canvas_picture(const uint8_t *list, size_t len, const nt_sk_tile *tile);
 NT_API void nt_sk_canvas_close(uint32_t canvas);
 /* Runs a command list of nt.canvas, and gives the bitmap a new number, which it returns: whoever
  * compares display lists then sees the change. The state of the context stays for the next list. For a

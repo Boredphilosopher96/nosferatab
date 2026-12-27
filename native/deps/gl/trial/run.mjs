@@ -14,10 +14,10 @@ const scenes = fs.readFileSync(path.join(here, 'scenes.txt'), 'utf8').split(/^==
 // What trial.cc does, in a page.
 function draw(scenes, SIZE) {
   const all = [];
-  for (const antialias of [false, true]) {
+  for (const [alpha, antialias] of [[true, false], [true, true], [false, true]]) {
     const canvas = document.createElement('canvas');
     canvas.width = canvas.height = SIZE;
-    const gl = canvas.getContext('webgl', { antialias });
+    const gl = canvas.getContext('webgl', { alpha, antialias });
     gl.getExtension('OES_standard_derivatives');
     const dots = [];
     for (let i = 0; i < 256; i++) dots.push(i * 37 % 256, i * 91 % 256, i * i % 256, 255 - (i >> 1));
@@ -74,6 +74,10 @@ execFileSync(process.env.NT_CXX ?? 'clang++', ['-std=c++20', '-O1', '-I', path.j
 console.log(`Ours: ${execFileSync(trial, [path.join(here, 'scenes.txt'), pixels], { encoding: 'utf8' }).trim()}`);
 const ours = fs.readFileSync(pixels), one = SIZE * SIZE * 4;
 let bad = 0;
+// For information: 0 on a Mac would mean that Chromium's shown picture is BGRX there without alpha, ours is RGBX.
+const colors = (text) => Buffer.from(text, 'base64').map((v, i) => i % 4 === 3 ? 0 : v);
+const opaque = theirs.all.splice(2 * scenes.length).filter((text, i) => !colors(text).equals(colors(theirs.all[scenes.length + i]))).length;
+console.log(`Chromium without alpha: ${opaque} of ${scenes.length} pictures differ from those with it`);
 theirs.all.forEach((text, i) => {
   const a = ours.subarray(i * one, (i + 1) * one), b = Buffer.from(text, 'base64');
   let count = 0, most = 0, drawn = 0;
