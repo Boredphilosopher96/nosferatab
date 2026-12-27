@@ -3945,6 +3945,14 @@ static void collection_begins(v8::Isolate *iso, v8::GCType type, v8::GCCallbackF
   auto *rt = static_cast<nt_v8_rt *>(data);
   rt->collecting = {steady_ns(), 0, used_bytes(iso), 0, type == v8::kGCTypeMarkSweepCompact, 0};
 }
+// After a collection for closed worlds that left `size`. V8's threads may have held one of them, and where that kept
+// more than `enough`, the next pause or the next world that closes tries once more. `clean` was the size before.
+static void judge_worlds(nt_v8_rt *rt, size_t size, size_t enough, size_t clean) {
+  bool is_held = std::any_of(rt->closed.begin(), rt->closed.end(), [](const auto &c) { return !c.IsEmpty(); });
+  rt->litter = rt->is_held = is_held && size >= enough && !rt->is_held;
+  rt->unlittered = rt->litter ? clean : size;
+  if (!rt->litter) rt->closed.clear();
+}
 static void marking_begins(v8::Isolate *, v8::GCType, v8::GCCallbackFlags, void *data) { static_cast<nt_v8_rt *>(data)->is_marking = true; }
 static void collection_ends(v8::Isolate *iso, v8::GCType type, v8::GCCallbackFlags, void *data) {
   auto *rt = static_cast<nt_v8_rt *>(data);
@@ -3953,8 +3961,7 @@ static void collection_ends(v8::Isolate *iso, v8::GCType type, v8::GCCallbackFla
   if (type == v8::kGCTypeMarkSweepCompact) {
     rt->is_marking = false;
     rt->left = heap_size(rt);
-    // V8 may have been marking since before the world closed, and then that still has to go.
-    if (size_t enough = std::exchange(rt->clears, 0); rt->left < enough) rt->unlittered = rt->left;
+    if (size_t enough = std::exchange(rt->clears, 0)) judge_worlds(rt, rt->left, enough, rt->unlittered);
   }
   if (rt->collecting.before >= rt->collecting.after + kMuch) rt->dropped_much = true;
   rt->has_pool = true;
@@ -4446,6 +4453,8 @@ static bool collect_worlds(nt_v8_rt *rt, size_t most) {
   if (!rt->litter) return false;
   size_t enough = rt->unlittered + std::max(most, std::min(rt->unlittered, kMuchLitter));
   if (heap_size(rt) < enough) return false;
+  size_t before = rt->unlittered;
+  rt->clears = 0;
   // Twice if the first one let too little go. V8 may have been marking since before the world closed, and then that
   // collection only ends this and keeps what was alive when it began. And what V8's threads optimize holds its
   // function, and with that the whole page: the notice drops what waits or is done, but not what a thread is at.
@@ -4461,7 +4470,7 @@ static bool collect_worlds(nt_v8_rt *rt, size_t most) {
     collect_once(rt);
     rt->bare = rt->live;
   }
-  rt->litter = false;
+  judge_worlds(rt, rt->live, enough, before);
   return true;
 }
 // The same while the next page waits for its turn. Marking takes 50 to 150 ms after a heavy page, so V8 does that on its
@@ -4471,7 +4480,8 @@ static bool clear_worlds(nt_v8_rt *rt, size_t most) {
   size_t now = heap_size(rt), clean = rt->unlittered, enough = clean + std::max(most, std::min(clean, kMuchLitter));
   // Below this a whole collection is over sooner than V8's threads would be.
   if (now < kSmallHeap || now >= clean + kTooMuchLitter) return collect_worlds(rt, most);
-  if (!rt->litter || rt->clears || now < enough) return false;
+  // What V8 marks already counts the closed world as alive. The next pause comes back to it.
+  if (!rt->litter || rt->is_marking || now < enough) return false;
   rt->iso->ContextDisposedNotification(v8::ContextDependants::kSomeDependants);
   nt_v8_start_marking(rt);
   rt->clears = enough;
@@ -4726,6 +4736,11 @@ static void close_world(nt_v8_rt *rt, uint32_t id) {
   if (!--w->group->open) rt->groups.erase(group);
   // The last collection may have come while this world was full, and then its size says nothing of what is litter now.
   rt->unlittered = std::min(rt->unlittered, w->born);
+  std::erase_if(rt->closed, [](const auto &c) { return c.IsEmpty(); });
+  if (!rt->recorder) {
+    rt->closed.emplace_back(rt->iso, w->context.Get(rt->iso));
+    rt->closed.back().SetWeak();
+  }
   rt->worlds[id].reset();
   nt_inspector_forget(rt, group);
   rt->litter = true;
