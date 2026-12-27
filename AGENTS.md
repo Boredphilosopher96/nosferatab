@@ -20,7 +20,9 @@ Work inside your package's directory. To change another package's public types, 
 
 1. **Chromium decides.** Where a spec and Chromium differ, match the Chromium version pinned in
    `harness/chromium.json`. Port Blink's algorithm instead of inventing one, and name the Blink file
-   in a comment. Copied tables keep their BSD notice in `THIRD-PARTY-NOTICES.md`.
+   in a comment and in `third_party/blink/PORTED.md`. Read the license at the top of that file first. Many of
+   Blink's older files are under the LGPL: don't port or copy those, but write the code from the standard and
+   from what Chromium does.
 2. **Never guess silently.** When the engine meets a feature it does not support, it records it in
    the feature ledger (`nt.base.Ledger`), so that a screenshot can say what it could not honor.
 3. **Lengths are `nt.base.Lu`** in layout and paint. No `f64` for positions.

@@ -1,5 +1,7 @@
 Unmodified data files from Chromium 161.0.8219.4, the version pinned in `harness/chromium.json`.
-Generators in `tools/` read them. Chromium's BSD license is in `LICENSE`.
+Generators in `tools/` read them. What a file's header says about its license counts. `html.css` and
+`quirks.css` are under the LGPL, version 2 or later (`LICENSE.LGPL-2`), and all others under BSD licenses
+(`LICENSE`, and for `svg.css` the one at its top). `PORTED.md` lists the originals that the engine follows.
 
 | File | Path under `third_party/blink/renderer/core/` |
 |---|---|
