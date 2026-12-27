@@ -2723,6 +2723,14 @@ World *maker_of(v8::Isolate *iso, Local<v8::Object> o) {
   Local<v8::Context> cx;
   return o->GetCreationContext(iso).ToLocal(&cx) ? world_of(cx) : nullptr;
 }
+// Whether an object is of a class that nt_v8_mark_hosted said can move.
+bool can_move(v8::Isolate *iso, Local<v8::Object> o) {
+  Local<v8::Context> cx = iso->GetCurrentContext();
+  Local<Value> at = o->IsProxy() ? Local<Value>() : o->GetPrototype(), mark;
+  for (int depth = 0; depth < 8 && !at.IsEmpty() && at->IsObject() && !at->IsProxy(); depth++, at = at.As<v8::Object>()->GetPrototype())
+    if (at.As<v8::Object>()->GetPrivate(cx, constant_key(iso, "hosted")).ToLocal(&mark) && !mark->IsUndefined()) return mark->IsTrue();
+  return false;
+}
 // Calls `clone`, see nt_v8_mark_hosted.
 v8::MaybeLocal<Value> call_cloner(World *w, int argc, Local<Value> *args) {
   nt_v8_rt *rt = w->rt;
@@ -2861,7 +2869,8 @@ std::unique_ptr<nt_v8_packet> describe(nt_v8_rt *rt, World *w, Local<v8::Object>
   Local<Value> given[] = {o}, about;
   if (maker && !call_cloner(maker, 1, given).ToLocal(&about)) return nullptr;
   if (about.IsEmpty() || !about->IsArray()) {
-    throw_uncloneable(rt, w, utf8(iso, o->GetConstructorName()) + " object could not be cloned.");
+    std::string name = utf8(iso, o->GetConstructorName());
+    throw_uncloneable(rt, w, can_move(iso, o) ? "A " + name + " could not be cloned because it was not transferred." : name + " object could not be cloned.");
     return nullptr;
   }
   auto packet = std::make_unique<nt_v8_packet>();
@@ -3632,10 +3641,13 @@ static size_t heap_size(nt_v8_rt *rt) {
 // All sources together stay below the first number, or below the second while they are recorded.
 static constexpr int kLongScript = NT_V8_LONG_SCRIPT, kKnownScripts = 16 << 20, kRecordedScripts = 256 << 20;
 
-static Known *find_known(nt_v8_rt *rt, Local<v8::String> source, std::string_view url, uint32_t line, bool module) {
-  if (source->Length() < kLongScript) return nullptr;
+// By `text`, or for a shorter one by `source`.
+static Known *find_known(nt_v8_rt *rt, const std::shared_ptr<const SharedText> &text, Local<v8::String> source, std::string_view url, uint32_t line, bool module) {
+  // A debugger hears only of what is compiled.
+  if (rt->shows_sources) return nullptr;
+  if (text ? text->units < kLongScript : source.IsEmpty() || source->Length() < kLongScript) return nullptr;
   for (auto i = rt->known.begin(); i != rt->known.end(); ++i) {
-    if (i->script.IsEmpty() != module || i->url != url || i->line != line || !i->source.Get(rt->iso)->StringEquals(source)) continue;
+    if (i->script.IsEmpty() != module || i->url != url || i->line != line || i->text != text || (!text && !i->source.Get(rt->iso)->StringEquals(source))) continue;
     Known k = std::move(*i);
     rt->known.erase(i);
     rt->known.push_back(std::move(k));
@@ -3643,9 +3655,9 @@ static Known *find_known(nt_v8_rt *rt, Local<v8::String> source, std::string_vie
   }
   return nullptr;
 }
-static void know(nt_v8_rt *rt, Local<v8::String> source, std::string_view url, uint32_t line, Local<v8::UnboundScript> script, Local<v8::UnboundModuleScript> module) {
+static void know(nt_v8_rt *rt, std::shared_ptr<const SharedText> text, Local<v8::String> source, std::string_view url, uint32_t line, Local<v8::UnboundScript> script, Local<v8::UnboundModuleScript> module) {
   if (source->Length() < kLongScript) return;
-  rt->known.push_back({v8::Global<v8::String>(rt->iso, source), std::string(url), line, v8::Global<v8::UnboundScript>(rt->iso, script),
+  rt->known.push_back({v8::Global<v8::String>(rt->iso, source), std::move(text), std::string(url), line, v8::Global<v8::UnboundScript>(rt->iso, script),
                        v8::Global<v8::UnboundModuleScript>(rt->iso, module)});
   int all = 0, most = nt_recording() ? kRecordedScripts : kKnownScripts;
   size_t first = rt->known.size();
@@ -3695,7 +3707,11 @@ static void collection_ends(v8::Isolate *iso, v8::GCType type, v8::GCCallbackFla
   auto *rt = static_cast<nt_v8_rt *>(data);
   if (type == v8::kGCTypeMarkSweepCompact) rt->patient_until = 0;
   rt->collecting.after = used_bytes(iso);
-  if (type == v8::kGCTypeMarkSweepCompact) rt->left = heap_size(rt);
+  if (type == v8::kGCTypeMarkSweepCompact) {
+    rt->live = heap_size(rt);
+    // Not more than before: a page that is open now is litter once it closes.
+    rt->unlittered = std::min(rt->unlittered, rt->live);
+  }
   if (rt->collecting.before >= rt->collecting.after + kMuch) rt->dropped_much = true;
   rt->has_pool = true;
   if (rt->collections.size() >= kMaxCollections) return;
@@ -3825,6 +3841,7 @@ void nt_v8_rt_free(nt_v8_rt *rt) {
   for (size_t i = 0; i < rt->worlds.size(); i++) nt_v8_world_close(rt, uint32_t(i));
   nt_ahead_end(rt);
   nt_inspector_free(rt);
+  nt_sources_end(rt);
   // Every handle goes before the isolate.
   v8::Isolate *iso = rt->iso;
   if (iso) {
@@ -3873,7 +3890,7 @@ void nt_v8_collect(nt_v8_rt *rt) {
   if (!rt->iso) return;
   v8::Isolate::Scope is(rt->iso);
   rt->iso->LowMemoryNotification();
-  rt->live = rt->cleaned = heap_size(rt);
+  rt->cleaned = heap_size(rt);
 }
 // A collection takes as long as marking what is alive, so there has to be enough to gain. The one of
 // nt_v8_collect repeats that until nothing more is found, and drops what V8 had learned about the running code:
@@ -3885,12 +3902,12 @@ void nt_v8_tidy(nt_v8_rt *rt, int32_t how) {
   bool fully = how == NT_V8_TIDY_FULLY;
   if (!rt->iso) return;
   v8::Isolate::Scope is(rt->iso);
-  size_t now = heap_size(rt), before = fully ? rt->cleaned : rt->left;
+  size_t now = heap_size(rt), before = fully ? rt->cleaned : rt->live;
   if (now <= 64 << 20 || now <= before + before / 2) return;
-  if (how == NT_V8_TIDY_GAP && rt->left > 256 << 20) return;
+  if (how == NT_V8_TIDY_GAP && rt->live > 256 << 20) return;
   if (fully) return nt_v8_collect(rt);
   rt->iso->MemoryPressureNotification(v8::MemoryPressureLevel::kModerate);
-  rt->live = rt->left = now;
+  rt->live = now;
   // Its end stops the page for 20 to 60 ms, which a command that runs shouldn't wait for.
   if (how == NT_V8_TIDY_GAP) rt->patient_until = steady_ns() + 300'000'000;
 }
@@ -3903,9 +3920,9 @@ void nt_v8_start_marking(nt_v8_rt *rt) {
   const int64_t enough = 80 << 20;
   rt->iso->AdjustAmountOfExternalAllocatedMemory(enough);
   rt->iso->AdjustAmountOfExternalAllocatedMemory(-enough);
-  rt->live = rt->left = heap_size(rt);
+  rt->live = heap_size(rt);
   // What scripts make while V8 marks counts as alive, so it must not take long.
-  rt->patient_until = steady_ns() + 200'000'000;
+  rt->patient_until = steady_ns() + 400'000'000;
 }
 void nt_v8_set_loading(nt_v8_rt *rt, int32_t on) {
   if (rt->iso) rt->iso->SetIsLoading(on != 0);
@@ -3913,7 +3930,10 @@ void nt_v8_set_loading(nt_v8_rt *rt, int32_t on) {
 void nt_v8_empty_pool(nt_v8_rt *rt) {
   if (rt->iso && std::exchange(rt->has_pool, false)) v8::ReleasePooledMemoryInBackground(rt->iso);
 }
+static void (*g_reserve)(void);
+void nt_v8_use_reserve(void (*give_back)(void)) { g_reserve = give_back; }
 void nt_v8_give_back(nt_v8_rt *rt) {
+  if (g_reserve) g_reserve();
   if (!std::exchange(rt->dropped_much, false)) return;
 #ifdef __APPLE__
   malloc_zone_pressure_relief(nullptr, 0);
@@ -4090,14 +4110,17 @@ void nt_v8_quicken(nt_v8_rt *rt, uint32_t note) {
 
 // How much closed worlds may pile up while nobody waits. All isolates together keep to 8 MB, down to 1 MB
 // for each, so that a browser with many threads stays small. Less costs more time than it saves memory.
+static constexpr size_t kMuchLitter = 128 << 20;
 static size_t litter_limit() { return std::clamp((size_t(8) << 20) / std::max<size_t>(g_isolates, 1), size_t(1) << 20, size_t(4) << 20); }
-static bool has_grown(nt_v8_rt *rt, size_t most) { return heap_size(rt) >= rt->live + std::max(most, rt->live); }
 // V8 lets closed worlds pile up to some 50 MB. This collects them once the heap has grown by `most` or
-// doubled, whichever is more, which takes 1 to 3 ms with a few pages open.
+// doubled, whichever is more, which takes 1 to 3 ms with a few pages open. A large heap needs less than that,
+// kMuchLitter. It has grown since the last collection here: others keep the pages that were open then.
 static bool collect_worlds(nt_v8_rt *rt, size_t most) {
-  if (!rt->litter || !has_grown(rt, most)) return false;
+  if (!rt->litter) return false;
+  size_t now = heap_size(rt), grown = now > rt->unlittered ? now - rt->unlittered : 0;
+  if (grown < std::max(most, std::min(rt->unlittered, kMuchLitter))) return false;
   rt->iso->MemoryPressureNotification(v8::MemoryPressureLevel::kCritical);
-  rt->live = heap_size(rt);
+  rt->unlittered = heap_size(rt);
   rt->litter = false;
   return true;
 }
@@ -4472,20 +4495,24 @@ nt_v8_val nt_v8_run(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size_t 
   for (const OwnScript &o : rt->own_scripts)
     if (own && o.source == text) return o.script.Get(iso)->BindToCurrentContext()->Run(cx).ToLocal(&r) ? make(rt, r) : caught(rt, cx, tc);
   Local<v8::String> s, n;
-  if (!nt_str(iso, source, len).ToLocal(&s) || !nt_str(iso, url, url_len).ToLocal(&n)) { fail_with(rt, "RangeError: the script is too large"); return 0; }
+  std::shared_ptr<const SharedText> shared = own || !url_len ? nullptr : nt_share_text(rt, source, len);
   Local<v8::Data> options = own ? Local<v8::Data>() : next_options(rt);
-  v8::ScriptOrigin origin = own ? own_origin(iso) : v8::ScriptOrigin(n, line ? int(line) - 1 : 0, 0, kOpen, -1, {}, false, false, false, options);
-  Local<v8::Script> script;
   std::string_view from(reinterpret_cast<const char *>(url), url_len);
-  if (Known *k = own || !options.IsEmpty() ? nullptr : find_known(rt, s, from, line, false)) {
+  Known *k = shared && options.IsEmpty() ? find_known(rt, shared, {}, from, line, false) : nullptr;
+  if (!k && !nt_source(rt, shared, source, len).ToLocal(&s)) { fail_with(rt, "RangeError: the script is too large"); return 0; }
+  if (!nt_str(iso, url, url_len).ToLocal(&n)) { fail_with(rt, "RangeError: the script is too large"); return 0; }
+  v8::ScriptOrigin origin = own ? own_origin(iso) : v8::ScriptOrigin(n, line ? int(line) - 1 : 0, 0, kOpen, -1, k ? Local<Value>() : nt_source_map(rt, shared), false, false, false, options);
+  Local<v8::Script> script;
+  if (!own && !shared && options.IsEmpty()) k = find_known(rt, shared, s, from, line, false);
+  if (k) {
     script = k->script.Get(iso)->BindToCurrentContext();
   } else {
-    bool is_ahead = !own && !code_len && nt_ahead_take(rt, text, false, [&](auto *from_ahead) { (void)v8::ScriptCompiler::Compile(cx, from_ahead, s, origin).ToLocal(&script); });
+    bool is_ahead = !own && !code_len && nt_ahead_take(rt, shared, text, false, [&](auto *from_ahead) { (void)v8::ScriptCompiler::Compile(cx, from_ahead, s, origin).ToLocal(&script); });
     if (is_ahead && script.IsEmpty()) return caught(rt, cx, tc);
     v8::ScriptCompiler::Source src(s, origin, nt_saved_code(code, code_len));
     if (!is_ahead && !v8::ScriptCompiler::Compile(cx, &src, code_len ? v8::ScriptCompiler::kConsumeCodeCache : nt_recording() ? v8::ScriptCompiler::kProduceCompileHints : v8::ScriptCompiler::kNoCompileOptions).ToLocal(&script)) return caught(rt, cx, tc);
     nt_count_code(src.GetCachedData());
-    if (!own && options.IsEmpty()) know(rt, s, from, line, script->GetUnboundScript(), {});
+    if (!own && options.IsEmpty()) know(rt, shared, s, from, line, script->GetUnboundScript(), {});
   }
   if (!script->Run(cx).ToLocal(&r)) return caught(rt, cx, tc);
   if (own && rt->own_scripts.size() < 16) rt->own_scripts.push_back({std::string(text), v8::Global<v8::UnboundScript>(iso, script->GetUnboundScript())});
@@ -4607,25 +4634,27 @@ int32_t nt_v8_get(nt_v8_rt *rt, uint32_t world, nt_v8_val object, const uint8_t 
 nt_v8_val nt_v8_module(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len, const uint8_t *saved, size_t saved_len) {
   NT_TRY(rt, world);
   Local<v8::String> s, n;
-  if (!nt_str(iso, source, len).ToLocal(&s) || !nt_str(iso, url, url_len).ToLocal(&n)) { fail_with(rt, "RangeError: the module is too large"); return 0; }
-  Local<v8::Data> options = next_options(rt);
-  v8::ScriptOrigin origin(n, 0, 0, kOpen, -1, {}, false, false, true, options);
+  std::shared_ptr<const SharedText> shared = nt_share_text(rt, source, len);
   std::string_view from(reinterpret_cast<const char *>(url), url_len);
+  Local<v8::Data> options = next_options(rt);
   // From its compiled form it would keep to itself which functions ran.
-  Known *k = nt_recording() || !options.IsEmpty() ? nullptr : find_known(rt, s, from, 0, true);
+  Known *k = nt_recording() || !shared || !options.IsEmpty() ? nullptr : find_known(rt, shared, {}, from, 0, true);
+  if (!k && (!nt_source(rt, shared, source, len).ToLocal(&s) || !nt_str(iso, url, url_len).ToLocal(&n))) { fail_with(rt, "RangeError: the module is too large"); return 0; }
+  if (!k && !nt_recording() && !shared && options.IsEmpty()) k = find_known(rt, shared, s, from, 0, true);
   auto keep = [&](Local<v8::Module> m) {
     rt->modules.emplace(m->GetIdentityHash(), Module{v8::Global<v8::Module>(iso, m), world, std::string(from), {}, {}});
     return make(rt, m);
   };
   if (k) return keep(nt_new_module(iso, k->module.Get(iso)));
+  v8::ScriptOrigin origin(n, 0, 0, kOpen, -1, nt_source_map(rt, shared), false, false, true, options);
   v8::ScriptCompiler::CachedData *code = nt_saved_code(saved, saved_len);  // V8 deletes it
   v8::ScriptCompiler::Source src(s, origin, code);
   Local<v8::Module> m;
-  bool is_ahead = !code && nt_ahead_take(rt, {reinterpret_cast<const char *>(source), len}, true, [&](auto *from_ahead) { (void)v8::ScriptCompiler::CompileModule(cx, from_ahead, s, origin).ToLocal(&m); });
+  bool is_ahead = !code && nt_ahead_take(rt, shared, {reinterpret_cast<const char *>(source), len}, true, [&](auto *from_ahead) { (void)v8::ScriptCompiler::CompileModule(cx, from_ahead, s, origin).ToLocal(&m); });
   if (is_ahead && m.IsEmpty()) return caught(rt, cx, tc);
   if (!is_ahead && !v8::ScriptCompiler::CompileModule(iso, &src, code ? v8::ScriptCompiler::kConsumeCodeCache : nt_recording() ? v8::ScriptCompiler::kProduceCompileHints : v8::ScriptCompiler::kNoCompileOptions).ToLocal(&m)) return caught(rt, cx, tc);
   nt_count_code(code);
-  know(rt, s, from, 0, {}, m->GetUnboundModuleScript());
+  know(rt, shared, s, from, 0, {}, m->GetUnboundModuleScript());
   return keep(m);
 }
 uint32_t nt_v8_module_requests(nt_v8_rt *rt, nt_v8_val v) {
@@ -4742,7 +4771,7 @@ nt_v8_packet *nt_v8_pack(nt_v8_rt *rt, uint32_t world, nt_v8_val v, const nt_v8_
     Local<Value> from = value(rt, transfer[i]);
     std::string at = std::to_string(i);
     std::string problem;
-    if (from->IsObject() && is_wrapper(from.As<v8::Object>())) {
+    if (from->IsObject() && (is_wrapper(from.As<v8::Object>()) || (!from->IsArrayBuffer() && can_move(iso, from.As<v8::Object>())))) {
       writer.moving.push_back(from.As<v8::Object>());
       continue;
     }
@@ -4816,13 +4845,13 @@ nt_v8_packet::~nt_v8_packet() {
   for (v8::CompiledWasmModule *m : modules) v8__CompiledWasmModule__DELETE(m);
 }
 void nt_v8_packet_free(nt_v8_packet *p) { delete p; }
-void nt_v8_mark_hosted(nt_v8_rt *rt, uint32_t world, nt_v8_val prototypes) {
+void nt_v8_mark_hosted(nt_v8_rt *rt, uint32_t world, nt_v8_val prototypes, int32_t moves) {
   NT_TRY(rt, world);
   Local<Value> list = value(rt, prototypes), one;
   if (!list->IsArray()) return;
   rt->hosted = true;
   for (uint32_t i = 0; i < list.As<v8::Array>()->Length(); i++)
-    if (list.As<v8::Array>()->Get(cx, i).ToLocal(&one) && one->IsObject()) (void)one.As<v8::Object>()->SetPrivate(cx, constant_key(iso, "hosted"), v8::True(iso));
+    if (list.As<v8::Array>()->Get(cx, i).ToLocal(&one) && one->IsObject()) (void)one.As<v8::Object>()->SetPrivate(cx, constant_key(iso, "hosted"), v8::Boolean::New(iso, moves != 0));
 }
 size_t nt_v8_packet_copied(const nt_v8_packet *p, uint32_t *out, size_t cap) {
   std::copy_n(p->copied.begin(), std::min(cap, p->copied.size()), out);
