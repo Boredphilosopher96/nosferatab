@@ -21,6 +21,8 @@ const DOUBLE_TAP_PX: f64 = 100.0
 /// in Chromium.
 pub fn touch(h: Host, kind: TouchKind, points: [TouchPoint], modifiers: u32) -> bool needs { Js, nt.text.Shaper } {
     if touched_frame(h, kind, points) is .Some(inner) { return touch_in_frame(h, inner, kind, points, modifiers) }
+    let began = std.perf.now_ns()
+    defer { let _ = h.page.with({ mut p => p.input.touch.busy = (std.perf.now_ns() - began).to_f64() / 1_000_000.0 }) }
     match kind {
         .Start => { for t in points { put_down(h, t, modifiers) } }
         .Move => {
@@ -80,7 +82,7 @@ priv fn touch_in_frame(h: Host, inner: Inner, kind: TouchKind, points: [TouchPoi
             p.pan_by(panned.0 - before.0, panned.1 - before.1)
         }
         if is_over {
-            p.end_pan()
+            p.end_pan(0.0)
             p.input.touch.frame = no_node()
         }
     }
@@ -115,6 +117,7 @@ priv fn lifted(at: At) -> At { At { buttons: 0, width: 1.0, height: 1.0, ..at } 
 
 priv fn put_down(h: Host, t: TouchPoint, modifiers: u32) needs { Js, nt.text.Shaper } {
     h.saw_input()
+    let now = h.realm({ mut r => r.now_ms() }) ?? 0.0
     let made = h.page.with() { mut p =>
         if p.input.touch.fingers.any({ f => f.id == t.id }) || p.input.touch.fingers.len() >= nt.page.MOST_FINGERS { return Option.None }
         let hit = p.element_at(t.x, t.y)
@@ -123,6 +126,8 @@ priv fn put_down(h: Host, t: TouchPoint, modifiers: u32) needs { Js, nt.text.Sha
         if p.input.touch.fingers.is_empty() {
             p.input.touch.pan = .Open
             p.input.touch.is_long = false
+            p.input.touch.is_caught = p.catch_thrown()
+            p.input.touch.trail.clear()
             p.input.touch.is_kept = false
             p.input.touch.is_free = false
             p.input.touch.scroller = .None
@@ -143,13 +148,16 @@ priv fn put_down(h: Host, t: TouchPoint, modifiers: u32) needs { Js, nt.text.Sha
             radius_x: t.radius_x, radius_y: t.radius_y, force: t.force, angle: t.angle, target: node, over: no_node(), over_gone: false
             wants_capture: no_node(), captured: no_node(), silenced: false, is_scrolling: false
         })
-        Option.Some((node, finger_at(p.input.touch.fingers[p.input.touch.fingers.len() - 1], modifiers)))
+        p.input.touch.follow(now)
+        Option.Some((node, finger_at(p.input.touch.fingers[p.input.touch.fingers.len() - 1], modifiers), p.input.touch.is_caught))
     }
-    let .Some(.Some((node, at))) = made else { return }
+    let .Some(.Some((node, at, is_caught))) = made else { return }
     cross_finger(h, node, at, 0, no_node())
     with_finger(h, at.pointer, { mut f => f.wants_capture = node })
     let canceled = fire_at(h, as_target(node), "pointerdown", .Pointer, at, 0, 0, .None, TRAVELS)
     if canceled { with_finger(h, at.pointer, { mut f => f.silenced = true }) }
+    // No tap comes of it, so it is no interaction either.
+    if is_caught { let _ = h.with_web({ mut w => w.inputs.let_go(0.0) }) }
     let is_kept = fire_touch(h, node, "touchstart", [at.pointer], can_cancel(h, node, SCROLL_NAMES), modifiers)
     if is_kept { let _ = h.page.with({ mut p => p.input.touch.is_kept = true }) }
 }
@@ -211,6 +219,7 @@ priv fn leave_finger(h: Host, at: At, button: i32) needs { Js, nt.text.Shaper } 
 }
 
 priv fn move_fingers(h: Host, points: [TouchPoint], modifiers: u32) needs { Js, nt.text.Shaper } {
+    let now = h.realm({ mut r => r.now_ms() }) ?? 0.0
     let moved = h.page.with() { mut p =>
         let out: Vec<At> = []
         for t in points {
@@ -225,6 +234,7 @@ priv fn move_fingers(h: Host, points: [TouchPoint], modifiers: u32) needs { Js, 
             let dy = ((t.y - pan.1) * zoom).trunc() - ((f.y - pan.1) * zoom).trunc()
             out.push(At { dx, dy, ..finger_at(p.input.touch.fingers[i], modifiers) })
         }
+        p.input.touch.follow(now)
         out
     } ?? []
     if moved.is_empty() { return }
@@ -355,7 +365,8 @@ priv fn give_up(h: Host, gone: [u32], modifiers: u32) -> bool needs { Js, nt.tex
     }
     for target in targets_of(h, gone) { let _ = fire_touch(h, target, "touchcancel", gone, false, modifiers) }
     let _ = h.page.with({ mut p => p.input.touch.fingers.retain({ f => !gone.any({ x => x == f.pointer }) }) })
-    let _ = h.page.with({ mut p => if p.input.touch.fingers.is_empty() { p.end_pan() } })
+    let now = h.realm({ mut r => r.now_ms() }) ?? 0.0
+    let _ = h.page.with({ mut p => if p.input.touch.fingers.is_empty() { p.end_pan(now) } })
     true
 }
 
@@ -380,10 +391,11 @@ priv fn lift_finger(h: Host, pointer: u32, modifiers: u32) needs { Js, nt.text.S
         let .Some(i) = p.input.touch.by_pointer(pointer) else { return Option.None }
         let f = p.input.touch.fingers[i]
         let _ = try p.input.touch.fingers.remove(i)
-        if canceled || p.input.touch.is_kept || p.input.touch.is_long || !p.input.touch.fingers.is_empty() { return Option.None }
+        if canceled || p.input.touch.is_kept || p.input.touch.is_long || p.input.touch.is_caught || !p.input.touch.fingers.is_empty() { return Option.None }
         Option.Some((f.start_x.floor(), f.start_y.floor(), f.silenced))
     }
-    let _ = h.page.with({ mut p => if p.input.touch.fingers.is_empty() { p.end_pan() } })
+    let now = h.realm({ mut r => r.now_ms() }) ?? 0.0
+    let _ = h.page.with({ mut p => if p.input.touch.fingers.is_empty() { p.end_pan(now) } })
     if tap is .Some(.Some((x, y, silenced))) { tap_at(h, x, y, pointer, silenced, modifiers) }
 }
 
