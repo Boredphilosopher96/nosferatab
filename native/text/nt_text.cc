@@ -42,13 +42,13 @@ struct Sized { uint32_t font; float size; uint32_t vs; bool color, tracked; floa
 hb_position_t fixed(float v) { return hb_position_t(std::clamp(double(v) * 65536, double(INT32_MIN), double(INT32_MAX))); }
 float units(hb_position_t v) { return float(v) / 65536.f; }
 
+// HarfBuzzFace::HarfBuzzGetTable. The system's fonts have many megabytes of tables, and each weight is a face of its own.
 hb_blob_t *table(hb_face_t *, hb_tag_t tag, void *user) {
-  uint32_t font = uint32_t(uintptr_t(user));
-  size_t n = nt_sk_font_table(font, tag, nullptr, 0);
-  if (!n) return nullptr;
-  auto *bytes = new uint8_t[n];
-  nt_sk_font_table(font, tag, bytes, n);
-  return hb_blob_create(reinterpret_cast<const char *>(bytes), unsigned(n), HB_MEMORY_MODE_READONLY, bytes, [](void *p) { delete[] static_cast<uint8_t *>(p); });
+  const uint8_t *bytes;
+  size_t n;
+  void *held = nt_sk_font_table_hold(uint32_t(uintptr_t(user)), tag, &bytes, &n);
+  if (!held) return nullptr;
+  return hb_blob_create(reinterpret_cast<const char *>(bytes), unsigned(n), HB_MEMORY_MODE_READONLY, held, nt_sk_font_table_drop);
 }
 
 // Advances and bounds come from Skia, and everything else from the font's own tables.
