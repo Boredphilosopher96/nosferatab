@@ -5,7 +5,8 @@
 /// 770, and most of a test is spent asleep in Node. The questions only read, so the browser can ask them itself: it
 /// keeps one whose answer is "not yet", asks it again whenever the page comes to rest after it did something, and
 /// answers as soon as it is true. Playwright then goes on as if it had looked at that moment. An answer that
-/// doesn't come true goes out after [[LOOK_NS]], which is sooner than Playwright would have looked again.
+/// doesn't come true goes out after [[LOOK_NS]], which is sooner than Playwright would have looked again, or at once
+/// when nothing is on its way that could change it.
 ///
 /// Meanwhile nobody does anything to the page, so it doesn't have to wait for its own timers either: its clock
 /// moves on to the next one, see [[nt.script.turn_ahead]]. The question is asked between any two, so no state
@@ -33,6 +34,25 @@ struct HeldLook {
     ahead: u64
     /// The page did something since the last answer.
     is_stale: bool
+    /// What the page was like then. None if that can't tell whether the answer is another one now.
+    seen: Option<State>
+}
+
+/// What an answer can depend on. An app that moves something runs many tasks and frames that change none of it, and
+/// a question costs more than most of them.
+@derive(Copy, Eq)
+priv struct State {
+    doc: u64
+    /// Styles, layouts and scrolling.
+    looks: u64
+    stale: nt.page.Stale
+    focus: nt.base.NodeId
+}
+
+/// None with frames in the page, which have documents of their own.
+priv fn state_of(h: nt.script.Host) -> Option<State> {
+    if h.with_web({ mut w => w.subframes.is_empty() }) != .Some(true) { return .None }
+    h.page.with({ mut p => State { doc: p.doc.version(), looks: p.looks_version(), stale: p.stale, focus: p.states.focus } })
 }
 
 /// What answer a look is waiting for.
@@ -116,7 +136,7 @@ fn Browser.keep_look(mut b: Browser, page: u32, session: u32, move message: str,
     }
     // A function of the test's own can answer the page at any time.
     let ahead = if b.tabs[i].binds { 0 } else { AHEAD_NS }
-    b.looks.push(HeldLook { page, document: b.tabs[i].document, session, id, message, sense, last: answer, until: now + LOOK_NS, ahead, is_stale: false })
+    b.looks.push(HeldLook { page, document: b.tabs[i].document, session, id, message, sense, last: answer, until: now + LOOK_NS, ahead, is_stale: false, seen: state_of(b.tabs[i].host) })
 }
 
 /// Gives the last answer to looks whose time is over or whose document is gone, and says when the next one's is.
@@ -135,12 +155,18 @@ fn Browser.end_looks(mut b: Browser) -> Option<u64> needs { std.sys.Clock } {
     next
 }
 
-/// The page did something, or something was done to it, so that a look can have another answer.
-fn Browser.stir_looks(mut b: Browser, page: u32) { for k in 0..b.looks.len() { if b.looks[k].page == page { b.looks[k].is_stale = true } } }
+/// The page did something, or a driver something to it, so that a look can have another answer.
+fn Browser.stir_looks(mut b: Browser, page: u32, by_driver: bool) {
+    for k in 0..b.looks.len() {
+        if b.looks[k].page != page { continue }
+        b.looks[k].is_stale = true
+        if by_driver { b.looks[k].seen = .None }
+    }
+}
 
 /// For a page that has nothing to do before `at`: asks again what may have changed, and otherwise lets the page
 /// go on without the time until then. Answers whether anything came of it.
-fn Browser.look_again(mut b: Browser, i: u64) -> bool
+fn Browser.look_again(mut b: Browser, i: u64, at: Option<u64>) -> bool
     needs { std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.script.Js, nt.text.Shaper }
 {
     let page = b.tabs[i].id
@@ -148,6 +174,7 @@ fn Browser.look_again(mut b: Browser, i: u64) -> bool
     let ahead: Option<u64> = .None
     for k in 0..b.looks.len() {
         if b.looks[k].page != page { continue }
+        if b.looks[k].is_stale && b.looks[k].seen is .Some(s) && state_of(h) == .Some(s) { b.looks[k].is_stale = false }
         if b.looks[k].is_stale {
             b.looks[k].is_stale = false
             let (session, id) = (b.looks[k].session, b.looks[k].id)
@@ -159,7 +186,10 @@ fn Browser.look_again(mut b: Browser, i: u64) -> bool
             nt.script.end_task(h, task, "command of a driver")
             nt.script.show_changed(h)
             let answer = b.outbox.take_answer(session, id)
-            if answer is .Some(a) && is_not_yet(a, b.looks[k].sense) { b.looks[k].last = a.clone() } else {
+            if answer is .Some(a) && is_not_yet(a, b.looks[k].sense) {
+                b.looks[k].last = a.clone()
+                b.looks[k].seen = state_of(h)
+            } else {
                 let over: Result<HeldLook, std.NotFound> = try b.looks.remove(k)
                 // A world that is gone answered "not yet" when it was still there.
                 if move over is .Ok(l) {
@@ -172,9 +202,20 @@ fn Browser.look_again(mut b: Browser, i: u64) -> bool
         ahead = .Some(std.num.min(ahead ?? b.looks[k].ahead, b.looks[k].ahead))
     }
     let .Some(most) = ahead else { return false }
-    let .Some(passed) = nt.script.turn_ahead(h, most) else { return false }
+    let .Some(passed) = nt.script.turn_ahead(h, most) else { return b.end_vain_looks(i, at) }
     for k in 0..b.looks.len() { if b.looks[k].page == page { b.looks[k].ahead -= passed } }
-    b.stir_looks(page)
+    b.stir_looks(page, false)
+    true
+}
+
+/// Ends the looks at a page that nothing can change for as long as they would stay: no answer is on its way, no
+/// connection is open, and its next timer is far off. Playwright may have to give up by then.
+priv fn Browser.end_vain_looks(mut b: Browser, i: u64, at: Option<u64>) -> bool {
+    let h = b.tabs[i].host
+    let (awaited, online) = nt.script.network_state(h)
+    let now = h.realm({ mut r => r.time.now }) ?? 0
+    if awaited || online || !nt.script.is_alone(h) || b.tabs[i].loading.is_some() || at is .Some(next) && next < now + LOOK_NS { return false }
+    for k in 0..b.looks.len() { if b.looks[k].page == b.tabs[i].id { b.looks[k].until = 0 } }
     true
 }
 

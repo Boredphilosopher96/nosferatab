@@ -94,3 +94,26 @@ test('a failure tells the last state', async ({ page }) => {
   await page.setContent('<p>a</p><p>b</p>')
   await expect(expect(page.locator('p')).toHaveText('a', { timeout: 2000 })).rejects.toThrow(/strict mode violation/)
 })
+
+test('sees what only a control, the focus, a frame or a style tells', async ({ page }) => {
+  await page.setContent(`<style>#late { visibility: hidden } .on #late { visibility: visible }</style>
+    <input id=text><input id=box type=checkbox><button id=late>late</button><button id=used disabled>used</button><iframe srcdoc="<p id=inner>before</p>"></iframe><script>
+    const $ = (id) => document.getElementById(id), after = (ms, f) => setTimeout(f, ms)
+    after(300, () => { $('text').value = 'typed' }); after(500, () => { $('box').checked = true }); after(700, () => $('text').focus())
+    after(900, () => { document.body.className = 'on' }); after(1100, () => { $('used').disabled = false })
+    after(1300, () => { document.querySelector('iframe').contentDocument.getElementById('inner').textContent = 'after' })</script>`)
+  await expect(page.locator('#text')).toHaveValue('typed')
+  await expect(page.locator('#box')).toBeChecked()
+  await expect(page.locator('#text')).toBeFocused()
+  await expect(page.locator('#late')).toBeVisible()
+  await expect(page.locator('#used')).toBeEnabled()
+  await expect(page.frameLocator('iframe').locator('#inner')).toHaveText('after')
+})
+
+test('a page at rest is told of at once', async ({ page }) => {
+  await page.setContent('<p id=state>waiting</p>')
+  await expect(page.locator('#state')).toBeVisible()
+  const from = Date.now()
+  for (let i = 0; i < 5; i++) await expect(page.locator('#state')).toHaveText('there', { timeout: 1 }).catch(() => {})
+  expect(Date.now() - from).toBeLessThan(1000)
+})
