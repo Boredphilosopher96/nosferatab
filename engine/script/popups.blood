@@ -279,7 +279,10 @@ pub fn make_window(ws: Windows, o: Opening) -> Option<u32> needs { Js, std.sys.C
     // LocalFrame::ConsumeTransientUserActivation in CreateNewWindow.
     spend_activation(from)
     let page = nt.page.Page.new(std.crypto.SipKey.from_bytes(key), nt.page.Options { viewport: nt.layout.Viewport { size, dpr: seen.viewport.dpr }, virtual_time, media: seen.media })
+    let start = nt.net.Url.parse(o.url, .None) ?? nt.net.Url.blank()
     page.join(net, owner)
+    page.put_rules(o.way.rules)
+    page.policy = o.way.policy
     // A page that a driver holds offline opens no way around that.
     let maker = from.page.with({ mut p => p.net_owner }) ?? 0
     let _ = net.with() { mut n =>
@@ -293,9 +296,13 @@ pub fn make_window(ws: Windows, o: Opening) -> Option<u32> needs { Js, std.sys.C
     if o.has_opener {
         page.home = .Some(home.clone())
         page.first_url = move first
+        // Whoever opens an empty window can write into it, so it hears the whole address, whatever the policy.
+        // A link or a form asks for `about:blank` as for any other address, so there the policy decides.
+        page.referrer = if !o.url.is_empty() && is_empty_start(start) { nt.net.referrer(o.way.policy, o.way.from, nt.net.Url.blank()) } else {
+            from.page.with({ mut p => if p.url.is_http() { p.url.without_fragment() } else { "" } }) ?? ""
+        }
     }
     page.home_base = .Some(base.clone())
-    if o.heir is .Some(x) { page.put_rules(x.rules.clone()) }
     let h = Host.open(move page, hosts, hosts.reserve())
     let id = ws.with() { mut t =>
         t.last_window += 1
@@ -315,7 +322,6 @@ pub fn make_window(ws: Windows, o: Opening) -> Option<u32> needs { Js, std.sys.C
     // The empty page is complete before the script that opened it goes on.
     if o.has_opener { set_giver(h, match o.heir { .Some(x) => x.key, .None => origin_key(from) }) }
     confine_window(h, ws, id)
-    let start = nt.net.Url.parse(o.url, .None) ?? nt.net.Url.blank()
     let is_script = start.scheme == "javascript"
     let is_there = is_script || is_empty_start(start)
     begin_load(h, if is_there && !is_script { start.clone() } else { nt.net.Url.blank() }, [], "utf-8")
@@ -325,7 +331,11 @@ pub fn make_window(ws: Windows, o: Opening) -> Option<u32> needs { Js, std.sys.C
     start_popup(from, h)
     // In Chromium a window gets its size after its empty page.
     if is_there { queue(h, .Fire { target: .Window, name: nt.base.names.RESIZE }) }
-    if is_script && o.has_opener { queue(from, .Web { job: .WindowUrl { window: id, code: code_of(start) } }) }
+    // The document that asks can be in a frame, with policies and a sandbox of its own.
+    let asker = family(from).find({ x => frame_key(x) == o.frame })
+    if is_script && o.has_opener && asker is .Some(x) && may_send_script(x, h, start) && vetted_code(x, start) is .Some(code) {
+        queue(from, .Web { job: .WindowUrl { window: id, code } })
+    }
     if !is_there {
         want(h, Navigation { replaces: true, ..o.way.clone() })
     }
@@ -419,12 +429,19 @@ priv fn named_window(h: Host, name: view str) -> Option<u32> {
 priv fn show_in(h: Host, n: Navigation, a: Lead) needs { Js, nt.text.Shaper } {
     if go_to_window(h, if a.is_apart { "_blank" } else { a.target }, n) { return }
     let to = nt.net.Url.parse(n.url, .None) ?? nt.net.Url.blank()
-    if !may_lead(h, to) { return }
-    let (ws, own) = h.windows()
-    if !a.is_apart && named_window(h, a.target) is .Some(id) && ws.host(id) is .Some(there) { return move_other(there, n) }
+    // An empty window that knows its opener can run one.
+    if !(to.scheme == "javascript" && a.has_opener && !a.is_apart) && !may_lead(h, to) { return }
+    let (ws, _) = h.windows()
+    if !a.is_apart && named_window(h, a.target) is .Some(id) && ws.host(id) is .Some(there) { return move_other(h, there, n) }
     if ws.raw == 0 { return note(h, "input.link-to-new-window", no_node()) }
+    ask_for_window(h, n, a)
+}
+
+/// Asks for a new window, which comes once the scripts have ended.
+priv fn ask_for_window(h: Host, n: Navigation, a: Lead) {
+    let (ws, own) = h.windows()
     let opening = Opening {
-        from: own, url: to.href(), name: if a.is_apart { "_blank" } else { a.target.clone() }, has_opener: a.has_opener && !a.is_apart, is_related: !a.is_apart, way: n.clone()
+        from: own, url: n.url.clone(), name: if a.is_apart { "_blank" } else { a.target.clone() }, has_opener: a.has_opener && !a.is_apart, is_related: !a.is_apart, way: n.clone()
         width: .None, height: .None, features: plain_features(a.has_opener), heir: .Some(heir_of(h)), sandbox: sandbox_for_popups(h), frame: h.with_web({ mut w => w.subframes.key }) ?? 0
     }
     let slot = Option.Some(move opening)
@@ -581,7 +598,7 @@ priv fn open_window(c: Call, args: [Arg], text: view str) needs { Js, std.sys.Cl
     // `noopener` is for new windows. One that is there stays what it was.
     let there = frame_named(h, name)
     if there is .Some(x) {
-        if to is .Some(u) { if x.group == h.group && u.scheme != "javascript" { follow_as(h, u.clone(), false, .Some(way.policy)) } else if may_send(h, x, u) { move_other(x, way) } else { note(h, "navigate.blocked", no_node()) } }
+        if to is .Some(u) { if x.group == h.group && u.scheme != "javascript" { follow_as(h, u.clone(), false, .Some(way.policy)) } else if may_send(h, x, u) { move_other(h, x, way) } else { note(h, "navigate.blocked", no_node()) } }
         return if apart && !is_in(["_self", "_parent", "_top"], name.lower()) { Js.ret_null() } else { ret_window(c, there) }
     }
     if h.page.with({ mut p => p.is_denied(nt.page.NO_POPUPS) }) == .Some(true) { return Js.ret_null() }
@@ -597,7 +614,7 @@ priv fn open_window(c: Call, args: [Arg], text: view str) needs { Js, std.sys.Cl
         return Js.ret_null()
     }
     if !name.eq_ignore_ascii_case("_blank") && named_window(h, name) is .Some(id) {
-        if to.is_some() && !is_kept_out && ws.host(id) is .Some(x) { move_other(x, way) }
+        if to.is_some() && !is_kept_out && ws.host(id) is .Some(x) { move_other(h, x, way) }
         return if apart { Js.ret_null() } else { ret_popup(c, id) }
     }
     let opening = Opening {
@@ -820,7 +837,7 @@ priv fn lead_other(c: Call, id: u32, word: view str, replaces: bool) needs { Js,
     let .Some(there) = c.host.windows().0.host(id) else { return }
     let base = c.host.page.with({ mut p => p.base_url.clone() }) ?? nt.net.Url.blank()
     let .Some(to) = nt.net.Url.parse(word, .Some(base)) else { return Js.throw_dom("SyntaxError", "'$word' is not a valid URL.") }
-    if may_lead(c.host, to) { move_other(there, Navigation { replaces, ..navigation(c.host, to.href()) }) }
+    if may_lead(c.host, to) { move_other(c.host, there, Navigation { replaces, ..navigation(c.host, to.href()) }) }
 }
 
 priv fn throw_blocked(c: Call, name: view str, interface: view str, sets: bool) needs { Js } {
