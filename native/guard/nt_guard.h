@@ -62,7 +62,7 @@ int32_t nt_guard_either(int32_t a, int32_t b);
 void nt_guard_harden(void);
 
 /* Whether the system keeps foreign libraries and debuggers out of this program, which on macOS depends on
- * how it was signed. */
+ * how it was signed. An exception for anything but V8's compiler makes it no. */
 int32_t nt_guard_is_hardened(void);
 
 /* Translates a policy in the language of sandbox-exec, on a thread of its own because that takes

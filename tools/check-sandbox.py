@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Checks the sandbox of a built nosferatab from outside: what must work inside it, what must not, and
 what it costs. On macOS, sign it with tools/sign-mac.sh first. It writes only below ./out
-and uses made-up files, no Keychain and no secrets.
+and uses made-up files and no secrets. Only on GitHub's machines does it ask the Keychain, for a key that isn't there.
 
     tools/check-sandbox.py out/nosferatab [--online]
 
@@ -277,6 +277,24 @@ if not is_mac or os.environ.get("GITHUB_ACTIONS") == "true":
         shutil.rmtree(cache)
         check("and it starts after the folder was deleted", start().returncode == 0 and cache.exists())
         shutil.rmtree(cache)
+
+# Without NOSFERATAB_HOME the key is in the login Keychain. This only asks for one that isn't there, and still
+# never runs on a person's Mac.
+if is_mac and os.environ.get("GITHUB_ACTIONS") == "true":
+    def ask_for_key(program):
+        r = subprocess.run([program, "vault", "list"], cwd=work, env=plain, capture_output=True, text=True, timeout=60)
+        return r.stdout + r.stderr
+
+    said = ask_for_key(program)
+    check("a signed program may ask the Keychain", said and "may not use the Keychain" not in said, said)
+    weak, exceptions = work / "weak", work / "exceptions.plist"
+    for name in ("disable-library-validation", "allow-dyld-environment-variables"):
+        shutil.copy2(program, weak)
+        exceptions.write_bytes(plistlib.dumps({"com.apple.security.cs.allow-jit": True, f"com.apple.security.cs.{name}": True}))
+        subprocess.run(["codesign", "--force", "--sign", "-", "--options", "runtime", "--entitlements", exceptions, weak], check=True, capture_output=True)
+        said = ask_for_key(weak)
+        check(f"one signed with {name} may not", "may not use the Keychain" in said, said)
+    weak.unlink()
 
 if is_mac:
     kept = list((home / "rules").iterdir())
