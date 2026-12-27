@@ -77,7 +77,7 @@ fi
 program() { # out, flags of the compiler
   local to=$1
   shift
-  clang -O2 -Wall -Wextra -Werror "$@" -I"$work" program/main.c "$work/libnosferatab.a" "${libs[@]}" "${link[@]}" -o "$to"
+  clang -O2 -Wall -Wextra -Werror "$@" -I"$work" program/main.c program/large.c "$work/libnosferatab.a" "${libs[@]}" "${link[@]}" -o "$to"
 }
 # The first program sets one page's world up and writes it down. The second carries that along, so that
 # its pages start from a copy instead (native/v8/nt_v8.h has the details).
