@@ -3975,9 +3975,7 @@ void nt_v8_collect(nt_v8_rt *rt) {
   if (!rt->iso) return;
   v8::Isolate::Scope is(rt->iso);
   rt->iso->LowMemoryNotification();
-  rt->live = rt->cleaned = heap_size(rt);
-  // Not more than before: a page that is open now is litter once it closes.
-  rt->unlittered = std::min(rt->unlittered, rt->live);
+  rt->live = rt->cleaned = rt->unlittered = heap_size(rt);
   // Its host asks for this once a page has been drawn or closed. Loading leaves malloc with more than twice
   // what is still in use, even where V8's own heap shrinks little.
   rt->dropped_much = true;
