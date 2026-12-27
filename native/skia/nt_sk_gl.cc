@@ -183,7 +183,6 @@ struct Bindings {
     gl.BindRenderbuffer(GL_RENDERBUFFER, GLuint(renderbuffer));
   }
 };
-[[maybe_unused]] constexpr GLenum kBgrx = 0x6ABA;  // GL_BGRX8_ANGLEX, which only ANGLE's own headers name
 bool Context::make(int w, int h) {
   Bindings before;
   unmake();
@@ -196,7 +195,7 @@ bool Context::make(int w, int h) {
   // Chromium's choice (DrawingBuffer::CreateImageInfo), which shows: SwiftShader averages samples of the same order
   // itself, and ANGLE others, and they round differently.
 #ifdef __APPLE__
-  const GLenum shown = alpha ? GL_BGRA8_EXT : kBgrx;
+  const GLenum shown = alpha ? GL_BGRA8_EXT : format;  // Not BGRX without alpha: ANGLE can't draw on it here
 #else
   const GLenum shown = format;
 #endif
