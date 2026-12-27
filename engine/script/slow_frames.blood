@@ -1,0 +1,273 @@
+/// Frames that took long, and the scripts that ran in them: the Long Animation Frames API. After Blink's
+/// AnimationFrameTimingMonitor.
+///
+/// A frame begins with the first task after which the page wants to be drawn, and ends when it is. A task that changes
+/// nothing on the screen is one of its own. Each page notes its own runs of script, and only those that took
+/// [[NAMED_RUN_NS]] or more, so a short call costs nothing beyond what [[Trace.leave]] does anyway.
+namespace nt.script
+
+/// What called a script from outside, as the API names it.
+@derive(Copy, Eq, Show)
+pub enum Invoker {
+    None
+    /// Code of ours that calls scripts of the page in turn. Those count, and not what is around them.
+    Inside
+    Timer { repeats: bool, is_text: bool }
+    Frame
+    Idle
+    Resize
+    Intersection
+    Mutation
+    Performance
+    Posted
+    /// Its name is added by [[name_listener]], which knows the target.
+    Listener
+    /// What waits for an answer from the network.
+    Answer { fails: bool }
+    Script
+    Module
+}
+
+priv struct ScriptRun { by: Invoker, invoker: str, from: u64, to: u64, style_ms: f64, layout_ms: f64, site: Option<Site> }
+
+/// What a page's trace knows of the frame that is on its way. Only the outermost page of a tab has the times.
+pub struct FrameTrace {
+    /// When it began, or 0.
+    from: u64
+    /// How long its tasks took, and the longest of them.
+    busy_ms: f64
+    blocking_ms: f64
+    longest_ms: f64
+    /// The page's stages when it began.
+    stages: Option<nt.page.Times>
+    /// When its drawing began, and when scripts were done with it. 0 while neither has happened.
+    drawn: u64
+    laid_out: u64
+    runs: Vec<ScriptRun>
+    /// The time of the first event of a user, or 0.
+    first_input: f64
+}
+
+pub fn FrameTrace.new() -> FrameTrace {
+    FrameTrace { from: 0, busy_ms: 0.0, blocking_ms: 0.0, longest_ms: 0.0, stages: .None, drawn: 0, laid_out: 0, runs: [], first_input: 0.0 }
+}
+
+const MOST_RUNS: u64 = 100
+/// Tasks below this leave no run of a script. Many of them change the page, and their frame isn't worth following.
+priv const SHORT_MS: f64 = 5.0
+
+/// What a script is told of a run.
+priv struct RunRow {
+    kind: str, invoker: str, start: f64, ms: f64, style_ms: f64, layout_ms: f64, url: str, function: str, position: f64, attribution: str, page: Host
+}
+
+priv struct SlowFrame {
+    start: f64, ms: f64, render: f64, layout: f64, blocking: f64, first_input: f64, style_ms: f64, layout_ms: f64, runs: Vec<RunRow>
+}
+
+/// The next call into JavaScript comes from there.
+fn called_by(h: Host, by: Invoker) { let _ = h.realm({ mut r => r.trace.by = by }) }
+
+/// What runs now is ours only around `site`, which a script gave to `scheduler.postTask`.
+fn Trace.is_posted(mut t: Trace, move site: Option<Site>) {
+    t.outer = .Posted
+    t.posted = site
+}
+
+/// It turns out that what runs now is ours, about to call a script for `by`.
+fn call_from_inside(h: Host, by: Invoker) {
+    let _ = h.realm({ mut r => if by != .None { r.trace.outer = .Inside } })
+    called_by(h, by)
+}
+
+/// Keeps a run of `ms` that has just ended.
+fn Trace.keep_run(mut t: Trace, move site: Option<Site>) {
+    let by = t.ended
+    if by is .None | .Inside || t.frame.runs.len() >= MOST_RUNS { return }
+    let is_text = if by is .Timer { is_text, .. } { is_text } else { false }
+    let invoker = match by { .Script | .Module => match site { .Some(s) => s.url.clone(), .None => "" }, _ => "" }
+    if is_text { site = .None }
+    if by == .Posted { site = std.mem.take(mut t.posted) }
+    t.frame.runs.push(ScriptRun { by, invoker, from: t.ended_from, to: std.perf.now_ns(), style_ms: t.inner_style, layout_ms: t.inner_ms - t.inner_style, site })
+    t.is_unnamed = by == .Listener
+}
+
+/// Gives the listener that has just run its name, such as `BUTTON#save.onclick`. `this` is what it listened to.
+fn name_listener(h: Host, world: World, this: Value, target: Target, id: u32) needs { Js } {
+    let name = h.realm({ mut r => r.events.event(id).name })
+    let what = match target {
+        .Window => "Window"
+        .Node { node } => h.page.with({ mut p => describe_node(p, node) }) ?? ""
+        _ => {
+            let bytes = std.bytes.Bytes.new()
+            let maker = (try Js.get(world, this, "constructor", mut bytes)).ok() ?? Arg.undefined()
+            let out = "EventTarget"
+            if maker.handle != 0 {
+                let found = (try Js.get(world, Value { raw: maker.handle }, "name", mut bytes)).ok() ?? Arg.undefined()
+                if found.kind == TEXT { out = std.text.from_utf8_lossy(bytes.view_of()) }
+                Js.drop_value(Value { raw: maker.handle })
+            }
+            out
+        }
+    }
+    let event = h.page.with({ mut p => p.names.text(name ?? nt.base.Atom.none()).to_owned() }) ?? ""
+    let _ = h.realm() { mut r =>
+        r.trace.is_unnamed = false
+        let last = r.trace.frame.runs.len()
+        if last > 0 { r.trace.frame.runs[last - 1].invoker = "$what.on$event" }
+    }
+}
+
+priv fn describe_node(p: nt.page.Page, node: nt.base.NodeRef) -> str {
+    let .Some(n) = p.doc.resolve(node) else { return "" }
+    if p.doc.kind(n) != .Element { return if n == nt.dom.ROOT { "#document" } else { "#node" } }
+    let tag = std.text.from_utf8_lossy([if b >= 97 && b <= 122 { b - 32 } else { b } for b in std.bytes.of_str(p.names.text(p.doc.node(n).name))])
+    if p.doc.attr(n, nt.base.names.ID) is .Some(id) && !id.is_empty() { return "$tag#$id" }
+    if p.doc.attr(n, nt.base.names.SRC) is .Some(src) { return "$tag[src=\"$src\"]" }
+    tag
+}
+
+/// A frame of the page begins, or its scripts are done with it.
+fn note_drawing(h: Host, is_done: bool) {
+    let now = std.perf.now_ns()
+    let _ = h.realm({ mut r => if is_done { r.trace.frame.laid_out = now } else { r.trace.frame.drawn = now } })
+}
+
+/// Nothing else is to do, so Chromium would draw what the tasks changed. We only do as much of it as an entry tells of.
+/// Answers whether there was such a frame.
+fn end_quiet_frame(h: Host) -> bool needs { nt.text.Shaper } {
+    if h.realm({ mut r => r.trace.frame.from == 0 }) != .Some(false) { return false }
+    note_drawing(h, false)
+    note_drawing(h, true)
+    draw_for_entry(h)
+    true
+}
+
+/// Brings the layout up to date for its times, if the frame took long and a script listens.
+fn draw_for_entry(h: Host) needs { nt.text.Shaper } {
+    if h.with_web({ mut w => w.inputs.hooks.is_empty() }) != .Some(false) { return }
+    if topmost(h).realm({ mut r => r.trace.frame.from != 0 && std.perf.now_ns() - r.trace.frame.from >= 50_000_000 }) != .Some(true) { return }
+    let _ = h.page.with({ mut p => p.bring_to(.Paint) })
+}
+
+/// After each task of `h`, which began at `since` and took `ms`.
+priv fn follow_frame(h: Host, task: Task, ms: f64) {
+    let (drawn, laid_out, wants) = h.realm() { mut r =>
+        let out = (r.trace.frame.drawn, r.trace.frame.laid_out, r.frames.is_wanted())
+        r.trace.frame.drawn = 0
+        r.trace.frame.laid_out = 0
+        out
+    } ?? (0u64, 0u64, false)
+    let top = topmost(h)
+    let from = top.realm({ mut r => r.trace.frame.from }) ?? 0
+    if drawn == 0 && (wants || from != 0 || ms >= SHORT_MS && h.page.with({ mut p => p.stale != .Nothing }) == .Some(true)) {
+        // The page is drawn once more tasks have run.
+        let _ = top.realm() { mut r =>
+            if from == 0 {
+                r.trace.frame.from = task.since
+                r.trace.frame.stages = .Some(task.times)
+            }
+            r.trace.frame.busy_ms += ms
+            r.trace.frame.blocking_ms += std.num.max(ms - LONG_TASK_MS, 0.0)
+            r.trace.frame.longest_ms = std.num.max(r.trace.frame.longest_ms, ms)
+        }
+        return
+    }
+    if from == 0 && ms < SHORT_MS {
+        // Most tasks are so short that no run of theirs was kept.
+        let _ = h.realm({ mut r => r.trace.frame.first_input = 0.0 })
+        return
+    }
+    let known = top.realm({ mut r => std.mem.replace(mut r.trace.frame, FrameTrace { runs: std.mem.take(mut r.trace.frame.runs), first_input: r.trace.frame.first_input, ..FrameTrace.new() }) }) ?? FrameTrace.new()
+    // Waiting for the frame is no work.
+    if known.busy_ms + ms >= LONG_TASK_MS { tell_slow_frame(h, top, known, task, ms, drawn, laid_out) }
+    for x in family(top) { let _ = x.realm() { mut r =>
+        if !r.trace.frame.runs.is_empty() { r.trace.frame.runs = [] }
+        r.trace.frame.first_input = 0.0
+    } }
+}
+
+priv fn tell_slow_frame(h: Host, top: Host, known: FrameTrace, task: Task, ms: f64, drawn: u64, laid_out: u64) {
+    let end = std.perf.now_ns()
+    let from = if known.from != 0 { known.from } else { task.since }
+    let pages = family(top)
+    let runs: Vec<(Host, ScriptRun)> = []
+    let first_input: f64 = 0.0
+    for x in pages {
+        let (mine, input) = x.realm({ mut r => (std.mem.take(mut r.trace.frame.runs), r.trace.frame.first_input) }) ?? ([], 0.0)
+        for run in move mine { runs.push((x, move run)) }
+        if input > 0.0 && (first_input == 0.0 || input < first_input) { first_input = input }
+    }
+    let blocking = known.blocking_ms
+    if drawn == 0 { blocking += std.num.max(ms - LONG_TASK_MS, 0.0) } else {
+        // Drawing counts as a part of the longest task.
+        blocking += std.num.max(known.longest_ms + ms - LONG_TASK_MS, 0.0) - std.num.max(known.longest_ms - LONG_TASK_MS, 0.0)
+    }
+    let was = known.stages ?? task.times
+    let stages = h.page.with({ mut p => p.times }) ?? was
+    for x in pages {
+        if x != top && !runs.any({ r => r.0 == x }) { continue }
+        let near = [shares_origin(x, r.0) for r in runs]
+        // Work of strangers is none of its business.
+        if !runs.is_empty() && !near.any({ n => n }) || runs.is_empty() && !shares_origin(x, h) { continue }
+        let now = x.realm({ mut r => r.now_ms() }) ?? 0.0
+        let start = page_ms(now, end, from)
+        let rows: Vec<RunRow> = []
+        for i in 0..runs.len() {
+            if !near[i] { continue }
+            let run = runs[i].1
+            let (kind, name) = words_of(run)
+            let begun = page_ms(now, end, run.from)
+            rows.push(RunRow {
+                kind, invoker: name, start: begun, ms: page_ms(now, end, run.to) - begun, style_ms: run.style_ms, layout_ms: run.layout_ms
+                url: if run.site is .Some(s) { s.url.clone() } else { "" }, function: if run.site is .Some(s) { s.function.clone() } else { "" }
+                position: if run.site is .Some(s) { s.position.to_f64() } else { -1.0 }
+                attribution: if runs[i].0 == x { "self" } else if frame_on_way(runs[i].0, x).is_some() { "descendant" } else if frame_on_way(x, runs[i].0).is_some() { "ancestor" } else { "same-page" }
+                page: runs[i].0
+            })
+        }
+        let made = SlowFrame {
+            start, ms: ((end - from).to_f64() / 100_000.0).ceil() / 10.0, render: page_ms(now, end, drawn), layout: page_ms(now, end, laid_out), blocking, first_input
+            style_ms: stages.style.total_ms - was.style.total_ms, layout_ms: stages.layout.total_ms - was.layout.total_ms, runs: move rows
+        }
+        let slot = Option.Some(move made)
+        let _ = x.with_web({ mut w => if w.inputs.slow.len() < MOST_KEPT { if std.mem.replace(mut slot, .None) is .Some(e) { w.inputs.slow.push(move e) } } })
+    }
+}
+
+/// The page's time at `ns` of the clock, when it is `now` at `end`. 0 for what never happened.
+priv fn page_ms(now: f64, end: u64, ns: u64) -> f64 {
+    if ns == 0 { 0.0 } else { std.num.max(((now - end.saturating_sub(ns).to_f64() / 1_000_000.0) * 10.0).floor() / 10.0, 0.0) }
+}
+
+/// `invokerType` and `invoker`.
+priv fn words_of(run: ScriptRun) -> (str, str) {
+    match run.by {
+        .Listener => ("event-listener", run.invoker.clone())
+        .Script => ("classic-script", run.invoker.clone())
+        .Module => ("module-script", run.invoker.clone())
+        .Answer { fails } => if fails { ("reject-promise", "Promise.catch") } else { ("resolve-promise", "Promise.then") }
+        .Timer { repeats, .. } => ("user-callback", if repeats { "TimerHandler:setInterval" } else { "TimerHandler:setTimeout" })
+        _ => ("user-callback", match run.by {
+            .Frame => "FrameRequestCallback", .Idle => "IdleRequestCallback", .Resize => "ResizeObserverCallback", .Intersection => "IntersectionObserverCallback"
+            .Mutation => "MutationCallback", .Performance => "PerformanceObserverCallback", _ => "SchedulerPostTaskCallback"
+        })
+    }
+}
+
+/// `["loaf", start, ms, render, layout, blocking, first input, style, layout, [[...], ...]]`.
+priv fn slow_frame_row(c: Call, f: SlowFrame) -> Vec<Value> needs { Js } {
+    let rows: Vec<Value> = []
+    for r in f.runs {
+        push_row(c, mut rows, [
+            Js.text(r.kind), Js.text(r.invoker), Js.number(r.start), Js.number(r.ms), Js.number(r.style_ms), Js.number(r.layout_ms), Js.text(r.url), Js.text(r.function)
+            Js.number(r.position), Js.text(r.attribution), if is_detached(r.page) { Js.null() } else { window_for(c.host, c.world, r.page) }
+        ].to_vec())
+    }
+    let out = [
+        Js.text("loaf"), Js.number(f.start), Js.number(f.ms), Js.number(f.render), Js.number(f.layout), Js.number(f.blocking), Js.number(f.first_input), Js.number(f.style_ms)
+        Js.number(f.layout_ms), Js.array(c.world, rows)
+    ].to_vec()
+    for v in rows { Js.drop_value(v) }
+    out
+}

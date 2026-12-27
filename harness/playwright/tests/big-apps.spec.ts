@@ -73,3 +73,17 @@ test('a picture of several megabytes can stand in its address', async ({ page })
     i.src = `data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" width="30" height="20">${'<!-- a lot -->'.repeat(300_000)}</svg>`
   }))).toBe(30)
 })
+
+// Lexical asks where a dropped picture goes.
+test('a caret beside text goes to the end of the line above, and beside what can not be edited', async ({ page }) => {
+  await page.setContent(`<style>body { margin: 20px; font: 16px/20px Arial } p { margin: 0; padding: 10px; width: 300px } td { vertical-align: top; border: 1px solid } textarea { display: block; border: 0; padding: 10px }</style>
+    <div contenteditable><p id="a">one<br>two</p><p id="b">x<span contenteditable="false"><img alt="" width="50" height="40"></span></p><table><tr><td rowspan="2" id="d">m<td>n<tr><td>o</table></div><textarea id="c" rows="4">one\ntwo</textarea>`)
+  expect(await page.evaluate(() => {
+    const at = (id: string, x: number, y: number) => {
+      const e = document.getElementById(id)!, b = e.getBoundingClientRect(), r = document.caretRangeFromPoint(b.x + x, b.y + y)!
+      const p = (document as any).caretPositionFromPoint(b.x + x, b.y + y)
+      return `${r.startContainer.nodeName} ${r.startOffset} ${p.offsetNode.nodeName} ${p.offset}`
+    }
+    return [at('a', 100, 3), at('a', 12, 56), at('b', 200, 30), at('d', 5, 38), at('c', 60, 3), at('c', 12, 70)]
+  })).toEqual(['#text 0 #text 0', '#text 3 #text 3', 'P 2 P 2', '#text 1 #text 1', 'BODY 1 TEXTAREA 0', 'BODY 1 TEXTAREA 7'])
+})

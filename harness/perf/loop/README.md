@@ -21,10 +21,27 @@ Close other programs. It needs 4 cores.
 `app/` is a React app with a sign-in, a table, a form, dialogs and charts. `server.mjs` serves it over HTTPS with
 HTTP/2, 10 ms of delay each way and 12 ms of work for each answer. `VITE_RELEASE=b` builds a version with two changes.
 
-All of it, on a quiet Mac or Linux machine, in about 8 minutes after the build:
+All of it, on a quiet Mac or Linux machine, in about 12 minutes after the build:
 
     tools/build.sh "$PWD/out/nosferatab"
-    node harness/perf/loop/measure.mjs --browser out/nosferatab --names chromium,ours,lightpanda --runs 2 --json harness/out/loop.json
+    node harness/perf/loop/measure.mjs --browser out/nosferatab --names chromium,ours,lightpanda --runs 3 --json harness/out/loop.json
+
+## Vite's share, and Playwright's
+
+Between a saved file and what a test sees are three waits, and only the second is the browser's:
+
+1. **Vite notices the change.** On macOS its watcher (chokidar with fsevents 2.3.3) asks the system to gather changes
+   for 100 ms before it tells of them. On Linux it takes a few ms. A listener of its own on Vite's web socket measures
+   this, and "Vite's file watcher, without a browser" compares it with the setting in docs/agent-surface.md.
+2. **The page shows it**, from Vite's message on. The page itself tells when, with an observer.
+3. **Playwright looks again**, after 20, 50, 100, 100 and 500 ms. What is there after 71 ms is seen after 170, so two
+   equally fast browsers can be 100 ms apart in one run and level in the next. Rows with "until Playwright sees it" or
+   "until it shows" have all three waits in them. Don't compare browsers by them.
+
+## Memory on macOS
+
+`node harness/perf/loop/memory-mac.mjs OUT ours=out/nosferatab chromium=PATH` does the
+development steps with `footprint` after each, and leaves `vmmap -summary` of the main moments in OUT.
 
 ## Whose time
 

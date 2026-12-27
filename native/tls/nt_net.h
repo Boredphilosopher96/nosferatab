@@ -72,4 +72,12 @@ NT_API int32_t nt_net_wake_fd(nt_net *);
 NT_API int32_t nt_net_take(nt_net *, uint32_t client, uint64_t wait_ns, nt_net_event *out);
 NT_API void nt_net_copy(nt_net_bytes from, uint8_t *out, size_t cap);
 
+/* A place outside this library that has equal texts once, see nt_v8_text_keep. Without one nothing is kept,
+ * and nt_net_put_away answers 0. Set it before any other call. */
+NT_API void nt_net_use_texts(uint64_t (*keep)(const uint8_t *, size_t), void (*read)(uint64_t, uint8_t *, size_t),
+                             void (*drop)(uint64_t));
+NT_API uint64_t nt_net_put_away(const uint8_t *bytes, size_t len);
+NT_API void nt_net_put_back(uint64_t name, uint8_t *out, size_t cap);
+NT_API void nt_net_forget(uint64_t name);
+
 #endif
