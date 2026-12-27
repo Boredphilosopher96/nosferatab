@@ -127,6 +127,12 @@ enum { NT_V8_VALUE_NONE, NT_V8_VALUE_BOOL, NT_V8_VALUE_NUMBER, NT_V8_VALUE_TEXT 
 #define NT_V8_SHADOW_ROOT 0x221u
 #define NT_V8_HEAD 0x301u
 #define NT_V8_DEFAULT_VIEW 0x314u
+/* `assignedSlot` where the parent has no shadow tree, and `document.activeElement` once the host has answered it: only
+ * the host moves the focus, and its next operation takes the loan back. */
+#define NT_V8_ASSIGNED_SLOT 0x852u
+#define NT_V8_ACTIVE_ELEMENT 0x903u
+/* `checkVisibility`. Without options it goes the short way of sizes. */
+#define NT_V8_CHECK_VISIBILITY 0x5f05u
 enum { NT_V8_HTML_NAME = 159, NT_V8_HEAD_NAME = 155 };
 #define NT_V8_SET_PROPERTY 0x508u
 /* The one entry into the host. Answer with one nt_v8_ret_* or nt_v8_throw_*. No answer means
