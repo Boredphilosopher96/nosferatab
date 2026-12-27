@@ -701,6 +701,11 @@ bool convert(const Method &m, Local<v8::Context> cx, uint32_t i, char letter, Lo
       if (a.kind == NT_V8_OBJECT && a.len) { a.handle = lend(rt, v); return true; }
       a = {NT_V8_UNDEFINED, 0, 0, 0, 0, 0};
       return convert(m, cx, i, 'S', v, text, a);
+    case 'c':  // a node, or else text
+      if (v->IsObject()) describe_object(iso, v.As<v8::Object>(), a);
+      if (a.pad || a.kind == NT_V8_NODE || is_like_node(rt, a)) { a.handle = lend(rt, v); return true; }
+      a = {NT_V8_UNDEFINED, 0, 0, 0, 0, 0};
+      return convert(m, cx, i, 'S', v, text, a);
     case 'N': case 'n':
       if (v->IsObject()) describe_object(iso, v.As<v8::Object>(), a);
       // The host refuses a node of another page, since that is a gap of ours and it keeps the list.
@@ -1270,7 +1275,7 @@ bool quick_answer(const Method &m, const v8::FunctionCallbackInfo<Value> &info) 
   nt_v8_rt *rt = m.rt;
   World *w = calling_world(rt);
   size_t argc = m.args.size();
-  if (!w || w->id >= kNoWorld || uint32_t(info.Length()) < m.required || argc > 2) return false;
+  if (!w || w->id >= kNoWorld || uint32_t(info.Length()) < m.required || argc > 2 || !w->trust.IsEmpty()) return false;
   nt_v8_call call{rt, rt->user, w->group->page, w->id, m.op | NT_V8_QUICK, {}};
   // V8 has checked that the receiver is an object of ours.
   if (!quick_id(w, info.This(), &call.self.at)) return false;
@@ -1284,7 +1289,7 @@ bool quick_answer(const Method &m, const v8::FunctionCallbackInfo<Value> &info) 
   for (size_t i = 0; i < argc; i++) {
     Local<Value> v = info[int(i)];
     switch (m.args[i]) {
-      case 'S': case 's': case 'E': case 'T':
+      case 'S': case 's': case 'E': case 'T': case 'm': case 'M':
         if (!text.add(rt->iso, v, args[i])) return false;
         break;
       case 'N':
@@ -3565,12 +3570,18 @@ static void add_wasm_streams(v8::Isolate *iso, Local<v8::Context> cx) {
 
 // V8 asks this only about what is no string. After Blink's CodeGenerationCheckCallbackInMainThread.
 static Local<v8::Private> code_key(v8::Isolate *iso) { return v8::Private::ForApi(iso, v8::String::NewFromUtf8Literal(iso, "nt.code")); }
-static v8::ModifyCodeGenerationFromStringsResult code_of(Local<v8::Context> cx, Local<Value> source, bool) {
+static v8::ModifyCodeGenerationFromStringsResult code_of(Local<v8::Context> cx, Local<Value> source, bool code_like) {
   v8::Isolate *iso = v8::Isolate::GetCurrent();
   Local<Value> text;
   bool marked = source->IsObject() && source.As<v8::Object>()->GetPrivate(cx, code_key(iso)).ToLocal(&text) && text->IsString();
   if (!cx->IsCodeGenerationFromStringsAllowed() && (marked || source->IsString())) {
     World *w = world_of(cx);
+    if (w && !w->trust.IsEmpty() && !marked && !code_like) {
+      // Asks what `nt_v8_code_trust` left. Whatever its policy throws, the caller gets an EvalError.
+      v8::TryCatch tries(iso);
+      Local<Value> args[] = {v8::String::NewFromUtf8Literal(iso, "code"), source}, vetted;
+      if (!w->trust.Get(iso)->Call(cx, v8::Undefined(iso), 2, args).ToLocal(&vetted) || !vetted->StrictEquals(source)) return {false, {}};
+    }
     // The longest sample that a report can have.
     Local<v8::String> whole = marked ? text.As<v8::String>() : source.As<v8::String>();
     uint16_t start[40];
@@ -3792,10 +3803,18 @@ int32_t nt_v8_caller(nt_v8_rt *rt, nt_v8_text *member, nt_v8_site *at, nt_v8_sit
   Local<v8::StackTrace> trace = v8::StackTrace::CurrentStackTrace(rt->iso, 16, v8::StackTrace::kDetailed);
   int n = trace->GetFrameCount();
   if (!n) return 0;
-  Local<v8::StackFrame> top = trace->GetFrame(rt->iso, 0);
+  // Code of our own has an empty name. What it does is done by the script that called it.
+  int first = 0;
+  auto is_ours = [&](int i) {
+    Local<v8::String> name = trace->GetFrame(rt->iso, uint32_t(i))->GetScriptName();
+    return !name.IsEmpty() && name->Length() == 0;
+  };
+  while (first < n && is_ours(first)) first++;
+  if (first == n) return 0;
+  Local<v8::StackFrame> top = trace->GetFrame(rt->iso, uint32_t(first));
   int file = top->GetScriptId();
   lend_place(rt, 0, top->GetScriptNameOrSourceURL(), top->GetFunctionName(), top->GetLineNumber(), top->GetColumn(), at);
-  for (int i = 1; i < n; i++) {
+  for (int i = first + 1; i < n; i++) {
     Local<v8::StackFrame> f = trace->GetFrame(rt->iso, uint32_t(i));
     if (f->GetScriptId() == file || !f->IsUserJavaScript()) continue;
     lend_place(rt, 1, f->GetScriptNameOrSourceURL(), f->GetFunctionName(), f->GetLineNumber(), f->GetColumn(), from);
@@ -3878,7 +3897,7 @@ int32_t nt_v8_member(nt_v8_rt *rt, uint32_t iface, uint32_t kind, uint32_t op, c
       if (!optional) m.required--;
       continue;
     }
-    if (!c || !strchr("SsETmMNnfgdrlbotP", c)) return -1;
+    if (!c || !strchr("SsETmMNncfgdrlbotP", c)) return -1;
     if (c == 'r') m.radii |= 1u << m.args.size();
     m.args += c;
     if (!optional) m.required++;
@@ -4769,10 +4788,19 @@ nt_v8_val nt_v8_code(nt_v8_rt *rt, uint32_t world, const uint8_t *text, size_t l
 void nt_v8_code_limit(nt_v8_rt *rt, uint32_t world, const uint8_t *error, size_t len, int32_t watched) {
   NT_TRY(rt, world);
   w->bars_code = len > 0;
-  cx->AllowCodeGenerationFromStrings(!len && !watched);
+  cx->AllowCodeGenerationFromStrings(!len && !watched && w->trust.IsEmpty());
   Local<v8::String> s;
   if (len && nt_str(iso, error, len).ToLocal(&s)) cx->SetErrorMessageForCodeGenerationFromStrings(s);
 }
+void nt_v8_code_trust(nt_v8_rt *rt, uint32_t world, nt_v8_val check) {
+  NT_TRY(rt, world);
+  Local<Value> f = value(rt, check);
+  if (!f->IsFunction()) return;
+  w->trust.Reset(iso, f.As<v8::Function>());
+  cx->AllowCodeGenerationFromStrings(false);
+  if (!w->bars_code) cx->SetErrorMessageForCodeGenerationFromStrings(v8::String::NewFromUtf8Literal(iso, "Evaluating a string as JavaScript violates this document's Trusted Type assignment requirements."));
+}
+void nt_v8_act_for(nt_v8_rt *rt, int64_t group) { rt->acts_for = group; }
 void nt_v8_wasm_limit(nt_v8_rt *rt, uint32_t world, const uint8_t *error, size_t len, int32_t watched) {
   NT_TRY(rt, world);
   w->bars_wasm = len > 0;
@@ -4822,6 +4850,7 @@ nt_v8_val nt_v8_wrap_object(nt_v8_rt *rt, uint32_t world, nt_v8_object object) {
 }
 static Group *calling_group(nt_v8_rt *rt) {
   if (rt->short_world) return rt->short_world->group;
+  if (!rt->frame && rt->acts_for >= 0) return group_at(rt, uint32_t(rt->acts_for));
   if (!rt->frame) nt_die("a tree moved outside of a host call");
   return rt->frame->world->group;
 }

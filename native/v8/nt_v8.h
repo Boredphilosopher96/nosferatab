@@ -338,6 +338,10 @@ NT_API nt_v8_val nt_v8_from_text(nt_v8_rt *, const uint8_t *text, size_t len);
 NT_API nt_v8_val nt_v8_code(nt_v8_rt *, uint32_t world, const uint8_t *text, size_t len);
 /* What `eval`, `Function` and string timers do in this world: with `error` they throw an EvalError that says so,
    and with `watched` alone nt_v8_code_tried hears of them. */
+/* The function that a page with trusted types asks, with "code" and the text, before it compiles a text. */
+NT_API void nt_v8_code_trust(nt_v8_rt *, uint32_t world, nt_v8_val check);
+/* For which group the browser itself changes trees from now on, while no script runs. -1 for none. */
+NT_API void nt_v8_act_for(nt_v8_rt *, int64_t group);
 NT_API void nt_v8_wasm_limit(nt_v8_rt *, uint32_t world, const uint8_t *error, size_t len, int32_t watched);
 NT_API void nt_v8_code_limit(nt_v8_rt *, uint32_t world, const uint8_t *error, size_t len, int32_t watched);
 /* The place of one call since then that such a limit is about, until 0. */

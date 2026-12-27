@@ -539,7 +539,7 @@ priv fn apply(mut p: Page, c: nt.dom.Change, from_parser: bool, deep: bool) {
             if n.name == nt.base.names.BASE { find_base(mut p) }
             if n.name == nt.base.names.META && (name == nt.base.names.NAME || name == nt.base.names.CONTENT) { read_named_meta(mut p, node) }
             if n.name == nt.base.names.META && (name == nt.base.names.HTTP_EQUIV || name == nt.base.names.CONTENT) {
-                read_trust(mut p, node)
+                read_policies(mut p, node)
                 read_refresh(mut p, node)
             }
         }
@@ -632,7 +632,7 @@ priv fn connected(mut p: Page, node: nt.base.NodeId, from_parser: bool) {
     else if is_frame(n.name) { queue_frame(mut p, node) }
     else if n.name == nt.base.names.META {
         read_named_meta(mut p, node)
-        read_trust(mut p, node)
+        read_policies(mut p, node)
         read_refresh(mut p, node)
     }
     else if n.name == nt.base.names.SCRIPT {
@@ -769,6 +769,7 @@ priv fn read_style(mut p: Page, node: nt.base.NodeId) -> bool {
     }
     if p.bars(.Style, node, text, true) {
         drop_sheet(mut p, node)
+        sheet_barred(mut p, node)
         return false
     }
     let media = attr_or_empty(p, node, nt.base.names.MEDIA)
@@ -868,6 +869,8 @@ priv fn refresh_link(mut p: Page, node: nt.base.NodeId) {
         if word.eq_ignore_ascii_case("modulepreload") { queue_preload(mut p, node) }
         if word.eq_ignore_ascii_case("preload") { preload(mut p, node) }
         if word.eq_ignore_ascii_case("prefetch") { prefetch(mut p, node) }
+        // Nobody sees the icon, so it doesn't load. The page can still hear that it may not.
+        if word.eq_ignore_ascii_case("icon") && p.has_rules() { let _ = bars_link(mut p, attr_or_empty(p, node, nt.base.names.HREF), "img-src") }
     }
     let kind = attr_or_empty(p, node, nt.base.names.TYPE)
     let href = attr_or_empty(p, node, nt.base.names.HREF)
@@ -920,6 +923,13 @@ pub fn Page.target_of(p: Page, node: nt.base.NodeId) -> str {
     ""
 }
 
+/// Asks the policies about an address in the document that nothing is loaded from.
+fn bars_link(mut p: Page, href: str, directive: str) -> bool {
+    if href.is_empty() || !p.has_rules() { return false }
+    let .Some(url) = p.link(href) else { return false }
+    p.bars_url(nt.net.Wanted { directive: directive.clone(), url })
+}
+
 /// The first `base` element with a usable `href` decides.
 priv fn find_base(mut p: Page) {
     let base = if p.home_base is .Some(u) { u.clone() } else { p.url.clone() }
@@ -927,7 +937,7 @@ priv fn find_base(mut p: Page) {
     while !at.is_none() {
         if p.doc.node(at).name == nt.base.names.BASE {
             if p.doc.attr(at, nt.base.names.HREF) is .Some(href) {
-                if nt.net.Url.parse(href, .Some(p.url.clone())) is .Some(u) { base = u.clone() }
+                if nt.net.Url.parse(href, .Some(p.url.clone())) is .Some(u) && !p.bars_url(nt.net.Wanted { directive: "base-uri", url: u.clone() }) { base = u.clone() }
                 break
             }
         }
@@ -969,6 +979,10 @@ priv fn ask_checked(mut p: Page, url: view str, purpose: nt.net.Purpose, node: n
     let ask = nt.net.Ask.get(full, purpose, p.net_owner, p.asker())
     ask.policy = p.policy
     ask.integrity = integrity.clone()
+    if purpose == .Image && p.doc.resolve(node) is .Some(n) {
+        if p.doc.is_html(n, nt.base.names.OBJECT) { ask.destination = "object" }
+        if p.doc.is_html(n, nt.base.names.EMBED) { ask.destination = "embed" }
+    }
     if p.has_rules() {
         if p.doc.resolve(node) is .Some(n) { ask.nonce = p.nonce_for(n) }
         ask.by_parser = purpose != .Script || p.rules.by_parser
@@ -1002,6 +1016,7 @@ priv fn ask_checked(mut p: Page, url: view str, purpose: nt.net.Purpose, node: n
 pub fn Page.request_worker(mut p: Page) -> nt.net.RequestId {
     let ask = nt.net.Ask.get(p.url, .Script, p.net_owner, p.url)
     ask.policy = p.policy
+    ask.referrer = .Some(p.made_by.clone())
     if p.url.is_http() { ask.mode = .SameOrigin }
     ask.credentials = .SameOrigin
     ask.destination = "worker"
@@ -1040,7 +1055,7 @@ pub fn Page.request_module(mut p: Page, a: ModuleAsk, node: nt.base.NodeRef) -> 
     if a.is_worker && a.url.is_http() { ask.mode = .SameOrigin }
     if a.is_first { ask.destination = "worker" } else if !a.kind.is_empty() { ask.destination = if a.kind == "css" { "style" } else { a.kind.clone() } }
     // Handlers and data have no address that a server could be told. The page's stands in.
-    if a.referrer.is_http() { ask.referrer = .Some(a.referrer.clone()) }
+    if a.is_first { ask.referrer = .Some(p.made_by.clone()) } else if a.referrer.is_http() { ask.referrer = .Some(a.referrer.clone()) }
     match a.kind {
         "json" => ask.headers.push(nt.net.Header { name: "Accept", value: "application/json,*/*;q=0.5" })
         "text" => ask.headers.push(nt.net.Header { name: "Accept", value: "text/plain,*/*;q=0.5" })
@@ -1314,6 +1329,7 @@ fn finish(mut p: Page, id: nt.net.RequestId, move head: Option<nt.net.Head>, mov
     let ok = false
     if head is .Some(h) {
         ok = is_usable(mut p, job, h)
+        if job.purpose == .Style { note_sheet_policy(mut p, h) }
         if job.purpose == .Module && h.url.starts_with("file:") {
             p.ledger.note(.Script, .Behavior, "script.module.from-file", p.doc.resolve(job.node) ?? nt.base.NodeId.none())
         }
