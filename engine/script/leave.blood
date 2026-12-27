@@ -29,7 +29,7 @@ fn is_hidden(h: Host) -> bool { is_gone(h) }
 fn start_refresh(h: Host) {
     if h.with_web({ mut w => w.history.shown }) != .Some(true) { return }
     let .Some(.Some(seconds)) = h.page.with({ mut p => if p.refresh is .Some(r) { Option.Some(r.seconds) } else { Option.None } }) else { return }
-    let _ = h.realm({ mut r => r.timers.set_refresh(r.time.now, seconds) })
+    let _ = h.realm({ mut r => r.timers.set_refresh(r.time, seconds) })
 }
 
 fn run_refresh(h: Host) needs { Js, nt.text.Shaper } {
@@ -112,19 +112,22 @@ priv fn take_prompt(h: Host, id: u32, world: World, got: Value) needs { Js } {
     }
 }
 
-/// The document that takes the place of another one: how it came, its address, and the name of its entry if
-/// that was there before.
-pub struct Swap { pub kind: Kind, pub url: nt.net.Url, pub id: str = "" }
+/// Which document takes the place of another. The one that goes hears of it only when both have the same origin.
+pub struct Swap {
+    pub kind: Kind
+    pub url: str
+    /// The name of its entry, when that is there already.
+    pub entry: str = ""
+    pub is_near: bool
+    /// Someone who uses the browser itself asked for it, not the page. Then there is no transition, except on the way
+    /// back and forth.
+    pub from_outside: bool = false
+}
 
-/// Tells a document and those in its frames that they are over. `next` is what comes, if that is another document.
-pub fn say_goodbye(h: Host, next: Option<Swap>) needs { Js } {
+/// Tells a document and those in its frames that they are over. When another one comes, [[swap_page]] is first.
+pub fn say_goodbye(h: Host) needs { Js } {
     if is_gone(h) { return }
-    let all = tree_of(h)
-    if next is .Some(s) && prepare_event(h, PAGE_SWAP_EVENT, "pageswap") is .Some(e) {
-        hold_field(h, e, PAGE_SWAP_EVENT, "activation", swap_activation(h, s) ?? Js.null())
-        send_event(h, e, .Window)
-    }
-    for x in all {
+    for x in tree_of(h) {
         if is_gone(x) { continue }
         set_leaving(x, .Asked)
         if prepare_with(x, PAGE_TRANSITION_EVENT, "pagehide", Init { bubbles: true, cancelable: true }) is .Some(e) { send_event(x, e, .Window) }
@@ -132,22 +135,79 @@ pub fn say_goodbye(h: Host, next: Option<Swap>) needs { Js } {
         if prepare_with(x, EVENT, "visibilitychange", Init { bubbles: true }) is .Some(e) {
             if x.page.with({ mut p => p.doc.handle(nt.dom.ROOT) }) is .Some(node) { send_event(x, e, .Node { node }) }
         }
+        if ask_views(x, VIEWS_HIDE, "") is .Some(v) { Js.drop_value(v) }
     }
+}
+
+/// Fires `pageswap`, and captures the page when it wants a transition to the next one, which gets the answer. After Blink's
+/// ViewTransitionSupplement::SnapshotDocumentForNavigation and Chromium's view_transition_commit_deferring_condition.cc.
+pub fn swap_page(h: Host, s: Swap) -> Option<nt.page.Carried> needs { Js, nt.text.Shaper, std.sys.Clock } {
+    if is_gone(h) { return .None }
+    let view: Option<Value> = .None
+    if s.is_near && s.kind != .Reload && (!s.from_outside || s.kind == .Traverse) && h.with_web({ mut w => w.history.revealed }) == .Some(true) {
+        if h.page.with({ mut p => p.view_rule(false) }) is .Some((true, types)) {
+            set_up_views(h)
+            view = ask_views(h, VIEWS_LEAVE, std.text.join(types, ","))
+        }
+    }
+    if prepare_event(h, PAGE_SWAP_EVENT, "pageswap") is .Some(e) {
+        if s.is_near && activation_of(h, s) is .Some(a) {
+            hold_field(h, e, PAGE_SWAP_EVENT, "activation", a)
+            Js.drop_value(a)
+        }
+        if view is .Some(v) { hold_field(h, e, PAGE_SWAP_EVENT, "viewTransition", v) }
+        send_event(h, e, .Window)
+    }
+    let .Some(v) = view else { return .None }
+    Js.drop_value(v)
+    // The picture is that of a whole frame.
+    run_frame(h)
+    h.page.with({ mut p => p.give_view(root_element(p, nt.dom.ROOT)) }) ?? .None
+}
+
+/// `event.activation` of `pageswap`.
+priv fn activation_of(h: Host, s: Swap) -> Option<Value> needs { Js } {
+    if !has_entries(h) { return .None }
+    let world = main_world(h)
+    if nav_hook(h).is_none() && run_own(h, world, "navigation") is .Some(own) { Js.drop_value(own) }
+    let hook = nav_hook(h)?
+    let args = [Js.text("swap"), Js.text(kind_name(s.kind)), Js.text(s.url), Js.text(s.entry), Js.text(new_name(h)), Js.text(new_name(h))]
+    let made = call_own(h, hook.world, hook.begin, args)
+    for v in args { Js.drop_value(v) }
+    made
 }
 
 /// Whether the first frame of a page is still to come that listens for `pagereveal`.
 fn awaits_reveal(h: Host) -> bool {
     if h.with_web({ mut w => w.history.revealed }) != .Some(false) || is_worker(h) { return false }
-    let (name, is_shown) = h.page.with({ mut p => (p.names.find("pagereveal") ?? nt.base.Atom.none(), body_of(p.doc).is_some()) }) ?? (nt.base.Atom.none(), false)
+    let (name, is_shown, moves) = h.page.with({ mut p => (p.names.find("pagereveal") ?? nt.base.Atom.none(), body_of(p.doc).is_some(), p.expects_view()) }) ?? (nt.base.Atom.none(), false, false)
+    if moves { return is_shown }
     is_shown && !name.is_none() && h.realm({ mut r => r.events.is_heard(name) }) == .Some(true)
 }
 
 /// Fires `pagereveal` before the first animation frame.
-fn reveal(h: Host) needs { Js } {
+fn reveal(h: Host) needs { Js, nt.text.Shaper } {
     if h.with_web({ mut w => w.history.revealed }) != .Some(false) { return }
     if h.page.with({ mut p => body_of(p.doc).is_some() }) != .Some(true) { return }
     let _ = h.with_web({ mut w => w.history.revealed = true })
-    if prepare_event(h, PAGE_REVEAL_EVENT, "pagereveal") is .Some(e) { send_event(h, e, .Window) }
+    let view = arrive_with_view(h)
+    if prepare_event(h, PAGE_REVEAL_EVENT, "pagereveal") is .Some(e) {
+        if view is .Some(v) { hold_field(h, e, PAGE_REVEAL_EVENT, "viewTransition", v) }
+        send_event(h, e, .Window)
+    }
+    let .Some(v) = view else { return }
+    Js.drop_value(v)
+    if ask_views(h, VIEWS_BEGIN, "") is .Some(x) { Js.drop_value(x) }
+}
+
+/// The transition from the last document to this one, if both want it. ResolveCrossDocumentViewTransition.
+priv fn arrive_with_view(h: Host) -> Option<Value> needs { Js, nt.text.Shaper } {
+    if h.page.with({ mut p => p.expects_view() }) != .Some(true) { return .None }
+    let (wants, types) = h.page.with({ mut p => p.view_rule(true) }) ?? (false, [])
+    let keeps = wants && !is_hidden(h)
+    if h.page.with({ mut p => p.receive_view(root_element(p, nt.dom.ROOT), keeps) }) != .Some(true) { return .None }
+    set_up_views(h)
+    ask_views(h, VIEWS_ARRIVE, std.text.join(types, ","))
 }
 
 /// What members of `history` do in a document that no window shows.

@@ -79,6 +79,9 @@ pub fn Timeline.slow_until(mut t: Timeline, at: u64) -> u64 {
     at + std.num.min(at.saturating_sub(t.now) / (SLOW_PARTS - 1), t.ahead)
 }
 
+/// The time since the page began by the system's clock, which [[Timeline.hurry]] doesn't move.
+pub fn Timeline.passed(t: Timeline) -> u64 { t.now.saturating_sub(t.ahead) }
+
 /// Moves real time on to `at`, which must be close, and answers whether it may.
 pub fn Timeline.hurry(mut t: Timeline, at: u64) -> bool {
     let by = at.saturating_sub(t.now)
@@ -152,9 +155,9 @@ pub enum Asker {
 pub struct Tick { pub id: u32, pub turn: u64 }
 
 @derive(Copy)
-priv struct Due { at: u64, tick: Tick }
+priv struct Due { at: u64, tick: Tick, real: u64 }
 
-/// The heap hands out its greatest entry, so earlier compares as greater. Equal times keep the
+/// `real` is `at` in the terms of [[Timeline.passed]]. The heap hands out its greatest entry, so earlier compares as greater. Equal times keep the
 /// order in which the timers were armed.
 impl std.Ord for Due {
     fn cmp(a: Due, b: Due) -> Ordering { b.at.cmp(a.at).then(b.tick.turn.cmp(a.tick.turn)) }
@@ -166,6 +169,8 @@ priv struct Timer { tick: Tick, due: u64, every: u64, repeats: bool, nesting: u3
 pub struct Timers {
     priv rows: Map<u32, Timer>
     priv waiting: std.BinaryHeap<Due>
+    /// Due in page time, but not yet by the clock, in the order of the heap. See [[Realm.take_timers]].
+    priv held: Vec<Due>
     priv last_id: u32
     priv turns: u64
     /// Nesting level of the timer whose callback is running, or 0.
@@ -173,7 +178,7 @@ pub struct Timers {
 }
 
 pub fn Timers.new() -> Timers {
-    Timers { rows: Map.new(), waiting: std.BinaryHeap.new(), last_id: 0, turns: 0, nesting: 0 }
+    Timers { rows: Map.new(), waiting: std.BinaryHeap.new(), held: [], last_id: 0, turns: 0, nesting: 0 }
 }
 
 pub fn Timers.len(t: Timers) -> u64 { t.rows.len() }
@@ -187,10 +192,10 @@ priv fn next_id(mut t: Timers) -> u32 {
     0
 }
 
-priv fn arm(mut t: Timers, id: u32, at: u64) -> Tick {
+priv fn arm(mut t: Timers, id: u32, time: Timeline, at: u64) -> Tick {
     t.turns += 1
     let tick = Tick { id, turn: t.turns }
-    t.waiting.push(Due { at, tick })
+    t.waiting.push(Due { at, tick, real: time.passed() + at.saturating_sub(time.now) })
     tick
 }
 
@@ -221,7 +226,7 @@ pub struct Added {
 }
 
 /// `setTimeout` and `setInterval`. `delay` is in ms, already converted to a `long`.
-pub fn Timers.add(mut t: Timers, now: u64, delay: i32, repeats: bool, move action: Action) -> Added {
+pub fn Timers.add(mut t: Timers, time: Timeline, delay: i32, repeats: bool, move action: Action) -> Added {
     let wait = std.num.max(delay, 0).to_u64() * MS
     let nesting = t.nesting + 1
     if nesting > MAX_NESTING { wait = std.num.max(wait, NESTED_MIN) }
@@ -231,9 +236,9 @@ pub fn Timers.add(mut t: Timers, now: u64, delay: i32, repeats: bool, move actio
         t.turns += 1
         tick.turn = t.turns
     } else {
-        tick = arm(mut t, id, now + wait)
+        tick = arm(mut t, id, time, time.now + wait)
     }
-    t.rows.insert(id, Timer { tick, due: now + wait, every: std.num.max(wait, MS), repeats, nesting, action: move action })
+    t.rows.insert(id, Timer { tick, due: time.now + wait, every: std.num.max(wait, MS), repeats, nesting, action: move action })
     Added { id, ready: if wait == 0 { .Some(tick) } else { .None } }
 }
 
@@ -241,10 +246,10 @@ pub fn Timers.add(mut t: Timers, now: u64, delay: i32, repeats: bool, move actio
 const REFRESH_TIMER: u32 = 0
 
 /// Sets the one timer that leads the document on, in the place of the one before.
-pub fn Timers.set_refresh(mut t: Timers, now: u64, seconds: u32) {
+pub fn Timers.set_refresh(mut t: Timers, time: Timeline, seconds: u32) {
     let _ = t.remove(REFRESH_TIMER)
-    let due = now + seconds.to_u64() * 1000 * MS
-    let tick = arm(mut t, REFRESH_TIMER, due)
+    let due = time.now + seconds.to_u64() * 1000 * MS
+    let tick = arm(mut t, REFRESH_TIMER, time, due)
     t.rows.insert(REFRESH_TIMER, Timer { tick, due, every: MS, repeats: false, nesting: 0, action: Action.of(.Refresh) })
 }
 
@@ -254,6 +259,7 @@ fn Action.of(by: Asker) -> Action { Action { world: World { raw: 0 }, function: 
 /// Stops every timer of a page that closes. Returns what to release.
 pub fn Timers.clear(mut t: Timers) -> Vec<Action> {
     t.waiting = std.BinaryHeap.new()
+    t.held = []
     let ids = [id for id in t.rows.keys_view()]
     let out: Vec<Action> = []
     for id in ids { if t.rows.remove(id) is .Some(row) { out.push(row.action) } }
@@ -273,7 +279,7 @@ pub fn Timers.remove(mut t: Timers, id: u32) -> Option<Action> {
     }
 }
 
-/// When the next delayed timer is due.
+/// When the next delayed timer is due in page time, without those that are held.
 pub fn Timers.next_due(mut t: Timers) -> Option<u64> {
     while t.waiting.peek_view() is .Some(d) {
         let top = d.to_owned()
@@ -283,12 +289,27 @@ pub fn Timers.next_due(mut t: Timers) -> Option<u64> {
     .None
 }
 
-/// Appends the timers that are due, in order, for the task queue.
-pub fn Timers.take_due(mut t: Timers, now: u64, mut out: Vec<Tick>) {
+/// When the clock comes to the first timer that is held, in the terms of [[Timeline.passed]].
+pub fn Timers.held_until(t: Timers) -> Option<u64> {
+    let first: Option<u64> = .None
+    for d in t.held { if is_live(t, d.tick) { first = .Some(std.num.min(first ?? d.real, d.real)) } }
+    first
+}
+
+/// Appends the timers that are due, in order, for the task queue. Holds back those that the clock has not come to
+/// by `passed`.
+pub fn Timers.take_due(mut t: Timers, now: u64, passed: u64, mut out: Vec<Tick>) {
     while t.next_due() is .Some(at) {
-        if at > now { return }
-        if t.waiting.pop() is .Some(d) { out.push(d.tick) }
+        if at > now { break }
+        if t.waiting.pop() is .Some(d) { t.held.push(d) }
     }
+    if t.held.is_empty() { return }
+    let kept: Vec<Due> = []
+    for d in move std.mem.take(mut t.held) {
+        if !is_live(t, d.tick) { continue }
+        if d.real <= passed { out.push(d.tick) } else { kept.push(d) }
+    }
+    t.held = kept
 }
 
 /// What to call for a timer whose turn has come.
@@ -300,7 +321,8 @@ pub struct Shot {
 
 /// Starts a timer's callback: timers set until [[Timers.finish]] count as nested in it. An interval
 /// is armed again first, on its original grid. `None` when the timer was cleared in the meantime.
-pub fn Timers.fire(mut t: Timers, now: u64, tick: Tick) -> Option<Shot> {
+pub fn Timers.fire(mut t: Timers, time: Timeline, tick: Tick) -> Option<Shot> {
+    let now = time.now
     if !is_live(t, tick) { return .None }
     let .Some(row) = t.rows.remove(tick.id) else { return .None }
     t.nesting = row.nesting
@@ -316,7 +338,7 @@ pub fn Timers.fire(mut t: Timers, now: u64, tick: Tick) -> Option<Shot> {
         row.every = NESTED_MIN
     }
     row.due = next
-    row.tick = arm(mut t, tick.id, next)
+    row.tick = arm(mut t, tick.id, time, next)
     let copy = Action { world: row.action.world, function: row.action.function, args: row.action.args.clone(), source: row.action.source.clone(), terms: row.action.terms.clone() }
     t.rows.insert(tick.id, move row)
     .Some(Shot { action: move copy, last: false })

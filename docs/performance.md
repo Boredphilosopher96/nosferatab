@@ -223,7 +223,10 @@ None of these was a slow loop. So look for work that nobody needs before you mak
   next frame when the page waits for nothing else. The page still sees frames 16.7 ms apart, and its timers,
   `Date` and `performance.now()` move along. It doesn't happen while a request is open, since servers don't
   hurry, nor while something moves in a recording. While a button is held it is 1 frame, because pages measure how long a drag
-  takes.
+  takes. While the driver goes from one step to the next, a timer that came early this way waits until the
+  system's clock is there too (`Realm.take_timers`): an app that takes the focus 200 ms after a click must not do it
+  in the middle of steps that Chromium finishes before. Once page and driver were still for 15 ms, or while a look of
+  the driver's is kept (`turn_ahead`), nothing waits.
 - **Short timers without a wait** (`HEAD_START` in timers.blood). React holds back a part of a page that it loads later
   for up to 300 ms after a placeholder shows. Playwright looks after 20, 50, 100, 100 and then 500 ms, so it just missed
   such a page and waited for another half second. From the start of a page to the first input its clock skips timers, 300
@@ -301,6 +304,8 @@ These are not caches, though they keep things:
   tree. That is the design, and a full layout must give the same. Without the results, 36 layouts after small changes
   took over 3 times as much. Without the rows, 120 of them took 55% more.
   Everything is dropped when it has grown to three times its first size plus 8,192 rows.
+  It is also dropped when more than 4,096 nodes joined and they are three quarters of the page (`is_mostly_new`). Going
+  on from what is left built all boxes twice: 6,000 new paragraphs took 58 ms and now 34, 6,000 table rows 93 and 65.
 - **Lists to use again,** so that layout does not allocate: 16 paragraphs and 8 line breakers. They save 0.3 to 0.9%.
 - **The font of a canvas.** Setting the text it already has does nothing. Without that, 45% more for a script that sets
   the same font before each measurement.

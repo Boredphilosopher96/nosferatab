@@ -1537,11 +1537,13 @@ class Cull {
 // Draws with `alpha` on top of what each paint has.
 class Fainter final : public SkPaintFilterCanvas {
  public:
-  Fainter(SkCanvas *to, float alpha) : SkPaintFilterCanvas(to), alpha_(alpha) {}
+  // The compositor cuts opacity down to a byte for canvases.
+  Fainter(SkCanvas *to, float alpha, bool cuts) : SkPaintFilterCanvas(to), alpha_(cuts ? std::floor(alpha * 255) / 255 : alpha) {}
 
  protected:
   bool onFilter(SkPaint &paint) const override {
     paint.setAlphaf(paint.getAlphaf() * alpha_);
+    if (paint.asBlendMode() == SkBlendMode::kSrc) paint.setBlendMode(SkBlendMode::kSrcOver);
     return true;
   }
 
@@ -1558,6 +1560,8 @@ bool takes_alpha(uint32_t op, const uint8_t *p) {
     default: return false;
   }
 }
+
+bool shows_canvas(const uint8_t *operation) { return (word(operation, 0) & 0xff) == kImage && is_canvas(word(operation, 1)); }
 
 // What an operation can draw on, before its transform and clip. The px that Blink counts as an item's own.
 SkRect ink_of(uint32_t op, const uint8_t *p, size_t n) {
@@ -1801,7 +1805,40 @@ std::vector<Pane> panes_of(const uint8_t *list, size_t words) {
   return panes;
 }
 
+// What is captured of the page for a view transition is drawn once, as sharp as the page. The nearest pixels of that go
+// where the matrix says, as SoftwareRenderer::DrawRenderPassQuad does it. Only what the canvas shows is drawn at all.
+void draw_captured(SkCanvas &canvas, const uint8_t *p, const uint8_t *list, size_t words) {
+  float scale = number(p, 12);
+  SkMatrix to = SkMatrix::Concat(canvas.getTotalMatrix(), matrix3_at(p));
+  to.preScale(1 / scale, 1 / scale);
+  std::optional<SkMatrix> back = to.invert();
+  SkRect all = ink_of_list(list, words);
+  SkMatrix sharp = SkMatrix::Scale(scale, scale);
+  if (!back || !all.isFinite()) return;
+  SkRect seen = back->mapRect(SkRect::Make(canvas.getDeviceClipBounds())), ink = sharp.mapRect(all);
+  if (!seen.isFinite() || !seen.intersect(ink)) return;
+  SkIRect area = seen.roundOut();
+  SkBitmap px;
+  if (area.width() > 1 << 14 || area.height() > 1 << 14 || !px.tryAllocPixels(canvas.imageInfo().makeWH(area.width(), area.height()).makeAlphaType(kPremul_SkAlphaType))) return;
+  px.eraseColor(SK_ColorTRANSPARENT);
+  sharp.postTranslate(-area.x(), -area.y());
+  if (!draw_part(list, words, px.pixmap(), 0, 0, sharp, nullptr)) return;
+  px.setImmutable();
+  SkAutoCanvasRestore restore(&canvas, true);
+  canvas.setMatrix(to);
+  SkPaint paint;
+  paint.setAntiAlias(true);
+  paint.setAlphaf(std::min(number(p, 11), 1.f));
+  canvas.drawImage(px.asImage(), area.x(), area.y(), SkSamplingOptions(SkFilterMode::kNearest), &paint);
+}
+
 void draw_plane_at(SkCanvas &canvas, const uint8_t *p, size_t n, const uint8_t *list, size_t words) {
+  if (word(p, 13) & 16) {
+    planes_around++;
+    draw_captured(canvas, p, list, words);
+    planes_around--;
+    return;
+  }
   SkMatrix page = canvas.getTotalMatrix();
   page.postTranslate(SkIntToScalar(drawing_corner.x()), SkIntToScalar(drawing_corner.y()));
   SkRect drawn, all = ink_of_list(list, words, &drawn);
@@ -1925,6 +1962,11 @@ bool draw_part(const uint8_t *list, size_t words, const SkPixmap &out, int64_t x
       if (op == kRestore) {
         if (!depth) return i;
         depth--;
+      } else if (size_t next = after(i), end = after(next); op == kSheet && !depth && only == kNone && start(end) < words && shows_canvas(list + start(next) * 4) &&
+                 (word(list, start(end)) & 0xff) == kRestore) {
+        // The compositor has canvases as they are, and gives them the alpha itself.
+        only = start(next);
+        i = end;
       } else if (op == kSave || op == kSheet || (op == kLayer && kBlends[word(list, at + 2)] != SkBlendMode::kDstIn && kBlends[word(list, at + 2)] != SkBlendMode::kSrcOut)) {
         depth++;
       } else if (depth && (op == kClipRect || op == kClipRRect || op == kClipPath)) {
@@ -1968,7 +2010,7 @@ bool draw_part(const uint8_t *list, size_t words, const SkPixmap &out, int64_t x
     }
     if (size_t only, end; op == kLayer && before != kBackdrop && word(p, 1) == 0 && (end = fold(i, only)) != kNone) {
       if (only != kNone) {
-        Fainter fainter(canvas.get(), number(p, 0));
+        Fainter fainter(canvas.get(), number(p, 0), shows_canvas(list + only * 4));
         draw(fainter, word(list, only) & 0xff, list + (only + 1) * 4, word(list, only) >> 8);
       }
       i = end;

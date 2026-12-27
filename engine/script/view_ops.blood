@@ -1,0 +1,398 @@
+/// View transitions: `document.startViewTransition()` and its relatives. The promises and the order of the steps are
+/// JavaScript, after Blink's `view_transition.cc` and `dom_view_transition.cc`. What they do to the page is in
+/// `engine/page/view.blood`.
+namespace nt.script
+
+const VIEW_HOOK: u32 = 0x5f70
+const VIEW_ASK: u32 = 0x5f71
+const VIEW_TYPES: u32 = 0x5f72
+const VIEW_CAPTURE: u32 = 0x5f73
+const VIEW_START: u32 = 0x5f74
+const VIEW_STATE: u32 = 0x5f75
+const VIEW_END: u32 = 0x5f76
+const VIEW_QUEUE: u32 = 0x5f77
+
+/// What the event loop knows of the transitions of its document.
+pub struct Views {
+    /// Called with one of the steps below, and types of a transition between documents.
+    steps: Vec<(World, Value)> = []
+    /// Some transition waits for a frame.
+    wants: bool = false
+    /// One of them hasn't begun, or waits for its page. Pictures wait for it.
+    is_near: bool = false
+    /// No frame runs until the page has its new state, but at most until this time.
+    holds: Option<u64> = .None
+}
+
+/// After the layout of a frame.
+const VIEWS_FRAME: f64 = 0.0
+/// A page takes too long to change.
+const VIEWS_LATE: f64 = 1.0
+/// The document goes, and wants a transition to the next one.
+const VIEWS_LEAVE: f64 = 2.0
+/// It came with a transition from the last one, which begins after `pagereveal`.
+const VIEWS_ARRIVE: f64 = 3.0
+const VIEWS_BEGIN: f64 = 4.0
+/// It is no longer visible.
+const VIEWS_HIDE: f64 = 5.0
+
+/// Chromium waits this long for a page to change.
+priv const VIEW_PATIENCE: u64 = 4_000_000_000
+
+priv fn view_members_inside(mut t: Vec<Member>) {
+    m(mut t, "__viewHook", "f", VIEW_HOOK)
+    m(mut t, "__viewAsk", "bbb", VIEW_ASK)
+    m(mut t, "__viewTypes", "nS", VIEW_TYPES)
+    m(mut t, "__viewCapture", "nn*", VIEW_CAPTURE)
+    m(mut t, "__viewStart", "nn*", VIEW_START)
+    m(mut t, "__viewState", "n", VIEW_STATE)
+    m(mut t, "__viewEnd", "n", VIEW_END)
+    m(mut t, "__viewQueue", "f", VIEW_QUEUE)
+}
+
+priv fn view_call(c: Call, args: [Arg], text: view str) needs { nt.paint.Raster, Js, nt.text.Shaper } {
+    let h = c.host
+    match c.op {
+        VIEW_HOOK => {
+            let kept = Js.keep(Value { raw: arg(args, 0).handle })
+            let _ = h.realm({ mut r => r.views.steps.push((c.world, kept)) })
+        }
+        VIEW_ASK => {
+            let (wants, holds, is_near) = (arg(args, 0).number != 0.0, arg(args, 1).number != 0.0, arg(args, 2).number != 0.0)
+            let _ = h.realm() { mut r =>
+                r.views.wants = wants
+                r.views.is_near = is_near
+                if !holds { r.views.holds = .None } else if r.views.holds.is_none() { r.views.holds = .Some(r.time.now + VIEW_PATIENCE) }
+            }
+        }
+        VIEW_QUEUE => queue(h, .Web { job: .Step { world: c.world, function: Js.keep(Value { raw: arg(args, 0).handle }) } })
+        _ => {
+            // No frame has run since the old state, and what starts now begins now.
+            if c.op == VIEW_START { begin_moment(h) }
+            let said = h.page.with() { mut p =>
+                let host = arg_node(p, arg(args, 0))
+                if host.is_none() { return "" }
+                let trees: Vec<nt.base.NodeId> = []
+                if c.op is VIEW_CAPTURE | VIEW_START { for i in 1..args.len() { trees.push(arg_node(p, args[i])) } }
+                match c.op {
+                    // Types can hold any letters but a comma, which no type of a selector has.
+                    VIEW_TYPES => { p.name_view(host, "${arg_text(args, 1, text)}"); "" }
+                    VIEW_CAPTURE => p.capture_view(host, trees)
+                    VIEW_START => p.start_view(host, trees)
+                    VIEW_STATE => match p.view_state(host) { .Ended => "ended", .Moves => "", _ => "failed" }
+                    _ => { p.leave_view(host); "" }
+                }
+            } ?? ""
+            return Js.ret_text(said)
+        }
+    }
+    Js.ret_undefined()
+}
+
+/// Whether a transition keeps frames from running, and until when.
+fn views_hold(h: Host) -> Option<u64> { h.realm({ mut r => r.views.holds }) ?? .None }
+
+/// Whether a picture has to wait until a transition shows, as Chromium's does: it asks for a frame and gets the first
+/// one after the page has its new state.
+pub fn delays_picture(h: Host) -> bool { h.realm({ mut r => r.views.is_near }) == .Some(true) || h.page.with({ mut p => p.expects_view() }) == .Some(true) }
+
+/// Loads the JavaScript of transitions, unless the page has done so.
+fn set_up_views(h: Host) needs { Js } {
+    let world = main_world(h)
+    if h.realm({ mut r => r.views.steps.any({ f => f.0 == world }) }) != .Some(true) { let _ = load_late(h, world, VIEW_PART) }
+}
+
+/// Takes a step in the page's own world, if transitions were ever set up there.
+fn ask_views(h: Host, step: f64, types: view str) -> Option<Value> needs { Js } {
+    let world = main_world(h)
+    let .Some(.Some(f)) = h.realm({ mut r => if r.views.steps.find({ f => f.0 == world }) is .Some(f) { Option.Some(Js.keep(f.1)) } else { Option.None } }) else { return .None }
+    let args = [Js.number(step), Js.text(types)]
+    let this = Js.undefined()
+    let got = invoke(h, world, f, this, args)
+    for v in args { Js.drop_value(v) }
+    Js.drop_value(this)
+    Js.drop_value(f)
+    got
+}
+
+/// Takes a step in every world that has transitions.
+fn step_views(h: Host, step: f64) needs { Js } {
+    let steps = h.realm({ mut r => if r.views.wants || r.views.holds is .Some(_) { [(f.0, Js.keep(f.1)) for f in r.views.steps] } else { [] } }) ?? []
+    for f in steps {
+        let (a, this) = (Js.number(step), Js.undefined())
+        if invoke(h, f.0, f.1, this, [a]) is .Some(v) { Js.drop_value(v) }
+        for v in [a, this, f.1] { Js.drop_value(v) }
+    }
+}
+
+pub const VIEW_SETUP: str = r#"(inside, document) => {
+  const [hook, ask, tellTypes, capture, start, look, end, queue] = ['__viewHook', '__viewAsk', '__viewTypes', '__viewCapture', '__viewStart', '__viewState', '__viewEnd', '__viewQueue'].map(name => inside[name].bind(inside));
+  const later = globalThis.queueMicrotask.bind(globalThis), { apply } = Reflect, { defineProperty } = Object;
+  const { warn, error } = console, { getComputedStyle } = globalThis;
+  const key = Symbol();
+  const illegal = (k, name) => { if (k !== key) throw new TypeError(`Failed to construct '${name}': Illegal constructor`); };
+  const need = (count, n, what) => { if (count < n) throw new TypeError(`Failed to execute ${what}: ${n} argument${n > 1 ? 's' : ''} required, but only ${count} present.`); };
+  const root = Object.getOwnPropertyDescriptor(Document.prototype, 'documentElement').get;
+  const connected = Object.getOwnPropertyDescriptor(Node.prototype, 'isConnected').get;
+  const hidden = Object.getOwnPropertyDescriptor(Document.prototype, 'hidden').get;
+  const rootOf = () => apply(root, document, []);
+  const then = Promise.prototype.then;
+
+  // A promise that is there only once somebody has looked, so that nobody hears of a rejection that nobody wanted. ScriptPromiseProperty.
+  const property = () => ({ state: 0, value: undefined, made: null });
+  const promiseOf = p => {
+    if (!p.made) {
+      p.made = Promise.withResolvers();
+      if (p.state === 1) p.made.resolve(); else if (p.state === 2) p.made.reject(p.value);
+    }
+    return p.made.promise;
+  };
+  const settle = (p, state, value) => {
+    if (p.state) return;
+    p.state = state, p.value = value;
+    if (state === 2) promiseOf(p);
+    if (p.made) if (state === 1) p.made.resolve(); else p.made.reject(value);
+  };
+  const REASONS = { AbortError: 'Transition was skipped. ', InvalidStateError: 'Transition was aborted because of invalid state. ', TimeoutError: 'Transition was aborted because of timeout in DOM update. ' };
+  const soon = (p, name, reason) => later(() => {
+    if (!p.state) name ? settle(p, 2, new DOMException((REASONS[name] + reason).trim(), name)) : settle(p, 1);
+  });
+
+  // ViewTransitionTypeSet
+
+  let typesOf;
+  const { entries, forEach, has, values, add, clear, delete: remove } = Set.prototype, size = Object.getOwnPropertyDescriptor(Set.prototype, 'size').get;
+  class ViewTransitionTypeSet {
+    #set = new Set();
+    #t;
+    constructor(k, t, all) { illegal(k, 'ViewTransitionTypeSet'); this.#t = t; for (const x of all) apply(add, this.#set, [x]); }
+    #told() { if (this.#t && active.get(this.#t.host) === this.#t) name(this.#t); }
+    get size() { return apply(size, this.#set, []); }
+    has(value) { const s = this.#set; need(arguments.length, 1, "'has' on 'ViewTransitionTypeSet'"); return apply(has, s, [`${value}`]); }
+    add(value) { const s = this.#set; need(arguments.length, 1, "'add' on 'ViewTransitionTypeSet'"); apply(add, s, [`${value}`]); this.#told(); return this; }
+    delete(value) { const s = this.#set; need(arguments.length, 1, "'delete' on 'ViewTransitionTypeSet'"); const was = apply(remove, s, [`${value}`]); if (was) this.#told(); return was; }
+    clear() { apply(clear, this.#set, []); this.#told(); }
+    entries() { return apply(entries, this.#set, []); }
+    keys() { return apply(values, this.#set, []); }
+    values() { return apply(values, this.#set, []); }
+    forEach(callback, thisArg = undefined) {
+      const s = this.#set;
+      need(arguments.length, 1, "'forEach' on 'ViewTransitionTypeSet'");
+      if (typeof callback !== 'function') throw new TypeError("Failed to execute 'forEach' on 'ViewTransitionTypeSet': parameter 1 is not of type 'Function'.");
+      apply(forEach, s, [x => { apply(callback, thisArg, [x, x, this]); }]);
+    }
+    static { typesOf = s => [...s.#set]; }
+  }
+  const isValid = type => { const low = type.toLowerCase(); return low !== 'none' && !low.startsWith('-ua-') && !low.includes(','); };
+  const name = t => tellTypes(t.host, typesOf(t.types).filter(isValid).join());
+
+  // The transitions of the document
+
+  // By their hosts: those that are neither finished nor skipped, and those that were skipped before their callback ran.
+  const active = new Map(), late = new Map();
+  const tell = () => {
+    let wants = false, holds = false, isNear = false;
+    for (const t of active.values()) {
+      if (t.state === 'new' || t.state === 'moves') wants = true;
+      if (t.state === 'new' && !late.has(t.host)) isNear = true;
+      if ((t.state === 'captured' && t.way !== 'out' || t.state === 'changing') && t.host === rootOf()) holds = true;
+    }
+    ask(wants, holds, isNear || holds);
+  };
+  const go = (t, state) => { t.state = state; tell(); };
+  const isOver = t => t.state === 'over';
+
+  const leave = t => {
+    t.state = 'over';
+    if (active.get(t.host) === t) { active.delete(t.host); end(t.host); }
+    tell();
+  };
+  // DOMViewTransition::DidSkipTransition.
+  const skip = (t, why, reason) => {
+    if (isOver(t)) return;
+    const was = t.state;
+    leave(t);
+    if (!t.ready.state) soon(t.ready, why, reason);
+    if (t.called === 0) { late.set(t.host, t); queue(() => { if (t.called === 0) change(t); }); }
+    else if (t.called === 2) {
+      soon(t.changed);
+      soon(t.finished);
+    }
+  };
+  // DOMViewTransition::InvokeDOMChangeCallback.
+  const change = t => {
+    t.called = 1;
+    let result;
+    if (t.update) {
+      try { result = Promise.resolve(apply(t.update, undefined, [])); } catch (e) { result = Promise.reject(e); }
+    } else result = Promise.resolve();
+    if (late.get(t.host) === t) late.delete(t.host);
+    apply(then, result, [() => {
+      t.called = 2;
+      if (isOver(t)) { settle(t.changed, 1); settle(t.finished, 1); return; }
+      soon(t.changed);
+      begin(t);
+    }, value => {
+      promiseOf(t.changed);
+      if (!isOver(t)) promiseOf(t.ready);
+      promiseOf(t.finished);
+      settle(t.changed, 2, value);
+      if (!isOver(t)) settle(t.ready, 2, value);
+      settle(t.finished, 2, value);
+      t.called = 3;
+      if (!isOver(t)) leave(t);
+    }]);
+  };
+  const unsupported = t => {
+    if (!apply(connected, t.host, [])) return true;
+    if (t.host === rootOf()) return !t.isRoot;
+    if (t.isRoot) return true;
+    // LayoutObject::ShouldApplyLayoutContainment.
+    const { display } = apply(getComputedStyle, globalThis, [t.host]), { localName } = t.host;
+    if (display === 'inline' ? /^(img|canvas|video|iframe|embed|object|svg)$/.test(localName) : !/^(none|contents|table-(?!cell|caption).*|ruby.*)$/.test(display)) return false;
+    apply(warn, console, ['Scoped view-transitions require layout containment.']);
+    return true;
+  };
+  const complain = said => { if (said.startsWith('Unexpected duplicate')) apply(error, console, [said]); };
+  const first = t => {
+    if (late.has(t.host)) return;
+    if (unsupported(t)) return skip(t, 'InvalidStateError', 'Unsupported layout or style');
+    const said = capture(t.host, ...t.trees);
+    if (said) { complain(said); return skip(t, 'InvalidStateError', 'Snapshot capture failed'); }
+    go(t, 'captured');
+    // The next document has the rest.
+    if (t.way === 'out') return;
+    queue(() => { if (t.state === 'captured') { go(t, 'changing'); change(t); } });
+  };
+  const begin = t => {
+    if (unsupported(t)) return skip(t, 'InvalidStateError', 'Unsupported layout or style');
+    const said = start(t.host, ...t.trees);
+    if (said) { complain(said); return skip(t, 'InvalidStateError', said === 'the window has another size' ? 'Viewport size changed' : said === 'no box' ? 'Prepaint layout check failed' : 'Animation start failed'); }
+    t.isFirst = true;
+    go(t, 'moves');
+    soon(t.ready);
+  };
+  // ViewTransition::CreateForSnapshotForNavigation and CreateFromSnapshotForNavigation.
+  const between = (way, types) => {
+    const host = rootOf();
+    if (!host) return undefined;
+    for (let t; t = active.get(host);) skip(t, 'AbortError', 'New ViewTransition started');
+    const t = make(host, null, types ? types.split(',') : [], []);
+    t.way = way;
+    if (way === 'in') t.state = 'changing', t.called = 2, settle(t.changed, 1);
+    active.set(host, t);
+    name(t);
+    tell();
+    return t.object;
+  };
+  const step = (kind, types) => {
+    if (kind === 2 || kind === 3) return between(kind === 2 ? 'out' : 'in', types);
+    if (kind > 3) {
+      const t = active.get(rootOf());
+      if (kind === 5) { if (t) skip(t, 'InvalidStateError', 'Document hidden'); } else if (t && t.way === 'in' && t.state === 'changing') begin(t);
+      return;
+    }
+    for (const t of [...active.values()]) {
+      if (kind === 1) { if (t.state === 'captured' || t.state === 'changing') skip(t, 'TimeoutError', 'DOM update timed out'); continue; }
+      if (t.state === 'new') { first(t); continue; }
+      if (t.state !== 'moves') continue;
+      const how = look(t.host);
+      if (how === 'failed') { skip(t, 'InvalidStateError', 'Prepaint layout check failed'); continue; }
+      if (t.isFirst) { t.isFirst = false; continue; }
+      if (how !== 'ended' || t.waits > 0) continue;
+      go(t, 'done');
+      queue(() => { if (t.state === 'done') { leave(t); soon(t.finished); } });
+    }
+  };
+
+  let inner;
+  class ViewTransition {
+    #t;
+    constructor(k, t) { illegal(k, 'ViewTransition'); this.#t = t; }
+    get finished() { try { return promiseOf(this.#t.finished); } catch (e) { return Promise.reject(e); } }
+    get ready() { try { return promiseOf(this.#t.ready); } catch (e) { return Promise.reject(e); } }
+    get updateCallbackDone() { try { return promiseOf(this.#t.changed); } catch (e) { return Promise.reject(e); } }
+    get types() { return this.#t.types; }
+    get transitionRoot() { return this.#t.host; }
+    skipTransition() { skip(this.#t, 'AbortError', 'skipTransition() called'); }
+    waitUntil(promise) {
+      const t = this.#t;
+      need(arguments.length, 1, "'waitUntil' on 'ViewTransition'");
+      t.waits++;
+      const over = () => { t.waits--; };
+      apply(then, Promise.resolve(promise), [over, over]);
+    }
+    static { inner = v => v.#t; }
+  }
+
+  const make = (host, update, types, trees) => {
+    const t = { host, isRoot: host === rootOf(), update, trees, way: '', state: 'new', called: 0, waits: 0, isFirst: false, ready: property(), finished: property(), changed: property(), types: null, object: null };
+    t.types = new ViewTransitionTypeSet(key, t, types);
+    t.object = new ViewTransition(key, t);
+    return t;
+  };
+  // ViewTransitionSupplement::StartTransition.
+  const open = (host, update, types, trees) => {
+    if (active.get(rootOf())?.way) {
+      const t = make(host, update, types, trees);
+      skip(t, 'AbortError', 'Navigation transition active');
+      return t.object;
+    }
+    for (let t; t = active.get(host);) skip(t, 'AbortError', 'New ViewTransition started');
+    const t = make(host, update, types, trees);
+    if (!host || !apply(connected, host, [])) { skip(t, 'InvalidStateError', 'Unsupported layout or style'); return t.object; }
+    active.set(host, t);
+    name(t);
+    if (apply(hidden, document, [])) skip(t, 'InvalidStateError', 'Document hidden');
+    tell();
+    return t.object;
+  };
+  hook(step);
+  const read = (options, where) => {
+    const fail = why => { throw new TypeError(`Failed to execute 'startViewTransition' on '${where}': ${why}`); };
+    if (options === undefined || options === null) return [null, [], []];
+    if (typeof options === 'function') return [options, [], []];
+    if (typeof options !== 'object') fail("parameter 1 is not of type 'ViewTransitionOptions'.");
+    const { shadowRoots, types, update } = options;
+    const trees = [], all = [];
+    if (shadowRoots !== undefined) {
+      if (shadowRoots === null || typeof shadowRoots !== 'object') fail("Failed to read the 'shadowRoots' property from 'ViewTransitionOptions': The provided value cannot be converted to a sequence.");
+      for (const r of shadowRoots) { if (!(r instanceof ShadowRoot)) fail("Failed to read the 'shadowRoots' property from 'ViewTransitionOptions': Failed to convert value to 'ShadowRoot'."); trees.push(r); }
+    }
+    if (types !== undefined && types !== null) {
+      if (typeof types !== 'object' && typeof types !== 'function' || types[Symbol.iterator] === undefined) fail("Failed to read the 'types' property from 'ViewTransitionOptions': The provided value cannot be converted to a sequence.");
+      for (const x of types) all.push(`${x}`);
+    }
+    if (update !== undefined && update !== null && typeof update !== 'function') fail("Failed to read the 'update' property from 'ViewTransitionOptions': The given value is not a function.");
+    return [update ?? null, all, trees];
+  };
+  const own = {
+    startViewTransition(callbackOptions = undefined) {
+      if (this === document) { const [update, types, trees] = read(callbackOptions, 'Document'); return open(rootOf(), update, types, trees); }
+      apply(root, this, []);
+      const [update, types] = read(callbackOptions, 'Document');
+      const t = make(null, update, types, []);
+      skip(t, 'InvalidStateError', 'Unsupported layout or style');
+      return t.object;
+    },
+    get activeViewTransition() { apply(root, this, []); return this === document ? active.get(rootOf())?.object ?? null : null; },
+  };
+  const tag = Object.getOwnPropertyDescriptor(Element.prototype, 'tagName').get;
+  const scoped = {
+    startViewTransition(callbackOptions = undefined) { apply(tag, this, []); const [update, types, trees] = read(callbackOptions, 'Element'); return open(this, update, types, trees); },
+    get activeViewTransition() { apply(tag, this, []); return active.get(this)?.object ?? null; },
+  };
+  for (const [C, members] of [[Document, own], [Element, scoped]]) {
+    const all = Object.getOwnPropertyDescriptors(members);
+    for (const name in all) defineProperty(C.prototype, name, all[name]);
+  }
+  for (const C of [ViewTransition, ViewTransitionTypeSet]) {
+    const all = Object.getOwnPropertyDescriptors(C.prototype);
+    for (const name in all) if (name !== 'constructor') defineProperty(C.prototype, name, { ...all[name], enumerable: true });
+    defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
+    defineProperty(C, 'length', { value: 0, configurable: true });
+    defineProperty(C, 'prototype', { writable: false });
+    defineProperty(globalThis, C.name, { value: C, writable: true, configurable: true, enumerable: false });
+  }
+  defineProperty(ViewTransitionTypeSet.prototype, Symbol.iterator, { value: ViewTransitionTypeSet.prototype.values, writable: true, configurable: true });
+}"#
