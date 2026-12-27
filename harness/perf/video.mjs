@@ -138,7 +138,8 @@ async function memory(what) {
     const from = performance.now();
     await call('act', { steps: [{ do: 'wait', ms: 5000 }] });
     const ms = performance.now() - from;
-    const video = recorded ? (await call('video', {})).match(/[\d.]+ s in \d+ frames/)?.[0] : '';
+    let video = recorded ? (await call('video', {})).match(/[\d.]+ s in \d+ frames/)?.[0] : '';
+    if (recorded) video += `, ${(fs.statSync(path.join(dir, 'a.mp4')).size / 1e3).toFixed(0)} kB`;
     watch.stdin.end();
     await watched;
     const { bytes, privateBytes } = JSON.parse(peak);
