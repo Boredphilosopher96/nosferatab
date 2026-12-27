@@ -80,3 +80,45 @@ test('a module that is here comes before a timer', async ({ page, context }) => 
     return told
   })).toEqual(['module', 'timer'])
 })
+
+test('a page makes up answers, piece by piece', async ({ page }) => {
+  await page.goto('/account.html')
+  const seen = await page.evaluate(async () => {
+    const encoder = new TextEncoder(), log: string[] = []
+    let next = () => {}
+    const { serviceWorker } = navigator
+    serviceWorker.onmessage = ({ data, ports }) => {
+      const body = new ReadableStream({
+        async start(c) {
+          for (const piece of ['one', 'two']) {
+            c.enqueue(encoder.encode(piece))
+            if (data === '/pieces') await new Promise<void>((done) => { next = done })
+          }
+          if (data === '/pieces') c.close()
+        },
+        cancel() { log.push('cancelled') },
+      })
+      ports[0].postMessage(body, [body])
+    }
+    const controlled = new Promise((done) => { serviceWorker.oncontrollerchange = done })
+    await serviceWorker.register('/faker.js')
+    await controlled
+    // The second piece comes only after the first was read.
+    const reader = (await fetch('/pieces')).body!.getReader()
+    for (let r; !(r = await reader.read()).done; next()) log.push(new TextDecoder().decode(r.value))
+    const stop = new AbortController(), endless = (await fetch('/endless', { signal: stop.signal })).body!.getReader()
+    await endless.read()
+    stop.abort()
+    while (!log.includes('cancelled')) await new Promise((done) => setTimeout(done, 10))
+    const moved = await fetch('/old')
+    return [...log, await moved.text(), String(moved.redirected)]
+  })
+  expect(seen).toEqual(['one', 'two', 'cancelled', 'made up', 'true'])
+})
+
+test('a promise that fails in a worker is an error of the page', async ({ page }) => {
+  await page.goto('/account.html')
+  const failed = page.waitForEvent('pageerror')
+  await page.evaluate(() => { new Worker(URL.createObjectURL(new Blob(['Promise.reject(new Error("no one listens"))']))) })
+  expect((await failed).message).toBe('no one listens')
+})

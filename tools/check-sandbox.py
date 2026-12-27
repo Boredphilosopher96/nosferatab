@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Checks the sandbox of a built nosferatab from outside: what must work inside it, what must not, and
 what it costs. On macOS, sign it with tools/sign-mac.sh first. It writes only below ./out
-and uses made-up files, no Keychain and no secrets.
+and uses made-up files and no secrets. Only on GitHub's machines does it ask the Keychain, for a key that isn't there.
 
     tools/check-sandbox.py out/nosferatab [--online]
 
@@ -79,6 +79,52 @@ class Site(BaseHTTPRequestHandler):
 server = HTTPServer(("127.0.0.1", 0), Site)
 threading.Thread(target=server.serve_forever, daemon=True).start()
 
+class Driver:
+    """Speaks the DevTools protocol over a pipe, started with the flags that matter here as Playwright starts it."""
+
+    def __init__(self):
+        ours, theirs = os.pipe(), os.pipe()
+        # The shell gives them the numbers 3 and 4.
+        command = f'exec "$0" "$@" 3<&{theirs[0]} 4>&{ours[1]}'
+        self.p = subprocess.Popen(["bash", "-c", command, program, "--headless", "--no-sandbox", "--remote-debugging-pipe"], cwd=work, env={**os.environ, "PWD": str(work), "NOSFERATAB_HOME": str(home)}, pass_fds=(theirs[0], ours[1]))
+        os.close(theirs[0])
+        os.close(ours[1])
+        self.read, self.write = os.fdopen(ours[0], "rb"), os.fdopen(theirs[1], "wb")
+        self.n = 0
+        self.rest = b""
+
+    def next(self):
+        while b"\0" not in self.rest:
+            more = self.read.read1(1 << 16)
+            if not more:
+                raise SystemExit(f"nosferatab ended under a driver, code {self.p.wait()}")
+            self.rest += more
+        line, self.rest = self.rest.split(b"\0", 1)
+        return json.loads(line)
+
+    def ask(self, method, session=None, **params):
+        self.n += 1
+        self.write.write(json.dumps({"id": self.n, "method": method, "params": params} | ({"sessionId": session} if session else {})).encode() + b"\0")
+        self.write.flush()
+        while True:
+            m = self.next()
+            if m.get("id") == self.n:
+                return m.get("result", m)
+
+    def download(self, session, name):
+        """How it ended, the GUID and the path that was told."""
+        self.ask("Runtime.evaluate", session, expression=f"document.body.append(Object.assign(document.createElement('a'), {{ download: {json.dumps(name)}, href: 'data:text/plain,new' }})); document.querySelector('a:last-of-type').click()")
+        while True:
+            m = self.next()
+            if m.get("method") == "Browser.downloadProgress" and m["params"]["state"] != "inProgress":
+                p = m["params"]
+                return p["state"], p["guid"], pathlib.Path(p.get("filePath", "/none"))
+
+    def end(self):
+        self.write.close()
+        return self.p.wait(10)
+
+
 (outside / "private.html").write_text("<title>private</title>")
 (work / "page.html").write_text(
     "<title>page</title><style>body{font:20px system-ui}h1{font-family:Georgia}div{width:50px;height:50px;background:red}"
@@ -130,6 +176,35 @@ check("a local server is reached", good and "served" in said, said)
 if "--online" in sys.argv:
     said, good = a.tool("open", url="https://example.com/")
     check("a public server's certificate is accepted", good, said)
+
+d = Driver()
+session = d.ask("Target.attachToTarget", targetId=d.ask("Target.createTarget", url="about:blank")["targetId"], flatten=True)["sessionId"]
+saved = work / "saved"
+d.ask("Browser.setDownloadBehavior", behavior="allowAndName", downloadPath=str(saved), eventsEnabled=True)
+state, guid, path = d.download(session, "page.sh")
+check("a download is saved under its number, as Playwright asks", state == "completed" and path == saved / guid and path.read_text() == "new", f"{state} {path}")
+d.ask("Browser.setDownloadBehavior", behavior="allow", downloadPath=str(saved), eventsEnabled=True)
+state, guid, path = d.download(session, "new.csv")
+check("or under its own name", state == "completed" and path == saved / "new.csv" and path.read_text() == "new", f"{state} {path}")
+if is_mac:
+    for name, was in [("package.json", None), ("code.sh", None), ("old.csv", "old"), ("old.js", "old"), ("macros.xls", None)]:
+        if was:
+            (saved / name).write_text(was)
+        state, guid, path = d.download(session, name)
+        now = (saved / name).read_text() if (saved / name).exists() else None
+        check(f"a download can't {'replace' if was else 'make'} {name}, and is kept under its number", state == "completed" and path == saved / guid and path.read_text() == "new" and now == was, f"{state} {path} {now}")
+    d.ask("Browser.setDownloadBehavior", behavior="allowAndName", downloadPath=str(outside), eventsEnabled=True)
+    state, guid, path = d.download(session, "a.csv")
+    check("no download is saved elsewhere", state == "canceled" and not (outside / guid).exists() and not (outside / f"{guid}.crdownload").exists(), f"{state} {path}")
+if is_mac:
+    # Nobody who follows the rules makes a link, so this tries rules of the same shape by themselves.
+    here = f'(subpath "{work}")'
+    rule = f"""(version 1)(allow default)(deny file-write*)
+(allow file-read* file-write-create file-write-data file-write-mode file-write-unlink (require-all {here} (regex #"\\.(txt|csv)$") (require-not (vnode-type SYMLINK))))
+(allow file-write-create (require-all {here} (vnode-type DIRECTORY)))"""
+    made = subprocess.run(["sandbox-exec", "-p", rule, "bash", "-c", "echo a > plain.txt; mkdir folder; mv plain.txt moved.csv; ln -s /etc link.csv"], cwd=work, capture_output=True, text=True)
+    check("the rule against links stops only links", (work / "moved.csv").is_file() and (work / "folder").is_dir() and not (work / "link.csv").is_symlink(), made.stderr)
+check("and it ends well under a driver", d.end() == 0)
 
 if is_mac:
     # Only tools/sign-mac.sh closes the loader.
@@ -224,6 +299,24 @@ if not is_mac or os.environ.get("GITHUB_ACTIONS") == "true":
         shutil.rmtree(cache)
         check("and it starts after the folder was deleted", start().returncode == 0 and cache.exists())
         shutil.rmtree(cache)
+
+# Without NOSFERATAB_HOME the key is in the login Keychain. This only asks for one that isn't there, and still
+# never runs on a person's Mac.
+if is_mac and os.environ.get("GITHUB_ACTIONS") == "true":
+    def ask_for_key(program):
+        r = subprocess.run([program, "vault", "list"], cwd=work, env=plain, capture_output=True, text=True, timeout=60)
+        return r.stdout + r.stderr
+
+    said = ask_for_key(program)
+    check("a signed program may ask the Keychain", said and "may not use the Keychain" not in said, said)
+    weak, exceptions = work / "weak", work / "exceptions.plist"
+    for name in ("disable-library-validation", "allow-dyld-environment-variables"):
+        shutil.copy2(program, weak)
+        exceptions.write_bytes(plistlib.dumps({"com.apple.security.cs.allow-jit": True, f"com.apple.security.cs.{name}": True}))
+        subprocess.run(["codesign", "--force", "--sign", "-", "--options", "runtime", "--entitlements", exceptions, weak], check=True, capture_output=True)
+        said = ask_for_key(weak)
+        check(f"one signed with {name} may not", "may not use the Keychain" in said, said)
+    weak.unlink()
 
 if is_mac:
     kept = list((home / "rules").iterdir())

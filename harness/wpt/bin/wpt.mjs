@@ -28,6 +28,7 @@ const USAGE = `usage: wpt.mjs <command> [directory or test URL ...]
   --every N             check: only every Nth test file, always the same ones
   --type TYPE           only testharness, reftest or crashtest
   --https               also run the tests that need a secure page, from http://localhost
+  --tls                 the same over HTTPS from the tests' own host, and also those inside of service workers
   --verbose             print each failure
 
 Without directories: ${FIRST.join(', ')}.`;
@@ -35,7 +36,7 @@ Without directories: ${FIRST.join(', ')}.`;
 const { values: opt, positionals } = parseArgs({ allowPositionals: true, options: {
   browser: { type: 'string' }, chromium: { type: 'boolean' }, jobs: { type: 'string' }, seconds: { type: 'string' },
   memory: { type: 'string', default: '1024' }, out: { type: 'string', default: path.join(HARNESS, 'out', 'wpt') },
-  match: { type: 'string' }, every: { type: 'string', default: '1' }, type: { type: 'string' }, verbose: { type: 'boolean' }, https: { type: 'boolean' }, help: { type: 'boolean' } } });
+  match: { type: 'string' }, every: { type: 'string', default: '1' }, type: { type: 'string' }, verbose: { type: 'boolean' }, https: { type: 'boolean' }, tls: { type: 'boolean' }, help: { type: 'boolean' } } });
 const [command, ...places] = positionals;
 const dirs = (places.length ? places : FIRST).map((d) => d.replace(/^\/|\/$/g, ''));
 const SLOW = 1000;
@@ -52,11 +53,11 @@ async function run(tests, name) {
   if (!name.startsWith('chromium') && !opt.browser) throw new Error('--browser EXE is missing');
   const reference = name === 'chromium';
   const seconds = Number(opt.seconds ?? (reference ? 11 : 5));
-  const server = await Server.start();
+  const server = await Server.start(opt.tls);
   const results = {}, start = Date.now();
   let count = 0, said = 0;
   try {
-    const runner = new Runner({ exe: reference ? null : path.resolve(opt.browser), origin: server.origin, seconds, long: reference ? 3 : 12,
+    const runner = new Runner({ exe: reference ? null : path.resolve(opt.browser), origin: server.origin, secure: server.secure, seconds, long: reference ? 3 : 12,
       jobs: Number(opt.jobs ?? os.availableParallelism() * 2), memory: Number(opt.memory) });
     await runner.all(tests, (test, result) => {
       results[test.url] = result;
@@ -83,7 +84,7 @@ else if (command === 'run') {
   const name = opt.chromium ? 'chromium' : 'nosferatab';
   // Only what Chromium passes counts, so the rest need not run when that is known.
   const theirs = opt.chromium ? {} : load('chromium');
-  const tests = pick(listTests(dirs, opt.https)).filter((t) => !theirs[t.url] || passes(theirs[t.url]).length);
+  const tests = pick(listTests(dirs, opt.https, opt.tls)).filter((t) => !theirs[t.url] || passes(theirs[t.url]).length);
   const results = await run(tests, name);
   // Most of what is stopped would hang for ever. The rest gets the time that Chromium had.
   const stopped = tests.filter((t) => results[t.url]?.status === 'TIMEOUT' && theirs[t.url] && theirs[t.url].status !== 'TIMEOUT');

@@ -140,3 +140,16 @@ test('focus goes at once with the attribute that allowed it, and later with ever
   })
   expect(said).toEqual(['has it,blur', 'has it', 'blur,lost it', 'blur,lost it', 'blur,lost it'])
 })
+
+test('an init script finds a new window as it made it, with what the opener put there', async ({ page, context }) => {
+  await context.addInitScript(() => {
+    const w = window as any
+    w.times = (w.times ?? 0) + 1
+    addEventListener('load', () => { w.loads = (w.loads ?? 0) + 1 })
+  })
+  await page.goto('/tools.html')
+  const [popup] = await Promise.all([context.waitForEvent('page'), page.evaluate(() => { (window.open('/tools.html') as any).given = 'by the opener' })])
+  await popup.waitForURL('**/tools.html')
+  await popup.waitForLoadState()
+  await expect.poll(() => popup.evaluate(() => [(window as any).times, (window as any).loads, (window as any).given])).toEqual([1, 1, 'by the opener'])
+})
