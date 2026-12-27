@@ -522,9 +522,8 @@ static void open_crowd(nt_net *net, crowd *all) {
   curl.multi_setopt(all->multi, CURLMOPT_MAX_TOTAL_CONNECTIONS, TOTAL_CONNECTIONS);
 }
 
-/* The headers as curl wants them. */
-static struct curl_slist *header_list(const buffer *headers) {
-  struct curl_slist *list = NULL;
+/* The headers as curl wants them, after those that are in `list` already. */
+static struct curl_slist *header_list(struct curl_slist *list, const buffer *headers) {
   buffer line = {0};
   for (const char *at = (const char *)headers->data, *end = at + headers->len; at < end;) {
     size_t name = strlen(at), value = strlen(at + name + 1);
@@ -554,7 +553,10 @@ void nt_begin_curl(job *j) {
   crowd *all = crowd_of(j);
   if (!all->multi) open_crowd(net, all);
   count_streams(net);
-  j->list = header_list(&j->headers);
+  /* Chromium names it to servers without TLS, and right after the host. A proxy would get another header. */
+  int is_plain = !strncasecmp(j->url, "http:", 5) && !(j->proxy && *j->proxy) && !(j->flags & NT_NET_STREAM);
+  j->list = is_plain ? nt_need(curl.slist_append(NULL, "Connection: keep-alive")) : NULL;
+  j->list = header_list(j->list, &j->headers);
   CURL *c = j->curl = nt_need(curl.easy_init());
   int ok = 1;
 #define SET(option, value) ok &= curl.easy_setopt(c, option, value) == CURLE_OK
