@@ -1204,12 +1204,19 @@ void member_called(const v8::FunctionCallbackInfo<Value> &info) {
 // `setProperty` with a name and a value.
 void style_called(const v8::FunctionCallbackInfo<Value> &info) {
   auto *rt = static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0));
-  if (info.Length() != 2 || !info[0]->IsString() || !style_set(rt, NT_V8_STYLE_SET, info.This(), info[0].As<v8::String>(), info[1])) member_called(info);
+  // An empty priority, as whoever copies styles passes, is none.
+  bool plain = info.Length() == 2 || (info.Length() == 3 && info[2]->IsString() && info[2].As<v8::String>()->Length() == 0);
+  if (!plain || !info[0]->IsString() || !style_set(rt, NT_V8_STYLE_SET, info.This(), info[0].As<v8::String>(), info[1])) member_called(info);
 }
 // `getPropertyValue`.
 void style_asked(const v8::FunctionCallbackInfo<Value> &info) {
   auto *rt = static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0));
   if (!info.Length() || !info[0]->IsString() || !style_read(rt, NT_V8_STYLE_ASK, info.This(), info[0].As<v8::String>(), info.GetReturnValue())) member_called(info);
+}
+// `getPropertyPriority`. A computed style has none.
+void priority_asked(const v8::FunctionCallbackInfo<Value> &info) {
+  if (info.Length() && info[0]->IsString() && is_own(info.This(), kOwnComputed)) info.GetReturnValue().SetEmptyString();
+  else member_called(info);
 }
 
 // Optimized code calls these instead of member_called for a call that can wait.
@@ -1960,6 +1967,7 @@ v8::FunctionCallback callback_of(const Method &m) {
   if (m.op >= NT_V8_BOUNDING_RECT && m.op <= NT_V8_LAST_SIZE && m.op != NT_V8_OFFSET_PARENT && (m.kind == NT_V8_GETTER || m.op == NT_V8_BOUNDING_RECT)) return size_got;
   if (uint32_t side = m.op & ~0x40000000u; side >= NT_V8_RECT_X && side <= NT_V8_RECT_BOTTOM) return m.kind == NT_V8_SETTER ? side_set : side_got;
   if (m.op == NT_V8_STYLE_GET && m.kind == NT_V8_METHOD) return style_asked;
+  if (m.op == NT_V8_STYLE_PRIORITY && m.kind == NT_V8_METHOD) return priority_asked;
   if (m.op == NT_V8_COMPUTED_STYLE && m.kind == NT_V8_METHOD) return computed_got;
   if (m.op == NT_V8_CHECK_VISIBILITY && m.kind == NT_V8_METHOD) return visible_asked;
   if (m.op == NT_V8_CONTAINS && m.kind == NT_V8_METHOD) return tree_called<NT_V8_CONTAINS>;
@@ -3624,7 +3632,7 @@ const intptr_t *references() {
     add(replace_called), add(frame_set), add(frame_query), add(frame_delete), add(frame_list), add(frame_define);
     add(window_name_set), add(window_name_delete), add(window_name_define), add(window_name_describe);
     add(window_number_get), add(window_number_set), add(window_number_delete), add(window_number_define), add(window_number_describe);
-    add(style_got), add(classes_got), add(style_called), add(style_asked), add(computed_got), add(class_asked), add(value_got), add(tree_called<NT_V8_GET_ROOT_NODE>), add(tree_called<NT_V8_CONTAINS>), add(tree_called<NT_V8_SHADOW_ROOT>), add(tree_called<NT_V8_HEAD>), add(tree_called<NT_V8_ASSIGNED_SLOT>), add(tree_called<NT_V8_ACTIVE_ELEMENT>), add(visible_asked), add(tree_called<NT_V8_DEFAULT_VIEW>),
+    add(style_got), add(classes_got), add(style_called), add(style_asked), add(priority_asked), add(computed_got), add(class_asked), add(value_got), add(tree_called<NT_V8_GET_ROOT_NODE>), add(tree_called<NT_V8_CONTAINS>), add(tree_called<NT_V8_SHADOW_ROOT>), add(tree_called<NT_V8_HEAD>), add(tree_called<NT_V8_ASSIGNED_SLOT>), add(tree_called<NT_V8_ACTIVE_ELEMENT>), add(visible_asked), add(tree_called<NT_V8_DEFAULT_VIEW>),
         add(size_got), add(side_got), add(side_set), add(may_reach), add(foreign_list), add(foreign_frames);
     add(foreign_get<Local<v8::Name>>), add(foreign_set<Local<v8::Name>>), add(foreign_query<Local<v8::Name>>), add(foreign_describe<Local<v8::Name>>);
     add(foreign_get<uint32_t>), add(foreign_set<uint32_t>), add(foreign_query<uint32_t>), add(foreign_describe<uint32_t>);
