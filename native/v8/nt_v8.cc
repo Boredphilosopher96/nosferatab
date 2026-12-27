@@ -3949,7 +3949,11 @@ static void collection_ends(v8::Isolate *iso, v8::GCType type, v8::GCCallbackFla
   auto *rt = static_cast<nt_v8_rt *>(data);
   if (type == v8::kGCTypeMarkSweepCompact) rt->patient_until = 0;
   rt->collecting.after = used_bytes(iso);
-  if (type == v8::kGCTypeMarkSweepCompact) rt->left = heap_size(rt);
+  if (type == v8::kGCTypeMarkSweepCompact) {
+    rt->left = heap_size(rt);
+    // V8 may have been marking since before the world closed, and then that still has to go.
+    if (size_t enough = std::exchange(rt->clears, 0); rt->left < enough) rt->unlittered = rt->left;
+  }
   if (rt->collecting.before >= rt->collecting.after + kMuch) rt->dropped_much = true;
   rt->has_pool = true;
   if (rt->collections.size() >= kMaxCollections) return;
@@ -4454,11 +4458,23 @@ static bool collect_worlds(nt_v8_rt *rt, size_t most) {
   rt->litter = false;
   return true;
 }
+// The same while the next page waits for its turn. Marking takes 50 to 150 ms after a heavy page, so V8 does that on its
+// other threads and stops for the end alone. It has to keep up: once that much more has piled up, all else waits.
+static constexpr size_t kTooMuchLitter = 192 << 20, kSmallHeap = 40 << 20;
+static void clear_worlds(nt_v8_rt *rt, size_t most) {
+  size_t now = heap_size(rt), clean = rt->unlittered, enough = clean + std::max(most, std::min(clean, kMuchLitter));
+  // Below this a whole collection is over sooner than V8's threads would be.
+  if (now < kSmallHeap || now >= clean + kTooMuchLitter) { collect_worlds(rt, most); return; }
+  if (!rt->litter || rt->clears || now < enough) return;
+  rt->iso->ContextDisposedNotification(v8::ContextDependants::kSomeDependants);
+  nt_v8_start_marking(rt);
+  rt->clears = enough;
+}
 // `sure`: a script will need the next world, as far as the caller knows.
 int32_t nt_v8_prepare(nt_v8_rt *rt, int32_t sure, int32_t has_time) {
   if (rt->recorder) return 0;
   Enter e(rt);
-  if (!rt->spare.IsEmpty()) return has_time && collect_worlds(rt, litter_limit());
+  if (!rt->spare.IsEmpty()) return has_time && !rt->clears && collect_worlds(rt, litter_limit());
   for (auto &[id, g] : rt->groups)
     for (World *w : g->worlds) sure |= w->context.IsEmpty();
   if (!sure) return 0;
@@ -4718,7 +4734,7 @@ void nt_v8_world_close(nt_v8_rt *rt, uint32_t id) {
     v8::HandleScope hs(rt->iso);
     nt_ahead_forget(rt);
   }
-  collect_worlds(rt, 4 * litter_limit());
+  clear_worlds(rt, 4 * litter_limit());
 }
 
 void nt_v8_expose(nt_v8_rt *rt, uint32_t world, uint32_t iface) {

@@ -23,24 +23,6 @@
 #define HOST_MAX 80
 
 enum state { HEAD, LENGTH, UNTIL_CLOSE, CHUNK_SIZE, CHUNK, CHUNK_END, TRAILER };
-enum coding { PLAIN, GZIP, DEFLATE, UNKNOWN };
-
-/* Zlib's stream, written out so that building needs no headers. The layout is its stable ABI. */
-typedef struct {
-  const uint8_t *next_in;
-  unsigned avail_in;
-  unsigned long total_in;
-  uint8_t *next_out;
-  unsigned avail_out;
-  unsigned long total_out;
-  const char *msg;
-  void *state;
-  void *(*alloc)(void *, unsigned, unsigned);
-  void (*free)(void *, void *);
-  void *opaque;
-  int data_type;
-  unsigned long adler, reserved;
-} z_stream;
 
 struct nt_http {
   nt_conn *conn; /* NULL while the request waits for one. */
@@ -53,13 +35,10 @@ struct nt_http {
   int has_v6, has_v4;
   /* Of the answer. */
   enum state state;
-  enum coding coding;
   int version, is_close, is_chunked, has_length;
   uint64_t left, received;
   buffer line; /* The start of a line whose end hasn't come. */
   size_t head_len;
-  z_stream z;
-  int is_inflating, is_over;
   int retried;
   int64_t connect_at, connected_at, sent_at, first_at;
 };
@@ -75,29 +54,11 @@ struct nt_conn {
   size_t out_at;
 };
 
-static struct {
-  int (*init)(z_stream *, int bits, const char *version, int size);
-  int (*run)(z_stream *, int flush);
-  int (*end)(z_stream *);
-} zlib;
-
-static void load_zlib(void) {
-#ifdef __APPLE__
-  void *lib = dlopen("/usr/lib/libz.1.dylib", RTLD_NOW | RTLD_LOCAL);
-#else
-  void *lib = dlopen("libz.so.1", RTLD_NOW | RTLD_LOCAL);
-#endif
-  if (!lib) return;
-  *(void **)&zlib.run = dlsym(lib, "inflate");
-  *(void **)&zlib.end = dlsym(lib, "inflateEnd");
-  *(void **)&zlib.init = dlsym(lib, "inflateInit2_");
-}
-
 /* ---- Which requests. */
 
 static int is_curls(const char *name) {
   /* Headers that change how a request is sent or how the answer is read. */
-  static const char *const all[] = {"Host", "Accept-Encoding", "Connection", "Content-Length", "Expect", "TE", "Trailer", "Transfer-Encoding", "Upgrade"};
+  static const char *const all[] = {"Host", "Connection", "Content-Length", "Expect", "TE", "Trailer", "Transfer-Encoding", "Upgrade"};
   for (size_t i = 0; i < sizeof all / sizeof *all; i++)
     if (!strcasecmp(name, all[i])) return 1;
   return 0;
@@ -156,7 +117,6 @@ int nt_http_takes(job *j) {
 
 void nt_http_free(nt_http *h) {
   if (!h) return;
-  if (h->is_inflating) zlib.end(&h->z);
   free(h->line.data);
   free(h);
 }
@@ -247,10 +207,10 @@ static void write_request(nt_conn *c, job *j) {
   nt_push(b, j->method, strlen(j->method));
   nt_push(b, *path == '/' ? " " : " /", *path == '/' ? 1 : 2);
   nt_push(b, path, strlen(path));
-  static const char version[] = " HTTP/1.1\r\nHost: ", coding[] = "\r\nConnection: keep-alive\r\nAccept-Encoding: gzip, deflate\r\n";
+  static const char version[] = " HTTP/1.1\r\nHost: ", alive[] = "\r\nConnection: keep-alive\r\n";
   nt_push(b, version, sizeof version - 1);
   nt_push(b, h->origin, strlen(h->origin));
-  nt_push(b, coding, sizeof coding - 1);
+  nt_push(b, alive, sizeof alive - 1);
   for (const char *p = (const char *)j->headers.data, *end = p + j->headers.len; p < end;) {
     size_t n = strlen(p);
     nt_push(b, p, n);
@@ -420,42 +380,12 @@ static void hung_up(nt_conn *c, int error) {
   else fail(c, "net::ERR_INCOMPLETE_CHUNKED_ENCODING", "the server hung up before the end");
 }
 
-static int inflate_body(job *j, const uint8_t *data, size_t len) {
-  nt_http *h = j->http;
-  uint8_t out[16 << 10];
-  if (!len || h->is_over) return 1;
-  if (!h->is_inflating) {
-    static pthread_once_t once = PTHREAD_ONCE_INIT;
-    pthread_once(&once, load_zlib);
-    /* Some servers send deflate without the header that it should have. */
-    int has_header = (data[0] & 15) == 8 && (len < 2 || (data[0] << 8 | data[1]) % 31 == 0);
-    if (!zlib.init || zlib.init(&h->z, h->coding == GZIP ? 31 : has_header ? 15 : -15, "1", (int)sizeof h->z)) return 0;
-    h->is_inflating = 1;
-  }
-  h->z.next_in = data;
-  h->z.avail_in = (unsigned)len;
-  do {
-    h->z.next_out = out;
-    h->z.avail_out = sizeof out;
-    int r = zlib.run(&h->z, 0);
-    if (h->z.avail_out < sizeof out) nt_deliver(j, out, sizeof out - h->z.avail_out, UINT64_MAX);
-    if (r == 1) { /* The end. What follows doesn't count. */
-      h->is_over = 1;
-      return 1;
-    }
-    if (r == -5) return 1; /* It needs more. */
-    if (r) return 0;
-  } while (h->z.avail_in || !h->z.avail_out);
-  return 1;
-}
-
 /* Returns 0 when the request has failed. */
 static int body(nt_conn *c, const uint8_t *data, size_t len) {
   nt_http *h = c->job->http;
   h->received += len;
   if (!len) return 1;
-  if (h->coding == PLAIN) nt_deliver(c->job, data, len, h->state == LENGTH ? h->left - len : UINT64_MAX);
-  else if (!inflate_body(c->job, data, len)) {
+  if (!nt_deliver(c->job, data, len, h->state == LENGTH ? h->left - len : UINT64_MAX)) {
     fail(c, "net::ERR_CONTENT_DECODING_FAILED", "");
     return 0;
   }
@@ -494,12 +424,6 @@ static int read_header(nt_conn *c, const char *line, size_t len) {
       if (nt_same_name(line, "Connection")) {
         if (has_word(value, end, "close")) h->is_close = 1;
         if (has_word(value, end, "keep-alive") && h->version == 10) h->is_close = 0;
-      } else if (nt_same_name(line, "Content-Encoding") && end > value) {
-        int is_gzip = has_word(value, end, "gzip") || has_word(value, end, "x-gzip");
-        if (memchr(value, ',', (size_t)(end - value))) h->coding = UNKNOWN;
-        else if (is_gzip) h->coding = GZIP;
-        else if (has_word(value, end, "deflate")) h->coding = DEFLATE;
-        else if (!has_word(value, end, "identity")) h->coding = UNKNOWN;
       } else if (nt_same_name(line, "Content-Length")) {
         uint64_t n = 0;
         const char *p = value;
@@ -537,7 +461,6 @@ static int head_line(nt_conn *c, const char *line, size_t whole) {
     h->version = line[7] == '0' ? 10 : 11;
     h->is_close = h->version == 10;
     h->is_chunked = h->has_length = 0;
-    h->coding = PLAIN;
     nt_header_line(j, line, whole);
     return 1;
   }
@@ -554,17 +477,6 @@ static int head_line(nt_conn *c, const char *line, size_t whole) {
     return 1;
   }
   int is_empty = !strcmp(j->method, "HEAD") || j->status == 204 || j->status == 304;
-  if (!is_empty && h->coding == UNKNOWN) {
-    /* We didn't offer this. curl may know it, and asking twice for a page does no harm. */
-    if (!strcmp(j->method, "GET")) {
-      close_conn(c);
-      nt_http_free(h);
-      j->http = NULL;
-      j->head.len = j->reason.len = j->head_bytes = 0;
-      nt_begin_curl(j);
-    } else fail(c, "net::ERR_CONTENT_DECODING_FAILED", "a content encoding that we didn't offer");
-    return 0;
-  }
   nt_header_line(j, line, whole);
   h->state = is_empty ? LENGTH : h->is_chunked ? CHUNK_SIZE : h->has_length ? LENGTH : UNTIL_CLOSE;
   if (is_empty || h->is_chunked) h->left = 0;
