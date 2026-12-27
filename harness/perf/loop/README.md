@@ -26,6 +26,11 @@ All of it, on a quiet Mac or Linux machine, in about 8 minutes after the build:
     tools/build.sh "$PWD/out/nosferatab"
     node harness/perf/loop/measure.mjs --browser out/nosferatab --names chromium,ours,lightpanda --runs 2 --json harness/out/loop.json
 
+## Memory on macOS
+
+`who.c` reads Linux's figures. `node harness/perf/loop/memory-mac.mjs OUT ours=out/nosferatab chromium=PATH` does the
+development steps with `footprint` after each, and leaves `vmmap -summary` of the main moments in OUT.
+
 ## Whose time
 
 A regression run has one worker, so at each moment it waits for one thing. `watch.cjs` notes when Playwright's processes

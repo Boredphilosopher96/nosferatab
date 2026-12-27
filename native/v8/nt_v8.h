@@ -179,6 +179,11 @@ NT_API void nt_v8_use_reserve(void (*give_back)(void));
 // Lets go of what V8 needs of long scripts only while it reads them, if it has not for a second. `now` is in ns,
 // from any start. Call it often, but never from inside a call of a script.
 NT_API void nt_v8_park(nt_v8_rt *, uint64_t now);
+// The long texts of scripts are in the process once. Others that hold the same bytes, as the network does for the
+// cache and for drivers, can leave them here too. From any thread. Answers a name, or 0 for nothing.
+NT_API uint64_t nt_v8_text_keep(const uint8_t *bytes, size_t len);
+NT_API void nt_v8_text_read(uint64_t name, uint8_t *out, size_t cap);
+NT_API void nt_v8_text_drop(uint64_t name);
 // Gives the empty pages that V8 holds in reserve since the last collection back to the system, on another
 // thread. The next work takes new ones, about 0.2 ms for each MB, so call it when a page is idle.
 NT_API void nt_v8_empty_pool(nt_v8_rt *);
