@@ -10,7 +10,7 @@ fn layout_sheets(mut w: Work, input: Input, space: Space, height: nt.base.Lu) ->
     w.strip.has_forced = asks_for_sheets(input)
     let result = ResultId.none()
     while result.is_none() {
-        w.strip.begin(.Some(height.max(nt.base.Lu.from_px(1))))
+        w.strip.begin(.Some(Heights.even(height.max(nt.base.Lu.from_px(1)))))
         let mark = w.begin()
         let floats = w.floats.enter()
         let laid = layout_cut(mut w, input, VIEWPORT_BOX, space, Flow.fresh())
@@ -39,14 +39,17 @@ struct Push { from: nt.base.Lu, by: nt.base.Lu }
 
 /// A box as it lies on its sheets, what moved in it, and how much higher it got. Margins that a cut swallows can make it
 /// lower. `heads` is what repeated heads of tables took of it.
-struct OnSheets { result: ResultId, pushes: Vec<Push>, grown: nt.base.Lu, heads: nt.base.Lu }
+/// `far` is the last sheet that something in it reaches.
+/// `hangs` tells what can't be cut and sticks out of a column, which has no height in the strip.
+/// `poor` is what was missing where something moved on against `break-before: avoid`.
+struct OnSheets { result: ResultId, pushes: Vec<Push>, grown: nt.base.Lu, heads: nt.base.Lu, far: u32, poor: Option<nt.base.Lu>, hangs: Vec<Spill> }
 
 /// Boxes nested deeper than this are cut wherever a sheet ends.
 priv const MAX_PAGINATED: u32 = 400
 
 /// Sheets of one height, and how much of each next one the repeated head of a table takes.
 @derive(Copy)
-priv struct Sheet { height: nt.base.Lu, head: nt.base.Lu }
+priv struct Sheet { height: Heights, head: nt.base.Lu }
 
 priv fn sum_of(pushes: [Push]) -> nt.base.Lu {
     let sum = zero()
@@ -64,8 +67,8 @@ priv fn pushed_at(pushes: [Push], y: nt.base.Lu) -> nt.base.Lu {
 /// Rows of tables, lines of flex containers and rows of grids don't lie across the end of a sheet if they have room on
 /// the next one, nor do lines and pictures inside of them. These boxes were laid out in one piece, so what lies on an end
 /// moves down here, and what is around it grows. `top` is where the box is in the strip.
-fn paginate_box(mut w: Work, input: Input, r: ResultId, top: nt.base.Lu) -> OnSheets {
-    let .Some(height) = w.strip.height else { return OnSheets { result: r, pushes: [], grown: zero(), heads: zero() } }
+fn paginate_box(mut w: Work, input: Input, r: ResultId, top: nt.base.Lu) -> OnSheets needs { nt.text.Shaper } {
+    let .Some(height) = w.strip.height else { return OnSheets { result: r, pushes: [], grown: zero(), heads: zero(), far: 0, poor: .None, hangs: [] } }
     paginate(mut w, input, r, top, Sheet { height, head: zero() }, zero(), 0)
 }
 
@@ -73,10 +76,26 @@ fn paginate_box(mut w: Work, input: Input, r: ResultId, top: nt.base.Lu) -> OnSh
 fn Work.can_begin_here(w: Work, input: Input, r: ResultId, top: nt.base.Lu, end: nt.base.Lu) -> bool { begins_before(w, input, r, top, end, 0) }
 
 /// `below` is what has to stay with the end of the box.
-priv fn paginate(mut w: Work, input: Input, r: ResultId, top: nt.base.Lu, sheet: Sheet, below: nt.base.Lu, depth: u32) -> OnSheets {
+priv fn paginate(mut w: Work, input: Input, r: ResultId, top: nt.base.Lu, sheet: Sheet, below: nt.base.Lu, depth: u32) -> OnSheets needs { nt.text.Shaper } {
     let item = w.item(r)
-    let out = OnSheets { result: r, pushes: [], grown: zero(), heads: zero() }
-    if depth > MAX_PAGINATED || !can_paginate(input, item) || !w.strip.has_forced && !crosses_end(top, reach_of(w, input, item).add(below), sheet) { return out }
+    let is_paper = w.strip.is_paper
+    let reach = reach_of(w, input, item)
+    if !is_paper { reach = reach.max(w.reach_inside(input, r, 0)) }
+    let out = OnSheets { result: r, pushes: [], grown: zero(), heads: zero(), far: sheet.height.last_at(top.add(item.size.h)), poor: .None, hangs: [] }
+    let is_inner = !is_paper && item.kind == .Box && !item.box.is_none() && has_columns(input.styles, input.boxes.get(item.box))
+    if depth > MAX_PAGINATED || !can_paginate(input, item) && !is_inner || !w.strip.has_forced && !crosses_end(top, reach.add(below), sheet) { return out }
+    // What has rows is cut between them. In columns all else is laid out again where it is.
+    let from = w.strip.spills.len()
+    if !is_paper && !is_rows(input, item) && relay(mut w, input, r, top) is .Some(new) {
+        for i in from..w.strip.spills.len() { out.hangs.push(w.strip.spills[i]) }
+        w.strip.spills.truncate(std.num.min(from, w.strip.spills.len()))
+        let size = w.item(new).size.h
+        out.result = new
+        out.grown = size.sub(item.size.h)
+        if out.grown.raw != 0 { out.pushes.push(Push { from: item.size.h, by: out.grown }) }
+        out.far = if w.strip.overhang_of(new) is .Some(o) { std.num.max(o.to, o.end) } else { sheet.height.last_at(top.add(size)) }
+        return out
+    }
     let children: Vec<Placed> = [w.child(k) for k in item.first_child..item.first_child + item.child_count]
     let raised = if crosses_end(top, item.size.h, sheet) { raised_by(input, item) } else { zero() }
     if raised.raw != 0 { for c in mut children { c.at.y = c.at.y.sub(raised) } }
@@ -88,12 +107,16 @@ priv fn paginate(mut w: Work, input: Input, r: ResultId, top: nt.base.Lu, sheet:
     if sheet.head.raw == 0 && is_table_box(input, item) && order.len() > 1 {
         let first = children[order[0]]
         let part = w.item(first.result)
-        if display_of(input, part) == .Some(.TableHeaderGroup) && part.size.h.raw > 0 && part.size.h.raw <= sheet.height.raw / 4 {
+        if display_of(input, part) == .Some(.TableHeaderGroup) && part.size.h.raw > 0 && part.size.h.raw <= sheet.height.of(sheet.height.at(top)).raw / 4 {
             head = .Some(first)
             // With the space between two rows.
             inner.head = children[order[1]].at.y.sub(first.at.y).max(part.size.h)
         }
     }
+    let lanes = if is_paper { [] } else { lanes_of(w, input, item, children) }
+    let lane: u64 = 0
+    let longest = Lane { pushes: [], sum: zero(), ended: zero(), is_lines: false }
+    if lanes.len() > 1 { order = std.mem.replace(mut lanes[0], []) }
     let sum = zero()
     let i: u64 = 0
     // Padding and border below don't go to the next sheet alone, but with the last of what is above them.
@@ -107,6 +130,12 @@ priv fn paginate(mut w: Work, input: Input, r: ResultId, top: nt.base.Lu, sheet:
     // What is below the last child and isn't its margin.
     let edge = bottom_edge(input, input.style_of(item.box), zero())
     let is_lines = order.len() > 0 && w.item(children[order[0]].result).kind == .Line
+    // Blink moves the items of a line each by itself.
+    let is_items = !is_paper && has_gaps(input, item)
+    let untouched: Vec<Placed> = if is_paper { [] } else { children.clone() }
+    // The last place in this column where a break is as good as any, and the group that has to begin a new one.
+    let good: Option<Earlier> = .None
+    let sent: Option<u64> = .None
     while i < order.len() {
         let first = children[order[i]]
         let bottom = first.at.y.add(w.item(first.result).size.h)
@@ -126,8 +155,8 @@ priv fn paginate(mut w: Work, input: Input, r: ResultId, top: nt.base.Lu, sheet:
         let tail = if is_tight && end == order.len() { at_least_zero(item.size.h.sub(ended)).add(below) } else { zero() }
         // A margin that reaches the end of the sheet is cut off there, and only the padding goes on.
         let is_near = tail.raw > 0 && !(is_flow && below.raw == 0 && !is_lines && tail.raw > edge.raw && crosses_end(start, height.add(tail).sub(edge), sheet)) && !crosses_end(start, height, sheet) && crosses_end(start, height.add(tail), sheet)
-        let here = column_over(start, sheet.height)
-        let begin = multiple(sheet.height, here).add(if here > column_over(top, sheet.height) { inner.head } else { zero() })
+        let here = sheet.height.at(start)
+        let begin = sheet.height.start(here).add(if here > sheet.height.at(top) { inner.head } else { zero() })
         let by = zero()
         let heads = zero()
         let between = after
@@ -143,29 +172,65 @@ priv fn paginate(mut w: Work, input: Input, r: ResultId, top: nt.base.Lu, sheet:
             by = begin.sub(start)
             heads = inner.head
         } else if start.raw > begin.raw {
-            let next = multiple(sheet.height, here + 1)
-            let goes = i > 0 && between == .Force
+            let next = sheet.height.start(here + 1)
+            let goes = i > 0 && (between == .Force || sent == .Some(i))
+            if !is_paper && !goes && between != .Avoid { good = .Some(Earlier { i, column: here, sum, ended: above, pushes: out.pushes.len(), heads: out.heads }) }
             if goes {
                 // The page asked for it.
             } else if is_near {
                 goes = if is_lines { true } else { i > 0 && !(end == i + 1 && parts_at_end(w, input, first.result, 0)) }
-            } else if crosses_end(start, height, sheet) && height.raw <= sheet.height.sub(inner.head).raw {
-                for j in i..end { goes = goes || !begins_before(w, input, children[order[j]].result, top.add(children[order[j]].at.y).add(sum), next, depth + 1) }
+            } else if crosses_end(start, height, sheet) && (!is_paper || height.raw <= sheet.height.of(here).sub(inner.head).raw) {
+                for j in i..end { if !is_items || is_column_flex(input, item) || i > 0 && starts_line(w, input, item, children[order[j]], first) { goes = goes || !begins_before(w, input, children[order[j]].result, top.add(children[order[j]].at.y).add(sum), next, depth + 1) } }
             }
             if !goes && is_lines && order.len() - i == 2 && i >= 2 {
                 // Two lines stay together at the end.
                 let last = children[order[i + 1]]
                 goes = crosses_end(start, last.at.y.add(w.item(last.result).size.h).sub(first.at.y).add(if is_tight { item.size.h.sub(last.at.y.add(w.item(last.result).size.h)).add(below) } else { zero() }), sheet)
             }
+            if goes && !is_paper && between == .Avoid && sent != .Some(i) {
+                if good is .Some(g) && g.column == here && g.i < i && sent != .Some(g.i) {
+                    // Back to the better place.
+                    for k in g.i..end { children[order[k]] = untouched[order[k]] }
+                    i = g.i
+                    sum = g.sum
+                    ended = g.ended
+                    out.heads = g.heads
+                    out.pushes.truncate(g.pushes)
+                    sent = .Some(i)
+                    after = .Auto
+                    continue
+                }
+                if here == sheet.height.at(top) { out.poor = .Some(start.add(height).sub(next)) }
+            }
             if goes {
+                if between != .Force { w.strip.lacks(here, start.add(height).sub(next)) }
                 by = next.add(inner.head).sub(start)
                 heads = inner.head
             }
         }
-        if (is_flow || has_gaps(input, item)) && i > 0 && start.raw > begin.raw && top.add(above).add(sum).raw <= multiple(sheet.height, here).raw && here > column_over(top, sheet.height) {
+        if !is_paper && start.raw == begin.raw && i > 0 && between == .Avoid && sent != .Some(i) && good is .Some(g) && g.i < i && g.column + 1 == here && sheet.height.last_at(top.add(above).add(sum)) < here {
+            // The end of the column is a bad place, though it fits there.
+            for k in g.i..end { children[order[k]] = untouched[order[k]] }
+            i = g.i
+            sum = g.sum
+            ended = g.ended
+            out.heads = g.heads
+            out.pushes.truncate(g.pushes)
+            sent = .Some(i)
+            after = .Auto
+            continue
+        }
+        if (is_flow || is_paper && has_gaps(input, item)) && i > 0 && start.raw > begin.raw && top.add(above).add(sum).raw <= sheet.height.start(here).raw && here > sheet.height.at(top) {
             // The margin or the gap between them stays behind.
             by = begin.sub(start)
             heads = inner.head
+        }
+        if (is_items || !is_paper && is_spaced(input, item)) && i > 0 && by.raw == 0 && here > sheet.height.at(top.add(above).add(sum)) {
+            // The gap between them stays behind. UpdateOffsetAdjustmentForSuppressedRowGap in Blink.
+            let last = top.add(above).add(sum)
+            let gap = if is_items { line_gap(input, item).min(start.sub(last)) } else { start.sub(last) }
+            let next = sheet.height.start(sheet.height.last_at(last) + 1)
+            if last.add(gap).raw > next.raw { by = next.sub(last.add(gap)) }
         }
         out.heads = out.heads.add(heads)
         if by.raw != 0 {
@@ -176,13 +241,38 @@ priv fn paginate(mut w: Work, input: Input, r: ResultId, top: nt.base.Lu, sheet:
         let low = NEVER
         let low_heads = zero()
         let within: Vec<Push> = []
+        let is_hanging = !is_paper && out.hangs.len() > 0
+        let hung = out.hangs.len()
         let ends: Vec<nt.base.Lu> = []
         for j in i..end {
             let c = children[order[j]]
+            if is_items && by.raw == 0 && !is_column_flex(input, item) {
+                let at = top.add(c.at.y).add(sum)
+                let next = sheet.height.start(sheet.height.at(at) + 1)
+                if at.raw > sheet.height.start(sheet.height.at(at)).raw && crosses_end(at, w.item(c.result).size.h, sheet) && !begins_before(w, input, c.result, at, next, depth + 1) {
+                    w.strip.lacks(sheet.height.at(at), at.add(w.item(c.result).size.h).sub(next))
+                    c.at.y = c.at.y.add(next.sub(at))
+                    is_new = true
+                }
+            }
             let done = paginate(mut w, input, c.result, top.add(c.at.y).add(sum), inner, if is_near && by.raw == 0 { tail } else { zero() }, depth + 1)
+            if w.strip.again { return out }
+            out.far = std.num.max(out.far, done.far)
+            if i == 0 && out.poor.is_none() { out.poor = done.poor }
             is_new = is_new || done.result != c.result
             children[order[j]] = Placed { result: done.result, at: nt.base.Point { x: c.at.x, y: c.at.y.add(sum) }, ..c }
             let reached = c.at.y.add(w.item(done.result).size.h)
+            for h in done.hangs { out.hangs.push(h) }
+            if !is_paper && w.item(done.result).kind == .Box && done.result == c.result && !can_be_cut(input, w.item(c.result)) {
+                // It hangs out of its column, and what follows starts in the next one.
+                let at = top.add(c.at.y).add(sum)
+                let limit = sheet.height.start(sheet.height.at(at) + 1)
+                if at.add(w.item(c.result).size.h).raw > limit.raw && limit.raw < FAR.raw {
+                    out.hangs.push(Spill { column: sheet.height.at(at), bottom: at.add(w.item(c.result).size.h) })
+                    reached = limit.sub(top).sub(sum)
+                    is_hanging = true
+                }
+            }
             ends.push(reached)
             if is_row && reached.raw > low.raw && c.at.y.add(w.item(c.result).size.h).raw > bottom.raw { continue }
             if reached.raw > low.raw {
@@ -191,7 +281,8 @@ priv fn paginate(mut w: Work, input: Input, r: ResultId, top: nt.base.Lu, sheet:
                 within = if sum_of(done.pushes) == done.grown { [Push { from: p.from.add(c.at.y), by: p.by } for p in done.pushes] } else { [Push { from: bottom, by: done.grown }] }
             }
         }
-        if !is_flow { low = low.max(bottom) }
+        is_hanging = out.hangs.len() > hung
+        if !is_flow && !is_hanging { low = low.max(bottom) }
         // Cells and stretched items are as high as their row.
         for j in i..end {
             let c = children[order[j]]
@@ -204,10 +295,28 @@ priv fn paginate(mut w: Work, input: Input, r: ResultId, top: nt.base.Lu, sheet:
             sum = sum.add(grown)
         }
         i = end
+        if i < order.len() || lanes.len() < 2 { continue }
+        // Lines of a flex container that stand beside each other, each with breaks of its own.
+        if lane == 0 || ended.add(sum).raw > longest.ended.add(longest.sum).raw { longest = Lane { pushes: std.mem.replace(mut out.pushes, []), sum, ended, is_lines } }
+        lane += 1
+        if lane == lanes.len() { break }
+        order = std.mem.replace(mut lanes[lane], [])
+        out.pushes.clear()
+        sum = zero()
+        ended = zero()
+        after = .Auto
+        good = .None
+        sent = .None
+        i = 0
+    }
+    if lanes.len() > 1 {
+        sum = longest.sum
+        ended = longest.ended
+        out.pushes = move longest.pushes
     }
     if inner.head.raw > 0 && head.is_none() && crosses_end(top.add(ended).add(sum), item.size.h.sub(ended), sheet) {
         // What is left has nothing in it, so it can go on below the head.
-        let next = multiple(sheet.height, column_over(top.add(ended).add(sum), sheet.height) + 1)
+        let next = sheet.height.start(sheet.height.at(top.add(ended).add(sum)) + 1)
         out.pushes.push(Push { from: next.sub(top).sub(sum), by: inner.head })
         sum = sum.add(inner.head)
         out.heads = out.heads.add(inner.head)
@@ -215,7 +324,7 @@ priv fn paginate(mut w: Work, input: Input, r: ResultId, top: nt.base.Lu, sheet:
     let rest = top.add(ended).add(sum)
     if is_flow && is_tight && !is_lines && below.raw == 0 && ended.raw > 0 && item.size.h.sub(ended).raw > edge.raw && crosses_end(rest, item.size.h.sub(ended).sub(edge), sheet) {
         // The last margin is cut off where the sheet ends.
-        let by = multiple(sheet.height, column_over(rest, sheet.height) + 1).add(edge).sub(rest).sub(item.size.h.sub(ended))
+        let by = sheet.height.start(sheet.height.at(rest) + 1).add(edge).sub(rest).sub(item.size.h.sub(ended))
         out.pushes.push(Push { from: item.size.h, by })
         sum = sum.add(by)
     }
@@ -226,12 +335,13 @@ priv fn paginate(mut w: Work, input: Input, r: ResultId, top: nt.base.Lu, sheet:
     // A box that is higher than what is in it takes from there first.
     let spare = item.size.h.sub(item.natural_height)
     out.grown = if spare.raw > 0 { sum.sub(spare).max(out.heads) } else { sum }
+    if !is_paper && keeps_height(input, item) { out.grown = zero() }
     item.size.h = item.size.h.add(out.grown)
     item.natural_height = item.natural_height.add(sum)
     if head is .Some(h) {
-        let k = column_over(top.add(h.at.y), sheet.height) + 1
-        while multiple(sheet.height, k).raw < top.add(item.size.h).raw && k < MAX_CUTS {
-            children.push(Placed { at: nt.base.Point { x: h.at.x, y: multiple(sheet.height, k).sub(top) }, ..h })
+        let k = sheet.height.at(top.add(h.at.y)) + 1
+        while sheet.height.start(k).raw < top.add(item.size.h).raw && k < MAX_CUTS {
+            children.push(Placed { at: nt.base.Point { x: h.at.x, y: sheet.height.start(k).sub(top) }, ..h })
             k += 1
         }
     }
@@ -239,11 +349,24 @@ priv fn paginate(mut w: Work, input: Input, r: ResultId, top: nt.base.Lu, sheet:
     let mark = w.begin()
     for c in children { w.open.push(c) }
     out.result = w.finish(mark, item)
+    let to = sheet.height.last_at(top.add(item.size.h))
+    out.far = std.num.max(out.far, to)
+    // Where something hangs out of a column, so do the boxes around it.
+    out.hangs.sort_by(|a, b| a.column.cmp(b.column))
+    for i in 0..out.hangs.len() {
+        let h = out.hangs[i]
+        if i + 1 < out.hangs.len() && out.hangs[i + 1].column == h.column { continue }
+        let bottom = h.bottom
+        for x in out.hangs { if x.column == h.column { bottom = bottom.max(x.bottom) } }
+        let end = sheet.height.start(h.column + 1)
+        if top.add(item.size.h).raw >= end.raw && bottom.raw > end.raw { w.strip.gaps.push(Gap { result: out.result, column: h.column, height: end.sub(bottom) }) }
+    }
+    if !is_paper && out.far > to { w.strip.reaches.push(Overhang { result: out.result, to, end: out.far }) }
     out
 }
 
 priv fn crosses_end(top: nt.base.Lu, height: nt.base.Lu, sheet: Sheet) -> bool {
-    height.raw > 0 && last_column(top.add(height), sheet.height) > column_over(top, sheet.height)
+    height.raw > 0 && sheet.height.last_at(top.add(height)) > sheet.height.at(top)
 }
 
 priv fn display_of(input: Input, item: Item) -> Option<nt.style.Display> {
@@ -281,7 +404,7 @@ priv fn raised_by(input: Input, item: Item) -> nt.base.Lu {
 priv fn can_paginate(input: Input, item: Item) -> bool {
     if item.kind != .Box || item.box.is_none() { return false }
     let row = input.boxes.get(item.box)
-    row.kind == .Block && row.widget == .None && !row.has(TURNED) && !has_columns(input.styles, row)
+    !is_never_cut(input, row) && !has_columns(input.styles, row)
 }
 
 priv fn moves_on(w: Work, input: Input, c: Placed) -> bool {
@@ -332,6 +455,18 @@ priv fn begins_before(w: Work, input: Input, r: ResultId, top: nt.base.Lu, end: 
     true
 }
 
+/// The height of the tallest thing in the box that can't be cut.
+fn Work.tallest_piece(w: Work, input: Input, r: ResultId, depth: u32) -> nt.base.Lu {
+    let item = w.item(r)
+    if depth > MAX_PAGINATED || !can_paginate(input, item) || avoids_inside(input, input.style_of(item.box)) { return item.size.h }
+    let most = zero()
+    for k in item.first_child..item.first_child + item.child_count {
+        let c = w.child(k)
+        if moves_on(w, input, c) { most = most.max(w.tallest_piece(input, c.result, depth + 1)) }
+    }
+    most
+}
+
 /// Whether a box ends in four lines or more, which can part from each other in pairs.
 priv fn parts_at_end(w: Work, input: Input, r: ResultId, depth: u32) -> bool {
     let item = w.item(r)
@@ -353,7 +488,150 @@ priv fn Work.copy_grown(mut w: Work, r: ResultId, by: nt.base.Lu) -> ResultId {
     let mark = w.begin()
     for k in item.first_child..item.first_child + item.child_count { w.open.push(w.child(k)) }
     item.size.h = item.size.h.add(by)
-    w.finish(mark, item)
+    let result = w.finish(mark, item)
+    if w.strip.overhang_of(r) is .Some(o) {
+        let to = o.to
+        if w.strip.height is .Some(h) { to += column_over(nt.base.Lu { raw: by.raw - 1 }, h.of(o.to)) }
+        w.strip.reaches.push(Overhang { result, to, end: std.num.max(o.end, to) })
+    }
+    if w.strip.home_of(r) is .Some(column) { w.strip.homes.push(Home { result, column }) }
+    let from = w.strip.gaps.len()
+    while from > 0 && w.strip.gaps[from - 1].result.raw >= r.raw { from -= 1 }
+    for i in from..w.strip.gaps.len() { if w.strip.gaps[i].result == r { w.strip.gaps.push(Gap { result, ..w.strip.gaps[i] }) } }
+    result
+}
+
+/// A group before which a break is fine, and all as it was before that group.
+@derive(Copy)
+priv struct Earlier { i: u64, column: u32, sum: nt.base.Lu, ended: nt.base.Lu, pushes: u64, heads: nt.base.Lu }
+
+priv fn is_column_flex(input: Input, item: Item) -> bool {
+    display_of(input, item) is .Some(.Flex | .InlineFlex) && input.styles.flex_of(input.style_of(item.box)).direction is .Column | .ColumnReverse
+}
+
+/// Whether this item is at the very start of its line, so that a break before it is one before the line.
+priv fn starts_line(w: Work, input: Input, item: Item, c: Placed, first: Placed) -> bool {
+    let id = w.item(c.result).box
+    c.at.y.raw <= first.at.y.raw && (id.is_none() || margins_of(input, input.style_of(id), item.size.w).top.raw <= 0)
+}
+
+/// Rows of tables, which have space between them that isn't kept at the end of a column.
+priv fn is_spaced(input: Input, item: Item) -> bool { display_of(input, item) is .Some(.Table | .InlineTable | .TableRowGroup | .TableHeaderGroup | .TableFooterGroup) }
+
+priv fn can_be_cut(input: Input, item: Item) -> bool { item.kind == .Box && !item.box.is_none() && !is_never_cut(input, input.boxes.get(item.box)) }
+
+/// The gap between two rows, or between two items that lie below each other.
+priv fn line_gap(input: Input, item: Item) -> nt.base.Lu { at_least_zero(input.styles.resolve(input.styles.flex_of(input.style_of(item.box)).row_gap, item.size.h) ?? zero()) }
+
+/// How far down things reach in a box, from its top, where they can be cut.
+fn Work.reach_inside(w: Work, input: Input, r: ResultId, depth: u32) -> nt.base.Lu {
+    let item = w.item(r)
+    if depth > MAX_PAGINATED || !can_paginate(input, item) || clips(input.styles.box_of(input.style_of(item.box))) { return item.size.h }
+    let out = item.size.h.max(item.natural_height)
+    if !is_rows(input, item) { return out }
+    for k in item.first_child..item.first_child + item.child_count {
+        let c = w.child(k)
+        if moves_on(w, input, c) { out = out.max(c.at.y.add(w.reach_inside(input, c.result, depth + 1))) }
+    }
+    out
+}
+
+/// What moved in one of several lines beside each other.
+priv struct Lane { pushes: Vec<Push>, sum: nt.base.Lu, ended: nt.base.Lu, is_lines: bool }
+
+/// The items of each line of a flex container whose lines are columns, or nothing if it has none.
+priv fn lanes_of(w: Work, input: Input, item: Item, children: Vec<Placed>) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    if !(display_of(input, item) is .Some(.Flex | .InlineFlex)) { return out }
+    let s = input.styles.flex_of(input.style_of(item.box))
+    if !(s.direction is .Column | .ColumnReverse) || s.wrap == .NoWrap { return out }
+    let last: Option<(nt.base.Lu, nt.base.Lu)> = .None
+    for k in 0..children.len() {
+        if !moves_on(w, input, children[k]) { continue }
+        let top = children[k].at.y
+        let bottom = top.add(w.item(children[k].result).size.h)
+        let goes_on = match last {
+            .None => false
+            .Some((a, b)) => if s.direction == .Column { top.raw >= b.raw } else { bottom.raw <= a.raw }
+        }
+        if goes_on { let n = out.len() - 1
+            out[n].push(k)
+        } else { out.push([k]) }
+        last = .Some((top, bottom))
+    }
+    if s.direction == .ColumnReverse { for line in mut out { line.reverse() } }
+    out
+}
+
+/// Whether what is cut in a box makes it no higher, because its height is given.
+priv fn keeps_height(input: Input, item: Item) -> bool {
+    display_of(input, item) is .Some(.Flex | .InlineFlex | .Grid | .InlineGrid) && !grows_when_cut(input, input.boxes.get(item.box))
+}
+
+/// MinBlockSizeShouldEncompassIntrinsicSize in Blink's flex_layout_algorithm.cc, grid_layout_utils.cc and
+/// table_row_layout_algorithm.cc.
+priv fn grows_when_cut(input: Input, row: BoxNode) -> bool {
+    let s = input.styles.box_of(row.style)
+    if s.display == .TableCell { return !row.has(PERCENT_INSIDE) }
+    let is_open = is_auto(s.height) || is_keyword(s.height)
+    if row.parent.is_none() { return is_open }
+    let up = input.boxes.get(row.parent)
+    let around = input.styles.box_of(up.style)
+    if !(around.display is .Flex | .InlineFlex | .Grid | .InlineGrid) { return is_open }
+    if row.has(PERCENT_INSIDE) { return false }
+    let f = input.styles.flex_of(up.style)
+    let own = input.styles.flex_of(row.style)
+    if !(around.display is .Grid | .InlineGrid) && own.basis is .None | .MinContent | .MaxContent | .FitContent && f.direction is .Column | .ColumnReverse && (own.shrink == 0.0 || is_auto(around.height)) { return true }
+    if !is_open { return false }
+    if around.display is .Grid | .InlineGrid { return true }
+    if f.direction is .Column | .ColumnReverse { return own.shrink == 0.0 || is_auto(around.height) || is_auto(s.min_height) && s.overflow_y == .Visible }
+    let align = if own.align_self == .Auto { f.align_items } else { own.align_self }
+    !(f.wrap == .NoWrap && align is .Stretch | .Normal && !is_auto(around.height))
+}
+
+/// Lays a box out again where it is in the strip, so that it is cut there. `None` if its space isn't known.
+priv fn relay(mut w: Work, input: Input, r: ResultId, top: nt.base.Lu) -> Option<ResultId> needs { nt.text.Shaper } {
+    let box = w.item(r).box
+    let row = input.boxes.get(box)
+    let at = w.first_answer(box)
+    let found: Option<Space> = .None
+    while at != 0 && found.is_none() {
+        let (space, result, next) = w.answer(at)
+        if result == r { found = .Some(space) }
+        at = next
+    }
+    let .Some(space) = found else { return .None }
+    // At the very end of a column it belongs to the next one.
+    let fresh = w.strip.fresh
+    w.strip.fresh = top
+    let column = w.strip.column_at(top)
+    let outer = w.strip.cut_at(column)
+    let (candidate, deepest, farthest, grows) = (w.strip.candidate, w.strip.deepest, w.strip.farthest, w.strip.grows)
+    w.strip.set_cut(column, NO_END)
+    w.strip.candidate = .None
+    w.strip.deepest = NEVER
+    w.strip.farthest = column
+    w.strip.grows = if grows_when_cut(input, row) { box } else { BoxId.none() }
+    let lines = std.mem.replace(mut w.strip.lines, LineRun.new())
+    let result = layout_at(mut w, input, box, space, top)
+    w.strip.lines = move lines
+    if w.strip.again { return .Some(r) }
+    w.strip.note_home(result, top, column)
+    w.strip.set_cut(column, outer.join(w.strip.cut_at(column)))
+    w.strip.candidate = candidate
+    w.strip.deepest = deepest.max(w.strip.deepest)
+    w.strip.farthest = std.num.max(farthest, w.strip.farthest)
+    w.strip.grows = grows
+    w.strip.fresh = fresh
+    .Some(result)
+}
+
+/// Whether any box asks for a new column or page. Looked up once for each layout.
+fn Work.has_forced(mut w: Work, input: Input) -> bool {
+    if w.forced is .Some(known) { return known }
+    let found = asks_for_sheets(input)
+    w.forced = .Some(found)
+    found
 }
 
 /// What draws the lines of collapsed borders and the backgrounds of columns, for a table with rows that moved.
