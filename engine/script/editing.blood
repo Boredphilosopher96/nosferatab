@@ -1,8 +1,7 @@
 /// Editable regions: `contenteditable`. The selection of the document says where, and `nt.page` reads
 /// the region as text with [[nt.page.Page.visible_text]], so that keys move and delete there as they do
-/// in a text area. After Blink's core/editing/commands: typing_command.cc,
-/// delete_selection_command.cc, insert_paragraph_separator_command.cc and insert_text_command.cc. What
-/// Chromium makes of 90 small pages was recorded, and the tests hold most of that.
+/// in a text area. `nt.edit` does the edits. What Chromium makes of 90 small pages was recorded, and the
+/// tests hold most of that.
 namespace nt.script
 
 /// The ends of the selection.
@@ -36,7 +35,9 @@ priv fn picked_region(p: nt.page.Page, h: Host) -> nt.base.NodeId {
 
 /// A region that gets focus without a pointer has its caret at the start, unless the selection is in it.
 priv fn enter_region(mut p: nt.page.Page, h: Host, host: nt.base.NodeId) needs { nt.text.Shaper } {
-    if !p.is_editing_host(host) || picked_region(p, h) == host { return }
+    let picked = picked_region(p, h)
+    // With the whole page editable, the body has the focus and the root is the region.
+    if !p.is_editing_host(host) || picked == host || !picked.is_none() && picked == p.host_around(host) { return }
     p.bring_to(.Paint)
     let to = p.text_point(p.visible_text(host), 0, .Before)
     choose(mut p, h, to, to)
@@ -126,6 +127,15 @@ priv fn move_or_ask(h: Host, root: nt.base.NodeId, way: Way, reach: Reach, exten
             }
         } else { target = step_from(r.v.text, at.to_u64(), way, reach).to_u32() }
         let to_point = p.text_point(r.v, target, if way == .Back && reach == .Word && !is_line_end(r.v.text, target) { .After } else { .Before })
+        // Where a line wraps between two texts, its start is in the second.
+        if !ends_after && is_text(p, to_point.node) {
+            let next = p.text_point(r.v, target, .After)
+            if next.node != to_point.node && is_text(p, next.node) {
+                let lines = p.text_lines(r.v)
+                let l = lines.line_at(target, false)
+                if l > 0 && lines.wraps_at(l - 1, target) { to_point = next }
+            }
+        }
         let old = picked_ends(p, h) ?? Ends { anchor: to_point, focus: to_point }
         if asks { return old.anchor == old.focus && old.anchor != to_point }
         p.input.column_x = x
@@ -188,10 +198,25 @@ priv fn modify_selection(h: Host, how: view str, direction: view str, unit: view
     move_in_region(h, r, if sees { seen_way(h, r, way) } else { way }, reach, extend)
 }
 
+/// What is selected as a whole from within a shadow tree while the document is in design mode: the outermost region
+/// in it, else all of it. HighestEditableRoot.
+priv fn shadow_part(p: nt.page.Page, h: Host) -> Option<nt.base.NodeId> {
+    if !p.is_design { return .None }
+    let at = picked_ends(p, h)?.anchor.node
+    let top = p.doc.tree_root(at)
+    if top == nt.dom.ROOT { return .None }
+    let part = top
+    while at != top {
+        if p.is_editing_host(at) { part = at }
+        at = p.doc.node(at).parent
+    }
+    .Some(part)
+}
+
 /// Selects everything in the region, or on the page.
 priv fn select_all_in(mut p: nt.page.Page, h: Host, root: nt.base.NodeId) needs { nt.text.Shaper } {
     p.bring_to(.Paint)
-    let v = p.visible_text(root)
+    let v = p.visible_text(shadow_part(p, h) ?? root)
     let from = p.text_point(v, 0, .Before)
     let to = p.text_point(v, v.text.len().to_u32(), .Before)
     p.input.undo.end_run()
@@ -200,407 +225,11 @@ priv fn select_all_in(mut p: nt.page.Page, h: Host, root: nt.base.NodeId) needs 
 
 // Editing
 
-/// A change in the making.
-priv struct Work { host: nt.base.NodeId, steps: Vec<nt.page.Step>, wraps: Vec<nt.base.NodeRef> }
-
-priv fn element_named(mut p: nt.page.Page, name: nt.base.Atom) -> nt.base.NodeId { p.doc.create_element(name, .Html) ?? NONE }
-
-priv fn put_inside(mut p: nt.page.Page, parent: nt.base.NodeId, child: nt.base.NodeId) -> bool { try { p.doc.append(parent, child)?; true } catch { nt.dom.Error.Hierarchy | nt.dom.Error.NotFound | nt.dom.Error.TooLarge => false } }
-
 priv const NONE: nt.base.NodeId = nt.base.NodeId.none()
 
 priv fn is_text(p: nt.page.Page, n: nt.base.NodeId) -> bool { p.doc.kind(n) == .Text }
-
-/// The byte of a place in a text node.
-priv fn byte_of(p: nt.page.Page, at: nt.dom.Point) -> u32 { utf16_at(p.doc.text(at.node), at.offset.to_u64()).to_u32() }
-
 priv fn end_point(p: nt.page.Page, n: nt.base.NodeId) -> nt.dom.Point { nt.dom.Point { node: n, offset: p.length_of(n) } }
-
 priv fn before_node(p: nt.page.Page, n: nt.base.NodeId) -> nt.dom.Point { nt.dom.Point { node: p.doc.node(n).parent, offset: p.doc.child_index(n) } }
-
-/// The ancestor of `n`, or itself, that is a child of `top`.
-priv fn child_towards(p: nt.page.Page, n: nt.base.NodeId, top: nt.base.NodeId) -> nt.base.NodeId {
-    let at = n
-    while !at.is_none() && p.doc.node(at).parent != top { at = p.doc.node(at).parent }
-    at
-}
-
-/// The first node that starts at or behind a place, below `top`.
-priv fn node_from(p: nt.page.Page, at: nt.dom.Point, top: nt.base.NodeId) -> nt.base.NodeId {
-    if is_text(p, at.node) { return p.doc.next_after(at.node, top) }
-    let child = p.doc.child_at(at.node, at.offset)
-    if child.is_none() { p.doc.next_after(at.node, top) } else { child }
-}
-
-/// Whether a node shows nothing in its line.
-priv fn is_blank_node(p: nt.page.Page, n: nt.base.NodeId) -> bool {
-    p.visible_text(n).parts.is_empty() && !(p.doc.kind(n) == .Element && p.doc.node(n).first.is_none() && p.is_thing(n))
-}
-
-/// Deletes from one place to another and joins the paragraphs that then meet. Answers where that is.
-priv fn delete_between(mut p: nt.page.Page, mut w: Work, start: nt.dom.Point, end: nt.dom.Point) -> nt.dom.Point needs { nt.text.Shaper } {
-    if start == end { return start }
-    let host = w.host
-    let first_block = p.block_around(start.node, host)
-    let last_block = p.block_around(end.node, host)
-    w.wraps = wraps_of(p, w, start)
-    if start.node == end.node && is_text(p, start.node) {
-        p.splice(mut w.steps, start.node, byte_of(p, start), byte_of(p, end), "")
-        return tidy(mut p, mut w, start)
-    }
-    let at = node_from(p, start, host)
-    let stop = if is_text(p, end.node) { end.node } else { node_from(p, end, host) }
-    // What comes along from the last paragraph, before the tree changes.
-    let moved: Vec<nt.base.NodeId> = []
-    if first_block != last_block {
-        let child = if end.node == last_block { p.doc.child_at(end.node, end.offset) } else { child_towards(p, end.node, last_block) }
-        while !child.is_none() && !p.is_block(child) {
-            moved.push(child)
-            if p.is_html(child, nt.base.names.BR) { break }
-            child = p.doc.node(child).next
-        }
-    }
-    if is_text(p, end.node) { p.splice(mut w.steps, end.node, 0, byte_of(p, end), "") }
-    if is_text(p, start.node) { p.splice(mut w.steps, start.node, byte_of(p, start), p.doc.text(start.node).len().to_u32(), "") }
-    while !at.is_none() && at != stop {
-        if p.doc.is_within(end.node, at) || !stop.is_none() && p.doc.is_within(stop, at) {
-            at = p.doc.next_in(at, host)
-            continue
-        }
-        let next = p.doc.next_after(at, host)
-        p.take(mut w.steps, at)
-        at = next
-    }
-    if first_block != last_block && !p.doc.node(last_block).parent.is_none() {
-        let before = if start.node == first_block { p.doc.child_at(first_block, start.offset) } else { p.doc.node(child_towards(p, start.node, first_block)).next }
-        for n in moved {
-            // The `br` that kept the last paragraph open isn't needed, and one at its end neither.
-            let fills = p.is_html(n, nt.base.names.BR)
-            if fills || p.doc.node(n).parent.is_none() { p.take(mut w.steps, n) } else { p.shift(mut w.steps, n, first_block, before) }
-        }
-        drop_empty(mut p, mut w, last_block, first_block)
-    } else if is_text(p, end.node) && p.doc.text(end.node).is_empty() { drop_empty(mut p, mut w, end.node, start.node) }
-    tidy(mut p, mut w, start)
-}
-
-/// Removes a node with nothing in it, and what then has nothing around it, short of what holds `keep`.
-priv fn drop_empty(mut p: nt.page.Page, mut w: Work, node: nt.base.NodeId, keep: nt.base.NodeId) {
-    let at = node
-    while at != w.host && !at.is_none() && !p.doc.is_within(keep, at) && (p.doc.node(at).first.is_none() && (!is_text(p, at) || p.doc.text(at).is_empty()) || !is_text(p, at) && is_blank_node(p, at)) {
-        let up = p.doc.node(at).parent
-        p.take(mut w.steps, at)
-        at = up
-    }
-}
-
-/// The inline elements around a place that would go away with their text. Typing brings them back.
-priv fn wraps_of(p: nt.page.Page, w: Work, at: nt.dom.Point) -> Vec<nt.base.NodeRef> {
-    let out: Vec<nt.base.NodeRef> = []
-    let n = if is_text(p, at.node) { p.doc.node(at.node).parent } else { at.node }
-    while n != w.host && !n.is_none() && !p.is_block(n) {
-        out.push(p.doc.handle(n))
-        n = p.doc.node(n).parent
-    }
-    out
-}
-
-/// After a deletion: removes what is empty, keeps an empty paragraph open, and keeps spaces from
-/// vanishing. Answers where the caret then is.
-priv fn tidy(mut p: nt.page.Page, mut w: Work, at: nt.dom.Point) -> nt.dom.Point needs { nt.text.Shaper } {
-    p.bring_to(.Layout)
-    let to = at
-    let block = p.block_around(at.node, w.host)
-    let gone = false
-    while to.node != block && to.node != w.host && (if is_text(p, to.node) { p.doc.text(to.node).is_empty() } else { is_blank_node(p, to.node) && !p.is_thing(to.node) }) {
-        let up = before_node(p, to.node)
-        p.take(mut w.steps, to.node)
-        to = up
-        gone = true
-    }
-    // Only elements that went away have to come back.
-    if gone { w.wraps.retain({ r => p.doc.resolve(r) is .Some(n) && !p.doc.is_within(n, w.host) }) } else { w.wraps.clear() }
-    if p.visible_text(block).parts.is_empty() {
-        let br = element_named(mut p, nt.base.names.BR)
-        if !br.is_none() { p.put(mut w.steps, block, br, p.doc.node(block).first) }
-        return nt.dom.Point { node: block, offset: 0 }
-    }
-    to = into_text(p, to)
-    guard_spaces(mut p, mut w, to, to)
-    to
-}
-
-/// The end of the text before a place between nodes, if it is text.
-priv fn into_text(p: nt.page.Page, at: nt.dom.Point) -> nt.dom.Point {
-    if is_text(p, at.node) { return at }
-    if at.offset == 0 {
-        let first = p.doc.node(at.node).first
-        return if is_text(p, first) { nt.dom.Point { node: first, offset: 0 } } else { at }
-    }
-    let before = p.doc.child_at(at.node, at.offset - 1)
-    if is_text(p, before) { end_point(p, before) } else { at }
-}
-
-/// Rewrites the spaces around a stretch of one text node, so that each shows: where CSS would drop one it
-/// becomes a no-break space. Blink's CompositeEditCommand::RebalanceWhitespace.
-priv fn guard_spaces(mut p: nt.page.Page, mut w: Work, from: nt.dom.Point, to: nt.dom.Point) needs { nt.text.Shaper } {
-    let n = from.node
-    p.bring_to(.Layout)
-    if !is_text(p, n) || to.node != n || p.spaces_in(n) == .Keep { return }
-    let text = p.doc.text(n).clone()
-    let start = byte_of(p, from).to_u64()
-    let end = byte_of(p, to).to_u64()
-    while start > 0 && space_before(text, start) > 0 { start -= space_before(text, start) }
-    while end < text.len() && space_at(text, end) > 0 { end += space_at(text, end) }
-    if start == end { return }
-    let opens = start == 0 && p.starts_line(n, w.host)
-    let closes = end == text.len() && p.ends_line_at(n, w.host)
-    let new = ""
-    let i = start
-    let was_space = false
-    while i < end {
-        let len = space_at(text, i)
-        if len == 0 {
-            let next = i + 1
-            while next < end && !text.is_char_boundary(next) { next += 1 }
-            new.push(text[i..next])
-            i = next
-            was_space = false
-            continue
-        }
-        let first = i == start || space_before(text, i) == 0
-        let more = i + len < end && space_at(text, i + len) > 0
-        let hard = was_space || first && more || i == start && opens || i + len == end && closes
-        new.push(if hard { "\u{a0}" } else { " " })
-        was_space = !hard
-        i += len
-    }
-    p.splice(mut w.steps, n, start.to_u32(), end.to_u32(), new)
-}
-
-/// The length of the space or no-break space at a byte, or 0.
-priv fn space_at(text: view str, i: u64) -> u64 {
-    let b = text.byte(i)
-    if b == ' ' || b == '\t' || b == '\n' { 1 } else if b == 0xc2 && i + 1 < text.len() && text.byte(i + 1) == 0xa0 { 2 } else { 0 }
-}
-
-priv fn space_before(text: view str, i: u64) -> u64 {
-    if i > 0 && space_at(text, i - 1) == 1 { 1 } else if i > 1 && space_at(text, i - 2) == 2 { 2 } else { 0 }
-}
-
-/// Puts text without line breaks at a place. Answers where it ends.
-priv fn place_text(mut p: nt.page.Page, mut w: Work, given: nt.dom.Point, text: view str) -> nt.dom.Point needs { nt.text.Shaper } {
-    if text.is_empty() { return given }
-    let at = into_text(p, given)
-    let wraps = std.mem.take(mut w.wraps)
-    if !is_text(p, at.node) || !wraps.is_empty() {
-        let child = NONE
-        let parent = at.node
-        if is_text(p, at.node) {
-            parent = p.doc.node(at.node).parent
-            child = part_text(mut p, mut w, at)
-        } else { child = p.doc.child_at(at.node, at.offset) }
-        if wraps.is_empty() && is_text(p, child) { at = nt.dom.Point { node: child, offset: 0 } }
-        else {
-            let made = new_text(mut p, "")
-    if made.is_none() { return given }
-            let inner = made
-            for r in wraps {
-                if p.doc.resolve(r) is .Some(old) {
-                    let copy = clone_tree(mut p, old, false)
-                    if !copy.is_none() && put_inside(mut p, copy, inner) { inner = copy }
-                }
-            }
-            p.put(mut w.steps, parent, inner, child)
-            p.bring_to(.Layout)
-            // The `br` that kept the line open.
-            if p.is_html(child, nt.base.names.BR) && p.ends_line_at(child, w.host) && p.starts_line(inner, w.host) { p.take(mut w.steps, child) }
-            at = nt.dom.Point { node: made, offset: 0 }
-        }
-    }
-    let byte = byte_of(p, at)
-    p.splice(mut w.steps, at.node, byte, byte, text)
-    let end = nt.dom.Point { node: at.node, offset: at.offset + utf16_len(text).to_u32() }
-    guard_spaces(mut p, mut w, at, end)
-    end
-}
-
-/// Splits a text node, or answers what is behind it at its end and the node itself at its start.
-priv fn part_text(mut p: nt.page.Page, mut w: Work, at: nt.dom.Point) -> nt.base.NodeId {
-    let byte = byte_of(p, at)
-    let len = p.doc.text(at.node).len().to_u32()
-    let node = p.doc.node(at.node)
-    if byte == 0 { return at.node }
-    if byte == len { return node.next }
-    let rest = p.doc.text(at.node)[byte.to_u64()..].clone()
-    let made = new_text(mut p, move rest)
-    if made.is_none() { return node.next }
-    p.splice(mut w.steps, at.node, byte, len, "")
-    p.put(mut w.steps, node.parent, made, node.next)
-    made
-}
-
-/// `Shift+Enter`.
-priv fn put_break(mut p: nt.page.Page, mut w: Work, given: nt.dom.Point) -> nt.dom.Point needs { nt.text.Shaper } {
-    let at = into_text(p, given)
-    let parent = if is_text(p, at.node) { p.doc.node(at.node).parent } else { at.node }
-    let next = if is_text(p, at.node) { part_text(mut p, mut w, at) } else { p.doc.child_at(at.node, at.offset) }
-    let keeps = p.spaces_in(parent) != .Collapse
-    let made = NONE
-    if keeps { made = new_text(mut p, "\n") } else { made = element_named(mut p, nt.base.names.BR) }
-    if made.is_none() { return given }
-    p.put(mut w.steps, parent, made, next)
-    p.bring_to(.Layout)
-    if p.ends_line_at(made, w.host) {
-        // Without another one the new line doesn't show.
-        let more = if keeps { new_text(mut p, "\n") } else { element_named(mut p, nt.base.names.BR) }
-        p.put(mut w.steps, parent, more, p.doc.node(made).next)
-        return if keeps { nt.dom.Point { node: more, offset: 0 } } else { before_node(p, more) }
-    }
-    let after = p.doc.node(made).next
-    if is_text(p, after) { nt.dom.Point { node: after, offset: 0 } } else { nt.dom.Point { node: parent, offset: p.doc.child_index(made) + 1 } }
-}
-
-/// Splits what is around a place up to `block`, and answers the node of the second half that is a child
-/// of `block`, or none if nothing is there. With `always` the inline elements go on in the second half
-/// even without a text.
-priv fn split_up(mut p: nt.page.Page, mut w: Work, given: nt.dom.Point, block: nt.base.NodeId, always: bool) -> nt.base.NodeId {
-    let up = if is_text(p, given.node) { p.doc.node(given.node).parent } else { given.node }
-    let right = if is_text(p, given.node) { part_text(mut p, mut w, given) } else { p.doc.child_at(given.node, given.offset) }
-    while up != block && !up.is_none() {
-        let above = p.doc.node(up).parent
-        let next = p.doc.node(up).next
-        if right.is_none() && !always { right = next } else {
-            let copy = clone_tree(mut p, up, false)
-            if copy.is_none() { return right }
-            p.put(mut w.steps, above, copy, next)
-            while !right.is_none() {
-                let after = p.doc.node(right).next
-                p.shift(mut w.steps, right, copy, NONE)
-                right = after
-            }
-            right = copy
-        }
-        up = above
-    }
-    right
-}
-
-/// Puts a `br` in an element that shows nothing, in its innermost element, and answers the place before it.
-priv fn keep_open(mut p: nt.page.Page, mut w: Work, block: nt.base.NodeId) -> nt.dom.Point needs { nt.text.Shaper } {
-    // New elements have no style yet, and what is hidden isn't text.
-    p.bring_to(.Layout)
-    let v = p.visible_text(block)
-    if !v.parts.is_empty() { return p.text_point(v, 0, .After) }
-    let at = block
-    while !p.doc.node(at).first.is_none() && p.doc.kind(p.doc.node(at).first) == .Element { at = p.doc.node(at).first }
-    let br = element_named(mut p, nt.base.names.BR)
-        if !br.is_none() { p.put(mut w.steps, at, br, p.doc.node(at).first) }
-    nt.dom.Point { node: at, offset: 0 }
-}
-
-/// Enter: ends the paragraph and starts another one.
-priv fn put_paragraph(mut p: nt.page.Page, mut w: Work, given: nt.dom.Point) -> nt.dom.Point needs { nt.text.Shaper } {
-    let at = into_text(p, given)
-    let block = p.block_around(at.node, w.host)
-    let v = p.visible_text(block)
-    let is_empty = v.text.is_empty()
-    if block != w.host && is_empty && p.is_html(block, nt.base.names.LI) { return leave_list(mut p, mut w, block) }
-    let here = p.offset_in(v, at)
-    let at_start = here == 0 && !is_empty
-    let at_end = here.to_u64() == v.text.len()
-    if block == w.host || is_mixed(p, block) { return wrap_rest(mut p, mut w, at, block) }
-    if at_start && !at_end {
-        let empty = clone_block(mut p, block)
-        p.put(mut w.steps, p.doc.node(block).parent, empty, block)
-        let _ = keep_open(mut p, mut w, empty)
-        return at
-    }
-    let is_heading = is_one([nt.base.names.H1, nt.base.names.H2, nt.base.names.H3, nt.base.names.H4, nt.base.names.H5, nt.base.names.H6], p.doc.node(block).name)
-    let right = split_up(mut p, mut w, at, block, true)
-    let made = if at_end && is_heading { element_named(mut p, nt.base.names.DIV) } else { clone_block(mut p, block) }
-    if made.is_none() { return at }
-    p.put(mut w.steps, p.doc.node(block).parent, made, p.doc.node(block).next)
-    while !right.is_none() {
-        let after = p.doc.node(right).next
-        p.shift(mut w.steps, right, made, NONE)
-        right = after
-    }
-    let _ = keep_open(mut p, mut w, block)
-    guard_spaces(mut p, mut w, at, at)
-    let to = keep_open(mut p, mut w, made)
-    guard_spaces(mut p, mut w, to, to)
-    to
-}
-
-priv fn is_one(all: [nt.base.Atom], name: nt.base.Atom) -> bool { all.any({ x => x == name }) }
-
-/// Whether a block holds text beside other blocks.
-priv fn is_mixed(p: nt.page.Page, block: nt.base.NodeId) -> bool {
-    let at = p.doc.node(block).first
-    while !at.is_none() {
-        if p.is_block(at) { return !p.is_html(block, nt.base.names.LI) }
-        at = p.doc.node(at).next
-    }
-    false
-}
-
-/// The same element without what is in it. Ids are unique.
-priv fn clone_block(mut p: nt.page.Page, block: nt.base.NodeId) -> nt.base.NodeId {
-    let made = clone_tree(mut p, block, false)
-    if !made.is_none() { p.doc.remove_attr(made, nt.base.names.ID) }
-    made
-}
-
-/// Text right in the region has no paragraph of its own. What follows the caret in its line gets one.
-priv fn wrap_rest(mut p: nt.page.Page, mut w: Work, at: nt.dom.Point, top: nt.base.NodeId) -> nt.dom.Point needs { nt.text.Shaper } {
-    let is_start = p.starts_line_at(at, w.host)
-    let right = split_up(mut p, mut w, at, top, false)
-    let line = element_named(mut p, nt.base.names.DIV)
-    if line.is_none() { return at }
-    p.put(mut w.steps, top, line, right)
-    while !right.is_none() && !p.is_block(right) {
-        let after = p.doc.node(right).next
-        let ends = p.is_html(right, nt.base.names.BR)
-        p.shift(mut w.steps, right, line, NONE)
-        if ends { break }
-        right = after
-    }
-    if is_start {
-        let empty = element_named(mut p, nt.base.names.DIV)
-        if !empty.is_none() {
-            p.put(mut w.steps, top, empty, line)
-            let _ = keep_open(mut p, mut w, empty)
-        }
-    }
-    keep_open(mut p, mut w, line)
-}
-
-/// Enter in an empty list item goes on behind the list.
-priv fn leave_list(mut p: nt.page.Page, mut w: Work, item: nt.base.NodeId) -> nt.dom.Point needs { nt.text.Shaper } {
-    let list = p.doc.node(item).parent
-    let above = p.doc.node(list).parent
-    let nested = p.is_html(above, nt.base.names.LI)
-    let made = if nested { clone_block(mut p, item) } else { element_named(mut p, nt.base.names.DIV) }
-    if made.is_none() || list == w.host { return nt.dom.Point { node: item, offset: 0 } }
-    let next = p.doc.node(item).next
-    let behind = if nested { above } else { list }
-    if !next.is_none() && !p.visible_text(list).text.is_empty() {
-        // The items behind it stay a list.
-        let rest = clone_block(mut p, list)
-        p.put(mut w.steps, p.doc.node(behind).parent, rest, p.doc.node(behind).next)
-        while !next.is_none() {
-            let after = p.doc.node(next).next
-            p.shift(mut w.steps, next, rest, NONE)
-            next = after
-        }
-    }
-    p.put(mut w.steps, p.doc.node(behind).parent, made, p.doc.node(behind).next)
-    p.take(mut w.steps, item)
-    if p.doc.node(list).first.is_none() || p.visible_text(list).parts.is_empty() { p.take(mut w.steps, list) }
-    keep_open(mut p, mut w, made)
-}
-
-// Commands
 
 /// What a deletion takes when nothing is selected: from and to, in the tree. The two are the same when
 /// there is nothing to delete.
@@ -633,7 +262,6 @@ priv fn deletion(mut p: nt.page.Page, h: Host, host: nt.base.NodeId, way: Way, r
     let joins = end - from == 1 && v.text.byte(from.to_u64()) == '\n'
     let start = p.text_point(v, from, if joins { .Before } else { .After })
     let stop = p.text_point(v, end, .Before)
-    if joins && is_text(p, stop.node) && stop.offset == 0 { stop = nt.dom.Point { node: p.block_around(stop.node, host), offset: 0 } }
     .Some(Ends { anchor: start, focus: stop })
 }
 
@@ -642,8 +270,12 @@ priv fn edit_region(h: Host, node: nt.base.NodeRef, e: Edit, text: view str) nee
     edit_quietly(h, node, e, text, false)
 }
 
+/// Deleting what is selected is the same for a word or a line. InputTypeFromCommandType.
+priv fn shorter(e: Edit, is_range: bool) -> Edit { if is_range && e is .Delete { way, reach } && reach is .Word | .Line { Edit.Delete { way, reach: .Character } } else { e } }
+
 /// The same for a script's command, which asks nobody before it.
-priv fn edit_quietly(h: Host, node: nt.base.NodeRef, e: Edit, text: view str, quiet: bool) needs { Js, nt.text.Shaper } {
+priv fn edit_quietly(h: Host, node: nt.base.NodeRef, given: Edit, text: view str, quiet: bool) needs { Js, nt.text.Shaper } {
+    let e = given
     let found = h.page.with() { mut p =>
         let .Some(host) = p.connected(node) else { return Option.None }
         p.bring_to(.Layout)
@@ -655,23 +287,34 @@ priv fn edit_quietly(h: Host, node: nt.base.NodeRef, e: Edit, text: view str, qu
             _ => match picked_ends(p, h) { .Some(x) => { let (a, b) = x.sorted(p); Option.Some(Ends { anchor: a, focus: b }) }, .None => Option<Ends>.None }
         }
         let .Some(t) = target else { return Option.None }
+        let is_range = picked_ends(p, h) is .Some(x) && x.anchor != x.focus
         if e is .TakeAway {
             let v = p.visible_text(host)
             t = Ends { anchor: p.text_point(v, p.offset_in(v, t.anchor), .After), focus: p.text_point(v, p.offset_in(v, t.focus), .Before) }
         }
-        Option.Some((plain, (p.spot(t.anchor), p.spot(t.focus))))
+        // The page hears of the places that a caret can be at.
+        let told = t
+        if !(e is .Drop { .. } | .TakeAway) {
+            let w = nt.edit.Work.new(nt.edit.at_point(t.anchor), nt.edit.at_point(t.focus))
+            let seen = w.seen(mut p)
+            // An accent that goes alone isn't a place for a caret.
+            if !seen.is_none() && !(seen.is_caret() && t.anchor != t.focus) { told = Ends { anchor: nt.edit.point_of(p, seen.start), focus: nt.edit.point_of(p, seen.end) } }
+        }
+        Option.Some((plain, is_range, (p.spot(t.anchor), p.spot(t.focus)), (p.spot(told.anchor), p.spot(told.focus))))
     }
     let .Some(.Some(f)) = found else { return }
-    let (plain, target) = f
+    let (plain, is_range, target, told) = f
+    e = shorter(e, is_range)
     let was = h.page.with({ mut p => caret_spot(p, h) }) ?? .None
-    let breaks = e is .Break && plain
+    let breaks = e is .Break && plain && !quiet
     let kind = if breaks { "insertLineBreak" } else if e is .Break { "insertParagraph" } else if e is .Line { "insertLineBreak" } else { edit_kind(e) }
     let data = if e is .Insert | .Transpose | .Compose { .. } || e is .Paste | .Drop { .. } && plain { Option.Some(text) } else { Option<view str>.None }
     let pastes = e is .Paste | .Drop { .. } && !plain
     let asked = node
     // What the mouse does asks where the text is, not the whole region.
     if e is .Drop { .. } | .TakeAway { asked = h.page.with({ mut p => { let n = target.0.node; if p.doc.kind(n.node) == .Element { n } else { ref_of(p, p.doc.node(n.node).parent) } } }) ?? node }
-    if !quiet && fire_edit(h, asked, "beforeinput", kind, data, pastes, .Some(target), !(e is .Compose { .. })) { return }
+    if !quiet && fire_edit(h, asked, "beforeinput", kind, data, pastes, .Some(told), !(e is .Compose { .. })) { return }
+    if e is .Paste && !still_pastes(h) { return }
     if e == (Edit.Compose { ends: true }) && !text.is_empty() { let _ = fire_text_input(h, asked, text) }
     if !quiet && e is .Insert | .Paste | .Break && fire_text_input(h, asked, if e is .Break { "\n" } else { text.to_owned() }) { return }
     let lines: Vec<str> = []
@@ -701,116 +344,131 @@ priv fn edit_quietly(h: Host, node: nt.base.NodeRef, e: Edit, text: view str, qu
 
 priv fn caret_spot(p: nt.page.Page, h: Host) -> Option<nt.page.TreeSpot> { .Some(p.spot(picked_ends(p, h)?.focus)) }
 
+/// A command that starts with what is selected.
+priv fn begin_work(mut p: nt.page.Page, h: Host) -> Option<nt.edit.Work> needs { nt.text.Shaper } {
+    let e = picked_ends(p, h)?
+    let w = nt.edit.Work.new(nt.edit.at_point(e.anchor), nt.edit.at_point(e.focus))
+    w.css = p.input.styles_with_css
+    if p.input.starts_with_p { w.block = nt.base.names.P }
+    let seen = w.seen(mut p)
+    if !seen.is_none() { if seen.is_forward { w.pick(seen.start, seen.end) } else { w.pick(seen.end, seen.start) } }
+    if seen.is_caret() {
+        let here = p.spot(e.focus)
+        w.typing = h.with_web({ mut w => if w.picked.typing_at == .Some(here) { w.picked.typing.clone() } else { Option.None } }) ?? .None
+    }
+    .Some(w)
+}
+
+/// Selects what a command ends with, and keeps the change for undo.
+priv fn end_work(mut p: nt.page.Page, h: Host, host: nt.base.NodeId, before: Ends, mut w: nt.edit.Work, run: nt.page.Run) -> (nt.page.TreeSpot, nt.page.TreeSpot) needs { Js, nt.text.Shaper } {
+    let was = (p.spot(before.anchor), p.spot(before.focus))
+    w.finish(mut p)
+    let to = before
+    if w.is_sound(p) {
+        let at = w.seen(mut p)
+        let (start, end) = (nt.edit.point_of(p, at.start), nt.edit.point_of(p, at.end))
+        if !at.is_none() {
+            to = if at.is_forward { Ends { anchor: start, focus: end } } else { Ends { anchor: end, focus: start } }
+        } else if !w.anchor.is_none() && !w.focus.is_none() {
+            // Where no caret shows, as in what an `object` shows in place of its data, Chromium selects the place itself.
+            to = Ends { anchor: nt.edit.point_of(p, w.anchor), focus: nt.edit.point_of(p, w.focus) }
+        }
+    }
+    let to_focus = p.connected(p.doc.handle(to.focus.node)).is_some()
+    if to_focus { choose(mut p, h, to.anchor, to.focus) } else { to = picked_ends(p, h) ?? Ends { anchor: nt.dom.Point { node: host, offset: 0 }, focus: nt.dom.Point { node: host, offset: 0 } } }
+    // Nothing else frees what is gone once undo forgets it.
+    trees_left(mut p, h, nt.page.moved_nodes(w.steps))
+    let after = (p.spot(to.anchor), p.spot(to.focus))
+    keep_typing(h, std.mem.replace(mut w.typing, .None), after.1)
+    p.input.column_x = .None
+    p.input.line_end = false
+    p.keep_edit(host, nt.page.TreeChange { steps: std.mem.take(mut w.steps), before: was, after }, run)
+    let _ = p.reveal_focus_at(to.focus.node)
+    after
+}
+
+/// How the text looks that is typed next at a place.
+priv fn keep_typing(h: Host, move look: Option<nt.edit.Look>, at: nt.page.TreeSpot) {
+    let given = move look
+    let _ = h.with_web() { mut w =>
+        w.picked.typing_at = if given.is_some() { .Some(at) } else { .None }
+        w.picked.typing = std.mem.replace(mut given, .None)
+    }
+}
+
 /// Changes the tree. Answers the caret, or `None` if nothing changed.
 priv fn apply_edit(h: Host, node: nt.base.NodeRef, e: Edit, text: view str, target: (nt.page.TreeSpot, nt.page.TreeSpot)) -> Option<(nt.page.TreeSpot, nt.page.TreeSpot)> needs { Js, nt.text.Shaper } {
     let markup = no_node()
+    // Text that is copied into a region stays apart from the words beside it.
+    let is_smart = false
     if e is .Paste | .Drop { .. } {
         let html = h.with_web({ mut w => if w.clipboard.drag.dropping.is_empty() { text_in(w.clipboard.items, "text/html") ?? "" } else { dropped_markup(w.clipboard.drag.dropping) } }) ?? ""
-        if !html.is_empty() { markup = h.page.with({ mut p => parsed_markup(mut p, node, html) }) ?? no_node() }
+        if !html.is_empty() && h.page.with({ mut p => p.is_plain_host(node.node) }) != .Some(true) { markup = h.page.with({ mut p => parsed_markup(mut p, node, html) }) ?? no_node() }
+        is_smart = e == (Edit.Drop { moves: false }) && h.with_web({ mut w => text_in(w.clipboard.drag.dropping, "text/plain").is_some() && text_in(w.clipboard.drag.dropping, "text/uri-list").is_none() }) == .Some(true)
     }
     let done = h.page.with() { mut p =>
         let .Some(host) = p.connected(node) else { return Option.None }
-        p.bring_to(.Layout)
+        p.bring_to(.Paint)
         let .Some(old) = picked_ends(p, h) else { return Option.None }
         let start = p.point_of(target.0) ?? old.anchor
         let end = p.point_of(target.1) ?? start
-        if p.host_around(start.node) != host || p.host_around(end.node) != host { return Option.None }
-        // A listener may have moved the caret.
-        let (a, b) = old.sorted(p)
-        if !(e is .Delete { .. } | .Transpose) {
-            start = a
-            end = b
-        }
-        let before = (p.spot(old.anchor), p.spot(old.focus))
-        let wraps = if start == end && p.input.wraps_at == .Some(before.0) { std.mem.take(mut p.input.wraps) } else { [] }
-        let dresses = p.input.pending_at == .Some(before.0)
         p.sync_styles()
-        let w = Work { host, steps: [], wraps: move wraps }
-        let to = start
-        // Where dropped text begins.
-        let from: u32 = 0
-        if start != end { to = delete_between(mut p, mut w, start, end) }
-        match e {
-            .Insert | .Command | .Transpose | .Compose { .. } => {
-                if !text.is_empty() { to = place_text(mut p, mut w, to, text) }
-                if dresses { to = dress_typed(mut p, mut w, to, utf16_len(text).to_u32()) }
-            }
-            .Paste => {
-                let made = p.doc.resolve(markup) ?? NONE
-                to = if made.is_none() { paste_plain(mut p, mut w, to, text) } else { put_nodes(mut p, mut w, to, made) }
-            }
-            .Drop { moves } => {
-                let made = p.doc.resolve(markup) ?? NONE
-                let spaces = if moves { (false, false) } else { needs_spaces(h, p, host, to) }
-                from = p.offset_in(p.visible_text(host), to)
-                if !made.is_none() {
-                    space_nodes(mut p, made, spaces)
-                    to = put_nodes(mut p, mut w, to, made)
-                } else { to = paste_plain(mut p, mut w, to, "${if spaces.0 { " " } else { "" }}$text${if spaces.1 { " " } else { "" }}") }
-            }
-            .Break => { to = put_paragraph(mut p, mut w, to) }
-            .Line => { to = put_break(mut p, mut w, to) }
-            .Cut | .TakeAway | .Delete { .. } => {}
-        }
-        if w.steps.is_empty() { return Option.None }
-        let anchor = to
-        if e is .Compose { .. } {
-            let ends = keep_composed(mut p, host, to, utf16_len(text).to_u32())
-            anchor = ends.anchor
-            to = ends.focus
-        }
-        if e is .Drop { .. } {
-            // What was dropped stays selected.
-            p.bring_to(.Layout)
-            anchor = p.text_point(p.visible_text(host), from, .After)
-        }
+        let .Some(w) = move begin_work(mut p, h) else { return Option.None }
+        if w.host(mut p) != host && !p.is_design { return Option.None }
+        let is_plain = p.is_plain_host(host)
+        let made = p.doc.resolve(markup) ?? NONE
+        let _ = try do_edit(mut p, mut w, e, text, made, (start, end), is_plain, is_smart)
+        if w.steps.is_empty() && e is .Insert | .Command | .Break | .Line | .Paste | .Drop { .. } | .Cut | .TakeAway { return Option.None }
         let run = match e { .Insert | .Command | .Transpose | .Break | .Line => nt.page.Run.Typing, .Delete { .. } => nt.page.Run.Deleting, .Compose { .. } => nt.page.Run.Composing, .Paste | .Cut | .Drop { .. } | .TakeAway => nt.page.Run.Whole }
-        let after = finish_edit(mut p, h, mut w, before, Ends { anchor, focus: to }, run)
-        Option.Some(after)
+        let is_same = w.steps.is_empty()
+        if e is .Compose { .. } && w.is_sound(p) {
+            let ends = keep_composed(mut p, host, nt.edit.point_of(p, w.focus), utf16_len(text).to_u32())
+            w.anchor = nt.edit.at_point(ends.anchor)
+            w.focus = nt.edit.at_point(ends.focus)
+        }
+        let after = end_work(mut p, h, host, old, mut w, run)
+        if is_same { Option.None } else { Option.Some(after) }
     }
     let .Some(.Some(to)) = done else { return .None }
     settle_page(h)
     .Some(to)
 }
 
-/// Parsed markup without scripts, or none where only plain text may go.
+priv fn do_edit(mut p: nt.page.Page, mut w: nt.edit.Work, e: Edit, text: view str, given: nt.base.NodeId, target: (nt.dom.Point, nt.dom.Point), is_plain: bool, is_smart: bool) needs { nt.text.Shaper } fails { nt.edit.Halt } {
+    match e {
+        .Insert | .Command | .Compose { .. } => w.type_text(mut p, text)?
+        .Transpose => {
+            w.pick(nt.edit.at_point(target.0), nt.edit.at_point(target.1))
+            w.type_text(mut p, text)?
+        }
+        .Paste | .Drop { .. } => {
+            let made = given
+            let has_markup = !made.is_none() && !is_plain
+            if !has_markup { made = nt.edit.text_nodes(mut p, w, nt.edit.at_point(target.0), text)? }
+            w.put_in(mut p, made, e is .Drop { .. }, is_smart, !has_markup)?
+        }
+        .Break => w.enter(mut p)?
+        .Line => w.break_line(mut p)?
+        .Cut => w.cut(mut p)?
+        .TakeAway => {
+            w.pick(nt.edit.at_point(target.0), nt.edit.at_point(target.1))
+            w.cut(mut p)?
+        }
+        .Delete { way, reach } => {
+            let far: Option<nt.dom.Point> = if reach == .Character { .None } else { .Some(if way == .Back { target.0 } else { target.1 }) }
+            if way == .Back { w.backspace(mut p, far)? } else { w.delete_forward(mut p, far)? }
+        }
+    }
+}
+
+/// Parsed markup without scripts.
 priv fn parsed_markup(mut p: nt.page.Page, node: nt.base.NodeRef, html: view str) -> nt.base.NodeRef needs { Js } {
     let .Some(host) = p.connected(node) else { return no_node() }
-    if p.is_plain_host(host) { return no_node() }
     let made = html_fragment(mut p, host, html, p.doc.registry_mark(host))
     still_scripts(mut p, made)
     if made.is_none() { return no_node() }
-    clean_nodes(mut p, made)
+    nt.edit.make_safe(mut p, made)
     p.doc.handle(made)
-}
-
-/// Selects what an edit ends with, and keeps the edit for undo.
-priv fn finish_edit(mut p: nt.page.Page, h: Host, mut w: Work, before: (nt.page.TreeSpot, nt.page.TreeSpot), to: Ends, run: nt.page.Run) -> (nt.page.TreeSpot, nt.page.TreeSpot) needs { Js, nt.text.Shaper } {
-    choose(mut p, h, to.anchor, to.focus)
-    // Nothing else frees what is gone once undo forgets it.
-    trees_left(mut p, h, nt.page.moved_nodes(w.steps))
-    let after = (p.spot(to.anchor), p.spot(to.focus))
-    p.input.wraps = std.mem.take(mut w.wraps)
-    p.input.wraps_at = .Some(after.0)
-    p.input.pending.clear()
-    p.input.column_x = .None
-    p.input.line_end = false
-    p.keep_edit(w.host, nt.page.TreeChange { steps: std.mem.take(mut w.steps), before, after }, run)
-    let _ = p.reveal_focus_at(to.focus.node)
-    after
-}
-
-/// Lines become paragraphs, or line breaks where the region takes only plain text.
-priv fn paste_plain(mut p: nt.page.Page, mut w: Work, given: nt.dom.Point, text: view str) -> nt.dom.Point needs { nt.text.Shaper } {
-    let at = given
-    let first = true
-    let whole = nt.dom.one_kind_of_newline(text)
-    for line in whole.split("\n") {
-        if !first { at = if p.is_plain_host(w.host) { put_break(mut p, mut w, at) } else { put_paragraph(mut p, mut w, at) } }
-        first = false
-        at = place_text(mut p, mut w, at, line)
-    }
-    at
 }
 
 /// The text that is selected, as it goes to the clipboard, and its markup.
@@ -821,7 +479,7 @@ priv fn copied(mut p: nt.page.Page, h: Host) -> Option<(str, str)> needs { nt.te
     let (a, b) = e.sorted(p)
     let v = p.visible_text(p.block_around(p.doc.common_ancestor(a.node, b.node), p.root_element()))
     let text = p.plain_text(v, p.offset_in(v, a), p.offset_in(v, b), true)
-    let html = markup_between(mut p, a, b)
+    let html = nt.edit.copied_markup(mut p, a, b)
     .Some((text, html))
 }
 
@@ -870,7 +528,11 @@ priv fn fire_edit(h: Host, node: nt.base.NodeRef, name: view str, kind: view str
         Js.drop_value(held)
         Js.drop_value(e.wrapper)
     } else { canceled = dispatch(h, id, as_target(node)) }
-    let _ = h.realm({ mut r => r.events.done(id) })
+    let _ = h.realm() { mut r =>
+        // Listeners that keep the event learn no more of the places.
+        r.events.set_field(id, TARGET_START, .Target { target: as_target(no_node()) })
+        r.events.done(id)
+    }
     canceled
 }
 

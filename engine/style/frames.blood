@@ -17,6 +17,8 @@ pub struct Key {
     /// `None` takes what the element says.
     pub easing: Option<Easing>
     pub stack: Option<Stack>
+    /// Its place in a range of a view timeline, from which `at` was found.
+    pub spot: Option<(LineRange, f64)> = .None
 }
 
 /// One property, from 0 to 1, with a key at both ends.
@@ -35,9 +37,14 @@ pub struct FrameSet {
     pub mode: nt.css.WritingMode
     pub rtl: bool
     pub tracks: Vec<Track>
+    /// The keys that stand in a range of a view timeline. Only an animation that follows one has a place for them.
+    pub floating: Vec<FloatingKey> = []
     /// The rule that a script gave, if it has logical properties. The element's writing direction can change.
     logical: Option<Loaded> = .None
 }
+
+/// `at` of `key` is still to be found. See [[Styles.settle_keys]].
+pub struct FloatingKey { pub prop: nt.css.PropId, pub name: nt.base.Atom, pub key: Key }
 
 pub fn named_frames(sheet: nt.css.Sheet, number: u32, rule: u32) -> NamedFrames {
     let t = nt.css.Tokenizer.over(sheet.text, sheet.rules[rule.to_u64()].prelude)
@@ -92,23 +99,96 @@ pub fn FrameSet.build(l: Loaded, block: Block, rule: u32, mode: nt.css.WritingMo
             if item.prop.raw == nt.css.prop.ANIMATION_TIMING_FUNCTION { easing = .Some(Easing.of(first_of(v))) }
             if item.prop.raw == nt.css.prop.ANIMATION_COMPOSITION { stack = .Some(stack_of(first_of(v))) }
         }
+        let spot: Option<LineRange> = .None
         for o in r.limits.from..r.limits.to {
             let at = round_offset(sheet.offsets[o.to_u64()])
-            if at < 0.0 { continue }
+            if spot is .None && at < 0.0 {
+                spot = .Some(range_named(nt.css.RANGES[std.num.min((0.0 - at).to_u64() - 1, nt.css.RANGES.len() - 1)]))
+                continue
+            }
+            let range = spot
+            spot = .None
             for k in items.start..items.end {
                 let item = block.items[k.to_u64()]
                 let name = if item.set is .Custom { name, .. } { name } else { nt.base.Atom.none() }
                 if mix_of(item.prop) == .Never { continue }
+                if range is .Some(where_) {
+                    // One for the same place and with the same timing replaces an earlier one.
+                    let prop = item.prop.to_physical(mode, rtl)
+                    if !keeps { out.floating.retain({ (f: FloatingKey) -> bool => f.prop != prop || f.name != name || f.key.spot != .Some((where_, at)) || f.key.easing != easing }) }
+                    out.floating.push(FloatingKey { prop: item.prop.to_physical(mode, rtl), name, key: Key { at: 0.0, item: .Some(k), easing: easing.clone(), stack, spot: .Some((where_, at)) } })
+                    continue
+                }
                 let n = out.track(item.prop.to_physical(mode, rtl), name)
                 out.tracks[n].put(Key { at, item: .Some(k), easing: easing.clone(), stack }, keeps, items.start)
             }
         }
     }
-    for t in mut out.tracks {
-        if t.keys[0].at != 0.0 { t.put(Key { at: 0.0, item: .None, easing: .None, stack: .None }, false, 0) }
-        if t.keys[t.keys.len() - 1].at != 1.0 { t.put(Key { at: 1.0, item: .None, easing: .None, stack: .None }, false, 0) }
-    }
+    out.close_ends()
     out
+}
+
+/// Gives each track a key at both ends.
+fn FrameSet.close_ends(mut f: FrameSet) {
+    for t in mut f.tracks {
+        if t.keys[0].at > 0.0 { t.put(Key { at: 0.0, item: .None, easing: .None, stack: .None }, false, 0) }
+        if t.keys[t.keys.len() - 1].at < 1.0 { t.put(Key { at: 1.0, item: .None, easing: .None, stack: .None }, false, 0) }
+    }
+}
+
+/// What is found of the places of floating keys: the set they are from, and what their places depend on.
+@derive(Eq)
+pub struct KeysAt { set: u32, seen: Option<Seen>, from: f64, to: f64 }
+
+/// Finds the places of the keys of row `i` that stand in a range of its timeline, and answers whether any changed. It gets a set of its own for them.
+/// `Animation::ResolveTimelineOffsets`.
+fn Styles.settle_keys(mut s: Styles, i: u64) -> bool {
+    let shown = match s.motion.rows[i].own_frames {
+        .Some((set, _)) => set
+        .None => if s.motion.rows[i].what is .Frames { set, .. } { set } else { return false }
+    }
+    if s.motion.sets[shown.to_u64()].floating.is_empty() {
+        return s.motion.free_keys(i)
+    }
+    let .Some(l) = s.motion.rows[i].line else { return s.motion.free_keys(i) }
+    let (from, to) = l.shares()
+    let seen = if l.seen is .Some(x) { Option<Seen>.Some(Seen { now: 0.0, ..x }) } else { Option<Seen>.None }
+    let now = KeysAt { set: shown, seen, from, to }
+    if s.motion.rows[i].settled is .Some((_, was)) && was == now { return false }
+    if seen is .None { return s.motion.free_keys(i) }
+    let base = s.motion.sets[shown.to_u64()]
+    let out = FrameSet { block: base.block, start: base.start, mode: base.mode, rtl: base.rtl, tracks: [] }
+    for t in base.tracks {
+        for k in t.keys {
+            if k.item.is_none() { continue }
+            let n = out.track(t.prop, t.name)
+            out.tracks[n].put(Key { at: k.at, item: k.item, easing: k.easing.clone(), stack: k.stack }, true, std.u32.MAX)
+        }
+    }
+    for f in base.floating {
+        let .Some((range, share)) = f.key.spot else { continue }
+        let .Some(at) = l.frame_at(range, share) else { continue }
+        let n = out.track(f.prop, f.name)
+        out.tracks[n].put(Key { at, item: f.key.item, easing: f.key.easing.clone(), stack: f.key.stack, spot: f.key.spot }, true, std.u32.MAX)
+    }
+    out.close_ends()
+    // Of the same rule in another writing direction there is another set, and nobody may find this one.
+    out.start = std.u32.MAX
+    let _ = s.motion.free_keys(i)
+    let at = s.motion.loose.pop() ?? std.u32.MAX
+    if at == std.u32.MAX {
+        at = s.motion.sets.len().to_u32()
+        s.motion.sets.push(move out)
+    } else { s.motion.sets[at.to_u64()] = move out }
+    s.motion.rows[i].settled = .Some((at, move now))
+    true
+}
+
+fn Motion.free_keys(mut m: Motion, i: u64) -> bool {
+    let .Some((set, _)) = std.mem.take(mut m.rows[i].settled) else { return false }
+    m.sets[set.to_u64()].tracks = []
+    m.loose.push(set)
+    true
 }
 
 /// The parser keeps offsets as floats, and `30%` has to be 0.3.

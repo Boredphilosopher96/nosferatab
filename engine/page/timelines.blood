@@ -1,0 +1,325 @@
+/// Timelines that follow scrolling: which scroll container each one follows, and where that is. The snapshot that a frame
+/// takes after layout, as Blink's `scroll_timeline.cc` and `view_timeline.cc`. What animations make of it is in
+/// `nt.style`.
+namespace nt.page
+
+/// The timelines that scripts have made.
+pub struct Lines {
+    priv all: Vec<GivenLine>
+    /// By node, the last one of an element plus one.
+    priv heads: std.Map<u32, u32>
+}
+
+pub fn Lines.new() -> Lines { Lines { all: [], heads: std.Map.new() } }
+
+priv struct GivenLine {
+    kind: nt.style.LineKind
+    /// The source of a `ScrollTimeline`, or the subject of a `ViewTimeline`.
+    of: nt.base.NodeRef
+    pseudo: nt.style.Pseudo
+    seen: Option<nt.style.Seen>
+    /// The next one of the same element, plus one.
+    next: u32
+}
+
+/// Adds a timeline of a script. One for scrolling has `from: .Own`, and `of` is what scrolls.
+pub fn Page.add_line(mut p: Page, kind: nt.style.LineKind, of: nt.base.NodeRef, pseudo: nt.style.Pseudo, seen: Option<nt.style.Seen>) -> u32 {
+    if p.lines.all.len() >= MAX_LINES { return std.u32.MAX }
+    let next = p.lines.heads.get(of.node.raw) ?? 0
+    p.lines.all.push(GivenLine { kind: kind.clone(), of, pseudo, seen, next })
+    let id = p.lines.all.len().to_u32() - 1
+    let _ = p.lines.heads.insert(of.node.raw, id + 1)
+    id
+}
+
+/// The number of the timeline that the animation in row `i` follows, the same for all that follow the same one. `None`
+/// for one that follows none at all.
+pub fn Page.line_of_row(mut p: Page, i: u64) -> Option<u32> needs { nt.text.Shaper } {
+    let r = p.styles.motion.rows[i]
+    let .Some(l) = r.line else { return .None }
+    if l.kind is .Given { id } { return .Some(id) }
+    if l.kind is .Never { return .None }
+    let (kind, node, pseudo, seen) = (l.kind.clone(), r.node, r.pseudo, l.seen)
+    if kind is .Named { name } {
+        // One that nobody has declared is none.
+        let .Some((k, n, part)) = p.find_line(name, node, pseudo) else {
+            p.styles.name_line(i, .None)
+            return .None
+        }
+        kind = k.clone()
+        node = n
+        pseudo = part
+    }
+    let of = p.doc.handle(node)
+    let at = p.lines.heads.get(node.raw) ?? 0
+    let found: Option<u32> = .None
+    while at != 0 && found.is_none() {
+        let g = p.lines.all[at.to_u64() - 1]
+        if g.of == of && g.pseudo == pseudo && g.kind == kind { found = .Some(at - 1) }
+        at = g.next
+    }
+    let id = found ?? p.add_line(kind, of, pseudo, seen)
+    p.styles.name_line(i, .Some(id))
+    .Some(id)
+}
+
+/// Whether it follows the view of an element, and its axis.
+pub fn Page.line_kind(p: Page, id: u32) -> (bool, nt.style.LineAxis) {
+    if id.to_u64() >= p.lines.all.len() { return (false, .Block) }
+    match p.lines.all[id.to_u64()].kind { .View { axis, .. } => (true, axis), .Scroll { axis, .. } => (false, axis), _ => (false, .Block) }
+}
+
+/// What scrolls, or whose view it follows for `is_subject`.
+pub fn Page.line_node(mut p: Page, id: u32, is_subject: bool) -> nt.base.NodeId needs { nt.text.Shaper } {
+    if id.to_u64() >= p.lines.all.len() { return nt.base.NodeId.none() }
+    let g = p.lines.all[id.to_u64()]
+    let (kind, of, pseudo) = (g.kind.clone(), g.of, g.pseudo)
+    if p.doc.resolve(of) is .None { return nt.base.NodeId.none() }
+    if is_subject || kind is .Scroll { from: .Own, .. } { return of.node }
+    p.bring_to(.Paint)
+    if p.source_of(kind, of.node, pseudo) is .Some(k) { if k == 0 { p.scrolling_element() } else { node_of_scroller(p, k).node } } else { nt.base.NodeId.none() }
+}
+
+/// The scroll container of one that looks for it. ComputeSourceNoLayout.
+priv fn Page.source_of(mut p: Page, kind: nt.style.LineKind, node: nt.base.NodeId, pseudo: nt.style.Pseudo) -> Option<u64> needs { nt.text.Shaper } {
+    let axis = match kind { .Scroll { from: .Root, .. } => return .Some(0), .Scroll { axis, .. } => axis, .View { axis, .. } => axis, _ => return .None }
+    let f = p.box_for_line(node, pseudo)?
+    let is_x = p.line_axis(axis, p.fragments.scroller_around(p.styles, f) ?? 0)
+    p.fragments.scroller_along(f.raw.to_u64(), is_x)
+}
+
+/// A page that makes more gets timelines that never move.
+priv const MAX_LINES: u64 = 100_000
+
+/// What the last frame saw of it.
+pub fn Page.line_seen(p: Page, id: u32) -> Option<nt.style.Seen> { if id.to_u64() < p.lines.all.len() { p.lines.all[id.to_u64()].seen } else { .None } }
+
+/// How many times a frame looks again when what it saw moved the scroll range.
+priv const MAX_LOOKS: u32 = 3
+
+/// Whether scripts have made timelines that follow scrolling.
+pub fn Page.has_lines(p: Page) -> bool { !p.lines.all.is_empty() }
+
+/// Takes the snapshot for this frame. PostLayoutSnapshotClient::UpdateSnapshot. One that `begins` the frame sees what has been
+/// scrolled since the last one, with the boxes as they were, and starts nothing: UpdateSnapshotForServiceAnimations.
+pub fn Page.follow_lines(mut p: Page, begins: bool) needs { nt.text.Shaper } {
+    if !p.has_lines() && !p.styles.motion.follows() || begins && p.ready == .Loading { return }
+    // Scripts hear of what they have attached with the end of the frame.
+    if !begins && std.mem.replace(mut p.styles.motion.bound, false) { p.styles.motion.calls = true }
+    for _ in 0..if begins { 1 } else { MAX_LOOKS } {
+        if !begins { p.bring_to(.Paint) }
+        for k in 0..p.lines.all.len() {
+            let of = p.lines.all[k].of
+            let (kind, pseudo) = (p.lines.all[k].kind.clone(), p.lines.all[k].pseudo)
+            let seen = if p.doc.resolve(of) is .Some(_) { p.see_line(kind, of.node, pseudo) } else { Option<nt.style.Seen>.None }
+            if seen != p.lines.all[k].seen {
+                p.lines.all[k].seen = seen
+                p.styles.motion.calls = true
+            }
+        }
+        let changed = false
+        for i in 0..p.styles.motion.rows.len() {
+            let r = p.styles.motion.rows[i]
+            if !r.is_used() { continue }
+            let .Some(l) = r.line else { continue }
+            let (kind, node, pseudo) = (l.kind.clone(), r.node, r.pseudo)
+            if p.doc.resolve(r.who) is .None || begins && r.start.is_none() && !l.has_hold { continue }
+            if kind is .Named { name } && p.styles.lose_line(p.doc, i, p.is_undeclared(name, node, pseudo)) { changed = true }
+            let seen = p.see_line(kind, node, pseudo)
+            if p.styles.follow(p.doc, i, seen) { changed = true }
+        }
+        if !changed { return }
+        p.invalidate(.Style)
+    }
+}
+
+/// Where the timeline of `kind` is that the element, or one of its boxes, refers to. `None` for one that is inactive.
+/// ScrollTimeline::ComputeTimelineState.
+pub fn Page.see_line(mut p: Page, kind: nt.style.LineKind, node: nt.base.NodeId, pseudo: nt.style.Pseudo) -> Option<nt.style.Seen> needs { nt.text.Shaper } {
+    match kind {
+        .Never => .None
+        .Given { id } => p.line_seen(id)
+        .Named { name } => {
+            let (found, on, part) = p.find_line(name, node, pseudo)?
+            p.see_line(found, on, part)
+        }
+        .Scroll { from, axis } => {
+            let k = match from {
+                .Root => {
+                    let is_x = p.line_axis(axis, 0)
+                    return seen_scrolling(mut p, 0, is_x)
+                }
+                .Own => if pseudo == .None { scroller_for(p, node)? } else { p.fragments.scroller_at(p.fragments.first_of_pseudo(node, pseudo)?)? }
+                .Nearest => {
+                    let f = p.box_for_line(node, pseudo)?
+                    let is_x = p.line_axis(axis, p.fragments.scroller_around(p.styles, f) ?? 0)
+                    let k = p.fragments.scroller_along(f.raw.to_u64(), is_x)?
+                    return seen_scrolling(mut p, k, is_x)
+                }
+            }
+            let is_x = p.line_axis(axis, k)
+            seen_scrolling(mut p, k, is_x)
+        }
+        .View { axis, start, end } => {
+            let f = p.box_for_line(node, pseudo)?
+            let is_x = p.line_axis(axis, p.fragments.scroller_around(p.styles, f) ?? 0)
+            let k = p.fragments.scroller_along(f.raw.to_u64(), is_x)?
+            if !scrolls_along(p, k, is_x) { return .None }
+            let s = p.fragments.scrollers[k]
+            let size = (if is_x { s.width - (s.most_x - s.least_x) } else { s.height - (s.most_y - s.least_y) }).to_f64()
+            let style = p.style_of_line(k)
+            let from_start = line_inset(p, start, style, size, axis, is_x, true)
+            let from_end = line_inset(p, end, style, size, axis, is_x, false)
+            let part = if pseudo == .None { p.part_for_line(node, f, is_x) } else { Option<(f64, f64)>.None }
+            let way = p.fragments.passage(p.styles, f.raw.to_u64(), k, is_x, from_start, from_end, part)
+            let seen = seen_of(mut p, k, is_x)?
+            if way.to - way.from <= 0.0 { return .None }
+            .Some(nt.style.Seen { from: way.from, to: way.to, entry: way.entry, exit: way.exit, subject: node, ..seen })
+        }
+    }
+}
+
+priv fn scrolls_along(p: Page, k: u64, is_x: bool) -> bool {
+    if k >= p.fragments.scrollers.len() { return false }
+    let s = p.fragments.scrollers[k]
+    if is_x { s.scrolls_x } else { s.scrolls_y }
+}
+
+/// The timeline of a scroll container, if there is anywhere to scroll to.
+priv fn seen_scrolling(mut p: Page, k: u64, is_x: bool) -> Option<nt.style.Seen> needs { nt.text.Shaper } {
+    if !scrolls_along(p, k, is_x) { return .None }
+    let seen = seen_of(mut p, k, is_x)?
+    if seen.length() > 0.0 { .Some(seen) } else { .None }
+}
+
+/// The whole way of a scroll container.
+priv fn seen_of(mut p: Page, k: u64, is_x: bool) -> Option<nt.style.Seen> needs { nt.text.Shaper } {
+    let s = p.fragments.scrollers[k]
+    let (now, most) = if is_x { (s.x, s.most_x - s.least_x) } else { (s.y, s.most_y - s.least_y) }
+    let shown = if k == 0 { p.scrolling_element() } else { node_of_scroller(p, k).node }
+    .Some(nt.style.Seen { now: std.f64.abs(now.to_f64()), from: 0.0, to: most.to_f64(), most: most.to_f64(), source: shown, subject: nt.base.NodeId.none(), is_x })
+}
+
+/// The first box of what a timeline refers to. A box that only shows its children has none, and what is inside an `svg` counts from that.
+priv fn Page.box_for_line(mut p: Page, node: nt.base.NodeId, pseudo: nt.style.Pseudo) -> Option<nt.base.FragmentId> needs { nt.text.Shaper } {
+    if pseudo != .None { return p.fragments.first_of_pseudo(node, pseudo) }
+    if p.first_fragment(node) is .Some(f) { return .Some(f) }
+    if !p.is_inside_svg(node) { return .None }
+    p.find_boxes(node)
+    let .Some(all) = p.svg_boxes else { return .None }
+    if (try all.get(node.raw)) is .Ok(b) { .Some(nt.base.FragmentId { raw: b.root }) } else { .None }
+}
+
+/// For a subject that is no whole box: how far it starts behind the start of `f`, and how long it is. That of an inline box is all of
+/// its lines. ViewTimeline::SubjectSize and SubjectPosition.
+priv fn Page.part_for_line(p: Page, node: nt.base.NodeId, f: nt.base.FragmentId, is_x: bool) -> Option<(f64, f64)> {
+    if p.svg_boxes is .Some(all) && (try all.get(node.raw)) is .Ok(b) {
+        let (lo, hi) = (std.f64.INFINITY, -std.f64.INFINITY)
+        for (x, y) in [(b.own.x0, b.own.y0), (b.own.x1, b.own.y0), (b.own.x1, b.own.y1), (b.own.x0, b.own.y1)] {
+            let (u, v) = b.to_root.map(x, y)
+            let at = (if is_x { u } else { v }).to_f64()
+            lo = std.num.min(lo, at)
+            hi = std.num.max(hi, at)
+        }
+        let (u, v) = b.to_root.map(0.0, 0.0)
+        return .Some(((if is_x { u } else { v }).to_f64(), hi - lo))
+    }
+    if p.fragments.fragments[f.raw.to_u64()].kind != .Inline { return .None }
+    let boxes: Vec<CssRect> = []
+    p.boxes_below(node, NO_TRANSFORMS, mut boxes)
+    let (lo, hi) = (std.f64.INFINITY, -std.f64.INFINITY)
+    for r in boxes {
+        lo = std.num.min(lo, if is_x { r.x } else { r.y })
+        hi = std.num.max(hi, if is_x { r.x + r.w } else { r.y + r.h })
+    }
+    if hi < lo { .None } else { .Some((0.0, hi - lo)) }
+}
+
+/// The style whose writing direction and scroll padding count for a scroll container.
+priv fn Page.style_of_line(p: Page, k: u64) -> nt.base.StyleId { style_of_scroller(p, k) }
+
+priv fn Page.line_axis(p: Page, axis: nt.style.LineAxis, k: u64) -> bool {
+    let is_vertical = k < p.fragments.scrollers.len() && nt.style.is_vertical(p.styles.writing_mode(p.style_of_line(k)))
+    match axis { .X => true, .Y => false, .Block => is_vertical, .Inline => !is_vertical }
+}
+
+/// ComputeInset, after ResolveAuto: `auto` means the scroll padding.
+priv fn line_inset(p: Page, v: Option<nt.css.Value>, style: nt.base.StyleId, size: f64, axis: nt.style.LineAxis, is_x: bool, is_start: bool) -> f64 {
+    if v is .Some(x) { return (nt.style.length_in(x, size.to_f32()) ?? 0.0f32).to_f64() }
+    let base = nt.base.Lu.from_f64(size)
+    let pad = scroll_sides(p, style, nt.css.prop.SCROLL_PADDING_TOP, .Some(nt.base.Rect { x: nt.base.Lu.zero(), y: nt.base.Lu.zero(), w: base, h: base }))
+    let mode = p.styles.writing_mode(style)
+    let vertical = nt.style.is_vertical(mode)
+    // Whether the logical start is on the right or at the bottom.
+    let flips = if is_x == vertical { vertical && mode is .VerticalRl | .SidewaysRl } else { p.styles.text_of(style).rtl != (mode is .SidewaysLr) }
+    let side = if is_x { if is_start != flips { pad.left } else { pad.right } } else if is_start != flips { pad.top } else { pad.bottom }
+    side.to_f64()
+}
+
+/// The timeline that a name means for an element or one of its boxes: that of the element, or of the first one around it that
+/// has it. Answers what it is and whose. CSSAnimations::FindAncestorTimeline.
+priv fn Page.find_line(mut p: Page, name: view str, node: nt.base.NodeId, pseudo: nt.style.Pseudo) -> Option<(nt.style.LineKind, nt.base.NodeId, nt.style.Pseudo)> needs { nt.text.Shaper } {
+    let mine = if p.doc.tree_root(node) == nt.dom.ROOT { nt.dom.ROOT } else { p.tree_of(node, "animation-timeline") }
+    if pseudo != .None && p.styles.pseudo_of(node, pseudo) is .Some(id) && p.styles.declared_line(id, name) is .Some(k) { return .Some((k, node, pseudo)) }
+    let at = node
+    while !at.is_none() && at != nt.dom.ROOT {
+        let id = p.styles.of(at)
+        if p.styles.declared_line(id, name) is .Some(k) {
+            let theirs = p.tree_of(at, if k is .Scroll { .. } { "scroll-timeline-name" } else { "view-timeline-name" })
+            // One in a shadow tree sees names from outside, not the other way round.
+            if is_within(p.doc, mine, theirs) { return .Some((k, at, .None)) }
+            return .None
+        }
+        if p.styles.scopes_line(id, name) { return p.scoped_line(name, at) }
+        at = p.doc.flat_parent(at)
+    }
+    // CSSTimelineScopeGlobal: as if the document had `timeline-scope: all`.
+    p.scoped_line(name, nt.dom.ROOT)
+}
+
+/// Whether nobody has declared the name, and nobody around says with `timeline-scope` that it will be.
+pub fn Page.is_undeclared(mut p: Page, name: view str, node: nt.base.NodeId, pseudo: nt.style.Pseudo) -> bool needs { nt.text.Shaper } {
+    if p.find_line(name, node, pseudo).is_some() { return false }
+    let at = node
+    while !at.is_none() && at != nt.dom.ROOT {
+        if p.styles.scopes_line(p.styles.of(at), name) { return false }
+        at = p.doc.flat_parent(at)
+    }
+    true
+}
+
+/// The only timeline of that name in an element with `timeline-scope`, but not in another such one inside. DeferredTimeline.
+priv fn Page.scoped_line(mut p: Page, name: view str, top: nt.base.NodeId) -> Option<(nt.style.LineKind, nt.base.NodeId, nt.style.Pseudo)> {
+    let found: Option<(nt.style.LineKind, nt.base.NodeId, nt.style.Pseudo)> = .None
+    let at = p.doc.flat_next_in(top, top)
+    while !at.is_none() {
+        let id = if p.doc.kind(at) == .Element { p.styles.of(at) } else { nt.base.StyleId { raw: 0 } }
+        if p.styles.scopes_line(id, name) {
+            at = p.after_flat(at, top)
+            continue
+        }
+        if p.styles.declared_line(id, name) is .Some(k) {
+            if found.is_some() { return .None }
+            found = .Some((k, at, .None))
+        }
+        for g in p.styles.pseudos_of(at) {
+            if p.styles.declared_line(g.style, name) is .Some(k) {
+                if found.is_some() { return .None }
+                found = .Some((k, at, g.kind))
+            }
+        }
+        at = p.doc.flat_next_in(at, top)
+    }
+    found
+}
+
+/// What follows an element and all that is in it.
+priv fn Page.after_flat(p: Page, node: nt.base.NodeId, top: nt.base.NodeId) -> nt.base.NodeId {
+    let at = node
+    while !at.is_none() && at != top {
+        let next = p.doc.flat_next(at)
+        if !next.is_none() { return next }
+        at = p.doc.flat_parent(at)
+    }
+    nt.base.NodeId.none()
+}

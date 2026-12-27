@@ -124,6 +124,10 @@ priv fn idle_members() -> Vec<Member> {
     t
 }
 
+/// Stands for the interface of a stream among [[Moving.objects]], whose id is then its place in `values`.
+/// Streams are JavaScript, so the kind of each, from [[Moved.Stream]], is added to this.
+priv const STREAM: u32 = 0xffff_ff00
+
 /// What a `transfer` list names: the values themselves, and the objects of ours among them.
 /// `activation` is the `UserActivation` to send along, or 0.
 priv struct Moving { values: Vec<Value>, objects: Vec<ObjectRef>, activation: u32 = 0 }
@@ -154,6 +158,7 @@ priv fn transfer_list(c: Call, given: Arg, is_list: bool) -> Option<Moving> need
         return .None
     }
     let length = option(c, list, "length", mut bytes)?
+    let kinds: Option<str> = .None
     let i: u64 = 0
     while i < TRANSFER_MAX && i.to_f64() < length.number {
         let v = option(c, list, "$i", mut bytes)?
@@ -177,6 +182,18 @@ priv fn transfer_list(c: Call, given: Arg, is_list: bool) -> Option<Moving> need
                 return .None
             }
             out.objects.push(object)
+        } else if v.kind == OBJECT && known_net(c.host, c.world).raw != 0 {
+            // A digit for each value, which is 0 for one that isn't a stream.
+            if kinds.is_none() { kinds = .Some(ask_stream_part(c, "streamsIn", Value { raw: list.handle })?) }
+            let word = kinds ?? ""
+            if word.contains(" ") {
+                Js.throw_dom("DataCloneError", word)
+                return .None
+            }
+            // A page can change what arrays do, so the word may be anything.
+            let digit = if i < word.len() { word.byte(i).to_u32() } else { 0 }
+            let kind = if digit >= 48 && digit <= 51 { digit - 48 } else { 0 }
+            if kind != 0 { out.objects.push(ObjectRef { interface: STREAM + kind, id: i.to_u32() }) }
         }
         out.values.push(Value { raw: v.handle })
         i += 1
@@ -206,6 +223,45 @@ priv fn items_given(c: Call, list: Arg) -> Option<Arg> needs { Js } {
     .Some(Arg.undefined())
 }
 
+/// Calls the function `name` of the part for streams. `None` after throwing.
+priv fn call_stream_part(c: Call, name: view str, args: [Value]) -> Option<Value> needs { Js } {
+    let made = try {
+        let f = net_thing(c.host, c.world, name)?
+        defer Js.drop_value(f)
+        let this = Js.undefined()
+        defer Js.drop_value(this)
+        Js.call(c.world, f, this, args)?
+    }
+    match made {
+        .Ok(v) => .Some(v)
+        .Err(e) => {
+            rethrow(move e)
+            .None
+        }
+    }
+}
+
+/// What a function of the part for streams says of a value. `None` after throwing.
+priv fn ask_stream_part(c: Call, name: view str, v: Value) -> Option<str> needs { Js } {
+    let said = call_stream_part(c, name, [v])?
+    defer Js.drop_value(said)
+    let json = (try Js.to_json(c.world, said)).ok() ?? ""
+    .Some(json.replace("\"", ""))
+}
+
+/// Leaves a stream locked, and ports in its place. `None` after throwing.
+priv fn depart_stream(c: Call, v: Value, kind: u32) -> Option<Moved> needs { Js } {
+    let ports = call_stream_part(c, "sendStream", [v])?
+    defer Js.drop_value(ports)
+    let ends: Vec<ChannelEnd> = []
+    let bytes = std.bytes.Bytes.new()
+    for i in 0..(if kind == 3 { 2u64 } else { 1 }) {
+        let port = option(c, Arg { kind: OBJECT, handle: ports.raw, ..Arg.undefined() }, "$i", mut bytes)?
+        if depart(c.host, ObjectRef { interface: MESSAGE_PORT, id: port.at }) is .Port { end } { ends.push(end) }
+    }
+    .Some(.Stream { kind, ends })
+}
+
 /// Clones `v` and takes along what `transfer` names. `source` is the port that will send it.
 /// `None` after throwing. Runs JavaScript.
 priv fn make_message(c: Call, v: Value, transfer: Arg, source: Option<u32>, is_list: bool = false) -> Option<Message> needs { nt.paint.Raster, Js } {
@@ -218,6 +274,15 @@ priv fn make_message(c: Call, v: Value, transfer: Arg, source: Option<u32>, is_l
         }
     }
     for i in 0..moving.objects.len() {
+        if moving.objects[i].interface > STREAM {
+            let why = ask_stream_part(c, "whyHeld", moving.values[moving.objects[i].id.to_u64()])
+            if why != .Some("") {
+                Js.drop_packet(packet)
+                if why is .Some(w) { Js.throw_dom("DataCloneError", w) }
+                return .None
+            }
+            continue
+        }
         if refusal(c.host, moving.objects[i], i, source, true) is .Some((name, why)) {
             Js.drop_packet(packet)
             Js.throw_dom(name, why)
@@ -233,7 +298,17 @@ priv fn make_message(c: Call, v: Value, transfer: Arg, source: Option<u32>, is_l
         }
     }
     let moved: Vec<Moved> = []
-    for o in moving.objects { moved.push(depart(c.host, o)) }
+    for o in moving.objects {
+        if o.interface < STREAM {
+            moved.push(depart(c.host, o))
+            continue
+        }
+        let .Some(x) = depart_stream(c, moving.values[o.id.to_u64()], o.interface - STREAM) else {
+            drop_messages(c.host, [Message { packet, moved }])
+            return .None
+        }
+        moved.push(move x)
+    }
     for id in copied {
         let from = bitmap_of(c, Arg { kind: OBJECT, at: id, len: IMAGE_BITMAP + 1, ..Arg.undefined() })
         moved.push(.Bitmap { picture: nt.canvas.Picture { image: nt.paint.Raster.copy_canvas(from.image), ..from } })
@@ -310,6 +385,22 @@ priv fn arrive(h: Host, world: World, x: Moved) -> Value needs { Js } {
             Js.object(world, ObjectRef { interface: MESSAGE_PORT, id })
         }
         .Bitmap { picture } => object_for(h, world, IMAGE_BITMAP, .Bitmap { picture })
+        .Stream { kind, ends } => {
+            let args = [Js.number(kind.to_f64())].to_vec()
+            for end in ends { args.push(arrive(h, world, .Port { end })) }
+            defer { for v in args { Js.drop_value(v) } }
+            match try net_thing(h, world, "heardStream") {
+                .Ok(f) => {
+                    let made = call_own(h, world, f, args)
+                    Js.drop_value(f)
+                    made ?? Js.undefined()
+                }
+                .Err(e) => {
+                    report(h, move e)
+                    Js.undefined()
+                }
+            }
+        }
         .Canvas { width, height, shown_on, lang, rtl } => {
             let own = h.with_web({ mut w => w.inbox })
             // Back on the page that shows it, it draws there at once.

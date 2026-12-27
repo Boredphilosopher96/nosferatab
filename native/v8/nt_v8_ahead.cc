@@ -22,7 +22,7 @@ using Compiler = v8::ScriptCompiler;
 // The text of one script in one piece.
 class Text final : public Compiler::FlexibleExternalSourceStream {
  public:
-  explicit Text(const std::string &utf8) : from_(utf8) {}
+  explicit Text(std::string_view utf8) : from_(utf8) {}
   Chunk GetNextChunk() override {
     using Encoding = Compiler::FlexibleExternalSourceStream::ChunkEncoding;
     if (given_) return Chunk(nullptr, length_, 0, Encoding::kOneByte);
@@ -53,7 +53,7 @@ class Text final : public Compiler::FlexibleExternalSourceStream {
       wide_.push_back(uint16_t(c));
     }
   }
-  const std::string &from_;
+  std::string_view from_;
   std::vector<uint16_t> wide_;
   size_t length_ = 0;
   bool given_ = false;
@@ -64,13 +64,16 @@ struct Ahead {
   enum State { kQueued = 1, kRunning, kDone };  // as nt_v8_is_ahead tells
   uint64_t id;
   bool module;
-  std::string text;
+  std::shared_ptr<const SharedText> shared;
+  std::string own;  // without `shared`
+  std::string_view text;
   alignas(Compiler::StreamedSource) unsigned char room[sizeof(Compiler::StreamedSource)];
   Compiler::ScriptStreamingTask *task = nullptr;
   State state = kQueued;  // guarded by the queue's lock
 
   Compiler::StreamedSource *source() { return reinterpret_cast<Compiler::StreamedSource *>(room); }
-  Ahead(v8::Isolate *iso, uint64_t i, bool m, std::string_view t) : id(i), module(m), text(t) {
+  Ahead(v8::Isolate *iso, uint64_t i, bool m, std::shared_ptr<const SharedText> s, std::string_view t) : id(i), module(m), shared(std::move(s)), own(shared ? std::string_view() : t) {
+    text = shared ? std::string_view(shared->bytes).substr(0, shared->code) : own;
     nt_streamed_source(room, new Text(text));
     task = Compiler::StartStreaming(iso, source(), m ? v8::ScriptType::kModule : v8::ScriptType::kClassic, Compiler::kNoCompileOptions, nullptr, nullptr);
   }
@@ -101,7 +104,7 @@ Queue &queue() {
 }
 bool start_thread();
 // Has another thread get ready for what the script names, while this one compiles.
-void look_for_locales(Queue &q, const std::string &text) {
+void look_for_locales(Queue &q, std::string_view text) {
   bool numbers = text.find("NumberFormat") != text.npos || text.find("toLocaleString") != text.npos;
   bool dates = text.find("DateTimeFormat") != text.npos || text.find("toLocaleDateString") != text.npos;
   std::lock_guard<std::mutex> hold(q.lock);
@@ -177,8 +180,8 @@ void nt_ahead_end(nt_v8_rt *rt) {
     nt_ahead_forget(rt);
   }
 }
-bool nt_ahead_take(nt_v8_rt *rt, std::string_view text, bool module, const std::function<void(v8::ScriptCompiler::StreamedSource *)> &use) {
-  auto i = std::find_if(rt->ahead.begin(), rt->ahead.end(), [&](Ahead *a) { return a->module == module && a->text == text; });
+bool nt_ahead_take(nt_v8_rt *rt, const std::shared_ptr<const SharedText> &shared, std::string_view text, bool module, const std::function<void(v8::ScriptCompiler::StreamedSource *)> &use) {
+  auto i = std::find_if(rt->ahead.begin(), rt->ahead.end(), [&](Ahead *a) { return a->module == module && a->shared == shared && (shared || a->text == text); });
   // This thread must not wait for one that still works, since that one may wait for a collection here.
   if (i == rt->ahead.end()) return false;
   Ahead *a = *i;
@@ -202,13 +205,13 @@ void nt_v8_ahead(nt_v8_rt *rt, uint64_t id, const uint8_t *text, size_t len, con
   size_t all = len;
   for (Ahead *a : rt->ahead) all += a->text.size();
   if (all > kMostText) nt_ahead_forget(rt);
-  auto *a = new Ahead(rt->iso, id, module, {reinterpret_cast<const char *>(text), len});
+  auto *a = new Ahead(rt->iso, id, module, nt_share_text(rt, text, len), {reinterpret_cast<const char *>(text), len});
   if (!a->task) { delete a; return; }
   rt->ahead.push_back(a);
   Queue &q = queue();
   std::lock_guard<std::mutex> hold(q.lock);
   // The longest first, or the others would all be done and wait for it.
-  q.jobs.insert(std::find_if(q.jobs.begin(), q.jobs.end(), [&](Ahead *b) { return b->text.size() < len; }), a);
+  q.jobs.insert(std::find_if(q.jobs.begin(), q.jobs.end(), [&](Ahead *b) { return b->text.size() < a->text.size(); }), a);
   if (q.threads < most_threads() && start_thread()) q.threads++;
 }
 int32_t nt_v8_is_ahead(nt_v8_rt *rt, uint64_t id, uint32_t wait_us) {

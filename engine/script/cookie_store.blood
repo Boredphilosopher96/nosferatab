@@ -5,11 +5,15 @@ namespace nt.script
 const COOKIE_LIST: u32 = 0x5b28
 const COOKIE_PUT: u32 = 0x5b29
 const COOKIE_WATCH: u32 = 0x5b2a
+const COOKIE_HOME: u32 = 0x5b2b
+const COOKIE_NEWS: u32 = 0x5b2c
 
 priv fn cookie_members_inside(mut t: Vec<Member>) {
-    m(mut t, "__cookieList", "", COOKIE_LIST)
+    m(mut t, "__cookieList", "S", COOKIE_LIST)
     m(mut t, "__cookiePut", "S", COOKIE_PUT)
     m(mut t, "__cookieWatch", "", COOKIE_WATCH)
+    m(mut t, "__cookieHome", "", COOKIE_HOME)
+    m(mut t, "__cookieNews", "l", COOKIE_NEWS)
 }
 
 /// Where the cookies of the page are, and as whom it asks for them. A page without a network has none.
@@ -24,7 +28,7 @@ priv fn cookie_standing(h: Host, url: nt.net.Url) -> (nt.net.Origin, Option<nt.n
 }
 
 priv fn cookie_store_call(c: Call, args: [Arg], text: view str) needs { Js } {
-    let (url, sealed) = c.host.page.with({ mut p => (if p.url.scheme == "about" { p.asker() } else { p.url.clone() }, p.sealed.is_some()) }) ?? (nt.net.Url.blank(), true)
+    let (url, sealed) = c.host.page.with({ mut p => (p.cookie_url(), p.sealed.is_some()) }) ?? (nt.net.Url.blank(), true)
     if sealed { return Js.throw_dom("SecurityError", "Access to the CookieStore API is denied in this context.") }
     let now = wall_ms(c.host)
     let (net, owner) = jar_of(c.host)
@@ -32,6 +36,8 @@ priv fn cookie_store_call(c: Call, args: [Arg], text: view str) needs { Js } {
     match c.op {
         COOKIE_LIST => {
             // Name, value, domain, path, end in ms, whether secure, SameSite, and whether partitioned, for each.
+            // A service worker can ask for those of another address of its own.
+            if crew_of(c.host) != 0 && nt.net.Url.parse(arg_text(args, 0, text), .None) is .Some(to) && nt.net.same_origin(to, url) { url = to }
             let out: Vec<Value> = []
             for x in net.with({ mut s => s.with_context(s.context_of(owner), { mut x => x.cookies.script_list(url, now, site, partition) }) ?? [] }) ?? [] {
                 for s in [x.name, x.value] { out.push(Js.text(s)) }
@@ -44,15 +50,31 @@ priv fn cookie_store_call(c: Call, args: [Arg], text: view str) needs { Js } {
             }
             ret_values(c, out)
         }
+        COOKIE_HOME => Js.ret_text(url.without_fragment())
         COOKIE_PUT => {
             let is_done = net.with({ mut s => s.with_context(s.context_of(owner), { mut x => x.cookies.set_from_script(url, arg_text(args, 0, text), now, site, partition) }) ?? false }) ?? false
             if is_done { wake_store(c.host) }
             Js.ret_bool(is_done)
         }
         COOKIE_WATCH => {
-            let version = net.with({ mut s => s.with_context(s.context_of(owner), { mut x => x.cookies.version }) ?? 0 }) ?? 0
-            let _ = c.host.with_web({ mut w => w.cookies_seen = .Some(version) })
-            Js.ret_undefined()
+            let count = net.with({ mut s => s.with_context(s.context_of(owner), { mut x => x.cookies.watch() }) ?? 0 }) ?? 0
+            let _ = c.host.with_web({ mut w => w.cookies_seen = .Some(count) })
+            Js.ret_number(count.to_f64())
+        }
+        COOKIE_NEWS => {
+            // How many changes there were, and the items of events for those after the first `args[0]`.
+            let from = arg_u32(args, 0).to_u64()
+            let news = net.with() { mut s =>
+                s.with_context(s.context_of(owner)) { mut x =>
+                    let out: Vec<str> = []
+                    for n in x.cookies.changes_from(from) {
+                        let k = n.cookie
+                        if k.is_for(url) && (k.partition.is_none() || k.partition == partition) && (site == .SameSite || k.same_site == .None) { out.push("{${change_json(n)}}") }
+                    }
+                    "[${x.cookies.count_changes()},[${std.text.join(out, ",")}]]"
+                }
+            } ?? Option.None
+            Js.ret_text(news ?? "[0,[]]")
         }
         _ => Js.throw_type("Illegal invocation")
     }
@@ -69,25 +91,22 @@ fn wake_store(h: Host) {
 fn has_new_cookies(h: Host) -> bool {
     let .Some(.Some(seen)) = h.with_web({ mut w => w.cookies_seen }) else { return false }
     let (net, owner) = jar_of(h)
-    let version = net.with({ mut s => s.with_context(s.context_of(owner), { mut x => x.cookies.version }) ?? seen }) ?? seen
-    if version == seen { return false }
-    let _ = h.with_web({ mut w => w.cookies_seen = .Some(version) })
+    let count = net.with({ mut s => s.with_context(s.context_of(owner), { mut x => x.cookies.count_changes() }) ?? seen }) ?? seen
+    if count == seen { return false }
+    let _ = h.with_web({ mut w => w.cookies_seen = .Some(count) })
     true
 }
 
 pub const COOKIE_SETUP: str = r#"inside => {
   const secret = {}, { defineProperty, getOwnPropertyDescriptor } = Object;
-  const [list, put, watch, hook, later, fire] = ['__cookieList', '__cookiePut', '__cookieWatch', '__dbHook', '__dbLater', '__dbFire'].map(name => inside[name].bind(inside));
+  const [list, put, watch, news, home, hook, later, fire] = ['__cookieList', '__cookiePut', '__cookieWatch', '__cookieNews', '__cookieHome', '__dbHook', '__dbLater', '__dbFire'].map(name => inside[name].bind(inside));
   const text = v => `${v}`.toWellFormed();
-  // A cookie that doesn't say its SameSite counts as lax, but an event about its end tells the difference.
-  const unset = new WeakSet();
-  const read = () => {
-    const all = list(), out = [];
+  // A cookie that doesn't say its SameSite counts as lax.
+  const read = (url = '') => {
+    const all = list(url), out = [];
     for (let i = 0; i < all.length; i += 8) {
       const [name, value, domain, path, expires, secure, sameSite, partitioned] = all.slice(i, i + 8);
-      const item = { domain, expires, name, partitioned, path, sameSite: sameSite ?? 'lax', secure, value };
-      if (sameSite === null) unset.add(item);
-      out.push(item);
+      out.push({ domain, expires, name, partitioned, path, sameSite: sameSite ?? 'lax', secure, value });
     }
     return out;
   };
@@ -96,6 +115,8 @@ pub const COOKIE_SETUP: str = r#"inside => {
   // A sandbox without an origin has no cookies either.
   const may = what => { try { read(); } catch { throw new DOMException(`Failed to execute '${what}' on 'CookieStore': Access to the CookieStore API is denied in this context.`, 'SecurityError'); } };
   const isPage = 'Window' in globalThis;
+  let here;
+  try { here = new URL(home()); } catch { here = new URL(location.href); }
   const member = (given, name, what, type) => {
     if (given[name] === undefined) throw wrong(what, `Failed to read the '${name}' property from '${type}': Required member is undefined.`);
     return text(given[name]);
@@ -114,13 +135,13 @@ pub const COOKIE_SETUP: str = r#"inside => {
     for (const prefix of ['__Host-Http-', '__Http-']) if (what === 'set' && low.startsWith(prefix.toLowerCase())) throw wrong(what, `Cookies with "${prefix}" prefix cannot be set using the CookieStore API.`);
     if (domain !== null) {
       if (domain.startsWith('.')) throw wrong(what, 'Cookie domain cannot start with "."');
-      const host = location.hostname;
+      const host = here.hostname;
       if (!domain || host !== domain.toLowerCase() && !host.endsWith('.' + domain.toLowerCase())) throw wrong(what, 'Cookie domain must domain-match current host');
       if (low.startsWith('__host-')) throw wrong(what, 'Cookies with "__Host-" prefix cannot have a domain');
     }
     if (path && !path.startsWith('/')) throw wrong(what, 'Cookie path must start with "/"');
     // Without one, it is the folder of the page.
-    path ||= location.pathname.replace(/\/[^/]*$/, '') || '/';
+    path ||= here.pathname.replace(/\/[^/]*$/, '') || '/';
     if (low.startsWith('__host-') && path !== '/') throw wrong(what, 'Cookies with "__Host-" prefix cannot have a non-"/" path');
     const isBad = /[\0-\x08\x0a-\x1f\x7f;]/, size = s => encodeURI(s).replace(/%../g, '.').length;
     // Without both, the line would be no cookie at all.
@@ -137,25 +158,6 @@ pub const COOKIE_SETUP: str = r#"inside => {
   // The answers of Chromium come from another process, so never at once.
   const soon = v => new Promise(resolve => later(() => resolve(v)));
 
-  let last = [];
-  const look = store => {
-    let now;
-    try { now = read(); } catch { return; }
-    const same = (a, b) => a.name === b.name && a.partitioned === b.partitioned && a.path === b.path && a.domain === b.domain;
-    const tell = init => later(() => fire(new CookieChangeEvent('change', init), () => {}, store));
-    for (const old of last) {
-      if (now.some(c => same(c, old))) continue;
-      const { value, expires, ...rest } = old;
-      if (unset.has(old)) delete rest.sameSite;
-      tell({ deleted: [rest] });
-    }
-    for (const c of now) {
-      const old = last.find(o => same(o, c));
-      if (!old || old.value !== c.value || old.expires !== c.expires || old.sameSite !== c.sameSite || old.secure !== c.secure) tell({ changed: [c] });
-    }
-    last = now;
-  };
-
   class CookieStore extends EventTarget {
     #own = true; #onchange = null;
     constructor(given) { if (given !== secret) throw new TypeError("Failed to construct 'CookieStore': Illegal constructor"); super(); }
@@ -164,12 +166,13 @@ pub const COOKIE_SETUP: str = r#"inside => {
       if (!args.length || given === undefined || given === null) return read();
       let name = options ? given.name : given, url = options ? given.url : undefined;
       if (url !== undefined) {
-        const to = URL.parse(text(url), document.baseURI);
-        if (isPage ? to?.href.split('#')[0] !== location.href.split('#')[0] : to?.origin !== location.origin) throw wrong(what, isPage ? 'URL must match the document URL' : 'URL must be within the scope');
+        url = URL.parse(text(url), here)?.href.split('#')[0];
+        // Chromium compares with the address of the script, not with the scope.
+        if (isPage ? url !== here.href : !url?.startsWith(here.href)) throw wrong(what, isPage ? 'URL must match the document URL' : 'URL must be within Service Worker scope');
       }
-      if (name === undefined) return read();
+      if (name === undefined) return read(url);
       name = trim(text(name));
-      return read().filter(c => c.name === name);
+      return read(url).filter(c => c.name === name);
     }
     async delete(name) {
       if (!(isObject(this) && #own in this)) throw wrong('delete', 'Illegal invocation');
@@ -230,7 +233,9 @@ pub const COOKIE_SETUP: str = r#"inside => {
     get changed() { return this.#changed; }
     get deleted() { return this.#deleted; }
   }
-  for (const [C, order] of [[CookieStore, 'delete get getAll set onchange'], [CookieChangeEvent, 'changed deleted']]) {
+  // Workers get news in events of their own scope.
+  if (!isPage) delete CookieStore.prototype.onchange;
+  for (const [C, order] of isPage ? [[CookieStore, 'delete get getAll set onchange'], [CookieChangeEvent, 'changed deleted']] : [[CookieStore, 'delete get getAll set']]) {
     for (const key of order.split(' ')) defineProperty(C.prototype, key, { ...getOwnPropertyDescriptor(C.prototype, key), enumerable: true });
     defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
     defineProperty(globalThis, C.name, { value: C, writable: true, configurable: true, enumerable: false });
@@ -239,8 +244,19 @@ pub const COOKIE_SETUP: str = r#"inside => {
   for (const [name, length] of [['delete', 1], ['get', 0], ['getAll', 0], ['set', 1]]) defineProperty(CookieStore.prototype[name], 'length', { value: length, configurable: true });
   const store = new CookieStore(secret);
   // In a sandbox there is nothing to watch.
-  try { last = read(); watch(); } catch { }
-  hook(() => look(store));
-  const own = { get cookieStore() { return store; } };
+  if (isPage) {
+    try {
+      let heard = watch();
+      hook(() => {
+        const [count, all] = JSON.parse(news(heard));
+        heard = count;
+        for (const init of all) later(() => fire(new CookieChangeEvent('change', init), () => {}, store));
+      });
+    } catch { }
+  }
+  const own = { get cookieStore() {
+    if (this !== undefined && this !== globalThis) throw new TypeError('Illegal invocation');
+    return store;
+  } };
   defineProperty(globalThis, 'cookieStore', { ...getOwnPropertyDescriptor(own, 'cookieStore'), enumerable: true, configurable: true });
 }"#

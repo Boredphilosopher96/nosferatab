@@ -139,14 +139,16 @@ build_v8() {
   # The rest is as in the library's own arguments, which are next to it with .gn at the end of the name.
   local defs=(-DV8_COMPRESS_POINTERS -DV8_COMPRESS_POINTERS_IN_SHARED_CAGE -DV8_31BIT_SMIS_ON_64BIT_ARCH -DV8_ENABLE_SANDBOX
     -DV8_ARRAY_BUFFER_INTERNAL_FIELD_COUNT=0 -DV8_ARRAY_BUFFER_VIEW_INTERNAL_FIELD_COUNT=0 -DV8_PROMISE_INTERNAL_FIELD_COUNT=0)
-  for src in nt_v8 nt_v8_ahead nt_v8_cbor nt_v8_code nt_v8_inspector nt_v8_watch; do
+  # The library with V8's checks (native/deps/v8/build.sh DIR checks) has larger classes in its headers.
+  if grep -q "^v8-lib|$os|.*-checks" "$here/lock.txt"; then defs+=(-DV8_ENABLE_MEMORY_ACCOUNTING_CHECKS); fi
+  for src in nt_v8 nt_v8_ahead nt_v8_cbor nt_v8_code nt_v8_inspector nt_v8_sources nt_v8_watch; do
     # $want has all that this library is made from. Kept bytecode is only good for the same one.
     compile "$tmp" "$native/v8/$src.cc" -isystem "$inc" "${defs[@]}" "-DNT_V8_BUILD=\"$want\""
   done
   # V8's Temporal is a Rust library that rusty_v8 leaves to its embedder.
   CARGO_TARGET_DIR=$cache/cargo cargo build --quiet --release --locked --target $rust_target --manifest-path "$here/temporal/Cargo.toml"
   seal "$native/v8/lib/libnt_v8.a" "$native/v8/nt_v8.h" nt_v8_ \
-    "$tmp/nt_v8.o" "$tmp/nt_v8_ahead.o" "$tmp/nt_v8_cbor.o" "$tmp/nt_v8_code.o" "$tmp/nt_v8_inspector.o" "$tmp/nt_v8_watch.o" "$tmp/libv8.a" "$cache/cargo/$rust_target/release/libnt_temporal.a"
+    "$tmp/nt_v8.o" "$tmp/nt_v8_ahead.o" "$tmp/nt_v8_cbor.o" "$tmp/nt_v8_code.o" "$tmp/nt_v8_inspector.o" "$tmp/nt_v8_sources.o" "$tmp/nt_v8_watch.o" "$tmp/libv8.a" "$cache/cargo/$rust_target/release/libnt_temporal.a"
   if [ $os = macos ]; then
     clang -arch arm64 -O2 -Wall -Werror -c "$native/v8/nt_v8_rust.c" -o "$tmp/nt_v8_rust.o"
     ar rcs "$native/v8/lib/libnt_v8.a" "$tmp/nt_v8_rust.o"
@@ -210,14 +212,22 @@ skia_file() {
     -ffunction-sections -fdata-sections "${more[@]}" -include "$here/skia/config.h" -I. $inc -c "$from" -o "$dir/$(basename "${1%.*}").o"
 }
 build_skia() {
-  local tmp=$1 src lib webp sk
+  local tmp=$1 src lib angle webp sk
   src=$(headers skia-source /include/ /src/ /modules/skcms/ /LICENSE)
   sk=$(skia_libs "$(unpacked_skia)")
   lib=$(skia_archive "$src" "$sk/libskia.a")
+  angle=$(headers angle-headers /include/ /LICENSE)/include
   webp=$(headers webp-headers /src/webp/ /COPYING)/src
-  for file in "$native"/skia/*.cc; do compile "$tmp" "$file" -include "$here/skia/config.h" -isystem "$src" -isystem "$webp"; done
+  # What draws WebGL, by native/deps/gl/build.sh.
+  if [ -n "$(locked gl 3)" ]; then
+    gunzip -c "$(file gl)" > "$tmp/angle.o"
+  else
+    echo "no WebGL: lock.txt has no gl row for $os" >&2
+    "$cxx" "${flags[@]}" -c "$here/gl/none.cc" -o "$tmp/angle.o"
+  fi
+  for file in "$native"/skia/*.cc; do compile "$tmp" "$file" -include "$here/skia/config.h" -isystem "$src" -isystem "$angle" -isystem "$webp"; done
   # Its HarfBuzz leaves out of the fonts in a PDF file what the text doesn't use.
-  seal "$native/skia/lib/libnt_sk.a" "$native/skia/nt_sk.h" nt_sk_ "$tmp"/nt_sk*.o "$lib" "$sk/libskshaper.a"
+  seal "$native/skia/lib/libnt_sk.a" "$native/skia/nt_sk.h" nt_sk_ "$tmp"/nt_sk*.o "$tmp/angle.o" "$lib" "$sk/libskshaper.a"
 }
 build_text() {
   local tmp=$1 sk hb icu symbol section
@@ -279,7 +289,7 @@ build_crypto() {
 for lib in "$@"; do
   case $lib in v8|skia|text|crypto) ;; *) echo "native/deps: no library named $lib" >&2; exit 2 ;; esac
   stamp=$native/$lib/lib/stamp
-  want=$( (cat "$here/lock.txt" "$here/build.sh" "$here"/temporal/Cargo.* "$here"/icu/* "$here"/skia/*.* "$here"/skia/third_party/* "$native/$lib"/*.c* "$native/$lib"/*.h "$native/skia/nt_sk.h"; "$cxx" --version) | sha256 | cut -d' ' -f1)
+  want=$( (cat "$here/lock.txt" "$here/build.sh" "$here"/temporal/Cargo.* "$here"/icu/* "$here/gl/none.cc" "$here"/skia/*.* "$here"/skia/third_party/* "$native/$lib"/*.c* "$native/$lib"/*.h "$native/skia/nt_sk.h"; "$cxx" --version) | sha256 | cut -d' ' -f1)
   if [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$want" ]; then echo "$lib: up to date"; continue; fi
   work=$(mktemp -d)
   trap 'rm -rf "$work"' EXIT

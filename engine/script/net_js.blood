@@ -350,7 +350,7 @@ const streams = () => {
   if (madeStreams) return madeStreams;
   madeStreams = loadStreams(null)(expose, isShared);
   const { ReadableStream, WritableStream, TransformStream } = madeStreams;
-  markHosted([ReadableStream.prototype, WritableStream.prototype, TransformStream.prototype]);
+  markHosted([ReadableStream.prototype, WritableStream.prototype, TransformStream.prototype], true);
   return madeStreams;
 };
 /** While nothing made a stream, nothing is one. */
@@ -1007,7 +1007,7 @@ const fromBlobs = b => { ofBlobs.add(b); return b; };
 const bodyOf = init => {
   if (isStream(init)) {
     if (streams().isLocked(init) || streams().isDisturbed(init)) throw new TypeError('Response body object should not be disturbed or locked');
-    return { stream: init, type: null };
+    return { stream: init, type: null, made: true };
   }
   if (isA(blobsPart, 'Blob', init)) return { bytes: fromBlobs(blobsPart().rawBytes(init)), type: init.type || null };
   if (isBytes(init)) return { bytes: viewOf(init).slice(), type: null };
@@ -1016,14 +1016,15 @@ const bodyOf = init => {
   return { bytes: encode(text(init)), type: 'text/plain;charset=UTF-8' };
 };
 /** Never settles with the bytes themselves, whose `then` a page could make up. */
-const collect = (stream, convert) => {
+const collect = (stream, convert, made) => {
   const chunks = [];
   let size = 0;
   return streams().drain(stream, chunk => {
     if (!(chunk instanceof Uint8Array)) throw new TypeError('Received non-Uint8Array chunk');
     if ((size += chunk.length) > MAX_BODY) throw tooLong();
     chunks.push(chunk);
-  }).then(() => convert(join(chunks)), cutShort);
+  // What went wrong in a page's own stream stays with it.
+  }).then(() => convert(join(chunks)), made ? () => { throw new TypeError('Failed to fetch'); } : cutShort);
 };
 const states = new WeakMap();
 const isUsed = s => s.used || !!s.body?.stream && streams().isDisturbed(s.body.stream);
@@ -1044,7 +1045,7 @@ const consume = (owner, name, convert, asText = false) => {
     if (b?.feed?.failed) cutShort(b.feed.error);
     checkUnread(s, name);
     s.used = b !== null;
-    if (b?.stream) return collect(b.stream, asText ? all => convert(utf8(all)) : convert);
+    if (b?.stream) return collect(b.stream, asText ? all => convert(utf8(all)) : convert, b.made);
     if (b?.feed) return (asText ? b.feed.text() : b.feed.all()).then(convert, cutShort);
     return Promise.resolve(convert(asText ? b ? utf8(b.bytes) : '' : b ? b.bytes : new Uint8Array(0)));
   } catch (e) { return Promise.reject(e); }
@@ -1116,8 +1117,8 @@ const cloneBody = s => {
   if (!b) return null;
   if (b.bytes && !b.stream) return { bytes: b.bytes, type: b.type };
   const [one, two] = streams().tee(b.stream ?? b.feed.stream());
-  s.body = { stream: one, type: b.type };
-  return { stream: two, type: b.type };
+  s.body = { stream: one, type: b.type, made: b.made };
+  return { stream: two, type: b.type, made: b.made };
 };
 return { Feed, ofBlobs, bodyOf, collect, states, takeAll, isUsed, isHeld, isHidden, truthOf, lastOf, blobType, withBody, cloneBody };
 });
@@ -1426,9 +1427,16 @@ class XMLHttpRequestUpload extends XMLHttpRequestEventTarget {
 }
 expose(XMLHttpRequestUpload);
 const PROGRESS_EVERY = 50;
+// Milliseconds after which a timer counts as held up.
+const LATE = 20;
 const Serializer = inDocument ? XMLSerializer : null;
+// Also of another window, whose classes are not this one's.
+const nodeKind = inDocument ? Object.getOwnPropertyDescriptor(Node.prototype, 'nodeType').get : null;
+const isDocument = v => { try { return nodeKind !== null && nodeKind.call(v) === 9; } catch { return false; } };
+// Documents for pictures and plain text count as HTML.
+const isXml = body => /[/+]xml$/.test(body.contentType);
 const markupOf = body => {
-  if (body.contentType !== 'text/html') return new Serializer().serializeToString(body);
+  if (isXml(body)) return new Serializer().serializeToString(body);
   let all = '';
   for (let n = body.firstChild; n; n = n.nextSibling) all += n.outerHTML ?? new Serializer().serializeToString(n);
   return all;
@@ -1516,7 +1524,13 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
   }
   #arm() {
     clearTimeout(this.#timer);
-    if (this.#timeout && this.#stop) this.#timer = setTimeout(() => this.#lose('timeout'), Math.max(0, this.#timeout - (performance.now() - this.#start)));
+    if (!this.#timeout || !this.#stop) return;
+    const end = this.#start + this.#timeout, turn = this.#turn;
+    this.#timer = setTimeout(() => {
+      // While a script kept the page busy, the answer may have come. It gets its turn first.
+      if (performance.now() - end < LATE) this.#lose('timeout');
+      else this.#timer = setTimeout(() => { if (turn === this.#turn) this.#lose('timeout'); }, LATE);
+    }, Math.max(0, end - performance.now()));
   }
   /** Ends without an answer. */
   #lose(why) {
@@ -1529,19 +1543,22 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
     this.#to(4);
     if (turn !== this.#turn) return;
     if (uploading && this.#watched) { tell(this.#upload, why, 0, 0); tell(this.#upload, 'loadend', 0, 0); }
+    // Also when a listener has sent another request by now.
     tell(this, why, 0, 0);
-    if (turn === this.#turn) tell(this, 'loadend', 0, 0);
+    tell(this, 'loadend', 0, 0);
   }
   send(body = null) {
     if (this.#state !== 1) throw new DOMException("Failed to execute 'send' on 'XMLHttpRequest': The object's state must be OPENED.", 'InvalidStateError');
     if (this.#sent) throw new DOMException("Failed to execute 'send' on 'XMLHttpRequest': The object's state must be OPENED.", 'InvalidStateError');
     let given = null;
     if (body !== null && body !== undefined && this.#method !== 'GET' && this.#method !== 'HEAD') {
-      if (typeof Document !== 'undefined' && body instanceof Document) given = { bytes: encode(markupOf(body)), type: `${body.contentType === 'text/html' ? 'text/html' : 'application/xml'};charset=UTF-8` };
+      if (isDocument(body)) given = { bytes: encode(markupOf(body)), type: `${isXml(body) ? 'application/xml' : 'text/html'};charset=UTF-8` };
       else {
         if (isShared(body)) throw new TypeError("Failed to convert value to 'ArrayBuffer'.");
         if (isShared(body.buffer)) throw new TypeError("Failed to execute 'send' on 'XMLHttpRequest': The provided ArrayBufferView value must not be shared.");
         given = bodiesPart().bodyOf(body);
+        // Turning it into text ran code of the page.
+        if (this.#state !== 1 || this.#sent) throw new DOMException("Failed to execute 'send' on 'XMLHttpRequest': The object's state must be OPENED.", 'InvalidStateError');
       }
       const named = this.#headers.get('content-type');
       if (named === null) { if (given.type) this.#headers.append('Content-Type', given.type); }
@@ -1600,7 +1617,11 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
         tell(this, 'load', this.#size, total);
         if (turn === this.#turn) tell(this, 'loadend', this.#size, total);
       },
-      failed: why => { if (turn === this.#turn) this.#lose(why === STOPPED ? 'abort' : 'error'); },
+      failed: why => {
+        if (turn !== this.#turn) return;
+        // `window.stop()` returns before the page hears of it, and may ask anew until then.
+        if (why === STOPPED) setTimeout(() => { if (turn === this.#turn) this.#lose('abort'); }); else this.#lose('error');
+      },
     });
     this.#arm();
   }
@@ -1679,7 +1700,7 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
     if (this.#made === undefined) {
       const [type] = this.#kind(), isMarkup = type === 'text/xml' || type === 'application/xml' || type.endsWith('+xml') || type === 'text/html' && this.#type === 'document';
       // HTML is only read as a document for those who ask for one.
-      this.#made = isMarkup && inDocument && this.#size ? readDocument(this.#words(), type, this.#from) : null;
+      this.#made = isMarkup && inDocument && (this.#size || type === 'text/html') ? readDocument(this.#words(), type, this.#from) : null;
     }
     return this.#made;
   }
@@ -2217,6 +2238,8 @@ return name => {
   // For the Cache API and service workers.
   if (name === 'inner') return { states: bodiesPart().states, takeAll: bodiesPart().takeAll, lastOf: bodiesPart().lastOf, isHidden: bodiesPart().isHidden, wantTruth, revive: responsesPart().revive, headerList: headersPart().headerList };
   if (name === 'files') return blobsPart();
+  // While nothing made a stream, a list has none.
+  if (name === 'streamsIn' && madeStreams === null) return () => '';
   if (name === 'webkitURL') name = 'URL';
   for (const [have, names] of homes) if (names.includes(name)) return have()[name];
   return streams()[name];

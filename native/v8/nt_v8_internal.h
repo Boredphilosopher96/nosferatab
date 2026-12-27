@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -183,7 +184,10 @@ struct Loan {
   uint32_t step = 0, list_at = 0;  // Wrapper::at of the list
   size_t list_count = 0;
   const World *owner = nullptr;  // of the script
-  uint32_t world = UINT32_MAX;
+  uint32_t seat = UINT32_MAX;  // the owner's, or one that no wrapper has
+  // `document.activeElement` when the host was last asked, 0 for null.
+  uint32_t active = kNotAsked;
+  static constexpr uint32_t kNotAsked = UINT32_MAX;
 };
 struct Interface {
   uint32_t blank = 0;          // the identity of a new object whose constructor has not answered yet
@@ -215,6 +219,7 @@ struct World {
   nt_v8_rt *rt;
   Group *group;
   uint32_t id;
+  uint32_t seat = 31;  // from its globals on, see nt_v8_rt::seats
   bool main;  // the first of its group
   bool worker = false;
   bool bequeaths = false;  // see nt_v8_bequeath
@@ -233,8 +238,10 @@ struct World {
   std::vector<Tried> barred;  // who tried, or did where that is only watched
   uint64_t loaded = 0;      // the groups of late members that are here, one bit each
   std::unordered_map<uint32_t, v8::Global<v8::Function>> makers;  // by group, see Method::each
+  std::vector<v8::Global<Value>> stand_ins;  // by interface: what its setup put in its place, or nothing
   std::vector<v8::Global<v8::Object>> patterns;  // by interface: an object to copy, which no script sees
   v8::Global<v8::Object> own[4];  // the same by Own
+  size_t born = 0;  // the heap's size when it was opened
   size_t ended = 0;  // wrappers of nodes that went since give_back made `nodes` smaller
   // By node id: the slot that V8 keeps for the wrapper's handle, or null. So a getter goes from a node to
   // its object without the row, whose place the object knows.
@@ -391,8 +398,20 @@ struct Kept { uint32_t tmpl, ready; };
 // A long script or module that ran. Its compiled code, with every function that ran, stays when its
 // page goes: a program that is tested loads the same bundle over and over. V8's own cache loses it with
 // each full collection, and has none for modules.
+// The text of a long script, see nt_v8_sources.cc.
+constexpr size_t kShareText = 2 << 10;
+struct Shared;
+struct SharedText {
+  std::shared_ptr<const Shared> all;
+  std::string_view bytes;
+  size_t code;   // the first so many bytes are what V8 compiles, and after them comes at most a source map
+  size_t units;  // of UTF-16 in the code
+  bool is_ascii, is_latin;
+};
+class Widened;
 struct Known {
   v8::Global<v8::String> source;
+  std::shared_ptr<const SharedText> text;  // the same if it is long enough
   std::string url;
   uint32_t line;
   // One of them.
@@ -405,6 +424,8 @@ struct nt_v8_rt {
   // The getter of `Event.isTrusted`, which every kind of event has as its own.
   v8::Global<v8::FunctionTemplate> trusted;
   std::deque<Known> known;     // the most recent last
+  std::vector<Widened *> widened;
+  bool shows_sources = false;  // a driver has asked for scripts or their coverage, so V8 gets them whole
   std::vector<Ahead *> ahead;  // scripts that other threads compile, see nt_v8_ahead
   uintptr_t stack_limit = 0;   // what V8 was last told, see Room
   Watch watch;
@@ -431,6 +452,7 @@ struct nt_v8_rt {
   Local<v8::String> asked_name;     // what the current call asks for, see nt_v8_wants_name
   bool has_global = false;     // the global object's template is complete
   v8::ExternalMemoryAccounter outside;  // see nt_v8_weigh
+  int64_t weight = 0, light = 0;        // its bytes, now and after the last collection that they started
   std::vector<std::vector<Method *>> late;  // by group
   const Method *late_now = nullptr;  // the late member that scripts are being given
   bool probe = false;            // is_stand_in asks
@@ -443,12 +465,18 @@ struct nt_v8_rt {
   std::deque<Slot> slots;
   std::vector<uint32_t> free_slots;
   uint64_t roots = 0;
-  size_t live = 0;      // bytes in the heap after the last collection of closed worlds
+  size_t live = 0;      // bytes in the heap at the last collection that was started here
+  size_t unlittered = 0;  // the heap's size after the last collection of closed worlds
   size_t cleaned = 0;   // the heap's size after the last nt_v8_collect
+  size_t left = 0;      // the same after the last full collection, whoever began it
   std::array<Key, 256> keys;  // names of properties that the host has read lately
   bool litter = false;  // a world was closed since
   std::vector<Temp> temps;
   uint32_t serial = 0;
+  // One bit for each number that an open world with globals has to itself, so that wrappers can name theirs in a few
+  // bits. A world that finds none left asks the host for everything.
+  static constexpr uint32_t kSeats = 31;
+  uint32_t seats = 1u << kSeats;
   Loan loan;
   Frame *frame = nullptr;
   // The call in short form that the host is in, see quick_called, and its answer.
@@ -488,7 +516,7 @@ void nt_send_waiting(nt_v8_rt *);
 void nt_ahead_forget(nt_v8_rt *);
 void nt_ahead_end(nt_v8_rt *);
 // Hands over a script that another thread has compiled. False if none has.
-bool nt_ahead_take(nt_v8_rt *, std::string_view text, bool module, const std::function<void(v8::ScriptCompiler::StreamedSource *)> &use);
+bool nt_ahead_take(nt_v8_rt *, const std::shared_ptr<const SharedText> &shared, std::string_view text, bool module, const std::function<void(v8::ScriptCompiler::StreamedSource *)> &use);
 
 extern std::atomic<bool> nt_watch_awake;
 void nt_watch_wake();
@@ -595,6 +623,15 @@ inline v8::MaybeLocal<v8::String> nt_str(v8::Isolate *iso, const void *s, size_t
   if (n > size_t(v8::String::kMaxLength)) return {};
   return v8::String::NewFromUtf8(iso, n ? static_cast<const char *>(s) : "", t, int(n));
 }
+// The one copy of a long text, or nothing if it is short or not UTF-8. Equal texts have the same.
+std::shared_ptr<const SharedText> nt_share_text(nt_v8_rt *, const uint8_t *s, size_t len);
+// How much of a script is left without a source map in its last line, which development servers put there.
+size_t nt_code_length(const uint8_t *s, size_t len);
+// The address of the source map that nt_source left out, for the script's origin, or nothing.
+Local<Value> nt_source_map(nt_v8_rt *, const std::shared_ptr<const SharedText> &text);
+void nt_sources_end(nt_v8_rt *);
+// The source of a script. `text` is what nt_share_text said.
+v8::MaybeLocal<v8::String> nt_source(nt_v8_rt *, const std::shared_ptr<const SharedText> &text, const uint8_t *s, size_t len);
 // Whether a value is the wrapper of a node, and which. `v` points to where its handle does.
 bool nt_node_of(const Value *v, nt_v8_node *);
 bool nt_is_dom_exception(Local<Value>);

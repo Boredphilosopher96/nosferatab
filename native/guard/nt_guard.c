@@ -619,14 +619,34 @@ void nt_guard_harden(void) {
 /* Not in a public header, but the system's own tools and Chromium call it. The flags are in cs_blobs.h of
  * Apple's kernel sources. */
 extern int csops(pid_t pid, unsigned int what, void *out, size_t out_len);
-enum { CS_STATUS = 0, CS_VALID_FLAG = 0x1, CS_DEBUGGABLE_FLAG = 0x4, CS_RUNTIME_FLAG = 0x10000 };
+enum { CS_STATUS = 0, CS_ENTITLEMENTS = 7, CS_VALID_FLAG = 0x1, CS_DEBUGGABLE_FLAG = 0x4, CS_RUNTIME_FLAG = 0x10000 };
+
+/* Whether the signature gives up nothing of the hardened runtime but what V8's compiler needs. The kernel
+ * answers with 4 bytes of a name, 4 of the length, which counts all 8, and the property list, which codesign
+ * ends with a zero that counts too. Without a list all 8 are zero. */
+static int gives_up_only_jit(void) {
+  static const char kKey[] = "<key>", kJit[] = "<key>com.apple.security.cs.allow-jit</key>";
+  char *all = calloc(1, 1 << 16);
+  if (!all) return 0;
+  int is_good = csops(getpid(), CS_ENTITLEMENTS, all, (1 << 16) - 1) == 0;
+  uint32_t len = (uint32_t)(uint8_t)all[4] << 24 | (uint32_t)(uint8_t)all[5] << 16 | (uint32_t)(uint8_t)all[6] << 8 | (uint8_t)all[7];
+  if (is_good && len) {
+    /* A list that the search below couldn't read counts as giving up everything. */
+    size_t text = strlen(all + 8);
+    is_good = len > 8 && len < 1 << 16 && (text == len - 8 || text == len - 9) && strstr(all + 8, "<plist");
+    for (const char *p = all + 8; is_good && (p = strstr(p, kKey)); p += sizeof kKey - 1)
+      is_good = !strncmp(p, kJit, sizeof kJit - 1);
+  }
+  free(all);
+  return is_good;
+}
 #endif
 
 int32_t nt_guard_is_hardened(void) {
 #ifdef __APPLE__
   uint32_t flags = 0;
   if (csops(getpid(), CS_STATUS, &flags, sizeof flags) != 0) return 0;
-  return (flags & CS_VALID_FLAG) && (flags & CS_RUNTIME_FLAG) && !(flags & CS_DEBUGGABLE_FLAG);
+  return (flags & CS_VALID_FLAG) && (flags & CS_RUNTIME_FLAG) && !(flags & CS_DEBUGGABLE_FLAG) && gives_up_only_jit();
 #else
   return 0;
 #endif

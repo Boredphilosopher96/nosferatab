@@ -148,7 +148,7 @@ int32_t nt_v8_code_make(nt_v8_rt *rt, const uint8_t *source, size_t len, const u
   v8::Local<v8::Context> cx = v8::Context::New(iso);
   v8::Context::Scope in_context(cx);
   Local<v8::String> s;
-  if (!nt_str(iso, source, len).ToLocal(&s)) return 0;
+  if (!nt_str(iso, source, nt_code_length(source, len)).ToLocal(&s)) return 0;  // as nt_share_text has it
   std::vector<int> wanted = numbers(reinterpret_cast<const char *>(functions), functions_len);
   v8::ScriptOrigin origin(v8::String::Empty(iso), 0, 0, false, -1, {}, false, false, module != 0);
   v8::ScriptCompiler::Source from(s, origin, is_wanted, &wanted);

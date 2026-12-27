@@ -28,7 +28,9 @@ over runs, so repeat only what you changed. The tests need Python 3 for their se
 - **Pictures.** A reftest compares two pages in the same browser: the test, and a simpler page that must look alike. It says
   nothing about pixels in Chromium. The fixtures do that.
 - **Tests that need HTTPS** (`.https.` in their name) run only with `--https`, from `http://localhost`, which browsers trust as much.
-- **Left out:** tests over HTTP/2, service workers, manual tests.
+  With `--tls` they come over HTTPS from the host that the tests expect. Those that embed other sites, such as most of
+  `cookies/samesite`, and those that run inside of service workers only work like that.
+- **Left out:** tests over HTTP/2, manual tests.
 
 ## Holding ground
 

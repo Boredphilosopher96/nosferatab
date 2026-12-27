@@ -96,7 +96,10 @@ enum { NT_V8_VALUE_NONE, NT_V8_VALUE_BOOL, NT_V8_VALUE_NUMBER, NT_V8_VALUE_TEXT 
  * one. NT_V8_FRAMED: pages share the runtime, so the size of this one can depend on another. */
 #define NT_V8_COMPUTED 1u
 #define NT_V8_FRAMED 2u
-/* `getComputedStyle`, whose object the shim makes too unless a pseudo-element is asked for. */
+/* With NT_V8_COMPUTED: the style of `::before` or `::after` of the node. */
+#define NT_V8_BEFORE 4u
+#define NT_V8_AFTER 8u
+/* `getComputedStyle`, whose object the shim makes too unless another pseudo-element is asked for. */
 #define NT_V8_COMPUTED_STYLE 0x501u
 #define NT_V8_STYLE_GET 0x506u
 /* In an operation that reads sizes or positions of a node: the same short way for it. It is only done, with an answer
@@ -115,6 +118,24 @@ enum { NT_V8_VALUE_NONE, NT_V8_VALUE_BOOL, NT_V8_VALUE_NUMBER, NT_V8_VALUE_TEXT 
 /* `classList` of an element, which the shim makes too. */
 #define NT_V8_CLASS_LIST 0x204u
 #define NT_V8_CLASS_CONTAINS 0x414u
+/* Members of nodes that the shim answers from the lent tree where it can: `nodeValue` of what has none, `contains`,
+ * `shadowRoot`, `document.head` and `document.defaultView`. The names are the atoms of `html` and `head`. */
+#define NT_V8_NODE_VALUE 0x002u
+#define NT_V8_TEXT_CONTENT 0x003u
+#define NT_V8_CONTAINS 0x012u
+#define NT_V8_GET_ROOT_NODE 0x015u
+/* `childNodes`. The operations below it read one thing of a node. */
+#define NT_V8_CHILD_NODES 0x00au
+#define NT_V8_SHADOW_ROOT 0x221u
+#define NT_V8_HEAD 0x301u
+#define NT_V8_DEFAULT_VIEW 0x314u
+/* `assignedSlot` where the parent has no shadow tree, and `document.activeElement` once the host has answered it: only
+ * the host moves the focus, and its next operation takes the loan back. */
+#define NT_V8_ASSIGNED_SLOT 0x852u
+#define NT_V8_ACTIVE_ELEMENT 0x903u
+/* `checkVisibility`. Without options it goes the short way of sizes. */
+#define NT_V8_CHECK_VISIBILITY 0x5f05u
+enum { NT_V8_HTML_NAME = 159, NT_V8_HEAD_NAME = 155 };
 #define NT_V8_SET_PROPERTY 0x508u
 /* The one entry into the host. Answer with one nt_v8_ret_* or nt_v8_throw_*. No answer means
  * undefined, or for a property handler that there is no such property. Returns 0 when it could not
@@ -165,21 +186,33 @@ NT_API void nt_v8_hold(nt_v8_rt *, int32_t on);
 /* The group whose host call returned 0 last, once. Otherwise -1. */
 NT_API int64_t nt_v8_take_broken(nt_v8_rt *);
 NT_API void nt_v8_collect(nt_v8_rt *);
+NT_API void nt_v8_collect_once(nt_v8_rt *);
 /* Bytes outside of V8 that go when wrappers do, more or fewer than before. V8 collects sooner. */
 NT_API void nt_v8_weigh(nt_v8_rt *, int64_t bytes);
 // For a heap that is large and has grown by half since the last time: starts a collection that runs beside
 // scripts, or does all that nt_v8_collect does if `fully`.
-NT_API void nt_v8_tidy(nt_v8_rt *, int32_t fully);
+enum { NT_V8_TIDY_GAP = 0, NT_V8_TIDY_REST = 1, NT_V8_TIDY_FULLY = 2 };
+NT_API void nt_v8_tidy(nt_v8_rt *, int32_t how);
 /* Gives the memory back to the system that malloc keeps after it was freed, if a collection has made V8's
  * heap much smaller since the last call. Call it when what the collection let go of is freed, and nobody
  * waits: it takes some ms. */
 NT_API void nt_v8_give_back(nt_v8_rt *);
+// The program's own allocator for large blocks (program/large.c) empties its reserve then, too.
+NT_API void nt_v8_use_reserve(void (*give_back)(void));
+// Lets go of what V8 needs of long scripts only while it reads them, if it has not for a second. `now` is in ns,
+// from any start. Call it often, but never from inside a call of a script.
+NT_API void nt_v8_park(nt_v8_rt *, uint64_t now);
+// The long texts of scripts are in the process once. Others that hold the same bytes, as the network does for the
+// cache and for drivers, can leave them here too. From any thread. Answers a name, or 0 for nothing.
+NT_API uint64_t nt_v8_text_keep(const uint8_t *bytes, size_t len);
+NT_API void nt_v8_text_read(uint64_t name, uint8_t *out, size_t cap);
+NT_API void nt_v8_text_drop(uint64_t name);
 // Gives the empty pages that V8 holds in reserve since the last collection back to the system, on another
 // thread. The next work takes new ones, about 0.2 ms for each MB, so call it when a page is idle.
 NT_API void nt_v8_empty_pool(nt_v8_rt *);
 // Whether pages are opening documents. V8 then puts off collections of the whole heap, for 7 s at most.
 NT_API void nt_v8_start_marking(nt_v8_rt *);
-// In the first 0.2 s after nt_v8_start_marking, nt_v8_pump runs no task for so long from now. V8's threads go
+// In the first 0.4 s after nt_v8_start_marking, nt_v8_pump runs no task for so long from now. V8's threads go
 // on, and so do scripts, which mark as they allocate. The second one tells how much of that is left, or 0.
 NT_API void nt_v8_give_way(nt_v8_rt *, uint64_t ns);
 NT_API uint64_t nt_v8_gives_way(nt_v8_rt *);
@@ -348,7 +381,7 @@ NT_API void nt_v8_packet_free(nt_v8_packet *);
  * array names the prototypes of those that have clones. The function that makes the late member `Blob`
  * also makes `clone`: `clone(object)` answers with an array that describes one, or with undefined when
  * it can't be cloned, and `clone(undefined, description)` makes the copy. */
-NT_API void nt_v8_mark_hosted(nt_v8_rt *, uint32_t world, nt_v8_val prototypes);
+NT_API void nt_v8_mark_hosted(nt_v8_rt *, uint32_t world, nt_v8_val prototypes, int32_t moves);
 /* The bytes of a packet, which it keeps, with the files in it. 0 when it holds what has no bytes. */
 NT_API int32_t nt_v8_packet_bytes(const nt_v8_packet *, nt_v8_text *);
 /* Another like it, or NULL if it holds what only one can have, such as moved buffers. */
@@ -440,7 +473,7 @@ NT_API void nt_v8_ret_missing(nt_v8_rt *);
 NT_API void nt_v8_lend_tree(nt_v8_rt *, const nt_v8_tree_node *nodes, size_t count, const nt_v8_element *elements, size_t element_count,
                             const nt_v8_attr *attrs, size_t attr_count, const uint8_t *values, size_t len, uint32_t rules);
 /* Bits of `rules`, which nt.dom.Doc.lent_rules explains. */
-enum { NT_V8_XML_APART = 1, NT_V8_XML_SHOWN = 2, NT_V8_SPACED = 4 };
+enum { NT_V8_XML_APART = 1, NT_V8_XML_SHOWN = 2, NT_V8_SPACED = 4, NT_V8_LEFT = 8 };
 /* The answer to a call with NT_V8_QUICK in its operation, which the shim makes for members that
  * nt_v8_quicken names. Its arguments are bare: a node has only its id, and a text was a string already.
  * Without this answer the host must have changed nothing, and the shim makes the ordinary call. */

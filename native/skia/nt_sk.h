@@ -77,6 +77,8 @@ NT_API size_t nt_sk_font_table(uint32_t font, uint32_t tag, uint8_t *out, size_t
  * for the next drawing, until nt_sk_rest. */
 NT_API int32_t nt_sk_image_put(uint32_t image, const uint8_t *bytes, size_t len, uint32_t orientation);
 NT_API void nt_sk_image_drop(uint32_t image);
+// All pixels of an image, upright, in R G B A, multiplied by alpha or as the file has them. 0 when it has another size.
+NT_API int32_t nt_sk_image_read(uint32_t image, uint32_t w, uint32_t h, uint32_t how, uint8_t *out, size_t len);  // how: 1 multiplied by alpha, 2 converted to sRGB
 /* Pages that share the process keep their images apart by the upper 16 bits of the number. Open gives
  * a number that no open page has, or 0 when all are taken, and close drops the images of a page. */
 NT_API uint32_t nt_sk_page_open(void);
@@ -113,6 +115,10 @@ NT_API uint32_t nt_sk_canvas_open(uint32_t w, uint32_t h, uint32_t format);
 /* Another bitmap with the same pixels, which are shared until one of the two changes. 0 when canvases
  * take too much already. */
 NT_API uint32_t nt_sk_canvas_copy(uint32_t canvas);
+// A copy of pixels in R G B A that are not multiplied by alpha, and stay so. Nothing can draw on it.
+NT_API uint32_t nt_sk_canvas_keep(uint32_t w, uint32_t h, const uint8_t *rgba, size_t len);
+// What a display list draws in a tile, as a canvas that can only be shown. 0 when it is too large or the list is malformed.
+NT_API uint32_t nt_sk_canvas_picture(const uint8_t *list, size_t len, const nt_sk_tile *tile);
 NT_API void nt_sk_canvas_close(uint32_t canvas);
 /* Runs a command list of nt.canvas, and gives the bitmap a new number, which it returns: whoever
  * compares display lists then sees the change. The state of the context stays for the next list. For a
@@ -122,11 +128,28 @@ NT_API uint32_t nt_sk_canvas_draw(uint32_t canvas, const uint8_t *list, size_t l
  * or twice that for a `format` of half floats. */
 NT_API int32_t nt_sk_canvas_read(uint32_t canvas, int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t format, uint8_t *out, size_t len);
 /* `kind` 0 PNG, 1 JPEG, 2 WebP. A quality outside of 0..1 asks for the default. Returns the size, and
- * writes what fits. */
+ * writes what fits. When that isn't all, the same call again with more room gets the file at once. */
 NT_API size_t nt_sk_canvas_encode(uint32_t canvas, uint32_t kind, float quality, uint8_t *out, size_t cap);
 /* A WebP file of `w` by `h` pixels without gaps between rows. `quality` is from 0 to 100, which keeps every pixel. Returns the
  * size, and writes what fits. 0 when it fails, as with more than 16383 pixels on a side. */
 NT_API size_t nt_sk_webp(const uint8_t *pixels, size_t len, uint32_t w, uint32_t h, uint32_t quality, uint8_t *out, size_t cap);
+/* WebGL. After nt_sk_gl_allow(0) there are no contexts. */
+NT_API void nt_sk_gl_allow(int32_t on);
+/* `attributes`: 1 alpha, 2 depth, 4 stencil, 8 antialias, 16 preserveDrawingBuffer, 1024 WebGL 2. 0 when there can be none. */
+NT_API uint32_t nt_sk_gl_open(uint32_t w, uint32_t h, uint32_t attributes);
+NT_API void nt_sk_gl_close(uint32_t context);
+/* Makes calls, soon: an operation of nt_sk_gl_calls.h, the number of its words, and those. 0 when the context is lost. */
+NT_API int32_t nt_sk_gl_run(uint32_t context, const uint8_t *words, size_t len);
+/* Clears it and gives it another size. */
+NT_API int32_t nt_sk_gl_resize(uint32_t context, uint32_t w, uint32_t h);
+/* Waits for all calls, and says how many bytes the last one answered. -1 when the context is lost. */
+NT_API int64_t nt_sk_gl_wait(uint32_t context, int32_t *is_text);
+NT_API void nt_sk_gl_take(uint32_t context, uint8_t *out, size_t len);
+/* What was drawn becomes what the canvas shows. */
+NT_API void nt_sk_gl_present(uint32_t context, int32_t gives);
+/* Copies that, or with `back` what scripts drew since, into a bitmap of the same size, and returns its new
+ * number, or 0. */
+NT_API uint32_t nt_sk_gl_show(uint32_t context, uint32_t canvas, int32_t back, int32_t premultiplied);
 /* Whether a point is inside a path of nt.canvas, or on its line: width, cap, join, miter, dash offset. */
 NT_API int32_t nt_sk_canvas_hit(const uint8_t *path, size_t len, uint32_t rule, float x, float y);
 NT_API int32_t nt_sk_canvas_hit_line(const uint8_t *path, size_t len, const float *line, size_t numbers, const float *dash, size_t dashes, float x, float y);

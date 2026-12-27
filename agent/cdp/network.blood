@@ -283,14 +283,16 @@ priv fn read_cookie(c: std.json.Cursor) -> nt.proto.Cookie fails { std.json.Bad 
     let secure = c.bool_or("secure", false)?
     if domain.is_empty() { domain = host_of(url) }
     if url.starts_with("https://") { secure = true }
-    let partition: Option<nt.proto.CookiePartition> = .None
-    if c.opt_field("partitionKey")? is .Some(k) {
-        partition = .Some(nt.proto.CookiePartition { site: k.str_or("topLevelSite", "")?, is_crossed: k.bool_or("hasCrossSiteAncestor", false)? })
-    }
     nt.proto.Cookie {
         name: c.str_or("name", "")?, value: c.str_or("value", "")?, domain, path: if path.is_empty() { "/" } else { path }
-        expires: c.f64_or("expires", -1.0)?, http_only: c.bool_or("httpOnly", false)?, secure, same_site: c.str_or("sameSite", "")?, partition
+        expires: c.f64_or("expires", -1.0)?, http_only: c.bool_or("httpOnly", false)?, secure, same_site: c.str_or("sameSite", "")?, partition: read_partition(c)?
+        priority: c.str_or("priority", "Medium")?, from_secure: c.str_or("sourceScheme", "")? == "Secure", port: c.f64_or("sourcePort", -1.0)?.to_i32()
     }
+}
+
+priv fn read_partition(c: std.json.Cursor) -> Option<nt.proto.CookiePartition> fails { std.json.Bad } {
+    let .Some(k) = c.opt_field("partitionKey")? else { return .None }
+    .Some(nt.proto.CookiePartition { site: k.str_or("topLevelSite", "")?, is_crossed: k.bool_or("hasCrossSiteAncestor", false)? })
 }
 
 /// Without credentials and port.
@@ -313,19 +315,23 @@ priv fn host_of(url: view str) -> str {
     url[start..port ?? end]
 }
 
-fn cookies_json(all: [nt.proto.Cookie]) -> str {
-    let out = "{\"cookies\":["
-    for k in 0..all.len() {
-        let c = all[k]
-        if k > 0 { out.push(",") }
-        out.push("{\"name\":${quoted(c.name)},\"value\":${quoted(c.value)},\"domain\":${quoted(c.domain)},\"path\":${quoted(c.path)},\"expires\":${c.expires},\"size\":${c.name.len() + c.value.len()},\"httpOnly\":${c.http_only},\"secure\":${c.secure},\"session\":${c.expires < 0.0},\"priority\":\"Medium\",\"sourceScheme\":\"${if c.secure { "Secure" } else { "NonSecure" }}\",\"sourcePort\":-1")
-        if !c.same_site.is_empty() { out.push(",\"sameSite\":\"${c.same_site}\"") }
-        if c.partition is .Some(x) { out.push(",\"partitionKey\":{\"topLevelSite\":${quoted(x.site)},\"hasCrossSiteAncestor\":${x.is_crossed}}") }
-        out.push("}")
-    }
-    out.push("]}")
+fn cookies_json(all: [nt.proto.Cookie]) -> str { "{\"cookies\":[${std.text.join([cookie_json(c) for c in all], ",")}]}" }
+
+priv fn cookie_json(c: nt.proto.Cookie) -> str {
+    let out = "{\"name\":${quoted(c.name)},\"value\":${quoted(c.value)},\"domain\":${quoted(c.domain)},\"path\":${quoted(c.path)},\"expires\":${c.expires},\"size\":${c.name.len() + c.value.len()},\"httpOnly\":${c.http_only},\"secure\":${c.secure},\"session\":${c.expires < 0.0},\"priority\":\"${c.priority}\",\"sourceScheme\":\"${if c.secure || c.from_secure { "Secure" } else { "NonSecure" }}\",\"sourcePort\":${c.port}"
+    if !c.same_site.is_empty() { out.push(",\"sameSite\":\"${c.same_site}\"") }
+    if c.partition is .Some(x) { out.push(",\"partitionKey\":{\"topLevelSite\":${quoted(x.site)},\"hasCrossSiteAncestor\":${x.is_crossed}}") }
+    out.push("}")
     out
 }
+
+priv fn weighed_json(all: [nt.proto.NetCookie]) -> str {
+    std.text.join([
+        "{\"cookie\":${cookie_json(c.cookie)},\"blockedReasons\":[${std.text.join([quoted(w) for w in c.why], ",")}],\"exemptionReason\":\"None\"}" for c in all
+    ], ",")
+}
+
+priv fn refused_json(all: [nt.proto.NetRefused]) -> str { std.text.join(["{\"blockedReasons\":[${quoted(x.why)}],\"cookieLine\":${quoted(x.line)}}" for x in all], ",") }
 
 /// The browser context that a call is about: the one it names, or the one of its page.
 fn Server.context_for(s: Server, i: u64, p: std.json.Cursor) -> u32 fails { Refusal } {
@@ -343,6 +349,21 @@ fn Server.cookie_call(mut s: Server, link: u32, i: u64, r: Request, p: std.json.
     match r.method {
         "Storage.getCookies" | "Network.getAllCookies" => s.ask_context(r, link, context, .Cookies, .Cookies { urls: .None })
         "Storage.setCookies" | "Network.setCookies" => s.ask_context(r, link, context, .SetCookies { cookies: read_cookies(p)? }, .Empty)
+        "Network.setCookie" => {
+            let made: Result<nt.proto.Cookie, std.json.Bad> = try read_cookie(p)
+            let .Ok(c) = move made else { fail bad("cookie") }
+            if c.domain.is_empty() { fail refuse_with("At least one of the url or domain needs to be specified") }
+            s.ask_context(r, link, context, .SetCookies { cookies: [c] }, .Text { result: "{\"success\":true}" })
+        }
+        "Network.deleteCookies" => {
+            let domain = text_or_empty(p, "domain")?
+            let url = text_or_empty(p, "url")?
+            if domain.is_empty() && url.is_empty() { fail refuse_with("At least one of the url and domain needs to be specified") }
+            if domain.is_empty() { domain = host_of(url).lower() }
+            let key: Result<Option<nt.proto.CookiePartition>, std.json.Bad> = try read_partition(p)
+            let .Ok(partition) = move key else { fail bad("partitionKey") }
+            s.ask_context(r, link, context, .DeleteCookies { name: text_or_empty(p, "name")?, domain, path: text_or_empty(p, "path")?, partition }, .Empty)
+        }
         "Storage.clearCookies" | "Network.clearBrowserCookies" => s.ask_context(r, link, context, .ClearCookies, .Empty)
         _ => { fail no_method(r.method) }
     }
@@ -497,7 +518,7 @@ fn Server.network_event(mut s: Server, t: u64, at: f64, request: u64, document: 
                 else { s.emit(i, "Network.requestWillBeSent", "$start${request_json(url, method, headers, [], posts)}$end") }
             }
         }
-        .Wire { headers } => s.emit_network(page, "Network.requestWillBeSentExtraInfo", "{\"requestId\":\"$id\",\"associatedCookies\":[],\"headers\":${headers_json(headers)},\"connectTiming\":{\"requestTime\":$at}}")
+        .Wire { headers, cookies } => s.emit_network(page, "Network.requestWillBeSentExtraInfo", "{\"requestId\":\"$id\",\"associatedCookies\":[${weighed_json(cookies)}],\"headers\":${headers_json(headers)},\"connectTiming\":{\"requestTime\":$at}}")
         .Responded { kind, head } => {
             if head.status >= 400 { s.emit_log(page, "network", "error", "Failed to load resource: the server responded with a status of ${head.status} (${head.reason})", head.url, 0, id) }
             let is_told = head.http > 0 && !head.cached
@@ -575,12 +596,12 @@ priv fn Server.emit_extra(mut s: Server, page: u32, id: view str, h: nt.proto.Ne
         all.push("\r\n")
         text = ",\"headersText\":${quoted(all)}"
     }
-    s.emit_network(page, "Network.responseReceivedExtraInfo", "{\"requestId\":\"$id\",\"blockedCookies\":[],\"headers\":${joined_json(h.headers, "\n")},\"resourceIPAddressSpace\":\"Local\",\"statusCode\":${h.status}$text}")
+    s.emit_network(page, "Network.responseReceivedExtraInfo", "{\"requestId\":\"$id\",\"blockedCookies\":[${refused_json(h.refused)}],\"headers\":${joined_json(h.headers, "\n")},\"resourceIPAddressSpace\":\"Local\",\"statusCode\":${h.status}$text}")
 }
 
 /// A line of the browser's own in the console. Playwright shows it as one of the page's. Sessions hear of what comes
 /// from now on, where Chromium also tells of up to 1000 from before.
-priv fn Server.emit_log(mut s: Server, page: u32, source: str, level: str, text: str, url: str, line: u32, request: str) {
+fn Server.emit_log(mut s: Server, page: u32, source: str, level: str, text: str, url: str, line: u32, request: str) {
     if !s.sessions.any({ x => x.page == page && x.log }) { return }
     let more = if request.is_empty() { "" } else { ",\"networkRequestId\":\"$request\"" }
     if line > 0 { more.push(",\"lineNumber\":${line - 1}") }

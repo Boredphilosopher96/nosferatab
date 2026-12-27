@@ -7,7 +7,8 @@ namespace nt.net
 @derive(Copy, Eq, Show)
 pub struct Body { row: u32, size: u64 }
 
-priv struct Kin { digest: u64, bytes: Vec<u8> }
+/// `away` is the name of the bytes if they are where [[Fetcher.put_away]] has them, and else 0.
+priv struct Kin { digest: u64, bytes: Vec<u8>, size: u64, away: u64 }
 
 pub struct Bodies {
     /// Row 0 is the empty body.
@@ -16,12 +17,18 @@ pub struct Bodies {
     priv held: u64
     /// Bytes that came since the last look at who has what.
     priv added: u64
+    /// Rows that came since the last [[Bodies.settle]].
+    priv new: Vec<u32>
+    /// Names that no row has any more.
+    priv gone: Vec<u64>
 }
 
 /// Shorter ones are not worth a comparison.
 priv const WORTH_SHARING: u64 = 4096
 
-fn Bodies.new() -> Bodies { Bodies { rows: [Kin { digest: 0, bytes: [] }], free: [], held: 0, added: 0 } }
+fn Bodies.new() -> Bodies { Bodies { rows: [nobody()], free: [], held: 0, added: 0, new: [], gone: [] } }
+
+priv fn nobody() -> Kin { Kin { digest: 0, bytes: [], size: 0, away: 0 } }
 
 /// Looks at 512 places. Files of one site differ there, and equal digests are compared whole.
 @overflow(wrap)
@@ -42,41 +49,82 @@ priv fn digest_of(bytes: [u8]) -> u64 {
 fn Bodies.put(mut b: Bodies, bytes: [u8]) -> Body {
     let size = bytes.len()
     if size == 0 { return Body { row: 0, size } }
-    let digest: u64 = 0
-    if size >= WORTH_SHARING {
-        digest = digest_of(bytes)
-        for i in 1..b.rows.len() {
-            if b.rows[i].digest == digest && b.rows[i].bytes.view_of() == bytes { return Body { row: i.to_u32(), size } }
-        }
-    }
+    let digest = shared_digest(bytes)
+    if b.find(digest, bytes) is .Some(row) { return Body { row, size } }
+    b.add(digest, bytes.to_vec())
+}
+/// The same for bytes that the caller is done with, without a copy unless much of the list is spare.
+fn Bodies.put_whole(mut b: Bodies, move bytes: Vec<u8>) -> Body {
+    let size = bytes.len()
+    if size == 0 || bytes.cap() > size + size / 4 { return b.put(bytes) }
+    let digest = shared_digest(bytes)
+    if b.find(digest, bytes) is .Some(row) { return Body { row, size } }
+    b.add(digest, move bytes)
+}
+
+/// 0 for a body that is not shared.
+priv fn shared_digest(bytes: [u8]) -> u64 { if bytes.len() >= WORTH_SHARING { digest_of(bytes) } else { 0 } }
+priv fn Bodies.find(b: Bodies, digest: u64, bytes: [u8]) -> Option<u32> {
+    if digest == 0 { return .None }
+    for i in 1..b.rows.len() { if b.rows[i].digest == digest && b.rows[i].bytes.view_of() == bytes { return .Some(i.to_u32()) } }
+    .None
+}
+priv fn Bodies.add(mut b: Bodies, digest: u64, move bytes: Vec<u8>) -> Body {
+    let size = bytes.len()
     b.held += size
     b.added += size
-    let new = Kin { digest, bytes: bytes.to_vec() }
+    let new = Kin { digest, bytes: move bytes, size, away: 0 }
     if b.free.try_pop() is .Some(row) {
         b.rows[row.to_u64()] = move new
+        if digest != 0 { b.new.push(row) }
         return Body { row, size }
     }
+    let row = b.rows.len().to_u32()
     b.rows.push(move new)
-    Body { row: (b.rows.len() - 1).to_u32(), size }
+    if digest != 0 { b.new.push(row) }
+    Body { row, size }
 }
 
 fn Bodies.count(b: Bodies) -> u64 { b.rows.len() }
-fn Bodies.get(b: Bodies, body: Body) -> [u8] { b.rows[body.row.to_u64()].bytes.view_of() }
+fn Bodies.get(b: Bodies, body: Body) -> Vec<u8> needs { Fetcher } {
+    let kin = b.rows[body.row.to_u64()]
+    if kin.away != 0 { Fetcher.put_back(kin.away, kin.size) } else { kin.bytes.clone() }
+}
+
+/// Puts what has come where scripts have their texts, so that a script's file is in memory once.
+fn Bodies.settle(mut b: Bodies) needs { Fetcher } {
+    for row in std.mem.take(mut b.new) {
+        let at = row.to_u64()
+        if b.rows[at].digest == 0 || b.rows[at].away != 0 { continue }
+        let away = Fetcher.put_away(b.rows[at].bytes)
+        if away == 0 { continue }
+        b.rows[at].away = away
+        b.rows[at].bytes = []
+    }
+    for name in std.mem.take(mut b.gone) { Fetcher.forget(name) }
+}
+
+/// Forgets everything.
+fn Bodies.close(mut b: Bodies) needs { Fetcher } {
+    b.sweep([])
+    b.settle()
+}
 
 /// Whether enough has come to make a look at who has what worth it.
 fn Bodies.wants_sweep(b: Bodies) -> bool { b.added > std.num.max(1 << 20, b.held / 4) }
 
-/// Forgets the rows that `live` doesn't name.
+/// Forgets the rows that `live` doesn't name. Nothing is asked of the network here, so names wait for [[Bodies.settle]].
 fn Bodies.sweep(mut b: Bodies, live: [bool]) {
     b.added = 0
     b.held = 0
     b.free.clear()
     for i in 1..b.rows.len() {
-        if live[i] {
-            b.held += b.rows[i].bytes.len()
+        if i < live.len() && live[i] {
+            b.held += b.rows[i].size
             continue
         }
-        b.rows[i] = Kin { digest: 0, bytes: [] }
+        if b.rows[i].away != 0 { b.gone.push(b.rows[i].away) }
+        b.rows[i] = nobody()
         b.free.push(i.to_u32())
     }
 }
