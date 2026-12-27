@@ -56,7 +56,7 @@ async function run(tests, name) {
   const seconds = Number(opt.seconds ?? (reference ? 11 : 5));
   const server = await Server.start(opt.tls);
   const results = {}, start = Date.now();
-  let count = 0, said = 0;
+  let count = 0, said = 0, stopped = 0;
   try {
     const runner = new Runner({ exe: reference ? null : path.resolve(opt.browser), origin: server.origin, secure: server.secure, seconds, long: reference ? 3 : 12,
       jobs: Number(opt.jobs ?? os.availableParallelism() * 2), memory: Number(opt.memory) });
@@ -69,6 +69,8 @@ async function run(tests, name) {
           for (const [k, s] of bad) console.log(`  ${s} ${k}: ${result.why?.[k] ?? ''}`);
         }
       }
+      // Named at once, because a run that is cut short never gets to its list.
+      else if (command === 'check' && !['OK', 'PASS', 'FAIL'].includes(result.status) && ++stopped <= 20) console.error(`${result.status} ${test.url} after ${(result.ms / 1000).toFixed(1)} s: ${result.message ?? ''}`);
       if (++count % 25 === 0 && Date.now() - said > 10_000) { said = Date.now(); console.error(`${count} of ${tests.length}, ${Math.round((said - start) / 1000)} s`); }
     });
   } finally { server.stop(); }

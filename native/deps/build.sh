@@ -6,11 +6,12 @@
 #                                  commit and with the settings of Chromium: native/deps/skia
 #   native/text/lib/libnt_text.a   HarfBuzz and ICU, behind nt_hb_* and nt_icu_*
 #   native/crypto/lib/libnt_crypto.a  BoringSSL's keys and ciphers at the commit of Chromium, behind nt_crypto_*
+#   native/tls/lib/libnt_unpack.a  Brotli's and Zstandard's decoders at the commits of Chromium, behind nt_unpack_*
 #
 # Each one is a single object file whose only visible symbols are the functions in its header. V8
 # and Skia bring different C++ runtimes and two copies of ICU, and this keeps them apart.
 #
-# Usage: native/deps/build.sh [v8] [skia] [text] [crypto]     (default: all)
+# Usage: native/deps/build.sh [v8] [skia] [text] [crypto] [tls]     (default: all)
 # Needs Clang, git, curl, unzip and, for V8, cargo. Downloads go to native/deps/cache, or to
 # $NT_DEPS_CACHE. A library is rebuilt only when something it is made from has changed.
 set -euo pipefail
@@ -285,9 +286,23 @@ build_crypto() {
   seal "$native/crypto/lib/libnt_crypto.a" "$native/crypto/nt_crypto.h" nt_crypto_ "$tmp/nt_crypto.o" "$lib"
 }
 
-[ $# -gt 0 ] || set -- v8 skia text crypto
+build_tls() {
+  local tmp=$1 br zstd src objects=() more=(-fPIC)
+  if [ "$os" = macos ]; then more=(-arch arm64); fi
+  br=$(headers brotli /c/common/ /c/dec/ /c/include/ /LICENSE)/c
+  zstd=$(headers zstd /lib/ /LICENSE)/lib
+  for src in "$br"/common/*.c "$br"/dec/*.c "$zstd"/common/*.c "$zstd"/decompress/*.c; do
+    objects+=("$tmp/$(basename "$(dirname "$src")")_$(basename "$src" .c).o")
+    clang -O3 -DNDEBUG -DZSTD_DISABLE_ASM=1 -DZSTD_STRIP_ERROR_STRINGS=1 -DZSTD_LEGACY_SUPPORT=0 -DZSTD_TRACE=0 -w -fvisibility=hidden -ffunction-sections -fdata-sections \
+      "${more[@]}" -I"$br/include" -I"$br" -c "$src" -o "${objects[${#objects[@]}-1]}"
+  done
+  compile "$tmp" "$native/tls/nt_unpack.cc" -isystem "$br/include" -isystem "$zstd"
+  seal "$native/tls/lib/libnt_unpack.a" "$native/tls/nt_unpack.h" nt_unpack_ "$tmp/nt_unpack.o" "${objects[@]}"
+}
+
+[ $# -gt 0 ] || set -- v8 skia text crypto tls
 for lib in "$@"; do
-  case $lib in v8|skia|text|crypto) ;; *) echo "native/deps: no library named $lib" >&2; exit 2 ;; esac
+  case $lib in v8|skia|text|crypto|tls) ;; *) echo "native/deps: no library named $lib" >&2; exit 2 ;; esac
   stamp=$native/$lib/lib/stamp
   want=$( (cat "$here/lock.txt" "$here/build.sh" "$here"/temporal/Cargo.* "$here"/icu/* "$here/gl/none.cc" "$here"/skia/*.* "$here"/skia/third_party/* "$native/$lib"/*.c* "$native/$lib"/*.h "$native/skia/nt_sk.h"; "$cxx" --version) | sha256 | cut -d' ' -f1)
   if [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$want" ]; then echo "$lib: up to date"; continue; fi

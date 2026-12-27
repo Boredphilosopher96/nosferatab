@@ -3945,11 +3945,25 @@ static void collection_begins(v8::Isolate *iso, v8::GCType type, v8::GCCallbackF
   auto *rt = static_cast<nt_v8_rt *>(data);
   rt->collecting = {steady_ns(), 0, used_bytes(iso), 0, type == v8::kGCTypeMarkSweepCompact, 0};
 }
+// After a collection for closed worlds that left `size`. V8's threads may have held one of them, and where that kept
+// more than `enough`, the next pause or the next world that closes tries once more. `clean` was the size before.
+static void judge_worlds(nt_v8_rt *rt, size_t size, size_t enough, size_t clean) {
+  bool is_held = std::any_of(rt->closed.begin(), rt->closed.end(), [](const auto &c) { return !c.IsEmpty(); });
+  rt->litter = rt->is_held = is_held && size >= enough && !rt->is_held;
+  rt->unlittered = rt->litter ? clean : size;
+  if (!rt->litter) rt->closed.clear();
+  rt->bare = std::min(rt->bare, size);
+}
+static void marking_begins(v8::Isolate *, v8::GCType, v8::GCCallbackFlags, void *data) { static_cast<nt_v8_rt *>(data)->is_marking = true; }
 static void collection_ends(v8::Isolate *iso, v8::GCType type, v8::GCCallbackFlags, void *data) {
   auto *rt = static_cast<nt_v8_rt *>(data);
   if (type == v8::kGCTypeMarkSweepCompact) rt->patient_until = 0;
   rt->collecting.after = used_bytes(iso);
-  if (type == v8::kGCTypeMarkSweepCompact) rt->left = heap_size(rt);
+  if (type == v8::kGCTypeMarkSweepCompact) {
+    rt->is_marking = false;
+    rt->left = heap_size(rt);
+    if (size_t enough = std::exchange(rt->clears, 0)) judge_worlds(rt, rt->left, enough, rt->unlittered);
+  }
   if (rt->collecting.before >= rt->collecting.after + kMuch) rt->dropped_much = true;
   rt->has_pool = true;
   if (rt->collections.size() >= kMaxCollections) return;
@@ -4115,6 +4129,7 @@ void nt_wake(nt_v8_rt *rt) {
   if (!rt->recorder) {
     rt->iso->AddGCPrologueCallback(collection_begins, rt, kStops);
     rt->iso->AddGCEpilogueCallback(collection_ends, rt, kStops);
+    rt->iso->AddGCPrologueCallback(marking_begins, rt, v8::kGCTypeIncrementalMarking);
   }
 }
 
@@ -4134,6 +4149,7 @@ void nt_v8_rt_free(nt_v8_rt *rt) {
   if (iso) {
     iso->RemoveGCPrologueCallback(collection_begins, rt);
     iso->RemoveGCEpilogueCallback(collection_ends, rt);
+    iso->RemoveGCPrologueCallback(marking_begins, rt);
   }
   // V8's threads may still optimize a script, and read Method::fast for that until Dispose has ended them.
   std::deque<Method> methods = std::move(rt->methods);
@@ -4219,13 +4235,15 @@ void nt_v8_tidy(nt_v8_rt *rt, int32_t how) {
 }
 // V8 starts to mark for three reasons that an embedder can give. A test's needs a flag. Memory pressure also
 // makes V8 frugal, which sets the next limit so low that a second collection follows within the next step. So
-// this is the third, a lot of external memory: V8 begins above 64 MB of it, and stops everything only above 128.
+// this is the third, a lot of external memory. V8 begins once that takes the heap to its limit, which nobody tells
+// us, and stops everything when it is far above. So it grows until V8 has begun.
 void nt_v8_start_marking(nt_v8_rt *rt) {
   if (!rt->iso) return;
   v8::Isolate::Scope is(rt->iso);
-  const int64_t enough = 80 << 20;
-  rt->iso->AdjustAmountOfExternalAllocatedMemory(enough);
-  rt->iso->AdjustAmountOfExternalAllocatedMemory(-enough);
+  const int64_t more = 16 << 20, most = 1 << 30;
+  int64_t added = 0;
+  for (; !rt->is_marking && added < most; added += more) rt->iso->AdjustAmountOfExternalAllocatedMemory(more);
+  rt->iso->AdjustAmountOfExternalAllocatedMemory(-added);
   rt->live = rt->left = heap_size(rt);
   // What scripts make while V8 marks counts as alive, so it must not take long.
   rt->patient_until = steady_ns() + 400'000'000;
@@ -4428,6 +4446,9 @@ void nt_v8_quicken(nt_v8_rt *rt, uint32_t note) {
 // for each, so that a browser with many threads stays small. Less costs more time than it saves memory.
 static constexpr size_t kMuchLitter = 128 << 20;
 static constexpr size_t kMuchCode = 128 << 20;
+// V8 keeps what it compiled for 3 minutes, since the next page often has the same scripts. Where they differ on each
+// load, as with a page's data or names in them, that would come to gigabytes. Whether a heap of `size` has too much.
+static bool has_old_code(const nt_v8_rt *rt, size_t size) { return size > rt->bare + std::max(kMuchCode, rt->bare / 2); }
 static size_t litter_limit() { return std::clamp((size_t(8) << 20) / std::max<size_t>(g_isolates, 1), size_t(1) << 20, size_t(4) << 20); }
 // V8 lets closed worlds pile up to some 50 MB. This collects them once the heap has grown by `most` or
 // doubled, whichever is more, which takes 1 to 3 ms with a few pages open. A large heap needs less than that,
@@ -4436,6 +4457,8 @@ static bool collect_worlds(nt_v8_rt *rt, size_t most) {
   if (!rt->litter) return false;
   size_t enough = rt->unlittered + std::max(most, std::min(rt->unlittered, kMuchLitter));
   if (heap_size(rt) < enough) return false;
+  size_t before = rt->unlittered;
+  rt->clears = 0;
   // Twice if the first one let too little go. V8 may have been marking since before the world closed, and then that
   // collection only ends this and keeps what was alive when it began. And what V8's threads optimize holds its
   // function, and with that the whole page: the notice drops what waits or is done, but not what a thread is at.
@@ -4443,22 +4466,35 @@ static bool collect_worlds(nt_v8_rt *rt, size_t most) {
     rt->iso->ContextDisposedNotification(v8::ContextDependants::kSomeDependants);
     collect_once(rt);
   }
-  // V8 keeps what it compiled for 3 minutes, since the next page often has the same scripts. Where they differ on each
-  // load, as with a page's data or names in them, that would come to gigabytes.
   rt->bare = std::min(rt->bare, rt->live);
-  if (rt->live > rt->bare + std::max(kMuchCode, rt->bare / 2)) {
+  if (has_old_code(rt, rt->live)) {
     rt->iso->ClearCachesForTesting();
     collect_once(rt);
     rt->bare = rt->live;
   }
-  rt->litter = false;
+  judge_worlds(rt, rt->live, enough, before);
+  return true;
+}
+// The same while the next page waits for its turn. Marking takes 50 to 150 ms after a heavy page, so V8 does that on its
+// other threads and stops for the end alone. It has to keep up: once that much more has piled up, all else waits.
+static constexpr size_t kTooMuchLitter = 192 << 20, kSmallHeap = 40 << 20;
+static bool clear_worlds(nt_v8_rt *rt, size_t most) {
+  size_t now = heap_size(rt), clean = rt->unlittered, enough = clean + std::max(most, std::min(clean, kMuchLitter));
+  // Below this a whole collection is over sooner than V8's threads would be.
+  // And only a whole one drops old code.
+  if (now < kSmallHeap || now >= clean + kTooMuchLitter || has_old_code(rt, clean)) return collect_worlds(rt, most);
+  // What V8 marks already counts the closed world as alive. The next pause comes back to it.
+  if (!rt->litter || rt->is_marking || now < enough) return false;
+  rt->iso->ContextDisposedNotification(v8::ContextDependants::kSomeDependants);
+  nt_v8_start_marking(rt);
+  rt->clears = enough;
   return true;
 }
 // `sure`: a script will need the next world, as far as the caller knows.
 int32_t nt_v8_prepare(nt_v8_rt *rt, int32_t sure, int32_t has_time) {
   if (rt->recorder) return 0;
   Enter e(rt);
-  if (!rt->spare.IsEmpty()) return has_time && collect_worlds(rt, litter_limit());
+  if (!rt->spare.IsEmpty()) return has_time && clear_worlds(rt, litter_limit());
   for (auto &[id, g] : rt->groups)
     for (World *w : g->worlds) sure |= w->context.IsEmpty();
   if (!sure) return 0;
@@ -4703,6 +4739,11 @@ static void close_world(nt_v8_rt *rt, uint32_t id) {
   if (!--w->group->open) rt->groups.erase(group);
   // The last collection may have come while this world was full, and then its size says nothing of what is litter now.
   rt->unlittered = std::min(rt->unlittered, w->born);
+  std::erase_if(rt->closed, [](const auto &c) { return c.IsEmpty(); });
+  if (!rt->recorder) {
+    rt->closed.emplace_back(rt->iso, w->context.Get(rt->iso));
+    rt->closed.back().SetWeak();
+  }
   rt->worlds[id].reset();
   nt_inspector_forget(rt, group);
   rt->litter = true;
@@ -4718,7 +4759,7 @@ void nt_v8_world_close(nt_v8_rt *rt, uint32_t id) {
     v8::HandleScope hs(rt->iso);
     nt_ahead_forget(rt);
   }
-  collect_worlds(rt, 4 * litter_limit());
+  clear_worlds(rt, 4 * litter_limit());
 }
 
 void nt_v8_expose(nt_v8_rt *rt, uint32_t world, uint32_t iface) {
@@ -5389,7 +5430,8 @@ void nt_v8_wasm_limit(nt_v8_rt *rt, uint32_t world, const uint8_t *error, size_t
 }
 int32_t nt_v8_code_tried(nt_v8_rt *rt, uint32_t world, nt_v8_site *o) {
   *o = {};
-  World *w = nt_world(rt, world);
+  // Asked after every task, also of a page that ran no script yet or is just being replaced.
+  World *w = world < rt->worlds.size() ? rt->worlds[world].get() : nullptr;
   if (!w || w->barred.empty()) return 0;
   Tried t = std::move(w->barred.front());
   w->barred.erase(w->barred.begin());

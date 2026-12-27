@@ -477,11 +477,15 @@ struct nt_v8_rt {
   uint64_t roots = 0;
   size_t live = 0;      // bytes in the heap at the last collection that was started here
   size_t unlittered = 0;  // the heap's size after the last collection of closed worlds
+  size_t clears = 0;      // V8 marks on its other threads to collect closed worlds, and this much was too much
+  bool is_marking = false;  // for a full collection
   size_t cleaned = 0;   // the heap's size after the last nt_v8_collect
   size_t left = 0;      // the same after the last full collection, whoever began it
   std::array<Key, 256> keys;  // names of properties that the host has read lately
   size_t bare = SIZE_MAX / 4;  // the smallest that the heap was after a collection of closed worlds, since the last without compiled scripts
   bool litter = false;  // a world was closed since
+  std::vector<v8::Global<v8::Context>> closed;  // weak: those of closed worlds, until a collection for them
+  bool is_held = false;  // the last such collection left one of them
   std::vector<Temp> temps;
   uint32_t serial = 0;
   // One bit for each number that an open world with globals has to itself, so that wrappers can name theirs in a few
