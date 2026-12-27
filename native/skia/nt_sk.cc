@@ -1519,15 +1519,20 @@ class Cull {
   // With `exact`, text ends where its box and ink do.
   bool skips(uint32_t op, const uint8_t *p, size_t n, bool exact = false) {
     if (is_clear(op, p)) return true;
-    SkRect r;
+    SkRect &r = last_;
     if (!Reach::of(op, p, n, r)) {
-      moved_ = true;
+      moved_ = true, r = SkRect::MakeLTRB(-1e9f, -1e9f, 1e9f, 1e9f);
       return false;
     }
     if (exact && op == kGlyphs) r = Reach::of_text(p, n);
     if (moved_) shown_ = part_ ? local(*part_) : canvas_.getLocalClipBounds();
     moved_ = false;
     return r.fRight < shown_.fLeft || r.fLeft > shown_.fRight || r.fBottom < shown_.fTop || r.fTop > shown_.fBottom;
+  }
+  // The px that the operation asked for last can draw on, unless it brings in others.
+  SkRect last_px() const {
+    SkRect r = SkRect::Make(canvas_.getDeviceClipBounds()), own = canvas_.getTotalMatrix().mapRect(last_).makeOutset(1, 1);
+    return r.intersect(own) || !own.isFinite() ? r : SkRect::MakeEmpty();
   }
 
  private:
@@ -1540,7 +1545,7 @@ class Cull {
 
   const SkCanvas &canvas_;
   std::optional<SkIRect> part_;
-  SkRect shown_;
+  SkRect shown_, last_ = SkRect::MakeEmpty();
   bool moved_ = true;
 };
 
@@ -1708,7 +1713,16 @@ std::optional<SkColor4f> color_of_list(const uint8_t *list, size_t words, const 
   if (solid) return color;
   return std::nullopt;
 }
-bool draw_part(const uint8_t *list, size_t words, const SkPixmap &out, int64_t x, int64_t y, const SkMatrix &to, const std::vector<uint32_t> *kept, size_t from = SIZE_MAX, const SkIRect *seen = nullptr);
+// The operations of a list that matter somewhere, by the words where they start.
+struct Kept {
+  // For a save: the operation that ends it, and the px of the page that it can draw on. `end` is 0 where that isn't known.
+  struct Group { SkRect box; uint32_t end; };
+  std::vector<uint32_t> at;
+  std::vector<Group> groups;
+  void add(size_t from) { at.push_back(uint32_t(from)), groups.push_back({SkRect::MakeEmpty(), 0}); }
+  void cut(size_t size) { at.resize(size), groups.resize(size); }
+};
+bool draw_part(const uint8_t *list, size_t words, const SkPixmap &out, int64_t x, int64_t y, const SkMatrix &to, const Kept *kept, size_t from = SIZE_MAX, const SkIRect *seen = nullptr);
 // PendingLayer::ComputeBackgroundColor, if what a list draws leaves no gap in `bounds`.
 std::optional<SkColor4f> ground_of_list(const uint8_t *list, size_t words, const SkIRect &bounds) {
   SkNoDrawCanvas canvas(bounds.right(), bounds.bottom());
@@ -1928,7 +1942,7 @@ class Framed {
 // Draws a list with the page's px `x`, `y` in the corner of `out`. With `kept`, only the operations that
 // start at these words. What stands before `from` is drawn there already, and then the rest is the
 // compositor's work, which puts sheets on tiles of their own. Only the pixels of `out` in `seen` have to be right.
-bool draw_part(const uint8_t *list, size_t words, const SkPixmap &out, int64_t x, int64_t y, const SkMatrix &to, const std::vector<uint32_t> *kept, size_t from, const SkIRect *seen) {
+bool draw_part(const uint8_t *list, size_t words, const SkPixmap &out, int64_t x, int64_t y, const SkMatrix &to, const Kept *kept, size_t from, const SkIRect *seen) {
   bool composes = from != SIZE_MAX;
   // No pixel geometry, so text is never colored at its edges: Chromium on macOS does the same. The
   // contrast and gamma of text are those of Chromium's skia/BUILD.gn, where a gamma of 0 is sRGB.
@@ -1960,10 +1974,12 @@ bool draw_part(const uint8_t *list, size_t words, const SkPixmap &out, int64_t x
   // What a layer holds decides how it blends (see `fold`), so none of it is left out for `seen`. `around_layer` is
   // how much was saved before the outermost one.
   int around_layer = 0;
+  // Groups of which nothing shows here are passed over as a whole, with all their clips.
+  const SkRect near = SkRect::Make(wanted.makeOutset(1, 1));
   if (seen) cull.look_at(*seen);
   constexpr size_t kNone = SIZE_MAX;
   // Operations are counted in `kept`, or without it by the words where they start.
-  auto start = [&](size_t i) { return kept ? (i < kept->size() ? size_t((*kept)[i]) : words) : i; };
+  auto start = [&](size_t i) { return kept ? (i < kept->at.size() ? size_t(kept->at[i]) : words) : i; };
   auto after = [&](size_t i) { return kept ? i + 1 : i + 1 + (word(list, i) >> 8); };
   // As PlaybackFoldingIterator in cc/paint: a layer that only makes things fainter and shows a single
   // drawing here is no layer. The drawing gets its alpha, which rounds differently. Returns where the layer
@@ -2001,6 +2017,10 @@ bool draw_part(const uint8_t *list, size_t words, const SkPixmap &out, int64_t x
     const uint8_t *p = list + (at + 1) * 4;
     if (around_layer && canvas->getSaveCount() <= around_layer) around_layer = 0, cull.look_at(*seen);
     if (cull.skips(op, p, head >> 8)) continue;
+    if (op == kSave && kept && seen && !around_layer && kept->groups[i].end && !kept->groups[i].box.intersects(near)) {
+      i = kept->groups[i].end;
+      continue;
+    }
     if (seen && !around_layer && opens(op) && op != kSave) around_layer = canvas->getSaveCount(), cull.look_at(std::nullopt);
     uint32_t before = std::exchange(last, op);
     if (budget_now && (++count % 8 == 0 || op == kRestore || looks_below(op) || op == kImage || op == kImageTiles || op == kBoxShadow || op == kPlane) && budget_now->is_over()) return leave(false);
@@ -2051,13 +2071,13 @@ bool draw_part(const uint8_t *list, size_t words, const SkPixmap &out, int64_t x
   return leave(true);
 }
 
-// The operations that matter to `area` of the page, by the words where they start.
-void keep_near(const uint8_t *list, size_t words, SkIRect area, float scale, std::vector<uint32_t> &kept) {
+// The operations that matter to `area` of the page.
+void keep_near(const uint8_t *list, size_t words, SkIRect area, float scale, Kept &kept) {
   SkNoDrawCanvas canvas(area.width(), area.height());
   canvas.translate(SkIntToScalar(-area.x()), SkIntToScalar(-area.y()));
   canvas.scale(scale, scale);
   Cull cull(canvas);
-  kept.clear();
+  kept.cut(0);
   // Filters bring in what is drawn elsewhere, so nothing in such a layer is left out. This is how many
   // layers and saves are open, counted from the filter.
   size_t filtered = 0;
@@ -2066,37 +2086,48 @@ void keep_near(const uint8_t *list, size_t words, SkIRect area, float scale, std
   // `fold`).
   constexpr size_t kIsLayer = SIZE_MAX, kLayered = SIZE_MAX - 1;
   std::vector<size_t> open;
+  // What each of them draws on, or nothing known after a layer.
+  struct Ink { SkRect box = SkRect::MakeEmpty(); bool known = true; };
+  std::vector<Ink> inks(1);
+  auto close = [&] {
+    Ink own = inks.back();
+    if (inks.size() > 1) inks.pop_back(), inks.back().box.join(own.box), inks.back().known &= own.known;
+    return own;
+  };
   size_t drawn = 0, layers = 0;
   for (size_t at = 0; at < words;) {
     uint32_t head = word(list, at), op = head & 0xff;
     const uint8_t *p = list + (at + 1) * 4;
     size_t n = head >> 8;
-    if (!filtered && op == kSave) open.push_back(layers ? kLayered : kept.size());
+    if (!filtered && op == kSave) open.push_back(layers ? kLayered : kept.at.size()), inks.emplace_back();
     if (!filtered && op == kRestore && !open.empty()) {
       size_t from = open.back();
       open.pop_back();
-      if (from == kIsLayer) layers--;
+      Ink ink = close();
+      if (from == kIsLayer) layers--, inks.back().known = false;
       // What follows a backdrop filter is drawn in another way.
-      if (from < kLayered && drawn <= from && !(from && looks_below(word(list, kept[from - 1]) & 0xff))) {
+      if (from < kLayered && drawn <= from && !(from && looks_below(word(list, kept.at[from - 1]) & 0xff))) {
         canvas.restore();
-        kept.resize(from);
+        kept.cut(from);
         cull.look_at(std::nullopt);
         at += 1 + n;
         continue;
       }
+      if (from < kLayered && ink.known) kept.groups[from] = {ink.box.makeOffset(area.x(), area.y()), uint32_t(kept.at.size())};
     }
     if (filtered) {
-      kept.push_back(uint32_t(at));
+      kept.add(at);
       if (opens(op)) filtered++;
       if (op == kRestore) filtered--;
-      drawn = kept.size();
+      drawn = kept.at.size();
     } else if (!cull.skips(op, p, n)) {
-      kept.push_back(uint32_t(at));
-      if (!is_state(op)) drawn = kept.size();
+      kept.add(at);
+      if (!is_state(op)) drawn = kept.at.size();
+      if (!is_state(op) && !opens(op)) inks.back().box.join(cull.last_px());
       switch (op) {
         case kSave: case kRestore: case kTransform: case kTransform3d: case kClipRect: case kClipRRect: draw(canvas, op, p, n); break;
-        case kLayer: case kSheet: case kBackdropLayer: canvas.save(); open.push_back(kIsLayer), layers++; break;
-        case kFilterLayer: case kPlane: filtered = 1; break;
+        case kLayer: case kSheet: case kBackdropLayer: canvas.save(); open.push_back(kIsLayer), layers++, inks.emplace_back(); break;
+        case kFilterLayer: case kPlane: filtered = 1, inks.back().known = false; break;
         default: break;
       }
     }
@@ -2142,15 +2173,15 @@ size_t end_of_tiles(const uint8_t *list, size_t words) {
 }
 
 // Whether something draws with the pixels that are there already around its own.
-bool looks_around(const uint8_t *list, const std::vector<uint32_t> &kept) {
-  return std::any_of(kept.begin(), kept.end(), [&](uint32_t at) { return looks_below(word(list, at) & 0xff); });
+bool looks_around(const uint8_t *list, const Kept &kept) {
+  return std::any_of(kept.at.begin(), kept.at.end(), [&](uint32_t at) { return looks_below(word(list, at) & 0xff); });
 }
 
 // Draws the tiles that show something of `area`, both in px of what the tiles cover. `use` gets each with
 // its corner there, and which part of `area` it shows.
 template <typename Use>
 bool each_tile(const uint8_t *list, size_t words, Tiling across, Tiling down, SkIRect area, int64_t x, int64_t y, float scale, Use use) {
-  std::vector<uint32_t> kept;
+  Kept kept;
   auto near = SkIRect::MakeLTRB(int32_t(across.from(across.at(area.fLeft))), int32_t(down.from(down.at(area.fTop))), int32_t(across.to(across.at(area.fRight - 1))), int32_t(down.to(down.at(area.fBottom - 1))));
   keep_near(list, words, near.makeOffset(int32_t(x), int32_t(y)), scale, kept);
   bool whole = looks_around(list, kept);
