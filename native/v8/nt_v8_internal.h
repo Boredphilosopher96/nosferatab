@@ -451,6 +451,7 @@ struct nt_v8_rt {
   Local<v8::String> asked_name;     // what the current call asks for, see nt_v8_wants_name
   bool has_global = false;     // the global object's template is complete
   v8::ExternalMemoryAccounter outside;  // see nt_v8_weigh
+  int64_t weight = 0, light = 0;        // its bytes, now and after the last collection that they started
   std::vector<std::vector<Method *>> late;  // by group
   const Method *late_now = nullptr;  // the late member that scripts are being given
   bool probe = false;            // is_stand_in asks
@@ -466,6 +467,7 @@ struct nt_v8_rt {
   size_t live = 0;      // bytes in the heap at the last collection that was started here
   size_t unlittered = 0;  // the heap's size after the last collection of closed worlds
   size_t cleaned = 0;   // the heap's size after the last nt_v8_collect
+  size_t left = 0;      // the same after the last full collection, whoever began it
   std::array<Key, 256> keys;  // names of properties that the host has read lately
   bool litter = false;  // a world was closed since
   std::vector<Temp> temps;

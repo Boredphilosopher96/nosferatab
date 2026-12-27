@@ -3810,6 +3810,8 @@ static const v8::GCType kStops = v8::GCType(v8::kGCTypeScavenge | v8::kGCTypeMin
 static const size_t kMaxCollections = 4096;
 // The nodes and styles that go with so many objects leave malloc with several times as much.
 static constexpr uint64_t kMuch = 16 << 20;
+// So much more outside of V8 is worth a collection.
+static constexpr int64_t kHeavy = 32 << 20;
 static void collection_begins(v8::Isolate *iso, v8::GCType type, v8::GCCallbackFlags, void *data) {
   auto *rt = static_cast<nt_v8_rt *>(data);
   rt->collecting = {steady_ns(), 0, used_bytes(iso), 0, type == v8::kGCTypeMarkSweepCompact, 0};
@@ -3818,6 +3820,7 @@ static void collection_ends(v8::Isolate *iso, v8::GCType type, v8::GCCallbackFla
   auto *rt = static_cast<nt_v8_rt *>(data);
   if (type == v8::kGCTypeMarkSweepCompact) rt->patient_until = 0;
   rt->collecting.after = used_bytes(iso);
+  if (type == v8::kGCTypeMarkSweepCompact) rt->left = heap_size(rt);
   if (rt->collecting.before >= rt->collecting.after + kMuch) rt->dropped_much = true;
   rt->has_pool = true;
   if (rt->collections.size() >= kMaxCollections) return;
@@ -4019,14 +4022,20 @@ void nt_v8_collect_once(nt_v8_rt *rt) {
 // nt_v8_collect repeats that until nothing more is found, and drops what V8 had learned about the running code:
 // on a heavy page a second of processor time, and a quarter more for the next steps. So for a short pause V8
 // marks on its other threads and tidies up in its own tasks.
-void nt_v8_tidy(nt_v8_rt *rt, int32_t fully) {
+// In a gap between two commands the next one comes before that is done, so there it has to be quick. V8's threads
+// mark about 1 MB per ms, and the next command is slower by as much as 80 ms when it takes longer than the gap.
+void nt_v8_tidy(nt_v8_rt *rt, int32_t how) {
+  bool fully = how == NT_V8_TIDY_FULLY;
   if (!rt->iso) return;
   v8::Isolate::Scope is(rt->iso);
-  size_t now = heap_size(rt), before = fully ? rt->cleaned : rt->live;
+  size_t now = heap_size(rt), before = fully ? rt->cleaned : rt->left;
   if (now <= 64 << 20 || now <= before + before / 2) return;
+  if (how == NT_V8_TIDY_GAP && rt->left > 256 << 20) return;
   if (fully) return nt_v8_collect(rt);
   rt->iso->MemoryPressureNotification(v8::MemoryPressureLevel::kModerate);
-  rt->live = now;
+  rt->live = rt->left = now;
+  // Its end stops the page for 20 to 60 ms, which a command that runs shouldn't wait for.
+  if (how == NT_V8_TIDY_GAP) rt->patient_until = steady_ns() + 300'000'000;
 }
 // V8 starts to mark for three reasons that an embedder can give. A test's needs a flag. Memory pressure also
 // makes V8 frugal, which sets the next limit so low that a second collection follows within the next step. So
@@ -4037,7 +4046,7 @@ void nt_v8_start_marking(nt_v8_rt *rt) {
   const int64_t enough = 80 << 20;
   rt->iso->AdjustAmountOfExternalAllocatedMemory(enough);
   rt->iso->AdjustAmountOfExternalAllocatedMemory(-enough);
-  rt->live = heap_size(rt);
+  rt->live = rt->left = heap_size(rt);
   // What scripts make while V8 marks counts as alive, so it must not take long.
   rt->patient_until = steady_ns() + 400'000'000;
 }
@@ -4077,8 +4086,19 @@ uint64_t nt_v8_malloced(void) {
 }
 void nt_v8_weigh(nt_v8_rt *rt, int64_t bytes) {
   Enter e(rt);
-  if (bytes > 0) rt->outside.Increase(rt->iso, size_t(bytes));
-  else rt->outside.Decrease(rt->iso, size_t(-bytes));
+  rt->weight += bytes;
+  if (bytes < 0) {
+    rt->outside.Decrease(rt->iso, size_t(-bytes));
+    rt->light = std::min(rt->light, rt->weight);
+    return;
+  }
+  rt->outside.Increase(rt->iso, size_t(bytes));
+  // V8 only counts this towards the limit of its whole heap, some hundred MB, and a page that draws its
+  // patterns on canvases of its own is through with 40 MB of them at once. A collection takes as long as
+  // marking the heap, so a large heap waits for more.
+  if (rt->weight < rt->light + std::max(kHeavy, int64_t(used_bytes(rt->iso)))) return;
+  rt->light = rt->weight;
+  rt->iso->MemoryPressureNotification(v8::MemoryPressureLevel::kModerate);
 }
 void nt_v8_heap_stats(nt_v8_rt *rt, nt_v8_heap *o) {
   *o = {0, 0, 0};
