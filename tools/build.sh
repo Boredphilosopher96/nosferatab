@@ -38,7 +38,8 @@ for p in native/*/package.blood; do
   frameworks+=($(grep -E '^ *macos: Link' "$p" | grep -oE 'frameworks: \[[^]]*\]' | grep -oE '"[^"]+"' | tr -d '"' || true))
   # shellcheck disable=SC2207
   mac_libs+=($(grep -E '^ *macos: Link' "$p" | grep -oE '[{,] *libs: \[[^]]*\]' | grep -oE '"[^"]+"' | tr -d '"' || true))
-  sed -i.bak -E '/^ *(common|macos|linux): Link \{.*(libs|frameworks): \[/d' "$work/$p"
+  # A line that also names C sources keeps those.
+  sed -i.bak -E -e '/c_sources/s/, lib_dirs: \[[^]]*\], libs: \[[^]]*\]//' -e '/^ *(common|macos|linux): Link \{.*(libs|frameworks): \[/d' "$work/$p"
 done
 # For tools/crash-test.mjs --in-call: a program in which one attribute's value fails a check, deep in the
 # DOM, and so does one type of a Blob with a URL, for workers.
