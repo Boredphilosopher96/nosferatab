@@ -143,6 +143,8 @@ priv fn step(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetc
             r.held_until = 0
         }
         h.look()
+        draw_for_entry(h)
+        settle_inputs(h)
         if piece is .Some(start) { h.end_piece(.Frame, start) }
         return .Ran
     }
@@ -153,10 +155,11 @@ priv fn step(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetc
     }
     if run_idle(h, true) { return .Ran }
     // An entry in `performance` comes before the events of what was loaded, also when timers never rest.
-    if hear_resources(h) { return .Ran }
+    if hear_resources(h) || hear_vitals(h) { return .Ran }
     // Whether nothing else is there, or time is stepped, which waits for the compiler.
     let compiles = waits_for_compiler(h, 0)
     let is_stuck = compiles && (compiling == 0 || h.realm({ mut r => r.jobs.len() <= compiling }) != .Some(false))
+    if !compiles && lets_others_hear(h) { return .Wait { until: h.realm({ mut r => r.time.now }) } }
     let job: Option<Option<Job>> = if is_stuck { .None } else { h.realm({ mut r => r.next_job(if compiles { compiling } else { 0 }) }) }
     if job is .Some(.Some(j)) {
         run_job(h, j)
@@ -165,6 +168,9 @@ priv fn step(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetc
     if hear_storage(h) || hear_databases(h) || settle_fonts(h) || advance_load(h) { return .Ran }
     // Chromium shows what is there while it waits.
     h.look()
+    if end_quiet_frame(h) { return .Ran }
+    settle_inputs(h)
+    if hear_vitals(h) { return .Ran }
     let waits = h.realm({ mut r => r.puts_off_check() }) == .Some(true)
     if h.page.with({ mut p => if waits { p.pump_answers() } else { p.pump() } }) == .Some(true) { return .Ran }
     if Js.pump() {
@@ -196,6 +202,11 @@ priv fn step(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetc
             if hurries && r.time.hurry(at ?? f) { return Option.None }
         }
         r.time.idle = at.is_none() && !online
+        // How long an answer takes is not to be changed, but an open socket can stay for as long as the page.
+        if !awaited && !r.time.idle {
+            let slowed = r.time.slow_until(at ?? r.time.now)
+            if at.is_some() { at = .Some(slowed) }
+        }
         .Some(at)
     }
     match until { .Some(.Some(at)) => .Wait { until: at }, .Some(.None) => .Ran, .None => .Wait { until: .None } }
@@ -432,7 +443,10 @@ priv fn run_page_task(h: Host, move task: nt.page.Task) needs { Js, nt.text.Shap
                 let _ = fire(h, .Node { node: about.node }, EVENT, nth ?? nt.base.Atom.none(), Init {})
             }
         }
-        .Loaded { id, node, head, bytes, ok } => script_loaded(h, id, node, if ok { .Some(ScriptAnswer { head, bytes }) } else { .None })
+        .Loaded { id, node, head, bytes, ok } => {
+            let answer: Option<ScriptAnswer> = if ok { .Some(ScriptAnswer { head: move head, bytes: move bytes }) } else { .None }
+            script_loaded(h, id, node, mut answer)
+        }
     }
 }
 
@@ -456,9 +470,11 @@ priv fn run_timer(h: Host, tick: Tick) needs { Js, nt.text.Shaper } {
     if is_silent(h, world) || !runs_scripts(h) {} else if s.action.source is .Some(text) {
         let url = h.page.with({ mut p => p.url.href() }) ?? ""
         if !s.action.terms.is_empty() { Js.set_terms(s.action.terms) }
+        called_by(h, .Timer { repeats: !s.last, is_text: true })
         result = run_script(h, world, text, url, 1)
     } else {
         let this = window_of(h, world)
+        called_by(h, .Timer { repeats: !s.last, is_text: false })
         result = invoke(h, world, s.action.function, this, s.action.args)
         Js.drop_value(this)
     }
@@ -542,6 +558,7 @@ priv fn run_frame(h: Host) needs { Js, nt.text.Shaper, std.sys.Clock } {
         r.in_frame = true
         r.quick = r.quick.saturating_sub(1)
     }
+    note_drawing(h, false)
     follow_pointer(h)
     fire_scrolls(h)
     for n in h.page.with({ mut p => std.mem.take(mut p.input.selected) }) ?? [] {
@@ -575,6 +592,7 @@ priv fn run_frame(h: Host) needs { Js, nt.text.Shaper, std.sys.Clock } {
     // Those that the events of this frame asked for run too.
     let _ = h.realm({ mut r => r.frames.begin() })
     run_callbacks(h, time ?? 0.0)
+    note_drawing(h, true)
     after_frame(h)
     start_lazy_frames(h)
     check_focus(h)
@@ -590,6 +608,7 @@ priv fn run_callbacks(h: Host, time: f64) needs { Js } {
         let .Some(.Some(c)) = next else { return }
         let stamp = Js.number(time)
         let this = Js.undefined()
+        called_by(h, .Frame)
         if !is_silent(h, c.world) && invoke(h, c.world, c.function, this, [stamp]) is .Some(v) { Js.drop_value(v) }
         Js.drop_value(this)
         Js.drop_value(stamp)

@@ -81,20 +81,6 @@ test('a module that is here comes before a timer', async ({ page, context }) => 
   })).toEqual(['module', 'timer'])
 })
 
-test('a script decides, in its own time, about what a worker imports or asks for and waits', async ({ page }) => {
-  const answer = (route, body) => new Promise((r) => { setTimeout(r, 50) }).then(() => route.fulfill({ contentType: 'text/javascript', body }));
-  await page.route('**/worker-*', (route) => {
-    const name = new URL(route.request().url()).pathname;
-    if (name === '/worker-page') return route.fulfill({ contentType: 'text/html', body: '<script>said = []; new Worker("/worker-own.js").onmessage = (e) => said.push(e.data)</script>' });
-    if (name === '/worker-own.js') return route.fulfill({ contentType: 'text/javascript', body: 'importScripts("/worker-part.js"); const x = new XMLHttpRequest(); x.open("GET", "/worker-data", false); x.send(); postMessage(part + x.responseText); try { importScripts("/worker-gone.js") } catch (e) { postMessage(e.name) }' });
-    if (name === '/worker-part.js') return answer(route, 'part = "routed "');
-    if (name === '/worker-data') return answer(route, 'data');
-    return route.abort();
-  });
-  await page.goto('/worker-page');
-  await expect.poll(() => page.evaluate('said')).toEqual(['routed data', 'NetworkError']);
-});
-
 test('a page makes up answers, piece by piece', async ({ page }) => {
   await page.goto('/account.html')
   const seen = await page.evaluate(async () => {
@@ -136,3 +122,17 @@ test('a promise that fails in a worker is an error of the page', async ({ page }
   await page.evaluate(() => { new Worker(URL.createObjectURL(new Blob(['Promise.reject(new Error("no one listens"))']))) })
   expect((await failed).message).toBe('no one listens')
 })
+
+test('a script decides, in its own time, about what a worker imports or asks for and waits', async ({ page }) => {
+  const answer = (route, body) => new Promise((r) => { setTimeout(r, 50) }).then(() => route.fulfill({ contentType: 'text/javascript', body }));
+  await page.route('**/worker-*', (route) => {
+    const name = new URL(route.request().url()).pathname;
+    if (name === '/worker-page') return route.fulfill({ contentType: 'text/html', body: '<script>said = []; new Worker("/worker-own.js").onmessage = (e) => said.push(e.data)</script>' });
+    if (name === '/worker-own.js') return route.fulfill({ contentType: 'text/javascript', body: 'importScripts("/worker-part.js"); const x = new XMLHttpRequest(); x.open("GET", "/worker-data", false); x.send(); postMessage(part + x.responseText); try { importScripts("/worker-gone.js") } catch (e) { postMessage(e.name) }' });
+    if (name === '/worker-part.js') return answer(route, 'part = "routed "');
+    if (name === '/worker-data') return answer(route, 'data');
+    return route.abort();
+  });
+  await page.goto('/worker-page');
+  await expect.poll(() => page.evaluate('said')).toEqual(['routed data', 'NetworkError']);
+});

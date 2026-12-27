@@ -45,6 +45,8 @@ pub struct Clipboard {
     pub items: Vec<Clip>
     board: BoardRef
     version: u64
+    /// The version that is being pasted. If a listener changes the clipboard meanwhile, nothing is.
+    pasting: u64
     pub drag: Drag
     /// A write of `navigator.clipboard` began right after a press, and one is under way.
     was_active: bool
@@ -53,7 +55,7 @@ pub struct Clipboard {
     priv free: Vec<u32>
 }
 
-pub fn Clipboard.new() -> Clipboard { Clipboard { items: [], board: BoardRef.none(), version: 0, drag: Drag.new(), was_active: false, is_writing: false, transfers: [], free: [] } }
+pub fn Clipboard.new() -> Clipboard { Clipboard { items: [], board: BoardRef.none(), version: 0, pasting: 0, drag: Drag.new(), was_active: false, is_writing: false, transfers: [], free: [] } }
 
 /// What an edit inserts: what is being dropped, or else what was copied.
 fn Clipboard.given(s: Clipboard) -> Vec<Clip> { copy_clips(if s.drag.dropping.is_empty() { s.items } else { s.drag.dropping }) }
@@ -297,7 +299,10 @@ priv fn hold_picture(h: Host, world: World, transfer: Value, picture: Vec<u8>) n
 }
 
 /// Copies or cuts what is selected. Answers whether pages were asked, as `execCommand()` does.
-fn copy(h: Host, cut: bool) -> bool needs { Js, nt.text.Shaper } {
+/// Whether what is being pasted is still on the clipboard.
+priv fn still_pastes(h: Host) -> bool { h.with_web({ mut w => w.clipboard.version == w.clipboard.pasting }) == .Some(true) }
+
+fn copy(h: Host, cut: bool, asks: bool) -> bool needs { Js, nt.text.Shaper } {
     let name = if cut { "cut" } else { "copy" }
     let (node, place) = typing_place(h)
     let found = h.page.with() { mut p =>
@@ -330,13 +335,13 @@ fn copy(h: Host, cut: bool) -> bool needs { Js, nt.text.Shaper } {
         }
         return true
     }
-    if chosen.is_empty() { return true }
+    if chosen.is_empty() && html.is_empty() { return true }
     let _ = h.with_web() { mut w =>
         w.clipboard.items = [Clip { kind: "text/plain", text: chosen.clone() }]
         if !html.is_empty() { w.clipboard.items.push(Clip { kind: "text/html", text: html.clone() }) }
     }
     push_clips(h)
-    if cut { match place { .Field => edit_field(h, node, .Cut, ""), .Region => edit_region(h, node, .Cut, ""), .Nowhere => () } }
+    if cut { match place { .Field => change_field(h, node, .Cut, "", !asks), .Region => edit_quietly(h, node, .Cut, "", !asks), .Nowhere => () } }
     true
 }
 
@@ -354,7 +359,9 @@ priv fn paste_items(h: Host, move items: Vec<Clip>) needs { Js, nt.text.Shaper }
     // The order in which Chromium lists them.
     items.sort_by_key({ i => match i.kind { "text/plain" => 0u32, "text/html" => 1u32, "text/uri-list" => 2u32, _ => 3u32 } })
     let text = text_in(items, "text/plain") ?? ""
-    if fire_clipboard(h, target, "paste", items, .Read).canceled || text.is_empty() { return }
+    let _ = h.with_web({ mut w => w.clipboard.pasting = w.clipboard.version })
+    let has_something = !text.is_empty() || place == .Region && text_in(items, "text/html").is_some()
+    if fire_clipboard(h, target, "paste", items, .Read).canceled || !has_something { return }
     match place { .Field => edit_field(h, node, .Paste, text), .Region => edit_region(h, node, .Paste, text), .Nowhere => () }
 }
 
@@ -397,54 +404,97 @@ priv fn undo_step(h: Host, again: bool, asks: bool) -> bool needs { Js, nt.text.
     true
 }
 
-/// `document.execCommand()`, for what fields have a use for.
+/// `document.execCommand()`.
 fn exec_command(c: Call, args: [Arg], text: view str) needs { Js, nt.text.Shaper } {
     let h = c.host
-    if !is_html_page(h) { return Js.throw_dom("InvalidStateError", "execCommand is only supported on HTML documents.") }
-    let name = text_of(arg(args, 0), text).lower()
-    let given = text_of(arg(args, 2), text)
-    let (node, place) = typing_place(h)
-    let done = match name {
+    if !is_html_page(c) { return Js.throw_dom("InvalidStateError", "execCommand is only supported on HTML documents.") }
+    // Listeners can't run a command within a command.
+    let is_free = h.page.with({ mut p => !std.mem.replace(mut p.input.in_command, true) }) == .Some(true)
+    if !is_free { return Js.ret_bool(false) }
+    let done = do_named_command(h, text_of(arg(args, 0), text).lower(), text_of(arg(args, 2), text))
+    let _ = h.page.with({ mut p => p.input.in_command = false })
+    Js.ret_bool(done)
+}
+
+priv fn do_named_command(h: Host, name: view str, given: view str) -> bool needs { Js, nt.text.Shaper } {
+    let (node, place) = command_place(h)
+    // Listeners can copy something of their own while nothing is selected.
+    if !(if name is "copy" | "cut" { is_activated(h) } else { is_command_ready(h, name, node, place) }) { return false }
+    match name {
         // Only right after a press. ClipboardCommands::CanWriteClipboard.
-        "copy" | "cut" => is_activated(h) && copy(h, name == "cut")
+        "copy" | "cut" => {
+            let _ = copy(h, name == "cut", false)
+            true
+        }
         "undo" => undo_step(h, false, false)
         "redo" => undo_step(h, true, false)
         "inserttext" => {
-            if place == .Region { edit_quietly(h, node, .Insert, given, true) } else { enter_text(h, .Command, given) }
-            place != .Nowhere
+            if place == .Region { edit_quietly(h, node, .Insert, given, true) } else { change_field(h, node, .Command, given, true) }
+            true
         }
-        // A field takes only the text. There is no markup to read in most of what comes.
+        // A field takes the text that the markup shows.
         "inserthtml" if place == .Field => {
+            let shown = given.to_owned()
             if given.contains("<") || given.contains("&") {
-                note(h, "input.exec-command", node)
-                return Js.ret_bool(false)
+                shown = h.page.with() { mut p =>
+                    let made = html_fragment(mut p, body_of(p.doc) ?? p.root_element(), given, .None)
+                    still_scripts(mut p, made)
+                    nt.edit.shown_text(mut p, made, node.node)
+                } ?? ""
             }
-            enter_text(h, .Command, given)
+            change_field(h, node, .Command, shown, true)
             true
         }
         "insertparagraph" | "insertlinebreak" => {
             let e = if name == "insertparagraph" { Edit.Break } else { Edit.Line }
-            match place { .Field => edit_field(h, node, e, ""), .Region => edit_quietly(h, node, e, "", true), .Nowhere => () }
-            place != .Nowhere
+            if place == .Field {
+                if h.page.with({ mut p => p.is_html(node.node, nt.base.names.TEXTAREA) }) != .Some(true) { return false }
+                change_field(h, node, e, "", true)
+            } else { edit_quietly(h, node, e, "", true) }
+            true
         }
         "delete" | "forwarddelete" => {
             let e = Edit.Delete { way: if name == "delete" { .Back } else { .On }, reach: .Character }
-            match place { .Field => edit_field(h, node, e, ""), .Region => edit_quietly(h, node, e, "", true), .Nowhere => () }
-            place != .Nowhere
+            if place == .Field { change_field(h, node, e, "", true) } else { edit_quietly(h, node, e, "", true) }
+            true
+        }
+        "transpose" => {
+            transpose(h, node, place)
+            true
         }
         "selectall" => {
             if place == .Field { let _ = select_all(h, node) }
-            else { let _ = h.page.with({ mut p => select_all_in(mut p, h, if place == .Region { node.node } else { body_of(p.doc) ?? p.root_element() }) }) }
+            else {
+                let _ = h.page.with() { mut p =>
+                    let root = if place == .Region { node.node } else { body_of(p.doc) ?? p.root_element() }
+                    // SelectAllInFocusedEditingHost: without a selection the region with the focus counts.
+                    if place != .Region && !p.states.focus.is_none() && picked_ends(p, h).is_none() {
+                        let host = p.host_around(p.states.focus)
+                        if !host.is_none() { root = host }
+                    }
+                    select_all_in(mut p, h, root)
+                }
+            }
             true
         }
-        // Pages may not paste.
-        "paste" => false
+        "unselect" => {
+            let _ = h.page.with({ mut p => pick(mut p, h, NO_RANGE, false) })
+            true
+        }
+        "print" | "findstring" => false
         "stylewithcss" => {
             let _ = h.page.with({ mut p => p.input.styles_with_css = !given.eq_ignore_ascii_case("false") })
             true
         }
-        "defaultparagraphseparator" => given.eq_ignore_ascii_case("div")
-        _ => if place == .Region { format(h, node, name, given, false) ?? false } else { false }
+        "usecss" => {
+            let _ = h.page.with({ mut p => p.input.styles_with_css = given.eq_ignore_ascii_case("false") })
+            true
+        }
+        "defaultparagraphseparator" => {
+            let is_p = given.eq_ignore_ascii_case("p")
+            if is_p || given.eq_ignore_ascii_case("div") { let _ = h.page.with({ mut p => p.input.starts_with_p = is_p }) }
+            true
+        }
+        _ => format(h, node, name, given, false) ?? false
     }
-    Js.ret_bool(done)
 }
