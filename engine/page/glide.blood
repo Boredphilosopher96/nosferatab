@@ -37,6 +37,8 @@ priv struct Glide {
     time: f64
     /// How fast it starts, where 1 is the mean speed of the whole way.
     slope: f64
+    /// For a container that a finger threw: how far along [[thrown]] it began, in seconds.
+    thrown_at: Option<f64>
     /// The last frame got there.
     is_done: bool
 }
@@ -44,6 +46,7 @@ priv struct Glide {
 /// Which part of the way is behind it after the part `t` of the time.
 priv fn Glide.pace(g: Glide, t: f64) -> f64 {
     if t >= 1.0 { return 1.0 }
+    if g.thrown_at is .Some(from) { return (thrown(from + g.time / 1000.0 * t) - thrown(from)) / (thrown(from + g.time / 1000.0) - thrown(from)) }
     if g.by_key { nt.svg.solve_bezier(0.42, 0.42 * g.slope, 0.58, 1.0, t, nt.svg.NEAR) } else { nt.svg.solve_bezier(0.4, 0.0, 0.0, 1.0, t, nt.svg.NEAR) }
 }
 
@@ -171,7 +174,7 @@ priv fn glide_by_key(mut p: Page, k: u64, x: i32, y: i32) -> bool {
     unpin(mut p, k)
     p.scrolls.guides_due = true
     hint_snapped(mut p, node)
-    let new = Glide { node, by_key: true, from_x: s.x.to_f64(), from_y: s.y.to_f64(), to_x, to_y, start: .None, rest: 0.0, time: KEY_TIME, slope: 0.0, is_done: false }
+    let new = Glide { node, by_key: true, from_x: s.x.to_f64(), from_y: s.y.to_f64(), to_x, to_y, start: .None, rest: 0.0, time: KEY_TIME, slope: 0.0, thrown_at: .None, is_done: false }
     let .Some(i) = p.scrolls.glide_of(node) else {
         p.scrolls.glides.push(new)
         return true
@@ -225,10 +228,56 @@ priv fn glide_smoothly(mut p: Page, k: u64, x: i32, y: i32) -> bool {
     if way == 0.0 { return false }
     let time = std.num.min(way.sqrt() * 1000.0 / 60.0, LONGEST)
     p.scrolls.guides_due = true
-    p.scrolls.glides.push(Glide { node, by_key: false, from_x: s.x.to_f64(), from_y: s.y.to_f64(), to_x, to_y, start: .None, rest: 0.0, time, slope: 0.0, is_done: false })
+    p.scrolls.glides.push(Glide { node, by_key: false, from_x: s.x.to_f64(), from_y: s.y.to_f64(), to_x, to_y, start: .None, rest: 0.0, time, slope: 0.0, thrown_at: .None, is_done: false })
     p.scrolls.book(node)
     hint_snapped(mut p, node)
     true
+}
+
+/// FlingCurve in ui/events/gestures: how far something thrown has gone, in px, by seconds. All throws are the
+/// same way, and slower ones begin later on it.
+priv const THROWN_FAR: f64 = 5707.62
+priv const THROWN_DRAG: f64 = 172.0
+priv const THROWN_BEND: f64 = 3.72
+priv fn thrown(t: f64) -> f64 { THROWN_FAR * (1.0 - std.f64.exp(-THROWN_BEND * t)) - THROWN_DRAG * t }
+/// When something thrown has that speed.
+priv fn thrown_when(speed: f64) -> f64 { -std.f64.ln((speed + THROWN_DRAG) / (THROWN_FAR * THROWN_BEND)) / THROWN_BEND }
+/// Px per second. Slower fingers throw nothing, and faster ones no farther. GestureConfiguration.
+priv const SLOWEST_THROW: f64 = 50.0
+priv const FASTEST_THROW: f64 = 8000.0
+
+/// Lets a container go on by itself with the speed that a finger gave it, in px per second. Answers whether it does.
+fn throw_scroller(mut p: Page, k: u64, vx: f64, vy: f64) -> bool {
+    let speed = longer(vx, vy).abs()
+    if speed < SLOWEST_THROW { return false }
+    let from = thrown_when(std.num.min(speed, FASTEST_THROW))
+    let time = thrown_when(0.0) - from
+    let far = thrown(from + time) - thrown(from)
+    let (dx, dy) = (vx / speed * far, vy / speed * far)
+    let s = p.fragments.scrollers[k]
+    let node = node_of_scroller(p, k)
+    // SnapFlingController picks the place that is nearest to where it would stop.
+    if snap(mut p, k, SnapAim.far(position_of_scroller(p, k), [dx.to_f32(), dy.to_f32()])) is .Some(to) {
+        if to.0 == s.x && to.1 == s.y { return false }
+        glide_after(mut p, k, to.0, to.1, 0.0)
+        return true
+    }
+    let (to_x, to_y) = (whole_offset(s.x.to_f64() + dx), whole_offset(s.y.to_f64() + dy))
+    if within(to_x, s.least_x, s.most_x) == s.x && within(to_y, s.least_y, s.most_y) == s.y { return false }
+    p.scrolls.stop_glide(node, false)
+    p.scrolls.guides_due = true
+    p.scrolls.glides.push(Glide { node, by_key: false, from_x: s.x.to_f64(), from_y: s.y.to_f64(), to_x, to_y, start: .None, rest: 0.0, time: time * 1000.0, slope: 0.0, thrown_at: .Some(from), is_done: false })
+    true
+}
+
+/// A finger comes down on the page. Answers whether that stops anything that was thrown.
+pub fn Page.catch_thrown(mut p: Page) -> bool {
+    let thrown = [g.node for g in p.scrolls.glides if g.thrown_at.is_some() && !g.is_done]
+    for node in thrown {
+        p.scrolls.stop_glide(node, false)
+        p.scrolls.arrive(node)
+    }
+    !thrown.is_empty()
 }
 
 /// Sends a container to where it snaps after a while.
@@ -259,6 +308,10 @@ pub fn Page.glide(mut p: Page, now: f64) needs { nt.text.Shaper } {
         if g.start.is_none() { p.scrolls.glides[i].start = .Some(now + g.rest) }
         p.scrolls.glides[i].is_done = p.scrolls.glides[i].passed(now) >= 1.0
         let (x, y) = p.scrolls.glides[i].place(now)
+        let s = p.fragments.scrollers[k]
+        let (end_x, end_y) = (within(whole_offset(x), s.least_x, s.most_x), within(whole_offset(y), s.least_y, s.most_y))
+        // Nothing thrown goes on against an edge.
+        if g.thrown_at.is_some() && end_x == within(g.to_x, s.least_x, s.most_x) && end_y == within(g.to_y, s.least_y, s.most_y) { p.scrolls.glides[i].is_done = true }
         if move_scroller(mut p, k, whole_offset(x), whole_offset(y), .Glide) { after_scroll(mut p, k == 0) }
     }
 }
