@@ -112,6 +112,8 @@ priv struct Load {
     passed: bool = false
     /// It asks for a new copy of an answer that has just been used, and nobody waits for it.
     renews: bool = false
+    /// It was sent before a page asked, see ahead.blood.
+    early: Early = Early { on: false, is_guess: false, joined: .None, events: [], bytes: 0, is_whole: false, lead: 0.0 }
     /// What drivers know the preflight by, and whether they let it go to the server.
     preflight: RequestId
     asks_preflight: bool
@@ -311,6 +313,9 @@ pub struct Session {
     priv away: Vec<(u32, Caller)>
     /// Calls the thread of all others, once there is one elsewhere.
     priv home: Caller
+    /// What documents needed at their last visit, and those that are open.
+    priv habits: HabitsRef = HabitsRef { raw: 0 }
+    priv visits: Vec<Visit> = []
 }
 
 /// Chromium stops here too.
@@ -539,6 +544,7 @@ pub fn Session.close_owner(mut s: Session, owner: u32) {
     s.maker_policies.retain({ x => x.0 != owner })
     s.tops.retain({ x => x.0 != owner })
     s.breaches.retain({ x => x.0 != owner })
+    s.visits.retain({ v => v.owner != owner })
     s.owed.retain({ x => x.0 != owner })
     s.embeddings.retain({ x => x.0 != owner })
     s.shelters.retain({ x => x.0 != owner })
@@ -592,7 +598,7 @@ priv fn Session.copy_dropped(s: Session, url: Url, owner: u32, also_dropped: boo
 }
 
 /// Whether drivers hear of this request.
-fn Session.tells(s: Session, i: u64) -> bool { s.observed && !s.loads[i].is_file && s.loads[i].url.scheme != "about" }
+fn Session.tells(s: Session, i: u64) -> bool { s.observed && !s.loads[i].early.on && !s.loads[i].is_file && s.loads[i].url.scheme != "about" }
 
 /// Turns the answer into a file. For a driver the request ends here, as in Chromium.
 priv fn become_file(mut s: Session, i: u64) {
@@ -621,6 +627,7 @@ priv fn Session.find_blob(s: Session, url: Url, owner: u32, also_dropped: bool) 
 }
 
 priv fn Session.stop(mut s: Session, i: u64) {
+    if s.loads[i].early.on { return s.end_early(i) }
     if s.loads[i].state == .Done { return }
     // Chromium's request is out before the script that asked goes on.
     let is_eager = s.loads[i].ask.purpose is .Document | .Fetch | .Xhr
@@ -683,7 +690,7 @@ pub fn Session.take_news(mut s: Session, owner: u32) -> Vec<News> {
 /// Requests of a page that are not finished, and its open sockets.
 pub fn Session.busy(s: Session, owner: u32) -> u64 {
     let n: u64 = 0
-    for l in s.loads { if l.ask.owner == owner && l.state != .Done { n += 1 } }
+    for l in s.loads { if l.ask.owner == owner && l.state != .Done && !l.early.on { n += 1 } }
     for x in s.sockets { if x.ask.owner == owner && x.phase != .Over { n += 1 } }
     n
 }
@@ -693,7 +700,7 @@ pub fn Session.busy(s: Session, owner: u32) -> u64 {
 /// has is up to scripts, so page time need not go with the clock for it.
 pub fn Session.awaited(s: Session, owner: u32) -> u64 {
     let n: u64 = 0
-    for l in s.loads { if l.ask.owner == owner && l.state != .Done && l.state != .Handed && !is_endless(l) { n += 1 } }
+    for l in s.loads { if l.ask.owner == owner && l.state != .Done && l.state != .Handed && !l.early.on && !is_endless(l) { n += 1 } }
     for x in s.sockets { if x.ask.owner == owner && (x.phase == .New || x.phase == .Handshake) { n += 1 } }
     n
 }
@@ -711,7 +718,7 @@ pub fn Session.is_ready(s: Session) -> bool {
 
 /// Whether an answer is due from the network, so that waiting in [[Session.step]] makes sense.
 pub fn Session.is_waiting(s: Session) -> bool {
-    for l in s.loads { if l.state == .Sent || l.state == .Preflight { return true } }
+    for l in s.loads { if l.state == .Sent && !l.early.is_whole || l.state == .Preflight { return true } }
     !s.sockets.is_empty()
 }
 
@@ -834,6 +841,7 @@ pub fn Session.log(s: Session, after: u64, owner: Option<u32> = .None) -> Vec<En
 pub fn Session.logged(s: Session) -> u64 { s.logged }
 
 priv fn Session.write_log(mut s: Session, i: u64, error: view str, redirected: bool) {
+    if s.loads[i].early.on { return }
     let e = entry_of(s, i, error, redirected)
     // A frame that is sent to a file saves it, and the page around it hears nothing.
     let is_file = if s.loads[i].head is .Some(h) { h.is_file() } else { false }
@@ -1335,7 +1343,14 @@ priv fn send(mut s: Session, i: u64) needs { Fetcher, std.sys.Fs } {
     let login = login_header(mut s, i)
     if !login.is_empty() { put_header(mut headers, "Authorization", login) }
     s.loads[i].sent = headers.clone()
-    if !no_cache && uses_cache(s.loads[i]) {
+    if s.loads[i].early.on {
+        // This context has the file, so the page needs nobody to ask.
+        let key = cache_key(s, i)
+        if s.contexts[s.place(s.loads[i].ask.owner)].cache.find(key).is_some() {
+            s.loads[i].state = .Done
+            return
+        }
+    } else if !no_cache && uses_cache(s.loads[i]) {
         if look_up(mut s, i) { return }
         if s.loads[i].stale is .Some(e) {
             if find_header(e.headers, "etag") is .Some(tag) { headers.push(Header { name: "If-None-Match", value: tag.to_owned() }) }
@@ -1357,9 +1372,11 @@ priv fn send(mut s: Session, i: u64) needs { Fetcher, std.sys.Fs } {
     }
     s.loads[i].state = .Sent
     s.loads[i].past.went = s.now
+    if !s.loads[i].early.on && !no_cache && s.loads[i].stale.is_none() && uses_cache(s.loads[i]) && join_early(mut s, i) { return }
     let to = without_password(address(s.loads[i]))
     let k = choose_proxy(mut s, i)
     Fetcher.start(Request { id, url: move to, method: s.loads[i].ask.method.clone(), headers: move headers, body: s.loads[i].ask.body.clone(), any_certificate: s.contexts[k].any_certificate, stream: false, proxy: s.loads[i].proxy.clone() })
+    ask_ahead(mut s, i)
 }
 
 /// The headers that a request sets out with, before cookies and logins.
@@ -1398,6 +1415,7 @@ priv fn note_sent(mut s: Session, i: u64, headers: Vec<Header>) {
 priv fn take_event(mut s: Session, move e: Event) needs { Fetcher } {
     if !s.letters.is_empty() && s.letters.any({ l => l.id == event_id(e) }) { return take_letter(mut s, move e) }
     if s.find_socket(event_id(e)) is .Some(i) { return take_socket_event(mut s, i, move e) }
+    if s.find(event_id(e)) is .Some(i) && s.loads[i].early.on { return take_early(mut s, i, move e) }
     if s.find(event_id(e)) is .Some(i) && !s.loads[i].held.is_empty() {
         s.loads[i].held.push(move e)
         if s.loads[i].held.len() > MAX_HELD { let _ = s.decide_login(s.loads[i].id, .None) }
@@ -1690,7 +1708,7 @@ priv fn renew(mut s: Session, i: u64) {
 
 /// Tells the page about its request.
 priv fn deliver(mut s: Session, i: u64, move news: News) {
-    if !s.loads[i].renews && s.loads[i].ask.destination != "report" { s.mail.push(Mail { owner: s.loads[i].ask.owner, news: move news }) }
+    if !s.loads[i].renews && !s.loads[i].early.on && s.loads[i].ask.destination != "report" { s.mail.push(Mail { owner: s.loads[i].ask.owner, news: move news }) }
 }
 
 priv fn serve_stored(mut s: Session, i: u64, e: Stored) needs { Fetcher } {
@@ -1914,6 +1932,7 @@ priv fn conclude(mut s: Session, i: u64) {
     let received = s.loads[i].received
     // The driver may have answered in place of the server after pieces were held back.
     s.write_log(i, "", false)
+    learn(mut s, i)
     let live = streams(s, i)
     if !live { note_response(mut s, i) }
     s.loads[i].state = .Done
