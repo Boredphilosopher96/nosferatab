@@ -11,9 +11,12 @@ pub struct Views {
     priv token: u32
     /// The old state of the document before this one, until the first frame.
     priv coming: Option<Showing>
+    /// What the page around this one shows of it from the capture of the old state until the new one is there.
+    /// ViewTransition::PauseRendering.
+    priv held: Option<nt.paint.List>
 }
 
-pub fn Views.new() -> Views { Views { all: [], due: false, token: 0, coming: .None } }
+pub fn Views.new() -> Views { Views { all: [], due: false, token: 0, coming: .None, held: .None } }
 
 /// A transition whose old state has been captured.
 priv struct Showing {
@@ -82,8 +85,15 @@ pub fn Page.name_view(mut p: Page, host: nt.base.NodeId, list: str) {
 pub fn Page.capture_view(mut p: Page, host: nt.base.NodeId, trees: [nt.base.NodeId]) -> str needs { nt.paint.Raster, nt.text.Shaper } {
     p.draw_canvases()
     p.send_images()
-    p.bring_to(.Paint)
     let _ = p.drop_view(host)
+    let is_inside = p.display.is_inset && p.is_whole(host)
+    // Frames give what they show when the page is painted.
+    if is_inside || !p.frames.is_empty() { p.bring_to(.Nothing) } else { p.bring_to(.Paint) }
+    if is_inside {
+        let list = nt.paint.List.new()
+        list.append(p.display)
+        p.views.held = .Some(move list)
+    }
     let map = p.view_map()
     let found = match p.names_of_view(map, host, trees) { .Ok(v) => v, .Err(why) => { p.input.hits = .Some(move map); return why } }
     let window = p.window_px()
@@ -100,13 +110,19 @@ pub fn Page.capture_view(mut p: Page, host: nt.base.NodeId, trees: [nt.base.Node
         let lists = nt.paint.paint_elements(p.doc, p.names, p.states, mut p.styles, p.images, mut p.files, p.fragments, p.options.viewport, p.emulated.ground, mut map, mut p.display.insets, mut p.ledger, nodes)
         // Chromium takes the old picture at the scale of the real screen, which a driver that asks for a sharper page
         // doesn't change.
-        let dpr: f32 = 1.0
         for i in 0..std.num.min(lists.len(), v.groups.len()) {
+            let .Some(old) = v.groups[i].old else { continue }
+            let (sx, sy) = picture_scale(old)
             let at = nt.paint.Tile {
-                x: (inks[i].x * dpr).floor().to_i32(), y: (inks[i].y * dpr).floor().to_i32()
-                w: (inks[i].w * dpr).ceil().to_i32(), h: (inks[i].h * dpr).ceil().to_i32(), scale: dpr
+                x: (inks[i].x * sx).floor().to_i32(), y: (inks[i].y * sy).floor().to_i32(), w: (inks[i].w * sx).ceil().to_i32(), h: (inks[i].h * sy).ceil().to_i32(), scale: 1.0
             }
             if at.w <= 0 || at.h <= 0 { continue }
+            if sx != 1.0 || sy != 1.0 {
+                let larger = nt.paint.List.new()
+                larger.transform(nt.paint.Matrix { m: [sx.to_f64(), 0.0, 0.0, 0.0, sy.to_f64(), 0.0, 0.0, 0.0, 1.0] })
+                larger.append(lists[i])
+                lists[i] = move larger
+            }
             let id = nt.paint.Raster.keep_picture(lists[i].view_of(), at)
             if id != nt.canvas.NO_IMAGE { v.groups[i].image = .Some(id) }
         }
@@ -114,7 +130,7 @@ pub fn Page.capture_view(mut p: Page, host: nt.base.NodeId, trees: [nt.base.Node
     // Painting has used it up.
     p.views.all.push(move v)
     // What is around the element stays in place while its contents change. NeedsContainmentForDurationOfCapture.
-    if !p.is_whole(host) { p.styles.hold_scope(p.doc, host, p.content_size(host)) }
+    if !p.is_whole(host) { p.styles.hold_scope(p.doc, host, p.exact_content(host)) }
     p.invalidate(.Paint)
     ""
 }
@@ -127,6 +143,7 @@ pub fn Page.start_view(mut p: Page, host: nt.base.NodeId, trees: [nt.base.NodeId
     }
     p.bring_to(.Paint)
     let .Some(at) = p.view_of(host) else { return "not captured" }
+    p.show_again(host)
     if !p.fits_view(at) { return "the window has another size" }
     let map = p.view_map()
     let found = match p.names_of_view(map, host, trees) { .Ok(v) => v, .Err(why) => { p.input.hits = .Some(move map); return why } }
@@ -222,7 +239,15 @@ fn Page.drop_views(mut p: Page) {
     for v in std.mem.take(mut p.views.all) { for g in v.groups { if g.image is .Some(id) { p.canvases.old.push(id) } } }
 }
 
+/// Whether the page around it has to keep what it shows of this one, with the number that stands for this in `drawn`.
+pub fn Page.held_picture(p: Page) -> Option<view nt.paint.List> { if p.views.held is .Some(list) { .Some(list) } else { .None } }
+
+priv fn Page.show_again(mut p: Page, host: nt.base.NodeId) {
+    if p.is_whole(host) && std.mem.replace(mut p.views.held, .None) is .Some(_) { p.invalidate(.Paint) }
+}
+
 priv fn Page.drop_view(mut p: Page, host: nt.base.NodeId) -> bool {
+    p.show_again(host)
     let .Some(at) = p.view_of(host) else { return false }
     let .Some(v) = p.views.all.try_remove(at) else { return false }
     for g in v.groups { if g.image is .Some(id) { p.canvases.old.push(id) } }
@@ -255,14 +280,14 @@ priv fn Page.fits_view(p: Page, at: u64) -> bool {
 priv struct Found { node: nt.base.NodeId, name: str, classes: Vec<str>, around: Option<u32> }
 
 /// FlattenAndVerifyElements. `trees` are the shadow roots whose elements take part too.
-priv fn Page.names_of_view(mut p: Page, map: nt.paint.HitMap, host: nt.base.NodeId, trees: [nt.base.NodeId]) -> Result<Vec<Found>, str> {
+priv fn Page.names_of_view(mut p: Page, map: nt.paint.HitMap, host: nt.base.NodeId, trees: [nt.base.NodeId]) -> Result<Vec<Found>, str> needs { nt.text.Shaper } {
     let out: Vec<Found> = []
     let all = map.view_names(p.doc, p.styles, p.fragments, host)
     // By place in `all`, the place in `out`.
     let rows: Vec<Option<u32>> = []
     let seen = std.SecureMap.with_key<str, bool>(p.key)
     for n in all {
-        let root = p.doc.tree_root(n.node)
+        let root = p.tree_of_name(n.node)
         if root != nt.dom.ROOT && !trees.any({ t => t == root }) { rows.push(.None); continue }
         let id = p.doc.attr(n.node, nt.base.names.ID) ?? ""
         let is_own = !id.is_empty() && root == nt.dom.ROOT && n.name == "auto"
@@ -281,6 +306,16 @@ priv fn Page.names_of_view(mut p: Page, map: nt.paint.HitMap, host: nt.base.Node
         out.push(Found { node: n.node, name: move name, classes: p.view_classes(n.node), around: if up is .Some(k) { rows[k] } else { .None } })
     }
     .Ok(out)
+}
+
+/// The tree whose rule gives the element its name, such as the document's for `::part()`. TreeScopedReference.
+priv fn Page.tree_of_name(mut p: Page, node: nt.base.NodeId) -> nt.base.NodeId needs { nt.text.Shaper } {
+    let own = p.doc.tree_root(node)
+    if own == nt.dom.ROOT { return own }
+    for r in p.styles.matched_rules(p.doc, mut p.names, p.states, node, .None) {
+        if r.declared.any({ d => d.outcome != .Loses && d.name == "view-transition-name" }) { return if r.owner.is_none() { own } else { p.doc.tree_root(r.owner) } }
+    }
+    own
 }
 
 priv fn Page.view_classes(p: Page, node: nt.base.NodeId) -> Vec<str> {
@@ -449,7 +484,24 @@ priv fn Page.view_groups(p: Page, at: u64) -> Vec<nt.style.ViewGroup> {
     out
 }
 
-priv fn shot_of(l: Pose) -> nt.style.ViewShot { nt.style.ViewShot { w: l.box[0], h: l.box[1], x: l.box[2], y: l.box[3], right: l.box[4], bottom: l.box[5] } }
+priv fn shot_of(l: Pose) -> nt.style.ViewShot {
+    let (sx, sy) = picture_scale(l)
+    nt.style.ViewShot { w: l.box[0], h: l.box[1], x: l.box[2], y: l.box[3], right: l.box[4], bottom: l.box[5], sx, sy }
+}
+
+/// The scale at which its picture is made, in x and y. Pictures end at [[MAX_SIDE]].
+priv fn picture_scale(l: Pose) -> (f32, f32) {
+    let m = l.matrix.m
+    let most = (std.num.max(l.box[4] - l.box[2], 1.0).to_f64(), std.num.max(l.box[5] - l.box[3], 1.0).to_f64())
+    let sx = std.num.min(std.f64.sqrt(m[0] * m[0] + m[3] * m[3]), std.num.max(MAX_SIDE / most.0, 1.0))
+    let sy = std.num.min(std.f64.sqrt(m[1] * m[1] + m[4] * m[4]), std.num.max(MAX_SIDE / most.1, 1.0))
+    // Rounding leaves 0.9999999 of 1 where something is only turned.
+    (settled(sx), settled(sy))
+}
+
+priv const MAX_SIDE: f64 = 8192.0
+
+priv fn settled(s: f64) -> f32 { if std.f64.abs(s - s.round()) < 0.00001 { s.round().to_f32() } else { s.to_f32() } }
 
 priv fn inside_of(l: Pose) -> nt.paint.Matrix { l.matrix.then(moved(l.border.0, l.border.1)) }
 
