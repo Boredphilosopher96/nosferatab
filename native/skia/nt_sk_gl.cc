@@ -1190,6 +1190,7 @@ Machine &machine() { static auto *m = new Machine; return *m; }
 
 bool Machine::load() {
   const auto find = nt_angle_find;
+  if (!find("nt_angle_limit")) return false;  // native/deps/gl/none.cc
   const auto limit = reinterpret_cast<void (*)(int64_t, void (*)())>(find("nt_angle_limit"));
   library_held = reinterpret_cast<int64_t (*)()>(find("nt_angle_held"));
   library_count = reinterpret_cast<int64_t (*)()>(find("nt_angle_count"));

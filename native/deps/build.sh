@@ -216,7 +216,13 @@ build_skia() {
   lib=$(skia_archive "$src" "$sk/libskia.a")
   angle=$(headers angle-headers /include/ /LICENSE)/include
   webp=$(headers webp-headers /src/webp/ /COPYING)/src
-  gunzip -c "$(file gl)" > "$tmp/angle.o"  # what draws WebGL, by native/deps/gl/build.sh
+  # What draws WebGL, by native/deps/gl/build.sh.
+  if [ -n "$(locked gl 3)" ]; then
+    gunzip -c "$(file gl)" > "$tmp/angle.o"
+  else
+    echo "no WebGL: lock.txt has no gl row for $os" >&2
+    "$cxx" "${flags[@]}" -c "$here/gl/none.cc" -o "$tmp/angle.o"
+  fi
   for file in "$native"/skia/*.cc; do compile "$tmp" "$file" -include "$here/skia/config.h" -isystem "$src" -isystem "$angle" -isystem "$webp"; done
   # Its HarfBuzz leaves out of the fonts in a PDF file what the text doesn't use.
   seal "$native/skia/lib/libnt_sk.a" "$native/skia/nt_sk.h" nt_sk_ "$tmp"/nt_sk*.o "$tmp/angle.o" "$lib" "$sk/libskshaper.a"
@@ -281,7 +287,7 @@ build_crypto() {
 for lib in "$@"; do
   case $lib in v8|skia|text|crypto) ;; *) echo "native/deps: no library named $lib" >&2; exit 2 ;; esac
   stamp=$native/$lib/lib/stamp
-  want=$( (cat "$here/lock.txt" "$here/build.sh" "$here"/temporal/Cargo.* "$here"/icu/* "$here"/skia/*.* "$here"/skia/third_party/* "$native/$lib"/*.c* "$native/$lib"/*.h "$native/skia/nt_sk.h"; "$cxx" --version) | sha256 | cut -d' ' -f1)
+  want=$( (cat "$here/lock.txt" "$here/build.sh" "$here"/temporal/Cargo.* "$here"/icu/* "$here/gl/none.cc" "$here"/skia/*.* "$here"/skia/third_party/* "$native/$lib"/*.c* "$native/$lib"/*.h "$native/skia/nt_sk.h"; "$cxx" --version) | sha256 | cut -d' ' -f1)
   if [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$want" ]; then echo "$lib: up to date"; continue; fi
   work=$(mktemp -d)
   trap 'rm -rf "$work"' EXIT
