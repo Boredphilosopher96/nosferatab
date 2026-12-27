@@ -178,7 +178,7 @@ class Parked final : public Base {
 std::shared_ptr<const SharedText> nt_share_text(nt_v8_rt *rt, const uint8_t *s, size_t len) {
   if (len < kShareText || len > size_t(v8::String::kMaxLength)) return nullptr;
   std::string_view text(reinterpret_cast<const char *>(s), len);
-  size_t code = rt->shows_sources || nt_recording() ? len : nt_code_length(s, len);
+  bool wants_all = rt->shows_sources || nt_recording();
   bool is_ascii;
   uint64_t key = digest(text, &is_ascii);
   {
@@ -186,14 +186,15 @@ std::shared_ptr<const SharedText> nt_share_text(nt_v8_rt *rt, const uint8_t *s, 
     auto [i, end] = texts().equal_range(key);
     while (i != end) {
       auto known = i->second.lock();
-      if (known && known->code == code && known->bytes == text) return known;
+      if (known && (wants_all ? known->code == len : known->is_searched) && known->bytes == text) return known;
       i = known ? std::next(i) : texts().erase(i);
     }
   }
+  size_t code = wants_all ? len : nt_code_length(s, len);
   bool is_latin = true;
   size_t units = is_ascii ? code : units_of(text.substr(0, code), &is_latin);
   if (!units) return nullptr;
-  auto made = std::shared_ptr<const SharedText>(new SharedText{std::string(text), code, units, is_ascii, is_latin}, [key](const SharedText *t) {
+  auto made = std::shared_ptr<const SharedText>(new SharedText{std::string(text), code, units, is_ascii, is_latin, !wants_all}, [key](const SharedText *t) {
     {
       std::lock_guard<std::mutex> l(g_texts_lock);
       auto [i, end] = texts().equal_range(key);
