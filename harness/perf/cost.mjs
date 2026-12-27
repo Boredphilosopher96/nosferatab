@@ -147,7 +147,9 @@ const usePage = (exe, cpu) => session(exe, cpu, async (c, page) => {
   await c.step('open a page', LIMIT, () => page.create());
   await viewport(page);
   await c.step('go to a shop', LIMIT, () => page.goto(SHOP));
-  await c.step('evaluate, 100 times', LIMIT_WIDE, async () => { for (let i = 0; i < 100; i++) await page.eval('document.title'); });
+  // After an answer the browser looks once more for work, unless the next command is there already. How often that
+  // is depends on the machine. It looks again after 30 ms, so each command waits for both.
+  await c.step('evaluate, 100 times', LIMIT_WIDE, async () => { for (let i = 0; i < 100; i++) { await page.eval('document.title'); await sleep(40); } });
   await page.goto(`file://${path.join(work, 'blank.html')}`);
   const run = (body) => page.eval(`(() => { const root = document.body; ${body} })()`);
   await c.step('build 5,000 rows', LIMIT, () => run(`for (let i = 0; i < 5000; i++) { const d = document.createElement('div'); d.className = 'row r' + i % 10;
