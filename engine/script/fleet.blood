@@ -102,6 +102,8 @@ struct FleetClient {
     /// That of the page that made it for a `blob:` address.
     origin: str
     is_window: bool
+    /// It is the document of a frame.
+    is_framed: bool
     /// The version that controls it, or 0.
     crew: u32
     /// The number of the page or worker that started this worker.
@@ -149,6 +151,16 @@ struct Errand {
     loaded: Vec<(str, str)>
 }
 
+/// `WindowClient.navigate()` that waits for the next document of the window.
+struct Voyage {
+    /// The document that leaves, and the one that comes in its place once that is asked for.
+    from: u32
+    to: u32
+    origin: str
+    inbox: Inbox
+    ticket: u32
+}
+
 pub struct Fleet {
     context: u32
     net: nt.net.SessionRef
@@ -163,6 +175,7 @@ pub struct Fleet {
     clients: Vec<FleetClient>
     errands: Vec<Errand>
     visits: Vec<Visit>
+    voyages: Vec<Voyage>
     /// Requests that wait for the answer of a version.
     fetches: Vec<(nt.net.RequestId, u32)>
     /// How many changes of cookies went to registrations, once one wants them.
@@ -192,7 +205,7 @@ pub fn FleetRef.open(context: u32, net: nt.net.SessionRef, key: std.crypto.SipKe
     let loader = LOADER_OWNER + context
     let _ = net.with({ mut s => s.set_context(loader, context) })
     let fleet = Fleet {
-        context, net, dice: Dice.new(key), now: 0, last_id: 0, told: 0, registrations: [], crews: [], clients: [], errands: [], visits: [], fetches: [], cookies_heard: std.u64.MAX, next: 0, is_stale: false
+        context, net, dice: Dice.new(key), now: 0, last_id: 0, told: 0, registrations: [], crews: [], clients: [], errands: [], visits: [], voyages: [], fetches: [], cookies_heard: std.u64.MAX, next: 0, is_stale: false
         is_watched: false, holds: false, hosts: Hosts { raw: 0 }, news: []
     }
     FleetRef { raw: std.hot.box_new(FleetSlot { inner: Box.new(move fleet) }) }
@@ -309,7 +322,7 @@ fn need_fleet(h: Host) -> FleetRef {
 /// Whether the host is a service worker's, and which. 0 for others.
 fn crew_of(h: Host) -> u32 { with_duty(h, { mut d => d.crew }) ?? 0 }
 
-/// Adds a page or dedicated worker that has its address now. A worker made from a `blob:` or `data:`
+/// Adds a page or dedicated worker that has its address now. A worker made from a `blob:`
 /// address belongs to the service worker of its `creator`.
 fn enter_fleet(h: Host, creator: u32) {
     let fleet = fleet_of(h)
@@ -329,18 +342,20 @@ fn enter_remote(h: Host, owner: u32, url: nt.net.Url, creator: u32) {
 }
 
 priv fn FleetRef.add_client(fleet: FleetRef, h: Host, owner: u32, url: nt.net.Url, inbox: Option<Inbox>, is_window: bool, creator: u32) {
+    let is_framed = is_window && around(h).is_some()
     let _ = fleet.with() { mut f =>
         f.clients.retain({ c => c.owner != owner })
+        defer f.arrive(owner)
         let inherits = !url.is_http()
         if inherits && is_window || !inherits && !url.is_trustworthy() { return }
         let crew: u32 = 0
-        if inherits { for c in f.clients { if c.owner == creator { crew = c.crew } } }
+        if inherits { if url.scheme == "blob" { for c in f.clients { if c.owner == creator { crew = c.crew } } } }
         else if f.find_match(url) is .Some(i) { crew = f.registrations[i].active }
         let id = ""
         for v in f.visits { if v.owner == owner { id = v.id.clone() } }
         f.visits.retain({ v => v.owner != owner })
         if id.is_empty() { id = f.new_client_id() }
-        f.clients.push(FleetClient { id, owner, host: h, inbox, url: url.clone(), origin: origin_of(url), is_window, crew, creator })
+        f.clients.push(FleetClient { id, owner, host: h, inbox, url: url.clone(), origin: origin_of(url), is_window, is_framed, crew, creator })
         // Its first requests may leave before the fleet has its next turn.
         if f.hears_fetch(crew) { let _ = f.net.with({ mut s => s.guard(owner, true) }) }
         if crew != 0 { f.is_stale = true }
@@ -359,6 +374,18 @@ fn expect_visit_from(h: Host, from: u32, owner: u32, reloads: bool) {
         f.visits.retain({ v => (v.from != from || from == 0) && v.owner != owner })
         let id = f.new_client_id()
         f.visits.push(Visit { owner, from, id, reloads })
+        for i in 0..f.voyages.len() { if f.voyages[i].from == from { f.voyages[i].to = owner } }
+    }
+}
+
+/// Tells the worker that sent a window to another address that the document is here. One of another origin is none
+/// of its business.
+priv fn Fleet.arrive(mut f: Fleet, owner: u32) {
+    while f.voyages.find_index({ v => v.to == owner }) is .Some(i) {
+        let .Some(v) = f.voyages.try_remove(i) else { break }
+        let found = "null"
+        for x in f.clients { if x.owner == owner && x.origin == v.origin { found = client_json(x) } }
+        settle_ticket(v.inbox, v.ticket, found)
     }
 }
 
@@ -371,7 +398,11 @@ fn leave_fleet_as(h: Host, owner: u32) {
     if fleet.raw == 0 { return }
     let _ = fleet.with() { mut f =>
         f.clients.retain({ c => c.owner != owner })
-        f.errands.retain({ e => e.kind != .Update || e.ticket != 0 || e.stage != .New })
+        // Where it was sent to, nothing arrives any more.
+        for i in 0..f.voyages.len() { if f.voyages[i].from == owner && f.voyages[i].to == 0 { f.voyages[i].to = owner } }
+        f.arrive(owner)
+        // While others are there, the look for a new version that the last visit is due still happens.
+        if f.clients.is_empty() { f.errands.retain({ e => e.kind != .Update || e.ticket != 0 || e.stage != .New }) }
         f.is_stale = true
     }
 }
@@ -427,7 +458,8 @@ fn Fleet.registration_json(mut f: Fleet, i: u64) -> str {
 }
 
 fn client_json(c: FleetClient) -> str {
-    "{\"id\":\"${c.id}\",\"url\":${std.json.encode(c.url.href())},\"window\":${c.is_window}}"
+    let focused = c.is_window && has_focus(c.host)
+    "{\"id\":\"${c.id}\",\"focused\":$focused,\"url\":${std.json.encode(c.url.href())},\"window\":${c.is_window},\"framed\":${c.is_framed}}"
 }
 
 fn send_news(inbox: Inbox, move about: str) { inbox.put(.Fleet { news: FleetNews { about: move about, message: .None, body: [] } }) }
@@ -454,6 +486,9 @@ priv fn Fleet.set_state(mut f: Fleet, crew: u32, state: CrewState) {
     f.crews[i].state = state
     f.tell_state(crew)
 }
+
+/// Whether a version still runs its script for the first time, or installs.
+fn Fleet.is_installing(f: Fleet, crew: u32) -> bool { if f.find_crew(crew) is .Some(i) { f.crews[i].state is .Parsed | .Installing } else { false } }
 
 priv fn Fleet.tell_state(mut f: Fleet, crew: u32) {
     let .Some(i) = f.find_crew(crew) else { return }
@@ -604,10 +639,10 @@ priv fn Fleet.begin_errand(mut f: Fleet, i: u64) {
         at = .None
     }
     if e.kind == .Register && at is .Some(k) {
-        // What was only waiting for its last page to go comes back.
-        f.registrations[k].is_gone = false
-        f.is_stale = true
         if f.find_crew(f.newest(k)) is .Some(c) && f.crews[c].url.href() == e.url.href() && f.crews[c].is_module == e.is_module && f.registrations[k].via == e.via {
+            // What was only waiting for its last page to go comes back.
+            f.registrations[k].is_gone = false
+            f.is_stale = true
             f.succeed(i)
             return f.end_errand(i)
         }
@@ -653,7 +688,7 @@ priv fn Fleet.hear(mut f: Fleet) -> bool {
             if request != id { continue }
             match n {
                 .Loaded { id: _, head, body } => f.loaded(i, at, head, body)
-                _ => if at == 0 { f.refuse(i, "TypeError", "An unknown error occurred when fetching the script.") } else { f.run_new(i) }
+                _ => if at == 0 { f.refuse(i, "TypeError", "An unknown error occurred when fetching the script.") } else { f.missed(i, at) }
             }
             break
         }
@@ -667,17 +702,23 @@ priv fn is_script_type(mime: view str) -> bool {
     (kind == "text" || kind == "application") && (mime.contains("javascript") || mime.contains("ecmascript") || mime.contains("jscript") || mime.contains("livescript"))
 }
 
+/// An imported script that isn't to be had now is no reason for a new version.
+priv fn Fleet.missed(mut f: Fleet, i: u64, at: u64) {
+    if f.old_script(i, at) is .Some(old) { f.errands[i].loaded.push(old) }
+    f.compare(i, at + 1)
+}
+
 /// https://w3c.github.io/ServiceWorker/#update-algorithm
 priv fn Fleet.loaded(mut f: Fleet, i: u64, at: u64, head: nt.net.Head, body: [u8]) {
     let e = f.errands[i]
     if at > 0 {
-        if head.status < 200 || head.status > 299 { return f.run_new(i) }
+        if head.status < 200 || head.status > 299 { return f.missed(i, at) }
         let href = head.url.clone()
         if f.old_script(i, at) is .Some(old) { href = old.0.clone() }
         f.errands[i].loaded.push((href, script_text(body)))
         return f.compare(i, at + 1)
     }
-    if head.access == .OpaqueRedirect { return f.refuse(i, "SecurityError", "The script resource is behind a redirect, which is disallowed.") }
+    if head.access == .OpaqueRedirect { return f.refuse(i, if e.kind == .Update { "TypeError" } else { "SecurityError" }, "The script resource is behind a redirect, which is disallowed.") }
     if head.status < 200 || head.status > 299 { return f.refuse(i, "TypeError", "A bad HTTP response code (${head.status}) was received when fetching the script.") }
     let mime = head.mime()
     if mime.is_empty() { return f.refuse(i, "SecurityError", "The script does not have a MIME type.") }
@@ -685,10 +726,10 @@ priv fn Fleet.loaded(mut f: Fleet, i: u64, at: u64, head: nt.net.Head, body: [u8
     let path = e.url.path.clone()
     let most = "${path[0..(path.rfind("/") ?? 0) + 1]}"
     if nt.net.find_header(head.headers, "service-worker-allowed") is .Some(given) {
-        if nt.net.Url.parse(given, .Some(e.url.clone())) is .Some(to) && nt.net.same_origin(to, e.url) { most = to.path.clone() }
+        if nt.net.Url.parse(given, .Some(e.url.clone())) is .Some(to) { most = if nt.net.same_origin(to, e.url) { to.path.clone() } else { "" } }
     }
     let scope = nt.net.Url.parse(e.scope, .None) ?? nt.net.Url.blank()
-    if !scope.path.starts_with(most) {
+    if most.is_empty() || !scope.path.starts_with(most) {
         return f.refuse(i, "SecurityError", "The path of the provided scope ('${scope.path}') is not under the max scope allowed ('$most'). Adjust the scope, move the Service Worker script, or use the Service-Worker-Allowed HTTP header to allow the scope.")
     }
     f.errands[i].loaded = [(e.url.href(), script_text(body))].to_vec()
@@ -743,6 +784,7 @@ priv fn Fleet.install(mut f: Fleet, i: u64, k: u64) {
         })
     }
     f.registrations[at].via = via
+    f.registrations[at].is_gone = false
     f.registrations[at].installing = crew
     f.crews[k].registration = f.registrations[at].id
     f.crews[k].state = .Installing
@@ -775,11 +817,40 @@ priv fn Fleet.end_install(mut f: Fleet, i: u64, ok: bool) {
 
 // Who is in charge
 
+/// Ends the service workers of origins that a server wants forgotten, at once and with pages still open. Answers
+/// whether there were any. https://w3c.github.io/ServiceWorker/#clear-registration-algorithm
+priv fn Fleet.end_origins(mut f: Fleet) -> bool {
+    let origins = f.net.with({ mut s => s.take_ended(f.context) }) ?? []
+    let any = false
+    for origin in origins {
+        while f.errands.find_index({ e => e.url.origin() == origin && e.kind != .Unregister }) is .Some(i) {
+            let crew = f.errands[i].crew
+            f.refuse(i, "AbortError", "Operation has been aborted")
+            f.tell_state(crew)
+            any = true
+        }
+        while f.registrations.find_index({ r => r.origin == origin }) is .Some(i) {
+            let r = f.registrations[i]
+            let own: Vec<u32> = [r.installing, r.waiting, r.active]
+            for c in 0..f.clients.len() { if f.clients[c].crew != 0 && own.contains(f.clients[c].crew) { f.control(c, 0) } }
+            f.remove(i)
+            any = true
+        }
+    }
+    if any { f.is_stale = true }
+    any
+}
+
 priv fn Fleet.has_clients(f: Fleet, crew: u32) -> bool { crew != 0 && f.clients.any({ c => c.crew == crew }) }
 
 priv fn Fleet.remove(mut f: Fleet, i: u64) {
     let r = f.registrations[i]
-    for id in [r.installing, r.waiting, r.active] { f.set_state(id, .Redundant) }
+    let own: [u32; 3] = [r.installing, r.waiting, r.active]
+    // Pages hear that they are gone together with the registration's own members.
+    f.registrations[i].installing = 0
+    f.registrations[i].waiting = 0
+    f.registrations[i].active = 0
+    for id in own { f.set_state(id, .Redundant) }
     let _ = f.registrations.try_remove(i)
     f.listen_for_cookies()
 }
@@ -824,6 +895,8 @@ priv fn Fleet.activate(mut f: Fleet, i: u64) {
         if !f.clients[c].is_window || url.origin() != origin { continue }
         if f.find_match(url) is .Some(k) && f.registrations[k].id == id && f.clients[c].inbox is .Some(inbox) { send_news(inbox, "{\"k\":\"ready\",\"r\":${f.registration_json(k)}}") }
     }
+    // Before a page hears of it and visits the scope.
+    f.guard()
     f.tell_state(new)
     if old != 0 { for c in 0..f.clients.len() { if f.clients[c].crew == old { f.control(c, new) } } }
     let .Some(k) = f.find_crew(new) else { return }
@@ -865,6 +938,11 @@ fn Fleet.claim(mut f: Fleet, crew: u32) -> bool {
         if f.clients[c].crew == crew { continue }
         if f.find_match(url) is .Some(m) && m == r { f.control(c, crew) }
     }
+    // Workers made from a `blob:` address come after who made them.
+    for c in 0..f.clients.len() {
+        let maker = f.clients[c].creator
+        if f.clients[c].url.scheme == "blob" && f.clients[c].crew != crew && f.clients.any({ x => x.owner == maker && x.crew == crew }) { f.control(c, crew) }
+    }
     true
 }
 
@@ -901,6 +979,8 @@ priv fn Fleet.take_requests(mut f: Fleet) -> bool {
             let about = f.fetch_json(x, client, k)
             f.fetches.push((x.id, crew))
             f.crews[k].queue.push(FleetNews { about, message: .None, body: x.ask.body.clone() })
+            // Also when no page comes of it, which may be this version's own fault.
+            if visits { f.look_for_update(crew) }
         } else { let _ = f.net.with({ mut s => s.pass_on(x.id) }) }
     }
     any
@@ -1059,7 +1139,7 @@ fn turn_fleet(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fet
     let moved = fleet.with() { mut f =>
         f.now += passed
         f.drop_requests()
-        f.hear() || f.take_requests() || f.take_cookies() || f.advance() || f.settle()
+        f.end_origins() || f.hear() || f.take_requests() || f.take_cookies() || f.advance() || f.settle()
     }
     if moved == .Some(true) { return .Ran }
     let until: Option<u64> = .None
@@ -1207,6 +1287,9 @@ fn kept_script(h: Host, crew: u32, href: view str) -> Option<str> {
 fn can_import(h: Host, crew: u32) -> bool {
     fleet_of(h).with({ mut f => if f.find_crew(crew) is .Some(i) { f.crews[i].state == .Parsed || f.crews[i].state == .Installing } else { false } }) ?? false
 }
+
+/// Whether what a version imports is asked for with `updateViaCache: 'none'`.
+fn imports_anew(h: Host, crew: u32) -> bool { fleet_of(h).with({ mut f => f.errands.any({ e => e.crew == crew && e.via == "none" }) }) ?? false }
 
 fn keep_script(h: Host, crew: u32, href: view str, text: view str) {
     let _ = fleet_of(h).with({ mut f => if f.find_crew(crew) is .Some(i) { f.crews[i].scripts.push((href.to_owned(), text.to_owned())) } })

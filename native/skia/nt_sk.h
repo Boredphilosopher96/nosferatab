@@ -23,7 +23,7 @@ typedef struct { uint32_t tag; float value; } nt_sk_axis;
 /* nt.paint.Tile */
 typedef struct { int32_t x, y, w, h; float scale; } nt_sk_tile;
 /* nt.paint.Grid */
-typedef struct { uint32_t across, down, w, h; nt_sk_tile shown; } nt_sk_grid;
+typedef struct { uint32_t across, down, w, h; nt_sk_tile shown; uint32_t from, rows; } nt_sk_grid;
 
 /* Fonts are never removed. Asking for the same font again gives the same number. 0 is no font.
  *
@@ -70,6 +70,10 @@ NT_API void nt_sk_font_bounds(uint32_t font, float size, const uint16_t *glyphs,
 NT_API size_t nt_sk_font_axes(uint32_t font, nt_sk_axis *out, size_t cap);
 /* Copies a table of the font to `out` and returns its size, or 0 when the font has none. */
 NT_API size_t nt_sk_font_table(uint32_t font, uint32_t tag, uint8_t *out, size_t cap);
+/* The same without a copy where the system has the font's file in memory. The bytes stay until nt_sk_font_table_drop gets
+ * what this returns, which is NULL when the font has no such table. */
+NT_API void *nt_sk_font_table_hold(uint32_t font, uint32_t tag, const uint8_t **bytes, size_t *n);
+NT_API void nt_sk_font_table_drop(void *held);
 
 /* Keeps a copy of a PNG, JPEG, WebP, GIF, BMP or ICO file under a number that the caller picks, in
  * place of what had that number before. Returns 0 when it is none of them. `orientation` is EXIF's,
@@ -102,8 +106,14 @@ NT_API uint32_t nt_sk_drawing_open(const uint8_t *list, size_t len, const nt_sk_
 NT_API int32_t nt_sk_drawing_close(uint32_t drawing);
 /* Draws a part of a display list. `drawing` is 0, or that of the list or of one that shows the same in this part. `stride` is in bytes. Returns 0, when the
  * list is malformed or the pixels are too few, and then leaves the pixels alone. Unless the grid is of zeros,
- * it starts from nothing and takes each pixel from the tile that shows it. */
+ * it starts from nothing and takes each pixel from the tile that shows it. Then only the `rows` of the tile that begin
+ * `from` rows below its top have to be right, or all when `rows` is 0. */
 NT_API int32_t nt_sk_replay(const uint8_t *list, size_t len, const nt_sk_tile *tile, uint32_t drawing, const nt_sk_grid *grid, uint8_t *pixels, size_t pixels_len, uint32_t stride);
+/* What the sheets of a list should say, which drawing them would otherwise find out from their contents every time:
+ * how far their letters reach, and whether they show nothing but a canvas. For each it gives the word where the sheet
+ * starts and then its words. Returns how many there are, at most `most`, and 0 when the list is malformed. */
+typedef struct { uint32_t at; float bounds[8]; uint32_t told; } nt_sk_sheet;
+NT_API size_t nt_sk_settle(const uint8_t *list, size_t len, nt_sk_sheet *out, size_t most);
 /* Decodes the images that `tile` shows and that no other thread has begun. */
 NT_API void nt_sk_decode(const uint8_t *list, size_t len, const nt_sk_tile *tile);
 
