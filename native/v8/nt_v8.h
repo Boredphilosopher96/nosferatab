@@ -165,6 +165,7 @@ NT_API void nt_v8_hold(nt_v8_rt *, int32_t on);
 /* The group whose host call returned 0 last, once. Otherwise -1. */
 NT_API int64_t nt_v8_take_broken(nt_v8_rt *);
 NT_API void nt_v8_collect(nt_v8_rt *);
+NT_API void nt_v8_collect_once(nt_v8_rt *);
 /* Bytes outside of V8 that go when wrappers do, more or fewer than before. V8 collects sooner. */
 NT_API void nt_v8_weigh(nt_v8_rt *, int64_t bytes);
 // For a heap that is large and has grown by half since the last time: starts a collection that runs beside
