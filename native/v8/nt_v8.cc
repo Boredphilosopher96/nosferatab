@@ -387,6 +387,11 @@ void wrapper_died(const v8::WeakCallbackInfo<Wrapper> &info) {
 Local<v8::FunctionTemplate> template_of(nt_v8_rt *rt, size_t iface);
 void interface_wanted(Local<v8::Name>, const v8::PropertyCallbackInfo<Value> &info);
 void native_text(const v8::FunctionCallbackInfo<Value> &info);
+void task_state(const v8::FunctionCallbackInfo<Value> &info) {
+  v8::Isolate *iso = info.GetIsolate();
+  if (info.Length()) iso->SetContinuationPreservedEmbedderData(info[0]);
+  else if (Local<v8::Data> now = iso->GetContinuationPreservedEmbedderData(); now->IsValue()) info.GetReturnValue().Set(now.As<Value>());
+}
 void add_clonable(const v8::FunctionCallbackInfo<Value> &info) {
   v8::Isolate *iso = info.GetIsolate();
   Local<v8::Context> cx = iso->GetCurrentContext();
@@ -2432,7 +2437,7 @@ v8::MaybeLocal<v8::Module> resolve(Local<v8::Context>, size_t index, Local<v8::M
   type_error(iso, "A module request was not linked");
   return {};
 }
-// `import.meta.resolve()`. `data` is the module's address.
+// `import.meta.resolve()`. `data` is the module's base address.
 void meta_resolve(const v8::FunctionCallbackInfo<Value> &info) {
   v8::Isolate *iso = info.GetIsolate();
   Local<v8::Context> cx = iso->GetCurrentContext();
@@ -2454,6 +2459,7 @@ void import_meta(Local<v8::Context> cx, Local<v8::Module> module, Local<v8::Obje
   if (m && nt_str(iso, m->url.data(), m->url.size()).ToLocal(&url)) {
     (void)meta->CreateDataProperty(cx, literal(iso, "url"), url);
     Local<v8::Function> f;
+    if (!m->base.empty() && !nt_str(iso, m->base.data(), m->base.size()).ToLocal(&url)) return;
     if (!v8::Function::New(cx, meta_resolve, url, 1, v8::ConstructorBehavior::kThrow).ToLocal(&f)) return;
     f->SetName(literal(iso, "resolve"));
     (void)meta->CreateDataProperty(cx, literal(iso, "resolve"), f);
@@ -3284,7 +3290,7 @@ const intptr_t *references() {
   static const std::vector<intptr_t> all = [] {
     std::vector<intptr_t> r;
     auto add = [&r](auto f) { r.push_back(reinterpret_cast<intptr_t>(f)); };
-    add(member_called), add(interface_called), add(interface_wanted), add(function_called), add(add_clonable), add(blank_called), add(field_called), add(quota_called), add(native_text);
+    add(member_called), add(interface_called), add(interface_wanted), add(function_called), add(add_clonable), add(task_state), add(blank_called), add(field_called), add(quota_called), add(native_text);
     add(late_get), add(late_set), add(late_wanted), add(index_get), add(name_get), add(name_set), add(name_delete), add(name_list);
     add(index_put), add(index_query), add(index_set), add(index_define), add(index_delete), add(index_keys), add(index_list);
     add(name_query), add(name_define), add(name_keep), add(name_set_over);
@@ -4331,6 +4337,8 @@ nt_v8_val nt_v8_invoke(nt_v8_rt *rt, uint32_t world, nt_v8_val function, nt_v8_v
 void nt_v8_checkpoint(nt_v8_rt *rt) {
   if (!rt->iso) return;
   Enter e(rt);
+  // A task that `scheduler.yield()` asked about keeps nothing for the next.
+  if (rt->keeps_state) rt->iso->SetContinuationPreservedEmbedderData(v8::Undefined(rt->iso));
   rt->iso->PerformMicrotaskCheckpoint();
   if (!rt->frame && rt->iso->IsExecutionTerminating()) nt_go_on(rt);
 }
@@ -4420,13 +4428,16 @@ nt_v8_val nt_v8_module(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size
   NT_TRY(rt, world);
   Local<v8::String> s, n;
   if (!nt_str(iso, source, len).ToLocal(&s) || !nt_str(iso, url, url_len).ToLocal(&n)) { fail_with(rt, "RangeError: the module is too large"); return 0; }
+  // The terms are a nonce, the base address and more, with zero bytes between them.
+  size_t gap = rt->terms.find('\0');
+  std::string base = gap == std::string::npos ? "" : rt->terms.substr(gap + 1, rt->terms.find('\0', gap + 1) - gap - 1);
   Local<v8::Data> options = next_options(rt);
   v8::ScriptOrigin origin(n, 0, 0, kOpen, -1, {}, false, false, true, options);
   std::string_view from(reinterpret_cast<const char *>(url), url_len);
   // From its compiled form it would keep to itself which functions ran.
   Known *k = nt_recording() || !options.IsEmpty() ? nullptr : find_known(rt, s, from, 0, true);
   auto keep = [&](Local<v8::Module> m) {
-    rt->modules.emplace(m->GetIdentityHash(), Module{v8::Global<v8::Module>(iso, m), world, std::string(from), {}, {}});
+    rt->modules.emplace(m->GetIdentityHash(), Module{v8::Global<v8::Module>(iso, m), world, std::string(from), base, {}, {}});
     return make(rt, m);
   };
   if (k) return keep(nt_new_module(iso, k->module.Get(iso)));
@@ -4489,7 +4500,7 @@ nt_v8_val nt_v8_json_module(nt_v8_rt *rt, uint32_t world, const uint8_t *source,
   if (json.IsEmpty()) return caught(rt, cx, tc);
   const void *names[] = {raw(literal(iso, "default"))};
   Local<v8::Module> m = local<v8::Module>(v8__Module__CreateSyntheticModule(iso, raw(n), 1, names, json_module));
-  Module info{v8::Global<v8::Module>(iso, m), world, std::string(reinterpret_cast<const char *>(url), url_len), {}, {}};
+  Module info{v8::Global<v8::Module>(iso, m), world, std::string(reinterpret_cast<const char *>(url), url_len), {}, {}, {}};
   info.json.Reset(iso, json);
   rt->modules.emplace(m->GetIdentityHash(), std::move(info));
   return make(rt, m);
@@ -4620,6 +4631,14 @@ nt_v8_val nt_v8_clone_maker(nt_v8_rt *rt, uint32_t world) {
   v8::Context::Scope cs(cx);
   Local<v8::Function> f;
   return v8::Function::New(cx, add_clonable).ToLocal(&f) ? make(rt, f) : nt_v8_undefined(rt);
+}
+nt_v8_val nt_v8_task_state(nt_v8_rt *rt, uint32_t world) {
+  Enter e(rt);
+  Local<v8::Context> cx = nt_world(rt, world)->context.Get(rt->iso);
+  v8::Context::Scope cs(cx);
+  Local<v8::Function> f;
+  rt->keeps_state = true;
+  return v8::Function::New(cx, task_state).ToLocal(&f) ? make(rt, f) : nt_v8_undefined(rt);
 }
 nt_v8_packet::~nt_v8_packet() {
   free(bytes);

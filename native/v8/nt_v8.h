@@ -329,6 +329,9 @@ NT_API nt_v8_packet *nt_v8_packet_of(const uint8_t *bytes, size_t len);
  * `C`. `save(object)` answers with what to clone in its place and throws for an object that only looks like
  * one, and `make` turns that into an object again. */
 NT_API nt_v8_val nt_v8_clone_maker(nt_v8_rt *, uint32_t world);
+/* A function of JavaScript that reads a value, or sets it if it is given one. Promises bring back the value
+ * of when they were waited for. It is `undefined` again once the microtasks of a task have run. */
+NT_API nt_v8_val nt_v8_task_state(nt_v8_rt *, uint32_t world);
 /* The bytes of an ArrayBuffer, a SharedArrayBuffer or a view, lent until JavaScript runs. Returns 0
  * for any other value. */
 NT_API int32_t nt_v8_buffer(nt_v8_rt *, nt_v8_val, nt_v8_text *out);

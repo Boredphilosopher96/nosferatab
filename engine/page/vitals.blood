@@ -1,0 +1,457 @@
+/// What pages want to know about how they look to a person: when something showed first, what the largest
+/// piece of content was, what jumped, and when elements with `elementtiming` came. After Blink's
+/// core/paint/timing. It costs nothing until a script asks for it, see [[Page.want_vitals]].
+namespace nt.page
+
+/// What [[Page.want_vitals]] takes, together.
+pub const WANTS_PAINTS: u32 = 1
+pub const WANTS_CONTENT: u32 = 2
+pub const WANTS_SHIFTS: u32 = 4
+pub const WANTS_LABELS: u32 = 8
+priv const WANTS_SIGHTS: u32 = WANTS_CONTENT | WANTS_LABELS
+
+@derive(Copy, Eq)
+pub enum Showing { Image, Text }
+
+/// An image or a block of text that showed for the first time.
+pub struct Sight {
+    pub kind: Showing
+    pub node: nt.base.NodeRef
+    /// The part in the window.
+    pub rect: CssRect
+    /// Natural size of an image.
+    pub natural: (f64, f64)
+    pub url: str
+    /// When the image was here. 0 for text.
+    pub loaded_ms: f64
+    pub ms: f64
+    pub id: str
+    /// Set when it was larger than everything before: its area, where a blown up image counts as large as it is.
+    pub largest: Option<f64>
+    /// The `elementtiming` attribute.
+    pub label: Option<str>
+}
+
+/// One of the things that moved. `node` can be a text.
+@derive(Copy)
+pub struct ShiftSource { pub node: nt.base.NodeRef, pub before: CssRect, pub after: CssRect }
+
+pub struct Jump { pub score: f64, pub ms: f64, pub had_input: bool, pub input_ms: f64, pub sources: Vec<ShiftSource> }
+
+pub enum VitalNews {
+    FirstPaint { ms: f64 }
+    FirstContent { ms: f64 }
+    Seen { sight: Sight }
+    Jumped { jump: Jump }
+}
+
+pub struct Vitals {
+    wants: u32
+    /// For the shifts.
+    watch: Option<Watch>
+    news: Vec<VitalNews>
+    /// Page time of the first frame that may have shown something nobody has looked for yet.
+    since: Option<f64>
+    has_paint: bool
+    has_content: bool
+    /// Images and texts that count no more, by node and image.
+    known: std.SecureMap<u64, ()>
+    largest_area: f64
+    /// [[Page.looks_version]] of the last look, and the loads.
+    looks: u64
+    loads: u32
+    /// How many canvases had a context then, and when it was.
+    drawn: u64
+    looked_ms: f64
+    /// Page time of the first and the last input, or less than 0.
+    first_input: f64
+    last_input: f64
+}
+
+pub fn Vitals.new(key: std.crypto.SipKey) -> Vitals {
+    Vitals {
+        wants: 0, watch: .None, news: [], since: .None, has_paint: false, has_content: false, known: std.SecureMap.with_key(key), largest_area: 0.0, looks: ~0u64, loads: 0, drawn: 0, looked_ms: 0.0
+        first_input: -1.0, last_input: -1.0
+    }
+}
+
+/// A script asks for more. What shows already is told at once. The layout is up to date.
+pub fn Page.want_vitals(mut p: Page, wants: u32, ms: f64) needs { nt.text.Shaper } {
+    if p.vitals.wants & wants == wants { return }
+    p.vitals.wants |= wants
+    p.vitals.looks = ~0u64
+    // Nothing has shown yet, and then the next frame will tell.
+    if p.vitals.since.is_some() || p.vitals.has_paint { p.look_for_vitals(ms) }
+}
+
+pub fn Page.take_vitals(mut p: Page) -> Vec<VitalNews> { std.mem.take(mut p.vitals.news) }
+pub fn Page.has_vitals(p: Page) -> bool { !p.vitals.news.is_empty() }
+
+fn Vitals.saw_input(mut v: Vitals, ms: f64) {
+    if v.first_input < 0.0 { v.first_input = ms }
+    v.last_input = ms
+}
+
+/// The page shows now. While no script has asked for more, that only keeps when something may have shown first,
+/// so that a later question gets a good answer.
+pub fn Page.note_frame(mut p: Page, ms: f64) { if p.vitals.since.is_none() && !p.vitals.has_content { p.vitals.since = .Some(ms) } }
+
+/// Whether a frame has something to look for.
+pub fn Page.wants_vitals_look(p: Page) -> bool {
+    let v = p.vitals
+    v.wants & (WANTS_LABELS | WANTS_SHIFTS) != 0 || v.wants & WANTS_CONTENT != 0 && v.first_input < 0.0 || v.wants & WANTS_PAINTS != 0 && !v.has_content
+}
+
+/// The page shows at page time `ms`. Finds what is new.
+pub fn Page.look_for_vitals(mut p: Page, ms: f64) needs { nt.text.Shaper } {
+    if !p.wants_vitals_look() || p.sheets_pending() || p.ready == .Loading && p.fragments.fragments.is_empty() { return }
+    p.bring_to(.Paint)
+    let drawn = if p.vitals.has_content { p.vitals.drawn } else { p.canvases.all.count({ c => c.used_for != .None }) }
+    if p.vitals.looks == p.looks_version() && p.vitals.loads == p.times.load.runs && p.vitals.drawn == drawn {
+        p.vitals.looked_ms = ms
+        return
+    }
+    p.vitals.drawn = drawn
+    p.vitals.looks = p.looks_version()
+    p.vitals.loads = p.times.load.runs
+    if p.vitals.wants & WANTS_SHIFTS != 0 { look_for_shifts(mut p, ms) }
+    if p.vitals.wants & WANTS_SIGHTS != 0 || !p.vitals.has_content { look_for_content(mut p, ms) }
+    p.vitals.looked_ms = ms
+}
+
+priv fn look_for_shifts(mut p: Page, ms: f64) {
+    let w = std.mem.take(mut p.vitals.watch) ?? Watch.new(true)
+    w.input_ms = if p.vitals.last_input >= 0.0 { .Some(p.vitals.last_input) } else { .None }
+    compare(p, mut w, ms)
+    w.was_shown = true
+    for j in move std.mem.take(mut w.jumps) { p.vitals.news.push(.Jumped { jump: move j }) }
+    p.vitals.watch = .Some(move w)
+}
+
+/// What a look over the page found.
+priv struct Found { has_paint: bool, has_content: bool, images: Vec<FoundImage>, texts: Vec<(u64, CssRect)>, drawings: Vec<u64> }
+
+priv struct FoundImage { fragment: u64, node: nt.base.NodeId, row: u32, rect: CssRect, address: Option<str> = .None, size: f64 }
+
+/// Blink's limit for bits per pixel, under which an image is a placeholder.
+priv const LEAST_ENTROPY: f64 = 0.05
+
+priv fn look_for_content(mut p: Page, ms: f64) needs { nt.text.Shaper } {
+    let wants = p.vitals.wants & WANTS_SIGHTS != 0
+    let found = find_content(p, wants)
+    if !found.drawings.is_empty() && (wants || !found.has_content) { look_in_drawings(mut p, wants, mut found) }
+    // A page that only asks now is told of the first frame that can have shown it.
+    let at = p.vitals.since ?? ms
+    p.vitals.since = .None
+    if found.has_paint && !p.vitals.has_paint {
+        p.vitals.has_paint = true
+        p.vitals.news.push(.FirstPaint { ms: at })
+    }
+    if found.has_content && !p.vitals.has_content {
+        p.vitals.has_content = true
+        p.vitals.news.push(.FirstContent { ms: at })
+    }
+    if !wants { return }
+    let window = p.options.viewport.shown()
+    let all_of_it = window.w.to_f64() * window.h.to_f64()
+    let sights: Vec<Sight> = []
+    for i in found.images {
+        let node = p.doc.handle(i.node)
+        let key = node.node.raw.to_u64() << 32 | i.row.to_u64()
+        if p.vitals.known.contains(key) { continue }
+        p.vitals.known.insert(key, ())
+        let image = p.images.get(i.row)
+        let natural = p.images.natural_of(shown_row(p, i.node, i.row)).concrete()
+        let area = i.rect.w * i.rect.h
+        // One that covers the window is a background, and a blown up one counts with the size that it has.
+        let counts = if area >= all_of_it { 0.0 } else { scaled_down(p, i, natural, area) }
+        if image.vector.is_none() && natural.0 * natural.1 > 0.0 && p.images.file_size(i.row).to_f64() * 8.0 / (natural.0 * natural.1) < LEAST_ENTROPY { counts = 0.0 }
+        let url: str = match i.address {
+            .Some(a) => a.clone()
+            .None => if image.address.is_empty() { p.image_of(i.node).url } else { image.address.clone() }
+        }
+        // An image that was here before counts from when the element shows it.
+        let loaded_ms = if image.loaded_ms <= p.vitals.looked_ms { ms } else { image.loaded_ms }
+        sights.push(Sight {
+            kind: .Image, node, rect: i.rect, natural, url: move url, loaded_ms, ms: std.num.max(at, loaded_ms), id: "", largest: if counts > 0.0 { .Some(counts) } else { .None }, label: .None
+        })
+    }
+    for (i, rect) in found.texts {
+        let node = p.doc.handle(p.fragments.fragments[i].node)
+        p.vitals.known.insert(node.node.raw.to_u64() << 32 | TEXT_ROW, ())
+        sights.push(Sight { kind: .Text, node, rect, natural: (0.0, 0.0), url: "", loaded_ms: 0.0, ms: at, id: "", largest: .Some(rect.w * rect.h), label: .None })
+    }
+    // Only the largest of a frame counts, and nothing does once the user did something.
+    let best: Option<u64> = .None
+    for i in 0..sights.len() {
+        if sights[i].largest is .Some(a) && p.vitals.wants & WANTS_CONTENT != 0 && p.vitals.first_input < 0.0 && a > p.vitals.largest_area {
+            p.vitals.largest_area = a
+            best = .Some(i)
+        }
+    }
+    for i in 0..sights.len() {
+        if best != .Some(i) { sights[i].largest = .None }
+        let n = sights[i].node.node
+        // Elements in shadow trees stay private.
+        if p.vitals.wants & WANTS_LABELS != 0 && p.doc.is_within(n, nt.dom.ROOT) { sights[i].label = p.doc.attr(n, nt.base.names.ELEMENTTIMING).map({ move v => v.to_owned() }) }
+        sights[i].id = (p.doc.attr(n, nt.base.names.ID) ?? "").to_owned()
+    }
+    sights.retain({ s => s.largest.is_some() || s.label.is_some() })
+    for s in move sights { p.vitals.news.push(.Seen { sight: move s }) }
+}
+
+/// Stands for the text of a node among its images.
+priv const TEXT_ROW: u64 = 0xffff_ffff
+
+/// ImagePaintTimingDetector's DownScaleIfIntrinsicSizeIsSmaller.
+priv fn scaled_down(p: Page, i: FoundImage, natural: (f64, f64), area: f64) -> f64 {
+    let f = p.fragments.fragments[i.fragment]
+    let shown = f.rect.w.to_f64() * f.rect.h.to_f64()
+    let own = natural.0 * natural.1
+    if i.size > 0.0 { return if own < i.size { area * own / i.size } else { area } }
+    if own < shown && shown > 0.0 { area * own / shown } else { area }
+}
+
+/// The part of `r`, which is in the document and moves along with the fragment, that shows in the window.
+priv fn part_shown(p: Page, i: u64, r: nt.base.Rect) -> CssRect {
+    let at = nt.base.FragmentId { raw: i.to_u32() }
+    let c = clip_outward(p, at, p.shown_below(at, r, nt.base.FragmentId { raw: 0 }), nt.base.NodeId.none(), NO_MARGINS)
+    if !c.meets { return CssRect.zero() }
+    let (rest, still) = clipped(c.rect, p.window(), true, true)
+    if still { p.in_window(rest) } else { CssRect.zero() }
+}
+
+/// Whether Chromium would paint a rectangle of the document: what isn't cut off and can be scrolled into the window
+/// without going far.
+priv fn is_painted(p: Page, i: u64, r: nt.base.Rect) -> bool {
+    let at = nt.base.FragmentId { raw: i.to_u32() }
+    let c = clip_outward(p, at, p.shown_below(at, r, nt.base.FragmentId { raw: 0 }), nt.base.NodeId.none(), NO_MARGINS)
+    if !c.meets { return false }
+    let w = p.window()
+    let (x0, y0, x1, y1) = (w.x, w.y, w.x + w.w, w.y + w.h)
+    if p.fragments.scrollers.len() > 0 && p.fragments.scrollers[0].fragment.raw == 0 {
+        let s = p.fragments.scrollers[0]
+        x0 -= std.num.min((s.x - s.least_x).to_f64(), CULL_MARGIN)
+        y0 -= std.num.min((s.y - s.least_y).to_f64(), CULL_MARGIN)
+        x1 += std.num.min((s.most_x - s.x).to_f64(), CULL_MARGIN)
+        y1 += std.num.min((s.most_y - s.y).to_f64(), CULL_MARGIN)
+    }
+    let (rest, still) = clipped(c.rect, CssRect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }, true, true)
+    still && rest.w * rest.h > 0.0
+}
+
+/// Blink's CullRect paints as far outside of the window.
+priv const CULL_MARGIN: f64 = 4000.0
+
+/// The images in `svg` elements, and whether there is any other shape.
+priv fn look_in_drawings(mut p: Page, wants: bool, mut out: Found) needs { nt.text.Shaper } {
+    for i in out.drawings {
+        let top = p.fragments.fragments[i].node
+        let n = p.doc.node(top).first
+        // Most drawings have no image, and only the first may count as content.
+        while !n.is_none() && (wants || !out.has_content) {
+            let node = p.doc.node(n)
+            let is_element = p.doc.kind(n) == .Element
+            let skips = !is_element || nt.paint.hides(node.name)
+            if !skips && node.first.is_none() || is_element && node.name == nt.base.names.USE {
+                let is_image = node.name == nt.base.names.IMAGE
+                if (is_image && wants || !out.has_content) && p.svg_has_box(n) {
+                    if !out.has_content && is_painted(p, i, p.document_rect(nt.base.FragmentId { raw: i.to_u32() })) {
+                        out.has_paint = true
+                        out.has_content = true
+                    }
+                    if is_image && wants { add_drawn_image(mut p, i, n, mut out) }
+                }
+            }
+            if !skips && !node.first.is_none() {
+                n = node.first
+                continue
+            }
+            while n != top && p.doc.node(n).next.is_none() { n = p.doc.node(n).parent }
+            if n == top { break }
+            n = p.doc.node(n).next
+        }
+    }
+}
+
+priv fn add_drawn_image(mut p: Page, i: u64, n: nt.base.NodeId, mut out: Found) needs { nt.text.Shaper } {
+    let .Some(s) = p.images.shown(p.doc.handle(n)) else { return }
+    if s.row == 0 || p.images.get(s.row).state != .Ready || p.vitals.known.contains(n.raw.to_u64() << 32 | s.row.to_u64()) { return }
+    p.find_boxes(n)
+    let .Some(r) = p.svg_rect(n) else { return }
+    let at = nt.base.FragmentId { raw: i.to_u32() }
+    let c = clip_outward(p, at, r, nt.base.NodeId.none(), NO_MARGINS)
+    if !c.meets { return }
+    let (rest, still) = clipped(c.rect, p.window(), true, true)
+    if still && rest.w * rest.h > 0.0 { out.images.push(FoundImage { fragment: i, node: n, row: s.row, rect: p.in_window(rest), size: r.w * r.h }) }
+}
+
+/// A `border-image` or a `mask-image` that is here.
+priv fn has_image_around(p: Page, f: nt.layout.Fragment) -> bool {
+    let rare = p.styles.rare_of(f.style)
+    if rare.get(nt.css.prop.MASK_IMAGE) is .Some(v) {
+        for i in 0..layer_count(v) {
+            if address_in(v, i, p.images.dpr) is .Some(a) && p.images.find(p.images.mask_key(a)) is .Some(row) && row != 0 && p.images.get(row).state == .Ready { return true }
+        }
+    }
+    let .Some(v) = rare.get(nt.css.prop.BORDER_IMAGE_SOURCE) else { return false }
+    if rare.get(nt.css.prop.BORDER_IMAGE_WIDTH) is .Some(w) && has_only_zeros(w, true) { return false }
+    rows_in(p, v).len() > 0 && nt.paint.is_decorated(p.styles, f.style)
+}
+
+/// Whether all of the lengths or one of them is 0, so that nothing shows.
+priv fn has_only_zeros(v: nt.css.Value, all: bool) -> bool {
+    match v {
+        .Num { value, .. } => value == 0.0
+        .List { items, .. } => if all { items.all({ x => has_only_zeros(x, true) }) } else { items.any({ x => has_only_zeros(x, false) }) }
+        _ => false
+    }
+}
+
+priv fn find_content(p: Page, wants: bool) -> Found {
+    let all = p.fragments.fragments.view_of()
+    let out = Found { has_paint: p.vitals.has_paint, has_content: p.vitals.has_content, images: [], texts: [], drawings: [] }
+    let gone: Vec<bool> = Vec.filled(all.len(), false)
+    let texts: Vec<Option<CssRect>> = if wants { Vec.filled(all.len(), .None) } else { [] }
+    let blocks: Vec<u64> = []
+    for i in 0..all.len() {
+        let f = all[i]
+        if i > 0 { gone[i] = gone[f.parent.raw.to_u64()] }
+        if gone[i] || f.kind == .Line || f.node.is_none() { continue }
+        if p.styles.paint_of(f.style).opacity <= 0.0 && f.kind != .Text {
+            gone[i] = true
+            continue
+        }
+        if !wants && out.has_content { break }
+        if p.styles.text_of(f.style).visibility != .Visible { continue }
+        let name = p.doc.node(f.node).name
+        let is_page = f.pseudo == .None && (name == nt.base.names.HTML || name == nt.base.names.BODY)
+        if f.kind == .Text {
+            if !shows_text(p, f) { continue }
+            let block = if wants { block_of(all, i) } else { 0u64 }
+            let is_field = wants && is_text_field_box(p, all[block])
+            let is_known = wants && (is_field || is_known_text(p, all[block]))
+            if is_known && out.has_content { continue }
+            let place = p.document_rect(nt.base.FragmentId { raw: i.to_u32() })
+            if !out.has_content && is_painted(p, i, place) {
+                out.has_paint = true
+                out.has_content = true
+            }
+            if !wants || is_clear(p, f) { continue }
+            let r = part_shown(p, i, place)
+            if r.w * r.h <= 0.0 { continue }
+            if !wants || is_known || all[block].node.is_none() { continue }
+            if texts[block].is_none() { blocks.push(block) }
+            texts[block] = .Some(if texts[block] is .Some(old) { around_both(old, r) } else { r })
+            continue
+        }
+        let at = nt.base.FragmentId { raw: i.to_u32() }
+        let image = image_row(p, f)
+        if image == 0 && name == nt.base.names.SVG && f.pseudo == .None && f.kind is .Box | .Image { out.drawings.push(i) }
+        if image == 0 && !out.has_content && is_used_canvas(p, f, name) && is_painted(p, i, p.document_rect(at)) {
+            out.has_paint = true
+            out.has_content = true
+        }
+        if image != 0 && !(wants && out.has_content && p.vitals.known.contains(f.node.raw.to_u64() << 32 | image.to_u64())) {
+            let place = if f.kind == .Image { content_rect(p, at) } else { p.document_rect(at) }
+            if !out.has_content && is_painted(p, i, place) {
+                out.has_paint = true
+                out.has_content = true
+            }
+            let r = part_shown(p, i, place)
+            if wants && r.w * r.h > 0.0 { out.images.push(FoundImage { fragment: i, node: f.node, row: image, rect: r, size: 0.0 }) }
+        }
+        if !out.has_paint && nt.paint.is_decorated(p.styles, f.style) {
+            if is_page || is_painted(p, i, p.document_rect(at)) { out.has_paint = true }
+        }
+        if out.has_content && (!wants || is_page) { continue }
+        if !out.has_content && has_image_around(p, f) && is_painted(p, i, p.document_rect(at)) {
+            out.has_paint = true
+            out.has_content = true
+        }
+        for (row, address) in background_rows(p, f.style) {
+            if wants && out.has_content && p.vitals.known.contains(f.node.raw.to_u64() << 32 | row.to_u64()) { continue }
+            let place = p.document_rect(at)
+            // What is behind the whole page isn't content that could be the largest.
+            if !out.has_content && (is_page || is_painted(p, i, place)) {
+                out.has_paint = true
+                out.has_content = true
+            }
+            if is_page || !wants { continue }
+            let r = part_shown(p, i, place)
+            if r.w * r.h > 0.0 { out.images.push(FoundImage { fragment: i, node: f.node, row, rect: r, address: .Some(address.to_owned()), size: 0.0 }) }
+        }
+    }
+    for b in blocks { if texts[b] is .Some(r) { out.texts.push((b, r)) } }
+    out
+}
+
+priv fn is_text_field_box(p: Page, f: nt.layout.Fragment) -> bool {
+    if f.node.is_none() { return true }
+    let name = p.doc.node(f.node).name
+    name == nt.base.names.INPUT || name == nt.base.names.TEXTAREA
+}
+
+priv fn is_known_text(p: Page, f: nt.layout.Fragment) -> bool { p.vitals.known.contains(f.node.raw.to_u64() << 32 | TEXT_ROW) }
+
+/// Whether there are letters. What waits for its font has none yet.
+priv fn shows_text(p: Page, f: nt.layout.Fragment) -> bool {
+    let t = p.fragments.pieces[f.text.to_u64()]
+    !t.waits && t.glyph_count != 0 && f.edges & (nt.layout.CUT_OFF | nt.layout.HIDDEN) == 0 && !is_blank_text(p, f, t)
+}
+
+/// Whether the letters are transparent, and no shadow or outline draws them. Such text can't be the largest, as in
+/// TextPaintTimingDetector.
+priv fn is_clear(p: Page, f: nt.layout.Fragment) -> bool {
+    let rare = p.styles.rare_inherited_of(f.style)
+    let is_clear = match rare.get(nt.css.prop.WEBKIT_TEXT_FILL_COLOR) {
+        .Some(.Color(c)) => c.rgba & 255 == 0
+        _ => p.styles.text_of(f.style).color.rgba & 255 == 0
+    }
+    is_clear && rare.get(nt.css.prop.TEXT_SHADOW).is_none() && rare.get(nt.css.prop.WEBKIT_TEXT_STROKE_WIDTH).is_none()
+}
+
+/// Whether there are only spaces.
+priv fn is_blank_text(p: Page, f: nt.layout.Fragment, t: nt.layout.TextPiece) -> bool {
+    if f.pseudo != .None { return false }
+    let name = p.doc.node(f.node).name
+    if name == nt.base.names.INPUT || name == nt.base.names.TEXTAREA { return p.value_of(f.node).trim().is_empty() }
+    if p.doc.kind(f.node) != .Text { return false }
+    let text = p.doc.text(f.node)
+    for i in t.start.to_u64()..std.num.min(t.end.to_u64(), text.len()) { if !(text.byte(i) is 32 | 9 | 10 | 13) { return false } }
+    true
+}
+
+/// The row of the image that an element or its `content` shows, if it is here, or 0.
+priv fn image_row(p: Page, f: nt.layout.Fragment) -> u32 {
+    if f.kind != .Image { return 0 }
+    let row: u32 = 0
+    if f.pseudo == .None && p.images.shown(p.doc.handle(f.node)) is .Some(s) { row = s.row }
+    else if nt.layout.content_image(p.images, p.styles, f.node, f.pseudo, std.num.max(f.text, 1u32)) is .Some(c) && c.image is .Url(a) && !a.is_empty() {
+        row = p.images.find(p.images.key_of(a)) ?? 0
+    }
+    if row != 0 && p.images.get(row).state == .Ready { row } else { 0 }
+}
+
+/// The images behind a box that are here.
+priv fn background_rows(p: Page, style: nt.base.StyleId) -> Vec<(u32, view str)> from { p } {
+    let rare = p.styles.rare_of(style)
+    let .Some(v) = rare.get(nt.css.prop.BACKGROUND_IMAGE) else { return [] }
+    if layer_count(v) == 1 && rare.get(nt.css.prop.BACKGROUND_SIZE) is .Some(size) && has_only_zeros(size, false) { return [] }
+    rows_in(p, v)
+}
+
+priv fn rows_in(p: Page, v: nt.css.Value) -> Vec<(u32, view str)> from { v } {
+    let out: Vec<(u32, view str)> = []
+    for i in 0..layer_count(v) {
+        let .Some(a) = address_in(v, i, p.images.dpr) else { continue }
+        let row = p.images.find(p.images.key_of(a)) ?? 0
+        if row != 0 && p.images.get(row).state == .Ready { out.push((row, a)) }
+    }
+    out
+}
+
+/// A canvas that has a context.
+priv fn is_used_canvas(p: Page, f: nt.layout.Fragment, name: nt.base.Atom) -> bool {
+    f.pseudo == .None && f.kind is .Box | .Image && name == nt.base.names.CANVAS && p.canvases.find(f.node) is .Some(i) && p.canvases.all[i].used_for != .None
+}

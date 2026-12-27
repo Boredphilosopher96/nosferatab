@@ -1,0 +1,215 @@
+/// `scheduler`, with tasks by priority, and `TaskController`. After Blink's
+/// modules/scheduler/dom_scheduler.cc and https://wicg.github.io/scheduling-apis/.
+namespace nt.script
+
+const SCHEDULE: u32 = 0x590b
+const TASK_STATE: u32 = 0x590c
+const IS_IDLE: u32 = 0x590d
+
+/// `__schedule(level, f)`: 0 runs `f` once nothing else is there, 1 in the order of all tasks, 2 before them.
+fn schedule_step(c: Call, args: [Arg]) needs { Js } {
+    let function = Js.keep(Value { raw: arg(args, 1).handle })
+    match arg(args, 0).number.to_u32() {
+        0 => { let _ = c.host.with_web({ mut w => w.idle.add_task(c.world, function) }) }
+        1 => { let _ = c.host.realm({ mut r => r.jobs.push_back(.Web { job: .Step { world: c.world, function } }) }) }
+        _ => {
+            let _ = c.host.realm() { mut r =>
+                // Behind those that came before it.
+                let slot = Option.Some(Job.Web { job: .Step { world: c.world, function } })
+                r.jump_in(mut slot)
+            }
+        }
+    }
+    Js.ret_undefined()
+}
+
+pub const SCHEDULER_SETUP: str = r#"inside => {
+  const [schedule, state, isIdle] = [inside.__schedule.bind(inside), inside.__taskState(), inside.__isIdle.bind(inside)];
+  const { AbortController, AbortSignal, Event, EventTarget, setTimeout, clearTimeout, reportError, TypeError, RangeError, Promise, DOMException } = globalThis;
+  // Whether the frame has been taken out of its page.
+  const isGone = () => globalThis.document !== undefined && !globalThis.document.defaultView;
+  const { apply } = Reflect, { defineProperty, setPrototypeOf } = Object, key = {};
+  const read = name => { const { get } = Object.getOwnPropertyDescriptor(AbortSignal.prototype, name); return s => apply(get, s, []); };
+  const isAborted = read('aborted'), reasonOf = read('reason'), listen = EventTarget.prototype.addEventListener, unlisten = EventTarget.prototype.removeEventListener;
+  const isSignal = v => { try { isAborted(v); return true; } catch { return false; } };
+  const LEVELS = ['background', 'user-visible', 'user-blocking'];
+  const levelOf = (value, where) => {
+    value = String(value);
+    if (!LEVELS.includes(value)) throw new TypeError(`${where}The provided value '${value}' is not a valid enum value of type TaskPriority.`);
+    return value;
+  };
+  const dictionary = (value, where, type) => {
+    if (value === undefined || value === null) return {};
+    if (typeof value !== 'object' && typeof value !== 'function') throw new TypeError(`${where}The provided value is not of type '${type}'.`);
+    return value;
+  };
+
+  // By signal: its priority, who follows it, and whether listeners are told of a change right now.
+  const about = new WeakMap();
+  const priorityOf = signal => about.get(signal)?.priority;
+  const become = (signal, priority, from) => {
+    const facts = { priority, followers: [], tasks: [], isTelling: false };
+    about.set(signal, facts);
+    setPrototypeOf(signal, TaskSignal.prototype);
+    if (from) { (from.root ?? from).followers.push(new WeakRef(signal)); facts.root = from.root ?? from; }
+    return signal;
+  };
+  const change = (signal, priority) => {
+    const facts = about.get(signal);
+    if (facts.isTelling) throw new DOMException("Failed to execute 'setPriority' on 'TaskController': Cannot change priority when a prioritychange event is in progress.", 'NotAllowedError');
+    if (facts.priority === priority) return;
+    facts.isTelling = true;
+    const all = [signal, ...facts.followers.map(r => r.deref()).filter(Boolean)], before = facts.priority;
+    for (const s of all) about.get(s).priority = priority;
+    for (const s of all) {
+      const mine = about.get(s);
+      mine.tasks = mine.tasks.filter(t => !t.isDone);
+      // Whoever runs next is chosen when it runs, so a run at the new level is all that it takes.
+      for (const t of mine.tasks) if (t.isQueued) ask(rankOf(t));
+    }
+    try { for (const s of all) s.dispatchEvent(new TaskPriorityChangeEvent('prioritychange', { previousPriority: before })); } finally { facts.isTelling = false; }
+  };
+
+  class TaskPriorityChangeEvent extends Event {
+    #previous;
+    constructor(type, init) {
+      const where = "Failed to construct 'TaskPriorityChangeEvent': ";
+      if (arguments.length < 2) throw new TypeError(`${where}2 arguments required, but only ${arguments.length} present.`);
+      const { previousPriority } = dictionary(init, where, 'TaskPriorityChangeEventInit');
+      if (previousPriority === undefined) throw new TypeError(`${where}Failed to read the 'previousPriority' property from 'TaskPriorityChangeEventInit': Required member is undefined.`);
+      const previous = levelOf(previousPriority, `${where}Failed to read the 'previousPriority' property from 'TaskPriorityChangeEventInit': `);
+      super(type, init);
+      this.#previous = previous;
+    }
+    get previousPriority() { return this.#previous; }
+  }
+  class TaskSignal extends AbortSignal {
+    constructor() { throw new TypeError("Failed to construct 'TaskSignal': Illegal constructor"); }
+    static any(signals, init) {
+      const where = "Failed to execute 'any' on 'TaskSignal': ";
+      if (!arguments.length) throw new TypeError(`${where}1 argument required, but only 0 present.`);
+      let made;
+      try { made = apply(AbortSignal.any, AbortSignal, [signals]); } catch (e) {
+        if (e instanceof TypeError && e.message.includes("on 'AbortSignal'")) throw new TypeError(e.message.replace("on 'AbortSignal'", "on 'TaskSignal'"));
+        throw e;
+      }
+      const { priority = 'user-visible' } = dictionary(init, where, 'TaskSignalAnyInit');
+      const from = typeof priority === 'object' && priority !== null ? about.get(priority) : null;
+      return become(made, from ? from.priority : levelOf(priority, `${where}Failed to read the 'priority' property from 'TaskSignalAnyInit': `), from);
+    }
+    get priority() { if (!about.has(this)) throw new TypeError('Illegal invocation'); return about.get(this).priority; }
+    get onprioritychange() { return about.get(this).handler?.f ?? null; }
+    set onprioritychange(f) {
+      const facts = about.get(this);
+      if (!facts.handler) {
+        if (typeof f !== 'function' && typeof f !== 'object' || f === null) return;
+        const h = facts.handler = { f: null };
+        apply(listen, this, ['prioritychange', e => { if (typeof h.f === 'function' && h.f.call(e.currentTarget, e) === false) e.preventDefault(); }]);
+      }
+      facts.handler.f = typeof f === 'function' || typeof f === 'object' ? f : null;
+    }
+  }
+  const signalOf = (get => c => apply(get, c, []))(Object.getOwnPropertyDescriptor(AbortController.prototype, 'signal').get);
+  class TaskController extends AbortController {
+    // As long as the controller is there, so is this object, with the prototype that it got here.
+    #signal;
+    constructor(init) {
+      super();
+      const where = "Failed to construct 'TaskController': ", { priority = 'user-visible' } = dictionary(init, where, 'TaskControllerInit');
+      this.#signal = become(signalOf(this), levelOf(priority, `${where}Failed to read the 'priority' property from 'TaskControllerInit': `));
+    }
+    setPriority(priority) {
+      const where = "Failed to execute 'setPriority' on 'TaskController': ";
+      if (!arguments.length) throw new TypeError(`${where}1 argument required, but only 0 present.`);
+      const signal = this.#signal;
+      change(signal, levelOf(priority, where));
+    }
+  }
+
+  // What waits, by rank: twice the level, and one more for what goes on after `yield`.
+  const waiting = [];
+  const rankOf = t => LEVELS.indexOf(t.source ? priorityOf(t.source) : t.priority) * 2 + (t.isRest ? 1 : 0);
+  const ask = rank => schedule(rank < 2 ? 0 : rank === 2 ? 1 : 2, next);
+  const next = () => {
+    let best = -1, at = -1;
+    for (let i = 0; i < waiting.length; i++) { const r = rankOf(waiting[i]); if (r > best) { best = r; at = i; } }
+    if (at >= 0) waiting.splice(at, 1)[0].run();
+  };
+  const enqueue = task => { task.isQueued = true; waiting.push(task); ask(rankOf(task)); };
+  const finish = task => {
+    task.isDone = true;
+    const i = waiting.indexOf(task);
+    if (i >= 0) waiting.splice(i, 1);
+    if (task.timer !== undefined) clearTimeout(task.timer);
+    if (task.stop) apply(unlisten, task.signal, ['abort', task.stop]);
+  };
+  // Tells the task of an abort and lets a change of priority reach it.
+  const follow = (task, signal, reject) => {
+    task.signal = signal;
+    if (signal) apply(listen, signal, ['abort', task.stop = () => { finish(task); reject(reasonOf(signal)); }, { once: true }]);
+    if (task.source) about.get(task.source).tasks.push(task);
+  };
+
+  class Scheduler {
+    constructor(secret) { if (secret !== key) throw new TypeError("Failed to construct 'Scheduler': Illegal constructor"); }
+    postTask(callback, options) {
+      try {
+        const where = "Failed to execute 'postTask' on 'Scheduler': ", read = name => `${where}Failed to read the '${name}' property from 'SchedulerPostTaskOptions': `;
+        if (!(this instanceof Scheduler)) throw new TypeError('Illegal invocation');
+        if (!arguments.length) throw new TypeError(`${where}1 argument required, but only 0 present.`);
+        if (isGone()) throw new DOMException(`${where}Current window is detached.`, 'NotSupportedError');
+        if (typeof callback !== 'function') throw new TypeError(`${where}parameter 1 is not of type 'Function'.`);
+        let { delay = 0, priority, signal } = dictionary(options, where, 'SchedulerPostTaskOptions');
+        delay = Number(delay);
+        if (!Number.isFinite(delay) || Math.trunc(delay) < 0 || delay > Number.MAX_SAFE_INTEGER) throw new TypeError(`${read('delay')}Value is ${Number.isFinite(delay) ? 'outside the \'unsigned long long\' value range' : 'not a finite number'}.`);
+        if (priority !== undefined) priority = levelOf(priority, read('priority'));
+        if (signal !== undefined && !isSignal(signal)) throw new TypeError(`${read('signal')}Failed to convert value to 'AbortSignal'.`);
+        if (signal && isAborted(signal)) return Promise.reject(reasonOf(signal));
+        const source = priority === undefined && signal && about.has(signal) ? signal : null;
+        const task = { source, priority: priority ?? 'user-visible' };
+        return new Promise((resolve, reject) => {
+          task.run = () => {
+            state({ signal, source, priority: task.priority, home: key });
+            // An abort while it runs still counts.
+            try { resolve(callback()); } catch (e) { reject(e); } finally { state(undefined); finish(task); }
+          };
+          follow(task, signal, reject);
+          delay = Math.trunc(delay);
+          if (delay > 0) task.timer = setTimeout(() => { task.timer = undefined; enqueue(task); }, delay);
+          else enqueue(task);
+        });
+      } catch (e) { return Promise.reject(e); }
+    }
+    yield() {
+      if (!(this instanceof Scheduler)) return Promise.reject(new TypeError('Illegal invocation'));
+      if (isGone()) return Promise.reject(new DOMException("Failed to execute 'yield' on 'Scheduler': Current window is detached.", 'NotSupportedError'));
+      let now = state();
+      if (!now && isIdle()) state(now = { signal: undefined, source: null, priority: 'background', home: key });
+      // What another frame's scheduler set up is not for this one.
+      if (now?.home !== key) now = undefined;
+      const { signal, source = null, priority = 'user-visible' } = now ?? {};
+      if (signal && isAborted(signal)) return Promise.reject(reasonOf(signal));
+      const task = { source, priority, isRest: true };
+      return new Promise((resolve, reject) => {
+        task.run = () => { finish(task); resolve(); };
+        follow(task, signal, reject);
+        enqueue(task);
+      });
+    }
+  }
+
+  for (const [name, type, length] of [['Scheduler', Scheduler, 0], ['TaskController', TaskController, 0], ['TaskSignal', TaskSignal, 0], ['TaskPriorityChangeEvent', TaskPriorityChangeEvent, 2]]) {
+    for (const of of [type, type.prototype]) for (const [member, d] of Object.entries(Object.getOwnPropertyDescriptors(of))) {
+      if (!['constructor', 'prototype', 'name', 'length'].includes(member)) defineProperty(of, member, { ...d, enumerable: true });
+    }
+    defineProperty(type.prototype, Symbol.toStringTag, { value: name, configurable: true });
+    defineProperty(type, 'length', { value: length, configurable: true });
+    defineProperty(globalThis, name, { value: type, writable: true, configurable: true, enumerable: false });
+  }
+  defineProperty(Scheduler.prototype.postTask, 'length', { value: 1, configurable: true });
+  defineProperty(TaskSignal.any, 'length', { value: 1, configurable: true });
+  const scheduler = new Scheduler(key);
+  const replaceable = { get scheduler() { return scheduler; }, set scheduler(value) { defineProperty(globalThis, 'scheduler', { value, writable: true, configurable: true, enumerable: true }); } };
+  const { get, set } = Object.getOwnPropertyDescriptor(replaceable, 'scheduler');
+  defineProperty(globalThis, 'scheduler', { get, set, configurable: true, enumerable: true });
+}"#
