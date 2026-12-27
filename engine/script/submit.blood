@@ -115,7 +115,9 @@ priv fn submit(h: Host, form: nt.base.NodeRef, submitter: nt.base.NodeRef, at: (
     let .Some(.Some(asks)) = validates else { return }
     let goes = asks_page(h, form, submitter, asks)
     let _ = h.page.with({ mut p => p.submitting.retain({ x => x != form }) })
-    if goes { send_form(h, form, submitter, at) }
+    if !goes { return }
+    let _ = h.with_web({ mut w => w.history.sending.retain({ x => x.form != form }) })
+    send_form(h, form, submitter, at)
 }
 
 /// Whether the form is valid, if that matters, and no `submit` listener is against it.
@@ -154,35 +156,86 @@ priv fn send_form(h: Host, form: nt.base.NodeRef, submitter: nt.base.NodeRef, at
     }
     let .Some(.Some((t, charset))) = move about else { return }
     if t.method == .Dialog { return submit_to_dialog(h, form, submitter, at) }
-    let .Some(entries) = entries_to_send(h, form, submitter, at) else { return }
+    let .Some(entries) = entries_to_send(h, form, submitter, at, charset) else { return }
+    // A `formdata` listener may have taken it out.
+    if h.page.with({ mut p => p.connected(form).is_some() }) != .Some(true) { return }
     let .Some(to) = t.url else { return note(h, "input.form-submit", form) }
-    if to.scheme == "javascript" {
-        if is_form_barred(h, to) { return }
-        if t.frame.is_empty() || t.frame.eq_ignore_ascii_case("_self") { return if may_send_script(h, h, to) { queue_script_url(h, h, .None, to) } }
-        return send_to(h, form, t.frame, navigation(h, to.href()))
-    }
     if is_form_barred(h, to) { return }
     // The same as for links, which can't show local files either. `mailto:` is missing.
-    let is_local = to.scheme == "file" && page_url(h).scheme == "file"
-    if to.scheme != "http" && to.scheme != "https" && !is_local { return note(h, "input.form-submit", form) }
+    let is_script = to.scheme == "javascript"
+    if !is_script && !is_in(SHOWN_SCHEMES, to.scheme) || to.scheme == "file" && page_url(h).scheme != "file" { return note(h, "input.form-submit", form) }
     let url = to.clone()
-    let is_here = t.frame.is_empty() || t.frame.eq_ignore_ascii_case("_self")
-    set_cause(h, if submitter.node.is_none() { form } else { submitter }, h.with_web({ mut w => w.history.nav.by_user }) ?? false)
-    if t.method != .Get { add_form(h, entries) }
-    if t.method == .Get {
+    let words = h.page.with({ mut p => match p.doc.resolve(form) { .Some(f) => (p.doc.attr(f, nt.base.names.REL) ?? "").to_owned(), .None => "" } }) ?? ""
+    let rel = Rel.of(words)
+    let way = way_of_form(h, url)
+    if t.method == .Get && !is_script {
         let ranges: Vec<(u64, u64)> = []
         let query = h.page.with({ mut p => nt.page.encode_entries(p.doc, entries, .Url, "", mut ranges, charset) }) ?? std.bytes.Bytes.new()
         url.query = "?${std.text.from_utf8_lossy(query.view_of())}"
-        send_to(h, form, t.frame, Navigation { replaces: is_here && (is_early(h) || url == page_url(h)), ..way_of_form(h, url) })
-        return forget_cause(h)
+        way.url = url.href()
     }
-    let boundary = boundary_for(h)
-    let mime = t.named.mime()
-    if t.named == .Multipart { mime = "$mime; boundary=$boundary" }
-    let files: Vec<(u64, u64)> = []
-    let bytes = h.page.with({ mut p => nt.page.encode_entries(p.doc, entries, t.encoding, boundary, mut files, charset) }) ?? std.bytes.Bytes.new()
-    send_to(h, form, t.frame, Navigation { body: .Some(FormBody { mime, bytes, files }), replaces: is_here && is_early(h), ..way_of_form(h, url) })
-    forget_cause(h)
+    if t.method == .Post {
+        let boundary = boundary_for(h)
+        let mime = t.named.mime()
+        if t.named == .Multipart { mime = "$mime; boundary=$boundary" }
+        let files: Vec<(u64, u64)> = []
+        let bytes = h.page.with({ mut p => nt.page.encode_entries(p.doc, entries, t.encoding, boundary, mut files, charset) }) ?? std.bytes.Bytes.new()
+        way.body = .Some(FormBody { mime, bytes, files })
+    }
+    if rel.noreferrer { way.policy = .NoReferrer }
+    if t.frame.is_empty() || t.frame.eq_ignore_ascii_case("_self") { way.replaces = is_early(h) || t.method == .Get && url == page_url(h) }
+    let cause = Cause { group: h.group, node: if submitter.node.is_none() { form } else { submitter }, by_user: h.with_web({ mut w => w.history.nav.by_user }) ?? false }
+    if t.method != .Get { cause.form = .Some(entries) }
+    let s = Sending { id: 0, form, frame: t.frame.clone(), has_opener: rel.gives_opener(t.frame), way, cause }
+    // A script gets a task of its own already.
+    if is_script { send_to(h, s) } else { plan_sending(h, move s) }
+}
+
+/// A form that is about to go. It does so in a task of its own, so what the script that sent it says
+/// next still counts.
+priv struct Sending { id: u32, form: nt.base.NodeRef, frame: str, has_opener: bool, way: Navigation, cause: Cause }
+
+/// The last form counts of those that go to the same window, and any script that an address holds for
+/// that window doesn't. Frame::ScheduleFormSubmission.
+priv fn plan_sending(h: Host, move s: Sending) {
+    if s.frame.is_empty() || s.frame.eq_ignore_ascii_case("_self") { drop_script_urls(h, .None) }
+    else {
+        for x in family(topmost(h)) {
+            if window_name(x) == s.frame { drop_script_urls(x, .None) }
+            for node in frame_nodes(x) { if frame_name(x, node) == s.frame { drop_script_urls(x, .Some(node)) } }
+        }
+    }
+    let slot = Option.Some(move s)
+    let id = h.with_web() { mut w =>
+        w.history.last_sending += 1
+        if std.mem.replace(mut slot, .None) is .Some(s) {
+            s.id = w.history.last_sending
+            w.history.sending.retain({ x => x.frame != s.frame || s.frame.eq_ignore_ascii_case("_blank") })
+            w.history.sending.push(s)
+        }
+        w.history.last_sending
+    } ?? 0
+    queue(h, .Web { job: .SendForm { id } })
+}
+
+/// Forgets the forms that would take the window `to`, whose name is `name`, to a document: it was sent
+/// to another one since. FrameLoader::StartNavigation.
+priv fn drop_sendings(to: Host, name: view str, is_self: bool) {
+    for x in family(topmost(to)) {
+        let is_own = is_self && x.group == to.group
+        let _ = x.with_web({ mut w => w.history.sending.retain({ s => !(is_own && (s.frame.is_empty() || s.frame.eq_ignore_ascii_case("_self")) || !name.is_empty() && s.frame == name) }) })
+    }
+}
+
+/// Whether a form of the page is about to go.
+fn has_sending(h: Host) -> bool { h.with_web({ mut w => !w.history.sending.is_empty() }) == .Some(true) }
+
+fn run_sending(h: Host, id: u32) needs { Js, nt.text.Shaper } {
+    let found = h.with_web() { mut w =>
+        let .Some(i) = w.history.sending.find_index({ x => x.id == id }) else { return Option.None }
+        w.history.sending.try_remove(i)
+    }
+    if move found is .Some(.Some(s)) { send_to(h, s) }
 }
 
 priv fn is_form_barred(h: Host, to: nt.net.Url) -> bool needs { Js } {
@@ -197,10 +250,19 @@ priv fn way_of_form(h: Host, url: nt.net.Url) -> Navigation {
 }
 
 /// Sends the window that the form names to the answer.
-priv fn send_to(h: Host, form: nt.base.NodeRef, frame: str, n: Navigation) needs { Js, nt.text.Shaper } {
-    if frame.is_empty() || frame.eq_ignore_ascii_case("_self") { return want(h, n.clone()) }
-    let rel = Rel.of(h.page.with({ mut p => match p.doc.resolve(form) { .Some(f) => (p.doc.attr(f, nt.base.names.REL) ?? "").to_owned(), .None => "" } }) ?? "")
-    show_in(h, Navigation { policy: if rel.noreferrer { .NoReferrer } else { n.policy }, ..n.clone() }, Lead { has_opener: rel.gives_opener(frame), target: frame.clone(), is_apart: false })
+priv fn send_to(h: Host, s: Sending) needs { Js, nt.text.Shaper } {
+    if s.frame.is_empty() || s.frame.eq_ignore_ascii_case("_self") {
+        if nt.net.Url.parse(s.way.url, .None) is .Some(url) {
+            if url.scheme == "javascript" { return if may_send_script(h, h, url) { queue_script_url(h, h, .None, url) } }
+            if url.scheme == "data" && around(h).is_none() { return note(h, "navigate.blocked", no_node()) }
+        }
+        set_cause(h, s.cause)
+        want(h, s.way.clone())
+        return forget_cause(h)
+    }
+    set_cause(h, s.cause)
+    show_in(h, s.way, Lead { has_opener: s.has_opener, target: s.frame.clone(), is_apart: false })
+    forget_cause(h)
 }
 
 /// FormDataEncoder::GenerateUniqueBoundaryString.
@@ -215,13 +277,13 @@ priv fn boundary_for(h: Host) -> str {
 
 /// The form's entries after its `formdata` listeners had their say. `None` while the form is being
 /// read already, which a listener can cause.
-priv fn entries_to_send(h: Host, form: nt.base.NodeRef, submitter: nt.base.NodeRef, at: (i32, i32)) -> Option<Vec<nt.page.FormEntry>> needs { Js, nt.text.Shaper } {
+priv fn entries_to_send(h: Host, form: nt.base.NodeRef, submitter: nt.base.NodeRef, at: (i32, i32), charset: nt.html.Charset) -> Option<Vec<nt.page.FormEntry>> needs { Js, nt.text.Shaper } {
     let read = h.page.with() { mut p =>
         let .Some(f) = p.doc.resolve(form) else { return Option.None }
         if p.busy_forms.contains(form) { return Option.None }
         p.busy_forms.push(form)
         if p.controls_of(f).any({ n => p.wraps_hard(n) }) { p.bring_to(.Paint) }
-        Option.Some(p.form_entries(f, p.doc.resolve(submitter) ?? nt.base.NodeId.none(), at, p.form_charset(f)))
+        Option.Some(p.form_entries(f, p.doc.resolve(submitter) ?? nt.base.NodeId.none(), at, charset))
     }
     let .Some(.Some(entries)) = move read else { return .None }
     if prepare_event(h, FORM_DATA_EVENT, "formdata") is .Some(e) {
@@ -279,7 +341,7 @@ priv fn new_form_data(c: Call, args: [Arg]) needs { Js, nt.text.Shaper } {
         if problem == 1 { return Js.throw_type("parameter 1 is not of type 'HTMLFormElement'.") }
         if problem == 2 { return Js.throw_type("The specified element is not a submit button.") }
         if problem == 3 { return Js.throw_dom("NotFoundError", "The specified element is not owned by this form element.") }
-        let .Some(found) = entries_to_send(c.host, form, button, (0, 0)) else {
+        let .Some(found) = entries_to_send(c.host, form, button, (0, 0), .Utf8) else {
             return Js.throw_dom("InvalidStateError", "The form is constructing entry list.")
         }
         entries = found

@@ -201,6 +201,28 @@ priv fn step(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetc
     match until { .Some(.Some(at)) => .Wait { until: at }, .Some(.None) => .Ran, .None => .Wait { until: .None } }
 }
 
+/// The place of a driver's command behind the tasks that are ready when it arrives. None if there are none, or
+/// if page time doesn't follow the clock. In Chromium such a command is a task like the others, and tests rely on
+/// it unknowingly: what they ask one after the other sees a busy page some tasks later each time.
+pub fn line_up(h: Host) -> Option<u64> needs { std.sys.Clock } {
+    let clock = std.sys.Clock.now()
+    let others = (h.page.with({ mut p => p.later.len() }) ?? 0) + (if h.with_web({ mut w => w.inbox.is_empty() }) ?? true { 0 } else { 1 })
+    h.realm() { mut r =>
+        if r.time.stepped { return Option.None }
+        let now = r.time.read(clock)
+        // It would come before them if the next turn took them.
+        r.place_frame()
+        let due: Vec<Tick> = []
+        r.timers.take_due(now, mut due)
+        for tick in due { r.jobs.push_back(.Timer { tick }) }
+        let ready = r.jobs.len() + others
+        if ready == 0 { Option.None } else { Option.Some(r.taken + ready) }
+    } ?? .None
+}
+
+/// Whether the tasks before `place` are over.
+pub fn is_served(h: Host, place: u64) -> bool { h.realm({ mut r => r.taken >= place }) ?? true }
+
 /// Whether a task is ready to run.
 pub fn has_jobs(h: Host) -> bool { h.realm({ mut r => !r.jobs.is_empty() }) ?? false }
 
@@ -383,7 +405,7 @@ priv fn run_page_task(h: Host, move task: nt.page.Task) needs { Js, nt.text.Shap
         .RunScript { node } => run_inserted(h, node)
         .Mirror { select } => fill_mirrors(h, select)
         .MirrorsDue => queue_mirrors(h)
-        .ImagesDue => queue_data_images(h)
+        .ImagesDue => queue_due_images(h)
         .Preload { node } => preload_module(h, node)
         .Handler { node, name } => handler_attribute_changed(h, node, name)
         .Custom { node, what } => run_reactions(h, [(node, what)])
@@ -397,6 +419,7 @@ priv fn run_page_task(h: Host, move task: nt.page.Task) needs { Js, nt.text.Shap
         .FrameLoading { node } => loading_changed(h, node)
         .Toggle { toggle } => run_toggle(h, toggle)
         .ClosePopover { node } => popover_changed(h, node)
+        .LeaveFullscreen { was_last } => leave_fullscreen(h, was_last)
         .Interest { turn } => run_interest(h, turn)
         .Answer { news } => run_net_task(h, news)
         .Refresh => start_refresh(h)
@@ -432,6 +455,7 @@ priv fn run_timer(h: Host, tick: Tick) needs { Js, nt.text.Shaper } {
     // Those of a page around the document count too, though its animation frames and promises do run.
     if is_silent(h, world) || !runs_scripts(h) {} else if s.action.source is .Some(text) {
         let url = h.page.with({ mut p => p.url.href() }) ?? ""
+        if !s.action.terms.is_empty() { Js.set_terms(s.action.terms) }
         result = run_script(h, world, text, url, 1)
     } else {
         let this = window_of(h, world)
@@ -548,6 +572,8 @@ priv fn run_frame(h: Host) needs { Js, nt.text.Shaper, std.sys.Clock } {
     if has_ended { call_motion(h, 0.0) }
     for x in move rest { send(h, x) }
     if has_ended { call_motion(h, 1.0) }
+    // Those that the events of this frame asked for run too.
+    let _ = h.realm({ mut r => r.frames.begin() })
     run_callbacks(h, time ?? 0.0)
     after_frame(h)
     start_lazy_frames(h)
@@ -628,6 +654,8 @@ pub fn settle(c: Call) needs { Js, nt.text.Shaper } {
 
 /// The same for changes that the page has logged already, such as the parser's.
 pub fn settle_page(h: Host) needs { Js, nt.text.Shaper } {
+    // A page that was parsed ahead waits until its window is there. V8 asks for names while it makes one.
+    if h.realm({ mut r => r.worlds.is_empty() }) == .Some(true) { return }
     queue_mutations(h)
     queue_slots(h)
     let tasks = h.page.with({ mut p => std.mem.take(mut p.now) }) ?? []
@@ -764,6 +792,7 @@ priv fn set_timer(c: Call, repeats: bool, args: [Arg], text: view str) needs { J
             if is_out { return Js.ret_number(0.0) }
         }
         action.source = .Some(source)
+        action.terms = Js.running_terms()
     }
     // The delay counts from this call, not from where its task began.
     read_clock(c.host)

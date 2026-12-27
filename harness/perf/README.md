@@ -13,6 +13,9 @@ harness/perf/race.sh out/nosferatab                           # in rounds, on a 
 node harness/perf/react.mjs chrome lightpanda ours=out/nosferatab   # a React table of 10,000 rows, with --memory: what it takes
 ```
 
+What people and agents do with a whole Playwright suite is timed in [loop](loop/README.md): development, a check of a
+deployment, and CI.
+
 Only Apple silicon numbers count. Linux is for working on the suites.
 
 ## Suites
@@ -28,7 +31,7 @@ Only Apple silicon numbers count. Linux is for working on the suites.
 | `cards` | The same memory with a static page: a style sheet and a web font, no script | both |
 | `update` | Change a class on an open page of 1,000 elements, then read a box or take a screenshot | both, pixels only Chromium |
 | `steps` | Connect, open, navigate, evaluate, click, look up a style and close, each timed alone, median and 95th percentile | both, and the floor |
-| `video` | Change the page and wait until the screencast frame that shows it has arrived | Chromium |
+| `video` | Change the page and wait until the screencast frame that shows it has arrived: `frame` one after another, where both keep to 60 a second, `changeToFrame` after a rest, which is the work itself | Chromium |
 | `dom` | Building, walking, selecting and parsing 20,000 rows, and a loop without DOM, timed in the page | both |
 | `styles` | Styles read and written by scripts, rules added one by one, whole style sheets; microseconds per call. `--match 'style\.'` picks calls, `--sheets a.css,b.css` adds sheets | both |
 
