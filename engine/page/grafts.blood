@@ -1,0 +1,167 @@
+/// The files that `use` elements show parts of, as in `<use href="icons.svg#star">`, after Blink's
+/// `svg_use_element.cc` and `svg_resource_document_content.cc`. Each is asked for once, however many elements
+/// name it, and only from the page's own origin. Where it goes says [[nt.dom.Doc.add_graft]].
+namespace nt.page
+
+/// A page that names more files than this goes without the rest.
+priv const MAX_GRAFTS: u64 = 1024
+
+priv enum GraftState {
+    Loading
+    /// With the document node of the file.
+    Here(nt.base.NodeId)
+    Missing
+}
+
+priv struct GraftFile {
+    /// Without the fragment.
+    url: str
+    state: GraftState
+    /// The elements that want it, while it loads.
+    waiting: Vec<nt.base.NodeRef>
+    /// What styles call it, while it loads.
+    names: Vec<str>
+}
+
+/// Follows a `use` element that came into the document, or into a file beside it, or has a new address.
+priv fn use_changed(mut p: Page, node: nt.base.NodeId) {
+    if p.doc.node(node).ns != .Svg { return }
+    let none = nt.base.NodeId.none()
+    let r = p.doc.handle(node)
+    for f in mut p.graft_files { if f.waiting.len() != 0 { f.waiting.retain({ x => x != r }) } }
+    p.doc.aim_use(node, none)
+    let .Some(name) = p.doc.link_name(node) else { return }
+    let href = (p.doc.attr(node, name) ?? "").trim().clone()
+    if href.is_empty() || href.starts_with("#") { return }
+    let file = p.doc.graft_of(node)
+    let base = p.base_url.clone()
+    if !file.is_none() && p.doc.other_document(file) is .Some(o) && nt.net.Url.parse(o.url, .None) is .Some(u) { base = move u }
+    let .Some(url) = nt.net.Url.parse(href, .Some(base)) else { return }
+    let address = file_address(url)
+    if file.is_none() && address == file_address(p.url) {
+        p.doc.aim_use(node, nt.dom.ROOT)
+        return
+    }
+    if p.graft_files.find_index({ f => f.url == address }) is .Some(i) {
+        match p.graft_files[i].state {
+            .Loading => { p.graft_files[i].waiting.push(r) }
+            .Here(top) => {
+                p.doc.aim_use(node, top)
+                p.invalidate(.Paint)
+                tell_use(mut p, r, true)
+            }
+            .Missing => { tell_use(mut p, r, false) }
+        }
+        return
+    }
+    ask_graft(mut p, if url.scheme == "data" { missing_url() } else { url }, GraftFile { url: move address, state: .Loading, waiting: [r], names: [] }, r)
+}
+
+priv fn ask_graft(mut p: Page, url: nt.net.Url, move file: GraftFile, node: nt.base.NodeRef) {
+    if p.graft_files.len() >= MAX_GRAFTS {
+        p.ledger.note(.Paint, .Visual, "svg.use-files", node.node)
+        return
+    }
+    let row = p.graft_files.len().to_u32()
+    p.graft_files.push(move file)
+    let ask = nt.net.Ask.get(url, .Other, p.net_owner, p.asker())
+    ask.policy = p.policy
+    ask.mode = .SameOrigin
+    ask.credentials = .SameOrigin
+    ask.destination = "image"
+    ask.headers.push(nt.net.Header { name: "Accept", value: nt.net.accept_of(.Image) })
+    let id = p.start(move ask)
+    p.pending.push(Pending { id, node, purpose: .Other, goal: .Graft { row } })
+}
+
+/// Asks for a file that a style names, as in `fill: url(shapes.svg#blue)`. Unlike a `use`, it can be a `data:` address.
+/// Answers whether it is here already.
+fn name_beside(mut p: Page, address: view str) -> bool {
+    let .Some(url) = p.link(address) else { return false }
+    let full = file_address(url)
+    if full == file_address(p.url) {
+        p.doc.name_graft(address, nt.dom.ROOT)
+        return true
+    }
+    if p.graft_files.find_index({ f => f.url == full }) is .Some(i) {
+        if p.graft_files[i].state is .Here(top) {
+            p.doc.name_graft(address, top)
+            return true
+        }
+        if p.graft_files[i].state is .Loading && !p.graft_files[i].names.contains(address) { p.graft_files[i].names.push(address.to_owned()) }
+        return false
+    }
+    if p.file_depth > 0 && url.scheme != "data" { return false }
+    ask_graft(mut p, url, GraftFile { url: move full, state: .Loading, waiting: [], names: [address.to_owned()] }, p.doc.handle(nt.dom.ROOT))
+    false
+}
+
+priv fn file_address(url: nt.net.Url) -> str {
+    let all = url.without_fragment()
+    if all.ends_with("#") { all[..all.len() - 1].clone() } else { all }
+}
+
+priv fn tell_use(mut p: Page, node: nt.base.NodeRef, ok: bool) {
+    let .Some(n) = p.doc.resolve(node) else { return }
+    if p.doc.node(n).flags & nt.dom.CONNECTED == 0 { return }
+    p.later.push(.Dispatch { target: node, name: if ok { nt.base.names.LOAD } else { nt.base.names.ERROR }, bubbles: false, cancelable: false })
+}
+
+/// `head` is none for an answer that doesn't count.
+priv fn graft_arrived(mut p: Page, row: u32, move head: Option<nt.net.Head>, body: [u8]) {
+    let i = row.to_u64()
+    if i >= p.graft_files.len() { return }
+    let waiting = std.mem.take(mut p.graft_files[i].waiting)
+    let top = nt.base.NodeId.none()
+    if head is .Some(h) && is_drawing_type(h.mime()) { top = read_graft(mut p, h.url, body) }
+    p.graft_files[i].state = if top.is_none() { .Missing } else { .Here(top) }
+    for r in waiting {
+        if p.doc.resolve(r) is .Some(n) { p.doc.aim_use(n, top) }
+        tell_use(mut p, r, !top.is_none())
+    }
+    if top.is_none() { return }
+    for name in std.mem.take(mut p.graft_files[i].names) { p.doc.name_graft(name, top) }
+    p.invalidate(.Style)
+    // The files that it shows parts of itself.
+    let n = p.doc.next_in(top, top)
+    while !n.is_none() {
+        if p.doc.kind(n) == .Element && p.doc.node(n).name == nt.base.names.USE { use_changed(mut p, n) }
+        n = p.doc.next_in(n, top)
+    }
+}
+
+/// SVGResourceDocumentContent's MimeTypeAllowed.
+priv fn is_drawing_type(mime: str) -> bool { mime == "image/svg+xml" || mime == "text/xml" || mime == "application/xml" || mime == "application/xhtml+xml" }
+
+/// Reads a file beside the page and answers its document node, or none if there is no room for it.
+priv fn read_graft(mut p: Page, url: str, body: [u8]) -> nt.base.NodeId {
+    let none = nt.base.NodeId.none()
+    let row = nt.dom.OtherDocument { kind: .Xml, is_xml: true, mime: "image/svg+xml", url: url.clone(), mode: .NoQuirks, has_charset: true }
+    let top = p.doc.add_document(move row) ?? none
+    if top.is_none() { return none }
+    let was = p.doc.set_quiet(true)
+    let sink = nt.html.Sink { doc: move p.doc, names: move p.names, ledger: move p.ledger }
+    let is_whole = (try nt.html.parse_xml_beside(mut sink, top, body)).is_ok()
+    let nt.html.Sink { doc, names, ledger } = move sink
+    p.doc = move doc
+    p.names = move names
+    p.ledger = move ledger
+    let _ = p.doc.set_quiet(was)
+    if !is_whole { return none }
+    p.doc.add_graft(top)
+    let n = p.doc.next_in(top, top)
+    while !n.is_none() {
+        if p.doc.kind(n) == .Element && p.doc.node(n).name == nt.base.names.STYLE {
+            let text = ""
+            let at = p.doc.node(n).first
+            while !at.is_none() {
+                if p.doc.kind(at) == .Text { text.push(p.doc.text(at)) }
+                at = p.doc.node(at).next
+            }
+            hand_over(mut p, n, text, url, attr_or_empty(p, n, nt.base.names.MEDIA))
+        }
+        n = p.doc.next_in(n, top)
+    }
+    note_wanted(mut p)
+    top
+}

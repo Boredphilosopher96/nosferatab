@@ -174,12 +174,17 @@ NT_API void nt_v8_tidy(nt_v8_rt *, int32_t fully);
  * heap much smaller since the last call. Call it when what the collection let go of is freed, and nobody
  * waits: it takes some ms. */
 NT_API void nt_v8_give_back(nt_v8_rt *);
+// The program's own allocator for large blocks (program/large.c) empties its reserve then, too.
+NT_API void nt_v8_use_reserve(void (*give_back)(void));
+// Lets go of what V8 needs of long scripts only while it reads them, if it has not for a second. `now` is in ns,
+// from any start. Call it often, but never from inside a call of a script.
+NT_API void nt_v8_park(nt_v8_rt *, uint64_t now);
 // Gives the empty pages that V8 holds in reserve since the last collection back to the system, on another
 // thread. The next work takes new ones, about 0.2 ms for each MB, so call it when a page is idle.
 NT_API void nt_v8_empty_pool(nt_v8_rt *);
 // Whether pages are opening documents. V8 then puts off collections of the whole heap, for 7 s at most.
 NT_API void nt_v8_start_marking(nt_v8_rt *);
-// In the first 0.2 s after nt_v8_start_marking, nt_v8_pump runs no task for so long from now. V8's threads go
+// In the first 0.4 s after nt_v8_start_marking, nt_v8_pump runs no task for so long from now. V8's threads go
 // on, and so do scripts, which mark as they allocate. The second one tells how much of that is left, or 0.
 NT_API void nt_v8_give_way(nt_v8_rt *, uint64_t ns);
 NT_API uint64_t nt_v8_gives_way(nt_v8_rt *);
@@ -348,7 +353,7 @@ NT_API void nt_v8_packet_free(nt_v8_packet *);
  * array names the prototypes of those that have clones. The function that makes the late member `Blob`
  * also makes `clone`: `clone(object)` answers with an array that describes one, or with undefined when
  * it can't be cloned, and `clone(undefined, description)` makes the copy. */
-NT_API void nt_v8_mark_hosted(nt_v8_rt *, uint32_t world, nt_v8_val prototypes);
+NT_API void nt_v8_mark_hosted(nt_v8_rt *, uint32_t world, nt_v8_val prototypes, int32_t moves);
 /* The bytes of a packet, which it keeps, with the files in it. 0 when it holds what has no bytes. */
 NT_API int32_t nt_v8_packet_bytes(const nt_v8_packet *, nt_v8_text *);
 /* Another like it, or NULL if it holds what only one can have, such as moved buffers. */
