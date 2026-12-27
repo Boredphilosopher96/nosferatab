@@ -1,13 +1,16 @@
 # Licenses of the native libraries
 
 `native/deps/build.sh` downloads these and links them into the program. The versions are pinned in
-`lock.txt`. A release of the program must carry the texts behind the links. All of them allow use in a
-program under the MIT license.
+`lock.txt`. The program carries the texts behind the links, and `nosferatab licenses` prints them. When a part or
+its version changes here, change the list in `tools/gen-licenses.py` and run it with `--fetch`. All of them allow
+use in a program under the MIT license.
 
 | Part | Where it comes from | License |
 |---|---|---|
 | V8 15.8 | [rusty_v8](https://github.com/denoland/rusty_v8/blob/v158.1.0/LICENSE) archive | [BSD 3-Clause](https://github.com/v8/v8/blob/15.8.62/LICENSE); the archive's bindings are MIT |
 | In that archive: Abseil, Highway, simdutf, fast_float, dragonbox | V8's `third_party` | Apache 2.0, MIT or Boost 1.0, at the choice each one gives |
+| In that archive: PartitionAlloc, FP16, rapidhash, SipHash, utf8-decoder, inspector_protocol, LLVM libc | Chromium and V8's `third_party` | BSD, MIT, CC0 or Apache 2.0 with LLVM exception |
+| In that archive: `Array.prototype.sort`, after Python's | V8's `third_party/v8/builtins` | Python Software Foundation License 2 |
 | In that archive: libc++ and libc++abi | LLVM | [Apache 2.0 with LLVM exception](https://github.com/llvm/llvm-project/blob/main/LICENSE.TXT) |
 | In that archive: ICU 78 and its data | Unicode | [Unicode License v3](https://www.unicode.org/license.txt) |
 | temporal_capi 0.2.3 and temporal_rs | [boa-dev/temporal](https://github.com/boa-dev/temporal) | MIT or Apache 2.0 |
@@ -29,6 +32,8 @@ program under the MIT license.
 | ANGLE at the commit of Chromium 161, for WebGL | [google/angle](https://github.com/google/angle), built by `gl/build.sh` | [BSD 3-Clause](https://github.com/google/angle/blob/main/LICENSE) |
 | SwiftShader at the commit of Chromium 161, with Marl | [google/swiftshader](https://github.com/google/swiftshader) | [Apache 2.0](https://github.com/google/swiftshader/blob/master/LICENSE.txt) |
 | In it: Subzero on Linux, LLVM 10 on macOS | SwiftShader's `third_party` | University of Illinois/NCSA; Apache 2.0 with LLVM exception |
+| In it: the decoder of the ASTC Encoder | SwiftShader's `third_party` | Apache 2.0 |
 | In both: SPIRV-Tools, SPIRV-Headers, Vulkan-Headers | [Khronos](https://github.com/KhronosGroup) | Apache 2.0 and MIT |
 | In ANGLE: volk, VulkanMemoryAllocator, zlib, Abseil | GitHub, see `gl/build.sh` | MIT, MIT, zlib, Apache 2.0 |
+| In ANGLE: xxHash, and the shaders for ETC textures and mipmaps | ANGLE's `third_party` | BSD 2-Clause, MIT, MIT |
 | libcurl | The operating system's own copy | [curl license](https://curl.se/docs/copyright.html) |

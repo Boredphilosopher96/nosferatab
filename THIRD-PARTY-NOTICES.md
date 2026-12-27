@@ -1,5 +1,8 @@
 # Third-party notices
 
+`nosferatab licenses` prints the full texts for everything that is in the program. `tools/gen-licenses.py`
+collects them in `third_party/licenses/`.
+
 - `third_party/blink/`: data files from Chromium, BSD 3-Clause, see `third_party/blink/LICENSE`.
   `engine/base/names.blood`, `engine/css/{prop,kw,prop_table}.blood` and
   `engine/inspect/ax_roles.blood` are generated from them.
