@@ -1,6 +1,6 @@
 // Times what people and agents do with Playwright, in Chromium and in ours. The README says what it means.
 //
-//   node harness/perf/loop/measure.mjs --browser out/nosferatab [--only regression,ci,memory,dev,recordings,compare] [--runs 3] [--json FILE]
+//   node harness/perf/loop/measure.mjs --browser out/nosferatab [--only regression,plain,ci,memory,dev,recordings,compare] [--runs 3] [--json FILE]
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -12,7 +12,7 @@ import { fetchLightpanda } from '../browsers.mjs'
 import { fetchChromium } from '../../runner/lib/chromium.mjs'
 
 const HERE = import.meta.dirname
-const { values: opt } = parseArgs({ options: { browser: { type: 'string' }, only: { type: 'string', default: 'regression,ci,memory,dev,recordings,compare' }, runs: { type: 'string', default: '3' }, json: { type: 'string' }, names: { type: 'string', default: 'chromium,ours' } } })
+const { values: opt } = parseArgs({ options: { browser: { type: 'string' }, only: { type: 'string', default: 'regression,plain,ci,memory,dev,recordings,compare' }, runs: { type: 'string', default: '3' }, json: { type: 'string' }, names: { type: 'string', default: 'chromium,ours' } } })
 const RUNS = Number(opt.runs), WORK = fs.mkdtempSync(path.join(os.tmpdir(), 'loop-'))
 // Our browser keeps its data here instead of in the home folder of whoever runs this.
 process.env.NOSFERATAB_HOME = fs.mkdtempSync(path.join(WORK, 'home-'))
@@ -152,6 +152,17 @@ try {
       return middle(rows)
     })
     table('Regression run, 1 worker, videos of everything', results.regression)
+  }
+  if (only.has('plain')) {
+    results.plain = await each(async (name) => {
+      const env = { VIDEO: 'off', TRACE: 'off' }, rows = []
+      for (let i = 0; i < RUNS; i++) {
+        const r = await suite(name, after, { watch: 50, args: ['--ignore-snapshots'], env })
+        rows.push({ passed: r.passed, failed: r.failed.length, 'whole run, ms': r.ms, 'CPU of the browser, ms': r.eye.cpuMs.browser })
+      }
+      return middle(rows)
+    })
+    table('The full suite, 1 worker, no videos or traces', results.plain)
   }
   if (only.has('ci')) {
     results.ci = await each(async (name) => {
