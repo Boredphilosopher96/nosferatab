@@ -3784,7 +3784,7 @@ static void lend_place(nt_v8_rt *rt, int i, Local<Value> url, Local<Value> name,
   Place &p = rt->places[i];
   p.url = !url.IsEmpty() && url->IsString() ? utf8(rt->iso, url.As<v8::String>()) : "";
   p.function = !name.IsEmpty() && name->IsString() ? utf8(rt->iso, name.As<v8::String>()) : "";
-  *o = {{p.url.data(), p.url.size()}, {p.function.data(), p.function.size()}, line > 0 ? uint32_t(line) : 0, column > 0 ? uint32_t(column) : 0};
+  *o = {{p.url.data(), p.url.size()}, {p.function.data(), p.function.size()}, line > 0 ? uint32_t(line) : 0, column > 0 ? uint32_t(column) : 0, -1, 0};
 }
 int32_t nt_v8_caller(nt_v8_rt *rt, nt_v8_text *member, nt_v8_site *at, nt_v8_site *from) {
   *member = {}; *at = {}; *from = {};
@@ -3816,6 +3816,7 @@ int32_t nt_v8_site_of(nt_v8_rt *rt, nt_v8_val function, nt_v8_site *o) {
     int line = f->GetScriptLineNumber();
     if (line < 0) return 0;
     lend_place(rt, 0, f->GetScriptOrigin().ResourceName(), f->GetName(), line + 1, f->GetScriptColumnNumber() + 1, o);
+    o->position = f->GetScriptStartPosition();
     return 1;
   }
   return 0;
@@ -4805,7 +4806,7 @@ int32_t nt_v8_code_tried(nt_v8_rt *rt, uint32_t world, nt_v8_site *o) {
   Tried t = std::move(w->barred.front());
   w->barred.erase(w->barred.begin());
   Place &p = rt->places[0] = {std::move(t.url), ""};
-  *o = {{p.url.data(), p.url.size()}, {}, uint32_t(t.line), uint32_t(t.column)};
+  *o = {{p.url.data(), p.url.size()}, {}, uint32_t(t.line), uint32_t(t.column), -1, 0};
   return 1;
 }
 nt_v8_val nt_v8_from_number(nt_v8_rt *rt, double d) { Enter e(rt); return make(rt, v8::Number::New(rt->iso, d)); }

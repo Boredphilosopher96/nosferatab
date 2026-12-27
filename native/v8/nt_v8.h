@@ -108,7 +108,7 @@ typedef struct {
   uint32_t script, pad; /* V8's number of the script, or 0 */
 } nt_v8_failure;
 /* A place in a script. `line` and `column` count from 1, and are 0 when unknown. */
-typedef struct { nt_v8_text url, function; uint32_t line, column; } nt_v8_site;
+typedef struct { nt_v8_text url, function; uint32_t line, column; int32_t position; uint32_t pad; } nt_v8_site; /* `position` is -1 when not asked */
 /* `kind` is the order of nt.script.UncaughtKind. For a script that was stopped, `world` is the limit in
  * ms, and `stack` is the name of its function. */
 typedef struct { uint32_t kind, world; nt_v8_val promise; nt_v8_failure failure; } nt_v8_uncaught;

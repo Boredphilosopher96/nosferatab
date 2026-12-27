@@ -77,6 +77,22 @@ pub struct Trace {
     priv longest_ms: f64
     /// Style and layout inside the current run of script.
     priv inner_ms: f64
+    /// The part of it that went into style.
+    priv inner_style: f64
+    /// What calls the next script, what called the one that runs, and what called the one inside of it, see [[Invoker]].
+    pub by: Invoker
+    priv outer: Invoker
+    priv nested: Invoker
+    /// Runs inside of one of ours: when the last began, and how long they took together.
+    priv nested_at: u64
+    priv nested_ms: f64
+    /// The run that has just ended.
+    ended: Invoker
+    ended_from: u64
+    /// Its row still needs the name of a listener.
+    pub is_unnamed: bool
+    posted: Option<Site>
+    pub frame: FrameTrace
 }
 
 pub fn Trace.new() -> Trace {
@@ -84,6 +100,7 @@ pub fn Trace.new() -> Trace {
         forced: [], long: [], more_long: 0, forced_count: 0, forced_ms: 0.0, script_ms: 0.0, since: .None, began: 0, collect_ms: 0.0, collect_count: 0, longest_collect_ms: 0.0, change: .None, skip: 0, skipped: 0, skipped_style: 0.0, skipped_layout: 0.0, random: 0x9e37_79b9
         kind: "", entered: 0
         task_script: 0.0, longest: .None, longest_ms: 0.0, inner_ms: 0.0
+        inner_style: 0.0, by: .None, outer: .None, nested: .None, nested_at: 0, nested_ms: 0.0, ended: .None, ended_from: 0, is_unnamed: false, posted: .None, frame: FrameTrace.new()
     }
 }
 
@@ -142,6 +159,7 @@ priv fn blame(h: Host, impact: Impact, from: u64, name: view str) needs { Js } {
 /// Answers whether this one is to be traced.
 fn Trace.count_forced(mut t: Trace, style_ms: f64, layout_ms: f64) -> bool {
     t.inner_ms += style_ms + layout_ms
+    t.inner_style += style_ms
     t.forced_ms += style_ms + layout_ms
     t.forced_count += 1
     t.skipped += 1
@@ -193,6 +211,27 @@ pub fn Trace.add(mut t: Trace, move o: Trace) {
 pub fn Trace.enter(mut t: Trace) {
     t.entered = std.perf.now_ns()
     t.inner_ms = 0.0
+    t.inner_style = 0.0
+    t.outer = std.mem.replace(mut t.by, .None)
+    t.nested_ms = 0.0
+}
+
+/// Whether what runs now is ours, so that the scripts it calls count by themselves.
+pub fn Trace.is_ours(t: Trace) -> bool { t.outer is .Inside | .Answer { .. } }
+
+pub fn Trace.enter_nested(mut t: Trace) {
+    t.nested_at = std.perf.now_ns()
+    t.nested = std.mem.replace(mut t.by, .None)
+}
+
+pub fn Trace.leave_nested(mut t: Trace) -> Option<f64> {
+    let took = std.perf.now_ns() - t.nested_at
+    if took < NAMED_RUN_NS || t.nested == .None { return .None }
+    let ms = took.to_f64() / 1_000_000.0
+    t.nested_ms += ms
+    t.ended = t.nested
+    t.ended_from = t.nested_at
+    .Some(ms)
 }
 
 /// Its end, with the microtasks after it. Answers how long it took when that is worth a name.
@@ -202,14 +241,20 @@ pub fn Trace.leave(mut t: Trace) -> Option<f64> {
     let own = (ms - t.inner_ms).max(0.0)
     t.script_ms += own
     t.task_script += own
-    if took >= NAMED_RUN_NS && ms > t.longest_ms { .Some(ms) } else { .None }
+    t.ended = if (ms - t.nested_ms) * 1_000_000.0 >= NAMED_RUN_NS.to_f64() { t.outer } else { .None }
+    t.ended_from = t.entered
+    t.outer = .None
+    if took >= NAMED_RUN_NS && (ms > t.longest_ms || t.ended != .None) { .Some(ms) } else { .None }
 }
 
 /// Says where the run of script that just ended began.
 fn name_run(h: Host, ms: f64, move site: Option<Site>) {
     let _ = h.realm() { mut r =>
-        r.trace.longest = std.mem.take(mut site)
-        r.trace.longest_ms = ms
+        if ms > r.trace.longest_ms {
+            r.trace.longest = site.clone()
+            r.trace.longest_ms = ms
+        }
+        r.trace.keep_run(std.mem.take(mut site))
     }
 }
 
@@ -244,6 +289,7 @@ pub fn end_task(h: Host, task: Task, kind: view str) needs { Js } {
         let known = h.realm({ mut r => r.trace.kind.clone() }) ?? ""
         h.end_piece(.Task { kind: if known.is_empty() { kind.to_owned() } else { known } }, task.since)
     }
+    follow_frame(h, task, ms)
     if ms < LONG_TASK_MS { return }
     note_long_task(h, ms)
     let .Some(now) = h.page.with({ mut p => p.times }) else { return }
