@@ -16,20 +16,40 @@ impl nt.paint.Sink<nt.capture.PngPart> for ToPng {
     fn cell(_s: ToPng, _index: u32, _x: u32, pixels: [u8], width: u32, mut out: [nt.capture.PngPart]) { out[0].fill(pixels, width) }
 }
 
+/// The last picture of a tab, compressed in parts, each with a hash of all that can show in it. The next picture draws
+/// and compresses only the parts whose hash is another. Tests take pictures of pages that have hardly changed, or
+/// not at all when they wait for two that are the same.
+///
+/// There is nothing to clear when a page changes: a part counts again only for the same operations, size, place and scale.
+/// See [[nt.paint.Drawn.compare_parts]]. It takes about as much memory as the file, and goes when the browser rests.
+pub struct LastPicture { drawn: nt.paint.Drawn, parts: Vec<nt.capture.PngPart> }
+
+pub fn LastPicture.none() -> LastPicture { LastPicture { drawn: nt.paint.Drawn.nothing(), parts: [] } }
+
+/// Larger files are not kept, in bytes.
+priv const MOST_KEPT: u64 = 4 << 20
+
 /// The PNG file of the part of the page inside `area`, in device px times `scale`. Each strip is
 /// compressed as soon as it is drawn, so the whole picture is never in memory. `note` goes into the file
 /// and may be empty.
-pub fn shoot_png(mut p: nt.page.Page, area: nt.base.PxRect, scale: f64, note: [u8]) -> Vec<u8> needs { std.tasks.Tasks, nt.paint.Raster } fails { nt.proto.Failure } {
+pub fn shoot_png(mut p: nt.page.Page, mut last: LastPicture, area: nt.base.PxRect, scale: f64, note: [u8]) -> Vec<u8> needs { std.tasks.Tasks, nt.paint.Raster } fails { nt.proto.Failure } {
     check_size(area)?
     let (width, height) = (area.w.to_u32(), area.h.to_u32())
     let tile = nt.paint.Tile { x: area.x, y: area.y, w: area.w, h: area.h, scale: (p.options.viewport.dpr.to_f64() * scale).to_f32() }
-    let count = nt.paint.parts_of(p.display, tile)
-    let parts: Vec<nt.capture.PngPart> = []
-    while parts.len() < count { parts.push(nt.capture.PngPart.new()) }
+    p.display.settle()
     p.send_images()
-    check_drawing(nt.paint.raster_parts(p.display, tile, mut parts, ToPng {}, p.options.draw_limit_ms), p)?
+    // Until this one is done there is none.
+    let now = std.mem.replace(mut last, LastPicture.none())
+    if now.drawn.compare_parts(p.display, tile) {
+        let count = now.drawn.changed.len()
+        now.parts.truncate(count)
+        while now.parts.len() < count { now.parts.push(nt.capture.PngPart.new()) }
+        for k in 0..count { if now.drawn.changed[k] { now.parts[k] = nt.capture.PngPart.new() } }
+        check_drawing(nt.paint.raster_parts(p.display, tile, now.drawn.changed, mut now.parts, ToPng {}, p.options.draw_limit_ms), p)?
+    }
     let out: Vec<u8> = []
-    if !nt.capture.join_png(parts, width, height, note, mut out) { return png_of(shoot(mut p, area, scale)?, note)? }
+    if !nt.capture.join_png(now.parts, width, height, note, mut out) { return png_of(shoot(mut p, area, scale)?, note)? }
+    if out.len() <= MOST_KEPT { last = move now }
     out
 }
 
@@ -167,7 +187,7 @@ priv fn screenshot(mut b: Browser, i: u64, path: str, full_page: bool, target: O
 {
     let h = b.tabs[i].host
     let own = match target { .Some(t) => document_with(h, t)?, .None => h }
-    let d = if own != h && target is .Some(t) { draw_in_frame(h, own, t, max_pixels)? } else { found(h.page.with({ mut p => try draw(mut p, full_page, target, !path.is_empty(), max_pixels) }))? }
+    let d = if own != h && target is .Some(t) { draw_in_frame(h, own, mut b.tabs[i].last, t, max_pixels)? } else { found(h.page.with({ mut p => try draw(mut p, mut b.tabs[i].last, full_page, target, !path.is_empty(), max_pixels) }))? }
     let (width, height) = (d.width.to_u32(), d.height.to_u32())
     let full = ""
     if path.is_empty() { blob = std.mem.take(mut d.file) } else {
@@ -178,7 +198,7 @@ priv fn screenshot(mut b: Browser, i: u64, path: str, full_page: bool, target: O
 }
 
 /// `keep` is for a picture that may become a baseline.
-priv fn draw(mut p: nt.page.Page, full_page: bool, target: Option<nt.proto.Target>, keep: bool, max_pixels: u32) -> Drawn
+priv fn draw(mut p: nt.page.Page, mut last: LastPicture, full_page: bool, target: Option<nt.proto.Target>, keep: bool, max_pixels: u32) -> Drawn
     needs { std.sys.Fs, std.sys.Clock, nt.net.Fetcher, std.tasks.Tasks, nt.text.Shaper, nt.paint.Raster } fails { nt.proto.Failure }
 {
     p.load_fonts()
@@ -195,13 +215,13 @@ priv fn draw(mut p: nt.page.Page, full_page: bool, target: Option<nt.proto.Targe
         shows = .Some(nt.proto.Box { x: area.x.to_f64() / d - v.x, y: area.y.to_f64() / d - v.y, w: area.w.to_f64() / d, h: area.h.to_f64() / d })
     }
     let note: Vec<u8> = if keep && target.is_none() { record_of(mut p) } else { [] }
-    let d = draw_area(mut p, area, note, max_pixels)?
+    let d = draw_area(mut p, mut last, area, note, max_pixels)?
     d.area = shows
     d
 }
 
 /// Of a page that is up to date.
-priv fn draw_area(mut p: nt.page.Page, move area: nt.base.PxRect, note: Vec<u8>, max_pixels: u32) -> Drawn
+priv fn draw_area(mut p: nt.page.Page, mut last: LastPicture, move area: nt.base.PxRect, note: Vec<u8>, max_pixels: u32) -> Drawn
     needs { std.sys.Fs, std.sys.Clock, nt.net.Fetcher, std.tasks.Tasks, nt.text.Shaper, nt.paint.Raster } fails { nt.proto.Failure }
 {
     let scale = 1.0
@@ -210,7 +230,7 @@ priv fn draw_area(mut p: nt.page.Page, move area: nt.base.PxRect, note: Vec<u8>,
         scale = std.num.min(std.num.max((max_pixels.to_f64() / all).sqrt(), 0.5 / p.options.viewport.dpr.to_f64()), 1.0)
         area = nt.base.PxRect { x: px(area.x.to_f64() * scale), y: px(area.y.to_f64() * scale), w: px(area.w.to_f64() * scale), h: px(area.h.to_f64() * scale) }
     }
-    Drawn { file: shoot_png(mut p, area, scale, note)?, width: area.w, height: area.h, scale, area: .None, gaps: gaps(p) }
+    Drawn { file: shoot_png(mut p, mut last, area, scale, note)?, width: area.w, height: area.h, scale, area: .None, gaps: gaps(p) }
 }
 
 /// `clip` is in CSS px of the document, and the viewport when there is none.
@@ -218,12 +238,13 @@ priv fn capture(mut b: Browser, i: u64, clip: Option<nt.proto.Box>, scale: f64, 
     needs { std.sys.Fs, nt.net.Fetcher, std.sys.Clock, std.tasks.Tasks, nt.text.Shaper, nt.paint.Raster } fails { nt.proto.Failure }
 {
     if !(scale > 0.0 && scale <= 8.0) { fail failure("bad_argument", "scale must be above 0 and at most 8, not $scale", "") }
-    let d = found(b.tabs[i].host.page.with({ mut p => try draw_clip(mut p, clip, scale, format, quality) }))?
+    let h = b.tabs[i].host.page
+    let d = found(h.with({ mut p => try draw_clip(mut p, mut b.tabs[i].last, clip, scale, format, quality) }))?
     blob = std.mem.take(mut d.file)
     .Image { path: "", width: d.width.to_u32(), height: d.height.to_u32(), scale: d.scale, area: .None, gaps: d.gaps }
 }
 
-priv fn draw_clip(mut p: nt.page.Page, clip: Option<nt.proto.Box>, scale: f64, format: nt.proto.PictureFormat, quality: u32) -> Drawn
+priv fn draw_clip(mut p: nt.page.Page, mut last: LastPicture, clip: Option<nt.proto.Box>, scale: f64, format: nt.proto.PictureFormat, quality: u32) -> Drawn
     needs { std.sys.Fs, nt.net.Fetcher, std.sys.Clock, std.tasks.Tasks, nt.text.Shaper, nt.paint.Raster } fails { nt.proto.Failure }
 {
     p.load_fonts()
@@ -241,7 +262,7 @@ priv fn draw_clip(mut p: nt.page.Page, clip: Option<nt.proto.Box>, scale: f64, f
         }
     }
     if area.w <= 0 || area.h <= 0 { fail failure("bad_argument", "the area to draw is empty", "") }
-    let file = match format { .Jpeg => shoot_jpeg(mut p, area, by, quality)?, .Webp => shoot_webp(mut p, area, by, quality)?, .Png => shoot_png(mut p, area, by, [])? }
+    let file = match format { .Jpeg => shoot_jpeg(mut p, area, by, quality)?, .Webp => shoot_webp(mut p, area, by, quality)?, .Png => shoot_png(mut p, mut last, area, by, [])? }
     Drawn { file: move file, width: area.w, height: area.h, scale: 1.0, area: .None, gaps: gaps(p) }
 }
 

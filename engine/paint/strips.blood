@@ -52,6 +52,8 @@ priv struct State {
     clip: Bounds
     /// Inside a filter everything counts as touching all that the filter can.
     fixed: bool
+    /// Inside a sheet or plane, where other sheets are groups.
+    apart: bool
     /// This state began with a layer, and ending it draws on `clip`.
     layer: Option<Bounds>
 }
@@ -93,6 +95,23 @@ pub fn Drawn.compare(mut d: Drawn, list: List, area: Tile, rows: u32, across: u3
     any
 }
 
+/// The same for the parts of [[raster_parts]], which draws with Chromium's tiles, and with one hash for each. Settle the list
+/// before, see [[List.settle]].
+pub fn Drawn.compare_parts(mut d: Drawn, list: List, area: Tile) -> bool needs { Raster } {
+    std.mem.swap(mut d.then, mut d.now)
+    d.hasher.hash_parts(list, area, mut d.now)
+    d.across = UNDIVIDED
+    d.cells.clear()
+    d.changed.clear()
+    let any = false
+    for k in 0..d.now.len() {
+        let differs = d.then.len() != d.now.len() || d.then[k] != d.now[k]
+        d.changed.push(differs)
+        any = any || differs
+    }
+    any
+}
+
 /// How many parts of `size` px cover `all` px.
 priv fn parts(all: i32, size: u32) -> u64 { if all <= 0 { 0 } else { ((all.to_u32() - 1) / size + 1).to_u64() } }
 
@@ -122,6 +141,12 @@ priv struct Cells { x0: u32, y0: u32, x1: u32, y1: u32 }
 priv const NO_CELLS: Cells = Cells { x0: 0, y0: 0, x1: 0, y1: 0 }
 
 priv fn Cells.has(c: Cells, column: u32, strip: u32) -> bool { column >= c.x0 && column < c.x1 && strip >= c.y0 && strip < c.y1 }
+
+priv fn Cells.joined(c: Cells, d: Cells) -> Cells {
+    if c.y0 >= c.y1 { return d }
+    if d.y0 >= d.y1 { return c }
+    Cells { x0: std.num.min(c.x0, d.x0), y0: std.num.min(c.y0, d.y0), x1: std.num.max(c.x1, d.x1), y1: std.num.max(c.y1, d.y1) }
+}
 
 /// Copies the operations that count for one cell to `out`. Groups in which nothing is left go too.
 priv fn Hasher.pick(h: Hasher, bytes: [u8], column: u32, strip: u32, mut out: Vec<u8>) {
@@ -156,13 +181,12 @@ priv fn Hasher.pick(h: Hasher, bytes: [u8], column: u32, strip: u32, mut out: Ve
 
 /// Hashes `area` of the drawing in cells of `across` by `rows` px, from its top left corner. `out` gets
 /// one per cell, from left to right and then down.
-@overflow(wrap)
 pub fn Hasher.hash(mut h: Hasher, list: List, area: Tile, rows: u32, across: u32, mut out: Vec<u64>) needs { Raster } {
     out.clear()
     h.whole.clear()
     h.steps.clear()
     if area.w <= 0 || area.h <= 0 || rows == 0 || across == 0 { return }
-    let grid = Net { area, rows, across, columns: parts(area.w, across), strips: parts(area.h, rows) }
+    let grid = Net { area, rows, across, columns: parts(area.w, across), strips: parts(area.h, rows), tiles: .None }
     // A cell of another place or scale is another picture.
     let seed = std.hash.mix64(area.scale.to_bits().to_u64() << 32 ^ area.x.to_u32().to_u64()) ^ std.hash.mix64(area.w.to_u32().to_u64() << 32 | rows.to_u64())
     let high = rows.to_i64()
@@ -173,21 +197,59 @@ pub fn Hasher.hash(mut h: Hasher, list: List, area: Tile, rows: u32, across: u32
         for i in 0..grid.columns { out.push(mix(strip, i)) }
         h.whole.push(false)
     }
+    h.read(list, grid, mut out)
+}
+
+/// Hashes the parts of [[raster_parts]]. Here a part also depends on things that other parts show:
+///
+/// - What draws after the first sheet draws without the page's tiles.
+/// - What a layer holds decides how it blends, even in parts that show little of it.
+/// - Filters look around, and a picture with very many of them is drawn in another way. Such a page has one hash.
+///
+/// Where a sheet's tiles start depends on all that is in it, but [[List.settle]] has noted that in the sheet.
+@overflow(wrap)
+priv fn Hasher.hash_parts(mut h: Hasher, list: List, area: Tile, mut out: Vec<u64>) needs { Raster } {
+    out.clear()
+    h.whole.clear()
+    h.steps.clear()
+    let count = parts_of(list, area)
+    if count == 0 { return }
+    let tiles = TileRows.of(list, area)
+    let g = tiles.grid
+    let seed: u64 = area.scale.to_bits().to_u64()
+    for v in [area.x.to_u32(), area.y.to_u32(), area.w.to_u32(), area.h.to_u32(), g.across, g.down, g.w, g.h] { seed = mix(seed, v.to_u64()) }
+    for k in 0..count {
+        out.push(mix(seed, k))
+        h.whole.push(false)
+    }
+    h.read(list, Net { area, rows: PART_ROWS, across: UNDIVIDED, columns: 1, strips: count, tiles: .Some(tiles) }, mut out)
+}
+
+/// Adds what the list draws to the hashes of the cells.
+@overflow(wrap)
+priv fn Hasher.read(mut h: Hasher, list: List, grid: Net, mut out: Vec<u64>) needs { Raster } {
+    let area = grid.area
     let (left, top) = (area.x.to_f32(), area.y.to_f32())
     let all = Bounds { x0: left, y0: top - MOST_ROWS, x1: left + area.w.to_f32(), y1: top + area.h.to_f32() + MOST_ROWS }
     // Hashes of what lies above and below the area.
     let beyond: [u64; 2] = [0, 0]
-    let s = State { hash: 0, a: area.scale, b: 0.0, c: 0.0, d: area.scale, e: 0.0, f: 0.0, flat: false, clip: all, fixed: false, layer: .None }
+    let s = State { hash: 0, a: area.scale, b: 0.0, c: 0.0, d: area.scale, e: 0.0, f: 0.0, flat: false, clip: all, fixed: false, apart: false, layer: .None }
     let font = Reach { font: 0, by: GLYPH_REACH }
     h.stack.clear()
     let bytes = list.view_of()
+    let is_tiled = grid.tiles.is_some()
+    // 1 once sheets have begun.
+    let stage: u64 = 0
+    // The outermost open layer: where it starts, the groups around it, and the cells that it touched.
+    let layer: Option<(u64, u64)> = .None
+    let held = NO_CELLS
     let at: u64 = 0
     while at + 4 <= bytes.len() {
         let head = word(bytes, at)
         let end = at + 4 + (head >> 8).to_u64() * 4
         if end > bytes.len() { break }
-        let code = std.hash.xxh64(bytes[at..end], 0)
         let op = head & 255
+        let code = if is_drawing(op) { 0u64 } else { std.hash.xxh64(bytes[at..end], stage) }
         let w = Args { bytes, from: at + 4, count: (end - at - 4) / 4 }
         let step = Placed { kind: .State, from: at, end, cells: NO_CELLS }
         at = end
@@ -203,6 +265,11 @@ pub fn Hasher.hash(mut h: Hasher, list: List, area: Tile, rows: u32, across: u32
                 if h.stack.len() > 0 {
                     s = h.stack[h.stack.len() - 1]
                     h.stack.truncate(h.stack.len() - 1)
+                }
+                if layer is .Some((from, depth)) && depth == h.stack.len() {
+                    let all = std.hash.xxh64(bytes[from..end], stage)
+                    for k in held.y0..held.y1 { out[k.to_u64()] = mix(out[k.to_u64()], all) }
+                    layer = .None
                 }
             }
             OP_TRANSFORM => {
@@ -225,6 +292,7 @@ pub fn Hasher.hash(mut h: Hasher, list: List, area: Tile, rows: u32, across: u32
                 h.stack.push(s)
                 s.hash = mix(s.hash, code)
                 s.flat = true
+                s.apart = true
                 s.layer = .None
             }
             OP_CLIP_RECT | OP_CLIP_RRECT => {
@@ -235,11 +303,23 @@ pub fn Hasher.hash(mut h: Hasher, list: List, area: Tile, rows: u32, across: u32
             OP_SHEET => {
                 // Cells have no tiles, so it is a group like others here.
                 step.kind = .Open
+                if is_tiled { stage = 1 }
                 h.stack.push(s)
+                // It lies on the page whatever moves around it.
+                if is_tiled && !s.apart { s = State { a: area.scale, b: 0.0, c: 0.0, d: area.scale, e: 0.0, f: 0.0, flat: false, apart: true, ..s } }
                 s.hash = mix(s.hash, code)
                 s.layer = .None
             }
+            OP_FILTER_LAYER | OP_BACKDROP | OP_BACKDROP_LAYER if is_tiled => {
+                let all = std.hash.xxh64(bytes, 0)
+                for k in 0..out.len() { out[k] = mix(mix(out[0], all), k) }
+                return
+            }
             OP_LAYER | OP_FILTER_LAYER => {
+                if is_tiled && layer.is_none() {
+                    layer = .Some((step.from, h.stack.len()))
+                    held = NO_CELLS
+                }
                 let bounds = w.rect(2)
                 if op == OP_FILTER_LAYER { bounds = bounds.grown(filter_reach(w, 6), 0.0, 0.0) }
                 // These two change what is there also where the layer is empty.
@@ -281,16 +361,29 @@ pub fn Hasher.hash(mut h: Hasher, list: List, area: Tile, rows: u32, across: u32
                 }
                 if letters is .Some(f) && f != font.font { font = Reach { font: f, by: Raster.glyph_reach(nt.base.FontId { raw: f }) } }
                 step.kind = .Draw
-                step.cells = grid.touch(mut out, mut beyond, s.reach(drawn(op, w, font.by), blur_of(op, w)), mix(s.hash, code))
+                let r = s.reach(drawn(op, w, font.by), blur_of(op, w))
+                // Most of a long page lies elsewhere.
+                if is_tiled {
+                    let c = grid.place(r)
+                    if c.y0 == c.y1 { continue }
+                }
+                step.cells = grid.touch(mut out, mut beyond, r, mix(s.hash, std.hash.xxh64(bytes[step.from..end], stage)))
             }
         }
-        if step.kind != .Draw || step.cells.x0 < step.cells.x1 { h.steps.push(step) }
+        if is_tiled {
+            if layer.is_some() { held = held.joined(step.cells) }
+        } else if step.kind != .Draw || step.cells.x0 < step.cells.x1 { h.steps.push(step) }
     }
     for k in 0..grid.strips {
         if !h.whole[k] { continue }
         let one = mix(gathered(out, k * grid.columns..(k + 1) * grid.columns), 1)
         for i in 0..grid.columns { out[k * grid.columns + i] = one }
     }
+}
+
+/// Whether an operation only draws something, so that it says nothing about others.
+priv fn is_drawing(op: u32) -> bool {
+    !(op is OP_SAVE | OP_RESTORE | OP_TRANSFORM | OP_TRANSFORM_3D | OP_PLANE | OP_CLIP_RECT | OP_CLIP_RRECT | OP_CLIP_PATH | OP_CLIP_INK | OP_SHEET | OP_LAYER | OP_FILTER_LAYER | OP_BACKDROP | OP_BACKDROP_LAYER)
 }
 
 /// How far glyphs of the last font reach.
@@ -308,7 +401,15 @@ priv fn gathered(out: Vec<u64>, cells: std.Range) -> u64 {
 }
 
 @derive(Copy)
-priv struct Net { area: Tile, rows: u32, across: u32, columns: u64, strips: u64 }
+priv struct Net {
+    area: Tile
+    rows: u32
+    across: u32
+    columns: u64
+    strips: u64
+    /// Then the strips are the parts of these rows.
+    tiles: Option<TileRows>
+}
 
 /// Adds `code` to the hashes of the cells that `r` lies in, and of what is above and below the area.
 priv fn Net.touch(g: Net, mut out: Vec<u64>, mut beyond: [u64; 2], r: Bounds, code: u64) -> Cells {
@@ -327,7 +428,8 @@ priv fn Net.touch(g: Net, mut out: Vec<u64>, mut beyond: [u64; 2], r: Bounds, co
 /// The cells that `r` lies in.
 priv fn Net.place(g: Net, r: Bounds) -> Cells {
     let (x0, x1) = touched(r.x0 - g.area.x.to_f32(), r.x1 - g.area.x.to_f32(), g.across, g.columns)
-    let (y0, y1) = touched(r.y0 - g.area.y.to_f32(), r.y1 - g.area.y.to_f32(), g.rows, g.strips)
+    let (from, to) = (r.y0 - g.area.y.to_f32(), r.y1 - g.area.y.to_f32())
+    let (y0, y1) = match g.tiles { .None => touched(from, to, g.rows, g.strips), .Some(t) => t.touched(from, to) }
     if x0 < x1 && y0 < y1 { Cells { x0, y0, x1, y1 } } else { NO_CELLS }
 }
 
@@ -341,6 +443,14 @@ priv fn touched(from: f32, to: f32, size: u32, count: u64) -> (u32, u32) {
     let first = std.num.max((from - 1.0).floor().to_i64(), 0) / size.to_i64()
     let last = std.num.min((to + 1.0).ceil().to_i64() / size.to_i64(), count.to_i64() - 1)
     if first > last { (0, 0) } else { (first.to_u32(), last.to_u32() + 1) }
+}
+
+/// The same for the parts of rows of tiles.
+priv fn TileRows.touched(r: TileRows, from: f32, to: f32) -> (u32, u32) {
+    if !is_seen(from, to) { return (0, 0) }
+    let first = std.num.max((from - 1.0).floor().to_i64(), 0)
+    let last = std.num.min((to + 1.0).ceil().to_i64(), r.grid.shown.h.to_i64() - 1)
+    if first > last { (0, 0) } else { (r.part_at(first), r.part_at(last) + 1) }
 }
 
 /// Where `b` lands, within the clip, when it is blurred by `sigma`.

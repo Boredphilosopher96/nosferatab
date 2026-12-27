@@ -372,7 +372,7 @@ enum Op : uint32_t {
   kImageTiles = 40, kSheet, kPlane, kBackdropLayer, kOps
 };
 // Words of each operation. The ones that end in a path or in glyphs have at least this many.
-constexpr uint32_t kWords[kOps] = {0, 0, 0, 6, 5, 13, 5, 13, 25, 5, 10, 6, 9, 17, 1, 2, 5, 6, 14, 5, 5, 6, 28, 9, 6, 11, 17, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 24, 8, 14, 17};
+constexpr uint32_t kWords[kOps] = {0, 0, 0, 6, 5, 13, 5, 13, 25, 5, 10, 6, 9, 17, 1, 2, 5, 6, 14, 5, 5, 6, 28, 9, 6, 11, 17, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 24, 9, 14, 17};
 bool opens(uint32_t op) { return op == kSave || op == kLayer || op == kFilterLayer || op == kPlane || op == kSheet || op == kBackdropLayer; }
 bool looks_below(uint32_t op) { return op == kBackdrop || op == kBackdropLayer; }
 enum Filter : uint32_t { kMatrix, kBlur, kDropShadow, kShadowOnly, kLightness, kGraph, kFilters };
@@ -1886,7 +1886,7 @@ void draw_plane_at(SkCanvas &canvas, const uint8_t *p, size_t n, const uint8_t *
 }
 
 
-bool draw_sheet(SkCanvas &canvas, const uint8_t *list, size_t words, SkRect bounds, SkRect drawn, int64_t x, int64_t y, float scale, SkIRect area);
+bool draw_sheet(SkCanvas &canvas, const uint8_t *sheet, const uint8_t *list, size_t words, int64_t x, int64_t y, float scale, SkIRect area);
 
 // A canvas as large as the frame, of which only the part in `out` has memory: for clips, which Skia rounds
 // differently when the edge of the canvas cuts them. Whatever draws here has to clip to that part last.
@@ -1940,6 +1940,7 @@ bool draw_part(const uint8_t *list, size_t words, const SkPixmap &out, int64_t x
   canvas->translate(SkScalar(-x), SkScalar(-y));
   canvas->concat(to);
   SkIRect area = SkIRect::MakeXYWH(int32_t(x), int32_t(y), out.width(), out.height());
+  SkIRect wanted = seen ? seen->makeOffset(area.topLeft()) : area;
   std::optional<Framed> framed;
   if (composes) {
     framed.emplace(out, area, props);
@@ -2003,7 +2004,7 @@ bool draw_part(const uint8_t *list, size_t words, const SkPixmap &out, int64_t x
       end = std::min(end, words);
       SkCanvas *whole = framed->get();
       SkIPoint corner = whole ? drawing_frame.topLeft() : area.topLeft();
-      if (!draw_sheet(whole ? *whole : *canvas, list + after(i) * 4, end - after(i), rect_at(p, 0), rect_at(p, 4), corner.x(), corner.y(), to.getScaleX(), area)) return leave(false);
+      if (!draw_sheet(whole ? *whole : *canvas, p, list + after(i) * 4, end - after(i), corner.x(), corner.y(), to.getScaleX(), wanted)) return leave(false);
       i = end;
       if (i == words) break;
       continue;
@@ -2167,8 +2168,6 @@ SkRect with_letters(const uint8_t *list, size_t words, SkRect bounds) {
   return all == bounds ? bounds : SkRect::Make(all.roundOut());
 }
 
-// Puts a sheet on a canvas that has the page's px `x`, `y` in its corner, within `area` of the page. Its tiles start
-// at its own corner and are clear at first. Their size is that of `raster_tile` in engine/paint/page.blood.
 // Whether all that a sheet shows is one canvas. The compositor draws those without tiles.
 bool is_only_canvas(const uint8_t *list, size_t words) {
   size_t shown = 0;
@@ -2181,8 +2180,25 @@ bool is_only_canvas(const uint8_t *list, size_t words) {
   return shown == 1;
 }
 
-bool draw_sheet(SkCanvas &canvas, const uint8_t *list, size_t words, SkRect bounds, SkRect drawn, int64_t x, int64_t y, float scale, SkIRect area) {
-  if (is_only_canvas(list, words)) {
+// What the last word of a sheet says once `nt_sk_settle` has seen its contents.
+constexpr uint32_t kSettled = 1, kOnlyCanvas = 2;
+struct Sheet {
+  SkRect bounds, drawn;
+  bool only_canvas;
+  Sheet(const uint8_t *p, const uint8_t *list, size_t words) : bounds(rect_at(p, 0)), drawn(rect_at(p, 4)), only_canvas(word(p, 8) & kOnlyCanvas) {
+    if (word(p, 8) & kSettled) return;
+    only_canvas = is_only_canvas(list, words);
+    if (only_canvas) return;
+    SkRect all = with_letters(list, words, bounds);
+    if (all != bounds) bounds = all, drawn.join(all);
+  }
+};
+
+// Puts a sheet on a canvas that has the page's px `x`, `y` in its corner, within `area` of the page. Its tiles start
+// at its own corner and are clear at first. Their size is that of `raster_tile` in engine/paint/page.blood.
+bool draw_sheet(SkCanvas &canvas, const uint8_t *sheet, const uint8_t *list, size_t words, int64_t x, int64_t y, float scale, SkIRect area) {
+  auto [bounds, drawn, only_canvas] = Sheet(sheet, list, words);
+  if (only_canvas) {
     SkAutoCanvasRestore restore(&canvas, true);
     SkMatrix m = canvas.getTotalMatrix();
     canvas.resetMatrix();
@@ -2192,8 +2208,6 @@ bool draw_sheet(SkCanvas &canvas, const uint8_t *list, size_t words, SkRect boun
     return true;
   }
   auto px = [](double v) { return int64_t(std::clamp(v, -double(1 << 30), double(1 << 30))); };
-  SkRect all = with_letters(list, words, bounds);
-  if (all != bounds) bounds = all, drawn.join(all);
   int64_t left = px(std::floor(double(bounds.fLeft) * scale)), top = px(std::floor(double(bounds.fTop) * scale));
   int64_t w = px(std::ceil(double(bounds.fRight) * scale)) - left, h = px(std::ceil(double(bounds.fBottom) * scale)) - top;
   SkAutoCanvasRestore restore(&canvas, true);
@@ -2307,7 +2321,7 @@ bool copy_bands(const Drawing &d, const nt_sk_tile &t, uint8_t *pixels, uint32_t
     std::lock_guard l(band.lock);
     if (!std::exchange(band.tried, true) && band.pixels.tryAllocPixels(pixel_info(uint32_t(part.w), uint32_t(part.h)))) {
       band.pixels.eraseColor(SK_ColorTRANSPARENT);
-      band.drawn = draw_rows(d.list, d.words, d.budget->looks, part, {0, 0, 0, 0, a}, static_cast<uint8_t *>(band.pixels.getPixels()), uint32_t(band.pixels.rowBytes()));
+      band.drawn = draw_rows(d.list, d.words, d.budget->looks, part, {0, 0, 0, 0, a, 0, 0}, static_cast<uint8_t *>(band.pixels.getPixels()), uint32_t(band.pixels.rowBytes()));
     }
     if (!band.drawn) return false;
     int32_t h = std::min(t.h - y, part.h - first);
@@ -2327,12 +2341,15 @@ bool draw_rows(const uint8_t *list, size_t words, bool looks, const nt_sk_tile &
   if (tiled) top = std::max<int64_t>(top, 0);
   auto draw_on = [&](const SkPixmap &out) {
     size_t from = 0;
+    SkIRect seen = out.bounds();
     if (tiled) {
+      // Filters look at rows that are not wanted.
+      if (!looks && g.rows && g.from < uint32_t(t.h)) seen = SkIRect::MakeLTRB(0, int32_t(g.from), t.w, int32_t(std::min(int64_t(t.h), int64_t(g.from) + g.rows)));
       from = end_of_tiles(list, words);
-      nt_sk_tile rows = {t.x, int32_t(top), t.w, int32_t(bottom - top), t.scale};
-      if (!draw_tiles(list, from, rows, g, static_cast<uint8_t *>(out.writable_addr()), uint32_t(out.rowBytes()))) return false;
+      nt_sk_tile rows = {t.x, int32_t(top + seen.fTop), t.w, seen.height(), t.scale};
+      if (!draw_tiles(list, from, rows, g, static_cast<uint8_t *>(out.writable_addr(0, seen.fTop)), uint32_t(out.rowBytes()))) return false;
     }
-    return from == words || draw_part(list, words, out, t.x, top, to, nullptr, from);
+    return from == words || draw_part(list, words, out, t.x, top, to, nullptr, from, seen == out.bounds() ? nullptr : &seen);
   };
   // Pixels outside the tile's own size exist only as padding of the rows.
   if (bottom - top == t.h) return draw_on(SkPixmap(pixel_info(uint32_t(t.w), uint32_t(t.h)), pixels, stride));
@@ -2874,6 +2891,25 @@ int32_t nt_sk_drawing_close(uint32_t drawing) {
   drawings().drop(drawing);
   return d && d->budget->late;
 }
+size_t nt_sk_settle(const uint8_t *list, size_t len, nt_sk_sheet *out, size_t most) {
+  size_t words = len / 4, count = 0;
+  bool looks = false;
+  if (len % 4 || !list_is_sound(list, words, looks)) return 0;
+  std::vector<size_t> open;
+  for (size_t at = 0; at < words && count < most; at += 1 + (word(list, at) >> 8)) {
+    uint32_t op = word(list, at) & 0xff;
+    if (opens(op)) open.push_back(at);
+    if (op != kRestore) continue;
+    size_t from = open.back(), first = from + 1 + kWords[kSheet];
+    open.pop_back();
+    if ((word(list, from) & 0xff) != kSheet) continue;
+    Sheet s(list + (from + 1) * 4, list + first * 4, at - first);
+    out[count++] = {uint32_t(from), {s.bounds.x(), s.bounds.y(), s.bounds.width(), s.bounds.height(), s.drawn.x(), s.drawn.y(), s.drawn.width(), s.drawn.height()},
+                    kSettled | (s.only_canvas ? kOnlyCanvas : 0)};
+  }
+  return count;
+}
+
 int32_t nt_sk_replay(const uint8_t *list, size_t len, const nt_sk_tile *t, uint32_t drawing, const nt_sk_grid *g, uint8_t *pixels, size_t pixels_len, uint32_t stride) {
   size_t words = len / 4;
   if (len % 4 || !(t->scale > 0) || !fits(pixels, pixels_len, t->w, t->h, stride)) return 0;
