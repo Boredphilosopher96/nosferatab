@@ -101,7 +101,10 @@ enum { NT_V8_VALUE_NONE, NT_V8_VALUE_BOOL, NT_V8_VALUE_NUMBER, NT_V8_VALUE_TEXT 
 #define NT_V8_AFTER 8u
 /* `getComputedStyle`, whose object the shim makes too unless another pseudo-element is asked for. */
 #define NT_V8_COMPUTED_STYLE 0x501u
+#define NT_V8_STYLE_LENGTH 0x503u
 #define NT_V8_STYLE_GET 0x506u
+// `getPropertyPriority`, which is always empty for a computed style.
+#define NT_V8_STYLE_PRIORITY 0x507u
 /* In an operation that reads sizes or positions of a node: the same short way for it. It is only done, with an answer
  * by nt_v8_ret_number or nt_v8_ret_rect, while the layout is up to date. */
 #define NT_V8_SHORT 0x10000000u

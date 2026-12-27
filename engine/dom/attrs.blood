@@ -41,9 +41,13 @@ fn Element.empty() -> Element {
 struct Values {
     held: Vec<Held>
     words: str
-    /// How much of the two belongs to no element.
+    /// How much of the first belongs to no element.
     priv idle: u64
-    priv idle_words: u64
+    /// How long the texts of all elements are together. Copies of an element share theirs, so it can be more
+    /// than there is.
+    priv used_words: u64
+    /// Whether there may be such copies.
+    priv shares: bool
 }
 
 /// Less waste than this is not worth the move.
@@ -51,7 +55,7 @@ priv const IDLE_MIN: u64 = 4096
 priv const IDLE_WORDS_MIN: u64 = 1 << 16
 
 fn Values.new() -> Values {
-    Values { held: [], words: "", idle: 0, idle_words: 0 }
+    Values { held: [], words: "", idle: 0, used_words: 0, shares: false }
 }
 
 @inline fn Values.of(v: Values, e: Element) -> [Held] { v.held[e.at.to_u64()..e.at.to_u64() + e.count.to_u64()] }
@@ -63,6 +67,7 @@ fn Values.find(v: Values, e: Element, name: nt.base.Atom) -> Option<u64> { v.of(
 priv fn Values.keep(mut v: Values, name: nt.base.Atom, value: view str) -> Held {
     let at = v.words.len().to_u32()
     v.words.push(value)
+    v.used_words += value.len()
     Held { name, at, len: value.len().to_u32() }
 }
 
@@ -87,61 +92,97 @@ fn Values.push(mut v: Values, mut e: Element, name: nt.base.Atom, value: view st
 fn Values.set(mut v: Values, e: Element, i: u64, value: view str) {
     let at = e.at.to_u64() + i
     let old = v.held[at]
-    v.idle_words += old.len.to_u64()
+    v.used_words -= old.len.to_u64()
     v.held[at] = v.keep(old.name, value)
 }
 
 fn Values.remove(mut v: Values, mut e: Element, i: u64) {
     let end = e.at.to_u64() + e.count.to_u64()
-    v.idle_words += v.held[e.at.to_u64() + i].len.to_u64()
+    v.used_words -= v.held[e.at.to_u64() + i].len.to_u64()
     for k in e.at.to_u64() + i + 1..end { v.held[k - 1] = v.held[k] }
     v.idle += 1
     e.count -= 1
 }
 
-/// Gives a new element the attributes of another one.
+/// Texts from here on are shared by copies. For shorter ones it isn't worth looking them up in [[Values.pack]].
+priv const SHARED_MIN: u32 = 64
+
+/// Gives a new element the attributes of another one. A text never changes where it stands, so long ones do for both.
 fn Values.duplicate(mut v: Values, mut e: Element, of: Element) {
     e.at = v.held.len().to_u32()
     e.count = of.count
     for i in of.at.to_u64()..of.at.to_u64() + of.count.to_u64() {
         let a = v.held[i]
-        let at = v.words.len().to_u32()
+        v.held.push(a)
+        v.used_words += a.len.to_u64()
+        if a.len >= SHARED_MIN {
+            v.shares = true
+            continue
+        }
         let text = v.text(a).to_owned()
+        let last = v.held.len() - 1
+        v.held[last].at = v.words.len().to_u32()
         v.words.push(text)
-        v.held.push(Held { name: a.name, at, len: a.len })
     }
 }
 
 /// The element is gone.
 fn Values.drop_all(mut v: Values, e: Element) {
     v.idle += e.count.to_u64()
-    for i in e.at.to_u64()..e.at.to_u64() + e.count.to_u64() { v.idle_words += v.held[i].len.to_u64() }
+    for i in e.at.to_u64()..e.at.to_u64() + e.count.to_u64() { v.used_words -= v.held[i].len.to_u64() }
 }
+
+/// How much of the texts belongs to no element, or less where some are shared.
+@inline priv fn Values.idle_words(v: Values) -> u64 { if v.words.len() > v.used_words { v.words.len() - v.used_words } else { 0 } }
 
 /// Leaves out what belongs to no element, once that is more than half.
 @inline fn Values.tidy(mut v: Values, mut elements: Vec<Element>) {
-    if v.idle > IDLE_MIN && v.idle * 2 > v.held.len() || v.idle_words > IDLE_WORDS_MIN && v.idle_words * 2 > v.words.len() { v.pack(mut elements) }
+    if v.idle > IDLE_MIN && v.idle * 2 > v.held.len() || v.idle_words() > IDLE_WORDS_MIN && v.idle_words() * 2 > v.words.len() { v.pack(mut elements) }
 }
 
 /// The same after many nodes went, however little it is.
 fn Values.cut(mut v: Values, mut elements: Vec<Element>) {
-    if v.idle * 2 > v.held.len() || v.idle_words * 2 > v.words.len() { v.pack(mut elements) }
+    if v.idle * 2 > v.held.len() || v.idle_words() * 2 > v.words.len() { v.pack(mut elements) }
+}
+
+/// Looks up `at` among pairs in the order of their first half.
+priv fn new_place(moved: [(u32, u32)], at: u32) -> u32 {
+    let (low, high) = (0u64, moved.len())
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if moved[middle].0 <= at { low = middle } else { high = middle }
+    }
+    moved[low].1
 }
 
 @inline(never)
 priv fn Values.pack(mut v: Values, mut elements: Vec<Element>) {
     let held = Vec.with_capacity<Held>(v.held.len() - v.idle)
-    let words = std.bytes.Bytes.with_capacity(v.words.len() - v.idle_words)
+    let words = std.bytes.Bytes.with_capacity(v.words.len() - v.idle_words())
+    // The long texts go first, each once, with their old and new place.
+    let moved: Vec<(u32, u32)> = []
+    if v.shares {
+        for e in elements { for a in v.of(e) { if a.len >= SHARED_MIN { moved.push((a.at, a.len)) } } }
+        moved.sort()
+        moved.dedup()
+        for m in mut moved {
+            let text = v.words[m.0.to_u64()..m.0.to_u64() + m.1.to_u64()]
+            m.1 = words.len().to_u32()
+            words.push_str(text)
+        }
+    }
     for i in 0..elements.len() {
         let from = held.len().to_u32()
         for a in v.of(elements[i]) {
-            held.push(Held { name: a.name, at: words.len().to_u32(), len: a.len })
-            words.push_str(v.text(a))
+            let at = words.len().to_u32()
+            if v.shares && a.len >= SHARED_MIN {
+                at = new_place(moved, a.at)
+            } else { words.push_str(v.text(a)) }
+            held.push(Held { name: a.name, at, len: a.len })
         }
         elements[i].at = from
     }
     v.held = move held
     v.words = words.into_str() ?? ""
     v.idle = 0
-    v.idle_words = 0
 }

@@ -80,6 +80,12 @@ NT_API void nt_sk_font_table_drop(void *held);
  * 1..8. Pixels are made while a list is drawn, at about the size drawn, and up to 32 MB of them stay
  * for the next drawing, until nt_sk_rest. */
 NT_API int32_t nt_sk_image_put(uint32_t image, const uint8_t *bytes, size_t len, uint32_t orientation);
+/* How a file moves: how often it plays, 0 for ever, and the milliseconds of each frame, as the file says them.
+ * Fills up to `len` of `out` and returns how many there are, or 0 for a file that stands still. */
+NT_API uint32_t nt_sk_image_timing(uint32_t image, uint32_t *out, size_t len);
+/* Makes `image` frame `frame`, above 0, of the file `of`, which itself shows the first one. It holds no copy of the
+ * file. Returns 0 when there is no such frame. nt_sk_image_drop forgets it. */
+NT_API int32_t nt_sk_image_frame(uint32_t image, uint32_t of, uint32_t frame);
 NT_API void nt_sk_image_drop(uint32_t image);
 // All pixels of an image, upright, in R G B A, multiplied by alpha or as the file has them. 0 when it has another size.
 NT_API int32_t nt_sk_image_read(uint32_t image, uint32_t w, uint32_t h, uint32_t how, uint8_t *out, size_t len);  // how: 1 multiplied by alpha, 2 converted to sRGB

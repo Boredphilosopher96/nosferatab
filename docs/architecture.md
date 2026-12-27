@@ -680,6 +680,20 @@ the process shrinks from 31 to 17 MB. A page without photos draws as fast as bef
 A page lets go of image files that it no longer shows when it has 64 images or 8 MB of them, and then
 whenever either has doubled. At rest it keeps at most 8 MB that it doesn't show.
 
+**How does an animated GIF, WebP or PNG move when nobody draws the page between two screenshots?** Its frame
+follows from the page's time alone: when it first showed, how long its frames stay, and how often it plays
+(`engine/image/moving.blood`). So a look at the page works out one frame, and between looks nothing happens.
+Only a recording or a live view asks when the next frame is due, and only for images in the display list.
+
+- A frame that shows has an image id of its own. Whatever compares display lists then sees the change, such as
+  the reuse of a screenshot's unchanged parts, and needs no rule for it.
+- Most frames say only what differs from an earlier one. A new one is drawn over the pixels of the last if they
+  are still there, else over all that lead to it. The last one's pixels go then, so one frame of a film stays.
+- Chromium shows an image from the frame in which it first comes into view. Nobody looks at that moment here, so
+  we take the later of two: when its file arrived, and the last look at which it wasn't there.
+- `drawImage` and WebGL take the first frame, as in Chromium. Images inside of SVG files stay on it too, which
+  Chromium's don't.
+
 ### Canvas
 
 **When does `fillRect` on a canvas touch pixels?** Drawing at once costs a call into Skia for every
