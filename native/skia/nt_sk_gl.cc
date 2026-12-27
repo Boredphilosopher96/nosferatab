@@ -195,7 +195,7 @@ bool Context::make(int w, int h) {
   // Chromium's choice (DrawingBuffer::CreateImageInfo), which shows: SwiftShader averages samples of the same order
   // itself, and ANGLE others, and they round differently.
 #ifdef __APPLE__
-  const GLenum shown = alpha ? GL_BGRA8_EXT : GL_BGRX8_ANGLEX;
+  const GLenum shown = alpha ? GL_BGRA8_EXT : format;  // Not BGRX without alpha: ANGLE can't draw on it here
 #else
   const GLenum shown = format;
 #endif
