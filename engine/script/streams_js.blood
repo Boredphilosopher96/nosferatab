@@ -666,14 +666,16 @@ const pipe = (from, to, noClose, noAbort, noCancel, signal) => {
     }
     const loop = () => {
       if (stopping) return;
-      upon(w.ready.promise, () => {
-        if (stopping) return;
-        readChunk(r, {
-          // Whoever enqueues must not find the sink running before `enqueue` is back.
-          chunk(chunk) { current = then(resolved(), () => { if (!w.stream) return; const p = writeChunk(w, chunk); loop(); return then(p, undefined, nothing); }); },
-          close: nothing, error: nothing,
-        });
-      }, nothing);
+      // As PipeToEngine::HandleNextEvent in Blink: it reads at once while there is room.
+      if (to.state === 'writable' && !wcBackpressure(to.control)) read(); else upon(w.ready.promise, read, nothing);
+    };
+    const read = () => {
+      if (stopping) return;
+      readChunk(r, {
+        // Whoever enqueues must not find the sink running before `enqueue` is back.
+        chunk(chunk) { current = then(resolved(), () => { if (!w.stream) return; const p = writeChunk(w, chunk); loop(); return then(p, undefined, nothing); }); },
+        close: nothing, error: nothing,
+      });
     };
     const errored = (s, p, f) => { if (s.state === 'errored') f(s.error); else upon(p, undefined, f); };
     errored(from, r.closed.promise, e => noAbort ? shutdown(null, true, e) : shutdown(() => wsAbort(to, e), true, e));
@@ -811,6 +813,7 @@ class ReadableStreamBYOBReader {
   #r;
   constructor(stream) {
     if (!isReadable(stream)) throw new TypeError("Failed to construct 'ReadableStreamBYOBReader': parameter 1 is not of type 'ReadableStream'.");
+    if (!recordOf(stream).bytes) throw new TypeError("Failed to construct 'ReadableStreamBYOBReader': Cannot use a BYOB reader with a non-byte stream");
     this.#r = lock(recordOf(stream), true);
   }
   get closed() { if (!isObject(this) || !(#r in this)) return rejected(wrong()); return this.#r.closed.promise; }
@@ -921,6 +924,7 @@ class ReadableStream {
     recordFor(this);
     let mode = optional(options, 'The options').mode;
     if (mode !== undefined && (mode = `${mode}`) !== 'byob') throw new TypeError(`Failed to execute 'getReader' on 'ReadableStream': Failed to read the 'mode' property from 'ReadableStreamGetReaderOptions': The provided value '${mode}' is not a valid enum value of type ReadableStreamReaderMode.`);
+    if (mode && !recordOf(this).bytes) throw new TypeError("Failed to execute 'getReader' on 'ReadableStream': Cannot use a BYOB reader with a non-byte stream");
     return mode ? new ReadableStreamBYOBReader(this) : new ReadableStreamDefaultReader(this);
   }
   pipeThrough(transform, options = undefined) {
@@ -1031,9 +1035,11 @@ class TransformStreamDefaultController {
   error(reason = undefined) { tsError(this.#t, reason); }
   terminate() { const t = this.#t; rcClose(t.readable.control); tsErrorWritable(t, new TypeError('The transform stream has been terminated')); }
 }
+let pairOf, adoptPair;
 class TransformStream {
   #t;
   constructor(transformer = undefined, writing = undefined, reading = undefined) {
+    if (transformer === key) { this.#t = writing; return; }
     if (transformer !== undefined && !isObject(transformer)) throw new TypeError("Failed to construct 'TransformStream': The provided value is not of type 'object'.");
     writing = strategyOf(writing); reading = strategyOf(reading);
     const by = transformer ?? {}, flush = method(by, 'flush'), readableType = by.readableType, start = method(by, 'start'), transform = method(by, 'transform'), writableType = by.writableType;
@@ -1048,12 +1054,90 @@ class TransformStream {
   }
   get readable() { return dress(ReadableStream, this.#t.readable); }
   get writable() { return dress(WritableStream, this.#t.writable); }
+  static {
+    pairOf = v => #t in v ? v.#t : undefined;
+    adoptPair = t => new TransformStream(key, t);
+  }
 }
 for (const C of [ReadableStreamDefaultController, ReadableByteStreamController, ReadableStreamBYOBRequest, WritableStreamDefaultController, TransformStreamDefaultController]) Object.defineProperty(C, 'length', { value: 0 });
 for (const C of [CountQueuingStrategy, ByteLengthQueuingStrategy, ReadableStreamDefaultController, ReadableByteStreamController, ReadableStreamBYOBRequest, ReadableStreamDefaultReader,
   ReadableStreamBYOBReader, ReadableStream, WritableStreamDefaultController, WritableStreamDefaultWriter, WritableStream, TransformStreamDefaultController, TransformStream]) expose(C);
 
+// ---- streams that move to another realm. A port goes in their place, and each side pretends that the other's is its own
+
+const { MessageChannel, DOMException } = globalThis, KINDS = [ReadableStream, WritableStream, TransformStream];
+/** A stream for the page's own errors has a stack and a prefix that say who cloned. */
+const bare = e => e instanceof DOMException && e.name === 'DataCloneError' ? new DOMException(e.message.replace(/^Failed to execute '\w+' on '\w+': /, ''), e.name) : e;
+const wireOf = (port, hear) => {
+  const { postMessage, close, start } = MessagePort.prototype, { get } = Object.getOwnPropertyDescriptor(MessageEvent.prototype, 'data');
+  const post = (type, value) => apply(postMessage, port, [{ type, value }]);
+  const wire = {
+    end() { apply(close, port, []); },
+    say(type, value) {
+      try { post(type, value); } catch (e) { e = bare(e); post('error', e); throw e; }
+    },
+  };
+  apply(listen, port, ['message', e => { const { type, value } = apply(get, e, []); hear(type, value); }]);
+  apply(listen, port, ['messageerror', () => {
+    const e = new DOMException('chunk could not be cloned', 'DataCloneError');
+    post('error', e);
+    hear('error', e);
+    wire.end();
+  }]);
+  apply(start, port, []);
+  return wire;
+};
+/** Writes to the readable stream at the other end, one chunk each time that it asks. */
+const wsAcross = port => {
+  let control, asked = defer();
+  const go = () => { if (asked) settle(asked); asked = null; };
+  const wire = wireOf(port, (type, value) => {
+    if (type === 'error') wcErrorIfNeeded(control, value);
+    if (type === 'error' || type === 'pull') go();
+  });
+  return wsMake(c => { control = c; }, chunk => then(asked ? asked.promise : resolved(), () => {
+    asked = defer();
+    try { wire.say('chunk', chunk); } catch (e) { wire.end(); throw e; }
+  }), () => attempt(() => { wire.say('close'); wire.end(); }), reason => attempt(() => { try { wire.say('error', reason); } finally { wire.end(); } }), 1, () => 1);
+};
+/** Reads from the writable stream at the other end. */
+const rsAcross = port => {
+  let control;
+  const wire = wireOf(port, (type, value) => {
+    if (type === 'chunk') rcEnqueue(control, value);
+    else if (type === 'close') { rcClose(control); wire.end(); } else if (type === 'error') { cError(control, value); wire.end(); }
+  });
+  return rsMake(c => { control = c; }, () => attempt(() => wire.say('pull')), reason => attempt(() => {
+    try { wire.say('error', reason); } catch (e) { throw new DOMException(`Failed to execute 'cancel' on 'ReadableStream': ${e.message}`, e.name); } finally { wire.end(); }
+  }), 0, () => 1);
+};
+const halvesOf = v => {
+  if (v instanceof TransformStream) { const { readable, writable } = pairOf(v); return [readable, writable]; }
+  return [recordOf(v)];
+};
+const isHeldHalf = s => !!(s.reader || s.writer);
+const kindAt = v => isReadable(v) ? 1 : isWritable(v) ? 2 : v instanceof TransformStream && pairOf(v) ? 3 : 0;
+/** Gives the readable or writable stream away, and the port that stands for it. */
+const giveAway = s => {
+  const { port1, port2 } = new MessageChannel();
+  quiet(s.writes ? pipe(rsAcross(port1), s, false, false, false, undefined) : pipe(s, wsAcross(port1), false, false, false, undefined));
+  return port2;
+};
+
 return {
+  /** Which of a list are streams, a digit for each, or what is wrong with it. */
+  streamsIn(list) {
+    const kinds = list.map(kindAt), again = kinds.findIndex((k, i) => k && list.indexOf(list[i]) < i);
+    return again < 0 ? kinds.join('') : `${KINDS[kinds[again] - 1].name} at index ${again} is a duplicate of an earlier ${KINDS[kinds[again] - 1].name}.`;
+  },
+  /** Why a stream can't move. */
+  whyHeld: v => halvesOf(v).some(isHeldHalf) ? `A ${KINDS[kindAt(v) - 1].name} could not be cloned because it was locked` : '',
+  sendStream: v => halvesOf(v).map(giveAway),
+  heardStream(kind, one, two) {
+    if (kind === 1) return dress(ReadableStream, rsAcross(one));
+    if (kind === 2) return dress(WritableStream, wsAcross(one));
+    return adoptPair({ readable: rsAcross(one), writable: wsAcross(two) });
+  },
   CountQueuingStrategy, ByteLengthQueuingStrategy, ReadableStreamDefaultController, ReadableByteStreamController, ReadableStreamBYOBRequest, ReadableStreamDefaultReader,
   ReadableStreamBYOBReader, ReadableStream, WritableStreamDefaultController, WritableStreamDefaultWriter, WritableStream, TransformStreamDefaultController, TransformStream,
   isReadable,

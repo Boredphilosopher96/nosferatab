@@ -86,6 +86,7 @@ priv fn plain_head(h: nt.net.Head) -> nt.proto.NetHead {
         url: h.url.clone(), status: h.status.to_u32(), reason: h.reason.clone(), headers: plain_headers(h.headers), http: h.http.to_u32()
         remote: h.remote.clone(), mime: h.mime(), charset: h.charset(), by_worker: h.by_worker, cached: h.cached, size: h.size
         timing: nt.proto.NetTiming { dns: h.timing.dns, connect: h.timing.connect, tls: h.timing.tls, send: h.timing.send, first_byte: h.timing.first_byte }
+        refused: [nt.proto.NetRefused { line: x.0.clone(), why: x.1.clone() } for x in h.refused]
     }
 }
 
@@ -113,6 +114,8 @@ priv fn Watch.shown_headers(b: Watch, all: [nt.net.Header]) -> Vec<nt.proto.NetH
 priv fn Watch.shown_head(b: Watch, h: nt.net.Head) -> nt.proto.NetHead {
     let out = plain_head(h)
     out.headers = b.shown_headers(h.headers)
+    // Such a line can still hold what signs somebody in.
+    if b.hides { for x in mut out.refused { if x.line.lower().contains("httponly") { x.line = "(hidden)" } } }
     out
 }
 
@@ -138,7 +141,11 @@ fn report(mut b: Watch, wanted: bool, mut out: Vec<nt.proto.Event>) needs { std.
                 let head: Option<nt.proto.NetHead> = match after { .Some(h) => .Some(b.shown_head(h)), .None => .None }
                 (id, owner, .Sent { url, method, headers: b.shown_headers(headers), kind: kind_name(purpose), after: head, posts, wall: wall / 1000.0 })
             }
-            .Wire { id, owner, headers } => (id, owner, .Wire { headers: b.shown_headers(headers) })
+            .Wire { id, owner, headers, cookies } => {
+                let all = [nt.proto.NetCookie { cookie: plain_cookie(c.0), why: c.1.clone() } for c in cookies]
+                if b.hides { for c in mut all { if c.cookie.http_only { c.cookie.value = "" } } }
+                (id, owner, .Wire { headers: b.shown_headers(headers), cookies: move all })
+            }
             .Responded { id, owner, purpose, head, at: when } => {
                 at = when
                 b.heads.push((id.raw, head.size))
@@ -269,6 +276,7 @@ priv fn plain_cookie(c: nt.net.Cookie) -> nt.proto.Cookie {
         expires: match c.expires { .Some(ms) => ms / 1000.0, .None => -1.0 }, http_only: c.http_only, secure: c.secure
         same_site: match c.same_site { .Unset => "", .Lax => "Lax", .Strict => "Strict", .None => "None" }
         partition: match c.partition { .Some(x) => .Some(nt.proto.CookiePartition { site: x.site.clone(), is_crossed: x.is_crossed }), .None => .None }
+        priority: match c.priority { .Low => "Low", .Medium => "Medium", .High => "High" }, from_secure: c.from_secure, port: c.port
     }
 }
 
@@ -282,37 +290,41 @@ fn list_cookies(net: nt.net.SessionRef, hides: bool) -> nt.proto.Answer needs { 
     .Cookies { cookies: all }
 }
 
-priv fn is_cookie_text(s: view str) -> bool {
-    for k in 0..s.len() { if s.byte(k) < 32 || s.byte(k) == 127 || s.byte(k) == ';' { return false } }
-    true
-}
-
 /// Takes all cookies or none.
 fn set_cookies(net: nt.net.SessionRef, all: [nt.proto.Cookie]) needs { std.sys.Clock } fails { nt.proto.Failure } {
     let now = std.sys.Clock.wall().ns.to_f64() / 1_000_000.0
-    let made: Vec<nt.net.Cookie> = []
+    let made: Vec<(nt.net.Url, nt.net.Cookie)> = []
     for c in all {
-        let host = if c.domain.starts_with(".") { c.domain[1..] } else { c.domain[0..] }
-        let is_plain = !host.is_empty() && c.path.starts_with("/") && is_cookie_text(c.name) && is_cookie_text(c.value) && is_cookie_text(c.domain) && is_cookie_text(c.path)
-        if !is_plain { fail failure("bad_argument", "Invalid cookie fields", "") }
-        // Chromium says nothing about such a cookie either.
-        if c.same_site == "None" && !c.secure { continue }
         let partition: Option<nt.net.Partition> = .None
         if c.partition is .Some(x) {
             let top = nt.net.Url.parse(x.site, .None) ?? nt.net.Url.blank()
-            if !top.is_http() || !c.secure { fail failure("bad_argument", "Invalid cookie fields", "") }
+            if !top.is_http() { fail failure("bad_argument", "Invalid cookie fields", "") }
             partition = .Some(nt.net.Partition { site: "${top.scheme}://${nt.net.site_of(top.host)}", is_crossed: x.is_crossed })
         }
         let expires: Option<f64> = if c.expires < 0.0 { .None } else { .Some(c.expires * 1000.0) }
         let same_site: nt.net.SameSite = match c.same_site.clone() { "Lax" => .Lax, "Strict" => .Strict, "None" => .None, _ => .Unset }
-        made.push(nt.net.Cookie {
-            name: c.name.clone(), value: c.value.clone(), domain: host.lower(), host_only: !c.domain.starts_with("."), path: c.path.clone()
+        let one = nt.net.Cookie {
+            name: c.name.clone(), value: c.value.clone(), domain: "", host_only: false, path: c.path.clone()
             expires, secure: c.secure, http_only: c.http_only, same_site, made: 0, partition
-        })
+            priority: match c.priority.clone() { "Low" => .Low, "High" => .High, _ => .Medium }, from_secure: c.from_secure, port: c.port
+        }
+        let .Some(good) = nt.net.sanitize_cookie(one, c.domain) else { fail failure("bad_argument", "Invalid cookie fields", "") }
+        made.push(good)
     }
     let slot = move made
     let _ = net.with() { mut s =>
-        s.with_context(0, { mut x => { for c in move std.mem.take(mut slot) { x.cookies.put(move c, now) } } })
+        s.with_context(0, { mut x => { for (url, c) in move std.mem.take(mut slot) { x.cookies.set_from_driver(url, move c, now) } } })
+    }
+}
+
+fn delete_cookies(net: nt.net.SessionRef, name: str, domain: str, path: str, partition: Option<nt.proto.CookiePartition>) {
+    let _ = net.with() { mut s =>
+        s.with_context(0) { mut x =>
+            x.cookies.retain() { c =>
+                let p = plain_cookie(c)
+                !(p.name == name && p.domain == domain && (path.is_empty() || p.path == path) && p.partition == partition)
+            }
+        }
     }
 }
 
@@ -333,6 +345,10 @@ pub fn judge(hosts: nt.script.Hosts, group: u32, net: nt.net.SessionRef, e: nt.p
         .SetCookies { cookies } => {
             let done: Result<(), nt.proto.Failure> = try set_cookies(net, cookies)
             if done is .Err(f) { .Failed { failure: f } } else { .Done }
+        }
+        .DeleteCookies { name, domain, path, partition } => {
+            delete_cookies(net, name, domain, path, partition)
+            .Done
         }
         _ => .Failed { failure: failure("internal", "", "") }
     }

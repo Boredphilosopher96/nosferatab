@@ -165,7 +165,7 @@ kw_at.append(len(kws))
 # The grammar, compiled to words that engine/css/grammar.blood interprets. A node is an operation
 # number followed by its operands; children are given by their position in the array.
 TYPES = """length lengthq lp lpq lpu lpn ln pct num np int alpha ap angle angle0 time resolution flex ratio
-weight color colorq url string ident dashed family tag counter names display any lpanchor lpsize line sum sizesum oldlength palette""".split()
+weight color colorq url string ident dashed family tag counter names display any lpanchor lpsize line sum sizesum oldlength palette lpz""".split()
 KWS, TYPE, SEQ, ALT, ANY, ALL, OPT, REP, REPC, FUNC, EMIT, SKIP, SLASH, SKIP_COMMA, PUT_COMMA, COMMA, WRITTEN, REF = range(1, 19)
 code, nodes = [0], {}
 
@@ -291,7 +291,7 @@ def lows(n):
     if op == TYPE:
         name = TYPES[code[n + 1]]
         if name == "weight": return {2}
-        return {code[n + 2]} if (TYPES.index(name) < TYPES.index("weight") or name == "oldlength") and name not in ("alpha", "ratio") else set()
+        return {code[n + 2]} if (TYPES.index(name) < TYPES.index("weight") or name in ("oldlength", "lpz")) and name not in ("alpha", "ratio") else set()
     if op in (SEQ, ALT, ANY, ALL, WRITTEN): kids = code[n + 2:n + 2 + code[n + 1]]
     elif op == OPT: kids = [code[n + 1]]
     elif op in (REP, REPC): kids = [code[n + 3]]
