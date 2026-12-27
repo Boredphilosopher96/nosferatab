@@ -741,6 +741,8 @@ flowchart LR
 - **Limits.** 16 contexts for a page, after which the oldest is lost, as in Chromium. 2 GB of memory for all contexts,
   which ANGLE and SwiftShader count themselves (`native/deps/gl/rest.cc`), 256 MB of waiting calls, 4 MB for a shader.
   A drawing that takes 10 s ends WebGL for the process, since nobody can stop compiled shader code halfway.
+  SwiftShader keeps the code of every shader until its device ends, so when the last context closes and more than
+  64 MB stay, the device ends too. A new one takes about 5 ms.
 
 ### Documents that arrive slowly
 

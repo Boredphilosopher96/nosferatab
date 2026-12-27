@@ -50,6 +50,7 @@ constexpr size_t kMostShader = size_t(4) << 20;      // bytes of one shader
 constexpr uint32_t kMostSide = 1 << 14;              // more is an error everywhere in ANGLE, and takes no memory
 constexpr size_t kMostAnswer = size_t(1) << 30;
 constexpr int64_t kMostHeld = int64_t(2) << 30;      // bytes of the library's memory. A context that goes past it is lost
+constexpr int64_t kSpare = int64_t(64) << 20;         // may stay for later pages when the last context closes
 constexpr int64_t kWall = int64_t(3) << 30;          // and here the thread that asks for more never gets an answer
 constexpr auto kPatience = std::chrono::seconds(10);  // for one list of calls
 
@@ -137,7 +138,7 @@ GLint state_of(GLenum name) {
 
 #define NT_EGL_FUNCTIONS(X) \
   X(GetPlatformDisplayEXT, PFNEGLGETPLATFORMDISPLAYEXTPROC) X(Initialize, PFNEGLINITIALIZEPROC) X(ChooseConfig, PFNEGLCHOOSECONFIGPROC) \
-  X(CreateContext, PFNEGLCREATECONTEXTPROC) X(DestroyContext, PFNEGLDESTROYCONTEXTPROC) X(MakeCurrent, PFNEGLMAKECURRENTPROC)
+  X(CreateContext, PFNEGLCREATECONTEXTPROC) X(DestroyContext, PFNEGLDESTROYCONTEXTPROC) X(Terminate, PFNEGLTERMINATEPROC) X(MakeCurrent, PFNEGLMAKECURRENTPROC)
 struct {
 #define NT_DECLARE(name, type) type name;
   NT_EGL_FUNCTIONS(NT_DECLARE)
@@ -161,7 +162,7 @@ struct Without {
 
 // Memory. OpenGL says nothing about how much there is, and what a page asks for says little: deleted things stay while
 // others use them, and ANGLE and SwiftShader keep a lot beside each. So the library counts its own (native/deps/gl/rest.cc).
-int64_t (*library_held)() = nullptr;
+int64_t (*library_held)() = nullptr, (*library_count)() = nullptr;  // the second is slower, and exact
 // Whether this many bytes more would be fine. If not, the context is lost, as in Chromium when its GPU process runs out.
 bool Context::room(uint64_t bytes) {
   const auto fits = [&] { return bytes <= uint64_t(kMostHeld) && library_held() + int64_t(bytes) <= kMostHeld; };
@@ -1159,8 +1160,10 @@ struct Machine {
   EGLDisplay display = EGL_NO_DISPLAY;
   EGLConfig config = nullptr;
   Context *current = nullptr;
+  size_t open = 0;
 
   bool load();
+  void drop(Context &c);
   void loop();
   void start();
   // False when WebGL is off, or went off because a job took too long. A page can write a shader that never
@@ -1186,6 +1189,7 @@ bool Machine::load() {
   const auto find = nt_angle_find;
   const auto limit = reinterpret_cast<void (*)(int64_t, void (*)())>(find("nt_angle_limit"));
   library_held = reinterpret_cast<int64_t (*)()>(find("nt_angle_held"));
+  library_count = reinterpret_cast<int64_t (*)()>(find("nt_angle_count"));
   limit(kWall, [] {
     machine().stop("a page's drawing took too much memory, so WebGL is off from now on");
     for (;;) pause();
@@ -1204,6 +1208,17 @@ bool Machine::load() {
   const EGLint want[] = {EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT | EGL_OPENGL_ES3_BIT_KHR, EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_NONE};
   EGLint n = 0;
   return egl.ChooseConfig(display, want, &config, 1, &n) && n > 0;
+}
+// SwiftShader keeps the code of every shader it saw until its device ends, for the next page that has the same. Over
+// many pages that could reach the limit, so the display starts anew from time to time. That takes about 5 ms.
+void Machine::drop(Context &c) {
+  current = nullptr;
+  egl.MakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+  egl.DestroyContext(display, c.egl);
+  if (--open == 0 && library_count() > kSpare) {
+    egl.Terminate(display);
+    display = EGL_NO_DISPLAY;
+  }
 }
 void Machine::loop() {
   std::unique_lock l(lock);
@@ -1292,7 +1307,9 @@ uint32_t nt_sk_gl_open(uint32_t w, uint32_t h, uint32_t attributes) {
     const EGLint how[] = {EGL_CONTEXT_MAJOR_VERSION, c->two ? 3 : 2, EGL_CONTEXT_WEBGL_COMPATIBILITY_ANGLE, EGL_TRUE, EGL_ROBUST_RESOURCE_INITIALIZATION_ANGLE, EGL_TRUE,
                           EGL_CONTEXT_CLIENT_ARRAYS_ENABLED_ANGLE, EGL_FALSE, EGL_CONTEXT_BIND_GENERATES_RESOURCE_CHROMIUM, EGL_FALSE, EGL_EXTENSIONS_ENABLED_ANGLE, EGL_FALSE, EGL_NONE};
     c->egl = egl.CreateContext(m.display, m.config, EGL_NO_CONTEXT, how);
-    if (c->egl == EGL_NO_CONTEXT || !m.enter(*c)) return;
+    if (c->egl == EGL_NO_CONTEXT) return;
+    m.open++;
+    if (!m.enter(*c)) return m.drop(*c);
 #ifdef __APPLE__
     gl.RequestExtensionANGLE("GL_EXT_texture_format_BGRA8888");
 #endif
@@ -1300,9 +1317,7 @@ uint32_t nt_sk_gl_open(uint32_t w, uint32_t h, uint32_t attributes) {
     *made = c->make(int(w), int(h)) && gl.GetError() == GL_NO_ERROR;
     if (!*made) {
       c->unmake();
-      m.current = nullptr;
-      egl.MakeCurrent(m.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-      egl.DestroyContext(m.display, c->egl);
+      m.drop(*c);
       return;
     }
     gl.Viewport(0, 0, GLsizei(w), GLsizei(h));
@@ -1324,9 +1339,7 @@ void nt_sk_gl_close(uint32_t id) {
   }
   m.post([&m, c] {
     if (m.enter(*c)) c->unmake();
-    m.current = nullptr;
-    egl.MakeCurrent(m.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-    egl.DestroyContext(m.display, c->egl);
+    m.drop(*c);
   }, 0, false);
 }
 int32_t nt_sk_gl_run(uint32_t id, const uint8_t *words, size_t len) {

@@ -17,7 +17,7 @@
 #include <vector>
 
 #define EACH(X) \
-  X(eglGetError) X(eglInitialize) X(eglChooseConfig) X(eglCreateContext) X(eglMakeCurrent) X(glGenTextures) X(glBindTexture) X(glTexImage2D) \
+  X(eglGetError) X(eglTerminate) X(eglInitialize) X(eglChooseConfig) X(eglCreateContext) X(eglMakeCurrent) X(glGenTextures) X(glBindTexture) X(glTexImage2D) \
   X(glTexParameteri) X(glGenerateMipmap) X(glGenFramebuffers) X(glBindFramebuffer) X(glFramebufferTexture2D) X(glGenRenderbuffers) \
   X(glBindRenderbuffer) X(glFramebufferRenderbuffer) X(glCreateShader) X(glShaderSource) X(glCompileShader) X(glGetShaderiv) \
   X(glGetShaderInfoLog) X(glCreateProgram) X(glAttachShader) X(glBindAttribLocation) X(glLinkProgram) X(glUseProgram) X(glGenBuffers) \
@@ -131,23 +131,33 @@ int main(int, char **argv) {
     }
   }
   std::printf("%zu scenes twice in %.0f ms\n", scenes.size(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
-  // The count of memory that the browser's limit goes by must come back to where it was. Text that the C++ library
-  // made and the object let go, or the other way round, would move it a little with each shader.
-  auto held = reinterpret_cast<int64_t (*)()>(nt_angle_find("nt_angle_held"));
+  // The count of memory that the browser's limit goes by must come back to where it was, or a page could move the
+  // limit with many shaders. SwiftShader keeps the code of each different one until its device ends.
+  auto held = reinterpret_cast<int64_t (*)()>(nt_angle_find("nt_angle_held")), count = reinterpret_cast<int64_t (*)()>(nt_angle_find("nt_angle_count"));
   int64_t before = 0;
-  for (int i = 0; i < 600; i++) {
-    if (i == 200) before = held();
-    GLuint program = gl.glCreateProgram(), parts[2] = {shader(GL_VERTEX_SHADER, "attribute vec2 a; void main() { gl_Position = vec4(a, 0.0, 1.0); }"),
-      shader(GL_FRAGMENT_SHADER, "precision mediump float; uniform vec4 u; void main() { gl_FragColor = u * " + std::to_string(i) + ".5; }")};
-    for (GLuint s : parts) gl.glAttachShader(program, s), gl.glDeleteShader(s);
-    gl.glLinkProgram(program);
-    gl.glUseProgram(program);
-    gl.glDrawArrays(GL_TRIANGLES, 0, 6);
-    gl.glUseProgram(0);
-    gl.glDeleteProgram(program);
-    gl.glFinish();
+  for (int round = 0; round < 4; round++) {
+    const long sum = long(held() / 1024), full = long(count() / 1024);
+    gl.eglMakeCurrent(display, nullptr, nullptr, nullptr);
+    if (!gl.eglTerminate(display)) fail("the display doesn't end");
+    const int64_t empty = count();
+    std::printf("Memory: a sum of %ld KB, really %ld KB, %ld KB after the end\n", sum, full, long(empty / 1024));
+    if (round == 1) before = empty;
+    if (round > 1 && std::labs(long(empty - before)) > 128 << 10) fail("something stays, or isn't counted");
+    if (round == 3) break;
+    EGLint how[] = {EGL_CONTEXT_MAJOR_VERSION, 2, EGL_CONTEXT_WEBGL_COMPATIBILITY_ANGLE, EGL_TRUE, EGL_NONE};
+    if (!gl.eglInitialize(display, nullptr, nullptr) || !gl.eglChooseConfig(display, want, &config, 1, &n)) fail("the display doesn't start again");
+    EGLContext context = gl.eglCreateContext(display, config, nullptr, how);
+    if (!context || !gl.eglMakeCurrent(display, nullptr, nullptr, context)) fail("no context after a new start");
+    for (int i = 0; i < 400; i++) {
+      GLuint program = gl.glCreateProgram(), parts[2] = {shader(GL_VERTEX_SHADER, "attribute vec2 a; void main() { gl_Position = vec4(a, 0.0, 1.0); }"),
+        shader(GL_FRAGMENT_SHADER, "precision mediump float; uniform vec4 u; void main() { gl_FragColor = u * " + std::to_string(round * 400 + i) + ".5; }")};
+      for (GLuint s : parts) gl.glAttachShader(program, s), gl.glDeleteShader(s);
+      gl.glLinkProgram(program);
+      gl.glUseProgram(program);
+      gl.glDrawArrays(GL_TRIANGLES, 0, 6);
+      gl.glUseProgram(0);
+      gl.glDeleteProgram(program);
+      gl.glFinish();
+    }
   }
-  const long moved = long(held() - before) / 1024;
-  std::printf("The count of memory moved by %ld KB in 400 shaders\n", moved);
-  if (std::labs(moved) > 2048) fail("that is too much");
 }

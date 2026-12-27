@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -47,14 +48,31 @@ namespace {
 std::atomic<int64_t> held{0};
 std::atomic<int64_t> most{INT64_MAX};
 void (*is_over)() = nullptr;
-int64_t size_of(void *p) {
 #ifdef __APPLE__
-  return int64_t(malloc_size(p));
-#else
-  return int64_t(malloc_usable_size(p));
-#endif
+// The C++ library is a file of its own there, and lets go of what this object made, or makes what this object lets
+// go of. So the sum moves with each shader. A zone knows what it really gave, whoever lets go of it, and asking it
+// now and then corrects the sum. It takes locks, so not each time.
+malloc_zone_t *zone = nullptr;
+std::atomic<uint32_t> calls{0};
+int64_t size_of(void *p) { return int64_t(malloc_size(p)); }
+void *take(size_t bytes) { return malloc_zone_malloc(zone, bytes); }
+int take(void **out, size_t alignment, size_t bytes) { return (*out = malloc_zone_memalign(zone, alignment, bytes)) ? 0 : ENOMEM; }
+int64_t correct() {
+  malloc_statistics_t real{};
+  malloc_zone_statistics(zone, &real);
+  held.store(int64_t(real.size_in_use), std::memory_order_relaxed);
+  return int64_t(real.size_in_use);
 }
+#else
+int64_t size_of(void *p) { return int64_t(malloc_usable_size(p)); }
+void *take(size_t bytes) { return malloc(bytes); }
+int take(void **out, size_t alignment, size_t bytes) { return posix_memalign(out, alignment, bytes); }
+int64_t correct() { return held.load(std::memory_order_relaxed); }
+#endif
 void before(size_t bytes) {
+#ifdef __APPLE__
+  if (calls.fetch_add(1, std::memory_order_relaxed) % 65536 == 65535) correct();
+#endif
   if (is_over && (bytes > size_t(INT64_MAX) || held.load(std::memory_order_relaxed) > most.load(std::memory_order_relaxed) - int64_t(bytes))) is_over();  // doesn't come back
 }
 void *counted(void *p) {
@@ -68,7 +86,7 @@ void *made(void *p) {
   return p;
 }
 }  // namespace
-void *nt_gl_malloc(size_t bytes) { before(bytes); return counted(malloc(bytes)); }
+void *nt_gl_malloc(size_t bytes) { before(bytes); return counted(take(bytes)); }
 void nt_gl_free(void *p) {
   if (!p) return;
   held.fetch_sub(size_of(p), std::memory_order_relaxed);
@@ -76,7 +94,7 @@ void nt_gl_free(void *p) {
 }
 int nt_gl_memalign(void **out, size_t alignment, size_t bytes) {
   before(bytes);
-  const int error = posix_memalign(out, alignment, bytes);
+  const int error = take(out, alignment, bytes);
   if (!error) counted(*out);
   return error;
 }
@@ -107,6 +125,9 @@ extern "C" __attribute__((visibility("hidden"))) const Constructor nt_gl_first[]
 #endif
 static bool construct() {
 #ifdef __APPLE__
+  zone = malloc_create_zone(0, 0);
+  if (!zone) abort();
+  malloc_set_zone_name(zone, "WebGL");
   Dl_info here;
   unsigned long size = 0;
   if (!dladdr(reinterpret_cast<void *>(&construct), &here)) abort();
@@ -131,6 +152,7 @@ __attribute__((visibility("default"))) void (*nt_angle_find(const char *name))()
   (void)is_ready;
   if (!strcmp(name, "nt_angle_limit")) return reinterpret_cast<void (*)()>(set_limit);
   if (!strcmp(name, "nt_angle_held")) return reinterpret_cast<void (*)()>(get_held);
+  if (!strcmp(name, "nt_angle_count")) return reinterpret_cast<void (*)()>(correct);  // slower, and exact
   return EGL_GetProcAddress(name);
 }
 }
