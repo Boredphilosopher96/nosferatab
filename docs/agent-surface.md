@@ -288,6 +288,11 @@ moves, so its video shows no dead time. The same 27 tests take 7.2 s with `video
 (Chromium: 16.1 and 17.7 s, on Linux). While tests pass, `'on-first-retry'` costs no more than `'off'`, so it is the
 fast way for a full suite in CI.
 
+Each worker starts a new Node and a new browser, and Playwright starts a new worker after every test that fails. Both
+begin by compiling the same scripts again. Two settings keep what was compiled, and need a folder that stays between
+runs: `NODE_COMPILE_CACHE=FOLDER` for Playwright's own scripts, 0.2 s of a run of 7 s, and `nosferatab compile` for
+the app's, a quarter of the processor time of a new browser's first page (see [Compiled scripts](compiled-scripts.md)).
+
 ### Faster edits with Vite on a Mac
 
 Vite's file watcher waits 100 ms on macOS before it tells the page that a file changed, in any browser. Without
