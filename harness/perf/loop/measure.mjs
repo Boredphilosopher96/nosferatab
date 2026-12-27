@@ -37,7 +37,6 @@ async function deploy(release, port, delay = 10) {
 }
 const get = (url) => new Promise((resolve, reject) => { https.get(url, { rejectUnauthorized: false }, (r) => { const d = []; r.on('data', (x) => d.push(x)).on('end', () => resolve(JSON.parse(Buffer.concat(d)))) }).on('error', reject) })
 
-// One `playwright test`, as from a shell.
 // How long Vite takes to tell of a change, whatever the browser.
 async function notices(env) {
   const folder = path.join(HERE, 'out', 'dev'), at = path.join(folder, 'src', 'style.css'), css = fs.readFileSync(at)
@@ -57,6 +56,7 @@ async function notices(env) {
   await new Promise((r) => { vite.on('exit', r) })
   return median(took)
 }
+// One `playwright test`, as from a shell.
 async function suite(name, site, { args = [], env = {}, watch = 0, memory = false } = {}) {
   const out = path.join(WORK, name), notes = path.join(WORK, 'notes')
   for (const d of [notes, path.join(out, 'results')]) fs.rmSync(d, { recursive: true, force: true })
@@ -140,7 +140,12 @@ try {
         rows.push({ passed: r.passed, failed: r.failed.length, 'whole run, ms': r.ms, 'Playwright and Node': parts.node, 'the browser works': parts.browser, 'network and server': parts.network, 'nobody works (timers, animations)': parts.nobody,
           'CPU of the browser, ms': r.eye.cpuMs.browser, 'CPU of Node, ms': r.eye.cpuMs.node, 'CPU of ffmpeg, ms': r.eye.cpuMs.ffmpeg,
           'start of a browser, ms': median(r.notes.flatMap((n) => n.browsers.map((b) => b.first - b.at))) })
-        if (r.failed.length) console.log(name, 'failed:', r.failed)
+        if (r.failed.length) {
+          // The next run writes over them.
+          const kept = path.join(WORK, `failed-${name}-${i + 1}`)
+          fs.cpSync(path.join(WORK, name, 'results'), kept, { recursive: true, filter: (f) => fs.statSync(f).isDirectory() || f.endsWith('.png') })
+          console.log(name, 'failed:', r.failed, 'pictures in', kept)
+        }
         if (i === 0) for (const n of r.notes) for (const [k, v] of Object.entries(n.methods)) { const m = (methods[k] ??= { count: 0, ms: 0 }); m.count += v.count; m.ms += v.ms }
       }
       fs.writeFileSync(path.join(WORK, `methods-${name}.json`), JSON.stringify(methods))
