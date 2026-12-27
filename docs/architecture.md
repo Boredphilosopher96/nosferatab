@@ -747,7 +747,6 @@ flowchart LR
   compiled shader code halfway. It isn't less, since a call that reads pixels waits for the code of all shaders before it.
   SwiftShader keeps the code of every shader until its device ends, so when the last context closes and more than
   24 MB stay, the device ends too. A new one takes about 5 ms.
-
 - **A system without its object?** `native/deps/lock.txt` names one for each system, built and compared with Chromium by
   the `gl` workflow. Where it has none, `native/deps/gl/none.cc` stands in, and pages get no context.
 
