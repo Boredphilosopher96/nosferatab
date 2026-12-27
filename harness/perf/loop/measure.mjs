@@ -7,6 +7,7 @@ import path from 'node:path'
 import https from 'node:https'
 import { spawn, spawnSync } from 'node:child_process'
 import { parseArgs } from 'node:util'
+import { listen, median } from './vite.mjs'
 import { fetchLightpanda } from '../browsers.mjs'
 import { fetchChromium } from '../../runner/lib/chromium.mjs'
 
@@ -37,6 +38,25 @@ async function deploy(release, port, delay = 10) {
 const get = (url) => new Promise((resolve, reject) => { https.get(url, { rejectUnauthorized: false }, (r) => { const d = []; r.on('data', (x) => d.push(x)).on('end', () => resolve(JSON.parse(Buffer.concat(d)))) }).on('error', reject) })
 
 // One `playwright test`, as from a shell.
+// How long Vite takes to tell of a change, whatever the browser.
+async function notices(env) {
+  const folder = path.join(HERE, 'out', 'dev'), at = path.join(folder, 'src', 'style.css'), css = fs.readFileSync(at)
+  const vite = spawn('node', ['node_modules/vite/bin/vite.js', folder, '--port', '4504'], { cwd: HERE, stdio: ['ignore', 'pipe', 'inherit'], env: { ...process.env, ...env } })
+  await new Promise((r) => { vite.stdout.on('data', (d) => /4504/.test(d) && r()) })
+  const url = 'http://127.0.0.1:4504'
+  for (const p of ['/@vite/client', '/src/main.jsx', '/src/style.css']) await (await fetch(url + p, { headers: { 'Sec-Fetch-Dest': 'script' } })).text()
+  const line = await listen(url), took = []
+  for (let i = 0; i < 15; i++) {
+    await new Promise((r) => { setTimeout(r, 200) })
+    const from = performance.now()
+    fs.writeFileSync(at, `${css}\n/* ${i} */\n`)
+    took.push(await line.next() - from)
+  }
+  line.close()
+  vite.kill()
+  await new Promise((r) => { vite.on('exit', r) })
+  return median(took)
+}
 async function suite(name, site, { args = [], env = {}, watch = 0, memory = false } = {}) {
   const out = path.join(WORK, name), notes = path.join(WORK, 'notes')
   for (const d of [notes, path.join(out, 'results')]) fs.rmSync(d, { recursive: true, force: true })
@@ -87,7 +107,6 @@ function split(run, timeline, period) {
   const total = length(waits)
   return { node: run.ms - total, browser: inBrowser, network: both - inBrowser, nobody: total - both }
 }
-const median = (list) => list.toSorted((a, b) => a - b)[list.length >> 1]
 const middle = (rows) => Object.fromEntries(Object.keys(rows[0]).map((k) => [k, median(rows.map((r) => r[k]))]))
 const table = (title, rows) => {
   const keys = [...new Set(Object.values(rows).flatMap(Object.keys))]
@@ -184,6 +203,9 @@ try {
     }, Object.keys(browsers))
     near.stop()
     table('Development with Vite, ms', results.dev)
+    results.watching = {}
+    for (const [name, env] of [['as it comes', {}], ['with fs.watch', { FS_WATCH: '1' }]]) results.watching[name] = { 'Vite notices a changed file, ms': await notices(env) }
+    table("Vite's file watcher, without a browser", results.watching)
   }
   if (only.has('recordings')) {
     results.recordings = {}
