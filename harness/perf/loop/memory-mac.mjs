@@ -1,6 +1,8 @@
 // What a browser's memory consists of on macOS while an app is developed with Vite.
 //   node harness/perf/loop/memory-mac.mjs OUT NAME=BINARY...
-// Each browser does the same steps. After each the footprint now and its highest value so far, and `vmmap -summary` in OUT.
+// Each browser does the same steps. After each the footprint now, and `vmmap -summary` in OUT.
+// A browser of one process also has its highest value so far. Those of several processes were not at the same moment, so
+// their sum would be too high: measure.mjs has the peak of all.
 import { createRequire } from 'node:module'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -33,7 +35,8 @@ for (const one of list) {
   const row = []
   const look = async (what, wants_map) => {
     let now = 0, peak = 0
-    for (const p of pids()) {
+    const all = pids()
+    for (const p of all) {
       const f = spawnSync('footprint', ['-p', p], { encoding: 'utf8' }).stdout
       now += mb(/phys_footprint:\s*(.*)/.exec(f)?.[1])
       peak += mb(/phys_footprint_peak:\s*(.*)/.exec(f)?.[1])
@@ -42,7 +45,7 @@ for (const one of list) {
         fs.writeFileSync(`${out}/${name}-${what}-${p}.vmmap.txt`, spawnSync('vmmap', ['-summary', p], { encoding: 'utf8' }).stdout)
       }
     }
-    row.push(`${what} ${now.toFixed(0)} (${peak.toFixed(0)})`)
+    row.push(`${what} ${now.toFixed(0)}${all.length === 1 ? ` (${peak.toFixed(0)})` : ''}`)
   }
   const b = await chromium.launch({ executablePath: bin })
   const c = await b.newContext({ viewport: { width: 1280, height: 720 } }), p = await c.newPage()
@@ -84,7 +87,7 @@ for (const one of list) {
   await b.close()
   vite.kill()
   await sleep(500)
-  console.log(name, 'MB now (highest so far):', row.join(', '))
+  console.log(name, 'MB:', row.join(', '))
 }
 api.kill()
 process.exit()
