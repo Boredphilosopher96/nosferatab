@@ -2,7 +2,7 @@
 
 Times what people and agents do with Playwright, in the pinned Chromium and in ours, and says whose time it is.
 
-    node harness/perf/loop/measure.mjs --browser out/nosferatab [--only regression,plain,ci,memory,dev,recordings,compare] [--runs 3] [--json FILE]
+    node harness/perf/loop/measure.mjs --browser out/nosferatab [--only regression,plain,passing,ci,memory,dev,recordings,compare] [--runs 3] [--json FILE]
     node harness/perf/loop/measure.mjs --browser out/nosferatab --only dev --names chromium,ours,lightpanda
 
 Build the program with `tools/build.sh` first. The first run installs the packages of this folder.
@@ -12,7 +12,9 @@ Close other programs. It needs 4 cores.
 - **regression**: an app was deployed again. Takes pictures of the version before, compares them with the new one,
   then runs the whole suite with one worker and records a video of every test.
 - **plain**: the suite with 1 worker and no videos or traces. A page that isn't recorded can skip waits.
-- **ci**: the suite with 4 workers. Traces, pictures and videos of failures, and two tests that fail twice.
+- **passing** and **ci**: the suite with 4 workers, and traces, pictures and videos of failures. In **ci** two more tests
+  fail twice, each time after a wait of a second. The rows of
+  the last lane say what the worker did that was ready last, since the run takes as long as that.
 - **memory**: the most memory that the suite needs with 1, 4 and 8 workers (proportional set size on Linux,
   phys_footprint on macOS).
 - **dev**: a Vite server, a source file changes, the page follows, a quick check and a picture. Then a new browser for each look.
@@ -51,3 +53,6 @@ had nothing to do, `who.c` samples whether a thread of the browser runs, and the
 The time of a wait is the browser's if it ran, else the network's if a request was under way, else nobody's: timers of
 the app, animations, and Playwright's own pauses. What is left is Playwright and Node. The app's own scripts are part
 of the browser's time. `SCRIPTS=FILE` in the environment of the suite notes how long they took.
+
+`node harness/perf/loop/close.mjs BROWSER` times how long a browser takes to end, for which Playwright waits after the last
+test of each worker.
