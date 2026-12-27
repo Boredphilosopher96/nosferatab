@@ -50,6 +50,11 @@ export class Input {
         return this.page.browser.send('Browser.setPermission', { origin: args.origin, browserContextId: this.page.contextId,
           permission: args.descriptor, setting: args.state });
       }
+      case 'computed': {
+        const { result } = await this.page.call('Runtime.evaluate', { expression: `window.__wptAsked[${Number(args.index)}]` });
+        const { nodes } = await this.page.call('Accessibility.getPartialAXTree', { objectId: result.objectId, fetchRelatives: false });
+        return nodes[0]?.[args.field]?.value ?? '';
+      }
       case 'resize': return this.page.call('Emulation.setDeviceMetricsOverride',
         { width: args.width ?? 800, height: args.height ?? 600, deviceScaleFactor: 1, mobile: false });
       default: throw new Error(`${method} is not supported by the runner`);
