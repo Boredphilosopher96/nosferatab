@@ -235,6 +235,8 @@ pub struct Page {
     /// Whether markup has to come from a policy of `trustedTypes`, as a `Content-Security-Policy` can ask.
     pub requires_trust: bool
     priv language_header: str
+    /// What `Link` headers said, until [[Page.begin]] follows them.
+    priv link_header: str
     pub rules: Rules
     /// What the document wants of others in it, see [[Page.set_embedding]].
     pub embedding: nt.net.Embedding
@@ -245,6 +247,7 @@ pub struct Page {
     pub times: Times
     priv record: Option<Record>
     priv watch: Option<Watch>
+    vitals: Vitals
     /// Drained before the current call into the page returns to JavaScript.
     pub now: Vec<Task>
     /// Drained by the event loop.
@@ -256,7 +259,7 @@ pub struct Page {
     /// [[Page.take_due_images]] is asked for.
     priv images_due: bool
     /// Set by [[Page.observe]], so that `mutations` collects changes.
-    priv observed: bool
+    priv observed: Observed
     /// Some observer asks for old values of `style` attributes.
     pub observes_old_style: bool
     pub mutations: Vec<Mutation>
@@ -337,6 +340,10 @@ pub struct Page {
     /// As much of `Styles.rare_reuses`, and the `Styles.sweeps` that both are good for.
     priv seen_reused: u32
     priv seen_sweeps: u32
+    /// Floats whose shape is that of an image that nobody has looked at. They are as boxes until then.
+    priv untraced: Vec<nt.style.WantedOutline> = []
+    priv traced_sweeps: u32 = 0
+    priv asked_traces: u64 = 0
     /// How many images start the next sweep.
     priv sweep_at: u64
     /// Or how many bytes of their files.
@@ -389,9 +396,9 @@ pub fn Page.new(key: std.crypto.SipKey, options: Options) -> Page {
         key
         doc: nt.dom.Doc.new(), names: move names, ledger: nt.base.Ledger.new(), styles: move styles, cssom: Cssom.new(), states: nt.css.States.new(), finder: nt.css.Finder.new(), input: Input.new(), scrolls: Scrolls.new(), lights: Lights.new(), smil: Smil.new(), anchors: Anchors.new(), busy_forms: [], form_values: [], submitting: [], radios: Radios.new(), form_names: .None, past_names: std.Map.new(), customs: Customs.new(), has_numbers: false, reslotted: [], slots_due: false, options, emulated: Emulated {}, phone: .None
         is_design: false, fragments: nt.layout.Tree.new(), boxes: nt.layout.Kept.new(), display: nt.paint.List.new(), canvases: nt.canvas.Canvases.new()
-        url: nt.net.Url.blank(), first_url: .None, base_url: nt.net.Url.blank(), has_base: false, made_by: nt.net.Url.blank(), home: .None, sealed: .None, refresh: .None, sandbox: 0, rules: Rules.none(), embedding: .Anything, is_isolated: false, home_base: .None, frame: 0, frames: [], charset: .Utf8, hint: .None, referrer: "", policy: .StrictOriginWhenCrossOrigin, requires_trust: false, language_header: "", ready: .Complete, stale: .Style
+        url: nt.net.Url.blank(), first_url: .None, base_url: nt.net.Url.blank(), has_base: false, made_by: nt.net.Url.blank(), home: .None, sealed: .None, refresh: .None, sandbox: 0, rules: Rules.none(), embedding: .Anything, is_isolated: false, home_base: .None, frame: 0, frames: [], charset: .Utf8, hint: .None, referrer: "", policy: .StrictOriginWhenCrossOrigin, requires_trust: false, language_header: "", link_header: "", ready: .Complete, stale: .Style
         times: Times { parse: none, load: none, style: none, layout: none, paint: none }
-        record: .None, watch: .None, now: [], later: [], has_mirrors: false, mirroring: false, mirrors_due: [], images_due: false, observed: false, observes_old_style: false, mutations: [], below: .Layout, changes: [], mime: "", modified: "", parser: .None
+        record: .None, watch: .None, vitals: Vitals.new(key), now: [], later: [], has_mirrors: false, mirroring: false, mirrors_due: [], images_due: false, observed: .Nothing, observes_old_style: false, mutations: [], below: .Layout, changes: [], mime: "", modified: "", parser: .None
         open_scripts: 0, no_writing: 0, now_ms: 0.0, from_parser: false, partition: "", ahead: .None, arriving: .None, is_cut: false, is_starved: false, streams: [], last_stream: 0, written_documents: [], unread: [], scripted_styles: [], restyled: [], unfinished: [], pending: [], parsed_sheets: [], holds: [], has_body: false, imports: Imports.new(), preloads: Preloads.new(), dead: [], dead_nodes: 0, net: nt.net.SessionRef.none(), net_owner: 0, owns_net: false, store: nt.store.StoreRef.none(), tab: 0, owns_store: false, fonts: [], overlays: Overlays.new(), looked_around: Looked.new(), holds_content: Holds.new(), selected: .None, bubble: .None
         images: move images, files: nt.paint.SvgFiles.new(key), script_files: nt.paint.SvgFiles.new(key), last_file: 0, file_depth: 0, svg_boxes: .None, defers_images: false, lazy: Lazy.new(), marked: [], looked: 0, seen_rare: 1, seen_reused: 0, seen_sweeps: 0, sweep_at: SWEEP_AT, sweep_bytes: SPARE_BYTES, written: false, owes_frame: false, only_fonts: false, puts_off_layout: false
     }
@@ -414,20 +421,38 @@ pub fn Page.set_states(mut p: Page, f: (mut nt.css.States) -> () from { f }) {
     p.invalidate(.Style)
 }
 
-/// Whether nothing waits to be done, and a change of the document concerns no custom element and no
-/// MutationObserver.
-@inline pub fn Page.is_quiet(p: Page) -> bool {
-    !p.observed && !p.has_custom() && p.unfinished.is_empty() && p.now.is_empty() && p.mutations.is_empty()
+/// What the MutationObservers of a page watch. Playwright keeps one that waits for another `html` element in every
+/// page where it looked something up, which must not make all other changes slow.
+@derive(Copy, Eq, Show)
+pub enum Observed {
+    Nothing
+    /// Only which children the page's document has.
+    Top
+    Anything
 }
 
-/// Whether a MutationObserver watches the document.
-pub fn Page.is_observed(p: Page) -> bool { p.observed }
+/// Whether nothing waits to be done, and a change of the document concerns no custom element, and no
+/// MutationObserver but one for the [[Observed.Top]], for which [[Page.settle]] finds what matters.
+@inline pub fn Page.is_quiet(p: Page) -> bool { p.observed != .Anything && !p.has_custom() && p.owes_nothing() }
+
+/// Whether all changes so far were followed up.
+@inline priv fn Page.owes_nothing(p: Page) -> bool { p.unfinished.is_empty() && p.now.is_empty() && p.mutations.is_empty() }
+
+/// Whether a MutationObserver may ask for any change of the document.
+pub fn Page.is_observed(p: Page) -> bool { p.observed == .Anything }
+
+/// Whether one asks for the children of some node.
+pub fn Page.is_child_observed(p: Page) -> bool { p.observed != .Nothing }
+
+/// Whether one may ask for the children of `parent`.
+pub fn Page.is_observed_at(p: Page, parent: nt.base.NodeId) -> bool { p.observed == .Anything || p.observed == .Top && parent == nt.dom.ROOT }
 
 /// What follows gets records of its own, although it could go into those that are open.
 pub fn Page.end_records(mut p: Page) {
-    if !p.observed { return }
+    if p.observed == .Nothing { return }
     p.settle()
     let last = p.mutations.len()
+    if last == 0 && p.observed == .Top { return }
     if last > 0 && p.mutations[last - 1].change is .Removed { parent, next, .. } {
         p.mutations[last - 1].prev = .Some(if next.is_none() { p.doc.node(parent).last } else { p.doc.node(next).prev })
     }
@@ -436,12 +461,12 @@ pub fn Page.end_records(mut p: Page) {
 
 fn end_of_record() -> Mutation { Mutation { change: .HandlerSet { node: nt.base.NodeId.none(), name: nt.base.Atom.none() }, old: .None, prev: .None, next: .None } }
 
-pub fn Page.observe(mut p: Page, on: bool) {
-    if p.observed == on { return }
+pub fn Page.observe(mut p: Page, what: Observed) {
+    if p.observed == what { return }
     p.settle()
-    p.observed = on
-    if !on { p.observes_old_style = false }
-    p.doc.keep_old(on)
+    p.observed = what
+    if what != .Anything { p.observes_old_style = false }
+    p.doc.keep_old(what == .Anything)
 }
 
 /// Marks a stage and everything after it as out of date. `.Layout` is for changes that styles know
@@ -490,7 +515,7 @@ priv fn note_caret(mut p: Page) {
 
 /// Whether [[Page.bring_to]] would find nothing to do.
 pub fn Page.is_settled(p: Page, may_stay: Stale) -> bool {
-    p.stale <= may_stay && p.doc.logged() == 0 && p.is_quiet() && !p.doc.slots_are_stale() && p.smil.is_idle() && p.smil.shown.is_empty()
+    p.stale <= may_stay && p.doc.logged() == 0 && p.owes_nothing() && !p.doc.slots_are_stale() && p.smil.is_idle() && p.smil.shown.is_empty()
         && p.looked >= p.marked.len() && p.fonts.is_empty() && p.states.focus == p.styles.edited && p.styles.locks.is_empty()
         && !(p.stale == .Layout && p.styles.wants_container_sizes()) && !(p.stale <= .Paint && (p.has_unsettled() || p.wants_guides()))
         && !(may_stay == .Paint && !p.fragments.foreign.is_empty() && p.svg_boxes.is_none())
@@ -511,6 +536,7 @@ pub fn Page.bring_to(mut p: Page, may_stay: Stale) needs { nt.text.Shaper } {
     note_caret(mut p)
     if !p.styles.locks.is_empty() { hold_open(mut p) }
     let rounds: u32 = 0
+    let outlined: u32 = 0
     if may_stay == .Nothing && !p.frames.is_empty() {
         p.bring_to(.Paint)
         update_frames(mut p)
@@ -543,6 +569,11 @@ pub fn Page.bring_to(mut p: Page, may_stay: Stale) needs { nt.text.Shaper } {
                 if p.phone.is_some() && fit_phone(mut p) { p.boxes.layout(p.doc, mut p.styles, p.images, p.options.viewport, mut p.fragments, mut p.ledger) }
                 request_fonts(mut p)
                 p.stale = .Paint
+                if draw_outlines(mut p) && outlined < MAX_ROUNDS {
+                    outlined += 1
+                    count(mut p.times.layout, start)
+                    continue
+                }
                 if (rounds < MAX_ROUNDS || rounds < container_depth(p)) && measure_containers(mut p) {
                     rounds += 1
                     p.invalidate(.Style)
@@ -593,6 +624,26 @@ pub fn Page.bring_to(mut p: Page, may_stay: Stale) needs { nt.text.Shaper } {
     }
     if p.stale <= .Paint { p.styles.motion.containers_settled() }
     if may_stay == .Paint && !p.fragments.foreign.is_empty() && p.svg_boxes.is_none() { place_foreign(mut p) }
+}
+
+priv const MAX_UNTRACED: u64 = 4096
+
+/// Makes the shapes that floats turned out to have, and has those laid out again. Answers whether there were any.
+priv fn draw_outlines(mut p: Page) -> bool {
+    let wanted = p.boxes.take_wanted_outlines()
+    let any = false
+    for x in wanted {
+        if p.styles.outlines.find(x.key).is_none() {
+            if nt.paint.shape_image(p.images, p.styles, x.key.style) is .Coming | .Here { .. } {
+                if p.untraced.len() < MAX_UNTRACED && !p.untraced.any({ u => u.key == x.key && u.node == x.node }) { p.untraced.push(x) }
+                continue
+            }
+            p.styles.outlines.put(x.key, nt.paint.outline_of(p.styles, p.images, x))
+        }
+        p.content_changed(x.node)
+        any = true
+    }
+    any
 }
 
 /// Tells the fragments where each drawing puts its `foreignObject` elements.

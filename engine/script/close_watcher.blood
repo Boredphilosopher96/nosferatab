@@ -1,0 +1,108 @@
+/// `CloseWatcher`, which hears of Escape like dialogs and popovers do. Its place among them is in
+/// [[nt.page.Overlays]]. After Blink's core/html/closewatcher/close_watcher.cc.
+namespace nt.script
+
+const CLOSE_WATCH: u32 = 0x590e
+const CLOSE_HOOK: u32 = 0x590f
+const FIRE_AT: u32 = 0x5917
+
+/// `__closeWatch(id, what)`: 1 begins to watch, 0 stops, and 2 says that the page refused to close.
+fn close_watch(c: Call, args: [Arg]) needs { Js } {
+    let w = nt.page.Watcher { node: nt.base.NodeId.none(), is_popover: false, script: arg(args, 0).number.to_u32() }
+    let _ = c.host.page.with() { mut p => match arg(args, 1).number.to_u32() {
+        0 => p.overlays.unwatch(w)
+        1 => p.overlays.watch(w)
+        _ => { p.overlays.activated = false }
+    } }
+    Js.ret_undefined()
+}
+
+fn keep_close_hook(c: Call, args: [Arg]) needs { Js } {
+    let hook = Js.keep(Value { raw: arg(args, 0).handle })
+    let _ = c.host.with_web({ mut w => w.close_hook = .Some((c.world, hook)) })
+    Js.ret_undefined()
+}
+
+/// Asks a watcher of a script to close. Answers false if it stays.
+fn ask_script_to_close(h: Host, w: nt.page.Watcher) -> bool needs { Js } {
+    let .Some(.Some((world, hook))) = h.with_web({ mut x => x.close_hook }) else { return true }
+    let cancelable = h.page.with({ mut p => p.overlays.can_refuse() }) == .Some(true)
+    let args = [Js.number(w.script.to_f64()), Js.boolean(cancelable)]
+    call_plain(h, world, hook, args)
+    for v in args { Js.drop_value(v) }
+    // One that refused is still there, and has used up the user's last action.
+    h.page.with({ mut p => p.overlays.groups.any({ g => g.contains(w) }) && !p.overlays.activated && cancelable }) != .Some(true)
+}
+
+/// `__fireAt(event, target)` dispatches a trusted event at once. Answers whether it was canceled.
+fn fire_at_once(c: Call, args: [Arg]) needs { Js } {
+    let e = arg(args, 0)
+    let target = arg(args, 1).target()
+    let _ = c.host.realm({ mut r => r.events.set_trusted(e.at, true) })
+    Js.ret_bool(dispatch_along(c.host, e.at, [Step { target, shown: target }]))
+}
+
+pub const CLOSE_SETUP: str = r#"inside => {
+  const [watch, hook, fire] = ['__closeWatch', '__closeHook', '__fireAt'].map(name => inside[name].bind(inside));
+  const { AbortSignal, Event, EventTarget, TypeError, DOMException } = globalThis, { defineProperty } = Object, { apply } = Reflect;
+  const aborted = Object.getOwnPropertyDescriptor(AbortSignal.prototype, 'aborted').get, listen = EventTarget.prototype.addEventListener;
+  // Those that still watch, which keeps them alive.
+  const open = new Map();
+  let last = 0;
+  class CloseWatcher extends EventTarget {
+    #id = ++last; #isAsking = false; #isClosing = false;
+    constructor(options) {
+      const where = "Failed to construct 'CloseWatcher': ";
+      if (options !== undefined && options !== null && typeof options !== 'object' && typeof options !== 'function') throw new TypeError(`${where}The provided value is not of type 'CloseWatcherOptions'.`);
+      const signal = options?.signal;
+      let isAborted = false;
+      if (signal !== undefined) {
+        try { isAborted = apply(aborted, signal, []); } catch { throw new TypeError(`${where}Failed to read the 'signal' property from 'CloseWatcherOptions': Failed to convert value to 'AbortSignal'.`); }
+      }
+      if (!globalThis.document.defaultView) throw new DOMException(`${where}Cannot create a CloseWatcher in a detached window.`, 'InvalidStateError');
+      super();
+      if (isAborted) return;
+      open.set(this.#id, this);
+      watch(this.#id, 1);
+      if (signal) apply(listen, signal, ['abort', () => this.destroy(), { once: true }]);
+    }
+    requestClose() { this.#ask(true); }
+    close() {
+      if (!open.has(this.#id) || this.#isClosing) return;
+      this.#isClosing = true;
+      this.destroy();
+      fire(new Event('close'), this);
+    }
+    destroy() { if (open.delete(this.#id)) watch(this.#id, 0); }
+    #ask(cancelable) {
+      if (!open.has(this.#id) || this.#isAsking) return;
+      this.#isAsking = true;
+      let refused;
+      try { refused = fire(new Event('cancel', { cancelable }), this); } finally { this.#isAsking = false; }
+      if (refused) { if (open.has(this.#id)) watch(this.#id, 2); } else this.close();
+    }
+    static ask(id, cancelable) { open.get(id)?.#ask(cancelable); }
+  }
+  hook(CloseWatcher.ask);
+  delete CloseWatcher.ask;
+  for (const name of ['cancel', 'close']) {
+    const held = new WeakMap(), key = `on${name}`;
+    const { get, set } = Object.getOwnPropertyDescriptor({
+      get [key]() { return held.get(this)?.f ?? null; },
+      set [key](f) {
+        let h = held.get(this);
+        if (!h) {
+          if (typeof f !== 'function' && typeof f !== 'object' || f === null) return;
+          held.set(this, h = { f: null });
+          apply(listen, this, [name, e => { if (typeof h.f === 'function' && h.f.call(e.currentTarget, e) === false) e.preventDefault(); }]);
+        }
+        h.f = typeof f === 'function' || typeof f === 'object' ? f : null;
+      },
+    }, key);
+    defineProperty(CloseWatcher.prototype, key, { get, set, enumerable: true, configurable: true });
+  }
+  for (const name of ['close', 'destroy', 'requestClose']) defineProperty(CloseWatcher.prototype, name, { enumerable: true });
+  defineProperty(CloseWatcher.prototype, Symbol.toStringTag, { value: 'CloseWatcher', configurable: true });
+  defineProperty(CloseWatcher, 'length', { value: 0, configurable: true });
+  defineProperty(globalThis, 'CloseWatcher', { value: CloseWatcher, writable: true, configurable: true, enumerable: false });
+}"#

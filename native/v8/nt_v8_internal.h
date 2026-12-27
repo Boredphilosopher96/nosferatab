@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -183,7 +184,10 @@ struct Loan {
   uint32_t step = 0, list_at = 0;  // Wrapper::at of the list
   size_t list_count = 0;
   const World *owner = nullptr;  // of the script
-  uint32_t world = UINT32_MAX;
+  uint32_t seat = UINT32_MAX;  // the owner's, or one that no wrapper has
+  // `document.activeElement` when the host was last asked, 0 for null.
+  uint32_t active = kNotAsked;
+  static constexpr uint32_t kNotAsked = UINT32_MAX;
 };
 struct Interface {
   uint32_t blank = 0;          // the identity of a new object whose constructor has not answered yet
@@ -215,6 +219,7 @@ struct World {
   nt_v8_rt *rt;
   Group *group;
   uint32_t id;
+  uint32_t seat = 31;  // from its globals on, see nt_v8_rt::seats
   bool main;  // the first of its group
   bool worker = false;
   bool bequeaths = false;  // see nt_v8_bequeath
@@ -309,6 +314,7 @@ struct Module {
   v8::Global<v8::Module> handle;
   uint32_t world;
   std::string url;                          // for import.meta
+  std::string base;                         // where its imports start from, if that isn't the address
   std::vector<v8::Global<v8::Module>> to;  // until it is linked
   v8::Global<Value> json;                   // the export of a JSON module
 };
@@ -393,8 +399,10 @@ struct Kept { uint32_t tmpl, ready; };
 // each full collection, and has none for modules.
 // The text of a long script, see nt_v8_sources.cc.
 constexpr size_t kShareText = 2 << 10;
+struct Shared;
 struct SharedText {
-  std::string bytes;
+  std::shared_ptr<const Shared> all;
+  std::string_view bytes;
   size_t code;   // the first so many bytes are what V8 compiles, and after them comes at most a source map
   size_t units;  // of UTF-16 in the code
   bool is_ascii, is_latin;
@@ -443,6 +451,7 @@ struct nt_v8_rt {
   Local<v8::String> asked_name;     // what the current call asks for, see nt_v8_wants_name
   bool has_global = false;     // the global object's template is complete
   v8::ExternalMemoryAccounter outside;  // see nt_v8_weigh
+  int64_t weight = 0, light = 0;        // its bytes, now and after the last collection that they started
   std::vector<std::vector<Method *>> late;  // by group
   const Method *late_now = nullptr;  // the late member that scripts are being given
   bool probe = false;            // is_stand_in asks
@@ -458,10 +467,15 @@ struct nt_v8_rt {
   size_t live = 0;      // bytes in the heap at the last collection that was started here
   size_t unlittered = 0;  // the heap's size after the last collection of closed worlds
   size_t cleaned = 0;   // the heap's size after the last nt_v8_collect
+  size_t left = 0;      // the same after the last full collection, whoever began it
   std::array<Key, 256> keys;  // names of properties that the host has read lately
   bool litter = false;  // a world was closed since
   std::vector<Temp> temps;
   uint32_t serial = 0;
+  // One bit for each number that an open world with globals has to itself, so that wrappers can name theirs in a few
+  // bits. A world that finds none left asks the host for everything.
+  static constexpr uint32_t kSeats = 31;
+  uint32_t seats = 1u << kSeats;
   Loan loan;
   Frame *frame = nullptr;
   // The call in short form that the host is in, see quick_called, and its answer.
@@ -471,6 +485,7 @@ struct nt_v8_rt {
   Fresh fresh;
   std::vector<OwnScript> own_scripts;
   std::string terms;  // for the script that is compiled next
+  bool keeps_state = false;  // whether a page has [[nt_v8_task_state]]
   int64_t broken = -1;  // the group whose host call failed last
   bool shares = false;        // scripts of one page reach into another, as with frames
   World *asked = nullptr;     // while such a runtime converts arguments: whose member is called
