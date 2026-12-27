@@ -142,9 +142,13 @@ export class Runner {
   }
 }
 
+// The server takes other ports in each run, and some tests are named after an address.
+export const withoutPorts = (text) => text.replace(/(web-platform\.test):\d+/g, '$1');
+
 function unpack(text) {
   const { status, message, tests } = JSON.parse(text), out = {}, why = {};
-  for (const [name, state, reason] of tests) {
+  for (const [named, state, reason] of tests) {
+    const name = withoutPorts(named);
     let key = name;
     for (let i = 2; key in out; i++) key = `${name} #${i}`;
     out[key] = SUBTEST[state] ?? 'NOTRUN';

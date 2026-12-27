@@ -1,0 +1,194 @@
+/// `document.open`, `write` and `close` of the document that a window shows. After Blink's Document::open,
+/// write and close. Those of other documents are in documents.blood.
+namespace nt.script
+
+/// Whether text can go into the document without opening it anew: a script of the parser is running, or
+/// [[open_document]] made the parser. HTMLDocumentParser::HasInsertionPoint.
+priv fn has_insertion_point(h: Host) -> bool {
+    h.realm({ mut r => r.loader.running > 0 }) == .Some(true) || h.page.with({ mut p => p.takes_text() }) == .Some(true)
+}
+
+/// Throws if the page may not write, which `name` wants to do.
+priv fn refuses_writing(c: Call, name: view str) -> bool needs { Js } {
+    let h = c.host
+    let state = h.page.with({ mut p => (p.doc.is_xml(nt.dom.ROOT), p.no_writing > 0) }) ?? (false, false)
+    if state.0 {
+        Js.throw_dom("InvalidStateError", "Only HTML documents support $name().")
+        return true
+    }
+    if state.1 {
+        Js.throw_dom("InvalidStateError", "Custom Element constructor should not use $name().")
+        return true
+    }
+    if name != "close" && Js.entered() is .Some(e) && !has_same_origin(e, h) {
+        Js.throw_dom("SecurityError", "Can only call $name() on same-origin documents.")
+        return true
+    }
+    false
+}
+
+/// Whether the document hears right now that it has to go. One that is gone can be written again.
+priv fn is_unloading(h: Host) -> bool { is_leaving(h) && !is_detached(h) }
+
+/// `document.open`: empties the document and waits for what scripts write.
+pub fn open_document(c: Call) needs { Js, nt.text.Shaper } {
+    let h = c.host
+    // A document that a script of its own parser opens stays as it is, and so does one that is about to go.
+    if h.realm({ mut r => r.loader.running > 0 || r.loader.aborted }) != .Some(false) || is_unloading(h) { return }
+    if Js.entered() is .Some(e) && e.group != h.group && !is_detached(h) { take_address(h, e) }
+    drop_navigation(h)
+    let heard = h.page.with({ mut p => h.realm({ mut r => r.events.take_document(p.doc, nt.dom.ROOT) }) })
+    if heard is .Some(.Some(all)) { for v in all { Js.drop_value(v) } }
+    let _ = h.page.with() { mut p =>
+        remove_children(mut p, c, nt.dom.ROOT)
+        p.settle()
+        p.begin_written()
+    }
+    let _ = h.realm() { mut r =>
+        r.loader.phase = .Parsing
+        r.loader.is_halted = false
+        r.loader.blocking = .None
+        r.loader.waiting.clear()
+        r.loader.openings += 1
+        r.loader.is_quiet = r.loader.in_load
+    }
+    if h.realm({ mut r => r.loader.is_quiet }) != .Some(true) { expect_frame_load(h) }
+    settle_page(h)
+}
+
+/// The document gets the address of the one whose script opened it.
+priv fn take_address(h: Host, from: Host) {
+    let to = page_url(from)
+    // Its text stays that of the element's attribute.
+    if to.scheme == "about" && to.path == "srcdoc" { return }
+    to.fragment = ""
+    let base = from.page.with({ mut p => p.base_url.clone() }) ?? to.clone()
+    let _ = h.page.with() { mut p =>
+        p.base_url = if to.scheme == "about" { base.clone() } else { to.clone() }
+        p.url = to.clone()
+    }
+}
+
+/// Another document that is on its way doesn't come, and neither does anything else that was asked for.
+priv fn drop_navigation(h: Host) needs { Js, nt.text.Shaper } {
+    let is_coming = h.with_web({ mut w => w.history.wanted is .Some(n) && n.delta == 0 }) == .Some(true)
+        || h.page.with({ mut p => p.refresh is .Some(r) && r.seconds == 0 }) == .Some(true) || has_sending(h)
+    drop_script_urls(h, .None)
+    if around(h) is .Some(a) {
+        drop_script_urls(a.host, .Some(a.node))
+        let _ = with_subframe(a.host, a.node, { mut f => is_coming = is_coming || f.arriving.is_some() })
+        if is_coming {
+            stop_arriving(a.host, a.node)
+            let _ = with_subframe(a.host, a.node, { mut f => f.coming = .None })
+        }
+        // The next document gets a window of its own.
+        let _ = with_subframe(a.host, a.node, { mut f => f.is_bare = false })
+    }
+    let _ = h.with_web({ mut w => w.history.sending.clear() })
+    if is_coming { stop_loading(h) }
+}
+
+/// How often `document.open` started the document over, each time with a load of its own.
+pub fn openings(h: Host) -> u32 { h.realm({ mut r => r.loader.openings }) ?? 0 }
+
+/// `document.close`, for a document that [[open_document]] opened. The events of a finished load
+/// fire before this returns, unless something is still loading.
+pub fn close_document(h: Host) needs { Js, nt.text.Shaper } {
+    if h.realm({ mut r => r.loader.is_parsing() }) != .Some(true) { return }
+    let written = h.page.with() { mut p =>
+        if p.written { p.end_written() }
+        p.written
+    }
+    // Inside a script of the text, the call that runs the script goes on to the end.
+    let running = h.realm({ mut r => r.loader.running }) ?? 0
+    if written == .Some(true) && running == 0 && !is_inside_parser(h) { while advance_load(h) {} }
+}
+
+/// Whether a script of the parser is running, and not only waited for.
+priv fn is_inside_parser(h: Host) -> bool {
+    let waits = h.realm({ mut r => r.loader.blocking.is_some() }) ?? false
+    !waits && (h.page.with({ mut p => p.is_in_script() }) ?? false)
+}
+
+/// `document.write`. Scripts in the text run before this returns.
+pub fn write_document(c: Call, text: view str) needs { Js, nt.text.Shaper } {
+    let h = c.host
+    if !has_insertion_point(h) {
+        if h.realm({ mut r => r.loader.external || r.loader.aborted }) != .Some(false) || is_unloading(h) { return }
+        open_document(c)
+    }
+    let waits = h.realm({ mut r => (r.loader.blocking.is_some(), r.loader.running > 0) }) ?? (false, false)
+    if waits.0 && (waits.1 || h.page.with({ mut p => p.written }) != .Some(true)) {
+        let _ = h.page.with({ mut p => p.write_later(text) })
+        return
+    }
+    if h.page.with({ mut p => p.written }) == .Some(true) && !is_inside_parser(h) {
+        let _ = h.page.with({ mut p => p.append_written(text) })
+        let _ = advance_parser(h)
+        return
+    }
+    let got = h.page.with({ mut p => p.write(text) })
+    while true {
+        settle_page(h)
+        match got {
+            .Some(.Script { node, line }) => if !run_parsed(h, node, line, true) { return }
+            .Some(.Custom) => make_parsed(h, true)
+            .Some(.Placed) => {}
+            _ => { return }
+        }
+        got = h.page.with({ mut p => p.advance() })
+    }
+}
+
+/// `window.stop()` while the document is parsed: the rest of it never comes. Document::CancelParsing.
+fn stop_parser(h: Host) needs { Js, nt.text.Shaper } {
+    if h.realm({ mut r => r.loader.is_parsing() }) != .Some(true) || is_worker(h) { return }
+    let _ = h.page.with({ mut p => p.stop_parser() })
+    let _ = h.realm() { mut r =>
+        r.loader.phase = .Done
+        r.loader.blocking = .None
+        r.loader.waiting.clear()
+        r.loader.openings += 1
+        r.loader.aborted = true
+        r.keep_jobs({ j => !(j is .Script { .. } | .Streamed { .. }) })
+        r.loader.is_halted = true
+    }
+    set_ready(h, .Complete)
+}
+
+/// The document is on its way elsewhere: no more of it is read and `load` never comes, but what was asked for
+/// still arrives, and scripts that wait for nobody run. After Document::CancelParsing.
+fn stop_reading(h: Host) needs { Js, nt.text.Shaper } {
+    if is_worker(h) { return }
+    let was_parsing = h.realm({ mut r => r.loader.is_parsing() }) == .Some(true)
+    let was_loading = h.realm() { mut r =>
+        if r.loader.phase is .Idle | .Done { return false }
+        r.loader.phase = .Done
+        r.loader.is_halted = true
+        r.loader.blocking = .None
+        r.loader.waiting.retain({ w => w.order != .Defer })
+        if was_parsing {
+            r.loader.openings += 1
+            r.loader.aborted = true
+        }
+        true
+    }
+    if was_loading != .Some(true) { return }
+    if was_parsing { let _ = h.page.with({ mut p => p.stop_parser() }) }
+    settle_page(h)
+    set_ready(h, .Complete)
+}
+
+/// `window.stop()` once all is parsed. What waits for its turn never gets one. FrameLoader::StopAllLoaders.
+fn halt_load(h: Host) needs { Js } {
+    let was_loading = h.realm() { mut r =>
+        if r.loader.phase is .Idle | .Done { return false }
+        r.loader.phase = .Done
+        r.loader.is_halted = true
+        r.loader.blocking = .None
+        r.loader.waiting.clear()
+        r.keep_jobs({ j => !(j is .Script { .. } | .Streamed { .. }) })
+        true
+    }
+    if was_loading == .Some(true) { set_ready(h, .Complete) }
+}
