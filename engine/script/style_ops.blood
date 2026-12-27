@@ -37,6 +37,14 @@ priv fn face_only(name: view str) -> Option<str> {
 /// numbers `NT_V8_STYLE_PUT` and `NT_V8_STYLE_SET` in nt_v8.h.
 pub const STYLE_QUICK_NAMED: u32 = 0x51d
 pub const STYLE_QUICK_SET: u32 = 0x51e
+/// The same for reading, by [[quick_style_read]]: `NT_V8_STYLE_READ` and `NT_V8_STYLE_ASK`.
+pub const STYLE_QUICK_READ: u32 = 0x51b
+pub const STYLE_QUICK_ASK: u32 = 0x51c
+
+/// Bits in `pad` of the node that the shim names for its `style`: that the computed one is meant, and that other
+/// pages share the runtime, among which one can be around this one.
+priv const COMPUTED: u32 = 1
+priv const FRAMED: u32 = 2
 
 /// Answers of [[quick_style]], in the lowest two bits: the operation itself has to run, or it is done.
 priv const NOT_DONE: i32 = 1
@@ -224,7 +232,23 @@ priv fn named(prop: nt.css.PropId, name: view str) -> nt.style.PropertyName {
     nt.style.PropertyName { prop, own: nt.base.Atom.none(), older: is_older_script_name(name, prop) }
 }
 
-@inline pub fn is_quick_op(op: u32) -> bool { op == STYLE_QUICK_NAMED || op == STYLE_QUICK_SET }
+@inline pub fn is_quick_op(op: u32) -> bool { op >= STYLE_QUICK_READ && op <= STYLE_QUICK_SET }
+@inline pub fn is_quick_read(op: u32) -> bool { op == STYLE_QUICK_READ || op == STYLE_QUICK_ASK }
+
+/// Bit of what a short call tells of a name: it is an older one, which takes other values.
+priv const OLDER: i32 = 0x1_0000
+
+/// The property that the first argument of a short call names, and what the shim should send along the next time.
+/// None for no property, and for one that only the long way knows.
+@inline priv fn quick_name(c: Call, args: [Arg], name: view str) -> Option<(nt.style.PropertyName, i32)> {
+    let known = arg(args, 0).pad.to_i32()
+    if known != 0 { return .Some((nt.style.PropertyName { prop: nt.css.PropId { raw: ((known & 0xffff) - 1).to_u16() }, own: nt.base.Atom.none(), older: known & OLDER != 0 }, known)) }
+    let is_css = c.op == STYLE_QUICK_SET || c.op == STYLE_QUICK_ASK
+    let prop = if is_css { nt.css.prop_find(name)? } else { style_property(name)? }
+    if prop.is_internal() || prop == nt.css.PropId.unknown() { return .None }
+    let a = named(prop, name)
+    .Some((a, prop.raw.to_i32() + 1 + (if a.older { OLDER } else { 0 })))
+}
 
 /// Sets a property of an element's style with nothing around it: no frame for an answer, no list of what to settle.
 /// Scripts do little as often as this. `c.this` is the element. The first argument is the name, with what
@@ -232,13 +256,7 @@ priv fn named(prop: nt.css.PropId, name: view str) -> nt.style.PropertyName {
 /// two bits what the name means: one more than the number of the property, or 0 for no property.
 pub fn quick_style(c: Call, args: [Arg], text: view str) -> i32 {
     let name = arg_text(args, 0, text)
-    let known = arg(args, 0).pad
-    let prop = if known != 0 { nt.css.PropId { raw: ((known - 1) & 0xffff).to_u16() } } else {
-        let found = if c.op == STYLE_QUICK_NAMED { style_property(name) } else { nt.css.prop_find(name) }
-        let .Some(p) = found else { return NOT_DONE }
-        if p.is_internal() || p == nt.css.PropId.unknown() { return NOT_DONE }
-        p
-    }
+    let .Some((a, means)) = quick_name(c, args, name) else { return NOT_DONE }
     let value = arg(args, 1)
     let number: Option<f64> = if value.kind == NUMBER { .Some(value.number) } else { .None }
     let done = c.host.page.with() { mut p =>
@@ -246,10 +264,43 @@ pub fn quick_style(c: Call, args: [Arg], text: view str) -> i32 {
         if n.is_none() || p.owes_frame { return nt.css.Quick.No }
         // The first change after an update may be one that the trace names, and only the long way can say who made it.
         let may_change = p.stale == .Style || c.host.realm({ mut r => r.trace.skip != 0 }) == .Some(true)
-        let own = if prop == nt.css.PropId.custom() { p.names.intern(name) } else { nt.base.Atom.none() }
-        p.quick_style(n, nt.style.PropertyName { prop, own, older: is_older_script_name(name, prop) }, arg_text(args, 1, text), number, may_change)
+        if a.prop == nt.css.PropId.custom() { a.own = p.names.intern(name) }
+        p.quick_style(n, a, arg_text(args, 1, text), number, may_change)
     } ?? .No
-    (if done == .No { NOT_DONE } else { DONE }) + (prop.raw.to_i32() + 1) * 4
+    (if done == .No { NOT_DONE } else { DONE }) + means * 4
+}
+
+/// Reads a property of an element's inline or computed style with as little around it, and answers with [[Js.ret_text]].
+/// Leaves everything to the long way as long as styles or boxes are out of date, so this changes nothing.
+pub fn quick_style_read(c: Call, args: [Arg], text: view str) -> i32 needs { Js, nt.text.Shaper } {
+    let name = arg_text(args, 0, text)
+    let .Some((a, means)) = quick_name(c, args, name) else { return NOT_DONE }
+    if c.this.pad & FRAMED != 0 && around(c.host).is_some() { return NOT_DONE }
+    let is_done = c.host.page.with() { mut p =>
+        let n = arg_node(p, c.this)
+        if n.is_none() || p.owes_frame { return false }
+        if c.this.pad & COMPUTED != 0 {
+            if p.doc.node(n).flags & nt.dom.CONNECTED == 0 || !p.is_settled(if nt.page.asks_layout(a.prop) { .Paint } else { .Layout }) { return false }
+            Js.ret_text(if a.prop == nt.css.PropId.custom() { p.resolved_value(n, .None, name) } else { p.resolved_prop(n, .None, a.prop) })
+            return true
+        }
+        if p.doc.style_state(n) == .Text {
+            if p.doc.attr(n, nt.base.names.STYLE).is_some() { return false }
+            Js.ret_text("")
+            return true
+        }
+        if a.prop == nt.css.PropId.custom() {
+            // A name that nothing on the page has yet.
+            let .Some(own) = p.names.find(name) else {
+                Js.ret_text("")
+                return true
+            }
+            a.own = own
+        }
+        Js.ret_text(nt.style.property_value(p.styles.inline.of(p.doc, n), a))
+        true
+    } ?? false
+    (if is_done { DONE } else { NOT_DONE }) + means * 4
 }
 
 /// The pseudo-element that `getComputedStyle` was asked for. `None` for one that doesn't exist, whose
@@ -301,7 +352,7 @@ priv fn computed_call(mut p: nt.page.Page, c: Call, n: nt.base.NodeId, pseudo: v
             if prop.is_internal() { return Js.ret_text("") }
             Js.ret_text(if prop == nt.css.PropId.custom() { p.resolved_value(n, kind, word) } else { p.resolved_prop(n, kind, prop) })
         }
-        STYLE_LENGTH => Js.ret_number(if pseudo_of(mut p, n, pseudo).is_none() || p.doc.node(n).flags & nt.dom.CONNECTED == 0 { 0.0 } else { (nt.css.computed_prop_count() + listed_customs(mut p, n, pseudo).len()).to_f64() })
+        STYLE_LENGTH => Js.ret_number(if p.doc.node(n).flags & nt.dom.CONNECTED == 0 || pseudo_of(mut p, n, pseudo).is_none() { 0.0 } else { (nt.css.computed_prop_count() + listed_customs(mut p, n, pseudo).len()).to_f64() })
         STYLE_ITEM | STYLE_INDEX => {
             let i = arg_u32(args, 0).to_u64()
             if pseudo_of(mut p, n, pseudo).is_none() || p.doc.node(n).flags & nt.dom.CONNECTED == 0 { return if c.op == STYLE_INDEX { Js.ret_missing() } else { Js.ret_text("") } }
@@ -348,6 +399,10 @@ priv fn style_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) ne
         return
     }
     // The shim knows the `style` of a node as the node itself.
+    if c.this.kind == NODE && c.this.pad & COMPUTED != 0 {
+        if c.op == STYLE_RULE { return Js.ret_null() }
+        return computed_call(mut p, c, arg_node(p, c.this), "", args, text)
+    }
     if c.this.kind == NODE { return own_style_call(mut p, c, arg_node(p, c.this), args, text) }
     let found = with_row(c) { mut row =>
         match row.what {

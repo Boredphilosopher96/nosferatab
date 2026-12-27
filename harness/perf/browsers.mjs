@@ -23,7 +23,7 @@ export function tool(name) {
   return exe;
 }
 
-function fetchLightpanda() {
+export function fetchLightpanda() {
   const { version, source, builds } = VERSIONS.lightpanda;
   const { file, sha256 } = builds[PLATFORM] ?? {};
   if (!file) throw new Error(`no pinned Lightpanda for ${PLATFORM}`);

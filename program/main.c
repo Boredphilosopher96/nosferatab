@@ -6,8 +6,6 @@
 
 #include "nosferatab.h"
 
-void nt_v8_use_reserve(void (*give_back)(void));
-void nosferatab_large_rest(void);
 void nt_v8_use_snapshot(const uint8_t *data, size_t len);
 /* From tools/build.sh. The first of its two builds has none. */
 #ifdef NOSFERATAB_SNAPSHOT
@@ -41,7 +39,6 @@ int main(int argc, char **argv) {
     at += n;
   }
   nosferatab_trap_source(blood_last_trap_msg);
-  nt_v8_use_reserve(nosferatab_large_rest);
 #ifdef NOSFERATAB_SNAPSHOT
   nt_v8_use_snapshot(snapshot, (size_t)(snapshot_end - snapshot));
 #endif
