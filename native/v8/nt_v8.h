@@ -145,7 +145,7 @@ typedef struct {
   uint32_t script, pad; /* V8's number of the script, or 0 */
 } nt_v8_failure;
 /* A place in a script. `line` and `column` count from 1, and are 0 when unknown. */
-typedef struct { nt_v8_text url, function; uint32_t line, column; } nt_v8_site;
+typedef struct { nt_v8_text url, function; uint32_t line, column; int32_t position; uint32_t pad; } nt_v8_site; /* `position` is -1 when not asked */
 /* `kind` is the order of nt.script.UncaughtKind. For a script that was stopped, `world` is the limit in
  * ms, and `stack` is the name of its function. */
 typedef struct { uint32_t kind, world; nt_v8_val promise; nt_v8_failure failure; } nt_v8_uncaught;
@@ -382,6 +382,9 @@ NT_API nt_v8_packet *nt_v8_packet_of(const uint8_t *bytes, size_t len);
  * `C`. `save(object)` answers with what to clone in its place and throws for an object that only looks like
  * one, and `make` turns that into an object again. */
 NT_API nt_v8_val nt_v8_clone_maker(nt_v8_rt *, uint32_t world);
+/* A function of JavaScript that reads a value, or sets it if it is given one. Promises bring back the value
+ * of when they were waited for. It is `undefined` again once the microtasks of a task have run. */
+NT_API nt_v8_val nt_v8_task_state(nt_v8_rt *, uint32_t world);
 /* The bytes of an ArrayBuffer, a SharedArrayBuffer or a view, lent until JavaScript runs. Returns 0
  * for any other value. */
 NT_API int32_t nt_v8_buffer(nt_v8_rt *, nt_v8_val, nt_v8_text *out);

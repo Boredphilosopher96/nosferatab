@@ -310,6 +310,7 @@ struct Module {
   v8::Global<v8::Module> handle;
   uint32_t world;
   std::string url;                          // for import.meta
+  std::string base;                         // where its imports start from, if that isn't the address
   std::vector<v8::Global<v8::Module>> to;  // until it is linked
   v8::Global<Value> json;                   // the export of a JSON module
 };
@@ -478,6 +479,7 @@ struct nt_v8_rt {
   Fresh fresh;
   std::vector<OwnScript> own_scripts;
   std::string terms;  // for the script that is compiled next
+  bool keeps_state = false;  // whether a page has [[nt_v8_task_state]]
   int64_t broken = -1;  // the group whose host call failed last
   bool shares = false;        // scripts of one page reach into another, as with frames
   World *asked = nullptr;     // while such a runtime converts arguments: whose member is called
