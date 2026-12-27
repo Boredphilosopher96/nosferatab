@@ -53,7 +53,7 @@ namespace {
 // `style`, once a script has asked for it.
 // The `style` and the `classList` of a node are of the shim alone: they have no identity, the node in kHeld, and their
 // Own in kOwn. The first keeps the second in kNext. What `getComputedStyle` answers is one too, a new one each time,
-// which nothing keeps. So is a DOMRect that the host answers with, but it has no node: its four doubles are the bytes of
+// which nothing keeps, with the pseudo-element in kNext if it has one. So is a DOMRect that the host answers with, but it has no node: its four doubles are the bytes of
 // a string in kNext, since V8 finds no other so small thing to keep them in at once.
 enum Own { kOwnStyle = 1, kOwnClasses = 2, kOwnComputed = 3, kOwnRect = 4 };
 enum { kSelf, kNext, kHeld, kNode, kOwn, kFields };
@@ -234,6 +234,12 @@ const Identity *own_owner(v8::Isolate *iso, Local<v8::Object> o) {
 }
 // Whether this is the interface of styles, as far as one is of the shim.
 inline bool is_style(const nt_v8_rt *rt, uint32_t iface) { return iface == rt->own_iface[kOwnStyle - 1] || iface == rt->own_iface[kOwnComputed - 1]; }
+// How the host tells the style of a node from what `getComputedStyle` answered for it, see NT_V8_COMPUTED.
+uint32_t style_kind(Local<v8::Object> o) {
+  uint32_t pseudo = 0;
+  if (!is_own(o, kOwnComputed)) return 0;
+  return field(o, kNext, &pseudo) ? NT_V8_COMPUTED | pseudo : NT_V8_COMPUTED;
+}
 uint32_t own_iface(const nt_v8_rt *rt, Local<v8::Object> o) {
   uint32_t what = kOwnStyle;
   field(o, kOwn, &what);
@@ -243,15 +249,17 @@ void identify(nt_v8_rt *rt, Local<v8::Object> o, const Wrapper *who) {
   o->SetInternalField(kSelf, v8::Integer::NewFromUnsigned(rt->iso, who ? who->at : 0));
 }
 
-// What a node's wrapper says about itself in one number: the id, a code for `nodeType`, and the world
-// unless it is a high one or closed.
-constexpr uint32_t kIdBits = 23, kTypeBits = 4, kNoWorld = 15;
+// What a node's wrapper says about itself in one number: the id, a code for `nodeType`, and the seat of
+// the world unless it has none or closed. Worlds are never numbered twice, so a browser that runs a while
+// has high numbers. Seats are few and go from a closed world to a new one.
+constexpr uint32_t kIdBits = 22, kTypeBits = 4, kNoSeat = nt_v8_rt::kSeats;
+static_assert(kIdBits + kTypeBits + 5 == 31 && kNoSeat == 31);
 constexpr uint8_t kTypes[1 << kTypeBits] = {0, 1, 3, 7, 8, 9, 10, 11, 4, 2};
-uint32_t near_of(nt_v8_rt *rt, const Identity &who, uint32_t world) {
+uint32_t near_of(nt_v8_rt *rt, const Identity &who, uint32_t seat) {
   uint32_t type = 0, own = rt->interfaces[who.iface].type;
   while (kTypes[type] != own) type++;
-  if (who.id >> kIdBits) world = kNoWorld;
-  return (who.id & ((1u << kIdBits) - 1)) | type << kIdBits | std::min(world, kNoWorld) << (kIdBits + kTypeBits);
+  if (who.id >> kIdBits) seat = kNoSeat;
+  return (who.id & ((1u << kIdBits) - 1)) | type << kIdBits | seat << (kIdBits + kTypeBits);
 }
 void set_near(nt_v8_rt *rt, Local<v8::Object> o, uint32_t near) { o->SetInternalField(kNode, v8::Integer::New(rt->iso, int32_t(near << 1) >> 1)); }
 // Reads it back from the wrapper of a node. False if a constructor has not given it an identity yet.
@@ -284,7 +292,7 @@ void disown(nt_v8_rt *rt, Wrapper *w) {
   if (!o.IsEmpty()) {
     identify(rt, o, nullptr);
     if (w->only) o->SetInternalField(kHeld, v8::Undefined(rt->iso));
-    if (w->is_node) set_near(rt, o, near_of(rt, *w, kNoWorld));
+    if (w->is_node) set_near(rt, o, near_of(rt, *w, kNoSeat));
   }
   rt->wrappers.give(w);
 }
@@ -460,8 +468,8 @@ Wrapper *bind(World *w, Local<v8::Object> o, uint32_t iface, bool is_node, uint3
   r->world = w->id;
   r->handle.Reset(w->rt->iso, o);
   set_new(o, kSelf, r->at);
-  if (is_node) set_new(o, kNode, near_of(w->rt, *r, w->id));
-  else if (w->rt->interfaces[iface].type) set_new(o, kNode, near_of(w->rt, *r, kNoWorld));  // an attribute, whose `nodeType` is known too
+  if (is_node) set_new(o, kNode, near_of(w->rt, *r, w->seat));
+  else if (w->rt->interfaces[iface].type) set_new(o, kNode, near_of(w->rt, *r, kNoSeat));  // an attribute, whose `nodeType` is known too
   r->handle.SetWeak(r, wrapper_died, v8::WeakCallbackType::kParameter);
   return r;
 }
@@ -832,13 +840,22 @@ bool call_host(World *w, const Method *m, uint32_t op, Local<Value> self, v8::Re
     f.serial = ++rt->serial & 0x7fffffff;
     call.self.handle = kTemp | uint64_t(f.serial) << 32 | kSelfTemp;
     if (Local<v8::Object> o = self.As<v8::Object>(); call.self.kind == NT_V8_OBJECT && !call.self.len && self->IsObject() && is_wrapper(o) && is_own(o))
-      if (const Identity *who = own_owner(rt->iso, o)) { call.self.kind = NT_V8_NODE; call.self.at = who->id; call.self.len = who->extra; call.self.pad = is_own(o, kOwnComputed) ? NT_V8_COMPUTED : 0; }
+      if (const Identity *who = own_owner(rt->iso, o)) { call.self.kind = NT_V8_NODE; call.self.at = who->id; call.self.len = who->extra; call.self.pad = style_kind(o); }
   }
   rt->asked = nullptr;
+  // Reading a node neither changes nor makes a list, so a loop over one goes on with what it has.
+  Loan before;
+  if (sure && m->kind == NT_V8_GETTER && op < NT_V8_CHILD_NODES) before = rt->loan;
   rt->loan = {};
   rt->frame = &f;
   if (!rt->host(&call, args, argc, text.data(), text.size())) stop_broken(w);
   rt->loan = f.loan;
+  if (before.list && before.owner == f.loan.owner && !f.loan.list) {
+    rt->loan.list = before.list;
+    rt->loan.step = before.step;
+    rt->loan.list_at = before.list_at;
+    rt->loan.list_count = before.list_count;
+  }
   rt->frame = f.outer;
   rt->asked = asked;
   for (nt_v8_val v : f.read) drop(rt, v);
@@ -1057,8 +1074,7 @@ bool style_set(nt_v8_rt *rt, uint32_t op, Local<v8::Object> self, Local<v8::Stri
 // Reads a property of an inline or a computed style the short way, see NT_V8_STYLE_READ. The host only does that
 // while nothing has to be brought up to date for it, so the tree stays lent here too.
 bool style_read(nt_v8_rt *rt, uint32_t op, Local<v8::Object> self, Local<v8::String> name, v8::ReturnValue<Value> rv) {
-  bool computed = is_own(self, kOwnComputed);
-  if (!computed && !is_own(self, kOwnStyle)) return false;
+  if (!is_own(self, kOwnComputed) && !is_own(self, kOwnStyle)) return false;
   const Identity *who = own_owner(rt->iso, self);
   if (!who) return false;
   if (rt->waiting.count) nt_send_waiting(rt);
@@ -1082,7 +1098,7 @@ bool style_read(nt_v8_rt *rt, uint32_t op, Local<v8::Object> self, Local<v8::Str
   }
   Frame f{nullptr, w, &rv};
   f.outer = rt->frame;
-  nt_v8_call call{rt, rt->user, w->group->page, w->id, op, {NT_V8_NODE, who->id, who->extra, (computed ? NT_V8_COMPUTED : 0) | (rt->shares ? NT_V8_FRAMED : 0), 0, 0}};
+  nt_v8_call call{rt, rt->user, w->group->page, w->id, op, {NT_V8_NODE, who->id, who->extra, style_kind(self) | (rt->shares ? NT_V8_FRAMED : 0), 0, 0}};
   rt->frame = &f;
   int32_t done = rt->host(&call, &a, 1, text, a.len);
   rt->frame = f.outer;
@@ -1227,7 +1243,7 @@ std::vector<v8::CFunction> fast_forms(const Method &m) {
 // be kept for it, since it can't run a script here. When anything is unusual, the ordinary call follows.
 inline bool quick_id(const World *w, Local<v8::Object> o, uint32_t *id) {
   uint32_t n;
-  if (!near(o, &n) || n >> (kIdBits + kTypeBits) != w->id) return false;
+  if (!near(o, &n) || n >> (kIdBits + kTypeBits) != w->seat) return false;
   *id = n & ((1u << kIdBits) - 1);
   return true;
 }
@@ -1328,7 +1344,7 @@ bool quick_answer(const Method &m, const v8::FunctionCallbackInfo<Value> &info) 
   nt_v8_rt *rt = m.rt;
   World *w = calling_world(rt);
   size_t argc = m.args.size();
-  if (!w || w->id >= kNoWorld || uint32_t(info.Length()) < m.required || argc > 2) return false;
+  if (!w || w->seat == kNoSeat || uint32_t(info.Length()) < m.required || argc > 2) return false;
   nt_v8_call call{rt, rt->user, w->group->page, w->id, m.op | NT_V8_QUICK, {}};
   // V8 has checked that the receiver is an object of ours.
   if (!quick_id(w, info.This(), &call.self.at)) return false;
@@ -1418,7 +1434,7 @@ inline bool answer_node(const World &w, uint32_t id, const Info &info) {
 }
 static_assert(sizeof(nt_v8_tree_node) == 32 && offsetof(nt_v8_tree_node, kind) == 28 && offsetof(nt_v8_tree_node, flags) == 30);
 constexpr uint8_t kDocumentKind = 1, kElementKind = 3;  // of nt.dom.Kind
-constexpr uint16_t kConnected = 1, kCdata = 8, kPrefixed = 16384;  // of nt.dom
+constexpr uint16_t kConnected = 1, kCdata = 8, kClosed = 8, kPrefixed = 16384;  // of nt.dom
 template <char What>
 bool near_answer(const v8::FunctionCallbackInfo<Value> &info) {
   uint32_t self;
@@ -1429,7 +1445,7 @@ bool near_answer(const v8::FunctionCallbackInfo<Value> &info) {
   }
   const Loan &t = static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0))->loan;
   uint32_t id = self & ((1u << kIdBits) - 1);
-  if (self >> (kIdBits + kTypeBits) != t.world || id >= t.count) return false;
+  if (self >> (kIdBits + kTypeBits) != t.seat || id >= t.count) return false;
   const World &w = *t.owner;
   const nt_v8_tree_node &n = t.nodes[id];
   auto element = [&](uint32_t at, auto next) {
@@ -1503,7 +1519,7 @@ inline const nt_v8_tree_node *lent_node(const Loan &t, Local<v8::Object> self) {
   uint32_t v;
   if (!near(self, &v)) return nullptr;
   uint32_t id = v & ((1u << kIdBits) - 1);
-  return v >> (kIdBits + kTypeBits) != t.world || id >= t.count ? nullptr : &t.nodes[id];
+  return v >> (kIdBits + kTypeBits) != t.seat || id >= t.count ? nullptr : &t.nodes[id];
 }
 static_assert(sizeof(nt_v8_element) == 32 && offsetof(nt_v8_element, style) == 28 && sizeof(nt_v8_attr) == 12);
 // Whether the node may be in an XML document, whose HTML elements keep the case of names.
@@ -1716,12 +1732,22 @@ void style_got(const v8::FunctionCallbackInfo<Value> &info) {
   if (o.IsEmpty()) return member_called(info);
   info.GetReturnValue().Set(o);
 }
-// `getComputedStyle` of an element without a pseudo-element. The object is of the window whose function this is.
+// `getComputedStyle` of an element, or of what is before or after its content, in the usual spelling. The object is of the window whose function this is.
 void computed_got(const v8::FunctionCallbackInfo<Value> &info) {
   v8::Isolate *iso = info.GetIsolate();
   auto *rt = static_cast<nt_v8_rt *>(iso->GetData(0));
   World *w = calling_world(rt);
-  bool plain = info.Length() == 1 || (info.Length() == 2 && info[1]->IsNullOrUndefined());
+  uint32_t pseudo = 0;
+  if (info.Length() == 2 && info[1]->IsString()) {
+    Local<v8::String> s = info[1].As<v8::String>();
+    uint8_t name[8];
+    int len = s->Length();
+    if (len > int(sizeof name) || !s->IsOneByte()) return member_called(info);
+    s->WriteOneByte(iso, 0, uint32_t(len), name);
+    std::string_view asked(reinterpret_cast<char *>(name), size_t(len));
+    pseudo = asked == "::before" ? NT_V8_BEFORE : asked == "::after" ? NT_V8_AFTER : 0;
+  }
+  bool plain = info.Length() == 1 || (info.Length() == 2 && (pseudo || info[1]->IsNullOrUndefined()));
   if (!plain || !w || !info[0]->IsObject() || !is_wrapper(info[0].As<v8::Object>())) return member_called(info);
   Local<v8::Object> of = info[0].As<v8::Object>();
   const Identity *who = identity(iso, of);
@@ -1730,6 +1756,7 @@ void computed_got(const v8::FunctionCallbackInfo<Value> &info) {
   Local<v8::Object> o = own_blank(w, kOwnComputed);
   if (o.IsEmpty()) return member_called(info);
   o->SetInternalField(kHeld, of);
+  if (pseudo) o->SetInternalField(kNext, v8::Integer::NewFromUnsigned(iso, pseudo));
   info.GetReturnValue().Set(o);
 }
 // `classList` of an element. The element has no field left for it, so its `style` keeps it.
@@ -1778,6 +1805,57 @@ bool class_answer(const v8::FunctionCallbackInfo<Value> &info) {
 void class_asked(const v8::FunctionCallbackInfo<Value> &info) {
   if (!class_answer(info)) member_called(info);
 }
+// Members that need a little more of the lent tree than near_answer has.
+bool tree_answer(const v8::FunctionCallbackInfo<Value> &info, uint32_t op) {
+  auto *rt = static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0));
+  const Loan &t = rt->loan;
+  const nt_v8_tree_node *n = lent_node(t, info.This());
+  if (!n) return false;
+  switch (op) {
+    case NT_V8_NODE_VALUE:
+      if (n->kind != kElementKind && n->kind != kDocumentKind) return false;
+      info.GetReturnValue().SetNull();
+      return true;
+    case NT_V8_CONTAINS: {
+      if (!info.Length()) return false;
+      if (info[0]->IsNullOrUndefined()) { info.GetReturnValue().Set(false); return true; }
+      if (!info[0]->IsObject() || !is_wrapper(info[0].As<v8::Object>())) return false;
+      const nt_v8_tree_node *at = lent_node(t, info[0].As<v8::Object>());
+      if (!at) return false;
+      while (at != n && at->parent) at = &t.nodes[at->parent];
+      info.GetReturnValue().Set(at == n);
+      return true;
+    }
+    case NT_V8_SHADOW_ROOT: {
+      if (n->kind != kElementKind) return false;
+      uint32_t root = t.elements[n->data].shadow;
+      return answer_node(*t.owner, root && t.nodes[root].flags & kClosed ? 0 : root, info);
+    }
+    case NT_V8_HEAD: {
+      if (n != &t.nodes[kDocument]) return false;
+      uint32_t at = n->first;
+      while (at && t.nodes[at].kind != kElementKind) at = t.nodes[at].next;
+      const nt_v8_tree_node &top = t.nodes[at];
+      if (!at || top.name != NT_V8_HTML_NAME || top.ns != kHtmlNs) return false;
+      for (at = top.first; at; at = t.nodes[at].next) {
+        const nt_v8_tree_node &c = t.nodes[at];
+        if (c.kind == kElementKind && c.name == NT_V8_HEAD_NAME && c.ns == kHtmlNs) return answer_node(*t.owner, at, info);
+      }
+      return false;
+    }
+    case NT_V8_DEFAULT_VIEW: {
+      World *w = calling_world(rt);
+      if (n != &t.nodes[kDocument] || w != t.owner) return false;
+      info.GetReturnValue().Set(w->context.Get(rt->iso)->Global());
+      return true;
+    }
+  }
+  return false;
+}
+template <uint32_t Op>
+void tree_called(const v8::FunctionCallbackInfo<Value> &info) {
+  if (!tree_answer(info, Op)) member_called(info);
+}
 // `onclick = f` and the like. Frameworks set the same function again on every render, which changes
 // nothing: a node keeps its handler for as long as it is set.
 void handler_called(const v8::FunctionCallbackInfo<Value> &info) {
@@ -1821,6 +1899,13 @@ v8::FunctionCallback callback_of(const Method &m) {
   if (uint32_t side = m.op & ~0x40000000u; side >= NT_V8_RECT_X && side <= NT_V8_RECT_BOTTOM) return m.kind == NT_V8_SETTER ? side_set : side_got;
   if (m.op == NT_V8_STYLE_GET && m.kind == NT_V8_METHOD) return style_asked;
   if (m.op == NT_V8_COMPUTED_STYLE && m.kind == NT_V8_METHOD) return computed_got;
+  if (m.op == NT_V8_CONTAINS && m.kind == NT_V8_METHOD) return tree_called<NT_V8_CONTAINS>;
+  if (m.kind == NT_V8_GETTER) switch (m.op) {
+    case NT_V8_NODE_VALUE: return tree_called<NT_V8_NODE_VALUE>;
+    case NT_V8_SHADOW_ROOT: return tree_called<NT_V8_SHADOW_ROOT>;
+    case NT_V8_HEAD: return tree_called<NT_V8_HEAD>;
+    case NT_V8_DEFAULT_VIEW: return tree_called<NT_V8_DEFAULT_VIEW>;
+  }
   return m.near ? near_callback(m.near) : member_called;
 }
 
@@ -3451,7 +3536,8 @@ const intptr_t *references() {
     add(replace_called), add(frame_set), add(frame_query), add(frame_delete), add(frame_list), add(frame_define);
     add(window_name_set), add(window_name_delete), add(window_name_define), add(window_name_describe);
     add(window_number_get), add(window_number_set), add(window_number_delete), add(window_number_define), add(window_number_describe);
-    add(style_got), add(classes_got), add(style_called), add(style_asked), add(computed_got), add(class_asked), add(size_got), add(side_got), add(side_set), add(may_reach), add(foreign_list), add(foreign_frames);
+    add(style_got), add(classes_got), add(style_called), add(style_asked), add(computed_got), add(class_asked), add(tree_called<NT_V8_NODE_VALUE>), add(tree_called<NT_V8_CONTAINS>), add(tree_called<NT_V8_SHADOW_ROOT>), add(tree_called<NT_V8_HEAD>), add(tree_called<NT_V8_DEFAULT_VIEW>),
+        add(size_got), add(side_got), add(side_set), add(may_reach), add(foreign_list), add(foreign_frames);
     add(foreign_get<Local<v8::Name>>), add(foreign_set<Local<v8::Name>>), add(foreign_query<Local<v8::Name>>), add(foreign_describe<Local<v8::Name>>);
     add(foreign_get<uint32_t>), add(foreign_set<uint32_t>), add(foreign_query<uint32_t>), add(foreign_describe<uint32_t>);
     for (char c = '!'; c <= 'z'; c++)
@@ -4161,6 +4247,8 @@ static void fill_world(nt_v8_rt *rt, World *w, World *heir) {
     if (o->main && o != w) nt_world(rt, o->id);
   v8::Isolate *iso = rt->iso;
   uint32_t id = w->id;
+  w->seat = uint32_t(std::countr_zero(~(rt->seats & ~(1u << kNoSeat))));
+  rt->seats |= 1u << w->seat;
   Local<v8::Context> cx;
   // What the window of the page before has of its own.
   std::vector<Local<v8::String>> left;
@@ -4296,6 +4384,7 @@ static void close_world(nt_v8_rt *rt, uint32_t id) {
     return;
   }
   Enter e(rt);
+  rt->loan = {};
   for (Frame *f = rt->frame; f; f = f->outer)
     if (f->world == w) nt_die("a world was closed inside one of its host calls");
   nt_inspector_world(rt, w, false);
@@ -4319,6 +4408,8 @@ static void close_world(nt_v8_rt *rt, uint32_t id) {
     forget(rt, o);
     disown(rt, o);
   }
+  // No wrapper names the seat any more.
+  if (w->seat != kNoSeat) rt->seats &= ~(1u << w->seat);
   std::erase_if(rt->modules, [&](const auto &m) { return m.second.world == id; });
   std::erase_if(w->group->imports, [&](const auto &m) { return m.world == id; });
   std::erase(w->group->worlds, w);
@@ -5086,7 +5177,7 @@ void nt_v8_tree_moved(nt_v8_rt *rt, uint32_t group, uint32_t world, const nt_v8_
       make_room(target, n->id);
       target->nodes[n->id] = slot_of(*n);
       Local<v8::Object> o = n->handle.Get(rt->iso);
-      set_near(rt, o, near_of(rt, *n, target->id));
+      set_near(rt, o, near_of(rt, *n, target->seat));
     }
 }
 void nt_v8_object_moved(nt_v8_rt *rt, nt_v8_val v, uint32_t world, nt_v8_object to) {
@@ -5287,7 +5378,7 @@ static void lend(Loan &t, World *w, const nt_v8_tree_node *nodes, size_t count, 
   t.values = values;
   t.rules = rules;
   t.owner = w;
-  t.world = w->id < kNoWorld ? w->id : UINT32_MAX;
+  t.seat = w->seat != kNoSeat ? w->seat : UINT32_MAX;
 }
 void nt_v8_lend_tree(nt_v8_rt *rt, const nt_v8_tree_node *nodes, size_t count, const nt_v8_element *elements, size_t,
                      const nt_v8_attr *attrs, size_t, const uint8_t *values, size_t, uint32_t rules) {
