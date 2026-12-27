@@ -1063,6 +1063,8 @@ bool called_later(const Method &m, const v8::FunctionCallbackInfo<Value> &info) 
   return true;
 }
 
+constexpr uint16_t kConnected = 1;  // of nt.dom
+inline const nt_v8_tree_node *lent_node(const Loan &t, Local<v8::Object> self);
 // Sets a property of an inline style the short way, see NT_V8_STYLE_PUT. The tree that the host lent stays
 // lent, since a style changes nothing in it. Answers false when the operation itself has to run.
 bool style_set(nt_v8_rt *rt, uint32_t op, Local<v8::Object> self, Local<v8::String> name, Local<Value> v) {
@@ -1107,6 +1109,8 @@ bool style_set(nt_v8_rt *rt, uint32_t op, Local<v8::Object> self, Local<v8::Stri
     for (uint32_t i = 0; i < a[0].len; i++) if (text[a[0].at + i] >= 0x80) return false;
   }
   nt_v8_call call{rt, rt->user, w->group->page, w->id, op, {NT_V8_NODE, who->id, who->extra, 0, 0, 0}};
+  // On the page a new custom property makes computed styles longer.
+  if (const nt_v8_tree_node *n = lent_node(rt->loan, self->GetInternalField(kHeld).As<Value>().As<v8::Object>()); !n || n->flags & kConnected) rt->loan.styled = 0;
   int32_t done = rt->host(&call, a, 2, text, a[0].at + a[0].len);
   if (!done) { stop_broken(w); return true; }
   known.means[is_set] = uint32_t(done) >> 2;
@@ -1483,7 +1487,7 @@ inline bool answer_node(const World &w, uint32_t id, const Info &info) {
 }
 static_assert(sizeof(nt_v8_tree_node) == 32 && offsetof(nt_v8_tree_node, kind) == 28 && offsetof(nt_v8_tree_node, flags) == 30);
 constexpr uint8_t kDocumentKind = 1, kElementKind = 3;  // of nt.dom.Kind
-constexpr uint16_t kConnected = 1, kCdata = 8, kClosed = 8, kPrefixed = 16384;  // of nt.dom
+constexpr uint16_t kCdata = 8, kClosed = 8, kPrefixed = 16384;  // of nt.dom
 template <char What>
 bool near_answer(const v8::FunctionCallbackInfo<Value> &info) {
   uint32_t self;
@@ -1784,6 +1788,22 @@ void style_got(const v8::FunctionCallbackInfo<Value> &info) {
   if (o.IsEmpty()) return member_called(info);
   info.GetReturnValue().Set(o);
 }
+// `length` of a style. A loop over a computed one asks for it at each step, and it stays as long as the loan.
+void style_length_got(const v8::FunctionCallbackInfo<Value> &info) {
+  auto *rt = static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0));
+  if (!is_own(info.This(), kOwnComputed)) return member_called(info);
+  Local<v8::Object> of = info.This()->GetInternalField(kHeld).As<Value>().As<v8::Object>();
+  const nt_v8_tree_node *n = lent_node(rt->loan, of);
+  uint32_t kind = style_kind(info.This());
+  if (n && rt->loan.styled == uint32_t(n - rt->loan.nodes) && rt->loan.styled_kind == kind) return info.GetReturnValue().Set(rt->loan.styled_length);
+  member_called(info);
+  n = lent_node(rt->loan, of);
+  Local<Value> v = info.GetReturnValue().Get();
+  if (!n || !v->IsUint32()) return;
+  rt->loan.styled = uint32_t(n - rt->loan.nodes);
+  rt->loan.styled_kind = kind;
+  rt->loan.styled_length = v.As<v8::Uint32>()->Value();
+}
 // `getComputedStyle` of an element, or of what is before or after its content, in the usual spelling. The object is of the window whose function this is.
 void computed_got(const v8::FunctionCallbackInfo<Value> &info) {
   v8::Isolate *iso = info.GetIsolate();
@@ -1966,6 +1986,7 @@ v8::FunctionCallback callback_of(const Method &m) {
   if (m.op == NT_V8_SET_PROPERTY && m.kind == NT_V8_METHOD) return style_called;
   if (m.op >= NT_V8_BOUNDING_RECT && m.op <= NT_V8_LAST_SIZE && m.op != NT_V8_OFFSET_PARENT && (m.kind == NT_V8_GETTER || m.op == NT_V8_BOUNDING_RECT)) return size_got;
   if (uint32_t side = m.op & ~0x40000000u; side >= NT_V8_RECT_X && side <= NT_V8_RECT_BOTTOM) return m.kind == NT_V8_SETTER ? side_set : side_got;
+  if (m.op == NT_V8_STYLE_LENGTH && m.kind == NT_V8_GETTER) return style_length_got;
   if (m.op == NT_V8_STYLE_GET && m.kind == NT_V8_METHOD) return style_asked;
   if (m.op == NT_V8_STYLE_PRIORITY && m.kind == NT_V8_METHOD) return priority_asked;
   if (m.op == NT_V8_COMPUTED_STYLE && m.kind == NT_V8_METHOD) return computed_got;
@@ -2186,9 +2207,34 @@ bool ask(World *w, const Method &m, const v8::PropertyCallbackInfo<T> &info, con
   static_assert(sizeof slot == sizeof(v8::ReturnValue<Value>));
   return call_host(w, &m, m.op, info.Holder(), reinterpret_cast<v8::ReturnValue<Value> *>(&slot), {}, 0, args, argc, text);
 }
+// The name at `i` in the computed style of an element on the page. It is the same for all of them up to the custom
+// properties, which come last.
+bool computed_name(nt_v8_rt *rt, uint32_t i, Local<v8::Object> self, v8::ReturnValue<Value> rv) {
+  if (i >= rt->computed_names.size() || rt->computed_names[i].IsEmpty()) return false;
+  const nt_v8_tree_node *n = lent_node(rt->loan, self->GetInternalField(kHeld).As<Value>().As<v8::Object>());
+  if (!n || !(n->flags & kConnected)) return false;
+  rv.SetNonEmpty(rt->computed_names[i]);
+  return true;
+}
+// Keeps what the host answered for that. The same string each time also lets StyleNames know it.
+void keep_computed_name(nt_v8_rt *rt, uint32_t i, v8::ReturnValue<Value> rv) {
+  constexpr uint32_t kMost = 1024;
+  Local<Value> v = rv.Get();
+  if (i >= kMost || !v->IsString()) return;
+  std::string name = utf8(rt->iso, v.As<v8::String>());
+  if (name.empty() || name.starts_with("--")) return;
+  if (rt->computed_names.size() <= i) rt->computed_names.resize(i + 1);
+  Local<v8::String> s = literal(rt->iso, name);
+  rt->computed_names[i].Reset(rt->iso, s);
+  rv.Set(s);
+}
 v8::Intercepted index_get(uint32_t i, const v8::PropertyCallbackInfo<Value> &info) {
-  const Loan &t = static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0))->loan;
-  if (has_list(t, info.Holder())) {
+  auto *rt = static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0));
+  const Loan &t = rt->loan;
+  bool computed = info.Data().As<v8::Uint32>()->Value() == rt->own_iface[kOwnComputed - 1] && is_own(info.Holder(), kOwnComputed);
+  if (computed) {
+    if (computed_name(rt, i, info.Holder(), info.GetReturnValue())) return v8::Intercepted::kYes;
+  } else if (has_list(t, info.Holder())) {
     if (i >= t.list_count) return v8::Intercepted::kNo;
     if (answer_node(*t.owner, t.list[size_t(i) * t.step], info)) return v8::Intercepted::kYes;
   }
@@ -2198,7 +2244,9 @@ v8::Intercepted index_get(uint32_t i, const v8::PropertyCallbackInfo<Value> &inf
   Borrowed borrowed(w->rt);
   Text text;
   nt_v8_arg a{NT_V8_NUMBER, 0, 0, 0, double(i), 0};
-  return ask(w, *m, info, &a, 1, text) ? v8::Intercepted::kYes : v8::Intercepted::kNo;
+  if (!ask(w, *m, info, &a, 1, text)) return v8::Intercepted::kNo;
+  if (computed) keep_computed_name(rt, i, info.GetReturnValue());
+  return v8::Intercepted::kYes;
 }
 v8::Intercepted index_put(uint32_t i, Local<Value> v, const v8::PropertyCallbackInfo<v8::Boolean> &info) {
   Local<v8::Context> cx = info.GetIsolate()->GetCurrentContext();
@@ -3632,7 +3680,7 @@ const intptr_t *references() {
     add(replace_called), add(frame_set), add(frame_query), add(frame_delete), add(frame_list), add(frame_define);
     add(window_name_set), add(window_name_delete), add(window_name_define), add(window_name_describe);
     add(window_number_get), add(window_number_set), add(window_number_delete), add(window_number_define), add(window_number_describe);
-    add(style_got), add(classes_got), add(style_called), add(style_asked), add(priority_asked), add(computed_got), add(class_asked), add(value_got), add(tree_called<NT_V8_GET_ROOT_NODE>), add(tree_called<NT_V8_CONTAINS>), add(tree_called<NT_V8_SHADOW_ROOT>), add(tree_called<NT_V8_HEAD>), add(tree_called<NT_V8_ASSIGNED_SLOT>), add(tree_called<NT_V8_ACTIVE_ELEMENT>), add(visible_asked), add(tree_called<NT_V8_DEFAULT_VIEW>),
+    add(style_got), add(classes_got), add(style_called), add(style_asked), add(priority_asked), add(style_length_got), add(computed_got), add(class_asked), add(value_got), add(tree_called<NT_V8_GET_ROOT_NODE>), add(tree_called<NT_V8_CONTAINS>), add(tree_called<NT_V8_SHADOW_ROOT>), add(tree_called<NT_V8_HEAD>), add(tree_called<NT_V8_ASSIGNED_SLOT>), add(tree_called<NT_V8_ACTIVE_ELEMENT>), add(visible_asked), add(tree_called<NT_V8_DEFAULT_VIEW>),
         add(size_got), add(side_got), add(side_set), add(may_reach), add(foreign_list), add(foreign_frames);
     add(foreign_get<Local<v8::Name>>), add(foreign_set<Local<v8::Name>>), add(foreign_query<Local<v8::Name>>), add(foreign_describe<Local<v8::Name>>);
     add(foreign_get<uint32_t>), add(foreign_set<uint32_t>), add(foreign_query<uint32_t>), add(foreign_describe<uint32_t>);
