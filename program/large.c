@@ -71,6 +71,8 @@ static void find_system(void) {
 #define usable malloc_size
 #define kUsable "malloc_size"
 #define kConst const
+/* The name of our blocks in the system's lists of memory: `App-Specific Tag 2` in vmmap. */
+#define kTag VM_MAKE_TAG(VM_MEMORY_APPLICATION_SPECIFIC_1 + 1)
 /* Constructors of other files may allocate before one of this file could run. */
 #define FIND() do { if (__builtin_expect(!sys_malloc, 0)) find_system(); } while (0)
 #else
@@ -89,6 +91,7 @@ static int sys_memalign(void **out, size_t align, size_t size) {
 #define FIND() ((void)0)
 #define usable malloc_usable_size
 #define kUsable "malloc_usable_size"
+#define kTag -1
 #define kConst
 #endif
 static size_t sys_usable(kConst void *p) {
@@ -179,7 +182,7 @@ static void fit(Block *b, size_t size) {
   } else if (b->ours > size + size / 2) {
     if (kCanLend) lend(p + size, b->ours - size);
     /* The addresses stay, with new pages. */
-    else if (mmap(p + size, b->used - size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE | MAP_FIXED, -1, 0) != MAP_FAILED) b->used = size;
+    else if (mmap(p + size, b->used - size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE | MAP_FIXED, kTag, 0) != MAP_FAILED) b->used = size;
     b->ours = size;
   }
   b->size = size;
@@ -197,8 +200,8 @@ static void *take(size_t size, int clean) {
   size_t stale = b.used < size ? b.used : size;
   if (!b.at) {
     size_t room = size <= kMostRoom / kRoom ? size * kRoom : size;
-    void *p = mmap(NULL, room, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
-    if (p == MAP_FAILED && room > size) p = mmap(NULL, room = size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    void *p = mmap(NULL, room, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, kTag, 0);
+    if (p == MAP_FAILED && room > size) p = mmap(NULL, room = size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, kTag, 0);
     if (p == MAP_FAILED) return NULL;
     b = (Block){(uintptr_t)p, size, size, size, room, 0};
   } else {
