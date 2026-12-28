@@ -65,6 +65,7 @@ packages and which may use which.
    `harness/out/index.html` then shows both pictures side by side and names the wrong elements.
 5. **Open a pull request.** Keep it small, and say what the problem was and how you checked the fix. Linux tests run on
    every pull request. A maintainer merges it, as [docs/merging.md](docs/merging.md) describes.
+   `main` is protected: it changes only through pull requests whose `linux-x64` check is green. For docs that takes a minute.
 
 A change that makes things faster needs a measurement before and after. A new cache needs a size limit and a rule for when an
 entry is stale, too.

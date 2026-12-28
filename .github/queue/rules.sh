@@ -9,6 +9,13 @@ mac_names="native/, .github/ (without the queue), workspace.blood and tools/inst
 needs_mac() { ! git diff --quiet "origin/main...$1" -- "${mac_paths[@]}"; }
 # These decide what gets merged, so a pull request that changes them doesn't go through the queue.
 changes_queue() { ! git diff --quiet "origin/main...$1" -- .github tools/merge.sh; }
+# docs_only RANGE: whether a change touches nothing but docs. Such a change merges without the tests. Texts in
+# third_party are built into the program, so they don't count, and neither does a change without any file.
+docs_only() {
+  local files
+  files=$(git -c core.quotePath=true diff --no-renames --name-only "$1") || return 1
+  [ -n "$files" ] && ! grep -qvE '^docs/|\.md$|^\.github/ISSUE_TEMPLATE/' <<< "$files" && ! grep -q '^"\?third_party/' <<< "$files"
+}
 # Whether any commit that is new to main holds installed npm packages, also one that a later commit takes
 # back. Main's history was rewritten on 2026-12-26 to lose some, and an old commit would bring them back.
 holds_packages() { grep -qE ' (.*/)?node_modules(/|$)' <(git rev-list --objects "$1" ^origin/main); }

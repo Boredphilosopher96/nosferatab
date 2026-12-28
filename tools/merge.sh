@@ -7,6 +7,8 @@
 # label "queue") and waits until it is merged or dropped. The queue is .github/workflows/queue.yml: it
 # tests everyone in line together with the newest main and merges what passed, usually in a few minutes.
 #
+# A pull request that changes only docs skips the tests and the queue, and merges within a minute or two.
+#
 # macOS must pass too when the branch changes native/, .github/, workspace.blood or the Blood
 # installer. Instead of waiting for a GitHub runner, --mac-tested names the commit that passed on Sam's
 # Mac. It may be an older commit of the branch as long as the branch's own change to those files is still
@@ -142,7 +144,13 @@ join() {
 }
 # The queue lives on GitHub. This joins it and waits for the outcome.
 queue() {
-  local pr state idle=0 kicked='' runs body ahead told=''
+  local pr state idle=0 kicked='' runs body ahead told='' merged
+  if docs_only "origin/main...$head"; then
+    linux "$head" || stop "the checks of #$number are not green"
+    merged=$(merge "$number" "$head" "$method") || stop "GitHub refused the merge. Look at the pull request, it may conflict with main"
+    say "#$number changes only docs and is merged as ${merged:0:8}"
+    exit 0
+  fi
   ! changes_queue "$head" || stop "this changes .github or tools/merge.sh, which the queue doesn't take. The design thread reads it and merges it"
   if [ -n "$first" ]; then gh api "$api/issues/$number/labels" -f 'labels[]=first' --silent; fi
   passes
