@@ -106,8 +106,10 @@ static void say_crash(int sig, siginfo_t *info, void *context) {
   number[0] = (char)('0' + sig / 10);
   number[1] = (char)('0' + sig % 10);
   if (write(2, text, sizeof text - 1) < 0) {}
-  /* The instruction at fault runs again after this and now ends the program. A signal that was sent needs another. */
-  if (sig == SIGABRT || info->si_code <= 0 || info->si_code == SI_USER) raise(sig);
+  /* Returning would run the instruction at fault again, or go on after a signal that was sent. macOS doesn't tell the
+   * two apart, and it keeps this function for SIGILL and SIGTRAP in spite of SA_RESETHAND. */
+  signal(sig, SIG_DFL);
+  raise(sig);
 }
 
 static void watch_crashes(void) {
