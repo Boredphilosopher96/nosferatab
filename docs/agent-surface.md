@@ -288,6 +288,7 @@ errors, console output and stage times; `exact` is false when something may have
 
 | Wait | Meaning |
 |---|---|
+| none given | `load`, its requests answered (3 s at most), and 500 ms of page time for what an app draws after `load` |
 | `load` | The `load` event has fired |
 | `idle` | `load`, no request in flight, no timer due within 50 ms, no task queued |
 | `stable` | `idle`, fonts and images ready, and two identical frames in a row |

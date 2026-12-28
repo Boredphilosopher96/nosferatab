@@ -30,7 +30,7 @@ export function browserArgv(command, { url, width, height, dpr }, out) {
   const values = { url, width, height, dpr, out, screenshot: `${out}/screenshot.png` };
   const words = splitCommand(command);
   if (!words.some((w) => /\{(url|out|screenshot)\}/.test(w))) {
-    return [...words, 'capture', url, '--viewport', `${width}x${height}`, '--dpr', String(dpr), '--out', out];
+    return [...words, 'capture', url, '--viewport', `${width}x${height}`, '--dpr', String(dpr), '--wait', 'load', '--out', out];
   }
   return words.map((w) => w.replace(/\{(\w+)\}/g, (all, k) => (k in values ? values[k] : all)));
 }

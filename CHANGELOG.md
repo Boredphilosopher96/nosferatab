@@ -5,6 +5,7 @@
 - **Popup sign-ins** no longer hang an agent when the login window closes itself.
 - **Dialogs**: `accept` in `act` says yes to a `confirm()` or answers a `prompt()`. Every answer names the dialogs that opened.
 - **Downloads** are saved to a temporary folder, and the answer has the path.
+- **`capture`** waits for apps that draw after `load`. A React app gave an empty picture. `--wait load` keeps the old behaviour.
 
 ## 0.1.0
 

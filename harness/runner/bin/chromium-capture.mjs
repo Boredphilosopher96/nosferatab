@@ -15,12 +15,12 @@ try {
     allowPositionals: true,
     options: {
       viewport: { type: 'string', default: '800x600' }, dpr: { type: 'string', default: '1' },
-      out: { type: 'string' }, 'inject-css': { type: 'string' },
+      out: { type: 'string' }, 'inject-css': { type: 'string' }, wait: { type: 'string', default: 'load' },
     },
   });
   const size = values.viewport.match(/^(\d+)x(\d+)$/);
-  if (positionals[0] !== 'capture' || positionals.length !== 2 || !size || !(Number(values.dpr) > 0) || !values.out) {
-    throw new Error('usage: chromium-capture capture URL --viewport WxH --dpr N --out DIR [--inject-css FILE]');
+  if (positionals[0] !== 'capture' || positionals.length !== 2 || !size || !(Number(values.dpr) > 0) || !values.out || values.wait !== 'load') {
+    throw new Error('usage: chromium-capture capture URL --viewport WxH --dpr N --out DIR [--wait load] [--inject-css FILE]');
   }
   url = positionals[1];
   if (!/^[a-z]+:/.test(url)) url = pathToFileURL(path.resolve(url)).href;

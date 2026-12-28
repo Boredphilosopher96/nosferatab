@@ -112,7 +112,7 @@ For one picture of a page:
 
 <!-- check -->
 ```sh
-nosferatab capture http://localhost:5173/ --wait idle --out shots
+nosferatab capture http://localhost:5173/ --out shots
 ```
 
 ## Examples
