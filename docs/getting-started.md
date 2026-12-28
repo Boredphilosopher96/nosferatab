@@ -2,7 +2,7 @@
 
 ## Install
 
-Needs an Apple silicon Mac with macOS 15 or later.
+Which machines it runs on: [README](../README.md#install).
 
 ```sh
 brew install boredphilosopher96/tap/nosferatab
