@@ -30,7 +30,7 @@ fi
 # Blood makes no static library from packages that name libraries to link, because it can't carry the
 # names along. So build a copy without the names, and link here.
 { git ls-files --cached --others --exclude-standard | grep -E '\.blood$|^(app|program|native)/.*\.[ch]$|\.lock$'; } | tar cf - -T - | tar xf - -C "$work"
-libs=() frameworks=() mac_libs=()
+libs=() frameworks=() mac_libs=() begin=()
 for p in native/*/package.blood; do
   dir=$(dirname "$p")
   if [ -d "$dir/lib" ]; then libs+=("$PWD/$dir"/lib/*.a); fi
@@ -73,12 +73,19 @@ if [ "$(uname -s)" = Darwin ]; then
     echo "tools/build.sh: this Blood has no quick entry, so property reads are slower" >&2
   fi
 else
-  link=(-Wl,--gc-sections -lfontconfig -lstdc++ -lm -pthread -ldl)
+  # Against an old glibc, so that it starts on old systems too, and with the C++ library inside. native/libc/newer.c has
+  # what this leaves out. The order is the one in which clang itself names these files.
+  old=native/libc/lib
+  part() { clang -print-file-name="$1"; }
+  begin=("$old/Scrt1.o" "$old/crti.o" "$(part crtbeginS.o)")
+  link=(-fuse-ld=lld "$old/newer.o" -nostdlib -pie -Wl,--gc-sections,--allow-shlib-undefined -Wl,--start-group "$(part libstdc++.a)" "$(part libgcc.a)" "$(part libgcc_eh.a)"
+    "$old"/{libm.so.6,libmvec.so.1,libpthread.so.0,libdl.so.2,libc.so.6,libc_nonshared.a,ld-linux-x86-64.so.2} -Wl,--end-group
+    "$(part crtendS.o)" "$old/crtn.o" -Wl,--as-needed)
 fi
 program() { # out, flags of the compiler
   local to=$1
   shift
-  clang -O2 -Wall -Wextra -Werror "$@" -I"$work" program/main.c program/large.c "$work/libnosferatab.a" "${libs[@]}" "${link[@]}" -o "$to"
+  clang -O2 -Wall -Wextra -Werror "$@" -I"$work" ${begin[@]+"${begin[@]}"} program/main.c program/large.c "$work/libnosferatab.a" "${libs[@]}" "${link[@]}" -o "$to"
 }
 # The first program sets one page's world up and writes it down. The second carries that along, so that
 # its pages start from a copy instead (native/v8/nt_v8.h has the details).

@@ -14,7 +14,7 @@ Security problems: [SECURITY.md](SECURITY.md).
 
 ## Set it up
 
-Needs an Apple silicon Mac with macOS 15+, or x86-64 Linux, with Clang, Rust's cargo and Node 22+. The clone grows to about
+Needs [a system it runs on](README.md#install), Clang, Rust's cargo and Node 22+. The clone grows to about
 1.5 GB.
 
 ```sh

@@ -30,12 +30,12 @@ done
 
 case "$(uname -sm)" in
   "Darwin arm64")
-    [ "$(sw_vers -productVersion | cut -d. -f1)" -ge 15 ] || stop "this Mac has macOS $(sw_vers -productVersion), and nosferatab needs 15 or later" ;;
+    [ "$(sw_vers -productVersion | cut -d. -f1)" -ge 15 ] || stop "macOS $(sw_vers -productVersion) is too old" "update macOS" ;;
   "Darwin x86_64")
     [ "$(sysctl -n sysctl.proc_translated 2>/dev/null)" != 1 ] || stop "this terminal runs under Rosetta" "open one that doesn't, or run: arch -arm64 $0"
-    stop "this Mac has an Intel chip, and nosferatab needs an M chip" ;;
-  "Linux x86_64") echo "install: on Linux nosferatab is for development only" >&2 ;;
-  *) stop "nosferatab doesn't run on $(uname -sm)" ;;
+    stop "there is no build for this system yet" "see https://github.com/Boredphilosopher96/nosferatab#install" ;;
+  "Linux x86_64") [ $from != ci ] || stop "--from-ci has no build for this system" "take the archive of a release" ;;
+  *) stop "there is no build for this system yet" "see https://github.com/Boredphilosopher96/nosferatab#install" ;;
 esac
 
 case "$to" in /*) ;; *) to=$PWD/$to ;; esac
@@ -99,9 +99,10 @@ mv -f "$to/.nosferatab.new" "$to/nosferatab"
 to=$(cd "$to" && pwd)
 
 echo "installed $("$to/nosferatab" --version) in $to"
+if [ "$(uname -s)" = Darwin ]; then profile="~/.zshrc"; else profile="~/.profile"; fi
 case ":$PATH:" in
   *":$to:"*) ;;
-  *) echo "$to is not in your PATH. Add this line to ~/.zshrc, and open a new terminal:"
+  *) echo "$to is not in your PATH. Add this line to $profile, and open a new terminal:"
      echo "  export PATH=\"$to:\$PATH\"" ;;
 esac
 echo

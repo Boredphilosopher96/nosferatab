@@ -1,19 +1,67 @@
 // Runs the pictures that ../src/night.blood paints: when they are seen, 24 times a second like film, and once if motion is reduced.
 const FILM = 1000 / 24
+// The scroll flight's length in screens, as in site.css: 860svh less the one that is seen.
+const FILM_LONG = 7.6
 const $ = (selector, from = document) => from.querySelector(selector)
 
 export async function pictures(module, still) {
   const { exports: wasm } = await WebAssembly.instantiate(module, {})
   wasm.__wasm_call_ctors?.()
   const running = new Set()
-  let last = 0
+  let last = 0, scrolled = -1
   const loop = (now) => {
     if (!running.size) { last = 0; return }
     requestAnimationFrame(loop)
-    if (now - last < FILM - 4) return
+    // Nobody sees them behind the film.
+    if ($('.cinema')) { last = now; return }
+    // Film runs at 24 pictures a second, but scrolling has to feel direct.
+    const moves = scrollY !== scrolled || flight.moves
+    if (now - last < (moves ? 12 : FILM - 4)) return
     const dt = last ? Math.min(0.1, (now - last) / 1000) : FILM / 1000
     last = now
+    scrolled = scrollY
+    flight.read(dt)
     for (const p of running) p.frame(dt)
+  }
+
+  // Scrolling moves the film. Blood drowns the wall and runs off over the seesaw in the crypt. Under that somebody reads, and the longer
+  // paper fills the picture until it is the sky over the stairs, where the grounds of the comparison run down. `at` counts screens.
+  const film = $('.film')
+  const flight = {
+    on: false, at: 0, moves: false,
+    read(dt) {
+      const to = this.on ? Math.max(0, Math.min(1, -film.getBoundingClientRect().top / (film.offsetHeight - innerHeight))) * FILM_LONG : 0
+      this.at += (to - this.at) * (dt ? 1 - Math.exp(-dt * 14) : 1)
+      if (Math.abs(to - this.at) < 0.0008) this.at = to
+      this.moves = this.at !== to
+    },
+    // A short window has no room for it.
+    fit() {
+      this.on = !still && innerHeight >= 560
+      document.documentElement.classList.toggle('flight', this.on)
+    },
+  }
+  const FLOOD = [0.06, 0.75], DRAIN = [0.75, 1.2], DOWN = [2.15, 3.05], PAPER = [2.9, 4.45], INTO = [4.6, 5.15], SHOW = [5.15, 5.45]
+  const POUR = [6.5, 6.95]
+  const part = ([from, to], at = flight.at) => Math.max(0, Math.min(1, (at - from) / (to - from)))
+  flight.fit()
+  flight.read(0)
+  // The comparison's own ground takes over where the race's last picture ends.
+  const mirror = $('.mirror')
+  const poured = () => mirror.classList.toggle('poured', !flight.on || flight.at >= POUR[1] || film.getBoundingClientRect().bottom < innerHeight * 0.9)
+  addEventListener('scroll', poured, { passive: true })
+  // Where the ground changes from Chromium's to ours, from 0 to 1 of the comparison.
+  const split = () => { const f = place($('figure', mirror), mirror); return mix(f[0], f[2], parseFloat(getComputedStyle(mirror).getPropertyValue('--at')) / 100) }
+  addEventListener('resize', () => { flight.fit(); poured() })
+  // The keyboard may reach a button that the camera isn't at.
+  function back(host, at) {
+    host.addEventListener('focusin', () => {
+      const go = () => { if (flight.on && Math.abs(flight.at - at) > 0.4) scrollTo({ top: film.offsetTop + at / FILM_LONG * (film.offsetHeight - innerHeight), behavior: 'instant' }) }
+      // Once now, and once after the browser has gone to where the button seemed to be.
+      host.style.transform = ''
+      go()
+      requestAnimationFrame(() => requestAnimationFrame(go))
+    })
   }
 
   // A canvas in cells, with the memory that Blood paints into.
@@ -50,110 +98,413 @@ export async function pictures(module, still) {
     }).observe(box)
   }
 
-  const values = wasm.blood_alloc(36, 16) >>> 0
+  const values = wasm.blood_alloc(1024, 16) >>> 0
   const small = () => innerWidth <= 760
+  const cell = () => (small() ? 2 : 3)
   function paint(scene, s, v) {
-    new Float32Array(wasm.memory.buffer, values, 9).set(v)
+    new Float32Array(wasm.memory.buffer, values, v.length).set(v)
     const n = s.w * s.h
-    wasm.paint_picture(scene, s.w, s.h, values, 9, s.ptr + n * 4, n * 2, s.ptr, n)
+    wasm.paint_picture(scene, s.w, s.h, values, v.length, s.ptr + n * 4, n * 3, s.ptr, n)
     s.show()
   }
+  function fit(s, box) {
+    s.fit(box.clientWidth, box.clientHeight, 4)
+    s.canvas.style.cssText = `width:${s.w * cell()}px;height:${s.h * cell()}px`
+  }
+  // Where an element stands in the picture, in cells: left, top, right, bottom. The camera doesn't change it.
+  function place(e, host, c = cell()) {
+    let x = 0, y = 0
+    for (let o = e; o && o !== host; o = o.offsetParent) { x += o.offsetLeft; y += o.offsetTop }
+    return [x / c, y / c, (x + e.offsetWidth) / c, (y + e.offsetHeight) / c]
+  }
+  const ease = (t) => 1 - (1 - Math.min(1, Math.max(0, t))) ** 3
+  const smooth = (from, to, v) => { const t = Math.max(0, Math.min(1, (v - from) / (to - from))); return t * t * (3 - 2 * t) }
+  const mix = (a, b, t) => a + (b - a) * t
+  // A camera that magnifies `z` times and shows what is at `from` at `to`, for the picture and for the words on it.
+  function camera(from, to, z) {
+    return {
+      z, x: (v) => to[0] + (v - from[0]) * z, y: (v) => to[1] + (v - from[1]) * z,
+      words(e, seen) {
+        const c = cell()
+        const [ox, oy] = [e.offsetLeft / c, e.offsetTop / c]
+        e.style.transform = z === 1 ? '' : `translate(${(to[0] + (ox - from[0]) * z - ox) * c}px,${(to[1] + (oy - from[1]) * z - oy) * c}px) scale(${z})`
+        dissolve(e, seen)
+      },
+    }
+  }
+  // Words come and go in big pixels too: 0 is gone, 1 is there.
+  const HOLES = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5], tiles = []
+  function dissolve(e, seen) {
+    const n = Math.round(seen * 8)
+    if (e.seen === n) return
+    e.seen = n
+    // Hidden words would lose the keyboard that has just arrived there.
+    e.style.visibility = n || e.contains(document.activeElement) ? '' : 'hidden'
+    if (n && n < 8 && !tiles[n]) {
+      const tile = Object.assign(document.createElement('canvas'), { width: 48, height: 48 }), ink = tile.getContext('2d')
+      HOLES.forEach((h, i) => { if (h < n * 2) ink.fillRect(i % 4 * 12, (i >> 2) * 12, 12, 12) })
+      tiles[n] = `url(${tile.toDataURL()})`
+    }
+    const mask = n && n < 8 ? `${tiles[n]} 0 0 / ${cell() * 4}px` : ''
+    e.style.webkitMask = mask
+    e.style.mask = mask
+  }
+  const limit = (v, by) => Math.max(-by, Math.min(by, v))
 
-  function wall(box, end) {
-    const cell = () => (small() ? 2 : 3), s = screen(box, cell), host = box.parentElement
-    let time = 2, shown = still ? 1 : 0, x = 0, y = 0, vx = 0, vy = 0, goal = null, home, foot, size, top
+  // The vampire wants its head. The head follows the pointer, and can be taken and thrown: down the headline's steps, or onto the neck.
+  function wall(box) {
+    const s = screen(box, cell), host = box.parentElement, words = $('.words', host), titles = [...host.querySelectorAll('.step')]
+    let time = 2, shown = still ? 1 : 0, goal = null, home, foot, size, wide, corners, ground, reach
+    // What the head does: 0 follows, 1 is held, 2 flies, 3 is on.
+    let does = still ? 0 : 2, since = 0, x = 0, y = 0, vx = 150, vy = 0, turn = 0, spin = 3, flash = 0, lunge = 0, hand = null, wait = 0.7
+    const step = (at) => corners.findIndex(([right]) => at < right + size * 0.1)
+    const floor = (at) => { const i = step(at); return (i < 0 ? ground : corners[i][1]) - size * 0.13 }
+    const land = (speed) => {
+      const i = step(x)
+      if (i >= 0 && speed > 160) titles[i].animate([{ transform: `translateY(${Math.min(small() ? 9 : 22, speed * 0.014)}px)` }, { transform: 'none' }], { duration: 420, easing: 'cubic-bezier(.2, 2.2, .4, 1)' })
+    }
+    const neck = () => [foot[0] - size * 0.06, foot[1] - size * 0.99]
+    const loose = (dt) => {
+      vy += 2600 * dt
+      const to = x + vx * dt
+      if (to < size * 0.14 || to > wide - size * 0.14 || (floor(to) < y - 4 && vx < 0)) { vx *= -0.6; land(0) } else x = to
+      y += vy * dt
+      if (y > floor(x)) {
+        y = floor(x)
+        land(vy)
+        vy *= -0.62
+        vx *= 0.86
+        spin = vx / (size * 0.13)
+      }
+      turn += spin * dt
+      if (since > (goal ? 1.5 : 2.3)) { does = 0; since = 0 }
+    }
     const picture = {
       resize() {
-        s.fit(box.clientWidth, box.clientHeight, 3)
-        s.canvas.style.cssText = `width:${s.w * cell()}px;height:${s.h * cell()}px`
-        const o = host.getBoundingClientRect(), c = cell(), w = o.width
-        if (end) {
-          const word = $('.name', host).getBoundingClientRect()
-          size = Math.min((word.top - o.top) * 0.88, w * 0.8)
-          foot = [w * 0.62, word.top - o.top + word.height * 0.12]
-          home = [foot[0] - size * 0.52, foot[1] - size * 0.78]
-          top = () => 1e9
-        } else {
-          const steps = [...host.querySelectorAll('.step')].map((e) => e.getBoundingClientRect())
-          const ground = $('.ground', host).getBoundingClientRect().top - o.top, first = steps[0].top - o.top
-          size = small() ? Math.min(first * 0.86, w * 0.92) : Math.min(ground * 0.80, w * 0.46)
-          foot = small() ? [w * 0.72, steps[2].top - o.top + size * 0.10] : [w * 0.80, ground + size * 0.04]
-          home = small() ? [w * 0.23, first - size * 0.36] : [steps[0].width * 0.80, first - size * 0.23]
-          top = (at) => steps.reduce((y, r) => (at < r.width + size * 0.1 ? Math.min(y, r.top - o.top) : y), ground) - size * 0.13
-        }
-        size /= c
-        if (!x) [x, y] = home
+        fit(s, box)
+        const w = wide = host.clientWidth
+        corners = titles.map((e) => place(e, host, 1).slice(1, 3).reverse())
+        const first = corners[0][1]
+        ground = place($('.ground', host), host, 1)[1]
+        size = small() ? Math.min(first * 0.98, w * 0.92) : Math.min(ground * 0.86, w * 0.46, first * 3.8)
+        foot = small() ? [w * 0.72, corners[2][1] + size * 0.10] : [w * 0.78, ground + size * 0.04]
+        home = small() ? [w * 0.23, first - size * 0.36] : [corners[0][0] * 0.95, first - size * 0.145]
+        reach = size * 0.17
+        if (!hand) { [x, y] = still ? home : [size * 0.15, -size * 0.2]; hand = [...home] }
       },
       frame(dt) {
         time += dt
+        since += dt
         shown = Math.min(1, shown + dt / 1.6)
-        const [gx, gy] = goal ?? [home[0] + Math.sin(time * 0.8) * 26 * !end, home[1] + Math.sin(time * 1.3) * 12 * !end]
-        const steps = 4
-        for (let i = 0; i < steps && dt; i++) {
-          vx += ((gx - x) * 60 - vx * 11) * dt / steps
-          vy += ((Math.min(gy, top(x)) - y) * 60 - vy * 11) * dt / steps
-          x += vx * dt / steps
-          y += vy * dt / steps
+        const t = part(FLOOD), off = flight.on && t >= 1
+        host.classList.toggle('off', off)
+        if (off) return
+        if (t && does) { does = 0; turn = 0 }
+        const [gx, gy] = goal && !t ? goal : [home[0] + Math.sin(time * 0.8) * 26, home[1] + Math.sin(time * 1.3) * 12]
+        // Left alone for a while, it goes home by itself, in an arc that ends on the neck.
+        if (goal || t || does) wait = Math.max(wait, goal ? 6 : 0.7)
+        else if ((wait -= dt) < 0) {
+          const [nx, ny] = neck(), T = 0.85
+          does = 2
+          since = 0
+          wait = 11
+          vx = (nx - x) / T
+          vy = (ny - y) / T - 1300 * T
+          spin = 7.4
         }
-        const c = cell(), tilt = Math.max(-0.7, Math.min(0.7, vx * 0.0006)) + Math.sin(time * 1.1) * 0.05
-        paint(0, s, [time, x / c, y / c, tilt, foot[0] / c, foot[1] / c, size, 1 - (1 - shown) ** 3, end ? 1 : 0])
+        const steps = 4, d = dt / steps
+        for (let i = 0; i < steps && dt; i++) {
+          if (does === 0) {
+            vx += ((gx - x) * 60 - vx * 11) * d
+            vy += ((Math.min(gy, floor(x)) - y) * 60 - vy * 11) * d
+            x += vx * d
+            y += vy * d
+            turn += (limit(vx * 0.0006, 0.7) + Math.sin(time * 1.1) * 0.05 - turn) * Math.min(1, d * 12)
+          } else if (does === 1) {
+            const k = 1 - Math.exp(-d * 40), [dx, dy] = [(gx - x) * k, (gy - y) * k]
+            x += dx
+            y += dy
+            vx += (dx / d - vx) * Math.min(1, d * 22)
+            vy += (dy / d - vy) * Math.min(1, d * 22)
+            turn += (limit(vx * 0.0005, 0.9) - turn) * Math.min(1, d * 14)
+          } else if (does === 2) loose(d)
+        }
+        const on = neck()
+        if ((does === 1 || (does === 2 && since < 2 && since > 0.3 && shown === 1)) && Math.hypot(x - on[0], y - on[1]) < reach) { does = 3; since = 0; flash = 1 }
+        if (does === 3) {
+          ;[x, y] = on
+          turn = since > 2.1 ? Math.sin(time * 60) * 0.12 : Math.sin(time * 5) * 0.05
+          vx = vy = 0
+          // It never lasts.
+          if (since > 2.7) { does = 2; since = 0; vx = small() ? -260 : -620; vy = -1250; spin = -9 }
+        }
+        flash = since < 0.1 && does === 3 ? 1 : flash * Math.exp(-dt * 4)
+        lunge += ((does === 2 ? limit((x - foot[0]) * 0.3, size * 0.5) : 0) - lunge) * (1 - Math.exp(-dt * 5))
+        const want = does === 3 ? [foot[0] - size * 0.60, foot[1] - size * (1.22 + Math.sin(time * 9) * 0.05)] : [x, y]
+        hand = hand.map((v, i) => v + (want[i] - v) * (dt && does !== 1 ? 1 - Math.exp(-dt * 16) : 1))
+        const c = cell(), at = [x / c, y / c], tall = size / c, fly = Math.min(0.045, size * 0.9 / Math.hypot(vx, vy, 1)) * (t ? 0 : 1)
+        const jaw = does === 1 ? 0.7 + 0.5 * Math.sin(time * 15) : does === 3 ? 1.1 : 1, level = mix(s.h + 14, -0.45 * s.h, smooth(0, 1, t))
+        words.style.clipPath = t ? surface(s, level, time) : ''
+        paint(0, s, [
+          time, ...at, turn, (foot[0] + lunge) / c, foot[1] / c, tall, ease(shown), 0, 0, hand[0] / c, hand[1] / c,
+          at[0] - vx * fly / c, at[1] - vy * fly / c, jaw, flash, does === 3 ? 0 : 0.85, ...corners.flat().map((v) => v / c),
+          ...(t ? [level, 1 - smooth(0, 0.75, t)] : []),
+        ])
       },
     }
-    if (!end && !still) {
+    if (!still) {
       let rest = 0
       const to = (e) => {
         const o = host.getBoundingClientRect()
         goal = [e.clientX - o.left, e.clientY - o.top]
         clearTimeout(rest)
-        if (e.pointerType !== 'mouse') rest = setTimeout(() => { goal = null }, 1800)
+        if (e.pointerType !== 'mouse' && does !== 1) rest = setTimeout(() => { goal = null }, 1800)
+      }
+      const near = (e) => { const o = host.getBoundingClientRect(); return Math.hypot(e.clientX - o.left - x, e.clientY - o.top - y) < size * 0.28 }
+      const drop = (e) => {
+        if (does !== 1) return
+        does = 2
+        since = 0
+        ;[vx, vy] = [limit(vx, 3200), limit(vy, 3200)]
+        spin = vx * 0.006
+        host.style.cursor = ''
+        if (e.pointerType !== 'mouse') goal = null
       }
       host.addEventListener('pointermove', to)
-      host.addEventListener('pointerdown', to)
-      host.addEventListener('pointerleave', () => { goal = null })
+      host.addEventListener('pointerdown', (e) => {
+        to(e)
+        if (e.button || e.target.closest('a') || (e.pointerType !== 'mouse' && !near(e))) return
+        host.setPointerCapture(e.pointerId)
+        does = 1
+        host.style.cursor = 'grabbing'
+      })
+      // A finger on the head takes it. Everywhere else it scrolls.
+      host.addEventListener('touchstart', (e) => { if (e.touches.length === 1 && near(e.touches[0])) e.preventDefault() }, { passive: false })
+      host.addEventListener('pointerup', drop)
+      host.addEventListener('pointercancel', drop)
+      host.addEventListener('pointerleave', () => { if (does !== 1) goal = null })
     }
+    back(host, 0)
     watch(box, picture)
   }
 
-  function dawn(box) {
-    const cell = () => (small() ? 2 : 3), s = screen(box, cell)
-    let time = 0
+  // What stays dry of an element that covers the whole picture. The waves are those of `blood` in ../src/night.blood.
+  function surface(s, level, time) {
+    const c = cell(), points = ['0 0', '100% 0']
+    for (let x = s.w; x > -4; x -= 4) points.push(`${x * c}px ${Math.max(0, level + Math.sin(x * 0.035 + time * 2.3) * 3 + Math.sin(x * 0.012 - time * 1.3) * 7 + Math.sin(x * 0.11 + time * 4) * 1.2) * c}px`)
+    return `polygon(${points.join()})`
+  }
+  // docs/agent-surface.md, "What it costs an agent": tokens for the same four tasks, theirs and ours.
+  const TASKS = ['add a todo', 'sign in', 'find a misplaced button', 'read a table'], TOKENS = [[1298, 1019, 2257, 971], [243, 300, 721, 446]]
+  const ENDS = TOKENS.map((list) => list.map((_, i) => list.slice(0, i + 1).reduce((a, b) => a + b)))
+  // He reads both papers at the same pace. Ours ends long before.
+  function read(box) {
+    const s = screen(box, cell), host = box.parentElement, foot = $('.foot', host), names = $('.names', host), run = $('.run', host)
+    const labels = TOKENS.map((_, k) => TASKS.map((text) => names.appendChild(Object.assign(document.createElement('span'), { textContent: text, className: k ? 'red' : '' }))))
+    const words = [foot, run]
+    let time = 0, auto = 0, floor, size, body, papers, lost = 0, tail
     watch(box, {
       resize() {
-        s.fit(box.clientWidth, box.clientHeight, 3)
-        s.canvas.style.cssText = `width:${s.w * cell()}px;height:${s.h * cell()}px`
+        fit(s, box)
+        floor = place(foot, host)[1] - (small() ? 8 : 10)
+        const narrow = matchMedia('(max-width: 1000px) and (orientation: portrait)').matches, figures = place($('.theirs', host), host)
+        size = Math.min(narrow ? (floor - figures[3]) * 0.96 : floor * 0.82, s.w * (small() ? 0.90 : 0.55))
+        body = s.w / 2
+        // The figures stand beside the papers, or on them where there is no room.
+        const room = s.w / 2 - (narrow ? 4 : figures[2] + 6), gap = Math.min(size * 0.36, room * 0.55), wide = Math.min(size * 0.42, room - gap)
+        papers = [body - gap - wide, body - gap, body + gap, body + gap + wide]
+        tail = floor * 0.75
+        for (const l of labels.flat()) l.style.width = `${wide * cell() - (small() ? 10 : 28)}px`
       },
       frame(dt) {
+        const near = part(INTO), down = flight.on ? part(DOWN) : 1, off = !down || near >= 1
+        host.classList.toggle('off', off)
+        slide(host, 1 - down)
+        if (off) { for (const e of words) dissolve(e, 1); return }
         time += dt
-        const { w, h } = s
-        if (!small()) {
-          const size = Math.min(h * 0.82, w * 0.36)
-          return paint(1, s, [time, w * 0.345, h * 1.02 - size * 0.61, 0, w * 0.28, h * 1.02, size, 1, 0])
-        }
-        const o = box.getBoundingClientRect(), gap = ($('.no', box.parentElement).getBoundingClientRect().top - o.top) / cell()
-        paint(2, s, [time, w * 0.62, gap - 105, 0, w * 0.55, gap - 14, 165, 1, 0])
+        auto = (auto + dt / 9) % 1.35
+        const p = still ? 1 : flight.on ? part(PAPER) : Math.min(1, auto), all = ENDS[0][3]
+        // Without motion all of both papers is in view.
+        const each = still ? (floor - 14) / (all * 1.02) : 0.30, at = floor - size * 0.62
+        const from = still ? 10 : mix(floor * 0.86, at - all * each - tail * 0.35, p), end = still ? 0 : tail
+        // The paper has run through his fingers.
+        const gone = at > from + ENDS[1][3] * each + end * 0.12
+        run.classList.toggle('won', gone && !still)
+        lost += ((gone ? 1 : 0) - lost) * (dt ? 1 - Math.exp(-dt * 6) : 1)
+        const rub = (k) => Math.sin(time * 9 + k * 2) * (p > 0 && p < 1 && !still ? 1.2 : 0)
+        const left = [papers[1] - 5 + rub(0), at + rub(1)], right = [mix(papers[2] + 5 + rub(2), body + size * 0.33, lost), mix(at + rub(3), floor - size * 0.30, lost)]
+        const spot = [(papers[0] + papers[1]) / 2, at + tail * 0.1], cam = camera(spot, [mix(spot[0], s.w / 2, near), mix(spot[1], s.h / 2, near)], (s.w / (papers[1] - papers[0]) * 1.5) ** near)
+        const head = [body, floor - size * 0.985 + Math.sin(time * 1.6) * size * 0.008]
+        for (const e of words) dissolve(e, 1 - smooth(0, 0.25, near))
+        labels.forEach((list, k) => list.forEach((l, i) => {
+          const y = from + (i ? ENDS[k][i - 1] : 0) * each, room = TOKENS[k][i] * each * cell()
+          l.style.transform = `translate(${(papers[k * 2] + (small() ? 2.5 : 5)) * cell()}px,${(y + 3) * cell()}px)`
+          l.style.visibility = near || y + 3 + l.offsetHeight / cell() > floor || room < l.offsetHeight + 8 || y < -20 ? 'hidden' : ''
+        }))
+        paint(2, s, [
+          time, cam.x(body), cam.y(floor), size * cam.z, cam.x(left[0]), cam.y(left[1]), cam.x(right[0]), cam.y(right[1]), ...papers.map(cam.x), cam.y(from), each * cam.z, end * cam.z, cam.z,
+          cam.x(head[0]), cam.y(head[1]), -0.10 - 0.05 * Math.sin(time * 1.2) + (lost > 0.5 ? 0 : 0.10 * Math.sin(time * 0.8)), ...ENDS.flat(),
+        ])
       },
     })
   }
 
-  function tube(box) {
-    const which = +box.dataset.tube, cell = () => 2, s = screen(box, cell)
-    let time = 0, shown = still ? 1 : 0, slosh = 0, v = 0, y = scrollY
+  // The CI suite of docs/performance.md, at its real pace.
+  const LONG = 6.37, OURS = 3.18
+  function stairs(box) {
+    const s = screen(box, cell), host = box.parentElement, foot = $('.foot', host), more = $('.more', host), figures = $('.run', host), words = [foot, figures], next = $('h2', mirror)
+    let time = 0, run = still ? LONG : -0.4, steps
     watch(box, {
-      resize() { s.fit(s.canvas.clientWidth, s.canvas.clientHeight, 1) },
+      resize() {
+        fit(s, box)
+        const under = place(foot, host)[1], many = 12, size = small() ? Math.min(56, s.h * 0.135, (under - 80) / 2) : Math.min(s.h * 0.215, s.w * 0.145)
+        const land = Math.min(size * 0.95, s.w * 0.21), wide = Math.min((s.w / 2 - land - 3 - (small() ? size * 0.55 : 0)) / many, s.h * 0.075)
+        const top = size * 1.5 + (small() ? 62 : 6)
+        steps = [s.w / 2, top, land, wide, (small() ? under - top - 8 : Math.min((under - top) * 1.45, place(more, host)[1] - 5 - top)) / many, many, size]
+      },
       frame(dt) {
         time += dt
-        shown = Math.min(1, shown + dt / (1.6 + which * 0.25))
-        // Scrolling and the pointer shake the glass.
-        v += (scrollY - y) * 0.012 * (which % 2 ? -1 : 1) - slosh * 70 * dt - v * 1.6 * dt
-        y = scrollY
-        slosh = Math.max(-1, Math.min(1, slosh + v * dt))
-        wasm.paint_tube(which, s.w, s.h, 64 / cell(), time, shown, slosh, s.ptr, s.w * s.h)
-        s.show()
+        const shows = flight.on ? part(SHOW) : 1, pour = part(POUR), off = flight.on && part(INTO) < 1
+        host.classList.toggle('off', off)
+        poured()
+        const front = pour ? mix(-0.3 * s.h, s.h * 1.02, smooth(0, 1, pour)) : -s.h
+        next.style.visibility = flight.on && next.getBoundingClientRect().bottom > front * cell() ? 'hidden' : ''
+        if (off) { run = -0.4; for (const e of words) dissolve(e, 1); return }
+        for (const e of words) dissolve(e, smooth(0.3, 1, shows) * (1 - smooth(0, 0.4, pour)))
+        if (shows > 0.5) run += dt
+        if (run > LONG + 3.8) run = -0.4
+        const at = Math.max(0, run) / LONG, share = OURS / LONG
+        const done = [Math.min(1, at), Math.min(1, at / share)]
+        figures.classList.toggle('won', done[1] === 1)
+        const night = at < share ? 0 : still ? 1 : Math.min(1, (at - share) * LONG / 0.12)
+        host.classList.toggle('night', night > 0.5)
+        paint(3, s, [
+          time, ...steps, ...done, 1, 0, night, still ? 0 : Math.max(0, run - LONG), place(foot, host)[1] - 5, shows, front, split(),
+        ])
       },
     })
-    if (!still) box.addEventListener('pointermove', (e) => { v += Math.max(-1, Math.min(1, e.movementX * 0.08)) })
+  }
+  // A scene that has scrolled `by` screens away.
+  function slide(host, by) { host.style.transform = by ? `translateY(${by * innerHeight}px)` : '' }
+
+  // Memory is weight. Chromium's coffin slams down on one end of the plank, and ours flies.
+  function weigh(box) {
+    const s = screen(box, cell), host = box.parentElement, foot = $('.foot', host), figures = $('.run', host), words = [foot, figures]
+    // The middles of 166 to 235 and 15 to 19 MB.
+    const SLAM = 0.62, LAND = 1.25, SHARE = 17 / 200.5
+    let time = 0, t = still ? 4 : 0, floor, half, tall, high, tilt
+    watch(box, {
+      resize() {
+        fit(s, box)
+        floor = place(foot, host)[1] - (small() ? 6 : 8)
+        tall = Math.min(s.w * (small() ? 0.19 : 0.17), floor * 0.36)
+        half = Math.min(s.w * (small() ? 0.46 : 0.36), tall * 2.4)
+        high = half * (small() ? 0.24 : 0.20)
+        tilt = Math.asin(high / half)
+      },
+      frame(dt) {
+        const clear = flight.on ? part(DRAIN) : 1, down = flight.on ? part(DOWN) : 0, off = flight.on && (part(FLOOD) < 1 || down >= 1)
+        host.classList.toggle('off', off)
+        slide(host, -down)
+        if (off) { if (!still) t = 0; for (const e of words) dissolve(e, 1); return }
+        time += dt
+        if (clear === 1) t += still ? 0 : dt
+        for (const e of words) dissolve(e, smooth(0.6, 1, clear))
+        figures.classList.toggle('heavy', t >= SLAM)
+        figures.classList.toggle('won', t >= SLAM + LAND)
+        const since = t - SLAM
+        // Plus is the right end down.
+        const turn = since < 0 ? tilt : -tilt + 2 * tilt * Math.exp(-since * 15) * Math.abs(Math.cos(since * 9))
+        const sits = (at, size) => [s.w / 2 + Math.cos(turn) * at + Math.sin(turn) * size / 2, floor - high + Math.sin(turn) * at - Math.cos(turn) * size / 2]
+        const less = tall * Math.sqrt(SHARE), big = sits(-half + tall * (small() ? 1.2 : 1.15), tall * 1.03), own = sits(half - less * 1.3, less * 1.05)
+        if (since < 0) big[1] -= since * since * 900 * (s.h / 300)
+        const fly = Math.max(0, Math.min(1, since / LAND)), hop = Math.max(0, Math.min(1, (since - LAND) / 0.35))
+        const up = 4 * fly * (1 - fly) * (since > 0 ? 1 : 0)
+        own[1] -= up * Math.min(floor * 0.52, own[1] - less) + 4 * hop * (1 - hop) * floor * 0.035
+        const size = Math.max(less * 0.0023, 0.085) * 360
+        const shake = still || since < 0 || since > 0.35 ? 0 : (0.35 - since) * 26
+        box.style.transform = shake ? `translate(${Math.sin(time * 90) * shake}px,${Math.cos(time * 77) * shake}px)` : ''
+        paint(1, s, [
+          time, floor, s.w / 2, half, turn, high, ...big, tall, turn, ...own, less, turn + (fly < 1 && since > 0 ? fly * Math.PI * 2 : 0), size * mix(0.62, 1.15, up),
+          since > 0 && !still ? since : -1, clear < 1 ? mix(-0.45 * s.h, s.h + 14, clear * clear) : s.h + 99, clear,
+        ])
+      },
+    })
+    // Again, for whoever wants to see it fall.
+    host.addEventListener('pointerdown', (e) => { if (!e.button && !e.target.closest('.foot, a') && !still && e.pointerType === 'mouse') t = 0.2 })
   }
 
-  for (const box of document.querySelectorAll('[data-picture]')) box.dataset.picture === 'dawn' ? dawn(box) : wall(box, box.dataset.picture === 'end')
-  for (const box of document.querySelectorAll('[data-tube]')) tube(box)
+  // Six living pictures. The one under the pointer hurries. A face opens its eyes in the dark, and hangs among them.
+  const ART = ['cause', 'views', 'changed', 'login', 'test', 'slow'], WAKE = [-0.3, 0.05], OUT = [0.2, 0.85], ALONG = [0.9, 1.5]
+  function gallery(box) {
+    const s = screen(box, cell), host = box.parentElement, show = host.parentElement, tiles = [...host.querySelectorAll('li')], list = $('ul', host)
+    const clocks = tiles.map((_, i) => (still ? 2.3 : i * 0.7)), haste = tiles.map(() => 1), face = tiles.findIndex((e) => e.dataset.art === 'views')
+    let over = -1, at
+    watch(box, {
+      resize() {
+        fit(s, box)
+        at = tiles.map((e) => { const [x0, y0, x1, y1] = place(e, host); return [x0, y0, x1, y1, place($('h2', e), host)[1]] })
+        // What the wall has moved up at its end is not left empty.
+        show.style.marginBottom = `${flight.on ? Math.min(0, innerHeight - host.offsetHeight) : 0}px`
+      },
+      frame(dt) {
+        const seen = flight.on ? -show.getBoundingClientRect().top / innerHeight : 9
+        // On a phone the wall may be higher than the picture.
+        const more = flight.on ? Math.max(0, host.offsetHeight - innerHeight) * smooth(0, 1, part(ALONG, seen)) : 0
+        host.style.transform = more ? `translateY(${-more}px)` : ''
+        clocks.forEach((_, i) => {
+          haste[i] += ((i === over ? 2.6 : 1) - haste[i]) * (1 - Math.exp(-dt * 8))
+          clocks[i] += dt * haste[i]
+        })
+        const out = smooth(0, 1, part(OUT, seen)), near = 1 - out, view = Math.min(s.h, innerHeight / cell()), f = at[face], from = [(f[0] + f[2]) / 2, (f[1] + f[4]) / 2]
+        const cam = camera(from, [mix(from[0], s.w / 2, near), mix(from[1], view / 2, near)], (Math.max(s.w / (f[2] - f[0]), view / (f[4] - f[1])) * 1.02) ** near)
+        dissolve(list, smooth(0.8, 1, out))
+        paint(5, s, [-0.12 * s.h * out, split(), smooth(0, 1, part(WAKE, seen)), ...at.flatMap((v, i) => [...v.map((n, k) => (k % 2 || k === 4 ? cam.y(n) : cam.x(n))), clocks[i], ART.indexOf(tiles[i].dataset.art)])])
+      },
+    })
+    if (still) return
+    tiles.forEach((e, i) => {
+      e.addEventListener('pointerenter', () => { over = i })
+      e.addEventListener('pointerleave', () => { over = -1 })
+    })
+  }
+
+  // The lid slides away as the coffin comes up. Whoever takes the commands puts the lights out for a while.
+  const night = { fall: () => {} }
+  function coffin(box) {
+    const s = screen(box, cell), host = box.parentElement, words = $('.coffin', host)
+    let time = 0, up = still ? 1 : 0, dark = -1, whole = -1, goal = null, at, size
+    night.fall = () => { if (!still) dark = 0 }
+    addEventListener('pointermove', (e) => { const o = box.getBoundingClientRect(); goal = [(e.clientX - o.left) / cell(), (e.clientY - o.top) / cell()] })
+    watch(box, {
+      resize() {
+        fit(s, box)
+        at = place(words, host)
+        size = small() ? 150 : Math.min(at[1] * 1.9, 210)
+      },
+      frame(dt) {
+        time += dt
+        const o = words.getBoundingClientRect(), left = document.documentElement.scrollHeight - innerHeight - scrollY
+        const t = still ? 1 : Math.max(0, Math.min(1, Math.max((innerHeight * 0.80 - o.top) / (innerHeight * 0.42), 1.1 - left / (innerHeight * 0.4))))
+        up = t < 0.55 ? 0 : Math.min(1, up + dt / 1.2)
+        const stands = small() ? 1 : 0, x = stands ? s.w / 2 : at[0] + (at[2] - at[0]) * 0.64
+        const rim = stands ? at[1] : at[1] + (at[3] - at[1]) * 0.11 * (0.64 - 0.24) / 0.76
+        const free = Math.min(100, t * t * 150)
+        if (dark >= 0) dark += dt
+        if (dark > 5.6) { dark = -1; whole = 0; up = 0.4; night.over() }
+        if (whole >= 0) whole += dt
+        const rise = whole < 0 ? 0 : smooth(0, 0.25, whole) * (1 - smooth(2.3, 2.7, whole))
+        if (whole > 2.7) whole = -1
+        // The lamp flickers before it dies, and before it burns again.
+        const out = dark >= 0 && !(dark < 0.34 ? dark % 0.17 < 0.09 : dark > 5.3 && dark % 0.13 < 0.06)
+        document.documentElement.classList.toggle('dark', out)
+        words.style.clipPath = free >= 100 ? '' : stands ? `inset(0 0 ${100 - free}% 0)` : `inset(0 ${100 - free}% 0 0)`
+        paint(4, s, [time, ...at, stands, x, rim - size * mix(0.055 * ease(up) - 0.16 * (1 - ease(up)) + Math.sin(time * 1.3) * 0.006, 0.34, rise), size, rim, t, matchMedia('(max-width: 1000px) and (orientation: portrait)').matches ? 2 : 4, out ? dark : -1, ...(goal ?? [s.w / 2, s.h / 2]), rise])
+      },
+    })
+  }
+
+  const paints = { wall, read, race: stairs, weigh, gallery, coffin }
+  for (const [name, start] of Object.entries(paints)) start($(`[data-picture=${name}]`))
+  return { night }
 }

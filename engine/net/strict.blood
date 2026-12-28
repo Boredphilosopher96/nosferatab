@@ -1,0 +1,300 @@
+/// A recording of what servers answered in a test, to run the test again without them. Unlike the tape in stand_in.blood it
+/// never answers with something close: a request that isn't exactly on it fails. docs/strict-replay.md says why this is right.
+///
+/// Answers are filed under the request and the number of writes before it. That is only right if nothing was written while a read
+/// was under way, and if the same question had the same answer. A recording where that isn't so says it in `problems`, and is no use.
+namespace nt.net
+
+/// Counts the requests that can change something at the server.
+@derive(Copy, Eq, Hash, Show)
+pub struct Order { pub started: u32, pub open: u32 }
+
+/// Where in this order a request began. `is_alone` says that no write was under way then.
+@derive(Copy, Eq, Hash, Show)
+pub struct Place { pub writes: u32, pub is_alone: bool }
+
+pub fn Order.new() -> Order { Order { started: 0, open: 0 } }
+
+pub fn Order.begin(mut o: Order, is_write: bool) -> Place {
+    let p = Place { writes: o.started, is_alone: o.open == 0 }
+    if is_write {
+        o.started += 1
+        o.open += 1
+    }
+    p
+}
+
+/// Whether the answer that has just come can only be the one that belongs to this place.
+pub fn Order.end(mut o: Order, p: Place, is_write: bool) -> bool {
+    if is_write { o.open -= 1 }
+    p.is_alone && o.started == p.writes + (if is_write { 1 } else { 0 })
+}
+
+/// What a page asked, as far as it can be compared without keeping a secret.
+@derive(Eq, Show, std.Json)
+pub struct Question {
+    pub writes: u32
+    pub method: str
+    /// Without the origin if that is the page's own, so that the app may move to another port.
+    pub url: str
+    /// SHA-256 of the body, or empty.
+    pub body: str
+    /// The headers that say what is asked for, and of others that the page set only the names.
+    pub headers: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Shot {
+    pub question: Question
+    pub status: u16
+    pub reason: str
+    pub headers: Vec<Header>
+    /// The body, if it is UTF-8.
+    pub text: str
+    /// The body otherwise.
+    pub base64: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Recording {
+    pub version: u32
+    pub shots: Vec<Shot>
+}
+priv const STRICT_VERSION: u32 = 1
+
+/// What [[Session.end_strict]] tells. A recording with `problems` must not be used. `missed` are the requests that got no answer from it.
+@derive(Eq, Show, std.Json)
+pub struct StrictReport {
+    pub recording: Recording
+    pub problems: Vec<str>
+    pub missed: Vec<str>
+    /// Headers of answers that aren't on it.
+    pub left_out: Vec<str>
+}
+
+pub struct Strict {
+    priv plays: bool
+    priv order: Order
+    priv shots: Vec<Shot>
+    priv bytes: u64
+    /// Headers of answers to keep as well, in lower case.
+    priv keep: Vec<str>
+    priv problems: Vec<str>
+    priv missed: Vec<str>
+    priv left_out: Vec<str>
+    /// What went out to sign in, to be sure that no answer has it.
+    priv secrets: Vec<str>
+}
+
+priv const MAX_SHOTS: u64 = 5000
+priv const MAX_STRICT: u64 = 32 << 20
+priv const MAX_TOLD: u64 = 20
+/// Shorter values are in every text.
+priv const MIN_SECRET: u64 = 8
+
+priv fn Strict.new(plays: bool) -> Strict { Strict { plays, order: Order.new(), shots: [], bytes: 0, keep: [], problems: [], missed: [], left_out: [], secrets: [] } }
+
+priv fn tell(mut list: Vec<str>, move text: str) { if list.len() < MAX_TOLD && !list.any({ x => x == text }) { list.push(move text) } }
+
+/// The only shot for a question. The first one counts, as a second one that differs is a problem.
+priv fn shot_for(shots: [Shot], q: Question) -> Option<u64> { shots.find_index({ x => x.question == q }) }
+
+/// Files an answer. False when the same question had another answer before.
+priv fn Strict.file(mut t: Strict, move shot: Shot) -> bool {
+    if shot_for(t.shots, shot.question) is .Some(k) { return t.shots[k] == shot }
+    t.bytes += shot.text.len() + shot.base64.len()
+    t.shots.push(move shot)
+    true
+}
+
+// From outside
+
+/// From now on every answer to a script goes on a new recording.
+pub fn Session.record_strictly(mut s: Session, keep: [str]) {
+    let t = Strict.new(false)
+    t.keep = [k.lower() for k in keep]
+    s.stand_ins.strict = .Some(move t)
+}
+
+/// From now on scripts get their answers from this recording and nowhere else. False when it can't be read.
+pub fn Session.play_strictly(mut s: Session, text: view str) -> bool {
+    let read: Result<Recording, std.json.Bad> = try std.json.decode<Recording>(text)
+    let .Ok(r) = move read else { return false }
+    if r.version != STRICT_VERSION { return false }
+    for x in r.shots { if x.status < 200 || x.status > 599 { return false } }
+    let t = Strict.new(true)
+    t.shots = move r.shots
+    s.stand_ins.strict = .Some(move t)
+    true
+}
+
+pub fn Session.end_strict(mut s: Session) -> Option<StrictReport> {
+    let t = std.mem.replace(mut s.stand_ins.strict, .None) ?? return .None
+    if !t.plays {
+        if t.order.open > 0 { tell(mut t.problems, "a request that changes something was still under way at the end") }
+        let secrets = std.mem.take(mut t.secrets)
+        for c in s.contexts { for x in c.cookies.all() { note_secret(mut secrets, x.value) } }
+        for x in t.shots { if secrets.any({ v => has_text(x, v) }) { tell(mut t.problems, "${x.question.told()} has a cookie or a token of the sign-in in it") } }
+    }
+    .Some(StrictReport { recording: Recording { version: STRICT_VERSION, shots: if t.plays || !t.problems.is_empty() { [] } else { move t.shots } }, problems: move t.problems, missed: move t.missed, left_out: move t.left_out })
+}
+
+priv fn note_secret(mut list: Vec<str>, value: view str) {
+    if value.len() < MIN_SECRET || list.any({ x => x == value }) { return }
+    list.push(value.to_owned())
+    let plain = ""
+    std.enc.push_percent_decode_lossy(mut plain, value)
+    if plain != value { list.push(move plain) }
+}
+
+priv fn has_text(x: Shot, v: str) -> bool { x.text.contains(v) || x.question.url.contains(v) || x.headers.any({ h => h.value.contains(v) }) }
+
+priv fn taken(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(std.bytes.of_str(text))
+    out
+}
+
+priv fn Question.told(q: Question) -> str { "${q.method} ${q.url}${if q.writes == 0 { "" } else { " after ${q.writes} ${if q.writes == 1 { "write" } else { "writes" }}" }}" }
+
+// Questions
+
+/// These change nothing in what a server says to the same page, or only say how it is sent.
+priv fn is_everywhere(name: str) -> bool { name is "date" | "server" | "connection" | "keep-alive" | "transfer-encoding" | "content-length" | "content-encoding" | "strict-transport-security" | "alt-svc" | "age" | "via" | "x-powered-by" | "set-cookie" }
+
+priv fn is_kept(name: str) -> bool {
+    name.starts_with("access-control-") || name is "content-type" | "content-disposition" | "content-language" | "content-range" | "accept-ranges" | "cache-control" | "etag" | "last-modified" | "link" | "retry-after" | "vary" | "x-content-type-options"
+}
+
+priv fn is_asking(name: str) -> bool { name is "accept" | "accept-language" | "content-type" | "range" }
+
+/// Browsers put a random line between the parts of a form.
+priv fn boundary_of(ask: Ask) -> str {
+    let kind = find_header(ask.headers, "content-type") ?? return ""
+    let at = kind.find("boundary=") ?? return ""
+    let mark: str = kind[at + "boundary=".len()..].clone()
+    mark.replace("\"", "")
+}
+
+priv fn question(l: Load, writes: u32) -> Question {
+    let boundary = boundary_of(l.ask)
+    let whole = l.ask.told_body(true)
+    let body = if whole.is_empty() { "" } else {
+        let h = std.crypto.Sha256.new()
+        h.update(if boundary.is_empty() { whole } else { without(whole, std.bytes.of_str(boundary)) })
+        hex_of(h.finish())
+    }
+    let headers: Vec<str> = []
+    for h in l.ask.headers {
+        let name = h.name.lower()
+        headers.push(if !is_asking(name) { name } else if boundary.is_empty() { "$name: ${h.value}" } else { "$name: ${h.value.replace(boundary, "")}" })
+    }
+    headers.sort()
+    let url = without_password(Url { fragment: "", ..l.url.clone() })
+    let own = l.ask.from.origin()
+    if l.url.origin() == own { url = "${l.url.path}${l.url.query}" }
+    Question { writes, method: l.ask.method.clone(), url, body, headers }
+}
+
+priv fn without(bytes: [u8], cut: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    let i: u64 = 0
+    while i < bytes.len() {
+        if !cut.is_empty() && bytes[i] == cut[0] && bytes.len() - i >= cut.len() && bytes[i..i + cut.len()] == cut { i += cut.len() } else {
+            out.push(bytes[i])
+            i += 1
+        }
+    }
+    out
+}
+
+// Between the page and the server
+
+priv fn is_filed(l: Load) -> bool { l.url.is_http() && !l.early.on && !l.is_ruled && (l.ask.purpose is .Fetch | .Xhr || !is_safe_method(l.ask.method)) }
+
+/// A request is about to go out. True when it has its answer, or none, from the recording.
+fn begin_strict(mut s: Session, i: u64) -> bool needs { Fetcher } {
+    let t = std.mem.replace(mut s.stand_ins.strict, .None) ?? return false
+    if s.loads[i].ask.purpose is .EventSource { tell(mut t.problems, "a stream of events, ${s.loads[i].url.path}") }
+    if !is_filed(s.loads[i]) {
+        s.stand_ins.strict = .Some(move t)
+        return false
+    }
+    let is_write = !is_safe_method(s.loads[i].ask.method)
+    if s.loads[i].place is .None { s.loads[i].place = .Some(t.order.begin(is_write)) }
+    let place = s.loads[i].place ?? Place { writes: 0, is_alone: false }
+    if !t.plays {
+        s.stand_ins.strict = .Some(move t)
+        return false
+    }
+    let q = question(s.loads[i], place.writes)
+    let found: Option<Shot> = .None
+    if place.is_alone { if shot_for(t.shots, q) is .Some(k) { found = .Some(t.shots[k].clone()) } }
+    if found.is_none() { tell(mut t.missed, "${q.told()}${if place.is_alone { "" } else { ", sent before the write was answered" }}") }
+    s.stand_ins.strict = .Some(move t)
+    match move found {
+        .Some(x) => {
+            let packed: Result<Vec<u8>, std.Malformed> = try std.enc.base64_decode_vec_with(x.base64, .Standard, .Lenient)
+            let body = if x.base64.is_empty() { taken(x.text) } else { match move packed { .Ok(b) => b, .Err(_) => [] } }
+            fulfill(mut s, i, x.status, move x.reason, move x.headers, move body)
+        }
+        .None => give_up(mut s, i, "net::ERR_BLOCKED_BY_CLIENT", "it isn't on the recording")
+    }
+    true
+}
+
+/// The whole answer is here.
+fn end_strict_with(mut s: Session, i: u64, body: [u8]) {
+    let place = std.mem.replace(mut s.loads[i].place, .None) ?? return
+    let t = std.mem.replace(mut s.stand_ins.strict, .None) ?? return
+    let is_write = !is_safe_method(s.loads[i].ask.method)
+    let is_certain = t.order.end(place, is_write)
+    if !t.plays {
+        let all = s.loads[i].taped.clone()
+        all.push_bytes(body)
+        file_answer(mut t, s.loads[i], place, is_certain, all)
+    }
+    s.stand_ins.strict = .Some(move t)
+}
+
+priv fn file_answer(mut t: Strict, l: Load, place: Place, is_certain: bool, body: [u8]) {
+    let q = question(l, place.writes)
+    let is_write = !is_safe_method(l.ask.method)
+    let what = q.told()
+    let .Some(h) = l.head else { return tell(mut t.problems, "$what got no answer") }
+    for x in l.sent {
+        let name = x.name.lower()
+        if name.contains("auth") || name.contains("token") || name.contains("csrf") || name.contains("xsrf") || name.contains("key") || name.contains("session") {
+            note_secret(mut t.secrets, x.value[(x.value.find(" ") ?? 0)..].trim())
+        }
+    }
+    if !is_certain { return tell(mut t.problems, "$what was under way at the same time as a request that changes something") }
+    if l.redirects > 0 || l.next.is_some() { return tell(mut t.problems, "$what was led to another address") }
+    // A digest of a password is as good as the password to who has time to guess.
+    if is_write && (std.text.from_utf8_lossy(l.ask.body).lower().contains("passw") || find_header(h.headers, "set-cookie").is_some()) { return tell(mut t.problems, "$what signs in") }
+    let headers: Vec<Header> = []
+    for x in h.headers {
+        let name = x.name.lower()
+        if name == "set-cookie" && !x.value.lower().contains("httponly") { tell(mut t.problems, "$what sets a cookie that scripts can read") }
+        if is_kept(name) || name != "set-cookie" && t.keep.any({ k => k == name }) { headers.push(Header { name: move name, value: x.value.clone() }) } else if !is_everywhere(name) { tell(mut t.left_out, move name) }
+    }
+    let shot = Shot { question: move q, status: h.status, reason: h.reason.clone(), headers: move headers, text: "", base64: "" }
+    let text: Result<str, std.Malformed> = try std.text.from_utf8_slice(body)
+    match move text {
+        .Ok(t) => { shot.text = move t }
+        .Err(_) => { shot.base64 = std.enc.base64_str(body, .Standard) }
+    }
+    if !t.file(move shot) { tell(mut t.problems, "$what had two different answers") }
+    if t.bytes > MAX_STRICT || t.shots.len() > MAX_SHOTS { tell(mut t.problems, "the answers are too large to keep") }
+}
+
+/// The request ended without an answer.
+fn drop_strict(mut s: Session, i: u64) {
+    let place = std.mem.replace(mut s.loads[i].place, .None) ?? return
+    let t = std.mem.replace(mut s.stand_ins.strict, .None) ?? return
+    let is_write = !is_safe_method(s.loads[i].ask.method)
+    let _ = t.order.end(place, is_write)
+    // Nobody knows whether the server still did it.
+    if !t.plays && is_write { tell(mut t.problems, "${question(s.loads[i], place.writes).told()} was given up") }
+    s.stand_ins.strict = .Some(move t)
+}

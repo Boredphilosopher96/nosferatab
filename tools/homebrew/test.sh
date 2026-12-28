@@ -4,7 +4,7 @@
 #
 #   tools/homebrew/test.sh ARCHIVE
 #
-# It is made for GitHub's Macs, because it installs into Homebrew's own folder. It refuses a machine that already has
+# It is made for GitHub's machines, because it installs into Homebrew's own folder. It refuses a machine that already has
 # a nosferatab from Homebrew.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
@@ -43,9 +43,11 @@ want=$(sed -n 's/^  version "\(.*\)"$/\1/p' "$formula")
 echo "== the program is the one of the archive, signed, and nothing marks it for Apple's check"
 tar -xzf "$archive" -C "$work"
 cmp "$work"/nosferatab-*/nosferatab "$program" || stop "Homebrew changed the program"
-codesign --verify --strict "$program"
-codesign -dv "$program" 2>&1 | grep -E '^CodeDirectory.*runtime' || stop "the hardened runtime is gone"
-! xattr -p com.apple.quarantine "$program" 2>/dev/null || stop "it is marked as downloaded"
+if [ "$(uname -s)" = Darwin ]; then
+  codesign --verify --strict "$program"
+  codesign -dv "$program" 2>&1 | grep -E '^CodeDirectory.*runtime' || stop "the hardened runtime is gone"
+  ! xattr -p com.apple.quarantine "$program" 2>/dev/null || stop "it is marked as downloaded"
+fi
 
 echo "== its own checks"
 brew test "$tap/nosferatab"

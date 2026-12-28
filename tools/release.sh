@@ -43,6 +43,10 @@ if [ $system = macos-arm64 ]; then
   [ -z "$other" ] || { echo "tools/release.sh: the program needs $other" >&2; exit 1; }
 else
   strip "$work/$name/nosferatab"
+  # glibc 2.31 and nothing else, or it wouldn't start on Ubuntu 22.04, Debian 12 or in a small container.
+  other=$(objdump -p "$work/$name/nosferatab" | awk '$1 == "NEEDED" { print $2 }' | grep -vE '^(libc\.so\.6|libm\.so\.6|libmvec\.so\.1|libpthread\.so\.0|libdl\.so\.2|ld-linux-x86-64\.so\.2)$' || true)
+  newer=$(objdump -T "$work/$name/nosferatab" | grep -oE 'GLIBC_[0-9.]+' | sort -uV | awk -F'[_.]' '$3 > 31' || true)
+  [ -z "$other$newer" ] || { echo "tools/release.sh: the program needs" $other $newer >&2; exit 1; }
 fi
 "$work/$name/nosferatab" licenses > "$work/$name/THIRD-PARTY-LICENSES.txt"
 # The folders of whoever builds it often hold a person's name. What GitHub's machines built before, such as ANGLE, may
@@ -64,13 +68,15 @@ The whole source, with the scripts that build it, is beside this program's downl
 and in the repository:
   $home/tree/$(git rev-parse HEAD)
 
-To build it on a Mac with an M chip: tools/install.sh
+To build it, on a Mac with an M chip or on x86-64 Linux: tools/install.sh
 END
 
 mkdir -p out/archive
 rm -f out/archive/nosferatab-*-$system.tar.gz*
 # Without the account of whoever packs it.
 if tar --version | grep -q GNU; then nobody=(--owner=root:0 --group=root:0); else nobody=(--uid 0 --gid 0 --uname root --gname root); fi
+# Nor with macOS's notes on each file, which other systems unpack as files of their own.
+export COPYFILE_DISABLE=1
 tar -C "$work" "${nobody[@]}" -czf "out/archive/$name.tar.gz" "$name"
 owners=$(tar -tvzf "out/archive/$name.tar.gz" | grep -vE ' root[/ ] *root ' || true)
 [ -z "$owners" ] || { printf 'tools/release.sh: the archive names its owner:\n%s\n' "$owners" >&2; exit 1; }

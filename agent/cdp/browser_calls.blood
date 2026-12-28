@@ -48,6 +48,16 @@ fn Server.browser_call(mut s: Server, link: u32, i: u64, r: Request, p: std.json
         // There is no window around the page. Its own size comes with setDeviceMetricsOverride.
         "Browser.setWindowBounds" => if s.tab_at(count_or(p, "windowId", 0)?).is_some() { ok() } else { fail refuse_with("Browser window not found") }
 
+        "Browser.setContentsSize" => {
+            let .Some(t) = s.tab_at(count_or(p, "windowId", 0)?) else { fail refuse_with("Browser window not found") }
+            s.tabs[t].width = count_or(p, "width", s.tabs[t].width)?
+            s.tabs[t].height = count_or(p, "height", s.tabs[t].height)?
+            s.ask(r, link, s.tabs[t].page, .SetViewport { width: s.tabs[t].width, height: s.tabs[t].height, dpr: s.tabs[t].dpr }, .Empty)
+            .Later
+        }
+        // No DevTools window is ever open.
+        "Target.getDevToolsTarget" => ok()
+
         "Target.setAutoAttach" => {
             let on = flag_or(p, "autoAttach", false)?
             if on && !flag_or(p, "flatten", false)? { fail refuse_with("Only flat sessions are supported") }
@@ -61,6 +71,7 @@ fn Server.browser_call(mut s: Server, link: u32, i: u64, r: Request, p: std.json
                 return ok()
             }
             if on && !was {
+                if wants_browser(p)? { s.emit(i, "Target.targetCreated", "{\"targetInfo\":${s.own_info()}}") }
                 for t in 0..s.tabs.len() {
                     let page = s.tabs[t].page
                     if !s.is_attached(link, page) { s.attach(link, t, i, false) }
@@ -75,6 +86,7 @@ fn Server.browser_call(mut s: Server, link: u32, i: u64, r: Request, p: std.json
             let was = s.sessions[i].discover
             s.sessions[i].discover = on
             if on && !was {
+                if wants_browser(p)? { s.emit(i, "Target.targetCreated", "{\"targetInfo\":${s.own_info()}}") }
                 for t in 0..s.tabs.len() {
                     let about = target_info(s.tabs[t], s.has_session(s.tabs[t].page))
                     s.emit(i, "Target.targetCreated", "{\"targetInfo\":$about}")
@@ -88,14 +100,10 @@ fn Server.browser_call(mut s: Server, link: u32, i: u64, r: Request, p: std.json
             ok()
         }
         "Target.getTargets" => {
-            let out = "{\"targetInfos\":["
-            for t in 0..s.tabs.len() {
-                if t > 0 { out.push(",") }
-                out.push(target_info(s.tabs[t], s.has_session(s.tabs[t].page)))
-            }
-            for w in s.workers { out.push(",${worker_info(w, s.is_heard(w))}") }
-            out.push("]}")
-            .Now { result: move out }
+            let pages = [t.page for t in s.tabs if !t.is_service]
+            if pages.is_empty() { return .Now { result: s.all_targets() } }
+            for page in pages { s.ask(r, link, page, .Title, .Title { page, of: "" }) }
+            .Later
         }
         "Target.getTargetInfo" => {
             let id = text_or_empty(p, "targetId")?
@@ -104,10 +112,15 @@ fn Server.browser_call(mut s: Server, link: u32, i: u64, r: Request, p: std.json
             if known is .Some(w) { return .Now { result: "{\"targetInfo\":${worker_info(s.workers[w], s.is_heard(s.workers[w]))}}" } }
             let at = if id.is_empty() { s.tab_at(s.sessions[i].page) } else { s.tab_named(id) }
             match at {
-                .Some(t) => .Now { result: "{\"targetInfo\":${target_info(s.tabs[t], true)}}" }
+                .Some(t) => {
+                    if s.tabs[t].is_service { return .Now { result: "{\"targetInfo\":${target_info(s.tabs[t], true)}}" } }
+                    let (page, of) = (s.tabs[t].page, s.tabs[t].id.clone())
+                    s.ask(r, link, page, .Title, .Title { page, of })
+                    .Later
+                }
                 .None => {
                     if !id.is_empty() && id != s.info.id { fail refuse_with("No target with given id found") }
-                    .Now { result: "{\"targetInfo\":{\"targetId\":\"${s.info.id}\",\"type\":\"browser\",\"title\":\"\",\"url\":\"\",\"attached\":true,\"canAccessOpener\":false}}" }
+                    .Now { result: "{\"targetInfo\":${s.own_info()}}" }
                 }
             }
         }
@@ -162,16 +175,14 @@ fn Server.browser_call(mut s: Server, link: u32, i: u64, r: Request, p: std.json
                 let id = s.attach_worker(link, w, i)
                 return .Now { result: "{\"sessionId\":\"$id\"}" }
             }
+            if text_param(p, "targetId")? == s.info.id && flag_or(p, "flatten", false)? { return .Now { result: s.attach_browser(link, i) } }
             let .Some(t) = s.tab_named(text_param(p, "targetId")?) else { fail refuse_with("No target with given id found") }
             if !flag_or(p, "flatten", false)? { fail refuse_with("Only flat sessions are supported") }
             let id = s.attach(link, t, i, false)
             .Now { result: "{\"sessionId\":\"$id\"}" }
         }
         "Target.attachToBrowserTarget" => {
-            s.last_number += 1
-            let id = s.make_id('S', s.last_number)
-            let _ = s.open_session(link, 0, id.clone(), s.sessions[i].number)
-            .Now { result: "{\"sessionId\":\"$id\"}" }
+            .Now { result: s.attach_browser(link, i) }
         }
         "Target.detachFromTarget" => {
             let id = text_or_empty(p, "sessionId")?
@@ -224,7 +235,7 @@ fn Server.attach(mut s: Server, link: u32, tab: u64, parent: u64, waiting: bool)
 fn Tab.new(page: u32, id: str, context: str, context_number: u32, width: u32, height: u32) -> Tab {
     Tab {
         page, id: id.clone(), context: context.clone(), context_number, url: "about:blank", title: "", mime: "text/html", document: 0, loading: 0
-        reached: [], frames: [], width, height, dpr: 1.0, scripts: 0, watched: (false, false), network: NetworkState.new(), dialog: .None, opener: "", can_access_opener: false, held: false, is_service: false, ready: false
+        reached: [], frames: [], width, height, dpr: 1.0, scripts: 0, watched: (false, false), network: NetworkState.new(), dialog: .None, opener: "", can_access_opener: false, held: false, is_service: false, ready: false, paints: false
     }
 }
 
@@ -330,6 +341,7 @@ fn Server.close_tab(mut s: Server, t: u64) {
     s.tabs[t].held = false
     if s.gone.len() == MAX_GONE { let _ = s.gone.try_remove(0) }
     s.gone.push(page)
+    s.posts.retain({ x => x.page != page })
     // Whoever still waits for this page must not wait for ever. Input that made the page close did what it should.
     let left: Vec<Waiting> = []
     let refused: Vec<Waiting> = []
@@ -372,4 +384,47 @@ fn Server.dispose_context(mut s: Server, id: view str) {
     s.downloads.retain({ d => d.1 != number })
     for x in mut s.sessions { x.downloads.retain({ d => d.0 != number }) }
     s.ended.push(number)
+}
+
+fn Server.all_targets(s: Server) -> str {
+    let out = "{\"targetInfos\":["
+    for t in 0..s.tabs.len() {
+        if t > 0 { out.push(",") }
+        out.push(target_info(s.tabs[t], s.has_session(s.tabs[t].page)))
+    }
+    for w in s.workers { out.push(",${worker_info(w, s.is_heard(w))}") }
+    out.push("]}")
+    out
+}
+
+/// The browser as a target of its own.
+fn Server.own_info(s: Server) -> str { "{\"targetId\":\"${s.info.id}\",\"type\":\"browser\",\"title\":\"\",\"url\":\"\",\"attached\":true,\"canAccessOpener\":false}" }
+
+/// As in Chromium, only who filters by itself hears of the browser. The first entry that fits decides.
+priv fn wants_browser(p: std.json.Cursor) -> bool fails { Refusal } {
+    let given: Result<Option<std.json.Cursor>, std.json.Bad> = try p.opt_field("filter")
+    let .Ok(.Some(list)) = given else { return false }
+    try {
+        while list.next_elem()? is .Some(x) { if x.str_or("type", "browser")? == "browser" { return !(x.opt_bool("exclude")? ?? false) } }
+    } catch { std.json.Bad { .. } => { fail bad("filter") } }
+    false
+}
+
+/// One of the titles that an answer waits for. As in Chromium, an address stands in for a missing one.
+fn Server.take_title(mut s: Server, w: Waiting, page: u32, title: str, of: view str) {
+    if s.tab_at(page) is .Some(t) {
+        let url = s.tabs[t].url.clone()
+        s.tabs[t].title = if !title.is_empty() { title.clone() } else if url.starts_with("http://") { url[7..].clone() } else if url.starts_with("https://") { url[8..].clone() } else { move url }
+    }
+    if s.waiting.any({ x => x.link == w.link && x.session == w.session && x.id == w.id && x.wanted is .Title { .. } }) { return }
+    if of.is_empty() { return s.answer_with(w.link, w.id, w.session, s.all_targets()) }
+    let .Some(t) = s.tab_named(of) else { return s.refuse(w.link, w.id, w.session, refuse_with("No target with given id found")) }
+    s.answer_with(w.link, w.id, w.session, "{\"targetInfo\":${target_info(s.tabs[t], true)}}")
+}
+
+fn Server.attach_browser(mut s: Server, link: u32, i: u64) -> str {
+    s.last_number += 1
+    let id = s.make_id('S', s.last_number)
+    let _ = s.open_session(link, 0, id.clone(), s.sessions[i].number)
+    "{\"sessionId\":\"$id\"}"
 }

@@ -1,6 +1,6 @@
 name: release build
-# Builds the program that people install, on macOS, and tries it there: from the archive, and with Homebrew. It keeps
-# it as a file of this run for 30 days, for `tools/install.sh --from-ci`.
+# Builds the programs that people install, for macOS and for Linux, and tries them: from the archive, with Homebrew, and
+# on clean Linux systems. It keeps them as files of this run for 30 days, for `tools/install.sh --from-ci`.
 # It starts only by hand. With "publish" it also makes the release of the version in app/run.blood, from main only.
 on:
   workflow_dispatch:
@@ -15,7 +15,7 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 jobs:
-  # Not "macos-arm64": .github/queue/rules.sh takes a job of that name as a pass of all tests.
+  # Not "macos-arm64" or "linux-x64": .github/queue/rules.sh takes a job of that name as a pass of all tests.
   build:
     runs-on: macos-15
     timeout-minutes: 60
@@ -55,11 +55,12 @@ jobs:
             echo "== $f"
             tail -n +2 "$f" > crash.json
             jq -c '.exception, .termination, .vmRegionInfo, (.threads[] | select(.triggered) | .threadState | {pc, lr, sp, far, esr, x: [.x[].value]})' crash.json
-            # The names come from the program before it was stripped, and the code at the fault follows them.
-            jq -r '.usedImages as $i | .threads[] | select(.triggered) | .frames[:40][] | "\($i[.imageIndex].name) \(.imageOffset)"' crash.json | while read -r image at; do
+            # The names come from the program before it was stripped, and the code at the fault follows them. The first
+            # frames are of our own handler, which ends the program, up to the system's _sigtramp.
+            jq -r '.usedImages as $i | .threads[] | select(.triggered) | .frames | .[(map(.symbol) | index("_sigtramp") // -1) + 1:][:40][] | "\($i[.imageIndex].name) \(.imageOffset)"' crash.json | while read -r image at; do
               if [ "$image" = nosferatab ]; then atos -arch arm64 -o out/nosferatab -offset "$(printf 0x%x "$at")"; else echo "$image +$at"; fi
             done
-            at=$(jq -r '.usedImages as $i | [.threads[] | select(.triggered) | .frames[] | select($i[.imageIndex].name == "nosferatab")][0].imageOffset' crash.json)
+            at=$(jq -r '.usedImages as $i | [.threads[] | select(.triggered) | .frames | .[(map(.symbol) | index("_sigtramp") // -1) + 1:][] | select($i[.imageIndex].name == "nosferatab")][0].imageOffset' crash.json)
             [ "$at" = null ] || xcrun objdump -d --no-show-raw-insn --start-address=$((0x100000000 + at - 240)) --stop-address=$((0x100000000 + at + 40)) out/nosferatab
           done
           sudo grep -l nosferatab /Library/Logs/DiagnosticReports/JetsamEvent-* 2>/dev/null || echo "macOS ended none for memory"
@@ -71,8 +72,34 @@ jobs:
           path: crash
           retention-days: 7
           if-no-files-found: ignore
+  build-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: |
+          tools/install-blood.sh
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+      - uses: ./.github/actions/native
+      - run: |
+          blood pkg fetch
+          tools/release.sh
+      - run: |
+          export NOSFERATAB_HOME="$RUNNER_TEMP/home"
+          tools/install.sh --archive out/archive/nosferatab-*.tar.gz --to "$RUNNER_TEMP/bin"
+          node examples/check.mjs --browser "$RUNNER_TEMP/bin/nosferatab"
+      - run: tools/linux-test.sh out/archive/nosferatab-*.tar.gz
+      - run: |
+          eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+          tools/homebrew/test.sh out/archive/nosferatab-*.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nosferatab-linux-x64
+          path: out/archive/*
+          retention-days: 30
+          if-no-files-found: error
   publish:
-    needs: build
+    needs: [build, build-linux]
     if: inputs.publish && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -87,8 +114,12 @@ jobs:
         run: |
           version=$(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' app/run.blood)
           gh run download "$GITHUB_RUN_ID" --name nosferatab-macos-arm64 --dir release
-          tools/homebrew/formula.sh "release/nosferatab-$version-macos-arm64.tar.gz" > release/nosferatab.rb
+          gh run download "$GITHUB_RUN_ID" --name nosferatab-linux-x64 --dir release
+          tools/homebrew/formula.sh --linux "release/nosferatab-$version-linux-x64.tar.gz" "release/nosferatab-$version-macos-arm64.tar.gz" > release/nosferatab.rb
           git archive --format=tar.gz --prefix="nosferatab-$version/" -o "release/nosferatab-$version-source.tar.gz" HEAD
           (cd release && sha256sum --check ./*.sha256)
+          # Without the version and with uname's word for the chip, so that the line in the docs always fits.
+          cp "release/nosferatab-$version-linux-x64.tar.gz" release/nosferatab-linux-x86_64.tar.gz
+          (cd release && sha256sum nosferatab-linux-x86_64.tar.gz > nosferatab-linux-x86_64.tar.gz.sha256)
           tools/release-notes.sh "$version" > notes.md
           gh release create "v$version" --target "$GITHUB_SHA" --title "Nosferatab $version" --notes-file notes.md release/*

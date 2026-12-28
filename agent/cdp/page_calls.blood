@@ -24,7 +24,7 @@ priv fn frame_info(t: Tab) -> str {
 }
 
 priv fn name_text(n: Name) -> str {
-    match n { .Init => "init", .Commit => "commit", .Parsed => "DOMContentLoaded", .Loaded => "load", .AlmostIdle => "networkAlmostIdle", .Idle => "networkIdle" }
+    match n { .Init => "init", .Commit => "commit", .Parsed => "DOMContentLoaded", .Loaded => "load", .AlmostIdle => "networkAlmostIdle", .Idle => "networkIdle", .Paint => "firstPaint", .Content => "firstContentfulPaint" }
 }
 
 priv fn milestone(t: Tab, m: Milestone) -> str {
@@ -84,6 +84,7 @@ fn Server.page_call(mut s: Server, link: u32, i: u64, r: Request, bytes: [u8]) -
             let on = flag_or(p, "enabled", false)?
             let was = s.sessions[i].lifecycle
             s.sessions[i].lifecycle = on
+            s.watch_paints(t)
             if on && !was {
                 for k in 0..s.tabs[t].reached.len() {
                     let what = milestone(s.tabs[t], s.tabs[t].reached[k])
@@ -181,7 +182,7 @@ fn Server.page_call(mut s: Server, link: u32, i: u64, r: Request, bytes: [u8]) -
         "Page.stopScreencast" => {
             s.sessions[i].casts = false
             // Another session may still be watching.
-            if !s.sessions.any({ x => x.page == page && x.casts }) { s.command(page, .StopCast) }
+            if !s.is_filmed(page) { s.command(page, .StopCast) }
             ok()
         }
         "Page.captureScreenshot" => {
@@ -319,6 +320,12 @@ fn Server.page_call(mut s: Server, link: u32, i: u64, r: Request, bytes: [u8]) -
             s.ask(r, link, page, .Boxes { target: s.target(i, p)? }, .Quads)
             .Later
         }
+        "DOMDebugger.getEventListeners" => {
+            let depth = number_or(p, "depth", 1.0)?
+            let levels = if depth < 0.0 { std.u32.MAX } else { depth.to_u32() }
+            s.ask(r, link, page, .Listeners { session: s.sessions[i].number, id: text_param(p, "objectId")?, depth: levels, pierce: flag_or(p, "pierce", false)? }, .Listeners)
+            .Later
+        }
         "DOM.getBoxModel" => {
             s.ask(r, link, page, .BoxModel { target: s.target(i, p)? }, .Model)
             .Later
@@ -428,6 +435,7 @@ fn Server.page_call(mut s: Server, link: u32, i: u64, r: Request, bytes: [u8]) -
             ok()
         }
         "Log.clear" | "Inspector.enable" => ok()
+        m if is_for_audits(m) => s.audit_call(link, i, t, r, p)?
         m if m.starts_with("Network.") || m.starts_with("Fetch.") => s.network_call(link, i, r, p)?
         _ => s.elements_call(link, i, r, p)?
     }
@@ -582,7 +590,7 @@ pub fn Server.reply(mut s: Server, move r: nt.proto.Reply) {
     let taken: Result<Waiting, std.NotFound> = try s.waiting.remove(i)
     let .Ok(w) = move taken else { return }
     if w.wanted is .Trace { return s.traced(w, r.blob) }
-    if r.answer is .Failed { failure } {
+    if r.answer is .Failed { failure } && !(w.wanted is .Title { .. }) {
         if w.wanted is .Sheets { asked: false } | .Changes { return }
         // A document that can't load is an answer of its own.
         if w.wanted is .Navigated { .. } && failure.code is "load_failed" | "download" {
@@ -608,12 +616,16 @@ pub fn Server.reply(mut s: Server, move r: nt.proto.Reply) {
             write_blob(mut out, w.id, w.session, r.blob)
             s.send(w.link, move out)
         }
+        .Resource => {
+            if r.answer is .Fetched { status, headers, error } {
+                let id = if is_good(status) { s.open_stream(w.link, r.blob) } else { "" }
+                s.answer_with(w.link, w.id, w.session, resource(status, headers, error, id))
+            }
+        }
+        .Title { page, of } => s.take_title(w, page, if r.answer is .Text { text } { text } else { "" }, of)
+        .StorageUse => { if r.answer is .StorageUse { files, caches, databases, quota } { s.answer_with(w.link, w.id, w.session, storage_use(files, caches, databases, quota)) } }
         .Stream => {
-            s.last_stream += 1
-            let id = "${s.last_stream}"
-            let bytes = std.bytes.Bytes.new()
-            bytes.push_bytes(r.blob)
-            s.streams.push(Stream { id: id.clone(), link: w.link, bytes, at: 0 })
+            let id = s.open_stream(w.link, r.blob)
             s.answer_with(w.link, w.id, w.session, "{\"data\":\"\",\"stream\":\"$id\"}")
         }
         .Navigated { frame } => {
@@ -698,6 +710,21 @@ pub fn Server.reply(mut s: Server, move r: nt.proto.Reply) {
                 s.answer_with(w.link, w.id, w.session, out)
             }
         }
+        .Listeners => {
+            if r.answer is .Listeners { all } {
+                let out = "{\"listeners\":["
+                for k in 0..all.len() {
+                    let l = all[k]
+                    if k > 0 { out.push(",") }
+                    out.push("{\"type\":${quoted(l.name)},\"useCapture\":${l.capture},\"passive\":${l.passive},\"once\":${l.once},\"scriptId\":\"${l.script}\",\"lineNumber\":${l.line},\"columnNumber\":${l.column}")
+                    if !l.handler.is_empty() { out.push(",\"handler\":${l.handler},\"originalHandler\":${l.original}") }
+                    if l.node is .Some(n) { out.push(",\"backendNodeId\":${number_of(n.id, n.generation)}") }
+                    out.push("}")
+                }
+                out.push("]}")
+                s.answer_with(w.link, w.id, w.session, out)
+            }
+        }
         .Model => {
             if r.answer is .Layout { bounds, edges, .. } {
                 let .Some(b) = bounds else { return s.refuse(w.link, w.id, w.session, refuse_with("Could not compute box model.")) }
@@ -706,6 +733,7 @@ pub fn Server.reply(mut s: Server, move r: nt.proto.Reply) {
         }
         .SignedIn => s.answer_with(w.link, w.id, w.session, signed_in(r.answer))
         .Recorded => s.answer_with(w.link, w.id, w.session, recorded(r.answer))
+        .Filed => s.answer_with(w.link, w.id, w.session, if r.answer is .Text { text } { text.clone() } else { "{}" })
         .Metrics => {
             if r.answer is .Metrics { viewport, seen, scale, content, .. } { s.answer_with(w.link, w.id, w.session, metrics(viewport, seen, scale, content)) }
         }
@@ -794,15 +822,18 @@ pub fn Server.event(mut s: Server, move e: nt.proto.Event) {
         .Download { .. } | .Downloaded { .. } => {}
         .Navigating { document, url } => {
             s.tabs[t].loading = document
+            s.trace_document(t, document, e.at, false)
             let loader = loader_of(s.tabs[t], document)
             s.emit_page(e.page, "Page.frameStartedNavigating", "{\"frameId\":\"$id\",\"url\":${quoted(url)},\"loaderId\":\"$loader\",\"navigationType\":\"differentDocument\"}")
             s.emit_page(e.page, "Page.frameStartedLoading", "{\"frameId\":\"$id\"}")
         }
-        .Committed { document, url, mime, stays } => {
+        .Committed { document, url, mime, stays, returns } => {
             s.tabs[t].document = document
             s.tabs[t].loading = 0
+            s.trace_document(t, document, e.at, true)
             s.tabs[t].url = url.clone()
             s.tabs[t].mime = mime.clone()
+            s.tabs[t].title = ""
             s.tabs[t].reached = []
             // They went with the old document.
             s.tabs[t].frames = []
@@ -817,6 +848,8 @@ pub fn Server.event(mut s: Server, move e: nt.proto.Event) {
             let frame = frame_info(s.tabs[t])
             s.emit_page(e.page, "Page.frameNavigated", "{\"frame\":$frame,\"type\":\"Navigation\"}")
             s.pass(t, .Commit, e.at)
+            // No document is kept to come back to, which says nothing about the page.
+            if returns { s.emit_page(e.page, "Page.backForwardCacheNotUsed", "{\"loaderId\":\"${loader_of(s.tabs[t], document)}\",\"frameId\":\"$id\",\"notRestoredExplanations\":[]}") }
             let about = target_info(s.tabs[t], s.has_session(e.page))
             for i in 0..s.sessions.len() {
                 if s.sessions[i].page != e.page { continue }
@@ -863,8 +896,10 @@ pub fn Server.event(mut s: Server, move e: nt.proto.Event) {
                 }
             }
         }
+        .Painted { document, content } => { if document == s.tabs[t].document { s.pass(t, if content { .Content } else { .Paint }, e.at) } }
         .Shown { frame, width, height, scroll_x, scroll_y, wall } => {
             let about = "{\"sessionId\":$frame,\"metadata\":{\"offsetTop\":0,\"pageScaleFactor\":1,\"deviceWidth\":$width,\"deviceHeight\":$height,\"scrollOffsetX\":$scroll_x,\"scrollOffsetY\":$scroll_y,\"timestamp\":$wall}"
+            s.trace_picture(e.page, frame, e.at, e.blob)
             for i in 0..s.sessions.len() {
                 if s.sessions[i].page != e.page || !s.sessions[i].casts { continue }
                 let out = std.bytes.Bytes.new()
@@ -920,7 +955,8 @@ pub fn Server.event(mut s: Server, move e: nt.proto.Event) {
             }
             s.tabs[t].dialog = .Some(kind)
             let name = match kind { .Alert => "alert", .Confirm => "confirm", .Prompt => "prompt", .BeforeUnload => "beforeunload" }
-            s.emit_page(e.page, "Page.javascriptDialogOpening", "{\"url\":${quoted(url)},\"frameId\":\"$id\",\"message\":${quoted(message)},\"type\":\"$name\",\"hasBrowserHandler\":false,\"defaultPrompt\":${quoted(start)}}")
+            // As Chrome with a window says. DevTools' code would dismiss the dialog by itself otherwise.
+            s.emit_page(e.page, "Page.javascriptDialogOpening", "{\"url\":${quoted(url)},\"frameId\":\"$id\",\"message\":${quoted(message)},\"type\":\"$name\",\"hasBrowserHandler\":true,\"defaultPrompt\":${quoted(start)}}")
         }
         .Opened { .. } => s.open_tab(t, e.kind)
         .ServiceOpened { page, url, waits } => s.open_service(t, page, url, waits)

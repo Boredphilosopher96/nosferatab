@@ -661,8 +661,11 @@ void nt_sources_end(nt_v8_rt *);
 v8::MaybeLocal<v8::String> nt_source(nt_v8_rt *, const std::shared_ptr<const SharedText> &text, const uint8_t *s, size_t len);
 // Whether a value is the wrapper of a node, and which. `v` points to where its handle does.
 bool nt_node_of(const Value *v, nt_v8_node *);
+// The object of ours that a value is, with a handle that its reader drops, and the world of `cx`.
+void nt_describe(nt_v8_rt *, Local<v8::Context> cx, Local<Value>, nt_v8_page *page, uint32_t *world, nt_v8_arg *out);
 bool nt_is_dom_exception(Local<Value>);
 Local<Value> nt_value(nt_v8_rt *, nt_v8_val);
+nt_v8_val nt_make(nt_v8_rt *, Local<Value>);
 void nt_inspector_world(nt_v8_rt *, World *, bool open);
 void nt_inspector_forget(nt_v8_rt *, uint32_t group);  // if it has no worlds and no sessions
 // Whether a session looks at the page.

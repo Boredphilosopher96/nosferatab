@@ -261,6 +261,51 @@ int32_t nt_v8_inspected_node(nt_v8_rt *rt, uint32_t session, const uint8_t *id, 
   if (group) v8_inspector__StringBuffer__DELETE(group);
   return found && nt_node_of(v, o);
 }
+int32_t nt_v8_inspected_home(nt_v8_rt *rt, uint32_t session, const uint8_t *id, size_t len, nt_v8_page *page, uint32_t *world, nt_v8_arg *what, nt_v8_text *o) {
+  *what = {NT_V8_UNDEFINED, 0, 0, 0, 0, 0};
+  *o = {nullptr, 0};
+  Session *s = session_of(rt, session);
+  if (!s) return 0;
+  Enter e(rt);
+  Wide text(rt->iso, id, len);
+  const Value *v = nullptr;
+  const v8::Context *cx = nullptr;
+  vi::StringBuffer *error = nullptr, *group = nullptr;
+  bool found = v8_inspector__V8InspectorSession__unwrapObject(s->session, &error, text.text, &v, &cx, &group);
+  if (error) v8_inspector__StringBuffer__DELETE(error);
+  rt->lent.clear();
+  if (group) {
+    Words3 raw = v8_inspector__StringBuffer__string(*group);
+    vi::StringView t;
+    memcpy(static_cast<void *>(&t), &raw, sizeof t);
+    Local<v8::String> name;
+    bool made = t.is8Bit() ? v8::String::NewFromOneByte(rt->iso, t.characters8(), v8::NewStringType::kNormal, int(t.length())).ToLocal(&name)
+                           : v8::String::NewFromTwoByte(rt->iso, t.characters16(), v8::NewStringType::kNormal, int(t.length())).ToLocal(&name);
+    if (made) {
+      rt->lent.resize(name->Utf8Length(rt->iso));
+      rt->lent.resize(name->WriteUtf8(rt->iso, rt->lent.data(), rt->lent.size(), v8::String::WriteFlags::kReplaceInvalidUtf8));
+    }
+    v8_inspector__StringBuffer__DELETE(group);
+  }
+  if (!found) return 0;
+  *o = {rt->lent.data(), rt->lent.size()};
+  nt_describe(rt, local<v8::Context>(cx), local<Value>(v), page, world, what);
+  return 1;
+}
+nt_v8_val nt_v8_inspected_place(nt_v8_rt *rt, nt_v8_val function, uint32_t *script, int32_t *line, int32_t *column) {
+  *script = 0;
+  *line = *column = -1;
+  Enter e(rt);
+  Local<Value> v = nt_value(rt, function);
+  if (!v->IsFunction()) return 0;
+  Local<v8::Function> f = v.As<v8::Function>();
+  Local<Value> inner = f->GetBoundFunction();
+  if (inner->IsFunction()) f = inner.As<v8::Function>();
+  *script = uint32_t(f->ScriptId());
+  *line = f->GetScriptLineNumber();
+  *column = f->GetScriptColumnNumber();
+  return nt_make(rt, f);
+}
 int32_t nt_v8_inspected_object(nt_v8_rt *rt, uint32_t session, uint32_t world, nt_v8_val value, const uint8_t *group, size_t len, nt_v8_text *o) {
   *o = {nullptr, 0};
   Session *s = session_of(rt, session);
