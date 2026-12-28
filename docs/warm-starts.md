@@ -1,25 +1,21 @@
 # Starting tests from a warm app
 
-A design, and nothing of it is built. It says what would have to be copied, which ways there are, and which
-two experiments decide.
+A design; nothing is built. Should each test start from an app that is already booted and signed in? This says what would
+have to be copied, the ways to do it, and the two experiments that decide.
 
 ## 1. The problem
 
-**Forty tests, and each one opens the app, signs in, waits for the dashboard, and then checks one thing. Why
-does every test repeat the same first ten seconds?**
+Forty tests each open the app, sign in, wait for the dashboard, then check one thing. They repeat that because a test must
+not see what another did. We want each to begin from the same *something*: the app after boot and sign-in, which no test
+can change for the next.
 
-Because a test must not see what another one did. The usual way to be sure of that is to begin from nothing.
-What we want is to begin from the same *something*: the app after boot and sign-in, as often as we like,
-where no test can change what the next one gets.
+On our heavy dashboard stand-in (5,000 rows, Linux) a load takes about 180 ms once scripts are compiled, a whole test
+about 350 ms with one worker, so up to half could go. An app with three sign-in redirects and seconds of data fetching
+gains far more. The gain is the app's boot time, so measure that on the real app first.
 
-How much is there to win? In our stand-in for a heavy dashboard (5,000 rows, Linux) a page load takes about
-180 ms once its scripts are compiled, and a whole test about 350 ms with one worker. So a warm start could
-save up to half there. An app that signs in through three redirects and then fetches its data for seconds
-would gain far more. The gain is the app's boot time, so it has to be measured on the real app first.
+## 2. What each step keeps
 
-## 2. How others got here
-
-| Step | What is kept | What each test still pays |
+| Step | Kept | Each test still pays |
 | --- | --- | --- |
 | Begin from nothing | Nothing | Everything |
 | Playwright's `storageState` | Cookies and localStorage after sign-in | Loading, compiling, booting, fetching |
@@ -27,9 +23,8 @@ would gain far more. The gain is the app's boot time, so it has to be measured o
 | Answers from a recording | The app's responses too | Booting |
 | **Warm app** | The running page | Copying it |
 
-The first four keep *inputs* and run the app again, so whatever they get wrong shows up as a slower or a
-failing boot. The last one keeps the *result*. That is why it is the fastest, and why its mistakes are worse:
-the app runs on in a state that no user could ever reach.
+The first four keep *inputs* and run the app again, so their errors show as a slower or failing boot. The warm app keeps the
+*result*: fastest, but its errors are worse, since the app runs on in a state no user could reach.
 
 ## 3. What a running page is
 
@@ -49,42 +44,29 @@ the app runs on in a state that no user could ever reach.
 
 | Part | To copy it | Trouble |
 | --- | --- | --- |
-| JS heap | Every object, closure and half-finished `async` function | V8 has no copy for that (section 4) |
-| DOM, styles, layout | Plain memory in Blood's vectors | Easy alone. Node numbers must stay the same, since wrappers hold them |
-| Compiled code | Leave it out, or copy memory pages | Without it, the first steps are slow again |
-| Timers, animation frames | Deadlines, relative to page time | An app that notices a jump of its clock may sign out |
-| Open requests, WebSockets, event streams | Can't be: the server knows one other end | Wait until there are none, or close them and let the app reconnect |
-| Workers | A heap and a thread each | A second consistent copy at the same moment |
-| localStorage, IndexedDB, cookies | Copy, and never write back into the original | Simple, as contexts already have their own |
-| The server's data | Can't be | Tests that change it collide, as they do today |
-| Random numbers | A new seed for each copy | Two copies would create the same "unique" ids |
+| JS heap | Every object, closure and suspended `async` function | V8 can't copy that (section 4) |
+| DOM, styles, layout | Plain memory in Blood's vectors | Easy alone; node numbers must stay, since wrappers hold them |
+| Compiled code | Skip it, or copy memory pages | Without it, the first steps are slow again |
+| Timers, animation frames | Deadlines relative to page time | An app that notices its clock jump may sign out |
+| Open requests, WebSockets, event streams | Impossible: the server knows one other end | Wait until none are open, or close them and let the app reconnect |
+| Workers | A heap and a thread each | A second consistent copy at the same instant |
+| localStorage, IndexedDB, cookies | Copy, never write back to the original | Simple; contexts already have their own |
+| The server's data | Impossible | Tests that change it collide, as today |
+| Random numbers | New seed per copy | Otherwise copies create the same "unique" ids |
 
 ## 4. The ways to do it
 
-### A. V8's snapshot
+**A. V8's snapshot. No.** It writes a *prepared* heap, not one in use: it needs an isolate created for it with every
+native function tabled by address; no running JavaScript or pending microtask; exported WebAssembly functions end the
+process; every DOM wrapper and engine tie needs our own serialization code, across hundreds of interfaces, and global
+handles aren't written at all; machine code and type feedback are dropped. Useful only for a world with our interfaces
+preinstalled, before any page script, which is a separate project worth about one world creation.
 
-V8 can write a context's heap into a blob and start from that. Node and Chromium start this way. It is made
-for a heap that has been *prepared*, not for one in use:
+**B. Our own heap copy. No.** Structured clone copies data, not closures, and a React app *is* closures. V8 has no API for
+it, so it means forking V8.
 
-- It needs an isolate that was created for this, with every native function in a table by address.
-- No JavaScript may be running and no microtask may wait. Exported WebAssembly functions end the process.
-- Each wrapper of a DOM node, and every other tie to the engine, needs code of ours that writes and restores
-  it. We have hundreds of interfaces, and global handles aren't written at all.
-- Bytecode may stay, machine code and what V8 learned about types go.
-
-Good for one thing: a world with our own interfaces already in it, before any page's script. That is worth
-about as much as creating a world costs, which is another project.
-
-### B. Our own copy of the heap
-
-Structured clone copies data, but no closures and no functions. A React app *is* closures. There is no
-interface of V8 for this, so it would mean a fork of V8. No.
-
-### C. `fork()`
-
-Let the system copy everything. The warm page sits in a process of its own that does nothing else. For each
-test that process forks. The child has the same memory at the same addresses, and a page of memory is only
-really copied when one of them writes to it.
+**C. `fork()`. The only candidate.** The warm page sits in its own idle process, which forks per test. The child has the
+same memory at the same addresses, copied only on write.
 
 ```
  driver ── front door ──┬── template: boots the app once, then stands still
@@ -94,43 +76,34 @@ really copied when one of them writes to it.
                         └── ordinary lanes, as today
 ```
 
-Nothing has to be taken apart, so closures, half-finished `async` functions and layout just work, machine code
-too. What fails is what the kernel does *not* copy:
+Closures, suspended `async` functions, layout and machine code just work. What breaks is what the kernel doesn't copy:
 
-- **Threads.** Only the thread that called `fork` lives on. V8's helpers, libcurl's thread, the raster pool
-  and the watchdog are gone, and a lock that one of them held stays locked for ever. So the template must
-  stop all of them first, and the child must start them again. We own three of them. V8's default platform
-  isn't made for that, so we would need our own.
-- **macOS.** Apple allows little more than `exec` after `fork` in a program that uses its frameworks. CoreText,
-  Security, VideoToolbox and libdispatch are such ones, and some of them end the child on purpose.
-  Chromium forks ready processes on Linux only. The template would have to stay away from the frameworks
-  altogether, or have all fonts ready before the fork.
-- **Memory for machine code.** From the source of macOS's kernel (`vm_map_fork` and
-  `vm_map_entry_copy_code_signing` in xnu) the child keeps it, writable and executable as before. We haven't tried
-  it.
-- **Garbage collection.** A full collection writes marks all over the heap. In the child that copies pages
-  one by one, so a test's first big collection costs time and memory. Collecting just before the fork helps.
+- **Threads.** Only the forking thread survives. V8's helpers, libcurl's thread, the raster pool and the watchdog vanish,
+  and a lock one of them held stays locked. The template must stop them all first and the child restart them. We own
+  three; V8's default platform isn't built for this, so we'd need our own.
+- **macOS.** Apple allows little beyond `exec` after `fork` in a program using its frameworks (CoreText, Security,
+  VideoToolbox, libdispatch), and some kill the child on purpose. Chromium forks ready processes on Linux only. The template
+  would have to avoid the frameworks entirely, or have all fonts ready before forking.
+- **Executable memory.** Per xnu's source (`vm_map_fork`, `vm_map_entry_copy_code_signing`) the child keeps machine code
+  writable and executable as before. Untried.
+- **Garbage collection.** A full collection writes marks across the heap, copying pages one by one in the child, so a test's
+  first big collection costs time and memory. Collecting right before the fork helps.
 
-### D. Keep the page, and undo
-
-One process, and after each test everything written is put back. That needs a note of every write, or the
-memory protection that `fork` already has. It gains nothing over C but one address space, and a test that
-crashes takes the template along. No.
+**D. Keep one page and undo writes. No.** It needs a log of every write, or the memory protection `fork` already has. It
+gains only one address space over C, and a crashing test takes the template with it.
 
 ## 5. What would go wrong for a tester
 
-A warm start must never make a test pass that would fail from a cold one. These are the cases to design for:
+A warm start must never make a test pass that would fail cold.
 
-1. **The app isn't quiet.** A request is still open at the moment of the copy. Rule: the point is only taken
-   when no request, no worker and no socket is open. Otherwise it is refused, and the answer names what is open.
-2. **The session is shared.** All copies have the same access token. Once one of them signs out or renews it, the
-   server may refuse the others. `storageState` has this problem already, so it is known to testers.
-3. **The clock.** A copy that is made ten minutes later has an app that believes it is ten minutes ago. Page
-   time must go on from where it stopped, and then `Date` differs from the server's. Or it jumps, and timers fire at once.
-4. **The app changed.** The template belongs to one build. It lives only as long as the browser process that
-   made it, and never in a file, so it can't be older than the run.
-5. **Hidden order.** What the boot did is no longer tested by every test. So a run should start one test
-   cold, to notice an app that no longer boots.
+1. **The app isn't quiet.** A request is open at the copy. Rule: refuse while any request, worker or socket is open, and name it.
+2. **Shared session.** All copies hold the same token; once one signs out or renews it, the server may refuse the others.
+   `storageState` already has this, so testers know it.
+3. **The clock.** A copy made ten minutes later has an app that thinks it is ten minutes ago. Either page time continues
+   and `Date` disagrees with the server, or it jumps and timers fire at once.
+4. **The app changed.** A template belongs to one build. It lives only as long as the browser process that made it, never
+   in a file, so it can't outlive the run.
+5. **Hidden order.** The boot is no longer tested by every test, so a run should start one test cold.
 
 ## 6. What a test would look like
 
@@ -141,27 +114,22 @@ const warm = await nosferatab.keep(page)      // refused with a reason while req
 const page = await warm.open()                // a copy, in a process of its own
 ```
 
-For Playwright it would be a fixture that we ship. A test that doesn't use it runs as today. A copy lives in
-its own process, so a crash ends one test only. It costs what `process` costs in
-[architecture.md](architecture.md), less all memory that stays shared.
+A Playwright fixture we would ship; tests without it run as today. Each copy is its own process, so a crash ends one test.
+It costs what `process` costs in [architecture.md](architecture.md), minus memory that stays shared.
 
 ## 7. What to do
 
-Do the cheap steps first, and measure after each on the real app:
+Cheap steps first, measuring each on the real app:
 
-1. Compiled scripts, which are done (#255), with `storageState`.
-2. **Measure where the boot goes.** If it is mostly waiting for the server, answers from a recording give
-   nearly the same gain. Playwright's `routeFromHAR` does that today, and it is safe. Only if it
-   is mostly the app's own JavaScript does a warm app pay.
-3. **One small experiment for C, on a Mac:** a program with our V8 library, no frameworks and no helper
-   threads. It warms up a function until it is machine code, forks, and lets the child run it, compile more
-   and collect garbage. If that isn't stable 10,000 times in a row, C is dead on the Mac, and so is this design.
-4. Only then the template, first without fonts, pictures or video in the child, to see what else breaks.
+1. Compiled scripts (done, #255) with `storageState`.
+2. **Measure where the boot goes.** If mostly waiting on the server, recorded answers give nearly the same gain, safely,
+   with Playwright's `routeFromHAR` today. A warm app pays only if the boot is mostly the app's own JavaScript.
+3. **One experiment for C on a Mac:** a program with our V8 library, no frameworks, no helper threads, warms a function to
+   machine code, forks, and has the child run it, compile more and collect garbage. Not stable 10,000 times in a row: C is
+   dead on the Mac, and with it this design.
+4. Only then the template, first without fonts, pictures or video in the child.
 
-My expectation is that step 2 ends it: most of a sign-in is waiting, and a recording removes waiting
-without copying a single object.
+Expectation: step 2 ends it. Most of a sign-in is waiting, and a recording removes waiting without copying an object.
 
-**How to think about it.** There are two ways to make a repeated start cheap: keep the inputs and make the
-work faster, or keep the result and copy it. Keeping inputs can only cost time when it goes wrong. Keeping
-results can cost the truth. So take the first as far as it goes, and take the second only for the part that
-is still too slow and whose borders you can count.
+Keeping inputs and making the work faster can only cost time when it goes wrong; keeping results and copying them can cost
+the truth. Take the first as far as it goes, and the second only for what is still too slow and whose borders you can count.
