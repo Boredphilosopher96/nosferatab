@@ -141,7 +141,7 @@ async function search() {
       const html = makePage(s, api), file = path.join(opt.out, `${s}.html`)
       writeFileSync(file, html)
       if (opt.capture) await new Promise(done => {
-        execFile(EXE, ['capture', file, '--out', `${file}.d`, '--full-page', '--timeout', '9000'], { timeout: 2 * HANG_MS, killSignal: 'SIGKILL', maxBuffer: 1e8 }, (e, _, err) => {
+        execFile(EXE, ['capture', file, '--out', `${file}.d`, '--full-page', '--wait', 'load', '--timeout', '9000'], { timeout: 2 * HANG_MS, killSignal: 'SIGKILL', maxBuffer: 1e8 }, (e, _, err) => {
           if (e && ![3, 4].includes(e.code)) note(name({ kind: e.killed ? 'hang' : 'crash', detail: `capture ${e.code ?? e.signal}` }, err), s, html, err)
           done()
         })
