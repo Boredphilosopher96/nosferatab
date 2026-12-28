@@ -1,32 +1,20 @@
 <div align="center">
 
-<img src="docs/assets/logo.svg" width="120" alt="">
+<p><img src="docs/assets/nosferatab.svg" alt="Nosferatab" width="560"></p>
 
-<h1>Nosferatab</h1>
+**A fast, light headless browser for testing web apps, written in [Blood](https://github.com/anomalyco/blood).**
 
-**The headless browser for testing web apps, built for coding agents.**<br>
-Chromium's pixels without Chromium's machinery, and answers that name the line of CSS.
-
-[![Linux tests](https://img.shields.io/github/check-runs/Boredphilosopher96/nosferatab/main?nameFilter=linux-x64&label=linux%20tests)](https://github.com/Boredphilosopher96/nosferatab/actions/workflows/ci.yml)
-[![License: MIT and others](https://img.shields.io/badge/license-MIT%20%2B%20notices-blue)](#license)
-[![Platform: macOS 15+, Apple silicon](https://img.shields.io/badge/macOS%2015%2B-Apple%20silicon-black?logo=apple)](docs/getting-started.md)
-[![Compared with Chromium 161](https://img.shields.io/badge/compared%20with-Chromium%20161-4285F4?logo=googlechrome&logoColor=white)](#how-close-is-it-to-chromium)
-
-[Get started](docs/getting-started.md) · [Examples](examples/README.md) · [Documentation](docs/README.md) · [Architecture](docs/architecture.md) · [Contributing](CONTRIBUTING.md)
-
-<br>
-
-<img src="docs/assets/demo.gif" width="860" alt="An agent opens an analytics page, sorts and filters its table, hovers the chart and compares it with a new version. The answer names the button whose padding changed, and src/toolbar-v2.css line 22.">
-
-<br>
-
-<sub>Real answers from the <a href="examples/README.md">example app</a>, shortened to fit. The page is drawn by Nosferatab.</sub>
+[Get started](docs/getting-started.md) · [Examples](examples/README.md) · [Docs](docs/README.md) · [Architecture](docs/architecture.md) · [Contributing](CONTRIBUTING.md)
 
 </div>
 
-> [!NOTE]
-> **Usable, not released.** There is no download yet, so you build it yourself in about ten minutes. It needs a Mac with an M chip.
-> Linux x86-64 works for development and tests only.
+<img src="docs/assets/demo.gif" alt="An agent opens an analytics page, sorts and filters its table, hovers the chart and compares it with a new version. The answer names the button whose padding changed, and src/toolbar-v2.css line 22.">
+
+<p align="center"><sub>Real answers from the <a href="examples/README.md">example app</a>, shortened to fit. Nosferatab drew this animation, too.</sub></p>
+
+> [!WARNING]
+> **Nosferatab is usable, but not released, and will change a lot.**
+> There is no download yet, so you build it yourself in about ten minutes. It needs a Mac with an M chip. Linux x86-64 works for development and tests only.
 
 ## Why another browser?
 
@@ -105,9 +93,10 @@ nosferatab serve --port 9222
 
 ## How close is it to Chromium?
 
-<img src="docs/assets/compare.png" alt="The same dashboard drawn by Chromium 161 and by Nosferatab. They look identical.">
+<img src="docs/assets/compare.png" alt="The example app drawn by Chromium 161 and by Nosferatab. They look identical.">
 
-In these two pictures, taken on Linux at 2560x1600, 6 of 4,096,000 pixels differ. This is one page, so here is the whole state on
+In these two pictures of the [example app](examples/README.md), on Linux at double resolution, not one of 2,534,400 pixels
+differs. That is one page, so here is the whole state on
 27 December 2026, against the pinned Chromium 161:
 
 | Check | Result |
@@ -131,8 +120,8 @@ rules are left out of the web platform tests' count.
 ## Performance
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmark-dark.svg">
-  <img src="docs/assets/benchmark-light.svg" alt="Bar chart of Nosferatab's time and peak memory as a share of Chromium's. The figures are in docs/performance.md.">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmark-dark.png">
+  <img src="docs/assets/benchmark-light.png" alt="Bar chart of Nosferatab's time and peak memory beside Chromium's. The figures are in docs/performance.md.">
 </picture>
 
 These are whole tasks, not micro-benchmarks, so most include Playwright, the app's server and the app's own JavaScript, which take
@@ -161,6 +150,8 @@ flowchart LR
   end
   K --> O["Pictures, video"]
   E --> R["Answers: what, where, which rule"]
+  classDef own fill:#dc1f3a,stroke:#dc1f3a,color:#0a0a0a
+  class F,H,S,L,D own
 ```
 
 The question behind the design was which steps can be written again and still give the identical result. Parsing, style, layout and paint
@@ -188,5 +179,5 @@ those from older files of Blink stay under the LGPL. [THIRD-PARTY-NOTICES.md](TH
 
 Thanks to the people behind [Chromium](https://www.chromium.org), [V8](https://v8.dev), [Skia](https://skia.org),
 [HarfBuzz](https://harfbuzz.github.io), [ICU](https://icu.unicode.org), [Playwright](https://playwright.dev),
-[web-platform-tests](https://web-platform-tests.org) and [Blood](https://github.com/anomalyco/blood). Nosferatab is an independent project and
-isn't affiliated with any of them.
+[web-platform-tests](https://web-platform-tests.org) and [Blood](https://github.com/anomalyco/blood). Nosferatab is an independent project. It isn't an
+official Blood project, or affiliated with any of the others.

@@ -37,6 +37,8 @@ flowchart LR
   agent --> engine["engine<br/>DOM, style, layout, paint, scripts"]
   app --> native["native<br/>V8, Skia, text, TLS, sandbox"]
   harness["harness<br/>comparison with Chromium"] -. checks .-> app
+  classDef own fill:#dc1f3a,stroke:#dc1f3a,color:#0a0a0a
+  class app,agent,engine own
 ```
 
 Read [docs/architecture.md](docs/architecture.md) before your first change to the engine. Its section 4 lists the
