@@ -57,12 +57,12 @@ const FIGURES = [
     ['CI suite, all tests pass', 'M1 Max', 6.37, 3.18, 's'],
     ['CI suite, two tests fail', 'M1 Max', 8.12, 4.73, 's'],
     ['Export a chart as a picture', 'M1 Max', 1.27, 0.83, 's'],
-    ["34 of Grafana's own tests", 'M1 Max', 42.9, 33.8, 's'],
+    ["34 of Grafana's own tests", 'M1 Max', 43.7, 34.7, 's'],
     ["Superset's own 126 tests", 'Linux', 423, 379, 's'],
   ]],
   ['Peak memory', [
     ['Developing with Vite', 'M1 Max', 196, 82, 'MB'],
-    ["34 of Grafana's own tests", 'M1 Max', 2033, 906, 'MB'],
+    ["34 of Grafana's own tests", 'M1 Max', 1994, 900, 'MB'],
     ["Superset's own 126 tests", 'Linux', 1411, 976, 'MB'],
   ]],
 ];
