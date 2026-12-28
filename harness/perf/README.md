@@ -1,7 +1,6 @@
 # Performance comparison
 
-Answers one question: where are we against headless Chromium and Lightpanda, on the same machine, doing
-the same work?
+Where are we against headless Chromium and Lightpanda, on the same machine, doing the same work?
 
 ```sh
 node harness/perf/perf.mjs                                    # Chromium and Lightpanda
@@ -13,10 +12,8 @@ harness/perf/race.sh out/nosferatab                           # in rounds, on a 
 node harness/perf/react.mjs chrome lightpanda ours=out/nosferatab   # a React table of 10,000 rows, with --memory: what it takes
 ```
 
-What people and agents do with a whole Playwright suite is timed in [loop](loop/README.md): development, a check of a
-deployment, and CI.
-
-Only Apple silicon numbers count. Linux is for working on the suites.
+Whole Playwright suites (development, deployment check, CI) are timed in [loop](loop/README.md). Only Apple silicon numbers
+count; Linux is for working on the suites.
 
 ## Suites
 
@@ -35,31 +32,27 @@ Only Apple silicon numbers count. Linux is for working on the suites.
 | `dom` | Building, walking, selecting and parsing 20,000 rows, and a loop without DOM, timed in the page | both |
 | `styles` | Styles read and written by scripts, rules added one by one, whole style sheets; microseconds per call. `--match 'style\.'` picks calls, `--sheets a.css,b.css` adds sheets | both |
 
-`react.mjs` stands apart from the suites. It adds, rerenders, changes, selects, reverses, filters and clears
-10,000 rows with production React, and gives React's time and the layout after it apart. In "add all rows",
-React's own search for the next sibling takes about 150 ms on an M1 Max in Chromium and in ours alike.
-Lightpanda has no layout.
+`react.mjs` adds, rerenders, changes, selects, reverses, filters and clears 10,000 rows with production React, and
+reports React's time and the layout after it separately. In "add all rows", React's own search for the next sibling takes
+about 150 ms on an M1 Max in both Chromium and ours. Lightpanda has no layout.
 
 ## The floor
 
-`--browsers none` starts `null-browser.mjs`, which answers every command at once and makes the same
-requests as the page would. It shows what the test client, the sockets and the web server take, which no
-browser can remove. A browser's own time is roughly its figure minus this one. For a page opened, loaded and read in 11
-commands, that floor is a large part of Lightpanda's whole time.
+`--browsers none` starts `null-browser.mjs`, which answers every command at once and makes the page's requests. It
+measures what the test client, sockets and web server take, which no browser can remove; a browser's own time is roughly
+its figure minus this. For a page opened, loaded and read in 11 commands, the floor is a large part of Lightpanda's total.
 
-`floor/pages.cc` answers the same question for memory: what one more page with script costs V8, by how
-many pages share an isolate.
+`floor/pages.cc` does the same for memory: what one more page with script costs V8, by how many pages share an isolate.
 
 ## Fairness
 
-- **Lightpanda does not render a page the way a browser does.** `fetch --dump png` writes text at the
-  positions of its own layout, without backgrounds, borders, images or the page's fonts. So it is never
-  compared on pixels. It also skips images by default, while Chromium loads them.
-- **Chromium is `chrome-headless-shell`**, the lightest build there is, with the harness's flags. Full
-  Chrome is slower and larger.
-- Every page comes from a local server that answers from memory. Lightpanda's published crawl goes over
-  the internet, so its published times are mostly network and don't compare with these. The crawl's pictures
-  are replaced by a local one, which Lightpanda doesn't load.
+- **Lightpanda doesn't render like a browser.** `fetch --dump png` writes text at its own layout positions, without
+  backgrounds, borders, images or the page's fonts, so it is never compared on pixels. It also skips images by default;
+  Chromium loads them.
+- **Chromium is `chrome-headless-shell`**, the lightest build, with the harness's flags. Full Chrome is slower and larger.
+- Every page comes from a local server answering from memory. Lightpanda's published crawl goes over the internet, so its
+  published times are mostly network and don't compare. The crawl's pictures are replaced by a local one, which Lightpanda
+  doesn't load.
 - Memory is physical footprint on macOS and proportional set size on Linux, summed over all processes.
   `privateMB` leaves out shared and file-backed pages on Linux. On macOS both figures are the footprint.
 - A suite waits for the page's own data, not only for the load event.
@@ -88,9 +81,8 @@ node harness/perf/video.mjs --browser out/nosferatab --only memory    # or laten
 
 ## Cost on shared machines
 
-**Did a change make us slower?** Times on a CI runner can't tell, but instruction counts repeat, mostly within
-0.5%. `cost.mjs` counts them and compares them with `expected-cost.json`. It needs Linux and valgrind, and takes
-about 2 minutes on 4 cores:
+**Did a change make us slower?** CI runner times can't tell; instruction counts repeat, mostly within 0.5%. `cost.mjs`
+counts them against `expected-cost.json`. Needs Linux and valgrind; about 2 minutes on 4 cores:
 
 ```sh
 tools/build.sh                                                        # the counts are for this build
@@ -100,8 +92,8 @@ node harness/perf/cost.mjs --browser out/nosferatab --only page --raw # one grou
 node harness/perf/cost.mjs --base old/nosferatab --head out/nosferatab
 ```
 
-`load-cost.mjs` counts one load of a small shop page over CDP: its style sheet, script, images and two JSON
-answers. With a limit it fails, so work that slips into every page can't stay unseen:
+`load-cost.mjs` counts one load of a small shop page over CDP (style sheet, script, images, two JSON answers). With a limit
+it fails, so work that slips into every page shows:
 
 ```sh
 node harness/perf/load-cost.mjs out/nosferatab --limit 32
@@ -114,23 +106,21 @@ node harness/perf/load-cost.mjs out/nosferatab --limit 32
 | | 100 times `evaluate` | 6% |
 | `react` | Hover a chart and scroll a table of the [dashboard](dashboard), each with a screenshot | 6% |
 
-- **When it fails,** it names each case with both counts. Find what costs more. If it is worth it, run `--update`, commit
-  the file and say why in the pull request.
-- **When a case gets better** by more than its limit, it asks for `--update` too, but doesn't fail. Without that, a later
-  change could take the gain away unseen.
-- **`--update` leaves a case alone** when it moved by less than 1%, so that changes that cost nothing don't rewrite it.
-- **What counts:** all threads of the program, until it has been idle for 0.4 s after the step. So work that
-  is only put off isn't a gain. Before each step the page's garbage is collected, or one step would pay for another.
-- **Each program runs on one processor,** with as many programs at once as there are processors. Its threads then take
-  turns in the same way each time. Without that, reading 5,000 rows varied by 7%, and with it by 0.6%. It also makes the
-  counts the same on 2 cores and on 4. Work that only exists with several processors isn't counted.
-- **Each case counts as the median of 3 runs.** One that is over its limit runs 4 more times before it fails.
-- **Why 6% for some?** V8 collects garbage and compiles when it sees fit, and `serve` has no switch for V8's flags. In
-  every third run or so that adds 6% to hovering, so the React cases count as their lowest run. In `evaluate`, two
-  threads wake each other more or less often.
-- **The React page needs npm packages.** If they can't be installed, a line that starts with `SKIPPED` says so, and the
-  rest still counts.
-- **It counts work, not waiting.** A lock, a slow disk or a cache miss doesn't show. Only the times above show those.
+- **When it fails,** it names each case with both counts. If the extra cost is worth it, run `--update`, commit the file
+  and say why in the pull request.
+- **When a case improves** by more than its limit, it asks for `--update` without failing, so a later change can't take the
+  gain away unseen.
+- **`--update` leaves a case alone** if it moved under 1%.
+- **What counts:** all the program's threads, until idle for 0.4 s after the step, so deferred work isn't a gain. Garbage
+  is collected before each step, or one step would pay for another.
+- **Each program runs on one processor,** as many programs at once as processors, so threads take turns the same way each
+  time. That cut variance reading 5,000 rows from 7% to 0.6%, and makes counts equal on 2 and 4 cores. Work that only
+  exists with several processors isn't counted.
+- **Each case is the median of 3 runs.** One over its limit runs 4 more times before failing.
+- **Why 6% for some?** V8 collects and compiles when it sees fit, and `serve` can't pass V8 flags; about every third run
+  adds 6% to hovering, so React cases count their lowest run. In `evaluate`, two threads wake each other more or less often.
+- **The React page needs npm packages.** If they can't install, a line starting `SKIPPED` says so; the rest still counts.
+- **It counts work, not waiting.** Locks, slow disks and cache misses don't show; only the times above do.
 - **On very slow machines** the React page can fail to load, since the browser stops a script after 15 s. The check says so.
 
-With `--base` and `--head` it compares two programs instead, and only reports. `--max-growth 5` makes it fail.
+`--base` and `--head` compare two programs and only report; `--max-growth 5` makes it fail.
