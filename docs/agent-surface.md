@@ -30,12 +30,12 @@ without a pause is stopped (`script_stopped`); `--script-limit MS` changes that,
 | `layout` | Box model, the rules that placed and sized it, what clips or covers it; on a React page, [the component and file](#which-file-should-it-edit) |
 | `check` | What is wrong at 390 px and the page's width, light and dark. [More](#what-did-the-change-break) |
 | `diff` | Against a baseline: changed regions, their elements, the style values that changed |
-| `logs`, `requests` | Console, exceptions with stacks, network with timing; only what is new |
+| `logs`, `requests` | Console, exceptions with stacks, network with timing; only what is new. `look` tells [all about one call](#a-call-that-failed) |
 | `perf` | The one or two costliest causes with their script lines, in 25 to 100 tokens. `profile` adds functions by time and memory; `detail` gives everything (up to about 550 tokens) |
 | `video` | An MP4 plus one picture of up to nine key moments. With `baseline`: where a recording first differs from an earlier one |
 | `evaluate` | Runs JavaScript in the page or the frame `frame` names, answers JSON |
 | `session` | Takes a login from another browser. [More](#using-a-login-from-another-browser) |
-| `mock` | Answers, fails or holds requests in place of the server. [More](#without-the-server) |
+| `mock` | Answers, fails, delays or holds requests in place of the server, or keeps a real answer. [More](#without-the-server) |
 | `test` | What was done since `open`, as a Playwright test. [More](#the-session-becomes-a-test) |
 | `state` | Saves where the page is and returns there. [More](#back-to-a-saved-state) |
 | `run` | Several of these in order, up to the first failure |
@@ -155,6 +155,27 @@ exact origin in `url`, and answers name them but never show them. The page's own
 browser. Passwords belong in [the vault](sign-ins.md). In Playwright tests use `storageState`, `addCookies`,
 `extraHTTPHeaders` or `context.route`, as in Chromium.
 
+### A call that failed
+
+`requests` marks calls with a number: those of scripts and those that failed. `{ "look": 4 }` answers:
+
+```text
+#4 POST http://localhost:3000/api/orders: 500 Internal Server Error, 31 ms
+sent by send src/api.ts:12, called by save src/cart.ts:18, after page.getByRole('button', { name: 'Save', exact: true }).click()
+with content-type: application/json; authorization (hidden)
+body 36 B: {"item":"lamp","password":"(hidden)"}
+answer has content-type: application/json; x-request-id: 7f3a
+answer 67 B: {"message":"no price for lamp","session_token":"(hidden)"}
+```
+
+`mock` with `{ "keep": 4 }` gives that answer from now on, without the server. `test` puts the mock before the step that
+sent the call, so the written test fails the same way each time.
+
+- **Hidden**: cookies, `Authorization`, copied logins, typed passwords, and fields named like a secret (`password`, `token`,
+  `apiKey`). A secret under another name can slip through, so read a kept answer before you commit it.
+- **Limits**: 1 KB of what was sent and 2 KB of the answer are shown. The last 200 calls and 4 MB are kept, failures
+  longest. `keep` takes text answers of up to 64 KB. In `keep`, `url` widens the address, such as `/api/orders/*`.
+
 ### Without the server
 
 ```json
@@ -162,10 +183,16 @@ browser. Passwords belong in [the vault](sign-ins.md). In Playwright tests use `
 { "url": "/api/orders", "method": "GET", "body": [{ "id": 1, "total": 12 }] }
 { "url": "https://*.example.com/*", "fail": true }
 { "url": "/api/orders", "hold": true }
+{ "url": "/api/orders", "status": 503, "times": 1 }
+{ "url": "/api/orders", "delay": 30000 }
 ```
 
 `fail` is an unreachable server; `hold` keeps a request waiting until the next `mock` for that address decides. `{ "url":
 "/api/orders" }` alone hands it back to the server. The last matching rule wins.
+
+`times` answers only so many requests and then lets the server answer, to test a retry. `delay` is in ms and goes with an answer,
+`fail` or `keep`; alone, the server's own answer comes late. The page's clock jumps ahead, so 30 s take no real time here, but the
+written test does wait.
 
 ### Dialogs, downloads and popups
 

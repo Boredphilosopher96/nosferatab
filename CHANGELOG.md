@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.2
+
+- **Failed calls**: `requests` with `look` shows what was sent, the server's answer, and the code and click behind it, without
+  passwords and tokens.
+- **Keep a failure**: `mock` with `keep` repeats a real answer without the server, also in the test that `test` writes.
+- **Retries and timeouts**: `mock` with `times` fails only so often, and `delay` answers late.
+
 ## 0.1.1
 
 - **Popup sign-ins** no longer hang an agent when the login window closes itself.
