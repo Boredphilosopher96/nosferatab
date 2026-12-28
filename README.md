@@ -15,16 +15,15 @@
 
 > [!WARNING]
 > **Nosferatab is young and will change a lot.**
-> It needs a Mac with an M chip and macOS 15 or later, or x86-64 Linux with glibc 2.31 or later (Ubuntu 20.04, Debian 11).
+> It runs on macOS and Linux: [which versions](docs/getting-started.md#where-it-runs).
 > **On Linux there is no sandbox yet:** open only pages that you trust, such as your own app.
 
 ## Should you use it?
 
-**Yes, if** you run Playwright tests against your own web app, or have a coding agent check its changes in a browser, on
-an Apple silicon Mac or x86-64 Linux, CI included. Nearly all of Playwright works; point `executablePath` at it.
+**Yes, if** you run Playwright tests against your own web app, or have a coding agent check its changes in a browser. Nearly all of Playwright works; point `executablePath` at it.
 
-**No, if** you need scraping, WebRTC, Web Audio, WebGPU, decoded video (a `<video>` shows only its poster), Windows, Intel
-Macs, or a stable release.
+**No, if** you need scraping, WebRTC, Web Audio, WebGPU, decoded video (a `<video>` shows only its poster), Windows, or a
+stable release.
 
 What you get over headless Chromium:
 
@@ -82,13 +81,14 @@ brew install boredphilosopher96/tap/nosferatab
 nosferatab doctor localhost:5173       # does it work here, and with your app?
 ```
 
-[Getting started](docs/getting-started.md) has other ways to install, such as building it yourself, and help when something looks wrong.
+In CI and containers, [one `curl` line](docs/getting-started.md#without-homebrew) does it. [Getting started](docs/getting-started.md) has other ways, such as building it yourself, and help when something looks wrong.
 
 **Playwright:** keep your tests, change one line.
 
 ```js
 // playwright.config.js
 export default {
+  // What `command -v nosferatab` prints. With Homebrew on a Mac:
   use: { launchOptions: { executablePath: '/opt/homebrew/bin/nosferatab' } },
 };
 ```
