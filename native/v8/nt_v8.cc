@@ -3806,6 +3806,7 @@ Local<v8::Context> new_context(nt_v8_rt *rt, v8::MaybeLocal<Value> window = {}, 
 }  // namespace
 
 Local<Value> nt_value(nt_v8_rt *rt, nt_v8_val v) { return value(rt, v); }
+nt_v8_val nt_make(nt_v8_rt *rt, Local<Value> v) { return make(rt, v); }
 bool nt_is_dom_exception(Local<Value> v) { return v->IsObject() && !is_wrapper(v.As<v8::Object>()) && v.As<v8::Object>()->InternalFieldCount() == kErrorFields; }
 bool nt_node_of(const Value *v, nt_v8_node *out) {
   if (!v) return false;
@@ -3817,6 +3818,15 @@ bool nt_node_of(const Value *v, nt_v8_node *out) {
   if (!who || !who->is_node) return false;
   *out = {who->id, who->extra};
   return true;
+}
+
+void nt_describe(nt_v8_rt *rt, Local<v8::Context> cx, Local<Value> v, nt_v8_page *page, uint32_t *world, nt_v8_arg *o) {
+  World *w = world_of(cx);
+  if (!w || !v->IsObject() || !is_wrapper(v.As<v8::Object>())) return;
+  *page = w->group->page;
+  *world = w->id;
+  *o = {NT_V8_UNDEFINED, 0, 0, 0, 0, make(rt, v)};
+  describe_wrapper(rt->iso, v.As<v8::Object>(), *o);
 }
 
 void nt_die(const char *text) {
