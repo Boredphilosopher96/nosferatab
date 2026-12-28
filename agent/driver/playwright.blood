@@ -15,6 +15,8 @@ priv struct Script {
     /// Held requests that a later line lets go: the address and the number of the variable.
     held: Vec<(str, u32)>
     holds: u32
+    /// Mocks that end after some requests.
+    counts: u32
 }
 
 priv fn Script.line(mut s: Script, text: view str) {
@@ -28,7 +30,7 @@ fn Browser.write_test(mut b: Browser, page: u32, name: str, expect: [nt.proto.Ta
     for t in expect { checks.push(b.check_of(page, t)?) }
     let title = if name.trim().is_empty() { b.tabs[b.tab(page)?].host.page.with({ mut p => nt.inspect.title(p) }) ?? "" } else { name.clone() }
     let tale = b.tale(page)?
-    let s = Script { out: "", passwords: [], held: [], holds: 0 }
+    let s = Script { out: "", passwords: [], held: [], holds: 0, counts: 0 }
     let context = b.borrowed.any({ x => !x.origin.is_empty() })
     let uses: Vec<str> = []
     if tale.start.width != 1280.0 || tale.start.height != 720.0 { uses.push("viewport: { width: ${tale.start.width.to_u32()}, height: ${tale.start.height.to_u32()} }") }
@@ -40,7 +42,7 @@ fn Browser.write_test(mut b: Browser, page: u32, name: str, expect: [nt.proto.Ta
     if !uses.is_empty() { s.out.push("test.use({ ${std.text.join(uses, ", ")} });\n\n") }
     s.out.push("test(${js(if title.is_empty() { "works" } else { title })}, async ({ page${if context { ", context" } else { "" }} }) => {\n")
     for x in b.borrowed { s.login(x) }
-    for r in tale.start.rules { s.route(r.url, r.method, .Some(mock_of(r.answer))) }
+    for r in tale.start.rules { s.route(r.url, r.method, .Some(mock_of(r.answer)), nt.proto.MockHow { times: r.left ?? 0, delay_ms: r.delay, body_has: r.body_has.clone() }) }
     s.line("await page.goto(${js(without_login(tale.url))});")
     for d in tale.deeds { s.deed(d) }
     for c in checks { s.line(c) }
@@ -59,6 +61,16 @@ priv fn is_weak(c: nt.proto.Command) -> bool {
     clues.any({ x => x is .Css { css } && css.contains(" > ") || x is .Nth { .. } })
 }
 
+/// A step as the test has it, without `await`.
+fn line_of(d: Deed) -> str {
+    let s = Script { out: "", passwords: [], held: [], holds: 0, counts: 0 }
+    s.deed(d)
+    let line = s.out.split("\n")[0].trim()
+    let from: u64 = if line.starts_with("await ") { 6 } else { 0 }
+    let to = if line.ends_with(";") { line.len() - 1 } else { line.len() }
+    line[from..to].clone()
+}
+
 /// A user and password in an address are credentials too.
 priv fn without_login(url: str) -> str {
     let u = nt.net.Url.parse(url, .None) ?? return url.clone()
@@ -71,6 +83,7 @@ priv fn mock_of(x: nt.net.Substitute) -> nt.proto.MockAnswer {
     match x {
         .Fail => .Fail
         .Hold => .Hold
+        .Serve => .Serve
         .Reply { status, headers, body } => .Reply { status, headers: [nt.proto.NetHeader { name: h.name.clone(), value: h.value.clone() } for h in headers], body: std.text.from_utf8_lossy(body) }
     }
 }
@@ -119,7 +132,7 @@ priv fn char_text(c: u32) -> str {
     s
 }
 
-priv fn Script.route(mut s: Script, url: str, method: str, answer: Option<nt.proto.MockAnswer>) {
+priv fn Script.route(mut s: Script, url: str, method: str, answer: Option<nt.proto.MockAnswer>, how: nt.proto.MockHow) {
     let at = expression_of(url)
     let key = "$method $url"
     let was = s.held.find_index({ h => h.0 == key })
@@ -132,6 +145,7 @@ priv fn Script.route(mut s: Script, url: str, method: str, answer: Option<nt.pro
     }
     let does = match a {
         .Fail => "route.abort()"
+        .Serve => "route.fallback()"
         .Hold => {
             s.holds += 1
             s.held.push((key, s.holds))
@@ -150,7 +164,19 @@ priv fn Script.route(mut s: Script, url: str, method: str, answer: Option<nt.pro
             "route.fulfill({ ${std.text.join(parts, ", ")} })"
         }
     }
-    s.line("await page.route($at, route => ${if method.is_empty() { does } else { "route.request().method() === ${js(method)} ? $does : route.fallback()" }});")
+    if how.delay_ms > 0 { does = "new Promise(done => setTimeout(done, ${how.delay_ms})).then(() => $does)" }
+    let only: Vec<str> = []
+    if !method.is_empty() { only.push("route.request().method() === ${js(method)}") }
+    if !how.body_has.is_empty() { only.push("(route.request().postData() ?? '').includes(${js(how.body_has)})") }
+    // Playwright counts each request that the handler sees, also those that it passes on.
+    let counts = how.times > 0 && !only.is_empty()
+    if counts {
+        s.counts += 1
+        s.line("let left${s.counts} = ${how.times};")
+        only.push("left${s.counts}-- > 0")
+    }
+    let handler = if only.is_empty() { does } else { "${std.text.join(only, " && ")} ? $does : route.fallback()" }
+    s.line("await page.route($at, route => $handler${if how.times > 0 && !counts { ", { times: ${how.times} }" } else { "" }});")
     // What waited gets the new answer too.
     if !(a is .Hold) { if was is .Some(i) { s.line("release${s.held[i].1}(route => $does);"); let _ = try s.held.remove(i) } }
 }
@@ -209,7 +235,7 @@ priv fn Script.deed(mut s: Script, d: Deed) {
         // Playwright waits by itself, but no longer than this.
         .Advance { ms } => { if ms >= 4000.0 { s.line("await page.waitForTimeout(${nt.inspect.ax.short_number(ms)});") } }
         .SetViewport { width, height, .. } => s.line("await page.setViewportSize({ width: $width, height: $height });")
-        .Mock { url, method, answer } => s.route(pattern_of(url), method.upper(), answer.clone())
+        .Mock { url, method, answer, how } => s.route(pattern_of(url), method.upper(), answer.clone(), how)
         _ => {}
     }
 }
