@@ -1,0 +1,169 @@
+namespace nt.net
+
+priv fn get(url: view str) -> Ask { load(url, .Fetch, "http://localhost/") }
+priv fn write_to(url: view str, body: view str) -> Ask {
+    let a = get(url)
+    a.method = "POST"
+    a.body = std.bytes.of_str(body)
+    a
+}
+priv fn written(mut s: Session) -> (str, StrictReport) {
+    let r = s.end_strict() ?? StrictReport { recording: Recording { version: 0, shots: [] }, problems: ["nothing"], missed: [], left_out: [] }
+    (std.json.encode(r.recording), r)
+}
+
+test "a recording answers the same requests, and only those" {
+    let srv = serve([ok("GET http://localhost/a", "one"), ok("GET http://localhost/b?x=1", "two"), route("POST http://localhost/a", 201, [("x-total", "7"), ("content-type", "text/plain")], "made")])
+    let text = ""
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Fake(srv) } {
+        let s = Session.new()
+        s.record_strictly([])
+        let _ = run(mut s, get("http://localhost/a"))
+        let _ = run(mut s, get("http://localhost/a"))
+        let _ = run(mut s, write_to("http://localhost/a", "x"))
+        let _ = run(mut s, get("http://localhost/b?x=1"))
+        let (t, r) = written(mut s)
+        assert r.problems.is_empty() && r.recording.shots.len() == 3 && r.left_out == ["x-total"]
+        assert !t.contains("x-total") && !t.contains("localhost") && s.end_strict().is_none()
+        text = move t
+    }
+    let none = serve([])
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Fake(none) } {
+        let s = Session.new()
+        assert !s.play_strictly("{}") && !s.play_strictly("") && s.play_strictly(text)
+        assert run(mut s, get("http://localhost/a")) == "200 http://localhost/a Access.Basic one"
+        assert run(mut s, get("http://localhost/a")).ends_with("one")
+        // Before the write, with another query, and with another body.
+        assert run(mut s, get("http://localhost/b?x=1")) == "net::ERR_BLOCKED_BY_CLIENT it isn't on the recording"
+        assert run(mut s, get("http://localhost/b?x=2")) == "net::ERR_BLOCKED_BY_CLIENT it isn't on the recording"
+        assert run(mut s, write_to("http://localhost/a", "x")) == "201 http://localhost/a Access.Basic made"
+        assert run(mut s, get("http://localhost/b?x=1")).ends_with("two")
+        assert run(mut s, get("http://localhost/a")) == "net::ERR_BLOCKED_BY_CLIENT it isn't on the recording"
+        assert run(mut s, write_to("http://localhost/a", "y")) == "net::ERR_BLOCKED_BY_CLIENT it isn't on the recording"
+        let (_, r) = written(mut s)
+        assert r.missed == ["GET /b?x=1", "GET /b?x=2", "GET /a after 1 write", "POST /a after 1 write"]
+        assert asked(none) == ""
+    }
+}
+
+test "what would make a recording wrong or unsafe is a problem" {
+    let srv = serve([
+        ok("GET http://localhost/a", "one"), ok("POST http://localhost/a", "made")
+        route("POST http://localhost/enter", 200, [("set-cookie", "id=0123456789; HttpOnly")], "in")
+        route("GET http://localhost/who", 200, [("set-cookie", "id=abcdefghij; HttpOnly")], "I am abcdefghij")
+        route("GET http://localhost/plain", 200, [("set-cookie", "theme=dark")], "x")
+        route("GET http://localhost/moved", 302, [("location", "/a")], "")
+    ])
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Fake(srv) } {
+        let s = Session.new()
+        let cases: Vec<(Vec<Ask>, str)> = [
+            ([write_to("http://localhost/enter", "x")], "POST /enter signs in")
+            ([write_to("http://localhost/a", "{\"password\":\"0000\"}")], "POST /a signs in")
+            ([get("http://localhost/plain")], "GET /plain sets a cookie that scripts can read")
+            ([get("http://localhost/who")], "GET /who has a cookie or a token of the sign-in in it")
+            ([get("http://localhost/moved")], "GET /a was led to another address")
+        ]
+        for (asks, problem) in cases {
+            s.record_strictly([])
+            for a in asks { let _ = run(mut s, a.clone()) }
+            let (t, r) = written(mut s)
+            assert r.problems == [problem.clone()] && r.recording.shots.is_empty() && !t.contains("abcdefghij")
+        }
+        // A read beside a write, in both orders.
+        for is_first in [true, false] {
+            s.record_strictly([])
+            if is_first { let _ = s.start(get("http://localhost/a")) }
+            let _ = s.start(write_to("http://localhost/a", "x"))
+            if !is_first { let _ = s.start(get("http://localhost/a")) }
+            settle_all(mut s)
+            let (_, r) = written(mut s)
+            assert r.problems.len() == 1 && r.problems[0].contains("at the same time")
+        }
+        // A write that the page gives up.
+        s.record_strictly([])
+        let id = s.start(write_to("http://localhost/a", "x"))
+        let _ = s.send_new()
+        s.cancel(id)
+        let (_, r) = written(mut s)
+        assert r.problems == ["POST /a was given up"]
+    }
+}
+
+priv fn form(mark: view str, token: view str) -> Ask {
+    let a = write_to("http://localhost/a", "--$mark\r\nx\r\n--$mark--")
+    a.headers = [Header { name: "Content-Type", value: "multipart/form-data; boundary=$mark" }, Header { name: "X-CSRF", value: token.to_owned() }]
+    a
+}
+
+test "the same page asks the same with another boundary, and tokens are compared by name only" {
+    let srv = serve([ok("POST http://localhost/a", "made")])
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Fake(srv) } {
+        let s = Session.new()
+        s.record_strictly([])
+        let _ = run(mut s, form("AAA", "first-secret"))
+        let (text, r) = written(mut s)
+        assert r.problems.is_empty() && !text.contains("first-secret")
+        assert s.play_strictly(text) && run(mut s, form("BBBB", "other-secret")).ends_with("made")
+    }
+}
+
+// The rule itself, in every order of events
+
+/// `Right`, and two shortcuts that look harmless.
+@derive(Copy, Eq)
+priv enum Way { Right, OnlyCount, OnlyBegin }
+
+/// A request on its way. The server sees it at some moment, and `saw` is then what a read found there.
+@derive(Eq, Hash, Copy)
+priv struct Trip { is_write: bool, place: Place, saw: Option<u8> }
+
+/// `real` counts the writes that the server did. The answer to a read is that number, which stands for all its data.
+@derive(Eq, Hash)
+priv struct World { order: Order, real: u8, left: u8, trips: Vec<Trip>, filed: Option<(u32, u8)>, is_wrong: bool }
+@derive(Copy, Eq)
+priv enum Move { Send { is_write: bool }, Serve { k: u8 }, Arrive { k: u8 } }
+priv struct Tapes { way: Way }
+
+impl verify.Model<World, Move> for Tapes {
+    fn init(_m: Self, mut out: Vec<World>) { out.push(World { order: Order.new(), real: 0, left: 4, trips: [], filed: .None, is_wrong: false }) }
+    fn actions(_m: Self, w: World, mut out: Vec<Move>) {
+        if w.left > 0 && w.trips.len() < 3 {
+            out.push(.Send { is_write: true })
+            out.push(.Send { is_write: false })
+        }
+        for k in 0..w.trips.len() { out.push(if w.trips[k].saw.is_none() { .Serve { k: k.to_u8() } } else { .Arrive { k: k.to_u8() } }) }
+    }
+    fn step(m: Self, w: World, a: Move) -> Option<World> {
+        let n = w.clone()
+        match a {
+            .Send { is_write } => {
+                n.left -= 1
+                n.trips.push(Trip { is_write, place: n.order.begin(is_write), saw: .None })
+            }
+            .Serve { k } => {
+                if n.trips[k.to_u64()].is_write { n.real += 1 }
+                n.trips[k.to_u64()].saw = .Some(n.real)
+            }
+            .Arrive { k } => {
+                let t = n.trips[k.to_u64()]
+                let _ = try n.trips.remove(k.to_u64())
+                let is_certain = n.order.end(t.place, t.is_write)
+                let files = match m.way { .Right => is_certain, .OnlyCount => true, .OnlyBegin => t.place.is_alone }
+                // What a page finds that asks the same alone, after as many writes: as many as were sent before it.
+                if files && !t.is_write && (t.saw ?? 0).to_u32() != t.place.writes { n.is_wrong = true }
+            }
+        }
+        .Some(n)
+    }
+    fn check(_m: Self, w: World, mut broken: Vec<verify.FailureId>) { if w.is_wrong { broken.push(verify.FailureId.invariant("tape", verify.FailureKind.Custom("wrong-answer"))) } }
+}
+
+priv fn tried(way: Way) -> verify.Proof<Move> { verify.spec<Tapes, World, Move>(Tapes { way }).try_explore(.{ name: "tape", max_states: .Some(200_000) }).verdict }
+
+test "in every order of requests, a filed answer is the one that belongs to its place" { tried(.Right).assert_proved() }
+
+test "the model notices two shortcuts" {
+    for (name, way) in [("only the number of writes", Way.OnlyCount), ("only the beginning", .OnlyBegin)] {
+        verify.breaks(name, tried(way), op: Option.Some("tape"), kind: Option.Some(verify.FailureKind.Custom("wrong-answer"))).assert_caught()
+    }
+}
