@@ -35,7 +35,7 @@ if [ -n "$linux" ]; then
   add "$linux" linux-x64
   also=(--linux "$work/release/nosferatab-$version-linux-x64.tar.gz")
   # As in the workflow, under a name that stays the same.
-  (cd "$work/release" && cp "nosferatab-$version-linux-x64.tar.gz" nosferatab-linux-x64.tar.gz && shasum -a 256 nosferatab-linux-x64.tar.gz > nosferatab-linux-x64.tar.gz.sha256)
+  (cd "$work/release" && cp "nosferatab-$version-linux-x64.tar.gz" nosferatab-linux-x86_64.tar.gz && shasum -a 256 nosferatab-linux-x86_64.tar.gz > nosferatab-linux-x86_64.tar.gz.sha256)
 fi
 tools/homebrew/formula.sh ${also[@]+"${also[@]}"} "$work/release/$(basename "$archive")" > "$work/release/nosferatab.rb"
 git archive --format=tar.gz --prefix="nosferatab-$version/" -o "$work/release/nosferatab-$version-source.tar.gz" "$tagged"

@@ -15,8 +15,7 @@
 
 > [!WARNING]
 > **Nosferatab is young and will change a lot.**
-> It runs on macOS and Linux: [which versions](docs/getting-started.md#where-it-runs).
-> **On Linux there is no sandbox yet:** open only pages that you trust, such as your own app.
+> The [sandbox](SECURITY.md) isn't everywhere yet; `nosferatab doctor` says whether you have it.
 
 ## Should you use it?
 
@@ -74,7 +73,9 @@ deep in one call; `test` saves what the agent clicked through as a Playwright te
 makes a page slow; `video` records proof for a pull request. `sign_in` logs in with a
 [stored secret](docs/sign-ins.md) that neither the agent nor the page's scripts ever see.
 
-## Quick start
+## Install
+
+Runs on Macs with Apple silicon (macOS 15 or later) and x86-64 Linux (glibc 2.31 or later, so not Alpine).
 
 ```sh
 brew install boredphilosopher96/tap/nosferatab
@@ -88,8 +89,7 @@ In CI and containers, [one `curl` line](docs/getting-started.md#without-homebrew
 ```js
 // playwright.config.js
 export default {
-  // What `command -v nosferatab` prints. With Homebrew on a Mac:
-  use: { launchOptions: { executablePath: '/opt/homebrew/bin/nosferatab' } },
+  use: { launchOptions: { executablePath: '/path/to/nosferatab' } }, // nosferatab doctor prints this line
 };
 ```
 

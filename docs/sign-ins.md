@@ -191,7 +191,7 @@ keeper enters a stricter sandbox after reading the vault, disables core dumps an
 - **Guessing, where a server echoes input**: whole passwords, many per request, without lockout. Use a password in no list.
 - **Other local users, with `serve`**: any program can connect to its port and drive the browser with its secrets. `mcp`
   has no port.
-- **Linux**: pages run unsandboxed, so a page that took over native code can read the vault.
+- **A system without the [sandbox](../SECURITY.md)**: a page that took over native code can read the vault.
 - **The site itself**, and whoever controls its server.
 - **A signed-in agent**, which acts as that user.
 - **Session lifetime**: `profile remove` forgets our copy but doesn't sign out.
