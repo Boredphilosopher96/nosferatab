@@ -1,0 +1,240 @@
+/// An agent signs in with what was copied from another browser, and answers requests in place of the server.
+namespace nosferatab
+
+priv struct AppState { events: Vec<nt.net.Event>, asked: Vec<str>, items: u32 }
+priv struct AppSlot { state: Box<AppState> }
+
+fn at_app<R>(h: u64, f: (mut AppState) -> R from { f }) -> Option<R> {
+    match std.hot.try_box_ticket<AppSlot>(h, std.hot.box_key<AppSlot>()) {
+        .Claimed(t) => {
+            let (lease, slot) = std.hot.box_open(move t)
+            let v = slot.state.view_of_mut()
+            let r = f(mut v[0])
+            std.hot.box_restore(move lease, move slot)
+            .Some(r)
+        }
+        .Busy | .Invalid => .None
+    }
+}
+fn new_app() -> u64 { std.hot.box_new(AppSlot { state: Box.new(AppState { events: [], asked: [], items: 1 }) }) }
+/// What the server got since the last time, one line each.
+fn app_heard(h: u64) -> str { at_app(h, { mut d => std.text.join(std.mem.take(mut d.asked), "\n") }) ?? "" }
+
+/// Shows the items that the server has, and adds one.
+priv const ORDERS_PAGE: str = """
+<title>App</title><h1>Orders</h1><form><label>Name <input name=n></label><label>Pass <input type=password></label><button data-testid=add>Add</button></form>
+<ul></ul><p id=state></p><img src="http://img.test/a.png">
+<script>
+const show = async () => {
+  state.textContent = 'loading';
+  try {
+    const r = await fetch('/api/items'), list = await r.json();
+    if (!r.ok) throw new Error('status ' + r.status);
+    document.querySelector('ul').innerHTML = list.map(x => '<li>' + x + ' <button>Delete</button></li>').join('');
+    state.textContent = list.length + ' items for ' + (localStorage.token ?? 'nobody');
+  } catch (e) { state.textContent = 'broken: ' + e.message; }
+};
+document.querySelector('form').onsubmit = async e => {
+  e.preventDefault();
+  await fetch('/api/items', { method: 'POST', body: document.querySelector('input').value });
+  await show();
+};
+show();
+</script>
+"""
+
+/// Keeps items, which nothing takes back.
+layer AppSite(h: u64): nt.net.Fetcher {
+    fn token() -> (u64, u32) { (0, 0) }
+    fn start(move request: nt.net.Request) {
+        let id = request.id
+        let _ = at_app(h) { mut d =>
+            let said = "${request.method} ${request.url}"
+            for x in request.headers { if x.name.lower() is "cookie" | "authorization" | "x-tenant" { said.push(" ${x.name.lower()}=${x.value}") } }
+            d.asked.push(said)
+            let is_data = request.url.ends_with("/api/items")
+            if is_data && request.method == "POST" { d.items += 1 }
+            let body = if is_data { std.json.encode(["item $i" for i in 0..d.items]) } else if request.url.ends_with(".png") { "" } else { ORDERS_PAGE.clone() }
+            d.events.push(.Response { id, status: 200, reason: "OK", http: 11, remote: "", headers: [nt.net.Header { name: "Content-Type", value: if is_data { "application/json" } else { "text/html" } }], size: 0, timing: nt.net.Timing.none() })
+            d.events.push(.Data { id, bytes: std.bytes.of_str(body) })
+            d.events.push(.Finished { id, timing: nt.net.Timing.none(), received: 1 })
+        }
+    }
+    fn send(id: nt.net.RequestId, bytes: [u8]) { let _ = (id, bytes.len()) }
+    fn cancel(id: nt.net.RequestId) { let _ = id }
+    fn hold(id: nt.net.RequestId, on: bool) { let _ = (id, on) }
+    fn poll(wait_ns: u64, mut out: Vec<nt.net.Event>) {
+        let _ = wait_ns
+        let all = at_app(h, { mut d => std.mem.take(mut d.events) }) ?? []
+        for e in move all { out.push(move e) }
+    }
+}
+
+/// The answer to one tool as `nosferatab run` prints it.
+fn tool_says(mut b: nt.driver.Browser, tool: view str, args: view str) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder } fails { nt.mcp.BadSteps }
+{
+    let steps = nt.mcp.read_steps("[{\"tool\":\"$tool\",\"args\":$args}]")?
+    let out = ""
+    for r in carry_out(mut b, 1, steps[0].command) { out.push(steps[0].word(r, b.take_opened(), b.take_offered()).text) }
+    out
+}
+
+test "an agent takes over a login from another browser" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nt.v8.Native, HostSymbol, nt.text.Shaper.Boxes, nt.paint.Raster.Plain, nt.capture.VideoEncoder.Plain } {
+        let dir = std.r#test.TempDir.with_prefix("nt-login")?
+        defer dir.close_quiet()
+        let app = new_app()
+        let s = provide { nt.net.Fetcher.None } { Scripting.open() }
+        provide { nt.v8.V8(s.runtime), AppSite(app) } {
+            let b = nt.driver.Browser.new(nt.driver.Options { cwd: dir.path(), hosts: s.hosts, virtual_time: true, events: false, logs: true })
+            // A request to the real site, for the local one.
+            std.sys.Fs.write_atomic("${dir.path()}/me.txt", std.bytes.of_str("curl 'https://real.test/me' -H 'authorization: Bearer hunter2' -b 'sid=hunter2; __Host-x=hunter2' -H 'accept: x'"))?
+            let told = tool_says(mut b, "session", r#"{"file":"me.txt","url":"localhost:3000","storage":{"token":"hunter2","prefs":{"a":1}}}"#)?
+            assert told == "http://localhost:3000 gets cookies sid, __Host-x; headers authorization; localStorage token, prefs"
+            let opened = tool_says(mut b, "open", r#"{"url":"localhost:3000/"}"#)?
+            assert opened.contains("1 items for hunter2")
+            let heard = app_heard(app)
+            assert heard.contains("GET http://localhost:3000/ ") && heard.contains("GET http://localhost:3000/api/items ")
+            for line in heard.split("\n") {
+                // Nothing goes to the other site that the page has a picture from.
+                assert line.contains("img.test") != (line.contains("authorization=Bearer hunter2") && line.contains("cookie=sid=hunter2; __Host-x=hunter2"))
+            }
+            for tool in ["requests", "logs"] { assert !tool_says(mut b, tool, "{}")?.contains("hunter2") }
+            assert tool_says(mut b, "evaluate", r#"{"source":"localStorage.prefs"}"#)? == r#""{\"a\":1}""#
+
+            // Without headers they end, and the cookies stay.
+            assert tool_says(mut b, "session", r#"{"url":"http://localhost:3000","headers":{}}"#)? == "http://localhost:3000 gets no extra headers any more"
+            let _ = tool_says(mut b, "evaluate", r#"{"source":"fetch('/api/items').then(r => r.status)"}"#)?
+            let heard = app_heard(app)
+            assert !heard.contains("authorization") && heard.contains("sid=hunter2")
+
+            // What Playwright wrote names its sites.
+            std.sys.Fs.write_atomic("${dir.path()}/state.json", std.bytes.of_str(r#"{"cookies":[{"name":"p","value":"hunter2","domain":"b.test","path":"/","expires":-1,"httpOnly":true,"secure":false,"sameSite":"Lax"}],"origins":[{"origin":"http://b.test","localStorage":[{"name":"token","value":"Kim"}]}]}"#))?
+            assert tool_says(mut b, "session", r#"{"file":"state.json"}"#)? == "b.test gets cookies p\nhttp://b.test gets localStorage token"
+            assert tool_says(mut b, "session", r#"{"file":"state.json","url":"localhost:3000"}"#)?.contains("the file names its own sites")
+            assert tool_says(mut b, "open", r#"{"url":"http://b.test/"}"#)?.contains("1 items for Kim")
+            assert app_heard(app).contains("cookie=p=hunter2")
+
+            for (args, why) in [("{\"headers\":{\"a\":\"b\"}}", "url is required"), ("{\"url\":\"localhost:1\",\"headers\":{\"Host\":\"hunter2\"}}", "Host is not a header"), ("{\"file\":\"none\"}", "there is no file"), ("{\"url\":\"http://c.test\",\"headers\":{\"Cookie\":\"__Host-a=hunter2\"}}", "") ] {
+                let said = tool_says(mut b, "session", args)?
+                assert said.contains(why) && !said.contains("hunter2")
+            }
+            b.close()
+        }
+        s.close()
+        let _ = std.hot.try_box_drop<AppSlot>(app)
+    }
+}
+
+test "an agent answers in place of the server" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nt.v8.Native, HostSymbol, nt.text.Shaper.Boxes, nt.paint.Raster.Plain, nt.capture.VideoEncoder.Plain } {
+        let app = new_app()
+        let s = provide { nt.net.Fetcher.None } { Scripting.open() }
+        provide { nt.v8.V8(s.runtime), AppSite(app) } {
+            let b = nt.driver.Browser.new(nt.driver.Options { cwd: "/", hosts: s.hosts, virtual_time: true, events: false, logs: true })
+            let open = r#"{"url":"localhost:3000/"}"#
+            assert tool_says(mut b, "mock", r#"{"url":"/api/items","body":["a","b","c"]}"#)? == "mocked: /api/items 200"
+            assert tool_says(mut b, "open", open)?.contains("3 items for nobody")
+            assert tool_says(mut b, "mock", r#"{"url":"/api/items","status":500,"body":{"error":1}}"#)? == "mocked: /api/items 500"
+            assert tool_says(mut b, "open", open)?.contains("broken: status 500")
+            assert tool_says(mut b, "mock", r#"{"url":"/api/items","fail":true}"#)? == "mocked: /api/items fails"
+            assert tool_says(mut b, "open", open)?.contains("broken: ")
+            // The agent sees what waits, and then how it goes on.
+            assert tool_says(mut b, "mock", r#"{"url":"/api/*","method":"get","hold":true}"#)?.ends_with("GET /api/* is held")
+            assert tool_says(mut b, "open", open)?.contains("loading")
+            assert !app_heard(app).contains("/api/")
+            assert tool_says(mut b, "mock", r#"{"url":"/api/items"}"#)? == "mocked: GET /api/* is held. Held now: 1"
+            assert tool_says(mut b, "mock", r#"{"url":"*"}"#)? == "nothing is mocked"
+            assert tool_says(mut b, "snapshot", "{}")?.contains("1 items for nobody")
+            assert app_heard(app).contains("GET http://localhost:3000/api/items")
+            assert tool_says(mut b, "mock", r#"{"url":"/x"}"#)?.contains("nothing is mocked")
+            for args in [r#"{"url":"/x","fail":true,"status":500}"#, r#"{"url":"/x","headers":{"a":[1]}}"#] { assert (try tool_says(mut b, "mock", args)) is .Err(_) }
+            assert tool_says(mut b, "mock", r#"{"url":"/x","status":99}"#)?.contains("status must be")
+            b.close()
+        }
+        s.close()
+        let _ = std.hot.try_box_drop<AppSlot>(app)
+    }
+}
+
+test "what an agent did becomes a test for Playwright" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nt.v8.Native, HostSymbol, nt.text.Shaper.Boxes, nt.paint.Raster.Plain, nt.capture.VideoEncoder.Plain } {
+        let app = new_app()
+        let s = provide { nt.net.Fetcher.None } { Scripting.open() }
+        provide { nt.v8.V8(s.runtime), AppSite(app) } {
+            let b = nt.driver.Browser.new(nt.driver.Options { cwd: "/", hosts: s.hosts, virtual_time: true, events: false, logs: true, records: true })
+            assert tool_says(mut b, "test", "{}")?.contains("open")
+            let _ = tool_says(mut b, "session", r#"{"url":"localhost:3000","headers":{"Cookie":"sid=hunter2","X-Tenant":"hunter2"}}"#)?
+            let _ = tool_says(mut b, "session", r#"{"url":"localhost:3000","storage":{"token":"Kim"}}"#)?
+            let _ = tool_says(mut b, "open", r#"{"url":"localhost:3000/","width":390,"height":844}"#)?
+            let _ = tool_says(mut b, "act", r##"{"steps":[{"do":"fill","target":"input[name=n]","text":"it's"},{"do":"fill","target":"[type=password]","text":"hunter2"},{"do":"click","target":"form button"},{"do":"click","target":"li:nth-child(2) button"},{"do":"press","key":"Enter"},{"do":"wait"}]}"##)?
+            let _ = tool_says(mut b, "mock", r#"{"url":"/api/items","method":"get","hold":true}"#)?
+            let _ = tool_says(mut b, "mock", r#"{"url":"/api/items","method":"get","status":500}"#)?
+            // One that failed is no step.
+            assert tool_says(mut b, "act", r##"{"steps":[{"do":"click","target":"#none"}]}"##)?.contains("not_found")
+            let _ = tool_says(mut b, "act", r##"{"steps":[{"do":"click","target":"[data-testid=add]"}]}"##)?
+            let text = tool_says(mut b, "test", r##"{"name":"adds an order","expect":["#state","text=Orders"]}"##)?
+            assert !text.contains("hunter2") && !text.contains("Note:")
+            let from = text.find("  await page.goto") ?? 0
+            assert text[0..from].contains("test.use({ viewport: { width: 390, height: 844 } });") && text[0..from].contains("test('adds an order', async ({ page, context }) => {")
+            assert text[0..from].contains("'x-tenant': process.env.X_TENANT!") && text[0..from].contains("process.env.LOGIN_COOKIE!") && text[0..from].contains("process.env.LOGIN_STORAGE!")
+            assert text[from..] == """
+  await page.goto('http://localhost:3000/');
+  await page.getByRole('textbox', { name: 'Name', exact: true }).fill("it's");
+  await page.getByRole('textbox', { name: 'Pass', exact: true }).fill(process.env.PASSWORD!);
+  await page.getByTestId('add').click();
+  await page.getByRole('listitem').filter({ hasText: 'item 1' }).getByRole('button', { name: 'Delete', exact: true }).click();
+  await page.keyboard.press('Enter');
+  let release1 = (_: (route: Route) => unknown) => {};
+  const held1 = new Promise<(route: Route) => unknown>(done => { release1 = done; });
+  await page.route(/^https?:\\/\\/[^/]+\\/api\\/items(\\?.*)?$/, route => route.request().method() === 'GET' ? held1.then(answer => answer(route)) : route.fallback());
+  await page.route(/^https?:\\/\\/[^/]+\\/api\\/items(\\?.*)?$/, route => route.request().method() === 'GET' ? route.fulfill({ status: 500 }) : route.fallback());
+  release1(route => route.fulfill({ status: 500 }));
+  await page.getByTestId('add').click();
+  await expect(page.getByText('broken: Unexpected end of input', { exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Orders', exact: true })).toBeVisible();
+});
+
+"""
+            b.close()
+        }
+        s.close()
+        let _ = std.hot.try_box_drop<AppSlot>(app)
+    }
+}
+
+test "a page gets back to a saved state, and the server hears nothing twice" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nt.v8.Native, HostSymbol, nt.text.Shaper.Boxes, nt.paint.Raster.Plain, nt.capture.VideoEncoder.Plain } {
+        let app = new_app()
+        let s = provide { nt.net.Fetcher.None } { Scripting.open() }
+        provide { nt.v8.V8(s.runtime), AppSite(app) } {
+            let b = nt.driver.Browser.new(nt.driver.Options { cwd: "/", hosts: s.hosts, virtual_time: true, events: false, logs: true, records: true })
+            let _ = tool_says(mut b, "session", r#"{"url":"localhost:3000","storage":{"token":"Kim"}}"#)?
+            let _ = tool_says(mut b, "open", r#"{"url":"localhost:3000/"}"#)?
+            assert tool_says(mut b, "act", r##"{"steps":[{"do":"fill","target":"input","text":"x"},{"do":"click","target":"text=Add"}]}"##)?.contains("2 items for Kim")
+            assert tool_says(mut b, "state", r#"{"save":"two"}"#)? == "saved two: http://localhost:3000/ and 2 steps"
+            // Further on, in every way.
+            let _ = tool_says(mut b, "evaluate", r#"{"source":"localStorage.token = 'Bob'; document.cookie = 'late=1'"}"#)?
+            assert tool_says(mut b, "act", r##"{"steps":[{"do":"click","target":"text=Add"}]}"##)?.contains("3 items for Bob")
+            let _ = app_heard(app)
+            for round in 0..2 {
+                let back = tool_says(mut b, "state", r#"{"restore":"two"}"#)?
+                assert back.starts_with("restored two\n") && back.contains("2 items for Kim") && back.contains("value=\"x\"")
+                let heard = app_heard(app)
+                assert heard.contains("GET http://localhost:3000/") && !heard.contains("/api/") && !heard.contains("late=1")
+            }
+            // It goes on from there with the server, and can be saved or written down as before.
+            assert tool_says(mut b, "act", r##"{"steps":[{"do":"click","target":"text=Add"}]}"##)?.contains("4 items for Kim")
+            assert app_heard(app).contains("POST http://localhost:3000/api/items")
+            assert tool_says(mut b, "state", r#"{"save":"four"}"#)?.ends_with("and 3 steps")
+            assert tool_says(mut b, "test", "{}")?.contains("await page.getByTestId('add').click();\n  await page.getByTestId('add').click();")
+            assert tool_says(mut b, "state", r#"{"restore":"four"}"#)?.contains("4 items for Kim")
+            assert tool_says(mut b, "state", r#"{"restore":"five"}"#)?.contains("not_found: there is no state five")
+            assert (try tool_says(mut b, "state", "{}")) is .Err(_)
+            b.close()
+        }
+        s.close()
+        let _ = std.hot.try_box_drop<AppSlot>(app)
+    }
+}
