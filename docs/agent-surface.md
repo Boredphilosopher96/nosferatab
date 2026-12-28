@@ -206,7 +206,7 @@ const other = await chromium.connectOverCDP('http://localhost:9222');   // after
 An unsupported CDP command fails naming itself, never with an empty success.
 
 - **Traces:** `browser.startTracing(page)` / `stopTracing()` record what Chrome DevTools' Performance panel opens: scripts,
-  style, layout, paint, garbage collection. No screenshots or network track.
+  style, layout, paint, garbage collection, requests and, if asked for, screenshots.
 - **Passkeys:** Chromium's virtual authenticator (`WebAuthn.addVirtualAuthenticator`) works; use `localhost`, not
   `127.0.0.1`.
 - **Cameras:** `--use-fake-device-for-media-stream` and `--use-fake-ui-for-media-stream` give Chromium's fake devices and
@@ -217,6 +217,23 @@ An unsupported CDP command fails naming itself, never with an empty success.
   cuts a change from 121 ms to 5; both settings are needed, and each watched file holds a descriptor.
 - **Suites that start many browsers:** `NODE_COMPILE_CACHE=FOLDER` and `nosferatab compile` keep compiled scripts
   ([Compiled scripts](compiled-scripts.md)).
+
+## Puppeteer, Lighthouse and Chrome DevTools MCP
+
+```js
+const browser = await puppeteer.launch({ executablePath: '/path/to/nosferatab' });
+```
+
+```sh
+npx chrome-devtools-mcp@latest --headless --executablePath /path/to/nosferatab
+```
+
+Lighthouse runs on a Puppeteer page: `lighthouse(url, {}, undefined, await browser.newPage())`. CI runs all three, in the
+versions that `harness/playwright/package.json` pins. What Chromium does and we don't:
+
+- **Slower networks and CPUs** are refused. Offline works, and so does Lighthouse's default, which only calculates a slow phone.
+- **Issues** in the DevTools sense are never reported, so Lighthouse's `inspector-issues` always passes.
+- **Emulated vision deficiencies and idle states, extensions and WebMCP** are refused.
 
 **Chrome DevTools:** `nosferatab serve --port 9222 --allow-origin devtools://devtools`, then open
 `devtools://devtools/bundled/devtools_app.html?ws=127.0.0.1:9222/devtools/page/ID` with the ID from

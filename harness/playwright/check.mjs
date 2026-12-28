@@ -52,4 +52,6 @@ if (!/chrom/i.test(path.basename(browser))) {
 // The names in a zip archive are plain text.
 const trace = file(second, 'trace').toString('latin1')
 for (const part of ['.trace', '.network', 'resources/', '.jpeg']) assert(trace.includes(part), `the trace has no ${part}`)
+const clients = spawnSync(process.execPath, [path.join(HERE, 'clients.mjs'), browser], { stdio: 'inherit', timeout: 120_000 })
+assert.equal(clients.status, 0, 'Puppeteer, Lighthouse or Chrome DevTools MCP failed')
 console.log(`ok: ${tests.length} tests, with a picture, a video and a trace of the one that failed first`)
