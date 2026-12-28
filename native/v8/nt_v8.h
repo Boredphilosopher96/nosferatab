@@ -83,7 +83,8 @@ enum { NT_V8_VALUE_NONE, NT_V8_VALUE_BOOL, NT_V8_VALUE_NUMBER, NT_V8_VALUE_TEXT 
 #define NT_V8_WORKER "\x01worker"
 /* The short way for what scripts do most, setting one property of a node's inline style: by its JavaScript name, or by
  * its CSS name as `setProperty` does. `self` is the node, the arguments are the name and the value. The name comes
- * with what the host said of it before in `pad`, or 0. This call may answer nothing and call nothing back. It returns
+ * with what the host said of it before in `pad`, or 0. This call may answer nothing and call nothing back but
+ * nt_v8_lend_tree, without which nothing stays lent. It returns
  * NT_V8_STYLE_DONE, or 1 when the operation itself has to run, plus four times what the name means. */
 #define NT_V8_STYLE_PUT 0x51du
 #define NT_V8_STYLE_SET 0x51eu
@@ -480,7 +481,8 @@ NT_API void nt_v8_ret_object(nt_v8_rt *, nt_v8_object object);
 NT_API void nt_v8_ret_missing(nt_v8_rt *);
 /* Beside the answer: the nodes of the call's page, with a node's id as its place, the rows of its elements,
  * all their attributes and the text of all values. They must stay as they
- * are until the script that called gives control back, by its next host call or its end. Until then the
+ * are until the script that called gives control back, by its next host call or its end. So lend them as the last thing:
+ * whatever changes the tree can move them. Every call to the host ends what was lent before. Until then the
  * members that nt.script.Member describes as answers about the tree need no host call. */
 NT_API void nt_v8_lend_tree(nt_v8_rt *, const nt_v8_tree_node *nodes, size_t count, const nt_v8_element *elements, size_t element_count,
                             const nt_v8_attr *attrs, size_t attr_count, const uint8_t *values, size_t len, uint32_t rules);

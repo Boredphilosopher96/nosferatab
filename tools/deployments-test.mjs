@@ -33,7 +33,7 @@ function deploy(isNew) {
   return new Promise((r) => { server.listen(0, '127.0.0.1', () => r({ url: `http://127.0.0.1:${server.address().port}`, close: () => { server.close(); server.closeAllConnections() } })) })
 }
 const run = (...args) => new Promise((r) => {
-  const p = spawn(program, ['compare', ...args], { cwd: dir, env: { ...process.env, PWD: dir, NOSFERATAB_HOME: path.join(dir, 'home') } })
+  const p = spawn(program, ['compare', ...args], { cwd: dir, env: { ...process.env, NOSFERATAB_HOME: path.join(dir, 'home') } })
   let out = '', err = ''
   p.stdout.on('data', (d) => { out += d })
   p.stderr.on('data', (d) => { err += d })

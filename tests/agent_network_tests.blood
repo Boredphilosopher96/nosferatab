@@ -1,7 +1,7 @@
 /// An agent signs in with what was copied from another browser, and answers requests in place of the server.
 namespace nosferatab
 
-priv struct AppState { events: Vec<nt.net.Event>, asked: Vec<str>, items: u32 }
+priv struct AppState { events: Vec<nt.net.Event>, asked: Vec<str>, items: u32, sets_cookie: str }
 priv struct AppSlot { state: Box<AppState> }
 
 fn at_app<R>(h: u64, f: (mut AppState) -> R from { f }) -> Option<R> {
@@ -16,7 +16,7 @@ fn at_app<R>(h: u64, f: (mut AppState) -> R from { f }) -> Option<R> {
         .Busy | .Invalid => .None
     }
 }
-fn new_app() -> u64 { std.hot.box_new(AppSlot { state: Box.new(AppState { events: [], asked: [], items: 1 }) }) }
+fn new_app() -> u64 { std.hot.box_new(AppSlot { state: Box.new(AppState { events: [], asked: [], items: 1, sets_cookie: "" }) }) }
 /// What the server got since the last time, one line each.
 fn app_heard(h: u64) -> str { at_app(h, { mut d => std.text.join(std.mem.take(mut d.asked), "\n") }) ?? "" }
 
@@ -55,7 +55,9 @@ layer AppSite(h: u64): nt.net.Fetcher {
             let is_data = request.url.ends_with("/api/items")
             if is_data && request.method == "POST" { d.items += 1 }
             let body = if is_data { std.json.encode(["item $i" for i in 0..d.items]) } else if request.url.ends_with(".png") { "" } else { ORDERS_PAGE.clone() }
-            d.events.push(.Response { id, status: 200, reason: "OK", http: 11, remote: "", headers: [nt.net.Header { name: "Content-Type", value: if is_data { "application/json" } else { "text/html" } }], size: 0, timing: nt.net.Timing.none() })
+            let headers = [nt.net.Header { name: "Content-Type", value: if is_data { "application/json" } else { "text/html" } }].to_vec()
+            if is_data && !d.sets_cookie.is_empty() { headers.push(nt.net.Header { name: "Set-Cookie", value: d.sets_cookie.clone() }) }
+            d.events.push(.Response { id, status: 200, reason: "OK", http: 11, remote: "", headers, size: 0, timing: nt.net.Timing.none() })
             d.events.push(.Data { id, bytes: std.bytes.of_str(body) })
             d.events.push(.Finished { id, timing: nt.net.Timing.none(), received: 1 })
         }
@@ -232,6 +234,96 @@ test "a page gets back to a saved state, and the server hears nothing twice" {
             assert tool_says(mut b, "state", r#"{"restore":"four"}"#)?.contains("4 items for Kim")
             assert tool_says(mut b, "state", r#"{"restore":"five"}"#)?.contains("not_found: there is no state five")
             assert (try tool_says(mut b, "state", "{}")) is .Err(_)
+            b.close()
+        }
+        s.close()
+        let _ = std.hot.try_box_drop<AppSlot>(app)
+    }
+}
+
+/// A token for `sub` that ends in so many minutes. Nobody signed it. `mark` is a value that nothing may show.
+priv fn made_token(sub: view str, minutes: f64, mark: view str) -> str needs { std.sys.Clock } {
+    let exp = std.sys.Clock.wall().ns.to_f64() / 1_000_000_000.0 + minutes * 60.0
+    let claims = "{\"iss\":\"i\",\"sub\":\"$sub\",\"exp\":${exp.floor().to_u64()}}"
+    "eyJhbGciOiJub25lIn0.${std.enc.base64_str(std.bytes.of_str(claims), .Standard).replace("+", "-").replace("/", "_").replace("=", "")}.$mark"
+}
+
+priv fn in_minutes(m: f64) -> f64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_f64() / 1_000_000.0 + m * 60_000.0 }
+
+test "a saved state ends with its login and takes a fresh one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nt.v8.Native, HostSymbol, nt.text.Shaper.Boxes, nt.paint.Raster.Plain, nt.capture.VideoEncoder.Plain } {
+        let app = new_app()
+        let s = provide { nt.net.Fetcher.None } { Scripting.open() }
+        provide { nt.v8.V8(s.runtime), AppSite(app) } {
+            let b = nt.driver.Browser.new(nt.driver.Options { cwd: "/", hosts: s.hosts, virtual_time: true, events: false, logs: true, records: true })
+            let old = made_token("ann", 52.5, "hunter1")
+            let _ = tool_says(mut b, "session", "{\"url\":\"localhost:3000\",\"headers\":{\"Cookie\":\"sid=hunter1; theme=dark\",\"Authorization\":\"Bearer $old\",\"X-Tenant\":\"acme\"},\"storage\":{\"token\":\"Kim\"}}")?
+            let _ = tool_says(mut b, "open", r#"{"url":"localhost:3000/"}"#)?
+            let _ = tool_says(mut b, "act", r##"{"steps":[{"do":"click","target":"text=Add"}]}"##)?
+            let said = tool_says(mut b, "state", r#"{"save":"two"}"#)?
+            assert said == "saved two: http://localhost:3000/ and 1 steps. It is good for 52 min, as header Authorization ends then"
+            // Nothing fresh yet.
+            assert tool_says(mut b, "state", r#"{"restore":"two","fresh":true}"#)?.contains("no login came since two was saved")
+
+            // The time comes. The value is gone, and no request goes out.
+            b.forget_ended(in_minutes(60.0))
+            let _ = app_heard(app)
+            let said = tool_says(mut b, "state", r#"{"restore":"two"}"#)?
+            assert said.contains("expired: the login in two has ended: header Authorization") && said.contains("fresh: true") && !said.contains("hunter")
+            assert app_heard(app) == ""
+
+            // Another site gets nothing, and another user no page of the first.
+            let next = made_token("ann", 50.0, "hunter2")
+            let _ = tool_says(mut b, "session", "{\"url\":\"localhost:4000\",\"headers\":{\"Authorization\":\"Bearer $next\"}}")?
+            assert tool_says(mut b, "state", r#"{"restore":"two","fresh":true}"#)?.contains("other_site")
+            let _ = tool_says(mut b, "session", "{\"url\":\"localhost:3000\",\"headers\":{\"Authorization\":\"Bearer ${made_token("bob", 50.0, "hunter3")}\"}}")?
+            assert tool_says(mut b, "state", r#"{"restore":"two","fresh":true}"#)?.contains("other_user")
+            // One that has ended itself.
+            let _ = tool_says(mut b, "session", "{\"url\":\"localhost:3000\",\"headers\":{\"Authorization\":\"Bearer ${made_token("ann", -5.0, "hunter3")}\"}}")?
+            assert tool_says(mut b, "state", r#"{"restore":"two","fresh":true}"#)?.contains("the fresh login has ended too: header Authorization")
+            assert app_heard(app) == ""
+
+            // Only what changed is given. The rest stays, and the step is not sent again.
+            let _ = tool_says(mut b, "session", "{\"url\":\"localhost:3000\",\"headers\":{\"Cookie\":\"sid=hunter2\",\"Authorization\":\"Bearer $next\"}}")?
+            let back = tool_says(mut b, "state", r#"{"restore":"two","fresh":true}"#)?
+            assert back.starts_with("restored two; fresh are sid, Authorization\n") && back.contains("2 items for Kim") && !back.contains("hunter")
+            let heard = app_heard(app)
+            assert heard.contains("GET http://localhost:3000/ ") && heard.contains("x-tenant=acme") && heard.contains(".hunter2") && heard.contains("theme=dark") && heard.contains("sid=hunter2")
+            assert !heard.contains("hunter1") && !heard.contains("hunter3") && !heard.contains("POST") && !heard.contains("localhost:4000")
+            for line in heard.split("\n") { assert !line.contains("img.test") || !line.contains("hunter") }
+            assert !tool_says(mut b, "test", "{}")?.contains("hunter")
+            // It can be saved as it is now.
+            assert tool_says(mut b, "state", r#"{"save":"new"}"#)?.contains("good for 49 min")
+
+            // No state outlives a day of work, and it takes its answers along.
+            b.forget_ended(in_minutes(481.0))
+            assert tool_says(mut b, "state", r#"{"restore":"new"}"#)?.contains("expired: the state new can't be restored: it is more than 8 h old")
+            b.close()
+        }
+        s.close()
+        let _ = std.hot.try_box_drop<AppSlot>(app)
+    }
+}
+
+test "a login that says nothing of its user is taken with a warning, and an old one doesn't come back with an answer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nt.v8.Native, HostSymbol, nt.text.Shaper.Boxes, nt.paint.Raster.Plain, nt.capture.VideoEncoder.Plain } {
+        let app = new_app()
+        let s = provide { nt.net.Fetcher.None } { Scripting.open() }
+        provide { nt.v8.V8(s.runtime), AppSite(app) } {
+            let b = nt.driver.Browser.new(nt.driver.Options { cwd: "/", hosts: s.hosts, virtual_time: true, events: false, logs: true, records: true })
+            let _ = at_app(app, { mut d => { d.sets_cookie = "sid=hunter1; Path=/; HttpOnly; Max-Age=600" } })
+            let _ = tool_says(mut b, "open", r#"{"url":"localhost:3000/"}"#)?
+            let _ = tool_says(mut b, "act", r##"{"steps":[{"do":"click","target":"text=Add"}]}"##)?
+            assert tool_says(mut b, "state", r#"{"save":"a"}"#)?.contains("as cookie sid ends then")
+            let _ = tool_says(mut b, "session", r#"{"url":"localhost:3000","headers":{"Cookie":"sid=hunter2"}}"#)?
+            assert tool_says(mut b, "state", r#"{"restore":"a"}"#)?.contains("fresh: true takes the one that session gave since")
+            let _ = app_heard(app)
+            assert tool_says(mut b, "state", r#"{"restore":"a","fresh":true}"#)?.contains("whether it is the same user can't be told")
+            let _ = app_heard(app)
+            // The answer to the click brought the old cookie when it was recorded.
+            let _ = tool_says(mut b, "evaluate", r#"{"source":"fetch('/api/items?now').then(r => r.status)"}"#)?
+            let heard = app_heard(app)
+            assert heard.contains("sid=hunter2") && !heard.contains("hunter1")
             b.close()
         }
         s.close()

@@ -37,6 +37,9 @@ else
 fi
 # Chromium's builds never fuse a multiplication with an addition, which rounds differently.
 flags+=(-ffp-contract=off)
+# Failed checks name their source file. Without this the program would hold the folders of whoever built it, and with
+# them often a person's name.
+flags+=("-ffile-prefix-map=$native=native" "-ffile-prefix-map=$cache=deps")
 
 sha256() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
 locked() { # name field
@@ -147,7 +150,10 @@ build_v8() {
     compile "$tmp" "$native/v8/$src.cc" -isystem "$inc" "${defs[@]}" "-DNT_V8_BUILD=\"$want\""
   done
   # V8's Temporal is a Rust library that rusty_v8 leaves to its embedder.
-  CARGO_TARGET_DIR=$cache/cargo cargo build --quiet --release --locked --target $rust_target --manifest-path "$here/temporal/Cargo.toml"
+  local sep=$'\x1f' rust
+  rust=$(cd "$here/temporal" && rustc --print sysroot)
+  CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$here=native/deps$sep--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=cargo$sep--remap-path-prefix=$rust=rust" \
+    CARGO_TARGET_DIR=$cache/cargo cargo build --quiet --release --locked --target $rust_target --manifest-path "$here/temporal/Cargo.toml"
   seal "$native/v8/lib/libnt_v8.a" "$native/v8/nt_v8.h" nt_v8_ \
     "$tmp/nt_v8.o" "$tmp/nt_v8_ahead.o" "$tmp/nt_v8_cbor.o" "$tmp/nt_v8_code.o" "$tmp/nt_v8_inspector.o" "$tmp/nt_v8_sources.o" "$tmp/nt_v8_watch.o" "$tmp/libv8.a" "$cache/cargo/$rust_target/release/libnt_temporal.a"
   if [ $os = macos ]; then
@@ -174,7 +180,7 @@ skia_archive() {
   echo "compile Skia" >&2
   dir=$(mktemp -d)
   jobs=$(getconf _NPROCESSORS_ONLN)
-  export cxx here dir inc os
+  export cxx here cache dir inc os
   export -f skia_file
   # The archive's own copy of Skia is another version, so only the libraries below Skia are taken from it.
   if ! (cd "$src" && grep -E "^(any|$os)\|" "$here/skia/sources.txt" | cut -d'|' -f2 | xargs -P "$jobs" -n 1 bash -c 'skia_file "$1"' _) \
@@ -210,7 +216,8 @@ skia_file() {
   done
   # shellcheck disable=SC2086 # `inc` is a list of flags without spaces inside.
   "$cxx" -std=c++20 -O3 -DNDEBUG -w -fno-exceptions -fno-rtti -ffp-contract=off -fno-math-errno -fvisibility=hidden \
-    -ffunction-sections -fdata-sections "${more[@]}" -include "$here/skia/config.h" -I. $inc -c "$from" -o "$dir/$(basename "${1%.*}").o"
+    -ffunction-sections -fdata-sections "-ffile-prefix-map=$here=native/deps" "-ffile-prefix-map=$cache=deps" "-ffile-prefix-map=$dir=skia" \
+    "${more[@]}" -include "$here/skia/config.h" -I. $inc -c "$from" -o "$dir/$(basename "${1%.*}").o"
 }
 build_skia() {
   local tmp=$1 src lib angle webp sk

@@ -20,7 +20,6 @@ Each of these starts with the problem and then follows the design to its trade-o
 |---|---|
 | [Architecture](architecture.md) | Why it is a new engine with Chromium's libraries, the packages, threads, memory, and the boundary to C |
 | [Performance](performance.md) | Where the time and memory go, the goals, the caches and what each one saves, all measured figures |
-| [Warm starts](warm-starts.md) | A design that isn't built: starting each test from an app that is already open |
 
 ## Work on it
 
