@@ -9,6 +9,9 @@ const query = new URLSearchParams(location.search);
 if (query.get('v') === '2') await import('./toolbar-v2.css');
 else await import('./toolbar.css');
 
+// A canvas doesn't draw its text again when a font arrives, so have the font first.
+await document.fonts.load('12px OpenMono');
+
 createRoot(document.getElementById('root')).render(
   <StrictMode>
     <App slow={query.has('slow')} />

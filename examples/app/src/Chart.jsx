@@ -5,6 +5,8 @@ import { DAYS, VISITS } from './data.js';
 
 const day = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' });
 
+const AXIS = { stroke: '#8a857f', font: '12px OpenMono, ui-monospace, monospace', grid: { stroke: '#222120', width: 1 }, ticks: { stroke: '#222120', width: 1 } };
+
 export default function Chart() {
   const box = useRef(null);
   const tip = useRef(null);
@@ -17,7 +19,8 @@ export default function Chart() {
         legend: { show: false },
         cursor: { y: false, drag: { x: false, y: false } },
         tzDate: (seconds) => uPlot.tzDate(new Date(seconds * 1000), 'UTC'),
-        series: [{}, { label: 'Visits', stroke: '#2563eb', width: 2, fill: '#dbeafe', points: { show: false } }],
+        series: [{}, { label: 'Visits', stroke: '#dc1f3a', width: 2, fill: '#2b0f14', points: { show: false } }],
+        axes: [AXIS, AXIS],
         scales: { y: { range: [0, 8000] } },
         hooks: {
           setCursor: [
