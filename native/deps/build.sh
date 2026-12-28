@@ -71,9 +71,10 @@ headers() { # name pattern...
   shift
   commit=$(locked "$name" 3) url=$(locked "$name" 4)
   out=$cache/$name-$commit
-  if [ ! -d "$out" ]; then
+  # Also when an earlier version of this script took fewer files.
+  if [ "$(cat "$out/.git/info/sparse-checkout" 2>/dev/null)" != "$(printf '%s\n' "$@")" ]; then
     echo "fetch $url" >&2
-    rm -rf "$out.part"
+    rm -rf "$out.part" "$out"
     git init -q "$out.part"
     git -C "$out.part" config core.sparseCheckout true
     printf '%s\n' "$@" > "$out.part/.git/info/sparse-checkout"
