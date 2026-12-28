@@ -1,6 +1,6 @@
 # Changelog
 
-## Next
+## 0.1.2
 
 - **Linux:** pages run in a sandbox there too, from Linux 5.9 on.
 
