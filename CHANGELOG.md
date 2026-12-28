@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.1
+
+- **Puppeteer** works: set `executablePath`, or connect to `nosferatab serve`.
+- **Lighthouse** and **Chrome DevTools MCP** work. They can't slow the network or the CPU down yet.
+- Traces have requests and screenshots, so Chrome DevTools shows them.
+- An empty 404 or 500 answer is an empty page, no longer an error.
+
 ## 0.1.0
 
 The first release: a headless browser for agents that build and test web apps. It draws pages as Chromium 161 does and

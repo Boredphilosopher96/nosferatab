@@ -16,8 +16,8 @@ chart from these figures; change both together.
 | A Playwright suite as CI runs it, 4 workers, all tests pass | M1 Max | 6.37 s | 3.18 s | 50% |
 | The same with two tests that fail and are tried again | M1 Max | 8.12 s | 4.73 s | 58% |
 | Export a chart of 2,000 elements as a picture | M1 Max | 1.27 s | 0.83 s | 65% |
-| 34 of Grafana's own Playwright tests: time | M1 Max | 42.9 s | 33.8 s | 79% |
-| The same: peak memory | M1 Max | 2,033 MB | 906 MB | 45% |
+| 34 of Grafana's own Playwright tests: time | M1 Max | 43.7 s | 34.7 s | 79% |
+| The same: peak memory | M1 Max | 1,994 MB | 900 MB | 45% |
 | The same: time | Linux | 151 s | 90 s | 60% |
 | The same: peak memory | Linux | 1,850 MB | 987 MB | 53% |
 | Superset's own 126 Playwright tests: time | Linux | 423 s | 379 s | 90% |
@@ -26,8 +26,9 @@ chart from these figures; change both together.
 
 - **The gain depends on the suite.** Playwright, the app's server and the app's own JavaScript take the same time in any
   browser, so a suite made mostly of those, like Superset's, gains less.
-- **Few rounds.** Grafana on the Mac is two rounds of ours and one of Chromium, because a language test failed once in
-  Chromium's other round. Single runs differ by up to 10%.
+- **Grafana on the Mac** is the average of two rounds each, run alternately with 0.1.0 on 28 December, all tests passing
+  (Chromium 44.0 and 43.4 s, ours 34.4 and 34.9 s); memory is one round each. Earlier rounds gave 42.9 against 33.8 s and
+  2,033 against 906 MB. Single runs differ by up to 10%.
 - **Memory** is physical footprint on macOS ([Measuring](#measuring)): compare within a row, not across machines.
 
 The first two rows come from `harness/perf/loop`; its [README](../harness/perf/loop/README.md) has the commands.
