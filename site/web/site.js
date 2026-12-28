@@ -7,7 +7,7 @@ import { pictures } from './pictures.js'
 // These scenes are small, so blood-ui draws them on a 2D canvas, and no visitor pays for five GPU devices.
 Object.defineProperty(navigator, 'gpu', { value: undefined, configurable: true })
 
-const SCENE = { changes: 0, mirror: 1, setup: 2 }
+const SCENE = { mirror: 0, setup: 1 }
 const FIELD = { scene: 0, tab: 4, split: 5, copies: 6, copied: 7 }
 const still = matchMedia('(prefers-reduced-motion: reduce)').matches
 const $ = (selector, from = document) => from.querySelector(selector)
@@ -90,29 +90,27 @@ async function scene(module, box, changed = () => {}) {
   return { set(field, value) { ui.set(field, value); later() }, ui }
 }
 
-// Shows the panel that belongs to the chosen tab, and says whether it changed.
+// Shows the panel that belongs to the chosen tab.
 const panels = (box) => {
   const list = [...document.getElementById(box.dataset.panels).children]
   let last = -1
   return (ui) => {
     const tab = ui.get(FIELD.tab)
-    if (tab === last) return false
+    if (tab === last) return
     last = tab
     list.forEach((p, i) => { p.hidden = i !== tab })
-    return true
   }
 }
 
 // Draws the way from the broken button to the line of CSS that the answer names.
-function trail(bench) {
-  const svg = bench.appendChild(document.createElementNS('http://www.w3.org/2000/svg', 'svg'))
+function trail(answer) {
+  const svg = answer.appendChild(document.createElementNS('http://www.w3.org/2000/svg', 'svg'))
   svg.classList.add('trail')
   svg.ariaHidden = 'true'
   const path = svg.appendChild(document.createElementNS('http://www.w3.org/2000/svg', 'path'))
-  let seen = false
   const draw = (moving) => {
-    const panel = $('.panel:not([hidden])', bench), o = bench.getBoundingClientRect()
-    const from = $('.found', panel).getBoundingClientRect(), mark = $('mark', panel), to = mark.getBoundingClientRect()
+    const o = answer.getBoundingClientRect()
+    const from = $('.found', answer).getBoundingClientRect(), mark = $('mark', answer), to = mark.getBoundingClientRect()
     const right = from.right - o.left, x = right + Math.min(20, o.width - right - 8), y = to.top + to.height / 2 - o.top
     // The rest of the line stands behind the name of the file.
     const rest = document.createRange()
@@ -124,9 +122,8 @@ function trail(bench) {
     const long = path.getTotalLength()
     path.animate([{ strokeDasharray: `0 ${long}` }, { strokeDasharray: `${long} ${long}` }], { duration: 900, easing: 'cubic-bezier(.6,0,.2,1)' })
   }
-  new ResizeObserver(() => draw(false)).observe(bench)
-  new IntersectionObserver(([e], me) => { if (e.isIntersecting) { me.disconnect(); seen = true; draw(true) } }, { threshold: 0.6 }).observe($('.change pre', bench))
-  return () => draw(seen)
+  new ResizeObserver(() => draw(false)).observe(answer)
+  new IntersectionObserver(([e], me) => { if (e.isIntersecting) { me.disconnect(); draw(true) } }, { threshold: 0.6 }).observe($('pre', answer))
 }
 
 async function start() {
@@ -139,11 +136,7 @@ async function start() {
 
   await pictures(module, still)
 
-  const changes = box('changes')
-  let follow = () => {}
-  const choose = panels(changes)
-  await scene(module, changes, (ui) => { if (choose(ui)) follow() })
-  follow = trail(changes.parentElement)
+  trail($('#trail'))
 
   const mirror = box('mirror'), figure = $('#mirror')
   Object.assign(mirror, { role: 'slider', tabIndex: 0, ariaLabel: 'How much of the page Chromium drew', ariaValueMin: '0', ariaValueMax: '100' })
@@ -173,7 +166,7 @@ async function start() {
     show(ui)
     if (ui.get(FIELD.copies) === copies) return
     copies = ui.get(FIELD.copies)
-    navigator.clipboard?.writeText($('#setup > :not([hidden]) code').textContent)
+    navigator.clipboard?.writeText($('#setup > :not([hidden]) pre code').textContent)
   })
 }
 start().catch((error) => {
