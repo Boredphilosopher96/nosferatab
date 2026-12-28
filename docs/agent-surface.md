@@ -317,7 +317,8 @@ An agent pays for every word it reads and waits for every call. So:
   match beats one that ignores case, which beats a part. Controls beat plain text, and an open menu or
   dialog beats what it lies over. When several are left, the answer names them with their references.
   An action takes text that is no control, or a match in part, only after 100 ms of page time, in which
-  something better can come.
+  something better can come. Playwright's `role=tab[name="Items"]` works too, and `role=searchbox` when the page
+  shows only one.
 - **What isn't in the document can be reached all the same.** A virtual table holds only the rows that
   show. `act` with `scroll` and `text` moves down until the text shows, in one call, and answers that row
   and the two around it. A canvas chart is only pixels, but scripts draw its texts through this engine, so
