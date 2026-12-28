@@ -92,8 +92,11 @@ for (const signal of ['SIGSEGV', 'SIGBUS', 'SIGILL', 'SIGTRAP', 'SIGABRT']) {
   // Its first answer shows that it is past its start.
   child.stdout.once('data', () => child.kill(signal))
   child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } } })}\n`)
+  const late = setTimeout(() => child.kill('SIGKILL'), 20_000)
   const how = await new Promise((done) => child.on('close', (code, by) => done(by ?? code)))
+  clearTimeout(late)
   assert.equal(how, signal)
+  assert.equal(said.split('crashed with signal').length, 2, `it says so once:\n${said.slice(0, 1000)}`)
   assert.match(said, /nosferatab: crashed with signal \d\d at [0-9a-f]{16} from [0-9a-f]{16} for [0-9a-f]{16}\. Please report it/)
 }
 console.log(`${times} pages crashed, and their neighbor went on`)
