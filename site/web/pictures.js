@@ -1,7 +1,7 @@
 // Runs the pictures that ../src/night.blood paints: when they are seen, 24 times a second like film, and once if motion is reduced.
 const FILM = 1000 / 24
-// The scroll flight's length in screens, as in site.css: 720svh less the one that is seen.
-const FILM_LONG = 6.2
+// The scroll flight's length in screens, as in site.css: 1110svh less the one that is seen.
+const FILM_LONG = 10.1
 const $ = (selector, from = document) => from.querySelector(selector)
 
 export async function pictures(module, still) {
@@ -22,8 +22,9 @@ export async function pictures(module, still) {
     for (const p of running) p.frame(dt)
   }
 
-  // Scrolling flies the camera: into the head, through its eyes into what is red there, and out of that again. What broke bleeds until
-  // the picture is full, and the blood runs off over the race. `at` counts screens.
+  // Scrolling moves the film. Blood drowns the wall and runs off over the reader, whose longer paper fills the picture until it is the
+  // sky over the stairs. Under these is the crypt, and in the dark of the coffin there a face opens its eyes: it hangs in the
+  // gallery. `at` counts screens.
   const film = $('.film')
   const flight = {
     on: false, at: 0, moves: false,
@@ -39,7 +40,8 @@ export async function pictures(module, still) {
       document.documentElement.classList.toggle('flight', this.on)
     },
   }
-  const DIVE = [0.04, 1.05], INTO = [1.5, 2.2], OUT = [2.2, 2.95], FLOOD = [3.3, 3.85], DRAIN = [3.85, 4.25], POUR = [5.35, 5.95]
+  const FLOOD = [0.06, 0.75], DRAIN = [0.75, 1.2], PAPER = [1.05, 2.65], INTO = [2.8, 3.35], SHOW = [3.35, 3.65], DOWN = [4.6, 5.5]
+  const DEEP = [6.4, 7.05], WAKE = [7.05, 7.3], OUT = [7.4, 8.05], ALONG = [8.1, 8.95], POUR = [9.0, 9.45]
   const part = ([from, to]) => Math.max(0, Math.min(1, (flight.at - from) / (to - from)))
   flight.fit()
   flight.read(0)
@@ -91,7 +93,7 @@ export async function pictures(module, still) {
     }).observe(box)
   }
 
-  const values = wasm.blood_alloc(512, 16) >>> 0
+  const values = wasm.blood_alloc(1024, 16) >>> 0
   const small = () => innerWidth <= 760
   const cell = () => (small() ? 2 : 3)
   function paint(scene, s, v) {
@@ -142,8 +144,6 @@ export async function pictures(module, still) {
     e.style.webkitMask = mask
     e.style.mask = mask
   }
-  const HEAD = 0.00066
-  const look = {}
   const limit = (v, by) => Math.max(-by, Math.min(by, v))
 
   // The vampire wants its head. The head follows the pointer, and can be taken and thrown: down the headline's steps, or onto the neck.
@@ -191,7 +191,7 @@ export async function pictures(module, still) {
         time += dt
         since += dt
         shown = Math.min(1, shown + dt / 1.6)
-        const t = part(DIVE), off = flight.on && t >= 1
+        const t = part(FLOOD), off = flight.on && t >= 1
         host.classList.toggle('off', off)
         if (off) return
         if (t && does) { does = 0; turn = 0 }
@@ -238,21 +238,12 @@ export async function pictures(module, still) {
         const want = does === 3 ? [foot[0] - size * 0.60, foot[1] - size * (1.22 + Math.sin(time * 9) * 0.05)] : [x, y]
         hand = hand.map((v, i) => v + (want[i] - v) * (dt && does !== 1 ? 1 - Math.exp(-dt * 16) : 1))
         const c = cell(), at = [x / c, y / c], tall = size / c, fly = Math.min(0.045, size * 0.9 / Math.hypot(vx, vy, 1)) * (t ? 0 : 1)
-        const near = t * t * (3 - 2 * t), full = look.scale, unit = tall * HEAD * (full / (tall * HEAD)) ** near
-        const to = t ? [mix(at[0], s.w / 2, near), mix(at[1], look.ey - 15 * full, near)] : at, cam = camera(at, to, t ? unit / (tall * HEAD) : 1)
-        const jaw = does === 1 ? 0.7 + 0.5 * Math.sin(time * 15) : does === 3 ? 1.1 : 1
-        const all = [
-          time, ...to, t ? 0 : turn, cam.x((foot[0] + lunge) / c), cam.y(foot[1] / c), tall * cam.z, ease(shown), cam.x(0), cam.y(0),
-          cam.x(hand[0] / c), cam.y(hand[1] / c), to[0] - vx * fly / c, to[1] - vy * fly / c, jaw, flash, does === 3 ? 0 : 0.85,
-          ...corners.flatMap(([a, b]) => [cam.x(a / c), cam.y(b / c)]),
-        ]
-        cam.words(words, t ? 1 - smooth(0.6, 0.7, t) : 1)
-        if (!t) return paint(0, s, all)
-        // Into the head, whose face becomes the next scene.
-        const b = smooth(0.5, 1, t), bar = [-90, 74, 90, 96].map((v, i) => mix(to[i % 2] + v * unit, look.bar[i], b))
-        paint(2, s, [
-          time, 0, 0, to[0], mix(61 * unit, look.off, b), to[1] + 15 * unit, unit, ...bar, mix(56 * unit, look.fang, b), 1, look.dot * b, mix(to[1] - 98 * unit, look.doty, b),
-          to[1], unit * (1 + (small() ? b * 14 : b * b * 4)), smooth(0.25, 0.8, t), ...all,
+        const jaw = does === 1 ? 0.7 + 0.5 * Math.sin(time * 15) : does === 3 ? 1.1 : 1, level = mix(s.h + 14, -0.45 * s.h, smooth(0, 1, t))
+        words.style.clipPath = t ? surface(s, level, time) : ''
+        paint(0, s, [
+          time, ...at, turn, (foot[0] + lunge) / c, foot[1] / c, tall, ease(shown), 0, 0, hand[0] / c, hand[1] / c,
+          at[0] - vx * fly / c, at[1] - vy * fly / c, jaw, flash, does === 3 ? 0 : 0.85, ...corners.flat().map((v) => v / c),
+          ...(t ? [level, 1 - smooth(0, 0.75, t)] : []),
         ])
       },
     }
@@ -292,203 +283,106 @@ export async function pictures(module, still) {
     watch(box, picture)
   }
 
-  // The page of `trace`: left, top, width, height, what it shows (0 a bar, 1 a chart, 2 a card), and the line that styles it.
-  const BLOCKS = [
-    [0.07, 0.08, 0.24, 0.07, 0, 1], [0.74, 0.07, 0.19, 0.09, 0, 5], [0.07, 0.23, 0.86, 0.30, 1, 2],
-    [0.07, 0.61, 0.26, 0.17, 2, 6], [0.37, 0.61, 0.26, 0.17, 2, 6], [0.67, 0.61, 0.26, 0.17, 2, 6],
-    [0.07, 0.86, 0.36, 0.05, 0, 9], [0.71, 0.84, 0.22, 0.09, 0, 10],
-  ]
-  // What may be on that line, for each block.
-  const CSS = ['font-size: 4rem;', 'margin-right: -14px;', 'width: 1200px;', 'float: left;', 'height: 120px;', 'float: right;', 'margin-top: 9px;', 'position: absolute;']
-  const NONE = BLOCKS.length
-  // Something breaks, one finger finds it, and the other finds its line. Every few seconds, or where the visitor pokes or drags the page.
-  // A click on the line mends it.
-  function trace(box) {
-    const s = screen(box, cell), host = box.parentElement, words = $('h2', host)
-    const line = host.appendChild(Object.assign(document.createElement('code'), { className: 'blame', ariaHidden: 'true' }))
-    const order = [1, 4, 7, 2], moved = BLOCKS.map(() => [0, 0])
-    let time = 0, turn = 0, which = order[0], since = still ? 9 : 0, page, code, body, floor, size, stacked, left, right, held = null, over = NONE
-    const spot = (i) => [BLOCKS[i][0] + moved[i][0], BLOCKS[i][1] + moved[i][1], ...BLOCKS[i].slice(2)]
-    const row = (i) => code[1] + (0.06 + 0.88 * i / 12) * (code[3] - code[1])
-    const aim = () => {
-      // Mended, so both hands are free.
-      if (which === NONE) return [[body - size * 0.36, floor - size * 1.02], [body + size * 0.36, floor - size * 1.02]]
-      const [u, v, w, h, , at] = spot(which)
-      return [
-        [page[0] + (u + w * (stacked ? 0.3 : 0.72)) * (page[2] - page[0]), page[1] + (v + h * 0.75) * (page[3] - page[1])],
-        [code[0] + (code[2] - code[0]) * (stacked ? 0.72 : 0.30), row(at + 0.55)],
-      ]
-    }
-    const crack = (i) => { which = i; since = 0 }
-    watch(box, {
-      resize() {
-        fit(s, box)
-        floor = place(words, host)[1]
-        const w = s.w, side = 72 / cell()
-        // Where there is more height than width, the code stands under the page.
-        stacked = w < floor * 1.15
-        if (stacked) {
-          const pw = Math.min(w * 0.88, floor * 0.68), left = (w - pw) / 2 - w * 0.03
-          size = floor * 0.50
-          body = left + pw * 0.86
-          page = [left, 14, left + pw, 14 + pw * 0.62]
-          code = [left, floor - 14 - pw * 0.66, left + pw * 0.90, floor - 14]
-        } else {
-          size = Math.min(floor * 0.86, w * 0.42)
-          body = w / 2
-          const pw = Math.min(w * 0.36, floor * 0.92), ph = pw * 0.70, y = (floor - ph) * 0.42
-          const gap = Math.max(side * 0.7, (w - floor * 2.45) / 2)
-          page = [gap, y, gap + pw, y + ph]
-          code = [w - gap - pw, y, w - gap, y + ph]
-        }
-        ;[left, right] = aim()
-        line.style.fontSize = `${(code[3] - code[1]) * cell() * 0.054}px`
-        line.style.height = `${(code[3] - code[1]) * cell() * 0.88 / 12}px`
+  // What stays dry of an element that covers the whole picture. The waves are those of `blood` in ../src/night.blood.
+  function surface(s, level, time) {
+    const c = cell(), points = ['0 0', '100% 0']
+    for (let x = s.w; x > -4; x -= 4) points.push(`${x * c}px ${Math.max(0, level + Math.sin(x * 0.035 + time * 2.3) * 3 + Math.sin(x * 0.012 - time * 1.3) * 7 + Math.sin(x * 0.11 + time * 4) * 1.2) * c}px`)
+    return `polygon(${points.join()})`
+  }
+  // A figure in the page, which can count up to itself.
+  function figure(b) {
+    const [, n, unit] = b.textContent.match(/^([\d.,]+)(.*)$/), digits = n.split('.')[1]?.length ?? 0, text = b.textContent, value = +n.replace(',', '')
+    return {
+      value,
+      show(done) {
+        const now = done >= 1 ? text : (value * Math.max(0, done)).toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits }) + unit
+        if (b.textContent !== now) b.textContent = now
       },
-      frame(dt) {
-        const t = flight.on ? part(OUT) : 1, full = part(FLOOD), off = flight.on && (!t || full >= 1)
-        host.classList.toggle('off', off)
-        if (off) return
-        time += dt
-        since += dt
-        // The shot begins inside the block that broke, so nothing else may break until all is in view.
-        if (t < 0.7) { which = order[turn = 0]; since = 0.32; moved[which] = [0, 0] }
-        if (held) since = Math.min(since, 0.36)
-        if (full) since = Math.max(1.9, Math.min(since, 5))
-        if (which === NONE ? since > 1.7 : since > 5.2 && !still) crack(order[++turn % order.length])
-        moved.forEach((m, i) => { if (i !== which) moved[i] = m.map((v) => v * Math.exp(-dt * 9)) })
-        const [l, r] = aim(), k = still ? 1 : 1 - Math.exp(-dt * (held ? 18 : 7))
-        // The right hand moves once the left one has found it.
-        left = left.map((a, i) => a + (l[i] - a) * (since > 0.35 || which === NONE ? k : 0))
-        right = right.map((a, i) => a + (r[i] - a) * (since > 0.9 || which === NONE ? k : 0))
-        const fall = Math.min(1, since / 0.3)
-        const slip = held ? 0.5 + Math.sin(time * 7) * 0.2 : since > 9 || still ? 1 : fall < 1 ? fall * fall : 1 - Math.exp(-(since - 0.3) * 6) * Math.abs(Math.sin((since - 0.3) * 12)) * 0.35
-        const near = 1 - smooth(0, 1, t), [u, v, w, h] = BLOCKS[order[0]], [bw, bh] = [w * (page[2] - page[0]), h * (page[3] - page[1])]
-        const lean = 0.42 - 0.26 * w, [cs, sn] = [Math.cos(lean), Math.sin(lean)]
-        const from = [page[0] + u * (page[2] - page[0]) + (bw * cs - bh * sn) / 2, page[1] + v * (page[3] - page[1]) + (bw * sn + bh * cs) / 2]
-        const large = Math.max((s.w * sn + s.h * cs) / bh, (s.w * cs + s.h * sn) / bw) * 1.05
-        const cam = camera(from, [mix(from[0], s.w / 2, near), mix(from[1], s.h / 2, near)], large ** near)
-        const down = (1 - smooth(0.6, 0.95, t)) * (s.h - floor), level = full ? mix(s.h + 14, -0.45 * s.h, smooth(0.3, 1, full)) : s.h + 99
-        words.style.transform = down ? `translateY(${down * cell()}px)` : ''
-        words.style.clipPath = full ? `inset(0 0 ${Math.max(0, s.h - level) * cell()}px 0)` : ''
-        const done = which === NONE || t < 1 ? 0 : Math.max(0, Math.min(1, (since - 1) / 0.9)), blamed = which === NONE ? -1 : BLOCKS[which][5]
-        line.style.visibility = done === 1 && level > row(blamed + 1) ? 'visible' : 'hidden'
-        if (done === 1) {
-          line.textContent = CSS[which]
-          line.style.transform = `translate(${mix(code[0], code[2], stacked ? 0.08 : 0.35) * cell()}px,${row(blamed) * cell()}px)`
-        }
-        const all = (list) => list.map((v, i) => (i % 2 ? cam.y(v) : cam.x(v)))
-        paint(1, s, [
-          time, ...all(page), ...all(code), cam.x(body), cam.y(floor + size * 0.02), size * cam.z, ...all(left), ...all(right),
-          which, slip, done, blamed, floor + down, level, smooth(0, 0.7, full),
-          which !== NONE && Math.hypot(...moved[which]) > 0.02 ? 1 : 0, smooth(0.6, 1, full), which === NONE ? Math.exp(-since * 7) : 0,
-          ...BLOCKS.flatMap((_, i) => { const b = spot(i); if (i === over && i !== which) b[0] += Math.sin(time * 45) * 0.004; if (which === NONE) b[1] -= Math.sin(Math.PI * Math.max(0, Math.min(1, (since - i * 0.06) / 0.35))) * 0.06; return b.slice(0, 5) }),
-        ])
-      },
-    })
-    if (still) return
-    const where = (e) => {
-      const o = box.getBoundingClientRect()
-      return [(e.clientX - o.left) / cell(), (e.clientY - o.top) / cell()]
     }
-    const find = ([x, y]) => {
-      const u = (x - page[0]) / (page[2] - page[0]), v = (y - page[1]) / (page[3] - page[1])
-      const hit = BLOCKS.findIndex((_, i) => { const [a, b, w, h] = spot(i); return u > a - 0.02 && u < a + w + 0.02 && v > b - 0.03 && v < b + h + (i === which ? 0.09 : 0.03) })
-      return hit < 0 ? NONE : hit
-    }
-    const mends = ([x, y]) => which !== NONE && since > 1.9 && x > code[0] && x < code[2] && Math.abs(y - row(BLOCKS[which][5] + 0.5)) < 9
-    host.addEventListener('pointerdown', (e) => {
-      const at = where(e), hit = find(at)
-      if (e.button) return
-      if (mends(at)) { which = NONE; since = 0; return }
-      if (hit === NONE) return
-      if (hit !== which) crack(hit)
-      if (e.pointerType !== 'mouse') return
-      held = { at, from: [...moved[hit]] }
-      host.setPointerCapture(e.pointerId)
-      host.style.cursor = 'grabbing'
-    })
-    host.addEventListener('pointermove', (e) => {
-      const at = where(e)
-      if (held) {
-        moved[which] = [0, 1].map((i) => held.from[i] + (at[i] - held.at[i]) / (page[i + 2] - page[i]))
-        return
-      }
-      over = e.pointerType === 'mouse' ? find(at) : NONE
-      host.style.cursor = mends(at) ? 'pointer' : over === NONE ? '' : 'grab'
-    })
-    const drop = () => { held = null; host.style.cursor = '' }
-    host.addEventListener('pointerup', drop)
-    host.addEventListener('pointercancel', drop)
-    host.addEventListener('pointerleave', () => { over = NONE })
   }
 
-  // The eyes look where the visitor does.
-  function face(box) {
-    const s = screen(box, cell), host = box.parentElement, words = $('h2', host)
-    let time = 0, x = 0, y = 0, goal = null
+  // docs/agent-surface.md, "What it costs an agent": tokens for the same four tasks, theirs and ours.
+  const TASKS = ['add a todo', 'sign in', 'find a misplaced button', 'read a table'], TOKENS = [[1298, 1019, 2257, 971], [243, 300, 721, 446]]
+  const ENDS = TOKENS.map((list) => list.map((_, i) => list.slice(0, i + 1).reduce((a, b) => a + b)))
+  // He reads both papers at the same pace. Ours ends long before.
+  function read(box) {
+    const s = screen(box, cell), host = box.parentElement, foot = $('.foot', host), names = $('.names', host), counts = [...host.querySelectorAll('.run b')].map(figure)
+    const labels = TOKENS.map((_, k) => TASKS.map((text) => names.appendChild(Object.assign(document.createElement('span'), { textContent: text, className: k ? 'red' : '' }))))
+    const words = [foot, $('.run', host), $('.how', host)]
+    let time = 0, auto = 0, floor, size, body, papers, lost = 0, tail
+    back(host, 2)
     watch(box, {
       resize() {
         fit(s, box)
-        look.bar = place(words, host)
-        const space = look.bar[1]
-        look.scale = Math.min(s.w * 0.43 / 92, space * 0.74 / 84)
-        look.off = Math.min(s.w * 0.25, look.scale * 62)
-        look.ey = space * 0.56
-        look.fang = Math.min(s.h - look.bar[3] - 8, (look.bar[2] - look.bar[0]) * (small() ? 0.42 : 0.17))
-        look.dot = look.scale * 3.4
-        look.doty = look.ey - look.scale * 56
+        floor = place(foot, host)[1] - (small() ? 8 : 10)
+        const narrow = matchMedia('(max-width: 1000px) and (orientation: portrait)').matches, figures = place($('.theirs', host), host)
+        size = Math.min(narrow ? (floor - figures[3]) * 0.96 : floor * 0.82, s.w * (small() ? 0.90 : 0.55))
+        body = s.w / 2
+        // The figures stand beside the papers, or on them where there is no room.
+        const room = s.w / 2 - (narrow ? 4 : figures[2] + 6), gap = Math.min(size * 0.36, room * 0.55), wide = Math.min(size * 0.42, room - gap)
+        papers = [body - gap - wide, body - gap, body + gap, body + gap + wide]
+        tail = floor * 0.75
+        for (const l of labels.flat()) l.style.width = `${wide * cell() - (small() ? 10 : 28)}px`
       },
       frame(dt) {
-        const t = part(INTO), off = flight.on && (part(DIVE) < 1 || t >= 1)
+        const near = part(INTO), off = flight.on && (part(FLOOD) < 1 || near >= 1), clear = flight.on ? part(DRAIN) : 1
         host.classList.toggle('off', off)
-        if (off) return
+        if (off) { for (const e of words) dissolve(e, 1); return }
         time += dt
-        const [gx, gy] = t ? [0, 0] : goal ?? [Math.sin(time * 0.9), Math.sin(time * 1.7) * 0.5]
-        const k = 1 - Math.exp(-dt * 9)
-        x += (gx - x) * k
-        y += (gy - y) * k
-        const beat = time % 4.6, open = !still && !t && beat > 4.36 ? Math.max(0.06, Math.abs(beat - 4.48) / 0.12) : 1
-        // The button that sticks out of the phone, until its red is all there is.
-        const { scale, bar } = look, mid = s.w / 2
-        const red = [mid - look.off + (x * 11 + 2 + 40 * 0.28) * scale, look.ey + (4 + y * 6 + 68 * 0.05) * scale]
-        const near = t ** 1.4, cam = camera(red, [mix(red[0], mid, near), mix(red[1], s.h / 2, near)], Math.max(s.h / (4.6 * scale), s.w / (15 * scale)) ** near)
-        cam.words(words, flight.on ? smooth(DIVE[1], DIVE[1] + 0.12, flight.at) * (1 - smooth(0.2, 0.5, t)) : 1)
+        auto = (auto + dt / 9) % 1.35
+        const p = still ? 1 : flight.on ? part(PAPER) : Math.min(1, auto), all = ENDS[0][3]
+        // Without motion all of both papers is in view.
+        const each = still ? (floor - 14) / (all * 1.02) : 0.30, at = floor - size * 0.62
+        const from = still ? 10 : mix(floor * 0.86, at - all * each - tail * 0.35, p), end = still ? 0 : tail
+        const reached = [0, 1].map((k) => (still ? 1 : (at - from) / (ENDS[k][3] * each)))
+        counts.forEach((n, k) => n.show(reached[k]))
+        host.classList.toggle('won', reached[1] >= 1)
+        // The paper has run through his fingers.
+        const gone = at > from + ENDS[1][3] * each + end * 0.12
+        lost += ((gone ? 1 : 0) - lost) * (dt ? 1 - Math.exp(-dt * 6) : 1)
+        const rub = (k) => Math.sin(time * 9 + k * 2) * (p > 0 && p < 1 && !still ? 1.2 : 0)
+        const left = [papers[1] - 5 + rub(0), at + rub(1)], right = [mix(papers[2] + 5 + rub(2), body + size * 0.33, lost), mix(at + rub(3), floor - size * 0.30, lost)]
+        const spot = [(papers[0] + papers[1]) / 2, at + tail * 0.1], cam = camera(spot, [mix(spot[0], s.w / 2, near), mix(spot[1], s.h / 2, near)], (s.w / (papers[1] - papers[0]) * 1.5) ** near)
+        const head = [body, floor - size * 0.985 + Math.sin(time * 1.6) * size * 0.008]
+        for (const e of words) dissolve(e, smooth(0.6, 1, clear) * (1 - smooth(0, 0.25, near)))
+        labels.forEach((list, k) => list.forEach((l, i) => {
+          const y = from + (i ? ENDS[k][i - 1] : 0) * each, room = TOKENS[k][i] * each * cell()
+          l.style.transform = `translate(${(papers[k * 2] + (small() ? 2.5 : 5)) * cell()}px,${(y + 3) * cell()}px)`
+          l.style.visibility = near || clear < 1 || y + 3 + l.offsetHeight / cell() > floor || room < l.offsetHeight + 8 || y < -20 ? 'hidden' : ''
+        }))
         paint(2, s, [
-          time, x, y, cam.x(mid), look.off * cam.z, cam.y(look.ey), scale * cam.z, cam.x(bar[0]), cam.y(bar[1]), cam.x(bar[2]), cam.y(bar[3]),
-          look.fang * cam.z, open, look.dot * cam.z, cam.y(look.doty),
+          time, cam.x(body), cam.y(floor), size * cam.z, cam.x(left[0]), cam.y(left[1]), cam.x(right[0]), cam.y(right[1]), ...papers.map(cam.x), cam.y(from), each * cam.z, end * cam.z, cam.z,
+          cam.x(head[0]), cam.y(head[1]), -0.10 - 0.05 * Math.sin(time * 1.2) + (lost > 0.5 ? 0 : 0.10 * Math.sin(time * 0.8)), ...ENDS.flat(),
+          clear < 1 ? mix(-0.45 * s.h, s.h + 14, clear * clear) : s.h + 99, clear,
         ])
       },
     })
-    if (still) return
-    addEventListener('pointermove', (e) => {
-      if (e.pointerType !== 'mouse') return
-      const o = box.getBoundingClientRect()
-      goal = [(e.clientX - o.left) / o.width * 2 - 1, Math.max(-1, Math.min(1, (e.clientY - o.top) / o.height * 2.4 - 1))]
-    })
-    document.addEventListener('pointerleave', () => { goal = null })
   }
 
-  // Four measured runs of docs/performance.md. The first goes at its real pace; the others are shown as long.
-  const LONG = 6.37
-  const race = { turn: () => {}, choose: () => {} }
-  function stairs(box) {
-    const s = screen(box, cell), host = box.parentElement, foot = $('.foot', host), title = $('h2', mirror)
-    const runs = [...host.querySelectorAll('.run')].map((e) => {
-      const read = (side) => [...e.querySelectorAll(`.${side} b`)].map((b) => {
-        const [, n, unit] = b.textContent.match(/^([\d.,]+)(.*)$/), digits = n.split('.')[1]?.length ?? 0
-        return { b, text: b.textContent, value: +n.replace(',', ''), show: (v) => v.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits }) + unit }
-      })
-      return { e, theirs: read('theirs'), ours: read('ours') }
-    })
-    const words = [foot, $('.how', host), ...runs.map((r) => r.e)]
-    let time = 0, which = 0, run = still ? LONG : -0.4, picked = false, steps
-    const show = (i) => {
-      which = i
-      runs.forEach((r, k) => r.e.classList.toggle('on', k === i))
-      if (!still) run = -0.4
+  // The measured cases of one scene, one shown at a time: by itself, until the visitor picks one.
+  function cases(host, start) {
+    const runs = [...host.querySelectorAll('.run')].map((e) => ({ e, theirs: figure($('.theirs b', e)), ours: figure($('.ours b', e)) }))
+    const c = {
+      runs, which: 0, picked: false, turn: () => {},
+      show(i) { c.which = i; runs.forEach((r, k) => r.e.classList.toggle('on', k === i)); start() },
+      choose(i) { c.picked = true; c.show(i) },
+      next() {
+        const i = c.picked ? c.which : (c.which + 1) % runs.length
+        if (!c.picked) c.turn(i)
+        c.show(i)
+      },
     }
-    race.choose = (i) => { picked = true; show(i); if (still) this_.frame(0) }
+    return c
+  }
+
+  // Measured runs of docs/performance.md. The first goes at its real pace; the others are shown as long.
+  const LONG = 6.37
+  let race, weight
+  function stairs(box) {
+    const s = screen(box, cell), host = box.parentElement, foot = $('.foot', host)
+    let time = 0, run = still ? LONG : -0.4, steps
+    race = cases(host, () => { if (still) { if (steps) this_.frame(0) } else run = -0.4 })
+    const words = [foot, $('.how', host), ...race.runs.map((r) => r.e)]
     const this_ = {
       resize() {
         fit(s, box)
@@ -499,41 +393,127 @@ export async function pictures(module, still) {
       },
       frame(dt) {
         time += dt
-        const off = flight.on && part(FLOOD) < 1, clear = flight.on ? part(DRAIN) : 1, pour = part(POUR)
+        const shows = flight.on ? part(SHOW) : 1, down = flight.on ? part(DOWN) : 0, off = flight.on && (part(INTO) < 1 || down >= 1)
         host.classList.toggle('off', off)
-        poured()
+        slide(host, -down)
         // Unseen, but the keyboard has to find them.
         if (off) { run = -0.4; for (const e of words) dissolve(e, 1); return }
-        const front = pour ? mix(-0.3 * s.h, s.h * 1.02, smooth(0, 1, pour)) : -s.h
-        title.style.visibility = flight.on && title.getBoundingClientRect().bottom > front * cell() ? 'hidden' : ''
-        for (const e of words) dissolve(e, smooth(0.7, 1, clear) * (1 - smooth(0, 0.3, pour)))
-        if (clear > 0.5) run += dt
-        // Whoever scrolls on sees how it ended.
-        if (pour) run = Math.max(run, LONG + 0.9)
-        if (run > LONG + 3.8 && !pour) {
-          if (!picked) race.turn((which + 1) % runs.length)
-          show(picked ? which : (which + 1) % runs.length)
-        }
-        const { e, theirs, ours } = runs[which], at = Math.max(0, run) / LONG, share = ours[0].value / theirs[0].value
+        for (const e of words) dissolve(e, smooth(0.3, 1, shows))
+        if (shows > 0.5) run += dt
+        if (run > LONG + 3.8) race.next()
+        const { e, theirs, ours } = race.runs[race.which], at = Math.max(0, run) / LONG, share = ours.value / theirs.value
         const done = [Math.min(1, at), Math.min(1, at / share)]
-        ;[theirs, ours].forEach((list, k) => list.forEach((n) => {
-          const text = done[k] === 1 ? n.text : n.show(n.value * done[k])
-          if (n.b.textContent !== text) n.b.textContent = text
-        }))
+        theirs.show(done[0])
+        ours.show(done[1])
         e.classList.toggle('won', done[1] === 1)
-        // As much to carry as the run has taken so far.
-        const load = (list, k, none) => (list[1] ? Math.sqrt(list[1].value / 2033) * 1.25 * (0.45 + 0.55 * done[k]) : none)
         const night = at < share ? 0 : still ? 1 : Math.min(1, (at - share) * LONG / 0.12)
         host.classList.toggle('night', night > 0.5)
         paint(3, s, [
-          time, ...steps, ...done, load(theirs, 0, 1), load(ours, 1, 0), night, still ? 0 : Math.max(0, run - LONG), place(foot, host)[1] - 5,
-          clear < 1 ? mix(-0.45 * s.h, s.h + 14, clear * clear) : s.h + 99, front, split(), clear,
+          time, ...steps, ...done, 1, 0, night, still ? 0 : Math.max(0, run - LONG), place(foot, host)[1] - 5, shows,
         ])
       },
     }
-    show(0)
-    back(host, 4.8)
+    race.show(0)
+    back(host, 4)
     watch(box, this_)
+  }
+  // A scene that has scrolled `by` screens away.
+  function slide(host, by) { host.style.transform = by ? `translateY(${by * innerHeight}px)` : '' }
+
+  // Memory is weight. Chromium's coffin slams down on one end of the plank, and ours flies.
+  function weigh(box) {
+    const s = screen(box, cell), host = box.parentElement, foot = $('.foot', host), words = [foot, $('.how', host)]
+    const SLAM = 0.62, LAND = 1.25, OVER = 6.2
+    let time = 0, t = still ? 4 : 0, floor, half, tall, high, tilt
+    weight = cases(host, () => { if (still) { if (floor) this_.frame(0) } else t = 0 })
+    words.push(...weight.runs.map((r) => r.e))
+    const this_ = {
+      resize() {
+        fit(s, box)
+        floor = place(foot, host)[1] - (small() ? 6 : 8)
+        tall = Math.min(s.w * (small() ? 0.19 : 0.17), floor * 0.36)
+        half = Math.min(s.w * (small() ? 0.46 : 0.36), tall * 2.4)
+        high = half * (small() ? 0.24 : 0.20)
+        tilt = Math.asin(high / half)
+      },
+      frame(dt) {
+        const down = flight.on ? part(DOWN) : 1, deep = part(DEEP), off = flight.on && (!down || deep >= 1)
+        host.classList.toggle('off', off)
+        slide(host, 1 - down)
+        if (off) { if (!still) t = 0; for (const e of words) dissolve(e, 1); return }
+        time += dt
+        if (down > 0.75) t += still ? 0 : dt
+        if (deep) t = Math.max(t, LAND + 1)
+        if (t > OVER && !deep) weight.next()
+        for (const e of words) dissolve(e, 1 - smooth(0, 0.25, deep))
+        const { e, theirs, ours } = weight.runs[weight.which]
+        e.classList.toggle('heavy', t >= SLAM)
+        e.classList.toggle('won', t >= SLAM + LAND)
+        const since = t - SLAM, leave = smooth(OVER - 0.5, OVER, t)
+        // Plus is the right end down.
+        const turn = since < 0 ? tilt : mix(-tilt + 2 * tilt * Math.exp(-since * 15) * Math.abs(Math.cos(since * 9)), tilt, still ? 0 : leave)
+        const sits = (at, size) => [s.w / 2 + Math.cos(turn) * at + Math.sin(turn) * size / 2, floor - high + Math.sin(turn) * at - Math.cos(turn) * size / 2]
+        const less = tall * Math.sqrt(ours.value / theirs.value), big = sits(-half + tall * (small() ? 1.2 : 1.15), tall * 1.03), own = sits(half - less * 1.3, less * 1.05)
+        // It falls, and at the end it is pulled up again.
+        big[1] -= since < 0 ? since * since * 900 * (s.h / 300) : leave * leave * s.h
+        const fly = Math.max(0, Math.min(1, since / LAND)), hop = Math.max(0, Math.min(1, (since - LAND) / 0.35))
+        const up = 4 * fly * (1 - fly) * (since > 0 ? 1 : 0)
+        own[1] -= up * Math.min(floor * 0.52, own[1] - less) + 4 * hop * (1 - hop) * floor * 0.035
+        const size = Math.max(less * 0.0023, 0.085) * 360
+        const shake = still || since < 0 || since > 0.35 ? 0 : (0.35 - since) * 26
+        box.style.transform = shake ? `translate(${Math.sin(time * 90) * shake}px,${Math.cos(time * 77) * shake}px)` : ''
+        const spot = [big[0] - tall * 0.21 * Math.cos(turn), big[1] - tall * 0.21 * Math.sin(turn)], cam = camera(spot, [mix(spot[0], s.w / 2, deep), mix(spot[1], s.h / 2, deep)], (Math.max(s.w / (tall * 0.14), s.h / (tall * 0.6)) * 1.2) ** (deep ** 1.3))
+        const z = cam.z
+        paint(1, s, [
+          time, cam.y(floor), cam.x(s.w / 2), half * z, turn, high * z, cam.x(big[0]), cam.y(big[1]), tall * z, turn,
+          cam.x(own[0]), cam.y(own[1]), less * z, turn + (fly < 1 && since > 0 ? fly * Math.PI * 2 : 0), size * mix(0.62, 1.15, up) * z, since > 0 && !still && !deep ? since : -1, z,
+        ])
+      },
+    }
+    weight.show(0)
+    // Again, for whoever wants to see it fall.
+    host.addEventListener('pointerdown', (e) => { if (!e.button && !e.target.closest('.foot, a') && !still && e.pointerType === 'mouse') t = 0.2 })
+    back(host, 6)
+    watch(box, this_)
+  }
+
+  // Living pictures. The one under the pointer hurries.
+  const ART = ['cause', 'views', 'test', 'api', 'spot', 'login', 'slow', 'video', 'deploy', 'password']
+  function gallery(box) {
+    const s = screen(box, cell), host = box.parentElement, tiles = [...host.querySelectorAll('li')], title = $('h2', host), list = $('ul', host), next = $('h2', mirror)
+    const clocks = tiles.map((_, i) => (still ? 2.3 : i * 0.7)), haste = tiles.map(() => 1)
+    let over = -1, at
+    watch(box, {
+      resize() {
+        fit(s, box)
+        at = tiles.map((e) => { const [x0, y0, x1, y1] = place(e, host); return [x0, y0, x1, y1, place($('h3', e), host)[1]] })
+      },
+      frame(dt) {
+        const wake = flight.on ? part(WAKE) : 1, out = flight.on ? part(OUT) : 1, pour = part(POUR), off = flight.on && part(DEEP) < 1
+        host.classList.toggle('off', off)
+        poured()
+        if (off) { dissolve(title, 1); dissolve(list, 1); return }
+        // On a phone the wall is higher than the picture.
+        const more = flight.on ? Math.max(0, host.offsetHeight - innerHeight) * smooth(0, 1, part(ALONG)) : 0
+        host.style.transform = more ? `translateY(${-more}px)` : ''
+        const view = innerHeight / cell(), front = pour ? mix(-0.3 * view, view * 1.02, smooth(0, 1, pour)) + more / cell() : -s.h
+        next.style.visibility = flight.on && next.getBoundingClientRect().bottom > front * cell() - more ? 'hidden' : ''
+        clocks.forEach((_, i) => {
+          haste[i] += ((i === over ? 2.6 : 1) - haste[i]) * (1 - Math.exp(-dt * 8))
+          clocks[i] += dt * haste[i]
+        })
+        // Out of the dark of the picture that is a face from near.
+        const near = 1 - smooth(0, 1, out), f = at[Math.max(0, tiles.findIndex((e) => e.dataset.art === 'views'))], from = [(f[0] + f[2]) / 2, (f[1] + f[4]) / 2]
+        const cam = camera(from, [mix(from[0], s.w / 2, near), mix(from[1], view / 2, near)], (Math.max(s.w / (f[2] - f[0]), view / (f[4] - f[1])) * 1.02) ** near)
+        for (const e of [title, list]) dissolve(e, smooth(0.85, 1, out) * (1 - smooth(0.1, 0.4, pour)))
+        paint(5, s, [front, split(), smooth(0, 1, wake), ...at.flatMap((v, i) => [...v.map((n, k) => (k % 2 || k === 4 ? cam.y(n) : cam.x(n))), clocks[i], ART.indexOf(tiles[i].dataset.art)])])
+      },
+    })
+    if (still) return
+    tiles.forEach((e, i) => {
+      e.addEventListener('pointerenter', () => { over = i })
+      e.addEventListener('pointerleave', () => { over = -1 })
+    })
   }
 
   // The lid slides away as the coffin comes up. Whoever takes the commands puts the lights out for a while.
@@ -571,8 +551,7 @@ export async function pictures(module, still) {
     })
   }
 
-  // The face comes first, because the way into the head ends in it.
-  const paints = { face, wall, trace, race: stairs, coffin }
+  const paints = { wall, read, race: stairs, weigh, gallery, coffin }
   for (const [name, start] of Object.entries(paints)) start($(`[data-picture=${name}]`))
-  return { race, night }
+  return { race, weight, night }
 }

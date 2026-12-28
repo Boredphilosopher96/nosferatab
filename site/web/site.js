@@ -7,7 +7,7 @@ import { pictures } from './pictures.js'
 // These scenes are small, so blood-ui draws them on a 2D canvas, and no visitor pays for five GPU devices.
 Object.defineProperty(navigator, 'gpu', { value: undefined, configurable: true })
 
-const SCENE = { mirror: 0, code: 1, runs: 2 }
+const SCENE = { mirror: 0, code: 1, runs: 2, pairs: 3 }
 const FIELD = { scene: 0, tab: 4, split: 5, copies: 6, copied: 7 }
 const still = matchMedia('(prefers-reduced-motion: reduce)').matches
 const $ = (selector, from = document) => from.querySelector(selector)
@@ -98,13 +98,15 @@ async function start() {
   document.documentElement.classList.add('ready')
   const box = (name) => $(`[data-scene=${name}]`)
 
-  const { race, night } = await pictures(module, still)
-  let run = 0
-  const runs = await scene(module, box('runs'), (ui) => {
-    const i = ui.get(FIELD.tab)
-    if (i !== run) race.choose(run = i)
-  })
-  race.turn = (i) => runs.set(FIELD.tab, run = i)
+  const { race, weight, night } = await pictures(module, still)
+  for (const [name, cases] of [['runs', race], ['pairs', weight]]) {
+    let shown = 0
+    const tabs = await scene(module, box(name), (ui) => {
+      const i = ui.get(FIELD.tab)
+      if (i !== shown) cases.choose(shown = i)
+    })
+    cases.turn = (i) => tabs.set(FIELD.tab, shown = i)
+  }
 
   const mirror = box('mirror'), figure = $('#mirror')
   Object.assign(mirror, { role: 'slider', tabIndex: 0, ariaLabel: 'How much of the page Chromium drew', ariaValueMin: '0', ariaValueMax: '100' })
@@ -178,7 +180,7 @@ async function start() {
     if (still) setTimeout(() => code.set(FIELD.copied, 0), 3000)
   })
   // Safari lets a page write to the clipboard in a click, but not surely in what blood-ui listens to.
-  box('code').addEventListener('click', () => navigator.clipboard?.writeText($('.coffin code').textContent).catch(console.error))
+  box('code').addEventListener('click', () => navigator.clipboard?.writeText($('.coffin pre').textContent).catch(console.error))
   night.over = () => code.set(FIELD.copied, 0)
 }
 start().catch((error) => {
