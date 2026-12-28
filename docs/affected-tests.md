@@ -110,7 +110,7 @@ These could make a skip wrong. That is why this only watches for now:
 
 What we tried: a React app with 27 tests on Linux, broken in 51 places, one after the other, with a build and a full run each time.
 33 of the 51 made tests fail, and none of those tests would have been skipped. 58% of the tests would have run on average, 10 of 27 at
-the median. 11 more changes of other kinds, such as a style, the server or a missing build, gave no wrong skip either. Taking the
+the median. Ten more changes of other kinds, such as a style, the server or a missing build, gave no wrong skip either. Taking the
 notes made the suite about 8% longer.
 
 Before anything is skipped for real, the alarms have to stay silent on your own app for a while. Even then the full suite belongs
