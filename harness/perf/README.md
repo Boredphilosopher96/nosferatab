@@ -119,6 +119,10 @@ node harness/perf/load-cost.mjs out/nosferatab --limit 32
 - **Each case is the median of 3 runs.** One over its limit runs 4 more times before failing.
 - **Why 6% for some?** V8 collects and compiles when it sees fit, and `serve` can't pass V8 flags; about every third run
   adds 6% to hovering, so React cases count their lowest run. In `evaluate`, two threads wake each other more or less often.
+- **A slow machine isn't a slow program.** Five hovers take 5 to 15 s under valgrind, and the program does two things by the
+  clock: V8 looks through the whole heap 8 s after it last did (787 million instructions instead of 447), and after 2 s
+  of rest what only the next picture would use goes. So each hover and each turn of the wheel is counted by itself, right
+  after an uncounted picture, and again, up to three times, if V8 collected meanwhile.
 - **The React page needs npm packages.** If they can't install, a line starting `SKIPPED` says so; the rest still counts.
 - **It counts work, not waiting.** Locks, slow disks and cache misses don't show; only the times above do.
 - **On very slow machines** the React page can fail to load, since the browser stops a script after 15 s. The check says so.
