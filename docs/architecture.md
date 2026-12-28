@@ -384,7 +384,7 @@ corrupting memory.
 
 ### What depends on the machine?
 
-We ship for macOS on arm64 and Linux on x86-64. The costly part of a port is the unwritten assumption, so everything that
+The costly part of a port is the unwritten assumption, so everything that
 depends on one machine sits behind a small interface with a portable version and a test that both agree:
 
 | What depends on the machine | The interface | On macOS | On Linux | What must be equal |

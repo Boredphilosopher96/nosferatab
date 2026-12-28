@@ -37,11 +37,12 @@ request and saying why.
 9. **Don't tie the design to one machine.** Anything that depends on one chip or system (assembly, Metal, VideoToolbox, the
    sandbox, the Keychain, system fonts or folders) sits behind a small interface in one place in `native/`, with a portable
    version beside it and a test that both agree. Choose at build time, so nobody pays for the others. Don't assume page size,
-   cache line size or unused address bits. [The list](docs/architecture.md#what-depends-on-the-machine). We ship
-   for macOS on arm64 and Linux on x86-64.
+   cache line size or unused address bits. [The list](docs/architecture.md#what-depends-on-the-machine).
 10. **A cache is the last resort.** It often hides a slow design. First remove the work, then lay out the data better, then
     SIMD or assembly. A cache stays only with a measurement of what it saves, a size limit, and a staleness rule.
     `docs/performance.md` lists each one with all three.
+11. **Name supported systems in one place:** the line under [Install](README.md#install) in the README. The sandbox's state on
+    each is in [SECURITY.md](SECURITY.md) only. Docs, help and messages link there, so a new system changes one line.
 
 ## Before you open a pull request
 

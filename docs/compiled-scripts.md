@@ -42,7 +42,7 @@ links (`native/guard`). Under 64 MB, at most 512 entries.
 
 Little-endian. The seal covers a label, the nosferatab version, `NT_V8_BUILD`, the first 16 bytes and all entries. The key
 protects from other users, damage and other builds, not from this user's programs. Anything wrong: the script compiles as
-usual. On Linux there is no sandbox, so a page that took over a browser could forge the file for the next one.
+usual. Without a [sandbox](../SECURITY.md), a page that took over a browser could forge the file for the next one.
 
 **Secrets in scripts.** A token in a large inline script ends up in the bytecode, readable by this user's programs. So
 browsers with a profile or vault secrets never write notes; they do use what others compiled.

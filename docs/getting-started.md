@@ -1,15 +1,8 @@
 # Getting started
 
-## Where it runs
-
-| | Needs | Sandbox |
-|---|---|---|
-| macOS | Apple silicon, macOS 15 or later | Yes |
-| Linux | x86-64 from about 2013 on (AVX2), glibc 2.31 or later: Ubuntu 20.04, Debian 11, Red Hat 9, Amazon Linux 2023 | Not yet: open only pages that you trust, such as your own app |
-
-Not yet: Linux on ARM, Alpine, Intel Macs, Windows.
-
 ## Install
+
+Which machines it runs on: [README](../README.md#install).
 
 ```sh
 brew install boredphilosopher96/tap/nosferatab
@@ -26,10 +19,10 @@ nosferatab --version
 
 ### Without Homebrew
 
-For Linux, such as CI and containers. It is one file and needs no libraries:
+In CI and containers. It is one file and needs no libraries:
 
 ```sh
-curl -fsSL https://github.com/Boredphilosopher96/nosferatab/releases/latest/download/nosferatab-linux-x64.tar.gz |
+curl -fsSL https://github.com/Boredphilosopher96/nosferatab/releases/latest/download/nosferatab-linux-$(uname -m).tar.gz |
   sudo tar xz -C /usr/local/bin --strip-components=1 --wildcards '*/nosferatab'
 nosferatab doctor
 ```
@@ -43,7 +36,7 @@ apt-get install -y fonts-liberation fonts-noto-color-emoji ca-certificates
 ### Or build it yourself
 
 ```sh
-# Needs Clang (on a Mac: xcode-select --install, on Linux also lld) and Rust's cargo: https://rustup.rs
+# Needs Clang with its linker and Rust's cargo: https://rustup.rs
 git clone https://github.com/Boredphilosopher96/nosferatab
 nosferatab/tools/install.sh
 ```
@@ -87,10 +80,8 @@ If the client can't find `nosferatab`, give the full path from `command -v nosfe
 Let Playwright start it. In `playwright.config.js`:
 
 ```js
-use: { launchOptions: { executablePath: '/opt/homebrew/bin/nosferatab' } }
+use: { launchOptions: { executablePath: '/path/to/nosferatab' } }  // nosferatab doctor prints this line
 ```
-
-That is Homebrew's place on a Mac. Elsewhere take what `command -v nosferatab` prints, such as `/usr/local/bin/nosferatab`.
 
 Or start `nosferatab serve --port 9222` yourself and connect:
 
@@ -174,7 +165,7 @@ It lists the elements that differ and why, and saves both pictures in `compared`
 
 **Empty page?** Look at `logs` and `requests`.
 
-**Can't read a file?** On macOS the sandbox opens only the working folder and temporary folders; `--files DIR` opens one
+**Can't read a file?** The sandbox opens only the working folder and temporary folders; `--files DIR` opens one
 more.
 
 ## Signing on macOS

@@ -2,9 +2,9 @@
 
 ## 0.1.1
 
-- **Linux:** one file for x86-64 that needs no libraries, with Homebrew or [one `curl` line](https://github.com/Boredphilosopher96/nosferatab/blob/main/docs/getting-started.md#without-homebrew)
-  for CI and containers. [Where it runs](https://github.com/Boredphilosopher96/nosferatab/blob/main/docs/getting-started.md#where-it-runs).
-  **There is no sandbox on Linux yet**, so open only pages that you trust, such as your own app.
+- **Linux:** one file that needs no libraries, with Homebrew or [one `curl` line](https://github.com/Boredphilosopher96/nosferatab/blob/main/docs/getting-started.md#without-homebrew)
+  for CI and containers. [Where it runs](https://github.com/Boredphilosopher96/nosferatab/blob/main/README.md#install).
+  There is [no sandbox](https://github.com/Boredphilosopher96/nosferatab/blob/main/SECURITY.md) there yet.
 - **Popup sign-ins** no longer hang an agent when the login window closes itself.
 - **Dialogs**: `accept` in `act` says yes to a `confirm()` or answers a `prompt()`. Every answer names the dialogs that opened.
 - **Downloads** are saved to a temporary folder, and the answer has the path.
@@ -28,7 +28,6 @@
 ## 0.1.0
 
 The first release: a headless browser for agents that build and test web apps. It draws pages as Chromium 161 does.
-This version runs only on macOS.
 
 ```sh
 brew install boredphilosopher96/tap/nosferatab
