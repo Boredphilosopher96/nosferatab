@@ -9,11 +9,11 @@ mac_names="native/, .github/actions/native/, workspace.blood and tools/install-b
 needs_mac() { ! git diff --quiet "origin/main...$1" -- "${mac_paths[@]}"; }
 # These decide what gets merged, so a pull request that changes them doesn't go through the queue.
 changes_queue() { ! git diff --quiet "origin/main...$1" -- .github tools/merge.sh ':!.github/ISSUE_TEMPLATE' ':!.github/*.md'; }
-# tests_for RANGE: which of CI's two halves a change can affect: "code" (the compiler and the tests), "program" (the
+# tests_for RANGE, or two commits or trees: which of CI's two halves a change can affect: "code" (the compiler and the tests), "program" (the
 # program and all that is tried with it), both, or nothing. A file that no line here knows needs both.
 tests_for() {
   local files rest
-  files=$(git diff --no-renames --name-only "$1") && [ -n "$files" ] || { echo "code program"; return; }
+  files=$(git diff --no-renames --name-only "$@") && [ -n "$files" ] || { echo "code program"; return; }
   # Docs, skills, the website, which has a workflow of its own, CI itself, except how it builds the libraries, and tools
   # that no Linux test starts. Texts in third_party are built into the program.
   rest=$(grep -vE '^docs/|\.md$|^site/|^skills/|^\.claude-plugin/|^\.github/|^tools/([^/]*-oracle/|homebrew/|merge\.sh$|release\.sh$|sign-mac\.sh$|mac-)' <<< "$files" || true
@@ -23,6 +23,12 @@ tests_for() {
   if grep -qvE '^(harness|examples|tools)/' <<< "$rest" ||
     grep -qE '\.blood$|^harness/(fixtures/assets|agent/pages)/|^tools/install-blood\.sh$' <<< "$rest"; then echo code; fi
   if grep -qvE '^tests/' <<< "$rest"; then echo program; fi
+}
+# same_to_tests A B: whether what passed on one commit or tree also passes on the other, because they differ only in
+# files that no test covers. The steps of the tests themselves must be the same. A commit that is missing isn't the same.
+same_to_tests() {
+  git diff --quiet "$1" "$2" 2> /dev/null ||
+    { git diff --quiet "$1" "$2" -- .github/actions .github/queue 2> /dev/null && [ -z "$(tests_for "$1" "$2")" ]; }
 }
 # Whether any commit that is new to main holds installed npm packages, also one that a later commit takes
 # back. Main's history was rewritten on 2026-12-26 to lose some, and an old commit would bring them back.

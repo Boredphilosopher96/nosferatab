@@ -30,13 +30,16 @@ A macOS job that failed blocks the merge in every case, until macOS passes on a 
 
 `.github/workflows/queue.yml` takes up to 8 pull requests in the order they joined, tests them together with `main`, and
 merges them one by one. If a test fails, it finds the first pull request that breaks it, merges those before it, drops
-that one and continues. So `main` holds exactly what was tested. Don't merge around it, and don't set its `queue` label
-by hand.
+that one and continues. Don't merge around it, and don't set its `queue` label by hand.
+
+A test result counts for every combination that differs only in files no test covers, by `same_to_tests` in
+`.github/queue/rules.sh`. So a docs merge doesn't restart a round, and a pull request that passed isn't tested again
+unless `main` has gained something else since.
 
 - **`--first`** holds the queue for one pull request, so nothing lands before it, even while its tests run. For a large
   one others keep getting ahead of, when the coordinator says so. Other `tools/merge.sh` runs wait and say for whom.
-- **`--direct`** merges without the queue. Only for a broken queue or a broken `main`, when the coordinator says so: each
-  direct merge restarts the queue's round.
+- **`--direct`** merges without the queue. Only for a broken queue or a broken `main`, when the coordinator says so: a
+  direct merge of anything tests cover restarts the queue's round.
 
 ## Trains
 
