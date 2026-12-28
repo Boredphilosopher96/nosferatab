@@ -632,8 +632,8 @@ list dependencies.
 | 7 | `nt.page` | `engine/page/page.blood` | One page: what is stale, frames, input, readiness, and the pictures of the documents in its `iframe` elements |
 | 7 | `nt.edit` | `engine/edit/work.blood` | Changes of text that can be edited: typing, deleting, pasting and the commands of `execCommand`, ported from Blink's `core/editing/commands`. It names `nt.page` and knows no JavaScript; `nt.script` fires the events around it |
 | 8 | `nt.script` | `engine/script/js.blood` | Bindings, event loop, web APIs. The document in an `iframe` is a `Host` of its own with its own page and realm, on the runtime of the page around it (`subframes.blood`). The outermost page runs the turns of all of them and hands input down (`frame_input.blood`). Windows of one origin share their objects, and another origin gets a stand-in (`windows.blood`). They all live in one process, so this keeps to Chromium's rules but is no process boundary |
-| 9 | `nt.inspect` | `engine/inspect/inspect.blood` | Answers for agents |
-| 10 | `nt.driver` | `agent/driver/browser.blood` | Holds the open pages of one context and runs commands on them |
+| 9 | `nt.inspect` | `engine/inspect/inspect.blood` | Answers for agents, and source maps |
+| 10 | `nt.driver` | `agent/driver/browser.blood` | Holds the open pages of one context and runs commands on them. For the React component of an element it joins what the page's script tells (`nt.script.components_of`) with source maps, which it fetches itself ([why](agent-surface.md#which-file-should-it-edit)) |
 | 11 | `nosferatab` | `app/run.blood` | Front door, lanes, command line |
 | 12 | `nosferatab.program` | `program/main.blood` | The executable: real layers, and what V8 and the lanes call through C |
 | 12 | `nosferatab.tests` | `tests/host_tests.blood` | Tests of the whole browser with stand-ins |

@@ -125,11 +125,11 @@ turns it off. Under Playwright and `serve` a script runs for as long as it wants
 | `act` | Clicks, hovers, drags, fills, key presses, scrolls and waits, several in one call. Waits until each target can be used, as Playwright does, and then until the page has reacted. Answers what changed |
 | `snapshot` | The accessibility tree as an indented outline with references such as `e12`, of the page or one element, or only what `find` finds in it, for a heading with its section |
 | `screenshot` | A PNG of the viewport, page or one element, with the list of gaps if there are any |
-| `style` | Computed values, and for each the winning rule with file and line, and the rules it beat |
-| `layout` | Box model, position, the rules that moved it, what clips it, what covers it, and why it has this size |
+| `style` | Computed values, and for each the winning rule with file and line, and the rules it beat. On a React page also the component |
+| `layout` | Box model, position, the rules that moved it, what clips it, what covers it, and why it has this size. On a React page also [the component](#which-file-should-it-edit), its file, and why it last rendered again |
 | `diff` | Compares with a baseline: changed regions, the elements in them, and the style values that changed |
 | `logs`, `requests` | Console, exceptions with stacks, network with timing. Filtered, and only what is new. Lines of a web worker carry its URL |
-| `perf` | The one or two causes that cost the most, each with its script line and what to do, in 25 to 100 tokens. With `profile`, functions that took time and memory count too, the first five by time are listed, all times are since the profile began, and it says what the largest content was and what jumped, how far and why. Asking again tells the same profile. `detail` gives everything: time by stage, all forced layouts, long tasks, heap, garbage collection, profile (up to about 550 tokens) |
+| `perf` | The one or two causes that cost the most, each with its script line and what to do, in 25 to 100 tokens. With `profile`, functions that took time and memory count too, the first five by time are listed, all times are since the profile began, and it says what the largest content was and what jumped, how far and why. Asking again tells the same profile. `detail` gives everything: time by stage, all forced layouts, long tasks, heap, garbage collection, profile (up to about 550 tokens). On a React page a profile also counts what rendered again |
 | `video` | An MP4 file, plus one picture of up to nine key moments with their times, because an agent can read that and not a video. With `baseline`, tells when and where the recording first differs from an earlier one, with that part of both as one small picture |
 | `evaluate` | Runs JavaScript in the page, awaits it, and answers JSON. `frame` names an `iframe`, or anything in it, to run there |
 | `run` | Several of these in one call, in order, up to the first failure |
@@ -229,6 +229,66 @@ element's name, box, text and computed styles. It sits in a private chunk (`ntRD
 baseline stays one file that every viewer opens. `diff` pairs the elements of both pages, keeps what the
 author changed, and leaves out what only followed from it, such as inherited values. A baseline without
 a record, such as one from another browser, still gives the regions and the element around each.
+
+### Which file should it edit?
+
+An agent sees that `td.price` is too wide. In a React app nobody wrote that `td`: a component did, in one of a
+thousand files, and in a production build that component is called `r`. Searching for the class name finds
+five files, and each one costs a read. The browser is the only place where the element and the code that made it
+meet, so `layout` and `style` say it:
+
+```text
+span#s5 e56 inline
+box 39,213.88 31.11x17
+component Cell (src/Table.tsx:4) in Row in Table in App
+written at src/Table.tsx:15
+last rendered again because of Row's useState #1: false -> true, with the same props
+```
+
+The file is that of the first component outwards that isn't a library's, because nobody edits `node_modules`. `written at`
+is the line of the JSX tag, which only development builds of React know. A profile answers the other question, why a page
+renders so much:
+
+```text
+React rendered 605 components again in 2 updates, 203 with the same props and state:
+  Cell src/Table.tsx:4 400 times, because of its context Theme
+  Row src/Table.tsx:9 200 times, because of App's useState #2. memo can't skip it, because onPick and style are new each time
+```
+
+**Where does it come from?** React has no public way to ask, so there were three options:
+
+| Option | Gain | Cost |
+|---|---|---|
+| A plugin for the app's build | Exact, whatever React does | Each project has to add it, and a deployed page has none |
+| React DevTools' backend | Kept up to date by React | About 600 KB of script in each page, for a user interface that nobody looks at |
+| Read React's tree ourselves (chosen) | 200 lines, nothing to install, works on deployed pages | The tree is internal and can change |
+
+```mermaid
+flowchart LR
+  el[Element] -->|"__reactFiber$..."| f[React's tree: names, props, state, twin of before]
+  f -->|function| v8[V8: script, line, column]
+  v8 -->|source map| src["src/Table.tsx:4, Cell"]
+  hook[Hook of React DevTools] -->|each update, only in a profile| n[Counts and causes]
+```
+
+- **The twin gives the cause.** React keeps two versions of each component, the one on the screen and the one before.
+  Where their props are the same and the state isn't, the state is the cause. Otherwise it is looked for further out.
+- **The source map gives the file.** V8 knows where the function is in the script that runs, and its map leads to
+  the file that a person wrote, and to the name that a build took away. The browser fetches the map itself: the page and `requests` don't see
+  it, it gets no cookies of another site, and after 2 s the answer comes without it.
+- **What if React changes?** Every read allows for a missing or different value, and then the answer leaves out that
+  line. Checked with React 16.14, 17.0, 18.3 and 19.3, in development and production builds.
+- **What does it cost?** `layout` takes 1 to 11 ms with it. The hook answers React at each update and does
+  nothing until a profile runs; updates of 600 components took the same time with and without it. While a profile runs, the
+  counting is left out of the times that `perf` tells.
+
+Know these limits. A cause is that of the last render, and an update of something else can hide it. `useState #2` counts the
+states of the hooks that a component calls too, and a production build only knows `state #3`. A profile counts the page, not the
+frames in it. The hook is there only for agents (`mcp` and `run`), where a page can see it, as it can see React DevTools. Under
+Playwright and `serve` there is none.
+
+`engine/script/components.blood` reads the tree, `engine/inspect/source_map.blood` the maps, and
+`agent/driver/components.blood` puts the answer together.
 
 ## Asking Chromium
 
