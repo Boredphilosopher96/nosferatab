@@ -1,7 +1,7 @@
 // Runs the pictures that ../src/night.blood paints: when they are seen, 24 times a second like film, and once if motion is reduced.
 const FILM = 1000 / 24
-// The scroll flight's length in screens, as in site.css: 1110svh less the one that is seen.
-const FILM_LONG = 10.1
+// The scroll flight's length in screens, as in site.css: 860svh less the one that is seen.
+const FILM_LONG = 7.6
 const $ = (selector, from = document) => from.querySelector(selector)
 
 export async function pictures(module, still) {
@@ -23,8 +23,7 @@ export async function pictures(module, still) {
   }
 
   // Scrolling moves the film. Blood drowns the wall and runs off over the reader, whose longer paper fills the picture until it is the
-  // sky over the stairs. Under these is the crypt, and in the dark of the coffin there a face opens its eyes: it hangs in the
-  // gallery. `at` counts screens.
+  // sky over the stairs. Under these is the crypt, where the grounds of the comparison run down. `at` counts screens.
   const film = $('.film')
   const flight = {
     on: false, at: 0, moves: false,
@@ -41,8 +40,8 @@ export async function pictures(module, still) {
     },
   }
   const FLOOD = [0.06, 0.75], DRAIN = [0.75, 1.2], PAPER = [1.05, 2.65], INTO = [2.8, 3.35], SHOW = [3.35, 3.65], DOWN = [4.6, 5.5]
-  const DEEP = [6.4, 7.05], WAKE = [7.05, 7.3], OUT = [7.4, 8.05], ALONG = [8.1, 8.95], POUR = [9.0, 9.45]
-  const part = ([from, to]) => Math.max(0, Math.min(1, (flight.at - from) / (to - from)))
+  const POUR = [6.5, 6.95]
+  const part = ([from, to], at = flight.at) => Math.max(0, Math.min(1, (at - from) / (to - from)))
   flight.fit()
   flight.read(0)
   // The comparison's own ground takes over where the race's last picture ends.
@@ -55,7 +54,11 @@ export async function pictures(module, still) {
   // The keyboard may reach a button that the camera isn't at.
   function back(host, at) {
     host.addEventListener('focusin', () => {
-      if (flight.on && Math.abs(flight.at - at) > 0.4) scrollTo({ top: film.offsetTop + at / FILM_LONG * (film.offsetHeight - innerHeight), behavior: 'instant' })
+      const go = () => { if (flight.on && Math.abs(flight.at - at) > 0.4) scrollTo({ top: film.offsetTop + at / FILM_LONG * (film.offsetHeight - innerHeight), behavior: 'instant' }) }
+      // Once now, and once after the browser has gone to where the button seemed to be.
+      host.style.transform = ''
+      go()
+      requestAnimationFrame(() => requestAnimationFrame(go))
     })
   }
 
@@ -422,7 +425,7 @@ export async function pictures(module, still) {
 
   // Memory is weight. Chromium's coffin slams down on one end of the plank, and ours flies.
   function weigh(box) {
-    const s = screen(box, cell), host = box.parentElement, foot = $('.foot', host), words = [foot, $('.how', host)]
+    const s = screen(box, cell), host = box.parentElement, foot = $('.foot', host), words = [foot, $('.how', host)], next = $('h2', mirror)
     const SLAM = 0.62, LAND = 1.25, OVER = 6.2
     let time = 0, t = still ? 4 : 0, floor, half, tall, high, tilt
     weight = cases(host, () => { if (still) { if (floor) this_.frame(0) } else t = 0 })
@@ -437,15 +440,18 @@ export async function pictures(module, still) {
         tilt = Math.asin(high / half)
       },
       frame(dt) {
-        const down = flight.on ? part(DOWN) : 1, deep = part(DEEP), off = flight.on && (!down || deep >= 1)
+        const down = flight.on ? part(DOWN) : 1, pour = part(POUR), off = flight.on && !down
         host.classList.toggle('off', off)
         slide(host, 1 - down)
+        poured()
         if (off) { if (!still) t = 0; for (const e of words) dissolve(e, 1); return }
         time += dt
         if (down > 0.75) t += still ? 0 : dt
-        if (deep) t = Math.max(t, LAND + 1)
-        if (t > OVER && !deep) weight.next()
-        for (const e of words) dissolve(e, 1 - smooth(0, 0.25, deep))
+        if (pour) t = Math.max(t, LAND + 1)
+        const front = pour ? mix(-0.3 * s.h, s.h * 1.02, smooth(0, 1, pour)) : -s.h
+        next.style.visibility = flight.on && next.getBoundingClientRect().bottom > front * cell() ? 'hidden' : ''
+        if (t > OVER && !pour) weight.next()
+        for (const e of words) dissolve(e, 1 - smooth(0, 0.4, pour))
         const { e, theirs, ours } = weight.runs[weight.which]
         e.classList.toggle('heavy', t >= SLAM)
         e.classList.toggle('won', t >= SLAM + LAND)
@@ -462,11 +468,9 @@ export async function pictures(module, still) {
         const size = Math.max(less * 0.0023, 0.085) * 360
         const shake = still || since < 0 || since > 0.35 ? 0 : (0.35 - since) * 26
         box.style.transform = shake ? `translate(${Math.sin(time * 90) * shake}px,${Math.cos(time * 77) * shake}px)` : ''
-        const spot = [big[0] - tall * 0.21 * Math.cos(turn), big[1] - tall * 0.21 * Math.sin(turn)], cam = camera(spot, [mix(spot[0], s.w / 2, deep), mix(spot[1], s.h / 2, deep)], (Math.max(s.w / (tall * 0.14), s.h / (tall * 0.6)) * 1.2) ** (deep ** 1.3))
-        const z = cam.z
         paint(1, s, [
-          time, cam.y(floor), cam.x(s.w / 2), half * z, turn, high * z, cam.x(big[0]), cam.y(big[1]), tall * z, turn,
-          cam.x(own[0]), cam.y(own[1]), less * z, turn + (fly < 1 && since > 0 ? fly * Math.PI * 2 : 0), size * mix(0.62, 1.15, up) * z, since > 0 && !still && !deep ? since : -1, z,
+          time, floor, s.w / 2, half, turn, high, ...big, tall, turn, ...own, less, turn + (fly < 1 && since > 0 ? fly * Math.PI * 2 : 0), size * mix(0.62, 1.15, up),
+          since > 0 && !still ? since : -1, front, split(),
         ])
       },
     }
@@ -477,36 +481,32 @@ export async function pictures(module, still) {
     watch(box, this_)
   }
 
-  // Living pictures. The one under the pointer hurries.
-  const ART = ['cause', 'views', 'test', 'api', 'spot', 'login', 'slow', 'video', 'deploy', 'password']
+  // Six living pictures. The one under the pointer hurries. A face opens its eyes in the dark, and hangs among them.
+  const ART = ['cause', 'views', 'changed', 'login', 'test', 'slow'], WAKE = [-0.3, 0.05], OUT = [0.2, 0.85], ALONG = [0.9, 1.5]
   function gallery(box) {
-    const s = screen(box, cell), host = box.parentElement, tiles = [...host.querySelectorAll('li')], title = $('h2', host), list = $('ul', host), next = $('h2', mirror)
-    const clocks = tiles.map((_, i) => (still ? 2.3 : i * 0.7)), haste = tiles.map(() => 1)
+    const s = screen(box, cell), host = box.parentElement, show = host.parentElement, tiles = [...host.querySelectorAll('li')], list = $('ul', host)
+    const clocks = tiles.map((_, i) => (still ? 2.3 : i * 0.7)), haste = tiles.map(() => 1), face = tiles.findIndex((e) => e.dataset.art === 'views')
     let over = -1, at
     watch(box, {
       resize() {
         fit(s, box)
-        at = tiles.map((e) => { const [x0, y0, x1, y1] = place(e, host); return [x0, y0, x1, y1, place($('h3', e), host)[1]] })
+        at = tiles.map((e) => { const [x0, y0, x1, y1] = place(e, host); return [x0, y0, x1, y1, place($('h2', e), host)[1]] })
+        // What the wall has moved up at its end is not left empty.
+        show.style.marginBottom = `${flight.on ? Math.min(0, innerHeight - host.offsetHeight) : 0}px`
       },
       frame(dt) {
-        const wake = flight.on ? part(WAKE) : 1, out = flight.on ? part(OUT) : 1, pour = part(POUR), off = flight.on && part(DEEP) < 1
-        host.classList.toggle('off', off)
-        poured()
-        if (off) { dissolve(title, 1); dissolve(list, 1); return }
-        // On a phone the wall is higher than the picture.
-        const more = flight.on ? Math.max(0, host.offsetHeight - innerHeight) * smooth(0, 1, part(ALONG)) : 0
+        const seen = flight.on ? -show.getBoundingClientRect().top / innerHeight : 9
+        // On a phone the wall may be higher than the picture.
+        const more = flight.on ? Math.max(0, host.offsetHeight - innerHeight) * smooth(0, 1, part(ALONG, seen)) : 0
         host.style.transform = more ? `translateY(${-more}px)` : ''
-        const view = innerHeight / cell(), front = pour ? mix(-0.3 * view, view * 1.02, smooth(0, 1, pour)) + more / cell() : -s.h
-        next.style.visibility = flight.on && next.getBoundingClientRect().bottom > front * cell() - more ? 'hidden' : ''
         clocks.forEach((_, i) => {
           haste[i] += ((i === over ? 2.6 : 1) - haste[i]) * (1 - Math.exp(-dt * 8))
           clocks[i] += dt * haste[i]
         })
-        // Out of the dark of the picture that is a face from near.
-        const near = 1 - smooth(0, 1, out), f = at[Math.max(0, tiles.findIndex((e) => e.dataset.art === 'views'))], from = [(f[0] + f[2]) / 2, (f[1] + f[4]) / 2]
+        const out = smooth(0, 1, part(OUT, seen)), near = 1 - out, view = Math.min(s.h, innerHeight / cell()), f = at[face], from = [(f[0] + f[2]) / 2, (f[1] + f[4]) / 2]
         const cam = camera(from, [mix(from[0], s.w / 2, near), mix(from[1], view / 2, near)], (Math.max(s.w / (f[2] - f[0]), view / (f[4] - f[1])) * 1.02) ** near)
-        for (const e of [title, list]) dissolve(e, smooth(0.85, 1, out) * (1 - smooth(0.1, 0.4, pour)))
-        paint(5, s, [front, split(), smooth(0, 1, wake), ...at.flatMap((v, i) => [...v.map((n, k) => (k % 2 || k === 4 ? cam.y(n) : cam.x(n))), clocks[i], ART.indexOf(tiles[i].dataset.art)])])
+        dissolve(list, smooth(0.8, 1, out))
+        paint(5, s, [-0.12 * s.h * out, split(), smooth(0, 1, part(WAKE, seen)), ...at.flatMap((v, i) => [...v.map((n, k) => (k % 2 || k === 4 ? cam.y(n) : cam.x(n))), clocks[i], ART.indexOf(tiles[i].dataset.art)])])
       },
     })
     if (still) return
@@ -546,7 +546,7 @@ export async function pictures(module, still) {
         const out = dark >= 0 && !(dark < 0.34 ? dark % 0.17 < 0.09 : dark > 5.3 && dark % 0.13 < 0.06)
         document.documentElement.classList.toggle('dark', out)
         words.style.clipPath = free >= 100 ? '' : stands ? `inset(0 0 ${100 - free}% 0)` : `inset(0 ${100 - free}% 0 0)`
-        paint(4, s, [time, ...at, stands, x, rim - size * mix(0.055 * ease(up) - 0.16 * (1 - ease(up)) + Math.sin(time * 1.3) * 0.006, 0.34, rise), size, rim, t, split(), out ? dark : -1, ...(goal ?? [s.w / 2, s.h / 2]), rise])
+        paint(4, s, [time, ...at, stands, x, rim - size * mix(0.055 * ease(up) - 0.16 * (1 - ease(up)) + Math.sin(time * 1.3) * 0.006, 0.34, rise), size, rim, t, matchMedia('(max-width: 1000px) and (orientation: portrait)').matches ? 2 : 4, out ? dark : -1, ...(goal ?? [s.w / 2, s.h / 2]), rise])
       },
     })
   }
