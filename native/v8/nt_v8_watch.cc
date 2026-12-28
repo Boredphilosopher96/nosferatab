@@ -57,10 +57,8 @@ void ask_here(v8::Isolate *iso, void *data) {
   if (!world) return;
   nt_v8_call call{rt, rt->user, world->group->page, world->id, NT_V8_ASK, {}};
   Frame *outer = std::exchange(rt->frame, nullptr);
-  Loan loan = std::exchange(rt->loan, {});
   int32_t said = rt->host(&call, nullptr, 0, nullptr, 0);
   rt->frame = outer;
-  rt->loan = loan;
   uint32_t ms = w.ran_ms.load(std::memory_order_relaxed), limit = w.limit_ms.load(std::memory_order_relaxed);
   if (said == 2) stop(rt, ms, "script was stopped because its page was closed");
   if (said != 3 || !limit || ms < limit) return;

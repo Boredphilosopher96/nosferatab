@@ -13,6 +13,12 @@ For whoever merges, people and agents. The rules for the code itself are in [AGE
   - A failure in the train's run comes back to the thread whose change caused it. If the fix takes
     longer than a few minutes, the train leaves without that change.
   - A small fix that touches nothing others work on can still go alone, as below.
+- **GitHub protects `main`**, for everyone, the maintainer too: it changes only through a pull request whose
+  `linux-x64` is green, by a merge commit or a squash, and can't be force-pushed or deleted. No approval is needed, because
+  there is one maintainer.
+- **Wait only for tests that your files can affect.** Docs, skills, the website, CI itself and tools that no test starts wait for
+  none: `linux-x64` is green within a minute, and `tools/merge.sh` merges without the queue. If the queue is testing a
+  round at that moment, it starts again. A change to the engine, the driver or the program waits for Linux.
 - **Merge only with `tools/merge.sh`**, run on your branch with everything committed. It waits for your
   checks, puts the pull request in the merge queue and waits for the outcome, usually a few minutes,
   so run it in the background. You don't need to merge `main` into your branch first, unless they
@@ -29,10 +35,9 @@ For whoever merges, people and agents. The rules for the code itself are in [AGE
   does. The design thread reads them and merges them.
 - **`tools/merge.sh --direct`** merges without the queue. It is only for a broken queue or a broken
   `main`, when the coordinator says so: every direct merge makes the queue start its round again.
-- **What must be green to merge:** Linux on GitHub, always. For a change to `native/`, `.github/`,
-  `workspace.blood` or `tools/install-blood.sh` macOS too: either GitHub's runner, or a full pass on the maintainer's Mac on
-  the very commit that is merged.
-  Trains take the Mac. The queue's own files (`.github/queue/`, `queue.yml`) run only on Linux and need no macOS.
+- **What must be green to merge:** Linux on GitHub, always. For a change to `native/`, `.github/actions/native/`,
+  `workspace.blood` or `tools/install-blood.sh` macOS too: either GitHub's runner, or a full
+  pass on the maintainer's Mac on the very commit that is merged. Trains take the Mac.
   A macOS job that failed stops the merge in every case, until macOS passes on a newer commit.
 - **A full pass on the Mac** is `native/deps/build.sh`, check, lint, all tests, `tools/build.sh`, signing,
   `tools/large-test.sh`, the crash, lanes, workers, compiled and deployments tests, `tools/check-sandbox.py` with the
@@ -44,21 +49,26 @@ For whoever merges, people and agents. The rules for the code itself are in [AGE
 - **Never push to a branch that is not your own.** `main` changes only through pull requests.
 - **When `main` is broken,** the queue drops everyone and says so. The thread whose merge broke it posts
   the only fix, at once. Everyone else waits, and does not send a fix of their own.
-- Linux always runs, as two parallel jobs: `linux code` checks, lints and tests, and `linux program` builds
-  the program and tries it. `linux-x64` is green when both are, and it is the one that merging looks at.
-  macOS arm64 runs for changes to `.github/`, for any pull request labeled `macos`,
-  and on `main`. Merge trains (branches named `train-N`) run all macOS checks on a Mac of our own instead,
-  unless they have the label. GitHub's runners are scarce, so a change to
-  `native/` that wants to merge without a train needs that label first, and
-  everything else is confirmed on macOS after the merge. A newer push cancels the older run of the
-  same pull request, and so does merging or closing it. The macOS tests run as three parallel jobs, whose
-  folders `.github/actions/test/part.sh` lists, beside a fourth that builds and tries the program.
-- On `main`, Linux runs after every batch. macOS runs one job at a time, always finishes it, and tests
-  the newest `main` at the moment it starts, which its summary names. So one macOS run can cover
-  several merges.
-- **Add the `macos` label** to an engine change that uses arm64 assembly or SIMD paths specific to
-  arm64, or whose result depends on floating-point details. The merge doesn't wait for that run, so
-  wait for it yourself before you start the tool.
+- **What runs where.** A job runs only when its result can change. `tests_for` in `.github/queue/rules.sh` decides which
+  half of the Linux tests a change needs, and a file it doesn't know needs both.
+
+  | | Pull request | Queue | `main` |
+  |---|---|---|---|
+  | `linux code`: check, lint, all tests | when a package can change | the same, but not again for files that passed | only when these files have not passed |
+  | `linux program`: Playwright, sign-ins, examples, every fixture | when the program or `harness/`, `examples/`, `tools/` can change | the same | the same |
+  | A part of the web platform tests | with `linux program` | no | with `linux program` |
+  | Crashes, an agent's session, instruction counts | no | no | yes |
+  | macOS | label `macos`, or a change to how the libraries are built there | no | by hand |
+  | `conformance`: the harness itself | changed fixtures, or all when the runner changed | no | no |
+
+  `linux-x64` reports for both halves, and merging looks only at that. Once a day, `main` runs both halves in full if it
+  changed, which also renews the cache that pull requests start from.
+- **macOS runs on `main` only by hand** (`.github/workflows/macos.yml`), before a release for example. GitHub often had no
+  Mac free, cancelled the jobs, and so marked good commits as failed. Nothing else confirms a change on macOS that merged
+  without a train.
+- **Add the `macos` label** to a change to `native/` that merges without a train, and to an engine change that uses arm64
+  assembly or SIMD paths specific to arm64, or whose result depends on floating-point details. For the last two the merge
+  doesn't wait for that run, so wait for it yourself before you start the tool.
 - **The label `measure`** runs our figures on GitHub's macOS (`.github/workflows/measure.yml`): fixtures,
   speed, memory and two Playwright sessions, with Chromium and Lightpanda in the same job. It takes a
   scarce machine for about an hour, so only a merge train gets it, once.

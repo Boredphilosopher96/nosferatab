@@ -8,7 +8,9 @@ jq -rn --argjson a "${PLAN_DROPS:-[]}" --argjson b "${LAND_DROPS:-[]}" '($a + $b
 done
 # Merges by a workflow don't start other workflows, so start CI for the new main here.
 landed=$(jq length <<< "${LANDED:-[]}")
-if [ "$landed" -gt 0 ]; then gh api "$api/actions/workflows/ci.yml/dispatches" -f ref=main --silent; fi
+# It learns from which commit on everything was tested here, so that it tests nothing twice. land.sh has checked that
+# main holds exactly the tested files.
+if [ "$landed" -gt 0 ]; then gh api "$api/actions/workflows/ci.yml/dispatches" -f ref=main -f "inputs[tested]=$BASE" --silent; fi
 # Go on when someone is still in line. After a round without any effect, stop instead of looping: whoever
 # joined meanwhile has started a run already, and tools/merge.sh starts one when nothing happens.
 dropped=$(jq -n --argjson b "${LAND_DROPS:-[]}" '$b | length')

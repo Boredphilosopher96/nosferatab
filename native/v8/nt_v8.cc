@@ -859,6 +859,26 @@ void stop_broken(World *w) {
   Local<v8::Script> stop;
   if (v8::Script::Compile(cx, literal(rt->iso, "for (;;);")).ToLocal(&stop)) (void)stop->Run(cx);
 }
+// Takes what the host lent during a call that is over, unless it was called again since. With `before`, from a call that
+// makes and changes no list, a loop over one goes on with what it has.
+inline void take_loan(nt_v8_rt *rt, const Loan &lent, const Loan *before) {
+  rt->loan = lent.call == rt->host.call() ? lent : Loan{};
+  if (!before || !before->owner || before->owner != rt->loan.owner) return;
+  rt->loan.active = before->active;
+  if (!before->list || rt->loan.list) return;
+  rt->loan.list = before->list;
+  rt->loan.step = before->step;
+  rt->loan.list_at = before->list_at;
+  rt->loan.list_count = before->list_count;
+}
+// For one that also leaves the number of custom properties alone.
+inline void take_styled(nt_v8_rt *rt, const Loan &lent, const Loan &before) {
+  take_loan(rt, lent, &before);
+  if (!before.owner || before.owner != rt->loan.owner) return;
+  rt->loan.styled = before.styled;
+  rt->loan.styled_kind = before.styled_kind;
+  rt->loan.styled_length = before.styled_length;
+}
 bool call_host(World *w, const Method *m, uint32_t op, Local<Value> self, v8::ReturnValue<Value> *rv, Local<v8::Object> fresh, uint32_t iface, const nt_v8_arg *args, size_t argc, const Text &text) {
   nt_v8_rt *rt = w->rt;
   if (rt->waiting.count) nt_send_waiting(rt);
@@ -878,25 +898,17 @@ bool call_host(World *w, const Method *m, uint32_t op, Local<Value> self, v8::Re
       if (const Identity *who = own_owner(rt->iso, o)) { call.self.kind = NT_V8_NODE; call.self.at = who->id; call.self.len = who->extra; call.self.pad = style_kind(o); }
   }
   rt->asked = nullptr;
-  // Reading a node neither changes nor makes a list, so a loop over one goes on with what it has.
+  // Reading a node neither changes nor makes a list.
   Loan before;
   if (sure && m->kind == NT_V8_GETTER && op < NT_V8_CHILD_NODES) before = rt->loan;
-  rt->loan = {};
   rt->frame = &f;
   if (!rt->host(&call, args, argc, text.data(), text.size())) stop_broken(w);
-  rt->loan = f.loan;
-  if (before.owner && before.owner == f.loan.owner) rt->loan.active = before.active;
+  take_loan(rt, f.loan, &before);
   if (op == NT_V8_ACTIVE_ELEMENT && sure && f.answered && call.self.kind == NT_V8_NODE && call.self.at == kDocument) {
     Local<Value> v = rv->Get();
     uint32_t of;
     if (v->IsNull()) rt->loan.active = 0;
     else if (v->IsObject() && near(v.As<v8::Object>(), &of)) rt->loan.active = of & ((1u << kIdBits) - 1);
-  }
-  if (before.list && before.owner == f.loan.owner && !f.loan.list) {
-    rt->loan.list = before.list;
-    rt->loan.step = before.step;
-    rt->loan.list_at = before.list_at;
-    rt->loan.list_count = before.list_count;
   }
   rt->frame = f.outer;
   rt->asked = asked;
@@ -1065,8 +1077,8 @@ bool called_later(const Method &m, const v8::FunctionCallbackInfo<Value> &info) 
 
 constexpr uint16_t kConnected = 1;  // of nt.dom
 inline const nt_v8_tree_node *lent_node(const Loan &t, Local<v8::Object> self);
-// Sets a property of an inline style the short way, see NT_V8_STYLE_PUT. The tree that the host lent stays
-// lent, since a style changes nothing in it. Answers false when the operation itself has to run.
+// Sets a property of an inline style the short way, see NT_V8_STYLE_PUT. The host lends the tree again, whose tables can
+// have moved for the attribute. Answers false when the operation itself has to run.
 bool style_set(nt_v8_rt *rt, uint32_t op, Local<v8::Object> self, Local<v8::String> name, Local<Value> v) {
   if (!is_own(self, kOwnStyle)) return false;
   const Identity *who = own_owner(rt->iso, self);
@@ -1111,14 +1123,18 @@ bool style_set(nt_v8_rt *rt, uint32_t op, Local<v8::Object> self, Local<v8::Stri
   nt_v8_call call{rt, rt->user, w->group->page, w->id, op, {NT_V8_NODE, who->id, who->extra, 0, 0, 0}};
   // On the page a new custom property makes computed styles longer.
   if (const nt_v8_tree_node *n = lent_node(rt->loan, self->GetInternalField(kHeld).As<Value>().As<v8::Object>()); !n || n->flags & kConnected) rt->loan.styled = 0;
+  Loan before = rt->loan;
+  World *outer = std::exchange(rt->short_world, w);
   int32_t done = rt->host(&call, a, 2, text, a[0].at + a[0].len);
+  rt->short_world = outer;
+  take_styled(rt, Loan(rt->loan), before);
   if (!done) { stop_broken(w); return true; }
   known.means[is_set] = uint32_t(done) >> 2;
   return (done & 3) == NT_V8_STYLE_DONE;
 }
 
 // Reads a property of an inline or a computed style the short way, see NT_V8_STYLE_READ. The host only does that
-// while nothing has to be brought up to date for it, so the tree stays lent here too.
+// while nothing has to be brought up to date for it.
 bool style_read(nt_v8_rt *rt, uint32_t op, Local<v8::Object> self, Local<v8::String> name, v8::ReturnValue<Value> rv) {
   if (!is_own(self, kOwnComputed) && !is_own(self, kOwnStyle)) return false;
   const Identity *who = own_owner(rt->iso, self);
@@ -1146,8 +1162,10 @@ bool style_read(nt_v8_rt *rt, uint32_t op, Local<v8::Object> self, Local<v8::Str
   f.outer = rt->frame;
   nt_v8_call call{rt, rt->user, w->group->page, w->id, op, {NT_V8_NODE, who->id, who->extra, style_kind(self) | (rt->shares ? NT_V8_FRAMED : 0), 0, 0}};
   rt->frame = &f;
+  Loan before = rt->loan;
   int32_t done = rt->host(&call, &a, 1, text, a.len);
   rt->frame = f.outer;
+  take_styled(rt, f.loan, before);
   if (!done) { stop_broken(w); return true; }
   known.means[is_css] = uint32_t(done) >> 2;
   return (done & 3) == NT_V8_STYLE_DONE;
@@ -1437,7 +1455,6 @@ bool quick_answer(const Method &m, const v8::FunctionCallbackInfo<Value> &info) 
   q.notes = false;
   rt->short_world = w;
   rt->changed = 0;
-  rt->loan = {};
   bool whole = rt->host(&call, q.records.get(), records, reinterpret_cast<const uint8_t *>(text.at), text.size);
   rt->short_world = nullptr;
   if (!whole) { stop_broken(w); return true; }
@@ -1767,8 +1784,10 @@ void size_got(const v8::FunctionCallbackInfo<Value> &info) {
   nt_v8_call call{rt, rt->user, w->group->page, w->id, rt->methods[info.Data().As<v8::Uint32>()->Value()].op | NT_V8_SHORT,
                   {NT_V8_NODE, who->id, who->extra, rt->shares ? NT_V8_FRAMED : 0, 0, 0}};
   rt->frame = &f;
+  Loan before = rt->loan;
   int32_t done = rt->host(&call, nullptr, 0, reinterpret_cast<const uint8_t *>(""), 0);
   rt->frame = f.outer;
+  take_styled(rt, f.loan, before);
   if (!done) return stop_broken(w);
   if (done != NT_V8_STYLE_DONE) member_called(info);
 }
@@ -3813,7 +3832,6 @@ void nt_send_waiting(nt_v8_rt *rt) {
   nt_v8_call call{rt, rt->user, q.world->group->page, q.world->id, NT_V8_WAITING, {}};
   Frame *outer = rt->frame;
   rt->frame = nullptr;  // nobody waits for an answer
-  rt->loan = {};
   if (!rt->host(&call, q.records.get(), n, reinterpret_cast<const uint8_t *>(q.text.get()), text_len)) {
     rt->broken = int64_t(q.world->group->id);
     rt->iso->TerminateExecution();  // scripts notice at their next loop or call
@@ -5758,8 +5776,14 @@ void nt_v8_ret_object(nt_v8_rt *rt, nt_v8_object object) {
   v8::HandleScope hs(rt->iso);
   answer_object(rt, wrap(f->world, object));
 }
-static void lend(Loan &t, World *w, const nt_v8_tree_node *nodes, size_t count, const nt_v8_element *elements,
+int32_t Host::operator()(const nt_v8_call *call, const nt_v8_arg *args, size_t argc, const uint8_t *text, size_t text_len) {
+  calls++;
+  call->rt->loan = {};
+  return f(call, args, argc, text, text_len);
+}
+static void lend(nt_v8_rt *rt, Loan &t, World *w, const nt_v8_tree_node *nodes, size_t count, const nt_v8_element *elements,
                  const nt_v8_attr *attrs, const uint8_t *values, uint32_t rules) {
+  t.call = rt->host.call();
   t.nodes = nodes;
   t.count = count;
   t.elements = elements;
@@ -5771,7 +5795,8 @@ static void lend(Loan &t, World *w, const nt_v8_tree_node *nodes, size_t count, 
 }
 void nt_v8_lend_tree(nt_v8_rt *rt, const nt_v8_tree_node *nodes, size_t count, const nt_v8_element *elements, size_t,
                      const nt_v8_attr *attrs, size_t, const uint8_t *values, size_t, uint32_t rules) {
-  if (rt->frame) lend(rt->frame->loan, rt->frame->world, nodes, count, elements, attrs, values, rules);
+  if (rt->short_world) lend(rt, rt->loan, rt->short_world, nodes, count, elements, attrs, values, rules);
+  else if (rt->frame) lend(rt, rt->frame->loan, rt->frame->world, nodes, count, elements, attrs, values, rules);
 }
 static void lend_list(nt_v8_rt *rt, const uint32_t *ids, size_t count, uint32_t step) {
   Frame *f = rt->frame;
@@ -5829,7 +5854,7 @@ void nt_v8_ret_changed(nt_v8_rt *rt, uint32_t answer, nt_v8_node node, uint32_t 
   rt->changed = answer;
   rt->made = node;
   rt->made_iface = iface;
-  lend(rt->loan, rt->short_world, nodes, count, elements, attrs, values, rules);
+  lend(rt, rt->loan, rt->short_world, nodes, count, elements, attrs, values, rules);
 }
 void nt_v8_ret_missing(nt_v8_rt *rt) { if (rt->frame) rt->frame->answered = false; }
 void nt_v8_throw_type(nt_v8_rt *rt, const uint8_t *message, size_t len) {

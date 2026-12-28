@@ -673,6 +673,20 @@ check("without the profile nobody is signed in", d.value("document.title") == "A
 d.go(notes.url + "/")
 check("and nothing is stored", d.value(STORED) == nothing, d.value(STORED))
 end(fresh, d)
+# Someone else's login is for this browser only. The person's own stays in the profile.
+a = Agent("--profile", "acme")
+a.tool("open", url=notes.url + "/")
+a.tool("session", url=notes.url, headers={"Cookie": "lent=yes"}, storage={"mine": "lent"})
+a.tool("open", url=notes.url + "/")
+said = a.tool("evaluate", source="localStorage.mine + ' ' + document.cookie")
+check("an agent takes over a login beside a profile", "lent" in said and "lent=yes" in said, said)
+time.sleep(1.5)
+check("and that browser ends well", a.end())
+own_again, d = start("--profile", "acme")
+d.go(notes.url + "/")
+got = d.value("localStorage.mine + ' ' + document.cookie") or ""
+check("the profile keeps the person's own login", got.startswith("1 ") and "lent" not in got, got)
+end(own_again, d)
 check("none of this needed a password", sum(x.startswith("POST") for x in idp.seen) == posts)
 if sys.platform != "darwin" or "--ask" in sys.argv:
     code, said = in_terminal(["vault", "add", "careful", "--origin", idp.url, "--user", USER, "--ask", "always"], [PASSWORD, CODE_KEY])

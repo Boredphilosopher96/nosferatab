@@ -2,13 +2,28 @@
 # What a pull request needs before it may be merged. tools/merge.sh and the merge queue both read this.
 # Expects $api (repos/OWNER/NAME) and a clone with an up-to-date origin/main.
 
-# A change to these needs a pass on macOS. The queue itself runs only on Linux.
-mac_paths=(native .github workspace.blood tools/install-blood.sh ':!.github/queue' ':!.github/workflows/queue.yml')
-mac_names="native/, .github/ (without the queue), workspace.blood and tools/install-blood.sh"
+# A change to these needs a pass on macOS.
+mac_paths=(native .github/actions/native workspace.blood tools/install-blood.sh)
+mac_names="native/, .github/actions/native/, workspace.blood and tools/install-blood.sh"
 
 needs_mac() { ! git diff --quiet "origin/main...$1" -- "${mac_paths[@]}"; }
 # These decide what gets merged, so a pull request that changes them doesn't go through the queue.
-changes_queue() { ! git diff --quiet "origin/main...$1" -- .github tools/merge.sh; }
+changes_queue() { ! git diff --quiet "origin/main...$1" -- .github tools/merge.sh ':!.github/ISSUE_TEMPLATE' ':!.github/*.md'; }
+# tests_for RANGE: which of CI's two halves a change can affect: "code" (the compiler and the tests), "program" (the
+# program and all that is tried with it), both, or nothing. A file that no line here knows needs both.
+tests_for() {
+  local files rest
+  files=$(git diff --no-renames --name-only "$1") && [ -n "$files" ] || { echo "code program"; return; }
+  # Docs, skills, the website, which has a workflow of its own, CI itself, except how it builds the libraries, and tools
+  # that no Linux test starts. Texts in third_party are built into the program.
+  rest=$(grep -vE '^docs/|\.md$|^site/|^skills/|^\.claude-plugin/|^\.github/|^tools/([^/]*-oracle/|homebrew/|merge\.sh$|release\.sh$|sign-mac\.sh$|mac-)' <<< "$files" || true
+    grep -E '^"?third_party/|^\.github/actions/native/' <<< "$files" || true)
+  [ -n "$rest" ] || return 0
+  # No test of a package reads these, except the fonts of the fixtures and the agent's pages.
+  if grep -qvE '^(harness|examples|tools)/' <<< "$rest" ||
+    grep -qE '\.blood$|^harness/(fixtures/assets|agent/pages)/|^tools/install-blood\.sh$' <<< "$rest"; then echo code; fi
+  if grep -qvE '^tests/' <<< "$rest"; then echo program; fi
+}
 # Whether any commit that is new to main holds installed npm packages, also one that a later commit takes
 # back. Main's history was rewritten on 2026-12-26 to lose some, and an old commit would bring them back.
 holds_packages() { grep -qE ' (.*/)?node_modules(/|$)' <(git rev-list --objects "$1" ^origin/main); }
@@ -64,7 +79,7 @@ macos_state() {
     runs=$(checks "$commit" | grep -i macos || true)
     if grep -qE $'\t(failure|timed_out|startup_failure|action_required)$' <<< "$runs"; then echo failed; return; fi
     if [ "$commit" = "${2:-}" ]; then break; fi
-    if grep -q $'^macos-arm64\tcompleted\tsuccess$' <<< "$runs"; then
+    if grep -qE $'^(macos / )?macos-arm64\tcompleted\tsuccess$' <<< "$runs"; then
       if [ "$commit" = "$1" ]; then echo passed; return; fi
       break
     fi
