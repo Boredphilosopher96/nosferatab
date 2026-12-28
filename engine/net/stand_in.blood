@@ -1,0 +1,275 @@
+/// What a driver sets once for all pages, where no driver is asked for each request: headers for one site, answers in
+/// place of a server's, and a tape of what servers answered, to play it again.
+namespace nt.net
+
+/// Which requests a rule is about. In `url`, `*` stands for any text and all else for itself. One that starts with a
+/// slash is a path on any site. The query counts only if there is one in `url`. An empty `method` means all.
+@derive(Eq, Show)
+pub struct Rule { pub url: str, pub method: str, pub answer: Substitute }
+
+@derive(Eq, Show)
+pub enum Substitute {
+    Reply { status: u16, headers: Vec<Header>, body: Vec<u8> }
+    /// As if there were no connection.
+    Fail
+    /// No answer comes until the rules change. Documents are never held, as a page without one shows nothing.
+    Hold
+}
+
+/// One answer to a script, or to a request that can change something at the server.
+priv struct Taped {
+    owner: u32
+    method: str
+    url: str
+    /// Of the request's body.
+    digest: u64
+    status: u16
+    reason: str
+    headers: Vec<Header>
+    body: Body
+}
+
+/// The answers so far, or those that were kept under a name.
+priv struct Tape { name: str, all: Vec<Taped>, bytes: u64 }
+
+/// What [[Session.play]] is at.
+priv struct Playing { tape: Tape, used: Vec<bool>, report: Played }
+
+/// How well a tape fitted.
+@derive(Copy, Eq, Show)
+pub struct Played {
+    /// Got an answer to the same path, but with another query or body.
+    pub loose: u32
+    /// Were not on it and went to the server.
+    pub asked: u32
+    /// Would have changed something at the server, were not on it, and failed.
+    pub refused: u32
+}
+
+pub struct StandIns {
+    /// The later one wins.
+    priv rules: Vec<Rule>
+    /// By origin.
+    priv headers: Vec<(str, Vec<Header>)>
+    priv records: bool
+    priv tape: Tape
+    /// Answers were too large to keep them all.
+    priv is_over: bool
+    priv kept: Vec<Tape>
+    priv playing: Option<Playing>
+}
+
+fn StandIns.new() -> StandIns { StandIns { rules: [], headers: [], records: false, tape: Tape.new(""), is_over: false, kept: [], playing: .None } }
+priv fn Tape.new(name: view str) -> Tape { Tape { name: name.to_owned(), all: [], bytes: 0 } }
+
+/// What a tape may hold, counting equal bodies each time.
+priv const MAX_TAPE: u64 = 32 << 20
+priv const MAX_TAPED: u64 = 5000
+/// Tapes with a name.
+priv const MAX_TAPES: u64 = 8
+
+// Headers for one site
+
+/// From now on requests to this origin carry these headers, and those to others don't. Replaces the ones before.
+/// What the cache has came without them, so it is dropped.
+pub fn Session.set_site_headers(mut s: Session, origin: view str, move headers: Vec<Header>) {
+    s.stand_ins.headers.retain({ x => x.0 != origin })
+    if !headers.is_empty() { s.stand_ins.headers.push((origin.to_owned(), move headers)) }
+    for c in mut s.contexts { c.cache = Cache.new() }
+}
+
+fn add_site_headers(s: Session, url: Url, mut headers: Vec<Header>) {
+    if s.stand_ins.headers.is_empty() { return }
+    let origin = url.origin()
+    for x in s.stand_ins.headers { if x.0 == origin { for h in x.1 { put_header(mut headers, h.name, h.value) } } }
+}
+
+// Answers in place of a server's
+
+pub fn Session.rules(s: Session) -> Vec<Rule> { s.stand_ins.rules.clone() }
+
+/// Requests that were held go on, unless a rule still holds them.
+pub fn Session.set_rules(mut s: Session, move rules: Vec<Rule>) needs { Fetcher } {
+    s.stand_ins.rules = move rules
+    for i in 0..s.loads.len() {
+        if s.loads[i].state != .Held { continue }
+        s.loads[i].state = .Ready
+        let _ = answer_instead(mut s, i)
+    }
+}
+
+/// How many requests wait because of a rule.
+pub fn Session.held(s: Session) -> u64 {
+    let n: u64 = 0
+    for l in s.loads { if l.state == .Held { n += 1 } }
+    n
+}
+
+priv fn Rule.fits(r: Rule, l: Load) -> bool {
+    if !r.method.is_empty() && !r.method.eq_ignore_ascii_case(l.ask.method) { return false }
+    if r.answer is .Hold && l.ask.purpose == .Document { return false }
+    is_named(r.url, l.url)
+}
+
+/// Whether a rule for `pattern` is about this address.
+pub fn is_named(pattern: view str, url: Url) -> bool {
+    let whole = Url { credentials: "", fragment: "", query: if pattern.contains("?") { url.query.clone() } else { "" }, ..url.clone() }
+    let text = if pattern.starts_with("/") { "${whole.path}${whole.query}" } else { whole.href() }
+    // Only the star is special here, as addresses are full of question marks.
+    glob(pattern.to_owned().replace("\\", "\\\\").replace("?", "\\?"), text)
+}
+
+/// Answers, holds or fails a request that is about to go out, if a rule or the tape says so.
+fn answer_instead(mut s: Session, i: u64) -> bool needs { Fetcher } {
+    if s.stand_ins.rules.is_empty() && s.stand_ins.playing.is_none() { return false }
+    if s.loads[i].early.on || !s.loads[i].url.is_http() { return false }
+    let found: Option<Substitute> = .None
+    for r in s.stand_ins.rules { if r.fits(s.loads[i]) { found = .Some(r.answer.clone()) } }
+    match move found {
+        .Some(.Reply { status, headers, body }) => {
+            // Whoever writes an answer by hand means the page to have it.
+            let all = [h.clone() for h in headers]
+            let from = origin_header(s.loads[i].ask)
+            if find_header(all, "access-control-allow-origin").is_none() && !from.is_empty() {
+                all.push(Header { name: "Access-Control-Allow-Origin", value: move from })
+                all.push(Header { name: "Access-Control-Allow-Credentials", value: "true" })
+            }
+            fulfill(mut s, i, status, "", move all, body.clone())
+            true
+        }
+        .Some(.Fail) => {
+            give_up(mut s, i, "net::ERR_FAILED", "")
+            true
+        }
+        .Some(.Hold) => {
+            s.loads[i].state = .Held
+            true
+        }
+        .None => play_one(mut s, i)
+    }
+}
+
+// The tape
+
+/// Whether answers to scripts are kept, for [[Session.keep_tape]].
+pub fn Session.record_answers(mut s: Session, on: bool) { s.stand_ins.records = on }
+
+/// Forgets the answers to these pages so far, or to all when there are none.
+pub fn Session.rewind(mut s: Session, owners: [u32]) {
+    s.stand_ins.is_over = false
+    s.stand_ins.tape.all.retain({ t => !owners.is_empty() && !owners.any({ o => o == t.owner }) })
+    s.stand_ins.tape.bytes = 0
+    for t in s.stand_ins.tape.all { s.stand_ins.tape.bytes += t.body.size }
+}
+
+/// Keeps the answers so far under a name. False when they were too large.
+pub fn Session.keep_tape(mut s: Session, name: view str) -> bool {
+    if s.stand_ins.is_over { return false }
+    s.drop_tape(name)
+    if s.stand_ins.kept.len() >= MAX_TAPES { let _ = s.stand_ins.kept.try_remove(0) }
+    s.stand_ins.kept.push(Tape { name: name.to_owned(), all: s.stand_ins.tape.all.clone(), bytes: s.stand_ins.tape.bytes })
+    true
+}
+
+pub fn Session.drop_tape(mut s: Session, name: view str) { s.stand_ins.kept.retain({ t => t.name != name }) }
+
+/// From now on this tape answers what is on it. What isn't goes to the server only if it changes nothing there.
+pub fn Session.play(mut s: Session, name: view str) -> bool {
+    for t in s.stand_ins.kept {
+        if t.name != name { continue }
+        s.stand_ins.playing = .Some(Playing { tape: Tape { name: t.name.clone(), all: t.all.clone(), bytes: t.bytes }, used: Vec.filled(t.all.len(), false), report: Played { loose: 0, asked: 0, refused: 0 } })
+        return true
+    }
+    false
+}
+
+pub fn Session.end_play(mut s: Session) -> Played {
+    let was = std.mem.replace(mut s.stand_ins.playing, .None)
+    match was { .Some(p) => p.report, .None => Played { loose: 0, asked: 0, refused: 0 } }
+}
+
+/// Documents, scripts, styles and pictures come from the server also when a tape plays, so that an edit shows.
+priv fn is_taped(l: Load) -> bool { l.url.is_http() && !l.early.on && (l.ask.purpose is .Fetch | .Xhr || !is_safe_method(l.ask.method)) }
+
+@overflow(wrap)
+priv fn digest_all(bytes: [u8]) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for b in bytes { h = (h ^ b.to_u64()) * 0x100_0000_01b3 }
+    h
+}
+
+/// Keeps a piece of an answer that goes on to the page at once.
+fn tape_piece(mut s: Session, i: u64, bytes: [u8]) { if s.stand_ins.records && !s.stand_ins.is_over && is_taped(s.loads[i]) { s.loads[i].taped.push_bytes(bytes) } }
+
+/// The answer is complete. `body` is what no piece had.
+fn tape_answer(mut s: Session, i: u64, body: [u8]) {
+    if !s.stand_ins.records || s.stand_ins.is_over || !is_taped(s.loads[i]) { return }
+    let all = std.mem.take(mut s.loads[i].taped)
+    all.push_bytes(body)
+    let .Some(h) = s.loads[i].head else { return }
+    let one = Taped {
+        owner: s.speaker(s.loads[i].ask.owner), method: s.loads[i].ask.method.clone(), url: without_password(s.loads[i].url), digest: digest_all(s.loads[i].ask.body)
+        status: h.status, reason: h.reason.clone(), headers: h.headers.clone(), body: s.bodies.put_whole(move all)
+    }
+    s.stand_ins.tape.bytes += one.body.size
+    s.stand_ins.tape.all.push(move one)
+    if s.stand_ins.tape.bytes > MAX_TAPE || s.stand_ins.tape.all.len() > MAX_TAPED {
+        s.stand_ins.is_over = true
+        s.stand_ins.tape = Tape.new("")
+    }
+    if s.bodies.wants_sweep() { s.sweep_bodies() }
+}
+
+/// For [[Session.sweep_bodies]].
+fn StandIns.mark(x: StandIns, mut live: Vec<bool>) {
+    for t in x.tape.all { live[t.body.row.to_u64()] = true }
+    for k in x.kept { for t in k.all { live[t.body.row.to_u64()] = true } }
+    if x.playing is .Some(p) { for t in p.tape.all { live[t.body.row.to_u64()] = true } }
+}
+
+priv fn path_of(url: view str) -> view str from { url } { url[0..url.find("?") ?? url.len()] }
+
+/// The best answer on the tape: to the very same request, in the order that they came, and else to the same path.
+/// Pages that poll ask more often than before, and get the last answer again.
+priv fn Playing.best(p: Playing, method: str, url: str, digest: u64) -> Option<(u64, bool)> {
+    let again: Option<u64> = .None
+    let near: Option<u64> = .None
+    for k in 0..p.tape.all.len() {
+        let t = p.tape.all[k]
+        if t.method != method { continue }
+        if t.url == url && t.digest == digest {
+            if !p.used[k] { return .Some((k, true)) }
+            again = .Some(k)
+        } else if !p.used[k] && near.is_none() && path_of(t.url) == path_of(url) { near = .Some(k) }
+    }
+    if again is .Some(k) { return .Some((k, true)) }
+    if near is .Some(k) { .Some((k, false)) } else { .None }
+}
+
+priv fn play_one(mut s: Session, i: u64) -> bool needs { Fetcher } {
+    if !is_taped(s.loads[i]) { return false }
+    let p = std.mem.replace(mut s.stand_ins.playing, .None) ?? return false
+    let changes = !is_safe_method(s.loads[i].ask.method)
+    let found = p.best(s.loads[i].ask.method, without_password(s.loads[i].url), digest_all(s.loads[i].ask.body))
+    let answer: Option<(u16, str, Vec<Header>, Body)> = .None
+    match found {
+        .Some((k, exact)) => {
+            p.used[k] = true
+            if !exact { p.report.loose += 1 }
+            answer = .Some((p.tape.all[k].status, p.tape.all[k].reason.clone(), p.tape.all[k].headers.clone(), p.tape.all[k].body))
+        }
+        .None => if changes { p.report.refused += 1 } else { p.report.asked += 1 }
+    }
+    s.stand_ins.playing = .Some(move p)
+    match move answer {
+        .Some((status, reason, headers, body)) => {
+            let bytes = s.bodies.get(body)
+            fulfill(mut s, i, status, reason, headers, move bytes)
+            true
+        }
+        .None => {
+            if changes { give_up(mut s, i, "net::ERR_BLOCKED_BY_CLIENT", "") }
+            changes
+        }
+    }
+}

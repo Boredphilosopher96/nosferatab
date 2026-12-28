@@ -85,6 +85,100 @@ await session.send('WebAuthn.addVirtualAuthenticator', { options: {
 The page has to be on a name, such as `localhost`, not on an address such as `127.0.0.1`. The device lasts as long as the
 session.
 
+## Using a login from another browser
+
+**The app at `localhost:3000` only works with a session, and signing in goes through a company's SSO. How does a test
+get in?** The way people do it by hand: sign in once in a normal browser, copy the cookie, and send it along.
+
+An agent calls `session` before `open`:
+
+```json
+{ "url": "localhost:3000", "headers": { "Cookie": "sid=…", "X-Tenant": "acme" }, "storage": { "token": "…" } }
+```
+
+Better, a person saves the login in a file, and the agent names only the file, so the values never enter its context:
+
+```sh
+nosferatab mcp --state login.txt          # or, for a script of steps: nosferatab run --state login.txt …
+```
+
+or `session` with `{ "url": "localhost:3000", "file": "login.txt" }`. The file can hold:
+
+| What | Where it comes from |
+|---|---|
+| `curl 'https://…' -H 'cookie: …' …` | DevTools, Network, right click on a request, Copy as cURL (bash). Its address says which site, unless `url` does |
+| `Cookie: a=1; b=2` and other lines of headers, or an object of them in JSON | DevTools, Network, Request Headers |
+| `{ "cookies": […], "origins": […] }` | Playwright's `context.storageState({ path })`. It names its sites itself, so `url` stays out |
+
+- **Only one site gets them.** Headers, cookies and storage belong to the exact origin in `url`, with its port. A script
+  from a CDN, a redirect to somewhere else and an API on another host get nothing. Call `session` once for each.
+- **Values are never told.** Answers, `requests` and written tests name headers and cookies, but not what is in them.
+  A page's own scripts can read them, as in any browser: a header that is copied doesn't say whether its cookie was
+  `HttpOnly`, so these are not. A storage state says it, and it is kept.
+- `"headers": {}` ends the extra headers of a site.
+
+This is for logins that a person hands over for a test. Passwords belong in [the vault](sign-ins.md).
+
+**And in a Playwright test?** The usual ways work as in Chromium:
+
+```ts
+test.use({ storageState: process.env.STORAGE_STATE })                      // a file, best kept out of the repository
+await context.addCookies([{ name: 'sid', value: process.env.SID!, url: 'http://localhost:3000' }])
+test.use({ extraHTTPHeaders: { 'x-tenant': 'acme' } })                     // these go to every site a page asks
+await context.route(url => url.origin === 'http://localhost:3000',         // these to one
+  route => route.fallback({ headers: { ...route.request().headers(), 'x-tenant': 'acme' } }))
+```
+
+## Without the server
+
+**How do you look at an error message that only shows when the server fails?** `mock` answers in its place:
+
+```json
+{ "url": "/api/orders", "status": 500 }
+{ "url": "/api/orders", "method": "GET", "body": [{ "id": 1, "total": 12 }] }
+{ "url": "https://*.example.com/*", "fail": true }
+{ "url": "/api/orders", "hold": true }
+```
+
+`fail` is a server that can't be reached. `hold` keeps the request waiting, so a spinner can be looked at for as long as
+needed, and the next `mock` for this address decides how it ends. `{ "url": "/api/orders" }` alone gives the address back
+to the server, and `*` alone all of them. A path without a site counts on every site, what follows a `?` only if the rule
+has one, and the last rule that fits wins.
+
+## The session becomes a test
+
+**An agent has just clicked through the checkout and found it working. What is left of that tomorrow?** `test` writes
+what it did since `open` as a Playwright test, which it saves in the project:
+
+```ts
+test('pays an order', async ({ page }) => {
+  await page.goto('http://localhost:3000/cart');
+  await page.getByRole('textbox', { name: 'Email', exact: true }).fill('a@b.example');
+  await page.getByRole('listitem').filter({ hasText: 'Blue shirt' }).getByRole('button', { name: 'Remove', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Thank you', exact: true })).toBeVisible();
+});
+```
+
+The agent worked with references such as `e12`, or with a class name. Neither lasts. So before each action the browser
+looks for a way to the element that a redesign leaves alone, and that finds only this one: a test id, then its role and
+name, its placeholder, its text, the same within a row or section that has words of its own, and an `id` that a
+person wrote. Only when all of that fails is it a place in the document, and then a note under the test says so.
+
+`expect` names what has to be there at the end. Steps that failed are left out. Passwords and copied logins are
+`process.env…`, never their values. What `evaluate` did is left out too, with a note.
+
+## Back to a saved state
+
+**The bug shows after nine clicks. How does an agent look at it again after each edit?** `state` with `save` gives the
+place a name, `restore` gets there in one call. It opens the page again and repeats the steps, with the cookies, storage
+and mocks from before, and every request gets the answer it got the first time. So the server hears no order twice, the
+data is the same, and the scripts and styles are the edited ones.
+
+That is why it isn't a copy of the memory: a copy would hold the old code. The price is that a step can fail when the
+edit changed what it needs, and the answer then says which one. A new request goes to the server if it only
+reads. One that could change something there is refused, and the answer counts both. Databases (IndexedDB) that a page had before it opened can't be put back, and the clock isn't either.
+Eight states are kept until the browser closes.
+
 ## A page with a camera
 
 **A video call needs a camera, and a test machine has none. What does the page get?** By default what it gets
@@ -132,6 +226,10 @@ turns it off. Under Playwright and `serve` a script runs for as long as it wants
 | `perf` | The one or two causes that cost the most, each with its script line and what to do, in 25 to 100 tokens. With `profile`, functions that took time and memory count too, the first five by time are listed, all times are since the profile began, and it says what the largest content was and what jumped, how far and why. Asking again tells the same profile. `detail` gives everything: time by stage, all forced layouts, long tasks, heap, garbage collection, profile (up to about 550 tokens) |
 | `video` | An MP4 file, plus one picture of up to nine key moments with their times, because an agent can read that and not a video. With `baseline`, tells when and where the recording first differs from an earlier one, with that part of both as one small picture |
 | `evaluate` | Runs JavaScript in the page, awaits it, and answers JSON. `frame` names an `iframe`, or anything in it, to run there |
+| `session` | Takes over a login from another browser: headers, cookies, `localStorage`. [More](#using-a-login-from-another-browser) |
+| `mock` | Answers requests in place of the server, fails them or holds them. [More](#without-the-server) |
+| `test` | What was done since `open`, as a Playwright test. [More](#the-session-becomes-a-test) |
+| `state` | Saves where the page is, and gets it there again. [More](#back-to-a-saved-state) |
 | `run` | Several of these in one call, in order, up to the first failure |
 | `sign_in` | Only with `--secrets`. Signs in with a stored secret and answers where that led, and an outline if the page still asks something. [Sign-ins](sign-ins.md) has the design |
 

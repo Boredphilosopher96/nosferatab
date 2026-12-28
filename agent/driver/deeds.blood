@@ -1,0 +1,246 @@
+/// What an agent did on a page since it opened it, to do it again: here for a saved state, and in a test for Playwright,
+/// see playwright.blood. Elements are kept as clues that hold in a page that was built anew.
+///
+/// A saved state is no copy of a page, as scripts have state that nobody can copy. It is what the browser held before
+/// the page opened, the actions since, and the answers that scripts got from servers. Restoring puts the first back,
+/// opens the page, does the second, and has [[nt.net.Session.play]] answer with the third. So the server hears
+/// nothing twice, and an edit of the page's code shows.
+namespace nt.driver
+
+/// What kind of field an action filled, as Playwright has a method for each.
+@derive(Copy, Eq, Show)
+priv enum Field { Plain, Choice, Files, Password }
+
+priv struct Deed { command: nt.proto.Command, field: Field }
+
+/// What the browser held before a page opened.
+priv struct Start {
+    cookies: Vec<nt.net.Cookie>
+    stored: nt.store.Kept
+    rules: Vec<nt.net.Rule>
+    width: f64
+    height: f64
+    dpr: f64
+}
+
+/// One page since its last `Open`.
+struct Tale {
+    page: u32
+    url: str
+    start: Start
+    deeds: Vec<Deed>
+    /// Calls of `Evaluate`, which can change a page, but are mostly questions.
+    asked: u32
+    /// It got longer than is kept.
+    is_over: bool
+}
+
+struct Saved { name: str, tale: Tale }
+
+/// A login that was taken over, without its values.
+struct Borrowed {
+    /// Empty for a file that names its sites.
+    origin: str
+    has_cookies: bool
+    has_storage: bool
+    headers: Vec<str>
+}
+
+/// The clues to the element that an action is about to use. They are looked up before it, as afterwards the
+/// element can be another or gone, and again only if the page changed since.
+struct Draft { page: u32, node: nt.base.NodeRef, version: u64, target: nt.proto.Target, field: Field }
+
+priv const MAX_DEEDS: u64 = 1000
+/// Each has the answers of its page beside it, see `nt.net`, which keeps as many.
+priv const MAX_SAVED: u64 = 8
+
+/// Before a page opens.
+fn Browser.begin_tale(mut b: Browser, page: u32, url: str) {
+    if !b.options.records { return }
+    let (width, height, dpr) = (1280.0f64, 720.0f64, 1.0f64)
+    let owners: Vec<u32> = []
+    for t in b.tabs {
+        if t.id != page { continue }
+        owners = t.owners.clone()
+        if t.host.page.with({ mut p => (p.options.viewport.size.w.to_f64(), p.options.viewport.size.h.to_f64(), p.options.viewport.dpr.to_f64()) }) is .Some(v) {
+            width = v.0
+            height = v.1
+            dpr = v.2
+        }
+    }
+    let held = b.net.with() { mut s =>
+        s.rewind(owners)
+        let context = s.context_of(0)
+        (context, s.rules(), s.with_context(0, { mut c => c.cookies.all().to_vec() }) ?? [])
+    }
+    let .Some((context, rules, cookies)) = move held else { return }
+    let stored = nt.store.Kept.none()
+    for x in b.stores { if x.0 == context { if x.1.with({ mut s => s.keep() }) is .Some(k) { stored = move k } } }
+    b.end_tale(page)
+    b.tales.push(Tale { page, url: url_of(url, b.options.cwd), start: Start { cookies: move cookies, stored: move stored, rules: move rules, width, height, dpr }, deeds: [], asked: 0, is_over: false })
+}
+
+fn Browser.end_tale(mut b: Browser, page: u32) { b.tales.retain({ t => t.page != page }) }
+
+/// Remembers how to find the element of an action.
+fn Browser.draft(mut b: Browser, page: u32, h: nt.script.Host, node: nt.base.NodeRef, command: nt.proto.Command) needs { nt.text.Shaper } {
+    if !b.options.records || node.node.is_none() || !b.tales.any({ t => t.page == page }) { return }
+    let version = h.page.with({ mut p => p.doc.version() }) ?? 0
+    if b.draft is .Some(d) { if d.page == page && d.node == node && d.version == version { return } }
+    let fills = command is .Fill { .. } | .FillSecret { .. }
+    let clues = clues_in(h, node, command is .Click { .. } | .Hover { .. })
+    let field = if !fills { Field.Plain } else {
+        h.page.with() { mut p =>
+            let .Some(n) = p.doc.resolve(node) else { return Field.Plain }
+            if p.is_html(n, nt.base.names.LABEL) { n = p.labeled_control(n) }
+            if n.is_none() { return Field.Plain }
+            if p.is_html(n, nt.base.names.SELECT) { return Field.Choice }
+            match p.doc.input_type(n) { .Some(.File) => Field.Files, .Some(.Password) => Field.Password, _ => Field.Plain }
+        } ?? Field.Plain
+    }
+    if clues is .Some(target) { b.draft = .Some(Draft { page, node, version, target, field }) }
+}
+
+/// The clues from the outermost document to an element of `h`.
+fn clues_in(h: nt.script.Host, node: nt.base.NodeRef, acts: bool) -> Option<nt.proto.Target> needs { nt.text.Shaper } {
+    let found: Option<Vec<nt.base.Clue>> = h.page.with() { mut p =>
+        let .Some(n) = p.doc.resolve(node) else { return Option.None }
+        .Some(nt.inspect.locate(mut p, n, acts))
+    } ?? .None
+    let clues = found?
+    let frames: Vec<Vec<nt.base.Clue>> = []
+    let at = h
+    while nt.script.around(at) is .Some(a) {
+        let outer = a.node
+        let way: Option<Vec<nt.base.Clue>> = a.host.page.with() { mut p =>
+            let .Some(n) = p.doc.resolve(outer) else { return Option.None }
+            .Some(nt.inspect.locate_frame(mut p, n))
+        } ?? .None
+        frames.push(way?)
+        at = a.host
+    }
+    frames.reverse()
+    .Some(.Clues { frames: move frames, clues: move clues })
+}
+
+/// An action is done.
+fn Browser.note_act(mut b: Browser, page: u32, command: nt.proto.Command, to: Option<nt.proto.Target>) {
+    if !b.options.records { return }
+    let draft = std.mem.replace(mut b.draft, .None)
+    let field = Field.Plain
+    let t: nt.proto.Target = match target_of(command) { .Some(x) => x.to_owned(), .None => { return } }
+    if move draft is .Some(d) {
+        if d.page == page {
+            t = d.target.clone()
+            field = d.field
+        }
+    }
+    let deed: nt.proto.Command = match command {
+        .Click { button, count, .. } => .Click { target: t, button, count }
+        .Hover { .. } => .Hover { target: t }
+        .Drag { to: named, .. } => .Drag { target: t, to: match to { .Some(x) => x.clone(), .None => named.clone() } }
+        .Scroll { dx, dy, .. } => .Scroll { target: t, dx, dy }
+        .Fill { text, .. } => .Fill { target: t, text: text.clone() }
+        .FillSecret { secret, part, .. } => .FillSecret { target: t, secret: secret.clone(), part }
+        _ => { return }
+    }
+    b.keep_deed(page, field, move deed)
+}
+
+/// Any other command is done.
+fn Browser.note_deed(mut b: Browser, page: u32, command: nt.proto.Command) needs { nt.text.Shaper } {
+    if !b.options.records { return }
+    match command {
+        .Evaluate { .. } => { for t in mut b.tales { if t.page == page { t.asked += 1 } } }
+        .Mock { .. } => {
+            // It is for all pages.
+            for p in [t.page for t in b.tales] { b.keep_deed(p, .Plain, command.clone()) }
+        }
+        .Reveal { target } | .Seek { target: .Some(target), .. } => {
+            let clues = b.clues_of(page, target)
+            b.keep_deed(page, .Plain, if command is .Seek { text, .. } { .Seek { target: .Some(clues), text: text.clone() } } else { .Reveal { target: clues } })
+        }
+        .Press { .. } | .Seek { .. } | .Wait { .. } | .Advance { .. } | .Finish | .SetViewport { .. } | .SignIn { .. } => {
+            // The page settles once after several.
+            if command is .Wait { .. } { for t in b.tales { if t.page == page && (t.deeds.is_empty() || t.deeds[t.deeds.len() - 1].command is .Wait { .. }) { return } } }
+            b.keep_deed(page, .Plain, command.clone())
+        }
+        _ => {}
+    }
+}
+
+fn Browser.clues_of(b: Browser, page: u32, target: nt.proto.Target) -> nt.proto.Target needs { nt.text.Shaper } {
+    for t in b.tabs {
+        if t.id != page { continue }
+        let own = (try document_with(t.host, target)).ok() ?? return target.clone()
+        let node: Result<nt.base.NodeRef, nt.proto.Failure> = try found(own.page.with({ mut p => try ref_to(mut p, target) }))
+        if node is .Ok(n) { return clues_in(own, n, false) ?? target.clone() }
+    }
+    target.clone()
+}
+
+priv fn Browser.keep_deed(mut b: Browser, page: u32, field: Field, move command: nt.proto.Command) {
+    let slot = Deed { command: move command, field }
+    for t in mut b.tales {
+        if t.page != page { continue }
+        if t.deeds.len() >= MAX_DEEDS { t.is_over = true } else { t.deeds.push(Deed { command: slot.command.clone(), field }) }
+    }
+}
+
+fn Browser.tale(b: Browser, page: u32) -> view Tale fails { nt.proto.Failure } {
+    let at = b.tales.find_index({ t => t.page == page }) ?? { fail failure("not_opened", "page $page has no steps, as open starts them", "open the page first") }
+    if b.tales[at].is_over { fail failure("too_long", "there were more than $MAX_DEEDS steps since open", "open the page again and do only what is needed") }
+    b.tales[at]
+}
+
+// Saved states
+
+fn Browser.save_state(mut b: Browser, page: u32, name: str) -> nt.proto.Answer fails { nt.proto.Failure } {
+    if name.trim().is_empty() { fail failure("bad_argument", "save needs a name", "") }
+    let tale: Tale = b.tale(page)?.to_owned()
+    if b.net.with({ mut s => s.keep_tape(name) }) != .Some(true) { fail failure("too_big", "the page got more than 32 MB of data since open", "") }
+    let count = tale.deeds.count({ d => is_told(d.command) })
+    b.saved.retain({ s => s.name != name })
+    if b.saved.len() >= MAX_SAVED { let _ = try b.saved.remove(0) }
+    b.saved.push(Saved { name: name.clone(), tale })
+    .Text { text: "saved $name: ${b.saved[b.saved.len() - 1].tale.url} and $count steps" }
+}
+
+/// Whether it counts as a step for an agent.
+priv fn is_told(c: nt.proto.Command) -> bool { !(c is .Wait { .. } | .Advance { .. } | .Finish) }
+
+/// Puts back what was there before, and answers what is left to do. The last of it is [[nt.proto.Command.EndRestore]].
+fn Browser.begin_restore(mut b: Browser, name: str) -> Vec<nt.proto.Command> needs { nt.net.Fetcher } fails { nt.proto.Failure } {
+    let at = b.saved.find_index({ s => s.name == name }) ?? { fail failure("not_found", "there is no state $name", if b.saved.is_empty() { "save one first" } else { "saved are ${std.text.join([s.name.clone() for s in b.saved], ", ")}" }) }
+    let tale = b.saved[at].tale.clone()
+    let context = b.net.with() { mut s =>
+        s.with_context(0, { mut c => c.cookies.put_back(tale.start.cookies) })
+        let slot = tale.start.rules.clone()
+        s.set_rules(std.mem.take(mut slot))
+        s.context_of(0)
+    } ?? 0
+    b.left_as_is = []
+    for x in b.stores { if x.0 == context { b.left_as_is = x.1.with({ mut s => s.put_back(tale.start.stored) }) ?? [] } }
+    let _ = b.net.with({ mut s => s.play(name) })
+    let s = tale.start
+    let out: Vec<nt.proto.Command> = [
+        .SetViewport { width: s.width.to_u32(), height: s.height.to_u32(), dpr: s.dpr }
+        .Open { url: tale.url.clone(), until: .Load, timeout_ms: 30_000 }
+        .Wait { until: .Settled, timeout_ms: 500 }
+    ]
+    for d in tale.deeds { out.push(d.command.clone()) }
+    out.push(.EndRestore { name: name.clone() })
+    out
+}
+
+fn Browser.end_restore(mut b: Browser, name: str) -> nt.proto.Answer {
+    let played = b.net.with({ mut s => s.end_play() }) ?? nt.net.Played { loose: 0, asked: 0, refused: 0 }
+    let text = "restored $name"
+    let notes: Vec<str> = []
+    if played.loose > 0 { notes.push("${played.loose} requests with another query or body got the answer from before") }
+    if played.asked > 0 { notes.push("${played.asked} new requests went to the server") }
+    if played.refused > 0 { notes.push("${played.refused} new requests that could change something at the server were refused") }
+    if !b.left_as_is.is_empty() { notes.push("IndexedDB, caches and files of ${std.text.join(b.left_as_is, ", ")} stayed as they are") }
+    if !notes.is_empty() { text.push("; ${std.text.join(notes, "; ")}") }
+    .Text { text }
+}

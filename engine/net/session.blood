@@ -28,6 +28,8 @@ priv enum State {
     /// At a service worker, see [[Session.take_handed]].
     Handed
     PausedRequest
+    /// A rule lets no answer come, see stand_in.blood.
+    Held
     /// The driver has decided, so it doesn't pause again.
     Ready
     /// The driver decides whether the server is asked for its permission.
@@ -124,6 +126,8 @@ priv struct Load {
     reader: Option<u32>
     /// What of [[Session.bodies]] `body` is a copy of, all of it.
     stored: Option<Body> = .None
+    /// What has gone to the page in pieces, for the tape in stand_in.blood.
+    taped: Vec<u8> = []
 }
 
 /// What only the log needs.
@@ -316,6 +320,7 @@ pub struct Session {
     /// What documents needed at their last visit, and those that are open.
     priv habits: HabitsRef = HabitsRef { raw: 0 }
     priv visits: Vec<Visit> = []
+    pub stand_ins: StandIns = StandIns.new()
 }
 
 /// Chromium stops here too.
@@ -698,10 +703,10 @@ pub fn Session.busy(s: Session, owner: u32) -> u64 {
 
 /// Requests of a page that are not finished, without sockets that are open and server-sent events that
 /// have begun. Those stay open for good, and must not keep a page from being idle. What a service worker
-/// has is up to scripts, so page time need not go with the clock for it.
+/// has is up to scripts, and what a rule holds is up to the driver, so page time need not go with the clock for them.
 pub fn Session.awaited(s: Session, owner: u32) -> u64 {
     let n: u64 = 0
-    for l in s.loads { if l.ask.owner == owner && l.state != .Done && l.state != .Handed && !l.early.on && !is_endless(l) { n += 1 } }
+    for l in s.loads { if l.ask.owner == owner && l.state != .Done && l.state != .Handed && l.state != .Held && !l.early.on && !is_endless(l) { n += 1 } }
     for x in s.sockets { if x.ask.owner == owner && (x.phase == .New || x.phase == .Handshake) { n += 1 } }
     n
 }
@@ -1051,22 +1056,27 @@ pub fn Session.decide(mut s: Session, id: RequestId, move d: Decision) -> bool {
             s.loads[i].state = .Ready
         }
         .Fulfill { status, reason, headers, body } => {
-            s.loads[i].past.encoded = body.len()
-            s.loads[i].past.decoded = body.len()
-            s.loads[i].body = move body
-            s.loads[i].stored = .None
-            s.loads[i].received = 0
-            take_head(mut s, i, status, move reason, 0, "", move headers)
-            if s.loads[i].state == .Done { return true }
-            // The driver has had its say.
-            s.loads[i].state = .PausedResponse
-            conclude(mut s, i)
+            fulfill(mut s, i, status, move reason, move headers, move body)
         }
         .Fail { reason } => {
             give_up(mut s, i, move reason, "")
         }
     }
     true
+}
+
+/// Answers a request in place of its server.
+fn fulfill(mut s: Session, i: u64, status: u16, move reason: str, move headers: Vec<Header>, move body: Vec<u8>) {
+    s.loads[i].past.encoded = body.len()
+    s.loads[i].past.decoded = body.len()
+    s.loads[i].body = move body
+    s.loads[i].stored = .None
+    s.loads[i].received = 0
+    take_head(mut s, i, status, move reason, 0, "", move headers)
+    if s.loads[i].state == .Done { return }
+    // The driver has had its say.
+    s.loads[i].state = .PausedResponse
+    conclude(mut s, i)
 }
 
 /// Answers a [[Note.LoginAsked]] with a name and a password, or with nothing, and then the page gets to see
@@ -1297,6 +1307,7 @@ priv fn send(mut s: Session, i: u64) needs { Fetcher, std.sys.Fs } {
             return
         }
     }
+    if fresh && answer_instead(mut s, i) { return }
     if fresh && pauses(s, i, .Request) {
         s.loads[i].state = .PausedRequest
         // The driver sees them, but has no say.
@@ -1400,6 +1411,7 @@ priv fn first_headers(s: Session, i: u64) -> Vec<Header> {
     } else { hints = .Some(Hints.own()) }
     let out = default_headers(s.loads[i].ask, s.loads[i].url, s.loads[i].strayed, agent, languages, hints)
     if set is .Some(x) { for h in x.extra_headers { put_header(mut out, h.name, h.value) } }
+    add_site_headers(s, address(s.loads[i]), mut out)
     for h in cache_headers(s.loads[i].ask.cache, no_cache) { if find_header(out, h.name).is_none() { out.push(h.clone()) } }
     out
 }
@@ -1407,7 +1419,7 @@ priv fn first_headers(s: Session, i: u64) -> Vec<Header> {
 /// Where a request goes, without what must stay secret.
 priv fn shown_url(s: Session, i: u64) -> str { without_password(s.loads[i].url) }
 /// What goes to the server.
-priv fn without_password(u: Url) -> str { Url { credentials: "", fragment: "", ..u.clone() }.href() }
+fn without_password(u: Url) -> str { Url { credentials: "", fragment: "", ..u.clone() }.href() }
 
 priv fn note_sent(mut s: Session, i: u64, headers: Vec<Header>) {
     let after: Option<Head> = match std.mem.take(mut s.loads[i].after) { .Some(h) => .Some(public_head(h)), .None => .None }
@@ -1509,6 +1521,7 @@ priv fn take_event(mut s: Session, move e: Event) needs { Fetcher } {
                     s.loads[i].copy = []
                 }
                 if s.tells(i) { keep_body(mut s, i, bytes) }
+                tape_piece(mut s, i, bytes)
                 deliver(mut s, i, .Piece { id, bytes: move bytes })
             } else if s.loads[i].body.is_empty() {
                 let all = announced(s.loads[i].head)
@@ -1859,6 +1872,7 @@ priv fn take_head(mut s: Session, i: u64, status: u16, move reason: str, http: u
         // What a file or a driver gave is here already.
         let first = std.mem.take(mut s.loads[i].body)
         if !first.is_empty() && s.tells(i) { keep_body(mut s, i, first) }
+        tape_piece(mut s, i, first)
         if !first.is_empty() { deliver(mut s, i, .Piece { id: s.loads[i].id, bytes: move first }) }
     }
 }
@@ -1919,6 +1933,7 @@ priv fn conclude(mut s: Session, i: u64) {
         return
     }
     if std.mem.take(mut s.loads[i].next) is .Some(next) {
+        tape_answer(mut s, i, [])
         follow(mut s, i, next)
         return
     }
@@ -1945,6 +1960,7 @@ priv fn conclude(mut s: Session, i: u64) {
     if !live { note_response(mut s, i) }
     s.loads[i].state = .Done
     let body = std.mem.take(mut s.loads[i].body)
+    tape_answer(mut s, i, body)
     if s.tells(i) {
         // An answer without a text has one too, an empty one.
         if !live && s.loads[i].stored is .Some(b) && b.size == body.len() { keep_stored(mut s, i, b, body) } else {
@@ -2074,7 +2090,7 @@ priv fn follow(mut s: Session, i: u64, next: Url) {
 /// Whether the connection broke in the middle of the body. The page has the beginning, and `performance` tells of it.
 pub fn is_short(error: view str) -> bool { error is "net::ERR_CONTENT_LENGTH_MISMATCH" | "net::ERR_INCOMPLETE_CHUNKED_ENCODING" }
 
-priv fn give_up(mut s: Session, i: u64, move reason: str, detail: str) {
+fn give_up(mut s: Session, i: u64, move reason: str, detail: str) {
     let id = s.loads[i].id
     let owner = s.loads[i].ask.owner
     // How much came over the wire is known only at the end, so what it became counts.
@@ -2141,6 +2157,7 @@ fn Session.sweep_bodies(mut s: Session) {
     let live: Vec<bool> = Vec.filled(s.bodies.count(), false)
     for k in s.kept { live[k.body.row.to_u64()] = true }
     for c in s.contexts { c.cache.mark(mut live) }
+    s.stand_ins.mark(mut live)
     for l in s.loads {
         if l.stale is .Some(e) { live[e.body.row.to_u64()] = true }
         if l.stored is .Some(b) { live[b.row.to_u64()] = true }

@@ -1,0 +1,357 @@
+/// Takes over what a person copied from a real login: cookies, headers and `localStorage`. The text is a file that
+/// Playwright's `storageState` wrote, a request as DevTools copies it with "Copy as cURL", header lines, or JSON.
+///
+/// These are credentials, so no answer and no failure from here quotes a value. Names are fine.
+namespace nt.driver
+
+/// A login, before it is known which site it is for.
+priv struct Login {
+    /// Where it was copied from, or empty.
+    url: str
+    /// These name their own sites.
+    cookies: Vec<nt.proto.Cookie>
+    /// Names and values of one origin each.
+    storage: Vec<(str, Vec<nt.proto.NetHeader>)>
+    headers: Vec<nt.proto.NetHeader>
+    has_sites: bool
+}
+
+priv const MAX_LOGIN: u64 = 16 << 20
+/// Names that an answer tells.
+priv const MAX_NAMES: u64 = 8
+priv const MAX_LOGIN_NAME: u64 = 40
+
+/// What a browser writes itself, and wrongly if it came from another request. Sent again, some of these would
+/// also turn answers into "not modified".
+priv const NOT_COPIED: str = " host connection content-length content-type accept accept-encoding accept-language user-agent referer origin upgrade upgrade-insecure-requests transfer-encoding te trailer keep-alive proxy-connection expect range pragma cache-control priority dnt purpose "
+
+fn Browser.borrow_login(mut b: Browser, url: str, file: str, move text: str, headers: [nt.proto.NetHeader], storage: [nt.proto.NetHeader]) -> nt.proto.Answer
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { nt.proto.Failure }
+{
+    if !file.is_empty() { text = read_login(file_of(file, b.options.cwd))? }
+    let login = parse_login(text, if file.is_empty() { "it" } else { file })?
+    if login.has_sites && !url.is_empty() { fail failure("bad_argument", "the file names its own sites", "leave url out") }
+    if !login.has_sites && url.is_empty() && login.url.is_empty() { fail failure("bad_argument", "url is required", "name the site that this is for, such as http://localhost:3000") }
+    // One header given beside a file replaces that of the file.
+    for h in headers {
+        if !is_sendable(h) { fail failure("bad_argument", "${short_name(h.name)} is not a header that can be set", "") }
+        login.headers.retain({ x => !x.name.eq_ignore_ascii_case(h.name) })
+        login.headers.push(h.clone())
+    }
+    let site = nt.net.Url.blank()
+    if !login.has_sites {
+        let named = url_of(if url.is_empty() { login.url } else { url }, b.options.cwd)
+        site = nt.net.Url.parse(named, .None) ?? nt.net.Url.blank()
+        if !site.is_http() { fail failure("bad_argument", "url must be an address with http or https", "") }
+        if !storage.is_empty() { login.storage.push((site.origin(), storage.to_vec())) }
+        for h in login.headers { if h.name.eq_ignore_ascii_case("cookie") { for c in split_cookies(h.value, site) { login.cookies.push(c.clone()) } } }
+    }
+    let sent = [nt.net.Header { name: h.name.clone(), value: h.value.clone() } for h in login.headers if !h.name.eq_ignore_ascii_case("cookie")]
+
+    // All or nothing, and cookies are what can fail.
+    for c in login.cookies { if try_cookie(c) is .Some(f) { fail f } }
+    set_cookies(b.net, login.cookies)?
+    let key: Result<std.crypto.SipKey, std.os.Errno> = try std.crypto.SipKey.random()
+    let .Ok(sip) = move key else { fail failure("internal", "the system gave no random numbers", "") }
+    for (origin, items) in login.storage {
+        let kept = b.store_of(b.net.with({ mut s => s.context_of(0) }) ?? 0, sip).with() { mut s =>
+            let place = s.place(origin, 0)
+            s.change(place, { mut a => items.all({ x => a.set(x.name, x.value) }) })
+        }
+        if kept == .Some(false) { fail failure("too_big", "localStorage of $origin takes 10 MB at most", "") }
+    }
+    let home = site.origin()
+    if !login.has_sites && (!sent.is_empty() || !headers.is_empty() || login.cookies.is_empty() && login.storage.is_empty()) {
+        let slot = sent.clone()
+        let _ = b.net.with({ mut s => s.set_site_headers(home, std.mem.take(mut slot)) })
+    }
+    if b.options.records {
+        let origin = if login.has_sites { "" } else { home.clone() }
+        // Headers replace those before, and the rest adds to it.
+        let old = b.borrowed.find_index({ x => x.origin == origin })
+        let was = if old is .Some(i) { (b.borrowed[i].has_cookies, b.borrowed[i].has_storage) } else { (false, false) }
+        b.borrowed.retain({ x => x.origin != origin })
+        b.borrowed.push(Borrowed { origin, has_cookies: was.0 || !login.cookies.is_empty(), has_storage: was.1 || !login.storage.is_empty(), headers: [h.name.clone() for h in sent] })
+    }
+    .Text { text: tell_login(login, home, sent) }
+}
+
+/// Reads such a file.
+pub fn read_login(path: str) -> str needs { std.sys.Fs } fails { nt.proto.Failure } {
+    let read: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path.clone())
+    let .Ok(bytes) = move read else { fail failure("not_found", "there is no file $path that can be read", "") }
+    if bytes.len() > MAX_LOGIN { fail failure("bad_argument", "$path is larger than 16 MB", "") }
+    std.text.from_utf8_slice(bytes) ?? { fail failure("bad_argument", "$path is not text", "") }
+}
+
+/// Whether a text of a login says itself which sites it is for.
+pub fn names_sites(text: str) -> bool {
+    let login: Result<Login, nt.proto.Failure> = try parse_login(text, "it")
+    login is .Ok(l) && l.has_sites
+}
+
+/// `source` is what a failure calls it.
+priv fn parse_login(all: str, source: view str) -> Login fails { nt.proto.Failure } {
+    let text = all.trim()
+    let out = Login { url: "", cookies: [], storage: [], headers: [], has_sites: false }
+    if text.is_empty() { return out }
+    if text.starts_with("{") || text.starts_with("[") {
+        let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(text)
+        let .Ok(v) = move parsed else { fail failure("bad_argument", "$source is not valid JSON", "") }
+        read_json(v, source, mut out)?
+        return out
+    }
+    if text.starts_with("curl ") || text.starts_with("curl\t") {
+        read_curl(shell_words(text), mut out)
+        if out.url.is_empty() { fail failure("bad_argument", "$source has no address after curl", "copy it with Copy as cURL (bash)") }
+        return out
+    }
+    for line in text.split("\n") {
+        let l = line.trim()
+        // The first line of a raw request, and HTTP/2's own headers.
+        if l.is_empty() || l.starts_with(":") || l.ends_with("HTTP/1.1") || l.ends_with("HTTP/2") { continue }
+        if read_header(l) is .Some(h) { add_copied(mut out, move h) } else if l.contains("=") && out.headers.is_empty() {
+            // The value of a `Cookie` header, or of `document.cookie`, alone.
+            out.headers.push(nt.proto.NetHeader { name: "Cookie", value: l.clone() })
+        } else { fail failure("bad_argument", "$source is no login that can be read", "give it as Playwright's storageState, Copy as cURL (bash), or lines such as Cookie: a=b") }
+    }
+    out
+}
+
+priv fn read_header(line: view str) -> Option<nt.proto.NetHeader> {
+    let colon = line.find(":") ?? return .None
+    let h = nt.proto.NetHeader { name: line[0..colon].trim(), value: line[colon + 1..].trim() }
+    if is_header_name(h.name) { .Some(h) } else { .None }
+}
+
+priv fn is_header_name(name: view str) -> bool {
+    for b in std.bytes.of_str(name) { if b <= ' ' || b >= 127 || "()<>@,;:\\\"/[]?={}".contains(std.text.from_utf8_lossy([b])) { return false } }
+    !name.is_empty()
+}
+
+/// Whether an agent may set it. The rest is about how a request travels, and would break that.
+priv fn is_sendable(h: nt.proto.NetHeader) -> bool {
+    let low = h.name.lower()
+    is_header_name(h.name) && !(low is "host" | "connection" | "content-length" | "transfer-encoding" | "upgrade" | "te" | "trailer" | "keep-alive" | "accept-encoding") && !h.value.contains("\n") && !h.value.contains("\r") && !h.value.contains("\0")
+}
+
+priv fn add_copied(mut out: Login, move h: nt.proto.NetHeader) {
+    let low = h.name.lower()
+    if NOT_COPIED.contains(" $low ") || low.starts_with("sec-") || low.starts_with("if-") || !is_sendable(h) { return }
+    out.headers.push(move h)
+}
+
+priv fn read_json(v: std.json.Value, source: view str, mut out: Login) fails { nt.proto.Failure } {
+    // Cookies alone, as Puppeteer and extensions write them.
+    if v.is_array() {
+        out.has_sites = true
+        read_cookies(v, source, mut out)?
+        return
+    }
+    let cookies = v.get_view("cookies")
+    let origins = v.get_view("origins")
+    if cookies.is_none() && origins.is_none() {
+        let .Object { keys, values } = v else { return }
+        for i in 0..keys.len() {
+            let .Some(value) = values[i].as_str() else { fail failure("bad_argument", "$source has neither cookies and origins as Playwright's storageState writes them, nor headers with their values", "") }
+            add_copied(mut out, nt.proto.NetHeader { name: keys[i].clone(), value })
+        }
+        return
+    }
+    out.has_sites = true
+    if cookies is .Some(c) { read_cookies(c, source, mut out)? }
+    let .Some(all) = origins else { return }
+    for i in 0..all.len() {
+        let .Some(o) = all.at_view(i) else { continue }
+        let origin = nt.net.Url.parse(json_text(o, "origin"), .None) ?? nt.net.Url.blank()
+        if !origin.is_http() { fail failure("bad_argument", "origin ${i + 1} in $source is not an address", "") }
+        let items: Vec<nt.proto.NetHeader> = []
+        if o.get_view("localStorage") is .Some(list) {
+            for k in 0..list.len() { if list.at_view(k) is .Some(x) { items.push(nt.proto.NetHeader { name: json_text(x, "name"), value: json_text(x, "value") }) } }
+        }
+        out.storage.push((origin.origin(), move items))
+    }
+}
+
+priv fn json_text(v: std.json.Value, key: view str) -> str { v.get_view(key).and_then({ move x => x.as_str() }) ?? "" }
+priv fn json_flag(v: std.json.Value, key: view str) -> bool { v.get_view(key).and_then({ move x => x.as_bool() }) ?? false }
+
+priv fn read_cookies(list: std.json.Value, source: view str, mut out: Login) fails { nt.proto.Failure } {
+    for i in 0..list.len() {
+        let .Some(c) = list.at_view(i) else { continue }
+        let expires = c.get_view("expires").and_then({ move x => x.as_f64() }) ?? c.get_view("expirationDate").and_then({ move x => x.as_f64() }) ?? -1.0
+        let path = json_text(c, "path")
+        let one = nt.proto.Cookie {
+            name: json_text(c, "name"), value: json_text(c, "value"), domain: json_text(c, "domain"), path: if path.is_empty() { "/" } else { path }
+            expires: if expires <= 0.0 { -1.0 } else { expires }, http_only: json_flag(c, "httpOnly"), secure: json_flag(c, "secure")
+            same_site: match json_text(c, "sameSite").lower() { "lax" => "Lax", "strict" => "Strict", "none" | "no_restriction" => "None", _ => "" }
+        }
+        if one.name.is_empty() || one.domain.is_empty() { fail failure("bad_argument", "cookie ${i + 1} in $source has no name or no domain", "") }
+        out.cookies.push(move one)
+    }
+}
+
+/// The parts of a `Cookie` header, as cookies of the site. Such a header doesn't tell what is hidden from scripts, so
+/// nothing is: apps read some of them, such as those against forged requests.
+priv fn split_cookies(value: str, site: nt.net.Url) -> Vec<nt.proto.Cookie> {
+    let out: Vec<nt.proto.Cookie> = []
+    for part in value.split(";") {
+        let p = part.trim()
+        if p.is_empty() { continue }
+        let at = p.find("=") ?? { continue }
+        let name = p[0..at].trim()
+        let low = name.lower()
+        out.push(nt.proto.Cookie {
+            name: move name, value: p[at + 1..].trim(), domain: site.host.clone(), path: "/", expires: -1.0
+            http_only: low.starts_with("__http-") || low.starts_with("__host-http-"), secure: site.scheme == "https" || low.starts_with("__"), same_site: ""
+        })
+    }
+    out
+}
+
+/// Why a cookie can't be set, by its name.
+priv fn try_cookie(c: nt.proto.Cookie) -> Option<nt.proto.Failure> {
+    let host = if c.domain.starts_with(".") { c.domain[1..].clone() } else { c.domain.clone() }
+    let one = nt.net.Cookie { name: c.name.clone(), value: c.value.clone(), domain: "", host_only: false, path: c.path.clone(), expires: .None, secure: c.secure, http_only: c.http_only, same_site: .Unset, made: 0 }
+    if nt.net.sanitize_cookie(one, c.domain).is_some() { return .None }
+    .Some(failure("bad_argument", "$host can't have the cookie ${short_name(c.name)} as it stands there", "check its name, size, path and domain"))
+}
+
+// "Copy as cURL"
+
+/// Splits as a shell does, with `'…'`, `"…"`, `$'…'` and a backslash. Nothing is expanded or run.
+priv fn shell_words(text: view str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word: Vec<u8> = []
+    let has = false
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        let c = text.byte(i)
+        if c == ' ' || c == '\n' || c == '\t' || c == '\r' {
+            if has { out.push(taken_word(mut word)) }
+            has = false
+            i += 1
+        } else if c == '\\' {
+            // Before the end of a line it joins the next one.
+            if i + 1 < n && text.byte(i + 1) != '\n' && text.byte(i + 1) != '\r' {
+                word.push(text.byte(i + 1))
+                has = true
+            }
+            i += 2
+        } else if c == '\'' || c == '"' || c == '$' && i + 1 < n && text.byte(i + 1) == '\'' {
+            let is_ansi = c == '$'
+            let end = if is_ansi { '\'' } else { c }
+            i += if is_ansi { 2u64 } else { 1 }
+            has = true
+            while i < n && text.byte(i) != end {
+                if text.byte(i) == '\\' && i + 1 < n && end == '"' && !is_ansi {
+                    // Only these are special there.
+                    if !(text.byte(i + 1) is '"' | '\\' | '$' | '`') { word.push('\\') }
+                    word.push(text.byte(i + 1))
+                    i += 2
+                } else if text.byte(i) == '\\' && is_ansi && i + 1 < n { i += push_escape(text, i, mut word) } else {
+                    word.push(text.byte(i))
+                    i += 1
+                }
+            }
+            i += 1
+        } else {
+            word.push(c)
+            has = true
+            i += 1
+        }
+    }
+    if has { out.push(std.text.from_utf8_lossy(word)) }
+    out
+}
+
+priv fn taken_word(mut word: Vec<u8>) -> str {
+    let s = std.text.from_utf8_lossy(word)
+    word.clear()
+    s
+}
+
+/// One escape of `$'…'`. Answers how long it is.
+priv fn push_escape(text: view str, at: u64, mut word: Vec<u8>) -> u64 {
+    let c = text.byte(at + 1)
+    if c == 'u' || c == 'x' {
+        let most: u64 = if c == 'u' { 4 } else { 2 }
+        let v: u32 = 0
+        let k: u64 = 0
+        while k < most && at + 2 + k < text.len() {
+            let digit = hex_digit(text.byte(at + 2 + k)) ?? break
+            v = v * 16 + digit
+            k += 1
+        }
+        let s = ""
+        if c == 'x' { word.push(v.to_u8()) } else if v < 0xd800 || v > 0xdfff {
+            s.push_scalar(v)
+            word.push_bytes(std.bytes.of_str(s))
+        }
+        return 2 + k
+    }
+    word.push(match c { 'n' => '\n', 'r' => '\r', 't' => '\t', _ => c })
+    2
+}
+
+priv fn hex_digit(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u32()) }
+    let low = b | 32
+    if low >= 'a' && low <= 'f' { .Some((low - 'a').to_u32() + 10) } else { .None }
+}
+
+/// The headers, cookies and address of a call. What it would send as a body doesn't matter here.
+priv fn read_curl(words: [str], mut out: Login) {
+    let i: u64 = 1
+    while i < words.len() {
+        let w = words[i].clone()
+        i += 1
+        if !w.starts_with("-") {
+            if out.url.is_empty() { out.url = move w }
+            continue
+        }
+        let takes = w is "-H" | "--header" | "-b" | "--cookie" | "--url" | "-u" | "--user" | "-X" | "--request" | "-d" | "--data" | "--data-raw" | "--data-binary" | "--data-urlencode" | "--data-ascii" | "-A" | "--user-agent" | "-e" | "--referer" | "-x" | "--proxy" | "-F" | "--form" | "-o" | "--output" | "-m" | "--max-time"
+        if !takes || i >= words.len() { continue }
+        let value = words[i].clone()
+        i += 1
+        match w {
+            "-H" | "--header" => { if read_header(value) is .Some(h) { add_copied(mut out, move h) } }
+            // Without a `=` it is the name of a file with cookies.
+            "-b" | "--cookie" => { if value.contains("=") { out.headers.push(nt.proto.NetHeader { name: "Cookie", value: move value }) } }
+            "-u" | "--user" => out.headers.push(nt.proto.NetHeader { name: "Authorization", value: "Basic ${std.enc.base64_str(std.bytes.of_str(value), .Standard)}" })
+            "--url" => { out.url = move value }
+            _ => {}
+        }
+    }
+}
+
+// What an agent hears
+
+priv fn short_name(name: view str) -> str {
+    if name.len() <= MAX_LOGIN_NAME { return name.to_owned() }
+    "${name[0..name.floor_char_boundary(MAX_LOGIN_NAME)]}…"
+}
+
+priv fn listed_names(all: [str]) -> str {
+    let some = [short_name(n) for n in all[0..std.num.min(all.len(), MAX_NAMES)]]
+    if all.len() > MAX_NAMES { some.push("${all.len() - MAX_NAMES} more") }
+    std.text.join(some, ", ")
+}
+
+/// Names only.
+priv fn tell_login(login: Login, home: str, sent: [nt.net.Header]) -> str {
+    let lines: Vec<str> = []
+    if !login.has_sites {
+        let parts: Vec<str> = []
+        if !login.cookies.is_empty() { parts.push("cookies ${listed_names([c.name.clone() for c in login.cookies])}") }
+        if !sent.is_empty() { parts.push("headers ${listed_names([h.name.clone() for h in sent])}") }
+        for (_, items) in login.storage { parts.push("localStorage ${listed_names([x.name.clone() for x in items])}") }
+        return if parts.is_empty() { "$home gets no extra headers any more" } else { "$home gets ${std.text.join(parts, "; ")}" }
+    }
+    let hosts: Vec<str> = []
+    for c in login.cookies { if !hosts.contains(c.domain) { hosts.push(c.domain.clone()) } }
+    for h in hosts { lines.push("$h gets cookies ${listed_names([c.name.clone() for c in login.cookies if c.domain == h])}") }
+    for (origin, items) in login.storage { if !items.is_empty() { lines.push("$origin gets localStorage ${listed_names([x.name.clone() for x in items])}") } }
+    if lines.is_empty() { "the file holds no cookies and no localStorage" } else { std.text.join(lines, "\n") }
+}
