@@ -40,46 +40,23 @@ The first run takes the notes. Each later one ends with something like this:
 | `pages`, `leaveOut` | More addresses to read, and folders that tests write into |
 | `notes`, `report` | Where the notes are kept, `node_modules/.cache/nosferatab/affected.json` if you don't say, and a JSON file about each run |
 
-## How do you know that a test would only repeat itself?
+## When is a skip safe?
 
-The first idea is to ask which files a test loads. A builder joins an app into a few files, so every test loads nearly all of
-them, and nearly every test runs after nearly every change.
-
-The second idea is to ask which *functions* ran. V8 counts that by itself. But a test isn't made of functions alone. It fails when
-a style hides its button, when the server answers differently, or when a file appears where there was none.
-
-So take a step back. A test is a chain of looks. It looks at something, and what it sees decides where it looks next. If every
-look would show the same again, the first one shows the same, so the second look is at the same thing, and so on to the end. Then
-the verdict is the same too. That gives the rule:
+A test is a chain of looks, each deciding the next. So:
 
 > A test may be skipped if every look of its last real run was noted with a fingerprint of what it saw at that moment, and all
 > of them are the same now.
 
-```mermaid
-flowchart LR
-  P["The test runs in the browser"] -->|"functions that ran, pages, styles"| N["Notes of this test"]
-  F["Files, and what the server<br/>hands out before the run"] -->|fingerprints| D{"nosferatab affected<br/>all the same?"}
-  N --> D
-  D -->|yes| S["would only repeat itself"]
-  D -->|"no, or not known"| R["has to run, and why"]
-```
-
-Each part of that sentence is there because leaving it out is wrong. The model checker in
-[`decide_tests.blood`](../agent/affected/decide_tests.blood) tries every order of edits, looks and questions in a world of three
-files, against the code that ships. It finds no wrong skip, and it does find one for each of these shortcuts:
-
-| Shortcut | How it goes wrong |
-|---|---|
-| Note only what was found | A file that was missing appears, and is used from then on |
-| Compare with the last commit | A test was skipped, then two commits change and the second one looks harmless |
-| Take the fingerprints at the end | A file changed during the run, so the note describes something the test never saw |
-| Note only what ran, not what was looked at to get there | The choice between two files changes |
-
-The decision has no `needs` in Blood, so the compiler refuses it a clock, a file or a random number.
+Files are too coarse (a bundle is one file, so 82% of tests ran after any change), lines add little. Functions, mapped back
+through source maps, run about half. The model checker in [`decide_tests.blood`](../agent/affected/decide_tests.blood) tries
+every order of edits, looks and questions in a world of three files against the shipped code and finds no wrong skip. It does
+find one for each shortcut: noting only what was found, comparing with the last commit instead of the last run, taking
+fingerprints at the end, or noting only what ran and not what was looked at to get there. The decision has no `needs`, so it
+can't reach a clock, file or random number.
 
 ## What is a look?
 
-The rule is only as good as the notes. So whatever isn't understood finely counts coarsely, and a coarse look only runs more tests.
+Whatever isn't understood finely counts coarsely, which only runs more tests.
 
 | What changed | Which tests run |
 |---|---|
@@ -96,8 +73,6 @@ Some tests can't be followed, and always run: those that failed or needed a seco
 browser context, that have service workers or frames of other sites, or that load scripts from other servers. All tests run if the
 build is older than the sources, or if a file changed while they ran.
 
-Chromium forgets what ran when a page goes, so there a test with two documents always runs. Nosferatab keeps it.
-
 ## What can nobody see from here?
 
 These could make a skip wrong. That is why this only watches for now:
@@ -108,22 +83,9 @@ These could make a skip wrong. That is why this only watches for now:
 - **A browser that a test starts by itself**, and files outside of the folder that it reads.
 - **A source map that is wrong.**
 
-What we tried: a React app with 27 tests on Linux, broken in 51 places, one after the other, with a build and a full run each time.
-33 of the 51 made tests fail, and none of those tests would have been skipped. 58% of the tests would have run on average, 10 of 27 at
-the median. Ten more changes of other kinds, such as a style, the server or a missing build, gave no wrong skip either. Taking the
-notes made the suite about 8% longer.
+On a React app with 27 tests broken in 51 places, none of the 33 failing changes would have been skipped; a median 10 of 27
+tests would have run, and notes cost about 8% of the suite. Before anything is skipped for real, the alarms must stay silent on
+your own app for a while, and the full suite still runs before a merge.
 
-Before anything is skipped for real, the alarms have to stay silent on your own app for a while. Even then the full suite belongs
-before a merge: a skip saves time while you work, and a merge is no place for an assumption.
-
-The notes stay on your computer. They hold names and fingerprints, no contents. Don't take them from a pull request, since
-whoever writes them decides what is skipped.
-
-## Which ways were weighed?
-
-| Way | For | Against |
-|---|---|---|
-| By file, as `playwright test --only-changed` does it | Needs no notes | Follows only what the tests import, not the app behind the server |
-| By loaded script | Simple, no wrong skip in our tries | A bundle is one script, so 82% of the tests ran after a change |
-| By function, as here | About half of the tests | Needs source maps, and everything that isn't a function has to be noted as well |
-| By line or branch | A little finer | A branch that wasn't taken still was a look at its condition. Little gain for more that can go wrong |
+The notes stay on your computer and hold names and fingerprints, no contents. Never take them from a pull request: whoever
+writes them decides what is skipped.
