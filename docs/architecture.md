@@ -95,7 +95,7 @@ pages. So commands are answered while every lane runs a long script. `tools/lane
 **Dialogs.** `alert` stops the script mid-way, so its lane sleeps right there (`app/desk.blood`) and another thread at the
 door brings the answer. Meanwhile **the lane's other contexts wait**, unlike Chromium: a test that opens a dialog in one
 context and works in another of the same lane can hang. Without a driver that enabled `Page`, and over MCP, dialogs
-close at once.
+close at once; an agent gives its yes before the action (`accept`).
 
 ### What if one page misbehaves?
 
