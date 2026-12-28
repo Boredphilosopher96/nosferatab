@@ -2,8 +2,8 @@
 
 <p><img src="docs/assets/nosferatab.svg" alt="Nosferatab" width="560"></p>
 
-**A headless browser for testing web apps with Playwright and coding agents.**<br>
-**Chromium's pixels, up to half Chromium's test time, and answers that name the CSS rule behind a change.**
+**Better browser for agents.**<br>
+**A headless browser that's faster, lighter, and easy on your agent's context.**
 
 [Get started](docs/getting-started.md) · [Examples](examples/README.md) · [Docs](docs/README.md) · [Architecture](docs/architecture.md) · [Contributing](CONTRIBUTING.md)
 
@@ -27,12 +27,15 @@ Macs, or a stable release.
 
 What you get over headless Chromium:
 
+- **A third of the context.** On the same four agent tasks, 1,710 tokens against 5,545 with Playwright's MCP server
+  on headless Chrome. [Details](docs/agent-surface.md#what-it-costs-an-agent).
+- **Up to twice as fast.** A CI suite in 3.18 s instead of 6.37; Superset's suite gains only 10%. [Details](#performance).
+- **A fraction of the memory.** An agent's session peaks at 15 to 19 MB against 166 to 235; Grafana's own tests at 906 MB
+  instead of 2,033.
+- **Reasons, not just pictures.** It names the element that changed, the CSS line that did it, and the React component
+  and file that made it.
 - **The same pixels.** 0 of 2,534,400 pixels differ on the example app; 94.5% of the web platform tests Chromium passes
   pass here. [Details](#how-close-is-it-to-chromium).
-- **Less waiting and memory.** A CI suite in 3.18 s instead of 6.37; Grafana's own tests at 906 MB peak instead of
-  2,033. [Details](#performance).
-- **Reasons, not just pictures.** Owning the engine, it can say which element changed, which CSS line did it, and which
-  React component and file made the element.
 - **Honesty.** When a page uses something unsupported, the answer says so instead of guessing.
 
 ## What an agent gets back
