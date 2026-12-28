@@ -4,8 +4,8 @@
 #   tools/install.sh [--from-ci | --archive FILE] [--to DIR]
 #
 # Without options it builds the program from this checkout, which takes some ten minutes the first time. It takes
-# the version of Blood that this checkout needs if one is in $BLOOD_HOME, ~/.blood/bin or your PATH, and else
-# puts one into $BLOOD_HOME, or ~/.local/blood.
+# the version of Blood that this checkout needs if one is in $BLOOD_HOME, ~/.blood, ~/.blood/bin or your PATH, and
+# else puts one into $BLOOD_HOME, or ~/.local/blood.
 # --from-ci     takes the newest one that GitHub built from main, if someone started such a build in the last
 #               30 days. Needs `gh`, signed in.
 # --archive     takes an archive that tools/release.sh made, and checks its .sha256 file.
@@ -53,7 +53,7 @@ if [ $from = build ]; then
   cd "$here"
   version=$(sed -n 's/^ver=//p' tools/install-blood.sh)
   blood=
-  for b in "${BLOOD_HOME:+$BLOOD_HOME/blood}" "$HOME/.blood/bin/blood" "$HOME/.local/blood/blood" "$(command -v blood || true)"; do
+  for b in "${BLOOD_HOME:+$BLOOD_HOME/blood}" "$HOME/.blood/blood" "$HOME/.blood/bin/blood" "$HOME/.local/blood/blood" "$(command -v blood || true)"; do
     if [ -n "$b" ] && [ -x "$b" ] && [[ $("$b" --version 2>/dev/null) == "blood $version "* ]]; then blood=$b; break; fi
   done
   if [ -n "$blood" ]; then

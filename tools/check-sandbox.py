@@ -12,14 +12,19 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 program = os.path.abspath(sys.argv[1])
 is_mac = sys.platform == "darwin"
-# Not a temporary folder, because those are open.
 root = pathlib.Path("out/sandbox-check").resolve()
+# The sandbox leaves /tmp and $TMPDIR open, so nothing below them could show that a folder is closed.
+if is_mac and root.is_relative_to("/private/tmp"):
+    sys.exit("check-sandbox: this checkout is below /tmp, which the sandbox leaves open. Run it from another folder.")
 shutil.rmtree(root, ignore_errors=True)
 work, outside = root / "work", root / "outside"
 work.mkdir(parents=True)
 # In the working folder on purpose, which pages may read.
 home = work / "home"
 outside.mkdir()
+# One of its own, because the checkout itself can be below the usual one.
+(root / "tmp").mkdir()
+os.environ["TMPDIR"] = str(root / "tmp")
 failed = []
 
 
