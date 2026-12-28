@@ -396,7 +396,7 @@ depends on one machine sits behind a small interface with a portable version and
 | Waiting | `native/poll/nt_poll.h` | kqueue | epoll | Which events come |
 | HTTP and TLS | `nt.net.Fetcher` | libcurl, and `nt_http.c` for loopback | The same | What the page gets |
 | Installed fonts | The font calls in `nt_sk.h` | CoreText | fontconfig and FreeType, both inside the program | Only the rules. The fonts are others |
-| Sandbox, key store, folders | `native/guard` | Seatbelt, Keychain | None, and a key in a file | Nothing. It must say what is missing |
+| Sandbox, key store, folders | `native/guard` | Seatbelt, Keychain | seccomp with a process that opens files, and a key in a file | Nothing. It must say what is missing |
 
 The machine is chosen at build time (`Link` in `package.blood`, `@target(os: ...)`, `std.os.target()`, `#if` in C), so
 nothing is decided at run time. What pages see (user agent, default fonts) belongs in per-system tables, not conditions.
@@ -416,7 +416,7 @@ Authority: the pinned Chromium, then the standard, then our taste.
 
 Pages load third-party code, so treat them as hostile.
 
-- On macOS the process is sandboxed, and passwords stay in a second process no page code reaches ([sign-ins](sign-ins.md)).
+- The process is sandboxed, and passwords stay in a second process no page code reaches ([sign-ins](sign-ins.md)).
 - Page-derived keys use `std.SecureMap`; nesting, counts and lengths are bounded; arithmetic on page data saturates (`Lu`)
   or wraps on purpose.
 - A page can replace any function our JavaScript calls, so what it may not know never reaches JavaScript: cross-site

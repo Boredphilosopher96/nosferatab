@@ -25,6 +25,11 @@ void nt_v8_text_read(uint64_t, uint8_t *, size_t);
 void nt_v8_text_drop(uint64_t);
 void nt_net_use_texts(uint64_t (*)(const uint8_t *, size_t), void (*)(uint64_t, uint8_t *, size_t), void (*)(uint64_t));
 void nt_v8_use_snapshot(const uint8_t *data, size_t len);
+#ifdef __linux__
+void nt_guard_use_early(void (*)(void), void (*)(void));
+void nt_sk_font_list(void);
+void nt_sk_font_list_wait(void);
+#endif
 /* From tools/build.sh. The first of its two builds has none. */
 #ifdef NOSFERATAB_SNAPSHOT
 __asm__(
@@ -162,6 +167,9 @@ int main(int argc, char **argv) {
   }
   nosferatab_trap_source(blood_last_trap_msg);
   nt_v8_use_reserve(nosferatab_large_rest);
+#ifdef __linux__
+  nt_guard_use_early(nt_sk_font_list, nt_sk_font_list_wait);
+#endif
   nt_net_use_texts(nt_v8_text_keep, nt_v8_text_read, nt_v8_text_drop);
 #ifdef NOSFERATAB_SNAPSHOT
   nt_v8_use_snapshot(snapshot, (size_t)(snapshot_end - snapshot));

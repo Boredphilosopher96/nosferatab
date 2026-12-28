@@ -1,5 +1,9 @@
 # Changelog
 
+## Next
+
+- **Linux:** pages run in a sandbox there too, from Linux 5.9 on.
+
 ## 0.1.1
 
 - **Linux:** one file that needs no libraries, with Homebrew or [one `curl` line](https://github.com/Boredphilosopher96/nosferatab/blob/main/docs/getting-started.md#without-homebrew)
