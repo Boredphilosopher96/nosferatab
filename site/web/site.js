@@ -90,6 +90,22 @@ async function scene(module, box, changed = () => {}) {
   return { set(field, value) { ui.set(field, value); later() }, ui }
 }
 
+// The film opens over the page and loads only then. Without this, or in a new tab, the link leads to the file.
+$('.watch').addEventListener('click', (e) => {
+  if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return
+  e.preventDefault()
+  const box = document.body.appendChild(Object.assign(document.createElement('dialog'), { className: 'cinema', ariaLabel: 'The film' }))
+  const film = Object.assign(document.createElement('video'), { src: e.currentTarget.href, poster: 'film.png', controls: true, playsInline: true })
+  const shut = Object.assign(document.createElement('button'), { type: 'button', ariaLabel: 'Close the film' })
+  shut.addEventListener('click', () => box.close())
+  // An empty video stops loading.
+  box.addEventListener('close', () => { film.removeAttribute('src'); film.load(); box.remove() })
+  box.append(film, shut)
+  box.showModal()
+  film.focus()
+  film.play().catch(() => {})
+})
+
 async function start() {
   const [module] = await Promise.all([
     WebAssembly.compileStreaming(fetch('site.wasm')),
