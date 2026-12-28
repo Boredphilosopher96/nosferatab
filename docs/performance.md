@@ -1,14 +1,10 @@
 # Performance
 
-Goals, measured figures, where the speed comes from, every cache with what it saves, and how to measure.
+Goals, figures, where the speed comes from, every cache, and how to measure.
 
-An agent's loop is change, load or update, look, decide: one start, a few loads, many small updates with a look after each.
-So what matters is the *second* frame and the *cost of one more page*, not throughput.
-
-**Goal:** in everything an agent does, twice as fast as the faster of Lightpanda and Chromium, in no more memory than now,
-with the same picture. Matching the faster one is the minimum. Speed means latency: every moment an agent waits, video
-included. A benchmark that misses is a bug or is explained here. The older goal of ten times Chromium stands where it is
-stricter.
+**Goal:** in everything an agent does (load, act, look, record), twice as fast as the faster of Lightpanda and Chromium,
+with the same picture and no more memory. Matching the faster one is the minimum. A benchmark that misses is a bug or is
+explained here. What counts is latency of the *next* frame and the cost of *one more* page, not throughput.
 
 ## Figures in the README
 
@@ -38,171 +34,98 @@ The first two rows come from `harness/perf/loop`; its [README](../harness/perf/l
 
 ## Where the speed comes from
 
-**Round trips and setup, not the engine.** A server that answers every command at once shows the floor no browser can go
-below. A seven-step session (connect, open, navigate, evaluate, click, read a style, close) takes 7.1 ms with Lightpanda and
-still 2.2 ms with no browser; the shop page (11 commands, 5 requests) 4.0 and 1.7 ms. Half of Lightpanda leaves us 1.4 ms
-of the session and 0.3 ms of the shop page. Hence:
+**Round trips and setup, not the engine.** A seven-step CDP session takes 7.1 ms with Lightpanda and still 2.2 ms against a
+server that answers every command at once, so half of Lightpanda leaves 1.4 ms. Hence: a blank page is kept ready (opening
+is 3.2 of those 7.1 ms); one native command replaces many round trips of 0.1 ms each; garbage collection and refills happen
+while idle.
 
-1. **Have the page ready before it is asked for.** Opening is 3.2 of Lightpanda's 7.1 ms; a pool of blank pages refilled
-   while idle makes it a lookup.
-2. **Remove round trips.** Each costs 0.1 ms before anyone works. One native command that opens, waits, acts and answers
-   replaces 11. Playwright's CDP can't be shortened, so there we approach the floor and publish it beside our figure.
-3. **Never make a page wait for housekeeping.** Garbage collection and pool refills happen while idle.
-
-**Steps Chromium takes that we skip.** Blink lays out a changed element in 0.014 ms, and we won't do it in 0.0014. Yet an
-agent that changes a class and asks for a picture waits 17 to 33 ms for Chromium, which worked a hundredth of that. The
-rest is waiting for the next 60 Hz frame, passing it between processes, copying it back and compressing it. Of 176 MB for
-one page, the page's process holds 49.
+**Steps Chromium takes that we skip.** Blink lays out a changed element in 0.014 ms, but an agent waits 17 to 33 ms for the
+picture: the next 60 Hz frame, passing it between processes, copying and compressing it.
 
 | Chromium does | We do |
 |---|---|
 | Waits for a frame tick | Draws when asked |
 | Hands pixels from process to process | Rasters and encodes in the process that has the page |
 | Compresses the whole picture each time | Keeps compressed bands and redoes the changed ones |
-| Holds a full frame, tiles and their copies | Holds one band per raster thread, and frees it after the picture |
+| Holds a full frame, tiles and their copies | Holds one band per raster thread, freed after the picture |
 | Starts five processes before the first page | Starts one, and V8 only when a page has script |
 
 **Memory comes from sharing V8.** Fifty small scripted pages cost V8 110 MB with an isolate each, 83 MB with compressed
-pointers, and 26 MB when eight pages share an isolate and garbage is collected after loading.
+pointers, 26 MB with eight pages per isolate and a collection after loading.
 
-### Where it can't
+**Where we can't win.** V8 is the same code in Chromium and Lightpanda, so a page's own JavaScript time and heap are equal
+(a plain loop: 38 ms in all three). Our memory advantage shrinks as the page's heap grows: 15x smaller than Chromium with
+no extra heap per page, 4x at 10 MB, 1.8x at 40 MB. V8 and one small scripted page take at least 5.3 MB. DOM work in
+Chromium is already 2 to 7 times faster than Lightpanda; matching it is the goal.
 
-**V8 is the same code in both browsers,** so time in a page's own JavaScript, and the heap its objects need, are equal.
-Lightpanda, also on V8, has the same limit: a plain loop takes 38 ms in all three. With many pages open, the Mac figures
-give about `(38 + H) / (2.5 + H)` for a page with `H` MB of JavaScript heap beyond the small test page's:
+## Targets
 
-| Extra JavaScript heap per page | Memory against Chromium |
-|---|---|
-| None | 15x smaller |
-| 2 MB | 9x |
-| 10 MB, a mid-sized app | 4x |
-| 40 MB | 1.8x |
-
-**One scripted page has a floor.** With compressed pointers, V8 and one small scripted page take 5.3 MB, the first system
-font 1 to 3 MB. Chromium's tenth is 6.7 MB and half of Lightpanda is 5.8 MB; we expect 8 to 9 MB, about 8x and 1.4x
-smaller. A page without script never starts V8 and can meet both.
-
-**DOM work is already fast in Chromium:** selecting, walking and building cost 2 to 7 times less there than in Lightpanda.
-Matching Chromium is the goal, and already more than twice Lightpanda.
-
-So the tenth is a gate for time from command to picture and for memory with several pages open. For script-heavy pages it
-covers everything outside V8's heap, and we publish the total beside it.
-
-## Baseline
-
-M1 Max, 2026-12-25, `harness/perf`. All runs and how quiet the machine was: [the results](../harness/perf/results/2026-12-25-m1-max.md).
-Memory is physical footprint summed over all processes.
+From the M1 Max baseline of 2026-12-25 ([all runs](../harness/perf/results/2026-12-25-m1-max.md)). Lightpanda draws only
+text, so we never compare pictures with it.
 
 | What | Chromium | Lightpanda | Our goal |
 |---|---|---|---|
 | Launch to a screenshot on disk, blank page | 230 ms | cannot | 23 ms |
-| The same, page with web font, shadow, rounded corners | 259 ms | cannot | 26 ms |
 | Launch, load a scripted page, print its DOM, exit | 235 ms | 26.7 ms | 13 ms |
-| Load a scripted page in a new context, 11 commands | 74 ms | 3.2 to 4.0 ms | 2.0 ms. The floor is 1.7 ms |
-| The same as one native command | cannot | cannot | 1 ms |
-| Seven-step session over CDP | 65 ms | 7.1 ms | 3.6 ms. The floor is 2.2 ms |
+| Load a scripted page in a new context, 11 commands | 74 ms | 3.2 to 4.0 ms | 2.0 ms (floor 1.7) |
+| Seven-step session over CDP | 65 ms | 7.1 ms | 3.6 ms (floor 2.2) |
 | Change to the video frame that shows it | 16.6 ms | cannot | 2.5 ms |
-| Crawl 939 pages, 10 at a time, per page | 3.4 ms | 0.45 ms | 0.23 ms |
 | Change a class and take a screenshot, 1,000 elements | 50 ms | cannot | 5 ms |
-| Change a class and read a box, over CDP | 0.30 ms | 0.11 ms | as near the floor of about 0.1 ms as we can |
-| Memory, one scripted page | 67 MB | 11.6 MB | 8 MB. Half is 5.8 MB, and V8 alone takes 5.3 |
-| Memory, 10 pages | 432 MB | 35 MB | 17.5 MB |
+| Memory, one scripted page | 67 MB | 11.6 MB | 8 MB |
 | Memory, 50 pages | 1,974 MB | 136 MB | 68 MB |
 | Build, walk, select, parse 20,000 rows in the page | 37 ms | 119 ms | 37 ms |
 
-Lightpanda draws only text (no backgrounds, borders, images or page fonts), so we never compare pictures with it.
+Per stage, for 1,000 elements, load / change a class: parse 0.3 ms; style 0.5 / 0.02; layout 0.7 / 0.03; paint 0.2 /
+0.05; raster 1280x720 on four threads 0.8 / 0.3; PNG 0.7 / 0.3; sum 3.3 / 0.8 ms. An element costs 220 bytes (node 32,
+text 24, style 4, layout 100, display list 40, other 20). Each package tests its share. A target that proves wrong is
+changed here with the measurement that showed it.
 
-## Fixed costs and what is put off
+## Work put off
 
-- **V8's interfaces are built on first use.** V8 from process start to the end of a small script with 120 interfaces, on
-  the Mac: 4.9 ms and 11.1 MB with all on the global object, 3.3 ms and 8.7 MB from a startup snapshot, 2.4 ms and 5.8 MB
-  built when a script first names each. V8's memory switches save at most 0.3 MB and are left alone.
-- **The first system font** costs 5.8 ms, more than V8, so it loads on its own thread, only when a page uses one.
-- **A new context gets nothing set up,** since every page pays for it. JavaScript-written web APIs are stand-ins in V8's
-  template (`Late` in `engine/script/js.blood`); first use runs the script that makes its group. The fetch library finishes
-  only classes a page sees. The program carries a 0.5 MB snapshot of a new context, made by `tools/build.sh` so it can't
-  differ from the program: copying it takes 7 million instructions against 13 to build one (V8's bare context: 4). A
-  snapshot with the setup scripts run would cost 0.12 MB per page, more than it saves. The snapshot holds the document's
-  classes, a `div`, a style and a click, each used once, because V8 sorts a class's methods on first use, a third of the
-  first click's instructions in every page.
-- **Answers don't wait.** After a click, new styles and a frame that only checks what is under the pointer and whether the
-  focused element keeps focus wait for the driver's next question, up to 0.5 ms (`Realm.put_off_check`). Further input lets
-  them go first.
-- **Loads don't wait.** A document is parsed up to its first script before its page has a script world
-  (`Page.begin_ahead`), so the server works on style sheets meanwhile. No command finds the page in that state, and a driver
-  with a per-document script gets the plain order. Once every web font a style names has arrived, `load` doesn't wait for
-  layout, which follows after 0.5 ms or when asked (`Page.lay_out_owed`). That took a quarter off the time to `load` on the
-  one-card page.
+- **V8 interfaces are built when a script first names one**: 2.4 ms and 5.8 MB, against 4.9 ms and 11.1 MB with all on the
+  global object.
+- **The first system font** (5.8 ms) loads on its own thread, only when a page uses one.
+- **A new context sets up nothing.** Web APIs written in JavaScript are stand-ins until used (`Late` in
+  `engine/script/js.blood`). A 0.5 MB snapshot of a new context, made by `tools/build.sh`, already holds a `div`, a style
+  and a click used once, because V8 sorts a class's methods on first use.
+- **Answers don't wait** for the hover check after a click, up to 0.5 ms (`Realm.put_off_check`).
+- **Loads don't wait.** A document is parsed up to its first script before it has a script world (`Page.begin_ahead`);
+  `load` doesn't wait for layout once web fonts arrived (`Page.lay_out_owed`).
 
 ## What one step costs on a heavy app
 
-A React dashboard with 5,000 rows, a virtual table and canvas charts (`harness/perf/dashboard`); an agent acts, waits two
-animation frames as Playwright does, and takes a screenshot. Linux x64, median, ms:
+A React dashboard with 5,000 rows, a virtual table and canvas charts (`harness/perf/dashboard`): act, wait two animation
+frames as Playwright does, take a screenshot. Linux x64, median, ms:
 
 | Step | Before | Now | Chromium | What it was |
 |---|---|---|---|---|
-| Load until ready | 390 | 250 | 280 | V8 left line numbers out while compiling, and compiled the 2.7 MB bundle again for each `Error` that a framework made |
-| Hover a chart | 34 | 10 | 150 | Two ticks of a 60 Hz display that nobody looks at |
-| Scroll the table | 33 | 15 | 134 | The same, and a full garbage collection after every pause: 22 to 45% of a step's instructions |
+| Load until ready | 390 | 250 | 280 | V8 compiled the 2.7 MB bundle again for each `Error` a framework made |
+| Hover a chart | 34 | 10 | 150 | Two ticks of a 60 Hz display nobody looks at |
+| Scroll the table | 33 | 15 | 134 | The same, plus a full garbage collection after every pause |
 
-**Pauses between steps.** After 2 s idle, a page above 64 MB used to get V8's most thorough collection, which repeats until
-it finds nothing and forgets what V8 learned about the code. With 50,000 rows and 3 s pauses, 14 steps took 28.5 s of CPU,
-11.3 of it in pauses; Chromium 12. Now V8 only starts marking on its other threads then, and the thorough collection waits
-for 30 s of silence: 14.5 s. The price is memory during short pauses: 1,300 MB at most instead of 300 (Chromium 1,650).
+None was a slow loop. Look for work nobody needs before making work faster. What removed the waiting, and where it must
+not apply:
 
-None of these was a slow loop. Look for work nobody needs before making work faster:
+- **Thorough collection waits for 30 s of silence**, not 2 s, since it forgets what V8 learned about the code. Costs memory
+  during short pauses (1,300 MB at most against 300; Chromium 1,650).
+- **Frames without a wait** (`Timeline.hurry`): for 8 frames after a command the page clock jumps to the next frame. The
+  page still sees 16.7 ms frames. Not while a request is open or something moves in a recording; a timer that came early
+  waits for the system clock between driver steps (`Realm.take_timers`).
+- **Known files with the page** (`engine/net/ahead.blood`): scripts, sheets and fonts an address needed last time are
+  requested with the page; each context still downloads them. Off with a driver answering requests, a disabled cache, a
+  service worker or a profile; `--no-early-requests` turns it off.
+- **Short timers without a wait** (`HEAD_START` in timers.blood): from page start to first input the clock skips timers,
+  300 ms in all, because Playwright's polling just misses React's lazy parts. Not after input, within 15 ms of a command, or
+  with a request, worker, frame or recorded motion.
+- **Questions that wait here** (`agent/driver/looks.blood`): an assertion not yet true is kept by the driver and answered
+  once true or after 400 ms, instead of Playwright polling at 20, 50, 100, 100, then 500 ms. Recognized by the function's
+  text; unknown ones answer as before.
+- **Thin LTO**: Blood inlines nothing across files without `--lto thin`, which saves 14 to 23% of instructions. `--pgo`
+  adds nothing.
 
-- **Frames without a wait** (`Timeline.hurry`). For 8 frames after a command, the page clock jumps to the next frame when
-  the page waits for nothing else. The page still sees frames 16.7 ms apart, and its timers, `Date` and `performance.now()`
-  move along. Not while a request is open (servers don't hurry) or something moves in a recording; 1 frame while a button is
-  held, since pages time drags. Between driver steps, a timer that came early this way waits for the system clock
-  (`Realm.take_timers`): an app that takes focus 200 ms after a click must not do it mid-steps that Chromium finishes first.
-  No timer waits while the driver only awaits a script's promise, while one of its looks is kept (`turn_ahead`), or once
-  page and driver were still for 15 ms.
-- **Known files with the page** (`engine/net/ahead.blood`). Each test opens the app in a new context with an empty cache, so
-  it waits one round trip after another as scripts load scripts. The browser remembers which scripts, style sheets and fonts
-  an address needed last time and requests them with the page. Each context still downloads them, so none is stale, and
-  events, HAR and resource timing begin when the page asks. Off when a driver answers requests or disables the cache, with a
-  service worker, and with a profile. Files the page stopped using are forgotten; only the server can notice them. Over
-  HTTP/1.1 at most four requests run when an early one starts, leaving the page two connections; otherwise Grafana's data
-  waited behind 70 files. `--no-early-requests` turns it off.
-- **Short timers without a wait** (`HEAD_START` in timers.blood). React holds back a lazily loaded part for up to 300 ms
-  after a placeholder shows; Playwright polls after 20, 50, 100, 100, then 500 ms, so it just missed it and waited half a
-  second more. From page start to first input, the clock skips timers, 300 ms in all. Not after input (a search field waits
-  for the last key), not within 15 ms of a command (a test asking right after a load sees the placeholder), and not with a
-  request or connection open, a worker, a frame, or motion in a recording. A 27-test suite went from 14.9 to 12.2 s.
-- **Questions that wait here** (`agent/driver/looks.blood`). An assertion not yet true, or an action on a missing element,
-  makes Playwright poll after 20, 50, 100, 100, then every 500 ms: what appears after 280 ms is seen after 770. The question
-  only reads, so the driver keeps it, re-asks whenever the page settles, and answers once true or after 400 ms. Meanwhile
-  nobody acts, so the page clock moves to its next timer, also after input, by at most 1 s per question. Errors go out at
-  once, other commands proceed, same limits as above. It recognizes Playwright's functions by their text; unknown ones are
-  answered as before. The same 27 tests: 7.2 s without videos (Chromium 16.1); with videos and traces 10.5 instead of 15.0 s
-  (Chromium 18.5); with 4 workers, two failing tests and retries 6.9 instead of 8.4 (Chromium 10.5). What remains is mostly
-  server answers and Playwright's video encoder.
-- **The compiler sees the whole program.** Blood inlines nothing across source files without `--lto thin`; with it a page
-  takes 14 to 23% fewer instructions. `--pgo` adds nothing.
-
-## What a read from JavaScript costs
-
-A call into the engine costs about 90 ns, mostly the crossing. So C++ answers what it can from the columns the engine lends
-([architecture](architecture.md)). Linux x64, ns per read, 10,000 elements:
-
-| Read | Before | Now | Chromium |
-|---|---|---|---|
-| `className` | 91 | 15 | 17 |
-| `id` | 91 | 26 | 34 |
-| `tagName`, `nodeName` | 103 | 11 | 24 |
-| `localName` | 91 | 10 | 12 |
-| `getAttribute('data-i')`, another value on each element | 152 | 27 | 47 |
-| `hasAttribute` | 130 | 15 | 27 |
-| `title`, read over and over | 91 | 27 | 19 |
-| `title`, the first time | 110 | 40 | 900 |
-| `list[i]` with `list.length` | 200 | 18 to 23 | 20 to 23 |
-| `for (const e of list)`, per element | 310 | 83 | 77 |
-| `[...list]`, per element | 328 | 3 | 3 |
-
-Chromium keeps a JavaScript string per attribute value: slow first read, quick after. We make a new string each time,
-except for `class`.
+**Reads from JavaScript.** A call into the engine costs about 90 ns, mostly the crossing, so C++ answers simple getters
+(`className`, `id`, `tagName`, `getAttribute`, list indexing) from the engine's columns directly: 10 to 30 ns, at or below
+Chromium.
 
 ## Caches
 
@@ -235,100 +158,26 @@ column: largest figure for ordinary pages, then for the page made for it.
 
 Kept state that isn't a cache:
 
-- **The last frame's layout.** Unchanged boxes keep their results and their fragment-tree rows; that is the design, and a
-  full layout must give the same. Without the results, 36 layouts after small changes took over 3 times as much; without
-  the rows, 120 took 55% more. All is dropped when it grows to three times its first size plus 8,192 rows, or when over
-  4,096 nodes joined and they are three quarters of the page (`is_mostly_new`): continuing built every box twice, and 6,000
-  new paragraphs went from 58 to 34 ms, 6,000 table rows from 93 to 65.
-- **Reused lists,** so layout doesn't allocate: 16 paragraphs and 8 line breakers. They save 0.3 to 0.9%.
-- **A canvas's font.** Setting the font it already has does nothing; without that, 45% more for a script that sets the same
-  font before each measurement.
-- **JavaScript strings for atoms** (`Names` in `native/v8/nt_v8_internal.h`): an atom never changes text, so nothing goes
-  stale. At most one per atom, only for tags and `class` values a script read. The table of names scripts pass to
-  `getAttribute` stops at 1,024.
+- **The last frame's layout.** Unchanged boxes keep results and fragment rows; a full layout must give the same. Dropped
+  when it grows to three times its first size plus 8,192 rows, or when most of the page is new (`is_mostly_new`).
+- **Reused lists** in layout: 16 paragraphs, 8 line breakers.
+- **A canvas's font**: setting the same font does nothing.
+- **JavaScript strings for atoms** (`Names` in `native/v8/nt_v8_internal.h`): one per atom a script read; names passed to
+  `getAttribute` stop at 1,024.
 
-Removed: a table of tag names and one of recently met names hid a slow lookup; 10,000 table rows as `innerHTML` took 46 ms
-instead of 27 without one. A compile-time table (`base/known.blood`) replaced both and is quicker. A second table of
-installed fonts in front of the one above saved 0 to 0.7%.
-
-## How each stage stays cheap
-
-| Cost | Approach |
-|---|---|
-| Starting V8 | Only when a page has script or an agent evaluates some, on its own thread, each interface built when first used |
-| Starting system fonts | Only when a page uses one, on its own thread while the page loads |
-| Opening a page | An idle lane keeps the next blank page ready |
-| Reading the DOM from script | V8 fast calls that read the node table directly, for the getters a profile shows |
-| Matching selectors | Rules bucketed by rightmost id, class or tag; ancestor filter as in Blink; style sharing between like siblings |
-| Recomputing after a change | Invalidation sets built from the selectors, so `.open` touches only what it can affect |
-| Layout | Results cached by constraint space and kept between layouts. Only changed boxes and their neighbors are laid out again, with the same result as a full layout (`engine/layout/kept.blood`); only what changed is copied into the fragment tree while every fragment keeps its row (`patch.blood`) |
-| `@scope` | Scope roots for the element and its ancestors, by sheet and rule, inherited from the parent; they last one matcher, so one unchanged document |
-| Shaping | A cache by word, font and size, as in Blink |
-| Painting | Display list pieces kept per stacking context; only tiles whose content changed are drawn |
-| Encoding | PNG bands compressed separately and in parallel; unchanged bands aren't recompressed |
-| Allocation | Columns that grow and are reused; no per-node allocation in style, layout or paint |
-
-## Budgets
-
-Targets set before the first measurement. Measured results are [above](#what-one-step-costs-on-a-heavy-app) and in the
-[README](../README.md#performance). A target that proves wrong is changed here, with the measurement that showed it.
-
-| Step | Load 1,000 elements | Change a class |
-|---|---|---|
-| Command in, answer out | 0.1 ms | 0.1 ms |
-| Parse | 0.3 ms | |
-| Style | 0.5 ms | 0.02 ms |
-| Layout | 0.7 ms | 0.03 ms |
-| Paint | 0.2 ms | 0.05 ms |
-| Raster, 1280x720, four threads | 0.8 ms | 0.3 ms |
-| PNG, four threads | 0.7 ms | 0.3 ms |
-| **Sum** | **3.3 ms** | **0.8 ms** |
-
-| What | Target |
-|---|---|
-| Command start to PNG on disk, page without script | 11 ms. The gate is 23 ms |
-| The same with script | 15 ms at first, then 11 ms. V8's own 5 ms must overlap fetch and parse |
-| New context, with a blank page ready | 2.5 ms |
-| `evaluate 1`, measured at the socket | 0.06 ms |
-| Simple DOM getter from JavaScript | 10 ns |
-| Script time of a page | No slower than Chromium |
-
-**Memory.** [Architecture](architecture.md) budgets a process at 16 MB with 10 contexts and 56 MB with 50. V8's share,
-measured on the Mac with empty DOM stand-ins:
-
-| V8's footprint | 1 context | 10 contexts | 50 contexts |
-|---|---|---|---|
-| Four to an isolate, garbage collected after each load | 5.2 MB | 10.1 MB | 32 MB |
-| The same without that collection | | 13.2 MB | |
-| An isolate each | 5.3 MB | 19.8 MB | 83 MB |
-
-| Ours | One context | Each more |
-|---|---|---|
-| Document, styles, fragments, display list of 1,000 elements | 0.22 MB | 0.22 MB |
-| Fonts, glyphs, network, thread stacks | 1.5 MB | 0.25 MB at most |
-
-Band buffers are freed when the picture is done, so they aren't listed. **An element's 220 bytes:** node 32, text 24, style
-reference 4, layout result and cache 100, display list 40, the rest 20. Each package tests its share.
+Removed: tables of tag names and recent names hid a slow lookup; the compile-time table `base/known.blood` is quicker.
 
 ## Measuring
 
 - **Time:** `blood bench` for a package, `harness` for the browser. Compare ratios with Chromium on one machine. CI runners
-  are too noisy for absolute times, so CI gates on instruction and allocation counts (`blood profile --compare`), which
-  repeat.
+  are too noisy for absolute times, so CI gates on instruction and allocation counts (`blood profile --compare`).
 - **Memory:** physical footprint (`task_info`) summed over all processes, for Chromium too. Resident size counts shared
-  pages twice. Footprint omits clean shared code, so Mac figures are lower than Linux ones, for both browsers.
-- **In the product:** stage times are always on (a clock read per stage costs nothing); `perf` reports them to agents.
-- **Script costs** are always recorded (`engine/script/trace.blood`): the line that forced a layout, the line that changed
-  the page before it, and tasks of 50 ms or more. A stack walk takes 1 to 2 us, so after the first 100 forced layouts only
-  a random one in 16 is traced. Setting a width and reading it back 20,000 times took 146 ms without the record, 196 ms
-  with every layout traced, and no more than without it when sampled (Linux x64, three runs each).
-- **What a viewer sees** (`engine/page/watch.blood`) is tracked only during a profile or timeline, since the page must be
-  laid out whenever Chromium would show it. Layout shifts score as in Chromium: on 45 of 47 small pages the sum matches to
-  six digits. Shadows and outlines are slightly off. Without scroll anchoring, a page growing above a scrolled view shifts
-  here and not in Chromium.
-- **A timeline** (`engine/page/record.blood`) has every task, parse, script, call, timer, frame, event, style, layout and
-  paint with start and end, and the calling lines of each forced layout. It runs only between `Browser.start_record` and
-  `Browser.take_record`, across navigations. It lacks garbage collection, raster and network times.
+  pages twice. Footprint omits clean shared code, so Mac figures are lower than Linux ones for both browsers.
+- **In the product:** stage times are always on; `perf` reports them. Script costs are always recorded
+  (`engine/script/trace.blood`); after 100 forced layouts only one in 16 is traced, which keeps it free.
+- **Layout shifts** (`engine/page/watch.blood`) are tracked only during a profile or timeline, and match Chromium on 45 of
+  47 small pages. **A timeline** (`engine/page/record.blood`) runs only between `Browser.start_record` and
+  `Browser.take_record`, and lacks garbage collection, raster and network times.
 
 ## Rules
 

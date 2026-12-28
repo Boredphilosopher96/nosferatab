@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Chooses the next batch. Runs from main with a token that can only read, and runs no code of any pull
-# request. Outputs: base, batch [{n, sha, squash, mac}], count, prefixes [0..count] and
+# request. Outputs: base, batch [{n, sha, squash, mac, tested}], count, prefixes [0..count] and
 # drops [{n, sha, why}].
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
@@ -13,6 +13,15 @@ base=$(git rev-parse HEAD)
 git update-ref refs/remotes/origin/main "$base"
 batch='[]' drops='[]'
 drop() { echo "#$1: $3"; drops=$(jq -c --argjson n "$1" --arg sha "$2" --arg why "$3" '. + [{n: $n, sha: $sha, why: $why}]' <<< "$drops"); }
+
+# tested COMMIT: what the green run of a pull request had checked out, its merge with the main of that moment.
+# ci.yml leaves that commit's name behind. Prints nothing when it isn't known, and then the queue tests everything.
+tested() {
+  local run
+  run=$(gh api "$api/actions/workflows/ci.yml/runs?head_sha=$1&event=pull_request&per_page=100" \
+    -q '[.workflow_runs[]] | max_by(.id) | select(.conclusion == "success") | .id') || return 0
+  [ -z "$run" ] || gh api "$api/actions/runs/$run/artifacts" -q '[.artifacts[].name | select(test("^passed-[0-9a-f]{40}$"))][0] // "" | ltrimstr("passed-")' || true
+}
 
 # Who set the label and when, oldest first.
 line=$(for n in $(gh api --paginate "$api/issues?labels=queue&state=open&per_page=100" -q '.[] | select(.pull_request) | .number'); do
@@ -49,8 +58,8 @@ while IFS=$'\t' read -r _ n actor; do
   if needs_mac "$sha" && [ "$state" != passed ]; then drop "$n" "$sha" "it needs a pass on macOS"; continue; fi
 
   if [ "$(jq length <<< "$batch")" -ge $limit ]; then break; fi # The rest stays in line.
-  next=$(jq -c --argjson n "$n" --arg sha "$sha" --arg mac "$mac" --argjson squash "$(jq '[.labels[].name] | index("squash") != null' <<< "$pr")" \
-    '. + [{n: $n, sha: $sha, squash: $squash, mac: $mac}]' <<< "$batch")
+  next=$(jq -c --argjson n "$n" --arg sha "$sha" --arg mac "$mac" --arg tested "$(tested "$sha")" --argjson squash "$(jq '[.labels[].name] | index("squash") != null' <<< "$pr")" \
+    '. + [{n: $n, sha: $sha, squash: $squash, mac: $mac, tested: $tested}]' <<< "$batch")
   if .github/queue/combine.sh "$base" "$next" > /dev/null; then
     batch=$next
   elif .github/queue/combine.sh "$base" "$(jq -c '.[-1:]' <<< "$next")" > /dev/null; then

@@ -2,7 +2,7 @@
 
 ## Install
 
-You need a Mac with an M chip and macOS 15 or later.
+Needs an Apple silicon Mac with macOS 15 or later.
 
 ```sh
 brew install boredphilosopher96/tap/nosferatab
@@ -25,13 +25,12 @@ git clone https://github.com/Boredphilosopher96/nosferatab
 nosferatab/tools/install.sh
 ```
 
-The script builds the program in the folder you cloned, in some ten minutes the first time, and puts one file,
-`nosferatab`, into `~/.local/bin`. `--to DIR` chooses another folder. It says where everything goes before it writes:
+The script builds in the cloned folder, about ten minutes the first time, and puts one file, `nosferatab`, into
+`~/.local/bin` (`--to DIR` for another). Before writing, it says where everything goes:
 
-- The compiler for [Blood](https://github.com/anomalyco/blood), in which Nosferatab is written, goes into
-  `~/.local/blood`, unless you have the right version already.
-- About 1.5 GB of libraries and objects goes into the cloned folder. You can delete it afterwards.
-- Blood and cargo keep their caches where they always do, in `~/.blood` and `~/.cargo`.
+- The [Blood](https://github.com/anomalyco/blood) compiler goes into `~/.local/blood`, unless the right version is there.
+- About 1.5 GB of libraries and objects stay in the cloned folder; delete it afterwards if you like.
+- Blood and cargo keep their caches in `~/.blood` and `~/.cargo`.
 
 At the end it runs `nosferatab doctor`.
 
@@ -42,8 +41,8 @@ At the end it runs `nosferatab doctor`.
 claude mcp add nosferatab -- nosferatab mcp
 ```
 
-Start your app and ask, for example: *Open localhost:5173 with nosferatab. Does the filter work, and does
-anything look wrong?*
+Start your app and ask, for example: *Open localhost:5173 with nosferatab. Does the filter work, and does anything look
+wrong?*
 
 ## Use it with other MCP clients
 
@@ -58,7 +57,7 @@ Most take this in their settings:
 }
 ```
 
-If the client can't find `nosferatab`, give the full path, which `command -v nosferatab` prints.
+If the client can't find `nosferatab`, give the full path from `command -v nosferatab`.
 
 ## Use it with your Playwright tests
 
@@ -68,14 +67,14 @@ Let Playwright start it. In `playwright.config.js`:
 use: { launchOptions: { executablePath: '/opt/homebrew/bin/nosferatab' } }
 ```
 
-Or start it yourself with `nosferatab serve --port 9222`, and connect:
+Or start `nosferatab serve --port 9222` yourself and connect:
 
 ```js
 const browser = await chromium.connectOverCDP('http://127.0.0.1:9222');
 ```
 
-Nearly all of Playwright works, and [What each tool answers](agent-surface.md) says more about it. Pages have no WebRTC, `MediaRecorder`, Web
-Audio, WebGPU or streamed video yet.
+Nearly all of Playwright works; [the agent surface](agent-surface.md#playwright) has details. Pages have no WebRTC,
+`MediaRecorder`, Web Audio, WebGPU or streamed video.
 
 Homebrew's program is there. For another one, `command -v nosferatab` prints the path.
 
@@ -106,8 +105,8 @@ Put steps in a file, here `first.json`:
 }
 ```
 
-`nosferatab run first.json` does them, and prints what each one answers. It stops with exit code 1 when a step fails,
-or when an answer doesn't contain the text in `expect`. `nosferatab help tools` lists the tools and their arguments.
+`nosferatab run first.json` runs them and prints each answer. It exits 1 when a step fails or an answer lacks the `expect`
+text. `nosferatab help tools` lists tools and arguments.
 
 For one picture of a page:
 
@@ -128,11 +127,9 @@ All use [one small app](../examples/app).
 
 ## When something looks wrong
 
-**Is it the page or the browser?** `open` and `screenshot` name what Nosferatab doesn't support yet and the page
-uses: `may differ from Chromium: …` and `scripts may act differently: …`. If nothing is named, it is probably
-the page.
-
-To be sure, compare with an installed Chromium or Chrome:
+**Page or browser?** `open` and `screenshot` name what the page uses that Nosferatab doesn't support yet:
+`may differ from Chromium: …` and `scripts may act differently: …`. If nothing is named, it is probably the page. To be
+sure, compare with an installed Chromium or Chrome:
 
 ```sh
 nosferatab compare http://localhost:5173/ --reference chromium --out compared
@@ -140,15 +137,16 @@ nosferatab compare http://localhost:5173/ --reference chromium --out compared
 
 It lists the elements that differ and why, and saves both pictures in `compared`.
 
-**Is the page empty?** Look at `logs` and `requests`.
+**Empty page?** Look at `logs` and `requests`.
 
-**Can it not read a file?** On macOS it runs in a sandbox, which opens only the working folder and temporary
-folders. `--files DIR` opens one more.
+**Can't read a file?** On macOS the sandbox opens only the working folder and temporary folders; `--files DIR` opens one
+more.
 
 ## Signing on macOS
 
-macOS asks Apple only about files that something marked as downloaded, such as a browser. Homebrew doesn't mark what a formula downloads, and
-neither does a build of your own.
+macOS asks Apple only about files that a browser marked as downloaded. Homebrew doesn't mark what a formula downloads, and
+a build of your own isn't marked either. To give a build to others, `tools/release.sh` packs it into `out/archive` and
+`tools/install.sh --archive FILE` installs it. What each way costs:
 
 | Way | Cost | What you trust |
 |---|---|---|
@@ -157,13 +155,13 @@ neither does a build of your own.
 | `tools/install.sh --from-ci` | A minute, and [gh](https://cli.github.com), signed in. Works only if someone started the workflow "release build" in the last 30 days | GitHub's build of `main`, checked by checksum |
 | Signed and checked by Apple | An Apple Developer account, 99 US dollars a year. Not done yet | Apple's check, also for a download with a browser |
 
-After an upgrade, macOS asks once more before the program may read secrets that you stored in the Keychain, because its signature has no name.
+After an upgrade, macOS asks once more before the program may read secrets you stored in the Keychain, because its
+signature has no name.
 
-If you did download it with a browser, macOS lets you allow this one program in System Settings, under Privacy &
-Security. Don't switch its checks off.
+If you downloaded it with a browser, allow this one program in System Settings, Privacy & Security. Don't switch the
+checks off.
 
 ## Licenses
 
-Nosferatab's own code is under the MIT license. Some parts are not, among them Blink's default style sheets and code
-that translates files of Blink, which are under the LGPL. `nosferatab licenses` prints all the texts and lists those
-files. Read it before you pass a built program on.
+Nosferatab's own code is MIT. Some parts are not, among them Blink's default style sheets and code translated from Blink
+files, which are LGPL. `nosferatab licenses` prints all texts and lists those files; read it before passing a build on.

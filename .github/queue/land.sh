@@ -52,11 +52,28 @@ git update-ref refs/remotes/origin/main "$BASE"
 mapfile -t trees < <(.github/queue/combine.sh "$BASE" "$BATCH" "$good")
 git checkout -q "$BASE"
 main=$BASE
+# follow COMMIT PLACE: goes on from a main that moved, when what is left of the batch from that place on, put on top of
+# it, still passes by what was tested.
+follow() {
+  local i new
+  git fetch -q origin "$1"
+  mapfile -t new < <(.github/queue/combine.sh "$1" "$(jq -c ".[$2:$good]" <<< "$BATCH")")
+  git checkout -q "$BASE"
+  [ ${#new[@]} = $((good - $2)) ] || return 1
+  for i in "${!new[@]}"; do same_to_tests "${trees[$(($2 + i))]}" "${new[$i]}" || return 1; done
+  for i in "${!new[@]}"; do trees[$2 + i]=${new[$i]}; done
+  main=$1
+}
 for i in $(seq 0 $((good - 1))); do
   IFS=$'\t' read -r n sha method mac < <(jq -r ".[$i] | [.n, .sha, (if .squash then \"squash\" else \"merge\" end), .mac] | @tsv" <<< "$BATCH")
-  # What was tested assumes everything before it, so stop at the first surprise. The rest stays in line.
+  # What was tested assumes everything before it, so stop at the first surprise. The rest stays in line. A merge that no
+  # test covers, such as docs, is none.
   now=$(gh api "$api/git/ref/heads/main" -q .object.sha)
-  if [ "$now" != "$main" ]; then echo "main moved to $now"; retry=true; break; fi
+  if [ "$now" != "$main" ]; then
+    echo "main moved to $now"
+    if ! follow "$now" "$i"; then retry=true; break; fi
+    echo "nothing that the tests cover changed, so the round still counts"
+  fi
   pr=$(gh api "$api/pulls/$n")
   if ! jq -e --arg sha "$sha" --arg repo "$GITHUB_REPOSITORY" '.state == "open" and (.draft | not) and .head.sha == $sha
       and .head.repo.full_name == $repo and .base.ref == "main" and ([.labels[].name] | index("queue") != null)' <<< "$pr" > /dev/null; then
@@ -67,7 +84,9 @@ for i in $(seq 0 $((good - 1))); do
   landed=$(jq -c --argjson n "$n" '. + [$n]' <<< "$landed")
   echo "#$n is in main as $main"
   git fetch -q origin "$main"
+  # Someone may have merged in the same second.
   if [ "$(git rev-parse "$main^{tree}")" != "${trees[$i]}" ]; then
-    echo "::error::main at $main is not what was tested"; exit 1
+    if ! same_to_tests "${trees[$i]}" "$main"; then echo "::error::main at $main is not what was tested"; exit 1; fi
+    if ! follow "$main" $((i + 1)); then retry=true; break; fi
   fi
 done

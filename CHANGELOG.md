@@ -16,7 +16,8 @@ nosferatab doctor
 - **Apps behind a sign-in**: `session` and `--state` take the headers, cookies and storage of a real login, from "Copy as cURL" or
   Playwright's `storageState`. Agents don't see the values.
 - **Servers that fail**: `mock` answers a request, fails it or holds it.
-- **Tests from a session**: `test` writes what an agent did as a Playwright test, and `state` gets back to a saved place.
+- **Tests from a session**: `test` writes what an agent did as a Playwright test, and `state` gets back to a saved place. That lasts as
+  long as its login, and `session` takes a fresh one.
 - **Playwright tests** run as they are: set `executablePath`, or connect over the Chrome DevTools Protocol.
 - **Deployments** can be compared page by page, with a report for a pull request.
 - **Proof**: screenshots, and videos of a test with a picture of its key moments.

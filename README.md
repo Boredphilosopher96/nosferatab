@@ -2,7 +2,8 @@
 
 <p><img src="docs/assets/nosferatab.svg" alt="Nosferatab" width="560"></p>
 
-**A fast, light headless browser for testing web apps, written in [Blood](https://github.com/anomalyco/blood).**
+**A headless browser for testing web apps with Playwright and coding agents.**<br>
+**Chromium's pixels, up to half Chromium's test time, and answers that name the CSS rule behind a change.**
 
 [Get started](docs/getting-started.md) · [Examples](examples/README.md) · [Docs](docs/README.md) · [Architecture](docs/architecture.md) · [Contributing](CONTRIBUTING.md)
 
@@ -16,35 +17,59 @@
 > **Nosferatab is young and will change a lot.**
 > It needs a Mac with an M chip and macOS 15 or later. Linux x86-64 works for development and tests only.
 
-## Why another browser?
+## Should you use it?
 
-**An agent changed some CSS. How does it find out, in well under a second, whether the page still looks right?**
+**Yes, if** you run Playwright tests against your own web app, or have a coding agent check its changes in a browser, on
+an Apple silicon Mac. Your tests run unchanged; point `executablePath` at it.
 
-Headless Chromium gives it the right pixels, but through many processes and a compositor made for a person at a
-screen, and the answer is a picture without a reason. Browsers made for scraping are quick because they leave out nearly
-all rendering, so they can't answer the question at all.
+**No, if** you need scraping, WebRTC, Web Audio, WebGPU, decoded video (a `<video>` shows only its poster), Windows, Intel
+Macs, or a stable release.
 
-Nosferatab keeps Chromium's *result* and drops its *machinery*. It uses the parts where only the same code gives the same
-answer, such as V8 and Skia, and has its own engine for everything between: HTML, CSS, layout, painting and the DOM.
-Because it owns that engine, it can say *what* changed, *where*, and *which rule* did it.
+What you get over headless Chromium:
 
-## Features
+- **The same pixels.** 0 of 2,534,400 pixels differ on the example app; 94.5% of the web platform tests Chromium passes
+  pass here. [Details](#how-close-is-it-to-chromium).
+- **Less waiting and memory.** A CI suite in 3.18 s instead of 6.37; Grafana's own tests at 906 MB peak instead of
+  2,033. [Details](#performance).
+- **Reasons, not just pictures.** Owning the engine, it can say which element changed, which CSS line did it, and which
+  React component and file made the element.
+- **Honesty.** When a page uses something unsupported, the answer says so instead of guessing.
 
-- **Runs your Playwright tests as they are.** Nearly all of Playwright works. Set `executablePath`, or connect over the Chrome DevTools Protocol.
-- **Speaks MCP.** Agents get [19 tools](docs/agent-surface.md#commands-for-agents) with short answers, to save tokens: `open`, `act`,
-  `snapshot`, `screenshot`, `style`, `layout`, `diff`, `perf` and more.
-- **Explains visual changes.** `diff` names the element, the property, and the file and line, not only the region.
-- **Knows your React components.** `layout` and `style` say which component made an element, in which file, and why it rendered again.
-- **Checks a whole page in one call.** `check` looks at phone and desktop width, light and dark, and answers only what is wrong.
-- **Works behind a sign-in.** Agents and tests can use the [cookies, headers and storage](docs/getting-started.md#use-a-login-that-you-already-have) of a real login.
-- **Turns a session into a test.** `test` writes what an agent did as a Playwright test. `mock` answers for a server, and `state` gets back to a saved place.
-- **Compares deployments.** One command checks two addresses page by page and writes a report for your pull request.
-- **Handles heavy apps.** Virtual tables, canvas charts and WebGL. Grafana's and Superset's own test suites run on it.
-- **Finds out why a page is slow.** `perf` names the script line that costs the most, and what to do about it.
-- **Records proof.** Video of a test, with one picture of its key moments, because an agent can't watch a video.
-- **Keeps passwords away from agents.** The `sign_in` tool uses [stored secrets](docs/sign-ins.md) without showing them to the agent or
-  to the page's scripts. On macOS, pages run in a sandbox.
-- **Never guesses silently.** When a page uses something unsupported, the answer says so.
+## What an agent gets back
+
+A 1280x720 screenshot costs an agent about 1,200 tokens and explains nothing; a `layout` answer costs a tenth of that.
+These point at the fix. From the [example app](examples/README.md):
+
+`diff` against a baseline, after a CSS change:
+
+```text
+button.export e43
+  padding-top 6px -> 12px, src/toolbar-v2.css:22 .export
+```
+
+`check`, one call at phone and desktop width, light and dark:
+
+```text
+2 problems at 390 and 1280 px, light and dark (which look the same)
+scrolls sideways:
+  button.export e36 reaches x=394 of 390. It is a flex item of div.toolbar that starts from the size of its content. [390 px]
+low contrast:
+  button.export e36 "Export" 4.0, needs 4.5: #0a0a0a on #dc1f3a, assets/toolbar.css:1 .export
+```
+
+`layout` on an element of a production React build:
+
+```text
+component Cell (src/Table.tsx:4) in Row in Table in App
+written at src/Table.tsx:15
+last rendered again because of Row's useState #1: false -> true, with the same props
+```
+
+Other [tools](docs/agent-surface.md#commands-for-agents) cover the rest of a debugging loop: `mock` makes an API fail,
+hang or return fixed data; `session` reuses a login copied from your own browser; `state` returns to a bug nine clicks
+deep in one call; `test` saves what the agent clicked through as a Playwright test; `perf` names the script line that
+makes a page slow; `video` records proof for a pull request. `sign_in` logs in with a
+[stored secret](docs/sign-ins.md) that neither the agent nor the page's scripts ever see.
 
 ## Quick start
 
@@ -55,9 +80,7 @@ nosferatab doctor localhost:5173       # does it work here, and with your app?
 
 [Getting started](docs/getting-started.md) has other ways to install, such as building it yourself, and help when something looks wrong.
 
-### With Playwright
-
-Your tests stay the same. Name the program where Chromium's would be:
+**Playwright:** keep your tests, change one line.
 
 ```js
 // playwright.config.js
@@ -66,57 +89,33 @@ export default {
 };
 ```
 
-### With a coding agent
+**Claude Code**, or [another MCP client](docs/getting-started.md#use-it-with-other-mcp-clients):
 
 ```sh
 claude mcp add nosferatab -- nosferatab mcp
 ```
 
-Then ask, for example: *Open localhost:5173 with nosferatab. Does the filter work, and does anything look wrong?*
-[Other MCP clients](docs/getting-started.md#use-it-with-other-mcp-clients) work too.
+Then ask: *Open localhost:5173 with nosferatab. Does the filter work, and does anything look wrong?*
 
-### From the command line
-
-```sh
-# A picture of a page, with boxes, styles and a report
-nosferatab capture http://localhost:5173 --out shot
-
-# The steps in a file, with what each must answer
-nosferatab run steps.json
-
-# What a deployment changed
-nosferatab compare https://app.example https://preview.app.example --out check
-
-# A server for whatever speaks the Chrome DevTools Protocol
-nosferatab serve --port 9222
-```
-
-`nosferatab --help` lists all commands.
+**Command line and CI:** `capture` (picture, boxes, styles), `run steps.json` (steps with expected answers), `compare A B`
+(what a deployment changed, as a report for the pull request), `serve --port 9222` (CDP for Puppeteer and others).
+`nosferatab --help` lists all.
 
 ## How close is it to Chromium?
 
 <img src="docs/assets/compare.png" alt="The example app drawn by Chromium 161 and by Nosferatab. They look identical.">
 
-In these two pictures of the [example app](examples/README.md), on Linux at double resolution, not one of 2,534,400 pixels
-differs. That is one page, so here is the whole state on
-27 December 2026, against the pinned Chromium 161:
+Against the pinned Chromium 161, on 27 December 2026:
 
 | Check | Result |
 |---|---|
+| The example app above, Linux, double resolution | 0 of 2,534,400 pixels differ |
 | Boxes and computed styles of all [rendering fixtures](harness/README.md) | All equal |
-| Pictures of those fixtures, on Linux | 182 of 192 match |
+| Pictures of those fixtures, on Linux | 182 of 192 match; the harness shows what differs in the rest |
 | [Web platform tests](https://web-platform-tests.org) that this Chromium passes | 94.5% pass (52,543 of 55,576 files over HTTP) |
 
-Continuous integration holds every match, so a change that loses one fails. Web Audio, WebRTC, MediaSource, WebCodecs, WebAuthn and speculation
-rules are left out of the web platform tests' count.
-
-### What is missing
-
-- **No WebRTC, `MediaRecorder`, Web Audio, streaming video or WebGPU.**
-- **A `<video>` shows only its poster.** It keeps time and fires all its events, but no picture is decoded.
-- **Apple silicon only.** Other chips and systems come later.
-
-`capture` names whatever else a page uses and Nosferatab lacks. To check a page yourself, run
+CI holds every match, so a change that loses one fails. Web Audio, WebRTC, MediaSource, WebCodecs, WebAuthn and
+speculation rules are left out of the web platform tests' count. Check your own page:
 `nosferatab compare URL --reference chromium --out compared`.
 
 ## Performance
@@ -126,12 +125,13 @@ rules are left out of the web platform tests' count.
   <img src="docs/assets/benchmark-light.png" alt="Bar chart of Nosferatab's time and peak memory beside Chromium's. The figures are in docs/performance.md.">
 </picture>
 
-These are whole tasks, not micro-benchmarks, so most include Playwright, the app's server and the app's own JavaScript, which take
-the same time in any browser. That is why the gain depends on your suite: from half of Chromium's time to nine tenths of it here.
-[All figures](docs/performance.md#figures-in-the-readme), with their caveats and how to repeat them.
+These are whole suites, so they include Playwright, the app's server and the app's own JavaScript, which take the same
+time in any browser. Your gain depends on how much of your suite is the browser: from half of Chromium's time down to nine
+tenths here, where Superset's suite mostly waits on Superset's server.
+[All figures](docs/performance.md#figures-in-the-readme), with caveats and how to repeat them.
 
-For agents, short answers matter as much. Four small tasks took 243 to 721 tokens, and 1,028 to 2,314 with Playwright's own MCP
-server on Chrome. [How that was measured](docs/agent-surface.md#what-it-costs-an-agent).
+For agents, four small tasks took 243 to 721 tokens, against 1,028 to 2,314 with Playwright's own MCP server on Chrome.
+[How that was measured](docs/agent-surface.md#what-it-costs-an-agent).
 
 ## How it works
 
@@ -156,30 +156,25 @@ flowchart LR
   class F,H,S,L,D own
 ```
 
-The question behind the design was which steps can be written again and still give the identical result. Parsing, style, layout and paint
-order can, since standards or Chromium's own algorithms define them. JavaScript, glyphs and antialiasing can't, because there the code *is* the
-definition. So the first group is a new engine in [Blood](https://github.com/anomalyco/blood), a young systems language, and the second is the same V8, Skia, HarfBuzz and ICU that Chromium has.
-
-What the new engine leaves out is where the time goes in a headless Chromium: waiting for the next frame of a display that nobody looks at, passing it
-between processes, and compressing the whole picture again after a small change.
-
-[Architecture](docs/architecture.md) has the options that were weighed and their trade-offs.
+Where only the same code gives the same result (JavaScript, glyphs, antialiasing), it uses Chromium's own V8, HarfBuzz,
+ICU and Skia. Where standards and Blink's algorithms define the result (parsing, style, layout, paint order), it has its
+own engine in [Blood](https://github.com/anomalyco/blood), which is why it can explain what it drew. The time it saves is
+what headless Chromium spends on a display nobody watches: waiting for frames, passing them between processes, and
+recompressing whole pictures after small changes. [Architecture](docs/architecture.md) weighs the alternatives.
 
 ## Contributing
 
-Bug reports, pages that look different from Chromium, and pull requests are welcome.
-
-- [CONTRIBUTING.md](CONTRIBUTING.md) takes you from a clone to a first pull request.
-- [Open an issue](https://github.com/Boredphilosopher96/nosferatab/issues/new/choose) for a bug or an idea.
-- [SECURITY.md](SECURITY.md) says how to report a security problem in private.
+[CONTRIBUTING.md](CONTRIBUTING.md) goes from a clone to a first pull request. The most useful
+[issue](https://github.com/Boredphilosopher96/nosferatab/issues/new/choose) is a page that renders differently from
+Chromium. Security problems: [SECURITY.md](SECURITY.md).
 
 ## License
 
-Nosferatab's own code is under the [MIT license](LICENSE). Not everything in it is: some parts are copied or ported from Chromium, and
-those from older files of Blink stay under the LGPL. [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) says which, and
-`nosferatab licenses` prints all the texts. Read them before you pass a built program on.
+Nosferatab's own code is [MIT](LICENSE). Parts copied or ported from Chromium keep their terms, and those from older Blink
+files stay LGPL. [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) says which, and `nosferatab licenses` prints all texts;
+read them before passing a built program on.
 
 Thanks to the people behind [Chromium](https://www.chromium.org), [V8](https://v8.dev), [Skia](https://skia.org),
 [HarfBuzz](https://harfbuzz.github.io), [ICU](https://icu.unicode.org), [Playwright](https://playwright.dev),
-[web-platform-tests](https://web-platform-tests.org) and [Blood](https://github.com/anomalyco/blood). Nosferatab is an independent project. It isn't an
-official Blood project, or affiliated with any of the others.
+[web-platform-tests](https://web-platform-tests.org) and [Blood](https://github.com/anomalyco/blood). Nosferatab is an
+independent project, not an official Blood project, and not affiliated with any of the others.
