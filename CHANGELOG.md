@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.1
+
+- Clicks land on SVG that is drawn outside its `svg` element, such as the edges of React Flow, and in the middle of its lines.
+- A click right after an app has drawn something with `content-visibility: auto` no longer misses it.
+- `DOMDebugger.getEventListeners` works over the Chrome DevTools Protocol.
+- `nosferatab recheck` runs the Playwright tests that failed last again, here and in Chromium, and says for each whether your app or
+  Nosferatab is at fault.
+
 ## 0.1.0
 
 The first release: a headless browser for agents that build and test web apps. It draws pages as Chromium 161 does and

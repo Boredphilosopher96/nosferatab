@@ -63,5 +63,9 @@ if (!/chrom/i.test(path.basename(browser))) {
   assert.match(ours, /only here[^›]*$/, told.stdout)
   assert.match(theirs, /everywhere\n[^›]*$/, told.stdout)
   assert.match(flaky, /once$/, told.stdout)
+  const affected = spawnSync(process.execPath, [path.join(HERE, '../../tools/affected/check.mjs'), browser], { stdio: 'inherit', timeout: 180_000 })
+  assert.equal(affected.status, 0, 'the reporter for affected tests is wrong')
+  const replay = spawnSync(process.execPath, [path.join(HERE, '../../tools/replay/check.mjs'), browser], { stdio: 'inherit', timeout: 180_000 })
+  assert.equal(replay.status, 0, 'strict replay is wrong')
 }
 console.log(`ok: ${tests.length} tests, with a picture, a video and a trace of the one that failed first`)
