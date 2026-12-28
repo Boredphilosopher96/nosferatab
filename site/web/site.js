@@ -7,8 +7,8 @@ import { pictures } from './pictures.js'
 // These scenes are small, so blood-ui draws them on a 2D canvas, and no visitor pays for five GPU devices.
 Object.defineProperty(navigator, 'gpu', { value: undefined, configurable: true })
 
-const SCENE = { mirror: 0, code: 1 }
-const FIELD = { scene: 0, split: 5, copies: 6, copied: 7 }
+const SCENE = { mirror: 0, code: 1, runs: 2 }
+const FIELD = { scene: 0, tab: 4, split: 5, copies: 6, copied: 7 }
 const still = matchMedia('(prefers-reduced-motion: reduce)').matches
 const $ = (selector, from = document) => from.querySelector(selector)
 
@@ -95,10 +95,16 @@ async function start() {
     WebAssembly.compileStreaming(fetch('site.wasm')),
     document.fonts.load('400 14px "Geist Mono"'),
   ])
-  document.documentElement.classList.add('js')
+  document.documentElement.classList.add('ready')
   const box = (name) => $(`[data-scene=${name}]`)
 
-  await pictures(module, still)
+  const { race, night } = await pictures(module, still)
+  let run = 0
+  const runs = await scene(module, box('runs'), (ui) => {
+    const i = ui.get(FIELD.tab)
+    if (i !== run) race.choose(run = i)
+  })
+  race.turn = (i) => runs.set(FIELD.tab, run = i)
 
   const mirror = box('mirror'), figure = $('#mirror')
   Object.assign(mirror, { role: 'slider', tabIndex: 0, ariaLabel: 'How much of the page Chromium drew', ariaValueMin: '0', ariaValueMax: '100' })
@@ -115,21 +121,65 @@ async function start() {
   })
 
   // The picture can be dragged as well as the slider under it.
+  let touched = false
   const pull = (e) => {
     const r = figure.getBoundingClientRect()
+    touched = true
     split.set(FIELD.split, Math.min(100, Math.max(0, Math.round((e.clientX - r.left) / r.width * 100))))
   }
-  figure.addEventListener('pointerdown', (e) => { if (!e.button) { figure.setPointerCapture(e.pointerId); pull(e) } })
-  figure.addEventListener('pointermove', (e) => { if (figure.hasPointerCapture(e.pointerId)) pull(e) })
+  // A magnifier stands over the pointer: left of it Chromium's pixels, right of it ours.
+  const lens = figure.appendChild(Object.assign(document.createElement('span'), { className: 'lens', innerHTML: '<i></i><i></i>' })), LARGE = innerWidth > 760 ? 3 : 2
+  const halves = [...lens.children].map((e, i) => {
+    const img = figure.querySelectorAll('img')[i]
+    e.style.cssText = `background-image:url(${img.getAttribute('src')});background-size:${1920 * LARGE}px ${1320 * LARGE}px`
+    return [e, i]
+  })
+  const magnify = (e) => {
+    const r = figure.getBoundingClientRect(), size = lens.offsetWidth, [x, y] = [e.clientX - r.left, e.clientY - r.top]
+    const inside = x > 0 && x < r.width && y > 0 && y < r.height
+    figure.classList.toggle('near', inside)
+    if (!inside) return
+    // A finger would hide what it points at.
+    const lift = e.pointerType === 'mouse' ? 0 : size * 0.75
+    lens.style.transform = `translate(${x - size / 2}px,${y - size / 2 - lift}px)`
+    // Near an edge it shows what is next to it, never nothing.
+    const at = (v, long) => Math.max(size / 2 / LARGE, Math.min(long - size / 2 / LARGE, Math.round(v * long))) * LARGE
+    for (const [half, i] of halves) half.style.backgroundPosition = `${size / 2 * (1 - i) - at(x / r.width, 1920)}px ${size / 2 - at(y / r.height, 1320)}px`
+  }
+  figure.addEventListener('pointerdown', (e) => { if (!e.button) { figure.setPointerCapture(e.pointerId); pull(e); magnify(e) } })
+  figure.addEventListener('pointermove', (e) => {
+    const holds = figure.hasPointerCapture(e.pointerId)
+    if (holds) pull(e)
+    if (holds || e.pointerType === 'mouse') magnify(e)
+  })
+  for (const type of ['pointerleave', 'pointercancel']) figure.addEventListener(type, () => figure.classList.remove('near'))
+  figure.addEventListener('pointerup', (e) => { if (e.pointerType !== 'mouse') figure.classList.remove('near') })
+  mirror.addEventListener('pointerdown', () => { touched = true })
+  // It moves once by itself, so nobody takes it for two pictures.
+  if (!still) new IntersectionObserver(([e], me) => {
+    if (!e.isIntersecting) return
+    me.disconnect()
+    const began = performance.now()
+    const move = (now) => {
+      const t = Math.min(1, (now - began) / 2600)
+      if (touched) return
+      split.set(FIELD.split, Math.round(50 + Math.sin(t * Math.PI * 2) * 34 * (1 - t * 0.4)))
+      if (t < 1) requestAnimationFrame(move)
+    }
+    requestAnimationFrame(move)
+  }, { threshold: 0.7 }).observe(figure)
 
   let copies = 0
-  await scene(module, box('code'), (ui) => {
+  const code = await scene(module, box('code'), (ui) => {
     if (ui.get(FIELD.copies) === copies) return
     copies = ui.get(FIELD.copies)
     navigator.clipboard?.writeText($('.coffin code').textContent)
+    night.fall()
+    if (still) setTimeout(() => code.set(FIELD.copied, 0), 3000)
   })
+  night.over = () => code.set(FIELD.copied, 0)
 }
 start().catch((error) => {
-  document.documentElement.classList.remove('js')
+  document.documentElement.classList.remove('js', 'flight')
   console.error(error)
 })
