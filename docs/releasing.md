@@ -14,7 +14,11 @@ For whoever publishes a version. A release is a GitHub release `vVERSION` and on
      `tools/homebrew/publish.sh --linux LINUX-ARCHIVE ARCHIVE COMMIT` checks both, and with `--write` publishes them.
 3. `tools/homebrew/add-to-tap.sh VERSION` shows what it would write. With `--write` it adds or updates `nosferatab.rb`, as
    one commit, and touches nothing else in the tap.
-4. Try it: `brew install boredphilosopher96/tap/nosferatab`, or `brew upgrade nosferatab`, then `nosferatab doctor`.
+4. Try it: start the workflow "try the published release" for Linux. On a Mac run `brew upgrade nosferatab`, then
+   `nosferatab doctor`.
+
+**To publish right after a merge,** build both archives from the last commit of the pull request. `publish.sh` takes them for
+the merge commit if nothing that goes into the program differs.
 
 **A crash stops a release.** The crash line says where in the program it happened. The workflow prints the function and keeps
 the unstripped program. When something ends without a reason, run it with `MallocScribble=1` on macOS or
