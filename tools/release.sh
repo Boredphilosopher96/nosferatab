@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Packs the program for other machines: out/archive/nosferatab-VERSION-SYSTEM.tar.gz and its SHA-256.
+#
+#   tools/release.sh [--built PROGRAM]     (default: builds the program first)
+#
+# The archive holds one program, which needs nothing beside it, and the licenses, which the program also
+# prints with `nosferatab licenses`. It publishes nothing.
+#
+# On macOS tools/sign-mac.sh signs it, without a name by default. With SIGN_IDENTITY set to a "Developer ID
+# Application" certificate in the Keychain, it is signed with that, as Apple's notarization asks. Nobody has tried
+# that yet.
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+export PATH="${NT_BLOOD:-$HOME/.local/blood}:$PATH"
+
+program=''
+if [ "${1:-}" = --built ]; then program=${2:?name the program}; shift 2; fi
+[ $# = 0 ] || { echo "usage: tools/release.sh [--built PROGRAM]" >&2; exit 2; }
+
+if [ -z "$program" ]; then
+  program=out/nosferatab
+  tools/build.sh "$program"
+fi
+
+case "$(uname -sm)" in
+  "Darwin arm64") system=macos-arm64 ;;
+  "Linux x86_64") system=linux-x64 ;;
+  *) echo "tools/release.sh: no release for $(uname -sm)" >&2; exit 1 ;;
+esac
+version=$("$program" --version | awk '{ print $2 }')
+name=nosferatab-$version-$system
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir "$work/$name"
+cp "$program" "$work/$name/nosferatab"
+cp LICENSE "$work/$name/"
+
+if [ $system = macos-arm64 ]; then
+  strip -x "$work/$name/nosferatab" 2>/dev/null
+  tools/sign-mac.sh "$work/$name/nosferatab" ${SIGN_IDENTITY:+"$SIGN_IDENTITY"}
+  # Anything outside the system's own folders wouldn't be there on another Mac.
+  other=$(otool -L "$work/$name/nosferatab" | tail -n +2 | awk '{ print $1 }' | grep -vE '^/(usr/lib|System/Library)/' || true)
+  [ -z "$other" ] || { echo "tools/release.sh: the program needs $other" >&2; exit 1; }
+else
+  strip "$work/$name/nosferatab"
+fi
+"$work/$name/nosferatab" licenses > "$work/$name/THIRD-PARTY-LICENSES.txt"
+
+mkdir -p out/archive
+rm -f out/archive/nosferatab-*-$system.tar.gz*
+tar -C "$work" -czf "out/archive/$name.tar.gz" "$name"
+cd out/archive
+if command -v sha256sum >/dev/null; then sha256sum "$name.tar.gz"; else shasum -a 256 "$name.tar.gz"; fi > "$name.tar.gz.sha256"
+echo "$name.tar.gz: $(($(wc -c < "$name.tar.gz") / 1000000)) MB, the program is $(($(wc -c < "$work/$name/nosferatab") / 1000000)) MB"

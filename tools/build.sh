@@ -8,7 +8,7 @@
 # which ends at the first failed check and is a fifth slower. Run native/deps/build.sh first.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
-export PATH="$HOME/.local/blood:$PATH"
+export PATH="${NT_BLOOD:-$HOME/.local/blood}:$PATH"
 
 out=${1:-out/nosferatab}
 mkdir -p "$(dirname "$out")"

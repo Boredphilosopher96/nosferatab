@@ -1,5 +1,8 @@
 # Third-party notices
 
+`nosferatab licenses` prints the full texts for everything that is in the program. After a change here or in
+`third_party/blink/PORTED.md`, run `tools/gen-licenses.py`.
+
 - `third_party/blink/`: data files from Chromium. `html.css` and `quirks.css` are under the GNU Library
   General Public License, version 2 or later, see `third_party/blink/LICENSE.LGPL-2`, and so are
   `engine/style/ua_css.blood` and `engine/style/ua_tables.blood`, which are generated from them. The others

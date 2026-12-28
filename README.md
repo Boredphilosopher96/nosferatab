@@ -10,12 +10,22 @@ It renders what Chromium renders, pixel by pixel wherever it can. It is not buil
 compares deployments.
 
 - Target: Apple silicon Macs, macOS 15 or later. Linux x86-64 is used for development and tests only. Other chips and systems come later.
+- First steps, other agents, signing, and what to do when something looks wrong: [docs/getting-started.md](docs/getting-started.md)
+- Examples with a small React app: [examples/README.md](examples/README.md)
 - What agents and scripts can do with it: [docs/agent-surface.md](docs/agent-surface.md)
 - Design: [docs/architecture.md](docs/architecture.md), speed and memory: [docs/performance.md](docs/performance.md)
 - Sign-ins, profiles and the sandbox: [docs/sign-ins.md](docs/sign-ins.md)
 - Contributing, for people and agents: [AGENTS.md](AGENTS.md)
 
-## Build it
+## Install it
+
+```sh
+git clone https://github.com/Boredphilosopher96/nosferatab
+nosferatab/tools/install.sh            # builds it, some ten minutes, and says first where everything goes
+nosferatab doctor localhost:5173       # does it work here, and with your app?
+```
+
+Or build it step by step, to work on it:
 
 ```sh
 tools/install-blood.sh                 # Blood 0.0.23 into ~/.local/blood, checksum verified
@@ -44,6 +54,7 @@ claude mcp add nosferatab -- /path/to/nosferatab mcp
 
 ```sh
 nosferatab capture http://localhost:5173 --out shot        # picture, boxes, styles and a report
+nosferatab run examples/table.json                         # the steps of a file, with what each must answer
 nosferatab compare https://app.example https://preview.app.example --out check   # what a deployment changed
 nosferatab serve --port 9222                               # for whatever speaks Chrome's DevTools Protocol
 nosferatab --help                                          # all commands
@@ -69,4 +80,4 @@ Never counted: Web Audio, WebRTC, MediaSource, WebCodecs, WebAuthn and speculati
 its events, but shows its poster and no picture. Whatever else a page uses and we lack is named in the report of `capture`.
 
 MIT licensed, but for the parts of others, some of them under the LGPL. The
-[notices](THIRD-PARTY-NOTICES.md) say what is copied, ported or linked.
+[notices](THIRD-PARTY-NOTICES.md) say what is copied, ported or linked, and `nosferatab licenses` prints all the texts.
