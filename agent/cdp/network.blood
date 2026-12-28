@@ -13,8 +13,9 @@ priv struct NetworkState {
     no_cache: bool
     skips_workers: bool
     skips_policies: bool
+    blocked: Vec<str>
 }
-fn NetworkState.new() -> NetworkState { NetworkState { headers: [], user_agent: "", languages: "", platform: "", hints: .None, offline: false, no_cache: false, skips_workers: false, skips_policies: false } }
+fn NetworkState.new() -> NetworkState { NetworkState { headers: [], user_agent: "", languages: "", platform: "", hints: .None, offline: false, no_cache: false, skips_workers: false, skips_policies: false, blocked: [] } }
 
 priv const PAUSED: str = "interception-job-"
 
@@ -37,7 +38,7 @@ priv fn Server.name_of(s: Server, t: u64, request: u64) -> str {
 
 /// Starts or stops the reports, which cost time and memory, by whether some session wants them.
 fn Server.update_observing(mut s: Server) {
-    let wanted = s.sessions.any({ x => x.network || x.fetches || x.log })
+    let wanted = s.sessions.any({ x => x.network || x.fetches || x.log }) || !s.tracers.is_empty()
     if wanted == s.observes { return }
     s.observes = wanted
     if !wanted { s.documents.clear() }
@@ -63,7 +64,7 @@ fn Server.settings(s: Server, t: u64) -> nt.proto.Command {
         for p in x.patterns { patterns.push(nt.proto.NetPattern { url: p.url.clone(), kind: p.kind.clone(), at_response: p.at_response }) }
     }
     .NetSettings {
-        headers: [plain(h) for h in n.headers], user_agent: if n.user_agent.is_empty() { s.agent.clone() } else { n.user_agent.clone() }, languages: n.languages.clone(), platform: n.platform.clone(), hints: n.hints.clone(), offline: n.offline, no_cache: n.no_cache, skips_workers: n.skips_workers, skips_policies: n.skips_policies, patterns
+        headers: [plain(h) for h in n.headers], user_agent: if n.user_agent.is_empty() { s.agent.clone() } else { n.user_agent.clone() }, languages: n.languages.clone(), platform: n.platform.clone(), hints: n.hints.clone(), offline: n.offline, no_cache: n.no_cache, skips_workers: n.skips_workers, skips_policies: n.skips_policies, patterns, blocked: n.blocked.clone()
         asks_login: s.sessions.any({ x => x.page == s.tabs[t].page && x.asks_login })
     }
 }
@@ -72,7 +73,7 @@ fn Server.settings(s: Server, t: u64) -> nt.proto.Command {
 fn Server.forget_network(mut s: Server, page: u32, fetched: bool) {
     let .Some(t) = s.tab_at(page) else { return }
     let n = s.tabs[t].network
-    let is_set = !n.headers.is_empty() || !n.user_agent.is_empty() || !n.languages.is_empty() || n.offline || n.no_cache || n.skips_workers || n.skips_policies
+    let is_set = !n.headers.is_empty() || !n.user_agent.is_empty() || !n.languages.is_empty() || n.offline || n.no_cache || n.skips_workers || n.skips_policies || !n.blocked.is_empty()
     let is_last = !s.sessions.any({ x => x.page == page })
     if is_last { s.tabs[t].network = NetworkState.new() }
     if fetched || is_last && is_set { s.command(page, s.settings(t)) }
@@ -150,7 +151,7 @@ fn Server.network_call(mut s: Server, link: u32, i: u64, r: Request, p: std.json
         "Network.emulateNetworkConditions" => {
             // Real speeds only.
             if number_or(p, "latency", 0.0)? > 0.0 || number_or(p, "downloadThroughput", -1.0)? > 0.0 || number_or(p, "uploadThroughput", -1.0)? > 0.0 {
-                fail refuse_with("Network.emulateNetworkConditions: slower networks are not supported yet")
+                fail refuse_with("Slower networks are not supported yet")
             }
             s.tabs[t].network.offline = flag_or(p, "offline", false)?
             s.ask(r, link, page, s.settings(t), .Empty)
@@ -158,7 +159,7 @@ fn Server.network_call(mut s: Server, link: u32, i: u64, r: Request, p: std.json
         }
         // What DevTools sends in place of emulateNetworkConditions. Rules for single URLs come later.
         "Network.emulateNetworkConditionsByRule" => {
-            if has_rules(p)? { fail refuse_with("Network.emulateNetworkConditionsByRule: slower networks are not supported yet") }
+            if has_rules(p)? { fail refuse_with("Slower networks are not supported yet") }
             .Now { result: "{\"ruleIds\":[]}" }
         }
         "Network.overrideNetworkState" => {
@@ -167,6 +168,24 @@ fn Server.network_call(mut s: Server, link: u32, i: u64, r: Request, p: std.json
             .Later
         }
         "Network.setAttachDebugStack" => ok()
+        "Network.setBlockedURLs" => {
+            // DevTools sends `urlPatterns` in the syntax of URLPattern, and an empty list to begin with.
+            if !read_texts(p, "urlPatterns", .Some("urlPattern"))?.is_empty() { fail refuse_with("urlPatterns are not supported, only urls") }
+            s.tabs[t].network.blocked = read_texts(p, "urls", .None)?
+            s.ask(r, link, page, s.settings(t), .Empty)
+            .Later
+        }
+        "Network.getRequestPostData" => {
+            let request = s.request_of(page, p)?
+            let .Some(post) = s.posts.find({ x => x.page == page && x.request == request }) else { fail refuse_with("No post data available for the request") }
+            .Now { result: match plain_text(post.bytes) { .Some(text) => "{\"postData\":${quoted(text)},\"base64Encoded\":false}", .None => "{\"postData\":\"${base64(post.bytes)}\",\"base64Encoded\":true}" } }
+        }
+        "Network.loadNetworkResource" => {
+            let given: Result<Option<std.json.Cursor>, std.json.Bad> = try p.opt_field("options")
+            let .Ok(.Some(options)) = given else { fail bad("options") }
+            s.ask(r, link, page, .Fetch { url: text_param(p, "url")?, cookies: flag_or(options, "includeCredentials", false)?, fresh: flag_or(options, "disableCache", false)? }, .Resource)
+            .Later
+        }
         "Network.getResponseBody" | "Fetch.getResponseBody" => {
             s.ask(r, link, page, .Body { request: s.request_of(page, p)? }, .Body)
             .Later
@@ -457,12 +476,16 @@ fn base64(bytes: [u8]) -> str {
     out.to_str() ?? ""
 }
 
+priv fn protocol_of(h: nt.proto.NetHead) -> str {
+    match h.http { 10 => "http/1.0", 11 => "http/1.1", 20 => "h2", _ => if h.url.starts_with("file:") { "file" } else if h.url.starts_with("data:") { "data" } else { "http/1.1" } }
+}
+
 priv fn head_json(h: nt.proto.NetHead, at: f64) -> str {
     let timing = if h.http > 0 && h.timing.first_byte >= 0.0 { ",\"timing\":${timing_json(h.timing, at)}" } else { "" }
     let colon = h.remote.len()
     for k in 0..h.remote.len() { if h.remote.byte(k) == ':' { colon = k } }
     let remote = if colon < h.remote.len() { ",\"remoteIPAddress\":${quoted(h.remote[0..colon])},\"remotePort\":${h.remote[colon + 1..]}" } else { "" }
-    let protocol = match h.http { 10 => "http/1.0", 11 => "http/1.1", 20 => "h2", _ => if h.url.starts_with("file:") { "file" } else if h.url.starts_with("data:") { "data" } else { "http/1.1" } }
+    let protocol = protocol_of(h)
     let is_safe = h.url.starts_with("https:") || h.url.starts_with("http://localhost") || h.url.starts_with("http://127.") || h.url.starts_with("file:")
     "{\"url\":${quoted(h.url)},\"status\":${h.status},\"statusText\":${quoted(h.reason)},\"headers\":${headers_json(h.headers)},\"mimeType\":${quoted(h.mime)},\"charset\":${quoted(h.charset)},\"connectionReused\":false,\"connectionId\":0$remote,\"fromDiskCache\":${h.cached},\"fromServiceWorker\":${h.by_worker},\"fromPrefetchCache\":false,\"encodedDataLength\":${h.size}$timing,\"protocol\":\"$protocol\",\"securityState\":\"${if is_safe { "secure" } else { "insecure" }}\"}"
 }
@@ -496,9 +519,11 @@ fn Server.network_event(mut s: Server, t: u64, at: f64, request: u64, document: 
     let asker = match frame_at(s.tabs[t], frame) { .Some(k) => s.tabs[t].frames[k].url.clone(), .None => s.tabs[t].url.clone() }
     let frame = if s.tabs[t].is_service { "" } else { frame_id(s.tabs[t], frame) }
     let time = "\"timestamp\":$at"
+    s.trace_request(page, id, frame, news, at)
     match news {
-        .Sent { url, method, headers, kind, after, posts, wall } => {
+        .Sent { url, method, headers, kind, after, posts, wall, blocks: _ } => {
             s.ahead = wall - at
+            if !blob.is_empty() { s.keep_post(page, request, blob) }
             let hash = url.find("#") ?? url.len()
             let about = if kind == "Document" { quoted(url[0..hash]) } else { quoted(asker) }
             let redirect = ""
@@ -529,7 +554,7 @@ fn Server.network_event(mut s: Server, t: u64, at: f64, request: u64, document: 
         .Received { bytes } => s.emit_network(page, "Network.dataReceived", "{\"requestId\":\"$id\",$time,\"dataLength\":$bytes,\"encodedDataLength\":0}")
         .Finished { received } => s.emit_network(page, "Network.loadingFinished", "{\"requestId\":\"$id\",$time,\"encodedDataLength\":$received}")
         .Failed { kind, url, place, line, reason, detail, canceled } => {
-            let is_policy = reason is "csp" | "mixed-content"
+            let is_policy = reason is "csp" | "mixed-content" | "inspector"
             let why = if is_policy { "\"errorText\":\"\",\"canceled\":false,\"blockedReason\":${quoted(reason)}" } else { "\"errorText\":${quoted(reason)},\"canceled\":$canceled" }
             s.emit_network(page, "Network.loadingFailed", "{\"requestId\":\"$id\",$time,\"type\":\"$kind\",$why}")
             if canceled || is_policy || kind == "Document" { return }

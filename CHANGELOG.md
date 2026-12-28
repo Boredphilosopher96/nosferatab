@@ -1,9 +1,34 @@
 # Changelog
 
+## 0.1.1
+
+- **Linux:** one file that needs no libraries, with Homebrew or [one `curl` line](https://github.com/Boredphilosopher96/nosferatab/blob/main/docs/getting-started.md#without-homebrew)
+  for CI and containers. [Where it runs](https://github.com/Boredphilosopher96/nosferatab/blob/main/README.md#install).
+  There is [no sandbox](https://github.com/Boredphilosopher96/nosferatab/blob/main/SECURITY.md) there yet.
+- **Popup sign-ins** no longer hang an agent when the login window closes itself.
+- **Dialogs**: `accept` in `act` says yes to a `confirm()` or answers a `prompt()`. Every answer names the dialogs that opened.
+- **Downloads** are saved to a temporary folder, and the answer has the path.
+- **`capture`** waits for apps that draw after `load`. A React app gave an empty picture. `--wait load` keeps the old behaviour.
+- **Puppeteer** works: set `executablePath`, or connect to `nosferatab serve`.
+- **Lighthouse** and **Chrome DevTools MCP** work. They can't slow the network or the CPU down yet.
+- Traces have requests and screenshots, so Chrome DevTools shows them.
+- An empty 404 or 500 answer is an empty page, no longer an error.
+- Clicks land on SVG that is drawn outside its `svg` element, such as the edges of React Flow, and in the middle of its lines.
+- A click right after an app has drawn something with `content-visibility: auto` no longer misses it.
+- An `import()` in an `iframe` could wait until something else woke the page, up to half a minute. It starts at once now.
+- `DOMDebugger.getEventListeners` works over the Chrome DevTools Protocol.
+- `nosferatab recheck` runs the Playwright tests that failed last again, here and in Chromium, and says for each whether your app or
+  Nosferatab is at fault.
+- Agents can name an element as Playwright does, such as `role=searchbox` or `role=tab[name="Items"]`, or copy a `text: …` line from an
+  outline.
+- `layout` looks an element up once instead of twice. On a page with 16,000 table cells, finding one by its text takes 42% fewer
+  instructions.
+- `nosferatab doctor` suggests a command for Claude Code that keeps working after `brew upgrade`. If you added Nosferatab
+  with a path that has `Cellar` in it, run `claude mcp remove nosferatab` and `claude mcp add nosferatab -- nosferatab mcp`.
+
 ## 0.1.0
 
-The first release: a headless browser for agents that build and test web apps. It draws pages as Chromium 161 does and
-needs a Mac with an M chip and macOS 15 or later.
+The first release: a headless browser for agents that build and test web apps. It draws pages as Chromium 161 does.
 
 ```sh
 brew install boredphilosopher96/tap/nosferatab

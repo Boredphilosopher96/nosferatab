@@ -25,7 +25,7 @@ test('commands split like a shell would, without running one', () => {
 
 test('a plain command gets the contract arguments and a template is filled in', () => {
   const c = { url: 'file:///x.html', width: 8, height: 6, dpr: 2 };
-  assert.deepEqual(browserArgv('nosferatab', c, '/o'), ['nosferatab', 'capture', 'file:///x.html', '--viewport', '8x6', '--dpr', '2', '--out', '/o']);
+  assert.deepEqual(browserArgv('nosferatab', c, '/o'), ['nosferatab', 'capture', 'file:///x.html', '--viewport', '8x6', '--dpr', '2', '--wait', 'load', '--out', '/o']);
   assert.deepEqual(browserArgv('b --shot={screenshot} {width} {url}', c, '/o'), ['b', '--shot=/o/screenshot.png', '8', 'file:///x.html']);
 });
 

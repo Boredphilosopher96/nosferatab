@@ -182,7 +182,7 @@ const visit = async (cases, i) => {
     return;
   }
   await page.evaluate(() => document.fonts.ready);
-  const [ref, error] = await Promise.all([page.evaluate(SNAPSHOT), run(BROWSER, ['capture', file, '--out', dir, '--viewport', `${VIEW.width}x${VIEW.height}`, ...(isPage ? ['--wait', 'idle'] : [])])]);
+  const [ref, error] = await Promise.all([page.evaluate(SNAPSHOT), run(BROWSER, ['capture', file, '--out', dir, '--viewport', `${VIEW.width}x${VIEW.height}`, '--wait', isPage ? 'idle' : 'load'])]);
   await page.close();
   if (!fs.existsSync(path.join(dir, 'styles.json'))) { bad++; console.log(`page ${file}: ${error}`); return; }
   const act = JSON.parse(fs.readFileSync(path.join(dir, 'styles.json'), 'utf8'));

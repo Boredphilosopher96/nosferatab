@@ -368,6 +368,8 @@ NT_API nt_v8_val nt_v8_module_evaluate(nt_v8_rt *, uint32_t world, nt_v8_val roo
  * `request` is a value that the next two take over: link the module's graph and finish, or fail. */
 typedef struct { uint32_t world, pad; nt_v8_val request; nt_v8_text referrer; nt_v8_request wanted; } nt_v8_import;
 NT_API int32_t nt_v8_take_import(nt_v8_rt *, uint32_t group, nt_v8_import *out);
+/* Whether the group has reports or calls of import() that nobody took yet. */
+NT_API int32_t nt_v8_has_left(nt_v8_rt *, uint32_t group);
 NT_API void nt_v8_finish_import(nt_v8_rt *, nt_v8_val request, nt_v8_val module); /* (js) */
 NT_API void nt_v8_fail_import(nt_v8_rt *, nt_v8_val request, nt_v8_val error);
 
@@ -537,6 +539,11 @@ NT_API void nt_v8_inspect_close(nt_v8_rt *, uint32_t session);
 NT_API int32_t nt_v8_take_inspected(nt_v8_rt *, uint32_t session, nt_v8_text *out);
 /* The node whose wrapper a RemoteObjectId of the session names. Returns 0 when it names none. */
 NT_API int32_t nt_v8_inspected_node(nt_v8_rt *, uint32_t session, const uint8_t *id, size_t len, nt_v8_node *out);
+/* What a RemoteObjectId of the session names, and the object group that holds it. Returns 0 when it names
+ * nothing. `what` stays undefined unless it is an object of ours; the reader drops its handle. */
+NT_API int32_t nt_v8_inspected_home(nt_v8_rt *, uint32_t session, const uint8_t *id, size_t len, nt_v8_page *page, uint32_t *world, nt_v8_arg *what, nt_v8_text *group);
+/* Where the inspector says that a function was written: V8's number of the script, and line and column from 0. */
+NT_API nt_v8_val nt_v8_inspected_place(nt_v8_rt *, nt_v8_val function, uint32_t *script, int32_t *line, int32_t *column);
 /* A value as the JSON of a Runtime.RemoteObject, held by the session under an object group. Returns 0
  * without a session. */
 NT_API int32_t nt_v8_inspected_object(nt_v8_rt *, uint32_t session, uint32_t world, nt_v8_val value, const uint8_t *group, size_t len, nt_v8_text *out);

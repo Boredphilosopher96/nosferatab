@@ -18,7 +18,7 @@ Nothing is released yet. Fixes go to `main` only.
 
 Pages are hostile; the person who starts the browser is not. Vulnerabilities:
 
-- A page escapes the macOS sandbox, or reads files outside the folders opened to it.
+- A page escapes the sandbox, or reads files outside the folders opened to it.
 - A page breaks memory safety, even if the sandbox holds.
 - A page reads another origin's data, or another browser context's cookies or storage.
 - A stored secret reaches a page's scripts, an agent, a log or a file, or is sent to a site it isn't bound to.
@@ -26,7 +26,7 @@ Pages are hostile; the person who starts the browser is not. Vulnerabilities:
 
 Known limits, not vulnerabilities:
 
-- Linux builds have no sandbox. They are for development and tests; don't open untrusted pages there.
+- On Linux there is no sandbox yet. Open only pages that you trust there, such as your own app.
 - All contexts of one browser share a process. Contexts that must not trust each other need separate browsers.
 - `--no-sandbox` turns the sandbox off. Playwright passes it to every browser; Nosferatab ignores it from Playwright.
 - A page that is slow or uses much memory. Report it as a bug.
