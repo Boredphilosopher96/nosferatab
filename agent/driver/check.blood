@@ -1,0 +1,149 @@
+/// Checks a page at several widths and in both color schemes, and gives it back as it was. See
+/// [[nt.inspect.check]] for what counts as wrong.
+///
+/// The page itself is resized, like a window that a person drags, so scripts get their events and an open
+/// menu or a filled form is checked as it stands. The front end waits between the steps, as after any action.
+namespace nt.driver
+
+/// Up to this width it is a phone, with a touch screen and a say for `<meta name=viewport>`.
+priv const PHONE_WIDTH: u32 = 600
+priv const PHONE_HEIGHT: u32 = 844
+priv const DESKTOP_WIDTH: u32 = 1280
+priv const DESKTOP_HEIGHT: u32 = 720
+
+/// How a page was before its check, and what was found since.
+priv struct Checking {
+    page: u32
+    view: nt.layout.Viewport
+    mobile: bool
+    dark: bool
+    touches: u32
+    /// Where the window was over the page.
+    at: (f64, f64)
+    looks: Vec<nt.proto.Look>
+    /// A number for the picture of each look, or none if it could not be drawn.
+    sums: Vec<Option<u32>>
+    problems: Vec<nt.proto.Problem>
+    /// For each problem, what makes others the same and the elements that have it.
+    groups: Vec<(str, Vec<u32>)>
+    /// The most that one look showed.
+    frames: u32
+}
+
+/// What one look found, before it is compared with the others.
+priv struct Noted { fault: str, element: nt.proto.ElementInfo, group: str, what: str }
+
+fn Browser.checking(b: Browser, page: u32) -> Option<u64> { b.checks.find_index({ c => c.page == page }) }
+
+fn Browser.look_as(mut b: Browser, i: u64, width: u32, dark: bool) fails { nt.proto.Failure } {
+    let h = b.tabs[i].host
+    let page = b.tabs[i].id
+    if b.checking(page).is_none() {
+        let before = h.page.with() { mut p =>
+            let (view, mobile) = p.screen()
+            let w = p.window()
+            Checking { page, view, mobile, dark: p.options.media.dark, touches: p.emulated.touches, at: (w.x, w.y), looks: [], sums: [], problems: [], groups: [], frames: 0 }
+        }
+        let .Some(c) = move before else { fail failure("internal", "the page is busy or closed", "") }
+        b.checks.push(move c)
+    }
+    let k = b.checking(page) ?? 0
+    let own = b.checks[k].view.size.w.to_f64().round().to_u32()
+    let wide = if width != 0 { width } else if own > PHONE_WIDTH { own } else { DESKTOP_WIDTH }
+    if wide == own { show_as(h, b.checks[k].view, b.checks[k].mobile, dark, b.checks[k].touches) } else {
+        let is_phone = wide <= PHONE_WIDTH
+        let view = viewport(wide, if is_phone { PHONE_HEIGHT } else { DESKTOP_HEIGHT }, b.checks[k].view.dpr.to_f64())?
+        show_as(h, view, is_phone, dark, if is_phone { 1 } else { 0 })
+    }
+    b.checks[k].looks.push(nt.proto.Look { width: wide, dark })
+}
+
+priv fn show_as(h: nt.script.Host, view: nt.layout.Viewport, mobile: bool, dark: bool, touches: u32) {
+    for x in nt.script.family(h) {
+        let _ = x.page.with() { mut p =>
+            p.emulate(nt.css.Media { dark, ..p.options.media })
+            p.set_touches(touches)
+        }
+    }
+    let _ = h.page.with({ mut p => p.set_screen(view, mobile) })
+}
+
+/// Never fails, since that would leave the page as it is shown now.
+fn Browser.note_faults(mut b: Browser, i: u64)
+    needs { std.sys.Fs, std.sys.Clock, nt.net.Fetcher, std.tasks.Tasks, nt.text.Shaper, nt.paint.Raster }
+{
+    let .Some(k) = b.checking(b.tabs[i].id) else { return }
+    if b.checks[k].looks.is_empty() { return }
+    let look = (b.checks[k].looks.len() - 1).to_u32()
+    let (found, sum, frames) = b.tabs[i].host.page.with({ mut p => look_over(mut p) }) ?? ([], .None, 0)
+    b.checks[k].sums.push(sum)
+    b.checks[k].frames = std.num.max(b.checks[k].frames, frames)
+    for f in found {
+        let at = b.checks[k].groups.find_index({ g => g.0 == f.group })
+        if at is .Some(g) {
+            if !b.checks[k].groups[g].1.contains(f.element.id) { b.checks[k].groups[g].1.push(f.element.id) }
+            if !b.checks[k].problems[g].looks.contains(look) { b.checks[k].problems[g].looks.push(look) }
+            continue
+        }
+        b.checks[k].groups.push((f.group.clone(), [f.element.id]))
+        b.checks[k].problems.push(nt.proto.Problem { fault: f.fault.clone(), element: f.element.clone(), what: f.what.clone(), others: 0, looks: [look] })
+    }
+}
+
+priv fn look_over(mut p: nt.page.Page) -> (Vec<Noted>, Option<u32>, u32)
+    needs { std.sys.Fs, std.sys.Clock, nt.net.Fetcher, std.tasks.Tasks, nt.text.Shaper, nt.paint.Raster }
+{
+    p.load_fonts()
+    p.draw_canvases()
+    p.update()
+    let c = nt.inspect.check(mut p)
+    let out: Vec<Noted> = []
+    for f in c.findings {
+        let fault = match f.fault { .Sideways => "sideways", .NoViewport => "viewport", .CutOff => "cut", .SpillsOut => "spill", .NoName => "name", .LowContrast => "contrast" }
+        out.push(Noted { fault, element: describe(p, f.node), group: f.group.clone(), what: near(p, f.what.clone()) })
+    }
+    // One px for each CSS px is enough to tell colors.
+    let dpr = p.options.viewport.dpr.to_f64()
+    let whole = page_area(mut p)
+    let area = nt.base.PxRect { x: 0, y: 0, w: px(whole.w.to_f64() / dpr), h: px(whole.h.to_f64() / dpr) }
+    let shot: Result<Shot, nt.proto.Failure> = try shoot(mut p, area, 1.0 / dpr)
+    let .Ok(s) = move shot else { return (out, .None, c.frames) }
+    let sight = nt.inspect.Sight { pixels: s.pixels, width: s.width, height: s.height, scale: 1.0 }
+    let known: Vec<str> = []
+    for r in c.readings {
+        let .Some(seen) = nt.inspect.contrast_in(sight, r) else { continue }
+        let (text, ground) = (nt.inspect.hex(seen.text), nt.inspect.hex(seen.ground))
+        let group = "$text on $ground ${r.least}"
+        let what = ""
+        if !known.contains(group) {
+            known.push(group.clone())
+            // Cut and not rounded, so that 4.49 doesn't read as enough.
+            let ratio = (seen.ratio * 10.0).floor() / 10.0
+            let from = nt.inspect.color_from(mut p, r.node)
+            what = near(p, "\"${r.words}\" ${std.text.fmt_f64_fixed(ratio, 1)}, needs ${r.least}: $text on $ground${if from.is_empty() { "" } else { ", $from" }}")
+        }
+        out.push(Noted { fault: "contrast", element: describe(p, r.node), group: move group, what: move what })
+    }
+    (out, .Some(std.hash.crc32(s.pixels)), c.frames)
+}
+
+fn Browser.look_back(mut b: Browser, i: u64) {
+    let .Some(k) = b.checking(b.tabs[i].id) else { return }
+    show_as(b.tabs[i].host, b.checks[k].view, b.checks[k].mobile, b.checks[k].dark, b.checks[k].touches)
+}
+
+fn Browser.tell_faults(mut b: Browser, i: u64) -> nt.proto.Answer needs { nt.text.Shaper } fails { nt.proto.Failure } {
+    let k = b.checking(b.tabs[i].id) ?? { fail failure("bad_argument", "no check is running", "") }
+    let .Some(c) = b.checks.try_remove(k) else { fail failure("bad_argument", "no check is running", "") }
+    let (x, y) = c.at
+    let _ = b.tabs[i].host.page.with({ mut p => p.scroll_to(nt.dom.ROOT, .Some(x), .Some(y)) })
+    let Checking { looks, sums, problems, groups, frames, .. } = move c
+    for g in 0..problems.len() { problems[g].others = (groups[g].1.len() - 1).to_u32() }
+    let has_dark = false
+    let blind: u32 = 0
+    for m in 0..sums.len() {
+        if sums[m].is_none() { blind += 1 }
+        for n in 0..m { if looks[n].width == looks[m].width && looks[n].dark != looks[m].dark && sums[n] != sums[m] { has_dark = true } }
+    }
+    .Checked { looks: move looks, problems: move problems, has_dark, frames, blind }
+}

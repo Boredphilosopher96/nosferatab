@@ -127,6 +127,7 @@ turns it off. Under Playwright and `serve` a script runs for as long as it wants
 | `screenshot` | A PNG of the viewport, page or one element, with the list of gaps if there are any |
 | `style` | Computed values, and for each the winning rule with file and line, and the rules it beat |
 | `layout` | Box model, position, the rules that moved it, what clips it, what covers it, and why it has this size |
+| `check` | What is wrong with the page at 390 px and at its own width, light and dark: sideways scrolling, cut text, low contrast, missing names. `widths` names others. See [below](#what-did-the-change-break) |
 | `diff` | Compares with a baseline: changed regions, the elements in them, and the style values that changed |
 | `logs`, `requests` | Console, exceptions with stacks, network with timing. Filtered, and only what is new. Lines of a web worker carry its URL |
 | `perf` | The one or two causes that cost the most, each with its script line and what to do, in 25 to 100 tokens. With `profile`, functions that took time and memory count too, the first five by time are listed, all times are since the profile began, and it says what the largest content was and what jumped, how far and why. Asking again tells the same profile. `detail` gives everything: time by stage, all forced layouts, long tasks, heap, garbage collection, profile (up to about 550 tokens) |
@@ -134,6 +135,41 @@ turns it off. Under Playwright and `serve` a script runs for as long as it wants
 | `evaluate` | Runs JavaScript in the page, awaits it, and answers JSON. `frame` names an `iframe`, or anything in it, to run there |
 | `run` | Several of these in one call, in order, up to the first failure |
 | `sign_in` | Only with `--secrets`. Signs in with a stored secret and answers where that led, and an outline if the page still asks something. [Sign-ins](sign-ins.md) has the design |
+
+### What did the change break?
+
+**An agent looks at the button that it changed. Who looks at the rest, on a phone, in dark mode?** `check` does, in
+one call, and answers only what is wrong, here in the [example app](../examples/app):
+
+```text
+2 problems at 390 and 1280 px, light and dark (which look the same)
+scrolls sideways:
+  button.export e36 reaches x=394 of 390. It is a flex item of div.toolbar that starts from the size of its content. [390 px]
+low contrast:
+  button.export e36 "Export" 4.0, needs 4.5: #0a0a0a on #dc1f3a, assets/toolbar.css:1 .export
+```
+
+The words in brackets say where a problem shows, and are missing when that is everywhere. Elements with the same
+problem share a line, which then ends in `and 5 more`. The page that is open is
+resized and gets its size, colors and place back, so an open menu or a filled form is checked as it stands. A page can
+still lose something by that, for example when an app closes its menu at another width. Up to 600 px it gets the
+touch screen and the viewport of a phone.
+
+**What does it leave out?** All that it isn't sure of, because agents stop reading an answer that cries wolf:
+
+| Problem | Counts | Doesn't count |
+|---|---|---|
+| Scrolls sideways | The boxes that start to stick out, up to three | What scrolls by itself or is cut off |
+| Cut text | A line that is cut by the box it is written in | An ellipsis, `line-clamp`, a fade, whole lines left out, and what a box further out cuts, such as a carousel |
+| Text out of its box | When the box has a border or a background | A line that only reaches into the space below its letters |
+| Low contrast | Below WCAG's level AA, 4.5, or 3 for large text | Disabled controls, text on images and gradients, with a shadow, under a filter, or hidden from screen readers, and single letters, such as the initial of a person without a photo |
+| No name | Links, buttons and fields without one, and `img` without `alt` | What is hidden, and images in a control, whose name counts |
+
+The colors come from the picture of the page and not from the styles, because only the picture knows what is really
+behind a text. The text's own color comes from its style, since thin letters never reach it in a picture, and both have
+to agree. What is in an `iframe`, or scrolled out of sight in a list, is not checked. No problems doesn't mean that a page
+is accessible, only that none of these was found. In CI, `nosferatab run` with `"expect": "no problems"` on this step
+fails when there are any.
 
 ### What it costs an agent
 

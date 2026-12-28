@@ -1,0 +1,479 @@
+/// Looks a page over for what a person would see at once: content that makes it scroll sideways, text that is
+/// cut off, spills out of its box or is hard to read, and controls that say nothing to a screen reader.
+///
+/// An answer with false alarms is soon ignored, so every rule here keeps silent when it can't be sure. A
+/// carousel that cuts a slide is no fault, nor is a closed panel, an ellipsis or a list that scrolls. Colors
+/// are read from the picture of the page, since only that knows what is really behind a text: images, gradients
+/// and boxes that lie over each other. See [[contrast_in]].
+namespace nt.inspect
+
+@derive(Copy, Eq, Show)
+pub enum Fault { Sideways, NoViewport, CutOff, SpillsOut, NoName, LowContrast }
+
+pub struct Finding {
+    pub fault: Fault
+    pub node: nt.base.NodeId
+    /// Those that say the same are one problem, found at several elements.
+    pub group: str
+    pub what: str
+}
+
+/// A text, and what it takes to judge it in a picture of the page.
+pub struct Reading {
+    pub node: nt.base.NodeId
+    /// On the page.
+    pub rect: nt.page.CssRect
+    pub color: nt.base.Color
+    /// From 0 to 1, with that of the elements around it.
+    pub alpha: f64
+    /// The contrast that WCAG asks for at level AA: 4.5, or 3 for large text.
+    pub least: f64
+    pub words: str
+}
+
+pub struct Checkup {
+    pub findings: Vec<Finding>
+    pub readings: Vec<Reading>
+    /// Documents in frames, which are not looked at.
+    pub frames: u32
+}
+
+/// Px that a box may stick out before it counts.
+priv const SLACK: f64 = 2.0
+/// Narrower boxes are closed, or there for screen readers only.
+priv const LEAST_SIDE: f64 = 8.0
+/// Boxes that make a page scroll sideways. The first ones are those that stick out furthest.
+priv const MAX_CULPRITS: u64 = 3
+priv const MAX_READINGS: u64 = 20_000
+priv const MAX_QUOTE: u64 = 40
+/// Generated selectors can be longer than all else in the answer.
+priv const MAX_PLACE: u64 = 90
+
+/// Brings the page up to date and looks at it as it is, without its colors.
+pub fn check(mut p: nt.page.Page) -> Checkup needs { nt.text.Shaper } {
+    p.bring_to(.Nothing)
+    let out = Checkup { findings: [], readings: [], frames: 0 }
+    // Without that line a phone lays the page out for a wider window, so what sticks out there says little.
+    let is_zoomed_out = if p.phone is .Some(f) { p.options.viewport.size.w > f.size.w } else { false }
+    let wide: Vec<u64> = if is_zoomed_out { [] } else { sideways(p) }
+    for i in wide {
+        let node = element_of(p, i)
+        let is_text = p.fragments.fragments[i].kind == .Text
+        let edge = p.shown_rect(nt.base.FragmentId { raw: i.to_u32() })
+        let story = if is_text { why_no_wrap(mut p, node) } else { width_story(mut p, node) }
+        let reach = whole_px(edge.x + edge.w)
+        out.findings.push(Finding {
+            fault: .Sideways, node, group: "wide ${node.raw}"
+            what: "${if is_text { "text reaches" } else { "reaches" }} x=$reach of ${whole_px(p.options.viewport.size.w.to_f64())}${if story.is_empty() { "" } else { ". $story" }}"
+        })
+    }
+    if is_zoomed_out {
+        out.findings.push(Finding {
+            fault: .NoViewport, node: p.root_element(), group: "viewport"
+            what: "a phone shows it zoomed out, ${whole_px(p.options.viewport.size.w.to_f64())} px wide. Add <meta name=viewport content=\"width=device-width\">"
+        })
+    }
+    p.boxes.rank(p.styles, mut p.fragments)
+    let map = nt.paint.HitMap.new(p.svg_page(), p.styles, p.fragments)
+    let x = nt.inspect.ax.read(p)
+    names(x, mut out)
+    texts(p, x, map, wide, mut out)
+    out
+}
+
+/// The element that a fragment belongs to.
+priv fn element_of(p: nt.page.Page, i: u64) -> nt.base.NodeId {
+    let n = p.fragments.fragments[i].node
+    if p.doc.kind(n) == .Element { n } else { p.doc.flat_parent(n) }
+}
+
+priv fn whole_px(v: f64) -> i64 { v.round().to_i64() }
+
+priv fn first_words(text: view str) -> str {
+    cut_to(nt.inspect.ax.simplify(text), MAX_QUOTE)
+}
+
+priv fn cut_to(text: str, most: u64) -> str {
+    if text.len() <= most { return text.clone() }
+    let end = most
+    while !text.is_char_boundary(end) { end -= 1 }
+    "${text[0..end]}…"
+}
+
+// Too wide
+
+/// The fragments that begin to stick out of the page on the right, those that reach furthest first. None when
+/// nobody can scroll there.
+priv fn sideways(p: nt.page.Page) -> Vec<u64> {
+    let v = p.options.viewport
+    // A phone zooms out instead of scrolling.
+    if p.fragments.scrollers[0].most_x <= 0 && v.shown().w <= v.size.w || !p.scrolls_sideways() { return [] }
+    let all = p.fragments.fragments.view_of()
+    let edge = v.size.w.to_f64()
+    // What a parent does counts for all in it, and parents come first.
+    let over: Vec<bool> = Vec.filled(all.len(), false)
+    let held: Vec<bool> = Vec.filled(all.len(), false)
+    let found: Vec<(u64, f64)> = []
+    for i in 1..all.len() {
+        let f = all[i]
+        let up = f.parent.raw.to_u64()
+        let b = p.styles.box_of(f.style)
+        held[i] = held[up] || f.kind == .Box && b.position == .Fixed
+        over[i] = over[up]
+        if held[i] { continue }
+        if f.kind is .Box | .Image | .Text && !f.node.is_none() && f.edges & (nt.layout.CUT_OFF | nt.layout.HIDDEN) == 0 {
+            let r = p.shown_rect(nt.base.FragmentId { raw: i.to_u32() })
+            if r.w > 0.0 && r.x + r.w >= edge + 1.0 {
+                if !over[up] { found.push((i, r.x + r.w)) }
+                over[i] = true
+            }
+        }
+        if f.kind == .Box && b.overflow_x != .Visible { held[i] = true }
+    }
+    found.sort_by({ (a: (u64, f64), b: (u64, f64)) -> std.Ordering => if b.1 > a.1 { .Greater } else if b.1 < a.1 { .Less } else { .Equal } })
+    let out: Vec<u64> = []
+    for f in found {
+        let node = element_of(p, f.0)
+        if out.any({ i => element_of(p, i) == node || p.doc.parent_or_host(element_of(p, i)) == p.doc.parent_or_host(node) }) { continue }
+        out.push(f.0)
+        if out.len() == MAX_CULPRITS { break }
+    }
+    out
+}
+
+/// Where the width comes from. That a box doesn't grow is no news of one that is too wide.
+priv fn width_story(mut p: nt.page.Page, node: nt.base.NodeId) -> str needs { nt.text.Shaper } {
+    std.text.join([s.clone() for s in why_this_size(mut p, node).width if !s.starts_with("flex-grow is 0")], " ")
+}
+
+priv fn why_no_wrap(mut p: nt.page.Page, node: nt.base.NodeId) -> str needs { nt.text.Shaper } {
+    if p.styles.text_of(p.styles.of(node)).white_space is .NoWrap | .Pre | .PreLineNoWrap | .BreakSpacesNoWrap { return "${quote(p, why(mut p, node, .None, ["text-wrap-mode"]), "text-wrap-mode")}." }
+    "A word is too long. overflow-wrap: anywhere breaks it."
+}
+
+// Names
+
+priv fn names(x: nt.inspect.ax.Ax, mut out: Checkup) {
+    let p = x.c.page
+    for id in 1..x.t.rows.len().to_u32() {
+        let r = x.t.get(id)
+        if r.kind != .Node || !x.c.is_element(r.node) || r.box == 0 { continue }
+        if r.has(nt.inspect.ax.HIDDEN | nt.inspect.ax.INERT | nt.inspect.ax.ARIA_HIDDEN | nt.inspect.ax.IN_POPUP | nt.inspect.ax.FALLBACK) { continue }
+        let is_frame = x.c.is_html(r.node, nt.base.names.IFRAME)
+        let is_image = x.c.is_html(r.node, nt.base.names.IMG)
+        if !is_frame && !is_image && (r.has(nt.inspect.ax.IGNORED) || !needs_name(r.role)) { continue }
+        let .Some(b) = p.border_box(r.node) else { continue }
+        // Pixels that count visitors, and boxes for screen readers.
+        if b.w <= SLACK || b.h <= SLACK || b.x + b.w <= 0.0 || b.y + b.h <= 0.0 { continue }
+        if p.styles.text_of(p.styles.of(r.node)).visibility != .Visible { continue }
+        if is_frame {
+            if b.w >= LEAST_SIDE && b.h >= LEAST_SIDE { out.frames += 1 }
+            continue
+        }
+        if is_image {
+            if x.c.has(r.node, nt.base.names.ALT) || r.aria != nt.inspect.role.UNKNOWN || in_control(x, r.parent) { continue }
+            if !nt.inspect.ax.is_blank(x.name(id).text) { continue }
+            out.findings.push(Finding { fault: .NoName, node: r.node, group: "alt ${label_of_class(p, r.node)}", what: "image without alt, use alt=\"\" if it only decorates" })
+            continue
+        }
+        if !nt.inspect.ax.is_blank(x.name(id).text) { continue }
+        let kind = role_word(x.role(id))
+        out.findings.push(Finding { fault: .NoName, node: r.node, group: "name $kind ${label_of_class(p, r.node)}", what: "$kind without a name" })
+    }
+}
+
+/// Things to press or fill, of which a screen reader says no more than their name.
+priv fn needs_name(role: u8) -> bool {
+    role is nt.inspect.role.BUTTON | nt.inspect.role.TOGGLE_BUTTON | nt.inspect.role.POP_UP_BUTTON | nt.inspect.role.LINK | nt.inspect.role.CHECK_BOX
+        | nt.inspect.role.RADIO_BUTTON | nt.inspect.role.SWITCH | nt.inspect.role.SLIDER | nt.inspect.role.SPIN_BUTTON | nt.inspect.role.TEXT_FIELD
+        | nt.inspect.role.TEXT_FIELD_WITH_COMBO_BOX | nt.inspect.role.SEARCH_BOX | nt.inspect.role.COMBO_BOX_MENU_BUTTON | nt.inspect.role.COMBO_BOX_SELECT
+        | nt.inspect.role.LIST_BOX | nt.inspect.role.MENU_ITEM | nt.inspect.role.TAB | nt.inspect.role.DATE | nt.inspect.role.DATE_TIME
+        | nt.inspect.role.INPUT_TIME | nt.inspect.role.COLOR_WELL
+}
+
+/// Such a control has a name of its own, or is told of.
+priv fn in_control(x: nt.inspect.ax.Ax, from: u32) -> bool {
+    let at = from
+    while at != 0 {
+        if needs_name(x.t.get(at).role) { return true }
+        at = x.t.get(at).parent
+    }
+    false
+}
+
+/// Without the id, so that those in each row of a table are alike.
+priv fn label_of_class(p: nt.page.Page, node: nt.base.NodeId) -> str {
+    let out = p.names.text(p.doc.node(node).name).to_owned()
+    for c in p.doc.classes(node) { out.push(".${p.names.text(c)}") }
+    out
+}
+
+// Text
+
+/// What the elements around a text do to how it looks.
+@derive(Copy)
+priv struct Around {
+    opacity: f64
+    /// A filter or a blend mode changes its colors, or it fades together with a ground of its own.
+    unclear: bool
+    /// It is disabled, for which WCAG makes an exception.
+    off: bool
+}
+
+priv fn texts(p: nt.page.Page, x: nt.inspect.ax.Ax, map: nt.paint.HitMap, wide: [u64], mut out: Checkup) {
+    let all = p.fragments.fragments.view_of()
+    let before = nt.base.NodeId.none()
+    for i in 1..all.len() {
+        let f = all[i]
+        if f.kind != .Text || f.pseudo != .None || f.node.is_none() || p.doc.kind(f.node) != .Text { continue }
+        if f.edges & (nt.layout.CUT_OFF | nt.layout.ELLIPSIS | nt.layout.HIDDEN | nt.layout.CONTINUES) != 0 { continue }
+        let style = p.styles.text_of(f.style)
+        if style.visibility != .Visible { continue }
+        let row = x.t.of(f.node)
+        if row == 0 || x.t.get(row).has(nt.inspect.ax.HIDDEN | nt.inspect.ax.INERT | nt.inspect.ax.ARIA_HIDDEN | nt.inspect.ax.FALLBACK) { continue }
+        let words = p.doc.text(f.node)
+        // A single letter is mostly a picture, such as the initial of a person without a photo.
+        if !has_letters(words) || is_short(words) { continue }
+        let r = p.shown_rect(nt.base.FragmentId { raw: i.to_u32() })
+        if r.w < 1.0 || r.h < 1.0 { continue }
+        let node = element_of(p, i)
+        let around = surroundings(p, node)
+        if around.opacity <= 0.05 { continue }
+        fits(p, i, node, r, words, wide, mut out.findings)
+        // The lines of a text are alike.
+        if f.node == before || out.readings.len() >= MAX_READINGS { continue }
+        if around.unclear || around.off || is_switched_off(x, row) || p.is_inside_svg(node) { continue }
+        if p.styles.rare_inherited_of(f.style).get(nt.css.prop.TEXT_SHADOW).is_some() || p.styles.rare_inherited_of(f.style).get(nt.css.prop.WEBKIT_TEXT_FILL_COLOR).is_some() { continue }
+        let hit = map.at(p.styles, p.fragments, nt.base.Point { x: nt.base.Lu.from_f64(r.x + r.w / 2.0), y: nt.base.Lu.from_f64(r.y + r.h / 2.0) })
+        // Out of sight in something that scrolls, or behind something.
+        let .Some(seen) = hit else { continue }
+        if seen != f.node && seen != node { continue }
+        before = f.node
+        let font = p.styles.font_of(f.style)
+        let size = font.size.to_f64()
+        // 18 points, or 14 in bold.
+        let large = size >= 24.0 || size >= 18.66 && font.style.weight >= 700
+        out.readings.push(Reading {
+            node, rect: r, color: style.color, alpha: around.opacity * (style.color.rgba & 0xff).to_f64() / 255.0, least: if large { 3.0 } else { 4.5 }, words: first_words(words)
+        })
+    }
+}
+
+/// Icon fonts put their pictures where no language has letters, and a line of dots or bars decorates.
+priv fn has_letters(text: view str) -> bool {
+    for c in text.chars() {
+        if c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= 0xc0 && c < 0x2000 || c >= 0x3040 && c < 0xe000 { return true }
+    }
+    false
+}
+
+priv fn is_short(text: view str) -> bool {
+    let count: u64 = 0
+    for c in text.chars() { if c > ' ' && c != 0xa0 { count += 1 } }
+    count < 2
+}
+
+/// Whether it belongs to a control that is disabled, or labels one.
+priv fn is_switched_off(x: nt.inspect.ax.Ax, row: u32) -> bool {
+    let at = row
+    while at != 0 {
+        let r = x.t.get(at)
+        if r.kind == .Node && x.c.is_element(r.node) {
+            if x.is_disabled(at) { return true }
+            if x.c.is_html(r.node, nt.base.names.LABEL) {
+                let control = x.t.control_of(x.c, r.node)
+                if !control.is_none() && x.t.of(control) != 0 && x.is_disabled(x.t.of(control)) { return true }
+            }
+        }
+        at = r.parent
+    }
+    false
+}
+
+priv fn surroundings(p: nt.page.Page, node: nt.base.NodeId) -> Around {
+    let out = Around { opacity: 1.0, unclear: false, off: false }
+    let has_ground = false
+    let at = node
+    while !at.is_none() && at != nt.dom.ROOT {
+        if p.doc.kind(at) == .Element {
+            let id = p.styles.of(at)
+            let paint = p.styles.paint_of(id)
+            let rare = p.styles.rare_of(id)
+            has_ground = has_ground || paints_ground(p, id)
+            if paint.opacity < 1.0 {
+                out.opacity *= paint.opacity.to_f64()
+                if has_ground { out.unclear = true }
+            }
+            if rare.get(nt.css.prop.FILTER).is_some() || rare.get(nt.css.prop.MIX_BLEND_MODE).is_some() || rare.get(nt.css.prop.MASK_IMAGE).is_some() { out.unclear = true }
+            // The usual way to say it of what is no form control.
+            if p.doc.attr(at, nt.base.names.ARIA_DISABLED) is .Some(v) && v == "true" { out.off = true }
+        }
+        at = p.doc.flat_parent(at)
+    }
+    out
+}
+
+priv fn paints_ground(p: nt.page.Page, id: nt.base.StyleId) -> bool {
+    let color = match p.styles.paint_of(id).background { .CurrentColor => true, .Rgba(c) => c.rgba & 0xff != 0 }
+    color || p.styles.rare_of(id).get(nt.css.prop.BACKGROUND_IMAGE) is .Some(v) && !v.is_kw(nt.css.kw.NONE)
+}
+
+/// Whether a line stays in the box that it is written in. Boxes further out are left alone: a carousel cuts
+/// its slides, and a panel that opens cuts all that is in it.
+priv fn fits(p: nt.page.Page, i: u64, node: nt.base.NodeId, r: nt.page.CssRect, words: view str, wide: [u64], mut out: Vec<Finding>) {
+    let all = p.fragments.fragments.view_of()
+    let up = all[i].parent.raw.to_u64()
+    while up != 0 && all[up].kind != .Box { up = all[up].parent.raw.to_u64() }
+    let holder = all[up].node
+    if up == 0 || holder.is_none() || p.doc.kind(holder) != .Element || all[up].pseudo != .None { return }
+    if p.is_html(holder, nt.base.names.HTML) || p.is_html(holder, nt.base.names.BODY) { return }
+    for w in wide { if element_of(p, w) == node || element_of(p, w) == holder { return } }
+    let id = all[up].style
+    let b = p.styles.box_of(id)
+    let rare = p.styles.rare_of(id)
+    let o = p.shown_rect(nt.base.FragmentId { raw: up.to_u32() })
+    if o.w < LEAST_SIDE || o.h < LEAST_SIDE || nt.style.is_vertical(p.styles.writing_mode(id)) { return }
+    let past = if p.styles.text_of(id).rtl { o.x - r.x } else { r.x + r.w - o.x - o.w }
+    let below = r.y + r.h - o.y - o.h
+    let start = o.y + o.h - r.y
+    let clips_x = b.overflow_x is .Hidden | .Clip
+    let clips_y = b.overflow_y is .Hidden | .Clip
+    let name = label_of_class(p, holder)
+    let quoted = "\"${first_words(words)}\""
+    if clips_x || clips_y {
+        // These say that the text goes on.
+        if rare.get(nt.css.prop.TEXT_OVERFLOW).is_some() || rare.get(nt.css.prop.WEBKIT_LINE_CLAMP).is_some() || rare.get(nt.css.prop.MASK_IMAGE).is_some() { return }
+        let lost = if clips_x && past > SLACK + 1.0 && past < r.w { "${whole_px(past)} px at the side" }
+            // A line may reach over the edge a little, since there is room in it below the letters.
+            else if clips_y && start > SLACK && below > r.h * 0.35 { "${whole_px(below)} of ${whole_px(r.h)} px at the bottom" }
+            else { "" }
+        // What is drawn over the end says it too, such as a box that fades the text out. It may hang on a box further out.
+        if lost.is_empty() || all.any({ f => f.node == holder && f.pseudo != .None }) { return }
+        out.push(Finding { fault: .CutOff, node: holder, group: "cut $name", what: "$quoted loses $lost" })
+        return
+    }
+    if b.overflow_x != .Visible || b.overflow_y != .Visible || !has_edges(p, id) { return }
+    if past > SLACK { out.push(Finding { fault: .SpillsOut, node: holder, group: "spill $name", what: "$quoted sticks out by ${whole_px(past)} px at the side" }) }
+    else if below > r.h * 0.5 { out.push(Finding { fault: .SpillsOut, node: holder, group: "spill $name", what: "$quoted sticks out by ${whole_px(below)} px at the bottom" }) }
+}
+
+/// Whether a person sees where the box ends.
+priv fn has_edges(p: nt.page.Page, id: nt.base.StyleId) -> bool {
+    if paints_ground(p, id) { return true }
+    let b = p.styles.border_of(id)
+    b.right.width.raw > 0 && b.bottom.width.raw > 0 && !(b.right.style is .None | .Hidden)
+}
+
+/// The rule that a color comes from, such as `app.css:14 .hint`. Empty when no rule sets it.
+pub fn color_from(mut p: nt.page.Page, node: nt.base.NodeId) -> str needs { nt.text.Shaper } {
+    for s in why(mut p, node, .None, ["color"]) { if !s.contenders.is_empty() { return cut_to(place(p, s.contenders[0]), MAX_PLACE) } }
+    ""
+}
+
+// Colors
+
+/// What a picture says of a text.
+@derive(Copy, Eq, Show)
+pub struct Contrast { pub ratio: f64, pub text: nt.base.Color, pub ground: nt.base.Color }
+
+/// A picture of the page from its top left, 4 bytes a pixel, `scale` px for each CSS px.
+@derive(Copy)
+pub struct Sight { pub pixels: [u8], pub width: u32, pub height: u32, pub scale: f64 }
+
+/// The contrast of a text that is too low, or None when it is fine or nobody can say.
+///
+/// The ground is the color that most of the text's rectangle has. If no color has half of it, there is an image
+/// or a gradient, and the answer would depend on where one looks. The text's own color is known, but the
+/// picture has to agree: a pixel that stands out more than that color could means that something else is there.
+pub fn contrast_in(s: Sight, r: Reading) -> Option<Contrast> {
+    let x0 = to_px(r.rect.x * s.scale, s.width)
+    let x1 = to_px((r.rect.x + r.rect.w) * s.scale, s.width)
+    let y0 = to_px(r.rect.y * s.scale, s.height)
+    let y1 = to_px((r.rect.y + r.rect.h) * s.scale, s.height)
+    if x1 <= x0 || y1 <= y0 || r.alpha <= 0.0 { return .None }
+    let (ground, share) = main_color(s, x0, y0, x1, y1)
+    if share < 0.5 { return .None }
+    let text = over(r.color, r.alpha, ground)
+    let ratio = contrast(text, ground)
+    if ratio >= r.least { return .None }
+    // Text in the color of its ground leaves no trace, which is the worst case and no doubt.
+    let most = 1.0
+    for y in y0..y1 {
+        let at = (y * s.width.to_u64() + x0) * 4
+        for _ in x0..x1 {
+            most = std.num.max(most, contrast(color_at(s, at), ground))
+            at += 4
+        }
+    }
+    if most > ratio + 0.3 { return .None }
+    if ratio > 1.2 && most < 1.0 + (ratio - 1.0) * 0.25 { return .None }
+    .Some(Contrast { ratio, text, ground })
+}
+
+priv fn to_px(v: f64, most: u32) -> u64 { std.num.clamp(v.round(), 0.0, most.to_f64()).to_u64() }
+
+priv fn color_at(s: Sight, at: u64) -> nt.base.Color {
+    nt.base.Color { rgba: s.pixels[at].to_u32() << 24 | s.pixels[at + 1].to_u32() << 16 | s.pixels[at + 2].to_u32() << 8 | 255 }
+}
+
+/// The color of most pixels and its share of them. A color with more than half of them is found by letting
+/// each pixel of another color cancel one out.
+priv fn main_color(s: Sight, x0: u64, y0: u64, x1: u64, y1: u64) -> (nt.base.Color, f64) {
+    let best = nt.base.WHITE
+    let votes: u64 = 0
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let c = color_at(s, (y * s.width.to_u64() + x) * 4)
+            if votes == 0 { best = c }
+            if c == best { votes += 1 } else { votes -= 1 }
+        }
+    }
+    let count: u64 = 0
+    for y in y0..y1 { for x in x0..x1 { if color_at(s, (y * s.width.to_u64() + x) * 4) == best { count += 1 } } }
+    (best, count.to_f64() / ((x1 - x0) * (y1 - y0)).to_f64())
+}
+
+priv fn over(c: nt.base.Color, alpha: f64, ground: nt.base.Color) -> nt.base.Color {
+    let rgba: u32 = 255
+    for shift in [24u32, 16u32, 8u32] {
+        let a = (c.rgba >> shift & 0xff).to_f64()
+        let b = (ground.rgba >> shift & 0xff).to_f64()
+        rgba = rgba | (a * alpha + b * (1.0 - alpha)).round().to_u32() << shift
+    }
+    nt.base.Color { rgba }
+}
+
+/// WCAG's contrast ratio, from 1 to 21.
+pub fn contrast(a: nt.base.Color, b: nt.base.Color) -> f64 {
+    let (x, y) = (luminance(a), luminance(b))
+    (std.num.max(x, y) + 0.05) / (std.num.min(x, y) + 0.05)
+}
+
+/// WCAG's relative luminance of an opaque color.
+priv fn luminance(c: nt.base.Color) -> f64 { 0.2126 * linear(c.rgba >> 24 & 0xff) + 0.7152 * linear(c.rgba >> 16 & 0xff) + 0.0722 * linear(c.rgba >> 8 & 0xff) }
+
+priv fn linear(v: u32) -> f64 { LINEAR[v.to_u64()] }
+
+/// Pictures have millions of pixels, and powers are slow.
+priv const LINEAR: [f64; 256] = linear_table()
+priv fn linear_table() -> [f64; 256] {
+    let out: [f64; 256] = [0.0; 256]
+    for i in 0..256u64 {
+        let v = i.to_f64() / 255.0
+        out[i] = if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).pow(2.4) }
+    }
+    out
+}
+
+/// As CSS writes it, such as `#777777`.
+pub fn hex(c: nt.base.Color) -> str {
+    let digits = "0123456789abcdef"
+    let out = "#"
+    let shift: u32 = 32
+    while shift > 8 {
+        shift -= 4
+        let d = (c.rgba >> shift & 15).to_u64()
+        out.push(digits[d..d + 1])
+    }
+    out
+}
