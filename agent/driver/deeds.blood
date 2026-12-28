@@ -16,6 +16,8 @@ priv struct Deed { command: nt.proto.Command, field: Field }
 /// What the browser held before a page opened.
 priv struct Start {
     cookies: Vec<nt.net.Cookie>
+    /// More headers of a site, by origin.
+    headers: Vec<(str, Vec<nt.net.Header>)>
     stored: nt.store.Kept
     rules: Vec<nt.net.Rule>
     width: f64
@@ -35,7 +37,19 @@ struct Tale {
     is_over: bool
 }
 
-struct Saved { name: str, tale: Tale }
+struct Saved {
+    name: str
+    tale: Tale
+    borrowed: Vec<Borrowed>
+    /// What a login consists of here, see validity.blood.
+    parts: Vec<Claim>
+    /// The origins that a fresh login can be for.
+    sites: Vec<str>
+    /// In ms since 1970.
+    until: f64
+    /// The logins that came before.
+    given: u64
+}
 
 /// A login that was taken over, without its values.
 struct Borrowed {
@@ -71,13 +85,13 @@ fn Browser.begin_tale(mut b: Browser, page: u32, url: str) {
     let held = b.net.with() { mut s =>
         s.rewind(owners)
         let context = s.context_of(0)
-        (context, s.rules(), s.with_context(0, { mut c => c.cookies.all().to_vec() }) ?? [])
+        (context, s.rules(), s.site_headers(), s.with_context(0, { mut c => c.cookies.all().to_vec() }) ?? [])
     }
-    let .Some((context, rules, cookies)) = move held else { return }
+    let .Some((context, rules, headers, cookies)) = move held else { return }
     let stored = nt.store.Kept.none()
     for x in b.stores { if x.0 == context { if x.1.with({ mut s => s.keep() }) is .Some(k) { stored = move k } } }
     b.end_tale(page)
-    b.tales.push(Tale { page, url: url_of(url, b.options.cwd), start: Start { cookies: move cookies, stored: move stored, rules: move rules, width, height, dpr }, deeds: [], asked: 0, is_over: false })
+    b.tales.push(Tale { page, url: url_of(url, b.options.cwd), start: Start { cookies: move cookies, headers: move headers, stored: move stored, rules: move rules, width, height, dpr }, deeds: [], asked: 0, is_over: false })
 }
 
 fn Browser.end_tale(mut b: Browser, page: u32) { b.tales.retain({ t => t.page != page }) }
@@ -195,26 +209,45 @@ fn Browser.tale(b: Browser, page: u32) -> view Tale fails { nt.proto.Failure } {
 
 // Saved states
 
-fn Browser.save_state(mut b: Browser, page: u32, name: str) -> nt.proto.Answer fails { nt.proto.Failure } {
+fn Browser.save_state(mut b: Browser, page: u32, name: str) -> nt.proto.Answer needs { std.sys.Clock, nt.net.Fetcher } fails { nt.proto.Failure } {
     if name.trim().is_empty() { fail failure("bad_argument", "save needs a name", "") }
     let tale: Tale = b.tale(page)?.to_owned()
     if b.net.with({ mut s => s.keep_tape(name) }) != .Some(true) { fail failure("too_big", "the page got more than 32 MB of data since open", "") }
     let count = tale.deeds.count({ d => is_told(d.command) })
     b.saved.retain({ s => s.name != name })
     if b.saved.len() >= MAX_SAVED { let _ = try b.saved.remove(0) }
-    b.saved.push(Saved { name: name.clone(), tale })
-    .Text { text: "saved $name: ${b.saved[b.saved.len() - 1].tale.url} and $count steps" }
+    b.gone.retain({ x => x.0 != name })
+    let now = wall_ms()
+    let held = b.net.with({ mut s => { let answers = s.taped_tokens(); (answers, s.with_context(0, { mut c => c.cookies.all().to_vec() }) ?? []) } }) ?? ([], [])
+    let parts = parts_of(tale.start, held.1, held.0, now)
+    let sites: Vec<str> = []
+    if nt.net.Url.parse(tale.url, .None) is .Some(u) { if u.is_http() { sites.push(u.origin()) } }
+    for x in b.borrowed { if !x.origin.is_empty() && !sites.contains(x.origin) { sites.push(x.origin.clone()) } }
+    for x in parts { if x.place is .Header | .Item && !sites.contains(x.site) { sites.push(x.site.clone()) } }
+    let until = now + LONGEST_MS
+    let text = "saved $name: ${tale.url} and $count steps"
+    if first_end(parts, until) is .Some((ends, what)) { text.push(". It is good for ${time_of(ends - now)}, as $what ends then") }
+    b.saved.push(Saved { name: name.clone(), tale, borrowed: b.borrowed.clone(), parts: move parts, sites: move sites, until, given: b.given_count })
+    .Text { text }
 }
 
 /// Whether it counts as a step for an agent.
 priv fn is_told(c: nt.proto.Command) -> bool { !(c is .Wait { .. } | .Advance { .. } | .Finish) }
 
 /// Puts back what was there before, and answers what is left to do. The last of it is [[nt.proto.Command.EndRestore]].
-fn Browser.begin_restore(mut b: Browser, name: str) -> Vec<nt.proto.Command> needs { nt.net.Fetcher } fails { nt.proto.Failure } {
-    let at = b.saved.find_index({ s => s.name == name }) ?? { fail failure("not_found", "there is no state $name", if b.saved.is_empty() { "save one first" } else { "saved are ${std.text.join([s.name.clone() for s in b.saved], ", ")}" }) }
+fn Browser.begin_restore(mut b: Browser, name: str, with_fresh: bool) -> Vec<nt.proto.Command> needs { std.sys.Clock, nt.net.Fetcher } fails { nt.proto.Failure } {
+    let now = wall_ms() + SPARE_MS
+    b.forget_ended(now)
+    let at = b.find_saved(name)?
+    let fresh: Option<Fresh> = if with_fresh { .Some(b.fresh_for(b.saved[at], now)?) } else { .None }
+    check_ends(b.saved[at], fresh, now)?
     let tale = b.saved[at].tale.clone()
+    b.borrowed = b.saved[at].borrowed.clone()
+    b.about_login = b.word_login(b.saved[at], fresh)
+    b.leave_profile()
     let context = b.net.with() { mut s =>
         s.with_context(0, { mut c => c.cookies.put_back(tale.start.cookies) })
+        s.put_site_headers_back(tale.start.headers.clone())
         let slot = tale.start.rules.clone()
         s.set_rules(std.mem.take(mut slot))
         s.context_of(0)
@@ -222,6 +255,7 @@ fn Browser.begin_restore(mut b: Browser, name: str) -> Vec<nt.proto.Command> nee
     b.left_as_is = []
     for x in b.stores { if x.0 == context { b.left_as_is = x.1.with({ mut s => s.put_back(tale.start.stored) }) ?? [] } }
     let _ = b.net.with({ mut s => s.play(name) })
+    if fresh is .Some(f) { b.put_fresh(f)? }
     let s = tale.start
     let out: Vec<nt.proto.Command> = [
         .SetViewport { width: s.width.to_u32(), height: s.height.to_u32(), dpr: s.dpr }
@@ -241,6 +275,7 @@ fn Browser.end_restore(mut b: Browser, name: str) -> nt.proto.Answer {
     if played.asked > 0 { notes.push("${played.asked} new requests went to the server") }
     if played.refused > 0 { notes.push("${played.refused} new requests that could change something at the server were refused") }
     if !b.left_as_is.is_empty() { notes.push("IndexedDB, caches and files of ${std.text.join(b.left_as_is, ", ")} stayed as they are") }
+    if !b.about_login.is_empty() { notes.push(b.about_login.clone()) }
     if !notes.is_empty() { text.push("; ${std.text.join(notes, "; ")}") }
     .Text { text }
 }
