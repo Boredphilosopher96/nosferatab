@@ -35,7 +35,9 @@ echo "== upgrade"
 brew upgrade "$tap/nosferatab"
 program=$(brew --prefix)/bin/nosferatab
 want=$(sed -n 's/^  version "\(.*\)"$/\1/p' "$formula")
-[ "$(brew list --versions nosferatab)" = "nosferatab $want" ] || stop "Homebrew has $(brew list --versions nosferatab), not $want"
+# The version before stays where HOMEBREW_NO_INSTALL_CLEANUP is set, as on GitHub's Macs.
+[[ "$(brew list --versions nosferatab) " == *" $want "* ]] || stop "Homebrew has $(brew list --versions nosferatab), not $want"
+[ "$(basename "$(cd "$(brew --prefix nosferatab)" && pwd -P)")" = "$want" ] || stop "Homebrew doesn't use $want"
 [ "$("$program" --version)" = "nosferatab $want" ] || stop "the archive holds $("$program" --version), not $want"
 
 echo "== the program is the one of the archive, signed, and nothing marks it for Apple's check"
