@@ -2,12 +2,13 @@
 import { EV, ROLE, A11Y_ACT, A11Y_FLAG } from './host/abi.js'
 import { renderer } from './host/render.js'
 import { openWindow } from './host/window.js'
+import { pictures } from './pictures.js'
 
 // These scenes are small, so blood-ui draws them on a 2D canvas, and no visitor pays for five GPU devices.
 Object.defineProperty(navigator, 'gpu', { value: undefined, configurable: true })
 
-const SCENE = { shadow: 0, drips: 1, changes: 2, mirror: 3, setup: 4 }
-const FIELD = { scene: 0, lampX: 1, lampY: 2, shown: 3, tab: 4, split: 5, copies: 6, copied: 7 }
+const SCENE = { changes: 0, mirror: 1, setup: 2 }
+const FIELD = { scene: 0, tab: 4, split: 5, copies: 6, copied: 7 }
 const still = matchMedia('(prefers-reduced-motion: reduce)').matches
 const $ = (selector, from = document) => from.querySelector(selector)
 
@@ -89,53 +90,43 @@ async function scene(module, box, changed = () => {}) {
   return { set(field, value) { ui.set(field, value); later() }, ui }
 }
 
-// Runs an entrance once, when its scene is seen for the first time.
-function enter(box, s, ms) {
-  if (still) return
-  s.set(FIELD.shown, 0)
-  const seen = new IntersectionObserver(([e]) => {
-    if (!e.isIntersecting) return
-    seen.disconnect()
-    const start = performance.now()
-    const run = (now) => {
-      const t = Math.min(1, Math.max(0, (now - start) / ms))
-      s.set(FIELD.shown, 1 - (1 - t) ** 3)
-      if (t < 1) requestAnimationFrame(run)
-    }
-    requestAnimationFrame(run)
-  }, { threshold: 0.25 })
-  seen.observe(box)
-}
-
+// Shows the panel that belongs to the chosen tab, and says whether it changed.
 const panels = (box) => {
   const list = [...document.getElementById(box.dataset.panels).children]
   let last = -1
   return (ui) => {
     const tab = ui.get(FIELD.tab)
-    if (tab === last) return
+    if (tab === last) return false
     last = tab
     list.forEach((p, i) => { p.hidden = i !== tab })
+    return true
   }
 }
 
-function lamp(wall, s) {
-  let x = 0.3, y = 0.55, tx = x, ty = y, going = false
-  const run = () => {
-    x += (tx - x) * 0.14
-    y += (ty - y) * 0.14
-    going = Math.abs(tx - x) + Math.abs(ty - y) > 0.0005
-    wall.style.setProperty('--x', x.toFixed(4))
-    wall.style.setProperty('--y', y.toFixed(4))
-    s.ui.set(FIELD.lampX, x)
-    s.set(FIELD.lampY, y)
-    if (going) requestAnimationFrame(run)
+// Draws the way from the broken button to the line of CSS that the answer names.
+function trail(bench) {
+  const svg = bench.appendChild(document.createElementNS('http://www.w3.org/2000/svg', 'svg'))
+  svg.classList.add('trail')
+  svg.ariaHidden = 'true'
+  const path = svg.appendChild(document.createElementNS('http://www.w3.org/2000/svg', 'path'))
+  let seen = false
+  const draw = (moving) => {
+    const panel = $('.panel:not([hidden])', bench), o = bench.getBoundingClientRect()
+    const from = $('.found', panel).getBoundingClientRect(), mark = $('mark', panel), to = mark.getBoundingClientRect()
+    const right = from.right - o.left, x = right + Math.min(20, o.width - right - 8), y = to.top + to.height / 2 - o.top
+    // The rest of the line stands behind the name of the file.
+    const rest = document.createRange()
+    rest.setStart(mark.nextSibling, 0)
+    rest.setEnd(mark.nextSibling, Math.max(1, mark.nextSibling.data.split('\n')[0].length))
+    const end = rest.getBoundingClientRect().right + 12 - o.left
+    path.setAttribute('d', `M${right + 8} ${from.top + from.height / 2 - o.top}H${x}V${y}H${end}`)
+    if (!moving || still) return
+    const long = path.getTotalLength()
+    path.animate([{ strokeDasharray: `0 ${long}` }, { strokeDasharray: `${long} ${long}` }], { duration: 900, easing: 'cubic-bezier(.6,0,.2,1)' })
   }
-  const to = (nx, ny) => {
-    ;[tx, ty] = [nx, ny]
-    if (!going) { going = true; requestAnimationFrame(run) }
-  }
-  if (matchMedia('(hover: hover)').matches) wall.addEventListener('pointermove', (e) => to(e.clientX / innerWidth, (e.pageY - wall.offsetTop) / wall.offsetHeight))
-  else if (!still) addEventListener('scroll', () => { if (scrollY < innerHeight) to(0.3, 0.6 + scrollY / innerHeight) }, { passive: true })
+  new ResizeObserver(() => draw(false)).observe(bench)
+  new IntersectionObserver(([e], me) => { if (e.isIntersecting) { me.disconnect(); seen = true; draw(true) } }, { threshold: 0.6 }).observe($('.change pre', bench))
+  return () => draw(seen)
 }
 
 async function start() {
@@ -146,17 +137,19 @@ async function start() {
   document.documentElement.classList.add('js')
   const box = (name) => $(`[data-scene=${name}]`)
 
-  const wall = await scene(module, box('shadow'))
-  enter(box('shadow'), wall, 1600)
-  lamp($('.wall'), wall)
-  enter(box('drips'), await scene(module, box('drips')), 1400)
-  await scene(module, box('changes'), panels(box('changes')))
+  await pictures(module, still)
+
+  const changes = box('changes')
+  let follow = () => {}
+  const choose = panels(changes)
+  await scene(module, changes, (ui) => { if (choose(ui)) follow() })
+  follow = trail(changes.parentElement)
 
   const mirror = box('mirror'), figure = $('#mirror')
   Object.assign(mirror, { role: 'slider', tabIndex: 0, ariaLabel: 'How much of the page Chromium drew', ariaValueMin: '0', ariaValueMax: '100' })
   const split = await scene(module, mirror, (ui) => {
     const n = ui.get(FIELD.split)
-    figure.style.setProperty('--at', `${n}%`)
+    figure.parentElement.style.setProperty('--at', n)
     mirror.ariaValueNow = String(n)
   })
   mirror.addEventListener('keydown', (e) => {
@@ -165,6 +158,14 @@ async function start() {
     e.preventDefault()
     split.set(FIELD.split, split.ui.get(FIELD.split) + by)
   })
+
+  // The picture can be dragged as well as the slider under it.
+  const pull = (e) => {
+    const r = figure.getBoundingClientRect()
+    split.set(FIELD.split, Math.min(100, Math.max(0, Math.round((e.clientX - r.left) / r.width * 100))))
+  }
+  figure.addEventListener('pointerdown', (e) => { if (!e.button) { figure.setPointerCapture(e.pointerId); pull(e) } })
+  figure.addEventListener('pointermove', (e) => { if (figure.hasPointerCapture(e.pointerId)) pull(e) })
 
   const show = panels(box('setup'))
   let copies = 0

@@ -18,11 +18,11 @@ const work = fs.mkdtempSync(path.join(os.tmpdir(), 'site-'));
 const app = path.join(work, 'app');
 const VIEW = { width: 960, height: 660, dpr: 2 };
 
-// Each is one changed or removed line of the app's own toolbar.css.
+// Each is one changed line of the app's own toolbar.css, and how the page describes the picture.
 const BREAKS = [
-  ['padding: 6px 16px;', 'padding: 12px 16px;'],
-  ['background: #dc1f3a;', 'background: #343230;'],
-  ['margin-left: auto;', 'margin-left: 0;'],
+  ['padding: 6px 16px;', 'padding: 12px 16px;', "The analytics page after the Export button's vertical padding went from 6px to 12px, making it taller."],
+  ['background: #dc1f3a;', 'background: #343230;', "The analytics page after the Export button's background went from red to dark gray."],
+  ['margin-left: auto;', 'margin-left: 0;', 'The analytics page after the Export button moved from the right end of the toolbar to the left.'],
 ];
 
 function run(...args) {
@@ -79,11 +79,11 @@ try {
       { tool: 'evaluate', args: { source: '(({ x, y, width, height }) => [x, y, width, height])(document.querySelector(".export").getBoundingClientRect())' } },
     ]);
     fs.copyFileSync(path.join(work, file), path.join(OUT, file));
-    console.log(`\n${pair.join('  ->  ')}\n${answers[4]}`);
+    console.log(`\n${pair[0]}  ->  ${pair[1]}\n${answers[4]}`);
     const [x, y, w, h] = JSON.parse(answers[5].match(/\[[^\]]*\]/)[0]);
     const part = (n, of) => `${((n / of) * 100).toFixed(2)}%`;
     const text = html(answers[4].trim()).replace(/src\/[\w.-]+:?\d*(?: line \d+)?/g, '<mark>$&</mark>');
-    panels.push(`<div class="panel change"><figure><img src="pictures/${file}" width="1920" height="1320" loading="lazy" alt="The app after ${html(pair[0])} became ${html(pair[1])}"><span class="found" style="left:${part(x, VIEW.width)};top:${part(y, VIEW.height)};width:${part(w, VIEW.width)};height:${part(h, VIEW.height)}"></span></figure><pre>${text}</pre></div>`);
+    panels.push(`<div class="panel change"><figure><div class="shot"><img src="pictures/${file}" width="1920" height="1320" loading="lazy" alt="${pair[2]}"><span class="found" style="left:${part(x, VIEW.width)};top:${part(y, VIEW.height)};width:${part(w, VIEW.width)};height:${part(h, VIEW.height)}"></span></div></figure><pre>${text}</pre></div>`);
   }
   const page = path.join(ROOT, 'site/web/index.html');
   fs.writeFileSync(page, fs.readFileSync(page, 'utf8').replace(/(<div class="panels" id="change">)[\s\S]*?(\n? *<\/div>\n  <\/div>\n<\/section>)/, (_, a) => `${a}\n${panels.join('\n')}\n    </div>\n  </div>\n</section>`));
