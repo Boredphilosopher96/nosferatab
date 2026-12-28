@@ -1,83 +1,192 @@
-# Nosferatab
+<div align="center">
 
-A headless browser for coding agents that test web apps end to end. It runs pages on V8, lays them
-out and paints them with its own engine written in [Blood](https://github.com/anomalyco/blood), and
-answers questions about style, layout, console, network and performance quickly.
+<img src="docs/assets/logo.svg" width="120" alt="">
 
-It renders what Chromium renders, pixel by pixel wherever it can. It is not built for scraping.
+<h1>Nosferatab</h1>
 
-**Status: usable, not released.** You build it yourself. It runs Playwright suites, serves agents over MCP and
-compares deployments.
+**The headless browser for testing web apps, built for coding agents.**<br>
+Chromium's pixels without Chromium's machinery, and answers that name the line of CSS.
 
-- Target: Apple silicon Macs, macOS 15 or later. Linux x86-64 is used for development and tests only. Other chips and systems come later.
-- First steps, other agents, signing, and what to do when something looks wrong: [docs/getting-started.md](docs/getting-started.md)
-- Examples with a small React app: [examples/README.md](examples/README.md)
-- What agents and scripts can do with it: [docs/agent-surface.md](docs/agent-surface.md)
-- Design: [docs/architecture.md](docs/architecture.md), speed and memory: [docs/performance.md](docs/performance.md)
-- Sign-ins, profiles and the sandbox: [docs/sign-ins.md](docs/sign-ins.md)
-- Contributing, for people and agents: [AGENTS.md](AGENTS.md)
+[![Linux tests](https://img.shields.io/github/check-runs/Boredphilosopher96/nosferatab/main?nameFilter=linux-x64&label=linux%20tests)](https://github.com/Boredphilosopher96/nosferatab/actions/workflows/ci.yml)
+[![License: MIT and others](https://img.shields.io/badge/license-MIT%20%2B%20notices-blue)](#license)
+[![Platform: macOS 15+, Apple silicon](https://img.shields.io/badge/macOS%2015%2B-Apple%20silicon-black?logo=apple)](docs/getting-started.md)
+[![Compared with Chromium 161](https://img.shields.io/badge/compared%20with-Chromium%20161-4285F4?logo=googlechrome&logoColor=white)](#how-close-is-it-to-chromium)
 
-## Install it
+[Get started](docs/getting-started.md) · [Examples](examples/README.md) · [Documentation](docs/README.md) · [Architecture](docs/architecture.md) · [Contributing](CONTRIBUTING.md)
+
+<br>
+
+<img src="docs/assets/demo.gif" width="860" alt="An agent opens an analytics page, sorts and filters its table, hovers the chart and compares it with a new version. The answer names the button whose padding changed, and src/toolbar-v2.css line 22.">
+
+<br>
+
+<sub>Real answers from the <a href="examples/README.md">example app</a>, shortened to fit. The page is drawn by Nosferatab.</sub>
+
+</div>
+
+> [!NOTE]
+> **Usable, not released.** There is no download yet, so you build it yourself in about ten minutes. It needs a Mac with an M chip.
+> Linux x86-64 works for development and tests only.
+
+## Why another browser?
+
+**An agent changed some CSS. How does it find out, in well under a second, whether the page still looks right?**
+
+Headless Chromium gives it the right pixels, but through many processes and a compositor made for a person at a
+screen, and the answer is a picture without a reason. Browsers made for scraping are quick because they leave out nearly
+all rendering, so they can't answer the question at all.
+
+Nosferatab keeps Chromium's *result* and drops its *machinery*. It uses the parts where only the same code gives the same
+answer, such as V8 and Skia, and has its own engine for everything between: HTML, CSS, layout, painting and the DOM.
+Because it owns that engine, it can say *what* changed, *where*, and *which rule* did it.
+
+## Features
+
+- **Runs your Playwright tests as they are.** Nearly all of Playwright works. Set `executablePath`, or connect over the Chrome DevTools Protocol.
+- **Speaks MCP.** Agents get [14 tools](docs/agent-surface.md#commands-for-agents) with short answers, to save tokens: `open`, `act`,
+  `snapshot`, `screenshot`, `style`, `layout`, `diff`, `perf` and more.
+- **Explains visual changes.** `diff` names the element, the property, and the file and line, not only the region.
+- **Compares deployments.** One command checks two addresses page by page and writes a report for your pull request.
+- **Handles heavy apps.** Virtual tables, canvas charts and WebGL. Grafana's and Superset's own test suites run on it.
+- **Finds out why a page is slow.** `perf` names the script line that costs the most, and what to do about it.
+- **Records proof.** Video of a test, with one picture of its key moments, because an agent can't watch a video.
+- **Keeps passwords away from agents.** The `sign_in` tool uses [stored secrets](docs/sign-ins.md) without showing them to the agent or
+  to the page's scripts. On macOS, pages run in a sandbox.
+- **Never guesses silently.** When a page uses something unsupported, the answer says so.
+
+## Quick start
 
 ```sh
 git clone https://github.com/Boredphilosopher96/nosferatab
-nosferatab/tools/install.sh            # builds it, some ten minutes, and says first where everything goes
+nosferatab/tools/install.sh            # builds it, and says first where everything goes
 nosferatab doctor localhost:5173       # does it work here, and with your app?
 ```
 
-Or build it step by step, to work on it:
+You need Xcode's command line tools and [Rust's cargo](https://rustup.rs). [Getting started](docs/getting-started.md) has the
+details, other ways to install, and help when something looks wrong.
 
-```sh
-tools/install-blood.sh                 # Blood 0.0.23 into ~/.local/blood, checksum verified
-export PATH="$HOME/.local/blood:$PATH"
-native/deps/build.sh                   # V8, Skia, text, crypto and decoders, by checksum
-blood pkg fetch                        # dependencies pinned in package.lock
-tools/build.sh                         # the program, out/nosferatab
-```
+### With Playwright
 
-## Use it
-
-**With Playwright**, without a change to the tests: name the program where Chromium's would be.
+Your tests stay the same. Name the program where Chromium's would be:
 
 ```js
 // playwright.config.js
-use: { launchOptions: { executablePath: '/path/to/nosferatab' } }
+export default {
+  use: { launchOptions: { executablePath: '/full/path/to/nosferatab' } },
+};
 ```
 
-**With an agent**, over the Model Context Protocol:
+### With a coding agent
 
 ```sh
-claude mcp add nosferatab -- /path/to/nosferatab mcp
+claude mcp add nosferatab -- nosferatab mcp
 ```
 
-**From the command line:**
+Then ask, for example: *Open localhost:5173 with nosferatab. Does the filter work, and does anything look wrong?*
+[Other MCP clients](docs/getting-started.md#use-it-with-other-mcp-clients) work too.
+
+### From the command line
 
 ```sh
-nosferatab capture http://localhost:5173 --out shot        # picture, boxes, styles and a report
-nosferatab run examples/table.json                         # the steps of a file, with what each must answer
-nosferatab compare https://app.example https://preview.app.example --out check   # what a deployment changed
-nosferatab serve --port 9222                               # for whatever speaks Chrome's DevTools Protocol
-nosferatab --help                                          # all commands
+# A picture of a page, with boxes, styles and a report
+nosferatab capture http://localhost:5173 --out shot
+
+# The steps in a file, with what each must answer
+nosferatab run steps.json
+
+# What a deployment changed
+nosferatab compare https://app.example https://preview.app.example --out check
+
+# A server for whatever speaks the Chrome DevTools Protocol
+nosferatab serve --port 9222
 ```
 
-## How close, how fast
+`nosferatab --help` lists all commands.
 
-Against the pinned Chromium 161, on 27 December 2026:
+## How close is it to Chromium?
 
-| | Chromium | Nosferatab |
-|---|---|---|
-| A Playwright suite as CI runs it, 4 workers, all tests pass (M1 Max) | 6.5 s | 3.2 s |
-| The same with two tests that fail and are tried again | 8.2 s | 4.7 s |
-| Peak memory while an app is developed with Vite (M1 Max) | 196 to 208 MB | 81 to 82 MB |
-| Export a chart of 2,000 elements as a picture (M1 Max) | 1.27 s | 0.83 s |
-| Superset's own 126 Playwright tests (Linux): time, peak memory | 423 s, 1,411 MB | 379 s, 976 MB |
-| 34 of Grafana's own Playwright tests (Linux): time, peak memory | 151 s, 1,850 MB | 90 s, 987 MB |
+<img src="docs/assets/compare.png" alt="The same dashboard drawn by Chromium 161 and by Nosferatab. They look identical.">
 
-Of the web platform tests that this Chromium passes and that we count, 94.5% pass here (52,543 of 55,576 files over HTTP).
-Never counted: Web Audio, WebRTC, MediaSource, WebCodecs, WebAuthn and speculation rules.
+In these two pictures, taken on Linux at 2560x1600, 6 of 4,096,000 pixels differ. This is one page, so here is the whole state on
+27 December 2026, against the pinned Chromium 161:
 
-**What is missing:** WebRTC, `MediaRecorder`, Web Audio, streaming video and WebGPU. A `<video>` plays by the clock with all
-its events, but shows its poster and no picture. Whatever else a page uses and we lack is named in the report of `capture`.
+| Check | Result |
+|---|---|
+| Boxes and computed styles of all [rendering fixtures](harness/README.md) | All equal |
+| Pictures of those fixtures, on Linux | 182 of 192 match |
+| [Web platform tests](https://web-platform-tests.org) that this Chromium passes | 94.5% pass (52,543 of 55,576 files over HTTP) |
 
-MIT licensed, but for the parts of others, some of them under the LGPL. The
-[notices](THIRD-PARTY-NOTICES.md) say what is copied, ported or linked, and `nosferatab licenses` prints all the texts.
+Continuous integration holds every match, so a change that loses one fails. Web Audio, WebRTC, MediaSource, WebCodecs, WebAuthn and speculation
+rules are left out of the web platform tests' count.
+
+### What is missing
+
+- **No WebRTC, `MediaRecorder`, Web Audio, streaming video or WebGPU.**
+- **A `<video>` shows only its poster.** It keeps time and fires all its events, but no picture is decoded.
+- **Apple silicon only.** Other chips and systems come later.
+
+`capture` names whatever else a page uses and Nosferatab lacks. To check a page yourself, run
+`nosferatab compare URL --reference chromium --out compared`.
+
+## Performance
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmark-dark.svg">
+  <img src="docs/assets/benchmark-light.svg" alt="Bar chart of Nosferatab's time and peak memory as a share of Chromium's. The figures are in docs/performance.md.">
+</picture>
+
+These are whole tasks, not micro-benchmarks, so most include Playwright, the app's server and the app's own JavaScript, which take
+the same time in any browser. That is why the gain depends on your suite: from half of Chromium's time to nine tenths of it here.
+[All figures](docs/performance.md#figures-in-the-readme), with their caveats and how to repeat them.
+
+For agents, short answers matter as much. Four small tasks took 243 to 721 tokens, and 1,028 to 2,314 with Playwright's own MCP
+server on Chrome. [How that was measured](docs/agent-surface.md#what-it-costs-an-agent).
+
+## How it works
+
+```mermaid
+flowchart LR
+  A["Coding agent"] -->|MCP| F
+  P["Playwright"] -->|CDP| F
+  C["Scripts, CI"] -->|command line| F
+  subgraph N["Nosferatab, one process"]
+    direction LR
+    F["Front door"] --> E
+    subgraph E["Our engine, in Blood"]
+      direction LR
+      H["HTML, DOM"] --> S["Style"] --> L["Layout"] --> D["Paint"]
+    end
+    E <--> V["V8"]
+    E --> K["Skia, HarfBuzz, ICU"]
+  end
+  K --> O["Pictures, video"]
+  E --> R["Answers: what, where, which rule"]
+```
+
+The question behind the design was which steps can be written again and still give the identical result. Parsing, style, layout and paint
+order can, since standards or Chromium's own algorithms define them. JavaScript, glyphs and antialiasing can't, because there the code *is* the
+definition. So the first group is a new engine in [Blood](https://github.com/anomalyco/blood), a young systems language, and the second is the same V8, Skia, HarfBuzz and ICU that Chromium has.
+
+What the new engine leaves out is where the time goes in a headless Chromium: waiting for the next frame of a display that nobody looks at, passing it
+between processes, and compressing the whole picture again after a small change.
+
+[Architecture](docs/architecture.md) has the options that were weighed and their trade-offs.
+
+## Contributing
+
+Bug reports, pages that look different from Chromium, and pull requests are welcome.
+
+- [CONTRIBUTING.md](CONTRIBUTING.md) takes you from a clone to a first pull request.
+- [Open an issue](https://github.com/Boredphilosopher96/nosferatab/issues/new/choose) for a bug or an idea.
+- [SECURITY.md](SECURITY.md) says how to report a security problem in private.
+
+## License
+
+Nosferatab's own code is under the [MIT license](LICENSE). Not everything in it is: some parts are copied or ported from Chromium, and
+those from older files of Blink stay under the LGPL. [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) says which, and
+`nosferatab licenses` prints all the texts. Read them before you pass a built program on.
+
+Thanks to the people behind [Chromium](https://www.chromium.org), [V8](https://v8.dev), [Skia](https://skia.org),
+[HarfBuzz](https://harfbuzz.github.io), [ICU](https://icu.unicode.org), [Playwright](https://playwright.dev),
+[web-platform-tests](https://web-platform-tests.org) and [Blood](https://github.com/anomalyco/blood). Nosferatab is an independent project and
+isn't affiliated with any of them.
