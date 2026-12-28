@@ -9,7 +9,7 @@ A headless browser that's lighter, easy on your agent's context, and faster.
 
 </div>
 
-<img src="docs/assets/readme.gif" alt="Memory: Chromium 166 to 235 MB, Nosferatab 15 to 19 MB. Context: Playwright MCP 5,545 tokens, Nosferatab 1,710. Speed: Chromium 6.37 s, Nosferatab 3.18 s.">
+<img src="docs/assets/readme.gif" width="100%" alt="Memory: Chromium 166 to 235 MB, Nosferatab 15 to 19 MB. Context: Playwright MCP 5,545 tokens, Nosferatab 1,710. Speed: Chromium 6.37 s, Nosferatab 3.18 s.">
 
 ## Install
 
