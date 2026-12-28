@@ -27,6 +27,7 @@ Each of these starts with the problem and then follows the design to its trade-o
 | [Contributing](../CONTRIBUTING.md) | Setup and your first change |
 | [Rules for contributors](../AGENTS.md) | The rules for code, for people and coding agents |
 | [CI and merging](merging.md) | Merge trains, the queue, and what must be green |
+| [Releasing](releasing.md) | Publish a version on GitHub and in Homebrew |
 | [Rendering harness](../harness/README.md) | How every match with Chromium is checked and kept |
 | [Performance comparison](../harness/perf/README.md) | The benchmarks and what makes them fair |
 | [Blood notes](blood-notes.md) | What we learned about the language the hard way |

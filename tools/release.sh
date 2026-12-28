@@ -71,6 +71,8 @@ mkdir -p out/archive
 rm -f out/archive/nosferatab-*-$system.tar.gz*
 # Without the account of whoever packs it.
 if tar --version | grep -q GNU; then nobody=(--owner=root:0 --group=root:0); else nobody=(--uid 0 --gid 0 --uname root --gname root); fi
+# Nor with macOS's notes on each file, which other systems unpack as files of their own.
+export COPYFILE_DISABLE=1
 tar -C "$work" "${nobody[@]}" -czf "out/archive/$name.tar.gz" "$name"
 owners=$(tar -tvzf "out/archive/$name.tar.gz" | grep -vE ' root[/ ] *root ' || true)
 [ -z "$owners" ] || { printf 'tools/release.sh: the archive names its owner:\n%s\n' "$owners" >&2; exit 1; }

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.1
+
+- `nosferatab doctor` suggests a command for Claude Code that keeps working after `brew upgrade`. If you added Nosferatab
+  with a path that has `Cellar` in it, run `claude mcp remove nosferatab` and `claude mcp add nosferatab -- nosferatab mcp`.
+
 ## 0.1.0
 
 The first release: a headless browser for agents that build and test web apps. It draws pages as Chromium 161 does and
