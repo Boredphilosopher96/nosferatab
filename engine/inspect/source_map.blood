@@ -1,0 +1,231 @@
+/// Source maps: where a place in a script that a tool made was in the file that a person wrote. The format is
+/// ECMA-426. Maps come from the page's server, so nothing in them is taken for granted.
+namespace nt.inspect
+
+/// `line` and `column` count from 1.
+@derive(Eq, Show)
+pub struct Origin {
+    /// As the map has it: relative to the map, or an address.
+    pub source: str
+    pub line: u32
+    pub column: u32
+    /// What is declared there, read from the source. Empty if the map has no sources, or nothing is.
+    pub name: str
+    /// The map says that this file isn't the app's own.
+    pub is_ignored: bool
+}
+
+@derive(std.Json)
+priv struct MapOffset { line: u32, column: u32 }
+/// A map that was read. It keeps the sources too, so let go of it soon.
+pub struct SourceMap { priv file: MapFile }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct MapFile {
+    sources: Option<Vec<Option<str>>>
+    sources_content: Option<Vec<Option<str>>>
+    source_root: Option<str>
+    mappings: Option<str>
+    ignore_list: Option<Vec<u32>>
+    sections: Option<Vec<MapSection>>
+}
+/// Bundlers join the maps of many files this way.
+@derive(std.Json)
+priv struct MapSection { offset: MapOffset, map: MapPart }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct MapPart {
+    sources: Option<Vec<Option<str>>>
+    sources_content: Option<Vec<Option<str>>>
+    source_root: Option<str>
+    mappings: Option<str>
+    ignore_list: Option<Vec<u32>>
+}
+
+/// None for what is no map.
+pub fn SourceMap.read(map: view str) -> Option<SourceMap> {
+    // Servers may put a line in front that no script can run, as for other JSON.
+    let from = if map.starts_with(")]}") { map.find("\n") ?? 0 } else { 0u64 }
+    let read: Result<MapFile, std.json.Bad> = try std.json.decode<MapFile>(map[from..])
+    match move read { .Ok(file) => .Some(SourceMap { file: move file }), .Err(_) => .None }
+}
+
+/// Where `line` and `column` of the script, from 1, came from. None if the map doesn't say.
+pub fn SourceMap.original(m: SourceMap, line: u32, column: u32) -> Option<Origin> {
+    if line == 0 || column == 0 { return .None }
+    if m.file.sections.is_none() { return find_origin(m.file.mappings, m.file.sources, m.file.sources_content, m.file.source_root, m.file.ignore_list, line - 1, column - 1) }
+    let .Some(sections) = m.file.sections else { return .None }
+    // The last section that begins at or before the place.
+    let at: Option<u64> = .None
+    for k in 0..sections.len() {
+        let o = sections[k].offset
+        if o.line < line - 1 || o.line == line - 1 && o.column <= column - 1 { at = .Some(k) }
+    }
+    let .Some(k) = at else { return .None }
+    let o = sections[k].offset
+    let below = line - 1 - o.line
+    let right = if below == 0 { column - 1 - o.column } else { column - 1 }
+    find_origin(sections[k].map.mappings, sections[k].map.sources, sections[k].map.sources_content, sections[k].map.source_root, sections[k].map.ignore_list, below, right)
+}
+
+/// The place in the file `source` that a mapping leads to, all from 0.
+@derive(Copy, Eq, Show)
+priv struct Mapped { source: u32, line: u32, column: u32 }
+
+priv fn find_origin(mappings: Option<str>, sources: Option<Vec<Option<str>>>, contents: Option<Vec<Option<str>>>, root: Option<str>, ignored: Option<Vec<u32>>, line: u32, column: u32) -> Option<Origin> {
+    let .Some(text) = mappings else { return .None }
+    let m = mapped(std.bytes.of_str(text), line, column)?
+    let k = m.source.to_u64()
+    let source = ""
+    if sources is .Some(all) && k < all.len() && all[k] is .Some(s) { source = s.clone() }
+    if source.is_empty() { return .None }
+    if root is .Some(r) && !r.is_empty() { source = if r.ends_with("/") { "$r$source" } else { "$r/$source" } }
+    let name = ""
+    if contents is .Some(all) && k < all.len() && all[k] is .Some(s) { name = declared(s, m.line, m.column) }
+    let is_ignored = ignored is .Some(all) && all.contains(m.source)
+    .Some(Origin { source, line: m.line.saturating_add(1), column: m.column.saturating_add(1), name, is_ignored })
+}
+
+/// The last mapping on the line at or before the column. Every mapping is written as the difference from the one
+/// before, so all before it are read.
+priv fn mapped(text: [u8], line: u32, column: u32) -> Option<Mapped> {
+    let (source, from_line, from_column) = (0i64, 0i64, 0i64)
+    let at: u32 = 0
+    let to: i64 = 0
+    let best: Option<Mapped> = .None
+    let i: u64 = 0
+    while i < text.len() {
+        if text[i] == ';' {
+            if at == line { return best }
+            at += 1
+            to = 0
+            i += 1
+            continue
+        }
+        if text[i] == ',' {
+            i += 1
+            continue
+        }
+        // One, four or five numbers. The fifth names a variable.
+        let fields: [i64; 5] = [0; 5]
+        let count: u64 = 0
+        while i < text.len() && text[i] != ',' && text[i] != ';' {
+            let value: u64 = 0
+            let shift: u32 = 0
+            loop {
+                if i >= text.len() || shift > 30 { return .None }
+                let digit = digit_of(text[i])
+                if digit > 63 { return .None }
+                i += 1
+                value |= (digit & 31).to_u64() << shift
+                shift += 5
+                if digit & 32 == 0 { break }
+            }
+            if count == 5 { return .None }
+            let size = (value >> 1).to_i64()
+            fields[count] = if value & 1 == 1 { -size } else { size }
+            count += 1
+        }
+        to = bounded(to + fields[0])?
+        if count >= 4 {
+            source = bounded(source + fields[1])?
+            from_line = bounded(from_line + fields[2])?
+            from_column = bounded(from_column + fields[3])?
+        }
+        if at == line {
+            if to > column.to_i64() { return best }
+            best = if count >= 4 { .Some(Mapped { source: source.to_u32(), line: from_line.to_u32(), column: from_column.to_u32() }) } else { .None }
+        }
+    }
+    if at == line { best } else { .None }
+}
+
+priv fn bounded(v: i64) -> Option<i64> { if v >= 0 && v < 1 << 31 { .Some(v) } else { .None } }
+
+/// Of Base64, or 64 and more.
+priv fn digit_of(c: u8) -> u32 {
+    if c >= 'A' && c <= 'Z' { return (c - 'A').to_u32() }
+    if c >= 'a' && c <= 'z' { return (c - 'a').to_u32() + 26 }
+    if c >= '0' && c <= '9' { return (c - '0').to_u32() + 52 }
+    if c == '+' { 62 } else if c == '/' { 63 } else { 64 }
+}
+
+/// The name that a function at this place was given, for scripts whose names a tool shortened: `Row` for all of
+/// `function Row(`, `const Row = (` and `export const Row = memo(function (`.
+priv fn declared(text: view str, line: u32, column: u32) -> str {
+    let s = std.bytes.of_str(text)
+    let from: u64 = 0
+    let n: u32 = 0
+    while n < line {
+        while from < s.len() && s[from] != '\n' { from += 1 }
+        if from >= s.len() { return "" }
+        from += 1
+        n += 1
+    }
+    let end = from
+    while end < s.len() && s[end] != '\n' && end - from < MAX_LINE { end += 1 }
+    let limit = from + column.to_u64()
+    let found = ""
+    let i = from
+    while i < end {
+        if !is_word(s[i]) {
+            i += 1
+            continue
+        }
+        let word = i
+        while i < end && is_word(s[i]) { i += 1 }
+        if !is_one_of(s[word..i]) { continue }
+        while i < end && (s[i] == ' ' || s[i] == '*') { i += 1 }
+        let name = i
+        while i < end && is_word(s[i]) { i += 1 }
+        // A map can lead to the keyword, to the name or to what follows it.
+        if word > limit && !found.is_empty() { break }
+        if i > name { found = std.text.from_utf8_lossy(s[name..i]) }
+        if word > limit { break }
+    }
+    found
+}
+
+priv const MAX_LINE: u64 = 400
+
+priv fn is_one_of(word: [u8]) -> bool {
+    for k in ["function", "const", "class", "let", "var"] { if std.bytes.of_str(k) == word { return true } }
+    false
+}
+priv fn is_word(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '$' || c >= 128 }
+
+priv fn original(map: view str, line: u32, column: u32) -> Option<Origin> { SourceMap.read(map)?.original(line, column) }
+
+test "a place in a script leads to its source" {
+    // Written by esbuild for two files of one line each, `export const Row = (p) => p.id` and `function Table() {}`.
+    let map = r#"{"version":3,"sources":["../src/Row.tsx","../src/Table.tsx"],"sourcesContent":["// one\nexport const Row = (p) => p.id","function Table() {}"],"mappings":"AACO,IAAM,EAAM,GAAK;ACDxB,SAAS","names":[]}"#
+    let row = original(map, 1, 11)
+    assert row is .Some(o) && o.source == "../src/Row.tsx" && o.line == 2 && o.name == "Row"
+    let table = original(map, 2, 12)
+    assert table is .Some(o) && o.source == "../src/Table.tsx" && o.line == 1 && o.name == "Table"
+    assert original(map, 3, 1).is_none() && original(map, 0, 0).is_none()
+}
+
+test "joined maps, roots and files that are not the app's" {
+    let map = r#")]}'
+{"version":3,"sections":[{"offset":{"line":0,"column":0},"map":{"sources":["a.js"],"mappings":"AAAA"}},{"offset":{"line":2,"column":4},"map":{"sources":["b.js"],"sourceRoot":"webpack://shop/node_modules","ignoreList":[0],"mappings":"AAEA;AACA"}}]}"#
+    assert original(map, 1, 9) is .Some(o) && o.source == "a.js" && o.line == 1 && o.name == "" && !o.is_ignored
+    assert original(map, 3, 5) is .Some(o) && o.source == "webpack://shop/node_modules/b.js" && o.line == 3 && o.is_ignored
+    assert original(map, 4, 1) is .Some(o) && o.line == 4
+    assert original(map, 3, 4).is_none()
+}
+
+test "broken maps say nothing" {
+    for bad in ["", "{}", "[]", r#"{"mappings":"AAAA"}"#, r#"{"sources":["a"],"mappings":"!"}"#, r#"{"sources":["a"],"mappings":"gggggggggg"}"#, r#"{"sources":["a"],"mappings":"DDDD"}"#, r#"{"sources":[null],"mappings":"AAAA"}"#, r#"{"sources":["a"],"mappings":"AAAAAAAA"}"#, r#"{"sources":["a"],"mappings":"A"}"#, r#"{"sections":[]}"#] {
+        assert original(bad, 1, 1).is_none()
+    }
+}
+
+test "names are read from the source" {
+    assert declared("export default function App() {", 0, 24) == "App"
+    assert declared("const Cell = forwardRef((props, ref) => {", 0, 24) == "Cell"
+    assert declared("const a = 1, Cell = () => 2; function B() {}", 0, 40) == "B"
+    assert declared("a\nclass Clock extends Component {", 1, 0) == "Clock"
+    assert declared("items.map(x => x)", 0, 10) == "" && declared("a", 5, 0) == ""
+}
