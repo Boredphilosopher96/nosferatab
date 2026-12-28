@@ -10,9 +10,11 @@
 #include <mach-o/dyld.h>
 #include <mach-o/ldsyms.h>
 #include <sys/param.h>
+#include <sys/ucontext.h>
+#else
+#include <ucontext.h>
 #endif
 #include <sys/stat.h>
-#include <ucontext.h>
 
 #include "nosferatab.h"
 
