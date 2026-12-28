@@ -74,11 +74,11 @@ export async function pictures(module, still) {
           home = [foot[0] - size * 0.52, foot[1] - size * 0.78]
           top = () => 1e9
         } else {
-          const steps = [...host.querySelectorAll('h1 span')].map((e) => e.getBoundingClientRect())
+          const steps = [...host.querySelectorAll('.step')].map((e) => e.getBoundingClientRect())
           const ground = $('.ground', host).getBoundingClientRect().top - o.top, first = steps[0].top - o.top
           size = small() ? Math.min(first * 0.86, w * 0.92) : Math.min(ground * 0.80, w * 0.46)
-          foot = small() ? [w * 0.72, steps[1].top - o.top + size * 0.10] : [w * 0.80, ground + size * 0.04]
-          home = small() ? [w * 0.23, first - size * 0.36] : [steps[0].width * 0.86, first - size * 0.23]
+          foot = small() ? [w * 0.72, steps[2].top - o.top + size * 0.10] : [w * 0.80, ground + size * 0.04]
+          home = small() ? [w * 0.23, first - size * 0.36] : [steps[0].width * 0.80, first - size * 0.23]
           top = (at) => steps.reduce((y, r) => (at < r.width + size * 0.1 ? Math.min(y, r.top - o.top) : y), ground) - size * 0.13
         }
         size /= c
@@ -127,7 +127,7 @@ export async function pictures(module, still) {
         const { w, h } = s
         if (!small()) {
           const size = Math.min(h * 0.82, w * 0.36)
-          return paint(1, s, [time, w * 0.565, h * 1.02 - size * 0.61, 0, w * 0.50, h * 1.02, size, 1, 0])
+          return paint(1, s, [time, w * 0.345, h * 1.02 - size * 0.61, 0, w * 0.28, h * 1.02, size, 1, 0])
         }
         const o = box.getBoundingClientRect(), gap = ($('.no', box.parentElement).getBoundingClientRect().top - o.top) / cell()
         paint(2, s, [time, w * 0.62, gap - 105, 0, w * 0.55, gap - 14, 165, 1, 0])

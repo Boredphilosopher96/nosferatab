@@ -2,8 +2,7 @@
 //
 //   node site/pictures.mjs --browser PATH       (needs `npm ci --prefix examples/app` once)
 //
-// It breaks the app's button in three ways, asks `diff` what changed, and writes site/web/pictures and the
-// panels in site/web/index.html. Nothing in them is written by hand.
+// It breaks the app's button, asks `diff` what changed, writes site/web/pictures, and prints what index.html quotes.
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -18,12 +17,8 @@ const work = fs.mkdtempSync(path.join(os.tmpdir(), 'site-'));
 const app = path.join(work, 'app');
 const VIEW = { width: 960, height: 660, dpr: 2 };
 
-// Each is one changed line of the app's own toolbar.css, and how the page describes the picture.
-const BREAKS = [
-  ['padding: 6px 16px;', 'padding: 12px 16px;', "The analytics page after the Export button's vertical padding went from 6px to 12px, making it taller."],
-  ['background: #dc1f3a;', 'background: #343230;', "The analytics page after the Export button's background went from red to dark gray."],
-  ['margin-left: auto;', 'margin-left: 0;', 'The analytics page after the Export button moved from the right end of the toolbar to the left.'],
-];
+// One changed line of the app's own toolbar.css.
+const BREAK = ['padding: 6px 16px;', 'padding: 12px 16px;'];
 
 function run(...args) {
   try {
@@ -37,7 +32,6 @@ const steps = (list) => {
   fs.writeFileSync(path.join(work, 'steps.json'), JSON.stringify({ steps: list }));
   return JSON.parse(run('run', '--json', 'steps.json')).steps.map((s) => s.answer);
 };
-const html = (text) => text.replaceAll('&', '&amp;').replaceAll('<', '&lt;');
 
 let server;
 try {
@@ -68,25 +62,18 @@ try {
   fs.copyFileSync(path.join(work, 'nosferatab.png'), path.join(OUT, 'nosferatab.png'));
   console.log(`The page says how many pixels differ. diff says: ${same.split('\n')[0]}`);
 
-  const panels = [];
-  for (const [i, pair] of BREAKS.entries()) {
-    change(pair);
-    const file = `change-${i + 1}.png`;
-    const answers = steps([
-      { tool: 'open', args: { url, ...VIEW } }, { tool: 'screenshot', args: { path: 'before.png' } },
-      { tool: 'open', args: { url: `${url}?v=2`, ...VIEW } }, { tool: 'screenshot', args: { path: file } },
-      { tool: 'diff', args: { baseline: 'before.png' } },
-      { tool: 'evaluate', args: { source: '(({ x, y, width, height }) => [x, y, width, height])(document.querySelector(".export").getBoundingClientRect())' } },
-    ]);
-    fs.copyFileSync(path.join(work, file), path.join(OUT, file));
-    console.log(`\n${pair[0]}  ->  ${pair[1]}\n${answers[4]}`);
-    const [x, y, w, h] = JSON.parse(answers[5].match(/\[[^\]]*\]/)[0]);
-    const part = (n, of) => `${((n / of) * 100).toFixed(2)}%`;
-    const text = html(answers[4].trim()).replace(/src\/[\w.-]+:?\d*(?: line \d+)?/g, '<mark>$&</mark>');
-    panels.push(`<div class="panel change"><figure><div class="shot"><img src="pictures/${file}" width="1920" height="1320" loading="lazy" alt="${pair[2]}"><span class="found" style="left:${part(x, VIEW.width)};top:${part(y, VIEW.height)};width:${part(w, VIEW.width)};height:${part(h, VIEW.height)}"></span></div></figure><pre>${text}</pre></div>`);
-  }
-  const page = path.join(ROOT, 'site/web/index.html');
-  fs.writeFileSync(page, fs.readFileSync(page, 'utf8').replace(/(<div class="panels" id="change">)[\s\S]*?(\n? *<\/div>\n  <\/div>\n<\/section>)/, (_, a) => `${a}\n${panels.join('\n')}\n    </div>\n  </div>\n</section>`));
+  change(BREAK);
+  const answers = steps([
+    { tool: 'open', args: { url, ...VIEW } }, { tool: 'screenshot', args: { path: 'before.png' } },
+    { tool: 'open', args: { url: `${url}?v=2`, ...VIEW } }, { tool: 'screenshot', args: { path: 'change.png' } },
+    { tool: 'diff', args: { baseline: 'before.png' } },
+    { tool: 'evaluate', args: { source: '(({ x, y, width, height }) => [x, y, width, height])(document.querySelector(".export").getBoundingClientRect())' } },
+  ]);
+  fs.copyFileSync(path.join(work, 'change.png'), path.join(OUT, 'change.png'));
+  const [x, y, w, h] = JSON.parse(answers[5].match(/\[[^\]]*\]/)[0]);
+  const part = (n, of) => `${((n / of) * 100).toFixed(2)}%`;
+  console.log(`\nThe page quotes lines of this answer of diff:\n${answers[4]}`);
+  console.log(`\nThe frame around the button, .found in index.html:\nleft:${part(x, VIEW.width)};top:${part(y, VIEW.height)};width:${part(w, VIEW.width)};height:${part(h, VIEW.height)}`);
 } finally {
   server?.kill();
   fs.rmSync(work, { recursive: true, force: true });
