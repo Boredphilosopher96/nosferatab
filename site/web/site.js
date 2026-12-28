@@ -1,4 +1,4 @@
-// Puts the blood-ui scenes of ../src into the page. Without it the page still reads and works: every panel shows.
+// Puts the blood-ui scenes of ../src into the page. Without it the page still reads.
 import { EV, ROLE, A11Y_ACT, A11Y_FLAG } from './host/abi.js'
 import { renderer } from './host/render.js'
 import { openWindow } from './host/window.js'
@@ -7,8 +7,8 @@ import { pictures } from './pictures.js'
 // These scenes are small, so blood-ui draws them on a 2D canvas, and no visitor pays for five GPU devices.
 Object.defineProperty(navigator, 'gpu', { value: undefined, configurable: true })
 
-const SCENE = { mirror: 0, setup: 1 }
-const FIELD = { scene: 0, tab: 4, split: 5, copies: 6, copied: 7 }
+const SCENE = { mirror: 0, code: 1 }
+const FIELD = { scene: 0, split: 5, copies: 6, copied: 7 }
 const still = matchMedia('(prefers-reduced-motion: reduce)').matches
 const $ = (selector, from = document) => from.querySelector(selector)
 
@@ -90,54 +90,15 @@ async function scene(module, box, changed = () => {}) {
   return { set(field, value) { ui.set(field, value); later() }, ui }
 }
 
-// Shows the panel that belongs to the chosen tab.
-const panels = (box) => {
-  const list = [...document.getElementById(box.dataset.panels).children]
-  let last = -1
-  return (ui) => {
-    const tab = ui.get(FIELD.tab)
-    if (tab === last) return
-    last = tab
-    list.forEach((p, i) => { p.hidden = i !== tab })
-  }
-}
-
-// Draws the way from the broken button to the line of CSS that the answer names.
-function trail(answer) {
-  const svg = answer.appendChild(document.createElementNS('http://www.w3.org/2000/svg', 'svg'))
-  svg.classList.add('trail')
-  svg.ariaHidden = 'true'
-  const path = svg.appendChild(document.createElementNS('http://www.w3.org/2000/svg', 'path'))
-  const draw = (moving) => {
-    const o = answer.getBoundingClientRect()
-    const from = $('.found', answer).getBoundingClientRect(), mark = $('mark', answer), to = mark.getBoundingClientRect()
-    const right = from.right - o.left, x = right + Math.min(20, o.width - right - 8), y = to.top + to.height / 2 - o.top
-    // The rest of the line stands behind the name of the file.
-    const rest = document.createRange()
-    rest.setStart(mark.nextSibling, 0)
-    rest.setEnd(mark.nextSibling, Math.max(1, mark.nextSibling.data.split('\n')[0].length))
-    const end = rest.getBoundingClientRect().right + 12 - o.left
-    path.setAttribute('d', `M${right + 8} ${from.top + from.height / 2 - o.top}H${x}V${y}H${end}`)
-    if (!moving || still) return
-    const long = path.getTotalLength()
-    path.animate([{ strokeDasharray: `0 ${long}` }, { strokeDasharray: `${long} ${long}` }], { duration: 900, easing: 'cubic-bezier(.6,0,.2,1)' })
-  }
-  new ResizeObserver(() => draw(false)).observe(answer)
-  new IntersectionObserver(([e], me) => { if (e.isIntersecting) { me.disconnect(); draw(true) } }, { threshold: 0.6 }).observe($('pre', answer))
-}
-
 async function start() {
   const [module] = await Promise.all([
     WebAssembly.compileStreaming(fetch('site.wasm')),
     document.fonts.load('400 14px "Geist Mono"'),
   ])
-  document.documentElement.classList.add('js')
+  document.documentElement.classList.add('ready')
   const box = (name) => $(`[data-scene=${name}]`)
 
-  await pictures(module, still)
-
-  trail($('#trail'))
-
+  const { night } = await pictures(module, still)
   const mirror = box('mirror'), figure = $('#mirror')
   Object.assign(mirror, { role: 'slider', tabIndex: 0, ariaLabel: 'How much of the page Chromium drew', ariaValueMin: '0', ariaValueMax: '100' })
   const split = await scene(module, mirror, (ui) => {
@@ -145,9 +106,11 @@ async function start() {
     figure.parentElement.style.setProperty('--at', n)
     mirror.ariaValueNow = String(n)
   })
+  let touched = false
   mirror.addEventListener('keydown', (e) => {
     const by = { ArrowLeft: -5, ArrowDown: -5, ArrowRight: 5, ArrowUp: 5 }[e.key]
     if (!by) return
+    touched = true
     e.preventDefault()
     split.set(FIELD.split, split.ui.get(FIELD.split) + by)
   })
@@ -155,21 +118,63 @@ async function start() {
   // The picture can be dragged as well as the slider under it.
   const pull = (e) => {
     const r = figure.getBoundingClientRect()
+    touched = true
     split.set(FIELD.split, Math.min(100, Math.max(0, Math.round((e.clientX - r.left) / r.width * 100))))
   }
-  figure.addEventListener('pointerdown', (e) => { if (!e.button) { figure.setPointerCapture(e.pointerId); pull(e) } })
-  figure.addEventListener('pointermove', (e) => { if (figure.hasPointerCapture(e.pointerId)) pull(e) })
+  // A magnifier stands over the pointer: left of it Chromium's pixels, right of it ours.
+  const lens = figure.appendChild(Object.assign(document.createElement('span'), { className: 'lens', innerHTML: '<i></i><i></i>' })), LARGE = innerWidth > 760 ? 3 : 2
+  const halves = [...lens.children].map((e, i) => {
+    const img = figure.querySelectorAll('img')[i]
+    e.style.cssText = `background-image:url(${img.getAttribute('src')});background-size:${1920 * LARGE}px ${1320 * LARGE}px`
+    return [e, i]
+  })
+  const magnify = (e) => {
+    const r = figure.getBoundingClientRect(), size = lens.offsetWidth, [x, y] = [e.clientX - r.left, e.clientY - r.top]
+    const inside = x > 0 && x < r.width && y > 0 && y < r.height
+    figure.classList.toggle('near', inside)
+    if (!inside) return
+    // A finger would hide what it points at.
+    const lift = e.pointerType === 'mouse' ? 0 : size * 0.75
+    lens.style.transform = `translate(${x - size / 2}px,${y - size / 2 - lift}px)`
+    // Near an edge it shows what is next to it, never nothing.
+    const at = (v, long) => Math.max(size / 2 / LARGE, Math.min(long - size / 2 / LARGE, Math.round(v * long))) * LARGE
+    for (const [half, i] of halves) half.style.backgroundPosition = `${size / 2 * (1 - i) - at(x / r.width, 1920)}px ${size / 2 - at(y / r.height, 1320)}px`
+  }
+  figure.addEventListener('pointerdown', (e) => { if (!e.button) { figure.setPointerCapture(e.pointerId); pull(e); magnify(e) } })
+  figure.addEventListener('pointermove', (e) => {
+    const holds = figure.hasPointerCapture(e.pointerId)
+    if (holds) pull(e)
+    if (holds || e.pointerType === 'mouse') magnify(e)
+  })
+  for (const type of ['pointerleave', 'pointercancel']) figure.addEventListener(type, () => figure.classList.remove('near'))
+  figure.addEventListener('pointerup', (e) => { if (e.pointerType !== 'mouse') figure.classList.remove('near') })
+  mirror.addEventListener('pointerdown', () => { touched = true })
+  // It moves once by itself, so nobody takes it for two pictures.
+  if (!still) new IntersectionObserver(([e], me) => {
+    if (!e.isIntersecting) return
+    me.disconnect()
+    const began = performance.now()
+    const move = (now) => {
+      const t = Math.min(1, (now - began) / 2600)
+      if (touched) return
+      split.set(FIELD.split, Math.round(50 + Math.sin(t * Math.PI * 2) * 34 * (1 - t * 0.4)))
+      if (t < 1) requestAnimationFrame(move)
+    }
+    requestAnimationFrame(move)
+  }, { threshold: 0.7 }).observe(figure)
 
-  const show = panels(box('setup'))
   let copies = 0
-  await scene(module, box('setup'), (ui) => {
-    show(ui)
+  const code = await scene(module, box('code'), (ui) => {
     if (ui.get(FIELD.copies) === copies) return
     copies = ui.get(FIELD.copies)
-    navigator.clipboard?.writeText($('#setup > :not([hidden]) pre code').textContent)
+    night.fall()
+    if (still) setTimeout(() => code.set(FIELD.copied, 0), 3000)
   })
+  // Safari lets a page write to the clipboard in a click, but not surely in what blood-ui listens to.
+  box('code').addEventListener('click', () => navigator.clipboard?.writeText($('.coffin pre').textContent).catch(console.error))
+  night.over = () => code.set(FIELD.copied, 0)
 }
 start().catch((error) => {
-  document.documentElement.classList.remove('js')
+  document.documentElement.classList.remove('js', 'flight')
   console.error(error)
 })
