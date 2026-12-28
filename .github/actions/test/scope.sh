@@ -22,6 +22,10 @@ if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
   if [ "$GITHUB_BASE_REF" = main ]; then need=$(tests_for HEAD^1..HEAD); else need="code program"; fi
   # shellcheck disable=SC2154
   if [ "$MACOS_LABEL" = true ] || { [[ "$GITHUB_HEAD_REF" != train-* ]] && ! git diff --quiet HEAD^1 HEAD -- "${mac_paths[@]}" ':!native'; }; then macos=true; fi
+elif [ "$GITHUB_EVENT_NAME" = schedule ]; then
+  # Once a day everything, to renew the cache of Blood that pull requests start from. A main that stood still has it.
+  need=''
+  if [ "$(git log -1 --format=%ct)" -gt $(($(date +%s) - 90000)) ]; then need="code program"; fi
 elif [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ -z "${TESTED:-}" ]; then
   need="code program" # Someone started it by hand, to test everything.
 elif [ -n "${TESTED:-}" ] && git fetch -q --depth=1 origin "$TESTED"; then
@@ -37,8 +41,8 @@ if ! git diff --quiet HEAD^1 HEAD -- .github tools; then
 fi
 case "$need" in *code*) code=code ;; esac
 case "$need" in *program*) program=program ;; esac
-# The same files need no second test. The program still runs on main, for its costs and for the caches that pull
-# requests start from, which only main can fill.
+# The same files need no second test. The program still runs on main, for its costs and for the caches of its
+# half, which only main can fill.
 if [ -n "$why" ]; then
   code=''
   if [ -n "$program" ]; then program=short; fi

@@ -19,9 +19,9 @@ tests_for() {
   rest=$(grep -vE '^docs/|\.md$|^site/|^skills/|^\.claude-plugin/|^\.github/|^tools/([^/]*-oracle/|homebrew/|merge\.sh$|release\.sh$|sign-mac\.sh$|mac-)' <<< "$files" || true
     grep -E '^"?third_party/|^\.github/actions/native/' <<< "$files" || true)
   [ -n "$rest" ] || return 0
-  # No test of a package reads these, except the fonts of the fixtures.
+  # No test of a package reads these, except the fonts of the fixtures and the agent's pages.
   if grep -qvE '^(harness|examples|tools)/' <<< "$rest" ||
-    grep -qE '\.blood$|^harness/fixtures/assets/|^tools/install-blood\.sh$' <<< "$rest"; then echo code; fi
+    grep -qE '\.blood$|^harness/(fixtures/assets|agent/pages)/|^tools/install-blood\.sh$' <<< "$rest"; then echo code; fi
   if grep -qvE '^tests/' <<< "$rest"; then echo program; fi
 }
 # Whether any commit that is new to main holds installed npm packages, also one that a later commit takes

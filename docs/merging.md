@@ -61,7 +61,8 @@ For whoever merges, people and agents. The rules for the code itself are in [AGE
   | macOS | label `macos`, or a change to how the libraries are built there | no | by hand |
   | `conformance`: the harness itself | changed fixtures, or all when the runner changed | no | no |
 
-  `linux-x64` reports for both halves, and merging looks only at that.
+  `linux-x64` reports for both halves, and merging looks only at that. Once a day, `main` runs both halves in full if it
+  changed, which also renews the cache that pull requests start from.
 - **macOS runs on `main` only by hand** (`.github/workflows/macos.yml`), before a release for example. GitHub often had no
   Mac free, cancelled the jobs, and so marked good commits as failed. Nothing else confirms a change on macOS that merged
   without a train.
