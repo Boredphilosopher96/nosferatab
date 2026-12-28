@@ -11,9 +11,9 @@ case "$(tr '\n' ' ' <<< "$need")" in
   *program*) part=program ;;
   *) part=none ;;
 esac
-# When the last pull request holds main and all before it, its own green run had the very same files.
-last=$(jq -r ".[:${3:-1000}] | last | .sha // empty" <<< "$2")
-if [ -n "$last" ] && git merge-base --is-ancestor "$1" "$last" && git diff --quiet "$last" HEAD; then
+# The last pull request's own green run had these files already, unless main or the batch brings more that tests cover.
+last=$(jq -r ".[:${3:-1000}] | last | .tested // empty" <<< "$2")
+if [ -n "$last" ] && git fetch -q --depth=1 origin "$last" && same_to_tests "$last" HEAD; then
   echo "tested before as $last"
   part=none
 fi
