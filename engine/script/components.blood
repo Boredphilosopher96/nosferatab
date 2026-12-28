@@ -1,0 +1,278 @@
+/// Which React components made an element, and what made them render again. React has no public way to ask, so
+/// this reads the tree that it keeps, as the extension React DevTools does. Checked with React 16 to 19, in
+/// development and production builds. Where a version changes something, less is told and nothing breaks.
+namespace nt.script
+
+/// A function of a script, and the address of its script's source map. That is empty where
+/// the script has none, and after the first function of a script.
+pub struct CodePlace { pub at: Option<Site>, pub map: str }
+
+/// JSON as [[READER]] writes it, and the functions that it counts.
+pub struct ComponentFacts { pub text: str, pub code: Vec<CodePlace> }
+
+/// What made a node. None if React didn't.
+pub fn components_of(h: Host, node: nt.base.NodeRef) -> Option<ComponentFacts> needs { Js } {
+    let world = running_world(h)?
+    let arg = wrap_node(h.page, world, node)
+    let facts = ask_reader(h, world, "look", [arg])
+    Js.drop_value(arg)
+    facts
+}
+
+/// Counts what renders from now on. It needs [[Hosts.show_components]].
+pub fn start_components(h: Host) needs { Js } {
+    let .Some(world) = own_world(h) else { return }
+    let _ = ask_reader(h, world, "start", [])
+}
+
+/// The counts since [[start_components]], if there are any.
+pub fn stop_components(h: Host) -> Option<ComponentFacts> needs { Js } { ask_reader(h, running_world(h)?, "stop", []) }
+
+/// The page's own world, once a script ran there. Without one, nobody made any elements.
+priv fn running_world(h: Host) -> Option<World> {
+    h.realm({ mut r => if r.worlds.is_empty() || !r.worlds[0].ready { Option.None } else { Option.Some(r.worlds[0].world) } }) ?? .None
+}
+
+/// The address of [[READER]], so that a profile can leave out what it does.
+pub const COMPONENT_SCRIPT: str = "nosferatab:components"
+
+/// More functions than [[READER]] ever gives.
+priv const MAX_CODE: u64 = 64
+
+priv fn ask_reader(h: Host, world: World, name: view str, args: [Value]) -> Option<ComponentFacts> needs { Js } {
+    let f = run_script(h, world, "$READER.$name", COMPONENT_SCRIPT, 1)?
+    enter(h)
+    let answer = call_own(h, world, f, args)
+    let _ = leave(h)
+    Js.drop_value(f)
+    let all = answer?
+    let facts = read_facts(world, all)
+    Js.drop_value(all)
+    facts
+}
+
+priv fn read_facts(world: World, all: Value) -> Option<ComponentFacts> needs { Js } {
+    let buffer = std.bytes.Bytes.new()
+    let first = item(world, all, 0, mut buffer)?
+    drop_item(first)
+    if first.kind != TEXT { return .None }
+    let text = std.text.from_utf8_lossy(buffer)
+    let code: Vec<CodePlace> = []
+    // One script holds many components, and its map can be long.
+    let maps: Vec<str> = []
+    while code.len() < MAX_CODE {
+        let .Some(x) = item(world, all, code.len() + 1, mut buffer) else { break }
+        if x.kind != FUNCTION {
+            drop_item(x)
+            break
+        }
+        let f = Value { raw: x.handle }
+        let at = Js.site_of(f)
+        let is_new = at is .Some(s) && !maps.contains(s.url)
+        if at is .Some(s) && is_new { maps.push(s.url.clone()) }
+        code.push(CodePlace { at: move at, map: if is_new { Js.map_of(f) } else { "" } })
+        drop_item(x)
+    }
+    .Some(ComponentFacts { text, code: move code })
+}
+
+priv fn item(world: World, list: Value, i: u64, mut text: std.bytes.Bytes) -> Option<Arg> needs { Js } {
+    match try Js.get(world, list, "$i", mut text) {
+        .Ok(a) => .Some(a)
+        .Err(e) => {
+            Js.drop_value(e.value)
+            .None
+        }
+    }
+}
+priv fn drop_item(a: Arg) needs { Js } { if a.handle != 0 { Js.drop_value(Value { raw: a.handle }) } }
+
+/// An object with three functions. Each answers with a list of a JSON text and the functions of components, or
+/// with nothing.
+priv const READER: str = r#"(() => {
+  const WORK = 1, ROOT = 3, MEMO = 14
+  const is = Object.is
+  // Whatever a page did to React's objects is no error of the page's.
+  const safe = f => (...a) => { try { return f(...a) } catch { return null } }
+  // A component's own function. That of `memo` is in the fiber below it, or in the same one when it is simple.
+  const code = f => {
+    const t = f.type
+    if (typeof t == 'function') return f.tag == MEMO ? null : t
+    return t && typeof t == 'object' && typeof t.render == 'function' ? t.render : null
+  }
+  const text = v => typeof v == 'string' ? v : ''
+  const name = f => {
+    const t = f.type, e = f.elementType, c = code(f)
+    return (text(t && t.displayName) || text(e && e.displayName) || text(c && c.displayName) || text(c && c.name)).slice(0, 60)
+  }
+  // Each fiber has a twin, and only one of the two is on the screen. Which one follows from the root down.
+  const current = f => {
+    const path = []
+    for (let p = f; p; p = p.return) { path.push(p); if (path.length > 5000) return null }
+    const top = path.pop()
+    if (top.tag != ROOT || !top.stateNode) return null
+    let at = top.stateNode.current
+    while (path.length) {
+      const want = path.pop()
+      let c = at.child
+      while (c && c != want && c != want.alternate) c = c.sibling
+      if (!c) return null
+      at = c
+    }
+    return at
+  }
+  const show = v => {
+    if (typeof v == 'string') return JSON.stringify(v.length > 24 ? v.slice(0, 23) + '…' : v)
+    if (typeof v == 'function') return 'a function'
+    if (typeof v == 'bigint' || typeof v == 'symbol') return String(v).slice(0, 24)
+    if (v === null || typeof v != 'object') return String(v)
+    return Array.isArray(v) ? `${v.length} items` : 'an object'
+  }
+  const step = (a, b) => {
+    const x = show(a), y = show(b)
+    if (x != y) return `: ${x} -> ${y}`
+    return !b || typeof b != 'object' ? '' : Array.isArray(b) ? `: another array of ${y}` : ': another object'
+  }
+  const alike = (a, b) => {
+    if (typeof a != 'object' || typeof b != 'object' || !a || !b || Array.isArray(a) != Array.isArray(b)) return false
+    const k = Object.keys(a)
+    return k.length <= 100 && k.length == Object.keys(b).length && k.every(n => is(a[n], b[n]))
+  }
+  // What a component changed or heard of itself.
+  const own = (now, was) => {
+    const out = []
+    if (now.tag == 1 || now.stateNode && now.stateNode.isReactComponent) {
+      const a = was.memoizedState || {}, b = now.memoizedState || {}
+      if (a != b) for (const k of Object.keys(b)) if (!is(a[k], b[k])) out.push([`state.${k}`, step(a[k], b[k])])
+    } else {
+      let a = was.memoizedState, b = now.memoizedState, n = 0
+      // Only development builds know their names. useActionState is made of three states.
+      const types = [], count = {}
+      for (const t of now._debugHookTypes || []) if (/(State|Reducer|Store|Transition|Optimistic)$/.test(t)) types.push(...Array(/(Action|Form)State$/.test(t) ? 3 : 1).fill(t))
+      for (let i = 0; a && b && typeof b == 'object' && 'next' in b && i < 1000; i++, a = a.next, b = b.next) {
+        if (!b.queue) continue
+        const kind = text(types[n++]) || 'state'
+        count[kind] = (count[kind] || 0) + 1
+        if (!is(a.memoizedState, b.memoizedState)) out.push([`${kind} #${count[kind]}`, step(a.memoizedState, b.memoizedState)])
+      }
+    }
+    let a = was.dependencies && was.dependencies.firstContext, b = now.dependencies && now.dependencies.firstContext
+    for (let i = 0; a && b && a.context == b.context && i < 100; i++, a = a.next, b = b.next) {
+      if (!is(a.memoizedValue, b.memoizedValue)) out.push([`context ${text(b.context.displayName) || 'without a name'}`, step(a.memoizedValue, b.memoizedValue)])
+    }
+    return out
+  }
+  // Props that changed, and those that only are new objects or functions.
+  const props = (now, was) => {
+    const a = was.memoizedProps, b = now.memoizedProps, out = { changed: [], fresh: [] }
+    if (a === b || !a || !b || typeof a != 'object' || typeof b != 'object') return out
+    for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) {
+      if (is(a[k], b[k])) continue
+      const jsx = b[k] && b[k].$$typeof || k == 'children' && typeof b[k] == 'object'
+      if (jsx || typeof a[k] == 'function' && typeof b[k] == 'function' || alike(a[k], b[k])) out.fresh.push(k)
+      else out.changed.push([k, step(a[k], b[k])])
+    }
+    return out
+  }
+  const flags = f => f.flags === undefined ? f.effectTag : f.flags
+  const rendered = f => !!code(f) && (flags(f) & WORK) != 0
+  const said = list => list.slice(0, 3).map(c => c[0] + c[1]).join(', ')
+  // The component whose change led to this one's render.
+  const origin = f => {
+    for (let p = f, n = 0; p && n < 5000; p = p.return, n++) {
+      if (!code(p) || !p.alternate) continue
+      if (!rendered(p)) return null
+      const all = own(p, p.alternate)
+      if (all.length) return [p, all]
+    }
+    return null
+  }
+  const look = node => {
+    let key, el = node
+    while (el && !(key = Object.keys(el).find(k => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$')))) el = el.parentNode
+    if (!el) return null
+    const start = el[key], f = current(start) || start
+    const names = [], codes = []
+    let first = null
+    for (let p = f; p; p = p.return) {
+      const c = code(p)
+      if (!c) continue
+      if (!first) first = p
+      if (names.length < 40) { names.push(name(p)); codes.push(c) }
+    }
+    const written = []
+    for (let p = f, n = 0; p && n < 40; p = p._debugOwner || p.owner, n++) {
+      const s = p._debugSource
+      if (s) { written.push({ file: text(s.fileName), line: s.lineNumber | 0 }); continue }
+      const e = p._debugStack || p.debugStack
+      if (e) written.push({ stack: text(e.stack).slice(0, 4000) })
+    }
+    let why = null
+    if (first && first.alternate && rendered(first)) {
+      const by = origin(first), p = props(first, first.alternate)
+      why = { by: by ? codes.indexOf(code(by[0])) : -1, own: !!by && by[0] == first, what: by ? said(by[1]) : '', changed: said(p.changed), fresh: p.fresh.slice(0, 6) }
+    }
+    return [JSON.stringify({ names, written, why }), ...codes]
+  }
+  const isMemo = f => f.elementType && f.elementType.compare !== undefined || f.return && f.return.tag == MEMO
+  const start = () => {
+    const hook = globalThis.__REACT_DEVTOOLS_GLOBAL_HOOK__
+    if (!hook || !('nosferatab' in hook)) return false
+    const seen = new Map()
+    let commits = 0
+    const note = (f, by) => {
+      const c = code(f)
+      let r = seen.get(c)
+      if (!r) seen.set(c, r = { name: name(f), times: 0, idle: 0, same: 0, by: new Map(), fresh: new Map(), memo: !!isMemo(f) })
+      r.times++
+      const p = by && by[0] == f ? null : props(f, f.alternate)
+      if (p && !p.changed.length) {
+        r.idle++
+        if (!p.fresh.length) r.same++
+        for (const k of p.fresh) r.fresh.set(k, (r.fresh.get(k) || 0) + 1)
+      }
+      if (!by) return
+      const from = code(by[0]), key = by[1][0][0]
+      let causes = r.by.get(from)
+      if (!causes) r.by.set(from, causes = { name: name(by[0]), what: new Map() })
+      causes.what.set(key, (causes.what.get(key) || 0) + 1)
+    }
+    hook.nosferatab = safe(root => {
+      commits++
+      // A pair of a fiber and what led to its render. Fibers without a twin are new.
+      const todo = [[root.current, null]]
+      while (todo.length) {
+        let [f, by] = todo.pop()
+        const was = f.alternate
+        if (!was) continue
+        if (rendered(f)) {
+          const all = own(f, was)
+          if (all.length) by = [f, all]
+          note(f, by)
+        } else if (code(f)) by = null
+        // Where React stopped, the children are the same.
+        if (f.child != was.child) for (let c = f.child; c; c = c.sibling) todo.push([c, by])
+      }
+    })
+    hook.nosferatab.stop = () => {
+      hook.nosferatab = null
+      const all = [...seen].sort((a, b) => b[1].times - a[1].times), few = all.slice(0, 5), codes = few.map(r => r[0])
+      const sum = k => all.reduce((n, r) => n + r[1][k], 0)
+      const components = few.map(([c, r]) => {
+        let best = null
+        for (const [from, x] of r.by) for (const [what, times] of x.what) if (!best || times > best.times) best = { at: codes.length, from, own: from == c, name: x.name, what, times }
+        if (best) { codes.push(best.from); delete best.from }
+        // Those that are new in most of the renders that changed nothing.
+        const fresh = [...r.fresh].filter(k => k[1] * 2 > r.idle).sort((a, b) => b[1] - a[1]).slice(0, 4).map(k => k[0])
+        return { name: r.name, times: r.times, idle: r.idle, same: r.same, memo: r.memo, by: best, fresh }
+      })
+      return [JSON.stringify({ updates: commits, times: sum('times'), idle: sum('idle'), components }), ...codes]
+    }
+    return true
+  }
+  const stop = () => {
+    const hook = globalThis.__REACT_DEVTOOLS_GLOBAL_HOOK__
+    return hook && hook.nosferatab ? hook.nosferatab.stop() : null
+  }
+  return { look: safe(look), start: safe(start), stop: safe(stop) }
+})()"#
