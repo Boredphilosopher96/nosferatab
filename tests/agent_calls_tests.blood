@@ -1,0 +1,163 @@
+/// An agent looks into a call that failed, keeps its answer as a mock, and has the server fail once or answer late.
+namespace nosferatab
+
+/// What the server answers to `POST /api/orders`, the last one from then on.
+priv struct ShopState { events: Vec<nt.net.Event>, asked: u32, broken: u32 }
+priv struct ShopSlot { state: Box<ShopState> }
+
+fn at_shop<R>(h: u64, f: (mut ShopState) -> R from { f }) -> Option<R> {
+    match std.hot.try_box_ticket<ShopSlot>(h, std.hot.box_key<ShopSlot>()) {
+        .Claimed(t) => {
+            let (lease, slot) = std.hot.box_open(move t)
+            let v = slot.state.view_of_mut()
+            let r = f(mut v[0])
+            std.hot.box_restore(move lease, move slot)
+            .Some(r)
+        }
+        .Busy | .Invalid => .None
+    }
+}
+fn new_shop(broken: u32) -> u64 { std.hot.box_new(ShopSlot { state: Box.new(ShopState { events: [], asked: 0, broken }) }) }
+/// How many orders the server got since the last time.
+fn orders_asked(h: u64) -> u32 { at_shop(h, { mut d => std.mem.take(mut d.asked) }) ?? 0 }
+
+priv const SHOP_PAGE: str = """
+<title>Shop</title><button>Save</button><p id=state>new</p><p id=me></p><script src="/app.js"></script>
+"""
+
+/// Line n is line n + 10 of src/api.ts.
+priv const SHOP_SCRIPT: str = """
+async function send(body) {
+  const r = await fetch('/api/orders?t=1700000000000', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer very-secret-1' }, body: JSON.stringify(body) });
+  return r;
+}
+async function save() {
+  state.textContent = 'saving';
+  try {
+    const r = await send({ item: 'lamp', password: 'hunter2' });
+    state.textContent = r.ok ? 'saved' : 'failed: ' + (await r.json()).message;
+  } catch (e) { state.textContent = 'broken'; }
+}
+document.querySelector('button').onclick = save;
+fetch('/api/me').then(r => { me.textContent = r.ok ? 'known' : 'unknown'; });
+//# sourceMappingURL=/app.js.map
+"""
+
+priv const SHOP_MAP: str = r#"{"version":3,"sources":["src/api.ts"],"names":[],"mappings":"AAUA;AACA;AACA;AACA;AACA;AACA;AACA;AACA;AACA;AACA;AACA;AACA;AACA"}"#
+
+layer ShopSite(h: u64): nt.net.Fetcher {
+    fn token() -> (u64, u32) { (0, 0) }
+    fn start(move request: nt.net.Request) {
+        let id = request.id
+        let _ = at_shop(h) { mut d =>
+            let u = request.url
+            let is_order = u.contains("/api/orders")
+            let fails = is_order && d.broken > 0
+            if is_order { d.asked += 1 }
+            if fails { d.broken -= 1 }
+            let (status, reason, mime, body): (u16, str, str, str) = if fails { (500, "Internal Server Error", "application/json", r#"{"message":"no price for lamp","session_token":"abc-very-secret-2"}"#) } else if is_order { (201, "Created", "application/json", "{}") } else if u.ends_with("/api/me") { (404, "Not Found", "text/html", "<title>404</title><style>p{}</style><h1>Nobody here</h1>") } else if u.ends_with("app.js") { (200, "OK", "text/javascript", SHOP_SCRIPT.trim_start()) } else if u.ends_with(".map") { (200, "OK", "application/json", SHOP_MAP.clone()) } else { (200, "OK", "text/html", SHOP_PAGE.clone()) }
+            let headers = [nt.net.Header { name: "Content-Type", value: mime }, nt.net.Header { name: "X-Request-Id", value: "req-1" }, nt.net.Header { name: "Set-Cookie", value: "sid=very-secret-3; HttpOnly; Path=/" }].to_vec()
+            d.events.push(.Response { id, status, reason, http: 11, remote: "", headers, size: 0, timing: nt.net.Timing.none() })
+            d.events.push(.Data { id, bytes: std.bytes.of_str(body) })
+            d.events.push(.Finished { id, timing: nt.net.Timing.none(), received: 1 })
+        }
+    }
+    fn send(id: nt.net.RequestId, bytes: [u8]) { let _ = (id, bytes.len()) }
+    fn cancel(id: nt.net.RequestId) { let _ = id }
+    fn hold(id: nt.net.RequestId, on: bool) { let _ = (id, on) }
+    fn poll(wait_ns: u64, mut out: Vec<nt.net.Event>) {
+        let _ = wait_ns
+        let all = at_shop(h, { mut d => std.mem.take(mut d.events) }) ?? []
+        for e in move all { out.push(move e) }
+    }
+}
+
+priv const OPEN_SHOP: str = r#"{"url":"localhost:3000/"}"#
+priv const SAVE: str = r##"{"steps":[{"do":"click","target":"button"},{"do":"wait"}]}"##
+
+/// The number in front of the last order in the list of requests.
+priv fn order_number(list: str) -> str {
+    let out = ""
+    for l in list.split("\n") { if l.contains("api/orders") && l.starts_with("#") { out = l[1..l.find(" ") ?? 1].clone() } }
+    out
+}
+
+test "an agent looks into a call that failed and keeps it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nt.v8.Native, HostSymbol, nt.text.Shaper.Boxes, nt.paint.Raster.Plain, nt.capture.VideoEncoder.Plain } {
+        let shop = new_shop(1)
+        let s = provide { nt.net.Fetcher.None } { Scripting.open() }
+        provide { nt.v8.V8(s.runtime), ShopSite(shop) } {
+            let b = nt.driver.Browser.new(nt.driver.Options { cwd: "/", hosts: s.hosts, virtual_time: true, events: false, logs: true, records: true })
+            let _ = tool_says(mut b, "open", OPEN_SHOP)?
+            assert tool_says(mut b, "act", SAVE)?.contains("failed: no price for lamp")
+            let list = tool_says(mut b, "requests", "{}")?
+            let n = order_number(list)
+            let look = tool_says(mut b, "requests", "{\"look\":$n}")?
+            assert !look.contains("very-secret") && !look.contains("hunter2")
+            let first = look.split("\n")[0]
+            assert first.starts_with("#$n POST http://localhost:3000/api/orders?t=1700000000000: 500 Internal Server Error, ")
+            assert look[first.len() + 1..] == """
+sent by send src/api.ts:12, called by save src/api.ts:18, after page.getByRole('button', { name: 'Save', exact: true }).click()
+with content-type: application/json; authorization (hidden); cookie sid (hidden)
+body 36 B: {"item":"lamp","password":"(hidden)"}
+answer has content-type: application/json; x-request-id: req-1; set-cookie sid (hidden)
+answer 67 B: {"message":"no price for lamp","session_token":"(hidden)"}
+"""
+
+            // One from the load of the page, with an answer in HTML.
+            let me = ""
+            for l in list.split("\n") { if l.contains("api/me") { me = l[1..l.find(" ") ?? 1].clone() } }
+            let other = tool_says(mut b, "requests", "{\"look\":$me}")?
+            assert other.contains("sent by src/api.ts:23, while the page opened") && other.ends_with(": 404 Nobody here")
+            assert tool_says(mut b, "requests", r#"{"look":999}"#)?.contains("not_found")
+
+            // The server would answer well now, and so it did before the mock was kept.
+            assert tool_says(mut b, "act", SAVE)?.contains("saved")
+            let kept = tool_says(mut b, "mock", "{\"keep\":$n}")?
+            assert kept.starts_with("mocked: POST /api/orders?t=* 500\ntest has it before page.getByRole('button', { name: 'Save', exact: true }).click()\nhidden in it: session_token\nthe same call got 201 later (#")
+            let _ = orders_asked(shop)
+            assert tool_says(mut b, "act", SAVE)?.contains("failed: no price for lamp")
+            assert tool_says(mut b, "act", SAVE)? == "no change"
+            assert orders_asked(shop) == 0
+            let written = tool_says(mut b, "test", r##"{"expect":["#state"]}"##)?
+            let route = written.find("page.route(") ?? 0
+            assert route > 0 && route < (written.find(".click()") ?? 0) && route > (written.find("page.goto(") ?? 0)
+            assert written.contains(r#"no price for lamp"#) && !written.contains("very-secret") && !written.contains("hunter2")
+            b.close()
+        }
+        s.close()
+        let _ = std.hot.try_box_drop<ShopSlot>(shop)
+    }
+}
+
+test "the server fails once, or takes its time" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nt.v8.Native, HostSymbol, nt.text.Shaper.Boxes, nt.paint.Raster.Plain, nt.capture.VideoEncoder.Plain } {
+        let shop = new_shop(0)
+        let s = provide { nt.net.Fetcher.None } { Scripting.open() }
+        provide { nt.v8.V8(s.runtime), ShopSite(shop) } {
+            let b = nt.driver.Browser.new(nt.driver.Options { cwd: "/", hosts: s.hosts, virtual_time: true, events: false, logs: true, records: true })
+            let _ = tool_says(mut b, "open", OPEN_SHOP)?
+            assert tool_says(mut b, "mock", r#"{"url":"/api/orders*","times":1,"status":503,"body":{"message":"busy"}}"#)? == "mocked: /api/orders* 503 once"
+            assert tool_says(mut b, "act", SAVE)?.contains("failed: busy")
+            assert orders_asked(shop) == 0
+            assert tool_says(mut b, "act", SAVE)?.contains("saved")
+            assert orders_asked(shop) == 1
+
+            // Half a minute on the page's clock takes no time here.
+            let began = std.sys.Clock.now()
+            assert tool_says(mut b, "mock", r#"{"url":"/api/orders*","method":"post","delay":30000}"#)? == "mocked: POST /api/orders* from the server after 30000 ms"
+            assert tool_says(mut b, "act", r##"{"steps":[{"do":"click","target":"button"}]}"##)?.contains("saving")
+            assert tool_says(mut b, "act", r##"{"steps":[{"do":"wait","ms":20000}]}"##)?.contains("no change")
+            assert tool_says(mut b, "act", r##"{"steps":[{"do":"wait","ms":11000}]}"##)?.contains("saved")
+            assert orders_asked(shop) == 1 && std.sys.Clock.now() - began < 10_000_000_000
+
+            for args in [r#"{"url":"/x","times":1}"#, r#"{"url":"/x","times":0,"fail":true}"#, r#"{"url":"/x","hold":true,"delay":5}"#, r#"{"keep":1,"fail":true}"#, r#"{"fail":true}"#] { assert (try tool_says(mut b, "mock", args)) is .Err(_) }
+            let written = tool_says(mut b, "test", "{}")?
+            assert written.contains("{ times: 1 });")
+            assert written.contains("route => route.request().method() === 'POST' ? new Promise(done => setTimeout(done, 30000)).then(() => route.fallback()) : route.fallback());")
+            b.close()
+        }
+        s.close()
+        let _ = std.hot.try_box_drop<ShopSlot>(shop)
+    }
+}
