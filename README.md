@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/assets/nosferatab.svg" alt="Nosferatab" width="560">
+<p><img src="docs/assets/nosferatab.svg" alt="Nosferatab" width="560"></p>
 
 **A fast, light headless browser for testing web apps, written in [Blood](https://github.com/anomalyco/blood).**
 
@@ -10,7 +10,7 @@
 
 <img src="docs/assets/demo.gif" alt="An agent opens an analytics page, sorts and filters its table, hovers the chart and compares it with a new version. The answer names the button whose padding changed, and src/toolbar-v2.css line 22.">
 
-<div align="center"><sub>Real answers from the <a href="examples/README.md">example app</a>, shortened to fit. Nosferatab drew this animation, too.</sub></div>
+<p align="center"><sub>Real answers from the <a href="examples/README.md">example app</a>, shortened to fit. Nosferatab drew this animation, too.</sub></p>
 
 > [!WARNING]
 > **Nosferatab is usable, but not released, and will change a lot.**
