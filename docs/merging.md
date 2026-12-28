@@ -17,6 +17,8 @@ For whoever merges, people and agents. The rules for the code itself are in [AGE
   `linux-x64` is green, and can't be force-pushed or deleted. No approval is needed, because there is one maintainer.
   GitHub takes a merge commit or a squash. The rule is a safety net and knows less than `tools/merge.sh`: any label that
   is set starts a run whose `linux-x64` is skipped, and GitHub counts that as green.
+- **Wait only for tests that your files can affect.** A change to the engine, the driver or the program waits for Linux.
+  Docs, skills, the website and CI itself wait for no browser test. CI skips those tests by itself only for docs so far.
 - **Changes to docs only** (`docs/`, `*.md` outside `third_party/`, issue templates) don't wait for tests. CI sees that and
   `linux-x64` is green within a minute. `tools/merge.sh` then merges without the queue. The commands in the docs are tried
   on `main` afterwards. If the queue is testing a round at that moment, it starts again.
