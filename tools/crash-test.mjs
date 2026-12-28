@@ -5,16 +5,19 @@
 //
 // The second one also fails a check while a script of the page is running, in a call from V8, both directly
 // and in an event handler that another call runs.
+// Before that it checks that scripts never read a tree that was freed, see freed.mjs.
 // The program must come from tools/build.sh. chrome://crash trips a check on purpose, as it does in
 // Chromium.
 import { spawn } from 'node:child_process'
 import assert from 'node:assert/strict'
 import '../harness/runner/lib/paths.mjs'
+import { checkFreed } from './freed.mjs'
 
 const [program, times = '20'] = process.argv.slice(2).filter((a) => a !== '--in-call')
 const inCall = process.argv.includes('--in-call')
 const CRASH = "document.createElement('p').setAttribute('x', 'crash in this call')"
 const CRASHES = [CRASH, `addEventListener('x', () => { ${CRASH} }); dispatchEvent(new Event('x')); globalThis.after = 1`]
+if (!inCall) checkFreed(program)
 const server = spawn(program, ['serve', '--port', '0'], { stdio: ['ignore', 'inherit', 'pipe'] })
 const ended = new Promise((done) => server.on('exit', (code, signal) => done(signal ?? code)))
 const limit = setTimeout(() => { server.kill(); throw new Error('no end after 60 s') }, 60_000)
