@@ -9,6 +9,7 @@
 | [Agent surface](agent-surface.md) | Every tool and what it answers, Playwright, DevTools, recordings, passkeys, cameras, waiting |
 | [Sign-ins, secrets and the sandbox](sign-ins.md) | Testing behind a login without giving the agent a password, profiles, what a hostile page can reach |
 | [Affected tests](affected-tests.md) | Which Playwright tests a change can affect, why that is right, and what it can't see |
+| [Strict replay](strict-replay.md) | Run a test again with the server's recorded answers, when that is right, and what never gets into the file |
 | [Compiled scripts](compiled-scripts.md) | Keep compiled bytecode between runs, for suites that open the same app many times |
 
 ## Understand it
