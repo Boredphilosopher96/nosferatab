@@ -376,7 +376,7 @@ corrupting memory.
 | Strings | UTF-8 in Blood; ASCII copies straight into V8. The DOM counts UTF-16, so bindings convert |
 | Skia | One call per tile with the whole display list as bytes |
 | Fonts and images | Owned by Skia and HarfBuzz; Blood holds ids |
-| TLS and HTTP | The system's libcurl, never Blood's unaudited TLS. `nt.net` follows redirects and keeps cookies, since interception and the request log need every step |
+| TLS and HTTP | libcurl, the system's on macOS and our own on Linux, never Blood's unaudited TLS. `nt.net` follows redirects and keeps cookies, since interception and the request log need every step |
 | `crypto.subtle` | BoringSSL at the pinned Chromium's commit (`native/crypto`); keys cross as bytes |
 | Memory | Whoever allocates frees; buffers are lent for one call |
 | Unsafe code | `std.Unsafe`, C and C++ only in `native/*` |
@@ -394,7 +394,7 @@ depends on one machine sits behind a small interface with a portable version and
 | Raster | `nt.paint.Raster` | Skia on the CPU | The same. `Raster.Plain` only fills rectangles, for tests | Every pixel, also from a GPU that joins later |
 | Video | `nt.capture.VideoEncoder` | VideoToolbox | `VideoEncoder.Plain`, which doesn't compress | Size, times and number of frames. Lossy pictures differ |
 | Waiting | `native/poll/nt_poll.h` | kqueue | epoll | Which events come |
-| HTTP and TLS | `nt.net.Fetcher` | The system's libcurl, and `nt_http.c` for loopback | The same | What the page gets |
+| HTTP and TLS | `nt.net.Fetcher` | libcurl, and `nt_http.c` for loopback | The same | What the page gets |
 | Installed fonts | The font calls in `nt_sk.h` | CoreText | fontconfig and FreeType | Only the rules. The fonts are others |
 | Sandbox, key store, folders | `native/guard` | Seatbelt, Keychain | None, and a key in a file | Nothing. It must say what is missing |
 

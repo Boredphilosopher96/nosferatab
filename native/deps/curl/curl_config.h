@@ -110,3 +110,5 @@
 #define CURL_EXTERN_SYMBOL
 #define USE_OPENSSL 1
 #define USE_NGHTTP2 1
+/* In native/tls/nt_curl_find.c, which says why. */
+#define SSL_get_error nt_ssl_get_error
