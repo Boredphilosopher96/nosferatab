@@ -36,13 +36,14 @@ for (const p of programs) if (!fs.existsSync(p)) usage(`there is no program ${p}
 // compiles on threads of its own when it sees fit, and for many short commands, whose threads wake each other
 // more or less often.
 const LIMIT = 3, LIMIT_WIDE = 6;
-// Changes below this many millions never count. Opening a page takes half a million, and one program counted 0.50 to
-// 0.54 on GitHub.
-const LEAST = 0.1;
+// Changes below this many millions never count. Opening a page takes only half a million, and single runs of one
+// program lie 0.04 apart.
+const LEAST = 0.04;
 const limits = new Map();
 // Cases that count as their lowest run, not the median: V8 only ever adds a collection, and does so in every third run.
-// The 5,000 rows take 388 or 399 million with the same program.
-const lowest = new Set(['build 5,000 rows', 'hover a React chart, 5 points', 'scroll a React table, 5 turns']);
+// The 5,000 rows take 388 or 399 million with the same program. Opening a page takes 0.50, and 11.6 when the program
+// gets something else ready meanwhile.
+const lowest = new Set(['open a page', 'build 5,000 rows', 'hover a React chart, 5 points', 'scroll a React table, 5 turns']);
 const EXPECTED = path.join(HERE, 'expected-cost.json');
 
 const rows = (n) => `<!doctype html><title>Rows</title><style>
