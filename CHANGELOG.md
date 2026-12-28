@@ -4,6 +4,7 @@
 
 - Clicks land on SVG that is drawn outside its `svg` element, such as the edges of React Flow, and in the middle of its lines.
 - A click right after an app has drawn something with `content-visibility: auto` no longer misses it.
+- An `import()` in an `iframe` could wait until something else woke the page, up to half a minute. It starts at once now.
 - `DOMDebugger.getEventListeners` works over the Chrome DevTools Protocol.
 - `nosferatab recheck` runs the Playwright tests that failed last again, here and in Chromium, and says for each whether your app or
   Nosferatab is at fault.

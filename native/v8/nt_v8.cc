@@ -5148,6 +5148,10 @@ nt_v8_val nt_v8_json_module(nt_v8_rt *rt, uint32_t world, const uint8_t *source,
   return make(rt, m);
 }
 
+int32_t nt_v8_has_left(nt_v8_rt *rt, uint32_t group) {
+  Group *g = group_at(rt, group);
+  return g && !(g->imports.empty() && g->reports.empty());
+}
 int32_t nt_v8_take_import(nt_v8_rt *rt, uint32_t group, nt_v8_import *o) {
   Group *g = group_at(rt, group);
   if (!g || g->imports.empty()) return 0;
