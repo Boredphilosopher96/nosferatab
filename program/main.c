@@ -8,9 +8,11 @@
 #include <unistd.h>
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
+#include <mach-o/ldsyms.h>
 #include <sys/param.h>
 #endif
 #include <sys/stat.h>
+#include <ucontext.h>
 
 #include "nosferatab.h"
 
@@ -68,12 +70,36 @@ __attribute__((constructor)) static void start_again(int argc, char **argv) {
 }
 #endif
 
+/* Where the program stopped, counted from its start, so that `atos` or `addr2line` names the function, and what it
+ * asked for in memory. */
+static void place_of(void *context, uint64_t *at, uint64_t *from) {
+  ucontext_t *c = context;
+#ifdef __APPLE__
+  uint64_t start = (uint64_t)&_mh_execute_header;
+  *at = c->uc_mcontext->__ss.__pc - start;
+  *from = c->uc_mcontext->__ss.__lr - start;
+#else
+  extern const char start[] __asm__("__executable_start");
+  *at = (uint64_t)c->uc_mcontext.gregs[REG_RIP] - (uint64_t)start;
+  *from = 0;
+#endif
+}
+static char *put_hex(char *to, uint64_t v) {
+  for (int shift = 60; shift >= 0; shift -= 4) *to++ = "0123456789abcdef"[v >> shift & 15];
+  return to;
+}
+
 /* The system ends a program that crashes without a word, and whoever started it only sees that it is gone. This says so,
  * and then lets the system end it as before, so that macOS still writes its report. A failed check in Blood doesn't
  * come here. */
 static void say_crash(int sig, siginfo_t *info, void *context) {
-  (void)context;
-  char text[] = "nosferatab: crashed with signal 00. Please report it: https://github.com/Boredphilosopher96/nosferatab/issues\n";
+  char text[] = "nosferatab: crashed with signal 00 at 0123456789abcdef from 0123456789abcdef for 0123456789abcdef. "
+                "Please report it: https://github.com/Boredphilosopher96/nosferatab/issues\n";
+  uint64_t at, from;
+  place_of(context, &at, &from);
+  put_hex(strstr(text, " at ") + 4, at);
+  put_hex(strstr(text, " from ") + 6, from);
+  put_hex(strstr(text, " for ") + 5, (uint64_t)info->si_addr);
   char *number = strstr(text, "00");
   number[0] = (char)('0' + sig / 10);
   number[1] = (char)('0' + sig % 10);

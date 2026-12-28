@@ -91,7 +91,7 @@ for (const signal of ['SIGSEGV', 'SIGBUS', 'SIGILL', 'SIGTRAP', 'SIGABRT']) {
   child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } } })}\n`)
   const how = await new Promise((done) => child.on('close', (code, by) => done(by ?? code)))
   assert.equal(how, signal)
-  assert.match(said, /nosferatab: crashed with signal \d\d\. Please report it/)
+  assert.match(said, /nosferatab: crashed with signal \d\d at [0-9a-f]{16} from [0-9a-f]{16} for [0-9a-f]{16}\. Please report it/)
 }
 console.log(`${times} pages crashed, and their neighbor went on`)
 process.exit(0)
