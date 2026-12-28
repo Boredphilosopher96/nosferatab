@@ -22,8 +22,8 @@ export async function pictures(module, still) {
     for (const p of running) p.frame(dt)
   }
 
-  // Scrolling moves the film. Blood drowns the wall and runs off over the reader, whose longer paper fills the picture until it is the
-  // sky over the stairs. Under these is the crypt, where the grounds of the comparison run down. `at` counts screens.
+  // Scrolling moves the film. Blood drowns the wall and runs off over the seesaw in the crypt. Under that somebody reads, and the longer
+  // paper fills the picture until it is the sky over the stairs, where the grounds of the comparison run down. `at` counts screens.
   const film = $('.film')
   const flight = {
     on: false, at: 0, moves: false,
@@ -39,7 +39,7 @@ export async function pictures(module, still) {
       document.documentElement.classList.toggle('flight', this.on)
     },
   }
-  const FLOOD = [0.06, 0.75], DRAIN = [0.75, 1.2], PAPER = [1.05, 2.65], INTO = [2.8, 3.35], SHOW = [3.35, 3.65], DOWN = [4.6, 5.5]
+  const FLOOD = [0.06, 0.75], DRAIN = [0.75, 1.2], DOWN = [2.15, 3.05], PAPER = [2.9, 4.45], INTO = [4.6, 5.15], SHOW = [5.15, 5.45]
   const POUR = [6.5, 6.95]
   const part = ([from, to], at = flight.at) => Math.max(0, Math.min(1, (at - from) / (to - from)))
   flight.fit()
@@ -292,28 +292,15 @@ export async function pictures(module, still) {
     for (let x = s.w; x > -4; x -= 4) points.push(`${x * c}px ${Math.max(0, level + Math.sin(x * 0.035 + time * 2.3) * 3 + Math.sin(x * 0.012 - time * 1.3) * 7 + Math.sin(x * 0.11 + time * 4) * 1.2) * c}px`)
     return `polygon(${points.join()})`
   }
-  // A figure in the page, which can count up to itself.
-  function figure(b) {
-    const [, n, unit] = b.textContent.match(/^([\d.,]+)(.*)$/), digits = n.split('.')[1]?.length ?? 0, text = b.textContent, value = +n.replace(',', '')
-    return {
-      value,
-      show(done) {
-        const now = done >= 1 ? text : (value * Math.max(0, done)).toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits }) + unit
-        if (b.textContent !== now) b.textContent = now
-      },
-    }
-  }
-
   // docs/agent-surface.md, "What it costs an agent": tokens for the same four tasks, theirs and ours.
   const TASKS = ['add a todo', 'sign in', 'find a misplaced button', 'read a table'], TOKENS = [[1298, 1019, 2257, 971], [243, 300, 721, 446]]
   const ENDS = TOKENS.map((list) => list.map((_, i) => list.slice(0, i + 1).reduce((a, b) => a + b)))
   // He reads both papers at the same pace. Ours ends long before.
   function read(box) {
-    const s = screen(box, cell), host = box.parentElement, foot = $('.foot', host), names = $('.names', host), counts = [...host.querySelectorAll('.run b')].map(figure)
+    const s = screen(box, cell), host = box.parentElement, foot = $('.foot', host), names = $('.names', host), run = $('.run', host)
     const labels = TOKENS.map((_, k) => TASKS.map((text) => names.appendChild(Object.assign(document.createElement('span'), { textContent: text, className: k ? 'red' : '' }))))
-    const words = [foot, $('.run', host), $('.how', host)]
+    const words = [foot, run]
     let time = 0, auto = 0, floor, size, body, papers, lost = 0, tail
-    back(host, 2)
     watch(box, {
       resize() {
         fit(s, box)
@@ -328,8 +315,9 @@ export async function pictures(module, still) {
         for (const l of labels.flat()) l.style.width = `${wide * cell() - (small() ? 10 : 28)}px`
       },
       frame(dt) {
-        const near = part(INTO), off = flight.on && (part(FLOOD) < 1 || near >= 1), clear = flight.on ? part(DRAIN) : 1
+        const near = part(INTO), down = flight.on ? part(DOWN) : 1, off = !down || near >= 1
         host.classList.toggle('off', off)
+        slide(host, 1 - down)
         if (off) { for (const e of words) dissolve(e, 1); return }
         time += dt
         auto = (auto + dt / 9) % 1.35
@@ -337,100 +325,73 @@ export async function pictures(module, still) {
         // Without motion all of both papers is in view.
         const each = still ? (floor - 14) / (all * 1.02) : 0.30, at = floor - size * 0.62
         const from = still ? 10 : mix(floor * 0.86, at - all * each - tail * 0.35, p), end = still ? 0 : tail
-        const reached = [0, 1].map((k) => (still ? 1 : (at - from) / (ENDS[k][3] * each)))
-        counts.forEach((n, k) => n.show(reached[k]))
-        host.classList.toggle('won', reached[1] >= 1)
         // The paper has run through his fingers.
         const gone = at > from + ENDS[1][3] * each + end * 0.12
+        run.classList.toggle('won', gone && !still)
         lost += ((gone ? 1 : 0) - lost) * (dt ? 1 - Math.exp(-dt * 6) : 1)
         const rub = (k) => Math.sin(time * 9 + k * 2) * (p > 0 && p < 1 && !still ? 1.2 : 0)
         const left = [papers[1] - 5 + rub(0), at + rub(1)], right = [mix(papers[2] + 5 + rub(2), body + size * 0.33, lost), mix(at + rub(3), floor - size * 0.30, lost)]
         const spot = [(papers[0] + papers[1]) / 2, at + tail * 0.1], cam = camera(spot, [mix(spot[0], s.w / 2, near), mix(spot[1], s.h / 2, near)], (s.w / (papers[1] - papers[0]) * 1.5) ** near)
         const head = [body, floor - size * 0.985 + Math.sin(time * 1.6) * size * 0.008]
-        for (const e of words) dissolve(e, smooth(0.6, 1, clear) * (1 - smooth(0, 0.25, near)))
+        for (const e of words) dissolve(e, 1 - smooth(0, 0.25, near))
         labels.forEach((list, k) => list.forEach((l, i) => {
           const y = from + (i ? ENDS[k][i - 1] : 0) * each, room = TOKENS[k][i] * each * cell()
           l.style.transform = `translate(${(papers[k * 2] + (small() ? 2.5 : 5)) * cell()}px,${(y + 3) * cell()}px)`
-          l.style.visibility = near || clear < 1 || y + 3 + l.offsetHeight / cell() > floor || room < l.offsetHeight + 8 || y < -20 ? 'hidden' : ''
+          l.style.visibility = near || y + 3 + l.offsetHeight / cell() > floor || room < l.offsetHeight + 8 || y < -20 ? 'hidden' : ''
         }))
         paint(2, s, [
           time, cam.x(body), cam.y(floor), size * cam.z, cam.x(left[0]), cam.y(left[1]), cam.x(right[0]), cam.y(right[1]), ...papers.map(cam.x), cam.y(from), each * cam.z, end * cam.z, cam.z,
           cam.x(head[0]), cam.y(head[1]), -0.10 - 0.05 * Math.sin(time * 1.2) + (lost > 0.5 ? 0 : 0.10 * Math.sin(time * 0.8)), ...ENDS.flat(),
-          clear < 1 ? mix(-0.45 * s.h, s.h + 14, clear * clear) : s.h + 99, clear,
         ])
       },
     })
   }
 
-  // The measured cases of one scene, one shown at a time: by itself, until the visitor picks one.
-  function cases(host, start) {
-    const runs = [...host.querySelectorAll('.run')].map((e) => ({ e, theirs: figure($('.theirs b', e)), ours: figure($('.ours b', e)) }))
-    const c = {
-      runs, which: 0, picked: false, turn: () => {},
-      show(i) { c.which = i; runs.forEach((r, k) => r.e.classList.toggle('on', k === i)); start() },
-      choose(i) { c.picked = true; c.show(i) },
-      next() {
-        const i = c.picked ? c.which : (c.which + 1) % runs.length
-        if (!c.picked) c.turn(i)
-        c.show(i)
-      },
-    }
-    return c
-  }
-
-  // Measured runs of docs/performance.md. The first goes at its real pace; the others are shown as long.
-  const LONG = 6.37
-  let race, weight
+  // The CI suite of docs/performance.md, at its real pace.
+  const LONG = 6.37, OURS = 3.18
   function stairs(box) {
-    const s = screen(box, cell), host = box.parentElement, foot = $('.foot', host)
+    const s = screen(box, cell), host = box.parentElement, foot = $('.foot', host), more = $('.more', host), figures = $('.run', host), words = [foot, figures], next = $('h2', mirror)
     let time = 0, run = still ? LONG : -0.4, steps
-    race = cases(host, () => { if (still) { if (steps) this_.frame(0) } else run = -0.4 })
-    const words = [foot, $('.how', host), ...race.runs.map((r) => r.e)]
-    const this_ = {
+    watch(box, {
       resize() {
         fit(s, box)
-        const under = place(foot, host)[1], many = 12, size = small() ? Math.min(56, s.h * 0.135) : Math.min(s.h * 0.215, s.w * 0.145)
+        const under = place(foot, host)[1], many = 12, size = small() ? Math.min(56, s.h * 0.135, (under - 80) / 2) : Math.min(s.h * 0.215, s.w * 0.145)
         const land = Math.min(size * 0.95, s.w * 0.21), wide = Math.min((s.w / 2 - land - 3 - (small() ? size * 0.55 : 0)) / many, s.h * 0.075)
         const top = size * 1.5 + (small() ? 62 : 6)
-        steps = [s.w / 2, top, land, wide, (small() ? under - top - 8 : Math.min((under - top) * 1.45, s.h - 14 - top)) / many, many, size]
+        steps = [s.w / 2, top, land, wide, (small() ? under - top - 8 : Math.min((under - top) * 1.45, place(more, host)[1] - 5 - top)) / many, many, size]
       },
       frame(dt) {
         time += dt
-        const shows = flight.on ? part(SHOW) : 1, down = flight.on ? part(DOWN) : 0, off = flight.on && (part(INTO) < 1 || down >= 1)
+        const shows = flight.on ? part(SHOW) : 1, pour = part(POUR), off = flight.on && part(INTO) < 1
         host.classList.toggle('off', off)
-        slide(host, -down)
-        // Unseen, but the keyboard has to find them.
+        poured()
+        const front = pour ? mix(-0.3 * s.h, s.h * 1.02, smooth(0, 1, pour)) : -s.h
+        next.style.visibility = flight.on && next.getBoundingClientRect().bottom > front * cell() ? 'hidden' : ''
         if (off) { run = -0.4; for (const e of words) dissolve(e, 1); return }
-        for (const e of words) dissolve(e, smooth(0.3, 1, shows))
+        for (const e of words) dissolve(e, smooth(0.3, 1, shows) * (1 - smooth(0, 0.4, pour)))
         if (shows > 0.5) run += dt
-        if (run > LONG + 3.8) race.next()
-        const { e, theirs, ours } = race.runs[race.which], at = Math.max(0, run) / LONG, share = ours.value / theirs.value
+        if (run > LONG + 3.8) run = -0.4
+        const at = Math.max(0, run) / LONG, share = OURS / LONG
         const done = [Math.min(1, at), Math.min(1, at / share)]
-        theirs.show(done[0])
-        ours.show(done[1])
-        e.classList.toggle('won', done[1] === 1)
+        figures.classList.toggle('won', done[1] === 1)
         const night = at < share ? 0 : still ? 1 : Math.min(1, (at - share) * LONG / 0.12)
         host.classList.toggle('night', night > 0.5)
         paint(3, s, [
-          time, ...steps, ...done, 1, 0, night, still ? 0 : Math.max(0, run - LONG), place(foot, host)[1] - 5, shows,
+          time, ...steps, ...done, 1, 0, night, still ? 0 : Math.max(0, run - LONG), place(foot, host)[1] - 5, shows, front, split(),
         ])
       },
-    }
-    race.show(0)
-    back(host, 4)
-    watch(box, this_)
+    })
   }
   // A scene that has scrolled `by` screens away.
   function slide(host, by) { host.style.transform = by ? `translateY(${by * innerHeight}px)` : '' }
 
   // Memory is weight. Chromium's coffin slams down on one end of the plank, and ours flies.
   function weigh(box) {
-    const s = screen(box, cell), host = box.parentElement, foot = $('.foot', host), words = [foot, $('.how', host)], next = $('h2', mirror)
-    const SLAM = 0.62, LAND = 1.25, OVER = 6.2
+    const s = screen(box, cell), host = box.parentElement, foot = $('.foot', host), figures = $('.run', host), words = [foot, figures]
+    // The middles of 166 to 235 and 15 to 19 MB.
+    const SLAM = 0.62, LAND = 1.25, SHARE = 17 / 200.5
     let time = 0, t = still ? 4 : 0, floor, half, tall, high, tilt
-    weight = cases(host, () => { if (still) { if (floor) this_.frame(0) } else t = 0 })
-    words.push(...weight.runs.map((r) => r.e))
-    const this_ = {
+    watch(box, {
       resize() {
         fit(s, box)
         floor = place(foot, host)[1] - (small() ? 6 : 8)
@@ -440,28 +401,21 @@ export async function pictures(module, still) {
         tilt = Math.asin(high / half)
       },
       frame(dt) {
-        const down = flight.on ? part(DOWN) : 1, pour = part(POUR), off = flight.on && !down
+        const clear = flight.on ? part(DRAIN) : 1, down = flight.on ? part(DOWN) : 0, off = flight.on && (part(FLOOD) < 1 || down >= 1)
         host.classList.toggle('off', off)
-        slide(host, 1 - down)
-        poured()
+        slide(host, -down)
         if (off) { if (!still) t = 0; for (const e of words) dissolve(e, 1); return }
         time += dt
-        if (down > 0.75) t += still ? 0 : dt
-        if (pour) t = Math.max(t, LAND + 1)
-        const front = pour ? mix(-0.3 * s.h, s.h * 1.02, smooth(0, 1, pour)) : -s.h
-        next.style.visibility = flight.on && next.getBoundingClientRect().bottom > front * cell() ? 'hidden' : ''
-        if (t > OVER && !pour) weight.next()
-        for (const e of words) dissolve(e, 1 - smooth(0, 0.4, pour))
-        const { e, theirs, ours } = weight.runs[weight.which]
-        e.classList.toggle('heavy', t >= SLAM)
-        e.classList.toggle('won', t >= SLAM + LAND)
-        const since = t - SLAM, leave = smooth(OVER - 0.5, OVER, t)
+        if (clear === 1) t += still ? 0 : dt
+        for (const e of words) dissolve(e, smooth(0.6, 1, clear))
+        figures.classList.toggle('heavy', t >= SLAM)
+        figures.classList.toggle('won', t >= SLAM + LAND)
+        const since = t - SLAM
         // Plus is the right end down.
-        const turn = since < 0 ? tilt : mix(-tilt + 2 * tilt * Math.exp(-since * 15) * Math.abs(Math.cos(since * 9)), tilt, still ? 0 : leave)
+        const turn = since < 0 ? tilt : -tilt + 2 * tilt * Math.exp(-since * 15) * Math.abs(Math.cos(since * 9))
         const sits = (at, size) => [s.w / 2 + Math.cos(turn) * at + Math.sin(turn) * size / 2, floor - high + Math.sin(turn) * at - Math.cos(turn) * size / 2]
-        const less = tall * Math.sqrt(ours.value / theirs.value), big = sits(-half + tall * (small() ? 1.2 : 1.15), tall * 1.03), own = sits(half - less * 1.3, less * 1.05)
-        // It falls, and at the end it is pulled up again.
-        big[1] -= since < 0 ? since * since * 900 * (s.h / 300) : leave * leave * s.h
+        const less = tall * Math.sqrt(SHARE), big = sits(-half + tall * (small() ? 1.2 : 1.15), tall * 1.03), own = sits(half - less * 1.3, less * 1.05)
+        if (since < 0) big[1] -= since * since * 900 * (s.h / 300)
         const fly = Math.max(0, Math.min(1, since / LAND)), hop = Math.max(0, Math.min(1, (since - LAND) / 0.35))
         const up = 4 * fly * (1 - fly) * (since > 0 ? 1 : 0)
         own[1] -= up * Math.min(floor * 0.52, own[1] - less) + 4 * hop * (1 - hop) * floor * 0.035
@@ -470,15 +424,12 @@ export async function pictures(module, still) {
         box.style.transform = shake ? `translate(${Math.sin(time * 90) * shake}px,${Math.cos(time * 77) * shake}px)` : ''
         paint(1, s, [
           time, floor, s.w / 2, half, turn, high, ...big, tall, turn, ...own, less, turn + (fly < 1 && since > 0 ? fly * Math.PI * 2 : 0), size * mix(0.62, 1.15, up),
-          since > 0 && !still ? since : -1, front, split(),
+          since > 0 && !still ? since : -1, clear < 1 ? mix(-0.45 * s.h, s.h + 14, clear * clear) : s.h + 99, clear,
         ])
       },
-    }
-    weight.show(0)
+    })
     // Again, for whoever wants to see it fall.
     host.addEventListener('pointerdown', (e) => { if (!e.button && !e.target.closest('.foot, a') && !still && e.pointerType === 'mouse') t = 0.2 })
-    back(host, 6)
-    watch(box, this_)
   }
 
   // Six living pictures. The one under the pointer hurries. A face opens its eyes in the dark, and hangs among them.
@@ -553,5 +504,5 @@ export async function pictures(module, still) {
 
   const paints = { wall, read, race: stairs, weigh, gallery, coffin }
   for (const [name, start] of Object.entries(paints)) start($(`[data-picture=${name}]`))
-  return { race, weight, night }
+  return { night }
 }

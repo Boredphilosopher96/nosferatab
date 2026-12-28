@@ -7,8 +7,8 @@ import { pictures } from './pictures.js'
 // These scenes are small, so blood-ui draws them on a 2D canvas, and no visitor pays for five GPU devices.
 Object.defineProperty(navigator, 'gpu', { value: undefined, configurable: true })
 
-const SCENE = { mirror: 0, code: 1, runs: 2, pairs: 3 }
-const FIELD = { scene: 0, tab: 4, split: 5, copies: 6, copied: 7 }
+const SCENE = { mirror: 0, code: 1 }
+const FIELD = { scene: 0, split: 5, copies: 6, copied: 7 }
 const still = matchMedia('(prefers-reduced-motion: reduce)').matches
 const $ = (selector, from = document) => from.querySelector(selector)
 
@@ -98,16 +98,7 @@ async function start() {
   document.documentElement.classList.add('ready')
   const box = (name) => $(`[data-scene=${name}]`)
 
-  const { race, weight, night } = await pictures(module, still)
-  for (const [name, cases] of [['runs', race], ['pairs', weight]]) {
-    let shown = 0
-    const tabs = await scene(module, box(name), (ui) => {
-      const i = ui.get(FIELD.tab)
-      if (i !== shown) cases.choose(shown = i)
-    })
-    cases.turn = (i) => tabs.set(FIELD.tab, shown = i)
-  }
-
+  const { night } = await pictures(module, still)
   const mirror = box('mirror'), figure = $('#mirror')
   Object.assign(mirror, { role: 'slider', tabIndex: 0, ariaLabel: 'How much of the page Chromium drew', ariaValueMin: '0', ariaValueMax: '100' })
   const split = await scene(module, mirror, (ui) => {
