@@ -45,6 +45,12 @@ else
   strip "$work/$name/nosferatab"
 fi
 "$work/$name/nosferatab" licenses > "$work/$name/THIRD-PARTY-LICENSES.txt"
+# The folders of whoever builds it often hold a person's name. What GitHub's machines built before, such as ANGLE, may
+# name theirs.
+folders=$(LC_ALL=C strings -a "$work/$name/nosferatab" \
+  | grep -F -e "$HOME/" -e "$PWD/" -e "$(pwd -P)/" -e "${CARGO_HOME:-$HOME/.cargo}/" -e "$(dirname "$work")/tmp." \
+  | grep -v '/runner/work/_temp/' || true)
+[ -z "$folders" ] || { printf 'tools/release.sh: the program names folders of this machine:\n%s\n' "$folders" >&2; exit 1; }
 home=https://github.com/Boredphilosopher96/nosferatab
 cat > "$work/$name/SOURCE.txt" <<END
 Nosferatab $version, built from commit $(git rev-parse HEAD)$(git diff --quiet HEAD || echo " with changes").

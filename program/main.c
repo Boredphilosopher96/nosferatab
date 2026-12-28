@@ -10,6 +10,7 @@
 #include <mach-o/dyld.h>
 #include <sys/param.h>
 #endif
+#include <sys/stat.h>
 
 #include "nosferatab.h"
 
@@ -92,8 +93,21 @@ static void watch_crashes(void) {
   for (size_t i = 0; i < sizeof kinds / sizeof *kinds; i++) sigaction(kinds[i], &a, NULL);
 }
 
+/* Paths count from $PWD, which a shell keeps right, also through links. Other programs start one in a folder and leave
+ * $PWD as it was, or without: Node's spawn, Python's subprocess, Homebrew. Then the system's answer counts. The sandbox
+ * opens that folder as well. */
+static void find_folder(void) {
+  const char *told = getenv("PWD");
+  struct stat here, there;
+  if (told && *told == '/' && stat(".", &here) == 0 && stat(told, &there) == 0 && here.st_dev == there.st_dev && here.st_ino == there.st_ino) return;
+  char *real = getcwd(NULL, 0);
+  if (real) setenv("PWD", real, 1);
+  free(real);
+}
+
 int main(int argc, char **argv) {
   watch_crashes();
+  find_folder();
   size_t size = 0;
   for (int i = 1; i < argc; i++) size += strlen(argv[i]) + 1;
   uint8_t *args = malloc(size + 1);

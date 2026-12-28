@@ -23,7 +23,7 @@ const page = (last) => {
 }
 const run = (env, args) => {
   const start = performance.now()
-  const r = spawnSync(program, args, { cwd: dir, encoding: 'utf8', env: { ...process.env, PWD: dir, NOSFERATAB_HOME: home, TMPDIR: dir, ...env } })
+  const r = spawnSync(program, args, { cwd: dir, encoding: 'utf8', env: { ...process.env, NOSFERATAB_HOME: home, TMPDIR: dir, ...env } })
   return { ...r, ms: Math.round(performance.now() - start) }
 }
 const capture = ['capture', 'page.html', '--out', 'out']
