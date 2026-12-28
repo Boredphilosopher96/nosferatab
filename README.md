@@ -27,16 +27,19 @@ Macs, or a stable release.
 
 What you get over headless Chromium:
 
-- **A third of the context.** On the same four agent tasks, 1,710 tokens against 5,545 with Playwright's MCP server
-  on headless Chrome. [Details](docs/agent-surface.md#what-it-costs-an-agent).
-- **Up to twice as fast.** A CI suite in 3.18 s instead of 6.37; Superset's suite gains only 10%. [Details](#performance).
-- **A fraction of the memory.** An agent's session peaks at 15 to 19 MB against 166 to 235; Grafana's own tests at 987 MB
-  instead of 1,850 on Linux.
+- **A third of the context.** 1,710 tokens against 5,545 with Playwright's MCP server.\*
+- **Up to twice as fast.** A CI suite in 3.18 s instead of 6.37; Grafana's own tests in 34.7 s instead of 43.7.\*
+- **A fraction of the memory.** An agent's session peaks at 15 to 19 MB against 166 to 235; Grafana's tests at 900 MB
+  instead of 1,994.\*
 - **Reasons, not just pictures.** It names the element that changed, the CSS line that did it, and the React component
   and file that made it.
-- **Drawn like Chromium.** 0 of 2,534,400 pixels differ on the example app (Linux); 94.5% of the web platform tests Chromium passes
-  pass here. [Details](#how-close-is-it-to-chromium).
+- **Drawn like Chromium.** 0 of 2,534,400 pixels differ on the example app;\* 94.5% of the web platform tests Chromium
+  passes pass here.\*\*
 - **Honesty.** When a page uses something unsupported, the answer says so instead of guessing.
+
+<sub>\* M1 Max, 32 GB. \*\* Linux x86-64, 4 cores. Against Chromium 161; context on the same four agent tasks.
+[Performance](#performance) and [what it costs an agent](docs/agent-surface.md#what-it-costs-an-agent) have every
+figure and how to rerun it.</sub>
 
 ## What an agent gets back
 
@@ -112,7 +115,7 @@ Against the pinned Chromium 161, on 27 December 2026:
 
 | Check | Result |
 |---|---|
-| The example app above, Linux, double resolution | 0 of 2,534,400 pixels differ |
+| The example app above, double resolution, Linux and M1 Max | 0 of 2,534,400 pixels differ |
 | Boxes and computed styles of all [rendering fixtures](harness/README.md) | All equal |
 | Pictures of those fixtures, on Linux | 182 of 192 match; the harness shows what differs in the rest |
 | [Web platform tests](https://web-platform-tests.org) that this Chromium passes | 94.5% pass (52,543 of 55,576 files over HTTP) |
