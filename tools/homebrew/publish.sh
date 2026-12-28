@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Publishes a release from archives that tools/release.sh built on a Mac and on Linux, with gh, for when GitHub has no Mac free. It does what the job
-# "publish" of .github/workflows/release.yml does. It refuses a version that exists, and an archive whose program
-# differs from the commit that gets the tag. Without --write it only checks. See docs/releasing.md.
+# Publishes a release from archives that tools/release.sh built on a Mac and on Linux, with gh, for when GitHub has no
+# Mac free. It does what the job "publish" of .github/workflows/release.yml does. It refuses
+# a version that exists, and an archive whose program differs from the commit that gets the tag. Without --write it only
+# checks. See docs/releasing.md.
 #
 #   tools/homebrew/publish.sh [--linux LINUX-ARCHIVE] ARCHIVE TAGGED-COMMIT [--write]
 set -euo pipefail
