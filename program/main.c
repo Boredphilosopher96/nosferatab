@@ -133,7 +133,19 @@ static void find_folder(void) {
   free(real);
 }
 
+#ifdef __x86_64__
+/* Blood compiles for processors with AVX2. On an older one the program would crash without a reason. */
+static void check_processor(void) {
+  if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("bmi2") && __builtin_cpu_supports("fma")) return;
+  fputs("nosferatab: this processor has no AVX2, which the program needs. Processors have it since about 2013\n", stderr);
+  exit(1);
+}
+#endif
+
 int main(int argc, char **argv) {
+#ifdef __x86_64__
+  check_processor();
+#endif
   watch_crashes();
   find_folder();
   size_t size = 0;

@@ -19,6 +19,8 @@
 #include <unordered_set>
 #include <vector>
 
+#include <unistd.h>
+
 #include "include/core/SkBitmap.h"
 #include "include/core/SkBlurTypes.h"
 #include "include/core/SkCanvas.h"
@@ -61,9 +63,45 @@
 #include "include/ports/SkFontScanner_FreeType.h"
 #endif
 
+#ifndef __APPLE__
+// Of fontconfig, which native/deps/build.sh puts beside this.
+extern "C" {
+FcConfig *FcConfigCreate(void);
+int FcConfigParseAndLoadFromMemory(FcConfig *, const unsigned char *, int complain);
+int FcConfigSetCurrent(FcConfig *);
+}
+#endif
+
 namespace {
 
 // ---- fonts
+
+#ifndef __APPLE__
+// Without the files of a fontconfig package, as in small containers, "sans-serif" would mean no font at all. This says
+// what those files say about the usual fonts.
+const char kFontSettings[] = R"(<fontconfig>
+<dir>/usr/share/fonts</dir><dir>/usr/local/share/fonts</dir><dir prefix="xdg">fonts</dir><dir>~/.fonts</dir>
+<cachedir>/var/cache/fontconfig</cachedir><cachedir prefix="xdg">fontconfig</cachedir>
+<alias binding="same"><family>Arial</family><accept><family>Liberation Sans</family><family>Arimo</family></accept></alias>
+<alias binding="same"><family>Helvetica</family><accept><family>Liberation Sans</family><family>Arimo</family></accept></alias>
+<alias binding="same"><family>Times New Roman</family><accept><family>Liberation Serif</family><family>Tinos</family></accept></alias>
+<alias binding="same"><family>Times</family><accept><family>Liberation Serif</family><family>Tinos</family></accept></alias>
+<alias binding="same"><family>Courier New</family><accept><family>Liberation Mono</family><family>Cousine</family></accept></alias>
+<alias binding="same"><family>Courier</family><accept><family>Liberation Mono</family><family>Cousine</family></accept></alias>
+<alias><family>sans-serif</family><prefer><family>DejaVu Sans</family><family>Liberation Sans</family><family>Noto Sans</family><family>FreeSans</family></prefer></alias>
+<alias><family>system-ui</family><prefer><family>DejaVu Sans</family><family>Liberation Sans</family><family>Noto Sans</family><family>FreeSans</family></prefer></alias>
+<alias><family>serif</family><prefer><family>DejaVu Serif</family><family>Liberation Serif</family><family>Noto Serif</family><family>FreeSerif</family></prefer></alias>
+<alias><family>monospace</family><prefer><family>DejaVu Sans Mono</family><family>Liberation Mono</family><family>Noto Sans Mono</family><family>FreeMono</family></prefer></alias>
+<alias><family>emoji</family><prefer><family>Noto Color Emoji</family></prefer></alias>
+</fontconfig>)";
+FcConfig *own_font_settings() {
+  if (getenv("FONTCONFIG_FILE") || getenv("FONTCONFIG_PATH") || access("/etc/fonts/fonts.conf", R_OK) == 0) return nullptr;
+  FcConfig *c = FcConfigCreate();
+  // This also reads the list of fonts.
+  if (c && FcConfigParseAndLoadFromMemory(c, reinterpret_cast<const unsigned char *>(kFontSettings), 0) && FcConfigSetCurrent(c)) return c;
+  return nullptr;
+}
+#endif
 
 struct Font {
   sk_sp<SkTypeface> face;
@@ -87,7 +125,7 @@ SkFontMgr *system_fonts() {
     for (CFTypeRef r : {CFTypeRef(named), CFTypeRef(one), CFTypeRef(all), CFTypeRef(collection)}) CFRelease(r);
     return mgr;
 #else
-    return SkFontMgr_New_FontConfig(nullptr, SkFontScanner_Make_FreeType()).release();
+    return SkFontMgr_New_FontConfig(own_font_settings(), SkFontScanner_Make_FreeType()).release();
 #endif
   }();
   return mgr;
@@ -279,6 +317,13 @@ uint32_t match(const std::string &family, uint32_t weight, float stretch, uint32
     // Some systems answer every name with something, but matchFamily tells whether the family exists.
     id = with_style(set->matchStyle(want), weight, slant);
   }
+#ifndef __APPLE__
+  // The last names that are tried. Any font is better than no text.
+  if (!id && (family == "sans-serif" || family == "serif")) {
+    sk_sp<SkTypeface> any = system_fonts()->matchFamilyStyle(family.c_str(), want);
+    id = with_style(any ? any : system_fonts()->matchFamilyStyle(nullptr, want), weight, slant);
+  }
+#endif
   std::unique_lock l(lock);
   if (known->size() >= kMatches) known->clear();
   known->emplace(std::move(key), id);
