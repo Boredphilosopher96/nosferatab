@@ -5,6 +5,7 @@
 //
 // The second one also fails a check while a script of the page is running, in a call from V8, both directly
 // and in an event handler that another call runs.
+// It also checks that a program which the system ends says so first.
 // The program must come from tools/build.sh. chrome://crash trips a check on purpose, as it does in
 // Chromium.
 import { spawn } from 'node:child_process'
@@ -81,5 +82,16 @@ ask('Browser.close')
 assert.equal(await ended, 0)
 clearTimeout(limit)
 assert.match(log, /crashed: trap: assertion_failed/)
+for (const signal of ['SIGSEGV', 'SIGBUS', 'SIGILL', 'SIGTRAP', 'SIGABRT']) {
+  const child = spawn(program, ['mcp'], { stdio: ['pipe', 'pipe', 'pipe'] })
+  let said = ''
+  child.stderr.on('data', (d) => { said += d })
+  // Its first answer shows that it is past its start.
+  child.stdout.once('data', () => child.kill(signal))
+  child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } } })}\n`)
+  const how = await new Promise((done) => child.on('close', (code, by) => done(by ?? code)))
+  assert.equal(how, signal)
+  assert.match(said, /nosferatab: crashed with signal \d\d\. Please report it/)
+}
 console.log(`${times} pages crashed, and their neighbor went on`)
 process.exit(0)

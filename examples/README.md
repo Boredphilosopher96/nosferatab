@@ -47,8 +47,8 @@ picture of the key moments, because an agent can't watch a video.
 
 ## Find out why something is slow
 
-[slow.json](slow.json). At `?slow=1` the filter is slow for two reasons. `perf` names the first by itself. The
-second needs a profile: `perf` with `profile`, the slow action, then `perf` again.
+[slow.json](slow.json). At `?slow=1` the filter is slow for two reasons. `perf` with
+`profile`, the slow action, then `perf` again: the answer names both, with their lines and what to do.
 
 ## Playwright
 

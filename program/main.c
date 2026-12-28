@@ -1,12 +1,14 @@
 /* The program around the Blood library. In a library a failed check ends one exported call, so one
  * page's crash leaves the other pages alone. In a Blood program it would end the process. */
+#define _GNU_SOURCE
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #include <sys/param.h>
-#include <unistd.h>
 #endif
 
 #include "nosferatab.h"
@@ -65,7 +67,33 @@ __attribute__((constructor)) static void start_again(int argc, char **argv) {
 }
 #endif
 
+/* The system ends a program that crashes without a word, and whoever started it only sees that it is gone. This says so,
+ * and then lets the system end it as before, so that macOS still writes its report. A failed check in Blood doesn't
+ * come here. */
+static void say_crash(int sig, siginfo_t *info, void *context) {
+  (void)context;
+  char text[] = "nosferatab: crashed with signal 00. Please report it: https://github.com/Boredphilosopher96/nosferatab/issues\n";
+  char *number = strstr(text, "00");
+  number[0] = (char)('0' + sig / 10);
+  number[1] = (char)('0' + sig % 10);
+  if (write(2, text, sizeof text - 1) < 0) {}
+  /* The instruction at fault runs again after this and now ends the program. A signal that was sent needs another. */
+  if (sig == SIGABRT || info->si_code <= 0 || info->si_code == SI_USER) raise(sig);
+}
+
+static void watch_crashes(void) {
+  /* A stack that is full has no room for this. */
+  static char room[1 << 16];
+  stack_t stack = {.ss_sp = room, .ss_size = sizeof room};
+  sigaltstack(&stack, NULL);
+  struct sigaction a = {.sa_sigaction = say_crash, .sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESETHAND | SA_NODEFER};
+  sigemptyset(&a.sa_mask);
+  static const int kinds[] = {SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGABRT, SIGFPE};
+  for (size_t i = 0; i < sizeof kinds / sizeof *kinds; i++) sigaction(kinds[i], &a, NULL);
+}
+
 int main(int argc, char **argv) {
+  watch_crashes();
   size_t size = 0;
   for (int i = 1; i < argc; i++) size += strlen(argv[i]) + 1;
   uint8_t *args = malloc(size + 1);
