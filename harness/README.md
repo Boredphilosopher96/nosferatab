@@ -52,7 +52,7 @@ node harness/runner/bin/harness.mjs run --browser out/nosferatab --tolerance-cha
   --expectations harness/expected/linux-x64.json --update-expectations
 ```
 
-Removing a check needs a reason in the pull request. [RESULTS.md](RESULTS.md) has totals over time.
+Removing a check needs a reason in the pull request.
 
 ## References
 

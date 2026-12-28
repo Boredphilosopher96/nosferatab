@@ -29,18 +29,8 @@ Engine packages are pure Blood, so `blood test engine/layout` works without the 
 
 ## Find your way
 
-```mermaid
-flowchart LR
-  app["app<br/>command line, lanes"] --> agent["agent<br/>MCP, CDP, driver, capture"]
-  agent --> engine["engine<br/>DOM, style, layout, paint, scripts"]
-  app --> native["native<br/>V8, Skia, text, TLS, sandbox"]
-  harness["harness<br/>comparison with Chromium"] -. checks .-> app
-  classDef own fill:#dc1f3a,stroke:#dc1f3a,color:#0a0a0a
-  class app,agent,engine own
-```
-
-Read [docs/architecture.md](docs/architecture.md) before your first engine change; section 4 lists the packages and which
-may use which.
+[AGENTS.md](AGENTS.md) says who owns which directory. Read [docs/architecture.md](docs/architecture.md) before your first
+engine change; section 4 lists the packages and which may use which.
 
 ## Make a change
 

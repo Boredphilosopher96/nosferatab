@@ -30,15 +30,9 @@ Everything, on a quiet Mac or Linux machine, about 12 minutes after the build:
 
 ## Vite's share, and Playwright's
 
-Between a saved file and what a test sees are three waits; only the second is the browser's:
-
-1. **Vite notices the change.** On macOS its watcher (chokidar with fsevents 2.3.3) has the system batch changes for 100
-   ms; on Linux it takes a few ms. A listener on Vite's web socket measures this, and "Vite's file watcher, without a
-   browser" compares it with the setting in docs/agent-surface.md.
-2. **The page shows it**, from Vite's message on, timed by an observer in the page.
-3. **Playwright looks again** after 20, 50, 100, 100 and 500 ms. What appears after 71 ms is seen after 170, so equally
-   fast browsers can be 100 ms apart in one run and level in the next. Rows with "until Playwright sees it" or "until it
-   shows" include all three waits: don't compare browsers by them.
+Only the middle of three waits is the browser's: Vite's watcher noticing the file (100 ms on macOS, a few on Linux), the
+page showing it, and Playwright polling after 20, 50, 100, 100 and 500 ms. Rows "until Playwright sees it" or "until it
+shows" include all three: don't compare browsers by them.
 
 ## Memory on macOS
 
@@ -47,11 +41,6 @@ development steps with `footprint` after each, and leaves `vmmap -summary` of th
 
 ## Whose time
 
-A regression run has one worker, so at each moment it waits for one thing. `watch.cjs` notes when Playwright's processes
-were idle, `who.c` samples whether a browser thread runs, and the server logs when it had a request. A wait is the
-browser's if it ran, else the network's if a request was open, else nobody's (app timers, animations, Playwright's own
-pauses). The rest is Playwright and Node. The app's scripts count as browser time; `SCRIPTS=FILE` in the suite's
-environment records how long they took.
-
-`node harness/perf/loop/close.mjs BROWSER` times how long a browser takes to exit, which Playwright waits for after each
-worker's last test.
+In a one-worker regression run, a wait is the browser's if a browser thread ran (`who.c`), else the network's if a request
+was open, else nobody's (app timers, Playwright's pauses); the rest is Playwright and Node. `SCRIPTS=FILE` records the app's
+script time. `node harness/perf/loop/close.mjs BROWSER` times a browser's exit, which Playwright waits for per worker.
