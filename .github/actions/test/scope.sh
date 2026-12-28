@@ -42,8 +42,6 @@ case "$need" in *program*) program=program ;; esac
 if [ -n "$why" ]; then
   code=''
   if [ -n "$program" ]; then program=short; fi
-  # The queue measured the costs, too, so that leaves the caches: these files are what they are made of.
-  if [ -n "${TESTED:-}" ] && git diff --quiet "$TESTED" HEAD -- native .github/actions harness/fixtures harness/chromium.json harness/runner/lib; then program=''; fi
 fi
 {
   echo "code: ${code:-not needed}"

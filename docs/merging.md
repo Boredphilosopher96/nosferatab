@@ -57,7 +57,7 @@ For whoever merges, people and agents. The rules for the code itself are in [AGE
   | `linux code`: check, lint, all tests | when a package can change | the same, but not again for files that passed | only when these files have not passed |
   | `linux program`: Playwright, sign-ins, examples, every fixture | when the program or `harness/`, `examples/`, `tools/` can change | the same | the same |
   | A part of the web platform tests | with `linux program` | no | with `linux program` |
-  | Crashes, an agent's session, instruction counts | merge trains (`train-N`) | yes | yes, unless the queue did it |
+  | Crashes, an agent's session, instruction counts | no | no | yes |
   | macOS | label `macos`, or a change to how the libraries are built there | no | by hand |
   | `conformance`: the harness itself | changed fixtures, or all when the runner changed | no | no |
 
