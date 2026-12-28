@@ -2,7 +2,7 @@
 
 ## Install
 
-Needs an Apple silicon Mac with macOS 15 or later.
+On an Apple silicon Mac with macOS 15 or later:
 
 ```sh
 brew install boredphilosopher96/tap/nosferatab
@@ -15,6 +15,23 @@ wrong and how to fix it. Give it your app's address to check that too: `nosferat
 <!-- check -->
 ```sh
 nosferatab --version
+```
+
+### On Linux
+
+x86-64 with glibc 2.31 or later: Ubuntu 20.04, Debian 11, Red Hat 9, Amazon Linux 2023 or newer. Alpine doesn't work.
+
+```sh
+curl -fsSL https://github.com/Boredphilosopher96/nosferatab/releases/latest/download/nosferatab-linux-x64.tar.gz |
+  sudo tar xz -C /usr/local/bin --strip-components=1 --wildcards '*/nosferatab'
+nosferatab doctor
+```
+
+It is one file and needs no libraries. **There is no sandbox on Linux yet**, so open only pages that you trust, such as
+your own app. Small containers often have no fonts and no certificates for HTTPS:
+
+```sh
+apt-get install -y fonts-liberation fonts-noto-color-emoji ca-certificates
 ```
 
 ### Or build it yourself

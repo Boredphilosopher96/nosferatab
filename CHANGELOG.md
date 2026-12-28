@@ -2,6 +2,9 @@
 
 ## 0.1.1
 
+- **Linux:** one file for x86-64 with glibc 2.31 or later (Ubuntu 20.04, Debian 11), for CI and containers. It needs no
+  libraries. [Install it](https://github.com/Boredphilosopher96/nosferatab/blob/main/docs/getting-started.md#on-linux).
+  **There is no sandbox on Linux yet**, so open only pages that you trust, such as your own app.
 - `nosferatab doctor` suggests a command for Claude Code that keeps working after `brew upgrade`. If you added Nosferatab
   with a path that has `Cellar` in it, run `claude mcp remove nosferatab` and `claude mcp add nosferatab -- nosferatab mcp`.
 

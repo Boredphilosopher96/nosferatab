@@ -15,12 +15,13 @@
 
 > [!WARNING]
 > **Nosferatab is young and will change a lot.**
-> It needs a Mac with an M chip and macOS 15 or later. Linux x86-64 works for development and tests only.
+> It needs a Mac with an M chip and macOS 15 or later, or x86-64 Linux with glibc 2.31 or later (Ubuntu 20.04, Debian 11).
+> **On Linux there is no sandbox yet:** open only pages that you trust, such as your own app.
 
 ## Should you use it?
 
 **Yes, if** you run Playwright tests against your own web app, or have a coding agent check its changes in a browser, on
-an Apple silicon Mac. Your tests run unchanged; point `executablePath` at it.
+an Apple silicon Mac or x86-64 Linux, CI included. Nearly all of Playwright works; point `executablePath` at it.
 
 **No, if** you need scraping, WebRTC, Web Audio, WebGPU, decoded video (a `<video>` shows only its poster), Windows, Intel
 Macs, or a stable release.
@@ -30,11 +31,11 @@ What you get over headless Chromium:
 - **A third of the context.** On the same four agent tasks, 1,710 tokens against 5,545 with Playwright's MCP server
   on headless Chrome. [Details](docs/agent-surface.md#what-it-costs-an-agent).
 - **Up to twice as fast.** A CI suite in 3.18 s instead of 6.37; Superset's suite gains only 10%. [Details](#performance).
-- **A fraction of the memory.** An agent's session peaks at 15 to 19 MB against 166 to 235; Grafana's own tests at 906 MB
-  instead of 2,033.
+- **A fraction of the memory.** An agent's session peaks at 15 to 19 MB against 166 to 235; Grafana's own tests at 987 MB
+  instead of 1,850 on Linux.
 - **Reasons, not just pictures.** It names the element that changed, the CSS line that did it, and the React component
   and file that made it.
-- **The same pixels.** 0 of 2,534,400 pixels differ on the example app; 94.5% of the web platform tests Chromium passes
+- **Drawn like Chromium.** 0 of 2,534,400 pixels differ on the example app (Linux); 94.5% of the web platform tests Chromium passes
   pass here. [Details](#how-close-is-it-to-chromium).
 - **Honesty.** When a page uses something unsupported, the answer says so instead of guessing.
 
