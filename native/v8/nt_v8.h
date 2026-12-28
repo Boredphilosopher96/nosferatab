@@ -368,6 +368,8 @@ NT_API nt_v8_val nt_v8_module_evaluate(nt_v8_rt *, uint32_t world, nt_v8_val roo
  * `request` is a value that the next two take over: link the module's graph and finish, or fail. */
 typedef struct { uint32_t world, pad; nt_v8_val request; nt_v8_text referrer; nt_v8_request wanted; } nt_v8_import;
 NT_API int32_t nt_v8_take_import(nt_v8_rt *, uint32_t group, nt_v8_import *out);
+/* Whether the group has reports or calls of import() that nobody took yet. */
+NT_API int32_t nt_v8_has_left(nt_v8_rt *, uint32_t group);
 NT_API void nt_v8_finish_import(nt_v8_rt *, nt_v8_val request, nt_v8_val module); /* (js) */
 NT_API void nt_v8_fail_import(nt_v8_rt *, nt_v8_val request, nt_v8_val error);
 
