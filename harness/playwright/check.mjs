@@ -52,4 +52,8 @@ if (!/chrom/i.test(path.basename(browser))) {
 // The names in a zip archive are plain text.
 const trace = file(second, 'trace').toString('latin1')
 for (const part of ['.trace', '.network', 'resources/', '.jpeg']) assert(trace.includes(part), `the trace has no ${part}`)
+if (!/chrom/i.test(path.basename(browser))) {
+  const affected = spawnSync(process.execPath, [path.join(HERE, '../../tools/affected/check.mjs'), browser], { stdio: 'inherit', timeout: 180_000 })
+  assert.equal(affected.status, 0, 'the reporter for affected tests is wrong')
+}
 console.log(`ok: ${tests.length} tests, with a picture, a video and a trace of the one that failed first`)

@@ -8,6 +8,7 @@
 | [Examples](../examples/README.md) | A small React app and what an agent does to test it: virtual table, canvas chart, comparing versions, video, slow code |
 | [Agent surface](agent-surface.md) | Every tool and what it answers, Playwright, DevTools, recordings, passkeys, cameras, waiting |
 | [Sign-ins, secrets and the sandbox](sign-ins.md) | Testing behind a login without giving the agent a password, profiles, what a hostile page can reach |
+| [Affected tests](affected-tests.md) | Which Playwright tests a change can affect, why that is right, and what it can't see |
 | [Compiled scripts](compiled-scripts.md) | Keep compiled bytecode between runs, for suites that open the same app many times |
 
 ## Understand it
