@@ -55,6 +55,16 @@ for (const part of ['.trace', '.network', 'resources/', '.jpeg']) assert(trace.i
 const clients = spawnSync(process.execPath, [path.join(HERE, 'clients.mjs'), browser], { stdio: 'inherit', timeout: 120_000 })
 assert.equal(clients.status, 0, 'Puppeteer, Lighthouse or Chrome DevTools MCP failed')
 if (!/chrom/i.test(path.basename(browser))) {
+  // The program stands in for Chromium, since not every machine has one. The tests see which is meant.
+  const again = (command, args) => spawnSync(command, args, { cwd: HERE, encoding: 'utf8', timeout: 120_000, env: { ...process.env, BROWSER: browser } })
+  const suite = ['npx', 'playwright', 'test', '-c', 'recheck']
+  assert.equal(again(suite[0], suite.slice(1)).status, 1, 'three tests of recheck are meant to fail')
+  const told = again(browser, ['recheck', '--chromium', browser, '--', ...suite])
+  assert.equal(told.status, 1, told.stderr)
+  const [ours, theirs, flaky] = ['Pass in', 'Fail in', '1 of 3 pass'].map((start) => told.stdout.split('\n\n').find((part) => part.startsWith(start)) ?? '')
+  assert.match(ours, /only here[^›]*$/, told.stdout)
+  assert.match(theirs, /everywhere\n[^›]*$/, told.stdout)
+  assert.match(flaky, /once$/, told.stdout)
   const affected = spawnSync(process.execPath, [path.join(HERE, '../../tools/affected/check.mjs'), browser], { stdio: 'inherit', timeout: 180_000 })
   assert.equal(affected.status, 0, 'the reporter for affected tests is wrong')
   const replay = spawnSync(process.execPath, [path.join(HERE, '../../tools/replay/check.mjs'), browser], { stdio: 'inherit', timeout: 180_000 })

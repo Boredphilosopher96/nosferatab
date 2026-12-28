@@ -43,6 +43,9 @@ int32_t nt_guard_prompt(const uint8_t *text, size_t text_len, uint8_t *out, size
  * descriptor 3 and nothing else that is open here, besides standard error. Returns the other end, or -1. */
 int32_t nt_guard_pair(int32_t *a, int32_t *b);
 int32_t nt_guard_start(const uint8_t *args, size_t args_len, int32_t *pid);
+/* Goes on as another program, with arguments that each end in a zero and every descriptor that is open here.
+ * Comes back only if that fails. */
+void nt_guard_become(const uint8_t *program, size_t program_len, const uint8_t *args, size_t args_len);
 /* Waits for a process of nt_guard_start whose socket is closed. */
 void nt_guard_reap(int32_t pid);
 

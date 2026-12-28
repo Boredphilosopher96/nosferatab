@@ -226,6 +226,8 @@ An unsupported CDP command fails naming itself, never with an empty success.
   that off with `launchOptions: { args: ['--no-early-requests'] }`.
 - **Vite on a Mac:** its watcher waits 100 ms in any browser. `server: { watch: { useFsEvents: false, usePolling: false } }`
   cuts a change from 121 ms to 5; both settings are needed, and each watched file holds a descriptor.
+- **A test fails, here only?** `nosferatab recheck [--chromium PATH] [-- COMMAND]` runs the last run's failures again here and in
+  Chromium, and says for each which is at fault. Exit 0 when all pass here now, else 1.
 - **Suites that start many browsers:** `NODE_COMPILE_CACHE=FOLDER` and `nosferatab compile` keep compiled scripts
   ([Compiled scripts](compiled-scripts.md)).
 

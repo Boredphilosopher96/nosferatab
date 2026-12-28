@@ -540,6 +540,25 @@ int32_t nt_guard_start(const uint8_t *args, size_t args_len, int32_t *pid) {
   return ends[0];
 }
 
+void nt_guard_become(const uint8_t *program, size_t program_len, const uint8_t *args, size_t args_len) {
+  size_t count = 0;
+  for (size_t i = 0; i < args_len; i++) count += args[i] == 0;
+  char **argv = calloc(count + 2, sizeof *argv), *path = text(program, program_len), *copy = text(args, args_len);
+  if (!argv) abort();
+  argv[0] = path;
+  const char *at = copy;
+  for (size_t i = 0; i < count; i++) {
+    argv[i + 1] = (char *)at;
+    at += strlen(at) + 1;
+  }
+  /* Which names this program, or it would become itself without end. */
+  unsetenv("NOSFERATAB_CHROMIUM");
+  execv(path, argv);
+  free(argv);
+  free(path);
+  free(copy);
+}
+
 void nt_guard_reap(int32_t pid) {
   if (pid <= 0) return;
   while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
