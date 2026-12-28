@@ -11,12 +11,9 @@ Traps in Blood 0.0.23 that cost us time. Add yours, with how you checked it.
 - **A trap ends the process** in an executable, also inside a C callback. `defer` does not run.
 - **In a static library a failed check ends the exported call, not the process** (`tools/build.sh`). The
   call returns zero. What it had open stays behind: `defer` does not run.
-- **An exported function costs 25 thread-local lookups to enter and leave on macOS,** where each one is a
-  call: 40 ns on an M1 Max, for every property that a script reads. `program/entry_mac.c` does the same steps with
-  one lookup. It knows Blood 0.0.23 from the inside, so every other version and every other system gets Blood's
-  own entry (`tools/build.sh` chooses). When you change the version of Blood, compare the two again, and run
-  `tools/crash-test.mjs --in-call`. Blood could make this file unnecessary by keeping what
-  `__blood_export_enter` saves in one thread-local struct.
+- **An exported function costs 25 thread-local lookups on macOS** (40 ns per property a script reads).
+  `program/entry_mac.c` does it with one, for Blood 0.0.23 only (`tools/build.sh` chooses). When Blood's version
+  changes, compare the two again and run `tools/crash-test.mjs --in-call`.
 - **`--emit staticlib` refuses packages that name libraries to link.** `tools/build.sh` builds a copy
   without the names and links them itself.
 - **An exported function has no `needs`,** so it provides its services itself.
@@ -25,9 +22,8 @@ Traps in Blood 0.0.23 that cost us time. Add yours, with how you checked it.
 
 ## `std.hot` boxes
 
-- **Cache the box key.** `std.hot.with_box_mut` derives its key on each call. In a loop of 10 million
-  C-to-Blood callbacks on x86-64, that cost 83 ns a call. With `const KEY: std.hot.BoxKey<T> =
-  std.hot.box_key<T>()`, `try_box_ticket`, `box_open` and `box_restore` it cost 20 ns.
+- **Cache the box key.** `std.hot.with_box_mut` derives it on each call (83 ns). `const KEY: std.hot.BoxKey<T> =
+  std.hot.box_key<T>()` with `try_box_ticket`, `box_open` and `box_restore` costs 20 ns.
 - **Claiming a box moves its value out and back**, so box a small struct with a `Box` inside, not a
   large struct.
 - **A claimed box is busy.** A nested callback that claims the same handle gets `.Busy`. That is why
@@ -60,9 +56,8 @@ Traps in Blood 0.0.23 that cost us time. Add yours, with how you checked it.
   `v.retain(...)`, or a loop with `out.push(move e)`.
 - A `for` loop only lends its items, also those of a list that nobody else has. `Vec.drain_with { move x => … }`
   gives them away, from first to last.
-- **`let l = p.list[i].part` copies when `part` is owned,** also through a method that returns a view. A
-  copy of a style sheet for each `insertRule` made 2,000 of them take 27 ms instead of 5. Read through
-  small methods that return one field in place.
+- **`let l = p.list[i].part` copies when `part` is owned,** also through a method that returns a view.
+  Read through small methods that return one field in place.
 - **`Vec<u8>` takes slices through `push_bytes`,** `str` through `push`. `extend` wants to own its
   argument.
 - **Closures that capture can't be stored,** only passed to a call. Use a private function.
@@ -112,27 +107,21 @@ Traps in Blood 0.0.23 that cost us time. Add yours, with how you checked it.
   `--release`.
 - **`blood test` skips most tests that passed before on the same code,** but only in the same directory:
   another checkout of the same commit runs them all again. `BLOOD_NO_VERDICT_CACHE=1` runs every test.
-- **Nothing is inlined from one source file into another, not even with `@inline`,** unless you build with
-  `--lto thin`. `Atom.is_none` had 882 real calls. Full LTO is no better and takes three times as long.
+- **Nothing is inlined across source files, not even with `@inline`,** without `--lto thin`. Full LTO is no
+  better and takes three times as long.
 - **`std.sys.Fs.write` waits until the disk has the data,** 4 to 5 ms a file on macOS, twice. Use
   `write_atomic`, which doesn't, unless a file must survive a power cut.
-- **`std` compresses fast enough for screenshots.** `std.compress.deflate` at level 1 on unfiltered
-  pixels took 1.0 ms for a 1280x720 page of text on x86-64 and gave a smaller file than Chromium's.
+- **`std.compress.deflate` at level 1 is fast enough for screenshots** (1.0 ms for 1280x720 of text).
 
 ## Memory of the compiler
 
-A test of the whole browser once took 13 to 15 GB to build, more than CI's machines have. Two things decide it:
+A test of the whole browser once took 13 to 15 GB to build, more than CI has.
 
-- **For each function, the compiler keeps tables of every type that its arguments can reach.** 400 made-up functions
-  with 2,500 types in reach took 2.6 GB, with 600 types 0.9. Most of our functions take a `Page`, which reaches
-  over a thousand. So a type that is a world of its own goes behind a number in `std.hot`, as pages themselves do:
-  `nt.layout.Kept` is a handle of 270 types and saved a fifth. Whoever makes one closes it, see `Page.end`.
-- **Exports are roots, also those of other packages' tests.** Each test holds every `@c_fn` and `@export` of its
-  package and of all packages below, with everything they call, and a `provide` of other services in there compiles
-  all of it once more. V8's five callbacks for its own tests were in every test of the program. So whatever exports
-  is in a package that nothing depends on: `program` (the shipped entry points, and the few tests that need the
-  real layers), `tests` (the browser with stand-ins) and `native/v8_tests`.
+- **The compiler keeps, per function, tables of every type its arguments can reach.** Most functions take a `Page`,
+  which reaches over a thousand. So a type that is a world of its own goes behind a `std.hot` handle, as
+  `nt.layout.Kept` does (saved a fifth). Whoever makes one closes it, see `Page.end`.
+- **Exports are roots in every test of the package and all packages above.** So whatever exports sits in a package
+  nothing depends on: `program`, `tests` and `native/v8_tests`.
 
-Not worth trying again: the number of threads and `MALLOC_ARENA_MAX`.
-To measure, use a cache of its own (`BLOOD_CACHE_DIR=DIR`, after `blood pkg fetch`) and watch the process's memory.
-The highest point is short, right after all functions are checked.
+Not worth trying again: the number of threads and `MALLOC_ARENA_MAX`. To measure, use `BLOOD_CACHE_DIR=DIR` (after
+`blood pkg fetch`) and watch the peak right after all functions are checked.
