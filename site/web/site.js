@@ -1,4 +1,4 @@
-// Puts the blood-ui scenes of ../src into the page. Without it the page still reads and works: every panel shows.
+// Puts the blood-ui scenes of ../src into the page. Without it the page still reads.
 import { EV, ROLE, A11Y_ACT, A11Y_FLAG } from './host/abi.js'
 import { renderer } from './host/render.js'
 import { openWindow } from './host/window.js'
@@ -7,8 +7,8 @@ import { pictures } from './pictures.js'
 // These scenes are small, so blood-ui draws them on a 2D canvas, and no visitor pays for five GPU devices.
 Object.defineProperty(navigator, 'gpu', { value: undefined, configurable: true })
 
-const SCENE = { mirror: 0, setup: 1 }
-const FIELD = { scene: 0, tab: 4, split: 5, copies: 6, copied: 7 }
+const SCENE = { mirror: 0, code: 1 }
+const FIELD = { scene: 0, split: 5, copies: 6, copied: 7 }
 const still = matchMedia('(prefers-reduced-motion: reduce)').matches
 const $ = (selector, from = document) => from.querySelector(selector)
 
@@ -90,42 +90,6 @@ async function scene(module, box, changed = () => {}) {
   return { set(field, value) { ui.set(field, value); later() }, ui }
 }
 
-// Shows the panel that belongs to the chosen tab.
-const panels = (box) => {
-  const list = [...document.getElementById(box.dataset.panels).children]
-  let last = -1
-  return (ui) => {
-    const tab = ui.get(FIELD.tab)
-    if (tab === last) return
-    last = tab
-    list.forEach((p, i) => { p.hidden = i !== tab })
-  }
-}
-
-// Draws the way from the broken button to the line of CSS that the answer names.
-function trail(answer) {
-  const svg = answer.appendChild(document.createElementNS('http://www.w3.org/2000/svg', 'svg'))
-  svg.classList.add('trail')
-  svg.ariaHidden = 'true'
-  const path = svg.appendChild(document.createElementNS('http://www.w3.org/2000/svg', 'path'))
-  const draw = (moving) => {
-    const o = answer.getBoundingClientRect()
-    const from = $('.found', answer).getBoundingClientRect(), mark = $('mark', answer), to = mark.getBoundingClientRect()
-    const right = from.right - o.left, x = right + Math.min(20, o.width - right - 8), y = to.top + to.height / 2 - o.top
-    // The rest of the line stands behind the name of the file.
-    const rest = document.createRange()
-    rest.setStart(mark.nextSibling, 0)
-    rest.setEnd(mark.nextSibling, Math.max(1, mark.nextSibling.data.split('\n')[0].length))
-    const end = rest.getBoundingClientRect().right + 12 - o.left
-    path.setAttribute('d', `M${right + 8} ${from.top + from.height / 2 - o.top}H${x}V${y}H${end}`)
-    if (!moving || still) return
-    const long = path.getTotalLength()
-    path.animate([{ strokeDasharray: `0 ${long}` }, { strokeDasharray: `${long} ${long}` }], { duration: 900, easing: 'cubic-bezier(.6,0,.2,1)' })
-  }
-  new ResizeObserver(() => draw(false)).observe(answer)
-  new IntersectionObserver(([e], me) => { if (e.isIntersecting) { me.disconnect(); draw(true) } }, { threshold: 0.6 }).observe($('pre', answer))
-}
-
 async function start() {
   const [module] = await Promise.all([
     WebAssembly.compileStreaming(fetch('site.wasm')),
@@ -135,8 +99,6 @@ async function start() {
   const box = (name) => $(`[data-scene=${name}]`)
 
   await pictures(module, still)
-
-  trail($('#trail'))
 
   const mirror = box('mirror'), figure = $('#mirror')
   Object.assign(mirror, { role: 'slider', tabIndex: 0, ariaLabel: 'How much of the page Chromium drew', ariaValueMin: '0', ariaValueMax: '100' })
@@ -160,13 +122,11 @@ async function start() {
   figure.addEventListener('pointerdown', (e) => { if (!e.button) { figure.setPointerCapture(e.pointerId); pull(e) } })
   figure.addEventListener('pointermove', (e) => { if (figure.hasPointerCapture(e.pointerId)) pull(e) })
 
-  const show = panels(box('setup'))
   let copies = 0
-  await scene(module, box('setup'), (ui) => {
-    show(ui)
+  await scene(module, box('code'), (ui) => {
     if (ui.get(FIELD.copies) === copies) return
     copies = ui.get(FIELD.copies)
-    navigator.clipboard?.writeText($('#setup > :not([hidden]) pre code').textContent)
+    navigator.clipboard?.writeText($('.coffin code').textContent)
   })
 }
 start().catch((error) => {
