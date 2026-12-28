@@ -1,5 +1,8 @@
 #define _GNU_SOURCE
 #include "nt_net_internal.h"
+#ifndef __APPLE__
+#include "nt_curl_find.h"
+#endif
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -511,18 +514,45 @@ static int is_loopback(const char *url) {
   return len >= 9 && !strncasecmp(at + len - 9, name, 9) && (len == 9 || at[len - 10] == '.');
 }
 
+#ifndef __APPLE__
+/* Where the distributions keep the certificates that the machine trusts. */
+static const char *trusted_file;
+static void find_trusted(void) {
+  static const char *const files[] = {
+    "/etc/ssl/certs/ca-certificates.crt",                /* Debian, Ubuntu, Arch, Alpine */
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", /* Fedora, Red Hat, Amazon */
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/ca-bundle.pem", /* SUSE */
+    "/etc/ssl/cert.pem",
+  };
+  /* As OpenSSL does, which the programs of a distribution use. */
+  const char *named = getenv("SSL_CERT_FILE");
+  if (named && *named) {
+    trusted_file = named;
+    return;
+  }
+  for (size_t i = 0; i < sizeof files / sizeof *files; i++)
+    if (!access(files[i], R_OK)) {
+      trusted_file = files[i];
+      return;
+    }
+}
+#endif
+
 static void load_curl(void) {
 #ifdef __APPLE__
   void *lib = dlopen("/usr/lib/libcurl.4.dylib", RTLD_NOW | RTLD_LOCAL);
-#else
-  void *lib = dlopen("libcurl.so.4", RTLD_NOW | RTLD_LOCAL);
-#endif
   if (!lib) {
     curl_missing = "libcurl is not installed";
     return;
   }
+#define NT_CURL_FIND(name) dlsym(lib, name)
+#else
+  find_trusted();
+#define NT_CURL_FIND(name) nt_unpack_curl(name)
+#endif
 #define NT_CURL_LOAD(type, name, args) \
-  if (!(*(void **)&curl.name = dlsym(lib, "curl_" #name))) curl_missing = "libcurl is too old";
+  if (!(*(void **)&curl.name = NT_CURL_FIND("curl_" #name))) curl_missing = "libcurl is too old";
   NT_CURL_FUNCTIONS(NT_CURL_LOAD)
   if (!curl_missing && curl.global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) curl_missing = "libcurl does not start";
 }
@@ -586,6 +616,9 @@ static void begin_curl(job *j) {
   SET(CURLOPT_SSL_VERIFYPEER, trusting ? 0L : 1L);
   SET(CURLOPT_SSL_VERIFYHOST, trusting ? 0L : 2L);
   if (net->ca_file) SET(CURLOPT_CAINFO, net->ca_file);
+#ifndef __APPLE__
+  else if (trusted_file) SET(CURLOPT_CAINFO, trusted_file);
+#endif
   if (*j->proxy) {
     SET(CURLOPT_PROXY, j->proxy);
     /* The engine has decided already, and the environment has no say. */

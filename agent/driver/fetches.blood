@@ -1,0 +1,104 @@
+/// What a driver loads or clears beside a page: files for `Network.loadNetworkResource`, and what an origin stored.
+namespace nt.driver
+
+/// How long a server may take.
+priv const FETCH_MS: u32 = 30_000
+
+/// A load under an owner number of its own, so that the page and its list of requests don't hear of it.
+priv struct Fetching { page: u32, owner: u32, done: Option<(nt.proto.Answer, Vec<u8>)> }
+
+/// Starts it. The owner number is the question for [[Browser.fetched]].
+fn Browser.fetch(mut b: Browser, i: u64, url: str, cookies: bool, fresh: bool) -> Step needs { std.sys.Fs, nt.net.Fetcher } fails { nt.proto.Failure } {
+    let .Some(at) = nt.net.Url.parse(url, .None) else { fail failure("bad_argument", "The url must be valid", "") }
+    if !at.is_http() { fail failure("bad_argument", "Unsupported URL scheme", "") }
+    let (from, page_owner) = b.tabs[i].host.page.with({ mut p => (p.asker(), p.net_owner) }) ?? { fail failure("internal", "the page is busy or closed", "") }
+    let owner = b.new_owner()
+    let ask = nt.net.Ask.get(at, .Other, owner, from)
+    ask.credentials = if cookies { .Include } else { .SameOrigin }
+    if fresh { ask.cache = .Reload }
+    let slot = Option.Some(move ask)
+    let _ = b.net.with() { mut s =>
+        s.inherit(owner, page_owner)
+        // What a driver holds up or keeps out are the page's own requests.
+        if s.settings_of(owner) is .Some(x) { s.set(nt.net.Settings { patterns: [], blocked: [], asks_login: false, ..x.to_owned() }) }
+        if std.mem.take(mut slot) is .Some(ask) { let _ = s.start(ask) }
+    }
+    b.fetches.push(Fetching { page: b.tabs[i].id, owner, done: .None })
+    .Asked { question: owner.to_u64(), within_ms: FETCH_MS }
+}
+
+/// Takes what came for the loads beside a page. True when one is over.
+fn Browser.hear_fetches(mut b: Browser, page: u32) -> bool needs { std.sys.Fs, std.sys.Clock, nt.net.Fetcher } {
+    let any = false
+    for k in 0..b.fetches.len() {
+        if b.fetches[k].page != page || b.fetches[k].done.is_some() { continue }
+        let owner = b.fetches[k].owner
+        let news = b.net.with() { mut s =>
+            let _ = s.step(0)
+            s.take_news(owner)
+        } ?? []
+        for n in move news {
+            match move n {
+                .Loaded { head, body, .. } => {
+                    let headers = [nt.proto.NetHeader { name: h.name.clone(), value: h.value.clone() } for h in head.headers]
+                    b.fetches[k].done = .Some((.Fetched { status: head.status.to_u32(), headers, error: "" }, move body))
+                }
+                .Failed { reason, .. } => { b.fetches[k].done = .Some((.Fetched { status: 0, headers: [], error: move reason }, [])) }
+                _ => {}
+            }
+        }
+        any = any || b.fetches[k].done.is_some()
+    }
+    any
+}
+
+/// The answer to a [[nt.proto.Command.Fetch]], or the question to wait for.
+fn Browser.fetched(mut b: Browser, question: u64, mut blob: Vec<u8>) -> Step fails { nt.proto.Failure } {
+    let .Some(k) = b.fetches.find_index({ f => f.owner.to_u64() == question }) else { fail failure("internal", "the load was forgotten", "") }
+    let .Some((answer, body)) = std.mem.take(mut b.fetches[k].done) else { return .Asked { question, within_ms: FETCH_MS } }
+    b.end_fetch(question)
+    blob = move body
+    .Done { answer }
+}
+
+fn Browser.end_fetch(mut b: Browser, question: u64) { b.end_fetches({ f => f.owner.to_u64() == question }) }
+
+/// Gives up those that `which` names.
+fn Browser.end_fetches(mut b: Browser, which: view Fetching -> bool) {
+    for f in b.fetches {
+        if !which(f) { continue }
+        let owner = f.owner
+        let _ = b.net.with() { mut s =>
+            s.cancel_all(owner)
+            s.close_owner(owner)
+        }
+    }
+    b.fetches.retain({ f => !which(f) })
+}
+
+/// Deletes what an origin stored in the browser context of a page. Its pages keep working and find nothing.
+fn Browser.clear_storage(mut b: Browser, i: u64, named: str, kinds: [str]) fails { nt.proto.Failure } {
+    let .Some(url) = nt.net.Url.parse(named, .None) else { fail failure("bad_argument", "$named is not a valid URL", "") }
+    let origin = url.origin()
+    let what = nt.store.Kinds { items: has_kind(kinds, "local_storage"), databases: has_kind(kinds, "indexeddb"), caches: has_kind(kinds, "cache_storage"), files: has_kind(kinds, "file_systems") }
+    let (store, owner) = b.tabs[i].host.page.with({ mut p => (p.store, p.net_owner) }) ?? (nt.store.StoreRef.none(), 0u32)
+    let _ = store.with({ mut s => s.remove_kinds(origin, what) })
+    if has_kind(kinds, "cookies") {
+        // Those for the hosts above it stay, as in Chromium.
+        let host = url.host
+        let _ = b.net.with({ mut s => s.with_context(s.context_of(owner), { mut c => c.cookies.retain({ x => !(x.host_only && x.domain == host) }) }) })
+    }
+    if has_kind(kinds, "service_workers") {
+        let context = b.net.with({ mut s => s.context_of(owner) }) ?? 0
+        for x in b.fleets { if x.0 == context { x.1.forget(origin) } }
+    }
+}
+
+fn Browser.storage_use(b: Browser, i: u64, named: str) -> nt.proto.Answer fails { nt.proto.Failure } {
+    let .Some(url) = nt.net.Url.parse(named, .None) else { fail failure("bad_argument", "$named is not a valid URL", "") }
+    let store = b.tabs[i].host.page.with({ mut p => p.store }) ?? nt.store.StoreRef.none()
+    let (files, caches, databases) = store.with({ mut s => s.usage(url.origin()) }) ?? (0u64, 0u64, 0u64)
+    .StorageUse { files, caches, databases, quota: nt.store.ORIGIN_QUOTA + files + caches + databases }
+}
+
+priv fn has_kind(kinds: [str], kind: str) -> bool { kinds.any({ k => k == kind || k == "all" }) }

@@ -4,7 +4,7 @@ The harness can test any browser that offers this command. For a browser that do
 (see [Templates](#templates)).
 
 ```
-BROWSER capture URL --viewport WIDTHxHEIGHT --dpr N --out DIR
+BROWSER capture URL --viewport WIDTHxHEIGHT --dpr N --wait load --out DIR
 ```
 
 `WIDTH` and `HEIGHT` are CSS pixels. `DIR` exists before the command starts. The browser writes these files into it:

@@ -1,0 +1,123 @@
+/// What `DOMDebugger.getEventListeners` lists. After Blink's core/inspector/inspector_dom_debugger_agent.cc.
+namespace nt.script
+
+/// One listener. `handler` and `original` are the JSON of a `Runtime.RemoteObject`, or empty.
+pub struct HeldListener {
+    pub node: Option<nt.base.NodeRef>
+    pub name: str
+    pub capture: bool
+    pub passive: bool
+    pub once: bool
+    pub script: u32
+    pub line: i32
+    pub column: i32
+    pub handler: str
+    pub original: str
+}
+
+/// A place in a walk through a tree. `left` is how many more levels it goes down from here.
+@derive(Copy)
+priv struct Found { node: nt.base.NodeRef, left: u32, is_frame: bool }
+
+/// The listeners of the object that a session knows as `object`, and of what is in it as many levels down as
+/// `depth` says. `pierce` goes into frames and shadow trees, and also tells of other worlds. `None` when the
+/// session has no such object.
+pub fn listeners_of(session: u32, object: view str, depth: u32, pierce: bool) -> Option<Vec<HeldListener>> needs { Js } {
+    let (home, group) = Js.inspected_home(session, object)?
+    let target = home.what.target()
+    let all: Vec<(Host, Target)> = []
+    match target {
+        .None => {}
+        .Node { node } => collect(home.host, node, std.num.max(depth, 1), pierce, mut all)
+        _ => all.push((home.host, target))
+    }
+    let first: Vec<HeldListener> = []
+    let last: Vec<HeldListener> = []
+    for (h, t) in all {
+        for l in by_name(h.realm({ mut r => [l for l in r.events.listeners(t)] }) ?? []) {
+            if !(pierce && t is .Node { .. }) && l.world != home.world { continue }
+            if held_listener(h, t, l, home.world, session, group) is .Some(x) { if l.capture { first.push(x) } else { last.push(x) } }
+        }
+    }
+    if home.what.handle != 0 { Js.drop_value(Value { raw: home.what.handle }) }
+    first.append_move(move last)
+    .Some(first)
+}
+
+/// Adds the nodes from `top` down that are at most `depth` levels, a parent before what is in it.
+priv fn collect(h: Host, top: nt.base.NodeRef, depth: u32, pierce: bool, mut out: Vec<(Host, Target)>) {
+    let walked = h.page.with() { mut p =>
+        let found: Vec<Found> = []
+        let .Some(start) = p.doc.resolve(top) else { return found }
+        let next: Vec<(nt.base.NodeId, u32)> = [(start, depth)]
+        while (try next.pop()).ok() is .Some((n, levels)) {
+            let left = levels - 1
+            let is_frame = pierce && p.doc.kind(n) == .Element && (p.doc.node(n).name == nt.base.names.IFRAME || p.doc.node(n).name == nt.base.names.FRAME)
+            found.push(Found { node: p.doc.handle(n), left, is_frame })
+            if left == 0 { continue }
+            // The last one is taken first.
+            let child = p.doc.node(n).last
+            while !child.is_none() {
+                next.push((child, left))
+                child = p.doc.node(child).prev
+            }
+            if pierce && !p.doc.shadow(n).is_none() { next.push((p.doc.shadow(n), left)) }
+        }
+        found
+    }
+    for f in walked ?? [] {
+        out.push((h, .Node { node: f.node }))
+        if !f.is_frame || f.left == 0 { continue }
+        let key = frame_shown_by(h, f.node)
+        for x in subframe_hosts(h) {
+            if frame_key(x) != key { continue }
+            if x.page.with({ mut p => p.doc.handle(nt.dom.ROOT) }) is .Some(root) { collect(x, root, f.left, pierce, mut out) }
+        }
+    }
+}
+
+/// Listeners for the same event together, in the order in which the first of each came.
+priv fn by_name(all: Vec<Listener>) -> Vec<Listener> {
+    let names: Vec<nt.base.Atom> = []
+    for l in all { if !names.contains(l.name) { names.push(l.name) } }
+    let out: Vec<Listener> = []
+    for n in names { for l in all { if l.name == n { out.push(l) } } }
+    out
+}
+
+/// `None` for a listener that would call nothing.
+priv fn held_listener(h: Host, t: Target, l: Listener, world: World, session: u32, group: view str) -> Option<HeldListener> needs { Js } {
+    let callback = l.callback
+    if l.kind == .Attribute {
+        let this = wrap_target(h, l.world, t)
+        callback = compile_attribute(h, Hit { listener: l, target: t, is_hidden: false }, this) ?? Value { raw: 0 }
+        Js.drop_value(this)
+    }
+    if l.kind == .Idle || callback.raw == 0 || !Js.is_alive(callback) { return .None }
+    let called = Js.keep(callback)
+    if l.kind == .Object {
+        let text = std.bytes.Bytes.new()
+        let got = (try Js.get(l.world, callback, "handleEvent", mut text)).ok()
+        Js.drop_value(called)
+        let .Some(member) = got else { return .None }
+        if member.kind != ArgKind.Function.code() {
+            if member.handle != 0 { Js.drop_value(Value { raw: member.handle }) }
+            return .None
+        }
+        called = Value { raw: member.handle }
+    }
+    let (behind, script, line, column) = Js.inspected_place(called)
+    Js.drop_value(called)
+    if behind.raw == 0 { return .None }
+    let out = HeldListener {
+        node: if t is .Node { node } { .Some(node) } else { .None }
+        name: h.page.with({ mut p => p.names.text(l.name).to_owned() }) ?? ""
+        capture: l.capture, passive: l.passive, once: l.once, script, line, column, handler: shown_value(world, session, behind, group), original: shown_value(world, session, callback, group)
+    }
+    Js.drop_value(behind)
+    .Some(out)
+}
+
+priv fn shown_value(world: World, session: u32, v: Value, group: view str) -> str needs { Js } {
+    if group.is_empty() { "" } else { Js.inspected_object(world, session, v, group) ?? "" }
+}

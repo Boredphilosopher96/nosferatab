@@ -5,7 +5,24 @@ namespace nt.cdp
 priv struct Stream { id: str, link: u32, bytes: std.bytes.Bytes, at: u64 }
 
 /// A connection that records a page.
-priv struct Tracer { link: u32, session: str, page: u32, as_stream: bool }
+priv struct Tracer {
+    link: u32
+    session: str
+    page: u32
+    as_stream: bool
+    /// It wants pictures, too.
+    films: bool
+    /// The events of its requests so far, each after ",\n".
+    rows: std.bytes.Bytes
+    /// How long the bodies are that still arrive, by request.
+    bodies: Map<str, u64>
+    /// The document that the page set out for, and those that arrived.
+    next: Option<(u32, f64)>
+    documents: Vec<nt.proto.TraceDocument>
+}
+
+/// No page fills the memory with its requests. What comes after that is left out.
+priv const MAX_ROWS: u64 = 32 << 20
 
 /// Chromium sends the events in pieces of about this size.
 priv const TRACE_PIECE: u64 = 1 << 20
@@ -20,8 +37,11 @@ fn Server.tracing_call(mut s: Server, link: u32, i: u64, r: Request, p: std.json
             if page == 0 { for t in s.tabs { if !t.is_service { page = t.page } } }
             if page == 0 { fail refuse_with("There is no page to trace") }
             if s.tracers.any({ t => t.page == page }) { fail refuse_with("Tracing has already been started (possibly in another tab).") }
-            s.tracers.push(Tracer { link, session: r.session.clone(), page, as_stream })
+            s.tracers.push(Tracer { link, session: r.session.clone(), page, as_stream, films: wants_pictures(p)?, rows: std.bytes.Bytes.new(), bodies: Map.new(), next: .None, documents: [] })
+            s.update_observing()
             s.ask(r, link, page, .StartTrace, .Empty)
+            // DevTools shows them at this size. Whoever watches already goes on, and the timeline takes the same pictures.
+            if s.tracers[s.tracers.len() - 1].films && !s.sessions.any({ x => x.page == page && x.casts }) { s.command(page, .StartCast { format: .Jpeg, quality: 80, max_width: 500, max_height: 500, every: 1, fps: 20 }) }
             .Later
         }
         "Tracing.end" => {
@@ -30,10 +50,10 @@ fn Server.tracing_call(mut s: Server, link: u32, i: u64, r: Request, p: std.json
             let .Some(k) = at else { fail refuse_with("Tracing is not started") }
             let page = s.tracers[k].page
             let frame = match s.tab_at(page) { .Some(t) => s.tabs[t].id.clone(), .None => "" }
-            s.ask(r, link, page, .StopTrace { frame }, .Trace)
+            s.ask(r, link, page, .StopTrace { frame, documents: s.tracers[k].documents.clone() }, .Trace)
             ok()
         }
-        "Tracing.getCategories" => .Now { result: "{\"categories\":[\"blink.user_timing\",\"devtools.timeline\",\"disabled-by-default-devtools.timeline\",\"disabled-by-default-v8.cpu_profiler\",\"loading\"]}" }
+        "Tracing.getCategories" => .Now { result: "{\"categories\":[\"blink.user_timing\",\"devtools.timeline\",\"disabled-by-default-devtools.screenshot\",\"disabled-by-default-devtools.timeline\",\"disabled-by-default-v8.cpu_profiler\",\"loading\"]}" }
         "IO.read" => {
             let id = text_param(p, "handle")?
             let size = std.num.min(count_or(p, "size", TRACE_PIECE.to_u32())?.to_u64(), TRACE_PIECE)
@@ -61,8 +81,13 @@ priv fn base64_of(bytes: [u8], from: u64, to: u64) -> str { std.enc.base64_str(b
 
 /// The driver is gone, and so is its interest.
 fn Server.forget_traces(mut s: Server, link: u32) {
-    for t in s.tracers.clone() { if t.link == link { s.command(t.page, .StopTrace { frame: "" }) } }
+    let old = [(t.page, t.films) for t in s.tracers if t.link == link]
     s.tracers.retain({ t => t.link != link })
+    for (page, films) in old {
+        s.command(page, .StopTrace { frame: "" })
+        if films && !s.is_filmed(page) { s.command(page, .StopCast) }
+    }
+    s.update_observing()
     s.streams.retain({ x => x.link != link })
 }
 
@@ -73,6 +98,12 @@ fn Server.traced(mut s: Server, w: Waiting, events: [u8]) {
     let .Some(k) = at else { return }
     let got: Result<Tracer, std.NotFound> = try s.tracers.remove(k)
     let .Ok(t) = move got else { return }
+    if t.films && !s.is_filmed(t.page) { s.command(t.page, .StopCast) }
+    s.update_observing()
+    let all = std.bytes.Bytes.new()
+    all.push_bytes(events)
+    if !events.is_empty() { all.push_bytes(t.rows) }
+    let events = all
     let done = "{\"dataLossOccurred\":false}"
     if t.as_stream {
         s.last_stream += 1
@@ -87,11 +118,11 @@ fn Server.traced(mut s: Server, w: Waiting, events: [u8]) {
         let from: u64 = 0
         while from < events.len() {
             let to = std.num.min(from + TRACE_PIECE, events.len())
-            while to < events.len() && events[to] != '\n' { to += 1 }
+            while to < events.len() && events.byte(to) != '\n' { to += 1 }
             let out = std.bytes.Bytes.new()
             out.push_str("{\"method\":\"Tracing.dataCollected\",\"params\":{\"value\":[")
             // Without the comma at the end of the line.
-            out.push_bytes(events[from..if to < events.len() { to - 1 } else { to }])
+            out.push_bytes(events.view_of()[from..if to < events.len() { to - 1 } else { to }])
             out.push_str("]}")
             end_message(mut out, t.session)
             s.send(w.link, move out)
@@ -101,4 +132,78 @@ fn Server.traced(mut s: Server, w: Waiting, events: [u8]) {
     let out = std.bytes.Bytes.new()
     write_event(mut out, t.session, "Tracing.tracingComplete", done)
     s.send(w.link, move out)
+}
+
+/// A document is on its way, or has arrived.
+fn Server.trace_document(mut s: Server, t: u64, document: u32, at: f64, is_here: bool) {
+    let (page, loader) = (s.tabs[t].page, loader_of(s.tabs[t], document))
+    for x in mut s.tracers {
+        if x.page != page { continue }
+        if !is_here { x.next = .Some((document, at)) } else {
+            let from = if x.next is .Some(n) && n.0 == document { n.1 } else { at }
+            x.documents.push(nt.proto.TraceDocument { loader: loader.clone(), at: from })
+        }
+    }
+}
+
+priv fn Tracer.row(mut t: Tracer, name: view str, at: f64, data: view str) {
+    if t.rows.len() + data.len() > MAX_ROWS { return }
+    t.rows.push_str(",\n{\"name\":\"$name\",\"cat\":\"devtools.timeline\",\"ph\":\"I\",\"pid\":2,\"tid\":2,\"ts\":${(at * 1_000_000.0).to_u64()},\"s\":\"t\",\"args\":{\"data\":{$data}}}")
+}
+
+/// What the timeline says of a request. Which fields DevTools reads is in NetworkRequestsHandler of its models/trace.
+fn Server.trace_request(mut s: Server, page: u32, id: str, frame: str, news: nt.proto.NetNews, at: f64) {
+    let k = s.tracers.find_index({ t => t.page == page }) ?? return
+    match news {
+        .Sent { url, method, kind, blocks, .. } => {
+            if url.starts_with("data:") { return }
+            if kind == "Document" { s.tracers[k].row("ResourceWillSendRequest", at, "\"requestId\":\"$id\"") }
+            let priority = match kind { "Document" | "Stylesheet" => "VeryHigh", "Image" | "Media" => "Low", _ => "High" }
+            s.tracers[k].row("ResourceSendRequest", at, "\"requestId\":\"$id\",\"frame\":\"$frame\",\"url\":${quoted(url)},\"requestMethod\":${quoted(method)},\"resourceType\":\"$kind\",\"priority\":\"$priority\",\"fetchPriorityHint\":\"auto\",\"renderBlocking\":\"${if blocks { "blocking" } else { "non_blocking" }}\"")
+            if s.tracers[k].bodies.len() < 10_000 { let _ = s.tracers[k].bodies.insert(id.clone(), 0) }
+        }
+        .Responded { head, .. } => {
+            if !s.tracers[k].bodies.contains(id) { return }
+            let headers = "["
+            for h in head.headers {
+                if headers.len() > 1 { headers.push(",") }
+                headers.push("{\"name\":${quoted(h.name)},\"value\":${quoted(h.value)}}")
+            }
+            let timing = if head.http > 0 && head.timing.first_byte >= 0.0 { ",\"timing\":${timing_json(head.timing, at)}" } else { "" }
+            s.tracers[k].row("ResourceReceiveResponse", at, "\"requestId\":\"$id\",\"frame\":\"$frame\",\"statusCode\":${head.status},\"mimeType\":${quoted(head.mime)},\"encodedDataLength\":${head.size},\"fromCache\":${head.cached},\"fromServiceWorker\":${head.by_worker},\"protocol\":\"${protocol_of(head)}\",\"headers\":$headers]$timing")
+        }
+        .Received { bytes } => { if s.tracers[k].bodies.contains(id) { let _ = s.tracers[k].bodies.insert(id.clone(), (s.tracers[k].bodies.get(id) ?? 0) + bytes) } }
+        .Finished { received } => s.tracers[k].end_request(id, at, received, false)
+        .Failed { .. } => s.tracers[k].end_request(id, at, 0, true)
+        _ => {}
+    }
+}
+
+priv fn Tracer.end_request(mut t: Tracer, id: str, at: f64, received: u64, failed: bool) {
+    let size = t.bodies.get(id) ?? return
+    let _ = t.bodies.remove(id)
+    t.row("ResourceFinish", at, "\"requestId\":\"$id\",\"didFail\":$failed,\"encodedDataLength\":$received,\"decodedBodyLength\":$size,\"finishTime\":$at")
+}
+
+priv const PICTURES: str = "disabled-by-default-devtools.screenshot"
+
+priv fn wants_pictures(p: std.json.Cursor) -> bool fails { Refusal } {
+    if text_or_empty(p, "categories")?.contains(PICTURES) { return true }
+    let given: Result<Option<std.json.Cursor>, std.json.Bad> = try p.opt_field("traceConfig")
+    let .Ok(.Some(config)) = given else { return false }
+    read_texts(config, "includedCategories", .None)?.any({ c => c == PICTURES })
+}
+
+/// Whether someone wants pictures of the page as it changes.
+fn Server.is_filmed(s: Server, page: u32) -> bool { s.sessions.any({ x => x.page == page && x.casts }) || s.tracers.any({ x => x.page == page && x.films }) }
+
+fn Server.trace_picture(mut s: Server, page: u32, frame: u32, at: f64, jpeg: [u8]) {
+    let k = s.tracers.find_index({ t => t.page == page && t.films }) ?? return
+    if s.tracers[k].rows.len() + jpeg.len() * 2 < MAX_ROWS {
+        s.tracers[k].rows.push_str(",\n{\"name\":\"Screenshot\",\"cat\":\"$PICTURES\",\"ph\":\"I\",\"pid\":1,\"tid\":1,\"ts\":${(at * 1_000_000.0).to_u64()},\"s\":\"t\",\"args\":{\"frame_sequence\":$frame,\"source_id\":1,\"snapshot\":\"")
+        s.tracers[k].rows.push_str(base64_of(jpeg, 0, jpeg.len()))
+        s.tracers[k].rows.push_str("\"}}")
+    }
+    // Sessions that watch say so themselves.
+    if !s.sessions.any({ x => x.page == page && x.casts }) { s.command(page, .AckCast { frame }) }
 }

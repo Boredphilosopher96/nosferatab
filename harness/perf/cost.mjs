@@ -68,7 +68,7 @@ const on = (cpu, ...command) => ['taskset', '-c', String(cpu), 'valgrind', ...co
 async function capture(exe, cpu, page) {
   const out = fs.mkdtempSync(path.join(work, 'out-'));
   const [cmd, ...args] = on(cpu, '--tool=cachegrind', '--cache-sim=no', '--cachegrind-out-file=/dev/null', exe, 'capture',
-    `file://${path.join(work, `${page}.html`)}`, '--viewport', '1280x720', '--dpr', '1', '--out', out);
+    `file://${path.join(work, `${page}.html`)}`, '--viewport', '1280x720', '--dpr', '1', '--wait', 'load', '--out', out);
   const child = spawn(cmd, args, { stdio: ['ignore', 'ignore', 'pipe'] });
   let text = '';
   child.stderr.on('data', (d) => { text += d; });
