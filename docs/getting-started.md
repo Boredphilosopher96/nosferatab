@@ -78,6 +78,18 @@ Nearly all of Playwright works; [the agent surface](agent-surface.md#playwright)
 
 Homebrew's program is there. For another one, `command -v nosferatab` prints the path.
 
+### Is it your app or Nosferatab?
+
+When tests fail, run this next, with the command that ran them if it isn't `npx playwright test`:
+
+```sh
+nosferatab recheck -- npx playwright test --project=desktop
+```
+
+It runs only the failed tests again, first here, then in Chromium, and names each as Nosferatab's fault, your app's or test's, or flaky. Your configuration
+stays as it is. It takes the Chromium that Playwright has downloaded (`npx playwright install --only-shell chromium`), an installed Chrome, or
+`--chromium PATH`. For other test runners, `NOSFERATAB_CHROMIUM=/path/to/chrome npm test` starts that browser wherever Nosferatab would start.
+
 ## Use a login that you already have
 
 Copy it from your own browser. In DevTools, under Network, right-click a request to your app and choose "Copy as cURL (bash)". Put that into a file,
