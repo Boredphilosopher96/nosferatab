@@ -4,7 +4,7 @@ import { createInterface } from 'node:readline';
 
 export class Mcp {
   constructor(browser, cwd, args = ['mcp']) {
-    this.child = spawn(browser, args, { cwd, env: { ...process.env, PWD: cwd }, stdio: ['pipe', 'pipe', 'pipe'] });
+    this.child = spawn(browser, args, { cwd, stdio: ['pipe', 'pipe', 'pipe'] });
     this.words = '';
     this.child.stderr.on('data', (d) => { this.words += d; });
     this.waiting = new Map();

@@ -67,5 +67,7 @@ node harness/perf/load-cost.mjs out/nosferatab --limit 32             # one shop
 - All threads count, until idle for 0.4 s, so deferred work isn't a gain. Garbage is collected before each step. Each
   program runs on one processor, which makes counts equal on 2 and 4 cores. Median of 3; one over its limit runs 4 more.
 - React cases count their lowest run, since V8 adds 6% about every third run.
+- Each hover and each turn of the wheel is counted by itself, and again if V8 collected meanwhile. V8 does that by the
+  clock, so on a slow machine it fell into the count: 787 million instructions instead of 447.
 - It counts work, not waiting: locks, slow disks and cache misses don't show.
 - If the React page's npm packages can't install, a line starting `SKIPPED` says so.

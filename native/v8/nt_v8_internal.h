@@ -190,6 +190,7 @@ struct Loan {
   static constexpr uint32_t kNotAsked = UINT32_MAX;
   // The `length` of one computed style: of which node and pseudo-element, as style_kind has it.
   uint32_t styled = 0, styled_kind = 0, styled_length = 0;
+  uint64_t call = 0;  // the number of the call to the host that lent it, see Host
 };
 struct Interface {
   uint32_t blank = 0;          // the identity of a new object whose constructor has not answered yet
@@ -297,6 +298,16 @@ struct Group {
   std::vector<nt_v8_node> dead_nodes;
   std::deque<Report> reports;
   std::deque<Import> imports;
+};
+// The way to the host. Any call can change the tree and so move its tables, even one that sets a style: that can be an
+// element's first attribute. So each call ends what was lent before, and only the host can lend again.
+class Host {
+  nt_v8_host f = nullptr;
+  uint64_t calls = 0;
+public:
+  void operator=(nt_v8_host to) { f = to; }
+  int32_t operator()(const nt_v8_call *call, const nt_v8_arg *args, size_t argc, const uint8_t *text, size_t text_len);
+  uint64_t call() const { return calls; }
 };
 struct Frame {
   const Method *method;  // or NULL for a plain function
@@ -442,7 +453,7 @@ struct nt_v8_rt {
   uint64_t heap_limit = 0;
   bool may_wait = false;  // see nt_v8_may_wait
   int32_t stops = 0;  // how many scripts were stopped
-  nt_v8_host host;
+  Host host;
   uint64_t user;
   std::deque<Method> methods;  // stable addresses
   std::vector<Quick> quick;    // by the place of a method

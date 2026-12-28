@@ -5,6 +5,21 @@
 Needs an Apple silicon Mac with macOS 15 or later.
 
 ```sh
+brew install boredphilosopher96/tap/nosferatab
+nosferatab doctor
+```
+
+[Homebrew](https://brew.sh) puts it into `/opt/homebrew/bin`, and `brew upgrade nosferatab` gets a newer one. `nosferatab doctor` says what is
+wrong and how to fix it. Give it your app's address to check that too: `nosferatab doctor localhost:5173`.
+
+<!-- check -->
+```sh
+nosferatab --version
+```
+
+### Or build it yourself
+
+```sh
 xcode-select --install     # Apple's compiler, if you don't have it. Rust's cargo too: https://rustup.rs
 git clone https://github.com/Boredphilosopher96/nosferatab
 nosferatab/tools/install.sh
@@ -17,13 +32,7 @@ The script builds in the cloned folder, about ten minutes the first time, and pu
 - About 1.5 GB of libraries and objects stay in the cloned folder; delete it afterwards if you like.
 - Blood and cargo keep their caches in `~/.blood` and `~/.cargo`.
 
-It ends with `nosferatab doctor`, which says what is wrong and how to fix it. Add your app's address to check that too:
-`nosferatab doctor localhost:5173`.
-
-<!-- check -->
-```sh
-nosferatab --version
-```
+At the end it runs `nosferatab doctor`.
 
 ## Use it with Claude Code
 
@@ -55,7 +64,7 @@ If the client can't find `nosferatab`, give the full path from `command -v nosfe
 Let Playwright start it. In `playwright.config.js`:
 
 ```js
-use: { launchOptions: { executablePath: '/full/path/to/nosferatab' } }
+use: { launchOptions: { executablePath: '/opt/homebrew/bin/nosferatab' } }
 ```
 
 Or start `nosferatab serve --port 9222` yourself and connect:
@@ -66,6 +75,20 @@ const browser = await chromium.connectOverCDP('http://127.0.0.1:9222');
 
 Nearly all of Playwright works; [the agent surface](agent-surface.md#playwright) has details. Pages have no WebRTC,
 `MediaRecorder`, Web Audio, WebGPU or streamed video.
+
+Homebrew's program is there. For another one, `command -v nosferatab` prints the path.
+
+## Use a login that you already have
+
+Copy it from your own browser. In DevTools, under Network, right-click a request to your app and choose "Copy as cURL (bash)". Put that into a file,
+or take a `storageState` file from Playwright, and start the browser with it:
+
+```sh
+nosferatab mcp --state login.txt        # `run` and `compare` take it too
+```
+
+Agents never see the values, and headers go only to the site that they were copied from. Whoever has the file is signed in as you, so keep it out of your
+repository. An agent can also do this itself with the tool `session`. In Playwright, `extraHTTPHeaders`, `storageState` and `addCookies` work as usual.
 
 ## Use it on the command line
 
@@ -121,15 +144,19 @@ more.
 
 ## Signing on macOS
 
-A program you build yourself starts without questions: macOS asks only about files a browser marked as downloaded. To
-give a build to others, `tools/release.sh` packs it into `out/archive` and `tools/install.sh --archive FILE` installs it.
-What each way costs:
+macOS asks Apple only about files that a browser marked as downloaded. Homebrew doesn't mark what a formula downloads, and
+a build of your own isn't marked either. To give a build to others, `tools/release.sh` packs it into `out/archive` and
+`tools/install.sh --archive FILE` installs it. What each way costs:
 
 | Way | Cost | What you trust |
 |---|---|---|
+| `brew install boredphilosopher96/tap/nosferatab` | A minute | The program in the release, checked by checksum |
 | Build it yourself: `tools/install.sh` | Ten minutes, Xcode's tools and Rust | The source |
-| `tools/install.sh --from-ci` | A minute, and [gh](https://cli.github.com), signed in. Works only if someone started the workflow "release build" in the last 30 days | GitHub's build of `main`, checked by checksum. `gh` doesn't mark files, so macOS doesn't ask Apple |
+| `tools/install.sh --from-ci` | A minute, and [gh](https://cli.github.com), signed in. Works only if someone started the workflow "release build" in the last 30 days | GitHub's build of `main`, checked by checksum |
 | Signed and checked by Apple | An Apple Developer account, 99 US dollars a year. Not done yet | Apple's check, also for a download with a browser |
+
+After an upgrade, macOS asks once more before the program may read secrets you stored in the Keychain, because its
+signature has no name.
 
 If you downloaded it with a browser, allow this one program in System Settings, Privacy & Security. Don't switch the
 checks off.

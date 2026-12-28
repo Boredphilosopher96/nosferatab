@@ -17,6 +17,8 @@ const browser = path.resolve(o.browser);
 const DOCS = ['README.md', 'docs/getting-started.md', 'examples/README.md'];
 // These name files of the source, which a build doesn't have any more.
 const NEEDS_SOURCE = ['compare', 'slow'];
+// These measure time, so they run after the others, alone.
+const ALONE = ['slow'];
 const LIMIT_MS = 60_000;
 
 const runFiles = fs.readdirSync(HERE).filter((f) => f.endsWith('.json'));
@@ -32,8 +34,10 @@ function folder() {
 
 function command(cmd, args, options = {}) {
   return new Promise((done) => {
-    const child = execFile(cmd, args, { timeout: LIMIT_MS, maxBuffer: 1 << 26, ...options, env: { ...process.env, PWD: options.cwd ?? process.cwd(), ...options.env } }, (error, out, err) => {
-      done({ ok: !error, out, err: error && !err ? `${err}${error.message}` : err });
+    const child = execFile(cmd, args, { timeout: LIMIT_MS, maxBuffer: 1 << 26, ...options, env: { ...process.env, ...options.env } }, (error, out, err) => {
+      // A program that crashed says nothing itself.
+      const end = !error ? '' : error.killed ? `stopped after ${options.timeout ?? LIMIT_MS} ms` : error.signal ? `ended by ${error.signal}` : `exit code ${error.code}`;
+      done({ ok: !error, out, err: error ? `${err}${path.basename(cmd)}: ${end}` : err });
     });
     child.stdin.on('error', () => {});
     child.stdin.end(options.input ?? '');
@@ -147,6 +151,17 @@ async function checkBlock({ at, kind, text }, port) {
   await greet(at, cmd, args);
 }
 
+// Node, Python and others start a program in a folder and leave $PWD wrong. `undefined` takes it away.
+async function startIn(PWD) {
+  const cwd = folder();
+  fs.writeFileSync(path.join(cwd, 'page.html'), '<title>Here</title><h1>Here</h1>');
+  const { ok, out, err } = await command(browser, ['capture', 'page.html', '--out', 'shots'], { cwd, env: { PWD } });
+  if (!ok || !fs.existsSync(path.join(cwd, 'shots/screenshot.png'))) throw new Error(`capture with PWD=${PWD}:\n${cut(err + out)}`);
+  const steps = [{ tool: 'open', args: { url: 'page.html' }, expect: 'Here' }, { tool: 'screenshot', args: { path: 'here.png' }, expect: 'saved to' }];
+  const ran = await command(browser, ['run', '-'], { cwd, env: { PWD }, input: JSON.stringify({ steps }) });
+  if (!ran.ok || !fs.existsSync(path.join(cwd, 'here.png'))) throw new Error(`run with PWD=${PWD}:\n${cut(ran.err + ran.out)}`);
+}
+
 async function playwright(url, env) {
   const cli = path.join(HERE, 'playwright/node_modules/@playwright/test/cli.js');
   const { ok, out, err } = await command(process.execPath, [cli, 'test', '--trace', 'off', '--output', folder()], { cwd: path.join(HERE, 'playwright'), env: { APP_URL: url, ...env } });
@@ -193,11 +208,14 @@ try {
     serve(browser, ['serve', '--port', String(cdpPort)], `http://127.0.0.1:${cdpPort}/json/version`, work),
   ]);
 
-  const jobs = [];
+  const jobs = [check('started with another PWD', () => startIn('/')), check('started without PWD', () => startIn(undefined))];
+  const alone = [];
   for (const file of runFiles) {
     const name = path.basename(file, '.json');
     const text = fs.readFileSync(path.join(HERE, file), 'utf8');
-    jobs.push(check(name, () => run(`examples/${file}`, text.replaceAll('http://localhost:5173', dev))));
+    const job = () => check(name, () => run(`examples/${file}`, text.replaceAll('http://localhost:5173', dev)));
+    if (ALONE.includes(name)) alone.push(job);
+    else jobs.push(job());
     if (!NEEDS_SOURCE.includes(name)) jobs.push(check(`${name}, built`, () => run(`examples/${file} on the built app`, text.replaceAll('http://localhost:5173', preview))));
   }
   jobs.push(check('playwright, executablePath', () => playwright(dev, { BROWSER: browser })));
@@ -207,6 +225,7 @@ try {
     else jobs.push(check(`docs ${block.at}`, () => checkBlock(block, devPort)));
   }
   await Promise.all(jobs);
+  for (const job of alone) await job();
 } catch (e) {
   failures++;
   console.log(`FAILED  ${e.message}`);

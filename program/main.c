@@ -1,13 +1,20 @@
 /* The program around the Blood library. In a library a failed check ends one exported call, so one
  * page's crash leaves the other pages alone. In a Blood program it would end the process. */
+#define _GNU_SOURCE
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
+#include <mach-o/ldsyms.h>
 #include <sys/param.h>
-#include <unistd.h>
+#include <sys/ucontext.h>
+#else
+#include <ucontext.h>
 #endif
+#include <sys/stat.h>
 
 #include "nosferatab.h"
 
@@ -65,7 +72,72 @@ __attribute__((constructor)) static void start_again(int argc, char **argv) {
 }
 #endif
 
+/* Where the program stopped, counted from its start, so that `atos` or `addr2line` names the function, and what it
+ * asked for in memory. */
+static void place_of(void *context, uint64_t *at, uint64_t *from) {
+  ucontext_t *c = context;
+#ifdef __APPLE__
+  uint64_t start = (uint64_t)&_mh_execute_header;
+  *at = c->uc_mcontext->__ss.__pc - start;
+  *from = c->uc_mcontext->__ss.__lr - start;
+#else
+  extern const char start[] __asm__("__executable_start");
+  *at = (uint64_t)c->uc_mcontext.gregs[REG_RIP] - (uint64_t)start;
+  *from = 0;
+#endif
+}
+static char *put_hex(char *to, uint64_t v) {
+  for (int shift = 60; shift >= 0; shift -= 4) *to++ = "0123456789abcdef"[v >> shift & 15];
+  return to;
+}
+
+/* The system ends a program that crashes without a word, and whoever started it only sees that it is gone. This says so,
+ * and then lets the system end it as before, so that macOS still writes its report. A failed check in Blood doesn't
+ * come here. */
+static void say_crash(int sig, siginfo_t *info, void *context) {
+  char text[] = "nosferatab: crashed with signal 00 at 0123456789abcdef from 0123456789abcdef for 0123456789abcdef. "
+                "Please report it: https://github.com/Boredphilosopher96/nosferatab/issues\n";
+  uint64_t at, from;
+  place_of(context, &at, &from);
+  put_hex(strstr(text, " at ") + 4, at);
+  put_hex(strstr(text, " from ") + 6, from);
+  put_hex(strstr(text, " for ") + 5, (uint64_t)info->si_addr);
+  char *number = strstr(text, "00");
+  number[0] = (char)('0' + sig / 10);
+  number[1] = (char)('0' + sig % 10);
+  if (write(2, text, sizeof text - 1) < 0) {}
+  /* Returning would run the instruction at fault again, or go on after a signal that was sent. macOS doesn't tell the
+   * two apart, and it keeps this function for SIGILL and SIGTRAP in spite of SA_RESETHAND. */
+  signal(sig, SIG_DFL);
+  raise(sig);
+}
+
+static void watch_crashes(void) {
+  /* A stack that is full has no room for this. */
+  static char room[1 << 16];
+  stack_t stack = {.ss_sp = room, .ss_size = sizeof room};
+  sigaltstack(&stack, NULL);
+  struct sigaction a = {.sa_sigaction = say_crash, .sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESETHAND | SA_NODEFER};
+  sigemptyset(&a.sa_mask);
+  static const int kinds[] = {SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGABRT, SIGFPE};
+  for (size_t i = 0; i < sizeof kinds / sizeof *kinds; i++) sigaction(kinds[i], &a, NULL);
+}
+
+/* Paths count from $PWD, which a shell keeps right, also through links. Other programs start one in a folder and leave
+ * $PWD as it was, or without: Node's spawn, Python's subprocess, Homebrew. Then the system's answer counts. The sandbox
+ * opens that folder as well. */
+static void find_folder(void) {
+  const char *told = getenv("PWD");
+  struct stat here, there;
+  if (told && *told == '/' && stat(".", &here) == 0 && stat(told, &there) == 0 && here.st_dev == there.st_dev && here.st_ino == there.st_ino) return;
+  char *real = getcwd(NULL, 0);
+  if (real) setenv("PWD", real, 1);
+  free(real);
+}
+
 int main(int argc, char **argv) {
+  watch_crashes();
+  find_folder();
   size_t size = 0;
   for (int i = 1; i < argc; i++) size += strlen(argv[i]) + 1;
   uint8_t *args = malloc(size + 1);

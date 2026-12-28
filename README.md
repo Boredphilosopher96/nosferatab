@@ -14,8 +14,8 @@
 <p align="center"><sub>Real answers from the <a href="examples/README.md">example app</a>, shortened to fit. Nosferatab drew this animation, too.</sub></p>
 
 > [!WARNING]
-> **Nosferatab is usable, but not released, and will change a lot.**
-> There is no download yet, so you build it yourself in about ten minutes. It needs a Mac with an M chip. Linux x86-64 works for development and tests only.
+> **Nosferatab is young and will change a lot.**
+> It needs a Mac with an M chip and macOS 15 or later. Linux x86-64 works for development and tests only.
 
 ## Should you use it?
 
@@ -74,20 +74,18 @@ makes a page slow; `video` records proof for a pull request. `sign_in` logs in w
 ## Quick start
 
 ```sh
-git clone https://github.com/Boredphilosopher96/nosferatab
-nosferatab/tools/install.sh            # builds it, and says first where everything goes
+brew install boredphilosopher96/tap/nosferatab
 nosferatab doctor localhost:5173       # does it work here, and with your app?
 ```
 
-You need Xcode's command line tools and [Rust's cargo](https://rustup.rs). [Getting started](docs/getting-started.md) has the
-details, other ways to install, and help when something looks wrong.
+[Getting started](docs/getting-started.md) has other ways to install, such as building it yourself, and help when something looks wrong.
 
 **Playwright:** keep your tests, change one line.
 
 ```js
 // playwright.config.js
 export default {
-  use: { launchOptions: { executablePath: '/full/path/to/nosferatab' } },
+  use: { launchOptions: { executablePath: '/opt/homebrew/bin/nosferatab' } },
 };
 ```
 
