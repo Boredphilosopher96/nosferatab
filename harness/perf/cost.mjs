@@ -36,6 +36,9 @@ for (const p of programs) if (!fs.existsSync(p)) usage(`there is no program ${p}
 // compiles on threads of its own when it sees fit, and for many short commands, whose threads wake each other
 // more or less often.
 const LIMIT = 3, LIMIT_WIDE = 6;
+// Changes below this many millions never count. Opening a page takes half a million, and one program counted 0.50 to
+// 0.54 on GitHub.
+const LEAST = 0.1;
 const limits = new Map();
 // Cases that count as their lowest run, not the median: V8 only ever adds a collection, and does so in every third run.
 // The 5,000 rows take 388 or 399 million with the same program.
@@ -265,6 +268,8 @@ async function measure(kinds, times) {
 const saved = o.browser && fs.existsSync(EXPECTED) ? JSON.parse(fs.readFileSync(EXPECTED, 'utf8')) : { millions: {} };
 const millions = (n) => Math.round(n / 1e4) / 100;
 const shown = (n) => (n === undefined ? '-' : n.toFixed(2));
+const worse = (x) => x.growth > x.limit && x.is - x.was > LEAST;
+const better = (x) => x.growth < -x.limit && x.was - x.is > LEAST;
 // What was counted, beside what it should be. Both in millions.
 function results() {
   const now = counts.at(-1), before = o.browser ? new Map(Object.entries(saved.millions)) : new Map([...counts[0]].map(([k, a]) => [k, millions(typical(k, a))]));
@@ -289,7 +294,7 @@ try {
   if (groups.includes('capture')) for (const page of ['rows-20000', 'rows-1000', 'nested-50', 'blank']) add(`capture ${page}`, (exe, cpu) => capture(exe, cpu, page));
   await measure(kinds, runs);
   // V8 sometimes collects garbage once more. So count again before calling something worse or better.
-  const doubtful = o.update ? [] : results().filter((x) => Math.abs(x.growth) > x.limit).map((x) => x.name);
+  const doubtful = o.update ? [] : results().filter((x) => worse(x) || better(x)).map((x) => x.name);
   if (doubtful.length) await measure(kinds.filter((k) => doubtful.some((name) => k.cases.has(name))), runs + 1);
 } finally {
   site?.stop?.();
@@ -314,13 +319,13 @@ if (o.update) {
   if (o.browser) {
     for (const x of all) {
       if (x.was === undefined) problems.push(`${x.name}: not in ${FILE}. Add it with --update.`);
-      else if (x.growth < -x.limit) console.log(`${x.name}: ${signed(x.growth)}, which is better. Please write it down with --update, so that it stays.`);
+      else if (better(x)) console.log(`${x.name}: ${signed(x.growth)}, which is better. Please write it down with --update, so that it stays.`);
     }
   }
-  for (const x of all) if (x.growth > x.limit) problems.push(`${x.name}: ${shown(x.was)} -> ${shown(x.is)} million instructions, ${signed(x.growth)}. The limit is ${x.limit}%.`);
+  for (const x of all) if (worse(x)) problems.push(`${x.name}: ${shown(x.was)} -> ${shown(x.is)} million instructions, ${signed(x.growth)}. The limit is ${x.limit}%.`);
   if (problems.length) {
     console.error(problems.join('\n'));
-    if (o.browser && all.some((x) => x.growth > x.limit)) console.error('Find what costs more. If it is worth it, run this with --update, commit the file and say why in the pull request.');
+    if (o.browser && all.some(worse)) console.error('Find what costs more. If it is worth it, run this with --update, commit the file and say why in the pull request.');
     process.exit(1);
   }
 }
