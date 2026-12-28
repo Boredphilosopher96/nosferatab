@@ -10,13 +10,15 @@ Chromium's pixels without Chromium's machinery, and answers that name the line o
 [![Linux tests](https://img.shields.io/github/check-runs/Boredphilosopher96/nosferatab/main?nameFilter=linux-x64&label=linux%20tests)](https://github.com/Boredphilosopher96/nosferatab/actions/workflows/ci.yml)
 [![License: MIT and others](https://img.shields.io/badge/license-MIT%20%2B%20notices-blue)](#license)
 [![Platform: macOS 15+, Apple silicon](https://img.shields.io/badge/macOS%2015%2B-Apple%20silicon-black?logo=apple)](docs/getting-started.md)
-[![Matches Chromium 161](https://img.shields.io/badge/compared%20with-Chromium%20161-4285F4?logo=googlechrome&logoColor=white)](#how-close-is-it-to-chromium)
+[![Compared with Chromium 161](https://img.shields.io/badge/compared%20with-Chromium%20161-4285F4?logo=googlechrome&logoColor=white)](#how-close-is-it-to-chromium)
 
 [Get started](docs/getting-started.md) · [Examples](examples/README.md) · [Documentation](docs/README.md) · [Architecture](docs/architecture.md) · [Contributing](CONTRIBUTING.md)
 
 <br>
 
 <img src="docs/assets/demo.gif" width="860" alt="An agent opens an analytics page, sorts and filters its table, hovers the chart and compares it with a new version. The answer names the button whose padding changed, and src/toolbar-v2.css line 22.">
+
+<br>
 
 <sub>Real answers from the <a href="examples/README.md">example app</a>, shortened to fit. The page is drawn by Nosferatab.</sub>
 
@@ -86,10 +88,17 @@ Then ask, for example: *Open localhost:5173 with nosferatab. Does the filter wor
 ### From the command line
 
 ```sh
-nosferatab capture http://localhost:5173 --out shot     # picture, boxes, styles and a report
-nosferatab run steps.json                               # the steps of a file, with what each must answer
-nosferatab compare https://app.example https://preview.app.example --out check    # what a deployment changed
-nosferatab serve --port 9222                            # for whatever speaks the Chrome DevTools Protocol
+# A picture of a page, with boxes, styles and a report
+nosferatab capture http://localhost:5173 --out shot
+
+# The steps in a file, with what each must answer
+nosferatab run steps.json
+
+# What a deployment changed
+nosferatab compare https://app.example https://preview.app.example --out check
+
+# A server for whatever speaks the Chrome DevTools Protocol
+nosferatab serve --port 9222
 ```
 
 `nosferatab --help` lists all commands.
@@ -98,8 +107,8 @@ nosferatab serve --port 9222                            # for whatever speaks th
 
 <img src="docs/assets/compare.png" alt="The same dashboard drawn by Chromium 161 and by Nosferatab. They look identical.">
 
-In these two pictures, taken on Linux at 2560x1600, 6 of 4,096,000 pixels differ. This is one page, so here is the whole state,
-against the pinned Chromium 161:
+In these two pictures, taken on Linux at 2560x1600, 6 of 4,096,000 pixels differ. This is one page, so here is the whole state on
+27 December 2026, against the pinned Chromium 161:
 
 | Check | Result |
 |---|---|
@@ -126,7 +135,7 @@ rules are left out of the web platform tests' count.
   <img src="docs/assets/benchmark-light.svg" alt="Bar chart of Nosferatab's time and peak memory as a share of Chromium's. The figures are in docs/performance.md.">
 </picture>
 
-These are whole workflows, not micro-benchmarks, so they include Playwright, the app's server and the app's own JavaScript, which take
+These are whole tasks, not micro-benchmarks, so most include Playwright, the app's server and the app's own JavaScript, which take
 the same time in any browser. That is why the gain depends on your suite: from half of Chromium's time to nine tenths of it here.
 [All figures](docs/performance.md#figures-in-the-readme), with their caveats and how to repeat them.
 
