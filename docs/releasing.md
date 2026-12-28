@@ -1,0 +1,20 @@
+# Releasing
+
+For whoever publishes a version. A release is a GitHub release `vVERSION` and one formula in
+[the tap](https://github.com/Boredphilosopher96/homebrew-tap), which other projects share.
+
+1. Raise `VERSION` in `app/run.blood`, add `## VERSION` to `CHANGELOG.md`, and merge both. The changelog's text becomes the
+   release notes.
+2. Publish the release, in one of two ways:
+   - **GitHub's Mac:** start the workflow "release build" on `main` with "publish" on. It builds, tries the program and
+     Homebrew, and then publishes, in about 20 minutes. GitHub cancels it after 15 minutes when no Mac is free. Don't
+     queue it again and again; take the other way.
+   - **Your Mac:** `BREW_TRIAL=~/brew-trial tools/homebrew/try-release.sh COMMIT` does the same work and prints where the
+     archive is. `tools/homebrew/publish.sh ARCHIVE COMMIT` checks it, and with `--write` publishes it.
+3. `tools/homebrew/add-to-tap.sh VERSION` shows what it would write. With `--write` it adds or updates `nosferatab.rb`, as
+   one commit, and touches nothing else in the tap.
+4. Try it: `brew install boredphilosopher96/tap/nosferatab`, or `brew upgrade nosferatab`, then `nosferatab doctor`.
+
+**A crash stops a release.** The crash line says where in the program it happened. The workflow prints the function and keeps
+the unstripped program. When something ends without a reason, run it with `MallocScribble=1` on macOS or
+`MALLOC_PERTURB_=85` on Linux, which overwrite freed memory.
