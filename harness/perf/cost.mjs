@@ -83,6 +83,9 @@ async function capture(exe, cpu, page) {
 const running = new Set();
 for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, async () => { await Promise.all([...running].map((s) => s.stop())); fs.rmSync(work, { recursive: true, force: true }); process.exit(1); });
 
+// Functions of V8 that run only when it looks through the whole heap, as callgrind writes them down.
+const COLLECTS = /^c?fn=.*(?:ConcurrentMarking::RunMajor|IncrementalMarking::Start\(|MarkCompactCollector::CollectGarbage|Sweeper::RawSweep)/m;
+
 // A server whose steps are counted one by one, all threads together. A step ends when the program has gone
 // idle, so that what it puts off until then counts too.
 class Counted {
@@ -114,22 +117,58 @@ class Counted {
     }
   }
 
-  async step(name, limit, act, rests = false) {
-    limits.set(name, limit);
-    // Else a step sometimes pays for the garbage of the one before.
-    if (this.page.session) await this.page.send('HeapProfiler.collectGarbage');
-    // A page that is left alone collects its garbage after 1 s, a heavy one gives memory back after 2 s, and V8 marks by
-    // itself some seconds later. A long step pays for what is still to come, so it starts between them.
-    await this.idle(rests ? 2300 : 400);
+  // What `act` costs, and whether V8 looked through the whole heap meanwhile.
+  async cost(name, act) {
     this.control('-z');
     await act();
     await this.idle();
     const { dir } = this.server, old = new Set(fs.readdirSync(dir));
     this.control('-d');
-    let n = 0;
-    for (const f of fs.readdirSync(dir)) if (!old.has(f)) n += Number(fs.readFileSync(path.join(dir, f), 'utf8').match(/^(?:totals|summary): (\d+)/m)?.[1] ?? 0);
+    let n = 0, collected = false;
+    for (const f of fs.readdirSync(dir)) {
+      if (old.has(f)) continue;
+      const text = fs.readFileSync(path.join(dir, f), 'utf8');
+      n += Number(text.match(/^(?:totals|summary): (\d+)/m)?.[1] ?? 0);
+      collected ||= COLLECTS.test(text);
+    }
     if (!n) throw new Error(`${name}: valgrind wrote no count`);
-    this.counts.push([name, n]);
+    return { n, collected };
+  }
+
+  async step(name, limit, act) {
+    limits.set(name, limit);
+    // Else a step sometimes pays for the garbage of the one before.
+    if (this.page.session) await this.page.send('HeapProfiler.collectGarbage');
+    await this.idle();
+    this.counts.push([name, (await this.cost(name, act)).n]);
+  }
+
+  // The same thing done `times` times, `act(i)` after `before(i)`, each counted by itself. That keeps out what the program
+  // does by the clock, since an app gets through five hovers at once, but valgrind needs 5 to 15 s for them:
+  // - After 2 s of rest the program lets go of what only the next picture would use, so that one costs a half more.
+  //   `before` draws one, and draws again if it then took long to get idle.
+  // - V8 looks through the whole heap 8 s after it last did. If it does so while we count, we count again. What makes
+  //   it collect every time still counts.
+  async turns(name, limit, times, before, act) {
+    limits.set(name, limit);
+    await this.page.send('HeapProfiler.collectGarbage');
+    let sum = 0;
+    for (let i = 0; i < times; i++) {
+      let least = Infinity;
+      for (let tries = 0, collected = true; collected && tries < 4; tries++) {
+        for (let draws = 0, late = true; late && draws < 4; draws++) {
+          await before(i);
+          const drawn = Date.now();
+          await this.idle();
+          late = Date.now() - drawn > 1500;
+        }
+        const c = await this.cost(name, () => act(i));
+        least = Math.min(least, c.n);
+        collected = c.collected;
+      }
+      sum += least;
+    }
+    this.counts.push([name, sum]);
   }
 }
 
@@ -182,14 +221,15 @@ const useReact = (site) => (exe, cpu) => session(exe, cpu, async (c, page) => {
   // The browser stops a script after 15 s, which leaves a page that is half built and cheap to draw.
   if (!(await page.eval(`document.querySelector('${chart}').textContent.includes('Users')`))) throw new Error('the chart shows nothing when hovered, so the React page is broken, or a script of it took over 15 s on this machine');
   await c.count();
-  await c.step('hover a React chart, 5 points', LIMIT_WIDE, async () => { for (let i = 0; i < 5; i++) await hover(i); }, true);
+  await c.turns('hover a React chart, 5 points', LIMIT_WIDE, 5, (i) => hover(i - 1), hover);
   [x, y] = await middle(table);
   await mouse('mouseMoved', x, y);
   const top = () => page.eval(`document.querySelector('${table}').scrollTop`);
   const scroll = async () => { await mouse('mouseWheel', x, y, { deltaX: 0, deltaY: 400 }); await frame(); await shot(); };
   for (let i = 0; i < 3; i++) await scroll();
   const from = await top();
-  await c.step('scroll a React table, 5 turns', LIMIT_WIDE, async () => { for (let i = 0; i < 5; i++) await scroll(); }, true);
+  const back = async (i) => { await page.eval(`void (document.querySelector('${table}').scrollTop = ${from + i * 400})`); await frame(); await shot(); };
+  await c.turns('scroll a React table, 5 turns', LIMIT_WIDE, 5, back, scroll);
   if (await top() !== from + 2000) throw new Error(`the table scrolled from ${from} to ${await top()} instead of by 2000`);
 }, true);
 
