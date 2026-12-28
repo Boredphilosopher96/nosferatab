@@ -4,6 +4,9 @@
 
 - `nosferatab doctor` suggests a command for Claude Code that keeps working after `brew upgrade`. If you added Nosferatab
   with a path that has `Cellar` in it, run `claude mcp remove nosferatab` and `claude mcp add nosferatab -- nosferatab mcp`.
+- **Popup sign-ins** no longer hang an agent when the login window closes itself.
+- **Dialogs**: `accept` in `act` says yes to a `confirm()` or answers a `prompt()`. Every answer names the dialogs that opened.
+- **Downloads** are saved to a temporary folder, and the answer has the path.
 
 ## 0.1.0
 

@@ -167,6 +167,17 @@ browser. Passwords belong in [the vault](sign-ins.md). In Playwright tests use `
 `fail` is an unreachable server; `hold` keeps a request waiting until the next `mock` for that address decides. `{ "url":
 "/api/orders" }` alone hands it back to the server. The last matching rule wins.
 
+### Dialogs, downloads and popups
+
+- **Dialogs** never wait. `confirm()` and `prompt()` get no, and the answer says so. For yes, put `accept` before the
+  action, with `text` for a prompt. It holds for one dialog and one call:
+  `{ "steps": [{ "do": "accept" }, { "do": "click", "target": "text=Delete" }] }`. `alert` and `beforeunload` close at once.
+- **Downloads** go to a folder of their own in the temporary one, and the answer has the path: `saved rows.csv, 4.1 KB:
+  /tmp/nosferatab-1f0c2a9b/rows.csv`. It waits up to a minute for the file, less if the server falls silent. On a Mac the
+  sandbox keeps only names of data (`.csv`, `.pdf`, `.xlsx`); others are saved under a number.
+- **Popups** are pages with a number: `opened page 2: …`, then `"page": 2`. After a sign-in that closes its own window the
+  answer says `page 2 closed itself`, and page 1 goes on.
+
 ### The session becomes a test
 
 `test` writes what the agent did since `open` as a Playwright test, with locators a redesign leaves alone (test id, role
