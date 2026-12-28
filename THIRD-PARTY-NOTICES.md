@@ -39,4 +39,6 @@
   (https://openfontlicense.org).
 - `engine/net/suffixes.blood` is generated from the Public Suffix List (Mozilla Public License 2.0,
   https://mozilla.org/MPL/2.0/) as Chromium has it.
+- `examples/app/src/fonts/` has OpenMono by Anomaly, and `docs/assets/fonts/` has Anton by the Anton Project Authors, from
+  which the name in the README is drawn. Both are under the SIL Open Font License 1.1, whose text is beside them. Neither is in the program.
 - The native libraries that the program links, such as V8 and Skia: see `native/deps/LICENSES.md`.

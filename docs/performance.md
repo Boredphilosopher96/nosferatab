@@ -328,7 +328,7 @@ that a script has read. The table of names that scripts give to `getAttribute` s
 
 ## Figures in the README
 
-Whole workflows against the pinned Chromium 161, measured on 27 and 28 December 2026. `docs/assets/make-charts.mjs`
+Whole workflows against the pinned Chromium 161, measured on 27 and 28 December 2026. `docs/assets/make.mjs`
 draws the chart from the same figures, so change both together.
 
 | | Machine | Chromium | Nosferatab | Share |
