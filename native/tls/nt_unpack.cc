@@ -42,14 +42,21 @@ struct Zlib {
   int (*end)(ZStream *);
 };
 
+#ifndef __APPLE__
+extern "C" {
+int inflateInit2_(ZStream *, int bits, const char *version, int size);
+int inflate(ZStream *, int flush);
+int inflateEnd(ZStream *);
+}
+const Zlib &zlib() {
+  static const Zlib all = {inflateInit2_, inflate, inflateEnd};
+  return all;
+}
+#else
 const Zlib &zlib() {
   static const Zlib all = [] {
     Zlib z = {};
-#ifdef __APPLE__
     void *lib = dlopen("/usr/lib/libz.1.dylib", RTLD_NOW | RTLD_LOCAL);
-#else
-    void *lib = dlopen("libz.so.1", RTLD_NOW | RTLD_LOCAL);
-#endif
     if (lib) {
       z.run = reinterpret_cast<int (*)(ZStream *, int)>(dlsym(lib, "inflate"));
       z.end = reinterpret_cast<int (*)(ZStream *)>(dlsym(lib, "inflateEnd"));
@@ -59,6 +66,7 @@ const Zlib &zlib() {
   }();
   return all;
 }
+#endif
 
 struct Layer {
   Coding coding;

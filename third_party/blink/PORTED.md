@@ -431,7 +431,8 @@ Hodovan, Samuel Weinig, Zoltan Herczeg.
 - `third_party/blink/renderer/core/input/`: boundary_event_dispatcher.cc, event_handler.cc, gesture_manager.cc,
   keyboard_event_manager.cc, mouse_event_manager.cc, pointer_event_manager.cc, scroll_manager.cc, touch.cc,
   touch_event_manager.cc, touch_list.cc
-- `third_party/blink/renderer/core/inspector/`: inspector_network_agent.cc, worker_inspector_controller.cc
+- `third_party/blink/renderer/core/inspector/`: inspector_dom_debugger_agent.cc, inspector_network_agent.cc,
+  worker_inspector_controller.cc
 - `third_party/blink/renderer/core/intersection_observer/`: intersection_geometry.cc, intersection_observer.cc
 - `third_party/blink/renderer/core/layout/`: absolute_utils.cc, anchor_evaluator_impl.cc, anchor_map.cc,
   anchor_position_scroll_data.cc, block_layout_algorithm.cc, block_node.cc, box_fragment_builder.cc,
