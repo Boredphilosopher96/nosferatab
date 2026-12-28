@@ -14,6 +14,9 @@
   function in `gallery` and its ground in both `night.blood` and `site.css`.
 - **The slider and the copy button are Blood too**, in `src/main.blood`. The components in `src/ui` come from [blood-ui](https://github.com/withden/blood-ui) with our colors,
   and `web/host` is Blood's own browser host from there. Both are MIT; `web/host/LICENSE-blood-ui.txt` has the texts.
+- **The film** is `web/film.mp4`, its still `web/film.png`, and `web/pictures/share.png` is that still cut for shared links. All
+  three keep their names, because the release page links them. The page loads the film when somebody plays it. For a new one:
+  `ffmpeg -i NEW -c:v libx264 -preset slower -tune animation -crf 27 -pix_fmt yuv420p -c:a aac -b:a 128k -movflags +faststart site/web/film.mp4`
 - **The compared pages are real**: `node site/pictures.mjs --browser out/nosferatab` makes both and prints how many pixels differ.
 - **The figures** stand in `web/index.html` and come from [docs/performance.md](../docs/performance.md#figures-in-the-readme) and
   [docs/agent-surface.md](../docs/agent-surface.md#what-it-costs-an-agent). Change them together. The CI suite runs at its real pace,
