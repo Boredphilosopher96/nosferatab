@@ -7,16 +7,13 @@ pub struct DeploymentsArgs {
     pub after: str
     /// Pages to look at, as links on both addresses. None means the addresses themselves.
     pub paths: Vec<str>
-    /// Files with cookies and storage as Playwright's `storageState` writes them. One is for both deployments.
+    /// Files with a login that a person copied, see `nt.driver`. One is for both deployments.
     pub states: Vec<str>
     /// What is left out of the comparison, as selectors.
     pub hidden: Vec<str>
     /// Accepts certificates that nobody vouches for.
     pub any_certificate: bool
 }
-
-/// Who is signed in: cookies, and for each origin its name and JSON with a list of `name` and `value`.
-priv struct SignedIn { cookies: Vec<nt.proto.Cookie>, storage: Vec<(str, str)> }
 
 /// How one page looked in one deployment, besides its picture.
 priv struct Seen {
@@ -40,7 +37,6 @@ priv const BETWEEN: u32 = 8
 priv const MAX_TROUBLE: u64 = 300
 /// Page time for data to come and animations to end, after the load. It passes faster than the clock.
 priv const REST_MS: u32 = 5_000
-priv const MAX_STATE: u64 = 16_777_216
 /// GitHub takes 65,536 characters in a comment.
 priv const MAX_DETAILS: u64 = 2_000
 
@@ -55,9 +51,9 @@ priv fn compare_deployments(a: DeploymentsArgs, cwd: str, move doors: Doors) -> 
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, std.sys.Stdio, std.tasks.Tasks, nt.v8.Native, nt.guard.Native, HostSymbol, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder } fails { nt.proto.Failure }
 {
     let bases = [address_of(a.page.url, cwd)?, address_of(a.after, cwd)?]
-    let states: Vec<SignedIn> = []
+    let states: Vec<str> = []
     // The sandbox hides these files.
-    for file in a.states { states.push(read_state(std.path.join(cwd, file))?) }
+    for file in a.states { states.push(nt.driver.read_login(std.path.join(cwd, file))?) }
     let folder = std.path.join(cwd, a.page.out)
     let paths = a.paths.clone()
     if paths.is_empty() { paths.push("") }
@@ -69,8 +65,8 @@ priv fn compare_deployments(a: DeploymentsArgs, cwd: str, move doors: Doors) -> 
     }
     let verdicts: Vec<Verdict> = []
     provide { nt.v8.V8(s.runtime) } {
-        let before = open_side(s.hosts, a, cwd, states, 0)?
-        let after = open_side(s.hosts, a, cwd, states, states.len().saturating_sub(1))?
+        let before = open_side(s.hosts, a, cwd, states, 0, bases[0])?
+        let after = open_side(s.hosts, a, cwd, states, states.len().saturating_sub(1), bases[1])?
         for i in 0..paths.len() {
             let place = std.path.join(folder, names[i])
             let made: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(place)
@@ -101,54 +97,18 @@ priv fn address_of(text: str, cwd: str) -> nt.net.Url fails { nt.proto.Failure }
 }
 
 /// A browser for one deployment, signed in and with the size asked for.
-priv fn open_side(hosts: nt.script.Hosts, a: DeploymentsArgs, cwd: str, states: [SignedIn], which: u64) -> nt.driver.Browser
+priv fn open_side(hosts: nt.script.Hosts, a: DeploymentsArgs, cwd: str, states: [str], which: u64, base: nt.net.Url) -> nt.driver.Browser
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder } fails { nt.proto.Failure }
 {
     let b = nt.driver.Browser.new(nt.driver.Options { cwd: cwd.clone(), hosts, virtual_time: true, events: false, logs: true })
     let _ = ask_page(mut b, .SetViewport { width: a.page.width, height: a.page.height, dpr: a.page.dpr })?
     if a.any_certificate { let _ = ask_page(mut b, .TrustAll { on: true })? }
     if which < states.len() {
-        let s = states[which].clone()
-        let _ = ask_page(mut b, .SetCookies { cookies: s.cookies.clone() })?
-        for i in 0..s.storage.len() { let _ = ask_page(mut b, .InitScript { id: i.to_u32() + 1, source: storing(s.storage[i].0, s.storage[i].1), world: "", now: false })? }
+        // A copied request is often one to another deployment.
+        let url = if nt.driver.names_sites(states[which]) { "" } else { base.href() }
+        let _ = ask_page(mut b, .BorrowLogin { url, file: "", text: states[which].clone(), headers: [], storage: [] })?
     }
     b
-}
-
-/// Puts the items into an origin's `localStorage`, but never over what the app has written since.
-priv fn storing(origin: str, items: str) -> str {
-    "if (location.origin === ${std.json.encode(origin)}) for (const { name, value } of $items) if (localStorage.getItem(name) === null) localStorage.setItem(name, value)"
-}
-
-priv fn read_state(path: str) -> SignedIn needs { std.sys.Fs } fails { nt.proto.Failure } {
-    let read: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
-    let .Ok(bytes) = move read else { fail nt.proto.Failure { code: "not_found", message: "there is no file $path", hint: "" } }
-    if bytes.len() > MAX_STATE { fail nt.proto.Failure { code: "bad_argument", message: "$path is larger than 16 MB", hint: "" } }
-    let got: Result<SignedIn, std.json.Bad> = try parse_state(bytes)
-    match move got {
-        .Ok(s) => s
-        .Err(_) => { fail nt.proto.Failure { code: "bad_argument", message: "$path has no cookies and origins as Playwright's storageState writes them", hint: "" } }
-    }
-}
-
-priv fn parse_state(bytes: [u8]) -> SignedIn fails { std.json.Bad } {
-    let top = std.json.Cursor.new(bytes)
-    let out = SignedIn { cookies: [], storage: [] }
-    let cookies = top.field("cookies")?
-    while cookies.next_elem()? is .Some(c) {
-        out.cookies.push(nt.proto.Cookie {
-            name: c.str_or("name", "")?, value: c.str_or("value", "")?, domain: c.str_or("domain", "")?, path: c.str_or("path", "/")?
-            expires: c.f64_or("expires", -1.0)?, http_only: c.bool_or("httpOnly", false)?, secure: c.bool_or("secure", false)?, same_site: c.str_or("sameSite", "")?
-        })
-    }
-    let origins = top.field("origins")?
-    while origins.next_elem()? is .Some(o) {
-        let items: Vec<str> = []
-        let list = o.field("localStorage")?
-        while list.next_elem()? is .Some(x) { items.push("{\"name\":${std.json.encode(x.field("name")?.as_str()?)},\"value\":${std.json.encode(x.field("value")?.as_str()?)}}") }
-        out.storage.push((o.field("origin")?.as_str()?, "[${std.text.join(items, ",")}]"))
-    }
-    out
 }
 
 priv fn compare_page(mut before: nt.driver.Browser, mut after: nt.driver.Browser, a: DeploymentsArgs, bases: [nt.net.Url], path: str, name: str, place: str) -> Verdict

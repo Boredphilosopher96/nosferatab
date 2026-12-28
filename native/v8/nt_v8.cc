@@ -4340,21 +4340,34 @@ int32_t nt_v8_caller(nt_v8_rt *rt, nt_v8_text *member, nt_v8_site *at, nt_v8_sit
   }
   return 1;
 }
-int32_t nt_v8_site_of(nt_v8_rt *rt, nt_v8_val function, nt_v8_site *o) {
-  *o = {};
-  Enter e(rt);
+// The function of a script behind `v`, which can be bound. Empty for all else.
+static Local<v8::Function> script_function(nt_v8_rt *rt, nt_v8_val function) {
   Local<Value> v = value(rt, function);
   while (v->IsFunction()) {
     Local<v8::Function> f = v.As<v8::Function>();
     Local<Value> inner = f->GetBoundFunction();
-    if (inner->IsFunction()) { v = inner; continue; }
-    int line = f->GetScriptLineNumber();
-    if (line < 0) return 0;
-    lend_place(rt, 0, f->GetScriptOrigin().ResourceName(), f->GetName(), line + 1, f->GetScriptColumnNumber() + 1, o);
-    o->position = f->GetScriptStartPosition();
-    return 1;
+    if (!inner->IsFunction()) return f->GetScriptLineNumber() < 0 ? Local<v8::Function>() : f;
+    v = inner;
   }
-  return 0;
+  return {};
+}
+int32_t nt_v8_site_of(nt_v8_rt *rt, nt_v8_val function, nt_v8_site *o) {
+  *o = {};
+  Enter e(rt);
+  Local<v8::Function> f = script_function(rt, function);
+  if (f.IsEmpty()) return 0;
+  lend_place(rt, 0, f->GetScriptOrigin().ResourceName(), f->GetName(), f->GetScriptLineNumber() + 1, f->GetScriptColumnNumber() + 1, o);
+  o->position = f->GetScriptStartPosition();
+  return 1;
+}
+void nt_v8_map_of(nt_v8_rt *rt, nt_v8_val function, nt_v8_text *o) {
+  *o = {};
+  Enter e(rt);
+  Local<v8::Function> f = script_function(rt, function);
+  if (f.IsEmpty()) return;
+  Local<Value> map = f->GetScriptOrigin().SourceMapUrl();
+  rt->places[0].url = !map.IsEmpty() && map->IsString() ? utf8(rt->iso, map.As<v8::String>()) : "";
+  *o = {rt->places[0].url.data(), rt->places[0].url.size()};
 }
 size_t nt_v8_copy(const nt_v8_text *from, uint8_t *o, size_t cap) {
   size_t n = std::min(from->len, cap);

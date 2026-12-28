@@ -231,6 +231,8 @@ NT_API void nt_v8_error(nt_v8_rt *, nt_v8_failure *out);
 NT_API int32_t nt_v8_caller(nt_v8_rt *, nt_v8_text *member, nt_v8_site *at, nt_v8_site *from);
 /* Where a function was written. Returns 0 for one that is not from a script. */
 NT_API int32_t nt_v8_site_of(nt_v8_rt *, nt_v8_val function, nt_v8_site *out);
+/* The address of its script's source map, or nothing. */
+NT_API void nt_v8_map_of(nt_v8_rt *, nt_v8_val function, nt_v8_text *out);
 /* Copies lent text to `out` and returns the bytes written. */
 NT_API size_t nt_v8_copy(const nt_v8_text *from, uint8_t *out, size_t cap);
 

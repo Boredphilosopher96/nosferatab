@@ -1,0 +1,118 @@
+namespace nt.net
+
+priv fn page_at(url: view str) -> Ask { load(url, .Fetch, "http://localhost/") }
+priv fn post_to(url: view str, body: view str) -> Ask {
+    let a = page_at(url)
+    a.method = "POST"
+    a.body = std.bytes.of_str(body)
+    a
+}
+
+test "headers go to their own site" {
+    let srv = serve([ok("GET http://localhost/a", "a"), route("GET http://other.test/a", 200, [("access-control-allow-origin", "*")], "b"), ok("GET http://localhost:81/a", "c")])
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Fake(srv) } {
+        let s = Session.new()
+        s.set_site_headers("http://localhost", [Header { name: "Authorization", value: "Bearer 1" }])
+        let _ = run(mut s, page_at("http://localhost/a"))
+        let _ = run(mut s, page_at("http://other.test/a"))
+        let _ = run(mut s, page_at("http://localhost:81/a"))
+        assert sent(srv, 0, "authorization") == "Bearer 1"
+        assert sent(srv, 1, "authorization") == "-" && sent(srv, 2, "authorization") == "-"
+        s.set_site_headers("http://localhost", [])
+        let _ = run(mut s, page_at("http://localhost/a"))
+        assert sent(srv, 3, "authorization") == "-"
+    }
+}
+
+test "a redirect to another site loses the headers" {
+    let srv = serve([route("GET http://localhost/a", 302, [("location", "http://other.test/a")], ""), route("GET http://other.test/a", 200, [("access-control-allow-origin", "*")], "b")])
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Fake(srv) } {
+        let s = Session.new()
+        s.set_site_headers("http://localhost", [Header { name: "X-Test", value: "1" }])
+        let _ = run(mut s, page_at("http://localhost/a"))
+        assert sent(srv, 0, "x-test") == "1" && sent(srv, 1, "x-test") == "-"
+    }
+}
+
+test "addresses of rules" {
+    let u = Url.parse("http://a.test:3000/api/orders?page=2#x", .None) ?? Url.blank()
+    for good in ["/api/orders", "/api/*", "*/api/*", "http://a.test:3000/api/orders", "/api/orders?page=2", "/api/orders?page=*", "**/orders", "*"] { assert is_named(good, u) }
+    for bad in ["/api", "/api/order", "/api/orders?page=3", "http://b.test/*", "/api/order?", "api/orders"] { assert !is_named(bad, u) }
+}
+
+test "rules answer, fail and hold" {
+    let srv = serve([ok("GET http://localhost/a", "real"), ok("POST http://localhost/a", "made")])
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Fake(srv) } {
+        let s = Session.new()
+        s.set_rules([Rule { url: "/a", method: "GET", answer: .Reply { status: 500, headers: [], body: std.bytes.of_str("no") } }])
+        assert run(mut s, page_at("http://localhost/a")) == "500 http://localhost/a Access.Basic no"
+        assert run(mut s, post_to("http://localhost/a", "x")) == "200 http://localhost/a Access.Basic made"
+        // Another site's needs no word from its server, and no question before it.
+        assert run(mut s, page_at("http://other.test/a")) == "500 http://other.test/a Access.Cors no"
+        s.set_rules([Rule { url: "/a", method: "", answer: .Fail }])
+        assert run(mut s, page_at("http://localhost/a")) == "net::ERR_FAILED"
+        s.set_rules([Rule { url: "/a", method: "", answer: .Hold }])
+        assert run(mut s, page_at("http://localhost/a")) == ""
+        assert s.held() == 1 && s.awaited(1) == 0 && s.busy(1) == 1
+        s.set_rules([])
+        settle_all(mut s)
+        assert told(mut s) == "200 http://localhost/a Access.Basic real" && s.held() == 0
+        // One that is given up while it waits.
+        s.set_rules([Rule { url: "/a", method: "", answer: .Hold }])
+        let id = s.start(page_at("http://localhost/a"))
+        settle_all(mut s)
+        s.cancel(id)
+        s.set_rules([])
+        settle_all(mut s)
+        assert told(mut s) == "" && s.busy(1) == 0
+        assert asked(srv) == "POST http://localhost/a x\nGET http://localhost/a"
+    }
+}
+
+test "a tape plays what servers said" {
+    let srv = serve([ok("GET http://localhost/a?1", "one"), ok("GET http://localhost/a?2", "two"), route("POST http://localhost/a", 201, [("set-cookie", "id=7")], "made"), ok("GET http://localhost/new", "new"), ok("GET http://localhost/s", "abcd")])
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Fake(srv) } {
+        let s = Session.new()
+        s.record_answers(true)
+        let _ = run(mut s, page_at("http://localhost/a?1"))
+        let _ = run(mut s, post_to("http://localhost/a", "x"))
+        let stream = page_at("http://localhost/s")
+        stream.stream = true
+        assert run(mut s, move stream) == "began 200;ab;cd;ended"
+        // What a rule answers isn't on the tape, as it would come up again when the rule is gone.
+        s.set_rules([Rule { url: "/a", method: "", answer: .Reply { status: 500, headers: [], body: [] } }])
+        assert run(mut s, page_at("http://localhost/a?1")).starts_with("500")
+        s.set_rules([])
+        assert s.keep_tape("x") && s.play("x") && !s.play("y")
+        s.with_context(0, { mut c => c.cookies.clear() })
+        let _ = asked(srv)
+        assert run(mut s, page_at("http://localhost/a?1")).ends_with("one")
+        assert run(mut s, post_to("http://localhost/a", "x")) == "201 http://localhost/a Access.Basic made"
+        assert run(mut s, page_at("http://localhost/s")).ends_with("abcd")
+        // Polling, and another query of the same path.
+        assert run(mut s, page_at("http://localhost/a?1")).ends_with("one")
+        assert run(mut s, page_at("http://localhost/new")).ends_with("new")
+        assert run(mut s, post_to("http://localhost/b", "x")) == "net::ERR_BLOCKED_BY_CLIENT"
+        assert asked(srv) == "GET http://localhost/new"
+        assert s.end_play() == Played { loose: 0, asked: 1, refused: 1 }
+        assert s.contexts[0].cookies.all().len() == 1
+        assert s.play("x") && run(mut s, page_at("http://localhost/a?2")).ends_with("one")
+        assert s.end_play().loose == 1
+        // Afterwards the server is there again.
+        assert run(mut s, page_at("http://localhost/a?2")).ends_with("two")
+        s.rewind([])
+        assert s.stand_ins.tape.all.is_empty() && s.stand_ins.tape.bytes == 0
+    }
+}
+
+test "a tape has an end" {
+    let srv = serve([ok("GET http://localhost/a", "x".repeat(20 << 20))])
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Fake(srv) } {
+        let s = Session.new()
+        s.record_answers(true)
+        let _ = run(mut s, page_at("http://localhost/a"))
+        assert s.keep_tape("small")
+        let _ = run(mut s, page_at("http://localhost/a"))
+        assert !s.keep_tape("large")
+    }
+}

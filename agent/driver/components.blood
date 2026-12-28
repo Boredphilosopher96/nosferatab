@@ -1,0 +1,299 @@
+/// The React components behind an element or a slow page, with places in the files that people wrote. The page tells
+/// the components, and the source maps of its scripts the places.
+namespace nt.driver
+
+/// For all source maps of one answer, on the system clock. Without them the places are those in the script.
+priv const MAPS_PATIENCE_NS: u64 = 2_000_000_000
+/// More steps out from an element than this are not looked at for a component of the app's own.
+priv const MAX_OUTWARD: u64 = 12
+priv const MAX_NAMES: u64 = 4
+
+@derive(std.Json)
+priv struct Written { file: Option<str>, line: Option<u32>, stack: Option<str> }
+@derive(std.Json)
+priv struct Why { by: i32, own: bool, what: str, changed: str, fresh: Vec<str> }
+/// See `look` in engine/script/components.blood. `by` counts in `names`.
+@derive(std.Json)
+priv struct Made { names: Vec<str>, written: Vec<Written>, why: Option<Why> }
+@derive(std.Json)
+priv struct CountedCause { at: u64, own: bool, name: str, what: str, times: u32 }
+@derive(std.Json)
+priv struct Counted { name: str, times: u32, idle: u32, same: u32, memo: bool, by: Option<CountedCause>, fresh: Vec<str> }
+@derive(std.Json)
+priv struct Count { updates: u32, times: u32, idle: u32, components: Vec<Counted> }
+
+/// A place in a source file.
+priv struct SourcePlace { place: str, name: str, is_library: bool }
+
+/// The functions of an answer, and the source maps that were read for it.
+priv struct Sources {
+    code: Vec<nt.script.CodePlace>
+    maps: Vec<(str, Option<nt.inspect.SourceMap>)>
+    page: nt.net.Url
+    cwd: str
+    /// The project's folder on the disk, once an answer has told it.
+    root: str
+    until: u64
+}
+
+priv fn Browser.sources(b: Browser, h: nt.script.Host, move code: Vec<nt.script.CodePlace>) -> Sources needs { std.sys.Clock } {
+    let page = h.page.with({ mut p => p.url.clone() }) ?? nt.net.Url.blank()
+    Sources { code: move code, maps: [], page, cwd: b.options.cwd.clone(), root: "", until: std.sys.Clock.now() + MAPS_PATIENCE_NS }
+}
+
+/// Which component an element is from, in up to three lines: its name with those around it, where it was written, and with `why` what
+/// made it render again. Empty if React didn't make it.
+fn Browser.components(b: Browser, h: nt.script.Host, element: nt.proto.ElementInfo, why: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.script.Js } {
+    if !b.options.components { return [] }
+    let node = nt.base.NodeRef { node: nt.base.NodeId { raw: element.id }, generation: element.generation }
+    let .Some(facts) = nt.script.components_of(h, node) else { return [] }
+    let read: Result<Made, std.json.Bad> = try std.json.decode<Made>(facts.text)
+    let .Ok(look) = move read else { return [] }
+    if look.names.is_empty() { return [] }
+    let s = b.sources(h, facts.code.clone())
+    // The first one that isn't a library's is the one to edit.
+    let own: Option<(u64, str)> = .None
+    let names: Vec<str> = []
+    for k in 0..look.names.len() {
+        let at: Option<SourcePlace> = if k < MAX_OUTWARD && own.is_none() || k < MAX_NAMES && is_short(look.names[k]) { b.place_of(mut s, k) } else { .None }
+        names.push(name_at(look.names[k], at))
+        if own.is_none() && at is .Some(p) && !p.is_library { own = .Some((k, p.place.clone())) }
+    }
+    let line = "component "
+    let shown: u64 = 0
+    let last: u64 = 0
+    for k in 0..names.len() {
+        let is_own = own is .Some(o) && o.0 == k
+        if shown >= MAX_NAMES && !is_own { continue }
+        if k > 0 { line.push(if last + 1 < k { " in … in " } else { " in " }) }
+        line.push(names[k])
+        if own is .Some(o) && o.0 == k { line.push(" (${o.1})") }
+        last = k
+        shown += 1
+    }
+    let out: Vec<str> = [move line]
+    // React up to 18 notes a file by its place on the disk, and a source map from the project's folder.
+    if own is .Some(o) {
+        let file = "/${o.1[0..o.1.rfind(":") ?? 0]}"
+        for w in look.written { if w.file is .Some(f) && f.ends_with(file) { s.root = "${f[0..f.len() - file.len() + 1]}" } }
+    }
+    for w in look.written {
+        let .Some(p) = b.written_at(mut s, w) else { continue }
+        if p.is_library { continue }
+        out.push("written at ${p.place}")
+        break
+    }
+    if why && look.why is .Some(w) { out.push(word_why(mut s, b, w, look.names)) }
+    [tidy(l) for l in out]
+}
+
+priv fn word_why(mut s: Sources, b: Browser, w: Why, names: Vec<str>) -> str needs { std.sys.Fs, std.sys.Clock, nt.net.Fetcher } {
+    let line = "last rendered again "
+    if w.own { return "${line}because of its ${w.what}" }
+    if w.by >= 0 {
+        let k = w.by.to_u64()
+        let at = b.place_of(mut s, k)
+        line.push("because of ${if k < names.len() { name_at(names[k], at) } else { "one around it" }}'s ${w.what}")
+    } else { line.push("because the one around it did") }
+    let fresh = [f.clone() for f in w.fresh if f != "children"]
+    line.push(if !w.changed.is_empty() { ", with changed props ${w.changed}" } else if !fresh.is_empty() { ", with the same props but a new ${listed(fresh)}" } else { ", with the same props" })
+    line
+}
+
+/// The counts since the profile began.
+fn Browser.renders(b: Browser, h: nt.script.Host) -> Option<nt.proto.Renders> needs { std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.script.Js } {
+    if !b.options.components { return .None }
+    let facts = nt.script.stop_components(h)?
+    let read: Result<Count, std.json.Bad> = try std.json.decode<Count>(facts.text)
+    let .Ok(count) = move read else { return .None }
+    if count.times == 0 { return .None }
+    let s = b.sources(h, facts.code.clone())
+    let components: Vec<nt.proto.Rendered> = []
+    for k in 0..count.components.len() {
+        let c = count.components[k]
+        let at = b.script_place_of(mut s, k, c.name)
+        let by: Option<nt.proto.RenderCause> = match c.by {
+            .Some(x) => .Some(nt.proto.RenderCause { at: if x.own { at.clone() } else { b.script_place_of(mut s, x.at, x.name) }, is_own: x.own, what: tidy(x.what), times: x.times })
+            .None => .None
+        }
+        components.push(nt.proto.Rendered { at: move at, times: c.times, idle: c.idle, same: c.same, is_memo: c.memo, fresh: [tidy(f) for f in c.fresh], by: move by })
+    }
+    .Some(nt.proto.Renders { updates: count.updates, times: count.times, idle: count.idle, components: move components })
+}
+
+priv fn Browser.script_place_of(b: Browser, mut s: Sources, k: u64, name: str) -> nt.proto.ScriptPlace needs { std.sys.Fs, std.sys.Clock, nt.net.Fetcher } {
+    let at = b.place_of(mut s, k)
+    nt.proto.ScriptPlace { function: tidy(name_at(name, at)), place: match at { .Some(p) => tidy(p.place), .None => "" } }
+}
+
+/// As a build shortens names.
+priv fn is_short(name: str) -> bool { name.len() <= 2 }
+
+/// `a, b and c`.
+priv fn listed(names: Vec<str>) -> str {
+    let last = names.len() - 1
+    if last == 0 { names[0].clone() } else { "${std.text.join(names[0..last].to_vec(), ", ")} and ${names[last]}" }
+}
+
+/// The source has the name that a build made one letter of, or that an arrow function doesn't know.
+priv fn name_at(name: str, at: Option<SourcePlace>) -> str {
+    let in_source = match at { .Some(p) => p.name.clone(), .None => "" }
+    if !is_short(name) || in_source.is_empty() { if name.is_empty() { "(no name)" } else { name.clone() } } else { in_source }
+}
+
+/// The page chooses all names, and none of them may look like a line of the answer.
+priv fn tidy(text: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    let some = text[0..std.text.floor_char_boundary(text, std.num.min(text.len(), 400))]
+    for i in 0..some.len() {
+        if some.byte(i) >= ' ' && some.byte(i) != 127 { continue }
+        out.push(some[from..i])
+        out.push(" ")
+        from = i + 1
+    }
+    out.push(some[from..])
+    out.replace("\u{2028}", " ").replace("\u{2029}", " ")
+}
+
+/// Where the function `k` was written. None for one that is not from a script.
+priv fn Browser.place_of(b: Browser, mut s: Sources, k: u64) -> Option<SourcePlace> needs { std.sys.Fs, std.sys.Clock, nt.net.Fetcher } {
+    if k >= s.code.len() { return .None }
+    let at = s.code[k].at.clone()?
+    .Some(b.source_place(mut s, at.url, at.line, at.column))
+}
+
+/// Where an element was written, as a development build of React notes: up to 18 with the file, from 19 on with the stack of the call.
+priv fn Browser.written_at(b: Browser, mut s: Sources, w: Written) -> Option<SourcePlace> needs { std.sys.Fs, std.sys.Clock, nt.net.Fetcher } {
+    if w.file is .Some(f) { return .Some(SourcePlace { place: "${short(s, f)}:${w.line ?? 0}", name: "", is_library: f.contains("/node_modules/") }) }
+    let .Some(stack) = w.stack else { return .None }
+    let calls: u32 = 0
+    for l in stack.split("\n") {
+        let text = l.trim()
+        if !text.starts_with("at ") { continue }
+        calls += 1
+        // The first call is React's own, which makes the element.
+        if calls == 1 { continue }
+        let .Some((url, line, column)) = place_in(text) else { return .None }
+        return .Some(b.source_place(mut s, url, line, column))
+    }
+    .None
+}
+
+/// `at App (http://localhost/src/App.tsx:28:21)`, or without a name and parentheses.
+priv fn place_in(call: view str) -> Option<(str, u32, u32)> {
+    let text = call[3..]
+    if text.ends_with(")") {
+        if !text.contains(" (") { return .None }
+        let open = text.find(" (") ?? 0
+        text = text[open + 2..text.len() - 1]
+    }
+    let (before, column) = cut_number(text)?
+    let (url, line) = cut_number(before)?
+    .Some((url.to_owned(), line, column))
+}
+
+/// `a:12` as `a` and 12.
+priv fn cut_number(text: view str) -> Option<(view str, u32)> from { text } {
+    let i = text.len()
+    while i > 0 && text.byte(i - 1) >= '0' && text.byte(i - 1) <= '9' { i -= 1 }
+    if i == text.len() || text.len() - i > 9 || i < 2 || text.byte(i - 1) != ':' { return .None }
+    let n: u32 = 0
+    for k in i..text.len() { n = n * 10 + (text.byte(k) - '0').to_u32() }
+    .Some((text[0..i - 1], n))
+}
+
+priv fn Browser.source_place(b: Browser, mut s: Sources, url: str, line: u32, column: u32) -> SourcePlace needs { std.sys.Fs, std.sys.Clock, nt.net.Fetcher } {
+    let is_library = url.contains("/node_modules/")
+    // Nobody edits a library, so its map isn't worth a request.
+    if !is_library {
+        let k = b.map_for(mut s, url)
+        if s.maps[k].1 is .Some(m) && m.original(line, column) is .Some(o) {
+            let base = s.map_base(url)
+            let full = match nt.net.Url.parse(o.source, base) { .Some(u) => u.href(), .None => o.source.clone() }
+            return SourcePlace { place: "${short(s, full)}:${o.line}", name: o.name.clone(), is_library: o.is_ignored || full.contains("/node_modules/") }
+        }
+    }
+    SourcePlace { place: "${short(s, url)}:$line", name: "", is_library }
+}
+
+/// The place in `maps` of the map of a script.
+priv fn Browser.map_for(b: Browser, mut s: Sources, url: str) -> u64 needs { std.sys.Fs, std.sys.Clock, nt.net.Fetcher } {
+    if s.maps.find_index({ m => m.0 == url }) is .Some(k) { return k }
+    let named = s.map_name(url)
+    let map: Option<nt.inspect.SourceMap> = .None
+    if !named.is_empty() && nt.net.Url.parse(named, nt.net.Url.parse(url, .None)) is .Some(at) {
+        if b.fetch_map(at, s.page, s.until) is .Some(text) { map = nt.inspect.SourceMap.read(text) }
+    }
+    s.maps.push((url.clone(), move map))
+    s.maps.len() - 1
+}
+
+/// What the script says about its map.
+priv fn Sources.map_name(s: Sources, url: str) -> str {
+    for c in s.code { if !c.map.is_empty() && c.at is .Some(at) && at.url == url { return c.map.clone() } }
+    ""
+}
+
+/// What the names of sources in a map are relative to.
+priv fn Sources.map_base(s: Sources, url: str) -> Option<nt.net.Url> {
+    let script = nt.net.Url.parse(url, .None)
+    let named = s.map_name(url)
+    if named.starts_with("data:") { return script }
+    nt.net.Url.parse(named, script)
+}
+
+/// Reads a source map. The page doesn't see the request, and neither does the list of its requests. A page can name any address, so only a local one gets at files, and others get no cookies.
+priv fn Browser.fetch_map(b: Browser, url: nt.net.Url, page: nt.net.Url, until: u64) -> Option<str> needs { std.sys.Fs, std.sys.Clock, nt.net.Fetcher } {
+    if !(url.is_http() || url.scheme == "data" || url.scheme == "file" && page.scheme == "file") { return .None }
+    let owner = b.new_owner()
+    let ask = nt.net.Ask.get(url, .Other, owner, page)
+    ask.credentials = .SameOrigin
+    let slot = Option.Some(move ask)
+    let body = b.net.with() { mut s =>
+        let .Some(ask) = std.mem.take(mut slot) else { return Option.None<Vec<u8>> }
+        let id = s.start(ask)
+        let got: Option<Vec<u8>> = .None
+        loop {
+            for n in move s.take_news(owner) {
+                match move n {
+                    .Loaded { head, body, .. } => {
+                        if head.status < 400 { got = .Some(move body) }
+                        id = nt.net.RequestId { raw: 0 }
+                    }
+                    .Failed { .. } => { id = nt.net.RequestId { raw: 0 } }
+                    _ => {}
+                }
+            }
+            let now = std.sys.Clock.now()
+            if id.raw == 0 || now >= until { break }
+            let _ = s.step(until - now)
+        }
+        s.cancel_all(owner)
+        s.close_owner(owner)
+        got
+    } ?? .None
+    match move body { .Some(bytes) => .Some(std.text.from_utf8_lossy(bytes)), .None => .None }
+}
+
+/// An address as a person would name the file: from the folder of the project or the root of the page's server.
+priv fn short(s: Sources, url: str) -> str {
+    let text: str = url[0..url.find("?") ?? url.len()]
+    if text.is_empty() { return "(evaluated)" }
+    // Bundlers make addresses such as `webpack://shop/./src/a.js`, `webpack-internal:///(app)/./src/a.js` and `turbopack:///[project]/src/a.js`.
+    for mark in ["/./", "[project]/"] {
+        if text.contains("pack") && text.contains(":/") && text.contains(mark) { return "${text[(text.find(mark) ?? 0) + mark.len()..]}" }
+    }
+    if text.starts_with("webpack://") && text[10..].contains("/") { return "${text[10 + (text[10..].find("/") ?? 0) + 1..]}" }
+    let root = if s.page.is_http() { match nt.net.Url.parse("/", .Some(s.page.clone())) { .Some(u) => u.href(), .None => "" } } else { match nt.net.Url.parse(".", .Some(s.page.clone())) { .Some(u) => u.href(), .None => "" } }
+    for from in [root, "${s.cwd}/", s.root.clone()] {
+        if from.len() > 1 && text.starts_with(from) { return "${text[from.len()..]}" }
+    }
+    if text.len() > 200 { "${text[0..std.text.floor_char_boundary(text, 200)]}" } else { text }
+}
+
+test "the calls of a stack are read" {
+    assert place_in("at App (http://localhost:5219/src/App.tsx?t=1:28:21)") == .Some(("http://localhost:5219/src/App.tsx?t=1", 28, 21))
+    assert place_in("at http://a.test/b.js:3:4") == .Some(("http://a.test/b.js", 3, 4))
+    assert place_in("at new Promise (<anonymous>)").is_none() && place_in("at ").is_none() && place_in("at :1:2").is_none()
+}
