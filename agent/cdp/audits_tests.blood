@@ -1,0 +1,140 @@
+namespace nt.cdp
+
+/// Sends a command of the page's session and gives back what came for the driver.
+priv fn call(mut s: Server, link: u32, session: str, method: str, params: str) -> str {
+    std.text.join(say(mut s, link, "{\"id\":9,\"method\":\"$method\",\"params\":{$params},\"sessionId\":\"$session\"}"), "\n")
+}
+
+test "auditors get their domains, and hear what can't be changed" {
+    let s = server()
+    let (link, session, tab) = with_page(mut s)
+    let _ = commands(mut s)
+    for m in ["Audits.enable", "Audits.disable", "Animation.enable", "Log.startViolationsReport", "Emulation.clearIdleOverride", "Target.getDevToolsTarget"] {
+        assert call(mut s, link, session, m, "") == "{\"id\":9,\"result\":{},\"sessionId\":\"$session\"}"
+    }
+    assert call(mut s, link, session, "Animation.setPlaybackRate", "\"playbackRate\":2").contains("not supported")
+    assert call(mut s, link, session, "Emulation.setEmulatedVisionDeficiency", "\"type\":\"blurredVision\"").contains("Only none")
+    assert call(mut s, link, session, "Audits.checkContrast", "").contains("wasn't found")
+
+    let _ = call(mut s, link, session, "Page.setDocumentContent", "\"frameId\":\"$tab\",\"html\":\"<p>\"")
+    assert call(mut s, link, session, "Page.setDocumentContent", "\"frameId\":\"x\",\"html\":\"<p>\"").contains("No frame for given id found")
+    let _ = call(mut s, link, session, "Storage.clearDataForOrigin", "\"origin\":\"http://a.test\",\"storageTypes\":\"cookies, indexeddb\"")
+    let _ = call(mut s, link, session, "DOM.pushNodeByPathToFrontend", "\"path\":\"1,HTML\"")
+    let sent = commands(mut s)
+    assert [c.command.clone() for c in sent] == [.WriteDocument { frame: 0, html: "<p>" }, .ClearStorage { origin: "http://a.test", kinds: ["cookies", "indexeddb"] }, .Walk { path: "1,HTML" }]
+}
+
+test "a file that a driver loads is read as a stream, and a bad status is a failure" {
+    let s = server()
+    let (link, session, _) = with_page(mut s)
+    let _ = commands(mut s)
+    let ask = "\"url\":\"http://a.test/robots.txt\",\"options\":{\"disableCache\":true,\"includeCredentials\":false}"
+    let _ = call(mut s, link, session, "Network.loadNetworkResource", ask)
+    let c = commands(mut s)
+    assert c[0].command == .Fetch { url: "http://a.test/robots.txt", cookies: false, fresh: true }
+    s.reply(nt.proto.Reply { id: c[0].id, answer: .Fetched { status: 200, headers: [nt.proto.NetHeader { name: "a", value: "b" }], error: "" }, blob: std.bytes.of_str("hi") })
+    assert heard(mut s)[0].contains("{\"resource\":{\"success\":true,\"httpStatusCode\":200,\"headers\":{\"a\":\"b\"},\"stream\":\"1\"}}")
+    assert call(mut s, link, session, "IO.read", "\"handle\":\"1\"").contains("\"data\":\"aGk=\"")
+
+    let _ = call(mut s, link, session, "Network.loadNetworkResource", ask)
+    s.reply(nt.proto.Reply { id: commands(mut s)[0].id, answer: .Fetched { status: 404, headers: [], error: "" }, blob: [1] })
+    assert heard(mut s)[0].contains("{\"success\":false,\"netErrorName\":\"net::ERR_HTTP_RESPONSE_CODE_FAILURE\",\"httpStatusCode\":404,\"headers\":{}}")
+    let _ = call(mut s, link, session, "Network.loadNetworkResource", ask)
+    s.reply(nt.proto.Reply { id: commands(mut s)[0].id, answer: .Fetched { status: 0, headers: [], error: "net::ERR_FAILED" }, blob: [] })
+    assert heard(mut s)[0].contains("{\"success\":false,\"netErrorName\":\"net::ERR_FAILED\"}")
+}
+
+test "bodies of requests stay for a while, and blocked addresses go to the page" {
+    let s = server()
+    let (link, session, _) = with_page(mut s)
+    let _ = call(mut s, link, session, "Network.enable", "")
+    let _ = commands(mut s)
+    for (number, size) in [(3u64, 2u64), (4, MAX_POSTS), (5, 1)] {
+        s.event(nt.proto.Event { page: 1, at: 1.0, kind: .Net { request: number, document: 0, frame: 0, news: .Sent { url: "http://a.test/", method: "POST", headers: [], kind: "Fetch", after: .None, posts: true, wall: 1.0 } }, blob: Vec.filled(size, 'x') })
+    }
+    // Only so much is kept.
+    assert [x.request for x in s.posts] == [5]
+    let _ = heard(mut s)
+    assert call(mut s, link, session, "Network.getRequestPostData", "\"requestId\":\"1.5\"").contains("{\"postData\":\"x\",\"base64Encoded\":false}")
+    assert call(mut s, link, session, "Network.getRequestPostData", "\"requestId\":\"1.3\"").contains("No post data available")
+
+    assert call(mut s, link, session, "Network.setBlockedURLs", "\"urlPatterns\":[{\"urlPattern\":\"*\",\"block\":true}]").contains("not supported")
+    let _ = call(mut s, link, session, "Network.setBlockedURLs", "\"urls\":[\"*.js\"]")
+    assert commands(mut s)[0].command is .NetSettings { blocked, .. } && blocked == ["*.js"]
+}
+
+priv fn at(mut s: Server, at: f64, move kind: nt.proto.EventKind) -> Vec<str> {
+    s.event(nt.proto.Event { page: 1, at, kind: move kind, blob: [] })
+    heard(mut s)
+}
+
+test "the first paint is told to those who audit, and a way back never finds the old document" {
+    let s = server()
+    let (link, session, tab) = with_page(mut s)
+    let _ = commands(mut s)
+    let _ = call(mut s, link, session, "Page.enable", "")
+    let _ = call(mut s, link, session, "Page.setLifecycleEventsEnabled", "\"enabled\":true")
+    assert commands(mut s).is_empty()
+    let _ = call(mut s, link, session, "Audits.enable", "")
+    let _ = call(mut s, link, session, "Audits.enable", "")
+    assert [c.command.clone() for c in commands(mut s)] == [.WatchPaints]
+    let came = at(mut s, 1.0, .Committed { document: 2, url: "http://a.test/", mime: "text/html", stays: false, returns: true })
+    assert came.any({ m => m.contains("Page.backForwardCacheNotUsed") && m.contains("\"frameId\":\"$tab\",\"notRestoredExplanations\":[]") })
+    assert at(mut s, 2.0, .Painted { document: 2, content: false })[0].contains("\"name\":\"firstPaint\",\"timestamp\":2")
+    assert at(mut s, 2.0, .Painted { document: 2, content: true })[0].contains("\"name\":\"firstContentfulPaint\"")
+    assert at(mut s, 2.0, .Painted { document: 1, content: true }).is_empty()
+}
+
+test "targets have titles, and who filters by itself hears of the browser" {
+    let s = server()
+    let (link, _, tab) = with_page(mut s)
+    let _ = commands(mut s)
+    let _ = say(mut s, link, "{\"id\":3,\"method\":\"Target.createTarget\",\"params\":{\"url\":\"about:blank\"}}")
+    let _ = commands(mut s)
+    assert say(mut s, link, "{\"id\":4,\"method\":\"Target.getTargets\"}").is_empty()
+    let asked = commands(mut s)
+    assert [(c.page, c.command.clone()) for c in asked] == [(1, .Title), (2, .Title)]
+    s.reply(nt.proto.Reply { id: asked[0].id, answer: .Text { text: "Shop" }, blob: [] })
+    assert heard(mut s).is_empty()
+    // The other page closed meanwhile.
+    s.reply(nt.proto.Reply { id: asked[1].id, answer: .Failed { failure: nt.proto.Failure { code: "no_page", message: "", hint: "" } }, blob: [] })
+    let all = heard(mut s)
+    assert all.len() == 1 && all[0].contains("\"targetId\":\"$tab\",\"type\":\"page\",\"title\":\"Shop\"") && all[0].contains("\"title\":\"about:blank\"")
+
+    let say_of = "{\"id\":5,\"method\":\"Target.setDiscoverTargets\",\"params\":{\"discover\":"
+    assert say(mut s, link, "${say_of}true}}").len() == 3
+    let _ = say(mut s, link, "${say_of}false}}")
+    assert say(mut s, link, "${say_of}true,\"filter\":[{\"type\":\"browser\",\"exclude\":true},{}]}}").len() == 3
+    let _ = say(mut s, link, "${say_of}false}}")
+    let news = say(mut s, link, "${say_of}true,\"filter\":[{}]}}")
+    assert news.len() == 4 && news[0].contains("\"type\":\"browser\"")
+}
+
+test "a timeline has requests and pictures" {
+    let s = server()
+    let (link, session, tab) = with_page(mut s)
+    let _ = commands(mut s)
+    let _ = say(mut s, link, "{\"id\":3,\"method\":\"Tracing.start\",\"params\":{\"categories\":\"-*,$PICTURES\"},\"sessionId\":\"$session\"}")
+    let began = commands(mut s)
+    assert began.any({ c => c.command == .Observe { on: true } }) && began.any({ c => c.command == .StartTrace }) && began.any({ c => c.command is .StartCast { format: .Jpeg, .. } })
+    let _ = at(mut s, 1.0, .Navigating { document: 1, url: "http://a.test/" })
+    let _ = at(mut s, 1.0, .Net { request: 7, document: 1, frame: 0, news: .Sent { url: "http://a.test/", method: "GET", headers: [], kind: "Document", after: .None, posts: false, wall: 9.0 } })
+    let _ = at(mut s, 1.5, .Net { request: 7, document: 1, frame: 0, news: .Received { bytes: 30 } })
+    let _ = at(mut s, 2.0, .Net { request: 7, document: 1, frame: 0, news: .Finished { received: 20 } })
+    let _ = at(mut s, 2.0, .Committed { document: 1, url: "http://a.test/", mime: "text/html", stays: false })
+    s.event(nt.proto.Event { page: 1, at: 2.5, kind: .Shown { frame: 4, width: 800.0, height: 600.0, scroll_x: 0.0, scroll_y: 0.0, wall: 9.0 }, blob: std.bytes.of_str("hi") })
+    // Nobody else watches the page, and the next picture waits for this.
+    assert heard(mut s).is_empty() && commands(mut s)[0].command == .AckCast { frame: 4 }
+    let _ = say(mut s, link, "{\"id\":4,\"method\":\"Tracing.end\",\"sessionId\":\"$session\"}")
+    let end = commands(mut s)
+    let loader = "0123456789ABCD4C0000000100000001"
+    assert end[0].command == .StopTrace { frame: tab, documents: [nt.proto.TraceDocument { loader: loader.clone(), at: 1.0 }] }
+    s.reply(nt.proto.Reply { id: end[0].id, answer: .Done, blob: std.bytes.of_str("{}") })
+    let text = std.text.join(heard(mut s), "\n")
+    for part in [
+        "\"name\":\"ResourceSendRequest\",\"cat\":\"devtools.timeline\",\"ph\":\"I\",\"pid\":2,\"tid\":2,\"ts\":1000000"
+        "\"requestId\":\"$loader\",\"didFail\":false,\"encodedDataLength\":20,\"decodedBodyLength\":30,\"finishTime\":2"
+        "\"frame_sequence\":4,\"source_id\":1,\"snapshot\":\"aGk=\""
+    ] { assert text.contains(part) }
+    assert commands(mut s).any({ c => c.command is .StopCast })
+}

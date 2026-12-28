@@ -7,6 +7,10 @@
 - **Popup sign-ins** no longer hang an agent when the login window closes itself.
 - **Dialogs**: `accept` in `act` says yes to a `confirm()` or answers a `prompt()`. Every answer names the dialogs that opened.
 - **Downloads** are saved to a temporary folder, and the answer has the path.
+- **Puppeteer** works: set `executablePath`, or connect to `nosferatab serve`.
+- **Lighthouse** and **Chrome DevTools MCP** work. They can't slow the network or the CPU down yet.
+- Traces have requests and screenshots, so Chrome DevTools shows them.
+- An empty 404 or 500 answer is an empty page, no longer an error.
 
 ## 0.1.0
 

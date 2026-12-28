@@ -1,0 +1,128 @@
+/// What Puppeteer and Lighthouse ask for beside what Playwright does. Chromium changes much about a page here that this
+/// browser doesn't have. Such a method succeeds when it asks for the usual state, and says what is missing otherwise.
+namespace nt.cdp
+
+/// A body that [[Server]] keeps for `Network.getRequestPostData`.
+priv struct Post { page: u32, request: u64, bytes: Vec<u8> }
+
+/// How much of them is kept for all pages.
+priv const MAX_POSTS: u64 = 8 << 20
+
+priv fn is_for_audits(method: view str) -> bool {
+    for d in ["Audits.", "Animation.", "Storage."] { if method.starts_with(d) { return true } }
+    method is "Page.setDocumentContent" | "Log.startViolationsReport" | "Log.stopViolationsReport" | "Emulation.setIdleOverride" | "Emulation.clearIdleOverride" | "Emulation.setEmulatedVisionDeficiency"
+}
+
+fn Server.audit_call(mut s: Server, link: u32, i: u64, t: u64, r: Request, p: std.json.Cursor) -> Reply fails { Refusal } {
+    let page = s.tabs[t].page
+    match r.method {
+        "Page.setDocumentContent" => {
+            let .Some(frame) = frame_named(s.tabs[t], text_param(p, "frameId")?) else { fail refuse_with("No frame for given id found") }
+            s.ask(r, link, page, .WriteDocument { frame, html: text_param(p, "html")? }, .Empty)
+            .Later
+        }
+        // No issue is ever reported: `Audits.issueAdded` never comes.
+        "Audits.enable" | "Audits.disable" => {
+            s.sessions[i].audits = r.method == "Audits.enable"
+            s.watch_paints(t)
+            ok()
+        }
+        // The log has no violations either.
+        "Log.startViolationsReport" | "Log.stopViolationsReport" => ok()
+        // Nor do events tell of animations.
+        "Animation.enable" | "Animation.disable" => ok()
+        "Animation.getPlaybackRate" => .Now { result: "{\"playbackRate\":1}" }
+        "Animation.setPlaybackRate" => {
+            if number_or(p, "playbackRate", 0.0)? != 1.0 { fail refuse_with("Other rates than 1 are not supported") }
+            ok()
+        }
+        "Emulation.clearIdleOverride" => ok()
+        "Emulation.setIdleOverride" => { fail refuse_with("Pages can't ask whether somebody is there, so there is nothing to change") }
+        "Emulation.setEmulatedVisionDeficiency" => {
+            if text_param(p, "type")? != "none" { fail refuse_with("Only none is supported") }
+            ok()
+        }
+        "Storage.getStorageKeyForFrame" => {
+            let .Some(frame) = frame_named(s.tabs[t], text_param(p, "frameId")?) else { fail refuse_with("Frame tree node for given frame not found") }
+            let url = match frame_at(s.tabs[t], frame) { .Some(k) => s.tabs[t].frames[k].url.clone(), .None => s.tabs[t].url.clone() }
+            .Now { result: "{\"storageKey\":${quoted("${origin_of(url)}/")}}" }
+        }
+        "Storage.clearDataForOrigin" | "Storage.clearDataForStorageKey" => {
+            let kinds: Vec<str> = [k.trim().clone() for k in text_param(p, "storageTypes")?.split(",")]
+            s.ask(r, link, page, .ClearStorage { origin: text_param(p, if r.method.ends_with("Key") { "storageKey" } else { "origin" })?, kinds }, .Empty)
+            .Later
+        }
+        "Storage.getUsageAndQuota" => {
+            s.ask(r, link, page, .StorageUse { origin: text_param(p, "origin")? }, .StorageUse)
+            .Later
+        }
+        _ => { fail no_method(r.method) }
+    }
+}
+
+priv fn storage_use(files: u64, caches: u64, databases: u64, quota: u64) -> str {
+    let out = "{\"usage\":${files + caches + databases},\"quota\":$quota,\"overrideActive\":false,\"usageBreakdown\":["
+    let parts = [("file_systems", files), ("indexeddb", databases), ("cache_storage", caches), ("service_workers", 0u64)]
+    for k in 0..parts.len() {
+        if k > 0 { out.push(",") }
+        out.push("{\"storageType\":\"${parts[k].0}\",\"usage\":${parts[k].1}}")
+    }
+    out.push("]}")
+    out
+}
+
+priv fn is_good(status: u32) -> bool { status >= 200 && status < 300 }
+
+/// The answer of `Network.loadNetworkResource`. Any other status than a good one counts as an error, as in Chromium.
+priv fn resource(status: u32, headers: [nt.proto.NetHeader], error: str, stream: str) -> str {
+    let out = "{\"resource\":{\"success\":${is_good(status)}"
+    let name = if error.is_empty() && !is_good(status) { "net::ERR_HTTP_RESPONSE_CODE_FAILURE" } else { error }
+    if !name.is_empty() { out.push(",\"netErrorName\":${quoted(name)}") }
+    if status > 0 { out.push(",\"httpStatusCode\":$status,\"headers\":${headers_json(headers)}") }
+    if !stream.is_empty() { out.push(",\"stream\":\"$stream\"") }
+    out.push("}}")
+    out
+}
+
+/// Makes a file that the driver reads with IO.read, and answers its name.
+fn Server.open_stream(mut s: Server, link: u32, blob: [u8]) -> str {
+    s.last_stream += 1
+    let id = "${s.last_stream}"
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(blob)
+    s.streams.push(Stream { id: id.clone(), link, bytes, at: 0 })
+    id
+}
+
+/// Keeps the body of a request, and lets go of the oldest ones.
+fn Server.keep_post(mut s: Server, page: u32, request: u64, body: [u8]) {
+    s.posts.retain({ x => x.page != page || x.request != request })
+    if body.len() > MAX_POSTS { return }
+    s.posts.push(Post { page, request, bytes: body.to_vec() })
+    let size: u64 = 0
+    for x in s.posts { size += x.bytes.len() }
+    while size > MAX_POSTS {
+        size -= s.posts[0].bytes.len()
+        let _ = s.posts.try_remove(0)
+    }
+}
+
+/// A list of texts, or of objects that have one called `within`.
+priv fn read_texts(p: std.json.Cursor, name: str, within: Option<str>) -> Vec<str> fails { Refusal } {
+    let out: Vec<str> = []
+    let given: Result<Option<std.json.Cursor>, std.json.Bad> = try p.opt_field(name)
+    let .Ok(got) = given else { fail bad(name) }
+    let .Some(list) = got else { return out }
+    try {
+        while list.next_elem()? is .Some(x) { out.push(match within { .Some(key) => x.str_or(key, "")?, .None => x.as_str()? }) }
+    } catch { std.json.Bad { .. } => { fail bad(name) } }
+    out
+}
+
+/// Finding the first paint costs a layout, so only those hear of it who also ask for audits.
+fn Server.watch_paints(mut s: Server, t: u64) {
+    let page = s.tabs[t].page
+    if s.tabs[t].paints || s.tabs[t].is_service || !s.sessions.any({ x => x.page == page && x.lifecycle }) || !s.sessions.any({ x => x.page == page && x.audits }) { return }
+    s.tabs[t].paints = true
+    s.command(page, .WatchPaints)
+}
