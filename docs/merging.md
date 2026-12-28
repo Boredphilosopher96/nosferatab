@@ -6,7 +6,7 @@ For whoever merges, people and agents. Code rules are in [AGENTS.md](../AGENTS.m
 
 | Your change touches | What it waits for | How it merges |
 |---|---|---|
-| Only docs, skills, the website, CI itself, or tools no test starts | Nothing: `linux-x64` is green within a minute | `tools/merge.sh`, without the queue. A round the queue is testing restarts |
+| Only docs, skills, the website, CI itself, or tools no test starts | Nothing: `linux-x64` is green within a minute | `tools/merge.sh`, without the queue |
 | The engine, the driver or the program | The Linux tests its files can affect | `tools/merge.sh`, through the queue |
 | `native/`, `.github/actions/native/`, `workspace.blood` or `tools/install-blood.sh` | Linux, and macOS: GitHub's runner, or a full pass on the maintainer's Mac on the very commit merged | `tools/merge.sh`, with `--mac-tested COMMIT` for a Mac pass |
 | `.github/` or `tools/merge.sh` | Linux | The design thread reads and merges it, since these decide what the queue does |
@@ -61,7 +61,7 @@ a change needs; an unknown file needs both.
 | `linux code`: check, lint, all tests | when a package can change | the same, but not again for files that passed | only when these files have not passed |
 | `linux program`: Playwright, sign-ins, examples, every fixture | when the program or `harness/`, `examples/`, `tools/` can change | the same | the same |
 | A part of the web platform tests | with `linux program` | no | with `linux program` |
-| Crashes, an agent's session, instruction counts | no | no | yes |
+| Crashes, an agent's session, instruction counts | trains (`train-N`) | with `linux program` | unless the queue did it |
 | macOS | label `macos`, or a change to how the libraries are built there | no | by hand |
 | `conformance`: the harness itself | changed fixtures, or all when the runner changed | no | no |
 
