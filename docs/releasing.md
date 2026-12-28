@@ -6,11 +6,12 @@ For whoever publishes a version. A release is a GitHub release `vVERSION` and on
 1. Raise `VERSION` in `app/run.blood`, add `## VERSION` to `CHANGELOG.md`, and merge both. The changelog's text becomes the
    release notes.
 2. Publish the release, in one of two ways:
-   - **GitHub's Mac:** start the workflow "release build" on `main` with "publish" on. It builds, tries the program and
-     Homebrew, and then publishes, in about 20 minutes. GitHub cancels it after 15 minutes when no Mac is free. Don't
+   - **GitHub's Mac:** start the workflow "release build" on `main` with "publish" on. It builds for macOS and Linux, tries
+     both programs and Homebrew, and then publishes, in about 20 minutes. GitHub cancels it after 15 minutes when no Mac is free. Don't
      queue it again and again; take the other way.
    - **Your Mac:** `BREW_TRIAL=~/brew-trial tools/homebrew/try-release.sh COMMIT` does the same work and prints where the
-     archive is. `tools/homebrew/publish.sh ARCHIVE COMMIT` checks it, and with `--write` publishes it.
+     archive is. On Linux `tools/release.sh` builds the other one, and `tools/linux-test.sh` tries it on clean systems.
+     `tools/homebrew/publish.sh --linux LINUX-ARCHIVE ARCHIVE COMMIT` checks both, and with `--write` publishes them.
 3. `tools/homebrew/add-to-tap.sh VERSION` shows what it would write. With `--write` it adds or updates `nosferatab.rb`, as
    one commit, and touches nothing else in the tap.
 4. Try it: `brew install boredphilosopher96/tap/nosferatab`, or `brew upgrade nosferatab`, then `nosferatab doctor`.

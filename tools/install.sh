@@ -34,7 +34,7 @@ case "$(uname -sm)" in
   "Darwin x86_64")
     [ "$(sysctl -n sysctl.proc_translated 2>/dev/null)" != 1 ] || stop "this terminal runs under Rosetta" "open one that doesn't, or run: arch -arm64 $0"
     stop "this Mac has an Intel chip, and nosferatab needs an M chip" ;;
-  "Linux x86_64") echo "install: on Linux nosferatab is for development only" >&2 ;;
+  "Linux x86_64") [ $from != ci ] || stop "--from-ci has builds for macOS only" "take the archive of a release" ;;
   *) stop "nosferatab doesn't run on $(uname -sm)" ;;
 esac
 
@@ -99,9 +99,10 @@ mv -f "$to/.nosferatab.new" "$to/nosferatab"
 to=$(cd "$to" && pwd)
 
 echo "installed $("$to/nosferatab" --version) in $to"
+if [ "$(uname -s)" = Darwin ]; then profile="~/.zshrc"; else profile="~/.profile"; fi
 case ":$PATH:" in
   *":$to:"*) ;;
-  *) echo "$to is not in your PATH. Add this line to ~/.zshrc, and open a new terminal:"
+  *) echo "$to is not in your PATH. Add this line to $profile, and open a new terminal:"
      echo "  export PATH=\"$to:\$PATH\"" ;;
 esac
 echo

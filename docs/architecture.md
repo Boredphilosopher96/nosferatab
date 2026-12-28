@@ -376,30 +376,30 @@ corrupting memory.
 | Strings | UTF-8 in Blood; ASCII copies straight into V8. The DOM counts UTF-16, so bindings convert |
 | Skia | One call per tile with the whole display list as bytes |
 | Fonts and images | Owned by Skia and HarfBuzz; Blood holds ids |
-| TLS and HTTP | The system's libcurl, never Blood's unaudited TLS. `nt.net` follows redirects and keeps cookies, since interception and the request log need every step |
+| TLS and HTTP | libcurl, the system's on macOS and our own on Linux, never Blood's unaudited TLS. `nt.net` follows redirects and keeps cookies, since interception and the request log need every step |
 | `crypto.subtle` | BoringSSL at the pinned Chromium's commit (`native/crypto`); keys cross as bytes |
 | Memory | Whoever allocates frees; buffers are lent for one call |
 | Unsafe code | `std.Unsafe`, C and C++ only in `native/*` |
 | Assembly | None: five routines were measured on the M1 and none sped up a whole step. Try `std.simd` first |
 
-### What if the next machine isn't a Mac?
+### What depends on the machine?
 
-We ship for an arm64 Mac and tune only for it. The costly part of a port is the unwritten assumption, so everything that
+We ship for macOS on arm64 and Linux on x86-64. The costly part of a port is the unwritten assumption, so everything that
 depends on one machine sits behind a small interface with a portable version and a test that both agree:
 
-| What depends on the machine | The interface | On the Mac | The portable one | What must be equal |
+| What depends on the machine | The interface | On macOS | On Linux | What must be equal |
 |---|---|---|---|---|
 | Assembly, once we have some | A C header in `native/` | arm64 | plain C | Every byte |
 | SIMD | `std.simd`, up to 32 bytes wide | NEON, by the compiler | A loop over single values | Every byte |
 | Raster | `nt.paint.Raster` | Skia on the CPU | The same. `Raster.Plain` only fills rectangles, for tests | Every pixel, also from a GPU that joins later |
 | Video | `nt.capture.VideoEncoder` | VideoToolbox | `VideoEncoder.Plain`, which doesn't compress | Size, times and number of frames. Lossy pictures differ |
 | Waiting | `native/poll/nt_poll.h` | kqueue | epoll | Which events come |
-| HTTP and TLS | `nt.net.Fetcher` | The system's libcurl, and `nt_http.c` for loopback | The same | What the page gets |
-| Installed fonts | The font calls in `nt_sk.h` | CoreText | fontconfig and FreeType | Only the rules. The fonts are others |
+| HTTP and TLS | `nt.net.Fetcher` | libcurl, and `nt_http.c` for loopback | The same | What the page gets |
+| Installed fonts | The font calls in `nt_sk.h` | CoreText | fontconfig and FreeType, both inside the program | Only the rules. The fonts are others |
 | Sandbox, key store, folders | `native/guard` | Seatbelt, Keychain | None, and a key in a file | Nothing. It must say what is missing |
 
 The machine is chosen at build time (`Link` in `package.blood`, `@target(os: ...)`, `std.os.target()`, `#if` in C), so
-the M1 pays nothing at run time. What pages see (user agent, default fonts) belongs in per-system tables, not conditions.
+nothing is decided at run time. What pages see (user agent, default fonts) belongs in per-system tables, not conditions.
 `native/deps/build.sh` turns off fused multiply-add for C++, since one bit can move a pixel. We rely on 64-bit addresses,
 little-endian numbers and threads, not on page size, cache line size or unused address bits.
 

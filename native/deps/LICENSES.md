@@ -25,7 +25,7 @@ use in a program under the MIT license.
 | In that archive: FreeType, on Linux | Skia's `third_party` | FreeType License. Portions of this software are copyright The FreeType Project, all rights reserved |
 | HarfBuzz 13.1 | skia-builder archive | [Old MIT](https://github.com/harfbuzz/harfbuzz/blob/main/COPYING) |
 | ICU 78.2 and its data | skia-builder archive | Unicode License v3 |
-| BoringSSL at the commit of Chromium 161, without its TLS part | [google/boringssl](https://github.com/google/boringssl), compiled here | [Apache 2.0](https://github.com/google/boringssl/blob/main/LICENSE) |
+| BoringSSL at the commit of Chromium 161, with its TLS part only on Linux | [google/boringssl](https://github.com/google/boringssl), compiled here | [Apache 2.0](https://github.com/google/boringssl/blob/main/LICENSE) |
 | In it: fiat-crypto | [mit-plv/fiat-crypto](https://github.com/mit-plv/fiat-crypto) | Apache 2.0, MIT or BSD 1-Clause |
 | Brotli's decoder at the commit of Chromium 161 | [google/brotli](https://github.com/google/brotli), compiled here | [MIT](https://github.com/google/brotli/blob/master/LICENSE) |
 | Zstandard's decoder at the commit of Chromium 161 | [facebook/zstd](https://github.com/facebook/zstd), compiled here | [BSD 3-Clause](https://github.com/facebook/zstd/blob/dev/LICENSE) |
@@ -36,4 +36,10 @@ use in a program under the MIT license.
 | In both: SPIRV-Tools, SPIRV-Headers, Vulkan-Headers | [Khronos](https://github.com/KhronosGroup) | Apache 2.0 and MIT |
 | In ANGLE: volk, VulkanMemoryAllocator, zlib, Abseil | GitHub, see `gl/build.sh` | MIT, MIT, zlib, Apache 2.0 |
 | In ANGLE: xxHash, and the shaders for ETC textures and mipmaps | ANGLE's `third_party` | BSD 2-Clause, MIT, MIT |
-| libcurl | The operating system's own copy | [curl license](https://curl.se/docs/copyright.html) |
+| On macOS: libcurl | The operating system's own copy | [curl license](https://curl.se/docs/copyright.html) |
+| On Linux: curl 8.24 | [curl/curl](https://github.com/curl/curl), compiled here | [curl license](https://curl.se/docs/copyright.html) |
+| On Linux: nghttp2 1.72 | [nghttp2/nghttp2](https://github.com/nghttp2/nghttp2), compiled here | [MIT](https://github.com/nghttp2/nghttp2/blob/master/COPYING) |
+| On Linux: zlib 1.4 | [madler/zlib](https://github.com/madler/zlib), compiled here | zlib |
+| On Linux: fontconfig at the commit of Chromium 161 | [fontconfig/fontconfig](https://github.com/fontconfig/fontconfig), compiled here | HPND, MIT and others that are as free |
+| On Linux: Expat at the commit of Chromium 161 | [libexpat/libexpat](https://github.com/libexpat/libexpat), compiled here | MIT |
+| On Linux: libstdc++ and libgcc | The compiler of the machine that builds the program | GPL 3 with the GCC Runtime Library Exception, which lets a program carry them under its own license |

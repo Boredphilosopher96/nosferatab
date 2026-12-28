@@ -6,12 +6,14 @@
 #                                  commit and with the settings of Chromium: native/deps/skia
 #   native/text/lib/libnt_text.a   HarfBuzz and ICU, behind nt_hb_* and nt_icu_*
 #   native/crypto/lib/libnt_crypto.a  BoringSSL's keys and ciphers at the commit of Chromium, behind nt_crypto_*
-#   native/tls/lib/libnt_unpack.a  Brotli's and Zstandard's decoders at the commits of Chromium, behind nt_unpack_*
+#   native/tls/lib/libnt_unpack.a  Brotli's and Zstandard's decoders at the commits of Chromium, behind nt_unpack_*,
+#                                  and on Linux curl with BoringSSL
+#   native/libc/lib                on Linux, the glibc that the program is linked against
 #
 # Each one is a single object file whose only visible symbols are the functions in its header. V8
 # and Skia bring different C++ runtimes and two copies of ICU, and this keeps them apart.
 #
-# Usage: native/deps/build.sh [v8] [skia] [text] [crypto] [tls]     (default: all)
+# Usage: native/deps/build.sh [v8] [skia] [text] [crypto] [tls] [libc]     (default: all)
 # Needs Clang, git, curl, unzip and, for V8, cargo. Downloads go to native/deps/cache, or to
 # $NT_DEPS_CACHE. A library is rebuilt only when something it is made from has changed.
 set -euo pipefail
@@ -47,10 +49,9 @@ locked() { # name field
 }
 
 # Downloads a pinned file and prints its path.
-file() {
-  local want url out
-  want=$(locked "$1" 3) url=$(locked "$1" 4)
-  out=$cache/$want
+file() { pinned "$(locked "$1" 3)" "$(locked "$1" 4)"; }
+pinned() { # sha256 address
+  local want=$1 url=$2 out=$cache/$1
   if [ ! -f "$out" ]; then
     echo "download $url" >&2
     curl -fsSL --retry 4 --retry-all-errors -o "$out.part" "$url"
@@ -70,9 +71,10 @@ headers() { # name pattern...
   shift
   commit=$(locked "$name" 3) url=$(locked "$name" 4)
   out=$cache/$name-$commit
-  if [ ! -d "$out" ]; then
+  # Also when an earlier version of this script took fewer files.
+  if [ "$(cat "$out/.git/info/sparse-checkout" 2>/dev/null)" != "$(printf '%s\n' "$@")" ]; then
     echo "fetch $url" >&2
-    rm -rf "$out.part"
+    rm -rf "$out.part" "$out"
     git init -q "$out.part"
     git -C "$out.part" config core.sparseCheckout true
     printf '%s\n' "$@" > "$out.part/.git/info/sparse-checkout"
@@ -220,7 +222,7 @@ skia_file() {
     "${more[@]}" -include "$here/skia/config.h" -I. $inc -c "$from" -o "$dir/$(basename "${1%.*}").o"
 }
 build_skia() {
-  local tmp=$1 src lib angle webp sk
+  local tmp=$1 src lib angle webp sk more=()
   src=$(headers skia-source /include/ /src/ /modules/skcms/ /LICENSE)
   sk=$(skia_libs "$(unpacked_skia)")
   lib=$(skia_archive "$src" "$sk/libskia.a")
@@ -234,8 +236,12 @@ build_skia() {
     "$cxx" "${flags[@]}" -c "$here/gl/none.cc" -o "$tmp/angle.o"
   fi
   for file in "$native"/skia/*.cc; do compile "$tmp" "$file" -include "$here/skia/config.h" -isystem "$src" -isystem "$angle" -isystem "$webp"; done
+  if [ $os = linux ]; then
+    fontconfig_objects "$tmp/fontconfig" "$(headers freetype-headers /include/ /LICENSE.TXT /docs/FTL.TXT)/include"
+    more+=("$tmp"/fontconfig/*.o)
+  fi
   # Its HarfBuzz leaves out of the fonts in a PDF file what the text doesn't use.
-  seal "$native/skia/lib/libnt_sk.a" "$native/skia/nt_sk.h" nt_sk_ "$tmp"/nt_sk*.o "$tmp/angle.o" "$lib" "$sk/libskshaper.a"
+  seal "$native/skia/lib/libnt_sk.a" "$native/skia/nt_sk.h" nt_sk_ "$tmp"/nt_sk*.o "$tmp/angle.o" ${more[@]+"${more[@]}"} "$lib" "$sk/libskshaper.a"
 }
 build_text() {
   local tmp=$1 sk hb icu symbol section
@@ -255,6 +261,24 @@ build_text() {
     "$tmp/nt_text.o" "$tmp/icu.o" "$(skia_libs "$sk")/libskshaper.a" "$(skia_libs "$sk")/libskunicode_icu.a"
 }
 
+# Fontconfig as Chromium has it, with Expat, except that it reads fonts with FreeType, as Skia does here.
+fontconfig_objects() {
+  local out=$1 types=$2 src expat settings sum url f
+  src=$(headers fontconfig /src/ /fontconfig/ /config-fixups.h /COPYING)
+  expat=$(headers expat /expat/lib/ /expat/COPYING)/expat/lib
+  settings=$out/settings
+  # What fontconfig's build makes, as Chromium keeps it.
+  while IFS='|' read -r _ _ sum url; do
+    f=$settings/${url##*/third_party/}
+    mkdir -p "$(dirname "$f")"
+    cp "$(pinned "$sum" "$url")" "$f"
+  done < <(grep '^font-settings|' "$here/lock.txt")
+  { ls "$src"/src/*.c | grep -vE '/(fcarch|fcfontations|ftglue|fcobjshash\.gperf)\.c$'; ls "$src/src/ftglue.c" "$expat"/{xcs,xmlparse,xmlrole,xmltok,random_dev_urandom}.c; } \
+    | OUT=$out xargs -P "$(getconf _NPROCESSORS_ONLN)" -n 1 bash -c 'clang -O2 -DNDEBUG -w -fPIC -fvisibility=hidden -ffunction-sections -fdata-sections "-ffile-prefix-map=$1=deps" \
+        -DHAVE_CONFIG_H -DHAVE_EXPAT_CONFIG_H -DXML_STATIC -I"$3" $2 -c "$4" -o "$OUT/fc_$(basename "$4" .c).o"' \
+      _ "$cache" "-I$settings/fontconfig/include -I$settings/fontconfig/include/src -I$settings/fontconfig/include/fc-lang -I$settings/fontconfig/include/fc-case -I$settings/fontconfig/include/fc-const -I$settings/fontconfig/include/fc-genericfamily -I$settings/expat/include/expat_config -I$src -I$src/src -I$expat -I$types" "$here/fontconfig"
+}
+
 # Compiles BoringSSL's crypto part and prints the path of the archive, which is kept like Skia's.
 crypto_archive() {
   local src=$1 want out dir other
@@ -266,8 +290,10 @@ crypto_archive() {
   if [ $os = macos ]; then other=linux; else other=apple; fi
   export cxx dir os
   export -f crypto_file
-  # The parts "bcm" and "crypto" of its list. Assembly for another chip compiles to nothing.
-  if ! (cd "$src" && awk '/^  "[a-z_]+": / { part = $1 } part ~ /^"(bcm|crypto)"/ && /"(crypto|gen|third_party)\/[^"]*\.(cc|S)"/ { gsub(/[ ",]/, ""); print }' gen/sources.json \
+  # Parts of its list. On Linux curl needs its TLS. Assembly for another chip compiles to nothing.
+  local parts='bcm|crypto'
+  if [ $os = linux ]; then parts+='|ssl'; fi
+  if ! (cd "$src" && awk -v parts="^\"($parts)\"" '/^  "[a-z_]+": / { part = $1 } part ~ parts && /"(crypto|ssl|gen|third_party)\/[^"]*\.(cc|S)"/ { gsub(/[ ",]/, ""); print }' gen/sources.json \
     | grep -vE -- "-($other|win)\.S$" | xargs -P "$(getconf _NPROCESSORS_ONLN)" -n 1 bash -c 'crypto_file "$1"' _); then
     rm -rf "$dir"
     exit 1
@@ -285,16 +311,35 @@ crypto_file() {
   case $1 in *.cc) more+=(-std=c++17 -fno-exceptions -fno-rtti) ;; esac
   "$cxx" -O2 -DNDEBUG -DBORINGSSL_IMPLEMENTATION -w -fvisibility=hidden -ffunction-sections -fdata-sections "${more[@]}" -Iinclude -c "$1" -o "$dir/${1//\//_}.o"
 }
+boringssl() { headers boringssl /include/ /crypto/ /ssl/ /gen/ /third_party/fiat/ /LICENSE; }
 build_crypto() {
   local tmp=$1 src lib webp sk
-  src=$(headers boringssl /include/ /crypto/ /gen/ /third_party/fiat/ /LICENSE)
+  src=$(boringssl)
   lib=$(crypto_archive "$src")
   compile "$tmp" "$native/crypto/nt_crypto.cc" -isystem "$src/include"
   seal "$native/crypto/lib/libnt_crypto.a" "$native/crypto/nt_crypto.h" nt_crypto_ "$tmp/nt_crypto.o" "$lib"
 }
 
+# curl with BoringSSL, nghttp2 for HTTP/2, and zlib. On macOS the system has them.
+build_curl() {
+  local out=$1/curl curl h2 zlib ssl
+  curl=$(headers curl /lib/ /include/ /COPYING)
+  h2=$(headers nghttp2 /lib/ /COPYING)/lib
+  zlib=$(headers zlib '/*.c' '/*.h' /LICENSE)
+  ssl=$(boringssl)/include
+  mkdir -p "$out/nghttp2"
+  sed 's/@PACKAGE_VERSION@/0/; s/@PACKAGE_VERSION_NUM@/0x014800/' "$h2/includes/nghttp2/nghttp2ver.h.in" > "$out/nghttp2/nghttp2ver.h"
+  { find "$curl/lib" -name '*.c'; ls "$h2"/*.c "$zlib"/{adler32,crc32,inffast,inflate,inftrees,zutil}.c "$native/tls/nt_curl_find.c"; } \
+    | OUT=$out xargs -P "$(getconf _NPROCESSORS_ONLN)" -n 8 bash -c 'for f in "${@:4}"; do
+        name=$(basename "$(dirname "$f")")_$(basename "$f" .c)
+        clang -O2 -DNDEBUG -w -fPIC -fvisibility=hidden -ffunction-sections -fdata-sections "-ffile-prefix-map=$1=deps" "-ffile-prefix-map=$2=native" \
+          -D_GNU_SOURCE -DHAVE_CONFIG_H -DBUILDING_LIBCURL -DCURL_STATICLIB -DNGHTTP2_STATICLIB -DHAVE_TIME_H -DHAVE_CLOCK_GETTIME -DHAVE_DECL_CLOCK_MONOTONIC=1 \
+          -I"$2/deps/curl" -I"$OUT" $3 -c "$f" -o "$OUT/$name.o" || exit 255
+      done' _ "$cache" "$native" "-I$curl/include -I$curl/lib -I$h2/includes -I$h2 -I$zlib -I$ssl"
+}
+
 build_tls() {
-  local tmp=$1 br zstd src objects=() more=(-fPIC)
+  local tmp=$1 br zstd src header=$native/tls/nt_unpack.h objects=() more=(-fPIC)
   if [ "$os" = macos ]; then more=(-arch arm64); fi
   br=$(headers brotli /c/common/ /c/dec/ /c/include/ /LICENSE)/c
   zstd=$(headers zstd /lib/ /LICENSE)/lib
@@ -303,15 +348,34 @@ build_tls() {
     clang -O3 -DNDEBUG -DZSTD_DISABLE_ASM=1 -DZSTD_STRIP_ERROR_STRINGS=1 -DZSTD_LEGACY_SUPPORT=0 -DZSTD_TRACE=0 -w -fvisibility=hidden -ffunction-sections -fdata-sections \
       "${more[@]}" -I"$br/include" -I"$br" -c "$src" -o "${objects[${#objects[@]}-1]}"
   done
+  if [ "$os" = linux ]; then
+    build_curl "$tmp"
+    cat "$header" "$native/tls/nt_curl_find.h" > "$tmp/both.h"
+    header=$tmp/both.h
+    objects+=("$tmp"/curl/*.o "$(crypto_archive "$(boringssl)")")
+  fi
   compile "$tmp" "$native/tls/nt_unpack.cc" -isystem "$br/include" -isystem "$zstd"
-  seal "$native/tls/lib/libnt_unpack.a" "$native/tls/nt_unpack.h" nt_unpack_ "$tmp/nt_unpack.o" "${objects[@]}"
+  seal "$native/tls/lib/libnt_unpack.a" "$header" nt_unpack_ "$tmp/nt_unpack.o" "${objects[@]}"
 }
 
-[ $# -gt 0 ] || set -- v8 skia text crypto tls
+# Debian 11's glibc, from what Chromium builds with, so that the Linux program starts on systems from 2021 on.
+build_libc() {
+  local to=$native/libc/lib
+  mkdir -p "$to"
+  tar xJf "$(file sysroot)" -C "$1"
+  find "$1" \( -name 'Scrt1.o' -o -name 'crt[in].o' -o -name libc_nonshared.a -o -name 'libc.so.6' -o -name 'libm.so.6' -o -name 'libmvec.so.1' \
+    -o -name 'libpthread.so.0' -o -name 'libdl.so.2' -o -name 'ld-linux-x86-64.so.2' \) -path '*x86_64-linux-gnu*' -exec cp -Lf {} "$to" \;
+  clang -O2 -Wall -Wextra -Werror -c "$native/libc/newer.c" -o "$to/newer.o"
+}
+
+if [ $# = 0 ]; then
+  set -- v8 skia text crypto tls
+  if [ $os = linux ]; then set -- "$@" libc; fi
+fi
 for lib in "$@"; do
-  case $lib in v8|skia|text|crypto|tls) ;; *) echo "native/deps: no library named $lib" >&2; exit 2 ;; esac
+  case $lib in v8|skia|text|crypto|tls|libc) ;; *) echo "native/deps: no library named $lib" >&2; exit 2 ;; esac
   stamp=$native/$lib/lib/stamp
-  want=$( (cat "$here/lock.txt" "$here/build.sh" "$here"/temporal/Cargo.* "$here"/icu/* "$here/gl/none.cc" "$here"/skia/*.* "$here"/skia/third_party/* "$native/$lib"/*.c* "$native/$lib"/*.h "$native/skia/nt_sk.h"; "$cxx" --version) | sha256 | cut -d' ' -f1)
+  want=$( (cat "$here/lock.txt" "$here/build.sh" "$here"/temporal/Cargo.* "$here"/icu/* "$here/gl/none.cc" "$here"/curl/* "$here"/fontconfig/* "$here"/skia/*.* "$here"/skia/third_party/* "$native/$lib"/*.[ch]* "$native/skia/nt_sk.h"; "$cxx" --version) | sha256 | cut -d' ' -f1)
   if [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$want" ]; then echo "$lib: up to date"; continue; fi
   work=$(mktemp -d)
   trap 'rm -rf "$work"' EXIT

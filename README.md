@@ -17,7 +17,10 @@ A headless browser that's lighter, easy on your agent's context, and faster.
 brew install boredphilosopher96/tap/nosferatab
 ```
 
-Apple silicon Macs, macOS 15 or later. `nosferatab doctor` checks the rest.
+Apple silicon Macs with macOS 15 or later, and [Linux on x86-64](docs/getting-started.md#where-it-runs). In CI and containers,
+[one `curl` line](docs/getting-started.md#without-homebrew) does it. `nosferatab doctor` checks the rest.
+
+**On Linux there is no sandbox yet:** open only pages that you trust, such as your own app.
 
 **For your agent:**
 
@@ -33,7 +36,7 @@ Then ask: *Open localhost:5173 with nosferatab. Does anything look wrong?* [Othe
 use: { launchOptions: { executablePath: '/opt/homebrew/bin/nosferatab' } }
 ```
 
-Nearly all of Playwright works.
+That is Homebrew's place on a Mac. Elsewhere take what `command -v nosferatab` prints. Nearly all of Playwright works.
 
 ## Why
 

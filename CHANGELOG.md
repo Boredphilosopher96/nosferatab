@@ -2,6 +2,9 @@
 
 ## 0.1.1
 
+- **Linux:** one file for x86-64 that needs no libraries, with Homebrew or [one `curl` line](https://github.com/Boredphilosopher96/nosferatab/blob/main/docs/getting-started.md#without-homebrew)
+  for CI and containers. [Where it runs](https://github.com/Boredphilosopher96/nosferatab/blob/main/docs/getting-started.md#where-it-runs).
+  **There is no sandbox on Linux yet**, so open only pages that you trust, such as your own app.
 - `nosferatab doctor` suggests a command for Claude Code that keeps working after `brew upgrade`. If you added Nosferatab
   with a path that has `Cellar` in it, run `claude mcp remove nosferatab` and `claude mcp add nosferatab -- nosferatab mcp`.
 - **Popup sign-ins** no longer hang an agent when the login window closes itself.
@@ -19,8 +22,8 @@
 
 ## 0.1.0
 
-The first release: a headless browser for agents that build and test web apps. It draws pages as Chromium 161 does and
-needs a Mac with an M chip and macOS 15 or later.
+The first release: a headless browser for agents that build and test web apps. It draws pages as Chromium 161 does.
+This version runs only on macOS.
 
 ```sh
 brew install boredphilosopher96/tap/nosferatab

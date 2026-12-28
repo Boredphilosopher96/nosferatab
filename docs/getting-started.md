@@ -1,26 +1,49 @@
 # Getting started
 
-## Install
+## Where it runs
 
-Needs an Apple silicon Mac with macOS 15 or later.
+| | Needs | Sandbox |
+|---|---|---|
+| macOS | Apple silicon, macOS 15 or later | Yes |
+| Linux | x86-64 from about 2013 on (AVX2), glibc 2.31 or later: Ubuntu 20.04, Debian 11, Red Hat 9, Amazon Linux 2023 | Not yet: open only pages that you trust, such as your own app |
+
+Not yet: Linux on ARM, Alpine, Intel Macs, Windows.
+
+## Install
 
 ```sh
 brew install boredphilosopher96/tap/nosferatab
 nosferatab doctor
 ```
 
-[Homebrew](https://brew.sh) puts it into `/opt/homebrew/bin`, and `brew upgrade nosferatab` gets a newer one. `nosferatab doctor` says what is
-wrong and how to fix it. Give it your app's address to check that too: `nosferatab doctor localhost:5173`.
+`brew upgrade nosferatab` gets a newer one. `nosferatab doctor` says what is wrong and how to fix it. Give it your app's
+address to check that too: `nosferatab doctor localhost:5173`.
 
 <!-- check -->
 ```sh
 nosferatab --version
 ```
 
+### Without Homebrew
+
+For Linux, such as CI and containers. It is one file and needs no libraries:
+
+```sh
+curl -fsSL https://github.com/Boredphilosopher96/nosferatab/releases/latest/download/nosferatab-linux-x64.tar.gz |
+  sudo tar xz -C /usr/local/bin --strip-components=1 --wildcards '*/nosferatab'
+nosferatab doctor
+```
+
+Small containers often have no fonts and no certificates for HTTPS:
+
+```sh
+apt-get install -y fonts-liberation fonts-noto-color-emoji ca-certificates
+```
+
 ### Or build it yourself
 
 ```sh
-xcode-select --install     # Apple's compiler, if you don't have it. Rust's cargo too: https://rustup.rs
+# Needs Clang (on a Mac: xcode-select --install, on Linux also lld) and Rust's cargo: https://rustup.rs
 git clone https://github.com/Boredphilosopher96/nosferatab
 nosferatab/tools/install.sh
 ```
@@ -67,6 +90,8 @@ Let Playwright start it. In `playwright.config.js`:
 use: { launchOptions: { executablePath: '/opt/homebrew/bin/nosferatab' } }
 ```
 
+That is Homebrew's place on a Mac. Elsewhere take what `command -v nosferatab` prints, such as `/usr/local/bin/nosferatab`.
+
 Or start `nosferatab serve --port 9222` yourself and connect:
 
 ```js
@@ -75,8 +100,6 @@ const browser = await chromium.connectOverCDP('http://127.0.0.1:9222');
 
 Nearly all of Playwright works; [the agent surface](agent-surface.md#playwright) has details. Pages have no WebRTC,
 `MediaRecorder`, Web Audio, WebGPU or streamed video.
-
-Homebrew's program is there. For another one, `command -v nosferatab` prints the path.
 
 ### Is it your app or Nosferatab?
 
@@ -163,7 +186,7 @@ a build of your own isn't marked either. To give a build to others, `tools/relea
 | Way | Cost | What you trust |
 |---|---|---|
 | `brew install boredphilosopher96/tap/nosferatab` | A minute | The program in the release, checked by checksum |
-| Build it yourself: `tools/install.sh` | Ten minutes, Xcode's tools and Rust | The source |
+| Build it yourself: `tools/install.sh` | Ten minutes, Clang and Rust | The source |
 | `tools/install.sh --from-ci` | A minute, and [gh](https://cli.github.com), signed in. Works only if someone started the workflow "release build" in the last 30 days | GitHub's build of `main`, checked by checksum |
 | Signed and checked by Apple | An Apple Developer account, 99 US dollars a year. Not done yet | Apple's check, also for a download with a browser |
 
