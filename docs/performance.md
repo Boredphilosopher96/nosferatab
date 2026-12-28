@@ -129,7 +129,7 @@ something asks for it (`Page.lay_out_owed`). On the page with one card this took
 ## Budgets
 
 These are targets from before the first measurement. What is measured since stands [below](#what-one-step-costs-on-a-heavy-app)
-and in the [README](../README.md#how-close-how-fast). A target that proves wrong is changed here, with the measurement
+and in the [README](../README.md#performance). A target that proves wrong is changed here, with the measurement
 that showed it.
 
 ### Time
@@ -325,6 +325,34 @@ both, and is quicker. A second table of installed fonts by name, in front of the
 JavaScript's strings for atoms (`Names` in `native/v8/nt_v8_internal.h`) are no cache: an atom never gets another
 text, so no entry goes out of date. There is at most one for each atom, and only for tags and values of `class`
 that a script has read. The table of names that scripts give to `getAttribute` stops at 1,024.
+
+## Figures in the README
+
+Whole workflows against the pinned Chromium 161, measured on 27 and 28 December 2026. `docs/assets/make-charts.mjs`
+draws the chart from the same figures, so change both together.
+
+| | Machine | Chromium | Nosferatab | Share |
+|---|---|---:|---:|---:|
+| A Playwright suite as CI runs it, 4 workers, all tests pass | M1 Max | 6.37 s | 3.18 s | 50% |
+| The same with two tests that fail and are tried again | M1 Max | 8.12 s | 4.73 s | 58% |
+| Export a chart of 2,000 elements as a picture | M1 Max | 1.27 s | 0.83 s | 65% |
+| 34 of Grafana's own Playwright tests: time | M1 Max | 42.9 s | 33.8 s | 79% |
+| The same: peak memory | M1 Max | 2,033 MB | 906 MB | 45% |
+| The same: time | Linux | 151 s | 90 s | 60% |
+| The same: peak memory | Linux | 1,850 MB | 987 MB | 53% |
+| Superset's own 126 Playwright tests: time | Linux | 423 s | 379 s | 90% |
+| The same: peak memory | Linux | 1,411 MB | 976 MB | 69% |
+| Peak memory while an app is developed with Vite | M1 Max | 196 to 208 MB | 81 to 82 MB | 42% at most |
+
+What to keep in mind:
+
+- **The gain depends on the suite.** The browser is only part of a test run. Playwright, the app's server and the app's own
+  JavaScript take the same time with any browser, so a suite that is mostly those gains less. Superset is one.
+- **Few rounds.** Grafana on the Mac is two rounds of ours and one of Chromium, because a language test failed once in
+  Chromium's other round. Single runs differ by up to 10%.
+- **Memory** is the physical footprint on macOS, as [above](#measuring), so compare within a row, not between machines.
+
+The first two rows come from `harness/perf/loop`, whose [README](../harness/perf/loop/README.md) has the commands.
 
 ## Where the time should go, and what we do about it
 
