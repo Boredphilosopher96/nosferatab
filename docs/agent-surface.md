@@ -179,6 +179,32 @@ edit changed what it needs, and the answer then says which one. A new request go
 reads. One that could change something there is refused, and the answer counts both. Databases (IndexedDB) that a page had before it opened can't be put back, and the clock isn't either.
 Eight states are kept until the browser closes.
 
+### When its login runs out
+
+**A state was saved before lunch. Afterwards every request in it answers 401. Is that the bug?** No, the login that it
+holds has ended. So a state knows until when it is good: a token (JWT) says so itself, wherever it stands, and an
+`HttpOnly` cookie has a date. `save` names the part that ends first. After that, `restore` sends nothing and says what
+ended. Most logins say nothing of their end, so no state lasts longer than 8 hours.
+
+**Must all the steps be done again then?** No. Give the new login to `session`, then `restore` with `fresh`:
+
+```json
+{ "tool": "session", "args": { "url": "localhost:3000", "headers": { "Cookie": "sid=…" } } }
+{ "tool": "state", "args": { "restore": "cart", "fresh": true } }
+```
+
+Cookies, headers and stored items with the same names get the new values, and all else stays. Without `fresh`, a state
+comes back with the login that it had.
+
+| What could go wrong | What happens |
+|---|---|
+| The new value goes to a site that didn't have the old one | Refused. A state takes logins only for the origins it had one for, and the origin that it opens |
+| The new login is another user's, while the page shows and stores what is the first one's | Refused, if tokens or Basic logins tell the user. If they don't, as with a plain session id, the answer says that nobody can tell. Do the steps again as the new user then |
+| An answer recorded earlier brings the old cookie back | The names that were replaced are taken out of recorded answers |
+| The old token is in the body of a recorded answer | It can't be replaced. The answer says so, and once that token ends the state is gone |
+| Values end up on the disk | States are only in the browser's memory, and gone when it closes. An ended value is dropped at the next command after its end. A browser with `--profile` stops saving the profile once it takes a login from `session` or restores a state, so the person's own sign-ins stay as they were |
+| Values end up in answers | They are named, never shown, as with `session` |
+
 ## A page with a camera
 
 **A video call needs a camera, and a test machine has none. What does the page get?** By default what it gets

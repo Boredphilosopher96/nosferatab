@@ -1,0 +1,358 @@
+/// How long a saved state is good for, and how it takes a fresh login.
+///
+/// A state holds a login: cookies, headers, items of `localStorage`, and what servers answered then. A login ends, and
+/// steps that are repeated without it fail somewhere in the middle, or show a sign-in page as if that were the bug.
+/// So a state knows what of its login ends when. Then the value is forgotten and the state refused, by name and time.
+/// The steps stay, and a fresh login can take the place of the old one.
+///
+/// A fresh login is only for the sites that the state had, and only for the same user where that can be told. The
+/// answers from before are of that user, and a page would mix the two. None of this is ever written to a disk.
+namespace nt.driver
+
+priv const HOUR_MS: f64 = 3_600_000.0
+/// No state is older, whatever its login says. Most logins don't say when they end.
+priv const LONGEST_MS: f64 = 28_800_000.0
+/// One that ends while its steps run is no better than one that has ended.
+priv const SPARE_MS: f64 = 30_000.0
+priv const MAX_TOKEN: u64 = 16_384
+priv const MAX_TOKENS: u64 = 20
+/// Logins that wait for a state to take them, and states that are gone but still explained.
+priv const MAX_GIVEN: u64 = 16
+priv const MAX_GONE: u64 = 16
+
+/// Where a part of a login is.
+@derive(Copy, Eq, Show)
+enum Place { Cookie, Header, Item, Answer }
+
+/// A part of a login, without its value.
+struct Claim {
+    place: Place
+    name: str
+    /// The domain of a cookie, the origin of a header or an item, the address of an answer.
+    site: str
+    /// In ms since 1970.
+    ends: Option<f64>
+    users: Vec<User>
+    is_forgotten: bool
+}
+
+/// Whom a token is about. `sub` means something only together with who says it, and to whom.
+@derive(Eq)
+struct User { realm: str, sub: str }
+
+/// A login that `BorrowLogin` took over, for states that were saved before.
+struct Given {
+    /// Empty for a file that names its sites.
+    origin: str
+    cookies: Vec<nt.proto.Cookie>
+    headers: Vec<nt.net.Header>
+    storage: Vec<(str, Vec<nt.proto.NetHeader>)>
+    number: u64
+    at: f64
+}
+
+fn wall_ms() -> f64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_f64() / 1_000_000.0 }
+
+// What a value says about itself
+
+/// The first end that the tokens in a text name, and their users. A token is a JWT, alone, after `Bearer`, or anywhere
+/// in JSON. Nobody checks its signature here: whoever changes one only fools themselves.
+priv fn read_tokens(text: view str) -> (Option<f64>, Vec<User>) {
+    let ends: Option<f64> = .None
+    let users: Vec<User> = []
+    let from: u64 = 0
+    for _ in 0..MAX_TOKENS {
+        let at = from + (text[from..].find("eyJ") ?? break)
+        let to = at
+        let dots = [0u64, 0]
+        let seen: u64 = 0
+        while to < text.len() && to - at < MAX_TOKEN && is_token_byte(text.byte(to)) {
+            if text.byte(to) == '.' {
+                if seen < 2 { dots[seen] = to }
+                seen += 1
+            }
+            to += 1
+        }
+        from = std.num.max(to, at + 3)
+        if seen != 2 { continue }
+        let claims = read_claims(text[dots[0] + 1..dots[1]]) ?? continue
+        if claims.get_view("exp").and_then({ move x => x.as_f64() }) is .Some(s) {
+            let ms = s * 1000.0
+            if ms > 0.0 { ends = earlier(ends, ms) }
+        }
+        let sub = json_text(claims, "sub")
+        if !sub.is_empty() {
+            let aud = match claims.get_view("aud") { .Some(a) => std.json.encode(a), .None => "" }
+            users.push(User { realm: "${json_text(claims, "iss")} $aud", sub })
+        }
+    }
+    if text.len() > 6 && text[0..text.floor_char_boundary(6)].lower() == "basic " {
+        let pair = std.enc.base64_decode_vec_with(text[6..].trim(), .Standard, .Strict) ?? []
+        let both = std.text.from_utf8_lossy(pair)
+        let colon = both.find(":") ?? both.len()
+        if colon < both.len() { users.push(User { realm: "basic", sub: both[0..colon].clone() }) }
+    }
+    (ends, users)
+}
+
+priv fn earlier(a: Option<f64>, b: f64) -> Option<f64> { match a { .Some(x) => .Some(std.num.min(x, b)), .None => .Some(b) } }
+priv fn is_past(end: Option<f64>, now: f64) -> bool { match end { .Some(e) => e <= now, .None => false } }
+
+priv fn is_token_byte(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '-' || b == '_' || b == '.' }
+
+priv fn read_claims(part: view str) -> Option<std.json.Value> {
+    let padded = part.to_owned().replace("-", "+").replace("_", "/")
+    while padded.len() % 4 != 0 { padded.push("=") }
+    let bytes = std.enc.base64_decode_vec_with(padded, .Standard, .Strict) ?? return .None
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(std.text.from_utf8_lossy(bytes))
+    match move parsed { .Ok(v) => .Some(v), .Err(_) => .None }
+}
+
+/// Whether two logins are of one user. None if they don't say so.
+priv fn same_user(old: [User], fresh: [User]) -> Option<bool> {
+    let differs = false
+    for a in old {
+        for b in fresh {
+            if a.realm != b.realm { continue }
+            if a.sub == b.sub { return .Some(true) }
+            differs = true
+        }
+    }
+    if differs { .Some(false) } else { .None }
+}
+
+// What a state holds
+
+/// The parts of the login that a state holds. `jar` has the cookies as they are when it is saved, also those that came
+/// since the page opened. What has ended by then was not needed to get here.
+fn parts_of(start: Start, jar: [nt.net.Cookie], answers: [(str, str)], now: f64) -> Vec<Claim> {
+    let out: Vec<Claim> = []
+    for c in jar {
+        let (ends, users) = read_tokens(c.value)
+        // Scripts can't see it, so it is a server's own: mostly a login, and hardly ever a counter of visitors.
+        if c.http_only { if c.expires is .Some(e) { ends = earlier(ends, e) } }
+        out.push(Claim { place: .Cookie, name: c.name.clone(), site: c.domain.clone(), ends, users: move users, is_forgotten: false })
+    }
+    for (origin, all) in start.headers {
+        for h in all {
+            let (ends, users) = read_tokens(h.value)
+            out.push(Claim { place: .Header, name: h.name.clone(), site: origin.clone(), ends, users: move users, is_forgotten: false })
+        }
+    }
+    for (origin, name, value) in start.stored.items() {
+        let (ends, users) = read_tokens(value)
+        out.push(Claim { place: .Item, name: name.clone(), site: origin.clone(), ends, users: move users, is_forgotten: false })
+    }
+    for (url, text) in answers {
+        let (ends, users) = read_tokens(text)
+        out.push(Claim { place: .Answer, name: "", site: url.clone(), ends, users: move users, is_forgotten: false })
+    }
+    for p in mut out { if is_past(p.ends, now) { p.ends = .None } }
+    out
+}
+
+/// The part that ends first, before the state does anyway.
+fn first_end(parts: [Claim], until: f64) -> Option<(f64, str)> {
+    let best: Option<(f64, str)> = .None
+    for p in parts {
+        let e = p.ends ?? continue
+        if e < until && (match best { .Some(b) => e < b.0, .None => true }) { best = .Some((e, p.word())) }
+    }
+    best
+}
+
+fn Claim.word(p: Claim) -> str {
+    match p.place {
+        .Cookie => "cookie ${short_name(p.name)}"
+        .Header => "header ${short_name(p.name)}"
+        .Item => "stored item ${short_name(p.name)}"
+        .Answer => "a token that ${short_url(p.site)} answered"
+    }
+}
+
+/// Without a query, which can hold a secret.
+priv fn short_url(url: str) -> str {
+    let u = nt.net.Url.parse(url, .None) ?? return "a server"
+    let path = u.path.clone()
+    if path.len() > 60 { "${path[0..path.floor_char_boundary(60)]}…" } else { path }
+}
+
+fn time_of(ms: f64) -> str {
+    let minutes = std.num.max(ms / 60_000.0, 0.0).floor().to_u64()
+    if minutes == 0 { "less than a minute" } else if minutes < 120 { "$minutes min" } else { "${minutes / 60} h" }
+}
+
+/// Forgets what has ended at this time, and all of a state that no fresh login can help. Every command begins with it.
+pub fn Browser.forget_ended(mut b: Browser, now: f64) {
+    if b.saved.is_empty() && b.given.is_empty() { return }
+    b.given.retain({ g => now - g.at < LONGEST_MS })
+    let i: u64 = 0
+    while i < b.saved.len() {
+        let why = ""
+        if now >= b.saved[i].until { why = "it is more than ${(LONGEST_MS / HOUR_MS).to_u64()} h old" }
+        for k in 0..b.saved[i].parts.len() {
+            let p = b.saved[i].parts[k]
+            if p.is_forgotten || !is_past(p.ends, now) { continue }
+            let (place, name, site) = (p.place, p.name.clone(), p.site.clone())
+            b.saved[i].parts[k].is_forgotten = true
+            match place {
+                .Cookie => {
+                    b.saved[i].tale.start.cookies.retain({ c => c.name != name || c.domain != site })
+                    let tape = b.saved[i].name.clone()
+                    let _ = b.net.with({ mut s => s.forget_taped_cookies(tape, [name.clone()]) })
+                }
+                .Header => { for x in mut b.saved[i].tale.start.headers { if x.0 == site { x.1.retain({ h => h.name != name }) } } }
+                .Item => b.saved[i].tale.start.stored.forget(site, name)
+                // The page would get it again from the answer.
+                .Answer => { why = "${b.saved[i].parts[k].word()} has ended" }
+            }
+        }
+        if why.is_empty() {
+            i += 1
+            continue
+        }
+        let name = b.saved[i].name.clone()
+        let _ = try b.saved.remove(i)
+        let _ = b.net.with({ mut s => s.drop_tape(name) })
+        if b.gone.len() >= MAX_GONE { let _ = try b.gone.remove(0) }
+        b.gone.push((name, why))
+    }
+}
+
+/// The state with this name, or why there is none.
+fn Browser.find_saved(b: Browser, name: str) -> u64 fails { nt.proto.Failure } {
+    if b.saved.find_index({ s => s.name == name }) is .Some(i) { return i }
+    for x in b.gone { if x.0 == name { fail failure("expired", "the state $name can't be restored: ${x.1}", "open the page, do the steps again, and save") } }
+    fail failure("not_found", "there is no state $name", if b.saved.is_empty() { "save one first" } else { "saved are ${std.text.join([s.name.clone() for s in b.saved], ", ")}" })
+}
+
+/// Fails if a part of the login has ended that nothing replaces.
+fn check_ends(s: Saved, fresh: Option<Fresh>, now: f64) fails { nt.proto.Failure } {
+    for p in s.parts {
+        if !p.is_forgotten { continue }
+        if fresh is .Some(f) { if f.replaces(p) { continue } }
+        let ago = time_of(now - (p.ends ?? now))
+        fail failure("expired", "the login in ${s.name} has ended: ${p.word()}, $ago ago", "give a fresh one with session, then restore with fresh: true. The steps are kept")
+    }
+}
+
+// A fresh login
+
+/// What takes the place of the old values.
+struct Fresh { cookies: Vec<nt.proto.Cookie>, headers: Vec<(str, nt.net.Header)>, items: Vec<(str, str, str)>, is_known: bool }
+
+fn Fresh.replaces(f: Fresh, p: Claim) -> bool {
+    match p.place {
+        .Cookie => f.cookies.any({ c => c.name == p.name && are_near(bare_domain(c.domain), p.site) })
+        .Header => f.headers.any({ h => h.0 == p.site && h.1.name.eq_ignore_ascii_case(p.name) })
+        .Item => f.items.any({ x => x.0 == p.site && x.1 == p.name })
+        .Answer => false
+    }
+}
+
+fn bare_domain(d: str) -> str { if d.starts_with(".") { d[1..].clone() } else { d.clone() } }
+
+/// Whether one host is the other or above it, so that a request can carry cookies of both.
+priv fn are_near(a: str, b: str) -> bool { a == b || a.ends_with(".$b") || b.ends_with(".$a") }
+
+/// Logins that came after the state was saved, as far as they are for its sites.
+fn Browser.fresh_for(b: Browser, s: Saved, now: f64) -> Fresh fails { nt.proto.Failure } {
+    let out = Fresh { cookies: [], headers: [], items: [], is_known: false }
+    let came = false
+    for g in b.given {
+        if g.number <= s.given { continue }
+        came = true
+        let is_ours = !g.origin.is_empty() && s.sites.contains(g.origin)
+        for c in g.cookies {
+            // A file can hold cookies of many sites. Only those that this state had a cookie of get another.
+            let host = bare_domain(c.domain)
+            let old = s.parts.find_index({ p => p.place == .Cookie && p.name == c.name && p.site == host })
+            if !(is_ours || g.origin.is_empty() && old.is_some()) { continue }
+            out.cookies.retain({ x => x.name != c.name || x.domain != c.domain || x.path != c.path })
+            out.cookies.push(c.clone())
+        }
+        if is_ours {
+            for h in g.headers {
+                out.headers.retain({ x => x.0 != g.origin || !x.1.name.eq_ignore_ascii_case(h.name) })
+                out.headers.push((g.origin.clone(), h.clone()))
+            }
+        }
+        for (origin, all) in g.storage {
+            if !s.sites.contains(origin) { continue }
+            for x in all {
+                out.items.retain({ y => y.0 != origin || y.1 != x.name })
+                out.items.push((origin.clone(), x.name.clone(), x.value.clone()))
+            }
+        }
+    }
+    if !came { fail failure("bad_argument", "no login came since ${s.name} was saved", "give it with session first") }
+    if out.cookies.is_empty() && out.headers.is_empty() && out.items.is_empty() {
+        fail failure("other_site", "the fresh login is for another site than the state, which is for ${std.text.join(s.sites, ", ")}", "values never go to a site that didn't have the old ones")
+    }
+    let users: Vec<User> = []
+    let values: Vec<(str, str)> = []
+    for c in out.cookies { values.push(("cookie ${short_name(c.name)}", c.value.clone())) }
+    for h in out.headers { values.push(("header ${short_name(h.1.name)}", h.1.value.clone())) }
+    for x in out.items { values.push(("stored item ${short_name(x.1)}", x.2.clone())) }
+    for (what, value) in values {
+        let (ends, some) = read_tokens(value)
+        if is_past(ends, now) { fail failure("expired", "the fresh login has ended too: $what", "copy it again") }
+        for u in move some { users.push(u.clone()) }
+    }
+    let old: Vec<User> = []
+    for p in s.parts { for u in p.users { old.push(u.clone()) } }
+    match same_user(old, users) {
+        .Some(false) => fail failure("other_user", "the fresh login is of another user than the state", "what the page stored and got from the server is the first user's. Open the page as the new one and do the steps again")
+        .Some(true) => { out.is_known = true }
+        .None => {}
+    }
+    out
+}
+
+/// What an answer says about the login after a restore.
+fn Browser.word_login(b: Browser, s: Saved, fresh: Option<Fresh>) -> str {
+    let .Some(f) = fresh else {
+        return if b.given_count > s.given { "it has the login from when it was saved. fresh: true takes the one that session gave since" } else { "" }
+    }
+    let names = [short_name(c.name) for c in f.cookies]
+    for h in f.headers { names.push(short_name(h.1.name)) }
+    for x in f.items { names.push(short_name(x.1)) }
+    let text = "fresh are ${listed_names(names)}"
+    if !f.is_known { text.push("; whether it is the same user can't be told, and what the page stored and got from the server is the first login's") }
+    if s.parts.any({ p => p.place == .Answer }) { text.push("; a token in a recorded answer is still the old one") }
+    text
+}
+
+/// Replaces the values of a state that was just put back.
+fn Browser.put_fresh(mut b: Browser, f: Fresh) needs { std.sys.Clock, nt.net.Fetcher } fails { nt.proto.Failure } {
+    let names = [c.name.clone() for c in f.cookies]
+    let context = b.net.with() { mut s =>
+        s.play_without(names)
+        s.with_context(0, { mut c => c.cookies.retain({ x => !f.cookies.any({ n => n.name == x.name && are_near(bare_domain(n.domain), x.domain) }) }) })
+        let all = s.site_headers()
+        for (origin, h) in f.headers {
+            let at = all.find_index({ x => x.0 == origin }) ?? all.len()
+            if at == all.len() { all.push((origin.clone(), [])) }
+            nt.net.put_header(mut all[at].1, h.name, h.value)
+        }
+        let slot = move all
+        s.put_site_headers_back(std.mem.take(mut slot))
+        s.context_of(0)
+    } ?? 0
+    set_cookies(b.net, f.cookies)?
+    for x in b.stores {
+        if x.0 != context { continue }
+        let _ = x.1.with() { mut s => for (origin, name, value) in f.items {
+            let place = s.place(origin, 0)
+            let _ = s.change(place, { mut a => a.set(name, value) })
+        } }
+    }
+}
+
+/// Remembers a login for states that were saved before.
+fn Browser.note_given(mut b: Browser, origin: str, cookies: [nt.proto.Cookie], headers: [nt.net.Header], storage: [(str, Vec<nt.proto.NetHeader>)]) needs { std.sys.Clock } {
+    if cookies.is_empty() && headers.is_empty() && storage.is_empty() { return }
+    if b.given.len() >= MAX_GIVEN { let _ = try b.given.remove(0) }
+    b.given_count += 1
+    b.given.push(Given { origin: origin.clone(), cookies: cookies.to_vec(), headers: headers.to_vec(), storage: storage.to_vec(), number: b.given_count, at: wall_ms() })
+}

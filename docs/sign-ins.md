@@ -286,6 +286,9 @@ are left out of what a driver sees, CDP included, as they are for scripts. `stor
 empty, and `--show-cookies` brings them back for those who need it. What we can't prevent: an agent that is
 signed in can do, on that site, whatever its user can. Use an account with the least rights that the test needs.
 
+**An agent takes over a login with `session`, or restores a state. Does it land in the profile?** No. From then on the
+browser saves nothing more to the profile, because another login would replace the person's own.
+
 ## 6. The sandbox
 
 **What can a hostile page do?** Scripts are held by V8, and the rest is mostly Blood with checked
