@@ -113,15 +113,16 @@ async function start() {
     figure.parentElement.style.setProperty('--at', n)
     mirror.ariaValueNow = String(n)
   })
+  let touched = false
   mirror.addEventListener('keydown', (e) => {
     const by = { ArrowLeft: -5, ArrowDown: -5, ArrowRight: 5, ArrowUp: 5 }[e.key]
     if (!by) return
+    touched = true
     e.preventDefault()
     split.set(FIELD.split, split.ui.get(FIELD.split) + by)
   })
 
   // The picture can be dragged as well as the slider under it.
-  let touched = false
   const pull = (e) => {
     const r = figure.getBoundingClientRect()
     touched = true
@@ -173,10 +174,11 @@ async function start() {
   const code = await scene(module, box('code'), (ui) => {
     if (ui.get(FIELD.copies) === copies) return
     copies = ui.get(FIELD.copies)
-    navigator.clipboard?.writeText($('.coffin code').textContent)
     night.fall()
     if (still) setTimeout(() => code.set(FIELD.copied, 0), 3000)
   })
+  // Safari lets a page write to the clipboard in a click, but not surely in what blood-ui listens to.
+  box('code').addEventListener('click', () => navigator.clipboard?.writeText($('.coffin code').textContent).catch(console.error))
   night.over = () => code.set(FIELD.copied, 0)
 }
 start().catch((error) => {

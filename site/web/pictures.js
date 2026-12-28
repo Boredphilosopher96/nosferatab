@@ -502,7 +502,8 @@ export async function pictures(module, still) {
         const off = flight.on && part(FLOOD) < 1, clear = flight.on ? part(DRAIN) : 1, pour = part(POUR)
         host.classList.toggle('off', off)
         poured()
-        if (off) { run = -0.4; return }
+        // Unseen, but the keyboard has to find them.
+        if (off) { run = -0.4; for (const e of words) dissolve(e, 1); return }
         const front = pour ? mix(-0.3 * s.h, s.h * 1.02, smooth(0, 1, pour)) : -s.h
         title.style.visibility = flight.on && title.getBoundingClientRect().bottom > front * cell() ? 'hidden' : ''
         for (const e of words) dissolve(e, smooth(0.7, 1, clear) * (1 - smooth(0, 0.3, pour)))
