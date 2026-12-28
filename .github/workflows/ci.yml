@@ -1,50 +1,50 @@
 name: ci
-# macOS runners are scarce, so of the pull requests only those that change .github/ run there, and those with the
-# label "macos". The queue waits for that run before it merges something that can behave differently there. Merge
-# trains (branches named train-N) run on a Mac of our own before they merge, so here they need the label, too. A
-# merge to main runs there, unless it has the same files as a train that passed.
+# Tests on Linux, each half only when its result can change: tests_for in .github/queue/rules.sh says what a change
+# affects. macOS has a workflow of its own, macos.yml. Labels and closing must never start this one: GitHub's rule for
+# main looks at the newest run only, and counts a skipped linux-x64 as passed.
 on:
   push:
     branches: [main]
   pull_request:
-    types: [opened, synchronize, reopened, labeled, closed]
+    types: [opened, synchronize, reopened]
+  schedule:
+    - cron: "23 9 * * *" # Everything once a day, if main changed.
   workflow_dispatch: # The merge queue starts it on main after each batch.
+    inputs:
+      tested:
+        description: Only for the queue, which tested everything since this commit. Leave it empty to test everything
+        default: ""
 permissions:
   contents: read
   checks: read
-# A newer push to a pull request cancels the older run, and so does closing or merging it. On main,
-# Linux runs after every batch of the merge queue.
+# A newer push to a pull request cancels the older run, and so does closing or merging it (closed.yml).
 concurrency:
-  # Only the label "macos" matters here. Another one must not cancel the run that is under way.
-  group: ci-${{ (github.event.action != 'labeled' || github.event.label.name == 'macos') && github.event.pull_request.number || github.run_id }}
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 jobs:
-  # A pull request that changes only docs skips the tests, so that it can merge within a minute.
   scope:
     name: what changed
-    if: github.event.action != 'closed' && (github.event.action != 'labeled' || github.event.label.name == 'macos')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
-      docs: ${{ steps.docs.outputs.docs }}
+      code: ${{ steps.scope.outputs.code }}
+      program: ${{ steps.scope.outputs.program }} # "program" for everything, "short" when the files passed before
+      macos: ${{ steps.scope.outputs.macos }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 2
-          persist-credentials: false
-      # A pull request checks out its merge commit, whose first parent is the base branch. On another base than main
-      # everything is tested, because the commit also brings that branch's code, and the result stays when the base changes.
-      - id: docs
-        run: |
-          . .github/queue/rules.sh
-          docs=false
-          if [ "$GITHUB_EVENT_NAME $GITHUB_BASE_REF" = "pull_request main" ] && docs_only HEAD^1..HEAD; then docs=true; fi
-          echo "docs=$docs" | tee -a "$GITHUB_OUTPUT"
+      - id: scope
+        run: .github/actions/test/scope.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TESTED: ${{ inputs.tested }}
+          MACOS_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'macos') }}
   # Two machines share the work, so that a pull request waits for the longer half and not for both.
   linux-code:
     name: linux code
     needs: scope
-    if: needs.scope.outputs.docs == 'false'
+    if: needs.scope.outputs.code == 'code'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -69,167 +69,58 @@ jobs:
   linux-program:
     name: linux program
     needs: scope
-    if: needs.scope.outputs.docs == 'false'
+    if: needs.scope.outputs.program != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      # What it costs is measured on main, after the merge.
       - uses: ./.github/actions/test
         with:
-          part: program
+          part: ${{ needs.scope.outputs.program }}
           save: "true"
+          cost: ${{ github.event_name != 'pull_request' }}
       # A fixed eighth of the web platform tests that pass, about 6,000 files. The list of all tests takes a
       # minute to make, so it is kept. The queue skips this step: what it lands went through here first.
       - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        if: needs.scope.outputs.program == 'program'
         id: tests
         with:
           path: harness/.cache/wpt-manifest.json
           key: wpt-manifest-${{ hashFiles('harness/wpt/pin.json') }}
-      - run: harness/wpt/prepare.sh
-      - run: node harness/wpt/bin/wpt.mjs check --browser out/nosferatab --every 8
+      - if: needs.scope.outputs.program == 'program'
+        run: harness/wpt/prepare.sh
+      - if: needs.scope.outputs.program == 'program'
+        run: node harness/wpt/bin/wpt.mjs check --browser out/nosferatab --every 8
       # A quarter of those that only work over HTTPS, 400 files.
-      - run: node harness/wpt/bin/wpt.mjs check --tls --browser out/nosferatab --every 4
-      - if: github.event_name != 'pull_request' && steps.tests.outputs.cache-hit != 'true'
+      - if: needs.scope.outputs.program == 'program'
+        run: node harness/wpt/bin/wpt.mjs check --tls --browser out/nosferatab --every 4
+      - if: needs.scope.outputs.program == 'program' && github.event_name != 'pull_request' && steps.tests.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: harness/.cache/wpt-manifest.json
           key: ${{ steps.tests.outputs.cache-primary-key }}
-      # The program that is shipped is the one that was built above.
-      - if: github.event_name != 'pull_request'
-        run: node tools/crash-test.mjs out/nosferatab
-      # What a whole session on a heavy app costs an agent.
-      - if: github.event_name != 'pull_request'
-        run: |
-          set -o pipefail
-          npm ci --prefix harness/agent --no-audit --no-fund
-          node harness/agent/cost.mjs --browser out/nosferatab --limits --runs 1 | tee -a "$GITHUB_STEP_SUMMARY"
-          node tools/deployments-test.mjs out/nosferatab
-      # Its client needs WebSocket, which Node has since 22.
-      - if: github.event_name != 'pull_request'
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 22
-      # Instructions repeat on shared machines, where times don't. It takes four minutes.
-      - if: github.event_name != 'pull_request'
-        run: |
-          set -o pipefail
-          sudo apt-get install -y -qq --no-install-recommends valgrind
-          node harness/perf/cost.mjs --browser out/nosferatab | tee -a "$GITHUB_STEP_SUMMARY"
-  # What merging looks at, and the rule for main on GitHub requires: green when both halves are, or when only docs
-  # changed. Its name must stay. It also decides whether macOS follows.
+  # What merging looks at, and what GitHub's rule for main requires, so its name must stay and it must always report.
+  # Green when each half passed or had nothing to do.
   linux-x64:
     needs: [scope, linux-code, linux-program]
-    if: always() && github.event.action != 'closed' && (github.event.action != 'labeled' || github.event.label.name == 'macos')
+    if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    outputs:
-      macos: ${{ steps.scope.outputs.macos }}
     steps:
       - run: |
-          echo "only docs: ${DOCS:-unknown}, code: $CODE, program: $PROGRAM"
-          [ "$DOCS $CODE $PROGRAM" = "true skipped skipped" ] || [ "$DOCS $CODE $PROGRAM" = "false success success" ]
+          echo "scope: $SCOPE, code: $CODE (${WANT_CODE:-not needed}), program: $PROGRAM (${WANT_PROGRAM:-not needed})"
+          [ "$SCOPE" = success ]
+          [ "$CODE" = "$([ -n "$WANT_CODE" ] && echo success || echo skipped)" ]
+          [ "$PROGRAM" = "$([ -n "$WANT_PROGRAM" ] && echo success || echo skipped)" ]
         env:
-          DOCS: ${{ needs.scope.outputs.docs }}
+          SCOPE: ${{ needs.scope.result }}
           CODE: ${{ needs.linux-code.result }}
           PROGRAM: ${{ needs.linux-program.result }}
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          fetch-depth: 2
-      - id: scope
-        env:
-          DOCS: ${{ needs.scope.outputs.docs }}
-          WANTED: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'macos') }}
-          IS_TRAIN: ${{ startsWith(github.head_ref, 'train-') }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          # A train is merged once it holds the newest main and macOS passed, so the merge has the train's own files,
-          # and testing them again on macOS would only keep the next train waiting.
-          passed() {
-            git diff --quiet HEAD^2 HEAD 2> /dev/null &&
-              gh api "repos/$GITHUB_REPOSITORY/commits/$(git rev-parse HEAD^2)/check-runs?check_name=macos-arm64&per_page=100" \
-                -q '.check_runs[] | select(.app.slug == "github-actions") | .conclusion' | grep -qx success
-          }
-          macos=false
-          if [ "$DOCS" = true ]; then
-            echo "only docs changed, so there is nothing to test" | tee -a "$GITHUB_STEP_SUMMARY"
-          elif [ "$GITHUB_EVENT_NAME" = push ] && passed; then
-            echo "macOS passed on the same files, on $(git rev-parse HEAD^2)" | tee -a "$GITHUB_STEP_SUMMARY"
-          # A pull request checks out its merge commit, whose first parent is the base branch.
-          elif [ "$WANTED" = true ] || { [ "$IS_TRAIN" != true ] && git diff --name-only HEAD^1 HEAD | grep -q '^\.github/'; }; then
-            macos=true
-          fi
-          echo "macos=$macos" >> "$GITHUB_OUTPUT"
-  # The tests take half an hour on one Mac, so three of them share the work and a fourth tries the program.
+          WANT_CODE: ${{ needs.scope.outputs.code }}
+          WANT_PROGRAM: ${{ needs.scope.outputs.program }}
   macos:
-    needs: linux-x64
-    if: needs.linux-x64.outputs.macos == 'true'
-    name: macos ${{ matrix.part }}
-    runs-on: macos-15
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        part: [page, script, rest, program]
-    # On main, one macOS run at a time. It always finishes, and only the newest commit waits behind it.
-    concurrency:
-      group: ci-macos-${{ github.ref }}-${{ matrix.part }}
-      cancel-in-progress: false
-    steps:
-      # Waiting for a runner can take longer than several merges, so a main job tests the newest main.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          ref: ${{ github.event_name != 'pull_request' && 'main' || '' }}
-      - run: git log -1 --format='testing %H %s' | tee -a "$GITHUB_STEP_SUMMARY"
-      - run: |
-          tools/install-blood.sh
-          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
-      - uses: ./.github/actions/native
-      - run: blood pkg fetch
-      - run: blood check
-      - if: matrix.part != 'program'
-        run: |
-          .github/actions/test/part.sh ${{ matrix.part }} > "$RUNNER_TEMP/folders"
-          failed=0
-          while read -r folders; do blood test $folders < /dev/null || failed=1; done < "$RUNNER_TEMP/folders"
-          exit $failed
-      - if: matrix.part == 'program'
-        run: blood lint
-      - if: matrix.part == 'program'
-        run: |
-          tools/build.sh out/nosferatab
-          node tools/crash-test.mjs out/nosferatab
-          tools/large-test.sh
-          out/nosferatab --version
-      - if: matrix.part == 'program'
-        run: tools/sign-mac.sh out/nosferatab
-      # `nosferatab compile` runs in a sandbox of its own, which only macOS has.
-      - if: matrix.part == 'program' && hashFiles('tools/compiled-test.mjs') != ''
-        run: node tools/compiled-test.mjs out/nosferatab
-      # It writes pictures and a report from inside the sandbox.
-      - if: matrix.part == 'program' && hashFiles('tools/deployments-test.mjs') != ''
-        run: node tools/deployments-test.mjs out/nosferatab
-      # Only macOS has the sandbox. When a rule is missing, the system's log names it.
-      - id: sandbox
-        if: matrix.part == 'program'
-        run: tools/check-sandbox.py out/nosferatab --online
-      # What Playwright has the browser write and read, inside the sandbox.
-      - id: playwright
-        if: matrix.part == 'program'
-        run: |
-          npm ci --prefix harness/playwright --no-audit --no-fund
-          (cd harness/playwright && npx playwright install ffmpeg)
-          node harness/playwright/check.mjs out/nosferatab
-      # Nobody is there to answer, so a password that asks must not leave.
-      - id: idp
-        if: matrix.part == 'program'
-        run: harness/idp/check.py out/nosferatab --ask
-      - if: failure() && (steps.sandbox.conclusion == 'failure' || steps.playwright.conclusion == 'failure' || steps.idp.conclusion == 'failure')
-        run: log show --last 10m --style compact --predicate 'eventMessage CONTAINS "nosferatab" AND eventMessage CONTAINS "deny"' | tail -80
-  # One name for all four, which the merge queue waits for. When a part fails, this is skipped and the part's
-  # own name says so.
-  macos-arm64:
-    needs: macos
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - run: echo "all parts passed"
+    needs: [scope, linux-x64]
+    # !cancelled(), because a half that was skipped would skip this one, too.
+    if: ${{ !cancelled() && needs.linux-x64.result == 'success' && needs.scope.outputs.macos == 'true' }}
+    uses: ./.github/workflows/macos.yml
