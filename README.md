@@ -67,7 +67,7 @@ Check your own page: `nosferatab compare URL --reference chromium`.
 
 ## Not for
 
-Scraping, everyday browsing, WebRTC, Web Audio, WebGPU, decoded video, Windows or Intel Macs.
+Scraping, everyday browsing, WebRTC, Web Audio, WebGPU or decoded video.
 
 ## We ran these. Check them yourself.
 
