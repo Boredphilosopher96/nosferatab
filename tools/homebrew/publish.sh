@@ -1,14 +1,13 @@
 #!/usr/bin/env bash
 # Publishes a release from archives that tools/release.sh built on a Mac and on Linux, with gh, for when GitHub has no
-# Mac free. It does what the job "publish" of .github/workflows/release.yml does. It refuses
-# a version that exists, and an archive whose program differs from the commit that gets the tag. Without --write it only
-# checks. See docs/releasing.md.
+# Mac free. It does what the job "publish" of .github/workflows/release.yml does. It refuses a version that exists, and an
+# archive whose program differs from the commit that gets the tag. Without --write it only checks. See docs/releasing.md.
 #
-#   tools/homebrew/publish.sh [--linux LINUX-ARCHIVE] ARCHIVE TAGGED-COMMIT [--write]
+#   tools/homebrew/publish.sh --linux LINUX-ARCHIVE MAC-ARCHIVE TAGGED-COMMIT [--write]
 set -euo pipefail
-linux=
-if [ "${1:-}" = --linux ]; then linux=$(realpath "${2:?name the archive for Linux}"); shift 2; fi
-archive=${1:?name the archive} tagged=${2:?name the full commit for the tag} write=${3:-}
+[ "${1:-}" = --linux ] || { sed -n '/^#   /s/^# *//p' "$0" >&2; exit 2; }
+linux=$(cd "$(dirname "${2:?name the archive for Linux}")" && pwd)/$(basename "$2"); shift 2
+archive=${1:?name the archive for Macs} tagged=${2:?name the full commit for the tag} write=${3:-}
 repo=Boredphilosopher96/nosferatab
 archive=$(cd "$(dirname "$archive")" && pwd)/$(basename "$archive")
 stop() { echo "publish: $*" >&2; exit 1; }
@@ -31,14 +30,10 @@ add() { # archive, system
   (cd "$work/release" && shasum -a 256 "$name" > "$name.sha256")
 }
 add "$archive" macos-arm64
-also=()
-if [ -n "$linux" ]; then
-  add "$linux" linux-x64
-  also=(--linux "$work/release/nosferatab-$version-linux-x64.tar.gz")
-  # As in the workflow, under a name that stays the same.
-  (cd "$work/release" && cp "nosferatab-$version-linux-x64.tar.gz" nosferatab-linux-x86_64.tar.gz && shasum -a 256 nosferatab-linux-x86_64.tar.gz > nosferatab-linux-x86_64.tar.gz.sha256)
-fi
-tools/homebrew/formula.sh ${also[@]+"${also[@]}"} "$work/release/$(basename "$archive")" > "$work/release/nosferatab.rb"
+add "$linux" linux-x64
+tools/homebrew/formula.sh --linux "$work/release/$(basename "$linux")" "$work/release/$(basename "$archive")" > "$work/release/nosferatab.rb"
+# As in the workflow, under a name that stays the same.
+(cd "$work/release" && cp "$(basename "$linux")" nosferatab-linux-x86_64.tar.gz && shasum -a 256 nosferatab-linux-x86_64.tar.gz > nosferatab-linux-x86_64.tar.gz.sha256)
 git archive --format=tar.gz --prefix="nosferatab-$version/" -o "$work/release/nosferatab-$version-source.tar.gz" "$tagged"
 tools/release-notes.sh "$version" > "$work/notes.md"
 ls -l "$work/release"
