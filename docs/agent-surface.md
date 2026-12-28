@@ -263,7 +263,8 @@ turns it off. Under Playwright and `serve` a script runs for as long as it wants
 ### What did the change break?
 
 **An agent looks at the button that it changed. Who looks at the rest, on a phone, in dark mode?** `check` does, in
-one call, and answers only what is wrong, here in the [example app](../examples/app):
+one call, and answers only what is wrong, here in the [example app](../examples/app)
+before it was fixed:
 
 ```text
 2 problems at 390 and 1280 px, light and dark (which look the same)

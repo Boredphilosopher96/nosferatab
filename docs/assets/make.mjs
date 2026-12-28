@@ -99,7 +99,7 @@ function freePort() {
 
 async function compare(url) {
   run('compare', url, '--reference', 'chromium', '--chromium', await fetchChromium('chrome-headless-shell'), '--out', 'both', '--viewport', '960x660', '--dpr', '2');
-  // Only Chromium's picture is taken from there. `run` waits for the font that the page loads by itself, compare doesn't yet.
+  // Only Chromium's picture is taken from there. The answer of `diff` has the count for the README.
   const steps = [{ tool: 'open', args: { url, width: 960, height: 660, dpr: 2 } }, { tool: 'diff', args: { baseline: 'both/chromium.png', save: 'both/nosferatab.png' } }];
   fs.writeFileSync(path.join(work, 'compare.json'), JSON.stringify({ steps }));
   console.log(`compare.png: ${JSON.parse(run('run', '--json', 'compare.json')).steps[1].answer.split('\n')[0]}. The README says so, too.`);
