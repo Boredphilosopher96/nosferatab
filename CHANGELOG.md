@@ -5,8 +5,6 @@
 - **Linux:** one file for x86-64 that needs no libraries, with Homebrew or [one `curl` line](https://github.com/Boredphilosopher96/nosferatab/blob/main/docs/getting-started.md#without-homebrew)
   for CI and containers. [Where it runs](https://github.com/Boredphilosopher96/nosferatab/blob/main/docs/getting-started.md#where-it-runs).
   **There is no sandbox on Linux yet**, so open only pages that you trust, such as your own app.
-- `nosferatab doctor` suggests a command for Claude Code that keeps working after `brew upgrade`. If you added Nosferatab
-  with a path that has `Cellar` in it, run `claude mcp remove nosferatab` and `claude mcp add nosferatab -- nosferatab mcp`.
 - **Popup sign-ins** no longer hang an agent when the login window closes itself.
 - **Dialogs**: `accept` in `act` says yes to a `confirm()` or answers a `prompt()`. Every answer names the dialogs that opened.
 - **Downloads** are saved to a temporary folder, and the answer has the path.
@@ -20,6 +18,12 @@
 - `DOMDebugger.getEventListeners` works over the Chrome DevTools Protocol.
 - `nosferatab recheck` runs the Playwright tests that failed last again, here and in Chromium, and says for each whether your app or
   Nosferatab is at fault.
+- Agents can name an element as Playwright does, such as `role=searchbox` or `role=tab[name="Items"]`, or copy a `text: …` line from an
+  outline.
+- `layout` looks an element up once instead of twice. On a page with 16,000 table cells, finding one by its text takes 42% fewer
+  instructions.
+- `nosferatab doctor` suggests a command for Claude Code that keeps working after `brew upgrade`. If you added Nosferatab
+  with a path that has `Cellar` in it, run `claude mcp remove nosferatab` and `claude mcp add nosferatab -- nosferatab mcp`.
 
 ## 0.1.0
 
