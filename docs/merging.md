@@ -13,6 +13,13 @@ For whoever merges, people and agents. The rules for the code itself are in [AGE
   - A failure in the train's run comes back to the thread whose change caused it. If the fix takes
     longer than a few minutes, the train leaves without that change.
   - A small fix that touches nothing others work on can still go alone, as below.
+- **GitHub protects `main`**, for everyone, the maintainer too: it changes only through a pull request whose
+  `linux-x64` is green, and can't be force-pushed or deleted. No approval is needed, because there is one maintainer.
+  GitHub takes a merge commit or a squash. The rule is a safety net and knows less than `tools/merge.sh`: any label that
+  is set starts a run whose `linux-x64` is skipped, and GitHub counts that as green.
+- **Changes to docs only** (`docs/`, `*.md` outside `third_party/`, issue templates) don't wait for tests. CI sees that and
+  `linux-x64` is green within a minute. `tools/merge.sh` then merges without the queue. The commands in the docs are tried
+  on `main` afterwards. If the queue is testing a round at that moment, it starts again.
 - **Merge only with `tools/merge.sh`**, run on your branch with everything committed. It waits for your
   checks, puts the pull request in the merge queue and waits for the outcome, usually a few minutes,
   so run it in the background. You don't need to merge `main` into your branch first, unless they
@@ -44,7 +51,7 @@ For whoever merges, people and agents. The rules for the code itself are in [AGE
 - **Never push to a branch that is not your own.** `main` changes only through pull requests.
 - **When `main` is broken,** the queue drops everyone and says so. The thread whose merge broke it posts
   the only fix, at once. Everyone else waits, and does not send a fix of their own.
-- Linux always runs, as two parallel jobs: `linux code` checks, lints and tests, and `linux program` builds
+- Linux runs for everything but docs, as two parallel jobs: `linux code` checks, lints and tests, and `linux program` builds
   the program and tries it. `linux-x64` is green when both are, and it is the one that merging looks at.
   macOS arm64 runs for changes to `.github/`, for any pull request labeled `macos`,
   and on `main`. Merge trains (branches named `train-N`) run all macOS checks on a Mac of our own instead,
