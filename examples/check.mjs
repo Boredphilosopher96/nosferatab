@@ -17,6 +17,8 @@ const browser = path.resolve(o.browser);
 const DOCS = ['README.md', 'docs/getting-started.md', 'examples/README.md'];
 // These name files of the source, which a build doesn't have any more.
 const NEEDS_SOURCE = ['compare', 'slow'];
+// These measure time, so they run after the others, alone.
+const ALONE = ['slow'];
 const LIMIT_MS = 60_000;
 
 const runFiles = fs.readdirSync(HERE).filter((f) => f.endsWith('.json'));
@@ -33,7 +35,9 @@ function folder() {
 function command(cmd, args, options = {}) {
   return new Promise((done) => {
     const child = execFile(cmd, args, { timeout: LIMIT_MS, maxBuffer: 1 << 26, ...options, env: { ...process.env, PWD: options.cwd ?? process.cwd(), ...options.env } }, (error, out, err) => {
-      done({ ok: !error, out, err: error && !err ? `${err}${error.message}` : err });
+      // A program that crashed says nothing itself.
+      const end = !error ? '' : error.killed ? `stopped after ${options.timeout ?? LIMIT_MS} ms` : error.signal ? `ended by ${error.signal}` : `exit code ${error.code}`;
+      done({ ok: !error, out, err: error ? `${err}${path.basename(cmd)}: ${end}` : err });
     });
     child.stdin.on('error', () => {});
     child.stdin.end(options.input ?? '');
@@ -194,10 +198,13 @@ try {
   ]);
 
   const jobs = [];
+  const alone = [];
   for (const file of runFiles) {
     const name = path.basename(file, '.json');
     const text = fs.readFileSync(path.join(HERE, file), 'utf8');
-    jobs.push(check(name, () => run(`examples/${file}`, text.replaceAll('http://localhost:5173', dev))));
+    const job = () => check(name, () => run(`examples/${file}`, text.replaceAll('http://localhost:5173', dev)));
+    if (ALONE.includes(name)) alone.push(job);
+    else jobs.push(job());
     if (!NEEDS_SOURCE.includes(name)) jobs.push(check(`${name}, built`, () => run(`examples/${file} on the built app`, text.replaceAll('http://localhost:5173', preview))));
   }
   jobs.push(check('playwright, executablePath', () => playwright(dev, { BROWSER: browser })));
@@ -207,6 +214,7 @@ try {
     else jobs.push(check(`docs ${block.at}`, () => checkBlock(block, devPort)));
   }
   await Promise.all(jobs);
+  for (const job of alone) await job();
 } catch (e) {
   failures++;
   console.log(`FAILED  ${e.message}`);
