@@ -137,6 +137,8 @@ pub const SCRIPT_LIMIT_MS: u32 = 15_000
 pub struct Options {
     /// Where relative paths start.
     pub cwd: str
+    /// Where downloads go in a folder of their own while no driver names one. Empty saves nothing.
+    pub temporary: str = ""
     /// The pages of the JavaScript runtime that is provided to [[Browser.turn]].
     pub hosts: nt.script.Hosts
     /// Page time moves only while a command waits, and then jumps over the gaps, so that runs repeat
@@ -189,8 +191,13 @@ pub struct Browser {
     downloads: Vec<Download>
     /// The last files that are complete.
     saved_guids: Vec<str>
-    /// For [[Browser.take_offered]].
-    offered: Vec<str>
+    /// The next four are for [[Browser.take_news]].
+    files: Vec<nt.proto.FileNews> = []
+    /// Pages that closed themselves, and whether anybody knew them.
+    closed: Vec<(u32, bool)> = []
+    unasked: u64 = 0
+    /// When a download got something last, on the system clock.
+    heard_file: u64 = 0
     /// Pages for [[Browser.take_opened]].
     priv opened: Vec<u32>
     priv tabs: Vec<Tab>
@@ -274,7 +281,7 @@ pub fn Browser.new(move options: Options) -> Browser {
     let outbox = Outbox.open(options.events, net)
     let windows = nt.script.Windows.open(nt.script.WindowOptions { hosts: options.hosts, net, virtual_time: options.virtual_time, numbers_nodes: options.events, canvas_words: options.canvas_words, limit: MAX_PAGES })
     Browser {
-        options: move options, net, windows, folder: Folder { path: "", by_guid: false }, downloads: [], saved_guids: [], offered: [], opened: [], tabs: [], next: 0, queue: [], waiting: [], batches: [], last_batch: 0
+        options: move options, net, windows, folder: Folder { path: "", by_guid: false }, downloads: [], saved_guids: [], opened: [], tabs: [], next: 0, queue: [], waiting: [], batches: [], last_batch: 0
         replies: [], outbox, seeks: [], films: [], casts: [], unshown: .None, owes_pages: false, places: [], awaited: .None, permissions: [], stores: [], boards: [], fleets: [], services: Services.new(), walks: [], last_walk: 0, secrets: .None, profile: .None, warnings: [], shows_profile: false
     }
 }
@@ -576,14 +583,27 @@ priv fn Browser.turn_batch(mut b: Browser) -> bool
         let (id, page, key) = (b.batches[i].id, b.batches[i].page, b.batches[i].key)
         let next = b.batches[i].next()
         if move next is .Some(command) {
+            // What was done to the page made it close, as a sign-in does with its own window.
+            if b.closed.any({ x => x.0 == page }) && !b.tabs.any({ t => t.id == page }) && !(command is .Open { .. } | .SetViewport { .. }) {
+                b.answer(id, .Some(key), after_close(page, command), [])
+                return true
+            }
             b.start(nt.proto.Envelope { id, context: 0, page, command: move command }, .Some(key))
             return true
         }
         let over: Result<Batch, std.NotFound> = try b.batches.remove(i)
+        for t in b.tabs { if t.id == page { b.unasked = b.windows.end_plans(t.window) } }
+        if over is .Ok(x) && x.has_failed() { b.unasked = 0 }
         if move over is .Ok(x) { b.replies.push(Batch.finish(move x)) }
         return true
     }
     false
+}
+
+/// What a step of a batch comes to when the page has closed itself.
+priv fn after_close(page: u32, c: nt.proto.Command) -> nt.proto.Answer {
+    if c is .Wait { .. } | .Advance { .. } | .Finish | .Snapshot { .. } { return .Done }
+    .Failed { failure: failure("closed", "page $page closed itself before this", "") }
 }
 
 /// Hands an answer to the client, or to the batch that the command is a step of.
@@ -1036,7 +1056,9 @@ priv fn set_out(mut b: Browser, page: u32, command: nt.proto.Command) -> Step
             resume(mut b, page, .Open { url: full, until, timeout_ms }, clock, 0)?
         }
         .Wait { until, timeout_ms } => {
-            if !(until is .Stable | .Settled) && nt.script.has_reached(b.tabs[b.tab(page)?].host, if until == .Load { .Load } else { .Idle }) { return .Done { answer: .Done } }
+            // Nothing ever ends a wait for a page that is gone.
+            let i = b.tab(page)?
+            if !(until is .Stable | .Settled) && nt.script.has_reached(b.tabs[i].host, if until == .Load { .Load } else { .Idle }) { return .Done { answer: .Done } }
             .Later { within_ms: timeout_ms }
         }
         .Evaluate { source, within } => {
@@ -1122,6 +1144,10 @@ priv fn carry_out(mut b: Browser, page: u32, command: nt.proto.Command, mut blob
         }
         .Downloads { folder, by_guid } => {
             b.folder = Folder { path: if folder.is_empty() { "" } else { file_of(folder, b.options.cwd) }, by_guid }
+            return .Done { answer: .Done }
+        }
+        .AcceptDialog { text } => {
+            b.windows.plan_dialog(b.tabs[b.tab(page)?].window, text)
             return .Done { answer: .Done }
         }
         .CancelDownload { guid } => { return .Done { answer: b.cancel_download(guid)? } }
@@ -1560,7 +1586,7 @@ fn Browser.tab(b: Browser, id: u32) -> u64 fails { nt.proto.Failure } {
     for i in 0..b.tabs.len() {
         if b.tabs[i].id == id { return i }
     }
-    fail failure("no_page", "page $id is not open", "open a URL first")
+    fail failure("no_page", "page $id is not open", if b.tabs.is_empty() { "open a URL first" } else { "page ${std.text.join(["${t.id}" for t in b.tabs], ", ")}" })
 }
 
 priv fn Browser.tab_or_new(mut b: Browser, id: u32) -> u64 needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, nt.script.Js, nt.text.Shaper, nt.paint.Raster } fails { nt.proto.Failure } {
@@ -1621,11 +1647,12 @@ fn Browser.close_tab(mut b: Browser, i: u64)
     for w in move std.mem.take(mut b.waiting) {
         if w.e.page != page {
             b.waiting.push(move w)
-        } else if w.e.command is .Click { .. } | .Press { .. } {
+        } else if w.e.command is .Click { .. } | .Press { .. } | .SignIn { .. } {
             // The page that it led to is gone, but it did what it should.
             b.answer(w.e.id, w.batch, .Done, [])
-        } else if w.batch.is_some() {
-            b.answer(w.e.id, w.batch, .Failed { failure: failure("closed", "the page closed before this was done", "") }, [])
+        } else if w.batch.is_some() || !b.options.events {
+            let itself = b.closed.any({ x => x.0 == page })
+            b.answer(w.e.id, w.batch, if itself { after_close(page, w.e.command) } else { .Failed { failure: failure("closed", "the page closed before this was done", "") } }, [])
         }
     }
 }

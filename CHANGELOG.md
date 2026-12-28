@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.1
+
+- **Popup sign-ins** no longer hang an agent when the login window closes itself.
+- **Dialogs**: `accept` in `act` says yes to a `confirm()` or answers a `prompt()`. Every answer names the dialogs that opened.
+- **Downloads** are saved to a temporary folder, and the answer has the path.
+
 ## 0.1.0
 
 The first release: a headless browser for agents that build and test web apps. It draws pages as Chromium 161 does and
