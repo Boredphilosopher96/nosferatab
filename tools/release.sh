@@ -69,7 +69,11 @@ END
 
 mkdir -p out/archive
 rm -f out/archive/nosferatab-*-$system.tar.gz*
-tar -C "$work" -czf "out/archive/$name.tar.gz" "$name"
+# Without the account of whoever packs it.
+if tar --version | grep -q GNU; then nobody=(--owner=root:0 --group=root:0); else nobody=(--uid 0 --gid 0 --uname root --gname root); fi
+tar -C "$work" "${nobody[@]}" -czf "out/archive/$name.tar.gz" "$name"
+owners=$(tar -tvzf "out/archive/$name.tar.gz" | grep -vE ' root[/ ] *root ' || true)
+[ -z "$owners" ] || { printf 'tools/release.sh: the archive names its owner:\n%s\n' "$owners" >&2; exit 1; }
 cd out/archive
 if command -v sha256sum >/dev/null; then sha256sum "$name.tar.gz"; else shasum -a 256 "$name.tar.gz"; fi > "$name.tar.gz.sha256"
 echo "$name.tar.gz: $(($(wc -c < "$name.tar.gz") / 1000000)) MB, the program is $(($(wc -c < "$work/$name/nosferatab") / 1000000)) MB"
