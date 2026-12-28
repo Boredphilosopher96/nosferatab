@@ -21,8 +21,8 @@
 #
 # --direct merges without the queue, and so spoils the round that the queue is testing. It is for a
 # queue that is broken, for a broken main, and for changes to the queue itself, and only when the
-# coordinator says so. It tests the branch with the newest main in a separate checkout here, merges, and
-# waits until Linux is green on main.
+# coordinator says so. It waits for the branch's checks, runs `blood check` and `blood lint` on the branch with the
+# newest main in a separate checkout here, merges, and waits until Linux is green on main.
 #
 # The branch gets no new commits, so running this again keeps its CI results and its place in the queue
 # for a macOS runner. Your checkout stays as it is.
@@ -67,31 +67,6 @@ if [ -n "$mac" ]; then
   why=$(mac_problem "$mac" "$head")
   [ -z "$why" ] || stop "$why"
 fi
-# The packages that hold the files changed between two commits.
-packages() {
-  local f d
-  git diff --name-only "$1" | while read -r f; do
-    d=$(dirname "$f")
-    while [ "$d" != . ] && [ ! -f "$d/package.blood" ]; do d=$(dirname "$d"); done
-    if [ "$d" != . ]; then echo "$d"; fi
-  done | sort -u
-}
-# The packages that this pull request changes, and everything they build on.
-reach() {
-  local todo done='' d name dep
-  todo=$(packages "origin/main...$head")
-  while [ -n "$todo" ]; do
-    d=$(head -1 <<< "$todo") todo=$(tail -n +2 <<< "$todo")
-    if grep -qxF "$d" <<< "$done"; then continue; fi
-    done+="$d"$'\n'
-    for name in $(grep -oE 'Dep \{ name: "[^"]+"' "$d/package.blood" | cut -d'"' -f2); do
-      dep=$(grep -lE "^ *name: \"$name\"" -- */*/package.blood */package.blood | head -1 || true)
-      if [ -n "$dep" ]; then todo+=$'\n'$(dirname "$dep"); fi
-    done
-    todo=$(sed '/^$/d' <<< "$todo")
-  done
-  printf %s "$done"
-}
 # Puts the branch and the newest main together in the separate checkout, and checks the result.
 combine() {
   git checkout -q --detach "$head"
@@ -99,19 +74,6 @@ combine() {
   blood pkg fetch
   blood check || stop "blood check fails with the newest main merged in"
   blood lint > /dev/null 2>&1 || stop "blood lint finds something: run it and see the lines without \"advice\""
-}
-# Tests everything. Blood remembers which tests passed on the same code, so only what is new to this
-# machine runs. A machine that can't build the native libraries tests the changed engine packages.
-tests() {
-  local all
-  if native/deps/build.sh; then
-    blood test || stop "tests fail with the newest main merged in"
-  else
-    all=$(packages "origin/main...$head" | grep -vE '^(native|app|program|tests)' || true)
-    say "the native libraries don't build here, so testing only: ${all:-nothing}"
-    # shellcheck disable=SC2086
-    if [ -n "$all" ]; then blood test $all || stop "tests fail with the newest main merged in"; fi
-  fi
 }
 # linux COMMIT: waits for every check that isn't on macOS. Fails unless Linux passed and none failed.
 linux() {
@@ -195,29 +157,25 @@ queue() {
 git push -q origin "$head:refs/heads/$branch"
 [ -n "$direct" ] || queue
 
-say "testing $branch with the newest main"
+passes
+
+say "checking $branch with the newest main"
 here=$PWD
-mkdir -p native/deps/cache
 trial=$(mktemp -d)
 trap 'cd "$here"; git worktree remove --force "$trial/repo" 2> /dev/null || true; rm -rf "$trial"' EXIT
 git worktree add -q --detach "$trial/repo" "$head"
-for lib in native/*/lib; do if [ -d "$lib" ]; then cp -R "$lib" "$trial/repo/$lib"; fi; done
-ln -s "$here/native/deps/cache" "$trial/repo/native/deps/cache"
 cd "$trial/repo"
 combine
-tests
-
-passes
 
 merged=''
 for _ in 1 2 3 4 5 6 7 8; do
   tested=$(git rev-parse origin/main)
   fetch_main
   if [ "$tested" != "$(git rev-parse origin/main)" ]; then
-    say "main moved, so checking the new combination"
-    news=$(packages "$tested..origin/main")
-    combine
-    if grep -qxF -f <(reach) <<< "$news"; then tests; fi
+    if ! same_to_tests "$tested" origin/main; then
+      say "main moved, so checking the new combination"
+      combine
+    fi
     continue
   fi
   [ "$(macos_state "$head" "$mac")" != failed ] || stop "a macOS job failed on #$number, and macOS has not passed since"
