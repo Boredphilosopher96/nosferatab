@@ -11,14 +11,19 @@ nosferatab doctor
 ```
 
 - **Agents** drive it over MCP. It answers in few words, and names the element, the rule, and the file and line behind what
-  looks wrong.
+  looks wrong. In a React app it also names the component, its file, and why it rendered again.
+- **Whole pages**: `check` looks at phone and desktop width, light and dark, in one call, and answers only what is wrong.
+- **Apps behind a sign-in**: `session` and `--state` take the headers, cookies and storage of a real login, from "Copy as cURL" or
+  Playwright's `storageState`. Agents don't see the values.
+- **Servers that fail**: `mock` answers a request, fails it or holds it.
+- **Tests from a session**: `test` writes what an agent did as a Playwright test, and `state` gets back to a saved place.
 - **Playwright tests** run as they are: set `executablePath`, or connect over the Chrome DevTools Protocol.
 - **Deployments** can be compared page by page, with a report for a pull request.
 - **Proof**: screenshots, and videos of a test with a picture of its key moments.
 - **Slow pages**: `perf` names the script line that costs the most.
 - **Sign-ins**: stored secrets that neither the agent nor the page's scripts see. Try this with made-up passwords first.
 
-**Not there yet:** WebRTC, `MediaRecorder`, Web Audio, streaming video and WebGPU.
+**Not there yet:** WebRTC, `MediaRecorder`, Web Audio, streaming video and WebGPU. A `<video>` shows only its poster.
 
 **Good to know**
 

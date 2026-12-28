@@ -13,8 +13,8 @@
 <p align="center"><sub>Real answers from the <a href="examples/README.md">example app</a>, shortened to fit. Nosferatab drew this animation, too.</sub></p>
 
 > [!WARNING]
-> **Nosferatab is usable, but not released, and will change a lot.**
-> There is no download yet, so you build it yourself in about ten minutes. It needs a Mac with an M chip. Linux x86-64 works for development and tests only.
+> **Nosferatab is young and will change a lot.**
+> It needs a Mac with an M chip and macOS 15 or later. Linux x86-64 works for development and tests only.
 
 ## Why another browser?
 
@@ -31,9 +31,13 @@ Because it owns that engine, it can say *what* changed, *where*, and *which rule
 ## Features
 
 - **Runs your Playwright tests as they are.** Nearly all of Playwright works. Set `executablePath`, or connect over the Chrome DevTools Protocol.
-- **Speaks MCP.** Agents get [14 tools](docs/agent-surface.md#commands-for-agents) with short answers, to save tokens: `open`, `act`,
+- **Speaks MCP.** Agents get [19 tools](docs/agent-surface.md#commands-for-agents) with short answers, to save tokens: `open`, `act`,
   `snapshot`, `screenshot`, `style`, `layout`, `diff`, `perf` and more.
 - **Explains visual changes.** `diff` names the element, the property, and the file and line, not only the region.
+- **Knows your React components.** `layout` and `style` say which component made an element, in which file, and why it rendered again.
+- **Checks a whole page in one call.** `check` looks at phone and desktop width, light and dark, and answers only what is wrong.
+- **Works behind a sign-in.** Agents and tests can use the [cookies, headers and storage](docs/getting-started.md#use-a-login-that-you-already-have) of a real login.
+- **Turns a session into a test.** `test` writes what an agent did as a Playwright test. `mock` answers for a server, and `state` gets back to a saved place.
 - **Compares deployments.** One command checks two addresses page by page and writes a report for your pull request.
 - **Handles heavy apps.** Virtual tables, canvas charts and WebGL. Grafana's and Superset's own test suites run on it.
 - **Finds out why a page is slow.** `perf` names the script line that costs the most, and what to do about it.
@@ -45,13 +49,11 @@ Because it owns that engine, it can say *what* changed, *where*, and *which rule
 ## Quick start
 
 ```sh
-git clone https://github.com/Boredphilosopher96/nosferatab
-nosferatab/tools/install.sh            # builds it, and says first where everything goes
+brew install boredphilosopher96/tap/nosferatab
 nosferatab doctor localhost:5173       # does it work here, and with your app?
 ```
 
-You need Xcode's command line tools and [Rust's cargo](https://rustup.rs). [Getting started](docs/getting-started.md) has the
-details, other ways to install, and help when something looks wrong.
+[Getting started](docs/getting-started.md) has other ways to install, such as building it yourself, and help when something looks wrong.
 
 ### With Playwright
 
@@ -60,7 +62,7 @@ Your tests stay the same. Name the program where Chromium's would be:
 ```js
 // playwright.config.js
 export default {
-  use: { launchOptions: { executablePath: '/full/path/to/nosferatab' } },
+  use: { launchOptions: { executablePath: '/opt/homebrew/bin/nosferatab' } },
 };
 ```
 
