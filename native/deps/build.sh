@@ -329,7 +329,11 @@ build_curl() {
   ssl=$(boringssl)/include
   mkdir -p "$out/nghttp2"
   sed 's/@PACKAGE_VERSION@/0/; s/@PACKAGE_VERSION_NUM@/0x014800/' "$h2/includes/nghttp2/nghttp2ver.h.in" > "$out/nghttp2/nghttp2ver.h"
-  { find "$curl/lib" -name '*.c'; ls "$h2"/*.c "$zlib"/{adler32,crc32,inffast,inflate,inftrees,zutil}.c "$native/tls/nt_curl_find.c"; } \
+  # Newer versions refuse an answer with a carriage return inside of a header. Chromium takes it, and so does the curl of macOS.
+  mkdir "$out/lib"
+  sed 's/^  if(cr && /  if(0 \&\& cr \&\& /' "$curl/lib/http.c" > "$out/lib/http.c"
+  grep -q '^  if(0 && cr && ' "$out/lib/http.c"
+  { find "$curl/lib" -name '*.c' ! -path "$curl/lib/http.c"; ls "$out/lib/http.c" "$h2"/*.c "$zlib"/{adler32,crc32,inffast,inflate,inftrees,zutil}.c "$native/tls/nt_curl_find.c"; } \
     | OUT=$out xargs -P "$(getconf _NPROCESSORS_ONLN)" -n 8 bash -c 'for f in "${@:4}"; do
         name=$(basename "$(dirname "$f")")_$(basename "$f" .c)
         clang -O2 -DNDEBUG -w -fPIC -fvisibility=hidden -ffunction-sections -fdata-sections "-ffile-prefix-map=$1=deps" "-ffile-prefix-map=$2=native" \
