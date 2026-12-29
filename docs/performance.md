@@ -186,6 +186,9 @@ Kept state that isn't a cache:
 - **The last result of each subgrid** (`layout/grid/subgrid.blood`): one row each, dropped with the last frame's layout. An
   equal new result gives way to it, so nobody goes through its items again.
 - **Reused lists** in layout: 16 paragraphs, 8 line breakers, the lists of a grid's setup.
+- **`cssText` of a rule nobody opened** stands in the row of the rule where a copy of its source stood before. The first look
+  at its parts, or its way out of the sheet, puts the source back. While a Playwright trace is on, 40% of Grafana's reads
+  repeat one.
 - **A canvas's font**: setting the same font does nothing.
 - **JavaScript strings for atoms** (`Names` in `native/v8/nt_v8_internal.h`): one per atom a script read; names passed to
   `getAttribute` stop at 1,024.
