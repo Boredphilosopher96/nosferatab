@@ -11,6 +11,7 @@
   `location` and the like cost less than half.
 - Scripts read `document.body` and call `getElementById` up to ten times as fast. Names that `document` doesn't have, which
   Grafana reads by the thousand, no longer slow down with the size of the page.
+- Pages opened at the same moment each get a thread of their own, so test files that run side by side don't wait for each other.
 
 ## 0.1.3
 

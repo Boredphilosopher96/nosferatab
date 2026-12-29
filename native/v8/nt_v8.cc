@@ -4533,6 +4533,7 @@ void nt_wake(nt_v8_rt *rt) {
   } else {
     rt->iso = v8::Isolate::New(params);
   }
+  if (rt->saves_memory) rt->iso->SetMemorySaverMode(true);
   v8::Isolate::Scope is(rt->iso);
   v8::HandleScope hs(rt->iso);
   rt->iso->SetData(0, rt);
@@ -4621,6 +4622,10 @@ int32_t nt_v8_run_task(nt_v8_rt *rt) {
 }
 int64_t nt_v8_take_broken(nt_v8_rt *rt) { return std::exchange(rt->broken, -1); }
 void nt_v8_terminate(nt_v8_rt *rt) { if (rt->iso) rt->iso->TerminateExecution(); }
+void nt_v8_save_memory(nt_v8_rt *rt, int32_t on) {
+  rt->saves_memory = on != 0;
+  if (rt->iso) rt->iso->SetMemorySaverMode(rt->saves_memory);
+}
 void nt_v8_collect(nt_v8_rt *rt) {
   if (!rt->iso) return;
   v8::Isolate::Scope is(rt->iso);

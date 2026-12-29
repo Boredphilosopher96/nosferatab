@@ -18,6 +18,9 @@ priv const NAPS: u64 = 8
 
 /// A lane that has worked for this long without a pause takes no new context if another can.
 priv const BUSY_NS: u64 = 10_000_000
+/// Contexts that come closer together than this get lanes of their own. Whoever opens some at once lets them
+/// work at once, as Vitest does with its test files.
+priv const TOGETHER_NS: u64 = 10_000_000
 /// Contexts that a lane without work takes before there is another. Each lane costs 2 to 4 MB, and a
 /// context can't move later, so this weighs the memory of idle pages against the speed of those that all
 /// begin to work at once.
@@ -30,6 +33,10 @@ const PORTER: u32 = 1
 
 priv struct Seat {
     contexts: Vec<u32>
+    /// When the last of them came.
+    given: u64
+    /// It was started only because its first context came right after another.
+    is_extra: bool
     commands: Vec<nt.proto.Envelope>
     ended: Vec<u32>
     is_asleep: bool
@@ -72,7 +79,8 @@ pub linear struct Hub {
 }
 
 /// What a lane takes with it from [[Hub.meet]].
-struct Work { commands: Vec<nt.proto.Envelope>, ended: Vec<u32>, is_closing: bool }
+/// With `saves_memory`, V8 does too.
+struct Work { commands: Vec<nt.proto.Envelope>, ended: Vec<u32>, is_closing: bool, saves_memory: bool = false }
 
 fn Work.is_empty(w: Work) -> bool { w.commands.is_empty() && w.ended.is_empty() && !w.is_closing }
 
@@ -83,7 +91,7 @@ fn Hub.new(move front: Front, move door: Door, door_waker: nt.poll.Waker, most: 
 }
 
 priv fn empty_seat() -> Seat {
-    Seat { contexts: [], commands: [], ended: [], is_asleep: false, since: 0, owes: false, is_running: true, dialog: 0, judged: false, context: 0, waker: .None }
+    Seat { contexts: [], given: 0, is_extra: false, commands: [], ended: [], is_asleep: false, since: 0, owes: false, is_running: true, dialog: 0, judged: false, context: 0, waker: .None }
 }
 
 fn Hub.add_seat(mut h: Hub) -> u32 {
@@ -92,13 +100,14 @@ fn Hub.add_seat(mut h: Hub) -> u32 {
 }
 
 /// The lane of a context. A new context goes to a lane that has nothing to do, so idle pages share
-/// lanes and save memory. If every lane is at work it gets a new one, so pages that load at the same time
-/// don't wait for each other.
+/// lanes and save memory. If every lane is at work, or has just taken another one, it gets a new one, so pages
+/// that load at the same time don't wait for each other.
 fn Hub.seat_of(mut h: Hub, context: u32, now: u64) -> u64 {
     let free: Option<u64> = .None
     let least: u64 = 0
     let vacant: Option<u64> = .None
     let running: u64 = 0
+    let could_rest = false
     for i in 0..h.seats.len() {
         if i == PORTER.to_u64() { continue }
         if h.seats[i].contexts.contains(context) { return i }
@@ -111,20 +120,35 @@ fn Hub.seat_of(mut h: Hub, context: u32, now: u64) -> u64 {
         // Nobody knows how long a dialog stays open, so a lane that waits at one comes last.
         let (waits, others) = (h.seats[i].dialog != 0, h.seats[least].dialog != 0)
         if waits == others && size < h.seats[least].contexts.len() || others && !waits { least = i }
-        if !h.is_free(i, now) || size >= ROOM { continue }
+        if size >= ROOM || !h.is_at_rest(i, now) { continue }
+        if h.has_just_taken(i, now) {
+            could_rest = true
+            continue
+        }
         if size < h.seats[free ?? i].contexts.len() || free.is_none() { free = .Some(i) }
     }
     let best = free ?? least
     if free.is_none() && running < h.most {
         best = vacant ?? h.add_seat().to_u64()
         h.seats[best].is_running = true
+        h.seats[best].is_extra = could_rest
         h.wanted.push(best.to_u32())
     }
     h.seats[best].contexts.push(context)
+    // Every connection starts with this one, and most drivers never open a page in it.
+    if context != nt.cdp.DEFAULT_CONTEXT { h.seats[best].given = now }
     best
 }
 
-fn Hub.is_free(h: Hub, i: u64, now: u64) -> bool {
+/// Whether pages opened together run at once in lanes that would not be there otherwise. Each heap
+/// would grow as if it were the only one, so then all of them stay small.
+priv fn Hub.saves_memory(h: Hub) -> bool { h.seats.any({ s => s.is_running && s.is_extra && !s.contexts.is_empty() }) }
+
+priv fn Hub.has_just_taken(h: Hub, i: u64, now: u64) -> bool { !h.seats[i].contexts.is_empty() && now < h.seats[i].given.saturating_add(TOGETHER_NS) }
+
+fn Hub.is_free(h: Hub, i: u64, now: u64) -> bool { h.is_at_rest(i, now) && !h.has_just_taken(i, now) }
+
+priv fn Hub.is_at_rest(h: Hub, i: u64, now: u64) -> bool {
     if h.seats[i].dialog != 0 { return false }
     // Also one whose thread is still starting.
     if h.seats[i].contexts.is_empty() { return true }
@@ -206,6 +230,7 @@ fn Hub.collect(mut h: Hub, me: u32, mut work: Work) {
     }
     for c in std.mem.take(mut h.seats[i].ended) { work.ended.push(c) }
     work.is_closing = h.is_closing
+    work.saves_memory = h.saves_memory()
 }
 
 /// What [[Hub.hear_dialog]] found.
