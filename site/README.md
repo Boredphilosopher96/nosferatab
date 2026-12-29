@@ -14,6 +14,8 @@
   rooms and the game with the head. Everywhere else Blood's flat pictures of the same scenes show, so change both.
 - **The stone letters** come from `web/glyphs.js`, which `site/glyphs.py` cuts from Anton. The headline may use any letter in there.
 - **Papers and coffins are to scale**: the papers by their tokens, and a coffin's volume, or its area when flat, by its memory.
+- **Every scene is a toy**: `touch` in `web/pictures.js` tells a scene what the pointer has taken. Coffins can be thrown, papers torn and pulled,
+  runners set down elsewhere; the figures never change. A finger takes what it touches and scrolls everywhere else.
 - **The six features are rooms** where there is 3D: `web/rooms.js`. The head follows the pointer, a click makes it strike, a drag throws it,
   and each room's `script` plays it for whoever only watches. What the browser says in `lines` is worded as its real answers are.
 - **A feature** is an item of `.gallery` in `web/index.html`; `data-art` names its room and its flat picture. A new picture needs a name in `ART`, a

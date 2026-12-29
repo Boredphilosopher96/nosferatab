@@ -172,9 +172,9 @@ void main() {
   if (u_kind == 4 && back > 0.) { albedo *= u_tone.w; cap = 2.; }
   float v = 3.6 * pow(max(0., (light * albedo + shine * light) * close * 1.9), .72);
   if (u_kind == 3) floor_ *= smoothstep(.25, .95, abs(n.z)) ;
-  // Lines of text, with room above each task for its name. u_wind holds where the tasks end.
+  // Lines of text, with room above each task for its name. u_wind holds where the tasks end, u_tone.w where on the paper this piece begins.
   if (u_kind == 7) {
-    vec2 p = v_own.xy * vec2(length(u_model[0].xyz), length(u_model[1].xyz)); float line = u_brick, wide = length(u_model[0].xyz), row = floor(p.y / line), ink = floor_;
+    vec2 p = v_own.xy * vec2(length(u_model[0].xyz), length(u_model[1].xyz)); p.y += u_tone.w; float line = u_brick, wide = length(u_model[0].xyz), row = floor(p.y / line), ink = floor_;
     float since = p.y - (p.y > u_wind.z ? u_wind.z : p.y > u_wind.y ? u_wind.y : p.y > u_wind.x ? u_wind.x : 0.);
     if (p.y < u_wind.w && since > line * 4.4 && fract(p.y / line) < .42 && p.x > line * .5) {
       float x = p.x / line - .5, word = 0., end = wide / line - 1. - 2.5 * hash(vec2(row, 7.));
