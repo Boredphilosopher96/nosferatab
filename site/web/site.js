@@ -111,18 +111,29 @@ if (window.HTMLDialogElement && window.WebAssembly) {
   $('.hunt').hidden = false
   // A friend's dare leads to the game, but doesn't open it.
   if (/^#beat=\d/.test(location.hash)) requestAnimationFrame(() => $('.hunt').scrollIntoView({ block: 'center', behavior: 'instant' }))
+  let opening = false
+  const why = document.createElement('p')
+  why.className = 'why'
+  why.setAttribute('role', 'alert')
   for (const b of document.querySelectorAll('.play')) {
+    const words = b.textContent
     b.hidden = false
     b.addEventListener('click', async () => {
-      const words = b.textContent
-      b.disabled = true
+      if (opening) return
+      opening = true
+      why.remove()
       b.textContent = 'one moment'
       try {
         const { play } = await import('./game.js')
         await play()
-      } catch (e) { console.error(e) }
-      b.textContent = words
-      b.disabled = false
+        b.textContent = words
+      } catch (e) {
+        console.error(e)
+        b.textContent = 'try again'
+        why.textContent = `the game didn't load. ${e.message}`
+        document.body.append(why)
+      }
+      opening = false
     })
   }
 }

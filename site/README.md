@@ -23,6 +23,7 @@
   waves, `paint.blood` paints each picture of 480 by 300 cells with the head as its lamp, `sound.blood` makes every sound and the music when it starts. `web/game.js` hands over
   keys, thumbs and the pointer, and puts score, hints and the choice of tools on top as HTML. A tool in the game is a real tool of the browser, so
   change `TOOLS` there with it. `#beat=17200` behind the address is a dare. `pictures/game.png` is a picture from it.
+  `node site/check-game.mjs` plays with real clicks and keys against the served `out/site`. Run it after every change to the page's pointer or the game's keys.
 - **A feature** is an item of `.gallery` in `web/index.html`; `data-art` names its room and its flat picture. A new picture needs a name in `ART`, a
   function in `gallery` and its ground in both `night.blood` and `site.css`.
 - **The page ends in the hall it began in**, with other words (`finale` in `web/pictures.js`). Copying the commands puts the lights out. Without 3D a coffin holds them.

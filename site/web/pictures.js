@@ -311,13 +311,13 @@ export async function pictures(module, still) {
       host.addEventListener('pointermove', to)
       host.addEventListener('pointerdown', (e) => {
         to(e)
-        if (e.button || e.target.closest('a') || (e.pointerType !== 'mouse' && !near(e))) return
+        if (e.button || e.target.closest('a, button') || (e.pointerType !== 'mouse' && !near(e))) return
         host.setPointerCapture(e.pointerId)
         does = 1
         host.style.cursor = 'grabbing'
       })
       // A finger on the head takes it. Everywhere else it scrolls.
-      host.addEventListener('touchstart', (e) => { if (e.touches.length === 1 && near(e.touches[0])) e.preventDefault() }, { passive: false })
+      host.addEventListener('touchstart', (e) => { if (e.touches.length === 1 && !e.target.closest('a, button') && near(e.touches[0])) e.preventDefault() }, { passive: false })
       host.addEventListener('pointerup', drop)
       host.addEventListener('pointercancel', drop)
       host.addEventListener('pointerleave', () => { if (does !== 1) goal = null })
@@ -820,14 +820,14 @@ export async function pictures(module, still) {
     const drop = (e) => { play.drop(); host.style.cursor = ''; if (e.pointerType !== 'mouse') goal = null }
     host.addEventListener('pointermove', to)
     host.addEventListener('pointerdown', (e) => {
-      if (e.button || e.target.closest('a, code, .code, .lines') || (e.pointerType !== 'mouse' && !play.near(...where(e)))) return
+      if (e.button || e.target.closest('a, button, code, .code, .lines') || (e.pointerType !== 'mouse' && !play.near(...where(e)))) return
       to(e)
       host.setPointerCapture(e.pointerId)
       play.take()
       host.style.cursor = 'grabbing'
     })
     // A finger on the head takes it. Everywhere else it scrolls.
-    host.addEventListener('touchstart', (e) => { if (e.touches.length === 1 && play.near(...where(e.touches[0]))) e.preventDefault() }, { passive: false })
+    host.addEventListener('touchstart', (e) => { if (e.touches.length === 1 && !e.target.closest('a, button') && play.near(...where(e.touches[0]))) e.preventDefault() }, { passive: false })
     host.addEventListener('pointerup', drop)
     host.addEventListener('pointercancel', drop)
     host.addEventListener('pointerleave', () => { if (play.does !== 1) goal = null })
@@ -886,7 +886,7 @@ export async function pictures(module, still) {
     const free = () => { clearTimeout(rest); rest = setTimeout(() => { goal = null }, 6000) }
     host.addEventListener('pointermove', (e) => { if (e.pointerType === 'mouse' || pressed) { goal = where(e); pressed || free() } })
     host.addEventListener('pointerdown', (e) => {
-      if (e.button || (e.pointerType !== 'mouse' && !it.near(...where(e)))) return
+      if (e.button || e.target.closest('a, button') || (e.pointerType !== 'mouse' && !it.near(...where(e)))) return
       goal = where(e)
       clearTimeout(rest)
       pressed = [goal, performance.now()]
@@ -907,7 +907,7 @@ export async function pictures(module, still) {
     host.addEventListener('pointerleave', () => { if (!pressed) goal = null })
     // A tap sends it there; a finger on it takes it; everywhere else a finger scrolls.
     host.addEventListener('click', (e) => { if (e.pointerType !== 'mouse' && !it.near(...where(e))) { goal = where(e); it.dart(...goal); clearTimeout(rest); rest = setTimeout(() => { goal = null }, 1600) } })
-    host.addEventListener('touchstart', (e) => { if (e.touches.length === 1 && it.near(...where(e.touches[0]))) e.preventDefault() }, { passive: false })
+    host.addEventListener('touchstart', (e) => { if (e.touches.length === 1 && !e.target.closest('a, button') && it.near(...where(e.touches[0]))) e.preventDefault() }, { passive: false })
   }
 
   // Where the scenes have depth, so has the last one.
