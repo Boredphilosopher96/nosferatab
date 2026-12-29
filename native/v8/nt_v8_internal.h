@@ -167,6 +167,7 @@ struct Method {
   uint32_t note;    // which NT_V8_NOTE it can wait as
   bool each;        // the group has a function that makes its members one by one
   bool follows;     // works on the page of its first argument, a node
+  bool getter = false;  // a late member that is an accessor once it is here
 };
 // What a call that waits needs of its method.
 struct Quick { uint32_t op, radii; };
@@ -242,6 +243,10 @@ struct World {
   v8::Global<v8::Function> trust;  // what becomes of a text before it is compiled, see nt_v8_code_trust
   std::vector<Tried> barred;  // who tried, or did where that is only watched
   uint64_t loaded = 0;      // the groups of late members that are here, one bit each
+  // What the parts could not define on frozen objects, by Method::at, and what stands in for `Object` and `Reflect` while one loads.
+  std::unordered_map<uint32_t, v8::Global<v8::Object>> unplaced;
+  v8::Global<v8::Object> shadows;
+  uint64_t closed_groups = 0;  // the parts that load with them
   std::unordered_map<uint32_t, v8::Global<v8::Function>> makers;  // by group, see Method::each
   std::vector<v8::Global<Value>> stand_ins;  // by interface: what its setup put in its place, or nothing
   std::vector<v8::Global<v8::Object>> patterns;  // by interface: an object to copy, which no script sees
