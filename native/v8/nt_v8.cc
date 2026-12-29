@@ -2074,7 +2074,6 @@ Local<v8::Object> holder_of(World *w, const Method &m) {
 }
 // Whether a property is still the stand-in of `m`, given its descriptor.
 bool is_stand_in(nt_v8_rt *rt, Local<v8::Context> cx, Local<Value> desc, const Method *m) {
-  if (!m->getter) return false;
   Local<Value> get;
   if (!desc->IsObject() || !desc.As<v8::Object>()->Get(cx, literal(rt->iso, "get")).ToLocal(&get) || !get->IsFunction()) return false;
   if (get.As<v8::Function>()->ScriptId() != v8::UnboundScript::kNoScriptId) return false;  // of a page
@@ -2141,7 +2140,7 @@ void load_late(World *w, uint32_t group) {
     Local<Value> desc;
     if (holder.IsEmpty()) continue;
     // Asks late_wanted, if that is still there.
-    rt->probe = !m->getter;
+    rt->probe = true;
     rt->probed = nullptr;
     bool is_there = holder->GetOwnPropertyDescriptor(cx, key).ToLocal(&desc);
     rt->probe = false;
@@ -3458,10 +3457,11 @@ Local<v8::FunctionTemplate> member_template(nt_v8_rt *rt, Method &m, Local<v8::F
 // See nt_v8_show_touch.
 bool is_touch(const std::string &name) { return name.starts_with("ontouch"); }
 // See "late members".
-void add_stand_in(nt_v8_rt *rt, const Method &m, Local<v8::ObjectTemplate> to) {
+// With `loose` a script can copy its descriptor and move it elsewhere, as the setup of a worker does, without loading it.
+void add_stand_in(nt_v8_rt *rt, const Method &m, Local<v8::ObjectTemplate> to, bool loose) {
   v8::Isolate *iso = rt->iso;
   Local<v8::Integer> self = v8::Integer::NewFromUnsigned(iso, m.at);
-  if (!m.getter) return to->SetLazyDataProperty(literal(iso, m.name), late_wanted, self, m.enumerable ? v8::None : v8::DontEnum);
+  if (!m.getter && !loose) return to->SetLazyDataProperty(literal(iso, m.name), late_wanted, self, m.enumerable ? v8::None : v8::DontEnum);
   auto half = [&](v8::FunctionCallback f, const char *what, int length) {
     Local<v8::FunctionTemplate> h = v8::FunctionTemplate::New(iso, f, self, {}, length, v8::ConstructorBehavior::kThrow);
     h->SetClassName(literal(iso, what + m.name));
@@ -3479,7 +3479,7 @@ void own_members(nt_v8_rt *rt, size_t iface, Local<v8::ObjectTemplate> to, v8::P
   for (Method *m : rt->interfaces[iface].members) {
     if (m->kind == NT_V8_STATIC || m->kind == NT_V8_CONSTANT || is_touch(m->name) || !wanted(*m)) continue;
     if (m->kind == NT_V8_LATE) {
-      add_stand_in(rt, *m, to);
+      add_stand_in(rt, *m, to, is_window);
       continue;
     }
     if (m->kind == NT_V8_METHOD) {
@@ -3541,7 +3541,7 @@ Local<v8::FunctionTemplate> template_of(nt_v8_rt *rt, size_t iface) {
     if (is_touch(m->name)) continue;
     Local<v8::String> key = literal(iso, m->name);
     if (m->kind == NT_V8_LATE) {
-      add_stand_in(rt, *m, is_window ? t->InstanceTemplate() : proto);
+      add_stand_in(rt, *m, is_window ? t->InstanceTemplate() : proto, false);
       continue;
     }
     if (m->kind == NT_V8_CONSTANT) {
