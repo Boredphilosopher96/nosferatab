@@ -383,6 +383,11 @@ build_tls() {
     cat "$header" "$native/tls/nt_curl_find.h" > "$tmp/both.h"
     header=$tmp/both.h
     objects+=("$tmp"/curl/*.o "$(crypto_archive "$(boringssl)")")
+    # Chromium's zlib unpacks with vector instructions where the processor has them, about twice as fast as the original.
+    src=$(skia_libs "$(unpacked_skia)")/libskia.a
+    mkdir "$tmp/zlib"
+    (cd "$tmp/zlib" && ar t "$src" | grep -E '^(libzlib|zlib_[a-z0-9_]+)\.' | xargs ar x "$src")
+    objects+=("$tmp"/zlib/*.o)
   fi
   compile "$tmp" "$native/tls/nt_unpack.cc" -isystem "$br/include" -isystem "$zstd"
   seal "$native/tls/lib/libnt_unpack.a" "$header" nt_unpack_ "$tmp/nt_unpack.o" "${objects[@]}"

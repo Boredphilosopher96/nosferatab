@@ -43,13 +43,14 @@ struct Zlib {
 };
 
 #ifndef __APPLE__
+// Chromium's, which has this prefix.
 extern "C" {
-int inflateInit2_(ZStream *, int bits, const char *version, int size);
-int inflate(ZStream *, int flush);
-int inflateEnd(ZStream *);
+int Cr_z_inflateInit2_(ZStream *, int bits, const char *version, int size);
+int Cr_z_inflate(ZStream *, int flush);
+int Cr_z_inflateEnd(ZStream *);
 }
 const Zlib &zlib() {
-  static const Zlib all = {inflateInit2_, inflate, inflateEnd};
+  static const Zlib all = {Cr_z_inflateInit2_, Cr_z_inflate, Cr_z_inflateEnd};
   return all;
 }
 #else
