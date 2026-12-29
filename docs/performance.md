@@ -8,30 +8,36 @@ explained here. What counts is latency of the *next* frame and the cost of *one 
 
 ## Figures in the README
 
-Whole workflows against the pinned Chromium 161, measured on 27 and 28 December 2026. `docs/assets/make.mjs` draws the
-chart from these figures; change both together.
+Whole workflows against the pinned Chromium 161, measured on 27 to 29 December 2026.
+The one-CPU suite ran with 0.1.3, Grafana on the M1 Max and on one CPU with 0.1.2. The website shows some of these
+figures too (`site/web/index.html`).
 
 | | Machine | Chromium | Nosferatab | Share |
 |---|---|---:|---:|---:|
 | A Playwright suite as CI runs it, 4 workers, all tests pass | M1 Max | 6.37 s | 3.18 s | 50% |
 | The same with two tests that fail and are tried again | M1 Max | 8.12 s | 4.73 s | 58% |
+| The same suite on one CPU, 1 worker | Linux | 21.1 s | 9.3 s | 44% |
 | Export a chart of 2,000 elements as a picture | M1 Max | 1.27 s | 0.83 s | 65% |
-| 34 of Grafana's own Playwright tests: time | M1 Max | 43.7 s | 34.7 s | 79% |
-| The same: peak memory | M1 Max | 1,994 MB | 900 MB | 45% |
-| The same: time | Linux | 151 s | 90 s | 60% |
-| The same: peak memory | Linux | 1,850 MB | 987 MB | 53% |
+| 34 of Grafana's own Playwright tests, 6 workers: time | M1 Max | 43.8 s | 27.4 s | 63% |
+| The same: peak memory | M1 Max | 3,227 MB | 1,567 MB | 49% |
+| The same with 3 workers: time | M1 Max | 44.6 s | 35.5 s | 80% |
+| The same with 3 workers: peak memory | M1 Max | 2,035 MB | 917 MB | 45% |
+| The same with 3 workers: time | Linux | 151 s | 90 s | 60% |
+| The same with 3 workers: peak memory | Linux | 1,850 MB | 987 MB | 53% |
+| The same on one CPU, 1 worker: time | Linux | 407 s | 234 s | 57% |
+| The same on one CPU, 1 worker: peak memory | Linux | 761 MB | 427 MB | 56% |
 | Superset's own 126 Playwright tests: time | Linux | 423 s | 379 s | 90% |
 | The same: peak memory | Linux | 1,411 MB | 976 MB | 69% |
 | Peak memory while an app is developed with Vite | M1 Max | 196 to 208 MB | 81 to 82 MB | 42% at most |
 
 - **The gain depends on the suite.** Playwright, the app's server and the app's own JavaScript take the same time in any
   browser, so a suite made mostly of those, like Superset's, gains less.
-- **Grafana on the Mac** is the average of two rounds each, run alternately with 0.1.0 on 28 December, all tests passing
-  (Chromium 44.0 and 43.4 s, ours 34.4 and 34.9 s); memory is one round each. Earlier rounds gave 42.9 against 33.8 s and
-  2,033 against 906 MB. Single runs differ by up to 10%.
+- **More workers help us, not Chromium.** From 3 to 6 workers on the Mac, Grafana's tests take 35.5 and then 27.4 s here,
+  44.6 and 43.8 s with Chromium. Single runs differ by up to 10%.
+- **One CPU** means Playwright, the app's server and the browser share one core (`taskset -c 0`).
 - **Memory** is physical footprint on macOS ([Measuring](#measuring)): compare within a row, not across machines.
 
-The first two rows come from `harness/perf/loop`; its [README](../harness/perf/loop/README.md) has the commands.
+The first three rows come from `harness/perf/loop`; its [README](../harness/perf/loop/README.md) has the commands.
 
 ## Where the speed comes from
 
