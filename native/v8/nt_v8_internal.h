@@ -394,6 +394,8 @@ public:
   void operator=(nt_v8_host to) { f = to; }
   int32_t operator()(const nt_v8_call *call, const nt_v8_arg *args, size_t argc, const uint8_t *text, size_t text_len);
   uint64_t call() const { return calls; }
+  // For a question that has nothing to do with any tree: what was lent stays.
+  int32_t ask_clock(const nt_v8_call *call) { return f(call, nullptr, 0, reinterpret_cast<const uint8_t *>(""), 0); }
 };
 struct Frame {
   const Method *method;  // or NULL for a plain function

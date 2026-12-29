@@ -1054,7 +1054,7 @@ double time_of(World *w, uint32_t op) {
   f.number = &now;
   nt_v8_call call{rt, rt->user, w->group->page, w->id, op, {}};
   rt->frame = &f;
-  rt->host(&call, nullptr, 0, reinterpret_cast<const uint8_t *>(""), 0);
+  rt->host.ask_clock(&call);
   rt->frame = f.outer;
   return now;
 }
