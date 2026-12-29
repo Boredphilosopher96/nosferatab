@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/prctl.h>
 #include <sys/ptrace.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -46,6 +47,9 @@ int main(void) {
   if (!getcwd(here, sizeof here) || pipe(ready) || pipe(go)) return 2;
   snprintf(rules, sizeof rules, "N\nR %s\nP %s\nX %s/closed\n", here, here, here);
   if (nt_wall_start() != 0 || pthread_create(&thread, NULL, other, NULL) != 0 || read(ready[0], &c, 1) != 1) return 2;
+  /* As the process with the passwords does. Only root could read its memory now. */
+  nt_wall_wait();
+  prctl(PR_SET_DUMPABLE, 0);
   if (nt_wall_enter(rules, strlen(rules), &why) != 0) {
     printf("can't enter: %s\n", why);
     return 1;

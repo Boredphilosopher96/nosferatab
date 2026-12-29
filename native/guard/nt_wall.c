@@ -55,7 +55,7 @@ enum { PATH_ROOM = 4096, MOST_RULES = 256, MOST_FOLDERS = 1024, PORTER_FD = 3 };
 
 static int line = -1;
 static pid_t porter;
-static int entered;
+static int entered, is_heard;
 static int serve_all(pid_t browser);
 static int send_all(int fd, const void *data, size_t len);
 
@@ -91,7 +91,7 @@ int nt_wall_start(void) {
   }
   line = ends[0];
   /* The porter opens this process's memory once, which many systems allow only to a parent or to a named process, and
-   * nobody once this process is hardened. nt_wall_enter hears how it went. */
+   * to nobody once this process is hardened, so that waits. nt_wall_enter hears how it went. */
   prctl(PR_SET_PTRACER, porter);
   char go = 1;
   send_all(line, &go, 1);
@@ -117,6 +117,13 @@ static int take_all(int fd, void *data, size_t len) {
     len -= (size_t)n;
   }
   return 0;
+}
+
+void nt_wall_wait(void) {
+  char any;
+  if (line < 0 || is_heard) return;
+  is_heard = 1;
+  take_all(line, &any, 1);
 }
 
 #define LOAD(field) BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, field))
@@ -261,6 +268,7 @@ static int has_rule(const char *rules, size_t len, char kind) {
 int nt_wall_enter(const char *rules, size_t len, const char **why) {
   *why = "the helper process doesn't start";
   if (line < 0 && nt_wall_start() != 0) return -1;
+  nt_wall_wait();
   uint64_t size = len;
   char ready = 0;
   int bad = send_all(line, &size, sizeof size) != 0 || send_all(line, rules, len) != 0 || take_all(line, &ready, 1) != 0 || ready != 1;
@@ -720,7 +728,7 @@ static int serve_all(pid_t browser) {
   ssize_t n = readlink(name, client_folder, sizeof client_folder - 1);
   if (client_memory < 0 || n <= 0) ready = 2;
   else client_folder[n] = 0;
-  if (chdir("/") != 0) return 1;
+  if (send_all(PORTER_FD, &go, 1) != 0 || chdir("/") != 0) return 1;
   if (take_all(PORTER_FD, &size, sizeof size) != 0) return 0;
   if (size > 1 << 20) return 1;
   char *text = calloc(1, size + 1);

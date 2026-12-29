@@ -632,6 +632,7 @@ void nt_guard_harden(void) {
 #ifdef __APPLE__
   ptrace(PT_DENY_ATTACH, 0, 0, 0);
 #else
+  nt_wall_wait();
   prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
 #endif
 }
