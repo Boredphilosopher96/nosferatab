@@ -118,6 +118,11 @@ not apply:
 - **Frames without a wait** (`Timeline.hurry`): for 8 frames after a command the page clock jumps to the next frame. The
   page still sees 16.7 ms frames. Not while a request is open or something moves in a recording; a timer that came early
   waits for the system clock between driver steps (`Realm.take_timers`).
+- **The same for pages that run their own tests** (`LONE_FRAMES` in timers.blood): in Vitest's browser mode no driver sends
+  commands, and a page of Base UI's tests waited 6 of 26 s for frames. Once a driver has been silent for 1 s, up to 60
+  frames in a row come at once; what draws for longer keeps the display's pace. Only in documents with
+  `__vitest_browser_runner__`: a Playwright test measures time outside of the page, and must not find the page ahead. Not
+  with a worker, an open request or a recording.
 - **Known files with the page** (`engine/net/ahead.blood`): scripts, sheets and fonts an address needed last time are
   requested with the page; each context still downloads them. Off with a driver answering requests, a disabled cache, a
   service worker or a profile; `--no-early-requests` turns it off.
