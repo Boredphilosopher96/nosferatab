@@ -28,7 +28,7 @@ function dress(p) {
 
 
 // Everything that more than one room needs. It is null without a graphics chip.
-export function castle(canvas) {
+export function tools(canvas) {
   const p = painter(canvas)
   if (!p) return null
   const turnedMesh = (rings, many, f) => p.mesh(new Mesh().turned(rings, many, f))
@@ -40,11 +40,12 @@ export function castle(canvas) {
   // Rooms are built anew for each size of the window.
   kit.room = (old, list) => { for (const r of old) r.mesh.free(); return list.map((r) => ({ ...r, mesh: p.mesh(r.mesh) })) }
   kit.box = (x0, y0, z0, x1, y1, z1, more) => ({ mesh: cube, model: new Float32Array([x1 - x0, 0, 0, 0, 0, y1 - y0, 0, 0, 0, 0, z1 - z0, 0, (x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2, 1]), tone: BLACK, ...more })
-  kit.bat = (things, x, y, z, big, flap) => { for (const w of [-1, 1]) things.push({ mesh: wing, model: times(times(place3(x, y, z), spun(around(0, 1, 0, -w * flap), 0, 0, 0)), new Float32Array([w * big, 0, 0, 0, 0, big, 0, 0, 0, 0, big, 0, 0, 0, 0, 1])), tone: [.3, 0, 1], dim: false }) }
+  kit.bat = (things, x, y, z, big, flap, look = { tone: [.3, 0, 1] }) => { for (const w of [-1, 1]) things.push({ mesh: wing, model: times(times(place3(x, y, z), spun(around(0, 1, 0, -w * flap), 0, 0, 0)), new Float32Array([w * big, 0, 0, 0, 0, big, 0, 0, 0, 0, big, 0, 0, 0, 0, 1])), ...look, dim: false }) }
   // The head throws no shadow of its own: the lamp is in it.
-  kit.head = (things, q, at, size) => {
+  // `shut`: it sees nothing.
+  kit.head = (things, q, at, size, shut) => {
     const own = times(spun(q, ...at, size), place3(-.5, -.47, 0)), t = { mesh: skull, model: own, kind: 5, dim: false }
-    things.push({ mesh: inner, model: spun(q, ...at, size * .8), kind: 5, tone: [0, 3, 3], dim: false }, { ...t, n: front * 2, tone: [0, 2, 3] }, { ...t, from: front * 2, n: skull.n - front * 2, tone: [0, .6, 3] })
+    things.push({ mesh: inner, model: spun(q, ...at, size * .8), kind: 5, tone: [0, shut ? 0 : 3, 3], dim: false }, { ...t, n: front * 2, tone: [0, 2, 3] }, { ...t, from: front * 2, n: skull.n - front * 2, tone: [0, .6, 3] })
   }
   // The vampire. body: { at, tall, lean, sway, lift, hands, grip }
   kit.vampire = (things, body, time) => {
@@ -93,7 +94,14 @@ export function castle(canvas) {
     return { cx, side, r }
   }
 
-  // Scenes ask for what is seen of them, and the picture is painted once they all have.
+  return kit
+}
+
+// The scenes of the film. They ask for what is seen of them, and the picture is painted once they all have.
+export function castle(canvas) {
+  const kit = tools(canvas)
+  if (!kit) return null
+  const { p } = kit
   let asked = []
   return {
     canvas, slower: p.slower,
@@ -328,43 +336,37 @@ function stairs({ room, vampire, head: skull, cube, ball, cone, box, bat, p }) {
 
 // The game: the head follows, is held, thrown, fetched, and worn for a while. The headline's letters are its pins.
 const FOLLOWS = 0, HELD = 1, FLIES = 2, WORN = 3, SOUGHT = 4, LIFTED = 5
-const turned = (q, v) => { const u = q, w = q[3], t = cross(u, v).map((n) => n * 2), c = cross(u, t); return v.map((n, i) => n + w * t[i] + c[i]) }
+export const turned = (q, v) => { const u = q, w = q[3], t = cross(u, v).map((n) => n * 2), c = cross(u, t); return v.map((n, i) => n + w * t[i] + c[i]) }
 const untwist = ([a, b, c, d]) => [-a, -b, -c, d]
-const toward = (q, to, k) => { const s = q[0] * to[0] + q[1] * to[1] + q[2] * to[2] + q[3] * to[3] < 0 ? -1 : 1; return qnorm(q.map((v, i) => v + (to[i] * s - v) * k)) }
-const near = (dt, speed) => 1 - exp(-dt * speed)
+export const toward = (q, to, k) => { const s = q[0] * to[0] + q[1] * to[1] + q[2] * to[2] + q[3] * to[3] < 0 ? -1 : 1; return qnorm(q.map((v, i) => v + (to[i] * s - v) * k)) }
+export const near = (dt, speed) => 1 - exp(-dt * speed)
 
-export function game(it) {
-  const head = { at: [0, 0, 0], v: [0, 0, 0], w: [0, 0, 0], q: [0, 0, 0, 1] }, body = { at: [0, 0, 0], v: 0, hands: [[0, 0, 0], [0, 0, 0]], grip: 0, lean: 0, sway: 0, tall: 1 }
-  let does = FOLLOWS, since = 0, idle = 0, hush = 9, fright = 0, flash = 0, worn = 0, big = 1, floor = 1, wide = 1, home = [0, 0], stand = 0, eye = [0, 0, 1], time = 0, started = false
-  const go = (to) => { does = to; since = 0 }
-  // On the glass, where something is seen, to where it is at depth z
-  const deep = (x, y, z) => { const k = 1 - z / eye[2]; return [eye[0] + (x - eye[0]) * k, eye[1] + (y - eye[1]) * k, z] }
-  const neck = () => { const s = body.tall; return [body.at[0] + sin(body.lean) * s * .97 , body.at[1] - s * .985 - it.size * .30, body.at[2] + s * .02] }
+// Loose blocks: { at, q, v, w, half, m, home, row, loose }. env says how large the world is and what the head does in it.
+export function bodies(env) {
   const loosen = (l) => {
     if (l.loose === 1) return
     l.loose = 1
-    hush = 0
+    env.noise(0)
     // What stood on it comes down too.
-    for (const o of it.pieces) if (!o.loose && o.row === l.row - 1 && abs(o.home[0] - l.home[0]) < (o.half[0] + l.half[0]) * .75) o.falls ??= .12 + Math.random() * .25
+    for (const o of env.pieces) if (!o.loose && o.row === l.row - 1 && abs(o.home[0] - l.home[0]) < (o.half[0] + l.half[0]) * .75) o.falls ??= .12 + Math.random() * .25
   }
   const push = (l, r, j) => { const k = 3 / (l.m * dot(l.half, l.half)), t = cross(r, j); for (let i = 0; i < 3; i++) { l.v[i] += j[i] / l.m; l.w[i] += t[i] * k } }
   const speedAt = (l, r) => cross(l.w, r).map((v, i) => v + l.v[i])
   const hitByHead = (l) => {
-    const R = it.size * .44, d = head.at.map((v, i) => v - l.at[i])
+    const R = env.size * .44, d = env.head.at.map((v, i) => v - l.at[i])
     if (dot(d, d) > (R + hypot(...l.half)) ** 2) return
     const own = turned(untwist(l.q), d), on = own.map((v, i) => max(-l.half[i], min(l.half[i], v))), gap = own.map((v, i) => v - on[i]), far = hypot(...gap)
     if (far >= R) return
-    const n = far > .01 ? turned(l.q, gap.map((v) => v / far)) : [0, -1, 0], r = turned(l.q, on), rel = speedAt(l, r).map((v, i) => head.v[i] - v), fast = -dot(rel, n)
-    if (!l.loose) { if (does === HELD && hypot(...head.v) < big * .25) return; loosen(l) }
-    for (let i = 0; i < 3; i++) (does === HELD ? l.at : head.at)[i] += n[i] * (R - far) * (does === HELD ? -1 : 1)
+    const n = far > .01 ? turned(l.q, gap.map((v) => v / far)) : [0, -1, 0], r = turned(l.q, on), rel = speedAt(l, r).map((v, i) => env.head.v[i] - v), fast = -dot(rel, n)
+    if (!l.loose) { if (env.held && hypot(...env.head.v) < env.big * .25) return; loosen(l) }
+    for (let i = 0; i < 3; i++) (env.held ? l.at : env.head.at)[i] += n[i] * (R - far) * (env.held ? -1 : 1)
     if (fast <= 0) return
-    const M = does === HELD ? 6 : 2.2, k = 1.45 * fast / (1 / M + 1 / l.m), j = n.map((v) => -v * k)
+    const M = env.held ? 6 : 2.2, k = 1.45 * fast / (1 / M + 1 / l.m), j = n.map((v) => -v * k)
     push(l, r, j)
     // Some of it goes up and back into the hall, so that it's worth looking at.
-    l.v[1] -= fast * .22; l.v[2] -= fast * .12; l.w[1] += (Math.random() - .5) * 9; l.w[2] += head.v[0] / big * 1.2
-    if (does === FLIES) for (let i = 0; i < 3; i++) head.v[i] -= j[i] / M * .8
-    fright = min(1, fright + .35)
-    hush = 0
+    l.v[1] -= fast * .22; l.v[2] -= fast * .12; l.w[1] += (Math.random() - .5) * 9; l.w[2] += env.head.v[0] / env.big * 1.2
+    if (env.flying) for (let i = 0; i < 3; i++) env.head.v[i] -= j[i] / M * .8
+    env.noise(.35)
   }
   const beads = (l) => { const [a, b] = l.half, r = min(a, b) * .82, far = max(a, b) - r, up = b > a; return [-1, 0, 1].map((k) => { const p = turned(l.q, up ? [0, far * k, 0] : [far * k, 0, 0]); return [p, r] }) }
   const meet = (a, b) => {
@@ -374,8 +376,8 @@ export function game(it) {
       const g = d.map((v, i) => v + p[i] - q[i]), far = hypot(...g)
       if (far >= r + s || far < .01) continue
       const n = g.map((v) => v / far), rel = speedAt(a, p).map((v, i) => v - speedAt(b, q)[i]), fast = -dot(rel, n)
-      if (!b.loose) { if (fast > big * .55) loosen(b); else continue }
-      if (!a.loose) { if (fast > big * .55) loosen(a); else continue }
+      if (!b.loose) { if (fast > env.big * .55) loosen(b); else continue }
+      if (!a.loose) { if (fast > env.big * .55) loosen(a); else continue }
       const deepIn = (r + s - far) * .25
       for (let i = 0; i < 3; i++) { a.at[i] += n[i] * deepIn; b.at[i] -= n[i] * deepIn }
       if (fast <= 0) continue
@@ -384,7 +386,7 @@ export function game(it) {
     }
   }
   const fall = (l, dt) => {
-    l.v[1] += big * 3.6 * dt
+    l.v[1] += env.big * 3.6 * dt
     for (let i = 0; i < 3; i++) l.at[i] += l.v[i] * dt
     const a = hypot(...l.w)
     if (a > .001) l.q = qnorm(qmul(around(...l.w.map((v) => v / a), a * dt), l.q))
@@ -392,12 +394,12 @@ export function game(it) {
     l.v = l.v.map((v) => v * k); l.w = l.w.map((v) => v * exp(-dt * .9))
     let under = 0
     for (let c = 0; c < 8; c++) {
-      const r = turned(l.q, [c & 1 ? l.half[0] : -l.half[0], c & 2 ? l.half[1] : -l.half[1], c & 4 ? l.half[2] : -l.half[2]]), y = l.at[1] + r[1] - floor
+      const r = turned(l.q, [c & 1 ? l.half[0] : -l.half[0], c & 2 ? l.half[1] : -l.half[1], c & 4 ? l.half[2] : -l.half[2]]), y = l.at[1] + r[1] - env.floor
       if (y <= 0) continue
       under = max(under, y)
       const v = speedAt(l, r)
       if (v[1] <= 0) continue
-      const lever = cross(r, [0, 1, 0]), K = 1 / l.m + dot(lever, lever) * 3 / (l.m * dot(l.half, l.half)), j = (v[1] > big * .5 ? 1.32 : 1) * v[1] / K, slip = hypot(v[0], v[2]) || 1, drag = min(j * .55, slip / K)
+      const lever = cross(r, [0, 1, 0]), K = 1 / l.m + dot(lever, lever) * 3 / (l.m * dot(l.half, l.half)), j = (v[1] > env.big * .5 ? 1.32 : 1) * v[1] / K, slip = hypot(v[0], v[2]) || 1, drag = min(j * .55, slip / K)
       push(l, r, [-v[0] / slip * drag, -j, -v[2] / slip * drag])
     }
     l.at[1] -= under
@@ -405,11 +407,26 @@ export function game(it) {
     // The hall ends at the glass, and at its walls.
     const most = -l.half[2]
     if (l.at[2] > most) { l.at[2] = most; l.v[2] = -abs(l.v[2]) * .4 }
-    if (l.at[2] < -floor * 1.5) { l.at[2] = -floor * 1.5; l.v[2] = abs(l.v[2]) * .4 }
-    const [x0, x1] = [deep(l.half[0], 0, l.at[2])[0], deep(wide - l.half[0], 0, l.at[2])[0]]
+    if (l.at[2] < -env.floor * 1.5) { l.at[2] = -env.floor * 1.5; l.v[2] = abs(l.v[2]) * .4 }
+    const [x0, x1] = [env.edge(l.half[0], l.at[2]), env.edge(env.wide - l.half[0], l.at[2])]
     if (l.at[0] < x0) { l.at[0] = x0; l.v[0] = abs(l.v[0]) * .5 }
     if (l.at[0] > x1) { l.at[0] = x1; l.v[0] = -abs(l.v[0]) * .5 }
   }
+  return { loosen, hitByHead, beads, meet, fall, push }
+}
+
+export function game(it) {
+  const head = { at: [0, 0, 0], v: [0, 0, 0], w: [0, 0, 0], q: [0, 0, 0, 1] }, body = { at: [0, 0, 0], v: 0, hands: [[0, 0, 0], [0, 0, 0]], grip: 0, lean: 0, sway: 0, tall: 1 }
+  let does = FOLLOWS, since = 0, idle = 0, hush = 9, fright = 0, flash = 0, worn = 0, big = 1, floor = 1, wide = 1, home = [0, 0], stand = 0, eye = [0, 0, 1], time = 0, started = false
+  const go = (to) => { does = to; since = 0 }
+  // On the glass, where something is seen, to where it is at depth z
+  const deep = (x, y, z) => { const k = 1 - z / eye[2]; return [eye[0] + (x - eye[0]) * k, eye[1] + (y - eye[1]) * k, z] }
+  const neck = () => { const s = body.tall; return [body.at[0] + sin(body.lean) * s * .97 , body.at[1] - s * .985 - it.size * .30, body.at[2] + s * .02] }
+  const { loosen, hitByHead, beads, meet, fall } = bodies({
+    head, get pieces() { return it.pieces }, get size() { return it.size }, get big() { return big }, get floor() { return floor }, get held() { return does === HELD }, get flying() { return does === FLIES },
+    edge: (x, z) => deep(x, 0, z)[0], get wide() { return wide },
+    noise(much) { hush = 0; fright = min(1, fright + much) },
+  })
   const stop = (s, dt) => {
     const R = it.size * .42
     if (head.at[1] > floor - R) {

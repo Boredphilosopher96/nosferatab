@@ -14,7 +14,9 @@
   rooms and the game with the head. Everywhere else Blood's flat pictures of the same scenes show, so change both.
 - **The stone letters** come from `web/glyphs.js`, which `site/glyphs.py` cuts from Anton. The headline may use any letter in there.
 - **Papers and coffins are to scale**: the papers by their tokens, and a coffin's volume, or its area when flat, by its memory.
-- **A feature** is an item of `.gallery` in `web/index.html`; `data-art` names its picture. A new picture needs a name in `ART`, a
+- **The six features are rooms** where there is 3D: `web/rooms.js`. The head follows the pointer, a click makes it strike, a drag throws it,
+  and each room's `script` plays it for whoever only watches. What the browser says in `lines` is worded as its real answers are.
+- **A feature** is an item of `.gallery` in `web/index.html`; `data-art` names its room and its flat picture. A new picture needs a name in `ART`, a
   function in `gallery` and its ground in both `night.blood` and `site.css`.
 - **The slider and the copy button are Blood too**, in `src/main.blood`. The components in `src/ui` come from [blood-ui](https://github.com/withden/blood-ui) with our colors,
   and `web/host` is Blood's own browser host from there. Both are MIT; `web/host/LICENSE-blood-ui.txt` has the texts.

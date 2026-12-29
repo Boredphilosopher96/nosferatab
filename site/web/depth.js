@@ -250,7 +250,8 @@ const SIDES = [[0, 0, -1, 0, -1, 0, 1, 0, 0], [0, 0, 1, 0, -1, 0, -1, 0, 0], [1,
 // The painter. It is null where the machine has no graphics chip for it: then Blood's flat pictures stay.
 export function painter(canvas) {
   const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, powerPreference: 'high-performance', failIfMajorPerformanceCaveat: true })
-  if (!gl) return null
+  // Some browsers say yes and then paint on the processor.
+  if (!gl || /swiftshader|llvmpipe|basic render/i.test(gl.getParameter(gl.getExtension('WEBGL_debug_renderer_info')?.UNMASKED_RENDERER_WEBGL ?? gl.RENDERER))) return null
   const build = (vertex, fragment) => {
     const p = gl.createProgram()
     for (const [type, text] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, fragment]]) {

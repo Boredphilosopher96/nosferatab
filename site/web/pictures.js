@@ -3,6 +3,7 @@ const FILM = 1000 / 24
 // The scroll flight's length in screens, as in site.css: 860svh less the one that is seen.
 const FILM_LONG = 7.6
 import { castle, game } from './castle.js'
+import { rooms } from './rooms.js'
 
 const $ = (selector, from = document) => from.querySelector(selector)
 
@@ -10,7 +11,7 @@ export async function pictures(module, still) {
   const { exports: wasm } = await WebAssembly.instantiate(module, {})
   wasm.__wasm_call_ctors?.()
   const running = new Set()
-  let last = 0, scrolled = -1, deep = null
+  let last = 0, scrolled = -1, deep = null, maze = null
   const loop = (now) => {
     if (!running.size) { last = 0; return }
     requestAnimationFrame(loop)
@@ -18,7 +19,7 @@ export async function pictures(module, still) {
     if ($('.cinema')) { last = now; return }
     // Film runs at 24 pictures a second, but scrolling has to feel direct.
     const moves = scrollY !== scrolled || flight.moves
-    if (now - last < (moves || (deep && flight.at < FILM_LONG) ? 4 : FILM - 4)) return
+    if (now - last < (moves || (deep && flight.at < FILM_LONG) || maze?.seen ? 4 : FILM - 4)) return
     const dt = last ? Math.min(0.1, (now - last) / 1000) : FILM / 1000
     last = now
     scrolled = scrollY
@@ -32,9 +33,10 @@ export async function pictures(module, still) {
   // A machine that can't keep up gets coarser light.
   let since = 0, frames = 0
   const pace = (now) => {
-    if (!deep || flight.at >= FILM_LONG || now - since > 4000) { since = now; frames = 0; return }
+    const it = maze?.seen ? maze : flight.at < FILM_LONG ? deep : null
+    if (!it || now - since > 4000) { since = now; frames = 0; return }
     if (++frames < 40) return
-    if ((now - since) / frames > 26) deep.slower()
+    if ((now - since) / frames > 26) it.slower()
     since = now
     frames = 0
   }
@@ -495,7 +497,7 @@ export async function pictures(module, still) {
   }
 
   // Six living pictures. The one under the pointer hurries. A face opens its eyes in the dark, and hangs among them.
-  const ART = ['cause', 'views', 'changed', 'login', 'test', 'slow'], WAKE = [-0.3, 0.05], OUT = [0.2, 0.85], ALONG = [0.9, 1.5]
+  const ART = ['cause', 'views', 'calls', 'login', 'test', 'slow'], WAKE = [-0.3, 0.05], OUT = [0.2, 0.85], ALONG = [0.9, 1.5]
   function gallery(box) {
     const s = screen(box, cell), host = box.parentElement, show = host.parentElement, tiles = [...host.querySelectorAll('li')], list = $('ul', host)
     const clocks = tiles.map((_, i) => (still ? 2.3 : i * 0.7)), haste = tiles.map(() => 1), face = tiles.findIndex((e) => e.dataset.art === 'views')
@@ -559,7 +561,7 @@ export async function pictures(module, still) {
         const out = dark >= 0 && !(dark < 0.34 ? dark % 0.17 < 0.09 : dark > 5.3 && dark % 0.13 < 0.06)
         document.documentElement.classList.toggle('dark', out)
         words.style.clipPath = free >= 100 ? '' : stands ? `inset(0 0 ${100 - free}% 0)` : `inset(0 ${100 - free}% 0 0)`
-        paint(4, s, [time, ...at, stands, x, rim - size * mix(0.055 * ease(up) - 0.16 * (1 - ease(up)) + Math.sin(time * 1.3) * 0.006, 0.34, rise), size, rim, t, matchMedia('(max-width: 1000px) and (orientation: portrait)').matches ? 2 : 4, out ? dark : -1, ...(goal ?? [s.w / 2, s.h / 2]), rise])
+        paint(4, s, [time, ...at, stands, x, rim - size * mix(0.055 * ease(up) - 0.16 * (1 - ease(up)) + Math.sin(time * 1.3) * 0.006, 0.34, rise), size, rim, t, maze ? 0 : matchMedia('(max-width: 1000px) and (orientation: portrait)').matches ? 2 : 4, out ? dark : -1, ...(goal ?? [s.w / 2, s.h / 2]), rise])
       },
     })
   }
@@ -613,7 +615,75 @@ export async function pictures(module, still) {
     back(host, 0)
   }
 
-  const paints = { wall: deep ? hall : wall, read, race: stairs, weigh, gallery, coffin }
+  // The features as rooms of the castle, side by side and one under another, with one pinned window to look through. The words of each stand
+  // under it and move with it. DWELL and TRAVEL are in screens; .rooms .show in site.css is as long as they add up to, and one more.
+  const DWELL = 0.7, TRAVEL = 0.5
+  function dungeon(box) {
+    const host = box.parentElement, show = host.parentElement, words = [...host.querySelectorAll('li')], canvas = Object.assign(document.createElement('canvas'), { className: 'depth' })
+    const it = rooms(canvas)
+    if (!it) return gallery(box)
+    document.documentElement.classList.add('rooms')
+    box.append(canvas)
+    const says = words.map((e) => { const o = Object.assign(document.createElement('div'), { className: 'says' }); o.ariaHidden = 'true'; e.prepend(o); return o })
+    let w, h, floor, goal = null, rest = 0, u = 0, pressed = null, said = ''
+    maze = { seen: false, slower: it.slower }
+    const where = (e) => { const o = host.getBoundingClientRect(); return [e.clientX - o.left, e.clientY - o.top] }
+    const picture = {
+      resize() {
+        ;[w, h] = [host.clientWidth, host.clientHeight]
+        const c = cell()
+        canvas.style.width = `${Math.ceil(w / c) * c}px`
+        canvas.style.height = `${Math.ceil(h / c) * c}px`
+        floor = h - Math.max(...words.map((e) => e.offsetHeight))
+        it.build(w, h, floor, small())
+      },
+      frame(dt) {
+        const o = show.getBoundingClientRect(), gone = -o.top / innerHeight, n = words.length - 1
+        maze.seen = o.top < innerHeight && o.bottom > 0
+        const k = Math.max(0, Math.min(n, Math.floor(gone / (DWELL + TRAVEL)))), to = Math.max(0, Math.min(n, k + Math.max(0, (gone - k * (DWELL + TRAVEL) - DWELL) / TRAVEL)))
+        u += (to - u) * (dt ? 1 - Math.exp(-dt * 14) : 1)
+        if (Math.abs(to - u) < 0.0008) u = to
+        // Nobody plays in the first room before it has come up.
+        it.step(dt, gone > -0.35 ? u : -0.4, goal)
+        const front = gone < 0.4 ? h / cell() * mix(0.3, -0.3, smooth(-0.2, 0.4, gone)) : undefined
+        words.forEach((e, i) => { const [x, y] = it.at(i, u); e.style.transform = `translate(${x.toFixed(1)}px,${y.toFixed(1)}px)` })
+        const lines = it.lines(), text = lines.join('\n')
+        if (text !== said && it.active >= 0) {
+          said = text
+          says[it.active].replaceChildren(...lines.map((l) => Object.assign(document.createElement('span'), { textContent: l })))
+        }
+        it.show(u, { cell: cell(), front, split: front === undefined ? 0 : split() })
+      },
+    }
+    watch(box, picture)
+    const free = () => { clearTimeout(rest); rest = setTimeout(() => { goal = null }, 6000) }
+    host.addEventListener('pointermove', (e) => { if (e.pointerType === 'mouse' || pressed) { goal = where(e); pressed || free() } })
+    host.addEventListener('pointerdown', (e) => {
+      if (e.button || (e.pointerType !== 'mouse' && !it.near(...where(e)))) return
+      goal = where(e)
+      clearTimeout(rest)
+      pressed = [goal, performance.now()]
+      host.setPointerCapture(e.pointerId)
+      host.style.cursor = 'grabbing'
+      it.hold()
+    })
+    const drop = (e) => {
+      if (!pressed) return
+      const at = where(e), [from, since] = pressed, click = e.type === 'pointerup' && performance.now() - since < 260 && Math.hypot(at[0] - from[0], at[1] - from[1]) < 12
+      pressed = null
+      host.style.cursor = ''
+      it.release(click, ...at)
+      if (e.pointerType !== 'mouse') goal = null; else free()
+    }
+    host.addEventListener('pointerup', drop)
+    host.addEventListener('pointercancel', drop)
+    host.addEventListener('pointerleave', () => { if (!pressed) goal = null })
+    // A tap sends it there; a finger on it takes it; everywhere else a finger scrolls.
+    host.addEventListener('click', (e) => { if (e.pointerType !== 'mouse' && !it.near(...where(e))) { goal = where(e); it.dart(...goal); clearTimeout(rest); rest = setTimeout(() => { goal = null }, 1600) } })
+    host.addEventListener('touchstart', (e) => { if (e.touches.length === 1 && it.near(...where(e.touches[0]))) e.preventDefault() }, { passive: false })
+  }
+
+  const paints = { wall: deep ? hall : wall, read, race: stairs, weigh, gallery: deep ? dungeon : gallery, coffin }
   for (const [name, start] of Object.entries(paints)) start($(`[data-picture=${name}]`))
   return { night }
 }
