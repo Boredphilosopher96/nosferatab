@@ -172,7 +172,9 @@ Kept state that isn't a cache:
 
 - **The last frame's layout.** Unchanged boxes keep results and fragment rows; a full layout must give the same. Dropped
   when it grows to three times its first size plus 8,192 rows, or when most of the page is new (`is_mostly_new`).
-- **Reused lists** in layout: 16 paragraphs, 8 line breakers.
+- **The last result of each subgrid** (`layout/grid/subgrid.blood`): one row each, dropped with the last frame's layout. An
+  equal new result gives way to it, so nobody goes through its items again.
+- **Reused lists** in layout: 16 paragraphs, 8 line breakers, the lists of a grid's setup.
 - **A canvas's font**: setting the same font does nothing.
 - **JavaScript strings for atoms** (`Names` in `native/v8/nt_v8_internal.h`): one per atom a script read; names passed to
   `getAttribute` stop at 1,024.
