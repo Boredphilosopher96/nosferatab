@@ -513,7 +513,7 @@ NT_API void nt_v8_lend_tree(nt_v8_rt *, const nt_v8_tree_node *nodes, size_t cou
                             const nt_v8_attr *attrs, size_t attr_count, const uint8_t *values, size_t len, const uint32_t *ids, size_t id_count,
                             uint32_t rules);
 /* Bits of `rules`, which nt.dom.Doc.lent_rules explains. */
-enum { NT_V8_XML_APART = 1, NT_V8_XML_SHOWN = 2, NT_V8_SPACED = 4, NT_V8_LEFT = 8 };
+enum { NT_V8_XML_APART = 1, NT_V8_XML_SHOWN = 2, NT_V8_SPACED = 4, NT_V8_LEFT = 8, NT_V8_SEVERAL = 16 };
 /* The answer to a call with NT_V8_QUICK in its operation, which the shim makes for members that
  * nt_v8_quicken names. Its arguments are bare: a node has only its id, and a text was a string already.
  * Without this answer the host must have changed nothing, and the shim makes the ordinary call. */

@@ -1648,9 +1648,19 @@ bool near_answer(const v8::FunctionCallbackInfo<Value> &info) {
   auto before = [](const nt_v8_tree_node &m) { return m.prev; };
   switch (What) {
     case 'T': break;  // answered above
-    // Nodes outside of the page can belong to another document, which only the host knows.
-    case 'C': if (n.flags & kConnected) info.GetReturnValue().Set(true); return n.flags & kConnected;
-    case 'D': return n.flags & kConnected && answer_node(w, n.kind == kDocumentKind ? 0 : kDocument, info);
+    // With several documents only the host knows to which one a node outside of the page belongs.
+    case 'C':
+      if (!(n.flags & kConnected) && t.rules & NT_V8_SEVERAL) return false;
+      info.GetReturnValue().Set((n.flags & kConnected) != 0);
+      return true;
+    case 'D': {
+      if (n.flags & kConnected) return answer_node(w, n.kind == kDocumentKind ? 0 : kDocument, info);
+      if (t.rules & NT_V8_SEVERAL) return false;
+      // What a template holds is below a fragment.
+      const nt_v8_tree_node *top = &n;
+      for (int i = 0; top->parent && i < 32; i++) top = &t.nodes[top->parent];
+      return !top->parent && top->kind == kElementKind && answer_node(w, kDocument, info);
+    }
     case 'P': return answer_node(w, n.parent, info);
     case 'E': return answer_node(w, t.nodes[n.parent].kind == kElementKind ? n.parent : 0, info);
     case 'F': return answer_node(w, n.first, info);
