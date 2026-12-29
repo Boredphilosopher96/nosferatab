@@ -184,7 +184,7 @@ else it is compiled again.
   asks the porter, which finds the file's real path, compares it with the rules, and hands over the open file. It reads
   nothing from the page's process but paths. Landlock alone can't do this: it knows folders, but no names like `*.png`.
 
-It costs about 5 ms at start, needs no rights, and works in Docker's default setup. It needs Linux
+It costs about 5 ms at start, in which a driver on a pipe already gets answers but no page is made. It needs no rights, and works in Docker's default setup. It needs Linux
 5.9 and permission to use seccomp. Where that is missing, pages run without a sandbox and a line says so;
 `--secrets` and `--profile` refuse to start. Weaker than on macOS: passwords rest in a file, since there is no Keychain.
 
