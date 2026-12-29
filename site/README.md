@@ -20,6 +20,7 @@
   and each room's `script` plays it for whoever only watches. What the browser says in `lines` is worded as its real answers are.
 - **A feature** is an item of `.gallery` in `web/index.html`; `data-art` names its room and its flat picture. A new picture needs a name in `ART`, a
   function in `gallery` and its ground in both `night.blood` and `site.css`.
+- **The page ends in the hall it began in**, with other words (`finale` in `web/pictures.js`). Copying the commands puts the lights out. Without 3D a coffin holds them.
 - **The slider and the copy button are Blood too**, in `src/main.blood`. The components in `src/ui` come from [blood-ui](https://github.com/withden/blood-ui) with our colors,
   and `web/host` is Blood's own browser host from there. Both are MIT; `web/host/LICENSE-blood-ui.txt` has the texts.
 - **The film** is `web/film.mp4`, its still `web/film.png`, and `web/pictures/share.png` is the page's first screen at 1920 by 1008, for shared links. All
