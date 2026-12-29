@@ -224,6 +224,17 @@ static void write_filter(filter *f, int connects, int listens) {
   IF_ONE_OF(f, __NR_kill, 0, ~0u, me);
   IF_ONE_OF(f, __NR_tgkill, 0, ~0u, me);
   IF_ONE_OF(f, __NR_prlimit64, 0, ~0u, 0, me);
+  /* A thread's own way to wait for a core, 0 for the usual one and 3 for SCHED_BATCH. Nothing that others would wait for. */
+  const struct sock_filter how[] = {
+    LOAD_ARGUMENT(0),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 3),
+    LOAD_ARGUMENT(1),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 2, 0),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 3, 1, 0),
+    REFUSE(EPERM),
+    RETURN(SECCOMP_RET_ALLOW),
+  };
+  when(f, __NR_sched_setscheduler, how, sizeof how / sizeof *how);
   /* No F_SETOWN, which sends signals to others. */
   IF_ONE_OF(f, __NR_fcntl, 1, ~0u, F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_SETFD, F_GETFL, F_SETFL, F_GETLK, F_SETLK, F_SETLKW, F_OFD_GETLK, F_OFD_SETLK, F_OFD_SETLKW,
     F_ADD_SEALS, F_GET_SEALS);

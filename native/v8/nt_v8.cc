@@ -4365,9 +4365,22 @@ void nt_v8_init(const uint8_t *flags, size_t flags_len, int32_t workers) {
     // Pages that a collection empties go back to the system after 2 to 4 s, not 8 to 16. A busy page
     // collects every few seconds and would hold as many empty pages as full ones. See also nt_v8_empty_pool.
     // V8's threads would run a task each to free what they compiled with. The page's own thread does it as cheaply.
-    v8::V8::SetFlagsFromString("--min-semi-space-size=4 --no-allocation-site-pretenuring --memory-pool-timeout=2 --no-maglev-destroy-on-background");
+    // V8 remembers which functions it optimized, and does so again after 30 calls in each new frame, although code and
+    // feedback of the last one are gone. A suite with a frame per file compiled the same functions 11 times over. So a
+    // frame earns it anew, after 1,000 calls as on Android, not 400. Loops still count for themselves.
+    v8::V8::SetFlagsFromString("--min-semi-space-size=4 --no-allocation-site-pretenuring --memory-pool-timeout=2 --no-maglev-destroy-on-background "
+                               "--no-profile-guided-optimization --invocation-count-for-maglev=1000");
     if (flags_len) v8::V8::SetFlagsFromString(reinterpret_cast<const char *>(flags), flags_len);
+#ifdef __linux__
+    // Threads take over how their maker is scheduled. A batch thread doesn't push another off its core when it wakes up,
+    // so V8's helpers don't interrupt pages. Where that isn't allowed, all stays as it is.
+    sched_param none{};
+    bool is_batch = sched_getscheduler(0) == SCHED_OTHER && sched_setscheduler(0, SCHED_BATCH, &none) == 0;
+#endif
     g_platform = v8__Platform__NewUnprotectedDefaultPlatform(workers ? workers : std::min(nt_cores(), 16), false);
+#ifdef __linux__
+    if (is_batch) sched_setscheduler(0, SCHED_OTHER, &none);
+#endif
     take_over_clock(g_platform);
 #ifdef __linux__
     // Else V8 opens /dev/urandom over a hundred times at every start.
