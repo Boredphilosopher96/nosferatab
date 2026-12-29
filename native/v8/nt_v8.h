@@ -132,6 +132,7 @@ enum { NT_V8_VALUE_NONE, NT_V8_VALUE_BOOL, NT_V8_VALUE_NUMBER, NT_V8_VALUE_TEXT 
 #define NT_V8_CHILD_NODES 0x00au
 #define NT_V8_SHADOW_ROOT 0x221u
 #define NT_V8_DOCUMENT_ELEMENT 0x300u
+#define NT_V8_GET_BY_ID 0x30au
 #define NT_V8_HEAD 0x301u
 #define NT_V8_BODY 0x302u
 #define NT_V8_DEFAULT_VIEW 0x314u
@@ -487,12 +488,14 @@ NT_API void nt_v8_ret_node(nt_v8_rt *, nt_v8_node node, uint32_t iface, nt_v8_no
 NT_API void nt_v8_ret_object(nt_v8_rt *, nt_v8_object object);
 NT_API void nt_v8_ret_missing(nt_v8_rt *);
 /* Beside the answer: the nodes of the call's page, with a node's id as its place, the rows of its elements,
- * all their attributes and the text of all values. They must stay as they
+ * all their attributes, the text of all values, and by the atom of an id the element that has it: 0 for nobody,
+ * UINT32_MAX for several. That table is empty while the host has none. They must stay as they
  * are until the script that called gives control back, by its next host call or its end. So lend them as the last thing:
  * whatever changes the tree can move them. Every call to the host ends what was lent before. Until then the
  * members that nt.script.Member describes as answers about the tree need no host call. */
 NT_API void nt_v8_lend_tree(nt_v8_rt *, const nt_v8_tree_node *nodes, size_t count, const nt_v8_element *elements, size_t element_count,
-                            const nt_v8_attr *attrs, size_t attr_count, const uint8_t *values, size_t len, uint32_t rules);
+                            const nt_v8_attr *attrs, size_t attr_count, const uint8_t *values, size_t len, const uint32_t *ids, size_t id_count,
+                            uint32_t rules);
 /* Bits of `rules`, which nt.dom.Doc.lent_rules explains. */
 enum { NT_V8_XML_APART = 1, NT_V8_XML_SHOWN = 2, NT_V8_SPACED = 4, NT_V8_LEFT = 8 };
 /* The answer to a call with NT_V8_QUICK in its operation, which the shim makes for members that

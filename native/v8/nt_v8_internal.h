@@ -179,6 +179,8 @@ struct Loan {
   const nt_v8_attr *attrs = nullptr;
   const uint8_t *values = nullptr;
   uint32_t rules = 0;  // see nt_v8_lend_tree
+  const uint32_t *ids = nullptr;
+  size_t id_count = 0;
   // The nodes of one list: every `step`th of these numbers is an id.
   const uint32_t *list = nullptr;
   uint32_t step = 0, list_at = 0;  // Wrapper::at of the list
