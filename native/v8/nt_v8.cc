@@ -5512,10 +5512,9 @@ int32_t nt_v8_get(nt_v8_rt *rt, uint32_t world, nt_v8_val object, const uint8_t 
 
 // ---- modules
 
-nt_v8_val nt_v8_module(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len, const uint8_t *saved, size_t saved_len) {
+static nt_v8_val compile_module(nt_v8_rt *rt, uint32_t world, const std::shared_ptr<const SharedText> &shared, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len, const uint8_t *saved, size_t saved_len) {
   NT_TRY(rt, world);
   Local<v8::String> s, n;
-  std::shared_ptr<const SharedText> shared = nt_share_text(rt, source, len);
   // The terms are a nonce, the base address and more, with zero bytes between them.
   size_t gap = rt->terms.find('\0');
   std::string base = gap == std::string::npos ? "" : rt->terms.substr(gap + 1, rt->terms.find('\0', gap + 1) - gap - 1);
@@ -5540,6 +5539,14 @@ nt_v8_val nt_v8_module(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size
   nt_count_code(code);
   know(rt, shared, text, s, from, 0, terms, {}, m->GetUnboundModuleScript(), world);
   return keep(m);
+}
+nt_v8_val nt_v8_module(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len, const uint8_t *saved, size_t saved_len) {
+  return compile_module(rt, world, nt_share_text(rt, source, len), source, len, url, url_len, saved, saved_len);
+}
+nt_v8_val nt_v8_module_kept(nt_v8_rt *rt, uint32_t world, uint64_t name, const uint8_t *url, size_t url_len) {
+  std::shared_ptr<const SharedText> text = nt_kept_text(rt, name);
+  if (!text) nt_die("a module was named that is no text");
+  return compile_module(rt, world, text, reinterpret_cast<const uint8_t *>(text->bytes.data()), text->bytes.size(), url, url_len, nullptr, 0);
 }
 uint32_t nt_v8_module_requests(nt_v8_rt *rt, nt_v8_val v) {
   Enter e(rt);

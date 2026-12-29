@@ -244,16 +244,15 @@ class Parked final : public Base {
 };
 }  // namespace
 
-std::shared_ptr<const SharedText> nt_share_text(nt_v8_rt *rt, const uint8_t *s, size_t len) {
-  if (len < kShareText || len > size_t(v8::String::kMaxLength)) return nullptr;
-  std::string_view text(reinterpret_cast<const char *>(s), len);
+static std::shared_ptr<const SharedText> text_of(nt_v8_rt *rt, std::shared_ptr<const Shared> all) {
+  std::string_view text = all->view();
+  size_t len = text.size();
   bool wants_all = rt->shows_sources || nt_recording();
-  auto all = share(text);
   {
     std::lock_guard<std::mutex> l(g_texts_lock);
     if (auto t = all->known[wants_all || all->is_whole].lock()) return t;
   }
-  size_t code = wants_all ? len : nt_code_length(s, len);
+  size_t code = wants_all ? len : nt_code_length(reinterpret_cast<const uint8_t *>(text.data()), len);
   auto &known = all->known[code == len];
   {
     std::lock_guard<std::mutex> l(g_texts_lock);
@@ -271,6 +270,17 @@ std::shared_ptr<const SharedText> nt_share_text(nt_v8_rt *rt, const uint8_t *s, 
   known = made;
   return made;
 }
+std::shared_ptr<const SharedText> nt_share_text(nt_v8_rt *rt, const uint8_t *s, size_t len) {
+  if (len < kShareText || len > size_t(v8::String::kMaxLength)) return nullptr;
+  return text_of(rt, share({reinterpret_cast<const char *>(s), len}));
+}
+std::shared_ptr<const SharedText> nt_kept_text(nt_v8_rt *rt, uint64_t name) {
+  auto &all = *reinterpret_cast<const std::shared_ptr<const Shared> *>(name);
+  if (all->len < kShareText || all->len > size_t(v8::String::kMaxLength) || all->view().starts_with("\xef\xbb\xbf")) return nullptr;
+  return text_of(rt, all);
+}
+extern "C" int32_t nt_v8_text_is_plain(nt_v8_rt *rt, uint64_t name) { return nt_kept_text(rt, name) != nullptr; }
+extern "C" uint64_t nt_v8_text_size(uint64_t name) { return (*reinterpret_cast<const std::shared_ptr<const Shared> *>(name))->len; }
 extern "C" uint64_t nt_v8_text_keep(const uint8_t *bytes, size_t len) {
   return reinterpret_cast<uintptr_t>(new std::shared_ptr<const Shared>(share({reinterpret_cast<const char *>(bytes), len})));
 }

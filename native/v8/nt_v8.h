@@ -223,6 +223,12 @@ NT_API void nt_v8_park(nt_v8_rt *, uint64_t now);
 NT_API uint64_t nt_v8_text_keep(const uint8_t *bytes, size_t len);
 NT_API void nt_v8_text_read(uint64_t name, uint8_t *out, size_t cap);
 NT_API void nt_v8_text_drop(uint64_t name);
+NT_API uint64_t nt_v8_text_size(uint64_t name);
+// Whether it is UTF-8 without a mark at its start, so that nt_v8_module_kept and nt_v8_ahead_kept can take it as it is.
+// They do the same as nt_v8_module and nt_v8_ahead, which would have to look for equal bytes.
+NT_API int32_t nt_v8_text_is_plain(nt_v8_rt *, uint64_t name);
+NT_API nt_v8_val nt_v8_module_kept(nt_v8_rt *, uint32_t world, uint64_t name, const uint8_t *url, size_t url_len);
+NT_API void nt_v8_ahead_kept(nt_v8_rt *, uint64_t id, uint64_t name, const uint8_t *url, size_t url_len);
 // Gives the empty pages that V8 holds in reserve since the last collection back to the system, on another
 // thread. The next work takes new ones, about 0.2 ms for each MB, so call it when a page is idle.
 NT_API void nt_v8_empty_pool(nt_v8_rt *);

@@ -708,6 +708,8 @@ inline v8::MaybeLocal<v8::String> nt_str(v8::Isolate *iso, const void *s, size_t
 }
 // The one copy of a long text, or nothing if it is short or not UTF-8. Equal texts have the same.
 std::shared_ptr<const SharedText> nt_share_text(nt_v8_rt *, const uint8_t *s, size_t len);
+// The same for what nt_v8_text_keep has named.
+std::shared_ptr<const SharedText> nt_kept_text(nt_v8_rt *, uint64_t name);
 // How much of a script is left without a source map in its last line, which development servers put there.
 size_t nt_code_length(const uint8_t *s, size_t len);
 // The address of the source map that nt_source left out, for the script's origin, or nothing.
