@@ -4323,6 +4323,17 @@ int nt_cores() {
   return all;
 }
 
+#if defined __linux__ && defined __x86_64__
+// Abseil's own measures the processor's clock in the first isolate's start, where V8's profiler asks for it to have it
+// ready for a signal: it sleeps for 1 ms, then 2 ms, until two results agree. Nothing needs the exact number: V8 throws it
+// away, and a lock that waits for long looks at its thread's priority again after about so many ticks.
+// native/deps/build.sh makes this one win.
+namespace absl::base_internal {
+double NominalCPUFrequency();
+double NominalCPUFrequency() { return 2.5e9; }
+}  // namespace absl::base_internal
+#endif
+
 // ICU's, which V8 has inside. The number is that of its version.
 const char *nt_own_locale() NT_SYMBOL("uloc_getDefault_78");
 
