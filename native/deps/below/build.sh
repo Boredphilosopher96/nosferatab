@@ -40,6 +40,8 @@ cat > "$settings/jconfigint.h" <<'END'
 #define D_ARITH_CODING_SUPPORTED 1
 #endif
 END
+# Skia's callers see 8 bits. The library itself is compiled for 8, 12 and 16, by the flags below.
+sed '/BITS_IN_JSAMPLE/d' "$here/../skia/third_party/jconfig.h" > "$settings/jconfig.h"
 echo '#define JVERSION "8d"
 #define JCOPYRIGHT ""
 #define JCOPYRIGHT1 ""

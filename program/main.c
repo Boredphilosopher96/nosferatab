@@ -87,8 +87,13 @@ static void place_of(void *context, uint64_t *at, uint64_t *from) {
   *from = c->uc_mcontext->__ss.__lr - start;
 #else
   extern const char start[] __asm__("__executable_start");
+#ifdef __x86_64__
   *at = (uint64_t)c->uc_mcontext.gregs[REG_RIP] - (uint64_t)start;
   *from = 0;
+#else
+  *at = c->uc_mcontext.pc - (uint64_t)start;
+  *from = c->uc_mcontext.regs[30] - (uint64_t)start;
+#endif
 #endif
 }
 static char *put_hex(char *to, uint64_t v) {
