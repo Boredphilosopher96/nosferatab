@@ -2,13 +2,16 @@
 const FILM = 1000 / 24
 // The scroll flight's length in screens, as in site.css: 860svh less the one that is seen.
 const FILM_LONG = 7.6
+import { castle, game } from './castle.js'
+import { rooms } from './rooms.js'
+
 const $ = (selector, from = document) => from.querySelector(selector)
 
 export async function pictures(module, still) {
   const { exports: wasm } = await WebAssembly.instantiate(module, {})
   wasm.__wasm_call_ctors?.()
   const running = new Set()
-  let last = 0, scrolled = -1
+  let last = 0, scrolled = -1, deep = null, maze = null
   const loop = (now) => {
     if (!running.size) { last = 0; return }
     requestAnimationFrame(loop)
@@ -16,12 +19,26 @@ export async function pictures(module, still) {
     if ($('.cinema')) { last = now; return }
     // Film runs at 24 pictures a second, but scrolling has to feel direct.
     const moves = scrollY !== scrolled || flight.moves
-    if (now - last < (moves ? 12 : FILM - 4)) return
+    if (now - last < (moves || (deep && flight.at < FILM_LONG) || maze?.seen ? 4 : FILM - 4)) return
     const dt = last ? Math.min(0.1, (now - last) / 1000) : FILM / 1000
     last = now
     scrolled = scrollY
     flight.read(dt)
+    pace(now)
+    lean += (leans - lean) * (1 - Math.exp(-dt * 4))
     for (const p of running) p.frame(dt)
+    deep?.show()
+  }
+
+  // A machine that can't keep up gets coarser light.
+  let since = 0, frames = 0
+  const pace = (now) => {
+    const it = maze?.seen ? maze : flight.at < FILM_LONG ? deep : null
+    if (!it || now - since > 4000) { since = now; frames = 0; return }
+    if (++frames < 40) return
+    if ((now - since) / frames > 26) it.slower()
+    since = now
+    frames = 0
   }
 
   // Scrolling moves the film. Blood drowns the wall and runs off over the seesaw in the crypt. Under that somebody reads, and the longer
@@ -46,6 +63,22 @@ export async function pictures(module, still) {
   const part = ([from, to], at = flight.at) => Math.max(0, Math.min(1, (at - from) / (to - from)))
   flight.fit()
   flight.read(0)
+  // Where there is a graphics chip and room to scroll, the scenes up to the comparison have depth.
+  const stage = $('.stage')
+  if (flight.on) {
+    const canvas = Object.assign(document.createElement('canvas'), { className: 'depth', ariaHidden: 'true' })
+    deep = castle(canvas)
+    if (deep) {
+      stage.prepend(canvas)
+      document.documentElement.classList.add('castle')
+      new ResizeObserver(() => { canvas.style.width = `${Math.ceil(stage.clientWidth / cell()) * cell()}px`; canvas.style.height = `${Math.ceil(stage.clientHeight / cell()) * cell()}px` }).observe(stage)
+      addEventListener('resize', () => { if (!flight.on) location.reload() })
+    }
+  }
+  // Seen from a little to the side of where the page is, as the pointer moves
+  const eye = (h) => [stage.clientWidth / 2 + lean * stage.clientWidth * 0.05, h * 0.42, h * 1.4]
+  let lean = 0, leans = 0
+  if (deep) addEventListener('pointermove', (e) => { leans = e.pointerType === 'mouse' ? e.clientX / innerWidth - 0.5 : 0 })
   // The comparison's own ground takes over where the race's last picture ends.
   const mirror = $('.mirror')
   const poured = () => mirror.classList.toggle('poured', !flight.on || flight.at >= POUR[1] || film.getBoundingClientRect().bottom < innerHeight * 0.9)
@@ -88,7 +121,7 @@ export async function pictures(module, still) {
   }
 
   function watch(box, picture) {
-    new ResizeObserver(() => { picture.resize(); if (still || !running.has(picture)) picture.frame(0) }).observe(box)
+    new ResizeObserver(() => { picture.resize(); if (still || !running.has(picture)) { picture.frame(0); deep?.show() } }).observe(box)
     if (still) return
     new IntersectionObserver(([e]) => {
       if (!e.isIntersecting) { running.delete(picture); return }
@@ -107,7 +140,10 @@ export async function pictures(module, still) {
     wasm.paint_picture(scene, s.w, s.h, values, v.length, s.ptr + n * 4, n * 3, s.ptr, n)
     s.show()
   }
+  // In the castle a scene has no canvas of its own, but the same grid.
+  const grid = (box) => (deep ? { w: 0, h: 0 } : screen(box, cell))
   function fit(s, box) {
+    if (!s.canvas) { s.w = Math.ceil(box.clientWidth / cell()); s.h = Math.ceil(box.clientHeight / cell()); return }
     s.fit(box.clientWidth, box.clientHeight, 4)
     s.canvas.style.cssText = `width:${s.w * cell()}px;height:${s.h * cell()}px`
   }
@@ -294,15 +330,21 @@ export async function pictures(module, still) {
     for (let x = s.w; x > -4; x -= 4) points.push(`${x * c}px ${Math.max(0, level + Math.sin(x * 0.035 + time * 2.3) * 3 + Math.sin(x * 0.012 - time * 1.3) * 7 + Math.sin(x * 0.11 + time * 4) * 1.2) * c}px`)
     return `polygon(${points.join()})`
   }
-  // docs/agent-surface.md, "What it costs an agent": tokens for the same four tasks, theirs and ours.
-  const TASKS = ['add a todo', 'sign in', 'find a misplaced button', 'read a table'], TOKENS = [[1298, 1019, 2257, 971], [243, 300, 721, 446]]
+  // Every figure stands in index.html, and nowhere else. A range counts as its middle.
+  const number = (text) => { const all = text.replace(/,/g, '').match(/[\d.]+/g).map(Number); return all.reduce((a, b) => a + b) / all.length }
+  const pair = (scene) => ['.theirs', '.ours'].map((side) => number($(`${scene} .run ${side} b`).textContent))
+  for (const li of document.querySelectorAll('.more li')) {
+    const bars = [...li.querySelectorAll('.bar b')], all = bars.map((b) => number(b.textContent))
+    bars.forEach((b, i) => b.style.setProperty('--of', all[i] / Math.max(...all)))
+  }
+  const TASKS = $('.names').dataset.tasks.split(', '), TOKENS = ['.theirs', '.ours'].map((side) => $(`.read .run ${side}`).dataset.tokens.split(' ').map(Number))
   const ENDS = TOKENS.map((list) => list.map((_, i) => list.slice(0, i + 1).reduce((a, b) => a + b)))
   // He reads both papers at the same pace. Ours ends long before.
   function read(box) {
-    const s = screen(box, cell), host = box.parentElement, foot = $('.foot', host), names = $('.names', host), run = $('.run', host)
+    const s = grid(box), host = box.parentElement, foot = $('.foot', host), names = $('.names', host), run = $('.run', host)
     const labels = TOKENS.map((_, k) => TASKS.map((text) => names.appendChild(Object.assign(document.createElement('span'), { textContent: text, className: k ? 'red' : '' }))))
     const words = [foot, run]
-    let time = 0, auto = 0, floor, size, body, papers, lost = 0, tail
+    let time = 0, auto = 0, floor, size, body, papers, lost = 0, tail, was = 0, lift = 0
     watch(box, {
       resize() {
         fit(s, box)
@@ -314,6 +356,7 @@ export async function pictures(module, still) {
         const room = s.w / 2 - (narrow ? 4 : figures[2] + 6), gap = Math.min(size * 0.36, room * 0.55), wide = Math.min(size * 0.42, room - gap)
         papers = [body - gap - wide, body - gap, body + gap, body + gap + wide]
         tail = floor * 0.75
+        deep?.shaft.build(box.clientWidth, box.clientHeight, floor * cell(), (ENDS[0][3] * 0.30 + tail) * cell())
         for (const l of labels.flat()) l.style.width = `${wide * cell() - (small() ? 10 : 28)}px`
       },
       frame(dt) {
@@ -341,7 +384,18 @@ export async function pictures(module, still) {
           l.style.transform = `translate(${(papers[k * 2] + (small() ? 2.5 : 5)) * cell()}px,${(y + 3) * cell()}px)`
           l.style.visibility = near || y + 3 + l.offsetHeight / cell() > floor || room < l.offsetHeight + 8 || y < -20 ? 'hidden' : ''
         }))
-        paint(2, s, [
+        if (deep) {
+          const c = cell(), H = box.clientHeight, look = eye(H), px = (v) => v * c, tall = floor * 0.80 * c, z = -H * 0.30, bob = Math.sin(time * 1.6) * H * 0.008
+          const headAt = [px(body), floor * c * 0.40 + bob, z], pull = Math.max(0, Math.min(1, Math.abs(p - was) / Math.max(dt, 0.004) * 1.6)), size = Math.min(tall * 0.36, px(papers[2] - papers[1]) * 0.62)
+          was = p
+          lift += (pull - lift) * (1 - Math.exp(-dt * (pull > lift ? 7 : 1.6)))
+          const zoom = cam.z, to = [mix(spot[0], s.w / 2, near), mix(spot[1], s.h / 2, near)]
+          const shift = [near ? look[0] - px(spot[0]) + (px(to[0]) - look[0]) / zoom : 0, (near ? look[1] - px(spot[1]) + (px(to[1]) - look[1]) / zoom : 0) + (1 - down) * H, look[2] - look[2] / zoom]
+          deep.ask({ ...deep.shaft.ask({
+            time, papers: papers.map(px), from: px(from), each: px(each), ends: ENDS, end: px(end), at: px(at), headAt, size, tall, lift, lost, tilt: Math.sin(time * 0.8) * 0.35, line: small() ? 10 : 15,
+            body: [headAt[0], headAt[1] + tall * 0.985 + size * 0.30, z], hands: [[px(left[0]) - 4, px(left[1]), 6], [mix(px(right[0]) + 4, headAt[0] + tall * 0.32, lost), mix(px(right[1]), headAt[1] - tall * 0.25, lost), mix(6, z, lost)]],
+          }), cell: c, eye: look, shift, share: down < 1 ? smooth(0.25, 0.9, down) : 1 })
+        } else paint(2, s, [
           time, cam.x(body), cam.y(floor), size * cam.z, cam.x(left[0]), cam.y(left[1]), cam.x(right[0]), cam.y(right[1]), ...papers.map(cam.x), cam.y(from), each * cam.z, end * cam.z, cam.z,
           cam.x(head[0]), cam.y(head[1]), -0.10 - 0.05 * Math.sin(time * 1.2) + (lost > 0.5 ? 0 : 0.10 * Math.sin(time * 0.8)), ...ENDS.flat(),
         ])
@@ -349,18 +403,19 @@ export async function pictures(module, still) {
     })
   }
 
-  // The CI suite of docs/performance.md, at its real pace.
-  const LONG = 6.37, OURS = 3.18
+  // The CI suite, at its real pace
+  const [LONG, OURS] = pair('.race')
   function stairs(box) {
-    const s = screen(box, cell), host = box.parentElement, foot = $('.foot', host), more = $('.more', host), figures = $('.run', host), words = [foot, figures], next = $('h2', mirror)
+    const s = grid(box), host = box.parentElement, foot = $('.foot', host), more = $('.more', host), figures = $('.run', host), words = [foot, figures], next = $('h2', mirror)
     let time = 0, run = still ? LONG : -0.4, steps
     watch(box, {
       resize() {
         fit(s, box)
-        const under = place(foot, host)[1], many = 12, size = small() ? Math.min(56, s.h * 0.135, (under - 80) / 2) : Math.min(s.h * 0.215, s.w * 0.145)
+        const under = place(foot, host)[1], many = 12, size = small() ? Math.min(56, s.h * 0.135, (under - 80) / 2) : Math.min(s.h * 0.215, s.w * 0.145) * (deep ? 1.2 : 1)
         const land = Math.min(size * 0.95, s.w * 0.21), wide = Math.min((s.w / 2 - land - 3 - (small() ? size * 0.55 : 0)) / many, s.h * 0.075)
-        const top = size * 1.5 + (small() ? 62 : 6)
+        const top = size * (deep && !small() ? 1.3 : 1.5) + (small() ? 62 : 6)
         steps = [s.w / 2, top, land, wide, (small() ? under - top - 8 : Math.min((under - top) * 1.45, place(more, host)[1] - 5 - top)) / many, many, size]
+        deep?.stairs.build(box.clientWidth, box.clientHeight)
       },
       frame(dt) {
         time += dt
@@ -378,7 +433,10 @@ export async function pictures(module, still) {
         figures.classList.toggle('won', done[1] === 1)
         const night = at < share ? 0 : still ? 1 : Math.min(1, (at - share) * LONG / 0.12)
         host.classList.toggle('night', night > 0.5)
-        paint(3, s, [
+        if (deep) {
+          const c = cell()
+          deep.ask({ ...deep.stairs.ask({ time, steps: steps.map((v, i) => (i === 5 ? v : v * c)), theirs: done[0], ours: done[1], night, since: Math.max(0, run - LONG), cell: c }), cell: c, eye: eye(box.clientHeight), bleach: 1 - shows, front: pour ? front : undefined, split: pour ? split() / c * cell() : 0 })
+        } else paint(3, s, [
           time, ...steps, ...done, 1, 0, night, still ? 0 : Math.max(0, run - LONG), place(foot, host)[1] - 5, shows, front, split(),
         ])
       },
@@ -389,18 +447,18 @@ export async function pictures(module, still) {
 
   // Memory is weight. Chromium's coffin slams down on one end of the plank, and ours flies.
   function weigh(box) {
-    const s = screen(box, cell), host = box.parentElement, foot = $('.foot', host), figures = $('.run', host), words = [foot, figures]
-    // The middles of 166 to 235 and 15 to 19 MB.
-    const SLAM = 0.62, LAND = 1.25, SHARE = 17 / 200.5
+    const s = grid(box), host = box.parentElement, foot = $('.foot', host), figures = $('.run', host), words = [foot, figures]
+    const SLAM = 0.62, LAND = 1.25, [HEAVY, LIGHT] = pair('.weigh'), SHARE = LIGHT / HEAVY
     let time = 0, t = still ? 4 : 0, floor, half, tall, high, tilt
     watch(box, {
       resize() {
         fit(s, box)
         floor = place(foot, host)[1] - (small() ? 6 : 8)
-        tall = Math.min(s.w * (small() ? 0.19 : 0.17), floor * 0.36)
+        tall = Math.min(s.w * (small() ? 0.19 : 0.17), floor * 0.36) * (!deep ? 1 : small() ? 1.3 : 1.15)
         half = Math.min(s.w * (small() ? 0.46 : 0.36), tall * 2.4)
         high = half * (small() ? 0.24 : 0.20)
         tilt = Math.asin(high / half)
+        deep?.crypt.build(box.clientWidth, box.clientHeight, floor * cell())
       },
       frame(dt) {
         const clear = flight.on ? part(DRAIN) : 1, down = flight.on ? part(DOWN) : 0, off = flight.on && (part(FLOOD) < 1 || down >= 1)
@@ -416,15 +474,19 @@ export async function pictures(module, still) {
         // Plus is the right end down.
         const turn = since < 0 ? tilt : -tilt + 2 * tilt * Math.exp(-since * 15) * Math.abs(Math.cos(since * 9))
         const sits = (at, size) => [s.w / 2 + Math.cos(turn) * at + Math.sin(turn) * size / 2, floor - high + Math.sin(turn) * at - Math.cos(turn) * size / 2]
-        const less = tall * Math.sqrt(SHARE), big = sits(-half + tall * (small() ? 1.2 : 1.15), tall * 1.03), own = sits(half - less * 1.3, less * 1.05)
+        const less = tall * (deep ? Math.cbrt(SHARE) : Math.sqrt(SHARE)), big = sits(-half + tall * (small() ? 1.2 : 1.15), tall * 1.03), own = sits(half - less * 1.3, less * 1.05)
         if (since < 0) big[1] -= since * since * 900 * (s.h / 300)
         const fly = Math.max(0, Math.min(1, since / LAND)), hop = Math.max(0, Math.min(1, (since - LAND) / 0.35))
         const up = 4 * fly * (1 - fly) * (since > 0 ? 1 : 0)
         own[1] -= up * Math.min(floor * 0.52, own[1] - less) + 4 * hop * (1 - hop) * floor * 0.035
         const size = Math.max(less * 0.0023, 0.085) * 360
         const shake = still || since < 0 || since > 0.35 ? 0 : (0.35 - since) * 26
-        box.style.transform = shake ? `translate(${Math.sin(time * 90) * shake}px,${Math.cos(time * 77) * shake}px)` : ''
-        paint(1, s, [
+        ;(deep ? deep.canvas : box).style.transform = shake ? `translate(${Math.sin(time * 90) * shake}px,${Math.cos(time * 77) * shake}px)` : ''
+        if (deep) {
+          const c = cell(), H = box.clientHeight
+          deep.ask({ ...deep.crypt.ask({ time, mid: box.clientWidth / 2, half: half * c, turn, rise: high * c, big: big.map((v) => v * c), tall: tall * c, own: own.map((v) => v * c), less: less * c, spin: turn + (fly < 1 && since > 0 ? fly * Math.PI * 2 : 0), size: tall * c * 0.62, up, since }),
+            cell: c, eye: eye(H), level: clear < 1 ? mix(-0.45 * s.h, s.h + 14, clear * clear) : undefined, shift: [0, -down * H, 0], share: 1 - smooth(0.1, 0.75, down) })
+        } else paint(1, s, [
           time, floor, s.w / 2, half, turn, high, ...big, tall, turn, ...own, less, turn + (fly < 1 && since > 0 ? fly * Math.PI * 2 : 0), size * mix(0.62, 1.15, up),
           since > 0 && !still ? since : -1, clear < 1 ? mix(-0.45 * s.h, s.h + 14, clear * clear) : s.h + 99, clear,
         ])
@@ -435,7 +497,7 @@ export async function pictures(module, still) {
   }
 
   // Six living pictures. The one under the pointer hurries. A face opens its eyes in the dark, and hangs among them.
-  const ART = ['cause', 'views', 'changed', 'login', 'test', 'slow'], WAKE = [-0.3, 0.05], OUT = [0.2, 0.85], ALONG = [0.9, 1.5]
+  const ART = ['cause', 'views', 'calls', 'login', 'test', 'slow'], WAKE = [-0.3, 0.05], OUT = [0.2, 0.85], ALONG = [0.9, 1.5]
   function gallery(box) {
     const s = screen(box, cell), host = box.parentElement, show = host.parentElement, tiles = [...host.querySelectorAll('li')], list = $('ul', host)
     const clocks = tiles.map((_, i) => (still ? 2.3 : i * 0.7)), haste = tiles.map(() => 1), face = tiles.findIndex((e) => e.dataset.art === 'views')
@@ -499,12 +561,129 @@ export async function pictures(module, still) {
         const out = dark >= 0 && !(dark < 0.34 ? dark % 0.17 < 0.09 : dark > 5.3 && dark % 0.13 < 0.06)
         document.documentElement.classList.toggle('dark', out)
         words.style.clipPath = free >= 100 ? '' : stands ? `inset(0 0 ${100 - free}% 0)` : `inset(0 ${100 - free}% 0 0)`
-        paint(4, s, [time, ...at, stands, x, rim - size * mix(0.055 * ease(up) - 0.16 * (1 - ease(up)) + Math.sin(time * 1.3) * 0.006, 0.34, rise), size, rim, t, matchMedia('(max-width: 1000px) and (orientation: portrait)').matches ? 2 : 4, out ? dark : -1, ...(goal ?? [s.w / 2, s.h / 2]), rise])
+        paint(4, s, [time, ...at, stands, x, rim - size * mix(0.055 * ease(up) - 0.16 * (1 - ease(up)) + Math.sin(time * 1.3) * 0.006, 0.34, rise), size, rim, t, maze ? 0 : matchMedia('(max-width: 1000px) and (orientation: portrait)').matches ? 2 : 4, out ? dark : -1, ...(goal ?? [s.w / 2, s.h / 2]), rise])
       },
     })
   }
 
-  const paints = { wall, read, race: stairs, weigh, gallery, coffin }
+  // The same hall in depth, behind the page's words
+  function hall(box) {
+    const it = deep.hall, host = box.parentElement, words = $('.words', host), titles = [...host.querySelectorAll('.step')], play = game(it)
+    let time = 0, goal = null, wide, high, ground, look = [0, 0], rest = 0
+    watch(box, {
+      resize() {
+        ;[wide, high] = [host.clientWidth, host.clientHeight]
+        ground = place($('.ground', host), host, 1)[1]
+        const em = parseFloat(getComputedStyle(titles[0]).fontSize), at = wide * (small() ? 0.72 : 0.78)
+        // Anton's letters stand 0.076 em over the bottom of a line that is 1 em high.
+        const rows = titles.map((e) => { const [x, , , low] = place(e, host, 1); return [e.textContent, x + parseFloat(getComputedStyle(e).paddingLeft), low - em * 0.076] })
+        it.build(wide, high, ground, em, rows, small(), [at + wide * 0.01, ground * 0.2, ground * (small() ? 0.2 : 0.24)])
+        play.fit({ w: wide, ground, tall: ground * 0.8, at, rest: small() ? [wide * 0.5, ground * 0.3] : [wide * 0.36, ground * 0.45], look: [wide / 2, ground / 2, ground * 1.5] })
+      },
+      frame(dt) {
+        const t = part(FLOOD), off = t >= 1
+        host.classList.toggle('off', off)
+        if (off) return
+        time += dt
+        const to = goal ? [goal[0] / wide - 0.5, goal[1] / ground - 0.5] : [Math.sin(time * 0.3) * 0.3, 0], c = cell(), level = t ? mix(high / c + 14, -0.45 * high / c, smooth(0, 1, t)) : undefined
+        look = look.map((v, i) => v + (to[i] - v) * (1 - Math.exp(-dt * 3)))
+        words.style.clipPath = t ? surface({ w: wide / c }, level, time) : ''
+        play.step(dt, goal, t > 0)
+        deep.ask(it.ask({ time, cell: c, eye: [wide / 2 + look[0] * wide * 0.045, ground * (0.5 + look[1] * 0.05), ground * 1.5], head: play.head, body: play.body, fright: play.fright, flash: play.flash, worn: play.worn, level }))
+      },
+    })
+    const where = (e) => { const o = host.getBoundingClientRect(); return [e.clientX - o.left, e.clientY - o.top] }
+    const to = (e) => {
+      goal = where(e)
+      clearTimeout(rest)
+      if (play.does !== 1) rest = setTimeout(() => { goal = null }, e.pointerType === 'mouse' ? 9000 : 1500)
+    }
+    const drop = (e) => { play.drop(); host.style.cursor = ''; if (e.pointerType !== 'mouse') goal = null }
+    host.addEventListener('pointermove', to)
+    host.addEventListener('pointerdown', (e) => {
+      if (e.button || e.target.closest('a, code') || (e.pointerType !== 'mouse' && !play.near(...where(e)))) return
+      to(e)
+      host.setPointerCapture(e.pointerId)
+      play.take()
+      host.style.cursor = 'grabbing'
+    })
+    // A finger on the head takes it. Everywhere else it scrolls.
+    host.addEventListener('touchstart', (e) => { if (e.touches.length === 1 && play.near(...where(e.touches[0]))) e.preventDefault() }, { passive: false })
+    host.addEventListener('pointerup', drop)
+    host.addEventListener('pointercancel', drop)
+    host.addEventListener('pointerleave', () => { if (play.does !== 1) goal = null })
+    back(host, 0)
+  }
+
+  // The features as rooms of the castle, side by side and one under another, with one pinned window to look through. The words of each stand
+  // under it and move with it. DWELL and TRAVEL are in screens; .rooms .show in site.css is as long as they add up to, and one more.
+  const DWELL = 0.7, TRAVEL = 0.5
+  function dungeon(box) {
+    const host = box.parentElement, show = host.parentElement, words = [...host.querySelectorAll('li')], canvas = Object.assign(document.createElement('canvas'), { className: 'depth' })
+    const it = rooms(canvas)
+    if (!it) return gallery(box)
+    document.documentElement.classList.add('rooms')
+    box.append(canvas)
+    const says = words.map((e) => { const o = Object.assign(document.createElement('div'), { className: 'says' }); o.ariaHidden = 'true'; e.prepend(o); return o })
+    let w, h, floor, goal = null, rest = 0, u = 0, pressed = null, said = ''
+    maze = { seen: false, slower: it.slower }
+    const where = (e) => { const o = host.getBoundingClientRect(); return [e.clientX - o.left, e.clientY - o.top] }
+    const picture = {
+      resize() {
+        ;[w, h] = [host.clientWidth, host.clientHeight]
+        const c = cell()
+        canvas.style.width = `${Math.ceil(w / c) * c}px`
+        canvas.style.height = `${Math.ceil(h / c) * c}px`
+        floor = h - Math.max(...words.map((e) => e.offsetHeight))
+        it.build(w, h, floor, small())
+      },
+      frame(dt) {
+        const o = show.getBoundingClientRect(), gone = -o.top / innerHeight, n = words.length - 1
+        maze.seen = o.top < innerHeight && o.bottom > 0
+        const k = Math.max(0, Math.min(n, Math.floor(gone / (DWELL + TRAVEL)))), to = Math.max(0, Math.min(n, k + Math.max(0, (gone - k * (DWELL + TRAVEL) - DWELL) / TRAVEL)))
+        u += (to - u) * (dt ? 1 - Math.exp(-dt * 14) : 1)
+        if (Math.abs(to - u) < 0.0008) u = to
+        // Nobody plays in the first room before it has come up.
+        it.step(dt, gone > -0.35 ? u : -0.4, goal)
+        const front = gone < 0.4 ? h / cell() * mix(0.3, -0.3, smooth(-0.2, 0.4, gone)) : undefined
+        words.forEach((e, i) => { const [x, y] = it.at(i, u); e.style.transform = `translate(${x.toFixed(1)}px,${y.toFixed(1)}px)` })
+        const lines = it.lines(), text = lines.join('\n')
+        if (text !== said && it.active >= 0) {
+          said = text
+          says[it.active].replaceChildren(...lines.map((l) => Object.assign(document.createElement('span'), { textContent: l })))
+        }
+        it.show(u, { cell: cell(), front, split: front === undefined ? 0 : split() })
+      },
+    }
+    watch(box, picture)
+    const free = () => { clearTimeout(rest); rest = setTimeout(() => { goal = null }, 6000) }
+    host.addEventListener('pointermove', (e) => { if (e.pointerType === 'mouse' || pressed) { goal = where(e); pressed || free() } })
+    host.addEventListener('pointerdown', (e) => {
+      if (e.button || (e.pointerType !== 'mouse' && !it.near(...where(e)))) return
+      goal = where(e)
+      clearTimeout(rest)
+      pressed = [goal, performance.now()]
+      host.setPointerCapture(e.pointerId)
+      host.style.cursor = 'grabbing'
+      it.hold()
+    })
+    const drop = (e) => {
+      if (!pressed) return
+      const at = where(e), [from, since] = pressed, click = e.type === 'pointerup' && performance.now() - since < 260 && Math.hypot(at[0] - from[0], at[1] - from[1]) < 12
+      pressed = null
+      host.style.cursor = ''
+      it.release(click, ...at)
+      if (e.pointerType !== 'mouse') goal = null; else free()
+    }
+    host.addEventListener('pointerup', drop)
+    host.addEventListener('pointercancel', drop)
+    host.addEventListener('pointerleave', () => { if (!pressed) goal = null })
+    // A tap sends it there; a finger on it takes it; everywhere else a finger scrolls.
+    host.addEventListener('click', (e) => { if (e.pointerType !== 'mouse' && !it.near(...where(e))) { goal = where(e); it.dart(...goal); clearTimeout(rest); rest = setTimeout(() => { goal = null }, 1600) } })
+    host.addEventListener('touchstart', (e) => { if (e.touches.length === 1 && it.near(...where(e.touches[0]))) e.preventDefault() }, { passive: false })
+  }
+
+  const paints = { wall: deep ? hall : wall, read, race: stairs, weigh, gallery: deep ? dungeon : gallery, coffin }
   for (const [name, start] of Object.entries(paints)) start($(`[data-picture=${name}]`))
   return { night }
 }
