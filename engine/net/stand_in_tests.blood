@@ -116,3 +116,96 @@ test "a tape has an end" {
         assert !s.keep_tape("large")
     }
 }
+
+priv fn no(status: u16, left: Option<u32>, delay: u32) -> Rule { Rule { url: "/a", method: "", answer: .Reply { status, headers: [], body: [] }, left, delay } }
+
+test "a rule can end after some requests" {
+    let srv = serve([ok("GET http://localhost/a", "real")])
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Fake(srv) } {
+        let s = Session.new()
+        s.set_rules([no(500, .None, 0), no(503, .Some(2), 0)])
+        let got = ""
+        for _ in 0..3 { got.push(run(mut s, page_at("http://localhost/a"))[0..4]) }
+        assert got == "503 503 500 " && s.rules().len() == 1
+        // Only what the rule is about counts.
+        s.set_rules([Rule { method: "POST", body_has: "\"AddOrder\"", ..no(500, .Some(1), 0) }])
+        assert run(mut s, page_at("http://localhost/a")).ends_with("real")
+        assert !run(mut s, post_to("http://localhost/a", "{\"operationName\":\"Orders\"}")).starts_with("500")
+        assert s.rules().len() == 1
+        assert run(mut s, post_to("http://localhost/a", "{\"operationName\":\"AddOrder\"}")).starts_with("500")
+        assert s.rules().is_empty()
+    }
+}
+
+test "a rule can put an answer off" {
+    let srv = serve([ok("GET http://localhost/a", "real")])
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Fake(srv) } {
+        let s = Session.new()
+        let slow = Rule { answer: .Serve, ..no(0, .None, 3000) }
+        let ways: Vec<(Vec<Rule>, str)> = [([no(500, .None, 3000)].to_vec(), "500"), ([slow.clone()].to_vec(), "200"), ([no(503, .None, 0), slow.clone()].to_vec(), "503")]
+        for (rules, want) in ways {
+            s.set_rules(rules.clone())
+            let _ = s.start(page_at("http://localhost/a"))
+            settle_all(mut s)
+            assert told(mut s) == "" && s.awaited(1) == 1 && s.busy(1) == 1
+            let left = s.only_delayed(std.sys.Clock.now()) ?? 0
+            assert left > 2_990_000_000 && left < 3_001_000_000
+            s.skip(left - 1_000_000)
+            settle_all(mut s)
+            assert told(mut s) == "" && s.patience(std.sys.Clock.now()).is_some()
+            s.skip(1_000_001)
+            settle_all(mut s)
+            assert told(mut s).starts_with(want) && s.awaited(1) == 0 && s.only_delayed(0).is_none()
+            let e = s.log(s.logged() - 1)
+            assert e[0].waited >= 2999.0
+        }
+        // One that is given up, and a document, which is never late.
+        let id = s.start(page_at("http://localhost/a"))
+        settle_all(mut s)
+        s.cancel(id)
+        settle_all(mut s)
+        assert s.busy(1) == 0 && s.only_delayed(0).is_none()
+        assert run(mut s, load("http://localhost/a", .Document, "http://localhost/")).starts_with("503")
+    }
+}
+
+test "calls are kept to be looked into, and only while somebody may ask" {
+    let srv = serve([
+        route("POST http://localhost/a?x=1", 500, [("x-request-id", "7"), ("set-cookie", "id=7")], "broken"), ok("GET http://localhost/a", "fine"), ok("GET http://localhost/p.png", "x")
+        route("GET http://localhost/q.png", 404, [], "none"), route("GET http://other.test/a", 502, [], "bad"), ok("GET http://localhost/big", "x".repeat(200 << 10))
+    ])
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Fake(srv) } {
+        let s = Session.new()
+        let _ = run(mut s, page_at("http://localhost/a"))
+        assert s.exchanges().is_empty()
+        s.record_answers(true)
+        s.set_site_headers("http://localhost", [Header { name: "X-Tenant", value: "acme" }])
+        let ask = post_to("http://localhost/a?x=1", "{}")
+        ask.headers.push(Header { name: "X-Own", value: "1" })
+        ask.stream = true
+        let _ = run(mut s, move ask)
+        for a in ["http://localhost/a", "http://other.test/a", "http://localhost/big"] { let _ = run(mut s, page_at(a)) }
+        for a in ["http://localhost/p.png", "http://localhost/q.png"] { let _ = run(mut s, load(a, .Image, "http://localhost/")) }
+        let all = s.exchanges()
+        assert all.len() == 5
+        let e = all[0]
+        assert e.number == 2 && e.status == 500 && e.body == std.bytes.of_str("{}") && e.answer == std.bytes.of_str("broken") && e.answer_size == 6
+        assert e.set == ["x-own", "x-tenant"] && find_header(e.sent, "x-tenant") == .Some("acme") && find_header(e.headers, "x-request-id") == .Some("7")
+        assert all[1].answer == std.bytes.of_str("fine")
+        assert all[2].status == 0 && all[2].barred == 502 && all[2].detail.contains("CORS policy")
+        assert all[3].answer.len() == MAX_LOOK && all[3].answer_size == 200 << 10
+        assert all[4].status == 404 && all[4].answer == std.bytes.of_str("none")
+    }
+}
+
+test "of the calls that are kept, failures stay longest" {
+    let srv = serve([ok("GET http://localhost/a", "x".repeat(60 << 10)), route("GET http://localhost/b", 500, [], "b")])
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Fake(srv) } {
+        let s = Session.new()
+        s.record_answers(true)
+        let _ = run(mut s, page_at("http://localhost/b"))
+        for _ in 0..100 { let _ = run(mut s, page_at("http://localhost/a")) }
+        assert s.exchanges().len() == 69 && s.exchanges()[0].status == 500 && s.exchanges()[68].number == 101
+        assert s.stand_ins.looks == 1 + 68 * (60 << 10)
+    }
+}

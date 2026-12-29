@@ -30,6 +30,8 @@ priv enum State {
     PausedRequest
     /// A rule lets no answer come, see stand_in.blood.
     Held
+    /// Or lets it come later.
+    Delayed
     /// The driver has decided, so it doesn't pause again.
     Ready
     /// The driver decides whether the server is asked for its permission.
@@ -130,6 +132,12 @@ priv struct Load {
     taped: Vec<u8> = []
     /// A rule answered. The rules themselves are kept elsewhere, so such an answer isn't for the tape.
     is_ruled: bool = false
+    /// What comes later.
+    late: Option<Late> = .None
+    /// The status of an answer that the page may not have.
+    barred: u16 = 0
+    /// [[Session.skipped]] when it began.
+    skipped: f64 = 0.0
     /// For the recording in strict.blood.
     place: Option<Place> = .None
 }
@@ -186,6 +194,8 @@ pub struct Entry {
     /// On the system clock, in ms.
     pub started: f64
     pub ended: f64
+    /// How much longer it took on the page's clock, which jumped ahead to a late answer. In ms.
+    pub waited: f64 = 0.0
     /// Whether the answer led on to another request.
     pub redirected: bool
     pub cached: bool
@@ -325,6 +335,8 @@ pub struct Session {
     priv habits: HabitsRef = HabitsRef { raw: 0 }
     priv visits: Vec<Visit> = []
     pub stand_ins: StandIns = StandIns.new()
+    /// How far the pages' clocks have jumped ahead while they waited for late answers, in ms.
+    skipped: f64 = 0.0
 }
 
 /// Chromium stops here too.
@@ -716,7 +728,7 @@ pub fn Session.awaited(s: Session, owner: u32) -> u64 {
     n
 }
 
-priv fn is_endless(l: Load) -> bool { l.ask.stream && match l.head { .Some(h) => h.mime() == "text/event-stream", .None => false } }
+fn is_endless(l: Load) -> bool { l.ask.stream && match l.head { .Some(h) => h.mime() == "text/event-stream", .None => false } }
 
 /// Whether [[Session.take_news]] would answer anything.
 pub fn Session.has_news(s: Session, owner: u32) -> bool { s.mail.any({ m => m.owner == owner }) }
@@ -729,7 +741,7 @@ pub fn Session.is_ready(s: Session) -> bool {
 
 /// Whether an answer is due from the network, so that waiting in [[Session.step]] makes sense.
 pub fn Session.is_waiting(s: Session) -> bool {
-    for l in s.loads { if l.state == .Sent && !l.early.is_whole || l.state == .Preflight { return true } }
+    for l in s.loads { if l.state == .Sent && !l.early.is_whole || l.state == .Preflight || l.state == .Delayed { return true } }
     !s.sockets.is_empty()
 }
 
@@ -750,6 +762,7 @@ pub fn Session.step(mut s: Session, wait_ns: u64) -> bool needs { Fetcher, std.s
     s.wall = std.sys.Clock.wall().ns.to_f64() / 1_000_000.0
     s.call_off()
     let moved = release_held(mut s)
+    moved = answer_late(mut s) || moved
     moved = s.send_new() || moved
     moved = step_sockets(mut s) || moved
     if s.is_waiting() {
@@ -866,6 +879,7 @@ priv fn Session.write_log(mut s: Session, i: u64, error: view str, redirected: b
         if error.is_empty() && !s.loads[i].past.veiled { s.add_echo(move echo) } else { s.owed.push((e.owner, Entry { hidden: true, opaque: true, error: "", ..echo })) }
     }
     s.add_entry(move e)
+    note_exchange(mut s, i, error, redirected)
 }
 
 priv fn Session.add_echo(mut s: Session, move e: Entry) {
@@ -921,7 +935,7 @@ priv fn entry_of(s: Session, i: u64, error: view str, redirected: bool) -> Entry
     Entry {
         number: 0, owner: s.loads[i].reader ?? s.loads[i].ask.owner, url: move url, method: s.loads[i].ask.method.clone(), purpose: s.loads[i].ask.purpose
         status, error: error.to_owned(), mime: move mime, received: s.loads[i].received, started: if s.loads[i].started < 0.0 { s.now } else { s.loads[i].started }
-        ended: s.now, redirected, cached: s.loads[i].cached, by_worker: s.loads[i].served, checked: past.went >= 0.0 && s.loads[i].cached, asked: move asked, cause: s.loads[i].ask.cause, by: s.loads[i].ask.by.clone(), blocks: s.loads[i].ask.blocks
+        ended: s.now, waited: s.skipped - s.loads[i].skipped, redirected, cached: s.loads[i].cached, by_worker: s.loads[i].served, checked: past.went >= 0.0 && s.loads[i].cached, asked: move asked, cause: s.loads[i].ask.cause, by: s.loads[i].ask.by.clone(), blocks: s.loads[i].ask.blocks
         at: s.loads[i].ask.at, begun: if past.begun < 0.0 { s.now } else { past.begun }, turned: past.turned, redirects: s.loads[i].redirects
         went: past.went, timing: s.loads[i].timing, http, encoded: past.encoded, decoded: past.decoded, encoding: move encoding
         server_timing: move server_timing, hidden: past.hidden || !tells_redirects(s.loads[i]), opaque
@@ -1263,7 +1277,10 @@ priv fn take_local(mut s: Session, i: u64, move answer_of: Option<Result<Local, 
 }
 
 priv fn send(mut s: Session, i: u64) needs { Fetcher, std.sys.Fs } {
-    if s.loads[i].started < 0.0 { s.loads[i].started = s.now }
+    if s.loads[i].started < 0.0 {
+        s.loads[i].started = s.now
+        s.loads[i].skipped = s.skipped
+    }
     if s.loads[i].past.begun < 0.0 { s.loads[i].past.begun = s.now }
     s.loads[i].past.went = -1.0
     let refused = refusal(s.loads[i].ask, s.loads[i].url)
@@ -1830,6 +1847,7 @@ priv fn take_head(mut s: Session, i: u64, status: u16, move reason: str, http: u
     if foreign && mode == .Cors {
         let problem = cors_problem(s.loads[i].ask, headers)
         if !problem.is_empty() {
+            s.loads[i].barred = status
             refuse_cors(mut s, i, problem)
             return
         }
@@ -2117,6 +2135,7 @@ fn give_up(mut s: Session, i: u64, move reason: str, detail: str) {
         s.loads[i].received = s.loads[i].past.decoded
     }
     s.write_log(i, reason, false)
+    explain_exchange(mut s, i, detail)
     s.loads[i].state = .Done
     drop_strict(mut s, i)
     let is_unsent = reason == BY_POLICY && s.loads[i].ask.purpose == .Fetch

@@ -5,6 +5,14 @@
 - A grid with `content-visibility: auto` can be scrolled before its first frame, as in Chromium. A test that scrolls a data grid it has
   just rendered no longer fails now and then.
 
+## 0.1.2
+
+- **Failed calls**: `requests` with `look` shows what was sent, the server's answer, and the code and click behind it, without
+  passwords and tokens.
+- **Keep a failure**: `mock` with `keep` repeats a real answer without the server, also in the test that `test` writes.
+- **Retries and timeouts**: `mock` with `times` fails only so often, and `delay` answers late.
+- **Linux:** pages run in a sandbox there too, from Linux 5.9 on.
+
 ## 0.1.1
 
 - **Linux:** one file that needs no libraries, with Homebrew or [one `curl` line](https://github.com/Boredphilosopher96/nosferatab/blob/main/docs/getting-started.md#without-homebrew)

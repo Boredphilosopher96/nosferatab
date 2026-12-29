@@ -68,12 +68,15 @@ void nt_guard_harden(void);
  * how it was signed. An exception for anything but V8's compiler makes it no. */
 int32_t nt_guard_is_hardened(void);
 
+/* What to begin before the sandbox of a process with pages, and to wait for before its doors close. On Linux these read the
+ * list of fonts, which is hundreds of files that each would cost a question to the porter. */
+void nt_guard_use_early(void (*begin)(void), void (*wait)(void));
 /* Translates a policy in the language of sandbox-exec, on a thread of its own because that takes
- * milliseconds. One at a time. */
+ * milliseconds. One at a time. On Linux it only starts the porter of nt_wall.h. */
 int32_t nt_guard_translate(const uint8_t *policy, size_t policy_len);
 /* Waits for the translation. The bytes hold for this build of the system only. */
 int32_t nt_guard_translated(uint8_t *out, size_t out_len, uint64_t *len);
-/* Enters the sandbox with a translated policy, for good. */
+/* Enters the sandbox with a translated policy, for good. On Linux the policy is the rules of nt_wall.h. */
 int32_t nt_guard_enter(const uint8_t *translated, size_t len);
 /* A token that opens a file or folder to the rules for `class`, for whoever uses it inside the sandbox. */
 int32_t nt_guard_grant(const uint8_t *class, size_t class_len, const uint8_t *path, size_t path_len, uint8_t *out, size_t out_len, uint64_t *len);
