@@ -41,7 +41,10 @@ bool crdtp__json__ConvertCBORToJSON(const uint8_t *cbor, size_t len, void *json)
 struct Session {
   void *channel = nullptr;
   vi::V8InspectorSession *session = nullptr;
+  Inspector *owner = nullptr;
   uint32_t group = 0;
+  bool hears_worlds = false;  // after Runtime.enable
+  bool is_odd = false;        // it said that in a way that isn't read here, so all of its worlds get globals at once
   std::deque<std::string> replies;
   size_t logged = 0;  // bytes of replies that are logs
   std::string taken;
@@ -51,6 +54,10 @@ struct Inspector {
   nt_v8_rt *rt = nullptr;
   vi::V8Inspector *inspector = nullptr;
   bool paused = false;
+  int32_t numbers = 0;  // given to worlds so far
+  int32_t made = 0;     // of those V8 has given out
+  int64_t names[2] = {};  // what V8 takes next for a world that clients know
+  bool is_told = false;   // V8 makes such a world, and says so to clients
   std::unordered_map<uint32_t, std::unique_ptr<Session>> sessions;
 };
 
@@ -105,6 +112,7 @@ std::string json_of(const uint8_t *cbor, size_t len, int id = 0) {
 // A script that logs in a loop is not heard until it ends, so the oldest of its logs go.
 constexpr size_t kLogBytes = 64 << 20;
 bool is_log(const std::string &r) { return r.rfind("{\"method\":\"Runtime.consoleAPICalled\"", 0) == 0; }
+bool is_new_world(std::string_view r) { return r.starts_with("{\"method\":\"Runtime.executionContextCreated\""); }
 void queue(Session &s, std::string r) {
   if (is_log(r)) {
     s.logged += r.size();
@@ -138,24 +146,81 @@ void deliver(void *channel, vi::StringBuffer *b, int id = 0) {
     for (size_t k = 0; k < v.length(); k++) r += char(v.is8Bit() ? v.characters8()[k] : v.characters16()[k]);
   }
   v8_inspector__StringBuffer__DELETE(b);
+  if (static_cast<Session *>(channel)->owner->is_told && is_new_world(r)) return;
   if (r.size() > kLogBytes) {
     if (std::string less = short_log(r); !less.empty()) r = std::move(less);
   }
   if (!r.empty()) queue(*static_cast<Session *>(channel), std::move(r));
 }
+bool is_plain_ascii(char c) { return c >= 0x20 && c < 0x7f && c != '"' && c != '\\'; }
+// Runtimes on several threads share the count, so no two of them give the same id.
+int64_t next_name() {
+  static std::atomic<int64_t> next;
+  return ++next;
+}
 // The group whose sessions see the worlds of `g`.
 uint32_t root_of(const Group &g) { return g.frame ? g.root : g.id; }
 }  // namespace
 
+static std::string aux_of(const World &w) {
+  return std::string("{\"isDefault\":") + (w.main ? "true" : "false") + ",\"type\":\"" + (w.main ? "default" : "isolated") + "\"" + (w.group->frame ? ",\"frame\":" + std::to_string(w.group->frame) : "") + "}";
+}
 void nt_inspector_world(nt_v8_rt *rt, World *w, bool open) {
   Inspector *i = rt->inspector;
   if (!i) return;
   Local<v8::Context> cx = w->context.Get(rt->iso);
   auto &c = *static_cast<const v8::Context *>(raw(cx));
   if (!open) return v8_inspector__V8Inspector__contextDestroyed(i->inspector, c);
-  std::string aux = std::string("{\"isDefault\":") + (w->main ? "true" : "false") + ",\"type\":\"" + (w->main ? "default" : "isolated") + "\"" + (w->group->frame ? ",\"frame\":" + std::to_string(w->group->frame) : "") + "}";
+  i->is_told = w->told_as;
+  if (!w->told_as) w->told_as = ++i->numbers;
+  // V8 counts by itself. These numbers were of worlds that closed before any script needed them.
+  for (; i->made + 1 < w->told_as; i->made++) {
+    v8_inspector__V8Inspector__contextCreated(i->inspector, c, INT_MAX, {}, {});
+    v8_inspector__V8Inspector__contextDestroyed(i->inspector, c);
+  }
+  if (i->is_told) std::copy_n(w->told_names, 2, i->names);
+  std::string aux = aux_of(*w);
   v8_inspector__V8Inspector__contextCreated(i->inspector, c, number(root_of(*w->group)), view(w->name.data(), w->name.size()), view(aux.data(), aux.size()));
+  i->made++;
+  i->is_told = false;
+  i->names[0] = i->names[1] = 0;
+  if (vi::V8ContextInfo::executionContextId(cx) != w->told_as) nt_die("V8's inspector counts worlds in another way");
 }
+
+// ---- worlds without globals
+
+// Each page that Playwright opens has two worlds for its empty document and two for the next one, and most never
+// run a script. Globals cost 0.3 ms for each, so clients are told of a world as V8 would, and it gets them later.
+static std::string new_world(const World &w) {
+  return "{\"method\":\"Runtime.executionContextCreated\",\"params\":{\"context\":{\"id\":" + std::to_string(w.told_as) + ",\"origin\":\"\",\"name\":\"" + w.name + "\",\"uniqueId\":\"" +
+         std::to_string(w.told_names[0]) + "." + std::to_string(w.told_names[1]) + "\",\"auxData\":" + aux_of(w) + "}}}";
+}
+static bool is_waiting(const World *w) { return w && w->told_as && w->context.IsEmpty(); }
+bool nt_inspector_tell(nt_v8_rt *rt, World *w) {
+  uint32_t group = root_of(*w->group);
+  if (w->worker || !std::all_of(w->name.begin(), w->name.end(), [](char c) { return is_plain_ascii(c); })) return false;
+  for (auto &[id, s] : rt->inspector->sessions)
+    if (s->group == group && s->is_odd) return false;
+  w->told_as = ++rt->inspector->numbers;
+  for (int64_t &n : w->told_names) n = next_name();
+  for (auto &[id, s] : rt->inspector->sessions)
+    if (s->group == group && s->hears_worlds) queue(*s, new_world(*w));
+  return true;
+}
+void nt_inspector_untell(nt_v8_rt *rt, World *w) {
+  if (!rt->inspector) return;
+  for (auto &[id, s] : rt->inspector->sessions)
+    if (s->group == root_of(*w->group) && s->hears_worlds)
+      queue(*s, "{\"method\":\"Runtime.executionContextDestroyed\",\"params\":{\"executionContextId\":" + std::to_string(w->told_as) + ",\"executionContextUniqueId\":\"" +
+                    std::to_string(w->told_names[0]) + "." + std::to_string(w->told_names[1]) + "\"}}");
+}
+// Whether a message is a call of `method` and nothing else, as drivers write it. Quotes inside of a text are escaped.
+static bool is_call(std::string_view asked, std::string_view method) {
+  constexpr std::string_view kMethod = "\"method\":";
+  size_t at = asked.size() < 256 ? asked.find(kMethod) : asked.npos;
+  return at != asked.npos && asked.substr(at + kMethod.size()).starts_with(method) && asked.find(kMethod, at + 1) == asked.npos;
+}
+
 // V8 keeps what a group logged for sessions to come. Another page can get the number of one that is gone, and
 // must not find its words.
 void nt_inspector_forget(nt_v8_rt *rt, uint32_t group) {
@@ -194,10 +259,8 @@ void nt_v8_inspect_frame(nt_v8_rt *rt, uint32_t group, uint32_t root, uint32_t f
   g->frame = frame;
 }
 uint32_t nt_v8_inspected_as(nt_v8_rt *rt, uint32_t world) {
-  if (!rt->inspector || world >= rt->worlds.size() || !rt->worlds[world] || rt->worlds[world]->context.IsEmpty()) return 0;
-  Enter e(rt);
-  int id = vi::V8ContextInfo::executionContextId(rt->worlds[world]->context.Get(rt->iso));
-  return id > 0 ? uint32_t(id) : 0;
+  if (!rt->inspector || world >= rt->worlds.size() || !rt->worlds[world]) return 0;
+  return uint32_t(rt->worlds[world]->told_as);
 }
 void nt_v8_on_pause(nt_v8_rt *rt, nt_v8_pause pause) { rt->pause = pause; }
 void nt_v8_inspect(nt_v8_rt *rt, uint32_t group, uint32_t id, const uint8_t *json, size_t len) {
@@ -214,19 +277,51 @@ void nt_v8_inspect(nt_v8_rt *rt, uint32_t group, uint32_t id, const uint8_t *jso
       if (w && !w->context.IsEmpty()) nt_inspector_world(rt, w.get(), true);
   }
   Inspector *i = rt->inspector;
+  std::string_view message(reinterpret_cast<const char *>(json), len);
+  // Only this runs no script of a world that has no globals.
+  bool enables = is_call(message, "\"Runtime.enable\"");
   std::unique_ptr<Session> &s = i->sessions[id];
-  if (!s) {
+  bool is_first = !s;
+  if (is_first) {
     s = std::make_unique<Session>();
+    s->owner = i;
     s->group = group;
-    for (size_t k = 0; k < rt->worlds.size(); k++)
-      if (rt->worlds[k] && root_of(*rt->worlds[k]->group) == group) nt_world(rt, uint32_t(k));
+  }
+  if (is_first || !enables)
+    for (size_t k = 0; k < rt->worlds.size(); k++) {
+      World *w = rt->worlds[k].get();
+      if (w && w->context.IsEmpty() && root_of(*w->group) == group && (!enables || (!w->told_as && !nt_inspector_tell(rt, w)))) nt_world(rt, uint32_t(k));
+    }
+  if (is_first) {
     v8_inspector__V8Inspector__Channel__BASE__CONSTRUCT(&s->channel);
     s->session = v8_inspector__V8Inspector__connect(i->inspector, number(group), reinterpret_cast<vi::V8Inspector::Channel *>(&s->channel), {}, vi::V8Inspector::kFullyTrusted);
   }
+  size_t before = s->replies.size();
   std::string cbor;
-  if (nt_to_cbor(json, len, &cbor)) return v8_inspector__V8InspectorSession__dispatchProtocolMessage(s->session, view(cbor.data(), cbor.size()));
-  Wide text(iso, json, len);
-  v8_inspector__V8InspectorSession__dispatchProtocolMessage(s->session, text.text);
+  if (nt_to_cbor(json, len, &cbor)) {
+    v8_inspector__V8InspectorSession__dispatchProtocolMessage(s->session, view(cbor.data(), cbor.size()));
+  } else {
+    Wide text(iso, json, len);
+    v8_inspector__V8InspectorSession__dispatchProtocolMessage(s->session, text.text);
+  }
+  // At a breakpoint the host goes on, and the client may have left.
+  Session *left = session_of(rt, id);
+  if (!left) return;
+  if (enables && !left->hears_worlds) {
+    left->hears_worlds = true;
+    // After the worlds that V8 told of, and before what they logged.
+    size_t at = std::min(before, left->replies.size());
+    while (at < left->replies.size() && is_new_world(left->replies[at])) at++;
+    std::vector<World *> waiting;
+    for (auto &w : rt->worlds)
+      if (is_waiting(w.get()) && root_of(*w->group) == left->group) waiting.push_back(w.get());
+    std::sort(waiting.begin(), waiting.end(), [](World *a, World *b) { return a->told_as < b->told_as; });
+    for (World *w : waiting) left->replies.insert(left->replies.begin() + ptrdiff_t(at++), new_world(*w));
+  } else if (is_call(message, "\"Runtime.disable\"")) {
+    left->hears_worlds = false;
+  } else if (!enables && len < 4096 && (message.find("Runtime.enable") != message.npos || message.find("Runtime.disable") != message.npos)) {
+    left->is_odd = true;
+  }
 }
 void nt_v8_inspect_close(nt_v8_rt *rt, uint32_t id) {
   if (!rt->inspector) return;
@@ -349,10 +444,11 @@ void nt_v8_inspect_error(nt_v8_rt *rt, uint32_t world, nt_v8_val error, const ui
 void v8_inspector__V8Inspector__Channel__BASE__sendResponse(void *self, int id, vi::StringBuffer *b) { deliver(self, b, id); }
 void v8_inspector__V8Inspector__Channel__BASE__sendNotification(void *self, vi::StringBuffer *b) { deliver(self, b); }
 void v8_inspector__V8Inspector__Channel__BASE__flushProtocolNotifications(void *) {}
-// Runtimes on several threads share the count, so no two of them give the same id.
-int64_t v8_inspector__V8InspectorClient__BASE__generateUniqueId(void *) {
-  static std::atomic<int64_t> next;
-  return ++next;
+int64_t v8_inspector__V8InspectorClient__BASE__generateUniqueId(void *self) {
+  // A world that clients know keeps its name. V8 asks for the two halves in turn.
+  for (int64_t &n : static_cast<Inspector *>(self)->names)
+    if (n) return std::exchange(n, 0);
+  return next_name();
 }
 void v8_inspector__V8InspectorClient__BASE__runMessageLoopOnPause(void *self, int) {
   auto *i = static_cast<Inspector *>(self);
