@@ -43,6 +43,14 @@ priv fn mirrored() -> [u8; 64] {
     out
 }
 
+/// Where each number of a mirrored block comes in the order of the file, as a bit.
+priv const PLACES: [u64; 64] = places()
+priv fn places() -> [u64; 64] {
+    let out = [0u64; 64]
+    for i in 0..64u64 { out[MIRRORED[i].to_u64()] = 1u64 << i }
+    out
+}
+
 priv const LUMA_STEPS: [u8; 64] = [
     16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55, 14, 13, 16, 24, 40, 57, 69, 56, 14, 17, 22, 29, 51, 87, 80, 62
     18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92, 49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99
@@ -284,15 +292,34 @@ priv fn square(t: JpegTables, luma: [u8], chroma: [u8], x: u64, wide: u64, mut l
         plain_square(t, [luma[x], chroma[x], chroma[x + 1]], mut last, mut b, mut out)
         return
     }
-    let f = [0.0f32; 64]
-    for k in 0..4u64 {
-        let from = x + k % 2 * 8 + k / 2 * 8 * wide
-        for r in 0..8u64 { for i in 0..8u64 { f[r * 8 + i] = luma[from + r * wide + i].to_f32() - 128.0 } }
+    let (f, g) = ([0.0f32; 64], [0.0f32; 64])
+    // Two blocks lie beside each other, and blue and red alternate.
+    for half in 0..2u64 {
+        for r in 0..8u64 {
+            let v = std.simd.u8x16.load(luma, x + (half * 8 + r) * wide)
+            samples(v, 0, 1, mut f, r * 8)
+            samples(v, 8, 1, mut g, r * 8)
+        }
         block_out(t.scales[0], 0, mut f, mut last[0], mut b, mut out)
+        block_out(t.scales[0], 0, mut g, mut last[0], mut b, mut out)
     }
-    for c in 0..2u64 {
-        for r in 0..8u64 { for i in 0..8u64 { f[r * 8 + i] = chroma[x + r * wide + i * 2 + c].to_f32() - 128.0 } }
-        block_out(t.scales[1], 1, mut f, mut last[c + 1], mut b, mut out)
+    for r in 0..8u64 {
+        let v = std.simd.u8x16.load(chroma, x + r * wide)
+        samples(v, 0, 2, mut f, r * 8)
+        samples(v, 1, 2, mut g, r * 8)
+    }
+    block_out(t.scales[1], 1, mut f, mut last[1], mut b, mut out)
+    block_out(t.scales[1], 1, mut g, mut last[2], mut b, mut out)
+}
+
+/// Eight bytes of `v`, each `step` after the one before, as numbers around 0 in a row of a block.
+@inline @overflow(wrap)
+priv fn samples(v: simd<u8, 16>, from: u8, step: u8, mut f: [f32; 64], to: u64) {
+    let middle = std.simd.f32x4.splat(128.0)
+    for half in 0..2u8 {
+        let k = from + half * 4 * step
+        let pick = std.simd.u8x16.from_array([k, Z, Z, Z, k + step, Z, Z, Z, k + 2 * step, Z, Z, Z, k + 3 * step, Z, Z, Z])
+        std.simd.f32x4.store_slice(std.simd.u32x4.to_f32(lanes_of(std.simd.u8x16.swizzle(v, pick))) - middle, mut f, to + half.to_u64() * 4)
     }
 }
 
@@ -363,7 +390,8 @@ priv fn plain_square(t: JpegTables, color: [u8; 3], mut last: [i32; 3], mut b: J
     v[7] = z11 - z4
 }
 
-priv fn transform(mut f: [f32; 64], scales: [f32; 64], mut out: [i32; 64]) {
+/// Answers which numbers of `out` are not 0, the first in the lowest bit.
+priv fn transform(mut f: [f32; 64], scales: [f32; 64], mut out: [i32; 64]) -> u64 {
     let v = [std.simd.f32x8.splat(0.0); 8]
     for i in 0..8u64 { v[i] = std.simd.f32x8.load_slice(f, i * 8) }
     eight(mut v)
@@ -376,35 +404,44 @@ priv fn transform(mut f: [f32; 64], scales: [f32; 64], mut out: [i32; 64]) {
     // Adding this makes every number positive, so that cutting off rounds.
     let half = std.simd.f32x8.splat(16384.5)
     let back = std.simd.i32x8.splat(16384)
+    let zeros: u64 = 0
     for i in 0..8u64 {
         let q = std.simd.f32x8.to_i32(v[i] * std.simd.f32x8.load_slice(scales, i * 8) + half)
         std.simd.i32x8.store_slice(std.simd.i32x8.wrapping_sub(q, back), mut out, i * 8)
+        zeros |= (q == back).bitmask().to_u64() << i * 8
     }
+    ~zeros
 }
 
 @overflow(wrap)
 priv fn block_out(scales: [f32; 64], table: u64, mut f: [f32; 64], mut last: i32, mut b: JpegBits, mut out: Vec<u8>) {
     let q = [0i32; 64]
-    transform(mut f, scales, mut q)
+    let left = transform(mut f, scales, mut q) & ~1u64
     dc(table, q[0] - last, mut b, mut out)
     last = q[0]
-    let zeros: u32 = 0
-    for i in 1..64u64 {
-        let v = q[MIRRORED[i].to_u64()]
-        if v == 0 {
-            zeros += 1
-            continue
-        }
+    // Two of three numbers are 0 also in text, so go from one that isn't to the next.
+    let order: u64 = 0
+    while left != 0 {
+        order |= PLACES[left.trailing_zeros()]
+        left &= left - 1
+    }
+    let at: u64 = 0
+    while order != 0 {
+        let i = order.trailing_zeros()
+        order &= order - 1
+        let zeros = (i - at - 1).to_u32()
+        at = i
         while zeros > 15 {
             b.put(AC_CODES[table][0xf0], mut out)
             zeros -= 16
         }
+        let v = q[MIRRORED[i].to_u64()]
         let size = 32 - v.abs().to_u32().leading_zeros()
-        b.put(AC_CODES[table][(zeros << 4 | size).to_u64()], mut out)
-        b.bits(low_bits(v, size), size, mut out)
-        zeros = 0
+        // Code and value are 27 bits at most.
+        let code = AC_CODES[table][(zeros << 4 | size).to_u64()]
+        b.bits(code >> 8 << size | low_bits(v, size), (code & 255) + size, mut out)
     }
-    if zeros > 0 { end_block(table, mut b, mut out) }
+    if at < 63 { end_block(table, mut b, mut out) }
 }
 
 /// A negative number is written as itself minus one, cut to its size.
