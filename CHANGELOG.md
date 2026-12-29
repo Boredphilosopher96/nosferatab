@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.3
+
+- **Linux:** `nosferatab compile` saves the compiled scripts. In 0.1.2 it always said "nothing to compile".
+- **Strict replay:** recording no longer fails a test that closes its own page.
+
 ## 0.1.2
 
 - **Failed calls**: `requests` with `look` shows what was sent, the server's answer, and the code and click behind it, without
