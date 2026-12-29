@@ -364,7 +364,9 @@ int32_t nt_guard_write_own(const uint8_t *folder_text, size_t folder_len, const 
     unlinkat(dir, draft, 0);
     int fd = openat(dir, draft, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd >= 0) {
-      int good = fchmod(fd, 0600) == 0 && write_all(fd, data, len);
+      /* Only a umask can make it differ, and the sandbox on Linux refuses fchmod. */
+      struct stat made;
+      int good = fstat(fd, &made) == 0 && ((made.st_mode & 07777) == 0600 || fchmod(fd, 0600) == 0) && write_all(fd, data, len);
       good = close(fd) == 0 && good;
       if (good && renameat(dir, draft, dir, name) == 0) result = NT_GUARD_OK;
       else unlinkat(dir, draft, 0);

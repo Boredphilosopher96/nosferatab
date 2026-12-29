@@ -12,6 +12,7 @@
 #include <sys/param.h>
 #include <sys/ucontext.h>
 #else
+#include <sys/auxv.h>
 #include <ucontext.h>
 #endif
 #include <sys/stat.h>
@@ -87,8 +88,13 @@ static void place_of(void *context, uint64_t *at, uint64_t *from) {
   *from = c->uc_mcontext->__ss.__lr - start;
 #else
   extern const char start[] __asm__("__executable_start");
+#ifdef __x86_64__
   *at = (uint64_t)c->uc_mcontext.gregs[REG_RIP] - (uint64_t)start;
   *from = 0;
+#else
+  *at = c->uc_mcontext.pc - (uint64_t)start;
+  *from = c->uc_mcontext.regs[30] - (uint64_t)start;
+#endif
 #endif
 }
 static char *put_hex(char *to, uint64_t v) {
@@ -147,10 +153,18 @@ static void check_processor(void) {
   fputs("nosferatab: this processor has no AVX2, which the program needs. Processors have it since about 2013\n", stderr);
   exit(1);
 }
+#elif defined __linux__
+/* The same for ARM: atomic instructions of version 8.1, and dot products. */
+static void check_processor(void) {
+  unsigned long has = getauxval(AT_HWCAP);
+  if (has & HWCAP_ATOMICS && has & HWCAP_ASIMDDP) return;
+  fputs("nosferatab: this processor lacks ARMv8.2's atomics or dot products, which the program needs. Processors have them since about 2018\n", stderr);
+  exit(1);
+}
 #endif
 
 int main(int argc, char **argv) {
-#ifdef __x86_64__
+#if defined __x86_64__ || defined __linux__
   check_processor();
 #endif
   watch_crashes();

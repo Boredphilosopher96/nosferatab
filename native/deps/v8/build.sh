@@ -9,6 +9,7 @@
 #   plain  without Chrome's profile of its C++ code; lto  with link-time optimization (Linux only)
 #   checks stops at the first broken assumption inside V8, and knows --verify-heap. Slow, for tests of
 #          our patches. The shim needs -DV8_ENABLE_MEMORY_ACCOUNTING_CHECKS with it.
+# TARGET=aarch64 builds for Linux on ARM. That works only on x86-64, since Chrome's compiler for Linux runs nowhere else.
 # JOBS says how many cores to use, and is all of them by default.
 # Needs git, curl, python3 and rustup, and Xcode on a Mac.
 #
@@ -20,11 +21,17 @@ rusty_v8=f7258fb721d8c52a96ea366a94f67c17c846fbfe # v158.1.0
 v8=15.8.62.23
 builtins_sha256=f3bd8a7f4f6422b493fd93bace0a012ea295d0e958b6ade4995a2412485efcab
 system_args=
-case $(uname -s)-$(uname -m) in
+case $(uname -s)-${TARGET:-$(uname -m)} in
   Linux-x86_64)
     name=linux-x64 target=x86_64-unknown-linux-gnu
     profile=chrome-linux-8127-1796666004-d8740757ceca9e3756e940362dcb1878f5de706d-7527408fcb7741f0b1895885bb51078e0626bb99.profdata
     sha256=512d936ea41e2c840b033fdbc135a283cbd1af636e33b7943d55431f43cb27e6 ;;
+  Linux-aarch64)
+    [ "$(uname -m)" = x86_64 ] || { echo "native/deps/v8: this build needs an x86-64 machine" >&2; exit 2; }
+    # Chrome has no profile for this system. The Mac's covers the same code for ARM.
+    name=linux-arm64 target=aarch64-unknown-linux-gnu
+    profile=chrome-mac-arm-8127-1796679728-c50ab82c3a5b3d7facdd6cfa2f6a5004a9756c00-f6f826c62ed8438d24d9bacf5ff6f5c252ec0d8f.profdata
+    sha256=2259d7e24f46a6426c089c94cd651b49b817e6986627cd06ffc0cc88c60b8d88 ;;
   Darwin-arm64)
     name=macos-arm64 target=aarch64-apple-darwin
     profile=chrome-mac-arm-8127-1796679728-c50ab82c3a5b3d7facdd6cfa2f6a5004a9756c00-f6f826c62ed8438d24d9bacf5ff6f5c252ec0d8f.profdata

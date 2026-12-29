@@ -26,6 +26,7 @@ mkdir -p "$cache"
 case "$(uname -s)-$(uname -m)" in
   Darwin-arm64) os=macos; rust_target=aarch64-apple-darwin ;;
   Linux-x86_64) os=linux; rust_target=x86_64-unknown-linux-gnu ;;
+  Linux-aarch64) os=linux; rust_target=aarch64-unknown-linux-gnu ;;
   *) echo "native/deps: unsupported machine $(uname -sm)" >&2; exit 1 ;;
 esac
 cxx=${NT_CXX:-clang++}
@@ -44,8 +45,9 @@ flags+=(-ffp-contract=off)
 flags+=("-ffile-prefix-map=$native=native" "-ffile-prefix-map=$cache=deps")
 
 sha256() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
+machine=$os-$(uname -m)
 locked() { # name field
-  awk -F'|' -v n="$1" -v o=$os -v f="$2" '$1 == n && ($2 == o || $2 == "any") { print $f; exit }' "$here/lock.txt"
+  awk -F'|' -v n="$1" -v m=$machine -v o=$os -v f="$2" '$1 == n && ($2 == m || $2 == o || $2 == "any") { print $f; exit }' "$here/lock.txt"
 }
 
 # Downloads a pinned file and prints its path.
@@ -146,7 +148,7 @@ build_v8() {
   local defs=(-DV8_COMPRESS_POINTERS -DV8_COMPRESS_POINTERS_IN_SHARED_CAGE -DV8_31BIT_SMIS_ON_64BIT_ARCH -DV8_ENABLE_SANDBOX
     -DV8_ARRAY_BUFFER_INTERNAL_FIELD_COUNT=0 -DV8_ARRAY_BUFFER_VIEW_INTERNAL_FIELD_COUNT=0 -DV8_PROMISE_INTERNAL_FIELD_COUNT=0)
   # The library with V8's checks (native/deps/v8/build.sh DIR checks) has larger classes in its headers.
-  if grep -q "^v8-lib|$os|.*-checks" "$here/lock.txt"; then defs+=(-DV8_ENABLE_MEMORY_ACCOUNTING_CHECKS); fi
+  if [[ $(locked v8-lib 4) == *-checks.a.gz ]]; then defs+=(-DV8_ENABLE_MEMORY_ACCOUNTING_CHECKS); fi
   for src in nt_v8 nt_v8_ahead nt_v8_cbor nt_v8_code nt_v8_inspector nt_v8_sources nt_v8_watch; do
     # $want has all that this library is made from. Kept bytecode is only good for the same one.
     compile "$tmp" "$native/v8/$src.cc" -isystem "$inc" "${defs[@]}" "-DNT_V8_BUILD=\"$want\""
@@ -163,12 +165,36 @@ build_v8() {
     ar rcs "$native/v8/lib/libnt_v8.a" "$tmp/nt_v8_rust.o"
   fi
 }
-skia_libs() { echo "$1"/*-gpu/lib/Release/*; }
+skia_libs() { if [ $machine = linux-aarch64 ]; then below_libs "$1"/*-gpu/lib/Release/*; else echo "$1"/*-gpu/lib/Release/*; fi; }
+# The package has nothing for Linux on ARM, so what is below Skia is compiled here, once, and kept like Skia.
+below_libs() {
+  local want out from
+  want=$( (cat "$here/below/build.sh" "$here"/skia/third_party/*; grep -E '^(skia|png|jpeg|webp|wuffs|freetype|harfbuzz|icu|zlib)' "$here/lock.txt"; "$cxx" --version) | sha256 | cut -c1-16)
+  out=$cache/below-$want
+  if [ ! -d "$out" ]; then
+    echo "compile what is below Skia" >&2
+    from=$(mktemp -d)
+    ln -s "$(headers png-source '/*.c' '/*.h' /arm/ /scripts/ /LICENSE)" "$from/png"
+    ln -s "$(headers jpeg-source /src/ /LICENSE.md)" "$from/jpeg"
+    ln -s "$(headers webp-source /src/ /sharpyuv/ /COPYING)" "$from/webp"
+    ln -s "$(headers freetype-source /include/ /src/ /LICENSE.TXT /docs/FTL.TXT)" "$from/freetype"
+    ln -s "$(headers harfbuzz-source /src/ /COPYING)" "$from/harfbuzz"
+    ln -s "$(headers icu-source /icu4c/source/common/ /icu4c/source/i18n/ /LICENSE)" "$from/icu"
+    ln -s "$(headers skia-settings /third_party/ /LICENSE)" "$from/skia"
+    ln -s "$(headers wuffs /release/c/wuffs-v0.3.c /LICENSE)" "$from/wuffs"
+    ln -s "$(headers zlib '/*.c' '/*.h' /LICENSE)" "$from/zlib"
+    rm -rf "$out.part"
+    "$here/below/build.sh" "$out.part" "$1" "$from" >&2 || { rm -rf "$from"; exit 1; }
+    rm -rf "$from"
+    mv "$out.part" "$out"
+  fi
+  echo "$out"
+}
 # Compiles Skia as Chromium does and prints the path of the archive. It takes a minute or more, so the
 # result is kept in the cache under a name that has everything it is made from.
 skia_archive() {
   local src=$1 want out dir png jpeg webp wuffs inc jobs
-  want=$( (cat "$here"/skia/*.* "$here"/skia/third_party/*; grep -E '^(skia|png|jpeg|webp|wuffs|freetype|harfbuzz)' "$here/lock.txt"
+  want=$( (cat "$here"/skia/*.* "$here"/skia/third_party/* "$here"/below/*; grep -E '^(skia|png|jpeg|webp|wuffs|freetype|harfbuzz)' "$here/lock.txt"
     declare -f skia_archive skia_file; "$cxx" --version) | sha256 | cut -c1-16)
   out=$cache/libskia-$want.a
   if [ -f "$out" ]; then echo "$out"; return; fi
@@ -182,7 +208,7 @@ skia_archive() {
   echo "compile Skia" >&2
   dir=$(mktemp -d)
   jobs=$(getconf _NPROCESSORS_ONLN)
-  export cxx here cache dir inc os
+  export cxx here cache dir inc os machine
   export -f skia_file
   # The archive's own copy of Skia is another version, so only the libraries below Skia are taken from it.
   if ! (cd "$src" && grep -E "^(any|$os)\|" "$here/skia/sources.txt" | cut -d'|' -f2 | xargs -P "$jobs" -n 1 bash -c 'skia_file "$1"' _) \
@@ -202,8 +228,8 @@ skia_archive() {
 skia_file() {
   local more=()
   case $1 in
-    *TransformHsw.cc | src/opts/*_ml3.cpp) if [ "$os" = linux ]; then more=(-march=x86-64-v3); fi ;;
-    *TransformSkx.cc | src/opts/*_ml4.cpp) if [ "$os" = linux ]; then more=(-march=x86-64-v4 -mprefer-vector-width=512); fi ;;
+    *TransformHsw.cc | src/opts/*_ml3.cpp) if [ "$machine" = linux-x86_64 ]; then more=(-march=x86-64-v3); fi ;;
+    *TransformSkx.cc | src/opts/*_ml4.cpp) if [ "$machine" = linux-x86_64 ]; then more=(-march=x86-64-v4 -mprefer-vector-width=512); fi ;;
   esac
   if [ "$os" = macos ]; then more+=(-arch arm64); else more+=(-fPIC); fi
   local from=$1 p
@@ -368,7 +394,7 @@ build_libc() {
   mkdir -p "$to"
   tar xJf "$(file sysroot)" -C "$1"
   find "$1" \( -name 'Scrt1.o' -o -name 'crt[in].o' -o -name libc_nonshared.a -o -name 'libc.so.6' -o -name 'libm.so.6' -o -name 'libmvec.so.1' \
-    -o -name 'libpthread.so.0' -o -name 'libdl.so.2' -o -name 'ld-linux-x86-64.so.2' \) -path '*x86_64-linux-gnu*' -exec cp -Lf {} "$to" \;
+    -o -name 'libpthread.so.0' -o -name 'libdl.so.2' -o -name 'ld-linux-*.so.*' \) -path "*$(uname -m)-linux-gnu*" -exec cp -Lf {} "$to" \;
   clang -O2 -Wall -Wextra -Werror -c "$native/libc/newer.c" -o "$to/newer.o"
 }
 
@@ -379,7 +405,7 @@ fi
 for lib in "$@"; do
   case $lib in v8|skia|text|crypto|tls|libc) ;; *) echo "native/deps: no library named $lib" >&2; exit 2 ;; esac
   stamp=$native/$lib/lib/stamp
-  want=$( (cat "$here/lock.txt" "$here/build.sh" "$here"/temporal/Cargo.* "$here"/icu/* "$here/gl/none.cc" "$here"/curl/* "$here"/fontconfig/* "$here"/skia/*.* "$here"/skia/third_party/* "$native/$lib"/*.[ch]* "$native/skia/nt_sk.h"; "$cxx" --version) | sha256 | cut -d' ' -f1)
+  want=$( (cat "$here/lock.txt" "$here/build.sh" "$here"/temporal/Cargo.* "$here"/below/* "$here"/icu/* "$here/gl/none.cc" "$here"/curl/* "$here"/fontconfig/* "$here"/skia/*.* "$here"/skia/third_party/* "$native/$lib"/*.[ch]* "$native/skia/nt_sk.h"; "$cxx" --version) | sha256 | cut -d' ' -f1)
   if [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$want" ]; then echo "$lib: up to date"; continue; fi
   work=$(mktemp -d)
   trap 'rm -rf "$work"' EXIT
