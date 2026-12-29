@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.3
+
+- A grid with `content-visibility: auto` can be scrolled before its first frame, as in Chromium. A test that scrolls a data grid it has
+  just rendered no longer fails now and then.
+
 ## 0.1.1
 
 - **Linux:** one file that needs no libraries, with Homebrew or [one `curl` line](https://github.com/Boredphilosopher96/nosferatab/blob/main/docs/getting-started.md#without-homebrew)
