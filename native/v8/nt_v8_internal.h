@@ -168,6 +168,7 @@ struct Method {
   bool each;        // the group has a function that makes its members one by one
   bool follows;     // works on the page of its first argument, a node
   bool getter = false;  // a late member that is an accessor once it is here
+  int32_t namesake = -2;  // the interface called like a late member, -1 for none, -2 before anybody asked
 };
 // What a call that waits needs of its method.
 struct Quick { uint32_t op, radii; };
