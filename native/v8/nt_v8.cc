@@ -4909,10 +4909,11 @@ static bool collect_worlds(nt_v8_rt *rt, size_t most) {
   if (heap_size(rt) < enough) return false;
   size_t before = rt->unlittered;
   rt->clears = 0;
-  // Twice if the first one let too little go. V8 may have been marking since before the world closed, and then that
-  // collection only ends this and keeps what was alive when it began. And what V8's threads optimize holds its
-  // function, and with that the whole page: the notice drops what waits or is done, but not what a thread is at.
-  for (int i = 0; i < 2 && (!i || rt->live >= enough); i++) {
+  // V8 may have been marking since before the world closed, and then the first collection only ends this and keeps what
+  // was alive when it began. What V8's threads optimize holds its function too, and with that the whole page: the notice
+  // drops what waits or is done, but not what a thread is at. `judge_worlds` leaves that to the next pause.
+  const int most_times = rt->is_marking ? 2 : 1;
+  for (int i = 0; i < most_times && (!i || rt->live >= enough); i++) {
     rt->iso->ContextDisposedNotification(v8::ContextDependants::kSomeDependants);
     collect_once(rt);
   }
