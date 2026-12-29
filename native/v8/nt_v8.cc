@@ -1698,6 +1698,22 @@ void attribute_called(const v8::FunctionCallbackInfo<Value> &info) {
   member_called(info);
   rt->asked_name = {};
 }
+// document.getElementById, once the host has a table of the ids and has seen this one before.
+void id_called(const v8::FunctionCallbackInfo<Value> &info) {
+  v8::Isolate *iso = info.GetIsolate();
+  auto *rt = static_cast<nt_v8_rt *>(iso->GetData(0));
+  const Loan &t = rt->loan;
+  if (!info.Length() || !info[0]->IsString()) return member_called(info);
+  Local<v8::String> id = info[0].As<v8::String>();
+  if (t.id_count && lent_node(t, info.This()) == &t.nodes[kDocument])
+    if (uint32_t atom = atom_of(iso, t.owner->group->names, id, false)) {
+      uint32_t at = atom < t.id_count ? t.ids[atom] : 0;
+      if (at != UINT32_MAX && answer_node(*t.owner, at, info)) return;
+    }
+  rt->asked_name = id;
+  member_called(info);
+  rt->asked_name = {};
+}
 
 // Whether the loan has the nodes of this list.
 inline bool has_list(const Loan &t, Local<v8::Object> self) {
@@ -1940,15 +1956,16 @@ bool tree_answer(const v8::FunctionCallbackInfo<Value> &info, uint32_t op) {
     }
     case NT_V8_ACTIVE_ELEMENT:
       return n == &t.nodes[kDocument] && t.active != Loan::kNotAsked && answer_node(*t.owner, t.active, info);
-    case NT_V8_HEAD: {
+    case NT_V8_DOCUMENT_ELEMENT: case NT_V8_HEAD: case NT_V8_BODY: {
       if (n != &t.nodes[kDocument]) return false;
       uint32_t at = n->first;
       while (at && t.nodes[at].kind != kElementKind) at = t.nodes[at].next;
       const nt_v8_tree_node &top = t.nodes[at];
+      if (op == NT_V8_DOCUMENT_ELEMENT) return answer_node(*t.owner, at, info);
       if (!at || top.name != NT_V8_HTML_NAME || top.ns != kHtmlNs) return false;
       for (at = top.first; at; at = t.nodes[at].next) {
         const nt_v8_tree_node &c = t.nodes[at];
-        if (c.kind == kElementKind && c.name == NT_V8_HEAD_NAME && c.ns == kHtmlNs) return answer_node(*t.owner, at, info);
+        if (c.kind == kElementKind && c.ns == kHtmlNs && (op == NT_V8_HEAD ? c.name == NT_V8_HEAD_NAME : c.name == NT_V8_BODY_NAME || c.name == NT_V8_FRAMESET_NAME)) return answer_node(*t.owner, at, info);
       }
       return false;
     }
@@ -2016,12 +2033,15 @@ v8::FunctionCallback callback_of(const Method &m) {
   if (m.op == NT_V8_COMPUTED_STYLE && m.kind == NT_V8_METHOD) return computed_got;
   if (m.op == NT_V8_CHECK_VISIBILITY && m.kind == NT_V8_METHOD) return visible_asked;
   if (m.op == NT_V8_CONTAINS && m.kind == NT_V8_METHOD) return tree_called<NT_V8_CONTAINS>;
+  if (m.op == NT_V8_GET_BY_ID && m.kind == NT_V8_METHOD) return id_called;
   if (m.op == NT_V8_GET_ROOT_NODE && m.kind == NT_V8_METHOD) return tree_called<NT_V8_GET_ROOT_NODE>;
   if (m.kind == NT_V8_GETTER) switch (m.op) {
     case NT_V8_NODE_VALUE: return value_got;
     case NT_V8_TEXT_CONTENT: return size_got;
     case NT_V8_SHADOW_ROOT: return tree_called<NT_V8_SHADOW_ROOT>;
+    case NT_V8_DOCUMENT_ELEMENT: return tree_called<NT_V8_DOCUMENT_ELEMENT>;
     case NT_V8_HEAD: return tree_called<NT_V8_HEAD>;
+    case NT_V8_BODY: return tree_called<NT_V8_BODY>;
     case NT_V8_ASSIGNED_SLOT: return tree_called<NT_V8_ASSIGNED_SLOT>;
     case NT_V8_ACTIVE_ELEMENT: return tree_called<NT_V8_ACTIVE_ELEMENT>;
     case NT_V8_DEFAULT_VIEW: return tree_called<NT_V8_DEFAULT_VIEW>;
@@ -3807,7 +3827,7 @@ const intptr_t *references() {
     add(replace_called), add(frame_set), add(frame_query), add(frame_delete), add(frame_list), add(frame_define);
     add(window_name_set), add(window_name_delete), add(window_name_define), add(window_name_describe);
     add(window_number_get), add(window_number_set), add(window_number_delete), add(window_number_define), add(window_number_describe);
-    add(style_got), add(classes_got), add(style_called), add(style_asked), add(priority_asked), add(style_length_got), add(computed_got), add(class_asked), add(value_got), add(tree_called<NT_V8_GET_ROOT_NODE>), add(tree_called<NT_V8_CONTAINS>), add(tree_called<NT_V8_SHADOW_ROOT>), add(tree_called<NT_V8_HEAD>), add(tree_called<NT_V8_ASSIGNED_SLOT>), add(tree_called<NT_V8_ACTIVE_ELEMENT>), add(visible_asked), add(tree_called<NT_V8_DEFAULT_VIEW>),
+    add(style_got), add(classes_got), add(style_called), add(style_asked), add(priority_asked), add(style_length_got), add(computed_got), add(class_asked), add(id_called), add(value_got), add(tree_called<NT_V8_GET_ROOT_NODE>), add(tree_called<NT_V8_CONTAINS>), add(tree_called<NT_V8_SHADOW_ROOT>), add(tree_called<NT_V8_DOCUMENT_ELEMENT>), add(tree_called<NT_V8_HEAD>), add(tree_called<NT_V8_BODY>), add(tree_called<NT_V8_ASSIGNED_SLOT>), add(tree_called<NT_V8_ACTIVE_ELEMENT>), add(visible_asked), add(tree_called<NT_V8_DEFAULT_VIEW>),
         add(size_got), add(side_got), add(side_set), add(may_reach), add(foreign_list), add(foreign_frames);
     add(foreign_get<Local<v8::Name>>), add(foreign_set<Local<v8::Name>>), add(foreign_query<Local<v8::Name>>), add(foreign_describe<Local<v8::Name>>);
     add(foreign_get<uint32_t>), add(foreign_set<uint32_t>), add(foreign_query<uint32_t>), add(foreign_describe<uint32_t>);
@@ -5978,9 +5998,12 @@ static void lend(nt_v8_rt *rt, Loan &t, World *w, const nt_v8_tree_node *nodes, 
   t.seat = w->seat != kNoSeat ? w->seat : UINT32_MAX;
 }
 void nt_v8_lend_tree(nt_v8_rt *rt, const nt_v8_tree_node *nodes, size_t count, const nt_v8_element *elements, size_t,
-                     const nt_v8_attr *attrs, size_t, const uint8_t *values, size_t, uint32_t rules) {
-  if (rt->short_world) lend(rt, rt->loan, rt->short_world, nodes, count, elements, attrs, values, rules);
-  else if (rt->frame) lend(rt, rt->frame->loan, rt->frame->world, nodes, count, elements, attrs, values, rules);
+                     const nt_v8_attr *attrs, size_t, const uint8_t *values, size_t, const uint32_t *ids, size_t id_count, uint32_t rules) {
+  if (!rt->short_world && !rt->frame) return;
+  Loan &t = rt->short_world ? rt->loan : rt->frame->loan;
+  lend(rt, t, rt->short_world ? rt->short_world : rt->frame->world, nodes, count, elements, attrs, values, rules);
+  t.ids = ids;
+  t.id_count = id_count;
 }
 static void lend_list(nt_v8_rt *rt, const uint32_t *ids, size_t count, uint32_t step) {
   Frame *f = rt->frame;

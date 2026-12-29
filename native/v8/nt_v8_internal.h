@@ -180,6 +180,8 @@ struct Loan {
   const nt_v8_attr *attrs = nullptr;
   const uint8_t *values = nullptr;
   uint32_t rules = 0;  // see nt_v8_lend_tree
+  const uint32_t *ids = nullptr;
+  size_t id_count = 0;
   // The nodes of one list: every `step`th of these numbers is an id.
   const uint32_t *list = nullptr;
   uint32_t step = 0, list_at = 0;  // Wrapper::at of the list
@@ -606,8 +608,17 @@ struct Room {
   void set(uintptr_t limit) { rt->iso->SetStackLimit(rt->stack_limit = limit); }
 };
 
+// V8 takes a lock each time it enters an isolate, and most of these are inside of a call from a script, where it is
+// entered already.
+struct Entered {
+  v8::Isolate *iso;
+  explicit Entered(v8::Isolate *i) : iso(v8::Isolate::TryGetCurrent() == i ? nullptr : i) { if (iso) iso->Enter(); }
+  ~Entered() { if (iso) iso->Exit(); }
+  Entered(const Entered &) = delete;
+};
+
 struct Enter {
-  v8::Isolate::Scope isolate;
+  Entered isolate;
   v8::HandleScope handles;
   nt_v8_rt *rt;
   Room room;
