@@ -14,3 +14,6 @@ mkdir -p "$out/fonts"
 cp -R site/web/. "$out"
 cp docs/assets/{logo,nosferatab}.svg "$out"
 cp docs/assets/fonts/{anton.woff2,anton-OFL.txt} examples/app/src/fonts/* "$out/fonts"
+# Browsers keep each file for ten minutes. With the build in every address, nobody gets an old script beside a new page.
+v=$(cd "$out" && cat *.html *.js host/*.js *.css *.wasm | cksum | cut -d' ' -f1)
+perl -pi -e "s/(['\"](?:\.\.?\/)*(?:host\/)?[a-z]+\.(?:js|css|wasm))(['\"])/\$1?v=$v\$2/g" "$out"/*.html "$out"/*.js "$out"/host/*.js

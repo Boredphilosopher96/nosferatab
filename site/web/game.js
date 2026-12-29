@@ -31,16 +31,16 @@ const kept = {
 let loaded
 function load() {
   return loaded ??= Promise.all([
-    WebAssembly.instantiateStreaming(fetch(new URL('game.wasm', import.meta.url)), {}).then((r) => r.instance.exports),
+    fetch(new URL('game.wasm', import.meta.url)).then((r) => { if (!r.ok) throw new Error(`game.wasm: ${r.status}`); return r.arrayBuffer() }).then((b) => WebAssembly.instantiate(b, {})).then((r) => r.instance.exports),
     new Promise((done, fail) => {
       const l = make('link')
       l.rel = 'stylesheet'
       l.href = new URL('game.css', import.meta.url)
       l.onload = done
-      l.onerror = fail
+      l.onerror = () => fail(new Error('game.css is missing'))
       document.head.append(l)
     }),
-  ]).then(([w]) => w)
+  ]).then(([w]) => w, (e) => { loaded = null; throw e })
 }
 
 function speaker(w) {
@@ -108,6 +108,7 @@ export async function play({ quiet, seed = (Math.random() * 2 ** 31) | 0, clock 
   const back = document.activeElement
   const box = make('dialog', 'arena')
   box.setAttribute('aria-label', 'the game')
+  box.tabIndex = -1
   const canvas = make('canvas')
   canvas.width = W
   canvas.height = H
@@ -130,20 +131,28 @@ export async function play({ quiet, seed = (Math.random() * 2 ** 31) | 0, clock 
   box.classList.toggle('touch', touch)
   let wants = false, sight = [W / 2, 60], pressed = 0, moving = [0, 0], aiming = null, cell = 3, cam = [0, 0], busy = false, tools = 0, room = 0, raf = 0, before = 0, taught = 0, mouse = false, over_ = false, shown = 0, still = 0, hp = 3, beat = 0
   const to = (e) => { const r = canvas.getBoundingClientRect(); return [(e.clientX - r.left) / cell, (e.clientY - r.top) / cell] }
-  const MOVES = { KeyW: [0, -1], ArrowUp: [0, -1], KeyS: [0, 1], ArrowDown: [0, 1], KeyA: [-1, 0], ArrowLeft: [-1, 0], KeyD: [1, 0], ArrowRight: [1, 0] }
-  box.addEventListener('keydown', (e) => {
+  const MOVES = { ArrowUp: [0, -1], ArrowDown: [0, 1], ArrowLeft: [-1, 0], ArrowRight: [1, 0] }
+  // The window hears them, because the focus is nowhere once a card's button is gone.
+  function key(e) {
+    if (e.metaKey || e.ctrlKey || e.altKey) { keys.clear(); return }
     if (busy) {
+      if (e.repeat) { e.preventDefault(); return }
       const b = card.querySelectorAll('button')[+e.key - 1]
       if (b && b.dataset.key) b.click()
       return
     }
-    if (e.code in MOVES) { keys.add(e.code); e.preventDefault() }
+    if (e.code in MOVES) { keys.add(e.code); up.delete(e.code); e.preventDefault() }
     else if (e.repeat) { if (e.code === 'Space') e.preventDefault() }
-    else if (e.code === 'Space' || e.code === 'ShiftLeft') { pressed |= 1; e.preventDefault() }
-    else if (e.code === 'KeyJ' || e.code === 'KeyE' || e.code === 'Enter') { pressed |= 2; e.preventDefault() }
-    else if (e.code === 'KeyP') pause()
-  })
-  box.addEventListener('keyup', (e) => keys.delete(e.code))
+    // Thrown by key, the head goes for whoever is nearest, and the mouse isn't needed at all.
+    else if (e.code === 'Space') { mouse = false; pressed |= 2; e.preventDefault() }
+    else if (e.key.toLowerCase() === 'x' || e.key === 'Shift') pressed |= 1
+    else if (e.key.toLowerCase() === 'p') pause()
+  }
+  // A tap shorter than a frame still counts for one.
+  const up = new Set(), unkey = (e) => up.add(e.code), nokeys = () => keys.clear()
+  addEventListener('keydown', key)
+  addEventListener('keyup', unkey)
+  addEventListener('blur', nokeys)
   box.addEventListener('cancel', (e) => { e.preventDefault(); busy ? end() : pause() })
   box.addEventListener('wheel', (e) => { if (!busy) e.preventDefault() }, { passive: false })
   box.addEventListener('contextmenu', (e) => e.preventDefault())
@@ -157,7 +166,7 @@ export async function play({ quiet, seed = (Math.random() * 2 ** 31) | 0, clock 
     if (left) { stick.style.cssText = `left:${e.clientX}px;top:${e.clientY}px`; stick.classList.add('on') }
   })
   box.addEventListener('pointermove', (e) => {
-    if (e.pointerType === 'mouse') { mouse = true; sight = to(e); return }
+    if (e.pointerType === 'mouse') { if (e.movementX || e.movementY) { mouse = true; sight = to(e) } return }
     const f = fingers.get(e.pointerId)
     if (!f) return
     const dx = e.clientX - f.x, dy = e.clientY - f.y, l = Math.hypot(dx, dy)
@@ -203,7 +212,7 @@ export async function play({ quiet, seed = (Math.random() * 2 ** 31) | 0, clock 
   }
   const LESSONS = touch
     ? ['left thumb: walk', 'right thumb: aim, let go to throw your head', 'tap to call it back. it bites on the way, too.', 'throw again the moment it lands: it burns.', '']
-    : ['w a s d to walk', 'click to throw your head', 'click again to call it back. it bites on the way, too.', 'throw again the moment it lands: it burns.', 'space to dash through anything', '']
+    : ['arrow keys to walk', 'space or click to throw your head', 'again to call it back. it bites on the way, too.', 'throw again the moment it lands: it burns.', 'x to dash through anything', '']
   // Each lesson stays until somebody has done it.
   const done = new Set()
   function teach(n) {
@@ -250,8 +259,12 @@ export async function play({ quiet, seed = (Math.random() * 2 ** 31) | 0, clock 
     e.addEventListener('animationend', () => e.remove())
     over.append(e)
   }
+  // A click meant for the fight chooses nothing from a card that has just come up.
+  let asked = 0
+  card.addEventListener('click', (e) => { if (performance.now() - asked < 300) { e.stopPropagation(); e.preventDefault() } }, true)
   function ask(look, ...parts) {
     busy = true
+    asked = look === 'pick' || look === 'end' ? performance.now() : 0
     keys.clear()
     moving = [0, 0]
     card.className = `card on ${look}`
@@ -260,7 +273,7 @@ export async function play({ quiet, seed = (Math.random() * 2 ** 31) | 0, clock 
     if (b && !touch) b.focus()
     box.classList.add('asking')
   }
-  const go = () => { busy = false; pressed = 0; before = 0; card.className = 'card'; card.replaceChildren(); box.classList.remove('asking') }
+  const go = () => { busy = false; pressed = 0; before = 0; card.className = 'card'; card.replaceChildren(); box.classList.remove('asking'); box.focus({ preventScroll: true }) }
   const button = (text, act, look = '') => { const b = make('button', look, text); b.type = 'button'; b.onclick = act; return b }
 
   function enter(n) {
@@ -336,6 +349,9 @@ export async function play({ quiet, seed = (Math.random() * 2 ** 31) | 0, clock 
     over_ = true
     cancelAnimationFrame(raf)
     removeEventListener('resize', fit)
+    removeEventListener('keydown', key)
+    removeEventListener('keyup', unkey)
+    removeEventListener('blur', nokeys)
     document.removeEventListener('visibilitychange', hidden)
     sound.end()
     box.close()
@@ -375,7 +391,7 @@ export async function play({ quiet, seed = (Math.random() * 2 ** 31) | 0, clock 
     }
     const j = calm ? 0 : s.shake * cell * 2.2
     canvas.style.transform = `translate(${Math.round(cam[0] + (Math.random() - 0.5) * j)}px, ${Math.round(cam[1] + (Math.random() - 0.5) * j)}px)`
-    const at = busy ? [-1, 0] : mouse ? sight : aiming === null ? [-1, 0] : [s.x + Math.cos(aiming) * 110, s.y - 14 + Math.sin(aiming) * 110]
+    const at = busy ? [-1, 0] : mouse ? sight : aiming === null && touch ? [-1, 0] : [s.x + Math.cos(aiming ?? step.aim) * 110, s.y - 14 + Math.sin(aiming ?? step.aim) * 110]
     w.game_paint(handle, at[0], at[1], pix, W * H)
     paper.putImageData(new ImageData(new Uint8ClampedArray(w.memory.buffer, pix, W * H * 4), W, H), 0, 0)
     // The score runs after what it should be.
@@ -395,12 +411,14 @@ export async function play({ quiet, seed = (Math.random() * 2 ** 31) | 0, clock 
     const dt = before ? Math.min(0.05, (now - before) / 1000) : 1 / 60
     before = now
     if (!busy) { const n = Math.max(1, Math.round(dt * 120)); for (let i = 0; i < n; i++) step(dt / n) }
+    for (const k of up) keys.delete(k)
+    up.clear()
     show()
     raf = requestAnimationFrame(frame)
   }
   if (quiet === undefined) {
     const start = (on) => () => { say(on); enter(0) }
-    ask('start', make('h2', '', dare ? `beat ${dare.toLocaleString('en')}` : 'hunt the bugs'), make('p', '', touch ? 'left thumb walks. right thumb aims, and lets go to throw. a tap calls the head back.' : 'w a s d walks. the mouse aims, a click throws, another calls the head back. space dashes.'),
+    ask('start', make('h2', '', dare ? `beat ${dare.toLocaleString('en')}` : 'hunt the bugs'), make('p', '', touch ? 'left thumb walks. right thumb aims, and lets go to throw. a tap calls the head back.' : 'arrow keys walk. space throws your head at the nearest bug and calls it back. x dashes. or aim and click with the mouse.'),
       button('play with sound', start(true)), button('play without', start(false)), button('back to the page', end, 'quiet'))
   } else { say(!quiet); enter(0) }
   const it = { jump: (n, t) => { tools = t; enter(n) }, state, foes, step, show, end, press: (n) => { pressed |= n }, move: (x, y) => { moving = [x, y] }, look: (x, y) => { mouse = true; sight = [x, y] }, box, get busy() { return busy }, pickFirst: () => card.querySelector('button')?.click(), hear }
