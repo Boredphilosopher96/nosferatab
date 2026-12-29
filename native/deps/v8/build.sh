@@ -77,7 +77,14 @@ elif [ "$kind" != plain ]; then
   use_profile='chrome_pgo_phase=2 pgo_data_path="//chrome/build/cc.profdata"'
 fi
 lto=false
-[ "$kind" != lto ] || lto=true
+if [ "$kind" = lto ]; then
+  lto=true
+  # Else the optimizer takes the classes it sees for all there are, and calls V8's own functions where the shim
+  # overrides them, as for the text of a script. Rust's files need the units to stay split.
+  sed -i.bak -e 's/cflags += \[ "-fwhole-program-vtables" \]/cflags += [ "-fsplit-lto-unit" ]/' \
+    -e 's/ldflags += \[ "-fwhole-program-vtables" \]/ldflags += []/' build/config/compiler/BUILD.gn
+  if grep '"-fwhole-program-vtables"' build/config/compiler/BUILD.gn; then exit 1; fi
+fi
 
 # What Chrome has and rusty_v8 leaves out or changes. Control flow integrity stays off, as it needs
 # the whole program.
