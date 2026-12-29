@@ -4407,9 +4407,9 @@ static void judge_worlds(nt_v8_rt *rt, size_t size, size_t enough, size_t clean)
   if (!rt->litter) rt->closed.clear();
   rt->bare = std::min(rt->bare, size);
 }
-// A frugal V8 collects the old generation each time that it has grown by a tenth to a third. With 15 MB that is after
-// every 2 to 5 MB, twice a second for a page of small tests, and saves next to nothing. So only large heaps are frugal.
-static constexpr uint64_t kLargeHeap = 24 << 20;
+// A frugal V8 collects the old generation each time that it has grown by a tenth to a third. With 12 MB that is after
+// every 2 to 4 MB, twice a second for a page of small tests, and saves next to nothing. So only large heaps are frugal.
+static constexpr uint64_t kLargeHeap = 16 << 20;
 static void save_if_large(nt_v8_rt *rt, uint64_t used) { rt->iso->SetMemorySaverMode(rt->saves_memory && used > kLargeHeap); }
 static void marking_begins(v8::Isolate *, v8::GCType, v8::GCCallbackFlags, void *data) { static_cast<nt_v8_rt *>(data)->is_marking = true; }
 static void collection_ends(v8::Isolate *iso, v8::GCType type, v8::GCCallbackFlags, void *data) {
