@@ -4595,13 +4595,16 @@ void nt_v8_rt_free(nt_v8_rt *rt) {
   }
   // V8's threads may still optimize a script, and read Method::fast for that until Dispose has ended them.
   std::deque<Method> methods = std::move(rt->methods);
+  bool is_in = rt->is_in;
   delete rt;
   if (!iso) return;
+  if (is_in) iso->Exit();
   v8__Platform__NotifyIsolateShutdown(g_platform, iso);
   iso->Dispose();
   g_isolates--;
 }
 void nt_v8_set_user(nt_v8_rt *rt, uint64_t user) { rt->user = user; }
+void nt_v8_stay(nt_v8_rt *rt) { rt->stays = true; }
 void nt_v8_give_way(nt_v8_rt *rt, uint64_t ns) { rt->quiet_until = steady_ns() + ns; }
 uint64_t nt_v8_gives_way(nt_v8_rt *rt) {
   uint64_t until = std::min(rt->patient_until, rt->quiet_until);

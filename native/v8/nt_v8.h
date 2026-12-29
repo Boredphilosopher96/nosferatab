@@ -197,6 +197,9 @@ NT_API void nt_v8_limit(nt_v8_rt *, uint32_t ms);
  * run on, however long it takes, 2 stops it, and 3 leaves it to nt_v8_limit. The call comes in the middle of
  * the script and must not touch V8. At first it is 0, which never asks. */
 NT_API void nt_v8_ask(nt_v8_rt *, uint32_t ms);
+/* From now on only the calling thread uses the runtime, until it has freed it. So V8 is entered once, not for each
+ * call. */
+NT_API void nt_v8_stay(nt_v8_rt *);
 /* While a host call waits for something else, such as the network, its time doesn't count. */
 NT_API void nt_v8_hold(nt_v8_rt *, int32_t on);
 /* The group whose host call returned 0 last, once. Otherwise -1. */

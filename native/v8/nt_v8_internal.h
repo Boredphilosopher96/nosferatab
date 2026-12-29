@@ -645,6 +645,8 @@ struct nt_v8_rt {
   bool has_pool = false;  // a collection since the last nt_v8_empty_pool
   // See nt_v8_give_way. Until `patient_until` a collection that nt_v8_start_marking began can wait.
   uint64_t patient_until = 0, quiet_until = 0;
+  // See nt_v8_stay. Whether its thread has entered the isolate for good.
+  bool stays = false, is_in = false;
   Waiting waiting;
 };
 void nt_send_waiting(nt_v8_rt *);
@@ -710,11 +712,18 @@ struct Room {
   void set(uintptr_t limit) { rt->iso->SetStackLimit(rt->stack_limit = limit); }
 };
 
-// V8 takes a lock each time it enters an isolate, and most of these are inside of a call from a script, where it is
-// entered already.
+// V8 takes a lock and allocates each time it enters an isolate, and most of these are inside of a call from a script,
+// where it is entered already. A runtime that stays on one thread is entered only once, as in Chromium.
 struct Entered {
-  v8::Isolate *iso;
-  explicit Entered(v8::Isolate *i) : iso(v8::Isolate::TryGetCurrent() == i ? nullptr : i) { if (iso) iso->Enter(); }
+  v8::Isolate *iso = nullptr;
+  Entered(nt_v8_rt *rt, v8::Isolate *i) {
+    v8::Isolate *now = v8::Isolate::TryGetCurrent();
+    if (now == i) return;
+    i->Enter();
+    // Within another runtime this one has to be left again.
+    if (rt->stays && !now && !rt->is_in) rt->is_in = true;
+    else iso = i;
+  }
   ~Entered() { if (iso) iso->Exit(); }
   Entered(const Entered &) = delete;
 };
@@ -724,7 +733,7 @@ struct Enter {
   v8::HandleScope handles;
   nt_v8_rt *rt;
   Room room;
-  explicit Enter(nt_v8_rt *r) : isolate(nt_awake(r)), handles(r->iso), rt(r), room(r) {
+  explicit Enter(nt_v8_rt *r) : isolate(r, nt_awake(r)), handles(r->iso), rt(r), room(r) {
     rt->loan = {};
     if (rt->watch.depth++) return;
     turn();
