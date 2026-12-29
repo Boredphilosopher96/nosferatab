@@ -167,6 +167,7 @@ struct Method {
   uint32_t note;    // which NT_V8_NOTE it can wait as
   bool each;        // the group has a function that makes its members one by one
   bool follows;     // works on the page of its first argument, a node
+  int32_t namesake = -2;  // the interface called like a late member, -1 for none, -2 before anybody asked
 };
 // What a call that waits needs of its method.
 struct Quick { uint32_t op, radii; };

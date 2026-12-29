@@ -2149,29 +2149,48 @@ void load_late(World *w, uint32_t group) {
   v8::HandleScope hs(iso);
   Local<v8::Context> cx = w->context.Get(iso);
   v8::Context::Scope cs(cx);
-  struct Theirs { Local<v8::Object> holder; Local<v8::String> key; Local<Value> desc; };
-  std::vector<Theirs> theirs;
+  struct Name { Local<v8::Object> holder; Local<v8::String> key; Local<Value> desc; };
+  std::vector<Name> theirs, empty;
+  constexpr auto kNothing = v8::PropertyAttribute(v8::ReadOnly | v8::DontEnum);
   bool each = rt->late[group][0]->each;
-  for (const Method *m : rt->late[group]) {
+  for (Method *m : rt->late[group]) {
     if (each) break;
     Local<v8::Object> holder = holder_of(w, *m);
     Local<v8::String> key = literal(iso, m->name);
     Local<Value> desc;
     if (holder.IsEmpty() || !holder->GetOwnPropertyDescriptor(cx, key).ToLocal(&desc)) continue;
-    if (!is_stand_in(rt, cx, desc, m)) theirs.push_back({holder, key, desc});
-    (void)holder->Delete(cx, key);
+    // V8 builds a whole prototype again for each member that it loses. So a stand-in becomes what a script can define
+    // anything over as if nothing was there: whatever it leaves out has its default.
+    if (is_stand_in(rt, cx, desc, m)) {
+      (void)holder->DefineOwnProperty(cx, key, v8::Undefined(iso), kNothing);
+      empty.push_back({holder, key, desc});
+    } else {
+      theirs.push_back({holder, key, desc});
+      (void)holder->Delete(cx, key);
+    }
     // The script can build on what the host has under the same name.
     define_members(w, holder, m->iface, m->name);
     if (int32_t(m->iface) != rt->window) continue;
-    for (size_t i = 0; i < rt->interfaces.size(); i++)
-      if (rt->interfaces[i].name == m->name) (void)holder->SetLazyDataProperty(cx, key, interface_wanted, v8::Integer::New(iso, int32_t(i)), v8::DontEnum);
+    if (m->namesake == -2) {
+      m->namesake = -1;
+      for (size_t i = 0; i < rt->interfaces.size(); i++) if (rt->interfaces[i].name == m->name) m->namesake = int32_t(i);
+    }
+    if (m->namesake >= 0) (void)holder->SetLazyDataProperty(cx, key, interface_wanted, v8::Integer::New(iso, m->namesake), v8::DontEnum);
   }
   Local<Value> data[] = {v8::Integer::NewFromUnsigned(iso, rt->late[group][0]->op), v8::Number::New(iso, group)};
   Local<v8::Function> f;
   Local<Value> maker;
   if (v8::Function::New(cx, function_called, v8::Array::New(iso, data, 2), 0, v8::ConstructorBehavior::kThrow).ToLocal(&f) && f->Call(cx, v8::Undefined(iso), 0, nullptr).ToLocal(&maker) && maker->IsFunction())
     w->makers[group].Reset(iso, maker.As<v8::Function>());
-  for (const Theirs &t : theirs) put_back(cx, t.holder, t.key, t.desc);
+  // What nobody made isn't there.
+  for (const Name &t : empty) {
+    Local<Value> v;
+    v8::PropertyAttribute how;
+    if (t.holder->GetRealNamedPropertyAttributes(cx, t.key).To(&how) && how == kNothing &&
+        t.holder->GetRealNamedProperty(cx, t.key).ToLocal(&v) && v->IsUndefined())
+      (void)t.holder->Delete(cx, t.key);
+  }
+  for (const Name &t : theirs) put_back(cx, t.holder, t.key, t.desc);
 }
 void late_get(const v8::FunctionCallbackInfo<Value> &info) {
   v8::Isolate *iso = info.GetIsolate();
