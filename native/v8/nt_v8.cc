@@ -4363,6 +4363,11 @@ void nt_v8_init(const uint8_t *flags, size_t flags_len, int32_t workers) {
   });
 }
 
+void nt_v8_init_early(void) {
+  // What V8 needs once in a process takes 1 ms, and the first runtime waits for whatever is left of it.
+  std::thread([] { nt_v8_init(nullptr, 0, 0); }).detach();
+}
+
 static uint64_t steady_ns() {
   return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
 }
