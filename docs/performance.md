@@ -158,7 +158,7 @@ that forks workers before Playwright asks. They load Playwright's libraries, non
 - **Thrown away if in doubt:** another folder, or a changed variable that Node or Playwright reads while loading, such as `TZ`.
 - **Nothing on disk.** Node's own `NODE_COMPILE_CACHE=FOLDER` works beside it and took two tests from 1.9 to 1.8 s.
 
-Linux, 4 cores, 0.1.4, share of the plain run's time: two tests 74%, the 27 tests of `harness/perf/loop` with 4 workers 86%,
+Linux, 4 cores, 0.1.4, share of the plain run's time: two tests 74%, the 27 tests of `harness/perf/loop` with 4 workers 88%,
 the same on one core 100%, 14 of Grafana's tests 100%. It relies on two files inside Playwright (tried with 1.63, 1.64 and
 1.66); without them, Playwright starts as always. It speeds up Chromium's runs too.
 

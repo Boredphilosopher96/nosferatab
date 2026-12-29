@@ -3,7 +3,7 @@
 ## Unreleased
 
 - **Shorter Playwright runs:** `nosferatab quick -- npx playwright test` starts Playwright's workers ahead of need. On Linux with
-  4 workers two tests take 1.9 s instead of 2.5, and a suite of 27 takes 14% less. Long suites gain about half a second.
+  4 workers two tests take 1.9 s instead of 2.5, and a suite of 27 takes 12% less. Long suites gain about half a second.
 
 ## 0.1.4
 
