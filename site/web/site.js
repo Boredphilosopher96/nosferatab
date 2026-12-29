@@ -106,6 +106,25 @@ $('.watch').addEventListener('click', (e) => {
   film.play().catch(() => {})
 })
 
+// The game loads when somebody wants to play it, and the page's own pictures stand still meanwhile.
+if (window.HTMLDialogElement && window.WebAssembly) {
+  $('.hunt').hidden = false
+  for (const b of document.querySelectorAll('.play')) {
+    b.hidden = false
+    b.addEventListener('click', async () => {
+      const words = b.textContent
+      b.disabled = true
+      b.textContent = 'one moment'
+      try {
+        const { play } = await import('./game.js')
+        await play()
+      } catch (e) { console.error(e) }
+      b.textContent = words
+      b.disabled = false
+    })
+  }
+}
+
 async function start() {
   const [module] = await Promise.all([
     WebAssembly.compileStreaming(fetch('site.wasm')),

@@ -16,8 +16,8 @@ export async function pictures(module, still) {
   const loop = (now) => {
     if (!running.size) { last = 0; return }
     requestAnimationFrame(loop)
-    // Nobody sees them behind the film.
-    if ($('.cinema')) { last = now; return }
+    // Nobody sees them behind the film or the game.
+    if ($('.cinema, .arena')) { last = now; return }
     // Film runs at 24 pictures a second, but scrolling has to feel direct.
     const moves = scrollY !== scrolled || flight.moves
     if (now - last < (moves || (deep && flight.at < FILM_LONG) || maze?.seen || ending?.seen ? 4 : FILM - 4)) return
