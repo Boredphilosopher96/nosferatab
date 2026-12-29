@@ -445,6 +445,7 @@ struct SharedText {
   std::shared_ptr<const Shared> all;
   std::string_view bytes;
   size_t code;   // the first so many bytes are what V8 compiles, and after them comes at most a source map
+  size_t map_end;  // where the address of that ends
   size_t units;  // of UTF-16 in the code
   bool is_ascii, is_latin;
 };
