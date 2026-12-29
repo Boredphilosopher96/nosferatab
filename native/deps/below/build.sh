@@ -48,11 +48,11 @@ echo '#define JVERSION "8d"
 #define JCOPYRIGHT2 ""
 #define JCOPYRIGHT_SHORT ""' > "$settings/jversion.h"
 # Chromium's zlib has a prefix on every function, and callers count on it.
-for name in adler32 adler32_combine adler32_z compress compress2 compressBound crc32 crc32_combine crc32_combine_gen crc32_combine_op \
-  crc32_z deflate deflateBound deflateBound_z deflateCopy deflateEnd deflateGetDictionary deflateInit2_ deflateInit_ deflateParams deflatePending deflatePrime \
-  deflateReset deflateResetKeep deflateSetDictionary deflateSetHeader deflateTune deflateUsed get_crc_table inflate inflateBack inflateBackEnd inflateBackInit_ \
+for name in adler32 adler32_combine adler32_combine64 adler32_z compress compress2 compressBound crc32 crc32_combine crc32_combine64 \
+  crc32_combine_gen crc32_combine_gen64 crc32_combine_op crc32_z deflate deflateBound deflateBound_z deflateCopy deflateEnd deflateGetDictionary deflateInit2_ deflateInit_ deflateParams deflatePending deflatePrime \
+  deflateReset deflateResetKeep deflateSetDictionary deflateSetHeader deflateTune deflateUsed deflate_copyright compress_z compress2_z compressBound_z uncompress_z uncompress2_z get_crc_table inflate inflateBack inflateBackEnd inflateBackInit_ \
   inflateCodesUsed inflateCopy inflateEnd inflateGetDictionary inflateGetHeader inflateInit2_ inflateInit_ inflateMark inflatePrime inflateReset \
-  inflateReset2 inflateResetKeep inflateSetDictionary inflateSync inflateSyncPoint inflateUndermine inflateValidate inflate_fast inflate_table inflate_fixed uncompress uncompress2 \
+  inflateReset2 inflateResetKeep inflateSetDictionary inflateSync inflateSyncPoint inflateUndermine inflateValidate inflate_fast inflate_table inflate_fixed inflate_copyright uncompress uncompress2 \
   zError zcalloc zcfree zlibCompileFlags zlibVersion z_errmsg _tr_align _tr_flush_bits _tr_flush_block _tr_init _tr_stored_block _tr_tally _dist_code _length_code; do
   echo "#define $name Cr_z_$name"
 done > "$settings/prefix.h"
