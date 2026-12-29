@@ -6,6 +6,8 @@
 - `submit` events of a form in a shadow tree stay in it.
 - A number field at 0.3 steps down by 0.1 to 0, not to -5.55e-17. Sliders round tiny steps the same way as Chromium.
 - `vi.spyOn` and the like work on methods such as `getAnimations` before their first use.
+- Scripts read `document.body` and call `getElementById` up to ten times as fast. Names that `document` doesn't have, which
+  Grafana reads by the thousand, no longer slow down with the size of the page.
 
 ## 0.1.3
 
