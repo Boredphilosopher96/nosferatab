@@ -241,6 +241,8 @@ void main() {
     float b = min(2.05 - .95 * smoothstep(.15, 1.7, r) + .42 * ring / (.7 + r), 2.);
     ink = deep < 1.6 && sin(x * .05 - u_time * 1.7) > .1 || ring > .985 - .02 / (.2 + r) && r < 1.5 && r > .2 ? 3. : floor(b) + step(bayer(cell), fract(b));
   }
+  // Down to u_pour.w black and white are turned around.
+  if (y < u_pour.w && (ink < .5 || ink > 2.5)) ink = 3. - ink;
   o_ink = vec4(ink < .5 ? vec3(10.) : ink < 1.5 ? vec3(122., 16., 32.) : ink < 2.5 ? vec3(220., 31., 58.) : vec3(244., 242., 238.), 255.) / 255.;
 }`
 // How a cube map names its sides: across, down and out
@@ -322,7 +324,7 @@ export function painter(canvas) {
       return { vao, n: m.list.length, free() { gl.deleteVertexArray(vao); gl.deleteBuffer(at); gl.deleteBuffer(list) } }
     },
     // things: { mesh, model, kind, tone: [albedo, floor, cap, lining], brick, dim, wind }
-    paint(things, { wide, high, cell, eye, lamp, far, time, fog = [1, 2], reach, edge: under = 1e6, level: blood = 1e5, bleach = 0, front = -1e5, split = 0 }) {
+    paint(things, { wide, high, cell, eye, lamp, far, time, fog = [1, 2], reach, edge: under = 1e6, level: blood = 1e5, bleach = 0, front = -1e5, split = 0, turned = -1 }) {
       size(Math.ceil(wide / cell), Math.ceil(high / cell))
       lamps()
       const near = reach * 0.02
@@ -375,7 +377,7 @@ export function painter(canvas) {
       gl.uniform2f(post.at.u_cells, w, h)
       gl.uniform4f(post.at.u_fog, ...fog, 0, 0)
       gl.uniform4f(post.at.u_flood, under, cell * 6, blood, 0)
-      gl.uniform4f(post.at.u_pour, bleach, front, split, 0)
+      gl.uniform4f(post.at.u_pour, bleach, front, split, turned)
       gl.uniform1i(post.at.u_steps, STEPS[level])
       gl.uniform1i(post.at.u_shade, 0)
       gl.activeTexture(gl.TEXTURE1)

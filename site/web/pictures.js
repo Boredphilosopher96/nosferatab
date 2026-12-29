@@ -475,7 +475,7 @@ export async function pictures(module, still) {
       if (!steps || part(SHOW) < 1 || part(POUR)) return 0
       const far = [0, 1].map((k) => { const at = stands(k); return (k ? come(1) === 1 : since >= 0) ? 1e9 : Math.hypot(x - at[0] - carry[k][0], (y - at[1] - carry[k][1] + steps[6] * 0.5) * 0.8) }), k = far[0] < far[1] ? 0 : 1
       return far[k] < Math.max(steps[6] * 0.75, 18) ? k + 1 : 0
-    }, { tap: (k) => { hit(k - 1); knocked = k } })
+    }, { tap: (k, x, y) => { hit(k - 1); knocked = k } })
     let knocked = 0
     watch(box, {
       resize() {
@@ -717,7 +717,7 @@ export async function pictures(module, still) {
     watch(box, {
       resize() {
         fit(s, box)
-        at = tiles.map((e) => { const [x0, y0, x1, y1] = place(e, host); return [x0, y0, x1, y1, place($('h2', e), host)[1]] })
+        at = tiles.map((e) => { const [x0, y0, x1, y1] = place(e, host); return [x0, y0, x1, y1, place($('q', e), host)[1]] })
         // What the wall has moved up at its end is not left empty.
         show.style.marginBottom = `${flight.on ? Math.min(0, innerHeight - host.offsetHeight) : 0}px`
       },
@@ -835,7 +835,7 @@ export async function pictures(module, still) {
   }
 
   // The features as rooms of the castle, side by side and one under another, with one pinned window to look through. The words of each stand
-  // under it and move with it. DWELL and TRAVEL are in screens; .rooms .show in site.css is as long as they add up to, and one more.
+  // on it and move with it. DWELL and TRAVEL are in screens; .rooms .show in site.css is as long as they add up to, and one more.
   const DWELL = 0.7, TRAVEL = 0.5
   function dungeon(box) {
     const host = box.parentElement, show = host.parentElement, words = [...host.querySelectorAll('li')], canvas = Object.assign(document.createElement('canvas'), { className: 'depth' })
@@ -845,6 +845,7 @@ export async function pictures(module, still) {
     box.append(canvas)
     const says = words.map((e) => { const o = Object.assign(document.createElement('div'), { className: 'says' }); o.ariaHidden = 'true'; e.prepend(o); return o })
     let w, h, floor, goal = null, rest = 0, u = 0, pressed = null, said = ''
+    let freeze = 0, turned = 0
     maze = { seen: false, slower: it.slower }
     const where = (e) => { const o = host.getBoundingClientRect(); return [e.clientX - o.left, e.clientY - o.top] }
     const picture = {
@@ -854,6 +855,7 @@ export async function pictures(module, still) {
         canvas.style.width = `${Math.ceil(w / c) * c}px`
         canvas.style.height = `${Math.ceil(h / c) * c}px`
         floor = h - Math.max(...words.map((e) => e.offsetHeight))
+        words.forEach((e) => e.style.setProperty('--long', `${floor}px`))
         it.build(w, h, floor, small())
       },
       frame(dt) {
@@ -862,16 +864,22 @@ export async function pictures(module, still) {
         const k = Math.max(0, Math.min(n, Math.floor(gone / (DWELL + TRAVEL)))), to = Math.max(0, Math.min(n, k + Math.max(0, (gone - k * (DWELL + TRAVEL) - DWELL) / TRAVEL)))
         u += (to - u) * (dt ? 1 - Math.exp(-dt * 14) : 1)
         if (Math.abs(to - u) < 0.0008) u = to
+        // A blow that sits stops time for a moment, and the last one turns black and white around.
+        for (const what of it.news()) {
+          freeze = Math.max(freeze, { hit: 0.045, break: 0.09, win: 0.1 }[what] ?? 0)
+          if (what === 'win') { turned = 0.07; words[it.active]?.classList.add('beaten') }
+        }
+        freeze -= dt
+        turned -= dt
         // Nobody plays in the first room before it has come up.
-        it.step(dt, gone > -0.35 ? u : -0.4, goal)
+        it.step(freeze > 0 ? dt * 0.04 : dt, gone > -0.35 ? u : -0.4, goal)
         const front = gone < 0.4 ? h / cell() * mix(0.3, -0.3, smooth(-0.2, 0.4, gone)) : undefined
         words.forEach((e, i) => { const [x, y] = it.at(i, u); e.style.transform = `translate(${x.toFixed(1)}px,${y.toFixed(1)}px)` })
-        const lines = it.lines(), text = lines.join('\n')
-        if (text !== said && it.active >= 0) {
-          said = text
-          says[it.active].replaceChildren(...lines.map((l) => Object.assign(document.createElement('span'), { textContent: l })))
-        }
-        it.show(u, { cell: cell(), front, split: front === undefined ? 0 : split() })
+        const line = it.line()
+        if (it.active >= 0 && line !== said) { said = line; says[it.active].replaceChildren(...(line ? [Object.assign(document.createElement('span'), { textContent: line })] : [])) }
+        words.forEach((e, i) => { if (i !== it.active || !it.won) e.classList.remove('beaten') })
+        const shake = it.show(u, { cell: cell(), front, split: front === undefined ? 0 : split(), turned: turned > 0 })
+        canvas.style.transform = shake > 0.03 ? `translate(${(Math.sin(last * 0.09) * shake * 7).toFixed(1)}px,${(Math.cos(last * 0.07) * shake * 9).toFixed(1)}px)` : ''
       },
     }
     watch(box, picture)

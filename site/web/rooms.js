@@ -1,5 +1,6 @@
-// The features: rooms of the castle, one for each. The head does the work: it follows the pointer, a click makes it dart there, and it can
-// be thrown. Whoever only watches sees it work by itself.
+// The features: six rooms of the castle, each with a bug that everyone knows and the feature that beats it. The head does the work: it
+// follows the pointer, and a click makes it slam. Whoever only scrolls sees it work by itself.
+import { GLYPHS } from './glyphs.js'
 import { Mesh, around, limb, mix, place3, qmul, smooth, spun, times } from './depth.js'
 import { bodies, near, toward, tools } from './castle.js'
 
@@ -18,11 +19,17 @@ export function rooms(canvas) {
   if (!kit) return null
   const { p, cube, ball, cone, sharp, box } = kit
   const disc = p.mesh(new Mesh().turned([[-.5, .001], [-.5, 1], [.5, 1], [.5, .001]], 28)), ring = p.mesh(new Mesh().sheet(Array.from({ length: 25 }, (_, i) => Array.from({ length: 9 }, (_, j) => { const a = i / 24 * PI * 2, b = j / 8 * PI * 2; return [cos(a) * (1 + .22 * cos(b)), sin(a) * (1 + .22 * cos(b)), .22 * sin(b)] })), false))
-  const bell = p.mesh(new Mesh().turned([[0, .001], [.02, .12], [.1, .2], [.3, .3], [.62, .38], [.85, .52], [.95, .66], [1, .66], [.96, .56], [.5, .30]], 22))
   // The size of a room, its floor, and the size of the head
   const world = { w: 1, h: 1, f: 1, small: false, size: 1 }
-  const head = { at: [0, 0, 0], v: [0, 0, 0], w: [0, 0, 0], q: [0, 0, 0, 1] }, body = { x: 0, v: 0, hands: [[0, 0, 0], [0, 0, 0]] }
-  let does = FOLLOWS, since = 0, shell = [], active = -1, entered = 0, idle = 9, time = 0, aim = [0, 0], bumped = 0, fright = 0, taken = false, spent = false, eye = [0, 0, 1]
+  const head = { at: [0, 0, 0], v: [0, 0, 0], w: [0, 0, 0], q: [0, 0, 0, 1] }, body = { x: 0, v: 0 }
+  let does = FOLLOWS, since = 0, shell = [], active = -1, idle = 9, time = 0, aim = [0, 0], bumped = 0, fright = 0, ready = false, spent = false, eye = [0, 0, 1], late = 0, after = 0, shake = 0, own = false, level = 0
+  // What has happened since pictures.js last asked
+  let news = []
+  const glass_ = (x, y, z) => { const k = 1 - z / eye[2]; return [eye[0] + (x - eye[0]) / k, eye[1] + (y - eye[1]) / k] }
+  const tell = (what) => { news.push(what); shake = max(shake, { hit: .5, break: 1, win: 1, clang: .8, miss: .15 }[what] ?? .3) }
+  // Drops and splinters
+  let sparks = []
+  const spray = (x, y, z, many, look, much = 1) => { for (let i = 0; i < many && sparks.length < 90; i++) { const a = random() * PI * 2, v = world.f * (.4 + random()) * much; sparks.push({ at: [x, y, z], v: [cos(a) * v, sin(a) * v - world.f * .5 * much, world.f * (.2 + random() * .9) * much], s: world.f * (.006 + .014 * random()), a: random() * 6, look }) } }
   const slab = (x, y, z, w, h, d, more) => box(x - w / 2, y - h / 2, z - d / 2, x + w / 2, y + h / 2, z + d / 2, more)
   const block = (l, more) => ({ mesh: cube, model: times(spun(l.q, ...l.at), scaled(l.half[0] * 2, l.half[1] * 2, l.half[2] * 2)), ...more })
   // Blocks that can come loose, in a room of their own
@@ -54,341 +61,422 @@ export function rooms(canvas) {
       rise() { for (const l of env.pieces) if (l.loose === 1) { l.loose = 2; l.age = 0; l.from = undefined } },
     }
   }
+  // Words in stone letters, centred at the origin of m
+  const letters = new Map(), glyph = (c) => { if (!letters.has(c)) letters.set(c, p.mesh(new Mesh().slab(GLYPHS[c], .001, -1, .20))); return letters.get(c) }
+  const long = (text) => [...text].reduce((a, c) => a + (GLYPHS[c]?.[0] ?? 220), 0) * .001
+  const word = (things, m, text, em, look) => { let x = -long(text) * em / 2; for (const c of text) { if (GLYPHS[c]) things.push({ mesh: glyph(c), model: times(m, place3(x, em * .36, 0, em)), dim: false, ...look }); x += (GLYPHS[c]?.[0] ?? 220) * .001 * em } }
   // Does the head strike this? Once for each blow; it bounces off.
   const strikes = (x, y, w, h, z) => {
-    const r = world.size * .4, dx = max(0, abs(head.at[0] - x) - w / 2), dy = max(0, abs(head.at[1] - y) - h / 2)
-    if (bumped > 0 || (does === DARTS && since < .13) || (does === HELD && since < .3) || hypot(dx, dy) > r || abs(head.at[2] - z) > world.size * .9 || hypot(...head.v) < world.f * .8 || does === FOLLOWS || spent) return false
-    bumped = .3
+    const r = world.size * .42, dx = max(0, abs(head.at[0] - x) - w / 2), dy = max(0, abs(head.at[1] - y) - h / 2)
+    if (bumped > 0 || (does === DARTS && since < .1) || (does === HELD && since < .3) || hypot(dx, dy) > r || abs(head.at[2] - z) > world.size * .9 || hypot(...head.v) < world.f * .8 || does === FOLLOWS || spent) return false
+    bumped = .24
     fright = min(1, fright + .3)
-    if (does !== HELD) { does = FLIES; since = .55; spent = true; head.v = [head.v[0] * -.25, -world.f * .7, world.f * .5]; head.w = [3, 2, -sign(head.v[0]) * 5] }
+    if (does !== HELD) { does = FLIES; since = .72; spent = true; head.v = [head.v[0] * -.25, -world.f * .7, world.f * .5]; head.w = [3, 2, -sign(head.v[0]) * 5] }
     return true
   }
+  const deep_ = (x, y, z) => { const k = 1 - z / eye[2]; return [eye[0] + (x - eye[0]) * k, eye[1] + (y - eye[1]) * k, z] }
   const nearby = (x, y, far = 1) => hypot(head.at[0] - x, head.at[1] - y) < world.size * far
 
-  // 1. A button that doesn't work. Something clear lies over it: struck, it shows, and struck again it breaks.
+  // 1. "the save button does nothing." Something clear lies over it: struck, it shows; struck again, it breaks. Then the button works.
   const cause = () => {
-    const glass = heap(), press = new Spring(0, 300, 14), knock = new Spring(0, 220, 8)
-    let g, state, t, z, works = 0
+    const press = new Spring(0, 300, 14), knock = new Spring(0, 220, 8)
+    let g, sheets = [], state, t, z, won, sway, side = 0
+    const front = () => sheets.find((s) => s.state < 2)
     return {
-      art: 'cause', script: [[.9, .5, .62, 1], [2.3, .5, .60, 1], [3.7, .5, .62, 1], [5.0, .72, .3]], loop: 8.5,
+      art: 'cause',
       build() {
-        const { w, f, small } = world, pw = small ? w * .84 : min(w * .5, f * 1.0), ph = small ? f * .5 : f * .66, y = f * (small ? .58 : .55)
+        const { w, f, small } = world, pw = small ? w * .84 : min(w * .5, f * 1.0), ph = small ? f * .5 : f * .66, y = f * (small ? .60 : .56)
         z = -f * .30
-        g = { x: w / 2, y, w: pw, h: ph, bx: w / 2, by: y + ph * .24, bw: pw * .46, bh: ph * .2 }
-        glass.env.pieces.length = 0
-        const [nx, ny] = small ? [4, 4] : [6, 4], [sx, sy] = [pw * 1.06 / nx, ph * 1.1 / ny]
-        for (let i = 0; i < nx; i++) for (let j = 0; j < ny; j++) glass.add(g.x + (i + .5 - nx / 2) * sx, g.y + (j + .5 - ny / 2) * sy, z + f * .13, sx * .985, sy * .985, f * .018, { row: j })
-        this.enter()
+        g = { x: w / 2, y, w: pw, h: ph, by: y + ph * .22, bw: pw * .5, bh: ph * .24 }
+        this.enter(0)
       },
-      enter() { state = 0; t = 0; works = 0; for (const l of glass.env.pieces) Object.assign(l, { loose: 0, at: [...l.home], q: [0, 0, 0, 1], v: [0, 0, 0], w: [0, 0, 0] }) },
+      enter(level) {
+        state = 0; t = 0; won = false; side = 0; press.at = press.v = 0
+        sway = min(level, 3) * .06
+        const [nx, ny] = world.small ? [4, 4] : [6, 4], [sx, sy] = [g.w * 1.06 / nx, g.h * 1.1 / ny], f = world.f
+        sheets = Array.from({ length: 1 + min(2, level) }, (_, n) => {
+          const s = { state: 0, z: z + f * (.13 - n * .035), at: 0, ...heap() }
+          for (let i = 0; i < nx; i++) for (let j = 0; j < ny; j++) s.add(g.x + (i + .5 - nx / 2) * sx, g.y + (j + .5 - ny / 2) * sy, s.z, sx * .985, sy * .985, f * .018, { row: j })
+          return s
+        })
+      },
       step(dt) {
         t += dt
         press.step(0, dt); knock.step(0, dt)
-        works += ((state === 3 ? 1 : 0) - works) * near(dt, 8)
-        if (state < 2 && t > .25 && strikes(g.x, g.y, g.w, g.h, z + world.f * .13)) {
+        side = won ? side * exp(-dt * 4) : sin(t * 1.5) * sway * world.w
+        const s = front()
+        if (s && t > .1 && strikes(g.x + side, g.y, g.w, g.h, s.z)) {
           knock.v = 9
-          if (state === 1) glass.burst(head.at[0], head.at[1], world.f * 1.5)
-          state++; t = 0
-        } else if (state >= 2 && t > .3 && strikes(g.bx, g.by, g.bw, g.bh, z)) { press.v = 14; state = 3; t = 0 }
-        if (state >= 2) glass.step(dt, false)
-        // The next visitor finds it broken again.
-        if (state === 3 && t > 3.4) glass.rise()
-        if (state === 3 && t > 4.3) this.enter()
+          s.state++
+          if (s.state === 2) {
+            for (const l of s.env.pieces) l.at[0] += side
+            s.burst(head.at[0], head.at[1], world.f * 1.9)
+            for (const l of s.env.pieces) l.v[2] += world.f * random() * 1.6
+            spray(head.at[0], head.at[1], s.z, 26, lit(3), 1.6)
+            tell('break')
+          } else { spray(head.at[0], head.at[1], s.z, 8, lit(3), .7); tell('hit') }
+          t = max(t, .2)
+        } else if (!s && !won && strikes(g.x + side, g.by, g.bw, g.bh, z)) { press.v = 16; won = true; t = 0; spray(g.x + side, g.by, z + world.f * .1, 34, lit(2), 1.5) }
+        for (const q of sheets) if (q.state === 2) q.step(dt, false)
       },
-      lines: () => (state === 0 ? [] : ['covered: #save is under div.modal', ...(state > 1 ? ['component Modal (src/Modal.tsx:14)'] : []), ...(state === 3 ? ['click button "Save"'] : [])]),
+      pilot: () => [g.x + side, g.by, t > .3],
+      get won() { return won },
+      line: () => (won ? 'click button "Save"' : front()?.state === 0 && front() === sheets[0] ? '' : 'covered: #save is under div.modal, component Modal (src/Modal.tsx:14)'),
       draw(things) {
-        const { f } = world, back = z - f * .03, k = knock.at * f * .02, bone = lit(mix(2.4, 3, works))
-        things.push(slab(g.x, g.y, back + k * .4, g.w, g.h, f * .05, bone), slab(g.x, g.y - g.h * .43, z + k * .4, g.w * .94, g.h * .06, f * .02, lit(0)))
-        for (let i = 0; i < 3; i++) things.push(slab(g.x - g.w * .33, g.y - g.h * (.29 - i * .09), z, g.w * (.26 - i * .04), g.h * .035, f * .012, lit(0)), slab(g.x + g.w * .16, g.y - g.h * (.29 - i * .09), z, g.w * (.58 - (i * 7 % 3) * .08), g.h * .035, f * .012, lit(i === 1 ? 2 : 0)))
-        const dip = press.at * f * .02
-        things.push(slab(g.bx, g.by + g.h * .02, z, g.bw * 1.06, g.bh * 1.2, f * .02, lit(0)), slab(g.bx, g.by, z + f * .035 - dip, g.bw, g.bh, f * .07, lit(2)), slab(g.bx, g.by, z + f * .072 - dip, g.bw * .4, g.bh * .16, f * .006, lit(3)))
-        if (state === 0) { const e = f * .008; for (const s of [-1, 1]) things.push(slab(g.x + s * g.w * .53, g.y, z + f * .13, e, g.h * 1.1, e, { ...lit(1.2), dim: false }), slab(g.x, g.y + s * g.h * .55, z + f * .13, g.w * 1.06, e, e, { ...lit(1.2), dim: false })) }
-        else for (const l of glass.env.pieces) things.push(block({ ...l, at: state === 1 ? [l.at[0], l.at[1], l.at[2] + knock.at * f * .02 * cos(l.at[0] * .02 + l.at[1] * .03)] : l.at }, { tone: [1, .35, 2.4] }))
+        const { f } = world, k = knock.at * f * .02, dip = press.at * f * .025, x = g.x + side, bright = won ? 3 : 2.4
+        things.push(slab(x, g.y, z - f * .03 + k * .4, g.w, g.h, f * .05, lit(bright)), slab(x, g.y - g.h * .43, z + k * .4, g.w * .94, g.h * .06, f * .02, lit(0)))
+        for (let i = 0; i < 3; i++) things.push(slab(x, g.y - g.h * (.28 - i * .10), z, g.w * (.84 - (i * 7 % 3) * .13), g.h * .045, f * .012, lit(i === 1 ? 2 : 0)))
+        things.push(slab(x, g.by + g.h * .02, z, g.bw * 1.06, g.bh * 1.16, f * .02, lit(0)), slab(x, g.by, z + f * .035 - dip, g.bw, g.bh, f * .07, lit(won && t < .16 ? 3 : 2)))
+        word(things, place3(x, g.by, z + f * .066 - dip), won ? 'saved!' : 'save', g.bh * .74, lit(3))
+        for (const s of sheets) {
+          if (s.state === 0) { const e = f * .008; for (const c of [-1, 1]) things.push(slab(x + c * g.w * .53, g.y, s.z, e, g.h * 1.1, e, { ...lit(1.2), dim: false }), slab(x, g.y + c * g.h * .55, s.z, g.w * 1.06, e, e, { ...lit(1.2), dim: false })) }
+          else for (const l of s.env.pieces) if (s.state === 1 || l.at[2] < f * .9) things.push(block({ ...l, at: s.state === 1 ? [l.at[0] + side, l.at[1], l.at[2] + knock.at * f * .02 * cos(l.at[0] * .02 + l.at[1] * .03)] : l.at }, { tone: [1, .35, 2.4] }))
+        }
       },
     }
   }
 
-  // 2. The page is as wide as the head says. A click turns its lights out.
+  // 2. "looks fine on my screen." The page snaps from phone to desktop, light to dark, and in each view something comes loose. Hit it, and it's back.
   const views = () => {
-    const parts = [], wide = new Spring(1, 120, 13), shake = new Spring(0, 400, 9)
-    let night = 0, dark = false, g, z, bad = 0, seen = false, low = false
-    // [kind, share of the full width, height]
-    const FLOW = [['bar', 1, .07], ['card', .31, .16], ['card', .31, .16], ['card', .31, .16], ['line', .92, .03], ['line', .97, .03], ['faint', .7, .03], ['table', .62, .13], ['button', .26, .08]]
+    const parts = [], wide = new Spring(1, 150, 13), jump = new Spring(0, 260, 9)
+    let night = 0, g, z, view = 0, t = 0, won = false, rest = 0, list = []
+    const FLOW = [['bar', 1, .07], ['card', .31, .16], ['card', .31, .16], ['card', .31, .16], ['line', .92, .03], ['line', .97, .03], ['faint', .7, .045], ['table', .62, .13], ['button', .30, .09]]
+    // phone?, dark?, what breaks there, what the browser says of it
+    const VIEWS = [
+      [1, 0, [7], 'table.orders reaches x=512 of 390. [390 px]'],
+      [0, 1, [6], 'p.note 1.2, needs 4.5. [dark]'],
+      [1, 1, [8, 2], 'button.buy reaches x=431 of 390. [390 px]'],
+      [0, 0, [3, 1], 'low contrast: h3 2.1, needs 4.5. [light]'],
+    ]
+    const turn = (n) => { view = n; t = 0; rest = 0; for (const q of parts) q.bad = false; for (const i of list[n][2]) { parts[i].bad = true; parts[i].side = i % 2 ? 1 : -1 } }
     return {
-      art: 'views', script: [[.4, .82, .5], [1.9, .56, .5], [3.4, .57, .52], [3.9, .84, .44], [5.2, .8, .5, 1], [6.8, .57, .5], [8.2, .7, .5, 1]], loop: 9.2,
+      art: 'views',
       build() {
         const { w, f, small } = world
         z = -f * .30
-        g = { x: w / 2, y: f * (small ? .56 : .53), most: small ? w * .86 : min(w * .72, f * 1.35), least: small ? w * .36 : f * .40, h: f * (small ? .60 : .72) }
+        g = { x: w / 2, y: f * (small ? .60 : .56), most: small ? w * .80 : min(w * .66, f * 1.25), least: small ? w * .44 : f * .46, h: f * (small ? .56 : .68) }
         parts.length = 0
-        for (const [kind, share, high] of FLOW) parts.push({ kind, share, high, x: new Spring(g.x, 190, 11), y: new Spring(g.y, 190, 11), w: new Spring(10, 190, 13), h: new Spring(10, 190, 13) })
+        for (const [kind, share, high] of FLOW) parts.push({ kind, share, high, bad: false, x: new Spring(g.x, 190, 11), y: new Spring(g.y, 190, 11), w: new Spring(10, 190, 13), h: new Spring(10, 190, 13), out: new Spring(0, 120, 8), pop: new Spring(0, 200, 8) })
         wide.at = g.most
+        this.enter(0)
       },
-      enter() { dark = false; seen = low = false },
+      enter(level) {
+        won = false; night = 0
+        list = VIEWS.map(([a, b, c, d]) => [a, b, level ? [...new Set([...c, (level + a + b * 2) % 3 + 1, 8])].slice(0, 2 + (level > 1)) : c, d])
+        turn(0)
+      },
       step(dt) {
-        const to = max(g.least, min(g.most, abs(head.at[0] - g.x) * 2 - world.size * .2))
-        if (does === DARTS && bumped <= 0 && since > .1) { bumped = 1; dark = !dark; shake.v = 3 }
-        const w = wide.step(to, dt), pad = g.most * .025, left = g.x - w / 2 + pad, room = w - pad * 2
-        night += ((dark ? 1 : 0) - night) * near(dt, 10)
-        shake.step(0, dt)
+        t += dt
+        const [phone, dark] = list[view]
+        const w = wide.step(won ? g.most * (.75 + .25 * sin(t * 5)) : phone ? g.least : g.most, dt), pad = g.most * .025, left = g.x - w / 2 + pad, room = w - pad * 2
+        night += ((won ? sin(t * 5) > 0 : dark) - night) * near(dt, 12)
+        jump.step(0, dt)
         let x = 0, y = g.y - g.h / 2 + pad, row = 0
-        bad = 0
-        for (const q of parts) {
-          const full = g.most - pad * 2, cols = room > full * .62 ? 3 : 1, need = q.kind === 'card' ? (cols === 3 ? (room - pad * 2) / 3 : room) : q.kind === 'table' || q.kind === 'button' ? full * q.share : room * q.share, high = q.high * g.h * (q.kind === 'card' && cols === 1 ? .62 : 1)
+        for (const [i, q] of parts.entries()) {
+          const full = g.most - pad * 2, cols = room > full * .62 ? 3 : 1, need = q.kind === 'card' ? (cols === 3 ? (room - pad * 2) / 3 : room) : q.kind === 'button' ? full * q.share : room * (q.kind === 'table' ? .97 : q.share), high = q.high * g.h * (q.kind === 'card' && cols === 1 ? .62 : 1)
           if (x && x + need > room + 1) { x = 0; y += row + pad; row = 0 }
-          q.x.step(left + x + need / 2, dt); q.y.step(y + high / 2, dt); q.w.step(need, dt); q.h.step(high, dt)
-          q.over = q.kind === 'table' && need > room + 2
-          if (q.over) bad = 1
+          q.x.step(left + x + need / 2, dt); q.y.step(y + high / 2 - (won ? abs(sin(t * 7 + i)) * g.h * .03 : 0), dt); q.w.step(need, dt); q.h.step(high, dt)
+          q.out.step(q.bad && t > .12 ? 1 : 0, dt); q.pop.step(0, dt)
           row = max(row, high)
           if (q.kind === 'card') x += need + pad; else { x = 0; y += row + pad; row = 0 }
+          const s = this.spot(q)
+          if (q.bad && t > .3 && !won && strikes(s[0], s[1], max(q.w.at, world.size * .7), max(q.h.at * 1.5, world.size * .4), z + world.f * .05)) { q.bad = false; q.pop.v = 14; jump.v = 6; tell('hit'); spray(head.at[0], head.at[1], z + world.f * .1, 16, lit(2)) }
         }
-        if (bad) seen = true
-        if (night > .5) low = true
+        if (!won && !parts.some((q) => q.bad) && (rest += dt) > .28) { if (view === list.length - 1) { won = true; t = 0; spray(g.x, g.y, z + world.f * .1, 30, lit(3), 1.6) } else turn(view + 1) }
       },
-      lines: () => [...(seen ? ['table.orders reaches x=512 of 390'] : []), ...(low ? ['p.note 1.2, needs 4.5: src/note.css:3'] : [])],
+      // Where a loose part hangs
+      spot: (q) => [q.x.at + q.side * q.out.at * (q.kind === 'table' || q.kind === 'button' ? wide.at * .34 : q.kind === 'faint' ? 0 : wide.at * .13), q.y.at + q.out.at * (q.kind === 'card' ? q.h.at * .55 : 0)],
+      pilot() { const q = parts.find((o) => o.bad); return q && t > .3 ? [...this.spot(q), t > .4] : [g.x, g.y, false] },
+      get won() { return won },
+      line: () => (won ? 'no problems at 390 and 1280 px, light and dark' : list[view]?.[3] ?? ''),
       draw(things) {
-        const { f } = world, w = wide.at, ground = mix(3, 0, night), ink = night > .5 ? 3 : 0, post = f * .03, hi = g.h * 1.06
-        things.push(slab(g.x, g.y, z - f * .03, w, g.h * 1.03, f * .03, night > .5 ? { tone: [.35, 0, .9] } : lit(ground)))
-        for (const s of [-1, 1]) things.push(slab(g.x + s * (w / 2 + post / 2), g.y, z, post, hi, f * .1, { tone: [1.2, .3, 2.6] }), slab(g.x + s * (w / 2 + post / 2), g.y, z + f * .055, post * 1.7, f * .14, f * .03, lit(2)))
-        for (const s of [-1, 1]) things.push(slab(g.x, g.y + s * hi / 2, z, w + post * 2, post * .7, f * .07, { tone: [1.1, .2, 2.4] }))
-        for (const q of parts) {
-          const wob = q.over ? sin(time * 38) * f * .004 : 0, y = min(q.y.at, g.y + g.h * .47)
-          if (q.y.at > g.y + g.h * .56) continue
-          const look = q.over ? lit(2) : q.kind === 'button' ? lit(2) : q.kind === 'faint' ? (night > .5 ? lit(sin(time * 9) > 0 ? 2 : .4) : lit(0)) : lit(ink)
-          things.push(slab(q.x.at + wob, y, z + f * (q.over ? .05 : .012), max(2, q.w.at), max(2, q.h.at), f * .03, look))
-          if (q.kind === 'card') things.push(slab(q.x.at, y - q.h.at * .16, z + f * .032, q.w.at * .8, q.h.at * .36, f * .012, lit(2)), slab(q.x.at - q.w.at * .12, y + q.h.at * .28, z + f * .032, q.w.at * .55, q.h.at * .1, f * .012, night > .5 ? lit(0) : lit(3)))
-          if (q.kind === 'table') for (const i of [-1, 0, 1]) things.push(slab(q.x.at + wob, y + i * q.h.at * .28, z + f * (q.over ? .07 : .032), q.w.at * .92, q.h.at * .09, f * .01, lit(q.over ? 3 : night > .5 ? 0 : 3)))
+        const { f } = world, w = wide.at, black = night > .5, ink = black ? 3 : 0, post = f * .03, hi = g.h * 1.06
+        things.push(slab(g.x, g.y, z - f * .03, w, g.h * 1.03, f * .03, black ? { tone: [.35, 0, .9] } : lit(mix(3, 0, night))))
+        for (const s of [-1, 1]) things.push(slab(g.x + s * (w / 2 + post / 2), g.y, z, post, hi, f * .1, { tone: [1.2, .3, 2.6] }), slab(g.x, g.y + s * hi / 2, z, w + post * 2, post * .7, f * .07, { tone: [1.1, .2, 2.4] }))
+        for (const [i, q] of parts.entries()) {
+          const [x, y] = q.side ? this.spot(q) : [q.x.at, q.y.at], o = q.out.at, wob = q.bad ? sin(time * 34 + i) * .05 : 0
+          if (y > g.y + g.h * .56 && !q.bad) continue
+          const look = q.bad ? (q.kind === 'faint' && sin(time * 22) > .2 ? lit(1) : lit(2)) : q.kind === 'button' || (q.kind === 'table' && 0) ? lit(2) : lit(ink)
+          const m = times(spun(around(0, 0, 1, o * (q.side ?? 0) * (q.kind === 'faint' ? 0 : .16) + wob * o), x, y, z + f * (.012 + .07 * max(0, o))), scaled(max(2, q.w.at) * (1 + q.pop.at * .04 + o * .06), max(2, q.h.at) * (1 + q.pop.at * .1 + o * .3), f * .03))
+          things.push({ mesh: cube, model: m, ...look })
+          const on = (a, b, c, d, l) => things.push({ mesh: cube, model: times(m, times(place3(a, b, .6), scaled(c, d, .4))), ...l })
+          if (q.kind === 'card') { on(0, -.16, .8, .36, q.bad ? lit(3) : lit(2)); on(-.12, .28, .55, .1, q.bad || black ? lit(0) : lit(3)) }
+          if (q.kind === 'table') for (const r of [-1, 0, 1]) on(0, r * .28, .92, .1, q.bad ? lit(3) : lit(black ? 0 : 3))
+          if (q.kind === 'button') on(0, 0, .5, .2, lit(3))
         }
       },
     }
   }
 
-  // 3. Calls fly to the server and back as bats. One comes back broken. The head eats it, and spits it out as often as you like, without a server.
+  // 3. "saving fails, sometimes." Calls fly to the server and back as bats, and one comes back wrong. The head eats it, the server falls, and
+  // the head spits the same failure at the page until the page can take it.
   const calls = () => {
     const rack = heap(), jolt = new Spring(0, 260, 7), gulp = new Spring(0, 300, 9)
-    let bats = [], state = 0, t = 0, next = 0, count = 0, g, z, spat = null, crack = 0
-    const fresh = () => { bats = []; state = 0; t = 0; next = .2; count = 0; spat = null; crack = 0; for (const l of rack.env.pieces) Object.assign(l, { loose: 0, at: [...l.home], q: [0, 0, 0, 1], v: [0, 0, 0], w: [0, 0, 0] }) }
+    let bats = [], state = 0, t = 0, next = 0, count = 0, g, z, spat = [], crack = 0, won = false, hits = 0, needs = 3, move = 0, y = 0
     return {
-      art: 'calls', script: [[.3, .5, .72], [1.4, .52, .3], [3.6, .5, .45], [5.4, .42, .5, 2], [6.7, .45, .5, 2], [8, .45, .45, 2]], loop: 10.5,
+      art: 'calls',
       build() {
         const { w, f, small } = world
         z = -f * .30
-        g = { ax: w * (small ? .19 : .17), sx: w * (small ? .84 : .84), y: f * (small ? .60 : .52), w: small ? w * .26 : min(w * .22, f * .42), h: f * (small ? .3 : .44) }
+        g = { ax: w * (small ? .24 : .20), sx: w * (small ? .82 : .83), y: f * (small ? .60 : .54), w: small ? w * .36 : min(w * .26, f * .48), h: f * (small ? .3 : .46) }
         rack.env.pieces.length = 0
-        const n = 6, sh = f * .095, sw = small ? w * .22 : f * .30
+        const n = 6, sh = f * .095, sw = small ? w * .24 : f * .32
         for (let i = 0; i < n; i++) rack.add(g.sx, f - sh * (n - i - .5), z - f * .02, sw, sh * .92, f * .24, { row: i })
-        fresh()
+        this.enter(0)
       },
-      enter: fresh,
+      enter(level) {
+        bats = []; state = 0; t = 0; next = .1; count = 0; spat = []; crack = 0; won = false; hits = 0; needs = 3 + min(level, 2); move = level ? .10 + .03 * min(level, 3) : .05; y = g.y
+        for (const l of rack.env.pieces) Object.assign(l, { loose: 0, at: [...l.home], q: [0, 0, 0, 1], v: [0, 0, 0], w: [0, 0, 0] })
+      },
       step(dt) {
         t += dt
         jolt.step(0, dt); gulp.step(0, dt)
-        crack = max(0, crack - dt * .9)
-        const from = [g.ax + g.w * .5, g.y], to = [g.sx - world.f * .12, world.f * .62], high = world.f * .34
-        if (state === 0 && (next -= dt) < 0) { next = .72; count++; bats.push({ t: 0, bad: count % 3 === 2, id: count }) }
+        crack = max(0, crack - dt * 1.6)
+        const f = world.f, from = [g.ax + g.w * .5, y], to = [g.sx - f * .12, f * .62], high = f * .34
+        y = g.y + (state === 2 && !won ? sin(t * 2.4) * move * f : 0)
+        if (state === 0 && (next -= dt) < 0) { next = .5; count++; bats.push({ t: 0, bad: count % 3 === 1, id: count }) }
         for (const b of bats) {
-          b.t += dt / 1.25
-          const out = b.t < 1, k = out ? b.t : 2 - b.t, up = sin(k * PI) * high * (out ? 1 : .45)
+          b.t += dt / .85
+          const out = b.t < 1, k = out ? b.t : 2 - b.t, up = sin(k * PI) * high * (out ? 1 : .35)
           b.x = mix(from[0], to[0], k); b.y = mix(from[1], to[1], k) - up; b.home = !out
-          // It has to be let through to the server first.
-          if (state === 0 && b.bad && b.home && nearby(b.x, b.y, .72)) { state = 1; t = 0; gulp.v = 16; bats = bats.filter((o) => o !== b); break }
+          if (state === 0 && b.bad && b.home && nearby(b.x, b.y, .8)) {
+            state = 1; t = 0; gulp.v = 22; bats = bats.filter((o) => o !== b)
+            tell('hit'); spray(b.x, b.y, z + f * .1, 14, lit(3))
+            break
+          }
         }
-        bats = bats.filter((b) => { if (b.t > 1.97 && b.bad) { jolt.v = 5; crack = 1 } return b.t < 1.97 })
-        if (state === 1 && t > 1.3) { state = 2; t = 0; for (const l of rack.env.pieces) { rack.loosen(l); l.v = [(random() - .3) * world.f * .7, -world.f * .3 * random(), random() * world.f * .6]; l.w = [random() * 4 - 2, random() * 4 - 2, random() * 5] } }
-        if (state === 2) {
-          // Every click sends the same failure again.
-          if (does === DARTS && !spat && since < .12) { spat = { t: 0, x: head.at[0], y: head.at[1] }; gulp.v = 14 }
-          if (spat) { spat.t += dt / .42; if (spat.t >= 1 && !spat.hit) { spat.hit = true; jolt.v = 11; crack = 1 } if (spat.t > 2.2) spat = null }
+        bats = bats.filter((b) => { if (b.t > 1.97 && b.bad) { jolt.v = 8; crack = 1; tell('fail') } return b.t < 1.97 })
+        if (state === 1 && t > .45) { state = 2; t = 0; tell('break'); for (const l of rack.env.pieces) { rack.loosen(l); l.v = [(random() - .7) * f * 1.1, -f * (.5 + random()), random() * f * 1.4]; l.w = [random() * 8 - 4, random() * 8 - 4, random() * 9] } }
+        for (const b of spat) {
+          b.t += dt / .26
+          if (b.t >= 1 && !b.hit) {
+            b.hit = true
+            if (abs(b.y1 - y) < g.h * .62 && abs(b.x1 - g.ax) < g.w * .9) { jolt.v = 13; crack = 1; hits++; tell('hit'); spray(b.x1, b.y1, z + f * .08, 16, lit(3)); if (hits >= needs) { won = true; t = 0; spray(g.ax, y, z + f * .1, 30, lit(2), 1.5) } } else tell('miss')
+          }
         }
-        rack.step(dt, state === 2)
-        if (state === 2 && t > 14) fresh()
+        spat = spat.filter((b) => b.t < 1)
+        rack.step(dt, false)
       },
-      // The head stays at its place while it spits.
-      still: () => state === 2,
-      lines: () => (state === 0 ? [] : ['#4 POST /api/orders: 500', 'sent by save src/cart.ts:18, after click "Save"', ...(state === 2 ? ['mock { "keep": 4 }'] : [])]),
+      // While it spits, the head stays on its side, and a click is a shot.
+      dock: (to) => (state === 2 ? [world.w * (world.small ? .74 : .62), mix(world.f * .5, to[1], .35)] : null),
+      shoot(x, y1) { if (state !== 2 || won) return; gulp.v = 14; const px = x ?? g.ax; spat.push({ t: 0, x0: head.at[0] - world.size * .3, y0: head.at[1] + world.size * .1, x1: min(px, g.ax + g.w * .3), y1 }); tell('spit') },
+      pilot() {
+        if (state === 2) return [g.ax, g.y + sin((t + .3) * 2.4) * move * world.f, true]
+        const b = bats.filter((o) => o.bad).sort((a, c) => c.t - a.t)[0]
+        return b && b.t > .55 ? [b.t > 1 ? b.x : mix(g.sx, g.ax, .25), b.t > 1 ? b.y : world.f * .45, false] : [world.w * .55, world.f * .35, false]
+      },
+      get won() { return won },
+      line: () => (won ? 'mock { "keep": 4 }' : state ? '#4 POST /api/orders: 500, after click "Save"' : ''),
       draw(things) {
-        const { f } = world, k = jolt.at * f * .02, turn = around(0, 0, 1, jolt.at * .05), m = (x, y, d, w, h, deep_, look) => ({ mesh: cube, model: times(times(spun(turn, g.ax - k, g.y, z), place3(x, y, d)), scaled(w, h, deep_)), ...look })
-        things.push(m(0, 0, -f * .02, g.w, g.h, f * .05, lit(crack > .75 ? 2 : 3)), m(0, -g.h * .43, f * .008, g.w * .94, g.h * .07, f * .02, lit(0)))
-        for (let i = 0; i < 4; i++) things.push(m(-g.w * .08, -g.h * (.27 - i * .12), f * .008, g.w * (.7 - (i * 5 % 3) * .1), g.h * .05, f * .012, lit(i === 2 ? 2 : 0)))
-        things.push(m(0, g.h * .34, f * .02, g.w * .6, g.h * .16, f * .05, lit(2)))
-        if (crack > .05) for (const [x, y, a, l] of [[0, 0, .6, .7], [-.12, .1, -.9, .5], [.16, -.12, 1.5, .5], [.1, .2, -.3, .4]]) things.push({ mesh: cube, model: times(times(spun(turn, g.ax - k, g.y, z), spun(around(0, 0, 1, a), x * g.w, y * g.h, f * .03)), scaled(g.w * l * min(1, crack * 3), f * .012, f * .02)), ...lit(crack > .75 ? 0 : 2) })
-        const on = state < 2
+        const { f } = world, k = jolt.at * f * .02, bend = around(0, 0, 1, jolt.at * .05), base = spun(bend, g.ax - k, y, z), m = (a, b, d, w, h, deep_, look) => ({ mesh: cube, model: times(times(base, place3(a, b, d)), scaled(w, h, deep_)), ...look }), broke = crack > .55
+        things.push(m(0, 0, -f * .02, g.w, g.h, f * .05, lit(broke ? 2 : 3)), m(0, -g.h * .43, f * .008, g.w * .94, g.h * .07, f * .02, lit(0)))
+        if (broke && !won) word(things, times(base, place3(0, -g.h * .06, f * .03)), '500', g.h * .5, lit(3))
+        else if (won) word(things, times(base, place3(0, -g.h * .06, f * .03)), 'ok!', g.h * .5, lit(2))
+        else for (let i = 0; i < 4; i++) things.push(m(-g.w * .08, -g.h * (.27 - i * .12), f * .008, g.w * (.7 - (i * 5 % 3) * .1), g.h * .05, f * .012, lit(i === 2 ? 2 : 0)))
+        things.push(m(0, g.h * .33, f * .02, g.w * .7, g.h * .2, f * .05, lit(broke ? 0 : 2)))
+        word(things, times(base, place3(0, g.h * .33, f * .05)), 'save', g.h * .16, lit(3))
         for (const l of rack.env.pieces) {
+          if (l.at[2] > f * .9) continue
           things.push(block(l, { tone: [1.1, .15, 2.3] }))
-          for (const i of [0, 1, 2]) things.push({ mesh: cube, model: times(times(spun(l.q, ...l.at), place3(l.half[0] * (-.7 + i * .28), 0, l.half[2])), scaled(l.half[0] * .16, l.half[1] * .5, f * .01)), ...lit(on && sin(time * (5 + i * 3) + l.row * 2 + i) > -.2 ? (i ? 3 : 2) : 0) })
+          for (const i of [0, 1, 2]) things.push({ mesh: cube, model: times(times(spun(l.q, ...l.at), place3(l.half[0] * (-.7 + i * .28), 0, l.half[2])), scaled(l.half[0] * .16, l.half[1] * .5, f * .01)), ...lit(state < 2 && sin(time * (5 + i * 3) + l.row * 2 + i) > -.2 ? (i ? 3 : 2) : 0) })
         }
-        const fly = (b, seed) => kit.bat(things, b.x, b.y, z + f * .1, f * (b.bad ? .12 : .06), sin(time * 21 + seed) * .9, b.bad && (b.home || b.spat) ? lit(3) : { tone: [.3, 0, 1] })
-        for (const b of bats) fly(b, b.id)
-        if (spat && spat.t < 2.2) { const k_ = spat.t < 1 ? spat.t : max(0, 2 - spat.t), x = mix(head.at[0], g.ax + g.w * .3, k_), y = mix(head.at[1], g.y, k_) - sin(min(1, spat.t) * PI) * f * .06; fly({ x, y, bad: true, spat: true }, 0) }
+        const fly = (x, y_, bad, seed, big) => kit.bat(things, x, y_, z + f * .1, f * big, sin(time * 21 + seed) * .9, bad ? lit(sin(time * 30) > 0 ? 2 : 3) : { tone: [.3, .3, 1] })
+        for (const b of bats) fly(b.x, b.y, b.bad && b.home, b.id, b.bad && b.home ? .15 : .06)
+        for (const b of spat) fly(mix(b.x0, b.x1, b.t), mix(b.y0, b.y1, b.t) - sin(b.t * PI) * f * .04, true, b.t, .13)
       },
-      swell: () => 1 + gulp.at * .035,
+      swell: () => 1 + max(-.3, gulp.at * .05) + (state && !won ? .10 : 0),
     }
   }
 
-  // 4. Everything flashes because of one block. Out with it.
+  // 4. "every click lags." The whole room does, until the red blocks are out.
   const slow = () => {
     const tower = heap(), swing = { a: .5, v: 0 }
-    let state = 0, t = 0, beat = 0, red, z, pulse = 0
-    const reset = () => { state = 0; t = 0; beat = 0; for (const l of tower.env.pieces) Object.assign(l, { loose: 0, gone: false, at: [...l.home], q: [0, 0, 0, 1], v: [0, 0, 0], w: [0, 0, 0], from: undefined, age: 0, falls: undefined }) }
+    let state = 0, t = 0, beat = 0, reds = [], z, pulse = 0, won = false, clock = 0
     return {
-      art: 'slow', script: [[.6, .2, .42], [1.7, .62, .66, 1], [4.0, .75, .4]], loop: 8,
+      art: 'slow',
       build() {
-        const { w, f, small } = world, bw = small ? w * .19 : f * .20, bh = small ? f * .105 : f * .125, x = w * (small ? .56 : .60), rows = 6
+        const { w, f, small } = world, bw = small ? w * .20 : f * .21, bh = small ? f * .105 : f * .118, x = w * (small ? .58 : .60), rows = 6
         z = -f * .30
         tower.env.pieces.length = 0
-        for (let j = 0; j < rows; j++) for (let i = 0; i < 3; i++) {
-          const l = tower.add(x + (i - 1 + (j % 2 ? .12 : -.12)) * bw * 1.01, f - (j + .5) * bh * 1.01, z, bw * .97, bh * .97, f * .2, { row: rows - j })
-          if (j === 1 && i === 1) { red = l; l.red = true }
-        }
-        reset()
+        for (let j = 0; j < rows; j++) for (let i = 0; i < 3; i++) tower.add(x + (i - 1 + (j % 2 ? .12 : -.12)) * bw * 1.01, f - (j + .5) * bh * 1.01, z, bw * .97, bh * .97, f * .2, { row: rows - j, n: j * 3 + i })
+        this.enter(0)
       },
-      enter: reset,
+      enter(level) {
+        state = 0; t = 0; beat = 0; won = false; swing.a = .5; swing.v = 0
+        reds = [[4, 12, 8], [4, 15, 2, 10], [6, 14, 4, 11, 0]][min(level, 2)]
+        for (const l of tower.env.pieces) Object.assign(l, { loose: 0, gone: false, at: [...l.home], q: [0, 0, 0, 1], v: [0, 0, 0], w: [0, 0, 0], from: undefined, age: 0, falls: undefined })
+      },
+      red: () => tower.env.pieces.find((l) => l.n === reds[state] && !l.gone),
       step(dt) {
         t += dt
-        beat += dt
-        if (state === 0) { if (beat > .55) { beat = 0; pulse = 1 } }
+        if ((beat += dt) > .4 && !won) { beat = 0; pulse = 1 }
         pulse *= exp(-dt * 6)
-        tower.step(dt, state < 2)
-        if (state === 0 && tower.env.pieces.some((l) => l.loose)) {
-          state = 1; t = 0
-          for (const l of tower.env.pieces) if (!l.loose) l.falls = .05 + (7 - l.row) * .05 + random() * .1
-          tower.loosen(red); red.v = [sign(head.v[0] || 1) * world.f * 1.3, -world.f * .9, world.f * .7]; red.w = [4, 6, 8]
+        const r = this.red()
+        if (r && !r.loose && !won && t > .15 && strikes(r.at[0], r.at[1], r.half[0] * 1.7, r.half[1] * 1.5, z + r.half[2])) {
+          state++; t = 0
+          tower.loosen(r); r.v = [sign(head.v[0] || 1) * world.f * (1 + random()), -world.f * 1.6, world.f * 1.5]; r.w = [4, 6, 8]; r.out = true
+          for (const l of tower.env.pieces) if (!l.loose && l.row < r.row) { l.falls = .03 + (7 - l.row) * .03 + random() * .08 }
+          tell(state === reds.length ? 'break' : 'hit'); spray(...r.at, 20, lit(2), 1.3)
+          if (state === reds.length) won = true
         }
-        // Without it the rest stands up again, and nothing flashes any more.
-        if (state === 1 && t > 2.3) { state = 2; t = 0; tower.rise(); red.gone = true; red.loose = 3 }
-        if (state === 2 && t > 7) reset()
-        // The clock that all this holds up
-        const drag = state === 2 ? 1 : .22
+        tower.step(dt, false)
+        // What fell stands up again without it.
+        if (t > .42) for (const l of tower.env.pieces) if (l.loose === 1 && !l.gone) { if (reds.slice(0, state).includes(l.n)) { if (t > .9) l.gone = true } else { l.loose = 2; l.age = 0; l.from = undefined } }
+        const drag = won ? 1.3 : .3
         swing.v += -swing.a * 30 * drag * drag * dt
         swing.a += swing.v * dt
         const e = swing.a ** 2 + (swing.v / (5.5 * drag)) ** 2, fix = 1 + (.25 - e) * dt
         swing.a *= fix; swing.v *= fix
+        clock += (won ? 14 : .5) * dt
       },
-      lines: () => ['Row src/Table.tsx:9 200 times', ...(state ? ["memo can't skip it, because onPick is new each time"] : [])],
+      pilot() { const r = this.red(); return r && !won ? [r.home[0], r.home[1], t > (state ? .75 : .35) && !r.loose] : [world.w * .4, world.f * .35, false] },
+      get won() { return won },
+      // How many pictures a second this room gets
+      lag: () => (won ? 0 : [7, 11, 16, 22, 30][state]),
+      line: () => (won ? "memo can't skip it, because onPick is new each time" : 'Row src/Table.tsx:9 200 times'),
       draw(things) {
-        const { w, f, small } = world, x = w * (small ? .19 : .22), y = f * .22
-        // The clock
-        if (!small || w > 500) {
-          things.push(slab(x, f * .56, z - f * .2, f * .30, f * .88, f * .16, { tone: [.9, .1, 1.8] }), slab(x, f * .62, z - f * .115, f * .2, f * .6, f * .01, { tone: BLACK }))
-        } else things.push(slab(x, f * .56, z - f * .2, w * .24, f * .88, f * .16, { tone: [.9, .1, 1.8] }), slab(x, f * .62, z - f * .115, w * .16, f * .6, f * .01, { tone: BLACK }))
-        const face = min(f * .11, w * .1), rod = around(0, 0, 1, swing.a), end = [x - sin(swing.a) * f * .36, y + f * .08 + cos(swing.a) * f * .36, z - f * .10], hand = (a, l) => things.push({ mesh: cube, model: times(spun(around(0, 0, 1, a), x, y, z - f * .08), new Float32Array([f * .01, 0, 0, 0, 0, l, 0, 0, 0, 0, f * .01, 0, 0, -l / 2, 0, 1])), ...lit(0) })
+        const { w, f, small } = world, x = w * (small ? .15 : .20), y = f * .30, cw = small ? w * .22 : f * .30, r = this.red()
+        things.push(slab(x, f * .58, z - f * .2, cw, f * .84, f * .16, { tone: [.9, .1, 1.8] }), slab(x, f * .66, z - f * .115, cw * .66, f * .56, f * .01, { tone: BLACK }))
+        const face = min(f * .11, w * .1), rod = around(0, 0, 1, swing.a * (small ? .5 : 1)), end = [x - sin(swing.a * (small ? .5 : 1)) * f * .36, y + f * .08 + cos(swing.a) * f * .36, z - f * .10], hand = (a, l) => things.push({ mesh: cube, model: times(spun(around(0, 0, 1, a), x, y, z - f * .08), new Float32Array([f * .01, 0, 0, 0, 0, l, 0, 0, 0, 0, f * .01, 0, 0, -l / 2, 0, 1])), ...lit(0) })
         things.push({ mesh: disc, model: times(spun(around(1, 0, 0, PI / 2), x, y, z - f * .11), scaled(face, f * .04, face)), ...lit(3) }, { mesh: cone, model: limb([x, y + f * .08, z - f * .10], end, f * .006), ...lit(3) }, { mesh: disc, model: times(times(spun(rod, ...end), spun(around(1, 0, 0, PI / 2), 0, 0, 0)), scaled(f * .05, f * .02, f * .05)), ...lit(2) })
-        clock += (state === 2 ? 5 : .35) * (1 / 60)
         hand(clock, face * .8); hand(clock / 12, face * .5)
         for (const l of tower.env.pieces) {
-          if (l.gone) continue
-          const s = 1 + (l.loose ? 0 : pulse * (l.red ? .10 : .05)), big = { ...l, half: l.half.map((v) => v * s) }
-          things.push(block(big, l.red ? lit(2) : { tone: [1.1, .25 + pulse * (l.loose ? 0 : 1.6), 2.6] }))
-          // What React's own tools draw around whatever has rendered
-          things.push({ mesh: cube, model: times(times(spun(l.q, ...l.at), place3(0, 0, l.half[2])), scaled(l.half[0] * 1.1 * s, l.half[1] * .24, f * .01)), ...lit(l.red ? 3 : pulse > .4 && !l.loose ? 3 : 0) })
+          if (l.gone || l.at[2] > f * .9) continue
+          const red = l === r || (l.loose && reds.slice(0, state).includes(l.n)), s = 1 + (l.loose ? 0 : pulse * (red ? .16 : .05))
+          things.push(block({ ...l, half: l.half.map((v) => v * s) }, red ? lit(2) : { tone: [1.1, .25 + (won ? .5 : pulse * (l.loose ? 0 : 1.2)), 2.6] }))
+          things.push({ mesh: cube, model: times(times(spun(l.q, ...l.at), place3(0, 0, l.half[2])), scaled(l.half[0] * 1.1 * s, l.half[1] * .24, f * .01)), ...lit(red ? 3 : pulse > .4 && !l.loose && !won ? 3 : 0) })
         }
       },
     }
   }
-  let clock = 0
 
-  // 5. Whatever you do here is written down, and a ghost does it again.
+  // 5. "it broke again." Shut what has come open. It opens again, and more with it, but ghosts of the head repeat every move it has made.
   const test = () => {
-    const NAMES = ['bell', 'coffin', 'candle'], sway = new Spring(0, 60, 1.6), lid = new Spring(0, 90, 7)
-    let did = [], state = 0, t = 0, z, g, burns = false, open = false, ghost = null, done = 0, spark = [0, 0, 0]
-    const reset = () => { did = []; state = 0; t = 0; ghost = null; done = 0; burns = open = false }
-    const strike = (i, from) => { spark[i] = 1; if (i === 0) sway.v = sign(from || 1) * 7; if (i === 1) open = !open; if (i === 2) burns = !burns }
+    let g = [], z, wave = 0, t = 0, won = false, waves = [], ghosts = [], breath = 0, laps = 0
+    const ORDERS = [[1, 3, 5, 0, 2, 4], [4, 0, 2, 3, 5, 1], [0, 5, 1, 4, 3, 2]]
+    let order = ORDERS[0]
+    // Everything up to this wave stands open, and the ghosts start over.
+    const open = (n) => {
+      wave = n; t = 0; breath = 0
+      ghosts = waves.slice(0, n).map((moves, i) => ({ moves, i, done: 0, at: [world.w * .5, world.f * .1] }))
+      for (const i of order.slice(0, n * 2 + 2)) if (g[i].shut) { g[i].shut = false; g[i].lid.v = 6 }
+      waves[n] = []
+    }
+    const shut = (i, side) => { const o = g[i]; if (o.shut) return false; o.shut = true; o.lid.v = -22; o.spark = 1; o.kick.v = sign(side || 1) * 4; return true }
     return {
-      taken: reset, art: 'test', script: [[.8, 0, 0, 1, 0], [2.1, 1, 0, 1, 1], [3.4, 2, 0, 1, 2], [4.6, .5, .3]], loop: 12,
-      // The script names things, not places.
-      find: (i) => [g[i].x / world.w, g[i].y / world.f],
+      art: 'test',
       build() {
-        const { w, f, small } = world, s = small ? min(w * .26, f * .2) : f * .26
-        z = -f * .30
-        g = [[.2, .50], [.5, .66], [.8, .60]].map(([x, y]) => ({ x: w * (small ? .17 + (x - .2) * 1.1 : .24 + (x - .2) * .87), y: f * (small ? y * .7 + .27 : y), s }))
-        reset()
+        const { w, f, small } = world, s = small ? min(w * .25, f * .23) : f * .27
+        z = -f * .34
+        g = Array.from({ length: 6 }, (_, i) => ({ x: w / 2 + (i % 3 - 1) * (small ? w * .29 : min(w * .25, f * .48)), y: f * (i < 3 ? .40 : .77), s, lid: new Spring(0, 150, 9), kick: new Spring(0, 220, 7), shut: true, spark: 0 }))
+        this.enter(0)
       },
-      enter: reset,
+      enter(level) { won = false; waves = []; laps = 0; order = ORDERS[level % 3]; for (const o of g) Object.assign(o, { shut: true, spark: 0 }); open(0) },
       step(dt) {
         t += dt
-        sway.step(0, dt); lid.step(open ? 1 : 0, dt)
-        spark = spark.map((v) => v * exp(-dt * 5))
-        if (state === 0) {
-          for (const [i, o] of g.entries()) if (strikes(o.x, o.y, o.s * .8, o.s, z)) { strike(i, head.v[0]); did.push({ i, at: did.length ? t : 0 }); if (did.length === 1) t = 0 }
-          if (did.length > 3 || (did.length && t - did.at(-1).at > 2)) { state = 1; t = -.7; done = 0; burns = open = false; did.forEach((d) => { d.at = min(d.at, d === did[0] ? 0 : 99) }) }
-        } else if (state === 1) {
-          const n = did.findIndex((d) => !d.ok), d = did[n], prev = did[n - 1], start = prev ? prev.at : -.7, o = g[d?.i ?? 0], p0 = prev ? [g[prev.i].x, g[prev.i].y] : [world.w * .5, world.f * .1]
-          if (d) {
-            const k = max(0, min(1, (t - start) / max(.25, d.at - start))), e = k * k
-            ghost = [mix(p0[0], o.x, e), mix(p0[1], o.y, e) - sin(k * PI) * world.f * .14]
-            if (k >= 1) { d.ok = true; strike(d.i, o.x - p0[0]) }
-          } else if (t > did.at(-1).at + .5) { ghost = null; if (t > did.at(-1).at + 3.2) reset() }
+        for (const [i, o] of g.entries()) {
+          o.lid.step(o.shut ? 0 : 1, dt); o.kick.step(0, dt); o.spark *= exp(-dt * 5)
+          if (o.lid.at < 0) { o.lid.at = 0; o.lid.v *= -.3 }
+          if (!won && t > .12 && !o.shut && strikes(o.x, o.y, o.s * .8, o.s * 1.1, z)) { shut(i, head.v[0]); waves[wave].push({ i, at: t }); tell('hit'); spray(o.x, o.y, z + world.f * .1, 14, lit(2)) }
+        }
+        for (const [k, a] of ghosts.entries()) {
+          const d = a.moves[a.done]
+          if (!d) { a.at = [mix(a.at[0], world.w * (.42 + .16 * k), near(dt, 3)), mix(a.at[1], world.f * (.14 + .03 * sin(time * 3 + k)), near(dt, 3))]; continue }
+          const from = a.moves[a.done - 1], start = from ? min(from.at, d.at - .2) : d.at - .5, o = g[d.i], e = max(0, min(1, (t - start) / (d.at - start))), p0 = a.from ?? (a.from = [...a.at])
+          a.at = [mix(p0[0], o.x, e * e), mix(p0[1], o.y, e * e) - sin(e * PI) * world.f * .1]
+          if (e >= 1) { a.done++; a.from = null; if (shut(d.i, o.x - p0[0])) { tell('ghost'); spray(o.x, o.y, z + world.f * .1, 8, lit(3)) } }
+        }
+        if (g.every((o) => o.shut) && (breath += dt) > (won ? .7 : .3)) {
+          if (won) { laps++; for (const m of waves) m.forEach((d, j) => { d.at = .25 + j * .22 + random() * .1 }); const keep = waves.slice(0, 3); open(2); ghosts.push({ moves: keep[2], i: 2, done: 0, at: [head.at[0], head.at[1]] }); waves = keep } else if (wave < 2) { for (const d of waves[wave]) d.at = min(d.at, 1.5 + d.at * .2); open(wave + 1); tell('open') } else { won = true; breath = 0; t = 0 }
         }
       },
-      lines: () => did.map((d) => `${d.ok ? '\u2713 ' : ''}await page.getByRole('button', { name: '${NAMES[d.i]}' }).click()`),
+      pilot() { const own = order.slice(wave * 2, wave * 2 + 2).map((i) => g[i]).find((o) => !o.shut); return own && !won ? [own.x, own.y, t > .3] : [world.w / 2, world.f * .3, false] },
+      get won() { return won },
+      line: () => (won ? "await page.getByRole('button', { name: 'Close' }).click()" : ''),
       draw(things) {
-        const { f } = world, [b, c, l] = g, stone = { tone: [1.1, .15, 2.4] }
-        // A bell on its rope
-        const hang = spun(around(0, 0, 1, sway.at * .5), b.x, b.y - b.s * .55, z)
-        things.push({ mesh: bell, model: times(hang, scaled(b.s * .78, b.s, b.s * .78)), tone: [1.3, .8 + spark[0] * 1.6, 2.8] }, { mesh: ball, model: times(hang, place3(0, b.s * 1.0, 0, b.s * .13)), ...lit(3) }, box(b.x - f * .006, -f * .1, z - f * .006, b.x + f * .006, b.y - b.s * .5, z + f * .006, { tone: [1, .2, 2] }))
-        // A coffin that opens
-        const cw = c.s * .62, ch = c.s * 1.05
-        things.push(slab(c.x, c.y + ch * .1, z - f * .06, cw * 1.16, ch * 1.16, f * .12, stone), slab(c.x, c.y + ch * .1, z + f * .005, cw, ch, f * .006, { tone: BLACK }))
-        for (const s of [-1, 1]) if (lid.at > .3) things.push({ mesh: ball, model: place3(c.x + s * cw * .18, c.y - ch * .12, z + f * .015, c.s * .05), ...lit(3) })
-        const door = times(spun(around(0, 1, 0, -lid.at * 1.9), c.x - cw / 2, c.y + ch * .1, z + f * .02), place3(cw / 2, 0, 0))
-        things.push({ mesh: cube, model: times(door, scaled(cw, ch, f * .03)), ...lit(spark[1] > .3 ? 3 : 2) }, { mesh: cube, model: times(times(door, place3(0, -ch * .08, f * .018)), scaled(cw * .12, ch * .5, f * .008)), ...lit(0) }, { mesh: cube, model: times(times(door, place3(0, -ch * .16, f * .018)), scaled(cw * .5, ch * .08, f * .008)), ...lit(0) })
-        // A candle on a stand
-        things.push(box(l.x - l.s * .10, l.y + l.s * .4, z - l.s * .1, l.x + l.s * .1, f, z + l.s * .1, stone), slab(l.x, l.y + l.s * .4, z, l.s * .6, l.s * .08, l.s * .6, stone), { mesh: disc, model: times(place3(l.x, l.y + l.s * .06, z), scaled(l.s * .15, l.s * .62, l.s * .15)), ...lit(3) })
-        const flame = burns ? 1 + .15 * sin(time * 17) + spark[2] * .6 : 0
-        if (flame) things.push({ mesh: ball, model: times(place3(l.x, l.y - l.s * .42, z), scaled(l.s * .13 * flame, l.s * .24 * flame, l.s * .13 * flame)), ...lit(2) }, { mesh: ball, model: times(place3(l.x, l.y - l.s * .38, z + l.s * .1), scaled(l.s * .06, l.s * .12, l.s * .06)), ...lit(3) })
-        else things.push(slab(l.x, l.y - l.s * .28, z, l.s * .02, l.s * .08, l.s * .02, lit(0)))
-        if (ghost) kit.ghost(things, around(0, 1, 0, sin(time * 5) * .4), [ghost[0], ghost[1], z + f * .12], world.size * .9)
+        const { f } = world
+        for (const [i, o] of g.entries()) {
+          const cw = o.s * .60, ch = o.s * 1.06, base = spun(around(0, 0, 1, o.kick.at * .05), o.x, o.y, z), m = (x, y, d, w, h, deep_, look) => ({ mesh: cube, model: times(times(base, place3(x, y, d)), scaled(w, h, deep_)), ...look }), a = min(1.25, o.lid.at)
+          things.push(m(0, 0, -f * .06, cw * 1.18, ch * 1.13, f * .12, { tone: [1.1, .15, 2.4] }), m(0, 0, f * .005, cw, ch, f * .006, { tone: BLACK }))
+          if (a > .15) {
+            const peek = sin(time * 13 + i * 2) * cw * .04, wide = min(1, a)
+            for (const s of [-1, 1]) things.push({ mesh: ball, model: times(times(base, place3(s * cw * .17 + peek, -ch * .16, f * .03)), scaled(o.s * .07 * wide, o.s * .09 * wide, o.s * .03)), ...lit(3) }, { mesh: ball, model: times(times(base, place3(s * cw * .17 + peek, -ch * .15, f * .045)), scaled(o.s * .025, o.s * .035, o.s * .03)), ...lit(2) })
+            for (let k = -2; k <= 2; k++) things.push({ mesh: sharp, model: times(times(base, place3(k * cw * .13 + peek, ch * .06, f * .02)), scaled(cw * .055, ch * .13 * (1 - abs(k) * .12), cw * .05)), ...lit(3) })
+          }
+          const door = times(times(base, spun(around(0, 1, 0, -a * 1.9), -cw / 2, 0, f * .02)), place3(cw / 2, 0, 0)), on = (x, y, d, w, h, deep_, look) => things.push({ mesh: cube, model: times(times(door, place3(x, y, d)), scaled(w, h, deep_)), ...look })
+          on(0, 0, 0, cw, ch, f * .03, lit(o.spark > .3 ? 3 : o.shut ? 1.2 : 2)); on(0, -ch * .08, f * .018, cw * .12, ch * .5, f * .008, lit(0)); on(0, -ch * .16, f * .018, cw * .5, ch * .08, f * .008, lit(0))
+        }
+        for (const a of ghosts) kit.ghost(things, around(0, 1, 0, sin(time * 5 + a.i) * .4), [a.at[0], a.at[1], z + f * .16], world.size * .86)
       },
     }
   }
 
-  // 6. One key, and every gate goes up. The head carries it with its eyes shut.
+  // 6. "stuck at the login." Take the key, shut the eyes, and fly: every gate opens for it, down to the moon.
   const login = () => {
-    let state = 0, t = 0, g, z, gates, key, spin = 0
-    const reset = () => { state = 0; t = 0; spin = 0; key = [...g.key]; for (const q of gates) { q.up.at = 0; q.up.v = 0 } }
+    let state = 0, t = 0, g, z, gates = [], key = [0, 0, 0], spin = 0, won = false, run = 0, speed = 0, pace = 1, passed = 0
+    const hold = () => -world.f * .16
     return {
-      art: 'login', deep: true, script: [[.7, .2, .5], [1.9, .3, .3], [2.9, .5, .62, 1], [4.4, .74, .42]], loop: 9.5,
+      art: 'login', deep: true,
       build() {
         const { w, f, small } = world
         z = -f * .22
-        g = { key: [w * (small ? .2 : .2), f * .5, z], lock: [w / 2, f * .60], half: small ? w * .46 : min(w * .34, f * .62), top: f * .10 }
-        gates = [-.42, -.95, -1.5].map((d) => ({ z: d * f, up: new Spring(0, 42, 9) }))
-        reset()
+        g = { key: [w * (small ? .24 : .30), f * .5, z], half: small ? w * .46 : min(w * .36, f * .66), top: f * .08 }
+        this.enter(0)
       },
-      enter: reset,
+      enter(level) {
+        state = 0; t = 0; spin = 0; key = [...g.key]; won = false; run = 0; speed = 0; passed = 0; pace = 1 + min(level, 4) * .18
+        const at = [[.25, -.15], [-.45, .15], [.45, .1], [-.1, -.3], [0, .12], [-.5, -.2], [.5, -.25]]
+        gates = at.slice(0, 5 + min(2, level)).map(([a, b], i) => ({ z: -world.f * (1.0 + i * .95), x: world.w / 2 + a * g.half * 1.1, y: world.f * (.55 + b * .8), up: new Spring(0, 90, 11), open: false }))
+      },
       step(dt) {
         t += dt
-        spin += dt * (state === 2 ? 11 : 1.4)
-        const bob = sin(time * 2) * world.f * .012
-        if (state === 0) { key = [g.key[0], g.key[1] + bob, z]; if (nearby(key[0], key[1], .75)) { state = 1; t = 0 } }
-        else if (state === 1) {
-          key = [head.at[0] + world.size * .1, head.at[1] + world.size * .42, head.at[2] + world.size * .25]
-          if (hypot(head.at[0] - g.lock[0], head.at[1] - g.lock[1]) < world.size * .8 && t > .3) { state = 2; t = 0 }
-        } else {
-          const n = min(2, down(t / .42)), k = min(1, t / 1.3)
-          key = [mix(key[0], g.lock[0], near(dt, 12)), mix(key[1], g.lock[1], near(dt, 12)), mix(z, gates[2].z + world.f * .1, k)]
-          gates.forEach((q, i) => q.up.step(i <= n && t > .15 ? 1 : 0, dt))
-          if (t > 6) reset()
+        spin += dt * (won ? 11 : 1.4)
+        const f = world.f
+        if (state === 0) {
+          key = [g.key[0], g.key[1] + sin(time * 2) * f * .012, z]
+          if (nearby(key[0], key[1], .8)) { state = 1; t = 0; tell('hit'); spray(...key, 14, lit(3)) }
+          return
         }
+        if (!won) key = [head.at[0] + world.size * .1, head.at[1] + world.size * .45, head.at[2] + world.size * .25]
+        const next = gates.find((q) => !q.open), stop = next && next.z >= hold() - 1
+        speed += ((stop ? 0 : won ? f * .9 : f * 2.5 * pace) - speed) * near(dt, stop ? 30 : 4)
+        let go = speed * dt
+        if (next) go = min(go, max(0, hold() - next.z))
+        if (!won || run < 9 * f) { run += go; for (const q of gates) q.z += go }
+        // Next to the lock when the gate comes: it flies open. Elsewhere it holds until the key gets there.
+        if (next && next.z > hold() - f * .3) {
+          if (hypot(key[0] - next.x, key[1] - next.y - world.size * .3) < world.size * .85) {
+            next.open = true; passed++; next.up.v = 5
+            tell(passed === gates.length ? 'break' : 'hit'); spray(next.x, next.y, next.z + f * .1, 18, lit(2), 1.2)
+            if (passed === gates.length) { won = true; t = 0 }
+          } else if (stop && !next.rung) { next.rung = true; tell('clang'); head.v[2] = f * 1.2 }
+        }
+        for (const q of gates) q.up.step(q.open ? 1 : 0, dt)
       },
-      shut: () => state === 1,
-      lines: () => (state === 0 ? ['login.txt'] : state === 1 ? ['login.txt: sid (hidden), token (hidden)'] : ['login.txt: sid (hidden), token (hidden)', 'signed in']),
-      fog: () => (state === 2 ? smooth(.2, 1.6, t) : 0),
+      shut: () => state === 1 && !won,
+      pilot() { if (state === 0) return [g.key[0], g.key[1], false]; const q = gates.find((o) => !o.open); return q ? [q.x - world.size * .1, q.y - world.size * .15, false] : [world.w * .5, world.f * .42, false] },
+      get won() { return won },
+      line: () => (won ? 'signed in' : state ? 'login.txt: sid (hidden), token (hidden)' : 'login.txt'),
+      fog: () => (won ? smooth(0, .7, t) * smooth(6, 3, t) : 0),
+      // The walls and the floor run past.
+      runs: () => run % (world.f * .42),
       draw(things) {
-        const { w, f, small } = world, x = w / 2, L = -f * 2.05
-        // The night outside
-        things.push({ mesh: disc, model: times(spun(around(1, 0, 0, PI / 2), x, f * .42, L + 4), scaled(f * .62, 4, f * .62)), ...lit(3), dim: false })
+        const { w, f, small } = world, x = w / 2, L = -f * 2.05, grow = 1 + smooth(0, 9 * f, run) * .5 + (won ? smooth(0, 2, t) * .35 : 0)
+        things.push({ mesh: disc, model: times(spun(around(1, 0, 0, PI / 2), x, f * .42, L + 4), scaled(f * .5 * grow, 4, f * .5 * grow)), ...lit(3), dim: false })
+        for (let i = 0; i < 6; i++) { const pz = L + ((i * f * .5 + run) % (f * 3)); for (const s of [0, 1]) things.push(box(s ? w - f * .1 : 0, 0, pz, s ? w : f * .1, f, pz + f * .1, { tone: [1.1, .1, 2.4], dim: false })) }
         for (const q of gates) {
-          const lift = q.up.at * f * .88, bars = small ? 5 : 7, r = f * .016
-          // The wall around each gate
-          things.push(box(-w * .1, 0, q.z - f * .06, x - g.half, f, q.z, { kind: 1, tone: [.9, .05, 2.2], brick: f * .3 }), box(x + g.half, 0, q.z - f * .06, w * 1.1, f, q.z, { kind: 1, tone: [.9, .05, 2.2], brick: f * .3 }), box(x - g.half, -f * .1, q.z - f * .07, x + g.half, g.top, q.z + f * .02, { tone: [1, .1, 2.3] }))
-          for (let i = 0; i < bars; i++) { const bx = x + ((i + .5) / bars * 2 - 1) * g.half; things.push(box(bx - r, g.top - lift, q.z - r, bx + r, f * .95 - lift, q.z + r, { tone: [1.2, .3, 2.6] }), { mesh: sharp, model: limb([bx, f * .95 - lift, q.z], [bx, f * 1.0 - lift, q.z], r * 1.3), tone: [1.2, .3, 2.6] }) }
-          for (const y of [.3, .52, .74]) things.push(box(x - g.half, f * y - r - lift, q.z - r * 1.2, x + g.half, f * y + r - lift, q.z + r * 1.2, { tone: [1.2, .3, 2.6] }))
-          things.push(slab(x, g.lock[1] - lift, q.z + r, f * .15, f * .17, f * .05, lit(2)), slab(x, g.lock[1] - lift, q.z + r + f * .027, f * .025, f * .07, f * .004, lit(0)))
+          if (q.z < L || q.z > f * 1.1) continue
+          const lift = q.up.at * f * 1.05, bars = small ? 5 : 7, r = f * .016, wall = { kind: 1, tone: [.9, .05, 2.2], brick: f * .3 }, iron = { tone: [1.2, .3, 2.6] }
+          if (q.z < f * .2) things.push(box(-w * .1, 0, q.z - f * .06, x - g.half, f, q.z, wall), box(x + g.half, 0, q.z - f * .06, w * 1.1, f, q.z, wall), box(x - g.half, -f * .1, q.z - f * .07, x + g.half, g.top, q.z + f * .02, { tone: [1, .1, 2.3] }))
+          if (lift > f * .95) continue
+          for (let i = 0; i < bars; i++) { const bx = x + ((i + .5) / bars * 2 - 1) * g.half; things.push(box(bx - r, g.top - lift, q.z - r, bx + r, f * .95 - lift, q.z + r, iron), { mesh: sharp, model: limb([bx, f * .95 - lift, q.z], [bx, f * 1.0 - lift, q.z], r * 1.3), ...iron }) }
+          for (const y of [.3, .74]) things.push(box(x - g.half, f * y - r - lift, q.z - r * 1.2, x + g.half, f * y + r - lift, q.z + r * 1.2, iron))
+          const big = f * (.19 + (q.open ? 0 : .02 * sin(time * 12)))
+          things.push(slab(q.x, q.y - lift, q.z + r, big, big, f * .05, lit(2)), { mesh: ring, model: times(spun([0, 0, 0, 1], q.x, q.y - lift, q.z + r + f * .03, big * .72), scaled(1, 1, .3)), ...lit(3), dim: false }, slab(q.x, q.y - lift, q.z + r + f * .027, f * .03, f * .09, f * .004, lit(0)))
         }
-        // The key
-        const s = world.size * .32, m = times(spun(qmul(around(0, 1, 0, state === 2 ? spin : sin(spin) * .7), around(0, 0, 1, state === 0 ? .5 : 0)), ...key), place3(0, 0, 0, s))
-        if (state < 2 || t < 1.5) things.push({ mesh: ring, model: times(m, spun([0, 0, 0, 1], -1.0, 0, 0, .55)), ...lit(3), dim: false }, { mesh: cube, model: times(times(m, place3(.45, 0, 0)), scaled(1.9, .2, .2)), ...lit(3), dim: false }, { mesh: cube, model: times(times(m, place3(1.2, .28, 0)), scaled(.18, .5, .2)), ...lit(3), dim: false }, { mesh: cube, model: times(times(m, place3(.85, .22, 0)), scaled(.16, .36, .2)), ...lit(3), dim: false })
+        const s = world.size * .34, m = times(spun(qmul(around(0, 1, 0, won ? spin : sin(spin) * .7), around(0, 0, 1, state === 0 ? .5 : 0)), ...key), place3(0, 0, 0, s))
+        if (!won || t < .3) things.push({ mesh: ring, model: times(m, spun([0, 0, 0, 1], -1.0, 0, 0, .55)), ...lit(3), dim: false }, { mesh: cube, model: times(times(m, place3(.45, 0, 0)), scaled(1.9, .2, .2)), ...lit(3), dim: false }, { mesh: cube, model: times(times(m, place3(1.2, .28, 0)), scaled(.18, .5, .2)), ...lit(3), dim: false }, { mesh: cube, model: times(times(m, place3(.85, .22, 0)), scaled(.16, .36, .2)), ...lit(3), dim: false })
+        if (won) for (let i = 0; i < 12; i++) { const a = i * 2.4 + time * .3, r = f * (.1 + t * (.25 + (i % 5) * .08)); kit.bat(things, x + cos(a) * r, f * .42 + sin(a) * r * .8, L + f * (.2 + t * .5 + i * .02), f * .09, sin(time * 18 + i) * .9, { tone: [.2, 0, .8] }) }
       },
     }
   }
@@ -397,29 +485,31 @@ export function rooms(canvas) {
   // From room to room: right, down, left, down, right
   const PLACE = [[0, 0], [1, 0], [1, 1], [0, 1], [0, 2], [1, 2]]
   kit.ghost = (things, q, at, size) => { const own = []; kit.head(own, q, at, size); own[0].tone = [0, 0, 3]; own[1].tone = [0, 3, 3]; own[2].tone = [0, 1, 3]; things.push(...own) }
-
+  // Beaten by a visitor, it starts over a little harder.
+  const begin = (i) => { level = active === i && own ? level + 1 : 0; own = false; active = i; after = 0; if (does !== HELD) { does = FOLLOWS; since = 0 } all[i].enter(level); all[i].told = false }
   return {
-    slower: p.slower, order: all.map((r) => r.art),
+    slower: p.slower, order: all.map((r) => r.art), get won() { return active >= 0 && all[active].won },
+    news() { const n = news; news = []; return n },
     build(w, h, f, small) {
-      Object.assign(world, { w, h, f, small, size: small ? min(w * .26, f * .2) : min(f * .24, w * .16) })
-      const wall = new Mesh(), ribs = new Mesh(), tiles = new Mesh(), t = f * .1, L = -f * 1.05, D = -f * 2.05
+      Object.assign(world, { w, h, f, small, size: small ? min(w * .28, f * .22) : min(f * .25, w * .17) })
+      const t = f * .1, L = -f * 1.05, D = -f * 2.05
       for (const [i, z] of [[0, L], [1, D]]) {
-        const part = [wall, ribs, tiles].map(() => new Mesh())
-        part[0].box(-w * .2, -t, z - t, w * 1.2, f, z)
-        for (const s of [0, 1]) part[0].box(s ? w : -w * .055, -t, z, s ? w * 1.055 : 0, f, 0)
-        part[2].box(-w * .2, f, z, w * 1.2, f + t, 0)
+        const [back, sides, ribs, tiles] = [0, 0, 0, 0].map(() => new Mesh()), far = i ? f * .5 : 0
+        back.box(-w * .2, -t, z - t, w * 1.2, f, z)
+        for (const s of [0, 1]) sides.box(s ? w : -w * .055, -t, z - far, s ? w * 1.055 : 0, f, 0)
+        tiles.box(-w * .2, f, z - far, w * 1.2, f + t, 0)
         // Beams along the ceiling, and pillars in the corners
-        for (const k of [.18, .5, .82]) part[1].box(w * k - t * .22, 0, z, w * k + t * .22, t * .45, 0)
-        for (const s of [0, 1]) part[1].turned([[f, t * .9], [f - t * .6, t * .9], [f - t, t * .5], [t * 1.4, t * .5], [t * .9, t * .85], [0, t * .85]], 14, () => 1, s ? w - t * .6 : t * .6, z + t * .9)
-        if (!i) for (const k of [.2, .5, .8]) part[1].rib([[w * k - f * .16, f * .6, z + 2], [w * k - f * .16, f * .34, z + 2], [w * k - f * .1, f * .22, z + 2], [w * k, f * .14, z + 2], [w * k + f * .1, f * .22, z + 2], [w * k + f * .16, f * .34, z + 2], [w * k + f * .16, f * .6, z + 2]], [0, 0, 1], t * .4, t * .28)
-        shell[i] = kit.room(shell[i] ?? [], [{ mesh: part[0], kind: 1, tone: [.9, 0, 2], brick: t * 3 }, { mesh: part[1], tone: [1, .04, 2.3] }, { mesh: part[2], kind: 2, tone: [.85, 0, 2.6], brick: t * 2.1 }])
+        for (const k of [.18, .5, .82]) ribs.box(w * k - t * .22, 0, z, w * k + t * .22, t * .45, 0)
+        for (const s of [0, 1]) ribs.turned([[f, t * .9], [f - t * .6, t * .9], [f - t, t * .5], [t * 1.4, t * .5], [t * .9, t * .85], [0, t * .85]], 14, () => 1, s ? w - t * .6 : t * .6, z + t * .9)
+        if (!i) for (const k of [.2, .5, .8]) ribs.rib([[w * k - f * .16, f * .6, z + 2], [w * k - f * .16, f * .34, z + 2], [w * k - f * .1, f * .22, z + 2], [w * k, f * .14, z + 2], [w * k + f * .1, f * .22, z + 2], [w * k + f * .16, f * .34, z + 2], [w * k + f * .16, f * .6, z + 2]], [0, 0, 1], t * .4, t * .28)
+        shell[i] = kit.room(shell[i] ?? [], [{ mesh: back, kind: 1, tone: [.9, 0, 2], brick: t * 3 }, { mesh: ribs, tone: [1, .04, 2.3] }, { mesh: sides, kind: 1, tone: [.9, 0, 2], brick: t * 3, runs: true }, { mesh: tiles, kind: 2, tone: [.85, 0, 2.6], brick: t * 2.1, runs: true }])
       }
       for (const r of all) r.build()
-      if (!taken) { taken = true; head.at = [w * .5, f * .3, -f * .22]; body.x = w * .9 }
+      if (!ready) { ready = true; head.at = [w * .5, f * .3, -f * .22]; body.x = w * .9 }
     },
     near: (x, y) => { const k = 1 - head.at[2] / eye[2]; return hypot(eye[0] + (head.at[0] - eye[0]) / k - x, eye[1] + (head.at[1] - eye[1]) / k - y) < world.size * .75 },
-    hold() { does = HELD; since = 0; spent = false; idle = 0 },
-    // A short press is a click: it darts there.
+    hold() { if (all[active]?.dock?.([0, 0])) return; does = HELD; since = 0; spent = false; idle = 0 },
+    // A short press is a click: it slams there.
     release(click, x, y) {
       idle = 0
       if (click) return this.dart(x, y)
@@ -430,52 +520,47 @@ export function rooms(canvas) {
       does = v > world.f * .6 ? FLIES : FOLLOWS
       since = 0
     },
-    dart(x, y) { aim = [x, y]; does = DARTS; since = 0; spent = false; bumped = 0 },
+    dart(x, y) { const r = all[active]; if (r?.dock?.([x, y])) { does = FOLLOWS; const [dx, dy] = deep_(x, y, -world.f * .3); r.shoot(dx, dy); return } aim = [x, y]; does = DARTS; since = 0; spent = false; bumped = 0 },
     // u: which room, and how far on to the next. goal: the pointer, or null.
     step(dt, u, goal) {
-      time += dt
-      since += dt
-      entered += dt
-      bumped -= dt
-      fright = max(0, fright - dt * .4)
-      const { w, h, f, size } = world, i = down(u + .5), on = abs(u - i) < .22
-      if (on && active !== i) { active = i; entered = 0; all[i].was = 0; if (does !== HELD) does = FOLLOWS; all[i].enter() } else if (!on) active = -1
-      const r = active >= 0 ? all[active] : null
-      // Whoever takes over starts with a clean sheet.
-      if (goal && idle > .5) r?.taken?.()
+      const i = down(u + .5), on = abs(u - i) < .22
+      if (on && active !== i) begin(i); else if (!on) active = -1
+      if (goal) own = true
+      // A room that lags gets fewer pictures, and what it does comes late.
+      const hz = active >= 0 && abs(u - i) < .02 ? all[active].lag?.() : 0
+      if (hz && dt) { late += dt; if (late < 1 / hz) return; dt = min(.2, late) }
+      late = 0
+      for (let left = dt; left > 1e-5; left -= 1 / 40) this.move(min(left, 1 / 40), goal)
+    },
+    move(dt, goal) {
+      time += dt; since += dt; bumped -= dt
+      fright = max(0, fright - dt * .4); shake *= exp(-dt * 7)
+      const { w, h, f, size } = world, r = active >= 0 ? all[active] : null
       idle = goal ? 0 : idle + dt
       eye = [eye[2] > 1 ? eye[0] + (w / 2 + ((goal ? goal[0] / w : .5) - .5) * w * .06 - eye[0]) * near(dt, 3) : w / 2, f * .5, f * 1.5]
-      const deep = (x, y, z) => { const k = 1 - z / eye[2]; return [eye[0] + (x - eye[0]) * k, eye[1] + (y - eye[1]) * k, z] }
-      let to = goal
-      if (!goal || (idle > 0)) {
-        // It shows what it can do, until somebody takes over.
-        const lead = r && entered > .3 ? r.script : null
-        to = [w * (.5 + .16 * sin(time * .7)), f * (.36 + .06 * sin(time * 1.1))]
-        if (lead) {
-          const t = (entered - .3) % r.loop, before = r.was ?? 0
-          for (const [at, x, y, act] of lead) if (t >= at) {
-            const [sx, sy] = r.find && act ? r.find(x) : [x, y]
-            to = [sx * w, sy * f]
-            if (act && (before < at || before > t)) { if (idle > 1.2 || entered < 3) this.dart(to[0], to[1]) } else if (act && t > at + .5 && !r.still?.()) to = [w * .5 + (to[0] - w * .5) * .6, f * .3]
-          }
-          r.was = t
-        }
+      let to = goal ?? [w * (.5 + .16 * sin(time * .7)), f * (.36 + .06 * sin(time * 1.1))], pilot = false
+      // It shows what it can do, until somebody takes over.
+      if (r && !goal) {
+        const [x, y, act] = r.pilot(), docked = r.dock?.([x, y])
+        to = glass_(x, y, -f * .16)
+        pilot = true
+        if (act && does === FOLLOWS && since > (docked ? .42 : .22) && (docked || hypot(head.at[0] - x, head.at[1] - y) < size * .45)) { if (docked) { since = 0; r.shoot(x, y) } else this.dart(...glass_(x, y, -f * .3)) }
       }
+      const dock = r?.dock?.(to)
+      if (dock) to = dock
       // Between two rooms it comes out in front of the wall.
       const z = r ? -f * .16 : f * .2, parts = 3, d = dt / parts
       for (let s = 0; s < parts; s++) {
         if (does === FOLLOWS || does === HELD) {
-          const p_ = deep(...to, does === HELD ? z : z + f * .04), k = does === HELD ? 700 : goal ? 130 : 26, c = does === HELD ? 46 : goal ? 18 : 8
+          const p_ = deep_(...to, does === HELD ? z : z + f * .04), k = does === HELD ? 700 : goal ? 240 : pilot ? 95 : 26, c = does === HELD ? 46 : goal ? 26 : pilot ? 17 : 8
           p_[1] = min(p_[1], f - size * .45)
           for (let a = 0; a < 3; a++) { head.v[a] += ((p_[a] - head.at[a]) * k - head.v[a] * c) * d; head.at[a] += head.v[a] * d }
         } else if (does === DARTS) {
-          if (r?.still?.()) { head.v = head.v.map((v) => v * exp(-d * 9)) } else {
-            // It draws back towards whoever looks, and slams.
-            const p_ = deep(...aim, since < .13 ? f * .32 : -f * .34), far = p_.map((v, a) => v - head.at[a]), l = hypot(...far) || 1, fast = f * (since < .13 ? 3 : 4.4)
-            for (let a = 0; a < 3; a++) head.v[a] += (far[a] / l * fast - head.v[a]) * near(d, 40)
-          }
+          // It draws back towards whoever looks, and slams.
+          const p_ = deep_(...aim, since < .1 ? f * .32 : -f * .36), far = p_.map((v, a) => v - head.at[a]), l = hypot(...far) || 1, fast = f * (since < .1 ? 3 : 5.4)
+          for (let a = 0; a < 3; a++) head.v[a] += (far[a] / l * fast - head.v[a]) * near(d, 45)
           for (let a = 0; a < 3; a++) head.at[a] += head.v[a] * d
-          if (since > (r?.still?.() ? .4 : .6) || (since > .16 && head.at[2] < -f * .32)) { does = FOLLOWS; since = 0; head.v = head.v.map((v) => v * .2) }
+          if (since > .6 || (since > .13 && head.at[2] < -f * .34)) { does = FOLLOWS; since = 0; head.v = head.v.map((v) => v * .2); }
         } else {
           head.v[1] += f * 3.2 * d
           for (let a = 0; a < 3; a++) head.at[a] += head.v[a] * d
@@ -491,30 +576,34 @@ export function rooms(canvas) {
       }
       if (does !== FLIES) {
         const yaw = limit(head.v[0] / f * .5 - (to[0] / w - .5) * .6, .8), roll = limit(head.v[0] / f * .2, .6) + sin(time * 1.1) * .05
-        head.q = toward(head.q, qmul(around(0, 0, 1, roll), qmul(around(0, 1, 0, yaw), around(1, 0, 0, limit(-head.v[1] / f * .35, .5)))), near(dt, 10))
+        head.q = toward(head.q, qmul(around(0, 0, 1, roll), qmul(around(0, 1, 0, dock ? -.9 : yaw), around(1, 0, 0, limit(-head.v[1] / f * .35, .5)))), near(dt, 10))
       }
       r?.step(dt)
+      if (r?.won) { if (!r.told) { r.told = true; tell('win') } after += dt; if (after > 4.2) begin(active) }
+      for (const s of sparks) { s.v[1] += f * 2.6 * dt; for (let a = 0; a < 3; a++) s.at[a] += s.v[a] * dt; if (s.at[1] > f - 2) { s.at[1] = f - 2; s.v = [0, 0, 0]; s.s *= exp(-dt * 3) } }
+      sparks = sparks.filter((s) => s.s > f * .003 && s.at[2] < f)
       // His body runs after it through every room.
       const want = max(w * .1, min(w * .92, head.at[0] + (body.x > head.at[0] ? 1 : -1) * f * .55))
       body.v += (limit((want - body.x) / (f * .4), 1) * f * .75 - body.v) * near(dt, 3.5)
       body.x += body.v * dt
     },
-    lines: () => (active >= 0 ? all[active].lines() : []), get active() { return active }, get held() { return does === HELD },
-    // Where room i stands when u is seen
+    line: () => (active >= 0 ? all[active].line() : ''), get active() { return active }, get held() { return does === HELD },
+    // Where room i stands on the glass
     at(i, u) {
-      const a = min(4, max(0, down(u))), k = smooth(0, 1, u - a), [x0, y0] = PLACE[a], [x1, y1] = PLACE[a + 1] ?? PLACE[a]
+      const a = min(4, max(0, down(u))), k = smooth(0, 1, u - a), [x0, y0] = PLACE[a], [x1, y1] = PLACE[a + 1]
       return [(PLACE[i][0] - mix(x0, x1, k)) * world.w * 1.055, (PLACE[i][1] - mix(y0, y1, k)) * world.h]
     },
-    show(u, { cell, front, split }) {
+    show(u, { cell, front, split, turned }) {
       const { w, h, f, size } = world, things = []
       let glow = 0
       for (const [i, r] of all.entries()) {
         const [x, y] = this.at(i, u)
         if (abs(x) > w * 1.05 || abs(y) > h * 1.02) continue
-        const own = [...shell[r.deep ? 1 : 0]]
+        const own = shell[r.deep ? 1 : 0].map((t) => (r.runs && t.runs ? { ...t, model: place3(0, 0, r.runs()) } : t))
         // Stone between the rooms, and the dark that the words stand on
         own.push(box(-w * .056, -f * .06, -2, 0, h, 1), box(w, -f * .06, -2, w * 1.056, h, 1), box(-w * .056, f, -2, w * 1.056, h * 1.01, 1), box(-w * .056, -h * .02, -f * 2, w * 1.056, 0, 1))
         r.draw(own)
+        if (i === active) for (const s of sparks) own.push({ mesh: cube, model: times(spun(around(0, 0, 1, s.a + time * 6), ...s.at), scaled(s.s, s.s, s.s)), dim: false, ...s.look })
         glow = max(glow, r.fog?.() ?? 0)
         for (const t of own) { const m = new Float32Array(t.model ?? place3(0, 0, 0)); m[12] += x; m[13] += y; things.push({ ...t, model: m }) }
       }
@@ -524,8 +613,10 @@ export function rooms(canvas) {
       }
       if (!r?.deep) kit.vampire(things, { at: [body.x, f, bz], tall, sway: limit(-body.v / f * .3, .35), lean: limit(body.v / f * .2, .3), grip: .2 + .3 * sin(time * 6), hands: [reach(-1), reach(1)] }, time)
       kit.head(things, head.q, head.at, size * (r?.swell?.() ?? 1), r?.shut?.())
-      for (let i = 0; i < 3; i++) { const a = time * (.6 + i * .13) + i * 2.1; kit.bat(things, w * (.5 + .4 * cos(a)), f * (.14 + .05 * i) + sin(a * 1.6) * f * .07 - fright * f * .2, -f * (.6 + .12 * i), f * .04, sin(time * (14 + i)) * .9) }
-      p.paint(things, { wide: w, high: h, cell, eye, lamp: head.at, far: f * 9, time, fog: [mix(.32, .8, glow), 2.4], reach: f * mix(1.05, 1.9, glow), front, split })
+      if (!r?.deep) for (let i = 0; i < 3; i++) { const a = time * (.6 + i * .13) + i * 2.1; kit.bat(things, w * (.5 + .4 * cos(a)), f * (.14 + .05 * i) + sin(a * 1.6) * f * .07 - fright * f * .2, -f * (.6 + .12 * i), f * .04, sin(time * (14 + i)) * .9) }
+      const jolt = shake > .02 ? [sin(time * 91) * shake * f * .05, cos(time * 77) * shake * f * .05] : [0, 0]
+      p.paint(things, { wide: w, high: h, cell, eye: [eye[0] + jolt[0], eye[1] + jolt[1], eye[2]], lamp: head.at, far: f * 9, time, fog: [mix(.32, .8, glow), 2.4], reach: f * mix(1.05, 1.9, glow), front, split, turned: turned ? f / cell : -1 })
+      return shake
     },
   }
 }

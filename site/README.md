@@ -16,8 +16,9 @@
 - **Papers and coffins are to scale**: the papers by their tokens, and a coffin's volume, or its area when flat, by its memory.
 - **Every scene is a toy**: `touch` in `web/pictures.js` tells a scene what the pointer has taken. Coffins can be thrown, papers torn and pulled,
   runners set down elsewhere; the figures never change. A finger takes what it touches and scrolls everywhere else.
-- **The six features are rooms** where there is 3D: `web/rooms.js`. The head follows the pointer, a click makes it strike, a drag throws it,
-  and each room's `script` plays it for whoever only watches. What the browser says in `lines` is worded as its real answers are.
+- **The six features are rooms** where there is 3D: `web/rooms.js`. Each opens with a bug (`q`), and the feature under it beats that bug. The head
+  follows the pointer, a click makes it strike, a drag throws it, and each room's `pilot` plays for whoever only scrolls. What the browser says
+  in `line` is worded as its real answers are.
 - **A feature** is an item of `.gallery` in `web/index.html`; `data-art` names its room and its flat picture. A new picture needs a name in `ART`, a
   function in `gallery` and its ground in both `night.blood` and `site.css`.
 - **The page ends in the hall it began in**, with other words (`finale` in `web/pictures.js`). Copying the commands puts the lights out. Without 3D a coffin holds them.
@@ -27,6 +28,6 @@
   three keep their names, because the release page links them. The page loads the film when somebody plays it. For a new one:
   `ffmpeg -i NEW -c:v libx264 -preset slower -tune animation -crf 27 -pix_fmt yuv420p -c:a aac -b:a 128k -movflags +faststart site/web/film.mp4`
 - **The compared pages are real**: `node site/pictures.mjs --browser out/nosferatab` makes both and prints how many pixels differ.
-- **The figures** stand in `web/index.html` and nowhere else: bars, papers, coffins and the pace of the race are read from there,
+- **The figures** stand in `web/index.html` and nowhere else, the three main ones twice (`.proof` on the first screen, and their scenes): bars, papers, coffins and the pace of the race are read from there,
   and `data-tokens` splits the two sums of the context scene by task. They come from
   [docs/performance.md](../docs/performance.md#figures-in-the-readme) and [docs/agent-surface.md](../docs/agent-surface.md#what-it-costs-an-agent).
