@@ -40,9 +40,10 @@ typedef struct event {
 
 typedef struct nt_http nt_http;
 typedef struct nt_conn nt_conn;
+typedef struct nt_host nt_host;
 
 typedef struct job {
-  struct job *next;
+  struct job *next, *before;
   nt_net *net;
   /* One of the two carries it out. */
   CURL *curl;
@@ -104,6 +105,7 @@ struct nt_net {
    * for the next one. */
   crowd crowds[2];
   nt_conn *conns;
+  nt_host *hosts;
   /* How many requests have a `drain_until`. */
   int drains;
   /* A connection got free or was closed, and a request may wait for one. */
