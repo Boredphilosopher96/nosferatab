@@ -3,10 +3,11 @@
 # Mac free. It does what the job "publish" of .github/workflows/release.yml does. It refuses a version that exists, and an
 # archive whose program differs from the commit that gets the tag. Without --write it only checks. See docs/releasing.md.
 #
-#   tools/homebrew/publish.sh --linux LINUX-ARCHIVE MAC-ARCHIVE TAGGED-COMMIT [--write]
+#   tools/homebrew/publish.sh --linux LINUX-ARCHIVE LINUX-ARM-ARCHIVE MAC-ARCHIVE TAGGED-COMMIT [--write]
 set -euo pipefail
 [ "${1:-}" = --linux ] || { sed -n '/^#   /s/^# *//p' "$0" >&2; exit 2; }
-linux=$(cd "$(dirname "${2:?name the archive for Linux}")" && pwd)/$(basename "$2"); shift 2
+linux=$(cd "$(dirname "${2:?name the archive for Linux}")" && pwd)/$(basename "$2")
+arm=$(cd "$(dirname "${3:?name the archive for Linux on ARM}")" && pwd)/$(basename "$3"); shift 3
 archive=${1:?name the archive for Macs} tagged=${2:?name the full commit for the tag} write=${3:-}
 repo=Boredphilosopher96/nosferatab
 archive=$(cd "$(dirname "$archive")" && pwd)/$(basename "$archive")
@@ -31,9 +32,12 @@ add() { # archive, system
 }
 add "$archive" macos-arm64
 add "$linux" linux-x64
-tools/homebrew/formula.sh --linux "$work/release/$(basename "$linux")" "$work/release/$(basename "$archive")" > "$work/release/nosferatab.rb"
-# As in the workflow, under a name that stays the same.
-(cd "$work/release" && cp "$(basename "$linux")" nosferatab-linux-x86_64.tar.gz && shasum -a 256 nosferatab-linux-x86_64.tar.gz > nosferatab-linux-x86_64.tar.gz.sha256)
+add "$arm" linux-arm64
+tools/homebrew/formula.sh --linux "$work/release/$(basename "$linux")" "$work/release/$(basename "$arm")" "$work/release/$(basename "$archive")" > "$work/release/nosferatab.rb"
+# As in the workflow, under names that stay the same.
+cp "$linux" "$work/release/nosferatab-linux-x86_64.tar.gz"
+cp "$arm" "$work/release/nosferatab-linux-aarch64.tar.gz"
+(cd "$work/release" && for f in nosferatab-linux-*.tar.gz; do shasum -a 256 "$f" > "$f.sha256"; done)
 git archive --format=tar.gz --prefix="nosferatab-$version/" -o "$work/release/nosferatab-$version-source.tar.gz" "$tagged"
 tools/release-notes.sh "$version" > "$work/notes.md"
 ls -l "$work/release"

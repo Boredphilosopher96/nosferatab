@@ -34,7 +34,7 @@ case "$(uname -sm)" in
   "Darwin x86_64")
     [ "$(sysctl -n sysctl.proc_translated 2>/dev/null)" != 1 ] || stop "this terminal runs under Rosetta" "open one that doesn't, or run: arch -arm64 $0"
     stop "there is no build for this system yet" "see https://github.com/Boredphilosopher96/nosferatab#install" ;;
-  "Linux x86_64") [ $from != ci ] || stop "--from-ci has no build for this system" "take the archive of a release" ;;
+  "Linux x86_64" | "Linux aarch64") [ $from != ci ] || stop "--from-ci has no build for this system" "take the archive of a release" ;;
   *) stop "there is no build for this system yet" "see https://github.com/Boredphilosopher96/nosferatab#install" ;;
 esac
 
