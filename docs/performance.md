@@ -98,6 +98,9 @@ changed here with the measurement that showed it.
 - **Answers don't wait** for the hover check after a click, up to 0.5 ms (`Realm.put_off_check`).
 - **Loads don't wait.** A document is parsed up to its first script before it has a script world (`Page.begin_ahead`);
   `load` doesn't wait for layout once web fonts arrived (`Page.lay_out_owed`).
+- **A live view doesn't look for nothing.** Playwright's traces and videos take pictures while the page is built. After a
+  look that found no difference the next waits a frame's time, and a driver that keeps a picture back while it goes on
+  to the next gets no more until it lets go (`agent/driver/cast.blood`).
 
 ## What one step costs on a heavy app
 
