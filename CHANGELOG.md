@@ -4,6 +4,8 @@
 
 - A grid with `content-visibility: auto` can be scrolled before its first frame, as in Chromium. A test that scrolls a data grid it has
   just rendered no longer fails now and then.
+- **Linux:** `nosferatab compile` saves the compiled scripts. In 0.1.2 it always said "nothing to compile".
+- **Strict replay:** recording no longer fails a test that closes its own page.
 
 ## 0.1.2
 
