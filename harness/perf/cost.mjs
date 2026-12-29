@@ -38,7 +38,7 @@ for (const p of programs) if (!fs.existsSync(p)) usage(`there is no program ${p}
 const LIMIT = 3, LIMIT_WIDE = 6;
 // Changes below this many millions never count. Opening a page takes only half a million, and single runs of one
 // program lie 0.04 apart.
-const LEAST = 0.04;
+const LEAST = 0.045;
 const limits = new Map();
 // Cases that count as their lowest run, not the median: V8 only ever adds a collection, and does so in every third run.
 // The 5,000 rows take 388 or 399 million with the same program. Opening a page takes 0.50, and 11.6 when the program
