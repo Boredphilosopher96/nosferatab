@@ -5,7 +5,17 @@ namespace nt.net
 /// Which requests a rule is about. In `url`, `*` stands for any text and all else for itself. One that starts with a
 /// slash is a path on any site. The query counts only if there is one in `url`. An empty `method` means all.
 @derive(Eq, Show)
-pub struct Rule { pub url: str, pub method: str, pub answer: Substitute }
+pub struct Rule {
+    pub url: str
+    pub method: str
+    pub answer: Substitute
+    /// Only requests with this text in their body, as all operations of GraphQL go to one address.
+    pub body_has: str = ""
+    /// How many requests it still answers. Then it is gone, and those before it count. `None` stands for all.
+    pub left: Option<u32> = .None
+    /// By how many ms the answer is late, for documents never.
+    pub delay: u32 = 0
+}
 
 @derive(Eq, Show)
 pub enum Substitute {
@@ -14,6 +24,8 @@ pub enum Substitute {
     Fail
     /// No answer comes until the rules change. Documents are never held, as a page without one shows nothing.
     Hold
+    /// What would answer without this rule. Only the delay counts.
+    Serve
 }
 
 /// One answer to a script, or to a request that can change something at the server.
@@ -59,6 +71,9 @@ pub struct StandIns {
     priv playing: Option<Playing>
     /// See strict.blood.
     strict: Option<Strict>
+    /// See exchange.blood, and how large their bodies are together.
+    exchanges: Vec<Exchange> = []
+    looks: u64 = 0
 }
 
 fn StandIns.new() -> StandIns { StandIns { rules: [], headers: [], records: false, tape: Tape.new(""), is_over: false, kept: [], playing: .None, strict: .None } }
@@ -118,8 +133,8 @@ pub fn Session.held(s: Session) -> u64 {
 
 priv fn Rule.fits(r: Rule, l: Load) -> bool {
     if !r.method.is_empty() && !r.method.eq_ignore_ascii_case(l.ask.method) { return false }
-    if r.answer is .Hold && l.ask.purpose == .Document { return false }
-    is_named(r.url, l.url)
+    if (r.answer is .Hold | .Serve) && l.ask.purpose == .Document { return false }
+    is_named(r.url, l.url) && (r.body_has.is_empty() || std.text.from_utf8_lossy(l.ask.body).contains(r.body_has))
 }
 
 /// Whether a rule for `pattern` is about this address.
@@ -134,10 +149,59 @@ pub fn is_named(pattern: view str, url: Url) -> bool {
 fn answer_instead(mut s: Session, i: u64) -> bool needs { Fetcher } {
     if s.stand_ins.rules.is_empty() && s.stand_ins.playing.is_none() { return false }
     if s.loads[i].early.on || !s.loads[i].url.is_http() { return false }
-    let found: Option<Substitute> = .None
-    for r in s.stand_ins.rules { if r.fits(s.loads[i]) { found = .Some(r.answer.clone()) } }
-    match move found {
-        .Some(.Reply { status, headers, body }) => {
+    let found = Substitute.Serve
+    let delay: u32 = 0
+    let k = s.stand_ins.rules.len()
+    while k > 0 && found is .Serve {
+        k -= 1
+        if !s.stand_ins.rules[k].fits(s.loads[i]) { continue }
+        found = s.stand_ins.rules[k].answer.clone()
+        delay = delay.saturating_add(s.stand_ins.rules[k].delay)
+        if s.stand_ins.rules[k].left is .Some(n) { if n > 1 { s.stand_ins.rules[k].left = .Some(n - 1) } else { let _ = s.stand_ins.rules.try_remove(k) } }
+    }
+    if delay > 0 && s.loads[i].ask.purpose != .Document {
+        s.loads[i].late = .Some(Late { due: s.now + s.skipped + delay.to_f64(), answer: move found })
+        s.loads[i].state = .Delayed
+        return true
+    }
+    answer_with(mut s, i, move found)
+}
+
+/// An answer that is put off.
+struct Late { due: f64, answer: Substitute }
+
+/// Gives the answers whose time has come.
+fn answer_late(mut s: Session) -> bool needs { Fetcher } {
+    let moved = false
+    for i in 0..s.loads.len() {
+        if s.loads[i].state != .Delayed || s.loads[i].late is .Some(x) && x.due > s.now + s.skipped { continue }
+        moved = true
+        s.loads[i].state = .Ready
+        if std.mem.replace(mut s.loads[i].late, .None) is .Some(x) { let _ = answer_with(mut s, i, x.answer.clone()) }
+    }
+    moved
+}
+
+/// How long it takes in ns until an answer that a rule puts off is due, if the pages wait for nothing else. Nobody
+/// has to sit through that: see [[Session.skip]].
+pub fn Session.only_delayed(s: Session, clock_ns: u64) -> Option<u64> {
+    let first: Option<f64> = .None
+    for l in s.loads {
+        if l.state is .Done | .Handed | .Held || l.early.on || is_endless(l) { continue }
+        let .Some(x) = l.late else { return .None }
+        first = .Some((first ?? x.due).min(x.due))
+    }
+    if s.sockets.any({ x => x.phase is .New | .Handshake }) { return .None }
+    let left = first? - clock_ns.to_f64() / 1_000_000.0 - s.skipped
+    .Some((left.clamp(0.0, 86_400_000.0) * 1_000_000.0).ceil().to_u64())
+}
+
+/// Lets this much time pass for the answers that are late, because the page's own clock jumped ahead as much.
+pub fn Session.skip(mut s: Session, ns: u64) { s.skipped += ns.to_f64() / 1_000_000.0 }
+
+priv fn answer_with(mut s: Session, i: u64, move answer: Substitute) -> bool needs { Fetcher } {
+    match move answer {
+        .Reply { status, headers, body } => {
             // Whoever writes an answer by hand means the page to have it.
             let all = [h.clone() for h in headers]
             let from = origin_header(s.loads[i].ask)
@@ -149,15 +213,16 @@ fn answer_instead(mut s: Session, i: u64) -> bool needs { Fetcher } {
             fulfill(mut s, i, status, "", move all, body.clone())
             true
         }
-        .Some(.Fail) => {
+        .Fail => {
+            s.loads[i].is_ruled = true
             give_up(mut s, i, "net::ERR_FAILED", "")
             true
         }
-        .Some(.Hold) => {
+        .Hold => {
             s.loads[i].state = .Held
             true
         }
-        .None => play_one(mut s, i)
+        .Serve => play_one(mut s, i)
     }
 }
 
@@ -243,7 +308,7 @@ pub fn Session.end_play(mut s: Session) -> Played {
 }
 
 /// Documents, scripts, styles and pictures come from the server also when a tape plays, so that an edit shows.
-priv fn is_taped(l: Load) -> bool { l.url.is_http() && !l.early.on && !l.is_ruled && (l.ask.purpose is .Fetch | .Xhr || !is_safe_method(l.ask.method)) }
+priv fn is_taped(l: Load) -> bool { l.url.is_http() && !l.early.on && !l.is_ruled && is_call(l) }
 
 @overflow(wrap)
 priv fn digest_all(bytes: [u8]) -> u64 {
@@ -253,7 +318,11 @@ priv fn digest_all(bytes: [u8]) -> u64 {
 }
 
 /// Keeps a piece of an answer that goes on to the page at once.
-fn tape_piece(mut s: Session, i: u64, bytes: [u8]) { if s.stand_ins.records && !s.stand_ins.is_over && is_taped(s.loads[i]) || s.loads[i].place.is_some() { s.loads[i].taped.push_bytes(bytes) } }
+fn tape_piece(mut s: Session, i: u64, bytes: [u8]) {
+    // Of what is too much for the tape, the beginning is still worth a look.
+    let is_wanted = s.stand_ins.records && is_taped(s.loads[i]) && (!s.stand_ins.is_over || s.loads[i].taped.len() < MAX_LOOK)
+    if is_wanted || s.loads[i].place.is_some() { s.loads[i].taped.push_bytes(bytes) }
+}
 
 /// The answer is complete. `body` is what no piece had.
 fn tape_answer(mut s: Session, i: u64, body: [u8]) {

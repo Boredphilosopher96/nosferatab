@@ -273,9 +273,9 @@ fontconfig_objects() {
     mkdir -p "$(dirname "$f")"
     cp "$(pinned "$sum" "$url")" "$f"
   done < <(grep '^font-settings|' "$here/lock.txt")
-  { ls "$src"/src/*.c | grep -vE '/(fcarch|fcfontations|ftglue|fcobjshash\.gperf)\.c$'; ls "$src/src/ftglue.c" "$expat"/{xcs,xmlparse,xmlrole,xmltok,random_dev_urandom}.c; } \
+  { ls "$src"/src/*.c | grep -vE '/(fcarch|fcfontations|ftglue|fcobjshash\.gperf)\.c$'; ls "$src/src/ftglue.c" "$expat"/{xcs,xmlparse,xmlrole,xmltok,random_dev_urandom,random_getrandom}.c; } \
     | OUT=$out xargs -P "$(getconf _NPROCESSORS_ONLN)" -n 1 bash -c 'clang -O2 -DNDEBUG -w -fPIC -fvisibility=hidden -ffunction-sections -fdata-sections "-ffile-prefix-map=$1=deps" \
-        -DHAVE_CONFIG_H -DHAVE_EXPAT_CONFIG_H -DXML_STATIC -I"$3" $2 -c "$4" -o "$OUT/fc_$(basename "$4" .c).o"' \
+        -DHAVE_CONFIG_H -DHAVE_EXPAT_CONFIG_H -DHAVE_GETRANDOM -DXML_STATIC -I"$3" $2 -c "$4" -o "$OUT/fc_$(basename "$4" .c).o"' \
       _ "$cache" "-I$settings/fontconfig/include -I$settings/fontconfig/include/src -I$settings/fontconfig/include/fc-lang -I$settings/fontconfig/include/fc-case -I$settings/fontconfig/include/fc-const -I$settings/fontconfig/include/fc-genericfamily -I$settings/expat/include/expat_config -I$src -I$src/src -I$expat -I$types" "$here/fontconfig"
 }
 

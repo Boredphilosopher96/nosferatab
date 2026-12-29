@@ -17,7 +17,7 @@ A headless browser that's lighter, easy on your agent's context, and faster.
 brew install boredphilosopher96/tap/nosferatab
 ```
 
-Apple silicon Macs with macOS 15 or later, and x86-64 Linux with glibc 2.31 or later ([no sandbox there yet](SECURITY.md)). `nosferatab doctor` checks the rest.
+Apple silicon Macs with macOS 15 or later, and x86-64 Linux with glibc 2.31 or later. `nosferatab doctor` checks the rest.
 [Without Homebrew](docs/getting-started.md#without-homebrew), such as in CI.
 
 **For your agent:**

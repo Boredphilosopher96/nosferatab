@@ -68,7 +68,7 @@ The whole source, with the scripts that build it, is beside this program's downl
 and in the repository:
   $home/tree/$(git rev-parse HEAD)
 
-To build it, on a Mac with an M chip or on x86-64 Linux: tools/install.sh
+To build it: tools/install.sh
 END
 
 mkdir -p out/archive
