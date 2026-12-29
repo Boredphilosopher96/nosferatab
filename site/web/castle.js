@@ -3,6 +3,7 @@ import { GLYPHS } from './glyphs.js'
 import { Mesh, arch, around, cross, dot, limb, mix, mix3, painter, place3, qmul, qnorm, smooth, spun, times } from './depth.js'
 
 const { sin, cos, PI, min, max, hypot, abs, sqrt, exp } = Math
+const limit = (v, by) => max(-by, min(by, v))
 const BLACK = [0, 0, 0], CLOTH = [.4, 0, 1.2]
 
 // The vampire without its head, one unit high, standing at the origin with y up
@@ -42,10 +43,10 @@ export function tools(canvas) {
   kit.box = (x0, y0, z0, x1, y1, z1, more) => ({ mesh: cube, model: new Float32Array([x1 - x0, 0, 0, 0, 0, y1 - y0, 0, 0, 0, 0, z1 - z0, 0, (x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2, 1]), tone: BLACK, ...more })
   kit.bat = (things, x, y, z, big, flap, look = { tone: [.3, 0, 1] }) => { for (const w of [-1, 1]) things.push({ mesh: wing, model: times(times(place3(x, y, z), spun(around(0, 1, 0, -w * flap), 0, 0, 0)), new Float32Array([w * big, 0, 0, 0, 0, big, 0, 0, 0, 0, big, 0, 0, 0, 0, 1])), ...look, dim: false }) }
   // The head throws no shadow of its own: the lamp is in it.
-  // `shut`: it sees nothing.
-  kit.head = (things, q, at, size, shut) => {
+  // `shut`: it sees nothing. `hidden`: only its eyes and mouth show.
+  kit.head = (things, q, at, size, shut, hidden) => {
     const own = times(spun(q, ...at, size), place3(-.5, -.47, 0)), t = { mesh: skull, model: own, kind: 5, dim: false }
-    things.push({ mesh: inner, model: spun(q, ...at, size * .8), kind: 5, tone: [0, shut ? 0 : 3, 3], dim: false }, { ...t, n: front * 2, tone: [0, 2, 3] }, { ...t, from: front * 2, n: skull.n - front * 2, tone: [0, .6, 3] })
+    things.push({ mesh: inner, model: spun(q, ...at, size * .8), kind: 5, tone: [0, shut ? 0 : 3, 3], dim: false }, { ...t, n: front * 2, tone: hidden ? BLACK : [0, 2, 3] }, { ...t, from: front * 2, n: skull.n - front * 2, tone: hidden ? BLACK : [0, .6, 3] })
   }
   // The vampire. body: { at, tall, lean, sway, lift, hands, grip }
   kit.vampire = (things, body, time) => {
@@ -173,7 +174,18 @@ function hall({ p, room, nave, vampire, head: skull, bat }) {
         }
       })
     },
-    ask({ time, cell, eye, head, body, fright, flash, worn, level }) {
+    ask({ time, cell, eye, head, body, fright, flash, worn, level, dark = -1, goal }) {
+      // The lights are out, and nobody was alone. All of them look at the visitor.
+      if (dark >= 0) {
+        const things = [], [gx, gy] = goal ?? [wide / 2, floor / 2]
+        for (let i = 0; i < 26; i++) {
+          const a = i * 2.39996, r = sqrt((i + .6) / 26), z = -floor * (.1 + (i * 7 % 11) * .09), far = 1 - z / eye[2], x = wide / 2 + cos(a) * r * wide * .52, y = floor * .52 + sin(a) * r * floor * .46
+          const blinks = sin(time * 1.7 + i * 4.1) > .985
+          if (dark < .25 + (i * 11 % 26) * .05 || blinks) continue
+          skull(things, qmul(around(0, 1, 0, limit((gx - x) / wide * 1.4, .8)), around(1, 0, 0, limit((y - gy) / floor * .9, .6))), [eye[0] + (x - eye[0]) * far, eye[1] + (y - eye[1]) * far, z], size * (.45 + (i * 5 % 7) * .09), false, true)
+        }
+        return { things, wide, high, cell, eye, lamp: [wide / 2, floor / 2, -floor * 4], far: floor * 5, time, fog: [0, 2.4], reach: floor, edge: floor }
+      }
       const things = [...rooms]
       vampire(things, body, time)
       skull(things, head.q, head.at, size)
@@ -218,16 +230,16 @@ function crypt({ p, room, nave, head: skull, cube, box, bat }) {
       wall.box(-w * 2, -floor * 2 - stone, L, w * 3, -floor * 2, floor)
       rooms = room(rooms, [{ mesh: wall, kind: 1, tone: [.9, 0, 2], brick: stone * 3 }, { mesh: ribs, tone: [1, .04, 2.3] }, { mesh: tiles, kind: 2, tone: [.85, 0, 2.6], brick: stone * 2, dim: false }])
     },
-    ask({ time, mid, half, turn, rise, big, tall, own, less, spin, size, up, since }) {
-      const z = -floor * .34, things = [...rooms, box(-w, floor, -2, w * 2, h * 1.02, 1)], q = around(0, 0, 1, spin)
+    ask({ time, mid, half, turn, rise, big, leans, tall, own, less, spin, head, nods, size, front, out, up, since }) {
+      const z = -floor * .34, things = [...rooms, box(-w, floor, -2, w * 2, h * 1.02, 1)]
       const plank = around(0, 0, 1, turn)
       things.push({ mesh: cube, model: times(spun(plank, mid, floor - rise, z), new Float32Array([half * 2.05, 0, 0, 0, 0, r * .8, 0, 0, 0, 0, tall * .95, 0, 0, r * .4, 0, 1])), tone: [1, .1, 2.6] })
       for (const s of [-1, 1]) things.push({ mesh: cube, model: times(spun(around(0, 0, 1, s * .5), mid, floor - rise * .45, z + s * 2), new Float32Array([rise * .42, 0, 0, 0, 0, rise * 1.1, 0, 0, 0, 0, tall * .5, 0, 0, 0, 0, 1])), tone: [1, .1, 2.3] })
-      coffin(things, [...big, z], turn, tall, false)
-      // The light one flies towards the glass.
-      const at = [own[0] - up * w * .12, own[1], z + up * floor * .42], over = less * .5 + size * .44, lamp = [at[0] + sin(spin) * over, at[1] - cos(spin) * over, at[2]]
-      coffin(things, at, spin, less, true)
-      skull(things, qmul(around(0, 1, 0, sin(time * 1.3) * .25), q), lamp, size)
+      coffin(things, [...big, z], leans, tall, false)
+      // The light one flies towards the glass, and the head with it.
+      const to = [-up * w * .12, 0, z + up * floor * .42 + out], lamp = [head[0] + to[0], head[1], to[2] - out + max(front, out) + size * .1]
+      coffin(things, [own[0] + to[0], own[1], to[2]], spin, less, true)
+      skull(things, qmul(around(0, 1, 0, sin(time * 1.3) * .25), around(0, 0, 1, nods)), lamp, size)
       // What the blow breaks loose
       if (since > 0 && since < 2.6) for (let i = 0; i < 22; i++) {
         const a = i * 2.4, v = floor * (.5 + (i * 7 % 5) * .16), x = big[0] + tall * 1.1 * cos(a * 1.7) + cos(a) * v * .6 * since, y = floor - v * 2 * since + floor * 1.9 * since * since, s = tall * (.05 + (i * 5 % 7) * .02)
@@ -258,21 +270,32 @@ function shaft({ room, vampire, head: skull, sheet, box, cube, bat }) {
       for (const s of [-1, 1]) for (const z of [L + stone * .5, L * .4]) ribs.turned([[top, stone * .42], [low, stone * .42]], 12, () => 1, cx + s * side * .985, z)
       rooms = room(rooms, [{ mesh: wall, kind: 1, tone: [.95, 0, 2], brick: stone * 2.6 }, { mesh: ribs, tone: [1.1, .04, 2.4] }])
     },
-    // Paper coordinates start where the papers do, at `from`.
-    ask({ time, papers, from, each, ends, end, at, body, tall, hands, headAt, tilt, size, lift, lost, line }) {
-      const go = [0, from, 0], things = rooms.map((r) => ({ ...r, model: place3(...go) }))
+    // wall: how far the shaft has gone by. from: where each paper starts, cuts: how long it still is, scraps: what is torn off
+    ask({ time, papers, wall, from, cuts, scraps, each, ends, end, body, tall, hands, headAt, tilt, roll, size, lift, lost, line }) {
+      const go = [0, wall, 0], things = rooms.map((r) => ({ ...r, model: place3(...go) }))
+      const paper = (k, m, begins) => things.push({ mesh: sheet, model: m, kind: 7, tone: [0, k ? 2 : 3, 3, begins], brick: line, wind: ends[k].map((v) => v * each) })
       ends.forEach((list, k) => {
-        const [x0, x1] = [papers[k * 2], papers[k * 2 + 1]], length = list[3] * each + end
-        things.push({ mesh: sheet, model: new Float32Array([x1 - x0, 0, 0, 0, 0, length, 0, 0, 0, 0, 3, 0, x0, from, -4, 1]), kind: 7, tone: [0, k ? 2 : 3, 3], brick: line, wind: [list[0] * each, list[1] * each, list[2] * each, list[3] * each] })
+        const [x0, x1] = [papers[k * 2], papers[k * 2 + 1]], length = min(list[3] * each + end, cuts[k])
+        if (length > 1) paper(k, new Float32Array([x1 - x0, 0, 0, 0, 0, length, 0, 0, 0, 0, 3, 0, x0, from[k], -4, 1]), 0)
       })
+      for (const { k, q, at: [x, y, z], long: high, begins } of scraps) {
+        const wide = papers[k * 2 + 1] - papers[k * 2]
+        paper(k, times(times(spun(q, x, y, z), place3(-wide / 2, -high / 2, 0)), new Float32Array([wide, 0, 0, 0, 0, high, 0, 0, 0, 0, 3, 0, 0, 0, 0, 1])), begins)
+      }
       things.push(box(-w, floor, -1, w * 2, h * 1.02, 1))
       vampire(things, { at: body, tall, lean: 0, sway: sin(time * 1.4) * .05, lift, hands, grip: lost > .5 ? 0 : .5 }, time)
-      skull(things, qmul(around(0, 1, 0, tilt), around(0, 0, 1, sin(time * 1.2) * .05)), headAt, size)
+      skull(things, qmul(around(0, 1, 0, tilt), around(0, 0, 1, sin(time * 1.2) * .05 + roll)), headAt, size)
       for (let i = 0; i < 5; i++) { const a = time * (.6 + i * .13) + i * 1.9; bat(things, w / 2 + cos(a) * w * .42, h * (.12 + .15 * i) + sin(a * 1.6) * h * .1 - lift * h * .12, -h * (.3 + .1 * i), h * .034, sin(time * (15 + i)) * .9) }
       // The light comes from a little behind him, so that he stands out from the walls and the beams pass him.
       return { things, wide: w, high: h, lamp: [headAt[0], headAt[1] - size * .1, headAt[2] - h * .2], far: h * 9, time, fog: [.30, 2.4], reach: h * .85 }
     },
   }
+}
+
+// Where somebody stands on the stairs who has come so far, from 0 to 1: how far from their middle, and how high
+export function climb([, top, land, tread, rise, many], come, last) {
+  const at = min(1, come) * (many + 1), k = min(Math.floor(at), many), t = at - k, rest = many - k
+  return rest < 1 ? [land - tread * .5 + (last - land + tread * .5) * t, top] : [land + tread * (rest - .5 - t), top + (rest - smooth(.05, .6, t)) * rise]
 }
 
 // The stairs: whoever is up first has the light.
@@ -290,8 +313,9 @@ function stairs({ room, vampire, head: skull, cube, ball, cone, box, bat, p }) {
       }
       rooms = room(rooms, [{ mesh: far, tone: [.7, 0, 1.4] }])
     },
-    // steps: [middle, top, half a landing, tread, rise, many, size]; theirs and ours from 0 to 1; since: how long the race is over
-    ask({ time, steps, theirs, ours, night, since, cell }) {
+    // steps: [middle, top, half a landing, tread, rise, many, size]; theirs and ours from 0 to 1; since: how long Chromium's stairs are gone;
+    // carry: how far each is lifted off the stairs; strike: where the head hits, and how much it is there
+    ask({ time, steps, theirs, ours, carry, strike, night, since, cell }) {
       const [mid, top, land, tread, rise, many, size] = steps, back = -h * .62, on = -h * .22, day = night < .5
       const things = [{ mesh: sky, model: new Float32Array([w * 6, 0, 0, 0, 0, h * 6, 0, 0, 0, 0, 1, 0, w / 2, h / 2, -h * 2.2, 1]), kind: 8, tone: [0, 0, 3, night], dim: false }, ...rooms]
       const stone = { tone: [1.1, 0, 2.6] }
@@ -304,20 +328,16 @@ function stairs({ room, vampire, head: skull, cube, ball, cone, box, bat, p }) {
         if (y > h * 1.3) continue
         things.push(box(a, y, back, b, h * 1.4 + y, -3, stone), box(a, y + rise * .36, -4, b, h * 1.4 + y, 0), box(a, y, -4, b, y + rise * .36, 0, { tone: done ? [0, s < 0 ? 3 : 2, 3] : BLACK, dim: false }))
       }
-      const climb = (come, last) => {
-        const at = min(1, come) * (many + 1), k = min(Math.floor(at), many), t = at - k, rest = many - k
-        return rest < 1 ? [land - tread * .5 + (last - land + tread * .5) * t, top] : [land + tread * (rest - .5 - t), top + (rest - smooth(.05, .6, t)) * rise]
-      }
       // He glides, and wears the head once he is up.
-      const [ox, oy] = climb(ours, size * .02), up = ours >= 1, tall = size * 1.02, hs = size * .42, neck = [mid + ox, oy - tall * .985 - hs * .3, on]
-      const rests = [mid, top - size * (1.12 + .03 * sin(time * 1.6)), on], lamp = up ? neck : rests, near_ = min(1, ox / (size * 1.4))
-      const body = { at: [mid + ox, oy, on], tall, sway: up ? sin(time * 2) * .05 : .28, lean: up ? 0 : -.1, grip: up ? 0 : .3, hands: [-1, 1].map((s) => (up
+      const [ox_, oy_] = climb(steps, ours, size * .02), ox = ox_ + carry[1][0], oy = oy_ + carry[1][1], up = ours >= 1, tall = size * 1.02, hs = size * .42, neck = [mid + ox, oy - tall * .985 - hs * .3, on]
+      const rests = [mid, top - size * (1.12 + .03 * sin(time * 1.6)), on], lamp = mix3(up ? neck : rests, [strike[0], strike[1], on + size * .2], strike[2]), near_ = min(1, ox / (size * 1.4))
+      const body = { at: [mid + ox, oy, on], tall, lift: min(1, hypot(...carry[1]) / size), sway: up ? sin(time * 2) * .05 : .28 - limit(carry[1][0] / size, .5), lean: up ? 0 : -.1, grip: up ? 0 : .3, hands: [-1, 1].map((s) => (up
         ? [mid + s * tall * .55, oy - tall * (1.0 + .05 * sin(time * 9 + s)), on + tall * .1]
         : mix3([rests[0] + hs * .6 + (s > 0 ? hs * .3 : 0), rests[1] + s * hs * .3, on], [mid + ox - tall * .5, oy - tall * (.85 + .12 * s + .03 * sin(time * 6 + s)), on + tall * .1], near_))) }
       vampire(things, body, time)
-      skull(things, qmul(around(0, 1, 0, up ? sin(time * 2.4) * .4 : .3 * sin(time * .9)), around(0, 0, 1, sin(time * (up ? 9 : 1.1)) * .06)), lamp, hs)
+      skull(things, qmul(around(0, 1, 0, up ? sin(time * 2.4) * .4 : .3 * sin(time * .9)), around(0, 0, 1, sin(time * (up ? 9 : 1.1)) * .06 + strike[2] * 1.4)), lamp, hs)
       // Somebody bent under a display, whose stairs are gone when he comes too late
-      const [px, py] = climb(theirs, size * .75), fell = max(0, since - .3), x = mid - px, y = py + 4.5 * size * fell * fell, s = size * .84, swing = theirs >= 1 ? 0 : sin(theirs * (many + 1) * PI * 2)
+      const [px, py] = climb(steps, theirs, size * .75), fell = max(0, since - .3), x = mid - px + carry[0][0], y = py + carry[0][1] + 4.5 * size * fell * fell, s = size * .84, kicks = hypot(...carry[0]) > size * .1, swing = kicks ? sin(time * 17) : theirs >= 1 ? 0 : sin(theirs * (many + 1) * PI * 2)
       if (y < h * 1.4) {
         const cloth = { tone: [.5, 0, 1.4], kind: 6 }, bar = (a, b, r) => things.push({ mesh: cone, model: limb([x + a[0] * s, y - a[1] * s, on + (a[2] ?? 0) * s], [x + b[0] * s, y - b[1] * s, on + (b[2] ?? 0) * s], r * s), ...cloth })
         for (const k of [-1, 1]) { const g = swing * k; bar([-.02, .44, k * .05], [.13 + g * .05, .22, k * .06], .075); bar([.13 + g * .05, .22, k * .06], [g * .17, .02 + max(0, g) * .03, k * .06], .05); bar([g * .17 - .03, .025, k * .06], [g * .17 + .13, .02, k * .06], .035) }
@@ -453,6 +473,13 @@ export function game(it) {
     },
     near: (x, y) => { const z = head.at[2], k = 1 - z / eye[2]; return hypot(eye[0] + (head.at[0] - eye[0]) / k - x, eye[1] + (head.at[1] - eye[1]) / k - y) < it.size * .75 },
     take() { go(HELD); idle = 0 },
+    // He has it, and everything flies apart.
+    crown() {
+      go(WORN)
+      flash = 1.4
+      const on = neck()
+      for (const l of it.pieces) { loosen(l); const d = l.at.map((v, i) => v - on[i]), far = hypot(...d) + big * .1; l.v = [d[0] / far * big * 1.6, d[1] / far * big * .8 - big * .9, big * (.2 + .5 * Math.random())]; l.w = [0, 1, 2].map(() => (Math.random() - .5) * 12) }
+    },
     drop() {
       if (does !== HELD) return
       const v = hypot(...head.v), most = big * 4.2
