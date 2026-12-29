@@ -180,6 +180,9 @@ Kept state that isn't a cache:
 
 - **The last frame's layout.** Unchanged boxes keep results and fragment rows; a full layout must give the same. Dropped
   when it grows to three times its first size plus 8,192 rows, or when most of the page is new (`is_mostly_new`).
+- **`cssText` of a rule nobody opened** stands in the row of the rule where a copy of its source stood before. The first look
+  at its parts, or its way out of the sheet, puts the source back. While a Playwright trace is on, 40% of Grafana's reads
+  repeat one.
 - **Reused lists** in layout: 16 paragraphs, 8 line breakers.
 - **A canvas's font**: setting the same font does nothing.
 - **JavaScript strings for atoms** (`Names` in `native/v8/nt_v8_internal.h`): one per atom a script read; names passed to
