@@ -197,6 +197,9 @@ NT_API void nt_v8_limit(nt_v8_rt *, uint32_t ms);
  * run on, however long it takes, 2 stops it, and 3 leaves it to nt_v8_limit. The call comes in the middle of
  * the script and must not touch V8. At first it is 0, which never asks. */
 NT_API void nt_v8_ask(nt_v8_rt *, uint32_t ms);
+/* From now on only the calling thread uses the runtime, until it has freed it. So V8 is entered once, not for each
+ * call. */
+NT_API void nt_v8_stay(nt_v8_rt *);
 /* While a host call waits for something else, such as the network, its time doesn't count. */
 NT_API void nt_v8_hold(nt_v8_rt *, int32_t on);
 /* The group whose host call returned 0 last, once. Otherwise -1. */
@@ -223,6 +226,12 @@ NT_API void nt_v8_park(nt_v8_rt *, uint64_t now);
 NT_API uint64_t nt_v8_text_keep(const uint8_t *bytes, size_t len);
 NT_API void nt_v8_text_read(uint64_t name, uint8_t *out, size_t cap);
 NT_API void nt_v8_text_drop(uint64_t name);
+NT_API uint64_t nt_v8_text_size(uint64_t name);
+// Whether it is UTF-8 without a mark at its start, so that nt_v8_module_kept and nt_v8_ahead_kept can take it as it is.
+// They do the same as nt_v8_module and nt_v8_ahead, which would have to look for equal bytes.
+NT_API int32_t nt_v8_text_is_plain(nt_v8_rt *, uint64_t name);
+NT_API nt_v8_val nt_v8_module_kept(nt_v8_rt *, uint32_t world, uint64_t name, const uint8_t *url, size_t url_len);
+NT_API void nt_v8_ahead_kept(nt_v8_rt *, uint64_t id, uint64_t name, const uint8_t *url, size_t url_len);
 // Gives the empty pages that V8 holds in reserve since the last collection back to the system, on another
 // thread. The next work takes new ones, about 0.2 ms for each MB, so call it when a page is idle.
 NT_API void nt_v8_empty_pool(nt_v8_rt *);
@@ -511,7 +520,7 @@ NT_API void nt_v8_lend_tree(nt_v8_rt *, const nt_v8_tree_node *nodes, size_t cou
                             const nt_v8_attr *attrs, size_t attr_count, const uint8_t *values, size_t len, const uint32_t *ids, size_t id_count,
                             uint32_t rules);
 /* Bits of `rules`, which nt.dom.Doc.lent_rules explains. */
-enum { NT_V8_XML_APART = 1, NT_V8_XML_SHOWN = 2, NT_V8_SPACED = 4, NT_V8_LEFT = 8 };
+enum { NT_V8_XML_APART = 1, NT_V8_XML_SHOWN = 2, NT_V8_SPACED = 4, NT_V8_LEFT = 8, NT_V8_SEVERAL = 16 };
 /* The answer to a call with NT_V8_QUICK in its operation, which the shim makes for members that
  * nt_v8_quicken names. Its arguments are bare: a node has only its id, and a text was a string already.
  * Without this answer the host must have changed nothing, and the shim makes the ordinary call. */

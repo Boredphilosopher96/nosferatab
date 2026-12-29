@@ -43,10 +43,13 @@ Nearly all of Playwright works.
 | **Memory**, an agent session | 166–235 MB | **15–19 MB**\* |
 | Memory, Vite dev loop | 196 MB | 81 MB\* |
 | Memory, Grafana's own tests | 3,227 MB | 1,567 MB\* |
+| Memory, Base UI's own tests | 1,803 MB | 646 MB\*\* |
 | **Context**, same four agent tasks (vs Playwright MCP) | 5,545 tokens | **1,710 tokens**\* |
 | **Speed**, a Playwright CI suite | 6.37 s | **3.18 s**\* |
 | Speed, the same on one CPU | 21.1 s | 9.3 s\*\* |
 | Speed, Grafana's own tests | 43.8 s | 27.4 s\* |
+| Speed, React Flow's own tests | 54 s | 25 s\*\* |
+| Speed, Base UI's own tests | 141 s | 135 s\*\* |
 | Speed, Superset's own tests | 423 s | 379 s\*\* |
 
 ## Drawn like Chromium
@@ -74,8 +77,9 @@ Scraping, everyday browsing, WebRTC, Web Audio, WebGPU or decoded video.
 ## We ran these. Check them yourself.
 
 \* M1 Max, 32 GB. \*\* Linux x86-64, 4 cores. All against Chromium 161; context against Playwright's MCP server on the
-same four agent tasks. The CI suite is our sample app; Grafana and Superset run their own Playwright tests,
-Grafana's with 6 workers.
+same four agent tasks. The CI suite is our sample app; the others run their own tests, Grafana's with 6 workers and
+Base UI's 16,354 in Vitest's browser mode. Base UI and React Flow were measured with a build shortly before 0.1.4, one
+CPU with 0.1.3, Grafana with 0.1.2, the rest on 27 and 28 December 2026.
 [Every figure, and how to rerun it](docs/performance.md#figures-in-the-readme).
 
 ## More

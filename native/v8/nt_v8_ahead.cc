@@ -192,19 +192,18 @@ bool nt_ahead_take(nt_v8_rt *rt, const std::shared_ptr<const SharedText> &shared
   return is_done;
 }
 
-extern "C" {
-void nt_v8_ahead(nt_v8_rt *rt, uint64_t id, const uint8_t *text, size_t len, const uint8_t *url, size_t url_len, int32_t module) {
+// `name` is that of nt_v8_text_keep, or 0.
+static void start_ahead(nt_v8_rt *rt, uint64_t id, uint64_t name, const uint8_t *text, size_t len, const uint8_t *url, size_t url_len, int32_t module) {
   // Scripts with bytecode from an earlier run don't need it, and a recording wants to know what ran.
   if (most_threads() < 1 || len < NT_V8_LONG_SCRIPT || nt_recording() || nt_v8_code_wanted(rt, len, url, url_len, 1, module)) return;
   std::string_view from(reinterpret_cast<const char *>(url), url_len);
-  for (const Known &k : rt->known)
-    if (k.script.IsEmpty() == bool(module) && k.url == from) return;
+  if (rt->known.has(from, module)) return;
   Enter e(rt);
   // What nobody came for.
   size_t all = len;
   for (Ahead *a : rt->ahead) all += a->text.size();
   if (all > kMostText) nt_ahead_forget(rt);
-  auto *a = new Ahead(rt->iso, id, module, nt_share_text(rt, text, len), {reinterpret_cast<const char *>(text), len});
+  auto *a = new Ahead(rt->iso, id, module, name ? nt_kept_text(rt, name) : nt_share_text(rt, text, len), {reinterpret_cast<const char *>(text), len});
   if (!a->task) { delete a; return; }
   rt->ahead.push_back(a);
   Queue &q = queue();
@@ -212,6 +211,11 @@ void nt_v8_ahead(nt_v8_rt *rt, uint64_t id, const uint8_t *text, size_t len, con
   // The longest first, or the others would all be done and wait for it.
   q.jobs.insert(std::find_if(q.jobs.begin(), q.jobs.end(), [&](Ahead *b) { return b->text.size() < a->text.size(); }), a);
   if (q.threads < most_threads() && start_thread()) q.threads++;
+}
+extern "C" {
+void nt_v8_ahead(nt_v8_rt *rt, uint64_t id, const uint8_t *text, size_t len, const uint8_t *url, size_t url_len, int32_t module) { start_ahead(rt, id, 0, text, len, url, url_len, module); }
+void nt_v8_ahead_kept(nt_v8_rt *rt, uint64_t id, uint64_t name, const uint8_t *url, size_t url_len) {
+  if (auto text = nt_kept_text(rt, name)) start_ahead(rt, id, name, reinterpret_cast<const uint8_t *>(text->bytes.data()), text->bytes.size(), url, url_len, 1);
 }
 int32_t nt_v8_is_ahead(nt_v8_rt *rt, uint64_t id, uint32_t wait_us) {
   for (Ahead *a : rt->ahead) {
