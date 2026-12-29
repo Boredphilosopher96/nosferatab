@@ -7,6 +7,8 @@
   in Chromium.
 - Short modules stay compiled for the next `iframe` too, not only those over 16 kB.
 - Reading sizes, styles and texts in an `iframe` takes a third to two thirds less time.
+- Styles, layout, painting and traces do less work that nobody reads: 14 of Grafana's Playwright tests and the tests of
+  react-data-grid take 4% less processor time on Linux.
 - **Shorter Playwright runs:** `nosferatab quick -- npx playwright test` starts Playwright's workers ahead of need. On Linux with
   4 workers two tests take 1.9 s instead of 2.5, and a suite of 27 takes 12% less. Long suites gain about half a second.
 
