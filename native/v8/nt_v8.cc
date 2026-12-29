@@ -4323,6 +4323,9 @@ int nt_cores() {
   return all;
 }
 
+// ICU's, which V8 has inside. The number is that of its version.
+const char *nt_own_locale() NT_SYMBOL("uloc_getDefault_78");
+
 extern "C" {
 
 int32_t nt_v8_cores(void) { return nt_cores(); }
@@ -4342,7 +4345,8 @@ void nt_v8_init(const uint8_t *flags, size_t flags_len, int32_t workers) {
     // too. V8 has dropped this by 16.1, so the flag goes at that pin.
     // Pages that a collection empties go back to the system after 2 to 4 s, not 8 to 16. A busy page
     // collects every few seconds and would hold as many empty pages as full ones. See also nt_v8_empty_pool.
-    v8::V8::SetFlagsFromString("--min-semi-space-size=4 --no-allocation-site-pretenuring --memory-pool-timeout=2");
+    // V8's threads would run a task each to free what they compiled with. The page's own thread does it as cheaply.
+    v8::V8::SetFlagsFromString("--min-semi-space-size=4 --no-allocation-site-pretenuring --memory-pool-timeout=2 --no-maglev-destroy-on-background");
     if (flags_len) v8::V8::SetFlagsFromString(reinterpret_cast<const char *>(flags), flags_len);
     g_platform = v8__Platform__NewUnprotectedDefaultPlatform(workers ? workers : std::min(nt_cores(), 16), false);
     take_over_clock(g_platform);
@@ -4928,12 +4932,13 @@ static bool collect_worlds(nt_v8_rt *rt, size_t most) {
 // other threads and stops for the end alone. It has to keep up: once that much more has piled up, all else waits.
 static constexpr size_t kTooMuchLitter = 192 << 20, kSmallHeap = 40 << 20;
 static bool clear_worlds(nt_v8_rt *rt, size_t most) {
+  if (!rt->litter) return false;
   size_t now = heap_size(rt), clean = rt->unlittered, enough = clean + std::max(most, std::min(clean, kMuchLitter));
   // Below this a whole collection is over sooner than V8's threads would be.
   // And only a whole one drops old code.
   if (now < kSmallHeap || now >= clean + kTooMuchLitter || has_old_code(rt, clean)) return collect_worlds(rt, most);
   // What V8 marks already counts the closed world as alive. The next pause comes back to it.
-  if (!rt->litter || rt->is_marking || now < enough) return false;
+  if (rt->is_marking || now < enough) return false;
   rt->iso->ContextDisposedNotification(v8::ContextDependants::kSomeDependants);
   nt_v8_start_marking(rt);
   rt->clears = enough;
@@ -5081,6 +5086,14 @@ void nt_v8_share(nt_v8_rt *rt, uint32_t from, uint32_t to) {
   w->friend_of = rt->worlds[from].get();
   w->friend_token.Reset();
   if (!w->context.IsEmpty()) make_friends(rt, w);
+}
+int32_t nt_v8_speaks(nt_v8_rt *rt, const uint8_t *name, size_t len) {
+  nt_awake(rt);
+  // As Isolate::DefaultLocale has it. That returns a string of V8's own C++ library.
+  std::string own = nt_own_locale();
+  if (own == "en_US_POSIX" || own == "c") own = "en_US";
+  std::replace(own.begin(), own.end(), '_', '-');
+  return own == std::string_view(reinterpret_cast<const char *>(name), len);
 }
 void nt_v8_share_memory(nt_v8_rt *rt, uint32_t world) {
   Enter e(rt);
