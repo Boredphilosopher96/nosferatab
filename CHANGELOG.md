@@ -3,6 +3,9 @@
 ## 0.1.4
 
 - After a pause a frame comes before the timers set later than it, as in Chromium.
+- `submit` events of a form in a shadow tree stay in it.
+- A number field at 0.3 steps down by 0.1 to 0, not to -5.55e-17. Sliders round tiny steps the same way as Chromium.
+- `vi.spyOn` and the like work on methods such as `getAnimations` before their first use.
 
 ## 0.1.3
 

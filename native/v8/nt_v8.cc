@@ -2056,9 +2056,10 @@ void function_called(const v8::FunctionCallbackInfo<Value> &info) {
 
 // ---- late members
 //
-// Some of what a page has is written in JavaScript. A stand-in, which is a getter and a setter, takes the
-// place of each such member until a script first touches one. Then the host runs the script that makes the
-// whole group. So a page pays only for what it uses, and a new world has nothing to run.
+// Some of what a page has is written in JavaScript. A stand-in takes the place of each such member until a
+// script first touches one. Then the host runs the script that makes the whole group. So a page pays only for
+// what it uses, and a new world has nothing to run. For a getter the stand-in is a getter and a setter. For all
+// else it is V8's lazy property, which looks like the value to whoever asks for its descriptor, as spies do.
 
 Method *late_of(nt_v8_rt *rt, Local<Value> data) { return &rt->methods[data.As<v8::Uint32>()->Value()]; }
 Local<v8::Object> holder_of(World *w, const Method &m) {
@@ -2071,6 +2072,7 @@ Local<v8::Object> holder_of(World *w, const Method &m) {
 }
 // Whether a property is still the stand-in of `m`, given its descriptor.
 bool is_stand_in(nt_v8_rt *rt, Local<v8::Context> cx, Local<Value> desc, const Method *m) {
+  if (!m->getter) return false;
   Local<Value> get;
   if (!desc->IsObject() || !desc.As<v8::Object>()->Get(cx, literal(rt->iso, "get")).ToLocal(&get) || !get->IsFunction()) return false;
   if (get.As<v8::Function>()->ScriptId() != v8::UnboundScript::kNoScriptId) return false;  // of a page
@@ -2135,8 +2137,14 @@ void load_late(World *w, uint32_t group) {
     Local<v8::Object> holder = holder_of(w, *m);
     Local<v8::String> key = literal(iso, m->name);
     Local<Value> desc;
-    if (holder.IsEmpty() || !holder->GetOwnPropertyDescriptor(cx, key).ToLocal(&desc)) continue;
-    if (!is_stand_in(rt, cx, desc, m)) theirs.push_back({holder, key, desc});
+    if (holder.IsEmpty()) continue;
+    // Asks late_wanted, if that is still there.
+    rt->probe = !m->getter;
+    rt->probed = nullptr;
+    bool is_there = holder->GetOwnPropertyDescriptor(cx, key).ToLocal(&desc);
+    rt->probe = false;
+    if (!is_there) continue;
+    if (rt->probed != m && !is_stand_in(rt, cx, desc, m)) theirs.push_back({holder, key, desc});
     (void)holder->Delete(cx, key);
     // The script can build on what the host has under the same name.
     define_members(w, holder, m->iface, m->name);
@@ -2176,14 +2184,27 @@ void late_get(const v8::FunctionCallbackInfo<Value> &info) {
   if (info.This()->Get(cx, literal(iso, m->name)).ToLocal(&v)) info.GetReturnValue().Set(v);
   rt->late_now = outer;
 }
-// The value of a global that its group's function makes. V8 asks once, unless a page has put something in its place.
+// The value of a late member. V8 asks once, unless a page has put something in its place, and keeps the answer.
 void late_wanted(Local<v8::Name> name, const v8::PropertyCallbackInfo<Value> &info) {
   v8::Isolate *iso = info.GetIsolate();
-  const Method *m = late_of(static_cast<nt_v8_rt *>(iso->GetData(0)), info.Data());
+  auto *rt = static_cast<nt_v8_rt *>(iso->GetData(0));
+  const Method *m = late_of(rt, info.Data());
+  if (rt->probe) { rt->probed = m; return; }
   Local<v8::Context> cx;
   World *w = info.Holder()->GetCreationContext(iso).ToLocal(&cx) ? world_of(cx) : nullptr;
   if (!w) return;
   load_late(w, uint32_t(m->constant));
+  if (!m->each) {
+    v8::Context::Scope cs(cx);
+    Local<v8::Object> holder = holder_of(w, *m);
+    Local<Value> v;
+    if (holder.IsEmpty() || !holder->Get(cx, name).ToLocal(&v)) return;
+    info.GetReturnValue().Set(v);
+    // V8 puts the answer in place of the lazy property and stops the program if that is gone.
+    (void)holder->Delete(cx, name);
+    (void)holder->SetLazyDataProperty(cx, name, late_wanted, info.Data(), m->enumerable ? v8::None : v8::DontEnum);
+    return;
+  }
   Local<Value> args[] = {name}, v;
   auto maker = w->makers.find(uint32_t(m->constant));
   if (maker != w->makers.end() && maker->second.Get(iso)->Call(cx, v8::Undefined(iso), 1, args).ToLocal(&v)) info.GetReturnValue().Set(v);
@@ -3438,6 +3459,7 @@ bool is_touch(const std::string &name) { return name.starts_with("ontouch"); }
 void add_stand_in(nt_v8_rt *rt, const Method &m, Local<v8::ObjectTemplate> to) {
   v8::Isolate *iso = rt->iso;
   Local<v8::Integer> self = v8::Integer::NewFromUnsigned(iso, m.at);
+  if (!m.getter) return to->SetLazyDataProperty(literal(iso, m.name), late_wanted, self, m.enumerable ? v8::None : v8::DontEnum);
   auto half = [&](v8::FunctionCallback f, const char *what, int length) {
     Local<v8::FunctionTemplate> h = v8::FunctionTemplate::New(iso, f, self, {}, length, v8::ConstructorBehavior::kThrow);
     h->SetClassName(literal(iso, what + m.name));
@@ -3517,8 +3539,7 @@ Local<v8::FunctionTemplate> template_of(nt_v8_rt *rt, size_t iface) {
     if (is_touch(m->name)) continue;
     Local<v8::String> key = literal(iso, m->name);
     if (m->kind == NT_V8_LATE) {
-      if (is_window && m->each) t->InstanceTemplate()->SetLazyDataProperty(key, late_wanted, v8::Integer::NewFromUnsigned(iso, m->at), m->enumerable ? v8::None : v8::DontEnum);
-      else add_stand_in(rt, *m, is_window ? t->InstanceTemplate() : proto);
+      add_stand_in(rt, *m, is_window ? t->InstanceTemplate() : proto);
       continue;
     }
     if (m->kind == NT_V8_CONSTANT) {
@@ -4439,6 +4460,7 @@ int32_t nt_v8_member(nt_v8_rt *rt, uint32_t iface, uint32_t kind, uint32_t op, c
     std::string_view how(reinterpret_cast<const char *>(args), args_len);
     m.enumerable = how.find('e') != how.npos;
     m.each = how.find('f') != how.npos;
+    m.getter = how.find('g') != how.npos;
     args_len = 0;
   }
   if (kind == NT_V8_GETTER && args_len) {
