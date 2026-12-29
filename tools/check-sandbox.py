@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Checks the sandbox of a built nosferatab from outside: what must work inside it, what must not, and
-what it costs. On macOS, sign it with tools/sign-mac.sh first. It writes only below ./out
+what it costs, on macOS and Linux. On macOS, sign it with tools/sign-mac.sh first. It writes only below ./out
 and uses made-up files and no secrets. Only on GitHub's machines does it ask the Keychain, for a key that isn't there.
 
     tools/check-sandbox.py out/nosferatab [--online]
@@ -14,7 +14,7 @@ program = os.path.abspath(sys.argv[1])
 is_mac = sys.platform == "darwin"
 root = pathlib.Path("out/sandbox-check").resolve()
 # The sandbox leaves /tmp and $TMPDIR open, so nothing below them could show that a folder is closed.
-if is_mac and root.is_relative_to("/private/tmp"):
+if root.is_relative_to("/private/tmp") or root.is_relative_to("/tmp"):
     sys.exit("check-sandbox: this checkout is below /tmp, which the sandbox leaves open. Run it from another folder.")
 shutil.rmtree(root, ignore_errors=True)
 work, outside = root / "work", root / "outside"
@@ -201,16 +201,15 @@ check("a download is saved under its number, as Playwright asks", state == "comp
 d.ask("Browser.setDownloadBehavior", behavior="allow", downloadPath=str(saved), eventsEnabled=True)
 state, guid, path = d.download(session, "new.csv")
 check("or under its own name", state == "completed" and path == saved / "new.csv" and path.read_text() == "new", f"{state} {path}")
-if is_mac:
-    for name, was in [("package.json", None), ("code.sh", None), ("old.csv", "old"), ("old.js", "old"), ("macros.xls", None)]:
-        if was:
-            (saved / name).write_text(was)
-        state, guid, path = d.download(session, name)
-        now = (saved / name).read_text() if (saved / name).exists() else None
-        check(f"a download can't {'replace' if was else 'make'} {name}, and is kept under its number", state == "completed" and path == saved / guid and path.read_text() == "new" and now == was, f"{state} {path} {now}")
-    d.ask("Browser.setDownloadBehavior", behavior="allowAndName", downloadPath=str(outside), eventsEnabled=True)
-    state, guid, path = d.download(session, "a.csv")
-    check("no download is saved elsewhere", state == "canceled" and not (outside / guid).exists() and not (outside / f"{guid}.crdownload").exists(), f"{state} {path}")
+for name, was in [("package.json", None), ("code.sh", None), ("old.csv", "old"), ("old.js", "old"), ("macros.xls", None)]:
+    if was:
+        (saved / name).write_text(was)
+    state, guid, path = d.download(session, name)
+    now = (saved / name).read_text() if (saved / name).exists() else None
+    check(f"a download can't {'replace' if was else 'make'} {name}, and is kept under its number", state == "completed" and path == saved / guid and path.read_text() == "new" and now == was, f"{state} {path} {now}")
+d.ask("Browser.setDownloadBehavior", behavior="allowAndName", downloadPath=str(outside), eventsEnabled=True)
+state, guid, path = d.download(session, "a.csv")
+check("no download is saved elsewhere", state == "canceled" and not (outside / guid).exists() and not (outside / f"{guid}.crdownload").exists(), f"{state} {path}")
 if is_mac:
     # Nobody who follows the rules makes a link, so this tries rules of the same shape by themselves.
     here = f'(subpath "{work}")'
@@ -220,8 +219,7 @@ if is_mac:
     made = subprocess.run(["sandbox-exec", "-p", rule, "bash", "-c", "echo a > plain.txt; mkdir folder; mv plain.txt moved.csv; ln -s /etc link.csv"], cwd=work, capture_output=True, text=True)
     check("the rule against links stops only links", (work / "moved.csv").is_file() and (work / "folder").is_dir() and not (work / "link.csv").is_symlink(), made.stderr)
 check("and it ends well under a driver", d.end() == 0, d.words)
-if is_mac:
-    check("the log says why", "a download was not saved: can't write in" in d.words and "--files=DIR" in d.words, d.words)
+check("the log says why", "a download was not saved: can't write in" in d.words and "--files=DIR" in d.words, d.words)
 # As with `outputDir: '../outside/results'` in a repository that holds more than the working folder.
 (work / ".git").rename(root / ".git")
 d = Driver()
@@ -229,16 +227,15 @@ results = outside / "results"
 session = d.page(results)
 state, guid, path = d.download(session, "a.sh")
 check("a download is saved in the rest of the repository", state == "completed" and path == results / guid and path.read_text() == "new", f"{state} {path}")
-if is_mac:
-    d.ask("Browser.setDownloadBehavior", behavior="allowAndName", downloadPath=str(root / ".git" / "index.lock"), eventsEnabled=True)
-    state, guid, path = d.download(session, "a.csv")
-    check("but nothing in git's own folder", state == "canceled" and not list((root / ".git").iterdir()), f"{state} {path}")
-    d.ask("Browser.setDownloadBehavior", behavior="allow", downloadPath=str(results), eventsEnabled=True)
-    state, guid, path = d.download(session, "b.csv")
-    check("and only under its number", path == results / guid and not (results / "b.csv").exists(), f"{state} {path}")
-    d.ask("Page.navigate", session, url=(outside / "private.html").as_uri())
-    title = d.ask("Runtime.evaluate", session, expression="document.title").get("result", {}).get("value")
-    check("and nothing there can be read", title != "private", title)
+d.ask("Browser.setDownloadBehavior", behavior="allowAndName", downloadPath=str(root / ".git" / "index.lock"), eventsEnabled=True)
+state, guid, path = d.download(session, "a.csv")
+check("but nothing in git's own folder", state == "canceled" and not list((root / ".git").iterdir()), f"{state} {path}")
+d.ask("Browser.setDownloadBehavior", behavior="allow", downloadPath=str(results), eventsEnabled=True)
+state, guid, path = d.download(session, "b.csv")
+check("and only under its number", path == results / guid and not (results / "b.csv").exists(), f"{state} {path}")
+d.ask("Page.navigate", session, url=(outside / "private.html").as_uri())
+title = d.ask("Runtime.evaluate", session, expression="document.title").get("result", {}).get("value")
+check("and nothing there can be read", title != "private", title)
 d.end()
 shutil.rmtree(results, ignore_errors=True)
 (root / ".git").rename(work / ".git")
@@ -266,24 +263,33 @@ if is_mac:
             check("the loader takes no orders from outside", r.returncode == 0 and "dyld" not in r.stderr, f"{protection} {r.stderr[:200]}")
     else:
         check("the loader takes no orders from outside", False, "the program isn't signed for that; run tools/sign-mac.sh on it first")
-    said, good = a.tool("open", url=str(outside / "private.html"))
-    check("a file elsewhere stays closed", not good, said)
-    said, good = a.tool("open", url="/private/etc/zshrc")
-    check("a file of the system that nothing needs stays closed", not good, said)
-    said, good = a.tool("open", url=str([*home.glob("rules/*"), home][0]))
-    check("nosferatab's own folder is closed, also to the first start, which makes it", not good, said)
-    a.tool("open", url="page.html")
-    for name, path in [("elsewhere", outside / "shot.png"), ("with another ending", work / "package.json")]:
-        said, good = a.tool("screenshot", path=str(path))
-        check(f"nothing is written {name}", not good and not path.exists(), said)
-    check("it ends well", a.end() == 0)
-    b = Agent("--files", str(outside))
-    said, good = b.tool("open", url=str(outside / "private.html"))
-    check("--files opens a folder", good, said)
-    b.end()
-else:
-    a.end()
-    print("--    there is no sandbox on this system, so nothing is closed")
+
+said, good = a.tool("open", url=str(outside / "private.html"))
+check("a file elsewhere stays closed", not good, said)
+said, good = a.tool("open", url="/private/etc/zshrc" if is_mac else "/etc/shadow")
+check("a file of the system that nothing needs stays closed", not good, said)
+said, good = a.tool("open", url=str([*home.glob("rules/*"), home][0]))
+check("nosferatab's own folder is closed, also to the first start, which makes it", not good, said)
+a.tool("open", url="page.html")
+for name, path in [("elsewhere", outside / "shot.png"), ("with another ending", work / "package.json")]:
+    said, good = a.tool("screenshot", path=str(path))
+    check(f"nothing is written {name}", not good and not path.exists(), said)
+check("it ends well", a.end() == 0)
+b = Agent("--files", str(outside))
+said, good = b.tool("open", url=str(outside / "private.html"))
+check("--files opens a folder", good, said)
+b.end()
+
+if not is_mac:
+    # What code in the process could try, and scripts can't.
+    trial, guard = root / "trial", pathlib.Path(__file__).resolve().parent.parent / "native/guard"
+    (trial / "closed").mkdir(parents=True)
+    (trial / "a.txt").write_text("a")
+    (trial / "closed/key").write_text("k")
+    (trial / "link").symlink_to("closed/key")
+    subprocess.run(["clang", "-O2", "-Wall", "-Wextra", "-Werror", guard / "wall_check.c", guard / "nt_wall.c", "-lpthread", "-o", root / "wall_check"], check=True)
+    r = subprocess.run([root / "wall_check"], cwd=trial, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+    check("code that took over the process doesn't get out", r.returncode == 0 and r.stdout == "held\n", r.stdout + r.stderr)
 
 (work / "blank.html").write_text("")
 

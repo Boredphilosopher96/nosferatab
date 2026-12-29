@@ -58,11 +58,24 @@ priv fn room_for(walls: Walls, outs: [str], listens: bool, rules: view str) -> n
     // Or a page could put another translation there for the next start.
     if !rules.is_empty() { closed.push(rules.to_owned()) }
     if !home.is_empty() { closed.push("${nt.guard.data_home(home, std.sys.Env.var("XDG_DATA_HOME") ?? "")}/nosferatab") }
-    nt.guard.Room { read: open.clone(), pictures: move open, downloads: if repository.is_empty() { [] } else { [move repository] }, reports: move reports, closed: move closed, listens, home: move home }
+    let system: Vec<str> = []
+    if std.os.target() is .Linux {
+        for name in SYSTEM_VARIABLES { if std.sys.Env.var(name) is .Some(f) && !f.is_empty() { system.push(real_place(f)) } }
+        if !home.is_empty() { for f in FONT_FOLDERS { system.push(real_place("$home/$f")) } }
+        system.retain({ f => !f.is_empty() })
+    }
+    nt.guard.Room { system: move system, read: open.clone(), pictures: move open, downloads: if repository.is_empty() { [] } else { [move repository] }, reports: move reports, closed: move closed, listens, home: move home }
 }
+
+/// Name files or folders of certificates and font settings.
+priv const SYSTEM_VARIABLES: [str; 4] = ["SSL_CERT_FILE", "SSL_CERT_DIR", "FONTCONFIG_FILE", "FONTCONFIG_PATH"]
+priv const FONT_FOLDERS: [str; 4] = [".fonts", ".local/share/fonts", ".config/fontconfig", ".cache/fontconfig"]
 
 /// A sandbox that this process is about to enter.
 struct Doors {
+    /// On a Linux that has no way to close them, open pages all the same and say so. A gVisor or an older kernel is
+    /// common in the cloud, and there the machine around it is thrown away.
+    priv is_lenient: bool = false
     /// Nothing will be closed: someone asked for that, or this system has no sandbox.
     priv stay_open: bool
     priv policy: str
@@ -85,9 +98,18 @@ priv fn prepare_doors(walls: Walls, out: view str, notes: view str, listens: boo
     if !out.is_empty() { let _ = try std.sys.Fs.make_dir_all(out) }
     let dir = rules_dir()
     let room = room_for(walls, [out.to_owned(), notes.to_owned()], listens, dir)
-    let ready: Result<Doors, nt.guard.GuardError> = try { doors_for(room.policy()?, room.grants()?, dir)? }
+    let ready: Result<Doors, nt.guard.GuardError> = try {
+        if std.os.target() is .Linux { linux_doors(room.lines()?, !walls.strict) } else { doors_for(room.policy()?, room.grants()?, dir)? }
+    }
     if ready is .Err(_) { tell_no_sandbox() }
     ready.ok()
+}
+
+/// Nothing is translated on Linux, but a helper process starts.
+priv fn linux_doors(policy: view str, is_lenient: bool) -> Doors needs { nt.guard.Native } {
+    // If it fails, entering says so.
+    let _ = try nt.guard.translate(policy)
+    Doors { stay_open: false, is_lenient, policy: if is_lenient { "M\n$policy" } else { policy.to_owned() }, translated: [], grants: [], dir: "", name: "" }
 }
 
 /// `dir` is where translations are kept, or empty.
@@ -101,6 +123,13 @@ priv fn doors_for(move policy: str, move grants: Vec<str>, move dir: str) -> Doo
 /// Enters the sandbox. A kept translation that the system refuses is made anew.
 fn Doors.close(move d: Doors) needs { std.sys.Fs, std.sys.Random, nt.guard.Native } fails { nt.guard.GuardError } {
     if d.stay_open { return }
+    if std.os.target() is .Linux {
+        let entered: Result<(), nt.guard.GuardError> = try nt.guard.enter(std.bytes.of_str(d.policy), [])
+        if entered.is_ok() { return }
+        // The person has been told.
+        if !d.is_lenient || nt.guard.is_confined() { fail .Failed }
+        return
+    }
     if !d.translated.is_empty() {
         let entered: Result<(), nt.guard.GuardError> = try nt.guard.enter(d.translated, d.grants)
         if entered.is_ok() { return }
@@ -146,11 +175,11 @@ priv fn start_scripting(move doors: Doors) -> Option<Scripting> needs { std.sys.
     .None
 }
 
-priv fn confine_keeper(dir: view str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, nt.guard.Native } { confine(try nt.guard.keeper_policy(real_place(dir))) }
+priv fn confine_keeper(dir: view str, is_lenient: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, nt.guard.Native } { confine(try nt.guard.keeper_policy(real_place(dir)), is_lenient) }
 priv fn confine_compiler(dir: view str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, nt.guard.Native } {
-    if !confine(try nt.guard.compiler_policy(real_place(dir))) { return false }
+    if !confine(try nt.guard.compiler_policy(real_place(dir)), true) { return false }
     // So that a mistake in the policy, or another reading of it by a later system, can't go unnoticed.
-    if nt.guard.has_sandbox() && !nt.guard.has_no_network() {
+    if nt.guard.is_confined() && !nt.guard.has_no_network() {
         std.sys.Stdio.eprintln("nosferatab: the sandbox leaves the network open, so nothing was compiled")
         return false
     }
@@ -159,9 +188,9 @@ priv fn confine_compiler(dir: view str) -> bool needs { std.sys.Env, std.sys.Fs,
 
 
 /// Enters a sandbox that has no grants. A person is told when that fails.
-priv fn confine(move policy: Result<str, nt.guard.GuardError>) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, nt.guard.Native } {
+priv fn confine(move policy: Result<str, nt.guard.GuardError>, is_lenient: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, nt.guard.Native } {
     if !nt.guard.has_sandbox() { return true }
-    let done: Result<(), nt.guard.GuardError> = try { doors_for((move policy)?, [], rules_dir())?.close()? }
+    let done: Result<(), nt.guard.GuardError> = try { if std.os.target() is .Linux { linux_doors(policy?, is_lenient) } else { doors_for((move policy)?, [], rules_dir())? }.close()? }
     if done.is_err() { tell_no_sandbox() }
     done.is_ok()
 }

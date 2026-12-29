@@ -6,6 +6,7 @@
   passwords and tokens.
 - **Keep a failure**: `mock` with `keep` repeats a real answer without the server, also in the test that `test` writes.
 - **Retries and timeouts**: `mock` with `times` fails only so often, and `delay` answers late.
+- **Linux:** pages run in a sandbox there too, from Linux 5.9 on.
 
 ## 0.1.1
 

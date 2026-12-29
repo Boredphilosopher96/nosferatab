@@ -31,6 +31,8 @@
 #include <sys/epoll.h>
 #include <sys/prctl.h>
 #include <sys/random.h>
+
+#include "nt_wall.h"
 #endif
 
 extern char **environ;
@@ -710,6 +712,12 @@ static void *translate(void *unused) {
 }
 #endif
 
+static struct { void (*begin)(void), (*wait)(void); int is_begun; } early;
+void nt_guard_use_early(void (*begin)(void), void (*wait)(void)) {
+  early.begin = begin;
+  early.wait = wait;
+}
+
 int32_t nt_guard_translate(const uint8_t *policy, size_t policy_len) {
 #ifdef __APPLE__
   if (translation.begun) return NT_GUARD_FAILED;
@@ -722,8 +730,13 @@ int32_t nt_guard_translate(const uint8_t *policy, size_t policy_len) {
   translation.begun = 1;
   return NT_GUARD_OK;
 #else
-  (void)policy, (void)policy_len;
-  return NT_GUARD_UNSUPPORTED;
+  int bad = nt_wall_start();
+  /* Only the rules of a process with pages have P. */
+  if (early.begin && policy_len && memmem(policy, policy_len, "\nP ", 3)) {
+    early.begin();
+    early.is_begun = 1;
+  }
+  return bad ? NT_GUARD_FAILED : NT_GUARD_OK;
 #endif
 }
 
@@ -760,8 +773,12 @@ int32_t nt_guard_enter(const uint8_t *translated, size_t len) {
   struct profile p = {NULL, translated, len};
   return apply && len && apply(&p) == 0 ? NT_GUARD_OK : NT_GUARD_FAILED;
 #else
-  (void)translated, (void)len;
-  return NT_GUARD_UNSUPPORTED;
+  const char *why;
+  if (early.is_begun) early.wait();
+  if (nt_wall_enter((const char *)translated, len, &why) == 0) return NT_GUARD_OK;
+  int goes_on = !nt_wall_is_entered() && len > 1 && translated[0] == 'M';
+  fprintf(stderr, "nosferatab: no sandbox, because %s%s\n", why, goes_on ? ". Open only pages that you trust" : "");
+  return NT_GUARD_FAILED;
 #endif
 }
 
@@ -837,7 +854,13 @@ int32_t nt_guard_is_denied(int32_t what, const uint8_t *name_text, size_t name_l
   /* -1 means that it did not understand the question. */
   return denied == 1;
 #else
-  (void)what, (void)name_text, (void)name_len;
-  return 0;
+  if (what == 0 || what == 4) return nt_wall_is_entered();
+  char *name = text(name_text, name_len);
+  if (what == 3) execve("/", (char *[]){NULL}, (char *[]){NULL});
+  int fd = what == 3 ? -1 : open(name, what == 1 ? O_RDONLY | O_CLOEXEC : O_WRONLY | O_CLOEXEC);
+  int denied = fd < 0 && errno == (what == 3 ? EPERM : EACCES) && nt_wall_is_entered();
+  if (fd >= 0) close(fd);
+  free(name);
+  return denied;
 #endif
 }
