@@ -12,6 +12,11 @@
 - Scripts read `document.body` and call `getElementById` up to ten times as fast. Names that `document` doesn't have, which
   Grafana reads by the thousand, no longer slow down with the size of the page.
 - Pages opened at the same moment each get a thread of their own, so test files that run side by side don't wait for each other.
+- **Vitest's browser mode**: frames come without a wait. The 16,354 tests of Base UI take 135 s on Linux, 230 s with 0.1.3 and
+  141 s in Chromium.
+- A page that waits for a slow server no longer keeps a processor busy. In a Playwright suite on Linux the browser takes 8% less
+  processor time than 0.1.3.
+- Timers in an `iframe` no longer come up to 30 ms late after a click or a key.
 
 ## 0.1.3
 

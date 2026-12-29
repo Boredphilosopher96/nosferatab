@@ -1,0 +1,155 @@
+Since the inspector is attached, V8 found the source position and name of each frame when an Error was made, and
+few are ever shown to it. In react-data-grid's tests that was 9% of the browser's processor time. Now the frames stay as they
+were captured, and are worked out when the inspector asks for them, or when a script has read or set `stack`.
+
+diff --git a/src/execution/isolate.cc b/src/execution/isolate.cc
+index 2a9043a..c379f5c 100644
+--- a/src/execution/isolate.cc
++++ b/src/execution/isolate.cc
+@@ -1708,7 +1708,7 @@ Handle<FixedArray> CaptureSimpleStackTrace(Isolate* isolate, int limit,
+   return stack_trace;
+ }
+ 
+-DirectHandle<StackTraceInfo> GetDetailedStackTraceFromCallSiteInfos(
++DirectHandle<FixedArray> GetStackFrameInfosFromCallSiteInfos(
+     Isolate* isolate, DirectHandle<FixedArray> raw_data_for_call_site_infos,
+     uint32_t limit) {
+   Handle<FixedArray> expanded = CallSiteInfo::ExpandDeferredFrames(
+@@ -1739,12 +1739,25 @@ DirectHandle<StackTraceInfo> GetDetailedStackTraceFromCallSiteInfos(
+             IsConstructor(*call_site_info));
+     frames->set(index++, *stack_frame_info);
+   }
+-  frames = FixedArray::RightTrimOrEmpty(isolate, frames, index);
+-  return isolate->factory()->NewStackTraceInfo(frames);
++  return FixedArray::RightTrimOrEmpty(isolate, frames, index);
+ }
+ 
+ }  // namespace
+ 
++Handle<StackTraceInfo> Isolate::GetDetailedStackTrace(
++    DirectHandle<ErrorStackData> error_stack_data) {
++  Handle<StackTraceInfo> stack_trace(error_stack_data->stack_trace(), this);
++  if (stack_trace->has_raw_frames()) {
++    DirectHandle<FixedArray> raw_data(stack_trace->frames(), this);
++    DirectHandle<FixedArray> frames = GetStackFrameInfosFromCallSiteInfos(
++        this, raw_data,
++        static_cast<uint32_t>(
++            stack_trace_for_uncaught_exceptions_frame_limit_));
++    stack_trace->set_frames(*frames);
++  }
++  return stack_trace;
++}
++
+ MaybeDirectHandle<JSObject> Isolate::CaptureAndSetErrorStack(
+     DirectHandle<JSObject> error_object, FrameSkipMode mode,
+     Handle<Object> caller) {
+@@ -1798,18 +1811,17 @@ MaybeDirectHandle<JSObject> Isolate::CaptureAndSetErrorStack(
+       auto raw_data_for_call_site_infos =
+           Cast<FixedArray>(call_site_infos_or_formatted_stack);
+       DCHECK_GE(stack_trace_for_uncaught_exceptions_frame_limit_, 0);
+-      stack_trace = GetDetailedStackTraceFromCallSiteInfos(
+-          this, raw_data_for_call_site_infos,
+-          static_cast<uint32_t>(
+-              stack_trace_for_uncaught_exceptions_frame_limit_));
++      // Finding positions and names takes most of the time, and few errors are
++      // ever shown to the inspector. So GetDetailedStackTrace does that.
++      stack_trace = factory()->NewStackTraceInfo(raw_data_for_call_site_infos);
+       DCHECK_GE(stack_trace_limit, 0);
+       // Compare in frames rather than raw slots to avoid overflowing for
+       // large Error.stackTraceLimit values.
+       uint32_t frame_count = raw_data_for_call_site_infos->ulength().value() /
+                              CallSiteInfo::Fields::kCount;
+       if (static_cast<uint32_t>(stack_trace_limit) < frame_count) {
+-        call_site_infos_or_formatted_stack = FixedArray::RightTrimOrEmpty(
+-            this, raw_data_for_call_site_infos,
++        call_site_infos_or_formatted_stack = factory()->CopyFixedArrayUpTo(
++            raw_data_for_call_site_infos,
+             static_cast<uint32_t>(stack_trace_limit) *
+                 CallSiteInfo::Fields::kCount);
+       }
+@@ -1833,7 +1845,7 @@ Handle<StackTraceInfo> Isolate::GetDetailedStackTrace(
+   ErrorUtils::StackPropertyLookupResult lookup =
+       ErrorUtils::GetErrorStackProperty(this, maybe_error_object);
+   if (!IsErrorStackData(*lookup.error_stack)) return {};
+-  return handle(Cast<ErrorStackData>(lookup.error_stack)->stack_trace(), this);
++  return GetDetailedStackTrace(Cast<ErrorStackData>(lookup.error_stack));
+ }
+ 
+ Handle<FixedArray> Isolate::GetSimpleStackTrace(
+diff --git a/src/execution/isolate.h b/src/execution/isolate.h
+index a98619e..c7ccb2e 100644
+--- a/src/execution/isolate.h
++++ b/src/execution/isolate.h
+@@ -1014,6 +1014,8 @@ class V8_EXPORT_PRIVATE Isolate final : private HiddenFactory {
+       Handle<Object> caller);
+   Handle<StackTraceInfo> GetDetailedStackTrace(
+       DirectHandle<JSReceiver> error_object);
++  Handle<StackTraceInfo> GetDetailedStackTrace(
++      DirectHandle<ErrorStackData> error_stack_data);
+   Handle<FixedArray> GetSimpleStackTrace(DirectHandle<JSReceiver> error_object);
+   // Walks the JS stack to find the first frame with a script name or
+   // source URL. The inspected frames are the same as for the detailed stack
+diff --git a/src/execution/messages.cc b/src/execution/messages.cc
+index 1635529..ebd5f7f 100644
+--- a/src/execution/messages.cc
++++ b/src/execution/messages.cc
+@@ -1132,6 +1132,8 @@ MaybeDirectHandle<Object> ErrorUtils::GetFormattedStack(
+     ASSIGN_RETURN_ON_EXCEPTION(
+         isolate, formatted_stack,
+         FormatStackTrace(isolate, error_object, expanded));
++    // From here on, nothing should hold the functions and receivers.
++    isolate->GetDetailedStackTrace(error_stack_data);
+     error_stack_data->set_formatted_stack(Cast<JSAny>(*formatted_stack));
+     return formatted_stack;
+   }
+@@ -1176,6 +1178,7 @@ void ErrorUtils::SetFormattedStack(Isolate* isolate,
+ 
+   if (IsErrorStackData(*lookup.error_stack)) {
+     auto error_stack_data = Cast<ErrorStackData>(lookup.error_stack);
++    isolate->GetDetailedStackTrace(error_stack_data);
+     error_stack_data->set_formatted_stack(*formatted_stack);
+   } else {
+     Object::SetProperty(isolate, error_object,
+diff --git a/src/objects/debug-objects-inl.h b/src/objects/debug-objects-inl.h
+index 2cbe903..1219634 100644
+--- a/src/objects/debug-objects-inl.h
++++ b/src/objects/debug-objects-inl.h
+@@ -218,6 +218,14 @@ int StackTraceInfo::id() const { return id_.load().value(); }
+ 
+ Tagged<FixedArray> StackTraceInfo::frames() const { return frames_.load(); }
+ 
++void StackTraceInfo::set_frames(Tagged<FixedArray> value) {
++  frames_.store(this, value);
++}
++
++bool StackTraceInfo::has_raw_frames() const {
++  return frames()->ulength().value() > 0 && !IsStackFrameInfo(frames()->get(0));
++}
++
+ inline int StackTraceInfo::length() const {
+   // TODO(375937549): Convert to uint32_t.
+   return static_cast<int>(frames()->ulength().value());
+diff --git a/src/objects/debug-objects.h b/src/objects/debug-objects.h
+index 7dfd76f..5905b56 100644
+--- a/src/objects/debug-objects.h
++++ b/src/objects/debug-objects.h
+@@ -387,6 +387,10 @@ V8_OBJECT class StackTraceInfo : public Struct {
+   // Accessors
+   inline int id() const;
+   inline Tagged<FixedArray> frames() const;
++  inline void set_frames(Tagged<FixedArray> value);
++  // Whether the frames are still the raw data for CallSiteInfos. Only those of
++  // an ErrorStackData are, until Isolate::GetDetailedStackTrace is asked.
++  inline bool has_raw_frames() const;
+ 
+   // Access to the stack frames.
+   int length() const;
+@@ -399,7 +403,7 @@ V8_OBJECT class StackTraceInfo : public Struct {
+   using BodyDescriptor = StructBodyDescriptor;
+ 
+   const TaggedMember<Smi> id_;
+-  const TaggedMember<FixedArray> frames_;
++  TaggedMember<FixedArray> frames_;
+ } V8_OBJECT_END;
+ 
+ V8_OBJECT class ErrorStackData : public Struct {
