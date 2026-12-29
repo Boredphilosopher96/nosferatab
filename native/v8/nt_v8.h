@@ -162,6 +162,9 @@ typedef struct { nt_v8_text url, function; uint32_t line, column; int32_t positi
  * ms, and `stack` is the name of its function. */
 typedef struct { uint32_t kind, world; nt_v8_val promise; nt_v8_failure failure; } nt_v8_uncaught;
 
+// How many processors this process may keep busy: fewer than the machine has when it is bound to some, or in a
+// container with a limit. Ask once before the sandbox closes.
+NT_API int32_t nt_v8_cores(void);
 /* Starts V8 once per process, for flags or a number of workers other than the default (one per
  * core). The first runtime starts it otherwise. */
 NT_API void nt_v8_init(const uint8_t *flags, size_t flags_len, int32_t workers);

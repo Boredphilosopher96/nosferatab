@@ -172,9 +172,9 @@ void main() {
   if (u_kind == 4 && back > 0.) { albedo *= u_tone.w; cap = 2.; }
   float v = 3.6 * pow(max(0., (light * albedo + shine * light) * close * 1.9), .72);
   if (u_kind == 3) floor_ *= smoothstep(.25, .95, abs(n.z)) ;
-  // Lines of text, with room above each task for its name. u_wind holds where the tasks end.
+  // Lines of text, with room above each task for its name. u_wind holds where the tasks end, u_tone.w where on the paper this piece begins.
   if (u_kind == 7) {
-    vec2 p = v_own.xy * vec2(length(u_model[0].xyz), length(u_model[1].xyz)); float line = u_brick, wide = length(u_model[0].xyz), row = floor(p.y / line), ink = floor_;
+    vec2 p = v_own.xy * vec2(length(u_model[0].xyz), length(u_model[1].xyz)); p.y += u_tone.w; float line = u_brick, wide = length(u_model[0].xyz), row = floor(p.y / line), ink = floor_;
     float since = p.y - (p.y > u_wind.z ? u_wind.z : p.y > u_wind.y ? u_wind.y : p.y > u_wind.x ? u_wind.x : 0.);
     if (p.y < u_wind.w && since > line * 4.4 && fract(p.y / line) < .42 && p.x > line * .5) {
       float x = p.x / line - .5, word = 0., end = wide / line - 1. - 2.5 * hash(vec2(row, 7.));
@@ -241,6 +241,8 @@ void main() {
     float b = min(2.05 - .95 * smoothstep(.15, 1.7, r) + .42 * ring / (.7 + r), 2.);
     ink = deep < 1.6 && sin(x * .05 - u_time * 1.7) > .1 || ring > .985 - .02 / (.2 + r) && r < 1.5 && r > .2 ? 3. : floor(b) + step(bayer(cell), fract(b));
   }
+  // Down to u_pour.w black and white are turned around.
+  if (y < u_pour.w && (ink < .5 || ink > 2.5)) ink = 3. - ink;
   o_ink = vec4(ink < .5 ? vec3(10.) : ink < 1.5 ? vec3(122., 16., 32.) : ink < 2.5 ? vec3(220., 31., 58.) : vec3(244., 242., 238.), 255.) / 255.;
 }`
 // How a cube map names its sides: across, down and out
@@ -250,7 +252,8 @@ const SIDES = [[0, 0, -1, 0, -1, 0, 1, 0, 0], [0, 0, 1, 0, -1, 0, -1, 0, 0], [1,
 // The painter. It is null where the machine has no graphics chip for it: then Blood's flat pictures stay.
 export function painter(canvas) {
   const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, powerPreference: 'high-performance', failIfMajorPerformanceCaveat: true })
-  if (!gl) return null
+  // Some browsers say yes and then paint on the processor.
+  if (!gl || /swiftshader|llvmpipe|basic render/i.test(gl.getParameter(gl.getExtension('WEBGL_debug_renderer_info')?.UNMASKED_RENDERER_WEBGL ?? gl.RENDERER))) return null
   const build = (vertex, fragment) => {
     const p = gl.createProgram()
     for (const [type, text] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, fragment]]) {
@@ -321,7 +324,7 @@ export function painter(canvas) {
       return { vao, n: m.list.length, free() { gl.deleteVertexArray(vao); gl.deleteBuffer(at); gl.deleteBuffer(list) } }
     },
     // things: { mesh, model, kind, tone: [albedo, floor, cap, lining], brick, dim, wind }
-    paint(things, { wide, high, cell, eye, lamp, far, time, fog = [1, 2], reach, edge: under = 1e6, level: blood = 1e5, bleach = 0, front = -1e5, split = 0 }) {
+    paint(things, { wide, high, cell, eye, lamp, far, time, fog = [1, 2], reach, edge: under = 1e6, level: blood = 1e5, bleach = 0, front = -1e5, split = 0, turned = -1 }) {
       size(Math.ceil(wide / cell), Math.ceil(high / cell))
       lamps()
       const near = reach * 0.02
@@ -374,7 +377,7 @@ export function painter(canvas) {
       gl.uniform2f(post.at.u_cells, w, h)
       gl.uniform4f(post.at.u_fog, ...fog, 0, 0)
       gl.uniform4f(post.at.u_flood, under, cell * 6, blood, 0)
-      gl.uniform4f(post.at.u_pour, bleach, front, split, 0)
+      gl.uniform4f(post.at.u_pour, bleach, front, split, turned)
       gl.uniform1i(post.at.u_steps, STEPS[level])
       gl.uniform1i(post.at.u_shade, 0)
       gl.activeTexture(gl.TEXTURE1)

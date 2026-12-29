@@ -1,6 +1,7 @@
 #include "nt_v8_internal.h"
 
 #ifdef __linux__
+#include <sched.h>
 #include <sys/random.h>
 #endif
 #include <algorithm>
@@ -8,6 +9,7 @@
 #include <chrono>
 #include <charconv>
 #include <cmath>
+#include <fcntl.h>
 #include <mutex>
 #include <thread>
 #include <unordered_set>
@@ -3950,8 +3952,53 @@ static void know(nt_v8_rt *rt, std::shared_ptr<const SharedText> text, Local<v8:
   rt->known.erase(rt->known.begin(), rt->known.begin() + first);
 }
 
+#ifdef __linux__
+static std::string small_file(const std::string &path) {
+  char bytes[4096];
+  int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  ssize_t n = fd < 0 ? 0 : read(fd, bytes, sizeof bytes);
+  if (fd >= 0) close(fd);
+  return {bytes, size_t(std::max<ssize_t>(n, 0))};
+}
+#endif
+// How many processors this process may keep busy: fewer than the machine has when it is bound to some, or when a
+// container gives it a share of time. The first call reads files that the sandbox closes later.
+int nt_cores() {
+  static const int all = [] {
+    int n = int(sysconf(_SC_NPROCESSORS_ONLN));
+#ifdef __linux__
+    cpu_set_t mine;
+    if (!sched_getaffinity(0, sizeof mine, &mine)) n = std::min(n, CPU_COUNT(&mine));
+    // Version 2 names one group, version 1 one for each kind of limit. A limit further up counts too. Inside a
+    // container the name can be the one outside, of which only the top is there.
+    std::string groups = small_file("/proc/self/cgroup");
+    for (size_t from = 0, end; (end = groups.find('\n', from)) != groups.npos; from = end + 1) {
+      std::string line = groups.substr(from, end - from);
+      size_t a = line.find(':'), b = a == line.npos ? a : line.find(':', a + 1);
+      if (b == line.npos) continue;
+      std::string kinds = ',' + line.substr(a + 1, b - a - 1) + ',', at = line.substr(b + 1);
+      bool is_new = kinds == ",,";
+      if (!is_new && kinds.find(",cpu,") == kinds.npos) continue;
+      for (;;) {
+        std::string group = (is_new ? "/sys/fs/cgroup" : "/sys/fs/cgroup/cpu") + at + '/';
+        std::string limit = is_new ? small_file(group + "cpu.max") : small_file(group + "cpu.cfs_quota_us") + ' ' + small_file(group + "cpu.cfs_period_us");
+        // Without a limit it says "max" or -1.
+        char *rest = nullptr;
+        long quota = strtol(limit.c_str(), &rest, 10), period = strtol(rest, nullptr, 10);
+        if (quota > 0 && period > 0) n = std::min(n, int(std::min((quota + period - 1) / period, 4096L)));
+        if (at.empty()) break;
+        at.resize(std::min(at.rfind('/'), at.size() - 1));
+      }
+    }
+#endif
+    return std::max(n, 1);
+  }();
+  return all;
+}
+
 extern "C" {
 
+int32_t nt_v8_cores(void) { return nt_cores(); }
 void nt_v8_init(const uint8_t *flags, size_t flags_len, int32_t workers) {
   static std::once_flag once;
   std::call_once(once, [&] {
@@ -3970,7 +4017,7 @@ void nt_v8_init(const uint8_t *flags, size_t flags_len, int32_t workers) {
     // collects every few seconds and would hold as many empty pages as full ones. See also nt_v8_empty_pool.
     v8::V8::SetFlagsFromString("--min-semi-space-size=4 --no-allocation-site-pretenuring --memory-pool-timeout=2");
     if (flags_len) v8::V8::SetFlagsFromString(reinterpret_cast<const char *>(flags), flags_len);
-    g_platform = v8__Platform__NewUnprotectedDefaultPlatform(workers, false);
+    g_platform = v8__Platform__NewUnprotectedDefaultPlatform(workers ? workers : std::min(nt_cores(), 16), false);
     take_over_clock(g_platform);
 #ifdef __linux__
     // Else V8 opens /dev/urandom over a hundred times at every start.
