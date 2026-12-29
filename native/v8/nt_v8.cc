@@ -4253,30 +4253,44 @@ static size_t heap_size(nt_v8_rt *rt) {
 }
 
 // All sources together stay below the first number, or below the second while they are recorded.
-static constexpr int kLongScript = NT_V8_LONG_SCRIPT, kKnownScripts = 16 << 20, kRecordedScripts = 256 << 20;
+static constexpr size_t kLongScript = NT_V8_LONG_SCRIPT, kKnownScripts = 16 << 20, kRecordedScripts = 256 << 20;
+// What a short one costs besides its text, about, in the same measure.
+static constexpr size_t kKnownCost = 1 << 10;
 
-// By `text`, or for a shorter one by `source`.
-static Known *find_known(nt_v8_rt *rt, const std::shared_ptr<const SharedText> &text, Local<v8::String> source, std::string_view url, uint32_t line, uint32_t terms, bool module) {
-  // A debugger hears only of what is compiled.
-  if (rt->shows_sources) return nullptr;
-  if (text ? text->units < kLongScript : source.IsEmpty() || source->Length() < kLongScript) return nullptr;
-  for (auto i = rt->known.begin(); i != rt->known.end(); ++i) {
-    if (i->script.IsEmpty() != module || i->url != url || i->line != line || i->terms != terms || i->text != text || (!text && !i->source.Get(rt->iso)->StringEquals(source))) continue;
-    Known k = std::move(*i);
-    rt->known.erase(i);
-    rt->known.push_back(std::move(k));
-    return &rt->known.back();
+void KnownScripts::forget_first() {
+  auto [i, end] = by_url.equal_range(all.front().url);
+  while (i != end && i->second != all.begin()) ++i;
+  by_url.erase(i);
+  units -= all.front().units + kKnownCost;
+  all.pop_front();
+}
+// `shared` is that of `text`, if it has one. `world` is where a module goes, and 0 for a script.
+static Known *find_known(nt_v8_rt *rt, const std::shared_ptr<const SharedText> &shared, std::string_view text, std::string_view url, uint32_t line, uint32_t terms, bool module, uint32_t world) {
+  // A debugger hears only of what is compiled. A recording has to compile modules, or they keep to themselves
+  // which functions ran.
+  if (rt->shows_sources || (module && nt_recording())) return nullptr;
+  auto [i, end] = rt->known.by_url.equal_range(url);
+  for (; i != end; ++i) {
+    Known &k = *i->second;
+    // Two equal modules of one page have nothing in common, not even the arrays of their template strings.
+    if (k.script.IsEmpty() != module || k.line != line || k.terms != terms || k.text != shared || (!shared && k.own != text) || (module && k.world == world)) continue;
+    k.world = world;
+    rt->known.all.splice(rt->known.all.end(), rt->known.all, i->second);
+    return &k;
   }
   return nullptr;
 }
-static void know(nt_v8_rt *rt, std::shared_ptr<const SharedText> text, Local<v8::String> source, std::string_view url, uint32_t line, uint32_t terms, Local<v8::UnboundScript> script, Local<v8::UnboundModuleScript> module) {
-  if (source->Length() < kLongScript) return;
-  rt->known.push_back({v8::Global<v8::String>(rt->iso, source), std::move(text), std::string(url), line, terms, v8::Global<v8::UnboundScript>(rt->iso, script),
-                       v8::Global<v8::UnboundModuleScript>(rt->iso, module)});
-  int all = 0, most = nt_recording() ? kRecordedScripts : kKnownScripts;
-  size_t first = rt->known.size();
-  while (first && (all += rt->known[first - 1].source.Get(rt->iso)->Length()) <= most) first--;
-  rt->known.erase(rt->known.begin(), rt->known.begin() + first);
+static void know(nt_v8_rt *rt, std::shared_ptr<const SharedText> shared, std::string_view text, Local<v8::String> source, std::string_view url, uint32_t line, uint32_t terms, Local<v8::UnboundScript> script, Local<v8::UnboundModuleScript> module, uint32_t world) {
+  size_t units = size_t(source->Length());
+  // V8 finds short scripts by itself.
+  if (units < kLongScript && (nt_recording() || module.IsEmpty())) return;
+  KnownScripts &known = rt->known;
+  std::string own(shared ? std::string_view() : text);
+  known.all.push_back({std::move(shared), std::move(own), std::string(url), line, terms, world, units, {}, v8::Global<v8::UnboundScript>(rt->iso, script), v8::Global<v8::UnboundModuleScript>(rt->iso, module)});
+  if (nt_recording()) known.all.back().source.Reset(rt->iso, source);
+  known.by_url.emplace(known.all.back().url, std::prev(known.all.end()));
+  known.units += units + kKnownCost;
+  while (known.units > (nt_recording() ? kRecordedScripts : kKnownScripts)) known.forget_first();
 }
 
 #ifdef __linux__
@@ -5364,12 +5378,11 @@ nt_v8_val nt_v8_run(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size_t 
   uint32_t terms = own ? 0 : next_terms(w);
   Local<v8::Data> options = options_of(iso, terms);
   std::string_view from(reinterpret_cast<const char *>(url), url_len);
-  Known *k = shared ? find_known(rt, shared, {}, from, line, terms, false) : nullptr;
+  Known *k = own || len < kLongScript ? nullptr : find_known(rt, shared, text, from, line, terms, false, 0);
   if (!k && !nt_source(rt, shared, source, len).ToLocal(&s)) { fail_with(rt, "RangeError: the script is too large"); return 0; }
   if (!nt_str(iso, url, url_len).ToLocal(&n)) { fail_with(rt, "RangeError: the script is too large"); return 0; }
   v8::ScriptOrigin origin = own ? own_origin(iso) : v8::ScriptOrigin(n, line ? int(line) - 1 : 0, 0, kOpen, -1, k ? Local<Value>() : nt_source_map(rt, shared), false, false, false, options);
   Local<v8::Script> script;
-  if (!own && !shared) k = find_known(rt, shared, s, from, line, terms, false);
   if (k) {
     script = k->script.Get(iso)->BindToCurrentContext();
   } else {
@@ -5378,7 +5391,7 @@ nt_v8_val nt_v8_run(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size_t 
     v8::ScriptCompiler::Source src(s, origin, nt_saved_code(code, code_len));
     if (!is_ahead && !v8::ScriptCompiler::Compile(cx, &src, code_len ? v8::ScriptCompiler::kConsumeCodeCache : nt_recording() ? v8::ScriptCompiler::kProduceCompileHints : v8::ScriptCompiler::kNoCompileOptions).ToLocal(&script)) return caught(rt, cx, tc);
     nt_count_code(src.GetCachedData());
-    if (!own) know(rt, shared, s, from, line, terms, script->GetUnboundScript(), {});
+    if (!own) know(rt, shared, text, s, from, line, terms, script->GetUnboundScript(), {}, 0);
   }
   if (!script->Run(cx).ToLocal(&r)) return caught(rt, cx, tc);
   if (own && rt->own_scripts.size() < 16) rt->own_scripts.push_back({std::string(text), v8::Global<v8::UnboundScript>(iso, script->GetUnboundScript())});
@@ -5509,10 +5522,9 @@ nt_v8_val nt_v8_module(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size
   std::string_view from(reinterpret_cast<const char *>(url), url_len);
   uint32_t terms = next_terms(w);
   Local<v8::Data> options = options_of(iso, terms);
-  // From its compiled form it would keep to itself which functions ran.
-  Known *k = nt_recording() || !shared ? nullptr : find_known(rt, shared, {}, from, 0, terms, true);
+  std::string_view text(reinterpret_cast<const char *>(source), len);
+  Known *k = find_known(rt, shared, text, from, 0, terms, true, world);
   if (!k && (!nt_source(rt, shared, source, len).ToLocal(&s) || !nt_str(iso, url, url_len).ToLocal(&n))) { fail_with(rt, "RangeError: the module is too large"); return 0; }
-  if (!k && !nt_recording() && !shared) k = find_known(rt, shared, s, from, 0, terms, true);
   auto keep = [&](Local<v8::Module> m) {
     rt->modules.emplace(m->GetIdentityHash(), Module{v8::Global<v8::Module>(iso, m), world, std::string(from), base, {}, {}});
     return make(rt, m);
@@ -5522,11 +5534,11 @@ nt_v8_val nt_v8_module(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size
   v8::ScriptCompiler::CachedData *code = nt_saved_code(saved, saved_len);  // V8 deletes it
   v8::ScriptCompiler::Source src(s, origin, code);
   Local<v8::Module> m;
-  bool is_ahead = !code && nt_ahead_take(rt, shared, {reinterpret_cast<const char *>(source), len}, true, [&](auto *from_ahead) { (void)v8::ScriptCompiler::CompileModule(cx, from_ahead, s, origin).ToLocal(&m); });
+  bool is_ahead = !code && nt_ahead_take(rt, shared, text, true, [&](auto *from_ahead) { (void)v8::ScriptCompiler::CompileModule(cx, from_ahead, s, origin).ToLocal(&m); });
   if (is_ahead && m.IsEmpty()) return caught(rt, cx, tc);
   if (!is_ahead && !v8::ScriptCompiler::CompileModule(iso, &src, code ? v8::ScriptCompiler::kConsumeCodeCache : nt_recording() ? v8::ScriptCompiler::kProduceCompileHints : v8::ScriptCompiler::kNoCompileOptions).ToLocal(&m)) return caught(rt, cx, tc);
   nt_count_code(code);
-  know(rt, shared, s, from, 0, terms, {}, m->GetUnboundModuleScript());
+  know(rt, shared, text, s, from, 0, terms, {}, m->GetUnboundModuleScript(), world);
   return keep(m);
 }
 uint32_t nt_v8_module_requests(nt_v8_rt *rt, nt_v8_val v) {

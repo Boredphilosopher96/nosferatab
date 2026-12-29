@@ -14,7 +14,9 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <list>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -437,7 +439,8 @@ struct Snapshot {
 struct Kept { uint32_t tmpl, ready; };
 // A long script or module that ran. Its compiled code, with every function that ran, stays when its
 // page goes: a program that is tested loads the same bundle over and over. V8's own cache loses it with
-// each full collection, and has none for modules.
+// each full collection, and has none for modules. Those are here whatever their length: a runner of tests loads the
+// same hundreds of short ones into a new frame for each file.
 // The text of a long script, see nt_v8_sources.cc.
 constexpr size_t kShareText = 2 << 10;
 struct Shared;
@@ -451,21 +454,36 @@ struct SharedText {
 };
 class Widened;
 struct Known {
-  v8::Global<v8::String> source;
-  std::shared_ptr<const SharedText> text;  // the same if it is long enough
+  std::shared_ptr<const SharedText> text;
+  std::string own;  // the text, if it is too short to be shared
   std::string url;
   uint32_t line;
   uint32_t terms;  // see World::terms
+  uint32_t world;  // the last that a module was made for
+  size_t units;    // of the source, as V8 counts
+  v8::Global<v8::String> source;  // while they are recorded
   // One of them.
   v8::Global<v8::UnboundScript> script;
   v8::Global<v8::UnboundModuleScript> module;
+};
+struct KnownScripts {
+  std::list<Known> all;  // the most recent last
+  std::unordered_multimap<std::string_view, std::list<Known>::iterator> by_url;
+  size_t units = 0;
+
+  // Without a `line`, one from anywhere in the file counts.
+  bool has(std::string_view url, bool module, std::optional<uint32_t> line = {}) const {
+    auto [i, end] = by_url.equal_range(url);
+    return std::any_of(i, end, [&](const auto &k) { return k.second->script.IsEmpty() == module && k.second->line == line.value_or(k.second->line); });
+  }
+  void forget_first();
 };
 
 struct Ahead;
 struct nt_v8_rt {
   // The getter of `Event.isTrusted`, which every kind of event has as its own.
   v8::Global<v8::FunctionTemplate> trusted;
-  std::deque<Known> known;     // the most recent last
+  KnownScripts known;
   std::vector<Widened *> widened;
   bool shows_sources = false;  // a driver has asked for scripts or their coverage, so V8 gets them whole
   std::vector<Ahead *> ahead;  // scripts that other threads compile, see nt_v8_ahead

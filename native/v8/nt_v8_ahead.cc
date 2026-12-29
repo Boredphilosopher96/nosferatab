@@ -197,8 +197,7 @@ void nt_v8_ahead(nt_v8_rt *rt, uint64_t id, const uint8_t *text, size_t len, con
   // Scripts with bytecode from an earlier run don't need it, and a recording wants to know what ran.
   if (most_threads() < 1 || len < NT_V8_LONG_SCRIPT || nt_recording() || nt_v8_code_wanted(rt, len, url, url_len, 1, module)) return;
   std::string_view from(reinterpret_cast<const char *>(url), url_len);
-  for (const Known &k : rt->known)
-    if (k.script.IsEmpty() == bool(module) && k.url == from) return;
+  if (rt->known.has(from, module)) return;
   Enter e(rt);
   // What nobody came for.
   size_t all = len;
