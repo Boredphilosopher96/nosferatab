@@ -37,7 +37,7 @@ const run = (...args) => new Promise((r) => {
   let out = '', err = ''
   p.stdout.on('data', (d) => { out += d })
   p.stderr.on('data', (d) => { err += d })
-  p.on('exit', (status) => r({ status, out, err }))
+  p.on('close', (status) => r({ status, out, err })) // At 'exit', output can still be on its way.
 })
 const [a, b] = await Promise.all([deploy(false), deploy(true)])
 try {
