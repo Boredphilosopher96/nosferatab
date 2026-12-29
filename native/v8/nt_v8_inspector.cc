@@ -203,7 +203,10 @@ void nt_v8_on_pause(nt_v8_rt *rt, nt_v8_pause pause) { rt->pause = pause; }
 void nt_v8_inspect(nt_v8_rt *rt, uint32_t group, uint32_t id, const uint8_t *json, size_t len) {
   Enter e(rt);
   v8::Isolate *iso = rt->iso;
+  // Playwright and Puppeteer write the method first, and what follows can be a script of some 100 KB.
   std::string_view asked(reinterpret_cast<const char *>(json), len);
+  size_t start = asked.starts_with("{\"id\":") ? asked.find_first_not_of("0123456789", 6) : 0;
+  if (start != asked.npos && asked.substr(start).starts_with(",\"method\":\"Runtime.")) asked = {};
   if (!rt->shows_sources) rt->shows_sources = asked.find("\"Debugger.") != asked.npos || asked.find("\"Profiler.") != asked.npos;
   if (!rt->inspector) {
     Inspector *i = rt->inspector = new Inspector;
