@@ -167,6 +167,8 @@ struct Method {
   uint32_t note;    // which NT_V8_NOTE it can wait as
   bool each;        // the group has a function that makes its members one by one
   bool follows;     // works on the page of its first argument, a node
+  bool getter = false;  // a late member that is an accessor once it is here
+  int32_t namesake = -2;  // the interface called like a late member, -1 for none, -2 before anybody asked
 };
 // What a call that waits needs of its method.
 struct Quick { uint32_t op, radii; };
@@ -179,6 +181,8 @@ struct Loan {
   const nt_v8_attr *attrs = nullptr;
   const uint8_t *values = nullptr;
   uint32_t rules = 0;  // see nt_v8_lend_tree
+  const uint32_t *ids = nullptr;
+  size_t id_count = 0;
   // The nodes of one list: every `step`th of these numbers is an id.
   const uint32_t *list = nullptr;
   uint32_t step = 0, list_at = 0;  // Wrapper::at of the list
@@ -242,6 +246,10 @@ struct World {
   v8::Global<v8::Function> trust;  // what becomes of a text before it is compiled, see nt_v8_code_trust
   std::vector<Tried> barred;  // who tried, or did where that is only watched
   uint64_t loaded = 0;      // the groups of late members that are here, one bit each
+  // What the parts could not define on frozen objects, by Method::at, and what stands in for `Object` and `Reflect` while one loads.
+  std::unordered_map<uint32_t, v8::Global<v8::Object>> unplaced;
+  v8::Global<v8::Object> shadows;
+  uint64_t closed_groups = 0;  // the parts that load with them
   std::unordered_map<uint32_t, v8::Global<v8::Function>> makers;  // by group, see Method::each
   std::vector<v8::Global<Value>> stand_ins;  // by interface: what its setup put in its place, or nothing
   std::vector<v8::Global<v8::Object>> patterns;  // by interface: an object to copy, which no script sees
@@ -601,8 +609,17 @@ struct Room {
   void set(uintptr_t limit) { rt->iso->SetStackLimit(rt->stack_limit = limit); }
 };
 
+// V8 takes a lock each time it enters an isolate, and most of these are inside of a call from a script, where it is
+// entered already.
+struct Entered {
+  v8::Isolate *iso;
+  explicit Entered(v8::Isolate *i) : iso(v8::Isolate::TryGetCurrent() == i ? nullptr : i) { if (iso) iso->Enter(); }
+  ~Entered() { if (iso) iso->Exit(); }
+  Entered(const Entered &) = delete;
+};
+
 struct Enter {
-  v8::Isolate::Scope isolate;
+  Entered isolate;
   v8::HandleScope handles;
   nt_v8_rt *rt;
   Room room;

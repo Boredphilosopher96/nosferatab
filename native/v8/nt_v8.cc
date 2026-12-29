@@ -1698,6 +1698,22 @@ void attribute_called(const v8::FunctionCallbackInfo<Value> &info) {
   member_called(info);
   rt->asked_name = {};
 }
+// document.getElementById, once the host has a table of the ids and has seen this one before.
+void id_called(const v8::FunctionCallbackInfo<Value> &info) {
+  v8::Isolate *iso = info.GetIsolate();
+  auto *rt = static_cast<nt_v8_rt *>(iso->GetData(0));
+  const Loan &t = rt->loan;
+  if (!info.Length() || !info[0]->IsString()) return member_called(info);
+  Local<v8::String> id = info[0].As<v8::String>();
+  if (t.id_count && lent_node(t, info.This()) == &t.nodes[kDocument])
+    if (uint32_t atom = atom_of(iso, t.owner->group->names, id, false)) {
+      uint32_t at = atom < t.id_count ? t.ids[atom] : 0;
+      if (at != UINT32_MAX && answer_node(*t.owner, at, info)) return;
+    }
+  rt->asked_name = id;
+  member_called(info);
+  rt->asked_name = {};
+}
 
 // Whether the loan has the nodes of this list.
 inline bool has_list(const Loan &t, Local<v8::Object> self) {
@@ -1940,15 +1956,16 @@ bool tree_answer(const v8::FunctionCallbackInfo<Value> &info, uint32_t op) {
     }
     case NT_V8_ACTIVE_ELEMENT:
       return n == &t.nodes[kDocument] && t.active != Loan::kNotAsked && answer_node(*t.owner, t.active, info);
-    case NT_V8_HEAD: {
+    case NT_V8_DOCUMENT_ELEMENT: case NT_V8_HEAD: case NT_V8_BODY: {
       if (n != &t.nodes[kDocument]) return false;
       uint32_t at = n->first;
       while (at && t.nodes[at].kind != kElementKind) at = t.nodes[at].next;
       const nt_v8_tree_node &top = t.nodes[at];
+      if (op == NT_V8_DOCUMENT_ELEMENT) return answer_node(*t.owner, at, info);
       if (!at || top.name != NT_V8_HTML_NAME || top.ns != kHtmlNs) return false;
       for (at = top.first; at; at = t.nodes[at].next) {
         const nt_v8_tree_node &c = t.nodes[at];
-        if (c.kind == kElementKind && c.name == NT_V8_HEAD_NAME && c.ns == kHtmlNs) return answer_node(*t.owner, at, info);
+        if (c.kind == kElementKind && c.ns == kHtmlNs && (op == NT_V8_HEAD ? c.name == NT_V8_HEAD_NAME : c.name == NT_V8_BODY_NAME || c.name == NT_V8_FRAMESET_NAME)) return answer_node(*t.owner, at, info);
       }
       return false;
     }
@@ -2016,12 +2033,15 @@ v8::FunctionCallback callback_of(const Method &m) {
   if (m.op == NT_V8_COMPUTED_STYLE && m.kind == NT_V8_METHOD) return computed_got;
   if (m.op == NT_V8_CHECK_VISIBILITY && m.kind == NT_V8_METHOD) return visible_asked;
   if (m.op == NT_V8_CONTAINS && m.kind == NT_V8_METHOD) return tree_called<NT_V8_CONTAINS>;
+  if (m.op == NT_V8_GET_BY_ID && m.kind == NT_V8_METHOD) return id_called;
   if (m.op == NT_V8_GET_ROOT_NODE && m.kind == NT_V8_METHOD) return tree_called<NT_V8_GET_ROOT_NODE>;
   if (m.kind == NT_V8_GETTER) switch (m.op) {
     case NT_V8_NODE_VALUE: return value_got;
     case NT_V8_TEXT_CONTENT: return size_got;
     case NT_V8_SHADOW_ROOT: return tree_called<NT_V8_SHADOW_ROOT>;
+    case NT_V8_DOCUMENT_ELEMENT: return tree_called<NT_V8_DOCUMENT_ELEMENT>;
     case NT_V8_HEAD: return tree_called<NT_V8_HEAD>;
+    case NT_V8_BODY: return tree_called<NT_V8_BODY>;
     case NT_V8_ASSIGNED_SLOT: return tree_called<NT_V8_ASSIGNED_SLOT>;
     case NT_V8_ACTIVE_ELEMENT: return tree_called<NT_V8_ACTIVE_ELEMENT>;
     case NT_V8_DEFAULT_VIEW: return tree_called<NT_V8_DEFAULT_VIEW>;
@@ -2058,9 +2078,10 @@ void function_called(const v8::FunctionCallbackInfo<Value> &info) {
 
 // ---- late members
 //
-// Some of what a page has is written in JavaScript. A stand-in, which is a getter and a setter, takes the
-// place of each such member until a script first touches one. Then the host runs the script that makes the
-// whole group. So a page pays only for what it uses, and a new world has nothing to run.
+// Some of what a page has is written in JavaScript. A stand-in takes the place of each such member until a
+// script first touches one. Then the host runs the script that makes the whole group. So a page pays only for
+// what it uses, and a new world has nothing to run. For a getter the stand-in is a getter and a setter. For all
+// else it is V8's lazy property, which looks like the value to whoever asks for its descriptor, as spies do.
 
 Method *late_of(nt_v8_rt *rt, Local<Value> data) { return &rt->methods[data.As<v8::Uint32>()->Value()]; }
 Local<v8::Object> holder_of(World *w, const Method &m) {
@@ -2120,6 +2141,58 @@ void define_members(World *w, Local<v8::Object> holder, uint32_t iface, const st
   }
   if (!get.IsEmpty()) holder->SetAccessorProperty(literal(iso, name), get, set);
 }
+// Whether an object takes no new properties, as after Object.freeze. V8 has no call that says so.
+bool is_closed(Local<v8::Context> cx, Local<v8::Object> o) {
+  Local<v8::Symbol> probe = v8::Symbol::New(v8::Isolate::GetCurrent());
+  if (!o->CreateDataProperty(cx, probe, v8::Undefined(v8::Isolate::GetCurrent())).FromMaybe(false)) return true;
+  (void)o->Delete(cx, probe);
+  return false;
+}
+// Takes a property that a part could not define: the object, the name and the descriptor. Those of late members stay here.
+void take_unplaced(const v8::FunctionCallbackInfo<Value> &info) {
+  v8::Isolate *iso = info.GetIsolate();
+  World *w = world_of(iso->GetCurrentContext());
+  info.GetReturnValue().Set(true);
+  if (!w || info.Length() < 3 || !info[1]->IsString() || !info[2]->IsObject()) return;
+  std::string name = utf8(iso, info[1].As<v8::String>());
+  for (const auto &group : w->rt->late)
+    for (const Method *m : group)
+      if (m->name == name && holder_of(w, *m) == info[0]) w->unplaced[m->at].Reset(iso, info[2].As<v8::Object>());
+}
+// `Object` and `Reflect` for a part that loads after the page froze where its members belong.
+constexpr char kShadows[] = R"((seen => {
+  const O = Object, R = Reflect, own = v => O(v);
+  // Even a try on a closed object would ask a stand-in for its value.
+  const define = (to, name, how) => R.isExtensible(to) ? R.defineProperty(to, name, how) : seen(to, name, how);
+  const put = (to, name, value) => R.defineProperty(to, name, { value, writable: true, configurable: true });
+  R.setPrototypeOf(own, O);
+  put(own, 'prototype', O.prototype);
+  put(own, 'defineProperty', (to, name, how) => { define(to, name, how); return to; });
+  put(own, 'defineProperties', (to, all) => { for (const name of R.ownKeys(all)) if (R.getOwnPropertyDescriptor(all, name).enumerable) define(to, name, all[name]); return to; });
+  const reflect = { __proto__: R };
+  put(reflect, 'defineProperty', define);
+  put(reflect, 'deleteProperty', (from, name) => !R.isExtensible(from) || R.deleteProperty(from, name));
+  return [own, reflect];
+}))";
+Local<v8::Object> shadows_of(Local<v8::Context> cx) {
+  v8::Isolate *iso = v8::Isolate::GetCurrent();
+  Local<v8::Script> script;
+  Local<Value> f, made;
+  Local<v8::Function> seen;
+  if (!v8::Script::Compile(cx, literal(iso, kShadows)).ToLocal(&script) || !script->Run(cx).ToLocal(&f) || !v8::Function::New(cx, take_unplaced).ToLocal(&seen)) return {};
+  Local<Value> args[] = {seen};
+  return f.As<v8::Function>()->Call(cx, v8::Undefined(iso), 1, args).ToLocal(&made) && made->IsObject() ? made.As<v8::Object>() : Local<v8::Object>();
+}
+// The value of a late member that found no place. A getter is asked with `self`.
+v8::MaybeLocal<Value> unplaced_value(World *w, Local<v8::Context> cx, const Method *m, Local<Value> self) {
+  auto it = w->unplaced.find(m->at);
+  if (it == w->unplaced.end()) return {};
+  v8::Isolate *iso = w->rt->iso;
+  Local<v8::Object> d = it->second.Get(iso);
+  Local<Value> get;
+  if (d->Get(cx, literal(iso, "get")).ToLocal(&get) && get->IsFunction()) return get.As<v8::Function>()->Call(cx, self, 0, nullptr);
+  return d->Get(cx, literal(iso, "value"));
+}
 // Has the host make a group. What the page has put in place of a member meanwhile stays.
 void load_late(World *w, uint32_t group) {
   if (w->loaded >> group & 1) return;
@@ -2129,29 +2202,66 @@ void load_late(World *w, uint32_t group) {
   v8::HandleScope hs(iso);
   Local<v8::Context> cx = w->context.Get(iso);
   v8::Context::Scope cs(cx);
-  struct Theirs { Local<v8::Object> holder; Local<v8::String> key; Local<Value> desc; };
-  std::vector<Theirs> theirs;
-  bool each = rt->late[group][0]->each;
-  for (const Method *m : rt->late[group]) {
+  struct Name { Local<v8::Object> holder; Local<v8::String> key; Local<Value> desc; };
+  std::vector<Name> theirs, empty;
+  constexpr auto kNothing = v8::PropertyAttribute(v8::ReadOnly | v8::DontEnum);
+  bool each = rt->late[group][0]->each, closed = false;
+  Local<v8::Object> last;
+  bool is_last_closed = false;
+  for (Method *m : rt->late[group]) {
     if (each) break;
     Local<v8::Object> holder = holder_of(w, *m);
     Local<v8::String> key = literal(iso, m->name);
     Local<Value> desc;
-    if (holder.IsEmpty() || !holder->GetOwnPropertyDescriptor(cx, key).ToLocal(&desc)) continue;
-    if (!is_stand_in(rt, cx, desc, m)) theirs.push_back({holder, key, desc});
-    (void)holder->Delete(cx, key);
+    if (holder.IsEmpty()) continue;
+    if (last.IsEmpty() || last != holder) is_last_closed = is_closed(cx, last = holder);
+    // Here the stand-ins have to stay, since nothing can come in their place.
+    if (is_last_closed) { closed = true; continue; }
+    // Asks late_wanted, if that is still there.
+    rt->probe = true;
+    rt->probed = nullptr;
+    bool is_there = holder->GetOwnPropertyDescriptor(cx, key).ToLocal(&desc);
+    rt->probe = false;
+    if (!is_there) continue;
+    // V8 builds a whole prototype again for each member that it loses. So a stand-in becomes what a script can define
+    // anything over as if nothing was there: whatever it leaves out has its default.
+    if (rt->probed == m || is_stand_in(rt, cx, desc, m)) {
+      (void)holder->DefineOwnProperty(cx, key, v8::Undefined(iso), kNothing);
+      empty.push_back({holder, key, desc});
+    } else {
+      theirs.push_back({holder, key, desc});
+      (void)holder->Delete(cx, key);
+    }
     // The script can build on what the host has under the same name.
     define_members(w, holder, m->iface, m->name);
     if (int32_t(m->iface) != rt->window) continue;
-    for (size_t i = 0; i < rt->interfaces.size(); i++)
-      if (rt->interfaces[i].name == m->name) (void)holder->SetLazyDataProperty(cx, key, interface_wanted, v8::Integer::New(iso, int32_t(i)), v8::DontEnum);
+    if (m->namesake == -2) {
+      m->namesake = -1;
+      for (size_t i = 0; i < rt->interfaces.size(); i++) if (rt->interfaces[i].name == m->name) m->namesake = int32_t(i);
+    }
+    if (m->namesake >= 0) (void)holder->SetLazyDataProperty(cx, key, interface_wanted, v8::Integer::New(iso, m->namesake), v8::DontEnum);
   }
+  // A part can need another one meanwhile.
+  if (closed) w->closed_groups |= uint64_t(1) << group;
+  Local<v8::Object> around = w->shadows.Get(iso);
+  w->shadows.Reset();
+  if (closed) w->shadows.Reset(iso, shadows_of(cx));
   Local<Value> data[] = {v8::Integer::NewFromUnsigned(iso, rt->late[group][0]->op), v8::Number::New(iso, group)};
   Local<v8::Function> f;
   Local<Value> maker;
   if (v8::Function::New(cx, function_called, v8::Array::New(iso, data, 2), 0, v8::ConstructorBehavior::kThrow).ToLocal(&f) && f->Call(cx, v8::Undefined(iso), 0, nullptr).ToLocal(&maker) && maker->IsFunction())
     w->makers[group].Reset(iso, maker.As<v8::Function>());
-  for (const Theirs &t : theirs) put_back(cx, t.holder, t.key, t.desc);
+  w->closed_groups &= ~(uint64_t(1) << group);
+  w->shadows.Reset(iso, around);
+  // What nobody made isn't there.
+  for (const Name &t : empty) {
+    Local<Value> v;
+    v8::PropertyAttribute how;
+    if (t.holder->GetRealNamedPropertyAttributes(cx, t.key).To(&how) && how == kNothing &&
+        t.holder->GetRealNamedProperty(cx, t.key).ToLocal(&v) && v->IsUndefined())
+      (void)t.holder->Delete(cx, t.key);
+  }
+  for (const Name &t : theirs) put_back(cx, t.holder, t.key, t.desc);
 }
 void late_get(const v8::FunctionCallbackInfo<Value> &info) {
   v8::Isolate *iso = info.GetIsolate();
@@ -2174,18 +2284,47 @@ void late_get(const v8::FunctionCallbackInfo<Value> &info) {
       (void)holder->DefineOwnProperty(cx, key, v, m->enumerable ? v8::None : v8::DontEnum);
     return;
   }
+  if (w->unplaced.contains(m->at)) {
+    if (unplaced_value(w, cx, m, info.This()).ToLocal(&v)) info.GetReturnValue().Set(v);
+    return;
+  }
   const Method *outer = std::exchange(rt->late_now, m);
   if (info.This()->Get(cx, literal(iso, m->name)).ToLocal(&v)) info.GetReturnValue().Set(v);
   rt->late_now = outer;
 }
-// The value of a global that its group's function makes. V8 asks once, unless a page has put something in its place.
+// The value of a late member. V8 asks once, unless a page has put something in its place, and keeps the answer.
 void late_wanted(Local<v8::Name> name, const v8::PropertyCallbackInfo<Value> &info) {
   v8::Isolate *iso = info.GetIsolate();
-  const Method *m = late_of(static_cast<nt_v8_rt *>(iso->GetData(0)), info.Data());
+  auto *rt = static_cast<nt_v8_rt *>(iso->GetData(0));
+  const Method *m = late_of(rt, info.Data());
+  if (rt->probe) { rt->probed = m; return; }
   Local<v8::Context> cx;
   World *w = info.Holder()->GetCreationContext(iso).ToLocal(&cx) ? world_of(cx) : nullptr;
   if (!w) return;
+  // Its part is loading, on a frozen object. V8 would keep any answer, and stop the program when the first call returns.
+  if (!m->each && w->closed_groups >> uint32_t(m->constant) & 1) {
+    iso->ThrowException(v8::Exception::TypeError(literal(iso, "Illegal invocation")));
+    return;
+  }
   load_late(w, uint32_t(m->constant));
+  if (!m->each) {
+    v8::Context::Scope cs(cx);
+    Local<v8::Object> holder = holder_of(w, *m);
+    Local<Value> v;
+    if (holder.IsEmpty()) return;
+    if (is_closed(cx, holder)) {
+      // Without the property V8 would stop the program.
+      if (!holder->HasOwnProperty(cx, name).FromMaybe(false)) iso->ThrowException(v8::Exception::TypeError(literal(iso, "Illegal invocation")));
+      else if (unplaced_value(w, cx, m, holder).ToLocal(&v)) info.GetReturnValue().Set(v);
+      return;
+    }
+    if (!holder->Get(cx, name).ToLocal(&v)) return;
+    info.GetReturnValue().Set(v);
+    // V8 puts the answer in place of the lazy property and stops the program if that is gone.
+    (void)holder->Delete(cx, name);
+    (void)holder->SetLazyDataProperty(cx, name, late_wanted, info.Data(), m->enumerable ? v8::None : v8::DontEnum);
+    return;
+  }
   Local<Value> args[] = {name}, v;
   auto maker = w->makers.find(uint32_t(m->constant));
   if (maker != w->makers.end() && maker->second.Get(iso)->Call(cx, v8::Undefined(iso), 1, args).ToLocal(&v)) info.GetReturnValue().Set(v);
@@ -2204,6 +2343,11 @@ void late_set(const v8::FunctionCallbackInfo<Value> &info) {
     return;
   }
   load_late(w, uint32_t(m->constant));
+  if (auto it = w->unplaced.find(m->at); it != w->unplaced.end()) {
+    Local<Value> set, args[] = {info[0]};
+    if (it->second.Get(iso)->Get(cx, literal(iso, "set")).ToLocal(&set) && set->IsFunction()) (void)set.As<v8::Function>()->Call(cx, info.This(), 1, args);
+    return;
+  }
   const Method *outer = std::exchange(rt->late_now, m);
   (void)info.This()->Set(cx, key, info[0]);
   rt->late_now = outer;
@@ -3437,9 +3581,11 @@ Local<v8::FunctionTemplate> member_template(nt_v8_rt *rt, Method &m, Local<v8::F
 // See nt_v8_show_touch.
 bool is_touch(const std::string &name) { return name.starts_with("ontouch"); }
 // See "late members".
-void add_stand_in(nt_v8_rt *rt, const Method &m, Local<v8::ObjectTemplate> to) {
+// With `loose` a script can copy its descriptor and move it elsewhere, as the setup of a worker does, without loading it.
+void add_stand_in(nt_v8_rt *rt, const Method &m, Local<v8::ObjectTemplate> to, bool loose) {
   v8::Isolate *iso = rt->iso;
   Local<v8::Integer> self = v8::Integer::NewFromUnsigned(iso, m.at);
+  if (!m.getter && !loose) return to->SetLazyDataProperty(literal(iso, m.name), late_wanted, self, m.enumerable ? v8::None : v8::DontEnum);
   auto half = [&](v8::FunctionCallback f, const char *what, int length) {
     Local<v8::FunctionTemplate> h = v8::FunctionTemplate::New(iso, f, self, {}, length, v8::ConstructorBehavior::kThrow);
     h->SetClassName(literal(iso, what + m.name));
@@ -3457,7 +3603,7 @@ void own_members(nt_v8_rt *rt, size_t iface, Local<v8::ObjectTemplate> to, v8::P
   for (Method *m : rt->interfaces[iface].members) {
     if (m->kind == NT_V8_STATIC || m->kind == NT_V8_CONSTANT || is_touch(m->name) || !wanted(*m)) continue;
     if (m->kind == NT_V8_LATE) {
-      add_stand_in(rt, *m, to);
+      add_stand_in(rt, *m, to, is_window);
       continue;
     }
     if (m->kind == NT_V8_METHOD) {
@@ -3519,8 +3665,7 @@ Local<v8::FunctionTemplate> template_of(nt_v8_rt *rt, size_t iface) {
     if (is_touch(m->name)) continue;
     Local<v8::String> key = literal(iso, m->name);
     if (m->kind == NT_V8_LATE) {
-      if (is_window && m->each) t->InstanceTemplate()->SetLazyDataProperty(key, late_wanted, v8::Integer::NewFromUnsigned(iso, m->at), m->enumerable ? v8::None : v8::DontEnum);
-      else add_stand_in(rt, *m, is_window ? t->InstanceTemplate() : proto);
+      add_stand_in(rt, *m, is_window ? t->InstanceTemplate() : proto, false);
       continue;
     }
     if (m->kind == NT_V8_CONSTANT) {
@@ -3698,13 +3843,13 @@ const intptr_t *references() {
     std::vector<intptr_t> r;
     auto add = [&r](auto f) { r.push_back(reinterpret_cast<intptr_t>(f)); };
     add(member_called), add(interface_called), add(interface_wanted), add(function_called), add(add_clonable), add(task_state), add(interface_named), add(blank_called), add(field_called), add(quota_called), add(native_text);
-    add(late_get), add(late_set), add(late_wanted), add(index_get), add(name_get), add(name_set), add(name_delete), add(name_list);
+    add(late_get), add(late_set), add(late_wanted), add(take_unplaced), add(index_get), add(name_get), add(name_set), add(name_delete), add(name_list);
     add(index_put), add(index_query), add(index_set), add(index_define), add(index_delete), add(index_keys), add(index_list);
     add(name_query), add(name_define), add(name_keep), add(name_set_over);
     add(replace_called), add(frame_set), add(frame_query), add(frame_delete), add(frame_list), add(frame_define);
     add(window_name_set), add(window_name_delete), add(window_name_define), add(window_name_describe);
     add(window_number_get), add(window_number_set), add(window_number_delete), add(window_number_define), add(window_number_describe);
-    add(style_got), add(classes_got), add(style_called), add(style_asked), add(priority_asked), add(style_length_got), add(computed_got), add(class_asked), add(value_got), add(tree_called<NT_V8_GET_ROOT_NODE>), add(tree_called<NT_V8_CONTAINS>), add(tree_called<NT_V8_SHADOW_ROOT>), add(tree_called<NT_V8_HEAD>), add(tree_called<NT_V8_ASSIGNED_SLOT>), add(tree_called<NT_V8_ACTIVE_ELEMENT>), add(visible_asked), add(tree_called<NT_V8_DEFAULT_VIEW>),
+    add(style_got), add(classes_got), add(style_called), add(style_asked), add(priority_asked), add(style_length_got), add(computed_got), add(class_asked), add(id_called), add(value_got), add(tree_called<NT_V8_GET_ROOT_NODE>), add(tree_called<NT_V8_CONTAINS>), add(tree_called<NT_V8_SHADOW_ROOT>), add(tree_called<NT_V8_DOCUMENT_ELEMENT>), add(tree_called<NT_V8_HEAD>), add(tree_called<NT_V8_BODY>), add(tree_called<NT_V8_ASSIGNED_SLOT>), add(tree_called<NT_V8_ACTIVE_ELEMENT>), add(visible_asked), add(tree_called<NT_V8_DEFAULT_VIEW>),
         add(size_got), add(side_got), add(side_set), add(may_reach), add(foreign_list), add(foreign_frames);
     add(foreign_get<Local<v8::Name>>), add(foreign_set<Local<v8::Name>>), add(foreign_query<Local<v8::Name>>), add(foreign_describe<Local<v8::Name>>);
     add(foreign_get<uint32_t>), add(foreign_set<uint32_t>), add(foreign_query<uint32_t>), add(foreign_describe<uint32_t>);
@@ -4486,6 +4631,7 @@ int32_t nt_v8_member(nt_v8_rt *rt, uint32_t iface, uint32_t kind, uint32_t op, c
     std::string_view how(reinterpret_cast<const char *>(args), args_len);
     m.enumerable = how.find('e') != how.npos;
     m.each = how.find('f') != how.npos;
+    m.getter = how.find('g') != how.npos;
     args_len = 0;
   }
   if (kind == NT_V8_GETTER && args_len) {
@@ -4975,6 +5121,18 @@ nt_v8_val nt_v8_run(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size_t 
   // The engine's own scripts run in every world, so they are compiled once.
   bool own = !url_len && len >= 256 && len < 1 << 20;
   std::string_view text(reinterpret_cast<const char *>(source), len);
+  if (own && !w->shadows.IsEmpty()) {
+    Local<v8::String> around;
+    Local<v8::Script> shadowed;
+    Local<Value> f, args[2];
+    std::string whole = "((Object, Reflect) => (" + std::string(text) + "\n))";
+    Local<v8::Object> both = w->shadows.Get(iso);
+    if (nt_str(iso, reinterpret_cast<const uint8_t *>(whole.data()), whole.size()).ToLocal(&around) && v8::Script::Compile(cx, around).ToLocal(&shadowed) && shadowed->Run(cx).ToLocal(&f) &&
+        both->Get(cx, 0).ToLocal(&args[0]) && both->Get(cx, 1).ToLocal(&args[1]))
+      return f.As<v8::Function>()->Call(cx, v8::Undefined(iso), 2, args).ToLocal(&r) ? make(rt, r) : caught(rt, cx, tc);
+    // It isn't an expression, so it runs as it is.
+    tc.Reset();
+  }
   for (const OwnScript &o : rt->own_scripts)
     if (own && o.source == text) return o.script.Get(iso)->BindToCurrentContext()->Run(cx).ToLocal(&r) ? make(rt, r) : caught(rt, cx, tc);
   Local<v8::String> s, n;
@@ -5862,9 +6020,12 @@ static void lend(nt_v8_rt *rt, Loan &t, World *w, const nt_v8_tree_node *nodes, 
   t.seat = w->seat != kNoSeat ? w->seat : UINT32_MAX;
 }
 void nt_v8_lend_tree(nt_v8_rt *rt, const nt_v8_tree_node *nodes, size_t count, const nt_v8_element *elements, size_t,
-                     const nt_v8_attr *attrs, size_t, const uint8_t *values, size_t, uint32_t rules) {
-  if (rt->short_world) lend(rt, rt->loan, rt->short_world, nodes, count, elements, attrs, values, rules);
-  else if (rt->frame) lend(rt, rt->frame->loan, rt->frame->world, nodes, count, elements, attrs, values, rules);
+                     const nt_v8_attr *attrs, size_t, const uint8_t *values, size_t, const uint32_t *ids, size_t id_count, uint32_t rules) {
+  if (!rt->short_world && !rt->frame) return;
+  Loan &t = rt->short_world ? rt->loan : rt->frame->loan;
+  lend(rt, t, rt->short_world ? rt->short_world : rt->frame->world, nodes, count, elements, attrs, values, rules);
+  t.ids = ids;
+  t.id_count = id_count;
 }
 static void lend_list(nt_v8_rt *rt, const uint32_t *ids, size_t count, uint32_t step) {
   Frame *f = rt->frame;

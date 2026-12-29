@@ -101,12 +101,29 @@ struct Reader {
     wide += char16_t(c);
     return true;
   }
+  // V8 wants UTF-16 in the end and widens byte by byte, which shows for a driver's scripts of some 100 KB. So those
+  // are widened here, many at a time. Names of fields are short and must stay in bytes.
+  void ascii(const uint8_t *s, size_t n) {
+    constexpr size_t kLong = 1024;
+    if (n < kLong) {
+      head(3, n);
+      out.append(reinterpret_cast<const char *>(s), n);
+      return;
+    }
+    head(2, n * 2);
+    size_t from = out.size();
+    out.resize(from + n * 2);
+    char *to = out.data() + from;
+    for (size_t i = 0; i < n; i++) {
+      uint16_t c = s[i];
+      memcpy(to + 2 * i, &c, 2);
+    }
+  }
   bool string() {
     if (!take('"')) return false;
     size_t n = plain_run(at, size_t(end - at));
     if (at + n < end && at[n] == '"') {
-      head(3, n);
-      out.append(reinterpret_cast<const char *>(at), n);
+      ascii(at, n);
       at += n + 1;
       return true;
     }
@@ -133,8 +150,7 @@ struct Reader {
       else narrow += char(c);
     }
     if (!is_wide) {
-      head(3, narrow.size());
-      out += narrow;
+      ascii(reinterpret_cast<const uint8_t *>(narrow.data()), narrow.size());
       return true;
     }
     head(2, wide.size() * 2);
@@ -355,7 +371,7 @@ struct Writer {
 }  // namespace
 
 bool nt_to_cbor(const uint8_t *json, size_t len, std::string *out) {
-  out->reserve(len + 64);
+  out->reserve((len < 1024 ? len : 2 * len) + 64);
   Reader r{json, json + len, *out, {}, {}};
   if (!r.value(0)) return false;
   r.space();
