@@ -372,6 +372,34 @@ pub fn stop_worker(h: Host, id: u32) needs { Js } {
 /// What a row of [[Workers]] is due for.
 priv enum Chore { Nothing, Birth { birth: Birth }, Turn { host: Host, since: u64 }, End { host: Option<Host>, birth: Option<Birth> }, Stop { remote: Remote, owner: u32 }, Forget { remote: Remote, owner: u32 } }
 
+/// How long a page that had nothing to do rests while its frames and workers run one task after the other.
+/// What it can't see at a glance, such as an answer from the network, waits no longer than that.
+priv const GLANCE_NS: u64 = 1_000_000
+
+/// Whether the host itself has nothing to do that shows at a glance, a moment after a whole turn of it found nothing.
+/// Its clock goes on as in such a turn. To look for work in all the places takes a turn as long as many a short task.
+priv fn is_resting(h: Host) -> bool needs { std.sys.Clock } {
+    if h.realm({ mut r => r.rested_until != 0 }) != .Some(true) { return false }
+    if h.page.with({ mut p => p.later.is_empty() }) != .Some(true) || h.with_web({ mut w => w.inbox.is_empty() && w.idle.is_empty() }) != .Some(true) { return false }
+    let clock = std.sys.Clock.now()
+    h.realm() { mut r =>
+        if clock >= r.rested_until || r.time.stepped || r.ahead > 0 || !r.jobs.is_empty() || r.frames.is_wanted() || r.loader.phase != .Done || r.check_at.is_some() { return false }
+        let (idle, slow) = (r.time.idle, r.time.slow)
+        let now = r.time.read(clock)
+        r.time.idle = idle
+        r.time.slow = slow && r.time.ahead > 0
+        if r.timers.next_due() is .Some(at) && at <= now { return false }
+        r.delayed.is_empty() || r.delayed[0].0 > now
+    } == .Some(true)
+}
+
+/// A turn of the host itself.
+priv fn turn_own(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper } {
+    let result = turn_alone(h)
+    let _ = h.realm({ mut r => r.rested_until = if result == .Ran { 0 } else { r.time.system() + GLANCE_NS } })
+    result
+}
+
 /// Runs one task of the host itself, of one of its workers or frames or of a service worker, who take turns. Time passes only when
 /// all of them wait.
 pub fn take_turns(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper } {
@@ -381,11 +409,26 @@ pub fn take_turns(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net
     let last = own + shared
     let count = if is_fleet_awake(h) { last + 1 } else { last }
     let until: Option<u64> = .None
+    let rests = false
     for i in 0..count {
         let who = (first + i) % count
-        match if who == 0 { turn_alone(h) } else if who <= workers { turn_worker(h, (who - 1).to_u32()) } else if who < own { turn_subframe(h, frames[who - 1 - workers]) } else if who < last { turn_shared(h, who - own) } else { turn_fleet(h) } {
+        if who == 0 && is_resting(h) {
+            rests = true
+            continue
+        }
+        match if who == 0 { turn_own(h) } else if who <= workers { turn_worker(h, (who - 1).to_u32()) } else if who < own { turn_subframe(h, frames[who - 1 - workers]) } else if who < last { turn_shared(h, who - own) } else { turn_fleet(h) } {
             .Ran => {
                 let _ = h.with_web({ mut w => w.workers.next = who + 1 })
+                return .Ran
+            }
+            .Wait { until: at } => { if at is .Some(t) { until = .Some(std.num.min(until ?? t, t)) } }
+        }
+    }
+    // Before all of them wait, the host has to look everywhere, and to say for how long.
+    if rests {
+        match turn_own(h) {
+            .Ran => {
+                let _ = h.with_web({ mut w => w.workers.next = 1 })
                 return .Ran
             }
             .Wait { until: at } => { if at is .Some(t) { until = .Some(std.num.min(until ?? t, t)) } }
