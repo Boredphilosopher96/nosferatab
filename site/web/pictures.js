@@ -12,7 +12,7 @@ export async function pictures(module, still) {
   const { exports: wasm } = await WebAssembly.instantiate(module, {})
   wasm.__wasm_call_ctors?.()
   const running = new Set()
-  let last = 0, scrolled = -1, deep = null, maze = null
+  let last = 0, scrolled = -1, deep = null, maze = null, ending = null
   const loop = (now) => {
     if (!running.size) { last = 0; return }
     requestAnimationFrame(loop)
@@ -20,7 +20,7 @@ export async function pictures(module, still) {
     if ($('.cinema')) { last = now; return }
     // Film runs at 24 pictures a second, but scrolling has to feel direct.
     const moves = scrollY !== scrolled || flight.moves
-    if (now - last < (moves || (deep && flight.at < FILM_LONG) || maze?.seen ? 4 : FILM - 4)) return
+    if (now - last < (moves || (deep && flight.at < FILM_LONG) || maze?.seen || ending?.seen ? 4 : FILM - 4)) return
     const dt = last ? Math.min(0.1, (now - last) / 1000) : FILM / 1000
     last = now
     scrolled = scrollY
@@ -29,12 +29,13 @@ export async function pictures(module, still) {
     lean += (leans - lean) * (1 - Math.exp(-dt * 4))
     for (const p of running) p.frame(dt)
     deep?.show()
+    ending?.show()
   }
 
   // A machine that can't keep up gets coarser light.
   let since = 0, frames = 0
   const pace = (now) => {
-    const it = maze?.seen ? maze : flight.at < FILM_LONG ? deep : null
+    const it = maze?.seen ? maze : ending?.seen ? ending : flight.at < FILM_LONG ? deep : null
     if (!it || now - since > 4000) { since = now; frames = 0; return }
     if (++frames < 40) return
     if ((now - since) / frames > 26) it.slower()
@@ -122,7 +123,7 @@ export async function pictures(module, still) {
   }
 
   function watch(box, picture) {
-    new ResizeObserver(() => { picture.resize(); if (still || !running.has(picture)) { picture.frame(0); deep?.show() } }).observe(box)
+    new ResizeObserver(() => { picture.resize(); if (still || !running.has(picture)) { picture.frame(0); deep?.show(); ending?.show() } }).observe(box)
     if (still) return
     new IntersectionObserver(([e]) => {
       if (!e.isIntersecting) { running.delete(picture); return }
@@ -777,14 +778,20 @@ export async function pictures(module, still) {
     })
   }
 
-  // The same hall in depth, behind the page's words
-  function hall(box) {
-    const it = deep.hall, host = box.parentElement, words = $('.words', host), titles = [...host.querySelectorAll('.step')], play = game(it)
-    let time = 0, goal = null, wide, high, ground, look = [0, 0], rest = 0
+  // The same hall in depth, behind the page's words. The page ends in it too: there `end` paints, and whoever takes the commands puts the
+  // lights out, until he stands there with his head on.
+  function hall(box, end) {
+    const it = (end ?? deep).hall, host = box.parentElement, words = $(end ? '.coffin' : '.words', host), titles = [...host.querySelectorAll('.step')], play = game(it)
+    let time = 0, goal = null, wide, high, ground, look = [0, 0], rest = 0, dark = -1
+    if (end) {
+      night.fall = () => { dark = 0; for (const e of [words, document.documentElement]) e.classList.add('dark') }
+      new IntersectionObserver(([e]) => { end.seen = e.isIntersecting }).observe(host)
+    }
     watch(box, {
       resize() {
         ;[wide, high] = [host.clientWidth, host.clientHeight]
-        ground = place($('.ground', host), host, 1)[1]
+        if (end) { const c = cell(); end.canvas.style.width = `${Math.ceil(wide / c) * c}px`; end.canvas.style.height = `${Math.ceil(high / c) * c}px` }
+        ground = place($(end ? '.lines' : '.ground', host), host, 1)[1]
         const em = parseFloat(getComputedStyle(titles[0]).fontSize), at = wide * (small() ? 0.72 : 0.78)
         // Anton's letters stand 0.076 em over the bottom of a line that is 1 em high.
         const rows = titles.map((e) => { const [x, , , low] = place(e, host, 1); return [e.textContent, x + parseFloat(getComputedStyle(e).paddingLeft), low - em * 0.076] })
@@ -792,15 +799,16 @@ export async function pictures(module, still) {
         play.fit({ w: wide, ground, tall: ground * 0.8, at, rest: small() ? [wide * 0.5, ground * 0.3] : [wide * 0.36, ground * 0.45], look: [wide / 2, ground / 2, ground * 1.5] })
       },
       frame(dt) {
-        const t = part(FLOOD), off = t >= 1
+        const t = end ? 0 : part(FLOOD), off = t >= 1
         host.classList.toggle('off', off)
         if (off) return
         time += dt
+        if (dark >= 0 && (dark += dt) > 2.7) { dark = -1; words.classList.remove('dark'); document.documentElement.classList.remove('dark'); play.crown(); setTimeout(night.over, 2600) }
         const to = goal ? [goal[0] / wide - 0.5, goal[1] / ground - 0.5] : [Math.sin(time * 0.3) * 0.3, 0], c = cell(), level = t ? mix(high / c + 14, -0.45 * high / c, smooth(0, 1, t)) : undefined
         look = look.map((v, i) => v + (to[i] - v) * (1 - Math.exp(-dt * 3)))
         words.style.clipPath = t ? surface({ w: wide / c }, level, time) : ''
         play.step(dt, goal, t > 0)
-        deep.ask(it.ask({ time, cell: c, eye: [wide / 2 + look[0] * wide * 0.045, ground * (0.5 + look[1] * 0.05), ground * 1.5], head: play.head, body: play.body, fright: play.fright, flash: play.flash, worn: play.worn, level }))
+        ;(end ?? deep).ask(it.ask({ time, cell: c, eye: [wide / 2 + look[0] * wide * 0.045, ground * (0.5 + look[1] * 0.05), ground * 1.5], head: play.head, body: play.body, fright: play.fright, flash: play.flash, worn: play.worn, level, dark, goal }))
       },
     })
     const where = (e) => { const o = host.getBoundingClientRect(); return [e.clientX - o.left, e.clientY - o.top] }
@@ -812,7 +820,7 @@ export async function pictures(module, still) {
     const drop = (e) => { play.drop(); host.style.cursor = ''; if (e.pointerType !== 'mouse') goal = null }
     host.addEventListener('pointermove', to)
     host.addEventListener('pointerdown', (e) => {
-      if (e.button || e.target.closest('a, code') || (e.pointerType !== 'mouse' && !play.near(...where(e)))) return
+      if (e.button || e.target.closest('a, code, .code, .lines') || (e.pointerType !== 'mouse' && !play.near(...where(e)))) return
       to(e)
       host.setPointerCapture(e.pointerId)
       play.take()
@@ -823,7 +831,7 @@ export async function pictures(module, still) {
     host.addEventListener('pointerup', drop)
     host.addEventListener('pointercancel', drop)
     host.addEventListener('pointerleave', () => { if (play.does !== 1) goal = null })
-    back(host, 0)
+    if (!end) back(host, 0)
   }
 
   // The features as rooms of the castle, side by side and one under another, with one pinned window to look through. The words of each stand
@@ -894,7 +902,19 @@ export async function pictures(module, still) {
     host.addEventListener('touchstart', (e) => { if (e.touches.length === 1 && it.near(...where(e.touches[0]))) e.preventDefault() }, { passive: false })
   }
 
-  const paints = { wall: deep ? hall : wall, read, race: stairs, weigh, gallery: deep ? dungeon : gallery, coffin }
+  // Where the scenes have depth, so has the last one.
+  function finale(box) {
+    const canvas = Object.assign(document.createElement('canvas'), { className: 'depth' }), end = castle(canvas)
+    if (!end) return coffin(box)
+    document.documentElement.classList.add('ends')
+    box.append(canvas)
+    ending = end
+    hall(box, end)
+  }
+
+  const paints = { wall: deep ? hall : wall, read, race: stairs, weigh, gallery: deep ? dungeon : gallery, coffin: deep ? finale : coffin }
   for (const [name, start] of Object.entries(paints)) start($(`[data-picture=${name}]`))
+  // Rooms make the page longer, so a link to something under them has to be followed again.
+  if (location.hash.length > 1 && performance.getEntriesByType('navigation')[0]?.type === 'navigate') document.getElementById(location.hash.slice(1))?.scrollIntoView({ behavior: 'instant' })
   return { night }
 }

@@ -117,10 +117,42 @@ async function start() {
   const { night } = await pictures(module, still)
   const mirror = box('mirror'), figure = $('#mirror')
   Object.assign(mirror, { role: 'slider', tabIndex: 0, ariaLabel: 'How much of the page Chromium drew', ariaValueMin: '0', ariaValueMax: '100' })
-  const split = await scene(module, mirror, (ui) => {
+  // The head runs after the slider or the pointer. Thrown, it flies on, spins, and bounces off the edges.
+  let told = 50, want = 50, at = 50, speed = 0, turn = 0, thrown = false, last = 0
+  const chase = () => { if (still) { at = want; speed = 0; show() } else last ||= requestAnimationFrame((now) => { last = now; run(now) }) && 1 }
+  const show = () => { figure.parentElement.style.setProperty('--at', at.toFixed(2)); figure.style.setProperty('--turn', `${turn.toFixed(1)}deg`) }
+  const run = (now) => {
+    const dt = Math.min(0.04, Math.max(0.001, (now - last) / 1000))
+    last = now
+    if (thrown) {
+      at += speed * dt
+      turn += speed * dt * 5
+      speed *= Math.exp(-dt * 0.9)
+      if (at < 0 || at > 100) {
+        figure.animate([{ translate: `${speed * 0.05}px` }, { translate: `${speed * -0.02}px` }, { translate: '0' }], { duration: 260 })
+        at = Math.max(0, Math.min(100, at))
+        speed *= -0.75
+      }
+      if (Math.abs(speed) < 12) { thrown = false; want = Math.round(at); turn = ((turn + 180) % 360 + 360) % 360 - 180 }
+      told = Math.round(at)
+      split?.set(FIELD.split, told)
+    } else {
+      speed += ((want - at) * 420 - speed * 34) * dt
+      at += speed * dt
+      turn += (Math.max(-35, Math.min(35, speed * 0.12)) - turn) * (1 - Math.exp(-dt * 12))
+    }
+    show()
+    if (thrown || Math.abs(want - at) > 0.02 || Math.abs(speed) > 0.5 || Math.abs(turn) > 0.5) requestAnimationFrame(run)
+    else { at = want; turn = speed = last = 0; show() }
+  }
+  let split
+  split = await scene(module, mirror, (ui) => {
     const n = ui.get(FIELD.split)
-    figure.parentElement.style.setProperty('--at', n)
     mirror.ariaValueNow = String(n)
+    if (n === told) return
+    told = want = n
+    thrown = false
+    chase()
   })
   let touched = false
   mirror.addEventListener('keydown', (e) => {
@@ -135,7 +167,11 @@ async function start() {
   const pull = (e) => {
     const r = figure.getBoundingClientRect()
     touched = true
-    split.set(FIELD.split, Math.min(100, Math.max(0, Math.round((e.clientX - r.left) / r.width * 100))))
+    thrown = false
+    want = Math.min(100, Math.max(0, (e.clientX - r.left) / r.width * 100))
+    told = Math.round(want)
+    split.set(FIELD.split, told)
+    chase()
   }
   // A magnifier stands over the pointer: left of it Chromium's pixels, right of it ours.
   const lens = figure.appendChild(Object.assign(document.createElement('span'), { className: 'lens', innerHTML: '<i></i><i></i>' })), LARGE = innerWidth > 760 ? 3 : 2
@@ -156,14 +192,23 @@ async function start() {
     const at = (v, long) => Math.max(size / 2 / LARGE, Math.min(long - size / 2 / LARGE, Math.round(v * long))) * LARGE
     for (const [half, i] of halves) half.style.backgroundPosition = `${size / 2 * (1 - i) - at(x / r.width, 1920)}px ${size / 2 - at(y / r.height, 1320)}px`
   }
-  figure.addEventListener('pointerdown', (e) => { if (!e.button) { figure.setPointerCapture(e.pointerId); pull(e); magnify(e) } })
+  let pace = 0, was = null
+  figure.addEventListener('pointerdown', (e) => { if (!e.button) { pace = 0; was = null; figure.setPointerCapture(e.pointerId); pull(e); magnify(e) } })
   figure.addEventListener('pointermove', (e) => {
     const holds = figure.hasPointerCapture(e.pointerId)
-    if (holds) pull(e)
-    if (holds || e.pointerType === 'mouse') magnify(e)
+    if (holds) {
+      if (was) { const dt = Math.max(1, e.timeStamp - was[1]) / 1000; pace += ((e.clientX - was[0]) / figure.offsetWidth * 100 / dt - pace) * Math.min(1, dt * 30) }
+      was = [e.clientX, e.timeStamp]
+      pull(e)
+    }
+    if (holds || (e.pointerType === 'mouse' && !thrown)) magnify(e)
   })
   for (const type of ['pointerleave', 'pointercancel']) figure.addEventListener(type, () => figure.classList.remove('near'))
-  figure.addEventListener('pointerup', (e) => { if (e.pointerType !== 'mouse') figure.classList.remove('near') })
+  figure.addEventListener('pointerup', (e) => {
+    const throws = !still && was && e.timeStamp - was[1] < 90 && Math.abs(pace) > 70
+    if (throws) { thrown = true; speed = Math.max(-900, Math.min(900, pace)); chase() }
+    if (throws || e.pointerType !== 'mouse') figure.classList.remove('near')
+  })
   mirror.addEventListener('pointerdown', () => { touched = true })
   // It moves once by itself, so nobody takes it for two pictures.
   if (!still) new IntersectionObserver(([e], me) => {
