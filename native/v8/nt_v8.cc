@@ -4058,36 +4058,28 @@ const intptr_t *references() {
   }();
   return all.data();
 }
-// A blob is of no use to another table of interfaces, since its functions know their members by number.
-uint64_t table_hash(const nt_v8_rt *rt) {
-  uint64_t h = 0xcbf29ce484222325;
-  auto mix = [&h](uint64_t v) {
-    h = (h ^ v) * 0x9e3779b97f4a7c15;
-    h ^= h >> 32;
-  };
-  // Eight bytes at a time, since every start does this and the scripts of the interfaces are long.
-  auto add = [&mix](const void *p, size_t n) {
-    auto *at = static_cast<const uint8_t *>(p);
-    mix(n);
-    for (; n >= 8; at += 8, n -= 8) {
-      uint64_t v;
-      memcpy(&v, at, 8);
-      mix(v);
-    }
-    uint64_t rest = 0;
-    if (n) memcpy(&rest, at, n), mix(rest);
-  };
-  for (const Interface &k : rt->interfaces) add(k.name.data(), k.name.size()), add(&k.parent, sizeof k.parent), add(&k.is_worker, 1), add(k.setup.data(), k.setup.size());
-  for (const Method &m : rt->methods) {
-    uint32_t n[] = {m.kind, m.op, m.iface};
-    add(n, sizeof n), add(m.name.data(), m.name.size()), add(m.args.data(), m.args.size()), add(&m.constant, sizeof m.constant);
+// A blob is of no use to another table of interfaces, since its functions know their members by number. So each entry of
+// the table counts, as it comes: reading all of them once more at the first page took 0.4 ms.
+void note_mix(uint64_t &h, uint64_t v) {
+  h = (h ^ v) * 0x9e3779b97f4a7c15;
+  h ^= h >> 32;
+}
+void note(nt_v8_rt *rt, const void *p, size_t n) {
+  // Eight bytes at a time, since every start does this.
+  auto *at = static_cast<const uint8_t *>(p);
+  note_mix(rt->table, n);
+  for (; n >= 8; at += 8, n -= 8) {
+    uint64_t v;
+    memcpy(&v, at, 8);
+    note_mix(rt->table, v);
   }
-  return h;
+  uint64_t rest = 0;
+  if (n) memcpy(&rest, at, n), note_mix(rt->table, rest);
 }
 const Snapshot *usable_snapshot(const nt_v8_rt *rt) {
   if (g_snapshot.raw_size < int(sizeof(Snapshot))) return nullptr;
   auto *s = reinterpret_cast<const Snapshot *>(g_snapshot.data);
-  return s->magic == kSnapshotMagic && s->interfaces == rt->interfaces.size() && s->table == table_hash(rt) ? s : nullptr;
+  return s->magic == kSnapshotMagic && s->interfaces == rt->interfaces.size() && s->table == rt->table ? s : nullptr;
 }
 
 constexpr const char *kOriginals[] = {"setTimeout", "clearTimeout", "error"};
@@ -4330,6 +4322,17 @@ int nt_cores() {
   return all;
 }
 
+#if defined __linux__ && defined __x86_64__
+// Abseil's own measures the processor's clock in the first isolate's start, where V8's profiler asks for it to have it
+// ready for a signal: it sleeps for 1 ms, then 2 ms, until two results agree. Nothing needs the exact number: V8 throws it
+// away, and a lock that waits for long looks at its thread's priority again after about so many ticks.
+// native/deps/build.sh makes this one win.
+namespace absl::base_internal {
+double NominalCPUFrequency();
+double NominalCPUFrequency() { return 2.5e9; }
+}  // namespace absl::base_internal
+#endif
+
 // ICU's, which V8 has inside. The number is that of its version.
 const char *nt_own_locale() NT_SYMBOL("uloc_getDefault_78");
 
@@ -4365,6 +4368,11 @@ void nt_v8_init(const uint8_t *flags, size_t flags_len, int32_t workers) {
     v8::V8::Initialize();
     g_allocator = new Buffers(v8__ArrayBuffer__Allocator__NewDefaultAllocator());
   });
+}
+
+void nt_v8_init_early(void) {
+  // What V8 needs once in a process takes 1 ms, and the first runtime waits for whatever is left of it.
+  std::thread([] { nt_v8_init(nullptr, 0, 0); }).detach();
 }
 
 static uint64_t steady_ns() {
@@ -4834,18 +4842,36 @@ int32_t nt_v8_interface(nt_v8_rt *rt, const uint8_t *name, size_t len, int32_t p
   Interface &k = rt->interfaces.back();
   k.name.assign(reinterpret_cast<const char *>(name), len);
   k.parent = parent;
+  note(rt, name, len), note(rt, &parent, sizeof parent);
   if (k.name == "Window") rt->window = id;
   if (k.name == "Location") rt->location = id;
   return id;
 }
+// Most setups are texts in the program itself, 650 KB of them. Those need no copy.
+#ifdef __linux__
+extern "C" const char kProgram[] __asm__("__executable_start"), kProgramEnd[] __asm__("etext");
+static bool is_in_program(const void *p) { return p >= kProgram && p < kProgramEnd; }
+#else
+static bool is_in_program(const void *) { return false; }
+#endif
 void nt_v8_interface_setup(nt_v8_rt *rt, uint32_t iface, const uint8_t *source, size_t len) {
-  if (iface < rt->interfaces.size()) rt->interfaces[iface].setup.assign(reinterpret_cast<const char *>(source), len);
+  if (iface >= rt->interfaces.size()) return;
+  Interface &k = rt->interfaces[iface];
+  k.setup = {reinterpret_cast<const char *>(source), len};
+  if (!is_in_program(source)) k.setup = k.setup_kept = k.setup;
+  // Both ends stand for the rest, since a snapshot is always made by a build of the same sources.
+  size_t end = std::min<size_t>(len, 64);
+  note(rt, &iface, sizeof iface), note(rt, &len, sizeof len), note(rt, source, end), note(rt, source + len - end, end);
 }
 void nt_v8_interface_worker(nt_v8_rt *rt, uint32_t iface) {
-  if (iface < rt->interfaces.size()) rt->interfaces[iface].is_worker = true;
+  if (iface >= rt->interfaces.size()) return;
+  rt->interfaces[iface].is_worker = true;
+  note(rt, &iface, sizeof iface);
 }
 int32_t nt_v8_member(nt_v8_rt *rt, uint32_t iface, uint32_t kind, uint32_t op, const uint8_t *name, size_t len, const uint8_t *args, size_t args_len, double constant) {
   if (!rt->worlds.empty() || iface >= rt->interfaces.size() || kind > NT_V8_LATE) return -1;
+  uint32_t what[] = {kind, op, iface};
+  note(rt, what, sizeof what), note(rt, name, len), note(rt, args, args_len), note(rt, &constant, sizeof constant);
   Method m{rt, uint32_t(rt->methods.size()), kind, op, iface, std::string(reinterpret_cast<const char *>(name), len), {}, 0, false, constant, false, 0, {}, 0, false, 0, false, false};
   m.follows = args_len && args[0] == 'N' && (m.name == "getComputedStyle" || m.name == "createTreeWalker" || m.name == "createNodeIterator" || m.name == "serializeToString");
   if (kind == NT_V8_LATE) {
@@ -4986,10 +5012,10 @@ uint32_t nt_v8_world_open(nt_v8_rt *rt, const nt_v8_page *page, const uint8_t *n
   w->name.assign(reinterpret_cast<const char *>(name), len);
   w->worker = w->name == NT_V8_WORKER;
   if (w->worker) w->name.clear();
-  // Most worlds are noted only, since no script ever runs in them. A driver that listens hears of each.
+  // Most worlds are noted only, since no script ever runs in them. A driver that listens hears of each, also of these.
   // Scripts can only hold a window that has globals.
   World *old = heir == UINT32_MAX || !rt->worlds[heir] || rt->worlds[heir]->context.IsEmpty() ? nullptr : rt->worlds[heir].get();
-  if (old || nt_inspected(rt, page->group)) fill_world(rt, w, old);
+  if (old || (nt_inspected(rt, page->group) && !nt_inspector_tell(rt, w))) fill_world(rt, w, old);
   return id;
 }
 static bool is_word(v8::Isolate *iso, Local<v8::String> s) {
@@ -5024,6 +5050,14 @@ static void fill_world(nt_v8_rt *rt, World *w, World *heir) {
   // V8 numbers contexts in this order, and drivers expect the page's own first.
   for (World *o : w->group->worlds)
     if (o->main && o != w) nt_world(rt, o->id);
+  // Clients know the numbers of these already, and later V8 would give them others.
+  if (rt->inspector) {
+    std::vector<World *> before;
+    for (auto &o : rt->worlds)
+      if (o && o.get() != w && o->told_as && o->context.IsEmpty() && (!w->told_as || o->told_as < w->told_as)) before.push_back(o.get());
+    std::sort(before.begin(), before.end(), [](World *a, World *b) { return a->told_as < b->told_as; });
+    for (World *o : before) nt_world(rt, o->id);
+  }
   v8::Isolate *iso = rt->iso;
   uint32_t id = w->id;
   w->seat = uint32_t(std::countr_zero(~(rt->seats & ~(1u << kNoSeat))));
@@ -5170,6 +5204,7 @@ static void close_world(nt_v8_rt *rt, uint32_t id) {
   World *w = rt->worlds[id].get();
   leave_friends(rt, w);
   if (w->context.IsEmpty()) {
+    if (w->told_as) nt_inspector_untell(rt, w);
     std::erase(w->group->worlds, w);
     if (!--w->group->open) rt->groups.erase(w->group->id);
     rt->worlds[id].reset();
@@ -5272,7 +5307,7 @@ void nt_v8_snapshot(nt_v8_rt *rt, uint32_t id, nt_v8_text *o) {
     if (n) nt_die("a node can't go into a snapshot");
   if (!w->objects.empty()) nt_die("an object can't go into a snapshot");
   nt_inspector_free(rt);
-  Snapshot head{kSnapshotMagic, table_hash(rt), uint32_t(rt->interfaces.size()), 0};
+  Snapshot head{kSnapshotMagic, rt->table, uint32_t(rt->interfaces.size()), 0};
   std::vector<Kept> kept(rt->interfaces.size());
   {
     v8::HandleScope hs(rt->iso);

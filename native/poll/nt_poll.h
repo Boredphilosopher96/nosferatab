@@ -41,6 +41,8 @@ NT_API int32_t nt_poll_wait_alone(nt_poll *, int64_t wait_ns, nt_poll_event *out
 NT_API void nt_poll_wake(nt_poll *);
 /* Gives one TIMER event in `ns`, in place of an earlier timer. */
 NT_API void nt_poll_timer(nt_poll *, uint64_t ns);
+/* Takes the timer back, with an event that nobody has seen yet. */
+NT_API void nt_poll_timer_off(nt_poll *);
 /* As long as it is on, every wait gives a HOLD event. Only call it to change that, one thread at a time. */
 NT_API void nt_poll_hold(nt_poll *, int32_t on);
 
