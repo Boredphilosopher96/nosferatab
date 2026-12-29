@@ -12,6 +12,7 @@
 #include <sys/param.h>
 #include <sys/ucontext.h>
 #else
+#include <sys/auxv.h>
 #include <ucontext.h>
 #endif
 #include <sys/stat.h>
@@ -152,10 +153,18 @@ static void check_processor(void) {
   fputs("nosferatab: this processor has no AVX2, which the program needs. Processors have it since about 2013\n", stderr);
   exit(1);
 }
+#elif defined __linux__
+/* The same for ARM: atomic instructions of version 8.1, and dot products. */
+static void check_processor(void) {
+  unsigned long has = getauxval(AT_HWCAP);
+  if (has & HWCAP_ATOMICS && has & HWCAP_ASIMDDP) return;
+  fputs("nosferatab: this processor lacks ARMv8.2's atomics or dot products, which the program needs. Processors have them since about 2018\n", stderr);
+  exit(1);
+}
 #endif
 
 int main(int argc, char **argv) {
-#ifdef __x86_64__
+#if defined __x86_64__ || defined __linux__
   check_processor();
 #endif
   watch_crashes();
