@@ -1,6 +1,5 @@
 // Compiles scripts on other threads while the page waits for the rest of its files.
 #include <pthread.h>
-#include <unistd.h>
 
 #include <condition_variable>
 #include <mutex>
@@ -95,7 +94,7 @@ struct Queue {
   int threads = 0;
 };
 int most_threads() {
-  static const int n = int(std::min(sysconf(_SC_NPROCESSORS_ONLN) - 1, 6L));
+  static const int n = std::min(nt_cores() - 1, 6);
   return n;
 }
 Queue &queue() {

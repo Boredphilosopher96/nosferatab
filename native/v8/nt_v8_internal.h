@@ -568,6 +568,9 @@ inline void nt_go_on(nt_v8_rt *rt) {
 }
 
 // Entered around everything that is not already inside a host call of the right world.
+// How many processors this process may keep busy.
+int nt_cores();
+
 // nt_v8_code.cc. The bytes are borrowed until V8 has compiled.
 bool nt_recording();
 v8::ScriptCompiler::CachedData *nt_saved_code(const uint8_t *code, size_t len);
