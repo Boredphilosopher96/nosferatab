@@ -1,0 +1,194 @@
+/// Takes out of a call what opens a door: passwords, tokens, cookies, and the values of a login that was taken over.
+/// What is left goes to an agent, into a mock and into a written test.
+///
+/// Two things tell a secret: the name of the field it is in, and that the browser holds the value as a cookie, a header
+/// or a password. Neither is certain, so a text that a person commits should still be read first.
+namespace nt.driver
+
+const HIDDEN: str = nt.proto.HIDDEN
+/// Shorter ones are in every text.
+priv const MIN_HIDDEN: u64 = 4
+/// From here on a value is a secret also in the middle of a word.
+priv const LONG_SECRET: u64 = 8
+
+/// `names` are the fields that lost their value.
+struct Hider { secrets: Vec<str>, names: Vec<str> }
+
+/// Knows the secrets of the browser, and those that went out with a call.
+fn Browser.hider(b: Browser, sent: [nt.net.Header]) -> Hider {
+    let out = Hider { secrets: [], names: [] }
+    for h in sent { if nt.proto.is_secret_name(h.name) && !h.name.eq_ignore_ascii_case("cookie") { out.learn(h.value) } }
+    let held = b.net.with({ mut s => (s.with_context(s.context_of(0), { mut c => [x.value.clone() for x in c.cookies.all()] }) ?? [], s.site_headers()) }) ?? ([], [])
+    for v in held.0 { if v.len() >= LONG_SECRET { out.learn(v) } }
+    for x in held.1 { for h in x.1 { out.learn(h.value) } }
+    for g in b.given {
+        for c in g.cookies { out.learn(c.value) }
+        for h in g.headers { out.learn(h.value) }
+        for x in g.storage { for item in x.1 { out.learn(item.value) } }
+    }
+    for t in b.tales { for d in t.deeds { if d.field == .Password && d.command is .Fill { text, .. } { out.learn(text) } } }
+    // The longest first, as one can be a part of another.
+    out.secrets.sort_by({ a, b => b.len().cmp(a.len()) })
+    out
+}
+
+priv fn Hider.learn(mut h: Hider, value: view str) {
+    let plain = ""
+    std.enc.push_percent_decode_lossy(mut plain, value)
+    // `Bearer abc` is told as `abc` too.
+    let bare: str = value[(value.find(" ") ?? 0)..].trim()
+    for v in [value.to_owned(), plain, bare] {
+        if v.len() < MIN_HIDDEN || v is "true" | "false" | "null" || h.secrets.contains(v) { continue }
+        h.secrets.push(v.clone())
+    }
+}
+
+/// Whether numbers under this name count too.
+priv fn is_code_name(name: view str) -> bool { name.to_owned().lower() is "otp" | "pin" | "cvv" | "cvc" | "ssn" | "password" | "pwd" }
+
+/// The text without secrets. `is_answer` says that a sentence is not one, as in what a server says is wrong with a password.
+fn Hider.text(mut h: Hider, text: view str, is_answer: bool) -> str {
+    let start = text.trim_start()
+    let out = if start.starts_with("{") || start.starts_with("[") { hide_json(text, is_answer, mut h.names) } else if text.contains("form-data; name=") { hide_parts(text.to_owned(), mut h.names) } else if is_form(text) { h.pairs(text) } else { text.to_owned() }
+    h.values(out)
+}
+
+/// The address, whose path can have one as well.
+fn Hider.url(mut h: Hider, url: view str) -> str {
+    let end = url.find("#") ?? url.len()
+    let out = url[0..end].clone()
+    if (try url[0..end].find("?")).ok() is .Some(at) { out = "${url[0..at + 1]}${h.pairs(url[at + 1..end])}" }
+    // Some sign-ins hand their token over there.
+    if end < url.len() { out.push("#${h.pairs(url[end + 1..])}") }
+    h.values(out)
+}
+
+/// Known values, wherever they are, and tokens that say what they are.
+fn Hider.values(h: Hider, move text: str) -> str {
+    for v in h.secrets { if text.contains(v) { text = without_value(text, v) } }
+    let from: u64 = 0
+    while (try text[from..].find("eyJ")).ok() is .Some(k) {
+        let at = from + k
+        let to = at
+        while to < text.len() && is_token_byte(text.byte(to)) { to += 1 }
+        from = to
+        if to - at < 20 || !text[at..to].contains(".") { continue }
+        text = "${text[0..at]}$HIDDEN${text[to..]}"
+        from = at + HIDDEN.len()
+    }
+    text
+}
+
+priv fn without_value(text: str, v: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    while (try text[from..].find(v)).ok() is .Some(k) {
+        let (at, to) = (from + k, from + k + v.len())
+        let is_word = v.len() >= LONG_SECRET || (at == 0 || !is_word_byte(text.byte(at - 1))) && (to == text.len() || !is_word_byte(text.byte(to)))
+        out.push(text[from..at])
+        out.push(if is_word { HIDDEN } else { v })
+        from = to
+    }
+    out.push(text[from..])
+    out
+}
+
+priv fn is_word_byte(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' }
+
+priv fn is_form(text: view str) -> bool { text.contains("=") && !text.contains(" ") && !text.contains("<") && !text.contains("\n") }
+
+priv fn note_name(mut names: Vec<str>, name: view str) { if !names.any({ n => n == name }) { names.push(name.to_owned()) } }
+
+/// `a=1&password=2`.
+fn Hider.pairs(mut h: Hider, text: view str) -> str {
+    let out: Vec<str> = []
+    for p in text.to_owned().split("&") {
+        let at = p.find("=") ?? p.len()
+        let name = p[0..at]
+        if at + 1 >= p.len() || !(nt.proto.is_secret_name(name) || name is "code" | "sig" | "signature" | "key") {
+            out.push(p.clone())
+            continue
+        }
+        note_name(mut h.names, name)
+        out.push("$name=$HIDDEN")
+    }
+    std.text.join(out, "&")
+}
+
+/// Fields of a form with files.
+priv fn hide_parts(text: str, mut names: Vec<str>) -> str {
+    let out = ""
+    let first = true
+    for part in text.split( "form-data; name=\"") {
+        if !first { out.push("form-data; name=\"") }
+        let end = part.find("\"") ?? part.len()
+        let from = part.find("\r\n\r\n") ?? part.len()
+        if first || from == part.len() || !nt.proto.is_secret_name(part[0..end]) { out.push(part) } else {
+            note_name(mut names, part[0..end])
+            let rest = part[from + 4..]
+            out.push(part[0..from + 4])
+            out.push(HIDDEN)
+            out.push(rest[(rest.find("\r\n--") ?? rest.len())..])
+        }
+        first = false
+    }
+    out
+}
+
+/// Goes through the text itself, so that it keeps its form and may be cut anywhere.
+priv fn hide_json(text: view str, is_answer: bool, mut names: Vec<str>) -> str {
+    let out = ""
+    let i: u64 = 0
+    let copied: u64 = 0
+    let depth: u64 = 0
+    // Everything below the depth where a secret name stood is one.
+    let hides: Option<u64> = .None
+    let next_hides = false
+    let codes = false
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '"' {
+            let end = i + 1
+            while end < text.len() && text.byte(end) != '"' { end += if text.byte(end) == '\\' { 2u64 } else { 1 } }
+            end = std.num.min(end, text.len())
+            let after = std.num.min(end + 1, text.len())
+            while after < text.len() && text.byte(after) is ' ' | '\n' | '\t' | '\r' { after += 1 }
+            let is_key = after < text.len() && text.byte(after) == ':'
+            let inner = text[i + 1..end]
+            if is_key {
+                next_hides = hides.is_some() || nt.proto.is_secret_name(inner)
+                codes = is_code_name(inner)
+                if next_hides && hides.is_none() { note_name(mut names, inner) }
+                i = after + 1
+                continue
+            }
+            if (next_hides || hides.is_some()) && !inner.is_empty() && !(is_answer && inner.contains(" ")) {
+                out.push(text[copied..i + 1])
+                out.push(HIDDEN)
+                copied = end
+            }
+            next_hides = false
+            i = end + 1
+            continue
+        }
+        if c == '{' || c == '[' {
+            depth += 1
+            if next_hides && hides.is_none() { hides = .Some(depth) }
+            next_hides = false
+        } else if c == '}' || c == ']' {
+            if hides == .Some(depth) { hides = .None }
+            depth = depth.saturating_sub(1)
+        } else if c == ',' { next_hides = false } else if next_hides && codes && c >= '0' && c <= '9' {
+            let end = i
+            while end < text.len() && text.byte(end) >= '0' && text.byte(end) <= '9' { end += 1 }
+            out.push(text[copied..i])
+            out.push("\"$HIDDEN\"")
+            copied = end
+            i = end
+            continue
+        }
+        i += 1
+    }
+    out.push(text[std.num.min(copied, text.len())..])
+    out
+}

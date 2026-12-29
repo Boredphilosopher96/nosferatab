@@ -26,7 +26,7 @@ Pages are hostile; the person who starts the browser is not. Vulnerabilities:
 
 Known limits, not vulnerabilities:
 
-- On Linux there is no sandbox yet. Open only pages that you trust there, such as your own app.
+- A Linux that allows no sandbox, such as one older than 5.9. A line says so at each start; open only pages that you trust.
 - All contexts of one browser share a process. Contexts that must not trust each other need separate browsers.
 - `--no-sandbox` turns the sandbox off. Playwright passes it to every browser; Nosferatab ignores it from Playwright.
 - A page that is slow or uses much memory. Report it as a bug.

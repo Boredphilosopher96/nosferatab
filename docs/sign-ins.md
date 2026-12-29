@@ -156,7 +156,7 @@ one has a hole and the page runs machine code in our process.
 | The network, `localhost` included | Yes | Yes |
 | Other contexts in the process | Yes | Yes: use separate browsers |
 
-macOS `sandbox_init`, as Chromium's helpers use. Order: start the keeper, close the door, then load anything of a page.
+macOS uses `sandbox_init`, as Chromium's helpers do. Order: start the keeper, close the door, then load anything of a page.
 
 - **Reading**: system files, fonts, working and temporary folders, the page's folder for `capture`, `--files DIR`. Started
   in the home folder or above, it gets none of it.
@@ -175,6 +175,18 @@ Compiling the rules costs 6 to 8 ms, so the folder-free rules are compiled once 
 `getconf DARWIN_USER_CACHE_DIR` (or `rules` in `NOSFERATAB_HOME`), keyed by a hash of rules and macOS build; folders come as
 `sandbox_extension_issue_file` grants. Deleting it is safe. It counts only as a single-link 0600 file in our 0700 folder,
 else it is compiled again.
+
+**On Linux** (`native/guard/nt_wall.c`) the rules are the same, and two parts enforce them:
+
+- **A list of allowed system calls** (seccomp) for every thread. Not on it: starting programs, debugging or signalling other
+  processes, Unix sockets (Docker's would start a program for whoever asks), and typing into the terminal.
+- **The porter**, a second process that opens, renames and removes files. The kernel stops a thread that names a file and
+  asks the porter, which finds the file's real path, compares it with the rules, and hands over the open file. It reads
+  nothing from the page's process but paths. Landlock alone can't do this: it knows folders, but no names like `*.png`.
+
+It costs about 5 ms at start, needs no rights, and works in Docker's default setup. It needs Linux
+5.9 and permission to use seccomp. Where that is missing, pages run without a sandbox and a line says so;
+`--secrets` and `--profile` refuse to start. Weaker than on macOS: passwords rest in a file, since there is no Keychain.
 
 **Without the sandbox the keeper isn't enough** against machine code in the page process: store only made-up passwords. The
 keeper enters a stricter sandbox after reading the vault, disables core dumps and refuses debuggers.

@@ -125,7 +125,9 @@ SkFontMgr *system_fonts() {
     for (CFTypeRef r : {CFTypeRef(named), CFTypeRef(one), CFTypeRef(all), CFTypeRef(collection)}) CFRelease(r);
     return mgr;
 #else
-    return SkFontMgr_New_FontConfig(own_font_settings(), SkFontScanner_Make_FreeType()).release();
+    // Skia also asks fontconfig for things without naming its settings, which would read all of them a second time.
+    FcConfig *settings = own_font_settings();
+    return SkFontMgr_New_FontConfig(settings ? settings : FcConfigReference(nullptr), SkFontScanner_Make_FreeType()).release();
 #endif
   }();
   return mgr;
@@ -2706,6 +2708,23 @@ void nt_sk_font_prepare(const uint8_t *families, size_t len, uint32_t weight, fl
     early().loading--;
     early().done.notify_all();
   }).detach();
+}
+void nt_sk_font_list(void) {
+  {
+    std::lock_guard l(early().lock);
+    early().loading++;
+  }
+  std::thread([] {
+    // This reads all of fontconfig.s files.
+    system_fonts();
+    std::lock_guard l(early().lock);
+    early().loading--;
+    early().done.notify_all();
+  }).detach();
+}
+void nt_sk_font_list_wait(void) {
+  std::unique_lock l(early().lock);
+  early().done.wait(l, [] { return early().loading == 0; });
 }
 uint32_t nt_sk_font_fallback(uint32_t cp, uint32_t base, uint32_t weight, float stretch, uint32_t slant, [[maybe_unused]] float size, int32_t emoji, const uint8_t *locale, size_t locale_len) {
   SkFontStyle want = font_style(weight, stretch, slant);

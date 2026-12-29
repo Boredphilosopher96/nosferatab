@@ -1,5 +1,8 @@
 #include "nt_v8_internal.h"
 
+#ifdef __linux__
+#include <sys/random.h>
+#endif
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -3948,6 +3951,10 @@ void nt_v8_init(const uint8_t *flags, size_t flags_len, int32_t workers) {
     if (flags_len) v8::V8::SetFlagsFromString(reinterpret_cast<const char *>(flags), flags_len);
     g_platform = v8__Platform__NewUnprotectedDefaultPlatform(workers, false);
     take_over_clock(g_platform);
+#ifdef __linux__
+    // Else V8 opens /dev/urandom over a hundred times at every start.
+    v8::V8::SetEntropySource([](unsigned char *out, size_t len) { return getrandom(out, len, 0) == static_cast<ssize_t>(len); });
+#endif
     v8::V8::InitializePlatform(g_platform);
     v8::V8::Initialize();
     g_allocator = new Buffers(v8__ArrayBuffer__Allocator__NewDefaultAllocator());
