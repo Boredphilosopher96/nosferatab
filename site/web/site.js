@@ -109,6 +109,8 @@ $('.watch').addEventListener('click', (e) => {
 // The game loads when somebody wants to play it, and the page's own pictures stand still meanwhile.
 if (window.HTMLDialogElement && window.WebAssembly) {
   $('.hunt').hidden = false
+  // A friend's dare leads to the game, but doesn't open it.
+  if (/^#beat=\d/.test(location.hash)) requestAnimationFrame(() => $('.hunt').scrollIntoView({ block: 'center', behavior: 'instant' }))
   for (const b of document.querySelectorAll('.play')) {
     b.hidden = false
     b.addEventListener('click', async () => {

@@ -7,12 +7,14 @@ const TOOLS = [
   [LAYOUT, 'layout', 'you see what hides, and windows give in from the front.', 'names what covers a button, its component and its file'],
   [CHECK, 'check', 'you throw four heads at once.', 'tries phone and desktop, light and dark, and tells what breaks'],
   [MOCK, 'mock', 'bite a 500 and it flies back.', 'plays an answer again, without the server'],
-  [PERF, 'perf', 'a kill takes the same kind next to it along.', 'names what makes a page slow, and why it renders again'],
+  [PERF, 'perf', 'a kill takes the same kind next to it along.', 'names what makes a page slow; in react, why it renders again'],
   [TEST, 'test', 'a ghost repeats every throw.', 'writes what the agent did as a playwright test'],
-  [SESSION, 'session', 'the first hit in a room doesn’t count.', 'takes your login along; the agent never sees it'],
-  [STATE, 'state', 'die once, and come back.', 'saves a page as it is, and brings it back'],
+  [SESSION, 'session', 'the first hit in a room doesn’t count.', 'takes a login you hand over as a file; the agent never sees its values'],
+  [STATE, 'state', 'die once, and come back.', 'saves where the page is, and takes it back there in one call'],
 ]
-const ROOMS = ['there are bugs.', 'something pops up.', 'the button does nothing.', 'saving fails, sometimes.', 'every click lags.', 'works on my machine.', 'it broke again.', 'accept all?']
+const ROOMS = ['there are bugs.', 'something pops up.', 'the button does nothing.', 'saving fails, sometimes.', 'every click lags.', 'the tab eats 4 GB.', 'it passes, sometimes.', 'accept all?']
+
+const RANKS = ['intern', 'junior', 'junior', 'mid-level', 'senior', 'staff', 'principal', 'principal']
 
 const make = (tag, name, text) => {
   const e = document.createElement(tag)
@@ -42,7 +44,7 @@ function load() {
 }
 
 function speaker(w) {
-  let ctx, out, tune, more
+  let ctx, out
   const kept = new Map(), last = new Map()
   const sound = (what, n) => {
     const at = w.blood_alloc(n * 4, 16) >>> 0
@@ -52,13 +54,21 @@ function speaker(w) {
     w.blood_free(at, n * 4)
     return b
   }
-  const loop = (what, loud) => {
-    const s = ctx.createBufferSource(), g = ctx.createGain()
-    s.buffer = sound(what, RATE * 15)
+  // The layers of the music run side by side for ever, and only their loudness changes. Each joins as soon as it is made.
+  const layers = []
+  let t0, heat = 0, boss = false
+  const loud = () => [boss ? 0.16 : 0.42, boss ? 0.1 : heat * 0.36, boss ? 0.46 : 0]
+  const mix = () => { const l = loud(); layers.forEach((g, i) => g.gain.setTargetAtTime(l[i], ctx.currentTime, 0.4)) }
+  function layer(i) {
+    if (i > 2 || !ctx || ctx.state === 'closed') return
+    const s = ctx.createBufferSource(), g = layers[i] = ctx.createGain()
+    s.buffer = sound(100 + i, RATE * 29)
     s.loop = true
-    g.gain.value = loud
+    g.gain.value = loud()[i]
     s.connect(g).connect(out)
-    return [s, g]
+    t0 ??= ctx.currentTime + 0.05
+    s.start(t0 > ctx.currentTime ? t0 : 0, Math.max(0, ctx.currentTime - t0) % s.buffer.duration)
+    setTimeout(layer, 250, i + 1)
   }
   return {
     get on() { return !!ctx && ctx.state === 'running' },
@@ -69,12 +79,8 @@ function speaker(w) {
         out = ctx.createGain()
         out.gain.value = 0.55
         out.connect(flat).connect(ctx.destination)
-        for (let k = 1; k <= 22; k++) kept.set(k, sound(k, RATE * 4))
-        tune = loop(100, 0.42)
-        more = loop(101, 0)
-        const t = ctx.currentTime + 0.05
-        tune[0].start(t)
-        more[0].start(t)
+        for (let k = 1; k <= 24; k++) kept.set(k, sound(k, RATE * 4))
+        setTimeout(layer, 60, 0)
       }
       if (ctx) on ? ctx.resume() : ctx.suspend()
     },
@@ -90,7 +96,7 @@ function speaker(w) {
       s.start()
     },
     // 0 to 1: how much is going on
-    heat(n) { if (more) more[1].gain.setTargetAtTime(n * 0.36, ctx.currentTime, 0.4) },
+    heat(n, banner) { if (Math.abs(n - heat) > 0.1 || banner !== boss) { heat = n; boss = banner; if (ctx) mix() } },
     end() { ctx?.close() },
   }
 }
@@ -217,10 +223,13 @@ export async function play({ quiet, seed = (Math.random() * 2 ** 31) | 0, clock 
     const pan = Math.max(-0.7, Math.min(0.7, (x - W / 2) / W * 1.4))
     if (what === 4) sound.say(4, 0.9, 0.9 + Math.min(12, beat++) * 0.05, pan)
     else if (what === 3) sound.say(3, 0.6, 1 + much * 0.06, pan)
+    else if (what === 13) sound.say(13, 1, 0.9 + Math.min(8, much) * 0.08, pan)
     else sound.say(what, what === 14 ? 0.5 : 1, 1, pan)
     if (what === 1 || what === 13) { teach(1); beat = 0 }
     if (what === 12) teach(2)
-    if (what === 13) teach(3)
+    if (what === 13) { teach(3); if (much > 2) pop(`hot x${much}`, x, y - 44, much > 5 ? 'loud' : 'big') }
+    if (what === 23) pop('layout shift', x, y - 20, 'dim')
+    if (what === 24) pop('out of memory', x, y - 20, 'loud')
     if (what === 9) teach(4)
     if (what === 4) pop(`+${much}`, x, y, much >= 60 ? 'big' : '')
     if (what === 2 && much >= 3) pop(['', '', '', 'three at once', 'four at once', 'five at once'][Math.min(5, much)], x, y - 30, 'loud')
@@ -269,7 +278,7 @@ export async function play({ quiet, seed = (Math.random() * 2 ** 31) | 0, clock 
     const left = TOOLS.filter(([bit]) => !(tools & bit))
     const some = []
     // The one that helps in the next room is always among them.
-    const want = { 1: LAYOUT, 2: LAYOUT, 3: MOCK, 4: PERF }[room + 1]
+    const want = { 1: LAYOUT, 2: LAYOUT, 3: MOCK, 4: PERF, 5: CHECK, 6: TEST }[room + 1]
     const first = left.find(([bit]) => bit === want)
     if (first) some.push(first)
     while (some.length < Math.min(3, left.length)) { const t = left[(pick() * left.length) | 0]; if (!some.includes(t)) some.push(t) }
@@ -288,6 +297,8 @@ export async function play({ quiet, seed = (Math.random() * 2 ** 31) | 0, clock 
   }
   let dice = seed >>> 0
   const pick = () => { dice = (Math.imul(dice, 1664525) + 1013904223) >>> 0; return dice / 2 ** 32 }
+  const dare = +(/^#beat=(\d{1,9})$/.exec(location.hash)?.[1] ?? 0)
+  let dared = false
   // What a night came to, and what the real browser is called
   function sum(text, ...buttons) {
     const s = state(), best = kept.best
@@ -295,10 +306,17 @@ export async function play({ quiet, seed = (Math.random() * 2 ** 31) | 0, clock 
     const names = TOOLS.filter(([bit]) => tools & bit).map((t) => t[1])
     const real = make('p', 'real', names.length ? `${names.join(', ')}: real tools of a real browser.` : 'the browser is real, too.')
     real.append(make('code', '', 'brew install boredphilosopher96/tap/nosferatab'))
-    ask('end', make('h2', '', text), make('p', 'sum', `${s.score.toLocaleString('en')} points`), make('p', '', s.score > best && best ? 'your best night so far.' : `room ${room + 1}. your best: ${Math.max(best, s.score).toLocaleString('en')}.`), real, ...buttons)
+    const link = `${location.origin}${location.pathname}#beat=${s.score}`
+    const tell = button('copy a dare for a friend', () => navigator.clipboard.writeText(link).then(() => { tell.textContent = 'copied. send it.' }, () => { tell.textContent = link }), 'quiet')
+    const rank = s.room > 7 || s.clear && s.room === 7 ? 'nosferatu' : RANKS[room]
+    ask('end', make('h2', '', text), make('p', 'sum', `${s.score.toLocaleString('en')} points`),
+      make('p', '', `rank: ${rank}. ${dare ? s.score > dare ? 'you beat the dare. ' : `${(dare - s.score).toLocaleString('en')} short of the dare. ` : ''}${s.score > best && best ? 'your best night so far.' : `your best: ${Math.max(best, s.score).toLocaleString('en')}.`}`),
+      buttons[0], tell, ...buttons.slice(1), real)
   }
   const lost = () => { if (!over_) sum('the sun is up', button('again', again), button('back to the page', end, 'quiet')) }
   function again() {
+    dared = false
+    shown = 0
     tools = 0
     hp = 3
     w.game_reset(handle, (pick() * 2 ** 31) | 0)
@@ -370,7 +388,8 @@ export async function play({ quiet, seed = (Math.random() * 2 ** 31) | 0, clock 
     ;[...hearts.children].forEach((h, i) => h.classList.toggle('gone', i >= s.hp))
     hearts.setAttribute('aria-label', `${s.hp} of 3 lives`)
     dashing.classList.toggle('out', s.rest > 0)
-    sound.heat(Math.min(1, s.n / 7))
+    sound.heat(Math.min(1, s.n / 7), s.room % 8 === 7 && !s.clear)
+    if (dare && !dared && s.score > dare) { dared = true; pop('dare beaten', s.x, s.y - 50, 'loud') }
   }
   function frame(now) {
     const dt = before ? Math.min(0.05, (now - before) / 1000) : 1 / 60
@@ -381,7 +400,7 @@ export async function play({ quiet, seed = (Math.random() * 2 ** 31) | 0, clock 
   }
   if (quiet === undefined) {
     const start = (on) => () => { say(on); enter(0) }
-    ask('start', make('h2', '', 'hunt the bugs'), make('p', '', touch ? 'left thumb walks. right thumb aims, and lets go to throw. a tap calls the head back.' : 'w a s d walks. the mouse aims, a click throws, another calls the head back. space dashes.'),
+    ask('start', make('h2', '', dare ? `beat ${dare.toLocaleString('en')}` : 'hunt the bugs'), make('p', '', touch ? 'left thumb walks. right thumb aims, and lets go to throw. a tap calls the head back.' : 'w a s d walks. the mouse aims, a click throws, another calls the head back. space dashes.'),
       button('play with sound', start(true)), button('play without', start(false)), button('back to the page', end, 'quiet'))
   } else { say(!quiet); enter(0) }
   const it = { jump: (n, t) => { tools = t; enter(n) }, state, foes, step, show, end, press: (n) => { pressed |= n }, move: (x, y) => { moving = [x, y] }, look: (x, y) => { mouse = true; sight = [x, y] }, box, get busy() { return busy }, pickFirst: () => card.querySelector('button')?.click(), hear }
