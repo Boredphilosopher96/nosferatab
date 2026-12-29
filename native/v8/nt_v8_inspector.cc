@@ -1,6 +1,8 @@
 // The inspector, and the callbacks that rusty_v8's binding object expects its embedder to define.
 #include "nt_v8_internal.h"
 
+#include <charconv>
+
 #include "v8-inspector.h"
 
 namespace vi = v8_inspector;
@@ -10,6 +12,7 @@ struct Words3 { void *p[3]; };
 }  // namespace
 
 extern "C" {
+const void *v8__JSON__Parse(const void *context, const void *text);
 vi::V8Inspector *v8_inspector__V8Inspector__create(v8::Isolate *, vi::V8InspectorClient *);
 void v8_inspector__V8Inspector__DELETE(vi::V8Inspector *);
 vi::V8InspectorSession *v8_inspector__V8Inspector__connect(vi::V8Inspector *, int group, vi::V8Inspector::Channel *, vi::StringView state, vi::V8Inspector::ClientTrustLevel);
@@ -58,6 +61,9 @@ struct Inspector {
   int32_t made = 0;     // of those V8 has given out
   int64_t names[2] = {};  // what V8 takes next for a world that clients know
   bool is_told = false;   // V8 makes such a world, and says so to clients
+  // The long script that Playwright runs in every new document, as JSON has it between the quotes.
+  std::string again;
+  v8::Global<v8::UnboundScript> again_script;
   std::unordered_map<uint32_t, std::unique_ptr<Session>> sessions;
 };
 
@@ -221,6 +227,78 @@ static bool is_call(std::string_view asked, std::string_view method) {
   return at != asked.npos && asked.substr(at + kMethod.size()).starts_with(method) && asked.find(kMethod, at + 1) == asked.npos;
 }
 
+// ---- a script that comes again
+
+// Playwright sends 330 KB to every document that it looks into, always the same. V8 keeps the compiled script, but
+// reading the message, copying the text four times and looking it up took longer than running it. So when the same
+// text comes again, the script that is there runs. Its answer is the inspector's own.
+// Only the last such text is kept, and only Playwright's: if it throws, V8 runs it once more to say so.
+static bool run_again(nt_v8_rt *rt, Session &s, std::string_view asked, bool *is_new, std::string_view *text) {
+  constexpr size_t kLong = 64 << 10, kEnd = 200;
+  constexpr std::string_view kId = "{\"id\":", kCall = ",\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"", kWorld = "\",\"contextId\":", kSession = ",\"sessionId\":\"";
+  if (asked.size() < kLong || rt->shows_sources || !asked.starts_with(kId)) return false;
+  size_t digits = 0, end = asked.size() - kEnd;
+  auto number_at = [&](size_t at) {
+    int n = 0;
+    auto [stop, e] = std::from_chars(asked.data() + at, asked.data() + asked.size(), n);
+    digits = e == std::errc() ? size_t(stop - asked.data()) - at : 0;
+    return n;
+  };
+  int id = number_at(kId.size());
+  size_t from = kId.size() + digits + kCall.size();
+  if (!digits || !asked.substr(from - kCall.size()).starts_with(kCall) || asked.substr(from, 100).find("const module = {};") == asked.npos) return false;
+  size_t to = asked.find(kWorld, end);
+  if (to == asked.npos || asked[to - 1] == '\\') return false;
+  int world = number_at(to + kWorld.size());
+  std::string_view rest = asked.substr(to + kWorld.size() + digits);
+  if (!digits || !rest.starts_with("}") || !rest.ends_with("}")) return false;
+  rest = rest.substr(1, rest.size() - 2);
+  if (!rest.empty() && (!rest.starts_with(kSession) || !rest.ends_with("\"") || rest.find('"', kSession.size()) != rest.size() - 1)) return false;
+
+  Inspector *i = s.owner;
+  *text = asked.substr(from, to - from);
+  *is_new = i->again != *text;
+  if (*is_new) return false;
+  v8::Isolate *iso = rt->iso;
+  Local<v8::Context> cx;
+  if (!i->inspector->contextById(world).ToLocal(&cx)) return false;
+  bool is_ours = false;
+  for (auto &w : rt->worlds) is_ours |= w && w->told_as == world && !w->context.IsEmpty() && root_of(*w->group) == s.group;
+  if (!is_ours) return false;
+  v8::Context::Scope cs(cx);
+  v8::TryCatch caught(iso);
+  if (i->again_script.IsEmpty()) {
+    Local<v8::String> quoted;
+    Local<Value> source;
+    Local<v8::UnboundScript> made;
+    if (!nt_str(iso, asked.data() + from - 1, text->size() + 2).ToLocal(&quoted) ) return false;
+    // Nothing comes of it if the text ended before.
+    source = local<Value>(v8__JSON__Parse(raw(cx), raw(quoted)));
+    if (source.IsEmpty() || !source->IsString()) return false;
+    // As the inspector has it, so that V8 finds what it compiled.
+    v8::ScriptOrigin origin(v8::String::Empty(iso), 0, 0, true);
+    v8::ScriptCompiler::Source all(source.As<v8::String>(), origin);
+    if (!v8::ScriptCompiler::CompileUnboundScript(iso, &all).ToLocal(&made)) return false;
+    i->again_script.Reset(iso, made);
+  }
+  Local<Value> value;
+  {
+    v8::MicrotasksScope microtasks(cx, v8::MicrotasksScope::kRunMicrotasks);
+    // A driver may do so whatever the page's policy says.
+    bool may = cx->IsCodeGenerationFromStringsAllowed();
+    cx->AllowCodeGenerationFromStrings(true);
+    bool ran = i->again_script.Get(iso)->BindToCurrentContext()->Run(cx).ToLocal(&value);
+    cx->AllowCodeGenerationFromStrings(may);
+    if (!ran) return false;
+  }
+  void *made = v8_inspector__V8InspectorSession__wrapObject(s.session, static_cast<const v8::Context *>(raw(cx)), static_cast<const Value *>(raw(value)), {}, false);
+  if (!made) return false;
+  std::string cbor = bytes_of(v8_inspector__RemoteObject__toBytes(made));
+  v8_inspector__RemoteObject__DELETE(made);
+  queue(s, "{\"id\":" + std::to_string(id) + ",\"result\":{\"result\":" + json_of(reinterpret_cast<const uint8_t *>(cbor.data()), cbor.size()) + "}}");
+  return true;
+}
+
 // V8 keeps what a group logged for sessions to come. Another page can get the number of one that is gone, and
 // must not find its words.
 void nt_inspector_forget(nt_v8_rt *rt, uint32_t group) {
@@ -296,6 +374,9 @@ void nt_v8_inspect(nt_v8_rt *rt, uint32_t group, uint32_t id, const uint8_t *jso
     v8_inspector__V8Inspector__Channel__BASE__CONSTRUCT(&s->channel);
     s->session = v8_inspector__V8Inspector__connect(i->inspector, number(group), reinterpret_cast<vi::V8Inspector::Channel *>(&s->channel), {}, vi::V8Inspector::kFullyTrusted);
   }
+  bool is_new = false;
+  std::string_view script;
+  if (run_again(rt, *s, message, &is_new, &script)) return;
   size_t before = s->replies.size();
   std::string cbor;
   if (nt_to_cbor(json, len, &cbor)) {
@@ -307,6 +388,10 @@ void nt_v8_inspect(nt_v8_rt *rt, uint32_t group, uint32_t id, const uint8_t *jso
   // At a breakpoint the host goes on, and the client may have left.
   Session *left = session_of(rt, id);
   if (!left) return;
+  if (is_new && left->replies.size() > before && left->replies.back().find(",\"result\":{\"result\":{\"type\":\"object\"") < 20) {
+    i->again = script;
+    i->again_script.Reset();
+  }
   if (enables && !left->hears_worlds) {
     left->hears_worlds = true;
     // After the worlds that V8 told of, and before what they logged.

@@ -166,6 +166,7 @@ column: largest figure for ordinary pages, then for the page made for it.
 | Drawn glyphs (Skia) | Skia's own, 2 MB | Never: the key is font, size and position | 2 to 6% more |
 | Decoded images (`native/skia/nt_sk_image.cc`) | 32 MB, least used first | The image is dropped | Nothing for one picture; 19% for five of a page with small images |
 | Compiled scripts (V8) | V8's own | V8 decides by age | Nothing on ordinary pages or for loading a page again; 5 times as much for `new Function` with the same text |
+| The script that Playwright runs in each document (`native/v8/nt_v8_inspector.cc`) | 1, with its text of 330 KB | Never: the key is the text | Nothing on the four; 1.1 ms more for the first look into each document |
 | HTTP answers (`net/cache.blood`) | 32 MB for each context, 4 MB for one answer | As RFC 9111 says | No instructions, but a request for every script, sheet and image of each page |
 
 Kept state that isn't a cache:
