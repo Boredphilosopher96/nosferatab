@@ -29,7 +29,8 @@ export function replayed(base, { dir = 'recordings', headers = [] } = {}) {
       if (mode === 'record') await send('record', { headers })
       else await send('replay', { recording: fs.readFileSync(file, 'utf8') })
       await use(page)
-      const report = await send('endRecording')
+      if (mode === 'record' && page.isClosed()) problems.push('the test closes its page')
+      const report = mode === 'record' && page.isClosed() ? { problems: [], left_out: [], recording: { shots: [] } } : await send('endRecording')
       if (mode !== 'record') {
         if (report.missed.length) throw new Error(`These requests aren't on the recording ${path.relative(process.cwd(), file)}:\n  ${report.missed.join('\n  ')}\nIf the app is meant to ask this, record again with NOSFERATAB_REPLAY=record`)
         return

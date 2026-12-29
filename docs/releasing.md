@@ -11,7 +11,7 @@ For whoever publishes a version. A release is a GitHub release `vVERSION` and on
      queue it again and again; take the other way.
    - **Your Mac:** `BREW_TRIAL=~/brew-trial tools/homebrew/try-release.sh COMMIT` does the same work and prints where the
      archive is. On Linux `tools/release.sh` builds the other one, and `tools/linux-test.sh` tries it on clean systems.
-     `tools/homebrew/publish.sh --linux LINUX-ARCHIVE ARCHIVE COMMIT` checks both, and with `--write` publishes them.
+     `tools/homebrew/publish.sh --linux LINUX-ARCHIVE LINUX-ARM-ARCHIVE ARCHIVE COMMIT` checks both, and with `--write` publishes them.
 3. `tools/homebrew/add-to-tap.sh VERSION` shows what it would write. With `--write` it adds or updates `nosferatab.rb`, as
    one commit, and touches nothing else in the tap.
 4. Try it: start the workflow "try the published release" for Linux. On a Mac run `brew upgrade nosferatab`, then

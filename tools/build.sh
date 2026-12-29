@@ -79,7 +79,7 @@ else
   part() { clang -print-file-name="$1"; }
   begin=("$old/Scrt1.o" "$old/crti.o" "$(part crtbeginS.o)")
   link=(-fuse-ld=lld "$old/newer.o" -nostdlib -pie -Wl,--gc-sections,--allow-shlib-undefined -Wl,--start-group "$(part libstdc++.a)" "$(part libgcc.a)" "$(part libgcc_eh.a)"
-    "$old"/{libm.so.6,libmvec.so.1,libpthread.so.0,libdl.so.2,libc.so.6,libc_nonshared.a,ld-linux-x86-64.so.2} -Wl,--end-group
+    "$old"/libm*.so.? "$old"/{libpthread.so.0,libdl.so.2,libc.so.6,libc_nonshared.a} "$old"/ld-linux-*.so.* -Wl,--end-group
     "$(part crtendS.o)" "$old/crtn.o" -Wl,--as-needed)
 fi
 program() { # out, flags of the compiler
