@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.3
+
+- **Linux on ARM**: a build for ARMv8.2 and later, also through Homebrew.
+
 ## 0.1.2
 
 - **Failed calls**: `requests` with `look` shows what was sent, the server's answer, and the code and click behind it, without
