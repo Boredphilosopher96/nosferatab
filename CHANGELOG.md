@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Playwright's `networkidle` no longer comes before a large app has drawn its first page: a script counts as loaded when it is
+  compiled, as in Chromium.
+- The first page of an app built with webpack or Rspack is ready sooner: Superset's in 0.95 s, 1.01 with 0.1.4
+  and 1.09 in Chromium.
+
 ## 0.1.4
 
 - After a pause a frame comes before the timers set later than it, as in Chromium.

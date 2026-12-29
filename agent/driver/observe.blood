@@ -18,13 +18,15 @@ priv struct Watch {
     observes: bool
     /// See [[Browser.hides_cookies]].
     hides: bool
-    /// Sizes of the headers of answers whose bodies are on their way.
-    heads: Vec<(u32, u64)>
+    /// Sizes of the headers of answers whose bodies are on their way, and whether each is a script.
+    heads: Vec<(u32, u64, bool)>
+    /// Scripts that arrived and may have to be compiled first. See [[Browser.tell_compiled]].
+    compiling: Vec<(u64, nt.proto.Event)>
     /// Messages of WebSockets that came in part.
     parts: Vec<Fragment>
     owned: Vec<Owned>
 }
-fn Watch.new(net: nt.net.SessionRef) -> Watch { Watch { net, observes: false, hides: true, heads: [], parts: [], owned: [] } }
+fn Watch.new(net: nt.net.SessionRef) -> Watch { Watch { net, observes: false, hides: true, heads: [], compiling: [], parts: [], owned: [] } }
 
 /// Adds a frame, and gives back the message that it ends.
 priv fn Watch.add_frame(mut b: Watch, socket: u32, sent: bool, opcode: u8, is_last: bool, move body: Vec<u8>) -> Option<Fragment> {
@@ -90,11 +92,11 @@ priv fn plain_head(h: nt.net.Head) -> nt.proto.NetHead {
     }
 }
 
-priv fn Watch.head_size(mut b: Watch, request: u32) -> u64 {
-    let size: u64 = 0
-    for h in b.heads { if h.0 == request { size = h.1 } }
+priv fn Watch.take_head(mut b: Watch, request: u32) -> (u64, bool) {
+    let found = (0u64, false)
+    for h in b.heads { if h.0 == request { found = (h.1, h.2) } }
     b.heads.retain({ h => h.0 != request })
-    size
+    found
 }
 
 /// Whether pages can be signed in with what a person keeps from the driver. Cookies that scripts can't read
@@ -120,10 +122,30 @@ priv fn Watch.shown_head(b: Watch, h: nt.net.Head) -> nt.proto.NetHead {
 }
 
 /// Reports what happened to requests so far. Comes before every event that a request leads to.
-fn Browser.report_requests(mut b: Browser) needs { std.sys.Clock } {
+fn Browser.report_requests(mut b: Browser) needs { std.sys.Clock, nt.script.Js } {
     if b.options.events { for i in 0..b.tabs.len() { b.meet_frames(i) } }
     b.outbox.report_notes(.Some(b.hides_cookies()))
+    let _ = b.tell_compiled()
     if b.options.events { for i in 0..b.tabs.len() { b.show_frames(i) } }
+}
+
+/// Tells of the end of scripts that are compiled by now, and answers whether there were any. Playwright's `networkidle`
+/// is half a second after the last end, and without this the time that a large app compiles would be a part of that.
+fn Browser.tell_compiled(mut b: Browser) -> bool needs { nt.script.Js } {
+    let all = b.outbox.watch({ mut w => std.mem.take(mut w.compiling) }) ?? []
+    if all.is_empty() { return false }
+    let rest: Vec<(u64, nt.proto.Event)> = []
+    let any = false
+    for (id, e) in move all {
+        let page = e.page
+        let is_early = b.tabs.any({ t => t.id == page && nt.script.family(t.host).any({ h => nt.script.is_unfinished(h, id) }) })
+        if is_early { rest.push((id, e)) } else {
+            b.outbox.put(e)
+            any = true
+        }
+    }
+    let _ = b.outbox.watch({ mut w => w.compiling = std.mem.take(mut rest) })
+    any
 }
 
 fn report(mut b: Watch, wanted: bool, mut out: Vec<nt.proto.Event>) needs { std.sys.Clock } {
@@ -132,6 +154,7 @@ fn report(mut b: Watch, wanted: bool, mut out: Vec<nt.proto.Event>) needs { std.
     for n in move notes {
         let blob: Vec<u8> = []
         let at = now
+        let is_script = false
         let (id, owner, news): (nt.net.RequestId, u32, nt.proto.NetNews) = match move n {
             .Sent { id, owner, url, method, headers, body, posts, purpose, after, at: when, wall, blocks } => {
                 at = when
@@ -146,7 +169,7 @@ fn report(mut b: Watch, wanted: bool, mut out: Vec<nt.proto.Event>) needs { std.
             }
             .Responded { id, owner, purpose, head, at: when } => {
                 at = when
-                b.heads.push((id.raw, head.size))
+                b.heads.push((id.raw, head.size, purpose is .Script | .Module))
                 (id, owner, .Responded { kind: kind_name(purpose), head: b.shown_head(head) })
             }
             .Received { id, owner, bytes, at: when } => {
@@ -156,11 +179,13 @@ fn report(mut b: Watch, wanted: bool, mut out: Vec<nt.proto.Event>) needs { std.
             .Finished { id, owner, received, timing: _, at: when } => {
                 at = when
                 // Chromium counts the headers too.
-                (id, owner, .Finished { received: received + b.head_size(id.raw) })
+                let head = b.take_head(id.raw)
+                is_script = head.1
+                (id, owner, .Finished { received: received + head.0 })
             }
             .Failed { id, owner, purpose, url, by, reason, detail, canceled, at: when } => {
                 at = when
-                let _ = b.head_size(id.raw)
+                let _ = b.take_head(id.raw)
                 (id, owner, .Failed { kind: kind_name(purpose), url, place: if by is .Some(s) { s.url.clone() } else { "" }, line: if by is .Some(s) { s.line } else { 0 }, reason, detail, canceled })
             }
             .Said { owner, line } => (nt.net.RequestId { raw: 0 }, owner, .Said { source: line.source, level: line.level, text: line.text, url: line.url, line: line.line })
@@ -200,7 +225,11 @@ fn report(mut b: Watch, wanted: bool, mut out: Vec<nt.proto.Event>) needs { std.
         let speaker = b.net.with({ mut s => s.speaker(owner) }) ?? owner
         for o in b.owned.clone() {
             if o.owner != speaker { continue }
-            if wanted { out.push(nt.proto.Event { page: o.page, at: at / 1000.0, kind: .Net { request: id.raw.to_u64(), document: o.document, frame: o.frame, news }, blob }) }
+            if wanted {
+                let request = id.raw.to_u64()
+                let event = nt.proto.Event { page: o.page, at: at / 1000.0, kind: .Net { request, document: o.document, frame: o.frame, news }, blob }
+                if is_script { b.compiling.push((request, event)) } else { out.push(event) }
+            }
             break
         }
     }
@@ -210,6 +239,7 @@ fn Browser.observe(mut b: Browser, on: bool) {
     let _ = b.outbox.watch() { mut w =>
         w.observes = on
         w.heads.clear()
+        w.compiling.clear()
         w.parts.clear()
     }
     let _ = b.net.with({ mut s => s.observe(on) })

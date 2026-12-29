@@ -128,6 +128,8 @@ then jumps by the limit. With virtual time, after 4,000 clock reads in one task 
 - Style sheets are parsed once for all lanes, scripts compiled once per lane.
 - Other threads (up to 6, `nt_v8_ahead.cc`) compile script files of 16 kB or more as they arrive, longest first; the
   lane compiles itself whatever a script needs before they finish. 12 files with 4 MB load 60 ms faster on 4 cores.
+  They also compile the modules of a bundle (`Text::is_module`), which nearly all run at once: Superset's first page
+  is ready 5% sooner. Drivers hear that a script's request ended when it is compiled, as from Chromium.
 
 ### Threads
 
