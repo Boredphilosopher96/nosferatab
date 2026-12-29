@@ -78,11 +78,9 @@ else
   old=native/libc/lib
   part() { clang -print-file-name="$1"; }
   begin=("$old/Scrt1.o" "$old/crti.o" "$(part crtbeginS.o)")
-  link=(-fuse-ld=lld "$old/newer.o" -nostdlib -pie -Wl,--gc-sections,--allow-shlib-undefined,--as-needed -Wl,--start-group "$(part libstdc++.a)" "$(part libgcc.a)" "$(part libgcc_eh.a)"
+  link=(-fuse-ld=lld "$old/newer.o" -nostdlib -pie -Wl,--gc-sections,--allow-shlib-undefined -Wl,--start-group "$(part libstdc++.a)" "$(part libgcc.a)" "$(part libgcc_eh.a)"
     "$old"/libm*.so.? "$old"/{libpthread.so.0,libdl.so.2,libc.so.6,libc_nonshared.a} "$old"/ld-linux-*.so.* -Wl,--end-group
-    "$(part crtendS.o)" "$old/crtn.o"
-    # The program places its own pointers, see there.
-    program/begin_linux.c -Wl,-e,nt_begin,--pack-dyn-relocs=relr,--use-android-relr-tags)
+    "$(part crtendS.o)" "$old/crtn.o" -Wl,--as-needed)
 fi
 program() { # out, flags of the compiler
   local to=$1
