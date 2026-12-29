@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **Vite and Vitest**: the HTTP cache keeps files up to 6.25 MB, as Chromium does in memory. Vite's development build of React DOM is
+  5 MB and was sent again for every test file. 114 files of Base UI's tests take 12.9 s on Linux, 19.1 s with 0.1.4 and 16.2 s
+  in Chromium.
+- A module that a page has loaded before is not compiled again in the next `iframe`, whatever its length.
+- Reading sizes, styles and texts in an `iframe` costs about half.
+
 ## 0.1.4
 
 - After a pause a frame comes before the timers set later than it, as in Chromium.
