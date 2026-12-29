@@ -1,0 +1,150 @@
+/// `nosferatab quick`: runs a Playwright suite as it is, with Playwright's own start-up out of the way.
+namespace nosferatab
+
+/// Loaded into Playwright's processes by Node.
+priv const SCRIPT: str = r#"// Loaded into Playwright with NODE_OPTIONS=--require by `nosferatab quick`. It changes when Playwright's workers
+// start, never what they run.
+// One worker starts while the configuration loads, and the others while a set-up project runs. Such a worker has loaded
+// Playwright's libraries and no file of yours, and waits. If Playwright then wants another folder or environment than
+// it was started with, it is thrown away and Playwright starts its own.
+// There are never more of them than the workers that Playwright may run at once.
+'use strict'
+const path = require('path'), fs = require('fs'), Module = require('module')
+
+const OPTION = 'NOSFERATAB_QUICK_OPTION', REPORTER = 'PW_TEST_REPORTER'
+
+if (require.main === module) wait()
+else if (process.env[OPTION] && /[\\/](@playwright[\\/]test|playwright)[\\/]cli\.js$|[\\/]\.bin[\\/]playwright$/.test(process.argv[1] ?? '')) begin()
+
+// A worker before it is one.
+function wait() {
+  const entry = process.argv[2]
+  try {
+    const load = Module.createRequire(entry)
+    load('playwright-core/lib/coreBundle')
+    load(path.join(path.dirname(entry), '../matchers/expect.js'))
+  } catch { process.exit(1) }
+  process.once('message', ({ env }) => {
+    for (const [k, v] of Object.entries(env)) if (v === null) delete process.env[k]; else process.env[k] = v
+    process.argv.splice(1, process.argv.length - 1, entry)
+    Module.runMain()
+  })
+  process.send('ready')
+}
+
+function begin() {
+  // What the configuration and the tests start sees the environment as it was.
+  const left = (process.env.NODE_OPTIONS ?? '').replace(process.env[OPTION], '').trim()
+  if (left) process.env.NODE_OPTIONS = left; else delete process.env.NODE_OPTIONS
+  delete process.env[OPTION]
+  if (process.argv[2] !== 'test' || process.argv.some((a) => /^(--(list|ui|debug|help)\b.*|-h)$/.test(a))) return
+  let entry
+  try {
+    const libs = path.dirname(Module.createRequire(fs.realpathSync(process.argv[1])).resolve('playwright/package.json'))
+    entry = path.join(libs, 'lib/worker/workerProcessEntry.js')
+    if (!fs.existsSync(entry) || !fs.existsSync(path.join(libs, 'lib/matchers/expect.js'))) return
+  } catch { return }
+  ahead(entry)
+}
+
+// The variables that Node or Playwright's libraries read while they load.
+const EARLY = /^(PW|PLAYWRIGHT|DEBUG|NODE_|FORCE_COLOR$|NO_COLOR$|COLORTERM$|TERM|CI$|TZ$|LANG|LC_|HOME$|USERPROFILE$|XDG_|TMPDIR$|TEMP$|TMP$|npm_|LD_|DYLD_)|_proxy$/i
+
+function ahead(entry) {
+  const child = require('child_process'), fork = child.fork, cwd = process.cwd()
+  const waiting = [], running = new Set()
+  // One until the configuration is known, then as many as Playwright may run at once, or as there are tests.
+  let most = 1
+
+  const start = () => {
+    const env = { ...process.env, PLAYWRIGHT_TEST: '1', FORCE_COLOR: '1', DEBUG_COLORS: process.env.DEBUG_COLORS ?? '1' }
+    if (env[REPORTER] === __filename) delete env[REPORTER]
+    const p = fork.call(child, __filename, [entry], { detached: false, env, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] })
+    const parts = [p, p.channel, p.stdout, p.stderr], w = { p, env, hold: () => parts.forEach((x) => x?.ref?.()) }
+    for (const x of parts) x?.unref?.()
+    const gone = () => { const i = waiting.indexOf(w); if (i >= 0) waiting.splice(i, 1) }
+    p.once('exit', gone).once('error', gone)
+    waiting.push(w)
+  }
+  const fill = () => { while (waiting.length + running.size < most) start() }
+  const soon = () => { setTimeout(fill, 50).unref() }
+  // What a worker lacks, or null if it began with something that can't be changed any more.
+  const lacks = (w, env) => {
+    const set = {}
+    for (const k of new Set([...Object.keys(w.env), ...Object.keys(env)])) {
+      const now = env[k] === undefined ? undefined : `${env[k]}`
+      if (w.env[k] === now) continue
+      if (EARLY.test(k)) return null
+      set[k] = now ?? null
+    }
+    return set
+  }
+
+  child.fork = function (file, options) {
+    if (file !== entry || options?.stdio?.join() !== 'ignore,pipe,pipe,ipc') return fork.apply(this, arguments)
+    const w = waiting.shift(), env = w && process.cwd() === cwd && w.p.connected && lacks(w, options.env)
+    let p
+    if (env) {
+      p = w.p
+      w.hold()
+      p.removeAllListeners('exit').removeAllListeners('error').removeAllListeners('message')
+      p.send({ env })
+    } else {
+      w?.p.kill()
+      p = fork.apply(this, arguments)
+    }
+    running.add(p)
+    p.once('exit', () => { running.delete(p); soon() })
+    soon()
+    return p
+  }
+  process.on('exit', () => { most = 0; for (const w of waiting) w.p.kill() })
+
+  // Playwright tells a reporter how many workers it may run. A reporter that you named there stays.
+  if (!process.env[REPORTER]) {
+    process.env[REPORTER] = __filename
+    module.exports = class {
+      constructor() { if (process.env[REPORTER] === __filename) delete process.env[REPORTER] }
+      printsToStdio() { return false }
+      onBegin(config, suite) { most = Math.min(config.workers, suite.allTests().length); soon() }
+      onEnd() { most = 0 }
+    }
+  }
+  start()
+}
+"#
+priv const SCRIPT_NAME: str = "quick.cjs"
+
+fn parse_quick_args(args: [str]) -> Vec<str> fails { BadArgs } {
+    if args.is_empty() { return ["npx", "playwright", "test"] }
+    if args.len() < 2 || args[0] != "--" { fail BadArgs { message: "quick needs -- and a command, as in: nosferatab quick -- npx playwright test" } }
+    args[1..].to_vec()
+}
+
+/// Node splits NODE_OPTIONS at spaces, except within quotes.
+priv fn load_option(script: str) -> str {
+    let quoted = script.replace("\\", "\\\\")
+    "\"--require=${quoted.replace("\"", "\\\"")}\""
+}
+
+fn run_quick(command: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, nt.guard.Native } {
+    let got: Result<str, DataError> = try data_dir()
+    let folder = match move got {
+        .Ok(d) => "$d/quick"
+        .Err(e) => {
+            std.sys.Stdio.eprintln("nosferatab: ${e.message}")
+            return 1
+        }
+    }
+    let written: Result<(), nt.guard.GuardError> = try {
+        nt.guard.private_dir(folder)?
+        nt.guard.write_own(folder, SCRIPT_NAME, std.bytes.of_str(SCRIPT))?
+    }
+    if written is .Err(_) {
+        std.sys.Stdio.eprintln("nosferatab: can't write to $folder, which only you must be able to open")
+        return 1
+    }
+    let option = load_option("$folder/$SCRIPT_NAME")
+    let before = std.sys.Env.var("NODE_OPTIONS") ?? ""
+    run_with(["NODE_OPTIONS=${if before.is_empty() { "" } else { "$before " }}$option", "NOSFERATAB_QUICK_OPTION=$option"], command)
+}

@@ -255,6 +255,8 @@ An unsupported CDP command fails naming itself, never with an empty success.
   cuts a change from 121 ms to 5; both settings are needed, and each watched file holds a descriptor.
 - **A test fails, here only?** `nosferatab recheck [--chromium PATH] [-- COMMAND]` runs the last run's failures again here and in
   Chromium, and says for each which is at fault. Exit 0 when all pass here now, else 1.
+- **Short runs, such as one test after an edit:** `nosferatab quick -- npx playwright test -g "sorts"` starts Playwright's workers
+  while it reads your configuration and while a set-up project runs ([why](performance.md#playwrights-own-start)).
 - **Suites that start many browsers:** `NODE_COMPILE_CACHE=FOLDER` and `nosferatab compile` keep compiled scripts
   ([Compiled scripts](compiled-scripts.md)).
 
