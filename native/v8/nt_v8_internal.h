@@ -200,7 +200,8 @@ struct Interface {
   uint32_t blank = 0;          // the identity of a new object whose constructor has not answered yet
   std::string name;
   int32_t parent;
-  std::string setup;
+  std::string_view setup;      // a part of the program, or in setup_kept
+  std::string setup_kept;
   v8::Global<v8::FunctionTemplate> tmpl;  // empty until something needs it, see template_of
   bool is_worker = false;      // pages don't have it
   bool has_window = false;     // the global object is one of these, or inherits from it
@@ -477,6 +478,7 @@ struct nt_v8_rt {
   Host host;
   uint64_t user;
   std::deque<Method> methods;  // stable addresses
+  uint64_t table = 0xcbf29ce484222325;  // the sum of all interfaces and methods, see `note`
   std::vector<Quick> quick;    // by the place of a method
   std::deque<Interface> interfaces;
   Wrappers wrappers;

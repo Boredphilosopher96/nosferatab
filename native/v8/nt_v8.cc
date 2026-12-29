@@ -4065,36 +4065,28 @@ const intptr_t *references() {
   }();
   return all.data();
 }
-// A blob is of no use to another table of interfaces, since its functions know their members by number.
-uint64_t table_hash(const nt_v8_rt *rt) {
-  uint64_t h = 0xcbf29ce484222325;
-  auto mix = [&h](uint64_t v) {
-    h = (h ^ v) * 0x9e3779b97f4a7c15;
-    h ^= h >> 32;
-  };
-  // Eight bytes at a time, since every start does this and the scripts of the interfaces are long.
-  auto add = [&mix](const void *p, size_t n) {
-    auto *at = static_cast<const uint8_t *>(p);
-    mix(n);
-    for (; n >= 8; at += 8, n -= 8) {
-      uint64_t v;
-      memcpy(&v, at, 8);
-      mix(v);
-    }
-    uint64_t rest = 0;
-    if (n) memcpy(&rest, at, n), mix(rest);
-  };
-  for (const Interface &k : rt->interfaces) add(k.name.data(), k.name.size()), add(&k.parent, sizeof k.parent), add(&k.is_worker, 1), add(k.setup.data(), k.setup.size());
-  for (const Method &m : rt->methods) {
-    uint32_t n[] = {m.kind, m.op, m.iface};
-    add(n, sizeof n), add(m.name.data(), m.name.size()), add(m.args.data(), m.args.size()), add(&m.constant, sizeof m.constant);
+// A blob is of no use to another table of interfaces, since its functions know their members by number. So each entry of
+// the table counts, as it comes: reading all of them once more at the first page took 0.4 ms.
+void note_mix(uint64_t &h, uint64_t v) {
+  h = (h ^ v) * 0x9e3779b97f4a7c15;
+  h ^= h >> 32;
+}
+void note(nt_v8_rt *rt, const void *p, size_t n) {
+  // Eight bytes at a time, since every start does this.
+  auto *at = static_cast<const uint8_t *>(p);
+  note_mix(rt->table, n);
+  for (; n >= 8; at += 8, n -= 8) {
+    uint64_t v;
+    memcpy(&v, at, 8);
+    note_mix(rt->table, v);
   }
-  return h;
+  uint64_t rest = 0;
+  if (n) memcpy(&rest, at, n), note_mix(rt->table, rest);
 }
 const Snapshot *usable_snapshot(const nt_v8_rt *rt) {
   if (g_snapshot.raw_size < int(sizeof(Snapshot))) return nullptr;
   auto *s = reinterpret_cast<const Snapshot *>(g_snapshot.data);
-  return s->magic == kSnapshotMagic && s->interfaces == rt->interfaces.size() && s->table == table_hash(rt) ? s : nullptr;
+  return s->magic == kSnapshotMagic && s->interfaces == rt->interfaces.size() && s->table == rt->table ? s : nullptr;
 }
 
 constexpr const char *kOriginals[] = {"setTimeout", "clearTimeout", "error"};
@@ -4835,18 +4827,36 @@ int32_t nt_v8_interface(nt_v8_rt *rt, const uint8_t *name, size_t len, int32_t p
   Interface &k = rt->interfaces.back();
   k.name.assign(reinterpret_cast<const char *>(name), len);
   k.parent = parent;
+  note(rt, name, len), note(rt, &parent, sizeof parent);
   if (k.name == "Window") rt->window = id;
   if (k.name == "Location") rt->location = id;
   return id;
 }
+// Most setups are texts in the program itself, 650 KB of them. Those need no copy.
+#ifdef __linux__
+extern "C" const char kProgram[] __asm__("__executable_start"), kProgramEnd[] __asm__("etext");
+static bool is_in_program(const void *p) { return p >= kProgram && p < kProgramEnd; }
+#else
+static bool is_in_program(const void *) { return false; }
+#endif
 void nt_v8_interface_setup(nt_v8_rt *rt, uint32_t iface, const uint8_t *source, size_t len) {
-  if (iface < rt->interfaces.size()) rt->interfaces[iface].setup.assign(reinterpret_cast<const char *>(source), len);
+  if (iface >= rt->interfaces.size()) return;
+  Interface &k = rt->interfaces[iface];
+  k.setup = {reinterpret_cast<const char *>(source), len};
+  if (!is_in_program(source)) k.setup = k.setup_kept = k.setup;
+  // Both ends stand for the rest, since a snapshot is always made by a build of the same sources.
+  size_t end = std::min<size_t>(len, 64);
+  note(rt, &iface, sizeof iface), note(rt, &len, sizeof len), note(rt, source, end), note(rt, source + len - end, end);
 }
 void nt_v8_interface_worker(nt_v8_rt *rt, uint32_t iface) {
-  if (iface < rt->interfaces.size()) rt->interfaces[iface].is_worker = true;
+  if (iface >= rt->interfaces.size()) return;
+  rt->interfaces[iface].is_worker = true;
+  note(rt, &iface, sizeof iface);
 }
 int32_t nt_v8_member(nt_v8_rt *rt, uint32_t iface, uint32_t kind, uint32_t op, const uint8_t *name, size_t len, const uint8_t *args, size_t args_len, double constant) {
   if (!rt->worlds.empty() || iface >= rt->interfaces.size() || kind > NT_V8_LATE) return -1;
+  uint32_t what[] = {kind, op, iface};
+  note(rt, what, sizeof what), note(rt, name, len), note(rt, args, args_len), note(rt, &constant, sizeof constant);
   Method m{rt, uint32_t(rt->methods.size()), kind, op, iface, std::string(reinterpret_cast<const char *>(name), len), {}, 0, false, constant, false, 0, {}, 0, false, 0, false, false};
   m.follows = args_len && args[0] == 'N' && (m.name == "getComputedStyle" || m.name == "createTreeWalker" || m.name == "createNodeIterator" || m.name == "serializeToString");
   if (kind == NT_V8_LATE) {
@@ -5272,7 +5282,7 @@ void nt_v8_snapshot(nt_v8_rt *rt, uint32_t id, nt_v8_text *o) {
     if (n) nt_die("a node can't go into a snapshot");
   if (!w->objects.empty()) nt_die("an object can't go into a snapshot");
   nt_inspector_free(rt);
-  Snapshot head{kSnapshotMagic, table_hash(rt), uint32_t(rt->interfaces.size()), 0};
+  Snapshot head{kSnapshotMagic, rt->table, uint32_t(rt->interfaces.size()), 0};
   std::vector<Kept> kept(rt->interfaces.size());
   {
     v8::HandleScope hs(rt->iso);
