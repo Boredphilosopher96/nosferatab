@@ -2121,6 +2121,58 @@ void define_members(World *w, Local<v8::Object> holder, uint32_t iface, const st
   }
   if (!get.IsEmpty()) holder->SetAccessorProperty(literal(iso, name), get, set);
 }
+// Whether an object takes no new properties, as after Object.freeze. V8 has no call that says so.
+bool is_closed(Local<v8::Context> cx, Local<v8::Object> o) {
+  Local<v8::Symbol> probe = v8::Symbol::New(v8::Isolate::GetCurrent());
+  if (!o->CreateDataProperty(cx, probe, v8::Undefined(v8::Isolate::GetCurrent())).FromMaybe(false)) return true;
+  (void)o->Delete(cx, probe);
+  return false;
+}
+// Takes a property that a part could not define: the object, the name and the descriptor. Those of late members stay here.
+void take_unplaced(const v8::FunctionCallbackInfo<Value> &info) {
+  v8::Isolate *iso = info.GetIsolate();
+  World *w = world_of(iso->GetCurrentContext());
+  info.GetReturnValue().Set(true);
+  if (!w || info.Length() < 3 || !info[1]->IsString() || !info[2]->IsObject()) return;
+  std::string name = utf8(iso, info[1].As<v8::String>());
+  for (const auto &group : w->rt->late)
+    for (const Method *m : group)
+      if (m->name == name && holder_of(w, *m) == info[0]) w->unplaced[m->at].Reset(iso, info[2].As<v8::Object>());
+}
+// `Object` and `Reflect` for a part that loads after the page froze where its members belong.
+constexpr char kShadows[] = R"((seen => {
+  const O = Object, R = Reflect, own = v => O(v);
+  // Even a try on a closed object would ask a stand-in for its value.
+  const define = (to, name, how) => R.isExtensible(to) ? R.defineProperty(to, name, how) : seen(to, name, how);
+  const put = (to, name, value) => R.defineProperty(to, name, { value, writable: true, configurable: true });
+  R.setPrototypeOf(own, O);
+  put(own, 'prototype', O.prototype);
+  put(own, 'defineProperty', (to, name, how) => { define(to, name, how); return to; });
+  put(own, 'defineProperties', (to, all) => { for (const name of R.ownKeys(all)) if (R.getOwnPropertyDescriptor(all, name).enumerable) define(to, name, all[name]); return to; });
+  const reflect = { __proto__: R };
+  put(reflect, 'defineProperty', define);
+  put(reflect, 'deleteProperty', (from, name) => !R.isExtensible(from) || R.deleteProperty(from, name));
+  return [own, reflect];
+}))";
+Local<v8::Object> shadows_of(Local<v8::Context> cx) {
+  v8::Isolate *iso = v8::Isolate::GetCurrent();
+  Local<v8::Script> script;
+  Local<Value> f, made;
+  Local<v8::Function> seen;
+  if (!v8::Script::Compile(cx, literal(iso, kShadows)).ToLocal(&script) || !script->Run(cx).ToLocal(&f) || !v8::Function::New(cx, take_unplaced).ToLocal(&seen)) return {};
+  Local<Value> args[] = {seen};
+  return f.As<v8::Function>()->Call(cx, v8::Undefined(iso), 1, args).ToLocal(&made) && made->IsObject() ? made.As<v8::Object>() : Local<v8::Object>();
+}
+// The value of a late member that found no place. A getter is asked with `self`.
+v8::MaybeLocal<Value> unplaced_value(World *w, Local<v8::Context> cx, const Method *m, Local<Value> self) {
+  auto it = w->unplaced.find(m->at);
+  if (it == w->unplaced.end()) return {};
+  v8::Isolate *iso = w->rt->iso;
+  Local<v8::Object> d = it->second.Get(iso);
+  Local<Value> get;
+  if (d->Get(cx, literal(iso, "get")).ToLocal(&get) && get->IsFunction()) return get.As<v8::Function>()->Call(cx, self, 0, nullptr);
+  return d->Get(cx, literal(iso, "value"));
+}
 // Has the host make a group. What the page has put in place of a member meanwhile stays.
 void load_late(World *w, uint32_t group) {
   if (w->loaded >> group & 1) return;
@@ -2132,13 +2184,15 @@ void load_late(World *w, uint32_t group) {
   v8::Context::Scope cs(cx);
   struct Theirs { Local<v8::Object> holder; Local<v8::String> key; Local<Value> desc; };
   std::vector<Theirs> theirs;
-  bool each = rt->late[group][0]->each;
+  bool each = rt->late[group][0]->each, closed = false;
   for (const Method *m : rt->late[group]) {
     if (each) break;
     Local<v8::Object> holder = holder_of(w, *m);
     Local<v8::String> key = literal(iso, m->name);
     Local<Value> desc;
     if (holder.IsEmpty()) continue;
+    // Here the stand-ins have to stay, since nothing can come in their place.
+    if (is_closed(cx, holder)) { closed = true; continue; }
     // Asks late_wanted, if that is still there.
     rt->probe = true;
     rt->probed = nullptr;
@@ -2153,11 +2207,18 @@ void load_late(World *w, uint32_t group) {
     for (size_t i = 0; i < rt->interfaces.size(); i++)
       if (rt->interfaces[i].name == m->name) (void)holder->SetLazyDataProperty(cx, key, interface_wanted, v8::Integer::New(iso, int32_t(i)), v8::DontEnum);
   }
+  // A part can need another one meanwhile.
+  if (closed) w->closed_groups |= uint64_t(1) << group;
+  Local<v8::Object> around = w->shadows.Get(iso);
+  w->shadows.Reset();
+  if (closed) w->shadows.Reset(iso, shadows_of(cx));
   Local<Value> data[] = {v8::Integer::NewFromUnsigned(iso, rt->late[group][0]->op), v8::Number::New(iso, group)};
   Local<v8::Function> f;
   Local<Value> maker;
   if (v8::Function::New(cx, function_called, v8::Array::New(iso, data, 2), 0, v8::ConstructorBehavior::kThrow).ToLocal(&f) && f->Call(cx, v8::Undefined(iso), 0, nullptr).ToLocal(&maker) && maker->IsFunction())
     w->makers[group].Reset(iso, maker.As<v8::Function>());
+  w->closed_groups &= ~(uint64_t(1) << group);
+  w->shadows.Reset(iso, around);
   for (const Theirs &t : theirs) put_back(cx, t.holder, t.key, t.desc);
 }
 void late_get(const v8::FunctionCallbackInfo<Value> &info) {
@@ -2181,6 +2242,10 @@ void late_get(const v8::FunctionCallbackInfo<Value> &info) {
       (void)holder->DefineOwnProperty(cx, key, v, m->enumerable ? v8::None : v8::DontEnum);
     return;
   }
+  if (w->unplaced.contains(m->at)) {
+    if (unplaced_value(w, cx, m, info.This()).ToLocal(&v)) info.GetReturnValue().Set(v);
+    return;
+  }
   const Method *outer = std::exchange(rt->late_now, m);
   if (info.This()->Get(cx, literal(iso, m->name)).ToLocal(&v)) info.GetReturnValue().Set(v);
   rt->late_now = outer;
@@ -2194,12 +2259,24 @@ void late_wanted(Local<v8::Name> name, const v8::PropertyCallbackInfo<Value> &in
   Local<v8::Context> cx;
   World *w = info.Holder()->GetCreationContext(iso).ToLocal(&cx) ? world_of(cx) : nullptr;
   if (!w) return;
+  // Its part is loading, on a frozen object. V8 would keep any answer, and stop the program when the first call returns.
+  if (!m->each && w->closed_groups >> uint32_t(m->constant) & 1) {
+    iso->ThrowException(v8::Exception::TypeError(literal(iso, "Illegal invocation")));
+    return;
+  }
   load_late(w, uint32_t(m->constant));
   if (!m->each) {
     v8::Context::Scope cs(cx);
     Local<v8::Object> holder = holder_of(w, *m);
     Local<Value> v;
-    if (holder.IsEmpty() || !holder->Get(cx, name).ToLocal(&v)) return;
+    if (holder.IsEmpty()) return;
+    if (is_closed(cx, holder)) {
+      // Without the property V8 would stop the program.
+      if (!holder->HasOwnProperty(cx, name).FromMaybe(false)) iso->ThrowException(v8::Exception::TypeError(literal(iso, "Illegal invocation")));
+      else if (unplaced_value(w, cx, m, holder).ToLocal(&v)) info.GetReturnValue().Set(v);
+      return;
+    }
+    if (!holder->Get(cx, name).ToLocal(&v)) return;
     info.GetReturnValue().Set(v);
     // V8 puts the answer in place of the lazy property and stops the program if that is gone.
     (void)holder->Delete(cx, name);
@@ -2224,6 +2301,11 @@ void late_set(const v8::FunctionCallbackInfo<Value> &info) {
     return;
   }
   load_late(w, uint32_t(m->constant));
+  if (auto it = w->unplaced.find(m->at); it != w->unplaced.end()) {
+    Local<Value> set, args[] = {info[0]};
+    if (it->second.Get(iso)->Get(cx, literal(iso, "set")).ToLocal(&set) && set->IsFunction()) (void)set.As<v8::Function>()->Call(cx, info.This(), 1, args);
+    return;
+  }
   const Method *outer = std::exchange(rt->late_now, m);
   (void)info.This()->Set(cx, key, info[0]);
   rt->late_now = outer;
@@ -3719,7 +3801,7 @@ const intptr_t *references() {
     std::vector<intptr_t> r;
     auto add = [&r](auto f) { r.push_back(reinterpret_cast<intptr_t>(f)); };
     add(member_called), add(interface_called), add(interface_wanted), add(function_called), add(add_clonable), add(task_state), add(interface_named), add(blank_called), add(field_called), add(quota_called), add(native_text);
-    add(late_get), add(late_set), add(late_wanted), add(index_get), add(name_get), add(name_set), add(name_delete), add(name_list);
+    add(late_get), add(late_set), add(late_wanted), add(take_unplaced), add(index_get), add(name_get), add(name_set), add(name_delete), add(name_list);
     add(index_put), add(index_query), add(index_set), add(index_define), add(index_delete), add(index_keys), add(index_list);
     add(name_query), add(name_define), add(name_keep), add(name_set_over);
     add(replace_called), add(frame_set), add(frame_query), add(frame_delete), add(frame_list), add(frame_define);
@@ -4997,6 +5079,18 @@ nt_v8_val nt_v8_run(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size_t 
   // The engine's own scripts run in every world, so they are compiled once.
   bool own = !url_len && len >= 256 && len < 1 << 20;
   std::string_view text(reinterpret_cast<const char *>(source), len);
+  if (own && !w->shadows.IsEmpty()) {
+    Local<v8::String> around;
+    Local<v8::Script> shadowed;
+    Local<Value> f, args[2];
+    std::string whole = "((Object, Reflect) => (" + std::string(text) + "\n))";
+    Local<v8::Object> both = w->shadows.Get(iso);
+    if (nt_str(iso, reinterpret_cast<const uint8_t *>(whole.data()), whole.size()).ToLocal(&around) && v8::Script::Compile(cx, around).ToLocal(&shadowed) && shadowed->Run(cx).ToLocal(&f) &&
+        both->Get(cx, 0).ToLocal(&args[0]) && both->Get(cx, 1).ToLocal(&args[1]))
+      return f.As<v8::Function>()->Call(cx, v8::Undefined(iso), 2, args).ToLocal(&r) ? make(rt, r) : caught(rt, cx, tc);
+    // It isn't an expression, so it runs as it is.
+    tc.Reset();
+  }
   for (const OwnScript &o : rt->own_scripts)
     if (own && o.source == text) return o.script.Get(iso)->BindToCurrentContext()->Run(cx).ToLocal(&r) ? make(rt, r) : caught(rt, cx, tc);
   Local<v8::String> s, n;
