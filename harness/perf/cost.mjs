@@ -77,10 +77,11 @@ async function capture(exe, cpu, page) {
   let text = '';
   child.stderr.on('data', (d) => { text += d; });
   const code = await new Promise((r) => { child.on('close', r); });
-  const n = text.match(/I\s+refs:\s+([\d,]+)/);
-  if (code !== 0 || !n || !fs.existsSync(path.join(out, 'screenshot.png'))) throw new Error(`capture of ${page} ended with ${code}: ${text.slice(-300)}`);
+  // One count for each process. Beside the program there is the helper that sets up its sandbox.
+  const n = Math.max(...[...text.matchAll(/I\s+refs:\s+([\d,]+)/g)].map((m) => Number(m[1].replaceAll(',', ''))));
+  if (code !== 0 || !(n > 0) || !fs.existsSync(path.join(out, 'screenshot.png'))) throw new Error(`capture of ${page} ended with ${code}: ${text.slice(-300)}`);
   limits.set(`capture ${page}`, LIMIT);
-  return [[`capture ${page}`, Number(n[1].replaceAll(',', ''))]];
+  return [[`capture ${page}`, n]];
 }
 
 // The servers don't end with this script by themselves.
@@ -320,6 +321,7 @@ if (o.update) {
   if (o.browser) {
     for (const x of all) {
       if (x.was === undefined) problems.push(`${x.name}: not in ${FILE}. Add it with --update.`);
+      else if (x.growth < -50) problems.push(`${x.name}: ${shown(x.was)} -> ${shown(x.is)} million instructions, less than half. The check has probably lost sight of the program. If it's true, write it down with --update.`);
       else if (better(x)) console.log(`${x.name}: ${signed(x.growth)}, which is better. Please write it down with --update, so that it stays.`);
     }
   }
