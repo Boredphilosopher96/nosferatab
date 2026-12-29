@@ -1,6 +1,6 @@
-// Makes the pictures of the README with Nosferatab itself: benchmark-*.png, compare.png and demo.gif.
-//   node docs/assets/make.mjs [--browser out/nosferatab] [--only charts,compare,demo]
-// The last two need `npm ci --prefix examples/app`. compare fetches the pinned Chromium, demo needs ffmpeg.
+// Makes the pictures of the README with Nosferatab itself: compare.png and demo.gif.
+//   node docs/assets/make.mjs [--browser out/nosferatab] [--only compare,demo]
+// Both need `npm ci --prefix examples/app`. compare fetches the pinned Chromium, demo needs ffmpeg.
 //
 // The look follows the Blood language and the projects around it: near-black, one red, OpenMono for text, Anton for the name,
 // and red stamps behind the words that matter. nosferatab.svg and logo.svg are drawings of their own.
@@ -16,13 +16,12 @@ import { fetchChromium } from '../../harness/runner/lib/chromium.mjs';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '../..');
 const APP = path.join(ROOT, 'examples/app');
-const { values: o } = parseArgs({ options: { browser: { type: 'string', default: path.join(ROOT, 'out/nosferatab') }, only: { type: 'string', default: 'charts,compare,demo' } } });
+const { values: o } = parseArgs({ options: { browser: { type: 'string', default: path.join(ROOT, 'out/nosferatab') }, only: { type: 'string', default: 'compare,demo' } } });
 const browser = path.resolve(o.browser);
 const only = o.only.split(',');
 const work = fs.mkdtempSync(path.join(os.tmpdir(), 'nosferatab-pictures-'));
 
 const DARK = { ground: '#0a0a0a', surface: '#131211', ink: '#f4f2ee', body: '#c9c6c0', quiet: '#8a857f', rule: '#343230', bar: '#4a4a4a', red: '#dc1f3a' };
-const LIGHT = { ground: '#ffffff', surface: '#ffffff', ink: '#0a0a0a', body: '#333333', quiet: '#666666', rule: '#d0d0d0', bar: '#b0b0b0', red: '#dc1f3a' };
 
 const font = (name) => pathToFileURL(path.join(work, name)).href;
 const base = (c) => `
@@ -48,44 +47,6 @@ function picture(html, width, height, dpr, to) {
   fs.writeFileSync(path.join(work, `${name}.html`), `<!doctype html><meta charset="utf-8">${html}`);
   run('capture', `${name}.html`, '--out', name, '--viewport', `${width}x${height}`, '--dpr', String(dpr));
   fs.copyFileSync(path.join(work, name, 'screenshot.png'), to);
-}
-
-// The figures of docs/performance.md, "Figures in the README". Change both together.
-// name, where, Chromium, Nosferatab, unit
-const FIGURES = [
-  ['Time', [
-    ['CI suite, all tests pass', 'M1 Max', 6.37, 3.18, 's'],
-    ['CI suite, two tests fail', 'M1 Max', 8.12, 4.73, 's'],
-    ['Export a chart as a picture', 'M1 Max', 1.27, 0.83, 's'],
-    ["34 of Grafana's own tests", 'M1 Max', 43.7, 34.7, 's'],
-    ["Superset's own 126 tests", 'Linux', 423, 379, 's'],
-  ]],
-  ['Peak memory', [
-    ['Developing with Vite', 'M1 Max', 196, 82, 'MB'],
-    ["34 of Grafana's own tests", 'M1 Max', 1994, 900, 'MB'],
-    ["Superset's own 126 tests", 'Linux', 1411, 976, 'MB'],
-  ]],
-];
-
-function charts() {
-  const say = (n) => n.toLocaleString('en-US');
-  const FULL = 420;
-  for (const [name, c] of [['dark', DARK], ['light', LIGHT]]) {
-    const rows = FIGURES.map(([group, list]) => `<h2>${group}</h2>${list.map(([task, where, theirs, ours, unit]) => `
-      <div class="row"><p>${task}<br><span>${where}</span></p>
-        <div><div class="bar"><i class="ours" style="width:${(FULL * ours) / theirs}px"></i><b>${say(ours)} ${unit}</b></div>
-          <div class="bar"><i style="width:${FULL}px"></i><span>${say(theirs)} ${unit}</span></div></div>
-        <mark>${Math.round((ours / theirs) * 100)}%</mark></div>`).join('')}`).join('');
-    picture(`<style>${base(c)}
-      body { padding: 28px 32px }
-      header { display: flex; gap: 22px; align-items: center }
-      h2 { font: 700 15px/22px OpenMono; color: ${c.ink}; margin: 22px 0 6px; padding-top: 14px; border-top: 1px solid ${c.rule} }
-      .row { display: grid; grid-template-columns: 290px 1fr auto; align-items: center; height: 54px }
-      p { color: ${c.ink}; line-height: 19px } span { color: ${c.quiet} } p span { font-size: 13px }
-      .bar { display: flex; align-items: center; gap: 12px; height: 18px } b { color: ${c.ink} }
-      i { height: 14px; background: ${c.bar} } i.ours { background: ${c.red} }</style>
-      <header><mark>Nosferatab</mark><mark class="other">Chromium 161</mark><span>less is better</span></header>${rows}`, 960, 628, 2, path.join(HERE, `benchmark-${name}.png`));
-  }
 }
 
 function freePort() {
@@ -167,7 +128,6 @@ function demo(url) {
 let server;
 try {
   for (const f of ['openmono-regular.woff2', 'openmono-bold.woff2']) fs.copyFileSync(path.join(APP, 'src/fonts', f), path.join(work, f));
-  if (only.includes('charts')) charts();
   if (only.includes('compare') || only.includes('demo')) {
     const port = await freePort();
     const vite = path.join(APP, 'node_modules/vite/bin/vite.js');
