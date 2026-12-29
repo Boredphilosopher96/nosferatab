@@ -149,8 +149,71 @@ class StyleNames {
   std::unique_ptr<Name[]> all_;
   uint32_t turn_ = 0;
 };
-// How many worlds hold something, and whether its death was already queued.
-struct Holders { uint32_t worlds; bool queued; };
+// Where the wrapper of an object is, by the object's id and interface. An open table without anything to allocate for
+// one of them, since each event and each list is an object that comes and goes. The key is in the row, and here is only
+// a number made of it.
+class ObjectTable {
+ public:
+  ObjectTable() = default;
+  ObjectTable(const ObjectTable &) = delete;
+  // The place in `rows`, or 0.
+  uint32_t find(Wrappers &rows, uint32_t iface, uint32_t id) const {
+    if (!count_) return 0;
+    uint32_t mix = mixed(iface, id);
+    for (size_t i = home(mix); all_[i].at; i = (i + 1) & mask_) {
+      if (all_[i].mix != mix) continue;
+      const Wrapper &w = rows[all_[i].at];
+      if (w.id == id && w.extra == iface) return all_[i].at;
+    }
+    return 0;
+  }
+  // It must not be here yet.
+  void add(const Wrapper &w) {
+    if ((count_ + 1) * 4 > size() * 3) resize(size() ? size() * 2 : 16);
+    count_++;
+    put({mixed(w.extra, w.id), w.at});
+  }
+  void remove(const Wrapper &w) {
+    if (!count_) return;
+    size_t i = home(mixed(w.extra, w.id));
+    while (all_[i].at != w.at) {
+      if (!all_[i].at) return;
+      i = (i + 1) & mask_;
+    }
+    // Those behind it move up, so that no search stops at the gap too early.
+    for (size_t j = (i + 1) & mask_; all_[j].at; j = (j + 1) & mask_)
+      if (((j - home(all_[j].mix)) & mask_) >= ((j - i) & mask_)) all_[std::exchange(i, j)] = all_[j];
+    all_[i] = {};
+    if (--count_ < size() / 16 && size() > 256) resize(size() / 4);
+  }
+  bool empty() const { return !count_; }
+  std::vector<uint32_t> places() const {
+    std::vector<uint32_t> r;
+    for (size_t i = 0; i < size(); i++) if (all_[i].at) r.push_back(all_[i].at);
+    return r;
+  }
+
+ private:
+  struct Entry { uint32_t mix = 0, at = 0; };
+  static uint32_t mixed(uint32_t iface, uint32_t id) { return id ^ iface * 0x9e3779b1u; }
+  size_t home(uint32_t mix) const { return size_t(uint64_t(mix) * 0x9e3779b97f4a7c15u >> shift_); }
+  size_t size() const { return all_ ? mask_ + 1 : 0; }
+  void put(Entry e) {
+    size_t i = home(e.mix);
+    while (all_[i].at) i = (i + 1) & mask_;
+    all_[i] = e;
+  }
+  void resize(size_t n) {
+    size_t before = size();
+    auto old = std::exchange(all_, std::make_unique<Entry[]>(n));
+    mask_ = n - 1;
+    shift_ = 64 - uint32_t(std::countr_zero(n));
+    for (size_t i = 0; i < before; i++) if (old[i].at) put(old[i]);
+  }
+  std::unique_ptr<Entry[]> all_;
+  size_t mask_ = 0, count_ = 0;
+  uint32_t shift_ = 0;
+};
 
 struct Method {
   nt_v8_rt *rt;
@@ -278,7 +341,7 @@ struct World {
   // By node id: the slot that V8 keeps for the wrapper's handle, or null. So a getter goes from a node to
   // its object without the row, whose place the object knows.
   std::vector<v8::internal::Address *> nodes;
-  std::unordered_map<uint64_t, Wrapper *> objects;
+  ObjectTable objects;
 };
 struct Failure {
   v8::Global<Value> value;
@@ -316,8 +379,8 @@ struct Group {
   nt_v8_page page;  // goes with every call from its scripts
   std::vector<World *> worlds;
   Names names;
-  std::unordered_map<uint64_t, Holders> object_holders;
-  std::vector<uint64_t> dead_objects;
+  std::vector<nt_v8_object> dead_objects;  // no world held them any more
+  bool may_repeat = false;  // one of `dead_objects` may have got a wrapper again and lost it, so it can be there twice
   std::vector<nt_v8_node> dead_nodes;
   std::deque<Report> reports;
   std::deque<Import> imports;

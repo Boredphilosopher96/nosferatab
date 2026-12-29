@@ -107,7 +107,6 @@ class Buffers final : public v8::ArrayBuffer::Allocator {
   std::atomic<size_t> held_{0};
 };
 
-uint64_t key_of(nt_v8_object o) { return uint64_t(o.iface) << 32 | o.id; }
 
 World *world_of(Local<v8::Context> c) {
   if (c->GetNumberOfEmbedderDataFields() <= kWorldSlot) return nullptr;
@@ -380,27 +379,6 @@ void disown(nt_v8_rt *rt, Wrapper *w) {
   rt->wrappers.give(w);
 }
 
-void hold(std::unordered_map<uint64_t, Holders> &all, uint64_t key) { all[key].worlds++; }
-void let_go(std::unordered_map<uint64_t, Holders> &all, std::vector<uint64_t> &dead, uint64_t key) {
-  Holders &h = all[key];
-  if (--h.worlds || h.queued) return;
-  h.queued = true;
-  dead.push_back(key);
-}
-// Something can be wrapped again after its death was queued, so that is checked here.
-template <class F>
-size_t take_dead(std::unordered_map<uint64_t, Holders> &all, std::vector<uint64_t> &dead, size_t cap, F put) {
-  size_t n = 0;
-  while (n < cap && !dead.empty()) {
-    auto h = all.find(dead.back());
-    dead.pop_back();
-    if (h->second.worlds) { h->second.queued = false; continue; }
-    put(n++, h->first);
-    all.erase(h);
-  }
-  return n;
-}
-
 // The wrappers of one tree form a ring, each holding the next, so they live and die together. While any
 // node of a tree has a wrapper in a world, so does the root, which is where others join the ring.
 void link(Wrapper *a, Local<v8::Object> a_object, Wrapper *b, Local<v8::Object> b_object) {
@@ -457,6 +435,15 @@ Wrapper *wrapper_at(World *w, nt_v8_node n) {
   Wrapper *found = wrapper_in(w->rt, slot);
   return found->extra == n.generation ? found : nullptr;
 }
+// Whether a world of this page has a wrapper for an object.
+bool is_held(nt_v8_rt *rt, const Group *g, nt_v8_object x) {
+  for (World *w : g->worlds) if (w->objects.find(rt->wrappers, x.iface, x.id)) return true;
+  return false;
+}
+void note_object(World *w, Wrapper *made) {
+  w->objects.add(*made);
+  if (!w->group->dead_objects.empty()) w->group->may_repeat = true;
+}
 // Before its handle goes.
 void forget(nt_v8_rt *rt, Wrapper *w) {
   World *world = rt->worlds[w->world].get();
@@ -466,9 +453,8 @@ void forget(nt_v8_rt *rt, Wrapper *w) {
     world->ended++;
     world->group->dead_nodes.push_back({w->id, w->extra});
   } else {
-    uint64_t key = key_of(nt_v8_object{w->extra, w->id});
-    world->objects.erase(key);
-    let_go(world->group->object_holders, world->group->dead_objects, key);
+    world->objects.remove(*w);
+    if (!is_held(rt, world->group, {w->extra, w->id})) world->group->dead_objects.push_back({w->extra, w->id});
   }
 }
 void wrapper_died(const v8::WeakCallbackInfo<Wrapper> &info) {
@@ -616,16 +602,13 @@ Local<v8::Object> wrap(World *w, nt_v8_node n, uint32_t iface, nt_v8_node root, 
   return made->handle.Get(iso);
 }
 Local<v8::Object> wrap(World *w, nt_v8_object x) {
-  uint64_t key = key_of(x);
-  auto found = w->objects.find(key);
-  if (found != w->objects.end()) return found->second->handle.Get(w->rt->iso);
+  Wrappers &rows = w->rt->wrappers;
+  if (uint32_t at = w->objects.find(rows, x.iface, x.id)) return rows[at].handle.Get(w->rt->iso);
   Local<v8::Object> o = new_object(w, x.iface);
   if (o.IsEmpty()) return o;
   // As in wrap_alone.
-  found = w->objects.find(key);
-  if (found != w->objects.end()) return found->second->handle.Get(w->rt->iso);
-  w->objects[key] = bind(w, o, x.iface, false, x.id, x.iface);
-  hold(w->group->object_holders, key);
+  if (uint32_t at = w->objects.find(rows, x.iface, x.id)) return rows[at].handle.Get(w->rt->iso);
+  note_object(w, bind(w, o, x.iface, false, x.id, x.iface));
   return o;
 }
 
@@ -5203,8 +5186,8 @@ static void close_world(nt_v8_rt *rt, uint32_t id) {
     w->group->dead_nodes.push_back({n->id, n->extra});
     disown(rt, n);
   }
-  while (!w->objects.empty()) {
-    Wrapper *o = w->objects.begin()->second;
+  for (uint32_t at : w->objects.places()) {
+    Wrapper *o = &rt->wrappers[at];
     forget(rt, o);
     disown(rt, o);
   }
@@ -6066,9 +6049,7 @@ void nt_v8_object_moved(nt_v8_rt *rt, nt_v8_val v, uint32_t world, nt_v8_object 
   forget(rt, who);
   who->id = to.id;
   who->world = target->id;
-  uint64_t key = key_of(to);
-  target->objects[key] = who;
-  hold(target->group->object_holders, key);
+  note_object(target, who);
 }
 size_t nt_v8_take_dead_nodes(nt_v8_rt *rt, uint32_t group, nt_v8_node *o, size_t cap) {
   Group *g = group_at(rt, group);
@@ -6088,7 +6069,23 @@ size_t nt_v8_take_dead_nodes(nt_v8_rt *rt, uint32_t group, nt_v8_node *o, size_t
 }
 size_t nt_v8_take_dead_objects(nt_v8_rt *rt, uint32_t group, nt_v8_object *o, size_t cap) {
   Group *g = group_at(rt, group);
-  return !g ? 0 : take_dead(g->object_holders, g->dead_objects, cap, [&](size_t i, uint64_t k) { o[i] = {uint32_t(k >> 32), uint32_t(k)}; });
+  if (!g || g->dead_objects.empty()) return 0;
+  std::vector<nt_v8_object> &dead = g->dead_objects;
+  if (std::exchange(g->may_repeat, false)) {
+    // Something can be wrapped again after its death was queued, and is queued again when that wrapper goes.
+    size_t room = std::bit_ceil(dead.size() * 2);
+    std::vector<uint64_t> seen(room);
+    std::erase_if(dead, [&](const nt_v8_object &x) {
+      uint64_t key = (uint64_t(x.iface) << 32 | x.id) + 1;
+      size_t i = key * 0x9e3779b97f4a7c15u >> 32 & (room - 1);
+      while (seen[i] && seen[i] != key) i = (i + 1) & (room - 1);
+      return std::exchange(seen[i], key) == key || is_held(rt, g, x);
+    });
+  }
+  size_t n = 0;
+  for (; n < cap && !dead.empty(); dead.pop_back()) o[n++] = dead.back();
+  if (dead.empty()) settle(dead);
+  return n;
 }
 
 nt_v8_val nt_v8_keep(nt_v8_rt *rt, nt_v8_val v) {
