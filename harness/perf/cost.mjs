@@ -41,9 +41,9 @@ const LIMIT = 3, LIMIT_WIDE = 6;
 const LEAST = 0.045;
 const limits = new Map();
 // Cases that count as their lowest run, not the median: V8 only ever adds a collection, and does so in every third run.
-// The 5,000 rows take 388 or 399 million with the same program. Opening a page takes 0.50, and 11.6 when the program
-// gets something else ready meanwhile.
-const lowest = new Set(['open a page', 'build 5,000 rows', 'hover a React chart, 5 points', 'scroll a React table, 5 turns']);
+// The 5,000 rows take 388 or 399 million with the same program. About 10 million of work that the program puts off fall
+// into one step or another: opening a page takes 0.50 or 9.8, the 100 scripts 19.3 or 29.3. Reading the tree takes 68 or 109.
+const lowest = new Set(['open a page', 'evaluate, 100 times', 'read the tree', 'build 5,000 rows', 'hover a React chart, 5 points', 'scroll a React table, 5 turns']);
 const EXPECTED = path.join(HERE, 'expected-cost.json');
 
 const rows = (n) => `<!doctype html><title>Rows</title><style>
