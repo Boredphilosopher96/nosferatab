@@ -336,6 +336,8 @@ NT_API nt_v8_val nt_v8_run(nt_v8_rt *, uint32_t world, const uint8_t *source, si
  * something else, or wait here for a moment. */
 NT_API void nt_v8_ahead(nt_v8_rt *, uint64_t id, const uint8_t *text, size_t len, const uint8_t *url, size_t url_len, int32_t module);
 NT_API int32_t nt_v8_is_ahead(nt_v8_rt *, uint64_t id, uint32_t wait_us);
+/* For tests: whether a function with its parameters at `at`, in UTF-16 units, is taken for a module of a bundle. */
+NT_API int32_t nt_v8_is_bundled(const uint8_t *text, size_t len, int32_t at);
 /* The text of an `on...` attribute as a function. The last scope is the innermost. */
 NT_API nt_v8_val nt_v8_compile_handler(nt_v8_rt *, uint32_t world, const uint8_t *name, size_t name_len, int32_t on_error, const uint8_t *body, size_t len, const uint8_t *url, size_t url_len, const nt_v8_val *scopes, size_t scope_count);
 /* A value that is no longer alive is not called, and the result is `undefined`. */

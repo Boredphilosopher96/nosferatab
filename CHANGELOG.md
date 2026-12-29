@@ -11,6 +11,10 @@
   react-data-grid take 4% less processor time on Linux.
 - **Shorter Playwright runs:** `nosferatab quick -- npx playwright test` starts Playwright's workers ahead of need. On Linux with
   4 workers two tests take 1.9 s instead of 2.5, and a suite of 27 takes 12% less. Long suites gain about half a second.
+- Playwright's `networkidle` no longer comes before a large app's first request, with two cores or more: a script counts as
+  loaded when it is compiled, as in Chromium.
+- The first page of an app built with webpack or Rspack is ready sooner: Superset's in 0.95 s, 1.01 with 0.1.4
+  and 1.09 in Chromium.
 
 ## 0.1.4
 
