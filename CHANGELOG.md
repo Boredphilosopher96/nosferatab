@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.3
+
+- A grid with `content-visibility: auto` can be scrolled before its first frame, as in Chromium. A test that scrolls a data grid it has
+  just rendered no longer fails now and then.
+
 ## 0.1.2
 
 - **Failed calls**: `requests` with `look` shows what was sent, the server's answer, and the code and click behind it, without
