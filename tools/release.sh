@@ -25,6 +25,7 @@ fi
 case "$(uname -sm)" in
   "Darwin arm64") system=macos-arm64 ;;
   "Linux x86_64") system=linux-x64 ;;
+  "Linux aarch64") system=linux-arm64 ;;
   *) echo "tools/release.sh: no release for $(uname -sm)" >&2; exit 1 ;;
 esac
 version=$("$program" --version | awk '{ print $2 }')
@@ -44,7 +45,7 @@ if [ $system = macos-arm64 ]; then
 else
   strip "$work/$name/nosferatab"
   # glibc 2.31 and nothing else, or it wouldn't start on Ubuntu 22.04, Debian 12 or in a small container.
-  other=$(objdump -p "$work/$name/nosferatab" | awk '$1 == "NEEDED" { print $2 }' | grep -vE '^(libc\.so\.6|libm\.so\.6|libmvec\.so\.1|libpthread\.so\.0|libdl\.so\.2|ld-linux-x86-64\.so\.2)$' || true)
+  other=$(objdump -p "$work/$name/nosferatab" | awk '$1 == "NEEDED" { print $2 }' | grep -vE '^(libc\.so\.6|libm\.so\.6|libmvec\.so\.1|libpthread\.so\.0|libdl\.so\.2|ld-linux-(x86-64\.so\.2|aarch64\.so\.1))$' || true)
   newer=$(objdump -T "$work/$name/nosferatab" | grep -oE 'GLIBC_[0-9.]+' | sort -uV | awk -F'[_.]' '$3 > 31' || true)
   [ -z "$other$newer" ] || { echo "tools/release.sh: the program needs" $other $newer >&2; exit 1; }
 fi

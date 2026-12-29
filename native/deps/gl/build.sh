@@ -29,9 +29,10 @@ madler/zlib 51b7f2abdade71cd9bb0e7a373ef2610ec6f9daf zlib
 "
 here=$(cd "$(dirname "$0")" && pwd)
 [ $# -eq 1 ] || { sed -n '6,9p' "$0" >&2; exit 2; }
-# SwiftShader makes machine code with Subzero, which is small, where it can. It can't for Apple silicon.
+# SwiftShader makes machine code with Subzero, which is small, where it can. It can't for ARM.
 case $(uname -s)-$(uname -m) in
   Linux-x86_64) system=linux backend=Subzero name=linux-x64 ;;
+  Linux-aarch64) system=linux backend=LLVM name=linux-arm64 ;;
   Darwin-arm64) system=macos backend=LLVM name=macos-arm64; export MACOSX_DEPLOYMENT_TARGET=15.0 ;;
   *) echo "native/deps/gl: no build for this system" >&2; exit 2 ;;
 esac
