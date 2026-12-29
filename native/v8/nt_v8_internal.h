@@ -601,8 +601,17 @@ struct Room {
   void set(uintptr_t limit) { rt->iso->SetStackLimit(rt->stack_limit = limit); }
 };
 
+// V8 takes a lock each time it enters an isolate, and most of these are inside of a call from a script, where it is
+// entered already.
+struct Entered {
+  v8::Isolate *iso;
+  explicit Entered(v8::Isolate *i) : iso(v8::Isolate::TryGetCurrent() == i ? nullptr : i) { if (iso) iso->Enter(); }
+  ~Entered() { if (iso) iso->Exit(); }
+  Entered(const Entered &) = delete;
+};
+
 struct Enter {
-  v8::Isolate::Scope isolate;
+  Entered isolate;
   v8::HandleScope handles;
   nt_v8_rt *rt;
   Room room;

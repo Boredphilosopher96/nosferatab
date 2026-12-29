@@ -1940,15 +1940,16 @@ bool tree_answer(const v8::FunctionCallbackInfo<Value> &info, uint32_t op) {
     }
     case NT_V8_ACTIVE_ELEMENT:
       return n == &t.nodes[kDocument] && t.active != Loan::kNotAsked && answer_node(*t.owner, t.active, info);
-    case NT_V8_HEAD: {
+    case NT_V8_DOCUMENT_ELEMENT: case NT_V8_HEAD: case NT_V8_BODY: {
       if (n != &t.nodes[kDocument]) return false;
       uint32_t at = n->first;
       while (at && t.nodes[at].kind != kElementKind) at = t.nodes[at].next;
       const nt_v8_tree_node &top = t.nodes[at];
+      if (op == NT_V8_DOCUMENT_ELEMENT) return answer_node(*t.owner, at, info);
       if (!at || top.name != NT_V8_HTML_NAME || top.ns != kHtmlNs) return false;
       for (at = top.first; at; at = t.nodes[at].next) {
         const nt_v8_tree_node &c = t.nodes[at];
-        if (c.kind == kElementKind && c.name == NT_V8_HEAD_NAME && c.ns == kHtmlNs) return answer_node(*t.owner, at, info);
+        if (c.kind == kElementKind && c.ns == kHtmlNs && (op == NT_V8_HEAD ? c.name == NT_V8_HEAD_NAME : c.name == NT_V8_BODY_NAME || c.name == NT_V8_FRAMESET_NAME)) return answer_node(*t.owner, at, info);
       }
       return false;
     }
@@ -2021,7 +2022,9 @@ v8::FunctionCallback callback_of(const Method &m) {
     case NT_V8_NODE_VALUE: return value_got;
     case NT_V8_TEXT_CONTENT: return size_got;
     case NT_V8_SHADOW_ROOT: return tree_called<NT_V8_SHADOW_ROOT>;
+    case NT_V8_DOCUMENT_ELEMENT: return tree_called<NT_V8_DOCUMENT_ELEMENT>;
     case NT_V8_HEAD: return tree_called<NT_V8_HEAD>;
+    case NT_V8_BODY: return tree_called<NT_V8_BODY>;
     case NT_V8_ASSIGNED_SLOT: return tree_called<NT_V8_ASSIGNED_SLOT>;
     case NT_V8_ACTIVE_ELEMENT: return tree_called<NT_V8_ACTIVE_ELEMENT>;
     case NT_V8_DEFAULT_VIEW: return tree_called<NT_V8_DEFAULT_VIEW>;
@@ -3704,7 +3707,7 @@ const intptr_t *references() {
     add(replace_called), add(frame_set), add(frame_query), add(frame_delete), add(frame_list), add(frame_define);
     add(window_name_set), add(window_name_delete), add(window_name_define), add(window_name_describe);
     add(window_number_get), add(window_number_set), add(window_number_delete), add(window_number_define), add(window_number_describe);
-    add(style_got), add(classes_got), add(style_called), add(style_asked), add(priority_asked), add(style_length_got), add(computed_got), add(class_asked), add(value_got), add(tree_called<NT_V8_GET_ROOT_NODE>), add(tree_called<NT_V8_CONTAINS>), add(tree_called<NT_V8_SHADOW_ROOT>), add(tree_called<NT_V8_HEAD>), add(tree_called<NT_V8_ASSIGNED_SLOT>), add(tree_called<NT_V8_ACTIVE_ELEMENT>), add(visible_asked), add(tree_called<NT_V8_DEFAULT_VIEW>),
+    add(style_got), add(classes_got), add(style_called), add(style_asked), add(priority_asked), add(style_length_got), add(computed_got), add(class_asked), add(value_got), add(tree_called<NT_V8_GET_ROOT_NODE>), add(tree_called<NT_V8_CONTAINS>), add(tree_called<NT_V8_SHADOW_ROOT>), add(tree_called<NT_V8_DOCUMENT_ELEMENT>), add(tree_called<NT_V8_HEAD>), add(tree_called<NT_V8_BODY>), add(tree_called<NT_V8_ASSIGNED_SLOT>), add(tree_called<NT_V8_ACTIVE_ELEMENT>), add(visible_asked), add(tree_called<NT_V8_DEFAULT_VIEW>),
         add(size_got), add(side_got), add(side_set), add(may_reach), add(foreign_list), add(foreign_frames);
     add(foreign_get<Local<v8::Name>>), add(foreign_set<Local<v8::Name>>), add(foreign_query<Local<v8::Name>>), add(foreign_describe<Local<v8::Name>>);
     add(foreign_get<uint32_t>), add(foreign_set<uint32_t>), add(foreign_query<uint32_t>), add(foreign_describe<uint32_t>);

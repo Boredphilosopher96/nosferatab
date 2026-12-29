@@ -123,7 +123,7 @@ enum { NT_V8_VALUE_NONE, NT_V8_VALUE_BOOL, NT_V8_VALUE_NUMBER, NT_V8_VALUE_TEXT 
 #define NT_V8_CLASS_LIST 0x204u
 #define NT_V8_CLASS_CONTAINS 0x414u
 /* Members of nodes that the shim answers from the lent tree where it can: `nodeValue` of what has none, `contains`,
- * `shadowRoot`, `document.head` and `document.defaultView`. The names are the atoms of `html` and `head`. */
+ * `shadowRoot`, `document.documentElement`, `head`, `body` and `defaultView`. The names are atoms of nt.base.names. */
 #define NT_V8_NODE_VALUE 0x002u
 #define NT_V8_TEXT_CONTENT 0x003u
 #define NT_V8_CONTAINS 0x012u
@@ -131,7 +131,9 @@ enum { NT_V8_VALUE_NONE, NT_V8_VALUE_BOOL, NT_V8_VALUE_NUMBER, NT_V8_VALUE_TEXT 
 /* `childNodes`. The operations below it read one thing of a node. */
 #define NT_V8_CHILD_NODES 0x00au
 #define NT_V8_SHADOW_ROOT 0x221u
+#define NT_V8_DOCUMENT_ELEMENT 0x300u
 #define NT_V8_HEAD 0x301u
+#define NT_V8_BODY 0x302u
 #define NT_V8_DEFAULT_VIEW 0x314u
 /* `assignedSlot` where the parent has no shadow tree, and `document.activeElement` once the host has answered it: only
  * the host moves the focus, and its next operation takes the loan back. */
@@ -139,7 +141,7 @@ enum { NT_V8_VALUE_NONE, NT_V8_VALUE_BOOL, NT_V8_VALUE_NUMBER, NT_V8_VALUE_TEXT 
 #define NT_V8_ACTIVE_ELEMENT 0x903u
 /* `checkVisibility`. Without options it goes the short way of sizes. */
 #define NT_V8_CHECK_VISIBILITY 0x5f05u
-enum { NT_V8_HTML_NAME = 159, NT_V8_HEAD_NAME = 155 };
+enum { NT_V8_HTML_NAME = 159, NT_V8_HEAD_NAME = 155, NT_V8_BODY_NAME = 113, NT_V8_FRAMESET_NAME = 147 };
 #define NT_V8_SET_PROPERTY 0x508u
 /* The one entry into the host. Answer with one nt_v8_ret_* or nt_v8_throw_*. No answer means
  * undefined, or for a property handler that there is no such property. Returns 0 when it could not
