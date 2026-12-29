@@ -9,8 +9,8 @@ explained here. What counts is latency of the *next* frame and the cost of *one 
 ## Figures in the README
 
 Whole workflows against the pinned Chromium 161, measured on 27 to 29 December 2026.
-The one-CPU suite ran with 0.1.3, Grafana on the M1 Max and on one CPU with 0.1.2. The website shows some of these
-figures too (`site/web/index.html`).
+Base UI and React Flow ran with a build shortly before 0.1.4, the one-CPU suite with 0.1.3, Grafana on the M1 Max and on
+one CPU with 0.1.2. The website shows some of these figures too (`site/web/index.html`).
 
 | | Machine | Chromium | Nosferatab | Share |
 |---|---|---:|---:|---:|
@@ -26,6 +26,11 @@ figures too (`site/web/index.html`).
 | The same with 3 workers: peak memory | Linux | 1,850 MB | 987 MB | 53% |
 | The same on one CPU, 1 worker: time | Linux | 407 s | 234 s | 57% |
 | The same on one CPU, 1 worker: peak memory | Linux | 761 MB | 427 MB | 56% |
+| Base UI's own 16,354 tests in Vitest's browser mode: time | Linux | 141 s | 135 s | 96% |
+| The same: peak memory | Linux | 1,803 MB | 646 MB | 36% |
+| React Flow's own 184 tests: time | Linux | 54 s | 25 s | 46% |
+| The same: peak memory | Linux | 316 MB | 199 MB | 63% |
+| The same on one CPU: time | Linux | 183 s | 65 s | 36% |
 | Superset's own 126 Playwright tests: time | Linux | 423 s | 379 s | 90% |
 | The same: peak memory | Linux | 1,411 MB | 976 MB | 69% |
 | Peak memory while an app is developed with Vite | M1 Max | 196 to 208 MB | 81 to 82 MB | 42% at most |
@@ -34,6 +39,9 @@ figures too (`site/web/index.html`).
   browser, so a suite made mostly of those, like Superset's, gains less.
 - **More workers help us, not Chromium.** From 3 to 6 workers on the Mac, Grafana's tests take 35.5 and then 27.4 s here,
   44.6 and 43.8 s with Chromium. Single runs differ by up to 10%.
+- **0.1.4 against 0.1.3**, measured without Chromium beside it: the CI suite takes 5.93 against 5.95 s on Linux and 3.14
+  against 3.17 s on the M1 Max, Grafana's tests with 6 workers 24.5 against 24.6 s there. So the older figures
+  above still hold.
 - **One CPU** means Playwright, the app's server and the browser share one core (`taskset -c 0`).
 - **Memory** is physical footprint on macOS ([Measuring](#measuring)): compare within a row, not across machines.
 
