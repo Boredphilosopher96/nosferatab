@@ -24,11 +24,21 @@ priv struct Stored {
     /// The last time it was good, on the wall clock in ms, and how old it was then.
     checked: f64
     age: f64
-    /// Grows with each use, to find what nobody needs.
-    used: u64
 }
 
-pub struct Cache { priv entries: Vec<Stored>, priv bytes: u64, priv ticks: u64 }
+pub struct Cache {
+    /// What was used last stands last. One that is taken leaves its row empty, since a page can need thousands and
+    /// moving the others up for each costs more than reading it.
+    priv entries: Vec<Stored>
+    /// For each row a digest of its key, or 0 for an empty one.
+    priv marks: Vec<u64>
+    /// All rows before this one are empty.
+    priv first: u64
+    /// Where the search begins, which is behind the last one found: a page that loads again asks in the same order.
+    priv next: u64
+    priv held: u64
+    priv bytes: u64
+}
 
 /// Of bodies and headers in one context.
 priv const MAX_CACHE: u64 = 32 << 20
@@ -37,16 +47,20 @@ const MAX_ENTRY: u64 = MAX_CACHE / 8
 /// What an entry costs besides its text, about.
 priv const ENTRY_COST: u64 = 512
 
-pub fn Cache.new() -> Cache { Cache { entries: [], bytes: 0, ticks: 0 } }
+pub fn Cache.new() -> Cache { Cache { entries: [], marks: [], first: 0, next: 0, held: 0, bytes: 0 } }
 
 pub fn Cache.clear(mut c: Cache) {
     c.entries.clear()
+    c.marks.clear()
+    c.first = 0
+    c.next = 0
+    c.held = 0
     c.bytes = 0
 }
 
 /// Forgets the answers of one origin.
 fn Cache.drop_origin(mut c: Cache, origin: view str) {
-    for key in [e.key.clone() for e in c.entries] {
+    for key in [e.key.clone() for e in c.entries if !e.key.is_empty()] {
         // See `cache_key`: the address is the last of three words.
         let address = key[(key.rfind(" ") ?? 0) + 1..]
         if Url.parse(address, .None) is .Some(u) && u.origin() == origin { let _ = c.take(key) }
@@ -65,44 +79,91 @@ priv fn cost(e: Stored) -> u64 {
 /// Notes the rows of [[Bodies]] that it has.
 fn Cache.mark(c: Cache, mut live: [bool]) { for e in c.entries { live[e.body.row.to_u64()] = true } }
 
-fn Cache.find(c: Cache, key: view str) -> Option<u64> { c.entries.find_index({ e => e.key == key }) }
+/// Two keys with one mark are compared whole. Never 0.
+@overflow(wrap)
+priv fn mark_of(key: view str) -> u64 {
+    let h = key.len()
+    for i in 0..key.len() { h = (h ^ key.byte(i).to_u64()) * 0x9e37_79b9_7f4a_7c15 }
+    h ^ (h >> 32) | 1
+}
+
+fn Cache.find(c: Cache, key: view str) -> Option<u64> {
+    let mark = mark_of(key)
+    let next = std.num.max(c.first, c.next)
+    for i in next..c.marks.len() { if c.marks[i] == mark && c.entries[i].key == key { return .Some(i) } }
+    for i in c.first..std.num.min(next, c.marks.len()) { if c.marks[i] == mark && c.entries[i].key == key { return .Some(i) } }
+    .None
+}
 
 fn Cache.take(mut c: Cache, key: view str) -> Option<Stored> {
-    let .Some(i) = c.find(key) else { return .None }
-    c.bytes -= cost(c.entries[i])
-    try { .Some(c.entries.swap_remove(i)?) } catch { std.NotFound { .. } => .None }
+    let i = c.find(key)?
+    c.next = i + 1
+    .Some(c.take_row(i))
 }
+
+priv fn Cache.take_row(mut c: Cache, i: u64) -> Stored {
+    let old = std.mem.replace(mut c.entries[i], no_entry())
+    c.marks[i] = 0
+    c.held -= 1
+    c.bytes -= cost(old)
+    while c.first < c.marks.len() && c.marks[c.first] == 0 { c.first += 1 }
+    old
+}
+
+priv fn no_entry() -> Stored { Stored { key: "", status: 0, reason: "", http: 0, remote: "", headers: [], body: Body { row: 0, size: 0 }, wire: 0, vary: [], checked: 0.0, age: 0.0 } }
 
 /// Keeps an answer in place of an older one, and forgets what was not used for the longest time.
 fn Cache.put(mut c: Cache, move e: Stored) {
     let _ = c.take(e.key)
     if e.body.size > MAX_ENTRY { return }
-    c.ticks += 1
-    e.used = c.ticks
-    c.bytes += cost(e)
-    c.entries.push(move e)
-    while c.bytes > MAX_CACHE {
-        let oldest: u64 = 0
-        for i in 1..c.entries.len() { if c.entries[i].used < c.entries[oldest].used { oldest = i } }
-        c.bytes -= cost(c.entries[oldest])
-        let _ = c.entries.try_remove(oldest)
+    if c.entries.len() >= c.held * 2 + 64 {
+        c.entries.retain({ x => !x.key.is_empty() })
+        c.marks.retain({ m => m != 0 })
+        c.first = 0
+        c.next = 0
     }
+    c.bytes += cost(e)
+    c.held += 1
+    c.marks.push(mark_of(e.key))
+    c.entries.push(move e)
+    while c.bytes > MAX_CACHE { let _ = c.take_row(c.first) }
 }
 
 /// The value of a directive in `Cache-Control`, empty for one without a value.
 priv fn directive(headers: [Header], name: view str) -> Option<str> {
-    let all = joined_header(headers, "cache-control") ?? ""
-    for part in all.split(",") {
-        let p: str = part.trim()
-        let cut = p.find("=") ?? p.len()
-        if !p[0..cut].trim().eq_ignore_ascii_case(name) { continue }
-        if cut == p.len() { return .Some("") }
-        let v = ""
-        for b in std.bytes.of_str(p[cut + 1..].trim()) { if b != '"' && b < 128 { v.push_byte(b) } }
-        return .Some(v)
+    // Each answer is asked for a dozen of them, so this makes no lists.
+    for h in headers {
+        if !h.name.eq_ignore_ascii_case("cache-control") { continue }
+        let from: u64 = 0
+        while from <= h.value.len() {
+            let end = from
+            while end < h.value.len() && h.value.byte(end) != ',' { end += 1 }
+            let cut = from
+            while cut < end && h.value.byte(cut) != '=' { cut += 1 }
+            if has_at(h.value, from, cut, name) {
+                let v = ""
+                for i in cut + 1..std.num.max(end, cut + 1) {
+                    let b = h.value.byte(i)
+                    if b != '"' && b < 128 { v.push_byte(b) }
+                }
+                return .Some(v.trim())
+            }
+            from = end + 1
+        }
     }
     .None
 }
+
+/// Whether what stands in `text` between two places is `word`, but for spaces around it and capitals.
+priv fn has_at(text: view str, start: u64, end: u64, word: view str) -> bool {
+    let from: u64 = start
+    let to: u64 = end
+    while from < to && is_gap(text.byte(from)) { from += 1 }
+    while to > from && is_gap(text.byte(to - 1)) { to -= 1 }
+    to - from == word.len() && text.is_char_boundary(from) && text.is_char_boundary(to) && text[from..to].eq_ignore_ascii_case(word)
+}
+
+priv fn is_gap(b: u8) -> bool { b == ' ' || b == '\t' }
 
 priv fn seconds(s: view str) -> f64 { (std.text.parse_u64(s.trim()) ?? 0).to_f64() * 1000.0 }
 
@@ -119,8 +180,8 @@ priv fn lifetime(headers: [Header], now: f64) -> f64 {
 
 priv fn is_never_fresh(headers: [Header]) -> bool {
     if directive(headers, "no-cache").is_some() { return true }
-    for part in (joined_header(headers, "pragma") ?? "").split(",") { if part.trim().eq_ignore_ascii_case("no-cache") { return true } }
-    false
+    let .Some(all) = joined_header(headers, "pragma") else { return false }
+    all.split(",").any({ part => part.trim().eq_ignore_ascii_case("no-cache") })
 }
 
 /// How long after its lifetime an answer may still be used while a new one is on its way, in ms.

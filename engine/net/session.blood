@@ -92,6 +92,8 @@ priv struct Load {
     checks: bool
     /// What has gone to the page in pieces, if the cache wants it.
     copy: Vec<u8>
+    /// `kept` has had something of its body.
+    is_kept: bool = false
     /// The answer is for the disk. Drivers hear no more of it, and neither they nor the cache keep it.
     is_file: bool
     /// What the current request says to get in.
@@ -305,8 +307,10 @@ pub struct Session {
     priv next_id: u32
     priv observed: bool
     priv notes: Vec<Note>
-    /// Bodies for [[Session.body]], oldest first.
+    /// Bodies for [[Session.body]], oldest first. Those before `kept_from` are forgotten and only take up their rows,
+    /// because moving all others up for each one is most of the work of loading a file once many are here.
     priv kept: Vec<Kept>
+    priv kept_from: u64 = 0
     /// Of all of them, counting equal ones each time.
     priv kept_bytes: u64
     priv bodies: Bodies
@@ -337,6 +341,8 @@ pub struct Session {
     pub stand_ins: StandIns = StandIns.new()
     /// How far the pages' clocks have jumped ahead while they waited for late answers, in ms.
     skipped: f64 = 0.0
+    /// The bytes of the bodies under way at the last count, and all that came since.
+    priv came: u64 = 0
 }
 
 /// Chromium stops here too.
@@ -439,7 +445,7 @@ pub fn Session.start_for(mut s: Session, move ask: Ask, reader: u32) -> RequestI
 /// Whether the request or WebSocket `id` is that of the page `owner`. Pages of all sites share a session,
 /// and a script can make up any number.
 pub fn Session.owns(s: Session, owner: u32, id: RequestId) -> bool {
-    s.loads.any({ l => l.id == id && l.ask.owner == owner }) || s.sockets.any({ x => x.id == id && x.ask.owner == owner })
+    s.loads.any({ l => l.id == id && l.ask.owner == owner && l.state != .Done }) || s.sockets.any({ x => x.id == id && x.ask.owner == owner })
 }
 
 /// Has a request that hasn't left yet ask the server even where the cache has a fresh answer.
@@ -735,7 +741,8 @@ pub fn Session.has_news(s: Session, owner: u32) -> bool { s.mail.any({ m => m.ow
 
 /// Whether [[Session.step]] has something to do without waiting for the network.
 pub fn Session.is_ready(s: Session) -> bool {
-    for l in s.loads { if (l.state == .New || l.state == .Ready) && !s.waits_for_room(l) { return true } }
+    let full: Option<u64> = .None
+    for i in 0..s.loads.len() { if (s.loads[i].state == .New || s.loads[i].state == .Ready) && !s.waits_behind(i, mut full) { return true } }
     !s.mail.is_empty() || !s.doomed.is_empty() || !s.holds.is_empty() || sockets_ready(s)
 }
 
@@ -791,9 +798,17 @@ pub fn Session.step(mut s: Session, wait_ns: u64) -> bool needs { Fetcher, std.s
     for owner in s.gone.clone() { if s.busy(owner) == 0 { s.close_owner(owner) } }
     s.call_off()
     s.sockets.retain({ x => x.phase != .Done })
-    s.loads.retain({ l => l.state != .Done })
+    s.drop_done()
     s.bodies.settle()
     moved
+}
+
+/// Forgets the loads that have ended. Each one that goes moves all behind it, and hundreds of modules can be under way
+/// while a few of them end with each step. So they go together, once they are a good part.
+priv fn Session.drop_done(mut s: Session) {
+    let n: u64 = 0
+    for l in s.loads { if l.state == .Done { n += 1 } }
+    if n * 3 >= s.loads.len() && n > 0 { s.loads.retain({ l => l.state != .Done }) }
 }
 
 /// Answers those of the requests `ids` whose address holds the answer, and that nothing holds up.
@@ -831,8 +846,9 @@ fn Session.send_new(mut s: Session) -> bool needs { Fetcher, std.sys.Fs } {
     // Unfinished requests before the one at `i` by page, once there are enough to look.
     let is_crowded = s.loads.len() > MAX_LOADS
     let open: Vec<(u32, u64)> = []
+    let full: Option<u64> = .None
     while i < s.loads.len() {
-        if s.waits_for_room(s.loads[i]) {
+        if s.waits_behind(i, mut full) {
             i += 1
             continue
         }
@@ -980,6 +996,7 @@ pub fn Session.observe(mut s: Session, on: bool) {
     if !on {
         s.notes.clear()
         s.kept.clear()
+        s.kept_from = 0
         s.kept_bytes = 0
         s.sweep_bodies()
     }
@@ -1179,13 +1196,18 @@ priv fn choose_proxy(mut s: Session, i: u64) -> u64 {
 
 /// Ended loads don't count, though events for them may still be on their way.
 fn Session.find(s: Session, id: RequestId) -> Option<u64> {
-    for i in 0..s.loads.len() { if s.loads[i].id == id && s.loads[i].state != .Done { return .Some(i) } }
-    .None
+    // They stand in the order of their numbers.
+    let (low, high) = (0u64, s.loads.len())
+    while low < high {
+        let mid = (low + high) / 2
+        if s.loads[mid].id.raw < id.raw { low = mid + 1 } else { high = mid }
+    }
+    if low < s.loads.len() && s.loads[low].id == id && s.loads[low].state != .Done { .Some(low) } else { .None }
 }
 
 /// Whether a request waits for what a driver decides about it.
 pub fn Session.is_paused(s: Session, id: RequestId) -> bool {
-    s.loads.any({ l => l.id == id && (l.state is .PausedRequest | .PausedResponse | .PausedPreflight || !l.held.is_empty() && !l.released) })
+    s.loads.any({ l => l.id == id && l.state != .Done && (l.state is .PausedRequest | .PausedResponse | .PausedPreflight || !l.held.is_empty() && !l.released) })
 }
 
 /// Ends the wait of a request that no driver decides about.
@@ -1438,11 +1460,11 @@ priv fn first_headers(s: Session, i: u64) -> Vec<Header> {
     let hints: Option<Hints> = .None
     let set = s.settings_of(s.loads[i].ask.owner)
     if set is .Some(x) {
-        hints = x.shown_hints()
+        hints = if x.hints.is_some() || !x.user_agent.is_empty() { x.hints.clone() } else { .Some(Hints.of_requests()) }
         if !x.user_agent.is_empty() { agent = x.user_agent.clone() }
         languages = x.languages.clone()
         no_cache = x.no_cache
-    } else { hints = .Some(Hints.own()) }
+    } else { hints = .Some(Hints.of_requests()) }
     let out = default_headers(s.loads[i].ask, s.loads[i].url, s.loads[i].strayed, agent, languages, hints)
     if set is .Some(x) { for h in x.extra_headers { put_header(mut out, h.name, h.value) } }
     add_site_headers(s, address(s.loads[i]), mut out)
@@ -1453,7 +1475,10 @@ priv fn first_headers(s: Session, i: u64) -> Vec<Header> {
 /// Where a request goes, without what must stay secret.
 priv fn shown_url(s: Session, i: u64) -> str { without_password(s.loads[i].url) }
 /// What goes to the server.
-fn without_password(u: Url) -> str { Url { credentials: "", fragment: "", ..u.clone() }.href() }
+fn without_password(u: Url) -> str {
+    if u.credentials.is_empty() { return u.without_fragment() }
+    Url { credentials: "", fragment: "", ..u.clone() }.href()
+}
 
 priv fn note_sent(mut s: Session, i: u64, headers: Vec<Header>) {
     let after: Option<Head> = match std.mem.take(mut s.loads[i].after) { .Some(h) => .Some(public_head(h)), .None => .None }
@@ -1540,9 +1565,13 @@ priv fn take_event(mut s: Session, move e: Event) needs { Fetcher } {
             if s.loads[i].state != .Sent || s.loads[i].next.is_some() || s.loads[i].again { return }
             s.loads[i].past.decoded += bytes.len()
             // Together, since many small bombs weigh as much as a large one.
-            let held = bytes.len()
-            for l in s.loads { held += l.body.len() }
-            if held > MAX_BODY {
+            s.came += bytes.len()
+            if s.came > MAX_BODY {
+                // Many of them have gone to their pages since the last count.
+                s.came = bytes.len()
+                for l in s.loads { s.came += l.body.len() }
+            }
+            if s.came > MAX_BODY {
                 Fetcher.cancel(id)
                 give_up(mut s, i, "net::ERR_INSUFFICIENT_RESOURCES", "the answers under way are larger than 1 GB")
                 return
@@ -1792,7 +1821,7 @@ priv fn store(mut s: Session, i: u64) {
         for x in h.headers { if !keeps_out(x.name) { headers.push(x.clone()) } }
         s.contexts[k].cache.put(Stored {
             key, status: h.status, reason: h.reason.clone(), http: h.http, remote: h.remote.clone(), headers: move headers, body, wire: s.loads[i].received
-            vary: move vary, checked: s.wall, age: age_at(h.headers, s.wall - (s.now - s.loads[i].started), s.wall), used: 0
+            vary: move vary, checked: s.wall, age: age_at(h.headers, s.wall - (s.now - s.loads[i].started), s.wall)
         })
     }
     if s.bodies.wants_sweep() { s.sweep_bodies() }
@@ -2001,7 +2030,7 @@ priv fn conclude(mut s: Session, i: u64) {
         // An answer without a text has one too, an empty one.
         if !live && s.loads[i].stored is .Some(b) && b.size == body.len() { keep_stored(mut s, i, b, body) } else {
             if live { keep_body(mut s, i, []) } else { keep_body(mut s, i, body) }
-            seal(mut s, id)
+            seal(mut s, i)
         }
         // The document stays.
         let is_empty = s.loads[i].ask.purpose == .Document && match s.loads[i].head { .Some(h) => h.status == 204 || h.status == 205, .None => false }
@@ -2146,8 +2175,8 @@ fn give_up(mut s: Session, i: u64, move reason: str, detail: str) {
 /// Adds to the body that [[Session.body]] answers with, and forgets old ones when there are too many.
 priv fn keep_body(mut s: Session, i: u64, bytes: [u8]) {
     let (id, owner) = (s.loads[i].id, s.loads[i].ask.owner)
-    let at = s.kept.len()
-    for k in 0..at { if s.kept[k].id == id { at = k } }
+    let at = kept_place(s, i)
+    s.loads[i].is_kept = true
     if at == s.kept.len() { s.kept.push(Kept { id, owner, parts: [], body: Body { row: 0, size: 0 }, too_long: false }) }
     if s.kept[at].too_long { return }
     if s.kept[at].parts.len() + bytes.len() > MAX_KEPT_ONE {
@@ -2164,29 +2193,46 @@ priv fn keep_body(mut s: Session, i: u64, bytes: [u8]) {
 /// development those are many megabytes.
 priv fn keep_stored(mut s: Session, i: u64, body: Body, bytes: [u8]) {
     let (id, owner) = (s.loads[i].id, s.loads[i].ask.owner)
-    if s.kept.any({ k => k.id == id }) || body.size > MAX_KEPT_ONE {
+    if kept_place(s, i) < s.kept.len() || body.size > MAX_KEPT_ONE {
         // Not from the cache alone, or too long.
         keep_body(mut s, i, bytes)
-        seal(mut s, id)
+        seal(mut s, i)
         return
     }
     s.kept_bytes += body.size
+    s.loads[i].is_kept = true
     s.kept.push(Kept { id, owner, parts: [], body, too_long: false })
     forget_kept(mut s)
 }
 
 priv fn forget_kept(mut s: Session) {
-    while s.kept_bytes > MAX_KEPT && s.kept.len() > 1 {
-        let old = s.kept.remove(0) ?? break
+    while s.kept_bytes > MAX_KEPT && s.kept.len() - s.kept_from > 1 {
+        let old = std.mem.replace(mut s.kept[s.kept_from], Kept { id: RequestId { raw: 0 }, owner: 0, parts: [], body: Body { row: 0, size: 0 }, too_long: false })
+        s.kept_from += 1
         s.kept_bytes -= old.body.size + old.parts.len()
+    }
+    if s.kept_from >= 64 && s.kept_from * 2 > s.kept.len() {
+        s.kept.retain({ k => k.id.raw != 0 })
+        s.kept_from = 0
     }
 }
 
+/// Where the body of load `i` is in `kept`, or how long that is. It is near the end, where the latest are.
+priv fn kept_place(s: Session, i: u64) -> u64 {
+    if !s.loads[i].is_kept { return s.kept.len() }
+    let id = s.loads[i].id
+    let k = s.kept.len()
+    while k > s.kept_from {
+        k -= 1
+        if s.kept[k].id == id { return k }
+    }
+    s.kept.len()
+}
+
 /// All of the body is here, so an equal one that something else keeps can stand for it.
-priv fn seal(mut s: Session, id: RequestId) {
-    for k in 0..s.kept.len() { if s.kept[k].id == id && !s.kept[k].parts.is_empty() {
-        s.kept[k].body = s.bodies.put_whole(move std.mem.take(mut s.kept[k].parts))
-    } }
+priv fn seal(mut s: Session, i: u64) {
+    let k = kept_place(s, i)
+    if k < s.kept.len() && !s.kept[k].parts.is_empty() { s.kept[k].body = s.bodies.put_whole(move std.mem.take(mut s.kept[k].parts)) }
     if s.bodies.wants_sweep() { s.sweep_bodies() }
 }
 
