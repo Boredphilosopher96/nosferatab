@@ -263,7 +263,7 @@ const INTEREST_EVENT_SOURCE: u32 = field_key(INTEREST_EVENT, "source")
 // Operations. Those below 0x4000 belong to the DOM.
 pub const EVENT_OPS: u32 = 0x4000
 const TARGET_NEW: u32 = 0x4000
-const LISTEN: u32 = 0x4001
+pub const LISTEN: u32 = 0x4001
 const UNLISTEN: u32 = 0x4002
 const DISPATCH: u32 = 0x4003
 const GET_TYPE: u32 = 0x4010
@@ -1077,7 +1077,7 @@ priv fn listen(c: Call, args: [Arg], text: view str) needs { Js } {
     let callback = arg(args, 1)
     let is_function = is_a(callback, .Function)
     if callback.handle == 0 && !is_a(callback, .Null) && !is_a(callback, .Undefined) {
-        Js.throw_type("parameter 2 is not of type 'EventListener'.")
+        Js.throw_type("parameter 2 is not of type 'Object'.")
         return
     }
     let .Some(options) = read_options(c, arg(args, 2)) else { return }
@@ -1094,17 +1094,7 @@ priv fn listen(c: Call, args: [Arg], text: view str) needs { Js } {
     let .Some(found) = about else { return }
     let name = found.0
     let value = Value { raw: callback.handle }
-    let hash = callback_hash(c.host, target, value)
-    let same_kind = c.host.realm() { mut r =>
-        let out: Vec<Listener> = []
-        if hash is .Some(own) && !r.events.may_have(target, name, own) { return out }
-        for l in r.events.listeners(target) {
-            if l.name == name && l.hash == (hash ?? 0) && l.capture == options.capture && l.world == c.world && !l.kind.is_handler() { out.push(l) }
-        }
-        out
-    }
-    let old: Option<Listener> = .None
-    for l in same_kind ?? [] { if old.is_none() && Js.same(l.callback, value) { old = .Some(l) } }
+    let (old, hash) = repeated(c.host, target, name, options.capture, c.world, value)
     if c.op == UNLISTEN {
         if old is .Some(l) {
             let _ = c.host.realm({ mut r => r.events.remove(target, l.id) })
@@ -1114,7 +1104,7 @@ priv fn listen(c: Call, args: [Arg], text: view str) needs { Js } {
         let listener = Listener {
             id: 0, name, callback: Js.keep_on(Value { raw: c.this.handle }, value), world: c.world
             kind: if is_function { .Function } else { .Object }, capture: options.capture, once: options.once
-            passive: options.passive ?? found.1, hash: hash ?? 0
+            passive: options.passive ?? found.1, hash
         }
         let _ = c.host.realm() { mut r =>
             let id = r.events.add(target, listener)
@@ -1125,14 +1115,60 @@ priv fn listen(c: Call, args: [Arg], text: view str) needs { Js } {
     Js.ret_undefined()
 }
 
-/// The hash of a callback for a target with many listeners. `None` for others.
-priv fn callback_hash(h: Host, target: Target, callback: Value) -> Option<u32> needs { Js } {
-    let news = h.realm({ mut r => r.events.crowd(target) }) ?? []
-    for l in news {
-        let own = Js.hash(l.callback)
-        let _ = h.realm({ mut r => r.events.set_hash(target, l.id, own) })
+/// The listener that another one with this callback would repeat, and the callback's hash if it has to have one.
+priv fn repeated(h: Host, target: Target, name: nt.base.Atom, capture: bool, world: World, callback: Value) -> (Option<Listener>, u32) needs { Js } {
+    let hash = 0u32
+    let same_kind = match h.realm({ mut r => r.events.alike(target, name, capture, world) }) {
+        .Some(.Few { listeners }) => listeners
+        .Some(.Many { without_hash }) => {
+            for l in without_hash {
+                let own = Js.hash(l.callback)
+                let _ = h.realm({ mut r => r.events.set_hash(target, l.id, own) })
+            }
+            hash = Js.hash(callback)
+            h.realm({ mut r => r.events.with_hash(target, name, capture, world, hash) }) ?? []
+        }
+        .None => []
     }
-    if h.realm({ mut r => r.events.is_crowded(target) }) == .Some(true) { .Some(Js.hash(callback)) } else { .None }
+    for l in same_kind { if Js.same(l.callback, callback) { return (.Some(l), hash) } }
+    (.None, hash)
+}
+
+/// Listeners that waited, see `NT_V8_LISTEN` in nt_v8.h. Answers where the next other record is.
+fn waited_listeners(c: Call, records: [Arg], from: u64, text: view str) -> u64 needs { Js } {
+    let new: Vec<(Target, Listener)> = []
+    let at = from
+    let read = c.host.page.with() { mut p =>
+        while at < records.len() && records[at].kind == LISTEN {
+            let w = Waited.at(records, at)
+            let v = w.numbers(records)
+            let name = p.names.intern(text_of(w.args(records)[0], text))
+            let callback = Value { raw: v[2].to_u64() | v[3].to_u64() << 32 }
+            new.push((Arg { kind: NODE, ..w.this }.target(), Listener { id: 0, name, callback, world: c.world, kind: .Function, capture: v[1] != 0.0, once: false, passive: false }))
+            at = w.next
+        }
+    }
+    if read.is_none() { return records.len() }
+    let i = 0u64
+    while i < new.len() {
+        // Nearly all are the first of their name and kind on their target.
+        let _ = c.host.realm() { mut r =>
+            while i < new.len() {
+                let (target, l) = new[i]
+                match r.events.alike(target, l.name, l.capture, l.world) {
+                    .Few { listeners } if listeners.is_empty() => { let _ = r.events.add(target, l) }
+                    _ => break
+                }
+                i += 1
+            }
+        }
+        if i == new.len() { break }
+        let (target, l) = new[i]
+        let (old, hash) = repeated(c.host, target, l.name, l.capture, l.world, l.callback)
+        if old is .Some(_) { Js.drop_value(l.callback) } else { let _ = c.host.realm({ mut r => r.events.add(target, Listener { hash, ..l }) }) }
+        i += 1
+    }
+    at
 }
 
 priv fn is_scroll_blocking(name: view str) -> bool {

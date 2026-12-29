@@ -132,7 +132,7 @@ not apply:
 
 **Reads from JavaScript.** A call into the engine costs about 90 ns, mostly the crossing, so C++ answers simple getters
 (`className`, `id`, `tagName`, `getAttribute`, list indexing) from the engine's columns directly: 10 to 30 ns, at or below
-Chromium.
+Chromium. Calls without an answer, such as `addEventListener`, wait in the shim and cross together.
 
 ## Caches
 
@@ -171,6 +171,7 @@ Kept state that isn't a cache:
 - **A canvas's font**: setting the same font does nothing.
 - **JavaScript strings for atoms** (`Names` in `native/v8/nt_v8_internal.h`): one per atom a script read; names passed to
   `getAttribute` stop at 1,024.
+- **Objects of the window that never change** (`World.same`), such as `performance` and `location`: one each per window.
 
 Removed: tables of tag names and recent names hid a slow lookup; the compile-time table `base/known.blood` is quicker.
 

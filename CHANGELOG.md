@@ -7,6 +7,8 @@
 - A number field at 0.3 steps down by 0.1 to 0, not to -5.55e-17. Sliders round tiny steps the same way as Chromium.
 - Playwright before 1.47 opens pages: `goto` could wait forever, since the answer came after the news of the page.
 - `vi.spyOn` and the like work on methods such as `getAnimations` before their first use.
+- React mounts a small tree in 0.34 ms instead of 0.55. `addEventListener`, `performance.now()` and `window.performance`,
+  `location` and the like cost less than half.
 - Scripts read `document.body` and call `getElementById` up to ten times as fast. Names that `document` doesn't have, which
   Grafana reads by the thousand, no longer slow down with the size of the page.
 

@@ -73,6 +73,12 @@ enum { NT_V8_VALUE_NONE, NT_V8_VALUE_BOOL, NT_V8_VALUE_NUMBER, NT_V8_VALUE_TEXT 
 /* The operation with which V8 asks for the time of day of the page that runs, in ms since 1970. Without
  * an answer it is the system's. */
 #define NT_V8_CLOCK 0x4809u
+/* `addEventListener`. With a function and without an object of options it waits, as NT_V8_WAITING says: the values are the
+ * name, whether it captures, and the lower and upper half of the function's handle, which nt_v8_keep_on made already. */
+#define NT_V8_LISTEN 0x4001u
+/* `performance.now()`. The answer has to be nt_v8_ret_number, without anything that needs V8, since optimized code
+ * asks too. */
+#define NT_V8_NOW 0x4807u
 /* The operation with which it asks for the object that answers for a window of another origin. The
  * argument after the function's own is the group of that window. Without one the host throws what
  * strangers get. */
