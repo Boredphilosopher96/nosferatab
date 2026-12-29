@@ -52,7 +52,7 @@ Nearly all of Playwright works.
 
 <img src="docs/assets/compare.png" alt="The example app drawn by Chromium 161 and by Nosferatab. They look identical.">
 
-0 of 2,534,400 pixels differ on the example app.\* It passes 94.5% of the web platform tests Chromium passes.\*\*
+0 of 2,534,400 pixels differ on the example app.\*\* It passes 94.5% of the web platform tests Chromium passes.\*\*
 Check your own page: `nosferatab compare URL --reference chromium`.
 
 ## What your agent gets
