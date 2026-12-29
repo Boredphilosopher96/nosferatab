@@ -211,10 +211,22 @@ struct Interface {
 };
 
 struct Slot {
-  v8::Global<v8::Data> value;
-  v8::Global<v8::Object> owner;  // weak; what holds a value of keep_on: a map, or a node's wrapper
+  v8::Global<v8::Data> value;  // empty for one of keep_on, which is where `keeper` says
   uint32_t uses = 1, index = 0;
+  uint32_t keeper = 0;  // the wrapper with the only value of its node, or a Shelf when `place` is not 0
+  uint8_t place = 0;
   bool live = false, root = true;
+};
+// Values that nt_v8_keep_on ties to their owner's life. They are in the fields of an object that only the owner
+// refers to, so all of them cost V8 one weak handle, and not two for each. A full shelf is followed by another, which
+// refers to it in turn.
+struct Shelf {
+  static constexpr int kAt = 0, kOlder = 1, kFirst = 2, kRoom = 14, kFields = kFirst + kRoom;
+  v8::Global<v8::Object> it;  // weak
+  uint32_t at = 0;
+  uint32_t older = 0, newer = 0;  // 0 for none
+  uint32_t used = 0;              // a bit for each place
+  uint32_t slots[kRoom] = {};
 };
 struct OwnScript { std::string source; v8::Global<v8::UnboundScript> script; };
 struct Temp { uint32_t serial; const void *where; };
@@ -235,12 +247,13 @@ struct World {
   World *friend_of = nullptr;  // whose objects its scripts may use, until both have globals
   v8::Global<v8::Value> friend_token;  // that of a friend who closed before
   v8::Global<v8::Context> context;
-  v8::Global<v8::Map> held;  // what the global object holds
+  v8::Global<v8::Object> held;  // the newest Shelf of the global object
   v8::Global<v8::Function> dom_exception;
   std::vector<Clonable> clonable;
   v8::Global<v8::Function> cloner;  // see nt_v8_mark_hosted
   v8::Global<v8::Function> stand_in;  // asks the host for what a window of another origin shows here
   std::vector<bool> ready;  // interfaces that were set up here
+  std::vector<std::pair<uint32_t, v8::Global<v8::Value>>> same;  // by member, see same_called
   bool bars_code = false;    // `eval` fails here, see nt_v8_code_limit
   bool bars_wasm = false, watches_wasm = false;
   v8::Global<v8::Function> trust;  // what becomes of a text before it is compiled, see nt_v8_code_trust
@@ -493,6 +506,9 @@ struct nt_v8_rt {
   std::vector<std::unique_ptr<World>> worlds;
   std::deque<Slot> slots;
   std::vector<uint32_t> free_slots;
+  std::deque<Shelf> shelves;  // 0 stays free
+  std::vector<uint32_t> free_shelves;
+  v8::Global<v8::ObjectTemplate> shelf;
   uint64_t roots = 0;
   size_t live = 0;      // bytes in the heap at the last collection that was started here
   size_t unlittered = 0;  // the heap's size after the last collection of closed worlds
@@ -541,6 +557,7 @@ struct nt_v8_rt {
   std::deque<nt_v8_collection> collections;  // not taken yet, with times of steady_ns
   nt_v8_collection collecting = {};
   bool dropped_much = false;  // since the last nt_v8_give_back
+  bool saves_memory = false;
   bool has_pool = false;  // a collection since the last nt_v8_empty_pool
   // See nt_v8_give_way. Until `patient_until` a collection that nt_v8_start_marking began can wait.
   uint64_t patient_until = 0, quiet_until = 0;

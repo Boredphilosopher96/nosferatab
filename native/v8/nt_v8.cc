@@ -53,7 +53,7 @@ namespace {
 
 // The internal fields of a wrapper. kSelf has the place of its Identity in a table of ours, since V8
 // looks up a pointer in a table of its own, by a call that is not inlined. kNext is the next wrapper in
-// the ring of its tree, and kHeld the values kept on it: a map, or the value itself while a node has only
+// the ring of its tree, and kHeld the values kept on it: a Shelf, or the value itself while a node has only
 // one. kNode has what the shortest answers need, see near. kOwn has the node's
 // `style`, once a script has asked for it.
 // The `style` and the `classList` of a node are of the shim alone: they have no identity, the node in kHeld, and their
@@ -135,7 +135,7 @@ std::string utf8(v8::Isolate *iso, Local<v8::String> s) {
 
 // ---- values
 
-nt_v8_val make(nt_v8_rt *rt, Local<v8::Data> v) {
+uint32_t new_slot(nt_v8_rt *rt) {
   uint32_t i;
   if (rt->free_slots.empty()) {
     i = uint32_t(rt->slots.size());
@@ -145,9 +145,14 @@ nt_v8_val make(nt_v8_rt *rt, Local<v8::Data> v) {
     i = rt->free_slots.back();
     rt->free_slots.pop_back();
   }
+  rt->slots[i].live = true;
+  return i;
+}
+nt_v8_val make(nt_v8_rt *rt, Local<v8::Data> v) {
+  uint32_t i = new_slot(rt);
   Slot &s = rt->slots[i];
   s.value.Reset(rt->iso, v);
-  s.live = s.root = true;
+  s.root = true;
   rt->roots++;
   return uint64_t(s.uses) << 32 | (i + 1);
 }
@@ -162,6 +167,11 @@ nt_v8_val lend(nt_v8_rt *rt, Local<Value> v) {
   rt->temps.push_back({serial, raw(v)});
   return kTemp | uint64_t(serial) << 32 | (rt->temps.size() - 1);
 }
+Local<v8::Data> held_in(nt_v8_rt *rt, const Slot &s) {
+  if (!s.keeper) return s.value.Get(rt->iso);
+  Local<v8::Object> o = s.place ? rt->shelves[s.keeper].it.Get(rt->iso) : rt->wrappers[s.keeper].handle.Get(rt->iso);
+  return o.IsEmpty() ? Local<v8::Data>() : o->GetInternalField(s.place ? Shelf::kFirst + s.place - 1 : kHeld);
+}
 // Empty when there is no such value, or it was collected.
 Local<v8::Data> find(nt_v8_rt *rt, nt_v8_val v) {
   if (v & kTemp) {
@@ -172,7 +182,7 @@ Local<v8::Data> find(nt_v8_rt *rt, nt_v8_val v) {
     return r;
   }
   Slot *s = slot_of(rt, v);
-  return s ? s->value.Get(rt->iso) : Local<v8::Data>();
+  return s ? held_in(rt, *s) : Local<v8::Data>();
 }
 Local<Value> value(nt_v8_rt *rt, nt_v8_val v) {
   Local<v8::Data> d = find(rt, v);
@@ -185,32 +195,99 @@ Local<v8::Module> module_at(nt_v8_rt *rt, nt_v8_val v) {
 void free_slot(nt_v8_rt *rt, uint32_t i) {
   Slot &s = rt->slots[i];
   if (s.root) rt->roots--;
-  s.owner.Reset();
   s.value.Reset();
+  s.keeper = s.place = 0;
   s.live = false;
   if (++s.uses < 0x7fffffff) rt->free_slots.push_back(i);
 }
-// The object that a value was kept on is gone, so the slot is of no use to anyone.
-void owner_died(const v8::WeakCallbackInfo<Slot> &info) {
-  free_slot(static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0)), info.GetParameter()->index);
-}
 Identity *identity(v8::Isolate *iso, Local<v8::Object> o);
+
+// The owner of a shelf is gone, and so are its values.
+void shelf_died(const v8::WeakCallbackInfo<Shelf> &info) {
+  auto *rt = static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0));
+  Shelf &b = *info.GetParameter();
+  for (uint32_t left = b.used; left; left &= left - 1) free_slot(rt, b.slots[std::countr_zero(left)]);
+  if (b.older) rt->shelves[b.older].newer = 0;
+  if (b.newer) rt->shelves[b.newer].older = 0;
+  b.it.Reset();
+  rt->free_shelves.push_back(b.at);
+}
+bool is_shelf(Local<v8::Data> v) { return v->IsValue() && v.As<Value>()->IsObject() && v.As<v8::Object>()->InternalFieldCount() == Shelf::kFields; }
+// Another shelf, in front of the owner's others. Empty when V8 is being stopped.
+Local<v8::Object> new_shelf(nt_v8_rt *rt, Local<v8::Context> cx, Local<v8::Data> older) {
+  v8::Isolate *iso = rt->iso;
+  if (rt->shelf.IsEmpty()) {
+    Local<v8::ObjectTemplate> t = v8::ObjectTemplate::New(iso);
+    t->SetInternalFieldCount(Shelf::kFields);
+    rt->shelf.Reset(iso, t);
+    rt->shelves.resize(1);
+  }
+  Local<v8::Object> o;
+  if (!rt->shelf.Get(iso)->NewInstance(cx).ToLocal(&o)) return o;
+  uint32_t at;
+  if (rt->free_shelves.empty()) {
+    at = uint32_t(rt->shelves.size());
+    rt->shelves.emplace_back();
+  } else {
+    at = rt->free_shelves.back();
+    rt->free_shelves.pop_back();
+  }
+  Shelf &b = rt->shelves[at];
+  b.at = at;
+  b.older = b.newer = b.used = 0;
+  b.it.Reset(iso, o);
+  b.it.SetWeak(&b, shelf_died, v8::WeakCallbackType::kParameter);
+  o->SetInternalField(Shelf::kAt, v8::Integer::NewFromUnsigned(iso, at));
+  if (!older.IsEmpty()) {
+    b.older = older.As<v8::Object>()->GetInternalField(Shelf::kAt).As<v8::Uint32>()->Value();
+    rt->shelves[b.older].newer = at;
+    o->SetInternalField(Shelf::kOlder, older);
+  }
+  return o;
+}
+Shelf &shelf_of(nt_v8_rt *rt, Local<v8::Object> o) { return rt->shelves[o->GetInternalField(Shelf::kAt).As<v8::Uint32>()->Value()]; }
+void put_on(nt_v8_rt *rt, Local<v8::Object> o, uint32_t slot, Local<v8::Data> v) {
+  Shelf &b = shelf_of(rt, o);
+  int i = std::countr_one(b.used);
+  b.used |= 1u << i;
+  b.slots[i] = slot;
+  o->SetInternalField(Shelf::kFirst + i, v);
+  rt->slots[slot].keeper = b.at;
+  rt->slots[slot].place = uint8_t(i + 1);
+}
+// Takes a value of nt_v8_keep_on away from its owner.
+void take_off(nt_v8_rt *rt, Slot &s) {
+  if (!s.place) {
+    Wrapper &w = rt->wrappers[s.keeper];
+    w.only = 0;
+    if (Local<v8::Object> o = w.handle.Get(rt->iso); !o.IsEmpty()) o->SetInternalField(kHeld, v8::Undefined(rt->iso));
+    return;
+  }
+  Shelf &b = rt->shelves[s.keeper];
+  b.used &= ~(1u << (s.place - 1));
+  Local<v8::Object> o = b.it.Get(rt->iso);
+  if (o.IsEmpty()) return;
+  o->SetInternalField(Shelf::kFirst + s.place - 1, v8::Undefined(rt->iso));
+  if (b.used || !b.newer) return;
+  // New values go to the newest shelf, so an empty one behind it is of no more use.
+  Shelf &newer = rt->shelves[b.newer];
+  if (Local<v8::Object> n = newer.it.Get(rt->iso); !n.IsEmpty()) n->SetInternalField(Shelf::kOlder, o->GetInternalField(Shelf::kOlder));
+  newer.older = b.older;
+  if (b.older) rt->shelves[b.older].newer = b.newer;
+  b.older = b.newer = 0;
+}
+// The wrapper of a node goes, and with it the one value that was kept on it.
+void drop_only(nt_v8_rt *rt, Wrapper *w) {
+  if (w->only) free_slot(rt, std::exchange(w->only, 0) - 1);
+}
 void drop(nt_v8_rt *rt, nt_v8_val v) {
   Slot *s = slot_of(rt, v);
   if (!s) return;
-  uint32_t i = uint32_t(v) - 1;
-  if (!s->root && !s->owner.IsEmpty()) {
+  if (s->keeper) {
     Enter e(rt);
-    Local<v8::Object> owner = s->owner.Get(rt->iso);
-    Local<v8::Context> cx;
-    if (!owner->IsMap()) {
-      owner->SetInternalField(kHeld, v8::Undefined(rt->iso));
-      if (Identity *who = identity(rt->iso, owner)) who->only = 0;
-    } else if (owner->GetCreationContext(rt->iso).ToLocal(&cx)) {
-      (void)owner.As<v8::Map>()->Delete(cx, v8::Integer::NewFromUnsigned(rt->iso, i));
-    }
+    take_off(rt, *s);
   }
-  free_slot(rt, i);
+  free_slot(rt, uint32_t(v) - 1);
 }
 
 // ---- wrappers and trees
@@ -299,6 +376,7 @@ void disown(nt_v8_rt *rt, Wrapper *w) {
     if (w->only) o->SetInternalField(kHeld, v8::Undefined(rt->iso));
     if (w->is_node) set_near(rt, o, near_of(rt, *w, kNoSeat));
   }
+  drop_only(rt, w);
   rt->wrappers.give(w);
 }
 
@@ -401,6 +479,7 @@ void wrapper_died(const v8::WeakCallbackInfo<Wrapper> &info) {
   rt->wrappers[w->next].prev = w->prev;
   forget(rt, w);
   w->handle.Reset();
+  drop_only(rt, w);
   rt->wrappers.give(w);
 }
 Local<v8::FunctionTemplate> template_of(nt_v8_rt *rt, size_t iface);
@@ -800,17 +879,67 @@ struct Borrowed {
   explicit Borrowed(nt_v8_rt *r) : rt(r), base(r->temps.size()) {}
   ~Borrowed() { rt->temps.resize(base); }
 };
+// Ties a value to the life of `o`, an object of `cx`, which is entered. `f` is the call that wants that, if it counts for
+// Identity::only_by.
+nt_v8_val keep_for(nt_v8_rt *rt, Local<v8::Context> cx, Local<v8::Object> o, Local<Value> kept, const Frame *f) {
+  v8::Isolate *iso = rt->iso;
+  uint32_t at = new_slot(rt);
+  rt->slots[at].root = false;
+  nt_v8_val r = uint64_t(rt->slots[at].uses) << 32 | (at + 1);
+  // Where the owner refers to its newest shelf from.
+  World *w = is_wrapper(o) && !is_own(o) ? world_of(cx) : nullptr;
+  bool is_global = w && o == cx->Global(), is_ours = is_wrapper(o) && !is_own(o) && !is_global;
+  Local<v8::Private> key;
+  Local<v8::Object> shelf;
+  uint32_t first = 0;
+  if (is_global) {
+    shelf = w->held.Get(iso);
+  } else if (is_ours) {
+    Local<v8::Data> old = o->GetInternalField(kHeld);
+    Identity *who = identity(iso, o);
+    first = who ? std::exchange(who->only, 0) : 0;
+    if (!first && is_shelf(old)) {
+      shelf = old.As<v8::Object>();
+    } else if (!first && who && who->is_node) {
+      // Most nodes keep one listener at most, which needs no shelf.
+      o->SetInternalField(kHeld, kept);
+      who->only = at + 1;
+      who->only_by = f && f->method && f->method->op <= UINT16_MAX && f->self == o ? uint16_t(f->method->op) : 0;
+      rt->slots[at].keeper = static_cast<Wrapper *>(who)->at;
+      return r;
+    }
+  } else {
+    key = v8::Private::ForApi(iso, literal(iso, "nt.held"));
+    Local<Value> old;
+    if (o->GetPrivate(cx, key).ToLocal(&old) && is_shelf(old)) shelf = old.As<v8::Object>();
+  }
+  if (shelf.IsEmpty() || shelf_of(rt, shelf).used == (1u << Shelf::kRoom) - 1) {
+    Local<v8::Object> next = new_shelf(rt, cx, shelf);
+    if (next.IsEmpty()) {
+      if (first) free_slot(rt, first - 1);
+      free_slot(rt, at);
+      return make(rt, v8::Undefined(iso));
+    }
+    if (first) put_on(rt, next, first - 1, o->GetInternalField(kHeld));
+    if (is_global) w->held.Reset(iso, next);
+    else if (is_ours) o->SetInternalField(kHeld, next);
+    else (void)o->SetPrivate(cx, key, next);
+    shelf = next;
+  }
+  put_on(rt, shelf, at, kept);
+  return r;
+}
 // Keeps calls back. `self` is an object of the member's interface, which V8 has checked.
 class Later {
  public:
   static constexpr size_t kValues = 12;
   // Makes room for a call. False when this object's calls can't wait.
-  bool open(nt_v8_rt *rt, Local<v8::Object> self, size_t text) {
+  bool open(nt_v8_rt *rt, Local<v8::Object> self, size_t text, bool of_node = false) {
     uint32_t at;
     if (!field(self, kSelf, &at) || !at) return false;
     const Wrapper *who = &rt->wrappers[at];
     // An object that a constructor is still making is no such one yet.
-    if (who->is_node || who->extra != who->iface) return false;
+    if (who->is_node != of_node || (!of_node && who->extra != who->iface)) return false;
     World *w = rt->worlds[who->world].get();
     Waiting &q = rt->waiting;
     if (q.notes || q.world != w || Waiting::kRecords - q.count < 1 + kValues / 4 || Waiting::kText - q.text_len < text) {
@@ -821,7 +950,7 @@ class Later {
     q_ = &q;
     head_ = &q.records[q.count];
     head_->at = who->id;
-    head_->len = who->iface + 1;
+    head_->len = of_node ? who->extra : who->iface + 1;
     text_ = q.text_len;
     return true;
   }
@@ -934,6 +1063,18 @@ bool call_host(World *w, const Method *m, uint32_t op, Local<Value> self, v8::Re
 // `Date` shows the page's own time, which the host tells. V8 asks its platform for the time, without
 // saying for whom.
 double (*g_real_time)(v8::Platform *);
+double time_of(World *w, uint32_t op) {
+  nt_v8_rt *rt = w->rt;
+  double now = 0;
+  Frame f{nullptr, w, nullptr};
+  f.outer = rt->frame;
+  f.number = &now;
+  nt_v8_call call{rt, rt->user, w->group->page, w->id, op, {}};
+  rt->frame = &f;
+  rt->host(&call, nullptr, 0, reinterpret_cast<const uint8_t *>(""), 0);
+  rt->frame = f.outer;
+  return now;
+}
 double page_time(v8::Platform *platform) {
   v8::Isolate *iso = v8::Isolate::TryGetCurrent();
   auto *rt = iso ? static_cast<nt_v8_rt *>(iso->GetData(0)) : nullptr;
@@ -941,14 +1082,7 @@ double page_time(v8::Platform *platform) {
     v8::HandleScope hs(iso);
     World *w = world_of(iso->GetCurrentContext());
     if (w) {
-      double now = 0;
-      Frame f{nullptr, w, nullptr};
-      f.outer = rt->frame;
-      f.number = &now;
-      nt_v8_call call{rt, rt->user, w->group->page, w->id, NT_V8_CLOCK, {}};
-      rt->frame = &f;
-      rt->host(&call, nullptr, 0, reinterpret_cast<const uint8_t *>(""), 0);
-      rt->frame = f.outer;
+      double now = time_of(w, NT_V8_CLOCK);
       if (now > 0) return now;
     }
   }
@@ -2001,6 +2135,70 @@ uint32_t fast_type(Local<v8::Object> self) {
   return near(self, &n) ? kTypes[n >> kIdBits & ((1u << kTypeBits) - 1)] : 0;
 }
 const v8::CFunction type_call = v8::CFunction::Make(fast_type);  // V8 keeps a pointer to it
+// `performance.now()`, which React asks a hundred times for one mount.
+World *timed(v8::Isolate *iso, Local<v8::Object> self) {
+  const Identity *who = is_wrapper(self) ? identity(iso, self) : nullptr;
+  return who ? static_cast<nt_v8_rt *>(iso->GetData(0))->worlds[static_cast<const Wrapper *>(who)->world].get() : nullptr;
+}
+// `addEventListener`. React adds 142 to each root that it mounts, all the same way.
+bool listen_later(const v8::FunctionCallbackInfo<Value> &info) {
+  int n = info.Length();
+  if (n < 2 || !info[0]->IsString() || !info[1]->IsFunction() || (n > 2 && !info[2]->IsBoolean() && !info[2]->IsUndefined())) return false;
+  Local<v8::Object> self = info.This();
+  if (!is_wrapper(self)) return false;
+  v8::Isolate *iso = info.GetIsolate();
+  auto *rt = static_cast<nt_v8_rt *>(iso->GetData(0));
+  World *w = calling_world(rt);
+  const Identity *who = identity(iso, self);
+  if (!w || !who || !who->is_node || static_cast<const Wrapper *>(who)->world != w->id) return false;
+  Local<v8::String> name = info[0].As<v8::String>();
+  constexpr size_t kLongest = 64;
+  size_t len = size_t(name->Length());
+  if (len > kLongest || !name->IsOneByte()) return false;
+  Later call;
+  if (!call.open(rt, self, kLongest, true)) return false;
+  char *at = call.room();
+  name->WriteOneByte(iso, 0, uint32_t(len), reinterpret_cast<uint8_t *>(at));
+  // Whether these are passive depends on where the node is.
+  std::string_view text(at, len);
+  if (text == "touchstart" || text == "touchmove" || text == "wheel" || text == "mousewheel") return false;
+  if (!call.put(0, nullptr, len)) return false;
+  call.put(1, n > 2 && info[2]->IsTrue());
+  nt_v8_val kept = keep_for(rt, iso->GetCurrentContext(), self, info[1], nullptr);
+  call.put(2, double(uint32_t(kept)));
+  call.put(3, double(uint32_t(kept >> 32)));
+  call.close(NT_V8_LISTEN, 4, NT_V8_VALUE_TEXT | NT_V8_VALUE_BOOL << 2 | NT_V8_VALUE_NUMBER << 4 | NT_V8_VALUE_NUMBER << 6);
+  return true;
+}
+void listen_called(const v8::FunctionCallbackInfo<Value> &info) {
+  if (!listen_later(info)) member_called(info);
+}
+void now_called(const v8::FunctionCallbackInfo<Value> &info) {
+  if (World *w = timed(info.GetIsolate(), info.This())) info.GetReturnValue().Set(time_of(w, NT_V8_NOW));
+  else member_called(info);
+}
+double fast_now(Local<v8::Object> self, v8::FastApiCallbackOptions &options) {
+  World *w = timed(options.isolate, self);
+  return w ? time_of(w, NT_V8_NOW) : 0;
+}
+const v8::CFunction now_call = v8::CFunction::Make(fast_now);
+// Attributes of a window that are the same object for as long as it lives, but are made only when a script wants them.
+// V8 has no cache for getters on the global object, so each use comes here.
+bool is_same(std::string_view name) {
+  return name == "performance" || name == "navigator" || name == "clientInformation" || name == "location" || name == "history" ||
+         name == "screen" || name == "visualViewport" || name == "crypto";
+}
+void same_called(const v8::FunctionCallbackInfo<Value> &info) {
+  v8::Isolate *iso = info.GetIsolate();
+  auto *rt = static_cast<nt_v8_rt *>(iso->GetData(0));
+  uint32_t at = info.Data().As<v8::Uint32>()->Value();
+  World *w = calling_world(rt);
+  // Another window's may be out of reach.
+  if (!w || info.This() != iso->GetCurrentContext()->Global()) return member_called(info);
+  for (const auto &[member, object] : w->same) if (member == at) return info.GetReturnValue().Set(object);
+  member_called(info);
+  if (Local<Value> v = info.GetReturnValue().Get(); v->IsObject()) w->same.emplace_back(at, v8::Global<Value>(iso, v));
+}
 v8::FunctionCallback near_callback(char what) {
   switch (what) {
 #define NT_NEAR(c) case c: return near_called<c>
@@ -2035,6 +2233,8 @@ v8::FunctionCallback callback_of(const Method &m) {
   if (m.op == NT_V8_CONTAINS && m.kind == NT_V8_METHOD) return tree_called<NT_V8_CONTAINS>;
   if (m.op == NT_V8_GET_BY_ID && m.kind == NT_V8_METHOD) return id_called;
   if (m.op == NT_V8_GET_ROOT_NODE && m.kind == NT_V8_METHOD) return tree_called<NT_V8_GET_ROOT_NODE>;
+  if (m.op == NT_V8_NOW && m.kind == NT_V8_METHOD) return now_called;
+  if (m.op == NT_V8_LISTEN && m.kind == NT_V8_METHOD) return listen_called;
   if (m.kind == NT_V8_GETTER) switch (m.op) {
     case NT_V8_NODE_VALUE: return value_got;
     case NT_V8_TEXT_CONTENT: return size_got;
@@ -3575,8 +3775,10 @@ Local<v8::FunctionTemplate> member_template(nt_v8_rt *rt, Method &m, Local<v8::F
   if (m.waits) m.fast = fast_forms(m);
   Local<v8::Integer> self = v8::Integer::NewFromUnsigned(iso, m.at);
   if (is_window && m.kind == NT_V8_GETTER && is_constant(m.name)) return v8::FunctionTemplate::NewWithCache(iso, member_called, constant_key(iso, m.name), self, receiver);
-  return local<v8::FunctionTemplate>(v8__FunctionTemplate__New(iso, callback_of(m), raw(self), raw(receiver), int(m.required),
-                                                               v8::ConstructorBehavior::kThrow, v8::SideEffectType::kHasSideEffect, m.near == 'T' ? &type_call : m.fast.data(), m.near == 'T' ? 1 : m.fast.size()));
+  const v8::CFunction *quick = m.near == 'T' ? &type_call : m.op == NT_V8_NOW && m.kind == NT_V8_METHOD ? &now_call : nullptr;
+  v8::FunctionCallback slow = is_window && m.kind == NT_V8_GETTER && is_same(m.name) ? same_called : callback_of(m);
+  return local<v8::FunctionTemplate>(v8__FunctionTemplate__New(iso, slow, raw(self), raw(receiver), int(m.required),
+                                                               v8::ConstructorBehavior::kThrow, v8::SideEffectType::kHasSideEffect, quick ? quick : m.fast.data(), quick ? 1 : m.fast.size()));
 }
 // See nt_v8_show_touch.
 bool is_touch(const std::string &name) { return name.starts_with("ontouch"); }
@@ -3856,7 +4058,8 @@ const intptr_t *references() {
     for (char c = '!'; c <= 'z'; c++)
       if (near_callback(c)) add(near_callback(c));
     for (const FastCall &f : fast_calls()) add(f.function.GetAddress()), add(f.function.GetTypeInfo());
-    add(&type_call), add(type_call.GetAddress()), add(type_call.GetTypeInfo());
+    add(same_called), add(now_called), add(listen_called);
+    for (const v8::CFunction *f : {&type_call, &now_call}) add(f), add(f->GetAddress()), add(f->GetTypeInfo());
     r.push_back(0);
     return r;
   }();
@@ -4330,6 +4533,7 @@ void nt_wake(nt_v8_rt *rt) {
   } else {
     rt->iso = v8::Isolate::New(params);
   }
+  if (rt->saves_memory) rt->iso->SetMemorySaverMode(true);
   v8::Isolate::Scope is(rt->iso);
   v8::HandleScope hs(rt->iso);
   rt->iso->SetData(0, rt);
@@ -4418,6 +4622,10 @@ int32_t nt_v8_run_task(nt_v8_rt *rt) {
 }
 int64_t nt_v8_take_broken(nt_v8_rt *rt) { return std::exchange(rt->broken, -1); }
 void nt_v8_terminate(nt_v8_rt *rt) { if (rt->iso) rt->iso->TerminateExecution(); }
+void nt_v8_save_memory(nt_v8_rt *rt, int32_t on) {
+  rt->saves_memory = on != 0;
+  if (rt->iso) rt->iso->SetMemorySaverMode(rt->saves_memory);
+}
 void nt_v8_collect(nt_v8_rt *rt) {
   if (!rt->iso) return;
   v8::Isolate::Scope is(rt->iso);
@@ -4834,7 +5042,6 @@ static void fill_world(nt_v8_rt *rt, World *w, World *heir) {
   v8::Context::Scope cs(cx);
   // A snapshot can't hold these.
   if (!rt->recorder) add_wasm_streams(iso, cx);
-  w->held.Reset(iso, v8::Map::New(iso));
   if (rt->snapshot && !w->worker) {
     auto *kept = reinterpret_cast<const Kept *>(rt->snapshot + 1);
     for (size_t i = 0; i < rt->interfaces.size(); i++) w->ready.push_back(kept[i].ready);
@@ -4921,7 +5128,7 @@ static void drop_values(nt_v8_rt *rt, World *w) {
   for (uint32_t i = 0; i < rt->slots.size(); i++) {
     if (!rt->slots[i].live) continue;
     v8::HandleScope hs(rt->iso);
-    Local<v8::Data> d = rt->slots[i].value.Get(rt->iso);
+    Local<v8::Data> d = held_in(rt, rt->slots[i]);
     Local<v8::Context> cx;
     bool dead = d.IsEmpty();
     if (!dead && d->IsModule()) {
@@ -4930,7 +5137,9 @@ static void drop_values(nt_v8_rt *rt, World *w) {
     } else if (!dead && d->IsValue() && d.As<Value>()->IsObject()) {
       dead = d.As<v8::Object>()->GetCreationContext(rt->iso).ToLocal(&cx) && cx == own;
     }
-    if (dead) free_slot(rt, i);
+    if (!dead) continue;
+    if (rt->slots[i].keeper) take_off(rt, rt->slots[i]);
+    free_slot(rt, i);
   }
 }
 static void close_world(nt_v8_rt *rt, uint32_t id) {
@@ -5089,6 +5298,8 @@ void nt_v8_snapshot(nt_v8_rt *rt, uint32_t id, nt_v8_text *o) {
     if (rt->slots[i].live) free_slot(rt, i);
   rt->keys = {};
   rt->own_scripts.clear();
+  rt->shelf.Reset();
+  for (Shelf &b : rt->shelves) b.it.Reset();
   rt->error_object.Reset();
   rt->trusted.Reset();
   rt->thrown_at.Reset();
@@ -5855,60 +6066,11 @@ nt_v8_val nt_v8_keep(nt_v8_rt *rt, nt_v8_val v) {
 }
 nt_v8_val nt_v8_keep_on(nt_v8_rt *rt, nt_v8_val owner, nt_v8_val v) {
   Enter e(rt);
-  v8::Isolate *iso = rt->iso;
-  Local<Value> held_by = value(rt, owner), kept = value(rt, v);
+  Local<Value> held_by = value(rt, owner);
   Local<v8::Context> cx;
-  if (!held_by->IsObject() || !held_by.As<v8::Object>()->GetCreationContext(iso).ToLocal(&cx)) return nt_v8_keep(rt, v);
+  if (!held_by->IsObject() || !held_by.As<v8::Object>()->GetCreationContext(rt->iso).ToLocal(&cx)) return nt_v8_keep(rt, v);
   v8::Context::Scope cs(cx);
-  Local<v8::Object> o = held_by.As<v8::Object>();
-  nt_v8_val r = make(rt, kept);
-  uint32_t at = uint32_t(r) - 1;
-  auto give = [&](uint32_t slot, Local<v8::Object> owner) {
-    Slot &s = rt->slots[slot];
-    s.owner.Reset(iso, owner);
-    s.owner.SetWeak(&s, owner_died, v8::WeakCallbackType::kParameter);
-  };
-  rt->roots--;
-  rt->slots[at].root = false;
-  rt->slots[at].value.SetWeak();
-  Local<v8::Map> held;
-  if (is_wrapper(o) && !is_own(o)) {
-    World *w = world_of(cx);
-    if (w && o == cx->Global()) {
-      held = w->held.Get(iso);
-    } else {
-      Local<v8::Data> old = o->GetInternalField(kHeld);
-      Identity *who = identity(iso, o);
-      uint32_t first = who ? std::exchange(who->only, 0) : 0;
-      // The slot went with the world of its value, if that closed first, and may have another value now.
-      if (first && (!rt->slots[first - 1].live || rt->slots[first - 1].owner != o)) first = 0;
-      if (!first && old->IsValue() && old.As<Value>()->IsMap()) {
-        held = old.As<v8::Map>();
-      } else if (!first && who && who->is_node) {
-        // Most nodes keep one listener at most, which needs no map.
-        o->SetInternalField(kHeld, kept);
-        who->only = at + 1;
-        const Frame *f = rt->frame;
-        who->only_by = f && f->method && f->method->op <= UINT16_MAX && f->self == o ? uint16_t(f->method->op) : 0;
-        give(at, o);
-        return r;
-      } else {
-        o->SetInternalField(kHeld, held = v8::Map::New(iso));
-        if (first) {
-          (void)held->Set(cx, v8::Integer::NewFromUnsigned(iso, first - 1), old.As<Value>());
-          give(first - 1, held);
-        }
-      }
-    }
-  } else {
-    Local<v8::Private> key = v8::Private::ForApi(iso, literal(iso, "nt.held"));
-    Local<Value> old;
-    if (o->GetPrivate(cx, key).ToLocal(&old) && old->IsMap()) held = old.As<v8::Map>();
-    else (void)o->SetPrivate(cx, key, held = v8::Map::New(iso));
-  }
-  (void)held->Set(cx, v8::Integer::NewFromUnsigned(iso, at), kept);
-  give(at, held);
-  return r;
+  return keep_for(rt, cx, held_by.As<v8::Object>(), value(rt, v), rt->frame);
 }
 int32_t nt_v8_is_alive(nt_v8_rt *rt, nt_v8_val v) {
   if (!rt->iso) return 0;
