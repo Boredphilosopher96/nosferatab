@@ -6,6 +6,8 @@
 - **Containers with a processor limit:** the browser starts only as many threads as the limit allows. Six Grafana pages opened
   together on one processor take 9.7 s instead of 15.0.
 - **Strict replay:** recording no longer fails a test that closes its own page.
+- A grid with `content-visibility: auto` can be scrolled before its first frame, as in Chromium. A test that scrolls a data grid it has
+  just rendered no longer fails now and then.
 
 ## 0.1.2
 

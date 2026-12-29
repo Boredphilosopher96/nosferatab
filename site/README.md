@@ -9,15 +9,24 @@
   and paints only what is on screen, 24 times a second, or once if the visitor wants less motion.
 - **The first four are one shot**: the page scrolls through `.film`, and `FLOOD` to `POUR` in `web/pictures.js` say at which screen
   what happens. Low windows and visitors who want less motion get them one under the other. `web/plain.css` is for no scripts.
-- **Papers and coffins are to scale**: the papers' lengths are `TOKENS`, and a coffin's area is its memory.
-- **A feature** is an item of `.gallery` in `web/index.html`; `data-art` names its picture. A new picture needs a name in `ART`, a
+- **They are a castle in 3D** where the browser has WebGL 2 on a real graphics chip. `web/depth.js` paints solid things by one
+  lamp, with its shadows and beams, dithers them to our four colors, and gets coarser on slow machines. `web/castle.js` has the four
+  rooms and the game with the head. Everywhere else Blood's flat pictures of the same scenes show, so change both.
+- **The stone letters** come from `web/glyphs.js`, which `site/glyphs.py` cuts from Anton. The headline may use any letter in there.
+- **Papers and coffins are to scale**: the papers by their tokens, and a coffin's volume, or its area when flat, by its memory.
+- **Every scene is a toy**: `touch` in `web/pictures.js` tells a scene what the pointer has taken. Coffins can be thrown, papers torn and pulled,
+  runners set down elsewhere; the figures never change. A finger takes what it touches and scrolls everywhere else.
+- **The six features are rooms** where there is 3D: `web/rooms.js`. The head follows the pointer, a click makes it strike, a drag throws it,
+  and each room's `script` plays it for whoever only watches. What the browser says in `lines` is worded as its real answers are.
+- **A feature** is an item of `.gallery` in `web/index.html`; `data-art` names its room and its flat picture. A new picture needs a name in `ART`, a
   function in `gallery` and its ground in both `night.blood` and `site.css`.
+- **The page ends in the hall it began in**, with other words (`finale` in `web/pictures.js`). Copying the commands puts the lights out. Without 3D a coffin holds them.
 - **The slider and the copy button are Blood too**, in `src/main.blood`. The components in `src/ui` come from [blood-ui](https://github.com/withden/blood-ui) with our colors,
   and `web/host` is Blood's own browser host from there. Both are MIT; `web/host/LICENSE-blood-ui.txt` has the texts.
-- **The film** is `web/film.mp4`, its still `web/film.png`, and `web/pictures/share.png` is that still cut for shared links. All
+- **The film** is `web/film.mp4`, its still `web/film.png`, and `web/pictures/share.png` is the page's first screen at 1920 by 1008, for shared links. All
   three keep their names, because the release page links them. The page loads the film when somebody plays it. For a new one:
   `ffmpeg -i NEW -c:v libx264 -preset slower -tune animation -crf 27 -pix_fmt yuv420p -c:a aac -b:a 128k -movflags +faststart site/web/film.mp4`
 - **The compared pages are real**: `node site/pictures.mjs --browser out/nosferatab` makes both and prints how many pixels differ.
-- **The figures** stand in `web/index.html` and come from [docs/performance.md](../docs/performance.md#figures-in-the-readme) and
-  [docs/agent-surface.md](../docs/agent-surface.md#what-it-costs-an-agent). Change them together. The CI suite runs at its real pace,
-  `LONG` and `OURS` in `web/pictures.js`, and the share of our coffin is `SHARE`.
+- **The figures** stand in `web/index.html` and nowhere else: bars, papers, coffins and the pace of the race are read from there,
+  and `data-tokens` splits the two sums of the context scene by task. They come from
+  [docs/performance.md](../docs/performance.md#figures-in-the-readme) and [docs/agent-surface.md](../docs/agent-surface.md#what-it-costs-an-agent).
