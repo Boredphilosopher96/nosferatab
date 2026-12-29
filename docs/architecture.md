@@ -65,8 +65,8 @@ flowchart LR
 
 A V8 isolate costs 1.7 to 2.0 MB and a context in one about 0.3 MB, so pages can't each have a process or even an
 isolate. A **lane** is one thread with one isolate and up to 64 contexts. Contexts never move between lanes, since V8
-objects can't cross isolates. A new context goes to an idle lane with room, else a new lane (up to one per performance
-core), else the least loaded one. Empty lanes end after a second, except the first.
+objects can't cross isolates. A new context goes to an idle lane with room that took none in the last 10 ms, else a
+new lane (up to one per performance core), else the least loaded one. Empty lanes end after a second, except the first.
 
 | Isolation | What a context has to itself | 10 contexts | 50 contexts | A page stuck in a loop stalls |
 |---|---|---|---|---|

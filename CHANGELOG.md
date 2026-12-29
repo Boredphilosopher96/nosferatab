@@ -4,6 +4,9 @@
 
 - A grid with `content-visibility: auto` can be scrolled before its first frame, as in Chromium. A test that scrolls a data grid it has
   just rendered no longer fails now and then.
+- Pages opened at the same moment each get a thread of their own, so test files that run side by side don't wait for each other:
+  react-data-grid's 250 browser tests take 17 s on four cores instead of 23.
+- After a pause a frame comes before the timers set later than it, as in Chromium.
 
 ## 0.1.2
 
