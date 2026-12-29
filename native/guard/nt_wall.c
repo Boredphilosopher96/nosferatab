@@ -413,7 +413,7 @@ static int may_read_system(const char *path) {
   }
   static const char *const files[] = {
     "/proc/meminfo", "/proc/cpuinfo", "/proc/stat", "/proc/filesystems", "/proc/sys/vm/overcommit_memory", "/proc/sys/vm/max_map_count",
-    "/proc/sys/kernel/random/boot_id", "/dev/null", "/dev/zero", "/dev/random", "/dev/urandom", "/etc/hosts", "/etc/host.conf", "/etc/resolv.conf",
+    "/proc/sys/kernel/random/boot_id", "/proc/pressure/cpu", "/proc/pressure/memory", "/dev/null", "/dev/zero", "/dev/random", "/dev/urandom", "/etc/hosts", "/etc/host.conf", "/etc/resolv.conf",
     "/etc/nsswitch.conf", "/etc/gai.conf", "/etc/services", "/etc/protocols", "/etc/passwd", "/etc/group", "/etc/localtime", "/etc/timezone", "/etc/ld.so.cache",
     "/etc/ld.so.conf", "/etc/os-release", "/etc/mime.types", "/etc/machine-id",
   };
