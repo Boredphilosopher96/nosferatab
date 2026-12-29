@@ -40,20 +40,32 @@ std::unordered_multimap<uint64_t, std::weak_ptr<const Shared>> &texts() {
   return *all;
 }
 uint64_t load64(const char *p) { uint64_t v; memcpy(&v, p, 8); return v; }
-// Pages choose the texts, so the numbers here must not be known to them.
-uint64_t digest(std::string_view s, bool *is_ascii) {
-  static const uint64_t seed = std::random_device{}() * 0x9e3779b97f4a7c15u ^ std::random_device{}();
-  unsigned __int128 m;
-  uint64_t a = seed, b = ~seed, seen = 0;
-  size_t i = 0;
-  for (; i + 16 <= s.size(); i += 16) {
-    uint64_t x = load64(s.data() + i), y = load64(s.data() + i + 8);
-    seen |= x | y;
-    m = static_cast<unsigned __int128>(x ^ a) * ((y ^ b) | 1);
+// One step waits for the multiplication of the last, so four rows of steps run beside each other.
+struct Lane {
+  uint64_t a, b;
+  void take(uint64_t x, uint64_t y) {
+    auto m = static_cast<unsigned __int128>(x ^ a) * ((y ^ b) | 1);
     a = uint64_t(m) + 0xa0761d6478bd642fu;
     b ^= uint64_t(m >> 64);
   }
-  for (; i < s.size(); i++) { seen |= uint64_t(uint8_t(s[i])); a = (a ^ uint8_t(s[i])) * 0xe7037ed1a0b428dbu; }
+};
+// Pages choose the texts, so the numbers here must not be known to them.
+uint64_t digest(std::string_view s, bool *is_ascii) {
+  static const uint64_t seed = std::random_device{}() * 0x9e3779b97f4a7c15u ^ std::random_device{}();
+  Lane lanes[4];
+  for (uint64_t k = 0; k < 4; k++) lanes[k] = {seed + k * 0x9e3779b97f4a7c15u, ~seed ^ k * 0xe7037ed1a0b428dbu};
+  uint64_t seen = 0;
+  const char *p = s.data(), *end = p + s.size();
+  auto step = [&](Lane &l, const char *at) {
+    uint64_t x = load64(at), y = load64(at + 8);
+    seen |= x | y;
+    l.take(x, y);
+  };
+  for (; end - p >= 64; p += 64) for (int k = 0; k < 4; k++) step(lanes[k], p + 16 * k);
+  for (int k = 1; k < 4; k++) lanes[0].take(lanes[k].a, lanes[k].b);
+  for (; end - p >= 16; p += 16) step(lanes[0], p);
+  auto [a, b] = lanes[0];
+  for (; p < end; p++) { seen |= uint64_t(uint8_t(*p)); a = (a ^ uint8_t(*p)) * 0xe7037ed1a0b428dbu; }
   *is_ascii = !(seen & 0x8080808080808080u);
   return a ^ b ^ s.size();
 }
