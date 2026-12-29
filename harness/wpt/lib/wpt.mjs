@@ -20,7 +20,8 @@ export function fetchTests() {
   const work = fs.mkdtempSync(path.join(CACHE, 'wpt-download-'));
   try {
     const file = path.join(work, 'wpt.tgz'), out = path.join(work, 'wpt');
-    execFileSync('curl', ['-fsSL', '--retry', '3', '-o', file, `https://codeload.github.com/${PIN.repository}/tar.gz/${PIN.commit}`],
+    // GitHub sometimes refuses it for a minute or two (429), and a failure here costs CI the whole job.
+    execFileSync('curl', ['-fsSL', '--retry', '8', '--retry-delay', '30', '-o', file, `https://codeload.github.com/${PIN.repository}/tar.gz/${PIN.commit}`],
       { stdio: ['ignore', 'ignore', 'inherit'] });
     fs.mkdirSync(out);
     execFileSync('tar', ['xzf', file, '-C', out, '--strip-components=1']);
