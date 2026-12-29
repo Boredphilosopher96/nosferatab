@@ -239,6 +239,8 @@ struct World {
   Group *group;
   uint32_t id;
   uint32_t seat = 31;  // from its globals on, see nt_v8_rt::seats
+  int32_t told_as = 0;  // its number for V8's inspector, which clients may know before it has globals
+  int64_t told_names[2] = {};  // and its other number, see nt_inspector_tell
   bool main;  // the first of its group
   bool worker = false;
   bool bequeaths = false;  // see nt_v8_bequeath
@@ -704,6 +706,10 @@ bool nt_is_dom_exception(Local<Value>);
 Local<Value> nt_value(nt_v8_rt *, nt_v8_val);
 nt_v8_val nt_make(nt_v8_rt *, Local<Value>);
 void nt_inspector_world(nt_v8_rt *, World *, bool open);
+// Tells clients of a world that gets its globals when a script needs them. False if it has to have them now.
+bool nt_inspector_tell(nt_v8_rt *, World *);
+// The end of such a world.
+void nt_inspector_untell(nt_v8_rt *, World *);
 void nt_inspector_forget(nt_v8_rt *, uint32_t group);  // if it has no worlds and no sessions
 // Whether a session looks at the page.
 bool nt_inspected(const nt_v8_rt *, uint32_t group);

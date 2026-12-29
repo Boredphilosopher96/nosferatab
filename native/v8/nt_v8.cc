@@ -4975,10 +4975,10 @@ uint32_t nt_v8_world_open(nt_v8_rt *rt, const nt_v8_page *page, const uint8_t *n
   w->name.assign(reinterpret_cast<const char *>(name), len);
   w->worker = w->name == NT_V8_WORKER;
   if (w->worker) w->name.clear();
-  // Most worlds are noted only, since no script ever runs in them. A driver that listens hears of each.
+  // Most worlds are noted only, since no script ever runs in them. A driver that listens hears of each, also of these.
   // Scripts can only hold a window that has globals.
   World *old = heir == UINT32_MAX || !rt->worlds[heir] || rt->worlds[heir]->context.IsEmpty() ? nullptr : rt->worlds[heir].get();
-  if (old || nt_inspected(rt, page->group)) fill_world(rt, w, old);
+  if (old || (nt_inspected(rt, page->group) && !nt_inspector_tell(rt, w))) fill_world(rt, w, old);
   return id;
 }
 static bool is_word(v8::Isolate *iso, Local<v8::String> s) {
@@ -5013,6 +5013,14 @@ static void fill_world(nt_v8_rt *rt, World *w, World *heir) {
   // V8 numbers contexts in this order, and drivers expect the page's own first.
   for (World *o : w->group->worlds)
     if (o->main && o != w) nt_world(rt, o->id);
+  // Clients know the numbers of these already, and later V8 would give them others.
+  if (rt->inspector) {
+    std::vector<World *> before;
+    for (auto &o : rt->worlds)
+      if (o && o.get() != w && o->told_as && o->context.IsEmpty() && (!w->told_as || o->told_as < w->told_as)) before.push_back(o.get());
+    std::sort(before.begin(), before.end(), [](World *a, World *b) { return a->told_as < b->told_as; });
+    for (World *o : before) nt_world(rt, o->id);
+  }
   v8::Isolate *iso = rt->iso;
   uint32_t id = w->id;
   w->seat = uint32_t(std::countr_zero(~(rt->seats & ~(1u << kNoSeat))));
@@ -5159,6 +5167,7 @@ static void close_world(nt_v8_rt *rt, uint32_t id) {
   World *w = rt->worlds[id].get();
   leave_friends(rt, w);
   if (w->context.IsEmpty()) {
+    if (w->told_as) nt_inspector_untell(rt, w);
     std::erase(w->group->worlds, w);
     if (!--w->group->open) rt->groups.erase(w->group->id);
     rt->worlds[id].reset();
