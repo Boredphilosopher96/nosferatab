@@ -37,11 +37,11 @@ class Text final : public Compiler::FlexibleExternalSourceStream {
   // Whether the function whose parameters begin at `at` is a module of a bundle, as in `{123(e,t,n){`,
   // `{123:function(e,t,n){`, `{123:(e,t,n)=>{` and `{"lib/a.js"(exports,module){`. Nearly all of them run as soon as
   // their file does. V8 can't know, and would compile them one by one on the page's thread.
-  bool is_module(int at) const { return wide_.empty() ? is_key(from_, at) : is_key(std::basic_string_view<uint16_t>(wide_.data(), wide_.size()), at); }
+  bool is_module(int at) const { return wide_.empty() ? is_key(from_, at) : is_key(wide_, at); }
 
  private:
   template <class S>
-  static bool is_key(S s, int64_t at) {
+  static bool is_key(const S &s, int64_t at) {
     if (at < 2 || size_t(at) >= s.size() || s[at] != '(') return false;
     int64_t i = at - 1;
     static constexpr std::string_view kFunction = ":function";
