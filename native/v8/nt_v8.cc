@@ -4433,6 +4433,29 @@ static void judge_worlds(nt_v8_rt *rt, size_t size, size_t enough, size_t clean)
 // every 2 to 4 MB, twice a second for a page of small tests, and saves next to nothing. So only large heaps are frugal.
 static constexpr uint64_t kLargeHeap = 16 << 20;
 static void save_if_large(nt_v8_rt *rt, uint64_t used) { rt->iso->SetMemorySaverMode(rt->saves_memory && used > kLargeHeap); }
+#ifdef __GLIBC__
+// glibc keeps what is freed between blocks in use. V8's parsers and compilers and a closed page leave 50 to 100 MB of that
+// in a large app, which go back here a moment after a collection, once V8's threads have swept. No page waits for it.
+static std::atomic<bool> g_trims;
+static constexpr size_t kLoose = 8 << 20;
+static void *trim_later(void *) {
+  sched_param none{};
+  sched_setscheduler(0, SCHED_BATCH, &none);
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  g_trims = false;
+  if (mallinfo2().fordblks > kLoose) malloc_trim(0);
+  return nullptr;
+}
+static void trim_soon() {
+  if (g_trims.exchange(true)) return;
+  pthread_attr_t how;
+  pthread_attr_init(&how);
+  pthread_attr_setdetachstate(&how, PTHREAD_CREATE_DETACHED);
+  pthread_t t;
+  if (pthread_create(&t, &how, trim_later, nullptr)) g_trims = false;
+  pthread_attr_destroy(&how);
+}
+#endif
 static void marking_begins(v8::Isolate *, v8::GCType, v8::GCCallbackFlags, void *data) { static_cast<nt_v8_rt *>(data)->is_marking = true; }
 static void collection_ends(v8::Isolate *iso, v8::GCType type, v8::GCCallbackFlags, void *data) {
   auto *rt = static_cast<nt_v8_rt *>(data);
@@ -4442,6 +4465,9 @@ static void collection_ends(v8::Isolate *iso, v8::GCType type, v8::GCCallbackFla
   if (type == v8::kGCTypeMarkSweepCompact) {
     rt->is_marking = false;
     rt->left = heap_size(rt);
+#ifdef __GLIBC__
+    trim_soon();
+#endif
     if (size_t enough = std::exchange(rt->clears, 0)) judge_worlds(rt, rt->left, enough, rt->unlittered);
   }
   if (rt->collecting.before >= rt->collecting.after + kMuch) rt->dropped_much = true;
