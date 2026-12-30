@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- An element whose animation a script finished no longer stays in memory after it leaves the page.
 - **Vitest's browser mode**: runs of over 30 s go on skipping the waits of timers until their end. Base UI's 16,354 tests take 84 s on
   Linux, 93 before.
 
