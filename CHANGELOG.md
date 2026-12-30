@@ -2,13 +2,13 @@
 
 ## Unreleased
 
-- **Vitest's browser mode**: runs of over 30 s go on skipping the waits of timers until their end. Base UI's 16,354 tests take 84 s on
-  Linux, 93 before.
+- **Vitest's browser mode**: runs of over 30 s go on skipping the waits of timers until their end. Base UI's 16,354 tests take 10%
+  less time on Linux.
 
 ## 0.1.5
 
-- **Vitest's browser mode**: Base UI's 16,354 tests take 101 s and 684 MB on Linux, 146 s and 984 MB with 0.1.4, and
-  154 s and 1,925 MB in Chromium. A test that waits for a timer goes on at once while the page expects no answer from
+- **Vitest's browser mode**: Base UI's 16,354 tests take 119 s and 650 MB on Linux, 164 s and 1,933 MB in Chromium. On another
+  machine they take 102 s, 149 with 0.1.4. A test that waits for a timer goes on at once while the page expects no answer from
   Vitest. Its clock still says that the time passed.
 - **Playwright on Linux**: a suite of 27 tests takes 5% less time and 10% less processor time in the browser, and with 8
   workers 8% less memory. On one core it takes 3% less time and 9% less processor time.
