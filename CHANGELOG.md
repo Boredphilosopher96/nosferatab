@@ -2,8 +2,8 @@
 
 ## 0.1.5
 
-- **Vitest's browser mode**: Base UI's 16,354 tests take 101 s on Linux, 146 with 0.1.4 and 154 in Chromium. A test
-  that waits for a timer goes on at once while the page expects no answer from Vitest. Its clock still says that the time passed.
+- **Vitest's browser mode**: Base UI's 16,354 tests take 101 s and 684 MB on Linux, 146 s and 984 MB with 0.1.4, and
+  154 s and 1,925 MB in Chromium. A test that waits for a timer goes on at once while the page expects no answer from Vitest. Its clock still says that the time passed.
 - **Linux**: V8's threads no longer wait for each other to get memory, and don't push pages off their processors. With all
   of this version, a Playwright suite takes 7% less processor time in the browser, and 14% less on one core.
 - Playwright's `hover` and `click` inside of an `iframe` take 25 ms less, as they did outside of one: the check that an element stands
