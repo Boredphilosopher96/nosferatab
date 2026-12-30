@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.5
 
 - **Vitest's browser mode**: Base UI's 16,354 tests take 101 s on Linux, 146 with 0.1.4 and 154 in Chromium. A test
   that waits for a timer goes on at once while the page expects no answer from Vitest. Its clock still says that the time passed.
@@ -20,7 +20,7 @@
   and elements that use `inherit` share their styles again.
 - **Shorter Playwright runs:** `nosferatab quick -- npx playwright test` starts Playwright's workers ahead of need. On Linux with
   4 workers two tests take 1.9 s instead of 2.5, and a suite of 27 takes 12% less. Long suites gain about half a second.
-- The CI suite takes 4 to 5% less time on Linux, on one core too. `click` on a covered or disabled element, `fill`, `selectOption` and
+- The CI suite takes 2% less time on Linux with four cores, and 10% less on one. `click` on a covered or disabled element, `fill`, `selectOption` and
   `waitFor` go on 2 to 8 ms after the page is ready instead of up to 112.
 - A page of 1,000 modules from the cache loads in 58 ms instead of 222, and the program starts and ends in 9 ms instead of 16.
 - Playwright's `networkidle` no longer comes before a large app's first request, with two cores or more: a script counts as
