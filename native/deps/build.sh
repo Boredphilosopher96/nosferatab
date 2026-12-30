@@ -146,6 +146,18 @@ build_v8() {
   # Its Abseil sleeps for 3 ms at the start of the first isolate, to measure the processor's clock. nt_v8.cc has another
   # function of this name.
   if [ $machine = linux-x86_64 ]; then objcopy --weaken-symbol=_ZN4absl13base_internal19NominalCPUFrequencyEv "$tmp/libv8.a"; fi
+  # Its malloc and new are to be the program's: nt_v8_heap.cc. A weak definition gives way to the one there, and calls of
+  # mallopt from our side must not end in V8's, which does nothing.
+  local heap=()
+  if [ $os != macos ]; then
+    compile "$tmp" "$native/v8/nt_v8_heap.cc"
+    heap=("$tmp/nt_v8_heap.o")
+    nm "${heap[0]}" | sed -n 's/.* T nt_own_\(.*\)/\1 nt_own_\1/p' > "$tmp/own"
+    printf 'mallopt nt_unused_mallopt\nmallinfo nt_unused_mallinfo\n' >> "$tmp/own"
+    objcopy --redefine-syms="$tmp/own" "$tmp/libv8.a"
+    cut -d' ' -f2 "$tmp/own" > "$tmp/own-names"
+    objcopy --weaken-symbols="$tmp/own-names" "$tmp/libv8.a"
+  fi
   # The archive is built with compressed pointers, and the headers must know: heaps are a third smaller.
   # The rest is as in the library's own arguments, which are next to it with .gn at the end of the name.
   local defs=(-DV8_COMPRESS_POINTERS -DV8_COMPRESS_POINTERS_IN_SHARED_CAGE -DV8_31BIT_SMIS_ON_64BIT_ARCH -DV8_ENABLE_SANDBOX
@@ -162,7 +174,7 @@ build_v8() {
   CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$here=native/deps$sep--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=cargo$sep--remap-path-prefix=$rust=rust" \
     CARGO_TARGET_DIR=$cache/cargo cargo build --quiet --release --locked --target $rust_target --manifest-path "$here/temporal/Cargo.toml"
   seal "$native/v8/lib/libnt_v8.a" "$native/v8/nt_v8.h" nt_v8_ \
-    "$tmp/nt_v8.o" "$tmp/nt_v8_ahead.o" "$tmp/nt_v8_cbor.o" "$tmp/nt_v8_code.o" "$tmp/nt_v8_inspector.o" "$tmp/nt_v8_sources.o" "$tmp/nt_v8_watch.o" "$tmp/libv8.a" "$cache/cargo/$rust_target/release/libnt_temporal.a"
+    "$tmp/nt_v8.o" "$tmp/nt_v8_ahead.o" "$tmp/nt_v8_cbor.o" "$tmp/nt_v8_code.o" "$tmp/nt_v8_inspector.o" "$tmp/nt_v8_sources.o" "$tmp/nt_v8_watch.o" ${heap[@]+"${heap[@]}"} "$tmp/libv8.a" "$cache/cargo/$rust_target/release/libnt_temporal.a"
   if [ $os = macos ]; then
     clang -arch arm64 -O2 -Wall -Werror -c "$native/v8/nt_v8_rust.c" -o "$tmp/nt_v8_rust.o"
     ar rcs "$native/v8/lib/libnt_v8.a" "$tmp/nt_v8_rust.o"

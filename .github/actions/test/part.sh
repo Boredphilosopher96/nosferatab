@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# part.sh page|script|rest|all: the folders whose tests one of CI's parallel macOS jobs runs, or all for Linux. Everything
-# that the first two don't name is in the rest, so a new package is never left out. Each line is a `blood test` of its
+# part.sh page|script|native|tests|rest|all: the folders whose tests one of CI's parallel macOS jobs runs, or all for Linux. Everything
+# that the others don't name is in the rest, so a new package is never left out. Each line is a `blood test` of its
 # own, because one keeps what it knows of each package until it ends: GitHub's Macs have 7 GB, its Linux machines 16,
 # and the three packages that are alone on Linux take 14 to 18 GB each. Folders without tests must stay out: for those
 # Blood runs the tests of all packages that use them.
@@ -10,6 +10,8 @@ script="engine/style engine/css engine/script agent"
 case "$1" in
   page) alone="engine/page" all=$page ;;
   script) alone="engine/script agent" all=$script ;;
+  native) alone="native/v8_tests program" all=$alone ;;
+  tests) alone=tests all=tests ;;
   rest | all)
     [ "$1" = rest ] || page='' script=''
     # A package is a folder of engine/ or native/, or another folder at the top.
@@ -19,6 +21,7 @@ case "$1" in
     ;;
   *) echo "part.sh: no part named $1" >&2; exit 2 ;;
 esac
-printf '%s\n' $alone
-tr ' ' '\n' <<< "$all" | grep . | grep -vxF -f <(tr ' ' '\n' <<< "$alone") | tr '\n' ' '
-echo
+[ "$1" = rest ] || printf '%s\n' $alone
+together=$(tr ' ' '\n' <<< "$all" | { grep . | grep -vxF -f <(tr ' ' '\n' <<< "$alone") || true; } | tr '\n' ' ')
+# An empty line would be a run of everything.
+[ -z "$together" ] || echo "$together"

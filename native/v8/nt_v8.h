@@ -425,6 +425,10 @@ NT_API int32_t nt_v8_packet_bytes(const nt_v8_packet *, nt_v8_text *);
 NT_API nt_v8_packet *nt_v8_packet_copy(const nt_v8_packet *);
 /* A packet from such bytes, which are copied. They may come from a file: V8 checks them. */
 NT_API nt_v8_packet *nt_v8_packet_of(const uint8_t *bytes, size_t len);
+/* The same bytes as a string with a character for each, for a script of the host to keep, and a packet from such
+ * a string. 0 when it holds what has no bytes. */
+NT_API nt_v8_val nt_v8_packet_text(nt_v8_rt *, const nt_v8_packet *);
+NT_API nt_v8_packet *nt_v8_packet_of_text(nt_v8_rt *, nt_v8_val);
 /* A function of JavaScript, `(name, C, save, make)`, that lets structured clones keep objects of the class
  * `C`. `save(object)` answers with what to clone in its place and throws for an object that only looks like
  * one, and `make` turns that into an object again. */

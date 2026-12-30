@@ -1,17 +1,27 @@
 # Changelog
 
-## Unreleased
+## 0.1.5
 
+- **Vitest's browser mode**: Base UI's 16,354 tests take 101 s and 684 MB on Linux, 146 s and 984 MB with 0.1.4, and
+  154 s and 1,925 MB in Chromium. A test that waits for a timer goes on at once while the page expects no answer from
+  Vitest. Its clock still says that the time passed.
+- **Playwright on Linux**: a suite of 27 tests takes 5% less time and 10% less processor time in the browser, and with 8
+  workers 8% less memory. On one core it takes 3% less time and 9% less processor time.
+- Playwright's `hover` and `click` inside of an `iframe` take 25 ms less, as they did outside of one: the check that an element stands
+  still gets its frames without a wait. Four of Base UI's files take 9.1 s instead of 12.7.
+- Tab leaves an `iframe` also after a click into another one that is gone since. It came back to the same field in some runs.
+- An animation that ends 0.1 ms off through rounding stays ended. One in 137 started again.
 - **Vite and Vitest**: the HTTP cache keeps files up to 6.25 MB, as Chromium does in memory. Vite's development build of React DOM is
   5 MB and was sent again for every test file. 114 files of Base UI's tests take 12.9 s on Linux, 19.1 s with 0.1.4 and 16.2 s
   in Chromium.
 - Short modules stay compiled for the next `iframe` too, not only those over 16 kB.
 - Reading sizes, styles and texts in an `iframe` takes a third to two thirds less time.
 - Styles, layout, painting and traces do less work that nobody reads: 14 of Grafana's Playwright tests and the tests of
-  react-data-grid take 4% less processor time on Linux.
+  react-data-grid take 4% less processor time on Linux. A new color costs no layout,
+  and elements that use `inherit` share their styles again.
 - **Shorter Playwright runs:** `nosferatab quick -- npx playwright test` starts Playwright's workers ahead of need. On Linux with
   4 workers two tests take 1.9 s instead of 2.5, and a suite of 27 takes 12% less. Long suites gain about half a second.
-- The CI suite takes 4 to 5% less time on Linux, on one core too. `click` on a covered or disabled element, `fill`, `selectOption` and
+- `click` on a covered or disabled element, `fill`, `selectOption` and
   `waitFor` go on 2 to 8 ms after the page is ready instead of up to 112.
 - A page of 1,000 modules from the cache loads in 58 ms instead of 222, and the program starts and ends in 9 ms instead of 16.
 - Playwright's `networkidle` no longer comes before a large app's first request, with two cores or more: a script counts as
