@@ -1,10 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.1.6
 
+- **Fixed:** an element whose animation was over could stay in memory after it left the page. Base UI's test "releases a completed
+  animation target while another animation is paused" failed in 8 of 300 runs with 0.1.5, and in none with 0.1.4.
 - **Vitest's browser mode**: runs of over 30 s go on skipping the waits of timers until their end. Base UI's 16,354 tests take 10%
   less time on Linux.
-- An element whose animation a script finished no longer stays in memory after it leaves the page.
+- After 5,000 animated elements came and went, 3,000 changes to the page take 180 ms instead of 320.
 
 ## 0.1.5
 
