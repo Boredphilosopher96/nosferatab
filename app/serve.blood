@@ -56,22 +56,18 @@ pub fn run_lanes(move front: Front, move door: Door, threads: u64, net: nt.tls.T
         nt.v8.Native, nt.tls.Native, nt.poll.Native, nt.skia.Native, nt.guard.Native, HostSymbol, LaneSymbol
     }
 {
+    // The lane needs it 2 ms from here.
+    nt.v8.start_early()
     // Reads files that the sandbox may close.
     let fitting = lanes_max()
-    // Before any thread that runs pages or answers drivers.
-    let closed: Result<(), nt.guard.GuardError> = try start.doors.close()
-    if closed is .Err(_) {
-        front.close(move door)
-        tell_no_sandbox()
-        return 1
-    }
     let waker = door.waker()
     // The keeper has one line, which one thread can use.
     let most = if !start.kept.is_none() { 1 } else if threads == 0 { fitting } else { threads }
     let hub = Hub.new(move front, move door, waker, most)
     hub.switches = start.switches
     hub.is_exact = start.is_exact
-    run_hub(move hub, Ways { net, kept: start.kept, profile: start.profile, is_shown: start.is_shown, network: start.network, alarm: start.alarm, is_last: start.is_last }, move cwd)
+    let ways = Ways { net, kept: start.kept, profile: start.profile, is_shown: start.is_shown, network: start.network, alarm: start.alarm, is_last: start.is_last, answers_early: start.answers_early }
+    run_hub(move hub, ways, move cwd, move start.doors)
 }
 
 /// How a lane reaches the network and the keeper.
@@ -88,16 +84,25 @@ priv struct Ways {
     alarm: i32
     /// See [[Start.is_last]].
     is_last: bool = false
+    /// See [[Start.answers_early]].
+    answers_early: bool = false
 }
 
-priv fn run_hub(move start: Hub, ways: Ways, move cwd: str) -> u8
+priv fn run_hub(move start: Hub, ways: Ways, move cwd: str, move doors: Doors) -> u8
     needs {
-        std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Threads, std.tasks.Tasks
+        std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Threads, std.tasks.Tasks
         nt.v8.Native, nt.tls.Native, nt.poll.Native, nt.skia.Native, nt.guard.Native, HostSymbol, LaneSymbol
     }
 {
     let hub = std.sync.Shared.new_mutex<Hub>(move start)
-    start_porter(hub, cwd, ways.alarm)
+    if ways.answers_early {
+        let options = std.sys.Thread.Options { name: .Some("doors"), stack_bytes: .Some(PORTER_STACK_BYTES) }
+        match std.sys.Thread.spawn((hub.share(), move doors), options, { move a => doors_thread(move a) }) {
+            .Ok(t) => keep_thread(hub, move t)
+            .Err(e) => doors_thread(move e.arg)
+        }
+        start_porter(hub, cwd, ways.alarm, .None)
+    } else { start_porter(hub, cwd, ways.alarm, .Some(move doors)) }
     let code = lane_thread(hub.share(), FIRST, ways, move cwd)
     // Threads that a lane started while it ended are in the list by the time it has ended.
     while hub.with_mutex({ mut h => try h.threads.pop_linear() }) is .Ok(t) { t.join() }
@@ -107,6 +112,8 @@ priv fn run_hub(move start: Hub, ways: Ways, move cwd: str) -> u8
 
 /// One lane for each fast core. More would only take memory.
 priv fn lanes_max() -> u64 needs { std.os.Libc, nt.v8.Native } {
+    // The sample reads the machine's load as well, for 0.4 ms. Linux says nothing there about fast ones.
+    if std.os.target() is .Linux { return std.num.clamp(nt.v8.cores().to_u64(), 1, MAX_THREADS) }
     let all = std.sys.telemetry_sample_host()
     let fast = if all.perf_cpus == 0 { all.logical_cpus } else { all.perf_cpus }
     std.num.clamp(std.num.min(fast, nt.v8.cores()).to_u64(), 1, MAX_THREADS)
@@ -133,9 +140,13 @@ priv fn lane_thread(move hub: std.sync.Shared<std.sync.Mutex<Hub>>, me: u32, way
         s.runtime.ask(LONG_SCRIPT_MS)
         s.runtime.stay()
         let crew = Crew.new()
-        is_ready = !ways.profile || lane.open_profile(ways.is_shown)
-        if !is_ready { hub.with_mutex({ mut h => h.end() }) }
-        let done: Result<(), std.sys.IoError> = try run_lane(hub, me, s.runtime, ways.network, cwd, mut lane, mut crew)
+        // V8 starts while another thread closes the doors, which waits for the system's fonts.
+        if me == FIRST { while s.runtime.prepare(true, true) {} }
+        let done: Result<(), std.sys.IoError> = try {
+            is_ready = await_doors(hub, me)? && (!ways.profile || lane.open_profile(ways.is_shown))
+            if !is_ready { hub.with_mutex({ mut h => h.end() }) }
+            run_lane(hub, me, s.runtime, ways.network, cwd, mut lane, mut crew)?
+        }
         close_desk(s.hosts)
         is_saved = lane.close()
         note_scripts(s.runtime)
@@ -162,6 +173,40 @@ priv fn lane_thread(move hub: std.sync.Shared<std.sync.Mutex<Hub>>, me: u32, way
     code
 }
 
+/// Nothing of a page comes near a lane before this. False when they can't be closed.
+priv fn await_doors(hub: std.sync.Shared<std.sync.Mutex<Hub>>, me: u32) -> bool needs { nt.poll.Native } fails { std.sys.IoError } {
+    if hub.with_mutex({ h => h.are_doors_closed }) is .Some(closed) { return closed }
+    let bell = hang_bell(hub, me)?
+    defer drop_bell(hub, me, move bell)
+    let rung = Vec.filled<nt.poll.Event>(1, nt.poll.Event { token: 0, what: 0 })
+    loop {
+        if hub.with_mutex({ h => h.are_doors_closed }) is .Some(closed) { return closed }
+        let _ = bell.wait(.None, mut rung)?
+    }
+}
+
+/// Before any thread runs pages. A sandbox is for all threads of the process, those that run already too.
+priv fn close_doors(hub: std.sync.Shared<std.sync.Mutex<Hub>>, move doors: Doors) -> bool
+    needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, nt.guard.Native, nt.poll.Native }
+{
+    let closed: Result<(), nt.guard.GuardError> = try doors.close()
+    if closed.is_err() { tell_no_sandbox() }
+    hub.with_mutex() { mut h =>
+        h.are_doors_closed = .Some(closed.is_ok())
+        // A driver that got early answers finds the browser gone.
+        if closed.is_err() { h.end() } else { for i in 0..h.seats.len() { h.wake(i) } }
+    }
+    closed.is_ok()
+}
+
+priv fn doors_thread(move from: (std.sync.Shared<std.sync.Mutex<Hub>>, Doors))
+    needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Net, nt.guard.Native, nt.poll.Native }
+{
+    let (hub, doors) = move from
+    let _ = close_doors(hub, move doors)
+    std.sync.Shared.release_mutex_with(move hub) { move h => h.close() }
+}
+
 /// What a new thread runs.
 priv fn start_lane(move from: (std.sync.Shared<std.sync.Mutex<Hub>>, u32, str))
     needs {
@@ -176,17 +221,18 @@ priv fn start_lane(move from: (std.sync.Shared<std.sync.Mutex<Hub>>, u32, str))
 }
 
 /// Without a porter, nobody answers while all lanes work.
-priv fn start_porter(hub: std.sync.Shared<std.sync.Mutex<Hub>>, cwd: str, alarm: i32)
+priv fn start_porter(hub: std.sync.Shared<std.sync.Mutex<Hub>>, cwd: str, alarm: i32, move doors: Option<Doors>)
     needs {
-        std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Threads, std.tasks.Tasks
+        std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Threads, std.tasks.Tasks
         nt.v8.Native, nt.tls.Native, nt.poll.Native, nt.skia.Native, nt.guard.Native, HostSymbol, LaneSymbol
     }
 {
     let options = std.sys.Thread.Options { name: .Some("porter"), stack_bytes: .Some(PORTER_STACK_BYTES) }
-    match std.sys.Thread.spawn((hub.share(), cwd.clone(), alarm), options, { move a => porter_thread(move a) }) {
+    match std.sys.Thread.spawn((hub.share(), cwd.clone(), alarm, move doors), options, { move a => porter_thread(move a) }) {
         .Ok(t) => keep_thread(hub, move t)
         .Err(e) => {
-            let (left, _, _) = move e.arg
+            let (left, _, _, doors) = move e.arg
+            if move doors is .Some(d) { let _ = close_doors(hub, move d) }
             std.sync.Shared.release_mutex_with(move left) { move h => h.close() }
         }
     }
@@ -198,14 +244,15 @@ priv fn keep_thread(hub: std.sync.Shared<std.sync.Mutex<Hub>>, move t: std.sys.T
     if move slot is .Some(t) { t.join() }
 }
 
-priv fn porter_thread(move from: (std.sync.Shared<std.sync.Mutex<Hub>>, str, i32))
+priv fn porter_thread(move from: (std.sync.Shared<std.sync.Mutex<Hub>>, str, i32, Option<Doors>))
     needs {
-        std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Threads, std.tasks.Tasks
+        std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Threads, std.tasks.Tasks
         nt.v8.Native, nt.tls.Native, nt.poll.Native, nt.skia.Native, nt.guard.Native, HostSymbol, LaneSymbol
     }
 {
-    let (hub, cwd, alarm) = move from
-    let done: Result<(), std.sys.IoError> = try run_porter(hub, cwd, alarm)
+    let (hub, cwd, alarm, doors) = move from
+    let is_open = match move doors { .Some(d) => close_doors(hub, move d), .None => true }
+    let done: Result<(), std.sys.IoError> = try { if is_open { run_porter(hub, cwd, alarm)? } }
     if done is .Err(e) {
         std.sys.Stdio.eprintln("nosferatab: the drivers can't be reached any more: $e")
         hub.with_mutex({ mut h => h.end() })
@@ -245,35 +292,39 @@ priv fn keep_door(hub: std.sync.Shared<std.sync.Mutex<Hub>>, cwd: str, bell: nt.
         nt.v8.Native, nt.tls.Native, nt.poll.Native, nt.skia.Native, nt.guard.Native, HostSymbol, LaneSymbol
     } fails { std.sys.IoError }
 {
-    let rung = Vec.filled<nt.poll.Event>(2, nt.poll.Event { token: 0, what: 0 })
+    let rung = Vec.filled<nt.poll.Event>(3, nt.poll.Event { token: 0, what: 0 })
     let work = Work { commands: [], ended: [], is_closing: false }
     let (replies, events): (Vec<nt.proto.Reply>, Vec<nt.proto.Event>) = ([], [])
+    // Whether the timer of [[Hub.call_porter]] has come. A lane may have wanted to set it before there was a bell.
+    let napped = true
     while !work.is_closing {
-        let nap: Option<u64> = .None
         let needs_threads = false
         let now = std.sys.Clock.now()
         let is_called_off = false
         if alarm >= 0 {
             // What woke the porter apart from this is in the hub.
             let n = bell.wait(.Some(0), mut rung)?
-            for i in 0..n { if rung[i].token == BELL_ALARM { is_called_off = true } }
+            for i in 0..n {
+                if rung[i].token == BELL_ALARM { is_called_off = true }
+                if rung[i].token == nt.poll.TIMER { napped = true }
+            }
         }
         hub.with_mutex({ mut h => if patience.is_over(h.front.server.is_watched(), now) || is_called_off { h.end() } })
         let limit = patience.limit(now)
         let door = hub.with_mutex() { mut h =>
+            h.rise(PORTER, napped, now, mut work)
             h.meet(PORTER, mut replies, mut events, false, now, mut work)
             needs_threads = !h.wanted.is_empty()
-            nap = if h.napper == PORTER { .Some(h.nap(PORTER)) } else { .None }
             if work.is_closing { Option<Door>.None } else { h.rest(PORTER) }
         }
+        napped = false
         if needs_threads { start_wanted(hub, cwd) }
         match move door {
             .Some(d) => { let _ = watch_door(hub, PORTER, alarm, move d, limit, mut work)? }
             .None => {
                 if work.is_closing { break }
-                let _ = bell.wait(sooner(nap, limit), mut rung)?
-                let now = std.sys.Clock.now()
-                hub.with_mutex({ mut h => h.rise(PORTER, nap.is_some(), now, mut work) })
+                let n = bell.wait(limit, mut rung)?
+                for i in 0..n { if rung[i].token == nt.poll.TIMER { napped = true } }
             }
         }
     }

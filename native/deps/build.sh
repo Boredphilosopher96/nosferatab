@@ -155,6 +155,9 @@ build_v8() {
     cut -d' ' -f2 "$tmp/own" > "$tmp/own-names"
     objcopy --weaken-symbols="$tmp/own-names" "$tmp/libv8.a"
   fi
+  # Its Abseil sleeps for 3 ms at the start of the first isolate, to measure the processor's clock. nt_v8.cc has another
+  # function of this name.
+  if [ $machine = linux-x86_64 ]; then objcopy --weaken-symbol=_ZN4absl13base_internal19NominalCPUFrequencyEv "$tmp/libv8.a"; fi
   # The archive is built with compressed pointers, and the headers must know: heaps are a third smaller.
   # The rest is as in the library's own arguments, which are next to it with .gn at the end of the name.
   local defs=(-DV8_COMPRESS_POINTERS -DV8_COMPRESS_POINTERS_IN_SHARED_CAGE -DV8_31BIT_SMIS_ON_64BIT_ARCH -DV8_ENABLE_SANDBOX
@@ -371,7 +374,12 @@ build_curl() {
   mkdir "$out/lib"
   sed 's/^  if(cr && /  if(0 \&\& cr \&\& /' "$curl/lib/http.c" > "$out/lib/http.c"
   grep -q '^  if(0 && cr && ' "$out/lib/http.c"
-  { find "$curl/lib" -name '*.c' ! -path "$curl/lib/http.c"; ls "$out/lib/http.c" "$h2"/*.c "$zlib"/{adler32,crc32,inffast,inflate,inftrees,zutil}.c "$native/tls/nt_curl_find.c"; } \
+  # It lets a server send 64 KB of an answer and then waits for word from here, which costs a round trip for each larger
+  # file. Chromium lets it send 6 MB.
+  sed 's/^#define H2_STREAM_WINDOW_SIZE_INITIAL  (64 \* 1024)/#define H2_STREAM_WINDOW_SIZE_INITIAL H2_STREAM_WINDOW_SIZE_MAX/
+       s/^#define H2_STREAM_WINDOW_SIZE_MAX   (10 \* 1024 \* 1024)/#define H2_STREAM_WINDOW_SIZE_MAX   (6 * 1024 * 1024)/' "$curl/lib/http2.c" > "$out/lib/http2.c"
+  [ "$(grep -cE '^#define H2_STREAM_WINDOW_SIZE_(INITIAL H2_STREAM_WINDOW_SIZE_MAX|MAX   \(6 )' "$out/lib/http2.c")" = 3 ]
+  { find "$curl/lib" -name '*.c' ! -path "$curl/lib/http.c" ! -path "$curl/lib/http2.c"; ls "$out/lib"/*.c "$h2"/*.c "$zlib"/{adler32,crc32,inffast,inflate,inftrees,zutil}.c "$native/tls/nt_curl_find.c"; } \
     | OUT=$out xargs -P "$(getconf _NPROCESSORS_ONLN)" -n 8 bash -c 'for f in "${@:4}"; do
         name=$(basename "$(dirname "$f")")_$(basename "$f" .c)
         clang -O2 -DNDEBUG -w -fPIC -fvisibility=hidden -ffunction-sections -fdata-sections "-ffile-prefix-map=$1=deps" "-ffile-prefix-map=$2=native" \

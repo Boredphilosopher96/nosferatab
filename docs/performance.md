@@ -106,6 +106,9 @@ changed here with the measurement that showed it.
 - **Answers don't wait** for the hover check after a click, up to 0.5 ms (`Realm.put_off_check`).
 - **Loads don't wait.** A document is parsed up to its first script before it has a script world (`Page.begin_ahead`);
   `load` doesn't wait for layout once web fonts arrived (`Page.lay_out_owed`).
+- **A live view doesn't look for nothing.** Playwright's traces and videos take pictures while the page is built. After a
+  look that found no difference the next waits a frame's time, and a driver that keeps a picture back while it goes on
+  to the next gets no more until it lets go (`agent/driver/cast.blood`).
 
 ## What one step costs on a heavy app
 
@@ -192,13 +195,19 @@ column: largest figure for ordinary pages, then for the page made for it.
 | Drawn glyphs (Skia) | Skia's own, 2 MB | Never: the key is font, size and position | 2 to 6% more |
 | Decoded images (`native/skia/nt_sk_image.cc`) | 32 MB, least used first | The image is dropped | Nothing for one picture; 19% for five of a page with small images |
 | Compiled scripts (V8) | V8's own | V8 decides by age | Nothing on ordinary pages or for loading a page again; 5 times as much for `new Function` with the same text |
+| The script that Playwright runs in each document (`native/v8/nt_v8_inspector.cc`) | 1, with its text of 330 KB | Never: the key is the text | Nothing on the four; 1.1 ms more for the first look into each document |
 | HTTP answers (`net/cache.blood`) | 50 MB for each context, 6.25 MB for one answer, as in Chromium | As RFC 9111 says | No instructions, but a request for every script, sheet and image of each page. With 4 MB for one answer, 114 files of Base UI under Vitest took Node 50% more CPU time: Vite sent React DOM again for each |
 
 Kept state that isn't a cache:
 
 - **The last frame's layout.** Unchanged boxes keep results and fragment rows; a full layout must give the same. Dropped
   when it grows to three times its first size plus 8,192 rows, or when most of the page is new (`is_mostly_new`).
-- **Reused lists** in layout: 16 paragraphs, 8 line breakers.
+- **The last result of each subgrid** (`layout/grid/subgrid.blood`): one row each, dropped with the last frame's layout. An
+  equal new result gives way to it, so nobody goes through its items again.
+- **Reused lists** in layout: 16 paragraphs, 8 line breakers, the lists of a grid's setup.
+- **`cssText` of a rule nobody opened** stands in the row of the rule where a copy of its source stood before. The first look
+  at its parts, or its way out of the sheet, puts the source back. While a Playwright trace is on, 40% of Grafana's reads
+  repeat one.
 - **A canvas's font**: setting the same font does nothing.
 - **JavaScript strings for atoms** (`Names` in `native/v8/nt_v8_internal.h`): one per atom a script read; names passed to
   `getAttribute` stop at 1,024.

@@ -13,8 +13,17 @@
   in Chromium.
 - Short modules stay compiled for the next `iframe` too, not only those over 16 kB.
 - Reading sizes, styles and texts in an `iframe` takes a third to two thirds less time.
+- Styles, layout, painting and traces do less work that nobody reads: 14 of Grafana's Playwright tests and the tests of
+  react-data-grid take 4% less processor time on Linux.
 - **Shorter Playwright runs:** `nosferatab quick -- npx playwright test` starts Playwright's workers ahead of need. On Linux with
   4 workers two tests take 1.9 s instead of 2.5, and a suite of 27 takes 12% less. Long suites gain about half a second.
+- The CI suite takes 4 to 5% less time on Linux, on one core too. `click` on a covered or disabled element, `fill`, `selectOption` and
+  `waitFor` go on 2 to 8 ms after the page is ready instead of up to 112.
+- A page of 1,000 modules from the cache loads in 58 ms instead of 222, and the program starts and ends in 9 ms instead of 16.
+- Playwright's `networkidle` no longer comes before a large app's first request, with two cores or more: a script counts as
+  loaded when it is compiled, as in Chromium.
+- The first page of an app built with webpack or Rspack is ready sooner: Superset's in 0.95 s, 1.01 with 0.1.4
+  and 1.09 in Chromium.
 
 ## 0.1.4
 

@@ -177,6 +177,8 @@ NT_API int32_t nt_v8_cores(void);
 /* Starts V8 once per process, for flags or a number of workers other than the default (one per
  * core). The first runtime starts it otherwise. */
 NT_API void nt_v8_init(const uint8_t *flags, size_t flags_len, int32_t workers);
+/* The same with the defaults on a thread of its own, for a program that will need V8 soon. */
+NT_API void nt_v8_init_early(void);
 
 /* A process can have many runtimes, each on a thread of its own. `user` comes back in every call. `heap_limit` 0 leaves V8's own. */
 /* V8 starts with the first operation that needs it. Until then a runtime only notes its interfaces and worlds,
@@ -334,6 +336,8 @@ NT_API nt_v8_val nt_v8_run(nt_v8_rt *, uint32_t world, const uint8_t *source, si
  * something else, or wait here for a moment. */
 NT_API void nt_v8_ahead(nt_v8_rt *, uint64_t id, const uint8_t *text, size_t len, const uint8_t *url, size_t url_len, int32_t module);
 NT_API int32_t nt_v8_is_ahead(nt_v8_rt *, uint64_t id, uint32_t wait_us);
+/* For tests: whether a function with its parameters at `at`, in UTF-16 units, is taken for a module of a bundle. */
+NT_API int32_t nt_v8_is_bundled(const uint8_t *text, size_t len, int32_t at);
 /* The text of an `on...` attribute as a function. The last scope is the innermost. */
 NT_API nt_v8_val nt_v8_compile_handler(nt_v8_rt *, uint32_t world, const uint8_t *name, size_t name_len, int32_t on_error, const uint8_t *body, size_t len, const uint8_t *url, size_t url_len, const nt_v8_val *scopes, size_t scope_count);
 /* A value that is no longer alive is not called, and the result is `undefined`. */

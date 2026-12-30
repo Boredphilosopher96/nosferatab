@@ -96,6 +96,11 @@ void nt_poll_timer(nt_poll *p, uint64_t ns) {
   timerfd_settime(p->timer, 0, &t, NULL);
 }
 
+void nt_poll_timer_off(nt_poll *p) {
+  static const struct itimerspec never;
+  if (p->timer >= 0) timerfd_settime(p->timer, 0, &never, NULL);
+}
+
 void nt_poll_hold(nt_poll *p, int32_t on) {
   uint64_t n = 1;
   if (p->hold < 0) {
@@ -195,6 +200,9 @@ void nt_poll_wake(nt_poll *p) { change(p, NT_POLL_WAKE, EVFILT_USER, 0, NOTE_TRI
 void nt_poll_timer(nt_poll *p, uint64_t ns) {
   change(p, NT_POLL_TIMER, EVFILT_TIMER, EV_ADD | EV_ONESHOT, EXACT, (int64_t)(ns ? ns : 1), NT_POLL_TIMER);
 }
+
+/* Refused when it has gone off, which is as good. */
+void nt_poll_timer_off(nt_poll *p) { change(p, NT_POLL_TIMER, EVFILT_TIMER, EV_DELETE, 0, 0, NT_POLL_TIMER); }
 
 void nt_poll_hold(nt_poll *p, int32_t on) {
   if (on) {
