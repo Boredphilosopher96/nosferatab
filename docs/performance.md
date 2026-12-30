@@ -8,15 +8,16 @@ explained here. What counts is latency of the *next* frame and the cost of *one 
 
 ## Figures in the README
 
-Whole workflows against the pinned Chromium 161, measured on 27 to 29 December 2026.
-Base UI and React Flow ran with a build shortly before 0.1.4, the one-CPU suite with 0.1.3, Grafana on the M1 Max and on
+Whole workflows against the pinned Chromium 161, measured on 27 to 30 December 2026.
+Base UI and the one-CPU suite ran with 0.1.5, React Flow with a build shortly before 0.1.4, Grafana on the M1 Max and on
 one CPU with 0.1.2. The website shows some of these figures too (`site/web/index.html`).
 
 | | Machine | Chromium | Nosferatab | Share |
 |---|---|---:|---:|---:|
 | A Playwright suite as CI runs it, 4 workers, all tests pass | M1 Max | 6.37 s | 3.18 s | 50% |
-| The same with two tests that fail and are tried again | M1 Max | 8.12 s | 4.73 s | 58% |
-| The same suite on one CPU, 1 worker | Linux | 21.1 s | 9.3 s | 44% |
+| The same with 0.1.5 | Linux | 11.3 s | 5.7 s | 51% |
+| The first row's suite with two tests that fail and are tried again | M1 Max | 8.12 s | 4.73 s | 58% |
+| The same suite on one CPU, 1 worker | Linux | 23.0 s | 10.0 s | 43% |
 | Export a chart of 2,000 elements as a picture | M1 Max | 1.27 s | 0.83 s | 65% |
 | 34 of Grafana's own Playwright tests, 6 workers: time | M1 Max | 43.8 s | 27.4 s | 63% |
 | The same: peak memory | M1 Max | 3,227 MB | 1,567 MB | 49% |
@@ -26,8 +27,8 @@ one CPU with 0.1.2. The website shows some of these figures too (`site/web/index
 | The same with 3 workers: peak memory | Linux | 1,850 MB | 987 MB | 53% |
 | The same on one CPU, 1 worker: time | Linux | 407 s | 234 s | 57% |
 | The same on one CPU, 1 worker: peak memory | Linux | 761 MB | 427 MB | 56% |
-| Base UI's own 16,354 tests in Vitest's browser mode: time | Linux | 141 s | 135 s | 96% |
-| The same: peak memory | Linux | 1,803 MB | 646 MB | 36% |
+| Base UI's own 16,354 tests in Vitest's browser mode: time | Linux | 164 s | 119 s | 72% |
+| The same: peak memory | Linux | 1,933 MB | 650 MB | 34% |
 | React Flow's own 184 tests: time | Linux | 54 s | 25 s | 46% |
 | The same: peak memory | Linux | 316 MB | 199 MB | 63% |
 | The same on one CPU: time | Linux | 183 s | 65 s | 36% |
@@ -39,13 +40,14 @@ one CPU with 0.1.2. The website shows some of these figures too (`site/web/index
   browser, so a suite made mostly of those, like Superset's, gains less.
 - **More workers help us, not Chromium.** From 3 to 6 workers on the Mac, Grafana's tests take 35.5 and then 27.4 s here,
   44.6 and 43.8 s with Chromium. Single runs differ by up to 10%.
-- **0.1.4 against 0.1.3**, measured without Chromium beside it: the CI suite takes 5.93 against 5.95 s on Linux and 3.14
-  against 3.17 s on the M1 Max, Grafana's tests with 6 workers 24.5 against 24.6 s there. So the older figures
-  above still hold.
+- **Base UI** is the median of three runs each, in turn, from start to end by the system's clock: ours 106, 119 and 128 s,
+  Chromium 163, 164 and 165 s. The CI suite's figures on Linux are the median of five runs each.
+- **Older figures still hold.** Without Chromium beside it, 0.1.5 takes 5.75 s for the CI suite on Linux, 0.1.4 took 6.02 s,
+  and on GitHub's Macs 97% of 0.1.4's time. 0.1.4 took 24.5 s for Grafana's tests with 6 workers on the M1 Max, 0.1.3 24.6 s.
 - **One CPU** means Playwright, the app's server and the browser share one core (`taskset -c 0`).
 - **Memory** is physical footprint on macOS ([Measuring](#measuring)): compare within a row, not across machines.
 
-The first three rows come from `harness/perf/loop`; its [README](../harness/perf/loop/README.md) has the commands.
+The first four rows come from `harness/perf/loop`; its [README](../harness/perf/loop/README.md) has the commands.
 
 ## Where the speed comes from
 
