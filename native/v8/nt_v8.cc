@@ -4338,9 +4338,10 @@ const char *nt_own_locale() NT_SYMBOL("uloc_getDefault_78");
 
 #ifdef __GLIBC__
 // V8's compilers take and free whole megabytes of 8 to 32 KB on threads of their own. glibc would give each of up to
-// 8 threads for a core a heap that keeps them. These settings hold the memory of four busy pages, and cost no time.
+// 8 threads for a core a heap that keeps them. Superset's tests need 1.4 GB at the peak with three heaps and 1.1 with one, and
+// three save Base UI's, which keep three pages busy, 3% of the time at most: small blocks come from a store of each thread.
 static void share_heaps() {
-  mallopt(M_ARENA_MAX, std::max(3, nt_cores() / 2));
+  mallopt(M_ARENA_MAX, 1);
   mallopt(M_TRIM_THRESHOLD, 256 << 10);
 }
 #endif
