@@ -150,6 +150,24 @@ not apply:
 (`className`, `id`, `tagName`, `getAttribute`, list indexing) from the engine's columns directly: 10 to 30 ns, at or below
 Chromium. Calls without an answer, such as `addEventListener`, wait in the shim and cross together.
 
+## Playwright's own start
+
+In a run of two tests, about half the time is Node: Playwright loads itself, reads the configuration, then forks a worker that
+loads it all again, 0.3 to 0.4 s, and a set-up project ends its worker so that the next ones start from nothing. How can that
+shrink without a change to what tests see? `nosferatab quick -- COMMAND` (`app/quick.blood`) loads a script into Playwright
+that forks workers before Playwright asks. They load Playwright's libraries, none of the project's files, and wait.
+
+- **Never more workers than Playwright may run,** as its own reporter interface tells, so peak memory stays that of the suite.
+- **Thrown away if in doubt:** another folder, or a changed variable that Node or Playwright reads while loading, such as `TZ`.
+- **Nothing on disk.** Node's own `NODE_COMPILE_CACHE=FOLDER` works beside it and took two tests from 1.9 to 1.8 s.
+
+Linux, 4 cores, 0.1.4, share of the plain run's time: two tests 74%, the 27 tests of `harness/perf/loop` with 4 workers 88%,
+the same on one core 100%, 14 of Grafana's tests 100%. It relies on two files inside Playwright (tried with 1.63, 1.64 and
+1.66); without them, Playwright starts as always. It speeds up Chromium's runs too.
+
+More workers than cores don't help: the 27 tests take 5.1 s with 4 workers and 5.7 with 8, since each worker's start costs more
+processor time than its tests' waits give back.
+
 ## Caches
 
 **A cache is the last resort,** since it often hides a slow design: first remove the work, then lay out the data better,
@@ -177,7 +195,8 @@ column: largest figure for ordinary pages, then for the page made for it.
 | Drawn glyphs (Skia) | Skia's own, 2 MB | Never: the key is font, size and position | 2 to 6% more |
 | Decoded images (`native/skia/nt_sk_image.cc`) | 32 MB, least used first | The image is dropped | Nothing for one picture; 19% for five of a page with small images |
 | Compiled scripts (V8) | V8's own | V8 decides by age | Nothing on ordinary pages or for loading a page again; 5 times as much for `new Function` with the same text |
-| HTTP answers (`net/cache.blood`) | 32 MB for each context, 4 MB for one answer | As RFC 9111 says | No instructions, but a request for every script, sheet and image of each page |
+| The script that Playwright runs in each document (`native/v8/nt_v8_inspector.cc`) | 1, with its text of 330 KB | Never: the key is the text | Nothing on the four; 1.1 ms more for the first look into each document |
+| HTTP answers (`net/cache.blood`) | 50 MB for each context, 6.25 MB for one answer, as in Chromium | As RFC 9111 says | No instructions, but a request for every script, sheet and image of each page. With 4 MB for one answer, 114 files of Base UI under Vitest took Node 50% more CPU time: Vite sent React DOM again for each |
 
 Kept state that isn't a cache:
 

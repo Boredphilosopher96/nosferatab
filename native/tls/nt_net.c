@@ -387,11 +387,9 @@ static crowd *crowd_of(const job *j) { return &j->net->crowds[(j->flags & NT_NET
 /* Takes it off the list and frees it. */
 static void drop(job *j) {
   nt_net *net = j->net;
-  for (job **at = &net->running; *at; at = &(*at)->next)
-    if (*at == j) {
-      *at = j->next;
-      break;
-    }
+  if (j->before) j->before->next = j->next;
+  else net->running = j->next;
+  if (j->next) j->next->before = j->before;
   if (j->drain_until) net->drains--;
   if (j->is_open) nt_want(net, j->socket, 0);
   if (j->curl) curl.multi_remove_handle(crowd_of(j)->multi, j->curl);
@@ -918,6 +916,7 @@ void nt_net_start(nt_net *net, uint64_t key, const uint8_t *method, size_t metho
   } else {
     if (!net->started) start_thread(net);
     j->next = net->running;
+    if (j->next) j->next->before = j;
     net->running = j;
     if (nt_http_takes(j)) net->has_room = 1;
     else begin_curl(j);

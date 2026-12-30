@@ -128,6 +128,8 @@ then jumps by the limit. With virtual time, after 4,000 clock reads in one task 
 - Style sheets are parsed once for all lanes, scripts compiled once per lane.
 - Other threads (up to 6, `nt_v8_ahead.cc`) compile script files of 16 kB or more as they arrive, longest first; the
   lane compiles itself whatever a script needs before they finish. 12 files with 4 MB load 60 ms faster on 4 cores.
+  They also compile the modules of a bundle (`Text::is_module`), which nearly all run at once: Superset's first page
+  is ready 5% sooner. Drivers hear that a script's request ended when it is compiled, as from Chromium.
 
 ### Threads
 
@@ -228,7 +230,7 @@ A package may use only those with a smaller order; `blood check` refuses the res
 | 2 | `nt.dom` | `engine/dom/doc.blood` | Document tree and its change log |
 | 2 | `nt.text` | `engine/text/shaper.blood` | Font matching, shaping cache, line breaks |
 | 2 | `nt.image` | `engine/image/images.blood` | Image headers, `srcset`, and which image an element shows |
-| 2 | `nt.net` | `engine/net/types.blood`, `engine/net/session.blood` | URLs, cookies, redirects, cross-origin rules, WebSocket, interception, request log, `blob:` addresses. One `Session` per browser context; its pages share it through a `SessionRef`, and each takes only the news for its own number. A session can hold several contexts, each with its own cookies and HTTP cache, for drivers that open many. The cache is in memory, keyed by site and address, holds 32 MB and goes with its context. It asks about answers without a lifetime each time, where Chromium guesses one, so an edited file never looks old. The contexts of a browser also share a list of the files that documents needed, only their addresses, to ask for them sooner (`engine/net/ahead.blood`). Passwords for Basic and Digest come from the address, from `Session.set_login`, or from what the server has taken before. The log and the notes never show them |
+| 2 | `nt.net` | `engine/net/types.blood`, `engine/net/session.blood` | URLs, cookies, redirects, cross-origin rules, WebSocket, interception, request log, `blob:` addresses. One `Session` per browser context; its pages share it through a `SessionRef`, and each takes only the news for its own number. A session can hold several contexts, each with its own cookies and HTTP cache, for drivers that open many. The cache is in memory, keyed by site and address, holds 50 MB and goes with its context. It asks about answers without a lifetime each time, where Chromium guesses one, so an edited file never looks old. The contexts of a browser also share a list of the files that documents needed, only their addresses, to ask for them sooner (`engine/net/ahead.blood`). Passwords for Basic and Digest come from the address, from `Session.set_login`, or from what the server has taken before. The log and the notes never show them |
 | 2 | `nt.proto` | `agent/proto/commands.blood`, `results.blood` | Commands and results |
 | 2 | `nt.svg` | `engine/svg/path.blood` | SVG attributes: path data, transforms, view boxes |
 | 3 | `nt.html` | `engine/html/parser.blood` | Bytes to document |

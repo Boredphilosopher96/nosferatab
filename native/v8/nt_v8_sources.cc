@@ -43,15 +43,30 @@ uint64_t load64(const char *p) { uint64_t v; memcpy(&v, p, 8); return v; }
 // Pages choose the texts, so the numbers here must not be known to them.
 uint64_t digest(std::string_view s, bool *is_ascii) {
   static const uint64_t seed = std::random_device{}() * 0x9e3779b97f4a7c15u ^ std::random_device{}();
-  unsigned __int128 m;
   uint64_t a = seed, b = ~seed, seen = 0;
+  auto mix = [](uint64_t &a, uint64_t &b, uint64_t x, uint64_t y) {
+    unsigned __int128 m = static_cast<unsigned __int128>(x ^ a) * ((y ^ b) | 1);
+    a = uint64_t(m) + 0xa0761d6478bd642fu;
+    b ^= uint64_t(m >> 64);
+  };
   size_t i = 0;
+  // Four at a time that don't wait for each other: each page reads all of its megabytes here.
+  if (s.size() >= 256) {
+    uint64_t as[4], bs[4];
+    for (int k = 0; k < 4; k++) { as[k] = seed + k * 0xe7037ed1a0b428dbu; bs[k] = ~as[k]; }
+    for (; i + 64 <= s.size(); i += 64) {
+      for (int k = 0; k < 4; k++) {
+        uint64_t x = load64(s.data() + i + 16 * k), y = load64(s.data() + i + 16 * k + 8);
+        seen |= x | y;
+        mix(as[k], bs[k], x, y);
+      }
+    }
+    for (int k = 0; k < 4; k++) mix(a, b, as[k], bs[k]);
+  }
   for (; i + 16 <= s.size(); i += 16) {
     uint64_t x = load64(s.data() + i), y = load64(s.data() + i + 8);
     seen |= x | y;
-    m = static_cast<unsigned __int128>(x ^ a) * ((y ^ b) | 1);
-    a = uint64_t(m) + 0xa0761d6478bd642fu;
-    b ^= uint64_t(m >> 64);
+    mix(a, b, x, y);
   }
   for (; i < s.size(); i++) { seen |= uint64_t(uint8_t(s[i])); a = (a ^ uint8_t(s[i])) * 0xe7037ed1a0b428dbu; }
   *is_ascii = !(seen & 0x8080808080808080u);
@@ -229,16 +244,15 @@ class Parked final : public Base {
 };
 }  // namespace
 
-std::shared_ptr<const SharedText> nt_share_text(nt_v8_rt *rt, const uint8_t *s, size_t len) {
-  if (len < kShareText || len > size_t(v8::String::kMaxLength)) return nullptr;
-  std::string_view text(reinterpret_cast<const char *>(s), len);
+static std::shared_ptr<const SharedText> text_of(nt_v8_rt *rt, std::shared_ptr<const Shared> all) {
+  std::string_view text = all->view();
+  size_t len = text.size();
   bool wants_all = rt->shows_sources || nt_recording();
-  auto all = share(text);
   {
     std::lock_guard<std::mutex> l(g_texts_lock);
     if (auto t = all->known[wants_all || all->is_whole].lock()) return t;
   }
-  size_t code = wants_all ? len : nt_code_length(s, len);
+  size_t code = wants_all ? len : nt_code_length(reinterpret_cast<const uint8_t *>(text.data()), len);
   auto &known = all->known[code == len];
   {
     std::lock_guard<std::mutex> l(g_texts_lock);
@@ -248,12 +262,25 @@ std::shared_ptr<const SharedText> nt_share_text(nt_v8_rt *rt, const uint8_t *s, 
   bool is_latin = true;
   size_t units = all->is_ascii ? code : units_of(text.substr(0, code), &is_latin);
   if (!units) return nullptr;
-  auto made = std::make_shared<const SharedText>(all, all->view(), code, units, all->is_ascii, is_latin);
+  // Where the address of the source map ends, which can be megabytes away.
+  size_t end = code == len ? len : text.find_first_of("\r\n", code + kMap.size());
+  auto made = std::make_shared<const SharedText>(all, all->view(), code, std::min(end, len), units, all->is_ascii, is_latin);
   std::lock_guard<std::mutex> l(g_texts_lock);
   if (auto t = known.lock()) return t;
   known = made;
   return made;
 }
+std::shared_ptr<const SharedText> nt_share_text(nt_v8_rt *rt, const uint8_t *s, size_t len) {
+  if (len < kShareText || len > size_t(v8::String::kMaxLength)) return nullptr;
+  return text_of(rt, share({reinterpret_cast<const char *>(s), len}));
+}
+std::shared_ptr<const SharedText> nt_kept_text(nt_v8_rt *rt, uint64_t name) {
+  auto &all = *reinterpret_cast<const std::shared_ptr<const Shared> *>(name);
+  if (all->len < kShareText || all->len > size_t(v8::String::kMaxLength) || all->view().starts_with("\xef\xbb\xbf")) return nullptr;
+  return text_of(rt, all);
+}
+extern "C" int32_t nt_v8_text_is_plain(nt_v8_rt *rt, uint64_t name) { return nt_kept_text(rt, name) != nullptr; }
+extern "C" uint64_t nt_v8_text_size(uint64_t name) { return (*reinterpret_cast<const std::shared_ptr<const Shared> *>(name))->len; }
 extern "C" uint64_t nt_v8_text_keep(const uint8_t *bytes, size_t len) {
   return reinterpret_cast<uintptr_t>(new std::shared_ptr<const Shared>(share({reinterpret_cast<const char *>(bytes), len})));
 }
@@ -284,8 +311,8 @@ v8::MaybeLocal<v8::String> nt_source(nt_v8_rt *rt, const std::shared_ptr<const S
 
 Local<Value> nt_source_map(nt_v8_rt *rt, const std::shared_ptr<const SharedText> &text) {
   if (!text || text->code == text->bytes.size()) return {};
-  size_t from = text->code + kMap.size(), end = text->bytes.find_first_of("\r\n", from);
-  auto *r = new Plain(text, from, std::min(end, text->bytes.size()) - from);
+  size_t from = text->code + kMap.size();
+  auto *r = new Plain(text, from, text->map_end - from);
   Local<v8::String> made;
   if (!v8::String::NewExternalOneByte(rt->iso, r).ToLocal(&made)) delete r;
   return made;

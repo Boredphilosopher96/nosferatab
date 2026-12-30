@@ -8,13 +8,12 @@
 namespace nosferatab
 
 /// How long the porter leaves the door to a lane that went to work. Most commands take less, and then
-/// the next one for the same lane finds it waiting at the door again.
+/// the next one for the same lane finds it waiting at the door again. The lane sets a timer for the porter and
+/// takes it back when it is at the door again, so the porter doesn't wake up for those.
 const NAP_NS: u64 = 300_000
 /// The same while there is one lane. Then a command can only be for that lane, for a new page or about the
-/// browser itself, and each nap costs two changes of thread.
+/// browser itself, and a porter that comes costs two changes of thread.
 priv const LONE_NAP_NS: u64 = 2_000_000
-/// How many naps after the last command the porter stops coming by. Waking it costs more than a few naps.
-priv const NAPS: u64 = 8
 
 /// A lane that has worked for this long without a pause takes no new context if another can.
 priv const BUSY_NS: u64 = 10_000_000
@@ -72,6 +71,8 @@ pub linear struct Hub {
     /// Lanes that need a thread.
     wanted: Vec<u32>
     is_closing: bool
+    /// None until a thread has tried. See [[close_doors]].
+    are_doors_closed: Option<bool>
     switches: nt.store.Switches
     /// See [[Start.is_exact]].
     is_exact: bool
@@ -87,7 +88,7 @@ fn Work.is_empty(w: Work) -> bool { w.commands.is_empty() && w.ended.is_empty() 
 fn Hub.new(move front: Front, move door: Door, door_waker: nt.poll.Waker, most: u64) -> Hub {
     let seats: Vec<Seat> = [empty_seat(), empty_seat()]
     seats[PORTER.to_u64()].is_running = false
-    Hub { front: move front, door: Option.Some(move door), holder: NOBODY, napper: NOBODY, door_waker, looked: 0, seats: move seats, most, wanted: [], is_closing: false, switches: nt.store.Switches {}, is_exact: false, threads: Vec.new_linear<std.sys.Thread<()>>() }
+    Hub { front: move front, door: Option.Some(move door), holder: NOBODY, napper: NOBODY, door_waker, looked: 0, seats: move seats, most, wanted: [], is_closing: false, are_doors_closed: .None, switches: nt.store.Switches {}, is_exact: false, threads: Vec.new_linear<std.sys.Thread<()>>() }
 }
 
 priv fn empty_seat() -> Seat {
@@ -264,9 +265,7 @@ fn Hub.hear_dialog(mut h: Hub, me: u32, now: u64) -> Said needs { nt.poll.Native
     // Its page is closed, or everything is.
     if h.is_closing || !h.front.server.has_page(page) { return .Answered { accept: false, text: "" } }
     h.seats[i].is_asleep = true
-    // This lane doesn't come to the door, and nobody else may be there.
-    if h.napper == me { h.napper = NOBODY }
-    h.call_porter()
+    h.send_porter(me)
     .Waits
 }
 
@@ -284,8 +283,7 @@ fn Hub.hear_judge(mut h: Hub, me: u32, now: u64) -> Option<Vec<nt.proto.Envelope
     if !out.is_empty() { return .Some(move out) }
     if h.is_closing || !h.front.server.has_page(page) { return .None }
     h.seats[i].is_asleep = true
-    if h.napper == me { h.napper = NOBODY }
-    h.call_porter()
+    h.send_porter(me)
     .Some(move out)
 }
 
@@ -330,6 +328,7 @@ fn Hub.rest(mut h: Hub, me: u32) -> Option<Door> needs { std.sys.Net, nt.poll.Na
         .Some(d) => {
             h.front.settle(mut d)
             h.holder = me
+            if h.napper == PORTER { h.call_off_porter() }
             .Some(move d)
         }
         .None => .None
@@ -358,15 +357,21 @@ fn Hub.nap(h: Hub, me: u32) -> u64 {
     if lanes > 1 { NAP_NS } else { LONE_NAP_NS }
 }
 
-/// Lane `me` wakes up away from the door. `napped`: it wanted to look after the door then.
+/// Thread `me` wakes up away from the door. `napped`: it wanted to look after the door then.
 fn Hub.rise(mut h: Hub, me: u32, napped: bool, now: u64, mut work: Work) needs { nt.poll.Native } {
     h.wake_up(me, now)
     h.collect(me, mut work)
     if napped {
-        // The porter comes for a door that nobody has looked after for a whole nap. Otherwise it naps on for
-        // a while, so that a lane that goes to work next doesn't have to wake it.
-        let naps = if h.door.is_some() { 1 } else { NAPS }
-        if me == PORTER && !h.is_closing && now.saturating_sub(h.looked) < naps * h.nap(me) { return }
+        if me == PORTER {
+            // The lane is back at the door.
+            if h.napper != PORTER { return }
+            // The porter comes for a door that nobody has looked after for a whole nap.
+            let (nap, passed) = (h.nap(me), now.saturating_sub(h.looked))
+            if !h.is_closing && h.door.is_some() && passed < nap {
+                h.set_porter(nap - passed)
+                return
+            }
+        }
         h.napper = NOBODY
         if !work.is_empty() { h.call_porter() }
     }
@@ -381,15 +386,35 @@ fn Hub.leave_door(mut h: Hub, me: u32, move d: Door, now: u64, mut work: Work) n
     h.put_door(move d)
     let others = h.route(me, now)
     h.collect(me, mut work)
+    // To close a context takes a lane longer than most commands, and the driver already goes on once it has the answer.
+    if !work.ended.is_empty() { h.front.flush() }
     // The lane that works next comes back to the door if that doesn't take long.
-    if !work.is_empty() { h.call_porter() } else if others && h.napper == NOBODY { h.napper = me }
+    if !work.is_empty() || others && me == PORTER { h.call_porter() } else if others && h.napper == NOBODY { h.napper = me }
 }
 
 /// Asks the porter to look after the door soon, since a lane goes to work.
 fn Hub.call_porter(mut h: Hub) needs { nt.poll.Native } {
-    if h.napper != NOBODY || h.holder != NOBODY || !h.seats[PORTER.to_u64()].is_asleep { return }
+    if h.napper != NOBODY || h.holder != NOBODY { return }
     h.napper = PORTER
-    h.wake(PORTER.to_u64())
+    h.set_porter(h.nap(PORTER))
+}
+
+/// The same at once: lane `me` won't come to the door, and nobody else may be there.
+fn Hub.send_porter(mut h: Hub, me: u32) needs { nt.poll.Native } {
+    if h.napper == me { h.napper = NOBODY }
+    if h.holder != NOBODY || h.napper != NOBODY && h.napper != PORTER { return }
+    h.napper = PORTER
+    h.looked = 0
+    h.set_porter(0)
+}
+
+priv fn Hub.set_porter(h: Hub, ns: u64) needs { nt.poll.Native } {
+    if h.seats[PORTER.to_u64()].waker is .Some(w) { w.ring_in(ns) }
+}
+
+priv fn Hub.call_off_porter(mut h: Hub) needs { nt.poll.Native } {
+    h.napper = NOBODY
+    if h.seats[PORTER.to_u64()].waker is .Some(w) { w.call_off() }
 }
 
 /// Lane `me` has given back all it had.

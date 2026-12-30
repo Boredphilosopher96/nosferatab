@@ -20,15 +20,25 @@ T load(const void *p) { T v; memcpy(&v, p, sizeof v); return v; }
 
 // Whether a character stands for itself in a JSON string of ASCII.
 bool is_plain(uint32_t c) { return c >= 0x20 && c < 0x80 && c != '"' && c != '\\'; }
-// How many bytes from `s` on are plain. The tests may see too much in a word, never too little.
+// The high bits of the bytes of `w` that are not plain. Right up to the first of them.
+uint64_t specials(uint64_t w) {
+  uint64_t q = w ^ kOnes * '"', b = w ^ kOnes * '\\';
+  return ((w - kOnes * 0x20) | (q - kOnes) | (b - kOnes) | w) & kHighs;
+}
+// How many bytes from `s` on are plain.
 size_t plain_run(const uint8_t *s, size_t n) {
   size_t k = 0;
-  for (; k + 8 <= n; k += 8) {
-    uint64_t w = load<uint64_t>(s + k), q = w ^ kOnes * '"', b = w ^ kOnes * '\\';
-    if (((w - kOnes * 0x20) | (q - kOnes) | (b - kOnes) | w) & kHighs) break;
-  }
+  for (; k + 8 <= n; k += 8)
+    if (uint64_t m = specials(load<uint64_t>(s + k))) return k + size_t(std::countr_zero(m) >> 3);
   while (k < n && is_plain(s[k])) k++;
   return k;
+}
+// Eight bytes as eight units.
+void widen8(const uint8_t *s, char16_t *to) {
+  typedef uint8_t Bytes __attribute__((vector_size(8)));
+  typedef uint16_t Units __attribute__((vector_size(16)));
+  Units u = __builtin_convertvector(load<Bytes>(s), Units);
+  memcpy(to, &u, sizeof u);
 }
 bool is_plain4(uint64_t w) {
   uint64_t q = w ^ kOnes16 * '"', b = w ^ kOnes16 * '\\';
@@ -103,21 +113,69 @@ struct Reader {
   }
   // V8 wants UTF-16 in the end and widens byte by byte, which shows for a driver's scripts of some 100 KB. So those
   // are widened here, many at a time. Names of fields are short and must stay in bytes.
+  static constexpr size_t kLong = 1024;
+  void units(const char16_t *s, size_t n) { out.append(reinterpret_cast<const char *>(s), n * 2); }
+  void widen(const uint8_t *s, size_t n) {
+    char16_t b[512];
+    while (n >= 8) {
+      size_t k = 0;
+      for (; k < 512 && n >= 8; k += 8, s += 8, n -= 8) widen8(s, b + k);
+      units(b, k);
+    }
+    for (size_t k = 0; k < n; k++) b[k] = s[k];
+    units(b, n);
+  }
   void ascii(const uint8_t *s, size_t n) {
-    constexpr size_t kLong = 1024;
     if (n < kLong) {
       head(3, n);
       out.append(reinterpret_cast<const char *>(s), n);
       return;
     }
     head(2, n * 2);
+    widen(s, n);
+  }
+  // The rest of a long text that has escapes, after what `narrow` or `wide` holds of it. It goes straight to its
+  // place, since such a script has an escape in every line. How long it gets shows at the end.
+  bool long_text() {
+    out += '\x5a';
     size_t from = out.size();
-    out.resize(from + n * 2);
-    char *to = out.data() + from;
-    for (size_t i = 0; i < n; i++) {
-      uint16_t c = s[i];
-      memcpy(to + 2 * i, &c, 2);
+    out.append(4, '\0');
+    if (wide.empty()) widen(reinterpret_cast<const uint8_t *>(narrow.data()), narrow.size()); else units(wide.data(), wide.size());
+    constexpr size_t kRoom = 1024;
+    char16_t b[kRoom + 8];
+    size_t k = 0;
+    for (;;) {
+      if (k >= kRoom) {
+        units(b, k);
+        k = 0;
+      }
+      if (end - at >= 8) {
+        widen8(at, b + k);
+        uint64_t m = specials(load<uint64_t>(at));
+        size_t n = m ? size_t(std::countr_zero(m) >> 3) : 8;
+        k += n;
+        at += n;
+        if (!m) continue;
+      }
+      if (at == end) return false;
+      uint8_t first = *at++;
+      uint32_t c = first;
+      if (c == '"') break;
+      if (c < 0x20 || (c == '\\' && !escape(&c))) return false;
+      if (first >= 0x80) {
+        wide.clear();
+        if (!beyond_ascii(first)) return false;
+        for (char16_t u : wide) b[k++] = u;
+      } else {
+        b[k++] = char16_t(c);
+      }
     }
+    units(b, k);
+    uint64_t size = out.size() - from - 4;
+    if (size > UINT32_MAX) return false;
+    uint32_t big = __builtin_bswap32(uint32_t(size));
+    memcpy(&out[from], &big, 4);
+    return true;
   }
   bool string() {
     if (!take('"')) return false;
@@ -135,6 +193,7 @@ struct Reader {
       n = plain_run(at, size_t(end - at));
       if (is_wide) wide.append(at, at + n); else narrow.append(reinterpret_cast<const char *>(at), n);
       at += n;
+      if (narrow.size() >= kLong || wide.size() >= kLong) return long_text();
       if (at == end) return false;
       uint8_t first = *at++;
       uint32_t c = first;
@@ -142,7 +201,6 @@ struct Reader {
       if (c < 0x20 || (c == '\\' && !escape(&c))) return false;
       if (c >= 0x80 && !is_wide) {
         is_wide = true;
-        wide.reserve(size_t(end - at) + narrow.size());
         wide.assign(narrow.begin(), narrow.end());
       }
       if (first >= 0x80) { if (!beyond_ascii(first)) return false; }
