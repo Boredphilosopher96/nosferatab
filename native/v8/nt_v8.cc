@@ -4336,12 +4336,24 @@ double NominalCPUFrequency() { return 2.5e9; }
 // ICU's, which V8 has inside. The number is that of its version.
 const char *nt_own_locale() NT_SYMBOL("uloc_getDefault_78");
 
+#ifdef __GLIBC__
+// V8's compilers take and free whole megabytes of 8 to 32 KB on threads of their own. glibc would give each of up to
+// 8 threads for a core a heap that keeps them. These settings hold the memory of four busy pages, and cost no time.
+static void share_heaps() {
+  mallopt(M_ARENA_MAX, std::max(3, nt_cores() / 2));
+  mallopt(M_TRIM_THRESHOLD, 256 << 10);
+}
+#endif
+
 extern "C" {
 
 int32_t nt_v8_cores(void) { return nt_cores(); }
 void nt_v8_init(const uint8_t *flags, size_t flags_len, int32_t workers) {
   static std::once_flag once;
   std::call_once(once, [&] {
+#ifdef __GLIBC__
+    share_heaps();
+#endif
     // Scripts see no SharedArrayBuffer until nt_v8_share_memory.
     v8::V8::SetFlagsFromString("--enable-sharedarraybuffer-per-context");
     // V8 leaves line numbers out when it compiles, and compiles again to find them for the stack of an error.
@@ -4356,9 +4368,22 @@ void nt_v8_init(const uint8_t *flags, size_t flags_len, int32_t workers) {
     // Pages that a collection empties go back to the system after 2 to 4 s, not 8 to 16. A busy page
     // collects every few seconds and would hold as many empty pages as full ones. See also nt_v8_empty_pool.
     // V8's threads would run a task each to free what they compiled with. The page's own thread does it as cheaply.
-    v8::V8::SetFlagsFromString("--min-semi-space-size=4 --no-allocation-site-pretenuring --memory-pool-timeout=2 --no-maglev-destroy-on-background");
+    // V8 remembers which functions it optimized, and does so again after 30 calls in each new frame, although code and
+    // feedback of the last one are gone. A suite with a frame per file compiled the same functions 11 times over. So a
+    // frame earns it anew, after 1,000 calls as on Android, not 400. Loops still count for themselves.
+    v8::V8::SetFlagsFromString("--min-semi-space-size=4 --no-allocation-site-pretenuring --memory-pool-timeout=2 --no-maglev-destroy-on-background "
+                               "--no-profile-guided-optimization --invocation-count-for-maglev=1000");
     if (flags_len) v8::V8::SetFlagsFromString(reinterpret_cast<const char *>(flags), flags_len);
+#ifdef __linux__
+    // Threads take over how their maker is scheduled. A batch thread doesn't push another off its core when it wakes up,
+    // so V8's helpers don't interrupt pages. Where that isn't allowed, all stays as it is.
+    sched_param none{};
+    bool is_batch = sched_getscheduler(0) == SCHED_OTHER && sched_setscheduler(0, SCHED_BATCH, &none) == 0;
+#endif
     g_platform = v8__Platform__NewUnprotectedDefaultPlatform(workers ? workers : std::min(nt_cores(), 16), false);
+#ifdef __linux__
+    if (is_batch) sched_setscheduler(0, SCHED_OTHER, &none);
+#endif
     take_over_clock(g_platform);
 #ifdef __linux__
     // Else V8 opens /dev/urandom over a hundred times at every start.
@@ -4403,11 +4428,16 @@ static void judge_worlds(nt_v8_rt *rt, size_t size, size_t enough, size_t clean)
   if (!rt->litter) rt->closed.clear();
   rt->bare = std::min(rt->bare, size);
 }
+// A frugal V8 collects the old generation each time that it has grown by a tenth to a third. With 12 MB that is after
+// every 2 to 4 MB, twice a second for a page of small tests, and saves next to nothing. So only large heaps are frugal.
+static constexpr uint64_t kLargeHeap = 16 << 20;
+static void save_if_large(nt_v8_rt *rt, uint64_t used) { rt->iso->SetMemorySaverMode(rt->saves_memory && used > kLargeHeap); }
 static void marking_begins(v8::Isolate *, v8::GCType, v8::GCCallbackFlags, void *data) { static_cast<nt_v8_rt *>(data)->is_marking = true; }
 static void collection_ends(v8::Isolate *iso, v8::GCType type, v8::GCCallbackFlags, void *data) {
   auto *rt = static_cast<nt_v8_rt *>(data);
   if (type == v8::kGCTypeMarkSweepCompact) rt->patient_until = 0;
   rt->collecting.after = used_bytes(iso);
+  save_if_large(rt, rt->collecting.after);
   if (type == v8::kGCTypeMarkSweepCompact) {
     rt->is_marking = false;
     rt->left = heap_size(rt);
@@ -4552,7 +4582,6 @@ void nt_wake(nt_v8_rt *rt) {
   } else {
     rt->iso = v8::Isolate::New(params);
   }
-  if (rt->saves_memory) rt->iso->SetMemorySaverMode(true);
   v8::Isolate::Scope is(rt->iso);
   v8::HandleScope hs(rt->iso);
   rt->iso->SetData(0, rt);
@@ -4646,7 +4675,7 @@ int64_t nt_v8_take_broken(nt_v8_rt *rt) { return std::exchange(rt->broken, -1); 
 void nt_v8_terminate(nt_v8_rt *rt) { if (rt->iso) rt->iso->TerminateExecution(); }
 void nt_v8_save_memory(nt_v8_rt *rt, int32_t on) {
   rt->saves_memory = on != 0;
-  if (rt->iso) rt->iso->SetMemorySaverMode(rt->saves_memory);
+  if (rt->iso) save_if_large(rt, used_bytes(rt->iso));
 }
 void nt_v8_collect(nt_v8_rt *rt) {
   if (!rt->iso) return;
@@ -5757,6 +5786,22 @@ nt_v8_val nt_v8_unpack(nt_v8_rt *rt, uint32_t world, nt_v8_packet *taken, const 
   Local<Value> r;
   if (!in.ReadHeader(cx).FromMaybe(false) || !in.ReadValue(cx).ToLocal(&r)) return caught(rt, cx, tc);
   return make(rt, r);
+}
+nt_v8_val nt_v8_packet_text(nt_v8_rt *rt, const nt_v8_packet *p) {
+  nt_v8_text all;
+  if (!nt_v8_packet_bytes(p, &all) || all.len > size_t(v8::String::kMaxLength)) return 0;
+  Enter e(rt);
+  Local<v8::String> s;
+  if (!v8::String::NewFromOneByte(rt->iso, reinterpret_cast<const uint8_t *>(all.data), v8::NewStringType::kNormal, int(all.len)).ToLocal(&s)) return 0;
+  return make(rt, s);
+}
+nt_v8_packet *nt_v8_packet_of_text(nt_v8_rt *rt, nt_v8_val text) {
+  Enter e(rt);
+  Local<Value> v = value(rt, text);
+  if (!v->IsString()) return nt_v8_packet_of(nullptr, 0);
+  std::vector<uint8_t> bytes(size_t(v.As<v8::String>()->Length()));
+  v.As<v8::String>()->WriteOneByte(rt->iso, 0, uint32_t(bytes.size()), bytes.data());
+  return nt_v8_packet_of(bytes.data(), bytes.size());
 }
 nt_v8_val nt_v8_clone_maker(nt_v8_rt *rt, uint32_t world) {
   Enter e(rt);
