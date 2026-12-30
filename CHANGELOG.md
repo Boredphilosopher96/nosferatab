@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **Vitest's browser mode**: runs of over 30 s go on skipping the waits of timers until their end. Base UI's 16,354 tests take 84 s on
+  Linux, 93 before.
+
 ## 0.1.5
 
 - **Vitest's browser mode**: Base UI's 16,354 tests take 101 s and 684 MB on Linux, 146 s and 984 MB with 0.1.4, and
