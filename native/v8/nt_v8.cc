@@ -5088,6 +5088,8 @@ static void fill_world(nt_v8_rt *rt, World *w, World *heir) {
     std::sort(before.begin(), before.end(), [](World *a, World *b) { return a->told_as < b->told_as; });
     for (World *o : before) nt_world(rt, o->id);
   }
+  // One of these may share its windows with a later world, which had all before it filled, and so this one.
+  if (!w->context.IsEmpty()) return;
   v8::Isolate *iso = rt->iso;
   uint32_t id = w->id;
   w->seat = uint32_t(std::countr_zero(~(rt->seats & ~(1u << kNoSeat))));
