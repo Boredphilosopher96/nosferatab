@@ -23,10 +23,22 @@ function round(browser, into) {
 }
 for (let i = 0; i < Number(opt.rounds); i++) for (const k of i % 2 ? [1, 0] : [0, 1]) round([old, now][k], figures[k])
 
-const spread = (a) => `${Math.min(...a)} to ${Math.max(...a)}`
-console.log('| Test | Figure | Old | New | Change | Old, all rounds | New, all rounds |\n|---|---|---:|---:|---:|---|---|')
+// A shared machine is twice as slow in one minute as in the next, but the two runs of a round come right after each other.
+// So the ratio within a round says more than the medians: here the median of all rounds, and the range that holds the
+// true one in 95 of 100 cases, from drawing the rounds again 2,000 times.
+let state = 1
+const random = () => (state = (state * 48271) % 2147483647) / 2147483647
+function ratios(a, b) {
+  const all = a.map((x, i) => b[i] / x).filter(Number.isFinite), drawn = []
+  if (!all.length) return ['', '']
+  for (let i = 0; i < 2000; i++) drawn.push(median(all.map(() => all[Math.floor(random() * all.length)])))
+  drawn.sort((x, y) => x - y)
+  const share = (x) => `${(x * 100).toFixed(1)}%`
+  return [share(median(all)), `${share(drawn[50])} to ${share(drawn[1949])}`]
+}
+console.log('| Test | Figure | Old, median | New, median | Old, best | New, best | New / old within a round | Range |\n|---|---|---:|---:|---:|---:|---:|---|')
 for (const [name, a] of figures[0]) {
   const b = figures[1].get(name)
-  if (!b || !median(a)) continue
-  console.log(`| ${name} | ${median(a)} | ${median(b)} | ${((median(b) / median(a) - 1) * 100).toFixed(1)}% | ${spread(a)} | ${spread(b)} |`)
+  if (!b || !median(a) || a.length !== b.length) continue
+  console.log(`| ${name} | ${median(a)} | ${median(b)} | ${Math.min(...a)} | ${Math.min(...b)} | ${ratios(a, b).join(' | ')} |`)
 }
