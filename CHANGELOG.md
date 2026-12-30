@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Vitest's browser mode**: Base UI's 16,354 tests take 113 s on Linux and 166 s in Chromium. 0.1.4 took as long as Chromium. A test
+  that waits for a timer goes on at once while the page expects no answer from Vitest. Its clock still says that the time passed.
+- **Linux**: V8's threads no longer wait for each other to get memory, and don't push pages off their processors. A Playwright suite
+  takes 8 to 15% less processor time and 5% less time.
+- Tab leaves an `iframe` also after a click into another one that is gone since. It came back to the same field in some runs.
+- An animation that ends 0.1 ms off through rounding stays ended. One in 137 started again.
 - **Vite and Vitest**: the HTTP cache keeps files up to 6.25 MB, as Chromium does in memory. Vite's development build of React DOM is
   5 MB and was sent again for every test file. 114 files of Base UI's tests take 12.9 s on Linux, 19.1 s with 0.1.4 and 16.2 s
   in Chromium.
