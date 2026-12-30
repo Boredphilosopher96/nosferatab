@@ -22,6 +22,9 @@ For whoever publishes a version. A release is a GitHub release `vVERSION` and on
 5. Start the workflow "try the published release". It installs with Homebrew and with curl on Linux, and on GitHub's Mac
    it also upgrades from the version before.
 
+**The notes of a published release are wrong?** Correct its section in CHANGELOG.md, merge, and start the workflow "correct the
+release notes" with the version. The tag and the files stay.
+
 **A crash stops a release.** The crash line says where in the program it happened. The workflow prints the function and keeps
 the unstripped program. When something ends without a reason, run it with `MallocScribble=1` on macOS or
 `MALLOC_PERTURB_=85` on Linux, which overwrite freed memory.
