@@ -5077,8 +5077,9 @@ static void leave_friends(nt_v8_rt *rt, World *w) {
 static void fill_world(nt_v8_rt *rt, World *w, World *heir) {
   Enter e(rt);
   // V8 numbers contexts in this order, and drivers expect the page's own first.
-  for (World *o : w->group->worlds)
-    if (o->main && o != w) nt_world(rt, o->id);
+  if (!w->told_as)
+    for (World *o : w->group->worlds)
+      if (o->main && o != w) nt_world(rt, o->id);
   // Clients know the numbers of these already, and later V8 would give them others.
   if (rt->inspector) {
     std::vector<World *> before;
@@ -5138,6 +5139,8 @@ static void fill_world(nt_v8_rt *rt, World *w, World *heir) {
     Local<Value> inner = g->GetPrototype();
     if (inner->IsObject() && is_wrapper(inner.As<v8::Object>())) identify(rt, inner.As<v8::Object>(), own);
   }
+  // Before the rest, which can give globals to a world with a higher number.
+  nt_inspector_world(rt, w, true);
   for (Local<v8::String> key : left) {
     if (cx->Global()->HasOwnProperty(cx, key).FromMaybe(true)) continue;
     Local<v8::Context> old = heir->context.Get(iso);
@@ -5152,7 +5155,6 @@ static void fill_world(nt_v8_rt *rt, World *w, World *heir) {
     (void)cx->Global()->CreateDataProperty(cx, key, value);
   }
   if (w->friend_of || !w->friend_token.IsEmpty()) make_friends(rt, w);
-  nt_inspector_world(rt, w, true);
 }
 void nt_v8_share(nt_v8_rt *rt, uint32_t from, uint32_t to) {
   rt->shares = true;

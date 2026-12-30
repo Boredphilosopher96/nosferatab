@@ -4,8 +4,8 @@
 
 - **Vitest's browser mode**: Base UI's 16,354 tests take 113 s on Linux and 166 s in Chromium. 0.1.4 took as long as Chromium. A test
   that waits for a timer goes on at once while the page expects no answer from Vitest. Its clock still says that the time passed.
-- **Linux**: V8's threads no longer wait for each other to get memory, and don't push pages off their processors. A Playwright suite
-  takes 8 to 15% less processor time and 5% less time.
+- **Linux**: V8's threads no longer wait for each other to get memory, and don't push pages off their processors. With all
+  of this version, a Playwright suite takes 7% less processor time.
 - Tab leaves an `iframe` also after a click into another one that is gone since. It came back to the same field in some runs.
 - An animation that ends 0.1 ms off through rounding stays ended. One in 137 started again.
 - **Vite and Vitest**: the HTTP cache keeps files up to 6.25 MB, as Chromium does in memory. Vite's development build of React DOM is
@@ -14,7 +14,8 @@
 - Short modules stay compiled for the next `iframe` too, not only those over 16 kB.
 - Reading sizes, styles and texts in an `iframe` takes a third to two thirds less time.
 - Styles, layout, painting and traces do less work that nobody reads: 14 of Grafana's Playwright tests and the tests of
-  react-data-grid take 4% less processor time on Linux. New colors and `inherit` no longer cost a layout or styles for the whole page.
+  react-data-grid take 4% less processor time on Linux. A new color costs no layout,
+  and elements that use `inherit` share their styles again.
 - **Shorter Playwright runs:** `nosferatab quick -- npx playwright test` starts Playwright's workers ahead of need. On Linux with
   4 workers two tests take 1.9 s instead of 2.5, and a suite of 27 takes 12% less. Long suites gain about half a second.
 - The CI suite takes 4 to 5% less time on Linux, on one core too. `click` on a covered or disabled element, `fill`, `selectOption` and
