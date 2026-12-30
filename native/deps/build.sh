@@ -143,6 +143,9 @@ build_v8() {
   local tmp=$1 inc lib
   inc=$(headers v8-headers /include/ '/LICENSE*')/include
   gunzip -c "$(file v8-lib)" > "$tmp/libv8.a"
+  # Its Abseil sleeps for 3 ms at the start of the first isolate, to measure the processor's clock. nt_v8.cc has another
+  # function of this name.
+  if [ $machine = linux-x86_64 ]; then objcopy --weaken-symbol=_ZN4absl13base_internal19NominalCPUFrequencyEv "$tmp/libv8.a"; fi
   # Its malloc and new are to be the program's: nt_v8_heap.cc. A weak definition gives way to the one there, and calls of
   # mallopt from our side must not end in V8's, which does nothing.
   local heap=()
@@ -155,9 +158,6 @@ build_v8() {
     cut -d' ' -f2 "$tmp/own" > "$tmp/own-names"
     objcopy --weaken-symbols="$tmp/own-names" "$tmp/libv8.a"
   fi
-  # Its Abseil sleeps for 3 ms at the start of the first isolate, to measure the processor's clock. nt_v8.cc has another
-  # function of this name.
-  if [ $machine = linux-x86_64 ]; then objcopy --weaken-symbol=_ZN4absl13base_internal19NominalCPUFrequencyEv "$tmp/libv8.a"; fi
   # The archive is built with compressed pointers, and the headers must know: heaps are a third smaller.
   # The rest is as in the library's own arguments, which are next to it with .gn at the end of the name.
   local defs=(-DV8_COMPRESS_POINTERS -DV8_COMPRESS_POINTERS_IN_SHARED_CAGE -DV8_31BIT_SMIS_ON_64BIT_ARCH -DV8_ENABLE_SANDBOX

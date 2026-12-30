@@ -214,7 +214,11 @@ bool nt_ahead_take(nt_v8_rt *rt, const std::shared_ptr<const SharedText> &shared
   // This thread must not wait for one that still works, since that one may wait for a collection here.
   if (i == rt->ahead.end()) return false;
   Ahead *a = *i;
-  if (!withdraw(a)) return false;
+  if (!withdraw(a)) {
+    // The caller compiles it too, and nobody waits for the other one.
+    a->id = 0;
+    return false;
+  }
   rt->ahead.erase(i);
   bool is_done = a->state == Ahead::kDone;
   if (is_done) use(a->source());

@@ -26,7 +26,8 @@ add() { # archive, system
   built=$(tar -xOzf "$1" "${name%.tar.gz}/SOURCE.txt" | sed -n 's/^Nosferatab .*, built from commit \([0-9a-f]*\)\.$/\1/p')
   [ -n "$built" ] || stop "SOURCE.txt in $name doesn't name a clean commit"
   git diff --stat "$built" "$tagged"
-  git diff --quiet "$built" "$tagged" -- . ':!harness' ':!docs' ':!site' ':!*.md' || stop "the program for $2 differs between $built and $tagged"
+  # None of these goes into the program. .github/actions/native does, since it builds the libraries.
+  git diff --quiet "$built" "$tagged" -- . ':!harness' ':!docs' ':!site' ':!*.md' ':!tools/homebrew' ':!.github/workflows' ':!.github/queue' ':!.github/actions/test' || stop "the program for $2 differs between $built and $tagged"
   cp "$1" "$work/release/$name"
   (cd "$work/release" && shasum -a 256 "$name" > "$name.sha256")
 }
