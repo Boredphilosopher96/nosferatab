@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Vite and Vitest**: the HTTP cache keeps files up to 6.25 MB, as Chromium does in memory. Vite's development build of React DOM is
+  5 MB and was sent again for every test file. 114 files of Base UI's tests take 12.9 s on Linux, 19.1 s with 0.1.4 and 16.2 s
+  in Chromium.
+- Short modules stay compiled for the next `iframe` too, not only those over 16 kB.
+- Reading sizes, styles and texts in an `iframe` takes a third to two thirds less time.
 - **Shorter Playwright runs:** `nosferatab quick -- npx playwright test` starts Playwright's workers ahead of need. On Linux with
   4 workers two tests take 1.9 s instead of 2.5, and a suite of 27 takes 12% less. Long suites gain about half a second.
 
