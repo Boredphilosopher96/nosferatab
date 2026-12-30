@@ -117,3 +117,67 @@ test('a page at rest is told of at once', async ({ page }) => {
   for (let i = 0; i < 5; i++) await expect(page.locator('#state')).toHaveText('there', { timeout: 1 }).catch(() => {})
   expect(Date.now() - from).toBeLessThan(1000)
 })
+
+test('an action waits until its element can be used', async ({ page }) => {
+  await page.setContent(`<style>#over { position: fixed; inset: 0 } #late { display: none } .on #late { display: inline }</style>
+    <button id=save disabled>Save</button><button id=late>Late</button><input id=text readonly><select id=pick><option>one</select><button id=under>Under</button><p id=out></p><script>
+    const $ = (id) => document.getElementById(id), after = (ms, f) => setTimeout(f, ms)
+    for (const id of ['save', 'late', 'under']) $(id).onclick = () => { $('out').textContent += id + ' ' }
+    $('text').oninput = $('pick').onchange = (e) => { $('out').textContent += e.target.value + ' ' }
+    after(450, () => { $('save').disabled = false }); after(900, () => { document.body.className = 'on' })
+    after(1300, () => { $('text').readOnly = false }); after(1700, () => { $('pick').innerHTML += '<option>two' })
+    const cover = () => { const d = document.createElement('div'); d.id = 'over'; document.body.append(d); setTimeout(() => d.remove(), 700) }</script>`)
+  await page.locator('#save').click()
+  await page.locator('#late').click()
+  await page.locator('#text').fill('typed')
+  expect(await page.locator('#pick').selectOption('two')).toEqual(['two'])
+  await page.evaluate('cover()')
+  await page.locator('#under').click()
+  await expect(page.locator('#out')).toHaveText('save late typed two under')
+  await page.evaluate(() => { document.querySelector<HTMLButtonElement>('#save')!.disabled = true })
+  await expect(page.locator('#save').click({ timeout: 700 })).rejects.toThrow(/element is not enabled/)
+  await expect(page.locator('#pick').selectOption('three', { timeout: 700 })).rejects.toThrow(/did not find some options/)
+})
+
+test('waits for a list', async ({ page }) => {
+  await page.setContent(`<ul></ul><script>const fill = (n, ms) => setTimeout(() => { document.querySelector('ul').innerHTML = Array.from({ length: n }, (_, i) => '<li class=c>row ' + i).join('') }, ms)
+    fill(1, 200); fill(3, 400); fill(0, 900)</script>`)
+  const rows = page.locator('li')
+  await expect(rows).toHaveText(['row 0', 'row 1', 'row 2'])
+  await expect(rows).toContainText(['0', '2'])
+  await expect(rows).toHaveClass(['c', 'c', 'c'])
+  await expect(rows).not.toHaveText(['row 0', 'row 1', 'row 2'])
+  await expect(rows).toHaveText([])
+  const error = await expect(rows).toHaveText(['none'], { timeout: 600 }).then(() => null, (e: Error) => e)
+  expect(error?.message).toContain('none')
+})
+
+test('waits for an element to hide, to show and to go', async ({ page }) => {
+  await page.setContent(`${show}<script>const at = (ms, f) => setTimeout(f, ms)
+    at(400, () => { state.style.display = 'none' }); at(900, () => { state.style.display = '' }); at(1500, () => state.remove())</script>`)
+  const it = page.locator('#state')
+  await it.waitFor()
+  await it.waitFor({ state: 'hidden' })
+  await it.waitFor({ state: 'visible' })
+  await it.waitFor({ state: 'detached' })
+  expect(await it.count()).toBe(0)
+})
+
+test('a failure shows the element as it is at the end', async ({ page }) => {
+  await page.setContent(`<button id=state>waiting</button><script>setTimeout(() => { state.innerHTML = 'almost <b>there</b>' }, 300)</script>`)
+  const error = await expect(page.locator('#state')).toHaveText('done', { timeout: 1500 }).then(() => null, (e: Error) => e)
+  expect(error?.message).toContain('almost there')
+  await expect(expect(page).toHaveURL(/nowhere/, { timeout: 500 })).rejects.toThrow(/nowhere/)
+})
+
+test('an action that was given up does not come later', async ({ page }) => {
+  await page.setContent(`<input id=text type=date readonly><button id=save disabled onclick="text.value = '2026-01-01'">Save</button>`)
+  for (const act of [() => page.locator('#text').fill('2026-12-31', { timeout: 150 }), () => page.locator('#save').click({ timeout: 150 })]) {
+    await page.evaluate(() => { setInterval(() => { document.body.dataset.at = `${Date.now()}` }, 20) })
+    await expect(act()).rejects.toThrow(/Timeout 150ms exceeded/)
+    await page.evaluate(() => { for (const e of document.querySelectorAll('input, button')) { e.removeAttribute('readonly'); e.removeAttribute('disabled') } })
+    await page.waitForTimeout(500)
+    expect(await page.locator('#text').inputValue()).toBe('')
+    await page.evaluate(() => { document.querySelector('button')!.disabled = true })
+  }
+})

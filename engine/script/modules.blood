@@ -363,7 +363,7 @@ priv fn want_module(h: Host, id: u32, by: Importer, node: nt.base.NodeRef) needs
     }
     let .Some((state, request, url, source)) = move found else { return }
     if state == .Loading && !by.is_late { let _ = h.page.with({ mut p => p.want_now(request) }) }
-    if state == .Fetched { compile(h, id, source, url, by.is_late, node) }
+    if state == .Fetched { compile(h, id, source, 0, url, by.is_late, node) }
 }
 
 /// `<link rel=modulepreload>`: fetches a module for later. What it imports waits until a script wants it.
@@ -419,7 +419,7 @@ priv fn tell_links(h: Host, id: u32, ok: bool) {
 priv fn retry_missing(h: Host, root: u32, by: Importer, node: nt.base.NodeRef) needs { Js } {
     let gone = h.realm() { mut r =>
         let out: Vec<(u32, u64, str, str, nt.net.Url, ModuleFetch)> = []
-        if r.modules.rows[root.to_u64()].linked { return out }
+        if r.modules.rows[root.to_u64()].linked || !r.modules.rows.any({ m => m.state == .Missing }) { return out }
         for id in r.modules.graph(root) {
             let at = id.to_u64()
             for i in 0..r.modules.rows[at].needs_mods.len() {
@@ -446,13 +446,20 @@ fn pass_terms(h: Host, t: Terms) needs { Js } {
     if !nonce.is_empty() || !t.base.is_empty() || t.with_cookies { Js.set_terms("$nonce\0${t.base}\0${if t.with_cookies { "c" } else { "" }}") }
 }
 
-/// Compiles a module whose source is here, and starts to load what it imports.
-priv fn compile(h: Host, id: u32, source: view str, url: str, is_late: bool, node: nt.base.NodeRef) needs { Js } {
+/// Where the network has a body that it lends, or None if the page gave it up meanwhile.
+fn name_lent(h: Host, id: nt.net.RequestId) -> Option<u64> {
+    let name = h.page.with({ mut p => p.network().with({ mut s => s.lent(id) }) ?? 0 }) ?? 0
+    if name == 0 { .None } else { .Some(name) }
+}
+
+/// Compiles a module whose source is here, and starts to load what it imports. `lent` names the source where the
+/// network has it, and is 0 most often.
+priv fn compile(h: Host, id: u32, source: view str, lent: u64, url: str, is_late: bool, node: nt.base.NodeRef) needs { Js } {
     let .Some((base, fetch)) = h.realm({ mut r => (r.modules.rows[id.to_u64()].base.clone(), r.modules.rows[id.to_u64()].fetch.clone()) }) else { return }
     let by = Importer { base, fetch: fetch.clone(), is_late }
     make_ready(h, main_world(h))
     pass_terms(h, Terms { nonce: fetch.nonce.clone(), base: if by.base.href() == url { "" } else { by.base.href() }, with_cookies: false })
-    match try Js.compile_module(main_world(h), source, url) {
+    match try { if lent == 0 { Js.compile_module(main_world(h), source, url)? } else { Js.compile_lent(main_world(h), lent, url)? } } {
         .Ok(value) => {
             let wanted: Vec<ModuleRequest> = []
             Js.module_requests(value, mut wanted)
@@ -493,17 +500,17 @@ priv fn break_module(h: Host, id: u32, move e: Exception) {
 /// A module and all it imports, each once, what is imported first.
 priv fn Modules.graph(m: Modules, root: u32) -> Vec<u32> {
     let out: Vec<u32> = []
-    let seen: Map<u32, bool> = Map.new()
+    let seen: Vec<bool> = Vec.filled(m.rows.len(), false)
     let open: Vec<(u32, u64)> = [(root, 0)]
-    seen.insert(root, true)
+    seen[root.to_u64()] = true
     while open.len() > 0 {
         let top = open.len() - 1
         let (id, next) = open[top]
         if next < m.rows[id.to_u64()].needs_mods.len() {
             open[top].1 = next + 1
             let child = m.rows[id.to_u64()].needs_mods[next]
-            if !seen.contains(child) {
-                seen.insert(child, true)
+            if !seen[child.to_u64()] {
+                seen[child.to_u64()] = true
                 open.push((child, 0))
             }
         } else {
@@ -518,7 +525,17 @@ priv fn Modules.graph(m: Modules, root: u32) -> Vec<u32> {
 pub fn Modules.is_complete(m: Modules, root: u32) -> bool {
     // Asked again with each module that arrives, and most often it is no yet.
     if m.rows[root.to_u64()].state == .Loading { return false }
-    for id in m.graph(root) { if m.rows[id.to_u64()].state == .Loading { return false } }
+    let seen: Vec<bool> = Vec.filled(m.rows.len(), false)
+    let open: Vec<u32> = [root]
+    seen[root.to_u64()] = true
+    while open.try_pop() is .Some(id) {
+        for child in m.rows[id.to_u64()].needs_mods {
+            if seen[child.to_u64()] { continue }
+            if m.rows[child.to_u64()].state == .Loading { return false }
+            seen[child.to_u64()] = true
+            open.push(child)
+        }
+    }
     true
 }
 
@@ -567,7 +584,7 @@ pub fn start_module(h: Host, node: nt.base.NodeRef, s: ModuleStart) -> u32 needs
     // V8 counts lines from the start of what it compiles, and this puts errors where they are in the file.
     let padded = Vec.filled<u8>(std.num.max(s.line, 1).to_u64() - 1, '\n')
     padded.push_bytes(std.bytes.of_str(text))
-    compile(h, id, std.text.from_utf8_lossy(padded), s.url, false, node)
+    compile(h, id, std.text.from_utf8_lossy(padded), 0, s.url, false, node)
     id
 }
 
@@ -593,6 +610,16 @@ priv fn is_whole_mime(mime: str) -> bool {
 
 /// The answer to a request, if it was for a module. Then its bytes are taken.
 pub fn module_loaded(h: Host, request: nt.net.RequestId, node: nt.base.NodeRef, mut answer: Option<ScriptAnswer>) needs { Js } {
+    // Nothing but the compiler can read a body in its place.
+    let lent: u64 = 0
+    if answer is .Some(a) && a.head is .Some(head) && head.lent {
+        lent = name_lent(h, request) ?? 0
+        if lent == 0 { answer = .None }
+    }
+    if lent != 0 && !(Js.is_lent_text(lent) && crew_of(h) == 0 && h.realm({ mut r => r.modules.rows.any({ m => m.state == .Loading && m.request == request && m.is_wanted && m.kind.is_empty() && m.integrity.is_empty() }) }) == .Some(true)) {
+        if std.mem.take(mut answer) is .Some(a) { answer = .Some(ScriptAnswer { head: a.head.clone(), bytes: Js.lent_bytes(lent) }) }
+        lent = 0
+    }
     let found = h.realm() { mut r =>
         let .Some(i) = r.modules.rows.find_index({ m => m.state == .Loading && m.request == request }) else { return Option.None }
         let kind = r.modules.rows[i].kind.clone()
@@ -636,7 +663,7 @@ pub fn module_loaded(h: Host, request: nt.net.RequestId, node: nt.base.NodeRef, 
                 }
                 r.modules.rows[at].is_wanted
             }
-            if is_wanted == .Some(true) { compile(h, id, source, url, false, node) }
+            if is_wanted == .Some(true) { compile(h, id, source, lent, url, false, node) }
             return
         }
         "css" => try css_module(h, source, url)

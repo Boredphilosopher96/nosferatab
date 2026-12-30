@@ -107,7 +107,6 @@ class Buffers final : public v8::ArrayBuffer::Allocator {
   std::atomic<size_t> held_{0};
 };
 
-uint64_t key_of(nt_v8_object o) { return uint64_t(o.iface) << 32 | o.id; }
 
 World *world_of(Local<v8::Context> c) {
   if (c->GetNumberOfEmbedderDataFields() <= kWorldSlot) return nullptr;
@@ -380,27 +379,6 @@ void disown(nt_v8_rt *rt, Wrapper *w) {
   rt->wrappers.give(w);
 }
 
-void hold(std::unordered_map<uint64_t, Holders> &all, uint64_t key) { all[key].worlds++; }
-void let_go(std::unordered_map<uint64_t, Holders> &all, std::vector<uint64_t> &dead, uint64_t key) {
-  Holders &h = all[key];
-  if (--h.worlds || h.queued) return;
-  h.queued = true;
-  dead.push_back(key);
-}
-// Something can be wrapped again after its death was queued, so that is checked here.
-template <class F>
-size_t take_dead(std::unordered_map<uint64_t, Holders> &all, std::vector<uint64_t> &dead, size_t cap, F put) {
-  size_t n = 0;
-  while (n < cap && !dead.empty()) {
-    auto h = all.find(dead.back());
-    dead.pop_back();
-    if (h->second.worlds) { h->second.queued = false; continue; }
-    put(n++, h->first);
-    all.erase(h);
-  }
-  return n;
-}
-
 // The wrappers of one tree form a ring, each holding the next, so they live and die together. While any
 // node of a tree has a wrapper in a world, so does the root, which is where others join the ring.
 void link(Wrapper *a, Local<v8::Object> a_object, Wrapper *b, Local<v8::Object> b_object) {
@@ -457,6 +435,15 @@ Wrapper *wrapper_at(World *w, nt_v8_node n) {
   Wrapper *found = wrapper_in(w->rt, slot);
   return found->extra == n.generation ? found : nullptr;
 }
+// Whether a world of this page has a wrapper for an object.
+bool is_held(nt_v8_rt *rt, const Group *g, nt_v8_object x) {
+  for (World *w : g->worlds) if (w->objects.find(rt->wrappers, x.iface, x.id)) return true;
+  return false;
+}
+void note_object(World *w, Wrapper *made) {
+  w->objects.add(*made);
+  if (!w->group->dead_objects.empty()) w->group->may_repeat = true;
+}
 // Before its handle goes.
 void forget(nt_v8_rt *rt, Wrapper *w) {
   World *world = rt->worlds[w->world].get();
@@ -466,9 +453,8 @@ void forget(nt_v8_rt *rt, Wrapper *w) {
     world->ended++;
     world->group->dead_nodes.push_back({w->id, w->extra});
   } else {
-    uint64_t key = key_of(nt_v8_object{w->extra, w->id});
-    world->objects.erase(key);
-    let_go(world->group->object_holders, world->group->dead_objects, key);
+    world->objects.remove(*w);
+    if (!is_held(rt, world->group, {w->extra, w->id})) world->group->dead_objects.push_back({w->extra, w->id});
   }
 }
 void wrapper_died(const v8::WeakCallbackInfo<Wrapper> &info) {
@@ -616,16 +602,13 @@ Local<v8::Object> wrap(World *w, nt_v8_node n, uint32_t iface, nt_v8_node root, 
   return made->handle.Get(iso);
 }
 Local<v8::Object> wrap(World *w, nt_v8_object x) {
-  uint64_t key = key_of(x);
-  auto found = w->objects.find(key);
-  if (found != w->objects.end()) return found->second->handle.Get(w->rt->iso);
+  Wrappers &rows = w->rt->wrappers;
+  if (uint32_t at = w->objects.find(rows, x.iface, x.id)) return rows[at].handle.Get(w->rt->iso);
   Local<v8::Object> o = new_object(w, x.iface);
   if (o.IsEmpty()) return o;
   // As in wrap_alone.
-  found = w->objects.find(key);
-  if (found != w->objects.end()) return found->second->handle.Get(w->rt->iso);
-  w->objects[key] = bind(w, o, x.iface, false, x.id, x.iface);
-  hold(w->group->object_holders, key);
+  if (uint32_t at = w->objects.find(rows, x.iface, x.id)) return rows[at].handle.Get(w->rt->iso);
+  note_object(w, bind(w, o, x.iface, false, x.id, x.iface));
   return o;
 }
 
@@ -1071,7 +1054,7 @@ double time_of(World *w, uint32_t op) {
   f.number = &now;
   nt_v8_call call{rt, rt->user, w->group->page, w->id, op, {}};
   rt->frame = &f;
-  rt->host(&call, nullptr, 0, reinterpret_cast<const uint8_t *>(""), 0);
+  rt->host.ask_clock(&call);
   rt->frame = f.outer;
   return now;
 }
@@ -1665,9 +1648,19 @@ bool near_answer(const v8::FunctionCallbackInfo<Value> &info) {
   auto before = [](const nt_v8_tree_node &m) { return m.prev; };
   switch (What) {
     case 'T': break;  // answered above
-    // Nodes outside of the page can belong to another document, which only the host knows.
-    case 'C': if (n.flags & kConnected) info.GetReturnValue().Set(true); return n.flags & kConnected;
-    case 'D': return n.flags & kConnected && answer_node(w, n.kind == kDocumentKind ? 0 : kDocument, info);
+    // With several documents only the host knows to which one a node outside of the page belongs.
+    case 'C':
+      if (!(n.flags & kConnected) && t.rules & NT_V8_SEVERAL) return false;
+      info.GetReturnValue().Set((n.flags & kConnected) != 0);
+      return true;
+    case 'D': {
+      if (n.flags & kConnected) return answer_node(w, n.kind == kDocumentKind ? 0 : kDocument, info);
+      if (t.rules & NT_V8_SEVERAL) return false;
+      // What a template holds is below a fragment.
+      const nt_v8_tree_node *top = &n;
+      for (int i = 0; top->parent && i < 32; i++) top = &t.nodes[top->parent];
+      return !top->parent && top->kind == kElementKind && answer_node(w, kDocument, info);
+    }
     case 'P': return answer_node(w, n.parent, info);
     case 'E': return answer_node(w, t.nodes[n.parent].kind == kElementKind ? n.parent : 0, info);
     case 'F': return answer_node(w, n.first, info);
@@ -4065,36 +4058,28 @@ const intptr_t *references() {
   }();
   return all.data();
 }
-// A blob is of no use to another table of interfaces, since its functions know their members by number.
-uint64_t table_hash(const nt_v8_rt *rt) {
-  uint64_t h = 0xcbf29ce484222325;
-  auto mix = [&h](uint64_t v) {
-    h = (h ^ v) * 0x9e3779b97f4a7c15;
-    h ^= h >> 32;
-  };
-  // Eight bytes at a time, since every start does this and the scripts of the interfaces are long.
-  auto add = [&mix](const void *p, size_t n) {
-    auto *at = static_cast<const uint8_t *>(p);
-    mix(n);
-    for (; n >= 8; at += 8, n -= 8) {
-      uint64_t v;
-      memcpy(&v, at, 8);
-      mix(v);
-    }
-    uint64_t rest = 0;
-    if (n) memcpy(&rest, at, n), mix(rest);
-  };
-  for (const Interface &k : rt->interfaces) add(k.name.data(), k.name.size()), add(&k.parent, sizeof k.parent), add(&k.is_worker, 1), add(k.setup.data(), k.setup.size());
-  for (const Method &m : rt->methods) {
-    uint32_t n[] = {m.kind, m.op, m.iface};
-    add(n, sizeof n), add(m.name.data(), m.name.size()), add(m.args.data(), m.args.size()), add(&m.constant, sizeof m.constant);
+// A blob is of no use to another table of interfaces, since its functions know their members by number. So each entry of
+// the table counts, as it comes: reading all of them once more at the first page took 0.4 ms.
+void note_mix(uint64_t &h, uint64_t v) {
+  h = (h ^ v) * 0x9e3779b97f4a7c15;
+  h ^= h >> 32;
+}
+void note(nt_v8_rt *rt, const void *p, size_t n) {
+  // Eight bytes at a time, since every start does this.
+  auto *at = static_cast<const uint8_t *>(p);
+  note_mix(rt->table, n);
+  for (; n >= 8; at += 8, n -= 8) {
+    uint64_t v;
+    memcpy(&v, at, 8);
+    note_mix(rt->table, v);
   }
-  return h;
+  uint64_t rest = 0;
+  if (n) memcpy(&rest, at, n), note_mix(rt->table, rest);
 }
 const Snapshot *usable_snapshot(const nt_v8_rt *rt) {
   if (g_snapshot.raw_size < int(sizeof(Snapshot))) return nullptr;
   auto *s = reinterpret_cast<const Snapshot *>(g_snapshot.data);
-  return s->magic == kSnapshotMagic && s->interfaces == rt->interfaces.size() && s->table == table_hash(rt) ? s : nullptr;
+  return s->magic == kSnapshotMagic && s->interfaces == rt->interfaces.size() && s->table == rt->table ? s : nullptr;
 }
 
 constexpr const char *kOriginals[] = {"setTimeout", "clearTimeout", "error"};
@@ -4253,30 +4238,44 @@ static size_t heap_size(nt_v8_rt *rt) {
 }
 
 // All sources together stay below the first number, or below the second while they are recorded.
-static constexpr int kLongScript = NT_V8_LONG_SCRIPT, kKnownScripts = 16 << 20, kRecordedScripts = 256 << 20;
+static constexpr size_t kLongScript = NT_V8_LONG_SCRIPT, kKnownScripts = 16 << 20, kRecordedScripts = 256 << 20;
+// What a short one costs besides its text, about, in the same measure.
+static constexpr size_t kKnownCost = 1 << 10;
 
-// By `text`, or for a shorter one by `source`.
-static Known *find_known(nt_v8_rt *rt, const std::shared_ptr<const SharedText> &text, Local<v8::String> source, std::string_view url, uint32_t line, uint32_t terms, bool module) {
-  // A debugger hears only of what is compiled.
-  if (rt->shows_sources) return nullptr;
-  if (text ? text->units < kLongScript : source.IsEmpty() || source->Length() < kLongScript) return nullptr;
-  for (auto i = rt->known.begin(); i != rt->known.end(); ++i) {
-    if (i->script.IsEmpty() != module || i->url != url || i->line != line || i->terms != terms || i->text != text || (!text && !i->source.Get(rt->iso)->StringEquals(source))) continue;
-    Known k = std::move(*i);
-    rt->known.erase(i);
-    rt->known.push_back(std::move(k));
-    return &rt->known.back();
+void KnownScripts::forget_first() {
+  auto [i, end] = by_url.equal_range(all.front().url);
+  while (i != end && i->second != all.begin()) ++i;
+  by_url.erase(i);
+  units -= all.front().units + kKnownCost;
+  all.pop_front();
+}
+// `shared` is that of `text`, if it has one. `world` is where a module goes, and 0 for a script.
+static Known *find_known(nt_v8_rt *rt, const std::shared_ptr<const SharedText> &shared, std::string_view text, std::string_view url, uint32_t line, uint32_t terms, bool module, uint32_t world) {
+  // A debugger hears only of what is compiled. A recording has to compile modules, or they keep to themselves
+  // which functions ran.
+  if (rt->shows_sources || (module && nt_recording())) return nullptr;
+  auto [i, end] = rt->known.by_url.equal_range(url);
+  for (; i != end; ++i) {
+    Known &k = *i->second;
+    // Two equal modules of one page have nothing in common, not even the arrays of their template strings.
+    if (k.script.IsEmpty() != module || k.line != line || k.terms != terms || k.text != shared || (!shared && k.own != text) || (module && k.world == world)) continue;
+    k.world = world;
+    rt->known.all.splice(rt->known.all.end(), rt->known.all, i->second);
+    return &k;
   }
   return nullptr;
 }
-static void know(nt_v8_rt *rt, std::shared_ptr<const SharedText> text, Local<v8::String> source, std::string_view url, uint32_t line, uint32_t terms, Local<v8::UnboundScript> script, Local<v8::UnboundModuleScript> module) {
-  if (source->Length() < kLongScript) return;
-  rt->known.push_back({v8::Global<v8::String>(rt->iso, source), std::move(text), std::string(url), line, terms, v8::Global<v8::UnboundScript>(rt->iso, script),
-                       v8::Global<v8::UnboundModuleScript>(rt->iso, module)});
-  int all = 0, most = nt_recording() ? kRecordedScripts : kKnownScripts;
-  size_t first = rt->known.size();
-  while (first && (all += rt->known[first - 1].source.Get(rt->iso)->Length()) <= most) first--;
-  rt->known.erase(rt->known.begin(), rt->known.begin() + first);
+static void know(nt_v8_rt *rt, std::shared_ptr<const SharedText> shared, std::string_view text, Local<v8::String> source, std::string_view url, uint32_t line, uint32_t terms, Local<v8::UnboundScript> script, Local<v8::UnboundModuleScript> module, uint32_t world) {
+  size_t units = size_t(source->Length());
+  // V8 finds short scripts by itself.
+  if (units < kLongScript && (nt_recording() || module.IsEmpty())) return;
+  KnownScripts &known = rt->known;
+  std::string own(shared ? std::string_view() : text);
+  known.all.push_back({std::move(shared), std::move(own), std::string(url), line, terms, world, units, {}, v8::Global<v8::UnboundScript>(rt->iso, script), v8::Global<v8::UnboundModuleScript>(rt->iso, module)});
+  if (nt_recording()) known.all.back().source.Reset(rt->iso, source);
+  known.by_url.emplace(known.all.back().url, std::prev(known.all.end()));
+  known.units += units + kKnownCost;
+  while (known.units > (nt_recording() ? kRecordedScripts : kKnownScripts)) known.forget_first();
 }
 
 #ifdef __linux__
@@ -4323,6 +4322,17 @@ int nt_cores() {
   return all;
 }
 
+#if defined __linux__ && defined __x86_64__
+// Abseil's own measures the processor's clock in the first isolate's start, where V8's profiler asks for it to have it
+// ready for a signal: it sleeps for 1 ms, then 2 ms, until two results agree. Nothing needs the exact number: V8 throws it
+// away, and a lock that waits for long looks at its thread's priority again after about so many ticks.
+// native/deps/build.sh makes this one win.
+namespace absl::base_internal {
+double NominalCPUFrequency();
+double NominalCPUFrequency() { return 2.5e9; }
+}  // namespace absl::base_internal
+#endif
+
 // ICU's, which V8 has inside. The number is that of its version.
 const char *nt_own_locale() NT_SYMBOL("uloc_getDefault_78");
 
@@ -4358,6 +4368,11 @@ void nt_v8_init(const uint8_t *flags, size_t flags_len, int32_t workers) {
     v8::V8::Initialize();
     g_allocator = new Buffers(v8__ArrayBuffer__Allocator__NewDefaultAllocator());
   });
+}
+
+void nt_v8_init_early(void) {
+  // What V8 needs once in a process takes 1 ms, and the first runtime waits for whatever is left of it.
+  std::thread([] { nt_v8_init(nullptr, 0, 0); }).detach();
 }
 
 static uint64_t steady_ns() {
@@ -4588,13 +4603,16 @@ void nt_v8_rt_free(nt_v8_rt *rt) {
   }
   // V8's threads may still optimize a script, and read Method::fast for that until Dispose has ended them.
   std::deque<Method> methods = std::move(rt->methods);
+  bool is_in = rt->is_in;
   delete rt;
   if (!iso) return;
+  if (is_in) iso->Exit();
   v8__Platform__NotifyIsolateShutdown(g_platform, iso);
   iso->Dispose();
   g_isolates--;
 }
 void nt_v8_set_user(nt_v8_rt *rt, uint64_t user) { rt->user = user; }
+void nt_v8_stay(nt_v8_rt *rt) { rt->stays = true; }
 void nt_v8_give_way(nt_v8_rt *rt, uint64_t ns) { rt->quiet_until = steady_ns() + ns; }
 uint64_t nt_v8_gives_way(nt_v8_rt *rt) {
   uint64_t until = std::min(rt->patient_until, rt->quiet_until);
@@ -4824,18 +4842,36 @@ int32_t nt_v8_interface(nt_v8_rt *rt, const uint8_t *name, size_t len, int32_t p
   Interface &k = rt->interfaces.back();
   k.name.assign(reinterpret_cast<const char *>(name), len);
   k.parent = parent;
+  note(rt, name, len), note(rt, &parent, sizeof parent);
   if (k.name == "Window") rt->window = id;
   if (k.name == "Location") rt->location = id;
   return id;
 }
+// Most setups are texts in the program itself, 650 KB of them. Those need no copy.
+#ifdef __linux__
+extern "C" const char kProgram[] __asm__("__executable_start"), kProgramEnd[] __asm__("etext");
+static bool is_in_program(const void *p) { return p >= kProgram && p < kProgramEnd; }
+#else
+static bool is_in_program(const void *) { return false; }
+#endif
 void nt_v8_interface_setup(nt_v8_rt *rt, uint32_t iface, const uint8_t *source, size_t len) {
-  if (iface < rt->interfaces.size()) rt->interfaces[iface].setup.assign(reinterpret_cast<const char *>(source), len);
+  if (iface >= rt->interfaces.size()) return;
+  Interface &k = rt->interfaces[iface];
+  k.setup = {reinterpret_cast<const char *>(source), len};
+  if (!is_in_program(source)) k.setup = k.setup_kept = k.setup;
+  // Both ends stand for the rest, since a snapshot is always made by a build of the same sources.
+  size_t end = std::min<size_t>(len, 64);
+  note(rt, &iface, sizeof iface), note(rt, &len, sizeof len), note(rt, source, end), note(rt, source + len - end, end);
 }
 void nt_v8_interface_worker(nt_v8_rt *rt, uint32_t iface) {
-  if (iface < rt->interfaces.size()) rt->interfaces[iface].is_worker = true;
+  if (iface >= rt->interfaces.size()) return;
+  rt->interfaces[iface].is_worker = true;
+  note(rt, &iface, sizeof iface);
 }
 int32_t nt_v8_member(nt_v8_rt *rt, uint32_t iface, uint32_t kind, uint32_t op, const uint8_t *name, size_t len, const uint8_t *args, size_t args_len, double constant) {
   if (!rt->worlds.empty() || iface >= rt->interfaces.size() || kind > NT_V8_LATE) return -1;
+  uint32_t what[] = {kind, op, iface};
+  note(rt, what, sizeof what), note(rt, name, len), note(rt, args, args_len), note(rt, &constant, sizeof constant);
   Method m{rt, uint32_t(rt->methods.size()), kind, op, iface, std::string(reinterpret_cast<const char *>(name), len), {}, 0, false, constant, false, 0, {}, 0, false, 0, false, false};
   m.follows = args_len && args[0] == 'N' && (m.name == "getComputedStyle" || m.name == "createTreeWalker" || m.name == "createNodeIterator" || m.name == "serializeToString");
   if (kind == NT_V8_LATE) {
@@ -4912,10 +4948,11 @@ static bool collect_worlds(nt_v8_rt *rt, size_t most) {
   if (heap_size(rt) < enough) return false;
   size_t before = rt->unlittered;
   rt->clears = 0;
-  // Twice if the first one let too little go. V8 may have been marking since before the world closed, and then that
-  // collection only ends this and keeps what was alive when it began. And what V8's threads optimize holds its
-  // function, and with that the whole page: the notice drops what waits or is done, but not what a thread is at.
-  for (int i = 0; i < 2 && (!i || rt->live >= enough); i++) {
+  // V8 may have been marking since before the world closed, and then the first collection only ends this and keeps what
+  // was alive when it began. What V8's threads optimize holds its function too, and with that the whole page: the notice
+  // drops what waits or is done, but not what a thread is at. `judge_worlds` leaves that to the next pause.
+  const int most_times = rt->is_marking ? 2 : 1;
+  for (int i = 0; i < most_times && (!i || rt->live >= enough); i++) {
     rt->iso->ContextDisposedNotification(v8::ContextDependants::kSomeDependants);
     collect_once(rt);
   }
@@ -4975,10 +5012,10 @@ uint32_t nt_v8_world_open(nt_v8_rt *rt, const nt_v8_page *page, const uint8_t *n
   w->name.assign(reinterpret_cast<const char *>(name), len);
   w->worker = w->name == NT_V8_WORKER;
   if (w->worker) w->name.clear();
-  // Most worlds are noted only, since no script ever runs in them. A driver that listens hears of each.
+  // Most worlds are noted only, since no script ever runs in them. A driver that listens hears of each, also of these.
   // Scripts can only hold a window that has globals.
   World *old = heir == UINT32_MAX || !rt->worlds[heir] || rt->worlds[heir]->context.IsEmpty() ? nullptr : rt->worlds[heir].get();
-  if (old || nt_inspected(rt, page->group)) fill_world(rt, w, old);
+  if (old || (nt_inspected(rt, page->group) && !nt_inspector_tell(rt, w))) fill_world(rt, w, old);
   return id;
 }
 static bool is_word(v8::Isolate *iso, Local<v8::String> s) {
@@ -5013,6 +5050,14 @@ static void fill_world(nt_v8_rt *rt, World *w, World *heir) {
   // V8 numbers contexts in this order, and drivers expect the page's own first.
   for (World *o : w->group->worlds)
     if (o->main && o != w) nt_world(rt, o->id);
+  // Clients know the numbers of these already, and later V8 would give them others.
+  if (rt->inspector) {
+    std::vector<World *> before;
+    for (auto &o : rt->worlds)
+      if (o && o.get() != w && o->told_as && o->context.IsEmpty() && (!w->told_as || o->told_as < w->told_as)) before.push_back(o.get());
+    std::sort(before.begin(), before.end(), [](World *a, World *b) { return a->told_as < b->told_as; });
+    for (World *o : before) nt_world(rt, o->id);
+  }
   v8::Isolate *iso = rt->iso;
   uint32_t id = w->id;
   w->seat = uint32_t(std::countr_zero(~(rt->seats & ~(1u << kNoSeat))));
@@ -5159,6 +5204,7 @@ static void close_world(nt_v8_rt *rt, uint32_t id) {
   World *w = rt->worlds[id].get();
   leave_friends(rt, w);
   if (w->context.IsEmpty()) {
+    if (w->told_as) nt_inspector_untell(rt, w);
     std::erase(w->group->worlds, w);
     if (!--w->group->open) rt->groups.erase(w->group->id);
     rt->worlds[id].reset();
@@ -5189,8 +5235,8 @@ static void close_world(nt_v8_rt *rt, uint32_t id) {
     w->group->dead_nodes.push_back({n->id, n->extra});
     disown(rt, n);
   }
-  while (!w->objects.empty()) {
-    Wrapper *o = w->objects.begin()->second;
+  for (uint32_t at : w->objects.places()) {
+    Wrapper *o = &rt->wrappers[at];
     forget(rt, o);
     disown(rt, o);
   }
@@ -5261,7 +5307,7 @@ void nt_v8_snapshot(nt_v8_rt *rt, uint32_t id, nt_v8_text *o) {
     if (n) nt_die("a node can't go into a snapshot");
   if (!w->objects.empty()) nt_die("an object can't go into a snapshot");
   nt_inspector_free(rt);
-  Snapshot head{kSnapshotMagic, table_hash(rt), uint32_t(rt->interfaces.size()), 0};
+  Snapshot head{kSnapshotMagic, rt->table, uint32_t(rt->interfaces.size()), 0};
   std::vector<Kept> kept(rt->interfaces.size());
   {
     v8::HandleScope hs(rt->iso);
@@ -5364,12 +5410,11 @@ nt_v8_val nt_v8_run(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size_t 
   uint32_t terms = own ? 0 : next_terms(w);
   Local<v8::Data> options = options_of(iso, terms);
   std::string_view from(reinterpret_cast<const char *>(url), url_len);
-  Known *k = shared ? find_known(rt, shared, {}, from, line, terms, false) : nullptr;
+  Known *k = own || len < kLongScript ? nullptr : find_known(rt, shared, text, from, line, terms, false, 0);
   if (!k && !nt_source(rt, shared, source, len).ToLocal(&s)) { fail_with(rt, "RangeError: the script is too large"); return 0; }
   if (!nt_str(iso, url, url_len).ToLocal(&n)) { fail_with(rt, "RangeError: the script is too large"); return 0; }
   v8::ScriptOrigin origin = own ? own_origin(iso) : v8::ScriptOrigin(n, line ? int(line) - 1 : 0, 0, kOpen, -1, k ? Local<Value>() : nt_source_map(rt, shared), false, false, false, options);
   Local<v8::Script> script;
-  if (!own && !shared) k = find_known(rt, shared, s, from, line, terms, false);
   if (k) {
     script = k->script.Get(iso)->BindToCurrentContext();
   } else {
@@ -5378,7 +5423,7 @@ nt_v8_val nt_v8_run(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size_t 
     v8::ScriptCompiler::Source src(s, origin, nt_saved_code(code, code_len));
     if (!is_ahead && !v8::ScriptCompiler::Compile(cx, &src, code_len ? v8::ScriptCompiler::kConsumeCodeCache : nt_recording() ? v8::ScriptCompiler::kProduceCompileHints : v8::ScriptCompiler::kNoCompileOptions).ToLocal(&script)) return caught(rt, cx, tc);
     nt_count_code(src.GetCachedData());
-    if (!own) know(rt, shared, s, from, line, terms, script->GetUnboundScript(), {});
+    if (!own) know(rt, shared, text, s, from, line, terms, script->GetUnboundScript(), {}, 0);
   }
   if (!script->Run(cx).ToLocal(&r)) return caught(rt, cx, tc);
   if (own && rt->own_scripts.size() < 16) rt->own_scripts.push_back({std::string(text), v8::Global<v8::UnboundScript>(iso, script->GetUnboundScript())});
@@ -5499,20 +5544,18 @@ int32_t nt_v8_get(nt_v8_rt *rt, uint32_t world, nt_v8_val object, const uint8_t 
 
 // ---- modules
 
-nt_v8_val nt_v8_module(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len, const uint8_t *saved, size_t saved_len) {
+static nt_v8_val compile_module(nt_v8_rt *rt, uint32_t world, const std::shared_ptr<const SharedText> &shared, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len, const uint8_t *saved, size_t saved_len) {
   NT_TRY(rt, world);
   Local<v8::String> s, n;
-  std::shared_ptr<const SharedText> shared = nt_share_text(rt, source, len);
   // The terms are a nonce, the base address and more, with zero bytes between them.
   size_t gap = rt->terms.find('\0');
   std::string base = gap == std::string::npos ? "" : rt->terms.substr(gap + 1, rt->terms.find('\0', gap + 1) - gap - 1);
   std::string_view from(reinterpret_cast<const char *>(url), url_len);
   uint32_t terms = next_terms(w);
   Local<v8::Data> options = options_of(iso, terms);
-  // From its compiled form it would keep to itself which functions ran.
-  Known *k = nt_recording() || !shared ? nullptr : find_known(rt, shared, {}, from, 0, terms, true);
+  std::string_view text(reinterpret_cast<const char *>(source), len);
+  Known *k = find_known(rt, shared, text, from, 0, terms, true, world);
   if (!k && (!nt_source(rt, shared, source, len).ToLocal(&s) || !nt_str(iso, url, url_len).ToLocal(&n))) { fail_with(rt, "RangeError: the module is too large"); return 0; }
-  if (!k && !nt_recording() && !shared) k = find_known(rt, shared, s, from, 0, terms, true);
   auto keep = [&](Local<v8::Module> m) {
     rt->modules.emplace(m->GetIdentityHash(), Module{v8::Global<v8::Module>(iso, m), world, std::string(from), base, {}, {}});
     return make(rt, m);
@@ -5522,12 +5565,20 @@ nt_v8_val nt_v8_module(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size
   v8::ScriptCompiler::CachedData *code = nt_saved_code(saved, saved_len);  // V8 deletes it
   v8::ScriptCompiler::Source src(s, origin, code);
   Local<v8::Module> m;
-  bool is_ahead = !code && nt_ahead_take(rt, shared, {reinterpret_cast<const char *>(source), len}, true, [&](auto *from_ahead) { (void)v8::ScriptCompiler::CompileModule(cx, from_ahead, s, origin).ToLocal(&m); });
+  bool is_ahead = !code && nt_ahead_take(rt, shared, text, true, [&](auto *from_ahead) { (void)v8::ScriptCompiler::CompileModule(cx, from_ahead, s, origin).ToLocal(&m); });
   if (is_ahead && m.IsEmpty()) return caught(rt, cx, tc);
   if (!is_ahead && !v8::ScriptCompiler::CompileModule(iso, &src, code ? v8::ScriptCompiler::kConsumeCodeCache : nt_recording() ? v8::ScriptCompiler::kProduceCompileHints : v8::ScriptCompiler::kNoCompileOptions).ToLocal(&m)) return caught(rt, cx, tc);
   nt_count_code(code);
-  know(rt, shared, s, from, 0, terms, {}, m->GetUnboundModuleScript());
+  know(rt, shared, text, s, from, 0, terms, {}, m->GetUnboundModuleScript(), world);
   return keep(m);
+}
+nt_v8_val nt_v8_module(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len, const uint8_t *saved, size_t saved_len) {
+  return compile_module(rt, world, nt_share_text(rt, source, len), source, len, url, url_len, saved, saved_len);
+}
+nt_v8_val nt_v8_module_kept(nt_v8_rt *rt, uint32_t world, uint64_t name, const uint8_t *url, size_t url_len) {
+  std::shared_ptr<const SharedText> text = nt_kept_text(rt, name);
+  if (!text) nt_die("a module was named that is no text");
+  return compile_module(rt, world, text, reinterpret_cast<const uint8_t *>(text->bytes.data()), text->bytes.size(), url, url_len, nullptr, 0);
 }
 uint32_t nt_v8_module_requests(nt_v8_rt *rt, nt_v8_val v) {
   Enter e(rt);
@@ -6047,9 +6098,7 @@ void nt_v8_object_moved(nt_v8_rt *rt, nt_v8_val v, uint32_t world, nt_v8_object 
   forget(rt, who);
   who->id = to.id;
   who->world = target->id;
-  uint64_t key = key_of(to);
-  target->objects[key] = who;
-  hold(target->group->object_holders, key);
+  note_object(target, who);
 }
 size_t nt_v8_take_dead_nodes(nt_v8_rt *rt, uint32_t group, nt_v8_node *o, size_t cap) {
   Group *g = group_at(rt, group);
@@ -6069,7 +6118,23 @@ size_t nt_v8_take_dead_nodes(nt_v8_rt *rt, uint32_t group, nt_v8_node *o, size_t
 }
 size_t nt_v8_take_dead_objects(nt_v8_rt *rt, uint32_t group, nt_v8_object *o, size_t cap) {
   Group *g = group_at(rt, group);
-  return !g ? 0 : take_dead(g->object_holders, g->dead_objects, cap, [&](size_t i, uint64_t k) { o[i] = {uint32_t(k >> 32), uint32_t(k)}; });
+  if (!g || g->dead_objects.empty()) return 0;
+  std::vector<nt_v8_object> &dead = g->dead_objects;
+  if (std::exchange(g->may_repeat, false)) {
+    // Something can be wrapped again after its death was queued, and is queued again when that wrapper goes.
+    size_t room = std::bit_ceil(dead.size() * 2);
+    std::vector<uint64_t> seen(room);
+    std::erase_if(dead, [&](const nt_v8_object &x) {
+      uint64_t key = (uint64_t(x.iface) << 32 | x.id) + 1;
+      size_t i = key * 0x9e3779b97f4a7c15u >> 32 & (room - 1);
+      while (seen[i] && seen[i] != key) i = (i + 1) & (room - 1);
+      return std::exchange(seen[i], key) == key || is_held(rt, g, x);
+    });
+  }
+  size_t n = 0;
+  for (; n < cap && !dead.empty(); dead.pop_back()) o[n++] = dead.back();
+  if (dead.empty()) settle(dead);
+  return n;
 }
 
 nt_v8_val nt_v8_keep(nt_v8_rt *rt, nt_v8_val v) {

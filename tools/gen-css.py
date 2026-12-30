@@ -56,17 +56,31 @@ PHYSICAL = ["top", "right", "bottom", "left", "horizontal", "vertical",
 EXTRA_PHYSICAL = {"contain-intrinsic-size": ["contain-intrinsic-width", "contain-intrinsic-height"]}
 
 
-def fnv(name):
-    h = 0x811C9DC5
-    for b in name.encode():
-        h = ((h ^ b) * 0x01000193) & 0xFFFFFFFF
-    return h
+def word_hash(name):
+    """`word_hash` in engine/css/props.blood."""
+    b, n, all_ones = name.encode(), len(name), (1 << 64) - 1
+    low = 0x2020202020202020
+    h = n * 0x9E3779B97F4A7C15 & all_ones
+    mix = lambda h, w: (h ^ w) * 0xFF51AFD7ED558CCD & all_ones
+    load = lambda i, k: int.from_bytes(b[i:i + k], "little")
+    if n >= 8:
+        at = 0
+        while at + 8 < n:
+            h = mix(h, load(at, 8) | low)
+            h ^= h >> 32
+            at += 8
+        h = mix(h, load(n - 8, 8) | low)
+    elif n >= 4:
+        h = mix(h, load(0, 4) << 32 | load(n - 4, 4) | low)
+    elif n > 0:
+        h = mix(h, b[0] << 16 | b[n // 2] << 8 | b[n - 1] | 0x202020)
+    return h >> 40
 
 
 def hash_table(names, size):
     slots = [0] * size
     for i, n in names:
-        at = (fnv(n) ^ (fnv(n) >> 15)) % size
+        at = word_hash(n) % size
         while slots[at]: at = (at + 1) % size
         slots[at] = i
     return slots

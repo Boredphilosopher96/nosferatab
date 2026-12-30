@@ -34,8 +34,36 @@ class Text final : public Compiler::FlexibleExternalSourceStream {
     length_ = wide_.size();
     return Chunk(reinterpret_cast<const uint8_t *>(wide_.data()), 0, length_, Encoding::kTwoByte);
   }
+  // Whether the function whose parameters begin at `at` is a module of a bundle, as in `{123(e,t,n){`,
+  // `{123:function(e,t,n){`, `{123:(e,t,n)=>{` and `{"lib/a.js"(exports,module){`. Nearly all of them run as soon as
+  // their file does. V8 can't know, and would compile them one by one on the page's thread.
+  bool is_module(int at) const { return wide_.empty() ? is_key(from_, at) : is_key(wide_, at); }
 
  private:
+  template <class S>
+  static bool is_key(const S &s, int64_t at) {
+    if (at < 2 || size_t(at) >= s.size() || s[at] != '(') return false;
+    int64_t i = at - 1;
+    static constexpr std::string_view kFunction = ":function";
+    if (s[i] == 'n' && i >= int64_t(kFunction.size())) {
+      for (size_t k = 0; k < kFunction.size(); k++)
+        if (s[at - kFunction.size() + k] != uint8_t(kFunction[k])) return false;
+      i = at - kFunction.size() - 1;
+    } else if (s[i] == ':') {
+      i--;
+    }
+    auto is_digit = [&](int64_t k) { return s[k] >= '0' && s[k] <= '9'; };
+    if (is_digit(i)) {
+      while (i > 0 && is_digit(i)) i--;
+    } else if (s[i] == '"' && i > 3 && s[i - 1] == 's' && s[i - 2] == 'j') {
+      for (int64_t end = std::max<int64_t>(i - 300, 0); --i > end && s[i] != '"';) {}
+      i--;
+    } else {
+      return false;
+    }
+    while (i > 0 && (s[i] == ' ' || s[i] == '\n')) i--;
+    return i >= 0 && (s[i] == ',' || s[i] == '{');
+  }
   // The engine's texts are always well-formed.
   void widen() {
     wide_.reserve(from_.size());
@@ -73,8 +101,9 @@ struct Ahead {
   Compiler::StreamedSource *source() { return reinterpret_cast<Compiler::StreamedSource *>(room); }
   Ahead(v8::Isolate *iso, uint64_t i, bool m, std::shared_ptr<const SharedText> s, std::string_view t) : id(i), module(m), shared(std::move(s)), own(shared ? std::string_view() : t) {
     text = shared ? std::string_view(shared->bytes).substr(0, shared->code) : own;
-    nt_streamed_source(room, new Text(text));
-    task = Compiler::StartStreaming(iso, source(), m ? v8::ScriptType::kModule : v8::ScriptType::kClassic, Compiler::kNoCompileOptions, nullptr, nullptr);
+    auto *stream = new Text(text);
+    nt_streamed_source(room, stream);
+    task = Compiler::StartStreaming(iso, source(), m ? v8::ScriptType::kModule : v8::ScriptType::kClassic, Compiler::kConsumeCompileHints, [](int at, void *t) { return static_cast<Text *>(t)->is_module(at); }, stream);
   }
   ~Ahead() {
     delete task;
@@ -93,6 +122,7 @@ struct Queue {
   bool had_numbers = false, had_dates = false;
   int threads = 0;
 };
+// None on a single core, where one made the first page of a large app 6% slower.
 int most_threads() {
   static const int n = std::min(nt_cores() - 1, 6);
   return n;
@@ -192,19 +222,18 @@ bool nt_ahead_take(nt_v8_rt *rt, const std::shared_ptr<const SharedText> &shared
   return is_done;
 }
 
-extern "C" {
-void nt_v8_ahead(nt_v8_rt *rt, uint64_t id, const uint8_t *text, size_t len, const uint8_t *url, size_t url_len, int32_t module) {
+// `name` is that of nt_v8_text_keep, or 0.
+static void start_ahead(nt_v8_rt *rt, uint64_t id, uint64_t name, const uint8_t *text, size_t len, const uint8_t *url, size_t url_len, int32_t module) {
   // Scripts with bytecode from an earlier run don't need it, and a recording wants to know what ran.
   if (most_threads() < 1 || len < NT_V8_LONG_SCRIPT || nt_recording() || nt_v8_code_wanted(rt, len, url, url_len, 1, module)) return;
   std::string_view from(reinterpret_cast<const char *>(url), url_len);
-  for (const Known &k : rt->known)
-    if (k.script.IsEmpty() == bool(module) && k.url == from) return;
+  if (rt->known.has(from, module)) return;
   Enter e(rt);
   // What nobody came for.
   size_t all = len;
   for (Ahead *a : rt->ahead) all += a->text.size();
   if (all > kMostText) nt_ahead_forget(rt);
-  auto *a = new Ahead(rt->iso, id, module, nt_share_text(rt, text, len), {reinterpret_cast<const char *>(text), len});
+  auto *a = new Ahead(rt->iso, id, module, name ? nt_kept_text(rt, name) : nt_share_text(rt, text, len), {reinterpret_cast<const char *>(text), len});
   if (!a->task) { delete a; return; }
   rt->ahead.push_back(a);
   Queue &q = queue();
@@ -212,6 +241,16 @@ void nt_v8_ahead(nt_v8_rt *rt, uint64_t id, const uint8_t *text, size_t len, con
   // The longest first, or the others would all be done and wait for it.
   q.jobs.insert(std::find_if(q.jobs.begin(), q.jobs.end(), [&](Ahead *b) { return b->text.size() < a->text.size(); }), a);
   if (q.threads < most_threads() && start_thread()) q.threads++;
+}
+extern "C" {
+void nt_v8_ahead(nt_v8_rt *rt, uint64_t id, const uint8_t *text, size_t len, const uint8_t *url, size_t url_len, int32_t module) { start_ahead(rt, id, 0, text, len, url, url_len, module); }
+void nt_v8_ahead_kept(nt_v8_rt *rt, uint64_t id, uint64_t name, const uint8_t *url, size_t url_len) {
+  if (auto text = nt_kept_text(rt, name)) start_ahead(rt, id, name, reinterpret_cast<const uint8_t *>(text->bytes.data()), text->bytes.size(), url, url_len, 1);
+}
+int32_t nt_v8_is_bundled(const uint8_t *text, size_t len, int32_t at) {
+  Text t({reinterpret_cast<const char *>(text), len});
+  t.GetNextChunk();
+  return t.is_module(at);
 }
 int32_t nt_v8_is_ahead(nt_v8_rt *rt, uint64_t id, uint32_t wait_us) {
   for (Ahead *a : rt->ahead) {

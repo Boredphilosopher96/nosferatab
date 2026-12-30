@@ -24,10 +24,22 @@
 
 enum state { HEAD, LENGTH, UNTIL_CLOSE, CHUNK_SIZE, CHUNK, CHUNK_END, TRAILER };
 
+/* One server: what has a connection to it, and the requests that wait for one, oldest first. A page can ask for
+ * thousands of modules at once, and each that ends makes room for the next. */
+struct nt_host {
+  nt_host *next;
+  /* Host and port, as in the header. */
+  char origin[HOST_MAX];
+  int conns;
+  job *first, *last;
+};
+
 struct nt_http {
   nt_conn *conn; /* NULL while the request waits for one. */
-  /* Host and port, as in the header. The path begins behind them in the URL. */
-  char origin[HOST_MAX];
+  nt_host *host;
+  job *before, *behind; /* In the line of the host, while `waits`. */
+  int waits;
+  /* The path begins behind the host in the URL. */
   size_t path;
   int port;
   struct sockaddr_in6 v6;
@@ -47,7 +59,7 @@ struct nt_conn {
   nt_conn *next;
   nt_net *net;
   job *job; /* NULL while it is idle. */
-  char origin[HOST_MAX];
+  nt_host *host;
   int fd, is_v6, is_open, has_served;
   int64_t give_up_at;
   buffer out;
@@ -62,6 +74,43 @@ static int is_curls(const char *name) {
   for (size_t i = 0; i < sizeof all / sizeof *all; i++)
     if (!strcasecmp(name, all[i])) return 1;
   return 0;
+}
+
+/* Servers that nobody needs any more go when another one comes. */
+static nt_host *host_of(nt_net *net, const char *origin, size_t len) {
+  for (nt_host **at = &net->hosts; *at;) {
+    nt_host *s = *at;
+    if (!strncmp(s->origin, origin, len) && !s->origin[len]) return s;
+    if (s->conns || s->first) at = &s->next;
+    else {
+      *at = s->next;
+      free(s);
+    }
+  }
+  nt_host *s = nt_need(calloc(1, sizeof *s));
+  memcpy(s->origin, origin, len);
+  s->next = net->hosts;
+  return net->hosts = s;
+}
+
+static void stand_in_line(job *j) {
+  nt_http *h = j->http;
+  h->waits = 1;
+  h->before = h->host->last;
+  if (h->before) h->before->http->behind = j;
+  else h->host->first = j;
+  h->host->last = j;
+}
+
+static void leave_line(job *j) {
+  nt_http *h = j->http;
+  if (!h->waits) return;
+  if (h->before) h->before->http->behind = h->behind;
+  else h->host->first = h->behind;
+  if (h->behind) h->behind->http->before = h->before;
+  else h->host->last = h->before;
+  h->before = h->behind = NULL;
+  h->waits = 0;
 }
 
 int nt_http_takes(job *j) {
@@ -107,11 +156,12 @@ int nt_http_takes(job *j) {
     free(h);
     return 0;
   }
-  memcpy(h->origin, at, len);
+  h->host = host_of(j->net, at, len);
   h->path = 7 + len;
   h->port = port;
   h->connect_at = h->connected_at = h->sent_at = h->first_at = -1;
   j->http = h;
+  stand_in_line(j);
   return 1;
 }
 
@@ -133,6 +183,7 @@ static void close_conn(nt_conn *c) {
   /* The system forgets a closed descriptor by itself. */
   *nt_watch_of(net, c->fd) = (watch){0};
   close(c->fd);
+  c->host->conns--;
   if (c->job) c->job->http->conn = NULL;
   free(c->out.data);
   free(c);
@@ -157,7 +208,7 @@ static void connect_next(job *j, int skip_v6);
 static void not_connected(nt_conn *c, int error) {
   job *j = c->job;
   char detail[160];
-  snprintf(detail, sizeof detail, "Failed to connect to %s: %s", j->http->origin, strerror(error));
+  snprintf(detail, sizeof detail, "Failed to connect to %s: %s", j->http->host->origin, strerror(error));
   int was_v6 = c->is_v6;
   close_conn(c);
   if (was_v6 && j->http->has_v4) connect_next(j, 1);
@@ -209,7 +260,7 @@ static void write_request(nt_conn *c, job *j) {
   nt_push(b, path, strlen(path));
   static const char version[] = " HTTP/1.1\r\nHost: ", alive[] = "\r\nConnection: keep-alive\r\n";
   nt_push(b, version, sizeof version - 1);
-  nt_push(b, h->origin, strlen(h->origin));
+  nt_push(b, h->host->origin, strlen(h->host->origin));
   nt_push(b, alive, sizeof alive - 1);
   for (const char *p = (const char *)j->headers.data, *end = p + j->headers.len; p < end;) {
     size_t n = strlen(p);
@@ -263,7 +314,8 @@ static void connect_next(job *j, int skip_v6) {
     c->is_v6 = v6;
     c->job = j;
     h->conn = c;
-    memcpy(c->origin, h->origin, sizeof c->origin);
+    c->host = h->host;
+    c->host->conns++;
     c->next = net->conns;
     net->conns = c;
     *nt_watch_of(net, fd) = (watch){.is_ours = 1, .conn = c};
@@ -284,26 +336,17 @@ static void connect_next(job *j, int skip_v6) {
 void nt_http_settle(nt_net *net) {
   while (net->has_room) {
     net->has_room = 0;
-    /* The oldest request goes first, and they are at the end. */
-    job *next = NULL;
-    nt_conn *with = NULL;
-    for (job *j = net->running; j; j = j->next) {
-      if (!j->http || j->http->conn) continue;
-      int used = 0;
-      nt_conn *idle = NULL;
-      for (nt_conn *c = net->conns; c; c = c->next)
-        if (!strcmp(c->origin, j->http->origin)) {
-          used++;
-          if (!c->job) idle = c;
-        }
-      if (!idle && used >= HOST_CONNECTIONS) continue;
-      next = j;
-      with = idle;
-    }
-    if (!next) break;
-    net->has_room = 1; /* Perhaps for another one. */
-    if (with) give(with, next);
-    else connect_next(next, 0);
+    for (nt_host *s = net->hosts; s; s = s->next)
+      while (s->first) {
+        nt_conn *idle = NULL;
+        for (nt_conn *c = net->conns; c; c = c->next)
+          if (c->host == s && !c->job) idle = c;
+        if (!idle && s->conns >= HOST_CONNECTIONS) break;
+        job *next = s->first;
+        leave_line(next);
+        if (idle) give(idle, next);
+        else connect_next(next, 0);
+      }
   }
   if (net->patience == NEVER) return;
   int64_t now = nt_now();
@@ -323,11 +366,13 @@ void nt_http_settle(nt_net *net) {
 }
 
 void nt_http_drop(job *j) {
+  leave_line(j);
   if (j->http->conn) close_conn(j->http->conn);
 }
 
 void nt_http_close(nt_net *net) {
   while (net->conns) close_conn(net->conns);
+  for (nt_host *s; (s = net->hosts); free(s)) net->hosts = s->next;
 }
 
 /* ---- Answers. */

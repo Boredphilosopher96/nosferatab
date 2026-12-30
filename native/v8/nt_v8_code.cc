@@ -86,8 +86,7 @@ void nt_v8_code_open(int32_t fd, uint32_t tag, const uint8_t *entries, size_t le
 int32_t nt_v8_code_wanted(nt_v8_rt *rt, size_t len, const uint8_t *url, size_t url_len, uint32_t line, int32_t module) {
   if (saved().entries.empty() || len < NT_V8_LONG_SCRIPT) return 0;
   std::string_view from(reinterpret_cast<const char *>(url), url_len);
-  for (const Known &k : rt->known)
-    if (k.script.IsEmpty() == bool(module) && k.line == line && k.url == from) return 0;
+  if (rt->known.has(from, module, line)) return 0;
   // Asked here because it starts V8, which a browser without pages puts off.
   return saved().tag == nt_v8_code_tag();
 }
@@ -115,10 +114,10 @@ void nt_v8_code_counts(uint32_t *used, uint32_t *refused) {
 }
 
 int32_t nt_v8_code_recorded(nt_v8_rt *rt, size_t i, nt_v8_text *source, nt_v8_text *functions, int32_t *module) {
-  if (i >= rt->known.size()) return 0;
+  if (i >= rt->known.all.size()) return 0;
   Enter e(rt);
   v8::Isolate *iso = rt->iso;
-  const Known &k = rt->known[i];
+  const Known &k = *std::next(rt->known.all.begin(), ptrdiff_t(i));
   *module = k.script.IsEmpty();
   // Both are the same kind of thing inside V8, a function without a page. Only for a script the API
   // tells which of its functions ran. Neither is run here.

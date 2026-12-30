@@ -160,9 +160,9 @@ pub struct Tracking {
     priv firsts: Vec<nt.base.NodeId>
     /// Where [[Tracking.mark_below]] was in this update, and for which list.
     priv looked: Vec<(nt.base.NodeId, u32)>
-    /// Where [[Tracking.mark_places]] last began in this update, forward and backward, whether every place counted,
+    /// Where [[Tracking.mark_places]] last began in this update, forward and backward, which places counted,
     /// and the last place of a change behind it.
-    priv walked: [(nt.base.NodeId, bool, nt.base.NodeId); 2]
+    priv walked: [(nt.base.NodeId, u8, nt.base.NodeId); 2]
     /// Elements that the last update styled.
     priv restyled: u64
     /// Elements whose attributes it read.
@@ -190,6 +190,12 @@ pub fn Tracking.new() -> Tracking { Tracking { nodes: [], containers: [], has_au
 /// How many elements the last update worked out again. A slow page often has a selector that makes this
 /// far more than what changed.
 pub fn Styles.restyled(s: Styles) -> u64 { s.tracking.restyled }
+
+/// Says that a node got another attribute outside of the page, of which [[Styles.update]] isn't told. If it left the page
+/// since the last one, it may have counted there by a name that it no longer has.
+@inline pub fn Styles.note_renamed(mut s: Styles, n: nt.base.NodeId) {
+    if n.at() < s.tracking.nodes.len() { s.tracking.nodes[n.at()].placed = s.tracking.round + 1 }
+}
 
 pub fn Styles.reads(s: Styles) -> u64 { s.tracking.reads }
 
@@ -244,7 +250,12 @@ priv fn Tracking.mark_reach(mut t: Tracking, doc: nt.dom.Doc, f: Features, n: nt
 
 /// How often one update may look at every node for its keys before it styles whole trees instead.
 priv const MAX_LOOKS: u64 = 4
-priv const NO_WALKS: [(nt.base.NodeId, bool, nt.base.NodeId); 2] = [(nt.base.NodeId.none(), false, nt.base.NodeId.none()), (nt.base.NodeId.none(), false, nt.base.NodeId.none())]
+priv const NO_WALKS: [(nt.base.NodeId, u8, nt.base.NodeId); 2] = [(nt.base.NodeId.none(), 0u8, nt.base.NodeId.none()), (nt.base.NodeId.none(), 0u8, nt.base.NodeId.none())]
+// Which places a walk looked at: those for which any element counts, also those for which only some do, or
+// all, whatever changed.
+priv const FOR_ANY: u8 = 0
+priv const FOR_SOME: u8 = 1
+priv const FOR_ALL: u8 = 2
 /// How many of these places to remember.
 priv const MAX_LOOKED: u64 = 32
 
@@ -451,17 +462,29 @@ pub fn Styles.keep_moved(mut s: Styles, node: nt.base.NodeId) { s.kept.push(node
 priv fn Styles.mark_changed(mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms) {
     // What no element had at the end of the last update is on none that this one doesn't look at anyway.
     if s.engine.changed.some && !s.engine.changed.all && !s.engine.changed.is_newer(s.engine.known_names) {
-        let n = nt.dom.ROOT
-        while !n.is_none() {
-            if doc.kind(n) == .Element && (s.engine.changed.has(doc, n, nt.css.tag_key(doc, names, n)) || s.engine.changed.has_mixed(doc, names, n)) { s.tracking.mark(doc, n, SELF) }
-            n = doc.next_linked(n, nt.dom.ROOT, false)
-        }
+        let changed = std.mem.replace(mut s.engine.changed, Subjects.new())
+        let _any = s.mark_subjects(doc, names, changed)
+        s.engine.changed = move changed
     }
     for tree in std.mem.take(mut s.engine.changed_trees) {
         let root = nt.base.NodeId { raw: tree }
         if doc.kind(root) != .ShadowRoot || !in_page(doc, root) { continue }
         s.tracking.mark(doc, doc.host(root), TREE)
     }
+}
+
+/// Marks the elements that one of the rules could match, and says whether there are any.
+fn Styles.mark_subjects(mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, rules: Subjects) -> bool {
+    let any = false
+    let n = nt.dom.ROOT
+    while !n.is_none() {
+        if doc.kind(n) == .Element && (rules.has(doc, n, nt.css.tag_key(doc, names, n)) || rules.has_mixed(doc, names, n)) {
+            s.tracking.mark(doc, n, SELF)
+            any = true
+        }
+        n = doc.next_linked(n, nt.dom.ROOT, false)
+    }
+    any
 }
 
 /// Whether something that comes or goes in `parent` can change boxes, going by the last styles.
@@ -649,7 +672,8 @@ pub fn Styles.update(
     let spread = nt.base.NodeId.none()
     // The last tree whose attributes were read. A script that builds a tree from the top logs each node of it.
     let read = nt.base.NodeId.none()
-    // The last element with a changed attribute that was in the document. Scripts set several at once.
+    // Whether some element that is no longer in the page got another attribute, once somebody asks.
+    let has_renamed: Option<bool> = .None
     for c in changes {
         match c {
             .Inserted { node } => {
@@ -675,7 +699,7 @@ pub fn Styles.update(
                     s.touched.inserted.push(node)
                 }
                 if fresh { continue }
-                if doc.kind(node) == .Element { s.mark_children(doc, parent, doc.node(node).prev, doc.node(node).next, true, doc.node(node).name) }
+                if doc.kind(node) == .Element { s.mark_children(doc, parent, node, doc.node(node).prev, doc.node(node).next, true, doc.node(node).name) }
                 else { s.mark_empty(doc, parent) }
                 if doc.kind(node) == .Element { s.mark_validity(doc, node) }
                 s.text_changed(doc, mut names, parent, mut space)
@@ -695,7 +719,11 @@ pub fn Styles.update(
                 let prev = if !known { next } else if next.is_none() { doc.node(parent).last } else { doc.node(next).prev }
                 if doc.kind(node) == .Free || doc.kind(node) == .Element && holds_grouped(doc, node) { s.tracking.regroups = true }
                 if !known && doc.kind(node) != .Element && doc.kind(node) != .Free { s.mark_empty(doc, parent) } else if known || parent != spread {
-                    s.mark_children(doc, parent, prev, next, known, tag)
+                    // It counted by the names it had there.
+                    if known && has_renamed == .None { has_renamed = .Some(changes.any({ x => x is .AttrSet { node: n, same: false, .. } && !in_page(doc, n) })) }
+                    let is_other = in_page(doc, node) || has_renamed != .Some(false) || s.tracking.nodes[node.at()].placed == s.tracking.round
+                    let who = if !known || is_other { nt.base.NodeId.none() } else { node }
+                    s.mark_children(doc, parent, who, prev, next, known, tag)
                     if !known { spread = parent }
                 }
                 s.mark_validity(doc, parent)
@@ -870,9 +898,9 @@ priv fn svg_cost(tag: nt.base.Atom, name: nt.base.Atom) -> Damage {
 
 /// Marks what depends on the list of children of `parent`: places among siblings, `:empty` and
 /// `:has()`. The change is between `prev` and `next`, or anywhere when `known` is false. `tag` is the
-/// tag of the element that came or went, or none.
+/// tag of the element that came or went, or none, and `who` that element, unless its names may be others now.
 priv fn Styles.mark_children(
-    mut s: Styles, doc: nt.dom.Doc, parent: nt.base.NodeId, prev: nt.base.NodeId, next: nt.base.NodeId, known: bool, tag: nt.base.Atom
+    mut s: Styles, doc: nt.dom.Doc, parent: nt.base.NodeId, who: nt.base.NodeId, prev: nt.base.NodeId, next: nt.base.NodeId, known: bool, tag: nt.base.Atom
 ) {
     let f = s.engine.features
     s.tracking.mark_anchors(doc, f, parent)
@@ -889,7 +917,7 @@ priv fn Styles.mark_children(
     if f.spots.is_empty() || s.tracking.nodes[parent.at()].placed == s.tracking.round { return }
     s.tracking.inside.clear()
     f.spots_inside(doc, parent, mut s.tracking.inside)
-    if !known { return s.tracking.mark_places(doc, f, doc.node(parent).first, true, .None) }
+    if !known { return s.tracking.mark_places(doc, f, doc.node(parent).first, true, .None, who) }
     let after = next
     while !after.is_none() && doc.kind(after) != .Element { after = doc.node(after).next }
     let before = prev
@@ -897,8 +925,8 @@ priv fn Styles.mark_children(
     if !after.is_none() { s.tracking.mark_place(doc, f, after, true) }
     if !before.is_none() { s.tracking.mark_place(doc, f, before, false) }
     if !f.looks_around { return }
-    s.tracking.mark_places(doc, f, after, true, .Some(tag))
-    s.tracking.mark_places(doc, f, before, false, .Some(tag))
+    s.tracking.mark_places(doc, f, after, true, .Some(tag), who)
+    s.tracking.mark_places(doc, f, before, false, .Some(tag), who)
 }
 
 /// Marks what leads from the place right after the change, or right before it.
@@ -917,20 +945,23 @@ priv fn Tracking.mark_place(mut t: Tracking, doc: nt.dom.Doc, f: Features, n: nt
 
 /// Marks what the places lead to from `n` and from each sibling after or before it: those that depend
 /// on all elements on the other side, and of the twins of `tag` the nearest, which was the first or
-/// last of its type or is now. Without a tag anything can have changed, and every place counts.
-priv fn Tracking.mark_places(mut t: Tracking, doc: nt.dom.Doc, f: Features, n: nt.base.NodeId, forward: bool, tag: Option<nt.base.Atom>) {
+/// last of its type or is now. Without a tag anything can have changed, and every place counts. `who` came or went.
+priv fn Tracking.mark_places(mut t: Tracking, doc: nt.dom.Doc, f: Features, n: nt.base.NodeId, forward: bool, tag: Option<nt.base.Atom>, who: nt.base.NodeId) {
     let (all, twin) = if forward { (Side.Later, Side.NextTwin) } else { (Side.Earlier, Side.LastTwin) }
+    let way = if forward { 0u64 } else { 1 }
+    let done = t.walked[way]
+    // After a walk for some places the next ones take as many, so that they can stop where it began.
+    let level = if tag.is_none() { FOR_ALL } else if who.is_none() || t.ignores_case { FOR_SOME } else { std.num.min(done.1, FOR_SOME) }
+    if level == FOR_ANY { for p in f.spots { if p.side == all && p.needs.kind != .Universal && p.counts(doc, who) { level = FOR_SOME } } }
     // Most changes concern no place. A walk for each row that a script adds would take ever longer.
     let looks_at_all = tag.is_none()
     let seeks = false
     for p in f.spots {
-        if p.side == all { looks_at_all = true }
+        if p.side == all && (level != FOR_ANY || p.needs.kind == .Universal) { looks_at_all = true }
         if p.side == twin && tag is .Some(x) && p.tag == x { seeks = true }
     }
-    let way = if forward { 0u64 } else { 1 }
-    let done = t.walked[way]
     // Rows at the end of a list: each change begins one further than the last, where that walk came by.
-    if forward && !seeks && !done.2.is_none() && (done.1 || tag.is_some()) {
+    if forward && !seeks && !done.2.is_none() && done.1 >= level {
         let next = doc.node(done.2).next
         while !next.is_none() && doc.kind(next) != .Element { next = doc.node(next).next }
         if n == done.2 || n == next {
@@ -946,13 +977,13 @@ priv fn Tracking.mark_places(mut t: Tracking, doc: nt.dom.Doc, f: Features, n: n
     let at = n
     while !at.is_none() && (looks_at_all || seeks) {
         // From here on a walk for another change of this update marked everything.
-        if !seeks && at == done.0 && (done.1 || tag.is_some()) { break }
+        if !seeks && at == done.0 && done.1 >= level { break }
         let is_twin = seeks && doc.kind(at) == .Element && tag is .Some(x) && doc.node(at).name == x
         f.spots_of(doc, at, mut rows)
         if doc.kind(at) == .Element { for x in t.inside { rows.push(x) } }
         for row in rows {
             let p = f.spots[row.to_u64()]
-            if !(tag.is_none() || p.side == all || p.side == twin && is_twin && tag is .Some(x) && p.tag == x) { continue }
+            if !(tag.is_none() || p.side == all && (level != FOR_ANY || p.needs.kind == .Universal) || p.side == twin && is_twin && tag is .Some(x) && p.tag == x) { continue }
             t.mark_reach(doc, f, at, Reach { bits: p.reach.bits & (REACH_SELF | REACH_BELOW | REACH_ALL), below: p.reach.below })
             if firsts[row.to_u64()].is_none() { met.push(row) } else if forward { continue }
             firsts[row.to_u64()] = at
@@ -961,7 +992,7 @@ priv fn Tracking.mark_places(mut t: Tracking, doc: nt.dom.Doc, f: Features, n: n
         if is_twin { seeks = false }
         at = if forward { doc.node(at).next } else { doc.node(at).prev }
     }
-    if looks_at_all && !n.is_none() { t.walked[way] = (n, tag.is_none(), n) }
+    if looks_at_all && !n.is_none() { t.walked[way] = (n, level, n) }
     for row in met {
         let p = f.spots[row.to_u64()]
         t.mark_reach(doc, f, firsts[row.to_u64()], Reach { bits: p.reach.bits & (REACH_NEXT | REACH_NEXT_BELOW), below: p.reach.below })
