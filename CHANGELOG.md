@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **Fixed:** each step of a drag has a frame of its own, as in Chromium. A page that looks at the mouse in frames could miss a
+  quick drag. In tldraw a right-click drag then opened the menu in 2 to 3 of 60 runs.
+
 ## 0.1.8
 
 - **Faster:** the shortcut for assertions and actions that Playwright repeats works with Playwright 1.50 to 1.66 again. Newer
