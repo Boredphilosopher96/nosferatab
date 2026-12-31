@@ -31,6 +31,7 @@
 #include "nt_sk.h"
 #include "nt_sk_gl.h"
 #include "nt_sk_image.h"
+#include "nt_sk_png.h"
 #include "webp/encode.h"
 
 namespace {
@@ -1072,7 +1073,10 @@ size_t nt_sk_canvas_encode(uint32_t id, uint32_t kind, float quality, uint8_t *o
     done = SkJpegEncoder::Encode(&to, px, o);
   } else if (kind == 2) {
     done = encode_webp(&to, px, quality >= 0 && quality <= 1 ? quality * 100 : 80);
+  } else if (nt_sk_png_of(px, file)) {
+    done = true;
   } else {
+    file.clear();
     SkPngEncoder::Options o;
     o.fFilterFlags = SkPngEncoder::FilterFlag::kSub;
     o.fZLibLevel = 3;
