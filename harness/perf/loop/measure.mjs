@@ -24,7 +24,8 @@ const browsers = Object.fromEntries(await Promise.all(opt.names.split(',').map(a
 
 function prepare() {
   const run = (cmd, args, env) => { const r = spawnSync(cmd, args, { cwd: HERE, encoding: 'utf8', env: { ...process.env, ...env } }); if (r.status !== 0) throw new Error(`${cmd} ${args.join(' ')}\n${r.stdout}${r.stderr}`) }
-  if (!fs.existsSync(path.join(HERE, 'node_modules'))) run('npm', ['ci', '--no-audit', '--no-fund'])
+  const wanted = JSON.parse(fs.readFileSync(path.join(HERE, 'package.json'), 'utf8')).dependencies['@playwright/test'], there = path.join(HERE, 'node_modules/@playwright/test/package.json')
+  if (!fs.existsSync(there) || JSON.parse(fs.readFileSync(there, 'utf8')).version !== wanted) run('npm', ['ci', '--no-audit', '--no-fund'])
   if (!process.env.PLAYWRIGHT_BROWSERS_PATH) {
     process.env.PLAYWRIGHT_BROWSERS_PATH = path.join(HERE, '../../.cache/playwright')
     run('npx', ['playwright', 'install', 'ffmpeg'])
@@ -84,6 +85,13 @@ async function suite(name, site, { args = [], env = {}, watch = 0, memory = fals
   const failed = specs.filter((s) => !s.ok).map((s) => s.title)
   const tries = specs.flatMap((s) => s.tests.flatMap((t) => t.results.map((r) => ({ ...r, title: s.title })))).filter((r) => r.workerIndex >= 0).map((r) => ({ title: r.title, lane: r.parallelIndex, worker: r.workerIndex, from: Date.parse(r.startTime), to: Date.parse(r.startTime) + r.duration }))
   return { from, to, ms: to - from, out, log, tries, failed, passed: report.stats.expected, eye: seen && JSON.parse(seen), notes: fs.readdirSync(notes).map((f) => JSON.parse(fs.readFileSync(path.join(notes, f), 'utf8'))) }
+}
+
+// The time of a suite whose tests fail says nothing.
+function check(name, r) {
+  if (!r.failed.length && r.passed) return
+  console.error(`${name}: ${r.failed.length} tests failed: ${r.failed.join(', ')}\n${r.log.match(/^ +(\w*Error:.*)$/m)?.[1] ?? ''}`)
+  process.exitCode = 1
 }
 
 // Where the time of a run with several workers goes: what the worker that is ready last does, one after the other. Only
@@ -188,6 +196,7 @@ try {
       const env = { VIDEO: 'off', TRACE: 'off' }, rows = []
       for (let i = 0; i < RUNS; i++) {
         const r = await suite(name, after, { watch: 50, args: ['--ignore-snapshots'], env })
+        check(name, r)
         rows.push({ passed: r.passed, failed: r.failed.length, 'whole run, ms': r.ms, 'CPU of the browser, ms': r.eye.cpuMs.browser })
       }
       return middle(rows)
@@ -201,6 +210,7 @@ try {
       const rows = []
       for (let i = 0; i < RUNS; i++) {
         const r = await suite(name, after, { watch: 50, args: ['--ignore-snapshots'], env: { WORKERS: '4', RETRIES: '1', ...env } })
+        if (part === 'passing') check(name, r)
         const kept = fs.readdirSync(path.join(r.out, 'results'), { recursive: true })
         rows.push({ passed: r.passed, failed: r.failed.length, 'whole run, ms': r.ms, 'CPU of the browser, ms': r.eye.cpuMs.browser, 'CPU of Node, ms': r.eye.cpuMs.node, 'CPU of ffmpeg, ms': r.eye.cpuMs.ffmpeg, traces: kept.filter((f) => f.endsWith('.zip')).length, videos: kept.filter((f) => f.endsWith('.webm')).length, ...lastLane(r) })
         if (i === RUNS - 1) printLanes(name, r)
@@ -214,6 +224,7 @@ try {
       const row = {}
       for (const workers of [1, 4, 8]) {
         const r = await suite(name, after, { memory: true, args: ['--ignore-snapshots', '--repeat-each', workers > 4 ? '2' : '1'], env: { WORKERS: `${workers}` } })
+        check(name, r)
         row[`browsers, ${workers} workers, MB`] = r.eye.peakMB.browser
         row[`everything, ${workers} workers, MB`] = r.eye.peakMB.all
         row[`run, ${workers} workers, ms`] = r.ms
