@@ -8,46 +8,47 @@ explained here. What counts is latency of the *next* frame and the cost of *one 
 
 ## Figures in the README
 
-Whole workflows against the pinned Chromium 161, measured on 27 to 30 December 2026.
-Base UI and the one-CPU suite ran with 0.1.5, React Flow with a build shortly before 0.1.4, Grafana on the M1 Max and on
-one CPU with 0.1.2. The website shows some of these figures too (`site/web/index.html`).
+Nosferatab 0.1.6, as published, against the pinned Chromium 161 on 30 and 31 December 2026. One Linux x86-64 machine with
+4 cores and 16 GB, both browsers in turn, one suite at a time. Each figure is the middle run, with the lowest and highest in
+brackets. The website shows some of them too (`site/web/index.html`).
 
-| | Machine | Chromium | Nosferatab | Share |
-|---|---|---:|---:|---:|
-| A Playwright suite as CI runs it, 4 workers, all tests pass | M1 Max | 6.37 s | 3.18 s | 50% |
-| The same with 0.1.5 | Linux | 11.3 s | 5.7 s | 51% |
-| The first row's suite with two tests that fail and are tried again | M1 Max | 8.12 s | 4.73 s | 58% |
-| The same suite on one CPU, 1 worker | Linux | 23.0 s | 10.0 s | 43% |
-| Export a chart of 2,000 elements as a picture | M1 Max | 1.27 s | 0.83 s | 65% |
-| 34 of Grafana's own Playwright tests, 6 workers: time | M1 Max | 43.8 s | 27.4 s | 63% |
-| The same: peak memory | M1 Max | 3,227 MB | 1,567 MB | 49% |
-| The same with 3 workers: time | M1 Max | 44.6 s | 35.5 s | 80% |
-| The same with 3 workers: peak memory | M1 Max | 2,035 MB | 917 MB | 45% |
-| The same with 3 workers: time | Linux | 151 s | 90 s | 60% |
-| The same with 3 workers: peak memory | Linux | 1,850 MB | 987 MB | 53% |
-| The same on one CPU, 1 worker: time | Linux | 407 s | 234 s | 57% |
-| The same on one CPU, 1 worker: peak memory | Linux | 761 MB | 427 MB | 56% |
-| Base UI's own 16,354 tests in Vitest's browser mode: time | Linux | 164 s | 119 s | 72% |
-| The same: peak memory | Linux | 1,933 MB | 650 MB | 34% |
-| React Flow's own 184 tests: time | Linux | 54 s | 25 s | 46% |
-| The same: peak memory | Linux | 316 MB | 199 MB | 63% |
-| The same on one CPU: time | Linux | 183 s | 65 s | 36% |
-| Superset's own 126 Playwright tests: time | Linux | 423 s | 379 s | 90% |
-| The same: peak memory | Linux | 1,411 MB | 976 MB | 69% |
-| Peak memory while an app is developed with Vite | M1 Max | 196 to 208 MB | 81 to 82 MB | 42% at most |
+| Time, s | Runs | Chromium | Nosferatab | Share |
+|---|---:|---:|---:|---:|
+| A Playwright suite as CI runs it, 27 tests, 4 workers | 10 | 10.6 (10.4 to 12.7) | 6.0 (5.8 to 6.2) | 57% |
+| The same on one CPU, 1 worker | 5 | 23.4 (23.2 to 23.6) | 9.3 (9.3 to 9.5) | 40% |
+| Base UI, 16,354 tests in Vitest's browser mode | 5 | 172 (166 to 176) | 111 (100 to 129) | 65% |
+| React Flow, 184 tests | 3 | 68 (67 to 69) | 27 (26 to 27) | 39% |
+| The same on one CPU | 3 | 189 (187 to 203) | 51 (50 to 54) | 27% |
+| Grafana, 34 tests, 3 workers | 3 | 147 (129 to 147) | 71 (70 to 76) | 48% |
+| The same on one CPU | 2 | 556 (545 to 566) | 236 (234 to 239) | 43% |
+| Grafana, all 753 tests | 1 | 2,163 | 1,306 | 60% |
+| Actual, 263 tests | 3 | 831 (824 to 875) | 353 (352 to 358) | 42% |
+| tldraw, 478 tests | 4 | 335 (314 to 372) | 227 (225 to 250) | 68% |
+| Superset, 126 tests | 3 | 445 (438 to 473) | 396 (382 to 419) | 89% |
+| Lexical, 638 tests | 5, ours 3 | 393 (384 to 435) | 358 (344 to 359) | 91% |
+
+| Peak memory, MB | Chromium | Nosferatab | Share |
+|---|---:|---:|---:|
+| An agent's session | 294 to 362 | 47 to 55 | 15 to 19% |
+| An app developed with Vite | 336 | 142 | 42% |
+| The CI suite, 4 workers | 554 (539 to 585) | 260 (244 to 284) | 47% |
+| Base UI | 1,844 (1,760 to 2,112) | 648 (639 to 662) | 35% |
+| React Flow | 417 (413 to 419) | 198 (191 to 202) | 47% |
+| Grafana, 34 tests | 1,922 (1,895 to 1,928) | 984 (884 to 1,025) | 51% |
+| Actual | 1,819 (1,817 to 1,919) | 1,143 (1,094 to 1,167) | 63% |
+| tldraw | 2,490 (2,447 to 2,505) | 823 (798 to 873) | 33% |
+| Superset | 1,555 (1,552 to 1,579) | 1,075 (1,030 to 1,082) | 69% |
+| Lexical | 667 (663 to 685) | 433 (431 to 434) | 65% |
 
 - **The gain depends on the suite.** Playwright, the app's server and the app's own JavaScript take the same time in any
-  browser, so a suite made mostly of those, like Superset's, gains less.
-- **More workers help us, not Chromium.** From 3 to 6 workers on the Mac, Grafana's tests take 35.5 and then 27.4 s here,
-  44.6 and 43.8 s with Chromium. Single runs differ by up to 10%.
-- **Base UI** is the median of three runs each, in turn, from start to end by the system's clock: ours 106, 119 and 128 s,
-  Chromium 163, 164 and 165 s. The CI suite's figures on Linux are the median of five runs each.
-- **Older figures still hold.** Without Chromium beside it, 0.1.5 takes 5.75 s for the CI suite on Linux, 0.1.4 took 6.02 s,
-  and on GitHub's Macs 97% of 0.1.4's time. 0.1.4 took 24.5 s for Grafana's tests with 6 workers on the M1 Max, 0.1.3 24.6 s.
+  browser, so a suite made mostly of those, like Superset's or Lexical's, gains less.
+- **Tests that pass in Chromium and failed here:** 34 of Lexical's, each time, because of the editing keys on Linux (fixed in 0.1.7); 3 of
+  Grafana's 753 each time and 6 more once; 1 of React Flow's in 139 of 150 repeats; 1 of tldraw's each time.
+- **Slower than Chromium:** a script that sets all computed styles of 1,200 elements as inline styles, 2.2 s against 0.5 s (fixed in 0.1.7).
 - **One CPU** means Playwright, the app's server and the browser share one core (`taskset -c 0`).
-- **Memory** is physical footprint on macOS ([Measuring](#measuring)): compare within a row, not across machines.
+- **Memory** is the peak proportional set size, summed over all of the browser's processes.
 
-The first four rows come from `harness/perf/loop`; its [README](../harness/perf/loop/README.md) has the commands.
+The CI suite and the Vite loop come from `harness/perf/loop`; its [README](../harness/perf/loop/README.md) has the commands.
 
 ## Where the speed comes from
 
