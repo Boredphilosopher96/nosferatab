@@ -713,11 +713,15 @@ class Line:
         self.p = subprocess.Popen([program, "keeper", "", *secrets], env=env, pass_fds=[3], preexec_fn=lambda: os.dup2(far.fileno(), 3), stderr=errors)
         far.close()
         self.s.settimeout(5)
-        self.f, self.n = self.s.makefile("rb"), 0
+        self.f, self.n, self.out = self.s.makefile("rb"), 0, b""
 
-    def say(self, m, raw):
+    def say(self, m, raw, goes=True):
+        """Sends a message, or keeps it to go together with the next one."""
         data = json.dumps(m).encode()
-        self.s.sendall(struct.pack("<II", len(data), len(raw)) + data + raw)
+        self.out += struct.pack("<II", len(data), len(raw)) + data + raw
+        if goes:
+            self.s.sendall(self.out)
+            self.out = b""
 
     def hear(self):
         """The next answer, or nothing if none comes."""
@@ -733,10 +737,10 @@ class Line:
         self.say({"Ask": {"id": 1}}, json.dumps({"Issue": {"secret": secret, "part": "Password", "origin": idp.url, "room": 100}}).encode() + b"\n")
         return json.loads(self.hear()[1])["Issued"]["text"]
 
-    def post(self, body, url="/plain", kind="application/x-www-form-urlencoded", number=None, **headers):
+    def post(self, body, url="/plain", kind="application/x-www-form-urlencoded", number=None, goes=True, **headers):
         self.n += 1
         flat = ["Content-Type", kind] + [x for k, v in headers.items() for x in (k.replace("_", "-"), v)]
-        self.say({"Send": {"id": number or self.n, "url": url if ":" in url else idp.url + url, "method": "POST", "headers": flat, "any_certificate": False}}, body.encode())
+        self.say({"Send": {"id": number or self.n, "url": url if ":" in url else idp.url + url, "method": "POST", "headers": flat, "any_certificate": False}}, body.encode(), goes)
 
 
 code, said = in_terminal(["vault", "add", "second", "--origin", idp.url], ["Another-Made-Up-One", ""])
@@ -761,9 +765,10 @@ line.post("p=" + line.stand_in() + "&x=1", url="/plain")
 head = line.hear()[0]["Answer"]
 told = {k.lower(): v for k, v in zip(head["headers"][::2], head["headers"][1::2])}
 check("no size says how long the password is", int(told["content-length"]) == head["received"] == len(json.dumps({"got": "p=" + t + "&x=1"})), head)
-# The second one's answer would hide only the second password.
+# The second one's answer would hide only the second password. Both go at once, or the first can have its answer before
+# the second comes, and the number is free again.
 a, b = line.stand_in(), line.stand_in("second")
-line.post("p=" + a, number=900)
+line.post("p=" + a, number=900, goes=False)
 line.post("p=" + b, number=900)
 got = [line.hear(), line.hear()]
 check("two requests under one number don't mix up their answers", sum("Failed" in g[0] for g in got) == 1 and not any(b"battery" in g[1] for g in got), got)
