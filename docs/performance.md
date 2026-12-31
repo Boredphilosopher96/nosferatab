@@ -182,7 +182,7 @@ column: largest figure for ordinary pages, then for the page made for it.
 
 | Cache | Limit | Stale when | Without it |
 |---|---|---|---|
-| Shaped words (`text/words.blood`) | 2,048 words | Never: the key has the fonts and the text | 1.4% more; 8% for labels on a canvas |
+| Shaped words (`text/words.blood`) | 2,048 words | Never: the key has the fonts and the text | 1.4% more |
 | Shared styles (`style/resolve.blood`) | Emptied with the style tables, when they have grown | The viewport, the root's font size or a sheet changes | 2.5% more; 73% for 2,000 cards that use `var()` |
 | Values after `var()` (`style/sheets.blood`) | 128 | Never: the key is the text | Nothing; 6% for the same cards |
 | Selector answers (`css/matcher.blood`) | 256, and up to 65,536 when they push each other out | Lives for one pass over an unchanged document | Nothing; 9 times as much for `main:has(.last) .t` with 2,000 cards, since each card would search all of `main`. Plain `:has()` and `:nth-child()` gain nothing |
@@ -197,6 +197,9 @@ column: largest figure for ordinary pages, then for the page made for it.
 | Font sizes and heights (`text/fonts.blood`) | 4,096 | Web fonts change | 6% more; 10% for labels on a canvas |
 | Installed fonts by name (`native/skia/nt_sk.cc`) | 4,096 | Never: fonts installed later need a restart | 7.6 times as much for 1,500 font styles, and milliseconds for each name on a Mac |
 | HarfBuzz fonts by size (`native/text/nt_text.cc`) | 256 for each thread | Never: the key is font and size | 0.5% more; 0.8% for 1,500 sizes |
+| Ink of glyphs that `measureText` asked for (`native/skia/nt_sk_canvas.cc`) | 256 glyphs of 1 font and size for each thread, 6 KB | Never: the key is font, size and glyph | 12% more for `measureText` |
+| The shape that `isPointInPath` or `isPointInStroke` asked for (`native/skia/nt_sk_canvas.cc`) | 1 for each thread, up to 64 KB of path | Never: the key is the path and the line | 2 times as much for a point in a path of 5 parts, 16 times for one on its stroke |
+| Which part of a canvas isn't clear (`native/skia/nt_sk_canvas.cc`) | 16 bytes for each canvas that was drawn on another | Any drawing on it | Each canvas is searched again for each time it is drawn |
 | Drawn glyphs (Skia) | Skia's own, 2 MB | Never: the key is font, size and position | 2 to 6% more |
 | Decoded images (`native/skia/nt_sk_image.cc`) | 32 MB, least used first | The image is dropped | Nothing for one picture; 19% for five of a page with small images |
 | Compiled scripts (V8) | V8's own | V8 decides by age | Nothing on ordinary pages or for loading a page again; 5 times as much for `new Function` with the same text |

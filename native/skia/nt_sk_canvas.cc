@@ -1148,6 +1148,37 @@ int32_t nt_sk_canvas_hit_line(const uint8_t *path, size_t len, const float *line
   });
 }
 
+namespace {
+// The ink of the last font's glyphs, by the low bits of their ids. Finding the font again costs Skia far more
+// than a glyph, and `measureText` asks with each text. Ids of fonts are never given out twice.
+struct Inked {
+  static constexpr size_t kGlyphs = 256;
+  uint32_t font = 0;
+  float size = 0;
+  SkFont face;
+  uint32_t ids[kGlyphs];
+  SkRect bounds[kGlyphs];
+  bool turn_to(uint32_t f, float s) {
+    if (font == f && size == s && f) return true;
+    font = 0;
+    if (!nt_sk_glyph_font(f, s, &face)) return false;
+    font = f;
+    size = s;
+    std::fill(std::begin(ids), std::end(ids), UINT32_MAX);
+    return true;
+  }
+  const SkRect &at(uint32_t id) {
+    size_t k = id % kGlyphs;
+    if (ids[k] != id) {
+      SkGlyphID g = SkGlyphID(id);
+      face.getBounds({&g, 1}, {&bounds[k], 1}, nullptr);
+      ids[k] = id;
+    }
+    return bounds[k];
+  }
+};
+}  // namespace
+
 void nt_sk_canvas_ink(const uint8_t *list, size_t len, float *out, size_t numbers) {
   SkRect all = SkRect::MakeEmpty();
   if (numbers == 4 && len % 4 == 0 && list_is_sound(list, len / 4)) {
@@ -1156,19 +1187,12 @@ void nt_sk_canvas_ink(const uint8_t *list, size_t len, float *out, size_t number
       size_t n = head >> 8;
       const uint8_t *p = list + at * 4;
       at += n;
-      SkFont f;
-      if ((head & 0xff) != kGlyphs || !nt_sk_glyph_font(word(p, 1), number(p, 2), &f)) continue;
-      // Skia looks the font up once per call, which costs far more than a glyph.
-      SkGlyphID ids[64];
-      SkRect bounds[64];
-      for (size_t i = 3; i < n;) {
-        size_t from = i, count = 0;
-        for (; i < n && count < 64; i += 3) ids[count++] = word(p, i) > 0xffff ? 0 : SkGlyphID(word(p, i));
-        f.getBounds({ids, count}, {bounds, count}, nullptr);
-        for (size_t k = 0; k < count; k++) {
-          size_t g = from + k * 3;
-          if (word(p, g) <= 0xffff && !bounds[k].isEmpty()) all.join(bounds[k].makeOffset(number(p, g + 1), number(p, g + 2)));
-        }
+      static thread_local auto inked = std::make_unique<Inked>();
+      if ((head & 0xff) != kGlyphs || !inked->turn_to(word(p, 1), number(p, 2))) continue;
+      for (size_t i = 3; i < n; i += 3) {
+        uint32_t id = word(p, i);
+        if (id > 0xffff) continue;
+        if (const SkRect &r = inked->at(id); !r.isEmpty()) all.join(r.makeOffset(number(p, i + 1), number(p, i + 2)));
       }
     }
   }
