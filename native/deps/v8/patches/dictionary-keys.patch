@@ -1,0 +1,231 @@
+Object.keys, for-in and copies of an object in dictionary mode counted its keys in a pass of its own, and then
+sorted the entries by looking up the order of two of them in each comparison. This makes one pass and puts each
+entry in its place, since the order is a number that is nearly without gaps.
+
+diff --git a/src/objects/dictionary.h b/src/objects/dictionary.h
+--- a/src/objects/dictionary.h
++++ b/src/objects/dictionary.h
+@@ -498,6 +498,14 @@ struct EnumIndexComparator {
+   Tagged<Dictionary> dict;
+ };
+ 
++// Sorts the first |count| elements of |entries|, which are entry numbers of
++// |dictionary|, into the enumeration order. Reads the details of each entry
++// once, while a sort with EnumIndexComparator reads them in each comparison.
++template <typename Dictionary>
++void SortByEnumerationIndex(Tagged<Dictionary> dictionary,
++                            Tagged<FixedArray> entries, uint32_t count,
++                            const DisallowGarbageCollection& no_gc);
++
+ }  // namespace v8::internal
+ 
+ #include "src/objects/object-macros-undef.h"
+diff --git a/src/objects/dictionary-inl.h b/src/objects/dictionary-inl.h
+--- a/src/objects/dictionary-inl.h
++++ b/src/objects/dictionary-inl.h
+@@ -8,8 +8,10 @@
+ #include "src/objects/dictionary.h"
+ // Include the non-inl header before the rest of the headers.
+ 
++#include <algorithm>
+ #include <optional>
+ 
++#include "src/base/small-vector.h"
+ #include "src/numbers/hash-seed-inl.h"
+ #include "src/objects/hash-table-inl.h"
+ #include "src/objects/object-conversions-inl.h"
+@@ -20,6 +22,54 @@
+ 
+ namespace v8::internal {
+ 
++template <typename Dictionary>
++void SortByEnumerationIndex(Tagged<Dictionary> dictionary,
++                            Tagged<FixedArray> entries, uint32_t count,
++                            const DisallowGarbageCollection& no_gc) {
++  if (count < 2) return;
++  // The enumeration index in the upper half, the entry in the lower one.
++  base::SmallVector<uint64_t, 128> order(count);
++  uint32_t min = kMaxUInt32;
++  uint32_t max = 0;
++  for (uint32_t i = 0; i < count; i++) {
++    const uint32_t entry = static_cast<uint32_t>(Smi::ToInt(entries->get(i)));
++    const uint32_t index = static_cast<uint32_t>(
++        dictionary->DetailsAt(InternalIndex(entry)).dictionary_index());
++    min = std::min(min, index);
++    max = std::max(max, index);
++    order[i] = uint64_t{index} << 32 | entry;
++  }
++
++  // The indices are unique and, unless many properties were deleted, almost
++  // without gaps. Then each entry has a place and there is nothing to compare.
++  // All bounds come from |order|, not from the heap.
++  constexpr uint32_t kMinForPlaces = 12;
++  constexpr uint32_t kNone = kMaxUInt32;
++  const uint32_t range = max - min + 1;
++  if (count >= kMinForPlaces && range / 4 <= count) {
++    base::SmallVector<uint32_t, 512> places(range, kNone);
++    bool unique = true;
++    for (uint64_t item : order) {
++      uint32_t& place = places[static_cast<uint32_t>(item >> 32) - min];
++      unique &= place == kNone;
++      place = static_cast<uint32_t>(item);
++    }
++    if (unique) [[likely]] {
++      uint32_t i = 0;
++      for (uint32_t entry : places) {
++        if (entry != kNone) entries->set(i++, Smi::FromInt(entry));
++      }
++      DCHECK_EQ(i, count);
++      return;
++    }
++  }
++
++  std::sort(order.begin(), order.end());
++  for (uint32_t i = 0; i < count; i++) {
++    entries->set(i, Smi::FromInt(static_cast<uint32_t>(order[i])));
++  }
++}
++
+ template <typename Derived, typename Shape>
+ Tagged<Object> Dictionary<Derived, Shape>::ValueAt(InternalIndex entry) {
+   return this->get(DerivedHashTable::EntryToIndex(entry) +
+diff --git a/src/objects/keys.cc b/src/objects/keys.cc
+--- a/src/objects/keys.cc
++++ b/src/objects/keys.cc
+@@ -906,10 +906,13 @@ std::optional<int> CollectOwnPropertyNamesInternal(
+ }
+ 
+ // Logic shared between different specializations of CopyEnumKeysTo.
++// Returns the number of keys. |storage| has room for all of the dictionary's.
+ template <typename Dictionary>
+-void CommonCopyEnumKeysTo(Isolate* isolate, DirectHandle<Dictionary> dictionary,
+-                          DirectHandle<FixedArray> storage,
+-                          KeyCollectionMode mode, KeyAccumulator* accumulator) {
++uint32_t CommonCopyEnumKeysTo(Isolate* isolate,
++                              DirectHandle<Dictionary> dictionary,
++                              DirectHandle<FixedArray> storage,
++                              KeyCollectionMode mode,
++                              KeyAccumulator* accumulator) {
+   DCHECK_IMPLIES(mode != KeyCollectionMode::kOwnOnly, accumulator != nullptr);
+   const uint32_t length = storage->ulength().value();
+   uint32_t properties = 0;
+@@ -934,6 +937,7 @@ void CommonCopyEnumKeysTo(Isolate* isolate, DirectHandle<Dictionary> dictionary,
+       accumulator->AddShadowingKey(key, &allow_gc);
+       continue;
+     } else {
++      CHECK_LT(properties, length);
+       if (Dictionary::kIsOrderedDictionaryType) {
+         storage->set(properties, Cast<Name>(key));
+       } else {
+@@ -948,44 +952,39 @@ void CommonCopyEnumKeysTo(Isolate* isolate, DirectHandle<Dictionary> dictionary,
+     if (mode == KeyCollectionMode::kOwnOnly && properties == length) break;
+   }
+ 
+-  CHECK_EQ(length, properties);
++  return properties;
+ }
+ 
+-// Copies enumerable keys to preallocated fixed array.
++// Copies enumerable keys to preallocated fixed array and returns how many.
+ // Does not throw for uninitialized exports in module namespace objects, so
+ // this has to be checked separately.
+ template <typename Dictionary>
+-void CopyEnumKeysTo(Isolate* isolate, DirectHandle<Dictionary> dictionary,
+-                    DirectHandle<FixedArray> storage, KeyCollectionMode mode,
+-                    KeyAccumulator* accumulator) {
++uint32_t CopyEnumKeysTo(Isolate* isolate, DirectHandle<Dictionary> dictionary,
++                        DirectHandle<FixedArray> storage,
++                        KeyCollectionMode mode, KeyAccumulator* accumulator) {
+   static_assert(!Dictionary::kIsOrderedDictionaryType);
+ 
+-  CommonCopyEnumKeysTo<Dictionary>(isolate, dictionary, storage, mode,
+-                                   accumulator);
+-
+-  const uint32_t length = storage->ulength().value();
++  const uint32_t length = CommonCopyEnumKeysTo<Dictionary>(
++      isolate, dictionary, storage, mode, accumulator);
+ 
+   DisallowGarbageCollection no_gc;
+   Tagged<Dictionary> raw_dictionary = *dictionary;
+   Tagged<FixedArray> raw_storage = *storage;
+-  EnumIndexComparator<Dictionary> cmp(raw_dictionary);
+-  // Use AtomicSlot wrapper to ensure that std::sort uses atomic load and
+-  // store operations that are safe for concurrent marking.
+-  AtomicSlot start(storage->RawFieldOfFirstElement());
+-  std::sort(start, start + length, cmp);
++  SortByEnumerationIndex(raw_dictionary, raw_storage, length, no_gc);
+   for (uint32_t i = 0; i < length; i++) {
+     InternalIndex index(Smi::ToInt(raw_storage->get(i)));
+     raw_storage->set(i, raw_dictionary->NameAt(index));
+   }
++  return length;
+ }
+ 
+ template <>
+-void CopyEnumKeysTo(Isolate* isolate,
+-                    DirectHandle<SwissNameDictionary> dictionary,
+-                    DirectHandle<FixedArray> storage, KeyCollectionMode mode,
+-                    KeyAccumulator* accumulator) {
+-  CommonCopyEnumKeysTo<SwissNameDictionary>(isolate, dictionary, storage, mode,
+-                                            accumulator);
++uint32_t CopyEnumKeysTo(Isolate* isolate,
++                        DirectHandle<SwissNameDictionary> dictionary,
++                        DirectHandle<FixedArray> storage,
++                        KeyCollectionMode mode, KeyAccumulator* accumulator) {
++  return CommonCopyEnumKeysTo<SwissNameDictionary>(isolate, dictionary, storage,
++                                                   mode, accumulator);
+ 
+   // No need to sort, as CommonCopyEnumKeysTo on OrderedNameDictionary
+   // adds entries to |storage| in the dict's insertion order
+@@ -1001,10 +1000,13 @@ Handle<FixedArray> GetOwnEnumPropertyDictionaryKeys(
+   if (dictionary->NumberOfElements() == 0) {
+     return isolate->factory()->empty_fixed_array();
+   }
+-  int length = dictionary->NumberOfEnumerableProperties();
+-  Handle<FixedArray> storage = isolate->factory()->NewFixedArray(length);
+-  CopyEnumKeysTo(isolate, dictionary, storage, mode, accumulator);
+-  return storage;
++  // Counting first would read each key and its map twice. Almost always all
++  // properties are enumerable strings, so that there is nothing to trim.
++  Handle<FixedArray> storage =
++      isolate->factory()->NewFixedArray(dictionary->NumberOfElements());
++  const uint32_t length =
++      CopyEnumKeysTo(isolate, dictionary, storage, mode, accumulator);
++  return FixedArray::RightTrimOrEmpty(isolate, storage, length);
+ }
+ 
+ // Collect the keys from |dictionary| into |keys|, in ascending chronological
+@@ -1039,15 +1041,10 @@ ExceptionStatus CollectKeysFromDictionary(DirectHandle<Dictionary> dictionary,
+       // in case of ordered dictionary type.
+       array->set(array_size++, Smi::FromInt(i.as_int()));
+     }
+-    if (!Dictionary::kIsOrderedDictionaryType) {
++    if constexpr (!Dictionary::kIsOrderedDictionaryType) {
+       // Sorting only needed if it's an unordered dictionary,
+       // otherwise we traversed elements in insertion order
+-
+-      EnumIndexComparator<Dictionary> cmp(*dictionary);
+-      // Use AtomicSlot wrapper to ensure that std::sort uses atomic load and
+-      // store operations that are safe for concurrent marking.
+-      AtomicSlot start(array->RawFieldOfFirstElement());
+-      std::sort(start, start + array_size, cmp);
++      SortByEnumerationIndex(*dictionary, *array, array_size, no_gc);
+     }
+   }
+ 
+diff --git a/src/objects/objects.cc b/src/objects/objects.cc
+--- a/src/objects/objects.cc
++++ b/src/objects/objects.cc
+@@ -5834,11 +5834,7 @@ DirectHandle<FixedArray> BaseNameDictionary<Derived, Shape>::IterationIndices(
+       DCHECK_EQ(array_size, dictionary->NumberOfElements());
+     }
+ 
+-    EnumIndexComparator<Derived> cmp(raw_dictionary);
+-    // Use AtomicSlot wrapper to ensure that std::sort uses atomic load and
+-    // store operations that are safe for concurrent marking.
+-    AtomicSlot start(array->RawFieldOfFirstElement());
+-    std::sort(start, start + array_size, cmp);
++    SortByEnumerationIndex(raw_dictionary, *array, array_size, no_gc);
+   }
+   return FixedArray::RightTrimOrEmpty(isolate, array, array_size);
+ }
