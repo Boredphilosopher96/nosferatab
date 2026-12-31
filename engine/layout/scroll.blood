@@ -306,26 +306,76 @@ priv fn reach_below(input: Input, w: Work, results: Vec<ResultId>, tree: Tree, m
     if r.line is .Some((from, to)) { (left.max(from), right.min(to)) } else { (left, right) }
 }
 
-/// Whether the box of fragment `k`, with this style, is within the padding of the box around it. Then it adds nothing
-/// to what can be scrolled to there. `false` if that isn't plain to see.
-fn stays_inside(styles: nt.style.Styles, tree: Tree, k: u64, style: nt.base.StyleId) -> bool {
+/// What a new transform of one box does to what can be scrolled to in the box around it.
+@derive(Copy, Eq)
+enum Grown {
+    /// Nothing, as neither the old place nor the new one says where that ends.
+    No
+    /// It ends farther out now, and [[Tree.scrollable]] says so.
+    Yes
+    /// That takes a look at everything in the box around it.
+    Unknown
+}
+
+/// Takes the box of fragment `k` from its place with style `old` to that with `new`, which differ in how they are
+/// transformed. Apps that draw move many boxes in one, and measure in between.
+fn move_reach(styles: nt.style.Styles, mut tree: Tree, k: u64, old: nt.base.StyleId, new: nt.base.StyleId) -> Grown {
     let up = tree.fragments[k].parent.raw.to_u64()
-    if up == 0 || !is_box(tree.fragments[up].kind) || tree.follows_anchors { return false }
+    // The page and the root element have rules of their own.
+    if up == 0 || tree.fragments[up].kind != .Box || tree.fragments[up].parent.raw == 0 { return .Unknown }
+    // What scrolls or sticks may not stand where layout put it.
+    if !tree.carried.is_empty() || styles.box_of(tree.fragments[k].style).position == .Sticky { return .Unknown }
+    if tree.is_scrolled && tree.scroller_at(nt.base.FragmentId { raw: up.to_u32() }) is .Some(_) { return .Unknown }
+    if tree.follows_anchors || is_view_root(tree.fragments[k]) || styles.hides_content(tree.fragments[up].style) { return .Unknown }
     let around = tree.fragments[up]
-    if styles.rare_of(around.style).get(nt.css.prop.PERSPECTIVE) is .Some(_) { return false }
+    if styles.rare_of(around.style).get(nt.css.prop.PERSPECTIVE) is .Some(_) { return .Unknown }
+    let .Some(from) = reach_of_moved(styles, tree, k, old) else { return .Unknown }
+    let .Some(to) = reach_of_moved(styles, tree, k, new) else { return .Unknown }
+    let all = tree.scrollable(up)
+    let rim = styles.rim_of(around.style)
+    let area: [nt.base.Lu; 4] = [all.x, all.y, all.x.add(all.w), all.y.add(all.h)]
+    let pad: [nt.base.Lu; 4] = [rim.left, rim.top, around.rect.w.sub(rim.right), around.rect.h.sub(rim.bottom)]
+    let is_empty = to[2] <= to[0] || to[3] <= to[1]
+    let was_empty = from[2] <= from[0] || from[3] <= from[1]
+    let out = area
+    for i in 0..4 {
+        let is_low = i < 2
+        // Whether the old place said where that ends on this side, and the new one lies farther in.
+        let decided = if is_low { from[i] <= area[i] && from[i] < pad[i] } else { from[i] >= area[i] && from[i] > pad[i] }
+        let falls_short = is_empty || (if is_low { to[i] > from[i] } else { to[i] < from[i] })
+        if !was_empty && decided && falls_short { return .Unknown }
+        if !is_empty { out[i] = if is_low { area[i].min(to[i]) } else { area[i].max(to[i]) } }
+    }
+    if out == area { return .No }
+    // What scrolls has its range from this, and ends where scrolling starts.
+    let s = styles.box_of(around.style)
+    if s.overflow_x != .Visible || s.overflow_y != .Visible { return .Unknown }
+    tree.set_scrollable(up, nt.base.Rect { x: out[0], y: out[1], w: out[2].sub(out[0]), h: out[3].sub(out[1]) })
+    .Yes
+}
+
+/// What a box adds to that of the box around it: left, top, right and bottom from the corner of that. `None` if that
+/// isn't plain to see. As [[reach_below]] has it.
+priv fn reach_of_moved(styles: nt.style.Styles, tree: Tree, k: u64, style: nt.base.StyleId) -> Option<[nt.base.Lu; 4]> {
     let own = tree.fragments[k].rect
-    // All of it, though the box may cut some off.
     let c = tree.scrollable(k)
-    let area = [as_f32(zero().min(c.x)), as_f32(zero().min(c.y)), as_f32(own.w.max(c.x.add(c.w))), as_f32(own.h.max(c.y.add(c.h)))]
-    // Floats aren't exact beyond that.
-    for v in area { if v.abs() > 100000.0 { return false } }
-    let Some(q) = nt.style.shifted_overflow(styles, style, as_f32(own.w), as_f32(own.h), area) else { return false }
-    let b = styles.rim_of(around.style)
-    let x = own.x.add(outward(-q[0], -1.0))
-    let y = own.y.add(outward(-q[1], -1.0))
-    let right = own.x.add(outward(q[2], 1.0))
-    let bottom = own.y.add(outward(q[3], 1.0))
-    x.raw >= b.left.raw && y.raw >= b.top.raw && right.raw <= around.rect.w.sub(b.right).raw && bottom.raw <= around.rect.h.sub(b.bottom).raw
+    let s = styles.box_of(style)
+    let area = [zero(), zero(), own.w, own.h]
+    if s.overflow_x == .Visible && s.overflow_y == .Visible && styles.box_containment(style) & (nt.style.CONTAINS_LAYOUT | nt.style.CONTAINS_PAINT) == 0 {
+        area = [zero().min(c.x), zero().min(c.y), own.w.max(c.x.add(c.w)), own.h.max(c.y.add(c.h))]
+    } else if styles.box_containment(style) & nt.style.CONTAINS_LAYOUT == 0 && (s.overflow_x == .Visible || s.overflow_y == .Visible || styles.rare_of(style).get(nt.css.prop.OVERFLOW_CLIP_MARGIN).is_some()) {
+        // One axis is cut off, or not right at the edge.
+        return .None
+    }
+    let floats: [f32; 4] = [as_f32(area[0]), as_f32(area[1]), as_f32(area[2]), as_f32(area[3])]
+    // They aren't exact beyond that.
+    for v in floats { if v.abs() > 100000.0 { return .None } }
+    let up = tree.fragments[tree.fragments[k].parent.raw.to_u64()]
+    let q = area
+    if nt.style.moved_overflow(styles, style, as_f32(own.w), as_f32(own.h), up.style, as_f32(up.rect.w), as_f32(up.rect.h), floats) is .Some(m) {
+        q = [outward(-m[0], -1.0), outward(-m[1], -1.0), outward(m[2], 1.0), outward(m[3], 1.0)]
+    }
+    .Some([own.x.add(q[0]), own.y.add(q[1]), own.x.add(q[2]), own.y.add(q[3])])
 }
 
 /// Whether `up` comes from the element right around that of `box`: only its perspective counts, and not
