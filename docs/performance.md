@@ -131,7 +131,9 @@ not apply:
   during short pauses (1,300 MB at most against 300; Chromium 1,650).
 - **Frames without a wait** (`Timeline.hurry`): for 8 frames after a command the page clock jumps to the next frame. The
   page still sees 16.7 ms frames. Not while a request is open or something moves in a recording; a timer that came early
-  waits for the system clock between driver steps (`Realm.take_timers`).
+  waits for the system clock between driver steps (`Realm.take_timers`). A page whose scripts draw for more than 30 frames
+  in a row gets one per input after that (`SHORT_FRAMES`): a 5 s transition was 2 s in before a test could interrupt it.
+  With 8 frames in place of 30, Actual's tests took 11% longer.
 - **The same for pages that run their own tests** (`LONE_FRAMES` in timers.blood): in Vitest's browser mode no driver sends
   commands, and a page of Base UI's tests waited 6 of 26 s for frames. Once a driver has been silent for 1 s, up to 60
   frames in a row come at once; what draws for longer keeps the display's pace. Only in documents with

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **Fixed:** an animation that scripts draw could be seconds ahead after a few commands. React Flow's test that interrupts a
+  5 s "fit view" and drags a node failed 139 of 150 times because of it, in Chromium never.
+
 ## 0.1.7
 
 - Copying all computed styles onto 1,200 elements that have them already, by script, takes 0.4 s instead of 2. Chromium takes
