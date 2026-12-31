@@ -18,6 +18,9 @@ priv struct Listed {
     row: u64
     /// For each property 0 or its place, counted from 1.
     places: Vec<u32>
+    /// How many holes are in the list: declarations that have moved to its end. Closing them one by one would
+    /// move most of the list each time.
+    holes: u32
 }
 
 pub struct InlineStyles {
@@ -38,12 +41,13 @@ pub struct InlineStyles {
 }
 
 priv const MIN_ROWS: u64 = 256
+priv const MAX_HOLES: u32 = 64
 
 priv fn row_for(owner: nt.base.NodeRef) -> InlineStyle { InlineStyle { owner, all: [], round: 0, is_late: false } }
 
 pub fn InlineStyles.new() -> InlineStyles {
     let nobody = nt.base.NodeRef { node: nt.base.NodeId.none(), generation: 0 }
-    InlineStyles { rows: [row_for(nobody)], at: [], late: [], round: 1, sweep_at: MIN_ROWS, listed: Listed { row: 0, places: [] }, partners: Partners { ends: [], all: [] } }
+    InlineStyles { rows: [row_for(nobody)], at: [], late: [], round: 1, sweep_at: MIN_ROWS, listed: Listed { row: 0, places: [], holes: 0 }, partners: Partners { ends: [], all: [] } }
 }
 
 priv fn InlineStyles.find(s: InlineStyles, owner: nt.base.NodeRef) -> u64 {
@@ -53,18 +57,40 @@ priv fn InlineStyles.find(s: InlineStyles, owner: nt.base.NodeRef) -> u64 {
 }
 
 /// The declarations of an element. Only right while the document says that they count.
-pub fn InlineStyles.of(s: InlineStyles, doc: nt.dom.Doc, n: nt.base.NodeId) -> [Property] { s.rows[s.find(doc.handle(n))].all.view_of() }
+pub fn InlineStyles.of(mut s: InlineStyles, doc: nt.dom.Doc, n: nt.base.NodeId) -> [Property] {
+    let row = s.find(doc.handle(n))
+    if s.listed.row == row { s.forget_places() }
+    s.rows[row].all.view_of()
+}
+
+/// The text of one property of an element, as [[property_value]] of [[InlineStyles.of]].
+pub fn InlineStyles.value(s: InlineStyles, doc: nt.dom.Doc, n: nt.base.NodeId, a: PropertyName) -> str {
+    // Holes have no name, and the order doesn't matter here.
+    property_value(s.rows[s.find(doc.handle(n))].all, a)
+}
+
+/// Closes the holes of the listed row, which is none afterwards.
+priv fn InlineStyles.forget_places(mut s: InlineStyles) {
+    if s.listed.holes > 0 {
+        s.rows[s.listed.row].all.retain({ d => !is_hole(d) })
+        s.listed.holes = 0
+    }
+    s.listed.row = 0
+}
+
+priv fn hole() -> Property { valued(nt.css.PropId.unknown(), .Slash, false) }
+priv fn is_hole(d: Property) -> bool { d.prop == nt.css.PropId.unknown() && d.own_name.is_none() }
 
 /// Hands out the declarations of an element, to change them and [[InlineStyles.put]] them back.
 pub fn InlineStyles.take(mut s: InlineStyles, doc: nt.dom.Doc, n: nt.base.NodeId) -> Vec<Property> {
     let row = s.find(doc.handle(n))
-    s.listed.row = 0
+    s.forget_places()
     std.mem.take(mut s.rows[row].all)
 }
 
 pub fn InlineStyles.put(mut s: InlineStyles, doc: nt.dom.Doc, n: nt.base.NodeId, move all: Vec<Property>) {
     let row = s.row(doc, n)
-    s.listed.row = 0
+    s.forget_places()
     s.rows[row].all = move all
 }
 
@@ -76,13 +102,14 @@ pub fn InlineStyles.quick_set(mut s: InlineStyles, doc: nt.dom.Doc, n: nt.base.N
         let place = s.place_of(row, a.prop)
         // In a short list, changing the old value in place costs less than reading a new one.
         if place == 0 || s.listed.row == row {
-            let .Some(fresh) = fresh_longhand(a, text, number, doc.mode() == .Quirks) else { return (.No, false) }
+            let known: Option<Property> = if place > 0 && !a.older && number.is_none() { said_again(s.rows[row].all[place - 1], text) } else { .None }
+            let .Some(fresh) = (if known is .Some(_) { known } else { fresh_longhand(a, text, number, doc.mode() == .Quirks) }) else { return (.No, false) }
             if place == 0 { s.push(row, move fresh) } else if !s.replace(row, place - 1, move fresh) { return (.Same, false) }
             return (.New, s.note_row(row))
         }
     }
     // It may change which ones are there.
-    s.listed.row = 0
+    s.forget_places()
     let done = match number {
         .Some(v) => quick_set_number(mut s.rows[row].all, a, v, may_change)
         .None => quick_set(mut s.rows[row].all, a, text, may_change)
@@ -90,15 +117,25 @@ pub fn InlineStyles.quick_set(mut s: InlineStyles, doc: nt.dom.Doc, n: nt.base.N
     (done, done == .New && s.note_row(row))
 }
 
+/// The declaration if its value is the one keyword that `text` is, which then needs no reading.
+priv fn said_again(d: Property, text: view str) -> Option<Property> {
+    if d.is_text || d.important { return .None }
+    match d.value {
+        .Kw(k) => if k.name() == text { .Some(valued(d.prop, .Kw(k), false)) } else { .None }
+        _ => .None
+    }
+}
+
 /// 0, or the place of a longhand's declaration, counted from 1. Of a long list, it learns all places.
 priv fn InlineStyles.place_of(mut s: InlineStyles, row: u64, prop: nt.css.PropId) -> u64 {
     if s.rows[row].all.len() <= LONG { return if find_property(s.rows[row].all, prop) is .Some(i) { i + 1 } else { 0 } }
     if s.listed.row != row {
+        s.forget_places()
         let places = std.mem.take(mut s.listed.places)
         places.clear()
         nt.base.resize(mut places, nt.css.PROP_COUNT.to_u64(), 0u32)
         for i in 0..s.rows[row].all.len() { places[s.rows[row].all[i].prop.raw.to_u64()] = i.to_u32() + 1 }
-        s.listed = Listed { row, places: move places }
+        s.listed = Listed { row, places: move places, holes: 0 }
     }
     s.listed.places[prop.raw.to_u64()].to_u64()
 }
@@ -112,10 +149,10 @@ priv fn InlineStyles.push(mut s: InlineStyles, row: u64, move d: Property) {
 /// [[put_property]] for the listed row, where the old declaration is at `i`.
 priv fn InlineStyles.replace(mut s: InlineStyles, row: u64, i: u64, move d: Property) -> bool {
     if s.has_partner_behind(d.prop, i) {
-        let _ = try s.rows[row].all.remove(i)
-        let gone = i.to_u32() + 1
-        for k in 0..s.listed.places.len() { if s.listed.places[k] > gone { s.listed.places[k] -= 1 } }
+        s.rows[row].all[i] = hole()
         s.push(row, move d)
+        s.listed.holes += 1
+        if s.listed.holes == MAX_HOLES { s.forget_places() }
         return true
     }
     if is_equal(s.rows[row].all[i], d) { return false }
@@ -168,7 +205,7 @@ priv fn InlineStyles.row(mut s: InlineStyles, doc: nt.dom.Doc, n: nt.base.NodeId
     row = s.at[n.at()].to_u64()
     // The row of an element that is gone and had the same id.
     if row != 0 {
-        s.listed.row = 0
+        s.forget_places()
         s.rows[row] = row_for(owner)
         return row
     }
@@ -190,7 +227,7 @@ fn InlineStyles.cut(mut s: InlineStyles, doc: nt.dom.Doc) {
 /// Forgets elements that are gone, or whose attribute counts again.
 priv fn InlineStyles.sweep(mut s: InlineStyles, doc: nt.dom.Doc) {
     let kept: Vec<InlineStyle> = []
-    s.listed.row = 0
+    s.forget_places()
     for r in move std.mem.take(mut s.rows) {
         if r.owner.node.is_none() {
             kept.push(move r)
