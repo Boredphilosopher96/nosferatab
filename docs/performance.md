@@ -219,6 +219,8 @@ Kept state that isn't a cache:
 - **JavaScript strings for atoms** (`Names` in `native/v8/nt_v8_internal.h`): one per atom a script read; names passed to
   `getAttribute` stop at 1,024.
 - **Objects of the window that never change** (`World.same`), such as `performance` and `location`: one each per window.
+- **Colors divided by alpha** (`native/deps/skia/unpremul.patch`): 64 KB with what Skia's pipeline makes of each color and
+  alpha, made once. `getImageData` and PNG files take it instead of the pipeline.
 
 Removed: tables of tag names and recent names hid a slow lookup; the compile-time table `base/known.blood` is quicker.
 
