@@ -1061,26 +1061,65 @@ size_t nt_sk_canvas_encode(uint32_t id, uint32_t kind, float quality, uint8_t *o
   if (size <= cap) memcpy(out, file.data(), size); else large = {id, kind, quality, std::move(file)};
   return size;
 }
+}  // extern "C"
+// Pages ask about one shape for many points, such as each place of the mouse, or many shapes for one. So the last one
+// stays built, unless it is long: then the question itself takes most of the time.
+struct Asked {
+  static constexpr size_t kLongest = 64 << 10;
+  std::vector<uint8_t> words;  // the path, and what it was made with
+  SkPath path;
+  SkRect bounds;
+  template <class F>
+  bool contains(const uint8_t *with, size_t with_len, const uint8_t *from, size_t len, float x, float y, F make) {
+    if (words.size() != with_len + len || memcmp(words.data(), with, with_len) || memcmp(words.data() + with_len, from, len)) {
+      words.clear();
+      path = make();
+      bounds = path.getBounds();
+      if (len <= kLongest) {
+        words.insert(words.end(), with, with + with_len);
+        words.insert(words.end(), from, from + len);
+      }
+    }
+    // As the first thing that SkPath::contains does.
+    const bool is = path.isInverseFillType() || (x >= bounds.fLeft && x <= bounds.fRight && y >= bounds.fTop && y <= bounds.fBottom) ? path.contains(x, y) : false;
+    if (words.empty()) path = SkPath();
+    return is;
+  }
+};
+extern "C" {
 int32_t nt_sk_canvas_hit(const uint8_t *path, size_t len, uint32_t rule, float x, float y) {
-  if (len % 4 || !path_is_sound(path, 0, len / 4)) return 0;
-  return path_at(path, 0, len / 4, rule ? SkPathFillType::kEvenOdd : SkPathFillType::kWinding).contains(x, y);
+  if (len % 4) return 0;
+  static thread_local Asked asked;
+  const uint32_t with[] = {rule ? 1u : 0u, uint32_t(len)};
+  return asked.contains(reinterpret_cast<const uint8_t *>(with), sizeof with, path, len, x, y, [&] {
+    return path_is_sound(path, 0, len / 4) ? path_at(path, 0, len / 4, rule ? SkPathFillType::kEvenOdd : SkPathFillType::kWinding) : SkPath();
+  });
 }
 int32_t nt_sk_canvas_hit_line(const uint8_t *path, size_t len, const float *line, size_t numbers, const float *dash, size_t dashes, float x, float y) {
-  if (numbers != 5 || len % 4 || !path_is_sound(path, 0, len / 4) || !(line[1] >= 0 && line[1] <= 2) || !(line[2] >= 0 && line[2] <= 2)) return 0;
-  State s;
-  s.width = line[0];
-  s.cap = SkPaint::Cap(int(line[1]));
-  s.join = line[2] == 0 ? SkPaint::kMiter_Join : line[2] == 1 ? SkPaint::kRound_Join : SkPaint::kBevel_Join;
-  s.miter = line[3];
-  s.dash_offset = line[4];
-  if (dashes) s.dash = std::make_shared<const std::vector<float>>(dash, dash + dashes);
-  SkPathBuilder outline;
-  SkPath shape = path_at(path, 0, len / 4, SkPathFillType::kWinding);
-  SkPaint paint = line_of(s);
-  float finest = std::min(nt_sk_finest(shape, paint), 1.f);
-  if (!(finest > 0)) return 0;
-  skpathutils::FillPathWithPaint(shape, paint, &outline, nullptr, SkMatrix::Scale(finest, finest));
-  return outline.detach().contains(x, y);
+  if (numbers != 5 || len % 4 || !(line[1] >= 0 && line[1] <= 2) || !(line[2] >= 0 && line[2] <= 2)) return 0;
+  std::vector<uint32_t> with(2 + numbers + dashes);
+  with[0] = uint32_t(len);
+  with[1] = uint32_t(dashes);
+  memcpy(with.data() + 2, line, numbers * 4);
+  if (dashes) memcpy(with.data() + 2 + numbers, dash, dashes * 4);
+  static thread_local Asked asked;
+  return asked.contains(reinterpret_cast<const uint8_t *>(with.data()), with.size() * 4, path, len, x, y, [&] {
+    if (!path_is_sound(path, 0, len / 4)) return SkPath();
+    State s;
+    s.width = line[0];
+    s.cap = SkPaint::Cap(int(line[1]));
+    s.join = line[2] == 0 ? SkPaint::kMiter_Join : line[2] == 1 ? SkPaint::kRound_Join : SkPaint::kBevel_Join;
+    s.miter = line[3];
+    s.dash_offset = line[4];
+    if (dashes) s.dash = std::make_shared<const std::vector<float>>(dash, dash + dashes);
+    SkPathBuilder outline;
+    SkPath shape = path_at(path, 0, len / 4, SkPathFillType::kWinding);
+    SkPaint paint = line_of(s);
+    float finest = std::min(nt_sk_finest(shape, paint), 1.f);
+    if (!(finest > 0)) return SkPath();
+    skpathutils::FillPathWithPaint(shape, paint, &outline, nullptr, SkMatrix::Scale(finest, finest));
+    return outline.detach();
+  });
 }
 
 void nt_sk_canvas_ink(const uint8_t *list, size_t len, float *out, size_t numbers) {
