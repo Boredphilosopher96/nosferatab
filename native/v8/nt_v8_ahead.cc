@@ -97,6 +97,7 @@ struct Ahead {
   alignas(Compiler::StreamedSource) unsigned char room[sizeof(Compiler::StreamedSource)];
   Compiler::ScriptStreamingTask *task = nullptr;
   State state = kQueued;  // guarded by the queue's lock
+  std::chrono::steady_clock::time_point born = std::chrono::steady_clock::now();
 
   Compiler::StreamedSource *source() { return reinterpret_cast<Compiler::StreamedSource *>(room); }
   Ahead(v8::Isolate *iso, uint64_t i, bool m, std::shared_ptr<const SharedText> s, std::string_view t) : id(i), module(m), shared(std::move(s)), own(shared ? std::string_view() : t) {
@@ -120,7 +121,11 @@ struct Queue {
   std::deque<Ahead *> jobs;
   bool numbers = false, dates = false;  // a script will want them
   bool had_numbers = false, had_dates = false;
-  int threads = 0;
+  int threads = 0, busy = 0;  // all, and those at work
+
+  // Whether a thread is about to take it. It mostly begins within 100 us, so a page that didn't wait for it
+  // compiled the script a second time.
+  bool is_next(const Ahead *a) const { return std::find(jobs.begin(), jobs.end(), a) - jobs.begin() < threads - busy; }
 };
 // None on a single core, where one made the first page of a large app 6% slower.
 int most_threads() {
@@ -148,19 +153,23 @@ void *work(void *) {
     if (q.jobs.empty()) {
       auto find = std::exchange(q.numbers, false) ? nt_number_locales : nt_date_locales;
       if (find == nt_date_locales) q.dates = false;
+      q.busy++;
       hold.unlock();
       find();
       hold.lock();
+      q.busy--;
       continue;
     }
     Ahead *a = q.jobs.front();
     q.jobs.pop_front();
     a->state = Ahead::kRunning;
+    q.busy++;
     hold.unlock();
     look_for_locales(q, a->text);
     a->task->Run();
     hold.lock();
     a->state = Ahead::kDone;
+    q.busy--;
     q.done.notify_all();
   }
   q.threads--;
@@ -191,8 +200,11 @@ bool withdraw(Ahead *a) {
 constexpr size_t kMostText = 32 << 20;
 }  // namespace
 
-void nt_ahead_forget(nt_v8_rt *rt) {
-  std::erase_if(rt->ahead, [](Ahead *a) { return withdraw(a) && (delete a, true); });
+void nt_ahead_forget(nt_v8_rt *rt, bool only_old) {
+  // Which page a script is for isn't known here. When a frame closes, those of the page around it are about to run,
+  // and it compiled them again.
+  auto old = std::chrono::steady_clock::now() - std::chrono::seconds(3);
+  std::erase_if(rt->ahead, [&](Ahead *a) { return (!only_old || a->born < old) && withdraw(a) && (delete a, true); });
 }
 void nt_ahead_end(nt_v8_rt *rt) {
   if (rt->ahead.empty()) return;
@@ -261,8 +273,9 @@ int32_t nt_v8_is_ahead(nt_v8_rt *rt, uint64_t id, uint32_t wait_us) {
     if (a->id != id) continue;
     Queue &q = queue();
     std::unique_lock<std::mutex> hold(q.lock);
-    if (wait_us && a->state == Ahead::kRunning) q.done.wait_for(hold, std::chrono::microseconds(wait_us));
-    return a->state;
+    auto state = [&] { return a->state == Ahead::kQueued && q.is_next(a) ? Ahead::kRunning : a->state; };
+    if (wait_us && state() == Ahead::kRunning) q.done.wait_for(hold, std::chrono::microseconds(wait_us));
+    return state();
   }
   return 0;
 }

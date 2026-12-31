@@ -5336,7 +5336,7 @@ void nt_v8_world_close(nt_v8_rt *rt, uint32_t id) {
   v8::Isolate::Scope is(rt->iso);
   if (!rt->ahead.empty()) {
     v8::HandleScope hs(rt->iso);
-    nt_ahead_forget(rt);
+    nt_ahead_forget(rt, std::any_of(rt->worlds.begin(), rt->worlds.end(), [](const auto &w) { return w != nullptr; }));
   }
   clear_worlds(rt, 4 * litter_limit());
 }

@@ -658,7 +658,7 @@ struct nt_v8_rt {
 };
 void nt_send_waiting(nt_v8_rt *);
 // Drops what other threads have compiled or not begun with. nt_ahead_end waits for the rest.
-void nt_ahead_forget(nt_v8_rt *);
+void nt_ahead_forget(nt_v8_rt *, bool only_old = false);  // or only what nobody came for in 3 s
 void nt_ahead_end(nt_v8_rt *);
 // Hands over a script that another thread has compiled. False if none has.
 bool nt_ahead_take(nt_v8_rt *, const std::shared_ptr<const SharedText> &shared, std::string_view text, bool module, const std::function<void(v8::ScriptCompiler::StreamedSource *)> &use);
