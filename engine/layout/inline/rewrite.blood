@@ -1,0 +1,329 @@
+/// A block whose text changed keeps the lines before and after the change.
+///
+/// Text with preserved newlines falls into parts that know nothing of each other: collapsing, shaping, the
+/// bidi algorithm and line breaking all start over after a forced break. Only the script of digits and
+/// punctuation can come from another line, see [[segments_of]]. So when a key adds a letter to a text
+/// area of thousands of lines, only the part between two newlines is collected and shaped, and gets new lines.
+/// The others are the results of the layout before. Those further down go up or down, and they and their glyphs
+/// name other bytes of the text. Blink does the same in two steps: it shapes only the items that
+/// changed, and takes over the lines up to the first one with such an item.
+///
+/// [[Paragraphs.rewritten]] lives from the moment that boxes are brought up to date to the end of that layout.
+namespace nt.layout
+
+/// The text of `box` is another one now.
+struct Rewrite {
+    box: BoxId
+    /// The bytes of the new text whose lines have to be made: whole lines of the source.
+    from: u32
+    to: u32
+    /// Of that part.
+    segments: nt.text.Segments
+    kept: Vec<KeptLines>
+}
+
+/// A result with the old text. Its lines before `above` hold as they are, and those from `below` on in another
+/// place.
+@derive(Copy)
+priv struct KeptLines { result: ResultId, space: PackedSpace, above: u32, below: u32 }
+
+priv const BYTES_AT_ONCE: u64 = 4096
+
+/// How many bytes both begin with.
+priv fn common_start(a: [u8], b: [u8]) -> u64 {
+    let most = std.num.min(a.len(), b.len())
+    let i: u64 = 0
+    while i + BYTES_AT_ONCE <= most && a[i..i + BYTES_AT_ONCE] == b[i..i + BYTES_AT_ONCE] { i += BYTES_AT_ONCE }
+    while i < most && a[i] == b[i] { i += 1 }
+    i
+}
+
+/// How many bytes both end with, up to `most`.
+priv fn common_end(a: [u8], b: [u8], most: u64) -> u64 {
+    let (n, m) = (a.len(), b.len())
+    let i: u64 = 0
+    while i + BYTES_AT_ONCE <= most && a[n - i - BYTES_AT_ONCE..n - i] == b[m - i - BYTES_AT_ONCE..m - i] { i += BYTES_AT_ONCE }
+    while i < most && a[n - i - 1] == b[m - i - 1] { i += 1 }
+    i
+}
+
+/// The lines of the source that differ: where they start in both, and where they end in `new` and in `old`.
+fn changed_lines(old: [u8], new: [u8]) -> (u64, u64, u64) {
+    let same = common_start(old, new)
+    let from = same
+    while from > 0 && new[from - 1] != '\n' { from -= 1 }
+    let to = new.len() - common_end(old, new, std.num.min(old.len(), new.len()) - same)
+    // What stays has to follow a newline that stays too.
+    while to < new.len() && new[to] != '\n' { to += 1 }
+    if to < new.len() { to += 1 }
+    (from, to, old.len() - (new.len() - to))
+}
+
+/// Whether [[ItemsBuilder.leading_spaces]] marks a place to break in the line that starts at `at`.
+@inline priv fn is_led(text: [u8], at: u64) -> bool { at < text.len() && text[at] == ' ' && (at == 0 || text[at - 1] == '\n') }
+
+/// The text as [[ItemsBuilder.preserved]] has it in a paragraph.
+priv fn paragraph_text(text: view str) -> str {
+    let b: [u8] = text
+    let out = ""
+    out.reserve(text.len() + text.len() / 16)
+    let done: u64 = 0
+    for i in 0..b.len() {
+        if !is_led(b, i) { continue }
+        let end = i + 1
+        while end < b.len() && b[end] == ' ' { end += 1 }
+        out.push(text[done..end])
+        out.push("\u{200B}")
+        done = end
+    }
+    out.push(text[done..])
+    out
+}
+
+/// How many bytes the start of a text up to `at`, where a line starts, has in a paragraph.
+priv fn paragraph_bytes(text: [u8], at: u64, wraps: bool) -> u64 {
+    let out = at
+    if wraps { for i in 0..at { if is_led(text, i) { out += 3 } } }
+    out
+}
+
+/// The script of all the text, if it is one and that is seen at a glance. Text of one byte for each character is Latin,
+/// unless the marks for [[ItemsBuilder.leading_spaces]] make it another kind of text, and then a letter decides.
+priv fn plain_script(text: [u8], wraps: bool) -> Option<u8> {
+    if !nt.text.unicode.is_latin1(text) { return .None }
+    let is_marked = false
+    for i in 0..text.len() {
+        let c = text[i] | 32
+        if c >= 'a' && c <= 'z' { return .Some(nt.text.unicode.SCRIPT_LATIN) }
+        if wraps && is_led(text, i) { is_marked = true }
+    }
+    if is_marked { .None } else { .Some(nt.text.unicode.SCRIPT_LATIN) }
+}
+
+/// The segments of the bytes `from..to` of `new`, or `None` when those of a line outside of them are others than they were in
+/// `old`, where the lines behind start at `end`. What is a digit or a bracket has the script of the letters or of the
+/// bracket before it, however far away.
+priv fn segments_of(old: view str, new: view str, wraps: bool, from: u64, to: u64, end: u64) -> Option<nt.text.Segments> {
+    let a: [u8] = old
+    let b: [u8] = new
+    if plain_script(b, wraps) is .Some(script) && plain_script(a, wraps) == .Some(script) {
+        return .Some(nt.text.Segments.whole(paragraph_bytes(b[from..to], to - from, wraps), script))
+    }
+    let was = if wraps { nt.text.Segments.new(paragraph_text(old)) } else { nt.text.Segments.new(old) }
+    let now = if wraps { nt.text.Segments.new(paragraph_text(new)) } else { nt.text.Segments.new(new) }
+    let start = paragraph_bytes(b, from, wraps)
+    let left = paragraph_bytes(b[to..], b.len() - to, wraps)
+    let (was_long, is_long) = (paragraph_bytes(a, a.len(), wraps), paragraph_bytes(b, b.len(), wraps))
+    if was.part(0, start) != now.part(0, start) || was.part(was_long - left, was_long) != now.part(is_long - left, is_long) { return .None }
+    .Some(now.part(start, is_long - left))
+}
+
+/// Whether lines in `box` depend on nothing but the text between two newlines and the width.
+priv fn has_apart_lines(styles: nt.style.Styles, boxes: Boxes, box: BoxId) -> bool {
+    let row = boxes.get(box)
+    let c = boxes.get(row.first)
+    if boxes.is_turned() || row.pseudo == .FirstLetter || c.kind != .Text || !c.next.is_none() || c.has(FLOATING | OUT_OF_FLOW | OUTSIDE_MARKER) || boxes.text_start(c) != 0 { return false }
+    if boxes.has_ruby || styles.box_of(row.style).display.is_list_item() || styles.box_of(row.style).is_webkit_box || block_first_line(styles, boxes, box).is_some() { return false }
+    // An ellipsis comes and goes with the focus.
+    if ends_in_dots(styles, row.style) || ends_in_dots(styles, boxes.get(row.parent).style) { return false }
+    let around = box
+    while boxes.get(around).has(ANONYMOUS) && !boxes.get(around).parent.is_none() { around = boxes.get(around).parent }
+    // In quick succession: who owns `unicode-bidi`, the text, and the block. See [[bidi_style]].
+    for id in [boxes.get(around).style, boxes.get(boxes.get(around).parent).style, row.style, c.style] {
+        if block_marks(styles, id)[0] != 0 || is_plaintext(styles, id) { return false }
+    }
+    for id in [row.style, c.style] {
+        let t = styles.text_of(id)
+        if !(t.white_space is .Pre | .PreWrap | .BreakSpaces | .BreakSpacesNoWrap) || t.transform != .None || t.indent != NO_LENGTH || has_emphasis(styles, id) { return false }
+        let rare = styles.rare_inherited_of(id)
+        if rare.get(nt.css.prop.TEXT_WRAP_STYLE).is_some() || rare.get(nt.css.prop.TEXT_FIT).is_some() { return false }
+    }
+    true
+}
+
+priv fn ends_in_dots(styles: nt.style.Styles, id: nt.base.StyleId) -> bool {
+    styles.style(id).rare != 0 && styles.rare_of(id).get(nt.css.prop.TEXT_OVERFLOW) is .Some(v) && !v.is_kw(nt.css.kw.CLIP)
+}
+
+/// The first line of a finished block from byte `at` of the text on, counted from `item.first_child`.
+priv fn Work.line_from(w: Work, item: Item, at: u32) -> u32 {
+    let lo: u32 = 0
+    let hi = item.child_count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if w.items[w.placed[(item.first_child + mid).to_u64()].result_id().at()].text < at { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Drops what is known about `box` and those around it, because its text is `new` now and no longer `old`, but
+/// keeps the lines that hold for both.
+fn Work.rewrite(mut w: Work, styles: nt.style.Styles, boxes: Boxes, box: BoxId, old: view str, new: view str) {
+    let (from, to, end) = changed_lines(old, new)
+    let kept: Vec<KeptLines> = []
+    // A text of one line has none to keep.
+    if (from != 0 || to != new.len()) && has_apart_lines(styles, boxes, box) {
+        let at = w.memos[box.at()].first
+        while at != 0 {
+            let c = w.cached[at.to_u64()]
+            at = c.next
+            let item = w.item(c.result)
+            if c.flow != 0 || item.child_count == 0 { continue }
+            let above = w.line_from(item, from.to_u32())
+            let below = if to == new.len() { item.child_count } else { w.line_from(item, end.to_u32()) }
+            if to != new.len() && !w.starts_at(item, below, end) || from != old.len() && !w.starts_at(item, above, from) { continue }
+            if above != 0 || below != item.child_count { kept.push(KeptLines { result: c.result, space: c.space, above, below }) }
+        }
+    }
+    let segments: Option<nt.text.Segments> = if kept.is_empty() { .None } else {
+        let space = styles.text_of(boxes.get(boxes.get(box).first).style).white_space
+        segments_of(old, new, space is .PreWrap | .BreakSpaces, from, to, end)
+    }
+    if segments.is_none() { kept.clear() }
+    if !kept.is_empty() && new.len() != old.len() { w.move_bytes(kept, new.len().to_u32().wrapping_sub(old.len().to_u32())) }
+    w.drop_around(boxes, box)
+    if move segments is .Some(s) { w.inlines.paragraphs.rewritten.push(Rewrite { box, from: from.to_u32(), to: to.to_u32(), segments: move s, kept: move kept }) }
+}
+
+priv fn Work.starts_at(w: Work, item: Item, line: u32, at: u64) -> bool {
+    if line >= item.child_count { return false }
+    let l = w.items[w.placed[(item.first_child + line).to_u64()].result_id().at()]
+    l.kind == .Line && !l.is_first && l.text.to_u64() == at
+}
+
+/// The lines from `below` on name bytes that are `by` further on, which may stand for a negative number.
+/// Nothing else has these lines, their pieces and glyphs, except that the results share them.
+priv fn Work.move_bytes(mut w: Work, kept: [KeptLines], by: u32) {
+    let lines: Vec<u32> = []
+    for k in kept {
+        let item = w.item(k.result)
+        for i in item.first_child + k.below..item.first_child + item.child_count { lines.push(w.placed[i.to_u64()].result_id().raw) }
+    }
+    let is_shared = kept.len() > 1
+    if is_shared {
+        lines.sort()
+        lines.dedup()
+    }
+    // Where the glyphs of each text start and end.
+    let glyphs: Vec<(u32, u32)> = []
+    for l in lines {
+        let line = w.items[l.to_u64()]
+        w.items[l.to_u64()].text = line.text.wrapping_add(by)
+        for i in line.first_child..line.first_child + line.child_count {
+            let c = w.items[w.placed[i.to_u64()].result_id().at()]
+            if c.kind != .Text { continue }
+            let row = c.text.to_u64()
+            let p = w.pieces[row]
+            w.pieces[row].start = p.start.wrapping_add(by)
+            w.pieces[row].end = p.end.wrapping_add(by)
+            glyphs.push((p.first_glyph, p.first_glyph + p.glyph_count))
+        }
+    }
+    // Lines of two widths show the same glyphs.
+    if is_shared { glyphs.sort_by({ a, b => a.0.cmp(b.0) }) }
+    let done: u32 = 0
+    for (first, end) in glyphs {
+        let from = if is_shared { std.num.max(first, done) } else { first }
+        if from >= end { continue }
+        move_clusters(mut w.glyphs, from.to_u64(), end.to_u64(), by)
+        done = end
+    }
+}
+
+@overflow(wrap)
+priv fn move_clusters(mut all: Vec<nt.text.Glyph>, from: u64, end: u64, by: u32) {
+    let part = all.items.slice_mut(from, end)
+    for i in 0..part.len() { part[i].cluster += by }
+}
+
+/// The lines of a block without laying out all of its text: those of an answer for another height, or when the
+/// text changed, old ones and those of the part that changed. `None` when no earlier answer fits.
+fn relay_lines(mut w: Work, input: Input, box: BoxId, size: nt.base.Lu, edges: nt.style.Sides<nt.base.Lu>, space: LineSpace) -> Option<LinesOut> needs { nt.text.Shaper } {
+    let rewrite = w.inlines.paragraphs.rewrite_of(box)
+    // Text has no boxes inside, so any answer will do.
+    let at = if w.before.0 == box { w.before.1 } else { 0 }
+    if rewrite.is_none() && at == 0 || space.needs_line || space.trims != 0 || space.is_annotated || w.inlines.looks.has_marks || w.strip.is_on || !w.floats.is_untouched() { return .None }
+    let found: Option<KeptLines> = .None
+    while at != 0 {
+        let c = w.cached[at.to_u64()]
+        let count = w.item(c.result).child_count
+        if c.flow == 0 && count != 0 && w.has_sides(input, box, c.result, c.space, size, edges) { found = .Some(KeptLines { result: c.result, space: c.space, above: count, below: count }) }
+        at = c.next
+    }
+    if found.is_some() && !has_apart_lines(input.styles, input.boxes, box) { return .None }
+    let (r, from, to) = (rewrite ?? 0, 0u32, 0u32)
+    if found.is_none() && rewrite.is_some() {
+        from = w.inlines.paragraphs.rewritten[r].from
+        to = w.inlines.paragraphs.rewritten[r].to
+        for k in w.inlines.paragraphs.rewritten[r].kept { if w.has_sides(input, box, k.result, k.space, size, edges) { found = .Some(k) } }
+    }
+    let k = found?
+    let item = w.item(k.result)
+    let mark = w.begin()
+    for i in item.first_child..item.first_child + k.above { w.open.push(w.child(i)) }
+    let top = space.inside.y
+    if k.above != 0 {
+        if w.open[mark].at.y != top {
+            w.reset(mark)
+            return .None
+        }
+        top = w.bottom_of(w.open[w.begin() - 1])
+    }
+    if from < to {
+        let down = top.sub(space.inside.y)
+        let below = LineSpace {
+            flow: nt.base.Point { x: space.flow.x, y: space.flow.y.add(down) }, inside: nt.base.Point { x: space.inside.x, y: top }, ..space
+        }
+        top = top.add(lines_between(mut w, input, box, below, r, k.above).height)
+    }
+    if k.below != item.child_count {
+        let by = top.sub(w.child(item.first_child + k.below).at.y)
+        let first = w.begin()
+        for i in item.first_child + k.below..item.first_child + item.child_count { w.open.push(w.child(i)) }
+        w.shift(first, by)
+        top = w.bottom_of(w.open[w.begin() - 1])
+    }
+    let count = w.begin() - mark
+    let (first, last) = if count == 0 { (Option<nt.base.Lu>.None, Option<nt.base.Lu>.None) } else { (w.baseline_in(w.open[mark], space.inside.y), w.baseline_in(w.open[w.begin() - 1], space.inside.y)) }
+    .Some(LinesOut {
+        height: top.sub(space.inside.y), first_baseline: first, last_baseline: last, is_empty: count == 0, clamped: .None
+        floats: 0, block: BoxId.none(), block_shift: zero(), cursor: LineCursor { item: 1, byte: 0, line: count.to_u32() }
+    })
+}
+
+/// Whether the lines of an answer had as much room.
+priv fn Work.has_sides(w: Work, input: Input, box: BoxId, result: ResultId, space: PackedSpace, size: nt.base.Lu, edges: nt.style.Sides<nt.base.Lu>) -> bool {
+    let old = space.open()
+    w.item(result).size.w == size && old.trims == 0 && edges_of(input, input.boxes.get(box).style, old.sides_width()) == edges
+}
+
+priv fn Work.bottom_of(w: Work, p: Placed) -> nt.base.Lu { p.at.y.add(w.item(p.result).size.h) }
+priv fn Work.baseline_in(w: Work, p: Placed, top: nt.base.Lu) -> Option<nt.base.Lu> { add_to(w.item(p.result).first_baseline, p.at.y.sub(top)) }
+
+/// Lays out the changed part of the only text in `box`, which comes after `above` lines. `rewrite` is a row.
+priv fn lines_between(mut w: Work, input: Input, box: BoxId, space: LineSpace, rewrite: u64, above: u32) -> LinesOut needs { nt.text.Shaper } {
+    let (from, to) = (w.inlines.paragraphs.rewritten[rewrite].from, w.inlines.paragraphs.rewritten[rewrite].to)
+    let row = input.boxes.get(box)
+    let c = input.boxes.get(row.first)
+    let root = w.inlines.looks.find(input.styles, mut w.text, row.style)
+    let look = w.inlines.looks.find(input.styles, mut w.text, c.style)
+    let spare = w.inlines.paragraphs.spare.pop() ?? Prepared.empty()
+    let items = ItemsBuilder.reusing(std.mem.take(mut spare.p.items), std.mem.take(mut spare.p.origins))
+    items.start_at(from)
+    items.text(input.text(c)[from.to_u64()..to.to_u64()], w.inlines.looks, row.first, look)
+    if is_decorated(input, box) { items.mark_decorated(0) }
+    let base: BaseDirection = if input.styles.text_of(row.style).rtl { .Rtl } else { .Ltr }
+    spare.segments = w.inlines.paragraphs.rewritten[rewrite].segments.clone()
+    let s = prepare(items.finish([0, 0, 0, 0], box, root), move spare, w.inlines.looks, root, base, mut w.text, mut w.inlines.paragraphs.shaped, mut w.glyphs)
+    let breaks = std.mem.replace(mut s.breaks, nt.text.LineBreaks.new(""))
+    let breaker = w.inlines.breaker()
+    let maker = w.inlines.maker()
+    let b = breaker.view_of_mut()
+    let m = maker.view_of_mut()
+    let out = lines(mut w, input, box, space, LineCursor { item: 0, byte: 0, line: above }, .All, row.style, s, mut breaks, mut b[0], mut m[0])
+    w.inlines.keep(move breaker)
+    if w.inlines.makers.len() < MAX_KEPT { w.inlines.makers.push(move maker) }
+    s.breaks = move breaks
+    w.spare_paragraph(move s)
+    out
+}
