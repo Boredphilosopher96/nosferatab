@@ -115,6 +115,14 @@ enum { NT_V8_VALUE_NONE, NT_V8_VALUE_BOOL, NT_V8_VALUE_NUMBER, NT_V8_VALUE_TEXT 
 /* In an operation that reads sizes or positions of a node: the same short way for it. It is only done, with an answer
  * by nt_v8_ret_number or nt_v8_ret_rect, while the layout is up to date. */
 #define NT_V8_SHORT 0x10000000u
+/* For `contains` with one of these numbers in place of a node, which is an error on the web: what a trace of Playwright
+ * asks, see agent/driver/tracing.blood. In a call `pad` of `self` says which it is, and `number` has the second argument.
+ *
+ * ASK: whether nothing in the node changed since KEEP. LOSE: as if it had. NUMBER: another one for each script that traces.
+ * BEGIN: a walk begins of the script with this number. False if that can't be, and then nothing counts as kept. */
+#define NT_V8_TRACED 1853846374u
+#define NT_V8_TRACE 0x61fu
+enum { NT_V8_TRACE_ASK, NT_V8_TRACE_KEEP, NT_V8_TRACE_LOSE, NT_V8_TRACE_NUMBER, NT_V8_TRACE_BEGIN };
 /* getBoundingClientRect, and the last operation of such a kind. offsetParent is none. */
 #define NT_V8_BOUNDING_RECT 0x600u
 #define NT_V8_OFFSET_PARENT 0x606u

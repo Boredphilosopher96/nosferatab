@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Faster:** Playwright's traces with snapshots look only at what changed. A traced test on a long page takes half the time
+  and CPU, and the snapshots are the same. Known are the scripts of Playwright 1.61 to 1.67; others run as before.
 - **Fixed:** each step of a drag has a frame of its own, as in Chromium. A page that looks at the mouse in frames could miss a
   quick drag. In tldraw a right-click drag then opened the menu in 2 to 3 of 60 runs.
 

@@ -619,6 +619,7 @@ struct nt_v8_rt {
   Frame *frame = nullptr;
   // The call in short form that the host is in, see quick_called, and its answer.
   World *short_world = nullptr;
+  uint32_t traces = 0;  // numbers given for NT_V8_TRACE_NUMBER
   int64_t acts_for = -1;
   uint32_t changed = 0, made_iface = 0;
   nt_v8_node made{};
