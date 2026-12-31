@@ -63,17 +63,18 @@ paragraph e61: No account yet? | link "Join" e63 url=/join
   (`drawn at y=516: 01-01 x=308`), so an agent can hover a chart point and read its tooltip.
 - `sign_in` and secret steps appear in the tool list only when secrets were granted.
 
-M1 Max on battery, 2026-12-26, commit 6094294b, medians of 5 runs. Each cell: Nosferatab / Playwright's MCP server
-0.0.88 with Chrome for Testing 161 / the same with the headless shell. `harness/agent/cost.mjs` repeats it.
+Nosferatab 0.1.6 / Playwright's MCP server 0.0.88 with Chromium 161, in turn on one Linux x86-64 machine with 4 cores,
+31 December 2026, medians of 7 runs. `harness/agent/cost.mjs` repeats it.
 
 | Task | Tokens | Calls, ms | Peak, MB | CPU, ms |
 |---|---:|---:|---:|---:|
-| todo | 243 / 1,410 / 1,298 | 38 / 2,057 / 1,817 | 15 / 299 / 166 | 33 / 1,435 / 696 |
-| login | 300 / 1,111 / 1,019 | 351 / 1,563 / 1,324 | 15 / 308 / 174 | 45 / 1,434 / 680 |
-| misplaced | 721 / 2,314 / 2,257 | 39 / 1,548 / 1,281 | 16 / 306 / 172 | 32 / 1,364 / 666 |
-| table | 446 / 1,028 / 971 | 55 / 1,173 / 939 | 19 / 362 / 235 | 42 / 1,599 / 920 |
+| todo | 249 / 1,298 | 20 / 1,928 | 53 / 296 | 20 / 950 |
+| login | 300 / 1,019 | 331 / 1,355 | 55 / 295 | 30 / 870 |
+| misplaced | 721 / 2,257 | 19 / 1,323 | 47 / 294 | 20 / 790 |
+| table | 446 / 971 | 36 / 1,091 | 55 / 362 | 30 / 1,180 |
+| heavy dashboard | 6,207 / 23,153 | 5,342 / 8,810 | 1,088 / 1,157 | 7,250 / 8,600 |
 
-The tool list is 1,054 against 4,071 tokens. Calls are hand-written, so they don't show model mistakes; Playwright's
+The tool list is 1,625 against 4,071 tokens. Calls are hand-written, so they don't show model mistakes; Playwright's
 server waits about 500 ms after each action, so times don't compare engines.
 
 ### What did the change break?
