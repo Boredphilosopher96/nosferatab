@@ -161,7 +161,7 @@ test('a picture from the clipboard comes with a paste', async ({ page, context }
     }))
   })
   await page.locator('body[data-ready]').waitFor()
-  await page.keyboard.press('Meta+v')
+  await page.keyboard.press('ControlOrMeta+v')
   expect(await pasted).toEqual([['text/plain', 'Files'], 'image.png', 'image/png'])
 })
 

@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **Fixed on Linux:** text fields and `contenteditable` took a Mac's editing keys. Page Up and Page Down now move the caret,
+  Ctrl+Up and Ctrl+Down go by paragraphs, Ctrl+Shift+Backspace deletes the line, Shift+Delete cuts, Shift+Insert pastes,
+  Ctrl+Shift+V pastes without formatting, and shortcuts with Meta or Alt do nothing, as in Chromium. 34 of Lexical's 638 tests
+  failed because of it.
+- **Fixed:** selecting with Shift and an arrow up to the start of a paragraph ends before its first text node, as in Chromium.
+  An arrow up or down after a script moved the caret goes on from there. Ctrl+Z brings back one deleted word at a time.
+
 ## 0.1.6
 
 - **Fixed:** an element whose animation was over could stay in memory after it left the page. Base UI's test "releases a completed
