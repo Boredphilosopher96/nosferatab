@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Faster:** editors with long documents. With 500 paragraphs, typing, moving, copying and pasting in Lexical and ProseMirror
+  take about a third of 0.1.8's time, in Quill, Slate and TinyMCE 53 to 63%; in a `textarea` with 3,000 lines 15%.
+- **Fixed:** a page may read the clipboard while a key pastes, as in Chromium. Monaco does.
 - **Fixed:** each step of a drag has a frame of its own, as in Chromium. A page that looks at the mouse in frames could miss a
   quick drag. In tldraw a right-click drag then opened the menu in 2 to 3 of 60 runs.
 
