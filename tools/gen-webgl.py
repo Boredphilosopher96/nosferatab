@@ -57,6 +57,10 @@ KINDS = {"WebGLBuffer": 1, "WebGLFramebuffer": 2, "WebGLRenderbuffer": 3, "WebGL
 # Where OpenGL ES says it otherwise.
 NAMES = {"clearDepth": "ClearDepthf", "depthRange": "DepthRangef", "polygonModeWEBGL": "PolygonModeANGLE"}
 DRAWS = {"drawArrays", "drawElements", "drawArraysInstanced", "drawElementsInstanced", "drawRangeElements", "clearBufferfi", "blitFramebuffer", "drawArraysInstancedANGLE", "drawElementsInstancedANGLE"}
+# Those that nt_sk_gl_unseen.h looks at.
+WATCHED = """clear colorMask colorMaskiOES depthMask stencilMask stencilMaskSeparate scissor copyTexImage2D copyTexSubImage2D copyTexSubImage3D
+drawArrays drawElements blitFramebuffer drawArraysInstanced drawElementsInstanced drawRangeElements clearBufferfi beginQuery endQuery
+drawArraysInstancedANGLE drawElementsInstancedANGLE""".split()
 READS = {"copyTexImage2D", "copyTexSubImage2D", "copyTexSubImage3D"}
 # What the C++ calls apart from these.
 FUNCTIONS = """GenTextures DeleteTextures GenBuffers DeleteBuffers GenFramebuffers DeleteFramebuffers GenRenderbuffers DeleteRenderbuffers CreateProgram DeleteProgram
@@ -171,7 +175,7 @@ def add(m, where):
     gl = NAMES.get(name, name[0].upper() + name[1:])
     if gl not in functions:
         functions.append(gl)
-    before = "c.before_draw(); " if name in DRAWS else ""
+    before = "c.before_draw(); " if name == "blitFramebuffer" else "if (Drawn d(c); true) " if name in DRAWS else ""
     call = f"gl.{gl}({', '.join(read)});"
     if name == "clear":
         call = "c.clear(a[0]);"
@@ -222,6 +226,7 @@ pathlib.Path("engine/script/webgl_calls.blood").write_text("\n".join(out) + "\n"
 
 h = ["// Made by tools/gen-webgl.py from Khronos's interface files. Do not edit.", "#pragma once", "", "enum Op : uint32_t {"]
 h += [f"  kOp{n[0].upper() + n[1:]} = {ops[n]}," for n in OPERATIONS]
+h += [f"  kCall{NAMES.get(n, n[0].upper() + n[1:])} = {ops[n]}," for n in WATCHED]
 h += [f"  kOps = {len(ops) + 1}", "};", ""]
 h.append("#define NT_GL_FUNCTIONS(X) \\")
 h += [f"  X({f}, PFNGL{f.upper()}PROC) \\" for f in functions]

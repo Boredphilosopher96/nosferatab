@@ -56,8 +56,11 @@ constexpr auto kPatience = std::chrono::seconds(30);  // for one call. The first
 constexpr auto kLongest = std::chrono::seconds(60);   // for one list of calls. A page can compile a hundred large shaders in one
 constexpr auto kLate = std::chrono::seconds(50);      // for one list too. This stops between two calls, and costs only the context
 constexpr uint32_t kMostWork = 4096;                  // see Context::pause
+constexpr auto kNextFrame = std::chrono::milliseconds(25);  // see Machine::nobody_sees
+constexpr size_t kMostHeldBack = size_t(32) << 20;    // bytes of calls. With more the thread doesn't wait for the next frame
 std::atomic<uint64_t> steps{0};                       // calls that the thread has finished
 
+namespace unseen { class Watch; }
 struct Context;
 void gl_bind(GLuint framebuffer);
 PFNGLDRAWBUFFERSPROC gl_draw_buffers(bool two);
@@ -95,6 +98,10 @@ struct Context {
   GLuint placed = 0;  // the program whose uniforms are in `places`, by location with their types, and how often it was linked then
   uint32_t placed_links = 0;
   std::unordered_map<GLint, GLenum> places;
+  std::unique_ptr<unseen::Watch> watch;  // for those who hand over calls
+  // For the call that runs now: its place in its list, and what is known about drawing from there up to `known_to`.
+  uint32_t place = 0, known_to = 0;
+  bool is_unseen = false, may_hold = false;
   Answer answer;
   bool broken = false;             // seen by the thread alone
   std::atomic<bool> lost{false};   // seen by everybody
@@ -108,7 +115,8 @@ struct Context {
   bool room(uint32_t w, uint32_t h, uint32_t d, size_t pixel) { return w > kMostSide || h > kMostSide || d > kMostSide || room(uint64_t(w) * h * d * pixel); }
   uint32_t work = 0, bearable = 512;  // see `pause`
   void pause();
-  void before_draw();
+  // False when nobody can see what is drawn now. The call has to be made all the same, for the mistakes in it.
+  bool before_draw();
   GLbitfield before_blit(GLbitfield mask);
   void read_buffer(GLenum mode);
   void clear(GLbitfield mask);
@@ -133,7 +141,16 @@ struct Reading {
   ~Reading();
   Context &c;
 };
+// Around a call that draws. What nobody can see is cut off, so that OpenGL looks at the call and draws nothing.
+struct Drawn {
+  explicit Drawn(Context &c);
+  ~Drawn();
+  bool seen, cuts = false;
+  GLint box[4] = {};
+};
 #include "nt_sk_gl_calls.h"
+#include "nt_sk_gl_unseen.h"
+bool nobody_sees(Context &c, uint8_t back, bool front);
 void gl_bind(GLuint framebuffer) { gl.BindFramebuffer(GL_FRAMEBUFFER, framebuffer); }
 PFNGLDRAWBUFFERSPROC gl_draw_buffers(bool two) { return two ? gl.DrawBuffers : gl.DrawBuffersEXT; }
 GLint state_of(GLenum name) {
@@ -299,17 +316,31 @@ void Context::pause() {
   if (took > std::chrono::milliseconds(500)) bearable = std::max(bearable / 4, 1u);
   else if (took < std::chrono::milliseconds(50)) bearable = std::min(bearable * 2, kMostWork);
 }
-void Context::before_draw() {
+bool Context::before_draw() {
   // A framebuffer of the page's own can be larger than the canvas. A draw reaches no further than the viewport.
   GLint view[4] = {0, 0, drawing.w, drawing.h};
   if (bound) gl.GetIntegervRobustANGLE(GL_VIEWPORT, 4, nullptr, view);
   work += uint32_t(uint64_t(view[2]) * uint64_t(view[3]) >> 20);
-  if (bound) return;
-  if (needs_clear) blank();
+  if (bound) return true;
   dirty = true;
+  if (nobody_sees(*this, uint8_t(unseen::kColor | (depth ? unseen::kDeep : 0) | (stencil ? unseen::kCut : 0)), false)) return false;
+  if (needs_clear) blank();
+  return true;
+}
+Drawn::Drawn(Context &c) : seen(c.before_draw()) {
+  if (seen) return;
+  gl.GetIntegervRobustANGLE(GL_SCISSOR_BOX, 4, nullptr, box);
+  cuts = gl.IsEnabled(GL_SCISSOR_TEST);
+  if (!cuts) gl.Enable(GL_SCISSOR_TEST);
+  gl.Scissor(0, 0, 0, 0);
+}
+Drawn::~Drawn() {
+  if (seen) return;
+  gl.Scissor(box[0], box[1], box[2], box[3]);
+  if (!cuts) gl.Disable(GL_SCISSOR_TEST);
 }
 void Context::clear(GLbitfield mask) {
-  before_draw();
+  Drawn d(*this);
   gl.Clear(mask);
 }
 // What a copy between framebuffers takes along, once the page's own picture is ready for it.
@@ -347,6 +378,10 @@ void Context::present(bool gives) {
   if (gives) needs_clear = true;
   if (!dirty) return;
   dirty = false;
+  if (nobody_sees(*this, 0, true)) {
+    if (!keeps) needs_clear = true;
+    return;
+  }
   Drawing &d = drawing;
   if (smooth) {
     resolve();
@@ -807,7 +842,7 @@ bool Context::by_hand(uint32_t op, const uint32_t *a, size_t n) {
       const GLsizei draws = GLsizei(each);
       std::vector<const void *> offsets;
       if (a[0] & 1) for (size_t i = 0; i < each; i++) offsets.push_back(at(uint32_t(two[i])));
-      before_draw();
+      Drawn d(*this);
       switch (a[0]) {
         case 0: gl.MultiDrawArraysANGLE(a[1], one, two, draws); break;
         case 1: gl.MultiDrawElementsANGLE(a[1], one, a[2], offsets.data(), draws); break;
@@ -1059,8 +1094,7 @@ bool Context::by_hand2(uint32_t op, const uint32_t *a, size_t n) {
     }
     case kOpClearBuffer:  // 0 for floats, 1 for integers, 2 without a sign, buffer, index, four values
       if (n != 7 || a[0] > 2) return false;
-      before_draw();
-      if (a[0] == 0) gl.ClearBufferfv(a[1], integer(a[2]), reinterpret_cast<const GLfloat *>(a + 3));
+      if (Drawn d(*this); a[0] == 0) gl.ClearBufferfv(a[1], integer(a[2]), reinterpret_cast<const GLfloat *>(a + 3));
       else if (a[0] == 1) gl.ClearBufferiv(a[1], integer(a[2]), reinterpret_cast<const GLint *>(a + 3));
       else gl.ClearBufferuiv(a[1], integer(a[2]), a + 3);
       return true;
@@ -1161,6 +1195,7 @@ void Context::run(const uint32_t *w, size_t n) {
   for (size_t i = 0; i < n && !broken;) {
     if (n - i < 2 || w[i + 1] > n - i - 2) { broken = true; return; }
     const uint32_t op = w[i], words = w[i + 1];
+    place = uint32_t(i);
     if (!plain_call(*this, op, w + i + 2, words) && !by_hand(op, w + i + 2, words)) broken = true;
     if (library_held() > kMostHeld) room(0);
     work++;
@@ -1176,7 +1211,15 @@ void Context::run(const uint32_t *w, size_t n) {
 struct Machine {
   std::mutex lock;
   std::condition_variable work, done;
-  std::deque<std::pair<std::function<void()>, size_t>> jobs;
+  struct Job {
+    std::function<void()> run;
+    size_t bytes = 0;
+    Context *of = nullptr;  // and what is in it for the picture of this one
+    unseen::Events events;
+  };
+  std::deque<Job> jobs;
+  const Job *running = nullptr;
+  uint32_t askers = 0;  // who wait for the thread
   size_t waiting = 0;  // bytes
   uint64_t given = 0, finished = 0;
   std::chrono::steady_clock::time_point since;  // when the job began that runs now
@@ -1196,7 +1239,8 @@ struct Machine {
   void start();
   // False when WebGL is off, or went off because a job took too long. A page can write a shader that never
   // ends, and nothing can stop that thread, so then there is no WebGL until the program ends.
-  bool post(std::function<void()> job, size_t bytes, bool wait);
+  bool post(std::function<void()> job, size_t bytes, bool wait, Context *of = nullptr, unseen::Events events = {});
+  bool nobody_sees(Context &c, uint8_t back, bool front);
   void stop(const char *why);
   bool enter(Context &c) {
     if (current == &c) return true;
@@ -1253,18 +1297,54 @@ void Machine::loop() {
   std::unique_lock l(lock);
   for (;;) {
     work.wait(l, [&] { return !jobs.empty(); });
-    auto [job, bytes] = std::move(jobs.front());
+    Job job = std::move(jobs.front());
     jobs.pop_front();
+    running = &job;
+    if (job.of) job.of->known_to = 0;
     since = std::chrono::steady_clock::now();
     l.unlock();
-    job();
-    job = nullptr;
+    job.run();
+    job.run = nullptr;
     l.lock();
-    waiting -= bytes;
+    running = nullptr;
+    waiting -= job.bytes;
     finished++;
     since = std::chrono::steady_clock::now();
     done.notify_all();
   }
+}
+// Whether drawing is gone before anyone can look: of the planes `back` in the picture that the call at `c.place` draws on, or
+// of the picture that is shown from now on. A script in the middle of an animation sends its next frame soon, and
+// waiting for that is cheaper than drawing. Nobody waits longer for it, because whoever asks ends the wait.
+bool Machine::nobody_sees(Context &c, uint8_t back, bool front) {
+  if (!front && c.place < c.known_to) return c.is_unseen;
+  std::unique_lock l(lock);
+  if (!running || running->of != &c) return false;
+  unseen::Fate fate(back, front);
+  unseen::Fate::Is is = unseen::Fate::kOpen;
+  c.known_to = ~0u;
+  if (!front) {
+    for (const auto &e : running->events) {
+      if (e.at <= c.place) continue;
+      if (c.known_to == ~0u) c.known_to = e.at;
+      if ((is = fate.after(e)) != unseen::Fate::kOpen) break;
+    }
+  }
+  const auto until = std::chrono::steady_clock::now() + kNextFrame;
+  bool others = false, late = false;
+  for (size_t k = 0; is == unseen::Fate::kOpen;) {
+    if (k == jobs.size()) {
+      if (late || !c.may_hold || askers || others || waiting > kMostHeldBack || state != kOn) break;
+      late = work.wait_until(l, until) == std::cv_status::timeout;
+      if (late) c.may_hold = false;
+      continue;
+    }
+    const Job &j = jobs[k++];
+    if (j.of != &c) { others = true; continue; }
+    for (const auto &e : j.events) if ((is = fate.after(e)) != unseen::Fate::kOpen) break;
+  }
+  if (is == unseen::Fate::kGone) c.may_hold = true;
+  return c.is_unseen = is == unseen::Fate::kGone;
 }
 void Machine::start() {
   state = kOn;
@@ -1285,11 +1365,18 @@ void Machine::stop(const char *why) {
   for (auto &c : contexts) c.second->lost = true;
   done.notify_all();
 }
-bool Machine::post(std::function<void()> job, size_t bytes, bool wait) {
+bool Machine::post(std::function<void()> job, size_t bytes, bool wait, Context *of, unseen::Events events) {
   std::unique_lock l(lock);
   if (!allowed) return false;
   if (state == kNew) start();
   auto until = [&](auto ready) {
+    if (state != kOn || ready()) return state == kOn;
+    struct Asks {
+      Machine &m;
+      ~Asks() { m.askers--; }
+    } asks{*this};
+    askers++;
+    work.notify_one();
     uint64_t seen = steps;
     auto moved = std::chrono::steady_clock::now();
     while (state == kOn && !ready()) {
@@ -1308,10 +1395,12 @@ bool Machine::post(std::function<void()> job, size_t bytes, bool wait) {
   if (finished == given) since = std::chrono::steady_clock::now();
   waiting += bytes;
   const uint64_t mine = ++given;
-  jobs.emplace_back(std::move(job), bytes);
+  jobs.push_back({std::move(job), bytes, of, std::move(events)});
   work.notify_one();
   return !wait || until([&] { return finished >= mine; });
 }
+
+bool nobody_sees(Context &c, uint8_t back, bool front) { return machine().nobody_sees(c, back, front); }
 
 }  // namespace
 
@@ -1331,6 +1420,7 @@ uint32_t nt_sk_gl_open(uint32_t w, uint32_t h, uint32_t attributes) {
   c->smooth = attributes & 8;
   c->keeps = attributes & 16;
   c->two = attributes & 0x400;
+  c->watch = std::make_unique<unseen::Watch>(int(w), int(h), c->keeps);
   {
     std::lock_guard l(m.lock);
     if (m.contexts.size() >= kMostContexts || m.state == Machine::kOff) return 0;
@@ -1374,7 +1464,7 @@ void nt_sk_gl_close(uint32_t id) {
   m.post([&m, c] {
     if (m.enter(*c)) c->unmake();
     m.drop(*c);
-  }, 0, false);
+  }, 0, false, c.get(), {{0, unseen::Event::kEnds, 0}});
 }
 int32_t nt_sk_gl_run(uint32_t id, const uint8_t *words, size_t len) {
   Machine &m = machine();
@@ -1382,11 +1472,13 @@ int32_t nt_sk_gl_run(uint32_t id, const uint8_t *words, size_t len) {
   if (!c || c->lost || len % 4) return 0;
   auto copy = std::make_shared<std::vector<uint32_t>>(len / 4);
   if (len) memcpy(copy->data(), words, len);
+  unseen::Events events;
+  c->watch->read(copy->data(), copy->size(), events);
   return m.post([&m, c, copy] {
     if (c->broken || !m.enter(*c)) { c->lost = true; return; }
     c->run(copy->data(), copy->size());
     if (c->broken) c->lost = true;
-  }, len, false) && !c->lost;
+  }, len, false, c.get(), std::move(events)) && !c->lost;
 }
 int32_t nt_sk_gl_resize(uint32_t id, uint32_t w, uint32_t h) {
   const uint32_t words[] = {kOpResize, 2, w, h};
@@ -1408,7 +1500,11 @@ void nt_sk_gl_take(uint32_t id, uint8_t *out, size_t len) {
 }
 void nt_sk_gl_present(uint32_t id, int32_t gives) {
   Machine &m = machine();
-  if (auto c = m.find(id); c && !c->lost) m.post([&m, c, gives] { if (!c->broken && m.enter(*c)) c->present(gives != 0); }, 0, false);
+  auto c = m.find(id);
+  if (!c || c->lost) return;
+  unseen::Events events;
+  c->watch->present(gives != 0, events);
+  m.post([&m, c, gives] { if (!c->broken && m.enter(*c)) c->present(gives != 0); }, 0, false, c.get(), std::move(events));
 }
 uint32_t nt_sk_gl_show(uint32_t id, uint32_t canvas, int32_t back, int32_t premultiplied) {
   Machine &m = machine();
@@ -1440,7 +1536,7 @@ uint32_t nt_sk_gl_show(uint32_t id, uint32_t canvas, int32_t back, int32_t premu
     }
     if (into) gl.BindBuffer(GL_PIXEL_PACK_BUFFER, GLuint(into));
     gl.PixelStorei(GL_PACK_ALIGNMENT, alignment);
-  }, 0, true);
+  }, 0, true, c.get(), {{0, back ? unseen::Event::kSees : unseen::Event::kShows, 0}});
   if (!done || !s->w) return 0;
   return nt_sk_canvas_put(canvas, s->pixels.data(), uint32_t(s->w), uint32_t(s->h), premultiplied != 0, !back, !c->alpha);
 }

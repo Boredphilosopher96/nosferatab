@@ -300,6 +300,9 @@ class yields the elements whose style may differ, their new styles a `Damage`, a
   in a buffer read by WebGL's thread (`nt_sk_gl.cc`), so that side could move to its own process later; today a flaw in
   ANGLE or SwiftShader is a flaw of the page process, and `--no-webgl` closes it. Limits: 16 contexts per page, 2 GB in
   all, 256 MB of queued calls, 4 MB per shader; a call over 30 s or a list over 60 s ends WebGL for the process.
+  Drawing that a later frame clears before anyone looked is checked but not done (`nt_sk_gl_unseen.h`): calls that read
+  or keep pixels count as looking. When frames come faster than they are drawn, WebGL's thread waits up to 25 ms for the
+  next one, unless somebody waits for this one.
 
 ### Parsing details
 

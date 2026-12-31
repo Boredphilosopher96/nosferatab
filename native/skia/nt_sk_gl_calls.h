@@ -63,6 +63,27 @@ enum Op : uint32_t {
   kOpGetBlock = 59,
   kOpGetNamed = 60,
   kOpGetIndices = 61,
+  kCallClear = 72,
+  kCallColorMask = 76,
+  kCallColorMaskiOES = 165,
+  kCallDepthMask = 82,
+  kCallStencilMask = 101,
+  kCallStencilMaskSeparate = 102,
+  kCallScissor = 98,
+  kCallCopyTexImage2D = 78,
+  kCallCopyTexSubImage2D = 79,
+  kCallCopyTexSubImage3D = 127,
+  kCallDrawArrays = 86,
+  kCallDrawElements = 87,
+  kCallBlitFramebuffer = 124,
+  kCallDrawArraysInstanced = 136,
+  kCallDrawElementsInstanced = 137,
+  kCallDrawRangeElements = 138,
+  kCallClearBufferfi = 139,
+  kCallBeginQuery = 140,
+  kCallEndQuery = 141,
+  kCallDrawArraysInstancedANGLE = 153,
+  kCallDrawElementsInstancedANGLE = 154,
   kOps = 167
 };
 
@@ -348,8 +369,8 @@ bool plain_call(Context &c, uint32_t op, const uint32_t *a, size_t words) {
     case 83: gl.DepthRangef(real(a[0]), real(a[1])); return true;  // depthRange
     case 84: gl.DetachShader(c.name(5, a[0]), c.name(6, a[1])); return true;  // detachShader
     case 85: gl.DisableVertexAttribArray(a[0]); return true;  // disableVertexAttribArray
-    case 86: c.before_draw(); gl.DrawArrays(a[0], integer(a[1]), integer(a[2])); return true;  // drawArrays
-    case 87: c.before_draw(); gl.DrawElements(a[0], integer(a[1]), a[2], at(a[3])); return true;  // drawElements
+    case 86: if (Drawn d(c); true) gl.DrawArrays(a[0], integer(a[1]), integer(a[2])); return true;  // drawArrays
+    case 87: if (Drawn d(c); true) gl.DrawElements(a[0], integer(a[1]), a[2], at(a[3])); return true;  // drawElements
     case 88: gl.EnableVertexAttribArray(a[0]); return true;  // enableVertexAttribArray
     case 89: gl.FramebufferRenderbuffer(a[0], a[1], a[2], c.name(3, a[3])); return true;  // framebufferRenderbuffer
     case 90: gl.FramebufferTexture2D(a[0], a[1], a[2], c.name(4, a[3]), integer(a[4])); return true;  // framebufferTexture2D
@@ -398,10 +419,10 @@ bool plain_call(Context &c, uint32_t op, const uint32_t *a, size_t words) {
     case 133: gl.VertexAttribI4ui(a[0], a[1], a[2], a[3], a[4]); return true;  // vertexAttribI4ui
     case 134: gl.VertexAttribIPointer(a[0], integer(a[1]), a[2], integer(a[3]), at(a[4])); return true;  // vertexAttribIPointer
     case 135: gl.VertexAttribDivisor(a[0], a[1]); return true;  // vertexAttribDivisor
-    case 136: c.before_draw(); gl.DrawArraysInstanced(a[0], integer(a[1]), integer(a[2]), integer(a[3])); return true;  // drawArraysInstanced
-    case 137: c.before_draw(); gl.DrawElementsInstanced(a[0], integer(a[1]), a[2], at(a[3]), integer(a[4])); return true;  // drawElementsInstanced
-    case 138: c.before_draw(); gl.DrawRangeElements(a[0], a[1], a[2], integer(a[3]), a[4], at(a[5])); return true;  // drawRangeElements
-    case 139: c.before_draw(); gl.ClearBufferfi(a[0], integer(a[1]), real(a[2]), integer(a[3])); return true;  // clearBufferfi
+    case 136: if (Drawn d(c); true) gl.DrawArraysInstanced(a[0], integer(a[1]), integer(a[2]), integer(a[3])); return true;  // drawArraysInstanced
+    case 137: if (Drawn d(c); true) gl.DrawElementsInstanced(a[0], integer(a[1]), a[2], at(a[3]), integer(a[4])); return true;  // drawElementsInstanced
+    case 138: if (Drawn d(c); true) gl.DrawRangeElements(a[0], a[1], a[2], integer(a[3]), a[4], at(a[5])); return true;  // drawRangeElements
+    case 139: if (Drawn d(c); true) gl.ClearBufferfi(a[0], integer(a[1]), real(a[2]), integer(a[3])); return true;  // clearBufferfi
     case 140: gl.BeginQuery(a[0], c.name(8, a[1])); return true;  // beginQuery
     case 141: gl.EndQuery(a[0]); return true;  // endQuery
     case 142: gl.BindSampler(a[0], c.name(9, a[1])); return true;  // bindSampler
@@ -415,8 +436,8 @@ bool plain_call(Context &c, uint32_t op, const uint32_t *a, size_t words) {
     case 150: gl.BindBufferBase(a[0], a[1], c.name(1, a[2])); return true;  // bindBufferBase
     case 151: gl.BindBufferRange(a[0], a[1], c.name(1, a[2]), GLintptr(a[3]), GLintptr(a[4])); return true;  // bindBufferRange
     case 152: gl.UniformBlockBinding(c.name(5, a[0]), a[1], a[2]); return true;  // uniformBlockBinding
-    case 153: c.before_draw(); gl.DrawArraysInstancedANGLE(a[0], integer(a[1]), integer(a[2]), integer(a[3])); return true;  // drawArraysInstancedANGLE
-    case 154: c.before_draw(); gl.DrawElementsInstancedANGLE(a[0], integer(a[1]), a[2], at(a[3]), integer(a[4])); return true;  // drawElementsInstancedANGLE
+    case 153: if (Drawn d(c); true) gl.DrawArraysInstancedANGLE(a[0], integer(a[1]), integer(a[2]), integer(a[3])); return true;  // drawArraysInstancedANGLE
+    case 154: if (Drawn d(c); true) gl.DrawElementsInstancedANGLE(a[0], integer(a[1]), a[2], at(a[3]), integer(a[4])); return true;  // drawElementsInstancedANGLE
     case 155: gl.VertexAttribDivisorANGLE(a[0], a[1]); return true;  // vertexAttribDivisorANGLE
     case 156: gl.ClipControlEXT(a[0], a[1]); return true;  // clipControlEXT
     case 157: gl.PolygonOffsetClampEXT(real(a[0]), real(a[1]), real(a[2])); return true;  // polygonOffsetClampEXT
