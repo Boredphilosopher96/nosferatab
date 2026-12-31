@@ -1625,7 +1625,7 @@ inline bool answer_node(const World &w, uint32_t id, const Info &info) {
   return true;
 }
 static_assert(sizeof(nt_v8_tree_node) == 32 && offsetof(nt_v8_tree_node, kind) == 28 && offsetof(nt_v8_tree_node, flags) == 30);
-constexpr uint8_t kDocumentKind = 1, kElementKind = 3;  // of nt.dom.Kind
+constexpr uint8_t kDocumentKind = 1, kElementKind = 3, kTextKind = 4;  // of nt.dom.Kind
 constexpr uint16_t kCdata = 8, kClosed = 8, kPrefixed = 16384;  // of nt.dom
 template <char What>
 bool near_answer(const v8::FunctionCallbackInfo<Value> &info) {
@@ -2109,6 +2109,30 @@ template <uint32_t Op>
 void tree_called(const v8::FunctionCallbackInfo<Value> &info) {
   if (!tree_answer(info, Op)) member_called(info);
 }
+bool next_answer(const v8::FunctionCallbackInfo<Value> &info) {
+  static constexpr uint8_t types[] = {0, 9, 10, 1, 3, 8, 7, 11, 11};  // by nt.dom.Kind
+  const Loan &t = static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0))->loan;
+  if (info.Length() < 4 || !info[0]->IsObject() || !info[1]->IsObject() || !info[2]->IsUint32()) return false;
+  Local<v8::Object> from = info[0].As<v8::Object>(), below = info[1].As<v8::Object>();
+  if (!is_wrapper(from) || !is_wrapper(below)) return false;
+  const nt_v8_tree_node *at = lent_node(t, from), *root = lent_node(t, below);
+  if (!at || !root) return false;
+  uint32_t show = info[2].As<v8::Uint32>()->Value();
+  bool past = info[3]->IsTrue();
+  for (;; past = false) {
+    if (!past && at->first) at = &t.nodes[at->first];
+    else {
+      while (at != root && !at->next && at->parent) at = &t.nodes[at->parent];
+      if (at == root || !at->next) { info.GetReturnValue().SetNull(); return true; }
+      at = &t.nodes[at->next];
+    }
+    uint32_t type = at->kind == kTextKind && at->flags & kCdata ? 4 : at->kind < std::size(types) ? types[at->kind] : 0;
+    if (type && show >> (type - 1) & 1) return answer_node(*t.owner, uint32_t(at - t.nodes), info);
+  }
+}
+void next_called(const v8::FunctionCallbackInfo<Value> &info) {
+  if (!next_answer(info)) member_called(info);
+}
 // Texts lie apart from the tree, so the host has to say them, but the short way.
 void value_got(const v8::FunctionCallbackInfo<Value> &info) {
   if (!tree_answer(info, NT_V8_NODE_VALUE)) size_got(info);
@@ -2226,6 +2250,7 @@ v8::FunctionCallback callback_of(const Method &m) {
   if (m.op == NT_V8_CONTAINS && m.kind == NT_V8_METHOD) return tree_called<NT_V8_CONTAINS>;
   if (m.op == NT_V8_GET_BY_ID && m.kind == NT_V8_METHOD) return id_called;
   if (m.op == NT_V8_GET_ROOT_NODE && m.kind == NT_V8_METHOD) return tree_called<NT_V8_GET_ROOT_NODE>;
+  if (m.op == NT_V8_NEXT_NODE && m.kind == NT_V8_METHOD) return next_called;
   if (m.op == NT_V8_NOW && m.kind == NT_V8_METHOD) return now_called;
   if (m.op == NT_V8_LISTEN && m.kind == NT_V8_METHOD) return listen_called;
   if (m.kind == NT_V8_GETTER) switch (m.op) {
@@ -4051,7 +4076,7 @@ const intptr_t *references() {
     for (char c = '!'; c <= 'z'; c++)
       if (near_callback(c)) add(near_callback(c));
     for (const FastCall &f : fast_calls()) add(f.function.GetAddress()), add(f.function.GetTypeInfo());
-    add(same_called), add(now_called), add(listen_called);
+    add(same_called), add(now_called), add(next_called), add(listen_called);
     for (const v8::CFunction *f : {&type_call, &now_call}) add(f), add(f->GetAddress()), add(f->GetTypeInfo());
     r.push_back(0);
     return r;
