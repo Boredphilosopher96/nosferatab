@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.7
 
 - Copying all computed styles onto 1,200 elements that have them already, by script, takes 0.4 s instead of 2. Chromium takes
   0.6 on the same machine.
