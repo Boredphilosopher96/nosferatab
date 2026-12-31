@@ -2,6 +2,9 @@
 
 ## 0.1.8
 
+- **Faster:** the shortcut for assertions and actions that Playwright repeats works with Playwright 1.50 to 1.66 again. Newer
+  versions than 1.63 word their questions in another way, so it had stopped without a sign. A step now goes on 2 to 30 ms
+  after the page changed instead of about 120, and the CI suite takes 15% less time with Playwright 1.66.1.
 - **Fixed:** an animation that scripts draw could be seconds ahead after a few commands. React Flow's test that interrupts a
   5 s "fit view" and drags a node failed 139 of 150 times because of it, in Chromium never.
 - **Fixed:** an event listener that a script added right after drawing on a canvas was lost at times. In tldraw's comments Escape
