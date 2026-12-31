@@ -1,0 +1,188 @@
+/// Files that a new browser context takes from an earlier one of the same browser, without asking the server.
+///
+/// Why: each test begins with an empty context, so an app's bundles come over the wire again for every test, and many
+/// servers compress them again each time too. For Superset that was three quarters of all requests and 40% of its server's time.
+///
+/// Only files that can't have changed: the server promises so for a day or more, and says `immutable` or the name of a
+/// script, style sheet or font holds a digest of what is in it, as bundlers write them. All else is asked for in each
+/// context. Pages, drivers and the log see a download that took no time, not a cached answer.
+namespace nt.net
+
+priv struct Lasting {
+    /// See `mark_of`.
+    mark: u64
+    /// Its body is empty: the bytes are here, or where [[Fetcher.put_away]] has them.
+    file: Stored
+    head_size: u64
+    size: u64
+    bytes: Vec<u8>
+    away: u64
+}
+
+/// The files of one browser, the last used one last.
+priv struct LastingFiles { rows: Vec<Lasting> = [], bytes: u64 = 0 }
+
+/// Superset's largest page has 20 MB. While a page has the same file open it is in memory once.
+priv const MAX_LASTING: u64 = 32 << 20
+priv const MAX_LASTING_FILES: u64 = 1024
+priv const ONE_DAY: f64 = 86_400_000.0
+
+priv fn LastingFiles.find(l: LastingFiles, key: view str) -> Option<u64> {
+    let mark = mark_of(key)
+    l.rows.find_index({ r => r.mark == mark && r.file.key == key })
+}
+
+/// Drops row `i`. The name that nobody needs any more goes to `gone`.
+priv fn LastingFiles.drop_row(mut l: LastingFiles, i: u64, mut gone: Vec<u64>) {
+    let .Some(old) = l.rows.try_remove(i) else { return }
+    l.bytes -= old.size
+    if old.away != 0 { gone.push(old.away) }
+}
+
+priv fn LastingFiles.put(mut l: LastingFiles, move x: Lasting, mut gone: Vec<u64>) {
+    if l.find(x.file.key) is .Some(i) { l.drop_row(i, mut gone) }
+    l.bytes += x.size
+    l.rows.push(move x)
+    while l.bytes > MAX_LASTING || l.rows.len() > MAX_LASTING_FILES { l.drop_row(0, mut gone) }
+}
+
+/// Whether what the server sent for `url` stays the same as long as the browser runs.
+priv fn is_lasting(url: Url, purpose: Purpose, headers: [Header], now: f64) -> bool {
+    if find_header(headers, "set-cookie").is_some() || directive(headers, "private").is_some() || directive(headers, "no-store").is_some() || lifetime(headers, now) < ONE_DAY { return false }
+    if (joined_header(headers, "vary") ?? "").split(",").any({ part => part.trim() == "*" }) { return false }
+    directive(headers, "immutable").is_some() || purpose is .Script | .Module | .Style | .Font && names_digest(url.path)
+}
+
+/// Whether the name of a file holds a digest: a part of 8 or more hex digits with letters among them, as webpack writes
+/// it, or 8 characters at the end that no word has, as Vite does.
+priv fn names_digest(path: view str) -> bool {
+    let name = path[(path.rfind("/") ?? 0)..]
+    let at: u64 = 0
+    while at < name.len() {
+        let end = at
+        let (digits, letters) = (0u64, 0u64)
+        while end < name.len() && !is_edge(name.byte(end)) {
+            let b = name.byte(end)
+            if b >= '0' && b <= '9' { digits += 1 } else if b >= 'a' && b <= 'f' { letters += 1 }
+            end += 1
+        }
+        if end - at >= 8 && digits > 0 && letters > 0 && digits + letters == end - at { return true }
+        at = end + 1
+    }
+    let dot = name.rfind(".") ?? return false
+    if dot < 10 || !(name.byte(dot - 9) == '-' || name.byte(dot - 9) == '.') { return false }
+    let (digits, small, large) = (0u64, 0u64, 0u64)
+    for i in dot - 8..dot {
+        let b = name.byte(i)
+        if b >= '0' && b <= '9' { digits += 1 } else if b >= 'a' && b <= 'z' { small += 1 } else if b >= 'A' && b <= 'Z' { large += 1 } else if b != '-' && b != '_' { return false }
+    }
+    digits > 0 && small > 0 && large > 0
+}
+
+priv fn is_edge(b: u8) -> bool { b == '.' || b == '-' || b == '_' || b == '/' || b == '~' }
+
+/// Whether `e` answers load `i` as far as `Vary` goes. Frameworks that keep a session in a cookie, such as Flask, send
+/// `Vary: Cookie` with every file, and the session changes with each answer. A digest in the name says that the content
+/// is the same for all of them. Another set of cookies still counts, since somebody who isn't signed in may get nothing.
+priv fn suits_named(s: Session, i: u64, e: Stored) -> bool {
+    let l = s.loads[i]
+    if suits(e, l.sent) { return true }
+    if s.habits == HabitsRef.none() || e.status != 200 || !(l.ask.purpose is .Script | .Module | .Style | .Font) || !names_digest(l.url.path) || !is_lasting(l.url, l.ask.purpose, e.headers, s.wall) { return false }
+    for h in e.vary {
+        let now = joined_header(l.sent, h.name) ?? ""
+        if now == h.value { continue }
+        if !h.name.eq_ignore_ascii_case("cookie") || cookie_names(now) != cookie_names(h.value) { return false }
+    }
+    true
+}
+
+priv fn cookie_names(cookies: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for one in cookies.split(";") {
+        let end = one.find("=") ?? one.len()
+        let name: str = one[0..end].trim()
+        out.push(name.clone())
+    }
+    out.sort()
+    out
+}
+
+/// Whether load `i` may give its answer to other contexts, or take one of theirs.
+priv fn may_share(s: Session, i: u64) -> bool {
+    let l = s.loads[i]
+    if s.habits == HabitsRef.none() || l.ask.mode == .Navigate || l.ask.purpose == .Document || l.ask.cache != .Default || !uses_cache(l) { return false }
+    if l.redirects > 0 || l.renews || l.served || l.place.is_some() || s.stand_ins.records || s.stand_ins.playing.is_some() || !s.stand_ins.headers.is_empty() { return false }
+    find_header(l.sent, "authorization").is_none() && directive(l.sent, "no-cache").is_none() && directive(l.sent, "max-age").is_none() && may_ask_ahead(s, i)
+}
+
+/// Keeps an answer for the contexts that come later, if it is one that lasts.
+priv fn share(mut s: Session, i: u64, file: Stored, bytes: [u8]) needs { Fetcher } {
+    if file.status != 200 || bytes.is_empty() || bytes.len() > MAX_ENTRY || !may_share(s, i) { return }
+    let .Some(h) = s.loads[i].head else { return }
+    if !is_lasting(s.loads[i].url, s.loads[i].ask.purpose, h.headers, s.wall) { return }
+    // Several pages can have asked for it at once.
+    if has_shared(s, i) { return }
+    let away = Fetcher.put_away(bytes)
+    let new = Lasting { mark: mark_of(file.key), file: Stored { body: Body { row: 0, size: 0 }, ..file.clone() }, head_size: s.loads[i].head_size, size: bytes.len(), bytes: if away == 0 { bytes.to_vec() } else { [] }, away }
+    let slot = Option.Some(move new)
+    let gone: Vec<u64> = []
+    if s.habits.with({ mut h => if std.mem.replace(mut slot, .None) is .Some(x) { h.lasting.put(move x, mut gone) } }).is_none() && away != 0 { gone.push(away) }
+    for name in gone { Fetcher.forget(name) }
+}
+
+/// Whether [[serve_shared]] would answer load `i`.
+priv fn has_shared(s: Session, i: u64) -> bool {
+    if !may_share(s, i) { return false }
+    let key = cache_key(s, i)
+    s.habits.with({ mut h => match h.lasting.find(key) { .Some(n) => suits_named(s, i, h.lasting.rows[n].file) && is_fresh(h.lasting.rows[n].file, s.wall), .None => false } }) ?? false
+}
+
+/// Answers load `i`, which is as good as sent, with what an earlier context has got.
+priv fn serve_shared(mut s: Session, i: u64) -> bool needs { Fetcher } {
+    if !has_shared(s, i) { return false }
+    let key = cache_key(s, i)
+    let got: Option<(Stored, u64, u64, Vec<u8>, u64)> = .None
+    let _ = s.habits.with({ mut h =>
+        if h.lasting.find(key) is .Some(n) {
+            let .Some(x) = h.lasting.rows.try_remove(n) else { return }
+            got = .Some((x.file.clone(), x.head_size, x.size, x.bytes.clone(), x.away))
+            h.lasting.rows.push(move x)
+        }
+    })
+    let .Some((file, head_size, size, bytes, away)) = move got else { return false }
+    // Only this thread uses these habits, so the name is still good.
+    if away != 0 { bytes = Fetcher.put_back(away, size) }
+    file.body = s.bodies.put_whole(move bytes)
+    s.bodies.settle()
+    s.loads[i].head_size = head_size
+    s.loads[i].timing = Timing { dns: -1.0, connect: -1.0, tls: -1.0, send: 0.0, first_byte: 0.0, finished: 0.0 }
+    s.loads[i].received = file.wire
+    serve_stored(mut s, i, file)
+    s.loads[i].cached = false
+    if s.tells(i) { s.notes.push(.Received { id: s.loads[i].id, owner: s.loads[i].ask.owner, bytes: size, at: s.now }) }
+    let k = s.place(s.loads[i].ask.owner)
+    s.contexts[k].cache.put(move file)
+    if s.loads[i].state != .Done { conclude(mut s, i) }
+    true
+}
+
+/// Forgets what came from one origin, or everything.
+fn Session.forget_shared(mut s: Session, origin: Option<str>) {
+    let _ = s.habits.with({ mut h =>
+        for x in mut h.lasting.rows {
+            let address = x.file.key[(x.file.key.rfind(" ") ?? 0) + 1..]
+            let is_meant = match origin { .Some(o) => Url.parse(address, .None) is .Some(u) && u.origin() == o, .None => true }
+            // Nobody may give names back here, so the row stays until its place is needed.
+            if is_meant {
+                x.mark = 0
+                x.file.key = ""
+            }
+        }
+    })
+}
+
+/// Empties the cache of a context, and forgets what others would take from this browser.
+pub fn Session.clear_cache(mut s: Session, context: u32) {
+    let _ = s.with_context(context, { mut c => c.cache = Cache.new() })
+    s.forget_shared(.None)
+}

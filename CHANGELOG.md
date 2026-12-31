@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Faster:** a new browser context takes files that can't have changed from an earlier one, instead of downloading them for
+  every test: those marked `immutable`, and scripts, style sheets and fonts with a digest in the name, as webpack and Vite
+  write them. Playwright sees them as ordinary requests. `--no-early-requests` turns it off.
+- **Faster:** `getBBox` and its kin measure only the element asked about, not every SVG of the page, and running SMIL
+  animations no longer resolve styles that they replace.
 - **Fixed:** each step of a drag has a frame of its own, as in Chromium. A page that looks at the mouse in frames could miss a
   quick drag. In tldraw a right-click drag then opened the menu in 2 to 3 of 60 runs.
 

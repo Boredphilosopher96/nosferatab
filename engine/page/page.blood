@@ -334,6 +334,9 @@ pub struct Page {
     priv file_depth: u32
     /// Boxes inside `svg` elements, by node, once [[Page.find_boxes]] has looked.
     priv svg_boxes: Option<std.Map<u32, nt.paint.SvgBox>>
+    /// While that is `None`, those of single elements that were asked for, and how often that was.
+    priv svg_some: std.Map<u32, nt.paint.SvgBox>
+    priv svg_asked: u32
     /// Whether `loading=lazy` counts, which it does only where scripts run.
     pub defers_images: bool
     pub lazy: Lazy
@@ -408,7 +411,7 @@ pub fn Page.new(key: std.crypto.SipKey, options: Options) -> Page {
         times: Times { parse: none, load: none, style: none, layout: none, paint: none }
         record: .None, watch: .None, vitals: Vitals.new(key), now: [], later: [], unheard: 0, has_mirrors: false, mirroring: false, mirrors_due: [], images_due: false, observed: .Nothing, observes_old_style: false, mutations: [], below: .Layout, changes: [], mime: "", modified: "", parser: .None
         open_scripts: 0, no_writing: 0, now_ms: 0.0, from_parser: false, partition: "", ahead: .None, arriving: .None, is_cut: false, is_starved: false, streams: [], last_stream: 0, written_documents: [], unread: [], scripted_styles: [], restyled: [], unfinished: [], pending: [], parsed_sheets: [], holds: [], has_body: false, imports: Imports.new(), preloads: Preloads.new(), dead: [], dead_nodes: 0, net: nt.net.SessionRef.none(), net_owner: 0, owns_net: false, store: nt.store.StoreRef.none(), tab: 0, owns_store: false, fonts: [], overlays: Overlays.new(), looked_around: Looked.new(), holds_content: Holds.new(), selected: .None, bubble: .None
-        images: move images, files: nt.paint.SvgFiles.new(key), script_files: nt.paint.SvgFiles.new(key), last_file: 0, file_depth: 0, svg_boxes: .None, defers_images: false, lazy: Lazy.new(), marked: [], looked: 0, seen_rare: 1, seen_reused: 0, seen_sweeps: 0, sweep_at: SWEEP_AT, sweep_bytes: SPARE_BYTES, written: false, owes_frame: false, only_fonts: false, puts_off_layout: false
+        images: move images, files: nt.paint.SvgFiles.new(key), script_files: nt.paint.SvgFiles.new(key), last_file: 0, file_depth: 0, svg_boxes: .None, svg_some: std.Map.new(), svg_asked: 0, defers_images: false, lazy: Lazy.new(), marked: [], looked: 0, seen_rare: 1, seen_reused: 0, seen_sweeps: 0, sweep_at: SWEEP_AT, sweep_bytes: SPARE_BYTES, written: false, owes_frame: false, only_fonts: false, puts_off_layout: false
     }
 }
 
@@ -481,7 +484,7 @@ pub fn Page.observe(mut p: Page, what: Observed) {
 /// Marks a stage and everything after it as out of date. `.Layout` is for changes that styles know
 /// nothing of, and lays everything out again.
 pub fn Page.invalidate(mut p: Page, from_stage: Stale) {
-    p.svg_boxes = .None
+    p.forget_svg_boxes()
     if from_stage == .Layout { p.boxes.forget() }
     if from_stage == .Paint { p.fragments.changes.all() }
     p.mark_stale(from_stage)
@@ -595,7 +598,7 @@ pub fn Page.bring_to(mut p: Page, may_stay: Stale) needs { nt.text.Shaper } {
                     p.invalidate(.Style)
                 }
                 p.input.hits = .None
-                p.svg_boxes = .None
+                p.forget_svg_boxes()
                 // As in Chromium, a pointer that rests on a box that begins to move by `transform` stays there.
                 if !std.mem.replace(mut p.input.is_same_place, false) { p.input.moved_under = true }
                 restore_offsets(mut p)
@@ -679,7 +682,41 @@ priv fn place_foreign(mut p: Page) needs { nt.text.Shaper } {
 pub fn Page.find_boxes(mut p: Page, node: nt.base.NodeId) needs { nt.text.Shaper } {
     p.bring_to(.Paint)
     if !node.is_none() && (!p.is_inside_svg(node) || p.first_fragment(node).is_some()) { return }
-    p.find_svg_boxes()
+    p.find_svg_box(node)
+}
+
+/// After so many single elements the next question walks all drawings, in case the page asks for every one.
+priv const MAX_SINGLE: u32 = 4
+
+fn Page.forget_svg_boxes(mut p: Page) {
+    p.svg_boxes = .None
+    if p.svg_asked != 0 {
+        p.svg_some.clear()
+        p.svg_asked = 0
+    }
+}
+
+/// [[Page.svg_box]] of one element and what is in it, or of all for none.
+pub fn Page.find_svg_box(mut p: Page, node: nt.base.NodeId) needs { nt.text.Shaper } {
+    p.bring_to(.Paint)
+    if p.svg_boxes.is_some() || p.kept_box(node).is_some() { return }
+    // What is in a text has no box of its own.
+    let at = node
+    let up = node
+    while !up.is_none() && p.doc.kind(up) != .Document {
+        if p.doc.kind(up) == .Element {
+            if p.doc.node(up).ns != .Svg { break }
+            if p.doc.node(up).name == nt.base.names.TEXT { at = up }
+        }
+        up = p.doc.node(up).parent
+    }
+    if !at.is_none() && p.doc.kind(at) == .Element && p.svg_asked < MAX_SINGLE {
+        p.svg_asked += 1
+        for b in nt.paint.svg_boxes(nt.paint.SvgPage.new(p.doc, p.names, p.states, p.options.viewport.size, p.images), mut p.styles, p.fragments, at) { let _ = p.svg_some.insert(b.node.raw, b) }
+        if p.kept_box(at).is_some() { return }
+    }
+    // One that isn't drawn is measured from the next one around it that is.
+    look_inside_svgs(mut p)
 }
 
 /// The same with [[Page.svg_box]] of every element, which `getBBox()` also asks an `svg` for.
@@ -690,7 +727,7 @@ pub fn Page.find_svg_boxes(mut p: Page) needs { nt.text.Shaper } {
 
 priv fn look_inside_svgs(mut p: Page) needs { nt.text.Shaper } {
     let all: std.Map<u32, nt.paint.SvgBox> = std.Map.new()
-    for b in nt.paint.svg_boxes(nt.paint.SvgPage.new(p.doc, p.names, p.states, p.options.viewport.size, p.images), mut p.styles, p.fragments) { let _ = all.insert(b.node.raw, b) }
+    for b in nt.paint.svg_boxes(nt.paint.SvgPage.new(p.doc, p.names, p.states, p.options.viewport.size, p.images), mut p.styles, p.fragments, nt.base.NodeId.none()) { let _ = all.insert(b.node.raw, b) }
     p.svg_boxes = .Some(move all)
 }
 
@@ -822,7 +859,7 @@ priv fn restyle(mut p: Page) needs { nt.text.Shaper } {
     // No element's style tells of a new rule for highlights.
     if p.stale == .Nothing && !p.lights.is_dark() { p.stale = .Paint }
     p.below = .Nothing
-    p.svg_boxes = .None
+    p.forget_svg_boxes()
     if std.mem.replace(mut p.styles.touched.plan, false) || p.stale == .Layout { p.input.hits = .None }
     if p.stale == .Paint {
         match p.boxes.recolor(p.doc, mut p.styles, p.images, p.options.viewport, mut p.fragments) {
