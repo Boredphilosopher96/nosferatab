@@ -11,6 +11,10 @@ pub struct SvgSpots {
     root: u32
     areas: Vec<nt.svg.Bounds>
     all: Vec<SvgSpot>
+    /// Some element is a gate.
+    has_gates: bool
+    /// Something in it depends on an element that another one names.
+    by_name: bool
 }
 
 /// An element that can be looked at on its own, with what is in it. A plain group isn't noted, only what it holds.
@@ -42,6 +46,111 @@ priv const ANYWHERE: nt.svg.Bounds = nt.svg.Bounds { x0: -std.f32.INFINITY, y0: 
 /// Written so that what isn't a number holds every point.
 @inline priv fn may_hold(b: nt.svg.Bounds, x: f32, y: f32) -> bool { !(x < b.x0 || x > b.x1 || y < b.y0 || y > b.y1) }
 
+priv fn SvgSpots.new(root: u64) -> SvgSpots { SvgSpots { root: root.to_u32(), areas: [], all: [], has_gates: false, by_name: false } }
+
+/// The element of a drawing that says where everything is that a change of `node` can move, so that all else stays. `None`
+/// if that isn't one element.
+pub fn svg_part_around(page: SvgPage, styles: nt.style.Styles, tree: nt.layout.Tree, node: nt.base.NodeId) -> Option<nt.base.NodeId> {
+    let doc = page.doc
+    let top = node
+    let up = doc.node(node).parent
+    if !up.is_none() && doc.kind(up) == .Element && doc.node(up).ns == .Svg && kind_of(doc.node(up).name) == .Switch { top = up }
+    let at = top
+    loop {
+        if at.is_none() || doc.kind(at) != .Element || doc.node(at).ns != .Svg { return .None }
+        if at.at() < tree.by_node.len() && tree.by_node[at.at()].raw != 0 { return .Some(top) }
+        // Its letters stand one after the other.
+        if kind_of(doc.node(at).name) == .Text { top = at }
+        let id = styles.of(at)
+        if at != top && (id == nt.style.HIDDEN || is_about_shape(styles, id)) { return .None }
+        at = doc.node(at).parent
+    }
+}
+
+/// Brings the lists up to date after changes in some elements, which [[svg_part_around]] gave. One that can't be is
+/// dropped, and the next question starts a new one.
+pub fn renew_spots(page: SvgPage, mut styles: nt.style.Styles, tree: nt.layout.Tree, mut known: Vec<SvgSpots>, changed: [nt.base.NodeId]) needs { nt.text.Shaper } {
+    let k = known.len()
+    while k > 0 {
+        k -= 1
+        let root = tree.fragments[known[k].root.to_u64()].node
+        for n in changed {
+            if page.doc.is_within(n, root) && !renew(page, mut styles, tree, mut known[k], root, n) {
+                let _ = try known.remove(k)
+                break
+            }
+        }
+    }
+}
+
+priv fn renew(page: SvgPage, mut styles: nt.style.Styles, tree: nt.layout.Tree, mut spots: SvgSpots, root: nt.base.NodeId, changed: nt.base.NodeId) -> bool needs { nt.text.Shaper } {
+    if spots.has_gates || spots.by_name || changed == root { return false }
+    let doc = page.doc
+    let top = changed
+    let own = SvgSpots.new(spots.root.to_u64())
+    let is_whole = false
+    while !is_whole {
+        is_whole = true
+        own = SvgSpots.new(spots.root.to_u64())
+        // Nothing is drawn in `defs`.
+        let .Some((way, i)) = way_to(doc, tree, top) else { break }
+        if i.to_u32() != spots.root { return false }
+        let w = SvgWork.new()
+        w.seeks = .Some((0.0, 0.0))
+        w.way = way.clone()
+        w.noting = .Some(move own)
+        let quiet = nt.base.Ledger.new()
+        let f = tree.fragments[i]
+        draw_root(page, mut styles, mut w, mut quiet, f.node, f.style, f.rect, f.edges)
+        if w.left == 0 || w.has_ids { return false }
+        own = std.mem.replace(mut w.noting, .None) ?? SvgSpots.new(i)
+        if own.has_gates { return false }
+        // It is part of one around it that counts as a whole.
+        for s in own.all {
+            if s.node != top && doc.is_within(top, s.node) {
+                top = s.node
+                is_whole = false
+                break
+            }
+        }
+    }
+    let from = spots.all.len()
+    let count: u64 = 0
+    for k in 0..spots.all.len() {
+        let at = spots.all[k].node
+        while !at.is_none() && at != top && at != root { at = doc.node(at).parent }
+        // It isn't in the drawing any more.
+        if at.is_none() { return false }
+        if at != top { continue }
+        if count == 0 { from = k }
+        // What was somewhere else before isn't in order.
+        if k != from + count { return false }
+        count += 1
+    }
+    // Where something new belongs takes a look at everything.
+    if count == 0 { return own.all.is_empty() }
+    if count == own.all.len() {
+        for k in 0..count {
+            spots.areas[from + k] = own.areas[k]
+            spots.all[from + k] = own.all[k]
+        }
+        return true
+    }
+    let areas = spots.areas[..from].to_vec()
+    let all = spots.all[..from].to_vec()
+    for k in 0..own.all.len() {
+        areas.push(own.areas[k])
+        all.push(own.all[k])
+    }
+    for k in from + count..spots.all.len() {
+        areas.push(spots.areas[k])
+        all.push(spots.all[k])
+    }
+    spots.areas = move areas
+    spots.all = move all
+    true
+}
+
 /// The elements at a point of the `svg` that fragment `i` shows, front to back, without the `svg` itself.
 /// The point counts from the corner of the border box. Unless `all` is set, it stops at the first that isn't a
 /// `foreignObject`, which can turn out to have nothing there. `known` keeps what it noted.
@@ -55,10 +164,13 @@ pub fn svg_elements_at(
     for k in 0..known.len() {
         if known[k].root.to_u64() == i { return spots_at(page, mut styles, mut w, mut quiet, known[k], px, py, all) }
     }
-    w.noting = .Some(SvgSpots { root: i.to_u32(), areas: [], all: [] })
+    w.noting = .Some(SvgSpots.new(i))
     let f = tree.fragments[i]
     draw_root(page, mut styles, mut w, mut quiet, f.node, f.style, f.rect, f.edges)
-    if std.mem.replace(mut w.noting, .None) is .Some(own) && w.left != 0 { known.push(move own) }
+    if std.mem.replace(mut w.noting, .None) is .Some(own) && w.left != 0 {
+        own.by_name = w.has_ids
+        known.push(move own)
+    }
     w.hits.reverse()
     w.hits
 }
@@ -152,6 +264,7 @@ fn SvgWork.close_spot(mut w: SvgWork, spot: SpotKind, node: nt.base.NodeId, oute
 fn SvgWork.note_gate(mut w: SvgWork, node: nt.base.NodeId, space: SvgSpace, fill: Option<nt.svg.Bounds>) {
     if w.joined != 0 { return }
     if std.mem.replace(mut w.noting, .None) is .Some(own) {
+        own.has_gates = true
         own.areas.push(ANYWHERE)
         own.all.push(SvgSpot { node, space, end: 0, fill })
         w.noting = .Some(move own)
