@@ -1,0 +1,171 @@
+Object.assign, {...o} and {a, ...rest} = o of an object in dictionary mode made a set of its keys and looked up
+each one three times. This walks the dictionary once, as long as no script can run in between, and gives an
+empty target of Object.assign a dictionary of the right size at once.
+
+diff --git a/src/objects/js-objects.cc b/src/objects/js-objects.cc
+--- a/src/objects/js-objects.cc
++++ b/src/objects/js-objects.cc
+@@ -358,6 +358,9 @@ bool HasExcludedProperty(base::Vector<DirectHandle<Object>> excluded_properties,
+                          DirectHandle<Object> search_element) {
+   // TODO(gsathya): Change this to be a hashtable.
+   for (DirectHandle<Object> object : excluded_properties) {
++    if (*search_element == *object) return true;
++    // Different internalized strings and symbols are different keys.
++    if (IsUniqueName(*search_element) && IsUniqueName(*object)) continue;
+     if (Object::SameValue(*search_element, *object)) {
+       return true;
+     }
+@@ -497,6 +500,127 @@ V8_WARN_UNUSED_RESULT Maybe<bool> FastAssign(
+   }
+   UNREACHABLE();
+ }
++
++// Whether adding or overwriting named properties of an object with this map
++// runs no code but that of setters, proxies and interceptors that a
++// LookupIterator finds first.
++bool IsPlainObjectMap(Tagged<Map> map) {
++  return IsJSObjectMap(map) && !IsSpecialReceiverMap(map) &&
++         !IsCustomElementsReceiverMap(map);
++}
++
++// Copies from an object with a dictionary of data properties. As long as no
++// script runs, nothing can change that dictionary, so one pass over its entries
++// replaces a list of the keys and three lookups for each of them.
++//
++// Returns false if the caller has to go on. Then |remaining_keys| is either
++// null, and nothing was copied, or holds the keys that are left.
++V8_WARN_UNUSED_RESULT Maybe<bool> FastAssignFromDictionary(
++    Isolate* isolate, DirectHandle<JSReceiver> target,
++    DirectHandle<JSReceiver> source,
++    base::Vector<DirectHandle<Object>> excluded_properties, bool use_set,
++    DirectHandle<FixedArray>* remaining_keys) {
++  if constexpr (V8_ENABLE_SWISS_NAME_DICTIONARY_BOOL) return Just(false);
++  if (!IsPlainObjectMap(source->map()) || source->HasFastProperties() ||
++      !IsPlainObjectMap(target->map()) || target.is_identical_to(source)) {
++    return Just(false);
++  }
++  ReadOnlyRoots roots(isolate);
++  Tagged<FixedArrayBase> elements = Cast<JSObject>(*source)->elements();
++  if (elements != roots.empty_fixed_array() &&
++      elements != roots.empty_slow_element_dictionary()) {
++    return Just(false);
++  }
++
++  DirectHandle<NameDictionary> dictionary(source->property_dictionary(),
++                                          isolate);
++  DirectHandle<FixedArray> entries =
++      NameDictionary::IterationIndices(isolate, dictionary);
++  const uint32_t length = entries->ulength().value();
++
++  // An empty target that is to exceed the limit for keyed stores ends up with
++  // a dictionary as well. Make one of the right size at once, not after a map
++  // for each of the first properties. See Map::TooManyFastProperties.
++  if (use_set && target->HasFastProperties()) {
++    Tagged<Map> map = target->map();
++    const int in_object = map->GetInObjectProperties();
++    const int limit =
++        std::max(v8_flags.fast_properties_soft_limit.value(), in_object);
++    if (map->NumberOfOwnDescriptors() == 0 && !map->is_prototype_map() &&
++        static_cast<int64_t>(length) >
++            int64_t{in_object} + limit + JSObject::kFieldsAdded) {
++      JSObject::NormalizeProperties(isolate, Cast<JSObject>(target),
++                                    CLEAR_INOBJECT_PROPERTIES, length,
++                                    "Copying data properties");
++    }
++  }
++
++  // Strings come first, then symbols.
++  bool has_symbol = false;
++  for (const bool symbols : {false, true}) {
++    if (symbols && !has_symbol) break;
++    for (uint32_t i = 0; i < length; ++i) {
++      HandleScope inner_scope(isolate);
++      const InternalIndex entry(Smi::ToInt(entries->get(i)));
++      DirectHandle<Name> next_key(dictionary->NameAt(entry), isolate);
++      if (IsSymbol(*next_key) != symbols) {
++        has_symbol = true;
++        continue;
++      }
++      if (symbols && Cast<Symbol>(*next_key)->is_any_private()) continue;
++      const PropertyDetails details = dictionary->DetailsAt(entry);
++      if (!details.IsEnumerable()) continue;
++      if (!excluded_properties.empty() &&
++          HasExcludedProperty(excluded_properties, next_key)) {
++        continue;
++      }
++
++      bool may_run_script = details.kind() == PropertyKind::kAccessor;
++      if (!may_run_script) {
++        PropertyKey key(isolate, next_key);
++        DirectHandle<Object> value(dictionary->ValueAt(entry), isolate);
++        if (use_set) {
++          LookupIterator it(isolate, target, key);
++          may_run_script =
++              it.IsElement() || (it.state() != LookupIterator::NOT_FOUND &&
++                                 it.state() != LookupIterator::DATA);
++          if (!may_run_script) {
++            MAYBE_RETURN(
++                Object::SetProperty(&it, value, StoreOrigin::kMaybeKeyed,
++                                    Just(ShouldThrow::kThrowOnError)),
++                Nothing<bool>());
++          }
++        } else {
++          CHECK(JSReceiver::CreateDataProperty(isolate, target, key, value,
++                                               Just(kThrowOnError))
++                    .FromJust());
++        }
++      }
++
++      if (may_run_script) {
++        // List what is left, in the same order. The caller looks at each key
++        // again.
++        DirectHandle<FixedArray> keys =
++            isolate->factory()->NewFixedArray(2 * length - i);
++        uint32_t count = 0;
++        for (const bool rest_symbols : {false, true}) {
++          if (symbols && !rest_symbols) continue;
++          for (uint32_t j = rest_symbols == symbols ? i : 0; j < length; ++j) {
++            Tagged<Name> name = dictionary->NameAt(
++                InternalIndex(Smi::ToInt(entries->get(j))));
++            if (IsSymbol(name) != rest_symbols) continue;
++            if (rest_symbols && Cast<Symbol>(name)->is_any_private()) continue;
++            keys->set(count++, name);
++          }
++        }
++        *remaining_keys = inner_scope.CloseAndEscape(
++            FixedArray::RightTrimOrEmpty(isolate, keys, count));
++        return Just(false);
++      }
++    }
++  }
++  return Just(true);
++}
+ }  // namespace
+ 
+ // static
+@@ -512,12 +636,20 @@ Maybe<bool> JSReceiver::SetOrCopyDataProperties(
+   DirectHandle<JSReceiver> from =
+       Object::ToObject(isolate, source).ToHandleChecked();
+ 
+-  // 3b. Let keys be ? from.[[OwnPropertyKeys]]().
+   DirectHandle<FixedArray> keys;
+-  ASSIGN_RETURN_ON_EXCEPTION(
+-      isolate, keys,
+-      KeyAccumulator::GetKeys(isolate, from, KeyCollectionMode::kOwnOnly,
+-                              ALL_PROPERTIES, GetKeysConversion::kKeepNumbers));
++  fast_assign = FastAssignFromDictionary(
++      isolate, target, from, excluded_properties, use_set, &keys);
++  if (fast_assign.IsNothing()) return Nothing<bool>();
++  if (fast_assign.FromJust()) return Just(true);
++
++  // 3b. Let keys be ? from.[[OwnPropertyKeys]]().
++  if (keys.is_null()) {
++    ASSIGN_RETURN_ON_EXCEPTION(
++        isolate, keys,
++        KeyAccumulator::GetKeys(isolate, from, KeyCollectionMode::kOwnOnly,
++                                ALL_PROPERTIES,
++                                GetKeysConversion::kKeepNumbers));
++  }
+ 
+   if (!from->HasFastProperties() && target->HasFastProperties()) {
+     InstanceType target_instance_type = target->map()->instance_type();
