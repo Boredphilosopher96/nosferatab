@@ -6,6 +6,34 @@
 //
 // `limits` are for Nosferatab, and checked with `cost.mjs --limits`.
 
+// Both sides get the same script for the invoices: what an agent wants to know of them, in one go.
+const AUDIT = `const rows = () => page.locator('tbody tr').allInnerTexts();
+const button = name => page.getByRole('button', { name, exact: true });
+const out = {}, errors = [];
+page.on('pageerror', e => errors.push(e.message));
+out.pages = [];
+for (;;) {
+  out.pages.push((await rows()).map(r => r.slice(0, 4)).join(' '));
+  if (await button('Next').isDisabled()) break;
+  await button('Next').click();
+}
+out.filters = {};
+for (const f of ['Paid', 'Open', 'Overdue', 'All']) { await button(f).click(); out.filters[f] = await page.locator('#page').textContent() + ', ' + await page.locator('#total').textContent(); }
+for (const way of ['up', 'down']) { await button('Amount').click(); out[way] = (await rows()).map(r => r.split('\\t').pop()); }
+const search = page.getByRole('searchbox');
+await search.fill('ada'); out.ada = (await rows()).length;
+await search.fill('');
+await button('New invoice').click();
+await page.getByLabel('Customer').last().fill('Zed');
+await page.getByLabel('Quantity').fill('3');
+await page.getByLabel('Unit price').fill('20');
+out.preview = await page.locator('output').textContent();
+await button('Cancel').click();
+await search.fill('Zed'); out.afterCancel = await rows();
+await button('Export CSV').click();
+out.status = await page.locator('main > p').textContent();
+return { ...out, errors };`;
+
 export const TASKS = {
   todo: {
     goal: 'Add milk and eggs to a list, tick milk, and check the count.',
@@ -80,6 +108,25 @@ export const TASKS = {
       ['browser_find', { text: 'Order 1150' }, 'Order 1150'],
       ['browser_click', { target: 'tr:has-text("Order 1150") >> role=button' }],
       ['browser_find', { text: 'shipped' }, '1 shipped'],
+    ],
+  },
+  audit: {
+    goal: 'Look for faults in a list of invoices: pages, filters, sorting, search, a dialog, an export, and how it looks on a phone.',
+    page: 'invoices.html',
+    nosferatab: (url) => [
+      ['open', { url }, '1 failed request'],
+      ['check', {}, 'scrolls sideways'],
+      ['requests', {}, 'logo.png'],
+      ['script', { source: AUDIT }, '"preview":"$23.00"'],
+    ],
+    playwright: (url) => [
+      ['browser_navigate', { url }],
+      ['browser_snapshot', {}, 'New invoice'],
+      ['browser_network_requests', { static: true }, 'logo.png'],
+      ['browser_run_code_unsafe', { code: `async (page) => {\n${AUDIT}\n}` }, '"preview":"$23.00"'],
+      ['browser_resize', { width: 390, height: 844 }],
+      ['browser_take_screenshot', { fullPage: true }],
+      ['browser_evaluate', { function: '() => [document.documentElement.scrollWidth, innerWidth]' }, '390'],
     ],
   },
   dashboard: {

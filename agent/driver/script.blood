@@ -1,0 +1,237 @@
+/// Scripts of agents: one call that acts on the page many times and reads it in between, with loops and conditions.
+///
+/// A script runs in a document of its own, which no page can reach: it belongs to no tab or window, and its address is
+/// `about:blank`, so it has an origin of its own. It gets nothing of the page but text. When it wants something, it says so
+/// as JSON, and that becomes one command as any tool gives them, a step of the batch that the script is in. So whatever
+/// commands check, they check here, and what the script did is written down for `test` and `state`.
+///
+/// What a function in `page.evaluate` does runs in the page's own world, like the tool `evaluate`.
+namespace nt.driver
+
+/// A script that runs. The batch with this key waits for it.
+struct Program {
+    key: u64
+    page: u32
+    host: nt.script.Host
+    /// Its source can't run, and why.
+    broken: str
+    /// The answer to its last question, as JSON.
+    got: Option<str>
+    /// On the system clock.
+    since: u64
+    calls: u32
+    /// Errors that the page had before.
+    errors: u64
+}
+
+/// A script that does more than this has a loop without end.
+priv const MAX_WISHES: u32 = 20_000
+priv const MAX_SCRIPT_NS: u64 = 120_000_000_000
+
+/// What a script sees besides its `page`. Most of these only say where they belong.
+priv const SCRIPT_NAMES: str = "page,console,setTimeout,document,window,location,localStorage,sessionStorage,fetch,navigator"
+
+@derive(std.Json)
+priv struct AskedOn { refs: Vec<str>, reads: bool, f: str }
+@derive(std.Json)
+priv struct AskedFind { within: Option<Vec<str>>, frame: Option<str>, css: str, role: str, names: bool }
+@derive(std.Json)
+priv struct Wish { act: Option<nt.proto.Action>, open: Option<str>, size: Option<Vec<f64>>, run: Option<str>, on: Option<AskedOn>, find: Option<AskedFind>, settle: Option<u32>, wait: Option<f64>, logs: Option<f64> }
+/// `over` is why it failed, or empty.
+@derive(std.Json)
+priv struct Next { ask: Option<Wish>, over: Option<str>, text: Option<str>, stuck: Option<bool> }
+
+fn Browser.begin_script(mut b: Browser, page: u32, key: u64, source: str)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, nt.script.Js, nt.text.Shaper, nt.paint.Raster } fails { nt.proto.Failure }
+{
+    if source.trim().is_empty() { fail failure("bad_argument", "the script is empty", "") }
+    let i = b.tab_or_new(page)?
+    b.hear(i)
+    let own = b.new_page(viewport(1280, 720, 1.0)?, nt.css.Media { width: 0.0, height: 0.0 }, b.new_owner())?
+    let host = nt.script.Host.open(move own, b.options.hosts, b.options.hosts.reserve())
+    let world = nt.script.named_world(host, "")
+    if nt.script.run_script(host, world, SCRIPT_PAGE, "", 1) is .Some(v) { nt.script.Js.drop_value(v) }
+    // One expression answers itself, and anything else is the body of a function. Neither runs yet.
+    let one = source.trim()
+    while one.ends_with(";") { one = one[0..one.len() - 1].trim() }
+    let broken = ""
+    for text in ["return ($one\n)", source.clone()] {
+        let line = "__nt.main=(($SCRIPT_NAMES)=>async()=>{$text\n});0"
+        if nt.script.run_script(host, world, line, "script", 1) is .Some(v) {
+            nt.script.Js.drop_value(v)
+            broken = ""
+            break
+        }
+        broken = host.realm({ mut r => if r.problems.is_empty() { "SyntaxError" } else { "line ${r.problems[r.problems.len() - 1].line}: ${r.problems[r.problems.len() - 1].message}" } }) ?? "SyntaxError"
+    }
+    if broken.is_empty() { if nt.script.run_script(host, world, "__nt.start(__nt.main)", "", 1) is .Some(v) { nt.script.Js.drop_value(v) } }
+    let errors = b.tabs[i].console.errors
+    b.programs.push(Program { key, page, host, broken: move broken, got: .None, since: std.sys.Clock.now(), calls: 0, errors })
+}
+
+/// Keeps the answer to a step of a script. False if this batch has none.
+fn Browser.hear_script(mut b: Browser, key: u64, answer: nt.proto.Answer) -> bool {
+    let k = b.programs.find_index({ p => p.key == key }) ?? return false
+    b.programs[k].got = .Some(match answer {
+        .Failed { failure: f } => "{\"error\":${std.json.encode("${f.code}: ${f.message}${if f.hint.is_empty() { "" } else { ". Try: ${f.hint}" }}")}}"
+        .Value { text } => "{\"value\":${std.json.encode(text)}}"
+        // JSON already.
+        .Text { text } => "{\"value\":$text}"
+        .Opened { status, .. } => "{\"value\":{\"status\":$status}}"
+        .Logs { entries, next, .. } => "{\"value\":{\"next\":$next,\"entries\":${std.json.encode(entries)}}}"
+        _ => "{\"value\":null}"
+    })
+    true
+}
+
+/// What the script of a batch does next, or what it came to in the end. Nothing if the batch has no script.
+fn Browser.ask_script(mut b: Browser, key: u64) -> Option<Result<nt.proto.Command, nt.proto.Answer>> needs { std.sys.Clock, nt.script.Js, nt.text.Shaper, nt.paint.Raster } {
+    let k = b.programs.find_index({ p => p.key == key }) ?? return .None
+    let host = b.programs[k].host
+    let world = nt.script.named_world(host, "")
+    let page = b.programs[k].page
+    if !b.programs[k].broken.is_empty() {
+        let why = b.programs[k].broken.clone()
+        return .Some(.Err(b.end_script(k, why, "", "")))
+    }
+    let given = std.mem.replace(mut b.programs[k].got, .None)
+    loop {
+        if given is .Some(json) {
+            let url = b.host(page).and_then({ move h => h.page.with({ mut p => p.url.shown() }) }) ?? ""
+            if nt.script.run_script(host, world, "__nt.give(${std.json.encode(json)},${std.json.encode(url)})", "", 1) is .Some(v) { nt.script.Js.drop_value(v) }
+        }
+        let made = nt.script.run_script(host, world, "JSON.stringify(__nt.next())", "", 1)
+        if host.realm({ mut r => std.mem.replace(mut r.stopped, .None) }) is .Some(.Some(why)) { return .Some(.Err(b.end_script(k, "script_stopped: $why", "", "look for a loop that never ends there"))) }
+        let text = ""
+        if made is .Some(v) {
+            text = (try nt.script.Js.to_json(world, v)).ok() ?? ""
+            nt.script.Js.drop_value(v)
+        }
+        let inner: Result<str, std.json.Bad> = try std.json.decode<str>(text)
+        let read: Result<Next, std.json.Bad> = try std.json.decode<Next>(inner.ok() ?? "")
+        let next = match move read { .Ok(n) => n, .Err(_) => { return .Some(.Err(b.end_script(k, "internal: the script can't be understood", "", ""))) } }
+        let said = next.text.clone() ?? ""
+        if next.over is .Some(why) { return .Some(.Err(b.end_script(k, why, said, ""))) }
+        let .Some(ask) = next.ask else { return .Some(.Err(b.end_script(k, "the script waits for something that never comes", said, "await only what page and setTimeout give"))) }
+        b.programs[k].calls += 1
+        if b.programs[k].calls > MAX_WISHES || std.sys.Clock.now() - b.programs[k].since > MAX_SCRIPT_NS {
+            return .Some(.Err(b.end_script(k, "script_stopped: it ran for 2 minutes or did more than $MAX_WISHES things", "", "do less in one call")))
+        }
+        let command: Result<nt.proto.Command, nt.proto.Failure> = try b.wish(page, ask)
+        match move command {
+            .Ok(c) => { return .Some(.Ok(move c)) }
+            .Err(f) => { given = .Some("{\"error\":${std.json.encode("${f.code}: ${f.message}")}}") }
+        }
+    }
+}
+
+/// The command for what a script asks for.
+priv fn Browser.wish(b: Browser, page: u32, a: Wish) -> nt.proto.Command fails { nt.proto.Failure } {
+    if a.act is .Some(step) {
+        let read: Result<nt.proto.Command, std.json.Bad> = try nt.proto.action(step)
+        return match move read { .Ok(c) => c, .Err(bad) => { fail failure("bad_argument", "${bad.field ?? "a step"} must be ${bad.expected}", "") } }
+    }
+    if a.open is .Some(url) { return .Open { url: url.clone(), until: .Load, timeout_ms: 30_000 } }
+    if a.run is .Some(source) { return .Evaluate { source: source.clone(), within: .None } }
+    if a.on is .Some(on) { return .EvaluateOn { targets: [nt.proto.target_of(r) for r in on.refs], function: on.f.clone(), is_read: on.reads } }
+    if a.find is .Some(f) {
+        let within: Option<Vec<nt.proto.Target>> = if f.within is .Some(all) { .Some([nt.proto.target_of(r) for r in all]) } else { .None }
+        return .Find { within, frame: if f.frame is .Some(x) { .Some(nt.proto.frame_of(x)) } else { .None }, css: f.css.clone(), role: f.role.clone(), names: f.names }
+    }
+    if a.wait is .Some(ms) { return .Advance { ms } }
+    if a.logs is .Some(since) { return .Logs { since: std.num.clamp(since, 0.0, 1e15).to_u64() } }
+    if a.size is .Some(size) {
+        if size.len() != 2 || size.any({ v => !(v >= 1.0 && v <= 10_000.0) }) { fail failure("bad_argument", "setViewportSize takes { width, height } in px", "") }
+        let dpr = b.host(page).and_then({ move h => h.page.with({ mut p => p.options.viewport.dpr.to_f64() }) }) ?? 1.0
+        return .SetViewport { width: size[0].to_u32(), height: size[1].to_u32(), dpr }
+    }
+    .Wait { until: .Settled, timeout_ms: 500 }
+}
+
+/// Closes a script. Its answer has what it printed, also when it failed, as an agent mostly needs that to go on.
+priv fn Browser.end_script(mut b: Browser, k: u64, why: str, said: str, hint: view str) -> nt.proto.Answer needs { std.sys.Clock, nt.script.Js, nt.text.Shaper, nt.paint.Raster } {
+    let errors: u64 = 0
+    for i in 0..b.tabs.len() {
+        if b.tabs[i].id == b.programs[k].page {
+            b.hear(i)
+            errors = b.tabs[i].console.errors.saturating_sub(b.programs[k].errors)
+        }
+    }
+    b.close_script(k)
+    let text = said.trim().clone()
+    if errors > 0 { text = "$text${if text.is_empty() { "" } else { "\n" }}${if errors == 1 { "1 new error" } else { "$errors new errors" }}, see logs" }
+    if why.is_empty() { return .Value { text: if text.is_empty() { "done. It returned and logged nothing" } else { text } } }
+    let code = why[0..why.find(": ") ?? 0]
+    let known = !code.is_empty() && !code.contains(" ")
+    let message = if known { why[code.len() + 2..].clone() } else { why.clone() }
+    if !hint.is_empty() { message.push(". Try: $hint") }
+    if !text.is_empty() { message.push("\nbefore that:\n$text") }
+    .Failed { failure: failure(if known { code } else { "script_failed" }, message, "") }
+}
+
+priv fn Browser.close_script(mut b: Browser, k: u64) needs { nt.script.Js, nt.text.Shaper, nt.paint.Raster } {
+    let .Some(p) = b.programs.try_remove(k) else { return }
+    p.host.close_pictures()
+    p.host.close()
+    b.options.hosts.release(p.host.group)
+}
+
+/// Closes those that still run, before the browser closes.
+fn Browser.end_scripts(mut b: Browser) needs { nt.script.Js, nt.text.Shaper, nt.paint.Raster } { while !b.programs.is_empty() { b.close_script(0) } }
+
+/// Calls a function with elements of one document, see [[nt.proto.Command.EvaluateOn]].
+fn Browser.evaluate_on(mut b: Browser, i: u64, targets: [nt.proto.Target], function: str) -> Step needs { std.sys.Clock, nt.script.Js, nt.text.Shaper } fails { nt.proto.Failure } {
+    let h = b.tabs[i].host
+    for x in nt.script.family(h) { let _ = x.realm({ mut r => r.stopped = .None }) }
+    // V8 numbers the worlds when somebody asks it something for the first time.
+    let _ = b.ask_v8(i, "Runtime.discardConsoleEntries", "{}")
+    let ids: Vec<str> = []
+    for t in targets {
+        let (x, at) = located(h, t)?
+        let node = found(x.page.with({ mut p => try ref_to(mut p, at) }))?
+        let world = nt.script.named_world(x, "")
+        let v = nt.script.wrap_node(x.page, world, node)
+        let json = nt.script.Js.inspected_object(world, OWN_SESSIONS + h.group, v, "agent")
+        nt.script.Js.drop_value(v)
+        let made: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(json ?? "")
+        let id: Option<str> = if made is .Ok(o) { o.get_view("objectId").and_then({ move s => s.as_str() }) } else { .None }
+        let .Some(name) = id else { fail failure("internal", "V8 doesn't know the element", "") }
+        ids.push(std.json.encode(name))
+    }
+    if ids.is_empty() { fail failure("bad_argument", "there are no elements", "") }
+    let all = std.text.join(["{\"objectId\":$x}" for x in ids], ",")
+    let question = b.ask_v8(i, "Runtime.callFunctionOn", "{\"objectId\":${ids[0]},\"functionDeclaration\":${std.json.encode(function)},\"arguments\":[$all],\"objectGroup\":\"agent\",\"awaitPromise\":true,\"returnByValue\":true,\"userGesture\":true}")
+    let step = b.evaluated(i, question)?
+    if step is .Done { .. } { let _ = b.ask_v8(i, "Runtime.releaseObjectGroup", "{\"objectGroup\":\"agent\"}") }
+    step
+}
+
+/// See [[nt.proto.Command.Find]].
+fn find_all(top: nt.script.Host, within: Option<Vec<nt.proto.Target>>, frame: Option<nt.proto.Target>, css: str, role: str, names: bool) -> nt.proto.Answer needs { nt.text.Shaper } fails { nt.proto.Failure } {
+    let h = match frame { .Some(f) => document_within(top, f)?, .None => top }
+    let nodes: Vec<nt.base.NodeRef> = []
+    if within is .Some(all) {
+        for t in all {
+            let (x, at) = located(top, t)?
+            h = x
+            // What is gone has nothing in it.
+            let node: Result<nt.base.NodeRef, nt.proto.Failure> = try found(x.page.with({ mut p => try ref_to(mut p, at) }))
+            if node is .Ok(n) { nodes.push(n) }
+        }
+    }
+    let is_whole = within.is_none()
+    let text: Option<str> = h.page.with() { mut p =>
+        let tops: Vec<nt.base.NodeId> = if is_whole { [nt.dom.ROOT] } else { [] }
+        for n in nodes { if p.doc.resolve(n) is .Some(k) { tops.push(k) } }
+        let .Some(all) = nt.inspect.find_all(mut p, tops, css, role, names) else { return Option.None }
+        let frame = if p.frame == 0 { "" } else { "f${p.frame}" }
+        let parts: Vec<str> = []
+        for f in all {
+            let r = p.doc.handle(f.node)
+            parts.push("[\"${frame}e${r.node.raw}.${r.generation}\",${std.json.encode(f.name)},${f.from},${f.to}]")
+        }
+        .Some("[${std.text.join(parts, ",")}]")
+    } ?? .None
+    let .Some(found) = text else { fail failure("bad_argument", "$css is not a valid CSS selector", other_ways(css)) }
+    .Text { text: found }
+}
