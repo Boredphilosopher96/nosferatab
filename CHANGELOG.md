@@ -4,6 +4,13 @@
 
 - **Fixed:** an animation that scripts draw could be seconds ahead after a few commands. React Flow's test that interrupts a
   5 s "fit view" and drags a node failed 139 of 150 times because of it, in Chromium never.
+- **Fixed:** an event listener that a script added right after drawing on a canvas was lost at times. In tldraw's comments Escape
+  did nothing because of it.
+- **Fixed:** with Playwright 1.64 and later `toBeInViewport` could end a test with "Assertion error". Two tests of Grafana's
+  sharing panel failed that way.
+- **Fixed:** a video or sound that the page's Content Security Policy bars was reported twice.
+- **Fixed:** a click could come before a timer of the page that is over by then in Chromium. One of tldraw's tests timed out in
+  up to 4 of 12 runs because of it.
 
 ## 0.1.7
 
