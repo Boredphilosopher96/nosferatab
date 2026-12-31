@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Copying all computed styles onto 1,200 elements that have them already, by script, takes 0.4 s instead of 2. Chromium takes
+  0.6 on the same machine.
 - **Fixed on Linux:** text fields and `contenteditable` took a Mac's editing keys. Page Up and Page Down now move the caret,
   Ctrl+Up and Ctrl+Down go by paragraphs, Ctrl+Shift+Backspace deletes the line, Shift+Delete cuts, Shift+Insert pastes,
   Ctrl+Shift+V pastes without formatting, and shortcuts with Meta or Alt do nothing, as in Chromium. 34 of Lexical's 638 tests

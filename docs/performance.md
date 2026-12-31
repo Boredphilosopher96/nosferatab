@@ -202,6 +202,8 @@ column: largest figure for ordinary pages, then for the page made for it.
 
 Kept state that isn't a cache:
 
+- The places of all longhands in the one long `style` a script fills (`InlineStyles.listed`): 2.6 KB, dropped when
+  another list or another kind of change comes. Copying computed styles onto 1,200 elements takes 0.4 s with it, 2 without.
 - **The last frame's layout.** Unchanged boxes keep results and fragment rows; a full layout must give the same. Dropped
   when it grows to three times its first size plus 8,192 rows, or when most of the page is new (`is_mostly_new`).
 - **The last result of each subgrid** (`layout/grid/subgrid.blood`): one row each, dropped with the last frame's layout. An
