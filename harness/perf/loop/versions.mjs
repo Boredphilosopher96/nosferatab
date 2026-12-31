@@ -11,17 +11,25 @@ const { values: opt, positionals: [old, now] } = parseArgs({ allowPositionals: t
 if (!now) throw new Error('usage: versions.mjs OLD NEW [--rounds 10] [--only passing,memory]')
 const figures = [new Map(), new Map()]
 
-function round(browser, into) {
+function round(browser) {
+  const into = []
   const r = spawnSync('node', [path.join(import.meta.dirname, 'measure.mjs'), '--browser', browser, '--names', 'ours', '--only', opt.only, '--runs', '1'], { encoding: 'utf8' })
-  if (r.status !== 0) { console.error(`${browser} failed\n${r.stdout}${r.stderr}`); process.exitCode = 1; return }
+  if (r.status !== 0) { console.error(`${browser} failed\n${r.stdout}${r.stderr}`); return null }
   let title = ''
   for (const line of r.stdout.split('\n')) {
     const head = line.match(/^\| (.*?) \| ours \|/), row = line.match(/^\| (.*?) \| ([\d.]+) \|/)
     if (head) title = head[1]
-    else if (row) into.set(`${title} | ${row[1]}`, [...into.get(`${title} | ${row[1]}`) ?? [], Number(row[2])])
+    else if (row) into.push([`${title} | ${row[1]}`, Number(row[2])])
   }
+  return into
 }
-for (let i = 0; i < Number(opt.rounds); i++) for (const k of i % 2 ? [1, 0] : [0, 1]) round([old, now][k], figures[k])
+// Stops when a test fails, since such a run's time says nothing. The table then has the rounds before.
+for (let i = 0; i < Number(opt.rounds) && !process.exitCode; i++) {
+  const both = [null, null]
+  for (const k of i % 2 ? [1, 0] : [0, 1]) if (!process.exitCode && !(both[k] = round([old, now][k]))) process.exitCode = 1
+  if (process.exitCode) console.error(`stopped in round ${i + 1} of ${opt.rounds}`)
+  else for (const k of [0, 1]) for (const [name, x] of both[k]) figures[k].set(name, [...figures[k].get(name) ?? [], x])
+}
 
 // A shared machine is twice as slow in one minute as in the next, but the two runs of a round come right after each other.
 // So the ratio within a round says more than the medians: here the median of all rounds, and the range that holds the
@@ -36,6 +44,7 @@ function ratios(a, b) {
   const share = (x) => `${(x * 100).toFixed(1)}%`
   return [share(median(all)), `${share(drawn[50])} to ${share(drawn[1949])}`]
 }
+if (!figures[0].size) process.exit()
 console.log('| Test | Figure | Old, median | New, median | Old, best | New, best | New / old within a round | Range |\n|---|---|---:|---:|---:|---:|---:|---|')
 for (const [name, a] of figures[0]) {
   const b = figures[1].get(name)
