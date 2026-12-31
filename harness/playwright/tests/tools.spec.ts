@@ -165,6 +165,26 @@ test('a picture from the clipboard comes with a paste', async ({ page, context }
   expect(await pasted).toEqual([['text/plain', 'Files'], 'image.png', 'image/png'])
 })
 
+// Monaco reads it that way, and pasted nothing without.
+test('a page may read the clipboard while a key pastes, and not later', async ({ page }) => {
+  await page.goto('/account.html')
+  await page.evaluate(() => {
+    document.body.innerHTML = '<div contenteditable>words</div>'
+    const read = async (when: string) => `${when}: ${await navigator.clipboard.readText().catch((e) => e.name)}`
+    const later = () => new Promise((done) => setTimeout(done, 0)).then(() => read('later'))
+    const said: Promise<string>[] = []
+    addEventListener('paste', async (e) => {
+      if (!e.isTrusted) return said.push(read('made up'))
+      said.push(read('pasting'), later())
+      document.body.dataset.said = (await Promise.all(said)).join()
+    })
+    dispatchEvent(new ClipboardEvent('paste'))
+  })
+  await page.locator('div').focus()
+  for (const key of 'acv') await page.keyboard.press(`ControlOrMeta+${key}`)
+  await expect(page.locator('body')).toHaveAttribute('data-said', 'made up: NotAllowedError,pasting: words,later: NotAllowedError')
+})
+
 test('focus goes at once with the attribute that allowed it, and later with everything else', async ({ page }) => {
   await page.goto('/account.html')
   const said = await page.evaluate(async () => {
