@@ -445,6 +445,8 @@ NT_API int32_t nt_v8_write_bytes(nt_v8_rt *, nt_v8_val, const uint8_t *bytes, si
 NT_API int32_t nt_v8_view_kind(nt_v8_rt *rt, nt_v8_val value);
 /* A new Uint8Array. */
 NT_API nt_v8_val nt_v8_from_bytes(nt_v8_rt *, uint32_t world, const uint8_t *bytes, size_t len);
+/* The same with zeros, and its bytes as nt_v8_buffer lends them. */
+NT_API nt_v8_val nt_v8_new_bytes(nt_v8_rt *, uint32_t world, size_t len, nt_v8_text *out);
 
 /* Text longer than V8 allows (about 512 MB) becomes `undefined`. */
 NT_API nt_v8_val nt_v8_from_text(nt_v8_rt *, const uint8_t *text, size_t len);

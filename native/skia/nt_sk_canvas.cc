@@ -976,12 +976,34 @@ int32_t nt_sk_canvas_read(uint32_t id, int32_t x, int32_t y, uint32_t w, uint32_
   if (!c || w == 0 || h == 0 || w > 1 << 16 || h > 1 << 16 || len != uint64_t(w) * h * each) return 0;
   std::lock_guard l(c->lock);
   if (!c->still && !wake(*c)) return 0;
-  memset(out, 0, len);
   SkImageInfo info = page_info(w, h, format);
   if (format & kReadPremultiplied) info = info.makeAlphaType(kPremul_SkAlphaType);
-  if (c->still) c->still->readPixels(nullptr, info, out, w * each, x, y);
-  else c->surface->readPixels(info, out, w * each, x, y);
+  // The caller's memory can be new, and clearing what gets written anyway would cost as much as the pixels.
+  const SkImageInfo &own = c->still ? c->still->imageInfo() : c->info;
+  if (x < 0 || y < 0 || int64_t(x) + w > own.width() || int64_t(y) + h > own.height()) memset(out, 0, len);
+  if (!(c->still ? c->still->readPixels(nullptr, info, out, w * each, x, y) : c->surface->readPixels(info, out, w * each, x, y))) memset(out, 0, len);
   return 1;
+}
+int32_t nt_sk_canvas_read_to(uint32_t id, int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t format, uint64_t at, size_t len) {
+  return at && nt_sk_canvas_read(id, x, y, w, h, format, reinterpret_cast<uint8_t *>(uintptr_t(at)), len);
+}
+uint32_t nt_sk_canvas_write(uint32_t id, uint64_t at, size_t len, uint32_t width, const int32_t *part, size_t numbers, uint32_t format) {
+  auto c = canvas_of(id);
+  if (!c || c->still || !at || numbers != 6 || part[0] < 0 || part[1] < 0 || part[2] < 1 || part[3] < 1) return 0;
+  const size_t each = format & kFloat ? 8 : 4, stride = width * each;
+  if (uint64_t(part[0]) + uint64_t(part[2]) > width || (uint64_t(part[1]) + uint64_t(part[3])) * stride > len) return 0;
+  {
+    std::lock_guard l(c->lock);
+    if (!wake(*c)) return 0;
+    c->forget();
+    const auto *from = reinterpret_cast<const uint8_t *>(uintptr_t(at)) + size_t(part[1]) * stride + size_t(part[0]) * each;
+    const int64_t x = int64_t(part[4]) + part[0], y = int64_t(part[5]) + part[1];
+    c->surface->writePixels(SkPixmap(page_info(uint32_t(part[2]), uint32_t(part[3]), format), from, stride), int(x), int(y));
+  }
+  nt_sk_drew();
+  uint32_t next = add(std::move(c));
+  nt_sk_canvas_close(id);
+  return next;
 }
 // A WebP file, with the settings of SkWebpEncoder in Chromium. A quality of 100 keeps every pixel.
 static bool encode_webp(SkWStream *to, const SkPixmap &px, float quality) {

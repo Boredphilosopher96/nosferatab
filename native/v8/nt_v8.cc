@@ -5985,6 +5985,15 @@ nt_v8_val nt_v8_from_bytes(nt_v8_rt *rt, uint32_t world, const uint8_t *bytes, s
   if (n) memcpy(b->Data(), bytes, n);
   return make(rt, v8::Uint8Array::New(b, 0, n));
 }
+nt_v8_val nt_v8_new_bytes(nt_v8_rt *rt, uint32_t world, size_t n, nt_v8_text *out) {
+  Enter e(rt);
+  *out = {nullptr, 0};
+  v8::Context::Scope cs(nt_world(rt, world)->context.Get(rt->iso));
+  Local<v8::ArrayBuffer> b;
+  if (n > v8::TypedArray::kMaxByteLength || !v8::ArrayBuffer::MaybeNew(rt->iso, n).ToLocal(&b)) return nt_v8_undefined(rt);
+  *out = {static_cast<const char *>(b->Data()), n};
+  return make(rt, v8::Uint8Array::New(b, 0, n));
+}
 
 // ---- values
 
