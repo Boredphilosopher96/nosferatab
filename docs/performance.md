@@ -147,7 +147,7 @@ not apply:
   with a request, worker, frame or recorded motion.
 - **Questions that wait here** (`agent/driver/looks.blood`): an assertion not yet true is kept by the driver and answered
   once true or after 400 ms, instead of Playwright polling at 20, 50, 100, 100, then 500 ms. Recognized by the function's
-  text; unknown ones answer as before.
+  text; unknown ones answer as before. `kept-steps.spec.ts` in harness/playwright fails when a new Playwright isn't recognized.
 - **Thin LTO**: Blood inlines nothing across files without `--lto thin`, which saves 14 to 23% of instructions. `--pgo`
   adds nothing.
 
