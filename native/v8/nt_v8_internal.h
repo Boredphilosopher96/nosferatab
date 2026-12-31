@@ -336,10 +336,10 @@ struct World {
   std::vector<v8::Global<v8::Object>> patterns;  // by interface: an object to copy, which no script sees
   v8::Global<v8::Object> own[4];  // the same by Own
   size_t born = 0;  // the heap's size when it was opened
-  // What nt_v8_terms gave the scripts here, each once. A script has only the place in this list, counted from 1,
-  // because V8 compares that before it takes a script that it already knows, and keeps those for long. A policy's
-  // nonce is another one each time, so each load of a page compiled all its scripts again and left them behind.
-  std::vector<std::string> terms;
+  // What nt_v8_terms gave the scripts here, each once, with its place. A script has only the place, because V8
+  // compares that before it takes a script that it already knows, and keeps those for long. A policy's nonce is
+  // another one each time, so each load of a page compiled all its scripts again and left them behind.
+  std::vector<std::pair<uint32_t, std::string>> terms;
   size_t ended = 0;  // wrappers of nodes that went since give_back made `nodes` smaller
   // By node id: the slot that V8 keeps for the wrapper's handle, or null. So a getter goes from a node to
   // its object without the row, whose place the object knows.
@@ -625,6 +625,9 @@ struct nt_v8_rt {
   Fresh fresh;
   std::vector<OwnScript> own_scripts;
   std::string terms;  // for the script that is compiled next
+  // The place in World::terms by what a script's terms are but for the nonce. Without this it depended on which
+  // of them a page's first script had, and a page that loaded in another order compiled everything again.
+  std::unordered_map<std::string, uint32_t> term_places;
   bool keeps_state = false;  // whether a page has [[nt_v8_task_state]]
   int64_t broken = -1;  // the group whose host call failed last
   bool shares = false;        // scripts of one page reach into another, as with frames

@@ -108,6 +108,7 @@ int32_t nt_v8_code_read(uint64_t at, uint8_t *out, size_t len) {
   }
   return 1;
 }
+uint32_t nt_v8_known(nt_v8_rt *rt) { return uint32_t(rt->known.all.size()); }
 void nt_v8_code_counts(uint32_t *used, uint32_t *refused) {
   *used = g_used.load(std::memory_order_relaxed);
   *refused = g_refused.load(std::memory_order_relaxed);

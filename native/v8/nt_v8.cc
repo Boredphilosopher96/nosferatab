@@ -3215,16 +3215,26 @@ std::string terms_in(v8::Isolate *iso, const World *w, Local<v8::Data> options) 
   Local<v8::PrimitiveArray> a = options.As<v8::PrimitiveArray>();
   if (a->Length() != 1 || !a->Get(iso, 0)->IsNumber()) return "";
   double place = -a->Get(iso, 0).As<v8::Number>()->Value();
-  if (!(place >= 1 && place <= double(w->terms.size()))) return "";
-  return std::string(1, '\0') + w->terms[size_t(place) - 1];
+  auto at = std::find_if(w->terms.begin(), w->terms.end(), [&](const auto &t) { return t.first == place; });
+  return at == w->terms.end() ? "" : std::string(1, '\0') + at->second;
 }
+constexpr uint32_t kTermPlaces = 256;
 // The place of the terms for the script that is compiled next, see World::terms. 0 for most, which have none.
 uint32_t next_terms(World *w) {
   std::string text = std::exchange(w->rt->terms, "");
   if (text.empty()) return 0;
-  auto at = std::find(w->terms.begin(), w->terms.end(), text);
-  if (at == w->terms.end()) at = w->terms.insert(at, std::move(text));
-  return uint32_t(at - w->terms.begin()) + 1;
+  for (const auto &[place, known] : w->terms)
+    if (known == text) return place;
+  auto &places = w->rt->term_places;
+  // A name for each address that a page writes into its `base` would fill the memory.
+  if (places.size() >= kTermPlaces) places.clear();
+  std::string kind = text.starts_with('\0') ? text : "nonce" + text.substr(std::min(text.find('\0'), text.size()));
+  uint32_t place = places.emplace(std::move(kind), uint32_t(places.size()) + 1).first->second;
+  auto is_taken = [&] { return std::any_of(w->terms.begin(), w->terms.end(), [&](const auto &t) { return t.first == place; }); };
+  // Two nonces in one page.
+  while (is_taken()) place += kTermPlaces;
+  w->terms.emplace_back(place, std::move(text));
+  return place;
 }
 // Below zero, as kOwnCode is above it.
 Local<v8::Data> options_of(v8::Isolate *iso, uint32_t terms) {

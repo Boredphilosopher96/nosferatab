@@ -17,7 +17,8 @@ after an app change nothing needs clearing.
 
 **What it gains.** A Playwright worker keeps its browser for all its tests, so a suite gains 180 ms once per worker: 12
 tests on 4 workers went from 2.84 to 2.72 s. It pays most where browsers start often: one script per process, many short
-runs, retries.
+runs, retries. Grafana's suite starts a browser for every one or two tests: 14 of its tests took 43 s of processor time
+instead of 50 (3 workers, 2 runs of 14 tests against 3).
 
 ## Who makes the bytecode
 

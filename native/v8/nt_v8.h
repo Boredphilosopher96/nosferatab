@@ -374,6 +374,8 @@ NT_API int32_t nt_v8_code_wanted(nt_v8_rt *, size_t len, const uint8_t *url, siz
 NT_API uint64_t nt_v8_code_find(const uint8_t *key, size_t key_len, uint8_t *sum, size_t sum_len, uint64_t *at);
 NT_API int32_t nt_v8_code_read(uint64_t at, uint8_t *out, size_t len);
 /* How often V8 took code in this process, and how often it didn't fit. */
+// How many scripts and modules a runtime keeps compiled for its next pages.
+NT_API uint32_t nt_v8_known(nt_v8_rt *);
 NT_API void nt_v8_code_counts(uint32_t *used, uint32_t *refused);
 /* The i-th long script that a recording runtime has: its source, where the functions begin that ran after
  * the script itself, as numbers with spaces, and whether it is a module. 0 after the last one. */
