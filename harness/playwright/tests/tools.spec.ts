@@ -185,6 +185,25 @@ test('a page may read the clipboard while a key pastes, and not later', async ({
   await expect(page.locator('body')).toHaveAttribute('data-said', 'made up: NotAllowedError,pasting: words,later: NotAllowedError')
 })
 
+test('what is copied is read after the page heard of it', async ({ page }) => {
+  await page.goto('/account.html')
+  const cases = {
+    'changed text': ['<div id=e contenteditable>hello</div>', () => { const e = document.querySelector('#e')!; e.textContent = 'changed'; getSelection()!.selectAllChildren(e) }, 'changed'],
+    'smaller selection': ['<input id=e value=hello>', () => document.querySelector<HTMLInputElement>('#e')!.setSelectionRange(1, 3), 'el'],
+    'password now': ['<input id=e value=secret>', () => { document.querySelector<HTMLInputElement>('#e')!.type = 'password' }, 'el'],
+  } as const
+  for (const [name, [html, change, wanted]] of Object.entries(cases)) {
+    await page.evaluate((html) => { document.body.innerHTML = `${html}<textarea></textarea>` }, html)
+    await page.locator('#e').focus()
+    await page.keyboard.press('ControlOrMeta+a')
+    await page.evaluate((change) => addEventListener('copy', () => { new Function(`(${change})()`)() }, { once: true }), String(change))
+    await page.keyboard.press('ControlOrMeta+c')
+    await page.locator('textarea').focus()
+    await page.keyboard.press('ControlOrMeta+v')
+    await expect(page.locator('textarea'), name).toHaveValue(wanted)
+  }
+})
+
 test('focus goes at once with the attribute that allowed it, and later with everything else', async ({ page }) => {
   await page.goto('/account.html')
   const said = await page.evaluate(async () => {
