@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.8
 
 - **Fixed:** an animation that scripts draw could be seconds ahead after a few commands. React Flow's test that interrupts a
   5 s "fit view" and drags a node failed 139 of 150 times because of it, in Chromium never.
