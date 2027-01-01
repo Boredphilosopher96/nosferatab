@@ -129,6 +129,10 @@ not apply:
 
 - **Thorough collection waits for 30 s of silence**, not 2 s, since it forgets what V8 learned about the code. Costs memory
   during short pauses (1,300 MB at most against 300; Chromium 1,650).
+- **An early collection** (`kPile` in `native/v8/nt_v8.cc`): V8 alone lets the heap grow to four times what was alive. 0.25 s
+  after as much garbage as live data has piled up, a full one begins beside the page, once for each load and every 5 s at
+  most. An agent's session with 100,000 rows peaks at 750 MB, not 1,090. Without the wait React still held the old rows in
+  half of all runs; without the limit 20 live updates of 50,000 rows took a fifth longer. Not with one processor.
 - **Frames without a wait** (`Timeline.hurry`): for 8 frames after a command the page clock jumps to the next frame. The
   page still sees 16.7 ms frames. Not while a request is open or something moves in a recording; a timer that came early
   waits for the system clock between driver steps (`Realm.take_timers`). A page whose scripts draw for more than 30 frames
