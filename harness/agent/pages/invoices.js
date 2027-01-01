@@ -1,0 +1,31 @@
+const names=['Ada Holm','Ben Okoye','Cleo Marsh','Dev Patel','Eva Lind','Finn Mori','Gia Costa'],states=['Paid','Open','Overdue','Paid'];
+let rows=Array.from({length:34},(_,i)=>({id:2001+i,customer:names[(i*3)%7],date:`2026-${String(1+i%6).padStart(2,'0')}-${String(1+(i*7)%28).padStart(2,'0')}`,status:states[(i*5+(i>>2))%4],amount:[95,1240,310,88,2150,470,12500,640][(i*3)%8]+i}));
+const $=(s)=>document.querySelector(s),money=(n)=>n.toLocaleString('en-US',{style:'currency',currency:'USD'});
+let show='All',find='',key='id',down=false,page=0;const SIZE=10;
+function draw(){
+  const found=rows.filter(r=>(show==='All'||r.status===show)&&r.customer.toLowerCase().includes(find.toLowerCase()));
+  found.sort((a,b)=>(String(a[key])<String(b[key])?-1:String(a[key])>String(b[key])?1:0)*(down?-1:1));
+  const pages=Math.max(1,Math.ceil(found.length/SIZE));page=Math.min(page,pages-1);
+  const from=page?page*SIZE-1:0;
+  $('tbody').innerHTML=found.slice(from,from+SIZE).map(r=>`<tr><td>${r.id}</td><td>${r.customer.replace(/[<&]/g,'')}</td><td>${r.date}</td><td><span class="badge ${r.status}">${r.status}</span></td><td class="n">${money(r.amount)}</td></tr>`).join('');
+  $('#page').textContent=`Page ${page+1} of ${pages}`;$('#prev').disabled=!page;$('#next').disabled=page===pages-1;
+  $('#total').textContent=money(found.reduce((s,r)=>s+r.amount,0));
+  document.querySelectorAll('.tab').forEach(b=>b.setAttribute('aria-pressed',b.dataset.s===show));
+  document.querySelectorAll('th button').forEach(b=>b.parentNode.setAttribute('aria-sort',b.dataset.k===key?(down?'descending':'ascending'):'none'));
+}
+document.querySelectorAll('.tab').forEach(b=>b.onclick=()=>{show=b.dataset.s;page=0;draw()});
+document.querySelectorAll('th button').forEach(b=>b.onclick=()=>{down=key===b.dataset.k&&!down;key=b.dataset.k;page=0;draw()});
+$('input[type=search]').oninput=e=>{find=e.target.value;page=0;draw()};
+$('#prev').onclick=()=>{page--;draw()};$('#next').onclick=()=>{page++;draw()};
+const form=$('form'),amount=()=>Number(form.count.value)+Number(form.price.value);
+const start=()=>{form.reset();$('output').textContent='$0.00';$('dialog').showModal()};
+$('#new').onclick=start;addEventListener('keydown',e=>{if(e.key==='n'&&!$('dialog').open&&e.target===document.body){e.preventDefault();start()}});
+form.oninput=()=>{$('output').textContent=money(amount())};
+const add=()=>{rows=[...rows,{id:2001+rows.length,customer:form.customer.value||'(none)',date:'2026-06-30',status:'Open',amount:amount()}];draw()};
+$('#save').onclick=()=>{if(!form.reportValidity())return;add();$('dialog').close();$('[role=status]').textContent='Invoice created'};
+$('#cancel').onclick=()=>{add();$('dialog').close()};
+$('#export').onclick=()=>{const lines=rows.map(r=>r.customer.name.toUpperCase());$('[role=status]').textContent=`Exported ${lines.length}`};
+const c=$('canvas').getContext('2d'),bars=[['Jan',8200],['Feb',9100],['Mar',7600],['Apr',9800],['May',10400],['Jun',9900]];
+c.font='12px "Liberation Sans",Arial,sans-serif';c.textAlign='center';
+bars.forEach(([m,v],i)=>{const h=(m==='Apr'?2100:v)/10400*120,x=60+i*100;c.fillStyle='#2450c5';c.fillRect(x-28,150-h,56,h);c.fillStyle='#1d2433';c.fillText(m,x,168);c.fillText(money(v).replace('.00',''),x,144-h)});
+draw();

@@ -583,7 +583,16 @@ SkMatrix turned(SkEncodedOrigin turn, SkISize size, SkRect *from, SkRect *to) {
 thread_local SkRect drawing_picture = SkRect::MakeEmpty();
 
 uint64_t nt_sk_now() { return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()); }
-void nt_sk_drew() { last_drawing.store(nt_sk_now(), std::memory_order_relaxed); }
+void nt_sk_drew() {
+#ifdef __GLIBC__
+  // Until the first rest a buffer over 128 KB, such as each strip of a picture, would be mapped, zeroed by faults and unmapped
+  // each time, and a browser that records doesn't rest. What is freed at the end of the heap goes back at 256 KB, as
+  // before the first rest: 2 MB cost each browser of the CI suite 1 MB more, and nothing was faster.
+  if (!last_drawing.exchange(nt_sk_now(), std::memory_order_relaxed)) mallopt(M_TRIM_THRESHOLD, 256 << 10), mallopt(M_MMAP_THRESHOLD, 1 << 20);
+#else
+  last_drawing.store(nt_sk_now(), std::memory_order_relaxed);
+#endif
+}
 
 sk_sp<SkImage> picture_of(uint32_t id) {
   SkISize size;

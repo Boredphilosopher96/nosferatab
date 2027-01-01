@@ -153,12 +153,42 @@ not apply:
 - **Questions that wait here** (`agent/driver/looks.blood`): an assertion not yet true is kept by the driver and answered
   once true or after 400 ms, instead of Playwright polling at 20, 50, 100, 100, then 500 ms. Recognized by the function's
   text; unknown ones answer as before. `kept-steps.spec.ts` in harness/playwright fails when a new Playwright isn't recognized.
+- **Traces that pass over what they saw** (`agent/driver/tracing.blood`): Playwright's snapshot script walks the whole document
+  three times for each action. Recognized by its text, it asks one thing of each part and skips those without a change: 0.3
+  instead of 4 ms on 6,800 nodes. The snapshots stay the same, which `trace.spec.ts` in harness/playwright checks.
 - **Thin LTO**: Blood inlines nothing across files without `--lto thin`, which saves 14 to 23% of instructions. `--pgo`
   adds nothing.
 
 **Reads from JavaScript.** A call into the engine costs about 90 ns, mostly the crossing, so C++ answers simple getters
 (`className`, `id`, `tagName`, `getAttribute`, list indexing) from the engine's columns directly: 10 to 30 ns, at or below
 Chromium. Calls without an answer, such as `addEventListener`, wait in the shim and cross together.
+
+**Prototypes stay sorted** (`fasten` in nt_v8.cc). When a member written in JavaScript loads, it takes the place of its
+stand-in, and V8 then kept all of `Element.prototype` as a table for good: every `tagName` or `shadowRoot` on the page went
+from 15 to 60 to 140 ns. Asking for `ariaLabelledByElements` or `animate` once was enough, and Playwright's outline does.
+
+## Pages from far away
+
+Over a real network round trips count, not work. Measured with two network namespaces joined by a delay, a new browser for
+each load, median of 5, ms, 40 ms round trip. What each case was missing:
+
+| Page | Before | Now | Chromium | What it was |
+|---|---|---|---|---|
+| Script at the end, its sheet names a font and a picture | 612 | 439 | 442 | Styles were first computed after the last script. Now after 16 ms of waiting, when Chromium draws (`Page.ask_meanwhile`) |
+| HTML that goes on while a script blocks | 847 | 628 | 649 | The look ahead saw only what was there at first. Now it goes on with each piece (`Parser.look_ahead`) |
+| 103 Early Hints | 774 | 643 | 654 | Nobody read them (`take_hints`). As in Chromium only over HTTP/2, and only for files that a cache may keep |
+| TLS 1.2 | 490 | 368 | 463 | No session tickets and no False Start (patches in `native/deps/build.sh`) |
+| HTTP/1.1, small page | 332 | 286 | 337 | Connections were made when a file needed one. Now a far server gets all six with the first answer |
+| Three hosts with `preconnect` | 845 | 727 | 956 | The link did nothing (`Session.preconnect`). Chromium without a window ignores it too |
+| 400 files over HTTP/2 | 621 | 546 | 584 | Each request was a packet of its own, and a server gets ten of those before it must answer (`cork`). Beyond 100 requests up to 6 connections are made at once |
+
+- **Order.** Requests that wait go by Chromium's urgency (`Ask.rank`), not by the order of curl's table. HTTP/2 servers read
+  it in the `priority` header. Chromium's `i` there is left out.
+- **On this machine nothing of it applies**: sending apart, further connections and early ones start only when a connection
+  or an answer took 5 ms. A near HTTP/2 server gets each request at once: 70 pictures took 35 instead of 30 ms when all were
+  sent at the end of a step, because the server began later.
+- **Without gain:** `TCP_QUICKACK` after each read (bundle at 20 ms: 270, 281, 290 ms with and 278, 273, 294 without).
+- **One further connection at a time** for more than 100 files lost to several (again with etags at 80 ms: 435 against 272 ms).
 
 ## Playwright's own start
 
@@ -187,7 +217,7 @@ column: largest figure for ordinary pages, then for the page made for it.
 
 | Cache | Limit | Stale when | Without it |
 |---|---|---|---|
-| Shaped words (`text/words.blood`) | 2,048 words | Never: the key has the fonts and the text | 1.4% more; 8% for labels on a canvas |
+| Shaped words (`text/words.blood`) | 2,048 words | Never: the key has the fonts and the text | 1.4% more |
 | Shared styles (`style/resolve.blood`) | Emptied with the style tables, when they have grown | The viewport, the root's font size or a sheet changes | 2.5% more; 73% for 2,000 cards that use `var()` |
 | The last style of elements alike but for their `style` attribute (`style/resolve.blood`, `like`) | 64 rows | Emptied with the style tables. A stale row does no harm: `with_new_values` compares the whole key | Not measured for the four. About 5% for a jump in react-window with 100,000 rows, whose cells differ in `left` and `top` |
 | Values after `var()` (`style/sheets.blood`) | 128 | Never: the key is the text | Nothing; 6% for the same cards |
@@ -198,11 +228,17 @@ column: largest figure for ordinary pages, then for the page made for it.
 | Names that scripts looked up (`dom/index.blood`) | 128 | Each change of the document updates it | 12% more for a page full of queries |
 | Live lists such as `children` (`script/lists.blood`) | One list for each collection | The document's version changes | 9% more for the same page |
 | Rules of the element that `getComputedStyle` read last (`style/explain.blood`) | 1 | Any update of styles | 70% more for 10 values of each of 300 hidden elements |
+| Values of computed styles by style and property (`StyleWords` in `native/v8`) | 512 for each page, of up to 64 characters | Styles are computed | Playwright's outline: 10% more time for a document of 400 sections, 20% for a table of 200 rows |
+| Elements without `::before` and `::after` (`Styles.bare`) | One bit for each node, made after 32 questions | Styles are computed | 5% more time for the outline of the same document |
+| The text of the node read last (`Loan::said` in `native/v8`) | 1, of up to 4,096 characters, only while scripts read texts twice | Any call that can change something | Twice as long for three reads of `nodeValue` in a row |
 | Sizes of a box's content (`layout/work.blood`) | 4 for each box | Its content or style changes | 1% more; 6 times as much for flex boxes nested 14 deep |
 | Shaped paragraphs that were measured, not placed (`layout/inline/collect.blood`) | 1 for each box, over 64 bytes of text | Its content or style changes | Nothing; 21% for much text in flex boxes |
 | Font sizes and heights (`text/fonts.blood`) | 4,096 | Web fonts change | 6% more; 10% for labels on a canvas |
 | Installed fonts by name (`native/skia/nt_sk.cc`) | 4,096 | Never: fonts installed later need a restart | 7.6 times as much for 1,500 font styles, and milliseconds for each name on a Mac |
 | HarfBuzz fonts by size (`native/text/nt_text.cc`) | 256 for each thread | Never: the key is font and size | 0.5% more; 0.8% for 1,500 sizes |
+| Ink of glyphs that `measureText` asked for (`native/skia/nt_sk_canvas.cc`) | 256 glyphs of 1 font and size for each thread, 6 KB | Never: the key is font, size and glyph | 12% more for `measureText` |
+| The shape that `isPointInPath` or `isPointInStroke` asked for (`native/skia/nt_sk_canvas.cc`) | 1 for each thread, up to 64 KB of path | Never: the key is the path and the line | 2 times as much for a point in a path of 5 parts, 16 times for one on its stroke |
+| Which part of a canvas isn't clear (`native/skia/nt_sk_canvas.cc`) | 16 bytes for each canvas that was drawn on another | Any drawing on it | Each canvas is searched again for each time it is drawn |
 | Drawn glyphs (Skia) | Skia's own, 2 MB | Never: the key is font, size and position | 2 to 6% more |
 | Decoded images (`native/skia/nt_sk_image.cc`) | 32 MB, least used first | The image is dropped | Nothing for one picture; 19% for five of a page with small images |
 | Compiled scripts (V8) | V8's own | V8 decides by age | Nothing on ordinary pages or for loading a page again; 5 times as much for `new Function` with the same text |
@@ -220,6 +256,16 @@ Kept state that isn't a cache:
   when it grows to three times its first size plus 8,192 rows, or when most of the page is new (`is_mostly_new`).
 - **The last result of each subgrid** (`layout/grid/subgrid.blood`): one row each, dropped with the last frame's layout. An
   equal new result gives way to it, so nobody goes through its items again.
+- **Where the shapes of a drawing are** (`paint/svg_spots.blood` for clicks, `Page.svg_boxes` for `getBBox` and its like):
+  about 100 bytes for each shape, from the first question on, for drawings of at most 200,000 elements. New styles name the
+  elements that changed, and only those are looked at again; any layout drops it all, and so does every change where shapes
+  depend on named ones (`use`, `textPath`, `clip-path: url()`), and while anything is animated. Moving one of 1,000 groups
+  and asking what is under the mouse takes 0.05 ms with it, 2 without.
+- **The map for clicks** (`HitMap`) stays when boxes are only transformed in another way, and gets their new matrices: 0.15
+  instead of 1.3 ms for each step that drags one of 1,000 boxes.
+- **What a trace saw** (`engine/dom/seen.blood`): one bit of each node, none while nobody traces. Each change takes it from the
+  node and all around it, as does another tracer from the whole document. Fields, frames, images, open popovers and what is
+  scrolled never have it. It halves the time of a traced test on a long page.
 - **Reused lists** in layout: 16 paragraphs, 8 line breakers, the lists of a grid's setup.
 - **`cssText` of a rule nobody opened** stands in the row of the rule where a copy of its source stood before. The first look
   at its parts, or its way out of the sheet, puts the source back. While a Playwright trace is on, 40% of Grafana's reads
@@ -227,11 +273,9 @@ Kept state that isn't a cache:
 - **A canvas's font**: setting the same font does nothing.
 - **JavaScript strings for atoms** (`Names` in `native/v8/nt_v8_internal.h`): one per atom a script read; names passed to
   `getAttribute` stop at 1,024.
-- **The boxes of single elements inside an `svg`** (`Page.svg_ones`): 16, dropped at each change of style, layout or paint. A
-  library that reads the box or the matrix of one element after each change takes no walk through the rest of the drawing: ten
-  moves of the mouse over 5,000 shapes of D3 took 318 ms of processor time and take 70;
-  past 16 without a change one walk measures all of them.
 - **Objects of the window that never change** (`World.same`), such as `performance` and `location`: one each per window.
+- **Colors divided by alpha** (`native/deps/skia/unpremul.patch`): 64 KB with what Skia's pipeline makes of each color and
+  alpha, made once. `getImageData` and PNG files take it instead of the pipeline.
 
 Removed: tables of tag names and recent names hid a slow lookup; the compile-time table `base/known.blood` is quicker.
 
