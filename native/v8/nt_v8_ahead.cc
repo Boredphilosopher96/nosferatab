@@ -141,14 +141,18 @@ Queue &queue() {
   return *q;
 }
 bool start_thread();
-// Whether the file is a bundle that starts an app: it has modules, and a function or a call behind them. Others leave their
-// modules for later, as `(self.chunks=self.chunks||[]).push([[1],{2:(e,t,n)=>{…}}]);` does.
-bool starts_modules(std::string_view text) {
+// Whether the file is a bundle, which has a module near its start.
+bool has_modules(std::string_view text) {
   std::string_view head = text.substr(0, 4096);
   Text t(head, true);
   size_t at = 0;
   while ((at = head.find('(', at)) != head.npos && !t.is_module(int(at))) at++;
-  if (at == head.npos) return false;
+  return at != head.npos;
+}
+// Whether the file is a bundle that starts an app: it has modules, and a function or a call behind them. Others leave their
+// modules for later, as `(self.chunks=self.chunks||[]).push([[1],{2:(e,t,n)=>{…}}]);` does.
+bool starts_modules(std::string_view text) {
+  if (!has_modules(text)) return false;
   text = text.substr(text.size() - std::min<size_t>(text.size(), 300));
   text = text.substr(0, text.rfind("\n//#"));
   auto trim = [&](std::string_view what) { text = text.substr(0, text.find_last_not_of(what) + 1); };
@@ -272,12 +276,22 @@ bool nt_ahead_take(nt_v8_rt *rt, const std::shared_ptr<const SharedText> &shared
   return is_done;
 }
 
+// What tells V8 to compile the modules of a bundle with it, or nothing where nobody would start them.
+std::shared_ptr<void> nt_bundle_hints(nt_v8_rt *rt, std::string_view text, bool is_ascii, bool (**ask)(int, void *)) {
+  if (rt->has_company ? !has_modules(text) : !starts_modules(text)) return nullptr;
+  *ask = [](int at, void *t) { return static_cast<Text *>(t)->is_module(at); };
+  auto t = std::make_shared<Text>(text, is_ascii);
+  t->GetNextChunk();
+  return t;
+}
 // `name` is that of nt_v8_text_keep, or 0.
 static void start_ahead(nt_v8_rt *rt, uint64_t id, uint64_t name, const uint8_t *text, size_t len, const uint8_t *url, size_t url_len, int32_t module) {
   // Scripts with bytecode from an earlier run don't need it, and a recording wants to know what ran.
   if (most_threads() < 1 || len < NT_V8_LONG_SCRIPT || nt_recording() || nt_v8_code_wanted(rt, len, url, url_len, 1, module)) return;
   std::string_view from(reinterpret_cast<const char *>(url), url_len);
   if (rt->known.has(from, module)) return;
+  // It came before its element did.
+  for (const Ahead *a : rt->ahead) if (a->id == id) return;
   Enter e(rt);
   // What nobody came for.
   size_t all = len;
@@ -319,5 +333,6 @@ static int32_t ask_ahead(nt_v8_rt *rt, uint64_t id, uint32_t wait_us, bool mine)
 }
 int32_t nt_v8_is_ahead(nt_v8_rt *rt, uint64_t id, uint32_t wait_us) { return ask_ahead(rt, id, wait_us, false); }
 int32_t nt_v8_waits_for_ahead(nt_v8_rt *rt, uint64_t id, uint32_t wait_us) { return ask_ahead(rt, id, wait_us, true) == Ahead::kRunning; }
+void nt_v8_has_company(nt_v8_rt *rt, int32_t yes) { rt->has_company = yes != 0; }
 int32_t nt_v8_starts_modules(const uint8_t *text, size_t len) { return starts_modules({reinterpret_cast<const char *>(text), len}); }
 }

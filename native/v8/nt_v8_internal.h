@@ -580,7 +580,8 @@ struct nt_v8_rt {
   KnownScripts known;
   std::vector<Widened *> widened;
   bool shows_sources = false;  // a driver has asked for scripts or their coverage, so V8 gets them whole
-  std::vector<Ahead *> ahead;  // scripts that other threads compile, see nt_v8_ahead
+  std::vector<Ahead *> ahead;
+  bool has_company = true;  // see nt_v8_has_company  // scripts that other threads compile, see nt_v8_ahead
   uintptr_t stack_limit = 0;   // what V8 was last told, see Room
   Watch watch;
   v8::Isolate *iso = nullptr;  // starts with the first operation that needs it
@@ -704,6 +705,7 @@ bool nt_ahead_take(nt_v8_rt *, const std::shared_ptr<const SharedText> &shared, 
 
 extern std::atomic<bool> nt_watch_awake;
 void nt_watch_wake();
+std::shared_ptr<void> nt_bundle_hints(nt_v8_rt *, std::string_view, bool is_ascii, bool (**)(int, void *));
 void nt_watch_add(nt_v8_rt *);
 void nt_watch_remove(nt_v8_rt *);
 // Tells the page whose script runs that it is about to be stopped.

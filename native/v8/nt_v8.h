@@ -361,6 +361,9 @@ NT_API int32_t nt_v8_is_ahead(nt_v8_rt *, uint64_t id, uint32_t wait_us);
 /* The same question from a page that needs the script next: whether to wait for it. If no thread has begun, none will, unless
  * the script is a bundle that starts its modules. */
 NT_API int32_t nt_v8_waits_for_ahead(nt_v8_rt *, uint64_t id, uint32_t wait_us);
+/* Whether the page has scripts other than the one that runs next. They can start the modules of a bundle, so that they are
+ * compiled with it. Modules that a script compiles later cost five times as much. */
+NT_API void nt_v8_has_company(nt_v8_rt *, int32_t yes);
 NT_API int32_t nt_v8_starts_modules(const uint8_t *text, size_t len); /* for tests */
 /* For tests: whether a function with its parameters at `at`, in UTF-16 units, is taken for a module of a bundle. */
 NT_API int32_t nt_v8_is_bundled(const uint8_t *text, size_t len, int32_t at);

@@ -60,6 +60,8 @@ pub struct Loader {
     pub current: Option<nt.base.NodeRef>
     /// An external script or a module runs, whose `document.write` must not replace the document.
     priv external: bool
+    /// Whether a script has run.
+    priv has_run: bool = false
     /// How many scripts of the parser run right now, one inside the other.
     priv running: u32
     /// How often `document.open` started the document over.
@@ -282,6 +284,8 @@ priv fn execute(h: Host, move s: ReadyScript) needs { Js } {
         let was_external = h.realm({ mut r => std.mem.replace(mut r.loader.external, s.external) }) ?? false
         if h.page.with({ mut p => terms_of(p, s) }) is .Some(.Some(t)) { pass_terms(h, t) }
         called_by(h, .Script)
+        let has_company = h.realm({ mut r => std.mem.replace(mut r.loader.has_run, true) || !r.loader.waiting.is_empty() || !r.modules.is_empty() }) != .Some(false)
+        Js.has_company(has_company || h.page.with({ mut p => p.awaits_script() }) != .Some(false))
         if run_script(h, main_world(h), text, s.url, s.line) is .Some(v) { Js.drop_value(v) }
         let _ = h.realm() { mut r =>
             r.loader.current = outer ?? .None
@@ -339,6 +343,12 @@ priv const COMPILE_STEP: u32 = 1200
 /// Lets other threads compile the scripts that arrived, while this one takes in the next files. Pages come
 /// in many parts, and one thread would compile them one after the other.
 priv fn compile_ahead(h: Host, later: [nt.page.Task]) needs { Js } {
+    // Those that the parser hasn't reached, since one before them still blocks it.
+    let early = h.page.with({ mut p => p.take_early_scripts() }) ?? []
+    if !early.is_empty() {
+        for s in early { Js.compile_ahead(s.id.raw.to_u64(), without_mark(s.body), s.url, false) }
+        let _ = h.page.with({ mut p => p.keep_early_scripts(mut early) })
+    }
     for t in later {
         let .Loaded { id, head: .Some(head), bytes, ok: true, .. } = t else { continue }
         if !nt.page.is_script_type(head.mime()) { continue }
@@ -395,15 +405,15 @@ priv fn script_loaded(h: Host, id: nt.net.RequestId, node: nt.base.NodeRef, mut 
     let _ = h.realm() { mut r =>
         if r.loader.blocking is .Some(b) && b.id == id {
             if std.mem.replace(mut r.loader.blocking, .None) is .Some(w) {
-                w.take(answer)
                 if answer is .Some(a) && a.head is .Some(head) { r.modules.note_base(w.script.url, head) }
+                w.take(mut answer)
                 r.loader.blocking = .Some(w)
             }
         }
         for w in mut r.loader.waiting {
             if w.id == id {
-                w.take(answer)
                 if answer is .Some(a) && a.head is .Some(head) { r.modules.note_base(w.script.url, head) }
+                w.take(mut answer)
             }
         }
     }
@@ -411,10 +421,10 @@ priv fn script_loaded(h: Host, id: nt.net.RequestId, node: nt.base.NodeRef, mut 
 }
 
 /// The script's file is here, or has failed to load.
-priv fn Waiting.take(mut w: Waiting, answer: Option<ScriptAnswer>) {
+priv fn Waiting.take(mut w: Waiting, mut answer: Option<ScriptAnswer>) {
     w.loaded = true
-    let .Some(a) = answer else { return }
-    w.script.source = .Some(script_text(a.bytes))
+    let .Some(a) = std.mem.take(mut answer) else { return }
+    w.script.source = .Some(taken_text(a.bytes))
 }
 
 /// Queues the scripts whose turn has come.
@@ -463,7 +473,9 @@ pub fn is_halted(h: Host) -> bool { h.realm({ mut r => r.loader.is_halted }) ?? 
 fn Realm.first_load_job(r: Realm) -> Option<u64> {
     for i in 0..r.jobs.len() {
         match r.jobs.get(i) {
-            .Some(.Page { task }) => { if task.holds_load() { return .Some(i) } }
+            // As nt.page.Task.holds_load says. To give it the task would copy that, with all of the file in it.
+            .Some(.Page { task: .Answer { .. } | .Loaded { is_late: true, .. } }) => {}
+            .Some(.Page { .. }) => { return .Some(i) }
             .Some(.Script { .. }) | .Some(.Streamed { .. }) | .Some(.Fire { .. }) | .Some(.Web { job: .ScriptUrl { .. } | .SendForm { .. } | .Step { .. } }) => { return .Some(i) }
             _ => {}
         }
