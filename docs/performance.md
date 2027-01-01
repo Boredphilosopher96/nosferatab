@@ -129,6 +129,8 @@ not apply:
 
 - **Thorough collection waits for 30 s of silence**, not 2 s, since it forgets what V8 learned about the code. Costs memory
   during short pauses (1,300 MB at most against 300; Chromium 1,650).
+- **On one core TurboFan waits until a page has kept its thread busy for 2 s** (`nt_calm`). Its code outlived few pages of
+  tests, and V8's thread took the time from the page: 3 to 5% of a run. With idle cores that saved processor time only.
 - **Frames without a wait** (`Timeline.hurry`): for 8 frames after a command the page clock jumps to the next frame. The
   page still sees 16.7 ms frames. Not while a request is open or something moves in a recording; a timer that came early
   waits for the system clock between driver steps (`Realm.take_timers`). A page whose scripts draw for more than 30 frames

@@ -1,6 +1,7 @@
 // One thread that notices scripts without an end. It costs a script two plain writes, and sleeps
 // while nothing runs.
 #include <pthread.h>
+#include <time.h>
 
 #include <atomic>
 #include <chrono>
@@ -86,6 +87,12 @@ size_t near_limit(void *data, size_t now, size_t first) {
   return std::min(now + first / 8, std::max(now, size_t(15) << 28));
 }
 
+void look_here(v8::Isolate *, void *data) {
+  auto *rt = static_cast<nt_v8_rt *>(data);
+  rt->watch.looking.store(false, std::memory_order_relaxed);
+  nt_calm(rt);
+}
+
 void watch() {
   Watcher &me = watcher();
   std::unique_lock<std::mutex> hold(me.lock);
@@ -104,6 +111,7 @@ void watch() {
       uint64_t turn = w.turn.load(std::memory_order_relaxed);
       uint32_t limit = w.limit_ms.load(std::memory_order_relaxed), ask = w.ask_ms.load(std::memory_order_relaxed);
       any |= turn != w.seen;
+      if (w.is_calm.load(std::memory_order_relaxed) && (turn != w.seen || turn & 1) && !w.looking.exchange(true)) rt->iso->RequestInterrupt(look_here, rt);
       if (turn != w.seen || !(turn & 1) || (!limit && !ask) || w.held.load(std::memory_order_relaxed)) {
         w.seen = turn;
         w.since = w.asked_at = now;
@@ -131,6 +139,29 @@ void watch() {
 
 std::atomic<bool> nt_watch_awake{false};
 void nt_watch_wake() { watcher().wake.notify_one(); }
+
+uint64_t nt_thread_time() {
+  timespec t{};
+  clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+  return uint64_t(t.tv_sec) * 1'000'000'000 + uint64_t(t.tv_nsec);
+}
+// TurboFan's code pays for itself in pages that run for long. Of what it makes for Superset's tests three fifths are gone
+// within 2 s, and the next page starts from nothing: 16% of all processor time. So a page has to keep its thread busy for
+// this long before V8 may use TurboFan. Until then Maglev's code serves, whose loops over numbers take a quarter longer.
+static constexpr uint64_t kCalm = 2'000'000'000;
+// Whether that is so. The page that is open for longest counts, so that one that adds frames all the time doesn't start anew.
+// V8 has a mode for it, in which it also collects with one other thread, not several.
+void nt_calm(nt_v8_rt *rt) {
+  // With idle cores TurboFan costs the page nothing: there this saved processor time but no waiting. In a runtime that
+  // moves between threads, a thread's time says nothing about the page.
+  if (nt_cores() > 1 || !rt->stays) return;
+  uint64_t first = UINT64_MAX;
+  for (const auto &g : rt->groups)
+    for (const World *w : g.second->worlds)
+      if (w->busy_at) first = std::min(first, w->busy_at);
+  bool is_calm = first != UINT64_MAX && nt_thread_time() - first < kCalm;
+  if (rt->watch.is_calm.exchange(is_calm, std::memory_order_relaxed) != is_calm) rt->iso->SetBatterySaverMode(is_calm);
+}
 
 void nt_watch_add(nt_v8_rt *rt) {
   rt->iso->AddNearHeapLimitCallback(near_limit, rt);

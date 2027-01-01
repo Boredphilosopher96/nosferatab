@@ -5150,6 +5150,8 @@ static void fill_world(nt_v8_rt *rt, World *w, World *heir) {
   if (!w->context.IsEmpty()) return;
   v8::Isolate *iso = rt->iso;
   uint32_t id = w->id;
+  w->busy_at = nt_thread_time();
+  nt_calm(rt);
   w->seat = uint32_t(std::countr_zero(~(rt->seats & ~(1u << kNoSeat))));
   rt->seats |= 1u << w->seat;
   Local<v8::Context> cx;
@@ -5347,6 +5349,7 @@ static void close_world(nt_v8_rt *rt, uint32_t id) {
   }
   rt->worlds[id].reset();
   nt_inspector_forget(rt, group);
+  nt_calm(rt);
   rt->litter = true;
 }
 void nt_v8_world_close(nt_v8_rt *rt, uint32_t id) {

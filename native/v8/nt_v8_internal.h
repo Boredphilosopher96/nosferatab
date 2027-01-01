@@ -326,6 +326,7 @@ struct World {
   bool bars_wasm = false, watches_wasm = false;
   v8::Global<v8::Function> trust;  // what becomes of a text before it is compiled, see nt_v8_code_trust
   std::vector<Tried> barred;  // who tried, or did where that is only watched
+  uint64_t busy_at = 0;     // how long its thread had run when it got its globals, see nt_calm
   uint64_t loaded = 0;      // the groups of late members that are here, one bit each
   // What the parts could not define on frozen objects, by Method::at, and what stands in for `Object` and `Reflect` while one loads.
   std::unordered_map<uint32_t, v8::Global<v8::Object>> unplaced;
@@ -492,6 +493,7 @@ struct Watch {
   std::atomic<uint32_t> ask_ms{0};
   std::atomic<uint32_t> ran_ms{0};  // how long the turn that is asked about has run
   std::atomic<bool> asking{false};  // the script hasn't come to the question yet
+  std::atomic<bool> is_calm{false}, looking{false};  // see nt_calm
   uint64_t seen = 0, asked = 0;   // the watcher's
   std::chrono::steady_clock::time_point since{}, asked_at{};
   uint32_t depth = 0;             // the runtime's thread
@@ -669,6 +671,8 @@ bool nt_ahead_take(nt_v8_rt *, const std::shared_ptr<const SharedText> &shared, 
 
 extern std::atomic<bool> nt_watch_awake;
 void nt_watch_wake();
+void nt_calm(nt_v8_rt *rt);
+uint64_t nt_thread_time();
 void nt_watch_add(nt_v8_rt *);
 void nt_watch_remove(nt_v8_rt *);
 // Tells the page whose script runs that it is about to be stopped.
