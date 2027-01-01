@@ -204,6 +204,30 @@ test('what is copied is read after the page heard of it', async ({ page }) => {
   }
 })
 
+// TinyMCE deletes what was cut in a task of its own. A paste before that was deleted with it.
+// In Chromium the paste still comes first in 2 of 24 runs; here it must not.
+test('a key behind a slow one comes after what the page put off', async ({ page }) => {
+  await page.goto('/account.html')
+  await page.evaluate(() => {
+    document.body.innerHTML = '<div contenteditable>words</div>'
+    const said: string[] = []
+    addEventListener('cut', () => {
+      const from = performance.now()
+      while (performance.now() - from < 40);
+      setTimeout(() => said.push('put off'), 0)
+    })
+    addEventListener('paste', () => {
+      setTimeout(() => said.push('timer'), 0)
+      navigator.clipboard.readText().then(() => { said.push('clipboard'); document.body.dataset.said = said.join() })
+      queueMicrotask(() => said.push('microtask'))
+      said.push('paste')
+    })
+  })
+  await page.locator('div').focus()
+  for (const key of 'axv') await page.keyboard.press(`ControlOrMeta+${key}`)
+  await expect(page.locator('body')).toHaveAttribute('data-said', 'put off,paste,microtask,timer,clipboard')
+})
+
 test('focus goes at once with the attribute that allowed it, and later with everything else', async ({ page }) => {
   await page.goto('/account.html')
   const said = await page.evaluate(async () => {
