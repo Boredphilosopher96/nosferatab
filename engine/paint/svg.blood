@@ -92,6 +92,8 @@ pub struct SvgWork {
     /// beside the way is looked at.
     way: Vec<nt.base.NodeId> = []
     way_done: u64 = 0
+    /// Boxes from before that still hold, by node. What has one isn't measured again.
+    known: std.Map<u32, SvgBox>
     /// The one element that a script asks about, which counts even where it isn't drawn.
     asked: nt.base.NodeId
     /// The letters of `asked`, and how long it is.
@@ -127,6 +129,8 @@ pub struct SvgBox {
     pub to_root: nt.svg.Affine
     /// The fragment of that `svg`.
     pub root: u32
+    /// What it adds to the box of the group around it. None for what has no box.
+    pub adds: Option<nt.svg.Bounds>
     /// How far a `text` reaches from the corner of its coordinates: its size as a box.
     pub far: (f32, f32)
     /// The size of its line, which scrolling reaches too.
@@ -137,7 +141,7 @@ pub fn SvgWork.new() -> SvgWork {
     SvgWork {
         list: List.new(), ids: std.Map.new(), has_ids: false, unseen: std.Map.new(), copies: [], next_copy: 0, in_copy: false, before: 0, targets: [], left: MAX_SVG_ELEMENTS
         around: 0, tiles: 0, measuring: false, stroked: false, decorated: false, bounds: .None, drawn: SvgReach { box: .None, is_open: false }, stand_in: .None, boxes: [], keeps_boxes: false, seeks: .None, hits: []
-        asked: nt.base.NodeId.none(), letters: [], length: 0.0, within: .None, corners: [], files: .None, foreign: std.Map.new(), gaps: []
+        asked: nt.base.NodeId.none(), letters: [], length: 0.0, within: .None, corners: [], files: .None, foreign: std.Map.new(), gaps: [], known: std.Map.new()
     }
 }
 
@@ -219,16 +223,19 @@ priv fn way_to(doc: nt.dom.Doc, tree: nt.layout.Tree, node: nt.base.NodeId) -> O
 }
 
 /// The boxes of one element and what is in it, or none if only a look at everything can tell. It may be a text node.
-pub fn svg_boxes_of(page: SvgPage, mut styles: nt.style.Styles, tree: nt.layout.Tree, node: nt.base.NodeId, mut by_name: bool) -> Vec<SvgBox> needs { nt.text.Shaper } {
+/// Those in `known` still hold and aren't among the answers.
+pub fn svg_boxes_of(page: SvgPage, mut styles: nt.style.Styles, tree: nt.layout.Tree, node: nt.base.NodeId, mut known: std.Map<u32, SvgBox>, mut by_name: bool) -> Vec<SvgBox> needs { nt.text.Shaper } {
     let .Some((way, root)) = way_to(page.doc, tree, node) else { return [] }
     let top = way[way.len() - 1]
     let w = SvgWork.new()
     w.measuring = true
     w.keeps_boxes = true
     w.way = way.clone()
+    w.known = std.mem.replace(mut known, std.Map.new())
     let quiet = nt.base.Ledger.new()
     let f = tree.fragments[root]
     draw_root(page, mut styles, mut w, mut quiet, f.node, f.style, f.rect, f.edges)
+    known = std.mem.replace(mut w.known, std.Map.new())
     by_name = by_name || w.has_ids
     // Those around it know nothing of what is beside it.
     [SvgBox { root: root.to_u32(), ..b } for b in w.boxes if page.doc.is_within(b.node, top)]
@@ -252,6 +259,10 @@ pub fn svg_decorated_box(page: SvgPage, mut styles: nt.style.Styles, tree: nt.la
     .None
 }
 
+
+/// Whether an element is neither the one that is measured nor on the way to it.
+priv fn SvgWork.is_past_way(w: SvgWork, node: nt.base.NodeId) -> bool { w.way_done >= w.way.len() && (w.way.is_empty() || w.way[w.way.len() - 1] != node) }
+
 /// The point that is looked for, where `to_box` leads from.
 pub fn SvgWork.sought(w: SvgWork, to_box: nt.svg.Affine) -> Option<(f64, f64)> {
     let (x, y) = w.seeks?
@@ -262,7 +273,7 @@ pub fn SvgWork.sought(w: SvgWork, to_box: nt.svg.Affine) -> Option<(f64, f64)> {
 /// Notes the box of an element. Copies have none that a script could ask for.
 pub fn SvgWork.keep_box(mut w: SvgWork, node: nt.base.NodeId, own: Option<nt.svg.Bounds>, to_root: nt.svg.Affine) {
     if w.in_copy || !w.keeps_boxes { return }
-    w.boxes.push(SvgBox { node, own: own ?? nt.svg.Bounds { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 }, to_root, root: 0, far: (0.0, 0.0), line: (0.0, 0.0) })
+    w.boxes.push(SvgBox { node, own: own ?? nt.svg.Bounds { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 }, to_root, root: 0, adds: .None, far: (0.0, 0.0), line: (0.0, 0.0) })
 }
 
 /// LayoutSVGRoot::BuildLocalToBorderBoxTransform. The border box moves to whole px and keeps its size.
@@ -428,6 +439,10 @@ priv fn draw_element(
     let asked = node == w.asked
     if kind == .Nothing && asked { kind = .Group }
     if kind == .Nothing || w.left == 0 { return }
+    if w.measuring && !w.stroked && !w.in_copy && !w.known.is_empty() && w.is_past_way(node) && w.known.lookup(node.raw) is .Some(b) {
+        if b.adds is .Some(there) { w.bounds = .Some(match w.bounds { .Some(o) => o.join(there), .None => there }) }
+        return
+    }
     // DetermineClipStrategy: a clip is made of shapes and texts, and of a `use` of one.
     if w.keeps && !(kind is .Shape | .Text | .Use) { return }
     w.left -= 1
@@ -487,7 +502,14 @@ priv fn draw_element(
             space.to_box = space.to_box.then(step)
         }
         if !(kind is .Shape | .Text | .Image | .Foreign | .View) { w.keep_box(node, own, space.to_box) }
-        if own is .Some(b) { w.reach(b, moved) }
+        if own is .Some(b) {
+            w.reach(b, moved)
+            // Its own box is the last that was kept.
+            if w.keeps_boxes && !w.in_copy && !w.stroked && !w.boxes.is_empty() {
+                let last = w.boxes.len() - 1
+                if w.boxes[last].node == node { w.boxes[last].adds = .Some(b.seen_through(moved)) }
+            }
+        }
         if saved { w.list.restore() }
         return
     }
