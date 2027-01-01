@@ -650,6 +650,7 @@ struct nt_v8_rt {
   std::vector<uint32_t> free_shelves;
   v8::Global<v8::ObjectTemplate> shelf;
   uint64_t roots = 0;
+  bool has_collected = false;  // all of the heap, by itself since the last time that was asked for here
   size_t live = 0;      // bytes in the heap at the last collection that was started here
   size_t unlittered = 0;  // the heap's size after the last collection of closed worlds
   size_t kept = 0;        // the same if that was a small heap and had freed little, else 0
