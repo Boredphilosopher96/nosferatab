@@ -13,6 +13,9 @@
 - **Charts:** moving the mouse over an SVG chart of 5,000 to 10,000 shapes takes a half to a fifth of the time, and drawing it
   again a third less.
 - **Styles set by scripts** (`transform`, colors, `var()`, `display`) take as little as a sixth of the time.
+- **Less memory** on pages that make large tables anew: a dashboard with 100,000 rows that an agent works with takes 750 MB at
+  most instead of 1,090, and its session 15% less time. V8 let garbage grow to three times what was alive before it
+  collected all of it. Now one collection begins beside the page soon after a load, once as much has piled up as was alive.
 - **Fixed:** each step of a drag has a frame of its own, as in Chromium. A page that looks at the mouse in frames could miss a
   quick drag. In tldraw a right-click drag then opened the menu in 2 to 3 of 60 runs.
 

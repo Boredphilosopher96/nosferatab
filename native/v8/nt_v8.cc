@@ -4456,7 +4456,19 @@ static void trim_soon() {
   pthread_attr_destroy(&how);
 }
 #endif
-static void marking_begins(v8::Isolate *, v8::GCType, v8::GCCallbackFlags, void *data) { static_cast<nt_v8_rt *>(data)->is_marking = true; }
+// V8 lets a large heap grow to four times what was alive, hundreds of MB, before it collects all of it. An app that makes its
+// rows anew for each view gets there with most of it garbage. So a collection begins once as much as was alive has come on
+// top, and at least kPile. React holds the rows that it has replaced until it renders again, and one that began at once
+// found them alive in half of all runs, so it waits for kSettled. And it costs the page some 100 ms of marking, which one
+// that makes as much all the time would pay for again and again: so each load of a page has one such collection, and then
+// there is one in kEarly at most. V8's own go on as before.
+static constexpr size_t kPile = 128 << 20;
+static constexpr uint64_t kSettled = 250'000'000, kEarly = 5'000'000'000;
+static void marking_begins(v8::Isolate *, v8::GCType, v8::GCCallbackFlags, void *data) {
+  auto *rt = static_cast<nt_v8_rt *>(data);
+  rt->is_marking = true;
+  rt->piled_at = 0;
+}
 static void collection_ends(v8::Isolate *iso, v8::GCType type, v8::GCCallbackFlags, void *data) {
   auto *rt = static_cast<nt_v8_rt *>(data);
   if (type == v8::kGCTypeMarkSweepCompact) rt->patient_until = 0;
@@ -4465,10 +4477,13 @@ static void collection_ends(v8::Isolate *iso, v8::GCType type, v8::GCCallbackFla
   if (type == v8::kGCTypeMarkSweepCompact) {
     rt->is_marking = false;
     rt->left = heap_size(rt);
+    rt->piled_at = 0;
 #ifdef __GLIBC__
     trim_soon();
 #endif
     if (size_t enough = std::exchange(rt->clears, 0)) judge_worlds(rt, rt->left, enough, rt->unlittered);
+  } else if (!rt->is_marking) {
+    rt->piled_at = rt->collecting.after > rt->left + std::max(kPile, rt->left) ? steady_ns() : 0;
   }
   if (rt->collecting.before >= rt->collecting.after + kMuch) rt->dropped_much = true;
   rt->has_pool = true;
@@ -4678,6 +4693,11 @@ uint64_t nt_v8_gives_way(nt_v8_rt *rt) {
 }
 int32_t nt_v8_pump(nt_v8_rt *rt, int32_t max) {
   if (!rt->iso || nt_v8_gives_way(rt)) return 0;
+  if (rt->piled_at && !rt->is_loading && nt_cores() > 1 && steady_ns() >= std::max(rt->piled_at + kSettled, rt->next_early)) {
+    rt->piled_at = 0;
+    rt->next_early = steady_ns() + kEarly;
+    nt_v8_start_marking(rt);
+  }
   int32_t n = 0;
   // Each task is a turn of its own for the watcher, since it can run scripts: those of a FinalizationRegistry.
   for (bool more = true; more && n < max;) {
@@ -4762,6 +4782,8 @@ void nt_v8_start_marking(nt_v8_rt *rt) {
   rt->patient_until = steady_ns() + 400'000'000;
 }
 void nt_v8_set_loading(nt_v8_rt *rt, int32_t on) {
+  rt->is_loading = on != 0;
+  if (on) rt->next_early = 0;
   if (rt->iso) rt->iso->SetIsLoading(on != 0);
 }
 void nt_v8_empty_pool(nt_v8_rt *rt) {
