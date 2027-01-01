@@ -12,6 +12,11 @@ Compared with 0.1.9:
   inside pages are left out, and browsers with a profile, vault secrets or a copied login neither keep nor use any.
   `NOSFERATAB_COMPILED=0` turns it off, and `nosferatab compile --clear` removes what is there.
 - **Drawing apps:** dragging 200 shapes in tldraw takes 398 ms instead of 463, creating them 65 instead of 84.
+- **Heavy apps:** Superset's tests take about 7% less time and 20% less memory, Grafana's 8 and 16% (4 cores).
+- **Large script files** load sooner on a first visit: a 4 MB bundle that runs fully in 101 ms instead of 185, eight files that
+  block the page in 46 instead of 83. **One case is slower than in 0.1.9:** a page that loads a blocking bundle of 4 MB and runs
+  less than about 15% of it takes up to 16 ms longer (nothing of it runs: 95 ms instead of 84, Chromium 99).
+- Screenshots no longer hang for 30 s when a test has paused a web font with `route`.
 
 ## 0.1.9
 
