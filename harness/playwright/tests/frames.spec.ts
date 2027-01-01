@@ -122,20 +122,30 @@ test('lays out a frameset', async ({ page }) => {
 // Each used to have a beat of its own, and a page's observer heard late of what is in its frame.
 test('a page and the document in its frame are drawn together', async ({ page }) => {
   await page.goto('/account.html')
-  const apart = await page.evaluate(async () => {
+  const together = await page.evaluate(async () => {
     const f = document.createElement('iframe')
     f.src = '/card.html'
     const loaded = new Promise((done) => { f.onload = done })
     document.body.append(f)
     await loaded
-    const draw = (w: Window) => new Promise<number[]>((done) => {
-      const at: number[] = []
-      const next = () => { if (at.push(performance.now()) < 21) w.requestAnimationFrame(next); else done(at) }
+    // No task runs between the callbacks of one frame, however busy the machine is. A clock would see them apart.
+    const { port1, port2 } = new MessageChannel()
+    let drawn = ''
+    let together = 0
+    port1.onmessage = () => { drawn = '' }
+    const draw = (w: Window, name: string) => new Promise<void>((done) => {
+      let left = 21
+      const next = () => {
+        if (drawn && drawn !== name) together++
+        drawn = name
+        port2.postMessage(0)
+        if (--left) w.requestAnimationFrame(next); else done()
+      }
       w.requestAnimationFrame(next)
     })
-    const [own, inner] = await Promise.all([draw(window), draw(f.contentWindow!)])
-    return own.map((t, i) => Math.abs(t - inner[i])).sort((a, b) => a - b)
+    await Promise.all([draw(window, 'page'), draw(f.contentWindow!, 'frame')])
+    return together
   })
-  // Half of a beat is 8 ms. A busy machine may keep some of them apart.
-  expect(apart[10], apart.join()).toBeLessThan(3)
+  // With beats of their own hardly any are. A busy machine may still part a few.
+  expect(together).toBeGreaterThan(10)
 })
