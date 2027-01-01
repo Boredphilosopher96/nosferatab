@@ -214,6 +214,13 @@ Kept state that isn't a cache:
   when it grows to three times its first size plus 8,192 rows, or when most of the page is new (`is_mostly_new`).
 - **The last result of each subgrid** (`layout/grid/subgrid.blood`): one row each, dropped with the last frame's layout. An
   equal new result gives way to it, so nobody goes through its items again.
+- **Where the shapes of a drawing are** (`paint/svg_spots.blood` for clicks, `Page.svg_boxes` for `getBBox` and its like):
+  about 100 bytes for each shape, from the first question on, for drawings of at most 200,000 elements. New styles name the
+  elements that changed, and only those are looked at again; any layout drops it all, and so does every change where shapes
+  depend on named ones (`use`, `textPath`, `clip-path: url()`), and while anything is animated. Moving one of 1,000 groups
+  and asking what is under the mouse takes 0.05 ms with it, 2 without.
+- **The map for clicks** (`HitMap`) stays when boxes are only transformed in another way, and gets their new matrices: 0.15
+  instead of 1.3 ms for each step that drags one of 1,000 boxes.
 - **Reused lists** in layout: 16 paragraphs, 8 line breakers, the lists of a grid's setup.
 - **`cssText` of a rule nobody opened** stands in the row of the rule where a copy of its source stood before. The first look
   at its parts, or its way out of the sheet, puts the source back. While a Playwright trace is on, 40% of Grafana's reads

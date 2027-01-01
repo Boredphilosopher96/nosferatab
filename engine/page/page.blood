@@ -334,6 +334,15 @@ pub struct Page {
     priv file_depth: u32
     /// Boxes inside `svg` elements, by node, once [[Page.find_boxes]] has looked.
     priv svg_boxes: Option<std.Map<u32, nt.paint.SvgBox>>
+    /// Whether they are all there, or only those of elements that were asked for, which took `svg_asked` looks.
+    priv svg_whole: bool = false
+    priv svg_asked: u32 = 0
+    /// Whether some depend on an element that another one names. Then a change can reach them all.
+    priv svg_by_name: bool = false
+    /// Where clicks can meet what is in the drawings that were asked for it. Goes with the boxes.
+    priv svg_spots: Vec<nt.paint.SvgSpots> = []
+    /// Parts of drawings that changed since those were noted.
+    svg_changed: Vec<nt.base.NodeId> = []
     /// Whether `loading=lazy` counts, which it does only where scripts run.
     pub defers_images: bool
     pub lazy: Lazy
@@ -478,10 +487,60 @@ pub fn Page.observe(mut p: Page, what: Observed) {
     p.doc.keep_old(what == .Anything)
 }
 
+priv fn Page.drop_svg_boxes(mut p: Page) {
+    p.svg_boxes = .None
+    p.svg_whole = false
+    p.svg_asked = 0
+    p.svg_by_name = false
+    p.svg_spots = []
+    p.svg_changed.clear()
+}
+
+/// The same after new styles that need no layout: what is in parts of a drawing that didn't change stays. Moving one
+/// shape among many and asking where things are is what a drawing app does with every move of the mouse.
+priv fn Page.renew_svg_boxes(mut p: Page) {
+    let t = p.styles.touched
+    if p.svg_boxes.is_none() && p.svg_spots.is_empty() { return }
+    if p.moves() || p.stale > .Paint || t.rebuild || t.copies || p.svg_by_name || !p.fragments.foreign.is_empty() || p.svg_changed.len() + t.drawn.len() > MOST_PARTS { return p.drop_svg_boxes() }
+    let parts: Vec<nt.base.NodeId> = []
+    let page = nt.paint.SvgPage.new(p.doc, p.names, p.states, p.options.viewport.size, p.images)
+    for n in p.styles.touched.drawn {
+        let .Some(top) = nt.paint.svg_part_around(page, p.styles, p.fragments, n) else { return p.drop_svg_boxes() }
+        if !parts.contains(top) { parts.push(top) }
+    }
+    if parts.is_empty() { return }
+    if std.mem.replace(mut p.svg_boxes, .None) is .Some(all) {
+        // Those around a part are the sum of what they hold.
+        let gone: Vec<bool> = Vec.filled(p.doc.bound(), false)
+        for n in parts { gone[n.at()] = true }
+        let lost: Vec<u32> = []
+        for node in all.keys() {
+            let n = nt.base.NodeId { raw: node }
+            while !n.is_none() && n != nt.dom.ROOT && !gone[n.at()] { n = p.doc.node(n).parent }
+            if n != nt.dom.ROOT { lost.push(node) }
+        }
+        for n in parts {
+            let up = p.doc.node(n).parent
+            while !up.is_none() {
+                lost.push(up.raw)
+                up = p.doc.node(up).parent
+            }
+        }
+        for n in lost { let _ = all.remove(n) }
+        p.svg_boxes = .Some(move all)
+        p.svg_whole = false
+        p.svg_asked = 0
+    }
+    if !p.svg_spots.is_empty() { for n in parts { if !p.svg_changed.contains(n) { p.svg_changed.push(n) } } }
+}
+/// With more than this, a look at everything is no slower.
+priv const MOST_PARTS: u64 = 32
+
 /// Marks a stage and everything after it as out of date. `.Layout` is for changes that styles know
 /// nothing of, and lays everything out again.
 pub fn Page.invalidate(mut p: Page, from_stage: Stale) {
-    p.svg_boxes = .None
+    // New styles say themselves which parts of a drawing they change.
+    if from_stage != .Style { p.drop_svg_boxes() }
     if from_stage == .Layout { p.boxes.forget() }
     if from_stage == .Paint { p.fragments.changes.all() }
     p.mark_stale(from_stage)
@@ -527,7 +586,7 @@ pub fn Page.is_settled(p: Page, may_stay: Stale) -> bool {
     p.stale <= may_stay && p.doc.logged() == 0 && p.owes_nothing() && !p.doc.slots_are_stale() && p.smil.is_idle() && p.smil.shown.is_empty()
         && p.looked >= p.marked.len() && p.fonts.is_empty() && p.states.focus == p.styles.edited && p.knows_holds()
         && !(p.stale == .Layout && p.styles.wants_container_sizes()) && !(p.stale <= .Paint && (p.has_unsettled() || p.wants_guides()))
-        && !(may_stay == .Paint && !p.fragments.foreign.is_empty() && p.svg_boxes.is_none()) && !p.views.due
+        && !(may_stay == .Paint && !p.fragments.foreign.is_empty() && !p.svg_whole) && !p.views.due
 }
 
 /// Brings the page up to date until no more than `may_stay` is stale. For computed styles pass
@@ -595,7 +654,7 @@ pub fn Page.bring_to(mut p: Page, may_stay: Stale) needs { nt.text.Shaper } {
                     p.invalidate(.Style)
                 }
                 p.input.hits = .None
-                p.svg_boxes = .None
+                p.drop_svg_boxes()
                 // As in Chromium, a pointer that rests on a box that begins to move by `transform` stays there.
                 if !std.mem.replace(mut p.input.is_same_place, false) { p.input.moved_under = true }
                 restore_offsets(mut p)
@@ -640,7 +699,7 @@ pub fn Page.bring_to(mut p: Page, may_stay: Stale) needs { nt.text.Shaper } {
         }
     }
     if p.stale <= .Paint { p.styles.motion.containers_settled() }
-    if may_stay == .Paint && !p.fragments.foreign.is_empty() && p.svg_boxes.is_none() { place_foreign(mut p) }
+    if may_stay == .Paint && !p.fragments.foreign.is_empty() && !p.svg_whole { place_foreign(mut p) }
 }
 
 /// Following an element moves only the boxes of the transition.
@@ -679,19 +738,38 @@ priv fn place_foreign(mut p: Page) needs { nt.text.Shaper } {
 pub fn Page.find_boxes(mut p: Page, node: nt.base.NodeId) needs { nt.text.Shaper } {
     p.bring_to(.Paint)
     if !node.is_none() && (!p.is_inside_svg(node) || p.first_fragment(node).is_some()) { return }
-    p.find_svg_boxes()
+    p.find_svg_box(node)
 }
 
-/// The same with [[Page.svg_box]] of every element, which `getBBox()` also asks an `svg` for.
-pub fn Page.find_svg_boxes(mut p: Page) needs { nt.text.Shaper } {
+/// The same with [[Page.svg_box]] of `node`, which `getBBox()` also asks an `svg` for, or of every element.
+/// A script that moves one shape and measures it needs no look at the others, but one that goes on asking gets all.
+pub fn Page.find_svg_box(mut p: Page, node: nt.base.NodeId) needs { nt.text.Shaper } {
     p.bring_to(.Paint)
-    if p.svg_boxes.is_none() { look_inside_svgs(mut p) }
+    if p.svg_whole { return }
+    if !node.is_none() && p.svg_asked < FEW_BOXES + p.doc.slots() / 16 {
+        let all = std.mem.replace(mut p.svg_boxes, .None) ?? std.Map.new()
+        let is_there = all.contains(node.raw)
+        if !is_there {
+            let page = nt.paint.SvgPage.new(p.doc, p.names, p.states, p.options.viewport.size, p.images)
+            for b in nt.paint.svg_boxes_of(page, mut p.styles, p.fragments, node, mut p.svg_by_name) {
+                p.svg_asked += 1
+                is_there = is_there || b.node == node
+                let _ = all.insert(b.node.raw, b)
+            }
+            p.svg_asked += 1
+        }
+        p.svg_boxes = .Some(move all)
+        if is_there { return }
+    }
+    look_inside_svgs(mut p)
 }
+priv const FEW_BOXES: u32 = 32
 
 priv fn look_inside_svgs(mut p: Page) needs { nt.text.Shaper } {
     let all: std.Map<u32, nt.paint.SvgBox> = std.Map.new()
-    for b in nt.paint.svg_boxes(nt.paint.SvgPage.new(p.doc, p.names, p.states, p.options.viewport.size, p.images), mut p.styles, p.fragments) { let _ = all.insert(b.node.raw, b) }
+    for b in nt.paint.svg_boxes(nt.paint.SvgPage.new(p.doc, p.names, p.states, p.options.viewport.size, p.images), mut p.styles, p.fragments, mut p.svg_by_name) { let _ = all.insert(b.node.raw, b) }
     p.svg_boxes = .Some(move all)
+    p.svg_whole = true
 }
 
 pub fn Page.svg_page(p: Page) -> nt.paint.SvgPage { nt.paint.SvgPage.new(p.doc, p.names, p.states, p.options.viewport.size, p.images) }
@@ -822,23 +900,39 @@ priv fn restyle(mut p: Page) needs { nt.text.Shaper } {
     // No element's style tells of a new rule for highlights.
     if p.stale == .Nothing && !p.lights.is_dark() { p.stale = .Paint }
     p.below = .Nothing
-    p.svg_boxes = .None
+    p.renew_svg_boxes()
+    let turned = std.mem.take(mut p.styles.touched.turned)
     if std.mem.replace(mut p.styles.touched.plan, false) || p.stale == .Layout { p.input.hits = .None }
     if p.stale == .Paint {
+        let scrollers: Vec<nt.layout.Scroller> = if turned.is_empty() || p.input.hits.is_none() { [] } else { p.fragments.scrollers.clone() }
         match p.boxes.recolor(p.doc, mut p.styles, p.images, p.options.viewport, mut p.fragments) {
             .No => { p.stale = .Layout }
             .Done => {}
             .Moved => {
-                p.input.hits = .None
                 restore_offsets(mut p)
                 p.fragments.place_sticky(p.styles)
+                if turned.is_empty() || !p.fragments.sticky_fragments().is_empty() || !scroll_alike(scrollers, p.fragments.scrollers) { p.input.hits = .None }
             }
         }
+    }
+    if !turned.is_empty() && std.mem.replace(mut p.input.hits, .None) is .Some(map) {
+        if p.stale <= .Paint && map.turn(p.svg_page(), p.styles, p.fragments, turned) { p.input.hits = .Some(move map) }
     }
     p.fragments.make_room(p.doc)
     free_dead(mut p)
     count(mut p.times.style, start)
     if p.is_recording() { p.did(.Style, start) }
+}
+
+/// Whether the same boxes scroll, as far as before. How far they could go is nothing that a plan asks.
+priv fn scroll_alike(a: [nt.layout.Scroller], b: [nt.layout.Scroller]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let (s, t) = (a[i], b[i])
+        if s.fragment != t.fragment || s.x != t.x || s.y != t.y || s.scrolls_x != t.scrolls_x || s.scrolls_y != t.scrolls_y { return false }
+        if (s.most_x != s.least_x) != (t.most_x != t.least_x) || (s.most_y != s.least_y) != (t.most_y != t.least_y) { return false }
+    }
+    true
 }
 
 /// Containers inside containers settle from the outside in, one level each round. More rounds are only for
