@@ -4694,8 +4694,9 @@ static void trim_soon() {
 // top, and at least kPile. React holds the rows that it has replaced until it renders again, and one that began at once
 // found them alive in half of all runs, so it waits for kSettled. And it costs the page some 100 ms of marking, which one
 // that makes as much all the time would pay for again and again: so each load of a page has one such collection, and then
-// there is one in kEarly at most. V8's own go on as before.
-static constexpr size_t kPile = 128 << 20;
+// there is one in kEarly at most. Marking takes as long as what is alive is large: TanStack Table with 900 MB alive paid 1.5 s of
+// processor time for a quarter less. So none of this happens once more than kLight is alive. V8's own go on as before.
+static constexpr size_t kPile = 128 << 20, kLight = 256 << 20;
 static constexpr uint64_t kSettled = 250'000'000, kEarly = 5'000'000'000;
 static void marking_begins(v8::Isolate *, v8::GCType, v8::GCCallbackFlags, void *data) {
   auto *rt = static_cast<nt_v8_rt *>(data);
@@ -4717,7 +4718,7 @@ static void collection_ends(v8::Isolate *iso, v8::GCType type, v8::GCCallbackFla
 #endif
     if (size_t enough = std::exchange(rt->clears, 0)) judge_worlds(rt, rt->left, enough, rt->unlittered);
   } else if (!rt->is_marking) {
-    rt->piled_at = rt->collecting.after > rt->left + std::max(kPile, rt->left) ? steady_ns() : 0;
+    rt->piled_at = rt->left <= kLight && rt->collecting.after > rt->left + std::max(kPile, rt->left) ? steady_ns() : 0;
   }
   if (rt->collecting.before >= rt->collecting.after + kMuch) rt->dropped_much = true;
   // What went lay there before the open worlds came. A full one takes closed worlds along too, whose heap was `unlittered`.
@@ -4998,7 +4999,7 @@ void nt_v8_tidy(nt_v8_rt *rt, int32_t how) {
   v8::Isolate::Scope is(rt->iso);
   size_t now = heap_size(rt), before = fully ? rt->cleaned : rt->left;
   if (now <= 64 << 20 || now <= before + before / 2) return;
-  if (how == NT_V8_TIDY_GAP && rt->left > 256 << 20) return;
+  if (how == NT_V8_TIDY_GAP && rt->left > kLight) return;
   if (fully) return nt_v8_collect(rt);
   rt->iso->MemoryPressureNotification(v8::MemoryPressureLevel::kModerate);
   rt->live = rt->left = now;

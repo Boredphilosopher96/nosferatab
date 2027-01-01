@@ -134,7 +134,8 @@ not apply:
 - **An early collection** (`kPile` in `native/v8/nt_v8.cc`): V8 alone lets the heap grow to four times what was alive. 0.25 s
   after as much garbage as live data has piled up, a full one begins beside the page, once for each load and every 5 s at
   most. An agent's session with 100,000 rows peaks at 750 MB, not 1,090. Without the wait React still held the old rows in
-  half of all runs; without the limit 20 live updates of 50,000 rows took a fifth longer. Not with one processor.
+  half of all runs; without the limit 20 live updates of 50,000 rows took a fifth longer. Not with one
+  processor, and not with more than 256 MB alive, where marking costs more than it frees.
 - **Frames without a wait** (`Timeline.hurry`): for 8 frames after a command the page clock jumps to the next frame. The
   page still sees 16.7 ms frames. Not while a request is open or something moves in a recording; a timer that came early
   waits for the system clock between driver steps (`Realm.take_timers`). A page whose scripts draw for more than 30 frames
@@ -181,12 +182,13 @@ each load, median of 5, ms, 40 ms round trip. What each case was missing:
 | TLS 1.2 | 490 | 368 | 463 | No session tickets and no False Start (patches in `native/deps/build.sh`) |
 | HTTP/1.1, small page | 332 | 286 | 337 | Connections were made when a file needed one. Now a far server gets all six with the first answer |
 | Three hosts with `preconnect` | 845 | 727 | 956 | The link did nothing (`Session.preconnect`). Chromium without a window ignores it too |
-| 400 files over HTTP/2 | 621 | 546 | 584 | Each request was a packet of its own, and a server gets ten of those before it must answer (`cork`). Beyond 100 requests up to 4 connections are made at once |
+| 400 files over HTTP/2 | 621 | 546 | 584 | Each request was a packet of its own, and a server gets ten of those before it must answer (`cork`). Beyond 100 requests up to 6 connections are made at once |
 
 - **Order.** Requests that wait go by Chromium's urgency (`Ask.rank`), not by the order of curl's table. HTTP/2 servers read
-  it in the `priority` header.
+  it in the `priority` header. Chromium's `i` there is left out.
 - **On this machine nothing of it applies**: sending apart, further connections and early ones start only when a connection
-  or an answer took 5 ms.
+  or an answer took 5 ms. A near HTTP/2 server gets each request at once: 70 pictures took 35 instead of 30 ms when all were
+  sent at the end of a step, because the server began later.
 - **Without gain:** `TCP_QUICKACK` after each read (bundle at 20 ms: 270, 281, 290 ms with and 278, 273, 294 without).
 - **One further connection at a time** for more than 100 files lost to several (again with etags at 80 ms: 435 against 272 ms).
 

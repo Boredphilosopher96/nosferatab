@@ -410,8 +410,8 @@ static crowd *crowd_of(const job *j) { return &j->net->crowds[(j->flags & NT_NET
 
 /* What one connection takes at once. curl makes another when a server takes fewer. */
 #define SHARERS 100
-/* More connections to a server that takes many requests on each bring little. */
-#define SHARED_MAX 4
+/* As many connections as curl would make when one doesn't take all requests. */
+#define SHARED_MAX HOST_CONNECTIONS
 #define SITES_MAX 64
 
 static int has_room(const site *s) {
@@ -552,9 +552,9 @@ static int on_connection(void *user, char *remote, char *local, int remote_port,
     curl_off_t found = 0, connected = 0;
     curl.easy_getinfo(j->curl, CURLINFO_NAMELOOKUP_TIME_T, &found);
     curl.easy_getinfo(j->curl, CURLINFO_CONNECT_TIME_T, &connected);
-    s->is_far = s->is_far || connected - found >= FAR_US;
+    if (connected - found >= FAR_US) s->is_far = s->is_remote = 1;
   }
-  if (s->way == MANY && s->is_far && s->running > 1) {
+  if (s->way == MANY && s->is_remote && s->running > 1) {
     curl_socket_t fd = -1;
     curl.easy_getinfo(j->curl, CURLINFO_ACTIVESOCKET, &fd);
     if (fd >= 0) cork(net, fd);
@@ -822,11 +822,12 @@ static void begin_curl(job *j) {
     /* With a tab, which our curl knows, see native/deps/build.sh. What a page says itself counts more. */
     int given = 0;
     for (struct curl_slist *h = j->list; h && !given; h = h->next) given = nt_same_name(h->data, "Priority");
+    /* Chromium also says that the beginning of an answer is of use (`i`), to draw pictures as they come. Then a server mixes
+     * all answers and all end last. One after the other, we can read the first while the others come. */
     char rank[32];
-    uint32_t urgency = NT_NET_URGENCY(j->flags), grows = NT_NET_GROWS(j->flags);
-    if (urgency == 3) snprintf(rank, sizeof rank, "priority:\ti");
-    else snprintf(rank, sizeof rank, "priority:\tu=%u%s", urgency, grows ? ", i" : "");
-    if (!given && (urgency != 3 || grows)) j->list = nt_need(curl.slist_append(j->list, rank));
+    uint32_t urgency = NT_NET_URGENCY(j->flags);
+    snprintf(rank, sizeof rank, "priority:\tu=%u", urgency);
+    if (!given && urgency != 3) j->list = nt_need(curl.slist_append(j->list, rank));
   }
 #endif
   CURL *c = j->curl = nt_need(curl.easy_init());
@@ -1152,6 +1153,12 @@ static int are_headers(const uint8_t *at, size_t len) {
   return 1;
 }
 
+static void send_new(nt_net *net) {
+  if (!net->has_new) return;
+  net->has_new = 0;
+  settle(net);
+}
+
 void nt_net_start(nt_net *net, uint64_t key, const uint8_t *method, size_t method_len, const uint8_t *url, size_t url_len,
                   const uint8_t *headers, size_t headers_len, const uint8_t *body, size_t body_len,
                   const uint8_t *proxy, size_t proxy_len, uint32_t flags) {
@@ -1190,14 +1197,10 @@ void nt_net_start(nt_net *net, uint64_t key, const uint8_t *method, size_t metho
       stand_in_line(j);
     }
     net->has_new = 1;
+    /* A near server that takes many at once begins with the first while the others are still being asked for. */
+    if (j->site && j->site->way == MANY && !j->site->is_remote && has_room(j->site)) send_new(net);
   }
   pthread_mutex_unlock(&net->lock);
-}
-
-static void send_new(nt_net *net) {
-  if (!net->has_new) return;
-  net->has_new = 0;
-  settle(net);
 }
 
 void nt_net_flush(nt_net *net) {

@@ -236,6 +236,8 @@ pub struct Browser {
     shows_profile: bool
     /// The last turn went to a command, so the next one belongs to the pages.
     priv owes_pages: bool
+    /// A move of the mouse that started timers.
+    priv moved: Option<Moved>
     /// The place in its page's line of each command in `queue` that has been looked at, see [[nt.script.line_up]].
     priv places: Vec<Option<u64>>
     /// Oldest first.
@@ -289,7 +291,7 @@ pub fn Browser.new(move options: Options) -> Browser {
     let windows = nt.script.Windows.open(nt.script.WindowOptions { hosts: options.hosts, net, virtual_time: options.virtual_time, numbers_nodes: options.events, canvas_words: options.canvas_words, limit: MAX_PAGES })
     Browser {
         options: move options, net, windows, folder: Folder { path: "", by_guid: false }, downloads: [], saved_guids: [], opened: [], tabs: [], next: 0, queue: [], waiting: [], batches: [], last_batch: 0
-        replies: [], outbox, seeks: [], films: [], casts: [], unshown: .None, owes_pages: false, places: [], awaited: .None, permissions: [], stores: [], boards: [], fleets: [], services: Services.new(), fetches: [], walks: [], last_walk: 0, secrets: .None, profile: .None, warnings: [], shows_profile: false
+        replies: [], outbox, seeks: [], films: [], casts: [], unshown: .None, moved: .None, owes_pages: false, places: [], awaited: .None, permissions: [], stores: [], boards: [], fleets: [], services: Services.new(), fetches: [], walks: [], last_walk: 0, secrets: .None, profile: .None, warnings: [], shows_profile: false
     }
 }
 
@@ -450,6 +452,8 @@ pub fn Browser.turn(mut b: Browser) -> Turn
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder }
 {
     b.options.hosts.set_fetcher(nt.net.Fetcher.token())
+    // Whatever arrived is in the queue now, also if the last turn took long.
+    if b.moved is .Some(m) && std.sys.Clock.now() >= m.until && !b.queue.any({ e => e.page == m.page && e.command is .Mouse { .. } }) { b.end_move() }
     b.show_last()
     if b.tend_windows() { return .Ran }
     let saved = b.tend_downloads()
@@ -552,6 +556,8 @@ pub fn Browser.turn(mut b: Browser) -> Turn
     // Files come in while the pages rest.
     if left is .Idle && !b.downloads.is_empty() { return .Wait { until: std.sys.Clock.now() + 1_000_000_000, network: true } }
     if left is .Wait { until, network: false } && !b.downloads.is_empty() { return .Wait { until, network: true } }
+    // The timers are due, but wait.
+    if b.moved is .Some(m) { return .Wait { until: m.until, network: left is .Wait { network: true, .. } } }
     left
 }
 
@@ -711,6 +717,19 @@ priv fn may_only_read(c: nt.proto.Command) -> bool { c is .Body { .. } | .Decide
 /// Whether the command is a task like the page's own. Input goes before them, as in Chromium.
 priv fn waits_in_line(c: nt.proto.Command) -> bool { !(c is .Mouse { .. } | .Touch { .. } | .Key { .. } | .InsertText { .. } | .ComposeText { .. } | .HandleDialog { .. } | .Close) }
 
+/// A move that is done, but not answered yet, as a press may have been sent together with it: see [[nt.script.hold_timers]].
+/// Whoever waits for the answer first finds that the timers ran, as in Chromium.
+@derive(Copy)
+struct Moved { page: u32, until: u64, id: u64 }
+
+/// The press is there, or none was sent with the move.
+priv fn Browser.end_move(mut b: Browser) {
+    let .Some(m) = b.moved else { return }
+    b.moved = .None
+    for t in b.tabs { if t.id == m.page { nt.script.hold_timers(t.host, false) } }
+    b.answer(m.id, .None, .Done, [])
+}
+
 /// Shows what the last command came to, before anything else happens. The next [[Browser.turn]] does it
 /// too, but whoever then waits for a command can do it now, so that the command finds it done.
 pub fn Browser.show_last(mut b: Browser)
@@ -734,7 +753,11 @@ priv fn Browser.step(mut b: Browser, move e: nt.proto.Envelope, since: u64, move
             if b.tabs[i].id == e.page {
                 b.tabs[i].followed = 0
                 nt.script.expect_frames(b.tabs[i].host, e.command is .Mouse { .. } | .Touch { .. }, !waits_in_line(e.command))
-                if e.command is .Mouse { kind: .Move, .. } { nt.script.note_move(b.tabs[i].host) }
+                if e.command is .Mouse { kind: .Move, .. } {
+                    b.end_move()
+                    nt.script.note_move(b.tabs[i].host)
+                    nt.script.hold_timers(b.tabs[i].host, true)
+                }
             }
         }
     }
@@ -746,6 +769,17 @@ priv fn Browser.step(mut b: Browser, move e: nt.proto.Envelope, since: u64, move
         if is_due { limit = .None }
         try seek(mut b, e.page, target, text, since, is_due)
     } else if !is_loading && e.command is .FillSecret { .. } { try fill_secret(mut b, e.page, e.command, mut tried) } else if !is_loading && gesture_of(e.command) is .Some(g) { try act(mut b, e.page, e.command, g, mut tried) } else if limit.is_some() && !(e.command is .Screenshot { .. } | .Capture { .. } | .Compare { .. }) { if e.command is .Fetch { .. } { try b.fetched(question, mut blob) } else { try resume(mut b, e.page, e.command, since, question) } } else { try execute(mut b, e.page, e.command, mut blob) }
+    if limit.is_none() && e.command is .Mouse { kind, .. } {
+        let waits = kind == .Move && batch.is_none() && done is .Ok(.Done { .. }) && b.tabs.any({ t => t.id == e.page && nt.script.holds_any(t.host) })
+        if waits {
+            b.moved = .Some(Moved { page: e.page, until: std.sys.Clock.now() + nt.script.PRESS_PATIENCE, id: e.id })
+            b.note_deed(e.page, e.command)
+            b.unshown = .Some(e.page)
+            return
+        }
+        for t in b.tabs { if t.id == e.page { nt.script.hold_timers(t.host, false) } }
+        b.end_move()
+    }
     match move done {
         .Ok(.Done { answer }) => {
             // One that loads a page comes here twice.

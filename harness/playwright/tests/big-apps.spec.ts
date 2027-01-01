@@ -124,3 +124,33 @@ test('`load` waits for the icons of the markup, not for those of what scripts ad
   await page.goto('/icons2.html')
   expect(done.filter(name => name.includes('2'))).toEqual(['/late2.svg', '/icon2.svg'])
 })
+
+test('a click goes ahead of what its hover started, unless the test waited in between', async ({ page }) => {
+  await page.setContent(`<div style="height:60px">away</div><button style="width:200px;height:50px">menu</button><script>
+    window.seen = []
+    const button = document.querySelector('button')
+    button.onmouseover = () => { seen.push('over'); setTimeout(() => seen.push('timer')) }
+    button.onpointerdown = () => seen.push('press')</script>`)
+  const box = (await page.locator('button').boundingBox())!
+  const order = async (click: () => Promise<void>) => {
+    await page.mouse.move(box.x + 20, 20)
+    await page.evaluate(() => { (window as any).seen.length = 0 })
+    await click()
+    await expect.poll(() => page.evaluate(() => (window as any).seen.length)).toBe(3)
+    return page.evaluate(() => (window as any).seen.join())
+  }
+  const at = [box.x + 20, box.y + 20] as const
+  // On a busy machine a press can come late in every browser, so not each of them has to be right.
+  const [clicks, steps]: [string[], string[]] = [[], []]
+  for (let i = 0; i < 8; i++) {
+    clicks.push(await order(() => page.locator('button').click()))
+    steps.push(await order(async () => {
+      await page.mouse.move(...at)
+      await page.evaluate(() => 0)
+      await page.mouse.down()
+      await page.mouse.up()
+    }))
+  }
+  expect(clicks).toContain('over,press,timer')
+  expect(steps).toContain('over,timer,press')
+})
