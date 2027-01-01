@@ -399,6 +399,8 @@ NT_API void nt_v8_code_recording(nt_v8_text *out);
  * `fd` is where the caller wants them, and -1 before. */
 NT_API void nt_v8_code_note(int32_t fd);
 NT_API int32_t nt_v8_code_notes(void);
+// From now on this process neither notes scripts nor takes kept code. For good.
+NT_API void nt_v8_code_shut(void);
 /* Takes over `fd`. Each entry has 80 bytes: the key of its source, SHA-256 of the code, and where in the
  * file it is, as an offset and a size of 8 bytes each. */
 NT_API void nt_v8_code_open(int32_t fd, uint32_t tag, const uint8_t *entries, size_t len);

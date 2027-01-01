@@ -43,7 +43,8 @@ std::string &recording() {
   static std::string *s = new std::string;
   return *s;
 }
-int g_notes = -1;  // set as `recording` is
+std::atomic<int> g_notes{-1};  // set as `recording` is
+std::atomic<bool> g_is_shut{false};  // see nt_v8_code_shut
 std::atomic<uint32_t> g_used{0}, g_refused{0};
 
 std::vector<int> numbers(const char *text, size_t len) {
@@ -127,7 +128,7 @@ bool is_wanted(int position, void *wanted) {
 }
 }  // namespace
 
-bool nt_recording() { return !recording().empty(); }
+bool nt_recording() { return !g_is_shut && !recording().empty(); }
 bool nt_is_noted(std::string_view url) {
   if (g_notes < 0) return false;
   // Only files. What a page has inside may hold a person's tokens, and goes by the address of the page.
@@ -234,7 +235,7 @@ void sha256(const uint8_t *s, size_t len, bool quick, uint8_t *out) {
 
 bool nt_has_code() {
   Saved &s = saved();
-  if (s.entries.empty()) return false;
+  if (g_is_shut || s.entries.empty()) return false;
   // Asked here because it starts V8, which a browser without pages puts off.
   if (s.fits < 0) s.fits = s.tag == nt_v8_code_tag();
   return s.fits > 0;
@@ -280,6 +281,7 @@ void nt_v8_code_build(nt_v8_text *out) { *out = {NT_V8_BUILD, sizeof NT_V8_BUILD
 void nt_v8_code_record(const uint8_t *folder, size_t len) { recording().assign(reinterpret_cast<const char *>(folder), len); }
 void nt_v8_code_note(int32_t fd) { g_notes = fd; }
 int32_t nt_v8_code_notes(void) { return g_notes; }
+void nt_v8_code_shut(void) { g_is_shut = true, g_notes = -1; }
 void nt_v8_code_recording(nt_v8_text *out) { *out = {recording().data(), recording().size()}; }
 void nt_v8_code_open(int32_t fd, uint32_t tag, const uint8_t *entries, size_t len) {
   Saved &s = saved();

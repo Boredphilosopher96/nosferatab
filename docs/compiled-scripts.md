@@ -17,8 +17,11 @@ nosferatab compile --clear                      # forgets everything
 Long means 16 kB or more. Scripts are looked up by SHA-256 of their text, so after an app change nothing needs clearing.
 
 **What is never kept by itself:** scripts inside a page, and those whose address doesn't end in a script's extension
-(`.js`, `.mjs`, `.ts` and the like), since servers put tokens into them. Browsers with a profile, with vault secrets or
-without a [sandbox](../SECURITY.md) keep nothing; the last also use nothing unless `NOSFERATAB_COMPILED=1` is set.
+(`.js`, `.mjs`, `.ts` and the like), since servers put tokens into them. 
+
+**Who stays out.** Browsers with a profile, with vault secrets or with a copied login (`--state`, the tool `session`) neither
+keep nor use anything, the last from the moment they get it. Cookies that a test sets itself, as with Playwright's
+`storageState`, don't count as one. Browsers without a [sandbox](../SECURITY.md) keep nothing, and use something only with `NOSFERATAB_COMPILED=1`.
 `nosferatab compile` also takes scripts inside pages.
 
 **What it gains.** A Playwright worker keeps its browser for all its tests, so a suite gains 180 ms once per worker: 12
@@ -31,12 +34,13 @@ instead of 50 (3 workers, 2 runs of 14 tests against 3).
 V8 doesn't verify bytecode, so whoever chooses it controls the process: the file must never hold bytecode a page had a hand
 in. Browsers write only notes (script text and where called functions begin), into a file that was opened before the
 sandbox closed. A process that runs no page compiles that text in its own sandbox (one folder, no network) and seals the result. A lying note can only
-make the wrong function compile early. What remains is a bug in V8's parser, which every page reaches anyway.
+make the wrong function compile early. What remains is a bug in V8's parser, which every page reaches anyway. It could not reach a
+browser with a login, since those take no kept code.
 
 ## The file
 
 `compiled/scripts` in the data folder, key in `compiled/key`. Folder 0700, files 0600, single-link, opened without following
-links (`native/guard`). Under 64 MB, at most 512 entries.
+links (`native/guard`). Under 64 MB, at most 512 entries: new ones come first, and the oldest leave.
 
 | Bytes | |
 | --- | --- |
