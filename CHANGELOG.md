@@ -21,7 +21,7 @@ Compared with 0.1.9:
 - **Charts drawn with React**, such as Recharts with 5,000 points, update in about 15% less time. Looking for a name in a
   long list (`includes`, `indexOf`) takes a fifth less.
 - **JPEG pictures** (`canvas.toBlob`, `toDataURL`) are written in a third to a half of the time, with the same bytes.
-- **Plotly** with 10,000 points redraws in less than a third of the time. Resizing its line chart after use takes a sixth less.
+- **Plotly** with 10,000 points redraws in less than a third of the time. Resizing its line chart after use takes a fifth less.
 - **Editors that watch their own changes**, such as Quill: reading `MutationObserver` records and changing a watched tree
   take about half the time.
 - **Animations while a test waits for its own script** (`page.evaluate`) go as fast as the page draws them. Panning a graph in

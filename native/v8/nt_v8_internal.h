@@ -394,7 +394,8 @@ struct Place { std::string url, function; };
 struct Names {
   std::vector<v8::Global<v8::String>> plain, upper;  // by atom
   // The other way, for the names of attributes that scripts ask for. An open table, by V8's own hash.
-  struct Asked { v8::Global<v8::String> text; int hash = 0; uint32_t atom[2] = {}; };  // atom[1] is for HTML elements
+  // atom[1] is for HTML elements. As a selector the text may also be the name of a tag or a class, see nt_v8_learn_selector.
+  struct Asked { v8::Global<v8::String> text; int hash = 0; uint32_t atom[2] = {}, wanted = 0, bound = 0; };
   std::vector<Asked> asked;
   size_t asked_count = 0;
   StyleWords words;
