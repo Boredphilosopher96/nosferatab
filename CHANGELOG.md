@@ -29,6 +29,14 @@
 - **New for agents:** the tool `script` runs a short script of user actions and reads, with loops and conditions, in one call.
 - **Faster:** Playwright's traces with snapshots look only at what changed. A traced test on a long page takes half the time
   and CPU, and the snapshots are the same. Known are the scripts of Playwright 1.61 to 1.67; others run as before.
+- **Faster:** editors with long documents. With 500 paragraphs, typing, moving, copying and pasting in Lexical and ProseMirror
+  take about a third of 0.1.8's time, in Quill, Slate and TinyMCE 53 to 63%; in a `textarea` with 3,000 lines 15%.
+- **Fixed:** a page may read the clipboard while a key pastes, as in Chromium. Monaco does.
+- **Fixed:** what a page puts off while a key is pressed waits until the next frame, as in Chromium, and not until the keys
+  pause. TinyMCE lost the text of a long document when it was cut and pasted quickly.
+- **Fixed:** promises of `navigator.clipboard` settle in a later task, as in Chromium.
+- **Fixed:** what is copied or cut is read after the page heard of it, as in Chromium. A `copy` listener that changed the
+  selection had no effect, and a field that it turned into a password field was copied.
 - **Fixed:** each step of a drag has a frame of its own, as in Chromium. A page that looks at the mouse in frames could miss a
   quick drag. In tldraw a right-click drag then opened the menu in 2 to 3 of 60 runs.
 

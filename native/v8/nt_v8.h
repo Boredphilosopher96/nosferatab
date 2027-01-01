@@ -146,6 +146,9 @@ enum { NT_V8_TRACE_ASK, NT_V8_TRACE_KEEP, NT_V8_TRACE_LOSE, NT_V8_TRACE_NUMBER, 
 #define NT_V8_TEXT_CONTENT 0x003u
 #define NT_V8_CONTAINS 0x012u
 #define NT_V8_GET_ROOT_NODE 0x015u
+/* The step of a TreeWalker: from which node, below which root, which kinds, and whether to pass by what is below the
+ * first. */
+#define NT_V8_NEXT_NODE 0x5609u
 /* `childNodes`. The operations below it read one thing of a node. */
 #define NT_V8_CHILD_NODES 0x00au
 #define NT_V8_SHADOW_ROOT 0x221u
