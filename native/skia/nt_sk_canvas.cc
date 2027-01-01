@@ -174,6 +174,7 @@ struct Canvas {
   uint64_t used = 0;  // when `pixels` were asked for last
   sk_sp<SkImage> still;  // a copy, which has no surface
   bool opaque = false, floats = false;
+  bool pale = false;  // `putImageData` wrote to it, which leaves its alpha even on a canvas without
   bool low_first = false, solid = false;  // the lowest row is the first; WebGL without alpha
   std::vector<State> states{State{}};
   void forget() {
@@ -515,9 +516,30 @@ sk_sp<SkImageFilter> filter_at(const uint8_t *p, size_t n) {
 // Modes in which what is not drawn on changes too.
 bool whole(SkBlendMode m) { return m == SkBlendMode::kSrcIn || m == SkBlendMode::kSrcOut || m == SkBlendMode::kDstIn || m == SkBlendMode::kDstATop; }
 
+// A context without alpha stays solid in Chromium, whatever the mode takes away. Skia's surfaces don't see to that.
+struct Solid {
+  Canvas &c;
+  ~Solid() {
+    const SkBlendMode m = c.states.back().blend;
+    if (!c.opaque || c.pale || !(whole(m) || m == SkBlendMode::kDstOut || m == SkBlendMode::kXor || m == SkBlendMode::kSrc)) return;
+    c.surface->notifyContentWillChange(SkSurface::kRetain_ContentChangeMode);
+    SkPixmap px;
+    if (!c.surface->peekPixels(&px)) return;
+    for (int y = 0; y < px.height(); y++) {
+      if (c.floats) {
+        auto *p = static_cast<uint64_t *>(px.writable_addr(0, y));
+        for (int x = 0; x < px.width(); x++) p[x] = (p[x] & ~(uint64_t(0xffff) << 48)) | uint64_t(0x3c00) << 48;  // 1
+      } else {
+        auto *p = static_cast<uint32_t *>(px.writable_addr(0, y));
+        for (int x = 0; x < px.width(); x++) p[x] |= 0xff000000;
+      }
+    }
+  }
+};
 // Calls `draw(canvas, paint)` for the shadow and then for the shape itself.
 template <class F>
 void shape(Canvas &c, SkPaint paint, bool is_image, F draw) {
+  Solid solid{c};
   SkCanvas &k = *c.surface->getCanvas();
   const State &s = c.states.back();
   SkMatrix m = k.getTotalMatrix();
@@ -705,7 +727,8 @@ void run(Canvas &c, uint32_t op, const uint8_t *p, size_t n) {
         if (!i) break;
         const SkRect wide = m.mapRect(to);
         std::optional<SkIRect> on;
-        if (is_canvas(id) && !c.floats && i->imageInfo().bytesPerPixel() == 4 && wide.width() * wide.height() > kLeastReach) on = reach(s, canvas_ink(id, *i), m, from, to, q.isAntiAlias(), how);
+        // `putImageData` can leave clear pixels on a canvas that Skia takes for solid.
+        if (is_canvas(id) && !c.floats && !i->isOpaque() && i->imageInfo().bytesPerPixel() == 4 && wide.width() * wide.height() > kLeastReach) on = reach(s, canvas_ink(id, *i), m, from, to, q.isAntiAlias(), how);
         if (on) {
           k.save();
           k.resetMatrix();
@@ -734,6 +757,7 @@ void run(Canvas &c, uint32_t op, const uint8_t *p, size_t n) {
     }
     case kPixels: {  // x y w h, then R G B A that is not premultiplied
       SkImageInfo info = page_info(word(p, 2) & 0xffffff, word(p, 3), word(p, 2) >> 24);
+      c.pale = true;
       c.surface->writePixels(SkPixmap(info, p + 16, info.minRowBytes()), int32_t(word(p, 0)), int32_t(word(p, 1)));
       break;
     }
@@ -999,6 +1023,7 @@ uint32_t nt_sk_canvas_write(uint32_t id, uint64_t at, size_t len, uint32_t width
     c->forget();
     const auto *from = reinterpret_cast<const uint8_t *>(uintptr_t(at)) + size_t(part[1]) * stride + size_t(part[0]) * each;
     const int64_t x = int64_t(part[4]) + part[0], y = int64_t(part[5]) + part[1];
+    c->pale = true;
     c->surface->writePixels(SkPixmap(page_info(uint32_t(part[2]), uint32_t(part[3]), format), from, stride), int(x), int(y));
   }
   nt_sk_drew();
