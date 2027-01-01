@@ -4666,16 +4666,13 @@ void nt_v8_init(const uint8_t *flags, size_t flags_len, int32_t workers) {
     // Here for every way to start V8, since bytecode is only good for the settings that it was made with.
     // V8 begins with half a megabyte for new objects, so a page's own were copied by some small
     // collections before it closed. With 4 MB they are garbage by then. V8 takes the memory as it fills.
-    // Nothing goes straight to the old generation because its like lived long before. An app's data does
-    // until the next update. Once old, dead rows keep the new ones that they point to, and those get old
-    // too. V8 has dropped this by 16.1, so the flag goes at that pin.
     // Pages that a collection empties go back to the system after 2 to 4 s, not 8 to 16. A busy page
     // collects every few seconds and would hold as many empty pages as full ones. See also nt_v8_empty_pool.
     // V8's threads would run a task each to free what they compiled with. The page's own thread does it as cheaply.
     // V8 remembers which functions it optimized, and does so again after 30 calls in each new frame, although code and
     // feedback of the last one are gone. A suite with a frame per file compiled the same functions 11 times over. So a
     // frame earns it anew, after 1,000 calls as on Android, not 400. Loops still count for themselves.
-    v8::V8::SetFlagsFromString("--min-semi-space-size=4 --no-allocation-site-pretenuring --memory-pool-timeout=2 --no-maglev-destroy-on-background "
+    v8::V8::SetFlagsFromString("--min-semi-space-size=4 --memory-pool-timeout=2 --no-maglev-destroy-on-background "
                                "--no-profile-guided-optimization --invocation-count-for-maglev=1000");
     if (flags_len) v8::V8::SetFlagsFromString(reinterpret_cast<const char *>(flags), flags_len);
 #ifdef __linux__
