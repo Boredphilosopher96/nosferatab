@@ -30,6 +30,7 @@ Compared with 0.1.9:
   instead of 79.
 - **Pages full of endless animations:** each command of a test used to move all of them on. Filling a field next to 25 moving
   elements takes 4 ms instead of 9, pressing a key 3 instead of 10.
+- **Apps that place things by themselves** (`transform` on every box, then reading where they are): a quarter less time.
 
 Fixed, now as in Chromium:
 
@@ -37,6 +38,7 @@ Fixed, now as in Chromium:
   after a shortcut.
 - Arrow Up and Down in Lexical, ProseMirror and TinyMCE could end one letter beside Chromium's place.
 - Arrow Right at the end of a text that ends with a space moved the caret back by one.
+- A key right after filling a field waited behind the timers of a busy page. In Chromium it goes first.
 - A page and the documents in its frames are drawn at the same moment. They could be up to a frame apart.
 
 ## 0.1.9
