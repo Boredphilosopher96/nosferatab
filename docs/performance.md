@@ -151,8 +151,6 @@ not apply:
 - **Traces that pass over what they saw** (`agent/driver/tracing.blood`): Playwright's snapshot script walks the whole document
   three times for each action. Recognized by its text, it asks one thing of each part and skips those without a change: 0.3
   instead of 4 ms on 6,800 nodes. The snapshots stay the same, which `trace.spec.ts` in harness/playwright checks.
-- **What moves stands still between two frames** (`look_moment` in loop.blood), as in Chromium: a command within 16.7 ms of
-  the last frame doesn't style everything that moves again.
 - **Thin LTO**: Blood inlines nothing across files without `--lto thin`, which saves 14 to 23% of instructions. `--pgo`
   adds nothing.
 
