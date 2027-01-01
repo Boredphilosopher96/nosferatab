@@ -186,8 +186,9 @@ typedef struct { float x, y, w, h; uint32_t kind; } nt_sk_part;
 NT_API uint32_t nt_sk_pdf_open(const uint8_t *title, size_t len, const nt_sk_part *parts, size_t count, uint32_t outline, uint32_t limit_ms);
 /* Begins a page of this size in points. */
 NT_API int32_t nt_sk_pdf_page(uint32_t pdf, float w, float h);
-/* Draws the part of a list inside of `from` on the page, with its corner at `x`, `y` and `scale` points for a px. */
-NT_API int32_t nt_sk_pdf_draw(uint32_t pdf, const uint8_t *list, size_t len, const nt_sk_rect *from, float x, float y, float scale);
+/* Draws the part of a list inside of `from` on the page, with its corner at `x`, `y` and `scale` points for a px.
+ * Lists of one file with the same `stamp` are equal, unless that is 0. */
+NT_API int32_t nt_sk_pdf_draw(uint32_t pdf, const uint8_t *list, size_t len, uint32_t stamp, const nt_sk_rect *from, float x, float y, float scale);
 /* Ends the file and returns its size, or 0. Then `read` copies it and forgets it. */
 NT_API size_t nt_sk_pdf_end(uint32_t pdf);
 NT_API void nt_sk_pdf_read(uint32_t pdf, uint8_t *out, size_t cap);
