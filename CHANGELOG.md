@@ -13,11 +13,25 @@
 - **Fixed:** the date and time fields' icons are no longer requests that a page's service worker or a test can see.
 - **Fixed:** a download that Playwright refuses begins and is canceled, as in Chromium.
 - Tests can set the insets of a phone's notch (`Emulation.setSafeAreaInsetsOverride`).
+- **Faster:** a new browser context takes files that can't have changed from an earlier one, instead of downloading them for
+  every test: those marked `immutable`, and scripts, style sheets and fonts with a digest in the name, as webpack and Vite
+  write them. Such a file comes after the data that the page asked for before it, as a download would, but no later than its
+  download took. Playwright sees ordinary requests. `--no-early-requests` turns it off.
+- **Faster:** `getBBox` and its kin measure only the element asked about, not every SVG of the page, and running SMIL
+  animations no longer resolve styles that they replace.
+- **Tables and grids of 100,000 rows:** scrolling, hovering and sorting take 10 to 30% less processor time in AG Grid, Ant Design
+  and TanStack Table.
+- **Charts:** moving the mouse over an SVG chart of 5,000 to 10,000 shapes takes a half to a fifth of the time, and drawing it
+  again a third less.
+- **Styles set by scripts** (`transform`, colors, `var()`, `display`) take as little as a sixth of the time.
 - **Fixed:** each step of a drag has a frame of its own, as in Chromium. A page that looks at the mouse in frames could miss a
   quick drag. In tldraw a right-click drag then opened the menu in 2 to 3 of 60 runs.
-- **Faster:** the first layout of a large page. One of 2,000 cards takes 69 ms instead of 90.
-- **Faster:** a page with a button or a field was styled again from nothing for each web font that arrived. A page of the
-  Node.js documentation now loads in 159 ms instead of 244.
+- **Large pages load faster:** striped tables no longer count their rows anew for each cell, elements whose ids no rule names
+  share their styles, and large style sheets are read in less time. Content that `content-visibility` skips gets no boxes until
+  something asks for it. A button or field no longer makes the page start its styles over for each web font.
+- **Pages from far away need fewer round trips:** fonts and backgrounds are asked for while a script still loads, `103 Early
+  Hints` and `preconnect` count, urgent files go first, and TLS 1.2 connects in one round trip less.
+- **Fixed:** a faded box with a fixed or absolute one in it, inside of a box that scrolls, stopped the next picture for ever.
 
 ## 0.1.8
 

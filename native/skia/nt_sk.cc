@@ -721,8 +721,9 @@ void set_pen(SkPaint &paint, const uint8_t *p) {
   paint.setStrokeJoin(static_cast<SkPaint::Join>(word(p, 7)));
   paint.setStrokeMiter(number(p, 8));
 }
-// What there is to fill may be known already, from `LongPath`.
-void draw_shape(SkCanvas &canvas, const uint8_t *p, size_t n, const SkPath *known = nullptr) {
+// The path may be known already, from `LongPath`, or even what there is to fill.
+struct KnownPath { const SkPath *path = nullptr; bool is_line = false; };
+void draw_shape(SkCanvas &canvas, const uint8_t *p, size_t n, KnownPath known = {}) {
   uint32_t flags = word(p, 0), dashes = word(p, 10);
   size_t at = shape_start(p), shades = 11 + dashes;
   SkPaint paint;
@@ -738,7 +739,7 @@ void draw_shape(SkCanvas &canvas, const uint8_t *p, size_t n, const SkPath *know
     paint.setShader(shape_pattern(p + shades * 4));
     if (!paint.getShader()) return;
   }
-  if (known) return canvas.drawPath(*known, paint);
+  if (known.path && !known.is_line) return canvas.drawPath(*known.path, paint);
   if (flags & kShapeStroke) {
     set_pen(paint, p);
     if (dashes) {
@@ -755,6 +756,7 @@ void draw_shape(SkCanvas &canvas, const uint8_t *p, size_t n, const SkPath *know
     canvas.drawGlyphs({g.ids.data(), g.ids.size()}, {g.at.data(), g.at.size()}, {0, 0}, font, paint);
     return;
   }
+  if (known.path) return nt_sk_draw_stroke(canvas, *known.path, paint);
   SkPath path = path_at(p, at, n, flags & kShapeEvenOdd ? 1 : 0);
   // Skia has its own ways to draw these two, which Blink uses.
   bool alone = at < n && at + 1 + kVerbWords[word(p, at)] == n;
@@ -1447,19 +1449,24 @@ class Reach {
 // made once for all tiles, by the first thread that needs it.
 class LongPath {
  public:
-  LongPath(const uint8_t *p, size_t n, const SkMatrix &m) : p_(p), n_(n), m_(m) {}
-  static bool fits(const uint8_t *p, size_t n, const SkMatrix &m) {
-    constexpr size_t kLong = 100;
-    if (word(p, 0) & kShapeText || n - shape_start(p) < kLong) return false;
-    // Skia draws a line of up to 1 px by other means, and dashes depend on what is seen.
-    return !(word(p, 0) & kShapeStroke) || (!word(p, 10) && !m.hasPerspective() && m.getMinScale() * number(p, 5) > 1.01f);
+  LongPath(const uint8_t *p, size_t n, const SkMatrix &m, std::optional<SkRect> reach) : p_(p), n_(n), m_(m), reach_(reach) {
+    // Skia draws a line of up to 1 px by other means, and dashes depend on what is seen. Of those only the path is shared.
+    is_line_ = word(p, 0) & kShapeStroke && (word(p, 10) || m.hasPerspective() || !(m.getMinScale() * number(p, 5) > 1.01f));
   }
+  static bool fits(const uint8_t *p, size_t n) {
+    constexpr size_t kLong = 100;
+    return !(word(p, 0) & kShapeText) && n - shape_start(p) >= kLong;
+  }
+  bool is_line() const { return is_line_; }
+  // What Reach::of says.
+  const std::optional<SkRect> &reach() const { return reach_; }
   // Makes it, unless another thread has begun to. So threads that need the same ones share the work.
   void begin() const { if (!begun_.exchange(true)) get(); }
   const SkPath &get() const {
     std::call_once(once_, [this] {
       path_ = path_at(p_, shape_start(p_), n_, word(p_, 0) & kShapeEvenOdd ? 1 : 0);
-      if (!(word(p_, 0) & kShapeStroke)) return;
+      path_.getBounds();  // so that no two threads work them out
+      if (is_line_ || !(word(p_, 0) & kShapeStroke)) return;
       SkPaint pen;
       set_pen(pen, p_);
       SkPathBuilder outline;
@@ -1477,6 +1484,8 @@ class LongPath {
   const uint8_t *p_;
   size_t n_;
   SkMatrix m_;
+  std::optional<SkRect> reach_;
+  bool is_line_;
   mutable std::atomic<bool> begun_ = false;
   mutable std::once_flag once_;
   mutable SkPath path_;
@@ -1535,8 +1544,10 @@ struct Drawing {
         draw(canvas, op, p, n);
       } else if (opens(op)) {
         canvas.save();
-      } else if (SkMatrix m = canvas.getTotalMatrix(); op == kShape && LongPath::fits(p, n, m)) {
-        if (SkRect r; !Reach::of(op, p, n, r) || !canvas.quickReject(r)) paths.emplace(p, std::make_unique<LongPath>(p, n, m));
+      } else if (SkMatrix m = canvas.getTotalMatrix(); op == kShape && LongPath::fits(p, n)) {
+        SkRect r;
+        bool is_known = Reach::of(op, p, n, r);
+        if (!is_known || !canvas.quickReject(r)) paths.emplace(p, std::make_unique<LongPath>(p, n, m, is_known ? std::optional(r) : std::nullopt));
       }
     }
   }
@@ -1546,10 +1557,17 @@ struct Drawing {
   }
 };
 thread_local const Drawing *drawing_now = nullptr;
-const SkPath *known_path(const uint8_t *p) {
-  if (!drawing_now) return nullptr;
+const LongPath *long_path(const uint8_t *p) {
+  if (!drawing_now || drawing_now->paths.empty()) return nullptr;
   auto it = drawing_now->paths.find(p);
-  return it == drawing_now->paths.end() ? nullptr : &it->second->get();
+  return it == drawing_now->paths.end() ? nullptr : it->second.get();
+}
+// Reach::of, once for all tiles where that looks at many points.
+bool reach_of(uint32_t op, const uint8_t *p, size_t n, SkRect &out) {
+  const LongPath *known = op == kShape && LongPath::fits(p, n) ? long_path(p) : nullptr;
+  if (!known) return Reach::of(op, p, n, out);
+  if (known->reach()) out = *known->reach();
+  return known->reach().has_value();
 }
 Table<Drawing> &drawings() { static auto *t = new Table<Drawing>; return *t; }
 
@@ -1567,7 +1585,7 @@ class Cull {
   bool skips(uint32_t op, const uint8_t *p, size_t n, bool exact = false) {
     if (is_clear(op, p)) return true;
     SkRect &r = last_;
-    if (!Reach::of(op, p, n, r)) {
+    if (!reach_of(op, p, n, r)) {
       moved_ = true, r = SkRect::MakeLTRB(-1e9f, -1e9f, 1e9f, 1e9f);
       return false;
     }
@@ -2107,8 +2125,8 @@ bool draw_part(const uint8_t *list, size_t words, const SkPixmap &out, int64_t x
       }
       size_t from = at + 1 + (head >> 8);
       draw_plane_at(*canvas, p, head >> 8, list + from * 4, std::min(start(i), words) - from);
-    } else if (const SkPath *known = op == kShape && !planes_around ? known_path(p) : nullptr) {
-      draw_shape(*canvas, p, head >> 8, known);
+    } else if (const LongPath *known = op == kShape && !planes_around ? long_path(p) : nullptr) {
+      draw_shape(*canvas, p, head >> 8, {&known->get(), known->is_line()});
     } else {
       draw(*canvas, op, p, head >> 8);
       if (framed) framed->follow(op, p, head >> 8);

@@ -292,23 +292,42 @@ priv fn record_call(mut x: nt.canvas.Context, w: Waited, records: [Arg], text: v
     }
     match op {
         CTX_FILL_RECT | CTX_FILL => {
-            if x.state.styles[nt.canvas.FILL] is .Paint(_) || op == CTX_FILL && w.count > 0 { return false }
-            if op == CTX_FILL { x.fill(.None, false) } else { x.fill_rect(v[0], v[1], v[2], v[3]) }
+            if x.state.styles[nt.canvas.FILL] is .Paint(_) { return false }
+            if op == CTX_FILL_RECT { x.fill_rect(v[0], v[1], v[2], v[3]) } else {
+                let .Some(even_odd) = plain_rule(w, text[from..to]) else { return false }
+                if w.count > 0 && !x.words.is_empty() { return false }
+                x.fill(.None, even_odd)
+            }
         }
         CTX_STROKE_RECT | CTX_STROKE => {
             if x.state.styles[nt.canvas.STROKE] is .Paint(_) || op == CTX_STROKE && w.count > 0 { return false }
             if op == CTX_STROKE { x.stroke(.None) } else { x.stroke_rect(v[0], v[1], v[2], v[3]) }
         }
-        CTX_FILL_STYLE | CTX_STROKE_STYLE => {
+        CTX_CLIP => {
+            let .Some(even_odd) = plain_rule(w, text[from..to]) else { return false }
+            x.clip(.None, even_odd)
+        }
+        CTX_FILL_STYLE | CTX_STROKE_STYLE | CTX_SHADOW_COLOR => {
             // Every other way to write a color can refer to the element's own.
             let bytes: [u8] = text
             let .Some(color) = nt.canvas.plain_color(bytes[from..to]) else { return false }
-            x.set_color(if op == CTX_FILL_STYLE { nt.canvas.FILL } else { nt.canvas.STROKE }, nt.canvas.Ink.of(color))
+            if op == CTX_SHADOW_COLOR {
+                if x.state.shadow == nt.canvas.Ink.of(color) { return true }
+                x.state.shadow = nt.canvas.Ink.of(color)
+                x.send_shadow()
+            } else { x.set_color(if op == CTX_FILL_STYLE { nt.canvas.FILL } else { nt.canvas.STROKE }, nt.canvas.Ink.of(color)) }
         }
         _ if is_recorded(op) => context_call(mut x, op, v, w.count, text[from..to])
         _ => { return false }
     }
     true
+}
+
+/// Whether a waiting `fill()` or `clip()` of the context's own path goes by the even-odd rule. None for other arguments.
+priv fn plain_rule(w: Waited, word: view str) -> Option<bool> {
+    if w.count == 0 { return .Some(false) }
+    if w.count > 1 || w.kinds & 3 != 3 { return .None }
+    match word { "nonzero" => .Some(false), "evenodd" => .Some(true), _ => .None }
 }
 
 priv fn is_recorded(op: u32) -> bool {
@@ -340,29 +359,33 @@ priv fn context_call(mut x: nt.canvas.Context, op: u32, all: [f64; 12], count: u
         CTX_ALPHA => x.set_alpha(v)
         CTX_BLEND => x.set_blend(word)
         CTX_LINE_WIDTH | CTX_MITER => {
-            if !(v > 0.0) || !std.f64.is_finite(v) { return }
+            if !(v > 0.0) || !std.f64.is_finite(v) || v == (if op == CTX_MITER { x.state.miter } else { x.state.width }) { return }
             if op == CTX_MITER { x.state.miter = v } else { x.state.width = v }
             x.send_line()
         }
         CTX_LINE_CAP | CTX_LINE_JOIN => {
+            let before = (x.state.cap, x.state.join)
             for i in 0u64..3 {
                 if op == CTX_LINE_CAP && CAPS[i] == word { x.state.cap = i.to_u32() }
                 if op == CTX_LINE_JOIN && JOINS[i] == word { x.state.join = i.to_u32() }
             }
-            x.send_line()
+            // Many libraries set the whole state before each shape.
+            if (x.state.cap, x.state.join) != before { x.send_line() }
         }
         CTX_DASH_OFFSET => {
-            if !std.f64.is_finite(v) { return }
+            if !std.f64.is_finite(v) || v == x.state.dash_offset { return }
             x.state.dash_offset = v
             x.send_dash()
         }
         CTX_SET_DASH => x.set_dash(all[0..count])
         CTX_SHADOW_X | CTX_SHADOW_Y | CTX_SHADOW_BLUR => {
             if !std.f64.is_finite(v) || op == CTX_SHADOW_BLUR && v < 0.0 { return }
+            if v == (if op == CTX_SHADOW_X { x.state.shadow_x } else if op == CTX_SHADOW_Y { x.state.shadow_y } else { x.state.shadow_blur }) { return }
             if op == CTX_SHADOW_X { x.state.shadow_x = v } else if op == CTX_SHADOW_Y { x.state.shadow_y = v } else { x.state.shadow_blur = v }
             x.send_shadow()
         }
         CTX_SMOOTH => {
+            if x.state.smooth == (v != 0.0) { return }
             x.state.smooth = v != 0.0
             x.send_smoothing()
         }
@@ -886,6 +909,17 @@ priv fn note_lang(mut p: nt.page.Page, i: u64, mut work: nt.canvas.TextWork) {
     work.lang_from = from
 }
 
+/// Finds the direction of the text, for the same reason.
+priv fn note_rtl(mut p: nt.page.Page, i: u64, mut work: nt.canvas.TextWork) {
+    let node = p.canvases.all[i].node.node
+    let own = p.canvases.with(i, { mut x => x.state.rtl }) ?? .None
+    // A style can say it as well, and changes on its own.
+    let is_fixed = own.is_none() && style_at(p, i) is .None
+    if is_fixed && work.rtl_from == (node, p.doc.version()) { return }
+    work.rtl = own ?? is_rtl(mut p, i)
+    work.rtl_from = if is_fixed { (node, p.doc.version()) } else { (nt.base.NodeId.none(), 0) }
+}
+
 /// Shapes the text as one line into the first of `work.runs`, and answers how many it took, how wide the
 /// line is, and the metrics of its font.
 priv fn shape_line(mut p: nt.page.Page, i: u64, line: view str, rtl: bool, mut work: nt.canvas.TextWork) -> (u64, f64, nt.text.LineMetrics) needs { nt.text.Shaper } {
@@ -991,7 +1025,8 @@ priv fn text_line_2d(mut p: nt.page.Page, i: u64, op: u32, args: [Arg], line: vi
     let limited = arg(args, 3).kind == NUMBER
     let most = num(args, 3)
     if op != CTX_MEASURE && (!is_finite(args, 3) || limited && (!std.f64.is_finite(most) || most <= 0.0)) { return }
-    let rtl = is_rtl(mut p, i)
+    note_rtl(mut p, i, mut work)
+    let rtl = work.rtl
     let (used, width, m) = shape_line(mut p, i, line, rtl, mut work)
     let (align, baseline, size) = p.canvases.with(i, { mut k => (k.state.align, k.state.baseline, k.state.font.size.to_f64()) }) ?? (.Start, .Alphabetic, 10.0)
     let shift = baseline_shift(baseline, m, size)
@@ -1056,9 +1091,14 @@ priv fn read_pixels(mut p: nt.page.Page, c: Call, i: u64, args: [Arg]) needs { J
     let format = num(args, 4).to_u32_sat() & nt.canvas.FORMAT
     let each: u64 = if format & nt.canvas.FLOATS != 0 { 8 } else { 4 }
     let image = p.draw_canvas(i)
-    let pixels = Vec.filled<u8>(area.w.to_u64() * area.h.to_u64() * each, 0)
-    if image != nt.canvas.NO_IMAGE { let _ = nt.paint.Raster.read_canvas(image, area, format, mut pixels) }
-    else if p.canvases.with(i, { mut x => x.opaque }) ?? false {
+    let size = area.w.to_u64() * area.h.to_u64() * each
+    if image != nt.canvas.NO_IMAGE {
+        let (made, room) = Js.new_bytes(c.world, size)
+        if room.len > 0 { let _ = nt.paint.Raster.read_canvas_to(image, area, format, room) }
+        return ret_own(made)
+    }
+    let pixels = Vec.filled<u8>(size, 0)
+    if p.canvases.with(i, { mut x => x.opaque }) ?? false {
         // 1.0 is 0x3c00 in 16 bits.
         for at in 0..pixels.len() / each {
             if each == 4 { pixels[at * 4 + 3] = 255 } else { pixels[at * 8 + 7] = 0x3c }
@@ -1067,15 +1107,18 @@ priv fn read_pixels(mut p: nt.page.Page, c: Call, i: u64, args: [Arg]) needs { J
     ret_own(Js.bytes(c.world, pixels))
 }
 
+/// Bytes of pixels from which on it's quicker to draw what waits than to copy them behind it.
+priv const LARGE_PICTURE: u64 = 1 << 16
+
 /// The pixels, their width and height, where they go, the part of them to write, and their format.
-priv fn write_pixels(mut p: nt.page.Page, i: u64, args: [Arg]) needs { Js } {
-    let pixels: Vec<u8> = []
-    if !Js.read_bytes(Value { raw: arg(args, 0).handle }, mut pixels) { return }
+priv fn write_pixels(mut p: nt.page.Page, i: u64, args: [Arg]) needs { Js, nt.paint.Raster } {
+    let given = Value { raw: arg(args, 0).handle }
+    let .Some(room) = Js.room_of(given) else { return }
     let whole = [num(args, k).to_i32_sat() for k in 1u64..9]
     let (w, h) = (whole[0], whole[1])
     let format = num(args, 9).to_u32_sat() & nt.canvas.FORMAT
     let each: u64 = if format & nt.canvas.FLOATS != 0 { 8 } else { 4 }
-    if w <= 0 || h <= 0 || pixels.len() != w.to_u64() * h.to_u64() * each { return }
+    if w <= 0 || h <= 0 || room.len != w.to_u64() * h.to_u64() * each { return }
     let (dx, dy) = (whole[2], whole[3])
     let (cw, ch) = (p.canvases.all[i].width.to_i64(), p.canvases.all[i].height.to_i64())
     // Inside of the image, and of the canvas.
@@ -1085,6 +1128,15 @@ priv fn write_pixels(mut p: nt.page.Page, i: u64, args: [Arg]) needs { Js } {
     let y1 = std.num.min(std.num.clamp(whole[5].to_i64() + whole[7].to_i64(), 0, h.to_i64()), ch - dy.to_i64())
     if x1 <= x0 || y1 <= y0 { return }
     let part = nt.base.PxRect { x: x0.to_i32(), y: y0.to_i32(), w: (x1 - x0).to_i32(), h: (y1 - y0).to_i32() }
+    if room.len >= LARGE_PICTURE {
+        // Whatever was drawn below it is gone.
+        if part.w.to_i64() == cw && part.h.to_i64() == ch { let _ = p.canvases.with(i, { mut x => x.start_covered() }) }
+        let _ = p.canvases.with(i, { mut x => x.forget_pixels(dx, dy, part) })
+        p.write_canvas(i, room, w.to_u32(), part, dx, dy, format)
+        return
+    }
+    let pixels: Vec<u8> = []
+    if !Js.read_bytes(given, mut pixels) { return }
     let _ = p.canvases.with(i, { mut x => x.put_pixels(pixels, w.to_u64() * each, dx, dy, part, format) })
 }
 

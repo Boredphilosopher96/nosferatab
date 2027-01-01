@@ -146,6 +146,11 @@ NT_API uint32_t nt_sk_canvas_draw(uint32_t canvas, const uint8_t *list, size_t l
 /* R G B A, not premultiplied. What lies outside the canvas is transparent black. `len` is w * h * 4,
  * or twice that for a `format` of half floats. */
 NT_API int32_t nt_sk_canvas_read(uint32_t canvas, int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t format, uint8_t *out, size_t len);
+/* The same into memory that nt_v8_new_bytes made. */
+NT_API int32_t nt_sk_canvas_read_to(uint32_t canvas, int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t format, uint64_t at, size_t len);
+/* Copies a part of a page's pixels, `width` in a row, at that address. Its six numbers are the part's x y w h, and where the
+ * whole goes. Answers as nt_sk_canvas_draw does. 0 when the part is not within the pixels. */
+NT_API uint32_t nt_sk_canvas_write(uint32_t canvas, uint64_t at, size_t len, uint32_t width, const int32_t *part, size_t numbers, uint32_t format);
 /* `kind` 0 PNG, 1 JPEG, 2 WebP. A quality outside of 0..1 asks for the default. Returns the size, and
  * writes what fits. When that isn't all, the same call again with more room gets the file at once. */
 NT_API size_t nt_sk_canvas_encode(uint32_t canvas, uint32_t kind, float quality, uint8_t *out, size_t cap);

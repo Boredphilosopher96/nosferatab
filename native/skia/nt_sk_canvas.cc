@@ -7,6 +7,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
@@ -30,6 +31,7 @@
 #include "nt_sk.h"
 #include "nt_sk_gl.h"
 #include "nt_sk_image.h"
+#include "nt_sk_png.h"
 #include "webp/encode.h"
 
 namespace {
@@ -168,11 +170,17 @@ struct Canvas {
   std::vector<uint8_t> list;
   bool encoded = false;  // while it had no pixels
   sk_sp<SkImage> now, pixels;  // dropped before drawing, or Skia would copy the pixels first
+  std::optional<SkIRect> ink;  // of `now`: where its pixels are that aren't clear
   uint64_t used = 0;  // when `pixels` were asked for last
   sk_sp<SkImage> still;  // a copy, which has no surface
   bool opaque = false, floats = false;
+  bool pale = false;  // `putImageData` wrote to it, which leaves its alpha even on a canvas without
   bool low_first = false, solid = false;  // the lowest row is the first; WebGL without alpha
   std::vector<State> states{State{}};
+  void forget() {
+    now = pixels = nullptr;
+    ink.reset();
+  }
 };
 struct Canvases {
   std::mutex lock;
@@ -192,6 +200,44 @@ std::shared_ptr<Canvas> canvas_of(uint32_t id) {
   std::lock_guard l(canvases().lock);
   auto r = canvases().rows.find(id);
   return r == canvases().rows.end() ? nullptr : r->second;
+}
+
+// The smallest rectangle with all pixels that aren't clear. Most pictures have some near each edge, and then it ends early.
+SkIRect ink_of(const SkPixmap &px) {
+  const int w = px.width(), h = px.height();
+  const auto row = [&](int y) { return static_cast<const uint32_t *>(px.addr(0, y)); };
+  // Eight at a time, which compilers turn into two or one of their wide instructions.
+  const auto first = [&](int y, int from, int to) {
+    const uint32_t *p = row(y);
+    int x = from;
+    for (; x + 8 <= to; x += 8) {
+      uint32_t any = 0;
+      for (int i = 0; i < 8; i++) any |= p[x + i];
+      if (any) break;
+    }
+    while (x < to && !p[x]) x++;
+    return x;
+  };
+  const auto last = [&](int y, int from, int to) {  // one past it, or `from`
+    const uint32_t *p = row(y);
+    int x = to;
+    for (; x - 8 >= from; x -= 8) {
+      uint32_t any = 0;
+      for (int i = 1; i <= 8; i++) any |= p[x - i];
+      if (any) break;
+    }
+    while (x > from && !p[x - 1]) x--;
+    return x;
+  };
+  int top = 0, bottom = h, left = w, right = 0;
+  while (top < h && first(top, 0, w) == w) top++;
+  if (top == h) return SkIRect::MakeEmpty();
+  while (first(bottom - 1, 0, w) == w) bottom--;
+  for (int y = top; y < bottom; y++) {
+    left = first(y, 0, left);
+    right = last(y, right, w);
+  }
+  return SkIRect::MakeLTRB(left, top, right, bottom);
 }
 
 // ---- checking
@@ -336,6 +382,40 @@ SkSamplingOptions sampling_for(uint32_t quality, const SkMatrix &all) {
   float area = std::fabs(all.getScaleX() * all.getScaleY() - all.getSkewX() * all.getSkewY());
   return sampling(area < 1 ? 2 : quality == 2 || all.getMinScale() <= 1 ? 1 : quality);
 }
+// Which pixels of the canvas an image can change, when only the part `ink` of it isn't clear. Fabric.js draws each of
+// its small shapes on a canvas of 256 by 256, turned. Skia would look at every one of those pixels.
+//
+// Nothing where that part doesn't say: the pixels must come out as without this, to the last bit. A clear one changes
+// nothing in the usual modes. Skia works out each row by itself, and also each pixel, but only where it goes through
+// its raster pipeline. Its older code counts on from the start of a row. The edges of a turned image get their soft
+// pixels from its outline, which a clip can move by a hair, so there must be nothing on them.
+std::optional<SkIRect> reach(const State &s, const SkIRect &ink, const SkMatrix &m, const SkRect &from, const SkRect &to, bool soft, const SkSamplingOptions &how) {
+  switch (s.blend) {
+    case SkBlendMode::kSrcOver: case SkBlendMode::kDstOver: case SkBlendMode::kSrcATop: case SkBlendMode::kDstOut: case SkBlendMode::kXor: case SkBlendMode::kPlus: break;
+    default: return {};
+  }
+  if (s.shadows() || s.filters || how.useCubic || how.mipmap != SkMipmapMode::kNone || m.hasPerspective()) return {};
+  if (ink.isEmpty()) return SkIRect::MakeEmpty();
+  const SkRect part = SkRect::Make(ink).makeOutset(1, 1);  // as far as the filter reaches
+  if (soft && !from.makeInset(1, 1).contains(part)) return {};
+  const SkRect all = SkMatrix::Concat(m, SkMatrix::RectToRectOrIdentity(from, to)).mapRect(part).makeOutset(1, 1);
+  if (!all.isFinite()) return {};
+  SkIRect on = all.roundOut();
+#if defined(__x86_64__)
+  const bool whole_rows = m.isScaleTranslate();
+#else
+  const bool whole_rows = true;
+#endif
+  if (whole_rows) {
+    on.fLeft = 0;
+    on.fRight = 1 << 16;
+  }
+  return on;
+}
+// Smaller than this it isn't worth a look.
+constexpr float kLeastReach = 64 * 32;
+SkIRect canvas_ink(uint32_t id, const SkImage &image);
+
 // which, kind, six numbers, then offset r g b a of every stop. Linear: x0 y0 x1 y1. Radial: x0 y0 r0
 // x1 y1 r1. Conic: angle, x, y.
 Style gradient_at(const uint8_t *p, size_t n) {
@@ -436,9 +516,30 @@ sk_sp<SkImageFilter> filter_at(const uint8_t *p, size_t n) {
 // Modes in which what is not drawn on changes too.
 bool whole(SkBlendMode m) { return m == SkBlendMode::kSrcIn || m == SkBlendMode::kSrcOut || m == SkBlendMode::kDstIn || m == SkBlendMode::kDstATop; }
 
+// A context without alpha stays solid in Chromium, whatever the mode takes away. Skia's surfaces don't see to that.
+struct Solid {
+  Canvas &c;
+  ~Solid() {
+    const SkBlendMode m = c.states.back().blend;
+    if (!c.opaque || c.pale || !(whole(m) || m == SkBlendMode::kDstOut || m == SkBlendMode::kXor || m == SkBlendMode::kSrc)) return;
+    c.surface->notifyContentWillChange(SkSurface::kRetain_ContentChangeMode);
+    SkPixmap px;
+    if (!c.surface->peekPixels(&px)) return;
+    for (int y = 0; y < px.height(); y++) {
+      if (c.floats) {
+        auto *p = static_cast<uint64_t *>(px.writable_addr(0, y));
+        for (int x = 0; x < px.width(); x++) p[x] = (p[x] & ~(uint64_t(0xffff) << 48)) | uint64_t(0x3c00) << 48;  // 1
+      } else {
+        auto *p = static_cast<uint32_t *>(px.writable_addr(0, y));
+        for (int x = 0; x < px.width(); x++) p[x] |= 0xff000000;
+      }
+    }
+  }
+};
 // Calls `draw(canvas, paint)` for the shadow and then for the shape itself.
 template <class F>
 void shape(Canvas &c, SkPaint paint, bool is_image, F draw) {
+  Solid solid{c};
   SkCanvas &k = *c.surface->getCanvas();
   const State &s = c.states.back();
   SkMatrix m = k.getTotalMatrix();
@@ -613,7 +714,7 @@ void run(Canvas &c, uint32_t op, const uint8_t *p, size_t n) {
       break;
     }
     case kImage: {
-      c.now = c.pixels = nullptr;
+      c.forget();
       uint32_t id = word(p, 0);
       SkRect from = rect_at(p, 1), to = rect_at(p, 5);
       SkPaint q = paint_of(s, Style{});
@@ -623,7 +724,19 @@ void run(Canvas &c, uint32_t op, const uint8_t *p, size_t n) {
       SkSamplingOptions how = sampling_for(s.smoothing, SkMatrix::Concat(m, SkMatrix::RectToRectOrIdentity(from, to)));
       if (is_canvas(id) || how.useCubic) {
         sk_sp<SkImage> i = full_picture(id);
-        if (i) shape(c, q, true, [&](SkCanvas &k, const SkPaint &q) { k.drawImageRect(i, from, to, how, &q, SkCanvas::kFast_SrcRectConstraint); });
+        if (!i) break;
+        const SkRect wide = m.mapRect(to);
+        std::optional<SkIRect> on;
+        // `putImageData` can leave clear pixels on a canvas that Skia takes for solid.
+        if (is_canvas(id) && !c.floats && !i->isOpaque() && i->imageInfo().bytesPerPixel() == 4 && wide.width() * wide.height() > kLeastReach) on = reach(s, canvas_ink(id, *i), m, from, to, q.isAntiAlias(), how);
+        if (on) {
+          k.save();
+          k.resetMatrix();
+          k.clipIRect(*on);
+          k.setMatrix(m);
+        }
+        shape(c, q, true, [&](SkCanvas &k, const SkPaint &q) { k.drawImageRect(i, from, to, how, &q, SkCanvas::kFast_SrcRectConstraint); });
+        if (on) k.restore();
       } else {
         // Files are made smaller beforehand, as on a page.
         shape(c, q, true, [&](SkCanvas &k, const SkPaint &q) { draw_image(k, id, from, to, s.smoothing, &q); });
@@ -631,7 +744,7 @@ void run(Canvas &c, uint32_t op, const uint8_t *p, size_t n) {
       break;
     }
     case kFile: {  // SVGImage::DrawInternal
-      c.now = c.pixels = nullptr;
+      c.forget();
       SkRect from = rect_at(p, 0), to = rect_at(p, 4);
       shape(c, paint_of(s, Style{}), true, [&](SkCanvas &k, const SkPaint &q) {
         SkAutoCanvasRestore back(&k, true);
@@ -644,6 +757,7 @@ void run(Canvas &c, uint32_t op, const uint8_t *p, size_t n) {
     }
     case kPixels: {  // x y w h, then R G B A that is not premultiplied
       SkImageInfo info = page_info(word(p, 2) & 0xffffff, word(p, 3), word(p, 2) >> 24);
+      c.pale = true;
       c.surface->writePixels(SkPixmap(info, p + 16, info.minRowBytes()), int32_t(word(p, 0)), int32_t(word(p, 1)));
       break;
     }
@@ -717,6 +831,20 @@ class Growing final : public SkWStream {
 
 }  // namespace
 
+// `image` is what `full_picture` gave for the canvas. A picture that somebody converted has the same clear pixels.
+namespace {
+SkIRect canvas_ink(uint32_t id, const SkImage &image) {
+  const auto c = canvas_of(id);
+  const SkIRect whole = SkIRect::MakeWH(image.width(), image.height());
+  if (!c) return whole;
+  std::lock_guard l(c->lock);
+  if (!c->ink) {
+    SkPixmap px;
+    c->ink = image.peekPixels(&px) ? ink_of(px) : whole;
+  }
+  return *c->ink;
+}
+}  // namespace
 sk_sp<SkImage> nt_sk_canvas_image(uint32_t id) {
   auto c = canvas_of(id);
   if (!c) return nullptr;
@@ -741,8 +869,10 @@ sk_sp<SkImage> nt_sk_canvas_pixels(uint32_t id) {
   if (!now) return nullptr;
   std::lock_guard l(c->lock);
   if (!c->pixels) {
+    const SkImageInfo info = pixel_info(now->width(), now->height()).makeAlphaType(now->alphaType());
     SkBitmap b;
-    if (!b.tryAllocPixels(pixel_info(now->width(), now->height()).makeAlphaType(now->alphaType())) || !now->readPixels(nullptr, b.pixmap(), 0, 0)) return nullptr;
+    if (now->imageInfo() == info) return now;  // Most are like this. Skia copies them if someone still has them when they change
+    if (!b.tryAllocPixels(info) || !now->readPixels(nullptr, b.pixmap(), 0, 0)) return nullptr;
     b.setImmutable();
     c->pixels = b.asImage();
   }
@@ -829,9 +959,9 @@ uint32_t nt_sk_canvas_draw(uint32_t id, const uint8_t *list, size_t len) {
       c->list.insert(c->list.end(), list, list + len);
     } else {
       if (!wake(*c)) return 0;
-      c->now = c->pixels = nullptr;
+      c->forget();
       run_list(*c, list, words);
-      c->now = c->pixels = nullptr;
+      c->forget();
     }
   }
   nt_sk_drew();
@@ -846,7 +976,7 @@ uint32_t nt_sk_canvas_put(uint32_t id, const uint8_t *rgba, uint32_t w, uint32_t
   {
     std::lock_guard l(c->lock);
     if (!wake(*c) || uint32_t(c->surface->width()) != w || uint32_t(c->surface->height()) != h) return 0;
-    c->now = c->pixels = nullptr;
+    c->forget();
     c->low_first = low_first;
     c->solid = solid;
     SkPixmap to;
@@ -871,12 +1001,35 @@ int32_t nt_sk_canvas_read(uint32_t id, int32_t x, int32_t y, uint32_t w, uint32_
   if (!c || w == 0 || h == 0 || w > 1 << 16 || h > 1 << 16 || len != uint64_t(w) * h * each) return 0;
   std::lock_guard l(c->lock);
   if (!c->still && !wake(*c)) return 0;
-  memset(out, 0, len);
   SkImageInfo info = page_info(w, h, format);
   if (format & kReadPremultiplied) info = info.makeAlphaType(kPremul_SkAlphaType);
-  if (c->still) c->still->readPixels(nullptr, info, out, w * each, x, y);
-  else c->surface->readPixels(info, out, w * each, x, y);
+  // The caller's memory can be new, and clearing what gets written anyway would cost as much as the pixels.
+  const SkImageInfo &own = c->still ? c->still->imageInfo() : c->info;
+  if (x < 0 || y < 0 || int64_t(x) + w > own.width() || int64_t(y) + h > own.height()) memset(out, 0, len);
+  if (!(c->still ? c->still->readPixels(nullptr, info, out, w * each, x, y) : c->surface->readPixels(info, out, w * each, x, y))) memset(out, 0, len);
   return 1;
+}
+int32_t nt_sk_canvas_read_to(uint32_t id, int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t format, uint64_t at, size_t len) {
+  return at && nt_sk_canvas_read(id, x, y, w, h, format, reinterpret_cast<uint8_t *>(uintptr_t(at)), len);
+}
+uint32_t nt_sk_canvas_write(uint32_t id, uint64_t at, size_t len, uint32_t width, const int32_t *part, size_t numbers, uint32_t format) {
+  auto c = canvas_of(id);
+  if (!c || c->still || !at || numbers != 6 || part[0] < 0 || part[1] < 0 || part[2] < 1 || part[3] < 1) return 0;
+  const size_t each = format & kFloat ? 8 : 4, stride = width * each;
+  if (uint64_t(part[0]) + uint64_t(part[2]) > width || (uint64_t(part[1]) + uint64_t(part[3])) * stride > len) return 0;
+  {
+    std::lock_guard l(c->lock);
+    if (!wake(*c)) return 0;
+    c->forget();
+    const auto *from = reinterpret_cast<const uint8_t *>(uintptr_t(at)) + size_t(part[1]) * stride + size_t(part[0]) * each;
+    const int64_t x = int64_t(part[4]) + part[0], y = int64_t(part[5]) + part[1];
+    c->pale = true;
+    c->surface->writePixels(SkPixmap(page_info(uint32_t(part[2]), uint32_t(part[3]), format), from, stride), int(x), int(y));
+  }
+  nt_sk_drew();
+  uint32_t next = add(std::move(c));
+  nt_sk_canvas_close(id);
+  return next;
 }
 // A WebP file, with the settings of SkWebpEncoder in Chromium. A quality of 100 keeps every pixel.
 static bool encode_webp(SkWStream *to, const SkPixmap &px, float quality) {
@@ -945,7 +1098,10 @@ size_t nt_sk_canvas_encode(uint32_t id, uint32_t kind, float quality, uint8_t *o
     done = SkJpegEncoder::Encode(&to, px, o);
   } else if (kind == 2) {
     done = encode_webp(&to, px, quality >= 0 && quality <= 1 ? quality * 100 : 80);
+  } else if (nt_sk_png_of(px, file)) {
+    done = true;
   } else {
+    file.clear();
     SkPngEncoder::Options o;
     o.fFilterFlags = SkPngEncoder::FilterFlag::kSub;
     o.fZLibLevel = 3;
@@ -956,27 +1112,97 @@ size_t nt_sk_canvas_encode(uint32_t id, uint32_t kind, float quality, uint8_t *o
   if (size <= cap) memcpy(out, file.data(), size); else large = {id, kind, quality, std::move(file)};
   return size;
 }
+}  // extern "C"
+// Pages ask about one shape for many points, such as each place of the mouse, or many shapes for one. So the last one
+// stays built, unless it is long: then the question itself takes most of the time.
+struct Asked {
+  static constexpr size_t kLongest = 64 << 10;
+  std::vector<uint8_t> words;  // the path, and what it was made with
+  SkPath path;
+  SkRect bounds;
+  template <class F>
+  bool contains(const uint8_t *with, size_t with_len, const uint8_t *from, size_t len, float x, float y, F make) {
+    if (words.size() != with_len + len || memcmp(words.data(), with, with_len) || memcmp(words.data() + with_len, from, len)) {
+      words.clear();
+      path = make();
+      bounds = path.getBounds();
+      if (len <= kLongest) {
+        words.insert(words.end(), with, with + with_len);
+        words.insert(words.end(), from, from + len);
+      }
+    }
+    // As the first thing that SkPath::contains does.
+    const bool is = path.isInverseFillType() || (x >= bounds.fLeft && x <= bounds.fRight && y >= bounds.fTop && y <= bounds.fBottom) ? path.contains(x, y) : false;
+    if (words.empty()) path = SkPath();
+    return is;
+  }
+};
+extern "C" {
 int32_t nt_sk_canvas_hit(const uint8_t *path, size_t len, uint32_t rule, float x, float y) {
-  if (len % 4 || !path_is_sound(path, 0, len / 4)) return 0;
-  return path_at(path, 0, len / 4, rule ? SkPathFillType::kEvenOdd : SkPathFillType::kWinding).contains(x, y);
+  if (len % 4) return 0;
+  static thread_local Asked asked;
+  const uint32_t with[] = {rule ? 1u : 0u, uint32_t(len)};
+  return asked.contains(reinterpret_cast<const uint8_t *>(with), sizeof with, path, len, x, y, [&] {
+    return path_is_sound(path, 0, len / 4) ? path_at(path, 0, len / 4, rule ? SkPathFillType::kEvenOdd : SkPathFillType::kWinding) : SkPath();
+  });
 }
 int32_t nt_sk_canvas_hit_line(const uint8_t *path, size_t len, const float *line, size_t numbers, const float *dash, size_t dashes, float x, float y) {
-  if (numbers != 5 || len % 4 || !path_is_sound(path, 0, len / 4) || !(line[1] >= 0 && line[1] <= 2) || !(line[2] >= 0 && line[2] <= 2)) return 0;
-  State s;
-  s.width = line[0];
-  s.cap = SkPaint::Cap(int(line[1]));
-  s.join = line[2] == 0 ? SkPaint::kMiter_Join : line[2] == 1 ? SkPaint::kRound_Join : SkPaint::kBevel_Join;
-  s.miter = line[3];
-  s.dash_offset = line[4];
-  if (dashes) s.dash = std::make_shared<const std::vector<float>>(dash, dash + dashes);
-  SkPathBuilder outline;
-  SkPath shape = path_at(path, 0, len / 4, SkPathFillType::kWinding);
-  SkPaint paint = line_of(s);
-  float finest = std::min(nt_sk_finest(shape, paint), 1.f);
-  if (!(finest > 0)) return 0;
-  skpathutils::FillPathWithPaint(shape, paint, &outline, nullptr, SkMatrix::Scale(finest, finest));
-  return outline.detach().contains(x, y);
+  if (numbers != 5 || len % 4 || !(line[1] >= 0 && line[1] <= 2) || !(line[2] >= 0 && line[2] <= 2)) return 0;
+  std::vector<uint32_t> with(2 + numbers + dashes);
+  with[0] = uint32_t(len);
+  with[1] = uint32_t(dashes);
+  memcpy(with.data() + 2, line, numbers * 4);
+  if (dashes) memcpy(with.data() + 2 + numbers, dash, dashes * 4);
+  static thread_local Asked asked;
+  return asked.contains(reinterpret_cast<const uint8_t *>(with.data()), with.size() * 4, path, len, x, y, [&] {
+    if (!path_is_sound(path, 0, len / 4)) return SkPath();
+    State s;
+    s.width = line[0];
+    s.cap = SkPaint::Cap(int(line[1]));
+    s.join = line[2] == 0 ? SkPaint::kMiter_Join : line[2] == 1 ? SkPaint::kRound_Join : SkPaint::kBevel_Join;
+    s.miter = line[3];
+    s.dash_offset = line[4];
+    if (dashes) s.dash = std::make_shared<const std::vector<float>>(dash, dash + dashes);
+    SkPathBuilder outline;
+    SkPath shape = path_at(path, 0, len / 4, SkPathFillType::kWinding);
+    SkPaint paint = line_of(s);
+    float finest = std::min(nt_sk_finest(shape, paint), 1.f);
+    if (!(finest > 0)) return SkPath();
+    skpathutils::FillPathWithPaint(shape, paint, &outline, nullptr, SkMatrix::Scale(finest, finest));
+    return outline.detach();
+  });
 }
+
+namespace {
+// The ink of the last font's glyphs, by the low bits of their ids. Finding the font again costs Skia far more
+// than a glyph, and `measureText` asks with each text. Ids of fonts are never given out twice.
+struct Inked {
+  static constexpr size_t kGlyphs = 256;
+  uint32_t font = 0;
+  float size = 0;
+  SkFont face;
+  uint32_t ids[kGlyphs];
+  SkRect bounds[kGlyphs];
+  bool turn_to(uint32_t f, float s) {
+    if (font == f && size == s && f) return true;
+    font = 0;
+    if (!nt_sk_glyph_font(f, s, &face)) return false;
+    font = f;
+    size = s;
+    std::fill(std::begin(ids), std::end(ids), UINT32_MAX);
+    return true;
+  }
+  const SkRect &at(uint32_t id) {
+    size_t k = id % kGlyphs;
+    if (ids[k] != id) {
+      SkGlyphID g = SkGlyphID(id);
+      face.getBounds({&g, 1}, {&bounds[k], 1}, nullptr);
+      ids[k] = id;
+    }
+    return bounds[k];
+  }
+};
+}  // namespace
 
 void nt_sk_canvas_ink(const uint8_t *list, size_t len, float *out, size_t numbers) {
   SkRect all = SkRect::MakeEmpty();
@@ -986,19 +1212,12 @@ void nt_sk_canvas_ink(const uint8_t *list, size_t len, float *out, size_t number
       size_t n = head >> 8;
       const uint8_t *p = list + at * 4;
       at += n;
-      SkFont f;
-      if ((head & 0xff) != kGlyphs || !nt_sk_glyph_font(word(p, 1), number(p, 2), &f)) continue;
-      // Skia looks the font up once per call, which costs far more than a glyph.
-      SkGlyphID ids[64];
-      SkRect bounds[64];
-      for (size_t i = 3; i < n;) {
-        size_t from = i, count = 0;
-        for (; i < n && count < 64; i += 3) ids[count++] = word(p, i) > 0xffff ? 0 : SkGlyphID(word(p, i));
-        f.getBounds({ids, count}, {bounds, count}, nullptr);
-        for (size_t k = 0; k < count; k++) {
-          size_t g = from + k * 3;
-          if (word(p, g) <= 0xffff && !bounds[k].isEmpty()) all.join(bounds[k].makeOffset(number(p, g + 1), number(p, g + 2)));
-        }
+      static thread_local auto inked = std::make_unique<Inked>();
+      if ((head & 0xff) != kGlyphs || !inked->turn_to(word(p, 1), number(p, 2))) continue;
+      for (size_t i = 3; i < n; i += 3) {
+        uint32_t id = word(p, i);
+        if (id > 0xffff) continue;
+        if (const SkRect &r = inked->at(id); !r.isEmpty()) all.join(r.makeOffset(number(p, i + 1), number(p, i + 2)));
       }
     }
   }

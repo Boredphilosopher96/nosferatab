@@ -300,12 +300,17 @@ class yields the elements whose style may differ, their new styles a `Damage`, a
   Bitmaps use Skia's native byte order, because Chromium's canvases go through Skia's older code, which rounds
   differently. A worker's canvas reaches the page as a copied bitmap that replaces any the page hasn't taken. V8 is told
   bitmap weight (`tell_weight`, `nt_v8_weigh`), or it would collect too late. Missing: `url()` in `filter`, WebP output,
-  most font properties.
+  most font properties. Of a canvas drawn on another, only the part that isn't clear is drawn (`reach` in
+  `nt_sk_canvas.cc`): libraries keep each shape on a canvas of at least 256 x 256. `getImageData` and `putImageData` copy
+  between the bitmap and V8's memory without a stop (`nt.paint.Room`).
 - **WebGL** uses Chromium's own CPU path: ANGLE over SwiftShader, built from the pinned commits (`native/deps/gl`), linked
   in (the Keychain trusts the program's signature) but not started before a page's first context. Calls are checked words
   in a buffer read by WebGL's thread (`nt_sk_gl.cc`), so that side could move to its own process later; today a flaw in
   ANGLE or SwiftShader is a flaw of the page process, and `--no-webgl` closes it. Limits: 16 contexts per page, 2 GB in
   all, 256 MB of queued calls, 4 MB per shader; a call over 30 s or a list over 60 s ends WebGL for the process.
+  Drawing that a later frame clears before anyone looked is checked but not done (`nt_sk_gl_unseen.h`): calls that read
+  or keep pixels count as looking. When frames come faster than they are drawn, WebGL's thread waits up to 25 ms for the
+  next one, unless somebody waits for this one.
 
 ### Parsing details
 
