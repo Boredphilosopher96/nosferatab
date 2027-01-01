@@ -1445,6 +1445,17 @@ class Reach {
   SkRect r_ = kNowhere;
 };
 
+std::vector<NtSkPlace> places_of(const uint8_t *list, size_t words) {
+  std::vector<NtSkPlace> all;
+  for (size_t at = 0; at < words; at += 1 + (word(list, at) >> 8)) {
+    uint32_t head = word(list, at);
+    SkRect r;
+    if (!Reach::of(head & 0xff, list + (at + 1) * 4, head >> 8, r)) r = Reach::kNowhere;
+    all.push_back({r, uint32_t(at), head});
+  }
+  return all;
+}
+
 // What a shape with many points fills. Making the outline of a line takes longer than filling it, so it is
 // made once for all tiles, by the first thread that needs it.
 class LongPath {
@@ -1524,6 +1535,8 @@ struct Drawing {
   std::unique_ptr<Budget> budget = std::make_unique<Budget>();
   bool filters = false;
   std::unordered_map<const uint8_t *, std::unique_ptr<LongPath>> paths;  // by where their operations' words start
+  // Each row of tiles goes through all of them. Not for lists with backdrop filters, which are drawn in another way.
+  std::vector<NtSkPlace> places;
 
   Drawing(const uint8_t *from, size_t count, const nt_sk_tile &t) : list(from), words(count), area(t) {
     SkNoDrawCanvas canvas(t.w, t.h);
@@ -1581,17 +1594,21 @@ class Cull {
   explicit Cull(const SkCanvas &canvas) : canvas_(canvas) {}
   // Of what is drawn next, only the pixels in here are looked at. Not for the contents of a layer.
   void look_at(std::optional<SkIRect> part) { part_ = part, moved_ = true; }
-  // With `exact`, text ends where its box and ink do.
-  bool skips(uint32_t op, const uint8_t *p, size_t n, bool exact = false) {
+  // With `exact`, text ends where its box and ink do. `known` is what `Reach::of` said, not finite when it knew nothing.
+  bool skips(uint32_t op, const uint8_t *p, size_t n, bool exact = false, const SkRect *known = nullptr) {
     if (is_clear(op, p)) return true;
     SkRect &r = last_;
-    if (!reach_of(op, p, n, r)) {
+    // The gaps of a line cut nothing where the line isn't. `fold` counts them as Chromium does.
+    if (op == kClipInk && !exact) {
+      look();
+      if (number(p, 3) + 1 < shown_.fTop || number(p, 2) - 1 > shown_.fBottom) return true;
+    }
+    if (known ? r = *known, !known->isFinite() : !reach_of(op, p, n, r)) {
       moved_ = true, r = SkRect::MakeLTRB(-1e9f, -1e9f, 1e9f, 1e9f);
       return false;
     }
     if (exact && op == kGlyphs) r = Reach::of_text(p, n);
-    if (moved_) shown_ = part_ ? local(*part_) : canvas_.getLocalClipBounds();
-    moved_ = false;
+    look();
     return r.fRight < shown_.fLeft || r.fLeft > shown_.fRight || r.fBottom < shown_.fTop || r.fTop > shown_.fBottom;
   }
   // The px that the operation asked for last can draw on, unless it brings in others.
@@ -1601,6 +1618,10 @@ class Cull {
   }
 
  private:
+  void look() {
+    if (moved_) shown_ = part_ ? local(*part_) : canvas_.getLocalClipBounds();
+    moved_ = false;
+  }
   // As SkCanvas::getLocalClipBounds, for less than the clip.
   SkRect local(SkIRect part) const {
     std::optional<SkMatrix> back = canvas_.getTotalMatrix().invert();
@@ -2138,6 +2159,8 @@ bool draw_part(const uint8_t *list, size_t words, const SkPixmap &out, int64_t x
 
 // The operations that matter to `area` of the page.
 void keep_near(const uint8_t *list, size_t words, SkIRect area, float scale, Kept &kept) {
+  // The tiles of the page end before the first sheet, so `words` can be less than the whole list.
+  const NtSkPlace *place = drawing_now && drawing_now->list == list && !drawing_now->places.empty() ? drawing_now->places.data() : nullptr;
   SkNoDrawCanvas canvas(area.width(), area.height());
   canvas.translate(SkIntToScalar(-area.x()), SkIntToScalar(-area.y()));
   canvas.scale(scale, scale);
@@ -2161,7 +2184,8 @@ void keep_near(const uint8_t *list, size_t words, SkIRect area, float scale, Kep
   };
   size_t drawn = 0, layers = 0;
   for (size_t at = 0; at < words;) {
-    uint32_t head = word(list, at), op = head & 0xff;
+    uint32_t head = place ? place->head : word(list, at), op = head & 0xff;
+    const SkRect *reach = place ? &place++->reach : nullptr;
     const uint8_t *p = list + (at + 1) * 4;
     size_t n = head >> 8;
     if (!filtered && op == kSave) open.push_back(layers ? kLayered : kept.at.size()), inks.emplace_back();
@@ -2185,10 +2209,13 @@ void keep_near(const uint8_t *list, size_t words, SkIRect area, float scale, Kep
       if (opens(op)) filtered++;
       if (op == kRestore) filtered--;
       drawn = kept.at.size();
-    } else if (!cull.skips(op, p, n)) {
+    } else if (!cull.skips(op, p, n, false, reach)) {
       kept.add(at);
-      if (!is_state(op)) drawn = kept.at.size();
-      if (!is_state(op) && !opens(op)) inks.back().box.join(cull.last_px());
+      // The gaps of an underline draw nothing either. Finding them asks Skia for each letter under a lock, so groups of
+      // links that are elsewhere have to go.
+      bool draws = !is_state(op) && op != kClipInk;
+      if (draws) drawn = kept.at.size();
+      if (draws && !opens(op)) inks.back().box.join(cull.last_px());
       switch (op) {
         case kSave: case kRestore: case kTransform: case kTransform3d: case kClipRect: case kClipRRect: draw(canvas, op, p, n); break;
         case kLayer: case kSheet: case kBackdropLayer: canvas.save(); open.push_back(kIsLayer), layers++, inks.emplace_back(); break;
@@ -2571,13 +2598,14 @@ bool nt_sk_list_is_sound(const uint8_t *list, size_t words) {
   return list_is_sound(list, words, looks);
 }
 void nt_sk_play(SkCanvas &canvas, const uint8_t *list, size_t words) { play(canvas, list, words); }
-bool nt_sk_play_seen(SkCanvas &canvas, const uint8_t *list, size_t words, const std::function<bool(const SkPoint *)> &before) {
+std::vector<NtSkPlace> nt_sk_places(const uint8_t *list, size_t words) { return places_of(list, words); }
+bool nt_sk_play_seen(SkCanvas &canvas, const uint8_t *list, const std::vector<NtSkPlace> &places, const std::function<bool(const SkPoint *)> &before) {
   Cull cull(canvas);
   bool ok = true;
-  for (size_t at = 0; at < words && ok; at += 1 + (word(list, at) >> 8)) {
-    uint32_t op = word(list, at) & 0xff, n = word(list, at) >> 8;
-    const uint8_t *p = list + (at + 1) * 4;
-    if (cull.skips(op, p, n)) continue;
+  for (const NtSkPlace &place : places) {
+    uint32_t op = place.head & 0xff, n = place.head >> 8;
+    const uint8_t *p = list + (size_t(place.at) + 1) * 4;
+    if (cull.skips(op, p, n, false, &place.reach)) continue;
     if (op == kGlyphs) {
       SkPoint start = {number(p, 3) + (n > 5 ? number(p, 6) : 0), number(p, 4) + (n > 5 ? number(p, 7) : 0)};
       start = canvas.getTotalMatrix().mapPoint(start);
@@ -2585,7 +2613,8 @@ bool nt_sk_play_seen(SkCanvas &canvas, const uint8_t *list, size_t words, const 
     } else {
       ok = before(nullptr);
     }
-    if (ok) draw(canvas, op, p, n);
+    if (!ok) break;
+    draw(canvas, op, p, n);
   }
   nt_sk_drew();
   return ok;
@@ -2935,8 +2964,13 @@ uint32_t nt_sk_font_tune(uint32_t font, float size, uint32_t flags, const nt_sk_
   return number_of(changed ? moved(font, *f, at) : f->face, bold, slanted);
 }
 float nt_sk_font_reach(uint32_t font) {
+  // Each line of text asks, from every thread that draws. A font never changes, and no other one gets its number.
+  static thread_local struct { uint32_t font = 0; float reach = 0; } last;
+  if (font && last.font == font) return last.reach;
   auto f = fonts().get(font & kFontNumber);
-  return f ? f->reach : 3;
+  if (!f) return 3;
+  last = {font, f->reach};
+  return f->reach;
 }
 // FontCustomPlatformData::GetFontPlatformData.
 uint32_t nt_sk_font_palette(uint32_t font, uint32_t palette, const uint32_t *slots, const uint32_t *colors, size_t n) {
@@ -3056,6 +3090,7 @@ uint32_t nt_sk_drawing_open(const uint8_t *list, size_t len, const nt_sk_tile *a
   d.budget->looks = looks;
   d.budget->end = end;
   if (d.filters) plan(*d.budget, d, across, down);
+  if (!looks) d.places = places_of(list, len / 4);
   return drawings().add(std::move(d));
 }
 int32_t nt_sk_drawing_close(uint32_t drawing) {

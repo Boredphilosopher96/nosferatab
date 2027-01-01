@@ -25,15 +25,16 @@ without a pause is stopped (`script_stopped`); `--script-limit MS` changes that,
 | `open` | Title, address, an outline of the page, and what went wrong: status, console errors, failed requests |
 | `act` | Clicks, hovers, drags, fills, key presses, scrolls and waits, several per call. Waits until each target is usable, then until the page has reacted. Answers what changed |
 | `snapshot` | The accessibility tree as an outline with references such as `e12`, of the page, one element, or what `find` matches |
-| `screenshot` | A PNG of the viewport, page or one element, with any rendering gaps |
+| `screenshot` | A PNG of the viewport, page or one element, with any rendering gaps. `width` shows the page as on a screen that wide, then puts it back |
 | `style` | Computed values, each with the winning rule's file and line and the rules it beat; on a React page, the component |
 | `layout` | Box model, the rules that placed and sized it, what clips or covers it; on a React page, [the component and file](#which-file-should-it-edit) |
-| `check` | What is wrong at 390 px and the page's width, light and dark. [More](#what-did-the-change-break) |
+| `check` | What is wrong at 390 px and the page's width, or at up to eight `widths`, light and dark. [More](#what-did-the-change-break) |
 | `diff` | Against a baseline: changed regions, their elements, the style values that changed |
 | `logs`, `requests` | Console, exceptions with stacks, network with timing; only what is new. `look` tells [all about one call](#a-call-that-failed) |
 | `perf` | The one or two costliest causes with their script lines, in 25 to 100 tokens. `profile` adds functions by time and memory; `detail` gives everything (up to about 550 tokens) |
 | `video` | An MP4 plus one picture of up to nine key moments. With `baseline`: where a recording first differs from an earlier one |
 | `evaluate` | Runs JavaScript in the page or the frame `frame` names, answers JSON |
+| `script` | What a script with Playwright's `page` returns and logs, after as many actions and reads as it likes. [More](#many-things-in-one-call) |
 | `session` | Takes a login from another browser. [More](#using-a-login-from-another-browser) |
 | `mock` | Answers, fails, delays or holds requests in place of the server, or keeps a real answer. [More](#without-the-server) |
 | `test` | What was done since `open`, as a Playwright test. [More](#the-session-becomes-a-test) |
@@ -56,6 +57,7 @@ paragraph e61: No account yet? | link "Join" e63 url=/join
 
 - `act` answers only what changed. It runs page time up to half a second, free when nothing is due, and waits up to 3 s
   for requests, so no call is needed just to wait.
+- `open` on a page that is as it was says so in one line instead of repeating the outline.
 - Long pages fold after 4 KB (`open`) or 10 KB (`snapshot`); `find` reaches the rest.
 - A 1280x720 picture costs about 1,200 tokens, ten times a `layout` answer, so shown pictures are about 800x450.
 - Targets can be page text: `text=Last 7 days` opens a menu and picks from it in one `act`.
@@ -72,10 +74,37 @@ Nosferatab 0.1.6 / Playwright's MCP server 0.0.88 with Chromium 161, in turn on 
 | login | 300 / 1,019 | 331 / 1,355 | 55 / 295 | 30 / 870 |
 | misplaced | 721 / 2,257 | 19 / 1,323 | 47 / 294 | 20 / 790 |
 | table | 446 / 971 | 36 / 1,091 | 55 / 362 | 30 / 1,180 |
+| audit | 1,734 / 3,724 | 97 / 1,916 | 70 / 336 | 110 / 1,200 |
 | heavy dashboard | 6,207 / 23,153 | 5,342 / 8,810 | 1,088 / 1,157 | 7,250 / 8,600 |
 
-The tool list is 1,625 against 4,071 tokens. Calls are hand-written, so they don't show model mistakes; Playwright's
+The tool list is 1,665 against 4,071 tokens. In `audit` both sides run the same script; with `act` instead it takes us 5,869 tokens
+and 19 calls. Calls are hand-written, so they don't show model mistakes; Playwright's
 server waits about 500 ms after each action, so times don't compare engines.
+
+### Many things in one call
+
+`script` takes the calls that agents know from Playwright, with loops and conditions between them:
+
+```js
+const seen = []
+const next = page.getByRole('button', { name: 'Next' })
+for (;;) {
+  seen.push((await page.locator('tbody tr').allInnerTexts()).length)
+  if (await next.isDisabled()) break
+  await next.click()
+}
+return seen          // answers [10,10,10,5], and "1 new error, see logs" if there was one
+```
+
+- Actions are those of `act`: real input, with the same checks and waits, and `test` and `state` know them. A single text such as
+  `page.click('e12')` means what it means to the other tools; locators are strict as in Playwright.
+- `page.evaluate` runs in the page. The script itself has no `document`, `fetch` or files, and a call that is missing says which exist.
+  `page.accept()` before an action says yes to its dialog. `page.on` knows `pageerror` and `console`.
+- A failure names line and call, followed by what was logged before: `line 2, page.click("text=Pay"): disabled: button is disabled`.
+- It ends after 2 minutes or 20,000 steps, and a loop without a pause at the script limit.
+
+The script runs in a document of its own with another origin than any page (`agent/driver/script.blood`). Only JSON goes between them,
+so a hostile page can lie in its answers but can't act through the script. What it returns can still be text that a page wrote.
 
 ### What did the change break?
 
@@ -220,7 +249,7 @@ test('pays an order', async ({ page }) => {
 });
 ```
 
-Failed steps and `evaluate` are left out; passwords and copied logins become `process.env…`.
+Failed steps and `evaluate` are left out, also those of a `script`; passwords and copied logins become `process.env…`.
 
 ### Back to a saved state
 

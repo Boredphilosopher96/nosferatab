@@ -24,6 +24,11 @@
 - **Fixed:** the date and time fields' icons are no longer requests that a page's service worker or a test can see.
 - **Fixed:** a download that Playwright refuses begins and is canceled, as in Chromium.
 - Tests can set the insets of a phone's notch (`Emulation.setSafeAreaInsetsOverride`).
+- **Faster:** a picture of a whole long page with many links takes 0.4 s instead of 5.6 (36,000 px, 4 cores), and one of what
+  shows after scrolling there 12 ms instead of 56. A PDF of that page takes less than half the time.
+- **New for agents:** the tool `script` runs a short script of user actions and reads, with loops and conditions, in one call.
+- **Faster:** Playwright's traces with snapshots look only at what changed. A traced test on a long page takes half the time
+  and CPU, and the snapshots are the same. Known are the scripts of Playwright 1.61 to 1.67; others run as before.
 - **Fixed:** each step of a drag has a frame of its own, as in Chromium. A page that looks at the mouse in frames could miss a
   quick drag. In tldraw a right-click drag then opened the menu in 2 to 3 of 60 runs.
 

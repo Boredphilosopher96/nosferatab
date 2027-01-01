@@ -148,12 +148,19 @@ not apply:
 - **Questions that wait here** (`agent/driver/looks.blood`): an assertion not yet true is kept by the driver and answered
   once true or after 400 ms, instead of Playwright polling at 20, 50, 100, 100, then 500 ms. Recognized by the function's
   text; unknown ones answer as before. `kept-steps.spec.ts` in harness/playwright fails when a new Playwright isn't recognized.
+- **Traces that pass over what they saw** (`agent/driver/tracing.blood`): Playwright's snapshot script walks the whole document
+  three times for each action. Recognized by its text, it asks one thing of each part and skips those without a change: 0.3
+  instead of 4 ms on 6,800 nodes. The snapshots stay the same, which `trace.spec.ts` in harness/playwright checks.
 - **Thin LTO**: Blood inlines nothing across files without `--lto thin`, which saves 14 to 23% of instructions. `--pgo`
   adds nothing.
 
 **Reads from JavaScript.** A call into the engine costs about 90 ns, mostly the crossing, so C++ answers simple getters
 (`className`, `id`, `tagName`, `getAttribute`, list indexing) from the engine's columns directly: 10 to 30 ns, at or below
 Chromium. Calls without an answer, such as `addEventListener`, wait in the shim and cross together.
+
+**Prototypes stay sorted** (`fasten` in nt_v8.cc). When a member written in JavaScript loads, it takes the place of its
+stand-in, and V8 then kept all of `Element.prototype` as a table for good: every `tagName` or `shadowRoot` on the page went
+from 15 to 60 to 140 ns. Asking for `ariaLabelledByElements` or `animate` once was enough, and Playwright's outline does.
 
 ## Playwright's own start
 
@@ -193,6 +200,9 @@ column: largest figure for ordinary pages, then for the page made for it.
 | Names that scripts looked up (`dom/index.blood`) | 128 | Each change of the document updates it | 12% more for a page full of queries |
 | Live lists such as `children` (`script/lists.blood`) | One list for each collection | The document's version changes | 9% more for the same page |
 | Rules of the element that `getComputedStyle` read last (`style/explain.blood`) | 1 | Any update of styles | 70% more for 10 values of each of 300 hidden elements |
+| Values of computed styles by style and property (`StyleWords` in `native/v8`) | 512 for each page, of up to 64 characters | Styles are computed | Playwright's outline: 10% more time for a document of 400 sections, 20% for a table of 200 rows |
+| Elements without `::before` and `::after` (`Styles.bare`) | One bit for each node, made after 32 questions | Styles are computed | 5% more time for the outline of the same document |
+| The text of the node read last (`Loan::said` in `native/v8`) | 1, of up to 4,096 characters, only while scripts read texts twice | Any call that can change something | Twice as long for three reads of `nodeValue` in a row |
 | Sizes of a box's content (`layout/work.blood`) | 4 for each box | Its content or style changes | 1% more; 6 times as much for flex boxes nested 14 deep |
 | Shaped paragraphs that were measured, not placed (`layout/inline/collect.blood`) | 1 for each box, over 64 bytes of text | Its content or style changes | Nothing; 21% for much text in flex boxes |
 | Font sizes and heights (`text/fonts.blood`) | 4,096 | Web fonts change | 6% more; 10% for labels on a canvas |
@@ -225,6 +235,9 @@ Kept state that isn't a cache:
   and asking what is under the mouse takes 0.05 ms with it, 2 without.
 - **The map for clicks** (`HitMap`) stays when boxes are only transformed in another way, and gets their new matrices: 0.15
   instead of 1.3 ms for each step that drags one of 1,000 boxes.
+- **What a trace saw** (`engine/dom/seen.blood`): one bit of each node, none while nobody traces. Each change takes it from the
+  node and all around it, as does another tracer from the whole document. Fields, frames, images, open popovers and what is
+  scrolled never have it. It halves the time of a traced test on a long page.
 - **Reused lists** in layout: 16 paragraphs, 8 line breakers, the lists of a grid's setup.
 - **`cssText` of a rule nobody opened** stands in the row of the rule where a copy of its source stood before. The first look
   at its parts, or its way out of the sheet, puts the source back. While a Playwright trace is on, 40% of Grafana's reads

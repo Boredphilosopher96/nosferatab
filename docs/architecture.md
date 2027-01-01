@@ -252,6 +252,7 @@ A package may use only those with a smaller order; `blood check` refuses the res
 | 12 | `nosferatab.tests` | `tests/host_tests.blood` | Tests of the whole browser with stand-ins |
 
 `nt.cdp` and `nt.mcp` only translate bytes to commands and back; they can't name `nt.driver`, and `app` connects them.
+What one step of `act` or of a [script](agent-surface.md#many-things-in-one-call) means is in `agent/proto/steps.blood`, so both read it the same way.
 `Browser.submit` never waits and `Browser.turn` does one piece of work, so a loading page holds up no other. A command
 queues behind the tasks its page already has ready (`nt.script.line_up`), as in Chromium.
 

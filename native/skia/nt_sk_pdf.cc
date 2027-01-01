@@ -31,6 +31,11 @@ struct Pdf {
   SkCanvas *page = nullptr;
   sk_sp<SkData> done;
   uint64_t until = 0;
+  // Of the last list with a stamp, which was found sound. Without fixed boxes every sheet shows the same one, and going
+  // through a long page for each sheet took longer than writing the file.
+  std::vector<NtSkPlace> places;
+  uint32_t stamp = 0;
+  size_t len = 0;
   bool failed = false;
 };
 
@@ -82,9 +87,15 @@ int32_t nt_sk_pdf_page(uint32_t pdf, float w, float h) {
   return f->page != nullptr;
 }
 
-int32_t nt_sk_pdf_draw(uint32_t pdf, const uint8_t *list, size_t len, const nt_sk_rect *from, float x, float y, float scale) {
+int32_t nt_sk_pdf_draw(uint32_t pdf, const uint8_t *list, size_t len, uint32_t stamp, const nt_sk_rect *from, float x, float y, float scale) {
   auto f = find(pdf);
-  if (!f || f->failed || !f->page || len % 4 || !(scale > 0) || !nt_sk_list_is_sound(list, len / 4)) return 0;
+  if (!f || f->failed || !f->page || len % 4 || !(scale > 0)) return 0;
+  std::vector<NtSkPlace> own;
+  if (!stamp || stamp != f->stamp || len != f->len) {
+    if (!nt_sk_list_is_sound(list, len / 4)) return 0;
+    own = nt_sk_places(list, len / 4);
+    if (stamp) f->places = std::move(own), f->stamp = stamp, f->len = len;
+  }
   SkCanvas &c = *f->page;
   SkAutoCanvasRestore restore(&c, true);
   c.translate(x, y);
@@ -95,7 +106,7 @@ int32_t nt_sk_pdf_draw(uint32_t pdf, const uint8_t *list, size_t len, const nt_s
   bool tells = !f->parts.empty() && c.getTotalMatrix().invert(&back);
   int now = 0;
   auto mark = [&](int id) { if (tells && id != now) SkPDF::SetNodeId(&c, now = id); };
-  bool ok = nt_sk_play_seen(c, list, len / 4, [&](const SkPoint *text) {
+  bool ok = nt_sk_play_seen(c, list, stamp ? f->places : own, [&](const SkPoint *text) {
     if (nt_sk_now() > f->until) return false;
     if (!tells) return true;
     int id = SkPDF::NodeID::OtherArtifact;
