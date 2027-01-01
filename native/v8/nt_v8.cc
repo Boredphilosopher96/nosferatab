@@ -4845,8 +4845,10 @@ static void trim_soon() {
 static constexpr size_t kPile = 128 << 20, kLight = 256 << 20;
 // With up to kFew alive marking takes 5 to 20 ms, mostly on other threads, so there it may come after every kLitter and
 // in the middle of a driver's commands. An agent's snapshots of a long document leave that much once V8 has learned to
-// make their objects in the old generation, and its own first collection came after 110 MB of them.
-static constexpr size_t kFew = 32 << 20, kLitter = 16 << 20;
+// make their objects in the old generation, and its own first collection came after 110 MB of them. But a chart with 5,000
+// points is as large and all alive, and marking it takes 240 ms. So this needs a collection since the load that found most
+// of the heap dead, and no more than kSmall.
+static constexpr size_t kFew = 32 << 20, kLitter = 16 << 20, kSmall = 64 << 20;
 static constexpr uint64_t kSettled = 250'000'000, kEarly = 5'000'000'000;
 static void marking_begins(v8::Isolate *, v8::GCType, v8::GCCallbackFlags, void *data) {
   auto *rt = static_cast<nt_v8_rt *>(data);
@@ -4861,7 +4863,7 @@ static void collection_ends(v8::Isolate *iso, v8::GCType type, v8::GCCallbackFla
   if (type == v8::kGCTypeMarkSweepCompact) {
     rt->is_marking = false;
     rt->is_littered = false;
-    rt->is_emptied = rt->collecting.before > std::max(rt->collecting.after + kLitter, 3 * rt->collecting.after);
+    rt->is_messy = rt->is_emptied = rt->collecting.before > std::max(rt->collecting.after + kLitter, 3 * rt->collecting.after);
     rt->has_collected = true;
     rt->left = heap_size(rt);
     rt->kept = std::min(rt->kept, rt->left);
@@ -4872,7 +4874,7 @@ static void collection_ends(v8::Isolate *iso, v8::GCType type, v8::GCCallbackFla
     if (size_t enough = std::exchange(rt->clears, 0)) judge_worlds(rt, rt->left, enough, rt->unlittered);
   } else if (!rt->is_marking) {
     rt->piled_at = rt->left <= kLight && rt->collecting.after > rt->left + std::max(kPile, rt->left) ? steady_ns() : 0;
-    rt->is_littered = rt->left <= kFew && rt->collecting.after > rt->left + std::max(kLitter, rt->left);
+    rt->is_littered = rt->is_messy && rt->left <= kFew && rt->collecting.after <= kSmall && rt->collecting.after > rt->left + std::max(kLitter, rt->left);
   }
   if (rt->collecting.before >= rt->collecting.after + kMuch) rt->dropped_much = true;
   // What went lay there before the open worlds came. A full one takes closed worlds along too, whose heap was `unlittered`.
@@ -5208,7 +5210,7 @@ void nt_v8_start_marking(nt_v8_rt *rt) {
 }
 void nt_v8_set_loading(nt_v8_rt *rt, int32_t on) {
   rt->is_loading = on != 0;
-  if (on) rt->next_early = 0;
+  if (on) rt->next_early = 0, rt->is_messy = rt->is_littered = false;
   if (rt->iso) rt->iso->SetIsLoading(on != 0);
 }
 void nt_v8_empty_pool(nt_v8_rt *rt) {
