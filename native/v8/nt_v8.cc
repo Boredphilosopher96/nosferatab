@@ -4430,13 +4430,18 @@ static void collection_begins(v8::Isolate *iso, v8::GCType type, v8::GCCallbackF
   auto *rt = static_cast<nt_v8_rt *>(data);
   rt->collecting = {steady_ns(), 0, used_bytes(iso), 0, type == v8::kGCTypeMarkSweepCompact, 0};
 }
+static constexpr size_t kSmallHeap = 40 << 20;
 // After a collection for closed worlds that left `size`. V8's threads may have held one of them, and where that kept
 // more than `enough`, the next pause or the next world that closes tries once more. `clean` was the size before.
 static void judge_worlds(nt_v8_rt *rt, size_t size, size_t enough, size_t clean) {
-  bool is_held = std::any_of(rt->closed.begin(), rt->closed.end(), [](const auto &c) { return !c.IsEmpty(); });
-  rt->litter = rt->is_held = is_held && size >= enough && !rt->is_held;
-  rt->unlittered = rt->litter ? clean : size;
-  if (!rt->litter) rt->closed.clear();
+  // Which V8 held twice, it holds for good or for long.
+  std::erase_if(rt->closed, [](auto &c) { return c.context.IsEmpty() || std::exchange(c.tried, true); });
+  rt->litter = !rt->closed.empty();
+  rt->is_held = rt->litter && size >= enough && !rt->is_held;
+  rt->unlittered = rt->is_held ? clean : size;
+  // Pages that opened together, before their scripts were compiled, would each seem to have left those.
+  bool is_poor = rt->collecting.after > rt->collecting.before / 4 * 3;
+  rt->kept = is_poor && size < kSmallHeap ? size : 0;
   rt->bare = std::min(rt->bare, size);
 }
 // A frugal V8 collects the old generation each time that it has grown by a tenth to a third. With 12 MB that is after
@@ -4475,12 +4480,18 @@ static void collection_ends(v8::Isolate *iso, v8::GCType type, v8::GCCallbackFla
   if (type == v8::kGCTypeMarkSweepCompact) {
     rt->is_marking = false;
     rt->left = heap_size(rt);
+    rt->kept = std::min(rt->kept, rt->left);
 #ifdef __GLIBC__
     trim_soon();
 #endif
     if (size_t enough = std::exchange(rt->clears, 0)) judge_worlds(rt, rt->left, enough, rt->unlittered);
   }
   if (rt->collecting.before >= rt->collecting.after + kMuch) rt->dropped_much = true;
+  // What went lay there before the open worlds came. A full one takes closed worlds along too, whose heap was `unlittered`.
+  size_t rest = heap_size(rt);
+  if (type == v8::kGCTypeMarkSweepCompact) rest = std::min(rest, rt->unlittered);
+  for (auto &[id, g] : rt->groups)
+    for (World *w : g->worlds) w->born = std::min(w->born, rest);
   rt->has_pool = true;
   if (rt->collections.size() >= kMaxCollections) return;
   rt->collecting.ended = steady_ns();
@@ -4655,7 +4666,7 @@ void nt_v8_rt_free(nt_v8_rt *rt) {
   if (!rt) return;
   if (rt->frame) nt_die("a runtime was freed inside a host call");
   nt_watch_remove(rt);
-  rt->live = SIZE_MAX / 4;  // nothing is worth collecting any more
+  rt->ends = true;  // nothing is worth collecting any more
   for (size_t i = 0; i < rt->worlds.size(); i++) nt_v8_world_close(rt, uint32_t(i));
   nt_ahead_end(rt);
   nt_inspector_free(rt);
@@ -5005,13 +5016,23 @@ static constexpr size_t kMuchCode = 128 << 20;
 // load, as with a page's data or names in them, that would come to gigabytes. Whether a heap of `size` has too much.
 static bool has_old_code(const nt_v8_rt *rt, size_t size) { return size > rt->bare + std::max(kMuchCode, rt->bare / 2); }
 static size_t litter_limit() { return std::clamp((size_t(8) << 20) / std::max<size_t>(g_isolates, 1), size_t(1) << 20, size_t(4) << 20); }
+// Whether closed worlds may have left what `clean` has to grow by. Each page begins with an empty document that closes
+// at once, and after that the growth of the page itself, which lives, looked like litter: a third of the full collections
+// in Grafana's tests freed less than a fifth. Half is enough, since small collections hide some of a weight.
+static bool has_litter(const nt_v8_rt *rt, size_t enough, size_t clean) {
+  size_t weight = 0;
+  if (has_old_code(rt, clean)) return true;  // which no world holds
+  for (const auto &c : rt->closed)
+    if (!c.context.IsEmpty()) weight += c.weight;
+  return weight >= (enough - clean) / 2;
+}
 // V8 lets closed worlds pile up to some 50 MB. This collects them once the heap has grown by `most` or
 // doubled, whichever is more, which takes 1 to 3 ms with a few pages open. A large heap needs less than that,
 // kMuchLitter. It has grown since the last collection here: others keep the pages that were open then.
 static bool collect_worlds(nt_v8_rt *rt, size_t most) {
   if (!rt->litter) return false;
   size_t enough = rt->unlittered + std::max(most, std::min(rt->unlittered, kMuchLitter));
-  if (heap_size(rt) < enough) return false;
+  if (heap_size(rt) < enough || !has_litter(rt, enough, rt->unlittered)) return false;
   size_t before = rt->unlittered;
   rt->clears = 0;
   // V8 may have been marking since before the world closed, and then the first collection only ends this and keeps what
@@ -5033,7 +5054,7 @@ static bool collect_worlds(nt_v8_rt *rt, size_t most) {
 }
 // The same while the next page waits for its turn. Marking takes 50 to 150 ms after a heavy page, so V8 does that on its
 // other threads and stops for the end alone. It has to keep up: once that much more has piled up, all else waits.
-static constexpr size_t kTooMuchLitter = 192 << 20, kSmallHeap = 40 << 20;
+static constexpr size_t kTooMuchLitter = 192 << 20;
 static bool clear_worlds(nt_v8_rt *rt, size_t most) {
   if (!rt->litter) return false;
   size_t now = heap_size(rt), clean = rt->unlittered, enough = clean + std::max(most, std::min(clean, kMuchLitter));
@@ -5041,7 +5062,7 @@ static bool clear_worlds(nt_v8_rt *rt, size_t most) {
   // And only a whole one drops old code.
   if (now < kSmallHeap || now >= clean + kTooMuchLitter || has_old_code(rt, clean)) return collect_worlds(rt, most);
   // What V8 marks already counts the closed world as alive. The next pause comes back to it.
-  if (rt->is_marking || now < enough) return false;
+  if (rt->is_marking || now < enough || !has_litter(rt, enough, clean)) return false;
   rt->iso->ContextDisposedNotification(v8::ContextDependants::kSomeDependants);
   nt_v8_start_marking(rt);
   rt->clears = enough;
@@ -5317,11 +5338,12 @@ static void close_world(nt_v8_rt *rt, uint32_t id) {
   std::erase(w->group->worlds, w);
   if (!--w->group->open) rt->groups.erase(group);
   // The last collection may have come while this world was full, and then its size says nothing of what is litter now.
-  rt->unlittered = std::min(rt->unlittered, w->born);
-  std::erase_if(rt->closed, [](const auto &c) { return c.IsEmpty(); });
+  rt->unlittered = std::max(std::min(rt->unlittered, w->born), rt->kept);
+  std::erase_if(rt->closed, [](const auto &c) { return c.context.IsEmpty(); });
   if (!rt->recorder) {
-    rt->closed.emplace_back(rt->iso, w->context.Get(rt->iso));
-    rt->closed.back().SetWeak();
+    size_t now = heap_size(rt);
+    rt->closed.push_back({v8::Global<v8::Context>(rt->iso, w->context.Get(rt->iso)), now - std::min(now, w->born), false});
+    rt->closed.back().context.SetWeak();
   }
   rt->worlds[id].reset();
   nt_inspector_forget(rt, group);
@@ -5329,6 +5351,8 @@ static void close_world(nt_v8_rt *rt, uint32_t id) {
 }
 void nt_v8_world_close(nt_v8_rt *rt, uint32_t id) {
   if (id >= rt->worlds.size() || !rt->worlds[id]) return;
+  // A driver's world of the same document closes next, and V8 would mark that as alive.
+  bool is_last = rt->worlds[id]->group->open == 1;
   close_world(rt, id);
   if (!rt->iso || rt->frame) return;
   // Usually nt_v8_prepare collects, when nobody waits. This is for a program that is never idle. The
@@ -5338,7 +5362,7 @@ void nt_v8_world_close(nt_v8_rt *rt, uint32_t id) {
     v8::HandleScope hs(rt->iso);
     nt_ahead_forget(rt, std::any_of(rt->worlds.begin(), rt->worlds.end(), [](const auto &w) { return w != nullptr; }));
   }
-  clear_worlds(rt, 4 * litter_limit());
+  if (is_last && !rt->ends) clear_worlds(rt, 4 * litter_limit());
 }
 
 void nt_v8_expose(nt_v8_rt *rt, uint32_t world, uint32_t iface) {

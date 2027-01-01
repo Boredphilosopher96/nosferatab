@@ -335,7 +335,7 @@ struct World {
   std::vector<v8::Global<Value>> stand_ins;  // by interface: what its setup put in its place, or nothing
   std::vector<v8::Global<v8::Object>> patterns;  // by interface: an object to copy, which no script sees
   v8::Global<v8::Object> own[4];  // the same by Own
-  size_t born = 0;  // the heap's size when it was opened
+  size_t born = 0;  // the heap's size when it was opened, or what a collection since has left of that
   // What nt_v8_terms gave the scripts here, each once, with its place. A script has only the place, because V8
   // compares that before it takes a script that it already knows, and keeps those for long. A policy's nonce is
   // another one each time, so each load of a page compiled all its scripts again and left them behind.
@@ -600,6 +600,7 @@ struct nt_v8_rt {
   uint64_t roots = 0;
   size_t live = 0;      // bytes in the heap at the last collection that was started here
   size_t unlittered = 0;  // the heap's size after the last collection of closed worlds
+  size_t kept = 0;        // the same if that was a small heap and had freed little, else 0
   size_t clears = 0;      // V8 marks on its other threads to collect closed worlds, and this much was too much
   bool is_marking = false;  // for a full collection
   size_t cleaned = 0;   // the heap's size after the last nt_v8_collect
@@ -607,8 +608,11 @@ struct nt_v8_rt {
   std::array<Key, 256> keys;  // names of properties that the host has read lately
   size_t bare = SIZE_MAX / 4;  // the smallest that the heap was after a collection of closed worlds, since the last without compiled scripts
   bool litter = false;  // a world was closed since
-  std::vector<v8::Global<v8::Context>> closed;  // weak: those of closed worlds, until a collection for them
-  bool is_held = false;  // the last such collection left one of them
+  // Closed worlds, until a collection for them, and what each may have left: how much the heap grew while it was open.
+  struct Closed { v8::Global<v8::Context> context; size_t weight; bool tried; };  // weak, and whether one left it
+  std::vector<Closed> closed;
+  bool is_held = false;  // the last such collection left one of them, and is worth a second try
+  bool ends = false;  // it is being freed
   std::vector<Temp> temps;
   uint32_t serial = 0;
   // One bit for each number that an open world with globals has to itself, so that wrappers can name theirs in a few
