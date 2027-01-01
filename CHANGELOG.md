@@ -4,6 +4,9 @@
 
 - **Fixed:** each step of a drag has a frame of its own, as in Chromium. A page that looks at the mouse in frames could miss a
   quick drag. In tldraw a right-click drag then opened the menu in 2 to 3 of 60 runs.
+- **Faster:** the first layout of a large page. One of 2,000 cards takes 69 ms instead of 90.
+- **Faster:** a page with a button or a field was styled again from nothing for each web font that arrived. A page of the
+  Node.js documentation now loads in 159 ms instead of 244.
 
 ## 0.1.8
 
