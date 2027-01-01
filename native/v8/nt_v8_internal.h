@@ -547,6 +547,21 @@ struct SharedText {
   bool is_ascii, is_latin;
 };
 class Widened;
+// Bytecode of an earlier run, for as long as V8 reads it. `task` is V8's, when another thread has read it already.
+struct Bytecode {
+  std::unique_ptr<uint8_t[]> bytes;
+  size_t len = 0;
+  v8::ScriptCompiler::ConsumeCodeCacheTask *task = nullptr;  // V8 deletes it with its source
+  bool was_asked = false;
+};
+// Where some lines of a long text are, for [[nt_line_of]]. Filled as far as it was asked.
+struct LineMark {
+  size_t at, units, lines, begin;
+};
+struct LineMarks {
+  std::vector<LineMark> all;
+  bool is_odd = false;  // it has other ends of lines than `\n`
+};
 struct Known {
   std::shared_ptr<const SharedText> text;
   std::string own;  // the text, if it is too short to be shared
@@ -559,6 +574,9 @@ struct Known {
   // One of them.
   v8::Global<v8::UnboundScript> script;
   v8::Global<v8::UnboundModuleScript> module;
+  LineMarks marks{};
+  bool is_saved = false;  // it came with bytecode
+  bool is_driver = false;  // what Playwright sends to each document, see run_again
 };
 struct KnownScripts {
   std::list<Known> all;  // the most recent last
@@ -700,7 +718,7 @@ void nt_send_waiting(nt_v8_rt *);
 void nt_ahead_forget(nt_v8_rt *, bool only_old = false);  // or only what nobody came for in 3 s
 void nt_ahead_end(nt_v8_rt *);
 // Hands over a script that another thread has compiled. False if none has.
-bool nt_ahead_take(nt_v8_rt *, const std::shared_ptr<const SharedText> &shared, std::string_view text, bool module, const std::function<void(v8::ScriptCompiler::StreamedSource *)> &use);
+bool nt_ahead_take(nt_v8_rt *, const std::shared_ptr<const SharedText> &shared, std::string_view text, bool module, const std::function<void(v8::ScriptCompiler::StreamedSource *)> &use, Bytecode *code);
 
 extern std::atomic<bool> nt_watch_awake;
 void nt_watch_wake();
@@ -730,6 +748,14 @@ int nt_cores();
 
 // nt_v8_code.cc. The bytes are borrowed until V8 has compiled.
 bool nt_recording();
+// Whether the next start of the program should have bytecode for this script, which this process then tells about.
+bool nt_is_noted(std::string_view url);
+// Tells of a position whether the function there is a module of a bundle, see `Text` in nt_v8_ahead.cc.
+std::function<bool(int)> nt_bundle_modules(std::string_view text);
+bool nt_looks_bundled(std::string_view text);
+// Whether there is bytecode of earlier runs at all, and that of a script with this text. On any thread, once the first was asked.
+bool nt_has_code();
+Bytecode nt_find_code(std::string_view text, bool module);
 v8::ScriptCompiler::CachedData *nt_saved_code(const uint8_t *code, size_t len);
 void nt_count_code(const v8::ScriptCompiler::CachedData *code);
 
@@ -832,6 +858,10 @@ std::shared_ptr<const SharedText> nt_share_text(nt_v8_rt *, const uint8_t *s, si
 std::shared_ptr<const SharedText> nt_kept_text(nt_v8_rt *, uint64_t name);
 // How much of a script is left without a source map in its last line, which development servers put there.
 size_t nt_code_length(const uint8_t *s, size_t len);
+// Compiles a setup of the engine, with the bytecode that the program brings.
+v8::Local<v8::Script> nt_own_script(nt_v8_rt *rt, v8::Local<v8::Context> cx, v8::Local<v8::String> source, std::string_view text);
+// Where a position in UTF-16 is, counted from 1. False for a text with other ends of lines than `\n`.
+bool nt_line_of(std::string_view text, LineMarks *marks, size_t position, int *line, int *column);
 // The address of the source map that nt_source left out, for the script's origin, or nothing.
 Local<Value> nt_source_map(nt_v8_rt *, const std::shared_ptr<const SharedText> &text);
 void nt_sources_end(nt_v8_rt *);

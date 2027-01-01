@@ -1,19 +1,25 @@
 # Compiled scripts
 
-Each new browser spends about 180 ms compiling an app's scripts that the last browser just threw away. This keeps the
-bytecode between runs. Within one process V8 already compiles each long script once (`Known` in `native/v8/nt_v8.cc`).
+Each new browser would spend 100 to 180 ms compiling an app's scripts that the last browser just threw away. So bytecode is
+kept between runs. Within one process V8 already compiles each long script once (`Known` in `native/v8/nt_v8.cc`).
 
 ## Use
 
+Nothing to do. A browser notes which long script files it ran and which of their functions were called. When the next
+browser starts, a separate process of lowest priority compiles what was noted, and browsers after that take it.
+
 ```
-nosferatab compile -- npx playwright test      # runs the suite as it is, and keeps its long scripts
-NOSFERATAB_COMPILED=1 npx playwright test       # later runs use them
-nosferatab compile --clear                      # forgets them
+NOSFERATAB_COMPILED=0 npx playwright test       # neither uses nor keeps anything
+nosferatab compile -- npx playwright test       # compiles right after the suite, as for an image that CI starts from
+nosferatab compile --clear                      # forgets everything
 ```
 
-Without the variable nothing changes. Long means 16 kB or more. The exit code is the suite's. Run the whole suite: a
-script's eagerly compiled functions are those of the last `compile`. Scripts are looked up by SHA-256 of their text, so
-after an app change nothing needs clearing.
+Long means 16 kB or more. Scripts are looked up by SHA-256 of their text, so after an app change nothing needs clearing.
+
+**What is never kept by itself:** scripts inside a page, and those whose address doesn't end in a script's extension
+(`.js`, `.mjs`, `.ts` and the like), since servers put tokens into them. Browsers with a profile, with vault secrets or
+without a [sandbox](../SECURITY.md) keep nothing; the last also use nothing unless `NOSFERATAB_COMPILED=1` is set.
+`nosferatab compile` also takes scripts inside pages.
 
 **What it gains.** A Playwright worker keeps its browser for all its tests, so a suite gains 180 ms once per worker: 12
 tests on 4 workers went from 2.84 to 2.72 s. It pays most where browsers start often: one script per process, many short
@@ -23,8 +29,8 @@ instead of 50 (3 workers, 2 runs of 14 tests against 3).
 ## Who makes the bytecode
 
 V8 doesn't verify bytecode, so whoever chooses it controls the process: the file must never hold bytecode a page had a hand
-in. Browsers of the suite write only notes (script text and where called functions begin); the `compile` command, which
-runs no page, compiles that text in its own sandbox (one folder, no network) and seals the result. A lying note can only
+in. Browsers write only notes (script text and where called functions begin), into a file that was opened before the
+sandbox closed. A process that runs no page compiles that text in its own sandbox (one folder, no network) and seals the result. A lying note can only
 make the wrong function compile early. What remains is a bug in V8's parser, which every page reaches anyway.
 
 ## The file
@@ -45,8 +51,10 @@ Little-endian. The seal covers a label, the nosferatab version, `NT_V8_BUILD`, t
 protects from other users, damage and other builds, not from this user's programs. Anything wrong: the script compiles as
 usual. Without a [sandbox](../SECURITY.md), a page that took over a browser could forge the file for the next one.
 
-**Secrets in scripts.** A token in a large inline script ends up in the bytecode, readable by this user's programs. So
-browsers with a profile or vault secrets never write notes; they do use what others compiled.
+**Secrets in scripts.** What a script's text holds ends up in the bytecode, readable by this user's programs. That is why
+the list above leaves so much out.
+
+**The engine's own scripts** are compiled when nosferatab is built and lie in the program, so no start compiles them.
 
 `tools/compiled-test.mjs` checks the command, a changed app, and damaged files.
 

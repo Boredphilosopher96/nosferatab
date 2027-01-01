@@ -4,10 +4,14 @@ namespace nosferatab
 
 /// Set for the browsers that a `compile` command starts: the folder for what they note.
 priv const RECORD_VARIABLE: str = "NOSFERATAB_RECORD"
-/// "1" makes a browser use what was compiled.
+/// "0" makes a browser neither use nor keep compiled scripts, and "1" makes it say when there are none.
 priv const COMPILED_VARIABLE: str = "NOSFERATAB_COMPILED"
 
 priv const PACK_NAME: str = "scripts"
+/// In the folder of the pack: what browsers noted that nobody has compiled yet.
+priv const NOTES_NAME: str = "notes"
+/// What a browser runs to compile them.
+priv const COMPILE_NOTES: [str; 2] = ["compile", "--notes"]
 priv const PACK_MAGIC: str = "NTCODE1\n"
 /// Magic, tag, count, and the seal over everything but itself and the code.
 priv const PACK_HEAD: u64 = 48
@@ -110,17 +114,18 @@ priv fn compiled_place() -> str needs { std.sys.Env } fails { DataError } { "${d
 /// Keychain would ask for each test run.
 priv fn compiled_secret(dir: view str, create: bool) -> Vec<u8> needs { nt.guard.Native } fails { nt.guard.GuardError } { nt.guard.root_key(.File("$dir/key"), create)? }
 
-/// Prepares a browser for compiled scripts, if its environment asks for that, before the doors close.
-/// Answers the folder that it has to write into, or an empty name. `is_personal` for a browser with a profile or
-/// secrets: sign-in pages put tokens into scripts, so nothing of its pages is kept.
-fn open_compiled(is_personal: bool) -> str needs { std.sys.Env, std.sys.Stdio, nt.guard.Native, nt.v8.Native } {
+/// Prepares a browser for compiled scripts before the doors close. Answers the folder that it has to write into, or an
+/// empty name. `is_personal` for a browser with a profile or secrets: sign-in pages put tokens into scripts, so nothing
+/// of its pages is kept. `is_open` for one without a sandbox, where a page that took over could forge bytecode.
+fn open_compiled(is_personal: bool, is_open: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, nt.guard.Native, nt.v8.Native } {
     let notes = std.sys.Env.var(RECORD_VARIABLE) ?? ""
     if !notes.is_empty() {
         if is_personal { return "" }
         nt.v8.record_code(notes)
         return notes
     }
-    if std.sys.Env.var(COMPILED_VARIABLE) != .Some("1") { return "" }
+    let wish = std.sys.Env.var(COMPILED_VARIABLE) ?? ""
+    if wish == "0" || (is_open && wish != "1") { return "" }
     let dir = (try compiled_place()).ok() ?? ""
     let opened: Result<(), nt.guard.GuardError> = try {
         let secret = compiled_secret(dir, false)?
@@ -134,13 +139,61 @@ fn open_compiled(is_personal: bool) -> str needs { std.sys.Env, std.sys.Stdio, n
         }
     }
     // Everything still works without it.
-    if opened.is_err() { std.sys.Stdio.eprintln("nosferatab: there are no compiled scripts for this version, so scripts are compiled as usual. Make them with: nosferatab compile -- COMMAND") }
+    if opened.is_err() && wish == "1" { std.sys.Stdio.eprintln("nosferatab: there are no compiled scripts for this version, so scripts are compiled as usual. Make them with: nosferatab compile -- COMMAND") }
+    if !is_personal && !is_open { keep_notes(dir) }
     ""
 }
 
+/// Lets this browser note its scripts for the next one, and has another process compile what earlier ones noted. That one
+/// may still be busy when this browser ends, and works only when nobody else wants to.
+priv fn keep_notes(dir: view str) needs { std.sys.Env, std.sys.Fs, nt.guard.Native, nt.v8.Native } {
+    if (try data_dir()) is .Err(_) { return }
+    let folder = "$dir/$NOTES_NAME"
+    let made: Result<(), nt.guard.GuardError> = try {
+        nt.guard.private_dir(dir)?
+        nt.guard.private_dir(folder)?
+    }
+    if made is .Err(_) { return }
+    let names = [f.name.clone() for f in (try std.sys.Fs.list(folder.clone())).ok() ?? []]
+    if names.any({ n => nt.guard.notes_waiting(folder, n) > 0 }) { let _ = nt.guard.start_apart(COMPILE_NOTES) }
+    let notes = nt.guard.open_notes(folder)
+    if notes.fd >= 0 { nt.v8.note_code(notes.fd) }
+}
+
+/// What [[keep_notes]] started: compiles the notes of browsers that ended.
+priv fn run_compile_notes(dir: view str) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, nt.guard.Native, nt.v8.Native, HostSymbol }
+{
+    nt.guard.yield_to_others()
+    let secret = (try compiled_secret(dir, true)).ok() ?? []
+    if secret.is_empty() { return 1 }
+    let folder = "$dir/$NOTES_NAME"
+    let taken: Vec<Vec<u8>> = []
+    let room = ALL_NOTES_MAX
+    for f in (try std.sys.Fs.list(folder.clone())).ok() ?? [] {
+        let .Some(bytes) = (try nt.guard.take_notes(folder, f.name, room)).ok() else { continue }
+        room -= bytes.len()
+        // One note in each line.
+        let from: u64 = 0
+        for i in 0..bytes.len() {
+            if bytes[i] != 10 { continue }
+            if i > from && taken.len() < NOTES_MAX { taken.push(bytes[from..i].to_vec()) }
+            from = i + 1
+        }
+    }
+    if taken.is_empty() { return 0 }
+    match compile_notes(dir, secret, taken, true) { .Some(_) => 0, .None => 1 }
+}
+
 /// Writes down which scripts this runtime met and which of their functions ran. Call it at the end of a
-/// runtime. Does nothing unless a `compile` command started this browser.
+/// runtime.
 fn note_scripts(runtime: nt.v8.Runtime) needs { nt.v8.Native, nt.guard.Native } {
+    let notes = nt.guard.Notes { fd: nt.v8.code_notes() }
+    if notes.fd >= 0 {
+        // Each goes out in one piece, since other threads write to the same file.
+        for r in runtime.recorded() { let _ = notes.write(std.bytes.of_str("${std.json.encode(r)}\n")) }
+        return
+    }
     let folder = nt.v8.recording()
     if folder.is_empty() { return }
     for r in runtime.recorded() {
@@ -201,7 +254,7 @@ fn join_notes(notes: [Vec<u8>]) -> (Vec<nt.v8.Recorded>, u64) {
     (out, damaged)
 }
 
-pub enum CompileArgs { Run(Vec<str>), Clear }
+pub enum CompileArgs { Run(Vec<str>), Notes, Clear }
 
 priv fn run_compile(a: CompileArgs) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, nt.guard.Native, nt.v8.Native, HostSymbol }
@@ -214,6 +267,7 @@ priv fn run_compile(a: CompileArgs) -> u8
             return 1
         }
     }
+    if a is .Notes { return run_compile_notes(dir) }
     let .Run(command) = a else {
         let gone: Result<(), std.sys.IoError> = try { if std.sys.Fs.exists(dir)? { std.sys.Fs.remove_tree(dir)? } }
         if gone is .Err(e) { std.sys.Stdio.eprintln("nosferatab: can't remove $dir: $e") }
@@ -245,32 +299,48 @@ priv fn run_compile(a: CompileArgs) -> u8
         std.sys.Stdio.eprintln("nosferatab: nothing to compile. The command started no nosferatab with scripts of 16 kB or more, or it stopped the browser without closing it")
         return code
     }
+    match compile_notes(dir, secret, taken, false) {
+        .Some((count, size, damaged)) => {
+            if left_out + damaged > 0 { std.sys.Stdio.eprintln("nosferatab: ${left_out + damaged} notes are left out, because they are damaged or too large") }
+            std.sys.Stdio.eprintln("nosferatab: compiled $count scripts to ${(size + 1023) / 1024} kB")
+            code
+        }
+        .None => 1
+    }
+}
+
+/// Compiles the scripts of these notes in a sandbox, which this process never leaves, and adds the bytecode to the pack in
+/// `dir`. Answers how many there were, their size, and how many notes were damaged. `only_new` leaves out what the pack has.
+priv fn compile_notes(dir: view str, secret: [u8], taken: [Vec<u8>], only_new: bool) -> Option<(u64, u64, u64)>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, nt.guard.Native, nt.v8.Native, HostSymbol }
+{
     let s = Scripting.open()
     // Starts V8, which then has its memory for code before the doors close.
     let (build, tag) = (nt.v8.code_build(), nt.v8.code_tag())
     // From here on foreign text is read and compiled, though none of it runs.
-    if !confine_compiler(dir) { return 1 }
+    if !confine_compiler(dir) { return .None }
     let (notes, damaged) = join_notes(taken)
-    if left_out + damaged > 0 { std.sys.Stdio.eprintln("nosferatab: ${left_out + damaged} notes are left out, because they are damaged or too large") }
-    let old = (try nt.guard.read_own(dir, PACK_NAME, PACK_MAX)).ok() ?? []
+    let kept = read_pack(secret, build, tag, (try nt.guard.read_own(dir, PACK_NAME, PACK_MAX)).ok() ?? [])
     let pieces: Vec<Piece> = []
     let size: u64 = 0
     for n in notes {
+        let key = nt.v8.code_key(n.source, n.is_module)
+        if only_new && kept.any({ p => p.key == key }) { continue }
         if s.runtime.make_code(n) is .Some(c) {
             size += c.len()
-            pieces.push(Piece { key: nt.v8.code_key(n.source, n.is_module), code: c })
+            pieces.push(Piece { key, code: c })
         }
     }
     s.close()
     let count = pieces.len()
-    for p in move read_pack(secret, build, tag, old) { if !pieces[0..count].any({ q => q.key == p.key }) { pieces.push(move p) } }
+    if count == 0 && only_new { return .Some((0, 0, damaged)) }
+    for p in move kept { if !pieces[0..count].any({ q => q.key == p.key }) { pieces.push(move p) } }
     let written: Result<(), nt.guard.GuardError> = try nt.guard.write_own(dir, PACK_NAME, make_pack(secret, build, tag, pieces))
     if written.is_err() {
         std.sys.Stdio.eprintln("nosferatab: can't write $dir/$PACK_NAME")
-        return 1
+        return .None
     }
-    std.sys.Stdio.eprintln("nosferatab: compiled $count scripts to ${(size + 1023) / 1024} kB. Browsers with $COMPILED_VARIABLE=1 in their environment use them")
-    code
+    .Some((count, size, damaged))
 }
 
 /// Runs the command as it is, with its own input and output, and answers how it ended.

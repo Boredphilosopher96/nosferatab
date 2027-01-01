@@ -38,20 +38,31 @@ const refusal = /there are no compiled scripts for this version/
 const use = { NOSFERATAB_COMPILED: '1' }
 
 page('one')
-const plain = opens({}, 'one')
+const off = { NOSFERATAB_COMPILED: '0' }
+const plain = opens(off, 'one')
 // The home folder itself can be there: on macOS each start keeps its sandbox rules in it.
 const place = path.dirname(pack)
-assert(!fs.existsSync(place), 'without being asked it keeps nothing')
+assert(!fs.existsSync(place), 'when told so, it keeps nothing')
+// By itself: the first start leaves notes, and the second has another process compile them.
+const notes = () => fs.readdirSync(path.join(place, 'notes')).filter((f) => fs.statSync(path.join(place, 'notes', f)).size)
+opens({}, 'one')
+assert.equal(notes().length, 1)
+opens({}, 'one')
+for (let i = 0; i < 300 && !fs.existsSync(pack); i++) await new Promise((done) => setTimeout(done, 100))
+const own = opens({}, 'one')
+assert(own.ms < plain.ms * 0.8, 'a later start uses them')
+while (notes().length) opens({}, 'one')
+assert.equal(run({}, ['compile', '--clear']).status, 0)
 assert.match(opens(use, 'one').stderr, refusal)
 assert.equal(run({}, ['compile', '--clear']).status, 0)
-assert(!fs.existsSync(place), 'looking for the file makes no folder')
+assert(!fs.existsSync(place))
 
 // On macOS the command ends with 1 if it could still connect from its sandbox.
 const made = run({}, ['compile', '--', program, ...capture])
 assert.equal(made.status, 0, made.stderr)
 assert.match(made.stderr, /compiled 1 scripts to \d+ kB/)
 assert.equal(fs.statSync(pack).mode & 0o777, 0o600)
-assert.deepEqual(fs.readdirSync(path.dirname(pack)).sort(), ['key', 'scripts'])
+assert.deepEqual(fs.readdirSync(path.dirname(pack)).filter((f) => f != 'notes').sort(), ['key', 'scripts'])
 assert.deepEqual(fs.readdirSync(dir).filter((f) => f.startsWith('nosferatab-notes')), [], 'the notes are gone')
 const quick = opens(use, 'one')
 assert.equal(quick.stderr, '')

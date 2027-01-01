@@ -72,6 +72,17 @@ test "a new runtime runs a long script from bytecode that a clean one made" {
         let key = code_key(source, false)
         serve(path, whole, code_sum(whole), key, code_tag())
         assert next_run(source) == ("\"27some text to be long\"", 1, 0)
+        // Another thread reads it for a script that waits, and compiles one that isn't there.
+        let ahead = open()
+        provide { V8(ahead) } {
+            let w = nt.script.Js.open_world(host_of(PAGE), "page")
+            let (used, _) = code_counts()
+            assert after_others(ahead, w, source) == ("\"27some text to be long\"", true)
+            assert code_counts().0 == used + 1
+            assert after_others(ahead, w, long_source("used(1) + f8(1)")) == ("\"28some text to be long\"", true)
+            assert code_counts().0 == used + 1
+        }
+        ahead.close()
         // Another text, another version, damaged code, and code that V8 itself refuses.
         assert next_run(long_source("used(1) + f8(1)")) == ("\"28some text to be long\"", 0, 0)
         serve(path, whole, code_sum(whole), key, code_tag() + 1)
@@ -83,6 +94,124 @@ test "a new runtime runs a long script from bytecode that a clean one made" {
         assert next_run(source) == ("\"27some text to be long\"", 0, 1)
         use_code(-1, 0, [])
         let _ = try std.sys.Fs.remove(path)
+    }
+}
+
+test "a browser notes its files and not what a page has inside" {
+    provide { Native, TestSym } {
+        // Also where the parser doesn't ask whether a function ran: in one that it compiles later, and between two others.
+        let source = long_source("class C { m = (a) => { const g = (b) => ((c) => c + b)(a); return g(a) } }; new C().m(1) + used(1)")
+        note_code(1)
+        let rt = open()
+        let seen: Vec<Recorded> = []
+        provide { V8(rt) } {
+            let w = nt.script.Js.open_world(host_of(PAGE), "page")
+            nt.script.Js.drop_value(nt.script.Js.run(w, source, "https://example.test/new.js?v=1", 1)?)
+            nt.script.Js.drop_value(nt.script.Js.run(w, long_source("2"), "https://example.test/", 1)?)
+            seen = rt.recorded()
+        }
+        rt.close()
+        note_code(-1)
+        assert seen.len() == 1 && seen[0].source == source
+        let sizes: Vec<u64> = []
+        for has_functions in [false, true] {
+            let clean = open()
+            sizes.push((clean.make_code(Recorded { functions: if has_functions { seen[0].functions.clone() } else { "" }, ..seen[0].clone() }) ?? []).len())
+            clean.close()
+        }
+        assert sizes[0] > 0 && sizes[1] > sizes[0] + 500
+    }
+}
+
+test "a new runtime runs the script of a driver from bytecode" {
+    provide { Native, TestSym, std.sys.SystemFs } {
+        let source = long_source("globalThis.n = (globalThis.n ?? 0) + used(1); return { n }").replace("function used", "\n(() => {\nconst module = {};\n/*\t\"é\u{2028}${std.text.repeat("x", 70_000)}*/function used")
+        source.push("})();")
+        let text = std.json.encode(source)
+        note_code(1)
+        let rt = open()
+        let seen: Vec<Recorded> = []
+        provide { V8(rt) } {
+            let w = nt.script.Js.open_world(host_of(PAGE), "page")
+            assert asked(r#"{"id":1,"method":"Runtime.enable"}"#).len() > 0
+            assert asked(evaluate_in(2, nt.script.Js.inspected_as(w), text)).contains("\"type\":\"object\"")
+            assert asked(evaluate_in(3, nt.script.Js.inspected_as(w), text)).contains("\"type\":\"object\"")
+            assert eval(w, "n") == "4"
+            seen = rt.recorded()
+        }
+        rt.close()
+        note_code(-1)
+        assert seen.len() == 1
+        assert seen[0].source == source
+        assert seen[0].functions != ""
+        let clean = open()
+        let code = clean.make_code(seen[0]) ?? []
+        clean.close()
+        let path = "/tmp/nt-code-${std.perf.now_ns()}"
+        serve(path, code, code_sum(code), code_key(source, false), code_tag())
+        let next = open()
+        let (used, refused) = code_counts()
+        provide { V8(next) } {
+            let w = nt.script.Js.open_world(host_of(PAGE), "page")
+            assert asked(r#"{"id":1,"method":"Runtime.enable"}"#).len() > 0
+            let first = asked(evaluate_in(1, nt.script.Js.inspected_as(w), text))
+            assert first.contains("{\"id\":1,\"result\":{\"result\":{\"type\":\"object\"")
+            assert asked(evaluate_in(2, nt.script.Js.inspected_as(w), text)).contains("{\"id\":2,\"result\":{\"result\":{\"type\":\"object\"")
+            assert eval(w, "n") == "4"
+        }
+        next.close()
+        assert code_counts() == (used + 1, refused)
+        use_code(-1, 0, [])
+        let _ = try std.sys.Fs.remove(path)
+    }
+}
+
+test "the shim hashes as the writer of the bytecode does" {
+    provide { Native } {
+        let text: Vec<u8> = []
+        for i in 0..1000u64 {
+            if i < 200 || i % 97 == 0 {
+                for quick in 0..2i32 {
+                    let sum: [u8; 32] = [0; 32]
+                    Native.sha256(text, quick, mut sum)
+                    assert sum == code_sum(text)
+                }
+            }
+            text.push((i * 7 & 255).to_u8())
+        }
+    }
+}
+
+test "a function of a long file is found by line and column" {
+    provide { Native, TestSym } {
+        let rt = open()
+        provide { V8(rt) } {
+            let w = nt.script.Js.open_world(host_of(PAGE), "page")
+            // One with other ends of lines is left to V8.
+            let ends = ["", "// \r\n", "// \u{2028}"]
+            for i in 0..3u64 {
+                let end = ends[i]
+                let source = long_source("/* é😀 */ globalThis.late = function () {}\n$end").replace("function f9(", "/* é😀\n */ function f9(")
+                nt.script.Js.drop_value(nt.script.Js.run(w, source, "https://example.test/new$i.js", 1)?)
+                let before = source[0..source.find("function () {}") ?? 0]
+                let line = before.count("\n").to_u32() + 1
+                let f = nt.script.Js.run(w, "late", "", 1)?
+                let at = nt.script.Js.site_of(f)
+                // An emoji counts as two.
+                assert at.is_some()
+                if at is .Some(x) { assert "${x.url} ${x.line} ${x.column}" == "https://example.test/new$i.js $line 38" }
+                nt.script.Js.drop_value(f)
+                // Places noted on the way serve those before and after them.
+                for name in ["f2", "f9", "f2", "f399", "f9"] {
+                    let f = nt.script.Js.run(w, name, "", 1)?
+                    let start = source.find("function $name(") ?? 0
+                    let line = source[0..start].count("\n").to_u32() + 1
+                    if nt.script.Js.site_of(f) is .Some(x) { assert "$name ${x.line}" == "$name $line" } else { assert false }
+                    nt.script.Js.drop_value(f)
+                }
+            }
+        }
+        rt.close()
     }
 }
 

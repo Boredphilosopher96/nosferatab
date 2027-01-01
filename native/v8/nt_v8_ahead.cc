@@ -10,6 +10,8 @@
 // like the pointer in it.
 void nt_streamed_source(void *self, v8::ScriptCompiler::FlexibleExternalSourceStream *stream)
     NT_SYMBOL("_ZN2v814ScriptCompiler14StreamedSourceC1ENSt4__Cr10unique_ptrINS0_28FlexibleExternalSourceStreamENS2_14default_deleteIS4_EEEE");
+v8::ScriptCompiler::ConsumeCodeCacheTask *nt_consume_code(v8::Isolate *iso, v8::ScriptCompiler::CachedData *code)
+    NT_SYMBOL("_ZN2v814ScriptCompiler35StartConsumingCodeCacheOnBackgroundEPNS_7IsolateENSt4__Cr10unique_ptrINS0_10CachedDataENS3_14default_deleteIS5_EEEE");
 // The languages that `Intl` knows for numbers and for dates. V8 finds out once, which takes 10 to 20 ms, and
 // whoever comes meanwhile waits for it.
 const void *nt_number_locales() NT_SYMBOL("_ZN2v88internal14JSNumberFormat19GetAvailableLocalesEv");
@@ -88,6 +90,19 @@ class Text final : public Compiler::FlexibleExternalSourceStream {
 };
 }  // namespace
 
+std::function<bool(int)> nt_bundle_modules(std::string_view text) {
+  auto t = std::make_shared<Text>(text);
+  t->GetNextChunk();
+  return [t](int at) { return t->is_module(at); };
+}
+bool nt_looks_bundled(std::string_view text) {
+  // A bundle begins with little else than its modules.
+  Text t(text.substr(0, 64 << 10));
+  for (size_t at = 0; (at = text.find('(', at)) < 64 << 10; at++)
+    if (t.is_module(int(at))) return true;
+  return false;
+}
+
 struct Ahead {
   enum State { kQueued = 1, kRunning, kDone };  // as nt_v8_is_ahead tells
   uint64_t id;
@@ -98,16 +113,30 @@ struct Ahead {
   alignas(Compiler::StreamedSource) unsigned char room[sizeof(Compiler::StreamedSource)];
   Compiler::ScriptStreamingTask *task = nullptr;
   State state = kQueued;  // guarded by the queue's lock
+  v8::Isolate *iso;
+  bool looks;     // whether there may be bytecode
+  Bytecode code;  // then no task ran
   std::chrono::steady_clock::time_point born = std::chrono::steady_clock::now();
 
   Compiler::StreamedSource *source() { return reinterpret_cast<Compiler::StreamedSource *>(room); }
-  Ahead(v8::Isolate *iso, uint64_t i, bool m, std::shared_ptr<const SharedText> s, std::string_view t) : id(i), module(m), shared(std::move(s)), own(shared ? std::string_view() : t) {
+  Ahead(v8::Isolate *iso, uint64_t i, bool m, std::shared_ptr<const SharedText> s, std::string_view t, bool is_noted) : id(i), module(m), shared(std::move(s)), own(shared ? std::string_view() : t), iso(iso), looks(nt_has_code()) {
     text = shared ? std::string_view(shared->bytes).substr(0, shared->code) : own;
     auto *stream = new Text(text, shared && shared->is_ascii);
     nt_streamed_source(room, stream);
-    task = Compiler::StartStreaming(iso, source(), m ? v8::ScriptType::kModule : v8::ScriptType::kClassic, Compiler::kConsumeCompileHints, [](int at, void *t) { return static_cast<Text *>(t)->is_module(at); }, stream);
+    auto type = m ? v8::ScriptType::kModule : v8::ScriptType::kClassic;
+    // V8 can't both take hints and note what ran.
+    task = is_noted && !nt_looks_bundled(text) ? Compiler::StartStreaming(iso, source(), type, Compiler::kProduceCompileHints)
+                                               : Compiler::StartStreaming(iso, source(), type, Compiler::kConsumeCompileHints, [](int at, void *t) { return static_cast<Text *>(t)->is_module(at); }, stream);
+  }
+  // Without it, V8 compiles.
+  void run() {
+    if (looks) code = nt_find_code(shared ? std::string_view(shared->bytes) : text, module);
+    if (!code.len) return task->Run();
+    code.task = nt_consume_code(iso, nt_saved_code(code.bytes.get(), code.len));
+    if (code.task) code.task->Run();
   }
   ~Ahead() {
+    delete code.task;
     delete task;
     source()->~StreamedSource();
   }
@@ -200,7 +229,7 @@ void *work(void *) {
     q.busy++;
     hold.unlock();
     look_for_locales(q, a->text);
-    a->task->Run();
+    a->run();
     hold.lock();
     a->state = Ahead::kDone;
     q.busy--;
@@ -255,7 +284,7 @@ void nt_ahead_end(nt_v8_rt *rt) {
     nt_ahead_forget(rt);
   }
 }
-bool nt_ahead_take(nt_v8_rt *rt, const std::shared_ptr<const SharedText> &shared, std::string_view text, bool module, const std::function<void(v8::ScriptCompiler::StreamedSource *)> &use) {
+bool nt_ahead_take(nt_v8_rt *rt, const std::shared_ptr<const SharedText> &shared, std::string_view text, bool module, const std::function<void(v8::ScriptCompiler::StreamedSource *)> &use, Bytecode *code) {
   auto i = std::find_if(rt->ahead.begin(), rt->ahead.end(), [&](Ahead *a) { return a->module == module && a->shared == shared && (shared || a->text == text); });
   // This thread must not wait for one that still works, since that one may wait for a collection here.
   if (i == rt->ahead.end()) return false;
@@ -267,15 +296,21 @@ bool nt_ahead_take(nt_v8_rt *rt, const std::shared_ptr<const SharedText> &shared
   }
   rt->ahead.erase(i);
   bool is_done = a->state == Ahead::kDone;
-  if (is_done) use(a->source());
+  bool is_code = is_done && a->code.len;
+  if (is_code) {
+    *code = std::move(a->code);
+    a->code.task = nullptr;
+  } else if (is_done) {
+    use(a->source());
+  }
   delete a;
-  return is_done;
+  return is_done && !is_code;
 }
 
 // `name` is that of nt_v8_text_keep, or 0.
 static void start_ahead(nt_v8_rt *rt, uint64_t id, uint64_t name, const uint8_t *text, size_t len, const uint8_t *url, size_t url_len, int32_t module) {
-  // Scripts with bytecode from an earlier run don't need it, and a recording wants to know what ran.
-  if (most_threads() < 1 || len < NT_V8_LONG_SCRIPT || nt_recording() || nt_v8_code_wanted(rt, len, url, url_len, 1, module)) return;
+  // A recording wants to know what ran.
+  if (most_threads() < 1 || len < NT_V8_LONG_SCRIPT || nt_recording()) return;
   std::string_view from(reinterpret_cast<const char *>(url), url_len);
   if (rt->known.has(from, module)) return;
   Enter e(rt);
@@ -283,7 +318,7 @@ static void start_ahead(nt_v8_rt *rt, uint64_t id, uint64_t name, const uint8_t 
   size_t all = len;
   for (Ahead *a : rt->ahead) all += a->text.size();
   if (all > kMostText) nt_ahead_forget(rt);
-  auto *a = new Ahead(rt->iso, id, module, name ? nt_kept_text(rt, name) : nt_share_text(rt, text, len), {reinterpret_cast<const char *>(text), len});
+  auto *a = new Ahead(rt->iso, id, module, name ? nt_kept_text(rt, name) : nt_share_text(rt, text, len), {reinterpret_cast<const char *>(text), len}, nt_is_noted(from));
   if (!a->task) { delete a; return; }
   rt->ahead.push_back(a);
   Queue &q = queue();
