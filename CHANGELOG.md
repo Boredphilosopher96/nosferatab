@@ -1,64 +1,42 @@
 # Changelog
 
-## Unreleased
+## 0.1.9
 
-- **Pages with a service worker**: the files that it stores for later no longer hold up what the page asks for now. In
-  SvelteKit's test app a click on a link shows the next page after about 60 ms instead of 245.
-- **Pages with `:has()`**: a click or a move of the mouse restyles only what such a rule can touch. One rule like
-  `html:has(.dark)` used to restyle the whole page each time.
-- **Pages with a menu placed by CSS anchors**: what turns or changes its color no longer lays out the page in every frame.
-- **The `load` event** comes right after the last file it waits for, as in Chromium, and not after what the app does next. On a
-  large page `waitForLoadState('networkidle')` could wait forever because of it.
-- **Pages with container queries**: only elements that ask for the size of a container wait for a layout.
-- **Fixed:** the date and time fields' icons are no longer requests that a page's service worker or a test can see.
-- **Fixed:** a download that Playwright refuses begins and is canceled, as in Chromium.
-- Tests can set the insets of a phone's notch (`Emulation.setSafeAreaInsetsOverride`).
-- **Faster:** a new browser context takes files that can't have changed from an earlier one, instead of downloading them for
-  every test: those marked `immutable`, and scripts, style sheets and fonts with a digest in the name, as webpack and Vite
-  write them. Such a file comes after the data that the page asked for before it, as a download would, but no later than its
-  download took. Playwright sees ordinary requests. `--no-early-requests` turns it off.
-- **Faster:** `getBBox` and its kin measure only the element asked about, not every SVG of the page, and running SMIL
-  animations no longer resolve styles that they replace.
-- **Tables and grids of 100,000 rows:** scrolling, hovering and sorting take 10 to 30% less processor time in AG Grid, Ant Design
-  and TanStack Table.
-- **Charts:** moving the mouse over an SVG chart of 5,000 to 10,000 shapes takes a half to a fifth of the time, and drawing it
-  again a third less.
+Compared with 0.1.8:
+
+- **Suites that open a new context for each test** download files that can't have changed only once: those marked `immutable`,
+  and scripts, style sheets and fonts with a digest in the name, as webpack and Vite write them. Playwright sees ordinary
+  requests. `--no-early-requests` turns it off.
+- **Tables of 100,000 rows:** scrolling, hovering and sorting take 10 to 30% less processor time in AG Grid, Ant Design and
+  TanStack Table. An agent's session on a dashboard with one needs 750 MB at most instead of 1,090.
+- **SVG charts and drawings:** moving the mouse over 5,000 to 10,000 shapes takes a half to a fifth of the time, drawing them
+  again a third less. `getBBox` and its kin look only at what changed.
 - **Styles set by scripts** (`transform`, colors, `var()`, `display`) take as little as a sixth of the time.
-- **Pages with a service worker**: the files that it stores for later no longer hold up what the page asks for now. In
-  SvelteKit's test app a click on a link shows the next page after about 60 ms instead of 245.
-- **Pages with `:has()`**: a click or a move of the mouse restyles only what such a rule can touch. One rule like
-  `html:has(.dark)` used to restyle the whole page each time.
-- **Pages with a menu placed by CSS anchors**: what turns or changes its color no longer lays out the page in every frame.
-- **The `load` event** comes right after the last file it waits for, as in Chromium, and not after what the app does next. On a
-  large page `waitForLoadState('networkidle')` could wait forever because of it.
-- **Pages with container queries**: only elements that ask for the size of a container wait for a layout.
-- **Fixed:** the date and time fields' icons are no longer requests that a page's service worker or a test can see.
-- **Fixed:** a download that Playwright refuses begins and is canceled, as in Chromium.
-- Tests can set the insets of a phone's notch (`Emulation.setSafeAreaInsetsOverride`).
-- **Faster:** a picture of a whole long page with many links takes 0.4 s instead of 5.6 (36,000 px, 4 cores), and one of what
-  shows after scrolling there 12 ms instead of 56. A PDF of that page takes less than half the time.
-- **New for agents:** the tool `script` runs a short script of user actions and reads, with loops and conditions, in one call.
-- **Faster:** Playwright's traces with snapshots look only at what changed. A traced test on a long page takes half the time
-  and CPU, and the snapshots are the same. Known are the scripts of Playwright 1.61 to 1.67; others run as before.
-- **Faster:** editors with long documents. With 500 paragraphs, typing, moving, copying and pasting in Lexical and ProseMirror
-  take about a third of 0.1.8's time, in Quill, Slate and TinyMCE 53 to 63%; in a `textarea` with 3,000 lines 15%.
-- **Fixed:** a page may read the clipboard while a key pastes, as in Chromium. Monaco does.
-- **Fixed:** what a page puts off while a key is pressed waits until the next frame, as in Chromium, and not until the keys
-  pause. TinyMCE lost the text of a long document when it was cut and pasted quickly.
-- **Fixed:** promises of `navigator.clipboard` settle in a later task, as in Chromium.
-- **Fixed:** what is copied or cut is read after the page heard of it, as in Chromium. A `copy` listener that changed the
-  selection had no effect, and a field that it turned into a password field was copied.
-- **Less memory** on pages that make large tables anew: a dashboard with 100,000 rows that an agent works with takes 750 MB at
-  most instead of 1,090, and its session 15% less time. V8 let garbage grow to three times what was alive before it
-  collected all of it. Now one collection begins beside the page soon after a load, once as much has piled up as was alive.
-- **Fixed:** each step of a drag has a frame of its own, as in Chromium. A page that looks at the mouse in frames could miss a
-  quick drag. In tldraw a right-click drag then opened the menu in 2 to 3 of 60 runs.
+- **Text editors with long documents:** with 500 paragraphs, typing, moving, copying and pasting in Lexical and ProseMirror take
+  about a third of the time, in Quill, Slate and TinyMCE 53 to 63%; in a `textarea` with 3,000 lines 15%.
 - **Large pages load faster:** striped tables no longer count their rows anew for each cell, elements whose ids no rule names
-  share their styles, and large style sheets are read in less time. Content that `content-visibility` skips gets no boxes until
-  something asks for it. A button or field no longer makes the page start its styles over for each web font.
+  share their styles, large style sheets are read in less time, and content that `content-visibility` skips gets no boxes until
+  something asks for it.
 - **Pages from far away need fewer round trips:** fonts and backgrounds are asked for while a script still loads, `103 Early
   Hints` and `preconnect` count, urgent files go first, and TLS 1.2 connects in one round trip less.
-- **Fixed:** a faded box with a fixed or absolute one in it, inside of a box that scrolls, stopped the next picture for ever.
+- **Pages with `:has()`, container queries or menus placed by CSS anchors** compute styles and layout only where such a rule can
+  change something. One rule like `html:has(.dark)` used to restyle the whole page with each click.
+- **Pages with a service worker:** the files that it stores for later no longer hold up what the page asks for now. In
+  SvelteKit's test app a click on a link shows the next page after about 60 ms instead of 245.
+- **Pictures of whole long pages** take 0.4 s instead of 5.6 (36,000 px, 4 cores), PDFs of them less than half the time.
+- **Playwright's traces with snapshots** look only at what changed. A traced test on a long page takes half the time.
+- **New for agents:** the tool `script` runs a short script of user actions and reads, with loops and conditions, in one call.
+- Tests can set the insets of a phone's notch (`Emulation.setSafeAreaInsetsOverride`).
+
+Fixed, now as in Chromium:
+
+- `load` comes right after the last file it waits for. On a large page `waitForLoadState('networkidle')` could wait forever.
+- A faded box with a fixed or absolute one in it, inside of a box that scrolls, stopped the next picture for ever.
+- What a page puts off while a key is pressed waits until the next frame. TinyMCE lost text that was cut and pasted quickly.
+- A page may read the clipboard while a key pastes, `navigator.clipboard` settles in a later task, and what is copied is read
+  after the page's own `copy` listeners.
+- Each step of a drag has a frame of its own. In tldraw a right-click drag opened the menu in 2 to 3 of 60 runs.
+- The icons of date and time fields are no requests that a test can see, and a download that Playwright refuses is canceled.
 
 ## 0.1.8
 
