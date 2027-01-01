@@ -552,9 +552,9 @@ static int on_connection(void *user, char *remote, char *local, int remote_port,
     curl_off_t found = 0, connected = 0;
     curl.easy_getinfo(j->curl, CURLINFO_NAMELOOKUP_TIME_T, &found);
     curl.easy_getinfo(j->curl, CURLINFO_CONNECT_TIME_T, &connected);
-    s->is_far = s->is_far || connected - found >= FAR_US;
+    if (connected - found >= FAR_US) s->is_far = s->is_remote = 1;
   }
-  if (s->way == MANY && s->is_far && s->running > 1) {
+  if (s->way == MANY && s->is_remote && s->running > 1) {
     curl_socket_t fd = -1;
     curl.easy_getinfo(j->curl, CURLINFO_ACTIVESOCKET, &fd);
     if (fd >= 0) cork(net, fd);
@@ -1153,6 +1153,12 @@ static int are_headers(const uint8_t *at, size_t len) {
   return 1;
 }
 
+static void send_new(nt_net *net) {
+  if (!net->has_new) return;
+  net->has_new = 0;
+  settle(net);
+}
+
 void nt_net_start(nt_net *net, uint64_t key, const uint8_t *method, size_t method_len, const uint8_t *url, size_t url_len,
                   const uint8_t *headers, size_t headers_len, const uint8_t *body, size_t body_len,
                   const uint8_t *proxy, size_t proxy_len, uint32_t flags) {
@@ -1191,14 +1197,10 @@ void nt_net_start(nt_net *net, uint64_t key, const uint8_t *method, size_t metho
       stand_in_line(j);
     }
     net->has_new = 1;
+    /* A near server that takes many at once begins with the first while the others are still being asked for. */
+    if (j->site && j->site->way == MANY && !j->site->is_remote && has_room(j->site)) send_new(net);
   }
   pthread_mutex_unlock(&net->lock);
-}
-
-static void send_new(nt_net *net) {
-  if (!net->has_new) return;
-  net->has_new = 0;
-  settle(net);
 }
 
 void nt_net_flush(nt_net *net) {
