@@ -129,8 +129,9 @@ not apply:
 
 - **Thorough collection waits for 30 s of silence**, not 2 s, since it forgets what V8 learned about the code. Costs memory
   during short pauses (1,300 MB at most against 300; Chromium 1,650).
-- **On one core TurboFan waits until a page has kept its thread busy for 2 s** (`nt_calm`). Its code outlived few pages of
-  tests, and V8's thread took the time from the page: 3 to 5% of a run. With idle cores that saved processor time only.
+- **A page waits for the thread that compiles its next script only if that has begun**, or if the script is a bundle that
+  starts its own modules (`starts_modules`). Threads compile a bundle's modules with it. For 4 MB whose modules all run that
+  saves 55 ms, and where none run it costs 18.
 - **An early collection** (`kPile` in `native/v8/nt_v8.cc`): V8 alone lets the heap grow to four times what was alive. 0.25 s
   after as much garbage as live data has piled up, a full one begins beside the page, once for each load and every 5 s at
   most. An agent's session with 100,000 rows peaks at 750 MB, not 1,090. Without the wait React still held the old rows in

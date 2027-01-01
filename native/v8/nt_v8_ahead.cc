@@ -21,12 +21,12 @@ using Compiler = v8::ScriptCompiler;
 // The text of one script in one piece.
 class Text final : public Compiler::FlexibleExternalSourceStream {
  public:
-  explicit Text(std::string_view utf8) : from_(utf8) {}
+  explicit Text(std::string_view utf8, bool is_ascii = false) : from_(utf8), is_ascii_(is_ascii) {}
   Chunk GetNextChunk() override {
     using Encoding = Compiler::FlexibleExternalSourceStream::ChunkEncoding;
     if (given_) return Chunk(nullptr, length_, 0, Encoding::kOneByte);
     given_ = true;
-    if (std::all_of(from_.begin(), from_.end(), [](char c) { return !(c & 0x80); })) {
+    if (is_ascii_ || std::all_of(from_.begin(), from_.end(), [](char c) { return !(c & 0x80); })) {
       length_ = from_.size();
       return Chunk(reinterpret_cast<const uint8_t *>(from_.data()), 0, length_, Encoding::kOneByte);
     }
@@ -83,6 +83,7 @@ class Text final : public Compiler::FlexibleExternalSourceStream {
   std::string_view from_;
   std::vector<uint16_t> wide_;
   size_t length_ = 0;
+  bool is_ascii_ = false;
   bool given_ = false;
 };
 }  // namespace
@@ -102,7 +103,7 @@ struct Ahead {
   Compiler::StreamedSource *source() { return reinterpret_cast<Compiler::StreamedSource *>(room); }
   Ahead(v8::Isolate *iso, uint64_t i, bool m, std::shared_ptr<const SharedText> s, std::string_view t) : id(i), module(m), shared(std::move(s)), own(shared ? std::string_view() : t) {
     text = shared ? std::string_view(shared->bytes).substr(0, shared->code) : own;
-    auto *stream = new Text(text);
+    auto *stream = new Text(text, shared && shared->is_ascii);
     nt_streamed_source(room, stream);
     task = Compiler::StartStreaming(iso, source(), m ? v8::ScriptType::kModule : v8::ScriptType::kClassic, Compiler::kConsumeCompileHints, [](int at, void *t) { return static_cast<Text *>(t)->is_module(at); }, stream);
   }
@@ -125,7 +126,10 @@ struct Queue {
 
   // Whether a thread is about to take it. It mostly begins within 100 us, so a page that didn't wait for it
   // compiled the script a second time.
-  bool is_next(const Ahead *a) const { return std::find(jobs.begin(), jobs.end(), a) - jobs.begin() < threads - busy; }
+  bool is_next(const Ahead *a) const {
+    auto i = std::find(jobs.begin(), jobs.end(), a);
+    return i != jobs.end() && i - jobs.begin() < threads - busy;
+  }
 };
 // None on a single core, where one made the first page of a large app 6% slower.
 int most_threads() {
@@ -137,10 +141,40 @@ Queue &queue() {
   return *q;
 }
 bool start_thread();
+// Whether the file is a bundle that starts an app: it has modules, and a function or a call behind them. Others leave their
+// modules for later, as `(self.chunks=self.chunks||[]).push([[1],{2:(e,t,n)=>{…}}]);` does.
+bool starts_modules(std::string_view text) {
+  std::string_view head = text.substr(0, 4096);
+  Text t(head, true);
+  size_t at = 0;
+  while ((at = head.find('(', at)) != head.npos && !t.is_module(int(at))) at++;
+  if (at == head.npos) return false;
+  text = text.substr(text.size() - std::min<size_t>(text.size(), 300));
+  text = text.substr(0, text.rfind("\n//#"));
+  auto trim = [&](std::string_view what) { text = text.substr(0, text.find_last_not_of(what) + 1); };
+  trim("\n; ");
+  if (!text.ends_with("}])")) return true;
+  text.remove_suffix(3);
+  trim("\n ,");
+  return !text.ends_with('}');
+}
 // Has another thread get ready for what the script names, while this one compiles.
 void look_for_locales(Queue &q, std::string_view text) {
-  bool numbers = text.find("NumberFormat") != text.npos || text.find("toLocaleString") != text.npos;
-  bool dates = text.find("DateTimeFormat") != text.npos || text.find("toLocaleDateString") != text.npos;
+  // All four names have `For` or `Loc` in them. Looking for each in the whole text took 2 ms for 4 MB, a tenth of that now.
+  bool numbers = false, dates = false;
+  constexpr size_t kBlock = 4096, kLongest = 18;
+  for (size_t at = 0; at + kLongest < text.size() && !(numbers && dates); at += kBlock) {
+    const char *s = text.data() + at;
+    size_t n = std::min(kBlock, text.size() - at - 2);
+    unsigned char hit = 0;
+    for (size_t i = 0; i < n; i++) hit |= (s[i + 1] == 'o') & (((s[i] == 'F') & (s[i + 2] == 'r')) | ((s[i] == 'L') & (s[i + 2] == 'c')));
+    if (!hit) continue;
+    size_t from = at - std::min(at, kLongest);
+    std::string_view near = text.substr(from, at + kBlock + kLongest - from);
+    auto has = [&](std::string_view name) { return near.find(name) != near.npos; };
+    numbers = numbers || has("NumberFormat") || has("toLocaleString");
+    dates = dates || has("DateTimeFormat") || has("toLocaleDateString");
+  }
   std::lock_guard<std::mutex> hold(q.lock);
   q.numbers |= numbers && !std::exchange(q.had_numbers, q.had_numbers || numbers);
   q.dates |= dates && !std::exchange(q.had_dates, q.had_dates || dates);
@@ -268,15 +302,22 @@ int32_t nt_v8_is_bundled(const uint8_t *text, size_t len, int32_t at) {
   t.GetNextChunk();
   return t.is_module(at);
 }
-int32_t nt_v8_is_ahead(nt_v8_rt *rt, uint64_t id, uint32_t wait_us) {
+// For both of those below. `mine` is the page's own question, which needs the script next.
+static int32_t ask_ahead(nt_v8_rt *rt, uint64_t id, uint32_t wait_us, bool mine) {
   for (Ahead *a : rt->ahead) {
     if (a->id != id) continue;
     Queue &q = queue();
     std::unique_lock<std::mutex> hold(q.lock);
+    // Nobody has begun it. A thread would compile all modules while the page waits, 18 ms more for 4 MB of which few run.
+    // So the page compiles it, and then what runs.
+    if (mine && a == rt->ahead.front() && a->state == Ahead::kQueued && !starts_modules(a->text)) std::erase(q.jobs, a);
     auto state = [&] { return a->state == Ahead::kQueued && q.is_next(a) ? Ahead::kRunning : a->state; };
     if (wait_us && state() == Ahead::kRunning) q.done.wait_for(hold, std::chrono::microseconds(wait_us));
     return state();
   }
   return 0;
 }
+int32_t nt_v8_is_ahead(nt_v8_rt *rt, uint64_t id, uint32_t wait_us) { return ask_ahead(rt, id, wait_us, false); }
+int32_t nt_v8_waits_for_ahead(nt_v8_rt *rt, uint64_t id, uint32_t wait_us) { return ask_ahead(rt, id, wait_us, true) == Ahead::kRunning; }
+int32_t nt_v8_starts_modules(const uint8_t *text, size_t len) { return starts_modules({reinterpret_cast<const char *>(text), len}); }
 }
