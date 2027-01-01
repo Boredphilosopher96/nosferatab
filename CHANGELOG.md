@@ -5,7 +5,8 @@
 Compared with 0.1.9:
 
 - **Apps load sooner from the second browser on:** tldraw in 183 ms instead of 392, Excalidraw in 146 instead of 281 (4 cores).
-  Their long script files are kept in compiled form.
+  Their long script files are kept in compiled form. A page with Plotly loads and draws in 165 ms from the third browser on,
+  Chromium takes 519.
 - **So a run now leaves files behind.** Without a profile it used to leave nothing in your home folder. Now `compiled/` in the
   data folder (`~/.local/share/nosferatab`, on macOS `~/Library/Application Support/nosferatab`) holds the text of noted script
   files until a later browser has them compiled, and at most 64 MB of bytecode for 512 scripts. Only you can read it. Scripts
