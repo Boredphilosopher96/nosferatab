@@ -372,14 +372,31 @@ build_curl() {
   sed 's/@PACKAGE_VERSION@/0/; s/@PACKAGE_VERSION_NUM@/0x014800/' "$h2/includes/nghttp2/nghttp2ver.h.in" > "$out/nghttp2/nghttp2ver.h"
   # Newer versions refuse an answer with a carriage return inside of a header. Chromium takes it, and so does the curl of macOS.
   mkdir "$out/lib"
-  sed 's/^  if(cr && /  if(0 \&\& cr \&\& /' "$curl/lib/http.c" > "$out/lib/http.c"
-  grep -q '^  if(0 && cr && ' "$out/lib/http.c"
+  # In a header list "priority:" with a tab is the browser's own, which Chromium sends over HTTP/2 only.
+  sed 's/^  if(cr && /  if(0 \&\& cr \&\& /
+       s/^  else if((x->httpversion >= 20) &&$/  else if(x->httpversion < 20 \&\& !strncmp(orig_data, "priority:\\t", 10)) goto out;\n&/' "$curl/lib/http.c" > "$out/lib/http.c"
+  [ "$(grep -cE '^  if\(0 && cr && |"priority:.t"' "$out/lib/http.c")" = 2 ]
   # It lets a server send 64 KB of an answer and then waits for word from here, which costs a round trip for each larger
   # file. Chromium lets it send 6 MB.
   sed 's/^#define H2_STREAM_WINDOW_SIZE_INITIAL  (64 \* 1024)/#define H2_STREAM_WINDOW_SIZE_INITIAL H2_STREAM_WINDOW_SIZE_MAX/
        s/^#define H2_STREAM_WINDOW_SIZE_MAX   (10 \* 1024 \* 1024)/#define H2_STREAM_WINDOW_SIZE_MAX   (6 * 1024 * 1024)/' "$curl/lib/http2.c" > "$out/lib/http2.c"
   [ "$(grep -cE '^#define H2_STREAM_WINDOW_SIZE_(INITIAL H2_STREAM_WINDOW_SIZE_MAX|MAX   \(6 )' "$out/lib/http2.c")" = 3 ]
-  { find "$curl/lib" -name '*.c' ! -path "$curl/lib/http.c" ! -path "$curl/lib/http2.c"; ls "$out/lib"/*.c "$h2"/*.c "$zlib"/{adler32,crc32,inffast,inflate,inftrees,zutil}.c "$native/tls/nt_curl_find.c"; } \
+  # CURLOPT_CONNECT_ONLY with CURLOPT_FRESH_CONNECT makes a connection for whoever needs one next. curl has no way to do
+  # that: it keeps what CONNECT_ONLY made for the one who asked, and closes it with that handle.
+  sed 's/^  conn->bits.connect_only = (bool)data->set.connect_only;/  conn->bits.connect_only = data->set.connect_only \&\& !data->set.reuse_fresh;/' "$curl/lib/url.c" > "$out/lib/url.c"
+  grep -q 'connect_only && !data->set.reuse_fresh' "$out/lib/url.c"
+  sed 's/^      if(conn)$/      if(conn \&\& conn->bits.connect_only)/' "$curl/lib/multi.c" > "$out/lib/multi.c"
+  [ "$(grep -c '^      if(conn && conn->bits.connect_only)' "$out/lib/multi.c")" = 1 ]
+  # On such a one the server's session tickets still wait to be read. To curl any input means that it can't be used.
+  sed 's/^    if(healthy && input_pending && !CONN_INUSE(conn) &&$/    if(healthy \&\& input_pending \&\& !CONN_INUSE(conn) \&\& !nt_has_only_tickets(admin, conn) \&\&/
+       s/^static bool cpool_conn_too_old(/bool nt_has_only_tickets(struct Curl_easy *data, struct connectdata *conn);\n&/' "$curl/lib/conncache.c" > "$out/lib/conncache.c"
+  [ "$(grep -c 'nt_has_only_tickets' "$out/lib/conncache.c")" = 2 ]
+  # As in Chromium, a later connection to a server with TLS 1.2 begins with the ticket of the first, and a request goes out
+  # before that server's last word where BoringSSL finds it safe. Each saves a round trip.
+  sed 's/^  ctx_options = SSL_OP_ALL | SSL_OP_NO_TICKET | /  ctx_options = SSL_OP_ALL | /
+       s/^  SSL_CTX_set_mode(octx->ssl_ctx, SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);/  SSL_CTX_set_mode(octx->ssl_ctx, SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER | SSL_MODE_ENABLE_FALSE_START);/' "$curl/lib/vtls/openssl.c" > "$out/lib/openssl.c"
+  [ "$(grep -cE '^  ctx_options = SSL_OP_ALL \| SSL_OP_NO_COMP|SSL_MODE_ENABLE_FALSE_START' "$out/lib/openssl.c")" = 2 ]
+  { find "$curl/lib" -name '*.c' ! -path "$curl/lib/http.c" ! -path "$curl/lib/http2.c" ! -path "$curl/lib/url.c" ! -path "$curl/lib/multi.c" ! -path "$curl/lib/conncache.c" ! -path "$curl/lib/vtls/openssl.c"; ls "$out/lib"/*.c "$h2"/*.c "$zlib"/{adler32,crc32,inffast,inflate,inftrees,zutil}.c "$native/tls/nt_curl_find.c" "$here/curl/tickets.c"; } \
     | OUT=$out xargs -P "$(getconf _NPROCESSORS_ONLN)" -n 8 bash -c 'for f in "${@:4}"; do
         name=$(basename "$(dirname "$f")")_$(basename "$f" .c)
         clang -O2 -DNDEBUG -w -fPIC -fvisibility=hidden -ffunction-sections -fdata-sections "-ffile-prefix-map=$1=deps" "-ffile-prefix-map=$2=native" \

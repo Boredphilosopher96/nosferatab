@@ -148,6 +148,12 @@ when needed. We decompress ourselves (`native/tls/nt_unpack.cc`), with Chromium'
 macOS's libcurl lacks them. Pieces are always taken from libcurl and the socket paused after, because
 `CURL_WRITEFUNC_PAUSE` loses the piece if the server closes meanwhile.
 
+`nt_net.c` decides itself what goes out when, since libcurl knows no order. Each server has one line, sorted by
+`Request.rank`; six HTTP/1.1 connections or one HTTP/2 connection serve it. A request only waits in line until
+`Fetcher.flush` or `poll`, so that those of one step share a packet. `Fetcher.warm` connects without a request, for
+`preconnect` and for the connections that a page on an HTTP/1.1 server will need. A 103 arrives as `Event.Hinted`.
+macOS's libcurl can't do the last two, and pages load without them there.
+
 ### Workers
 
 A worker shares no objects with its page: its own scope, loop, timers and requests (`nt.script.Host`), talking by
