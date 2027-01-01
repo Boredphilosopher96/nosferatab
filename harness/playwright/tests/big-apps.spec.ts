@@ -102,3 +102,25 @@ test('`load` comes before the work that the last image starts', async ({ page })
   await page.goto('/work.html')
   await expect.poll(() => page.evaluate('seen.join(" ")')).toBe('image load work work work work work')
 })
+
+test('`load` waits for the icons of the markup, not for those of what scripts add last', async ({ page }) => {
+  const done: string[] = []
+  await page.route('**/*.svg', async route => {
+    const name = new URL(route.request().url()).pathname
+    await new Promise(go => setTimeout(go, name.startsWith('/icon') ? 300 : 50))
+    done.push(name)
+    await route.fulfill({ contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"/>' }).catch(() => {})
+  })
+  const app = (n: number, markup: string) => `<style>.icon { height: 9px; background: url(icon${n}.svg) }</style>
+    <body>${markup}<img src="late${n}.svg"><script>document.images[0].onload = () => {
+      const p = document.createElement('p')
+      p.className = 'icon'
+      document.body.append(p)
+    }</script>`
+  await page.route('**/icons1.html', route => route.fulfill({ contentType: 'text/html', body: app(1, '') }))
+  await page.route('**/icons2.html', route => route.fulfill({ contentType: 'text/html', body: app(2, '<p class=icon>') }))
+  await page.goto('/icons1.html')
+  expect(done).toEqual(['/late1.svg'])
+  await page.goto('/icons2.html')
+  expect(done.filter(name => name.includes('2'))).toEqual(['/late2.svg', '/icon2.svg'])
+})
