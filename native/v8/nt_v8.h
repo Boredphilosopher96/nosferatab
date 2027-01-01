@@ -44,6 +44,10 @@ enum { NT_V8_PROXY = 3 };
 typedef struct { uint32_t kind, at, len, pad; double number; nt_v8_val handle; } nt_v8_arg;
 typedef struct { uint32_t id, generation; } nt_v8_node;
 typedef struct { uint32_t iface, id; } nt_v8_object;
+/* What a MutationRecord says for good: its number among the host's objects, its type (0 childList, 1 attributes,
+ * 2 characterData), nodes, of which those without an id are null, how many nodes were added and removed, and which one
+ * if that is one in all. */
+typedef struct { uint32_t id, type; nt_v8_node target, previous, next; uint32_t came, went; nt_v8_node only; } nt_v8_change;
 
 /* One node as the engine keeps it. Links are node ids, and 0 is none. */
 typedef struct { uint32_t parent, first, last, prev, next, name, data; uint8_t kind, ns; uint16_t flags; } nt_v8_tree_node;
@@ -76,6 +80,13 @@ enum { NT_V8_VALUE_NONE, NT_V8_VALUE_BOOL, NT_V8_VALUE_NUMBER, NT_V8_VALUE_TEXT 
 /* `addEventListener`. With a function and without an object of options it waits, as NT_V8_WAITING says: the values are the
  * name, whether it captures, and the lower and upper half of the function's handle, which nt_v8_keep_on made already. */
 #define NT_V8_LISTEN 0x4001u
+/* Getters of a MutationRecord, see nt_v8_records. */
+#define NT_V8_RECORD_TYPE 0x4910u
+#define NT_V8_RECORD_TARGET 0x4911u
+#define NT_V8_RECORD_ADDED 0x4912u
+#define NT_V8_RECORD_REMOVED 0x4913u
+#define NT_V8_RECORD_PREVIOUS 0x4914u
+#define NT_V8_RECORD_NEXT 0x4915u
 /* `performance.now()`. The answer has to be nt_v8_ret_number, without anything that needs V8, since optimized code
  * asks too. */
 #define NT_V8_NOW 0x4807u
@@ -491,6 +502,9 @@ NT_API nt_v8_val nt_v8_from_bool(nt_v8_rt *, int32_t);
 NT_API nt_v8_val nt_v8_undefined(nt_v8_rt *);
 NT_API nt_v8_val nt_v8_null(nt_v8_rt *);
 NT_API nt_v8_val nt_v8_array(nt_v8_rt *, uint32_t world, const nt_v8_val *items, size_t len);
+/* An array of the wrappers of records, which are objects of the interface `iface`. From then on the shim answers the
+ * getters NT_V8_RECORD_*, and asks the host only for a node that has no wrapper, or once for each list. */
+NT_API nt_v8_val nt_v8_records(nt_v8_rt *, uint32_t world, uint32_t iface, const nt_v8_change *records, size_t len);
 NT_API int32_t nt_v8_same(nt_v8_rt *, nt_v8_val, nt_v8_val);
 // An object's own hash, which it keeps for life. 0 for other values.
 NT_API uint32_t nt_v8_hash(nt_v8_rt *, nt_v8_val);

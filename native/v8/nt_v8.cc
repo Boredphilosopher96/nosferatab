@@ -54,7 +54,9 @@ namespace {
 // The internal fields of a wrapper. kSelf has the place of its Identity in a table of ours, since V8
 // looks up a pointer in a table of its own, by a call that is not inlined. kNext is the next wrapper in
 // the ring of its tree, and kHeld the values kept on it: a Shelf, or the value itself while a node has only
-// one. kNode has what the shortest answers need, see near. kOwn has the node's
+// one. kNode has what the shortest answers need, see near. In a MutationRecord kNext and kNode have `addedNodes` and
+// `removedNodes` once a script has asked for them, and in a list that never changes kNext has its only node, or null
+// if it is empty, see note_short. kOwn has the node's
 // `style`, once a script has asked for it.
 // The `style` and the `classList` of a node are of the shim alone: they have no identity, the node in kHeld, and their
 // Own in kOwn. The first keeps the second in kNext. What `getComputedStyle` answers is one too, a new one each time,
@@ -1950,16 +1952,74 @@ inline bool has_list(const Loan &t, Local<v8::Object> self) {
   uint32_t at;
   return field(self, kSelf, &at) && at == t.list_at;
 }
+// Keeps what the host has just lent, if it is a list without changes that has one node at most. Those of mutation
+// records are, and a script reads them by turns with much else, so the loan never has the one that it needs.
+void note_short(nt_v8_rt *rt, Local<v8::Object> self) {
+  const Loan &t = rt->loan;
+  if (t.step != 2 || t.list_count > 1 || !has_list(t, self)) return;
+  if (!t.list_count) return self->SetInternalField(kNext, v8::Null(rt->iso));
+  const auto &all = t.owner->nodes;
+  if (uint32_t id = t.list[0]; id && id < all.size() && all[id])
+    self->SetInternalField(kNext, reinterpret_cast<const v8::Global<v8::Object> &>(all[id]).Get(rt->iso));
+}
+// The only node of such a list, or null. Empty for other lists.
+inline Local<Value> short_list(Local<v8::Object> self) {
+  Local<Value> v = self->GetInternalField(kNext).As<Value>();
+  return v->IsUndefined() ? Local<Value>() : v;
+}
 void length_called(const v8::FunctionCallbackInfo<Value> &info) {
-  const Loan &t = static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0))->loan;
-  if (!has_list(t, info.This())) return member_called(info);
+  auto *rt = static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0));
+  const Loan &t = rt->loan;
+  if (Local<Value> only = short_list(info.This()); !only.IsEmpty()) return info.GetReturnValue().Set(uint32_t(!only->IsNull()));
+  if (!has_list(t, info.This())) {
+    member_called(info);
+    return note_short(rt, info.This());
+  }
   info.GetReturnValue().Set(uint32_t(t.list_count));
 }
 void item_called(const v8::FunctionCallbackInfo<Value> &info) {
   const Loan &t = static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0))->loan;
-  if (!info.Length() || !info[0]->IsUint32() || !has_list(t, info.This())) return member_called(info);
+  if (!info.Length() || !info[0]->IsUint32()) return member_called(info);
   uint32_t i = info[0].As<v8::Uint32>()->Value();
+  if (Local<Value> only = short_list(info.This()); !only.IsEmpty()) return i ? info.GetReturnValue().SetNull() : info.GetReturnValue().Set(only);
+  if (!has_list(t, info.This())) return member_called(info);
   if (!answer_node(*t.owner, i < t.list_count ? t.list[size_t(i) * t.step] : 0, info)) member_called(info);
+}
+
+// What a MutationRecord says for good, from nt_v8_records. An editor asks each for its target five times and more, and
+// a question to the host would also end the loan, which the questions about the target need.
+template <uint32_t Op>
+void record_called(const v8::FunctionCallbackInfo<Value> &info) {
+  v8::Isolate *iso = info.GetIsolate();
+  auto *rt = static_cast<nt_v8_rt *>(iso->GetData(0));
+  Local<v8::Object> self = info.This();
+  const Identity *who = identity(iso, self);
+  World *w = who ? rt->worlds[static_cast<const Wrapper *>(who)->world].get() : nullptr;
+  if (!w || who->id >= w->records.size()) return member_called(info);
+  constexpr bool is_list = Op == NT_V8_RECORD_ADDED || Op == NT_V8_RECORD_REMOVED;
+  if constexpr (is_list) {
+    constexpr int place = Op == NT_V8_RECORD_ADDED ? kNext : kNode;
+    if (Local<Value> v = self->GetInternalField(place).As<Value>(); v->IsObject()) return info.GetReturnValue().Set(v);
+    member_called(info);
+    Local<Value> v = info.GetReturnValue().Get();
+    if (!v->IsObject()) return;
+    self->SetInternalField(place, v);
+    const nt_v8_change &r = w->records[who->id];
+    const uint32_t count = Op == NT_V8_RECORD_ADDED ? r.came : r.went;
+    if (!count) v.As<v8::Object>()->SetInternalField(kNext, v8::Null(iso));
+    else if (const Wrapper *known = count == 1 && r.only.id ? wrapper_at(w, r.only) : nullptr) v.As<v8::Object>()->SetInternalField(kNext, known->handle.Get(iso));
+  } else if constexpr (Op == NT_V8_RECORD_TYPE) {
+    uint32_t type = w->records[who->id].type;
+    v8::Global<v8::String> &text = rt->record_types[type];
+    if (text.IsEmpty()) text.Reset(iso, literal(iso, type == 0 ? "childList" : type == 1 ? "attributes" : "characterData"));
+    info.GetReturnValue().SetNonEmpty(text);
+  } else {
+    const nt_v8_change &r = w->records[who->id];
+    nt_v8_node n = Op == NT_V8_RECORD_TARGET ? r.target : Op == NT_V8_RECORD_PREVIOUS ? r.previous : r.next;
+    if (!n.id) return info.GetReturnValue().SetNull();
+    if (const Wrapper *known = wrapper_at(w, n)) return info.GetReturnValue().SetNonEmpty(known->handle);
+    member_called(info);
+  }
 }
 
 // The host needs no objects of its own for `style` and `classList`: the node says everything, so this makes the object
@@ -2413,6 +2473,12 @@ v8::FunctionCallback callback_of(const Method &m) {
   if (m.op == NT_V8_NOW && m.kind == NT_V8_METHOD) return now_called;
   if (m.op == NT_V8_LISTEN && m.kind == NT_V8_METHOD) return listen_called;
   if (m.kind == NT_V8_GETTER) switch (m.op) {
+    case NT_V8_RECORD_TYPE: return record_called<NT_V8_RECORD_TYPE>;
+    case NT_V8_RECORD_TARGET: return record_called<NT_V8_RECORD_TARGET>;
+    case NT_V8_RECORD_ADDED: return record_called<NT_V8_RECORD_ADDED>;
+    case NT_V8_RECORD_REMOVED: return record_called<NT_V8_RECORD_REMOVED>;
+    case NT_V8_RECORD_PREVIOUS: return record_called<NT_V8_RECORD_PREVIOUS>;
+    case NT_V8_RECORD_NEXT: return record_called<NT_V8_RECORD_NEXT>;
     case NT_V8_NODE_VALUE: return value_got;
     case NT_V8_TEXT_CONTENT: return size_got;
     case NT_V8_SHADOW_ROOT: return tree_called<NT_V8_SHADOW_ROOT>;
@@ -2813,6 +2879,10 @@ v8::Intercepted index_get(uint32_t i, const v8::PropertyCallbackInfo<Value> &inf
   bool computed = info.Data().As<v8::Uint32>()->Value() == rt->own_iface[kOwnComputed - 1] && is_own(info.Holder(), kOwnComputed);
   if (computed) {
     if (computed_name(rt, i, info.Holder(), info.GetReturnValue())) return v8::Intercepted::kYes;
+  } else if (Local<Value> only = !is_wrapper(info.Holder()) || is_own(info.Holder()) ? Local<Value>() : short_list(info.Holder()); !only.IsEmpty()) {
+    if (i || only->IsNull()) return v8::Intercepted::kNo;
+    info.GetReturnValue().Set(only);
+    return v8::Intercepted::kYes;
   } else if (has_list(t, info.Holder())) {
     if (i >= t.list_count) return v8::Intercepted::kNo;
     if (answer_node(*t.owner, t.list[size_t(i) * t.step], info)) return v8::Intercepted::kYes;
@@ -2824,7 +2894,7 @@ v8::Intercepted index_get(uint32_t i, const v8::PropertyCallbackInfo<Value> &inf
   Text text;
   nt_v8_arg a{NT_V8_NUMBER, 0, 0, 0, double(i), 0};
   if (!ask(w, *m, info, &a, 1, text)) return v8::Intercepted::kNo;
-  if (computed) keep_computed_name(rt, i, info.GetReturnValue());
+  if (computed) keep_computed_name(rt, i, info.GetReturnValue()); else note_short(rt, info.Holder());
   return v8::Intercepted::kYes;
 }
 v8::Intercepted index_put(uint32_t i, Local<Value> v, const v8::PropertyCallbackInfo<v8::Boolean> &info) {
@@ -4269,6 +4339,7 @@ const intptr_t *references() {
     for (char c = '!'; c <= 'z'; c++)
       if (near_callback(c)) add(near_callback(c));
     for (const FastCall &f : fast_calls()) add(f.function.GetAddress()), add(f.function.GetTypeInfo());
+    add(record_called<NT_V8_RECORD_TYPE>), add(record_called<NT_V8_RECORD_TARGET>), add(record_called<NT_V8_RECORD_ADDED>), add(record_called<NT_V8_RECORD_REMOVED>), add(record_called<NT_V8_RECORD_PREVIOUS>), add(record_called<NT_V8_RECORD_NEXT>);
     add(same_called), add(now_called), add(next_called), add(listen_called);
     for (const v8::CFunction *f : {&type_call, &now_call}) add(f), add(f->GetAddress()), add(f->GetTypeInfo());
     r.push_back(0);
@@ -6306,6 +6377,20 @@ nt_v8_val nt_v8_array(nt_v8_rt *rt, uint32_t world, const nt_v8_val *items, size
   NT_TRY(rt, world);
   std::vector<Local<Value>> list(len);
   for (size_t i = 0; i < len; i++) list[i] = value(rt, items[i]);
+  return make(rt, v8::Array::New(iso, list.data(), len));
+}
+nt_v8_val nt_v8_records(nt_v8_rt *rt, uint32_t world, uint32_t iface, const nt_v8_change *records, size_t len) {
+  NT_TRY(rt, world);
+  std::vector<Local<Value>> list(len);
+  for (size_t i = 0; i < len; i++) {
+    const nt_v8_change &r = records[i];
+    if (r.id >= w->records.size()) w->records.resize(std::max(size_t(r.id) + 1, w->records.size() + w->records.size() / 2));
+    w->records[r.id] = r;
+    Local<v8::Object> o = wrap(w, nt_v8_object{iface, r.id});
+    // V8 is being stopped.
+    if (o.IsEmpty()) return nt_v8_undefined(rt);
+    list[i] = o;
+  }
   return make(rt, v8::Array::New(iso, list.data(), len));
 }
 int32_t nt_v8_same(nt_v8_rt *rt, nt_v8_val a, nt_v8_val b) { Enter e(rt); return value(rt, a)->SameValue(value(rt, b)); }

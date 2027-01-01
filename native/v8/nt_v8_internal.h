@@ -370,6 +370,7 @@ struct World {
   // its object without the row, whose place the object knows.
   std::vector<v8::internal::Address *> nodes;
   ObjectTable objects;
+  std::vector<nt_v8_change> records;  // by their number, see nt_v8_records
 };
 struct Failure {
   v8::Global<Value> value;
@@ -598,6 +599,7 @@ struct nt_v8_rt {
   v8::Global<v8::Context> last_context;
   World *last_world = nullptr;
   StyleNames style_names;
+  std::array<v8::Global<v8::String>, 3> record_types;  // by nt_v8_change::type
   std::vector<v8::Global<v8::String>> computed_names;  // what a computed style lists, as far as somebody asked, without custom properties
   uint32_t own_iface[4] = {UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};  // by Own, once there is one
   int32_t window = -1;
