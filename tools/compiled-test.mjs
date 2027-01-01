@@ -87,7 +87,7 @@ page('three')
 fs.writeFileSync(pack, 'damaged', { mode: 0o600 })
 while (notes().length) opens({}, 'three'), await new Promise((done) => setTimeout(done, 300))
 fs.writeFileSync(pack, 'damaged', { mode: 0o600 })
-for (const flags of [['--state', 'state.json'], ['--profile', 'acme']]) {
+for (const flags of [['--state', 'state.json'], ['--profile', 'acme'], ['--secrets', 'acme']]) {
   assert.doesNotMatch(visit([open], ...flags).stderr, refusal, `${flags[0]} takes no kept code`)
   assert.deepEqual(notes(), [], `${flags[0]} keeps nothing`)
 }

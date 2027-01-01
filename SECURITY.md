@@ -31,5 +31,8 @@ Known limits, not vulnerabilities:
 - `--no-sandbox` turns the sandbox off. Playwright passes it to every browser; Nosferatab ignores it from Playwright.
 - A page that is slow or uses much memory. Report it as a bug.
 
+A browser without a profile leaves one thing in your home folder: compiled copies of an app's long script files, for you alone
+to read. `NOSFERATAB_COMPILED=0` turns that off. [Which files, where, and who takes no part](docs/compiled-scripts.md#what-a-run-leaves-behind).
+
 [Sign-ins, secrets and the sandbox](docs/sign-ins.md) has the design and
 [what it does not protect from](docs/sign-ins.md#7-what-this-does-not-protect-from).
