@@ -305,13 +305,21 @@ if not is_mac or os.environ.get("GITHUB_ACTIONS") == "true":
     person.mkdir()
     plain = {k: v for k, v in os.environ.items() if k not in ("NOSFERATAB_HOME", "XDG_DATA_HOME")} | {"PWD": str(work), "HOME": str(person)}
 
-    def start(page="blank.html"):
-        return subprocess.run([program, "capture", page, "--out", "shots"], cwd=work, env=plain, capture_output=True, text=True)
+    def start(page="blank.html", **more):
+        return subprocess.run([program, "capture", page, "--out", "shots"], cwd=work, env=plain | more, capture_output=True, text=True)
 
     cache = pathlib.Path(subprocess.run(["getconf", "DARWIN_USER_CACHE_DIR"], capture_output=True, text=True).stdout.strip() if is_mac else work).resolve() / "nosferatab-rules"
-    r = start()
+    r = start(NOSFERATAB_COMPILED="0")
     check("without a profile it runs", r.returncode == 0, r.stderr)
-    check("and leaves nothing among a person's own files", not list(person.iterdir()), list(person.rglob("*")))
+    check("and leaves nothing among a person's own files if it may keep no compiled code", not list(person.iterdir()), list(person.rglob("*")))
+    r = start()
+    check("it runs when it may, too", r.returncode == 0, r.stderr)
+    data = person / ("Library/Application Support" if is_mac else ".local/share") / "nosferatab"
+    kept = data / "compiled"
+    others = [f for f in person.rglob("*") if f not in kept.parents and f != kept and kept not in f.parents]
+    check("and then leaves only a folder for compiled code", not others, others)
+    open_to = [(str(f), oct(f.lstat().st_mode)) for f in [kept, *kept.rglob("*")] if f.exists() and f.lstat().st_mode & 0o077]
+    check("that nobody else can read", not open_to, open_to)
     if is_mac:
         def state():
             return {f.name: (oct(f.lstat().st_mode), f.lstat().st_mtime_ns) for f in cache.iterdir()}

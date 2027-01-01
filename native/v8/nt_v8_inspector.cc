@@ -233,7 +233,11 @@ static bool is_call(std::string_view asked, std::string_view method) {
 // reading the message, copying the text four times and looking it up took longer than running it. So when the same
 // text comes again, the script that is there runs. Its answer is the inspector's own.
 // Only the last such text is kept, and only Playwright's: if it throws, V8 runs it once more to say so.
-static bool run_again(nt_v8_rt *rt, Session &s, std::string_view asked, bool *is_new, std::string_view *text) {
+struct Again {
+  int id = 0, world = 0;
+  std::string_view text;  // as JSON, without its quotes
+};
+static bool read_again(const nt_v8_rt *rt, std::string_view asked, Again *o) {
   constexpr size_t kLong = 64 << 10, kEnd = 200;
   constexpr std::string_view kId = "{\"id\":", kCall = ",\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"", kWorld = "\",\"contextId\":", kSession = ",\"sessionId\":\"";
   if (asked.size() < kLong || rt->shows_sources || !asked.starts_with(kId)) return false;
@@ -244,21 +248,81 @@ static bool run_again(nt_v8_rt *rt, Session &s, std::string_view asked, bool *is
     digits = e == std::errc() ? size_t(stop - asked.data()) - at : 0;
     return n;
   };
-  int id = number_at(kId.size());
+  o->id = number_at(kId.size());
   size_t from = kId.size() + digits + kCall.size();
   if (!digits || !asked.substr(from - kCall.size()).starts_with(kCall) || asked.substr(from, 100).find("const module = {};") == asked.npos) return false;
   size_t to = asked.find(kWorld, end);
   if (to == asked.npos || asked[to - 1] == '\\') return false;
-  int world = number_at(to + kWorld.size());
+  o->world = number_at(to + kWorld.size());
   std::string_view rest = asked.substr(to + kWorld.size() + digits);
   if (!digits || !rest.starts_with("}") || !rest.ends_with("}")) return false;
   rest = rest.substr(1, rest.size() - 2);
   if (!rest.empty() && (!rest.starts_with(kSession) || !rest.ends_with("\"") || rest.find('"', kSession.size()) != rest.size() - 1)) return false;
-
+  o->text = asked.substr(from, to - from);
+  return true;
+}
+// As the inspector compiles it, so that V8 finds what it has. `text` is a JSON string without its quotes, inside of more.
+static Local<v8::String> source_of(v8::Isolate *iso, Local<v8::Context> cx, std::string_view text) {
+  Local<v8::String> quoted;
+  if (!nt_str(iso, text.data() - 1, text.size() + 2).ToLocal(&quoted)) return {};
+  // Nothing comes of it if the text ended before.
+  Local<Value> all = local<Value>(v8__JSON__Parse(raw(cx), raw(quoted)));
+  return !all.IsEmpty() && all->IsString() ? all.As<v8::String>() : Local<v8::String>();
+}
+static Local<v8::UnboundScript> compile_again(v8::Isolate *iso, Local<v8::String> source, const Bytecode &code = {}, bool notes = false) {
+  Local<v8::UnboundScript> made;
+  if (source.IsEmpty()) return made;
+  v8::ScriptOrigin origin(v8::String::Empty(iso), 0, 0, true);
+  v8::ScriptCompiler::Source all(source, origin, nt_saved_code(code.bytes.get(), code.len));
+  (void)v8::ScriptCompiler::CompileUnboundScript(iso, &all, code.len ? v8::ScriptCompiler::kConsumeCodeCache : notes ? v8::ScriptCompiler::kProduceCompileHints : v8::ScriptCompiler::kNoCompileOptions).ToLocal(&made);
+  nt_count_code(all.GetCachedData());
+  return made;
+}
+// What a JSON string without its quotes says. False for half a character, which UTF-8 can't say.
+static bool unescape(std::string_view text, std::string *o) {
+  o->clear();
+  o->reserve(text.size());
+  for (size_t at = 0;;) {
+    size_t next = text.find('\\', at);
+    o->append(text.substr(at, next == text.npos ? next : next - at));
+    if (next == text.npos) return true;
+    if (next + 1 >= text.size()) return false;
+    char c = text[next + 1];
+    at = next + 2;
+    constexpr std::string_view kNames = "\"\\/bfnrt", kMeans = "\"\\/\b\f\n\r\t";
+    if (size_t i = kNames.find(c); i != kNames.npos) {
+      o->push_back(kMeans[i]);
+      continue;
+    }
+    unsigned u = 0;
+    if (c != 'u' || at + 4 > text.size()) return false;
+    auto [stop, e] = std::from_chars(text.data() + at, text.data() + at + 4, u, 16);
+    if (e != std::errc() || stop != text.data() + at + 4 || (u >= 0xd800 && u < 0xe000)) return false;
+    at += 4;
+    if (u < 0x80) o->push_back(char(u));
+    else if (u < 0x800) o->append({char(0xc0 | u >> 6), char(0x80 | (u & 63))});
+    else o->append({char(0xe0 | u >> 12), char(0x80 | (u >> 6 & 63)), char(0x80 | (u & 63))});
+  }
+}
+// Keeps the script among those that [[nt_v8_code_recorded]] tells of.
+static void note_driver(nt_v8_rt *rt, std::string text, Local<v8::String> source, Local<v8::UnboundScript> made) {
+  size_t units = size_t(source->Length());
+  rt->known.all.push_back({{}, std::move(text), {}, 0, 0, 0, units, v8::Global<v8::String>(rt->iso, source), v8::Global<v8::UnboundScript>(rt->iso, made), {}});
+  Known &k = rt->known.all.back();
+  k.is_driver = true;
+  rt->known.by_url.emplace(k.url, std::prev(rt->known.all.end()));
+  rt->known.units += units;
+}
+static bool run_again(nt_v8_rt *rt, Session &s, std::string_view asked, bool *is_new, std::string_view *text) {
+  Again a;
+  if (!read_again(rt, asked, &a)) return false;
+  int id = a.id, world = a.world;
   Inspector *i = s.owner;
-  *text = asked.substr(from, to - from);
+  *text = a.text;
   *is_new = i->again != *text;
-  if (*is_new) return false;
+  // What is new is V8's to run, unless its bytecode is here or somebody notes what runs.
+  bool is_first = *is_new && i->again.empty(), is_noted = is_first && (nt_recording() || nt_v8_code_notes() >= 0);
+  if (*is_new && !(is_first && (is_noted || nt_has_code()))) return false;
   v8::Isolate *iso = rt->iso;
   Local<v8::Context> cx;
   if (!i->inspector->contextById(world).ToLocal(&cx)) return false;
@@ -267,18 +331,22 @@ static bool run_again(nt_v8_rt *rt, Session &s, std::string_view asked, bool *is
   if (!is_ours) return false;
   v8::Context::Scope cs(cx);
   v8::TryCatch caught(iso);
-  if (i->again_script.IsEmpty()) {
-    Local<v8::String> quoted;
-    Local<Value> source;
+  if (std::string plain; is_first && unescape(*text, &plain)) {
+    Bytecode code = nt_find_code(plain, false);
+    Local<v8::String> source;
     Local<v8::UnboundScript> made;
-    if (!nt_str(iso, asked.data() + from - 1, text->size() + 2).ToLocal(&quoted) ) return false;
-    // Nothing comes of it if the text ended before.
-    source = local<Value>(v8__JSON__Parse(raw(cx), raw(quoted)));
-    if (source.IsEmpty() || !source->IsString()) return false;
-    // As the inspector has it, so that V8 finds what it compiled.
-    v8::ScriptOrigin origin(v8::String::Empty(iso), 0, 0, true);
-    v8::ScriptCompiler::Source all(source.As<v8::String>(), origin);
-    if (!v8::ScriptCompiler::CompileUnboundScript(iso, &all).ToLocal(&made)) return false;
+    if ((code.len || is_noted) && nt_str(iso, plain.data(), plain.size()).ToLocal(&source)) made = compile_again(iso, source, code, is_noted);
+    if (!made.IsEmpty()) {
+      if (!code.len) note_driver(rt, std::move(plain), source, made);
+      i->again = *text;
+      i->again_script.Reset(iso, made);
+      *is_new = false;
+    }
+  }
+  if (*is_new) return false;
+  if (i->again_script.IsEmpty()) {
+    Local<v8::UnboundScript> made = compile_again(iso, source_of(iso, cx, *text));
+    if (made.IsEmpty()) return false;
     i->again_script.Reset(iso, made);
   }
   Local<Value> value;
