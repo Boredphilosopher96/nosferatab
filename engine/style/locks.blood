@@ -1,5 +1,9 @@
 /// What `content-visibility: auto` and `contain-intrinsic-size: auto` need to know about an element beyond
 /// its style. After core/display_lock/display_lock_context.cc and LastRememberedSize in Blink.
+///
+/// Content that was always skipped has styles, but no boxes: its element is `Skips.Bare`. It gets boxes, which nothing
+/// shows, once somebody asks where something in it is ([[Styles.lay_out_skipped]], [[Styles.lay_all]]), and keeps them from
+/// then on, as it does when it was open and is skipped again.
 namespace nt.style
 
 @derive(Copy)
@@ -29,7 +33,16 @@ pub struct Locks {
     pub is_off: bool
     priv rows: Vec<Lock>, priv by_node: std.Map<u32, u32>, priv sizes: Table<Known>, priv scopes: Vec<Held>
     /// Boxes that skip their content but let it be scrolled to, since a script measured something in it.
-    priv measured: Vec<Laid> }
+    priv measured: Vec<Laid>
+    /// Some content may have no boxes.
+    priv has_bare: bool
+    /// All content gets boxes from now on.
+    priv is_full: bool
+    /// Whose content gets boxes, and how many times somebody asked for some.
+    priv asked: Vec<nt.base.NodeRef>, priv asks: u32 }
+
+/// After so many questions for boxes, all content gets them, or a script that measures everything would lay out the page each time.
+priv const MOST_ASKS: u32 = 16
 
 /// A box whose skipped content was laid out, and the size the box had then.
 @derive(Copy)
@@ -43,7 +56,7 @@ priv const UNKNOWN_SIZE: i32 = -1
 /// An element with a view transition of its own, and the size of its content box while the page changes.
 priv struct Held { node: nt.base.NodeId, size: Option<(f64, f64)> }
 
-pub fn Locks.new() -> Locks { Locks { is_off: false, rows: [], by_node: std.Map.new(), sizes: Table.new(Known { w: UNKNOWN_SIZE, h: UNKNOWN_SIZE }), scopes: [], measured: [] } }
+pub fn Locks.new() -> Locks { Locks { is_off: false, rows: [], by_node: std.Map.new(), sizes: Table.new(Known { w: UNKNOWN_SIZE, h: UNKNOWN_SIZE }), scopes: [], measured: [], has_bare: false, is_full: false, asked: [], asks: 0 } }
 
 pub fn Locks.is_empty(l: Locks) -> bool { l.rows.is_empty() }
 pub fn Locks.len(l: Locks) -> u64 { l.rows.len() }
@@ -78,6 +91,73 @@ pub fn Locks.note_measured(mut l: Locks, node: nt.base.NodeRef, size: nt.base.Si
     if l.measured.any({ x => x.node == node && x.size == size }) { return false }
     l.measured.retain({ x => x.node.node != node.node })
     l.measured.push(Laid { node, size })
+    true
+}
+
+/// Whether some content has no boxes.
+@inline pub fn Styles.has_bare(s: Styles) -> bool { s.locks.has_bare }
+
+/// Whether the element skips its content, which has no boxes.
+@inline pub fn Styles.is_bare(s: Styles, id: nt.base.StyleId) -> bool { s.box_of(id).skips == .Bare }
+
+/// Whether something around the node is [[Styles.is_bare]], so that it has no box because of that.
+pub fn Styles.is_in_bare(s: Styles, doc: nt.dom.Doc, n: nt.base.NodeId) -> bool {
+    if !s.locks.has_bare || n.is_none() { return false }
+    let at = doc.flat_parent(n)
+    while !at.is_none() {
+        if doc.kind(at) == .Element && s.is_bare(s.of(at)) { return true }
+        at = doc.flat_parent(at)
+    }
+    false
+}
+
+/// Whether styles or boxes elsewhere may depend on boxes that are skipped: on the sizes of containers, on anchors, scroll
+/// markers and view transitions.
+pub fn Styles.needs_all_boxes(s: Styles) -> bool {
+    s.wants_container_sizes() || s.wants_scroll_states() || s.can_ride() || s.anchor_use.names || s.anchor_use.scopes || s.anchor_use.boxes || !s.views.is_empty()
+}
+
+/// Gives the content of these elements boxes with the next update.
+pub fn Styles.lay_out_skipped(mut s: Styles, doc: nt.dom.Doc, nodes: [nt.base.NodeId]) {
+    s.locks.asks += 1
+    if s.locks.asks > MOST_ASKS { return s.lay_all(doc) }
+    for n in nodes {
+        let who = doc.handle(n)
+        if !s.locks.asked.contains(who) { s.locks.asked.push(who) }
+        s.tracking.mark(doc, n, SELF)
+    }
+}
+
+/// The same for all content, for good.
+pub fn Styles.lay_all(mut s: Styles, doc: nt.dom.Doc) {
+    s.locks.is_full = true
+    if !std.mem.replace(mut s.locks.has_bare, false) { return }
+    s.locks.asked.clear()
+    let at = nt.dom.ROOT
+    while !at.is_none() {
+        if doc.kind(at) == .Element && s.is_bare(s.of(at)) { s.tracking.mark(doc, at, SELF) }
+        at = doc.flat_next_in(at, nt.dom.ROOT)
+    }
+}
+
+/// How the content of an element is skipped now. What had boxes keeps them, which costs less than to make them again.
+priv fn Styles.skips_now(mut s: Styles, doc: nt.dom.Doc, node: nt.base.NodeId, id: nt.base.StyleId) -> Skips {
+    if s.locks.is_full || s.needs_all_boxes() { return .Yes }
+    let old = s.of(node)
+    if old != HIDDEN && !s.is_bare(old) || s.locks.asked.contains(doc.handle(node)) || !can_be_bare(doc, node) || s.is_replaced(id) || ruby_part(s, id) != .None { return .Yes }
+    s.locks.has_bare = true
+    .Bare
+}
+
+/// Whether the boxes in that of the element are those of its children and nothing else.
+priv fn can_be_bare(doc: nt.dom.Doc, node: nt.base.NodeId) -> bool {
+    let n = doc.node(node)
+    if n.ns != .Html || n.parent == nt.dom.ROOT { return false }
+    for x in [
+        nt.base.names.BODY, nt.base.names.INPUT, nt.base.names.BUTTON, nt.base.names.SELECT, nt.base.names.TEXTAREA, nt.base.names.METER, nt.base.names.PROGRESS
+        nt.base.names.FIELDSET, nt.base.names.DETAILS, nt.base.names.OPTION, nt.base.names.OPTGROUP, nt.base.names.IMG, nt.base.names.CANVAS, nt.base.names.VIDEO
+        nt.base.names.AUDIO, nt.base.names.IFRAME, nt.base.names.FRAME, nt.base.names.EMBED, nt.base.names.OBJECT, nt.base.names.BR, nt.base.names.WBR
+    ] { if n.name == x { return false } }
     true
 }
 
@@ -153,7 +233,7 @@ priv fn Styles.with_own_lock(mut s: Styles, doc: nt.dom.Doc, node: nt.base.NodeI
         return s.with_skips(id, .No, 0)
     }
     if old is .None && !is_auto && !is_hidden && !wants_width && !wants_height { return id }
-    if old is .None && is_hidden && !wants_width && !wants_height { return s.with_skips(id, .Yes, 0) }
+    if old is .None && is_hidden && !wants_width && !wants_height { return s.with_skips(id, s.skips_now(doc, node, id), 0) }
     let row = old ?? Lock { node: who, is_auto: false, is_near: false, is_held: false, told: .None, is_seen: false, wants_width, wants_height, width: .None, height: .None }
     if !is_auto || !row.is_auto {
         row.is_near = false
@@ -172,7 +252,7 @@ priv fn Styles.with_own_lock(mut s: Styles, doc: nt.dom.Doc, node: nt.base.NodeI
     }
     if !is_hidden && !(is_auto && !row.is_open()) { return id }
     let known = s.locks.sizes.put(Known { w: in_lu(row.width), h: in_lu(row.height) })
-    s.with_skips(id, .Yes, known)
+    s.with_skips(id, s.skips_now(doc, node, id), known)
 }
 
 /// After DisplayLockContext::ShouldForceUnlockBasedOnStyle.

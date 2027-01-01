@@ -98,6 +98,10 @@ enum { NT_V8_VALUE_NONE, NT_V8_VALUE_BOOL, NT_V8_VALUE_NUMBER, NT_V8_VALUE_TEXT 
 /* The short way for reading one, by the same two kinds of names and with the same answer. When it is done it has also
  * called nt_v8_ret_text. `self.pad` tells apart what is read. */
 #define NT_V8_STYLE_READ 0x51bu
+/* In what the host says of a name: of two elements with the same style, both have the same value. */
+#define NT_V8_STYLE_ALONE 0x20000u
+/* Or: it is `content`. */
+#define NT_V8_STYLE_CONTENT 0x40000u
 #define NT_V8_STYLE_ASK 0x51cu
 /* In `self.pad` of these and of every other operation on such an object: the computed style of the node, not its inline
  * one. NT_V8_FRAMED: pages share the runtime, so the size of this one can depend on another. */
@@ -115,6 +119,14 @@ enum { NT_V8_VALUE_NONE, NT_V8_VALUE_BOOL, NT_V8_VALUE_NUMBER, NT_V8_VALUE_TEXT 
 /* In an operation that reads sizes or positions of a node: the same short way for it. It is only done, with an answer
  * by nt_v8_ret_number or nt_v8_ret_rect, while the layout is up to date. */
 #define NT_V8_SHORT 0x10000000u
+/* For `contains` with one of these numbers in place of a node, which is an error on the web: what a trace of Playwright
+ * asks, see agent/driver/tracing.blood. In a call `pad` of `self` says which it is, and `number` has the second argument.
+ *
+ * ASK: whether nothing in the node changed since KEEP. LOSE: as if it had. NUMBER: another one for each script that traces.
+ * BEGIN: a walk begins of the script with this number. False if that can't be, and then nothing counts as kept. */
+#define NT_V8_TRACED 1853846374u
+#define NT_V8_TRACE 0x61fu
+enum { NT_V8_TRACE_ASK, NT_V8_TRACE_KEEP, NT_V8_TRACE_LOSE, NT_V8_TRACE_NUMBER, NT_V8_TRACE_BEGIN };
 /* getBoundingClientRect, and the last operation of such a kind. offsetParent is none. */
 #define NT_V8_BOUNDING_RECT 0x600u
 #define NT_V8_OFFSET_PARENT 0x606u
@@ -134,6 +146,9 @@ enum { NT_V8_VALUE_NONE, NT_V8_VALUE_BOOL, NT_V8_VALUE_NUMBER, NT_V8_VALUE_TEXT 
 #define NT_V8_TEXT_CONTENT 0x003u
 #define NT_V8_CONTAINS 0x012u
 #define NT_V8_GET_ROOT_NODE 0x015u
+/* The step of a TreeWalker: from which node, below which root, which kinds, and whether to pass by what is below the
+ * first. */
+#define NT_V8_NEXT_NODE 0x5609u
 /* `childNodes`. The operations below it read one thing of a node. */
 #define NT_V8_CHILD_NODES 0x00au
 #define NT_V8_SHADOW_ROOT 0x221u
@@ -146,6 +161,13 @@ enum { NT_V8_VALUE_NONE, NT_V8_VALUE_BOOL, NT_V8_VALUE_NUMBER, NT_V8_VALUE_TEXT 
  * the host moves the focus, and its next operation takes the loan back. */
 #define NT_V8_ASSIGNED_SLOT 0x852u
 #define NT_V8_ACTIVE_ELEMENT 0x903u
+/* `matches` and `closest`, which the shim answers for the name of a tag. */
+#define NT_V8_MATCHES 0x802u
+#define NT_V8_CLOSEST 0x803u
+/* Lists of nodes, and `labels`: reading them leaves the focus where it is. */
+#define NT_V8_LIST_LENGTH 0x400u
+#define NT_V8_LIST_INDEX 0x402u
+#define NT_V8_LABELS 0xa05u
 /* `checkVisibility`. Without options it goes the short way of sizes. */
 #define NT_V8_CHECK_VISIBILITY 0x5f05u
 enum { NT_V8_HTML_NAME = 159, NT_V8_HEAD_NAME = 155, NT_V8_BODY_NAME = 113, NT_V8_FRAMESET_NAME = 147 };
@@ -447,6 +469,8 @@ NT_API int32_t nt_v8_write_bytes(nt_v8_rt *, nt_v8_val, const uint8_t *bytes, si
 NT_API int32_t nt_v8_view_kind(nt_v8_rt *rt, nt_v8_val value);
 /* A new Uint8Array. */
 NT_API nt_v8_val nt_v8_from_bytes(nt_v8_rt *, uint32_t world, const uint8_t *bytes, size_t len);
+/* The same with zeros, and its bytes as nt_v8_buffer lends them. */
+NT_API nt_v8_val nt_v8_new_bytes(nt_v8_rt *, uint32_t world, size_t len, nt_v8_text *out);
 
 /* Text longer than V8 allows (about 512 MB) becomes `undefined`. */
 NT_API nt_v8_val nt_v8_from_text(nt_v8_rt *, const uint8_t *text, size_t len);
@@ -525,6 +549,11 @@ NT_API void nt_v8_ret_missing(nt_v8_rt *);
 NT_API void nt_v8_lend_tree(nt_v8_rt *, const nt_v8_tree_node *nodes, size_t count, const nt_v8_element *elements, size_t element_count,
                             const nt_v8_attr *attrs, size_t attr_count, const uint8_t *values, size_t len, const uint32_t *ids, size_t id_count,
                             uint32_t rules);
+/* For as long: the style of each node, NT_V8_NO_STYLE for one without. Only while no style is out of date and an element's
+ * style decides alone what NT_V8_STYLE_ALONE marks. `stamp` changes whenever styles are computed. `bare` has a bit for
+ * each node that surely has neither `::before` nor `::after`, or is empty when nobody counted. */
+NT_API void nt_v8_lend_styles(nt_v8_rt *, const uint32_t *styles, size_t count, uint32_t stamp, const uint64_t *bare, size_t bare_count);
+#define NT_V8_NO_STYLE 1u
 /* Bits of `rules`, which nt.dom.Doc.lent_rules explains. */
 enum { NT_V8_XML_APART = 1, NT_V8_XML_SHOWN = 2, NT_V8_SPACED = 4, NT_V8_LEFT = 8, NT_V8_SEVERAL = 16 };
 /* The answer to a call with NT_V8_QUICK in its operation, which the shim makes for members that

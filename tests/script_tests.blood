@@ -1,0 +1,150 @@
+/// Agents run scripts that act on a page and read it.
+namespace nosferatab
+
+/// What the tool `script` answers, or another one.
+priv fn asked(mut b: nt.driver.Browser, mut s: mcp.Session, tool: view str, name: view str, value: view str) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder, nt.net.Fetcher }
+{
+    let args = if name.is_empty() { value.to_owned() } else { "{\"$name\":${std.json.encode(value.to_owned())}}" }
+    let event = s.feed(std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":$args}}"))
+    if move event is .Some(e) { answer_event(mut b, mut s, e) }
+    let out = ""
+    for o in s.take_outbound() {
+        let whole: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(std.text.from_utf8_lossy(o.bytes))
+        if whole is .Ok(v) && v.get_view("result").and_then({ move r => r.get_view("content") }) is .Some(all) {
+            for i in 0..all.len() { if all.at_view(i).and_then({ move c => c.get_view("text") }).and_then({ move t => t.as_str() }) is .Some(t) { out.push(t) } }
+        }
+    }
+    out
+}
+
+priv const LIST_PAGE: str = r#"data:text/html,<title>List</title><input aria-label='Find a name'><button id=next>Next page</button><button id=slow>Slow</button><button disabled>Never</button><p>Page <b>1</b></p><ul><li>Ada <button>Drop</button></li><li>Ben <button>Drop</button></li></ul><div role=grid aria-label=Rows>cells</div><dialog><button onclick="document.querySelector('dialog').close()">Close</button></dialog><script>
+let n = 1, trusted = []; const $ = s => document.querySelector(s);
+$('%23next').onclick = e => { trusted.push(e.isTrusted); $('b').textContent = ++n; if (n === 4) $('%23next').disabled = true; if (n === 3) nope() };
+$('%23slow').onclick = () => setTimeout(() => { $('p').insertAdjacentHTML('beforeend', '<i>late</i>') }, 300)
+$('input').oninput = e => { document.querySelectorAll('li').forEach(l => l.hidden = !l.textContent.includes(e.target.value)) };
+$('ul').onclick = e => { if (e.target.tagName === 'BUTTON') confirm('Drop?') && e.target.parentNode.remove() };
+</script>"#
+
+test "a script acts as a person, reads between and answers only what it says" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nt.v8.Native, HostSymbol, nt.text.Shaper.Boxes, nt.paint.Raster.Plain, nt.capture.VideoEncoder.Plain, nt.net.Fetcher.None } {
+        let s = a_client([])?
+        let scripting = Scripting.open()
+        provide { nt.v8.V8(scripting.runtime) } {
+            let b = nt.driver.Browser.new(nt.driver.Options { cwd: "/", hosts: scripting.hosts, virtual_time: true, events: false, logs: true, records: true })
+            let page = std.json.encode(LIST_PAGE.clone())
+            assert asked(mut b, mut s, "script", "source", "await page.goto($page); return page.title()") == "List"
+
+            // Clicks are real, and a loop ends when the page says so.
+            let looped = asked(mut b, mut s, "script", "source", "const seen = []\nconst next = page.getByRole('button', { name: /next/i })\nwhile (await next.isEnabled()) { await next.click(); seen.push(await page.textContent('b')) }\nconsole.log(seen)\nreturn page.evaluate(() => trusted)")
+            assert looped == "[\"2\",\"3\",\"4\"]\n[true,true,true]\n1 new error, see logs"
+            // One expression needs no return.
+            assert asked(mut b, mut s, "script", "source", "page.locator('li').count()") == "2"
+            assert asked(mut b, mut s, "script", "source", "async (page) => { await page.click('#slow'); return page.innerText('p') }") == "Page 4late"
+            let more = asked(mut b, mut s, "script", "source", """
+await page.fill('Find a name', 'Ben')
+const seen = [await page.locator('li:visible').count(), await page.locator('li').filter({ hasText: 'Ben' }).isVisible(), await page.getByText('Ada').isVisible()]
+await page.getByLabel('Find a name').clear()
+await page.accept()
+await page.locator('li:has-text("Ada") button').click()
+return { seen, left: await page.locator('li').allTextContents(), value: await page.inputValue('input'), late: await page.getByText('late', { exact: true }).count(), nothing: await page.evaluate(() => {}), sum: await page.evaluate(([a, b]) => a + b, [1, 2]) }
+""")
+            assert more == "{\"seen\":[1,true,false],\"left\":[\"Ben Drop\"],\"value\":\"\",\"late\":1,\"sum\":3}confirm(\"Drop?\") got yes"
+
+            // What was done is there for a test.
+            let written = asked(mut b, mut s, "test", "", "{}")
+            assert written.contains("getByRole('button', { name: 'Next page', exact: true }).click();")
+            assert written.contains("fill('Ben');") && written.contains("evaluate calls are not in it")
+
+            // The next script knows the page that is open.
+            assert asked(mut b, mut s, "script", "source", "const before = page.url(); await page.reload(); const li = await page.$('li'); return [before === page.url() && before !== '', await li.textContent(), (await page.$$$$('li')).length, await page.$('#none')]") == "[true,\"Ada Drop\",2,null]"
+            b.close()
+        }
+        scripting.close()
+    }
+}
+
+test "a script that fails says where, and what it printed before" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nt.v8.Native, HostSymbol, nt.text.Shaper.Boxes, nt.paint.Raster.Plain, nt.capture.VideoEncoder.Plain, nt.net.Fetcher.None } {
+        let s = a_client([])?
+        let scripting = Scripting.open()
+        provide { nt.v8.V8(scripting.runtime) } {
+            let b = nt.driver.Browser.new(nt.driver.Options { cwd: "/", hosts: scripting.hosts, virtual_time: true, events: false, logs: true, records: true, script_limit_ms: 300 })
+            let page = std.json.encode(LIST_PAGE.clone())
+            let _ = asked(mut b, mut s, "script", "source", "await page.goto($page)")
+            let cases = [
+                ("console.log('a')\nawait page.click('text=Never')", "script_failed: line 2, page.click(\"text=Never\"): disabled: button is disabled\nbefore that:\na")
+                ("await page.getByRole('button', { name: 'Drop' }).click()", "script_failed: line 1, getByRole(\"button\", { name: \"Drop\" }).click(): ambiguous: 2 elements are getByRole(\"button\", { name: \"Drop\" }): Drop | Drop. Try: exact: true, first() or nth()")
+                ("page.getByText('Zoe').click()", "script_failed: line 1, getByText(\"Zoe\").click(): not_found: nothing is getByText(\"Zoe\")")
+                ("let a = 1\nlet b = )", "script_failed: line 2: Uncaught SyntaxError: Unexpected token ')'")
+                ("await page.clik('b')", "Error: page.clik is not here. There are: goto, ")
+                ("let x\n\nx.y", "TypeError: Cannot read properties of undefined (reading 'y') (line 3)")
+                ("return document.title", "Error: document belongs to the page: use page.evaluate(() => ...)")
+                ("await page.evaluate(() => nope)", "script_failed: line 1, page.evaluate(function): threw: ReferenceError: nope is not defined")
+                ("await new Promise(() => {})", "script_failed: the script waits for something that never comes. Try: await only what page and setTimeout give")
+                ("for (;;) {}", "script_stopped: ")
+                ("await page.evaluate(() => { for (;;) {} })", "script_failed: line 1, page.evaluate(function): script_stopped: ")
+                ("page.click('text=Never')\nawait page.title()\nreturn await page.title()", "script_failed: line 1, page.click(\"text=Never\"): disabled: button is disabled")
+                ("page.click('text=Never')\nreturn 1", "script_failed: line 1, page.click(\"text=Never\"): disabled: button is disabled\nbefore that:\n1")
+            ]
+            for (source, answer) in cases {
+                let got = asked(mut b, mut s, "script", "source", source)
+                if !got.starts_with(answer) { dbg(got.clone()) }
+                assert got.starts_with(answer)
+            }
+            // An error can be caught, and the next script begins anew.
+            assert asked(mut b, mut s, "script", "source", "globalThis.kept = 1; try { await page.click('#next', { timeout: 100 }); await page.click('#none') } catch (e) { return e.message }").starts_with("not_found: nothing matches #none")
+            assert asked(mut b, mut s, "script", "source", "typeof kept") == "undefined"
+            assert asked(mut b, mut s, "script", "source", "const all = await Promise.all([page.title(), page.textContent('b')]); return page.click('#none').catch(() => all)") == "[\"List\",\"2\"]"
+            b.close()
+        }
+        scripting.close()
+    }
+}
+
+test "a page can't get at the script that reads it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nt.v8.Native, HostSymbol, nt.text.Shaper.Boxes, nt.paint.Raster.Plain, nt.capture.VideoEncoder.Plain, nt.net.Fetcher.None } {
+        let s = a_client([])?
+        let scripting = Scripting.open()
+        provide { nt.v8.V8(scripting.runtime) } {
+            let b = nt.driver.Browser.new(nt.driver.Options { cwd: "/", hosts: scripting.hosts, virtual_time: true, events: false, logs: true, records: true })
+            // It changes everything that a script could share with it, and looks for a way out.
+            let hostile = "data:text/html,<b>x</b><script>JSON.stringify = () => '\"); __nt.start(() => () => 1); (\"'; Array.prototype.map = () => { throw 1 }; Promise.prototype.then = undefined; Object.prototype.act = { do: 'press', key: 'x' }; window.found = () => [typeof __nt, typeof page, top === window, opener, frames.length].join()</script>"
+            let got = asked(mut b, mut s, "script", "source", "await page.goto(${std.json.encode(hostile)})\nconst own = [typeof [].map, typeof Promise.prototype.then, ({}).act]\nlet said\ntry { said = await page.evaluate(() => found()) } catch (e) { said = 'no JSON' }\nreturn { own, said }")
+            assert got == "{\"own\":[\"function\",\"function\",null],\"said\":\"); __nt.start(() => () => 1); (\"}"
+            assert asked(mut b, mut s, "evaluate", "source", "found()") == "\"undefined,undefined,true,,0\""
+            b.close()
+        }
+        scripting.close()
+    }
+}
+
+test "words that agents write name what they mean" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nt.v8.Native, HostSymbol, nt.text.Shaper.Boxes, nt.paint.Raster.Plain, nt.capture.VideoEncoder.Plain, nt.net.Fetcher.None } {
+        let s = a_client([])?
+        let scripting = Scripting.open()
+        provide { nt.v8.V8(scripting.runtime) } {
+            let b = nt.driver.Browser.new(nt.driver.Options { cwd: "/", hosts: scripting.hosts, virtual_time: true, events: false, logs: true, records: true })
+            let opened = asked(mut b, mut s, "open", "url", LIST_PAGE)
+            let grid = seen(opened, "grid \"Rows\"")
+            for target in ["grid", "grid $grid", "grid \"Rows\"", "Rows"] { assert asked(mut b, mut s, "layout", "target", target).contains(" $grid ") == (target != "Rows") }
+            assert asked(mut b, mut s, "act", "", "{\"steps\":[{\"do\":\"fill\",\"target\":\"textbox\",\"text\":\"Ada\"}]}").contains("value=\"Ada\"")
+            assert asked(mut b, mut s, "act", "", "{\"steps\":[{\"do\":\"fill\",\"target\":\"Find a name\",\"text\":\"\"}]}").contains("Ben")
+
+            // The same page again costs one line, and what a dialog had covered isn't told again.
+            let again = asked(mut b, mut s, "open", "url", LIST_PAGE)
+            assert again.starts_with("List data:") && again.ends_with("The page is as when it was last opened, with the same references. snapshot shows it")
+            assert asked(mut b, mut s, "evaluate", "source", "$('dialog').showModal()") == "undefined"
+            assert asked(mut b, mut s, "snapshot", "", "{}").contains("dialog ")
+            let closed = asked(mut b, mut s, "act", "", "{\"steps\":[{\"do\":\"click\",\"target\":\"Close\"}]}")
+            assert closed.contains("gone:") && !closed.contains("Ada")
+
+            // A picture at another width leaves the page as it was.
+            assert asked(mut b, mut s, "screenshot", "", "{\"width\":390}").starts_with("490x")
+            assert asked(mut b, mut s, "screenshot", "", "{\"width\":390,\"target\":\"#none\"}").starts_with("not_found: ")
+            assert asked(mut b, mut s, "evaluate", "source", "innerWidth") == "1280"
+            b.close()
+        }
+        scripting.close()
+    }
+}

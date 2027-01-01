@@ -47,6 +47,9 @@ pub struct Clipboard {
     version: u64
     /// The version that is being pasted. If a listener changes the clipboard meanwhile, nothing is.
     pasting: u64
+    /// The version that a key pasted last, which pages may read, and whether listeners are hearing of it right now.
+    pasted: Option<u64>
+    is_pasting: bool
     /// The paste under way leaves the formatting out.
     is_plain: bool
     pub drag: Drag
@@ -57,7 +60,7 @@ pub struct Clipboard {
     priv free: Vec<u32>
 }
 
-pub fn Clipboard.new() -> Clipboard { Clipboard { items: [], board: BoardRef.none(), version: 0, pasting: 0, is_plain: false, drag: Drag.new(), was_active: false, is_writing: false, transfers: [], free: [] } }
+pub fn Clipboard.new() -> Clipboard { Clipboard { items: [], board: BoardRef.none(), version: 0, pasting: 0, pasted: .None, is_pasting: false, is_plain: false, drag: Drag.new(), was_active: false, is_writing: false, transfers: [], free: [] } }
 
 /// What an edit inserts: what is being dropped, or else what was copied.
 fn Clipboard.given(s: Clipboard) -> Vec<Clip> {
@@ -128,7 +131,7 @@ fn transfer_members_inside(mut t: Vec<Member>) {
 }
 
 priv fn clipboard_call(c: Call, args: [Arg], text: view str) needs { Js } {
-    if c.op >= CLIP_KINDS && c.op <= CLIP_ASK { return clips_call(c, args, text) }
+    if c.op >= CLIP_KINDS && c.op <= CLIP_PASTING { return clips_call(c, args, text) }
     let first = text_of(arg(args, 0), text)
     match c.op {
         NEW_TRANSFER => {
@@ -303,34 +306,23 @@ priv fn hold_picture(h: Host, world: World, transfer: Value, picture: Vec<u8>) n
     for v in [this, bytes, f] { Js.drop_value(v) }
 }
 
-/// Copies or cuts what is selected. Answers whether pages were asked, as `execCommand()` does.
 /// Whether what is being pasted is still on the clipboard.
 priv fn still_pastes(h: Host) -> bool { h.with_web({ mut w => w.clipboard.version == w.clipboard.pasting }) == .Some(true) }
 
+/// Where the events of copying go. None in a password field: it never leaves its field, and nobody is told.
+priv fn copy_target(h: Host) -> Option<nt.base.NodeRef> {
+    let (node, _) = typing_place(h)
+    h.page.with({ mut p => if p.doc.input_type(node.node) == .Some(.Password) { Option.None } else { Option.Some(clipboard_target(p, h)) } }) ?? .None
+}
+
+/// Copies or cuts what is selected. Answers whether pages were asked, as `execCommand()` does.
 fn copy(h: Host, cut: bool, asks: bool) -> bool needs { Js, nt.text.Shaper } {
     let name = if cut { "cut" } else { "copy" }
-    let (node, place) = typing_place(h)
-    let found = h.page.with() { mut p =>
-        // A password never leaves its field, and nobody is told.
-        if p.doc.input_type(node.node) == .Some(.Password) { return Option.None }
-        let html = ""
-        let chosen = match place {
-            .Field => {
-                let s = p.selection_of(node.node)
-                let shown = p.doc.shown_text(node.node)
-                let to = shown.floor_char_boundary(std.num.min(s.to.to_u64(), shown.len()))
-                shown[shown.floor_char_boundary(std.num.min(s.from.to_u64(), to))..to].clone()
-            }
-            _ => if copied(mut p, h) is .Some(x) {
-                html = x.1.clone()
-                x.0.clone()
-            } else { "" }
-        }
-        Option.Some((clipboard_target(p, h), chosen, html))
-    }
-    let .Some(.Some(f)) = move found else { return false }
-    let (target, chosen, html) = move f
-    let _ = fire_clipboard(h, target, "before$name", [], .Nothing)
+    let .Some(first) = copy_target(h) else { return false }
+    let _ = fire_clipboard(h, first, "before$name", [], .Nothing)
+    // Each listener can change what is selected, and where. Editors fill the clipboard themselves, so what is selected is
+    // read last, only for pages that leave it to us.
+    let .Some(target) = copy_target(h) else { return true }
     let heard = fire_clipboard(h, target, name, [], .All)
     if heard.canceled {
         if !heard.items.is_empty() {
@@ -340,6 +332,19 @@ fn copy(h: Host, cut: bool, asks: bool) -> bool needs { Js, nt.text.Shaper } {
         }
         return true
     }
+    if copy_target(h).is_none() { return true }
+    let (node, place) = typing_place(h)
+    let found = h.page.with() { mut p =>
+        if place == .Field {
+            let s = p.selection_of(node.node)
+            let shown = p.doc.shown_text(node.node)
+            let to = shown.floor_char_boundary(std.num.min(s.to.to_u64(), shown.len()))
+            return (shown[shown.floor_char_boundary(std.num.min(s.from.to_u64(), to))..to].clone(), "")
+        }
+        copied(mut p, h) ?? ("", "")
+    }
+    let .Some(f) = move found else { return true }
+    let (chosen, html) = move f
     if chosen.is_empty() && html.is_empty() { return true }
     let _ = h.with_web() { mut w =>
         w.clipboard.items = [Clip { kind: "text/plain", text: chosen.clone() }]
@@ -352,21 +357,22 @@ fn copy(h: Host, cut: bool, asks: bool) -> bool needs { Js, nt.text.Shaper } {
 
 fn paste(h: Host) needs { Js, nt.text.Shaper } {
     pull_clips(h)
-    paste_items(h, h.with_web({ mut w => copy_clips(w.clipboard.items) }) ?? [])
+    paste_items(h, h.with_web({ mut w => copy_clips(w.clipboard.items) }) ?? [], true)
 }
 
 /// Pastes only the text.
 fn paste_plain(h: Host) needs { Js, nt.text.Shaper } {
     pull_clips(h)
     let _ = h.with_web({ mut w => w.clipboard.is_plain = true })
-    paste_items(h, h.with_web({ mut w => w.clipboard.given() }) ?? [])
+    paste_items(h, h.with_web({ mut w => w.clipboard.given() }) ?? [], true)
     let _ = h.with_web({ mut w => w.clipboard.is_plain = false })
 }
 
 /// Pastes text that comes from outside. It doesn't stay on the clipboard, where pages could read it.
-pub fn paste_text(h: Host, text: view str) needs { Js, nt.text.Shaper } { paste_items(typed_in(h), [Clip { kind: "text/plain", text: text.to_owned() }]) }
+pub fn paste_text(h: Host, text: view str) needs { Js, nt.text.Shaper } { paste_items(typed_in(h), [Clip { kind: "text/plain", text: text.to_owned() }], false) }
 
-priv fn paste_items(h: Host, move items: Vec<Clip>) needs { Js, nt.text.Shaper } {
+/// `is_shared` when the items are the clipboard's. Then listeners may read it without permission, see [[clips_call]].
+priv fn paste_items(h: Host, move items: Vec<Clip>, is_shared: bool) needs { Js, nt.text.Shaper } {
     let (node, place) = typing_place(h)
     let target = h.page.with({ mut p => clipboard_target(p, h) }) ?? no_node()
     // The order in which Chromium lists them.
@@ -374,7 +380,10 @@ priv fn paste_items(h: Host, move items: Vec<Clip>) needs { Js, nt.text.Shaper }
     let text = text_in(items, "text/plain") ?? ""
     let _ = h.with_web({ mut w => w.clipboard.pasting = w.clipboard.version })
     let has_something = !text.is_empty() || place == .Region && text_in(items, "text/html").is_some()
-    if fire_clipboard(h, target, "paste", items, .Read).canceled || !has_something { return }
+    if is_shared { let _ = h.with_web({ mut w => w.clipboard.pasted = .Some(w.clipboard.version); w.clipboard.is_pasting = true }) }
+    let heard = fire_clipboard(h, target, "paste", items, .Read)
+    let _ = h.with_web({ mut w => w.clipboard.is_pasting = false })
+    if heard.canceled || !has_something { return }
     match place { .Field => edit_field(h, node, .Paste, text), .Region => edit_region(h, node, .Paste, text), .Nowhere => () }
 }
 

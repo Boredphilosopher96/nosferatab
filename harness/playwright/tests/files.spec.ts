@@ -22,6 +22,12 @@ test('a download is saved, read and deleted', async ({ page }, info) => {
   expect(fs.statSync(file).size).toBe(3e6)
   await large.delete()
   expect(fs.existsSync(file)).toBe(false)
+
+  // One that the server refuses begins, too.
+  await page.setContent('<a download="gone.csv" href="/no-such-file">Gone</a>')
+  const [gone] = await Promise.all([page.waitForEvent('download'), page.getByRole('link').click()])
+  expect(gone.suggestedFilename()).toBe('gone.csv')
+  expect(await gone.failure()).toBe('canceled')
 })
 
 test('what scripts save goes where they say', async ({ browser, baseURL }, info) => {

@@ -25,8 +25,15 @@ typedef struct { const uint8_t *data; size_t len; } nt_net_bytes;
  * The body goes out first, the method and the headers count for nothing, and FINISHED means that the
  * server has closed the connection. */
 enum { NT_NET_ANY_CERTIFICATE = 1, NT_NET_STREAM = 2 };
-/* SENT: a stream has handed all bytes that it was given to the system. */
-enum { NT_NET_RESPONSE, NT_NET_DATA, NT_NET_FINISHED, NT_NET_FAILED, NT_NET_SENT };
+/* How urgent a request is: 0 to 7 as in RFC 9218, where 3 is usual and 0 comes first, and whether the browser can use the
+ * beginning of the answer without the rest. Those that wait for a connection go in this order, and a server learns of
+ * it over HTTP/2, both as with Chromium. */
+#define NT_NET_RANK(urgency, grows) ((uint32_t)(urgency) << 8 | (uint32_t)(grows) << 11)
+#define NT_NET_URGENCY(flags) ((flags) >> 8 & 7)
+#define NT_NET_GROWS(flags) ((flags) >> 11 & 1)
+/* SENT: a stream has handed all bytes that it was given to the system.
+ * HINTS: headers of a 103 that came before the answer, over HTTP/2. They come like those of a RESPONSE. */
+enum { NT_NET_RESPONSE, NT_NET_DATA, NT_NET_FINISHED, NT_NET_FAILED, NT_NET_SENT, NT_NET_HINTS };
 
 typedef struct {
   uint32_t kind, id;
@@ -55,6 +62,11 @@ NT_API void nt_net_close(nt_net *);
 NT_API void nt_net_start(nt_net *, uint64_t key, const uint8_t *method, size_t method_len, const uint8_t *url, size_t url_len,
                          const uint8_t *headers, size_t headers_len, const uint8_t *body, size_t body_len,
                          const uint8_t *proxy, size_t proxy_len, uint32_t flags);
+/* Requests wait for this or for nt_net_take, so that those that belong together go out together. */
+NT_API void nt_net_flush(nt_net *);
+/* Makes a connection to the server of `url`, which somebody will need soon. Nobody hears how that goes. Of `key` only the
+ * client counts. */
+NT_API void nt_net_warm(nt_net *, uint64_t key, const uint8_t *url, size_t url_len, const uint8_t *proxy, size_t proxy_len, uint32_t flags);
 /* More bytes for a stream. They wait until it is connected. */
 NT_API void nt_net_send(nt_net *, uint64_t key, const uint8_t *bytes, size_t len);
 /* Ends a request or a stream. No event for `key` follows. */

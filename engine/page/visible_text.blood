@@ -3,7 +3,8 @@
 /// paragraphs and for each `br`, and U+FFFC for each picture, control and part that can't be edited.
 ///
 /// Blink walks the tree for each question, in core/editing/visible_units.cc and visible_position.cc.
-/// One pass that answers all of them is simpler, and as fast for the size of real paragraphs.
+/// One pass that answers all of them is simpler. In a long region it goes over the blocks around the place
+/// that is asked about, see [[Page.text_near]].
 namespace nt.page
 
 @derive(Copy, Eq, Show)
@@ -30,11 +31,20 @@ pub struct VisibleText {
     pub text: str
     pub parts: Vec<Stretch>
     pub root: nt.base.NodeId
+    /// Of a text that [[Page.text_near]] read: the blocks beside each other that it covers. None for all of `root`.
+    first: nt.base.NodeId
+    last: nt.base.NodeId
+    /// Whether more of the region comes before it, and after it.
+    cut_before: bool
+    cut_after: bool
+    /// Something in it stands elsewhere on the page than its text does here.
+    has_aside: bool
 }
 
 /// U+FFFC in UTF-8.
 const THING_LEN: u32 = 3
 
+@derive(Copy, Eq)
 priv enum Flow { Inline, Block, Thing, Skip }
 
 priv fn flow_of(p: Page, n: nt.base.NodeId, root: nt.base.NodeId) -> Flow {
@@ -170,7 +180,10 @@ priv fn is_aside(box: nt.style.BoxGroup) -> bool { box.float != .None || box.pos
 /// The start of a block.
 priv fn TextWalk.enter(mut w: TextWalk, p: Page, n: nt.base.NodeId) {
     let box = p.styles.box_of(p.styles.of(n))
-    if is_aside(box) { return w.part() }
+    if is_aside(box) {
+        w.out.has_aside = true
+        return w.part()
+    }
     if box.display != .TableCell { return w.turn() }
     let before = p.doc.node(n).prev
     while !before.is_none() && p.doc.kind(before) != .Element { before = p.doc.node(before).prev }
@@ -271,18 +284,155 @@ priv fn ends_line(p: Page, node: nt.base.NodeId, root: nt.base.NodeId, on: bool,
 }
 
 /// Reads what is visible in `root`. Styles must be up to date.
-pub fn Page.visible_text(p: Page, root: nt.base.NodeId) -> VisibleText { read_visible(p, root, false) }
+pub fn Page.visible_text(p: Page, root: nt.base.NodeId) -> VisibleText { read_visible(p, root, false, .None) }
 
 /// The same with what `user-select: none` keeps from being selected.
-pub fn Page.shown_text_in(p: Page, root: nt.base.NodeId) -> VisibleText { read_visible(p, root, true) }
+pub fn Page.shown_text_in(p: Page, root: nt.base.NodeId) -> VisibleText { read_visible(p, root, true, .None) }
 
-priv fn read_visible(p: Page, root: nt.base.NodeId, all: bool) -> VisibleText {
-    let w = TextWalk { out: VisibleText { text: "", parts: [], root }, open: false, space: .None, edge: false, breaks: 0, tabs: 0 }
+/// Blocks beside each other, and whether others come before and after them.
+@derive(Copy)
+priv struct Row { first: nt.base.NodeId, last: nt.base.NodeId, cut_before: bool, cut_after: bool }
+
+/// How many blocks [[Page.text_near]] reads on each side of those with the places.
+priv const MARGIN: u32 = 2
+
+/// The same text as [[visible_text]] of an editable region, but only of the blocks around the places `a` and `b`.
+/// What is at its cut ends is unknown, so ask [[VisibleText.is_sure]] about each offset that comes out, and if it
+/// isn't, start again with the whole region. None if there is no such part.
+pub fn Page.text_near(p: Page, root: nt.base.NodeId, a: nt.base.NodeId, b: nt.base.NodeId) -> Option<VisibleText> {
+    if p.host_around(root).is_none() { return .None }
+    let top = p.doc.common_ancestor(a, b)
+    if top.is_none() || !p.doc.is_within(top, root) { return .None }
+    let (first, last) = (child_with(p.doc, top, a), child_with(p.doc, top, b))
+    loop {
+        if !first.is_none() && !last.is_none() && (top == root || p.is_block(top)) && p.row_around(top, first, last, top == root) is .Some(r) {
+            if !r.cut_before && !r.cut_after { return .None }
+            let v = read_visible(p, root, false, .Some(r))
+            return if v.has_aside { .None } else { .Some(v) }
+        }
+        if top == root { return .None }
+        first = top
+        last = top
+        top = p.doc.node(top).parent
+        if top.is_none() { return .None }
+    }
+}
+
+/// The child of `top` that a node is in, or none for `top` itself.
+priv fn child_with(d: nt.dom.Doc, top: nt.base.NodeId, n: nt.base.NodeId) -> nt.base.NodeId {
+    let at = n
+    if at == top { return nt.base.NodeId.none() }
+    while !at.is_none() && d.node(at).parent != top { at = d.node(at).parent }
+    at
+}
+
+/// With `is_all` nothing comes before the first child of `top` and after its last one.
+priv fn Page.row_around(p: Page, top: nt.base.NodeId, a: nt.base.NodeId, b: nt.base.NodeId, is_all: bool) -> Option<Row> {
+    let (first, last) = if a == b || p.doc.compare_points(nt.dom.Point { node: a, offset: 0 }, nt.dom.Point { node: b, offset: 0 }) != .Some(1) { (a, b) } else { (b, a) }
+    let n = first
+    while true {
+        if !p.stands_in_row(n) { return .None }
+        if n == last { break }
+        n = p.doc.node(n).next
+    }
+    let row = Row { first, last, cut_before: false, cut_after: false }
+    for on in [false, true] {
+        let left = MARGIN
+        n = beside(p.doc, if on { last } else { first }, on)
+        while left > 0 && !n.is_none() {
+            if !p.stands_in_row(n) { return .None }
+            if on { row.last = n } else { row.first = n }
+            if p.doc.kind(n) == .Element { left -= 1 }
+            n = beside(p.doc, n, on)
+        }
+        // Between a list's last item and what follows the list, for example.
+        if n.is_none() && !is_all { return .None }
+        if on { row.cut_after = !n.is_none() } else { row.cut_before = !n.is_none() }
+    }
+    let _ = top
+    .Some(row)
+}
+
+/// Whether a child is a block that all the text before it and after it is apart from, or nothing visible.
+priv fn Page.stands_in_row(p: Page, n: nt.base.NodeId) -> bool {
+    match p.doc.kind(n) {
+        .Element => {
+            if !p.is_block(n) || flow_of(p, n, nt.base.NodeId.none()) != .Block { return false }
+            let box = p.styles.box_of(p.styles.of(n))
+            // Of a block that goes on in another column only the first piece is known.
+            !is_aside(box) && !(box.display is .TableCell | .TableRow) && !(p.first_fragment(n) is .Some(f) && p.fragments.fragments[f.raw.to_u64()].edges & nt.layout.CONTINUES != 0)
+        }
+        .Text => p.spaces_in(n) == .Collapse && is_all_space(p.doc.text(n))
+        _ => true
+    }
+}
+
+pub fn VisibleText.is_part(v: VisibleText) -> bool { v.cut_before || v.cut_after }
+
+/// Whether the whole text has the same around this offset, as far as a word goes: a paragraph lies between
+/// it and each cut end.
+pub fn VisibleText.is_sure(v: VisibleText, at: u32) -> bool {
+    if v.cut_before && !(v.parts.find_index({ q => q.kind == .Edge }) is .Some(i) && at > v.parts[i].at) { return false }
+    if v.cut_after {
+        let i = v.parts.len()
+        while i > 0 && v.parts[i - 1].kind != .Edge { i -= 1 }
+        if i == 0 || at > v.parts[i - 1].at { return false }
+    }
+    true
+}
+
+/// Whether everything in the region but outside of a part of it is above the part's first block or below its last
+/// one, so that the nearest line to one in there is in there too.
+pub fn Page.is_apart(p: Page, v: VisibleText) -> bool {
+    let (first, last) = (v.first, v.last)
+    while !p.first_fragment(first).is_some() { if first == last { return false } else { first = p.doc.node(first).next } }
+    loop {
+        let .Some(a) = p.first_fragment(first) else { return false }
+        let up = p.fragments.fragments[a.raw.to_u64()].parent
+        let (top, bottom) = (std.f64.INFINITY, -std.f64.INFINITY)
+        let n = first
+        while !n.is_none() {
+            if p.first_fragment(n) is .Some(f) {
+                if p.fragments.fragments[f.raw.to_u64()].parent != up { return false }
+                let (from, to) = p.reach_of(f)
+                top = std.num.min(top, from)
+                bottom = std.num.max(bottom, to)
+            }
+            if n == last { break }
+            n = p.doc.node(n).next
+        }
+        for on in [false, true] {
+            n = beside(p.doc, if on { last } else { first }, on)
+            while !n.is_none() {
+                if p.first_fragment(n) is .Some(f) {
+                    let (from, to) = p.reach_of(f)
+                    if p.fragments.fragments[f.raw.to_u64()].parent != up || (if on { from < bottom } else { to > top }) { return false }
+                }
+                n = beside(p.doc, n, on)
+            }
+        }
+        first = p.doc.node(first).parent
+        last = first
+        if first == v.root || first.is_none() { return true }
+    }
+}
+
+/// From where to where a box and all that is in it goes, down from the top of the one around it.
+priv fn Page.reach_of(p: Page, f: nt.base.FragmentId) -> (f64, f64) {
+    let y = p.fragments.fragments[f.raw.to_u64()].rect.y
+    let ink = p.fragments.ink(f.raw.to_u64())
+    (y.add(ink.y).to_f64(), y.add(ink.y).add(ink.h).to_f64())
+}
+
+priv fn read_visible(p: Page, root: nt.base.NodeId, all: bool, row: Option<Row>) -> VisibleText {
+    let none = nt.base.NodeId.none()
+    let r = row ?? Row { first: none, last: none, cut_before: false, cut_after: false }
+    let w = TextWalk { out: VisibleText { text: "", parts: [], root, first: r.first, last: r.last, cut_before: r.cut_before, cut_after: r.cut_after, has_aside: false }, open: false, space: .None, edge: false, breaks: 0, tabs: 0 }
     if root.is_none() { return w.out }
     let editable = !p.host_around(root).is_none()
     // Regions keep to the tree that scripts change. On the page it is what shows.
     let is_flat = !editable && p.doc.has_shadows()
-    let at = shown_first(p.doc, root, is_flat)
+    let at = if row.is_some() { r.first } else { shown_first(p.doc, root, is_flat) }
     // Neighbors mostly share a style, so its answer is kept.
     let (last, is_mute) = (nt.style.HIDDEN, false)
     let by_place = !p.styles.modal().is_none()
@@ -355,11 +505,11 @@ priv fn read_visible(p: Page, root: nt.base.NodeId, all: bool) -> VisibleText {
             at = shown_first(p.doc, at, is_flat)
             continue
         }
-        while !at.is_none() && at != root && shown_next(p.doc, at, is_flat).is_none() {
+        while !at.is_none() && at != root && at != r.last && shown_next(p.doc, at, is_flat).is_none() {
             at = if is_flat { p.doc.flat_parent(at) } else { p.doc.node(at).parent }
             if !at.is_none() && at != root && p.is_block(at) { w.leave(p, at) }
         }
-        at = if at.is_none() || at == root { nt.base.NodeId.none() } else { shown_next(p.doc, at, is_flat) }
+        at = if at.is_none() || at == root || at == r.last { nt.base.NodeId.none() } else { shown_next(p.doc, at, is_flat) }
     }
     w.out
 }

@@ -87,3 +87,40 @@ test('a caret beside text goes to the end of the line above, and beside what can
     return [at('a', 100, 3), at('a', 12, 56), at('b', 200, 30), at('d', 5, 38), at('c', 60, 3), at('c', 12, 70)]
   })).toEqual(['#text 0 #text 0', '#text 3 #text 3', 'P 2 P 2', '#text 1 #text 1', 'BODY 1 TEXTAREA 0', 'BODY 1 TEXTAREA 7'])
 })
+
+test('`load` comes before the work that the last image starts', async ({ page }) => {
+  // Otherwise an app draws itself first, and what waits for the page or for a quiet network waits for that.
+  await page.route('**/late.svg', async route => {
+    await new Promise(done => setTimeout(done, 50))
+    await route.fulfill({ contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"/>' })
+  })
+  await page.route('**/work.html', route => route.fulfill({ contentType: 'text/html', body: `<body><img src="late.svg"><script>
+    const seen = [], channel = new MessageChannel()
+    channel.port1.onmessage = () => { const from = performance.now(); while (performance.now() - from < 20); seen.push('work') }
+    document.images[0].onload = () => { seen.push('image'); for (let i = 0; i < 5; i++) channel.port2.postMessage(0) }
+    onload = () => seen.push('load')</script>` }))
+  await page.goto('/work.html')
+  await expect.poll(() => page.evaluate('seen.join(" ")')).toBe('image load work work work work work')
+})
+
+test('`load` waits for the icons of the markup, not for those of what scripts add last', async ({ page }) => {
+  const done: string[] = []
+  await page.route('**/*.svg', async route => {
+    const name = new URL(route.request().url()).pathname
+    await new Promise(go => setTimeout(go, name.startsWith('/icon') ? 300 : 50))
+    done.push(name)
+    await route.fulfill({ contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"/>' }).catch(() => {})
+  })
+  const app = (n: number, markup: string) => `<style>.icon { height: 9px; background: url(icon${n}.svg) }</style>
+    <body>${markup}<img src="late${n}.svg"><script>document.images[0].onload = () => {
+      const p = document.createElement('p')
+      p.className = 'icon'
+      document.body.append(p)
+    }</script>`
+  await page.route('**/icons1.html', route => route.fulfill({ contentType: 'text/html', body: app(1, '') }))
+  await page.route('**/icons2.html', route => route.fulfill({ contentType: 'text/html', body: app(2, '<p class=icon>') }))
+  await page.goto('/icons1.html')
+  expect(done).toEqual(['/late1.svg'])
+  await page.goto('/icons2.html')
+  expect(done.filter(name => name.includes('2'))).toEqual(['/late2.svg', '/icon2.svg'])
+})

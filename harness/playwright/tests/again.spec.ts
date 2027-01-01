@@ -9,14 +9,14 @@ import type { AddressInfo } from 'node:net'
 const LONG = { 'cache-control': 'public, max-age=31536000, immutable' }
 
 /// A small app: the page has a script, that one loads another after a request for data. `build` is in the names of its files.
-async function serve() {
+async function serve(cache: Record<string, string> = LONG) {
   const app = { build: 1, asked: [] as string[], url: '', close: () => server.close() }
   const server = http.createServer((q, r) => {
     app.asked.push(q.url!)
     const send = (status: number, type: string, body: string, more = {}) => setTimeout(() => r.writeHead(status, { 'content-type': type, ...more }).end(body), 15)
     const b = app.build
-    if (q.url === `/main-${b}.js`) return send(200, 'text/javascript', `const r = await fetch('/data'); const { show } = await import('./part-${b}.js'); show(await r.text())`, LONG)
-    if (q.url === `/part-${b}.js`) return send(200, 'text/javascript', `export const show = (t) => { document.querySelector('h1').textContent = t + ' ${b}' }`, LONG)
+    if (q.url === `/main-${b}.js`) return send(200, 'text/javascript', `const r = await fetch('/data'); const { show } = await import('./part-${b}.js'); show(await r.text())`, cache)
+    if (q.url === `/part-${b}.js`) return send(200, 'text/javascript', `export const show = (t) => { document.querySelector('h1').textContent = t + ' ${b}' }`, cache)
     if (q.url === '/data') return send(200, 'text/plain', 'ready')
     if (q.url === '/' || q.url === '/bare') return send(200, 'text/html', `<!doctype html><link rel=icon href=data:,><h1></h1>${q.url === '/' ? `<script type=module src=/main-${b}.js></script>` : ''}`)
     send(404, 'text/plain', 'gone')
@@ -49,19 +49,23 @@ async function visit(browser: Browser, url: string, har: string, prepare = async
   return { events, problems, timing, title, entries }
 }
 
-test('each visit in a new context looks like the first', async ({ browser }, info) => {
-  const app = await serve()
-  const first = await visit(browser, app.url + '/', info.outputPath('0.har'))
-  expect(first.title).toBe('ready 1')
-  expect(first.events).toHaveLength(8)
-  expect(first.problems).toEqual([])
-  for (let i = 1; i < 4; i++) {
-    expect(await visit(browser, app.url + '/', info.outputPath(`${i}.har`))).toEqual(first)
-  }
-  // The server sees each file asked for once a visit, too.
-  expect(app.asked.sort()).toEqual(['/', '/data', '/main-1.js', '/part-1.js'].flatMap((x) => [x, x, x, x]))
-  app.close()
-})
+// Files that can't change come from the server once for all contexts (engine/net/lasting.blood), others once a visit.
+for (const [kind, cache, times] of [['unchanging', LONG, 1], ['other', { 'cache-control': 'public, max-age=3600' }, 4]] as const) {
+  test(`each visit in a new context looks like the first, with ${kind} files`, async ({ browser }, info) => {
+    const app = await serve(cache)
+    const first = await visit(browser, app.url + '/', info.outputPath('0.har'))
+    expect(first.title).toBe('ready 1')
+    expect(first.events).toHaveLength(8)
+    expect(first.problems).toEqual([])
+    for (let i = 1; i < 4; i++) {
+      expect(await visit(browser, app.url + '/', info.outputPath(`${i}.har`))).toEqual(first)
+    }
+    const count = (x: string) => app.asked.filter((y) => y === x).length
+    expect(['/', '/data', '/main-1.js', '/part-1.js'].map(count)).toEqual([4, 4, times, times])
+    expect(app.asked).toHaveLength(8 + 2 * times)
+    app.close()
+  })
+}
 
 test('files of an old build leave no trace', async ({ browser }, info) => {
   const app = await serve()

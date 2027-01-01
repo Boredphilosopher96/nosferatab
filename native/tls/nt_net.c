@@ -11,6 +11,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#ifdef __linux__
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 
@@ -81,7 +86,10 @@ static void emit_failure(nt_net *net, uint64_t key, const char *name, const char
   nt_emit(net, key, NT_NET_FAILED, b);
 }
 
+static void leave_site(job *j);
+
 static void job_free(job *j) {
+  leave_site(j);
   if (j->curl) curl.easy_cleanup(j->curl);
   if (j->list) curl.slist_free_all(j->list);
   nt_http_free(j->http);
@@ -232,6 +240,9 @@ static double phase(CURL *c, CURLINFO which) {
   return us > 0 ? (double)us / 1000.0 : -1.0;
 }
 
+/* A connection that took longer has a network to cross, and an answer a server that has to think. */
+#define FAR_US 5000
+
 /* Fills what is known so far. A connection that was open already has no first three. */
 static void read_timing(job *j, double t[6]) {
   if (j->http) {
@@ -248,6 +259,8 @@ static void read_timing(job *j, double t[6]) {
     t[1] = phase(j->curl, CURLINFO_CONNECT_TIME_T);
     t[2] = phase(j->curl, CURLINFO_APPCONNECT_TIME_T);
   }
+  for (int i = 0; i < 6; i++)
+    if (t[i] >= 0) t[i] += (double)(j->launched - j->started) / 1e6;
 }
 
 void nt_header_line(job *j, const char *line, size_t len) {
@@ -279,7 +292,15 @@ void nt_header_line(job *j, const char *line, size_t len) {
     nt_push(&j->head, "", 1);
     return;
   }
-  if (j->status < 200) return; /* 100 Continue and 103 Early Hints come before the answer. */
+  if (j->status < 200) { /* 100 Continue and 103 Early Hints come before the answer. */
+    long version = 0;
+    if (j->status != 103 || !j->curl || curl.easy_getinfo(j->curl, CURLINFO_HTTP_VERSION, &version) != CURLE_OK || version != CURL_HTTP_VERSION_2_0) return;
+    buffer all = {0};
+    nt_push(&all, "\0", 2);
+    nt_push(&all, j->head.data, j->head.len);
+    nt_emit(j->net, j->key, NT_NET_HINTS, all);
+    return;
+  }
   j->answered = 1;
   char remote[96];
   int http;
@@ -302,6 +323,7 @@ void nt_header_line(job *j, const char *line, size_t len) {
   nt_push(&all, j->head.data, j->head.len);
   double t[6];
   read_timing(j, t);
+  if (j->site && (t[4] - t[3]) * 1000 >= FAR_US) j->site->is_far = 1;
   event *e = nt_emit(j->net, j->key, NT_NET_RESPONSE, all);
   memcpy(e->e.timing, t, sizeof t);
   e->e.received = j->head_bytes;
@@ -384,6 +406,191 @@ static const char *failure_name(job *j, CURLcode code) {
 
 static crowd *crowd_of(const job *j) { return &j->net->crowds[(j->flags & NT_NET_STREAM) != 0]; }
 
+/* ---- Which of curl's requests goes next. */
+
+/* What one connection takes at once. curl makes another when a server takes fewer. */
+#define SHARERS 100
+/* More connections to a server that takes many requests on each bring little. */
+#define SHARED_MAX 4
+#define SITES_MAX 64
+
+static int has_room(const site *s) {
+  switch (s->way) {
+    case ONE: return s->running < HOST_CONNECTIONS;
+    case UNKNOWN: return s->running < 1;
+    case MANY: return s->running < SHARERS * s->conns;
+    default: return 1;
+  }
+}
+
+static void site_free(site *s) {
+  free(s->url);
+  free(s->proxy);
+  free(s);
+}
+
+/* Forgets the server that was used longest ago of those that nothing runs for. */
+static void trim_sites(nt_net *net) {
+  int n = 0;
+  site **oldest = NULL;
+  for (site **at = &net->sites; *at; at = &(*at)->next, n++)
+    if (!(*at)->running && !(*at)->warming && !(*at)->first) oldest = at;
+  if (n < SITES_MAX || !oldest) return;
+  site *s = *oldest;
+  *oldest = s->next;
+  site_free(s);
+}
+
+static site *site_of(nt_net *net, const char *url, const char *proxy, uint32_t flags) {
+  const char *at = strstr(url, "://");
+  size_t len = at ? (size_t)(at - url) + 3 : 0;
+  len += strcspn(url + len, "/?#");
+  flags &= NT_NET_ANY_CERTIFICATE;
+  for (site **p = &net->sites; *p; p = &(*p)->next)
+    if (!strncmp((*p)->url, url, len) && !(*p)->url[len] && (*p)->flags == flags && !strcmp((*p)->proxy, proxy)) {
+      site *s = *p;
+      *p = s->next;
+      s->next = net->sites;
+      return net->sites = s;
+    }
+  trim_sites(net);
+  site *s = nt_need(calloc(1, sizeof *s));
+  s->url = text((const uint8_t *)url, len);
+  s->proxy = text((const uint8_t *)proxy, strlen(proxy));
+  s->flags = flags;
+  s->way = !strncasecmp(url, "http:", 5) ? ONE : UNKNOWN;
+#ifdef __APPLE__
+  if (s->way == UNKNOWN) s->way = ANY;
+#endif
+  s->next = net->sites;
+  return net->sites = s;
+}
+
+static void stand_in_line(job *j) {
+  site *s = j->site;
+  j->in_line = 1;
+  s->waiting++;
+  j->ahead = s->last;
+  while (j->ahead && nt_is_before(j, j->ahead)) j->ahead = j->ahead->ahead;
+  job **place = j->ahead ? &j->ahead->behind : &s->first;
+  j->behind = *place;
+  *place = j;
+  if (j->behind) j->behind->ahead = j;
+  else s->last = j;
+  j->net->can_launch = 1;
+}
+
+static void leave_line(job *j) {
+  if (!j->in_line) return;
+  j->site->waiting--;
+  if (j->ahead) j->ahead->behind = j->behind;
+  else j->site->first = j->behind;
+  if (j->behind) j->behind->ahead = j->ahead;
+  else j->site->last = j->ahead;
+  j->ahead = j->behind = NULL;
+  j->in_line = 0;
+}
+
+static void leave_site(job *j) {
+  site *s = j->site;
+  if (!s) return;
+  if (j->in_line) leave_line(j);
+  else if (j->is_warmer) s->warming--;
+  else s->running--;
+  j->site = NULL;
+  if (s->first) j->net->can_launch = 1;
+}
+
+static void begin_curl(job *j);
+#ifndef __APPLE__
+/* What a connection for later has as its key, beside its client. */
+#define WARM_KEY UINT32_MAX
+static void warm(nt_net *net, uint64_t key, const char *url, const char *proxy, uint32_t flags);
+#endif
+
+#ifdef __linux__
+/* Each request to an HTTP/2 server is a small write of its own. The system sends each as a packet, and a server gets no
+ * more than ten of those before it has answered, so a page with fifty files would wait for one more round trip. */
+static void cork(nt_net *net, int fd) {
+  int on = 1;
+  for (int i = 0; i < net->corked; i++)
+    if (net->corks[i] == fd) return;
+  if (net->corked < CORKS && !setsockopt(fd, IPPROTO_TCP, TCP_CORK, &on, sizeof on)) net->corks[net->corked++] = fd;
+}
+static void uncork(nt_net *net) {
+  int off = 0;
+  while (net->corked) setsockopt(net->corks[--net->corked], IPPROTO_TCP, TCP_CORK, &off, sizeof off);
+}
+#else
+static void cork(nt_net *net, int fd) { (void)net, (void)fd; }
+static void uncork(nt_net *net) { (void)net; }
+#endif
+
+/* curl has a connection for the request and is about to send it. */
+static int on_connection(void *user, char *remote, char *local, int remote_port, int local_port) {
+  (void)remote, (void)local, (void)remote_port, (void)local_port;
+  job *j = user;
+  site *s = j->site;
+  nt_net *net = j->net;
+  if (!s) return CURL_PREREQFUNC_OK;
+  long fresh = 0;
+  curl.easy_getinfo(j->curl, CURLINFO_NUM_CONNECTS, &fresh);
+  if (!s->conns) s->conns = 1;
+#ifndef __APPLE__
+  if (!strncasecmp(j->url, "https:", 6)) {
+    struct curl_tlssessioninfo *tls = NULL;
+    curl.easy_getinfo(j->curl, CURLINFO_TLS_SSL_PTR, &tls);
+    int is_many = tls && nt_unpack_is_h2(tls->internals);
+    if (s->way != (is_many ? MANY : ONE)) {
+      s->way = is_many ? MANY : ONE;
+      s->conns = 1;
+    } else if (is_many && fresh && s->conns < SHARED_MAX) s->conns++;
+    if (s->first) net->can_launch = 1;
+  }
+#endif
+  if (fresh) {
+    curl_off_t found = 0, connected = 0;
+    curl.easy_getinfo(j->curl, CURLINFO_NAMELOOKUP_TIME_T, &found);
+    curl.easy_getinfo(j->curl, CURLINFO_CONNECT_TIME_T, &connected);
+    s->is_far = s->is_far || connected - found >= FAR_US;
+  }
+  if (s->way == MANY && s->is_far && s->running > 1) {
+    curl_socket_t fd = -1;
+    curl.easy_getinfo(j->curl, CURLINFO_ACTIVESOCKET, &fd);
+    if (fd >= 0) cork(net, fd);
+  }
+#ifndef __APPLE__
+  /* A document's files will need more than its own connection. */
+  if (fresh && s->is_far && s->way == ONE && !*j->proxy && !j->is_warmer && !NT_NET_URGENCY(j->flags) && NT_NET_GROWS(j->flags)) {
+    /* Not from here, which is inside of curl. */
+    s->wants = HOST_CONNECTIONS - 1;
+    net->can_launch = 1;
+  }
+#endif
+  return CURL_PREREQFUNC_OK;
+}
+
+/* Gives curl what can go now. */
+static void launch(nt_net *net) {
+  while (net->can_launch) {
+    net->can_launch = 0;
+    for (site *s = net->sites, *next; s; s = next) {
+      next = s->next;
+      while (s->first && has_room(s)) {
+        job *j = s->first;
+        leave_line(j);
+        s->running++;
+        begin_curl(j);
+      }
+#ifndef __APPLE__
+      /* Those that find no room get a connection of their own, but don't wait for it. */
+      while (s->way == MANY && s->is_far && s->waiting > SHARERS * s->warming && s->conns + s->warming < SHARED_MAX) warm(net, s->first->key, s->first->url, s->first->proxy, s->first->flags);
+      for (; s->wants; s->wants--) warm(net, WARM_KEY, s->url, s->proxy, s->flags);
+#endif
+    }
+  }
+}
+
 /* Takes it off the list and frees it. */
 static void drop(job *j) {
   nt_net *net = j->net;
@@ -398,23 +605,29 @@ static void drop(job *j) {
 }
 
 void nt_done(job *j, uint64_t received) {
-  if (j->drain_until) {
+  if (j->drain_until || j->is_warmer) {
     drop(j);
     return;
   }
   event *e = nt_emit(j->net, j->key, NT_NET_FINISHED, (buffer){0});
   read_timing(j, e->e.timing);
-  e->e.timing[5] = j->http ? (double)(nt_now() - j->started) / 1e6 : phase(j->curl, CURLINFO_TOTAL_TIME_T);
+  e->e.timing[5] = j->http ? (double)(nt_now() - j->started) / 1e6 : phase(j->curl, CURLINFO_TOTAL_TIME_T) + (double)(j->launched - j->started) / 1e6;
   e->e.received = received;
   drop(j);
 }
 
 void nt_fail(job *j, const char *name, const char *detail) {
-  if (!j->drain_until) emit_failure(j->net, j->key, name, detail);
+  if (!j->drain_until && !j->is_warmer) emit_failure(j->net, j->key, name, detail);
   drop(j);
 }
 
 static void finish(job *j, CURLcode code) {
+  if (j->is_warmer) {
+    drop(j);
+    return;
+  }
+  /* The others don't wait for one another to find out the same. */
+  if (code != CURLE_OK && j->site && j->site->way == UNKNOWN) j->site->way = ANY;
   curl_off_t received = 0;
   curl.easy_getinfo(j->curl, CURLINFO_SIZE_DOWNLOAD_T, &received);
   if (code != CURLE_OK) {
@@ -562,6 +775,8 @@ static void open_crowd(nt_net *net, crowd *all) {
   curl.multi_setopt(all->multi, CURLMOPT_TIMERFUNCTION, on_timer);
   curl.multi_setopt(all->multi, CURLMOPT_TIMERDATA, all);
   if (all != net->crowds) return;
+  /* Otherwise curl closes connections as soon as there are more than four times the requests under way. */
+  curl.multi_setopt(all->multi, CURLMOPT_MAXCONNECTS, TOTAL_CONNECTIONS);
   curl.multi_setopt(all->multi, CURLMOPT_MAX_HOST_CONNECTIONS, HOST_CONNECTIONS);
   curl.multi_setopt(all->multi, CURLMOPT_MAX_TOTAL_CONNECTIONS, TOTAL_CONNECTIONS);
 }
@@ -594,6 +809,7 @@ static void begin_curl(job *j) {
     nt_fail(j, "net::ERR_FAILED", curl_missing);
     return;
   }
+  j->launched = nt_now();
   crowd *all = crowd_of(j);
   if (!all->multi) open_crowd(net, all);
   count_streams(net);
@@ -601,6 +817,18 @@ static void begin_curl(job *j) {
   int is_plain = !strncasecmp(j->url, "http:", 5) && !(j->proxy && *j->proxy) && !(j->flags & NT_NET_STREAM);
   j->list = is_plain ? nt_need(curl.slist_append(NULL, "Connection: keep-alive")) : NULL;
   j->list = header_list(j->list, &j->headers);
+#ifndef __APPLE__
+  if (j->site && !j->is_warmer) {
+    /* With a tab, which our curl knows, see native/deps/build.sh. What a page says itself counts more. */
+    int given = 0;
+    for (struct curl_slist *h = j->list; h && !given; h = h->next) given = nt_same_name(h->data, "Priority");
+    char rank[32];
+    uint32_t urgency = NT_NET_URGENCY(j->flags), grows = NT_NET_GROWS(j->flags);
+    if (urgency == 3) snprintf(rank, sizeof rank, "priority:\ti");
+    else snprintf(rank, sizeof rank, "priority:\tu=%u%s", urgency, grows ? ", i" : "");
+    if (!given && (urgency != 3 || grows)) j->list = nt_need(curl.slist_append(j->list, rank));
+  }
+#endif
   CURL *c = j->curl = nt_need(curl.easy_init());
   int ok = 1;
 #define SET(option, value) ok &= curl.easy_setopt(c, option, value) == CURLE_OK
@@ -623,11 +851,12 @@ static void begin_curl(job *j) {
     SET(CURLOPT_NOPROXY, "");
   } else if (is_loopback(j->url)) SET(CURLOPT_PROXY, "");
   SET(CURLOPT_SSLVERSION, (long)CURL_SSLVERSION_TLSv1_2);
-  SET(CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_2TLS);
+  /* Told of HTTP/2, curl looks for a server without TLS that has said whether it can, and so for none that it has yet to ask. */
+  SET(CURLOPT_HTTP_VERSION, !strncasecmp(j->url, "http:", 5) ? (long)CURL_HTTP_VERSION_1_1 : (long)CURL_HTTP_VERSION_2TLS);
   /* One HTTP/2 connection carries all requests to a server, so wait to see whether it does. The
    * connection of a stream never tells, so beside one a request would wait for good. Without TLS there
    * is no HTTP/2, and waiting would only put a slow answer in the way of all others. */
-  SET(CURLOPT_PIPEWAIT, net->streams || !strncasecmp(j->url, "http:", 5) ? 0L : 1L);
+  SET(CURLOPT_PIPEWAIT, net->streams || (j->site && j->site->way == ONE) ? 0L : 1L);
   SET(CURLOPT_SUPPRESS_CONNECT_HEADERS, *j->proxy ? 0L : 1L);
   SET(CURLOPT_CONNECTTIMEOUT, 60L);
   SET(CURLOPT_BUFFERSIZE, (long)SCRATCH);
@@ -661,9 +890,37 @@ static void begin_curl(job *j) {
     SET(CURLOPT_HTTPPROXYTUNNEL, 1L);
     SET(CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
   }
+  if (j->site) {
+    SET(CURLOPT_PREREQFUNCTION, on_connection);
+    SET(CURLOPT_PREREQDATA, j);
+  }
+  if (j->is_warmer) {
+    SET(CURLOPT_CONNECT_ONLY, 1L);
+    SET(CURLOPT_FRESH_CONNECT, 1L);
+  }
 #undef SET
   if (!ok || curl.multi_add_handle(all->multi, c) != CURLM_OK) finish(j, CURLE_FAILED_INIT);
 }
+
+#ifndef __APPLE__
+static void warm(nt_net *net, uint64_t key, const char *url, const char *proxy, uint32_t flags) {
+  job *j = nt_need(calloc(1, sizeof *j));
+  j->net = net;
+  j->key = key | WARM_KEY;
+  j->flags = flags & NT_NET_ANY_CERTIFICATE;
+  j->method = text((const uint8_t *)"GET", 3);
+  j->url = text((const uint8_t *)url, strlen(url));
+  j->proxy = text((const uint8_t *)proxy, strlen(proxy));
+  j->started = nt_now();
+  j->is_warmer = 1;
+  j->site = site_of(net, url, proxy, flags);
+  j->site->warming++;
+  j->next = net->running;
+  if (j->next) j->next->before = j;
+  net->running = j;
+  begin_curl(j);
+}
+#endif
 
 /* Lets the sockets of answers wait that came faster than they are read. */
 static void slow_down(nt_net *net) {
@@ -699,7 +956,11 @@ static void settle_crowd(crowd *all) {
 
 /* Does what curl and the streams can do without waiting for a socket. */
 static void settle(nt_net *net) {
-  settle_crowd(&net->crowds[0]);
+  do {
+    launch(net);
+    settle_crowd(&net->crowds[0]);
+  } while (net->can_launch);
+  uncork(net);
   settle_crowd(&net->crowds[1]);
   if (net->streams)
     for (job *j = net->running, *next; j; j = next) {
@@ -852,6 +1113,10 @@ void nt_net_close(nt_net *net) {
     event_free(net->first);
     net->first = next;
   }
+  for (site *s; (s = net->sites);) {
+    net->sites = s->next;
+    site_free(s);
+  }
   event_free(lent);
   lent = NULL;
   pthread_cond_destroy(&net->end);
@@ -919,10 +1184,50 @@ void nt_net_start(nt_net *net, uint64_t key, const uint8_t *method, size_t metho
     if (j->next) j->next->before = j;
     net->running = j;
     if (nt_http_takes(j)) net->has_room = 1;
-    else begin_curl(j);
-    settle(net);
+    else if (flags & NT_NET_STREAM) begin_curl(j);
+    else {
+      j->site = site_of(net, j->url, j->proxy, flags);
+      stand_in_line(j);
+    }
+    net->has_new = 1;
   }
   pthread_mutex_unlock(&net->lock);
+}
+
+static void send_new(nt_net *net) {
+  if (!net->has_new) return;
+  net->has_new = 0;
+  settle(net);
+}
+
+void nt_net_flush(nt_net *net) {
+  pthread_mutex_lock(&net->lock);
+  send_new(net);
+  pthread_mutex_unlock(&net->lock);
+}
+
+void nt_net_warm(nt_net *net, uint64_t key, const uint8_t *url, size_t url_len, const uint8_t *proxy, size_t proxy_len, uint32_t flags) {
+#ifdef __APPLE__
+  /* The system's curl can't. */
+  (void)net, (void)key, (void)url, (void)url_len, (void)proxy, (void)proxy_len, (void)flags;
+#else
+  if (!net->set || memchr(url, 0, url_len) || (proxy_len && memchr(proxy, 0, proxy_len))) return;
+  char *to = text(url, url_len), *by = text(proxy, proxy_len);
+  int is_plain = !strncasecmp(to, "http:", 5);
+  /* On this machine it takes no time, and a proxy needs no tunnel for http. */
+  if (is_plain ? !*by && !is_loopback(to) : !strncasecmp(to, "https:", 6)) {
+    pthread_mutex_lock(&net->lock);
+    if (!net->started) start_thread(net);
+    site *s = site_of(net, to, by, flags);
+    if (!s->running && !s->warming && !s->conns && !s->first) {
+      warm(net, key, to, by, flags);
+      net->has_new = 1;
+    }
+    pthread_mutex_unlock(&net->lock);
+  }
+  free(to);
+  free(by);
+#endif
 }
 
 void nt_net_send(nt_net *net, uint64_t key, const uint8_t *bytes, size_t len) {
@@ -1023,6 +1328,7 @@ int32_t nt_net_take(nt_net *net, uint32_t client, uint64_t wait_ns, nt_net_event
   lent = NULL;
   pthread_mutex_lock(&net->lock);
   net->visits++;
+  send_new(net);
   event **at = first_for(net, client);
   if (!at && net->started) {
     look(net);

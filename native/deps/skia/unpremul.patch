@@ -1,0 +1,88 @@
+Colors that alpha multiplies are divided again with a table, which the pipeline itself fills, so the colors stay
+Chromium's. Reading a canvas and writing a PNG spent up to half of their time on this. On ARM Skia has code for it.
+
+--- a/src/core/SkConvertPixels.cpp
++++ b/src/core/SkConvertPixels.cpp
+@@ -26,9 +26,11 @@
+ #include "src/core/SkRectMemcpy.h"
+ #include "src/core/SkSwizzlePriv.h"
+ 
++#include <algorithm>
+ #include <cstdint>
+ #include <cstring>
+ #include <initializer_list>
++#include <memory>
+ 
+ static bool rect_memcpy(const SkImageInfo& dstInfo,       void* dstPixels, size_t dstRB,
+                         const SkImageInfo& srcInfo, const void* srcPixels, size_t srcRB,
+@@ -49,6 +51,48 @@
+     return true;
+ }
+ 
++#if !defined(SK_ARM_HAS_NEON)
++static void convert_with_pipeline(const SkImageInfo&, void*, int, const SkImageInfo&, const void*, int,
++                                  const SkColorSpaceXformSteps&, const SkColorMatrix*, const SkColorMatrix*);
++
++// What the pipeline makes of each color for each alpha, in rows of one alpha.
++static const uint8_t* unpremul_table() {
++    static const uint8_t* table = [] {
++        auto* t = new uint8_t[256 * 256];
++        std::unique_ptr<uint32_t[]> px(new uint32_t[256 * 256]);
++        for (uint32_t i = 0; i < 256 * 256; i++) px[i] = (i >> 8) << 24 | (i & 255);
++        const SkImageInfo from = SkImageInfo::Make(256, 256, kRGBA_8888_SkColorType, kPremul_SkAlphaType),
++                          to = from.makeAlphaType(kUnpremul_SkAlphaType);
++        convert_with_pipeline(to, px.get(), 256, from, px.get(), 256,
++                              SkColorSpaceXformSteps{nullptr, kPremul_SkAlphaType, nullptr, kUnpremul_SkAlphaType},
++                              nullptr, nullptr);
++        for (uint32_t i = 0; i < 256 * 256; i++) t[i] = uint8_t(px[i]);
++        return t;
++    }();
++    return table;
++}
++
++// Dividing by alpha changes neither solid pixels nor clear ones, and most are one or the other.
++static void unpremul_row(uint32_t* dst, const uint32_t* src, int count) {
++    const uint8_t* table = unpremul_table();
++    for (int i = 0; i < count;) {
++        const int start = i, end = std::min(i + 16, count);
++        uint32_t odd = 0;
++        for (; i < end; i++) odd |= uint32_t(src[i] != 0) & uint32_t(src[i] < 0xff000000u);
++        if (!odd) {
++            memmove(dst + start, src + start, size_t(end - start) * 4);
++            continue;
++        }
++        for (i = start; i < end; i++) {
++            const uint32_t c = src[i];
++            const uint8_t* of = table + (c >> 24) * 256;
++            dst[i] = uint32_t(of[c & 255]) | uint32_t(of[c >> 8 & 255]) << 8 |
++                     uint32_t(of[c >> 16 & 255]) << 16 | (c & 0xff000000u);
++        }
++    }
++}
++#endif
++
+ static bool swizzle_or_premul(const SkImageInfo& dstInfo,       void* dstPixels, size_t dstRB,
+                               const SkImageInfo& srcInfo, const void* srcPixels, size_t srcRB,
+                               const SkColorSpaceXformSteps& steps) {
+@@ -60,7 +104,7 @@
+         steps.fFlags.linearize         ||
+         steps.fFlags.gamut_transform   ||
+ #if !defined(SK_ARM_HAS_NEON)
+-        steps.fFlags.unpremul          ||
++        (steps.fFlags.unpremul && dstInfo.colorType() != srcInfo.colorType()) ||
+ #endif
+         steps.fFlags.encode) {
+         return false;
+@@ -74,8 +118,12 @@
+         fn = swapRB ? SkOpts::RGBA_to_bgrA
+                     : SkOpts::RGBA_to_rgbA;
+     } else if (steps.fFlags.unpremul) {
++#if defined(SK_ARM_HAS_NEON)
+         fn = swapRB ? SkOpts::rgbA_to_BGRA
+                     : SkOpts::rgbA_to_RGBA;
++#else
++        fn = unpremul_row;
++#endif
+     } else {
+         // If we're not swizzling, we ought to have used rect_memcpy().
+         SkASSERT(swapRB);
