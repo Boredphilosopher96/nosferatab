@@ -67,6 +67,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif path == "/slow":
             time.sleep(1)
             self.answer(b"slow")
+        elif path == "/slower":
+            time.sleep(2)
+            self.answer(b"slower")
         elif path in ("/trailers", "/headers"):
             self.close_connection = True
             self.wfile.write(b"HTTP/1.1 200 OK\r\n" + (b"Transfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n" if path == "/trailers" else b""))

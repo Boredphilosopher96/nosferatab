@@ -22,8 +22,60 @@ pub struct Reach {
     pub bits: u8
     /// Where the keys of the subjects below start in [[Features.below]], or 0 when they aren't known.
     pub below: u32
+    /// Which `:has()` a change of the name can matter to.
+    pub cause: Cause = ANY_CAUSE
 }
 pub const NO_REACH: Reach = Reach { bits: 0, below: 0 }
+
+/// What changed, for the `:has()` around it. An [[Anchor]] has the same bits for what it looks for, and without a common one
+/// it answers as before. RuleInvalidationData in Blink has a list of names for this.
+@derive(Copy, Eq)
+pub struct Cause {
+    /// By a hash of the class, id, attribute or state.
+    pub names: u64
+    /// Of elements that came or went, by [[Features.sought]].
+    pub kinds: u64
+}
+pub const ANY_CAUSE: Cause = Cause { names: std.u64.MAX, kinds: std.u64.MAX }
+
+@overflow(wrap) priv fn cause_bit(kind: nt.css.KeyKind, name: u32) -> u64 { 1u64 << (nt.css.key_hash(nt.css.Key { kind, name: nt.base.Atom { raw: name } }) >> 20 & 63).to_u64() }
+/// No key has the kind `Universal`.
+priv fn state_bit(p: nt.css.Pseudo) -> u64 { 1u64 << (Hash.hash(p) >> 32 & 63) }
+priv fn for_name(r: Reach, kind: nt.css.KeyKind, name: nt.base.Atom) -> Reach { Reach { cause: Cause { names: cause_bit(kind, name.raw), kinds: 0 }, ..r } }
+priv fn for_state(r: Reach, p: nt.css.Pseudo) -> Reach { Reach { cause: Cause { names: state_bit(p), kinds: 0 }, ..r } }
+
+/// The keys of the subjects inside `:has()`. Each has a bit, all from the 63rd on share one, and
+/// the highest is for what looks for any element.
+priv struct Sought { ids: Vec<u8>, classes: Vec<u8>, attrs: Vec<u8>, tags: Vec<u8>, count: u8, all_tags: u64, all_attrs: u64 }
+priv fn Sought.new() -> Sought { Sought { ids: [], classes: [], attrs: [], tags: [], count: 0, all_tags: 0, all_attrs: 0 } }
+
+priv fn bit_at(v: Vec<u8>, name: nt.base.Atom) -> u64 {
+    let i = name.raw.to_u64()
+    if i < v.len() && v[i] != 0 { 1u64 << (v[i] - 1).to_u64() } else { 0 }
+}
+
+/// The bit for a key, or all of them when any element may match.
+priv fn Sought.add(mut s: Sought, k: nt.css.Key) -> u64 {
+    if !(k.kind is .Id | .Class | .Attr | .Tag) { return std.u64.MAX }
+    let next = std.num.min(s.count + 1, 63u8)
+    let bit = match k.kind {
+        .Id => file_bit(mut s.ids, k.name, next)
+        .Class => file_bit(mut s.classes, k.name, next)
+        .Attr => file_bit(mut s.attrs, k.name, next)
+        _ => file_bit(mut s.tags, k.name, next)
+    }
+    if bit == 1u64 << (next - 1).to_u64() { s.count = next }
+    if k.kind == .Tag { s.all_tags |= bit }
+    if k.kind == .Attr { s.all_attrs |= bit }
+    bit
+}
+
+priv fn file_bit(mut v: Vec<u8>, name: nt.base.Atom, next: u8) -> u64 {
+    while v.len() <= name.raw.to_u64() { v.push(0) }
+    let i = name.raw.to_u64()
+    if v[i] == 0 { v[i] = next }
+    1u64 << (v[i] - 1).to_u64()
+}
 
 /// One key of a subject, in a list that `next` links and 0 ends.
 @derive(Copy)
@@ -44,6 +96,8 @@ priv struct PseudoReach { pseudo: nt.css.Pseudo, reach: Reach }
 pub struct Anchor {
     pub reach: Reach
     pub ahead: Ahead
+    /// What it looks for.
+    pub cause: Cause
 }
 
 /// Which later siblings an element with `:has()` looks at.
@@ -191,6 +245,7 @@ pub struct Features {
     pub looks_around: bool
     pub anchors: Vec<Anchor>
     priv anchors_by: Named
+    priv sought: Sought
     /// What some anchor does.
     pub looks_ahead: Ahead
 }
@@ -199,7 +254,7 @@ pub fn Features.new() -> Features {
     Features {
         classes: Reaches { bits: [], below: [] }, ids: Reaches { bits: [], below: [] }, attrs: Reaches { bits: [], below: [] }
         below: [Below { key: nt.css.Key { kind: .Universal, name: nt.base.Atom.none() }, next: 0 }], pseudos: [], anchors: [], looks_ahead: .Nobody
-        spots: [], looks_around: false, spots_by: Named.new(), spots_in: Named.new(), anchors_by: Named.new()
+        spots: [], looks_around: false, spots_by: Named.new(), spots_in: Named.new(), anchors_by: Named.new(), sought: Sought.new()
     }
 }
 
@@ -218,9 +273,31 @@ pub fn Features.anchors_of(f: Features, doc: nt.dom.Doc, n: nt.base.NodeId, mut 
     if i < v.len() { v[i] } else { 0 }
 }
 
-pub fn Features.of_class(f: Features, name: nt.base.Atom) -> Reach { f.classes.of(name) }
-pub fn Features.of_id(f: Features, name: nt.base.Atom) -> Reach { f.ids.of(name) }
-pub fn Features.of_attr(f: Features, name: nt.base.Atom) -> Reach { f.attrs.of(name) }
+pub fn Features.of_class(f: Features, name: nt.base.Atom) -> Reach { for_name(f.classes.of(name), .Class, name) }
+pub fn Features.of_id(f: Features, name: nt.base.Atom) -> Reach { for_name(f.ids.of(name), .Id, name) }
+pub fn Features.of_attr(f: Features, name: nt.base.Atom) -> Reach { for_name(f.attrs.of(name), .Attr, name) }
+
+/// What came or went with `n`, for the elements with `:has()` around its place. `left` is how many elements it may look at.
+pub fn Features.cause_of(f: Features, doc: nt.dom.Doc, n: nt.base.NodeId, mut left: u64) -> Cause {
+    // Names may differ in case in quirks mode, and a host has another tree in it.
+    if doc.mode() == .Quirks || doc.has_shadows() { return ANY_CAUSE }
+    let k = 1u64 << 63
+    let at = n
+    while !at.is_none() {
+        if left == 0 { return ANY_CAUSE }
+        left -= 1
+        if doc.kind(at) == .Element {
+            k |= bit_at(f.sought.ids, doc.id_name(at))
+            for c in doc.classes(at) { k |= bit_at(f.sought.classes, c) }
+            if doc.node(at).ns == .Html {
+                k |= bit_at(f.sought.tags, doc.node(at).name)
+                if f.sought.all_attrs != 0 { for a in doc.attrs(at) { k |= bit_at(f.sought.attrs, a.name) } }
+            } else { k |= f.sought.all_tags | f.sought.all_attrs }
+        }
+        at = doc.next_in(at, n)
+    }
+    Cause { names: 0, kinds: k }
+}
 
 /// Adds the keys of the list that starts at `at`.
 pub fn Features.keys_below(f: Features, at: u32, mut out: Vec<nt.css.Key>) {
@@ -253,13 +330,13 @@ priv fn note_name(mut below: Vec<Below>, mut all: Reaches, name: nt.base.Atom, b
 }
 
 pub fn Features.of_pseudo(f: Features, p: nt.css.Pseudo) -> Reach {
-    for x in f.pseudos { if x.pseudo == p { return x.reach } }
+    for x in f.pseudos { if x.pseudo == p { return for_state(x.reach, p) } }
     NO_REACH
 }
 
 /// How far the states reach that can follow from an attribute or from a form control's own state,
 /// such as `:disabled`, `:checked` and `:link`.
-pub fn Features.of_states(f: Features) -> Vec<Reach> { [x.reach for x in f.pseudos if nt.css.is_state(x.pseudo)] }
+pub fn Features.of_states(f: Features) -> Vec<Reach> { [for_state(x.reach, x.pseudo) for x in f.pseudos if nt.css.is_state(x.pseudo)] }
 
 /// Adds every selector of a sheet that styles something.
 pub fn Features.add(mut f: Features, sheet: nt.css.Sheet, key: std.crypto.SipKey) { f.add_rules(sheet, 0, sheet.rules.len(), key) }
@@ -431,6 +508,37 @@ priv fn Features.add_spot(mut f: Features, side: Side, of: Name, reach: u8, subj
     }
 }
 
+/// Bits for all names and states in the list, and whether it asks for places among siblings too, or for what these bits don't
+/// tell. An element that comes or goes can then matter without being what is looked for.
+priv fn looks_for(set: nt.css.SelectorSet, list: nt.css.List, depth: u32) -> (u64, bool) {
+    let (names, is_wide) = (0u64, false)
+    if depth > MAX_LOOKED_IN { return (std.u64.MAX, true) }
+    for c in list.from..list.to {
+        let x = set.complexes[c.to_u64()]
+        for i in x.from..x.to {
+            let s = set.simples[i.to_u64()]
+            if s.comb is .NextSibling | .LaterSibling { is_wide = true }
+            match s.kind {
+                .Class | .Id | .Attr => { names |= cause_bit(if s.kind == .Class { .Class } else if s.kind == .Id { .Id } else { .Attr }, s.name.raw) }
+                .Tag | .Universal | .Anchor => { }
+                .Parent | .PseudoElement => { return (std.u64.MAX, true) }
+                .PseudoClass => {
+                    let p = s.pseudo
+                    names |= state_bit(p)
+                    if p is .Host | .HostContext { return (std.u64.MAX, true) }
+                    let is_nth = p is .NthChild | .NthLastChild | .NthOfType | .NthLastOfType
+                    if is_nth || p is .Has | .Empty | .FirstChild | .LastChild | .OnlyChild | .FirstOfType | .LastOfType | .OnlyOfType { is_wide = true }
+                    let (more, is_wider) = looks_for(set, if is_nth { set.nths[s.a.to_u64()].of } else { nt.css.List { from: s.a, to: s.b } }, depth + 1)
+                    names |= more
+                    is_wide = is_wide || is_wider
+                }
+            }
+        }
+    }
+    (names, is_wide)
+}
+priv const MAX_LOOKED_IN: u32 = 8
+
 priv fn Features.add_anchor(mut f: Features, set: nt.css.SelectorSet, list: nt.css.List, reach: u8, of: Name, subject: nt.css.Key) {
     let ahead = Ahead.Nobody
     for c in list.from..list.to {
@@ -448,6 +556,9 @@ priv fn Features.add_anchor(mut f: Features, set: nt.css.SelectorSet, list: nt.c
         }
     }
     if f.looks_ahead != .Any && ahead != .Nobody { f.looks_ahead = ahead }
+    let (names, is_wide) = looks_for(set, list, 0)
+    let cause = Cause { names, kinds: if is_wide { std.u64.MAX } else { 0 } }
+    if !is_wide { for c in list.from..list.to { cause.kinds |= f.sought.add(set.complexes[c.to_u64()].key) } }
     // Inside another `:has()`, which selectors can't say directly.
     let far = if reach == REACH_HAS { REACH_ALL } else { reach }
     let row = f.anchors_by.first(of)
@@ -455,13 +566,14 @@ priv fn Features.add_anchor(mut f: Features, set: nt.css.SelectorSet, list: nt.c
         let a = f.anchors[(row - 1).to_u64()]
         if a.ahead == ahead {
             a.reach = note(mut f.below, a.reach, far, subject)
+            a.cause = Cause { names: a.cause.names | cause.names, kinds: a.cause.kinds | cause.kinds }
             f.anchors[(row - 1).to_u64()] = a
             return
         }
         row = f.anchors_by.older[(row - 1).to_u64()]
     }
     let first = note(mut f.below, NO_REACH, far, subject)
-    f.anchors.push(Anchor { reach: first, ahead })
+    f.anchors.push(Anchor { reach: first, ahead, cause })
     f.anchors_by.add(of)
 }
 
