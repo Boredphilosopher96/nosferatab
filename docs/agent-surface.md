@@ -287,8 +287,8 @@ An unsupported CDP command fails naming itself, never with an empty success.
   Chromium, and says for each which is at fault. Exit 0 when all pass here now, else 1.
 - **Short runs, such as one test after an edit:** `nosferatab quick -- npx playwright test -g "sorts"` starts Playwright's workers
   while it reads your configuration and while a set-up project runs ([why](performance.md#playwrights-own-start)).
-- **Suites that start many browsers:** `NODE_COMPILE_CACHE=FOLDER` and `nosferatab compile` keep compiled scripts
-  ([Compiled scripts](compiled-scripts.md)).
+- **Suites that start many browsers:** `NODE_COMPILE_CACHE=FOLDER` keeps Playwright's compiled scripts. Those of the app
+  are [kept by themselves](compiled-scripts.md).
 
 ## Puppeteer, Lighthouse and Chrome DevTools MCP
 

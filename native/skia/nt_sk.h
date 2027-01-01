@@ -153,6 +153,9 @@ NT_API int32_t nt_sk_canvas_read_to(uint32_t canvas, int32_t x, int32_t y, uint3
 NT_API uint32_t nt_sk_canvas_write(uint32_t canvas, uint64_t at, size_t len, uint32_t width, const int32_t *part, size_t numbers, uint32_t format);
 /* `kind` 0 PNG, 1 JPEG, 2 WebP. A quality outside of 0..1 asks for the default. Returns the size, and
  * writes what fits. When that isn't all, the same call again with more room gets the file at once. */
+/* Has another thread make that file, as the canvas is now. The answer stands for it: nt_sk_canvas_encode waits for the file
+ * and gives it, nt_sk_canvas_close frees it. 0 when that wouldn't pay: a small canvas, one processor. */
+NT_API uint32_t nt_sk_canvas_encode_ahead(uint32_t canvas, uint32_t kind, float quality);
 NT_API size_t nt_sk_canvas_encode(uint32_t canvas, uint32_t kind, float quality, uint8_t *out, size_t cap);
 /* A WebP file of `w` by `h` pixels without gaps between rows. `quality` is from 0 to 100, which keeps every pixel. Returns the
  * size, and writes what fits. 0 when it fails, as with more than 16383 pixels on a side. */

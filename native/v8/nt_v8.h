@@ -361,14 +361,22 @@ NT_API void nt_v8_snapshot(nt_v8_rt *, uint32_t world, nt_v8_text *out);
 /* Before the first runtime starts. `data` stays where it is, at a multiple of 8. A runtime with another table of interfaces
  * than the one it was made with does without. */
 NT_API void nt_v8_use_snapshot(const uint8_t *data, size_t len);
+/* The engine's own scripts, those of nt_v8_run without an address, as bytecode with the functions that ran, and that again for
+ * a later program of the same build. 500 kB of them compile when the first page uses fetch, IndexedDB, animations and so on. */
+NT_API void nt_v8_own_code(nt_v8_rt *, nt_v8_text *out);
+NT_API void nt_v8_use_own_code(const uint8_t *data, size_t len);
 
-NT_API nt_v8_val nt_v8_run(nt_v8_rt *, uint32_t world, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len, uint32_t line, const uint8_t *code, size_t code_len); /* (js) */
+NT_API nt_v8_val nt_v8_run(nt_v8_rt *, uint32_t world, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len, uint32_t line); /* (js) */
 /* Compiles a long script on another thread, for nt_v8_run or nt_v8_module with the same text later. `id` is
  * for nt_v8_is_ahead: 1 while it waits for a thread, 2 while one is at it, 3 when it is done, 0 otherwise.
  * Whoever runs the script before it is done compiles it here. While it is 2 that would be done twice, so do
  * something else, or wait here for a moment. */
 NT_API void nt_v8_ahead(nt_v8_rt *, uint64_t id, const uint8_t *text, size_t len, const uint8_t *url, size_t url_len, int32_t module);
 NT_API int32_t nt_v8_is_ahead(nt_v8_rt *, uint64_t id, uint32_t wait_us);
+/* The same question from a page that needs the script next: whether to wait for it. If no thread has begun, none will, unless
+ * the script is a bundle that starts its modules. */
+NT_API int32_t nt_v8_waits_for_ahead(nt_v8_rt *, uint64_t id, uint32_t wait_us);
+NT_API int32_t nt_v8_starts_modules(const uint8_t *text, size_t len); /* for tests */
 /* For tests: whether a function with its parameters at `at`, in UTF-16 units, is taken for a module of a bundle. */
 NT_API int32_t nt_v8_is_bundled(const uint8_t *text, size_t len, int32_t at);
 /* The text of an `on...` attribute as a function. The last scope is the innermost. */
@@ -398,24 +406,31 @@ NT_API void nt_v8_code_build(nt_v8_text *out);
  * and an empty one ends this. */
 NT_API void nt_v8_code_record(const uint8_t *folder, size_t len);
 NT_API void nt_v8_code_recording(nt_v8_text *out);
+/* From now on V8 notes the same of scripts that are files and come without bytecode, as far as it costs pages nothing.
+ * `fd` is where the caller wants them, and -1 before. */
+NT_API void nt_v8_code_note(int32_t fd);
+NT_API int32_t nt_v8_code_notes(void);
+// From now on this process neither notes scripts nor takes kept code, until nt_v8_code_open hands it
+// some, which a browser does only as it starts.
+NT_API void nt_v8_code_shut(void);
 /* Takes over `fd`. Each entry has 80 bytes: the key of its source, SHA-256 of the code, and where in the
  * file it is, as an offset and a size of 8 bytes each. */
 NT_API void nt_v8_code_open(int32_t fd, uint32_t tag, const uint8_t *entries, size_t len);
-/* Whether to look for the code of a script before it runs: not while the runtime still has it. */
-NT_API int32_t nt_v8_code_wanted(nt_v8_rt *, size_t len, const uint8_t *url, size_t url_len, uint32_t line, int32_t module);
-/* The size of the code for a key, or 0. */
-NT_API uint64_t nt_v8_code_find(const uint8_t *key, size_t key_len, uint8_t *sum, size_t sum_len, uint64_t *at);
-NT_API int32_t nt_v8_code_read(uint64_t at, uint8_t *out, size_t len);
+/* SHA-256, with the instructions of the processor if `quick`, and without them to check these. */
+NT_API void nt_v8_sha256(const uint8_t *text, size_t len, int32_t quick, uint8_t *out, size_t out_len);
 /* How often V8 took code in this process, and how often it didn't fit. */
+// How many scripts and modules a runtime keeps compiled for its next pages.
+NT_API uint32_t nt_v8_known(nt_v8_rt *);
 NT_API void nt_v8_code_counts(uint32_t *used, uint32_t *refused);
 /* The i-th long script that a recording runtime has: its source, where the functions begin that ran after
- * the script itself, as numbers with spaces, and whether it is a module. 0 after the last one. */
+ * the script itself, as numbers with spaces, and whether it is a module. 0 after the last one,
+ * 2 for one to leave out. */
 NT_API int32_t nt_v8_code_recorded(nt_v8_rt *, size_t i, nt_v8_text *source, nt_v8_text *functions, int32_t *module);
 /* Compiles a source with these functions and runs nothing. 0 when it has a syntax error. */
 NT_API int32_t nt_v8_code_make(nt_v8_rt *, const uint8_t *source, size_t len, const uint8_t *functions, size_t functions_len, int32_t module, nt_v8_text *out);
 
 /* Modules. Link every module of a graph before evaluating its root. */
-NT_API nt_v8_val nt_v8_module(nt_v8_rt *, uint32_t world, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len, const uint8_t *code, size_t code_len);
+NT_API nt_v8_val nt_v8_module(nt_v8_rt *, uint32_t world, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len);
 /* A module without imports, whose default export is the value of a JSON text. */
 NT_API nt_v8_val nt_v8_json_module(nt_v8_rt *, uint32_t world, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len);
 NT_API uint32_t nt_v8_module_requests(nt_v8_rt *, nt_v8_val module);

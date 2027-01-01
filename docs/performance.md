@@ -129,6 +129,9 @@ not apply:
 
 - **Thorough collection waits for 30 s of silence**, not 2 s, since it forgets what V8 learned about the code. Costs memory
   during short pauses (1,300 MB at most against 300; Chromium 1,650).
+- **A page waits for the thread that compiles its next script only if that has begun**, or if the script is a bundle that
+  starts its own modules (`starts_modules`). Threads compile a bundle's modules with it. For 4 MB whose modules all run that
+  saves 55 ms, and where none run it costs 18.
 - **An early collection** (`kPile` in `native/v8/nt_v8.cc`): V8 alone lets the heap grow to four times what was alive. 0.25 s
   after as much garbage as live data has piled up, a full one begins beside the page, once for each load and every 5 s at
   most. An agent's session with 100,000 rows peaks at 750 MB, not 1,090. Without the wait React still held the old rows in
@@ -227,7 +230,7 @@ column: largest figure for ordinary pages, then for the page made for it.
 | Parsed selectors of `querySelector`, `matches` and `closest` (`css/finder.blood`) | 64 | Never: the key is the text | 83% more for 45,000 calls with three selectors |
 | Names that scripts looked up (`dom/index.blood`) | 128 | Each change of the document updates it | 12% more for a page full of queries |
 | Live lists such as `children` (`script/lists.blood`) | One list for each collection | The document's version changes | 9% more for the same page |
-| Rules of the element that `getComputedStyle` read last (`style/explain.blood`) | 1 | Any update of styles | 70% more for 10 values of each of 300 hidden elements |
+| Styles of elements that are not displayed, for `getComputedStyle` (`style/explain.blood`) | 1,024 | Any update of styles | With only the last one kept, a read in a hidden tree takes 2.7 us instead of 0.84 |
 | Values of computed styles by style and property (`StyleWords` in `native/v8`) | 512 for each page, of up to 64 characters | Styles are computed | Playwright's outline: 10% more time for a document of 400 sections, 20% for a table of 200 rows |
 | Elements without `::before` and `::after` (`Styles.bare`) | One bit for each node, made after 32 questions | Styles are computed | 5% more time for the outline of the same document |
 | The text of the node read last (`Loan::said` in `native/v8`) | 1, of up to 4,096 characters, only while scripts read texts twice | Any call that can change something | Twice as long for three reads of `nodeValue` in a row |

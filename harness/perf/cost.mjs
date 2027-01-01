@@ -13,6 +13,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Page, Server } from './browsers.mjs';
 import '../runner/lib/paths.mjs';
 
+// Scripts kept from an earlier run would make the counts differ.
+process.env.NOSFERATAB_COMPILED = '0';
+
 const usage = (why) => { console.error(`${why}\nusage: cost.mjs --browser PROGRAM [--update] | --base OLD --head NEW [--max-growth PERCENT]\n       [--only capture,page,react] [--runs N] [--raw]`); process.exit(2); };
 let o;
 try {

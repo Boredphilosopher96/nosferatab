@@ -8,6 +8,18 @@
   take about half the time.
 - **Animations while a test waits for its own script** (`page.evaluate`) go as fast as the page draws them. Panning a graph in
   Cytoscape and a map in OpenLayers was slower than in Chromium.
+## 1.0.0
+
+Compared with 0.1.9:
+
+- **Apps load sooner from the second browser on:** tldraw in 183 ms instead of 392, Excalidraw in 146 instead of 281 (4 cores).
+  Their long script files are kept in compiled form.
+- **So a run now leaves files behind.** Without a profile it used to leave nothing in your home folder. Now `compiled/` in the
+  data folder (`~/.local/share/nosferatab`, on macOS `~/Library/Application Support/nosferatab`) holds the text of noted script
+  files until a later browser has them compiled, and at most 64 MB of bytecode for 512 scripts. Only you can read it. Scripts
+  inside pages are left out, and browsers with a profile, vault secrets or a copied login neither keep nor use any.
+  `NOSFERATAB_COMPILED=0` turns it off, and `nosferatab compile --clear` removes what is there.
+- **Drawing apps:** dragging 200 shapes in tldraw takes 398 ms instead of 463, creating them 65 instead of 84.
 
 ## 0.1.9
 

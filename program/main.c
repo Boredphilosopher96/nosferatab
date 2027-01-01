@@ -26,22 +26,28 @@ void nt_v8_text_read(uint64_t, uint8_t *, size_t);
 void nt_v8_text_drop(uint64_t);
 void nt_net_use_texts(uint64_t (*)(const uint8_t *, size_t), void (*)(uint64_t, uint8_t *, size_t), void (*)(uint64_t));
 void nt_v8_use_snapshot(const uint8_t *data, size_t len);
+void nt_v8_use_own_code(const uint8_t *data, size_t len);
 #ifdef __linux__
 void nt_guard_use_early(void (*)(void), void (*)(void));
 void nt_sk_font_list(void);
 void nt_sk_font_list_wait(void);
 #endif
 /* From tools/build.sh. The first of its two builds has none. */
-#ifdef NOSFERATAB_SNAPSHOT
-__asm__(
 #ifdef __APPLE__
-    ".const_data\n"
+#define NT_CONSTANT ".const_data\n"
 #else
-    ".section .rodata\n"
+#define NT_CONSTANT ".section .rodata\n"
 #endif
-    ".balign 16\n.globl _nt_snapshot\n.globl _nt_snapshot_end\n"
-    "_nt_snapshot: .incbin \"" NOSFERATAB_SNAPSHOT "\"\n_nt_snapshot_end:\n.text\n");
-extern const uint8_t snapshot[] __asm__("_nt_snapshot"), snapshot_end[] __asm__("_nt_snapshot_end");
+/* The bytes of a file as `name` to `name`_end. */
+#define NT_EMBED(name, file)                                                                           \
+  __asm__(NT_CONSTANT ".balign 16\n.globl _nt_" #name "\n.globl _nt_" #name "_end\n"                  \
+          "_nt_" #name ": .incbin \"" file "\"\n_nt_" #name "_end:\n.text\n");                        \
+  extern const uint8_t name[] __asm__("_nt_" #name), name##_end[] __asm__("_nt_" #name "_end")
+#ifdef NOSFERATAB_SNAPSHOT
+NT_EMBED(snapshot, NOSFERATAB_SNAPSHOT);
+#endif
+#ifdef NOSFERATAB_OWN_CODE
+NT_EMBED(own_code, NOSFERATAB_OWN_CODE);
 #endif
 
 void nosferatab_trap_source(const char *(*f)(void));
@@ -187,6 +193,9 @@ int main(int argc, char **argv) {
   nt_net_use_texts(nt_v8_text_keep, nt_v8_text_read, nt_v8_text_drop);
 #ifdef NOSFERATAB_SNAPSHOT
   nt_v8_use_snapshot(snapshot, (size_t)(snapshot_end - snapshot));
+#endif
+#ifdef NOSFERATAB_OWN_CODE
+  nt_v8_use_own_code(own_code, (size_t)(own_code_end - own_code));
 #endif
 #ifdef NT_QUICK_ENTRY
   nosferatab_enter_by(nosferatab_quick_host_call);

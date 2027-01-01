@@ -91,5 +91,8 @@ program() { # out, flags of the compiler
 # its pages start from a copy instead (native/v8/nt_v8.h has the details).
 program "$work/first"
 "$work/first" --write-snapshot "$work/snapshot.bin"
-program "$out" "-DNOSFERATAB_SNAPSHOT=\"$work/snapshot.bin\""
+program "$work/second" "-DNOSFERATAB_SNAPSHOT=\"$work/snapshot.bin\""
+# The third also has the bytecode of its own scripts, which V8 only takes with the same snapshot.
+"$work/second" --write-code "$work/own-code.bin" "$PWD/tools/own-code.html"
+program "$out" "-DNOSFERATAB_SNAPSHOT=\"$work/snapshot.bin\"" "-DNOSFERATAB_OWN_CODE=\"$work/own-code.bin\""
 echo "built $out" >&2

@@ -12,6 +12,9 @@ import { spawn, spawnSync } from 'node:child_process';
 import { parseArgs } from 'node:util';
 import { Page } from './browsers.mjs';
 
+// Scripts kept from an earlier run would make the counts differ.
+process.env.NOSFERATAB_COMPILED = '0';
+
 const { values: o, positionals: [bin] } = parseArgs({ allowPositionals: true, options: { limit: { type: 'string' } } });
 if (!bin) { console.error('usage: load-cost.mjs BIN [--limit MILLIONS]'); process.exit(2); }
 
