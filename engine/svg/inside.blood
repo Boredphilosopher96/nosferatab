@@ -24,10 +24,38 @@ priv struct Contour { points: Vec<(f64, f64)>, closed: bool }
 /// Its edge is moved out by `grow`, or in below zero.
 priv struct Piece { even_odd: bool, minus: bool, contours: Vec<Contour>, grow: f64, join: u32, straight: bool }
 
-/// The contours of each shape of a union. `scale` says how many px a unit makes.
-priv fn straightened(p: Path, scale: f64) -> Vec<Piece> {
-    let plain = Path.new()
-    plain.add(p, IDENTITY)
+/// The point that is asked about, and how near something has to come to count.
+@derive(Copy)
+priv struct Near { x: f64, y: f64, far: f64 }
+
+/// The contours of each shape of a union. `scale` says how many px a unit makes. A curve that keeps away from `near` is
+/// one straight line: seen from there it turns the same way, and it is too far off for a line along it.
+priv fn straightened(p: Path, scale: f64, near: Option<Near>) -> Vec<Piece> {
+    for verb in p.verbs {
+        if !(verb is RECT | RRECT | OVAL | GROW) { continue }
+        let plain = Path.new()
+        plain.add(p, IDENTITY)
+        return cut_up(plain, scale, near)
+    }
+    cut_up(p, scale, near)
+}
+
+priv fn is_apart_from(near: Near, all: [(f64, f64); 4]) -> bool {
+    let (left, top, right, bottom) = (all[0].0, all[0].1, all[0].0, all[0].1)
+    let sum: f64 = 0.0
+    for (x, y) in all {
+        left = left.min(x)
+        top = top.min(y)
+        right = right.max(x)
+        bottom = bottom.max(y)
+        sum += x.abs() + y.abs()
+    }
+    if !sum.is_finite() { return false }
+    let far = near.far + 0.001 + sum * 0.000001
+    near.x < left - far || near.x > right + far || near.y < top - far || near.y > bottom + far
+}
+
+priv fn cut_up(plain: Path, scale: f64, near: Option<Near>) -> Vec<Piece> {
     let out: Vec<Piece> = []
     let now: Vec<Contour> = []
     let even_odd = false
@@ -69,8 +97,13 @@ priv fn straightened(p: Path, scale: f64) -> Vec<Piece> {
         straight = false
         let (a, b) = ((v[0].to_f64(), v[1].to_f64()), (v[2].to_f64(), v[3].to_f64()))
         let end = if verb == CUBIC { (v[4].to_f64(), v[5].to_f64()) } else { b }
+        if near is .Some(n) && !(verb == CONIC && !(v[4] > 0.0)) && is_apart_from(n, [from, a, b, end]) {
+            c.points.push(end)
+            continue
+        }
         let long = (apart(from, a) + apart(a, b) + apart(b, end)) * scale
         let steps = std.num.clamp(4.0 + std.f64.sqrt(std.num.max(long, 0.0)) * 2.0, 4.0, 200.0).to_u64()
+        c.points.reserve(steps)
         for i in 1..steps + 1 {
             let t = i.to_f64() / steps.to_f64()
             let u = 1.0 - t
@@ -142,11 +175,18 @@ priv fn Line.reach(line: Line) -> f64 { line.width / 2.0 * std.num.max(std.num.m
 /// Whether filling the path covers the point. The rule applies to the first shape of a union; the
 /// others name theirs.
 pub fn Path.covers(p: Path, x: f64, y: f64, even_odd: bool, scale: f64) -> bool {
-    !is_beyond(p, x, y, 0.0) && p.covers_slowly(x, y, even_odd, scale)
+    !is_beyond(p, x, y, 0.0) && covers_within(straightened(p, scale, if p.grows() { .None } else { .Some(Near { x, y, far: 0.0 }) }), x, y, even_odd)
 }
 
-fn Path.covers_slowly(p: Path, x: f64, y: f64, even_odd: bool, scale: f64) -> bool {
-    let shapes = straightened(p, scale)
+/// Whether the edge is moved somewhere, which looks at all of it.
+priv fn Path.grows(p: Path) -> bool {
+    for verb in p.verbs { if verb == GROW { return true } }
+    false
+}
+
+fn Path.covers_slowly(p: Path, x: f64, y: f64, even_odd: bool, scale: f64) -> bool { covers_within(straightened(p, scale, .None), x, y, even_odd) }
+
+priv fn covers_within(shapes: Vec<Piece>, x: f64, y: f64, even_odd: bool) -> bool {
     let inside = false
     for i in 0..shapes.len() {
         let held = is_within(shapes[i].contours, (x, y), if i == 0 { even_odd } else { shapes[i].even_odd })
@@ -173,7 +213,7 @@ priv fn Piece.is_near_edge(p: Piece, at: (f64, f64)) -> bool {
 /// A box around all that filling the path covers.
 pub fn Path.filled_bounds(p: Path) -> Option<Bounds> {
     let out: Option<Bounds> = .None
-    for piece in straightened(p, 1.0) {
+    for piece in straightened(p, 1.0, .None) {
         if piece.minus { continue }
         let more = std.num.max(piece.grow, 0.0)
         let line = piece.edge()
@@ -216,7 +256,7 @@ priv fn tip(c: Contour, k: u64, half: f64, miter: f64) -> Option<(f64, f64)> {
 
 /// How long the edge of the first shape is, grown as the path says. Corners that a curve makes count as arcs.
 pub fn Path.length_grown(p: Path) -> f64 {
-    let first = straightened(p, 8.0)[0]
+    let first = straightened(p, 8.0, .None)[0]
     let sharp = first.straight && first.join != JOIN_ROUND
     let all: f64 = 0.0
     for c in first.contours {
@@ -264,13 +304,17 @@ priv fn is_within(contours: Vec<Contour>, at: (f64, f64), odd: bool) -> bool {
 /// Whether drawing along the path covers the point.
 pub fn Path.line_covers(p: Path, x: f64, y: f64, line: Line, scale: f64) -> bool {
     let far = line.reach() * 1.000001 + 0.000001
-    !is_beyond(p, x, y, far) && p.line_covers_slowly(x, y, line, scale, far)
+    // Dashes count the length of every curve.
+    let near: Option<Near> = if p.grows() || !line.dashes.is_empty() { .None } else { .Some(Near { x, y, far }) }
+    !is_beyond(p, x, y, far) && line_within(straightened(p, scale, near), x, y, line, far)
 }
 
+fn Path.line_covers_slowly(p: Path, x: f64, y: f64, line: Line, scale: f64) -> bool { line_within(straightened(p, scale, .None), x, y, line, f64.INFINITY) }
+
 /// Looks only at the parts of the line that come as near as `far`.
-fn Path.line_covers_slowly(p: Path, x: f64, y: f64, line: Line, scale: f64, far: f64) -> bool {
+priv fn line_within(shapes: Vec<Piece>, x: f64, y: f64, line: Line, far: f64) -> bool {
     let at = (x, y)
-    for piece in straightened(p, scale) {
+    for piece in shapes {
         for c in piece.contours {
             if line.dashes.is_empty() {
                 if on_line(c, at, line, far) { return true }
