@@ -1,13 +1,5 @@
 # Changelog
 
-## Unreleased
-
-- **JPEG pictures** (`canvas.toBlob`, `toDataURL`) are written in a third to a half of the time, with the same bytes.
-- **Plotly** with 10,000 points redraws in less than a third of the time.
-- **Editors that watch their own changes**, such as Quill: reading `MutationObserver` records and changing a watched tree
-  take about half the time.
-- **Animations while a test waits for its own script** (`page.evaluate`) go as fast as the page draws them. Panning a graph in
-  Cytoscape and a map in OpenLayers was slower than in Chromium.
 ## 1.0.0
 
 Compared with 0.1.9:
@@ -25,6 +17,12 @@ Compared with 0.1.9:
   block the page in 46 instead of 83. **One case is slower than in 0.1.9:** a page that loads a blocking bundle of 4 MB and runs
   less than about 15% of it takes up to 16 ms longer (nothing of it runs: 95 ms instead of 84, Chromium 99).
 - Screenshots no longer hang for 30 s when a test has paused a web font with `route`.
+- **JPEG pictures** (`canvas.toBlob`, `toDataURL`) are written in a third to a half of the time, with the same bytes.
+- **Plotly** with 10,000 points redraws in less than a third of the time.
+- **Editors that watch their own changes**, such as Quill: reading `MutationObserver` records and changing a watched tree
+  take about half the time.
+- **Animations while a test waits for its own script** (`page.evaluate`) go as fast as the page draws them. Panning a graph in
+  Cytoscape and a map in OpenLayers was slower than in Chromium.
 
 ## 0.1.9
 
