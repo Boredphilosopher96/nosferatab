@@ -155,6 +155,10 @@ not apply:
 (`className`, `id`, `tagName`, `getAttribute`, list indexing) from the engine's columns directly: 10 to 30 ns, at or below
 Chromium. Calls without an answer, such as `addEventListener`, wait in the shim and cross together.
 
+**Prototypes stay sorted** (`fasten` in nt_v8.cc). When a member written in JavaScript loads, it takes the place of its
+stand-in, and V8 then kept all of `Element.prototype` as a table for good: every `tagName` or `shadowRoot` on the page went
+from 15 to 60 to 140 ns. Asking for `ariaLabelledByElements` or `animate` once was enough, and Playwright's outline does.
+
 ## Playwright's own start
 
 In a run of two tests, about half the time is Node: Playwright loads itself, reads the configuration, then forks a worker that
@@ -192,6 +196,9 @@ column: largest figure for ordinary pages, then for the page made for it.
 | Names that scripts looked up (`dom/index.blood`) | 128 | Each change of the document updates it | 12% more for a page full of queries |
 | Live lists such as `children` (`script/lists.blood`) | One list for each collection | The document's version changes | 9% more for the same page |
 | Rules of the element that `getComputedStyle` read last (`style/explain.blood`) | 1 | Any update of styles | 70% more for 10 values of each of 300 hidden elements |
+| Values of computed styles by style and property (`StyleWords` in `native/v8`) | 512 for each page, of up to 64 characters | Styles are computed | Playwright's outline: 10% more time for a document of 400 sections, 20% for a table of 200 rows |
+| Elements without `::before` and `::after` (`Styles.bare`) | One bit for each node, made after 32 questions | Styles are computed | 5% more time for the outline of the same document |
+| The text of the node read last (`Loan::said` in `native/v8`) | 1, of up to 4,096 characters, only while scripts read texts twice | Any call that can change something | Twice as long for three reads of `nodeValue` in a row |
 | Sizes of a box's content (`layout/work.blood`) | 4 for each box | Its content or style changes | 1% more; 6 times as much for flex boxes nested 14 deep |
 | Shaped paragraphs that were measured, not placed (`layout/inline/collect.blood`) | 1 for each box, over 64 bytes of text | Its content or style changes | Nothing; 21% for much text in flex boxes |
 | Font sizes and heights (`text/fonts.blood`) | 4,096 | Web fonts change | 6% more; 10% for labels on a canvas |

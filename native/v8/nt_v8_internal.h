@@ -259,7 +259,31 @@ struct Loan {
   static constexpr uint32_t kNotAsked = UINT32_MAX;
   // The `length` of one computed style: of which node and pseudo-element, as style_kind has it.
   uint32_t styled = 0, styled_kind = 0, styled_length = 0;
+  // The style of each node, by its id, while no style is out of date, see nt_v8_lend_styles.
+  const uint32_t *styles = nullptr;
+  size_t style_count = 0;
+  uint32_t style_stamp = 0;
+  // A bit for each node that surely has no `::before` or `::after`, or none.
+  const uint64_t *bare = nullptr;
+  size_t bare_count = 0;
+  // Whose text nt_v8_rt::said has, which only what changes nothing leaves as it is.
+  uint32_t said = 0, said_op = 0;
   uint64_t call = 0;  // the number of the call to the host that lent it, see Host
+};
+// What computed styles say, by style and property, so that the elements of a page, which share few styles, cost one
+// call to the host for each value and not one for each element. The strings are internalized: scripts compare them.
+class StyleWords {
+ public:
+  struct Word { v8::Global<v8::String> text; uint32_t style = 0, prop = 0, stamp = 0; };
+  // The place of this value, which another one may have.
+  Word &at(uint32_t style, uint32_t prop) {
+    if (!all_) all_.reset(new Word[kCount]);
+    return all_[(style * 31 + prop) * 0x9e3779b1u >> 23];
+  }
+
+ private:
+  static constexpr size_t kCount = 512;
+  std::unique_ptr<Word[]> all_;
 };
 struct Interface {
   uint32_t blank = 0;          // the identity of a new object whose constructor has not answered yet
@@ -315,6 +339,7 @@ struct World {
   World *friend_of = nullptr;  // whose objects its scripts may use, until both have globals
   v8::Global<v8::Value> friend_token;  // that of a friend who closed before
   v8::Global<v8::Context> context;
+  v8::Global<v8::Object> window;  // its global object, once `defaultView` answered with it and until it is detached
   v8::Global<v8::Object> held;  // the newest Shelf of the global object
   v8::Global<v8::Function> dom_exception;
   std::vector<Clonable> clonable;
@@ -371,6 +396,7 @@ struct Names {
   struct Asked { v8::Global<v8::String> text; int hash = 0; uint32_t atom[2] = {}; };  // atom[1] is for HTML elements
   std::vector<Asked> asked;
   size_t asked_count = 0;
+  StyleWords words;
 };
 
 // The worlds of one page. Node and object ids mean something only within one.
@@ -579,6 +605,11 @@ struct nt_v8_rt {
   int32_t location = -1;
   uint32_t class_name = 0;     // the atom of `class`, the same in every page
   v8::Global<v8::String> node_names[9];  // by nt.dom.Kind, of nodes without a name of their own
+  std::vector<v8::Global<v8::Object>> loosened;  // see fasten
+  v8::Global<v8::String> said;      // the text of a node that a script read last, see Loan::said
+  bool has_said = false;            // it is kept, which only pays while scripts read texts more than once
+  int repeats = 0;                  // how likely that is
+  v8::Global<v8::String> none;      // that word
   Local<v8::String> asked_name;     // what the current call asks for, see nt_v8_wants_name
   bool has_global = false;     // the global object's template is complete
   v8::ExternalMemoryAccounter outside;  // see nt_v8_weigh

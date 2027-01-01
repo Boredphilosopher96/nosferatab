@@ -98,6 +98,10 @@ enum { NT_V8_VALUE_NONE, NT_V8_VALUE_BOOL, NT_V8_VALUE_NUMBER, NT_V8_VALUE_TEXT 
 /* The short way for reading one, by the same two kinds of names and with the same answer. When it is done it has also
  * called nt_v8_ret_text. `self.pad` tells apart what is read. */
 #define NT_V8_STYLE_READ 0x51bu
+/* In what the host says of a name: of two elements with the same style, both have the same value. */
+#define NT_V8_STYLE_ALONE 0x20000u
+/* Or: it is `content`. */
+#define NT_V8_STYLE_CONTENT 0x40000u
 #define NT_V8_STYLE_ASK 0x51cu
 /* In `self.pad` of these and of every other operation on such an object: the computed style of the node, not its inline
  * one. NT_V8_FRAMED: pages share the runtime, so the size of this one can depend on another. */
@@ -146,6 +150,13 @@ enum { NT_V8_VALUE_NONE, NT_V8_VALUE_BOOL, NT_V8_VALUE_NUMBER, NT_V8_VALUE_TEXT 
  * the host moves the focus, and its next operation takes the loan back. */
 #define NT_V8_ASSIGNED_SLOT 0x852u
 #define NT_V8_ACTIVE_ELEMENT 0x903u
+/* `matches` and `closest`, which the shim answers for the name of a tag. */
+#define NT_V8_MATCHES 0x802u
+#define NT_V8_CLOSEST 0x803u
+/* Lists of nodes, and `labels`: reading them leaves the focus where it is. */
+#define NT_V8_LIST_LENGTH 0x400u
+#define NT_V8_LIST_INDEX 0x402u
+#define NT_V8_LABELS 0xa05u
 /* `checkVisibility`. Without options it goes the short way of sizes. */
 #define NT_V8_CHECK_VISIBILITY 0x5f05u
 enum { NT_V8_HTML_NAME = 159, NT_V8_HEAD_NAME = 155, NT_V8_BODY_NAME = 113, NT_V8_FRAMESET_NAME = 147 };
@@ -523,6 +534,11 @@ NT_API void nt_v8_ret_missing(nt_v8_rt *);
 NT_API void nt_v8_lend_tree(nt_v8_rt *, const nt_v8_tree_node *nodes, size_t count, const nt_v8_element *elements, size_t element_count,
                             const nt_v8_attr *attrs, size_t attr_count, const uint8_t *values, size_t len, const uint32_t *ids, size_t id_count,
                             uint32_t rules);
+/* For as long: the style of each node, NT_V8_NO_STYLE for one without. Only while no style is out of date and an element's
+ * style decides alone what NT_V8_STYLE_ALONE marks. `stamp` changes whenever styles are computed. `bare` has a bit for
+ * each node that surely has neither `::before` nor `::after`, or is empty when nobody counted. */
+NT_API void nt_v8_lend_styles(nt_v8_rt *, const uint32_t *styles, size_t count, uint32_t stamp, const uint64_t *bare, size_t bare_count);
+#define NT_V8_NO_STYLE 1u
 /* Bits of `rules`, which nt.dom.Doc.lent_rules explains. */
 enum { NT_V8_XML_APART = 1, NT_V8_XML_SHOWN = 2, NT_V8_SPACED = 4, NT_V8_LEFT = 8, NT_V8_SEVERAL = 16 };
 /* The answer to a call with NT_V8_QUICK in its operation, which the shim makes for members that
