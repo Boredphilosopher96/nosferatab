@@ -221,6 +221,9 @@ Kept state that isn't a cache:
 - **A canvas's font**: setting the same font does nothing.
 - **JavaScript strings for atoms** (`Names` in `native/v8/nt_v8_internal.h`): one per atom a script read; names passed to
   `getAttribute` stop at 1,024.
+- **The boxes of single elements inside an `svg`** (`Page.svg_ones`): 16, dropped at each change of style, layout or paint. A
+  library that reads the box or the matrix of one element after each change takes no walk through the rest of the drawing;
+  past 16 without a change one walk measures all of them.
 - **Objects of the window that never change** (`World.same`), such as `performance` and `location`: one each per window.
 
 Removed: tables of tag names and recent names hid a slow lookup; the compile-time table `base/known.blood` is quicker.
