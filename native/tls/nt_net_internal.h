@@ -41,10 +41,17 @@ typedef struct event {
 typedef struct nt_http nt_http;
 typedef struct nt_conn nt_conn;
 typedef struct nt_host nt_host;
+typedef struct site site;
 
 typedef struct job {
   struct job *next, *before;
   nt_net *net;
+  /* Of those that curl carries out, but for streams. In its line while `in_line`, and then curl knows nothing of it. */
+  site *site;
+  struct job *ahead, *behind;
+  int in_line;
+  /* It only makes a connection. */
+  int is_warmer;
   /* One of the two carries it out. */
   CURL *curl;
   nt_http *http;
@@ -77,7 +84,7 @@ typedef struct job {
   /* Once nobody wants the answer any more: how much of it came since, and until when more may come. */
   size_t drained;
   int64_t drain_until;
-  int64_t started; /* In ns. */
+  int64_t started, launched; /* In ns. */
   char detail[CURL_ERROR_SIZE];
 } job;
 
@@ -88,6 +95,28 @@ typedef struct watch { uint8_t on, wants, is_ours; nt_conn *conn; struct crowd *
 /* Handles that share connections, and when curl wants to be called again for them, in ns. `multi` is NULL
  * until one of them needs curl. */
 typedef struct crowd { struct nt_net *net; CURLM *multi; int64_t due; } crowd;
+
+/* One server as curl knows it: what makes a connection fit for a request. We decide which request goes next, because curl
+ * takes turns among those that wait, whatever they are for. */
+struct site {
+  site *next;
+  /* Scheme, host and port. */
+  char *url, *proxy;
+  uint32_t flags;
+  /* UNKNOWN until the first connection says whether it is HTTP/2, so nothing goes beside its first request. ANY: we can't
+   * tell, or that failed, and curl decides alone. */
+  enum { UNKNOWN, ONE, MANY, ANY } way;
+  /* Requests that curl has and those in line, connections that are being made for later ones, and those that take many. */
+  int running, waiting, warming, conns;
+  /* An answer takes a while, so whatever waits for one less is worth a connection. */
+  int is_far;
+  /* How many connections to make as soon as curl is done with what it does. */
+  int wants;
+  job *first, *last;
+};
+
+/* Sockets that hold back small writes for the moment. */
+#define CORKS 8
 
 /* Whoever has the lock does the work, and never waits meanwhile. That is the engine's thread, each time it
  * looks for events, so a request needs no other thread. While a script holds that thread up, the network
@@ -106,6 +135,10 @@ struct nt_net {
   crowd crowds[2];
   nt_conn *conns;
   nt_host *hosts;
+  site *sites;
+  /* A request in line may go now. */
+  int can_launch;
+  int corks[CORKS], corked;
   /* How many requests have a `drain_until`. */
   int drains;
   /* A connection got free or was closed, and a request may wait for one. */
@@ -121,6 +154,8 @@ struct nt_net {
   long streams;
   /* How often the engine came by. */
   uint32_t visits;
+  /* Requests have come since the last [settle]. */
+  int has_new;
   int started, closing, full;
   int has_eager; /* Whether one of the requests is. */
   /* `set` says that events wait. */
@@ -137,6 +172,8 @@ int64_t nt_now(void);
 event *nt_emit(nt_net *, uint64_t key, uint32_t kind, buffer body);
 watch *nt_watch_of(nt_net *, int fd);
 void nt_want(nt_net *, int fd, unsigned what);
+/* Whether `a` goes before `b`, which came first. */
+static inline int nt_is_before(const job *a, const job *b) { return NT_NET_URGENCY(a->flags) < NT_NET_URGENCY(b->flags); }
 int nt_same_name(const char *line, const char *name);
 /* Bytes of a body as they came, of which `more` are still to come if that is known. Returns 0 when they can't
  * be unpacked. */
