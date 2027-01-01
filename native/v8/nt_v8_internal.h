@@ -394,7 +394,8 @@ struct Place { std::string url, function; };
 struct Names {
   std::vector<v8::Global<v8::String>> plain, upper;  // by atom
   // The other way, for the names of attributes that scripts ask for. An open table, by V8's own hash.
-  struct Asked { v8::Global<v8::String> text; int hash = 0; uint32_t atom[2] = {}; };  // atom[1] is for HTML elements
+  // atom[1] is for HTML elements. As a selector the text may also be the name of a tag or a class, see nt_v8_learn_selector.
+  struct Asked { v8::Global<v8::String> text; int hash = 0; uint32_t atom[2] = {}, wanted = 0, bound = 0; };
   std::vector<Asked> asked;
   size_t asked_count = 0;
   StyleWords words;
@@ -658,6 +659,9 @@ struct nt_v8_rt {
   bool is_marking = false;  // for a full collection
   size_t cleaned = 0;   // the heap's size after the last nt_v8_collect
   size_t left = 0;      // the same after the last full collection, whoever began it
+  bool is_littered = false; // whether the last scavenge left much more than the little that was alive
+  bool is_emptied = false;  // whether a collection just found most of the heap dead
+  uint64_t next_sweep = 0;  // no collection begins before this only because of that
   uint64_t piled_at = 0;    // when the last scavenge left so much that a full collection would pay, or 0
   uint64_t next_early = 0;  // none begins before this only because of that
   bool is_loading = false;

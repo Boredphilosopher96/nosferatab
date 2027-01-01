@@ -5,7 +5,8 @@
 Compared with 0.1.9:
 
 - **Apps load sooner from the second browser on:** tldraw in 183 ms instead of 392, Excalidraw in 146 instead of 281 (4 cores).
-  Their long script files are kept in compiled form.
+  Their long script files are kept in compiled form. A page with Plotly loads and draws in 165 ms from the third browser on,
+  Chromium takes 519.
 - **So a run now leaves files behind.** Without a profile it used to leave nothing in your home folder. Now `compiled/` in the
   data folder (`~/.local/share/nosferatab`, on macOS `~/Library/Application Support/nosferatab`) holds the text of noted script
   files until a later browser has them compiled, and at most 64 MB of bytecode for 512 scripts. Only you can read it. Scripts
@@ -20,7 +21,7 @@ Compared with 0.1.9:
 - **Charts drawn with React**, such as Recharts with 5,000 points, update in about 15% less time. Looking for a name in a
   long list (`includes`, `indexOf`) takes a fifth less.
 - **JPEG pictures** (`canvas.toBlob`, `toDataURL`) are written in a third to a half of the time, with the same bytes.
-- **Plotly** with 10,000 points redraws in less than a third of the time. Resizing its line chart after use takes a sixth less.
+- **Plotly** with 10,000 points redraws in less than a third of the time. Resizing its line chart after use takes a fifth less.
 - **Editors that watch their own changes**, such as Quill: reading `MutationObserver` records and changing a watched tree
   take about half the time.
 - **Animations while a test waits for its own script** (`page.evaluate`) go as fast as the page draws them. Panning a graph in

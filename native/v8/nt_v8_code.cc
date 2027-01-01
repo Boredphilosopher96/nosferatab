@@ -20,6 +20,8 @@ void nt_loaded_scripts(v8::Isolate *iso, void *vector)
 void nt_functions_of(void *iterator, v8::Isolate *iso, uintptr_t script)
     NT_SYMBOL("_ZN2v88internal18SharedFunctionInfo14ScriptIteratorC1EPNS0_7IsolateENS0_6TaggedINS0_6ScriptEEE");
 uintptr_t nt_next_function(void *iterator) NT_SYMBOL("_ZN2v88internal18SharedFunctionInfo14ScriptIterator4NextEv");
+void nt_look_compiled(void *is_compiled, uintptr_t function, v8::Isolate *iso)
+    NT_SYMBOL("_ZN2v88internal15IsCompiledScopeC2ENS0_6TaggedINS0_18SharedFunctionInfoEEEPNS0_7IsolateE");
 int nt_function_start(const void *function) NT_SYMBOL("_ZNK2v88internal18SharedFunctionInfo13StartPositionEv");
 bool nt_compile_function(v8::Isolate *iso, uintptr_t *function, int clear_exception, void *is_compiled, bool positions)
     NT_SYMBOL("_ZN2v88internal8Compiler7CompileEPNS0_7IsolateENS0_6HandleINS0_18SharedFunctionInfoEEENS1_18ClearExceptionFlagEPNS0_15IsCompiledScopeENS_4base11StrongAliasINS0_24CreateSourcePositionsTagEbEE");
@@ -81,15 +83,38 @@ struct TheirVector {
   uintptr_t words[3] = {};
   size_t size(size_t item) const { return words[1] >= words[0] ? (words[1] - words[0]) / item : words[1]; }
 };
-// Compiles the functions that begin at `wanted`. The parser asks for most of them while it is there, but not for those
-// around which it didn't compile, nor for many arrow functions: of the 1,400 that Excalidraw runs while it loads, a third.
-void compile_wanted(v8::Isolate *iso, int script_id, const std::vector<int> &wanted) {
+// V8's own record of a script, or NULL.
+uintptr_t *script_of(v8::Isolate *iso, int id) {
   TheirVector scripts;
   nt_loaded_scripts(iso, &scripts);
   auto *first = reinterpret_cast<uintptr_t **>(scripts.words[0]);
-  uintptr_t *script = nullptr;
-  for (size_t i = 0; i < scripts.size(sizeof *first) && !script; i++)
-    if (reinterpret_cast<v8::debug::Script *>(first[i])->Id() == script_id) script = first[i];
+  for (size_t i = 0; i < scripts.size(sizeof *first); i++)
+    if (reinterpret_cast<v8::debug::Script *>(first[i])->Id() == id) return first[i];
+  return nullptr;
+}
+// The same as `ran` for a script whose parser was told what to compile, since V8 then can't note what ran: whatever has
+// bytecode by now.
+std::string compiled(v8::Isolate *iso, int script_id) {
+  std::string out;
+  uintptr_t *script = script_of(iso, script_id);
+  if (!script) return out;
+  std::vector<int> all;
+  v8::HandleScope hs(iso);
+  alignas(16) uint8_t iterator[64] = {};
+  nt_functions_of(iterator, iso, *script);
+  while (uintptr_t f = nt_next_function(iterator)) {
+    struct { uintptr_t code; bool is_compiled; uintptr_t room[2]; } scope = {};
+    nt_look_compiled(&scope, f, iso);
+    if (scope.is_compiled) all.push_back(nt_function_start(reinterpret_cast<void *>(f - 1)));
+  }
+  std::sort(all.begin(), all.end());
+  for (int at : all) out += std::to_string(at) + ' ';
+  return out;
+}
+// Compiles the functions that begin at `wanted`. The parser asks for most of them while it is there, but not for those
+// around which it didn't compile, nor for many arrow functions: of the 1,400 that Excalidraw runs while it loads, a third.
+void compile_wanted(v8::Isolate *iso, int script_id, const std::vector<int> &wanted) {
+  uintptr_t *script = script_of(iso, script_id);
   if (!script) return;
   std::vector<bool> tried(wanted.size());
   // Functions within a function are there once it is compiled.
@@ -320,6 +345,7 @@ int32_t nt_v8_code_recorded(nt_v8_rt *rt, size_t i, nt_v8_text *source, nt_v8_te
   v8::Local<v8::Context> cx = v8::Context::New(iso);
   v8::Context::Scope in_context(cx);
   rt->lent = ran(iso, all->BindToCurrentContext());
+  if (rt->lent.empty()) rt->lent = compiled(iso, all->GetId());
   size_t split = rt->lent.size();
   if (!nt_recording()) {
     rt->lent += k.text ? k.text->bytes : std::string_view(k.own);

@@ -2195,6 +2195,17 @@ void classes_got(const v8::FunctionCallbackInfo<Value> &info) {
 }
 // `classList.contains`, from the lent text of the attribute.
 inline bool is_space(uint8_t c) { return c == ' ' || (c >= '\t' && c <= '\r' && c != '\v'); }
+bool has_word(const Loan &t, const nt_v8_attr *a, const uint8_t *word, size_t len) {
+  if (!a) return false;
+  const uint8_t *at = t.values + a->at, *end = at + a->len;
+  bool has = false;
+  while (!has && size_t(end - at) >= len) {
+    has = !memcmp(at, word, len) && (at + len == end || is_space(at[len]));
+    while (at != end && !is_space(*at)) at++;
+    while (at != end && is_space(*at)) at++;
+  }
+  return has;
+}
 bool class_answer(const v8::FunctionCallbackInfo<Value> &info) {
   auto *rt = static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0));
   const Loan &t = rt->loan;
@@ -2212,21 +2223,80 @@ bool class_answer(const v8::FunctionCallbackInfo<Value> &info) {
     if (word[i] >= 0x80) return false;
     plain = plain && !is_space(word[i]);
   }
-  const nt_v8_attr *a = attribute(t, *n, rt->class_name);
-  bool has = false;
-  if (plain && a) {
-    const uint8_t *at = t.values + a->at, *end = at + a->len;
-    while (!has && size_t(end - at) >= len) {
-      has = !memcmp(at, word, len) && (at + len == end || is_space(at[len]));
-      while (at != end && !is_space(*at)) at++;
-      while (at != end && is_space(*at)) at++;
-    }
-  }
-  info.GetReturnValue().Set(has);
+  info.GetReturnValue().Set(plain && has_word(t, attribute(t, *n, rt->class_name), word, len));
   return true;
 }
 void class_asked(const v8::FunctionCallbackInfo<Value> &info) {
   if (!class_answer(info)) member_called(info);
+}
+// `querySelector` of a tag or a class, once the host knows it, where few nodes are below. Chart libraries ask each of their
+// shapes for a label that is not there. For more nodes the host has lists.
+// `teach`: the host should say what the text means.
+bool query_answer(const v8::FunctionCallbackInfo<Value> &info, bool &teach) {
+  constexpr int kMost = 32, kLongest = 64;
+  auto *rt = static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0));
+  const Loan &t = rt->loan;
+  const nt_v8_tree_node *n = lent_node(t, info.This());
+  if (!n || rt->waiting.count || t.rules & NT_V8_SPACED) return false;
+  Local<v8::String> text = info[0].As<v8::String>();
+  Names &all = t.owner->group->names;
+  if (text->Length() > kLongest) return false;
+  teach = all.asked.empty();
+  if (teach) return false;
+  int hash = text->GetIdentityHash();
+  const Names::Asked *known = &asked_row(all, text, hash);
+  // Plotly puts its selectors together anew for each call.
+  if (known->text.IsEmpty()) known = &asked_row(all, text->InternalizeString(rt->iso), hash);
+  const Names::Asked &row = *known;
+  teach = !row.wanted;
+  if (teach) return false;
+  uint8_t word[kLongest];
+  size_t len = size_t(text->Length());
+  text->WriteOneByte(rt->iso, 0, uint32_t(len), word);
+  bool classes = word[0] == '.';
+  // Each document has a mode, and in quirks mode classes ignore case.
+  if (classes && t.rules & (NT_V8_SEVERAL | NT_V8_QUIRKS)) return false;
+  const nt_v8_tree_node *at = n;
+  for (int i = 0; i < kMost; i++) {
+    if (at->first) at = &t.nodes[at->first];
+    else {
+      while (at != n && !at->next) at = &t.nodes[at->parent];
+      if (at == n) { info.GetReturnValue().SetNull(); return true; }
+      at = &t.nodes[at->next];
+    }
+    if (at->kind != kElementKind) continue;
+    bool hit;
+    if (classes) {
+      uint32_t whole = t.elements[at->data].class_name;
+      hit = whole && (whole == row.wanted || has_word(t, attribute(t, *at, rt->class_name), word + 1, len - 1));
+    } else {
+      hit = at->name == row.wanted;
+      if (at->flags & kPrefixed) return false;
+      if (!hit && at->ns != kHtmlNs && at->name >= row.bound) { teach = row.bound; return false; }
+    }
+    if (hit) return answer_node(*t.owner, uint32_t(at - t.nodes), info);
+  }
+  return false;
+}
+void query_called(const v8::FunctionCallbackInfo<Value> &info) {
+  auto *rt = static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0));
+  if (!info.Length() || !info[0]->IsString()) return member_called(info);
+  bool teach = false;
+  if (query_answer(info, teach)) return;
+  if (!teach) return member_called(info);
+  rt->asked_name = info[0].As<v8::String>()->InternalizeString(rt->iso);
+  member_called(info);
+  rt->asked_name = {};
+}
+// `removeProperty` of an element without any inline style, which D3 does for each style that it sets to null.
+void style_removed(const v8::FunctionCallbackInfo<Value> &info) {
+  auto *rt = static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0));
+  const Loan &t = rt->loan;
+  if (is_own(info.This(), kOwnStyle) && info.Length() && info[0]->IsString() && !rt->waiting.count && !(t.rules & NT_V8_SPACED)) {
+    const nt_v8_tree_node *n = lent_node(t, info.This()->GetInternalField(kHeld).As<Value>().As<v8::Object>());
+    if (n && n->kind == kElementKind && !t.elements[n->data].style && !attribute(t, *n, NT_V8_STYLE_NAME)) return info.GetReturnValue().SetEmptyString();
+  }
+  member_called(info);
 }
 // Members that need a little more of the lent tree than near_answer has.
 bool tree_answer(const v8::FunctionCallbackInfo<Value> &info, uint32_t op) {
@@ -2467,6 +2537,8 @@ v8::FunctionCallback callback_of(const Method &m) {
   if (m.op == NT_V8_CHECK_VISIBILITY && m.kind == NT_V8_METHOD) return visible_asked;
   if (m.op == NT_V8_CONTAINS && m.kind == NT_V8_METHOD) return contains_called;
   if (m.op == NT_V8_GET_BY_ID && m.kind == NT_V8_METHOD) return id_called;
+  if (m.op == NT_V8_QUERY && m.kind == NT_V8_METHOD) return query_called;
+  if (m.op == NT_V8_STYLE_REMOVE && m.kind == NT_V8_METHOD) return style_removed;
   if (m.op == NT_V8_MATCHES && m.kind == NT_V8_METHOD) return tag_asked<false>;
   if (m.op == NT_V8_CLOSEST && m.kind == NT_V8_METHOD) return tag_asked<true>;
   if (m.op == NT_V8_GET_ROOT_NODE && m.kind == NT_V8_METHOD) return tree_called<NT_V8_GET_ROOT_NODE>;
@@ -4345,7 +4417,7 @@ const intptr_t *references() {
     add(replace_called), add(frame_set), add(frame_query), add(frame_delete), add(frame_list), add(frame_define);
     add(window_name_set), add(window_name_delete), add(window_name_define), add(window_name_describe);
     add(window_number_get), add(window_number_set), add(window_number_delete), add(window_number_define), add(window_number_describe);
-    add(style_got), add(classes_got), add(style_called), add(style_asked), add(priority_asked), add(style_length_got), add(computed_got), add(class_asked), add(id_called), add(tag_asked<false>), add(tag_asked<true>), add(value_got), add(tree_called<NT_V8_GET_ROOT_NODE>), add(contains_called), add(tree_called<NT_V8_SHADOW_ROOT>), add(tree_called<NT_V8_DOCUMENT_ELEMENT>), add(tree_called<NT_V8_HEAD>), add(tree_called<NT_V8_BODY>), add(tree_called<NT_V8_ASSIGNED_SLOT>), add(tree_called<NT_V8_ACTIVE_ELEMENT>), add(visible_asked), add(tree_called<NT_V8_DEFAULT_VIEW>),
+    add(style_got), add(classes_got), add(style_called), add(style_asked), add(priority_asked), add(style_length_got), add(computed_got), add(class_asked), add(id_called), add(query_called), add(style_removed), add(tag_asked<false>), add(tag_asked<true>), add(value_got), add(tree_called<NT_V8_GET_ROOT_NODE>), add(contains_called), add(tree_called<NT_V8_SHADOW_ROOT>), add(tree_called<NT_V8_DOCUMENT_ELEMENT>), add(tree_called<NT_V8_HEAD>), add(tree_called<NT_V8_BODY>), add(tree_called<NT_V8_ASSIGNED_SLOT>), add(tree_called<NT_V8_ACTIVE_ELEMENT>), add(visible_asked), add(tree_called<NT_V8_DEFAULT_VIEW>),
         add(size_got), add(side_got), add(side_set), add(may_reach), add(foreign_list), add(foreign_frames);
     add(foreign_get<Local<v8::Name>>), add(foreign_set<Local<v8::Name>>), add(foreign_query<Local<v8::Name>>), add(foreign_describe<Local<v8::Name>>);
     add(foreign_get<uint32_t>), add(foreign_set<uint32_t>), add(foreign_query<uint32_t>), add(foreign_describe<uint32_t>);
@@ -4771,6 +4843,10 @@ static void trim_soon() {
 // there is one in kEarly at most. Marking takes as long as what is alive is large: TanStack Table with 900 MB alive paid 1.5 s of
 // processor time for a quarter less. So none of this happens once more than kLight is alive. V8's own go on as before.
 static constexpr size_t kPile = 128 << 20, kLight = 256 << 20;
+// With up to kFew alive marking takes 5 to 20 ms, mostly on other threads, so there it may come after every kLitter and
+// in the middle of a driver's commands. An agent's snapshots of a long document leave that much once V8 has learned to
+// make their objects in the old generation, and its own first collection came after 110 MB of them.
+static constexpr size_t kFew = 32 << 20, kLitter = 16 << 20;
 static constexpr uint64_t kSettled = 250'000'000, kEarly = 5'000'000'000;
 static void marking_begins(v8::Isolate *, v8::GCType, v8::GCCallbackFlags, void *data) {
   auto *rt = static_cast<nt_v8_rt *>(data);
@@ -4784,6 +4860,8 @@ static void collection_ends(v8::Isolate *iso, v8::GCType type, v8::GCCallbackFla
   save_if_large(rt, rt->collecting.after);
   if (type == v8::kGCTypeMarkSweepCompact) {
     rt->is_marking = false;
+    rt->is_littered = false;
+    rt->is_emptied = rt->collecting.before > std::max(rt->collecting.after + kLitter, 3 * rt->collecting.after);
     rt->has_collected = true;
     rt->left = heap_size(rt);
     rt->kept = std::min(rt->kept, rt->left);
@@ -4794,6 +4872,7 @@ static void collection_ends(v8::Isolate *iso, v8::GCType type, v8::GCCallbackFla
     if (size_t enough = std::exchange(rt->clears, 0)) judge_worlds(rt, rt->left, enough, rt->unlittered);
   } else if (!rt->is_marking) {
     rt->piled_at = rt->left <= kLight && rt->collecting.after > rt->left + std::max(kPile, rt->left) ? steady_ns() : 0;
+    rt->is_littered = rt->left <= kFew && rt->collecting.after > rt->left + std::max(kLitter, rt->left);
   }
   if (rt->collecting.before >= rt->collecting.after + kMuch) rt->dropped_much = true;
   // What went lay there before the open worlds came. A full one takes closed worlds along too, whose heap was `unlittered`.
@@ -5006,8 +5085,32 @@ uint64_t nt_v8_gives_way(nt_v8_rt *rt) {
   uint64_t now = steady_ns();
   return now < until ? until - now : 0;
 }
+void nt_forget_tenured(void *heap, uint8_t is_old)
+    NT_SYMBOL("_ZN2v88internal4Heap36ResetAllAllocationSitesDependentCodeENS0_14AllocationTypeE");
+// V8 takes its decision to make objects in the old generation back where it finds less than a tenth of that alive. An agent's
+// snapshot is alive while it is made, garbage right after, and a small page beside it keeps more than a tenth. So here a third
+// is enough. The heap lies in the isolate, and its second field leads back. NT_V8_BUILD's next version may move it.
+int32_t nt_v8_forget_tenured(nt_v8_rt *rt) {
+  static constexpr size_t kHeap = 0xfca0;
+  if (!rt->iso) return 0;
+  v8::Isolate::Scope is(rt->iso);
+  char *heap = reinterpret_cast<char *>(rt->iso) + kHeap;
+  if (*reinterpret_cast<v8::Isolate **>(heap + sizeof(void *)) != rt->iso) return 0;
+  nt_forget_tenured(heap, 1);
+  return 1;
+}
 int32_t nt_v8_pump(nt_v8_rt *rt, int32_t max) {
-  if (!rt->iso || nt_v8_gives_way(rt)) return 0;
+  if (!rt->iso) return 0;
+  if (std::exchange(rt->is_emptied, false) && rt->left <= kFew) {
+    nt_v8_forget_tenured(rt);
+    // V8 keeps the pages for new objects, of which a page with so little alive needs few.
+    nt_v8_empty_pool(rt);
+  }
+  if (rt->is_littered && !rt->is_loading && !rt->is_marking && steady_ns() >= rt->next_sweep) {
+    rt->next_sweep = steady_ns() + kSettled;
+    nt_v8_start_marking(rt);
+  }
+  if (nt_v8_gives_way(rt)) return 0;
   if (rt->piled_at && !rt->is_loading && nt_cores() > 1 && steady_ns() >= std::max(rt->piled_at + kSettled, rt->next_early)) {
     rt->piled_at = 0;
     rt->next_early = steady_ns() + kEarly;
@@ -6850,10 +6953,11 @@ int32_t nt_v8_wants_name(nt_v8_rt *rt) {
   // A name that a script put together may never come again.
   return rt->asked_name->InternalizeString(rt->iso) == rt->asked_name;
 }
-void nt_v8_learn_name(nt_v8_rt *rt, uint32_t atom, int32_t html) {
-  if (rt->asked_name.IsEmpty()) return;
+// The row of the name that the call now asks for, or NULL.
+static Names::Asked *learn(nt_v8_rt *rt) {
+  if (rt->asked_name.IsEmpty()) return nullptr;
   Names &all = rt->frame->world->group->names;
-  if (all.asked_count >= kMaxAsked) return;
+  if (all.asked_count >= kMaxAsked) return nullptr;
   if (all.asked_count * 2 >= all.asked.size()) {
     std::vector<Names::Asked> old(std::max(size_t(32), all.asked.size() * 2));
     old.swap(all.asked);
@@ -6869,7 +6973,14 @@ void nt_v8_learn_name(nt_v8_rt *rt, uint32_t atom, int32_t html) {
     row.hash = hash;
     all.asked_count++;
   }
-  row.atom[html != 0] = atom;
+  return &row;
+}
+void nt_v8_learn_name(nt_v8_rt *rt, uint32_t atom, int32_t html) {
+  if (Names::Asked *row = learn(rt)) row->atom[html != 0] = atom;
+}
+void nt_v8_learn_selector(nt_v8_rt *rt, uint32_t atom, uint32_t bound) {
+  Names::Asked *row = learn(rt);
+  if (row) row->wanted = atom, row->bound = bound;
 }
 void nt_v8_ret_changed(nt_v8_rt *rt, uint32_t answer, nt_v8_node node, uint32_t iface, const nt_v8_tree_node *nodes, size_t count,
                           const nt_v8_element *elements, size_t, const nt_v8_attr *attrs, size_t, const uint8_t *values, size_t, uint32_t rules) {
