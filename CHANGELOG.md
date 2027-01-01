@@ -25,6 +25,15 @@ Compared with 0.1.9:
   take about half the time.
 - **Animations while a test waits for its own script** (`page.evaluate`) go as fast as the page draws them. Panning a graph in
   Cytoscape and a map in OpenLayers was slower than in Chromium.
+- **SVG:** `getBBox` of a group looks only at the shapes that changed. In a drawing of 20,000 shapes it takes 2 ms after a move
+  instead of 79.
+
+Fixed, now as in Chromium:
+
+- Control+X and at once Control+V in Monaco left the document empty. A page's timers without a delay now run before the key
+  after a shortcut.
+- Arrow Up and Down in Lexical, ProseMirror and TinyMCE could end one letter beside Chromium's place.
+- Arrow Right at the end of a text that ends with a space moved the caret back by one.
 
 ## 0.1.9
 
