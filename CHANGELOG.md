@@ -10,6 +10,8 @@
 - **The `load` event** comes right after the last file it waits for, as in Chromium, and not after what the app does next. On a
   large page `waitForLoadState('networkidle')` could wait forever because of it.
 - **Pages with container queries**: only elements that ask for the size of a container wait for a layout.
+- **Fixed:** a click goes ahead of the timers that its hover started, as in Chromium. A menu that opens on hover without a delay
+  could come between, and the click hit something in it. One of Taiga UI's tests failed in 19 of 30 runs because of it.
 - **Fixed:** the date and time fields' icons are no longer requests that a page's service worker or a test can see.
 - **Fixed:** a download that Playwright refuses begins and is canceled, as in Chromium.
 - Tests can set the insets of a phone's notch (`Emulation.setSafeAreaInsetsOverride`).
