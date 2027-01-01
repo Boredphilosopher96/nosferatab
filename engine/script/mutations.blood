@@ -263,30 +263,35 @@ priv fn add_records(p: nt.page.Page, mut o: Observers, mut objects: Objects, tar
 
 /// Observers of a subtree go on observing what is removed from it, until delivery.
 priv fn follow_removed(d: nt.dom.Doc, mut o: Observers, parent: nt.base.NodeId, node: nt.base.NodeId) {
-    let more: Vec<Watch> = []
+    let count: u64 = 0
     let at = parent
+    while !at.is_none() {
+        if o.watched.get_view(at.raw) is .Some(w) && w.generation == d.handle(at).generation { for x in w.list { if x.subtree { count += 1 } } }
+        at = parent_after(d, o, o.entry, at)
+    }
+    if count == 0 { return }
+    let r = d.handle(node)
+    let list: Vec<Watch> = []
+    if o.watched.remove(node.raw) is .Some(w) && w.generation == r.generation { list = w.list }
+    // Most nodes that go have nothing here, and thousands can go at once.
+    if list.is_empty() { list = Vec.with_capacity(count) }
+    if !list.any({ x => x.transient }) { o.transients.push(node.raw) }
+    // A node that leaves again before the records go out is followed for each registration only once.
+    let known: std.Set<(u32, u32)> = std.Set.new()
+    let is_long = list.len() + count > 16
+    if is_long { for x in list { if x.transient { let _ = known.insert((x.observer, x.from)) } } }
+    at = parent
     while !at.is_none() {
         if o.watched.get_view(at.raw) is .Some(w) && w.generation == d.handle(at).generation {
             for x in w.list {
-                if x.subtree { more.push(Watch { transient: true, filter: x.filter.clone(), ..x }) }
+                if !x.subtree { continue }
+                let is_new = if is_long { known.insert((x.observer, x.from)) } else { !list.any({ y => y.transient && y.observer == x.observer && y.from == x.from }) }
+                if !is_new { continue }
+                o.rows[x.observer.to_u64()].nodes.push(r)
+                list.push(Watch { transient: true, filter: x.filter.clone(), ..x })
             }
         }
         at = parent_after(d, o, o.entry, at)
-    }
-    let r = d.handle(node)
-    if more.is_empty() { return }
-    // A node that leaves again before the records go out is followed for each registration only once.
-    let list: Vec<Watch> = []
-    if o.watched.remove(node.raw) is .Some(w) && w.generation == r.generation { list = w.list }
-    if !list.any({ x => x.transient }) { o.transients.push(node.raw) }
-    let known: std.Set<(u32, u32)> = std.Set.new()
-    let is_long = list.len() + more.len() > 16
-    if is_long { for x in list { if x.transient { let _ = known.insert((x.observer, x.from)) } } }
-    for x in move more {
-        let is_new = if is_long { known.insert((x.observer, x.from)) } else { !list.any({ y => y.transient && y.observer == x.observer && y.from == x.from }) }
-        if !is_new { continue }
-        o.rows[x.observer.to_u64()].nodes.push(r)
-        list.push(x)
     }
     o.watched.insert(node.raw, Watched { generation: r.generation, list: move list })
 }
@@ -324,13 +329,73 @@ priv fn flush_one(p: nt.page.Page, mut o: Observers, mut objects: Objects, mut g
     add_records(p, mut o, mut objects, parent, .ChildList, nt.base.Atom.none(), .None, .Some(move full))
 }
 
+/// The observers that want the children of `target`, none of them twice.
+priv fn child_watchers(d: nt.dom.Doc, o: Observers, target: nt.base.NodeId) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at = target
+    while !at.is_none() {
+        if o.watched.get_view(at.raw) is .Some(w) && w.generation == d.handle(at).generation {
+            for x in w.list { if x.kinds[0] && (x.subtree || at == target) && !out.contains(x.observer) { out.push(x.observer) } }
+        }
+        at = d.node(at).parent
+    }
+    out
+}
+
+/// [[record_changes]] for one node that came or went, without the groups that several could share. An editor makes
+/// nearly all of its changes so.
+priv fn record_one(p: nt.page.Page, mut o: Observers, mut objects: Objects, parent: nt.base.NodeId, node: nt.base.NodeId, came: bool, prev: nt.base.NodeId, next: nt.base.NodeId) {
+    let wanted = child_watchers(p.doc, o, parent)
+    if wanted.is_empty() { return }
+    let r = Record {
+        live: true, kind: .ChildList, target: p.doc.handle(parent), nodes: [], only: p.doc.handle(node), came: if came { 1 } else { 0 }, went: if came { 0 } else { 1 }
+        added: 0, removed: 0, prev: .None, next: .None, name: nt.base.Atom.none(), old: .None, waiting: wanted.len().to_u32(), wrapped: false
+    }
+    if !prev.is_none() { r.prev = .Some(p.doc.handle(prev)) }
+    if !next.is_none() { r.next = .Some(p.doc.handle(next)) }
+    objects.pin(r.target)
+    objects.pin(r.only)
+    if r.prev is .Some(n) { objects.pin(n) }
+    if r.next is .Some(n) { objects.pin(n) }
+    put_record(mut o, move r, wanted)
+}
+
+/// The record of one entry that has its own, unless it is of another kind.
+priv fn record_alone(p: nt.page.Page, mut o: Observers, mut objects: Objects, m: nt.page.Mutation) -> bool {
+    match m.change {
+        .Inserted { node } => {
+            let n = p.doc.node(node)
+            if !n.parent.is_none() && n.kind != .ShadowRoot { record_one(p, mut o, mut objects, n.parent, node, true, m.prev ?? n.prev, m.next ?? n.next) }
+            true
+        }
+        .Removed { parent, node, next } => {
+            let before = if next.is_none() { p.doc.node(parent).last } else { p.doc.node(next).prev }
+            record_one(p, mut o, mut objects, parent, node, false, m.prev ?? before, next)
+            follow_removed(p.doc, mut o, parent, node)
+            true
+        }
+        _ => false
+    }
+}
+
 priv fn record_changes(p: nt.page.Page, mut o: Observers, mut objects: Objects, batch: [nt.page.Mutation]) {
+    if batch.is_empty() { return }
     // One operation can move nodes from one parent to another, one by one.
     let open: Vec<Group> = []
     let is_moving = false
     let has_removed = false
     // One change alone, perhaps with the end of its record, has nothing after it.
     let is_alone = batch.len() == 1 || batch.len() == 2 && batch[1].change is .HandlerSet { .. }
+    o.entry = 0
+    if is_alone { if record_alone(p, mut o, mut objects, batch[0]) { return } }
+    // One node that changes its place leaves and comes, with nothing that could share a record with either.
+    let last = batch.len() - 1
+    if (batch.len() == 2 || batch.len() == 3 && batch[1].change is .HandlerSet { .. }) && batch[0].change is .Removed { parent, node, .. } && batch[last].change is .Inserted { node: moved }
+        && moved == node && (last == 2 || p.doc.node(node).parent != parent) {
+        let _ = record_alone(p, mut o, mut objects, batch[0])
+        let _ = record_alone(p, mut o, mut objects, batch[last])
+        return
+    }
     o.moves.few = batch.len() <= SHORT_BATCH
     for i in 0..if is_alone { 0u64 } else { batch.len() } {
         let at = batch.len() - 1 - i

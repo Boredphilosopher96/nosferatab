@@ -55,14 +55,13 @@ namespace {
 // looks up a pointer in a table of its own, by a call that is not inlined. kNext is the next wrapper in
 // the ring of its tree, and kHeld the values kept on it: a Shelf, or the value itself while a node has only
 // one. kNode has what the shortest answers need, see near. In a MutationRecord kNext and kNode have `addedNodes` and
-// `removedNodes` once a script has asked for them, and in a list that never changes kNext has its only node, or null
-// if it is empty, see note_short. kOwn has the node's
+// `removedNodes` once a script has asked for them, and in a list of the shim kNext has its only node, or null, see own_list. kOwn has the node's
 // `style`, once a script has asked for it.
 // The `style` and the `classList` of a node are of the shim alone: they have no identity, the node in kHeld, and their
 // Own in kOwn. The first keeps the second in kNext. What `getComputedStyle` answers is one too, a new one each time,
 // which nothing keeps, with the pseudo-element in kNext if it has one. So is a DOMRect that the host answers with, but it has no node: its four doubles are the bytes of
 // a string in kNext, since V8 finds no other so small thing to keep them in at once.
-enum Own { kOwnStyle = 1, kOwnClasses = 2, kOwnComputed = 3, kOwnRect = 4 };
+enum Own { kOwnStyle = 1, kOwnClasses = 2, kOwnComputed = 3, kOwnRect = 4, kOwnList = 5 };
 enum { kSelf, kNext, kHeld, kNode, kOwn, kFields };
 // The id of the page's document among its nodes.
 constexpr uint32_t kDocument = 1;
@@ -312,7 +311,7 @@ inline bool is_own(Local<v8::Object> o) { uint32_t n; return field(o, kOwn, &n);
 inline bool is_own(Local<v8::Object> o, Own what) { uint32_t n; return field(o, kOwn, &n) && n == what; }
 // The node of such an object, or NULL once its world is closed.
 const Identity *own_owner(v8::Isolate *iso, Local<v8::Object> o) {
-  if (is_own(o, kOwnRect)) return nullptr;
+  if (is_own(o, kOwnRect) || is_own(o, kOwnList)) return nullptr;
   return identity(iso, o->GetInternalField(kHeld).As<Value>().As<v8::Object>());
 }
 // Whether this is the interface of styles, as far as one is of the shim.
@@ -1952,40 +1951,43 @@ inline bool has_list(const Loan &t, Local<v8::Object> self) {
   uint32_t at;
   return field(self, kSelf, &at) && at == t.list_at;
 }
-// Keeps what the host has just lent, if it is a list without changes that has one node at most. Those of mutation
-// records are, and a script reads them by turns with much else, so the loan never has the one that it needs.
-void note_short(nt_v8_rt *rt, Local<v8::Object> self) {
-  const Loan &t = rt->loan;
-  if (t.step != 2 || t.list_count > 1 || !has_list(t, self)) return;
-  if (!t.list_count) return self->SetInternalField(kNext, v8::Null(rt->iso));
-  const auto &all = t.owner->nodes;
-  if (uint32_t id = t.list[0]; id && id < all.size() && all[id])
-    self->SetInternalField(kNext, reinterpret_cast<const v8::Global<v8::Object> &>(all[id]).Get(rt->iso));
-}
-// The only node of such a list, or null. Empty for other lists.
-inline Local<Value> short_list(Local<v8::Object> self) {
-  Local<Value> v = self->GetInternalField(kNext).As<Value>();
-  return v->IsUndefined() ? Local<Value>() : v;
+// The only node of a list that own_list made, or null. Empty for other lists.
+inline Local<Value> own_only(Local<v8::Object> self) {
+  return is_wrapper(self) && is_own(self, kOwnList) ? self->GetInternalField(kNext).As<Value>() : Local<Value>();
 }
 void length_called(const v8::FunctionCallbackInfo<Value> &info) {
-  auto *rt = static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0));
-  const Loan &t = rt->loan;
-  if (Local<Value> only = short_list(info.This()); !only.IsEmpty()) return info.GetReturnValue().Set(uint32_t(!only->IsNull()));
-  if (!has_list(t, info.This())) {
-    member_called(info);
-    return note_short(rt, info.This());
-  }
+  const Loan &t = static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0))->loan;
+  if (Local<Value> only = own_only(info.This()); !only.IsEmpty()) return info.GetReturnValue().Set(uint32_t(!only->IsNull()));
+  if (!has_list(t, info.This())) return member_called(info);
   info.GetReturnValue().Set(uint32_t(t.list_count));
 }
 void item_called(const v8::FunctionCallbackInfo<Value> &info) {
   const Loan &t = static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0))->loan;
-  if (!info.Length() || !info[0]->IsUint32()) return member_called(info);
+  if (Local<Value> only = own_only(info.This()); !only.IsEmpty() && info.Length()) {
+    uint32_t i;
+    if (!info[0]->Uint32Value(info.GetIsolate()->GetCurrentContext()).To(&i)) return;
+    return i ? info.GetReturnValue().SetNull() : info.GetReturnValue().Set(only);
+  }
+  if (!info.Length() || !info[0]->IsUint32() || !has_list(t, info.This())) return member_called(info);
   uint32_t i = info[0].As<v8::Uint32>()->Value();
-  if (Local<Value> only = short_list(info.This()); !only.IsEmpty()) return i ? info.GetReturnValue().SetNull() : info.GetReturnValue().Set(only);
-  if (!has_list(t, info.This())) return member_called(info);
   if (!answer_node(*t.owner, i < t.list_count ? t.list[size_t(i) * t.step] : 0, info)) member_called(info);
 }
 
+// `addedNodes` or `removedNodes` with one node at most, which is all that most records have. Empty if the host has to make
+// it, since the node has no wrapper yet or there are more.
+Local<v8::Object> own_blank(World *, Own);
+Local<v8::Object> own_list(World *w, const nt_v8_change &r, bool added) {
+  v8::Isolate *iso = w->rt->iso;
+  Local<Value> only = v8::Null(iso);
+  if (uint32_t count = added ? r.came : r.went) {
+    const Wrapper *known = count == 1 && r.only.id ? wrapper_at(w, r.only) : nullptr;
+    if (!known) return {};
+    only = known->handle.Get(iso);
+  }
+  Local<v8::Object> o = own_blank(w, kOwnList);
+  if (!o.IsEmpty()) o->SetInternalField(kNext, only);
+  return o;
+}
 // What a MutationRecord says for good, from nt_v8_records. An editor asks each for its target five times and more, and
 // a question to the host would also end the loan, which the questions about the target need.
 template <uint32_t Op>
@@ -2000,14 +2002,13 @@ void record_called(const v8::FunctionCallbackInfo<Value> &info) {
   if constexpr (is_list) {
     constexpr int place = Op == NT_V8_RECORD_ADDED ? kNext : kNode;
     if (Local<Value> v = self->GetInternalField(place).As<Value>(); v->IsObject()) return info.GetReturnValue().Set(v);
-    member_called(info);
-    Local<Value> v = info.GetReturnValue().Get();
-    if (!v->IsObject()) return;
-    self->SetInternalField(place, v);
-    const nt_v8_change &r = w->records[who->id];
-    const uint32_t count = Op == NT_V8_RECORD_ADDED ? r.came : r.went;
-    if (!count) v.As<v8::Object>()->SetInternalField(kNext, v8::Null(iso));
-    else if (const Wrapper *known = count == 1 && r.only.id ? wrapper_at(w, r.only) : nullptr) v.As<v8::Object>()->SetInternalField(kNext, known->handle.Get(iso));
+    Local<v8::Object> made = own_list(w, w->records[who->id], Op == NT_V8_RECORD_ADDED);
+    if (made.IsEmpty()) {
+      member_called(info);
+      if (Local<Value> v = info.GetReturnValue().Get(); v->IsObject()) made = v.As<v8::Object>(); else return;
+    }
+    self->SetInternalField(place, made);
+    info.GetReturnValue().Set(made);
   } else if constexpr (Op == NT_V8_RECORD_TYPE) {
     uint32_t type = w->records[who->id].type;
     v8::Global<v8::String> &text = rt->record_types[type];
@@ -2030,7 +2031,7 @@ Local<v8::Object> own_blank(World *w, Own what) {
   v8::Isolate *iso = rt->iso;
   v8::Global<v8::Object> &made = w->own[what - 1];
   if (made.IsEmpty()) {
-    const char *name = what == kOwnRect ? "DOMRect" : what == kOwnClasses ? "DOMTokenList" : "CSSStyleDeclaration";
+    const char *name = what == kOwnRect ? "DOMRect" : what == kOwnList ? "NodeList" : what == kOwnClasses ? "DOMTokenList" : "CSSStyleDeclaration";
     uint32_t &iface = rt->own_iface[what - 1];
     for (uint32_t i = 0; iface == UINT32_MAX; i++) if (rt->interfaces[i].name == name) iface = i;
     Local<v8::Object> pattern = new_object(w, iface);
@@ -2879,7 +2880,7 @@ v8::Intercepted index_get(uint32_t i, const v8::PropertyCallbackInfo<Value> &inf
   bool computed = info.Data().As<v8::Uint32>()->Value() == rt->own_iface[kOwnComputed - 1] && is_own(info.Holder(), kOwnComputed);
   if (computed) {
     if (computed_name(rt, i, info.Holder(), info.GetReturnValue())) return v8::Intercepted::kYes;
-  } else if (Local<Value> only = !is_wrapper(info.Holder()) || is_own(info.Holder()) ? Local<Value>() : short_list(info.Holder()); !only.IsEmpty()) {
+  } else if (Local<Value> only = own_only(info.Holder()); !only.IsEmpty()) {
     if (i || only->IsNull()) return v8::Intercepted::kNo;
     info.GetReturnValue().Set(only);
     return v8::Intercepted::kYes;
@@ -2894,7 +2895,7 @@ v8::Intercepted index_get(uint32_t i, const v8::PropertyCallbackInfo<Value> &inf
   Text text;
   nt_v8_arg a{NT_V8_NUMBER, 0, 0, 0, double(i), 0};
   if (!ask(w, *m, info, &a, 1, text)) return v8::Intercepted::kNo;
-  if (computed) keep_computed_name(rt, i, info.GetReturnValue()); else note_short(rt, info.Holder());
+  if (computed) keep_computed_name(rt, i, info.GetReturnValue());
   return v8::Intercepted::kYes;
 }
 v8::Intercepted index_put(uint32_t i, Local<Value> v, const v8::PropertyCallbackInfo<v8::Boolean> &info) {
@@ -2916,6 +2917,7 @@ void index_list(const v8::PropertyCallbackInfo<Value> &info) {
   Local<v8::Context> cx = iso->GetCurrentContext();
   Local<v8::Object> self = info.Holder();
   auto *rt = static_cast<nt_v8_rt *>(iso->GetData(0));
+  if (Local<Value> only = own_only(self); !only.IsEmpty()) return info.GetReturnValue().Set(v8::Array::New(iso, &only, !only->IsNull()));
   std::vector<Local<Value>> all;
   // The first call of the host lends the list. Another follows for each node that has no wrapper yet.
   for (uint32_t i = 0;; i++) {
@@ -3192,6 +3194,7 @@ void refuse(const Method &m, const v8::PropertyCallbackInfo<T> &info, const std:
 }
 template <class T>
 uint32_t list_length(World *w, const v8::PropertyCallbackInfo<T> &info) {
+  if (Local<Value> only = own_only(info.Holder()); !only.IsEmpty()) return !only->IsNull();
   Method *length = nullptr;
   for (int32_t i = info.Data().template As<v8::Int32>()->Value(); i >= 0 && !length; i = w->rt->interfaces[size_t(i)].parent)
     for (Method *m : w->rt->interfaces[size_t(i)].members)

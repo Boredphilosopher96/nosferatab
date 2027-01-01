@@ -359,7 +359,7 @@ struct World {
   std::unordered_map<uint32_t, v8::Global<v8::Function>> makers;  // by group, see Method::each
   std::vector<v8::Global<Value>> stand_ins;  // by interface: what its setup put in its place, or nothing
   std::vector<v8::Global<v8::Object>> patterns;  // by interface: an object to copy, which no script sees
-  v8::Global<v8::Object> own[4];  // the same by Own
+  v8::Global<v8::Object> own[5];  // the same by Own
   size_t born = 0;  // the heap's size when it was opened
   // What nt_v8_terms gave the scripts here, each once. A script has only the place in this list, counted from 1,
   // because V8 compares that before it takes a script that it already knows, and keeps those for long. A policy's
@@ -601,7 +601,7 @@ struct nt_v8_rt {
   StyleNames style_names;
   std::array<v8::Global<v8::String>, 3> record_types;  // by nt_v8_change::type
   std::vector<v8::Global<v8::String>> computed_names;  // what a computed style lists, as far as somebody asked, without custom properties
-  uint32_t own_iface[4] = {UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};  // by Own, once there is one
+  uint32_t own_iface[5] = {UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};  // by Own, once there is one
   int32_t window = -1;
   bool hosted = false;         // nt_v8_mark_hosted was called
   int32_t location = -1;
