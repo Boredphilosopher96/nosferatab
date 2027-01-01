@@ -44,6 +44,10 @@ enum { NT_V8_PROXY = 3 };
 typedef struct { uint32_t kind, at, len, pad; double number; nt_v8_val handle; } nt_v8_arg;
 typedef struct { uint32_t id, generation; } nt_v8_node;
 typedef struct { uint32_t iface, id; } nt_v8_object;
+/* What a MutationRecord says for good: its number among the host's objects, its type (0 childList, 1 attributes,
+ * 2 characterData), nodes, of which those without an id are null, how many nodes were added and removed, and which one
+ * if that is one in all. */
+typedef struct { uint32_t id, type; nt_v8_node target, previous, next; uint32_t came, went; nt_v8_node only; } nt_v8_change;
 
 /* One node as the engine keeps it. Links are node ids, and 0 is none. */
 typedef struct { uint32_t parent, first, last, prev, next, name, data; uint8_t kind, ns; uint16_t flags; } nt_v8_tree_node;
@@ -76,6 +80,13 @@ enum { NT_V8_VALUE_NONE, NT_V8_VALUE_BOOL, NT_V8_VALUE_NUMBER, NT_V8_VALUE_TEXT 
 /* `addEventListener`. With a function and without an object of options it waits, as NT_V8_WAITING says: the values are the
  * name, whether it captures, and the lower and upper half of the function's handle, which nt_v8_keep_on made already. */
 #define NT_V8_LISTEN 0x4001u
+/* Getters of a MutationRecord, see nt_v8_records. */
+#define NT_V8_RECORD_TYPE 0x4910u
+#define NT_V8_RECORD_TARGET 0x4911u
+#define NT_V8_RECORD_ADDED 0x4912u
+#define NT_V8_RECORD_REMOVED 0x4913u
+#define NT_V8_RECORD_PREVIOUS 0x4914u
+#define NT_V8_RECORD_NEXT 0x4915u
 /* `performance.now()`. The answer has to be nt_v8_ret_number, without anything that needs V8, since optimized code
  * asks too. */
 #define NT_V8_NOW 0x4807u
@@ -114,6 +125,7 @@ enum { NT_V8_VALUE_NONE, NT_V8_VALUE_BOOL, NT_V8_VALUE_NUMBER, NT_V8_VALUE_TEXT 
 #define NT_V8_COMPUTED_STYLE 0x501u
 #define NT_V8_STYLE_LENGTH 0x503u
 #define NT_V8_STYLE_GET 0x506u
+#define NT_V8_STYLE_REMOVE 0x509u
 // `getPropertyPriority`, which is always empty for a computed style.
 #define NT_V8_STYLE_PRIORITY 0x507u
 /* In an operation that reads sizes or positions of a node: the same short way for it. It is only done, with an answer
@@ -162,6 +174,7 @@ enum { NT_V8_TRACE_ASK, NT_V8_TRACE_KEEP, NT_V8_TRACE_LOSE, NT_V8_TRACE_NUMBER, 
 #define NT_V8_ASSIGNED_SLOT 0x852u
 #define NT_V8_ACTIVE_ELEMENT 0x903u
 /* `matches` and `closest`, which the shim answers for the name of a tag. */
+#define NT_V8_QUERY 0x800u
 #define NT_V8_MATCHES 0x802u
 #define NT_V8_CLOSEST 0x803u
 /* Lists of nodes, and `labels`: reading them leaves the focus where it is. */
@@ -170,7 +183,7 @@ enum { NT_V8_TRACE_ASK, NT_V8_TRACE_KEEP, NT_V8_TRACE_LOSE, NT_V8_TRACE_NUMBER, 
 #define NT_V8_LABELS 0xa05u
 /* `checkVisibility`. Without options it goes the short way of sizes. */
 #define NT_V8_CHECK_VISIBILITY 0x5f05u
-enum { NT_V8_HTML_NAME = 159, NT_V8_HEAD_NAME = 155, NT_V8_BODY_NAME = 113, NT_V8_FRAMESET_NAME = 147 };
+enum { NT_V8_STYLE_NAME = 226, NT_V8_HTML_NAME = 159, NT_V8_HEAD_NAME = 155, NT_V8_BODY_NAME = 113, NT_V8_FRAMESET_NAME = 147 };
 #define NT_V8_SET_PROPERTY 0x508u
 /* The one entry into the host. Answer with one nt_v8_ret_* or nt_v8_throw_*. No answer means
  * undefined, or for a property handler that there is no such property. Returns 0 when it could not
@@ -229,7 +242,7 @@ NT_API void nt_v8_hold(nt_v8_rt *, int32_t on);
 /* The group whose host call returned 0 last, once. Otherwise -1. */
 NT_API int64_t nt_v8_take_broken(nt_v8_rt *);
 NT_API void nt_v8_collect(nt_v8_rt *);
-NT_API void nt_v8_collect_once(nt_v8_rt *);
+NT_API int32_t nt_v8_collect_once(nt_v8_rt *);
 /* Bytes outside of V8 that go when wrappers do, more or fewer than before. V8 collects sooner. */
 NT_API void nt_v8_weigh(nt_v8_rt *, int64_t bytes);
 // For a heap that is large and has grown by half since the last time: starts a collection that runs beside
@@ -259,6 +272,8 @@ NT_API void nt_v8_ahead_kept(nt_v8_rt *, uint64_t id, uint64_t name, const uint8
 // Gives the empty pages that V8 holds in reserve since the last collection back to the system, on another
 // thread. The next work takes new ones, about 0.2 ms for each MB, so call it when a page is idle.
 NT_API void nt_v8_empty_pool(nt_v8_rt *);
+// Objects that V8 makes in the old generation start in the new one again, until it decides anew. 0 if the heap wasn't found.
+NT_API int32_t nt_v8_forget_tenured(nt_v8_rt *);
 /* Whether V8 keeps its heap small, at the price of more collections. */
 NT_API void nt_v8_save_memory(nt_v8_rt *, int32_t on);
 // Whether pages are opening documents. V8 then puts off collections of the whole heap, for 7 s at most.
@@ -350,14 +365,25 @@ NT_API void nt_v8_snapshot(nt_v8_rt *, uint32_t world, nt_v8_text *out);
 /* Before the first runtime starts. `data` stays where it is, at a multiple of 8. A runtime with another table of interfaces
  * than the one it was made with does without. */
 NT_API void nt_v8_use_snapshot(const uint8_t *data, size_t len);
+/* The engine's own scripts, those of nt_v8_run without an address, as bytecode with the functions that ran, and that again for
+ * a later program of the same build. 500 kB of them compile when the first page uses fetch, IndexedDB, animations and so on. */
+NT_API void nt_v8_own_code(nt_v8_rt *, nt_v8_text *out);
+NT_API void nt_v8_use_own_code(const uint8_t *data, size_t len);
 
-NT_API nt_v8_val nt_v8_run(nt_v8_rt *, uint32_t world, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len, uint32_t line, const uint8_t *code, size_t code_len); /* (js) */
+NT_API nt_v8_val nt_v8_run(nt_v8_rt *, uint32_t world, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len, uint32_t line); /* (js) */
 /* Compiles a long script on another thread, for nt_v8_run or nt_v8_module with the same text later. `id` is
  * for nt_v8_is_ahead: 1 while it waits for a thread, 2 while one is at it, 3 when it is done, 0 otherwise.
  * Whoever runs the script before it is done compiles it here. While it is 2 that would be done twice, so do
  * something else, or wait here for a moment. */
 NT_API void nt_v8_ahead(nt_v8_rt *, uint64_t id, const uint8_t *text, size_t len, const uint8_t *url, size_t url_len, int32_t module);
 NT_API int32_t nt_v8_is_ahead(nt_v8_rt *, uint64_t id, uint32_t wait_us);
+/* The same question from a page that needs the script next: whether to wait for it. If no thread has begun, none will, unless
+ * the script is a bundle that starts its modules. */
+NT_API int32_t nt_v8_waits_for_ahead(nt_v8_rt *, uint64_t id, uint32_t wait_us);
+/* Whether the page has scripts other than the one that runs next. They can start the modules of a bundle, so that they are
+ * compiled with it. Modules that a script compiles later cost five times as much. */
+NT_API void nt_v8_has_company(nt_v8_rt *, int32_t yes);
+NT_API int32_t nt_v8_starts_modules(const uint8_t *text, size_t len); /* for tests */
 /* For tests: whether a function with its parameters at `at`, in UTF-16 units, is taken for a module of a bundle. */
 NT_API int32_t nt_v8_is_bundled(const uint8_t *text, size_t len, int32_t at);
 /* The text of an `on...` attribute as a function. The last scope is the innermost. */
@@ -387,24 +413,31 @@ NT_API void nt_v8_code_build(nt_v8_text *out);
  * and an empty one ends this. */
 NT_API void nt_v8_code_record(const uint8_t *folder, size_t len);
 NT_API void nt_v8_code_recording(nt_v8_text *out);
+/* From now on V8 notes the same of scripts that are files and come without bytecode, as far as it costs pages nothing.
+ * `fd` is where the caller wants them, and -1 before. */
+NT_API void nt_v8_code_note(int32_t fd);
+NT_API int32_t nt_v8_code_notes(void);
+// From now on this process neither notes scripts nor takes kept code, until nt_v8_code_open hands it
+// some, which a browser does only as it starts.
+NT_API void nt_v8_code_shut(void);
 /* Takes over `fd`. Each entry has 80 bytes: the key of its source, SHA-256 of the code, and where in the
  * file it is, as an offset and a size of 8 bytes each. */
 NT_API void nt_v8_code_open(int32_t fd, uint32_t tag, const uint8_t *entries, size_t len);
-/* Whether to look for the code of a script before it runs: not while the runtime still has it. */
-NT_API int32_t nt_v8_code_wanted(nt_v8_rt *, size_t len, const uint8_t *url, size_t url_len, uint32_t line, int32_t module);
-/* The size of the code for a key, or 0. */
-NT_API uint64_t nt_v8_code_find(const uint8_t *key, size_t key_len, uint8_t *sum, size_t sum_len, uint64_t *at);
-NT_API int32_t nt_v8_code_read(uint64_t at, uint8_t *out, size_t len);
+/* SHA-256, with the instructions of the processor if `quick`, and without them to check these. */
+NT_API void nt_v8_sha256(const uint8_t *text, size_t len, int32_t quick, uint8_t *out, size_t out_len);
 /* How often V8 took code in this process, and how often it didn't fit. */
+// How many scripts and modules a runtime keeps compiled for its next pages.
+NT_API uint32_t nt_v8_known(nt_v8_rt *);
 NT_API void nt_v8_code_counts(uint32_t *used, uint32_t *refused);
 /* The i-th long script that a recording runtime has: its source, where the functions begin that ran after
- * the script itself, as numbers with spaces, and whether it is a module. 0 after the last one. */
+ * the script itself, as numbers with spaces, and whether it is a module. 0 after the last one,
+ * 2 for one to leave out. */
 NT_API int32_t nt_v8_code_recorded(nt_v8_rt *, size_t i, nt_v8_text *source, nt_v8_text *functions, int32_t *module);
 /* Compiles a source with these functions and runs nothing. 0 when it has a syntax error. */
 NT_API int32_t nt_v8_code_make(nt_v8_rt *, const uint8_t *source, size_t len, const uint8_t *functions, size_t functions_len, int32_t module, nt_v8_text *out);
 
 /* Modules. Link every module of a graph before evaluating its root. */
-NT_API nt_v8_val nt_v8_module(nt_v8_rt *, uint32_t world, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len, const uint8_t *code, size_t code_len);
+NT_API nt_v8_val nt_v8_module(nt_v8_rt *, uint32_t world, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len);
 /* A module without imports, whose default export is the value of a JSON text. */
 NT_API nt_v8_val nt_v8_json_module(nt_v8_rt *, uint32_t world, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len);
 NT_API uint32_t nt_v8_module_requests(nt_v8_rt *, nt_v8_val module);
@@ -491,6 +524,9 @@ NT_API nt_v8_val nt_v8_from_bool(nt_v8_rt *, int32_t);
 NT_API nt_v8_val nt_v8_undefined(nt_v8_rt *);
 NT_API nt_v8_val nt_v8_null(nt_v8_rt *);
 NT_API nt_v8_val nt_v8_array(nt_v8_rt *, uint32_t world, const nt_v8_val *items, size_t len);
+/* An array of the wrappers of records, which are objects of the interface `iface`. From then on the shim answers the
+ * getters NT_V8_RECORD_*, and asks the host only for a node that has no wrapper, or once for each list. */
+NT_API nt_v8_val nt_v8_records(nt_v8_rt *, uint32_t world, uint32_t iface, const nt_v8_change *records, size_t len);
 NT_API int32_t nt_v8_same(nt_v8_rt *, nt_v8_val, nt_v8_val);
 // An object's own hash, which it keeps for life. 0 for other values.
 NT_API uint32_t nt_v8_hash(nt_v8_rt *, nt_v8_val);
@@ -553,7 +589,7 @@ NT_API void nt_v8_lend_tree(nt_v8_rt *, const nt_v8_tree_node *nodes, size_t cou
 NT_API void nt_v8_lend_styles(nt_v8_rt *, const uint32_t *styles, size_t count, uint32_t stamp, const uint64_t *bare, size_t bare_count);
 #define NT_V8_NO_STYLE 1u
 /* Bits of `rules`, which nt.dom.Doc.lent_rules explains. */
-enum { NT_V8_XML_APART = 1, NT_V8_XML_SHOWN = 2, NT_V8_SPACED = 4, NT_V8_LEFT = 8, NT_V8_SEVERAL = 16 };
+enum { NT_V8_XML_APART = 1, NT_V8_XML_SHOWN = 2, NT_V8_SPACED = 4, NT_V8_LEFT = 8, NT_V8_SEVERAL = 16, NT_V8_QUIRKS = 32 };
 /* The answer to a call with NT_V8_QUICK in its operation, which the shim makes for members that
  * nt_v8_quicken names. Its arguments are bare: a node has only its id, and a text was a string already.
  * Without this answer the host must have changed nothing, and the shim makes the ordinary call. */
@@ -580,6 +616,9 @@ NT_API void nt_v8_ret_name(nt_v8_rt *, uint32_t atom, int32_t upper, const uint8
 NT_API int32_t nt_v8_wants_name(nt_v8_rt *);
 /* The atom that the name stands for, on an HTML element or on others. */
 NT_API void nt_v8_learn_name(nt_v8_rt *, uint32_t atom, int32_t html);
+/* In `querySelector`: its text is `.` and the class `atom`, or the name of the tag `atom`. Of all atoms below `bound` none
+ * differs from that only in case, which a selector would overlook in SVG. 0: some does. */
+NT_API void nt_v8_learn_selector(nt_v8_rt *, uint32_t atom, uint32_t bound);
 /* These put Chromium's words in front, such as "Failed to execute 'appendChild' on 'Node': ". */
 NT_API void nt_v8_throw_dom(nt_v8_rt *, const uint8_t *name, size_t len, const uint8_t *message, size_t message_len);
 NT_API void nt_v8_throw_type(nt_v8_rt *, const uint8_t *message, size_t len);

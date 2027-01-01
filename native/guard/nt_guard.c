@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -379,6 +380,51 @@ int32_t nt_guard_write_own(const uint8_t *folder_text, size_t folder_len, const 
   return result;
 }
 
+int32_t nt_guard_note_open(const uint8_t *folder_text, size_t folder_len) {
+  char *folder = text(folder_text, folder_len), name[40];
+  uint64_t id;
+  int dir = open_private(folder), fd = -1;
+  free(folder);
+  if (dir < 0) return -1;
+  if (random_bytes((uint8_t *)&id, sizeof id)) {
+    snprintf(name, sizeof name, "%016llx.notes", (unsigned long long)id);
+    fd = openat(dir, name, O_WRONLY | O_APPEND | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    struct stat made;
+    if (fd >= 0 && (flock(fd, LOCK_EX | LOCK_NB) != 0 || fstat(fd, &made) != 0 || ((made.st_mode & 07777) != 0600 && fchmod(fd, 0600) != 0))) {
+      unlinkat(dir, name, 0);
+      close(fd);
+      fd = -1;
+    }
+  }
+  close(dir);
+  return fd;
+}
+
+int32_t nt_guard_note_write(int32_t fd, const uint8_t *data, size_t len) { return write_all(fd, data, len); }
+
+int32_t nt_guard_note_take(const uint8_t *folder_text, size_t folder_len, const uint8_t *name_text, size_t name_len, int32_t is_look, uint8_t *out, size_t out_len, uint64_t *len) {
+  int32_t fd;
+  *len = 0;
+  int32_t result = open_own(folder_text, folder_len, name_text, name_len, &fd, len);
+  if (result != NT_GUARD_OK) return result;
+  struct stat now;
+  if (flock(fd, LOCK_EX | LOCK_NB) != 0 || fstat(fd, &now) != 0) result = NT_GUARD_DENIED;
+  else {
+    *len = (uint64_t)now.st_size;
+    if (!is_look || !*len) {
+      if (*len > out_len || read_all(fd, out, (size_t)*len) != *len) result = NT_GUARD_UNSAFE;
+      char *folder = text(folder_text, folder_len), *name = text(name_text, name_len);
+      int dir = open_private(folder);
+      if (dir < 0 || unlinkat(dir, name, 0) != 0) result = NT_GUARD_FAILED;
+      if (dir >= 0) close(dir);
+      free(folder);
+      free(name);
+    }
+  }
+  close(fd);
+  return result;
+}
+
 int32_t nt_guard_cache_home(uint8_t *out, size_t out_len, uint64_t *len) {
   *len = 0;
 #ifdef __APPLE__
@@ -485,12 +531,13 @@ int32_t nt_guard_pair(int32_t *a, int32_t *b) {
   return 0;
 }
 
-int32_t nt_guard_start(const uint8_t *args, size_t args_len, int32_t *pid) {
-  int ends[2];
+/* `apart` is for one that nobody waits for, with no socket and no standard error. */
+static int32_t start(const uint8_t *args, size_t args_len, int apart, int32_t *pid) {
+  int ends[2] = {-1, -1};
   *pid = 0;
   char *path = own_path();
   if (!path) return -1;
-  if (nt_guard_pair(&ends[0], &ends[1]) != 0) {
+  if (!apart && nt_guard_pair(&ends[0], &ends[1]) != 0) {
     free(path);
     return -1;
   }
@@ -514,17 +561,18 @@ int32_t nt_guard_start(const uint8_t *args, size_t args_len, int32_t *pid) {
   posix_spawnattr_init(&attr);
   int bad = posix_spawn_file_actions_addopen(&files, 0, "/dev/null", O_RDONLY, 0);
   bad = bad || posix_spawn_file_actions_addopen(&files, 1, "/dev/null", O_WRONLY, 0);
-  bad = bad || posix_spawn_file_actions_adddup2(&files, ends[1], 3);
+  if (apart) bad = bad || posix_spawn_file_actions_addopen(&files, 2, "/dev/null", O_WRONLY, 0);
+  else bad = bad || posix_spawn_file_actions_adddup2(&files, ends[1], 3);
   /* A group of its own, so that Ctrl-C in a terminal doesn't end it before the pages are closed. */
-  short flags = POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGMASK;
+  short flags = (apart ? POSIX_SPAWN_SETSID : POSIX_SPAWN_SETPGROUP) | POSIX_SPAWN_SETSIGMASK;
   sigset_t none;
   sigemptyset(&none);
   posix_spawnattr_setsigmask(&attr, &none);
 #ifdef __APPLE__
   flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
-  bad = bad || posix_spawn_file_actions_addinherit_np(&files, 2);
+  if (!apart) bad = bad || posix_spawn_file_actions_addinherit_np(&files, 2);
 #else
-  bad = bad || posix_spawn_file_actions_addclosefrom_np(&files, 4);
+  bad = bad || posix_spawn_file_actions_addclosefrom_np(&files, apart ? 3 : 4);
 #endif
   bad = bad || posix_spawnattr_setflags(&attr, flags);
   pid_t child = 0;
@@ -535,6 +583,7 @@ int32_t nt_guard_start(const uint8_t *args, size_t args_len, int32_t *pid) {
   free(env);
   free(copy);
   free(path);
+  if (apart) return bad ? -1 : 0;
   close(ends[1]);
   if (bad) {
     close(ends[0]);
@@ -543,6 +592,12 @@ int32_t nt_guard_start(const uint8_t *args, size_t args_len, int32_t *pid) {
   *pid = child;
   return ends[0];
 }
+int32_t nt_guard_start(const uint8_t *args, size_t args_len, int32_t *pid) { return start(args, args_len, 0, pid); }
+int32_t nt_guard_start_apart(const uint8_t *args, size_t args_len) {
+  int32_t pid;
+  return start(args, args_len, 1, &pid);
+}
+void nt_guard_yield(void) { (void)!nice(19); }
 
 void nt_guard_become(const uint8_t *program, size_t program_len, const uint8_t *args, size_t args_len) {
   size_t count = 0;

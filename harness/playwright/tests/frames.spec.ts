@@ -118,3 +118,34 @@ test('lays out a frameset', async ({ page }) => {
   await page.frame('body')!.getByRole('button').click()
   await expect(page.frame('list')!.locator('body')).toHaveText('600')
 })
+
+// Each used to have a beat of its own, and a page's observer heard late of what is in its frame.
+test('a page and the document in its frame are drawn together', async ({ page }) => {
+  await page.goto('/account.html')
+  const together = await page.evaluate(async () => {
+    const f = document.createElement('iframe')
+    f.src = '/card.html'
+    const loaded = new Promise((done) => { f.onload = done })
+    document.body.append(f)
+    await loaded
+    // No task runs between the callbacks of one frame, however busy the machine is. A clock would see them apart.
+    const { port1, port2 } = new MessageChannel()
+    let drawn = ''
+    let together = 0
+    port1.onmessage = () => { drawn = '' }
+    const draw = (w: Window, name: string) => new Promise<void>((done) => {
+      let left = 21
+      const next = () => {
+        if (drawn && drawn !== name) together++
+        drawn = name
+        port2.postMessage(0)
+        if (--left) w.requestAnimationFrame(next); else done()
+      }
+      w.requestAnimationFrame(next)
+    })
+    await Promise.all([draw(window, 'page'), draw(f.contentWindow!, 'frame')])
+    return together
+  })
+  // With beats of their own hardly any are. A busy machine may still part a few.
+  expect(together).toBeGreaterThan(10)
+})

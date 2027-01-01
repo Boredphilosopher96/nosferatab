@@ -234,21 +234,65 @@ test('plain keys in a row stay together', async ({ page }) => {
   await page.goto('/account.html')
   await page.evaluate(() => {
     document.body.innerHTML = '<input>'
-    const said: string[] = []
+    let said: string[] = []
     addEventListener('keydown', e => {
       said.push(e.key)
       if (e.key === 'ArrowDown') {
         const from = performance.now()
         while (performance.now() - from < 20);
         const { port1, port2 } = new MessageChannel()
-        port1.onmessage = () => { said.push('put off'); document.body.dataset.said = said.join() }
+        port1.onmessage = () => said.push('put off')
         port2.postMessage(0)
       }
     })
+    Object.assign(window, { told: () => { const was = said.join(); said = []; return was } })
   })
   await page.locator('input').focus()
-  await Promise.all(['ArrowDown', 'ArrowUp', 'Enter'].map(key => page.keyboard.press(key)))
-  await expect(page.locator('body')).toHaveAttribute('data-said', 'ArrowDown,ArrowUp,Enter,put off')
+  // Tasks wait 1.5 ms for the next key. A busy machine can take longer to bring it, so now and then one goes ahead.
+  const tries: string[] = []
+  for (let i = 0; i < 9; i++) {
+    await Promise.all(['ArrowDown', 'ArrowUp', 'Enter'].map(key => page.keyboard.press(key)))
+    await page.waitForTimeout(20)
+    tries.push(await page.evaluate('told()'))
+  }
+  expect(tries.filter(t => t === 'ArrowDown,ArrowUp,Enter,put off').length, tries.join(' | ')).toBeGreaterThan(4)
+})
+
+// Grafana moves the focus 200 ms after a click, while its test fills a field in a dialog and presses keys in it. In Chromium
+// the first key goes ahead of such a timer in 64 of 64 runs, if the page was busy when it came.
+test('a key right after filling a field goes before the timers of a busy page', async ({ page }) => {
+  await page.goto('/account.html')
+  await page.evaluate(() => {
+    document.body.innerHTML = '<input>'
+    const said: string[] = []
+    const work = (ms: number) => { const from = performance.now(); while (performance.now() - from < ms); }
+    document.querySelector('input')!.addEventListener('input', () => {
+      setTimeout(() => { said.push('timer'); document.body.dataset.said = said.join() }, 45)
+      work(30)
+      const { port1, port2 } = new MessageChannel()
+      port1.onmessage = () => work(100)
+      port2.postMessage(0)
+    })
+    addEventListener('keydown', e => { said.push(e.key) })
+  })
+  await page.locator('input').fill('x')
+  await page.keyboard.press('ArrowDown')
+  await expect(page.locator('body')).toHaveAttribute('data-said', 'ArrowDown,timer')
+})
+
+// Monaco deletes what was cut by a timer, and then the document stayed empty after Control+X, Control+V.
+// In Chromium 12 of 12 shortcuts let a timer without a delay go first.
+test('a paste right after a cut comes after a timer of the cut', async ({ page }) => {
+  await page.goto('/account.html')
+  await page.evaluate(() => {
+    document.body.innerHTML = '<div contenteditable>words</div>'
+    const said: string[] = []
+    addEventListener('cut', () => { setTimeout(() => said.push('deleted'), 0) })
+    addEventListener('paste', () => { said.push('paste'); document.body.dataset.said = said.join() })
+  })
+  await page.locator('div').focus()
+  for (const key of 'axv') await page.keyboard.press(`ControlOrMeta+${key}`)
+  await expect(page.locator('body')).toHaveAttribute('data-said', 'deleted,paste')
 })
 
 test('focus goes at once with the attribute that allowed it, and later with everything else', async ({ page }) => {

@@ -39,24 +39,35 @@ priv const INPUT_PATIENCE: u64 = 1_500_000
 /// DeferRendererTasksAfterInput), so what a page puts off meets none of the letters that are typed quickly. Here they wait for the
 /// next frame too, but no longer than the next key of a driver would take. Plain keys put that frame off, though not in
 /// Chromium: Grafana replaces a field while a test presses arrows and Enter in it, which fails 1 in 5 runs there. Shortcuts
-/// don't: a frame's time after the first key, which came at `since`, everything that is ready goes first. TinyMCE deletes what
-/// was cut in such a task, and a paste right behind it must come later.
-pub fn hold_tasks(h: Host, since: u64, is_shortcut: bool) needs { std.sys.Clock } {
+/// don't: everything that is ready, and timers of 1 ms, go before the next key, as in 12 of 12 tries there. TinyMCE
+/// and Monaco delete what was cut in such a task, and a paste right behind it must come later.
+pub fn hold_tasks(h: Host, is_shortcut: bool) needs { std.sys.Clock } {
     let clock = std.sys.Clock.now()
     let _ = h.realm() { mut r =>
         if r.time.stepped { return }
         let now = r.time.read(clock)
-        let came = now.saturating_sub(clock.saturating_sub(since))
-        if r.held_until < came { r.held_from = came }
-        r.lets_go = is_shortcut && now >= r.held_from + FRAME
+        r.lets_go = is_shortcut
         r.held_until = if r.lets_go { 0 } else { now + INPUT_PATIENCE }
     }
 }
 
 /// The place of a key behind the tasks that [[hold_tasks]] let go.
 pub fn let_tasks_go(h: Host) -> Option<u64> needs { std.sys.Clock } {
-    if h.realm({ mut r => std.mem.replace(mut r.lets_go, false) }) == .Some(true) { line_up(h) } else { .None }
+    if h.realm({ mut r => std.mem.replace(mut r.lets_go, false) }) != .Some(true) { return .None }
+    let clock = std.sys.Clock.now()
+    let _ = h.realm() { mut r =>
+        if r.time.stepped { return }
+        let now = r.time.read(clock)
+        let near: Vec<Tick> = []
+        let ahead = r.timers.take_near(now, r.time.passed(), NO_DELAY, mut near)
+        let _ = r.time.hurry(now + ahead)
+        for tick in near { r.jobs.push_back(.Timer { tick }) }
+    }
+    line_up(h)
 }
+
+/// What a timer can have left that is over in Chromium before another key comes.
+priv const NO_DELAY: u64 = MS
 
 /// The driver does something else than give input.
 pub fn release_tasks(h: Host) { let _ = h.realm({ mut r => r.held_until = 0 }) }
@@ -210,6 +221,7 @@ priv fn step(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetc
     if frame == .Some(true) {
         h.task_kind("animation frame")
         let piece = h.begin_piece()
+        gather_frames(h, clock)
         run_frame(h)
         let after = std.sys.Clock.now()
         let _ = h.realm() { mut r =>
@@ -241,6 +253,8 @@ priv fn step(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetc
     }
     // Whether nothing else is there, or time is stepped, which waits for the compiler.
     let compiles = waits_for_compiler(h, 0)
+    // Counted again: a script that came into line in this step isn't compiled yet, and the page would do it a second time.
+    if compiles { compiling = count_compiling(h) }
     let is_stuck = compiles && (compiling == 0 || h.realm({ mut r => r.jobs.len() <= compiling }) != .Some(false))
     if !compiles && lets_others_hear(h) { return .Wait { until: h.realm({ mut r => r.time.now }) } }
     let skipped: u64 = 0
@@ -277,7 +291,7 @@ priv fn step(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetc
     }
     if compiles {
         // Service workers, frames and workers have their turns meanwhile.
-        let _ = waits_for_compiler(h, if is_alone(h) { COMPILE_STEP } else { COMPILE_STEP / 10 })
+        let _ = waits_for_compiler(h, if is_alone(h) { COMPILE_STEP } else { COMPILE_STEP / 4 })
         return .Ran
     }
     if run_idle(h, false) { return .Ran }
@@ -362,8 +376,8 @@ priv fn step(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetc
         if r.held_timer() is .Some(later) { at = .Some(std.num.min(at ?? later, later)) }
         r.time.idle = at.is_none() && !online
         // How long an answer takes is not to be changed, but an open socket can stay for as long as the page.
-        // Tests wait for timers all the time, and would wait a seventh longer for each.
-        if !awaited && !r.time.idle && !is_own {
+        // Tests wait for timers all the time, and would wait a seventh longer for each. So would a driver for its script.
+        if !awaited && !r.time.idle && !is_own && !r.is_awaited {
             let slowed = r.time.slow_until(at ?? r.time.now)
             if at.is_some() { at = .Some(slowed) }
         }
@@ -419,7 +433,7 @@ pub fn let_timers_go(h: Host) -> Option<u64> needs { std.sys.Clock } {
         // The move that it was sent with has let them go.
         if r.holds_timers() { return Option.None }
         let near: Vec<Tick> = []
-        let ahead = r.timers.take_near(now, r.time.passed(), mut near)
+        let ahead = r.timers.take_near(now, r.time.passed(), 0, mut near)
         if near.is_empty() { return Option.None }
         let _ = r.time.hurry(now + ahead)
         for tick in near { r.jobs.push_back(.Timer { tick }) }
@@ -470,8 +484,8 @@ pub fn has_news(h: Host) -> bool {
     let queued = h.realm() { mut r =>
         for i in 0..r.jobs.len() {
             match r.jobs.get(i) {
-                .Some(j) => if j is .Page { task: .Answer { .. } } { return true }
-                .None => {}
+                .Some(.Page { task: .Answer { .. } }) => { return true }
+                _ => {}
             }
         }
         false
@@ -490,9 +504,9 @@ priv fn next_frame(mut r: Realm, wanted: bool, motion: Option<u64>) -> Option<u6
     }
     let soonest = std.num.max(from, r.time.now)
     // In real time the first frame after a pause runs at once, as Chromium's does, so that what a script
-    // puts off to it is done when a driver's next key arrives. One that follows a slow frame waits for the display's beat,
-    // which leaves room for timers.
-    let at = if r.time.stepped { frame_after(r.last_frame, soonest) } else { std.num.max(std.num.max(r.last_frame + FRAME, frame_after(r.last_frame, r.framed_at)), soonest) }
+    // puts off to it is done when a driver's next key arrives. One that follows a slow frame
+    // comes soon after it, see [[next_beat]].
+    let at = if r.time.stepped { frame_after(r.last_frame, soonest) } else { std.num.max(next_beat(r.last_frame, r.framed_at, r.is_asked), soonest) }
     let out = match r.frame_at {
         .Some(settled) if settled >= from && settled < at => settled
         _ => at
@@ -720,7 +734,7 @@ fn drop_action(a: Action) needs { Js } {
 /// command. Events of what moved wait for the next frame.
 pub fn show(h: Host) needs { std.sys.Clock, nt.text.Shaper } {
     read_clock(h)
-    begin_moment(h)
+    follow_moment(h)
     // Before a page is parsed there is nothing that could start to move.
     let _ = h.page.with({ mut p => if p.ready != .Loading { p.end_frame() } })
 }
@@ -729,7 +743,7 @@ pub fn show(h: Host) needs { std.sys.Clock, nt.text.Shaper } {
 /// only when its script is about to change something. End it with [[show_changed]].
 pub fn show_before_change(h: Host) needs { std.sys.Clock } {
     read_clock(h)
-    begin_moment(h)
+    follow_moment(h)
     let _ = h.page.with({ mut p => p.owe_frame() })
 }
 
@@ -747,32 +761,51 @@ pub fn finish_motion(h: Host) needs { std.sys.Clock, nt.text.Shaper } {
 }
 
 /// A driver sent a command, and is likely to wait for the frames that show what it did. `is_input` for
-/// one of a mouse or a finger, `acts` for any input.
-pub fn expect_frames(h: Host, is_input: bool, acts: bool) needs { std.sys.Clock } {
+/// one of a mouse or a finger, `acts` for any input, `moves` for what can be a step of a drag.
+pub fn expect_frames(h: Host, is_input: bool, acts: bool, moves: bool) needs { std.sys.Clock } {
     let clock = std.sys.Clock.now()
     let drags = h.page.with({ mut p => p.input.buttons != 0 || !p.input.touch.fingers.is_empty() }) == .Some(true)
+    // A drag is as fast as its frames, and its next step waits for one anyway.
+    let asks = !(drags && moves)
     let _ = h.realm() { mut r =>
         r.quick = quick_frames(drags, is_input || acts && !drags, r.quick, r.drawn)
         r.driven = if drags { 0 } else { DRIVEN_FRAMES }
         if acts { r.head_start = 0 }
         r.asked_at = clock
+        if asks { r.note_ask() }
         r.still_from = .None
         // What input changes now can be put off again, also if the frame before it has not come yet.
         if r.check_at == .Some(0) { r.check_at = .None }
     }
-    drive_frames(h, if drags { 0 } else { DRIVEN_FRAMES })
+    drive_frames(h, if drags { 0 } else { DRIVEN_FRAMES }, asks)
 }
 
 /// A driver's own script looks at elements inside of a frame, too.
-priv fn drive_frames(h: Host, n: u32) {
+priv fn drive_frames(h: Host, n: u32, asks: bool) {
     for f in subframe_hosts(h) {
-        let _ = f.realm({ mut r => r.driven = n })
-        drive_frames(f, n)
+        let _ = f.realm() { mut r =>
+            r.driven = n
+            if asks { r.note_ask() }
+        }
+        drive_frames(f, n, asks)
     }
 }
 
 /// Says whether a driver waits for the promise of a script and does nothing else.
-pub fn await_script(h: Host, on: bool) { let _ = h.realm({ mut r => r.is_awaited = on }) }
+pub fn await_script(h: Host, on: bool) {
+    let _ = h.realm() { mut r =>
+        r.is_awaited = on
+        // It has its answer, and the next command is on its way.
+        if !on { r.note_ask() }
+    }
+}
+
+/// A driver is in the middle of commands.
+fn Realm.note_ask(mut r: Realm) {
+    r.is_asked = true
+    // A frame that was to come right after a slow one leaves room for them.
+    if r.frame_at is .Some(at) && at > r.time.now && r.framed_at >= next_beat(r.last_frame, r.last_frame, true) { r.frame_at = .None }
+}
 
 /// Whether a frame is put off that input must not go ahead of. It then comes with the next turn.
 pub fn end_put_off(h: Host) -> bool { h.realm({ mut r => r.puts_off_check() && { r.check_at = .Some(0); true } }) == .Some(true) }
@@ -794,8 +827,36 @@ priv fn read_clock(h: Host) needs { std.sys.Clock } {
 }
 
 priv fn begin_moment(h: Host) {
-    let .Some(now) = h.realm({ mut r => r.now_ms() }) else { return }
+    let .Some(now) = h.realm() { mut r =>
+        r.moment_at = r.time.now
+        r.now_ms()
+    } else { return }
     let _ = h.page.with({ mut p => p.set_time(now) })
+}
+
+/// The same for a driver's command. In Chromium what moves stands still between two frames. Here each of the commands that
+/// fill a field made the styles of all that moves twice.
+priv fn follow_moment(h: Host) {
+    let is_fresh = h.realm({ mut r => !r.time.stepped && r.time.now < r.moment_at + FRAME }) == .Some(true)
+    if is_fresh && h.page.with({ mut p => p.moves() }) == .Some(true) { return }
+    begin_moment(h)
+}
+
+/// A display shows all documents of a page at once, so those that want a frame have it along with this one, which begins at
+/// `clock`. Each of them has a beat of its own, as its time began with it. One that had its frame since the middle
+/// between this one and the last waits for the next.
+priv fn gather_frames(h: Host, clock: u64) {
+    let before = h.realm({ mut r => if r.time.stepped { Option.None } else { Option.Some(std.mem.replace(mut r.began_at, clock)) } }) ?? .None
+    let .Some(last) = before else { return }
+    let top = topmost(h)
+    if top.group == h.group && is_alone(h) { return }
+    for x in family(top) {
+        if x.group == h.group { continue }
+        let _ = x.realm() { mut r =>
+            let now = r.time.read(clock)
+            if r.frame_at is .Some(at) && at > now && r.began_at <= last + clock.saturating_sub(last) / 2 { r.frame_at = .Some(now) }
+        }
+    }
 }
 
 /// What the pointer is over and `scroll` events come first. Then transitions and animations move, send
@@ -807,6 +868,7 @@ fn run_frame(h: Host) needs { Js, nt.text.Shaper, std.sys.Clock } {
         r.frame_at = .None
         r.frame_place = .None
         r.check_at = .None
+        r.is_asked = false
         r.in_frame = true
         r.quick = r.quick.saturating_sub(1)
         r.driven = r.driven.saturating_sub(1)

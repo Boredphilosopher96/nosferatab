@@ -164,10 +164,61 @@ class Plain final : public v8::String::ExternalOneByteStringResource {
 constexpr std::string_view kMap = "//# sourceMappingURL=";
 }  // namespace
 
+bool nt_line_of(std::string_view text, LineMarks *marks, size_t position, int *line, int *column) {
+  constexpr size_t kBlock = 4096, kMark = 4 * kBlock;
+  if (marks->is_odd) return false;
+  const auto *s = reinterpret_cast<const uint8_t *>(text.data());
+  size_t at = 0, units = 0, lines = 0, begin = 0;  // `begin` is where the line does
+  // Goes on from the last place noted before the position.
+  auto after = std::partition_point(marks->all.begin(), marks->all.end(), [&](const LineMark &m) { return m.units <= position; });
+  if (after != marks->all.begin()) {
+    const LineMark &m = after[-1];
+    at = m.at, units = m.units, lines = m.lines, begin = m.begin;
+  }
+  // Simple loops, which the compiler turns into vectors. A block at a time until the one with the position.
+  while (at + kBlock + 2 <= text.size()) {
+    uint32_t n = 0, ends = 0;
+    uint8_t odd = 0;
+    for (size_t i = at; i < at + kBlock; i++) {
+      n += uint32_t((s[i] & 0xc0) != 0x80) + uint32_t(s[i] >= 0xf0);
+      ends += s[i] == '\n';
+      odd |= uint8_t((s[i] == '\r') | ((s[i] == 0xe2) & (s[i + 1] == 0x80) & ((s[i + 2] & 0xfe) == 0xa8)));
+    }
+    if (odd) {
+      marks->is_odd = true;
+      return false;
+    }
+    if (units + n > position) break;
+    if (ends) {
+      size_t last = at + kBlock - 1, after = 0;
+      for (; s[last] != '\n'; last--) after += size_t((s[last] & 0xc0) != 0x80) + size_t(s[last] >= 0xf0);
+      begin = units + n - after;
+      lines += ends;
+    }
+    units += n;
+    at += kBlock;
+    if (at % kMark == 0 && (marks->all.empty() || marks->all.back().at < at)) marks->all.push_back({at, units, lines, begin});
+  }
+  for (; at < text.size() && units < position; at++) {
+    if (s[at] == '\r' || (s[at] == 0xe2 && at + 2 < text.size() && s[at + 1] == 0x80 && (s[at + 2] & 0xfe) == 0xa8)) return false;
+    units += size_t((s[at] & 0xc0) != 0x80) + size_t(s[at] >= 0xf0);
+    if (s[at] == '\n') lines++, begin = units;
+  }
+  if (units != position) return false;
+  *line = int(lines) + 1;
+  *column = int(position - begin) + 1;
+  return true;
+}
 size_t nt_code_length(const uint8_t *s, size_t len) {
   size_t end = len;
   while (end && (s[end - 1] == '\n' || s[end - 1] == '\r')) end--;
   size_t at = end;
+  // By blocks, as the last line can be all of a bundle: 2.8 ms for 4 MB otherwise.
+  for (; at >= 256; at -= 256) {
+    uint8_t hit = 0;
+    for (size_t i = at - 256; i < at; i++) hit |= s[i] == '\n';
+    if (hit) break;
+  }
   while (at && s[at - 1] != '\n') at--;
   if (end - at < 1024 || memcmp(s + at, kMap.data(), kMap.size())) return len;
   // Only where all of the line is the address, whatever comes before it: nothing here ends a text or a comment.

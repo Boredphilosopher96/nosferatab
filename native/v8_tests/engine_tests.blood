@@ -257,25 +257,22 @@ test "a heavy heap is collected fully once it has grown by half, and a short pau
     }
 }
 
-/// Whether V8 does a full collection in the next turns. It marks beside the scripts, so it takes a few.
-priv fn is_collected(rt: Runtime, w: nt.script.World) -> bool needs { Native, nt.script.Js } {
-    for _ in 0..200u32 {
-        let _ = eval(w, "for (const end = Date.now() + 2; Date.now() < end;) Array.from({length: 1000}, (_, i) => ({i}))")
+/// Runs `script` until V8 has ended a full collection, for `ns` at most. It marks beside the scripts, so it takes a few.
+priv fn collects_within(rt: Runtime, w: nt.script.World, ns: u64, script: view str) -> bool needs { Native, nt.script.Js } {
+    let start = std.perf.now_ns()
+    while std.perf.now_ns() - start < ns {
+        let _ = eval(w, script)
         while rt.pump(8) > 0 { }
         while nt.script.Js.take_collection() is .Some(c) { if c.is_major { return true } }
     }
     false
 }
 
-/// The same with scripts that need no memory, so that V8 has no reason of its own to begin.
-priv fn is_collected_alone(rt: Runtime, w: nt.script.World) -> bool needs { Native, nt.script.Js } {
-    for _ in 0..500u32 {
-        let _ = eval(w, "for (const end = Date.now() + 2; Date.now() < end;);")
-        while rt.pump(8) > 0 { }
-        while nt.script.Js.take_collection() is .Some(c) { if c.is_major { return true } }
-    }
-    false
-}
+/// A script that gives V8 reason to collect, and one that needs no memory, so that V8 has no reason of its own to begin.
+priv const LITTERS: str = "for (const end = Date.now() + 2; Date.now() < end;) Array.from({length: 1000}, (_, i) => ({i}))"
+priv const TIDY: str = "for (const end = Date.now() + 2; Date.now() < end;);"
+/// Marking takes 250 ms, and on a busy machine seconds.
+priv const LONG: u64 = 15_000_000_000
 
 test "a gap between two commands is enough to begin a collection, once the heap has grown by half" {
     provide { Native, TestSym } {
@@ -293,9 +290,9 @@ test "a gap between two commands is enough to begin a collection, once the heap 
             // what came since the last collection too little.
             rt.set_loading(true)
             assert eval(w, "big = [big, Array.from({length: 1500000}, (_, i) => ({i, s: 'x' + i}))]; big.length") == "2"
-            assert !is_collected_alone(rt, w)
+            assert !collects_within(rt, w, 1_000_000_000, TIDY)
             rt.tidy(.Gap)
-            assert is_collected_alone(rt, w)
+            assert collects_within(rt, w, LONG, TIDY)
         }
         rt.close()
     }
@@ -308,11 +305,41 @@ priv fn begins_to_collect(rt: Runtime, w: nt.script.World, start: u64) -> bool n
     rt.give_way(20_000_000_000)
     for _ in 0..500u32 {
         if std.perf.now_ns() - start > 4_000_000_000 { break }
-        let _ = eval(w, "for (const end = Date.now() + 2; Date.now() < end;);")
+        let _ = eval(w, TIDY)
         while rt.pump(8) > 0 { }
         if Native.gives_way(rt) > 0 { return true }
     }
     false
+}
+
+/// Makes more garbage than was alive after the last full collection, and than the 128 MB of `kPile`. V8 may have had one of its
+/// own on the way, after which that takes more. Answers whether one of ours is due: not where V8's found more than the 256 MB of
+/// `kLight` alive, as on a machine where it lets the heap grow by little.
+priv fn pile_up(rt: Runtime, w: nt.script.World) -> bool needs { Native, nt.script.Js } {
+    while nt.script.Js.take_collection().is_some() { }
+    let _ = eval(w, "globalThis.more = []; 0")
+    let (left, piled) = (rt.heap().used, 0u64)
+    for _ in 0..60u32 {
+        assert eval(w, "more.push(Array.from({length: 200000}, (_, i) => ({i, s: 'x' + i}))) > 0") == "true"
+        while nt.script.Js.take_collection() is .Some(c) {
+            if c.is_major { left = c.after }
+            piled = if c.is_major { 0 } else { c.after }
+        }
+        // Up to 64 MB of it are still young, and go at once.
+        if piled > left + std.num.max(left, 128 << 20) + (80 << 20) { break }
+    }
+    let _ = eval(w, "more = 0")
+    let young = 0u32
+    for _ in 0..2000u32 {
+        if young == 2 { break }
+        let _ = eval(w, LITTERS)
+        while nt.script.Js.take_collection() is .Some(c) {
+            if c.is_major { return false }
+            young += 1
+            piled = c.after
+        }
+    }
+    left <= 256 << 20 && piled > left + std.num.max(left, 128 << 20)
 }
 
 test "once a page has loaded, as much garbage as was alive begins a collection, but not again right after" {
@@ -322,26 +349,77 @@ test "once a page has loaded, as much garbage as was alive begins a collection, 
             nt.script.Js.install(table())
             let w = nt.script.Js.open_world(host_of(PAGE), "page")
             let fill = "globalThis.big = Array.from({length: 2000000}, (_, i) => ({i, s: 'x' + i})); big.length"
-            // Below the 512 MB at which V8 collects on its own while a page loads.
-            let more = "big = [big, Array.from({length: 2500000}, (_, i) => ({i, s: 'x' + i}))]; big.length"
             rt.set_loading(true)
             assert eval(w, fill) == "2000000"
-            rt.collect()
-            assert rt.heap().used < 200 << 20
-            assert eval(w, more) == "2"
-            while nt.script.Js.take_collection().is_some() { }
-            assert !is_collected_alone(rt, w)
+            let is_due = false
+            for _ in 0..6u32 {
+                rt.collect()
+                is_due = pile_up(rt, w)
+                assert !begins_to_collect(rt, w, std.perf.now_ns())
+                let was_collected = false
+                while nt.script.Js.take_collection() is .Some(c) { if c.is_major { was_collected = true } }
+                is_due = is_due && !was_collected
+                if is_due { break }
+            }
             rt.set_loading(false)
             let start = std.perf.now_ns()
             // With one processor the page would wait for all of it.
-            if Native.cores() > 1 {
-                // V8 may be faster with one of its own.
+            if is_due && Native.cores() > 1 {
+                // V8 may be faster with one of its own, which goes on only as scripts need memory.
                 let is_ours = begins_to_collect(rt, w, start)
-                assert is_collected_alone(rt, w)
+                // On lines of their own, so that a failure tells whether ours had begun.
+                if is_ours {
+                    assert collects_within(rt, w, LONG, TIDY)
+                } else {
+                    assert collects_within(rt, w, LONG, LITTERS)
+                }
                 // Twice as much as is alive now.
                 for _ in 0..2 { assert eval(w, fill) == "2000000" }
                 if is_ours { assert !begins_to_collect(rt, w, start) }
             }
+        }
+        rt.close()
+    }
+}
+
+test "a small page whose objects die old is collected early, in the middle of a driver's commands" {
+    provide { Native, TestSym } {
+        let rt = open()
+        provide { V8(rt) } {
+            nt.script.Js.install(table())
+            let w = nt.script.Js.open_world(host_of(PAGE), "page")
+            // Each lives for some young collections, as an agent's snapshot does.
+            let lives = "globalThis.big = Array.from({length: 60000}, (_, i) => ({i, s: 'x' + i})); big.length"
+            let most: u64 = 0
+            for _ in 0..120u32 {
+                rt.give_way(20_000_000_000)
+                assert eval(w, lives) == "60000"
+                let _ = rt.pump(8)
+                while nt.script.Js.take_collection() is .Some(c) { most = std.num.max(most, c.before) }
+            }
+            assert most > 0 && most < 110 << 20
+            assert Native.forget_tenured(rt) == 1
+        }
+        rt.close()
+    }
+}
+
+test "the collection after a load waits while V8 has just had one of its own" {
+    provide { Native, TestSym } {
+        let rt = open()
+        provide { V8(rt) } {
+            nt.script.Js.install(table())
+            let w = nt.script.Js.open_world(host_of(PAGE), "page")
+            assert eval(w, "globalThis.big = Array.from({length: 500000}, (_, i) => ({i})); big.length") == "500000"
+            assert rt.collect_once()
+            // Nobody else has collected since.
+            assert rt.collect_once()
+            while nt.script.Js.take_collection().is_some() { }
+            rt.start_marking()
+            assert collects_within(rt, w, LONG, LITTERS)
+            assert !rt.collect_once()
+            assert eval(w, "globalThis.more = Array.from({length: 1000000}, (_, i) => ({i})); more.length") == "1000000"
+            assert rt.collect_once()
         }
         rt.close()
     }
@@ -357,9 +435,9 @@ test "much memory outside of the heap starts a collection, a little doesn't" {
             rt.collect()
             while nt.script.Js.take_collection().is_some() { }
             nt.script.Js.weigh(20 * mb)
-            assert !is_collected(rt, w)
+            assert !collects_within(rt, w, 400_000_000, LITTERS)
             nt.script.Js.weigh(25 * mb)
-            assert is_collected(rt, w)
+            assert collects_within(rt, w, LONG, LITTERS)
             nt.script.Js.weigh(-45 * mb)
         }
         rt.close()

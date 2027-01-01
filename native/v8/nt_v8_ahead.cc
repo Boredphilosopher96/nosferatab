@@ -10,6 +10,8 @@
 // like the pointer in it.
 void nt_streamed_source(void *self, v8::ScriptCompiler::FlexibleExternalSourceStream *stream)
     NT_SYMBOL("_ZN2v814ScriptCompiler14StreamedSourceC1ENSt4__Cr10unique_ptrINS0_28FlexibleExternalSourceStreamENS2_14default_deleteIS4_EEEE");
+v8::ScriptCompiler::ConsumeCodeCacheTask *nt_consume_code(v8::Isolate *iso, v8::ScriptCompiler::CachedData *code)
+    NT_SYMBOL("_ZN2v814ScriptCompiler35StartConsumingCodeCacheOnBackgroundEPNS_7IsolateENSt4__Cr10unique_ptrINS0_10CachedDataENS3_14default_deleteIS5_EEEE");
 // The languages that `Intl` knows for numbers and for dates. V8 finds out once, which takes 10 to 20 ms, and
 // whoever comes meanwhile waits for it.
 const void *nt_number_locales() NT_SYMBOL("_ZN2v88internal14JSNumberFormat19GetAvailableLocalesEv");
@@ -21,12 +23,12 @@ using Compiler = v8::ScriptCompiler;
 // The text of one script in one piece.
 class Text final : public Compiler::FlexibleExternalSourceStream {
  public:
-  explicit Text(std::string_view utf8) : from_(utf8) {}
+  explicit Text(std::string_view utf8, bool is_ascii = false) : from_(utf8), is_ascii_(is_ascii) {}
   Chunk GetNextChunk() override {
     using Encoding = Compiler::FlexibleExternalSourceStream::ChunkEncoding;
     if (given_) return Chunk(nullptr, length_, 0, Encoding::kOneByte);
     given_ = true;
-    if (std::all_of(from_.begin(), from_.end(), [](char c) { return !(c & 0x80); })) {
+    if (is_ascii_ || std::all_of(from_.begin(), from_.end(), [](char c) { return !(c & 0x80); })) {
       length_ = from_.size();
       return Chunk(reinterpret_cast<const uint8_t *>(from_.data()), 0, length_, Encoding::kOneByte);
     }
@@ -83,9 +85,23 @@ class Text final : public Compiler::FlexibleExternalSourceStream {
   std::string_view from_;
   std::vector<uint16_t> wide_;
   size_t length_ = 0;
+  bool is_ascii_ = false;
   bool given_ = false;
 };
 }  // namespace
+
+std::function<bool(int)> nt_bundle_modules(std::string_view text) {
+  auto t = std::make_shared<Text>(text);
+  t->GetNextChunk();
+  return [t](int at) { return t->is_module(at); };
+}
+bool nt_looks_bundled(std::string_view text) {
+  // A bundle begins with little else than its modules.
+  Text t(text.substr(0, 64 << 10));
+  for (size_t at = 0; (at = text.find('(', at)) < 64 << 10; at++)
+    if (t.is_module(int(at))) return true;
+  return false;
+}
 
 struct Ahead {
   enum State { kQueued = 1, kRunning, kDone };  // as nt_v8_is_ahead tells
@@ -97,15 +113,30 @@ struct Ahead {
   alignas(Compiler::StreamedSource) unsigned char room[sizeof(Compiler::StreamedSource)];
   Compiler::ScriptStreamingTask *task = nullptr;
   State state = kQueued;  // guarded by the queue's lock
+  v8::Isolate *iso;
+  bool looks;     // whether there may be bytecode
+  Bytecode code;  // then no task ran
+  std::chrono::steady_clock::time_point born = std::chrono::steady_clock::now();
 
   Compiler::StreamedSource *source() { return reinterpret_cast<Compiler::StreamedSource *>(room); }
-  Ahead(v8::Isolate *iso, uint64_t i, bool m, std::shared_ptr<const SharedText> s, std::string_view t) : id(i), module(m), shared(std::move(s)), own(shared ? std::string_view() : t) {
+  Ahead(v8::Isolate *iso, uint64_t i, bool m, std::shared_ptr<const SharedText> s, std::string_view t, bool is_noted) : id(i), module(m), shared(std::move(s)), own(shared ? std::string_view() : t), iso(iso), looks(nt_has_code()) {
     text = shared ? std::string_view(shared->bytes).substr(0, shared->code) : own;
-    auto *stream = new Text(text);
+    auto *stream = new Text(text, shared && shared->is_ascii);
     nt_streamed_source(room, stream);
-    task = Compiler::StartStreaming(iso, source(), m ? v8::ScriptType::kModule : v8::ScriptType::kClassic, Compiler::kConsumeCompileHints, [](int at, void *t) { return static_cast<Text *>(t)->is_module(at); }, stream);
+    auto type = m ? v8::ScriptType::kModule : v8::ScriptType::kClassic;
+    // V8 can't both take hints and note what ran.
+    task = is_noted && !nt_looks_bundled(text) ? Compiler::StartStreaming(iso, source(), type, Compiler::kProduceCompileHints)
+                                               : Compiler::StartStreaming(iso, source(), type, Compiler::kConsumeCompileHints, [](int at, void *t) { return static_cast<Text *>(t)->is_module(at); }, stream);
+  }
+  // Without it, V8 compiles.
+  void run() {
+    if (looks) code = nt_find_code(shared ? std::string_view(shared->bytes) : text, module);
+    if (!code.len) return task->Run();
+    code.task = nt_consume_code(iso, nt_saved_code(code.bytes.get(), code.len));
+    if (code.task) code.task->Run();
   }
   ~Ahead() {
+    delete code.task;
     delete task;
     source()->~StreamedSource();
   }
@@ -120,7 +151,14 @@ struct Queue {
   std::deque<Ahead *> jobs;
   bool numbers = false, dates = false;  // a script will want them
   bool had_numbers = false, had_dates = false;
-  int threads = 0;
+  int threads = 0, busy = 0;  // all, and those at work
+
+  // Whether a thread is about to take it. It mostly begins within 100 us, so a page that didn't wait for it
+  // compiled the script a second time.
+  bool is_next(const Ahead *a) const {
+    auto i = std::find(jobs.begin(), jobs.end(), a);
+    return i != jobs.end() && i - jobs.begin() < threads - busy;
+  }
 };
 // None on a single core, where one made the first page of a large app 6% slower.
 int most_threads() {
@@ -132,10 +170,36 @@ Queue &queue() {
   return *q;
 }
 bool start_thread();
+// Whether the file is a bundle that starts an app: it has modules, and a function or a call behind them. Others leave their
+// modules for later, as `(self.chunks=self.chunks||[]).push([[1],{2:(e,t,n)=>{…}}]);` does.
+bool starts_modules(std::string_view text) {
+  if (!nt_looks_bundled(text)) return false;
+  text = text.substr(text.size() - std::min<size_t>(text.size(), 300));
+  text = text.substr(0, text.rfind("\n//#"));
+  auto trim = [&](std::string_view what) { text = text.substr(0, text.find_last_not_of(what) + 1); };
+  trim("\n; ");
+  if (!text.ends_with("}])")) return true;
+  text.remove_suffix(3);
+  trim("\n ,");
+  return !text.ends_with('}');
+}
 // Has another thread get ready for what the script names, while this one compiles.
 void look_for_locales(Queue &q, std::string_view text) {
-  bool numbers = text.find("NumberFormat") != text.npos || text.find("toLocaleString") != text.npos;
-  bool dates = text.find("DateTimeFormat") != text.npos || text.find("toLocaleDateString") != text.npos;
+  // All four names have `For` or `Loc` in them. Looking for each in the whole text took 2 ms for 4 MB, a tenth of that now.
+  bool numbers = false, dates = false;
+  constexpr size_t kBlock = 4096, kLongest = 18;
+  for (size_t at = 0; at + kLongest < text.size() && !(numbers && dates); at += kBlock) {
+    const char *s = text.data() + at;
+    size_t n = std::min(kBlock, text.size() - at - 2);
+    unsigned char hit = 0;
+    for (size_t i = 0; i < n; i++) hit |= (s[i + 1] == 'o') & (((s[i] == 'F') & (s[i + 2] == 'r')) | ((s[i] == 'L') & (s[i + 2] == 'c')));
+    if (!hit) continue;
+    size_t from = at - std::min(at, kLongest);
+    std::string_view near = text.substr(from, at + kBlock + kLongest - from);
+    auto has = [&](std::string_view name) { return near.find(name) != near.npos; };
+    numbers = numbers || has("NumberFormat") || has("toLocaleString");
+    dates = dates || has("DateTimeFormat") || has("toLocaleDateString");
+  }
   std::lock_guard<std::mutex> hold(q.lock);
   q.numbers |= numbers && !std::exchange(q.had_numbers, q.had_numbers || numbers);
   q.dates |= dates && !std::exchange(q.had_dates, q.had_dates || dates);
@@ -148,19 +212,23 @@ void *work(void *) {
     if (q.jobs.empty()) {
       auto find = std::exchange(q.numbers, false) ? nt_number_locales : nt_date_locales;
       if (find == nt_date_locales) q.dates = false;
+      q.busy++;
       hold.unlock();
       find();
       hold.lock();
+      q.busy--;
       continue;
     }
     Ahead *a = q.jobs.front();
     q.jobs.pop_front();
     a->state = Ahead::kRunning;
+    q.busy++;
     hold.unlock();
     look_for_locales(q, a->text);
-    a->task->Run();
+    a->run();
     hold.lock();
     a->state = Ahead::kDone;
+    q.busy--;
     q.done.notify_all();
   }
   q.threads--;
@@ -191,8 +259,11 @@ bool withdraw(Ahead *a) {
 constexpr size_t kMostText = 32 << 20;
 }  // namespace
 
-void nt_ahead_forget(nt_v8_rt *rt) {
-  std::erase_if(rt->ahead, [](Ahead *a) { return withdraw(a) && (delete a, true); });
+void nt_ahead_forget(nt_v8_rt *rt, bool only_old) {
+  // Which page a script is for isn't known here. When a frame closes, those of the page around it are about to run,
+  // and it compiled them again.
+  auto old = std::chrono::steady_clock::now() - std::chrono::seconds(3);
+  std::erase_if(rt->ahead, [&](Ahead *a) { return (!only_old || a->born < old) && withdraw(a) && (delete a, true); });
 }
 void nt_ahead_end(nt_v8_rt *rt) {
   if (rt->ahead.empty()) return;
@@ -209,7 +280,7 @@ void nt_ahead_end(nt_v8_rt *rt) {
     nt_ahead_forget(rt);
   }
 }
-bool nt_ahead_take(nt_v8_rt *rt, const std::shared_ptr<const SharedText> &shared, std::string_view text, bool module, const std::function<void(v8::ScriptCompiler::StreamedSource *)> &use) {
+bool nt_ahead_take(nt_v8_rt *rt, const std::shared_ptr<const SharedText> &shared, std::string_view text, bool module, const std::function<void(v8::ScriptCompiler::StreamedSource *)> &use, Bytecode *code) {
   auto i = std::find_if(rt->ahead.begin(), rt->ahead.end(), [&](Ahead *a) { return a->module == module && a->shared == shared && (shared || a->text == text); });
   // This thread must not wait for one that still works, since that one may wait for a collection here.
   if (i == rt->ahead.end()) return false;
@@ -221,23 +292,39 @@ bool nt_ahead_take(nt_v8_rt *rt, const std::shared_ptr<const SharedText> &shared
   }
   rt->ahead.erase(i);
   bool is_done = a->state == Ahead::kDone;
-  if (is_done) use(a->source());
+  bool is_code = is_done && a->code.len;
+  if (is_code) {
+    *code = std::move(a->code);
+    a->code.task = nullptr;
+  } else if (is_done) {
+    use(a->source());
+  }
   delete a;
-  return is_done;
+  return is_done && !is_code;
 }
 
+// What tells V8 to compile the modules of a bundle with it, or nothing where nobody would start them.
+std::shared_ptr<void> nt_bundle_hints(nt_v8_rt *rt, std::string_view text, bool is_ascii, bool (**ask)(int, void *)) {
+  if (rt->has_company ? !nt_looks_bundled(text) : !starts_modules(text)) return nullptr;
+  *ask = [](int at, void *t) { return static_cast<Text *>(t)->is_module(at); };
+  auto t = std::make_shared<Text>(text, is_ascii);
+  t->GetNextChunk();
+  return t;
+}
 // `name` is that of nt_v8_text_keep, or 0.
 static void start_ahead(nt_v8_rt *rt, uint64_t id, uint64_t name, const uint8_t *text, size_t len, const uint8_t *url, size_t url_len, int32_t module) {
-  // Scripts with bytecode from an earlier run don't need it, and a recording wants to know what ran.
-  if (most_threads() < 1 || len < NT_V8_LONG_SCRIPT || nt_recording() || nt_v8_code_wanted(rt, len, url, url_len, 1, module)) return;
+  // A recording wants to know what ran.
+  if (most_threads() < 1 || len < NT_V8_LONG_SCRIPT || nt_recording()) return;
   std::string_view from(reinterpret_cast<const char *>(url), url_len);
   if (rt->known.has(from, module)) return;
+  // It came before its element did.
+  for (const Ahead *a : rt->ahead) if (a->id == id) return;
   Enter e(rt);
   // What nobody came for.
   size_t all = len;
   for (Ahead *a : rt->ahead) all += a->text.size();
   if (all > kMostText) nt_ahead_forget(rt);
-  auto *a = new Ahead(rt->iso, id, module, name ? nt_kept_text(rt, name) : nt_share_text(rt, text, len), {reinterpret_cast<const char *>(text), len});
+  auto *a = new Ahead(rt->iso, id, module, name ? nt_kept_text(rt, name) : nt_share_text(rt, text, len), {reinterpret_cast<const char *>(text), len}, nt_is_noted(from));
   if (!a->task) { delete a; return; }
   rt->ahead.push_back(a);
   Queue &q = queue();
@@ -256,14 +343,23 @@ int32_t nt_v8_is_bundled(const uint8_t *text, size_t len, int32_t at) {
   t.GetNextChunk();
   return t.is_module(at);
 }
-int32_t nt_v8_is_ahead(nt_v8_rt *rt, uint64_t id, uint32_t wait_us) {
+// For both of those below. `mine` is the page's own question, which needs the script next.
+static int32_t ask_ahead(nt_v8_rt *rt, uint64_t id, uint32_t wait_us, bool mine) {
   for (Ahead *a : rt->ahead) {
     if (a->id != id) continue;
     Queue &q = queue();
     std::unique_lock<std::mutex> hold(q.lock);
-    if (wait_us && a->state == Ahead::kRunning) q.done.wait_for(hold, std::chrono::microseconds(wait_us));
-    return a->state;
+    // Nobody has begun it. A thread would compile all modules while the page waits, 18 ms more for 4 MB of which few run.
+    // So the page compiles it, and then what runs.
+    if (mine && a == rt->ahead.front() && a->state == Ahead::kQueued && !starts_modules(a->text)) std::erase(q.jobs, a);
+    auto state = [&] { return a->state == Ahead::kQueued && q.is_next(a) ? Ahead::kRunning : a->state; };
+    if (wait_us && state() == Ahead::kRunning) q.done.wait_for(hold, std::chrono::microseconds(wait_us));
+    return state();
   }
   return 0;
 }
+int32_t nt_v8_is_ahead(nt_v8_rt *rt, uint64_t id, uint32_t wait_us) { return ask_ahead(rt, id, wait_us, false); }
+int32_t nt_v8_waits_for_ahead(nt_v8_rt *rt, uint64_t id, uint32_t wait_us) { return ask_ahead(rt, id, wait_us, true) == Ahead::kRunning; }
+void nt_v8_has_company(nt_v8_rt *rt, int32_t yes) { rt->has_company = yes != 0; }
+int32_t nt_v8_starts_modules(const uint8_t *text, size_t len) { return starts_modules({reinterpret_cast<const char *>(text), len}); }
 }

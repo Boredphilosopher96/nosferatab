@@ -54,13 +54,14 @@ namespace {
 // The internal fields of a wrapper. kSelf has the place of its Identity in a table of ours, since V8
 // looks up a pointer in a table of its own, by a call that is not inlined. kNext is the next wrapper in
 // the ring of its tree, and kHeld the values kept on it: a Shelf, or the value itself while a node has only
-// one. kNode has what the shortest answers need, see near. kOwn has the node's
+// one. kNode has what the shortest answers need, see near. In a MutationRecord kNext and kNode have `addedNodes` and
+// `removedNodes` once a script has asked for them, and in a list of the shim kNext has its only node, or null, see own_list. kOwn has the node's
 // `style`, once a script has asked for it.
 // The `style` and the `classList` of a node are of the shim alone: they have no identity, the node in kHeld, and their
 // Own in kOwn. The first keeps the second in kNext. What `getComputedStyle` answers is one too, a new one each time,
 // which nothing keeps, with the pseudo-element in kNext if it has one. So is a DOMRect that the host answers with, but it has no node: its four doubles are the bytes of
 // a string in kNext, since V8 finds no other so small thing to keep them in at once.
-enum Own { kOwnStyle = 1, kOwnClasses = 2, kOwnComputed = 3, kOwnRect = 4 };
+enum Own { kOwnStyle = 1, kOwnClasses = 2, kOwnComputed = 3, kOwnRect = 4, kOwnList = 5 };
 enum { kSelf, kNext, kHeld, kNode, kOwn, kFields };
 // The id of the page's document among its nodes.
 constexpr uint32_t kDocument = 1;
@@ -310,7 +311,7 @@ inline bool is_own(Local<v8::Object> o) { uint32_t n; return field(o, kOwn, &n);
 inline bool is_own(Local<v8::Object> o, Own what) { uint32_t n; return field(o, kOwn, &n) && n == what; }
 // The node of such an object, or NULL once its world is closed.
 const Identity *own_owner(v8::Isolate *iso, Local<v8::Object> o) {
-  if (is_own(o, kOwnRect)) return nullptr;
+  if (is_own(o, kOwnRect) || is_own(o, kOwnList)) return nullptr;
   return identity(iso, o->GetInternalField(kHeld).As<Value>().As<v8::Object>());
 }
 // Whether this is the interface of styles, as far as one is of the shim.
@@ -523,7 +524,7 @@ Local<Value> prepare(World *w, uint32_t iface) {
   Local<v8::Script> script;
   Local<v8::Function> own;
   Local<Value> f, r;
-  if (nt_str(iso, k.setup.data(), k.setup.size()).ToLocal(&source) && v8::Script::Compile(cx, source).ToLocal(&script) && script->Run(cx).ToLocal(&f) &&
+  if (nt_str(iso, k.setup.data(), k.setup.size()).ToLocal(&source) && !(script = nt_own_script(rt, cx, source, {reinterpret_cast<const char *>(k.setup.data()), k.setup.size()})).IsEmpty() && script->Run(cx).ToLocal(&f) &&
       f->IsFunction() && template_of(rt, iface)->GetFunction(cx).ToLocal(&own)) {
     Local<v8::Function> maker, named;
     if (!v8::Function::New(cx, add_clonable).ToLocal(&maker) || !v8::Function::New(cx, interface_named).ToLocal(&named)) return {};
@@ -1950,16 +1951,76 @@ inline bool has_list(const Loan &t, Local<v8::Object> self) {
   uint32_t at;
   return field(self, kSelf, &at) && at == t.list_at;
 }
+// The only node of a list that own_list made, or null. Empty for other lists.
+inline Local<Value> own_only(Local<v8::Object> self) {
+  return is_wrapper(self) && is_own(self, kOwnList) ? self->GetInternalField(kNext).As<Value>() : Local<Value>();
+}
 void length_called(const v8::FunctionCallbackInfo<Value> &info) {
   const Loan &t = static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0))->loan;
+  if (Local<Value> only = own_only(info.This()); !only.IsEmpty()) return info.GetReturnValue().Set(uint32_t(!only->IsNull()));
   if (!has_list(t, info.This())) return member_called(info);
   info.GetReturnValue().Set(uint32_t(t.list_count));
 }
 void item_called(const v8::FunctionCallbackInfo<Value> &info) {
   const Loan &t = static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0))->loan;
+  if (Local<Value> only = own_only(info.This()); !only.IsEmpty() && info.Length()) {
+    uint32_t i;
+    if (!info[0]->Uint32Value(info.GetIsolate()->GetCurrentContext()).To(&i)) return;
+    return i ? info.GetReturnValue().SetNull() : info.GetReturnValue().Set(only);
+  }
   if (!info.Length() || !info[0]->IsUint32() || !has_list(t, info.This())) return member_called(info);
   uint32_t i = info[0].As<v8::Uint32>()->Value();
   if (!answer_node(*t.owner, i < t.list_count ? t.list[size_t(i) * t.step] : 0, info)) member_called(info);
+}
+
+// `addedNodes` or `removedNodes` with one node at most, which is all that most records have. Empty if the host has to make
+// it, since the node has no wrapper yet or there are more.
+Local<v8::Object> own_blank(World *, Own);
+Local<v8::Object> own_list(World *w, const nt_v8_change &r, bool added) {
+  v8::Isolate *iso = w->rt->iso;
+  Local<Value> only = v8::Null(iso);
+  if (uint32_t count = added ? r.came : r.went) {
+    const Wrapper *known = count == 1 && r.only.id ? wrapper_at(w, r.only) : nullptr;
+    if (!known) return {};
+    only = known->handle.Get(iso);
+  }
+  Local<v8::Object> o = own_blank(w, kOwnList);
+  if (!o.IsEmpty()) o->SetInternalField(kNext, only);
+  return o;
+}
+// What a MutationRecord says for good, from nt_v8_records. An editor asks each for its target five times and more, and
+// a question to the host would also end the loan, which the questions about the target need.
+template <uint32_t Op>
+void record_called(const v8::FunctionCallbackInfo<Value> &info) {
+  v8::Isolate *iso = info.GetIsolate();
+  auto *rt = static_cast<nt_v8_rt *>(iso->GetData(0));
+  Local<v8::Object> self = info.This();
+  const Identity *who = identity(iso, self);
+  World *w = who ? rt->worlds[static_cast<const Wrapper *>(who)->world].get() : nullptr;
+  if (!w || who->id >= w->records.size()) return member_called(info);
+  constexpr bool is_list = Op == NT_V8_RECORD_ADDED || Op == NT_V8_RECORD_REMOVED;
+  if constexpr (is_list) {
+    constexpr int place = Op == NT_V8_RECORD_ADDED ? kNext : kNode;
+    if (Local<Value> v = self->GetInternalField(place).As<Value>(); v->IsObject()) return info.GetReturnValue().Set(v);
+    Local<v8::Object> made = own_list(w, w->records[who->id], Op == NT_V8_RECORD_ADDED);
+    if (made.IsEmpty()) {
+      member_called(info);
+      if (Local<Value> v = info.GetReturnValue().Get(); v->IsObject()) made = v.As<v8::Object>(); else return;
+    }
+    self->SetInternalField(place, made);
+    info.GetReturnValue().Set(made);
+  } else if constexpr (Op == NT_V8_RECORD_TYPE) {
+    uint32_t type = w->records[who->id].type;
+    v8::Global<v8::String> &text = rt->record_types[type];
+    if (text.IsEmpty()) text.Reset(iso, literal(iso, type == 0 ? "childList" : type == 1 ? "attributes" : "characterData"));
+    info.GetReturnValue().SetNonEmpty(text);
+  } else {
+    const nt_v8_change &r = w->records[who->id];
+    nt_v8_node n = Op == NT_V8_RECORD_TARGET ? r.target : Op == NT_V8_RECORD_PREVIOUS ? r.previous : r.next;
+    if (!n.id) return info.GetReturnValue().SetNull();
+    if (const Wrapper *known = wrapper_at(w, n)) return info.GetReturnValue().SetNonEmpty(known->handle);
+    member_called(info);
+  }
 }
 
 // The host needs no objects of its own for `style` and `classList`: the node says everything, so this makes the object
@@ -1970,7 +2031,7 @@ Local<v8::Object> own_blank(World *w, Own what) {
   v8::Isolate *iso = rt->iso;
   v8::Global<v8::Object> &made = w->own[what - 1];
   if (made.IsEmpty()) {
-    const char *name = what == kOwnRect ? "DOMRect" : what == kOwnClasses ? "DOMTokenList" : "CSSStyleDeclaration";
+    const char *name = what == kOwnRect ? "DOMRect" : what == kOwnList ? "NodeList" : what == kOwnClasses ? "DOMTokenList" : "CSSStyleDeclaration";
     uint32_t &iface = rt->own_iface[what - 1];
     for (uint32_t i = 0; iface == UINT32_MAX; i++) if (rt->interfaces[i].name == name) iface = i;
     Local<v8::Object> pattern = new_object(w, iface);
@@ -2134,6 +2195,17 @@ void classes_got(const v8::FunctionCallbackInfo<Value> &info) {
 }
 // `classList.contains`, from the lent text of the attribute.
 inline bool is_space(uint8_t c) { return c == ' ' || (c >= '\t' && c <= '\r' && c != '\v'); }
+bool has_word(const Loan &t, const nt_v8_attr *a, const uint8_t *word, size_t len) {
+  if (!a) return false;
+  const uint8_t *at = t.values + a->at, *end = at + a->len;
+  bool has = false;
+  while (!has && size_t(end - at) >= len) {
+    has = !memcmp(at, word, len) && (at + len == end || is_space(at[len]));
+    while (at != end && !is_space(*at)) at++;
+    while (at != end && is_space(*at)) at++;
+  }
+  return has;
+}
 bool class_answer(const v8::FunctionCallbackInfo<Value> &info) {
   auto *rt = static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0));
   const Loan &t = rt->loan;
@@ -2151,21 +2223,80 @@ bool class_answer(const v8::FunctionCallbackInfo<Value> &info) {
     if (word[i] >= 0x80) return false;
     plain = plain && !is_space(word[i]);
   }
-  const nt_v8_attr *a = attribute(t, *n, rt->class_name);
-  bool has = false;
-  if (plain && a) {
-    const uint8_t *at = t.values + a->at, *end = at + a->len;
-    while (!has && size_t(end - at) >= len) {
-      has = !memcmp(at, word, len) && (at + len == end || is_space(at[len]));
-      while (at != end && !is_space(*at)) at++;
-      while (at != end && is_space(*at)) at++;
-    }
-  }
-  info.GetReturnValue().Set(has);
+  info.GetReturnValue().Set(plain && has_word(t, attribute(t, *n, rt->class_name), word, len));
   return true;
 }
 void class_asked(const v8::FunctionCallbackInfo<Value> &info) {
   if (!class_answer(info)) member_called(info);
+}
+// `querySelector` of a tag or a class, once the host knows it, where few nodes are below. Chart libraries ask each of their
+// shapes for a label that is not there. For more nodes the host has lists.
+// `teach`: the host should say what the text means.
+bool query_answer(const v8::FunctionCallbackInfo<Value> &info, bool &teach) {
+  constexpr int kMost = 32, kLongest = 64;
+  auto *rt = static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0));
+  const Loan &t = rt->loan;
+  const nt_v8_tree_node *n = lent_node(t, info.This());
+  if (!n || rt->waiting.count || t.rules & NT_V8_SPACED) return false;
+  Local<v8::String> text = info[0].As<v8::String>();
+  Names &all = t.owner->group->names;
+  if (text->Length() > kLongest) return false;
+  teach = all.asked.empty();
+  if (teach) return false;
+  int hash = text->GetIdentityHash();
+  const Names::Asked *known = &asked_row(all, text, hash);
+  // Plotly puts its selectors together anew for each call.
+  if (known->text.IsEmpty()) known = &asked_row(all, text->InternalizeString(rt->iso), hash);
+  const Names::Asked &row = *known;
+  teach = !row.wanted;
+  if (teach) return false;
+  uint8_t word[kLongest];
+  size_t len = size_t(text->Length());
+  text->WriteOneByte(rt->iso, 0, uint32_t(len), word);
+  bool classes = word[0] == '.';
+  // Each document has a mode, and in quirks mode classes ignore case.
+  if (classes && t.rules & (NT_V8_SEVERAL | NT_V8_QUIRKS)) return false;
+  const nt_v8_tree_node *at = n;
+  for (int i = 0; i < kMost; i++) {
+    if (at->first) at = &t.nodes[at->first];
+    else {
+      while (at != n && !at->next) at = &t.nodes[at->parent];
+      if (at == n) { info.GetReturnValue().SetNull(); return true; }
+      at = &t.nodes[at->next];
+    }
+    if (at->kind != kElementKind) continue;
+    bool hit;
+    if (classes) {
+      uint32_t whole = t.elements[at->data].class_name;
+      hit = whole && (whole == row.wanted || has_word(t, attribute(t, *at, rt->class_name), word + 1, len - 1));
+    } else {
+      hit = at->name == row.wanted;
+      if (at->flags & kPrefixed) return false;
+      if (!hit && at->ns != kHtmlNs && at->name >= row.bound) { teach = row.bound; return false; }
+    }
+    if (hit) return answer_node(*t.owner, uint32_t(at - t.nodes), info);
+  }
+  return false;
+}
+void query_called(const v8::FunctionCallbackInfo<Value> &info) {
+  auto *rt = static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0));
+  if (!info.Length() || !info[0]->IsString()) return member_called(info);
+  bool teach = false;
+  if (query_answer(info, teach)) return;
+  if (!teach) return member_called(info);
+  rt->asked_name = info[0].As<v8::String>()->InternalizeString(rt->iso);
+  member_called(info);
+  rt->asked_name = {};
+}
+// `removeProperty` of an element without any inline style, which D3 does for each style that it sets to null.
+void style_removed(const v8::FunctionCallbackInfo<Value> &info) {
+  auto *rt = static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0));
+  const Loan &t = rt->loan;
+  if (is_own(info.This(), kOwnStyle) && info.Length() && info[0]->IsString() && !rt->waiting.count && !(t.rules & NT_V8_SPACED)) {
+    const nt_v8_tree_node *n = lent_node(t, info.This()->GetInternalField(kHeld).As<Value>().As<v8::Object>());
+    if (n && n->kind == kElementKind && !t.elements[n->data].style && !attribute(t, *n, NT_V8_STYLE_NAME)) return info.GetReturnValue().SetEmptyString();
+  }
+  member_called(info);
 }
 // Members that need a little more of the lent tree than near_answer has.
 bool tree_answer(const v8::FunctionCallbackInfo<Value> &info, uint32_t op) {
@@ -2406,6 +2537,8 @@ v8::FunctionCallback callback_of(const Method &m) {
   if (m.op == NT_V8_CHECK_VISIBILITY && m.kind == NT_V8_METHOD) return visible_asked;
   if (m.op == NT_V8_CONTAINS && m.kind == NT_V8_METHOD) return contains_called;
   if (m.op == NT_V8_GET_BY_ID && m.kind == NT_V8_METHOD) return id_called;
+  if (m.op == NT_V8_QUERY && m.kind == NT_V8_METHOD) return query_called;
+  if (m.op == NT_V8_STYLE_REMOVE && m.kind == NT_V8_METHOD) return style_removed;
   if (m.op == NT_V8_MATCHES && m.kind == NT_V8_METHOD) return tag_asked<false>;
   if (m.op == NT_V8_CLOSEST && m.kind == NT_V8_METHOD) return tag_asked<true>;
   if (m.op == NT_V8_GET_ROOT_NODE && m.kind == NT_V8_METHOD) return tree_called<NT_V8_GET_ROOT_NODE>;
@@ -2413,6 +2546,12 @@ v8::FunctionCallback callback_of(const Method &m) {
   if (m.op == NT_V8_NOW && m.kind == NT_V8_METHOD) return now_called;
   if (m.op == NT_V8_LISTEN && m.kind == NT_V8_METHOD) return listen_called;
   if (m.kind == NT_V8_GETTER) switch (m.op) {
+    case NT_V8_RECORD_TYPE: return record_called<NT_V8_RECORD_TYPE>;
+    case NT_V8_RECORD_TARGET: return record_called<NT_V8_RECORD_TARGET>;
+    case NT_V8_RECORD_ADDED: return record_called<NT_V8_RECORD_ADDED>;
+    case NT_V8_RECORD_REMOVED: return record_called<NT_V8_RECORD_REMOVED>;
+    case NT_V8_RECORD_PREVIOUS: return record_called<NT_V8_RECORD_PREVIOUS>;
+    case NT_V8_RECORD_NEXT: return record_called<NT_V8_RECORD_NEXT>;
     case NT_V8_NODE_VALUE: return value_got;
     case NT_V8_TEXT_CONTENT: return size_got;
     case NT_V8_SHADOW_ROOT: return tree_called<NT_V8_SHADOW_ROOT>;
@@ -2813,6 +2952,10 @@ v8::Intercepted index_get(uint32_t i, const v8::PropertyCallbackInfo<Value> &inf
   bool computed = info.Data().As<v8::Uint32>()->Value() == rt->own_iface[kOwnComputed - 1] && is_own(info.Holder(), kOwnComputed);
   if (computed) {
     if (computed_name(rt, i, info.Holder(), info.GetReturnValue())) return v8::Intercepted::kYes;
+  } else if (Local<Value> only = own_only(info.Holder()); !only.IsEmpty()) {
+    if (i || only->IsNull()) return v8::Intercepted::kNo;
+    info.GetReturnValue().Set(only);
+    return v8::Intercepted::kYes;
   } else if (has_list(t, info.Holder())) {
     if (i >= t.list_count) return v8::Intercepted::kNo;
     if (answer_node(*t.owner, t.list[size_t(i) * t.step], info)) return v8::Intercepted::kYes;
@@ -2846,6 +2989,7 @@ void index_list(const v8::PropertyCallbackInfo<Value> &info) {
   Local<v8::Context> cx = iso->GetCurrentContext();
   Local<v8::Object> self = info.Holder();
   auto *rt = static_cast<nt_v8_rt *>(iso->GetData(0));
+  if (Local<Value> only = own_only(self); !only.IsEmpty()) return info.GetReturnValue().Set(v8::Array::New(iso, &only, !only->IsNull()));
   std::vector<Local<Value>> all;
   // The first call of the host lends the list. Another follows for each node that has no wrapper yet.
   for (uint32_t i = 0;; i++) {
@@ -3122,6 +3266,7 @@ void refuse(const Method &m, const v8::PropertyCallbackInfo<T> &info, const std:
 }
 template <class T>
 uint32_t list_length(World *w, const v8::PropertyCallbackInfo<T> &info) {
+  if (Local<Value> only = own_only(info.Holder()); !only.IsEmpty()) return !only->IsNull();
   Method *length = nullptr;
   for (int32_t i = info.Data().template As<v8::Int32>()->Value(); i >= 0 && !length; i = w->rt->interfaces[size_t(i)].parent)
     for (Method *m : w->rt->interfaces[size_t(i)].members)
@@ -3433,16 +3578,26 @@ std::string terms_in(v8::Isolate *iso, const World *w, Local<v8::Data> options) 
   Local<v8::PrimitiveArray> a = options.As<v8::PrimitiveArray>();
   if (a->Length() != 1 || !a->Get(iso, 0)->IsNumber()) return "";
   double place = -a->Get(iso, 0).As<v8::Number>()->Value();
-  if (!(place >= 1 && place <= double(w->terms.size()))) return "";
-  return std::string(1, '\0') + w->terms[size_t(place) - 1];
+  auto at = std::find_if(w->terms.begin(), w->terms.end(), [&](const auto &t) { return t.first == place; });
+  return at == w->terms.end() ? "" : std::string(1, '\0') + at->second;
 }
+constexpr uint32_t kTermPlaces = 256;
 // The place of the terms for the script that is compiled next, see World::terms. 0 for most, which have none.
 uint32_t next_terms(World *w) {
   std::string text = std::exchange(w->rt->terms, "");
   if (text.empty()) return 0;
-  auto at = std::find(w->terms.begin(), w->terms.end(), text);
-  if (at == w->terms.end()) at = w->terms.insert(at, std::move(text));
-  return uint32_t(at - w->terms.begin()) + 1;
+  for (const auto &[place, known] : w->terms)
+    if (known == text) return place;
+  auto &places = w->rt->term_places;
+  // A name for each address that a page writes into its `base` would fill the memory.
+  if (places.size() >= kTermPlaces) places.clear();
+  std::string kind = text.starts_with('\0') ? text : "nonce" + text.substr(std::min(text.find('\0'), text.size()));
+  uint32_t place = places.emplace(std::move(kind), uint32_t(places.size()) + 1).first->second;
+  auto is_taken = [&] { return std::any_of(w->terms.begin(), w->terms.end(), [&](const auto &t) { return t.first == place; }); };
+  // Two nonces in one page.
+  while (is_taken()) place += kTermPlaces;
+  w->terms.emplace_back(place, std::move(text));
+  return place;
 }
 // Below zero, as kOwnCode is above it.
 Local<v8::Data> options_of(v8::Isolate *iso, uint32_t terms) {
@@ -4262,13 +4417,14 @@ const intptr_t *references() {
     add(replace_called), add(frame_set), add(frame_query), add(frame_delete), add(frame_list), add(frame_define);
     add(window_name_set), add(window_name_delete), add(window_name_define), add(window_name_describe);
     add(window_number_get), add(window_number_set), add(window_number_delete), add(window_number_define), add(window_number_describe);
-    add(style_got), add(classes_got), add(style_called), add(style_asked), add(priority_asked), add(style_length_got), add(computed_got), add(class_asked), add(id_called), add(tag_asked<false>), add(tag_asked<true>), add(value_got), add(tree_called<NT_V8_GET_ROOT_NODE>), add(contains_called), add(tree_called<NT_V8_SHADOW_ROOT>), add(tree_called<NT_V8_DOCUMENT_ELEMENT>), add(tree_called<NT_V8_HEAD>), add(tree_called<NT_V8_BODY>), add(tree_called<NT_V8_ASSIGNED_SLOT>), add(tree_called<NT_V8_ACTIVE_ELEMENT>), add(visible_asked), add(tree_called<NT_V8_DEFAULT_VIEW>),
+    add(style_got), add(classes_got), add(style_called), add(style_asked), add(priority_asked), add(style_length_got), add(computed_got), add(class_asked), add(id_called), add(query_called), add(style_removed), add(tag_asked<false>), add(tag_asked<true>), add(value_got), add(tree_called<NT_V8_GET_ROOT_NODE>), add(contains_called), add(tree_called<NT_V8_SHADOW_ROOT>), add(tree_called<NT_V8_DOCUMENT_ELEMENT>), add(tree_called<NT_V8_HEAD>), add(tree_called<NT_V8_BODY>), add(tree_called<NT_V8_ASSIGNED_SLOT>), add(tree_called<NT_V8_ACTIVE_ELEMENT>), add(visible_asked), add(tree_called<NT_V8_DEFAULT_VIEW>),
         add(size_got), add(side_got), add(side_set), add(may_reach), add(foreign_list), add(foreign_frames);
     add(foreign_get<Local<v8::Name>>), add(foreign_set<Local<v8::Name>>), add(foreign_query<Local<v8::Name>>), add(foreign_describe<Local<v8::Name>>);
     add(foreign_get<uint32_t>), add(foreign_set<uint32_t>), add(foreign_query<uint32_t>), add(foreign_describe<uint32_t>);
     for (char c = '!'; c <= 'z'; c++)
       if (near_callback(c)) add(near_callback(c));
     for (const FastCall &f : fast_calls()) add(f.function.GetAddress()), add(f.function.GetTypeInfo());
+    add(record_called<NT_V8_RECORD_TYPE>), add(record_called<NT_V8_RECORD_TARGET>), add(record_called<NT_V8_RECORD_ADDED>), add(record_called<NT_V8_RECORD_REMOVED>), add(record_called<NT_V8_RECORD_PREVIOUS>), add(record_called<NT_V8_RECORD_NEXT>);
     add(same_called), add(now_called), add(next_called), add(listen_called);
     for (const v8::CFunction *f : {&type_call, &now_call}) add(f), add(f->GetAddress()), add(f->GetTypeInfo());
     r.push_back(0);
@@ -4483,7 +4639,7 @@ static Known *find_known(nt_v8_rt *rt, const std::shared_ptr<const SharedText> &
   }
   return nullptr;
 }
-static void know(nt_v8_rt *rt, std::shared_ptr<const SharedText> shared, std::string_view text, Local<v8::String> source, std::string_view url, uint32_t line, uint32_t terms, Local<v8::UnboundScript> script, Local<v8::UnboundModuleScript> module, uint32_t world) {
+static void know(nt_v8_rt *rt, std::shared_ptr<const SharedText> shared, std::string_view text, Local<v8::String> source, std::string_view url, uint32_t line, uint32_t terms, Local<v8::UnboundScript> script, Local<v8::UnboundModuleScript> module, uint32_t world, bool is_saved) {
   size_t units = size_t(source->Length());
   // V8 finds short scripts by itself.
   if (units < kLongScript && (nt_recording() || module.IsEmpty())) return;
@@ -4491,6 +4647,7 @@ static void know(nt_v8_rt *rt, std::shared_ptr<const SharedText> shared, std::st
   std::string own(shared ? std::string_view() : text);
   known.all.push_back({std::move(shared), std::move(own), std::string(url), line, terms, world, units, {}, v8::Global<v8::UnboundScript>(rt->iso, script), v8::Global<v8::UnboundModuleScript>(rt->iso, module)});
   if (nt_recording()) known.all.back().source.Reset(rt->iso, source);
+  known.all.back().is_saved = is_saved;
   known.by_url.emplace(known.all.back().url, std::prev(known.all.end()));
   known.units += units + kKnownCost;
   while (known.units > (nt_recording() ? kRecordedScripts : kKnownScripts)) known.forget_first();
@@ -4581,16 +4738,15 @@ void nt_v8_init(const uint8_t *flags, size_t flags_len, int32_t workers) {
     // Here for every way to start V8, since bytecode is only good for the settings that it was made with.
     // V8 begins with half a megabyte for new objects, so a page's own were copied by some small
     // collections before it closed. With 4 MB they are garbage by then. V8 takes the memory as it fills.
-    // Nothing goes straight to the old generation because its like lived long before. An app's data does
-    // until the next update. Once old, dead rows keep the new ones that they point to, and those get old
-    // too. V8 has dropped this by 16.1, so the flag goes at that pin.
+    // Objects whose like all lived go straight to the old generation, but only after three collections in a row
+    // that found garbage: see native/deps/v8/patches/pretenure-later.patch.
     // Pages that a collection empties go back to the system after 2 to 4 s, not 8 to 16. A busy page
     // collects every few seconds and would hold as many empty pages as full ones. See also nt_v8_empty_pool.
     // V8's threads would run a task each to free what they compiled with. The page's own thread does it as cheaply.
     // V8 remembers which functions it optimized, and does so again after 30 calls in each new frame, although code and
     // feedback of the last one are gone. A suite with a frame per file compiled the same functions 11 times over. So a
     // frame earns it anew, after 1,000 calls as on Android, not 400. Loops still count for themselves.
-    v8::V8::SetFlagsFromString("--min-semi-space-size=4 --no-allocation-site-pretenuring --memory-pool-timeout=2 --no-maglev-destroy-on-background "
+    v8::V8::SetFlagsFromString("--min-semi-space-size=4 --pretenuring-scavenges=3 --memory-pool-timeout=2 --no-maglev-destroy-on-background "
                                "--no-profile-guided-optimization --invocation-count-for-maglev=1000");
     if (flags_len) v8::V8::SetFlagsFromString(reinterpret_cast<const char *>(flags), flags_len);
 #ifdef __linux__
@@ -4638,13 +4794,18 @@ static void collection_begins(v8::Isolate *iso, v8::GCType type, v8::GCCallbackF
   auto *rt = static_cast<nt_v8_rt *>(data);
   rt->collecting = {steady_ns(), 0, used_bytes(iso), 0, type == v8::kGCTypeMarkSweepCompact, 0};
 }
+static constexpr size_t kSmallHeap = 40 << 20;
 // After a collection for closed worlds that left `size`. V8's threads may have held one of them, and where that kept
 // more than `enough`, the next pause or the next world that closes tries once more. `clean` was the size before.
 static void judge_worlds(nt_v8_rt *rt, size_t size, size_t enough, size_t clean) {
-  bool is_held = std::any_of(rt->closed.begin(), rt->closed.end(), [](const auto &c) { return !c.IsEmpty(); });
-  rt->litter = rt->is_held = is_held && size >= enough && !rt->is_held;
-  rt->unlittered = rt->litter ? clean : size;
-  if (!rt->litter) rt->closed.clear();
+  // Which V8 held twice, it holds for good or for long.
+  std::erase_if(rt->closed, [](auto &c) { return c.context.IsEmpty() || std::exchange(c.tried, true); });
+  rt->litter = !rt->closed.empty();
+  rt->is_held = rt->litter && size >= enough && !rt->is_held;
+  rt->unlittered = rt->is_held ? clean : size;
+  // Pages that opened together, before their scripts were compiled, would each seem to have left those.
+  bool is_poor = rt->collecting.after > rt->collecting.before / 4 * 3;
+  rt->kept = is_poor && size < kSmallHeap ? size : 0;
   rt->bare = std::min(rt->bare, size);
 }
 // A frugal V8 collects the old generation each time that it has grown by a tenth to a third. With 12 MB that is after
@@ -4682,6 +4843,12 @@ static void trim_soon() {
 // there is one in kEarly at most. Marking takes as long as what is alive is large: TanStack Table with 900 MB alive paid 1.5 s of
 // processor time for a quarter less. So none of this happens once more than kLight is alive. V8's own go on as before.
 static constexpr size_t kPile = 128 << 20, kLight = 256 << 20;
+// With up to kFew alive marking takes 5 to 20 ms, mostly on other threads, so there it may come after every kLitter and
+// in the middle of a driver's commands. An agent's snapshots of a long document leave that much once V8 has learned to
+// make their objects in the old generation, and its own first collection came after 110 MB of them. But a chart with 5,000
+// points is as large and all alive, and marking it takes 240 ms. So this needs a collection since the load that found most
+// of the heap dead, and no more than kSmall.
+static constexpr size_t kFew = 32 << 20, kLitter = 16 << 20, kSmall = 64 << 20;
 static constexpr uint64_t kSettled = 250'000'000, kEarly = 5'000'000'000;
 static void marking_begins(v8::Isolate *, v8::GCType, v8::GCCallbackFlags, void *data) {
   auto *rt = static_cast<nt_v8_rt *>(data);
@@ -4695,7 +4862,11 @@ static void collection_ends(v8::Isolate *iso, v8::GCType type, v8::GCCallbackFla
   save_if_large(rt, rt->collecting.after);
   if (type == v8::kGCTypeMarkSweepCompact) {
     rt->is_marking = false;
+    rt->is_littered = false;
+    rt->is_messy = rt->is_emptied = rt->collecting.before > std::max(rt->collecting.after + kLitter, 3 * rt->collecting.after);
+    rt->has_collected = true;
     rt->left = heap_size(rt);
+    rt->kept = std::min(rt->kept, rt->left);
     rt->piled_at = 0;
 #ifdef __GLIBC__
     trim_soon();
@@ -4703,8 +4874,14 @@ static void collection_ends(v8::Isolate *iso, v8::GCType type, v8::GCCallbackFla
     if (size_t enough = std::exchange(rt->clears, 0)) judge_worlds(rt, rt->left, enough, rt->unlittered);
   } else if (!rt->is_marking) {
     rt->piled_at = rt->left <= kLight && rt->collecting.after > rt->left + std::max(kPile, rt->left) ? steady_ns() : 0;
+    rt->is_littered = rt->is_messy && rt->left <= kFew && rt->collecting.after <= kSmall && rt->collecting.after > rt->left + std::max(kLitter, rt->left);
   }
   if (rt->collecting.before >= rt->collecting.after + kMuch) rt->dropped_much = true;
+  // What went lay there before the open worlds came. A full one takes closed worlds along too, whose heap was `unlittered`.
+  size_t rest = heap_size(rt);
+  if (type == v8::kGCTypeMarkSweepCompact) rest = std::min(rest, rt->unlittered);
+  for (auto &[id, g] : rt->groups)
+    for (World *w : g->worlds) w->born = std::min(w->born, rest);
   rt->has_pool = true;
   if (rt->collections.size() >= kMaxCollections) return;
   rt->collecting.ended = steady_ns();
@@ -4879,7 +5056,7 @@ void nt_v8_rt_free(nt_v8_rt *rt) {
   if (!rt) return;
   if (rt->frame) nt_die("a runtime was freed inside a host call");
   nt_watch_remove(rt);
-  rt->live = SIZE_MAX / 4;  // nothing is worth collecting any more
+  rt->ends = true;  // nothing is worth collecting any more
   for (size_t i = 0; i < rt->worlds.size(); i++) nt_v8_world_close(rt, uint32_t(i));
   nt_ahead_end(rt);
   nt_inspector_free(rt);
@@ -4910,8 +5087,32 @@ uint64_t nt_v8_gives_way(nt_v8_rt *rt) {
   uint64_t now = steady_ns();
   return now < until ? until - now : 0;
 }
+void nt_forget_tenured(void *heap, uint8_t is_old)
+    NT_SYMBOL("_ZN2v88internal4Heap36ResetAllAllocationSitesDependentCodeENS0_14AllocationTypeE");
+// V8 takes its decision to make objects in the old generation back where it finds less than a tenth of that alive. An agent's
+// snapshot is alive while it is made, garbage right after, and a small page beside it keeps more than a tenth. So here a third
+// is enough. The heap lies in the isolate, and its second field leads back. NT_V8_BUILD's next version may move it.
+int32_t nt_v8_forget_tenured(nt_v8_rt *rt) {
+  static constexpr size_t kHeap = 0xfca0;
+  if (!rt->iso) return 0;
+  v8::Isolate::Scope is(rt->iso);
+  char *heap = reinterpret_cast<char *>(rt->iso) + kHeap;
+  if (*reinterpret_cast<v8::Isolate **>(heap + sizeof(void *)) != rt->iso) return 0;
+  nt_forget_tenured(heap, 1);
+  return 1;
+}
 int32_t nt_v8_pump(nt_v8_rt *rt, int32_t max) {
-  if (!rt->iso || nt_v8_gives_way(rt)) return 0;
+  if (!rt->iso) return 0;
+  if (std::exchange(rt->is_emptied, false) && rt->left <= kFew) {
+    nt_v8_forget_tenured(rt);
+    // V8 keeps the pages for new objects, of which a page with so little alive needs few.
+    nt_v8_empty_pool(rt);
+  }
+  if (rt->is_littered && !rt->is_loading && !rt->is_marking && steady_ns() >= rt->next_sweep) {
+    rt->next_sweep = steady_ns() + kSettled;
+    nt_v8_start_marking(rt);
+  }
+  if (nt_v8_gives_way(rt)) return 0;
   if (rt->piled_at && !rt->is_loading && nt_cores() > 1 && steady_ns() >= std::max(rt->piled_at + kSettled, rt->next_early)) {
     rt->piled_at = 0;
     rt->next_early = steady_ns() + kEarly;
@@ -4947,6 +5148,7 @@ void nt_v8_collect(nt_v8_rt *rt) {
   if (!rt->iso) return;
   v8::Isolate::Scope is(rt->iso);
   rt->iso->LowMemoryNotification();
+  rt->has_collected = false;
   rt->live = rt->cleaned = rt->unlittered = heap_size(rt);
   // Its host asks for this once a page has been drawn or closed. Loading leaves malloc with more than twice
   // what is still in use, even where V8's own heap shrinks little.
@@ -4958,13 +5160,19 @@ static void collect_once(nt_v8_rt *rt) {
   rt->iso->MemoryPressureNotification(v8::MemoryPressureLevel::kCritical);
   // V8 does nothing when it is told the same again, and is frugal until it is told otherwise.
   rt->iso->MemoryPressureNotification(v8::MemoryPressureLevel::kNone);
+  rt->has_collected = false;
   rt->live = rt->unlittered = heap_size(rt);
 }
-void nt_v8_collect_once(nt_v8_rt *rt) {
-  if (!rt->iso) return;
+// Under memory pressure V8 also drops the shapes of objects that no object has just now, and with them all optimized code
+// that knows them. Plotly's next resize then took 29 ms instead of 24. So where V8 has collected by itself since the last
+// one here, this waits until as much as that left has come on top. A longer silence takes the rest.
+int32_t nt_v8_collect_once(nt_v8_rt *rt) {
+  if (!rt->iso) return 0;
   v8::Isolate::Scope is(rt->iso);
+  if (rt->has_collected && heap_size(rt) < 2 * rt->left) return 0;
   collect_once(rt);
   rt->dropped_much = true;
+  return 1;
 }
 // A collection takes as long as marking what is alive, so there has to be enough to gain. The one of
 // nt_v8_collect repeats that until nothing more is found, and drops what V8 had learned about the running code:
@@ -5002,7 +5210,7 @@ void nt_v8_start_marking(nt_v8_rt *rt) {
 }
 void nt_v8_set_loading(nt_v8_rt *rt, int32_t on) {
   rt->is_loading = on != 0;
-  if (on) rt->next_early = 0;
+  if (on) rt->next_early = 0, rt->is_messy = rt->is_littered = false;
   if (rt->iso) rt->iso->SetIsLoading(on != 0);
 }
 void nt_v8_empty_pool(nt_v8_rt *rt) {
@@ -5100,18 +5308,37 @@ static Local<v8::Function> script_function(nt_v8_rt *rt, nt_v8_val function) {
   while (v->IsFunction()) {
     Local<v8::Function> f = v.As<v8::Function>();
     Local<Value> inner = f->GetBoundFunction();
-    if (!inner->IsFunction()) return f->GetScriptLineNumber() < 0 ? Local<v8::Function>() : f;
+    if (!inner->IsFunction()) return f->ScriptId() <= 0 ? Local<v8::Function>() : f;
     v = inner;
   }
   return {};
+}
+// The line and column of a position in a long file. V8 notes the end of each line first, which takes 7 ms for 3 MB.
+// False for a text that it has to look at.
+static bool quick_line(nt_v8_rt *rt, int script, size_t position, int *line, int *column) {
+  for (Known &k : rt->known.all) {
+    if (!k.text || k.line > 1) continue;
+    Local<v8::UnboundScript> all;
+    if (!k.script.IsEmpty()) all = k.script.Get(rt->iso);
+    else {
+      Local<v8::UnboundModuleScript> m = k.module.Get(rt->iso);  // both are a function without a page inside V8
+      memcpy(&all, &m, sizeof all);
+    }
+    if (all->GetId() != script) continue;
+    std::string_view text = k.text->bytes;
+    return nt_line_of(text, &k.marks, position, line, column);
+  }
+  return false;
 }
 int32_t nt_v8_site_of(nt_v8_rt *rt, nt_v8_val function, nt_v8_site *o) {
   *o = {};
   Enter e(rt);
   Local<v8::Function> f = script_function(rt, function);
   if (f.IsEmpty()) return 0;
-  lend_place(rt, 0, f->GetScriptOrigin().ResourceName(), f->GetName(), f->GetScriptLineNumber() + 1, f->GetScriptColumnNumber() + 1, o);
-  o->position = f->GetScriptStartPosition();
+  int position = f->GetScriptStartPosition(), line = 0, column = 0;
+  if (position < 0 || !quick_line(rt, f->ScriptId(), size_t(position), &line, &column)) line = f->GetScriptLineNumber() + 1, column = f->GetScriptColumnNumber() + 1;
+  lend_place(rt, 0, f->GetScriptOrigin().ResourceName(), f->GetName(), line, column, o);
+  o->position = position;
   return 1;
 }
 void nt_v8_map_of(nt_v8_rt *rt, nt_v8_val function, nt_v8_text *o) {
@@ -5236,13 +5463,23 @@ static constexpr size_t kMuchCode = 128 << 20;
 // load, as with a page's data or names in them, that would come to gigabytes. Whether a heap of `size` has too much.
 static bool has_old_code(const nt_v8_rt *rt, size_t size) { return size > rt->bare + std::max(kMuchCode, rt->bare / 2); }
 static size_t litter_limit() { return std::clamp((size_t(8) << 20) / std::max<size_t>(g_isolates, 1), size_t(1) << 20, size_t(4) << 20); }
+// Whether closed worlds may have left what `clean` has to grow by. Each page begins with an empty document that closes
+// at once, and after that the growth of the page itself, which lives, looked like litter: a third of the full collections
+// in Grafana's tests freed less than a fifth. Half is enough, since small collections hide some of a weight.
+static bool has_litter(const nt_v8_rt *rt, size_t enough, size_t clean) {
+  size_t weight = 0;
+  if (has_old_code(rt, clean)) return true;  // which no world holds
+  for (const auto &c : rt->closed)
+    if (!c.context.IsEmpty()) weight += c.weight;
+  return weight >= (enough - clean) / 2;
+}
 // V8 lets closed worlds pile up to some 50 MB. This collects them once the heap has grown by `most` or
 // doubled, whichever is more, which takes 1 to 3 ms with a few pages open. A large heap needs less than that,
 // kMuchLitter. It has grown since the last collection here: others keep the pages that were open then.
 static bool collect_worlds(nt_v8_rt *rt, size_t most) {
   if (!rt->litter) return false;
   size_t enough = rt->unlittered + std::max(most, std::min(rt->unlittered, kMuchLitter));
-  if (heap_size(rt) < enough) return false;
+  if (heap_size(rt) < enough || !has_litter(rt, enough, rt->unlittered)) return false;
   size_t before = rt->unlittered;
   rt->clears = 0;
   // V8 may have been marking since before the world closed, and then the first collection only ends this and keeps what
@@ -5264,7 +5501,7 @@ static bool collect_worlds(nt_v8_rt *rt, size_t most) {
 }
 // The same while the next page waits for its turn. Marking takes 50 to 150 ms after a heavy page, so V8 does that on its
 // other threads and stops for the end alone. It has to keep up: once that much more has piled up, all else waits.
-static constexpr size_t kTooMuchLitter = 192 << 20, kSmallHeap = 40 << 20;
+static constexpr size_t kTooMuchLitter = 192 << 20;
 static bool clear_worlds(nt_v8_rt *rt, size_t most) {
   if (!rt->litter) return false;
   size_t now = heap_size(rt), clean = rt->unlittered, enough = clean + std::max(most, std::min(clean, kMuchLitter));
@@ -5272,7 +5509,7 @@ static bool clear_worlds(nt_v8_rt *rt, size_t most) {
   // And only a whole one drops old code.
   if (now < kSmallHeap || now >= clean + kTooMuchLitter || has_old_code(rt, clean)) return collect_worlds(rt, most);
   // What V8 marks already counts the closed world as alive. The next pause comes back to it.
-  if (rt->is_marking || now < enough) return false;
+  if (rt->is_marking || now < enough || !has_litter(rt, enough, clean)) return false;
   rt->iso->ContextDisposedNotification(v8::ContextDependants::kSomeDependants);
   nt_v8_start_marking(rt);
   rt->clears = enough;
@@ -5549,11 +5786,12 @@ static void close_world(nt_v8_rt *rt, uint32_t id) {
   std::erase(w->group->worlds, w);
   if (!--w->group->open) rt->groups.erase(group);
   // The last collection may have come while this world was full, and then its size says nothing of what is litter now.
-  rt->unlittered = std::min(rt->unlittered, w->born);
-  std::erase_if(rt->closed, [](const auto &c) { return c.IsEmpty(); });
+  rt->unlittered = std::max(std::min(rt->unlittered, w->born), rt->kept);
+  std::erase_if(rt->closed, [](const auto &c) { return c.context.IsEmpty(); });
   if (!rt->recorder) {
-    rt->closed.emplace_back(rt->iso, w->context.Get(rt->iso));
-    rt->closed.back().SetWeak();
+    size_t now = heap_size(rt);
+    rt->closed.push_back({v8::Global<v8::Context>(rt->iso, w->context.Get(rt->iso)), now - std::min(now, w->born), false});
+    rt->closed.back().context.SetWeak();
   }
   rt->worlds[id].reset();
   nt_inspector_forget(rt, group);
@@ -5561,6 +5799,8 @@ static void close_world(nt_v8_rt *rt, uint32_t id) {
 }
 void nt_v8_world_close(nt_v8_rt *rt, uint32_t id) {
   if (id >= rt->worlds.size() || !rt->worlds[id]) return;
+  // A driver's world of the same document closes next, and V8 would mark that as alive.
+  bool is_last = rt->worlds[id]->group->open == 1;
   close_world(rt, id);
   if (!rt->iso || rt->frame) return;
   // Usually nt_v8_prepare collects, when nobody waits. This is for a program that is never idle. The
@@ -5568,9 +5808,9 @@ void nt_v8_world_close(nt_v8_rt *rt, uint32_t id) {
   v8::Isolate::Scope is(rt->iso);
   if (!rt->ahead.empty()) {
     v8::HandleScope hs(rt->iso);
-    nt_ahead_forget(rt);
+    nt_ahead_forget(rt, std::any_of(rt->worlds.begin(), rt->worlds.end(), [](const auto &w) { return w != nullptr; }));
   }
-  clear_worlds(rt, 4 * litter_limit());
+  if (is_last && !rt->ends) clear_worlds(rt, 4 * litter_limit());
 }
 
 void nt_v8_expose(nt_v8_rt *rt, uint32_t world, uint32_t iface) {
@@ -5595,6 +5835,62 @@ nt_v8_val nt_v8_original(nt_v8_rt *rt, uint32_t world, const uint8_t *name, size
 
 // ---- the snapshot
 
+// The bytecode of the engine's own scripts: how many, and for each where it is. All of it stands at multiples of 8.
+struct OwnCode { uint64_t hash, source_len, at, len; };
+static std::string_view g_own_code;
+// FNV-1a by words. No page chooses these texts.
+static uint64_t own_hash(std::string_view s) {
+  uint64_t h = 0xcbf29ce484222325;
+  for (size_t i = 0; i < s.size(); i += 8) {
+    uint64_t w = 0;
+    memcpy(&w, s.data() + i, std::min<size_t>(8, s.size() - i));
+    h = (h ^ w) * 0x100000001b3;
+    h ^= h >> 29;
+  }
+  return h;
+}
+static std::pair<const uint8_t *, size_t> own_code(std::string_view text) {
+  uint64_t count = 0;
+  if (g_own_code.size() >= 8) memcpy(&count, g_own_code.data(), 8);
+  auto *all = reinterpret_cast<const OwnCode *>(g_own_code.data() + 8);
+  uint64_t hash = 0;
+  for (uint64_t i = 0; i < count; i++) {
+    if (all[i].source_len != text.size() || all[i].hash != (hash ? hash : hash = own_hash(text))) continue;
+    return {reinterpret_cast<const uint8_t *>(g_own_code.data() + all[i].at), all[i].len};
+  }
+  return {nullptr, 0};
+}
+static constexpr size_t kOwnScripts = 256;
+static void keep_own(nt_v8_rt *rt, std::string_view text, Local<v8::Script> script) {
+  if (rt->own_scripts.size() < kOwnScripts) rt->own_scripts.push_back({std::string(text), v8::Global<v8::UnboundScript>(rt->iso, script->GetUnboundScript())});
+}
+extern "C++" Local<v8::Script> nt_own_script(nt_v8_rt *rt, Local<v8::Context> cx, Local<v8::String> source, std::string_view text) {
+  auto [code, len] = own_code(text);
+  v8::ScriptCompiler::Source from(source, nt_saved_code(code, len));
+  Local<v8::Script> script;
+  if (!v8::ScriptCompiler::Compile(cx, &from, len ? v8::ScriptCompiler::kConsumeCodeCache : v8::ScriptCompiler::kNoCompileOptions).ToLocal(&script)) return {};
+  // V8 finds it again by itself. This is for who writes the bytecode.
+  if (g_own_code.empty()) keep_own(rt, text, script);
+  return script;
+}
+void nt_v8_use_own_code(const uint8_t *data, size_t len) { g_own_code = {reinterpret_cast<const char *>(data), len}; }
+void nt_v8_own_code(nt_v8_rt *rt, nt_v8_text *o) {
+  Enter e(rt);
+  uint64_t count = rt->own_scripts.size();
+  std::vector<OwnCode> all;
+  std::string codes;
+  size_t head = 8 + count * sizeof(OwnCode);
+  for (const OwnScript &s : rt->own_scripts) {
+    std::unique_ptr<v8::ScriptCompiler::CachedData> c(v8::ScriptCompiler::CreateCodeCache(s.script.Get(rt->iso)));
+    all.push_back({own_hash(s.source), s.source.size(), head + codes.size(), uint64_t(c->length)});
+    codes.append(reinterpret_cast<const char *>(c->data), size_t(c->length));
+    codes.resize((codes.size() + 7) / 8 * 8);
+  }
+  rt->lent.assign(reinterpret_cast<const char *>(&count), 8);
+  rt->lent.append(reinterpret_cast<const char *>(all.data()), all.size() * sizeof(OwnCode));
+  rt->lent += codes;
+  *o = {rt->lent.data(), rt->lent.size()};
+}
 void nt_v8_use_snapshot(const uint8_t *data, size_t len) { g_snapshot = {reinterpret_cast<const char *>(data), int(len)}; }
 void nt_v8_record(nt_v8_rt *rt) {
   if (rt->iso) nt_die("V8 runs already");
@@ -5687,7 +5983,8 @@ void nt_v8_snapshot(nt_v8_rt *rt, uint32_t id, nt_v8_text *o) {
 
 // ---- code
 
-nt_v8_val nt_v8_run(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len, uint32_t line, const uint8_t *code, size_t code_len) {
+// As many as the engine has.
+nt_v8_val nt_v8_run(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len, uint32_t line) {
   NT_TRY(rt, world);
   Local<Value> r;
   // The engine's own scripts run in every world, so they are compiled once.
@@ -5699,7 +5996,7 @@ nt_v8_val nt_v8_run(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size_t 
     Local<Value> f, args[2];
     std::string whole = "((Object, Reflect) => (" + std::string(text) + "\n))";
     Local<v8::Object> both = w->shadows.Get(iso);
-    if (nt_str(iso, reinterpret_cast<const uint8_t *>(whole.data()), whole.size()).ToLocal(&around) && v8::Script::Compile(cx, around).ToLocal(&shadowed) && shadowed->Run(cx).ToLocal(&f) &&
+    if (nt_str(iso, reinterpret_cast<const uint8_t *>(whole.data()), whole.size()).ToLocal(&around) && !(shadowed = nt_own_script(rt, cx, around, whole)).IsEmpty() && shadowed->Run(cx).ToLocal(&f) &&
         both->Get(cx, 0).ToLocal(&args[0]) && both->Get(cx, 1).ToLocal(&args[1]))
       return f.As<v8::Function>()->Call(cx, v8::Undefined(iso), 2, args).ToLocal(&r) ? make(rt, r) : caught(rt, cx, tc);
     // It isn't an expression, so it runs as it is.
@@ -5720,15 +6017,25 @@ nt_v8_val nt_v8_run(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size_t 
   if (k) {
     script = k->script.Get(iso)->BindToCurrentContext();
   } else {
-    bool is_ahead = !own && !code_len && nt_ahead_take(rt, shared, text, false, [&](auto *from_ahead) { (void)v8::ScriptCompiler::Compile(cx, from_ahead, s, origin).ToLocal(&script); });
+    Bytecode saved;
+    bool is_ahead = !own && nt_ahead_take(rt, shared, text, false, [&](auto *from_ahead) { (void)v8::ScriptCompiler::Compile(cx, from_ahead, s, origin).ToLocal(&script); }, &saved);
     if (is_ahead && script.IsEmpty()) return caught(rt, cx, tc);
-    v8::ScriptCompiler::Source src(s, origin, nt_saved_code(code, code_len));
-    if (!is_ahead && !v8::ScriptCompiler::Compile(cx, &src, code_len ? v8::ScriptCompiler::kConsumeCodeCache : nt_recording() ? v8::ScriptCompiler::kProduceCompileHints : v8::ScriptCompiler::kNoCompileOptions).ToLocal(&script)) return caught(rt, cx, tc);
-    nt_count_code(src.GetCachedData());
-    if (!own) know(rt, shared, text, s, from, line, terms, script->GetUnboundScript(), {}, 0);
+    if (!own && !is_ahead && !saved.was_asked) saved = nt_find_code(text, false);
+    auto [code, code_len] = own ? own_code(text) : std::pair<const uint8_t *, size_t>(saved.bytes.get(), saved.len);
+    bool (*ask)(int, void *);
+    std::shared_ptr<void> hints;
+    if (!is_ahead && !own && !code_len && len >= NT_V8_LONG_SCRIPT && !nt_recording()) hints = nt_bundle_hints(rt, shared ? std::string_view(shared->bytes).substr(0, shared->code) : text, shared && shared->is_ascii, &ask);
+    if (hints) {
+      v8::ScriptCompiler::Source src(s, origin, ask, hints.get());
+      if (!v8::ScriptCompiler::Compile(cx, &src, v8::ScriptCompiler::kConsumeCompileHints).ToLocal(&script)) return caught(rt, cx, tc);
+    }
+    v8::ScriptCompiler::Source src(s, origin, nt_saved_code(code, code_len), saved.task);
+    if (!is_ahead && !hints && !v8::ScriptCompiler::Compile(cx, &src, code_len ? v8::ScriptCompiler::kConsumeCodeCache : nt_recording() || nt_is_noted(from) ? v8::ScriptCompiler::kProduceCompileHints : v8::ScriptCompiler::kNoCompileOptions).ToLocal(&script)) return caught(rt, cx, tc);
+    if (!own) nt_count_code(src.GetCachedData());
+    if (!own) know(rt, shared, text, s, from, line, terms, script->GetUnboundScript(), {}, 0, code_len);
   }
   if (!script->Run(cx).ToLocal(&r)) return caught(rt, cx, tc);
-  if (own && rt->own_scripts.size() < 16) rt->own_scripts.push_back({std::string(text), v8::Global<v8::UnboundScript>(iso, script->GetUnboundScript())});
+  if (own) keep_own(rt, text, script);
   return make(rt, r);
 }
 nt_v8_val nt_v8_compile_handler(nt_v8_rt *rt, uint32_t world, const uint8_t *name, size_t name_len, int32_t on_error, const uint8_t *body, size_t len, const uint8_t *url, size_t url_len, const nt_v8_val *scopes, size_t scope_count) {
@@ -5846,7 +6153,7 @@ int32_t nt_v8_get(nt_v8_rt *rt, uint32_t world, nt_v8_val object, const uint8_t 
 
 // ---- modules
 
-static nt_v8_val compile_module(nt_v8_rt *rt, uint32_t world, const std::shared_ptr<const SharedText> &shared, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len, const uint8_t *saved, size_t saved_len) {
+static nt_v8_val compile_module(nt_v8_rt *rt, uint32_t world, const std::shared_ptr<const SharedText> &shared, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len) {
   NT_TRY(rt, world);
   Local<v8::String> s, n;
   // The terms are a nonce, the base address and more, with zero bytes between them.
@@ -5864,23 +6171,25 @@ static nt_v8_val compile_module(nt_v8_rt *rt, uint32_t world, const std::shared_
   };
   if (k) return keep(nt_new_module(iso, k->module.Get(iso)));
   v8::ScriptOrigin origin(n, 0, 0, kOpen, -1, nt_source_map(rt, shared), false, false, true, options);
-  v8::ScriptCompiler::CachedData *code = nt_saved_code(saved, saved_len);  // V8 deletes it
-  v8::ScriptCompiler::Source src(s, origin, code);
   Local<v8::Module> m;
-  bool is_ahead = !code && nt_ahead_take(rt, shared, text, true, [&](auto *from_ahead) { (void)v8::ScriptCompiler::CompileModule(cx, from_ahead, s, origin).ToLocal(&m); });
+  Bytecode saved;
+  bool is_ahead = nt_ahead_take(rt, shared, text, true, [&](auto *from_ahead) { (void)v8::ScriptCompiler::CompileModule(cx, from_ahead, s, origin).ToLocal(&m); }, &saved);
   if (is_ahead && m.IsEmpty()) return caught(rt, cx, tc);
-  if (!is_ahead && !v8::ScriptCompiler::CompileModule(iso, &src, code ? v8::ScriptCompiler::kConsumeCodeCache : nt_recording() ? v8::ScriptCompiler::kProduceCompileHints : v8::ScriptCompiler::kNoCompileOptions).ToLocal(&m)) return caught(rt, cx, tc);
+  if (!is_ahead && !saved.was_asked) saved = nt_find_code(text, true);
+  v8::ScriptCompiler::CachedData *code = nt_saved_code(saved.bytes.get(), saved.len);  // V8 deletes it
+  v8::ScriptCompiler::Source src(s, origin, code, saved.task);
+  if (!is_ahead && !v8::ScriptCompiler::CompileModule(iso, &src, code ? v8::ScriptCompiler::kConsumeCodeCache : nt_recording() || nt_is_noted(from) ? v8::ScriptCompiler::kProduceCompileHints : v8::ScriptCompiler::kNoCompileOptions).ToLocal(&m)) return caught(rt, cx, tc);
   nt_count_code(code);
-  know(rt, shared, text, s, from, 0, terms, {}, m->GetUnboundModuleScript(), world);
+  know(rt, shared, text, s, from, 0, terms, {}, m->GetUnboundModuleScript(), world, code);
   return keep(m);
 }
-nt_v8_val nt_v8_module(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len, const uint8_t *saved, size_t saved_len) {
-  return compile_module(rt, world, nt_share_text(rt, source, len), source, len, url, url_len, saved, saved_len);
+nt_v8_val nt_v8_module(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len) {
+  return compile_module(rt, world, nt_share_text(rt, source, len), source, len, url, url_len);
 }
 nt_v8_val nt_v8_module_kept(nt_v8_rt *rt, uint32_t world, uint64_t name, const uint8_t *url, size_t url_len) {
   std::shared_ptr<const SharedText> text = nt_kept_text(rt, name);
   if (!text) nt_die("a module was named that is no text");
-  return compile_module(rt, world, text, reinterpret_cast<const uint8_t *>(text->bytes.data()), text->bytes.size(), url, url_len, nullptr, 0);
+  return compile_module(rt, world, text, reinterpret_cast<const uint8_t *>(text->bytes.data()), text->bytes.size(), url, url_len);
 }
 uint32_t nt_v8_module_requests(nt_v8_rt *rt, nt_v8_val v) {
   Enter e(rt);
@@ -6308,6 +6617,20 @@ nt_v8_val nt_v8_array(nt_v8_rt *rt, uint32_t world, const nt_v8_val *items, size
   for (size_t i = 0; i < len; i++) list[i] = value(rt, items[i]);
   return make(rt, v8::Array::New(iso, list.data(), len));
 }
+nt_v8_val nt_v8_records(nt_v8_rt *rt, uint32_t world, uint32_t iface, const nt_v8_change *records, size_t len) {
+  NT_TRY(rt, world);
+  std::vector<Local<Value>> list(len);
+  for (size_t i = 0; i < len; i++) {
+    const nt_v8_change &r = records[i];
+    if (r.id >= w->records.size()) w->records.resize(std::max(size_t(r.id) + 1, w->records.size() + w->records.size() / 2));
+    w->records[r.id] = r;
+    Local<v8::Object> o = wrap(w, nt_v8_object{iface, r.id});
+    // V8 is being stopped.
+    if (o.IsEmpty()) return nt_v8_undefined(rt);
+    list[i] = o;
+  }
+  return make(rt, v8::Array::New(iso, list.data(), len));
+}
 int32_t nt_v8_same(nt_v8_rt *rt, nt_v8_val a, nt_v8_val b) { Enter e(rt); return value(rt, a)->SameValue(value(rt, b)); }
 uint32_t nt_v8_hash(nt_v8_rt *rt, nt_v8_val v) {
   Enter e(rt);
@@ -6632,10 +6955,11 @@ int32_t nt_v8_wants_name(nt_v8_rt *rt) {
   // A name that a script put together may never come again.
   return rt->asked_name->InternalizeString(rt->iso) == rt->asked_name;
 }
-void nt_v8_learn_name(nt_v8_rt *rt, uint32_t atom, int32_t html) {
-  if (rt->asked_name.IsEmpty()) return;
+// The row of the name that the call now asks for, or NULL.
+static Names::Asked *learn(nt_v8_rt *rt) {
+  if (rt->asked_name.IsEmpty()) return nullptr;
   Names &all = rt->frame->world->group->names;
-  if (all.asked_count >= kMaxAsked) return;
+  if (all.asked_count >= kMaxAsked) return nullptr;
   if (all.asked_count * 2 >= all.asked.size()) {
     std::vector<Names::Asked> old(std::max(size_t(32), all.asked.size() * 2));
     old.swap(all.asked);
@@ -6651,7 +6975,14 @@ void nt_v8_learn_name(nt_v8_rt *rt, uint32_t atom, int32_t html) {
     row.hash = hash;
     all.asked_count++;
   }
-  row.atom[html != 0] = atom;
+  return &row;
+}
+void nt_v8_learn_name(nt_v8_rt *rt, uint32_t atom, int32_t html) {
+  if (Names::Asked *row = learn(rt)) row->atom[html != 0] = atom;
+}
+void nt_v8_learn_selector(nt_v8_rt *rt, uint32_t atom, uint32_t bound) {
+  Names::Asked *row = learn(rt);
+  if (row) row->wanted = atom, row->bound = bound;
 }
 void nt_v8_ret_changed(nt_v8_rt *rt, uint32_t answer, nt_v8_node node, uint32_t iface, const nt_v8_tree_node *nodes, size_t count,
                           const nt_v8_element *elements, size_t, const nt_v8_attr *attrs, size_t, const uint8_t *values, size_t, uint32_t rules) {

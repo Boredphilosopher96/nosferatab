@@ -32,6 +32,13 @@ int32_t nt_guard_open_own(const uint8_t *folder, size_t folder_len, const uint8_
 int32_t nt_guard_read_own(const uint8_t *folder, size_t folder_len, const uint8_t *name, size_t name_len, uint8_t *out, size_t out_len, uint64_t *len);
 /* Writes such a file at once, over any that has the name. The folder must be there. */
 int32_t nt_guard_write_own(const uint8_t *folder, size_t folder_len, const uint8_t *name, size_t name_len, const uint8_t *data, size_t len);
+/* Makes a new file for notes in such a folder and locks it for as long as this process has it. The sandbox closes the folder
+ * and not the file. Returns it open for writing at its end, or -1. */
+int32_t nt_guard_note_open(const uint8_t *folder, size_t folder_len);
+int32_t nt_guard_note_write(int32_t fd, const uint8_t *data, size_t len);
+/* Reads the notes of a process that ended and removes them. With `is_look` only the size, and empty ones are removed.
+ * NT_GUARD_DENIED while the process lives. */
+int32_t nt_guard_note_take(const uint8_t *folder, size_t folder_len, const uint8_t *name, size_t name_len, int32_t is_look, uint8_t *out, size_t out_len, uint64_t *len);
 /* The folder that the system gives each user for what can be made again. */
 int32_t nt_guard_cache_home(uint8_t *out, size_t out_len, uint64_t *len);
 
@@ -43,6 +50,10 @@ int32_t nt_guard_prompt(const uint8_t *text, size_t text_len, uint8_t *out, size
  * descriptor 3 and nothing else that is open here, besides standard error. Returns the other end, or -1. */
 int32_t nt_guard_pair(int32_t *a, int32_t *b);
 int32_t nt_guard_start(const uint8_t *args, size_t args_len, int32_t *pid);
+/* The same for one that goes on alone: no socket, no standard error, a session of its own. 0 when it started. */
+int32_t nt_guard_start_apart(const uint8_t *args, size_t args_len);
+/* This process only works when no other wants to. */
+void nt_guard_yield(void);
 /* Goes on as another program, with arguments that each end in a zero and every descriptor that is open here.
  * Comes back only if that fails. */
 void nt_guard_become(const uint8_t *program, size_t program_len, const uint8_t *args, size_t args_len);

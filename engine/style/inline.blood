@@ -10,6 +10,10 @@ priv struct InlineStyle {
     round: u32
     /// It is in `InlineStyles.late`.
     is_late: bool
+    /// The block that holds what was read last, and what has changed in the list since then: 0 if that can be anything,
+    /// 1 for nothing, or the place of the only one, counted from 2. See [[InlineStyles.only_change]].
+    block: u32 = 0
+    edited: u32 = 0
 }
 
 /// Where one long list holds each longhand, so that setting the next one needs no look through all of them.
@@ -36,6 +40,10 @@ pub struct InlineStyles {
     priv sweep_at: u64
     /// Of the list that a script is filling.
     priv listed: Listed
+    /// The row that was asked for a place last. Only a second question in a row lists all places.
+    priv asked: u64 = 0
+    /// Where the last property was that a script set in a short list.
+    priv near: u64 = 0
     /// Made for the first long list.
     priv partners: Partners
 }
@@ -63,6 +71,24 @@ pub fn InlineStyles.of(mut s: InlineStyles, doc: nt.dom.Doc, n: nt.base.NodeId) 
     s.rows[row].all.view_of()
 }
 
+/// The place of the only declaration that can differ from those that `block` got from here the last time, counted
+/// from 1, or 0 for none. Nothing if any can.
+pub fn InlineStyles.only_change(s: InlineStyles, doc: nt.dom.Doc, n: nt.base.NodeId, block: u32) -> Option<u64> {
+    let x = s.rows[s.find(doc.handle(n))]
+    if x.edited == 0 || x.block != block { .None } else { .Some(x.edited.to_u64() - 1) }
+}
+
+/// Addresses in the declarations mean something else from now on.
+fn InlineStyles.forget_blocks(mut s: InlineStyles) { for x in mut s.rows { x.edited = 0 } }
+
+/// Notes that `block` has the declarations of an element as they are.
+pub fn InlineStyles.was_read(mut s: InlineStyles, doc: nt.dom.Doc, n: nt.base.NodeId, block: u32) {
+    let row = s.find(doc.handle(n))
+    if row == 0 { return }
+    s.rows[row].block = block
+    s.rows[row].edited = 1
+}
+
 /// The text of one property of an element, as [[property_value]] of [[InlineStyles.of]].
 pub fn InlineStyles.value(s: InlineStyles, doc: nt.dom.Doc, n: nt.base.NodeId, a: PropertyName) -> str {
     // Holes have no name, and the order doesn't matter here.
@@ -85,12 +111,14 @@ priv fn is_hole(d: Property) -> bool { d.prop == nt.css.PropId.unknown() && d.ow
 pub fn InlineStyles.take(mut s: InlineStyles, doc: nt.dom.Doc, n: nt.base.NodeId) -> Vec<Property> {
     let row = s.find(doc.handle(n))
     s.forget_places()
+    s.rows[row].edited = 0
     std.mem.take(mut s.rows[row].all)
 }
 
 pub fn InlineStyles.put(mut s: InlineStyles, doc: nt.dom.Doc, n: nt.base.NodeId, move all: Vec<Property>) {
     let row = s.row(doc, n)
     s.forget_places()
+    s.rows[row].edited = 0
     s.rows[row].all = move all
 }
 
@@ -98,23 +126,31 @@ pub fn InlineStyles.put(mut s: InlineStyles, doc: nt.dom.Doc, n: nt.base.NodeId,
 /// change. The text has only the decimals that Chromium looks at. The second answer is that of [[InlineStyles.note]].
 pub fn InlineStyles.quick_set(mut s: InlineStyles, doc: nt.dom.Doc, n: nt.base.NodeId, a: PropertyName, text: view str, number: Option<f64>, may_change: bool) -> (nt.css.Quick, bool) {
     let row = s.row(doc, n)
+    let place: u64 = 0
     if may_change && a.prop.raw >= 2 && !a.prop.is_shorthand() && (text.len() > 0 || number is .Some(_)) {
-        let place = s.place_of(row, a.prop)
+        place = s.place_of(row, a.prop)
         // In a short list, changing the old value in place costs less than reading a new one.
         if place == 0 || s.listed.row == row {
             let known: Option<Property> = if place > 0 && !a.older && number.is_none() { said_again(s.rows[row].all[place - 1], text) } else { .None }
             let .Some(fresh) = (if known is .Some(_) { known } else { fresh_longhand(a, text, number, doc.mode() == .Quirks) }) else { return (.No, false) }
+            s.rows[row].edited = 0
             if place == 0 { s.push(row, move fresh) } else if !s.replace(row, place - 1, move fresh) { return (.Same, false) }
             return (.New, s.note_row(row))
         }
     }
     // It may change which ones are there.
     s.forget_places()
+    let count = s.rows[row].all.len()
     let done = match number {
         .Some(v) => quick_set_number(mut s.rows[row].all, a, v, may_change)
         .None => quick_set(mut s.rows[row].all, a, text, may_change)
     }
     if done == .No && may_change && number.is_none() && a.prop.raw >= 2 { done = set_plain(mut s.rows[row].all, a, text, doc.mode() == .Quirks) }
+    if done != .Same {
+        let edited = s.rows[row].edited
+        let only = place > 0 && s.rows[row].all.len() == count && s.rows[row].all[place - 1].prop == a.prop && (edited == 1 || edited.to_u64() == place + 1)
+        s.rows[row].edited = if only { place.to_u32() + 1 } else { 0 }
+    }
     (done, done == .New && s.note_row(row))
 }
 
@@ -129,8 +165,16 @@ priv fn said_again(d: Property, text: view str) -> Option<Property> {
 
 /// 0, or the place of a longhand's declaration, counted from 1. Of a long list, it learns all places.
 priv fn InlineStyles.place_of(mut s: InlineStyles, row: u64, prop: nt.css.PropId) -> u64 {
-    if s.rows[row].all.len() <= LONG { return if find_property(s.rows[row].all, prop) is .Some(i) { i + 1 } else { 0 } }
+    if s.rows[row].all.len() <= LONG {
+        // Lists that were made alike have it at the same place.
+        if s.near < s.rows[row].all.len() && s.rows[row].all[s.near].prop == prop { return s.near + 1 }
+        let .Some(i) = find_property(s.rows[row].all, prop) else { return 0 }
+        s.near = i
+        return i + 1
+    }
     if s.listed.row != row {
+        // A script that sets one property on many elements asks each list once.
+        if std.mem.replace(mut s.asked, row) != row { return if find_property(s.rows[row].all, prop) is .Some(i) { i + 1 } else { 0 } }
         s.forget_places()
         let places = std.mem.take(mut s.listed.places)
         places.clear()

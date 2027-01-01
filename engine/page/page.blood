@@ -339,10 +339,12 @@ pub struct Page {
     priv graft_files: Vec<GraftFile> = []
     priv file_depth: u32
     /// Boxes inside `svg` elements, by node, once [[Page.find_boxes]] has looked.
-    priv svg_boxes: Option<std.Map<u32, nt.paint.SvgBox>>
+    priv svg_boxes: Option<nt.paint.SvgBoxes>
     /// Whether they are all there, or only those of elements that were asked for, which took `svg_asked` looks.
     priv svg_whole: bool = false
     priv svg_asked: u32 = 0
+    /// Whether one that was asked for is not drawn, so that a box alone doesn't say that `getBBox()` has one.
+    priv svg_unseen: bool = false
     /// Whether some depend on an element that another one names. Then a change can reach them all.
     priv svg_by_name: bool = false
     /// Where clicks can meet what is in the drawings that were asked for it. Goes with the boxes.
@@ -457,7 +459,10 @@ pub enum Observed {
 /// Whether nothing waits to be done, custom elements have heard of everything, and no MutationObserver asks for
 /// more than the [[Observed.Top]]. [[Page.settle]] finds what matters to that one, and what a change means for
 /// custom elements. Each page of a Vite server defines one, for its errors.
-@inline pub fn Page.is_quiet(p: Page) -> bool { p.observed != .Anything && p.owes_nothing() && !p.owes_reactions() }
+@inline pub fn Page.is_quiet(p: Page) -> bool { p.observed != .Anything && p.is_caught_up() }
+
+/// The same, except that a MutationObserver may ask for anything.
+@inline pub fn Page.is_caught_up(p: Page) -> bool { p.owes_nothing() && !p.owes_reactions() }
 
 /// Whether all changes so far were followed up.
 @inline priv fn Page.owes_nothing(p: Page) -> bool { p.unfinished.is_empty() && p.now.is_empty() && p.mutations.is_empty() }
@@ -497,6 +502,7 @@ fn Page.drop_svg_boxes(mut p: Page) {
     p.svg_boxes = .None
     p.svg_whole = false
     p.svg_asked = 0
+    p.svg_unseen = false
     p.svg_by_name = false
     p.svg_spots = []
     p.svg_changed.clear()
@@ -519,20 +525,20 @@ priv fn Page.renew_svg_boxes(mut p: Page) {
         // Those around a part are the sum of what they hold.
         let gone: Vec<bool> = Vec.filled(p.doc.bound(), false)
         for n in parts { gone[n.at()] = true }
-        let lost: Vec<u32> = []
-        for node in all.keys() {
-            let n = nt.base.NodeId { raw: node }
+        let lost: Vec<nt.base.NodeId> = []
+        for node in all.nodes() {
+            let n = node
             while !n.is_none() && n != nt.dom.ROOT && !gone[n.at()] { n = p.doc.node(n).parent }
             if n != nt.dom.ROOT { lost.push(node) }
         }
         for n in parts {
             let up = p.doc.node(n).parent
             while !up.is_none() {
-                lost.push(up.raw)
+                lost.push(up)
                 up = p.doc.node(up).parent
             }
         }
-        for n in lost { let _ = all.remove(n) }
+        for n in lost { all.remove(n) }
         p.svg_boxes = .Some(move all)
         p.svg_whole = false
         p.svg_asked = 0
@@ -753,7 +759,7 @@ priv fn place_foreign(mut p: Page) needs { nt.text.Shaper } {
     look_inside_svgs(mut p)
     let .Some(all) = p.svg_boxes else { return }
     for f in mut p.fragments.foreign {
-        if all.lookup(p.fragments.fragments[f.fragment.to_u64()].node.raw) is .Some(b) { f.to_root = b.to_root }
+        if all.get(p.fragments.fragments[f.fragment.to_u64()].node) is .Some(b) { f.to_root = b.to_root }
     }
 }
 
@@ -769,31 +775,33 @@ pub fn Page.find_boxes(mut p: Page, node: nt.base.NodeId) needs { nt.text.Shaper
 /// A script that moves one shape and measures it needs no look at the others, but one that goes on asking gets all.
 pub fn Page.find_svg_box(mut p: Page, node: nt.base.NodeId) needs { nt.text.Shaper } {
     if node.is_none() { p.bring_near(.Paint) } else { p.bring_for(node) }
-    if p.svg_whole { return }
+    if p.svg_whole || !node.is_none() && p.kept_box(node).is_some() { return }
     if !node.is_none() && p.svg_asked < FEW_BOXES + p.doc.slots() / 16 {
-        let all = std.mem.replace(mut p.svg_boxes, .None) ?? std.Map.new()
-        let is_there = all.contains(node.raw)
-        if !is_there {
-            let page = nt.paint.SvgPage.new(p.doc, p.names, p.states, p.options.viewport.size, p.images)
-            for b in nt.paint.svg_boxes_of(page, mut p.styles, p.fragments, node, mut p.svg_by_name) {
-                p.svg_asked += 1
-                is_there = is_there || b.node == node
-                let _ = all.insert(b.node.raw, b)
-            }
+        let all = std.mem.replace(mut p.svg_boxes, .None) ?? nt.paint.SvgBoxes.new()
+        let is_there = false
+        let page = nt.paint.SvgPage.new(p.doc, p.names, p.states, p.options.viewport.size, p.images)
+        // A group adds up what its children had, so only those that changed are measured.
+        for b in nt.paint.svg_boxes_of(page, mut p.styles, p.fragments, node, mut all, mut p.svg_by_name) {
             p.svg_asked += 1
+            is_there = is_there || b.node == node
+            all.put(b)
         }
+        p.svg_asked += 1
         p.svg_boxes = .Some(move all)
-        if is_there { return }
+        if is_there {
+            p.svg_unseen = p.svg_unseen || !p.svg_has_box(node)
+            return
+        }
     }
     look_inside_svgs(mut p)
 }
 priv const FEW_BOXES: u32 = 32
 
 priv fn look_inside_svgs(mut p: Page) needs { nt.text.Shaper } {
-    let all: std.Map<u32, nt.paint.SvgBox> = std.Map.new()
-    for b in nt.paint.svg_boxes(nt.paint.SvgPage.new(p.doc, p.names, p.states, p.options.viewport.size, p.images), mut p.styles, p.fragments, mut p.svg_by_name) { let _ = all.insert(b.node.raw, b) }
-    p.svg_boxes = .Some(move all)
+    let all = nt.paint.svg_boxes(nt.paint.SvgPage.new(p.doc, p.names, p.states, p.options.viewport.size, p.images), mut p.styles, p.fragments, mut p.svg_by_name)
+    p.svg_boxes = .Some(nt.paint.SvgBoxes.of(move all, p.doc.bound()))
     p.svg_whole = true
+    p.svg_unseen = false
 }
 
 pub fn Page.svg_page(p: Page) -> nt.paint.SvgPage { nt.paint.SvgPage.new(p.doc, p.names, p.states, p.options.viewport.size, p.images) }

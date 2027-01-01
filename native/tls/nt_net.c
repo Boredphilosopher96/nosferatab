@@ -626,8 +626,8 @@ static void finish(job *j, CURLcode code) {
     drop(j);
     return;
   }
-  /* The others don't wait for one another to find out the same. */
-  if (code != CURLE_OK && j->site && j->site->way == UNKNOWN) j->site->way = ANY;
+  /* The others find out the same side by side. Until one connects, curl would have each wait for the one before. */
+  if (code != CURLE_OK && j->site && j->site->way == UNKNOWN) j->site->way = ONE;
   curl_off_t received = 0;
   curl.easy_getinfo(j->curl, CURLINFO_SIZE_DOWNLOAD_T, &received);
   if (code != CURLE_OK) {

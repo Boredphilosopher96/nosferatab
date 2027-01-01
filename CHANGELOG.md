@@ -1,5 +1,48 @@
 # Changelog
 
+## 1.0.0
+
+Compared with 0.1.9:
+
+- **Apps load sooner from the second browser on:** tldraw in 183 ms instead of 392, Excalidraw in 146 instead of 281 (4 cores).
+  Their long script files are kept in compiled form. A page with Plotly loads and draws in 165 ms from the third browser on,
+  Chromium takes 519.
+- **So a run now leaves files behind.** Without a profile it used to leave nothing in your home folder. Now `compiled/` in the
+  data folder (`~/.local/share/nosferatab`, on macOS `~/Library/Application Support/nosferatab`) holds the text of noted script
+  files until a later browser has them compiled, and at most 64 MB of bytecode for 512 scripts. Only you can read it. Scripts
+  inside pages are left out, and browsers with a profile, vault secrets or a copied login neither keep nor use any.
+  `NOSFERATAB_COMPILED=0` turns it off, and `nosferatab compile --clear` removes what is there.
+- **Drawing apps:** dragging 200 shapes in tldraw takes 398 ms instead of 463, creating them 65 instead of 84.
+- **Heavy apps:** Superset's tests take about 7% less time and 20% less memory, Grafana's 8 and 16% (4 cores).
+- **Large script files** load sooner on a first visit: a 4 MB bundle that runs fully in 101 ms instead of 185, eight files that
+  block the page in 46 instead of 83. **One case is slower than in 0.1.9:** a page that loads a blocking bundle of 4 MB and runs
+  less than about 15% of it takes up to 16 ms longer (nothing of it runs: 95 ms instead of 84, Chromium 99).
+- Screenshots no longer hang for 30 s when a test has paused a web font with `route`.
+- **Charts drawn with React**, such as Recharts with 5,000 points, update in about 15% less time. Looking for a name in a
+  long list (`includes`, `indexOf`) takes a fifth less.
+- **JPEG pictures** (`canvas.toBlob`, `toDataURL`) are written in a third to a half of the time, with the same bytes.
+- **Canvas lines with thousands of points**, as ECharts draws them: a screenshot of 50,000 points
+  takes 64 to 79 ms instead of 77 to 100.
+- **Plotly** with 10,000 points redraws in less than a third of the time. Resizing its line chart after use takes a fifth less.
+- **Editors that watch their own changes**, such as Quill: reading `MutationObserver` records and changing a watched tree
+  take about half the time.
+- **Animations while a test waits for its own script** (`page.evaluate`) go as fast as the page draws them. Panning a graph in
+  Cytoscape and a map in OpenLayers was slower than in Chromium.
+- **SVG:** `getBBox` of a group looks only at the shapes that changed. In a drawing of 20,000 shapes it takes 2 ms after a move
+  instead of 79.
+- **Pages full of endless animations:** each command of a test used to move all of them on. Filling a field next to 25 moving
+  elements takes 4 ms instead of 9, pressing a key 3 instead of 10.
+- **Apps that place things by themselves** (`transform` on every box, then reading where they are): a quarter less time.
+
+Fixed, now as in Chromium:
+
+- Control+X and at once Control+V in Monaco left the document empty. A page's timers without a delay now run before the key
+  after a shortcut.
+- Arrow Up and Down in Lexical, ProseMirror and TinyMCE could end one letter beside Chromium's place.
+- Arrow Right at the end of a text that ends with a space moved the caret back by one.
+- A key right after filling a field waited behind the timers of a busy page. In Chromium it goes first.
+- A page and the documents in its frames are drawn at the same moment. They could be up to a frame apart.
+
 ## 0.1.9
 
 Compared with 0.1.8:
