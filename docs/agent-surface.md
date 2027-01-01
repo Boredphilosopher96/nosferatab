@@ -250,8 +250,8 @@ An unsupported CDP command fails naming itself, never with an empty success.
   `127.0.0.1`.
 - **Cameras:** `--use-fake-device-for-media-stream` and `--use-fake-ui-for-media-stream` give Chromium's fake devices and
   test picture. No `RTCPeerConnection`, `MediaRecorder` or `AudioContext`.
-- **Tests that count requests at the server:** a reopened page requests its known scripts, sheets and fonts early; turn
-  that off with `launchOptions: { args: ['--no-early-requests'] }`.
+- **Tests that count requests at the server:** a reopened page requests its known scripts, sheets and fonts early, and a new
+  context takes files that can't change (`immutable`, or a digest in the name) from an earlier one; turn both off with `launchOptions: { args: ['--no-early-requests'] }`.
 - **Vite on a Mac:** its watcher waits 100 ms in any browser. `server: { watch: { useFsEvents: false, usePolling: false } }`
   cuts a change from 121 ms to 5; both settings are needed, and each watched file holds a descriptor.
 - **A test fails, here only?** `nosferatab recheck [--chromium PATH] [-- COMMAND]` runs the last run's failures again here and in

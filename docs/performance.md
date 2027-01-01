@@ -140,8 +140,8 @@ not apply:
   `__vitest_browser_runner__`: a Playwright test measures time outside of the page, and must not find the page ahead. Not
   with a worker, an open request or a recording.
 - **Known files with the page** (`engine/net/ahead.blood`): scripts, sheets and fonts an address needed last time are
-  requested with the page; each context still downloads them. Off with a driver answering requests, a disabled cache, a
-  service worker or a profile; `--no-early-requests` turns it off.
+  requested with the page. Off with a driver answering requests, a disabled cache, a service worker or a profile;
+  `--no-early-requests` turns it off, and the row "Files that can't change" below as well.
 - **Short timers without a wait** (`HEAD_START` in timers.blood): from page start to first input the clock skips timers,
   300 ms in all, because Playwright's polling just misses React's lazy parts. Not after input, within 15 ms of a command, or
   with a request, worker, frame or recorded motion.
@@ -203,6 +203,7 @@ column: largest figure for ordinary pages, then for the page made for it.
 | Compiled scripts (V8) | V8's own | V8 decides by age | Nothing on ordinary pages or for loading a page again; 5 times as much for `new Function` with the same text |
 | The script that Playwright runs in each document (`native/v8/nt_v8_inspector.cc`) | 1, with its text of 330 KB | Never: the key is the text | Nothing on the four; 1.1 ms more for the first look into each document |
 | HTTP answers (`net/cache.blood`) | 50 MB for each context, 6.25 MB for one answer, as in Chromium | As RFC 9111 says | No instructions, but a request for every script, sheet and image of each page. With 4 MB for one answer, 114 files of Base UI under Vitest took Node 50% more CPU time: Vite sent React DOM again for each |
+| Files that can't change (`net/lasting.blood`) | 32 MB and 1,024 files for each lane; a file that a page has open is in memory once | Never: only files whose server promises a day or more and that are `immutable`, or scripts, sheets and fonts with a digest in the name. Emptied with the browser's cache and by `Clear-Site-Data` | A quarter of Superset's suite takes 80 s instead of 73, and its server 40 s of CPU instead of 25: 74% of all requests were for files that the test before had just loaded |
 
 Kept state that isn't a cache:
 
