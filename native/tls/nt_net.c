@@ -410,8 +410,8 @@ static crowd *crowd_of(const job *j) { return &j->net->crowds[(j->flags & NT_NET
 
 /* What one connection takes at once. curl makes another when a server takes fewer. */
 #define SHARERS 100
-/* More connections to a server that takes many requests on each bring little. */
-#define SHARED_MAX 4
+/* As many connections as curl would make when one doesn't take all requests. */
+#define SHARED_MAX HOST_CONNECTIONS
 #define SITES_MAX 64
 
 static int has_room(const site *s) {
@@ -822,11 +822,12 @@ static void begin_curl(job *j) {
     /* With a tab, which our curl knows, see native/deps/build.sh. What a page says itself counts more. */
     int given = 0;
     for (struct curl_slist *h = j->list; h && !given; h = h->next) given = nt_same_name(h->data, "Priority");
+    /* Chromium also says that the beginning of an answer is of use (`i`), to draw pictures as they come. Then a server mixes
+     * all answers and all end last. One after the other, we can read the first while the others come. */
     char rank[32];
-    uint32_t urgency = NT_NET_URGENCY(j->flags), grows = NT_NET_GROWS(j->flags);
-    if (urgency == 3) snprintf(rank, sizeof rank, "priority:\ti");
-    else snprintf(rank, sizeof rank, "priority:\tu=%u%s", urgency, grows ? ", i" : "");
-    if (!given && (urgency != 3 || grows)) j->list = nt_need(curl.slist_append(j->list, rank));
+    uint32_t urgency = NT_NET_URGENCY(j->flags);
+    snprintf(rank, sizeof rank, "priority:\tu=%u", urgency);
+    if (!given && urgency != 3) j->list = nt_need(curl.slist_append(j->list, rank));
   }
 #endif
   CURL *c = j->curl = nt_need(curl.easy_init());
