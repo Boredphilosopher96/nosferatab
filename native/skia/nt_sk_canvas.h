@@ -2,6 +2,7 @@
 #pragma once
 #include <cstdint>
 #include <functional>
+#include <vector>
 
 #include "include/core/SkCanvas.h"
 #include "include/core/SkFont.h"
@@ -22,8 +23,10 @@ void nt_sk_draw_stroke(SkCanvas &canvas, const SkPath &path, SkPaint paint);
 bool nt_sk_list_is_sound(const uint8_t *list, size_t words);
 void nt_sk_play(SkCanvas &canvas, const uint8_t *list, size_t words);
 // The same without what lies outside of the clip. `before` hears where on the page each piece of text starts,
-// with null before other things, and stops the drawing with false.
-bool nt_sk_play_seen(SkCanvas &canvas, const uint8_t *list, size_t words, const std::function<bool(const SkPoint *)> &before);
+// with null before other things, and stops the drawing with false. `reaches` is null or from `nt_sk_reaches`, which says
+// for each operation of a sound list where it draws.
+std::vector<SkRect> nt_sk_reaches(const uint8_t *list, size_t words);
+bool nt_sk_play_seen(SkCanvas &canvas, const uint8_t *list, size_t words, const SkRect *reaches, const std::function<bool(const SkPoint *)> &before);
 
 // Canvases have the top bit, images don't.
 inline bool is_canvas(uint32_t id) { return id >> 31; }

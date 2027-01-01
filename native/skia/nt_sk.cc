@@ -1563,17 +1563,21 @@ class Cull {
   explicit Cull(const SkCanvas &canvas) : canvas_(canvas) {}
   // Of what is drawn next, only the pixels in here are looked at. Not for the contents of a layer.
   void look_at(std::optional<SkIRect> part) { part_ = part, moved_ = true; }
-  // With `exact`, text ends where its box and ink do.
-  bool skips(uint32_t op, const uint8_t *p, size_t n, bool exact = false) {
+  // With `exact`, text ends where its box and ink do. `known` is what `Reach::of` said, not finite when it knew nothing.
+  bool skips(uint32_t op, const uint8_t *p, size_t n, bool exact = false, const SkRect *known = nullptr) {
     if (is_clear(op, p)) return true;
     SkRect &r = last_;
-    if (!Reach::of(op, p, n, r)) {
+    // The gaps of a line cut nothing where the line isn't. `fold` counts them as Chromium does.
+    if (op == kClipInk && !exact) {
+      look();
+      if (number(p, 3) + 1 < shown_.fTop || number(p, 2) - 1 > shown_.fBottom) return true;
+    }
+    if (known ? r = *known, !known->isFinite() : !Reach::of(op, p, n, r)) {
       moved_ = true, r = SkRect::MakeLTRB(-1e9f, -1e9f, 1e9f, 1e9f);
       return false;
     }
     if (exact && op == kGlyphs) r = Reach::of_text(p, n);
-    if (moved_) shown_ = part_ ? local(*part_) : canvas_.getLocalClipBounds();
-    moved_ = false;
+    look();
     return r.fRight < shown_.fLeft || r.fLeft > shown_.fRight || r.fBottom < shown_.fTop || r.fTop > shown_.fBottom;
   }
   // The px that the operation asked for last can draw on, unless it brings in others.
@@ -1583,6 +1587,10 @@ class Cull {
   }
 
  private:
+  void look() {
+    if (moved_) shown_ = part_ ? local(*part_) : canvas_.getLocalClipBounds();
+    moved_ = false;
+  }
   // As SkCanvas::getLocalClipBounds, for less than the clip.
   SkRect local(SkIRect part) const {
     std::optional<SkMatrix> back = canvas_.getTotalMatrix().invert();
@@ -2169,8 +2177,11 @@ void keep_near(const uint8_t *list, size_t words, SkIRect area, float scale, Kep
       drawn = kept.at.size();
     } else if (!cull.skips(op, p, n)) {
       kept.add(at);
-      if (!is_state(op)) drawn = kept.at.size();
-      if (!is_state(op) && !opens(op)) inks.back().box.join(cull.last_px());
+      // The gaps of an underline draw nothing either. Finding them asks Skia for each letter under a lock, so groups of
+      // links that are elsewhere have to go.
+      bool draws = !is_state(op) && op != kClipInk;
+      if (draws) drawn = kept.at.size();
+      if (draws && !opens(op)) inks.back().box.join(cull.last_px());
       switch (op) {
         case kSave: case kRestore: case kTransform: case kTransform3d: case kClipRect: case kClipRRect: draw(canvas, op, p, n); break;
         case kLayer: case kSheet: case kBackdropLayer: canvas.save(); open.push_back(kIsLayer), layers++, inks.emplace_back(); break;
@@ -2553,13 +2564,22 @@ bool nt_sk_list_is_sound(const uint8_t *list, size_t words) {
   return list_is_sound(list, words, looks);
 }
 void nt_sk_play(SkCanvas &canvas, const uint8_t *list, size_t words) { play(canvas, list, words); }
-bool nt_sk_play_seen(SkCanvas &canvas, const uint8_t *list, size_t words, const std::function<bool(const SkPoint *)> &before) {
+std::vector<SkRect> nt_sk_reaches(const uint8_t *list, size_t words) {
+  std::vector<SkRect> all;
+  for (size_t at = 0; at < words; at += 1 + (word(list, at) >> 8)) {
+    SkRect r;
+    bool known = Reach::of(word(list, at) & 0xff, list + (at + 1) * 4, word(list, at) >> 8, r);
+    all.push_back(known ? r : Reach::kNowhere);
+  }
+  return all;
+}
+bool nt_sk_play_seen(SkCanvas &canvas, const uint8_t *list, size_t words, const SkRect *reaches, const std::function<bool(const SkPoint *)> &before) {
   Cull cull(canvas);
   bool ok = true;
-  for (size_t at = 0; at < words && ok; at += 1 + (word(list, at) >> 8)) {
+  for (size_t at = 0, i = 0; at < words && ok; at += 1 + (word(list, at) >> 8), i++) {
     uint32_t op = word(list, at) & 0xff, n = word(list, at) >> 8;
     const uint8_t *p = list + (at + 1) * 4;
-    if (cull.skips(op, p, n)) continue;
+    if (cull.skips(op, p, n, false, reaches ? &reaches[i] : nullptr)) continue;
     if (op == kGlyphs) {
       SkPoint start = {number(p, 3) + (n > 5 ? number(p, 6) : 0), number(p, 4) + (n > 5 ? number(p, 7) : 0)};
       start = canvas.getTotalMatrix().mapPoint(start);
@@ -2917,8 +2937,13 @@ uint32_t nt_sk_font_tune(uint32_t font, float size, uint32_t flags, const nt_sk_
   return number_of(changed ? moved(font, *f, at) : f->face, bold, slanted);
 }
 float nt_sk_font_reach(uint32_t font) {
+  // Each line of text asks, from every thread that draws. A font never changes, and no other one gets its number.
+  static thread_local struct { uint32_t font = 0; float reach = 0; } last;
+  if (font && last.font == font) return last.reach;
   auto f = fonts().get(font & kFontNumber);
-  return f ? f->reach : 3;
+  if (!f) return 3;
+  last = {font, f->reach};
+  return f->reach;
 }
 // FontCustomPlatformData::GetFontPlatformData.
 uint32_t nt_sk_font_palette(uint32_t font, uint32_t palette, const uint32_t *slots, const uint32_t *colors, size_t n) {

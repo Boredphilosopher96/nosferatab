@@ -31,6 +31,10 @@ struct Pdf {
   SkCanvas *page = nullptr;
   sk_sp<SkData> done;
   uint64_t until = 0;
+  // The last list of a whole page, found sound, and where each operation reaches. Without fixed boxes every sheet
+  // shows the same one, and going through a long page for each sheet took longer than writing the file.
+  std::vector<uint8_t> list;
+  std::vector<SkRect> reaches;
   bool failed = false;
 };
 
@@ -84,7 +88,13 @@ int32_t nt_sk_pdf_page(uint32_t pdf, float w, float h) {
 
 int32_t nt_sk_pdf_draw(uint32_t pdf, const uint8_t *list, size_t len, const nt_sk_rect *from, float x, float y, float scale) {
   auto f = find(pdf);
-  if (!f || f->failed || !f->page || len % 4 || !(scale > 0) || !nt_sk_list_is_sound(list, len / 4)) return 0;
+  if (!f || f->failed || !f->page || len % 4 || !(scale > 0)) return 0;
+  bool is_same = len && f->list.size() == len && !memcmp(f->list.data(), list, len);
+  if (!is_same) {
+    if (!nt_sk_list_is_sound(list, len / 4)) return 0;
+    // Headers and footers come in between, and are short.
+    if (len >= f->list.size() / 4) f->list.assign(list, list + len), f->reaches = nt_sk_reaches(list, len / 4), is_same = true;
+  }
   SkCanvas &c = *f->page;
   SkAutoCanvasRestore restore(&c, true);
   c.translate(x, y);
@@ -95,7 +105,7 @@ int32_t nt_sk_pdf_draw(uint32_t pdf, const uint8_t *list, size_t len, const nt_s
   bool tells = !f->parts.empty() && c.getTotalMatrix().invert(&back);
   int now = 0;
   auto mark = [&](int id) { if (tells && id != now) SkPDF::SetNodeId(&c, now = id); };
-  bool ok = nt_sk_play_seen(c, list, len / 4, [&](const SkPoint *text) {
+  bool ok = nt_sk_play_seen(c, list, len / 4, is_same ? f->reaches.data() : nullptr, [&](const SkPoint *text) {
     if (nt_sk_now() > f->until) return false;
     if (!tells) return true;
     int id = SkPDF::NodeID::OtherArtifact;
