@@ -87,3 +87,18 @@ test('a caret beside text goes to the end of the line above, and beside what can
     return [at('a', 100, 3), at('a', 12, 56), at('b', 200, 30), at('d', 5, 38), at('c', 60, 3), at('c', 12, 70)]
   })).toEqual(['#text 0 #text 0', '#text 3 #text 3', 'P 2 P 2', '#text 1 #text 1', 'BODY 1 TEXTAREA 0', 'BODY 1 TEXTAREA 7'])
 })
+
+test('`load` comes before the work that the last image starts', async ({ page }) => {
+  // Otherwise an app draws itself first, and what waits for the page or for a quiet network waits for that.
+  await page.route('**/late.svg', async route => {
+    await new Promise(done => setTimeout(done, 50))
+    await route.fulfill({ contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"/>' })
+  })
+  await page.route('**/work.html', route => route.fulfill({ contentType: 'text/html', body: `<body><img src="late.svg"><script>
+    const seen = [], channel = new MessageChannel()
+    channel.port1.onmessage = () => { const from = performance.now(); while (performance.now() - from < 20); seen.push('work') }
+    document.images[0].onload = () => { seen.push('image'); for (let i = 0; i < 5; i++) channel.port2.postMessage(0) }
+    onload = () => seen.push('load')</script>` }))
+  await page.goto('/work.html')
+  await expect.poll(() => page.evaluate('seen.join(" ")')).toBe('image load work work work work work')
+})
