@@ -13,6 +13,17 @@
 - **Charts:** moving the mouse over an SVG chart of 5,000 to 10,000 shapes takes a half to a fifth of the time, and drawing it
   again a third less.
 - **Styles set by scripts** (`transform`, colors, `var()`, `display`) take as little as a sixth of the time.
+- **Pages with a service worker**: the files that it stores for later no longer hold up what the page asks for now. In
+  SvelteKit's test app a click on a link shows the next page after about 60 ms instead of 245.
+- **Pages with `:has()`**: a click or a move of the mouse restyles only what such a rule can touch. One rule like
+  `html:has(.dark)` used to restyle the whole page each time.
+- **Pages with a menu placed by CSS anchors**: what turns or changes its color no longer lays out the page in every frame.
+- **The `load` event** comes right after the last file it waits for, as in Chromium, and not after what the app does next. On a
+  large page `waitForLoadState('networkidle')` could wait forever because of it.
+- **Pages with container queries**: only elements that ask for the size of a container wait for a layout.
+- **Fixed:** the date and time fields' icons are no longer requests that a page's service worker or a test can see.
+- **Fixed:** a download that Playwright refuses begins and is canceled, as in Chromium.
+- Tests can set the insets of a phone's notch (`Emulation.setSafeAreaInsetsOverride`).
 - **Fixed:** each step of a drag has a frame of its own, as in Chromium. A page that looks at the mouse in frames could miss a
   quick drag. In tldraw a right-click drag then opened the menu in 2 to 3 of 60 runs.
 

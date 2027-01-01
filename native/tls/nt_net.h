@@ -25,6 +25,9 @@ typedef struct { const uint8_t *data; size_t len; } nt_net_bytes;
  * The body goes out first, the method and the headers count for nothing, and FINISHED means that the
  * server has closed the connection. */
 enum { NT_NET_ANY_CERTIFICATE = 1, NT_NET_STREAM = 2 };
+/* The two bits above those: which request gets the next free connection to its server, 0 first. Among equals the oldest.
+ * Only for plain HTTP to this machine. */
+#define NT_NET_RANK(flags) ((flags) >> 2 & 3)
 /* SENT: a stream has handed all bytes that it was given to the system. */
 enum { NT_NET_RESPONSE, NT_NET_DATA, NT_NET_FINISHED, NT_NET_FAILED, NT_NET_SENT };
 

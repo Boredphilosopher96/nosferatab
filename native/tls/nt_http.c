@@ -24,7 +24,7 @@
 
 enum state { HEAD, LENGTH, UNTIL_CLOSE, CHUNK_SIZE, CHUNK, CHUNK_END, TRAILER };
 
-/* One server: what has a connection to it, and the requests that wait for one, oldest first. A page can ask for
+/* One server: what has a connection to it, and the requests that wait for one, by rank and age. A page can ask for
  * thousands of modules at once, and each that ends makes room for the next. */
 struct nt_host {
   nt_host *next;
@@ -96,10 +96,14 @@ static nt_host *host_of(nt_net *net, const char *origin, size_t len) {
 static void stand_in_line(job *j) {
   nt_http *h = j->http;
   h->waits = 1;
-  h->before = h->host->last;
-  if (h->before) h->before->http->behind = j;
+  job *before = h->host->last;
+  while (before && NT_NET_RANK(before->flags) > NT_NET_RANK(j->flags)) before = before->http->before;
+  h->before = before;
+  h->behind = before ? before->http->behind : h->host->first;
+  if (before) before->http->behind = j;
   else h->host->first = j;
-  h->host->last = j;
+  if (h->behind) h->behind->http->before = j;
+  else h->host->last = j;
 }
 
 static void leave_line(job *j) {
