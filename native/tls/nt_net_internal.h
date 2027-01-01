@@ -110,6 +110,8 @@ struct site {
   int running, waiting, warming, conns;
   /* An answer takes a while, so whatever waits for one less is worth a connection. */
   int is_far;
+  /* Its connection took a while, so each packet does. Not so for a busy server on this machine. */
+  int is_remote;
   /* How many connections to make as soon as curl is done with what it does. */
   int wants;
   job *first, *last;

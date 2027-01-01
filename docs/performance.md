@@ -183,10 +183,10 @@ each load, median of 5, ms, 40 ms round trip. What each case was missing:
 | 400 files over HTTP/2 | 621 | 546 | 584 | Each request was a packet of its own, and a server gets ten of those before it must answer (`cork`). Beyond 100 requests up to 6 connections are made at once |
 
 - **Order.** Requests that wait go by Chromium's urgency (`Ask.rank`), not by the order of curl's table. HTTP/2 servers read
-  it in the `priority` header. Chromium's `i` there is left out: Node's server then mixes all answers and all end last (photos
-  23 to 29 ms).
+  it in the `priority` header. Chromium's `i` there is left out.
 - **On this machine nothing of it applies**: sending apart, further connections and early ones start only when a connection
-  or an answer took 5 ms.
+  or an answer took 5 ms. A near HTTP/2 server gets each request at once: 70 pictures took 35 instead of 30 ms when all were
+  sent at the end of a step, because the server began later.
 - **Without gain:** `TCP_QUICKACK` after each read (bundle at 20 ms: 270, 281, 290 ms with and 278, 273, 294 without).
 - **One further connection at a time** for more than 100 files lost to several (again with etags at 80 ms: 435 against 272 ms).
 
