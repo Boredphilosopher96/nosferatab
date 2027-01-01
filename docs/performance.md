@@ -148,6 +148,11 @@ not apply:
 - **Questions that wait here** (`agent/driver/looks.blood`): an assertion not yet true is kept by the driver and answered
   once true or after 400 ms, instead of Playwright polling at 20, 50, 100, 100, then 500 ms. Recognized by the function's
   text; unknown ones answer as before. `kept-steps.spec.ts` in harness/playwright fails when a new Playwright isn't recognized.
+- **Traces that pass over what they saw** (`agent/driver/tracing.blood`): Playwright's snapshot script walks the whole document
+  three times for each action. Recognized by its text, it asks one thing of each part and skips those without a change: 0.3
+  instead of 4 ms on 6,800 nodes. The snapshots stay the same, which `trace.spec.ts` in harness/playwright checks.
+- **What moves stands still between two frames** (`look_moment` in loop.blood), as in Chromium: a command within 16.7 ms of
+  the last frame doesn't style everything that moves again.
 - **Thin LTO**: Blood inlines nothing across files without `--lto thin`, which saves 14 to 23% of instructions. `--pgo`
   adds nothing.
 
@@ -211,6 +216,9 @@ Kept state that isn't a cache:
   when it grows to three times its first size plus 8,192 rows, or when most of the page is new (`is_mostly_new`).
 - **The last result of each subgrid** (`layout/grid/subgrid.blood`): one row each, dropped with the last frame's layout. An
   equal new result gives way to it, so nobody goes through its items again.
+- **What a trace saw** (`engine/dom/seen.blood`): one bit of each node, none while nobody traces. Each change takes it from the
+  node and all around it, as does another tracer from the whole document. Fields, frames, images, open popovers and what is
+  scrolled never have it. It halves the time of a traced test on a long page.
 - **Reused lists** in layout: 16 paragraphs, 8 line breakers, the lists of a grid's setup.
 - **`cssText` of a rule nobody opened** stands in the row of the rule where a copy of its source stood before. The first look
   at its parts, or its way out of the sheet, puts the source back. While a Playwright trace is on, 40% of Grafana's reads

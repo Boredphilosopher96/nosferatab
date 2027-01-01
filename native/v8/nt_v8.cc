@@ -1625,8 +1625,8 @@ inline bool answer_node(const World &w, uint32_t id, const Info &info) {
   return true;
 }
 static_assert(sizeof(nt_v8_tree_node) == 32 && offsetof(nt_v8_tree_node, kind) == 28 && offsetof(nt_v8_tree_node, flags) == 30);
-constexpr uint8_t kDocumentKind = 1, kElementKind = 3;  // of nt.dom.Kind
-constexpr uint16_t kCdata = 8, kClosed = 8, kPrefixed = 16384;  // of nt.dom
+constexpr uint8_t kDocumentKind = 1, kElementKind = 3, kTextKind = 4;  // of nt.dom.Kind
+constexpr uint16_t kCdata = 8, kClosed = 8, kSeen = 64, kPrefixed = 16384;  // of nt.dom
 template <char What>
 bool near_answer(const v8::FunctionCallbackInfo<Value> &info) {
   uint32_t self;
@@ -2109,6 +2109,39 @@ template <uint32_t Op>
 void tree_called(const v8::FunctionCallbackInfo<Value> &info) {
   if (!tree_answer(info, Op)) member_called(info);
 }
+// What `contains` does for a trace, see NT_V8_TRACED. False when the host can't, and then nothing is left as seen.
+bool traced(const v8::FunctionCallbackInfo<Value> &info, uint32_t what) {
+  v8::Isolate *iso = info.GetIsolate();
+  auto *rt = static_cast<nt_v8_rt *>(iso->GetData(0));
+  const Identity *who = is_wrapper(info.This()) ? identity(iso, info.This()) : nullptr;
+  if (!who || !who->is_node) return false;
+  if (what == NT_V8_TRACE_NUMBER) { info.GetReturnValue().Set(++rt->traces); return true; }
+  if (what <= NT_V8_TRACE_LOSE)
+    if (const nt_v8_tree_node *n = lent_node(rt->loan, info.This())) {
+      bool seen = n->flags & kSeen && (n->kind == kElementKind || n->kind == kTextKind);
+      if (what == NT_V8_TRACE_ASK || seen == (what == NT_V8_TRACE_KEEP)) { info.GetReturnValue().Set(seen); return true; }
+    }
+  if (rt->waiting.count) nt_send_waiting(rt);
+  World *w = rt->worlds[static_cast<const Wrapper *>(who)->world].get();
+  v8::ReturnValue<Value> rv = info.GetReturnValue();
+  Frame f{nullptr, w, &rv};
+  f.outer = rt->frame;
+  double by = info.Length() > 1 && info[1]->IsUint32() ? info[1].As<v8::Uint32>()->Value() : 0;
+  nt_v8_call call{rt, rt->user, w->group->page, w->id, NT_V8_TRACE | NT_V8_SHORT, {NT_V8_NODE, who->id, who->extra, what, by, 0}};
+  rt->frame = &f;
+  Loan before = rt->loan;
+  int32_t done = rt->host(&call, nullptr, 0, reinterpret_cast<const uint8_t *>(""), 0);
+  rt->frame = f.outer;
+  take_styled(rt, f.loan, before);
+  if (!done) stop_broken(w);
+  return true;
+}
+void contains_called(const v8::FunctionCallbackInfo<Value> &info) {
+  if (tree_answer(info, NT_V8_CONTAINS)) return;
+  if (info.Length() && info[0]->IsInt32())
+    if (uint32_t what = uint32_t(info[0].As<v8::Int32>()->Value()) - NT_V8_TRACED; what <= NT_V8_TRACE_BEGIN && traced(info, what)) return;
+  member_called(info);
+}
 // Texts lie apart from the tree, so the host has to say them, but the short way.
 void value_got(const v8::FunctionCallbackInfo<Value> &info) {
   if (!tree_answer(info, NT_V8_NODE_VALUE)) size_got(info);
@@ -2223,7 +2256,7 @@ v8::FunctionCallback callback_of(const Method &m) {
   if (m.op == NT_V8_STYLE_PRIORITY && m.kind == NT_V8_METHOD) return priority_asked;
   if (m.op == NT_V8_COMPUTED_STYLE && m.kind == NT_V8_METHOD) return computed_got;
   if (m.op == NT_V8_CHECK_VISIBILITY && m.kind == NT_V8_METHOD) return visible_asked;
-  if (m.op == NT_V8_CONTAINS && m.kind == NT_V8_METHOD) return tree_called<NT_V8_CONTAINS>;
+  if (m.op == NT_V8_CONTAINS && m.kind == NT_V8_METHOD) return contains_called;
   if (m.op == NT_V8_GET_BY_ID && m.kind == NT_V8_METHOD) return id_called;
   if (m.op == NT_V8_GET_ROOT_NODE && m.kind == NT_V8_METHOD) return tree_called<NT_V8_GET_ROOT_NODE>;
   if (m.op == NT_V8_NOW && m.kind == NT_V8_METHOD) return now_called;
@@ -4044,7 +4077,7 @@ const intptr_t *references() {
     add(replace_called), add(frame_set), add(frame_query), add(frame_delete), add(frame_list), add(frame_define);
     add(window_name_set), add(window_name_delete), add(window_name_define), add(window_name_describe);
     add(window_number_get), add(window_number_set), add(window_number_delete), add(window_number_define), add(window_number_describe);
-    add(style_got), add(classes_got), add(style_called), add(style_asked), add(priority_asked), add(style_length_got), add(computed_got), add(class_asked), add(id_called), add(value_got), add(tree_called<NT_V8_GET_ROOT_NODE>), add(tree_called<NT_V8_CONTAINS>), add(tree_called<NT_V8_SHADOW_ROOT>), add(tree_called<NT_V8_DOCUMENT_ELEMENT>), add(tree_called<NT_V8_HEAD>), add(tree_called<NT_V8_BODY>), add(tree_called<NT_V8_ASSIGNED_SLOT>), add(tree_called<NT_V8_ACTIVE_ELEMENT>), add(visible_asked), add(tree_called<NT_V8_DEFAULT_VIEW>),
+    add(style_got), add(classes_got), add(style_called), add(style_asked), add(priority_asked), add(style_length_got), add(computed_got), add(class_asked), add(id_called), add(value_got), add(tree_called<NT_V8_GET_ROOT_NODE>), add(contains_called), add(tree_called<NT_V8_SHADOW_ROOT>), add(tree_called<NT_V8_DOCUMENT_ELEMENT>), add(tree_called<NT_V8_HEAD>), add(tree_called<NT_V8_BODY>), add(tree_called<NT_V8_ASSIGNED_SLOT>), add(tree_called<NT_V8_ACTIVE_ELEMENT>), add(visible_asked), add(tree_called<NT_V8_DEFAULT_VIEW>),
         add(size_got), add(side_got), add(side_set), add(may_reach), add(foreign_list), add(foreign_frames);
     add(foreign_get<Local<v8::Name>>), add(foreign_set<Local<v8::Name>>), add(foreign_query<Local<v8::Name>>), add(foreign_describe<Local<v8::Name>>);
     add(foreign_get<uint32_t>), add(foreign_set<uint32_t>), add(foreign_query<uint32_t>), add(foreign_describe<uint32_t>);
