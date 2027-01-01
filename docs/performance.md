@@ -129,9 +129,13 @@ not apply:
 
 - **Thorough collection waits for 30 s of silence**, not 2 s, since it forgets what V8 learned about the code. Costs memory
   during short pauses (1,300 MB at most against 300; Chromium 1,650).
+- **The modules of a bundle are compiled with it**, on a thread or on the page's (`nt_bundle_hints`). One by one, as each
+  first runs, they take five times as long. For 4 MB that costs 15 to 20 ms where none of them run, pays from about 15% on,
+  and saves 80 if all do. Not for a script alone in its page that doesn't start its modules (`starts_modules`).
+- **Scripts behind one that blocks the parser** go to the threads as soon as they arrive (`Page.take_early_scripts`), not
+  when the parser reaches them: 8 files of 500 kB load in 46 ms, not 83.
 - **A page waits for the thread that compiles its next script only if that has begun**, or if the script is a bundle that
-  starts its own modules (`starts_modules`). Threads compile a bundle's modules with it. For 4 MB whose modules all run that
-  saves 55 ms, and where none run it costs 18.
+  starts its own modules.
 - **An early collection** (`kPile` in `native/v8/nt_v8.cc`): V8 alone lets the heap grow to four times what was alive. 0.25 s
   after as much garbage as live data has piled up, a full one begins beside the page, once for each load and every 5 s at
   most. An agent's session with 100,000 rows peaks at 750 MB, not 1,090. Without the wait React still held the old rows in

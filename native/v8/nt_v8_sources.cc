@@ -213,6 +213,12 @@ size_t nt_code_length(const uint8_t *s, size_t len) {
   size_t end = len;
   while (end && (s[end - 1] == '\n' || s[end - 1] == '\r')) end--;
   size_t at = end;
+  // By blocks, as the last line can be all of a bundle: 2.8 ms for 4 MB otherwise.
+  for (; at >= 256; at -= 256) {
+    uint8_t hit = 0;
+    for (size_t i = at - 256; i < at; i++) hit |= s[i] == '\n';
+    if (hit) break;
+  }
   while (at && s[at - 1] != '\n') at--;
   if (end - at < 1024 || memcmp(s + at, kMap.data(), kMap.size())) return len;
   // Only where all of the line is the address, whatever comes before it: nothing here ends a text or a comment.

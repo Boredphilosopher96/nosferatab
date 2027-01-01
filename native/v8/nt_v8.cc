@@ -5910,8 +5910,15 @@ nt_v8_val nt_v8_run(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size_t 
     if (is_ahead && script.IsEmpty()) return caught(rt, cx, tc);
     if (!own && !is_ahead && !saved.was_asked) saved = nt_find_code(text, false);
     auto [code, code_len] = own ? own_code(text) : std::pair<const uint8_t *, size_t>(saved.bytes.get(), saved.len);
+    bool (*ask)(int, void *);
+    std::shared_ptr<void> hints;
+    if (!is_ahead && !own && !code_len && len >= NT_V8_LONG_SCRIPT && !nt_recording()) hints = nt_bundle_hints(rt, shared ? std::string_view(shared->bytes).substr(0, shared->code) : text, shared && shared->is_ascii, &ask);
+    if (hints) {
+      v8::ScriptCompiler::Source src(s, origin, ask, hints.get());
+      if (!v8::ScriptCompiler::Compile(cx, &src, v8::ScriptCompiler::kConsumeCompileHints).ToLocal(&script)) return caught(rt, cx, tc);
+    }
     v8::ScriptCompiler::Source src(s, origin, nt_saved_code(code, code_len), saved.task);
-    if (!is_ahead && !v8::ScriptCompiler::Compile(cx, &src, code_len ? v8::ScriptCompiler::kConsumeCodeCache : nt_recording() || nt_is_noted(from) ? v8::ScriptCompiler::kProduceCompileHints : v8::ScriptCompiler::kNoCompileOptions).ToLocal(&script)) return caught(rt, cx, tc);
+    if (!is_ahead && !hints && !v8::ScriptCompiler::Compile(cx, &src, code_len ? v8::ScriptCompiler::kConsumeCodeCache : nt_recording() || nt_is_noted(from) ? v8::ScriptCompiler::kProduceCompileHints : v8::ScriptCompiler::kNoCompileOptions).ToLocal(&script)) return caught(rt, cx, tc);
     if (!own) nt_count_code(src.GetCachedData());
     if (!own) know(rt, shared, text, s, from, line, terms, script->GetUnboundScript(), {}, 0, code_len);
   }

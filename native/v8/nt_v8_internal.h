@@ -600,6 +600,7 @@ struct nt_v8_rt {
   std::vector<Widened *> widened;
   bool shows_sources = false;  // a driver has asked for scripts or their coverage, so V8 gets them whole
   std::vector<Ahead *> ahead;  // scripts that other threads compile, see nt_v8_ahead
+  bool has_company = true;     // see nt_v8_has_company
   uintptr_t stack_limit = 0;   // what V8 was last told, see Room
   Watch watch;
   v8::Isolate *iso = nullptr;  // starts with the first operation that needs it
@@ -755,6 +756,7 @@ bool nt_is_noted(std::string_view url);
 // Tells of a position whether the function there is a module of a bundle, see `Text` in nt_v8_ahead.cc.
 std::function<bool(int)> nt_bundle_modules(std::string_view text);
 bool nt_looks_bundled(std::string_view text);
+std::shared_ptr<void> nt_bundle_hints(nt_v8_rt *, std::string_view text, bool is_ascii, bool (**ask)(int, void *));
 // Whether there is bytecode of earlier runs at all, and that of a script with this text. On any thread, once the first was asked.
 bool nt_has_code();
 Bytecode nt_find_code(std::string_view text, bool module);
