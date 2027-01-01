@@ -4,12 +4,20 @@
 
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <thread>
 #include <unordered_map>
 #include <vector>
+
+#include <unistd.h>
+#ifdef __linux__
+#include <sched.h>
+#endif
 
 #include "include/core/SkBitmap.h"
 #include "include/core/SkBlurTypes.h"
@@ -177,6 +185,11 @@ struct Canvas {
   bool pale = false;  // `putImageData` wrote to it, which leaves its alpha even on a canvas without
   bool low_first = false, solid = false;  // the lowest row is the first; WebGL without alpha
   std::vector<State> states{State{}};
+  // A copy of a canvas that becomes a file on another thread. What changes is guarded by the lock of `Files`.
+  bool is_file = false, is_waiting = false;
+  uint32_t file_kind = 0;
+  float file_quality = 0;
+  std::vector<uint8_t> file;
   void forget() {
     now = pixels = nullptr;
     ink.reset();
@@ -1053,6 +1066,110 @@ size_t nt_sk_webp(const uint8_t *pixels, size_t len, uint32_t w, uint32_t h, uin
   Capped to(out, cap);
   return encode_webp(&to, SkPixmap(SkImageInfo::Make(int(w), int(h), kRGBA_8888_SkColorType, kPremul_SkAlphaType, SkColorSpace::MakeSRGB()), pixels, size_t(w) * 4), float(quality)) ? to.bytesWritten() : 0;
 }
+}  // extern "C"
+// Files that other threads make, each from a copy of its canvas, so that the page goes on meanwhile.
+namespace {
+bool file_of(SkPixmap px, bool floats, uint32_t kind, float quality, std::vector<uint8_t> &file) {
+  Growing to(file);
+  // 92 is what ImageEncoder takes when the page names no quality.
+  if (kind == 1) {
+    SkJpegEncoder::Options o;
+    o.fQuality = quality >= 0 && quality <= 1 ? int(quality * 100 + 0.5f) : 92;
+    o.fAlphaOption = SkJpegEncoder::AlphaOption::kBlendOnBlack;
+    SkBitmap b;
+    // 8 bits are too few for a space without a curve.
+    sk_sp<SkColorSpace> curved = px.colorSpace() ? px.colorSpace()->makeSRGBGamma() : SkColorSpace::MakeSRGB();
+    if ((floats || !SkColorSpace::Equals(curved.get(), px.colorSpace())) && b.tryAllocPixels(px.info().makeColorType(kN32_SkColorType).makeColorSpace(curved)) && px.readPixels(b.pixmap())) px = b.pixmap();
+    return SkJpegEncoder::Encode(&to, px, o);
+  }
+  if (kind == 2) return encode_webp(&to, px, quality >= 0 && quality <= 1 ? quality * 100 : 80);
+  if (nt_sk_png_of(px, file)) return true;
+  file.clear();
+  SkPngEncoder::Options o;
+  o.fFilterFlags = SkPngEncoder::FilterFlag::kSub;
+  o.fZLibLevel = 3;
+  return SkPngEncoder::Encode(&to, px, o);
+}
+bool pixels_of(Canvas &c, SkPixmap &px) {
+  if (!c.still && !wake(c)) return false;
+  return c.surface ? c.surface->peekPixels(&px) : c.still->peekPixels(&px);
+}
+struct Files {
+  std::mutex lock;
+  std::condition_variable done;
+  std::deque<std::shared_ptr<Canvas>> jobs;
+  int threads = 0;
+};
+Files &files() { static auto *f = new Files; return *f; }
+// None on a single processor. Counted before the sandbox closes.
+const int kMostFileThreads = [] {
+  int n = int(sysconf(_SC_NPROCESSORS_ONLN));
+#ifdef __linux__
+  cpu_set_t mine;
+  if (!sched_getaffinity(0, sizeof mine, &mine)) n = CPU_COUNT(&mine);
+#endif
+  return std::clamp(n - 1, 0, 3);
+}();
+// The threads end when nothing is left to do.
+void make_files() {
+  Files &q = files();
+  std::unique_lock hold(q.lock);
+  while (!q.jobs.empty()) {
+    std::shared_ptr<Canvas> c = std::move(q.jobs.front());
+    q.jobs.pop_front();
+    hold.unlock();
+    std::vector<uint8_t> made;
+    SkPixmap px;
+    // Nobody waits for it when its page is gone.
+    if (c.use_count() > 1 && pixels_of(*c, px) && !file_of(px, c->floats, c->file_kind, c->file_quality, made)) made.clear();
+    c->surface = nullptr;
+    hold.lock();
+    c->file = std::move(made);
+    c->is_waiting = false;
+    q.done.notify_all();
+  }
+  q.threads--;
+}
+}  // namespace
+extern "C" {
+uint32_t nt_sk_canvas_encode_ahead(uint32_t id, uint32_t kind, float quality) {
+  auto c = canvas_of(id);
+  if (kMostFileThreads < 1 || !c || c->is_file || size_t(c->info.width()) * size_t(c->info.height()) < kLeastPixels) return 0;
+  std::shared_ptr<Canvas> copy;
+  {
+    std::lock_guard l(c->lock);
+    if (c->still) return 0;
+    // One without pixels is drawn by the other thread, and stays without, the first time.
+    if (!c->surface && !std::exchange(c->encoded, true)) {
+      if (!bytes().take(c->info.computeMinByteSize())) return 0;
+      copy = std::make_shared<Canvas>();
+      copy->info = c->info;
+      copy->list = c->list;
+    } else {
+      if (!wake(*c)) return 0;
+      if (!c->now) c->now = c->surface->makeImageSnapshot();
+      if (!c->now || !bytes().share(*c->now)) return 0;
+      copy = std::make_shared<Canvas>();
+      copy->info = c->info;
+      copy->still = c->now;
+    }
+    copy->opaque = c->opaque;
+    copy->floats = c->floats;
+  }
+  copy->is_file = copy->is_waiting = true;
+  copy->file_kind = kind;
+  copy->file_quality = quality;
+  Files &q = files();
+  {
+    std::lock_guard l(q.lock);
+    q.jobs.push_back(copy);
+    if (q.threads < kMostFileThreads) {
+      std::thread(make_files).detach();
+      q.threads++;
+    }
+  }
+  return add(std::move(copy));
+}
 size_t nt_sk_canvas_encode(uint32_t id, uint32_t kind, float quality, uint8_t *out, size_t cap) {
   // A file that didn't fit, for the next call, which brings enough room.
   static thread_local struct { uint32_t id, kind; float quality; std::vector<uint8_t> file; } large;
@@ -1063,8 +1180,13 @@ size_t nt_sk_canvas_encode(uint32_t id, uint32_t kind, float quality, uint8_t *o
   }
   file.clear();
   auto c = canvas_of(id);
-  SkPixmap px;
   if (!c) return 0;
+  if (c->is_file) {
+    std::unique_lock hold(files().lock);
+    files().done.wait(hold, [&] { return !c->is_waiting; });
+    if (c->file.size() <= cap) memcpy(out, c->file.data(), c->file.size());
+    return c->file.size();
+  }
   std::lock_guard l(c->lock);
   struct Asleep {  // a file of a canvas without pixels takes them for that long, the first time
     Canvas *c = nullptr;
@@ -1076,38 +1198,12 @@ size_t nt_sk_canvas_encode(uint32_t id, uint32_t kind, float quality, uint8_t *o
       c->list = std::move(list);
     }
   } asleep;
-  if (!c->still && !c->surface) {
-    if (!std::exchange(c->encoded, true)) {
-      asleep.c = c.get();
-      asleep.list = c->list;
-    }
-    if (!wake(*c)) return 0;
+  if (!c->still && !c->surface && !std::exchange(c->encoded, true)) {
+    asleep.c = c.get();
+    asleep.list = c->list;
   }
-  if (!(c->surface ? c->surface->peekPixels(&px) : c->still->peekPixels(&px))) return 0;
-  Growing to(file);
-  bool done;
-  // 92 is what ImageEncoder takes when the page names no quality.
-  if (kind == 1) {
-    SkJpegEncoder::Options o;
-    o.fQuality = quality >= 0 && quality <= 1 ? int(quality * 100 + 0.5f) : 92;
-    o.fAlphaOption = SkJpegEncoder::AlphaOption::kBlendOnBlack;
-    SkBitmap b;
-    // 8 bits are too few for a space without a curve.
-    sk_sp<SkColorSpace> curved = px.colorSpace() ? px.colorSpace()->makeSRGBGamma() : SkColorSpace::MakeSRGB();
-    if ((c->floats || !SkColorSpace::Equals(curved.get(), px.colorSpace())) && b.tryAllocPixels(px.info().makeColorType(kN32_SkColorType).makeColorSpace(curved)) && px.readPixels(b.pixmap())) px = b.pixmap();
-    done = SkJpegEncoder::Encode(&to, px, o);
-  } else if (kind == 2) {
-    done = encode_webp(&to, px, quality >= 0 && quality <= 1 ? quality * 100 : 80);
-  } else if (nt_sk_png_of(px, file)) {
-    done = true;
-  } else {
-    file.clear();
-    SkPngEncoder::Options o;
-    o.fFilterFlags = SkPngEncoder::FilterFlag::kSub;
-    o.fZLibLevel = 3;
-    done = SkPngEncoder::Encode(&to, px, o);
-  }
-  if (!done) return 0;
+  SkPixmap px;
+  if (!pixels_of(*c, px) || !file_of(px, c->floats, kind, quality, file)) return 0;
   size_t size = file.size();
   if (size <= cap) memcpy(out, file.data(), size); else large = {id, kind, quality, std::move(file)};
   return size;
