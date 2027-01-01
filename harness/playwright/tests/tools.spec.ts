@@ -228,6 +228,29 @@ test('a key behind a slow one comes after what the page put off', async ({ page 
   await expect(page.locator('body')).toHaveAttribute('data-said', 'put off,paste,microtask,timer,clipboard')
 })
 
+// Grafana replaces a field about 160 ms after its dialog opens, while a test presses arrows and Enter in it. In Chromium the
+// keys go to both fields then and the test fails; here what the page put off comes after them.
+test('plain keys in a row stay together', async ({ page }) => {
+  await page.goto('/account.html')
+  await page.evaluate(() => {
+    document.body.innerHTML = '<input>'
+    const said: string[] = []
+    addEventListener('keydown', e => {
+      said.push(e.key)
+      if (e.key === 'ArrowDown') {
+        const from = performance.now()
+        while (performance.now() - from < 20);
+        const { port1, port2 } = new MessageChannel()
+        port1.onmessage = () => { said.push('put off'); document.body.dataset.said = said.join() }
+        port2.postMessage(0)
+      }
+    })
+  })
+  await page.locator('input').focus()
+  await Promise.all(['ArrowDown', 'ArrowUp', 'Enter'].map(key => page.keyboard.press(key)))
+  await expect(page.locator('body')).toHaveAttribute('data-said', 'ArrowDown,ArrowUp,Enter,put off')
+})
+
 test('focus goes at once with the attribute that allowed it, and later with everything else', async ({ page }) => {
   await page.goto('/account.html')
   const said = await page.evaluate(async () => {
