@@ -272,6 +272,8 @@ NT_API void nt_v8_ahead_kept(nt_v8_rt *, uint64_t id, uint64_t name, const uint8
 // Gives the empty pages that V8 holds in reserve since the last collection back to the system, on another
 // thread. The next work takes new ones, about 0.2 ms for each MB, so call it when a page is idle.
 NT_API void nt_v8_empty_pool(nt_v8_rt *);
+// Objects that V8 makes in the old generation start in the new one again, until it decides anew. 0 if the heap wasn't found.
+NT_API int32_t nt_v8_forget_tenured(nt_v8_rt *);
 /* Whether V8 keeps its heap small, at the price of more collections. */
 NT_API void nt_v8_save_memory(nt_v8_rt *, int32_t on);
 // Whether pages are opening documents. V8 then puts off collections of the whole heap, for 7 s at most.

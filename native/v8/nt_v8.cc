@@ -4843,6 +4843,10 @@ static void trim_soon() {
 // there is one in kEarly at most. Marking takes as long as what is alive is large: TanStack Table with 900 MB alive paid 1.5 s of
 // processor time for a quarter less. So none of this happens once more than kLight is alive. V8's own go on as before.
 static constexpr size_t kPile = 128 << 20, kLight = 256 << 20;
+// With up to kFew alive marking takes 5 to 20 ms, mostly on other threads, so there it may come after every kLitter and
+// in the middle of a driver's commands. An agent's snapshots of a long document leave that much once V8 has learned to
+// make their objects in the old generation, and its own first collection came after 110 MB of them.
+static constexpr size_t kFew = 32 << 20, kLitter = 16 << 20;
 static constexpr uint64_t kSettled = 250'000'000, kEarly = 5'000'000'000;
 static void marking_begins(v8::Isolate *, v8::GCType, v8::GCCallbackFlags, void *data) {
   auto *rt = static_cast<nt_v8_rt *>(data);
@@ -4856,6 +4860,8 @@ static void collection_ends(v8::Isolate *iso, v8::GCType type, v8::GCCallbackFla
   save_if_large(rt, rt->collecting.after);
   if (type == v8::kGCTypeMarkSweepCompact) {
     rt->is_marking = false;
+    rt->is_littered = false;
+    rt->is_emptied = rt->collecting.before > std::max(rt->collecting.after + kLitter, 3 * rt->collecting.after);
     rt->has_collected = true;
     rt->left = heap_size(rt);
     rt->kept = std::min(rt->kept, rt->left);
@@ -4866,6 +4872,7 @@ static void collection_ends(v8::Isolate *iso, v8::GCType type, v8::GCCallbackFla
     if (size_t enough = std::exchange(rt->clears, 0)) judge_worlds(rt, rt->left, enough, rt->unlittered);
   } else if (!rt->is_marking) {
     rt->piled_at = rt->left <= kLight && rt->collecting.after > rt->left + std::max(kPile, rt->left) ? steady_ns() : 0;
+    rt->is_littered = rt->left <= kFew && rt->collecting.after > rt->left + std::max(kLitter, rt->left);
   }
   if (rt->collecting.before >= rt->collecting.after + kMuch) rt->dropped_much = true;
   // What went lay there before the open worlds came. A full one takes closed worlds along too, whose heap was `unlittered`.
@@ -5078,8 +5085,32 @@ uint64_t nt_v8_gives_way(nt_v8_rt *rt) {
   uint64_t now = steady_ns();
   return now < until ? until - now : 0;
 }
+void nt_forget_tenured(void *heap, uint8_t is_old)
+    NT_SYMBOL("_ZN2v88internal4Heap36ResetAllAllocationSitesDependentCodeENS0_14AllocationTypeE");
+// V8 takes its decision to make objects in the old generation back where it finds less than a tenth of that alive. An agent's
+// snapshot is alive while it is made, garbage right after, and a small page beside it keeps more than a tenth. So here a third
+// is enough. The heap lies in the isolate, and its second field leads back. NT_V8_BUILD's next version may move it.
+int32_t nt_v8_forget_tenured(nt_v8_rt *rt) {
+  static constexpr size_t kHeap = 0xfca0;
+  if (!rt->iso) return 0;
+  v8::Isolate::Scope is(rt->iso);
+  char *heap = reinterpret_cast<char *>(rt->iso) + kHeap;
+  if (*reinterpret_cast<v8::Isolate **>(heap + sizeof(void *)) != rt->iso) return 0;
+  nt_forget_tenured(heap, 1);
+  return 1;
+}
 int32_t nt_v8_pump(nt_v8_rt *rt, int32_t max) {
-  if (!rt->iso || nt_v8_gives_way(rt)) return 0;
+  if (!rt->iso) return 0;
+  if (std::exchange(rt->is_emptied, false) && rt->left <= kFew) {
+    nt_v8_forget_tenured(rt);
+    // V8 keeps the pages for new objects, of which a page with so little alive needs few.
+    nt_v8_empty_pool(rt);
+  }
+  if (rt->is_littered && !rt->is_loading && !rt->is_marking && steady_ns() >= rt->next_sweep) {
+    rt->next_sweep = steady_ns() + kSettled;
+    nt_v8_start_marking(rt);
+  }
+  if (nt_v8_gives_way(rt)) return 0;
   if (rt->piled_at && !rt->is_loading && nt_cores() > 1 && steady_ns() >= std::max(rt->piled_at + kSettled, rt->next_early)) {
     rt->piled_at = 0;
     rt->next_early = steady_ns() + kEarly;

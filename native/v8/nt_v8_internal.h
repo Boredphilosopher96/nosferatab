@@ -659,6 +659,9 @@ struct nt_v8_rt {
   bool is_marking = false;  // for a full collection
   size_t cleaned = 0;   // the heap's size after the last nt_v8_collect
   size_t left = 0;      // the same after the last full collection, whoever began it
+  bool is_littered = false; // whether the last scavenge left much more than the little that was alive
+  bool is_emptied = false;  // whether a collection just found most of the heap dead
+  uint64_t next_sweep = 0;  // no collection begins before this only because of that
   uint64_t piled_at = 0;    // when the last scavenge left so much that a full collection would pay, or 0
   uint64_t next_early = 0;  // none begins before this only because of that
   bool is_loading = false;
