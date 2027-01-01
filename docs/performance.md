@@ -168,10 +168,11 @@ each load, median of 5, ms, 40 ms round trip. What each case was missing:
 | TLS 1.2 | 490 | 368 | 463 | No session tickets and no False Start (patches in `native/deps/build.sh`) |
 | HTTP/1.1, small page | 332 | 286 | 337 | Connections were made when a file needed one. Now a far server gets all six with the first answer |
 | Three hosts with `preconnect` | 845 | 727 | 956 | The link did nothing (`Session.preconnect`). Chromium without a window ignores it too |
-| 400 files over HTTP/2 | 621 | 546 | 584 | Each request was a packet of its own, and a server gets ten of those before it must answer (`cork`). Beyond 100 requests up to 4 connections are made at once |
+| 400 files over HTTP/2 | 621 | 546 | 584 | Each request was a packet of its own, and a server gets ten of those before it must answer (`cork`). Beyond 100 requests up to 6 connections are made at once |
 
 - **Order.** Requests that wait go by Chromium's urgency (`Ask.rank`), not by the order of curl's table. HTTP/2 servers read
-  it in the `priority` header.
+  it in the `priority` header. Chromium's `i` there is left out: Node's server then mixes all answers and all end last (photos
+  23 to 29 ms).
 - **On this machine nothing of it applies**: sending apart, further connections and early ones start only when a connection
   or an answer took 5 ms.
 - **Without gain:** `TCP_QUICKACK` after each read (bundle at 20 ms: 270, 281, 290 ms with and 278, 273, 294 without).
