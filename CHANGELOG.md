@@ -8,6 +8,11 @@
   download took. Playwright sees ordinary requests. `--no-early-requests` turns it off.
 - **Faster:** `getBBox` and its kin measure only the element asked about, not every SVG of the page, and running SMIL
   animations no longer resolve styles that they replace.
+- **Tables and grids of 100,000 rows:** scrolling, hovering and sorting take 10 to 30% less processor time in AG Grid, Ant Design
+  and TanStack Table.
+- **Charts:** moving the mouse over an SVG chart of 5,000 to 10,000 shapes takes a half to a fifth of the time, and drawing it
+  again a third less.
+- **Styles set by scripts** (`transform`, colors, `var()`, `display`) take as little as a sixth of the time.
 - **Fixed:** each step of a drag has a frame of its own, as in Chromium. A page that looks at the mouse in frames could miss a
   quick drag. In tldraw a right-click drag then opened the menu in 2 to 3 of 60 runs.
 
