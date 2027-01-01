@@ -285,6 +285,7 @@ void nt_v8_code_shut(void) { g_is_shut = true, g_notes = -1; }
 void nt_v8_code_recording(nt_v8_text *out) { *out = {recording().data(), recording().size()}; }
 void nt_v8_code_open(int32_t fd, uint32_t tag, const uint8_t *entries, size_t len) {
   Saved &s = saved();
+  g_is_shut = false;
   s.fd = fd;
   s.tag = tag;
   s.fits = -1;

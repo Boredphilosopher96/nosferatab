@@ -37,6 +37,20 @@ sandbox closed. A process that runs no page compiles that text in its own sandbo
 make the wrong function compile early. What remains is a bug in V8's parser, which every page reaches anyway. It could not reach a
 browser with a login, since those take no kept code.
 
+## What a run leaves behind
+
+A browser without a profile forgets its pages, cookies and storage, and leaves only this, for you alone to read:
+
+| In `compiled/` | |
+| --- | --- |
+| `notes/*.notes` | text of script files that were noted, until a later browser starts and has them compiled |
+| `scripts` | their bytecode, at most 64 MB and 512 scripts; the oldest leave |
+| `key` | what seals it |
+
+`compiled/` is in `~/.local/share/nosferatab` on Linux (or below `XDG_DATA_HOME`), in
+`~/Library/Application Support/nosferatab` on macOS, or in `NOSFERATAB_HOME`. With `NOSFERATAB_COMPILED=0` a browser leaves
+nothing there, and `nosferatab compile --clear` removes what is there. `tools/check-sandbox.py` checks what is left with and without it.
+
 ## The file
 
 `compiled/scripts` in the data folder, key in `compiled/key`. Folder 0700, files 0600, single-link, opened without following
