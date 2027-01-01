@@ -34,6 +34,7 @@ Fixed, now as in Chromium:
   after a shortcut.
 - Arrow Up and Down in Lexical, ProseMirror and TinyMCE could end one letter beside Chromium's place.
 - Arrow Right at the end of a text that ends with a space moved the caret back by one.
+- A page and the documents in its frames are drawn at the same moment. They could be up to a frame apart.
 
 ## 0.1.9
 

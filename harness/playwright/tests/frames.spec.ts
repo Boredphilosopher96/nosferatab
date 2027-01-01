@@ -118,3 +118,24 @@ test('lays out a frameset', async ({ page }) => {
   await page.frame('body')!.getByRole('button').click()
   await expect(page.frame('list')!.locator('body')).toHaveText('600')
 })
+
+// Each used to have a beat of its own, and a page's observer heard late of what is in its frame.
+test('a page and the document in its frame are drawn together', async ({ page }) => {
+  await page.goto('/account.html')
+  const apart = await page.evaluate(async () => {
+    const f = document.createElement('iframe')
+    f.src = '/card.html'
+    const loaded = new Promise((done) => { f.onload = done })
+    document.body.append(f)
+    await loaded
+    const draw = (w: Window) => new Promise<number[]>((done) => {
+      const at: number[] = []
+      const next = () => { if (at.push(performance.now()) < 21) w.requestAnimationFrame(next); else done(at) }
+      w.requestAnimationFrame(next)
+    })
+    const [own, inner] = await Promise.all([draw(window), draw(f.contentWindow!)])
+    return own.map((t, i) => Math.abs(t - inner[i])).sort((a, b) => a - b)
+  })
+  // Half of a beat is 8 ms. A busy machine may keep some of them apart.
+  expect(apart[10], apart.join()).toBeLessThan(3)
+})
