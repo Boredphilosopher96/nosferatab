@@ -251,6 +251,21 @@ test('plain keys in a row stay together', async ({ page }) => {
   await expect(page.locator('body')).toHaveAttribute('data-said', 'ArrowDown,ArrowUp,Enter,put off')
 })
 
+// Monaco deletes what was cut by a timer, and then the document stayed empty after Control+X, Control+V.
+// In Chromium 12 of 12 shortcuts let a timer without a delay go first.
+test('a paste right after a cut comes after a timer of the cut', async ({ page }) => {
+  await page.goto('/account.html')
+  await page.evaluate(() => {
+    document.body.innerHTML = '<div contenteditable>words</div>'
+    const said: string[] = []
+    addEventListener('cut', () => { setTimeout(() => said.push('deleted'), 0) })
+    addEventListener('paste', () => { said.push('paste'); document.body.dataset.said = said.join() })
+  })
+  await page.locator('div').focus()
+  for (const key of 'axv') await page.keyboard.press(`ControlOrMeta+${key}`)
+  await expect(page.locator('body')).toHaveAttribute('data-said', 'deleted,paste')
+})
+
 test('focus goes at once with the attribute that allowed it, and later with everything else', async ({ page }) => {
   await page.goto('/account.html')
   const said = await page.evaluate(async () => {
