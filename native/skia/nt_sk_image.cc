@@ -586,9 +586,9 @@ uint64_t nt_sk_now() { return uint64_t(std::chrono::duration_cast<std::chrono::n
 void nt_sk_drew() {
 #ifdef __GLIBC__
   // Until the first rest a buffer over 128 KB, such as each strip of a picture, would be mapped, zeroed by faults and unmapped
-  // each time, and a browser that records doesn't rest. What is freed at the end of the heap still goes back at 256 KB, as
-  // nt_v8_begin says: 2 MB cost each browser 2 to 5 MB for nothing.
-  if (!last_drawing.exchange(nt_sk_now(), std::memory_order_relaxed)) mallopt(M_MMAP_THRESHOLD, 1 << 20);
+  // each time, and a browser that records doesn't rest. What is freed at the end of the heap goes back at 256 KB. That is said
+  // again here, and saves each browser of the CI suite 3 MB. With 2 MB it needed 2 to 5 more, and nothing was faster.
+  if (!last_drawing.exchange(nt_sk_now(), std::memory_order_relaxed)) mallopt(M_TRIM_THRESHOLD, 256 << 10), mallopt(M_MMAP_THRESHOLD, 1 << 20);
 #else
   last_drawing.store(nt_sk_now(), std::memory_order_relaxed);
 #endif
