@@ -184,6 +184,7 @@ column: largest figure for ordinary pages, then for the page made for it.
 |---|---|---|---|
 | Shaped words (`text/words.blood`) | 2,048 words | Never: the key has the fonts and the text | 1.4% more; 8% for labels on a canvas |
 | Shared styles (`style/resolve.blood`) | Emptied with the style tables, when they have grown | The viewport, the root's font size or a sheet changes | 2.5% more; 73% for 2,000 cards that use `var()` |
+| The last style of elements alike but for their `style` attribute (`style/resolve.blood`, `like`) | 64 rows | Emptied with the style tables. A stale row does no harm: `with_new_values` compares the whole key | Not measured for the four. About 5% for a jump in react-window with 100,000 rows, whose cells differ in `left` and `top` |
 | Values after `var()` (`style/sheets.blood`) | 128 | Never: the key is the text | Nothing; 6% for the same cards |
 | Selector answers (`css/matcher.blood`) | 256, and up to 65,536 when they push each other out | Lives for one pass over an unchanged document | Nothing; 9 times as much for `main:has(.last) .t` with 2,000 cards, since each card would search all of `main`. Plain `:has()` and `:nth-child()` gain nothing |
 | Positions among siblings (`css/matcher.blood`) | 262,144, only for walks past more than 16 siblings | As above | Not measured for the four. 60 `:nth-child(of)` rules over 2,000 siblings: from 0.5 s to over 12 s |
@@ -205,6 +206,8 @@ column: largest figure for ordinary pages, then for the page made for it.
 
 Kept state that isn't a cache:
 
+- **What `inherit` takes from the rare group leaves out `transform`, `left`, `width` and the like** (`STILL` in `style/resolve.blood`), so
+  the cells of a row that slides, or that has its own place in a virtual list, keep their styles. The row for the last parent is kept.
 - The places of all longhands in the one long `style` a script fills (`InlineStyles.listed`): 2.6 KB, dropped when
   another list or another kind of change comes. Copying computed styles onto 1,200 elements takes 0.4 s with it, 2 without.
 - **The last frame's layout.** Unchanged boxes keep results and fragment rows; a full layout must give the same. Dropped

@@ -341,6 +341,9 @@ fn compute_base(
         return s.engine.answers[row.to_u64()]
     }
     s.engine.reads = 0
+    // Without one of its own, the last style of an element like it will do.
+    let like = if known == 0 { s.engine.like_slot() } else { std.u64.MAX }
+    if like != std.u64.MAX && before == 0 { before = s.engine.like[like] }
     let quick: Option<nt.base.StyleId> = if row != 0 { s.with_changed(who, row, own) } else if known == 0 && before != 0 { s.with_new_values(who, before, above.parent) } else { .None }
     // The quick ways keep what the last style took from the parent.
     if quick.is_some() && known == 0 { s.engine.reads = s.engine.taken[before.to_u64()] }
@@ -353,6 +356,7 @@ fn compute_base(
         put_row(mut s.engine.stamps, known, 0u64)
     }
     s.engine.taken[known.to_u64()] |= s.engine.reads
+    if like != std.u64.MAX { s.engine.like[like] = known }
     row = s.row_under(known, above.parent)
     if row == 0 {
         row = s.engine.seen.put(s.engine.near.clone())
@@ -368,15 +372,38 @@ fn compute_base(
     id
 }
 
+priv const LIKES: u64 = 64
+
+/// Where in `like` to look for a style with the same key but for the block of the `style` attribute, or the end of
+/// the numbers without such a block. Cells of a virtual table have the same rules, and each its own place or width.
+priv fn Engine.like_slot(mut e: Engine) -> u64 {
+    let i = tag_at(e.key[0]) + 1
+    let at: u64 = 0
+    while i < e.key.len() {
+        if e.key[i + 3] & BY_ATTRIBUTE != 0 && e.key[i] != 0 { at = i }
+        i += 4
+    }
+    if at == 0 { return std.u64.MAX }
+    if e.like.is_empty() { e.like = Vec.filled(LIKES, 0u32) }
+    let block = std.mem.replace(mut e.key[at], 0)
+    let hash = Hash.hash(e.key)
+    e.key[at] = block
+    (hash >> 32) % LIKES
+}
+
 /// The groups of a style that children don't inherit by themselves.
-priv const OWN_GROUPS: u32 = 0xfff & ~(16 | 32 | 256)
+priv const OWN_GROUPS: u32 = 0x1fff & ~(16 | 32 | 256)
 /// `box-sizing` alone, which many pages have every element take from its parent.
 priv const SIZING: u32 = 1 << 11
+/// The rare group without what [[may_change_alone]], such as `transform`: each row of a virtual list has its own, and one
+/// that moves gets another in every frame. Cells that take their `background` from it are the same all the same.
+priv const STILL: u32 = 1 << 12
 
 /// Notes that a style takes what `prop` is in its parent, with `inherit`.
 fn Engine.note_read(mut e: Engine, prop: nt.css.PropId) {
     // Values that no field holds are in the rare group.
-    let groups = if prop.raw == nt.css.prop.BOX_SIZING { SIZING } else if prop.is_inherited() { group_bit(prop.group()) } else { group_bit(prop.group()) | group_bit(.Rare) }
+    let rare = if may_change_alone(prop) { group_bit(.Rare) } else { STILL }
+    let groups = if prop.raw == nt.css.prop.BOX_SIZING { SIZING } else if prop.is_inherited() { group_bit(prop.group()) } else { group_bit(prop.group()) & ~group_bit(.Rare) | rare }
     e.reads |= groups & OWN_GROUPS
     e.read_ever |= groups & OWN_GROUPS
 }
@@ -391,10 +418,40 @@ fn Styles.row_under(mut s: Styles, known: u32, parent: nt.base.StyleId) -> u32 {
     s.engine.near.push(BY_READ)
     s.engine.near.push(known)
     for (g, row) in s.own_groups(parent) { if taken & g != 0 { s.engine.near.push(row) } }
+    if taken & STILL != 0 {
+        let row = s.still_row(s.style(parent).rare)
+        s.engine.near.push(row)
+    }
     s.engine.seen.find(s.engine.near) ?? 0
 }
 
-/// Those groups with their rows.
+/// The row of a rare group without what [[may_change_alone]].
+priv fn Styles.still_row(mut s: Styles, rare: u32) -> u32 {
+    if s.engine.still.0 == rare { return s.engine.still.1 }
+    if !s.rares.row(rare).values.any({ v => may_change_alone(v.prop) }) { return rare }
+    let g = s.rares.row(rare).to_owned()
+    g.values.retain({ v => !may_change_alone(v.prop) })
+    let row = s.add_rare(move g)
+    s.engine.still = (rare, row)
+    row
+}
+
+/// Whether two rare groups are the same but for that.
+priv fn are_still_alike(a: RareGroup, b: RareGroup) -> bool {
+    let i: u64 = 0
+    let k: u64 = 0
+    while true {
+        while i < a.values.len() && may_change_alone(a.values[i].prop) { i += 1 }
+        while k < b.values.len() && may_change_alone(b.values[k].prop) { k += 1 }
+        if i == a.values.len() || k == b.values.len() { return i == a.values.len() && k == b.values.len() }
+        if a.values[i] != b.values[k] { return false }
+        i += 1
+        k += 1
+    }
+    false
+}
+
+/// Those groups with their rows, but for [[STILL]].
 @inline priv fn Styles.own_groups(s: Styles, id: nt.base.StyleId) -> [(u32, u32); 9] {
     let p = s.style(id)
     [(SIZING, if s.boxes.row(p.box).box_sizing == .BorderBox { 1 } else { 0 }), (1, p.box), (2, p.surround), (4, p.border), (8, p.flex), (64, p.paint), (128, p.rare), (512, p.grid), (1024, p.place)]
@@ -408,7 +465,8 @@ fn Styles.reads_differ(s: Styles, a: nt.base.StyleId, b: nt.base.StyleId) -> boo
     if s.engine.has_legacy { return true }
     let (x, y) = (s.own_groups(a), s.own_groups(b))
     for i in 0..9u64 { if ever & x[i].0 != 0 && x[i].1 != y[i].1 { return true } }
-    false
+    let (p, q) = (s.style(a).rare, s.style(b).rare)
+    ever & STILL != 0 && p != q && !are_still_alike(s.rares.row(p), s.rares.row(q))
 }
 
 // What the first number of a key says about the rest.
