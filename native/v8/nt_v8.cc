@@ -4784,6 +4784,7 @@ static void collection_ends(v8::Isolate *iso, v8::GCType type, v8::GCCallbackFla
   save_if_large(rt, rt->collecting.after);
   if (type == v8::kGCTypeMarkSweepCompact) {
     rt->is_marking = false;
+    rt->has_collected = true;
     rt->left = heap_size(rt);
     rt->kept = std::min(rt->kept, rt->left);
     rt->piled_at = 0;
@@ -5042,6 +5043,7 @@ void nt_v8_collect(nt_v8_rt *rt) {
   if (!rt->iso) return;
   v8::Isolate::Scope is(rt->iso);
   rt->iso->LowMemoryNotification();
+  rt->has_collected = false;
   rt->live = rt->cleaned = rt->unlittered = heap_size(rt);
   // Its host asks for this once a page has been drawn or closed. Loading leaves malloc with more than twice
   // what is still in use, even where V8's own heap shrinks little.
@@ -5053,13 +5055,19 @@ static void collect_once(nt_v8_rt *rt) {
   rt->iso->MemoryPressureNotification(v8::MemoryPressureLevel::kCritical);
   // V8 does nothing when it is told the same again, and is frugal until it is told otherwise.
   rt->iso->MemoryPressureNotification(v8::MemoryPressureLevel::kNone);
+  rt->has_collected = false;
   rt->live = rt->unlittered = heap_size(rt);
 }
-void nt_v8_collect_once(nt_v8_rt *rt) {
-  if (!rt->iso) return;
+// Under memory pressure V8 also drops the shapes of objects that no object has just now, and with them all optimized code
+// that knows them. Plotly's next resize then took 29 ms instead of 24. So where V8 has collected by itself since the last
+// one here, this waits until as much as that left has come on top. A longer silence takes the rest.
+int32_t nt_v8_collect_once(nt_v8_rt *rt) {
+  if (!rt->iso) return 0;
   v8::Isolate::Scope is(rt->iso);
+  if (rt->has_collected && heap_size(rt) < 2 * rt->left) return 0;
   collect_once(rt);
   rt->dropped_much = true;
+  return 1;
 }
 // A collection takes as long as marking what is alive, so there has to be enough to gain. The one of
 // nt_v8_collect repeats that until nothing more is found, and drops what V8 had learned about the running code:
