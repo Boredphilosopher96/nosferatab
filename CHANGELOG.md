@@ -27,6 +27,8 @@ Compared with 0.1.9:
   Cytoscape and a map in OpenLayers was slower than in Chromium.
 - **SVG:** `getBBox` of a group looks only at the shapes that changed. In a drawing of 20,000 shapes it takes 2 ms after a move
   instead of 79.
+- **Pages full of endless animations:** each command of a test used to move all of them on. Filling a field next to 25 moving
+  elements takes 4 ms instead of 9, pressing a key 3 instead of 10.
 
 Fixed, now as in Chromium:
 
