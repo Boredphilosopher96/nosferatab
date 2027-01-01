@@ -54,6 +54,10 @@ pub struct SelectorBuilder {
     pub strict: bool
     pub prefixes: Vec<Prefix>
     pub default_ns: u32
+    /// Reads plain selectors by their bytes. Tests turn it off.
+    skims: bool = true
+    /// The name that is being decoded.
+    priv name: std.bytes.Bytes
     priv simples: Vec<Simple>
     priv marks: Vec<Mark>
     priv lists: Vec<Complex>
@@ -65,7 +69,7 @@ pub struct SelectorBuilder {
 pub fn SelectorBuilder.new(options: Options) -> SelectorBuilder {
     SelectorBuilder {
         set: SelectorSet.new(), quirks: options.quirks, internal: options.internal, keeps_case: options.keeps_case, strict: false, prefixes: [], default_ns: NS_ANY
-        simples: [], marks: [], lists: [], parents: 0, scopes: 0
+        name: std.bytes.Bytes.with_capacity(0), simples: [], marks: [], lists: [], parents: 0, scopes: 0
     }
 }
 
@@ -163,6 +167,9 @@ pub fn SelectorBuilder.scope_list(mut b: SelectorBuilder) -> List {
 }
 
 priv fn SelectorBuilder.parse_as(mut b: SelectorBuilder, mut names: nt.base.Atoms, text: view str, span: Span, nest: Nest, style: bool) -> Option<List> {
+    if b.skims && nest == .None && !b.quirks && !b.internal && b.default_ns == NS_ANY {
+        if b.parse_plain(mut names, text, span) is .Some(l) { return .Some(l) }
+    }
     let c = Cursor.over(text, span)
     let m = Mode {
         nest, implicit: nest != .None, forgiving: false, relative: false, in_has: false, compound_only: false, in_host: false
@@ -267,6 +274,21 @@ priv fn parse_complex(mut b: SelectorBuilder, mut names: nt.base.Atoms, mut c: C
         }
         if element != .None || m.compound_only { return false }
     }
+    let prefix: Option<Simple> = if m.relative { .Some(simple(.Anchor)) } else if !m.implicit { .None } else {
+        match m.nest {
+            .Rule(l) if lead != .None || b.parents == parents => .Some(Simple { a: l.from, b: l.to, ..simple(.Parent) })
+            // Chromium reads `p` in `@scope` as `:where(:scope) p`, so it never styles the root.
+            .Scope if lead != .None || b.parents == parents && b.scopes == scopes => .Some(simple(.Parent))
+            _ => .None
+        }
+    }
+    let x = b.end_complex(first, prefix, lead, element, arg)
+    b.lists.push(x)
+    true
+}
+
+/// Moves the compounds from `marks[first]` on out to the set, and says what they are together.
+fn SelectorBuilder.end_complex(mut b: SelectorBuilder, first: u64, prefix: Option<Simple>, lead: Combinator, element: Pseudo, arg: nt.base.Atom) -> Complex {
     // The compounds go out from right to left.
     let from = b.set.simples.len().to_u32()
     let stop = b.simples.len()
@@ -281,14 +303,6 @@ priv fn parse_complex(mut b: SelectorBuilder, mut names: nt.base.Atoms, mut c: C
         stop = mark.from.to_u64()
         end_compound(mut b.set, mark.comb)
     }
-    let prefix: Option<Simple> = if m.relative { .Some(simple(.Anchor)) } else if !m.implicit { .None } else {
-        match m.nest {
-            .Rule(l) if lead != .None || b.parents == parents => .Some(Simple { a: l.from, b: l.to, ..simple(.Parent) })
-            // Chromium reads `p` in `@scope` as `:where(:scope) p`, so it never styles the root.
-            .Scope if lead != .None || b.parents == parents && b.scopes == scopes => .Some(simple(.Parent))
-            _ => .None
-        }
-    }
     if prefix is .Some(p) {
         let last = b.set.simples.len() - 1
         b.set.simples[last].comb = if lead == .None { .Descendant } else { lead }
@@ -302,8 +316,7 @@ priv fn parse_complex(mut b: SelectorBuilder, mut names: nt.base.Atoms, mut c: C
     x.specificity = specificity(b.set, x)
     x.key = key_of(b.set, x)
     if !b.quirks { x.ancestors = ancestors_of(b.set, x) }
-    b.lists.push(x)
-    true
+    x
 }
 
 priv fn end_compound(mut set: SelectorSet, comb: Combinator) {
@@ -976,6 +989,28 @@ priv fn key_of(set: SelectorSet, x: Complex) -> Key { compound_key(set, x.from.t
     let salt: u32 = match k.kind { .Id => 0x9e37, .Class => 0x79b9, .Attr => 0x7f4a, .Tag => 0x7c15, _ => 0 }
     let h = (k.name.raw ^ salt << 16) * 0x9e3779b1
     (h ^ h >> 15) | 1
+}
+
+/// The nearest id, class or tag that some ancestor of the subject must have, or `Universal`. A rule about `*`
+/// inside `.a` is then filed under `.a`.
+pub fn SelectorSet.leader(set: SelectorSet, x: Complex) -> Key { set.leader_in(x, 0) }
+
+priv fn SelectorSet.leader_in(set: SelectorSet, x: Complex, depth: u32) -> Key {
+    let none = Key { kind: .Universal, name: nt.base.Atom.none() }
+    if depth > MAX_DEPTH { return none }
+    for i in x.from..x.to {
+        let s = set.simples[i.to_u64()]
+        // `& > a` needs what the parent rule needs of its ancestors.
+        if s.kind == .Parent && s.b == s.a + 1 {
+            let k = set.leader_in(set.complexes[s.a.to_u64()], depth + 1)
+            if k.kind != .Universal { return k }
+        }
+        if s.flags & LAST != 0 && (s.comb == .Descendant || s.comb == .Child) {
+            let k = compound_key(set, i.to_u64() + 1)
+            if k.kind is .Id | .Class | .Tag { return k }
+        }
+    }
+    none
 }
 
 priv fn ancestors_of(set: SelectorSet, x: Complex) -> [u32; 3] {

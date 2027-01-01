@@ -2,26 +2,36 @@
 /// answers as if a `<link rel="preload">` had asked. After Blink's TokenPreloadScanner and HTMLResourcePreloader.
 namespace nt.page
 
-priv struct Glance {
+struct Glance {
     policy: nt.net.ReferrerPolicy
     has_base: bool
+    base: nt.net.Url
     /// Images and what follows the start of the body don't hold back the first picture.
     is_in_body: bool
     is_in_picture: bool
     /// Of the first `source` that fits, or empty.
     picked: str
+    /// Scripts behind an image matter less.
+    has_image: bool
 }
 
+/// While the parser waits, [[take_rest]] calls it again for what comes meanwhile.
 pub fn Page.look_ahead(mut p: Page) {
     if !p.has_scripts() || !p.url.is_http() { return }
     let .Some(parser) = std.mem.replace(mut p.parser, .None) else { return }
-    let found = parser.look_ahead(mut p.names)
+    p.preloads.is_looking = true
+    let found = parser.look_ahead(mut p.names, mut p.ledger)
+    let is_anew = parser.has_looked_anew()
     p.parser = .Some(move parser)
-    if found.is_empty() { return }
-    let base = p.base_url.clone()
-    let g = Glance { policy: p.policy, has_base: p.has_base_element(), is_in_body: p.has_body, is_in_picture: false, picked: "" }
-    for a in found { glance(mut p, mut g, a) }
-    p.base_url = move base
+    let last = std.mem.replace(mut p.preloads.glance, .None)
+    let g = Glance { policy: p.policy, has_base: p.has_base_element(), base: p.base_url.clone(), is_in_body: p.has_body, is_in_picture: false, picked: "", has_image: false }
+    if !is_anew && move last is .Some(from) { g = move from }
+    if !found.is_empty() {
+        let base = std.mem.replace(mut p.base_url, g.base.clone())
+        for a in found { glance(mut p, mut g, a) }
+        g.base = std.mem.replace(mut p.base_url, move base)
+    }
+    p.preloads.glance = .Some(move g)
 }
 
 priv fn Page.has_base_element(p: Page) -> bool { p.base_url != p.url && p.home_base.is_none() }
@@ -56,6 +66,7 @@ priv fn glance(mut p: Page, mut g: Glance, a: nt.html.Ahead) {
             if (a.value(nt.base.names.LOADING) ?? "").eq_ignore_ascii_case("lazy") || std.text.ascii_lower_str(src).starts_with("data:") { return }
             let url = if g.is_in_picture && !g.picked.is_empty() { g.picked.clone() } else { best_address(p, .Some(src), a.value(nt.base.names.SRCSET) ?? "", a.value(nt.base.names.SIZES) ?? "") }
             ask_ahead(mut p, g, a, url, .Image, .Img)
+            g.has_image = true
         }
         .SvgImage => ask_ahead(mut p, g, a, svg_address(a), .Image, .Image)
         .SvgScript => ask_script(mut p, g, a, svg_address(a))
@@ -106,14 +117,15 @@ priv fn glance_link(mut p: Page, g: Glance, a: nt.html.Ahead) {
     let href = a.value(nt.base.names.HREF) ?? ""
     let kind = a.value(nt.base.names.TYPE) ?? ""
     if !fits_media(p, a) { return }
+    if rel.contains("preconnect") { preconnect(mut p, href) }
     if rel.contains("preload") {
-        let .Some(purpose) = purpose_of(a.value(nt.base.names.AS) ?? "") else { return }
+        let .Some(purpose) = nt.net.Purpose.of_word(a.value(nt.base.names.AS) ?? "") else { return }
         if !can_use(purpose, kind) { return }
         if purpose == .Image { href = best_address(p, .Some(href), a.value(nt.base.names.IMAGESRCSET) ?? "", a.value(nt.base.names.IMAGESIZES) ?? "") }
         ask_ahead(mut p, g, a, href, purpose, .Link)
     } else if rel.contains("modulepreload") {
         // Sheets and data that are modules go another way.
-        if (purpose_of(a.value(nt.base.names.AS) ?? "") ?? nt.net.Purpose.Script) == .Script && !["json", "text"].any({ w => w.eq_ignore_ascii_case(a.value(nt.base.names.AS) ?? "") }) { ask_ahead(mut p, g, a, href, .Module, .Other) }
+        if (nt.net.Purpose.of_word(a.value(nt.base.names.AS) ?? "") ?? nt.net.Purpose.Script) == .Script && !["json", "text"].any({ w => w.eq_ignore_ascii_case(a.value(nt.base.names.AS) ?? "") }) { ask_ahead(mut p, g, a, href, .Module, .Other) }
     }
     else if rel.contains("stylesheet") && !rel.contains("alternate") && a.value(nt.base.names.DISABLED).is_none() && (kind.is_empty() || kind.eq_ignore_ascii_case("text/css")) {
         ask_ahead(mut p, g, a, href, .Style, .Link)
@@ -121,13 +133,23 @@ priv fn glance_link(mut p: Page, g: Glance, a: nt.html.Ahead) {
 }
 
 priv fn ask_ahead(mut p: Page, g: Glance, a: nt.html.Ahead, href: view str, purpose: nt.net.Purpose, cause: nt.net.Initiator) {
+    let word = a.value(nt.base.names.FETCHPRIORITY) ?? ""
+    let is_late = a.value(nt.base.names.ASYNC).is_some() || a.value(nt.base.names.DEFER).is_some()
+    let urgency: Option<u8> = if a.kind == .Link && purpose != .Style { preload_urgency(purpose, word) } else {
+        match purpose {
+            .Script => .Some(nt.net.urgency_for(word, if is_late { 3 } else if g.has_image { 2 } else { 1 }))
+            .Style => .Some(nt.net.urgency_for(word, 0))
+            .Image if !word.is_empty() => .Some(nt.net.urgency_for(word, 3))
+            _ => .None
+        }
+    }
     let is_checked = purpose == .Script || purpose == .Style || purpose != .Module && a.kind == .Link
     ask_early(mut p, href, Wish {
-        purpose, cause, crossorigin: a.value(nt.base.names.CROSSORIGIN), nonce: a.value(nt.base.names.NONCE) ?? ""
+        purpose, cause, urgency, crossorigin: a.value(nt.base.names.CROSSORIGIN), nonce: a.value(nt.base.names.NONCE) ?? ""
         integrity: if is_checked { a.value(nt.base.names.INTEGRITY) ?? "" } else { "" }
         policy: nt.net.ReferrerPolicy.parse(a.value(nt.base.names.REFERRERPOLICY) ?? "") ?? g.policy
         is_from_set: g.is_in_picture || a.value(nt.base.names.SRCSET).is_some() || a.value(nt.base.names.IMAGESRCSET).is_some()
-        blocks: !g.is_in_body && (purpose == .Style || purpose == .Script && a.value(nt.base.names.ASYNC).is_none() && a.value(nt.base.names.DEFER).is_none())
+        blocks: !g.is_in_body && (purpose == .Style || purpose == .Script && !is_late)
     })
 }
 
@@ -141,6 +163,8 @@ struct Wish {
     policy: nt.net.ReferrerPolicy
     blocks: bool
     is_from_set: bool = false
+    /// See [[nt.net.Ask.urgency]].
+    urgency: Option<u8> = .None
 }
 
 fn ask_early(mut p: Page, href: view str, w: Wish) {
@@ -169,6 +193,7 @@ fn ask_early(mut p: Page, href: view str, w: Wish) {
     if nt.net.has_objection(p.rules.all, ask) { return }
     ask.cause = w.cause
     ask.blocks = w.blocks
+    ask.urgency = w.urgency
     let id = p.start(move ask)
     p.pending.push(Pending { id, node: no_element(), purpose, goal: .Preload })
     p.preloads.rows.push(PreloadRow { id, url, purpose, cors, integrity: w.integrity.clone(), rules: p.rules.count(), answer: .None, is_used: false, is_early: true })

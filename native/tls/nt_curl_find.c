@@ -15,6 +15,13 @@ void *nt_unpack_curl(const char *name) {
   return NULL;
 }
 
+int nt_unpack_is_h2(const void *ssl) {
+  const uint8_t *name = NULL;
+  unsigned len = 0;
+  if (ssl) SSL_get0_alpn_selected(ssl, &name, &len);
+  return len == 2 && !memcmp(name, "h2", 2);
+}
+
 /* curl calls this in place of SSL_get_error. Many servers end a connection without TLS's own goodbye. Chromium takes that
  * for the end of what has no stated length, and so does the curl of macOS, while curl with BoringSSL calls it an error. An
  * answer that states its length still fails when some of it is missing. */

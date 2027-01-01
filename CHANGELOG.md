@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **Pages with a service worker**: the files that it stores for later no longer hold up what the page asks for now. In
+  SvelteKit's test app a click on a link shows the next page after about 60 ms instead of 245.
+- **Pages with `:has()`**: a click or a move of the mouse restyles only what such a rule can touch. One rule like
+  `html:has(.dark)` used to restyle the whole page each time.
+- **Pages with a menu placed by CSS anchors**: what turns or changes its color no longer lays out the page in every frame.
+- **The `load` event** comes right after the last file it waits for, as in Chromium, and not after what the app does next. On a
+  large page `waitForLoadState('networkidle')` could wait forever because of it.
+- **Pages with container queries**: only elements that ask for the size of a container wait for a layout.
+- **Fixed:** the date and time fields' icons are no longer requests that a page's service worker or a test can see.
+- **Fixed:** a download that Playwright refuses begins and is canceled, as in Chromium.
+- Tests can set the insets of a phone's notch (`Emulation.setSafeAreaInsetsOverride`).
 - **Faster:** a new browser context takes files that can't have changed from an earlier one, instead of downloading them for
   every test: those marked `immutable`, and scripts, style sheets and fonts with a digest in the name, as webpack and Vite
   write them. Such a file comes after the data that the page asked for before it, as a download would, but no later than its
@@ -42,6 +53,12 @@
   collected all of it. Now one collection begins beside the page soon after a load, once as much has piled up as was alive.
 - **Fixed:** each step of a drag has a frame of its own, as in Chromium. A page that looks at the mouse in frames could miss a
   quick drag. In tldraw a right-click drag then opened the menu in 2 to 3 of 60 runs.
+- **Large pages load faster:** striped tables no longer count their rows anew for each cell, elements whose ids no rule names
+  share their styles, and large style sheets are read in less time. Content that `content-visibility` skips gets no boxes until
+  something asks for it. A button or field no longer makes the page start its styles over for each web font.
+- **Pages from far away need fewer round trips:** fonts and backgrounds are asked for while a script still loads, `103 Early
+  Hints` and `preconnect` count, urgent files go first, and TLS 1.2 connects in one round trip less.
+- **Fixed:** a faded box with a fixed or absolute one in it, inside of a box that scrolls, stopped the next picture for ever.
 
 ## 0.1.8
 

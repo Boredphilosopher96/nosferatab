@@ -137,11 +137,12 @@ priv fn place_of(url: Url) -> str { Url { query: "", fragment: "", credentials: 
 
 /// Asks for the files of the document that load `i` has just asked for.
 priv fn ask_ahead(mut s: Session, i: u64) {
-    if s.habits == HabitsRef.none() || s.loads[i].ask.mode != .Navigate || s.loads[i].ask.framed || s.loads[i].ask.saves { return }
+    if s.loads[i].ask.mode != .Navigate || s.loads[i].ask.framed || s.loads[i].ask.saves { return }
     let owner = s.loads[i].ask.owner
+    s.drop_early(owner)
+    if s.habits == HabitsRef.none() { return }
     let url = s.loads[i].url.clone()
     let place = place_of(url)
-    s.drop_early(owner)
     s.visits.retain({ v => v.owner != owner })
     s.visits.push(Visit { owner, place: place.clone(), at: s.now })
     let files = s.habits.with({ mut h => h.take(place) }) ?? []
@@ -183,10 +184,83 @@ fn Session.waits_behind(s: Session, i: u64, mut full: Option<u64>) -> bool {
     waits
 }
 
+/// Most links of one 103 that count.
+priv const MAX_HINTS: u64 = 64
+
+/// What a 103 names while the server still works on the document: its `Link` headers with `preload`, `modulepreload` and
+/// `preconnect`. After Chromium's EarlyHintsPreloadController, where the files go to the cache and the page that asks for
+/// one finds it there. So here, too, only an answer counts that a cache may keep.
+fn take_hints(mut s: Session, id: RequestId, headers: [Header]) needs { Fetcher } {
+    let .Some(i) = s.find(id) else { return }
+    let ask = s.loads[i].ask
+    if ask.mode != .Navigate || ask.purpose != .Document || ask.framed || ask.saves || s.loads[i].state != .Sent || !may_ask_ahead(s, i) { return }
+    let owner = s.loads[i].ask.owner
+    // Only the first 103 counts, and one with a policy of its own could forbid what it names.
+    if s.loads[i].is_hinted || find_header(headers, "content-security-policy").is_some() { return }
+    s.loads[i].is_hinted = true
+    let from = s.loads[i].url.clone()
+    let left = MAX_HINTS
+    for l in read_links(joined_header(headers, "link") ?? "") {
+        if left == 0 { return }
+        left -= 1
+        let .Some(url) = Url.parse(l.url, .Some(from.clone())) else { continue }
+        if !url.is_http() || from.scheme == "https" && url.scheme != "https" { continue }
+        let rel = [std.text.ascii_lower_str(w) for w in std.text.split_whitespace(l.value("rel") ?? "")]
+        if rel.contains("preconnect") { s.preconnect(owner, url) }
+        // Nobody here knows the size of the window.
+        if l.value("media").is_some() || l.value("imagesrcset").is_some() { continue }
+        let purpose: Purpose = .Module
+        if !rel.contains("modulepreload") {
+            if !rel.contains("preload") { continue }
+            let .Some(p) = Purpose.of_word(l.value("as") ?? "") else { continue }
+            purpose = p
+        }
+        let wanted = Ask.get(Url { fragment: "", ..url }, purpose, owner, from)
+        if purpose != .Module {
+            wanted.mode = .NoCors
+            wanted.credentials = .Include
+            wanted.cause = .Link
+        }
+        if l.value("crossorigin") is .Some(c) {
+            wanted.mode = .Cors
+            wanted.credentials = if c.eq_ignore_ascii_case("use-credentials") { .Include } else { .SameOrigin }
+        }
+        if purpose is .Script | .Font { wanted.urgency = .Some(1) }
+        if ReferrerPolicy.parse(l.value("referrerpolicy") ?? "") is .Some(p) { wanted.policy = p }
+        let early = s.start_for(wanted, owner)
+        let .Some(n) = s.find(early) else { continue }
+        s.loads[n].early.on = true
+        s.loads[n].early.is_shared = true
+        s.loads[n].passed = true
+    }
+    warm_up(mut s)
+}
+
+/// Most servers that wait for a connection at once.
+priv const MAX_NEARS: u64 = 32
+
+/// Has the page `owner` connected to a server that it says it will need.
+pub fn Session.preconnect(mut s: Session, owner: u32, url: Url) {
+    if url.is_http() && s.nears.len() < MAX_NEARS && !s.nears.any({ n => n.0 == owner && same_origin(n.1, url) }) { s.nears.push((owner, url.clone())) }
+}
+
+fn warm_up(mut s: Session) needs { Fetcher } {
+    if s.nears.is_empty() { return }
+    for (owner, url) in std.mem.take(mut s.nears) {
+        if !lets_ahead(s, owner) || s.stand_ins.playing.is_some() || s.stand_ins.strict.is_some() { continue }
+        let k = s.place(owner)
+        Fetcher.warm("${url.origin()}/", s.contexts[k].any_certificate, s.contexts[k].proxy.address(url))
+    }
+}
+
 /// Not when a driver or a service worker wants to see requests before the server does, or a driver changed how they go.
 priv fn may_ask_ahead(s: Session, i: u64) -> bool {
     if s.loads[i].wire_url.is_some() || s.loads[i].wire_headers.is_some() || !s.scopes.is_empty() { return false }
-    match s.settings_of(s.loads[i].ask.owner) { .Some(x) => x.patterns.is_empty() && !x.no_cache && !x.offline && !x.asks_login && x.blocked.is_empty(), .None => true }
+    lets_ahead(s, s.loads[i].ask.owner)
+}
+
+priv fn lets_ahead(s: Session, owner: u32) -> bool {
+    match s.settings_of(owner) { .Some(x) => x.patterns.is_empty() && !x.no_cache && !x.offline && !x.asks_login && x.blocked.is_empty(), .None => true }
 }
 
 /// Remembers a file that has just come for a page.
@@ -259,7 +333,7 @@ priv fn hand_on(mut s: Session, n: u64, id: RequestId, move e: Event) needs { Fe
             s.loads[n].state = .Done
             take_event(mut s, .Failed { id, reason, detail })
         }
-        .Sent { .. } => {}
+        .Sent { .. } | .Hinted { .. } => {}
     }
 }
 

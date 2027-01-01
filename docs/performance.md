@@ -166,6 +166,28 @@ Chromium. Calls without an answer, such as `addEventListener`, wait in the shim 
 stand-in, and V8 then kept all of `Element.prototype` as a table for good: every `tagName` or `shadowRoot` on the page went
 from 15 to 60 to 140 ns. Asking for `ariaLabelledByElements` or `animate` once was enough, and Playwright's outline does.
 
+## Pages from far away
+
+Over a real network round trips count, not work. Measured with two network namespaces joined by a delay, a new browser for
+each load, median of 5, ms, 40 ms round trip. What each case was missing:
+
+| Page | Before | Now | Chromium | What it was |
+|---|---|---|---|---|
+| Script at the end, its sheet names a font and a picture | 612 | 439 | 442 | Styles were first computed after the last script. Now after 16 ms of waiting, when Chromium draws (`Page.ask_meanwhile`) |
+| HTML that goes on while a script blocks | 847 | 628 | 649 | The look ahead saw only what was there at first. Now it goes on with each piece (`Parser.look_ahead`) |
+| 103 Early Hints | 774 | 643 | 654 | Nobody read them (`take_hints`). As in Chromium only over HTTP/2, and only for files that a cache may keep |
+| TLS 1.2 | 490 | 368 | 463 | No session tickets and no False Start (patches in `native/deps/build.sh`) |
+| HTTP/1.1, small page | 332 | 286 | 337 | Connections were made when a file needed one. Now a far server gets all six with the first answer |
+| Three hosts with `preconnect` | 845 | 727 | 956 | The link did nothing (`Session.preconnect`). Chromium without a window ignores it too |
+| 400 files over HTTP/2 | 621 | 546 | 584 | Each request was a packet of its own, and a server gets ten of those before it must answer (`cork`). Beyond 100 requests up to 4 connections are made at once |
+
+- **Order.** Requests that wait go by Chromium's urgency (`Ask.rank`), not by the order of curl's table. HTTP/2 servers read
+  it in the `priority` header.
+- **On this machine nothing of it applies**: sending apart, further connections and early ones start only when a connection
+  or an answer took 5 ms.
+- **Without gain:** `TCP_QUICKACK` after each read (bundle at 20 ms: 270, 281, 290 ms with and 278, 273, 294 without).
+- **One further connection at a time** for more than 100 files lost to several (again with etags at 80 ms: 435 against 272 ms).
+
 ## Playwright's own start
 
 In a run of two tests, about half the time is Node: Playwright loads itself, reads the configuration, then forks a worker that
