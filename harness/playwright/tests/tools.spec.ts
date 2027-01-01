@@ -165,6 +165,92 @@ test('a picture from the clipboard comes with a paste', async ({ page, context }
   expect(await pasted).toEqual([['text/plain', 'Files'], 'image.png', 'image/png'])
 })
 
+// Monaco reads it that way, and pasted nothing without.
+test('a page may read the clipboard while a key pastes, and not later', async ({ page }) => {
+  await page.goto('/account.html')
+  await page.evaluate(() => {
+    document.body.innerHTML = '<div contenteditable>words</div>'
+    const read = async (when: string) => `${when}: ${await navigator.clipboard.readText().catch((e) => e.name)}`
+    const later = () => new Promise((done) => setTimeout(done, 0)).then(() => read('later'))
+    const said: Promise<string>[] = []
+    addEventListener('paste', async (e) => {
+      if (!e.isTrusted) return said.push(read('made up'))
+      said.push(read('pasting'), later())
+      document.body.dataset.said = (await Promise.all(said)).join()
+    })
+    dispatchEvent(new ClipboardEvent('paste'))
+  })
+  await page.locator('div').focus()
+  for (const key of 'acv') await page.keyboard.press(`ControlOrMeta+${key}`)
+  await expect(page.locator('body')).toHaveAttribute('data-said', 'made up: NotAllowedError,pasting: words,later: NotAllowedError')
+})
+
+test('what is copied is read after the page heard of it', async ({ page }) => {
+  await page.goto('/account.html')
+  const cases = {
+    'changed text': ['<div id=e contenteditable>hello</div>', () => { const e = document.querySelector('#e')!; e.textContent = 'changed'; getSelection()!.selectAllChildren(e) }, 'changed'],
+    'smaller selection': ['<input id=e value=hello>', () => document.querySelector<HTMLInputElement>('#e')!.setSelectionRange(1, 3), 'el'],
+    'password now': ['<input id=e value=secret>', () => { document.querySelector<HTMLInputElement>('#e')!.type = 'password' }, 'el'],
+  } as const
+  for (const [name, [html, change, wanted]] of Object.entries(cases)) {
+    await page.evaluate((html) => { document.body.innerHTML = `${html}<textarea></textarea>` }, html)
+    await page.locator('#e').focus()
+    await page.keyboard.press('ControlOrMeta+a')
+    await page.evaluate((change) => addEventListener('copy', () => { new Function(`(${change})()`)() }, { once: true }), String(change))
+    await page.keyboard.press('ControlOrMeta+c')
+    await page.locator('textarea').focus()
+    await page.keyboard.press('ControlOrMeta+v')
+    await expect(page.locator('textarea'), name).toHaveValue(wanted)
+  }
+})
+
+// TinyMCE deletes what was cut in a task of its own. A paste before that was deleted with it.
+// In Chromium the paste still comes first in 2 of 24 runs; here it must not.
+test('a key behind a slow one comes after what the page put off', async ({ page }) => {
+  await page.goto('/account.html')
+  await page.evaluate(() => {
+    document.body.innerHTML = '<div contenteditable>words</div>'
+    const said: string[] = []
+    addEventListener('cut', () => {
+      const from = performance.now()
+      while (performance.now() - from < 40);
+      setTimeout(() => said.push('put off'), 0)
+    })
+    addEventListener('paste', () => {
+      setTimeout(() => said.push('timer'), 0)
+      navigator.clipboard.readText().then(() => { said.push('clipboard'); document.body.dataset.said = said.join() })
+      queueMicrotask(() => said.push('microtask'))
+      said.push('paste')
+    })
+  })
+  await page.locator('div').focus()
+  for (const key of 'axv') await page.keyboard.press(`ControlOrMeta+${key}`)
+  await expect(page.locator('body')).toHaveAttribute('data-said', 'put off,paste,microtask,timer,clipboard')
+})
+
+// Grafana replaces a field about 160 ms after its dialog opens, while a test presses arrows and Enter in it. In Chromium the
+// keys go to both fields then and the test fails; here what the page put off comes after them.
+test('plain keys in a row stay together', async ({ page }) => {
+  await page.goto('/account.html')
+  await page.evaluate(() => {
+    document.body.innerHTML = '<input>'
+    const said: string[] = []
+    addEventListener('keydown', e => {
+      said.push(e.key)
+      if (e.key === 'ArrowDown') {
+        const from = performance.now()
+        while (performance.now() - from < 20);
+        const { port1, port2 } = new MessageChannel()
+        port1.onmessage = () => { said.push('put off'); document.body.dataset.said = said.join() }
+        port2.postMessage(0)
+      }
+    })
+  })
+  await page.locator('input').focus()
+  await Promise.all(['ArrowDown', 'ArrowUp', 'Enter'].map(key => page.keyboard.press(key)))
+  await expect(page.locator('body')).toHaveAttribute('data-said', 'ArrowDown,ArrowUp,Enter,put off')
+})
+
 test('focus goes at once with the attribute that allowed it, and later with everything else', async ({ page }) => {
   await page.goto('/account.html')
   const said = await page.evaluate(async () => {

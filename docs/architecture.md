@@ -148,6 +148,12 @@ when needed. We decompress ourselves (`native/tls/nt_unpack.cc`), with Chromium'
 macOS's libcurl lacks them. Pieces are always taken from libcurl and the socket paused after, because
 `CURL_WRITEFUNC_PAUSE` loses the piece if the server closes meanwhile.
 
+`nt_net.c` decides itself what goes out when, since libcurl knows no order. Each server has one line, sorted by
+`Request.rank`; six HTTP/1.1 connections or one HTTP/2 connection serve it. A request only waits in line until
+`Fetcher.flush` or `poll`, so that those of one step share a packet. `Fetcher.warm` connects without a request, for
+`preconnect` and for the connections that a page on an HTTP/1.1 server will need. A 103 arrives as `Event.Hinted`.
+macOS's libcurl can't do the last two, and pages load without them there.
+
 ### Workers
 
 A worker shares no objects with its page: its own scope, loop, timers and requests (`nt.script.Host`), talking by
@@ -252,6 +258,7 @@ A package may use only those with a smaller order; `blood check` refuses the res
 | 12 | `nosferatab.tests` | `tests/host_tests.blood` | Tests of the whole browser with stand-ins |
 
 `nt.cdp` and `nt.mcp` only translate bytes to commands and back; they can't name `nt.driver`, and `app` connects them.
+What one step of `act` or of a [script](agent-surface.md#many-things-in-one-call) means is in `agent/proto/steps.blood`, so both read it the same way.
 `Browser.submit` never waits and `Browser.turn` does one piece of work, so a loading page holds up no other. A command
 queues behind the tasks its page already has ready (`nt.script.line_up`), as in Chromium.
 
@@ -294,12 +301,17 @@ class yields the elements whose style may differ, their new styles a `Damage`, a
   Bitmaps use Skia's native byte order, because Chromium's canvases go through Skia's older code, which rounds
   differently. A worker's canvas reaches the page as a copied bitmap that replaces any the page hasn't taken. V8 is told
   bitmap weight (`tell_weight`, `nt_v8_weigh`), or it would collect too late. Missing: `url()` in `filter`, WebP output,
-  most font properties.
+  most font properties. Of a canvas drawn on another, only the part that isn't clear is drawn (`reach` in
+  `nt_sk_canvas.cc`): libraries keep each shape on a canvas of at least 256 x 256. `getImageData` and `putImageData` copy
+  between the bitmap and V8's memory without a stop (`nt.paint.Room`).
 - **WebGL** uses Chromium's own CPU path: ANGLE over SwiftShader, built from the pinned commits (`native/deps/gl`), linked
   in (the Keychain trusts the program's signature) but not started before a page's first context. Calls are checked words
   in a buffer read by WebGL's thread (`nt_sk_gl.cc`), so that side could move to its own process later; today a flaw in
   ANGLE or SwiftShader is a flaw of the page process, and `--no-webgl` closes it. Limits: 16 contexts per page, 2 GB in
   all, 256 MB of queued calls, 4 MB per shader; a call over 30 s or a list over 60 s ends WebGL for the process.
+  Drawing that a later frame clears before anyone looked is checked but not done (`nt_sk_gl_unseen.h`): calls that read
+  or keep pixels count as looking. When frames come faster than they are drawn, WebGL's thread waits up to 25 ms for the
+  next one, unless somebody waits for this one.
 
 ### Parsing details
 

@@ -128,7 +128,7 @@ async function once(subject, task) {
 }
 
 // The pages come from a server, because Chromium hides the rules of a file's style sheets from scripts.
-const TYPES = { '.html': 'text/html', '.css': 'text/css' };
+const TYPES = { '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript' };
 const server = http.createServer((q, a) => {
   if (q.method === 'POST') {
     let body = '';

@@ -1,9 +1,44 @@
 # Changelog
 
-## Unreleased
+## 0.1.9
 
-- **Fixed:** each step of a drag has a frame of its own, as in Chromium. A page that looks at the mouse in frames could miss a
-  quick drag. In tldraw a right-click drag then opened the menu in 2 to 3 of 60 runs.
+Compared with 0.1.8:
+
+- **Suites that open a new context for each test** download files that can't have changed only once: those marked `immutable`,
+  and scripts, style sheets and fonts with a digest in the name, as webpack and Vite write them. Playwright sees ordinary
+  requests. `--no-early-requests` turns it off.
+- **Tables of 100,000 rows:** scrolling, hovering and sorting take 10 to 30% less processor time in AG Grid, Ant Design and
+  TanStack Table. An agent's session on a dashboard with one needs 750 MB at most instead of 1,090.
+- **SVG charts and drawings:** moving the mouse over 5,000 to 10,000 shapes takes a half to a fifth of the time, drawing them
+  again a third less. `getBBox` and its kin look only at what changed.
+- **Styles set by scripts** (`transform`, colors, `var()`, `display`) take as little as a sixth of the time.
+- **Text editors with long documents:** with 500 paragraphs, typing, moving, copying and pasting in Lexical and ProseMirror take
+  about a third of the time, in Quill, Slate and TinyMCE 53 to 63%; in a `textarea` with 3,000 lines 15%.
+- **Large pages load faster:** striped tables no longer count their rows anew for each cell, elements whose ids no rule names
+  share their styles, large style sheets are read in less time, and content that `content-visibility` skips gets no boxes until
+  something asks for it.
+- **Pages from far away need fewer round trips:** fonts and backgrounds are asked for while a script still loads, `103 Early
+  Hints` and `preconnect` count, urgent files go first, and TLS 1.2 connects in one round trip less.
+- **Pages with `:has()`, container queries or menus placed by CSS anchors** compute styles and layout only where such a rule can
+  change something. One rule like `html:has(.dark)` used to restyle the whole page with each click.
+- **Pages with a service worker:** the files that it stores for later no longer hold up what the page asks for now. In
+  SvelteKit's test app a click on a link shows the next page after about 60 ms instead of 245.
+- **Pictures of whole long pages** take 0.4 s instead of 5.6 (36,000 px, 4 cores), PDFs of them less than half the time.
+- **Playwright's traces with snapshots** look only at what changed. A traced test on a long page takes half the time.
+- **New for agents:** the tool `script` runs a short script of user actions and reads, with loops and conditions, in one call.
+- Tests can set the insets of a phone's notch (`Emulation.setSafeAreaInsetsOverride`).
+
+Fixed, now as in Chromium:
+
+- `load` comes right after the last file it waits for. On a large page `waitForLoadState('networkidle')` could wait forever.
+- A faded box with a fixed or absolute one in it, inside of a box that scrolls, stopped the next picture for ever.
+- What a page puts off while a key is pressed waits until the next frame. TinyMCE lost text that was cut and pasted quickly.
+- A page may read the clipboard while a key pastes, `navigator.clipboard` settles in a later task, and what is copied is read
+  after the page's own `copy` listeners.
+- Each step of a drag has a frame of its own. In tldraw a right-click drag opened the menu in 2 to 3 of 60 runs.
+- A click goes ahead of the timers that its hover started. A menu that opens on hover could come between, and the click hit
+  something in it. One of Taiga UI's tests failed in 19 of 30 runs.
+- The icons of date and time fields are no requests that a test can see, and a download that Playwright refuses is canceled.
 
 ## 0.1.8
 

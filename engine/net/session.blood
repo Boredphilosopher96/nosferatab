@@ -90,6 +90,8 @@ priv struct Load {
     keeps: bool
     /// Drivers have heard of the answer.
     told: bool = false
+    /// See [[take_hints]].
+    is_hinted: bool = false
     /// The answer has to be whole before anyone sees it, because it has a digest to match.
     checks: bool
     /// What has gone to the page in pieces, if the cache wants it.
@@ -140,6 +142,8 @@ priv struct Load {
     is_ruled: bool = false
     /// What comes later.
     late: Option<Late> = .None
+    /// See `serve_shared`.
+    patient: Option<Patient> = .None
     /// The status of an answer that the page may not have.
     barred: u16 = 0
     /// [[Session.skipped]] when it began.
@@ -308,6 +312,8 @@ pub struct Session {
     priv doomed: Vec<RequestId>
     /// Requests whose bodies shall wait or go on, which the network has not been told either.
     priv holds: Vec<(RequestId, bool)>
+    /// See [[Session.preconnect]].
+    priv nears: Vec<(u32, Url)> = []
     priv next_id: u32
     priv observed: bool
     priv notes: Vec<Note>
@@ -329,6 +335,8 @@ pub struct Session {
     /// they get.
     priv scopes: Vec<(u32, str)>
     priv guarded: Vec<u32>
+    /// See [[Session.add_servant]].
+    priv servants: Vec<u32> = []
     /// Some request may wait for [[Session.take_handed]].
     priv has_handed: bool
     /// Questions to the keeper of secrets that someone still wants the answer of.
@@ -581,6 +589,7 @@ pub fn Session.close_owner(mut s: Session, owner: u32) {
     s.cancel_all(owner)
     s.settings.retain({ x => x.owner != owner })
     s.homes.retain({ h => h.0 != owner })
+    s.servants.retain({ x => x != owner })
     s.policies.retain({ x => x.0 != owner })
     let logged = s.logged
     if s.lives.find_index({ x => x.0 == owner }) is .Some(k) { s.lives[k] = (owner, logged) } else { s.lives.push((owner, logged)) }
@@ -787,6 +796,8 @@ pub fn Session.step(mut s: Session, wait_ns: u64) -> bool needs { Fetcher, std.s
     s.call_off()
     let moved = release_held(mut s)
     moved = answer_late(mut s) || moved
+    warm_up(mut s)
+    moved = serve_patient(mut s) || moved
     moved = s.send_new() || moved
     moved = step_sockets(mut s) || moved
     if s.is_waiting() {
@@ -808,10 +819,12 @@ pub fn Session.step(mut s: Session, wait_ns: u64) -> bool needs { Fetcher, std.s
                 s.loads[i].state = .Ready
             }
         }
+        let _ = serve_patient(mut s)
         // A redirect goes on at once.
         let _ = s.send_new()
         let _ = step_sockets(mut s)
     }
+    Fetcher.flush()
     for owner in s.gone.clone() { if s.busy(owner) == 0 { s.close_owner(owner) } }
     s.call_off()
     s.sockets.retain({ x => x.phase != .Done })
@@ -1426,7 +1439,7 @@ priv fn send(mut s: Session, i: u64) needs { Fetcher, std.sys.Fs } {
         offer_codings(mut ask, address(s.loads[i]))
         let goal = without_password(address(s.loads[i]))
         let k = choose_proxy(mut s, i)
-        Fetcher.start(Request { id, url: goal, method: "OPTIONS", headers: move ask, body: [], any_certificate: s.contexts[k].any_certificate, stream: false, proxy: s.loads[i].proxy.clone() })
+        Fetcher.start(Request { id, url: goal, method: "OPTIONS", headers: move ask, body: [], any_certificate: s.contexts[k].any_certificate, stream: false, proxy: s.loads[i].proxy.clone(), rank: place_in_line(s, i) })
         return
     }
     if !cookies.is_empty() { put_header(mut headers, "Cookie", as_bytes(cookies)) }
@@ -1434,9 +1447,9 @@ priv fn send(mut s: Session, i: u64) needs { Fetcher, std.sys.Fs } {
     if !login.is_empty() { put_header(mut headers, "Authorization", login) }
     s.loads[i].sent = headers.clone()
     if s.loads[i].early.on {
-        // This context has the file, so the page needs nobody to ask.
+        // The browser has the file, so the page needs nobody to ask.
         let key = cache_key(s, i)
-        if s.contexts[s.place(s.loads[i].ask.owner)].cache.find(key).is_some() {
+        if s.contexts[s.place(s.loads[i].ask.owner)].cache.find(key).is_some() || has_shared(s, i) {
             s.loads[i].state = .Done
             return
         }
@@ -1463,10 +1476,10 @@ priv fn send(mut s: Session, i: u64) needs { Fetcher, std.sys.Fs } {
     }
     s.loads[i].state = .Sent
     s.loads[i].past.went = s.now
-    if !s.loads[i].early.on && !no_cache && s.loads[i].stale.is_none() && uses_cache(s.loads[i]) && join_early(mut s, i) { return }
+    if !s.loads[i].early.on && !no_cache && s.loads[i].stale.is_none() && uses_cache(s.loads[i]) && (serve_shared(mut s, i) || join_early(mut s, i)) { return }
     let to = without_password(address(s.loads[i]))
     let k = choose_proxy(mut s, i)
-    Fetcher.start(Request { id, url: move to, method: s.loads[i].ask.method.clone(), headers: move headers, body: s.loads[i].ask.body.clone(), any_certificate: s.contexts[k].any_certificate, stream: false, proxy: s.loads[i].proxy.clone() })
+    Fetcher.start(Request { id, url: move to, method: s.loads[i].ask.method.clone(), headers: move headers, body: s.loads[i].ask.body.clone(), any_certificate: s.contexts[k].any_certificate, stream: false, proxy: s.loads[i].proxy.clone(), rank: place_in_line(s, i) })
     ask_ahead(mut s, i)
 }
 
@@ -1508,6 +1521,7 @@ priv fn note_sent(mut s: Session, i: u64, headers: Vec<Header>) {
 }
 
 priv fn take_event(mut s: Session, move e: Event) needs { Fetcher } {
+    if e is .Hinted { id, headers } { return take_hints(mut s, id, headers) }
     if !s.letters.is_empty() && s.letters.any({ l => l.id == event_id(e) }) { return take_letter(mut s, move e) }
     if s.find_socket(event_id(e)) is .Some(i) { return take_socket_event(mut s, i, move e) }
     if s.find(event_id(e)) is .Some(i) && s.loads[i].early.on { return take_early(mut s, i, move e) }
@@ -1612,7 +1626,7 @@ priv fn take_event(mut s: Session, move e: Event) needs { Fetcher } {
                 } else { s.loads[i].body = move bytes }
             } else { s.loads[i].body.push_bytes(bytes) }
         }
-        .Sent { .. } => {}
+        .Sent { .. } | .Hinted { .. } => {}
         .Finished { id, timing, received } => {
             let .Some(i) = s.find(id) else { return }
             if s.loads[i].state == .Ready { return }
@@ -1711,7 +1725,10 @@ priv fn clear_site(mut s: Session, k: u64, url: Url, what: str) {
         let site = site_of(url.host).to_owned()
         s.contexts[k].cookies.retain({ c => site_of(c.domain) != site })
     }
-    if cache { s.contexts[k].cache.drop_origin(origin) }
+    if cache {
+        s.contexts[k].cache.drop_origin(origin)
+        s.forget_shared(.Some(origin.clone()))
+    }
     if !storage { return }
     if !s.contexts[k].emptied.contains(origin) { s.contexts[k].emptied.push(origin.clone()) }
     if !s.contexts[k].ended.contains(origin) { s.contexts[k].ended.push(origin) }
@@ -1769,7 +1786,7 @@ priv fn look_up(mut s: Session, i: u64) -> bool needs { Fetcher } {
     let k = s.place(s.loads[i].ask.owner)
     if s.contexts[k].cache.take(key) is .Some(e) {
         // An answer to another cookie or language may still be the right one, which only its server knows.
-        let fits = suits(e, s.loads[i].sent)
+        let fits = suits_named(s, i, e)
         let any_age = fits && (mode == .ForceCache || mode == .OnlyIfCached)
         let ask = !fits || mode == .NoCache || directive(s.loads[i].sent, "max-age") == .Some("0")
         if any_age || !ask && is_fresh(e, s.wall) {
@@ -1835,7 +1852,7 @@ priv fn serve_stored(mut s: Session, i: u64, e: Stored) needs { Fetcher } {
 }
 
 /// Keeps the answer that has just ended.
-priv fn store(mut s: Session, i: u64) {
+priv fn store(mut s: Session, i: u64) needs { Fetcher } {
     let key = cache_key(s, i)
     let k = s.place(s.loads[i].ask.owner)
     let copy = std.mem.take(mut s.loads[i].copy)
@@ -1846,10 +1863,15 @@ priv fn store(mut s: Session, i: u64) {
         let vary = varied(h.headers, s.loads[i].sent)
         let headers: Vec<Header> = []
         for x in h.headers { if !keeps_out(x.name) { headers.push(x.clone()) } }
-        s.contexts[k].cache.put(Stored {
+        let new = Stored {
             key, status: h.status, reason: h.reason.clone(), http: h.http, remote: h.remote.clone(), headers: move headers, body, wire: s.loads[i].received
             vary: move vary, checked: s.wall, age: age_at(h.headers, s.wall - (s.now - s.loads[i].started), s.wall)
-        })
+        }
+        let is_whole = copy.is_empty()
+        let bytes: Vec<u8> = if is_whole { std.mem.take(mut s.loads[i].body) } else { std.mem.take(mut copy) }
+        share(mut s, i, new, bytes)
+        if is_whole { s.loads[i].body = move bytes }
+        s.contexts[k].cache.put(move new)
     }
     if s.bodies.wants_sweep() { s.sweep_bodies() }
 }
@@ -2292,7 +2314,7 @@ pub fn news_id(n: News) -> RequestId {
 }
 
 priv fn event_id(e: Event) -> RequestId {
-    match e { .Response { id, .. } => id, .Data { id, .. } => id, .Sent { id, .. } => id, .Finished { id, .. } => id, .Failed { id, .. } => id }
+    match e { .Response { id, .. } => id, .Data { id, .. } => id, .Sent { id, .. } => id, .Hinted { id, .. } => id, .Finished { id, .. } => id, .Failed { id, .. } => id }
 }
 
 // Sharing it
