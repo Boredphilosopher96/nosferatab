@@ -38,6 +38,7 @@ Fixed, now as in Chromium:
 - Each step of a drag has a frame of its own. In tldraw a right-click drag opened the menu in 2 to 3 of 60 runs.
 - A click goes ahead of the timers that its hover started. A menu that opens on hover could come between, and the click hit
   something in it. One of Taiga UI's tests failed in 19 of 30 runs.
+- Selectors with an attribute in a namespace (`[*|lang]`) count when it changes, and for elements that are otherwise alike.
 - The icons of date and time fields are no requests that a test can see, and a download that Playwright refuses is canceled.
 
 ## 0.1.8
