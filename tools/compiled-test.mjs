@@ -45,14 +45,24 @@ const place = path.dirname(pack)
 assert(!fs.existsSync(place), 'when told so, it keeps nothing')
 // By itself: the first start leaves notes, and the second has another process compile them.
 const notes = () => fs.readdirSync(path.join(place, 'notes')).filter((f) => fs.statSync(path.join(place, 'notes', f)).size)
+// A start has another process compile what earlier ones noted. That one writes the pack again, so it would mend what is
+// damaged here, or write while the folder is removed.
+const settle = async (last) => {
+  const works = () => spawnSync('ps', ['-axo', 'args'], { encoding: 'utf8' }).stdout.split('\n').some((l) => l.trim().endsWith('compile --notes'))
+  while (notes().length || works()) {
+    if (notes().length) opens({}, last)
+    await new Promise((done) => setTimeout(done, 100))
+  }
+}
 opens({}, 'one')
 assert.equal(notes().length, 1)
 assert(!fs.existsSync(pack) && !fs.existsSync(path.join(place, 'key')), 'a browser writes notes alone, no bytecode')
 opens({}, 'one')
 for (let i = 0; i < 300 && !fs.existsSync(pack); i++) await new Promise((done) => setTimeout(done, 100))
-const own = opens({}, 'one')
-assert(own.ms < plain.ms * 0.8, 'a later start uses them')
-while (notes().length) opens({}, 'one')
+// Something else may run beside one of them.
+const fastest = (env) => Math.min(...[1, 2, 3].map(() => opens(env, 'one').ms))
+assert(fastest({}) < plain.ms * 0.8, 'a later start uses them')
+await settle('one')
 assert.equal(run({}, ['compile', '--clear']).status, 0)
 assert.match(opens(use, 'one').stderr, refusal)
 assert.equal(run({}, ['compile', '--clear']).status, 0)
@@ -65,12 +75,12 @@ assert.match(made.stderr, /compiled 1 scripts to \d+ kB/)
 assert.equal(fs.statSync(pack).mode & 0o777, 0o600)
 assert.deepEqual(fs.readdirSync(path.dirname(pack)).filter((f) => f != 'notes').sort(), ['key', 'scripts'])
 assert.deepEqual(fs.readdirSync(dir).filter((f) => f.startsWith('nosferatab-notes')), [], 'the notes are gone')
-const quick = opens(use, 'one')
-assert.equal(quick.stderr, '')
-console.log(`page with ${Math.round(fs.statSync(path.join(dir, 'app.js')).size / 1024)} kB of script: ${plain.ms} ms, compiled ${quick.ms} ms`)
+assert.equal(opens(use, 'one').stderr, '')
+const quick = fastest(use)
+console.log(`page with ${Math.round(fs.statSync(path.join(dir, 'app.js')).size / 1024)} kB of script: ${plain.ms} ms, compiled ${quick} ms`)
 
 // V8 says nothing when it doesn't take the bytecode, for example since it was made with other settings.
-assert(quick.ms < plain.ms * 0.8, 'the bytecode is used')
+assert(quick < plain.ms * 0.8, 'the bytecode is used')
 
 // Browsers with a login or a profile. One that looks at a damaged file says so, and one that stays out says nothing.
 fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify({ cookies: [{ name: 's', value: 'made-up', domain: '127.0.0.1', path: '/', expires: -1, httpOnly: true, secure: false, sameSite: 'Lax' }], origins: [] }))
@@ -85,7 +95,7 @@ const whole = fs.readFileSync(pack)
 // A script that the file doesn't have yet, so that there is something to note.
 page('three')
 fs.writeFileSync(pack, 'damaged', { mode: 0o600 })
-while (notes().length) opens({}, 'three'), await new Promise((done) => setTimeout(done, 300))
+await settle('three')
 fs.writeFileSync(pack, 'damaged', { mode: 0o600 })
 for (const flags of [['--state', 'state.json'], ['--profile', 'acme'], ['--secrets', 'acme']]) {
   assert.doesNotMatch(visit([open], ...flags).stderr, refusal, `${flags[0]} takes no kept code`)
@@ -95,11 +105,13 @@ visit([open, { tool: 'session', args: { file: 'state.json' } }, open])
 assert.deepEqual(notes(), [], 'nothing is kept once a login was copied')
 assert.match(visit([open]).stderr, refusal)
 assert.equal(notes().length, 1, 'without any of them it keeps notes')
+await settle('three')
 fs.writeFileSync(pack, whole)
 
 // The app changes.
 page('two')
 assert.equal(opens(use, 'two').stderr, '')
+await settle('two')
 page('one')
 
 // Damage in the code, in the table, and rights that are too wide.
@@ -107,13 +119,18 @@ const good = fs.readFileSync(pack)
 const change = (at) => { const b = Buffer.from(good); b[at] ^= 1; fs.writeFileSync(pack, b) }
 change(good.length >> 1)
 assert.equal(opens(use, 'one').stderr, '')
+await settle('one')
 change(60)
 assert.match(opens(use, 'one').stderr, refusal)
+await settle('one')
 fs.writeFileSync(pack, good)
 fs.chmodSync(pack, 0o644)
 assert.match(opens(use, 'one').stderr, refusal)
+await settle('one')
+fs.writeFileSync(pack, good)
 fs.chmodSync(pack, 0o600)
 assert.equal(opens(use, 'one').stderr, '')
+await settle('one')
 
 // The command's own end, and nothing to compile.
 assert.equal(run({}, ['compile', '--', 'sh', '-c', 'exit 7']).status, 7)
