@@ -490,6 +490,8 @@ struct Waiting {
   std::unique_ptr<char[]> text;
   // All of them are changes to nodes of Fresh, which the next call in short form can take along.
   bool notes = false;
+  // And listeners of them are among these, so the next call doesn't take them along.
+  bool mixed = false;
   void prepare() {
     if (records) return;
     records.reset(new nt_v8_arg[kRecords]);
@@ -500,22 +502,58 @@ struct Waiting {
 // since, so nothing observes them, and only the shim's own calls gave them a parent or children. What the
 // script does to them then can't fail or run a script, and waits until the host is needed.
 struct Fresh {
-  static constexpr uint32_t kMost = 4;
+  static constexpr uint32_t kMost = 256;
   // Whether it has a parent, anything below it, and an element below it, and whether the host changed it since.
-  struct One { uint32_t id; bool placed, filled, parent, changed, is_svg, is_text; };
+  struct One { uint32_t id = 0, round = 0; bool placed = false, filled = false, parent = false, changed = false, is_svg = false, is_text = false; };
   World *world = nullptr;
-  uint32_t count = 0;  // of all since the list was empty, and the last kMost are kept
-  One all[kMost];
+  uint32_t round = 1;  // of those that count
+  One all[kMost];  // by id, where a later one takes the place of another
+  bool lost = false;  // one that counted
+  void clear() {
+    lost = false;
+    if (!++round) for (One &one : all) one.round = 0;
+    round += !round;
+  }
   void add(World *w, uint32_t id, bool is_svg, bool is_text = false) {
-    if (world != w) count = 0;
+    if (world != w) clear();
     world = w;
-    all[count++ % kMost] = {id, false, false, false, false, is_svg, is_text};
+    One &one = all[id % kMost];
+    lost = lost || (one.round == round && one.id != id);
+    one = {};
+    one.id = id, one.round = round, one.is_svg = is_svg, one.is_text = is_text;
   }
   One *find(const World *w, uint32_t id) {
-    if (w != world) return nullptr;
-    for (uint32_t i = 0; i < std::min(count, kMost); i++) if (all[i].id == id) return &all[i];
-    return nullptr;
+    One &one = all[id % kMost];
+    return w == world && one.id == id && one.round == round ? &one : nullptr;
   }
+};
+// Values that were right for a property, by its number and text: an element that nobody knows can get them later. Each
+// has one place, which another one may have.
+class Styles {
+ public:
+  static constexpr uint32_t kLongest = 32;
+  bool has(uint32_t means, const uint8_t *text, uint32_t len) {
+    if (!all_ || len > kLongest) return false;
+    const One &one = at(means, text, len);
+    return one.means == means && one.len == len && !memcmp(one.text, text, len);
+  }
+  void add(uint32_t means, const uint8_t *text, uint32_t len) {
+    if (len > kLongest) return;
+    if (!all_) all_.reset(new One[kCount]);
+    One &one = at(means, text, len);
+    one.means = means, one.len = len;
+    memcpy(one.text, text, len);
+  }
+
+ private:
+  static constexpr size_t kCount = 256;
+  struct One { uint32_t means = 0, len = 0; uint8_t text[kLongest]; };
+  One &at(uint32_t means, const uint8_t *text, uint32_t len) {
+    uint64_t h = means * 0x9e3779b97f4a7c15u + len;
+    for (uint32_t i = 0; i < len; i++) h = (h ^ text[i]) * 0x100000001b3u;
+    return all_[(h ^ h >> 32) % kCount];
+  }
+  std::unique_ptr<One[]> all_;
 };
 
 // The names of elements that the host made as PLAIN, and the interface of each. Whether they do is the name's own.
@@ -711,6 +749,7 @@ struct nt_v8_rt {
   nt_v8_node made{};
   Fresh fresh;
   Tags tags;
+  Styles sure_styles;
   uint32_t handed = 0;  // ids of Loan::room that notes took
   std::vector<OwnScript> own_scripts;
   std::string terms;  // for the script that is compiled next
@@ -749,6 +788,7 @@ struct nt_v8_rt {
   Waiting waiting;
 };
 void nt_send_waiting(nt_v8_rt *);
+void nt_begin_notes(nt_v8_rt *, World *);
 // Drops what other threads have compiled or not begun with. nt_ahead_end waits for the rest.
 void nt_ahead_forget(nt_v8_rt *, bool only_old = false);  // or only what nobody came for in 3 s
 void nt_ahead_end(nt_v8_rt *);
@@ -850,7 +890,7 @@ struct Enter {
   ~Enter() {
     // The host looks at what scripts did as soon as they are done.
     if (rt->waiting.count) nt_send_waiting(rt);
-    rt->fresh.count = 0;
+    rt->fresh.clear();
     if (--rt->watch.depth) {
       // The scripts further out end as well, or they could call the next one that never does.
       if (rt->watch.stopped) rt->iso->TerminateExecution();

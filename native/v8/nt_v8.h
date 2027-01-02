@@ -111,6 +111,8 @@ enum { NT_V8_LISTEN_CAPTURE = 1, NT_V8_LISTEN_ONCE = 2, NT_V8_LISTEN_PASSIVE = 4
 #define NT_V8_STYLE_PUT 0x51du
 #define NT_V8_STYLE_SET 0x51eu
 #define NT_V8_STYLE_DONE 2
+/* Done, and the same name and text would do for any new element. */
+#define NT_V8_STYLE_SURE 3
 /* The short way for reading one, by the same two kinds of names and with the same answer. When it is done it has also
  * called nt_v8_ret_text. `self.pad` tells apart what is read. */
 #define NT_V8_STYLE_READ 0x51bu
@@ -635,7 +637,9 @@ enum { NT_V8_CHANGED = 1, NT_V8_CHANGED_FIRST, NT_V8_MADE, NT_V8_MORE, NT_V8_PLA
  * NT_V8_WAITING with NT_V8_QUICK in `kind` are such calls: `at` is `this`, `len` and `pad` are the first
  * argument's `at` and `len`, and `handle` has those of the second as TEXT does. A call in short form also
  * brings the waiting ones along, before its own arguments, with their number in `pad` of `self`.
- * ELEMENT, ELEMENT_NS and NEW_TEXT make a node, whose id is in `at`, see nt_v8_lend_room. */
+ * ELEMENT, ELEMENT_NS and NEW_TEXT make a node, whose id is in `at`, see nt_v8_lend_room. STYLE_PUT sets the property
+ * that `handle` names to the text at `len` and `pad`. NT_V8_MIXED beside that number: listeners are among them. */
+#define NT_V8_MIXED 0x80000000u
 enum { NT_V8_NOTE_NONE, NT_V8_NOTE_ATTRIBUTE, NT_V8_NOTE_VALUE, NT_V8_NOTE_TEXT, NT_V8_NOTE_APPEND, NT_V8_NOTE_ELEMENT, NT_V8_NOTE_ELEMENT_NS, NT_V8_NOTE_NEW_TEXT };
 #define NT_V8_QUICK 0x20000000u
 NT_API void nt_v8_ret_changed(nt_v8_rt *, uint32_t answer, nt_v8_node node, uint32_t iface, const nt_v8_tree_node *nodes, size_t count,
