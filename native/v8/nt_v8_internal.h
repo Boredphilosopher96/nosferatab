@@ -268,6 +268,8 @@ struct Loan {
   size_t bare_count = 0;
   // See nt_v8_lend_states, and whose they are: frames share a runtime.
   struct States { uint32_t bits = 0, focus = 0; const Group *of = nullptr; } states;
+  // See nt_v8_lend_room. Without generations there is none.
+  struct Room { const uint32_t *free = nullptr, *generations = nullptr; size_t free_count = 0, slots = 0; uint32_t floor = 0; } room;
   // Whose text nt_v8_rt::said has, which only what changes nothing leaves as it is.
   uint32_t said = 0, said_op = 0;
   uint64_t call = 0;  // the number of the call to the host that lent it, see Host
@@ -500,20 +502,30 @@ struct Waiting {
 struct Fresh {
   static constexpr uint32_t kMost = 4;
   // Whether it has a parent, anything below it, and an element below it, and whether the host changed it since.
-  struct One { uint32_t id; bool placed, filled, parent, changed, is_svg; };
+  struct One { uint32_t id; bool placed, filled, parent, changed, is_svg, is_text; };
   World *world = nullptr;
   uint32_t count = 0;  // of all since the list was empty, and the last kMost are kept
   One all[kMost];
-  void add(World *w, uint32_t id, bool is_svg) {
+  void add(World *w, uint32_t id, bool is_svg, bool is_text = false) {
     if (world != w) count = 0;
     world = w;
-    all[count++ % kMost] = {id, false, false, false, false, is_svg};
+    all[count++ % kMost] = {id, false, false, false, false, is_svg, is_text};
   }
   One *find(const World *w, uint32_t id) {
     if (w != world) return nullptr;
     for (uint32_t i = 0; i < std::min(count, kMost); i++) if (all[i].id == id) return &all[i];
     return nullptr;
   }
+};
+
+// The names of elements that the host made as PLAIN, and the interface of each. Whether they do is the name's own.
+struct Tags {
+  static constexpr size_t kLongest = 16;
+  struct One { uint64_t lo = 0, hi = 0; uint32_t iface = 0; bool is_svg = false; };
+  One all[128];
+  uint32_t text_iface = 0;  // of text nodes, or 0
+  // The place of this name, which another one may have.
+  One &at(uint64_t lo, uint64_t hi, bool is_svg) { return all[((lo ^ hi * 31 ^ uint64_t(is_svg)) * 0x9e3779b97f4a7c15u) >> 57]; }
 };
 
 // What nt_v8_watch.cc knows of a runtime. Other threads read the atomic parts, the watcher's own
@@ -698,6 +710,8 @@ struct nt_v8_rt {
   uint32_t changed = 0, made_iface = 0;
   nt_v8_node made{};
   Fresh fresh;
+  Tags tags;
+  uint32_t handed = 0;  // ids of Loan::room that notes took
   std::vector<OwnScript> own_scripts;
   std::string terms;  // for the script that is compiled next
   // The place in World::terms by what a script's terms are but for the nonce. Without this it depended on which

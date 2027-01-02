@@ -1623,32 +1623,32 @@ bool can_wait(const char *s, size_t n, bool is_svg) {
   static const std::unordered_set<std::string_view> drawn = {"viewBox", "fill", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin", "fill-rule", "clip-rule", "d", "points", "transform", "x", "y", "cx", "cy", "r", "rx", "ry", "x1", "x2", "y1", "y2", "opacity", "focusable"};
   return all.contains(name) || (is_svg && drawn.contains(name));
 }
-// Lets a change to a node of Fresh wait. `args` are where its record goes.
-bool take_note(const Method &m, World *w, uint32_t self, nt_v8_arg *args, const QuickText &text, Waiting &q) {
+// The place in Tags of the name of a new element, if it fits there.
+Tags::One *tag_place(nt_v8_rt *rt, const Method &m, const nt_v8_arg *args, const QuickText &text, Tags::One *wanted) {
+  bool is_svg = m.note == NT_V8_NOTE_ELEMENT_NS;
+  const nt_v8_arg &name = args[is_svg];
+  static constexpr std::string_view kSvg = "http://www.w3.org/2000/svg";
+  if (!name.len || name.len > Tags::kLongest || (is_svg && std::string_view(text.at + args[0].at, args[0].len) != kSvg)) return nullptr;
+  // Its contents are a node of their own.
+  if (std::string_view(text.at + name.at, name.len) == "template") return nullptr;
+  uint64_t both[2] = {0, 0};
+  memcpy(both, text.at + name.at, name.len);
+  *wanted = {both[0], both[1], 0, is_svg};
+  return &rt->tags.at(both[0], both[1], is_svg);
+}
+const Tags::One *tag_of(nt_v8_rt *rt, const Method &m, const nt_v8_arg *args, const QuickText &text) {
+  Tags::One wanted;
+  const Tags::One *tag = tag_place(rt, m, args, text, &wanted);
+  return tag && tag->iface && tag->lo == wanted.lo && tag->hi == wanted.hi && tag->is_svg == wanted.is_svg ? tag : nullptr;
+}
+// The record of a call that waits, whose texts are already there.
+void put_note(const Method &m, World *w, uint32_t self, nt_v8_arg *args, const QuickText &text, Waiting &q) {
   nt_v8_rt *rt = w->rt;
-  Fresh::One *to = rt->fresh.find(w, self);
-  if (!to) return false;
   nt_v8_arg first = args[0], second = args[1];
-  switch (m.note) {
-    case NT_V8_NOTE_ATTRIBUTE: if (!can_wait(text.at + first.at, first.len, to->is_svg)) return false; break;
-    case NT_V8_NOTE_TEXT:
-      if (to->filled) return false;
-      to->filled = true;
-      break;
-    case NT_V8_NOTE_APPEND: {
-      Fresh::One *child = rt->fresh.find(w, first.at);
-      // Without elements of its own the child can't be around its new parent.
-      if (!child || child == to || child->placed || child->parent) return false;
-      v8::HandleScope hs(rt->iso);
-      join(rt, wrapper_in(rt, w->nodes[self]), wrapper_in(rt, w->nodes[first.at]));
-      child->placed = to->filled = to->parent = true;
-      break;
-    }
-  }
+  if (!q.notes) rt->handed = 0;
   if (rt->loan.owner) rt->noted = rt->loan;
   else if (!q.notes) rt->noted = {};
-  nt_v8_arg &r = args[0];
-  r = {m.op | NT_V8_QUICK, self, first.at, first.len, 0, uint64_t(second.at) | uint64_t(second.len) << 32};
+  args[0] = {m.op | NT_V8_QUICK, self, first.at, first.len, 0, uint64_t(second.at) | uint64_t(second.len) << 32};
   q.count++;
   q.text_len = text.size;
   q.world = w;
@@ -1657,6 +1657,64 @@ bool take_note(const Method &m, World *w, uint32_t self, nt_v8_arg *args, const 
   Loan next;
   next.states = rt->loan.states;
   rt->loan = next;
+}
+// Lets a change to a node of Fresh wait. `args` are where its record goes.
+bool take_note(const Method &m, World *w, uint32_t self, nt_v8_arg *args, const QuickText &text, Waiting &q) {
+  nt_v8_rt *rt = w->rt;
+  Fresh::One *to = rt->fresh.find(w, self);
+  if (!to || to->is_text) return false;
+  nt_v8_arg first = args[0];
+  uint32_t new_ids = 0;
+  switch (m.note) {
+    case NT_V8_NOTE_ATTRIBUTE: if (!can_wait(text.at + first.at, first.len, to->is_svg)) return false; break;
+    case NT_V8_NOTE_TEXT:
+      if (to->filled) return false;
+      to->filled = true;
+      if (first.len) new_ids = 1;
+      break;
+    case NT_V8_NOTE_APPEND: {
+      Fresh::One *child = rt->fresh.find(w, first.at);
+      // Without elements of its own the child can't be around its new parent.
+      if (!child || child == to || child->placed || child->parent) return false;
+      v8::HandleScope hs(rt->iso);
+      join(rt, wrapper_in(rt, w->nodes[self]), wrapper_in(rt, w->nodes[first.at]));
+      child->placed = to->filled = true;
+      to->parent = to->parent || !child->is_text;
+      break;
+    }
+  }
+  put_note(m, w, self, args, text, q);
+  rt->handed += new_ids;
+  return true;
+}
+// Makes an element of a name that the host made before, or a text. The host makes its node when it runs again.
+bool make_noted(const Method &m, World *w, nt_v8_arg *args, const QuickText &text, Waiting &q, v8::ReturnValue<Value> out) {
+  nt_v8_rt *rt = w->rt;
+  const Loan &t = q.notes ? rt->noted : rt->loan;
+  const Loan::Room &room = t.room;
+  if (!room.generations || t.owner != w) return false;
+  bool is_text = m.note == NT_V8_NOTE_NEW_TEXT, is_svg = m.note == NT_V8_NOTE_ELEMENT_NS;
+  uint32_t iface = rt->tags.text_iface;
+  if (!is_text) {
+    const Tags::One *tag = tag_of(rt, m, args, text);
+    if (!tag) return false;
+    iface = tag->iface;
+  }
+  // The first object of an interface can run code of the page.
+  if (!iface || iface >= w->patterns.size() || w->patterns[iface].IsEmpty()) return false;
+  uint32_t taken = q.notes ? rt->handed : 0;
+  nt_v8_node n{};
+  n.id = taken < room.free_count ? room.free[room.free_count - 1 - taken] : uint32_t(room.slots + (taken - room.free_count));
+  n.generation = n.id < room.slots ? room.generations[n.id] : room.floor;
+  if (n.id >> kIdBits || wrapper_at(w, n)) return false;
+  Frame *outer = std::exchange(rt->frame, nullptr);
+  Wrapper *made = wrap_alone(w, n, iface);
+  rt->frame = outer;
+  if (!made) return true;  // V8 is being stopped
+  put_note(m, w, n.id, args, text, q);
+  rt->handed = taken + 1;
+  rt->fresh.add(w, n.id, is_svg, is_text);
+  out.SetNonEmpty(made->handle);
   return true;
 }
 bool quick_answer(const Method &m, const v8::FunctionCallbackInfo<Value> &info) {
@@ -1693,7 +1751,9 @@ bool quick_answer(const Method &m, const v8::FunctionCallbackInfo<Value> &info) 
         if (!v->IsUndefined()) return false;
     }
   }
-  if (m.note && take_note(m, w, call.self.at, args, text, q)) {
+  if (m.note >= NT_V8_NOTE_ELEMENT) {
+    if (call.self.at == kDocument && make_noted(m, w, args, text, q, info.GetReturnValue())) return true;
+  } else if (m.note && take_note(m, w, call.self.at, args, text, q)) {
     if (m.note == NT_V8_NOTE_APPEND) info.GetReturnValue().Set(info[0]);
     return true;
   }
@@ -1722,7 +1782,15 @@ bool quick_answer(const Method &m, const v8::FunctionCallbackInfo<Value> &info) 
         Frame *outer = std::exchange(rt->frame, nullptr);
         if (Wrapper *made = wrap_alone(w, rt->made, rt->made_iface)) {
           info.GetReturnValue().SetNonEmpty(made->handle);
-          if (rt->changed & NT_V8_PLAIN) rt->fresh.add(w, made->id, all == 3);  // only createElementNS takes three, and only SVG comes back plain
+          // Only SVG comes back plain from createElementNS.
+          if (rt->changed & NT_V8_PLAIN) {
+            rt->fresh.add(w, made->id, m.note == NT_V8_NOTE_ELEMENT_NS);
+            Tags::One wanted;
+            if (Tags::One *tag = tag_place(rt, m, args + 0, text, &wanted)) *tag = wanted, tag->iface = rt->made_iface;
+          } else if (m.note == NT_V8_NOTE_NEW_TEXT) {
+            rt->fresh.add(w, made->id, false, true);
+            rt->tags.text_iface = rt->made_iface;
+          }
         }
         rt->frame = outer;
       }
@@ -7351,6 +7419,10 @@ void nt_v8_ret_changed(nt_v8_rt *rt, uint32_t answer, nt_v8_node node, uint32_t 
   rt->made = node;
   rt->made_iface = iface;
   lend(rt, rt->loan, rt->short_world, nodes, count, elements, attrs, values, rules);
+}
+void nt_v8_lend_room(nt_v8_rt *rt, const uint32_t *free, size_t free_count, const uint32_t *generations, size_t slot_count, uint32_t floor) {
+  if (!rt->short_world && !rt->frame) return;
+  (rt->short_world ? rt->loan : rt->frame->loan).room = {free, generations, free_count, slot_count, floor};
 }
 void nt_v8_ret_missing(nt_v8_rt *rt) { if (rt->frame) rt->frame->answered = false; }
 void nt_v8_throw_type(nt_v8_rt *rt, const uint8_t *message, size_t len) {

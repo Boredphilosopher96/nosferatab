@@ -634,12 +634,16 @@ enum { NT_V8_CHANGED = 1, NT_V8_CHANGED_FIRST, NT_V8_MADE, NT_V8_MORE, NT_V8_PLA
  * ATTRIBUTE sets the one of its first text, VALUE and TEXT take a text, and APPEND a node. Records of
  * NT_V8_WAITING with NT_V8_QUICK in `kind` are such calls: `at` is `this`, `len` and `pad` are the first
  * argument's `at` and `len`, and `handle` has those of the second as TEXT does. A call in short form also
- * brings the waiting ones along, before its own arguments, with their number in `pad` of `self`. */
-enum { NT_V8_NOTE_NONE, NT_V8_NOTE_ATTRIBUTE, NT_V8_NOTE_VALUE, NT_V8_NOTE_TEXT, NT_V8_NOTE_APPEND };
+ * brings the waiting ones along, before its own arguments, with their number in `pad` of `self`.
+ * ELEMENT, ELEMENT_NS and NEW_TEXT make a node, whose id is in `at`, see nt_v8_lend_room. */
+enum { NT_V8_NOTE_NONE, NT_V8_NOTE_ATTRIBUTE, NT_V8_NOTE_VALUE, NT_V8_NOTE_TEXT, NT_V8_NOTE_APPEND, NT_V8_NOTE_ELEMENT, NT_V8_NOTE_ELEMENT_NS, NT_V8_NOTE_NEW_TEXT };
 #define NT_V8_QUICK 0x20000000u
 NT_API void nt_v8_ret_changed(nt_v8_rt *, uint32_t answer, nt_v8_node node, uint32_t iface, const nt_v8_tree_node *nodes, size_t count,
                                const nt_v8_element *elements, size_t element_count, const nt_v8_attr *attrs, size_t attr_count,
                                const uint8_t *values, size_t len, uint32_t rules);
+/* Beside what was lent: the next new nodes take the last of `free` first, then `slot_count` and up, each with its slot's
+ * generation or `floor`. Until the host runs again, the shim makes elements of names that came back as PLAIN by itself. */
+NT_API void nt_v8_lend_room(nt_v8_rt *, const uint32_t *free, size_t free_count, const uint32_t *generations, size_t slot_count, uint32_t floor);
 /* Of the member that was added last. */
 NT_API void nt_v8_quicken(nt_v8_rt *, uint32_t note);
 /* Also beside the answer, and for as long: the nodes of the list that the call was made on. */
