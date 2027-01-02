@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.2
+
+- **Repaired, since 1.0.0:** the first letters typed right after a click could get lost in an app that focuses a field in the next
+  animation frame, as tldraw does for its comments. The frame now comes before the first key, as in Chromium.
+
 ## 1.0.1
 
 Compared with 1.0.0:
