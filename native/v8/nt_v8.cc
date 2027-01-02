@@ -64,6 +64,7 @@ namespace {
 enum Own { kOwnStyle = 1, kOwnClasses = 2, kOwnComputed = 3, kOwnRect = 4, kOwnList = 5 };
 enum { kSelf, kNext, kHeld, kNode, kOwn, kFields };
 // The id of the page's document among its nodes.
+constexpr uint32_t kSelection = UINT32_MAX;  // in World::same
 constexpr uint32_t kDocument = 1;
 // Those of a DOMException. V8 gives two to every buffer and view of one, so this must not be two.
 // The last two are those of a QuotaExceededError, a number or null, and undefined in others.
@@ -245,7 +246,12 @@ Local<v8::Object> new_shelf(nt_v8_rt *rt, Local<v8::Context> cx, Local<v8::Data>
   }
   return o;
 }
-Shelf &shelf_of(nt_v8_rt *rt, Local<v8::Object> o) { return rt->shelves[o->GetInternalField(Shelf::kAt).As<v8::Uint32>()->Value()]; }
+inline bool field(Local<v8::Object> o, int i, uint32_t *out);
+Shelf &shelf_of(nt_v8_rt *rt, Local<v8::Object> o) {
+  uint32_t at;
+  if (!field(o, Shelf::kAt, &at)) at = o->GetInternalField(Shelf::kAt).As<v8::Uint32>()->Value();
+  return rt->shelves[at];
+}
 void put_on(nt_v8_rt *rt, Local<v8::Object> o, uint32_t slot, Local<v8::Data> v) {
   Shelf &b = shelf_of(rt, o);
   int i = std::countr_one(b.used);
@@ -871,8 +877,10 @@ nt_v8_val keep_for(nt_v8_rt *rt, Local<v8::Context> cx, Local<v8::Object> o, Loc
   rt->slots[at].root = false;
   nt_v8_val r = uint64_t(rt->slots[at].uses) << 32 | (at + 1);
   // Where the owner refers to its newest shelf from.
-  World *w = is_wrapper(o) && !is_own(o) ? world_of(cx) : nullptr;
-  bool is_global = w && o == cx->Global(), is_ours = is_wrapper(o) && !is_own(o) && !is_global;
+  bool is_plain = is_wrapper(o) && !is_own(o);
+  Identity *who = is_plain ? identity(iso, o) : nullptr;
+  World *w = is_plain && !(who && who->is_node) ? world_of(cx) : nullptr;
+  bool is_global = w && o == cx->Global(), is_ours = is_plain && !is_global;
   Local<v8::Private> key;
   Local<v8::Object> shelf;
   uint32_t first = 0;
@@ -880,7 +888,6 @@ nt_v8_val keep_for(nt_v8_rt *rt, Local<v8::Context> cx, Local<v8::Object> o, Loc
     shelf = w->held.Get(iso);
   } else if (is_ours) {
     Local<v8::Data> old = o->GetInternalField(kHeld);
-    Identity *who = identity(iso, o);
     first = who ? std::exchange(who->only, 0) : 0;
     if (!first && is_shelf(old)) {
       shelf = old.As<v8::Object>();
@@ -1609,8 +1616,9 @@ bool take_note(const Method &m, World *w, uint32_t self, nt_v8_arg *args, const 
 bool quick_answer(const Method &m, const v8::FunctionCallbackInfo<Value> &info) {
   nt_v8_rt *rt = m.rt;
   World *w = calling_world(rt);
-  size_t argc = m.args.size();
-  if (!w || w->seat == kNoSeat || uint32_t(info.Length()) < m.required || argc > 2 || !w->trust.IsEmpty()) return false;
+  // More than two are options, which only the long way reads.
+  size_t all = m.args.size(), argc = std::min(all, size_t(2));
+  if (!w || w->seat == kNoSeat || uint32_t(info.Length()) < m.required || all > 3 || !w->trust.IsEmpty()) return false;
   nt_v8_call call{rt, rt->user, w->group->page, w->id, m.op | NT_V8_QUICK, {}};
   // V8 has checked that the receiver is an object of ours.
   if (!quick_id(w, info.This(), &call.self.at)) return false;
@@ -1621,6 +1629,7 @@ bool quick_answer(const Method &m, const v8::FunctionCallbackInfo<Value> &info) 
   args[0] = args[1] = {};
   QuickText text(q.text.get(), q.text_len);
   bool moves = false;
+  if (all > argc && !info[2]->IsUndefined()) return false;
   for (size_t i = 0; i < argc; i++) {
     Local<Value> v = info[int(i)];
     switch (m.args[i]) {
@@ -1909,11 +1918,54 @@ bool is_tag_name(v8::Isolate *iso, Local<v8::String> s) {
     if (!(text[i] >= 'a' && text[i] <= 'z') && (!i || !((text[i] >= '0' && text[i] <= '9') || text[i] == '-'))) return false;
   return true;
 }
+bool has_word(const Loan &t, const nt_v8_attr *a, const uint8_t *word, size_t len);
+// The same of one class or the presence of one attribute, `.a` or `[data-a]`.
+template <bool Closest>
+bool simple_answer(const v8::FunctionCallbackInfo<Value> &info) {
+  constexpr size_t kLongest = 64;
+  v8::Isolate *iso = info.GetIsolate();
+  auto *rt = static_cast<nt_v8_rt *>(iso->GetData(0));
+  const Loan &t = rt->loan;
+  const nt_v8_tree_node *n = lent_node(t, info.This());
+  Local<v8::String> text = info[0].As<v8::String>();
+  size_t len = size_t(text->Length());
+  if (!n || n->kind != kElementKind || rt->waiting.count || t.rules & NT_V8_SPACED || len < 2 || len > kLongest || !text->IsOneByte()) return false;
+  uint8_t word[kLongest];
+  text->WriteOneByte(iso, 0, uint32_t(len), word);
+  bool classes = word[0] == '.';
+  if (!classes && (word[0] != '[' || word[len - 1] != ']')) return false;
+  size_t end = classes ? len : len - 1;
+  // Names without escapes. Capitals in the name of an attribute mean something else on each kind of element.
+  for (size_t i = 1; i < end; i++)
+    if (!(word[i] >= 'a' && word[i] <= 'z') && !(classes && word[i] >= 'A' && word[i] <= 'Z') && !(i > 1 && ((word[i] >= '0' && word[i] <= '9') || word[i] == '-' || word[i] == '_'))) return false;
+  if (end < 2) return false;
+  uint32_t atom = rt->class_name;
+  // Each document has a mode, and in quirks mode classes ignore case.
+  if (classes && t.rules & (NT_V8_SEVERAL | NT_V8_QUIRKS)) return false;
+  if (!classes) {
+    Local<v8::String> name;
+    if (!v8::String::NewFromOneByte(iso, word + 1, v8::NewStringType::kInternalized, int(end - 1)).ToLocal(&name)) return false;
+    atom = atom_of(iso, t.owner->group->names, name, false);
+    if (!atom) return false;
+  }
+  while (true) {
+    const nt_v8_attr *a = n->kind == kElementKind ? attribute(t, *n, atom) : nullptr;
+    bool hit = classes ? has_word(t, a, word + 1, len - 1) : a != nullptr;
+    if (!Closest) { info.GetReturnValue().Set(hit); return true; }
+    if (hit) return answer_node(*t.owner, uint32_t(n - t.nodes), info);
+    if (!n->parent) { info.GetReturnValue().SetNull(); return true; }
+    n = &t.nodes[n->parent];
+  }
+}
 template <bool Closest>
 void tag_asked(const v8::FunctionCallbackInfo<Value> &info) {
   v8::Isolate *iso = info.GetIsolate();
   auto *rt = static_cast<nt_v8_rt *>(iso->GetData(0));
-  if (!info.Length() || !info[0]->IsString() || !is_tag_name(iso, info[0].As<v8::String>())) return member_called(info);
+  if (!info.Length() || !info[0]->IsString()) return member_called(info);
+  if (!is_tag_name(iso, info[0].As<v8::String>())) {
+    if (!simple_answer<Closest>(info)) member_called(info);
+    return;
+  }
   Local<v8::String> name = info[0].As<v8::String>();
   const Loan &t = rt->loan;
   if (const nt_v8_tree_node *n = lent_node(t, info.This()); n && n->kind == kElementKind)
@@ -2445,34 +2497,57 @@ World *timed(v8::Isolate *iso, Local<v8::Object> self) {
   const Identity *who = is_wrapper(self) ? identity(iso, self) : nullptr;
   return who ? static_cast<nt_v8_rt *>(iso->GetData(0))->worlds[static_cast<const Wrapper *>(who)->world].get() : nullptr;
 }
-// `addEventListener`. React adds 142 to each root that it mounts, all the same way.
+// `addEventListener`. React adds 142 to each root that it mounts, and overlays add theirs with `{ passive: true }`.
 bool listen_later(const v8::FunctionCallbackInfo<Value> &info) {
   int n = info.Length();
-  if (n < 2 || !info[0]->IsString() || !info[1]->IsFunction() || (n > 2 && !info[2]->IsBoolean() && !info[2]->IsUndefined())) return false;
+  if (n < 2 || !info[0]->IsString() || !info[1]->IsFunction()) return false;
+  bool has_options = n > 2 && info[2]->IsObject() && !info[2]->IsProxy();
+  if (n > 2 && !has_options && !info[2]->IsBoolean() && !info[2]->IsUndefined()) return false;
   Local<v8::Object> self = info.This();
   if (!is_wrapper(self)) return false;
   v8::Isolate *iso = info.GetIsolate();
   auto *rt = static_cast<nt_v8_rt *>(iso->GetData(0));
-  World *w = calling_world(rt);
-  const Identity *who = identity(iso, self);
-  if (!w || !who || !who->is_node || static_cast<const Wrapper *>(who)->world != w->id) return false;
+  Local<v8::Context> cx = iso->GetCurrentContext();
+  auto owner = [&]() -> World * {
+    World *w = calling_world(rt);
+    const Identity *who = identity(iso, self);
+    return w && who && who->is_node && static_cast<const Wrapper *>(who)->world == w->id ? w : nullptr;
+  };
+  if (!owner()) return false;
   Local<v8::String> name = info[0].As<v8::String>();
   constexpr size_t kLongest = 64;
   size_t len = size_t(name->Length());
+  char ascii[kLongest];
   if (len > kLongest || !name->IsOneByte()) return false;
+  name->WriteOneByte(iso, 0, uint32_t(len), reinterpret_cast<uint8_t *>(ascii));
+  for (size_t i = 0; i < len; i++) if (static_cast<unsigned char>(ascii[i]) >= 0x80) return false;
+  uint32_t how = n > 2 && info[2]->IsTrue() ? NT_V8_LISTEN_CAPTURE : 0;
+  if (has_options) {
+    Local<v8::Object> options = info[2].As<v8::Object>();
+    static constexpr const char *kNames[] = {"capture", "once", "passive", "signal"};
+    if (rt->listen_names[0].IsEmpty()) for (size_t i = 0; i < 4; i++) rt->listen_names[i].Set(iso, literal(iso, kNames[i]));
+    bool has_signal;
+    if (!options->Has(cx, rt->listen_names[3].Get(iso)).To(&has_signal)) return true;
+    if (has_signal) return false;
+    // Each may be a getter, so from here on nothing is left to the long way, which would read them again.
+    Local<Value> v;
+    if (!options->Get(cx, rt->listen_names[0].Get(iso)).ToLocal(&v)) return true;
+    if (v->BooleanValue(iso)) how |= NT_V8_LISTEN_CAPTURE;
+    if (!options->Get(cx, rt->listen_names[1].Get(iso)).ToLocal(&v)) return true;
+    if (v->BooleanValue(iso)) how |= NT_V8_LISTEN_ONCE;
+    if (!options->Get(cx, rt->listen_names[2].Get(iso)).ToLocal(&v)) return true;
+    if (!v->IsUndefined()) how |= v->BooleanValue(iso) ? NT_V8_LISTEN_PASSIVE | NT_V8_LISTEN_TOLD : NT_V8_LISTEN_TOLD;
+    // One that removed the page.
+    if (!owner()) return true;
+  }
   Later call;
-  if (!call.open(rt, self, kLongest, true)) return false;
-  char *at = call.room();
-  name->WriteOneByte(iso, 0, uint32_t(len), reinterpret_cast<uint8_t *>(at));
-  // Whether these are passive depends on where the node is.
-  std::string_view text(at, len);
-  if (text == "touchstart" || text == "touchmove" || text == "wheel" || text == "mousewheel") return false;
-  if (!call.put(0, nullptr, len)) return false;
-  call.put(1, n > 2 && info[2]->IsTrue());
-  nt_v8_val kept = keep_for(rt, iso->GetCurrentContext(), self, info[1], nullptr);
+  if (!call.open(rt, self, kLongest, true)) return has_options;
+  call.put(0, ascii, len);
+  call.put(1, how);
+  nt_v8_val kept = keep_for(rt, cx, self, info[1], nullptr);
   call.put(2, double(uint32_t(kept)));
   call.put(3, double(uint32_t(kept >> 32)));
-  call.close(NT_V8_LISTEN, 4, NT_V8_VALUE_TEXT | NT_V8_VALUE_BOOL << 2 | NT_V8_VALUE_NUMBER << 4 | NT_V8_VALUE_NUMBER << 6);
+  call.close(NT_V8_LISTEN, 4, NT_V8_VALUE_TEXT | NT_V8_VALUE_NUMBER << 2 | NT_V8_VALUE_NUMBER << 4 | NT_V8_VALUE_NUMBER << 6);
   return true;
 }
 void listen_called(const v8::FunctionCallbackInfo<Value> &info) {
@@ -2503,6 +2578,32 @@ void same_called(const v8::FunctionCallbackInfo<Value> &info) {
   for (const auto &[member, object] : w->same) if (member == at) return info.GetReturnValue().Set(object);
   member_called(info);
   if (Local<Value> v = info.GetReturnValue().Get(); v->IsObject()) w->same.emplace_back(at, v8::Global<Value>(iso, v));
+}
+// `getSelection` of the window or its document, which answers the same object each time.
+void selection_called(const v8::FunctionCallbackInfo<Value> &info) {
+  v8::Isolate *iso = info.GetIsolate();
+  auto *rt = static_cast<nt_v8_rt *>(iso->GetData(0));
+  World *w = calling_world(rt);
+  Local<v8::Object> self = info.This();
+  auto is_document = [&] {
+    const Identity *who = is_wrapper(self) ? identity(iso, self) : nullptr;
+    return who && who->is_node && who->id == kDocument && static_cast<const Wrapper *>(who)->world == w->id;
+  };
+  if (!w || (self != iso->GetCurrentContext()->Global() && !is_document())) return member_called(info);
+  for (const auto &[member, object] : w->same) if (member == kSelection) return info.GetReturnValue().Set(object);
+  member_called(info);
+  if (Local<Value> v = info.GetReturnValue().Get(); v->IsObject()) w->same.emplace_back(kSelection, v8::Global<Value>(iso, v));
+}
+// `queueMicrotask`. Testing libraries and React queue one for each update.
+void microtask_called(const v8::FunctionCallbackInfo<Value> &info) {
+  v8::Isolate *iso = info.GetIsolate();
+  World *w = calling_world(static_cast<nt_v8_rt *>(iso->GetData(0)));
+  if (!w || !w->group->may_enqueue || !info.Length() || !info[0]->IsFunction() || info.This() != iso->GetCurrentContext()->Global()) return member_called(info);
+  iso->EnqueueMicrotask(info[0].As<v8::Function>());
+}
+// `window.event`, by which React tells how urgent an update is.
+void event_got(const v8::FunctionCallbackInfo<Value> &info) {
+  if (static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0))->hearing) member_called(info);
 }
 v8::FunctionCallback near_callback(char what) {
   switch (what) {
@@ -2545,6 +2646,9 @@ v8::FunctionCallback callback_of(const Method &m) {
   if (m.op == NT_V8_NEXT_NODE && m.kind == NT_V8_METHOD) return next_called;
   if (m.op == NT_V8_NOW && m.kind == NT_V8_METHOD) return now_called;
   if (m.op == NT_V8_LISTEN && m.kind == NT_V8_METHOD) return listen_called;
+  if (m.op == NT_V8_GET_SELECTION && m.kind == NT_V8_METHOD) return selection_called;
+  if (m.op == NT_V8_QUEUE_MICROTASK && m.kind == NT_V8_METHOD) return microtask_called;
+  if (m.op == NT_V8_CURRENT_EVENT && m.kind == NT_V8_GETTER) return event_got;
   if (m.kind == NT_V8_GETTER) switch (m.op) {
     case NT_V8_RECORD_TYPE: return record_called<NT_V8_RECORD_TYPE>;
     case NT_V8_RECORD_TARGET: return record_called<NT_V8_RECORD_TARGET>;
@@ -4425,7 +4529,7 @@ const intptr_t *references() {
       if (near_callback(c)) add(near_callback(c));
     for (const FastCall &f : fast_calls()) add(f.function.GetAddress()), add(f.function.GetTypeInfo());
     add(record_called<NT_V8_RECORD_TYPE>), add(record_called<NT_V8_RECORD_TARGET>), add(record_called<NT_V8_RECORD_ADDED>), add(record_called<NT_V8_RECORD_REMOVED>), add(record_called<NT_V8_RECORD_PREVIOUS>), add(record_called<NT_V8_RECORD_NEXT>);
-    add(same_called), add(now_called), add(next_called), add(listen_called);
+    add(same_called), add(now_called), add(next_called), add(listen_called), add(selection_called), add(microtask_called), add(event_got);
     for (const v8::CFunction *f : {&type_call, &now_call}) add(f), add(f->GetAddress()), add(f->GetTypeInfo());
     r.push_back(0);
     return r;
@@ -6076,6 +6180,14 @@ void nt_v8_enqueue(nt_v8_rt *rt, uint32_t world, nt_v8_val function) {
   v8::Context::Scope cs(nt_world(rt, world)->context.Get(rt->iso));
   Local<Value> f = value(rt, function);
   if (f->IsFunction()) rt->iso->EnqueueMicrotask(f.As<v8::Function>());
+}
+void nt_v8_let_enqueue(nt_v8_rt *rt, uint32_t world, int32_t on) {
+  // A page without any script has no world yet.
+  if (world < rt->worlds.size() && rt->worlds[world]) rt->worlds[world]->group->may_enqueue = on;
+}
+void nt_v8_hear(nt_v8_rt *rt, int32_t begins) {
+  if (begins) rt->hearing++;
+  else if (rt->hearing) rt->hearing--;
 }
 int32_t nt_v8_take_uncaught(nt_v8_rt *rt, uint32_t group, nt_v8_uncaught *o) {
   Group *g = group_at(rt, group);
