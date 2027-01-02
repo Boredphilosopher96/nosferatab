@@ -2532,7 +2532,9 @@ uint32_t position_of(const nt_v8_tree_node *nodes, uint32_t a, uint32_t b) {
 bool tree_answer(const v8::FunctionCallbackInfo<Value> &info, uint32_t op) {
   auto *rt = static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0));
   bool of_page = op == NT_V8_ACTIVE_ELEMENT || op == NT_V8_DOCUMENT_ELEMENT || op == NT_V8_HEAD || op == NT_V8_BODY || op == NT_V8_DEFAULT_VIEW || op == NT_V8_NAMESPACE_URI;
-  const Loan &t = of_page && rt->waiting.notes ? rt->noted : rt->loan;
+  bool is_editing = op == NT_V8_CONTENT_EDITABLE || op == NT_V8_IS_EDITABLE;
+  const Loan &t = of_page && rt->waiting.notes ? rt->noted : is_editing ? loan_of(rt, info.This()) : rt->loan;
+  bool may_differ = rt->waiting.count && !rt->waiting.notes;
   const nt_v8_tree_node *n = lent_node(t, info.This());
   if (!n) return false;
   switch (op) {
@@ -2567,11 +2569,11 @@ bool tree_answer(const v8::FunctionCallbackInfo<Value> &info, uint32_t op) {
       else info.GetReturnValue().SetNonEmpty(word_of(rt, t.rules & NT_V8_LEFT ? kHidden : kVisible));
       return true;
     case NT_V8_CONTENT_EDITABLE:
-      if (n->kind != kElementKind || rt->waiting.count || attribute(t, *n, NT_V8_EDITABLE_NAME)) return false;
+      if (n->kind != kElementKind || may_differ || attribute(t, *n, NT_V8_EDITABLE_NAME)) return false;
       info.GetReturnValue().SetNonEmpty(word_of(rt, kInherit));
       return true;
     case NT_V8_IS_EDITABLE:
-      if (!t.states.bits || t.states.bits & NT_V8_DESIGN || rt->waiting.count) return false;
+      if (!t.states.bits || t.states.bits & NT_V8_DESIGN || may_differ) return false;
       for (; n != t.nodes; n = &t.nodes[n->parent]) if (n->kind == kElementKind && attribute(t, *n, NT_V8_EDITABLE_NAME)) return false;
       info.GetReturnValue().Set(false);
       return true;
