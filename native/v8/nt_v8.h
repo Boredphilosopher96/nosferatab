@@ -84,7 +84,7 @@ enum { NT_V8_VALUE_NONE, NT_V8_VALUE_BOOL, NT_V8_VALUE_NUMBER, NT_V8_VALUE_TEXT 
 #define NT_V8_QUEUE_MICROTASK 0x4805u
 #define NT_V8_CURRENT_EVENT 0x480au
 #define NT_V8_GET_SELECTION 0x5720u
-enum { NT_V8_LISTEN_CAPTURE = 1, NT_V8_LISTEN_ONCE = 2, NT_V8_LISTEN_PASSIVE = 4, NT_V8_LISTEN_TOLD = 8 };
+enum { NT_V8_LISTEN_CAPTURE = 1, NT_V8_LISTEN_ONCE = 2, NT_V8_LISTEN_PASSIVE = 4, NT_V8_LISTEN_TOLD = 8, NT_V8_LISTEN_HANDLER = 16 };
 /* Getters of a MutationRecord, see nt_v8_records. */
 #define NT_V8_RECORD_TYPE 0x4910u
 #define NT_V8_RECORD_TARGET 0x4911u
@@ -147,7 +147,7 @@ enum { NT_V8_TRACE_ASK, NT_V8_TRACE_KEEP, NT_V8_TRACE_LOSE, NT_V8_TRACE_NUMBER, 
 /* getBoundingClientRect, and the last operation of such a kind. offsetParent is none. */
 #define NT_V8_BOUNDING_RECT 0x600u
 #define NT_V8_OFFSET_PARENT 0x606u
-#define NT_V8_LAST_SIZE 0x60eu
+#define NT_V8_LAST_SIZE 0x60fu
 /* x, y, width, height, left, top, right and bottom of a DOMRect, in this order. */
 #define NT_V8_RECT_X 0x610u
 #define NT_V8_RECT_BOTTOM 0x617u
@@ -188,7 +188,26 @@ enum { NT_V8_TRACE_ASK, NT_V8_TRACE_KEEP, NT_V8_TRACE_LOSE, NT_V8_TRACE_NUMBER, 
 #define NT_V8_LABELS 0xa05u
 /* `checkVisibility`. Without options it goes the short way of sizes. */
 #define NT_V8_CHECK_VISIBILITY 0x5f05u
-enum { NT_V8_STYLE_NAME = 226, NT_V8_HTML_NAME = 159, NT_V8_HEAD_NAME = 155, NT_V8_BODY_NAME = 113, NT_V8_FRAMESET_NAME = 147 };
+/* More of them: `compareDocumentPosition`, `children`, `removeAttribute` of what isn't there, `compatMode`, `visibilityState`,
+ * `hidden`, and `contentEditable` and `isContentEditable` where nobody set them. */
+/* `onclick` and the like of elements. An element with no handler, and without the attribute whose atom nt_v8_member had as
+ * the constant, answers itself. A function set there waits as for NT_V8_LISTEN, with HANDLER. */
+#define NT_V8_HANDLER_GET 0x4400u
+#define NT_V8_HANDLER_SET 0x4600u
+/* `parent`, `top` and `frameElement` of a window. */
+#define NT_V8_PARENT 0x5f40u
+#define NT_V8_TOP 0x5f41u
+#define NT_V8_FRAME_ELEMENT 0x5f44u
+#define NT_V8_NAMESPACE_URI 0x202u
+#define NT_V8_COMPARE_POSITION 0x016u
+#define NT_V8_CHILDREN 0x020u
+#define NT_V8_REMOVE_ATTRIBUTE 0x208u
+#define NT_V8_COMPAT_MODE 0x311u
+#define NT_V8_VISIBILITY_STATE 0x31au
+#define NT_V8_HIDDEN 0x31bu
+#define NT_V8_CONTENT_EDITABLE 0x911u
+#define NT_V8_IS_EDITABLE 0x912u
+enum { NT_V8_EDITABLE_NAME = 309, NT_V8_STYLE_NAME = 226, NT_V8_HTML_NAME = 159, NT_V8_HEAD_NAME = 155, NT_V8_BODY_NAME = 113, NT_V8_FRAMESET_NAME = 147 };
 #define NT_V8_SET_PROPERTY 0x508u
 /* The one entry into the host. Answer with one nt_v8_ret_* or nt_v8_throw_*. No answer means
  * undefined, or for a property handler that there is no such property. Returns 0 when it could not
@@ -409,6 +428,10 @@ NT_API int32_t nt_v8_to_json(nt_v8_rt *, uint32_t world, nt_v8_val, nt_v8_text *
 /* Inside a host call, `out->handle` lives until that call returns. Outside of one, the caller drops
  * it when it is not 0. */
 NT_API int32_t nt_v8_get(nt_v8_rt *, uint32_t world, nt_v8_val object, const uint8_t *name, size_t len, nt_v8_arg *out, nt_v8_text *text); /* (js) */
+/* A bit for each name of a list that the object may have. Bit 63 alone until nt_v8_name_list gave its names, at most 62 with
+ * a space between them. Runs no script: of a proxy and the like all are set. */
+NT_API uint64_t nt_v8_names_in(nt_v8_rt *, uint32_t world, nt_v8_val object, uint32_t list);
+NT_API void nt_v8_name_list(nt_v8_rt *, uint32_t list, const uint8_t *names, size_t len);
 
 /* Bytecode from earlier runs: docs/compiled-scripts.md. `code` of nt_v8_run and nt_v8_module is what
  * nt_v8_code_make answered for the same source, or empty. V8 compiles as ever when it doesn't fit.
@@ -597,6 +620,10 @@ NT_API void nt_v8_lend_tree(nt_v8_rt *, const nt_v8_tree_node *nodes, size_t cou
  * each node that surely has neither `::before` nor `::after`, or is empty when nobody counted. */
 NT_API void nt_v8_lend_styles(nt_v8_rt *, const uint32_t *styles, size_t count, uint32_t stamp, const uint64_t *bare, size_t bare_count);
 #define NT_V8_NO_STYLE 1u
+/* For as long too: what pseudo-classes and `document.activeElement` ask. `focus` is the focused element, or 0. With ELSEWHERE a
+ * frame or a part of the element has the focus. */
+enum { NT_V8_NOTHING_RAISED = 1, NT_V8_DESIGN = 2, NT_V8_STATES_KNOWN = 4, NT_V8_SHOWS_FOCUS = 8, NT_V8_FOCUS_ELSEWHERE = 16 };
+NT_API void nt_v8_lend_states(nt_v8_rt *, uint32_t states, uint32_t focus);
 /* Bits of `rules`, which nt.dom.Doc.lent_rules explains. */
 enum { NT_V8_XML_APART = 1, NT_V8_XML_SHOWN = 2, NT_V8_SPACED = 4, NT_V8_LEFT = 8, NT_V8_SEVERAL = 16, NT_V8_QUIRKS = 32 };
 /* The answer to a call with NT_V8_QUICK in its operation, which the shim makes for members that
