@@ -428,6 +428,10 @@ NT_API int32_t nt_v8_to_json(nt_v8_rt *, uint32_t world, nt_v8_val, nt_v8_text *
 /* Inside a host call, `out->handle` lives until that call returns. Outside of one, the caller drops
  * it when it is not 0. */
 NT_API int32_t nt_v8_get(nt_v8_rt *, uint32_t world, nt_v8_val object, const uint8_t *name, size_t len, nt_v8_arg *out, nt_v8_text *text); /* (js) */
+/* A bit for each name of a list that the object may have. Bit 63 alone until nt_v8_name_list gave its names, at most 62 with
+ * a space between them. Runs no script: of a proxy and the like all are set. */
+NT_API uint64_t nt_v8_names_in(nt_v8_rt *, uint32_t world, nt_v8_val object, uint32_t list);
+NT_API void nt_v8_name_list(nt_v8_rt *, uint32_t list, const uint8_t *names, size_t len);
 
 /* Bytecode from earlier runs: docs/compiled-scripts.md. `code` of nt_v8_run and nt_v8_module is what
  * nt_v8_code_make answered for the same source, or empty. V8 compiles as ever when it doesn't fit.

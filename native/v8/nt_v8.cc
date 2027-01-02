@@ -6472,6 +6472,38 @@ int32_t nt_v8_get(nt_v8_rt *rt, uint32_t world, nt_v8_val object, const uint8_t 
   }
   return 0;
 }
+void nt_v8_name_list(nt_v8_rt *rt, uint32_t list, const uint8_t *names, size_t len) {
+  Enter enter(rt);
+  auto &all = rt->name_lists[list];
+  all.clear();
+  for (size_t at = 0; at < len;) {
+    size_t end = at;
+    while (end < len && names[end] != ' ') end++;
+    all.emplace_back(rt->iso, literal(rt->iso, std::string(reinterpret_cast<const char *>(names) + at, end - at)));
+    at = end + 1;
+  }
+}
+uint64_t nt_v8_names_in(nt_v8_rt *rt, uint32_t world, nt_v8_val object, uint32_t list) {
+  constexpr uint64_t kNoList = uint64_t(1) << 63;
+  auto found = rt->name_lists.find(list);
+  if (found == rt->name_lists.end()) return kNoList;
+  NT_TRY(rt, world);
+  Local<Value> from = value(rt, object);
+  // Only plain objects can be asked without a script or the host hearing of it.
+  for (Local<Value> at = from; !at->IsNull(); at = at.As<v8::Object>()->GetPrototype())
+    if (!at->IsObject() || at->IsProxy() || at.As<v8::Object>()->InternalFieldCount()) return kNoList - 1;
+  uint64_t there = 0, bit = 1;
+  for (const auto &name : found->second) {
+    if (from.As<v8::Object>()->Has(cx, name.Get(iso)).FromMaybe(true)) {
+      there |= bit;
+      // A getter can give the object more names.
+      for (Local<Value> at = from; at->IsObject(); at = at.As<v8::Object>()->GetPrototype())
+        if (at.As<v8::Object>()->HasRealNamedCallbackProperty(cx, name.Get(iso)).FromMaybe(true)) return kNoList - 1;
+    }
+    bit <<= 1;
+  }
+  return there;
+}
 
 // ---- modules
 

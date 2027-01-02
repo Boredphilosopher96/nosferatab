@@ -673,6 +673,7 @@ struct nt_v8_rt {
   uint64_t piled_at = 0;    // when the last scavenge left so much that a full collection would pay, or 0
   uint64_t next_early = 0;  // none begins before this only because of that
   bool is_loading = false;
+  std::unordered_map<uint32_t, std::vector<v8::Eternal<v8::String>>> name_lists;  // see nt_v8_names_in
   std::array<Key, 256> keys;  // names of properties that the host has read lately
   size_t bare = SIZE_MAX / 4;  // the smallest that the heap was after a collection of closed worlds, since the last without compiled scripts
   bool litter = false;  // a world was closed since
