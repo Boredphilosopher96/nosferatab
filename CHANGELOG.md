@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.1
+
+Compared with 1.0.0:
+
+- **Pages with a box that is absolutely placed in a grid area**, or aligned with `safe`, update as quickly as others. One such box
+  used to make every layout list the whole page again. A Superset dashboard with a table of thousands of cells loads in 8.9 s
+  instead of 9.5.
+
 ## 1.0.0
 
 Compared with 0.1.9:
