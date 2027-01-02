@@ -266,6 +266,10 @@ struct Loan {
   // A bit for each node that surely has no `::before` or `::after`, or none.
   const uint64_t *bare = nullptr;
   size_t bare_count = 0;
+  // See nt_v8_lend_states, and whose they are: frames share a runtime.
+  struct States { uint32_t bits = 0, focus = 0; const Group *of = nullptr; } states;
+  // See nt_v8_lend_room. Without generations there is none.
+  struct Room { const uint32_t *free = nullptr, *generations = nullptr; size_t free_count = 0, slots = 0; uint32_t floor = 0; } room;
   // Whose text nt_v8_rt::said has, which only what changes nothing leaves as it is.
   uint32_t said = 0, said_op = 0;
   uint64_t call = 0;  // the number of the call to the host that lent it, see Host
@@ -304,6 +308,7 @@ struct Slot {
   v8::Global<v8::Data> value;  // empty for one of keep_on, which is where `keeper` says
   uint32_t uses = 1, index = 0;
   uint32_t keeper = 0;  // the wrapper with the only value of its node, or a Shelf when `place` is not 0
+  uint16_t by = 0;  // the operation that kept it on a node, as in Identity::only_by
   uint8_t place = 0;
   bool live = false, root = true;
 };
@@ -316,6 +321,7 @@ struct Shelf {
   uint32_t at = 0;
   uint32_t older = 0, newer = 0;  // 0 for none
   uint32_t used = 0;              // a bit for each place
+  uint32_t handlers = 0;          // and for those with what `onclick = f` and the like kept
   uint32_t slots[kRoom] = {};
 };
 struct OwnScript { std::string source; v8::Global<v8::UnboundScript> script; };
@@ -340,6 +346,7 @@ struct World {
   v8::Global<v8::Value> friend_token;  // that of a friend who closed before
   v8::Global<v8::Context> context;
   v8::Global<v8::Object> window;  // its global object, once `defaultView` answered with it and until it is detached
+  bool is_outermost = false;  // its `parent` answered with itself, which is then so for good
   v8::Global<v8::Object> held;  // the newest Shelf of the global object
   v8::Global<v8::Function> dom_exception;
   std::vector<Clonable> clonable;
@@ -483,6 +490,8 @@ struct Waiting {
   std::unique_ptr<char[]> text;
   // All of them are changes to nodes of Fresh, which the next call in short form can take along.
   bool notes = false;
+  // And listeners of them are among these, so the next call doesn't take them along.
+  bool mixed = false;
   void prepare() {
     if (records) return;
     records.reset(new nt_v8_arg[kRecords]);
@@ -493,22 +502,68 @@ struct Waiting {
 // since, so nothing observes them, and only the shim's own calls gave them a parent or children. What the
 // script does to them then can't fail or run a script, and waits until the host is needed.
 struct Fresh {
-  static constexpr uint32_t kMost = 4;
-  // Whether it has a parent, anything below it, and an element below it.
-  struct One { uint32_t id; bool placed, filled, parent; };
+  static constexpr uint32_t kMost = 256;
+  // Whether it has a parent, anything below it, and an element below it, and whether the host changed it since.
+  struct One { uint32_t id = 0, round = 0; bool placed = false, filled = false, parent = false, changed = false, is_svg = false, is_text = false; };
   World *world = nullptr;
-  uint32_t count = 0;  // of all since the list was empty, and the last kMost are kept
-  One all[kMost];
-  void add(World *w, uint32_t id) {
-    if (world != w) count = 0;
+  uint32_t round = 1;  // of those that count
+  One all[kMost];  // by id, where a later one takes the place of another
+  bool lost = false;  // one that counted
+  void clear() {
+    lost = false;
+    if (!++round) for (One &one : all) one.round = 0;
+    round += !round;
+  }
+  void add(World *w, uint32_t id, bool is_svg, bool is_text = false) {
+    if (world != w) clear();
     world = w;
-    all[count++ % kMost] = {id, false, false, false};
+    One &one = all[id % kMost];
+    lost = lost || (one.round == round && one.id != id);
+    one = {};
+    one.id = id, one.round = round, one.is_svg = is_svg, one.is_text = is_text;
   }
   One *find(const World *w, uint32_t id) {
-    if (w != world) return nullptr;
-    for (uint32_t i = 0; i < std::min(count, kMost); i++) if (all[i].id == id) return &all[i];
-    return nullptr;
+    One &one = all[id % kMost];
+    return w == world && one.id == id && one.round == round ? &one : nullptr;
   }
+};
+// Values that were right for a property, by its number and text: an element that nobody knows can get them later. Each
+// has one place, which another one may have.
+class Styles {
+ public:
+  static constexpr uint32_t kLongest = 32;
+  bool has(uint32_t means, const uint8_t *text, uint32_t len) {
+    if (!all_ || len > kLongest) return false;
+    const One &one = at(means, text, len);
+    return one.means == means && one.len == len && !memcmp(one.text, text, len);
+  }
+  void add(uint32_t means, const uint8_t *text, uint32_t len) {
+    if (len > kLongest) return;
+    if (!all_) all_.reset(new One[kCount]);
+    One &one = at(means, text, len);
+    one.means = means, one.len = len;
+    memcpy(one.text, text, len);
+  }
+
+ private:
+  static constexpr size_t kCount = 256;
+  struct One { uint32_t means = 0, len = 0; uint8_t text[kLongest]; };
+  One &at(uint32_t means, const uint8_t *text, uint32_t len) {
+    uint64_t h = means * 0x9e3779b97f4a7c15u + len;
+    for (uint32_t i = 0; i < len; i++) h = (h ^ text[i]) * 0x100000001b3u;
+    return all_[(h ^ h >> 32) % kCount];
+  }
+  std::unique_ptr<One[]> all_;
+};
+
+// The names of elements that the host made as PLAIN, and the interface of each. Whether they do is the name's own.
+struct Tags {
+  static constexpr size_t kLongest = 16;
+  struct One { uint64_t lo = 0, hi = 0; uint32_t iface = 0; bool is_svg = false; };
+  One all[128];
+  uint32_t text_iface = 0;  // of text nodes, or 0
+  // The place of this name, which another one may have.
+  One &at(uint64_t lo, uint64_t hi, bool is_svg) { return all[((lo ^ hi * 31 ^ uint64_t(is_svg)) * 0x9e3779b97f4a7c15u) >> 57]; }
 };
 
 // What nt_v8_watch.cc knows of a runtime. Other threads read the atomic parts, the watcher's own
@@ -650,6 +705,7 @@ struct nt_v8_rt {
   std::vector<uint32_t> free_slots;
   std::deque<Shelf> shelves;  // 0 stays free
   std::vector<uint32_t> free_shelves;
+  uint32_t filling = 0;  // the shelf that got a value last
   v8::Global<v8::ObjectTemplate> shelf;
   uint64_t roots = 0;
   bool has_collected = false;  // all of the heap, by itself since the last time that was asked for here
@@ -667,6 +723,7 @@ struct nt_v8_rt {
   uint64_t piled_at = 0;    // when the last scavenge left so much that a full collection would pay, or 0
   uint64_t next_early = 0;  // none begins before this only because of that
   bool is_loading = false;
+  std::unordered_map<uint32_t, std::vector<v8::Eternal<v8::String>>> name_lists;  // see nt_v8_names_in
   std::array<Key, 256> keys;  // names of properties that the host has read lately
   size_t bare = SIZE_MAX / 4;  // the smallest that the heap was after a collection of closed worlds, since the last without compiled scripts
   bool litter = false;  // a world was closed since
@@ -682,6 +739,7 @@ struct nt_v8_rt {
   static constexpr uint32_t kSeats = 31;
   uint32_t seats = 1u << kSeats;
   Loan loan;
+  Loan noted;  // while notes wait, the one before them: still right for all but the nodes of Fresh
   Frame *frame = nullptr;
   // The call in short form that the host is in, see quick_called, and its answer.
   World *short_world = nullptr;
@@ -690,6 +748,9 @@ struct nt_v8_rt {
   uint32_t changed = 0, made_iface = 0;
   nt_v8_node made{};
   Fresh fresh;
+  Tags tags;
+  Styles sure_styles;
+  uint32_t handed = 0;  // ids of Loan::room that notes took
   std::vector<OwnScript> own_scripts;
   std::string terms;  // for the script that is compiled next
   // The place in World::terms by what a script's terms are but for the nonce. Without this it depended on which
@@ -716,6 +777,7 @@ struct nt_v8_rt {
   nt_v8_collection collecting = {};
   bool dropped_much = false;  // since the last nt_v8_give_back
   bool saves_memory = false;
+  v8::Eternal<v8::String> words[7];  // what word_of answers
   v8::Eternal<v8::String> listen_names[4];  // what listen_later reads, made when first needed
   uint32_t hearing = 0;  // listeners that run, see nt_v8_hear
   bool has_pool = false;  // a collection since the last nt_v8_empty_pool
@@ -726,6 +788,7 @@ struct nt_v8_rt {
   Waiting waiting;
 };
 void nt_send_waiting(nt_v8_rt *);
+void nt_begin_notes(nt_v8_rt *, World *);
 // Drops what other threads have compiled or not begun with. nt_ahead_end waits for the rest.
 void nt_ahead_forget(nt_v8_rt *, bool only_old = false);  // or only what nobody came for in 3 s
 void nt_ahead_end(nt_v8_rt *);
@@ -827,7 +890,7 @@ struct Enter {
   ~Enter() {
     // The host looks at what scripts did as soon as they are done.
     if (rt->waiting.count) nt_send_waiting(rt);
-    rt->fresh.count = 0;
+    rt->fresh.clear();
     if (--rt->watch.depth) {
       // The scripts further out end as well, or they could call the next one that never does.
       if (rt->watch.stopped) rt->iso->TerminateExecution();

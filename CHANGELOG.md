@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.3
+
+Compared with 1.0.2:
+
+- **React mounts sooner.** New elements reach the engine together with their attributes, styles and handlers, and more of the
+  small calls that React, testing libraries and overlays make are answered without it.
+
 ## 1.0.2
 
 - **Repaired, since 1.0.0:** the first letters typed right after a click could get lost in an app that focuses a field in the next
