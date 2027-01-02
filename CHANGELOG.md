@@ -7,6 +7,10 @@ Compared with 1.0.0:
 - **Pages with a box that is absolutely placed in a grid area**, or aligned with `safe`, update as quickly as others. One such box
   used to make every layout list the whole page again. A Superset dashboard with a table of thousands of cells loads in 8.9 s
   instead of 9.5.
+- **Small React tests:** `createRoot` takes 66 µs instead of 80 (Chromium 49). `addEventListener` with `{ passive }` and the like takes
+  a third of the time, as in Chromium.
+- **Small calls that React, testing libraries and overlays make all the time** take a tenth to a half of the time: `queueMicrotask`, `getSelection`,
+  `window.event`, `closest` and `matches` with a class or an attribute, `createElementNS` for SVG.
 
 ## 1.0.0
 
