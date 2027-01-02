@@ -10,6 +10,9 @@ For whoever publishes a version. A release is a GitHub release `vVERSION` and on
      minutes. GitHub cancels its Mac job after 15 minutes when none is free: run the failed jobs again later.
    - Give the pull request the label `versions`. It times the CI suite with this build and the last release in turn, on
      GitHub's Mac. What got worse is fixed or taken out.
+   - Run tldraw's own tests twice with this build and the last release in turn, and those of its comments 60 times or more
+     with `--repeat-each`. Count the failures of both. 1.0.0 went out with a test that failed in a fifth of its repeats, never
+     in 0.1.9, and passed when it ran once.
 3. After the merge, start "release build" on `main` with "publish" on and the number of that green run in "from". It
    publishes its archives within a minute or two, and refuses if anything that goes into the program differs since.
    Without "from" it builds again first.
