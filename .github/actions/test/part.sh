@@ -7,6 +7,20 @@
 set -euo pipefail
 page="engine/page engine/layout engine/paint engine/text engine/inspect engine/base engine/canvas"
 script="engine/style engine/css engine/script agent"
+# Temporary: one test many times, first beside all others, then alone, with every other run on a busy machine.
+if [[ $1 == repeat-* ]]; then
+  export BLOOD_NO_VERDICT_CACHE=1
+  one() { blood test native/v8_tests "$@" < /dev/null 2>&1 | grep -E "ROUND|^listed|^ok|fail|refused" | sed "s/^/$NAME: /" >&2 || true; }
+  NAME="$1 whole suite" one
+  for i in 1 2 3 4 5 6; do
+    busy=()
+    if [ $((i % 2)) = 1 ]; then for _ in 1 2 3 4; do yes > /dev/null & busy+=($!); done; fi
+    NAME="$1 run $i busy ${#busy[@]}" one -k "costs a heavy page"
+    [ ${#busy[@]} = 0 ] || kill "${busy[@]}"
+  done
+  echo program
+  exit 0
+fi
 case "$1" in
   page) alone="engine/page" all=$page ;;
   script) alone="engine/script agent" all=$script ;;

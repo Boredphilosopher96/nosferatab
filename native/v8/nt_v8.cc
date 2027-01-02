@@ -946,7 +946,9 @@ Local<Value> handler_on(nt_v8_rt *rt, Local<v8::Object> o, const Identity &who, 
   if (who.only) return who.only_by == op ? held.As<Value>() : Local<Value>();
   if (!held->IsValue() || held.As<Value>()->IsUndefined()) return {};
   *known = is_shelf(held);
-  if (*known)
+  // Its style alone: there is no handler.
+  if (!*known && held.As<Value>()->IsObject() && is_own(held.As<Value>().As<v8::Object>(), kOwnStyle)) *known = true;
+  else if (*known)
     for (uint32_t at = shelf_of(rt, held.As<v8::Object>()).at; at; at = rt->shelves[at].older) {
       const Shelf &b = rt->shelves[at];
       for (uint32_t left = b.handlers; left; left &= left - 1)
@@ -967,11 +969,16 @@ class Later {
     if (who->is_node != of_node || (!of_node && who->extra != who->iface)) return false;
     World *w = rt->worlds[who->world].get();
     Waiting &q = rt->waiting;
-    if (q.notes || q.world != w || Waiting::kRecords - q.count < 1 + kValues / 4 || Waiting::kText - q.text_len < text) {
+    // What a script does to its new elements waits together.
+    bool joins = of_node && (q.notes || !q.count) && rt->fresh.find(w, who->id);
+    if (joins && !q.notes) { q.prepare(); nt_begin_notes(rt, w); }
+    if (q.notes != joins || q.world != w || Waiting::kRecords - q.count < 1 + kValues / 4 || Waiting::kText - q.text_len < text) {
       if (q.count) nt_send_waiting(rt);
       q.prepare();
+      if (joins) nt_begin_notes(rt, w);
       q.world = w;
     }
+    if (joins) q.mixed = true;
     q_ = &q;
     head_ = &q.records[q.count];
     head_->at = who->id;
@@ -1054,7 +1061,7 @@ inline void take_styled(nt_v8_rt *rt, const Loan &lent, const Loan &before) {
 bool call_host(World *w, const Method *m, uint32_t op, Local<Value> self, v8::ReturnValue<Value> *rv, Local<v8::Object> fresh, uint32_t iface, const nt_v8_arg *args, size_t argc, const Text &text) {
   nt_v8_rt *rt = w->rt;
   if (rt->waiting.count) nt_send_waiting(rt);
-  rt->fresh.count = 0;
+  rt->fresh.clear();
   Frame f{m, w, rv, fresh, iface, false, {}, {}, 0, rt->frame};
   nt_v8_call call{rt, rt->user, w->group->page, w->id, op, {}};
   // V8 has checked the receiver of a member against its interface.
@@ -1264,7 +1271,6 @@ bool style_set(nt_v8_rt *rt, uint32_t op, Local<v8::Object> self, Local<v8::Stri
   if (!is_own(self, kOwnStyle)) return false;
   const Identity *who = own_owner(rt->iso, self);
   if (!who) return false;
-  if (rt->waiting.count) nt_send_waiting(rt);
   World *w = rt->worlds[static_cast<const Wrapper *>(who)->world].get();
   constexpr int kLongest = 64;
   if (name->Length() > kLongest) return false;
@@ -1301,6 +1307,18 @@ bool style_set(nt_v8_rt *rt, uint32_t op, Local<v8::Object> self, Local<v8::Stri
     name->WriteOneByte(rt->iso, 0, a[0].len, text + a[0].at);
     for (uint32_t i = 0; i < a[0].len; i++) if (text[a[0].at + i] >= 0x80) return false;
   }
+  Waiting &q = rt->waiting;
+  bool may_wait = a[1].kind == NT_V8_TEXT && a[1].len && rt->fresh.find(w, who->id);
+  if (may_wait && a[0].pad && (q.notes || !q.count) && rt->sure_styles.has(a[0].pad, text, a[1].len)) {
+    q.prepare();
+    if (q.count && (Waiting::kRecords - q.count < 2 || Waiting::kText - q.text_len < kLongest)) nt_send_waiting(rt);
+    nt_begin_notes(rt, w);
+    memcpy(&q.text[q.text_len], text, a[1].len);
+    q.records[q.count++] = {NT_V8_STYLE_PUT | NT_V8_QUICK, who->id, uint32_t(q.text_len), a[1].len, 0, a[0].pad};
+    q.text_len += a[1].len;
+    return true;
+  }
+  if (q.count) nt_send_waiting(rt);
   nt_v8_call call{rt, rt->user, w->group->page, w->id, op, {NT_V8_NODE, who->id, who->extra, 0, 0, 0}};
   // On the page a new custom property makes computed styles longer.
   if (const nt_v8_tree_node *n = lent_node(rt->loan, self->GetInternalField(kHeld).As<Value>().As<v8::Object>()); !n || n->flags & kConnected) rt->loan.styled = 0;
@@ -1311,7 +1329,8 @@ bool style_set(nt_v8_rt *rt, uint32_t op, Local<v8::Object> self, Local<v8::Stri
   take_styled(rt, Loan(rt->loan), before);
   if (!done) { stop_broken(w); return true; }
   known.means[is_set] = uint32_t(done) >> 2;
-  return (done & 3) == NT_V8_STYLE_DONE;
+  if (may_wait && (done & 3) == NT_V8_STYLE_SURE) rt->sure_styles.add(known.means[is_set], text, a[1].len);
+  return (done & 3) >= NT_V8_STYLE_DONE;
 }
 
 // The node of a computed style whose values the shim may know, or NULL.
@@ -1619,44 +1638,94 @@ bool can_wait(const char *s, size_t n, bool is_svg) {
     for (size_t i = 5; i < n; i++) if (!(s[i] >= 'a' && s[i] <= 'z') && !(s[i] >= '0' && s[i] <= '9') && s[i] != '-') return false;
     return n > 5;
   }
-  static const std::unordered_set<std::string_view> all = {"role", "title", "tabindex", "type", "width", "height"};
+  static const std::unordered_set<std::string_view> all = {"class", "id", "role", "title", "tabindex", "type", "width", "height"};
   static const std::unordered_set<std::string_view> drawn = {"viewBox", "fill", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin", "fill-rule", "clip-rule", "d", "points", "transform", "x", "y", "cx", "cy", "r", "rx", "ry", "x1", "x2", "y1", "y2", "opacity", "focusable"};
   return all.contains(name) || (is_svg && drawn.contains(name));
+}
+// The place in Tags of the name of a new element, if it fits there.
+Tags::One *tag_place(nt_v8_rt *rt, const Method &m, const nt_v8_arg *args, const QuickText &text, Tags::One *wanted) {
+  bool is_svg = m.note == NT_V8_NOTE_ELEMENT_NS;
+  const nt_v8_arg &name = args[is_svg];
+  static constexpr std::string_view kSvg = "http://www.w3.org/2000/svg";
+  if (!name.len || name.len > Tags::kLongest || (is_svg && std::string_view(text.at + args[0].at, args[0].len) != kSvg)) return nullptr;
+  // Its contents are a node of their own.
+  if (std::string_view(text.at + name.at, name.len) == "template") return nullptr;
+  uint64_t both[2] = {0, 0};
+  memcpy(both, text.at + name.at, name.len);
+  *wanted = {both[0], both[1], 0, is_svg};
+  return &rt->tags.at(both[0], both[1], is_svg);
+}
+const Tags::One *tag_of(nt_v8_rt *rt, const Method &m, const nt_v8_arg *args, const QuickText &text) {
+  Tags::One wanted;
+  const Tags::One *tag = tag_place(rt, m, args, text, &wanted);
+  return tag && tag->iface && tag->lo == wanted.lo && tag->hi == wanted.hi && tag->is_svg == wanted.is_svg ? tag : nullptr;
+}
+// The record of a call that waits, whose texts are already there.
+void put_note(const Method &m, World *w, uint32_t self, nt_v8_arg *args, const QuickText &text, Waiting &q) {
+  nt_v8_rt *rt = w->rt;
+  nt_v8_arg first = args[0], second = args[1];
+  nt_begin_notes(rt, w);
+  args[0] = {m.op | NT_V8_QUICK, self, first.at, first.len, 0, uint64_t(second.at) | uint64_t(second.len) << 32};
+  q.count++;
+  q.text_len = text.size;
 }
 // Lets a change to a node of Fresh wait. `args` are where its record goes.
 bool take_note(const Method &m, World *w, uint32_t self, nt_v8_arg *args, const QuickText &text, Waiting &q) {
   nt_v8_rt *rt = w->rt;
   Fresh::One *to = rt->fresh.find(w, self);
-  if (!to) return false;
-  nt_v8_arg first = args[0], second = args[1];
+  if (!to || to->is_text) return false;
+  nt_v8_arg first = args[0];
+  uint32_t new_ids = 0;
   switch (m.note) {
     case NT_V8_NOTE_ATTRIBUTE: if (!can_wait(text.at + first.at, first.len, to->is_svg)) return false; break;
     case NT_V8_NOTE_TEXT:
       if (to->filled) return false;
       to->filled = true;
+      if (first.len) new_ids = 1;
       break;
     case NT_V8_NOTE_APPEND: {
       Fresh::One *child = rt->fresh.find(w, first.at);
-      // Without elements of its own the child can't be around its new parent.
-      if (!child || child == to || child->placed || child->parent) return false;
+      // Without elements of its own the child can't be around its new parent, nor around one that is in nothing.
+      if (!child || child == to || child->placed || (child->parent && to->placed)) return false;
       v8::HandleScope hs(rt->iso);
       join(rt, wrapper_in(rt, w->nodes[self]), wrapper_in(rt, w->nodes[first.at]));
-      child->placed = to->filled = to->parent = true;
+      child->placed = to->filled = true;
+      to->parent = to->parent || !child->is_text;
       break;
     }
   }
-  if (rt->loan.owner) rt->noted = rt->loan;
-  else if (!q.notes) rt->noted = {};
-  nt_v8_arg &r = args[0];
-  r = {m.op | NT_V8_QUICK, self, first.at, first.len, 0, uint64_t(second.at) | uint64_t(second.len) << 32};
-  q.count++;
-  q.text_len = text.size;
-  q.world = w;
-  q.notes = true;
-  // They move no focus either.
-  Loan next;
-  next.states = rt->loan.states;
-  rt->loan = next;
+  put_note(m, w, self, args, text, q);
+  rt->handed += new_ids;
+  return true;
+}
+// Makes an element of a name that the host made before, or a text. The host makes its node when it runs again.
+bool make_noted(const Method &m, World *w, nt_v8_arg *args, const QuickText &text, Waiting &q, v8::ReturnValue<Value> out) {
+  nt_v8_rt *rt = w->rt;
+  const Loan &t = q.notes ? rt->noted : rt->loan;
+  const Loan::Room &room = t.room;
+  if (!room.generations || t.owner != w) return false;
+  bool is_text = m.note == NT_V8_NOTE_NEW_TEXT, is_svg = m.note == NT_V8_NOTE_ELEMENT_NS;
+  uint32_t iface = rt->tags.text_iface;
+  if (!is_text) {
+    const Tags::One *tag = tag_of(rt, m, args, text);
+    if (!tag) return false;
+    iface = tag->iface;
+  }
+  // The first object of an interface can run code of the page.
+  if (!iface || iface >= w->patterns.size() || w->patterns[iface].IsEmpty()) return false;
+  uint32_t taken = q.notes ? rt->handed : 0;
+  nt_v8_node n{};
+  n.id = taken < room.free_count ? room.free[room.free_count - 1 - taken] : uint32_t(room.slots + (taken - room.free_count));
+  n.generation = n.id < room.slots ? room.generations[n.id] : room.floor;
+  if (n.id >> kIdBits || wrapper_at(w, n)) return false;
+  Frame *outer = std::exchange(rt->frame, nullptr);
+  Wrapper *made = wrap_alone(w, n, iface);
+  rt->frame = outer;
+  if (!made) return true;  // V8 is being stopped
+  put_note(m, w, n.id, args, text, q);
+  rt->handed = taken + 1;
+  rt->fresh.add(w, n.id, is_svg, is_text);
+  out.SetNonEmpty(made->handle);
   return true;
 }
 bool quick_answer(const Method &m, const v8::FunctionCallbackInfo<Value> &info) {
@@ -1693,17 +1762,19 @@ bool quick_answer(const Method &m, const v8::FunctionCallbackInfo<Value> &info) 
         if (!v->IsUndefined()) return false;
     }
   }
-  if (m.note && take_note(m, w, call.self.at, args, text, q)) {
+  if (m.note >= NT_V8_NOTE_ELEMENT) {
+    if (call.self.at == kDocument && make_noted(m, w, args, text, q, info.GetReturnValue())) return true;
+  } else if (m.note && take_note(m, w, call.self.at, args, text, q)) {
     if (m.note == NT_V8_NOTE_APPEND) info.GetReturnValue().Set(info[0]);
     return true;
   }
   // What a node gets below it can be one of these.
-  if (moves) rt->fresh.count = 0;
+  if (moves) rt->fresh.clear();
   else if (Fresh::One *one = rt->fresh.find(w, call.self.at)) one->changed = true;
-  call.self.pad = uint32_t(q.count);
+  call.self.pad = uint32_t(q.count) | (q.mixed ? NT_V8_MIXED : 0);
   size_t records = q.count + argc;
   q.count = q.text_len = 0;
-  q.notes = false;
+  q.notes = q.mixed = false;
   rt->short_world = w;
   rt->changed = 0;
   // None of these moves the focus or opens a dialog.
@@ -1722,7 +1793,15 @@ bool quick_answer(const Method &m, const v8::FunctionCallbackInfo<Value> &info) 
         Frame *outer = std::exchange(rt->frame, nullptr);
         if (Wrapper *made = wrap_alone(w, rt->made, rt->made_iface)) {
           info.GetReturnValue().SetNonEmpty(made->handle);
-          if (rt->changed & NT_V8_PLAIN) rt->fresh.add(w, made->id, all == 3);  // only createElementNS takes three, and only SVG comes back plain
+          // Only SVG comes back plain from createElementNS.
+          if (rt->changed & NT_V8_PLAIN) {
+            rt->fresh.add(w, made->id, m.note == NT_V8_NOTE_ELEMENT_NS);
+            Tags::One wanted;
+            if (Tags::One *tag = tag_place(rt, m, args + 0, text, &wanted)) *tag = wanted, tag->iface = rt->made_iface;
+          } else if (m.note == NT_V8_NOTE_NEW_TEXT) {
+            rt->fresh.add(w, made->id, false, true);
+            rt->tags.text_iface = rt->made_iface;
+          }
         }
         rt->frame = outer;
       }
@@ -1747,6 +1826,7 @@ void quick_called(const v8::FunctionCallbackInfo<Value> &info) {
 // A property of a node that follows from the tree. The host lends its nodes with an answer, and until
 // something can change them the getters read them there, which takes a tenth of a call to the host.
 
+inline const Loan &loan_of(nt_v8_rt *rt, Local<v8::Object> self);
 // Answers with the node's wrapper. The host makes it if there is none.
 template <class Info>
 inline bool answer_node(const World &w, uint32_t id, const Info &info) {
@@ -1769,8 +1849,19 @@ bool near_answer(const v8::FunctionCallbackInfo<Value> &info) {
   }
   auto *rt = static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0));
   // Where a new element was put doesn't change whose it is.
-  const Loan &t = What == 'D' && rt->waiting.notes ? rt->noted : rt->loan;
+  const Loan &t = What == 'D' && rt->waiting.notes ? rt->noted : loan_of(rt, info.This());
   uint32_t id = self & ((1u << kIdBits) - 1);
+  if (rt->waiting.notes && rt->fresh.world->seat == self >> (kIdBits + kTypeBits)) {
+    // Its node may not be there yet. React looks for a child before it sets a text.
+    const Fresh::One *one = rt->fresh.find(rt->fresh.world, id);
+    if (one && !one->changed) switch (What) {
+      case 'C': info.GetReturnValue().Set(false); return true;
+      case 'D': return answer_node(*rt->fresh.world, kDocument, info);
+      case 'P': case 'E': return !one->placed && answer_node(*rt->fresh.world, 0, info);
+      case 'F': case 'L': return !one->filled && answer_node(*rt->fresh.world, 0, info);
+      default: return false;
+    }
+  }
   if (self >> (kIdBits + kTypeBits) != t.seat || id >= t.count) return false;
   const World &w = *t.owner;
   const nt_v8_tree_node &n = t.nodes[id];
@@ -1857,6 +1948,12 @@ inline const nt_v8_tree_node *lent_node(const Loan &t, Local<v8::Object> self) {
   uint32_t id = v & ((1u << kIdBits) - 1);
   return v >> (kIdBits + kTypeBits) != t.seat || id >= t.count ? nullptr : &t.nodes[id];
 }
+// What was lent of a node. While notes wait that is the loan before them, unless they can concern the node.
+inline const Loan &loan_of(nt_v8_rt *rt, Local<v8::Object> self) {
+  uint32_t v;
+  if (!rt->waiting.notes || rt->fresh.lost || !near(self, &v)) return rt->loan;
+  return rt->fresh.find(rt->waiting.world, v & ((1u << kIdBits) - 1)) ? rt->loan : rt->noted;
+}
 static_assert(sizeof(nt_v8_element) == 32 && offsetof(nt_v8_element, style) == 28 && sizeof(nt_v8_attr) == 12);
 // Whether the node may be in an XML document, whose HTML elements keep the case of names.
 inline bool may_be_xml(const Loan &t, const nt_v8_tree_node &n) {
@@ -1868,8 +1965,7 @@ inline const nt_v8_attr *attribute(const Loan &t, const nt_v8_tree_node &n, uint
     if (a->name == name) return a;
   return nullptr;
 }
-bool answer_attribute(nt_v8_rt *rt, const nt_v8_tree_node &n, const nt_v8_attr &a, v8::ReturnValue<Value> rv) {
-  const Loan &t = rt->loan;
+bool answer_attribute(nt_v8_rt *rt, const Loan &t, const nt_v8_tree_node &n, const nt_v8_attr &a, v8::ReturnValue<Value> rv) {
   // Many elements share few values of `class`, and scripts compare them.
   if (a.name == rt->class_name && a.len) {
     auto &all = t.owner->group->names.plain;
@@ -1885,7 +1981,7 @@ bool answer_attribute(nt_v8_rt *rt, const nt_v8_tree_node &n, const nt_v8_attr &
 template <char What>
 bool text_answer(const v8::FunctionCallbackInfo<Value> &info) {
   auto *rt = static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0));
-  const Loan &t = rt->loan;
+  const Loan &t = loan_of(rt, info.This());
   const nt_v8_tree_node *n = lent_node(t, info.This());
   if (!n) return false;
   bool element = n->kind == kElementKind;
@@ -1910,7 +2006,7 @@ bool text_answer(const v8::FunctionCallbackInfo<Value> &info) {
     case 'R': {
       if (!element) return false;
       const nt_v8_attr *a = attribute(t, *n, rt->methods[info.Data().As<v8::Uint32>()->Value()].op & 0xffff);
-      if (a) return answer_attribute(rt, *n, *a, info.GetReturnValue());
+      if (a) return answer_attribute(rt, t, *n, *a, info.GetReturnValue());
       info.GetReturnValue().SetEmptyString();
       return true;
     }
@@ -1952,7 +2048,7 @@ void attribute_called(const v8::FunctionCallbackInfo<Value> &info) {
       const nt_v8_attr *a = attribute(t, *n, atom);
       if (Has) return info.GetReturnValue().Set(a != nullptr);
       if (!a) return info.GetReturnValue().SetNull();
-      if (answer_attribute(rt, *n, *a, info.GetReturnValue())) return;
+      if (answer_attribute(rt, t, *n, *a, info.GetReturnValue())) return;
     }
   }
   rt->asked_name = name;
@@ -2436,7 +2532,9 @@ uint32_t position_of(const nt_v8_tree_node *nodes, uint32_t a, uint32_t b) {
 bool tree_answer(const v8::FunctionCallbackInfo<Value> &info, uint32_t op) {
   auto *rt = static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0));
   bool of_page = op == NT_V8_ACTIVE_ELEMENT || op == NT_V8_DOCUMENT_ELEMENT || op == NT_V8_HEAD || op == NT_V8_BODY || op == NT_V8_DEFAULT_VIEW || op == NT_V8_NAMESPACE_URI;
-  const Loan &t = of_page && rt->waiting.notes ? rt->noted : rt->loan;
+  bool is_editing = op == NT_V8_CONTENT_EDITABLE || op == NT_V8_IS_EDITABLE;
+  const Loan &t = of_page && rt->waiting.notes ? rt->noted : is_editing ? loan_of(rt, info.This()) : rt->loan;
+  bool may_differ = rt->waiting.count && !rt->waiting.notes;
   const nt_v8_tree_node *n = lent_node(t, info.This());
   if (!n) return false;
   switch (op) {
@@ -2471,11 +2569,11 @@ bool tree_answer(const v8::FunctionCallbackInfo<Value> &info, uint32_t op) {
       else info.GetReturnValue().SetNonEmpty(word_of(rt, t.rules & NT_V8_LEFT ? kHidden : kVisible));
       return true;
     case NT_V8_CONTENT_EDITABLE:
-      if (n->kind != kElementKind || rt->waiting.count || attribute(t, *n, NT_V8_EDITABLE_NAME)) return false;
+      if (n->kind != kElementKind || may_differ || attribute(t, *n, NT_V8_EDITABLE_NAME)) return false;
       info.GetReturnValue().SetNonEmpty(word_of(rt, kInherit));
       return true;
     case NT_V8_IS_EDITABLE:
-      if (!t.states.bits || t.states.bits & NT_V8_DESIGN || rt->waiting.count) return false;
+      if (!t.states.bits || t.states.bits & NT_V8_DESIGN || may_differ) return false;
       for (; n != t.nodes; n = &t.nodes[n->parent]) if (n->kind == kElementKind && attribute(t, *n, NT_V8_EDITABLE_NAME)) return false;
       info.GetReturnValue().Set(false);
       return true;
@@ -2628,10 +2726,11 @@ void value_got(const v8::FunctionCallbackInfo<Value> &info) {
 // of the window's.
 bool lacks_handler(nt_v8_rt *rt, const Method &m, Local<v8::Object> self, const Identity &who) {
   if (!m.constant) return false;
-  const nt_v8_tree_node *n = lent_node(rt->loan, self);
-  // While notes wait, nothing is lent.
+  const Loan &t = loan_of(rt, self);
+  const nt_v8_tree_node *n = lent_node(t, self);
+  // Of a new one nothing is lent.
   if (!n) { const Fresh::One *one = rt->fresh.find(calling_world(rt), who.id); return one && !one->changed; }
-  return n->kind == kElementKind && n->name != NT_V8_BODY_NAME && n->name != NT_V8_FRAMESET_NAME && !attribute(rt->loan, *n, uint32_t(m.constant));
+  return n->kind == kElementKind && n->name != NT_V8_BODY_NAME && n->name != NT_V8_FRAMESET_NAME && !attribute(t, *n, uint32_t(m.constant));
 }
 // `onclick` and the like. React reads it on the root and on each portal that gets a new child.
 void handler_got(const v8::FunctionCallbackInfo<Value> &info) {
@@ -4859,12 +4958,25 @@ void nt_die(const char *text) {
   fprintf(stderr, "nosferatab: v8 shim misused: %s\n", text);
   abort();
 }
+// What waits from now on are notes, if it isn't already. The loan stays right for all but the nodes of Fresh.
+void nt_begin_notes(nt_v8_rt *rt, World *w) {
+  Waiting &q = rt->waiting;
+  if (!q.notes) rt->handed = 0;
+  if (rt->loan.owner) rt->noted = rt->loan;
+  else if (!q.notes) rt->noted = {};
+  q.world = w;
+  q.notes = true;
+  // They move no focus either.
+  Loan next;
+  next.states = rt->loan.states;
+  rt->loan = next;
+}
 void nt_send_waiting(nt_v8_rt *rt) {
   Waiting &q = rt->waiting;
   size_t n = q.count, text_len = q.text_len;
   // The host runs no script now, so nothing is added while it reads.
   q.count = q.text_len = 0;
-  q.notes = false;
+  q.notes = q.mixed = false;
   nt_v8_call call{rt, rt->user, q.world->group->page, q.world->id, NT_V8_WAITING, {}};
   Frame *outer = rt->frame;
   rt->frame = nullptr;  // nobody waits for an answer
@@ -7351,6 +7463,10 @@ void nt_v8_ret_changed(nt_v8_rt *rt, uint32_t answer, nt_v8_node node, uint32_t 
   rt->made = node;
   rt->made_iface = iface;
   lend(rt, rt->loan, rt->short_world, nodes, count, elements, attrs, values, rules);
+}
+void nt_v8_lend_room(nt_v8_rt *rt, const uint32_t *free, size_t free_count, const uint32_t *generations, size_t slot_count, uint32_t floor) {
+  if (!rt->short_world && !rt->frame) return;
+  (rt->short_world ? rt->loan : rt->frame->loan).room = {free, generations, free_count, slot_count, floor};
 }
 void nt_v8_ret_missing(nt_v8_rt *rt) { if (rt->frame) rt->frame->answered = false; }
 void nt_v8_throw_type(nt_v8_rt *rt, const uint8_t *message, size_t len) {
