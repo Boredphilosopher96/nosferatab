@@ -1722,7 +1722,7 @@ bool quick_answer(const Method &m, const v8::FunctionCallbackInfo<Value> &info) 
         Frame *outer = std::exchange(rt->frame, nullptr);
         if (Wrapper *made = wrap_alone(w, rt->made, rt->made_iface)) {
           info.GetReturnValue().SetNonEmpty(made->handle);
-          if (rt->changed & NT_V8_PLAIN) rt->fresh.add(w, made->id, m.name == "createElementNS");
+          if (rt->changed & NT_V8_PLAIN) rt->fresh.add(w, made->id, all == 3);  // only createElementNS takes three, and only SVG comes back plain
         }
         rt->frame = outer;
       }
