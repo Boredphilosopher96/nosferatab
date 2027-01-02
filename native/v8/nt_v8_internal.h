@@ -715,6 +715,7 @@ struct nt_v8_rt {
   nt_v8_collection collecting = {};
   bool dropped_much = false;  // since the last nt_v8_give_back
   bool saves_memory = false;
+  v8::Eternal<v8::String> listen_names[4];  // what listen_later reads, made when first needed
   bool has_pool = false;  // a collection since the last nt_v8_empty_pool
   // See nt_v8_give_way. Until `patient_until` a collection that nt_v8_start_marking began can wait.
   uint64_t patient_until = 0, quiet_until = 0;

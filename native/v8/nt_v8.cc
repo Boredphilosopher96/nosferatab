@@ -2445,34 +2445,57 @@ World *timed(v8::Isolate *iso, Local<v8::Object> self) {
   const Identity *who = is_wrapper(self) ? identity(iso, self) : nullptr;
   return who ? static_cast<nt_v8_rt *>(iso->GetData(0))->worlds[static_cast<const Wrapper *>(who)->world].get() : nullptr;
 }
-// `addEventListener`. React adds 142 to each root that it mounts, all the same way.
+// `addEventListener`. React adds 142 to each root that it mounts, and overlays add theirs with `{ passive: true }`.
 bool listen_later(const v8::FunctionCallbackInfo<Value> &info) {
   int n = info.Length();
-  if (n < 2 || !info[0]->IsString() || !info[1]->IsFunction() || (n > 2 && !info[2]->IsBoolean() && !info[2]->IsUndefined())) return false;
+  if (n < 2 || !info[0]->IsString() || !info[1]->IsFunction()) return false;
+  bool has_options = n > 2 && info[2]->IsObject() && !info[2]->IsProxy();
+  if (n > 2 && !has_options && !info[2]->IsBoolean() && !info[2]->IsUndefined()) return false;
   Local<v8::Object> self = info.This();
   if (!is_wrapper(self)) return false;
   v8::Isolate *iso = info.GetIsolate();
   auto *rt = static_cast<nt_v8_rt *>(iso->GetData(0));
-  World *w = calling_world(rt);
-  const Identity *who = identity(iso, self);
-  if (!w || !who || !who->is_node || static_cast<const Wrapper *>(who)->world != w->id) return false;
+  Local<v8::Context> cx = iso->GetCurrentContext();
+  auto owner = [&]() -> World * {
+    World *w = calling_world(rt);
+    const Identity *who = identity(iso, self);
+    return w && who && who->is_node && static_cast<const Wrapper *>(who)->world == w->id ? w : nullptr;
+  };
+  if (!owner()) return false;
   Local<v8::String> name = info[0].As<v8::String>();
   constexpr size_t kLongest = 64;
   size_t len = size_t(name->Length());
+  char ascii[kLongest];
   if (len > kLongest || !name->IsOneByte()) return false;
+  name->WriteOneByte(iso, 0, uint32_t(len), reinterpret_cast<uint8_t *>(ascii));
+  for (size_t i = 0; i < len; i++) if (static_cast<unsigned char>(ascii[i]) >= 0x80) return false;
+  uint32_t how = n > 2 && info[2]->IsTrue() ? NT_V8_LISTEN_CAPTURE : 0;
+  if (has_options) {
+    Local<v8::Object> options = info[2].As<v8::Object>();
+    static constexpr const char *kNames[] = {"capture", "once", "passive", "signal"};
+    if (rt->listen_names[0].IsEmpty()) for (size_t i = 0; i < 4; i++) rt->listen_names[i].Set(iso, literal(iso, kNames[i]));
+    bool has_signal;
+    if (!options->Has(cx, rt->listen_names[3].Get(iso)).To(&has_signal)) return true;
+    if (has_signal) return false;
+    // Each may be a getter, so from here on nothing is left to the long way, which would read them again.
+    Local<Value> v;
+    if (!options->Get(cx, rt->listen_names[0].Get(iso)).ToLocal(&v)) return true;
+    if (v->BooleanValue(iso)) how |= NT_V8_LISTEN_CAPTURE;
+    if (!options->Get(cx, rt->listen_names[1].Get(iso)).ToLocal(&v)) return true;
+    if (v->BooleanValue(iso)) how |= NT_V8_LISTEN_ONCE;
+    if (!options->Get(cx, rt->listen_names[2].Get(iso)).ToLocal(&v)) return true;
+    if (!v->IsUndefined()) how |= v->BooleanValue(iso) ? NT_V8_LISTEN_PASSIVE | NT_V8_LISTEN_TOLD : NT_V8_LISTEN_TOLD;
+    // One that removed the page.
+    if (!owner()) return true;
+  }
   Later call;
-  if (!call.open(rt, self, kLongest, true)) return false;
-  char *at = call.room();
-  name->WriteOneByte(iso, 0, uint32_t(len), reinterpret_cast<uint8_t *>(at));
-  // Whether these are passive depends on where the node is.
-  std::string_view text(at, len);
-  if (text == "touchstart" || text == "touchmove" || text == "wheel" || text == "mousewheel") return false;
-  if (!call.put(0, nullptr, len)) return false;
-  call.put(1, n > 2 && info[2]->IsTrue());
-  nt_v8_val kept = keep_for(rt, iso->GetCurrentContext(), self, info[1], nullptr);
+  if (!call.open(rt, self, kLongest, true)) return has_options;
+  call.put(0, ascii, len);
+  call.put(1, how);
+  nt_v8_val kept = keep_for(rt, cx, self, info[1], nullptr);
   call.put(2, double(uint32_t(kept)));
   call.put(3, double(uint32_t(kept >> 32)));
-  call.close(NT_V8_LISTEN, 4, NT_V8_VALUE_TEXT | NT_V8_VALUE_BOOL << 2 | NT_V8_VALUE_NUMBER << 4 | NT_V8_VALUE_NUMBER << 6);
+  call.close(NT_V8_LISTEN, 4, NT_V8_VALUE_TEXT | NT_V8_VALUE_NUMBER << 2 | NT_V8_VALUE_NUMBER << 4 | NT_V8_VALUE_NUMBER << 6);
   return true;
 }
 void listen_called(const v8::FunctionCallbackInfo<Value> &info) {
