@@ -266,6 +266,8 @@ struct Loan {
   // A bit for each node that surely has no `::before` or `::after`, or none.
   const uint64_t *bare = nullptr;
   size_t bare_count = 0;
+  // See nt_v8_lend_states, and whose they are: frames share a runtime.
+  struct States { uint32_t bits = 0, focus = 0; const Group *of = nullptr; } states;
   // Whose text nt_v8_rt::said has, which only what changes nothing leaves as it is.
   uint32_t said = 0, said_op = 0;
   uint64_t call = 0;  // the number of the call to the host that lent it, see Host
@@ -304,6 +306,7 @@ struct Slot {
   v8::Global<v8::Data> value;  // empty for one of keep_on, which is where `keeper` says
   uint32_t uses = 1, index = 0;
   uint32_t keeper = 0;  // the wrapper with the only value of its node, or a Shelf when `place` is not 0
+  uint16_t by = 0;  // the operation that kept it on a node, as in Identity::only_by
   uint8_t place = 0;
   bool live = false, root = true;
 };
@@ -316,6 +319,7 @@ struct Shelf {
   uint32_t at = 0;
   uint32_t older = 0, newer = 0;  // 0 for none
   uint32_t used = 0;              // a bit for each place
+  uint32_t handlers = 0;          // and for those with what `onclick = f` and the like kept
   uint32_t slots[kRoom] = {};
 };
 struct OwnScript { std::string source; v8::Global<v8::UnboundScript> script; };
@@ -340,6 +344,7 @@ struct World {
   v8::Global<v8::Value> friend_token;  // that of a friend who closed before
   v8::Global<v8::Context> context;
   v8::Global<v8::Object> window;  // its global object, once `defaultView` answered with it and until it is detached
+  bool is_outermost = false;  // its `parent` answered with itself, which is then so for good
   v8::Global<v8::Object> held;  // the newest Shelf of the global object
   v8::Global<v8::Function> dom_exception;
   std::vector<Clonable> clonable;
@@ -494,15 +499,15 @@ struct Waiting {
 // script does to them then can't fail or run a script, and waits until the host is needed.
 struct Fresh {
   static constexpr uint32_t kMost = 4;
-  // Whether it has a parent, anything below it, and an element below it.
-  struct One { uint32_t id; bool placed, filled, parent; };
+  // Whether it has a parent, anything below it, and an element below it, and whether the host changed it since.
+  struct One { uint32_t id; bool placed, filled, parent, changed, is_svg; };
   World *world = nullptr;
   uint32_t count = 0;  // of all since the list was empty, and the last kMost are kept
   One all[kMost];
-  void add(World *w, uint32_t id) {
+  void add(World *w, uint32_t id, bool is_svg) {
     if (world != w) count = 0;
     world = w;
-    all[count++ % kMost] = {id, false, false, false};
+    all[count++ % kMost] = {id, false, false, false, false, is_svg};
   }
   One *find(const World *w, uint32_t id) {
     if (w != world) return nullptr;
@@ -650,6 +655,7 @@ struct nt_v8_rt {
   std::vector<uint32_t> free_slots;
   std::deque<Shelf> shelves;  // 0 stays free
   std::vector<uint32_t> free_shelves;
+  uint32_t filling = 0;  // the shelf that got a value last
   v8::Global<v8::ObjectTemplate> shelf;
   uint64_t roots = 0;
   bool has_collected = false;  // all of the heap, by itself since the last time that was asked for here
@@ -682,6 +688,7 @@ struct nt_v8_rt {
   static constexpr uint32_t kSeats = 31;
   uint32_t seats = 1u << kSeats;
   Loan loan;
+  Loan noted;  // while notes wait, the one before them: still right for all but the nodes of Fresh
   Frame *frame = nullptr;
   // The call in short form that the host is in, see quick_called, and its answer.
   World *short_world = nullptr;
@@ -716,6 +723,7 @@ struct nt_v8_rt {
   nt_v8_collection collecting = {};
   bool dropped_much = false;  // since the last nt_v8_give_back
   bool saves_memory = false;
+  v8::Eternal<v8::String> words[7];  // what word_of answers
   v8::Eternal<v8::String> listen_names[4];  // what listen_later reads, made when first needed
   uint32_t hearing = 0;  // listeners that run, see nt_v8_hear
   bool has_pool = false;  // a collection since the last nt_v8_empty_pool
